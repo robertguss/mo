@@ -1059,28 +1059,37 @@ theorem folderEntries_safe : ValTy P (folderEntries dir files folders) (.list .e
 
 theorem hostIoOp_safe (op : IoOp) : ∀ vs w, ValsTy P vs op.sig.1 →
     OutcomeOk P [] op.sig.2 (evalHostIoOp op vs w) := by
-  cases op <;> invert_args <;>
-    simp only [evalHostIoOp, newFake, capRoot, filesKind, ↓reduceIte] <;>
-    (repeat' split) <;>
-    first
-    | exact ValTy.unit
-    | exact ValTy.texts
-    | exact ValTy.optText
-    | exact ValTy.someV ValTy.text
-    | exact ValTy.noneV
-    | exact ValTy.okV ValTy.text
-    | exact ValTy.okV ValTy.textBytes
-    | exact ValTy.okV ValTy.unit
-    | exact ValTy.okV ValTy.texts
-    | exact ValTy.okV folderEntries_safe
-    | exact ValTy.errorV ValTy.notFound
-    | exact ValTy.errorV ValTy.notAllowed
-    | exact ValTy.errorV ValTy.fileFailed
-    | exact ValTy.bool
-    | exact ValTy.cap
-    | exact okTime_safe
-    | exact okInt_safe
-    | trivial
+  cases h : op.unmodeled? with
+  | some msg =>
+    intro vs w _
+    simp only [evalHostIoOp, h, outside]
+    exact True.intro
+  | none =>
+    simp only [evalHostIoOp, h]
+    cases op <;> simp only [IoOp.unmodeled?] at h <;> try cases h
+    all_goals
+      invert_args <;>
+      simp only [evalModeledHostIoOp, newFake, capRoot, filesKind, ↓reduceIte] <;>
+      (repeat' split) <;>
+      first
+      | exact ValTy.unit
+      | exact ValTy.texts
+      | exact ValTy.optText
+      | exact ValTy.someV ValTy.text
+      | exact ValTy.noneV
+      | exact ValTy.okV ValTy.text
+      | exact ValTy.okV ValTy.textBytes
+      | exact ValTy.okV ValTy.unit
+      | exact ValTy.okV ValTy.texts
+      | exact ValTy.okV folderEntries_safe
+      | exact ValTy.errorV ValTy.notFound
+      | exact ValTy.errorV ValTy.notAllowed
+      | exact ValTy.errorV ValTy.fileFailed
+      | exact ValTy.bool
+      | exact ValTy.cap
+      | exact okTime_safe
+      | exact okInt_safe
+      | trivial
 
 theorem onFake_safe {id : Nat} {w : World} (h : OutcomeOk P [] τ o) :
     OutcomeOk P [] τ (onFake id w o) := by

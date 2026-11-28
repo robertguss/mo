@@ -253,6 +253,33 @@ pub fn write_atomic_file(
     bytes: &[u8],
     mode: u32,
 ) -> Result<(), String> {
+    write_atomic_with(dir, name, dest_path, mode, |file| file.write_all(bytes))
+}
+
+/// Atomically streams `src_path` to `dest_path` inside `dir` with permissions `mode`,
+/// refusing non-regular existing targets.
+#[cfg(unix)]
+pub fn copy_atomic_file(
+    dir: &[u8],
+    name: &str,
+    src_path: &[u8],
+    dest_path: &[u8],
+    mode: u32,
+) -> Result<(), String> {
+    let mut src = File::open(bytes_to_path(src_path).as_ref()).map_err(|e| io_error_message(&e))?;
+    write_atomic_with(dir, name, dest_path, mode, |dest| {
+        io::copy(&mut src, dest).map(|_| ())
+    })
+}
+
+#[cfg(unix)]
+fn write_atomic_with(
+    dir: &[u8],
+    name: &str,
+    dest_path: &[u8],
+    mode: u32,
+    write_fn: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<(), String> {
     use rustix::fs::{Mode, OFlags, fchmod, open};
     use rustix::io::Errno;
 
@@ -297,7 +324,7 @@ pub fn write_atomic_file(
 
     let res: Result<(), String> = (|| {
         let mut file = File::from(fd);
-        file.write_all(bytes).map_err(|e| io_error_message(&e))?;
+        write_fn(&mut file).map_err(|e| io_error_message(&e))?;
         file.flush().map_err(|e| io_error_message(&e))?;
         fchmod(&file, mode_from_unix_bits(mode)).map_err(errno_message)?;
         drop(file);
@@ -322,6 +349,19 @@ pub fn write_atomic_file(
     _mode: u32,
 ) -> Result<(), String> {
     fs::write(bytes_to_path(dest_path), bytes).map_err(|e| io_error_message(&e))
+}
+
+#[cfg(not(unix))]
+pub fn copy_atomic_file(
+    _dir: &[u8],
+    _name: &str,
+    src_path: &[u8],
+    dest_path: &[u8],
+    _mode: u32,
+) -> Result<(), String> {
+    fs::copy(bytes_to_path(src_path), bytes_to_path(dest_path))
+        .map(|_| ())
+        .map_err(|e| io_error_message(&e))
 }
 
 /// Writes compiled `.bc` bytes to `path`, refusing to overwrite any source file

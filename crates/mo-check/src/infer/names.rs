@@ -831,6 +831,23 @@ impl<'a> InferState<'a> {
         }
         if !self.spec
             && fn_scope.library
+            && fn_scope.name.as_deref() == Some("Display")
+            && sym.name == "fake"
+        {
+            let _ = self.problem(
+                ErrorCode::FakeOutsideSpec,
+                self.span,
+                "a fake capability is made only in a test, example or promise",
+                Some(
+                    "Fakes are made only in tests, examples and promises, never in a \
+                     module's constants or its functions (reference 12.4).",
+                ),
+                None,
+            );
+            return InferValue::none();
+        }
+        if !self.spec
+            && fn_scope.library
             && fn_scope.name.as_deref() == Some("Sqlite")
             && (sym.name == "stats" || sym.name == "reset_stats")
             && self.forbids_sqlite_test_stats()
@@ -975,6 +992,8 @@ impl<'a> InferState<'a> {
             "Sqlite".to_string()
         } else if term.shape.name.starts_with("Command.") {
             "Command".to_string()
+        } else if term.shape.name.starts_with("Display.") {
+            "Display".to_string()
         } else {
             term.shape.name.clone()
         };

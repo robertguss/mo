@@ -2230,3 +2230,45 @@ fn check_internal_limit_error_codes_exercised() {
         work_diags.items()
     );
 }
+
+#[test]
+fn cross_module_named_pattern_defaults_do_not_overflow_caller_syntax_tree() {
+    use std::fmt::Write as _;
+
+    // Give `Lib` many more AST nodes than `Main` so any `NodeId` from `Lib`'s
+    // declaration (`field.name_node`) would index out of bounds in `Main`'s tree.
+    let mut lib_src = String::from("module Lib\nexpose Action(..)\n\n");
+    for i in 0..80 {
+        let _ = writeln!(lib_src, "fn helper_{i}(x: Int) : Int\n  x + {i}\nend\n");
+    }
+    lib_src.push_str(
+        "enum Action(S)\n  Keep(state: S)\n  Update(state: S)\n  Label(title: Text, state: S)\nend\n",
+    );
+
+    let main_src = "module Main\nuse Lib\n\n\
+        fn pick(act: Lib.Action(Int)) : Int\n\
+          case act\n\
+            Lib.Update(state: n): n\n\
+            Lib.Keep(state: _) | Lib.Label(title: _, state: _): 0\n\
+          end\n\
+        end\n\n\
+        fn main() : Int\n\
+          pick(Lib.Update(state: 7))\n\
+        end\n";
+
+    let mut sources = SourceMap::new();
+    sources
+        .add_bytes("lib.mo", lib_src.as_bytes())
+        .expect("add lib.mo");
+    sources
+        .add_bytes("main.mo", main_src.as_bytes())
+        .expect("add main.mo");
+    let mut diags = DiagBag::new();
+    let set =
+        load_program_sources(&mut sources, None, &mut diags).expect("load multi-module program");
+    assert!(
+        check_program(Some(&sources), set, &mut diags).is_some(),
+        "unexpected diagnostics: {:?}",
+        diags.items()
+    );
+}

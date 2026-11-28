@@ -1187,6 +1187,7 @@ fn check_program_inner(
                         | "Sqlite.Database"
                         | "Files.File"
                         | "Command.Process"
+                        | "Display.Window"
                         | "ApiTest.App"
                 ) && pt.is_builtin_named(cap_name)
                 {

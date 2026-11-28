@@ -891,6 +891,44 @@ pub(crate) fn lower_cps_application(
                 b.p.expr_call(helper_fn, vec![raw])
             };
         }
+        if is_lib && mod_name.as_deref() == Some("Display") && fn_name == "fake" {
+            let Some(helper_idx) = b.p.program.interfaces.scopes[sym.module.index()]
+                .find_symbol_index(b"encode_events")
+            else {
+                return b
+                    .p
+                    .refuse(ErrorCode::LowerUnfinished, "missing Display helper symbol");
+            };
+            let helper_sym = mo_check::SymRef::new(sym.module, helper_idx);
+            let helper_inst = lower_instance(b.p, helper_sym, &[], None, &[], b.owner, b.depth)?;
+            let helper_fn = b.p.instances[helper_inst].fun.name.clone();
+            let io_prim = Prim::Io(IoOp::Nullary(CoreIoNullaryOp::DisplayFakeRaw));
+            if r.operands.is_empty() {
+                let param_ty = match b.p.core_ty(result) {
+                    Ty::Fn { params, .. } if params.len() == 1 => params[0],
+                    _ => {
+                        return b.p.refuse(
+                            ErrorCode::LowerUnfinished,
+                            "expected unary function type for Display.fake",
+                        );
+                    }
+                };
+                let p_name = b.p.fresh()?;
+                let pv = b.p.expr_var(p_name.clone())?;
+                let encoded = b.p.expr_call(helper_fn, vec![pv])?;
+                let body = b.p.expr_prim(io_prim, vec![encoded])?;
+                return b.p.alloc_expr(Expr::Lam {
+                    params: vec![mo_core::Param {
+                        name: p_name,
+                        ty: param_ty,
+                    }],
+                    body,
+                });
+            }
+            let arg_expr = args[args.len() - 1];
+            let encoded = b.p.expr_call(helper_fn, vec![arg_expr])?;
+            return b.p.expr_prim(io_prim, vec![encoded]);
+        }
 
         let next_depth = b.depth + u32::from(!r.arguments.is_empty());
         let inst = lower_instance(
@@ -1186,6 +1224,33 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Files.lock_exclusive" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FileLockExclusive))),
         "Files.unlock" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FileUnlock))),
         "ReadFiles.open" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ReadFileOpen))),
+        "Display.open_raw" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::DisplayOpenRaw))),
+        "Display.present_raw" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::DisplayPresentRaw))),
+        "Display.poll_events_raw" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::DisplayPollEventsRaw,
+        ))),
+        "Display.size" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::DisplaySize))),
+        "Display.scale_factor" => {
+            Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::DisplayScaleFactor)))
+        }
+        "Display.set_title" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::DisplaySetTitle))),
+        "Display.set_cursor_raw" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::DisplaySetCursorRaw,
+        ))),
+        "Display.measure_text_raw" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::DisplayMeasureTextRaw,
+        ))),
+        "Display.clipboard_get_raw" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::DisplayClipboardGetRaw,
+        ))),
+        "Display.clipboard_set_raw" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::DisplayClipboardSetRaw,
+        ))),
+        "Display.close" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::DisplayClose))),
+        "Display.render_png_raw" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::DisplayRenderPngRaw,
+        ))),
+        "Display.fake_raw" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::DisplayFakeRaw))),
         _ => None,
     }
 }

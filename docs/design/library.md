@@ -659,6 +659,36 @@ results in `lib/command.mo`.
 | `ok?` | Mo | `lib/command.mo` | whether `status == 0` |
 | `Command.replies(exchanges)` | Mo | `lib/command.mo` | encodes `(Spec, Output)` pairs into the length-prefixed `Map(Bytes, Bytes)` table `Command.fake` reads |
 
+## Display
+
+`Display` (`use Display`) renders 2D scenes and native windows on the main thread via `crates/mo-gui` (`tiny-skia` + `cosmic-text` + `winit`/`softbuffer`) and provides deterministic headless `Display.fake` testing.
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `open_raw(title, width, height, min_w, min_h, resizable)` | host | `DISPLAY_OPEN_RAW` | opens a native OS window (or fake headless window), enforcing `MO_LIMIT_WINDOW_DIM` and `MO_LIMIT_OPEN_WINDOWS` |
+| `present_raw(stream)` | host | `DISPLAY_PRESENT_RAW` | decodes a `MODR` v1 draw stream (`MO_LIMIT_DRAW_STREAM_BYTES`), renders into the pixel surface and presents it |
+| `poll_events_raw(timeout)` | host | `DISPLAY_POLL_EVENTS_RAW` | pumps native OS window events up to `timeout` (or pops the next queued fake event) |
+| `size` | host | `DISPLAY_SIZE` | returns the window's logical `(width, height)` |
+| `scale_factor` | host | `DISPLAY_SCALE_FACTOR` | returns the window's DPI scale factor |
+| `set_title(title)` | host | `DISPLAY_SET_TITLE` | updates the OS window title bar |
+| `set_cursor_raw(cursor_id)` | host | `DISPLAY_SET_CURSOR_RAW` | updates the pointer cursor icon |
+| `measure_text_raw(text, font_size, bold, italic, mono)` | host | `DISPLAY_MEASURE_TEXT_RAW` | shapes text with the host `cosmic-text` font system and returns `(width, height)` |
+| `clipboard_get_raw` | host | `DISPLAY_CLIPBOARD_GET_RAW` | reads UTF-8 text from the OS clipboard (or fake window clipboard) |
+| `clipboard_set_raw(text)` | host | `DISPLAY_CLIPBOARD_SET_RAW` | writes UTF-8 text to the OS clipboard (or fake window clipboard) |
+| `close` | host | `DISPLAY_CLOSE` | closes the `Display.Window` handle and frees its open-window slot |
+| `render_png_raw` | host | `DISPLAY_RENDER_PNG_RAW` | encodes the window's last presented `tiny-skia` framebuffer as PNG bytes |
+| `Display.fake_raw(events)` | host | `DISPLAY_FAKE_RAW` | creates a deterministic fake `Display` from encoded binary event records, for spec code only (reference 12.4) |
+| `open(spec)` | Mo | `lib/display.mo` | opens a window from `WindowSpec` and maps errors into `DisplayError` |
+| `present(cmds)` | Mo | `lib/display.mo` | encodes `List(DrawCmd)` into the `MODR` v1 stream and calls `present_raw` |
+| `poll_events(timeout)` | Mo | `lib/display.mo` | calls `poll_events_raw` and decodes valid `Event` records |
+| `set_cursor(cursor)` | Mo | `lib/display.mo` | maps `Cursor` enum variants into cursor IDs |
+| `measure_text(text, font_size, bold, italic, mono)` | Mo | `lib/display.mo` | wraps `measure_text_raw` in `TextMetrics` |
+| `clipboard_get()` | Mo | `lib/display.mo` | maps clipboard read errors into `DisplayError` |
+| `clipboard_set(text)` | Mo | `lib/display.mo` | maps clipboard write errors into `DisplayError` |
+| `render_png()` | Mo | `lib/display.mo` | maps PNG encode errors into `DisplayError` |
+| `Display.fake(events)` | Mo | `lib/display.mo` | encodes `List(Event)` and lowers to `DISPLAY_FAKE_RAW` in spec code |
+| `Display.run_app(spec, initial, on_event, render)` | Mo | `lib/display.mo` | runs the main event-render loop until `CloseRequested` or `Quit(code)` |
+
 ## Json
 
 `Json` (`use Json`) pairs two pure-Rust RFC 8259 codec primitives in

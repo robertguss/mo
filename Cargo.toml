@@ -13,6 +13,7 @@ members = [
     "crates/mo-heap",
     "crates/mo-prim",
     "crates/mo-host",
+    "crates/mo-gui",
     "crates/mo-vm",
     "crates/mo-test",
     "crates/mo-service",
@@ -34,6 +35,7 @@ mo-codegen = { path = "crates/mo-codegen" }
 mo-core = { path = "crates/mo-core" }
 mo-def = { path = "crates/mo-def" }
 mo-heap = { path = "crates/mo-heap" }
+mo-gui = { path = "crates/mo-gui", default-features = false }
 mo-host = { path = "crates/mo-host" }
 mo-lower = { path = "crates/mo-lower" }
 mo-prim = { path = "crates/mo-prim" }
@@ -45,6 +47,8 @@ mo-vm = { path = "crates/mo-vm" }
 
 # External dependencies (single source of truth for version pins and security features)
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
+arboard = { version = "3.7", default-features = false }
+cosmic-text = "0.19"
 getrandom = "0.4"
 hmac = { version = "0.13", features = ["zeroize"] }
 landlock = "0.4"
@@ -61,9 +65,12 @@ scrypt = { version = "0.12", default-features = false }
 seccompiler = { version = "0.5", default-features = false }
 sha2 = { version = "0.11", features = ["zeroize"] }
 signal-hook = "0.3"
+softbuffer = "0.4"
 subtle = "2.6"
 thiserror = "2"
+tiny-skia = "0.12"
 webpki-roots = "1.0"
+winit = "0.30"
 zeroize = "1.9"
 
 [workspace.lints.rust]
@@ -84,3 +91,6 @@ let_underscore_future = "deny"
 or_fun_call = "warn"
 undocumented_unsafe_blocks = "deny"
 large_futures = "warn"
+
+[profile.dev.package.sha2]
+opt-level = 3

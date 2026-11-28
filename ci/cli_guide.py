@@ -25,6 +25,9 @@ flags = {
     "--state-dir": (["."], {"run", "install"}),
     "--name": (["tool"], {"install"}),
     "--bin-dir": (["bin"], {"install"}),
+    "--app": ([], {"install"}),
+    "--standalone": ([], {"install"}),
+    "--icon": (["icon.png"], {"install"}),
     "--port": (["0"], {"serve"}),
     "--bind": (["127.0.0.1"], {"serve"}),
     "--workers": (["4"], {"serve"}),
@@ -987,3 +990,35 @@ def install_command(binary):
         assert b"E1404" in run(binary, ["install", "examples/greet.mo", "--bin-dir", str(bin_dir),
                                         "--name", "symtool"], 1).stderr
         assert run(binary, ["install", "examples/greet.mo", "--name", "../bad"], 2).returncode == 2
+
+        # 4. Desktop --app [--standalone] [--icon PATH] packaging and validation.
+        app_dest = folder / "desktop-app"
+        bad_icon = folder / "not-a-png.txt"
+        bad_icon.write_text("not png bytes")
+        assert b"--standalone requires --app" in run(
+            binary, ["install", "examples/greet.mo", "--standalone"], 2
+        ).stderr
+        assert b"--icon requires --app" in run(
+            binary, ["install", "examples/greet.mo", "--icon", str(bad_icon)], 2
+        ).stderr
+        assert b"E1404" in run(
+            binary, ["install", "examples/greet.mo", "--app", "--icon", str(bad_icon),
+                     "--bin-dir", str(app_dest)], 1
+        ).stderr
+        ok_icon = folder / "ok.png"
+        ok_icon.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x01\x00\x00\x00\x01\x00")
+        app_res = run(
+            binary,
+            ["install", "examples/greet.mo", "--app", "--standalone", "--name", "greetapp",
+             "--icon", str(ok_icon), "--bin-dir", str(app_dest)],
+            0,
+        )
+        assert b"installed " in app_res.stdout
+        assert (app_dest / "applications" / "greetapp.desktop").exists()
+        assert (app_dest / "icons" / "greetapp.png").exists()
+        assert (app_dest / ".mo-libexec" / "greetapp.bc").exists()
+        assert (app_dest / ".mo-libexec" / "mo").exists()
+        standalone_ran = subprocess.run(
+            [str(app_dest / "greetapp"), "Desktop"], cwd=other_cwd, capture_output=True, timeout=30
+        )
+        assert standalone_ran.returncode == 0 and standalone_ran.stdout == b"Hello, Desktop!\n", standalone_ran

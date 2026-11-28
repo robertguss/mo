@@ -1,0 +1,20 @@
+[package]
+name = "mo-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["windowing"]
+windowing = ["dep:winit", "dep:softbuffer", "dep:arboard"]
+
+[dependencies]
+cosmic-text.workspace = true
+tiny-skia.workspace = true
+thiserror.workspace = true
+winit = { workspace = true, optional = true }
+softbuffer = { workspace = true, optional = true }
+arboard = { workspace = true, optional = true }
+
+[lints]
+workspace = true

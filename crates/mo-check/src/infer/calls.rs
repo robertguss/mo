@@ -690,6 +690,8 @@ impl<'a> InferState<'a> {
                 "Files"
             } else if ty_name == "Command.Process" {
                 "Command"
+            } else if ty_name == "Display.Window" {
+                "Display"
             } else {
                 ty_name.as_str()
             };
@@ -981,6 +983,14 @@ impl<'a> InferState<'a> {
                     (Some("Network"), "recorded_calls")
                         | (Some("Sqlite"), "stats" | "reset_stats")
                         | (Some("Command"), "kill")
+                        | (
+                            Some("Display"),
+                            "close"
+                                | "clipboard_get"
+                                | "clipboard_get_raw"
+                                | "render_png"
+                                | "render_png_raw"
+                        )
                 )
             {
                 return true;
@@ -997,6 +1007,11 @@ impl<'a> InferState<'a> {
                     | "Sqlite.stats"
                     | "Sqlite.reset_stats"
                     | "Command.kill"
+                    | "Display.close"
+                    | "Display.clipboard_get"
+                    | "Display.clipboard_get_raw"
+                    | "Display.render_png"
+                    | "Display.render_png_raw"
             )
         )
     }

@@ -2,11 +2,13 @@
 
 //! Capability abstraction and real/fake implementations (`Args`, `Env`, `Console`,
 //! `Files`, `ReadFiles`, `Files.File`, `Clock`, `Random`, `SecureRandom`,
-//! `Network`, `Connection`, `Sqlite`, `Sqlite.Database`, `Command`).
+//! `Network`, `Connection`, `Sqlite`, `Sqlite.Database`, `Command`, `Display`,
+//! `Display.Window`).
 
 mod clock_random;
 mod command;
 pub mod confine;
+mod display;
 mod fake_files;
 mod files_common;
 mod network;
@@ -133,6 +135,8 @@ pub enum FakeCapInit {
     Sqlite(Option<Value>),
     /// `Command` capability backed by a `Map Bytes Bytes` value.
     Command(Value),
+    /// `Display` capability backed by a `List Bytes` scripted event value.
+    Display(Value),
 }
 
 /// Real I/O handles and OS context for a process.
@@ -153,6 +157,8 @@ pub struct HostContext {
     open_connections: Rc<Cell<u32>>,
     open_databases: Rc<Cell<u32>>,
     open_processes: Rc<Cell<u32>>,
+    open_windows: Rc<Cell<u32>>,
+    display_manager: Rc<RefCell<mo_gui::DisplayManager>>,
     allowed_hosts: Option<Vec<network::TargetRule>>,
     read_only_sandbox: bool,
     started: bool,
@@ -177,6 +183,8 @@ impl HostContext {
             open_connections: Rc::new(Cell::new(0)),
             open_databases: Rc::new(Cell::new(0)),
             open_processes: Rc::new(Cell::new(0)),
+            open_windows: Rc::new(Cell::new(0)),
+            display_manager: Rc::new(RefCell::new(mo_gui::DisplayManager::new())),
             allowed_hosts: None,
             read_only_sandbox: false,
             started: false,
@@ -246,6 +254,8 @@ impl HostContext {
             open_connections: Rc::new(Cell::new(0)),
             open_databases: Rc::new(Cell::new(0)),
             open_processes: Rc::new(Cell::new(0)),
+            open_windows: Rc::new(Cell::new(0)),
+            display_manager: Rc::new(RefCell::new(mo_gui::DisplayManager::new())),
             allowed_hosts: None,
             read_only_sandbox: false,
             started: false,
@@ -296,6 +306,10 @@ impl HostContext {
         self.open_databases.get()
     }
 
+    pub fn open_windows(&self) -> u32 {
+        self.open_windows.get()
+    }
+
     fn ensure_started(&mut self) {
         if !self.started {
             #[cfg(unix)]
@@ -341,7 +355,11 @@ impl HostContext {
         if self.read_only_sandbox
             && matches!(
                 cap,
-                Capability::Files | Capability::Sqlite | Capability::Command
+                Capability::Files
+                    | Capability::Sqlite
+                    | Capability::Command
+                    | Capability::Display
+                    | Capability::Window
             )
         {
             return Err(HostError::UnimplementedCapability(cap));
@@ -393,6 +411,9 @@ impl HostContext {
                 let root_fd = self.ensure_root_fd()?;
                 command::make_real_command(heap, &open_folders, root_fd.as_fd(), ty)
             }
+            Capability::Display => {
+                display::make_real_display(heap, ty, Rc::clone(&self.display_manager))
+            }
             other => Err(HostError::UnimplementedCapability(other)),
         }
     }
@@ -442,6 +463,9 @@ impl HostContext {
             FakeCapInit::Network(peers) => network::network_fake(heap, ty, peers),
             FakeCapInit::Sqlite(map) => sqlite::sqlite_fake(heap, ty, map.as_ref()),
             FakeCapInit::Command(replies) => command::command_fake(heap, ty, replies),
+            FakeCapInit::Display(events) => {
+                display::display_fake(heap, ty, &events, Rc::clone(&self.display_manager))
+            }
         }
     }
 
@@ -716,6 +740,29 @@ impl HostContext {
                     open_folders: &self.open_folders,
                     open_processes: &self.open_processes,
                 },
+                op,
+                result_ty,
+                args,
+            ),
+
+            // Display & Display.Window (13 ops)
+            HostOpId::DisplayOpenRaw
+            | HostOpId::DisplayPresentRaw
+            | HostOpId::DisplayPollEventsRaw
+            | HostOpId::DisplaySize
+            | HostOpId::DisplayScaleFactor
+            | HostOpId::DisplaySetTitle
+            | HostOpId::DisplaySetCursorRaw
+            | HostOpId::DisplayMeasureTextRaw
+            | HostOpId::DisplayClipboardGetRaw
+            | HostOpId::DisplayClipboardSetRaw
+            | HostOpId::DisplayClose
+            | HostOpId::DisplayRenderPngRaw
+            | HostOpId::DisplayFakeRaw => display::call_display(
+                heap,
+                types,
+                &self.display_manager,
+                &self.open_windows,
                 op,
                 result_ty,
                 args,

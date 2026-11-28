@@ -17,7 +17,7 @@ namespace MoCore
 
 /-- The capability types of reference section 11.1. -/
 inductive Cap where
-  | console | files | readFiles | clock | random | args | env | network | connection | sqlite | database | command | secureRandom | file | process
+  | console | files | readFiles | clock | random | args | env | network | connection | sqlite | database | command | secureRandom | file | process | display | window
   deriving DecidableEq, Repr, Inhabited
 
 /-- Core types.
@@ -166,6 +166,7 @@ def Cap.name : Cap → String
   | .network => "Network" | .connection => "Connection"
   | .sqlite => "Sqlite" | .database => "Sqlite.Database" | .command => "Command"
   | .secureRandom => "SecureRandom" | .file => "Files.File" | .process => "Command.Process"
+  | .display => "Display" | .window => "Display.Window"
 
 mutual
 /-- A type written as Mo writes it, used to name instantiated functions such
@@ -393,10 +394,13 @@ inductive IoOp where
   | secureRandomBytes
   | writeBytes | rename | fileOpen | fileReadAt | fileWriteAt | fileSize | fileTruncate | fileSync
   | fileLockShared | fileLockExclusive | fileUnlock | readFileOpen
+  | displayOpenRaw | displayPresentRaw | displayPollEventsRaw | displaySize | displayScaleFactor
+  | displaySetTitle | displaySetCursorRaw | displayMeasureTextRaw | displayClipboardGetRaw
+  | displayClipboardSetRaw | displayClose | displayRenderPngRaw
   /-- Fake constructors: only spec code may allocate these handles. -/
   | consoleFake | consoleFakeInput | filesInMemory | clockFixed | randomSeeded | argsOf | envOf
   | networkFake | networkFakeScripted | networkRecordedCalls
-  | sqliteFake | commandFake | secureRandomSeeded
+  | sqliteFake | commandFake | secureRandomSeeded | displayFakeRaw
   deriving DecidableEq, Repr, Inhabited
 
 inductive SimOp where
@@ -685,6 +689,21 @@ def IoOp.sig : IoOp → List Ty × Ty
   | .fileLockExclusive => ([.cap .file], .result .unit .fileError)
   | .fileUnlock => ([.cap .file], .result .unit .fileError)
   | .readFileOpen => ([.cap .readFiles, .text], .result (.cap .file) .fileError)
+  | .displayOpenRaw =>
+    ([.cap .display, .text, .int, .int, .int, .int, .bool], .result (.cap .window) .text)
+  | .displayPresentRaw => ([.cap .window, .bytes], .result .unit .text)
+  | .displayPollEventsRaw => ([.cap .window, .duration], .result (.list .bytes) .text)
+  | .displaySize => ([.cap .window], .tuple [.int, .int])
+  | .displayScaleFactor => ([.cap .window], .float)
+  | .displaySetTitle => ([.cap .window, .text], .result .unit .text)
+  | .displaySetCursorRaw => ([.cap .window, .int], .result .unit .text)
+  | .displayMeasureTextRaw =>
+    ([.cap .window, .text, .float, .bool, .bool, .bool], .tuple [.float, .float])
+  | .displayClipboardGetRaw => ([.cap .window], .result .text .text)
+  | .displayClipboardSetRaw => ([.cap .window, .text], .result .unit .text)
+  | .displayClose => ([.cap .window], .unit)
+  | .displayRenderPngRaw => ([.cap .window], .result .bytes .text)
+  | .displayFakeRaw => ([.list .bytes], .cap .display)
 
 def SimOp.sig : SimOp → List Ty × Ty
   | .start _ => ([.time], .simulation)
@@ -886,7 +905,7 @@ def Prim.specOnly : Prim → Bool
   | .io .consoleFake | .io .consoleFakeInput | .io .filesInMemory | .io .clockFixed
   | .io .randomSeeded | .io .argsOf | .io .envOf
   | .io .networkFake | .io .networkFakeScripted | .io .networkRecordedCalls
-  | .io .sqliteFake | .io .commandFake | .io .secureRandomSeeded => true
+  | .io .sqliteFake | .io .commandFake | .io .secureRandomSeeded | .io .displayFakeRaw => true
   | _ => false
 
 /-! ## Lookups -/

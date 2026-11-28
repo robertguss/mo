@@ -21,6 +21,10 @@ path = "src/bin/test_deadline.rs"
 name = "mo-test-cli"
 path = "src/bin/test_cli.rs"
 
+[features]
+default = ["gui"]
+gui = ["mo-host/gui"]
+
 [dependencies]
 mo-base.workspace = true
 mo-bytecode.workspace = true

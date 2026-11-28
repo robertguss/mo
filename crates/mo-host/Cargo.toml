@@ -4,10 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["gui"]
+gui = ["mo-gui/windowing"]
+
 [dependencies]
 getrandom.workspace = true
 mo-bytecode.workspace = true
 mo-def.workspace = true
+mo-gui.workspace = true
 mo-heap.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true

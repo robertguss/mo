@@ -641,8 +641,34 @@ def valueText : Value → String
 def statePairs (es : List (Value × Value)) : List (String × String) :=
   es.map fun (k, v) => (valueText k, valueText v)
 
-/-- Operations on one state. The dispatcher below selects real or fake state. -/
-def evalHostIoOp (op : IoOp) (vs : List Value) (w : World) : Outcome :=
+/-- Host-capability operations outside `mocore`'s small-step model return an `outside` message. -/
+def IoOp.unmodeled? : IoOp → Option String
+  | .connect | .connectSecure | .allowHosts | .send | .receive
+  | .networkFake | .networkFakeScripted | .networkRecordedCalls =>
+    some "Network is not modeled by mocore"
+  | .sqliteOpen | .sqliteFake | .sqliteRun | .sqliteQuery | .sqliteExecuteRaw
+  | .sqliteStatsRaw | .sqliteResetStatsRaw =>
+    some "Sqlite is not modeled by mocore"
+  | .commandRunRaw | .commandWithin | .commandAllowPrograms | .commandFake
+  | .commandAllowLoopback | .commandSpawnRaw | .commandProcessPid
+  | .commandProcessAlive | .commandProcessKillRaw | .commandProcessWaitRaw
+  | .commandProcessPollRaw =>
+    some "Command is not modeled by mocore"
+  | .secureRandomBytes | .secureRandomSeeded =>
+    some "SecureRandom is not modeled by mocore"
+  | .writeBytes | .rename | .fileOpen | .fileReadAt | .fileWriteAt
+  | .fileSize | .fileTruncate | .fileSync
+  | .fileLockShared | .fileLockExclusive | .fileUnlock | .readFileOpen =>
+    some "Files binary handles are not modeled by mocore"
+  | .displayOpenRaw | .displayPresentRaw | .displayPollEventsRaw | .displaySize
+  | .displayScaleFactor | .displaySetTitle | .displaySetCursorRaw
+  | .displayMeasureTextRaw | .displayClipboardGetRaw | .displayClipboardSetRaw
+  | .displayClose | .displayRenderPngRaw | .displayFakeRaw =>
+    some "Display is not modeled by mocore"
+  | _ => none
+
+/-- Operations modeled directly on one `World` state. -/
+def evalModeledHostIoOp (op : IoOp) (vs : List Value) (w : World) : Outcome :=
   match op, vs with
   | .consoleFake, [] => newFake .console {} w
   | .consoleFakeInput, [.list lines] => newFake .console { stdin := lines.map valueText } w
@@ -838,24 +864,13 @@ def evalHostIoOp (op : IoOp) (vs : List Value) (w : World) : Outcome :=
           | none => outside "Random exhausted its period" w
       else outside "Random.int needs low below high" w
     | none => wrongArgs "Random.int"
-  | .connect, _ | .connectSecure, _ | .allowHosts, _ | .send, _ | .receive, _
-  | .networkFake, _ | .networkFakeScripted, _ | .networkRecordedCalls, _ =>
-    outside "Network is not modeled by mocore" w
-  | .sqliteOpen, _ | .sqliteFake, _ | .sqliteRun, _ | .sqliteQuery, _ | .sqliteExecuteRaw, _
-  | .sqliteStatsRaw, _ | .sqliteResetStatsRaw, _ =>
-    outside "Sqlite is not modeled by mocore" w
-  | .commandRunRaw, _ | .commandWithin, _ | .commandAllowPrograms, _ | .commandFake, _
-  | .commandAllowLoopback, _ | .commandSpawnRaw, _ | .commandProcessPid, _
-  | .commandProcessAlive, _ | .commandProcessKillRaw, _ | .commandProcessWaitRaw, _
-  | .commandProcessPollRaw, _ =>
-    outside "Command is not modeled by mocore" w
-  | .secureRandomBytes, _ | .secureRandomSeeded, _ =>
-    outside "SecureRandom is not modeled by mocore" w
-  | .writeBytes, _ | .rename, _ | .fileOpen, _ | .fileReadAt, _ | .fileWriteAt, _
-  | .fileSize, _ | .fileTruncate, _ | .fileSync, _
-  | .fileLockShared, _ | .fileLockExclusive, _ | .fileUnlock, _ | .readFileOpen, _ =>
-    outside "Files binary handles are not modeled by mocore" w
   | _, _ => wrongArgs "capability primitive"
+
+/-- Operations on one state. The dispatcher below selects real or fake state. -/
+def evalHostIoOp (op : IoOp) (vs : List Value) (w : World) : Outcome :=
+  match op.unmodeled? with
+  | some msg => outside msg w
+  | none => evalModeledHostIoOp op vs w
 
 /-- A derived handle retains the selected fake's identity. Ordinary returned
 values are snapshots; they do not contain references back into its state. -/

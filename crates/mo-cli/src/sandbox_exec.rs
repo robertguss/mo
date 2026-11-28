@@ -102,6 +102,12 @@ fn check_sandbox_manifest(
             Capability::Command => {
                 return Err("Command capability is forbidden in mo sandbox-run".to_string());
             }
+            Capability::Display => {
+                return Err("Display capability is forbidden in mo sandbox-run".to_string());
+            }
+            Capability::Window => {
+                return Err("Display.Window capability is forbidden in mo sandbox-run".to_string());
+            }
             Capability::Env => {
                 return Err("Env capability is forbidden in mo sandbox-run".to_string());
             }

@@ -644,6 +644,11 @@ impl<'a, 'd> Preparation<'a, 'd> {
                 let target = self.interfaces.scope(cmd_alias.module);
                 target.library && target.name.as_deref() == Some("Command")
             })
+        } else if name_node.kind == SyntaxKind::CapName && name_text == b"Display" {
+            scope.find_alias(b"Display").is_some_and(|disp_alias| {
+                let target = self.interfaces.scope(disp_alias.module);
+                target.library && target.name.as_deref() == Some("Display")
+            })
         } else {
             false
         };
@@ -769,24 +774,29 @@ impl<'a, 'd> Preparation<'a, 'd> {
                 ty_name = Some(builtin_name.to_owned());
                 arity = builtin_arity;
             }
-            if ty_name.is_none() && name_text == b"Command" {
+            if ty_name.is_none() && (name_text == b"Command" || name_text == b"Display") {
+                let lib_name = if name_text == b"Command" {
+                    "Command"
+                } else {
+                    "Display"
+                };
                 match self.owner.module() {
                     None => {
-                        ty_name = Some("Command".to_owned());
+                        ty_name = Some(lib_name.to_owned());
                     }
                     Some(mod_id) => {
                         let scope = self.interfaces.scope(mod_id);
-                        if scope.library && scope.name.as_deref() == Some("Command") {
-                            ty_name = Some("Command".to_owned());
+                        if scope.library && scope.name.as_deref() == Some(lib_name) {
+                            ty_name = Some(lib_name.to_owned());
                         } else if let Some(used) = scope.find_alias(name_text) {
                             let target = self.interfaces.scope(used.module);
-                            if target.library && target.name.as_deref() == Some("Command") {
+                            if target.library && target.name.as_deref() == Some(lib_name) {
                                 let orig = used.origin;
                                 let orig_span = used.origin_span;
                                 if !self.use_origin(name_node.span, orig, orig_span) {
                                     return None;
                                 }
-                                ty_name = Some("Command".to_owned());
+                                ty_name = Some(lib_name.to_owned());
                             }
                         }
                     }
@@ -845,6 +855,37 @@ impl<'a, 'd> Preparation<'a, 'd> {
                         } else if let Some(used) = scope.find_alias(lhs) {
                             let target = self.interfaces.scope(used.module);
                             if target.library && target.name.as_deref() == Some("Command") {
+                                let orig = used.origin;
+                                let orig_span = used.origin_span;
+                                if !self.use_origin(name_node.span, orig, orig_span) {
+                                    return None;
+                                }
+                                ty_name = Some(resolved_name.to_owned());
+                            }
+                        }
+                    }
+                }
+            } else if rhs == b"Display" || rhs == b"Window" {
+                let resolved_name = if rhs == b"Window" {
+                    "Display.Window"
+                } else {
+                    "Display"
+                };
+                match self.owner.module() {
+                    None if lhs == b"Display" => {
+                        ty_name = Some(resolved_name.to_owned());
+                    }
+                    None => {}
+                    Some(mod_id) => {
+                        let scope = self.interfaces.scope(mod_id);
+                        if scope.library
+                            && scope.name.as_deref() == Some("Display")
+                            && lhs == b"Display"
+                        {
+                            ty_name = Some(resolved_name.to_owned());
+                        } else if let Some(used) = scope.find_alias(lhs) {
+                            let target = self.interfaces.scope(used.module);
+                            if target.library && target.name.as_deref() == Some("Display") {
                                 let orig = used.origin;
                                 let orig_span = used.origin_span;
                                 if !self.use_origin(name_node.span, orig, orig_span) {

@@ -55,7 +55,10 @@ enum mo_core_cap_tag {
     MO_CORE_CAP_DATABASE,
     MO_CORE_CAP_COMMAND,
     MO_CORE_CAP_SECURE_RANDOM,
-    MO_CORE_CAP_FILE
+    MO_CORE_CAP_FILE,
+    MO_CORE_CAP_PROCESS,
+    MO_CORE_CAP_DISPLAY,
+    MO_CORE_CAP_WINDOW
 };
 struct mo_core_cap {
     enum mo_core_cap_tag tag;

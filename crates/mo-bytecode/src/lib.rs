@@ -158,10 +158,12 @@ pub enum Capability {
     SecureRandom = 13,
     File = 14,
     Process = 15,
+    Display = 16,
+    Window = 17,
 }
 
 impl Capability {
-    pub const COUNT: usize = 16;
+    pub const COUNT: usize = 18;
 
     pub const fn from_u32(v: u32) -> Option<Self> {
         match v {
@@ -181,6 +183,8 @@ impl Capability {
             13 => Some(Self::SecureRandom),
             14 => Some(Self::File),
             15 => Some(Self::Process),
+            16 => Some(Self::Display),
+            17 => Some(Self::Window),
             _ => None,
         }
     }
@@ -203,6 +207,8 @@ impl Capability {
             Self::SecureRandom => "SecureRandom",
             Self::File => "Files.File",
             Self::Process => "Command.Process",
+            Self::Display => "Display",
+            Self::Window => "Display.Window",
         }
     }
 }

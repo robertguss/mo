@@ -164,6 +164,9 @@ pub struct Cli {
     pub state_dir: Option<Vec<u8>>,
     pub install_name: Option<Vec<u8>>,
     pub bin_dir: Option<Vec<u8>>,
+    pub install_app: bool,
+    pub install_standalone: bool,
+    pub install_icon: Option<Vec<u8>>,
     pub stdin_mode: bool,
     pub emit_tests: bool,
     pub read_only: bool,
@@ -227,6 +230,9 @@ impl Default for Cli {
             state_dir: None,
             install_name: None,
             bin_dir: None,
+            install_app: false,
+            install_standalone: false,
+            install_icon: None,
             stdin_mode: false,
             emit_tests: false,
             read_only: false,
@@ -554,6 +560,9 @@ enum FlagId {
     ReadOnly,
     AllowHosts,
     Timeout,
+    App,
+    Standalone,
+    Icon,
 }
 
 impl FlagId {
@@ -1019,6 +1028,33 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         commands: cmd_mask(&[Command::Install]),
     },
     FlagSpec {
+        id: FlagId::App,
+        name: b"--app",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Install]),
+    },
+    FlagSpec {
+        id: FlagId::Standalone,
+        name: b"--standalone",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Install]),
+    },
+    FlagSpec {
+        id: FlagId::Icon,
+        name: b"--icon",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Text,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Install]),
+    },
+    FlagSpec {
         id: FlagId::Stdin,
         name: b"--stdin",
         prefix: false,
@@ -1131,6 +1167,9 @@ fn set_flag(
             out.install_name = op_bytes();
         }
         FlagId::BinDir => out.bin_dir = op_bytes(),
+        FlagId::App => out.install_app = true,
+        FlagId::Standalone => out.install_standalone = true,
+        FlagId::Icon => out.install_icon = op_bytes(),
         FlagId::Stdin => out.stdin_mode = true,
         FlagId::Bind => {
             if !is_valid_ipv4(op_slice) {
@@ -1661,6 +1700,16 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             None,
         ));
     }
+    if out.install_standalone && !out.install_app {
+        return Err(refuse(
+            "--standalone requires --app",
+            Some(b"--standalone"),
+            None,
+        ));
+    }
+    if out.install_icon.is_some() && !out.install_app {
+        return Err(refuse("--icon requires --app", Some(b"--icon"), None));
+    }
     if out.json && out.emit != EmitKind::None {
         return Err(refuse(
             "--json and --emit cannot be combined",
@@ -1795,6 +1844,15 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
             "SECONDS",
             "wall-clock timeout in seconds for sandbox-run (1..3600)",
         ),
+        FlagId::App => (
+            "",
+            "package as a native desktop app bundle (.app on macOS, .desktop on Linux)",
+        ),
+        FlagId::Standalone => (
+            "",
+            "bundle the mo runtime inside the --app package for standalone launch",
+        ),
+        FlagId::Icon => ("PATH", "PNG icon file path for --app bundle packaging"),
     }
 }
 
@@ -1862,7 +1920,7 @@ fn command_help_summary(command: Command) -> (&'static str, &'static str) {
         ),
         Command::Install => (
             "usage: mo install [FLAGS] FILE",
-            "Compile a Mo program to bytecode and install an executable launcher.",
+            "Compile a Mo program to bytecode and install an executable or desktop app.",
         ),
         Command::Index => (
             "usage: mo index [FLAGS] FILE",

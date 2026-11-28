@@ -209,7 +209,7 @@ mod tests {
 
     #[test]
     fn pin_hostop_and_simop_counts_and_boundaries() {
-        assert_eq!(HOSTOP_COUNT, 74);
+        assert_eq!(HOSTOP_COUNT, 87);
         assert_eq!(HostOpId::ArgsList as u32, 0);
         assert_eq!(HostOpId::ConsoleFakeInput as u32, 10);
         assert_eq!(HostOpId::FilesSync as u32, 58);
@@ -224,7 +224,9 @@ mod tests {
         assert_eq!(HostOpId::CommandAllowLoopback as u32, 67);
         assert_eq!(HostOpId::CommandProcessWaitRaw as u32, 72);
         assert_eq!(HostOpId::CommandProcessPollRaw as u32, 73);
-        assert_eq!(HostOpId::from_u32(74), None);
+        assert_eq!(HostOpId::DisplayOpenRaw as u32, 74);
+        assert_eq!(HostOpId::DisplayFakeRaw as u32, 86);
+        assert_eq!(HostOpId::from_u32(87), None);
 
         let args_list = HostOpId::ArgsList.info();
         assert_eq!(args_list.module, "Args");
@@ -367,7 +369,7 @@ mod tests {
         assert_eq!(CoreListNullaryOp::ALL.len(), 17);
         assert_eq!(CoreMapNullaryOp::ALL.len(), 11);
         assert_eq!(CoreSetOp::ALL.len(), 11);
-        assert_eq!(CoreIoNullaryOp::ALL.len(), 62);
+        assert_eq!(CoreIoNullaryOp::ALL.len(), 75);
 
         // Verify round-trip wire_name <-> from_wire_name on every family.
         for &op in CoreTypedOp::ALL {

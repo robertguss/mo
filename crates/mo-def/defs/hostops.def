@@ -128,6 +128,20 @@ HOSTOP(COMMAND_PROCESS_KILL_RAW, "Command", "kill_raw",           "fn(Command.Pr
 HOSTOP(COMMAND_PROCESS_WAIT_RAW, "Command", "wait_raw",           "fn(Command.Process, Duration) : Result((Int, Bytes, Bytes), Text)",       "bb", "timeout below 1ms or above 1 hour", false)
 HOSTOP(COMMAND_PROCESS_POLL_RAW, "Command", "poll_output_raw",    "fn(Command.Process, Int) : Result((Bytes, Bytes, Bool, Int), Text)",       "bb", "max_bytes must be between 1 and 4194304", false)
 
+HOSTOP(DISPLAY_OPEN_RAW,          "Display", "open_raw",          "fn(Display, Text, Int, Int, Int, Int, Bool) : Result(Display.Window, Text)", "bbbbbbb", "invalid window dimensions; too many windows open at once", false)
+HOSTOP(DISPLAY_PRESENT_RAW,       "Display", "present_raw",       "fn(Display.Window, Bytes) : Result(Unit, Text)",                             "bb",      "draw stream exceeds limit", false)
+HOSTOP(DISPLAY_POLL_EVENTS_RAW,   "Display", "poll_events_raw",   "fn(Display.Window, Duration) : Result(List(Bytes), Text)",                   "bb",      "negative wait duration", false)
+HOSTOP(DISPLAY_SIZE,              "Display", "size",              "fn(Display.Window) : (Int, Int)",                                            "b",       "", false)
+HOSTOP(DISPLAY_SCALE_FACTOR,      "Display", "scale_factor",      "fn(Display.Window) : Float",                                                 "b",       "", false)
+HOSTOP(DISPLAY_SET_TITLE,         "Display", "set_title",         "fn(Display.Window, Text) : Result(Unit, Text)",                              "bb",      "", false)
+HOSTOP(DISPLAY_SET_CURSOR_RAW,    "Display", "set_cursor_raw",    "fn(Display.Window, Int) : Result(Unit, Text)",                               "bb",      "", false)
+HOSTOP(DISPLAY_MEASURE_TEXT_RAW,  "Display", "measure_text_raw",  "fn(Display.Window, Text, Float, Bool, Bool, Bool) : (Float, Float)",         "bbbbbb",  "", false)
+HOSTOP(DISPLAY_CLIPBOARD_GET_RAW, "Display", "clipboard_get_raw", "fn(Display.Window) : Result(Text, Text)",                                    "b",       "", false)
+HOSTOP(DISPLAY_CLIPBOARD_SET_RAW, "Display", "clipboard_set_raw", "fn(Display.Window, Text) : Result(Unit, Text)",                              "bb",      "", false)
+HOSTOP(DISPLAY_CLOSE,             "Display", "close",             "fn(Display.Window)",                                                         "b",       "", false)
+HOSTOP(DISPLAY_RENDER_PNG_RAW,    "Display", "render_png_raw",    "fn(Display.Window) : Result(Bytes, Text)",                                   "b",       "", false)
+HOSTOP(DISPLAY_FAKE_RAW,          "Display", "fake_raw",          "fn(List(Bytes)) : Display",                                                  "o",       "", true)
+
 #undef HOSTOP
 
 /* Runtime-owned store capability. No Mo type, signature or bytecode operation:

@@ -212,6 +212,8 @@ fn make_type(p: &mut Lowering<'_>, source_id: TypeId, args: &[TyId]) -> LowerRes
                     "SecureRandom" => Ty::Cap(Cap::SecureRandom),
                     "Files.File" => Ty::Cap(Cap::File),
                     "Command.Process" => Ty::Cap(Cap::Process),
+                    "Display" => Ty::Cap(Cap::Display),
+                    "Display.Window" => Ty::Cap(Cap::Window),
                     _ => {
                         return p.refuse(
                             ErrorCode::LowerUnfinished,

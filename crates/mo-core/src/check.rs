@@ -1294,6 +1294,7 @@ impl<'a> Checker<'a> {
 
     fn io_sig(&mut self, op: IoOp) -> Signature {
         let s_int = self.scalar(TyTag::Int);
+        let s_float = self.scalar(TyTag::Float);
         let s_bool = self.scalar(TyTag::Bool);
         let s_text = self.scalar(TyTag::Text);
         let s_bytes = self.scalar(TyTag::Bytes);
@@ -1667,6 +1668,84 @@ impl<'a> Checker<'a> {
                     let fh = self.cap_ty(Cap::File);
                     let res = self.binary(TyTag::Result, fh, s_ferr);
                     self.sig2(res, rf, s_text)
+                }
+                CoreIoNullaryOp::DisplayOpenRaw => {
+                    let disp = self.cap_ty(Cap::Display);
+                    let win = self.cap_ty(Cap::Window);
+                    let res = self.binary(TyTag::Result, win, s_text);
+                    Signature {
+                        ret: res,
+                        args: SigArgs::Selected(vec![
+                            disp, s_text, s_int, s_int, s_int, s_int, s_bool,
+                        ]),
+                        count: 7,
+                        spec: false,
+                    }
+                }
+                CoreIoNullaryOp::DisplayPresentRaw => {
+                    let win = self.cap_ty(Cap::Window);
+                    let res = self.binary(TyTag::Result, s_unit, s_text);
+                    self.sig2(res, win, s_bytes)
+                }
+                CoreIoNullaryOp::DisplayPollEventsRaw => {
+                    let win = self.cap_ty(Cap::Window);
+                    let lb = self.unary(TyTag::List, s_bytes);
+                    let res = self.binary(TyTag::Result, lb, s_text);
+                    self.sig2(res, win, s_dur)
+                }
+                CoreIoNullaryOp::DisplaySize => {
+                    let win = self.cap_ty(Cap::Window);
+                    let tup = self.binary(TyTag::Tuple, s_int, s_int);
+                    self.sig1(tup, win)
+                }
+                CoreIoNullaryOp::DisplayScaleFactor => {
+                    let win = self.cap_ty(Cap::Window);
+                    self.sig1(s_float, win)
+                }
+                CoreIoNullaryOp::DisplaySetTitle => {
+                    let win = self.cap_ty(Cap::Window);
+                    let res = self.binary(TyTag::Result, s_unit, s_text);
+                    self.sig2(res, win, s_text)
+                }
+                CoreIoNullaryOp::DisplaySetCursorRaw => {
+                    let win = self.cap_ty(Cap::Window);
+                    let res = self.binary(TyTag::Result, s_unit, s_text);
+                    self.sig2(res, win, s_int)
+                }
+                CoreIoNullaryOp::DisplayMeasureTextRaw => {
+                    let win = self.cap_ty(Cap::Window);
+                    let tup = self.binary(TyTag::Tuple, s_float, s_float);
+                    Signature {
+                        ret: tup,
+                        args: SigArgs::Selected(vec![win, s_text, s_float, s_bool, s_bool, s_bool]),
+                        count: 6,
+                        spec: false,
+                    }
+                }
+                CoreIoNullaryOp::DisplayClipboardGetRaw => {
+                    let win = self.cap_ty(Cap::Window);
+                    let res = self.binary(TyTag::Result, s_text, s_text);
+                    self.sig1(res, win)
+                }
+                CoreIoNullaryOp::DisplayClipboardSetRaw => {
+                    let win = self.cap_ty(Cap::Window);
+                    let res = self.binary(TyTag::Result, s_unit, s_text);
+                    self.sig2(res, win, s_text)
+                }
+                CoreIoNullaryOp::DisplayClose => {
+                    let win = self.cap_ty(Cap::Window);
+                    self.sig1(s_unit, win)
+                }
+                CoreIoNullaryOp::DisplayRenderPngRaw => {
+                    let win = self.cap_ty(Cap::Window);
+                    let res = self.binary(TyTag::Result, s_bytes, s_text);
+                    self.sig1(res, win)
+                }
+                CoreIoNullaryOp::DisplayFakeRaw => {
+                    spec = true;
+                    let disp = self.cap_ty(Cap::Display);
+                    let lb = self.unary(TyTag::List, s_bytes);
+                    self.sig1(disp, lb)
                 }
             },
         };

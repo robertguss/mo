@@ -1595,6 +1595,7 @@ impl<'a> InferState<'a> {
         &mut self,
         data_id: DataSigId,
         ty: TypeId,
+        syntax: NodeId,
         out_patterns: &mut Vec<CheckedPattern>,
     ) -> Option<Vec<CheckedPatternId>> {
         for i in 0..self.pattern_defaults.len() {
@@ -1605,23 +1606,16 @@ impl<'a> InferState<'a> {
                 return Some(self.pattern_defaults[i].2.clone());
             }
         }
-        let (field_count, data_sym) = {
-            let d = &self.signatures.data[data_id.index()];
-            (d.fields.len(), d.symbol)
-        };
+        let field_count = self.signatures.data[data_id.index()].fields.len();
         if !self.charge_arena(1, 32) || !self.charge_arena(field_count, SIZEOF_PTR) {
             return None;
         }
         let mut defaults = Vec::with_capacity(field_count);
         for i in 0..field_count {
-            let field_syntax = self.signatures.data[data_id.index()]
-                .field_by_index(i)
-                .name_node
-                .unwrap_or_else(|| self.interfaces.symbol(data_sym).declaration);
             let field_ty = self.pattern_field_type(data_id, ty, i)?;
             let pid = self.alloc_checked_pattern(
                 out_patterns,
-                field_syntax,
+                syntax,
                 field_ty,
                 CheckedPatternKind::Any,
             )?;
@@ -1833,7 +1827,7 @@ impl<'a> InferState<'a> {
             self.alloc_checked_pattern(out_patterns, syntax, ty, CheckedPatternKind::Constructor)?;
         let arguments = self.type_arguments(data_ty, ty)?;
         let abilities = self.data_requirements(&arguments)?;
-        let defaults = self.pattern_defaults_for(data_id, ty, out_patterns)?;
+        let defaults = self.pattern_defaults_for(data_id, ty, syntax, out_patterns)?;
         let mut parts: Vec<CheckedPatternPart> = defaults
             .into_iter()
             .enumerate()

@@ -36,7 +36,7 @@ use crate::ids::ModuleId;
 
 /// Library modules loaded lazily only when a `use` line (or implicit `api`/`Sqlite`/`Network` mention)
 /// requests them (`src/check/load.c:on_use`).
-pub const ON_USE_LIBRARY_MODULES: [&str; 21] = [
+pub const ON_USE_LIBRARY_MODULES: [&str; 22] = [
     "Api",
     "Arvo.Audit",
     "Arvo.Auth",
@@ -53,6 +53,7 @@ pub const ON_USE_LIBRARY_MODULES: [&str; 21] = [
     "Command",
     "Crypto",
     "Date",
+    "Display",
     "Http",
     "Json",
     "Network",

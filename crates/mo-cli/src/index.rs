@@ -169,6 +169,11 @@ fn is_capability_name(name: &str) -> bool {
             | "Network"
             | "Sqlite"
             | "Command"
+            | "Command.Process"
+            | "Files.File"
+            | "Sqlite.Database"
+            | "Display"
+            | "Display.Window"
     )
 }
 
@@ -184,6 +189,13 @@ fn collect_caps_in_type(prog: &CheckedProgram, ty: TypeId, caps: &mut BTreeSet<S
         && t.name == "Database"
     {
         caps.insert("Sqlite.Database".to_string());
+    }
+    if t.kind == SourceTypeKind::Named
+        && t.module
+            .is_some_and(|m| prog.modules.module(m).name == "Display")
+        && t.name == "Window"
+    {
+        caps.insert("Display.Window".to_string());
     }
     for &arg in &t.arguments {
         collect_caps_in_type(prog, arg, caps);

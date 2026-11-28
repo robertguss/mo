@@ -199,6 +199,7 @@ impl Fakes {
                     | Capability::Database
                     | Capability::File
                     | Capability::Process
+                    | Capability::Window
             ) {
                 continue;
             }
@@ -267,8 +268,12 @@ impl FakeFactory<'_> {
             | Capability::Connection
             | Capability::Database
             | Capability::File
-            | Capability::Process => return Err(InputResult::Unsupported),
-            Capability::Sqlite | Capability::Network | Capability::Command => {}
+            | Capability::Process
+            | Capability::Window => return Err(InputResult::Unsupported),
+            Capability::Sqlite
+            | Capability::Network
+            | Capability::Command
+            | Capability::Display => {}
             Capability::Args => contents = list_contents(ARGUMENTS, request),
             Capability::Env => contents = env_contents(request),
             Capability::Console => contents = list_contents(LINES, request),
@@ -331,6 +336,12 @@ impl FakeFactory<'_> {
                     .alloc_map(MoMap::new(bytes_ty, bytes_ty))
                     .map_err(|_| InputResult::NoMemory)?;
                 FakeCapInit::Command(empty)
+            }
+            Capability::Display => {
+                let empty = heap
+                    .alloc_list(VecDeque::new())
+                    .map_err(|_| InputResult::NoMemory)?;
+                FakeCapInit::Display(empty)
             }
             Capability::Args => {
                 let mut items = VecDeque::with_capacity(contents.values.len());

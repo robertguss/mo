@@ -271,6 +271,8 @@ pub enum Cap {
     SecureRandom,
     File,
     Process,
+    Display,
+    Window,
 }
 
 impl Cap {
@@ -292,6 +294,8 @@ impl Cap {
             Self::SecureRandom => "secureRandom",
             Self::File => "file",
             Self::Process => "process",
+            Self::Display => "display",
+            Self::Window => "window",
         }
     }
 
@@ -313,6 +317,8 @@ impl Cap {
             "secureRandom" => Some(Self::SecureRandom),
             "file" => Some(Self::File),
             "process" => Some(Self::Process),
+            "display" => Some(Self::Display),
+            "window" => Some(Self::Window),
             _ => None,
         }
     }
@@ -336,6 +342,8 @@ impl Cap {
             Self::SecureRandom => "SecureRandom",
             Self::File => "Files.File",
             Self::Process => "Command.Process",
+            Self::Display => "Display",
+            Self::Window => "Display.Window",
         }
     }
 }

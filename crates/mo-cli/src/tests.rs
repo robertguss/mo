@@ -30,7 +30,7 @@ fn temp_dir(tag: &str) -> PathBuf {
 fn version_and_embedded_docs_nonempty() {
     assert_eq!(version(), MO_VERSION);
     assert_eq!(version_line(), MO_VERSION_LINE);
-    assert_eq!(version_line(), "mo 0.4.2");
+    assert_eq!(version_line(), "mo 0.5.0");
     assert!(!MO_EMBEDDED_GUIDE.is_empty());
     assert!(!MO_EMBEDDED_REFERENCE.is_empty());
     let hex = runtime_identity_hex().expect("runtime digest");
@@ -155,7 +155,7 @@ end
     let mut err = Vec::new();
     let cli = parse_cli(&argv(&["mo", "--version"])).expect("parse");
     assert_eq!(execute_cli(&cli, &mut out, &mut err), 0);
-    assert_eq!(out, b"mo 0.4.2\n");
+    assert_eq!(out, b"mo 0.5.0\n");
     assert!(err.is_empty());
 
     // 2. mo check
@@ -541,6 +541,105 @@ fn mo_sandbox_run_enforces_manifest_readonly_and_max_work() {
     let out_str = String::from_utf8(out).expect("utf8");
     assert!(out_str.contains("\"ok\":false"), "{out_str}");
     assert!(out_str.contains("\"exit_code\":70"), "{out_str}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn install_app_cli_and_bundles() {
+    use mo_base::{DiagBag, SourceMap};
+
+    use crate::install::{AppBundleParams, install_macos_app_bundle};
+
+    assert!(parse_cli(&argv(&["mo", "install", "--standalone", "a.mo"])).is_err());
+    assert!(parse_cli(&argv(&["mo", "install", "--icon", "i.png", "a.mo"])).is_err());
+
+    let dir = temp_dir("app_install");
+    let src_path = dir.join("my-app.mo");
+    fs::write(&src_path, "module MyApp\n\nfn main() : Int\n  0\nend\n").expect("write app");
+
+    let icon_path = dir.join("app_icon.png");
+    fs::write(
+        &icon_path,
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x01\x00\x00\x00\x01\x00",
+    )
+    .expect("write png header");
+
+    let fake_self = dir.join("fake_mo");
+    fs::write(&fake_self, b"#!/bin/sh\necho fake-mo\n").expect("write fake mo");
+
+    // 1. Direct test of macOS `.app` bundle layout (`--standalone` + `--icon` wrapped as `.icns`).
+    let mac_dest = dir.join("mac_apps");
+    fs::create_dir_all(&mac_dest).expect("mkdir mac_apps");
+    let sources = SourceMap::new();
+    let mut diags = DiagBag::new();
+    let params = AppBundleParams {
+        tool_name: "my-app",
+        dest_dir: mac_dest.to_str().expect("utf8").as_bytes(),
+        self_mo: fake_self.to_str().expect("utf8").as_bytes(),
+        baked_root: None,
+        baked_state: None,
+        standalone: true,
+        icon_src: Some(icon_path.to_str().expect("utf8").as_bytes()),
+    };
+    let app_bundle =
+        install_macos_app_bundle(&params, &sources, b"MOBC\x00", &mut diags).expect("macos bundle");
+    assert!(diags.items().is_empty(), "{:?}", diags.items());
+    let bundle_path = mac_dest.join("my-app.app");
+    assert_eq!(app_bundle, bundle_path.to_str().expect("utf8").as_bytes());
+    assert!(bundle_path.join("Contents/MacOS/my-app").is_file());
+    assert!(bundle_path.join("Contents/MacOS/mo").is_file());
+    assert!(bundle_path.join("Contents/Resources/my-app.bc").is_file());
+    let icns_bytes =
+        fs::read(bundle_path.join("Contents/Resources/my-app.icns")).expect("read icns");
+    assert!(icns_bytes.starts_with(b"icns"));
+    assert_eq!(&icns_bytes[8..12], b"ic08");
+    let plist =
+        fs::read_to_string(bundle_path.join("Contents/Info.plist")).expect("read Info.plist");
+    assert!(
+        plist.contains("<string>dev.mo.app.my-app</string>"),
+        "{plist}"
+    );
+    assert!(plist.contains("<key>CFBundleIconFile</key>"), "{plist}");
+    assert!(plist.contains("<string>my-app.icns</string>"), "{plist}");
+
+    // 2. End-to-end `mo install --app --standalone --icon ... --bin-dir ...`.
+    let out_dir = dir.join("linux_app_dest");
+    let cli = parse_cli(&argv(&[
+        "mo",
+        "install",
+        "--app",
+        "--standalone",
+        "--icon",
+        icon_path.to_str().expect("utf8"),
+        "--bin-dir",
+        out_dir.to_str().expect("utf8"),
+        src_path.to_str().expect("utf8"),
+    ]))
+    .expect("parse install --app");
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    assert_eq!(
+        execute_cli(&cli, &mut out, &mut err),
+        0,
+        "{}",
+        String::from_utf8_lossy(&err)
+    );
+    let out_text = String::from_utf8(out).expect("utf8");
+    if cfg!(target_os = "macos") {
+        assert!(out_text.contains(".app"), "{out_text}");
+    } else {
+        let desktop_file = out_dir.join("applications/my-app.desktop");
+        assert!(desktop_file.is_file(), "{desktop_file:?}");
+        assert!(out_dir.join("my-app").is_file());
+        assert!(out_dir.join(".mo-libexec/my-app.bc").is_file());
+        assert!(out_dir.join(".mo-libexec/mo").is_file());
+        assert!(out_dir.join("icons/my-app.png").is_file());
+        let desktop_txt = fs::read_to_string(&desktop_file).expect("read desktop file");
+        assert!(desktop_txt.contains("Type=Application"), "{desktop_txt}");
+        assert!(desktop_txt.contains("Icon="), "{desktop_txt}");
+        assert!(out_text.contains(".desktop"), "{out_text}");
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }
