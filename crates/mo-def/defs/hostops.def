@@ -141,6 +141,10 @@ HOSTOP(DISPLAY_CLIPBOARD_SET_RAW, "Display", "clipboard_set_raw", "fn(Display.Wi
 HOSTOP(DISPLAY_CLOSE,             "Display", "close",             "fn(Display.Window)",                                                         "b",       "", false)
 HOSTOP(DISPLAY_RENDER_PNG_RAW,    "Display", "render_png_raw",    "fn(Display.Window) : Result(Bytes, Text)",                                   "b",       "", false)
 HOSTOP(DISPLAY_FAKE_RAW,          "Display", "fake_raw",          "fn(List(Bytes)) : Display",                                                  "o",       "", true)
+HOSTOP(DISPLAY_FILE_DIALOG_RAW,   "Display", "file_dialog_raw",   "fn(Display.Window, Int, Text, Text, Text) : Result(Option(Text), Text)",     "bbbbb",   "", false)
+HOSTOP(DISPLAY_SET_MENU_RAW,      "Display", "set_menu_raw",      "fn(Display.Window, Bytes) : Result(Unit, Text)",                             "bb",      "", false)
+HOSTOP(DISPLAY_LOAD_FONT_RAW,     "Display", "load_font_raw",     "fn(Display.Window, Bytes) : Result(Int, Text)",                              "bb",      "", false)
+HOSTOP(DISPLAY_FAKE_DIALOGS_RAW,  "Display", "fake_dialogs_raw",  "fn(List(Bytes), List(Option(Text))) : Display",                              "oo",      "", true)
 
 #undef HOSTOP
 

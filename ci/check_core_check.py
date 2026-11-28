@@ -354,6 +354,10 @@ def signatures():
     add("io", "displayClose", C("window"), U)
     add("io", "displayRenderPngRaw", C("window"), f"(result (bytes) {T})")
     add("io", "displayFakeRaw", L("(bytes)"), C("display"), True)
+    add("io", "displayFileDialogRaw", f"{C('window')}|{I}|{T}|{T}|{T}", f"(result (option {T}) {T})")
+    add("io", "displaySetMenuRaw", C("window") + "|(bytes)", f"(result {U} {T})")
+    add("io", "displayLoadFontRaw", C("window") + "|(bytes)", f"(result {I} {T})")
+    add("io", "displayFakeDialogsRaw", L("(bytes)") + "|" + L(f"(option {T})"), C("display"), True)
     return table
 
 

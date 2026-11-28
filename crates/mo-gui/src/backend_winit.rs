@@ -14,8 +14,8 @@ use winit::platform::pump_events::{EventLoopExtPumpEvents, PumpStatus};
 use winit::window::{CursorIcon, Window, WindowAttributes, WindowId};
 
 use crate::protocol::{
-    CursorKind, GuiError, GuiEvent, KeyModifiers, MAX_WINDOW_DIM, MouseButton, decode_draw_stream,
-    encode_gui_event,
+    CursorKind, GuiError, GuiEvent, KeyModifiers, MAX_WINDOW_DIM, MenuSpec, MouseButton,
+    decode_draw_stream, encode_gui_event, match_menu_shortcut,
 };
 use crate::renderer::Renderer;
 
@@ -27,7 +27,10 @@ struct RealWindowEntry {
     logical_width: u32,
     logical_height: u32,
     scale_factor: f32,
+    cursor_x: f32,
+    cursor_y: f32,
     modifiers: KeyModifiers,
+    menus: Vec<MenuSpec>,
     pending_events: VecDeque<Vec<u8>>,
 }
 
@@ -106,7 +109,14 @@ impl ApplicationHandler for WinitAppState {
             _ => {}
         }
 
-        for ev in translate_window_event(&event, entry.scale_factor, entry.modifiers) {
+        for ev in translate_window_event(
+            &event,
+            entry.scale_factor,
+            entry.modifiers,
+            &mut entry.cursor_x,
+            &mut entry.cursor_y,
+            &entry.menus,
+        ) {
             push_window_event(entry, &ev);
         }
     }
@@ -168,7 +178,10 @@ impl WinitAppState {
                         logical_width: logical_w.max(req.width),
                         logical_height: logical_h.max(req.height),
                         scale_factor: sf,
+                        cursor_x: 0.0,
+                        cursor_y: 0.0,
                         modifiers: KeyModifiers::default(),
+                        menus: Vec::new(),
                         pending_events: VecDeque::new(),
                     },
                 );
@@ -386,6 +399,21 @@ impl RealGuiBackend {
             .measure_text(text, font_size, bold, italic, monospace)
     }
 
+    pub fn set_menu(&mut self, id: WindowId, menus: Vec<MenuSpec>) -> Result<(), GuiError> {
+        let Some(entry) = self.app.windows.get_mut(&id) else {
+            return Err(GuiError::Closed);
+        };
+        entry.menus = menus;
+        Ok(())
+    }
+
+    pub fn load_font_bytes(&mut self, id: WindowId, data: Vec<u8>) -> Result<usize, GuiError> {
+        if !self.app.windows.contains_key(&id) {
+            return Err(GuiError::Closed);
+        }
+        self.renderer.load_font_bytes(data)
+    }
+
     pub fn render_png(&mut self, id: WindowId) -> Result<Vec<u8>, GuiError> {
         if let Some(pixmap) = self.last_pixmaps.get(&id) {
             return Renderer::encode_png(pixmap);
@@ -447,17 +475,28 @@ const fn to_winit_cursor(cursor: CursorKind) -> CursorIcon {
     }
 }
 
-fn translate_window_event(event: &WindowEvent, scale: f32, mods: KeyModifiers) -> Vec<GuiEvent> {
+fn translate_window_event(
+    event: &WindowEvent,
+    scale: f32,
+    mods: KeyModifiers,
+    cursor_x: &mut f32,
+    cursor_y: &mut f32,
+    menus: &[MenuSpec],
+) -> Vec<GuiEvent> {
     let sf = scale.max(0.5);
     match event {
         WindowEvent::CloseRequested => vec![GuiEvent::CloseRequested],
         WindowEvent::RedrawRequested => vec![GuiEvent::RedrawRequested],
         WindowEvent::Focused(focused) => vec![GuiEvent::FocusChanged { focused: *focused }],
-        WindowEvent::CursorMoved { position, .. } => vec![GuiEvent::MouseMove {
-            x: (position.x as f32) / sf,
-            y: (position.y as f32) / sf,
-            mods,
-        }],
+        WindowEvent::CursorMoved { position, .. } => {
+            *cursor_x = (position.x as f32) / sf;
+            *cursor_y = (position.y as f32) / sf;
+            vec![GuiEvent::MouseMove {
+                x: *cursor_x,
+                y: *cursor_y,
+                mods,
+            }]
+        }
         WindowEvent::MouseInput { state, button, .. } => {
             let btn = match button {
                 WinitMouseButton::Left => MouseButton::Left,
@@ -467,14 +506,14 @@ fn translate_window_event(event: &WindowEvent, scale: f32, mods: KeyModifiers) -
             };
             let ev = match state {
                 ElementState::Pressed => GuiEvent::MouseDown {
-                    x: 0.0,
-                    y: 0.0,
+                    x: *cursor_x,
+                    y: *cursor_y,
                     button: btn,
                     mods,
                 },
                 ElementState::Released => GuiEvent::MouseUp {
-                    x: 0.0,
-                    y: 0.0,
+                    x: *cursor_x,
+                    y: *cursor_y,
                     button: btn,
                     mods,
                 },
@@ -493,21 +532,25 @@ fn translate_window_event(event: &WindowEvent, scale: f32, mods: KeyModifiers) -
             let mut out = Vec::with_capacity(2);
             match kev.state {
                 ElementState::Pressed => {
-                    out.push(GuiEvent::KeyDown {
-                        key: key_name,
-                        mods,
-                        repeat: kev.repeat,
-                    });
-                    if !mods.ctrl
-                        && !mods.alt
-                        && !mods.meta
-                        && let Some(ref txt) = kev.text
-                        && !txt.is_empty()
-                        && txt.chars().all(|c| !c.is_control())
-                    {
-                        out.push(GuiEvent::TextInput {
-                            text: txt.to_string(),
+                    if let Some(menu_id) = match_menu_shortcut(menus, &key_name, mods) {
+                        out.push(GuiEvent::MenuTriggered { id: menu_id });
+                    } else {
+                        out.push(GuiEvent::KeyDown {
+                            key: key_name,
+                            mods,
+                            repeat: kev.repeat,
                         });
+                        if !mods.ctrl
+                            && !mods.alt
+                            && !mods.meta
+                            && let Some(ref txt) = kev.text
+                            && !txt.is_empty()
+                            && txt.chars().all(|c| !c.is_control())
+                        {
+                            out.push(GuiEvent::TextInput {
+                                text: txt.to_string(),
+                            });
+                        }
                     }
                 }
                 ElementState::Released => {

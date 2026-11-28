@@ -236,7 +236,8 @@ fn handle_event(win: Display.Window, st: CounterState, ev: Display.Event) : Disp
       button: _,
       modifiers: _
     ) | Display.Scroll(dx: _, dy: _, modifiers: _) | Display.KeyUp(key: _, modifiers: _) | Display
-      .TextInput(text: _) | Display.FileDropped(path: _): Display.Continue(state: st)
+      .TextInput(text: _) | Display.FileDropped(path: _) | Display.MenuTriggered(id: _): Display
+      .Continue(state: st)
   end
 end
 

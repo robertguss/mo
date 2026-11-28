@@ -663,7 +663,9 @@ def IoOp.unmodeled? : IoOp → Option String
   | .displayOpenRaw | .displayPresentRaw | .displayPollEventsRaw | .displaySize
   | .displayScaleFactor | .displaySetTitle | .displaySetCursorRaw
   | .displayMeasureTextRaw | .displayClipboardGetRaw | .displayClipboardSetRaw
-  | .displayClose | .displayRenderPngRaw | .displayFakeRaw =>
+  | .displayClose | .displayRenderPngRaw | .displayFakeRaw
+  | .displayFileDialogRaw | .displaySetMenuRaw | .displayLoadFontRaw
+  | .displayFakeDialogsRaw =>
     some "Display is not modeled by mocore"
   | _ => none
 

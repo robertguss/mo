@@ -20,6 +20,15 @@ pub const DRAW_STREAM_MAGIC: [u8; 4] = *b"MODR";
 /// Protocol version for binary draw streams.
 pub const DRAW_STREAM_VERSION: u16 = 1;
 
+/// Magic header for binary menu bar streams.
+pub const MENU_STREAM_MAGIC: [u8; 4] = *b"MOMN";
+
+/// Maximum top-level menus in a single menu bar stream.
+pub const MAX_MENUS: usize = 64;
+
+/// Maximum items per menu.
+pub const MAX_MENU_ITEMS: usize = 256;
+
 const FX_SCALE: f64 = 65536.0;
 
 /// Errors returned by the GUI protocol decoder, renderer, or window backend.
@@ -187,6 +196,35 @@ pub enum DrawCmd {
         img_h: u32,
         rgba: Vec<u8>,
     },
+    DrawTextFont {
+        x: f32,
+        y: f32,
+        text: String,
+        font_family: String,
+        color: u32,
+        font_size: f32,
+        bold: bool,
+        italic: bool,
+        monospace: bool,
+        underline: bool,
+    },
+}
+
+/// One item inside a top-level application menu bar dropdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuItemSpec {
+    pub id: String,
+    pub label: String,
+    pub shortcut: String,
+    pub enabled: bool,
+    pub separator: bool,
+}
+
+/// One top-level menu in an application menu bar (`MOMN` stream).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuSpec {
+    pub label: String,
+    pub items: Vec<MenuItemSpec>,
 }
 
 /// Active keyboard modifier state bitmask (`1=shift, 2=ctrl, 4=alt, 8=meta`).
@@ -290,6 +328,9 @@ pub enum GuiEvent {
     },
     FileDropped {
         path: String,
+    },
+    MenuTriggered {
+        id: String,
     },
 }
 
@@ -583,6 +624,18 @@ fn decode_single_cmd(c: &mut Cursor<'_>, tag: u8, idx: usize) -> Result<DrawCmd,
                 rgba,
             })
         }
+        16 => Ok(DrawCmd::DrawTextFont {
+            x: c.fx("text_font.x")?,
+            y: c.fx("text_font.y")?,
+            text: c.utf8_str("text_font.body", 1 << 20)?,
+            font_family: c.utf8_str("text_font.family", 256)?,
+            color: c.u32_be("text_font.color")?,
+            font_size: c.fx("text_font.font_size")?,
+            bold: c.bool("text_font.bold")?,
+            italic: c.bool("text_font.italic")?,
+            monospace: c.bool("text_font.mono")?,
+            underline: c.bool("text_font.underline")?,
+        }),
         other => Err(GuiError::InvalidDrawStream(format!(
             "cmd {idx}: unknown draw command tag {other}"
         ))),
@@ -666,6 +719,10 @@ pub fn encode_gui_event(ev: &GuiEvent) -> Vec<u8> {
             out.push(12);
             push_str(&mut out, path);
         }
+        GuiEvent::MenuTriggered { id } => {
+            out.push(13);
+            push_str(&mut out, id);
+        }
     }
     out
 }
@@ -742,6 +799,9 @@ pub fn decode_gui_event(bytes: &[u8]) -> Result<GuiEvent, GuiError> {
             path: c
                 .utf8_str("event.file_dropped.path", 4096)
                 .map_err(map_err)?,
+        },
+        13 => GuiEvent::MenuTriggered {
+            id: c.utf8_str("event.menu.id", 512).map_err(map_err)?,
         },
         other => {
             return Err(GuiError::InvalidEvent(format!("unknown event tag {other}")));
@@ -975,9 +1035,196 @@ pub fn encode_draw_cmds(cmds: &[DrawCmd]) -> Vec<u8> {
                 out.extend_from_slice(&(rgba.len() as u32).to_be_bytes());
                 out.extend_from_slice(rgba);
             }
+            DrawCmd::DrawTextFont {
+                x,
+                y,
+                text,
+                font_family,
+                color,
+                font_size,
+                bold,
+                italic,
+                monospace,
+                underline,
+            } => {
+                out.push(16);
+                push_fx(&mut out, *x);
+                push_fx(&mut out, *y);
+                push_str(&mut out, text);
+                push_str(&mut out, font_family);
+                out.extend_from_slice(&color.to_be_bytes());
+                push_fx(&mut out, *font_size);
+                out.push(u8::from(*bold));
+                out.push(u8::from(*italic));
+                out.push(u8::from(*monospace));
+                out.push(u8::from(*underline));
+            }
         }
     }
     out
+}
+
+/// Encodes a list of application menus into a `MOMN` binary stream.
+pub fn encode_menu_stream(menus: &[MenuSpec]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(64 + menus.len() * 64);
+    out.extend_from_slice(&MENU_STREAM_MAGIC);
+    out.extend_from_slice(&(menus.len() as u32).to_be_bytes());
+    for menu in menus {
+        push_str(&mut out, &menu.label);
+        out.extend_from_slice(&(menu.items.len() as u32).to_be_bytes());
+        for item in &menu.items {
+            push_str(&mut out, &item.id);
+            push_str(&mut out, &item.label);
+            push_str(&mut out, &item.shortcut);
+            let flags = u8::from(item.enabled) | (u8::from(item.separator) << 1);
+            out.push(flags);
+        }
+    }
+    out
+}
+
+/// Decodes a `MOMN` binary menu stream from Mo.
+pub fn decode_menu_stream(bytes: &[u8]) -> Result<Vec<MenuSpec>, GuiError> {
+    let map_err = |e: GuiError| GuiError::InvalidDrawStream(e.to_string());
+    if bytes.len() < 8 {
+        return Err(GuiError::InvalidDrawStream(
+            "truncated menu stream header".to_string(),
+        ));
+    }
+    if bytes[..4] != MENU_STREAM_MAGIC {
+        return Err(GuiError::InvalidDrawStream(
+            "bad menu stream magic (expected MOMN)".to_string(),
+        ));
+    }
+    let mut c = Cursor::new(&bytes[4..]);
+    let menu_count = c.u32_be("menu.count").map_err(map_err)? as usize;
+    if menu_count > MAX_MENUS {
+        return Err(GuiError::InvalidDrawStream(format!(
+            "menu count {menu_count} exceeds maximum {MAX_MENUS}"
+        )));
+    }
+    let mut menus = Vec::with_capacity(menu_count);
+    for _ in 0..menu_count {
+        let label = c.utf8_str("menu.label", 256).map_err(map_err)?;
+        let item_count = c.u32_be("menu.item_count").map_err(map_err)? as usize;
+        if item_count > MAX_MENU_ITEMS {
+            return Err(GuiError::InvalidDrawStream(format!(
+                "menu item count {item_count} exceeds maximum {MAX_MENU_ITEMS}"
+            )));
+        }
+        let mut items = Vec::with_capacity(item_count);
+        for _ in 0..item_count {
+            let id = c.utf8_str("menu.item.id", 256).map_err(map_err)?;
+            let item_label = c.utf8_str("menu.item.label", 512).map_err(map_err)?;
+            let shortcut = c.utf8_str("menu.item.shortcut", 128).map_err(map_err)?;
+            let flags = c.u8("menu.item.flags").map_err(map_err)?;
+            items.push(MenuItemSpec {
+                id,
+                label: item_label,
+                shortcut,
+                enabled: (flags & 1) != 0,
+                separator: (flags & 2) != 0,
+            });
+        }
+        menus.push(MenuSpec { label, items });
+    }
+    if c.pos != bytes.len() - 4 {
+        return Err(GuiError::InvalidDrawStream(format!(
+            "trailing {} bytes in menu stream",
+            (bytes.len() - 4) - c.pos
+        )));
+    }
+    Ok(menus)
+}
+
+fn parse_shortcut_combo(shortcut: &str) -> Option<(bool, bool, bool, bool, &str)> {
+    let trimmed = shortcut.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            if i == start && i + 1 == bytes.len() {
+                break;
+            }
+            if i > start {
+                parts.push(&trimmed[start..i]);
+                start = i + 1;
+            } else {
+                break;
+            }
+        }
+        i += 1;
+    }
+    if start < trimmed.len() {
+        parts.push(&trimmed[start..]);
+    } else if trimmed.ends_with("++") || trimmed == "+" {
+        parts.push("+");
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let key_part = parts.pop()?.trim();
+    if key_part.is_empty() {
+        return None;
+    }
+    let mut want_shift = false;
+    let mut want_ctrl = false;
+    let mut want_alt = false;
+    let mut want_meta = false;
+    for m in parts {
+        match m.trim().to_ascii_lowercase().as_str() {
+            "shift" => want_shift = true,
+            "ctrl" | "control" => want_ctrl = true,
+            "alt" | "opt" | "option" => want_alt = true,
+            "cmd" | "command" | "super" | "logo" | "meta" => want_meta = true,
+            "cmdorctrl" | "primary" => {
+                if cfg!(target_os = "macos") {
+                    want_meta = true;
+                } else {
+                    want_ctrl = true;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some((want_shift, want_ctrl, want_alt, want_meta, key_part))
+}
+
+/// Matches a keyboard chord against enabled non-separator menu shortcuts, returning the triggered item id.
+pub fn match_menu_shortcut(menus: &[MenuSpec], key: &str, mods: KeyModifiers) -> Option<String> {
+    if key.is_empty() {
+        return None;
+    }
+    for menu in menus {
+        for item in &menu.items {
+            if !item.enabled || item.separator || item.id.is_empty() || item.shortcut.is_empty() {
+                continue;
+            }
+            let Some((want_shift, want_ctrl, want_alt, want_meta, key_part)) =
+                parse_shortcut_combo(&item.shortcut)
+            else {
+                continue;
+            };
+            if mods.shift != want_shift
+                || mods.ctrl != want_ctrl
+                || mods.alt != want_alt
+                || mods.meta != want_meta
+            {
+                continue;
+            }
+            let key_matches = key.eq_ignore_ascii_case(key_part)
+                || (key_part.eq_ignore_ascii_case("Plus") && key == "+");
+            if key_matches {
+                return Some(item.id.clone());
+            }
+        }
+    }
+    None
 }
 
 impl fmt::Display for MouseButton {

@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use tiny_skia::Pixmap;
 
 use crate::protocol::{
-    CursorKind, GuiError, GuiEvent, MAX_WINDOW_DIM, decode_draw_stream, decode_gui_event,
+    CursorKind, GuiError, GuiEvent, MAX_WINDOW_DIM, MenuSpec, decode_draw_stream, decode_gui_event,
     encode_gui_event,
 };
 use crate::renderer::Renderer;
@@ -16,6 +16,8 @@ pub struct FakeWindow {
     pub scale: f32,
     pub cursor: CursorKind,
     pub clipboard: String,
+    pub menus: Vec<MenuSpec>,
+    pub dialog_responses: VecDeque<Option<String>>,
     pub closed: bool,
     pub last_pixmap: Option<Pixmap>,
     pub event_queue: VecDeque<Vec<u8>>,
@@ -48,6 +50,8 @@ impl FakeWindow {
             scale: 1.0,
             cursor: CursorKind::Default,
             clipboard: String::new(),
+            menus: Vec::new(),
+            dialog_responses: VecDeque::new(),
             closed: false,
             last_pixmap: None,
             event_queue: VecDeque::from(scripted_events),
@@ -116,5 +120,25 @@ impl FakeWindow {
     ) -> (f32, f32) {
         self.renderer
             .measure_text(text, font_size, bold, italic, monospace)
+    }
+
+    pub fn set_menu(&mut self, menus: Vec<MenuSpec>) {
+        self.menus = menus;
+    }
+
+    pub fn menus(&self) -> &[MenuSpec] {
+        &self.menus
+    }
+
+    pub fn set_dialog_responses(&mut self, responses: Vec<Option<String>>) {
+        self.dialog_responses = responses.into_iter().collect();
+    }
+
+    pub fn pop_dialog_response(&mut self) -> Option<String> {
+        self.dialog_responses.pop_front().flatten()
+    }
+
+    pub fn load_font_bytes(&mut self, data: Vec<u8>) -> Result<usize, GuiError> {
+        self.renderer.load_font_bytes(data)
     }
 }

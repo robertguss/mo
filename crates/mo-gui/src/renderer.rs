@@ -1,7 +1,9 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use cosmic_text::{
     Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent, Weight,
+    fontdb,
 };
 use tiny_skia::{
     BlendMode, Color, ColorU8, FillRule, FilterQuality, GradientStop as SkiaStop, LineCap,
@@ -263,6 +265,35 @@ impl Renderer {
                         *underline,
                     );
                 }
+                DrawCmd::DrawTextFont {
+                    x,
+                    y,
+                    text,
+                    font_family,
+                    color,
+                    font_size,
+                    bold,
+                    italic,
+                    monospace,
+                    underline,
+                } => {
+                    self.draw_text_with_family(
+                        &mut pixmap,
+                        safe_scale,
+                        mask,
+                        opacity,
+                        *x,
+                        *y,
+                        text,
+                        Some(font_family.as_str()),
+                        *color,
+                        *font_size,
+                        *bold,
+                        *italic,
+                        *monospace,
+                        *underline,
+                    );
+                }
                 DrawCmd::DrawLine {
                     x1,
                     y1,
@@ -445,6 +476,27 @@ impl Renderer {
             .map_err(|e| GuiError::RenderFailed(format!("PNG encode failed: {e}")))
     }
 
+    /// Validates and loads raw TTF/OTF/TTC font bytes into the window's font database.
+    pub fn load_font_bytes(&mut self, data: Vec<u8>) -> Result<usize, GuiError> {
+        if data.is_empty() {
+            return Err(GuiError::RenderFailed("empty font data".to_string()));
+        }
+        let shared: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(data);
+        let mut probe = fontdb::Database::new();
+        let probe_ids = probe.load_font_source(fontdb::Source::Binary(Arc::clone(&shared)));
+        if probe_ids.is_empty() {
+            return Err(GuiError::RenderFailed(
+                "invalid or unsupported font data".to_string(),
+            ));
+        }
+        let loaded_ids = self
+            .font_system
+            .db_mut()
+            .load_font_source(fontdb::Source::Binary(shared));
+        self.size_cache.clear();
+        Ok(loaded_ids.len())
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "text rendering draws directly from decoded DrawText command fields"
@@ -465,6 +517,33 @@ impl Renderer {
         monospace: bool,
         underline: bool,
     ) {
+        self.draw_text_with_family(
+            pixmap, scale, mask, opacity, x, y, text, None, color, font_size, bold, italic,
+            monospace, underline,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "text rendering draws directly from decoded DrawText/DrawTextFont command fields"
+    )]
+    fn draw_text_with_family(
+        &mut self,
+        pixmap: &mut Pixmap,
+        scale: f32,
+        mask: Option<&Mask>,
+        opacity: f32,
+        x: f32,
+        y: f32,
+        text: &str,
+        font_family: Option<&str>,
+        color: u32,
+        font_size: f32,
+        bold: bool,
+        italic: bool,
+        monospace: bool,
+        underline: bool,
+    ) {
         if text.is_empty() || opacity <= 0.0 {
             return;
         }
@@ -476,12 +555,18 @@ impl Renderer {
         let phys_fs = (fs * scale).max(1.0);
         let line_height = (phys_fs * TEXT_LINE_HEIGHT_FACTOR).max(1.0);
         let mut buffer = Buffer::new(&mut self.font_system, Metrics::new(phys_fs, line_height));
+        let family = match font_family.map(str::trim).filter(|f| !f.is_empty()) {
+            Some(name) => Family::Name(name),
+            None => {
+                if monospace {
+                    Family::Monospace
+                } else {
+                    Family::SansSerif
+                }
+            }
+        };
         let attrs = Attrs::new()
-            .family(if monospace {
-                Family::Monospace
-            } else {
-                Family::SansSerif
-            })
+            .family(family)
             .weight(if bold { Weight::BOLD } else { Weight::NORMAL })
             .style(if italic { Style::Italic } else { Style::Normal });
         buffer.set_size(None, None);

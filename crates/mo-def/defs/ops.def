@@ -119,5 +119,7 @@
     X(DISPLAY_SET_CURSOR_RAW, "displaySetCursorRaw") X(DISPLAY_MEASURE_TEXT_RAW, "displayMeasureTextRaw") \
     X(DISPLAY_CLIPBOARD_GET_RAW, "displayClipboardGetRaw") X(DISPLAY_CLIPBOARD_SET_RAW, "displayClipboardSetRaw") \
     X(DISPLAY_CLOSE, "displayClose") X(DISPLAY_RENDER_PNG_RAW, "displayRenderPngRaw") \
-    X(DISPLAY_FAKE_RAW, "displayFakeRaw")
+    X(DISPLAY_FAKE_RAW, "displayFakeRaw") X(DISPLAY_FILE_DIALOG_RAW, "displayFileDialogRaw") \
+    X(DISPLAY_SET_MENU_RAW, "displaySetMenuRaw") X(DISPLAY_LOAD_FONT_RAW, "displayLoadFontRaw") \
+    X(DISPLAY_FAKE_DIALOGS_RAW, "displayFakeDialogsRaw")
 // clang-format on

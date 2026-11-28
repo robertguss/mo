@@ -758,7 +758,11 @@ impl HostContext {
             | HostOpId::DisplayClipboardSetRaw
             | HostOpId::DisplayClose
             | HostOpId::DisplayRenderPngRaw
-            | HostOpId::DisplayFakeRaw => display::call_display(
+            | HostOpId::DisplayFakeRaw
+            | HostOpId::DisplayFileDialogRaw
+            | HostOpId::DisplaySetMenuRaw
+            | HostOpId::DisplayLoadFontRaw
+            | HostOpId::DisplayFakeDialogsRaw => display::call_display(
                 heap,
                 types,
                 &self.display_manager,

@@ -929,6 +929,53 @@ pub(crate) fn lower_cps_application(
             let encoded = b.p.expr_call(helper_fn, vec![arg_expr])?;
             return b.p.expr_prim(io_prim, vec![encoded]);
         }
+        if is_lib && mod_name.as_deref() == Some("Display") && fn_name == "fake_with_dialogs" {
+            let Some(helper_idx) = b.p.program.interfaces.scopes[sym.module.index()]
+                .find_symbol_index(b"encode_events")
+            else {
+                return b
+                    .p
+                    .refuse(ErrorCode::LowerUnfinished, "missing Display helper symbol");
+            };
+            let helper_sym = mo_check::SymRef::new(sym.module, helper_idx);
+            let helper_inst = lower_instance(b.p, helper_sym, &[], None, &[], b.owner, b.depth)?;
+            let helper_fn = b.p.instances[helper_inst].fun.name.clone();
+            let io_prim = Prim::Io(IoOp::Nullary(CoreIoNullaryOp::DisplayFakeDialogsRaw));
+            if r.operands.is_empty() {
+                let (p0_ty, p1_ty) = match b.p.core_ty(result) {
+                    Ty::Fn { params, .. } if params.len() == 2 => (params[0], params[1]),
+                    _ => {
+                        return b.p.refuse(
+                            ErrorCode::LowerUnfinished,
+                            "expected binary function type for Display.fake_with_dialogs",
+                        );
+                    }
+                };
+                let p0 = b.p.fresh()?;
+                let p1 = b.p.fresh()?;
+                let pv0 = b.p.expr_var(p0.clone())?;
+                let pv1 = b.p.expr_var(p1.clone())?;
+                let encoded = b.p.expr_call(helper_fn, vec![pv0])?;
+                let body = b.p.expr_prim(io_prim, vec![encoded, pv1])?;
+                return b.p.alloc_expr(Expr::Lam {
+                    params: vec![
+                        mo_core::Param {
+                            name: p0,
+                            ty: p0_ty,
+                        },
+                        mo_core::Param {
+                            name: p1,
+                            ty: p1_ty,
+                        },
+                    ],
+                    body,
+                });
+            }
+            let events_expr = args[args.len() - 2];
+            let dialogs_expr = args[args.len() - 1];
+            let encoded = b.p.expr_call(helper_fn, vec![events_expr])?;
+            return b.p.expr_prim(io_prim, vec![encoded, dialogs_expr]);
+        }
 
         let next_depth = b.depth + u32::from(!r.arguments.is_empty());
         let inst = lower_instance(
@@ -1251,6 +1298,16 @@ fn match_static_prim(native: &str) -> Option<Prim> {
             CoreIoNullaryOp::DisplayRenderPngRaw,
         ))),
         "Display.fake_raw" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::DisplayFakeRaw))),
+        "Display.file_dialog_raw" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::DisplayFileDialogRaw,
+        ))),
+        "Display.set_menu_raw" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::DisplaySetMenuRaw))),
+        "Display.load_font_raw" => {
+            Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::DisplayLoadFontRaw)))
+        }
+        "Display.fake_dialogs_raw" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::DisplayFakeDialogsRaw,
+        ))),
         _ => None,
     }
 }

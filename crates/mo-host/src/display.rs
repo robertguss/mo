@@ -10,8 +10,8 @@ use mo_def::limits::{
     MO_LIMIT_DRAW_STREAM_BYTES, MO_LIMIT_OPEN_WINDOWS, MO_LIMIT_VALUE_BYTES, MO_LIMIT_WINDOW_DIM,
     MO_LIMIT_WINDOW_EVENTS_BATCH,
 };
-use mo_gui::{CursorKind, DisplayManager, GuiWindowId};
-use mo_heap::{Heap, Value};
+use mo_gui::{CursorKind, DisplayManager, FileDialogMode, GuiWindowId};
+use mo_heap::{Heap, HeapObj, Value};
 
 use crate::HostError;
 use crate::files_common::find_case_tag;
@@ -23,6 +23,7 @@ pub(crate) enum DisplayCap {
     Fake {
         manager: Rc<RefCell<DisplayManager>>,
         scripted_events: Vec<Vec<u8>>,
+        dialog_responses: Vec<Option<String>>,
     },
 }
 
@@ -91,6 +92,52 @@ pub(crate) fn display_fake(
         Rc::new(DisplayCap::Fake {
             manager,
             scripted_events,
+            dialog_responses: Vec::new(),
+        }),
+    )?)
+}
+
+pub(crate) fn display_fake_dialogs(
+    heap: &Heap,
+    ty: u32,
+    events_list: &Value,
+    dialogs_list: &Value,
+    manager: Rc<RefCell<DisplayManager>>,
+) -> Result<Value, HostError> {
+    let items = events_list.as_list();
+    let mut scripted_events = Vec::with_capacity(items.len());
+    for item in items.iter() {
+        scripted_events.push(item.as_bytes().to_vec());
+    }
+    let dialog_items = dialogs_list.as_list();
+    let mut dialog_responses = Vec::with_capacity(dialog_items.len());
+    for item in dialog_items.iter() {
+        let opt = match item {
+            Value::ChoiceInline { tag: 0, .. } => None,
+            Value::ChoiceRef { tag: 1, payload } => match payload.obj() {
+                HeapObj::Text(s) => Some(s.clone()),
+                HeapObj::CaseBlock { fields, .. } => Some(fields[0].as_text().to_string()),
+                _ => {
+                    return Err(HostError::Internal {
+                        reason: "unexpected Option(Text) payload in Display.fake_dialogs_raw",
+                    });
+                }
+            },
+            _ => {
+                return Err(HostError::Internal {
+                    reason: "unexpected Option(Text) representation in Display.fake_dialogs_raw",
+                });
+            }
+        };
+        dialog_responses.push(opt);
+    }
+    Ok(heap.alloc_capability(
+        Capability::Display,
+        ty,
+        Rc::new(DisplayCap::Fake {
+            manager,
+            scripted_events,
+            dialog_responses,
         }),
     )?)
 }
@@ -127,6 +174,9 @@ pub(crate) fn call_display(
 ) -> Result<Value, HostError> {
     match op {
         HostOpId::DisplayFakeRaw => display_fake(heap, result_ty, &args[0], Rc::clone(manager)),
+        HostOpId::DisplayFakeDialogsRaw => {
+            display_fake_dialogs(heap, result_ty, &args[0], &args[1], Rc::clone(manager))
+        }
         HostOpId::DisplayOpenRaw => {
             if u64::from(open_windows.get()) >= MO_LIMIT_OPEN_WINDOWS {
                 return Err(HostError::Bug {
@@ -158,15 +208,29 @@ pub(crate) fn call_display(
                     format!("invalid minimum window size {min_width}x{min_height}"),
                 );
             }
-            let (is_fake, win_mgr, scripted) = match disp {
-                DisplayCap::Real { manager } => (false, Rc::clone(manager), Vec::new()),
+            let (is_fake, win_mgr, scripted, dialog_responses) = match disp {
+                DisplayCap::Real { manager } => (false, Rc::clone(manager), Vec::new(), Vec::new()),
                 DisplayCap::Fake {
                     manager,
                     scripted_events,
-                } => (true, Rc::clone(manager), scripted_events.clone()),
+                    dialog_responses,
+                } => (
+                    true,
+                    Rc::clone(manager),
+                    scripted_events.clone(),
+                    dialog_responses.clone(),
+                ),
             };
-            let gui_id = match win_mgr.borrow_mut().open_window(
-                is_fake, title, width, height, min_width, min_height, resizable, scripted,
+            let gui_id = match win_mgr.borrow_mut().open_window_with_dialogs(
+                is_fake,
+                title,
+                width,
+                height,
+                min_width,
+                min_height,
+                resizable,
+                scripted,
+                dialog_responses,
             ) {
                 Ok(id) => id,
                 Err(e) => return make_result_err(heap, types, result_ty, e.to_string()),
@@ -382,6 +446,91 @@ pub(crate) fn call_display(
                     let val = heap.alloc_bytes(png)?;
                     make_result_ok(heap, types, result_ty, val)
                 }
+                Err(e) => make_result_err(heap, types, result_ty, e.to_string()),
+            }
+        }
+        HostOpId::DisplayFileDialogRaw => {
+            let win = crate::downcast_cap::<WindowCap>(&args[0], "Display.Window capability");
+            let inner = win.inner.borrow();
+            if inner.closed {
+                return make_result_err(heap, types, result_ty, "closed: window has been closed");
+            }
+            let mode = match FileDialogMode::from_raw(args[1].as_int()) {
+                Ok(m) => m,
+                Err(msg) => return make_result_err(heap, types, result_ty, msg),
+            };
+            let title = args[2].as_text();
+            let default_name = args[3].as_text();
+            let filter_ext = args[4].as_text();
+            let res = inner.manager.borrow_mut().file_dialog(
+                inner.id,
+                mode,
+                title,
+                default_name,
+                filter_ext,
+            );
+            match res {
+                Ok(opt_path) => {
+                    let ok_tag = find_case_tag(types, result_ty, "Ok");
+                    let opt_ty = types.get(result_ty).cases[ok_tag as usize].fields[0].ty;
+                    let opt_val = match opt_path {
+                        None => heap.make_option(types, opt_ty, None)?,
+                        Some(path) => {
+                            if (path.len() as u64) > MO_LIMIT_VALUE_BYTES {
+                                return Err(HostError::OutOfMemory {
+                                    value_bytes_limit: true,
+                                });
+                            }
+                            let t = heap.alloc_text(path)?;
+                            heap.make_option(types, opt_ty, Some(t))?
+                        }
+                    };
+                    make_result_ok(heap, types, result_ty, opt_val)
+                }
+                Err(e) => make_result_err(heap, types, result_ty, e.to_string()),
+            }
+        }
+        HostOpId::DisplaySetMenuRaw => {
+            let win = crate::downcast_cap::<WindowCap>(&args[0], "Display.Window capability");
+            let inner = win.inner.borrow();
+            if inner.closed {
+                return make_result_err(heap, types, result_ty, "closed: window has been closed");
+            }
+            let stream = args[1].as_bytes();
+            if (stream.len() as u64) > MO_LIMIT_DRAW_STREAM_BYTES {
+                return make_result_err(
+                    heap,
+                    types,
+                    result_ty,
+                    "invalid_draw_stream: menu stream exceeds limit",
+                );
+            }
+            match inner.manager.borrow_mut().set_menu(inner.id, stream) {
+                Ok(()) => make_result_ok(heap, types, result_ty, Value::Unit),
+                Err(e) => make_result_err(heap, types, result_ty, e.to_string()),
+            }
+        }
+        HostOpId::DisplayLoadFontRaw => {
+            let win = crate::downcast_cap::<WindowCap>(&args[0], "Display.Window capability");
+            let inner = win.inner.borrow();
+            if inner.closed {
+                return make_result_err(heap, types, result_ty, "closed: window has been closed");
+            }
+            let font_bytes = args[1].as_bytes();
+            if (font_bytes.len() as u64) > MO_LIMIT_DRAW_STREAM_BYTES {
+                return make_result_err(
+                    heap,
+                    types,
+                    result_ty,
+                    "render_failed: font bytes exceed 16 MiB limit",
+                );
+            }
+            match inner
+                .manager
+                .borrow_mut()
+                .load_font_bytes(inner.id, font_bytes.to_vec())
+            {
+                Ok(faces) => make_result_ok(heap, types, result_ty, Value::Int(faces as i64)),
                 Err(e) => make_result_err(heap, types, result_ty, e.to_string()),
             }
         }

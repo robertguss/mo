@@ -832,7 +832,7 @@ impl<'a> InferState<'a> {
         if !self.spec
             && fn_scope.library
             && fn_scope.name.as_deref() == Some("Display")
-            && sym.name == "fake"
+            && (sym.name == "fake" || sym.name == "fake_with_dialogs")
         {
             let _ = self.problem(
                 ErrorCode::FakeOutsideSpec,

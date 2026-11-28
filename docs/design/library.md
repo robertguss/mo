@@ -678,6 +678,10 @@ results in `lib/command.mo`.
 | `close` | host | `DISPLAY_CLOSE` | closes the `Display.Window` handle and frees its open-window slot |
 | `render_png_raw` | host | `DISPLAY_RENDER_PNG_RAW` | encodes the window's last presented `tiny-skia` framebuffer as PNG bytes |
 | `Display.fake_raw(events)` | host | `DISPLAY_FAKE_RAW` | creates a deterministic fake `Display` from encoded binary event records, for spec code only (reference 12.4) |
+| `file_dialog_raw(mode, title, default_name, filter_ext)` | host | `DISPLAY_FILE_DIALOG_RAW` | opens a native OS open-file, save-file, or folder dialog (or pops a scripted response in `FakeDisplay`) |
+| `set_menu_raw(stream)` | host | `DISPLAY_SET_MENU_RAW` | sets the window's decoded `MOMN` menu bar and global shortcut definitions |
+| `load_font_raw(font_bytes)` | host | `DISPLAY_LOAD_FONT_RAW` | validates and registers TTF/OTF/TTC font bytes into the window renderer's font database |
+| `Display.fake_dialogs_raw(events, dialogs)` | host | `DISPLAY_FAKE_DIALOGS_RAW` | creates a deterministic fake `Display` with pre-queued file dialog results, for spec code only (reference 12.4) |
 | `open(spec)` | Mo | `lib/display.mo` | opens a window from `WindowSpec` and maps errors into `DisplayError` |
 | `present(cmds)` | Mo | `lib/display.mo` | encodes `List(DrawCmd)` into the `MODR` v1 stream and calls `present_raw` |
 | `poll_events(timeout)` | Mo | `lib/display.mo` | calls `poll_events_raw` and decodes valid `Event` records |
@@ -686,7 +690,14 @@ results in `lib/command.mo`.
 | `clipboard_get()` | Mo | `lib/display.mo` | maps clipboard read errors into `DisplayError` |
 | `clipboard_set(text)` | Mo | `lib/display.mo` | maps clipboard write errors into `DisplayError` |
 | `render_png()` | Mo | `lib/display.mo` | maps PNG encode errors into `DisplayError` |
+| `open_file_dialog(title, filter_ext)` | Mo | `lib/display.mo` | opens a native file chooser dialog via `file_dialog_raw` and maps errors |
+| `save_file_dialog(title, default_name, filter_ext)` | Mo | `lib/display.mo` | opens a native save-file dialog via `file_dialog_raw` and maps errors |
+| `open_folder_dialog(title)` | Mo | `lib/display.mo` | opens a native folder chooser dialog via `file_dialog_raw` and maps errors |
+| `encode_menus(menus)` | Mo | `lib/display.mo` | encodes `List(Menu)` into a `MOMN` menu bar binary stream |
+| `set_menu(menus)` | Mo | `lib/display.mo` | encodes `menus` with `encode_menus` and calls `set_menu_raw` |
+| `load_font(font_bytes)` | Mo | `lib/display.mo` | calls `load_font_raw` to load custom font bytes and maps errors |
 | `Display.fake(events)` | Mo | `lib/display.mo` | encodes `List(Event)` and lowers to `DISPLAY_FAKE_RAW` in spec code |
+| `Display.fake_with_dialogs(events, dialogs)` | Mo | `lib/display.mo` | encodes `List(Event)` and lowers with `dialogs` to `DISPLAY_FAKE_DIALOGS_RAW` in spec code |
 | `Display.run_app(spec, initial, on_event, render)` | Mo | `lib/display.mo` | runs the main event-render loop until `CloseRequested` or `Quit(code)` |
 
 ## Json

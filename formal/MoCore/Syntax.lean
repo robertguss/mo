@@ -397,10 +397,11 @@ inductive IoOp where
   | displayOpenRaw | displayPresentRaw | displayPollEventsRaw | displaySize | displayScaleFactor
   | displaySetTitle | displaySetCursorRaw | displayMeasureTextRaw | displayClipboardGetRaw
   | displayClipboardSetRaw | displayClose | displayRenderPngRaw
+  | displayFileDialogRaw | displaySetMenuRaw | displayLoadFontRaw
   /-- Fake constructors: only spec code may allocate these handles. -/
   | consoleFake | consoleFakeInput | filesInMemory | clockFixed | randomSeeded | argsOf | envOf
   | networkFake | networkFakeScripted | networkRecordedCalls
-  | sqliteFake | commandFake | secureRandomSeeded | displayFakeRaw
+  | sqliteFake | commandFake | secureRandomSeeded | displayFakeRaw | displayFakeDialogsRaw
   deriving DecidableEq, Repr, Inhabited
 
 inductive SimOp where
@@ -704,6 +705,10 @@ def IoOp.sig : IoOp → List Ty × Ty
   | .displayClose => ([.cap .window], .unit)
   | .displayRenderPngRaw => ([.cap .window], .result .bytes .text)
   | .displayFakeRaw => ([.list .bytes], .cap .display)
+  | .displayFileDialogRaw => ([.cap .window, .int, .text, .text, .text], .result (.option .text) .text)
+  | .displaySetMenuRaw => ([.cap .window, .bytes], .result .unit .text)
+  | .displayLoadFontRaw => ([.cap .window, .bytes], .result .int .text)
+  | .displayFakeDialogsRaw => ([.list .bytes, .list (.option .text)], .cap .display)
 
 def SimOp.sig : SimOp → List Ty × Ty
   | .start _ => ([.time], .simulation)
@@ -905,7 +910,8 @@ def Prim.specOnly : Prim → Bool
   | .io .consoleFake | .io .consoleFakeInput | .io .filesInMemory | .io .clockFixed
   | .io .randomSeeded | .io .argsOf | .io .envOf
   | .io .networkFake | .io .networkFakeScripted | .io .networkRecordedCalls
-  | .io .sqliteFake | .io .commandFake | .io .secureRandomSeeded | .io .displayFakeRaw => true
+  | .io .sqliteFake | .io .commandFake | .io .secureRandomSeeded | .io .displayFakeRaw
+  | .io .displayFakeDialogsRaw => true
   | _ => false
 
 /-! ## Lookups -/

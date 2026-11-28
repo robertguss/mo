@@ -3,6 +3,7 @@
 pub mod backend_fake;
 #[cfg(feature = "windowing")]
 pub mod backend_winit;
+pub mod dialogs;
 pub mod protocol;
 pub mod renderer;
 
@@ -10,10 +11,13 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 pub use backend_fake::FakeWindow;
+pub use dialogs::FileDialogMode;
 pub use protocol::{
     CursorKind, DRAW_STREAM_MAGIC, DRAW_STREAM_VERSION, DrawCmd, GradientStop, GuiError, GuiEvent,
-    KeyModifiers, MAX_DRAW_COMMANDS, MAX_DRAW_STREAM_BYTES, MAX_POLYLINE_POINTS, MAX_WINDOW_DIM,
-    MouseButton, decode_draw_stream, decode_gui_event, encode_draw_cmds, encode_gui_event,
+    KeyModifiers, MAX_DRAW_COMMANDS, MAX_DRAW_STREAM_BYTES, MAX_MENU_ITEMS, MAX_MENUS,
+    MAX_POLYLINE_POINTS, MAX_WINDOW_DIM, MENU_STREAM_MAGIC, MenuItemSpec, MenuSpec, MouseButton,
+    decode_draw_stream, decode_gui_event, decode_menu_stream, encode_draw_cmds, encode_gui_event,
+    encode_menu_stream, match_menu_shortcut,
 };
 pub use renderer::Renderer;
 
@@ -69,11 +73,40 @@ impl DisplayManager {
         resizable: bool,
         scripted_events: Vec<Vec<u8>>,
     ) -> Result<GuiWindowId, GuiError> {
+        self.open_window_with_dialogs(
+            fake,
+            title,
+            width,
+            height,
+            min_width,
+            min_height,
+            resizable,
+            scripted_events,
+            Vec::new(),
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors raw hostop window creation parameters plus fake dialog queue"
+    )]
+    pub fn open_window_with_dialogs(
+        &mut self,
+        fake: bool,
+        title: String,
+        width: i64,
+        height: i64,
+        min_width: i64,
+        min_height: i64,
+        resizable: bool,
+        scripted_events: Vec<Vec<u8>>,
+        dialog_responses: Vec<Option<String>>,
+    ) -> Result<GuiWindowId, GuiError> {
         let id = GuiWindowId(self.next_id);
         self.next_id = self.next_id.saturating_add(1);
 
         if fake {
-            let win = FakeWindow::open(
+            let mut win = FakeWindow::open(
                 title,
                 width,
                 height,
@@ -82,10 +115,12 @@ impl DisplayManager {
                 resizable,
                 scripted_events,
             )?;
+            win.set_dialog_responses(dialog_responses);
             let _ = self.windows.insert(id, WindowSlot::Fake(Box::new(win)));
             return Ok(id);
         }
 
+        let _ = dialog_responses;
         #[cfg(feature = "windowing")]
         {
             let backend = self
@@ -283,6 +318,69 @@ impl DisplayManager {
                     return Err(GuiError::Closed);
                 };
                 backend.render_png(*real_id)
+            }
+            None => Err(GuiError::Closed),
+        }
+    }
+
+    /// Runs a native file/folder chooser dialog (or pops a scripted fake response).
+    pub fn file_dialog(
+        &mut self,
+        id: GuiWindowId,
+        mode: FileDialogMode,
+        title: &str,
+        default_name: &str,
+        filter_ext: &str,
+    ) -> Result<Option<String>, GuiError> {
+        match self.windows.get_mut(&id) {
+            Some(WindowSlot::Fake(fake)) if !fake.closed => {
+                let _ = (mode, title, default_name, filter_ext);
+                Ok(fake.pop_dialog_response())
+            }
+            Some(WindowSlot::Fake(_)) => Err(GuiError::Closed),
+            #[cfg(feature = "windowing")]
+            Some(WindowSlot::Real(_)) => {
+                dialogs::run_native_file_dialog(mode, title, default_name, filter_ext)
+                    .map_err(GuiError::WindowFailed)
+            }
+            None => {
+                let _ = (mode, title, default_name, filter_ext);
+                Err(GuiError::Closed)
+            }
+        }
+    }
+
+    /// Decodes a `MOMN` menu bar stream and binds its menus and shortcuts to `id`.
+    pub fn set_menu(&mut self, id: GuiWindowId, stream: &[u8]) -> Result<(), GuiError> {
+        let menus = decode_menu_stream(stream)?;
+        match self.windows.get_mut(&id) {
+            Some(WindowSlot::Fake(fake)) if !fake.closed => {
+                fake.set_menu(menus);
+                Ok(())
+            }
+            Some(WindowSlot::Fake(_)) => Err(GuiError::Closed),
+            #[cfg(feature = "windowing")]
+            Some(WindowSlot::Real(real_id)) => {
+                let Some(ref mut backend) = self.real else {
+                    return Err(GuiError::Closed);
+                };
+                backend.set_menu(*real_id, menus)
+            }
+            None => Err(GuiError::Closed),
+        }
+    }
+
+    /// Validates and loads custom font bytes (TTF/OTF/TTC) into the window's renderer.
+    pub fn load_font_bytes(&mut self, id: GuiWindowId, data: Vec<u8>) -> Result<usize, GuiError> {
+        match self.windows.get_mut(&id) {
+            Some(WindowSlot::Fake(fake)) if !fake.closed => fake.load_font_bytes(data),
+            Some(WindowSlot::Fake(_)) => Err(GuiError::Closed),
+            #[cfg(feature = "windowing")]
+            Some(WindowSlot::Real(real_id)) => {
+                let Some(ref mut backend) = self.real else {
+                    return Err(GuiError::Closed);
+                };
+                backend.load_font_bytes(*real_id, data)
             }
             None => Err(GuiError::Closed),
         }
@@ -568,5 +666,212 @@ mod tests {
             decode_draw_stream(b"MODR\x00\x02\x00\x00"),
             Err(GuiError::InvalidDrawStream(_))
         ));
+    }
+
+    #[test]
+    fn menu_stream_round_trip_and_shortcuts() {
+        let menus = vec![MenuSpec {
+            label: "File".to_string(),
+            items: vec![
+                MenuItemSpec {
+                    id: "file.open".to_string(),
+                    label: "Open...".to_string(),
+                    shortcut: "CmdOrCtrl+O".to_string(),
+                    enabled: true,
+                    separator: false,
+                },
+                MenuItemSpec {
+                    id: "sep1".to_string(),
+                    label: String::new(),
+                    shortcut: String::new(),
+                    enabled: true,
+                    separator: true,
+                },
+                MenuItemSpec {
+                    id: "file.disabled".to_string(),
+                    label: "Disabled".to_string(),
+                    shortcut: "Ctrl+Shift+D".to_string(),
+                    enabled: false,
+                    separator: false,
+                },
+                MenuItemSpec {
+                    id: "tab.reopen".to_string(),
+                    label: "Reopen Closed Tab".to_string(),
+                    shortcut: "Ctrl+Shift+T".to_string(),
+                    enabled: true,
+                    separator: false,
+                },
+            ],
+        }];
+        let bytes = encode_menu_stream(&menus);
+        assert!(bytes.starts_with(&MENU_STREAM_MAGIC));
+        let decoded = decode_menu_stream(&bytes).expect("decode menu stream");
+        assert_eq!(decoded, menus);
+
+        let primary_mods = KeyModifiers {
+            shift: false,
+            ctrl: !cfg!(target_os = "macos"),
+            alt: false,
+            meta: cfg!(target_os = "macos"),
+        };
+        assert_eq!(
+            match_menu_shortcut(&decoded, "o", primary_mods),
+            Some("file.open".to_string())
+        );
+
+        let shift_ctrl = KeyModifiers {
+            shift: true,
+            ctrl: true,
+            alt: false,
+            meta: false,
+        };
+        assert_eq!(
+            match_menu_shortcut(&decoded, "t", shift_ctrl),
+            Some("tab.reopen".to_string())
+        );
+        // Disabled items must never fire.
+        assert_eq!(match_menu_shortcut(&decoded, "d", shift_ctrl), None);
+
+        assert!(matches!(
+            decode_menu_stream(b"BADMENU"),
+            Err(GuiError::InvalidDrawStream(_))
+        ));
+    }
+
+    #[test]
+    fn draw_text_font_and_menu_event_round_trip() {
+        let ev = GuiEvent::MenuTriggered {
+            id: "file.save".to_string(),
+        };
+        let ev_bytes = encode_gui_event(&ev);
+        assert_eq!(decode_gui_event(&ev_bytes).expect("decode"), ev);
+
+        let cmds = vec![
+            DrawCmd::Clear { color: 0xFFFF_FFFF },
+            DrawCmd::DrawTextFont {
+                x: 12.0,
+                y: 20.0,
+                text: "Custom Font".to_string(),
+                font_family: "Test Sans".to_string(),
+                color: 0x1122_33FF,
+                font_size: 18.0,
+                bold: true,
+                italic: false,
+                monospace: false,
+                underline: true,
+            },
+        ];
+        let stream = encode_draw_cmds(&cmds);
+        let decoded = decode_draw_stream(&stream).expect("decode DrawTextFont");
+        assert_eq!(decoded, cmds);
+    }
+
+    #[test]
+    fn fake_dialogs_set_menu_and_font_validation() {
+        let mut mgr = DisplayManager::new();
+        let scripted = vec![encode_gui_event(&GuiEvent::MenuTriggered {
+            id: "file.open".to_string(),
+        })];
+        let win = mgr
+            .open_window_with_dialogs(
+                true,
+                "Dialog Test".to_string(),
+                400,
+                300,
+                0,
+                0,
+                true,
+                scripted,
+                vec![
+                    Some("/tmp/chosen.html".to_string()),
+                    None,
+                    Some("/tmp/save.html".to_string()),
+                ],
+            )
+            .expect("open fake window with dialogs");
+
+        let evs = mgr.poll_events(win, Duration::ZERO).expect("poll");
+        assert_eq!(evs.len(), 1);
+        assert_eq!(
+            decode_gui_event(&evs[0]).expect("ev"),
+            GuiEvent::MenuTriggered {
+                id: "file.open".to_string()
+            }
+        );
+
+        let menu_bytes = encode_menu_stream(&[MenuSpec {
+            label: "File".to_string(),
+            items: vec![MenuItemSpec {
+                id: "file.open".to_string(),
+                label: "Open".to_string(),
+                shortcut: "Ctrl+O".to_string(),
+                enabled: true,
+                separator: false,
+            }],
+        }]);
+        mgr.set_menu(win, &menu_bytes).expect("set_menu");
+        assert!(mgr.set_menu(win, b"NOPE").is_err());
+
+        assert_eq!(
+            mgr.file_dialog(win, FileDialogMode::OpenFile, "Open", "", "html")
+                .expect("dialog 1"),
+            Some("/tmp/chosen.html".to_string())
+        );
+        assert_eq!(
+            mgr.file_dialog(win, FileDialogMode::OpenFolder, "Folder", "", "")
+                .expect("dialog 2"),
+            None
+        );
+        assert_eq!(
+            mgr.file_dialog(win, FileDialogMode::SaveFile, "Save", "out.html", "html")
+                .expect("dialog 3"),
+            Some("/tmp/save.html".to_string())
+        );
+        // Empty queue falls back cleanly to Ok(None).
+        assert_eq!(
+            mgr.file_dialog(win, FileDialogMode::OpenFile, "Extra", "", "")
+                .expect("dialog 4"),
+            None
+        );
+
+        assert!(mgr.load_font_bytes(win, Vec::new()).is_err());
+        assert!(
+            mgr.load_font_bytes(win, b"not a real font".to_vec())
+                .is_err()
+        );
+
+        if let Ok(ttf) =
+            std::fs::read("/usr/share/fonts/opentype/ipafont-gothic/ipag.ttf").or_else(|_| {
+                std::fs::read("/usr/share/fonts/truetype/ancient-scripts/Symbola_hint.ttf")
+            })
+        {
+            let count = mgr.load_font_bytes(win, ttf).expect("load system ttf");
+            assert!(count >= 1);
+        }
+
+        let cmds = encode_draw_cmds(&[
+            DrawCmd::Clear { color: 0xFFFF_FFFF },
+            DrawCmd::DrawTextFont {
+                x: 8.0,
+                y: 10.0,
+                text: "Font Test".to_string(),
+                font_family: "IPAGothic".to_string(),
+                color: 0x0000_00FF,
+                font_size: 14.0,
+                bold: false,
+                italic: false,
+                monospace: false,
+                underline: false,
+            },
+        ]);
+        mgr.present(win, &cmds).expect("present DrawTextFont");
+        let png = mgr.render_png(win).expect("render png");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        assert!(mgr.close_window(win));
+        assert_eq!(
+            mgr.file_dialog(win, FileDialogMode::OpenFile, "Closed", "", ""),
+            Err(GuiError::Closed)
+        );
     }
 }

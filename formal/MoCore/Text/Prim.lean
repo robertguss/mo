@@ -140,7 +140,9 @@ def ioOps : List (String × IoOp) :=
    ("displaySetCursorRaw", .displaySetCursorRaw), ("displayMeasureTextRaw", .displayMeasureTextRaw),
    ("displayClipboardGetRaw", .displayClipboardGetRaw),
    ("displayClipboardSetRaw", .displayClipboardSetRaw), ("displayClose", .displayClose),
-   ("displayRenderPngRaw", .displayRenderPngRaw), ("displayFakeRaw", .displayFakeRaw)]
+   ("displayRenderPngRaw", .displayRenderPngRaw), ("displayFakeRaw", .displayFakeRaw),
+   ("displayFileDialogRaw", .displayFileDialogRaw), ("displaySetMenuRaw", .displaySetMenuRaw),
+   ("displayLoadFontRaw", .displayLoadFontRaw), ("displayFakeDialogsRaw", .displayFakeDialogsRaw)]
 def ioOut : IoOp → Sexp
   | .readText ro => tag "readText" [boolean ro]
   | .readBytes ro => tag "readBytes" [boolean ro]

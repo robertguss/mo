@@ -13,6 +13,12 @@ MouseButton(..),
 Cursor(..),
 GradientStop(..),
 DrawCmd(..),
+MenuItem(..),
+Menu(..),
+menu_item,
+menu_separator,
+menu,
+encode_menus,
 Event(..),
 DisplayError(..),
 TextMetrics(..),
@@ -29,7 +35,13 @@ measure_text,
 clipboard_get,
 clipboard_set,
 render_png,
+open_file_dialog,
+save_file_dialog,
+open_folder_dialog,
+set_menu,
+load_font,
 fake,
+fake_with_dialogs,
 run_app
 
 ## An RGBA color with 8-bit channels (`0..=255`).
@@ -137,6 +149,33 @@ enum DrawCmd
     closed?: Bool
   )
   DrawImage(x: Float, y: Float, w: Float, h: Float, img_w: Int, img_h: Int, rgba: Bytes)
+  DrawTextFont(
+    x: Float,
+    y: Float,
+    text: Text,
+    font_family: Text,
+    color: Color,
+    font_size: Float,
+    bold?: Bool,
+    italic?: Bool,
+    monospace?: Bool,
+    underline?: Bool
+  )
+end
+
+## One item inside an application menu bar dropdown.
+struct MenuItem
+  id: Text
+  label: Text
+  shortcut: Text
+  enabled?: Bool
+  separator?: Bool
+end
+
+## One top-level menu in an application menu bar.
+struct Menu
+  label: Text
+  items: List(MenuItem)
 end
 
 ## Normalized input and window-lifecycle event returned by `poll_events`.
@@ -153,6 +192,7 @@ enum Event
   KeyUp(key: Text, modifiers: Modifiers)
   TextInput(text: Text)
   FileDropped(path: Text)
+  MenuTriggered(id: Text)
 end
 
 ## Typed error returned by windowing, rendering, and clipboard operations.
@@ -433,6 +473,51 @@ fn encode_draw_cmds(cmds: List(DrawCmd)) : Bytes
           fx_bytes(w)
         ).append(fx_bytes(h)).append(Bytes.from_u32_be(safe_iw)).append(Bytes.from_u32_be(safe_ih))
           .append(Bytes.from_u32_be(safe_len)).append(pixels.slice(0, safe_len))
+      DrawTextFont(
+        x: x,
+        y: y,
+        text: txt,
+        font_family: fam,
+        color: c,
+        font_size: fs,
+        bold?: b,
+        italic?: it,
+        monospace?: mo,
+        underline?: ul
+      ): chunks = chunks.append(one_byte(16)).append(fx_bytes(x)).append(fx_bytes(y)).append(
+        str_bytes(txt)
+      ).append(str_bytes(fam)).append(color_bytes(c)).append(fx_bytes(fs)).append(bool_byte(b))
+        .append(bool_byte(it)).append(bool_byte(mo)).append(bool_byte(ul))
+    end
+  end
+  Bytes.join(chunks)
+end
+
+## Creates an enabled, non-separator `MenuItem`.
+fn menu_item(id: Text, label: Text, shortcut: Text) : MenuItem
+  MenuItem(id: id, label: label, shortcut: shortcut, enabled?: true, separator?: false)
+end
+
+## Creates a horizontal separator `MenuItem`.
+fn menu_separator() : MenuItem
+  MenuItem(id: "", label: "", shortcut: "", enabled?: true, separator?: true)
+end
+
+## Creates a top-level `Menu`.
+fn menu(label: Text, items: List(MenuItem)) : Menu
+  Menu(label: label, items: items)
+end
+
+## Encodes `menus` into a `MOMN` v1 binary menu bar stream.
+fn encode_menus(menus: List(Menu)) : Bytes
+  var chunks = ["MOMN".bytes, Bytes.from_u32_be(menus.size)]
+  for m in menus
+    chunks = chunks.append(str_bytes(m.label)).append(Bytes.from_u32_be(m.items.size))
+    for item in m.items
+      flags = (if item.enabled?: 1 else: 0) + (if item.separator?: 2 else: 0)
+      chunks = chunks.append(str_bytes(item.id)).append(str_bytes(item.label)).append(
+        str_bytes(item.shortcut)
+      ).append(one_byte(flags))
     end
   end
   Bytes.join(chunks)
@@ -489,6 +574,7 @@ fn encode_event(ev: Event) : Bytes
     ])
     TextInput(text: t): Bytes.join([one_byte(11), str_bytes(t)])
     FileDropped(path: p): Bytes.join([one_byte(12), str_bytes(p)])
+    MenuTriggered(id: id): Bytes.join([one_byte(13), str_bytes(id)])
   end
 end
 
@@ -599,6 +685,10 @@ fn decode_event(raw: Bytes) : Option(Event)
       (p, next_pos) = try read_text(raw, 1)
       return None if raw.size != next_pos
       Some(FileDropped(path: p))
+    13:
+      (id, next_pos) = try read_text(raw, 1)
+      return None if raw.size != next_pos
+      Some(MenuTriggered(id: id))
     _: None
   end
 end
@@ -687,12 +777,67 @@ fn render_png(window: Display.Window) : Result(Bytes, DisplayError)
   end
 end
 
+## Opens a native file-selection dialog and returns `Some(path)` or `None` if cancelled.
+fn open_file_dialog(window: Display.Window, title: Text, filter_ext: Text) : Result(
+  Option(Text),
+  DisplayError
+)
+  case window.file_dialog_raw(0, title, "", filter_ext)
+    Ok(p): Ok(p)
+    Error(raw): Error(parse_error(raw))
+  end
+end
+
+## Opens a native save-file dialog pre-filled with `default_name`.
+fn save_file_dialog(window: Display.Window, title: Text, default_name: Text, filter_ext: Text) : Result(
+  Option(Text),
+  DisplayError
+)
+  case window.file_dialog_raw(1, title, default_name, filter_ext)
+    Ok(p): Ok(p)
+    Error(raw): Error(parse_error(raw))
+  end
+end
+
+## Opens a native folder-selection dialog and returns `Some(path)` or `None` if cancelled.
+fn open_folder_dialog(window: Display.Window, title: Text) : Result(Option(Text), DisplayError)
+  case window.file_dialog_raw(2, title, "", "")
+    Ok(p): Ok(p)
+    Error(raw): Error(parse_error(raw))
+  end
+end
+
+## Registers top-level application menus and keyboard shortcuts on `window`.
+fn set_menu(window: Display.Window, menus: List(Menu)) : Result(Unit, DisplayError)
+  case window.set_menu_raw(encode_menus(menus))
+    Ok(_): Ok(Unit)
+    Error(raw): Error(parse_error(raw))
+  end
+end
+
+## Validates and loads custom TTF/OTF/TTC font bytes into `window`'s renderer.
+fn load_font(window: Display.Window, font_bytes: Bytes) : Result(Int, DisplayError)
+  case window.load_font_raw(font_bytes)
+    Ok(n): Ok(n)
+    Error(raw): Error(parse_error(raw))
+  end
+end
+
 ## Compiler-lowered scripted fake display for spec blocks and `mo test` (reference 12.4).
 fn fake(events: List(Event)) : Display
   if events.empty?
     stop "compiler-lowered Display.fake"
   else
     stop "compiler-lowered Display.fake"
+  end
+end
+
+## Compiler-lowered scripted fake display with pre-queued file dialog results (reference 12.4).
+fn fake_with_dialogs(events: List(Event), dialogs: List(Option(Text))) : Display
+  if events.empty? and dialogs.empty?
+    stop "compiler-lowered Display.fake_with_dialogs"
+  else
+    stop "compiler-lowered Display.fake_with_dialogs"
   end
 end
 
@@ -779,7 +924,8 @@ test "event binary round-trip covers all variants"
     KeyDown(key: "Enter", modifiers: m, repeat?: true),
     KeyUp(key: "Escape", modifiers: no_modifiers()),
     TextInput(text: "hello €"),
-    FileDropped(path: "/tmp/note.html")
+    FileDropped(path: "/tmp/note.html"),
+    MenuTriggered(id: "file.save")
   ]
   for ev in evs
     assert decode_event(encode_event(ev)) == Some(ev)
@@ -911,10 +1057,76 @@ test "run_app dispatches events and exits on CloseRequested"
         ) | MouseUp(x: _, y: _, button: _, modifiers: _) | Scroll(dx: _, dy: _, modifiers: _) | KeyUp(
           key: _,
           modifiers: _
-        ) | TextInput(text: _) | FileDropped(path: _): Continue(state: count)
+        ) | TextInput(text: _) | FileDropped(path: _) | MenuTriggered(id: _): Continue(state: count)
       end
     end,
     fn(_win, _count) [Clear(color: hex(0x1E293B))] end
   )
   assert res == Ok((0, 11))
+end
+
+test "fake_with_dialogs, menus, DrawTextFont, and load_font"
+  disp = Display.fake_with_dialogs(
+    [MenuTriggered(id: "file.open"), CloseRequested],
+    [Some("/tmp/picked.html"), None, Some("/tmp/saved.html")]
+  )
+  win = case open(disp, window_spec("Dialogs", 320, 200))
+    Ok(w): w
+    Error(_): stop "open failed"
+  end
+  menus = [
+    menu(
+      "File",
+      [
+        menu_item("file.open", "Open...", "CmdOrCtrl+O"),
+        menu_separator(),
+        menu_item("file.save", "Save...", "CmdOrCtrl+S")
+      ]
+    )
+  ]
+  menu_bytes = encode_menus(menus)
+  assert menu_bytes.slice(0, 4) == "MOMN".bytes
+  assert set_menu(win, menus) == Ok(Unit)
+  assert open_file_dialog(win, "Open HTML", "html") == Ok(Some("/tmp/picked.html"))
+  assert open_folder_dialog(win, "Choose Folder") == Ok(None)
+  assert save_file_dialog(win, "Save HTML", "page.html", "html") == Ok(Some("/tmp/saved.html"))
+  assert open_file_dialog(win, "After Queue", "") == Ok(None)
+
+  bad_font = load_font(win, "corrupt font bytes".bytes)
+  case bad_font
+    Ok(_): stop "expected font error"
+    Error(_): assert true
+  end
+
+  font_cmds = [
+    Clear(color: hex(0xFFFFFF)),
+    DrawTextFont(
+      x: 16.0,
+      y: 24.0,
+      text: "Styled Custom Font",
+      font_family: "Sans",
+      color: hex(0x0F172A),
+      font_size: 16.0,
+      bold?: false,
+      italic?: false,
+      monospace?: false,
+      underline?: true
+    )
+  ]
+  assert present(win, font_cmds) == Ok(Unit)
+  png = case render_png(win)
+    Ok(b): b
+    Error(_): stop "render_png failed"
+  end
+  png_sig = Bytes.from_hex("89504e470d0a1a0a") or stop "sig"
+  assert png.slice(0, 8) == png_sig
+  case poll_events(win, 0.milliseconds)
+    Ok(evs1): assert evs1 == [MenuTriggered(id: "file.open")]
+    Error(_): stop "poll failed"
+  end
+  case poll_events(win, 0.milliseconds)
+    Ok(evs2): assert evs2 == [CloseRequested]
+    Error(_): stop "poll 2 failed"
+  end
+  win.close
 end

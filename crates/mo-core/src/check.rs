@@ -1747,6 +1747,35 @@ impl<'a> Checker<'a> {
                     let lb = self.unary(TyTag::List, s_bytes);
                     self.sig1(disp, lb)
                 }
+                CoreIoNullaryOp::DisplayFileDialogRaw => {
+                    let win = self.cap_ty(Cap::Window);
+                    let opt = self.unary(TyTag::Option, s_text);
+                    let res = self.binary(TyTag::Result, opt, s_text);
+                    Signature {
+                        ret: res,
+                        args: SigArgs::Selected(vec![win, s_int, s_text, s_text, s_text]),
+                        count: 5,
+                        spec: false,
+                    }
+                }
+                CoreIoNullaryOp::DisplaySetMenuRaw => {
+                    let win = self.cap_ty(Cap::Window);
+                    let res = self.binary(TyTag::Result, s_unit, s_text);
+                    self.sig2(res, win, s_bytes)
+                }
+                CoreIoNullaryOp::DisplayLoadFontRaw => {
+                    let win = self.cap_ty(Cap::Window);
+                    let res = self.binary(TyTag::Result, s_int, s_text);
+                    self.sig2(res, win, s_bytes)
+                }
+                CoreIoNullaryOp::DisplayFakeDialogsRaw => {
+                    spec = true;
+                    let disp = self.cap_ty(Cap::Display);
+                    let lb = self.unary(TyTag::List, s_bytes);
+                    let opt = self.unary(TyTag::Option, s_text);
+                    let lo = self.unary(TyTag::List, opt);
+                    self.sig2(disp, lb, lo)
+                }
             },
         };
         s.spec = spec;

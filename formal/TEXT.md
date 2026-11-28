@@ -71,6 +71,10 @@ effects. `sqliteFake` is spec-only.
 | `displayClose` | Display.Window | Unit |
 | `displayRenderPngRaw` | Display.Window | Result(Bytes, Text) |
 | `displayFakeRaw` | List(Bytes) | Display |
+| `displayFileDialogRaw` | Display.Window, Int, Text, Text, Text | Result(Option(Text), Text) |
+| `displaySetMenuRaw` | Display.Window, Bytes | Result(Unit, Text) |
+| `displayLoadFontRaw` | Display.Window, Bytes | Result(Int, Text) |
+| `displayFakeDialogsRaw` | List(Bytes), List(Option(Text)) | Display |
 | `secureRandomBytes` | SecureRandom, Int | Bytes |
 | `secureRandomSeeded` | Int | SecureRandom |
 | `writeBytes` | Files, Text, Bytes | Result(Unit, FileError) |
