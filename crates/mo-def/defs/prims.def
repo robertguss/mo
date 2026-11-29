@@ -270,5 +270,9 @@ PRIM(UNICODE16_WORDS,           "Unicode16", "words",              "fn(Text) : L
 PRIM(BYTES_SORT_KV_STREAM,      "Bytes",     "sort_kv_stream",     "fn(Bytes, Bool) : Result((List(Bytes), List(Bytes)), Text)", "bb", "")
 PRIM(BYTES_FTS_MERGE_PARTITION, "Bytes",     "fts_merge_partition","fn(Bytes, Float, Float, Float, Bool) : Result((List(Bytes), List(Bytes), List(Bytes), List(Bytes), List(Bytes)), Text)", "bbbbb", "")
 PRIM(UNICODE16_FTS_PACK_CHUNK,  "Unicode16", "fts_pack_chunk",     "fn(List(Text), List(Int), List(Int), List(Int), List(Int), Int, Int, Bool) : Result((List(Int), List(Int), List(Bytes), List(Bytes)), Text)", "bbbbbbbb", "")
+PRIM(BYTES_FTS_PLAN_BLOCKS,     "Bytes",     "fts_plan_blocks",    "fn(Bytes, Float, Float, Float, Float, Bool, Int) : Result((Int, List(Int), List(Int), List(Float), List(Int)), Text)", "bbbbbbb", "")
+PRIM(BYTES_FTS_SCORE_BLOCK,     "Bytes",     "fts_score_block",    "fn(Bytes, Float, Float, Float, Float, Int, Float) : Result((List(Int), List(Float), List(Int), List(Int)), Text)", "bbbbbbb", "")
+PRIM(BYTES_FTS_PHRASE_MATCH,    "Bytes",     "fts_phrase_match",   "fn(List(Bytes), List(Int)) : Result(Bool, Text)", "bb", "")
+PRIM(BYTES_PACK_SLOTTED_LEAVES, "Bytes",     "pack_slotted_leaves","fn(List(Bytes), List(Bytes), Int, Int, Int) : Result((List(Bytes), List(Bytes), List(Int), Int), Text)", "bbbbb", "")
 
 #undef PRIM

@@ -135,7 +135,7 @@ test "batch FTS chunk packing, KV stream sorting, and partition merging round-tr
   assert dtoks == [5, 0]
   assert dwlens == [9, 0]
   assert dterms.size == 2
-  assert parts.size == 61
+  assert parts.size == 128
 
   combined = Bytes.join(parts)
   assert Bytes.fts_merge_partition(combined, 9.0.to_float, 1.2.to_float, 0.75.to_float, true) is
@@ -145,6 +145,45 @@ test "batch FTS chunk packing, KV stream sorting, and partition merging round-tr
   assert bk.size == 5
   assert bv.size == 5
   assert pv.size == 5
+
+  tdir0 = tv.get(0) or stop "tdir 0"
+  assert Bytes.fts_plan_blocks(
+    tdir0,
+    1.0.to_float,
+    9.0.to_float,
+    1.2.to_float,
+    0.75.to_float,
+    true,
+    0
+  ) is Ok((1, mds, mws, ubs, sblks))
+  assert mds == [1]
+  assert mws.size == 1
+  assert ubs.size == 1
+  assert sblks == [0]
+
+  blk0 = bv.get(0) or stop "blk 0"
+  assert Bytes.fts_score_block(blk0, 1.0.to_float, 9.0.to_float, 1.2.to_float, 0.75.to_float, 0, 0.0.to_float) is
+    Ok((dids, scs, fms, sids))
+  assert dids == [1]
+  assert scs.size == 1
+  assert fms == [1]
+  assert sids == [0]
+
+  pos0 = pv.get(0) or stop "pos 0"
+  assert Bytes.fts_phrase_match([pos0], [0]) == Ok(true)
+
+  packed_pages = Bytes.pack_slotted_leaves(
+    ["a".bytes, "b".bytes],
+    ["hello".bytes, Bytes.zeroed(2500)],
+    2,
+    3845,
+    6
+  )
+  assert packed_pages is Ok((pchunks, lkeys, lpids, next_pid))
+  assert pchunks.size == 1
+  assert lkeys == ["a".bytes]
+  assert lpids.size == 1
+  assert next_pid == 3
 
   kv_raw = Bytes.join([
     Bytes.from_u32_be(1),

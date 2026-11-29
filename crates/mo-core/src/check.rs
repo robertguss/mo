@@ -1088,6 +1088,67 @@ impl<'a> Checker<'a> {
                         spec: false,
                     }
                 }
+                CoreBytesOp::FtsPlanBlocks => {
+                    let lint = self.unary(TyTag::List, s_int);
+                    let lfloat = self.unary(TyTag::List, s_float);
+                    let ok_ty = self.intern(
+                        TyTag::Tuple,
+                        vec![s_int, lint, lint, lfloat, lint],
+                        "",
+                        Cap::Console,
+                    );
+                    let res = self.binary(TyTag::Result, ok_ty, s_text);
+                    Signature {
+                        ret: res,
+                        count: 7,
+                        args: SigArgs::Selected(vec![
+                            s_bytes, s_float, s_float, s_float, s_float, s_bool, s_int,
+                        ]),
+                        spec: false,
+                    }
+                }
+                CoreBytesOp::FtsScoreBlock => {
+                    let lint = self.unary(TyTag::List, s_int);
+                    let lfloat = self.unary(TyTag::List, s_float);
+                    let ok_ty = self.intern(
+                        TyTag::Tuple,
+                        vec![lint, lfloat, lint, lint],
+                        "",
+                        Cap::Console,
+                    );
+                    let res = self.binary(TyTag::Result, ok_ty, s_text);
+                    Signature {
+                        ret: res,
+                        count: 7,
+                        args: SigArgs::Selected(vec![
+                            s_bytes, s_float, s_float, s_float, s_float, s_int, s_float,
+                        ]),
+                        spec: false,
+                    }
+                }
+                CoreBytesOp::FtsPhraseMatch => {
+                    let lbytes = self.unary(TyTag::List, s_bytes);
+                    let lint = self.unary(TyTag::List, s_int);
+                    let res = self.binary(TyTag::Result, s_bool, s_text);
+                    self.sig2(res, lbytes, lint)
+                }
+                CoreBytesOp::PackSlottedLeaves => {
+                    let lbytes = self.unary(TyTag::List, s_bytes);
+                    let lint = self.unary(TyTag::List, s_int);
+                    let ok_ty = self.intern(
+                        TyTag::Tuple,
+                        vec![lbytes, lbytes, lint, s_int],
+                        "",
+                        Cap::Console,
+                    );
+                    let res = self.binary(TyTag::Result, ok_ty, s_text);
+                    Signature {
+                        ret: res,
+                        count: 5,
+                        args: SigArgs::Selected(vec![lbytes, lbytes, s_int, s_int, s_int]),
+                        spec: false,
+                    }
+                }
             },
             Prim::Unicode16(op) => match op {
                 CoreUnicodeOp::Graphemes | CoreUnicodeOp::Words => {

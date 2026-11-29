@@ -53,7 +53,9 @@ def bytesOps : List (String × BytesOp) :=
    ("compareSliceAt", .compareSliceAt), ("dotU16BeBiased", .dotU16BeBiased),
    ("dotU8Biased", .dotU8Biased), ("zlibCompress", .zlibCompress),
    ("zlibDecompress", .zlibDecompress), ("sortKvStream", .sortKvStream),
-   ("ftsMergePartition", .ftsMergePartition)]
+   ("ftsMergePartition", .ftsMergePartition), ("ftsPlanBlocks", .ftsPlanBlocks),
+   ("ftsScoreBlock", .ftsScoreBlock), ("ftsPhraseMatch", .ftsPhraseMatch),
+   ("packSlottedLeaves", .packSlottedLeaves)]
 def unicodeOps : List (String × UnicodeOp) :=
   [("graphemes", .graphemes), ("displayWidth", .displayWidth), ("normalizeNfc", .normalizeNfc),
    ("lowercase", .lowercase), ("uppercase", .uppercase), ("letter", .letter), ("digit", .digit),

@@ -308,6 +308,10 @@ no functions, only tests that pin what reference section 14 says they do.
 | `zlib_decompress(max_bytes)` | primitive | `BYTES_ZLIB_DECOMPRESS` | pure-Rust `miniz_oxide` zlib/inflate decompression enforcing `max_bytes` output cap and Adler-32 checksum |
 | `sort_kv_stream(reject_duplicates?)` | primitive | `BYTES_SORT_KV_STREAM` | parses length-prefixed `(key, val)` byte records, sorts ascending by key, and optionally rejects duplicate keys |
 | `fts_merge_partition(avgdl, k1, b, store_positions?)` | primitive | `BYTES_FTS_MERGE_PARTITION` | groups one monotonic FTS spill partition into sorted term directories, 128-doc BM25 block summaries, and position blocks |
+| `fts_plan_blocks(idf, avgdl, k1, b, fresh?, req_scope_id)` | primitive | `BYTES_FTS_PLAN_BLOCKS` | parses an FTS v2 term directory, filters by scope mask, computes Block-Max UBs, and sorts block indices descending by UB |
+| `fts_score_block(idf, avgdl, k1, b, req_scope_id, min_score)` | primitive | `BYTES_FTS_SCORE_BLOCK` | decodes and BM25-scores one 128-doc posting block, returning only entries matching `req_scope_id` with `score >= min_score` |
+| `Bytes.fts_phrase_match(pos_blocks, slot_indices)` | primitive | `BYTES_FTS_PHRASE_MATCH` | decodes delta-varint position slots from raw `_fts_pos` blocks and checks exact consecutive adjacency |
+| `Bytes.pack_slotted_leaves(keys, values, start_page_id, target_leaf_bytes, compress_level)` | primitive | `BYTES_PACK_SLOTTED_LEAVES` | packs sorted KV entries into SHA-256-sealed 4 KiB slotted leaf and optional zlib/raw overflow pages |
 
 ## Unit
 

@@ -1107,6 +1107,10 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Bytes.zlib_decompress" => Some(Prim::Bytes(CoreBytesOp::ZlibDecompress)),
         "Bytes.sort_kv_stream" => Some(Prim::Bytes(CoreBytesOp::SortKvStream)),
         "Bytes.fts_merge_partition" => Some(Prim::Bytes(CoreBytesOp::FtsMergePartition)),
+        "Bytes.fts_plan_blocks" => Some(Prim::Bytes(CoreBytesOp::FtsPlanBlocks)),
+        "Bytes.fts_score_block" => Some(Prim::Bytes(CoreBytesOp::FtsScoreBlock)),
+        "Bytes.fts_phrase_match" => Some(Prim::Bytes(CoreBytesOp::FtsPhraseMatch)),
+        "Bytes.pack_slotted_leaves" => Some(Prim::Bytes(CoreBytesOp::PackSlottedLeaves)),
         // Range
         "Range.to_list" => Some(Prim::Range(CoreRangeOp::ToList)),
         "Range.contains?" => Some(Prim::Range(CoreRangeOp::Contains)),

@@ -311,6 +311,7 @@ inductive BytesOp where
   | empty | zeroed | fromList | toList | fromU16Be | fromU32Be | fromI64Be
   | u16BeAt | u32BeAt | i64BeAt | isEmpty | compareSliceAt | dotU16BeBiased | dotU8Biased
   | zlibCompress | zlibDecompress | sortKvStream | ftsMergePartition
+  | ftsPlanBlocks | ftsScoreBlock | ftsPhraseMatch | packSlottedLeaves
   deriving DecidableEq, Repr, Inhabited
 
 /-- Unicode 16.0 trusted primitives; Core specifies their interface, not tables. -/
@@ -536,6 +537,16 @@ def BytesOp.sig : BytesOp → List Ty × Ty
   | .ftsMergePartition =>
     ([.bytes, .float, .float, .float, .bool],
      .result (.tuple [.list .bytes, .list .bytes, .list .bytes, .list .bytes, .list .bytes]) .text)
+  | .ftsPlanBlocks =>
+    ([.bytes, .float, .float, .float, .float, .bool, .int],
+     .result (.tuple [.int, .list .int, .list .int, .list .float, .list .int]) .text)
+  | .ftsScoreBlock =>
+    ([.bytes, .float, .float, .float, .float, .int, .float],
+     .result (.tuple [.list .int, .list .float, .list .int, .list .int]) .text)
+  | .ftsPhraseMatch => ([.list .bytes, .list .int], .result .bool .text)
+  | .packSlottedLeaves =>
+    ([.list .bytes, .list .bytes, .int, .int, .int],
+     .result (.tuple [.list .bytes, .list .bytes, .list .int, .int]) .text)
 
 def RangeOp.sig : RangeOp → List Ty × Ty
   | .make => ([.int, .int], .range)

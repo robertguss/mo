@@ -177,7 +177,11 @@ pub fn call(
         | PrimId::BytesZlibCompress
         | PrimId::BytesZlibDecompress
         | PrimId::BytesSortKvStream
-        | PrimId::BytesFtsMergePartition => text::call(heap, types, prim, params, result_ty, args),
+        | PrimId::BytesFtsMergePartition
+        | PrimId::BytesFtsPlanBlocks
+        | PrimId::BytesFtsScoreBlock
+        | PrimId::BytesFtsPhraseMatch
+        | PrimId::BytesPackSlottedLeaves => text::call(heap, types, prim, params, result_ty, args),
 
         // List, Map, Set, Range
         PrimId::ListEmpty

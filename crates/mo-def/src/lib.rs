@@ -181,7 +181,7 @@ mod tests {
 
     #[test]
     fn pin_prim_counts_and_boundaries() {
-        assert_eq!(PRIM_COUNT, 202);
+        assert_eq!(PRIM_COUNT, 206);
         assert_eq!(PrimId::IntAbs as u32, 0);
         assert_eq!(PrimId::FloatToText as u32, 61);
         assert_eq!(PrimId::BytesDecodeUtf8 as u32, 103);
@@ -203,17 +203,21 @@ mod tests {
         assert_eq!(PrimId::BytesSortKvStream as u32, 199);
         assert_eq!(PrimId::BytesFtsMergePartition as u32, 200);
         assert_eq!(PrimId::Unicode16FtsPackChunk as u32, 201);
-        assert_eq!(PrimId::from_u32(202), None);
+        assert_eq!(PrimId::BytesFtsPlanBlocks as u32, 202);
+        assert_eq!(PrimId::BytesFtsScoreBlock as u32, 203);
+        assert_eq!(PrimId::BytesFtsPhraseMatch as u32, 204);
+        assert_eq!(PrimId::BytesPackSlottedLeaves as u32, 205);
+        assert_eq!(PrimId::from_u32(206), None);
 
         let first = PrimId::IntAbs.info();
         assert_eq!(first.module, "Int");
         assert_eq!(first.name, "abs");
         assert_eq!(first.params, "b");
 
-        let last = PrimId::Unicode16FtsPackChunk.info();
-        assert_eq!(last.module, "Unicode16");
-        assert_eq!(last.name, "fts_pack_chunk");
-        assert_eq!(last.params, "bbbbbbbb");
+        let last = PrimId::BytesPackSlottedLeaves.info();
+        assert_eq!(last.module, "Bytes");
+        assert_eq!(last.name, "pack_slotted_leaves");
+        assert_eq!(last.params, "bbbbb");
     }
 
     #[test]
@@ -373,7 +377,7 @@ mod tests {
         assert_eq!(CoreCmpOp::ALL.len(), 4);
         assert_eq!(CoreCharOp::ALL.len(), 8);
         assert_eq!(CoreTextOp::ALL.len(), 29);
-        assert_eq!(CoreBytesOp::ALL.len(), 27);
+        assert_eq!(CoreBytesOp::ALL.len(), 31);
         assert_eq!(CoreUnicodeOp::ALL.len(), 12);
         assert_eq!(CoreCryptoOp::ALL.len(), 9);
         assert_eq!(CoreJsonOp::ALL.len(), 2);

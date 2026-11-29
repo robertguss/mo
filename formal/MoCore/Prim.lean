@@ -367,6 +367,14 @@ def evalBytesOp (op : BytesOp) (vs : List Value) (w : World) : Outcome :=
     outside "Bytes.sort_kv_stream is a trusted primitive unavailable in mocore" w
   | .ftsMergePartition, [.bytes _, .float _, .float _, .float _, .bool _] =>
     outside "Bytes.fts_merge_partition is a trusted primitive unavailable in mocore" w
+  | .ftsPlanBlocks, [.bytes _, .float _, .float _, .float _, .float _, .bool _, .int _] =>
+    outside "Bytes.fts_plan_blocks is a trusted primitive unavailable in mocore" w
+  | .ftsScoreBlock, [.bytes _, .float _, .float _, .float _, .float _, .int _, .float _] =>
+    outside "Bytes.fts_score_block is a trusted primitive unavailable in mocore" w
+  | .ftsPhraseMatch, [.list _, .list _] =>
+    outside "Bytes.fts_phrase_match is a trusted primitive unavailable in mocore" w
+  | .packSlottedLeaves, [.list _, .list _, .int _, .int _, .int _] =>
+    outside "Bytes.pack_slotted_leaves is a trusted primitive unavailable in mocore" w
   | _, _ => wrongArgs "Bytes primitive"
 
 /-! ## Ranges -/

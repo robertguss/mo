@@ -660,39 +660,140 @@ pub fn call(
     }
 }
 
-const FTS_NUM_PARTITIONS: usize = 61;
+const FTS_NUM_PARTITIONS: usize = 128;
 
-fn term_partition_61(bs: &[u8]) -> usize {
-    let b0 = bs.first().copied().unwrap_or(0);
-    let b1 = bs.get(1).copied().unwrap_or(0);
-    let b2 = bs.get(2).copied().unwrap_or(0);
-    if b0 < 97 {
-        0
-    } else if b0 < 116 {
-        1 + (b0 as usize - 97) * 2 + usize::from(b1 >= 109)
-    } else if b0 == 116 {
-        if b1 < 104 {
-            39
-        } else if b1 == 104 {
-            if b2 < 102 { 40 } else { 41 }
-        } else {
-            42
-        }
-    } else if b0 <= 122 {
-        43 + (b0 as usize - 117) * 2 + usize::from(b1 >= 109)
-    } else if b0 <= 205 {
-        55
-    } else if b0 == 206 {
-        56
-    } else if b0 == 207 {
-        57
-    } else if b0 <= 214 {
-        58
-    } else if b0 == 215 {
-        59
-    } else {
-        60
-    }
+const FTS_PART_BOUNDS_127: [&[u8]; 127] = [
+    b"1",
+    b"15",
+    b"2",
+    b"3",
+    b"4",
+    b"5",
+    b"6",
+    b"7",
+    b"8",
+    b"9",
+    b"a",
+    b"a\x01",
+    b"al",
+    b"an",
+    b"and\x01",
+    b"ar",
+    b"as",
+    b"at",
+    b"b",
+    b"be",
+    b"bo",
+    b"bu",
+    b"c",
+    b"ch",
+    b"co",
+    b"com",
+    b"con",
+    b"d",
+    b"de",
+    b"di",
+    b"do",
+    b"e",
+    b"en",
+    b"ex",
+    b"f",
+    b"fa",
+    b"fi",
+    b"fo",
+    b"fr",
+    b"g",
+    b"go",
+    b"god\x01",
+    b"gr",
+    b"h",
+    b"ha",
+    b"he",
+    b"he\x01",
+    b"hi",
+    b"his\x01",
+    b"ho",
+    b"i",
+    b"in",
+    b"in\x01",
+    b"is",
+    b"is\x01",
+    b"it",
+    b"j",
+    b"je",
+    b"k",
+    b"l",
+    b"la",
+    b"le",
+    b"li",
+    b"lo",
+    b"lord\x01",
+    b"m",
+    b"ma",
+    b"me",
+    b"mi",
+    b"mo",
+    b"my",
+    b"n",
+    b"ne",
+    b"no",
+    b"not\x01",
+    b"o",
+    b"of",
+    b"of\x01",
+    b"on",
+    b"or",
+    b"ou",
+    b"p",
+    b"pa",
+    b"pe",
+    b"po",
+    b"pr",
+    b"ps",
+    b"r",
+    b"re",
+    b"ri",
+    b"ro",
+    b"s",
+    b"sa",
+    b"se",
+    b"sh",
+    b"si",
+    b"so",
+    b"st",
+    b"su",
+    b"t",
+    b"th",
+    b"tha",
+    b"the",
+    b"the\x01",
+    b"thi",
+    b"tho",
+    b"to",
+    b"to\x01",
+    b"tr",
+    b"u",
+    b"v",
+    b"w",
+    b"wa",
+    b"we",
+    b"wh",
+    b"wi",
+    b"with\x01",
+    b"wo",
+    b"y",
+    b"\x80",
+    b"\xce",
+    b"\xcf",
+    b"\xd0",
+    b"\xd7",
+    b"\xd7\x99",
+    b"\xd7\xa2",
+    b"\xd8",
+];
+
+fn term_partition_128(bs: &[u8]) -> usize {
+    FTS_PART_BOUNDS_127.partition_point(|bound| *bound <= bs)
 }
 
 fn cap_utf8_prefix(s: &str, eff_cap: usize) -> &str {
@@ -1048,7 +1149,7 @@ fn fts_pack_chunk_prim(
             docterms_blob.extend_from_slice(&tlen_u16.to_be_bytes());
             docterms_blob.extend_from_slice(t_bs);
 
-            let part = term_partition_61(t_bs);
+            let part = term_partition_128(t_bs);
             let pbuf = &mut part_bufs[part];
             pbuf.extend_from_slice(&tlen_u16.to_be_bytes());
             pbuf.extend_from_slice(t_bs);
@@ -1198,7 +1299,12 @@ mod tests {
         let w_strs: Vec<&str> = w_heb.as_list().iter().map(Value::as_text).collect();
         assert_eq!(w_strs, vec!["כָּל", "הָאָרֶץ", "ἀγάπη", "πίστις", "Arvo", "v2"]);
 
-        // 61-partition mapping preserves strict lexicographic byte order across boundaries.
+        // 128-partition boundary table is strictly sorted and monotonic across UTF-8 byte order.
+        for pair in FTS_PART_BOUNDS_127.windows(2) {
+            assert!(pair[0] < pair[1]);
+        }
+        assert_eq!(term_partition_128(b"0"), 0);
+        assert_eq!(term_partition_128(b"\xff"), 127);
         let boundary_samples: Vec<&[u8]> = vec![
             b"123",
             b"aa",
@@ -1217,7 +1323,7 @@ mod tests {
         ];
         for pair in boundary_samples.windows(2) {
             assert!(pair[0] <= pair[1]);
-            assert!(term_partition_61(pair[0]) <= term_partition_61(pair[1]));
+            assert!(term_partition_128(pair[0]) <= term_partition_128(pair[1]));
         }
         assert_eq!(cap_utf8_prefix("αγαπη", 4), "αγ");
     }

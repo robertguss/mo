@@ -54,7 +54,9 @@
     X(U32_BE_AT, "u32BeAt") X(I64_BE_AT, "i64BeAt") X(IS_EMPTY, "isEmpty") \
     X(COMPARE_SLICE_AT, "compareSliceAt") X(DOT_U16_BE_BIASED, "dotU16BeBiased") \
     X(DOT_U8_BIASED, "dotU8Biased") X(ZLIB_COMPRESS, "zlibCompress") X(ZLIB_DECOMPRESS, "zlibDecompress") \
-    X(SORT_KV_STREAM, "sortKvStream") X(FTS_MERGE_PARTITION, "ftsMergePartition")
+    X(SORT_KV_STREAM, "sortKvStream") X(FTS_MERGE_PARTITION, "ftsMergePartition") \
+    X(FTS_PLAN_BLOCKS, "ftsPlanBlocks") X(FTS_SCORE_BLOCK, "ftsScoreBlock") \
+    X(FTS_PHRASE_MATCH, "ftsPhraseMatch") X(PACK_SLOTTED_LEAVES, "packSlottedLeaves")
 #define MO_CORE_UNICODE_OPS(X) \
     X(GRAPHEMES, "graphemes") X(DISPLAY_WIDTH, "displayWidth") X(NORMALIZE_NFC, "normalizeNfc") \
     X(LOWERCASE, "lowercase") X(UPPERCASE, "uppercase") X(LETTER, "letter") X(DIGIT, "digit") \

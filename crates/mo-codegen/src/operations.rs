@@ -399,6 +399,10 @@ pub fn resolve_operation(prim: &Prim) -> Option<Operation> {
             CoreBytesOp::ZlibDecompress => PrimId::BytesZlibDecompress,
             CoreBytesOp::SortKvStream => PrimId::BytesSortKvStream,
             CoreBytesOp::FtsMergePartition => PrimId::BytesFtsMergePartition,
+            CoreBytesOp::FtsPlanBlocks => PrimId::BytesFtsPlanBlocks,
+            CoreBytesOp::FtsScoreBlock => PrimId::BytesFtsScoreBlock,
+            CoreBytesOp::FtsPhraseMatch => PrimId::BytesFtsPhraseMatch,
+            CoreBytesOp::PackSlottedLeaves => PrimId::BytesPackSlottedLeaves,
         },
         Prim::Unicode16(op) => match op {
             CoreUnicodeOp::Graphemes => PrimId::Unicode16Graphemes,
