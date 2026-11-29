@@ -1014,13 +1014,13 @@ def libraryProgram : Program :=
 
 #guard wellTyped? libraryProgram
 #guard passes libraryProgram libraryChecks
-#guard [UnicodeOp.graphemes, .displayWidth, .normalizeNfc, .lowercase, .uppercase].all fun op =>
+#guard [UnicodeOp.graphemes, .displayWidth, .normalizeNfc, .normalizeNfd, .stripMarks, .words, .lowercase, .uppercase].all fun op =>
   typedAs? program [] (prim (.unicode16 op) [str "éß👩‍💻"]) op.sig.2 &&
   !typedAs? program [] (prim (.unicode16 op) [int 0]) op.sig.2 &&
   stops program (prim (.unicode16 op) [str "éß👩‍💻"]) op.sig.2
     (.outside "Unicode16 is a trusted primitive unavailable in mocore")
 
-#guard [UnicodeOp.letter, .digit].all fun op =>
+#guard [UnicodeOp.letter, .digit, .nonspacingMark].all fun op =>
   op.sig == ([tChar], tBool) &&
   typedAs? program [] (prim (.unicode16 op) [chr 'é']) tBool &&
   !typedAs? program [] (prim (.unicode16 op) [str "é"]) tBool &&

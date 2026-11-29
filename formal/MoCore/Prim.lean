@@ -359,6 +359,10 @@ def evalBytesOp (op : BytesOp) (vs : List Value) (w : World) : Outcome :=
     .ok (optIntOf (bytesDotU16BeBiased a aOff b bOff count bias)) w
   | .dotU8Biased, [.bytes a, .int aOff, .bytes b, .int bOff, .int count, .int bias] =>
     .ok (optIntOf (bytesDotU8Biased a aOff b bOff count bias)) w
+  | .zlibCompress, [.bytes _, .int _] =>
+    outside "Bytes.zlib_compress is a trusted primitive unavailable in mocore" w
+  | .zlibDecompress, [.bytes _, .int _] =>
+    outside "Bytes.zlib_decompress is a trusted primitive unavailable in mocore" w
   | _, _ => wrongArgs "Bytes primitive"
 
 /-! ## Ranges -/

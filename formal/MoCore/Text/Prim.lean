@@ -51,10 +51,13 @@ def bytesOps : List (String × BytesOp) :=
    ("fromU32Be", .fromU32Be), ("fromI64Be", .fromI64Be), ("u16BeAt", .u16BeAt),
    ("u32BeAt", .u32BeAt), ("i64BeAt", .i64BeAt), ("isEmpty", .isEmpty),
    ("compareSliceAt", .compareSliceAt), ("dotU16BeBiased", .dotU16BeBiased),
-   ("dotU8Biased", .dotU8Biased)]
+   ("dotU8Biased", .dotU8Biased), ("zlibCompress", .zlibCompress),
+   ("zlibDecompress", .zlibDecompress)]
 def unicodeOps : List (String × UnicodeOp) :=
   [("graphemes", .graphemes), ("displayWidth", .displayWidth), ("normalizeNfc", .normalizeNfc),
-   ("lowercase", .lowercase), ("uppercase", .uppercase), ("letter", .letter), ("digit", .digit)]
+   ("lowercase", .lowercase), ("uppercase", .uppercase), ("letter", .letter), ("digit", .digit),
+   ("normalizeNfd", .normalizeNfd), ("nonspacingMark", .nonspacingMark),
+   ("stripMarks", .stripMarks), ("words", .words)]
 def cryptoOps : List (String × CryptoOp) :=
   [("sha256", .sha256), ("hmacSha256", .hmacSha256), ("constantTimeEq", .constantTimeEq),
    ("sealRaw", .sealRaw), ("openRaw", .openRaw), ("hashPasswordRaw", .hashPasswordRaw),

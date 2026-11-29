@@ -1338,6 +1338,7 @@ version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "hmac",
+ "miniz_oxide 0.9.1",
  "mo-bytecode",
  "mo-def",
  "mo-heap",

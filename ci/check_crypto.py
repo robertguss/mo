@@ -9,6 +9,7 @@ import random
 import subprocess
 import sys
 import tempfile
+import zlib
 
 
 def mo_escape_bytes_expr(b: bytes) -> str:
@@ -79,6 +80,20 @@ def main() -> int:
         lines.append(f'  assert Crypto.verify_password("{pw_esc}", "{phc}")')
         lines.append(f'  assert not Crypto.verify_password("{pw_esc}x", "{phc}")')
 
+    lines.append("  long_b = must_hex(\"" + (b"In the beginning God created the heaven and the earth. " * 24).hex() + "\")")
+    lines.append("  assert Bytes.zlib_compress(long_b, 99) is Error(_)")
+    lines.append("  assert Bytes.zlib_decompress(long_b, -1) is Error(_)")
+    lines.append("  assert Bytes.zlib_decompress(\"bad\".bytes, 16) is Error(_)")
+    lines.append("  case long_b.zlib_compress(6)")
+    lines.append("    Ok(compressed):")
+    lines.append("      assert compressed.size < long_b.size")
+    lines.append("      assert compressed.zlib_decompress(long_b.size) == Ok(long_b)")
+    lines.append("      assert compressed.zlib_decompress(long_b.size - 1) is Error(_)")
+    lines.append("    Error(_): assert false")
+    lines.append("  end")
+    for b in sample_bytes[:8]:
+        py_z = zlib.compress(b, 6).hex()
+        lines.append(f'  assert must_hex("{py_z}").zlib_decompress({len(b)}) == Ok(must_hex("{b.hex()}"))')
     lines.append("end")
     lines.append("")
 

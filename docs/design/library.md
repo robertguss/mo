@@ -304,6 +304,8 @@ no functions, only tests that pin what reference section 14 says they do.
 | `compare_slice_at(offset, len, other)` | primitive | `BYTES_COMPARE_SLICE_AT` | zero-allocation unsigned lexicographic `memcmp` of a slice against `other`, or `None` out of bounds |
 | `dot_u16_be_biased(a_off, other, b_off, count, bias)` | primitive | `BYTES_DOT_U16_BE_BIASED` | exact sum of `(u16_be(a_i) - bias) * (u16_be(b_i) - bias)` over `count` pairs, or `None` out of bounds or on `Int` overflow |
 | `dot_u8_biased(a_off, other, b_off, count, bias)` | primitive | `BYTES_DOT_U8_BIASED` | exact sum of `(u8(a_i) - bias) * (u8(b_i) - bias)` over `count` pairs, or `None` out of bounds or on `Int` overflow |
+| `zlib_compress(level)` | primitive | `BYTES_ZLIB_COMPRESS` | pure-Rust `miniz_oxide` zlib/deflate compression at level `0..=10` |
+| `zlib_decompress(max_bytes)` | primitive | `BYTES_ZLIB_DECOMPRESS` | pure-Rust `miniz_oxide` zlib/inflate decompression enforcing `max_bytes` output cap and Adler-32 checksum |
 
 ## Unit
 
@@ -842,6 +844,10 @@ the reference's section 14 and the Unicode policy below.
 | `Unicode16.uppercase(text)` | primitive | `UNICODE16_UPPERCASE` | |
 | `Unicode16.letter?(c)` | primitive | `UNICODE16_LETTER` | Char → Bool; General_Category L (`Lu`, `Ll`, `Lt`, `Lm`, `Lo`) |
 | `Unicode16.digit?(c)` | primitive | `UNICODE16_DIGIT` | Char → Bool; General_Category `Nd` |
+| `Unicode16.normalize_nfd(text)` | primitive | `UNICODE16_NORMALIZE_NFD` | canonical NFD decomposition and canonical ordering |
+| `Unicode16.nonspacing_mark?(c)` | primitive | `UNICODE16_NONSPACING_MARK` | Char → Bool; General_Category `Mn` |
+| `Unicode16.strip_marks(text)` | primitive | `UNICODE16_STRIP_MARKS` | NFD-decomposes, removes General_Category `Mn` marks, and recomposes to NFC |
+| `Unicode16.words(text)` | primitive | `UNICODE16_WORDS` | single-pass UTF-8 slicing of maximal contiguous word runs (`letter?` / `digit?` + internal `Mn` marks) |
 
 These trusted primitives use Unicode **16.0.0**, independent of the host's
 locale or Unicode library. `letter?` and `digit?` classify one code point,

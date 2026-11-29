@@ -8,9 +8,9 @@ use crate::{PrimError, check_value_bytes_fit};
 use crate::unicode16_data::{
     GCB_CONTROL, GCB_CR, GCB_EXTEND, GCB_L, GCB_LF, GCB_LV, GCB_LVT, GCB_PREPEND,
     GCB_REGIONAL_INDICATOR, GCB_SPACINGMARK, GCB_T, GCB_V, GCB_ZWJ, UCD_CASED, UCD_DIGIT,
-    UCD_EMOJI, UCD_IGNORABLE_CASE, UCD_LETTER, UCD_PICTOGRAPHIC, UCD_VARIANT, UCD_WIDE, UCD_ZERO,
-    UNICODE_ASCII, UNICODE_COMPOSE, UNICODE_DECOMPOSE, UNICODE_LOWER, UNICODE_RANGES,
-    UNICODE_SCALARS, UNICODE_UPPER, UnicodeMapping,
+    UCD_EMOJI, UCD_IGNORABLE_CASE, UCD_LETTER, UCD_NONSPACING_MARK, UCD_PICTOGRAPHIC, UCD_VARIANT,
+    UCD_WIDE, UCD_ZERO, UNICODE_ASCII, UNICODE_COMPOSE, UNICODE_DECOMPOSE, UNICODE_LOWER,
+    UNICODE_RANGES, UNICODE_SCALARS, UNICODE_UPPER, UnicodeMapping,
 };
 
 const SCALAR_MASK: u32 = 0x1f_ffff;
@@ -377,51 +377,71 @@ fn compose(a: u32, b: u32) -> u32 {
         .map_or(0, |idx| UNICODE_COMPOSE[idx].result)
 }
 
-fn normalize_nfc(heap: &Heap, s: &str) -> Result<Value, PrimError> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NormMode {
+    Nfc,
+    Nfd,
+    StripMarksNfc,
+}
+
+fn normalize_impl(heap: &Heap, s: &str, mode: NormMode) -> Result<Value, PrimError> {
+    if s.is_ascii() {
+        return Ok(heap.alloc_text(s.to_string())?);
+    }
     let mut scratch = ScratchGuard::new(heap.budget());
     let mut ds = [0u32; 4];
-    let mut count = 0usize;
+    let mut max_count = 0usize;
     for ch in s.chars() {
-        count += decompose(ch as u32, &mut ds);
+        max_count += decompose(ch as u32, &mut ds);
     }
-    scratch.charge(count.saturating_mul(size_of::<u32>()))?;
-    let mut values = Vec::with_capacity(count);
+    scratch.charge(max_count.saturating_mul(size_of::<u32>()))?;
+    let mut values = Vec::with_capacity(max_count);
+    let strip_mn = mode == NormMode::StripMarksNfc;
     for ch in s.chars() {
         let n = decompose(ch as u32, &mut ds);
         for &cp in &ds[..n] {
-            let ccc = (properties(cp) >> 16) & 255;
+            let props = properties(cp);
+            if strip_mn && (props & UCD_NONSPACING_MARK) != 0 {
+                continue;
+            }
+            let ccc = (props >> 16) & 255;
             values.push(cp | (ccc << 21));
         }
     }
-    debug_assert_eq!(values.len(), count);
+    let count = values.len();
     canonical_order(&mut scratch, &mut values)?;
 
-    let mut starter: Option<usize> = None;
-    let mut last_class = 0u32;
-    let mut wrote = 0usize;
-    for i in 0..count {
-        let v = values[i];
-        let cp = v & SCALAR_MASK;
-        let cls = v >> 21;
-        let combined = match starter {
-            Some(st) if last_class == 0 || last_class < cls => {
-                compose(values[st] & SCALAR_MASK, cp)
+    let wrote = if mode == NormMode::Nfd {
+        count
+    } else {
+        let mut starter: Option<usize> = None;
+        let mut last_class = 0u32;
+        let mut out_len = 0usize;
+        for i in 0..count {
+            let v = values[i];
+            let cp = v & SCALAR_MASK;
+            let cls = v >> 21;
+            let combined = match starter {
+                Some(st) if last_class == 0 || last_class < cls => {
+                    compose(values[st] & SCALAR_MASK, cp)
+                }
+                _ => 0,
+            };
+            if let Some(st) = starter
+                && combined != 0
+            {
+                values[st] = combined;
+            } else {
+                if cls == 0 {
+                    starter = Some(out_len);
+                }
+                values[out_len] = v;
+                out_len += 1;
+                last_class = cls;
             }
-            _ => 0,
-        };
-        if let Some(st) = starter
-            && combined != 0
-        {
-            values[st] = combined;
-        } else {
-            if cls == 0 {
-                starter = Some(wrote);
-            }
-            values[wrote] = v;
-            wrote += 1;
-            last_class = cls;
         }
-    }
+        out_len
+    };
 
     let mut needed = 0usize;
     for &v in &values[..wrote] {
@@ -444,12 +464,45 @@ fn normalize_nfc(heap: &Heap, s: &str) -> Result<Value, PrimError> {
     Ok(heap.alloc_text(out)?)
 }
 
+fn normalize_nfc(heap: &Heap, s: &str) -> Result<Value, PrimError> {
+    normalize_impl(heap, s, NormMode::Nfc)
+}
+
 pub(crate) fn is_letter(c: char) -> bool {
     (properties(c as u32) & UCD_LETTER) != 0
 }
 
 pub(crate) fn is_digit(c: char) -> bool {
     (properties(c as u32) & UCD_DIGIT) != 0
+}
+
+pub(crate) fn is_nonspacing_mark(c: char) -> bool {
+    (properties(c as u32) & UCD_NONSPACING_MARK) != 0
+}
+
+fn words(heap: &Heap, s: &str) -> Result<Value, PrimError> {
+    let mut list = VecDeque::new();
+    let mut start: Option<usize> = None;
+    for (idx, ch) in s.char_indices() {
+        let is_word = if ch.is_ascii() {
+            ch.is_ascii_alphanumeric()
+        } else {
+            let p = properties(ch as u32);
+            (p & (UCD_LETTER | UCD_DIGIT)) != 0
+                || (start.is_some() && (p & UCD_NONSPACING_MARK) != 0)
+        };
+        if is_word {
+            if start.is_none() {
+                start = Some(idx);
+            }
+        } else if let Some(st) = start.take() {
+            list.push_back(heap.alloc_text(s[st..idx].to_string())?);
+        }
+    }
+    if let Some(st) = start {
+        list.push_back(heap.alloc_text(s[st..].to_string())?);
+    }
+    Ok(heap.alloc_list(list)?)
 }
 
 fn decode_utf8_scalar(bytes: &[u8]) -> Option<(u32, usize)> {
@@ -556,12 +609,18 @@ pub fn call(heap: &Heap, prim: PrimId, args: &[Value]) -> Result<Value, PrimErro
     match prim {
         PrimId::Unicode16Letter => Ok(Value::Bool(is_letter(args[0].as_char()))),
         PrimId::Unicode16Digit => Ok(Value::Bool(is_digit(args[0].as_char()))),
+        PrimId::Unicode16NonspacingMark => Ok(Value::Bool(is_nonspacing_mark(args[0].as_char()))),
         PrimId::Unicode16Graphemes => graphemes(heap, args[0].as_text()),
+        PrimId::Unicode16Words => words(heap, args[0].as_text()),
         PrimId::Unicode16DisplayWidth => {
             let width = display_width_str(args[0].as_text());
             Ok(Value::Int(i64::try_from(width).unwrap_or(i64::MAX)))
         }
         PrimId::Unicode16NormalizeNfc => normalize_nfc(heap, args[0].as_text()),
+        PrimId::Unicode16NormalizeNfd => normalize_impl(heap, args[0].as_text(), NormMode::Nfd),
+        PrimId::Unicode16StripMarks => {
+            normalize_impl(heap, args[0].as_text(), NormMode::StripMarksNfc)
+        }
         PrimId::Unicode16Lowercase => {
             let mut scratch = ScratchGuard::new(heap.budget());
             let s = casing_str(args[0].as_text(), true)?;
@@ -648,5 +707,36 @@ mod tests {
         assert!(!is_digit('²'));
         assert!(!is_digit('Ⅳ'));
         assert!(!is_letter('\u{0345}'));
+        assert!(is_nonspacing_mark('\u{0301}'));
+        assert!(is_nonspacing_mark('\u{0345}'));
+        assert!(is_nonspacing_mark('\u{05b0}'));
+        assert!(!is_nonspacing_mark('a'));
+
+        let nfd = normalize_impl(&heap, "é", NormMode::Nfd).expect("nfd");
+        assert_eq!(nfd.as_text(), "e\u{0301}");
+
+        // Polytonic Greek, pointed Hebrew, and French accents strip Mn cleanly.
+        assert_eq!(
+            normalize_impl(&heap, "ἀγάπῃ δικαιοσύνη πίστις", NormMode::StripMarksNfc)
+                .expect("strip greek")
+                .as_text(),
+            "αγαπη δικαιοσυνη πιστις"
+        );
+        assert_eq!(
+            normalize_impl(&heap, "יְהוָה חֶסֶד בְּרִית", NormMode::StripMarksNfc)
+                .expect("strip hebrew")
+                .as_text(),
+            "יהוה חסד ברית"
+        );
+        assert_eq!(
+            normalize_impl(&heap, "Café Résumé", NormMode::StripMarksNfc)
+                .expect("strip french")
+                .as_text(),
+            "Cafe Resume"
+        );
+
+        let w_heb = words(&heap, "כָּל־הָאָרֶץ׃ ἀγάπη·πίστις Arvo_v2").expect("words");
+        let w_strs: Vec<&str> = w_heb.as_list().iter().map(Value::as_text).collect();
+        assert_eq!(w_strs, vec!["כָּל", "הָאָרֶץ", "ἀγάπη", "πίστις", "Arvo", "v2"]);
     }
 }

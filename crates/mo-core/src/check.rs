@@ -1062,17 +1062,25 @@ impl<'a> Checker<'a> {
                         spec: false,
                     }
                 }
+                CoreBytesOp::ZlibCompress | CoreBytesOp::ZlibDecompress => {
+                    let res = self.binary(TyTag::Result, s_bytes, s_text);
+                    self.sig2(res, s_bytes, s_int)
+                }
             },
             Prim::Unicode16(op) => match op {
-                CoreUnicodeOp::Graphemes => {
+                CoreUnicodeOp::Graphemes | CoreUnicodeOp::Words => {
                     let lt = self.unary(TyTag::List, s_text);
                     self.sig1(lt, s_text)
                 }
                 CoreUnicodeOp::DisplayWidth => self.sig1(s_int, s_text),
                 CoreUnicodeOp::NormalizeNfc
+                | CoreUnicodeOp::NormalizeNfd
+                | CoreUnicodeOp::StripMarks
                 | CoreUnicodeOp::Lowercase
                 | CoreUnicodeOp::Uppercase => self.sig1(s_text, s_text),
-                CoreUnicodeOp::Letter | CoreUnicodeOp::Digit => self.sig1(s_bool, s_char),
+                CoreUnicodeOp::Letter | CoreUnicodeOp::Digit | CoreUnicodeOp::NonspacingMark => {
+                    self.sig1(s_bool, s_char)
+                }
             },
             Prim::Crypto(op) => match op {
                 CoreCryptoOp::Sha256 => self.sig1(s_bytes, s_bytes),

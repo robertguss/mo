@@ -95,3 +95,27 @@ test "uppercase uses full Unicode mappings without locale tailoring or normaliza
   assert Unicode16.uppercase("e\u{301}") == "E\u{301}"
   assert Unicode16.uppercase("\u{10428}") == "\u{10400}"
 end
+
+test "normalize_nfd, nonspacing_mark?, strip_marks and words handle Greek, Hebrew and accents"
+  assert Unicode16.normalize_nfd("é") == "e\u{301}"
+  assert Unicode16.normalize_nfd("plain") == "plain"
+  assert Unicode16.nonspacing_mark?('\u{301}')
+  assert Unicode16.nonspacing_mark?('\u{345}')
+  assert Unicode16.nonspacing_mark?('\u{5B0}')
+  assert not Unicode16.nonspacing_mark?('a')
+  assert not Unicode16.nonspacing_mark?('־')
+
+  assert Unicode16.strip_marks("Café “Résumé”") == "Cafe “Resume”"
+  assert Unicode16.strip_marks("ἀγάπῃ δικαιοσύνη πίστις") == "αγαπη δικαιοσυνη πιστις"
+  assert Unicode16.strip_marks("יְהוָה חֶסֶד בְּרִית") == "יהוה חסד ברית"
+  assert Unicode16.strip_marks("\u{1100}\u{1161}\u{11A8}") == "각"
+
+  assert Unicode16.words("Hello, Arvo_v2!") == ["Hello", "Arvo", "v2"]
+  assert Unicode16.words(Unicode16.strip_marks("כָּל־הָאָרֶץ׃ ἀγάπη·πίστις")) == [
+    "כל",
+    "הארץ",
+    "αγαπη",
+    "πιστις"
+  ]
+  assert Unicode16.words("   ... --- ") == []
+end

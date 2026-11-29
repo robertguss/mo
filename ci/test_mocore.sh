@@ -77,12 +77,12 @@ done
 
 # Trusted Unicode has no substitute implementation in the oracle. All seven
 # reached calls stop with prior effects retained; an unchosen call does not.
-for op in graphemes displayWidth normalizeNfc lowercase uppercase letter digit; do
+for op in graphemes words displayWidth normalizeNfc normalizeNfd stripMarks lowercase uppercase letter digit nonspacingMark; do
 	arg='(text "éß👩‍💻")'
 	case "$op" in
-		graphemes) ty='(list (text))' ;;
+		graphemes|words) ty='(list (text))' ;;
 		displayWidth) ty='(int)' ;;
-		letter|digit) ty='(bool)'; arg='(char "é")' ;;
+		letter|digit|nonspacingMark) ty='(bool)'; arg='(char "é")' ;;
 		*) ty='(text)' ;;
 	esac
 	unicode="(Program () ((FunDecl \"main\" ((\"c\" (cap (console)))) $ty (let_ \"_\" (prim (io (print)) ((var \"c\") (lit (text \"before unicode\")))) (prim (unicode16 ($op)) ((lit $arg)))) \"Main\" (function) 0)) () \"main\" (noSource))"

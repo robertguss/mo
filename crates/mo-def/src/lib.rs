@@ -181,7 +181,7 @@ mod tests {
 
     #[test]
     fn pin_prim_counts_and_boundaries() {
-        assert_eq!(PRIM_COUNT, 193);
+        assert_eq!(PRIM_COUNT, 199);
         assert_eq!(PrimId::IntAbs as u32, 0);
         assert_eq!(PrimId::FloatToText as u32, 61);
         assert_eq!(PrimId::BytesDecodeUtf8 as u32, 103);
@@ -194,17 +194,23 @@ mod tests {
         assert_eq!(PrimId::BytesDotU8Biased as u32, 190);
         assert_eq!(PrimId::CryptoHmacSha1 as u32, 191);
         assert_eq!(PrimId::CryptoVerifySignatureRaw as u32, 192);
-        assert_eq!(PrimId::from_u32(193), None);
+        assert_eq!(PrimId::BytesZlibCompress as u32, 193);
+        assert_eq!(PrimId::BytesZlibDecompress as u32, 194);
+        assert_eq!(PrimId::Unicode16NormalizeNfd as u32, 195);
+        assert_eq!(PrimId::Unicode16NonspacingMark as u32, 196);
+        assert_eq!(PrimId::Unicode16StripMarks as u32, 197);
+        assert_eq!(PrimId::Unicode16Words as u32, 198);
+        assert_eq!(PrimId::from_u32(199), None);
 
         let first = PrimId::IntAbs.info();
         assert_eq!(first.module, "Int");
         assert_eq!(first.name, "abs");
         assert_eq!(first.params, "b");
 
-        let last = PrimId::CryptoVerifySignatureRaw.info();
-        assert_eq!(last.module, "Crypto");
-        assert_eq!(last.name, "verify_signature_raw");
-        assert_eq!(last.params, "bbbb");
+        let last = PrimId::Unicode16Words.info();
+        assert_eq!(last.module, "Unicode16");
+        assert_eq!(last.name, "words");
+        assert_eq!(last.params, "b");
     }
 
     #[test]
@@ -364,8 +370,8 @@ mod tests {
         assert_eq!(CoreCmpOp::ALL.len(), 4);
         assert_eq!(CoreCharOp::ALL.len(), 8);
         assert_eq!(CoreTextOp::ALL.len(), 29);
-        assert_eq!(CoreBytesOp::ALL.len(), 23);
-        assert_eq!(CoreUnicodeOp::ALL.len(), 7);
+        assert_eq!(CoreBytesOp::ALL.len(), 25);
+        assert_eq!(CoreUnicodeOp::ALL.len(), 11);
         assert_eq!(CoreCryptoOp::ALL.len(), 9);
         assert_eq!(CoreJsonOp::ALL.len(), 2);
         assert_eq!(CoreRangeOp::ALL.len(), 6);

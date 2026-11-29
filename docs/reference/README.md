@@ -1927,7 +1927,12 @@ read `count` unsigned big-endian 16-bit (or 8-bit) values from `self` starting a
 `a_offset` and from `other` starting at `b_offset`, subtract `bias` from each
 element, and sum their pairwise products as an `Int`, giving `None` when any
 offset or `count` is negative, a slice exceeds `size`, or the final sum falls
-outside `Int`.
+outside `Int`. `zlib_compress(level: Int) : Result(Bytes, Text)` compresses
+with pure-Rust zlib (deflate + Adler-32) at compression level `0` to `10`
+(returning `Error` for out-of-range levels), and
+`zlib_decompress(max_bytes: Int) : Result(Bytes, Text)` inflates zlib bytes
+while enforcing an uncompressed byte limit of `max_bytes` (`>= 0`, returning
+`Error` on corrupt data or exceeded limit).
 
 **List(T)**: `size : Int`, `empty? : Bool`. `get(i: Int)`, `first` and
 `last : Option(T)`; `get` gives `None` for a position below 0 or past the end.
@@ -2337,12 +2342,17 @@ end
 ```
 
 **Unicode16**, following Unicode 16.0: `graphemes(text: Text) : List(Text)`,
-`display_width(text: Text) : Int`, and `normalize_nfc`, `lowercase` and
-`uppercase(text: Text) : Text`. `letter?(c: Char) : Bool` tests General_Category
-L (`Lu`, `Ll`, `Lt`, `Lm`, `Lo`); `digit?(c: Char) : Bool` tests General_Category
-`Nd` (decimal digits). Neither includes `Nl`, `No` or marks, and neither
-normalizes or uses locale tailoring. These are code-point predicates, not
-tests of the derived Alphabetic property or whole grapheme clusters.
+`display_width(text: Text) : Int`, and `normalize_nfc`, `normalize_nfd`,
+`strip_marks`, `lowercase` and `uppercase(text: Text) : Text`, plus
+`words(text: Text) : List(Text)`. `letter?(c: Char) : Bool` tests General_Category L (`Lu`, `Ll`, `Lt`, `Lm`, `Lo`);
+`digit?(c: Char) : Bool` tests General_Category `Nd` (decimal digits);
+`nonspacing_mark?(c: Char) : Bool` tests General_Category `Mn` (nonspacing combining marks).
+Neither includes `Nl`, `No` or spacing/enclosing marks, and `letter?`, `digit?`, and `nonspacing_mark?` do not
+normalize or use locale tailoring. These are code-point predicates, not tests of
+the derived Alphabetic property or whole grapheme clusters. `strip_marks` decomposes
+canonically (NFD), removes General_Category `Mn` scalars, and recomposes to NFC.
+`words` extracts maximal contiguous word substrings composed of `letter?` and
+`digit?` scalars (preserving internal `Mn` marks within a started word).
 `display_width` counts each user-perceived
 character, as `graphemes` splits the text: 2 columns for an emoji (with its
 selector, skin tone or joins), a flag, or one holding a wide or fullwidth

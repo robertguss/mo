@@ -173,7 +173,9 @@ pub fn call(
         | PrimId::BytesIsEmpty
         | PrimId::BytesCompareSliceAt
         | PrimId::BytesDotU16BeBiased
-        | PrimId::BytesDotU8Biased => text::call(heap, types, prim, params, result_ty, args),
+        | PrimId::BytesDotU8Biased
+        | PrimId::BytesZlibCompress
+        | PrimId::BytesZlibDecompress => text::call(heap, types, prim, params, result_ty, args),
 
         // List, Map, Set, Range
         PrimId::ListEmpty
@@ -239,14 +241,18 @@ pub fn call(
         | PrimId::BigintToInt
         | PrimId::BigintToText => bigint::call(heap, types, prim, result_ty, args),
 
-        // Unicode16 (7 primitives)
+        // Unicode16 (11 primitives)
         PrimId::Unicode16Graphemes
         | PrimId::Unicode16DisplayWidth
         | PrimId::Unicode16NormalizeNfc
         | PrimId::Unicode16Lowercase
         | PrimId::Unicode16Uppercase
         | PrimId::Unicode16Letter
-        | PrimId::Unicode16Digit => unicode::call(heap, prim, args),
+        | PrimId::Unicode16Digit
+        | PrimId::Unicode16NormalizeNfd
+        | PrimId::Unicode16NonspacingMark
+        | PrimId::Unicode16StripMarks
+        | PrimId::Unicode16Words => unicode::call(heap, prim, args),
 
         // Crypto (9 primitives)
         PrimId::CryptoSha256

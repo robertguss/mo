@@ -7,7 +7,7 @@ use mo_def::PrimId;
 use mo_def::limits::{MO_LIMIT_FILE_IO_BYTES, MO_LIMIT_VALUE_BYTES};
 use mo_heap::decimal::DECIMAL_MAX;
 use mo_heap::print::value_print;
-use mo_heap::{Heap, InlinePayload, Value};
+use mo_heap::{Heap, InlinePayload, ScratchGuard, Value};
 
 use crate::{PrimError, check_value_bytes_fit};
 
@@ -743,6 +743,51 @@ pub fn call(
             let dot = bytes_dot_biased(a, a_off, b, b_off, count, bias, width).map(Value::Int);
             Ok(heap.make_option(types, result_ty, dot)?)
         }
+        PrimId::BytesZlibCompress => {
+            let data = args[0].as_bytes();
+            let level = args[1].as_int();
+            if !(0..=10).contains(&level) {
+                let msg = heap.alloc_text("zlib level must be in 0..=10".to_string())?;
+                return Ok(heap.make_result(types, result_ty, Err(msg))?);
+            }
+            let est = data
+                .len()
+                .saturating_add(data.len() / 1000)
+                .saturating_add(64);
+            let mut scratch = ScratchGuard::new(heap.budget());
+            scratch.charge(est)?;
+            let compressed = miniz_oxide::deflate::compress_to_vec_zlib(data, level as u8);
+            drop(scratch);
+            check_value_bytes_fit(compressed.len())?;
+            let payload = heap.alloc_bytes(compressed)?;
+            Ok(heap.make_result(types, result_ty, Ok(payload))?)
+        }
+        PrimId::BytesZlibDecompress => {
+            let data = args[0].as_bytes();
+            let max_bytes = args[1].as_int();
+            if max_bytes < 0 {
+                let msg = heap.alloc_text("max_bytes must be non-negative".to_string())?;
+                return Ok(heap.make_result(types, result_ty, Err(msg))?);
+            }
+            let capped_u64 = (max_bytes as u64).min(MO_LIMIT_VALUE_BYTES);
+            let limit = usize::try_from(capped_u64).unwrap_or(usize::MAX);
+            let mut scratch = ScratchGuard::new(heap.budget());
+            scratch.charge(data.len().max(1))?;
+            match miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(data, limit) {
+                Ok(out) => {
+                    scratch.charge(out.len().saturating_sub(data.len()))?;
+                    drop(scratch);
+                    check_value_bytes_fit(out.len())?;
+                    let payload = heap.alloc_bytes(out)?;
+                    Ok(heap.make_result(types, result_ty, Ok(payload))?)
+                }
+                Err(err) => {
+                    drop(scratch);
+                    let msg = heap.alloc_text(format!("zlib_decompress failed: {err}"))?;
+                    Ok(heap.make_result(types, result_ty, Err(msg))?)
+                }
+            }
+        }
         _ => unreachable!("unexpected text/char/bytes primitive {prim:?}"),
     }
 }
@@ -855,5 +900,28 @@ mod tests {
         assert_eq!(bytes_dot_biased(&a8, -1, &b8, 0, 1, 0, 1), None);
         assert_eq!(bytes_dot_biased(&a8, 0, &b8, 0, -1, 0, 1), None);
         assert_eq!(bytes_dot_biased(&a8, 0, &b8, 0, i64::MAX, 0, 1), None);
+    }
+
+    #[test]
+    fn zlib_compress_decompress_roundtrip_and_limits() {
+        let payload = b"In the beginning God created the heaven and the earth. ".repeat(32);
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&payload, 6);
+        assert!(compressed.len() < payload.len());
+        let restored =
+            miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&compressed, payload.len())
+                .expect("decompress within limit");
+        assert_eq!(restored, payload);
+        assert!(
+            miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&compressed, payload.len() - 1)
+                .is_err()
+        );
+        let mut corrupt = compressed.clone();
+        if let Some(last) = corrupt.last_mut() {
+            *last ^= 0xff;
+        }
+        assert!(
+            miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&corrupt, payload.len())
+                .is_err()
+        );
     }
 }

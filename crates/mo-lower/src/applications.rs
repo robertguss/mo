@@ -1103,6 +1103,8 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Bytes.compare_slice_at" => Some(Prim::Bytes(CoreBytesOp::CompareSliceAt)),
         "Bytes.dot_u16_be_biased" => Some(Prim::Bytes(CoreBytesOp::DotU16BeBiased)),
         "Bytes.dot_u8_biased" => Some(Prim::Bytes(CoreBytesOp::DotU8Biased)),
+        "Bytes.zlib_compress" => Some(Prim::Bytes(CoreBytesOp::ZlibCompress)),
+        "Bytes.zlib_decompress" => Some(Prim::Bytes(CoreBytesOp::ZlibDecompress)),
         // Range
         "Range.to_list" => Some(Prim::Range(CoreRangeOp::ToList)),
         "Range.contains?" => Some(Prim::Range(CoreRangeOp::Contains)),
@@ -1129,6 +1131,10 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Unicode16.uppercase" => Some(Prim::Unicode16(CoreUnicodeOp::Uppercase)),
         "Unicode16.letter?" => Some(Prim::Unicode16(CoreUnicodeOp::Letter)),
         "Unicode16.digit?" => Some(Prim::Unicode16(CoreUnicodeOp::Digit)),
+        "Unicode16.normalize_nfd" => Some(Prim::Unicode16(CoreUnicodeOp::NormalizeNfd)),
+        "Unicode16.nonspacing_mark?" => Some(Prim::Unicode16(CoreUnicodeOp::NonspacingMark)),
+        "Unicode16.strip_marks" => Some(Prim::Unicode16(CoreUnicodeOp::StripMarks)),
+        "Unicode16.words" => Some(Prim::Unicode16(CoreUnicodeOp::Words)),
         // Crypto
         "Crypto.sha256" => Some(Prim::Crypto(CoreCryptoOp::Sha256)),
         "Crypto.hmac_sha256" => Some(Prim::Crypto(CoreCryptoOp::HmacSha256)),

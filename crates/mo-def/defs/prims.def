@@ -261,5 +261,11 @@ PRIM(BYTES_DOT_U16_BE_BIASED,   "Bytes",     "dot_u16_be_biased",  "fn(Bytes, In
 PRIM(BYTES_DOT_U8_BIASED,       "Bytes",     "dot_u8_biased",      "fn(Bytes, Int, Bytes, Int, Int, Int) : Option(Int)", "bbbbbb", "")
 PRIM(CRYPTO_HMAC_SHA1,          "Crypto",    "hmac_sha1",          "fn(Bytes, Bytes) : Bytes",                   "bb",  "")
 PRIM(CRYPTO_VERIFY_SIGNATURE_RAW, "Crypto",  "verify_signature_raw", "fn(Text, Bytes, Bytes, Bytes) : Result(Bool, Text)", "bbbb", "")
+PRIM(BYTES_ZLIB_COMPRESS,       "Bytes",     "zlib_compress",      "fn(Bytes, Int) : Result(Bytes, Text)",       "bb",  "")
+PRIM(BYTES_ZLIB_DECOMPRESS,     "Bytes",     "zlib_decompress",    "fn(Bytes, Int) : Result(Bytes, Text)",       "bb",  "")
+PRIM(UNICODE16_NORMALIZE_NFD,   "Unicode16", "normalize_nfd",      "fn(Text) : Text",                            "o",   "")
+PRIM(UNICODE16_NONSPACING_MARK, "Unicode16", "nonspacing_mark?",   "fn(Char) : Bool",                            "b",   "")
+PRIM(UNICODE16_STRIP_MARKS,     "Unicode16", "strip_marks",        "fn(Text) : Text",                            "o",   "")
+PRIM(UNICODE16_WORDS,           "Unicode16", "words",              "fn(Text) : List(Text)",                      "b",   "")
 
 #undef PRIM
