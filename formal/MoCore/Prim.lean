@@ -363,6 +363,10 @@ def evalBytesOp (op : BytesOp) (vs : List Value) (w : World) : Outcome :=
     outside "Bytes.zlib_compress is a trusted primitive unavailable in mocore" w
   | .zlibDecompress, [.bytes _, .int _] =>
     outside "Bytes.zlib_decompress is a trusted primitive unavailable in mocore" w
+  | .sortKvStream, [.bytes _, .bool _] =>
+    outside "Bytes.sort_kv_stream is a trusted primitive unavailable in mocore" w
+  | .ftsMergePartition, [.bytes _, .float _, .float _, .float _, .bool _] =>
+    outside "Bytes.fts_merge_partition is a trusted primitive unavailable in mocore" w
   | _, _ => wrongArgs "Bytes primitive"
 
 /-! ## Ranges -/

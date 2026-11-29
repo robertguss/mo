@@ -306,6 +306,8 @@ no functions, only tests that pin what reference section 14 says they do.
 | `dot_u8_biased(a_off, other, b_off, count, bias)` | primitive | `BYTES_DOT_U8_BIASED` | exact sum of `(u8(a_i) - bias) * (u8(b_i) - bias)` over `count` pairs, or `None` out of bounds or on `Int` overflow |
 | `zlib_compress(level)` | primitive | `BYTES_ZLIB_COMPRESS` | pure-Rust `miniz_oxide` zlib/deflate compression at level `0..=10` |
 | `zlib_decompress(max_bytes)` | primitive | `BYTES_ZLIB_DECOMPRESS` | pure-Rust `miniz_oxide` zlib/inflate decompression enforcing `max_bytes` output cap and Adler-32 checksum |
+| `sort_kv_stream(reject_duplicates?)` | primitive | `BYTES_SORT_KV_STREAM` | parses length-prefixed `(key, val)` byte records, sorts ascending by key, and optionally rejects duplicate keys |
+| `fts_merge_partition(avgdl, k1, b, store_positions?)` | primitive | `BYTES_FTS_MERGE_PARTITION` | groups one monotonic FTS spill partition into sorted term directories, 128-doc BM25 block summaries, and position blocks |
 
 ## Unit
 
@@ -848,6 +850,7 @@ the reference's section 14 and the Unicode policy below.
 | `Unicode16.nonspacing_mark?(c)` | primitive | `UNICODE16_NONSPACING_MARK` | Char → Bool; General_Category `Mn` |
 | `Unicode16.strip_marks(text)` | primitive | `UNICODE16_STRIP_MARKS` | NFD-decomposes, removes General_Category `Mn` marks, and recomposes to NFC |
 | `Unicode16.words(text)` | primitive | `UNICODE16_WORDS` | single-pass UTF-8 slicing of maximal contiguous word runs (`letter?` / `digit?` + internal `Mn` marks) |
+| `Unicode16.fts_pack_chunk(texts, field_ids, weights, doc_field_counts, doc_scope_ids, start_doc_id, max_token_bytes, store_positions?)` | primitive | `UNICODE16_FTS_PACK_CHUNK` | batch Unicode-folded tokenization and 61-partition FTS spill packing for streaming bulk indexing |
 
 These trusted primitives use Unicode **16.0.0**, independent of the host's
 locale or Unicode library. `letter?` and `digit?` classify one code point,

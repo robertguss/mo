@@ -53,12 +53,13 @@
     X(FROM_U32_BE, "fromU32Be") X(FROM_I64_BE, "fromI64Be") X(U16_BE_AT, "u16BeAt") \
     X(U32_BE_AT, "u32BeAt") X(I64_BE_AT, "i64BeAt") X(IS_EMPTY, "isEmpty") \
     X(COMPARE_SLICE_AT, "compareSliceAt") X(DOT_U16_BE_BIASED, "dotU16BeBiased") \
-    X(DOT_U8_BIASED, "dotU8Biased") X(ZLIB_COMPRESS, "zlibCompress") X(ZLIB_DECOMPRESS, "zlibDecompress")
+    X(DOT_U8_BIASED, "dotU8Biased") X(ZLIB_COMPRESS, "zlibCompress") X(ZLIB_DECOMPRESS, "zlibDecompress") \
+    X(SORT_KV_STREAM, "sortKvStream") X(FTS_MERGE_PARTITION, "ftsMergePartition")
 #define MO_CORE_UNICODE_OPS(X) \
     X(GRAPHEMES, "graphemes") X(DISPLAY_WIDTH, "displayWidth") X(NORMALIZE_NFC, "normalizeNfc") \
     X(LOWERCASE, "lowercase") X(UPPERCASE, "uppercase") X(LETTER, "letter") X(DIGIT, "digit") \
     X(NORMALIZE_NFD, "normalizeNfd") X(NONSPACING_MARK, "nonspacingMark") X(STRIP_MARKS, "stripMarks") \
-    X(WORDS, "words")
+    X(WORDS, "words") X(FTS_PACK_CHUNK, "ftsPackChunk")
 #define MO_CORE_CRYPTO_OPS(X) \
     X(SHA256, "sha256") X(HMAC_SHA256, "hmacSha256") X(CONSTANT_TIME_EQ, "constantTimeEq") \
     X(SEAL_RAW, "sealRaw") X(OPEN_RAW, "openRaw") X(HASH_PASSWORD_RAW, "hashPasswordRaw") \

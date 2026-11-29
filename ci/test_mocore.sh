@@ -89,6 +89,9 @@ for op in graphemes words displayWidth normalizeNfc normalizeNfd stripMarks lowe
 	printf '(core 0.11 %s)\n' "$unicode" >"$tree/unicode"
 	check 1 '(core 0.11 (stopped (outside "Unicode16 is a trusted primitive unavailable in mocore") (effects ("before unicode") () () () ())))' "$tree/unicode" "$tree/world"
 done
+fts_pack="(Program () ((FunDecl \"main\" ((\"c\" (cap (console)))) (result (tuple ((list (int)) (list (int)) (list (bytes)) (list (bytes)))) (text)) (let_ \"_\" (prim (io (print)) ((var \"c\") (lit (text \"before unicode\")))) (prim (unicode16 (ftsPackChunk)) ((prim (list (text) (lit 0)) ()) (prim (list (int) (lit 0)) ()) (prim (list (int) (lit 0)) ()) (prim (list (int) (lit 0)) ()) (prim (list (int) (lit 0)) ()) (lit (int 1)) (lit (int 64)) (lit (bool true))))) \"Main\" (function) 0)) () \"main\" (noSource))"
+printf '(core 0.11 %s)\n' "$fts_pack" >"$tree/fts_pack"
+check 1 '(core 0.11 (stopped (outside "Unicode16 is a trusted primitive unavailable in mocore") (effects ("before unicode") () () () ())))' "$tree/fts_pack" "$tree/world"
 skipped='(Program () ((FunDecl "main" () (int) (if_ (lit (bool false)) (prim (unicode16 (displayWidth)) ((lit (text "ignored")))) (lit (int 7))) "Main" (function) 0)) () "main" (noSource))'
 printf '(core 0.11 %s)\n' "$skipped" >"$tree/skipped"
 check 0 '(core 0.11 (returned "7" (effects () () () () ())))' "$tree/skipped" "$tree/world"

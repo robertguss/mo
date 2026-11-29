@@ -1705,7 +1705,7 @@ that every library primitive in the model's table below is source-lowered yet.
 | `FileError`'s text form | Core (`FileError.to_text`) |
 | `to_text`, at every type with `Text` | lowered as the part `#{x}` of a text is (3.4), so the two give the same text; a set's is `Lib.setText` (3.4), and the `to_text[T]` the lowering derives for records, choice types, tuples, lists and maps without their own `to_text` is not modeled |
 | `Console.fake`, `fake_input`, `Files.in_memory`, `Clock.fixed`, `Random.seeded`, `Args.of`, `Env.of` | spec-only primitives (`%io.consoleFake`, `consoleFakeInput`, `filesInMemory`, `clockFixed`, `randomSeeded`, `argsOf`, `envOf`), with independent shared states (12.4) |
-| `Unicode16.graphemes`, `display_width`, `normalize_nfc`, `normalize_nfd`, `strip_marks`, `words`, `lowercase`, `uppercase`, `letter?`, `digit?`, `nonspacing_mark?` | trusted prim (`%unicode16.graphemes`, `displayWidth`, `normalizeNfc`, `normalizeNfd`, `stripMarks`, `words`, `lowercase`, `uppercase`, `letter`, `digit`, `nonspacingMark`), with the signatures below; reached calls stop in the executable oracle |
+| `Unicode16.graphemes`, `display_width`, `normalize_nfc`, `normalize_nfd`, `strip_marks`, `words`, `fts_pack_chunk`, `lowercase`, `uppercase`, `letter?`, `digit?`, `nonspacing_mark?` | trusted prim (`%unicode16.graphemes`, `displayWidth`, `normalizeNfc`, `normalizeNfd`, `stripMarks`, `words`, `ftsPackChunk`, `lowercase`, `uppercase`, `letter`, `digit`, `nonspacingMark`), with the signatures below; reached calls stop in the executable oracle |
 
 ## Ambiguities settled by D227
 
@@ -2130,6 +2130,7 @@ statistical randomness theorem is claimed; type/range safety stays proven.
 | `letter?` | `UnicodeOp.letter` | Char → Bool |
 | `digit?` | `UnicodeOp.digit` | Char → Bool |
 | `nonspacing_mark?` | `UnicodeOp.nonspacingMark` | Char → Bool |
+| `fts_pack_chunk` | `UnicodeOp.ftsPackChunk` | List(Text), List(Int), List(Int), List(Int), List(Int), Int, Int, Bool → Result((List(Int), List(Int), List(Bytes), List(Bytes)), Text) |
 
 These are ordinary, pure `Prim.unicode16` operations, with checker support
 and type safety. The evaluator remains executable: **when a call is reached**,

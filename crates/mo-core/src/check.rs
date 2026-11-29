@@ -1066,6 +1066,28 @@ impl<'a> Checker<'a> {
                     let res = self.binary(TyTag::Result, s_bytes, s_text);
                     self.sig2(res, s_bytes, s_int)
                 }
+                CoreBytesOp::SortKvStream => {
+                    let lbytes = self.unary(TyTag::List, s_bytes);
+                    let ok_ty = self.binary(TyTag::Tuple, lbytes, lbytes);
+                    let res = self.binary(TyTag::Result, ok_ty, s_text);
+                    self.sig2(res, s_bytes, s_bool)
+                }
+                CoreBytesOp::FtsMergePartition => {
+                    let lbytes = self.unary(TyTag::List, s_bytes);
+                    let ok_ty = self.intern(
+                        TyTag::Tuple,
+                        vec![lbytes, lbytes, lbytes, lbytes, lbytes],
+                        "",
+                        Cap::Console,
+                    );
+                    let res = self.binary(TyTag::Result, ok_ty, s_text);
+                    Signature {
+                        ret: res,
+                        count: 5,
+                        args: SigArgs::Selected(vec![s_bytes, s_float, s_float, s_float, s_bool]),
+                        spec: false,
+                    }
+                }
             },
             Prim::Unicode16(op) => match op {
                 CoreUnicodeOp::Graphemes | CoreUnicodeOp::Words => {
@@ -1080,6 +1102,26 @@ impl<'a> Checker<'a> {
                 | CoreUnicodeOp::Uppercase => self.sig1(s_text, s_text),
                 CoreUnicodeOp::Letter | CoreUnicodeOp::Digit | CoreUnicodeOp::NonspacingMark => {
                     self.sig1(s_bool, s_char)
+                }
+                CoreUnicodeOp::FtsPackChunk => {
+                    let ltext = self.unary(TyTag::List, s_text);
+                    let lint = self.unary(TyTag::List, s_int);
+                    let lbytes = self.unary(TyTag::List, s_bytes);
+                    let ok_ty = self.intern(
+                        TyTag::Tuple,
+                        vec![lint, lint, lbytes, lbytes],
+                        "",
+                        Cap::Console,
+                    );
+                    let res = self.binary(TyTag::Result, ok_ty, s_text);
+                    Signature {
+                        ret: res,
+                        count: 8,
+                        args: SigArgs::Selected(vec![
+                            ltext, lint, lint, lint, lint, s_int, s_int, s_bool,
+                        ]),
+                        spec: false,
+                    }
                 }
             },
             Prim::Crypto(op) => match op {

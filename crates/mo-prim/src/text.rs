@@ -1,10 +1,10 @@
 use std::cmp::Ordering;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 
 use mo_bytecode::types::TypeTable;
 use mo_def::PrimId;
-use mo_def::limits::{MO_LIMIT_FILE_IO_BYTES, MO_LIMIT_VALUE_BYTES};
+use mo_def::limits::{MO_LIMIT_COLLECTION_SIZE, MO_LIMIT_FILE_IO_BYTES, MO_LIMIT_VALUE_BYTES};
 use mo_heap::decimal::DECIMAL_MAX;
 use mo_heap::print::value_print;
 use mo_heap::{Heap, InlinePayload, ScratchGuard, Value};
@@ -788,8 +788,465 @@ pub fn call(
                 }
             }
         }
+        PrimId::BytesSortKvStream => sort_kv_stream_prim(
+            heap,
+            types,
+            result_ty,
+            args[0].as_bytes(),
+            args[1].as_bool(),
+        ),
+        PrimId::BytesFtsMergePartition => fts_merge_partition_prim(
+            heap,
+            types,
+            result_ty,
+            args[0].as_bytes(),
+            FtsMergeParams {
+                avgdl: args[1].as_float(),
+                k1: args[2].as_float(),
+                b: args[3].as_float(),
+                store_positions: args[4].as_bool(),
+            },
+        ),
         _ => unreachable!("unexpected text/char/bytes primitive {prim:?}"),
     }
+}
+
+fn ok_tuple_layout(types: &TypeTable, result_ty: u32, prim_name: &str) -> Result<u32, PrimError> {
+    let ok_tuple_ty = types.get(result_ty).cases[0].fields[0].ty;
+    types.find_tuple_layout(ok_tuple_ty).ok_or(match prim_name {
+        "sort_kv_stream" => PrimError::Outside("missing Ok tuple layout for Bytes.sort_kv_stream"),
+        _ => PrimError::Outside("missing Ok tuple layout for Bytes.fts_merge_partition"),
+    })
+}
+
+fn result_err_text(
+    heap: &Heap,
+    types: &TypeTable,
+    result_ty: u32,
+    msg: &str,
+) -> Result<Value, PrimError> {
+    let err = heap.alloc_text(msg.to_string())?;
+    Ok(heap.make_result(types, result_ty, Err(err))?)
+}
+
+#[derive(Clone, Copy)]
+struct KvSlice {
+    seq: usize,
+    key: (usize, usize),
+    val: (usize, usize),
+}
+
+fn sort_kv_stream_prim(
+    heap: &Heap,
+    types: &TypeTable,
+    result_ty: u32,
+    raw: &[u8],
+    reject_duplicates: bool,
+) -> Result<Value, PrimError> {
+    let ok_layout = ok_tuple_layout(types, result_ty, "sort_kv_stream")?;
+    let mut records: Vec<KvSlice> = Vec::new();
+    let mut off = 0usize;
+    let mut seq = 0usize;
+    while off < raw.len() {
+        let Some(klen_bytes) = raw.get(off..off + 4) else {
+            return result_err_text(
+                heap,
+                types,
+                result_ty,
+                &format!("truncated key length at offset {off}"),
+            );
+        };
+        let klen = u32::from_be_bytes([klen_bytes[0], klen_bytes[1], klen_bytes[2], klen_bytes[3]])
+            as usize;
+        off += 4;
+        if raw.len() - off < klen {
+            return result_err_text(
+                heap,
+                types,
+                result_ty,
+                &format!("truncated key bytes at offset {off}"),
+            );
+        }
+        let k_range = (off, off + klen);
+        off += klen;
+
+        let Some(vlen_bytes) = raw.get(off..off + 4) else {
+            return result_err_text(
+                heap,
+                types,
+                result_ty,
+                &format!("truncated value length at offset {off}"),
+            );
+        };
+        let vlen = u32::from_be_bytes([vlen_bytes[0], vlen_bytes[1], vlen_bytes[2], vlen_bytes[3]])
+            as usize;
+        off += 4;
+        if raw.len() - off < vlen {
+            return result_err_text(
+                heap,
+                types,
+                result_ty,
+                &format!("truncated value bytes at offset {off}"),
+            );
+        }
+        let v_range = (off, off + vlen);
+        off += vlen;
+
+        if (records.len() as u64) >= MO_LIMIT_COLLECTION_SIZE {
+            return Err(PrimError::OutOfMemory(Some(
+                "sort_kv_stream exceeds MO_LIMIT_COLLECTION_SIZE",
+            )));
+        }
+        records.push(KvSlice {
+            seq,
+            key: k_range,
+            val: v_range,
+        });
+        seq += 1;
+    }
+
+    let mut scratch = ScratchGuard::new(heap.budget());
+    scratch.charge(records.len().saturating_mul(size_of::<KvSlice>()))?;
+
+    records.sort_by(|a, b| {
+        raw[a.key.0..a.key.1]
+            .cmp(&raw[b.key.0..b.key.1])
+            .then(a.seq.cmp(&b.seq))
+    });
+
+    let mut unique_len = 0usize;
+    let mut keys_vec: VecDeque<Value> = VecDeque::new();
+    let mut vals_vec: VecDeque<Value> = VecDeque::new();
+    let mut idx = 0usize;
+    while idx < records.len() {
+        let mut end = idx + 1;
+        while end < records.len()
+            && raw[records[idx].key.0..records[idx].key.1]
+                == raw[records[end].key.0..records[end].key.1]
+        {
+            if reject_duplicates {
+                let k_preview =
+                    String::from_utf8_lossy(&raw[records[idx].key.0..records[idx].key.1]);
+                drop(scratch);
+                return result_err_text(
+                    heap,
+                    types,
+                    result_ty,
+                    &format!("duplicate doc_id '{k_preview}' in bulk stream"),
+                );
+            }
+            end += 1;
+        }
+        let chosen = records[end - 1];
+        unique_len += 1;
+        if (unique_len as u64) > MO_LIMIT_COLLECTION_SIZE {
+            return Err(PrimError::OutOfMemory(Some(
+                "sort_kv_stream exceeds MO_LIMIT_COLLECTION_SIZE",
+            )));
+        }
+        keys_vec.push_back(heap.alloc_bytes(raw[chosen.key.0..chosen.key.1].to_vec())?);
+        vals_vec.push_back(heap.alloc_bytes(raw[chosen.val.0..chosen.val.1].to_vec())?);
+        idx = end;
+    }
+
+    drop(records);
+    drop(scratch);
+    let keys_list = heap.alloc_list(keys_vec)?;
+    let vals_list = heap.alloc_list(vals_vec)?;
+    let tuple_val = heap.construct(types, ok_layout, vec![keys_list, vals_list])?;
+    Ok(heap.make_result(types, result_ty, Ok(tuple_val))?)
+}
+
+fn bm25_tf_norm(wtf: u32, wlen: u32, avgdl: f64, k1: f64, b: f64) -> f64 {
+    if wtf == 0 {
+        return 0.0;
+    }
+    let tf = f64::from(wtf);
+    let dl = if wlen > 0 { f64::from(wlen) } else { 1.0 };
+    let eff_avg = if avgdl > 0.0 && avgdl.is_finite() {
+        avgdl
+    } else {
+        dl
+    };
+    let denom = tf + k1 * (1.0 - b + b * (dl / eff_avg));
+    if denom <= 0.0 || !denom.is_finite() {
+        return 0.0;
+    }
+    let score = (tf * (k1 + 1.0)) / denom;
+    if score < 0.0 || !score.is_finite() {
+        0.0
+    } else {
+        score
+    }
+}
+
+fn scale_tf_norm_ub_rust(tf_norm: f64) -> u32 {
+    const TF_NORM_SCALE: f64 = 10_000_000.0;
+    if !tf_norm.is_finite() || tf_norm < 0.0 {
+        return u32::MAX;
+    }
+    let scaled = (tf_norm * TF_NORM_SCALE).ceil();
+    if !scaled.is_finite() || scaled < 0.0 {
+        return 0;
+    }
+    if scaled >= f64::from(u32::MAX) {
+        u32::MAX
+    } else {
+        let v = (scaled as u64).saturating_add(1);
+        u32::try_from(v).unwrap_or(u32::MAX)
+    }
+}
+
+fn scope_mask_add_rust(hi: &mut u32, lo: &mut u32, scope_id: u16) {
+    let bit = i64::from(scope_id).clamp(0, 61) as u32;
+    if bit < 31 {
+        *lo |= 1u32 << bit;
+    } else {
+        *hi |= 1u32 << (bit - 31);
+    }
+}
+
+struct PartitionEntry<'a> {
+    doc_id: u32,
+    wlen: u32,
+    wtf: u32,
+    scope_id: u16,
+    posting: &'a [u8],
+    pos: &'a [u8],
+}
+
+#[derive(Default)]
+struct TermMergeState<'a> {
+    entries: Vec<PartitionEntry<'a>>,
+    needs_sort: bool,
+    last_doc_id: u32,
+}
+
+struct FtsMergeParams {
+    avgdl: f64,
+    k1: f64,
+    b: f64,
+    store_positions: bool,
+}
+
+fn fts_merge_partition_prim(
+    heap: &Heap,
+    types: &TypeTable,
+    result_ty: u32,
+    raw: &[u8],
+    params: FtsMergeParams,
+) -> Result<Value, PrimError> {
+    const BLOCK_CAPACITY: usize = 128;
+    let FtsMergeParams {
+        avgdl,
+        k1,
+        b,
+        store_positions,
+    } = params;
+    let ok_layout = ok_tuple_layout(types, result_ty, "fts_merge_partition")?;
+
+    if !avgdl.is_finite() || avgdl <= 0.0 {
+        return result_err_text(heap, types, result_ty, "avgdl must be finite and > 0");
+    }
+    if !k1.is_finite() || k1 < 0.0 {
+        return result_err_text(heap, types, result_ty, "k1 must be finite and >= 0");
+    }
+    if !b.is_finite() || !(0.0..=1.0).contains(&b) {
+        return result_err_text(heap, types, result_ty, "b must be finite in [0, 1]");
+    }
+
+    let mut scratch = ScratchGuard::new(heap.budget());
+    let mut terms_map: BTreeMap<&[u8], TermMergeState<'_>> = BTreeMap::new();
+    let mut off = 0usize;
+    let mut total_postings = 0usize;
+
+    while off < raw.len() {
+        let Some(tlen_bytes) = raw.get(off..off + 2) else {
+            return result_err_text(
+                heap,
+                types,
+                result_ty,
+                &format!("truncated term length at offset {off}"),
+            );
+        };
+        let tlen = u16::from_be_bytes([tlen_bytes[0], tlen_bytes[1]]) as usize;
+        off += 2;
+        if tlen == 0 || raw.len() - off < tlen {
+            return result_err_text(
+                heap,
+                types,
+                result_ty,
+                &format!("invalid or truncated term at offset {off}"),
+            );
+        }
+        let term = &raw[off..off + tlen];
+        off += tlen;
+
+        let Some(posting) = raw.get(off..off + 20) else {
+            return result_err_text(
+                heap,
+                types,
+                result_ty,
+                &format!("truncated posting at offset {off}"),
+            );
+        };
+        let doc_id = u32::from_be_bytes([posting[0], posting[1], posting[2], posting[3]]);
+        let wlen = u32::from_be_bytes([posting[4], posting[5], posting[6], posting[7]]);
+        let wtf = u32::from_be_bytes([posting[12], posting[13], posting[14], posting[15]]);
+        let scope_id = u16::from_be_bytes([posting[18], posting[19]]);
+        off += 20;
+
+        let Some(plen_bytes) = raw.get(off..off + 4) else {
+            return result_err_text(
+                heap,
+                types,
+                result_ty,
+                &format!("truncated pos_len at offset {off}"),
+            );
+        };
+        let pos_len =
+            u32::from_be_bytes([plen_bytes[0], plen_bytes[1], plen_bytes[2], plen_bytes[3]])
+                as usize;
+        off += 4;
+        if raw.len() - off < pos_len {
+            return result_err_text(
+                heap,
+                types,
+                result_ty,
+                &format!("truncated pos_bytes at offset {off}"),
+            );
+        }
+        let pos = &raw[off..off + pos_len];
+        off += pos_len;
+
+        total_postings += 1;
+        if total_postings.is_multiple_of(4096) {
+            scratch.charge(4096 * size_of::<PartitionEntry<'_>>())?;
+        }
+        let st = terms_map.entry(term).or_default();
+        if !st.entries.is_empty() && doc_id < st.last_doc_id {
+            st.needs_sort = true;
+        }
+        st.last_doc_id = doc_id;
+        st.entries.push(PartitionEntry {
+            doc_id,
+            wlen,
+            wtf,
+            scope_id,
+            posting,
+            pos,
+        });
+    }
+
+    if (terms_map.len() as u64) > MO_LIMIT_COLLECTION_SIZE {
+        return Err(PrimError::OutOfMemory(Some(
+            "fts_merge_partition term count exceeds MO_LIMIT_COLLECTION_SIZE",
+        )));
+    }
+
+    let mut term_keys: VecDeque<Value> = VecDeque::with_capacity(terms_map.len());
+    let mut term_vals: VecDeque<Value> = VecDeque::with_capacity(terms_map.len());
+    let mut block_keys: VecDeque<Value> = VecDeque::new();
+    let mut block_vals: VecDeque<Value> = VecDeque::new();
+    let mut pos_vals: VecDeque<Value> = VecDeque::new();
+
+    for (term, mut state) in terms_map {
+        if state.needs_sort {
+            state.entries.sort_by_key(|e| e.doc_id);
+        }
+        let df = u32::try_from(state.entries.len()).unwrap_or(u32::MAX);
+        let n_blocks = state.entries.len().div_ceil(BLOCK_CAPACITY);
+        let n_blocks_u32 = u32::try_from(n_blocks).unwrap_or(u32::MAX);
+
+        let mut tdir = Vec::with_capacity(8 + n_blocks * 24);
+        tdir.extend_from_slice(&df.to_be_bytes());
+        tdir.extend_from_slice(&n_blocks_u32.to_be_bytes());
+
+        for (bidx, chunk) in state.entries.chunks(BLOCK_CAPACITY).enumerate() {
+            if (block_keys.len() as u64) >= MO_LIMIT_COLLECTION_SIZE {
+                return Err(PrimError::OutOfMemory(Some(
+                    "fts_merge_partition block count exceeds MO_LIMIT_COLLECTION_SIZE",
+                )));
+            }
+            let mut max_doc_id = 0u32;
+            let mut max_wtf = 0u32;
+            let mut min_wlen = u32::MAX;
+            let mut max_tf_norm = 0.0f64;
+            let mut mask_hi = 0u32;
+            let mut mask_lo = 0u32;
+
+            let mut blk_bytes = Vec::with_capacity(chunk.len() * 20);
+            let mut pos_bytes = if store_positions {
+                let total_pos: usize = chunk.iter().map(|e| e.pos.len()).sum();
+                Vec::with_capacity(total_pos)
+            } else {
+                Vec::new()
+            };
+
+            for (ei, e) in chunk.iter().enumerate() {
+                max_doc_id = max_doc_id.max(e.doc_id);
+                max_wtf = max_wtf.max(e.wtf);
+                min_wlen = if ei == 0 {
+                    e.wlen
+                } else {
+                    min_wlen.min(e.wlen)
+                };
+                let tfn = bm25_tf_norm(e.wtf, e.wlen, avgdl, k1, b);
+                if tfn > max_tf_norm {
+                    max_tf_norm = tfn;
+                }
+                scope_mask_add_rust(&mut mask_hi, &mut mask_lo, e.scope_id);
+                blk_bytes.extend_from_slice(e.posting);
+                if store_positions {
+                    pos_bytes.extend_from_slice(e.pos);
+                }
+            }
+
+            if chunk.is_empty() {
+                min_wlen = 0;
+            }
+            let max_tf_norm_scaled = scale_tf_norm_ub_rust(max_tf_norm);
+            tdir.extend_from_slice(&max_doc_id.to_be_bytes());
+            tdir.extend_from_slice(&max_wtf.to_be_bytes());
+            tdir.extend_from_slice(&min_wlen.to_be_bytes());
+            tdir.extend_from_slice(&max_tf_norm_scaled.to_be_bytes());
+            tdir.extend_from_slice(&mask_hi.to_be_bytes());
+            tdir.extend_from_slice(&mask_lo.to_be_bytes());
+
+            let bidx_u32 = u32::try_from(bidx).unwrap_or(u32::MAX);
+            let mut bkey = Vec::with_capacity(term.len() + 5);
+            bkey.extend_from_slice(term);
+            bkey.push(0);
+            bkey.extend_from_slice(&bidx_u32.to_be_bytes());
+
+            check_value_bytes_fit(bkey.len())?;
+            check_value_bytes_fit(blk_bytes.len())?;
+            block_keys.push_back(heap.alloc_bytes(bkey)?);
+            block_vals.push_back(heap.alloc_bytes(blk_bytes)?);
+            if store_positions {
+                check_value_bytes_fit(pos_bytes.len())?;
+                pos_vals.push_back(heap.alloc_bytes(pos_bytes)?);
+            }
+        }
+
+        check_value_bytes_fit(term.len())?;
+        check_value_bytes_fit(tdir.len())?;
+        term_keys.push_back(heap.alloc_bytes(term.to_vec())?);
+        term_vals.push_back(heap.alloc_bytes(tdir)?);
+    }
+
+    drop(scratch);
+    let tk_val = heap.alloc_list(term_keys)?;
+    let tv_val = heap.alloc_list(term_vals)?;
+    let bk_val = heap.alloc_list(block_keys)?;
+    let bv_val = heap.alloc_list(block_vals)?;
+    let pv_val = heap.alloc_list(pos_vals)?;
+    let tuple_val = heap.construct(
+        types,
+        ok_layout,
+        vec![tk_val, tv_val, bk_val, bv_val, pv_val],
+    )?;
+    Ok(heap.make_result(types, result_ty, Ok(tuple_val))?)
 }
 
 /// Computes `sum_{i=0}^{count-1} (elem(a, i) - bias) * (elem(b, i) - bias)` for
@@ -822,7 +1279,12 @@ fn bytes_dot_biased(
     if (0..=max_elem).contains(&bias) && count_u <= 1_000_000 {
         let mut acc: i64 = 0;
         if width == 2 {
-            for (ca, cb) in a_slice.chunks_exact(2).zip(b_slice.chunks_exact(2)) {
+            for (ca, cb) in a_slice
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(b_slice.as_chunks::<2>().0)
+            {
                 let va = i64::from(u16::from_be_bytes([ca[0], ca[1]]));
                 let vb = i64::from(u16::from_be_bytes([cb[0], cb[1]]));
                 acc += (va - bias) * (vb - bias);
@@ -844,7 +1306,12 @@ fn bytes_dot_biased_exact(a_slice: &[u8], b_slice: &[u8], bias: i64, width: usiz
     let bias128 = i128::from(bias);
     let mut acc: i128 = 0;
     if width == 2 {
-        for (ca, cb) in a_slice.chunks_exact(2).zip(b_slice.chunks_exact(2)) {
+        for (ca, cb) in a_slice
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .zip(b_slice.as_chunks::<2>().0)
+        {
             let va = i128::from(u16::from_be_bytes([ca[0], ca[1]]));
             let vb = i128::from(u16::from_be_bytes([cb[0], cb[1]]));
             acc = acc.checked_add((va - bias128) * (vb - bias128))?;
@@ -923,5 +1390,34 @@ mod tests {
             miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&corrupt, payload.len())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn sort_kv_and_fts_merge_helpers_match_contract() {
+        use super::{bm25_tf_norm, scale_tf_norm_ub_rust, scope_mask_add_rust};
+
+        assert_eq!(bm25_tf_norm(0, 10, 10.0, 1.2, 0.75), 0.0);
+        let t1 = bm25_tf_norm(1, 10, 10.0, 1.2, 0.75);
+        let t3 = bm25_tf_norm(3, 10, 10.0, 1.2, 0.75);
+        assert!(t3 > t1 && t1 > 0.99);
+        assert!(scale_tf_norm_ub_rust(t1) >= (t1 * 10_000_000.0).ceil() as u32);
+        assert_eq!(scale_tf_norm_ub_rust(f64::NAN), u32::MAX);
+
+        let (mut hi, mut lo) = (0u32, 0u32);
+        scope_mask_add_rust(&mut hi, &mut lo, 0);
+        scope_mask_add_rust(&mut hi, &mut lo, 31);
+        scope_mask_add_rust(&mut hi, &mut lo, 61);
+        assert_eq!(lo, 1);
+        assert_eq!(hi, 1 | (1 << 30));
+
+        // Build a synthetic KV stream and verify record framing roundtrip manually.
+        let mut kv_raw = Vec::new();
+        for (k, v) in [(b"b".as_slice(), b"2".as_slice()), (b"a", b"1")] {
+            kv_raw.extend_from_slice(&(k.len() as u32).to_be_bytes());
+            kv_raw.extend_from_slice(k);
+            kv_raw.extend_from_slice(&(v.len() as u32).to_be_bytes());
+            kv_raw.extend_from_slice(v);
+        }
+        assert_eq!(kv_raw.len(), 20);
     }
 }

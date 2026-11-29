@@ -1,6 +1,9 @@
-use std::collections::VecDeque;
+use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
 
+use mo_bytecode::types::TypeTable;
 use mo_def::PrimId;
+use mo_def::limits::MO_LIMIT_COLLECTION_SIZE;
 use mo_heap::{Heap, ScratchGuard, Value};
 
 use crate::{PrimError, check_value_bytes_fit};
@@ -384,11 +387,14 @@ enum NormMode {
     StripMarksNfc,
 }
 
-fn normalize_impl(heap: &Heap, s: &str, mode: NormMode) -> Result<Value, PrimError> {
+fn normalize_to_string(
+    scratch: &mut ScratchGuard<'_>,
+    s: &str,
+    mode: NormMode,
+) -> Result<String, PrimError> {
     if s.is_ascii() {
-        return Ok(heap.alloc_text(s.to_string())?);
+        return Ok(s.to_string());
     }
-    let mut scratch = ScratchGuard::new(heap.budget());
     let mut ds = [0u32; 4];
     let mut max_count = 0usize;
     for ch in s.chars() {
@@ -409,7 +415,7 @@ fn normalize_impl(heap: &Heap, s: &str, mode: NormMode) -> Result<Value, PrimErr
         }
     }
     let count = values.len();
-    canonical_order(&mut scratch, &mut values)?;
+    canonical_order(scratch, &mut values)?;
 
     let wrote = if mode == NormMode::Nfd {
         count
@@ -459,7 +465,15 @@ fn normalize_impl(heap: &Heap, s: &str, mode: NormMode) -> Result<Value, PrimErr
         }
     }
     debug_assert_eq!(out.len(), needed);
-    drop(values);
+    Ok(out)
+}
+
+fn normalize_impl(heap: &Heap, s: &str, mode: NormMode) -> Result<Value, PrimError> {
+    if s.is_ascii() {
+        return Ok(heap.alloc_text(s.to_string())?);
+    }
+    let mut scratch = ScratchGuard::new(heap.budget());
+    let out = normalize_to_string(&mut scratch, s, mode)?;
     drop(scratch);
     Ok(heap.alloc_text(out)?)
 }
@@ -605,7 +619,13 @@ pub mod unicode16 {
     }
 }
 
-pub fn call(heap: &Heap, prim: PrimId, args: &[Value]) -> Result<Value, PrimError> {
+pub fn call(
+    heap: &Heap,
+    types: &TypeTable,
+    result_ty: u32,
+    prim: PrimId,
+    args: &[Value],
+) -> Result<Value, PrimError> {
     match prim {
         PrimId::Unicode16Letter => Ok(Value::Bool(is_letter(args[0].as_char()))),
         PrimId::Unicode16Digit => Ok(Value::Bool(is_digit(args[0].as_char()))),
@@ -635,8 +655,447 @@ pub fn call(heap: &Heap, prim: PrimId, args: &[Value]) -> Result<Value, PrimErro
             drop(scratch);
             Ok(heap.alloc_text(s)?)
         }
+        PrimId::Unicode16FtsPackChunk => fts_pack_chunk_prim(heap, types, result_ty, args),
         _ => unreachable!("non-Unicode16 primitive dispatched to unicode::call"),
     }
+}
+
+const FTS_NUM_PARTITIONS: usize = 61;
+
+fn term_partition_61(bs: &[u8]) -> usize {
+    let b0 = bs.first().copied().unwrap_or(0);
+    let b1 = bs.get(1).copied().unwrap_or(0);
+    let b2 = bs.get(2).copied().unwrap_or(0);
+    if b0 < 97 {
+        0
+    } else if b0 < 116 {
+        1 + (b0 as usize - 97) * 2 + usize::from(b1 >= 109)
+    } else if b0 == 116 {
+        if b1 < 104 {
+            39
+        } else if b1 == 104 {
+            if b2 < 102 { 40 } else { 41 }
+        } else {
+            42
+        }
+    } else if b0 <= 122 {
+        43 + (b0 as usize - 117) * 2 + usize::from(b1 >= 109)
+    } else if b0 <= 205 {
+        55
+    } else if b0 == 206 {
+        56
+    } else if b0 == 207 {
+        57
+    } else if b0 <= 214 {
+        58
+    } else if b0 == 215 {
+        59
+    } else {
+        60
+    }
+}
+
+fn cap_utf8_prefix(s: &str, eff_cap: usize) -> &str {
+    if s.len() <= eff_cap {
+        return s;
+    }
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > eff_cap {
+            break;
+        }
+        end = next;
+    }
+    &s[..end]
+}
+
+fn push_uvarint_u64(out: &mut Vec<u8>, mut val: u64) {
+    while val >= 128 {
+        out.push(((val % 128) as u8) + 128);
+        val /= 128;
+    }
+    out.push(val as u8);
+}
+
+#[derive(Default)]
+struct FtsDocTermAcc {
+    tf: u32,
+    wtf: u32,
+    field_mask: u16,
+    positions: Vec<u64>,
+}
+
+fn add_doc_term(
+    doc_terms: &mut HashMap<String, FtsDocTermAcc>,
+    tok: &str,
+    weight_u32: u32,
+    field_bit: u16,
+    pos_opt: Option<u64>,
+) -> Result<(), String> {
+    if tok.is_empty() {
+        return Ok(());
+    }
+    if let Some(acc) = doc_terms.get_mut(tok) {
+        acc.tf = acc
+            .tf
+            .checked_add(1)
+            .ok_or_else(|| "term frequency overflows u32".to_string())?;
+        acc.wtf = acc
+            .wtf
+            .checked_add(weight_u32)
+            .ok_or_else(|| "weighted term frequency overflows u32".to_string())?;
+        acc.field_mask |= field_bit;
+        if let Some(p) = pos_opt {
+            acc.positions.push(p);
+        }
+    } else {
+        let mut positions = Vec::new();
+        if let Some(p) = pos_opt {
+            positions.push(p);
+        }
+        doc_terms.insert(
+            tok.to_string(),
+            FtsDocTermAcc {
+                tf: 1,
+                wtf: weight_u32,
+                field_mask: field_bit,
+                positions,
+            },
+        );
+    }
+    Ok(())
+}
+
+fn pack_err(heap: &Heap, types: &TypeTable, result_ty: u32, msg: &str) -> Result<Value, PrimError> {
+    let err = heap.alloc_text(msg.to_string())?;
+    Ok(heap.make_result(types, result_ty, Err(err))?)
+}
+
+fn fts_pack_chunk_prim(
+    heap: &Heap,
+    types: &TypeTable,
+    result_ty: u32,
+    args: &[Value],
+) -> Result<Value, PrimError> {
+    let ok_tuple_ty = types.get(result_ty).cases[0].fields[0].ty;
+    let Some(ok_layout) = types.find_tuple_layout(ok_tuple_ty) else {
+        return Err(PrimError::Outside(
+            "missing Ok tuple layout for Unicode16.fts_pack_chunk",
+        ));
+    };
+
+    let texts = args[0].as_list();
+    let field_ids = args[1].as_list();
+    let weights = args[2].as_list();
+    let doc_field_counts = args[3].as_list();
+    let doc_scope_ids = args[4].as_list();
+    let start_doc_id = args[5].as_int();
+    let max_token_bytes = args[6].as_int();
+    let store_positions = args[7].as_bool();
+
+    if texts.len() != field_ids.len() || texts.len() != weights.len() {
+        return pack_err(
+            heap,
+            types,
+            result_ty,
+            "texts, field_ids, and weights lists must have equal lengths",
+        );
+    }
+    if doc_field_counts.len() != doc_scope_ids.len() {
+        return pack_err(
+            heap,
+            types,
+            result_ty,
+            "doc_field_counts and doc_scope_ids lists must have equal lengths",
+        );
+    }
+    if start_doc_id < 1 {
+        return pack_err(heap, types, result_ty, "start_doc_id must be >= 1");
+    }
+    if (start_doc_id as u128) + (doc_field_counts.len() as u128) > u128::from(u32::MAX) + 1 {
+        return pack_err(heap, types, result_ty, "doc_id range exceeds u32");
+    }
+    if max_token_bytes < 4 {
+        return pack_err(heap, types, result_ty, "max_token_bytes must be >= 4");
+    }
+    let eff_cap = (max_token_bytes as usize).clamp(4, 65535);
+
+    let mut total_expected_fields = 0usize;
+    for fc_val in doc_field_counts {
+        let fc = fc_val.as_int();
+        if fc < 0 {
+            return pack_err(
+                heap,
+                types,
+                result_ty,
+                "doc_field_counts cannot be negative",
+            );
+        }
+        let Some(sum) = usize::try_from(fc)
+            .ok()
+            .and_then(|n| total_expected_fields.checked_add(n))
+        else {
+            return pack_err(heap, types, result_ty, "field count sum overflows");
+        };
+        total_expected_fields = sum;
+    }
+    if total_expected_fields != texts.len() {
+        return pack_err(
+            heap,
+            types,
+            result_ty,
+            "sum(doc_field_counts) does not match texts.len()",
+        );
+    }
+
+    let num_docs = doc_field_counts.len();
+    if (num_docs as u64) > MO_LIMIT_COLLECTION_SIZE {
+        return Err(PrimError::OutOfMemory(Some(
+            "fts_pack_chunk document count exceeds MO_LIMIT_COLLECTION_SIZE",
+        )));
+    }
+
+    let mut scratch = ScratchGuard::new(heap.budget());
+    let mut part_bufs: Vec<Vec<u8>> = (0..FTS_NUM_PARTITIONS).map(|_| Vec::new()).collect();
+    let mut doc_tokens_out: VecDeque<Value> = VecDeque::with_capacity(num_docs);
+    let mut doc_wlens_out: VecDeque<Value> = VecDeque::with_capacity(num_docs);
+    let mut docterms_out: VecDeque<Value> = VecDeque::with_capacity(num_docs);
+
+    let mut texts_iter = texts.iter();
+    let mut fids_iter = field_ids.iter();
+    let mut weights_iter = weights.iter();
+
+    let mut doc_terms: HashMap<String, FtsDocTermAcc> = HashMap::new();
+    let mut term_list: Vec<(String, FtsDocTermAcc)> = Vec::new();
+    let mut ascii_buf: Vec<u8> = Vec::with_capacity(eff_cap);
+    let mut pos_scratch: Vec<u8> = Vec::new();
+
+    for (d_idx, (fc_val, sid_val)) in doc_field_counts
+        .iter()
+        .zip(doc_scope_ids.iter())
+        .enumerate()
+    {
+        let iid = u32::try_from(start_doc_id + i64::try_from(d_idx).unwrap_or(0))
+            .map_err(|_| PrimError::Overflow("doc_id exceeds u32"))?;
+        let sid_i64 = sid_val.as_int();
+        if !(0..=65535).contains(&sid_i64) {
+            return pack_err(heap, types, result_ty, "scope_id must be in 0..=65535");
+        }
+        let sid_u16 = sid_i64 as u16;
+        let fc = fc_val.as_int() as usize;
+
+        doc_terms.clear();
+        let mut doc_tokens: u64 = 0;
+        let mut doc_wlen: u64 = 0;
+        let mut cur_pos: u64 = 0;
+
+        for _ in 0..fc {
+            let text_val = texts_iter.next().ok_or(PrimError::Outside(
+                "internal field iterator mismatch in fts_pack_chunk",
+            ))?;
+            let fid_val = fids_iter.next().ok_or(PrimError::Outside(
+                "internal field iterator mismatch in fts_pack_chunk",
+            ))?;
+            let w_val = weights_iter.next().ok_or(PrimError::Outside(
+                "internal field iterator mismatch in fts_pack_chunk",
+            ))?;
+
+            let fid = fid_val.as_int();
+            if fid < 0 {
+                return pack_err(heap, types, result_ty, "field_id must be >= 0");
+            }
+            let w = w_val.as_int();
+            if w <= 0 || w > i64::from(u32::MAX) {
+                return pack_err(
+                    heap,
+                    types,
+                    result_ty,
+                    "field weight must be in 1..=4294967295",
+                );
+            }
+            let w_u32 = w as u32;
+            let field_bit = 1u16 << (fid.min(15) as u32);
+            let text = text_val.as_text();
+
+            if text.is_ascii() {
+                let bytes = text.as_bytes();
+                let mut i = 0usize;
+                while i < bytes.len() {
+                    if !bytes[i].is_ascii_alphanumeric() {
+                        i += 1;
+                        continue;
+                    }
+                    ascii_buf.clear();
+                    while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+                        if ascii_buf.len() < eff_cap {
+                            ascii_buf.push(bytes[i].to_ascii_lowercase());
+                        }
+                        i += 1;
+                    }
+                    let tok_str = std::str::from_utf8(&ascii_buf).map_err(|_| {
+                        PrimError::Outside("non-utf8 ascii token in fts_pack_chunk")
+                    })?;
+                    let pos_opt = store_positions.then_some(cur_pos);
+                    if let Err(msg) =
+                        add_doc_term(&mut doc_terms, tok_str, w_u32, field_bit, pos_opt)
+                    {
+                        return pack_err(heap, types, result_ty, &msg);
+                    }
+                    doc_tokens += 1;
+                    doc_wlen += u64::from(w_u32);
+                    cur_pos += 1;
+                }
+            } else {
+                let stripped = normalize_to_string(&mut scratch, text, NormMode::StripMarksNfc)?;
+                let lower = casing_str(&stripped, true)?;
+                let mut word_start: Option<usize> = None;
+                for (idx, ch) in lower.char_indices() {
+                    let is_word = if ch.is_ascii() {
+                        ch.is_ascii_alphanumeric()
+                    } else {
+                        let p = properties(ch as u32);
+                        (p & (UCD_LETTER | UCD_DIGIT)) != 0
+                            || (word_start.is_some() && (p & UCD_NONSPACING_MARK) != 0)
+                    };
+                    if is_word {
+                        if word_start.is_none() {
+                            word_start = Some(idx);
+                        }
+                    } else if let Some(st) = word_start.take() {
+                        let raw_w = &lower[st..idx];
+                        let folded: Cow<'_, str> = if raw_w.contains('\u{03c2}') {
+                            Cow::Owned(raw_w.replace('\u{03c2}', "\u{03c3}"))
+                        } else {
+                            Cow::Borrowed(raw_w)
+                        };
+                        let capped = cap_utf8_prefix(&folded, eff_cap);
+                        if !capped.is_empty() {
+                            let pos_opt = store_positions.then_some(cur_pos);
+                            if let Err(msg) =
+                                add_doc_term(&mut doc_terms, capped, w_u32, field_bit, pos_opt)
+                            {
+                                return pack_err(heap, types, result_ty, &msg);
+                            }
+                            doc_tokens += 1;
+                            doc_wlen += u64::from(w_u32);
+                            cur_pos += 1;
+                        }
+                    }
+                }
+                if let Some(st) = word_start {
+                    let raw_w = &lower[st..];
+                    let folded: Cow<'_, str> = if raw_w.contains('\u{03c2}') {
+                        Cow::Owned(raw_w.replace('\u{03c2}', "\u{03c3}"))
+                    } else {
+                        Cow::Borrowed(raw_w)
+                    };
+                    let capped = cap_utf8_prefix(&folded, eff_cap);
+                    if !capped.is_empty() {
+                        let pos_opt = store_positions.then_some(cur_pos);
+                        if let Err(msg) =
+                            add_doc_term(&mut doc_terms, capped, w_u32, field_bit, pos_opt)
+                        {
+                            return pack_err(heap, types, result_ty, &msg);
+                        }
+                        doc_tokens += 1;
+                        doc_wlen += u64::from(w_u32);
+                        cur_pos += 1;
+                    }
+                }
+            }
+
+            cur_pos += 1024;
+        }
+
+        let doc_tokens_i64 =
+            i64::try_from(doc_tokens).map_err(|_| PrimError::Overflow("doc_tokens exceeds Int"))?;
+        let doc_wlen_i64 =
+            i64::try_from(doc_wlen).map_err(|_| PrimError::Overflow("doc_wlen exceeds Int"))?;
+        let doc_wlen_u32 = match u32::try_from(doc_wlen) {
+            Ok(v) => v,
+            Err(_) => {
+                return pack_err(
+                    heap,
+                    types,
+                    result_ty,
+                    "document weighted length exceeds u32",
+                );
+            }
+        };
+
+        doc_tokens_out.push_back(Value::Int(doc_tokens_i64));
+        doc_wlens_out.push_back(Value::Int(doc_wlen_i64));
+
+        term_list.clear();
+        term_list.extend(doc_terms.drain());
+        term_list.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+
+        let n_terms_u32 = u32::try_from(term_list.len())
+            .map_err(|_| PrimError::Overflow("document unique term count exceeds u32"))?;
+        let mut docterms_len = 4usize;
+        for (term, _) in &term_list {
+            docterms_len = docterms_len.saturating_add(2 + term.len());
+        }
+        check_value_bytes_fit(docterms_len)?;
+        let mut docterms_blob = Vec::with_capacity(docterms_len);
+        docterms_blob.extend_from_slice(&n_terms_u32.to_be_bytes());
+
+        for (term, acc) in &term_list {
+            let t_bs = term.as_bytes();
+            let tlen_u16 = u16::try_from(t_bs.len())
+                .map_err(|_| PrimError::Outside("term byte length exceeds u16"))?;
+            docterms_blob.extend_from_slice(&tlen_u16.to_be_bytes());
+            docterms_blob.extend_from_slice(t_bs);
+
+            let part = term_partition_61(t_bs);
+            let pbuf = &mut part_bufs[part];
+            pbuf.extend_from_slice(&tlen_u16.to_be_bytes());
+            pbuf.extend_from_slice(t_bs);
+            pbuf.extend_from_slice(&iid.to_be_bytes());
+            pbuf.extend_from_slice(&doc_wlen_u32.to_be_bytes());
+            pbuf.extend_from_slice(&acc.tf.to_be_bytes());
+            pbuf.extend_from_slice(&acc.wtf.to_be_bytes());
+            pbuf.extend_from_slice(&acc.field_mask.to_be_bytes());
+            pbuf.extend_from_slice(&sid_u16.to_be_bytes());
+
+            if store_positions {
+                pos_scratch.clear();
+                push_uvarint_u64(&mut pos_scratch, acc.positions.len() as u64);
+                let mut prev = 0u64;
+                for &p in &acc.positions {
+                    push_uvarint_u64(&mut pos_scratch, p - prev);
+                    prev = p;
+                }
+                let plen_u32 = u32::try_from(pos_scratch.len())
+                    .map_err(|_| PrimError::Overflow("position blob length exceeds u32"))?;
+                pbuf.extend_from_slice(&plen_u32.to_be_bytes());
+                pbuf.extend_from_slice(&pos_scratch);
+            } else {
+                pbuf.extend_from_slice(&0u32.to_be_bytes());
+            }
+        }
+
+        docterms_out.push_back(heap.alloc_bytes(docterms_blob)?);
+    }
+
+    drop(scratch);
+    let mut part_vals: VecDeque<Value> = VecDeque::with_capacity(FTS_NUM_PARTITIONS);
+    for pbuf in part_bufs {
+        check_value_bytes_fit(pbuf.len())?;
+        part_vals.push_back(heap.alloc_bytes(pbuf)?);
+    }
+
+    let dt_list = heap.alloc_list(doc_tokens_out)?;
+    let dw_list = heap.alloc_list(doc_wlens_out)?;
+    let dterms_list = heap.alloc_list(docterms_out)?;
+    let parts_list = heap.alloc_list(part_vals)?;
+    let tuple_val = heap.construct(
+        types,
+        ok_layout,
+        vec![dt_list, dw_list, dterms_list, parts_list],
+    )?;
+    Ok(heap.make_result(types, result_ty, Ok(tuple_val))?)
 }
 
 #[cfg(test)]
@@ -738,5 +1197,28 @@ mod tests {
         let w_heb = words(&heap, "כָּל־הָאָרֶץ׃ ἀγάπη·πίστις Arvo_v2").expect("words");
         let w_strs: Vec<&str> = w_heb.as_list().iter().map(Value::as_text).collect();
         assert_eq!(w_strs, vec!["כָּל", "הָאָרֶץ", "ἀγάπη", "πίστις", "Arvo", "v2"]);
+
+        // 61-partition mapping preserves strict lexicographic byte order across boundaries.
+        let boundary_samples: Vec<&[u8]> = vec![
+            b"123",
+            b"aa",
+            b"am",
+            b"t",
+            b"tg",
+            b"th",
+            b"the",
+            b"thf",
+            b"ti",
+            b"zz",
+            "\u{0391}".as_bytes(),         // 0xCE ...
+            "\u{03b1}\u{03b3}".as_bytes(), // Greek CE
+            "πίστις".as_bytes(),           // Greek CF
+            "יהוה".as_bytes(),             // Hebrew D7
+        ];
+        for pair in boundary_samples.windows(2) {
+            assert!(pair[0] <= pair[1]);
+            assert!(term_partition_61(pair[0]) <= term_partition_61(pair[1]));
+        }
+        assert_eq!(cap_utf8_prefix("αγαπη", 4), "αγ");
     }
 }

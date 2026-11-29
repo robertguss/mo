@@ -267,5 +267,8 @@ PRIM(UNICODE16_NORMALIZE_NFD,   "Unicode16", "normalize_nfd",      "fn(Text) : T
 PRIM(UNICODE16_NONSPACING_MARK, "Unicode16", "nonspacing_mark?",   "fn(Char) : Bool",                            "b",   "")
 PRIM(UNICODE16_STRIP_MARKS,     "Unicode16", "strip_marks",        "fn(Text) : Text",                            "o",   "")
 PRIM(UNICODE16_WORDS,           "Unicode16", "words",              "fn(Text) : List(Text)",                      "b",   "")
+PRIM(BYTES_SORT_KV_STREAM,      "Bytes",     "sort_kv_stream",     "fn(Bytes, Bool) : Result((List(Bytes), List(Bytes)), Text)", "bb", "")
+PRIM(BYTES_FTS_MERGE_PARTITION, "Bytes",     "fts_merge_partition","fn(Bytes, Float, Float, Float, Bool) : Result((List(Bytes), List(Bytes), List(Bytes), List(Bytes), List(Bytes)), Text)", "bbbbb", "")
+PRIM(UNICODE16_FTS_PACK_CHUNK,  "Unicode16", "fts_pack_chunk",     "fn(List(Text), List(Int), List(Int), List(Int), List(Int), Int, Int, Bool) : Result((List(Int), List(Int), List(Bytes), List(Bytes)), Text)", "bbbbbbbb", "")
 
 #undef PRIM

@@ -310,13 +310,13 @@ inductive BytesOp where
   | size | get | decodeUtf8 | slice | join | toHex | fromHex | toBase64url | fromBase64url
   | empty | zeroed | fromList | toList | fromU16Be | fromU32Be | fromI64Be
   | u16BeAt | u32BeAt | i64BeAt | isEmpty | compareSliceAt | dotU16BeBiased | dotU8Biased
-  | zlibCompress | zlibDecompress
+  | zlibCompress | zlibDecompress | sortKvStream | ftsMergePartition
   deriving DecidableEq, Repr, Inhabited
 
 /-- Unicode 16.0 trusted primitives; Core specifies their interface, not tables. -/
 inductive UnicodeOp where
   | graphemes | displayWidth | normalizeNfc | lowercase | uppercase | letter | digit
-  | normalizeNfd | nonspacingMark | stripMarks | words
+  | normalizeNfd | nonspacingMark | stripMarks | words | ftsPackChunk
   deriving DecidableEq, Repr, Inhabited
 
 /-- Cryptographic trusted primitives; Core specifies their interface, not OpenSSL implementations. -/
@@ -532,6 +532,10 @@ def BytesOp.sig : BytesOp → List Ty × Ty
   | .compareSliceAt => ([.bytes, .int, .int, .bytes], .option .ordering)
   | .dotU16BeBiased | .dotU8Biased => ([.bytes, .int, .bytes, .int, .int, .int], .option .int)
   | .zlibCompress | .zlibDecompress => ([.bytes, .int], .result .bytes .text)
+  | .sortKvStream => ([.bytes, .bool], .result (.tuple [.list .bytes, .list .bytes]) .text)
+  | .ftsMergePartition =>
+    ([.bytes, .float, .float, .float, .bool],
+     .result (.tuple [.list .bytes, .list .bytes, .list .bytes, .list .bytes, .list .bytes]) .text)
 
 def RangeOp.sig : RangeOp → List Ty × Ty
   | .make => ([.int, .int], .range)
@@ -605,6 +609,9 @@ def UnicodeOp.sig : UnicodeOp → List Ty × Ty
   | .displayWidth => ([.text], .int)
   | .normalizeNfc | .normalizeNfd | .stripMarks | .lowercase | .uppercase => ([.text], .text)
   | .letter | .digit | .nonspacingMark => ([.char], .bool)
+  | .ftsPackChunk =>
+    ([.list .text, .list .int, .list .int, .list .int, .list .int, .int, .int, .bool],
+     .result (.tuple [.list .int, .list .int, .list .bytes, .list .bytes]) .text)
 
 def CryptoOp.sig : CryptoOp → List Ty × Ty
   | .sha256 => ([.bytes], .bytes)

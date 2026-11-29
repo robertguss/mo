@@ -397,6 +397,8 @@ pub fn resolve_operation(prim: &Prim) -> Option<Operation> {
             CoreBytesOp::DotU8Biased => PrimId::BytesDotU8Biased,
             CoreBytesOp::ZlibCompress => PrimId::BytesZlibCompress,
             CoreBytesOp::ZlibDecompress => PrimId::BytesZlibDecompress,
+            CoreBytesOp::SortKvStream => PrimId::BytesSortKvStream,
+            CoreBytesOp::FtsMergePartition => PrimId::BytesFtsMergePartition,
         },
         Prim::Unicode16(op) => match op {
             CoreUnicodeOp::Graphemes => PrimId::Unicode16Graphemes,
@@ -410,6 +412,7 @@ pub fn resolve_operation(prim: &Prim) -> Option<Operation> {
             CoreUnicodeOp::NonspacingMark => PrimId::Unicode16NonspacingMark,
             CoreUnicodeOp::StripMarks => PrimId::Unicode16StripMarks,
             CoreUnicodeOp::Words => PrimId::Unicode16Words,
+            CoreUnicodeOp::FtsPackChunk => PrimId::Unicode16FtsPackChunk,
         },
         Prim::Crypto(op) => match op {
             CoreCryptoOp::Sha256 => PrimId::CryptoSha256,

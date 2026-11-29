@@ -119,3 +119,54 @@ test "normalize_nfd, nonspacing_mark?, strip_marks and words handle Greek, Hebre
   ]
   assert Unicode16.words("   ... --- ") == []
 end
+
+test "batch FTS chunk packing, KV stream sorting, and partition merging round-trip"
+  packed_res = Unicode16.fts_pack_chunk(
+    ["Grace & Peace", "Ἀγάπη πίστις λόγος", ""],
+    [0, 1, 0],
+    [3, 1, 1],
+    [2, 1],
+    [0, 1],
+    1,
+    64,
+    true
+  )
+  assert packed_res is Ok((dtoks, dwlens, dterms, parts))
+  assert dtoks == [5, 0]
+  assert dwlens == [9, 0]
+  assert dterms.size == 2
+  assert parts.size == 61
+
+  combined = Bytes.join(parts)
+  assert Bytes.fts_merge_partition(combined, 9.0.to_float, 1.2.to_float, 0.75.to_float, true) is
+    Ok((tk, tv, bk, bv, pv))
+  assert tk == ["grace".bytes, "peace".bytes, "αγαπη".bytes, "λογοσ".bytes, "πιστισ".bytes]
+  assert tv.size == 5
+  assert bk.size == 5
+  assert bv.size == 5
+  assert pv.size == 5
+
+  kv_raw = Bytes.join([
+    Bytes.from_u32_be(1),
+    "b".bytes,
+    Bytes.from_u32_be(1),
+    "2".bytes,
+    Bytes.from_u32_be(1),
+    "a".bytes,
+    Bytes.from_u32_be(1),
+    "1".bytes
+  ])
+  assert Bytes.sort_kv_stream(kv_raw, true) == Ok((["a".bytes, "b".bytes], ["1".bytes, "2".bytes]))
+  dup_raw = Bytes.join([
+    Bytes.from_u32_be(1),
+    "a".bytes,
+    Bytes.from_u32_be(1),
+    "1".bytes,
+    Bytes.from_u32_be(1),
+    "a".bytes,
+    Bytes.from_u32_be(1),
+    "2".bytes
+  ])
+  assert Bytes.sort_kv_stream(dup_raw, true) is Error(_)
+  assert Bytes.sort_kv_stream(dup_raw, false) == Ok((["a".bytes], ["2".bytes]))
+end

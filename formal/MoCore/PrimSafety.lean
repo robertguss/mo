@@ -687,6 +687,8 @@ theorem bytesOp_safe (op : BytesOp) : PrimSafe P (.bytes op) := by
   case dotU8Biased => exact .optIntOf
   case zlibCompress => exact outside_safe
   case zlibDecompress => exact outside_safe
+  case sortKvStream => exact outside_safe
+  case ftsMergePartition => exact outside_safe
 
 /-- The whole numbers of a range between two `Int`s are `Int`s. -/
 theorem intRange_ty {a b : Int} (ha : InInt64 a) (hb : InInt64 b) :

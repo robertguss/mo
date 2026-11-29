@@ -1009,8 +1009,11 @@ def libraryProgram : Program :=
   { program with funs := program.funs ++
     [{ (fn "library" [] tUnit (assertThat libraryChecks (str "library check failed"))) with kind := .test }] ++
     Text.unicodeOps.map (fun (name, op) =>
-      fn ("Unicode16." ++ name) [("value", op.sig.1.headD tText)] op.sig.2
-        (prim (.unicode16 op) [v "value"])) }
+      let ps := match op.sig.1 with
+        | [t] => [("value", t)]
+        | ts => (List.range ts.length).zip ts |>.map fun (i, t) => (s!"arg{i}", t)
+      fn ("Unicode16." ++ name) ps op.sig.2
+        (prim (.unicode16 op) (ps.map fun (p, _) => v p))) }
 
 #guard wellTyped? libraryProgram
 #guard passes libraryProgram libraryChecks
