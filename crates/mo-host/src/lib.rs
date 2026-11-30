@@ -41,6 +41,8 @@ use real_files::{RealFolder, RealOpenFile, ResolverState};
 pub use network::{OutboundError, OutboundStream};
 #[cfg(unix)]
 pub use real_files::open_confined_file;
+#[cfg(unix)]
+pub use sqlite::SqlitePool;
 
 #[expect(
     clippy::expect_used,
@@ -152,6 +154,8 @@ pub struct HostContext {
     state_fd: Option<OwnedFd>,
     #[cfg(unix)]
     resolver: ResolverState,
+    #[cfg(unix)]
+    sqlite_pool: Option<SqlitePool>,
     open_folders: Rc<Cell<u32>>,
     open_files: Rc<Cell<u32>>,
     open_connections: Rc<Cell<u32>>,
@@ -178,6 +182,8 @@ impl HostContext {
             state_fd: None,
             #[cfg(unix)]
             resolver: ResolverState::new(),
+            #[cfg(unix)]
+            sqlite_pool: None,
             open_folders: Rc::new(Cell::new(0)),
             open_files: Rc::new(Cell::new(0)),
             open_connections: Rc::new(Cell::new(0)),
@@ -249,6 +255,8 @@ impl HostContext {
             state_fd: None,
             #[cfg(unix)]
             resolver: ResolverState::new(),
+            #[cfg(unix)]
+            sqlite_pool: None,
             open_folders: Rc::new(Cell::new(0)),
             open_files: Rc::new(Cell::new(0)),
             open_connections: Rc::new(Cell::new(0)),
@@ -288,6 +296,12 @@ impl HostContext {
     #[cfg(unix)]
     pub fn set_force_fallback(&mut self, force: bool) {
         self.resolver.force_fallback = force;
+    }
+
+    /// Attaches a per-worker reusable SQLite connection pool to this host context.
+    #[cfg(unix)]
+    pub fn set_sqlite_pool(&mut self, pool: SqlitePool) {
+        self.sqlite_pool = Some(pool);
     }
 
     pub fn open_folders(&self) -> u32 {
@@ -714,6 +728,8 @@ impl HostContext {
                 types,
                 #[cfg(unix)]
                 &mut self.resolver,
+                #[cfg(unix)]
+                self.sqlite_pool.as_ref(),
                 &self.open_databases,
                 op,
                 result_ty,

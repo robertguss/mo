@@ -5,11 +5,12 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use mo_bytecode::{
-    BytecodeFile, Capability, FNV_OFFSET, NO_INDEX, ParamOwnership, ServiceDef, TypeKind, fnv1a,
-};
+use mo_bytecode::{BytecodeFile, Capability, FNV_OFFSET, NO_INDEX, ServiceDef, TypeKind, fnv1a};
 use mo_def::SimOpId;
 use mo_def::limits::{
     MO_DEFAULT_CALL_DEPTH, MO_DEFAULT_STACK_SIZE, MO_LIMIT_SAVED_BYTES,
@@ -24,7 +25,7 @@ use mo_heap::{Heap, Value};
 use mo_host::HostContext;
 
 use crate::{
-    ControlledOutcome, Defect, ExecCtx, Frame, Globals, Image, Limits, RegState, frame_size_bytes,
+    ControlledOutcome, Defect, ExecCtx, Globals, Image, Limits, VmStack, frame_size_bytes,
 };
 
 // ---------------------------------------------------------------------------
@@ -264,29 +265,7 @@ fn invoke_service_fn(
         return (ServiceStatus::Defect, None, None);
     }
 
-    let mut regs = vec![None; fn_def.register_types.len()];
-    let mut states = vec![RegState::Undefined; fn_def.register_types.len()];
-    for (i, (param, val)) in fn_def.parameters.iter().zip(args).enumerate() {
-        regs[i] = Some(val);
-        states[i] = if prog.file.types.is_reference(param.ty) {
-            match param.ownership {
-                ParamOwnership::Owned => RegState::Owned,
-                ParamOwnership::Borrowed => RegState::Borrowed,
-            }
-        } else {
-            RegState::Value
-        };
-    }
-
-    let mut frames = vec![Frame {
-        function: fn_idx,
-        pc: 0,
-        destination: 0,
-        resume_pc: 0,
-        frame_bytes: bytes,
-        regs,
-        states,
-    }];
+    let mut stack = VmStack::with_initial_frame(prog.file, fn_idx, args, bytes);
     let mut stack_bytes = bytes;
     let mut dummy_host = HostContext::stdio(Vec::new(), Vec::new());
 
@@ -307,7 +286,7 @@ fn invoke_service_fn(
         heap,
         host: &mut dummy_host,
         limits,
-        frames: &mut frames,
+        stack: &mut stack,
         stack_bytes: &mut stack_bytes,
         work_remaining: Some(MO_LIMIT_SERVICE_WORK + 1),
         keep_running: None,
@@ -1163,6 +1142,276 @@ pub(crate) struct LiveActorInner {
 enum SimHandle {
     Simulation(RefCell<SimulationInner>),
     LiveActor(RefCell<LiveActorInner>),
+    SharedActor {
+        descriptor: u32,
+        runtime: Arc<SharedActorRuntime>,
+    },
+}
+
+enum ActorCallReply {
+    Ok {
+        bytes: Vec<u8>,
+        result_type: u32,
+    },
+    Down,
+    Failed,
+    MemoryExceeded,
+    CopyInFailed {
+        arg_idx: usize,
+        refusal: &'static str,
+    },
+    CopyOutFailed(&'static str),
+    Other(String),
+}
+
+struct ActorCallMsg {
+    descriptor: u32,
+    tool: u32,
+    encoded_args: Vec<Vec<u8>>,
+    reply: SyncSender<ActorCallReply>,
+}
+
+/// Shared multi-worker live actor runtime hosting one dedicated OS thread per generation
+/// so HTTP handlers and scheduled jobs in `mo serve` access coherent persistent actor state.
+pub struct SharedActorRuntime {
+    tx: Mutex<Option<Sender<ActorCallMsg>>>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl SharedActorRuntime {
+    /// Starts a dedicated actor thread hosting `actor_services` from compiled bytecode `wire`.
+    pub fn start(
+        wire: Arc<Vec<u8>>,
+        limits: Limits,
+        actor_services: Vec<u32>,
+    ) -> Result<Arc<Self>, String> {
+        let (tx, rx) = mpsc::channel::<ActorCallMsg>();
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+
+        let handle = thread::Builder::new()
+            .name("mo-api-actors".to_string())
+            .stack_size(2 << 20)
+            .spawn(move || shared_actor_thread_main(&wire, limits, &actor_services, rx, ready_tx))
+            .map_err(|e| format!("could not start shared actor thread: {e}"))?;
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Arc::new(Self {
+                tx: Mutex::new(Some(tx)),
+                handle: Mutex::new(Some(handle)),
+            })),
+            Ok(Err(err)) => {
+                let _ = handle.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = handle.join();
+                Err("shared actor runtime exited before reporting readiness".to_string())
+            }
+        }
+    }
+
+    fn call(&self, descriptor: u32, tool: u32, encoded_args: Vec<Vec<u8>>) -> ActorCallReply {
+        let sender = {
+            let guard = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.clone()
+        };
+        let Some(tx) = sender else {
+            return ActorCallReply::Down;
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if tx
+            .send(ActorCallMsg {
+                descriptor,
+                tool,
+                encoded_args,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return ActorCallReply::Down;
+        }
+        reply_rx.recv().unwrap_or(ActorCallReply::Down)
+    }
+}
+
+impl Drop for SharedActorRuntime {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = guard.take();
+        }
+        let handle = self
+            .handle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(h) = handle
+            && h.thread().id() != thread::current().id()
+        {
+            let _ = h.join();
+        }
+    }
+}
+
+fn shared_actor_thread_main(
+    wire: &[u8],
+    limits: Limits,
+    actor_services: &[u32],
+    rx: Receiver<ActorCallMsg>,
+    ready_tx: SyncSender<Result<(), String>>,
+) {
+    let file = match mo_bytecode::load(wire) {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = ready_tx.send(Err(format!("actor bytecode load failed: {}", e.reason)));
+            return;
+        }
+    };
+    let image = match Image::init(file, limits) {
+        Ok(img) => img,
+        Err(boxed) => {
+            let _ = ready_tx.send(Err(format!("actor image init failed: {}", boxed.1.reason)));
+            return;
+        }
+    };
+    let prog = ProgramView::from_image(&image);
+    let mut actors: HashMap<u32, LiveActorInner> = HashMap::with_capacity(actor_services.len());
+    for &svc_idx in actor_services {
+        if actors.contains_key(&svc_idx) {
+            continue;
+        }
+        match LiveActorInner::open(&prog, svc_idx) {
+            Ok(actor) => {
+                actors.insert(svc_idx, actor);
+            }
+            Err(err) => {
+                let _ = ready_tx.send(Err(err));
+                return;
+            }
+        }
+    }
+    if ready_tx.send(Ok(())).is_err() {
+        return;
+    }
+
+    while let Ok(msg) = rx.recv() {
+        let reply = match actors.get_mut(&msg.descriptor) {
+            Some(actor) => handle_shared_actor_call(&prog, actor, msg.tool, &msg.encoded_args),
+            None => {
+                ActorCallReply::Other("Actor call selected mismatched actor descriptor".to_string())
+            }
+        };
+        let _ = msg.reply.send(reply);
+    }
+}
+
+enum RawActorReply {
+    Ok { value: Value, result_type: u32 },
+    Down,
+    Failed,
+    MemoryExceeded,
+    Other(String),
+}
+
+fn execute_actor_tool(
+    prog: &ProgramView<'_>,
+    actor: &mut LiveActorInner,
+    tool: u32,
+    copied_args: &[Value],
+) -> RawActorReply {
+    let now = actor.clock();
+    let Some(lp) = actor.loop_state.as_mut() else {
+        return RawActorReply::Down;
+    };
+    let enq_status = lp.enqueue(prog.file, false, tool, copied_args, now);
+    if enq_status == ServiceStatus::Memory {
+        return RawActorReply::MemoryExceeded;
+    }
+    if enq_status != ServiceStatus::Ok {
+        return match enq_status {
+            ServiceStatus::Down => RawActorReply::Down,
+            other => RawActorReply::Other(format!("Actor call: {}", other.text())),
+        };
+    }
+
+    let mut reply_opt: Option<StepReply> = None;
+    loop {
+        let now = actor.clock();
+        let Some((r, _, _)) = actor
+            .loop_state
+            .as_mut()
+            .and_then(|lp| lp.step(prog, None, now))
+        else {
+            break;
+        };
+        if !r.timer {
+            reply_opt = Some(r);
+        }
+    }
+
+    let Some(reply) = reply_opt else {
+        return RawActorReply::Down;
+    };
+    match reply.status {
+        ServiceStatus::Ok => match reply.value {
+            Some(raw) => RawActorReply::Ok {
+                value: raw,
+                result_type: reply.result_type,
+            },
+            None => RawActorReply::Other("Actor call: ok reply missing value".to_string()),
+        },
+        ServiceStatus::Down => RawActorReply::Down,
+        ServiceStatus::Defect | ServiceStatus::Work | ServiceStatus::Memory => {
+            RawActorReply::Failed
+        }
+        other => RawActorReply::Other(format!("Actor call: {}", other.text())),
+    }
+}
+
+fn handle_shared_actor_call(
+    prog: &ProgramView<'_>,
+    actor: &mut LiveActorInner,
+    tool: u32,
+    encoded_args: &[Vec<u8>],
+) -> ActorCallReply {
+    if !actor.is_running() {
+        return ActorCallReply::Down;
+    }
+    actor.drain_pending(prog);
+    if !actor.is_running() {
+        return ActorCallReply::Down;
+    }
+    let file = prog.file;
+    let service = &file.services[actor.descriptor as usize];
+    let handler = &service.tools[tool as usize];
+    let mut copied = Vec::with_capacity(handler.argument_types.len());
+    let Some(lp) = actor.loop_state.as_ref() else {
+        return ActorCallReply::Down;
+    };
+    for (i, &arg_ty) in handler.argument_types.iter().enumerate() {
+        match decode_value(&lp.heap, &file.types, arg_ty, &encoded_args[i]) {
+            Ok(v) => copied.push(v),
+            Err(e) => {
+                return ActorCallReply::CopyInFailed {
+                    arg_idx: i,
+                    refusal: e.refusal_message(),
+                };
+            }
+        }
+    }
+    match execute_actor_tool(prog, actor, tool, &copied) {
+        RawActorReply::Ok { value, result_type } => {
+            let mut bytes = Vec::new();
+            match encode_value(&file.types, result_type, &value, &mut bytes) {
+                Ok(()) => ActorCallReply::Ok { bytes, result_type },
+                Err(e) => ActorCallReply::CopyOutFailed(e.refusal_message()),
+            }
+        }
+        RawActorReply::Down => ActorCallReply::Down,
+        RawActorReply::Failed => ActorCallReply::Failed,
+        RawActorReply::MemoryExceeded => ActorCallReply::MemoryExceeded,
+        RawActorReply::Other(msg) => ActorCallReply::Other(msg),
+    }
 }
 
 impl SimulationInner {
@@ -1730,6 +1979,39 @@ fn live_wall_now_us() -> i64 {
 }
 
 impl LiveActorInner {
+    fn open(prog: &ProgramView<'_>, service_idx: u32) -> Result<Self, String> {
+        let base_instant = Instant::now();
+        let time = ServiceTime {
+            now: live_wall_now_us(),
+            elapsed: 0,
+        };
+        let lp = ServiceLoop::open(prog, service_idx, None, time)
+            .map_err(|f| format!("could not start actor: {}", f.status.text()))?;
+        Ok(Self {
+            descriptor: service_idx,
+            loop_state: Some(lp),
+            base_instant,
+            last_elapsed: 0,
+        })
+    }
+
+    fn is_running(&self) -> bool {
+        self.loop_state.as_ref().is_some_and(|l| l.running)
+    }
+
+    fn drain_pending(&mut self, prog: &ProgramView<'_>) {
+        loop {
+            let now = self.clock();
+            let stepped = self
+                .loop_state
+                .as_mut()
+                .and_then(|lp| lp.step(prog, None, now));
+            if stepped.is_none() {
+                break;
+            }
+        }
+    }
+
     fn clock(&mut self) -> ServiceTime {
         let elapsed = self.base_instant.elapsed().as_micros() as u64;
         if elapsed >= self.last_elapsed {
@@ -1749,19 +2031,22 @@ pub(crate) fn make_live_actor_capability(
     service_idx: u32,
 ) -> Result<Value, String> {
     let prog = ProgramView::from_image(image);
-    let base_instant = Instant::now();
-    let time = ServiceTime {
-        now: live_wall_now_us(),
-        elapsed: 0,
-    };
-    let lp = ServiceLoop::open(&prog, service_idx, None, time)
-        .map_err(|f| format!("could not start actor: {}", f.status.text()))?;
-    let actor = SimHandle::LiveActor(RefCell::new(LiveActorInner {
+    let inner = LiveActorInner::open(&prog, service_idx)?;
+    let actor = SimHandle::LiveActor(RefCell::new(inner));
+    heap.alloc_capability(Capability::Simulation, ty, Rc::new(actor))
+        .map_err(|_| "running out of memory".to_string())
+}
+
+pub(crate) fn make_shared_live_actor_capability(
+    heap: &Heap,
+    ty: u32,
+    service_idx: u32,
+    runtime: Arc<SharedActorRuntime>,
+) -> Result<Value, String> {
+    let actor = SimHandle::SharedActor {
         descriptor: service_idx,
-        loop_state: Some(lp),
-        base_instant,
-        last_elapsed: 0,
-    }));
+        runtime,
+    };
     heap.alloc_capability(Capability::Simulation, ty, Rc::new(actor))
         .map_err(|_| "running out of memory".to_string())
 }
@@ -1838,8 +2123,7 @@ pub(crate) fn exec_sim(
                 return Err("Actor call selected mismatched actor descriptor".to_string());
             }
 
-            let is_running = actor.loop_state.as_ref().is_some_and(|l| l.running);
-            if !is_running {
+            if !actor.is_running() {
                 return make_sim_send_error(
                     caller_heap,
                     file,
@@ -1849,18 +2133,8 @@ pub(crate) fn exec_sim(
                 );
             }
 
-            // Drain any pending messages before admitting new call.
-            loop {
-                let now = actor.clock();
-                let stepped = actor
-                    .loop_state
-                    .as_mut()
-                    .and_then(|lp| lp.step(prog, None, now));
-                if stepped.is_none() {
-                    break;
-                }
-            }
-            if !actor.loop_state.as_ref().is_some_and(|l| l.running) {
+            actor.drain_pending(prog);
+            if !actor.is_running() {
                 return make_sim_send_error(
                     caller_heap,
                     file,
@@ -1904,93 +2178,121 @@ pub(crate) fn exec_sim(
                     "Actor admission: aggregate message is {message_bytes} bytes, exceeding MO_LIMIT_SAVED_BYTES ({MO_LIMIT_SAVED_BYTES})"
                 ));
             }
-            let now = actor.clock();
-            let Some(lp) = actor.loop_state.as_mut() else {
-                return make_sim_send_error(
-                    caller_heap,
-                    file,
-                    result_type,
-                    true,
-                    "Actor call: allocation failed while returning error".to_string(),
-                );
-            };
-            let enq_status = lp.enqueue(file, false, tool, &copied, now);
+            let outcome = execute_actor_tool(prog, &mut actor, tool, &copied);
             drop(copied);
-            if enq_status == ServiceStatus::Memory {
-                return Err("Actor admission refused; mailbox or memory full".to_string());
-            }
-            if enq_status != ServiceStatus::Ok {
-                return match enq_status {
-                    ServiceStatus::Down => make_sim_send_error(
-                        caller_heap,
-                        file,
-                        result_type,
-                        true,
-                        "Actor call: allocation failed while returning error".to_string(),
-                    ),
-                    other => Err(format!("Actor call: {}", other.text())),
-                };
-            }
-
-            let mut reply_opt: Option<StepReply> = None;
-            loop {
-                let now = actor.clock();
-                let Some((r, _, _)) = actor
-                    .loop_state
-                    .as_mut()
-                    .and_then(|lp| lp.step(prog, None, now))
-                else {
-                    break;
-                };
-                if !r.timer {
-                    reply_opt = Some(r);
-                }
-            }
-
-            let Some(reply) = reply_opt else {
-                return make_sim_send_error(
-                    caller_heap,
-                    file,
-                    result_type,
-                    true,
-                    "Actor call: allocation failed while returning error".to_string(),
-                );
-            };
-            match reply.status {
-                ServiceStatus::Ok => {
-                    let Some(raw) = reply.value.as_ref() else {
-                        return Err("Actor call: ok reply missing value".to_string());
-                    };
-                    let (copied_reply, _) =
-                        copy_saved(&file.types, caller_heap, reply.result_type, raw).map_err(
-                            |e| {
-                                format!(
-                                    "Actor reply copy-out: {}; call {tool_name} executed",
-                                    e.refusal_message()
-                                )
-                            },
-                        )?;
+            match outcome {
+                RawActorReply::Ok {
+                    value: raw,
+                    result_type: reply_ty,
+                } => {
+                    let (copied_reply, _) = copy_saved(&file.types, caller_heap, reply_ty, &raw)
+                        .map_err(|e| {
+                            format!(
+                                "Actor reply copy-out: {}; call {tool_name} executed",
+                                e.refusal_message()
+                            )
+                        })?;
                     caller_heap
                         .make_case(&file.types, result_type, 0, vec![copied_reply])
                         .map_err(|_| "Actor reply copy-out: allocation failed".to_string())
                 }
-                ServiceStatus::Down => make_sim_send_error(
+                RawActorReply::Down => make_sim_send_error(
                     caller_heap,
                     file,
                     result_type,
                     true,
                     "Actor call: allocation failed while returning error".to_string(),
                 ),
-                ServiceStatus::Defect | ServiceStatus::Work | ServiceStatus::Memory => {
-                    make_sim_send_error(
-                        caller_heap,
-                        file,
-                        result_type,
-                        false,
-                        "Actor call: allocation failed while returning error".to_string(),
-                    )
+                RawActorReply::Failed => make_sim_send_error(
+                    caller_heap,
+                    file,
+                    result_type,
+                    false,
+                    "Actor call: allocation failed while returning error".to_string(),
+                ),
+                RawActorReply::MemoryExceeded => {
+                    Err("Actor admission refused; mailbox or memory full".to_string())
                 }
-                other => Err(format!("Actor call: {}", other.text())),
+                RawActorReply::Other(msg) => Err(msg),
+            }
+        }
+
+        SimHandle::SharedActor {
+            descriptor: actor_descriptor,
+            runtime,
+        } => {
+            debug_assert_eq!(sim_op, SimOpId::Send);
+            let service = &file.services[descriptor as usize];
+            let handler = &service.tools[tool as usize];
+            let tool_name = file.string(handler.name);
+            if descriptor != *actor_descriptor {
+                return Err("Actor call selected mismatched actor descriptor".to_string());
+            }
+
+            let tool_args = &args[1..];
+            let mut encoded_args = Vec::with_capacity(handler.argument_types.len());
+            let mut message_bytes: u64 = LOG_RECORD_HEADER_BYTES as u64;
+            for (i, &arg_ty) in handler.argument_types.iter().enumerate() {
+                let mut bytes = Vec::new();
+                if let Err(e) = encode_value(&file.types, arg_ty, &tool_args[i], &mut bytes) {
+                    let aname = file.string(handler.argument_names[i]);
+                    return Err(format!(
+                        "Actor argument {aname} copy-in: {}; nothing was queued or committed",
+                        e.refusal_message()
+                    ));
+                }
+                message_bytes += 4 + bytes.len() as u64;
+                encoded_args.push(bytes);
+            }
+            if !handler.read_only && message_bytes > MO_LIMIT_SAVED_BYTES {
+                return Err(format!(
+                    "Actor admission: aggregate message is {message_bytes} bytes, exceeding MO_LIMIT_SAVED_BYTES ({MO_LIMIT_SAVED_BYTES})"
+                ));
+            }
+
+            match runtime.call(descriptor, tool, encoded_args) {
+                ActorCallReply::Ok {
+                    bytes,
+                    result_type: reply_ty,
+                } => {
+                    let copied_reply = decode_value(caller_heap, &file.types, reply_ty, &bytes)
+                        .map_err(|e| {
+                            format!(
+                                "Actor reply copy-out: {}; call {tool_name} executed",
+                                e.refusal_message()
+                            )
+                        })?;
+                    caller_heap
+                        .make_case(&file.types, result_type, 0, vec![copied_reply])
+                        .map_err(|_| "Actor reply copy-out: allocation failed".to_string())
+                }
+                ActorCallReply::Down => make_sim_send_error(
+                    caller_heap,
+                    file,
+                    result_type,
+                    true,
+                    "Actor call: allocation failed while returning error".to_string(),
+                ),
+                ActorCallReply::Failed => make_sim_send_error(
+                    caller_heap,
+                    file,
+                    result_type,
+                    false,
+                    "Actor call: allocation failed while returning error".to_string(),
+                ),
+                ActorCallReply::MemoryExceeded => {
+                    Err("Actor admission refused; mailbox or memory full".to_string())
+                }
+                ActorCallReply::CopyInFailed { arg_idx, refusal } => {
+                    let aname = file.string(handler.argument_names[arg_idx]);
+                    Err(format!(
+                        "Actor argument {aname} copy-in: {refusal}; nothing was queued or committed"
+                    ))
+                }
+                ActorCallReply::CopyOutFailed(refusal) => Err(format!(
+                    "Actor reply copy-out: {refusal}; call {tool_name} executed"
+                )),
+                ActorCallReply::Other(msg) => Err(msg),
             }
         }
 
@@ -2198,8 +2500,8 @@ mod tests {
     use mo_bytecode::{
         AnchorExpectation, BYTECODE_FLAGS_SERVICES, BYTECODE_MAGIC, BYTECODE_MAJOR, BYTECODE_MINOR,
         ConstantDef, ConstantValue, DebugEntry, FunctionDef, FunctionKind, Header, LayoutDef,
-        LayoutKind, ModuleDef, OPCODE_VARIABLE_SHIFT, ParameterDef, ServiceTimer, ServiceTool,
-        TypeCase, TypeDef, TypeField,
+        LayoutKind, ModuleDef, OPCODE_VARIABLE_SHIFT, ParamOwnership, ParameterDef, ServiceTimer,
+        ServiceTool, TypeCase, TypeDef, TypeField,
     };
     use mo_def::Opcode;
 

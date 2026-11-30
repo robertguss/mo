@@ -73,10 +73,100 @@ enum SqliteCap {
     Fake(Rc<RefCell<FakeSqliteHub>>),
 }
 
+#[cfg(unix)]
+fn stat_id_to_u64<T: TryInto<u64>>(val: T) -> u64 {
+    val.try_into().unwrap_or(0)
+}
+
+#[cfg(unix)]
+#[derive(Clone, PartialEq, Eq)]
+struct SqlitePoolKey {
+    dev: u64,
+    ino: u64,
+    full_path: String,
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct SqlitePoolInner {
+    entries: Vec<(SqlitePoolKey, Connection)>,
+}
+
+#[cfg(unix)]
+impl SqlitePoolInner {
+    fn take(&mut self, key: &SqlitePoolKey) -> Option<Connection> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        Some(self.entries.swap_remove(pos).1)
+    }
+
+    fn put(&mut self, key: SqlitePoolKey, conn: Connection) {
+        if let Some((_, slot)) = self.entries.iter_mut().find(|(k, _)| *k == key) {
+            let evicted = std::mem::replace(slot, conn);
+            let _guard = SQLITE_OPEN_MUTEX
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            drop(evicted);
+            return;
+        }
+        if self.entries.len() >= MO_LIMIT_OPEN_DATABASES as usize {
+            let (_, evicted) = self.entries.remove(0);
+            let _guard = SQLITE_OPEN_MUTEX
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            drop(evicted);
+        }
+        self.entries.push((key, conn));
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SqlitePoolInner {
+    fn drop(&mut self) {
+        if !self.entries.is_empty() {
+            let _guard = SQLITE_OPEN_MUTEX
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.entries.clear();
+        }
+    }
+}
+
+/// Per-worker reusable SQLite connection pool bounded by `MO_LIMIT_OPEN_DATABASES`.
+/// Rolled-back cleanly on request end if a handler drops a handle mid-transaction.
+#[cfg(unix)]
+#[derive(Clone, Default)]
+pub struct SqlitePool(Rc<RefCell<SqlitePoolInner>>);
+
+#[cfg(unix)]
+impl SqlitePool {
+    /// Creates an empty per-worker SQLite connection pool.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Closes all cached connections cleanly under `SQLITE_OPEN_MUTEX`.
+    pub fn clear(&self) {
+        let mut inner = self.0.borrow_mut();
+        if !inner.entries.is_empty() {
+            let _guard = SQLITE_OPEN_MUTEX
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner.entries.clear();
+        }
+    }
+}
+
 enum DbHandle {
     Owned {
         conn: Option<Box<RefCell<Connection>>>,
         serialize_close: bool,
+    },
+    #[cfg(unix)]
+    Pooled {
+        conn: Option<Box<RefCell<Connection>>>,
+        key: SqlitePoolKey,
+        pool: Rc<RefCell<SqlitePoolInner>>,
     },
     Shared {
         conn: Rc<RefCell<Connection>>,
@@ -91,15 +181,36 @@ pub(crate) struct DatabaseCap {
 
 impl Drop for DatabaseCap {
     fn drop(&mut self) {
-        if let DbHandle::Owned {
-            conn,
-            serialize_close: true,
-        } = &mut self.handle
-        {
-            let _guard = SQLITE_OPEN_MUTEX
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            drop(conn.take());
+        match &mut self.handle {
+            DbHandle::Owned {
+                conn,
+                serialize_close: true,
+            } => {
+                let _guard = SQLITE_OPEN_MUTEX
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                drop(conn.take());
+            }
+            #[cfg(unix)]
+            DbHandle::Pooled { conn, key, pool } => {
+                if let Some(boxed) = conn.take() {
+                    let conn = boxed.into_inner();
+                    if !conn.is_autocommit() {
+                        let _ = conn.execute_batch("ROLLBACK;");
+                    }
+                    if conn.is_autocommit()
+                        && conn.execute_batch("PRAGMA foreign_keys = ON;").is_ok()
+                    {
+                        pool.borrow_mut().put(key.clone(), conn);
+                    } else {
+                        let _guard = SQLITE_OPEN_MUTEX
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        drop(conn);
+                    }
+                }
+            }
+            _ => {}
         }
         let cur = self.open_databases.get();
         debug_assert!(cur != 0);
@@ -118,6 +229,18 @@ impl DatabaseCap {
                 let mut borrow = conn
                     .as_ref()
                     .expect("database handle alive until drop")
+                    .borrow_mut();
+                f(&mut borrow)
+            }
+            #[cfg(unix)]
+            DbHandle::Pooled { conn, .. } => {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "pooled SQLite connection option is only taken in Drop"
+                )]
+                let mut borrow = conn
+                    .as_ref()
+                    .expect("pooled database handle alive until drop")
                     .borrow_mut();
                 f(&mut borrow)
             }
@@ -926,6 +1049,7 @@ fn open_real(
     types: &TypeTable,
     resolver: &mut ResolverState,
     open_databases: &Rc<Cell<u32>>,
+    sqlite_pool: Option<&SqlitePool>,
     root: &RealSqliteRoot,
     result_ty: u32,
     path_val: &Value,
@@ -968,6 +1092,35 @@ fn open_real(
         });
     }
 
+    if let Some(pool) = sqlite_pool
+        && let (Ok(leaf_st), Ok(full_st)) = (
+            statat(dir_fd.as_fd(), leaf, AtFlags::SYMLINK_NOFOLLOW),
+            statat(CWD, full_path.as_str(), AtFlags::SYMLINK_NOFOLLOW),
+        )
+        && leaf_st.st_dev == full_st.st_dev
+        && leaf_st.st_ino == full_st.st_ino
+        && FileType::from_raw_mode(full_st.st_mode) == FileType::RegularFile
+    {
+        let key = SqlitePoolKey {
+            dev: stat_id_to_u64(leaf_st.st_dev),
+            ino: stat_id_to_u64(leaf_st.st_ino),
+            full_path: full_path.clone(),
+        };
+        if let Some(conn) = pool.0.borrow_mut().take(&key) {
+            return wrap_database(
+                heap,
+                types,
+                open_databases,
+                result_ty,
+                DbHandle::Pooled {
+                    conn: Some(Box::new(RefCell::new(conn))),
+                    key,
+                    pool: Rc::clone(&pool.0),
+                },
+            );
+        }
+    }
+
     let open_flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NOFOLLOW
@@ -1006,7 +1159,7 @@ fn open_real(
         };
     }
 
-    let identity_ok = match (
+    let identity_res = match (
         statat(dir_fd.as_fd(), leaf, AtFlags::SYMLINK_NOFOLLOW),
         statat(CWD, full_path.as_str(), AtFlags::SYMLINK_NOFOLLOW),
     ) {
@@ -1019,20 +1172,26 @@ fn open_real(
             } else if leaf_st.st_size > 0 && leaf_st.st_size < 100 {
                 Err(false)
             } else {
-                Ok(())
+                Ok((
+                    stat_id_to_u64(leaf_st.st_dev),
+                    stat_id_to_u64(leaf_st.st_ino),
+                ))
             }
         }
         _ => Err(true),
     };
-    if let Err(outside) = identity_ok {
-        drop(conn);
-        drop(guard);
-        return if outside {
-            error_outside_folder(heap, types, result_ty, path_val)
-        } else {
-            error_failed(heap, types, result_ty, "file is not a database")
-        };
-    }
+    let (dev, ino) = match identity_res {
+        Ok(ids) => ids,
+        Err(outside) => {
+            drop(conn);
+            drop(guard);
+            return if outside {
+                error_outside_folder(heap, types, result_ty, path_val)
+            } else {
+                error_failed(heap, types, result_ty, "file is not a database")
+            };
+        }
+    };
     drop(dir_fd);
 
     let _ = conn.busy_timeout(Duration::from_millis(5000));
@@ -1043,16 +1202,24 @@ fn open_real(
     }
     drop(guard);
 
-    wrap_database(
-        heap,
-        types,
-        open_databases,
-        result_ty,
+    let handle = if let Some(pool) = sqlite_pool {
+        DbHandle::Pooled {
+            conn: Some(Box::new(RefCell::new(conn))),
+            key: SqlitePoolKey {
+                dev,
+                ino,
+                full_path,
+            },
+            pool: Rc::clone(&pool.0),
+        }
+    } else {
         DbHandle::Owned {
             conn: Some(Box::new(RefCell::new(conn))),
             serialize_close: true,
-        },
-    )
+        }
+    };
+
+    wrap_database(heap, types, open_databases, result_ty, handle)
 }
 
 // ---------------------------------------------------------------------------
@@ -1416,10 +1583,15 @@ fn exec_sql(
 // Public dispatch
 // ---------------------------------------------------------------------------
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "host dispatcher passes platform state and optional connection pool cleanly"
+)]
 pub(crate) fn call_sqlite(
     heap: &Heap,
     types: &TypeTable,
     #[cfg(unix)] resolver: &mut ResolverState,
+    #[cfg(unix)] sqlite_pool: Option<&SqlitePool>,
     open_databases: &Rc<Cell<u32>>,
     op: HostOpId,
     result_ty: u32,
@@ -1450,6 +1622,7 @@ pub(crate) fn call_sqlite(
                     types,
                     resolver,
                     open_databases,
+                    sqlite_pool,
                     root,
                     result_ty,
                     &args[1],

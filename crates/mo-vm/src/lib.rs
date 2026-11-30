@@ -9,6 +9,9 @@ pub mod simulation;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::Arc;
+
+pub use simulation::SharedActorRuntime;
 
 use mo_bytecode::{
     AnchorExpectation, BytecodeFile, Capability, CaseShape, ConstantValue, FunctionKind,
@@ -142,8 +145,54 @@ pub(crate) struct Frame {
     pub(crate) destination: u32,
     pub(crate) resume_pc: u32,
     pub(crate) frame_bytes: usize,
+    pub(crate) base: usize,
+    pub(crate) reg_count: usize,
+}
+
+pub(crate) struct VmStack {
+    pub(crate) frames: Vec<Frame>,
     pub(crate) regs: Vec<Option<Value>>,
     pub(crate) states: Vec<RegState>,
+    pub(crate) scratch_args: Vec<Value>,
+}
+
+impl VmStack {
+    pub(crate) fn with_initial_frame(
+        file: &BytecodeFile,
+        fn_idx: u32,
+        args: Vec<Value>,
+        bytes: usize,
+    ) -> Self {
+        let fn_def = &file.functions[fn_idx as usize];
+        let reg_count = fn_def.register_types.len();
+        let mut regs = vec![None; reg_count];
+        let mut states = vec![RegState::Undefined; reg_count];
+        for (i, (param, val)) in fn_def.parameters.iter().zip(args).enumerate() {
+            regs[i] = Some(val);
+            states[i] = if file.types.is_reference(param.ty) {
+                match param.ownership {
+                    ParamOwnership::Owned => RegState::Owned,
+                    ParamOwnership::Borrowed => RegState::Borrowed,
+                }
+            } else {
+                RegState::Value
+            };
+        }
+        Self {
+            frames: vec![Frame {
+                function: fn_idx,
+                pc: 0,
+                destination: 0,
+                resume_pc: 0,
+                frame_bytes: bytes,
+                base: 0,
+                reg_count,
+            }],
+            regs,
+            states,
+            scratch_args: Vec::with_capacity(16),
+        }
+    }
 }
 
 pub(crate) fn frame_size_bytes(register_count: usize) -> usize {
@@ -430,8 +479,6 @@ fn run_init_function(
     budget: &mut Option<u64>,
 ) -> Outcome {
     let mut host = HostContext::stdio(Vec::new(), Vec::new());
-    let mut frames: Vec<Frame> = Vec::new();
-    let mut stack_bytes: usize = 0;
 
     let fn_def = &image.file.functions[fn_idx as usize];
     let bytes = frame_size_bytes(fn_def.register_types.len());
@@ -465,16 +512,8 @@ fn run_init_function(
             *slot = true;
         }
     }
-    frames.push(Frame {
-        function: fn_idx,
-        pc: 0,
-        destination: 0,
-        resume_pc: 0,
-        frame_bytes: bytes,
-        regs: vec![None; fn_def.register_types.len()],
-        states: vec![RegState::Undefined; fn_def.register_types.len()],
-    });
-    stack_bytes += bytes;
+    let mut stack = VmStack::with_initial_frame(&image.file, fn_idx, Vec::new(), bytes);
+    let mut stack_bytes: usize = bytes;
 
     let mut ctx = ExecCtx {
         file: &image.file,
@@ -484,7 +523,7 @@ fn run_init_function(
         heap: &image._image_heap,
         host: &mut host,
         limits,
-        frames: &mut frames,
+        stack: &mut stack,
         stack_bytes: &mut stack_bytes,
         work_remaining: *budget,
         keep_running: None,
@@ -579,6 +618,16 @@ impl<'a> Process<'a> {
     /// Creates a live actor capability value on this process's heap for `service_idx`.
     pub fn make_live_actor(&self, ty: u32, service_idx: u32) -> Result<Value, String> {
         simulation::make_live_actor_capability(self.image, &self.heap, ty, service_idx)
+    }
+
+    /// Creates a shared multi-worker live actor capability handle backed by `runtime`.
+    pub fn make_shared_live_actor(
+        &self,
+        ty: u32,
+        service_idx: u32,
+        runtime: Arc<SharedActorRuntime>,
+    ) -> Result<Value, String> {
+        simulation::make_shared_live_actor_capability(&self.heap, ty, service_idx, runtime)
     }
 
     /// Creates a real host capability value on this process's heap for type `ty`.
@@ -710,29 +759,7 @@ impl<'a> Process<'a> {
             }
         }
 
-        let mut regs = vec![None; fn_def.register_types.len()];
-        let mut states = vec![RegState::Undefined; fn_def.register_types.len()];
-        for (i, (param, val)) in fn_def.parameters.iter().zip(args).enumerate() {
-            regs[i] = Some(val);
-            states[i] = if self.image.file.types.is_reference(param.ty) {
-                match param.ownership {
-                    ParamOwnership::Owned => RegState::Owned,
-                    ParamOwnership::Borrowed => RegState::Borrowed,
-                }
-            } else {
-                RegState::Value
-            };
-        }
-
-        let mut frames = vec![Frame {
-            function: fn_idx,
-            pc: 0,
-            destination: 0,
-            resume_pc: 0,
-            frame_bytes: bytes,
-            regs,
-            states,
-        }];
+        let mut stack = VmStack::with_initial_frame(&self.image.file, fn_idx, args, bytes);
         let mut stack_bytes = bytes;
 
         let outcome = {
@@ -744,7 +771,7 @@ impl<'a> Process<'a> {
                 heap: &self.heap,
                 host: &mut self.host,
                 limits: self.limits,
-                frames: &mut frames,
+                stack: &mut stack,
                 stack_bytes: &mut stack_bytes,
                 work_remaining: None,
                 keep_running,
@@ -806,29 +833,7 @@ impl<'a> Process<'a> {
             );
         }
 
-        let mut regs = vec![None; fn_def.register_types.len()];
-        let mut states = vec![RegState::Undefined; fn_def.register_types.len()];
-        for (i, (param, val)) in fn_def.parameters.iter().zip(args).enumerate() {
-            regs[i] = Some(val);
-            states[i] = if self.image.file.types.is_reference(param.ty) {
-                match param.ownership {
-                    ParamOwnership::Owned => RegState::Owned,
-                    ParamOwnership::Borrowed => RegState::Borrowed,
-                }
-            } else {
-                RegState::Value
-            };
-        }
-
-        let mut frames = vec![Frame {
-            function: fn_idx,
-            pc: 0,
-            destination: 0,
-            resume_pc: 0,
-            frame_bytes: bytes,
-            regs,
-            states,
-        }];
+        let mut stack = VmStack::with_initial_frame(&self.image.file, fn_idx, args, bytes);
         let mut stack_bytes = bytes;
 
         if let Some(ref cell) = self.image.trace {
@@ -848,7 +853,7 @@ impl<'a> Process<'a> {
             heap: &self.heap,
             host: &mut self.host,
             limits: self.limits,
-            frames: &mut frames,
+            stack: &mut stack,
             stack_bytes: &mut stack_bytes,
             work_remaining,
             keep_running: None,
@@ -953,7 +958,7 @@ pub(crate) struct ExecCtx<'a, 'k, 'f> {
     pub(crate) heap: &'a Heap,
     pub(crate) host: &'a mut HostContext,
     pub(crate) limits: Limits,
-    pub(crate) frames: &'a mut Vec<Frame>,
+    pub(crate) stack: &'a mut VmStack,
     pub(crate) stack_bytes: &'a mut usize,
     pub(crate) work_remaining: Option<u64>,
     pub(crate) keep_running: Option<&'k mut (dyn FnMut() -> bool + 'f)>,
@@ -970,6 +975,7 @@ impl ExecCtx<'_, '_, '_> {
         detail: Option<String>,
     ) -> Defect {
         let frames: Vec<DefectFrame> = self
+            .stack
             .frames
             .iter()
             .rev()
@@ -982,7 +988,7 @@ impl ExecCtx<'_, '_, '_> {
 
         let mut variables = Vec::new();
         let mut variables_unavailable = false;
-        if let Some(top) = self.frames.last() {
+        if let Some(top) = self.stack.frames.last() {
             let fn_def = &self.file.functions[top.function as usize];
             let dbg = &self.file.debug[top.function as usize];
             if !dbg.names.is_empty() {
@@ -996,11 +1002,12 @@ impl ExecCtx<'_, '_, '_> {
                             if rn.code_start <= top.pc
                                 && top.pc < rn.code_end
                                 && readable.get(reg).copied().unwrap_or(false)
+                                && reg < top.reg_count
                                 && matches!(
-                                    top.states[reg],
+                                    self.stack.states[top.base + reg],
                                     RegState::Value | RegState::Borrowed | RegState::Owned
                                 )
-                                && let Some(val) = &top.regs[reg]
+                                && let Some(val) = &self.stack.regs[top.base + reg]
                             {
                                 let ty = fn_def.register_types[reg];
                                 let (rendered, truncated) =
@@ -1056,39 +1063,51 @@ impl ExecCtx<'_, '_, '_> {
         )
     }
 
+    #[inline]
     #[expect(
         clippy::expect_used,
         reason = "execution loop maintains at least one active call frame"
     )]
     fn cur_frame(&self) -> &Frame {
-        self.frames.last().expect("active call frame")
+        self.stack.frames.last().expect("active call frame")
     }
 
+    #[inline]
     #[expect(
         clippy::expect_used,
         reason = "execution loop maintains at least one active call frame"
     )]
     fn cur_frame_mut(&mut self) -> &mut Frame {
-        self.frames.last_mut().expect("active call frame")
+        self.stack.frames.last_mut().expect("active call frame")
     }
 
+    #[inline]
     #[expect(
         clippy::expect_used,
         reason = "execution loop maintains at least one active call frame"
     )]
     fn pop_frame(&mut self) -> Frame {
-        self.frames.pop().expect("active call frame")
+        self.stack.frames.pop().expect("active call frame")
     }
 
+    #[inline]
+    fn write_value_reg(&mut self, reg: usize, value: Value) {
+        let idx = self.cur_frame().base + reg;
+        self.stack.regs[idx] = Some(value);
+        self.stack.states[idx] = RegState::Value;
+    }
+
+    #[inline]
     fn write_reg(&mut self, reg: usize, value: Value, borrowed: bool) {
-        let is_ref = {
+        let (fn_idx, base) = {
             let f = self.cur_frame();
-            let fn_def = &self.file.functions[f.function as usize];
-            self.file.types.is_reference(fn_def.register_types[reg])
+            (f.function, f.base)
         };
-        let f = self.cur_frame_mut();
-        f.regs[reg] = Some(value);
-        f.states[reg] = if is_ref {
+        let fn_def = &self.file.functions[fn_idx as usize];
+        let is_ref = self.file.types.is_reference(fn_def.register_types[reg]);
+        let idx = base + reg;
+        self.stack.regs[idx] = Some(value);
+        self.stack.states[idx] = if is_ref {
             if borrowed {
                 RegState::Borrowed
             } else {
@@ -1099,35 +1118,42 @@ impl ExecCtx<'_, '_, '_> {
         };
     }
 
+    #[inline]
     #[expect(
         clippy::expect_used,
         reason = "verified bytecode guarantees consumed register holds a live value"
     )]
     fn consume_reg(&mut self, reg: usize) -> Value {
-        let is_ref = {
+        let (fn_idx, base) = {
             let f = self.cur_frame();
-            let fn_def = &self.file.functions[f.function as usize];
-            self.file.types.is_reference(fn_def.register_types[reg])
+            (f.function, f.base)
         };
-        let f = self.cur_frame_mut();
+        let fn_def = &self.file.functions[fn_idx as usize];
+        let is_ref = self.file.types.is_reference(fn_def.register_types[reg]);
+        let idx = base + reg;
         if is_ref {
-            f.states[reg] = RegState::Moved;
-            f.regs[reg].take().expect("owned register holds value")
+            self.stack.states[idx] = RegState::Moved;
+            self.stack.regs[idx]
+                .take()
+                .expect("owned register holds value")
         } else {
-            f.regs[reg]
+            self.stack.regs[idx]
                 .as_ref()
                 .expect("value register holds value")
                 .clone()
         }
     }
 
+    #[inline]
     #[expect(
         clippy::expect_used,
         reason = "verified bytecode guarantees readable register holds a live value"
     )]
     fn read_reg(&self, reg: usize) -> &Value {
-        let f = self.cur_frame();
-        f.regs[reg].as_ref().expect("readable register holds value")
+        let idx = self.cur_frame().base + reg;
+        self.stack.regs[idx]
+            .as_ref()
+            .expect("readable register holds value")
     }
 
     pub(crate) fn run_controlled(&mut self) -> ControlledOutcome {
@@ -1154,9 +1180,9 @@ impl ExecCtx<'_, '_, '_> {
                     return self.stop("internal error: step limit reached", None, 0, None);
                 }
             }
-            let (fn_idx, pc) = {
+            let (fn_idx, pc, base) = {
                 let f = self.cur_frame();
-                (f.function, f.pc)
+                (f.function, f.pc, f.base)
             };
             let fn_def = &self.file.functions[fn_idx as usize];
             let code = &fn_def.code;
@@ -1174,24 +1200,167 @@ impl ExecCtx<'_, '_, '_> {
             let next_pc = pc + 1 + (fixed as u32) + (var_count as u32);
 
             match op {
-                Opcode::AddInt
-                | Opcode::SubInt
-                | Opcode::MulInt
-                | Opcode::DivInt
-                | Opcode::RemInt
-                | Opcode::NegInt
-                | Opcode::AddDecimal
+                Opcode::AddInt => {
+                    let x = self.read_reg(a[1] as usize).as_int();
+                    let y = self.read_reg(a[2] as usize).as_int();
+                    let Some(v) = x.checked_add(y) else {
+                        return self.stop("overflow: Int", None, 0, None);
+                    };
+                    self.write_value_reg(a[0] as usize, Value::Int(v));
+                }
+                Opcode::SubInt => {
+                    let x = self.read_reg(a[1] as usize).as_int();
+                    let y = self.read_reg(a[2] as usize).as_int();
+                    let Some(v) = x.checked_sub(y) else {
+                        return self.stop("overflow: Int", None, 0, None);
+                    };
+                    self.write_value_reg(a[0] as usize, Value::Int(v));
+                }
+                Opcode::MulInt => {
+                    let x = self.read_reg(a[1] as usize).as_int();
+                    let y = self.read_reg(a[2] as usize).as_int();
+                    let Some(v) = x.checked_mul(y) else {
+                        return self.stop("overflow: Int", None, 0, None);
+                    };
+                    self.write_value_reg(a[0] as usize, Value::Int(v));
+                }
+                Opcode::DivInt => {
+                    let x = self.read_reg(a[1] as usize).as_int();
+                    let y = self.read_reg(a[2] as usize).as_int();
+                    if y == 0 {
+                        return self.stop("dividing by zero", None, 0, None);
+                    }
+                    let Some(v) = x.checked_div(y) else {
+                        return self.stop("overflow: Int", None, 0, None);
+                    };
+                    self.write_value_reg(a[0] as usize, Value::Int(v));
+                }
+                Opcode::RemInt => {
+                    let x = self.read_reg(a[1] as usize).as_int();
+                    let y = self.read_reg(a[2] as usize).as_int();
+                    if y == 0 {
+                        return self.stop("dividing by zero", None, 0, None);
+                    }
+                    let v = if x == i64::MIN && y == -1 { 0 } else { x % y };
+                    self.write_value_reg(a[0] as usize, Value::Int(v));
+                }
+                Opcode::NegInt => {
+                    let x = self.read_reg(a[1] as usize).as_int();
+                    let Some(v) = x.checked_neg() else {
+                        return self.stop("overflow: Int", None, 0, None);
+                    };
+                    self.write_value_reg(a[0] as usize, Value::Int(v));
+                }
+                Opcode::EqInt => {
+                    let x = self.read_reg(a[1] as usize).as_int();
+                    let y = self.read_reg(a[2] as usize).as_int();
+                    self.write_value_reg(a[0] as usize, Value::Bool(x == y));
+                }
+                Opcode::LtInt => {
+                    let x = self.read_reg(a[1] as usize).as_int();
+                    let y = self.read_reg(a[2] as usize).as_int();
+                    self.write_value_reg(a[0] as usize, Value::Bool(x < y));
+                }
+                Opcode::LeInt => {
+                    let x = self.read_reg(a[1] as usize).as_int();
+                    let y = self.read_reg(a[2] as usize).as_int();
+                    self.write_value_reg(a[0] as usize, Value::Bool(x <= y));
+                }
+                Opcode::Not => {
+                    let x = self.read_reg(a[1] as usize).as_bool();
+                    self.write_value_reg(a[0] as usize, Value::Bool(!x));
+                }
+                Opcode::EqBool => {
+                    let x = self.read_reg(a[1] as usize).as_bool();
+                    let y = self.read_reg(a[2] as usize).as_bool();
+                    self.write_value_reg(a[0] as usize, Value::Bool(x == y));
+                }
+                Opcode::LtBool => {
+                    let x = self.read_reg(a[1] as usize).as_bool();
+                    let y = self.read_reg(a[2] as usize).as_bool();
+                    self.write_value_reg(a[0] as usize, Value::Bool(!x & y));
+                }
+                Opcode::LeBool => {
+                    let x = self.read_reg(a[1] as usize).as_bool();
+                    let y = self.read_reg(a[2] as usize).as_bool();
+                    self.write_value_reg(a[0] as usize, Value::Bool(x <= y));
+                }
+                Opcode::EqByte => {
+                    let x = self.read_reg(a[1] as usize).as_byte();
+                    let y = self.read_reg(a[2] as usize).as_byte();
+                    self.write_value_reg(a[0] as usize, Value::Bool(x == y));
+                }
+                Opcode::LtByte => {
+                    let x = self.read_reg(a[1] as usize).as_byte();
+                    let y = self.read_reg(a[2] as usize).as_byte();
+                    self.write_value_reg(a[0] as usize, Value::Bool(x < y));
+                }
+                Opcode::LeByte => {
+                    let x = self.read_reg(a[1] as usize).as_byte();
+                    let y = self.read_reg(a[2] as usize).as_byte();
+                    self.write_value_reg(a[0] as usize, Value::Bool(x <= y));
+                }
+                Opcode::EqChoice => {
+                    let x = self.read_reg(a[1] as usize).as_tag();
+                    let y = self.read_reg(a[2] as usize).as_tag();
+                    self.write_value_reg(a[0] as usize, Value::Bool(x == y));
+                }
+                Opcode::LtChoice => {
+                    let x = self.read_reg(a[1] as usize).as_tag();
+                    let y = self.read_reg(a[2] as usize).as_tag();
+                    self.write_value_reg(a[0] as usize, Value::Bool(x < y));
+                }
+                Opcode::LeChoice => {
+                    let x = self.read_reg(a[1] as usize).as_tag();
+                    let y = self.read_reg(a[2] as usize).as_tag();
+                    self.write_value_reg(a[0] as usize, Value::Bool(x <= y));
+                }
+                Opcode::AddFloat => {
+                    let x = self.read_reg(a[1] as usize).as_float();
+                    let y = self.read_reg(a[2] as usize).as_float();
+                    self.write_value_reg(a[0] as usize, Value::Float(x + y));
+                }
+                Opcode::SubFloat => {
+                    let x = self.read_reg(a[1] as usize).as_float();
+                    let y = self.read_reg(a[2] as usize).as_float();
+                    self.write_value_reg(a[0] as usize, Value::Float(x - y));
+                }
+                Opcode::MulFloat => {
+                    let x = self.read_reg(a[1] as usize).as_float();
+                    let y = self.read_reg(a[2] as usize).as_float();
+                    self.write_value_reg(a[0] as usize, Value::Float(x * y));
+                }
+                Opcode::DivFloat => {
+                    let x = self.read_reg(a[1] as usize).as_float();
+                    let y = self.read_reg(a[2] as usize).as_float();
+                    self.write_value_reg(a[0] as usize, Value::Float(x / y));
+                }
+                Opcode::NegFloat => {
+                    let x = self.read_reg(a[1] as usize).as_float();
+                    self.write_value_reg(a[0] as usize, Value::Float(-x));
+                }
+                Opcode::EqFloat => {
+                    let x = self.read_reg(a[1] as usize).as_float();
+                    let y = self.read_reg(a[2] as usize).as_float();
+                    self.write_value_reg(a[0] as usize, Value::Bool(x == y));
+                }
+                Opcode::LtFloat => {
+                    let x = self.read_reg(a[1] as usize).as_float();
+                    let y = self.read_reg(a[2] as usize).as_float();
+                    self.write_value_reg(a[0] as usize, Value::Bool(x < y));
+                }
+                Opcode::LeFloat => {
+                    let x = self.read_reg(a[1] as usize).as_float();
+                    let y = self.read_reg(a[2] as usize).as_float();
+                    self.write_value_reg(a[0] as usize, Value::Bool(x <= y));
+                }
+                Opcode::AddDecimal
                 | Opcode::SubDecimal
                 | Opcode::MulDecimal
                 | Opcode::DivDecimal
                 | Opcode::RemDecimal
                 | Opcode::NegDecimal
-                | Opcode::AddFloat
-                | Opcode::SubFloat
-                | Opcode::MulFloat
-                | Opcode::DivFloat
                 | Opcode::RemFloat
-                | Opcode::NegFloat
                 | Opcode::NegDuration
                 | Opcode::AddDuration
                 | Opcode::SubDuration
@@ -1199,52 +1368,37 @@ impl ExecCtx<'_, '_, '_> {
                 | Opcode::AddTime
                 | Opcode::SubTime
                 | Opcode::DiffTime
-                | Opcode::EqInt
                 | Opcode::EqDecimal
-                | Opcode::EqFloat
-                | Opcode::EqBool
-                | Opcode::EqByte
                 | Opcode::EqChar
                 | Opcode::EqTime
                 | Opcode::EqDuration
-                | Opcode::EqChoice
-                | Opcode::LtInt
                 | Opcode::LtDecimal
-                | Opcode::LtFloat
-                | Opcode::LtBool
-                | Opcode::LtByte
                 | Opcode::LtChar
                 | Opcode::LtTime
                 | Opcode::LtDuration
-                | Opcode::LtChoice
-                | Opcode::LeInt
                 | Opcode::LeDecimal
-                | Opcode::LeFloat
-                | Opcode::LeBool
-                | Opcode::LeByte
                 | Opcode::LeChar
                 | Opcode::LeTime
                 | Opcode::LeDuration
-                | Opcode::LeChoice
                 | Opcode::CmpFloat
-                | Opcode::Not
                 | Opcode::MakeRange
                 | Opcode::RangeStart
                 | Opcode::RangeEnd => {
-                    let left = self.read_reg(a[1] as usize).clone();
-                    let right = if fixed == 3 {
-                        Some(self.read_reg(a[2] as usize).clone())
-                    } else {
-                        None
+                    let r1 = a[1] as usize;
+                    let r2 = (fixed == 3).then(|| a[2] as usize);
+                    let res = {
+                        let left = self.read_reg(r1);
+                        let right = r2.map(|idx| self.read_reg(idx));
+                        number::eval_number(op, left, right)
                     };
-                    match number::eval_number(op, &left, right.as_ref()) {
-                        Ok(val) => self.write_reg(a[0] as usize, val, false),
+                    match res {
+                        Ok(val) => self.write_value_reg(a[0] as usize, val),
                         Err(reason) => return self.stop(reason, None, 0, None),
                     }
                 }
                 Opcode::Move => {
                     let src = a[1] as usize;
-                    let borrowed = self.cur_frame().states[src] == RegState::Borrowed;
+                    let borrowed = self.stack.states[base + src] == RegState::Borrowed;
                     let val = if borrowed {
                         self.read_reg(src).clone()
                     } else {
@@ -1253,10 +1407,9 @@ impl ExecCtx<'_, '_, '_> {
                     self.write_reg(a[0] as usize, val, borrowed);
                 }
                 Opcode::Clear => {
-                    let dst = a[0] as usize;
-                    let f = self.cur_frame_mut();
-                    f.regs[dst] = None;
-                    f.states[dst] = RegState::Undefined;
+                    let idx = base + a[0] as usize;
+                    self.stack.regs[idx] = None;
+                    self.stack.states[idx] = RegState::Undefined;
                 }
                 Opcode::Dup => {
                     let val = self.read_reg(a[1] as usize).clone();
@@ -1311,14 +1464,12 @@ impl ExecCtx<'_, '_, '_> {
                         target_word
                     };
                     let callee = &self.file.functions[callee_idx as usize];
-                    let new_frame_bytes = frame_size_bytes(callee.register_types.len());
+                    let callee_regs = callee.register_types.len();
+                    let new_frame_bytes = frame_size_bytes(callee_regs);
 
                     // Check --max-depth and --max-stack before transferring ownership.
-                    let new_depth = if tail {
-                        self.frames.len()
-                    } else {
-                        self.frames.len() + 1
-                    };
+                    let depth = self.stack.frames.len();
+                    let new_depth = if tail { depth } else { depth + 1 };
                     if (new_depth as u32) > self.limits.call_depth {
                         return self.stop(
                             "out of stack",
@@ -1345,53 +1496,58 @@ impl ExecCtx<'_, '_, '_> {
                     // passed both borrowed and owned in the same call remains readable.
                     let arg_regs =
                         &a[if tail { 1 } else { 2 }..if tail { 1 } else { 2 } + var_count];
-                    let mut call_args = Vec::with_capacity(var_count);
+                    self.stack.scratch_args.clear();
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "bytecode verifier guarantees call arguments are initialized"
+                    )]
                     for &reg in arg_regs {
-                        call_args.push(self.read_reg(reg as usize).clone());
+                        let v = self.stack.regs[base + reg as usize]
+                            .as_ref()
+                            .expect("readable register holds value")
+                            .clone();
+                        self.stack.scratch_args.push(v);
                     }
                     if let Some(ref mut obs) = self.observer
                         && callee_idx == obs.target
                         && obs.pending.len() < VM_OBSERVED_PENDING
                         && obs.calls.len() + obs.pending.len() < VM_OBSERVED_CALLS
                     {
-                        let return_depth = if tail {
-                            self.frames.len() - 1
-                        } else {
-                            self.frames.len()
-                        };
-                        obs.pending.push((return_depth, call_args.clone()));
+                        let return_depth = if tail { depth - 1 } else { depth };
+                        obs.pending
+                            .push((return_depth, self.stack.scratch_args.clone()));
                     }
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "bytecode verifier guarantees closure target register is live"
+                    )]
                     let env_val = if is_closure {
-                        Some(self.read_reg(target_word as usize).clone())
+                        Some(
+                            self.stack.regs[base + target_word as usize]
+                                .as_ref()
+                                .expect("readable register holds value")
+                                .clone(),
+                        )
                     } else {
                         None
                     };
                     for (&reg, param) in arg_regs.iter().zip(&callee.parameters) {
                         if param.ownership == ParamOwnership::Owned {
-                            let _ = self.consume_reg(reg as usize);
+                            let r = reg as usize;
+                            if self.file.types.is_reference(fn_def.register_types[r]) {
+                                let idx = base + r;
+                                self.stack.states[idx] = RegState::Moved;
+                                drop(self.stack.regs[idx].take());
+                            }
                         }
                     }
                     if is_closure {
-                        let _ = self.consume_reg(target_word as usize);
-                    }
-
-                    let mut new_regs = vec![None; callee.register_types.len()];
-                    let mut new_states = vec![RegState::Undefined; callee.register_types.len()];
-                    for (i, (param, val)) in callee.parameters.iter().zip(call_args).enumerate() {
-                        new_regs[i] = Some(val);
-                        new_states[i] = if self.file.types.is_reference(param.ty) {
-                            match param.ownership {
-                                ParamOwnership::Owned => RegState::Owned,
-                                ParamOwnership::Borrowed => RegState::Borrowed,
-                            }
-                        } else {
-                            RegState::Value
-                        };
-                    }
-                    if let Some(env) = env_val {
-                        let env_slot = callee.parameters.len();
-                        new_regs[env_slot] = Some(env);
-                        new_states[env_slot] = RegState::Owned;
+                        let r = target_word as usize;
+                        if self.file.types.is_reference(fn_def.register_types[r]) {
+                            let idx = base + r;
+                            self.stack.states[idx] = RegState::Moved;
+                            drop(self.stack.regs[idx].take());
+                        }
                     }
 
                     if let Some(cell) = self.trace {
@@ -1403,29 +1559,72 @@ impl ExecCtx<'_, '_, '_> {
                         }
                     }
 
+                    let new_base = if tail {
+                        let top = self.cur_frame();
+                        top.base
+                    } else {
+                        self.stack.regs.len()
+                    };
                     if tail {
-                        let old = self.pop_frame();
-                        *self.stack_bytes -= old.frame_bytes;
-                        *self.stack_bytes += new_frame_bytes;
-                        self.frames.push(Frame {
-                            function: callee_idx,
-                            pc: 0,
-                            destination: old.destination,
-                            resume_pc: old.resume_pc,
-                            frame_bytes: new_frame_bytes,
-                            regs: new_regs,
-                            states: new_states,
-                        });
+                        for slot in &mut self.stack.regs[new_base..] {
+                            *slot = None;
+                        }
+                        self.stack.regs.resize(new_base + callee_regs, None);
+                        self.stack
+                            .states
+                            .resize(new_base + callee_regs, RegState::Undefined);
+                        self.stack.states[new_base..new_base + callee_regs]
+                            .fill(RegState::Undefined);
+                    } else {
+                        self.stack.regs.resize(new_base + callee_regs, None);
+                        self.stack
+                            .states
+                            .resize(new_base + callee_regs, RegState::Undefined);
+                    }
+                    for (i, (param, val)) in callee
+                        .parameters
+                        .iter()
+                        .zip(self.stack.scratch_args.drain(..))
+                        .enumerate()
+                    {
+                        self.stack.regs[new_base + i] = Some(val);
+                        self.stack.states[new_base + i] = if self.file.types.is_reference(param.ty)
+                        {
+                            match param.ownership {
+                                ParamOwnership::Owned => RegState::Owned,
+                                ParamOwnership::Borrowed => RegState::Borrowed,
+                            }
+                        } else {
+                            RegState::Value
+                        };
+                    }
+                    if let Some(env) = env_val {
+                        let env_slot = callee.parameters.len();
+                        self.stack.regs[new_base + env_slot] = Some(env);
+                        self.stack.states[new_base + env_slot] = RegState::Owned;
+                    }
+
+                    if tail {
+                        let old_bytes = {
+                            let top = self.cur_frame_mut();
+                            let prev = top.frame_bytes;
+                            top.function = callee_idx;
+                            top.pc = 0;
+                            top.frame_bytes = new_frame_bytes;
+                            top.reg_count = callee_regs;
+                            prev
+                        };
+                        *self.stack_bytes = *self.stack_bytes - old_bytes + new_frame_bytes;
                     } else {
                         *self.stack_bytes += new_frame_bytes;
-                        self.frames.push(Frame {
+                        self.stack.frames.push(Frame {
                             function: callee_idx,
                             pc: 0,
                             destination: a[0],
                             resume_pc: next_pc,
                             frame_bytes: new_frame_bytes,
-                            regs: new_regs,
-                            states: new_states,
+                            base: new_base,
+                            reg_count: callee_regs,
                         });
                     }
                     continue;
@@ -1433,12 +1632,14 @@ impl ExecCtx<'_, '_, '_> {
                 Opcode::Ret => {
                     let ret_val = self.consume_reg(a[0] as usize);
                     let done = self.pop_frame();
+                    self.stack.regs.truncate(done.base);
+                    self.stack.states.truncate(done.base);
                     *self.stack_bytes -= done.frame_bytes;
                     if let Some(ref mut obs) = self.observer {
                         while obs
                             .pending
                             .last()
-                            .is_some_and(|(depth, _)| *depth == self.frames.len())
+                            .is_some_and(|(depth, _)| *depth == self.stack.frames.len())
                         {
                             if let Some((_, pending_args)) = obs.pending.pop()
                                 && obs.calls.len() < VM_OBSERVED_CALLS
@@ -1450,7 +1651,7 @@ impl ExecCtx<'_, '_, '_> {
                             }
                         }
                     }
-                    if self.frames.is_empty() {
+                    if self.stack.frames.is_empty() {
                         return ControlledOutcome::Returned(ret_val);
                     }
                     self.write_reg(done.destination as usize, ret_val, false);
@@ -1576,21 +1777,21 @@ impl ExecCtx<'_, '_, '_> {
                     let left = self.read_reg(a[2] as usize);
                     let right = self.read_reg(a[3] as usize);
                     let eq = value_equal(&self.file.types, self.heap.hash_key(), ty, left, right);
-                    self.write_reg(a[0] as usize, Value::Bool(eq), false);
+                    self.write_value_reg(a[0] as usize, Value::Bool(eq));
                 }
                 Opcode::Reset => {
                     let val = self.consume_reg(a[1] as usize);
                     let token = self.heap.reset(val);
-                    let f = self.cur_frame_mut();
-                    let dst = a[0] as usize;
-                    f.regs[dst] = Some(Value::Token(token));
-                    f.states[dst] = RegState::Token;
+                    let idx = base + a[0] as usize;
+                    self.stack.regs[idx] = Some(Value::Token(token));
+                    self.stack.states[idx] = RegState::Token;
                 }
                 Opcode::Reuse => {
                     let tok_reg = a[1] as usize;
+                    let tok_idx = base + tok_reg;
                     let layout_idx = a[2];
                     let field_regs = &a[3..3 + var_count];
-                    let can_fit = match self.cur_frame().regs[tok_reg].as_ref() {
+                    let can_fit = match self.stack.regs[tok_idx].as_ref() {
                         Some(Value::Token(t)) => self.heap.can_reuse(t, var_count),
                         _ => unreachable!("expected ReuseToken"),
                     };
@@ -1601,13 +1802,10 @@ impl ExecCtx<'_, '_, '_> {
                     for &reg in field_regs {
                         fields.push(self.consume_reg(reg as usize));
                     }
-                    let token = {
-                        let f = self.cur_frame_mut();
-                        f.states[tok_reg] = RegState::Moved;
-                        match f.regs[tok_reg].take() {
-                            Some(Value::Token(t)) => t,
-                            _ => unreachable!("expected ReuseToken"),
-                        }
+                    self.stack.states[tok_idx] = RegState::Moved;
+                    let token = match self.stack.regs[tok_idx].take() {
+                        Some(Value::Token(t)) => t,
+                        _ => unreachable!("expected ReuseToken"),
                     };
                     match self
                         .heap
@@ -1618,10 +1816,9 @@ impl ExecCtx<'_, '_, '_> {
                     }
                 }
                 Opcode::FreeToken => {
-                    let tok_reg = a[0] as usize;
-                    let f = self.cur_frame_mut();
-                    f.states[tok_reg] = RegState::Moved;
-                    if let Some(Value::Token(t)) = f.regs[tok_reg].take() {
+                    let idx = base + a[0] as usize;
+                    self.stack.states[idx] = RegState::Moved;
+                    if let Some(Value::Token(t)) = self.stack.regs[idx].take() {
                         self.heap.free_token(t);
                     }
                 }
@@ -1637,75 +1834,71 @@ impl ExecCtx<'_, '_, '_> {
                     // Read borrowed arguments first, then temporarily take owned register
                     // values without changing register states until the call succeeds so
                     // failing primitives still expose their owned variables in defects.
-                    let mut prim_args = vec![Value::Unit; var_count];
+                    self.stack.scratch_args.clear();
+                    self.stack.scratch_args.resize(var_count, Value::Unit);
+                    let types = &self.file.types;
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "verified bytecode guarantees primitive operand registers hold values"
+                    )]
                     for (i, &reg) in arg_regs.iter().enumerate() {
+                        let r = reg as usize;
+                        let idx = base + r;
                         if modes[i] != b'o' {
-                            prim_args[i] = self.read_reg(reg as usize).clone();
+                            self.stack.scratch_args[i] = self.stack.regs[idx]
+                                .as_ref()
+                                .expect("readable register holds value")
+                                .clone();
+                        } else {
+                            let ty = fn_def.register_types[r];
+                            self.stack.scratch_args[i] = if types.is_reference(ty) {
+                                self.stack.regs[idx]
+                                    .take()
+                                    .expect("owned register holds value")
+                            } else {
+                                self.stack.regs[idx]
+                                    .as_ref()
+                                    .expect("value register holds value")
+                                    .clone()
+                            };
                         }
                     }
-                    {
-                        let types = &self.file.types;
-                        #[expect(
-                            clippy::expect_used,
-                            reason = "verified bytecode guarantees primitive operand registers hold values"
-                        )]
-                        let f = self.frames.last_mut().expect("active call frame");
-                        for (i, &reg) in arg_regs.iter().enumerate() {
-                            if modes[i] == b'o' {
-                                let r = reg as usize;
-                                let ty = fn_def.register_types[r];
-                                #[expect(
-                                    clippy::expect_used,
-                                    reason = "verified bytecode guarantees owned primitive operand holds a value"
-                                )]
-                                let v = if types.is_reference(ty) {
-                                    f.regs[r].take().expect("owned register holds value")
-                                } else {
-                                    f.regs[r]
-                                        .as_ref()
-                                        .expect("value register holds value")
-                                        .clone()
-                                };
-                                prim_args[i] = v;
-                            }
-                        }
-                    }
-                    let result =
-                        mo_prim::call(self.heap, &self.file.types, prim, sig_ty, &mut prim_args);
+                    let result = mo_prim::call(
+                        self.heap,
+                        &self.file.types,
+                        prim,
+                        sig_ty,
+                        &mut self.stack.scratch_args,
+                    );
                     match result {
                         Ok(val) => {
-                            {
-                                let types = &self.file.types;
-                                let f = self.cur_frame_mut();
-                                for (i, &reg) in arg_regs.iter().enumerate() {
-                                    if modes[i] == b'o' {
-                                        let r = reg as usize;
-                                        let ty = fn_def.register_types[r];
-                                        if types.is_reference(ty) {
-                                            f.states[r] = RegState::Moved;
-                                        }
+                            self.stack.scratch_args.clear();
+                            for (i, &reg) in arg_regs.iter().enumerate() {
+                                if modes[i] == b'o' {
+                                    let r = reg as usize;
+                                    let ty = fn_def.register_types[r];
+                                    if types.is_reference(ty) {
+                                        self.stack.states[base + r] = RegState::Moved;
                                     }
                                 }
                             }
                             self.write_reg(a[0] as usize, val, false);
                         }
                         Err(err) => {
-                            {
-                                let types = &self.file.types;
-                                let f = self.cur_frame_mut();
-                                for (i, &reg) in arg_regs.iter().enumerate() {
-                                    if modes[i] == b'o' {
-                                        let r = reg as usize;
-                                        let ty = fn_def.register_types[r];
-                                        if types.is_reference(ty) && f.regs[r].is_none() {
-                                            f.regs[r] = Some(std::mem::replace(
-                                                &mut prim_args[i],
-                                                Value::Unit,
-                                            ));
-                                        }
+                            for (i, &reg) in arg_regs.iter().enumerate() {
+                                if modes[i] == b'o' {
+                                    let r = reg as usize;
+                                    let ty = fn_def.register_types[r];
+                                    let idx = base + r;
+                                    if types.is_reference(ty) && self.stack.regs[idx].is_none() {
+                                        self.stack.regs[idx] = Some(std::mem::replace(
+                                            &mut self.stack.scratch_args[i],
+                                            Value::Unit,
+                                        ));
                                     }
                                 }
                             }
+                            self.stack.scratch_args.clear();
                             match err {
                                 PrimError::Overflow(kind) => {
                                     let reason = match kind {
@@ -1751,17 +1944,27 @@ impl ExecCtx<'_, '_, '_> {
                     let modes = host_op.info().params.as_bytes();
                     let arg_regs = &a[2..2 + var_count];
                     let result_ty = fn_def.register_types[a[0] as usize];
-                    let mut host_args = Vec::with_capacity(var_count);
+                    self.stack.scratch_args.clear();
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "verified bytecode guarantees hostop operand registers hold values"
+                    )]
                     for &reg in arg_regs {
-                        host_args.push(self.read_reg(reg as usize).clone());
+                        let v = self.stack.regs[base + reg as usize]
+                            .as_ref()
+                            .expect("readable register holds value")
+                            .clone();
+                        self.stack.scratch_args.push(v);
                     }
-                    match self.host.call(
+                    let res = self.host.call(
                         self.heap,
                         &self.file.types,
                         host_op,
                         result_ty,
-                        &host_args,
-                    ) {
+                        &self.stack.scratch_args,
+                    );
+                    self.stack.scratch_args.clear();
+                    match res {
                         Ok(val) => {
                             for (i, &reg) in arg_regs.iter().enumerate() {
                                 if modes[i] == b'o' {
@@ -1809,9 +2012,17 @@ impl ExecCtx<'_, '_, '_> {
                     let tool = a[3];
                     let arg_regs = &a[4..4 + var_count];
                     let result_ty = fn_def.register_types[a[0] as usize];
-                    let mut sim_args = Vec::with_capacity(var_count);
+                    self.stack.scratch_args.clear();
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "verified bytecode guarantees simop operand registers hold values"
+                    )]
                     for &reg in arg_regs {
-                        sim_args.push(self.read_reg(reg as usize).clone());
+                        let v = self.stack.regs[base + reg as usize]
+                            .as_ref()
+                            .expect("readable register holds value")
+                            .clone();
+                        self.stack.scratch_args.push(v);
                     }
                     let prog = simulation::ProgramView {
                         file: self.file,
@@ -1820,9 +2031,17 @@ impl ExecCtx<'_, '_, '_> {
                         globals: self.globals.as_slice(),
                         trace: self.trace,
                     };
-                    match simulation::exec_sim(
-                        &prog, self.heap, sim_op, descriptor, tool, result_ty, &sim_args,
-                    ) {
+                    let res = simulation::exec_sim(
+                        &prog,
+                        self.heap,
+                        sim_op,
+                        descriptor,
+                        tool,
+                        result_ty,
+                        &self.stack.scratch_args,
+                    );
+                    self.stack.scratch_args.clear();
+                    match res {
                         Ok(val) => self.write_reg(a[0] as usize, val, false),
                         Err(report) => return self.stop(report, None, 0, None),
                     }

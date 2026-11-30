@@ -117,7 +117,9 @@ fn materialize_git_head(new_path: &Path) -> Option<(TempDirGuard, PathBuf)> {
         let Ok(name) = std::str::from_utf8(entry) else {
             continue;
         };
-        if !name.ends_with(".mo") {
+        let is_mo = name.ends_with(".mo");
+        let is_manifest = name == "mo.toml" || name.ends_with("/mo.toml");
+        if !is_mo && !is_manifest {
             continue;
         }
         if name.starts_with('/') || name.split('/').any(|seg| seg == ".." || seg == ".") {
@@ -1997,5 +1999,89 @@ pub fn run_diff(opts: &DiffOptions<'_>, output: &mut dyn Write, errors: &mut dyn
             return 1;
         }
         exit_code
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_git(repo: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .env("GIT_AUTHOR_NAME", "Mo Test")
+            .env("GIT_AUTHOR_EMAIL", "mo@example.com")
+            .env("GIT_COMMITTER_NAME", "Mo Test")
+            .env("GIT_COMMITTER_EMAIL", "mo@example.com")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("spawn git");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    #[test]
+    fn single_file_git_head_diff_includes_mo_toml_dependencies() {
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).expect("random test suffix");
+        let repo =
+            std::env::temp_dir().join(format!("mo-diff-manifest-{}", u64::from_le_bytes(rnd)));
+        fs::create_dir_all(&repo).expect("create temp repo");
+        let _guard = TempDirGuard { path: repo.clone() };
+
+        let dep_src = repo.join("dep").join("src");
+        let app_dir = repo.join("app");
+        fs::create_dir_all(&dep_src).expect("create dep/src");
+        fs::create_dir_all(&app_dir).expect("create app");
+
+        fs::write(
+            dep_src.join("helper.mo"),
+            "module Helper\nexpose greet\nfn greet() : Text\n  \"hi\"\nend\n",
+        )
+        .expect("write helper.mo");
+        fs::write(
+            app_dir.join("mo.toml"),
+            "[package]\nname = \"diff-app\"\n[dependencies]\nhelper = { path = \"../dep\" }\n",
+        )
+        .expect("write mo.toml");
+        let main_mo = app_dir.join("main.mo");
+        fs::write(
+            &main_mo,
+            "module Main\nexpose run_it\nuse Helper\nfn run_it() : Text\n  promise \"nonempty\"\n    result.byte_count > 0\n  allows result: \"ok\"\n  forbids result: \"\"\n  end\n  Helper.greet()\nend\n",
+        )
+        .expect("write initial main.mo");
+
+        run_git(&repo, &["init"]);
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "init"]);
+
+        // Modify working tree main.mo to add an exported helper while keeping OLD's contract passing.
+        fs::write(
+            &main_mo,
+            "module Main\nexpose run_it, ping\nuse Helper\nfn run_it() : Text\n  promise \"nonempty\"\n    result.byte_count > 0\n  allows result: \"ok\"\n  forbids result: \"\"\n  end\n  Helper.greet()\nend\nfn ping() : Text\n  \"pong\"\nend\n",
+        )
+        .expect("write updated main.mo");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_diff(
+            &DiffOptions {
+                old_file: None,
+                new_file: main_mo.as_os_str().as_encoded_bytes(),
+                json: false,
+                library: None,
+                version: "test",
+            },
+            &mut out,
+            &mut err,
+        );
+        let out_str = String::from_utf8_lossy(&out);
+        let err_str = String::from_utf8_lossy(&err);
+        assert_eq!(code, 0, "stderr: {err_str}\nstdout: {out_str}");
+        assert!(
+            out_str.contains("+ function Main.ping"),
+            "unexpected diff output:\n{out_str}"
+        );
     }
 }

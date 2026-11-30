@@ -2,7 +2,9 @@
 
 Mo evolves through concrete engineering milestones backed by real programs and verification, not calendar dates.
 
-## Shipped (`v0.3.0`, pure safe Rust)
+For the comprehensive ecosystem gap audit, the seven category-defining breakthroughs (universal `.motrace` flight recorder & time-travel, `mo test --chaos`, unified `api`/`actor`/`Display` control plane, capability-locked supply-chain packages, Powerbox & GPU `Display`, hybrid SMT `promise` proving & Perceus contracts, and `mo lsp`/Cranelift/`mo build`/Wasm), and the multi-phase plan (Phases 1A, 1B, 2, 3, and 4), see [Vision & Phased Architecture Roadmap](design/vision-and-roadmap.md).
+
+## Shipped (`v0.6.1`, pure safe Rust)
 
 Everything below is implemented and tested on `main`:
 

@@ -153,6 +153,13 @@ def check_no_forbidden_linkage(binary: pathlib.Path) -> None:
         )
 
 
+def display_path(path: pathlib.Path) -> str:
+    try:
+        return str(path.relative_to(ROOT))
+    except ValueError:
+        return str(path)
+
+
 def find_or_build_mo(explicit: str | None, skip_build: bool = False) -> pathlib.Path:
     if explicit:
         path = pathlib.Path(explicit).resolve()
@@ -1039,7 +1046,7 @@ def check_mo_fe_check_latency(
     assert len(samples) >= 12, f"expected >= 12 samples in examples/, found {len(samples)}"
     results: list[tuple[str, float]] = []
     slow: list[str] = []
-    print(f"mo-fe check latency, best of {runs} runs, limit {limit:.3f} s ({mo_fe.relative_to(ROOT)})")
+    print(f"mo-fe check latency, best of {runs} runs, limit {limit:.3f} s ({display_path(mo_fe)})")
     for sample in samples:
         rel = str(sample.relative_to(ROOT))
         best: float | None = None
@@ -1116,7 +1123,7 @@ def main() -> None:
         print(
             f"Rust safety & linkage audit: {crates_n} crates/{entries_n} entry points "
             f"(#![forbid(unsafe_code)], [lints] workspace = true); "
-            f"{mo_bin.relative_to(ROOT)} clean (zero libssl/libcrypto/libsqlite3)"
+            f"{display_path(mo_bin)} clean (zero libssl/libcrypto/libsqlite3)"
         )
         return
 
