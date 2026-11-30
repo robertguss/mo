@@ -2,6 +2,8 @@
 //! execution, and gated traced execution (`src/tools/tests.{h,c}`).
 
 use std::io::Write;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use mo_base::{DiagBag, Diagnostic, SourceMap, Span};
@@ -12,7 +14,7 @@ use mo_core::check_program_services;
 use mo_def::ErrorCode;
 use mo_def::limits::{
     MO_CLI_ANCHOR_INSTRUCTIONS, MO_CLI_DIAGNOSTIC_SIZE, MO_CLI_TEST_WORK, MO_DOOR_PLAN_INPUTS,
-    MO_DOOR_PLAN_SEQUENCES, MO_LIMIT_CORE_NODES, MO_LIMIT_DEFECT_TEXT_SIZE,
+    MO_DOOR_PLAN_SEQUENCES, MO_LIMIT_CORE_NODES, MO_LIMIT_DEFECT_TEXT_SIZE, MO_SOURCE_STACK_SIZE,
 };
 use mo_host::HostContext;
 use mo_lower::{LoweredPromise, lower_test_services};
@@ -20,7 +22,7 @@ use mo_syntax::SyntaxKind;
 use mo_vm::{ControlledOutcome, Image, Limits, Outcome, Process, VmTrace, render_defect_raw};
 
 use crate::anchors::{check_anchors, program_has_anchors};
-use crate::deadline::Deadline;
+use crate::deadline::{Deadline, set_thread_clock_mode, thread_clock_mode};
 use crate::promises::{promises_supported, run_promise_test};
 use crate::render::{
     Observation, ObservationKind, TestOutcome, TestResult, TestTotals, VacuityKind, runtime_span,
@@ -948,6 +950,7 @@ fn test_program(
             }
         }
     } else {
+        let mut groups: Vec<(usize, usize)> = Vec::new();
         let mut i = 0usize;
         while i < selection.items.len() {
             let obs = &selection.items[i];
@@ -958,20 +961,172 @@ fn test_program(
             {
                 count += 1;
             }
-            if !run_one(
-                config,
-                program,
-                &image,
-                sources,
-                &selection.items[i..i + count],
-                functions[i],
-                output,
-                diags,
-                totals,
-            ) {
-                break;
-            }
+            groups.push((i, i + count));
             i += count;
+        }
+
+        let workers = config.jobs.max(1).min(groups.len().max(1));
+        if workers <= 1 || groups.len() <= 1 {
+            for &(start, end) in &groups {
+                if !run_one(
+                    config,
+                    program,
+                    &image,
+                    sources,
+                    &selection.items[start..end],
+                    functions[start],
+                    output,
+                    diags,
+                    totals,
+                ) {
+                    break;
+                }
+            }
+        } else {
+            run_groups_parallel(
+                config, program, &image, wire, sources, selection, &functions, &groups, workers,
+                anchors, output, diags, totals,
+            );
+        }
+    }
+}
+
+/// Result of one observation group executed in isolation (`struct mo_test_group_result`).
+struct GroupResult {
+    output_buf: Vec<u8>,
+    diags: DiagBag,
+    totals: TestTotals,
+    ok: bool,
+}
+
+fn merge_group_totals(totals: &mut TestTotals, group: &TestTotals) {
+    totals.passed += group.passed;
+    totals.failed += group.failed;
+    totals.stopped += group.stopped;
+    totals.failed_examples += group.failed_examples;
+    totals.failed_tests += group.failed_tests;
+    totals.stopped_tests += group.stopped_tests;
+    totals.mutants.asked |= group.mutants.asked;
+    totals.mutants.ran |= group.mutants.ran;
+    totals.mutants.tried += group.mutants.tried;
+    for (k, count) in group.mutants.killed.iter().enumerate() {
+        totals.mutants.killed[k] += count;
+    }
+    totals.mutants.survived += group.mutants.survived;
+    totals.mutants.dropped += group.mutants.dropped;
+}
+
+/// Executes observation groups across worker threads, each with its own initialized image
+/// (`src/tools/tests.c` parallel worker pool over `mo_run_one` groups).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "worker pool needs the full test_program execution context"
+)]
+fn run_groups_parallel(
+    config: &TestConfig,
+    program: &CheckedProgram,
+    image: &Image,
+    wire: &[u8],
+    sources: &SourceMap,
+    selection: &TestSelection,
+    functions: &[u32],
+    groups: &[(usize, usize)],
+    workers: usize,
+    anchors: bool,
+    output: &mut dyn Write,
+    diags: &mut DiagBag,
+    totals: &mut TestTotals,
+) {
+    let next_group = AtomicUsize::new(0);
+    let slots: Mutex<Vec<Option<GroupResult>>> =
+        Mutex::new((0..groups.len()).map(|_| None).collect());
+    let clock_mode = thread_clock_mode();
+
+    let work_loop = |worker_image: &Image| loop {
+        let idx = next_group.fetch_add(1, Ordering::Relaxed);
+        if idx >= groups.len() {
+            break;
+        }
+        let (start, end) = groups[idx];
+        let mut output_buf = Vec::new();
+        let mut group_diags = DiagBag::new();
+        let mut group_totals = TestTotals::default();
+        let ok = run_one(
+            config,
+            program,
+            worker_image,
+            sources,
+            &selection.items[start..end],
+            functions[start],
+            &mut output_buf,
+            &mut group_diags,
+            &mut group_totals,
+        );
+        let result = GroupResult {
+            output_buf,
+            diags: group_diags,
+            totals: group_totals,
+            ok,
+        };
+        if let Ok(mut guard) = slots.lock() {
+            guard[idx] = Some(result);
+        }
+    };
+
+    std::thread::scope(|s| {
+        for _ in 1..workers {
+            let _ = std::thread::Builder::new()
+                .name("mo-test-worker".to_string())
+                .stack_size(MO_SOURCE_STACK_SIZE as usize)
+                .spawn_scoped(s, || {
+                    set_thread_clock_mode(clock_mode);
+                    let Ok(bc_file) = load_bytecode(wire) else {
+                        return;
+                    };
+                    let init = if anchors {
+                        Image::init_bounded(bc_file, config.limits, MO_CLI_ANCHOR_INSTRUCTIONS)
+                    } else {
+                        Image::init(bc_file, config.limits)
+                    };
+                    let Ok(worker_image) = init else {
+                        return;
+                    };
+                    work_loop(&worker_image);
+                });
+        }
+        work_loop(image);
+    });
+
+    let collected = match slots.into_inner() {
+        Ok(v) => v,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    for (idx, slot) in collected.into_iter().enumerate() {
+        let first = &selection.items[groups[idx].0];
+        let Some(result) = slot else {
+            test_report_error(
+                diags,
+                "a check could not be run",
+                first.span,
+                Some(&first.name),
+            );
+            break;
+        };
+        if output.write_all(&result.output_buf).is_err() {
+            test_report_error(
+                diags,
+                "test result could not be rendered or written completely",
+                first.span,
+                Some(&first.name),
+            );
+            break;
+        }
+        merge_group_totals(totals, &result.totals);
+        for diag in result.diags.items() {
+            let _ = diags.push(diag.clone());
+        }
+        if !result.ok {
+            break;
         }
     }
 }

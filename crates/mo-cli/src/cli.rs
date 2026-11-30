@@ -1802,7 +1802,7 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
         FlagId::Mutants => ("", "run mutation checks after all tests pass"),
         FlagId::Jobs => (
             "N",
-            "worker thread count for --mutants and --strength (default: available cores)",
+            "worker thread count for checks, --mutants and --strength (default: available cores)",
         ),
         FlagId::Lib => ("DIR", "override embedded standard library with DIR"),
         FlagId::Root => ("DIR", "starting folder for Files, ReadFiles, and Command"),
