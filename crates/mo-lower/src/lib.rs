@@ -502,11 +502,13 @@ fn run_lowering(
     emit_entry(&mut p, main_inst)?;
 
     // 6. Fixed-point drain of derived ability functions and newly discovered source/spec instances.
+    let mut pending_instance_head = 0usize;
     loop {
         lower_derived_functions(&mut p)?;
         let mut pending = false;
-        let len = p.instances.len();
-        for i in 0..len {
+        while pending_instance_head < p.instances.len() {
+            let i = pending_instance_head;
+            pending_instance_head += 1;
             p.work(1)?;
             if p.instances[i].body_set {
                 continue;

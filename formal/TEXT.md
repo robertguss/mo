@@ -256,7 +256,7 @@ payloads and negative zero. Names are always strings, never symbols.
 Parsing is not type checking: an out-of-range integer/byte literal can be
 parsed, then refused by the checker.
 
-C limits each input and each appended canonical document to 8 MiB
+C limits each input and each appended canonical document to 16 MiB
 (`MO_LIMIT_CORE_TEXT_SIZE`), including envelope, escaped strings and final
 LF. Printing is append-and-rollback: failure restores the earlier buffer
 length. Earlier contents do not count toward this document's limit; the

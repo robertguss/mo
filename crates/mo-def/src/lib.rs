@@ -295,10 +295,10 @@ mod tests {
         assert_eq!(limits::MO_LIMIT_FIX_EDITS, 1024);
         assert_eq!(limits::MO_CLI_DIAGNOSTIC_SIZE, 1 << 20);
         assert_eq!(limits::MO_LIMIT_CORE_DEPTH, 4096);
-        assert_eq!(limits::MO_LIMIT_CORE_TEXT_SIZE, 8 << 20);
-        assert_eq!(limits::MO_LIMIT_CORE_NODES, 1 << 20);
-        assert_eq!(limits::MO_LIMIT_CORE_SCRATCH_SIZE, 128 << 20);
-        assert_eq!(limits::MO_LIMIT_CORE_CHECK_SCRATCH_SIZE, 512 * (1 << 20));
+        assert_eq!(limits::MO_LIMIT_CORE_TEXT_SIZE, 16 << 20);
+        assert_eq!(limits::MO_LIMIT_CORE_NODES, 1 << 21);
+        assert_eq!(limits::MO_LIMIT_CORE_SCRATCH_SIZE, 256 << 20);
+        assert_eq!(limits::MO_LIMIT_CORE_CHECK_SCRATCH_SIZE, 512 * (1 << 21));
     }
 
     #[test]

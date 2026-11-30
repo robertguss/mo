@@ -75,9 +75,9 @@
  * exhaustion. The byte limit covers both input and canonical output. Nodes also bound wide
  * lists and the printer's work on caller-built trees. */
 #define MO_LIMIT_CORE_DEPTH 4096
-#define MO_LIMIT_CORE_TEXT_SIZE (8 << 20)
-#define MO_LIMIT_CORE_NODES (1 << 20)
-#define MO_LIMIT_CORE_SCRATCH_SIZE (128 << 20)
+#define MO_LIMIT_CORE_TEXT_SIZE (16 << 20)
+#define MO_LIMIT_CORE_NODES (1 << 21)
+#define MO_LIMIT_CORE_SCRATCH_SIZE (256 << 20)
 
 /* Core checking keeps interned types, prepared expressions, lexical indices and memo answers.
  * Size its two arenas from the interchange node budget, not the text codec's scratch budget.
@@ -155,13 +155,13 @@
 
 /* Inference work shared by every body checked against one preparation, E1107.
  * A hostile program cannot multiply the per-function budget by its functions. */
-#define MO_LIMIT_PROGRAM_CHECK_WORK (UINT64_C(1) << 28)
+#define MO_LIMIT_PROGRAM_CHECK_WORK (UINT64_C(1) << 30)
 
 /* Lowering charges allocation bytes and algorithm steps to this shared budget,
  * independently of the caller arena (E1152). Emitted Core nodes are bounded by
  * MO_LIMIT_CORE_NODES; paths by MO_LIMIT_CORE_DEPTH (E1153). Generic discovery
  * also retains MO_LIMIT_INSTANTIATION_DEPTH (E1153). */
-#define MO_LIMIT_LOWER_WORK (UINT64_C(1) << 28)
+#define MO_LIMIT_LOWER_WORK (UINT64_C(1) << 30)
 
 /* Reserved POSIX stack for source-stage execution, not an input restriction.
  * Tests, fuzzing and source tools use base/stack.h. */

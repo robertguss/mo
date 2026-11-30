@@ -1327,10 +1327,14 @@ name = "mo-lower"
 version = "0.1.0"
 dependencies = [
  "mo-base",
+ "mo-bytecode",
  "mo-check",
+ "mo-codegen",
  "mo-core",
  "mo-def",
+ "mo-host",
  "mo-syntax",
+ "mo-vm",
 ]
 
 [[package]]
