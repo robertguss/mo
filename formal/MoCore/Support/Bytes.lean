@@ -7,6 +7,7 @@
   (reference 9.2).
 -/
 import MoCore.Value
+import MoCore.Support.Num
 
 namespace MoCore
 
@@ -228,5 +229,99 @@ def bytesDotU8Biased
       aOff + count ≤ a.length ∧ bOff + count ≤ b.length then
     some (dotU8Pairs (a.drop aOff.toNat) (b.drop bOff.toNat) bias count.toNat 0)
   else none
+
+
+def findBytePositionsFrom (needle : List Int) (idx : Nat) : List Int → List Nat
+  | [] => []
+  | b :: bs =>
+    let rest := findBytePositionsFrom needle (idx + 1) bs
+    if needle.isPrefixOf (b :: bs) then idx :: rest else rest
+
+def bytesFindFrom (haystack needle : List Int) (fromIdx : Int) : Option Nat :=
+  if fromIdx > haystack.length then none
+  else if needle.isEmpty then some fromIdx.toNat
+  else
+    match (findBytePositionsFrom needle fromIdx.toNat (haystack.drop fromIdx.toNat)).head? with
+    | some idx => some idx
+    | none => none
+
+def bytesFromU16Le (n : Int) : List Int :=
+  [n % 256, n / 256 % 256]
+
+def bytesFromU32Le (n : Int) : List Int :=
+  [n % 256, n / 256 % 256, n / 65536 % 256, n / 16777216 % 256]
+
+def bytesFromI64Le (n : Int) : List Int := (bytesFromI64Be n).reverse
+
+def bytesU16LeAt (bs : List Int) (off : Int) : Option Int :=
+  if 0 ≤ off ∧ off + 2 ≤ bs.length then
+    match bs.drop off.toNat with
+    | b0 :: b1 :: _ => some (b0 + b1 * 256)
+    | _ => none
+  else none
+
+def bytesU32LeAt (bs : List Int) (off : Int) : Option Int :=
+  if 0 ≤ off ∧ off + 4 ≤ bs.length then
+    match bs.drop off.toNat with
+    | b0 :: b1 :: b2 :: b3 :: _ => some (b0 + b1 * 256 + b2 * 65536 + b3 * 16777216)
+    | _ => none
+  else none
+
+def bytesU64LeAt (bs : List Int) (off : Int) : Option Int :=
+  if 0 ≤ off ∧ off + 8 ≤ bs.length then
+    match bs.drop off.toNat with
+    | b0 :: b1 :: b2 :: b3 :: b4 :: b5 :: b6 :: b7 :: _ =>
+      some (b0 + b1 * 256 + b2 * 65536 + b3 * 16777216 +
+        b4 * 4294967296 + b5 * 1099511627776 + b6 * 281474976710656 + b7 * 72057594037927936)
+    | _ => none
+  else none
+
+def bytesI64LeAt (bs : List Int) (off : Int) : Option Int :=
+  (bytesU64LeAt bs off).map fun u =>
+    if u ≥ 9223372036854775808 then u - 18446744073709551616 else u
+
+def bytesFromNat32 (bits : Nat) (bigEndian : Bool) : List Int :=
+  let le : List Int := [Int.ofNat (bits % 256), Int.ofNat (bits / 256 % 256),
+    Int.ofNat (bits / 65536 % 256), Int.ofNat (bits / 16777216 % 256)]
+  if bigEndian then le.reverse else le
+
+def bytesFromNat64 (bits : Nat) (bigEndian : Bool) : List Int :=
+  let le : List Int := [Int.ofNat (bits % 256), Int.ofNat (bits / 256 % 256),
+    Int.ofNat (bits / 65536 % 256), Int.ofNat (bits / 16777216 % 256),
+    Int.ofNat (bits / 4294967296 % 256), Int.ofNat (bits / 1099511627776 % 256),
+    Int.ofNat (bits / 281474976710656 % 256), Int.ofNat (bits / 72057594037927936 % 256)]
+  if bigEndian then le.reverse else le
+
+def bytesNat32LeAt (bs : List Int) (off : Int) : Option Nat :=
+  (bytesU32LeAt bs off).map Int.toNat
+
+def bytesNat32BeAt (bs : List Int) (off : Int) : Option Nat :=
+  (bytesU32BeAt bs off).map Int.toNat
+
+def bytesU64BeAt (bs : List Int) (off : Int) : Option Nat :=
+  if 0 ≤ off ∧ off + 8 ≤ bs.length then
+    match bs.drop off.toNat with
+    | b0 :: b1 :: b2 :: b3 :: b4 :: b5 :: b6 :: b7 :: _ =>
+      some (((((((b0 * 256 + b1) * 256 + b2) * 256 + b3) * 256 + b4) * 256 + b5) * 256 + b6) * 256 + b7).toNat
+    | _ => none
+  else none
+
+
+def bytesNat64LeAt (bs : List Int) (off : Int) : Option Nat :=
+  (bytesU64LeAt bs off).map Int.toNat
+
+def bytesNat64BeAt (bs : List Int) (off : Int) : Option Nat :=
+  bytesU64BeAt bs off
+
+def bytesF32At (bs : List Int) (off : Int) (bigEndian : Bool) : Option UInt64 :=
+  let word := if bigEndian then bytesNat32BeAt bs off else bytesNat32LeAt bs off
+  word.map float32To64Bits
+
+def bytesF64At (bs : List Int) (off : Int) (bigEndian : Bool) : Option UInt64 :=
+  let word := if bigEndian then bytesNat64BeAt bs off else bytesNat64LeAt bs off
+  word.map fun bits =>
+    let e := bits / 2 ^ 52 % 2048
+    let f := bits % 2 ^ 52
+    if e = 2047 && f != 0 then canonicalNan64Bits else UInt64.ofNat bits
 
 end MoCore

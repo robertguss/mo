@@ -17,7 +17,7 @@ What this checks:
          `#![forbid(unsafe_code)]` in the first 5 lines of every entry point (`lib.rs`,
          `main.rs`, `build.rs`, `src/bin/*.rs`).
        - `ldd target/release/mo` links zero `libssl`, zero `libcrypto`, and zero `libsqlite3`.
-  2. Lossless `.core` v0.11 canonical round-trip on all 15 `tests/core/` fixtures and
+  2. Lossless `.core` v0.12 canonical round-trip on all 15 `tests/core/` fixtures and
      all 20 `fuzz/corpus/fuzz_core_text/` seeds.
   3. Core typechecker differential parity (`mo-fe core-check-batch` vs Lean `mocore`).
   4. Generated well-typed Core programs (`ci/gen_core.py`, starting at `--seed-start`)

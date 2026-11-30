@@ -278,4 +278,62 @@ def floatToText (x : Float) : String :=
   if x.isNaN then "nan" else if x.isInf then (if x < 0 then "-inf" else "inf")
   else shortestFloatText x.toBits
 
+
+
+def bits64 (a : Int) : Nat := (a % 18446744073709551616).toNat
+
+def bitAnd64 (a b : Int) : Int := wrap64 (Int.ofNat (bits64 a &&& bits64 b))
+def bitOr64 (a b : Int) : Int := wrap64 (Int.ofNat (bits64 a ||| bits64 b))
+def bitXor64 (a b : Int) : Int := wrap64 (Int.ofNat (bits64 a ^^^ bits64 b))
+
+def canonicalNan64Bits : UInt64 := UInt64.ofNat 0x7ff8000000000000
+
+def canonicalNan32Bits : Nat := 0x7fc00000
+
+def ratioToFloat32Bits (negative : Bool) (n d : Nat) : Nat :=
+  let sign : Nat := if negative then 2 ^ 31 else 0
+  let infinity : Nat := 0x7f800000
+  if n = 0 then sign else
+    let k : Int := (n.log2 : Int) - (d.log2 : Int)
+    let (a, b) := scaleRatio n d 2 (-k)
+    let k := if a < b then k - 1 else k
+    if k > 127 then sign + infinity
+    else if k < -150 then sign
+    else
+      let e := max k (-126)
+      let (a, b) := scaleRatio n d 2 (23 - e)
+      let q := (roundHalfEven a b).toNat
+      sign + min infinity ((e + 126).toNat * 2 ^ 23 + q)
+
+def float64To32Bits (bits : UInt64) : Nat :=
+  let x := Float.ofBits bits
+  let signBit := bits.toNat / 2 ^ 63
+  if x.isNaN then canonicalNan32Bits
+  else if x.isInf then signBit * 2 ^ 31 + 0x7f800000
+  else
+    let (n, d) := floatRatio bits
+    ratioToFloat32Bits (signBit = 1) n d
+
+def float32Ratio (bits : Nat) : Nat × Nat :=
+  let magnitude := bits % 2 ^ 31
+  let e : Nat := magnitude / 2 ^ 23
+  let f := magnitude % 2 ^ 23
+  if e = 0 then (f, 2 ^ 149)
+  else scaleRatio (2 ^ 23 + f) 1 2 ((Int.ofNat e) - 150)
+
+def float32To64Bits (bits : Nat) : UInt64 :=
+  let signBit := bits / 2 ^ 31
+  let magnitude := bits % 2 ^ 31
+  let e := magnitude / 2 ^ 23
+  let f := magnitude % 2 ^ 23
+  if e = 255 then
+    if f = 0 then UInt64.ofNat (signBit * 2 ^ 63 + 0x7ff0000000000000)
+    else canonicalNan64Bits
+  else
+    let (n, d) := float32Ratio bits
+    ratioToFloatBits (signBit = 1) n d
+
+def canonicalFloat64 (x : Float) : Float :=
+  if x.isNaN then Float.ofBits canonicalNan64Bits else x
+
 end MoCore

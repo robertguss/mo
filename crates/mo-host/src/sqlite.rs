@@ -1579,6 +1579,60 @@ fn exec_sql(
     })
 }
 
+fn exec_batch(
+    heap: &Heap,
+    types: &TypeTable,
+    result_ty: u32,
+    args: &[Value],
+) -> Result<Value, HostError> {
+    let db_cap = crate::downcast_cap::<DatabaseCap>(&args[0], "Sqlite.Database capability");
+    let sql = args[1].as_text();
+    let sql_bytes = sql.as_bytes();
+    if sql_bytes.len() as u64 > MO_LIMIT_SQL_BYTES {
+        return error_failed(heap, types, result_ty, "SQL statement too large");
+    }
+    if sql_bytes.contains(&0) {
+        return error_failed(heap, types, result_ty, "SQL contains NUL byte");
+    }
+
+    let auth = AuthState::new(true);
+
+    db_cap.with_conn(|conn| {
+        let auth_cb = Arc::clone(&auth);
+        let _ = conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            eval_authorizer(&auth_cb, ctx)
+        }));
+        let _clear_guard = ClearAuthorizerGuard(conn);
+
+        if let DbHandle::Shared { stats, .. } = &db_cap.handle {
+            let mut st = stats.borrow_mut();
+            st.exec_count = st.exec_count.saturating_add(1);
+            if st.statements.len() < MO_LIMIT_SQL_STATS_STATEMENTS as usize {
+                st.statements.push_back(args[1].clone());
+            }
+        }
+
+        if let Err(e) = conn.execute_batch(sql) {
+            if let Some(denied) = auth.denied() {
+                return error_not_permitted(heap, types, result_ty, Some(denied));
+            }
+            if is_sqlite_auth(&e) {
+                return error_not_permitted(heap, types, result_ty, None);
+            }
+            if is_sqlite_nomem(&e) {
+                return Err(HostError::OutOfMemory {
+                    value_bytes_limit: false,
+                });
+            }
+            return error_failed(heap, types, result_ty, &sqlite_err_message(&e));
+        }
+        if let Some(denied) = auth.denied() {
+            return error_not_permitted(heap, types, result_ty, Some(denied));
+        }
+        make_sqlite_ok(heap, types, result_ty, Value::Unit)
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Public dispatch
 // ---------------------------------------------------------------------------
@@ -1631,6 +1685,7 @@ pub(crate) fn call_sqlite(
             }
         }
         HostOpId::SqliteRun => exec_sql(heap, types, SqlExecMode::Run, result_ty, args),
+        HostOpId::SqliteExecBatch => exec_batch(heap, types, result_ty, args),
         HostOpId::SqliteExecuteRaw => exec_sql(heap, types, SqlExecMode::Raw, result_ty, args),
         HostOpId::SqliteQuery => exec_sql(heap, types, SqlExecMode::Query, result_ty, args),
         HostOpId::SqliteStatsRaw => {

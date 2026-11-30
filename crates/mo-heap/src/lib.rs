@@ -1141,6 +1141,45 @@ impl Heap {
         Ok(out)
     }
 
+    pub fn bytes_concat(&self, left: &mut Value, right: &Value) -> Result<Value, HeapError> {
+        let rhs = right.as_bytes();
+        if rhs.is_empty() {
+            return Ok(std::mem::replace(left, Value::Unit));
+        }
+        let Value::Ref(ref mut r) = *left else {
+            panic!("expected Bytes");
+        };
+        if r.can_mutate_in_place() {
+            let cur_len = match r.obj() {
+                HeapObj::Bytes(bytes) => bytes.len(),
+                _ => panic!("expected Bytes"),
+            };
+            let new_len = cur_len
+                .checked_add(rhs.len())
+                .ok_or(HeapError::OutOfMemory)?;
+            r.update_charge(
+                OBJECT_OVERHEAD
+                    .checked_add(new_len)
+                    .ok_or(HeapError::OutOfMemory)?,
+            )?;
+            if let Some(HeapObj::Bytes(bytes)) = r.get_mut_unique() {
+                bytes.extend_from_slice(rhs);
+            }
+            return Ok(std::mem::replace(left, Value::Unit));
+        }
+        let lhs = left.as_bytes();
+        let new_len = lhs
+            .len()
+            .checked_add(rhs.len())
+            .ok_or(HeapError::OutOfMemory)?;
+        let mut combined = Vec::with_capacity(new_len);
+        combined.extend_from_slice(lhs);
+        combined.extend_from_slice(rhs);
+        let out = self.alloc_bytes(combined)?;
+        *left = Value::Unit;
+        Ok(out)
+    }
+
     pub fn text_slice(
         &self,
         text: &mut Value,
@@ -1421,6 +1460,34 @@ impl Heap {
         let out = self.alloc_map(copy)?;
         *map = Value::Unit;
         Ok(out)
+    }
+
+    pub fn map_take(
+        &self,
+        types: &TypeTable,
+        map: &mut Value,
+        key: &Value,
+    ) -> Result<(Option<Value>, Value), HeapError> {
+        let hash_key = self.hash_key;
+        let Value::Ref(ref mut r) = *map else {
+            panic!("expected Map");
+        };
+        if r.can_mutate_in_place() {
+            let (removed, new_len) = if let Some(HeapObj::Map(m)) = r.get_mut_unique() {
+                let removed = m.remove_value(types, hash_key, key);
+                (removed, m.len())
+            } else {
+                panic!("expected Map");
+            };
+            r.update_charge(OBJECT_OVERHEAD + new_len * (CELL_SIZE * 2))?;
+            let out = std::mem::replace(map, Value::Unit);
+            return Ok((removed, out));
+        }
+        let mut copy = map.as_map().clone();
+        let removed = copy.remove_value(types, hash_key, key);
+        let out = self.alloc_map(copy)?;
+        *map = Value::Unit;
+        Ok((removed, out))
     }
 
     pub fn set_add(

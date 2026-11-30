@@ -1671,19 +1671,19 @@ that every library primitive in the model's table below is source-lowered yet.
 
 | Mo | In Core |
 | --- | --- |
-| `Int`: `+ - * / %`, unary `-`, `abs`, `min`, `max`, `pow`, `floor_div`, `floor_mod`, `checked_*`, `wrapping_*`, `saturating_*`, `to_decimal`, `to_float`, `to_big`, `to_char`, `to_byte`, `to_text`, `seconds` ... `days` | prim (`%int.*`) |
+| `Int`: `+ - * / %`, unary `-`, `abs`, `min`, `max`, `pow`, `floor_div`, `floor_mod`, `checked_*`, `wrapping_*`, `saturating_*`, `to_decimal`, `to_float`, `to_big`, `to_char`, `to_byte`, `to_text`, `seconds` ... `days`, `bit_and`, `bit_or`, `bit_xor`, `bit_not`, `shl`, `shr`, `ushr` | prim (`%int.*`) |
 | `Byte`: `to_int`, `to_text` | prim (`%byte.*`) |
 | `BigInt`: `+ - * / %`, unary `-`, `abs`, `to_int`, `to_text` | prim (`%big.*`) |
 | `BigInt`: `min`, `max`, `pow`, `floor_div`, `floor_mod` | prim (`%big.min`, `%big.max`, `%big.pow`, `%big.floorDiv`, `%big.floorMod`) |
 | `Decimal`: `+ - * / %`, unary `-`, `abs`, `min`, `max`, `round`, `floor`, `ceil`, `to_int`, `to_float`, `to_fixed`, `to_text` | prim (`%dec.*`) |
-| `Float`: `+ - * / %`, unary `-`, `abs`, `floor`, `ceil`, `round`, `sqrt`, `nan?`, `infinite?`, `to_text` | prim (`%float.*`) |
+| `Float`: `+ - * / %`, unary `-`, `abs`, `floor`, `ceil`, `round`, `sqrt`, `sin`, `cos`, `tan`, `asin`, `acos`, `atan2`, `exp`, `ln`, `log10`, `pow`, `nan?`, `infinite?`, `to_text` | prim (`%float.*`) |
 | `Float`: `to_decimal` | prim (`%float.toDecimal`) |
 | `<`, `<=`, `>`, `>=` at a built-in type | prim (`%cmp.*`) |
 | `==`, `!=` | prim (`%eq`), with `%not` |
-| `Text`: `byte_count`, `char_count`, `empty?`, `chars`, `bytes`, `lines`, `words`, `split`, `trim`, `trim_start`, `trim_end`, `starts_with?`, `ends_with?`, `contains?`, `drop_prefix`, `drop_suffix`, `replace`, `repeat`, `pad_left`, `pad_right`, `ascii_lowercase`, `ascii_uppercase`, `to_int`, `to_decimal`, `Text.from_chars`, interpolation | prim (`%text.*`) |
+| `Text`: `byte_count`, `char_count`, `empty?`, `chars`, `bytes`, `lines`, `words`, `split`, `trim`, `trim_start`, `trim_end`, `starts_with?`, `ends_with?`, `contains?`, `drop_prefix`, `drop_suffix`, `replace`, `repeat`, `pad_left`, `pad_right`, `ascii_lowercase`, `ascii_uppercase`, `to_int`, `to_decimal`, `find`, `rfind`, `split_once`, `rsplit_once`, `slice`, `Text.from_chars`, interpolation | prim (`%text.*`) |
 | `Text`: `to_float` | prim (`%text.toFloat`) |
 | `Char`: `code`, `ascii_digit?`, `ascii_letter?`, `ascii_white_space?`, `ascii_lowercase`, `ascii_uppercase`, `to_text` | prim (`%char.*`) |
-| `Bytes`: `size`, `get`, `decode_utf8`, `slice`, `Bytes.join`, `to_hex`, `Bytes.from_hex`, `to_base64url`, `Bytes.from_base64url`, `Bytes.empty`, `Bytes.zeroed`, `Bytes.from_list`, `to_list`, `Bytes.from_u16_be`, `Bytes.from_u32_be`, `Bytes.from_i64_be`, `u16_be_at`, `u32_be_at`, `i64_be_at` | prim (`%bytes.*`) |
+| `Bytes`: `size`, `get`, `decode_utf8`, `slice`, `Bytes.join`, `to_hex`, `Bytes.from_hex`, `to_base64url`, `Bytes.from_base64url`, `Bytes.empty`, `Bytes.zeroed`, `Bytes.from_list`, `to_list`, `Bytes.from_u16_be`, `Bytes.from_u32_be`, `Bytes.from_i64_be`, `u16_be_at`, `u32_be_at`, `i64_be_at`, `concat`, `find`, the little-endian integer operations, and the binary32/binary64 encoding operations | prim (`%bytes.*`) |
 | `List`: literals, `size`, `empty?`, `get`, `first`, `last`, `append`, `prepend`, `concat`, `reverse`, `take`, `drop`, `set`, `remove_at`, `enumerate`, `zip`, `contains?`, `unique` | prim (`%list.*`) |
 | `List`: `join` | prim (`%text.join`) |
 | `List`: `to_map` | prim (`%map.ofList`): for a key given twice, the later value, in the key's first place |
@@ -1691,7 +1691,7 @@ that every library primitive in the model's table below is source-lowered yet.
 | `List`: `map`, `filter`, `filter_map`, `find`, `any?`, `all?`, `count`, `reduce`, `max`, `sum`, `sort_by`, `sort_by_desc` | Core (`List.map[A,B]`, ...); `max` gives the first of equal elements |
 | `List`: `sort`, `min` | lowered: `sort` is `sort_by` with the element itself as key, `min` is `max` with the order reversed, so it too gives the first of equal elements (not written out in `Lib.lean`) |
 | `List`: `flat_map`, `group_by` | lowered the same way as `map` (a loop with join points), not written out in `Lib.lean` |
-| `Map`: literals (`%map.lit n`, which stops on a repeated key, 3.8), `size`, `empty?`, `get`, `has?`, `set`, `remove`, `keys`, `values`, `entries` | prim (`%map.*`) |
+| `Map`: literals (`%map.lit n`, which stops on a repeated key, 3.8), `size`, `empty?`, `get`, `has?`, `set`, `remove`, `keys`, `values`, `entries`, `take` | prim (`%map.*`) |
 | `Map`: `update` | Core (`Map.update[K,V]`) |
 | `Set`: `Set.empty`, `size`, `empty?`, `has?`, `add`, `remove`, `union`, `intersection`, `difference`, `to_list`, `for` | prim (`%set.*`); `for` is a list loop over `%set.toList` (3.8, 7.5) |
 | `Range`: `a..b`, `for`, `to_list`, `contains?`, `to_text` | `%range.make`; a counting loop over `%range.start` and `%range.end` (7.5); `%range.toList`; `%range.contains`; `%range.toText` |
@@ -1699,7 +1699,7 @@ that every library primitive in the model's table below is source-lowered yet.
 | `Time`: `+ -` with durations, `-` of two times, `checked_add`, `to_text`, `Time.parse`; `Duration`: `+ - *`, `in_milliseconds`, `in_seconds`, `to_text` | prim (`%time.*`) |
 | `Args.list`, `Env.get`, `Console.print`, `error`, `read_line`, `printed`, `printed_errors`, `Files.read_text`, `read_bytes`, `write_text`, `append_text`, `remove`, `make_folder`, `list`, `entries`, `exists?`, `within`, `read_only`, `Clock.now`, `Clock.sleep`, `Random.int` | prim (`%io.*`); `make_folder` is `%io.makeFolder`, Files only; `ReadFiles` has the read-only forms; `read_bytes` gives a file's text as UTF-8 (11.1); `Clock.sleep` advances the clock state and stops on negative duration or year-9999 overflow; Random uses xoshiro256**/SplitMix64/Lemire |
 | `Network.connect`, `Network.connect_secure`, `Network.allow_hosts`, `Connection.send`, `Connection.receive`, `Network.fake` | prim (`%io.connect`, `connectSecure`, `allowHosts`, `send`, `receive`, `networkFake`), typed and not modeled: a reached call stops in the executable oracle with `Network is not modeled by mocore`; `networkFake` is spec-only, as the other fake constructors are |
-| `Sqlite.open`, `Sqlite.fake`, `Sqlite.Database.run`, `Sqlite.Database.query`, `Sqlite.Database.execute_raw` | prim (`%io.sqliteOpen`, `sqliteFake`, `sqliteRun`, `sqliteQuery`, `sqliteExecuteRaw`), typed and not modeled: a reached call stops in the executable oracle with `Sqlite is not modeled by mocore`; `sqliteFake` is spec-only, as the other fake constructors are |
+| `Sqlite.open`, `Sqlite.fake`, `Sqlite.Database.run`, `Sqlite.Database.query`, `Sqlite.Database.execute_raw`, `Sqlite.Database.exec_batch` | prim (`%io.sqliteOpen`, `sqliteFake`, `sqliteRun`, `sqliteQuery`, `sqliteExecuteRaw`, `sqliteExecBatch`), typed and not modeled: a reached call stops in the executable oracle with `Sqlite is not modeled by mocore`; `sqliteFake` is spec-only, as the other fake constructors are |
 | `Files.write_bytes`, `Files.rename`, `Files.open`, `ReadFiles.open`, `Files.read_at`, `Files.write_at`, `Files.size`, `Files.truncate`, `Files.sync`, `Files.lock_shared`, `Files.lock_exclusive`, `Files.unlock` | prim (`%io.writeBytes`, `rename`, `fileOpen`, `readFileOpen`, `fileReadAt`, `fileWriteAt`, `fileSize`, `fileTruncate`, `fileSync`, `fileLockShared`, `fileLockExclusive`, `fileUnlock`), typed and not modeled: a reached call stops in the executable oracle with `Files binary handles are not modeled by mocore` |
 | `Files.walk`, `ReadFiles.walk` | Mo library code in `lib/`, not a Core primitive; lowering supplies recursive calls to `entries` |
 | `FileError`'s text form | Core (`FileError.to_text`) |

@@ -716,12 +716,13 @@ impl HostContext {
                 network::call_network(heap, types, &self.open_connections, op, result_ty, args)
             }
 
-            // Sqlite & Sqlite.Database (7 ops)
+            // Sqlite & Sqlite.Database (8 ops)
             HostOpId::SqliteFake => sqlite::sqlite_fake(heap, result_ty, args.first()),
             HostOpId::SqliteOpen
             | HostOpId::SqliteRun
             | HostOpId::SqliteQuery
             | HostOpId::SqliteExecuteRaw
+            | HostOpId::SqliteExecBatch
             | HostOpId::SqliteStatsRaw
             | HostOpId::SqliteResetStatsRaw => sqlite::call_sqlite(
                 heap,

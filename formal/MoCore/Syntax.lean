@@ -243,6 +243,7 @@ inductive IntOp where
   | saturatingAdd | saturatingSub | saturatingMul
   | toText | toDecimal | toBig | toFloat | toChar | toByte
   | seconds | milliseconds | minutes | hours | days
+  | bitAnd | bitOr | bitXor | bitNot | shl | shr | ushr
   deriving DecidableEq, Repr, Inhabited
 
 /-- Operations on `BigInt`. -/
@@ -268,6 +269,7 @@ but typed like every other primitive). -/
 inductive FloatOp where
   | add | sub | mul | div | rem | neg | abs | sqrt | floor | ceil | round
   | isNan | isInfinite | toDecimal | toText
+  | sin | cos | tan | asin | acos | atan2 | exp | ln | log10 | pow
   deriving DecidableEq, Repr, Inhabited
 
 /-- The types whose order is built in. -/
@@ -300,6 +302,7 @@ inductive TextOp where
   /-- `text.bytes`: the text's UTF-8 encoding. -/
   | bytes
   | quoted
+  | find | rfind | splitOnce | rsplitOnce | slice
   deriving DecidableEq, Repr, Inhabited
 
 /-- Operations on `Bytes`. `decodeUtf8` gives `None` for bytes that aren't
@@ -310,6 +313,8 @@ inductive BytesOp where
   | size | get | decodeUtf8 | slice | join | toHex | fromHex | toBase64url | fromBase64url
   | empty | zeroed | fromList | toList | fromU16Be | fromU32Be | fromI64Be
   | u16BeAt | u32BeAt | i64BeAt | isEmpty | compareSliceAt | dotU16BeBiased | dotU8Biased
+  | concat | find | fromU16Le | fromU32Le | fromI64Le | u16LeAt | u32LeAt | i64LeAt
+  | fromF32Be | fromF32Le | fromF64Be | fromF64Le | f32BeAt | f32LeAt | f64BeAt | f64LeAt
   deriving DecidableEq, Repr, Inhabited
 
 /-- Unicode 16.0 trusted primitives; Core specifies their interface, not tables. -/
@@ -359,7 +364,7 @@ order; it stops if two keys turn out equal (reference 3.8). `ofList` is
 `List.to_map`, in which the later value of a repeated key wins (reference 14). -/
 inductive MapOp where
   | lit (n : Nat)
-  | empty | size | isEmpty | get | has | set | remove | keys | values | entries | ofList
+  | empty | size | isEmpty | get | has | set | remove | keys | values | entries | ofList | take
   deriving DecidableEq, Repr, Inhabited
 
 /-- Operations on `Set(T)`, which keeps insertion order and holds no element
@@ -387,7 +392,7 @@ inductive IoOp where
   | list (ro : Bool) | entries (ro : Bool) | «exists» (ro : Bool) | within (ro : Bool) | readOnly
   | now | sleep | randomInt
   | connect | connectSecure | allowHosts | send | receive
-  | sqliteOpen | sqliteRun | sqliteQuery | sqliteExecuteRaw | sqliteStatsRaw | sqliteResetStatsRaw
+  | sqliteOpen | sqliteRun | sqliteQuery | sqliteExecuteRaw | sqliteExecBatch | sqliteStatsRaw | sqliteResetStatsRaw
   | commandRunRaw | commandWithin | commandAllowPrograms | commandAllowLoopback
   | commandSpawnRaw | commandProcessPid | commandProcessAlive
   | commandProcessKillRaw | commandProcessWaitRaw | commandProcessPollRaw
@@ -447,8 +452,9 @@ def filesCap (ro : Bool) : Ty := .cap (if ro then .readFiles else .files)
 def IntOp.sig : IntOp → List Ty × Ty
   | .add | .sub | .mul | .div | .rem | .min | .max | .pow | .floorDiv | .floorMod
   | .wrappingAdd | .wrappingSub | .wrappingMul
-  | .saturatingAdd | .saturatingSub | .saturatingMul => ([.int, .int], .int)
-  | .neg | .abs => ([.int], .int)
+  | .saturatingAdd | .saturatingSub | .saturatingMul
+  | .bitAnd | .bitOr | .bitXor | .shl | .shr | .ushr => ([.int, .int], .int)
+  | .neg | .abs | .bitNot => ([.int], .int)
   | .checkedAdd | .checkedSub | .checkedMul => ([.int, .int], .option .int)
   | .toText => ([.int], .text)
   | .toDecimal => ([.int], .decimal)
@@ -479,8 +485,9 @@ def DecOp.sig : DecOp → List Ty × Ty
   | .toFloat => ([.decimal], .float)
 
 def FloatOp.sig : FloatOp → List Ty × Ty
-  | .add | .sub | .mul | .div | .rem => ([.float, .float], .float)
-  | .neg | .abs | .sqrt | .floor | .ceil | .round => ([.float], .float)
+  | .add | .sub | .mul | .div | .rem | .atan2 | .pow => ([.float, .float], .float)
+  | .neg | .abs | .sqrt | .floor | .ceil | .round
+  | .sin | .cos | .tan | .asin | .acos | .exp | .ln | .log10 => ([.float], .float)
   | .isNan | .isInfinite => ([.float], .bool)
   | .toDecimal => ([.float], .option .decimal)
   | .toText => ([.float], .text)
@@ -509,6 +516,9 @@ def TextOp.sig : TextOp → List Ty × Ty
   | .toFloat => ([.text], .option .float)
   | .join => ([.list .text, .text], .text)
   | .bytes => ([.text], .bytes)
+  | .find | .rfind => ([.text, .text], .option .int)
+  | .splitOnce | .rsplitOnce => ([.text, .text], .option (.tuple [.text, .text]))
+  | .slice => ([.text, .int, .int], .text)
 
 def BytesOp.sig : BytesOp → List Ty × Ty
   | .size => ([.bytes], .int)
@@ -529,6 +539,13 @@ def BytesOp.sig : BytesOp → List Ty × Ty
   | .isEmpty => ([.bytes], .bool)
   | .compareSliceAt => ([.bytes, .int, .int, .bytes], .option .ordering)
   | .dotU16BeBiased | .dotU8Biased => ([.bytes, .int, .bytes, .int, .int, .int], .option .int)
+  | .concat => ([.bytes, .bytes], .bytes)
+  | .find => ([.bytes, .bytes, .int], .option .int)
+  | .fromU16Le | .fromU32Le | .fromI64Le => ([.int], .bytes)
+  | .u16LeAt | .u32LeAt | .i64LeAt => ([.bytes, .int], .option .int)
+  | .fromF32Be | .fromF32Le | .fromF64Be | .fromF64Le => ([.float], .bytes)
+  | .f32BeAt | .f32LeAt => ([.bytes, .int], .option .float)
+  | .f64BeAt | .f64LeAt => ([.bytes, .int], .option .float)
 
 def RangeOp.sig : RangeOp → List Ty × Ty
   | .make => ([.int, .int], .range)
@@ -586,6 +603,7 @@ def MapOp.sig (k v : Ty) : MapOp → List Ty × Ty
   | .values => ([.map k v], .list v)
   | .entries => ([.map k v], .list (.tuple [k, v]))
   | .ofList => ([.list (.tuple [k, v])], .map k v)
+  | .take => ([.map k v, k], .tuple [.option v, .map k v])
 
 def SetOp.sig (t : Ty) : SetOp → List Ty × Ty
   | .empty => ([], .set t)
@@ -660,6 +678,7 @@ def IoOp.sig : IoOp → List Ty × Ty
   | .sqliteQuery => ([.cap .database, .text, .list .sqliteValue], .result .sqliteRows .sqliteError)
   | .sqliteExecuteRaw =>
     ([.cap .database, .text, .list .sqliteValue], .result (.tuple [.int, .int]) .sqliteError)
+  | .sqliteExecBatch => ([.cap .database, .text], .result .unit .sqliteError)
   | .sqliteStatsRaw => ([.cap .database], .tuple [.int, .int, .list .text])
   | .sqliteResetStatsRaw => ([.cap .database], .unit)
   | .commandRunRaw =>

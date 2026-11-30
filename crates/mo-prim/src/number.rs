@@ -275,6 +275,33 @@ pub fn call(
             }
             Ok(Value::Int(if prim == PrimId::IntFloorDiv { q } else { r }))
         }
+        PrimId::IntBitAnd => Ok(Value::Int(args[0].as_int() & args[1].as_int())),
+        PrimId::IntBitOr => Ok(Value::Int(args[0].as_int() | args[1].as_int())),
+        PrimId::IntBitXor => Ok(Value::Int(args[0].as_int() ^ args[1].as_int())),
+        PrimId::IntBitNot => Ok(Value::Int(!args[0].as_int())),
+        PrimId::IntShl | PrimId::IntShr | PrimId::IntUshr => {
+            let a = args[0].as_int();
+            let n = args[1].as_int();
+            let name = match prim {
+                PrimId::IntShl => "shl",
+                PrimId::IntShr => "shr",
+                _ => "ushr",
+            };
+            if !(0..=63).contains(&n) {
+                return Err(PrimError::Outside(match name {
+                    "shl" => "Int.shl with a shift count outside 0 to 63",
+                    "shr" => "Int.shr with a shift count outside 0 to 63",
+                    _ => "Int.ushr with a shift count outside 0 to 63",
+                }));
+            }
+            let shift = n as u32;
+            let out = match prim {
+                PrimId::IntShl => ((a as u64) << shift) as i64,
+                PrimId::IntShr => a >> shift,
+                _ => ((a as u64) >> shift) as i64,
+            };
+            Ok(Value::Int(out))
+        }
         PrimId::IntWrappingAdd => Ok(Value::Int(args[0].as_int().wrapping_add(args[1].as_int()))),
         PrimId::IntWrappingSub => Ok(Value::Int(args[0].as_int().wrapping_sub(args[1].as_int()))),
         PrimId::IntWrappingMul => Ok(Value::Int(args[0].as_int().wrapping_mul(args[1].as_int()))),
@@ -446,7 +473,15 @@ pub fn call(
         | PrimId::FloatFloor
         | PrimId::FloatCeil
         | PrimId::FloatRound
-        | PrimId::FloatSqrt => {
+        | PrimId::FloatSqrt
+        | PrimId::FloatSin
+        | PrimId::FloatCos
+        | PrimId::FloatTan
+        | PrimId::FloatAsin
+        | PrimId::FloatAcos
+        | PrimId::FloatExp
+        | PrimId::FloatLn
+        | PrimId::FloatLog10 => {
             let a = args[0].as_float();
             let mut r = match prim {
                 PrimId::FloatAbs => a.abs(),
@@ -454,7 +489,28 @@ pub fn call(
                 PrimId::FloatCeil => a.ceil(),
                 PrimId::FloatRound => a.round(),
                 PrimId::FloatSqrt => a.sqrt(),
+                PrimId::FloatSin => a.sin(),
+                PrimId::FloatCos => a.cos(),
+                PrimId::FloatTan => a.tan(),
+                PrimId::FloatAsin => a.asin(),
+                PrimId::FloatAcos => a.acos(),
+                PrimId::FloatExp => a.exp(),
+                PrimId::FloatLn => a.ln(),
+                PrimId::FloatLog10 => a.log10(),
                 _ => unreachable!(),
+            };
+            if r.is_nan() {
+                r = canonical_nan();
+            }
+            Ok(Value::Float(r))
+        }
+        PrimId::FloatAtan2 | PrimId::FloatPow => {
+            let a = args[0].as_float();
+            let b = args[1].as_float();
+            let mut r = if prim == PrimId::FloatAtan2 {
+                a.atan2(b)
+            } else {
+                a.powf(b)
             };
             if r.is_nan() {
                 r = canonical_nan();

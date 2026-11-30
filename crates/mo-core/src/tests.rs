@@ -488,28 +488,28 @@ fn test_operations() {
 fn test_normalization() {
     round_trip_bytes(
         CoreTextKind::Literal,
-        b"; before\r\n(core\t0.11(text\"\\u{000000}\\u{00000A}\\u{00007F}\\u{01F600}e\xcc\x81\")); after",
-        "(core 0.11 (text \"\\u{0}\\n\\u{7f}😀e\u{0301}\"))\n".as_bytes(),
+        b"; before\r\n(core\t0.12(text\"\\u{000000}\\u{00000A}\\u{00007F}\\u{01F600}e\xcc\x81\")); after",
+        "(core 0.12 (text \"\\u{0}\\n\\u{7f}😀e\u{0301}\"))\n".as_bytes(),
     );
     round_trip_bytes(
         CoreTextKind::Literal,
-        b"(core 0.11(bytes(-0000 00000255 -00123456789012345678901234567890)))",
-        b"(core 0.11 (bytes (0 255 -123456789012345678901234567890)))\n",
+        b"(core 0.12(bytes(-0000 00000255 -00123456789012345678901234567890)))",
+        b"(core 0.12 (bytes (0 255 -123456789012345678901234567890)))\n",
     );
     round_trip_bytes(
         CoreTextKind::Literal,
-        b"(core 0.11(float 0x7FF800000000ABCD))",
-        b"(core 0.11 (float 0x7ff800000000abcd))\n",
+        b"(core 0.12(float 0x7FF800000000ABCD))",
+        b"(core 0.12 (float 0x7ff800000000abcd))\n",
     );
     round_trip_bytes(
         CoreTextKind::Expr,
-        b"(core 0.11 (proj(var\"v\") -000))",
-        b"(core 0.11 (proj (var \"v\") 0))\n",
+        b"(core 0.12 (proj(var\"v\") -000))",
+        b"(core 0.12 (proj (var \"v\") 0))\n",
     );
     round_trip_bytes(
         CoreTextKind::Value,
-        b"(core 0.11(cap(files)(some\"notes\")(some -000)))",
-        b"(core 0.11 (cap (files) (some \"notes\") (some 0)))\n",
+        b"(core 0.12(cap(files)(some\"notes\")(some -000)))",
+        b"(core 0.12 (cap (files) (some \"notes\") (some 0)))\n",
     );
 }
 
@@ -519,62 +519,62 @@ fn test_malformed() {
         (CoreTextKind::Literal, "", ErrorCode::CoreSyntax),
         (
             CoreTextKind::Literal,
-            "(core 0.11 (unit)",
+            "(core 0.12 (unit)",
             ErrorCode::CoreSyntax,
         ),
         (
             CoreTextKind::Literal,
-            "(core 0.11 (unit)))",
+            "(core 0.12 (unit)))",
             ErrorCode::CoreSyntax,
         ),
         (
             CoreTextKind::Literal,
-            "(core 0.11 (unit)) (unit)",
+            "(core 0.12 (unit)) (unit)",
             ErrorCode::CoreSyntax,
         ),
         (
             CoreTextKind::Literal,
-            "(core 0.11 (text \"a",
+            "(core 0.12 (text \"a",
             ErrorCode::CoreSyntax,
         ),
         (
             CoreTextKind::Literal,
-            "(core 0.11 (text \"\\q\"))",
+            "(core 0.12 (text \"\\q\"))",
             ErrorCode::CoreEscape,
         ),
         (
             CoreTextKind::Literal,
-            "(core 0.11 (text \"\\u{}\"))",
+            "(core 0.12 (text \"\\u{}\"))",
             ErrorCode::CoreEscape,
         ),
         (
             CoreTextKind::Literal,
-            "(core 0.11 (text \"\\u{0000000}\"))",
+            "(core 0.12 (text \"\\u{0000000}\"))",
             ErrorCode::CoreEscape,
         ),
         (
             CoreTextKind::Literal,
-            "(core 0.11 (text \"\\u{xyz}\"))",
+            "(core 0.12 (text \"\\u{xyz}\"))",
             ErrorCode::CoreEscape,
         ),
         (
             CoreTextKind::Literal,
-            "(core 0.11 (text \"\\u{D800}\"))",
+            "(core 0.12 (text \"\\u{D800}\"))",
             ErrorCode::CoreEscape,
         ),
         (
             CoreTextKind::Literal,
-            "(core 0.11 (text \"\\u{110000}\"))",
+            "(core 0.12 (text \"\\u{110000}\"))",
             ErrorCode::CoreEscape,
         ),
         (
             CoreTextKind::Literal,
-            "(core 0.11 (text \"raw\ncontrol\"))",
+            "(core 0.12 (text \"raw\ncontrol\"))",
             ErrorCode::CoreEscape,
         ),
         (
             CoreTextKind::Literal,
-            "(core 0.11 (text \"raw\x7fcontrol\"))",
+            "(core 0.12 (text \"raw\x7fcontrol\"))",
             ErrorCode::CoreEscape,
         ),
         (
@@ -634,227 +634,227 @@ fn test_malformed() {
         ),
         (
             CoreTextKind::Literal,
-            "(core 0.11 (Unit))",
+            "(core 0.12 (Unit))",
             ErrorCode::CoreConstructor,
         ),
         (
             CoreTextKind::Literal,
-            "(core 0.11 (unit extra))",
+            "(core 0.12 (unit extra))",
             ErrorCode::CoreArity,
         ),
         (
             CoreTextKind::Literal,
-            "(core 0.11 (text name))",
+            "(core 0.12 (text name))",
             ErrorCode::CoreField,
         ),
         (
             CoreTextKind::Literal,
-            "(core 0.11 (bool True))",
+            "(core 0.12 (bool True))",
             ErrorCode::CoreField,
         ),
         (
             CoreTextKind::Literal,
-            "(core 0.11 (int +1))",
+            "(core 0.12 (int +1))",
             ErrorCode::CoreNumber,
         ),
         (
             CoreTextKind::Literal,
-            "(core 0.11 (int -))",
+            "(core 0.12 (int -))",
             ErrorCode::CoreNumber,
         ),
         (
             CoreTextKind::Literal,
-            "(core 0.11 (int 1_000))",
+            "(core 0.12 (int 1_000))",
             ErrorCode::CoreNumber,
         ),
         (
             CoreTextKind::Literal,
-            "(core 0.11 (int １２))",
+            "(core 0.12 (int １２))",
             ErrorCode::CoreNumber,
         ),
         (
             CoreTextKind::Literal,
-            "(core 0.11 (float 0X8000000000000000))",
+            "(core 0.12 (float 0X8000000000000000))",
             ErrorCode::CoreNumber,
         ),
         (
             CoreTextKind::Literal,
-            "(core 0.11 (float 0x800000000000000))",
+            "(core 0.12 (float 0x800000000000000))",
             ErrorCode::CoreNumber,
         ),
         (
             CoreTextKind::Literal,
-            "(core 0.11 (float 0x800000000000000g))",
+            "(core 0.12 (float 0x800000000000000g))",
             ErrorCode::CoreNumber,
         ),
         (
             CoreTextKind::Literal,
-            "(core 0.11 (char \"\"))",
+            "(core 0.12 (char \"\"))",
             ErrorCode::CoreCharacter,
         ),
         (
             CoreTextKind::Literal,
-            "(core 0.11 (char \"ab\"))",
+            "(core 0.12 (char \"ab\"))",
             ErrorCode::CoreCharacter,
         ),
         (
             CoreTextKind::Literal,
-            "(core 0.11 (bytes 0))",
+            "(core 0.12 (bytes 0))",
             ErrorCode::CoreField,
         ),
         (
             CoreTextKind::Expr,
-            "(core 0.11 (proj (var \"x\") -1))",
+            "(core 0.12 (proj (var \"x\") -1))",
             ErrorCode::CoreNumber,
         ),
         (
             CoreTextKind::Primitive,
-            "(core 0.11 (int add))",
+            "(core 0.12 (int add))",
             ErrorCode::CoreField,
         ),
         (
             CoreTextKind::Primitive,
-            "(core 0.11 (big (checkedAdd)))",
+            "(core 0.12 (big (checkedAdd)))",
             ErrorCode::CoreConstructor,
         ),
         (
             CoreTextKind::Primitive,
-            "(core 0.11 (io (consoleFake true)))",
+            "(core 0.12 (io (consoleFake true)))",
             ErrorCode::CoreArity,
         ),
         (
             CoreTextKind::Primitive,
-            "(core 0.11 (io (consolefake)))",
+            "(core 0.12 (io (consolefake)))",
             ErrorCode::CoreConstructor,
         ),
         (
             CoreTextKind::Primitive,
-            "(core 0.11 (unicode16 (normalizeNFC)))",
+            "(core 0.12 (unicode16 (normalizeNFC)))",
             ErrorCode::CoreConstructor,
         ),
         (
             CoreTextKind::Primitive,
-            "(core 0.11 (unicode16 (graphemes true)))",
+            "(core 0.12 (unicode16 (graphemes true)))",
             ErrorCode::CoreArity,
         ),
         (
             CoreTextKind::Primitive,
-            "(core 0.11 (io (entries)))",
+            "(core 0.12 (io (entries)))",
             ErrorCode::CoreArity,
         ),
         (
             CoreTextKind::Primitive,
-            "(core 0.11 (io (makeFolder true)))",
+            "(core 0.12 (io (makeFolder true)))",
             ErrorCode::CoreArity,
         ),
         (
             CoreTextKind::Value,
-            "(core 0.11 (map (((int 1)))))",
+            "(core 0.12 (map (((int 1)))))",
             ErrorCode::CoreArity,
         ),
         (
             CoreTextKind::Outcome,
-            "(core 0.11 (outOfFuel (World () () () () () () 0 0 ())))",
+            "(core 0.12 (outOfFuel (World () () () () () () 0 0 ())))",
             ErrorCode::CoreArity,
         ),
         (
             CoreTextKind::Program,
-            "(core 0.11 (Program () () \"main\"))",
+            "(core 0.12 (Program () () \"main\"))",
             ErrorCode::CoreArity,
         ),
         (
             CoreTextKind::Program,
-            "(core 0.11 (Program () () () \"main\"))",
+            "(core 0.12 (Program () () () \"main\"))",
             ErrorCode::CoreArity,
         ),
         (
             CoreTextKind::Value,
-            "(core 0.11 (cap (files) \"notes\" (none)))",
+            "(core 0.12 (cap (files) \"notes\" (none)))",
             ErrorCode::CoreField,
         ),
         (
             CoreTextKind::Value,
-            "(core 0.11 (cap (files) (some \"notes\")))",
+            "(core 0.12 (cap (files) (some \"notes\")))",
             ErrorCode::CoreArity,
         ),
         (
             CoreTextKind::Value,
-            "(core 0.11 (cap (files) (none) (some -1)))",
+            "(core 0.12 (cap (files) (none) (some -1)))",
             ErrorCode::CoreNumber,
         ),
         (
             CoreTextKind::Value,
-            "(core 0.11 (cap (files) (none) (some \"0\")))",
+            "(core 0.12 (cap (files) (none) (some \"0\")))",
             ErrorCode::CoreNumber,
         ),
         (
             CoreTextKind::Value,
-            "(core 0.11 (cap (files) (some 2) (none)))",
+            "(core 0.12 (cap (files) (some 2) (none)))",
             ErrorCode::CoreField,
         ),
         (
             CoreTextKind::Value,
-            "(core 0.11 (cap (files) (none) (none 0)))",
+            "(core 0.12 (cap (files) (none) (none 0)))",
             ErrorCode::CoreArity,
         ),
         (
             CoreTextKind::World,
-            "(core 0.11 (World () () () () () () 0 0))",
+            "(core 0.12 (World () () () () () () 0 0))",
             ErrorCode::CoreArity,
         ),
         (
             CoreTextKind::World,
-            "(core 0.11 (World () () () () () () 0 0 () ()))",
+            "(core 0.12 (World () () () () () () 0 0 () ()))",
             ErrorCode::CoreField,
         ),
         (
             CoreTextKind::CapState,
-            "(core 0.11 (CapState () () () () () () 0))",
+            "(core 0.12 (CapState () () () () () () 0))",
             ErrorCode::CoreArity,
         ),
         (
             CoreTextKind::CapState,
-            "(core 0.11 (CapState () () () () () () 0 0))",
+            "(core 0.12 (CapState () () () () () () 0 0))",
             ErrorCode::CoreArity,
         ),
         (
             CoreTextKind::CapState,
-            "(core 0.11 (CapState () () () () () () 0 -1 ()))",
+            "(core 0.12 (CapState () () () () () () 0 -1 ()))",
             ErrorCode::CoreField,
         ),
         (
             CoreTextKind::RandomState,
-            "(core 0.11 (RandomState 0x0000000000000001))",
+            "(core 0.12 (RandomState 0x0000000000000001))",
             ErrorCode::CoreArity,
         ),
         (
             CoreTextKind::RandomState,
-            "(core 0.11 (RandomState 0 1 2 3))",
+            "(core 0.12 (RandomState 0 1 2 3))",
             ErrorCode::CoreNumber,
         ),
         (
             CoreTextKind::RandomState,
-            "(core 0.11 (RandomState 0x0000000000000001 0x0000000000000002 0x0000000000000003 0x10000000000000000))",
+            "(core 0.12 (RandomState 0x0000000000000001 0x0000000000000002 0x0000000000000003 0x10000000000000000))",
             ErrorCode::CoreNumber,
         ),
         (
             CoreTextKind::Bug,
-            "(core 0.11 (fileFolderConflict))",
+            "(core 0.12 (fileFolderConflict))",
             ErrorCode::CoreArity,
         ),
         (
             CoreTextKind::Bug,
-            "(core 0.11 (fileFolderConflict a))",
+            "(core 0.12 (fileFolderConflict a))",
             ErrorCode::CoreField,
         ),
         (
             CoreTextKind::Effects,
-            "(core 0.11 (effects () () () ()))",
+            "(core 0.12 (effects () () () ()))",
             ErrorCode::CoreArity,
         ),
         (
             CoreTextKind::Effects,
-            "(core 0.11 (effects () () () (3) ()))",
+            "(core 0.12 (effects () () () (3) ()))",
             ErrorCode::CoreField,
         ),
     ];
@@ -1003,7 +1003,7 @@ fn test_metadata_and_mutations() {
 
 #[test]
 fn test_typed_fields() {
-    let text = "(core 0.11 (Run (Program ((DataDecl \"D\" ((Ctor \"C\" ((\"field\" (byte))))))) \
+    let text = "(core 0.12 (Run (Program ((DataDecl \"D\" ((Ctor \"C\" ((\"field\" (byte))))))) \
         ((FunDecl \"f\" ((\"x\" (int))) (text) (join \"j\" ((\"y\" (byte))) \
         (call \"g\" ((var \"y\"))) (jump \"j\" ((lit (byte 7))))) \"Module\" (promise) 123)) \
         ((ConstDecl \"K\" (bool) (lit (bool true)))) \"f\" (noSource)) \
@@ -1076,7 +1076,7 @@ fn test_typed_fields() {
     ));
     assert_eq!(run.fuel.digits, "31");
 
-    let prim_text = "(core 0.11 (map (text) (int) (lit 27)))";
+    let prim_text = "(core 0.12 (map (text) (int) (lit 27)))";
     let prim_doc =
         parse_document(CoreTextKind::Primitive, prim_text.as_bytes(), &mut diags).unwrap();
     let (key, value, op) = match prim_doc.value {
@@ -1146,14 +1146,14 @@ fn test_limits_and_cyclic_print() {
     );
 
     // Embedded NUL in string round-trips.
-    let nul_prog = b"(core 0.11 (Program () () () \"a\\u{0}b\" (noSource)))";
+    let nul_prog = b"(core 0.12 (Program () () () \"a\\u{0}b\" (noSource)))";
     let mut diags = DiagBag::new();
     let parsed = parse_program(nul_prog, &mut diags).unwrap();
     assert_eq!(parsed.value.entry.as_bytes(), b"a\0b");
     let printed = print_program(&parsed.arena, &parsed.value).unwrap();
     assert_eq!(
         printed,
-        "(core 0.11 (Program () () () \"a\\u{0}b\" (noSource)))\n"
+        "(core 0.12 (Program () () () \"a\\u{0}b\" (noSource)))\n"
     );
 
     // Cyclic type in arena is refused by printer.

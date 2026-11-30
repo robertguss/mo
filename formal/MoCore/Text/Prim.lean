@@ -12,7 +12,9 @@ def intOps : List (String × IntOp) :=
    ("saturatingSub", .saturatingSub), ("saturatingMul", .saturatingMul), ("toText", .toText),
    ("toDecimal", .toDecimal), ("toBig", .toBig), ("toFloat", .toFloat), ("toChar", .toChar),
    ("toByte", .toByte), ("seconds", .seconds), ("milliseconds", .milliseconds),
-   ("minutes", .minutes), ("hours", .hours), ("days", .days)]
+   ("minutes", .minutes), ("hours", .hours), ("days", .days),
+   ("bitAnd", .bitAnd), ("bitOr", .bitOr), ("bitXor", .bitXor), ("bitNot", .bitNot),
+   ("shl", .shl), ("shr", .shr), ("ushr", .ushr)]
 def bigOps : List (String × BigOp) :=
   [("add", .add), ("sub", .sub), ("mul", .mul), ("div", .div), ("rem", .rem),
    ("neg", .neg), ("abs", .abs), ("min", .min), ("max", .max), ("pow", .pow),
@@ -25,7 +27,9 @@ def decOps : List (String × DecOp) :=
 def floatOps : List (String × FloatOp) :=
   [("add", .add), ("sub", .sub), ("mul", .mul), ("div", .div), ("rem", .rem), ("neg", .neg), ("abs", .abs),
    ("sqrt", .sqrt), ("floor", .floor), ("ceil", .ceil), ("round", .round),
-   ("isNan", .isNan), ("isInfinite", .isInfinite), ("toDecimal", .toDecimal), ("toText", .toText)]
+   ("isNan", .isNan), ("isInfinite", .isInfinite), ("toDecimal", .toDecimal), ("toText", .toText),
+   ("sin", .sin), ("cos", .cos), ("tan", .tan), ("asin", .asin), ("acos", .acos),
+   ("atan2", .atan2), ("exp", .exp), ("ln", .ln), ("log10", .log10), ("pow", .pow)]
 def bases : List (String × Base) :=
   [("int", .int), ("bigInt", .bigInt), ("byte", .byte), ("decimal", .decimal),
    ("float", .float), ("bool", .bool), ("char", .char), ("text", .text),
@@ -42,7 +46,9 @@ def textOps : List (String × TextOp) :=
    ("dropPrefix", .dropPrefix), ("dropSuffix", .dropSuffix), ("replace", .replace),
    ("repeat", .«repeat»), ("padLeft", .padLeft), ("padRight", .padRight), ("lower", .lower),
    ("upper", .upper), ("toInt", .toInt), ("toDecimal", .toDecimal), ("toFloat", .toFloat),
-   ("join", .join), ("bytes", .bytes), ("quoted", .quoted)]
+   ("join", .join), ("bytes", .bytes), ("quoted", .quoted),
+   ("find", .find), ("rfind", .rfind), ("splitOnce", .splitOnce), ("rsplitOnce", .rsplitOnce),
+   ("slice", .slice)]
 def bytesOps : List (String × BytesOp) :=
   [("size", .size), ("get", .get), ("decodeUtf8", .decodeUtf8), ("slice", .slice), ("join", .join),
    ("toHex", .toHex), ("fromHex", .fromHex), ("toBase64url", .toBase64url),
@@ -51,7 +57,12 @@ def bytesOps : List (String × BytesOp) :=
    ("fromU32Be", .fromU32Be), ("fromI64Be", .fromI64Be), ("u16BeAt", .u16BeAt),
    ("u32BeAt", .u32BeAt), ("i64BeAt", .i64BeAt), ("isEmpty", .isEmpty),
    ("compareSliceAt", .compareSliceAt), ("dotU16BeBiased", .dotU16BeBiased),
-   ("dotU8Biased", .dotU8Biased)]
+   ("dotU8Biased", .dotU8Biased), ("concat", .concat), ("find", .find),
+   ("fromU16Le", .fromU16Le), ("fromU32Le", .fromU32Le), ("fromI64Le", .fromI64Le),
+   ("u16LeAt", .u16LeAt), ("u32LeAt", .u32LeAt), ("i64LeAt", .i64LeAt),
+   ("fromF32Be", .fromF32Be), ("fromF32Le", .fromF32Le), ("fromF64Be", .fromF64Be),
+   ("fromF64Le", .fromF64Le), ("f32BeAt", .f32BeAt), ("f32LeAt", .f32LeAt),
+   ("f64BeAt", .f64BeAt), ("f64LeAt", .f64LeAt)]
 def unicodeOps : List (String × UnicodeOp) :=
   [("graphemes", .graphemes), ("displayWidth", .displayWidth), ("normalizeNfc", .normalizeNfc),
    ("lowercase", .lowercase), ("uppercase", .uppercase), ("letter", .letter), ("digit", .digit)]
@@ -77,7 +88,7 @@ def setOps : List (String × SetOp) :=
 def mapOps : List (String × MapOp) :=
   [("empty", .empty), ("size", .size), ("isEmpty", .isEmpty), ("get", .get), ("has", .has),
    ("set", .set), ("remove", .remove), ("keys", .keys), ("values", .values), ("entries", .entries),
-   ("ofList", .ofList)]
+   ("ofList", .ofList), ("take", .take)]
 
 def listOut : ListOp → Sexp
   | .lit n => tag "lit" [natural n]
@@ -119,7 +130,7 @@ def ioOps : List (String × IoOp) :=
    ("connect", .connect), ("connectSecure", .connectSecure), ("send", .send), ("receive", .receive),
    ("networkFake", .networkFake), ("allowHosts", .allowHosts), ("sqliteOpen", .sqliteOpen),
    ("sqliteFake", .sqliteFake), ("sqliteRun", .sqliteRun), ("sqliteQuery", .sqliteQuery),
-   ("sqliteExecuteRaw", .sqliteExecuteRaw),
+   ("sqliteExecuteRaw", .sqliteExecuteRaw), ("sqliteExecBatch", .sqliteExecBatch),
    ("commandRunRaw", .commandRunRaw), ("commandWithin", .commandWithin),
    ("commandAllowPrograms", .commandAllowPrograms), ("commandFake", .commandFake),
    ("secureRandomBytes", .secureRandomBytes), ("secureRandomSeeded", .secureRandomSeeded),

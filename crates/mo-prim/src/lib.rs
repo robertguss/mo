@@ -83,6 +83,13 @@ pub fn call(
         | PrimId::IntMinutes
         | PrimId::IntHours
         | PrimId::IntDays
+        | PrimId::IntBitAnd
+        | PrimId::IntBitOr
+        | PrimId::IntBitXor
+        | PrimId::IntBitNot
+        | PrimId::IntShl
+        | PrimId::IntShr
+        | PrimId::IntUshr
         | PrimId::ByteToInt
         | PrimId::ByteToText
         | PrimId::DecimalAbs
@@ -104,6 +111,16 @@ pub fn call(
         | PrimId::FloatIsInfinite
         | PrimId::FloatToDecimal
         | PrimId::FloatToText
+        | PrimId::FloatSin
+        | PrimId::FloatCos
+        | PrimId::FloatTan
+        | PrimId::FloatAsin
+        | PrimId::FloatAcos
+        | PrimId::FloatAtan2
+        | PrimId::FloatExp
+        | PrimId::FloatLn
+        | PrimId::FloatLog10
+        | PrimId::FloatPow
         | PrimId::TimeCheckedAdd
         | PrimId::TimeToText
         | PrimId::TimeParse
@@ -141,6 +158,11 @@ pub fn call(
         | PrimId::TextToFloat
         | PrimId::TextFromChars
         | PrimId::TextQuoted
+        | PrimId::TextFind
+        | PrimId::TextRfind
+        | PrimId::TextSplitOnce
+        | PrimId::TextRsplitOnce
+        | PrimId::TextSlice
         | PrimId::TextStructural
         | PrimId::CharCode
         | PrimId::CharIsAsciiDigit
@@ -173,7 +195,23 @@ pub fn call(
         | PrimId::BytesIsEmpty
         | PrimId::BytesCompareSliceAt
         | PrimId::BytesDotU16BeBiased
-        | PrimId::BytesDotU8Biased => text::call(heap, types, prim, params, result_ty, args),
+        | PrimId::BytesDotU8Biased
+        | PrimId::BytesConcat
+        | PrimId::BytesFind
+        | PrimId::BytesFromU16Le
+        | PrimId::BytesFromU32Le
+        | PrimId::BytesFromI64Le
+        | PrimId::BytesU16LeAt
+        | PrimId::BytesU32LeAt
+        | PrimId::BytesI64LeAt
+        | PrimId::BytesFromF32Be
+        | PrimId::BytesFromF32Le
+        | PrimId::BytesFromF64Be
+        | PrimId::BytesFromF64Le
+        | PrimId::BytesF32BeAt
+        | PrimId::BytesF32LeAt
+        | PrimId::BytesF64BeAt
+        | PrimId::BytesF64LeAt => text::call(heap, types, prim, params, result_ty, args),
 
         // List, Map, Set, Range
         PrimId::ListEmpty
@@ -209,6 +247,7 @@ pub fn call(
         | PrimId::MapKeys
         | PrimId::MapValues
         | PrimId::MapEntries
+        | PrimId::MapTake
         | PrimId::SetEmpty
         | PrimId::SetSize
         | PrimId::SetIsEmpty

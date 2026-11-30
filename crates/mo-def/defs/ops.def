@@ -12,7 +12,9 @@
     X(SATURATING_SUB, "saturatingSub") X(SATURATING_MUL, "saturatingMul") X(TO_TEXT, "toText") \
     X(TO_DECIMAL, "toDecimal") X(TO_BIG, "toBig") X(TO_FLOAT, "toFloat") X(TO_CHAR, "toChar") \
     X(TO_BYTE, "toByte") X(SECONDS, "seconds") X(MILLISECONDS, "milliseconds") \
-    X(MINUTES, "minutes") X(HOURS, "hours") X(DAYS, "days")
+    X(MINUTES, "minutes") X(HOURS, "hours") X(DAYS, "days") \
+    X(BIT_AND, "bitAnd") X(BIT_OR, "bitOr") X(BIT_XOR, "bitXor") X(BIT_NOT, "bitNot") \
+    X(SHL, "shl") X(SHR, "shr") X(USHR, "ushr")
 #define MO_CORE_BIG_OPS(X) \
     X(ADD, "add") X(SUB, "sub") X(MUL, "mul") X(DIV, "div") X(REM, "rem") X(NEG, "neg") \
     X(ABS, "abs") X(MIN, "min") X(MAX, "max") X(POW, "pow") X(FLOOR_DIV, "floorDiv") \
@@ -26,7 +28,9 @@
 #define MO_CORE_FLOAT_OPS(X) \
     X(ADD, "add") X(SUB, "sub") X(MUL, "mul") X(DIV, "div") X(REM, "rem") X(NEG, "neg") X(ABS, "abs") \
     X(SQRT, "sqrt") X(FLOOR, "floor") X(CEIL, "ceil") X(ROUND, "round") X(IS_NAN, "isNan") \
-    X(IS_INFINITE, "isInfinite") X(TO_DECIMAL, "toDecimal") X(TO_TEXT, "toText")
+    X(IS_INFINITE, "isInfinite") X(TO_DECIMAL, "toDecimal") X(TO_TEXT, "toText") \
+    X(SIN, "sin") X(COS, "cos") X(TAN, "tan") X(ASIN, "asin") X(ACOS, "acos") \
+    X(ATAN2, "atan2") X(EXP, "exp") X(LN, "ln") X(LOG10, "log10") X(POW, "pow")
 #define MO_CORE_BASES(X) \
     X(INT, "int") X(BIG_INT, "bigInt") X(BYTE, "byte") X(DECIMAL, "decimal") X(FLOAT, "float") \
     X(BOOL, "bool") X(CHAR, "char") X(TEXT, "text") X(BYTES, "bytes") X(TIME, "time") \
@@ -44,7 +48,9 @@
     X(DROP_PREFIX, "dropPrefix") X(DROP_SUFFIX, "dropSuffix") X(REPLACE, "replace") \
     X(REPEAT, "repeat") X(PAD_LEFT, "padLeft") X(PAD_RIGHT, "padRight") X(LOWER, "lower") \
     X(UPPER, "upper") X(TO_INT, "toInt") X(TO_DECIMAL, "toDecimal") X(TO_FLOAT, "toFloat") \
-    X(JOIN, "join") X(BYTES, "bytes") X(QUOTED, "quoted")
+    X(JOIN, "join") X(BYTES, "bytes") X(QUOTED, "quoted") \
+    X(FIND, "find") X(RFIND, "rfind") X(SPLIT_ONCE, "splitOnce") \
+    X(RSPLIT_ONCE, "rsplitOnce") X(SLICE, "slice")
 #define MO_CORE_BYTES_OPS(X) \
     X(SIZE, "size") X(GET, "get") X(DECODE_UTF8, "decodeUtf8") X(SLICE, "slice") X(JOIN, "join") \
     X(TO_HEX, "toHex") X(FROM_HEX, "fromHex") X(TO_BASE64URL, "toBase64url") \
@@ -53,7 +59,13 @@
     X(FROM_U32_BE, "fromU32Be") X(FROM_I64_BE, "fromI64Be") X(U16_BE_AT, "u16BeAt") \
     X(U32_BE_AT, "u32BeAt") X(I64_BE_AT, "i64BeAt") X(IS_EMPTY, "isEmpty") \
     X(COMPARE_SLICE_AT, "compareSliceAt") X(DOT_U16_BE_BIASED, "dotU16BeBiased") \
-    X(DOT_U8_BIASED, "dotU8Biased")
+    X(DOT_U8_BIASED, "dotU8Biased") X(CONCAT, "concat") X(FIND, "find") \
+    X(FROM_U16_LE, "fromU16Le") X(FROM_U32_LE, "fromU32Le") X(FROM_I64_LE, "fromI64Le") \
+    X(U16_LE_AT, "u16LeAt") X(U32_LE_AT, "u32LeAt") X(I64_LE_AT, "i64LeAt") \
+    X(FROM_F32_BE, "fromF32Be") X(FROM_F32_LE, "fromF32Le") \
+    X(FROM_F64_BE, "fromF64Be") X(FROM_F64_LE, "fromF64Le") \
+    X(F32_BE_AT, "f32BeAt") X(F32_LE_AT, "f32LeAt") \
+    X(F64_BE_AT, "f64BeAt") X(F64_LE_AT, "f64LeAt")
 #define MO_CORE_UNICODE_OPS(X) \
     X(GRAPHEMES, "graphemes") X(DISPLAY_WIDTH, "displayWidth") X(NORMALIZE_NFC, "normalizeNfc") \
     X(LOWERCASE, "lowercase") X(UPPERCASE, "uppercase") X(LETTER, "letter") X(DIGIT, "digit")
@@ -80,7 +92,7 @@
 #define MO_CORE_MAP_OPS(X) \
     X(EMPTY, "empty") X(SIZE, "size") X(IS_EMPTY, "isEmpty") X(GET, "get") X(HAS, "has") \
     X(SET, "set") X(REMOVE, "remove") X(KEYS, "keys") X(VALUES, "values") X(ENTRIES, "entries") \
-    X(OF_LIST, "ofList")
+    X(OF_LIST, "ofList") X(TAKE, "take")
 #define MO_CORE_SET_OPS(X) \
     X(EMPTY, "empty") X(SIZE, "size") X(IS_EMPTY, "isEmpty") X(HAS, "has") X(ADD, "add") \
     X(REMOVE, "remove") X(UNION, "union") X(INTERSECTION, "intersection") \
@@ -121,5 +133,5 @@
     X(DISPLAY_CLOSE, "displayClose") X(DISPLAY_RENDER_PNG_RAW, "displayRenderPngRaw") \
     X(DISPLAY_FAKE_RAW, "displayFakeRaw") X(DISPLAY_FILE_DIALOG_RAW, "displayFileDialogRaw") \
     X(DISPLAY_SET_MENU_RAW, "displaySetMenuRaw") X(DISPLAY_LOAD_FONT_RAW, "displayLoadFontRaw") \
-    X(DISPLAY_FAKE_DIALOGS_RAW, "displayFakeDialogsRaw")
+    X(DISPLAY_FAKE_DIALOGS_RAW, "displayFakeDialogsRaw") X(SQLITE_EXEC_BATCH, "sqliteExecBatch")
 // clang-format on

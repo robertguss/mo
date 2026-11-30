@@ -130,7 +130,7 @@ fn all_core_fixtures_compile_deterministically_and_verify() {
 #[test]
 fn borrow_inference_and_perceus_reuse_verify_and_execute() {
     // Recursive binary tree/list mapping exercises Perceus RESET + REUSE + borrow inference.
-    let src = r#"(core 0.11
+    let src = r#"(core 0.12
   (Program
     ((DataDecl "Node"
        ((Ctor "Nil" ())
@@ -206,7 +206,7 @@ fn borrow_inference_and_perceus_reuse_verify_and_execute() {
 
 #[test]
 fn joins_closures_uncons_and_range_to_text_execute() {
-    let src = r#"(core 0.11
+    let src = r#"(core 0.12
   (Program
     ()
     ((FunDecl "main" () (text)
@@ -684,7 +684,7 @@ fn codegen_internal_error_codes_and_entry_refusal() {
     };
 
     // E1200 (CodegenEntry): two distinct Core functions whose runtime names collide.
-    let src = r#"(core 0.11 (Program () ((FunDecl "a.b" () (int) (lit (int 1)) "M" (function) 0) (FunDecl "b" () (int) (lit (int 2)) "M.a" (function) 0)) () "a.b" (noSource)))"#;
+    let src = r#"(core 0.12 (Program () ((FunDecl "a.b" () (int) (lit (int 1)) "M" (function) 0) (FunDecl "b" () (int) (lit (int 2)) "M.a" (function) 0)) () "a.b" (noSource)))"#;
     let mut diags = DiagBag::new();
     let parsed = parse_program(src.as_bytes(), &mut diags).expect("core parses");
     assert!(compile(&parsed.arena, &parsed.value, &mut diags).is_none());
@@ -697,7 +697,7 @@ fn codegen_internal_error_codes_and_entry_refusal() {
         diags.items()
     );
 
-    let simple_src = r#"(core 0.11 (Program () ((FunDecl "entry" () (int) (lit (int 1)) "M" (function) 0)) () "entry" (noSource)))"#;
+    let simple_src = r#"(core 0.12 (Program () ((FunDecl "entry" () (int) (lit (int 1)) "M" (function) 0)) () "entry" (noSource)))"#;
     let mut simple_diags = DiagBag::new();
     let simple = parse_program(simple_src.as_bytes(), &mut simple_diags).expect("simple parses");
 
@@ -771,7 +771,7 @@ fn codegen_internal_error_codes_and_entry_refusal() {
 
     // E1201 (CodegenRepresentation): Map with non-Eq/Hash function key violates representation contract.
     {
-        let bad_map = r#"(core 0.11 (Program () ((FunDecl "entry" (("f" (fn () (int)))) (map (fn () (int)) (int)) (prim (map (fn () (int)) (int) (lit 0)) ()) "M" (function) 0)) () "entry" (noSource)))"#;
+        let bad_map = r#"(core 0.12 (Program () ((FunDecl "entry" (("f" (fn () (int)))) (map (fn () (int)) (int)) (prim (map (fn () (int)) (int) (lit 0)) ()) "M" (function) 0)) () "entry" (noSource)))"#;
         let mut m_diags = DiagBag::new();
         let parsed_map = parse_program(bad_map.as_bytes(), &mut m_diags).expect("map core parses");
         let mut c_diags = DiagBag::new();

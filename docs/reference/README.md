@@ -1839,7 +1839,7 @@ and every type with `Order` has `compare(other: T) : Ordering` (section 9.2).
 `floor_div(b: Int)`, `floor_mod(b: Int)`, and `wrapping_add`, `wrapping_sub`,
 `wrapping_mul`, `saturating_add`, `saturating_sub` and `saturating_mul` (each
 taking `b: Int`), all `: Int`. `checked_add`, `checked_sub` and `checked_mul`
-`(b: Int) : Option(Int)`. `to_decimal : Decimal`, `to_float : Float` (rounded
+`(b: Int) : Option(Int)`. `bit_and`, `bit_or` and `bit_xor` take `b: Int` and give the two's-complement bitwise result `: Int`; `bit_not : Int` complements every bit. `shl(n: Int)`, `shr(n: Int)` and `ushr(n: Int) : Int` shift left, arithmetic right and unsigned right; a count outside `0` to `63` is a bug. `to_decimal : Decimal`, `to_float : Float` (rounded
 to the nearest float), `to_big : BigInt`, `to_byte : Option(Byte)`,
 `to_char : Option(Char)`, `to_text : Text`. `seconds`, `milliseconds`,
 `minutes`, `hours` and `days : Duration`, also named `second`, `millisecond`,
@@ -1856,8 +1856,9 @@ to the nearest float), `to_big : BigInt`, `to_byte : Option(Byte)`,
 (rounded to the nearest float), `to_fixed(places: Int) : Text` (rounded as
 `round` does), `to_text : Text`. `places` is from 0 to 18.
 
-**Float**: `abs`, `floor`, `ceil`, `round` (ties away from zero) and `sqrt`,
-all `: Float`; `nan?` and `infinite? : Bool`; `to_decimal : Option(Decimal)`:
+**Float**: `abs`, `floor`, `ceil`, `round` (ties away from zero), `sqrt`,
+`sin`, `cos`, `tan`, `asin`, `acos`, `exp`, `ln` and `log10`, all `: Float`;
+`atan2(x: Float)` and `pow(n: Float) : Float`; `nan?` and `infinite? : Bool`; `to_decimal : Option(Decimal)`:
 the number the float's text form writes, rounded to 18 places with ties to
 even, so `0.1.to_decimal` is `Some(0.1)`, and `None` for not-a-number, the
 infinities and anything beyond `Decimal`'s range; `to_text : Text`.
@@ -1872,7 +1873,7 @@ carriage return. `split(separator: Text) : List(Text)`: the separator isn't
 empty, and empty pieces are kept, so `"".split(",")` is `[""]`. `trim`,
 `trim_start` and `trim_end : Text` (ASCII white space).
 `starts_with?(prefix: Text)`, `ends_with?(suffix: Text)` and
-`contains?(part: Text) : Bool`. `drop_prefix(prefix: Text)` and
+`contains?(part: Text) : Bool`. `find(part: Text)` and `rfind(part: Text) : Option(Int)` give the first or last character index of `part`, or `None`; an empty `part` is found at `0` or `char_count`. `split_once(separator: Text)` and `rsplit_once(separator: Text) : Option((Text, Text))` split at the first or last nonempty separator, or give `None`; an empty separator is a bug. `slice(from: Int, to: Int) : Text` gives characters from `from` up to `to`, clamped to the end; negative positions are a bug. `drop_prefix(prefix: Text)` and
 `drop_suffix(suffix: Text) : Option(Text)`: `None` when the text doesn't have
 it. `replace(old: Text, new: Text)` (`old` isn't empty), `repeat(n: Int)` (`n`
 is at least 0), `pad_left(width: Int)` and `pad_right(width: Int)`, all
@@ -1914,7 +1915,7 @@ unsigned 16-bit big-endian integer (`0` to `65535`; outside that range is a
 bug), `Bytes.from_u32_be(n: Int) : Bytes` encodes an unsigned 32-bit big-endian
 integer (`0` to `4294967295`; outside that range is a bug), and
 `Bytes.from_i64_be(n: Int) : Bytes` encodes a signed 64-bit big-endian
-two's-complement integer. `u16_be_at(offset: Int) : Option(Int)`,
+two's-complement integer. `concat(other: Bytes) : Bytes` joins two byte strings, and `find(needle: Bytes, from: Int) : Option(Int)` searches from byte index `from`; a negative `from` is a bug, empty `needle` is found at `from` within bounds, and a miss or start past the end gives `None`. The little-endian encoders and decoders `Bytes.from_u16_le`, `Bytes.from_u32_le`, `Bytes.from_i64_le`, `u16_le_at`, `u32_le_at` and `i64_le_at` follow their big-endian counterparts. `Bytes.from_f32_be`, `Bytes.from_f32_le`, `Bytes.from_f64_be` and `Bytes.from_f64_le(value: Float) : Bytes` encode IEEE 754 binary32 or binary64 in the named order, and `f32_be_at`, `f32_le_at`, `f64_be_at` and `f64_le_at(offset: Int) : Option(Float)` decode it. `u16_be_at(offset: Int) : Option(Int)`,
 `u32_be_at(offset: Int) : Option(Int)` and
 `i64_be_at(offset: Int) : Option(Int)` decode 2, 4 or 8 big-endian bytes
 starting at `offset`, giving `None` when `offset < 0` or fewer than the needed
@@ -1928,6 +1929,8 @@ read `count` unsigned big-endian 16-bit (or 8-bit) values from `self` starting a
 element, and sum their pairwise products as an `Int`, giving `None` when any
 offset or `count` is negative, a slice exceeds `size`, or the final sum falls
 outside `Int`.
+
+**BytesBuilder** is a small library module for appending byte, text, integer and floating-point encodings to a buffer, then `build`ing immutable `Bytes`; its operations are ordinary Mo code over `Bytes.concat`.
 
 **List(T)**: `size : Int`, `empty? : Bool`. `get(i: Int)`, `first` and
 `last : Option(T)`; `get` gives `None` for a position below 0 or past the end.
@@ -1956,6 +1959,7 @@ place, as with `set`.
 `has?(key: K) : Bool`, `set(key: K, value: V)`, `remove(key: K)` and
 `update(key: K, default: V, f: fn(V) : V)`, all `: Map(K, V)`; `update` sets
 the key to `f` of its value, or of `default` when it has none.
+`take(key: K) : (Option(V), Map(K, V))` returns the removed value and the remaining map.
 `keys : List(K)`, `values : List(V)` and `entries : List((K, V))`, in insertion
 order.
 
@@ -2364,7 +2368,8 @@ executes one SQL statement with positional `?` parameters,
 `execute(statement: Text, values: List(Sqlite.Value)) : Result(Sqlite.ExecResult, SqliteError)`
 executes one statement and returns `Sqlite.ExecResult(changes: Int, last_insert_rowid: Int)`, and
 `query(statement: Text, values: List(Sqlite.Value)) : Result(Sqlite.Rows, SqliteError)`
-gives `Sqlite.Rows(columns: List(Text), rows: List(List(Sqlite.Value)))`. More
+gives `Sqlite.Rows(columns: List(Text), rows: List(List(Sqlite.Value)))`, and
+`exec_batch(statement: Text) : Result(Unit, SqliteError)` executes a semicolon-separated batch without parameters or result rows. More
 than 16 databases open at once is a bug (13.2); a statement longer than
 1,048,576 bytes, more than 32,766 parameters, a parameter count mismatch,
 multiple statements, embedded NUL, invalid UTF-8 result text or invalid SQL

@@ -669,3 +669,37 @@ test "Sqlite.stats and reset_stats track parameterized templates without bound v
   assert db.stats ==
     QueryStats(query_count: 1, exec_count: 0, statements: ["SELECT COUNT(*) FROM secrets"])
 end
+
+test "exec_batch runs multiple statements, reports errors, enforces the authorizer, and records stats"
+  sql = Sqlite.in_memory()
+  db = must_ok(sql.open("batch.db"))
+  assert db.exec_batch(
+    "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items VALUES (1, 'one'); INSERT INTO items VALUES (2, 'two');"
+  ) == Ok(Unit)
+  rows = must_ok(db.query("SELECT id, name FROM items ORDER BY id", []))
+  assert rows.rows == [
+    [Sqlite.Integer(1), Sqlite.String("one")],
+    [Sqlite.Integer(2), Sqlite.String("two")]
+  ]
+
+  bad = db.exec_batch("CREATE TABLE nope(id INTEGER); INSERT NOPE INTO")
+  assert bad is Error(Sqlite.SqlFailed(message: _))
+
+  denied = db.exec_batch("ATTACH 'other.db' AS other; CREATE TABLE denied(id INTEGER);")
+  assert denied is Error(Sqlite.NotPermitted(reason: _))
+  assert db.exec_batch("ATTACH '' AS tmp") is Error(Sqlite.NotPermitted(reason: _))
+  assert db.exec_batch("SELECT 1; VACUUM INTO 'escape.db'") is Error(Sqlite.NotPermitted(reason: _))
+  missing = db.query("SELECT * FROM denied", [])
+  assert missing is Error(Sqlite.SqlFailed(message: _))
+
+  st = db.stats()
+  assert st.exec_count == 5
+  assert st.statements == [
+    "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items VALUES (1, 'one'); INSERT INTO items VALUES (2, 'two');",
+    "SELECT id, name FROM items ORDER BY id",
+    "CREATE TABLE nope(id INTEGER); INSERT NOPE INTO",
+    "ATTACH 'other.db' AS other; CREATE TABLE denied(id INTEGER);",
+    "ATTACH '' AS tmp",
+    "SELECT 1; VACUUM INTO 'escape.db'"
+  ]
+end

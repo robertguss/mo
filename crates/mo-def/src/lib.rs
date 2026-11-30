@@ -181,7 +181,7 @@ mod tests {
 
     #[test]
     fn pin_prim_counts_and_boundaries() {
-        assert_eq!(PRIM_COUNT, 193);
+        assert_eq!(PRIM_COUNT, 232);
         assert_eq!(PrimId::IntAbs as u32, 0);
         assert_eq!(PrimId::FloatToText as u32, 61);
         assert_eq!(PrimId::BytesDecodeUtf8 as u32, 103);
@@ -194,22 +194,24 @@ mod tests {
         assert_eq!(PrimId::BytesDotU8Biased as u32, 190);
         assert_eq!(PrimId::CryptoHmacSha1 as u32, 191);
         assert_eq!(PrimId::CryptoVerifySignatureRaw as u32, 192);
-        assert_eq!(PrimId::from_u32(193), None);
+        assert_eq!(PrimId::MapTake as u32, 193);
+        assert_eq!(PrimId::BytesF64LeAt as u32, 231);
+        assert_eq!(PrimId::from_u32(232), None);
 
         let first = PrimId::IntAbs.info();
         assert_eq!(first.module, "Int");
         assert_eq!(first.name, "abs");
         assert_eq!(first.params, "b");
 
-        let last = PrimId::CryptoVerifySignatureRaw.info();
-        assert_eq!(last.module, "Crypto");
-        assert_eq!(last.name, "verify_signature_raw");
-        assert_eq!(last.params, "bbbb");
+        let last = PrimId::BytesF64LeAt.info();
+        assert_eq!(last.module, "Bytes");
+        assert_eq!(last.name, "f64_le_at");
+        assert_eq!(last.params, "bb");
     }
 
     #[test]
     fn pin_hostop_and_simop_counts_and_boundaries() {
-        assert_eq!(HOSTOP_COUNT, 91);
+        assert_eq!(HOSTOP_COUNT, 92);
         assert_eq!(HostOpId::ArgsList as u32, 0);
         assert_eq!(HostOpId::ConsoleFakeInput as u32, 10);
         assert_eq!(HostOpId::FilesSync as u32, 58);
@@ -230,7 +232,8 @@ mod tests {
         assert_eq!(HostOpId::DisplaySetMenuRaw as u32, 88);
         assert_eq!(HostOpId::DisplayLoadFontRaw as u32, 89);
         assert_eq!(HostOpId::DisplayFakeDialogsRaw as u32, 90);
-        assert_eq!(HostOpId::from_u32(91), None);
+        assert_eq!(HostOpId::SqliteExecBatch as u32, 91);
+        assert_eq!(HostOpId::from_u32(92), None);
 
         let args_list = HostOpId::ArgsList.info();
         assert_eq!(args_list.module, "Args");
@@ -347,33 +350,33 @@ mod tests {
     fn pin_core_ops_and_version_parity() {
         use core_ops::*;
 
-        assert_eq!(MO_CORE_TEXT_VERSION, "0.11");
+        assert_eq!(MO_CORE_TEXT_VERSION, "0.12");
         assert_eq!(CoreTypedOp::ALL.len(), 2);
         assert_eq!(CoreTypedOp::Eq.wire_name(), "eq");
         assert_eq!(CoreTypedOp::Structural.wire_name(), "structural");
 
-        assert_eq!(CoreIntOp::ALL.len(), 32);
+        assert_eq!(CoreIntOp::ALL.len(), 39);
         assert_eq!(CoreIntOp::Add.wire_name(), "add");
         assert_eq!(CoreIntOp::Days.wire_name(), "days");
 
         assert_eq!(CoreBigOp::ALL.len(), 14);
         assert_eq!(CoreByteOp::ALL.len(), 2);
         assert_eq!(CoreDecOp::ALL.len(), 16);
-        assert_eq!(CoreFloatOp::ALL.len(), 15);
+        assert_eq!(CoreFloatOp::ALL.len(), 25);
         assert_eq!(CoreBase::ALL.len(), 11);
         assert_eq!(CoreCmpOp::ALL.len(), 4);
         assert_eq!(CoreCharOp::ALL.len(), 8);
-        assert_eq!(CoreTextOp::ALL.len(), 29);
-        assert_eq!(CoreBytesOp::ALL.len(), 23);
+        assert_eq!(CoreTextOp::ALL.len(), 34);
+        assert_eq!(CoreBytesOp::ALL.len(), 39);
         assert_eq!(CoreUnicodeOp::ALL.len(), 7);
         assert_eq!(CoreCryptoOp::ALL.len(), 9);
         assert_eq!(CoreJsonOp::ALL.len(), 2);
         assert_eq!(CoreRangeOp::ALL.len(), 6);
         assert_eq!(CoreTimeOp::ALL.len(), 13);
         assert_eq!(CoreListNullaryOp::ALL.len(), 17);
-        assert_eq!(CoreMapNullaryOp::ALL.len(), 11);
+        assert_eq!(CoreMapNullaryOp::ALL.len(), 12);
         assert_eq!(CoreSetOp::ALL.len(), 11);
-        assert_eq!(CoreIoNullaryOp::ALL.len(), 79);
+        assert_eq!(CoreIoNullaryOp::ALL.len(), 80);
 
         // Verify round-trip wire_name <-> from_wire_name on every family.
         for &op in CoreTypedOp::ALL {

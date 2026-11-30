@@ -295,6 +295,20 @@ pub fn call(
             let [map, key, ..] = args else { unreachable!() };
             Ok(heap.map_remove(types, map, key)?)
         }
+        PrimId::MapTake => {
+            let [map, key, ..] = args else { unreachable!() };
+            let (removed, rest) = heap.map_take(types, map, key)?;
+            let opt_ty = types.get(result_ty).parameters[0];
+            let opt = heap.make_option(types, opt_ty, removed)?;
+            #[expect(
+                clippy::expect_used,
+                reason = "verified bytecode guarantees tuple layout for Map.take"
+            )]
+            let layout = types
+                .find_tuple_layout(result_ty)
+                .expect("tuple layout for Map.take");
+            Ok(heap.construct(types, layout, vec![opt, rest])?)
+        }
         PrimId::MapKeys => {
             let items: VecDeque<Value> = args[0].as_map().iter().map(|(k, _)| k.clone()).collect();
             Ok(heap.alloc_list(items)?)

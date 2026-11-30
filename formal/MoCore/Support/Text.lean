@@ -123,4 +123,37 @@ where
 def charOfCode (n : Int) : Option Char :=
   if 0 ≤ n && n ≤ 0x10FFFF && !(0xD800 ≤ n && n ≤ 0xDFFF) then some (Char.ofNat n.toNat) else none
 
+
+def findCharPositionsFrom (needle : List Char) (idx : Nat) : List Char → List Nat
+  | [] => []
+  | c :: cs =>
+    let rest := findCharPositionsFrom needle (idx + 1) cs
+    if needle.isPrefixOf (c :: cs) then idx :: rest else rest
+
+def textFind (s needle : String) : Option Nat :=
+  if needle.isEmpty then some 0
+  else (findCharPositionsFrom needle.toList 0 s.toList).head?
+
+def textRfind (s needle : String) : Option Nat :=
+  if needle.isEmpty then some s.length
+  else (findCharPositionsFrom needle.toList 0 s.toList).getLast?
+
+def textSplitOnceAt (s sep : String) (idx : Nat) : String × String :=
+  let cs := s.toList
+  (String.ofList (cs.take idx), String.ofList (cs.drop (idx + sep.length)))
+
+def textSplitOnce (s sep : String) : Option (String × String) :=
+  match textFind s sep with
+  | some idx => some (textSplitOnceAt s sep idx)
+  | none => none
+
+def textRsplitOnce (s sep : String) : Option (String × String) :=
+  match textRfind s sep with
+  | some idx => some (textSplitOnceAt s sep idx)
+  | none => none
+
+def textSlice (s : String) (fromIdx toIdx : Int) : String :=
+  let cs := s.toList
+  if fromIdx ≥ toIdx then "" else String.ofList ((cs.take toIdx.toNat).drop fromIdx.toNat)
+
 end MoCore

@@ -145,6 +145,7 @@ HOSTOP(DISPLAY_FILE_DIALOG_RAW,   "Display", "file_dialog_raw",   "fn(Display.Wi
 HOSTOP(DISPLAY_SET_MENU_RAW,      "Display", "set_menu_raw",      "fn(Display.Window, Bytes) : Result(Unit, Text)",                             "bb",      "", false)
 HOSTOP(DISPLAY_LOAD_FONT_RAW,     "Display", "load_font_raw",     "fn(Display.Window, Bytes) : Result(Int, Text)",                              "bb",      "", false)
 HOSTOP(DISPLAY_FAKE_DIALOGS_RAW,  "Display", "fake_dialogs_raw",  "fn(List(Bytes), List(Option(Text))) : Display",                              "oo",      "", true)
+HOSTOP(SQLITE_EXEC_BATCH,     "Sqlite",    "exec_batch",    "fn(Sqlite.Database, Text) : Result(Unit, SqliteError)",                         "bb",      "", false)
 
 #undef HOSTOP
 

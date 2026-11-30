@@ -797,7 +797,7 @@ enum mo_core_text_kind {
     MO_CORE_TEXT_CAP_STATE,
     MO_CORE_TEXT_RANDOM_STATE
 };
-#define MO_CORE_TEXT_VERSION "0.11"
+#define MO_CORE_TEXT_VERSION "0.12"
 /* Core parsing, printing, metadata validation and checking use bounded recursion.
  * Callers must run Core work on MO_SOURCE_STACK_SIZE via mo_with_stack (base/stack.h),
  * rather than relying on platform thread-stack defaults; see architecture section 12. */
