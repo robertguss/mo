@@ -686,6 +686,14 @@ pub(crate) fn prepare_services(
             continue;
         };
         let is_actor = tree.node(svc_syntax).kind == SyntaxKind::Actor;
+        let is_durable = is_actor
+            && tree
+                .node(svc_syntax)
+                .children
+                .get(2)
+                .copied()
+                .flatten()
+                .is_some();
         let actor_symbol = if is_actor {
             let aname = tree.node(svc_syntax).children.first().copied().flatten()?;
             let abytes = tree.node_text(aname)?;
@@ -699,6 +707,7 @@ pub(crate) fn prepare_services(
             syntax: svc_syntax,
             module: mid,
             is_actor,
+            is_durable,
             actor_symbol,
             state: TypeId(0),
             initializer: CheckedBody::default(),

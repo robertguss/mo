@@ -78,7 +78,7 @@ static struct node *OP(struct node *node, int token) {
 %token SOFT_PORT "port" SOFT_CORS "cors" SOFT_SQLITE "sqlite"
 %token SOFT_AUTH "auth" SOFT_VIA "via"
 %token SOFT_GET "get" SOFT_POST "post" SOFT_PUT "put" SOFT_PATCH "patch" SOFT_DELETE "delete"
-%token SOFT_STATIC "static" SOFT_JOB "job" SOFT_SCOPE "scope" SOFT_STATUS "status"
+%token SOFT_STATIC "static" SOFT_JOB "job" SOFT_SCOPE "scope" SOFT_STATUS "status" SOFT_DURABLE "durable"
 
 /* `x or return` takes its value greedily: when a name can follow the whole
  * expression (only the `every` clause's handler does that), the name is the
@@ -87,7 +87,7 @@ static struct node *OP(struct node *node, int token) {
 %nonassoc RETURN
 %nonassoc NAME SOFT_STATE SOFT_TOOLS SOFT_CALLS SOFT_EVERY SOFT_TOKEN SOFT_FROM SOFT_ENV
 %nonassoc SOFT_ON SOFT_PORT SOFT_CORS SOFT_SQLITE SOFT_AUTH SOFT_VIA SOFT_GET SOFT_POST
-%nonassoc SOFT_PUT SOFT_PATCH SOFT_DELETE SOFT_STATIC SOFT_JOB SOFT_SCOPE SOFT_STATUS
+%nonassoc SOFT_PUT SOFT_PATCH SOFT_DELETE SOFT_STATIC SOFT_JOB SOFT_SCOPE SOFT_STATUS SOFT_DURABLE
 %nonassoc OR_EXIT_END
 %nonassoc IMPLIES
 
@@ -137,6 +137,7 @@ identifier
     | SOFT_JOB
     | SOFT_SCOPE
     | SOFT_STATUS
+    | SOFT_DURABLE
     ;
 
 module_header
@@ -224,6 +225,8 @@ service
 actor_decl
     : "actor" CAPNAME NL actor_clauses "end" NL
                                             { $$ = MK(K_ACTOR, @$, $2, $4); }
+    | "durable" "actor" CAPNAME NL actor_clauses "end" NL
+                                            { $$ = MK(K_ACTOR, @$, $3, $5); }
     ;
 
 actor_clauses

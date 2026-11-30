@@ -337,13 +337,14 @@ fn lower_services_block<'b>(p: &mut Lowering<'b>) -> LowerResult<Services> {
     let text_ty = lower_type(p, text_src, None)?;
 
     for i in 0..count {
-        let (module, syn, state, is_actor, token_source, tool_count, timer_count) = {
+        let (module, syn, state, is_actor, is_durable, token_source, tool_count, timer_count) = {
             let s = &p.program.services[i];
             (
                 s.module,
                 s.syntax,
                 s.state,
                 s.is_actor,
+                s.is_durable,
                 s.token_source,
                 s.tools.len(),
                 s.timers.len(),
@@ -353,7 +354,11 @@ fn lower_services_block<'b>(p: &mut Lowering<'b>) -> LowerResult<Services> {
         let init_body = &p.program.services[i].initializer;
         let start = service_value(p, module, ".%service.start", 0, state, init_body)?;
         let token_env = if is_actor {
-            p.copy_text("_MO_ACTOR")?
+            p.copy_text(if is_durable {
+                "_MO_DURABLE_ACTOR"
+            } else {
+                "_MO_ACTOR"
+            })?
         } else if let Some(ts) = token_source {
             let lit = lower_literal(p, module, ts, text_ty, false)?;
             match p.arena.expr(lit) {
@@ -413,6 +418,24 @@ fn lower_services_block<'b>(p: &mut Lowering<'b>) -> LowerResult<Services> {
                 function: fn_idx,
                 interval,
             });
+        }
+
+        if is_actor {
+            let inspect_fn = p.program.functions.iter().enumerate().find_map(|(idx, f)| {
+                let sym = p.program.interfaces.symbol(f.symbol);
+                if sym.module == module
+                    && (sym.name == "inspect_view" || sym.name == "inspect")
+                    && f.parameters.len() == 1
+                    && f.body.binding(f.parameters[0]).ty == state
+                {
+                    Some(CheckedFuncId(idx as u32))
+                } else {
+                    None
+                }
+            });
+            if let Some(fid) = inspect_fn {
+                let _ = core_function(p, fid)?;
+            }
         }
 
         items.push(Service {

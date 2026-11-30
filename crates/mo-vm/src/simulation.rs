@@ -19,9 +19,11 @@ use mo_def::limits::{
     MO_LIMIT_SERVICE_SNAPSHOT_MESSAGES, MO_LIMIT_SERVICE_WORK, MO_LIMIT_SIMULATION_TICKS,
     MO_LIMIT_STORES, MO_TIME_MAX_US, MO_TIME_MIN_US,
 };
-use mo_heap::print::value_print;
-use mo_heap::saved::{SavedError, copy_saved, decode_value, encode_value, encode_value_unshared};
-use mo_heap::{Heap, Value};
+use mo_heap::print::{value_print, value_print_bounded};
+use mo_heap::saved::{
+    SavedError, copy_saved, decode_value, encode_value, encode_value_unshared, write_schema,
+};
+use mo_heap::{Heap, HeapObj, Value};
 use mo_host::HostContext;
 
 use crate::{
@@ -1169,17 +1171,59 @@ enum ActorCallReply {
     Other(String),
 }
 
-struct ActorCallMsg {
-    descriptor: u32,
-    tool: u32,
-    encoded_args: Vec<Vec<u8>>,
-    reply: SyncSender<ActorCallReply>,
+pub trait ActorPersistence: Send + 'static {
+    fn load_snapshot(
+        &mut self,
+        actor_name: &str,
+        schema_bytes: &[u8],
+    ) -> Result<Option<Vec<u8>>, String>;
+
+    fn save_snapshot(
+        &mut self,
+        actor_name: &str,
+        tool_name: &str,
+        schema_bytes: &[u8],
+        state_bytes: &[u8],
+    ) -> Result<(), String>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActorInspectInfo {
+    pub name: String,
+    pub descriptor: u32,
+    pub durable: bool,
+    pub running: bool,
+    pub call_count: u64,
+    pub state_summary: String,
+    pub moldable_json: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportedActorState {
+    pub name: String,
+    pub schema_bytes: Vec<u8>,
+    pub state_bytes: Vec<u8>,
+}
+
+enum ActorRuntimeMsg {
+    Call {
+        descriptor: u32,
+        tool: u32,
+        encoded_args: Vec<Vec<u8>>,
+        reply: SyncSender<ActorCallReply>,
+    },
+    Inspect {
+        reply: SyncSender<Vec<ActorInspectInfo>>,
+    },
+    ExportStates {
+        reply: SyncSender<Vec<ExportedActorState>>,
+    },
 }
 
 /// Shared multi-worker live actor runtime hosting one dedicated OS thread per generation
 /// so HTTP handlers and scheduled jobs in `mo serve` access coherent persistent actor state.
 pub struct SharedActorRuntime {
-    tx: Mutex<Option<Sender<ActorCallMsg>>>,
+    tx: Mutex<Option<Sender<ActorRuntimeMsg>>>,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -1190,13 +1234,34 @@ impl SharedActorRuntime {
         limits: Limits,
         actor_services: Vec<u32>,
     ) -> Result<Arc<Self>, String> {
-        let (tx, rx) = mpsc::channel::<ActorCallMsg>();
+        Self::start_with_options(wire, limits, actor_services, None, Vec::new())
+    }
+
+    /// Starts a dedicated actor thread with optional durable persistence and hot-reload state transfer.
+    pub fn start_with_options(
+        wire: Arc<Vec<u8>>,
+        limits: Limits,
+        actor_services: Vec<u32>,
+        persistence: Option<Box<dyn ActorPersistence>>,
+        initial_states: Vec<ExportedActorState>,
+    ) -> Result<Arc<Self>, String> {
+        let (tx, rx) = mpsc::channel::<ActorRuntimeMsg>();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
 
         let handle = thread::Builder::new()
             .name("mo-api-actors".to_string())
             .stack_size(2 << 20)
-            .spawn(move || shared_actor_thread_main(&wire, limits, &actor_services, rx, ready_tx))
+            .spawn(move || {
+                shared_actor_thread_main(
+                    &wire,
+                    limits,
+                    &actor_services,
+                    persistence,
+                    initial_states,
+                    rx,
+                    ready_tx,
+                )
+            })
             .map_err(|e| format!("could not start shared actor thread: {e}"))?;
 
         match ready_rx.recv() {
@@ -1225,7 +1290,7 @@ impl SharedActorRuntime {
         };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         if tx
-            .send(ActorCallMsg {
+            .send(ActorRuntimeMsg::Call {
                 descriptor,
                 tool,
                 encoded_args,
@@ -1236,6 +1301,46 @@ impl SharedActorRuntime {
             return ActorCallReply::Down;
         }
         reply_rx.recv().unwrap_or(ActorCallReply::Down)
+    }
+
+    /// Returns read-only live inspection snapshots (including Moldable `inspect_view` projections) for all actors.
+    #[must_use]
+    pub fn inspect_actors(&self) -> Vec<ActorInspectInfo> {
+        let sender = {
+            let guard = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.clone()
+        };
+        let Some(tx) = sender else {
+            return Vec::new();
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if tx
+            .send(ActorRuntimeMsg::Inspect { reply: reply_tx })
+            .is_err()
+        {
+            return Vec::new();
+        }
+        reply_rx.recv().unwrap_or_default()
+    }
+
+    /// Exports current encoded states and schemas for live hot-reload transfer.
+    #[must_use]
+    pub fn export_states(&self) -> Vec<ExportedActorState> {
+        let sender = {
+            let guard = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.clone()
+        };
+        let Some(tx) = sender else {
+            return Vec::new();
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if tx
+            .send(ActorRuntimeMsg::ExportStates { reply: reply_tx })
+            .is_err()
+        {
+            return Vec::new();
+        }
+        reply_rx.recv().unwrap_or_default()
     }
 }
 
@@ -1258,11 +1363,218 @@ impl Drop for SharedActorRuntime {
     }
 }
 
+struct SharedActorSlot {
+    actor: LiveActorInner,
+    name: String,
+    durable: bool,
+    schema_bytes: Vec<u8>,
+    call_count: u64,
+}
+
+fn push_json_escaped(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn encode_inspect_view_value(
+    types: &mo_bytecode::types::TypeTable,
+    ty: u32,
+    val: &Value,
+    out: &mut String,
+) -> bool {
+    let t = types.get(ty);
+    if t.kind != TypeKind::Choice {
+        return false;
+    }
+    let tag = val.as_tag() as usize;
+    let Some(case_def) = t.cases.get(tag) else {
+        return false;
+    };
+    let case_name = case_def.name.as_str();
+    let fields: Vec<Value> = match val {
+        Value::ChoiceRef { payload, .. } => match payload.obj() {
+            HeapObj::CaseBlock { fields, .. } => fields.clone(),
+            _ => vec![Value::Ref(payload.clone())],
+        },
+        _ => Vec::new(),
+    };
+    match case_name {
+        "Summary" if !fields.is_empty() => {
+            out.push_str("{\"kind\":\"summary\",\"text\":");
+            push_json_escaped(out, fields[0].as_text());
+            out.push('}');
+            true
+        }
+        "Table" if fields.len() >= 3 => {
+            out.push_str("{\"kind\":\"table\",\"title\":");
+            push_json_escaped(out, fields[0].as_text());
+            out.push_str(",\"columns\":[");
+            for (i, c) in fields[1].as_list().iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                push_json_escaped(out, c.as_text());
+            }
+            out.push_str("],\"rows\":[");
+            for (i, r) in fields[2].as_list().iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push('[');
+                for (j, cell) in r.as_list().iter().enumerate() {
+                    if j > 0 {
+                        out.push(',');
+                    }
+                    push_json_escaped(out, cell.as_text());
+                }
+                out.push(']');
+            }
+            out.push_str("]}");
+            true
+        }
+        "Tree" if fields.len() >= 2 => {
+            let child_list_ty = case_def.fields.get(1).map_or(ty, |f| f.ty);
+            let child_ty = types
+                .get(child_list_ty)
+                .parameters
+                .first()
+                .copied()
+                .unwrap_or(ty);
+            out.push_str("{\"kind\":\"tree\",\"label\":");
+            push_json_escaped(out, fields[0].as_text());
+            out.push_str(",\"children\":[");
+            for (i, ch) in fields[1].as_list().iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                if !encode_inspect_view_value(types, child_ty, ch, out) {
+                    return false;
+                }
+            }
+            out.push_str("]}");
+            true
+        }
+        "KeyValues" if fields.len() >= 2 => {
+            out.push_str("{\"kind\":\"key_values\",\"title\":");
+            push_json_escaped(out, fields[0].as_text());
+            out.push_str(",\"entries\":[");
+            for (i, entry) in fields[1].as_list().iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let pair_fields = match entry {
+                    Value::Ref(h) => match h.obj() {
+                        HeapObj::Record { fields, .. } => fields.as_slice(),
+                        _ => &[],
+                    },
+                    _ => &[],
+                };
+                if pair_fields.len() < 2 {
+                    return false;
+                }
+                out.push('[');
+                push_json_escaped(out, pair_fields[0].as_text());
+                out.push(',');
+                push_json_escaped(out, pair_fields[1].as_text());
+                out.push(']');
+            }
+            out.push_str("]}");
+            true
+        }
+        "Diff" if fields.len() >= 2 => {
+            out.push_str("{\"kind\":\"diff\",\"before\":");
+            push_json_escaped(out, fields[0].as_text());
+            out.push_str(",\"after\":");
+            push_json_escaped(out, fields[1].as_text());
+            out.push('}');
+            true
+        }
+        _ => false,
+    }
+}
+
+fn eval_actor_moldable_view(prog: &ProgramView<'_>, slot: &SharedActorSlot) -> Option<String> {
+    let lp = slot.actor.loop_state.as_ref()?;
+    let file = prog.file;
+    let svc = &file.services[slot.actor.descriptor as usize];
+    let mod_name = file.string(file.modules[svc.module as usize].name);
+    let view_name = format!("{mod_name}.inspect_view");
+    let text_name = format!("{mod_name}.inspect");
+    let fn_idx = file.functions.iter().enumerate().find_map(|(idx, f)| {
+        let nm = file.string(f.name);
+        if (nm == view_name || nm == text_name)
+            && f.parameters.len() == 1
+            && f.parameters[0].ty == svc.state_type
+        {
+            Some(idx as u32)
+        } else {
+            None
+        }
+    })?;
+    let fn_def = &file.functions[fn_idx as usize];
+    let limits = service_limits();
+    let frame_bytes = frame_size_bytes(fn_def.register_types.len());
+    if frame_bytes > limits.stack_size {
+        return None;
+    }
+    let mut host = HostContext::stdio(Vec::new(), Vec::new());
+    let mut stack = VmStack::with_initial_frame(file, fn_idx, vec![lp.state.clone()], frame_bytes);
+    let mut stack_bytes = frame_bytes;
+    let mut ctx = ExecCtx {
+        file,
+        heap: &lp.heap,
+        constants: prog.constants,
+        captureless: prog.captureless,
+        globals: Globals::ReadOnly(prog.globals),
+        limits,
+        stack: &mut stack,
+        stack_bytes: &mut stack_bytes,
+        host: &mut host,
+        work_remaining: Some(MO_LIMIT_SERVICE_WORK / 10),
+        keep_running: None,
+        trace: prog.trace,
+        observer: None,
+        pause_at_step: None,
+        steps_done: 0,
+        captured: None,
+        inspect_target: None,
+        inspected: None,
+    };
+    let ControlledOutcome::Returned(val) = ctx.run_controlled() else {
+        return None;
+    };
+    let res_ty = fn_def.result_type;
+    if file.types.get(res_ty).kind == TypeKind::Text {
+        let mut out = String::from("{\"kind\":\"summary\",\"text\":");
+        push_json_escaped(&mut out, val.as_text());
+        out.push('}');
+        return Some(out);
+    }
+    let mut out = String::new();
+    encode_inspect_view_value(&file.types, res_ty, &val, &mut out).then_some(out)
+}
+
 fn shared_actor_thread_main(
     wire: &[u8],
     limits: Limits,
     actor_services: &[u32],
-    rx: Receiver<ActorCallMsg>,
+    mut persistence: Option<Box<dyn ActorPersistence>>,
+    initial_states: Vec<ExportedActorState>,
+    rx: Receiver<ActorRuntimeMsg>,
     ready_tx: SyncSender<Result<(), String>>,
 ) {
     let file = match mo_bytecode::load(wire) {
@@ -1280,33 +1592,180 @@ fn shared_actor_thread_main(
         }
     };
     let prog = ProgramView::from_image(&image);
-    let mut actors: HashMap<u32, LiveActorInner> = HashMap::with_capacity(actor_services.len());
+    let mut actors: HashMap<u32, SharedActorSlot> = HashMap::with_capacity(actor_services.len());
     for &svc_idx in actor_services {
         if actors.contains_key(&svc_idx) {
             continue;
         }
-        match LiveActorInner::open(&prog, svc_idx) {
-            Ok(actor) => {
-                actors.insert(svc_idx, actor);
-            }
+        let mut actor = match LiveActorInner::open(&prog, svc_idx) {
+            Ok(a) => a,
             Err(err) => {
                 let _ = ready_tx.send(Err(err));
                 return;
             }
+        };
+        let svc = &prog.file.services[svc_idx as usize];
+        let name = prog
+            .file
+            .string(prog.file.modules[svc.module as usize].name)
+            .to_string();
+        let durable = crate::is_durable_actor_service(prog.file, svc_idx as usize);
+        let mut schema_bytes = Vec::new();
+        if write_schema(&prog.file.types, svc.state_type, &mut schema_bytes).is_err() {
+            let _ = ready_tx.send(Err(format!("could not encode schema for actor {name}")));
+            return;
         }
+        let restored_bytes = if let Some(transfer) = initial_states
+            .iter()
+            .find(|s| s.name == name && s.schema_bytes == schema_bytes)
+        {
+            Some(transfer.state_bytes.clone())
+        } else if durable && let Some(store) = persistence.as_mut() {
+            match store.load_snapshot(&name, &schema_bytes) {
+                Ok(found) => found,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(format!("durable actor {name} load failed: {err}")));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(saved) = restored_bytes
+            && let Some(lp) = actor.loop_state.as_mut()
+            && let Ok(val) = decode_value(&lp.heap, &prog.file.types, svc.state_type, &saved)
+        {
+            lp.state = val;
+        }
+        actors.insert(
+            svc_idx,
+            SharedActorSlot {
+                actor,
+                name,
+                durable,
+                schema_bytes,
+                call_count: 0,
+            },
+        );
     }
     if ready_tx.send(Ok(())).is_err() {
         return;
     }
 
     while let Ok(msg) = rx.recv() {
-        let reply = match actors.get_mut(&msg.descriptor) {
-            Some(actor) => handle_shared_actor_call(&prog, actor, msg.tool, &msg.encoded_args),
-            None => {
-                ActorCallReply::Other("Actor call selected mismatched actor descriptor".to_string())
+        match msg {
+            ActorRuntimeMsg::Call {
+                descriptor,
+                tool,
+                encoded_args,
+                reply,
+            } => {
+                let res = match actors.get_mut(&descriptor) {
+                    Some(slot) => {
+                        let out =
+                            handle_shared_actor_call(&prog, &mut slot.actor, tool, &encoded_args);
+                        slot.call_count = slot.call_count.saturating_add(1);
+                        if matches!(out, ActorCallReply::Ok { .. })
+                            && slot.durable
+                            && let Some(store) = persistence.as_mut()
+                            && let Some(lp) = slot.actor.loop_state.as_ref()
+                        {
+                            let svc = &prog.file.services[descriptor as usize];
+                            let tool_name = prog.file.string(svc.tools[tool as usize].name);
+                            let mut state_bytes = Vec::new();
+                            if encode_value(
+                                &prog.file.types,
+                                svc.state_type,
+                                &lp.state,
+                                &mut state_bytes,
+                            )
+                            .is_ok()
+                                && let Err(err) = store.save_snapshot(
+                                    &slot.name,
+                                    tool_name,
+                                    &slot.schema_bytes,
+                                    &state_bytes,
+                                )
+                            {
+                                let _ = reply.send(ActorCallReply::Other(format!(
+                                    "durable actor save failed: {err}"
+                                )));
+                                continue;
+                            }
+                        }
+                        out
+                    }
+                    None => ActorCallReply::Other(
+                        "Actor call selected mismatched actor descriptor".to_string(),
+                    ),
+                };
+                let _ = reply.send(res);
             }
-        };
-        let _ = msg.reply.send(reply);
+            ActorRuntimeMsg::Inspect { reply } => {
+                let mut keys: Vec<u32> = actors.keys().copied().collect();
+                keys.sort_unstable();
+                let mut out = Vec::with_capacity(keys.len());
+                for desc in keys {
+                    if let Some(slot) = actors.get(&desc) {
+                        let svc = &prog.file.services[desc as usize];
+                        let (running, state_summary) = match slot.actor.loop_state.as_ref() {
+                            Some(lp) => (
+                                lp.running,
+                                value_print_bounded(
+                                    &prog.file.types,
+                                    svc.state_type,
+                                    &lp.state,
+                                    true,
+                                    4096,
+                                )
+                                .unwrap_or_else(|| "<unprintable>".to_string()),
+                            ),
+                            None => (false, "<stopped>".to_string()),
+                        };
+                        let moldable_json = eval_actor_moldable_view(&prog, slot);
+                        out.push(ActorInspectInfo {
+                            name: slot.name.clone(),
+                            descriptor: desc,
+                            durable: slot.durable,
+                            running,
+                            call_count: slot.call_count,
+                            state_summary,
+                            moldable_json,
+                        });
+                    }
+                }
+                let _ = reply.send(out);
+            }
+            ActorRuntimeMsg::ExportStates { reply } => {
+                let mut keys: Vec<u32> = actors.keys().copied().collect();
+                keys.sort_unstable();
+                let mut out = Vec::new();
+                for desc in keys {
+                    if let Some(slot) = actors.get(&desc)
+                        && let Some(lp) = slot.actor.loop_state.as_ref()
+                        && lp.running
+                    {
+                        let svc = &prog.file.services[desc as usize];
+                        let mut state_bytes = Vec::new();
+                        if encode_value(
+                            &prog.file.types,
+                            svc.state_type,
+                            &lp.state,
+                            &mut state_bytes,
+                        )
+                        .is_ok()
+                        {
+                            out.push(ExportedActorState {
+                                name: slot.name.clone(),
+                                schema_bytes: slot.schema_bytes.clone(),
+                                state_bytes,
+                            });
+                        }
+                    }
+                }
+                let _ = reply.send(out);
+            }
+        }
     }
 }
 
@@ -1962,7 +2421,7 @@ pub(crate) fn find_actor_service_for_param(
         let nm = file.string(rn.name);
         let mod_name = nm.strip_prefix("%actor.")?;
         for (s, svc) in file.services.iter().enumerate() {
-            if file.string(svc.token_env) != "_MO_ACTOR" {
+            if !crate::is_actor_service(file, s) {
                 continue;
             }
             let mname = file.string(file.modules[svc.module as usize].name);

@@ -356,6 +356,23 @@ fn run_loaded_main(
     if let Some(rec) = &recorder {
         host.set_trace_recorder(rec.clone());
     }
+    #[cfg(unix)]
+    let _display_inspector = if let Some(sock_bytes) = &cli.inspect_socket {
+        let sock_path = bytes_to_path(sock_bytes);
+        match mo_host::DisplayInspectServer::start(sock_path.as_ref()) {
+            Ok(srv) => {
+                host.set_display_inspector(srv.registry());
+                Some(srv)
+            }
+            Err(err) => {
+                let _ = writeln!(errors, "mo: {err}");
+                let _ = errors.flush();
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
     let mut process = Process::new(image, cli.limits, host);
     let (outcome, steps) = process.call_main_counted(main_fn, Some(u64::MAX));
     let status = match &outcome {

@@ -40,6 +40,9 @@ use fake_files::{FakeFolderCap, FakeOpenFileCap};
 #[cfg(unix)]
 use real_files::{RealFolder, RealOpenFile, ResolverState};
 
+pub use mo_gui::DisplayInspectRegistry;
+#[cfg(unix)]
+pub use mo_gui::DisplayInspectServer;
 pub use network::{OutboundError, OutboundStream};
 #[cfg(unix)]
 pub use real_files::open_confined_file;
@@ -363,6 +366,13 @@ impl HostContext {
     #[cfg(unix)]
     pub fn set_sqlite_pool(&mut self, pool: SqlitePool) {
         self.sqlite_pool = Some(pool);
+    }
+
+    pub fn set_display_inspector(
+        &mut self,
+        registry: std::sync::Arc<std::sync::Mutex<mo_gui::DisplayInspectRegistry>>,
+    ) {
+        self.display_manager.borrow_mut().set_inspector(registry);
     }
 
     pub fn open_folders(&self) -> u32 {

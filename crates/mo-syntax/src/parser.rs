@@ -1702,6 +1702,7 @@ impl<'a, 'd> Parser<'a, 'd> {
                 TokenKind::Struct | TokenKind::Enum | TokenKind::Test
             ) || (self.current.kind == TokenKind::Actor
                 && self.peek_next() == TokenKind::CapName)
+                || (self.is_current_word("durable") && self.peek_next() == TokenKind::Actor)
                 || (self.current.kind == TokenKind::Fn && self.peek_next() == TokenKind::Name)
             {
                 break;
@@ -1714,13 +1715,17 @@ impl<'a, 'd> Parser<'a, 'd> {
         Ok(n)
     }
 
-    fn clause_word(&mut self, word: &str) -> bool {
+    fn is_current_word(&self, word: &str) -> bool {
         let t = self.current;
         if t.kind != TokenKind::Name {
             return false;
         }
         let slice = &self.lx.source.bytes()[t.span.start as usize..t.span.end as usize];
-        if slice != word.as_bytes() {
+        slice == word.as_bytes()
+    }
+
+    fn clause_word(&mut self, word: &str) -> bool {
+        if !self.is_current_word(word) {
             return false;
         }
         self.next_tok();
@@ -2331,19 +2336,22 @@ impl<'a, 'd> Parser<'a, 'd> {
     fn declaration(&mut self, fragment: bool) -> Result<NodeId, ParseAbort> {
         let start = self.current.span;
         let token = self.current.kind;
+        let is_durable_actor =
+            self.is_current_word("durable") && self.peek_next() == TokenKind::Actor;
         if fragment && token == TokenKind::Fn && self.peek_next() == TokenKind::LParen {
             return self.statement(true);
         }
-        let nested = matches!(
-            token,
-            TokenKind::Fn
-                | TokenKind::Struct
-                | TokenKind::Enum
-                | TokenKind::Test
-                | TokenKind::Service
-                | TokenKind::Actor
-                | TokenKind::Api
-        );
+        let nested = is_durable_actor
+            || matches!(
+                token,
+                TokenKind::Fn
+                    | TokenKind::Struct
+                    | TokenKind::Enum
+                    | TokenKind::Test
+                    | TokenKind::Service
+                    | TokenKind::Actor
+                    | TokenKind::Api
+            );
         if nested {
             self.enter()?;
         }
@@ -2366,7 +2374,12 @@ impl<'a, 'd> Parser<'a, 'd> {
             self.expect(TokenKind::End)?;
             self.expect(TokenKind::Nl)?;
             self.node(block_kind, start, &[Some(clauses)])?
-        } else if token == TokenKind::Actor {
+        } else if token == TokenKind::Actor || is_durable_actor {
+            let durable_leaf = if is_durable_actor {
+                Some(self.leaf()?)
+            } else {
+                None
+            };
             let (ok, parts) = self.declaration_header(DeclHeaderKind::Actor)?;
             valid = ok;
             let clauses = self.sequence()?;
@@ -2382,7 +2395,15 @@ impl<'a, 'd> Parser<'a, 'd> {
             } else {
                 self.previous = self.current.span;
             }
-            self.node(SyntaxKind::Actor, start, &[parts[0], Some(clauses)])?
+            if durable_leaf.is_some() {
+                self.node(
+                    SyntaxKind::Actor,
+                    start,
+                    &[parts[0], Some(clauses), durable_leaf],
+                )?
+            } else {
+                self.node(SyntaxKind::Actor, start, &[parts[0], Some(clauses)])?
+            }
         } else if matches!(token, TokenKind::Struct | TokenKind::Enum) {
             let decl_kind = if token == TokenKind::Struct {
                 DeclHeaderKind::Struct

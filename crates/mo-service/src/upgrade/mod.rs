@@ -347,8 +347,7 @@ pub fn program_metadata(program: &StoredProgram) -> Option<CompileMetadata> {
 #[must_use]
 pub fn find_entry_service(file: &BytecodeFile) -> Option<u32> {
     for (i, svc) in file.services.iter().enumerate() {
-        let tok = file.string(svc.token_env);
-        if svc.module == 0 && tok != "_MO_ACTOR" {
+        if svc.module == 0 && !mo_vm::is_actor_service(file, i) {
             return Some(i as u32);
         }
     }

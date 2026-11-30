@@ -320,6 +320,7 @@ pub struct CheckedService {
     pub syntax: NodeId,
     pub module: ModuleId,
     pub is_actor: bool,
+    pub is_durable: bool,
     pub actor_symbol: Option<SymRef>,
     pub state: TypeId,
     pub initializer: CheckedBody,

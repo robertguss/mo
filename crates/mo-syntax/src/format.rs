@@ -768,7 +768,11 @@ impl<'a> Printer<'a> {
                 self.text("end");
             }
             SyntaxKind::Actor => {
-                self.text("actor ");
+                if child(2).is_some() {
+                    self.text("durable actor ");
+                } else {
+                    self.text("actor ");
+                }
                 self.node_opt(child(0));
                 self.block_body(child(1), nid);
                 self.text("end");

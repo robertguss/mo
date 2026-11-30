@@ -3,6 +3,9 @@
 //! Durable Mo service runtime, SQLite store, MCP/HTTP protocol server, operator views,
 //! immutable export/fetch, offline history, live upgrades, and multi-worker `api` server.
 
+pub mod actor_store;
+#[cfg(unix)]
+pub(crate) mod api_admin;
 pub mod api_server;
 pub mod binary;
 pub mod fetch;

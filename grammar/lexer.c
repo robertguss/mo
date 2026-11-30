@@ -232,10 +232,11 @@ static const struct {
     {"job", SOFT_JOB},
     {"scope", SOFT_SCOPE},
     {"status", SOFT_STATUS},
+    {"durable", SOFT_DURABLE},
 };
 
 static int name_context_token(int token) {
-    return token >= SOFT_STATE && token <= SOFT_STATUS ? NAME : token;
+    return token >= SOFT_STATE && token <= SOFT_DURABLE ? NAME : token;
 }
 
 static int keyword(const unsigned char *text, size_t length) {

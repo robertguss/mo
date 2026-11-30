@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-pub use simulation::SharedActorRuntime;
+pub use simulation::{ActorInspectInfo, ActorPersistence, ExportedActorState, SharedActorRuntime};
 
 use mo_bytecode::{
     AnchorExpectation, BytecodeFile, Capability, CaseShape, ConstantValue, FunctionKind,
@@ -2277,12 +2277,23 @@ impl ExecCtx<'_, '_, '_> {
     }
 }
 
-/// Returns whether service descriptor `svc_idx` is a live actor (`token_env == "_MO_ACTOR"`).
+/// Returns whether service descriptor `svc_idx` is a live actor (`_MO_ACTOR` or `_MO_DURABLE_ACTOR`).
 #[must_use]
 pub fn is_actor_service(file: &BytecodeFile, svc_idx: usize) -> bool {
+    file.services.get(svc_idx).is_some_and(|svc| {
+        matches!(
+            file.string(svc.token_env),
+            "_MO_ACTOR" | "_MO_DURABLE_ACTOR"
+        )
+    })
+}
+
+/// Returns whether service descriptor `svc_idx` is a durable live actor (`_MO_DURABLE_ACTOR`).
+#[must_use]
+pub fn is_durable_actor_service(file: &BytecodeFile, svc_idx: usize) -> bool {
     file.services
         .get(svc_idx)
-        .is_some_and(|svc| file.string(svc.token_env) == "_MO_ACTOR")
+        .is_some_and(|svc| file.string(svc.token_env) == "_MO_DURABLE_ACTOR")
 }
 
 /// Resolves an actor parameter of `main` (`%actor.<Module>`) to its actor service index.

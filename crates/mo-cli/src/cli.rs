@@ -190,6 +190,8 @@ pub struct Cli {
     pub chaos: bool,
     pub seed: Option<u64>,
     pub chaos_runs: Option<u32>,
+    pub inspector: bool,
+    pub inspect_socket: Option<Vec<u8>>,
 }
 
 impl Default for Cli {
@@ -266,6 +268,8 @@ impl Default for Cli {
             chaos: false,
             seed: None,
             chaos_runs: None,
+            inspector: false,
+            inspect_socket: None,
         }
     }
 }
@@ -608,6 +612,8 @@ enum FlagId {
     Chaos,
     Seed,
     ChaosRuns,
+    Inspector,
+    InspectSocket,
 }
 
 impl FlagId {
@@ -863,6 +869,24 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Rewind]),
+    },
+    FlagSpec {
+        id: FlagId::Inspector,
+        name: b"--inspector",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Serve]),
+    },
+    FlagSpec {
+        id: FlagId::InspectSocket,
+        name: b"--inspect-socket",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Text,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Run]),
     },
     FlagSpec {
         id: FlagId::Port,
@@ -1330,6 +1354,8 @@ fn set_flag(
             out.has_workers = true;
         }
         FlagId::Watch => out.watch = true,
+        FlagId::Inspector => out.inspector = true,
+        FlagId::InspectSocket => out.inspect_socket = op_bytes(),
         FlagId::ReadyFile => out.ready_file = op_bytes(),
         FlagId::Tests => out.emit_tests = true,
         FlagId::Strength => out.strength = op_bytes(),
@@ -1967,6 +1993,11 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
         FlagId::Back => ("N", "move back N VM instruction steps"),
         FlagId::WatchVar => ("VAR", "find the exact step where local VAR last changed"),
         FlagId::Inspect => ("PATH", "inspect a local or nested path (var.field.0)"),
+        FlagId::Inspector => (
+            "",
+            "serve opt-in /__mo living inspector dashboard on api servers",
+        ),
+        FlagId::InspectSocket => ("PATH", "expose live Display draw-tree/hit-test Unix socket"),
         FlagId::Port => ("N", "TCP port to listen on (0..65535)"),
         FlagId::Data => (
             "DIR",

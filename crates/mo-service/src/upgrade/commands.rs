@@ -307,6 +307,19 @@ fn parse_overview_source(
 pub fn run_push(opts: &PushOptions<'_>, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
     let _ = install_signal_handlers();
 
+    if opts.base_hex.is_none()
+        && opts.migration.is_none()
+        && let Some(rc) = crate::api_admin::try_push_api(
+            opts.admin_socket,
+            opts.candidate_path,
+            opts.json,
+            output,
+            errors,
+        )
+    {
+        return rc;
+    }
+
     if let Some(base) = opts.base_hex
         && (base.len() != 64
             || !base
