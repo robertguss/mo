@@ -129,7 +129,7 @@ def guide_claims(binary):
     result = run(binary, ["query", "tests/errors/e1413/main.mo", "nothing", "--export",
                           "tests/errors/missing.moex"], 2)
     assert result.stderr == b"mo query: no function of that name in that module\n", result
-    says("This build runs `mo check`, `mo run`, `mo test`, `mo format`, `mo fix`, `mo guide`, `mo emit`, `mo serve`, `mo fetch`, `mo push`, `mo replay`, `mo query`, `mo history`, `mo diff` and `mo install`.",
+    says("This build runs `mo check`, `mo run`, `mo test`, `mo format`, `mo fix`, `mo guide`, `mo emit`, `mo serve`, `mo fetch`, `mo push`, `mo replay`, `mo rewind`, `mo query`, `mo history`, `mo diff` and `mo install`.",
          "`mo run [--root DIR] [--state-dir DIR] FILE [ARGS...]` grants `DIR` (`.` by default) as "
          "the starting folder for `Files`, `ReadFiles` and `Command` (and `Sqlite` unless "
          "`--state-dir` sets a separate folder for `Sqlite`), refusing an unreadable folder with "
@@ -545,7 +545,7 @@ def guide_claims(binary):
          "memory with zero sockets (including static mounts via `ReadFiles`, `Sqlite.in_memory()` "
          "or `Sqlite.fake()`, `Env.of(...)`, `Actor.start(ActorType)`, etc.).")
     says("This build also checks, formats, fixes, tests and runs composable in-process "
-         "`actor Name ... end` capabilities (reference 11.7, E0111).",
+         "`actor Name ... end` and persistent `durable actor Name ... end` capabilities (reference 11.7, E0111).",
          "`mo test` automatically runs `Module.service.recovery` and `Module.service.promise.N` "
          "on every `actor`.")
     with tempfile.TemporaryDirectory() as folder:
