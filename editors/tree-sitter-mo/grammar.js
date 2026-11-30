@@ -317,6 +317,7 @@ module.exports = grammar({
     ),
 
     actor_declaration: $ => seq(
+      optional('durable'),
       'actor',
       field('name', $.type_identifier),
       $._newline,

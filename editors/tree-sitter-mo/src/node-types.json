@@ -2879,6 +2879,10 @@
     "extra": true
   },
   {
+    "type": "durable",
+    "named": false
+  },
+  {
     "type": "else",
     "named": false
   },

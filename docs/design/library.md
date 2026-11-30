@@ -1075,3 +1075,12 @@ Functions have no abilities (reference 9.2).
 | `schema_sql()`, `init_schema(db)`, `backoff_seconds(attempts)` | Mo | `lib/arvo/jobs.mo` | `arvo_jobs` DDL + ready index and bounded `15 * 4^(attempts - 1)` backoff (`15..3600` seconds) |
 | `enqueue(db, rng, clock, job_name, payload)`, `enqueue_at(db, rng, clock, queue, job_name, payload, run_at, max_attempts)` | Mo | `lib/arvo/jobs.mo` | transaction-composable ULID job insertion without opening a nested SQLite transaction |
 | `claim_next(db, clock, job_names)`, `complete(db, clock, job_id)`, `fail_or_retry(db, clock, job_id, attempts, max_attempts, error_msg)`, `requeue_stale_running(db, clock, stale_seconds)`, `list_recent(db, limit)` | Mo | `lib/arvo/jobs.mo` | atomic FIFO due-job claiming, completion, retry/terminal-failure transitions, stale lock recovery and `Sqlite.decode[JobRecord]` queries |
+
+## Inspect
+
+`Inspect` (`use Inspect`) defines Moldable `InspectView` projections (`Summary`, `Table`, `Tree`, `KeyValues`, `Diff`) rendered by `--admin-socket`, `/__mo`, and `mo rewind`.
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `summary(text)`, `table(title, columns, rows)`, `tree(label, children)`, `key_values(title, entries)`, `diff(before, after)` | Mo | `lib/inspect.mo` | constructors for structured Moldable inspector views |
+| `to_json(view)`, `render_json(view)` | Mo | `lib/inspect.mo` | `Json` ability implementation and canonical JSON text renderer |
