@@ -407,6 +407,7 @@ inductive IoOp where
   | consoleFake | consoleFakeInput | filesInMemory | clockFixed | randomSeeded | argsOf | envOf
   | networkFake | networkFakeScripted | networkRecordedCalls
   | sqliteFake | commandFake | secureRandomSeeded | displayFakeRaw | displayFakeDialogsRaw
+  | filesCrash | networkWithChaos | sqliteWithChaos | clockWithJitter
   deriving DecidableEq, Repr, Inhabited
 
 inductive SimOp where
@@ -662,11 +663,14 @@ def IoOp.sig : IoOp → List Ty × Ty
   | .consoleFake => ([], .cap .console)
   | .consoleFakeInput => ([.list .text], .cap .console)
   | .filesInMemory => ([.map .text .text], .cap .files)
+  | .filesCrash => ([.cap .files, .int], .cap .files)
   | .clockFixed => ([.time], .cap .clock)
+  | .clockWithJitter => ([.cap .clock, .int, .duration], .cap .clock)
   | .randomSeeded => ([.int], .cap .random)
   | .argsOf => ([.list .text], .cap .args)
   | .envOf => ([.map .text .text], .cap .env)
   | .networkFake => ([.map .text (.map .bytes .bytes)], .cap .network)
+  | .networkWithChaos => ([.cap .network, .int, .int], .cap .network)
   | .networkFakeScripted =>
     ([.list (.tuple [.text, .text, .list (.tuple [.int, .int, .bytes, .networkError])])],
      .cap .network)
@@ -674,6 +678,7 @@ def IoOp.sig : IoOp → List Ty × Ty
     ([.cap .network], .list (.tuple [.text, .text, .list (.tuple [.text, .text]), .bytes]))
   | .sqliteOpen => ([.cap .sqlite, .text], .result (.cap .database) .sqliteError)
   | .sqliteFake => ([], .cap .sqlite)
+  | .sqliteWithChaos => ([.cap .sqlite, .int, .int], .cap .sqlite)
   | .sqliteRun => ([.cap .database, .text, .list .sqliteValue], .result .unit .sqliteError)
   | .sqliteQuery => ([.cap .database, .text, .list .sqliteValue], .result .sqliteRows .sqliteError)
   | .sqliteExecuteRaw =>
@@ -930,7 +935,8 @@ def Prim.specOnly : Prim → Bool
   | .io .randomSeeded | .io .argsOf | .io .envOf
   | .io .networkFake | .io .networkFakeScripted | .io .networkRecordedCalls
   | .io .sqliteFake | .io .commandFake | .io .secureRandomSeeded | .io .displayFakeRaw
-  | .io .displayFakeDialogsRaw => true
+  | .io .displayFakeDialogsRaw
+  | .io .filesCrash | .io .networkWithChaos | .io .sqliteWithChaos | .io .clockWithJitter => true
   | _ => false
 
 /-! ## Lookups -/

@@ -1253,6 +1253,9 @@ fn try_run_contracts(
         door_plan: false,
         gated: true,
         first_failure: false,
+        chaos: false,
+        chaos_seed: 1,
+        chaos_runs: 16,
     };
     let Some(mut sel) = select_tests(&prog, &cfg, &mut synth_diags) else {
         return false;

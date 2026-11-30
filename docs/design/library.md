@@ -584,6 +584,7 @@ spec code (reference 12.4).
 | `lock_exclusive` | host | `FILES_LOCK_EXCLUSIVE` | acquires a blocking BSD `flock` exclusive lock on a writable `Files.File`; refused with `NotAllowed` on read-only handles |
 | `unlock` | host | `FILES_UNLOCK` | releases any BSD `flock` lock held by the `Files.File` handle (succeeds on unlocked handles; dropping the handle also releases locks automatically) |
 | `Files.in_memory(files)` | host | `FILES_IN_MEMORY` | a fake, for spec code only (reference 12.4); stores raw bytes so binary and `Files.File` ops match real files |
+| `Files.crash(files, seed)` | host | `FILES_CRASH` | spec-only deterministic power-loss crash of an in-memory fake: synced bytes survive, unsynced writes drop or tear per 512-byte sector by `seed` |
 
 ## ReadFiles
 
@@ -627,6 +628,7 @@ Both real and fake network capabilities live in `crates/mo-host/` (with TLS 1.2+
 | `connect_secure(host, port, within)` | host | `NETWORK_CONNECT_SECURE` | |
 | `allow_hosts(hosts)` | host | `NETWORK_ALLOW_HOSTS` | |
 | `Network.fake(peers)` | host | `NETWORK_FAKE` | a fake, for spec code only (reference 12.4) |
+| `Network.with_chaos(network, seed, rate_percent)` | host | `NETWORK_WITH_CHAOS` | spec-only deterministic fault injection (errors, truncated reads) over a fake network |
 | `Network.fake_scripted_raw(scripts)` | host | `NETWORK_FAKE_SCRIPTED` | builds a scripted fake `Network` with per-target `(method, url_prefix)` reply/fault queues |
 | `Network.recorded_calls_raw(net)` | host | `NETWORK_RECORDED_CALLS` | returns recorded `(method, url, headers, body)` tuples for a fake `Network` |
 | `Network.fake_scripted(scripts)` | lowering | `crates/mo-lower/src/applications.rs`, `lib/network.mo` | encodes `Network.FakeReply` scripts and calls `NETWORK_FAKE_SCRIPTED` in spec code |
@@ -658,6 +660,7 @@ starting folder; the fake keeps each database as serialized bytes in memory.
 | --- | --- | --- | --- |
 | `open(path)` | host | `SQLITE_OPEN` | |
 | `Sqlite.fake()` | host | `SQLITE_FAKE` | a fake, for spec code only (reference 12.4) |
+| `Sqlite.with_chaos(sqlite, seed, rate_percent)` | host | `SQLITE_WITH_CHAOS` | spec-only deterministic `Busy`/`IoError` injection over a fake database hub |
 | `Sqlite.in_memory()` | lowering | `crates/mo-lower/src/applications.rs` | spec-only alias for `Sqlite.fake()`, matching `Files.in_memory` |
 | `run(statement, values)` | host | `SQLITE_RUN` | |
 | `query(statement, values)` | host | `SQLITE_QUERY` | |
@@ -819,6 +822,7 @@ mutex-serialized `mo_live_actor` in `mo serve` and `mo run`.
 | `now` | host | `CLOCK_NOW` | |
 | `sleep(duration)` | host | `CLOCK_SLEEP` | `nanosleep` on a real clock, instant advance on `Clock.fixed` |
 | `Clock.fixed(time)` | host | `CLOCK_FIXED` | a fake, for spec code only (reference 12.4) |
+| `Clock.with_jitter(clock, seed, max_skew)` | host | `CLOCK_WITH_JITTER` | spec-only deterministic clock jitter over a fake clock |
 
 ## Random
 

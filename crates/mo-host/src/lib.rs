@@ -5,6 +5,7 @@
 //! `Network`, `Connection`, `Sqlite`, `Sqlite.Database`, `Command`, `Display`,
 //! `Display.Window`).
 
+pub mod chaos;
 mod clock_random;
 mod command;
 pub mod confine;
@@ -52,6 +53,16 @@ pub use trace::{ReplayHandleCap, TraceMode, TracePlayer, TraceRecorder};
 )]
 pub(crate) fn downcast_cap<'a, T: 'static>(v: &'a Value, expected: &'static str) -> &'a T {
     v.as_capability().inner.downcast_ref::<T>().expect(expected)
+}
+
+pub(crate) fn try_downcast_cap<T: 'static>(v: &Value) -> Option<&T> {
+    if !matches!(v, Value::Ref(_)) {
+        return None;
+    }
+    let mo_heap::HeapObj::Capability(cap) = v.as_heap_ref().obj() else {
+        return None;
+    };
+    cap.inner.downcast_ref::<T>()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,6 +180,7 @@ pub struct HostContext {
     read_only_sandbox: bool,
     started: bool,
     trace_mode: Option<TraceMode>,
+    chaos: Option<chaos::ChaosController>,
 }
 
 impl HostContext {
@@ -198,6 +210,7 @@ impl HostContext {
             read_only_sandbox: false,
             started: false,
             trace_mode: None,
+            chaos: None,
         }
     }
 
@@ -272,6 +285,7 @@ impl HostContext {
             read_only_sandbox: false,
             started: false,
             trace_mode: None,
+            chaos: None,
         }
     }
 
@@ -310,6 +324,22 @@ impl HostContext {
             Some(TraceMode::Replay(p)) => Some(p.clone()),
             _ => None,
         }
+    }
+
+    pub fn set_chaos(&mut self, controller: chaos::ChaosController) {
+        self.chaos = Some(controller);
+    }
+
+    #[must_use]
+    pub fn chaos(&self) -> Option<chaos::ChaosController> {
+        self.chaos.clone()
+    }
+
+    #[must_use]
+    pub fn recorded_chaos_faults(&self) -> Vec<chaos::ChaosFaultEvent> {
+        self.chaos
+            .as_ref()
+            .map_or_else(Vec::new, chaos::ChaosController::recorded_faults)
     }
 
     #[cfg(unix)]
@@ -549,6 +579,76 @@ impl HostContext {
         res
     }
 
+    fn chaos_error_value(
+        heap: &Heap,
+        types: &TypeTable,
+        op: HostOpId,
+        result_ty: u32,
+        args: &[Value],
+    ) -> Result<Value, HostError> {
+        match op {
+            HostOpId::NetworkConnect
+            | HostOpId::NetworkConnectSecure
+            | HostOpId::ConnectionSend
+            | HostOpId::ConnectionReceive => network::chaos_net_error(heap, types, result_ty, op),
+            HostOpId::SqliteRun
+            | HostOpId::SqliteQuery
+            | HostOpId::SqliteExecuteRaw
+            | HostOpId::SqliteExecBatch => sqlite::chaos_sqlite_error(heap, types, result_ty),
+            _ => files_common::make_file_error(
+                heap,
+                types,
+                result_ty,
+                &args[1],
+                files_common::FileProblem::failed("chaos injected I/O error"),
+            ),
+        }
+    }
+
+    fn chaos_fake_target(op: HostOpId, args: &[Value]) -> bool {
+        match op {
+            HostOpId::NetworkConnect
+            | HostOpId::NetworkConnectSecure
+            | HostOpId::ConnectionSend
+            | HostOpId::ConnectionReceive => network::chaos_net_fake(args, op),
+            HostOpId::SqliteRun
+            | HostOpId::SqliteQuery
+            | HostOpId::SqliteExecuteRaw
+            | HostOpId::SqliteExecBatch => sqlite::chaos_sqlite_fake(args, op),
+            HostOpId::FilesWriteText
+            | HostOpId::FilesAppendText
+            | HostOpId::FilesWriteBytes
+            | HostOpId::FilesOpen => matches!(
+                args[0].as_capability().inner.downcast_ref::<FolderCap>(),
+                Some(FolderCap::Fake(_))
+            ),
+            HostOpId::FilesWriteAt => matches!(
+                args[0].as_capability().inner.downcast_ref::<OpenFileCap>(),
+                Some(OpenFileCap::Fake(_))
+            ),
+            _ => false,
+        }
+    }
+
+    fn chaos_injectable(op: HostOpId) -> bool {
+        matches!(
+            op,
+            HostOpId::NetworkConnect
+                | HostOpId::NetworkConnectSecure
+                | HostOpId::ConnectionSend
+                | HostOpId::ConnectionReceive
+                | HostOpId::SqliteRun
+                | HostOpId::SqliteQuery
+                | HostOpId::SqliteExecuteRaw
+                | HostOpId::SqliteExecBatch
+                | HostOpId::FilesWriteText
+                | HostOpId::FilesAppendText
+                | HostOpId::FilesWriteBytes
+                | HostOpId::FilesOpen
+                | HostOpId::FilesWriteAt
+        )
+    }
+
     fn dispatch(
         &mut self,
         heap: &Heap,
@@ -557,6 +657,42 @@ impl HostContext {
         result_ty: u32,
         args: &[Value],
     ) -> Result<Value, HostError> {
+        if let Some(first) = args.first()
+            && let Some(wrapped) = try_downcast_cap::<chaos::ChaosCap>(first)
+        {
+            if Self::chaos_injectable(op) && wrapped.state.borrow_mut().fires() {
+                return Self::chaos_error_value(heap, types, op, result_ty, args);
+            }
+            let mut inner_args = args.to_vec();
+            inner_args[0] = wrapped.inner.clone();
+            let inner_result = self.dispatch(heap, types, op, result_ty, &inner_args)?;
+            if op == HostOpId::SqliteOpen
+                && let Value::ChoiceRef { tag, payload } = &inner_result
+                && *tag == files_common::find_case_tag(types, result_ty, "Ok")
+                && let mo_heap::HeapObj::Capability(cap) = payload.obj()
+            {
+                let db_value = Value::Ref(payload.clone());
+                let shared_state = Rc::clone(&wrapped.state);
+                let db_wrapped = chaos::ChaosCap {
+                    inner: db_value,
+                    state: shared_state,
+                };
+                let wrapped_db =
+                    heap.alloc_capability(cap.kind, cap.type_idx, Rc::new(db_wrapped))?;
+                return Ok(heap.make_case(types, result_ty, *tag, vec![wrapped_db])?);
+            }
+            return Ok(inner_result);
+        }
+        if Self::chaos_injectable(op)
+            && let Some(controller) = self.chaos.clone()
+            && Self::chaos_fake_target(op, args)
+        {
+            let info = op.info();
+            let kind = format!("{}.{}", info.module, info.name);
+            if controller.offer_fault(&kind, "injected fault") {
+                return Self::chaos_error_value(heap, types, op, result_ty, args);
+            }
+        }
         match op {
             HostOpId::ArgsList => {
                 let state = downcast_cap::<ArgsState>(&args[0], "Args capability");
@@ -702,6 +838,72 @@ impl HostContext {
             HostOpId::FilesInMemory => {
                 fake_files::files_in_memory(heap, types, result_ty, &args[0])
             }
+            HostOpId::FilesCrash => {
+                let folder = downcast_cap::<FolderCap>(&args[0], "Files capability");
+                match folder {
+                    FolderCap::Fake(fake) => {
+                        fake_files::files_crash(heap, result_ty, fake, args[1].as_int())
+                    }
+                    #[cfg(unix)]
+                    FolderCap::Real(_) => Err(HostError::Bug {
+                        reason: "Files.crash needs an in-memory fake",
+                        detail: None,
+                    }),
+                }
+            }
+            HostOpId::NetworkWithChaos => {
+                let rate = args[2].as_int();
+                if !(0..=100).contains(&rate) {
+                    return Err(HostError::Bug {
+                        reason: "fault rate outside 0 to 100",
+                        detail: None,
+                    });
+                }
+                if !network::network_is_fake_val(&args[0]) {
+                    return Err(HostError::Bug {
+                        reason: "Network.with_chaos needs a fake",
+                        detail: None,
+                    });
+                }
+                let wrapped = chaos::ChaosCap {
+                    inner: args[0].clone(),
+                    state: Rc::new(std::cell::RefCell::new(chaos::ChaosRngState::new(
+                        args[1].as_int() as u64,
+                        rate as u8,
+                    ))),
+                };
+                Ok(heap.alloc_capability(Capability::Network, result_ty, Rc::new(wrapped))?)
+            }
+            HostOpId::SqliteWithChaos => {
+                let rate = args[2].as_int();
+                if !(0..=100).contains(&rate) {
+                    return Err(HostError::Bug {
+                        reason: "fault rate outside 0 to 100",
+                        detail: None,
+                    });
+                }
+                if !sqlite::sqlite_is_fake_val(&args[0]) {
+                    return Err(HostError::Bug {
+                        reason: "Sqlite.with_chaos needs a fake",
+                        detail: None,
+                    });
+                }
+                let wrapped = chaos::ChaosCap {
+                    inner: args[0].clone(),
+                    state: Rc::new(std::cell::RefCell::new(chaos::ChaosRngState::new(
+                        args[1].as_int() as u64,
+                        rate as u8,
+                    ))),
+                };
+                Ok(heap.alloc_capability(Capability::Sqlite, result_ty, Rc::new(wrapped))?)
+            }
+            HostOpId::ClockWithJitter => clock_random::make_jitter_clock(
+                heap,
+                result_ty,
+                &args[0],
+                args[1].as_int(),
+                args[2].as_duration(),
+            ),
             HostOpId::FilesReadText
             | HostOpId::FilesReadBytes
             | HostOpId::FilesWriteText

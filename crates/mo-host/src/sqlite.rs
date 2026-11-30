@@ -174,9 +174,43 @@ enum DbHandle {
     },
 }
 
+pub(crate) fn sqlite_is_fake_val(v: &mo_heap::Value) -> bool {
+    matches!(
+        v.as_capability().inner.downcast_ref::<SqliteCap>(),
+        Some(SqliteCap::Fake(_))
+    )
+}
+
+pub(crate) fn chaos_sqlite_fake(args: &[mo_heap::Value], op: HostOpId) -> bool {
+    match op {
+        HostOpId::SqliteRun
+        | HostOpId::SqliteQuery
+        | HostOpId::SqliteExecuteRaw
+        | HostOpId::SqliteExecBatch => matches!(
+            args[0].as_capability().inner.downcast_ref::<DatabaseCap>(),
+            Some(db) if db.is_fake()
+        ),
+        _ => false,
+    }
+}
+
+pub(crate) fn chaos_sqlite_error(
+    heap: &mo_heap::Heap,
+    types: &TypeTable,
+    result_ty: u32,
+) -> Result<mo_heap::Value, HostError> {
+    error_failed(heap, types, result_ty, "chaos injected busy")
+}
+
 pub(crate) struct DatabaseCap {
     handle: DbHandle,
     open_databases: Rc<Cell<u32>>,
+}
+
+impl DatabaseCap {
+    fn is_fake(&self) -> bool {
+        matches!(self.handle, DbHandle::Shared { .. })
+    }
 }
 
 impl Drop for DatabaseCap {

@@ -7,8 +7,8 @@ use std::path::Path;
 
 use mo_def::limits::{
     MO_CLI_ARGUMENT_BYTES, MO_CLI_ARGUMENT_SIZE, MO_CLI_ARGUMENTS, MO_DOOR_PLAN_INPUTS,
-    MO_DOOR_PLAN_SEQUENCES, MO_LIMIT_API_WORKERS, MO_LIMIT_API_WORKERS_MAX, MO_LIMIT_CHECK_WALL_US,
-    MO_LIMIT_INSTALL_NAME, MO_LIMIT_QUERY_WORK, MO_LIMIT_TEST_JOBS,
+    MO_DOOR_PLAN_SEQUENCES, MO_LIMIT_API_WORKERS, MO_LIMIT_API_WORKERS_MAX, MO_LIMIT_CHAOS_RUNS,
+    MO_LIMIT_CHECK_WALL_US, MO_LIMIT_INSTALL_NAME, MO_LIMIT_QUERY_WORK, MO_LIMIT_TEST_JOBS,
 };
 use mo_vm::Limits;
 use thiserror::Error;
@@ -187,6 +187,9 @@ pub struct Cli {
     pub rewind_back: Option<u64>,
     pub watch_var: Option<Vec<u8>>,
     pub inspect_expr: Option<Vec<u8>>,
+    pub chaos: bool,
+    pub seed: Option<u64>,
+    pub chaos_runs: Option<u32>,
 }
 
 impl Default for Cli {
@@ -260,6 +263,9 @@ impl Default for Cli {
             rewind_back: None,
             watch_var: None,
             inspect_expr: None,
+            chaos: false,
+            seed: None,
+            chaos_runs: None,
         }
     }
 }
@@ -599,6 +605,9 @@ enum FlagId {
     Back,
     WatchVar,
     Inspect,
+    Chaos,
+    Seed,
+    ChaosRuns,
 }
 
 impl FlagId {
@@ -754,6 +763,33 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         repeated: false,
         value: FlagValue::Count,
         maximum: u32::MAX as u64,
+        commands: cmd_mask(&[Command::Test]),
+    },
+    FlagSpec {
+        id: FlagId::Chaos,
+        name: b"--chaos",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Test]),
+    },
+    FlagSpec {
+        id: FlagId::Seed,
+        name: b"--seed",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Text,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Test]),
+    },
+    FlagSpec {
+        id: FlagId::ChaosRuns,
+        name: b"--chaos-runs",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Count,
+        maximum: MO_LIMIT_CHAOS_RUNS,
         commands: cmd_mask(&[Command::Test]),
     },
     FlagSpec {
@@ -1321,6 +1357,18 @@ fn set_flag(
         FlagId::MaxHeap => out.limits.heap_size = n as usize,
         FlagId::Calls => out.calls = n as u32,
         FlagId::Seconds => out.seconds = n as u32,
+        FlagId::Chaos => out.chaos = true,
+        FlagId::Seed => {
+            let Some(seed) = parse_nonnegative(op_slice) else {
+                return Err(refuse(
+                    "seed must be a non-negative decimal integer",
+                    Some(arg),
+                    operand,
+                ));
+            };
+            out.seed = Some(seed);
+        }
+        FlagId::ChaosRuns => out.chaos_runs = Some(n as u32),
         FlagId::Jobs => out.jobs = n as u32,
         FlagId::Record => out.record = op_bytes(),
         FlagId::ToTest => out.to_test = true,
@@ -1902,6 +1950,12 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
             "maximum inputs/sequences per promise or recovery check",
         ),
         FlagId::Seconds => ("N", "time budget per promise in seconds"),
+        FlagId::Chaos => (
+            "",
+            "inject deterministic chaos faults into fake capabilities",
+        ),
+        FlagId::Seed => ("N", "chaos base seed (default 1)"),
+        FlagId::ChaosRuns => ("N", "chaos runs per check (default 16)"),
         FlagId::Output => ("FILE", "output file path"),
         FlagId::Record => (
             "PATH",

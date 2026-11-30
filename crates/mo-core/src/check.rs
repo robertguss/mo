@@ -1467,10 +1467,20 @@ impl<'a> Checker<'a> {
                     let m = self.binary(TyTag::Map, s_text, s_text);
                     self.sig1(c, m)
                 }
+                CoreIoNullaryOp::FilesCrash => {
+                    spec = true;
+                    let c = self.cap_ty(Cap::Files);
+                    self.sig2(c, c, s_int)
+                }
                 CoreIoNullaryOp::ClockFixed => {
                     spec = true;
                     let c = self.cap_ty(Cap::Clock);
                     self.sig1(c, s_time)
+                }
+                CoreIoNullaryOp::ClockWithJitter => {
+                    spec = true;
+                    let c = self.cap_ty(Cap::Clock);
+                    self.sig3(c, c, s_int, s_dur)
                 }
                 CoreIoNullaryOp::RandomSeeded => {
                     spec = true;
@@ -1511,6 +1521,11 @@ impl<'a> Checker<'a> {
                     let inner = self.binary(TyTag::Map, s_bytes, s_bytes);
                     let outer = self.binary(TyTag::Map, s_text, inner);
                     self.sig1(net, outer)
+                }
+                CoreIoNullaryOp::NetworkWithChaos => {
+                    spec = true;
+                    let net = self.cap_ty(Cap::Network);
+                    self.sig3(net, net, s_int, s_int)
                 }
                 CoreIoNullaryOp::NetworkFakeScripted => {
                     spec = true;
@@ -1560,6 +1575,11 @@ impl<'a> Checker<'a> {
                     spec = true;
                     let sq = self.cap_ty(Cap::Sqlite);
                     self.sig0(sq)
+                }
+                CoreIoNullaryOp::SqliteWithChaos => {
+                    spec = true;
+                    let sq = self.cap_ty(Cap::Sqlite);
+                    self.sig3(sq, sq, s_int, s_int)
                 }
                 CoreIoNullaryOp::SqliteRun => {
                     let db = self.cap_ty(Cap::Database);

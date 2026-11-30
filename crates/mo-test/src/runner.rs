@@ -22,6 +22,7 @@ use mo_syntax::SyntaxKind;
 use mo_vm::{ControlledOutcome, Image, Limits, Outcome, Process, VmTrace, render_defect_raw};
 
 use crate::anchors::{check_anchors, program_has_anchors};
+use crate::chaos;
 use crate::deadline::{Deadline, set_thread_clock_mode, thread_clock_mode};
 use crate::promises::{promises_supported, run_promise_test};
 use crate::render::{
@@ -46,6 +47,9 @@ pub struct TestConfig {
     pub door_plan: bool,
     pub gated: bool,
     pub first_failure: bool,
+    pub chaos: bool,
+    pub chaos_seed: u64,
+    pub chaos_runs: usize,
 }
 
 impl Default for TestConfig {
@@ -62,6 +66,9 @@ impl Default for TestConfig {
             door_plan: false,
             gated: false,
             first_failure: false,
+            chaos: false,
+            chaos_seed: 1,
+            chaos_runs: 16,
         }
     }
 }
@@ -616,33 +623,99 @@ fn run_one(
 
     let file = image.file();
     let start = Instant::now();
-    let host = HostContext::stdio(Vec::new(), Vec::new());
-    let mut process = Process::new(image, config.limits, host);
 
-    let outcome_raw = if !config.door_plan || config.gated {
-        process.call(function, Vec::new())
-    } else {
-        let ctrl = match Deadline::start(u32::try_from(config.seconds).unwrap_or(u32::MAX)) {
-            Ok(mut deadline) => {
-                let mut keep = || deadline.running();
-                process.call_controlled(function, Vec::new(), Some(&mut keep), None)
-            }
-            Err(_) => ControlledOutcome::Cancelled,
-        };
-        match ctrl {
-            ControlledOutcome::Cancelled => {
-                test_report_error(
-                    diags,
-                    "example interrupted before its outcome was known",
-                    obs.span,
-                    Some(&obs.name),
-                );
-                return true;
-            }
-            ControlledOutcome::Returned(v) => Outcome::Returned(v),
-            ControlledOutcome::Failed(d) => Outcome::Failed(d),
-            ControlledOutcome::Stopped(d) => Outcome::Stopped(d),
+    let run_once = |chaos: Option<(u64, u8, Option<std::collections::BTreeSet<usize>>)>| {
+        let mut host = HostContext::stdio(Vec::new(), Vec::new());
+        let controller = chaos.map(|(seed, rate, allowed)| {
+            mo_host::chaos::ChaosController::new(mo_host::chaos::ChaosConfig {
+                seed,
+                fault_rate_percent: rate,
+                max_clock_jitter_us: 50_000,
+                allowed_faults: allowed,
+            })
+        });
+        if let Some(c) = &controller {
+            host.set_chaos(c.clone());
         }
+        let mut process = Process::new(image, config.limits, host);
+        let outcome = if !config.door_plan || config.gated {
+            Some(process.call(function, Vec::new()))
+        } else {
+            let ctrl = match Deadline::start(u32::try_from(config.seconds).unwrap_or(u32::MAX)) {
+                Ok(mut deadline) => {
+                    let mut keep = || deadline.running();
+                    process.call_controlled(function, Vec::new(), Some(&mut keep), None)
+                }
+                Err(_) => ControlledOutcome::Cancelled,
+            };
+            match ctrl {
+                ControlledOutcome::Cancelled => None,
+                ControlledOutcome::Returned(v) => Some(Outcome::Returned(v)),
+                ControlledOutcome::Failed(d) => Some(Outcome::Failed(d)),
+                ControlledOutcome::Stopped(d) => Some(Outcome::Stopped(d)),
+            }
+        };
+        (outcome, controller)
+    };
+
+    let mut chaos_note: Option<String> = None;
+    let outcome_opt = if config.chaos {
+        let runs = config.chaos_runs.max(1);
+        let mut outcome_acc = None;
+        for i in 0..runs {
+            let seed = config.chaos_seed.wrapping_add(i as u64);
+            let rate = chaos::CHAOS_RATES[i % chaos::CHAOS_RATES.len()];
+            let (out, controller) = run_once(Some((seed, rate, None)));
+            let Some(out) = out else {
+                outcome_acc = None;
+                break;
+            };
+            if matches!(out, Outcome::Returned(_)) {
+                outcome_acc = Some(Some(out));
+                continue;
+            }
+            let fired_events = controller.map_or_else(Vec::new, |c| c.recorded_faults());
+            let fired: Vec<usize> = fired_events.iter().map(|e| e.index).collect();
+            let mut reproduces = |subset: &std::collections::BTreeSet<usize>| -> bool {
+                let (again, _) = run_once(Some((seed, rate, Some(subset.clone()))));
+                !matches!(again, Some(Outcome::Returned(_)) | None)
+            };
+            let minimal = chaos::shrink_chaos_faults(&mut reproduces, &fired);
+            let fault_desc = if minimal.is_empty() {
+                "no injected fault needed".to_string()
+            } else {
+                minimal
+                    .iter()
+                    .filter_map(|idx| {
+                        fired_events
+                            .iter()
+                            .find(|e| e.index == *idx)
+                            .map(|e| format!("#{} {}", e.index, e.kind))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            chaos_note = Some(format!(
+                "chaos seed {seed} rate {rate}%; minimal chaos faults ({} of {}): {fault_desc}; reproduce: mo test --chaos --seed {seed}",
+                minimal.len(),
+                fired.len()
+            ));
+            outcome_acc = Some(Some(out));
+            break;
+        }
+        outcome_acc.unwrap_or_default()
+    } else {
+        let (out, _) = run_once(None);
+        out
+    };
+    let Some(outcome_raw) = outcome_opt else {
+        test_report_error(
+            diags,
+            "example interrupted before its outcome was known",
+            obs.span,
+            Some(&obs.name),
+        );
+        return true;
     };
     let elapsed_us = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
 
@@ -700,6 +773,24 @@ fn run_one(
             obs.span,
             Some(&obs.name),
         );
+    }
+    if let Some(note) = chaos_note {
+        if config.json {
+            let mut escaped = String::new();
+            for ch in note.chars() {
+                match ch {
+                    '"' => escaped.push_str("\\\""),
+                    '\\' => escaped.push_str("\\\\"),
+                    '\n' => escaped.push_str("\\n"),
+                    '\r' => escaped.push_str("\\r"),
+                    '\t' => escaped.push_str("\\t"),
+                    c => escaped.push(c),
+                }
+            }
+            let _ = writeln!(output, "{{\"chaos\":\"{escaped}\"}}");
+        } else {
+            let _ = writeln!(output, "  {note}");
+        }
     }
     shown
 }

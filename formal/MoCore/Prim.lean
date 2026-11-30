@@ -712,10 +712,10 @@ def statePairs (es : List (Value × Value)) : List (String × String) :=
 /-- Host-capability operations outside `mocore`'s small-step model return an `outside` message. -/
 def IoOp.unmodeled? : IoOp → Option String
   | .connect | .connectSecure | .allowHosts | .send | .receive
-  | .networkFake | .networkFakeScripted | .networkRecordedCalls =>
+  | .networkFake | .networkFakeScripted | .networkRecordedCalls | .networkWithChaos =>
     some "Network is not modeled by mocore"
   | .sqliteOpen | .sqliteFake | .sqliteRun | .sqliteQuery | .sqliteExecuteRaw
-  | .sqliteExecBatch | .sqliteStatsRaw | .sqliteResetStatsRaw =>
+  | .sqliteExecBatch | .sqliteStatsRaw | .sqliteResetStatsRaw | .sqliteWithChaos =>
     some "Sqlite is not modeled by mocore"
   | .commandRunRaw | .commandWithin | .commandAllowPrograms | .commandFake
   | .commandAllowLoopback | .commandSpawnRaw | .commandProcessPid
@@ -726,7 +726,7 @@ def IoOp.unmodeled? : IoOp → Option String
     some "SecureRandom is not modeled by mocore"
   | .writeBytes | .rename | .fileOpen | .fileReadAt | .fileWriteAt
   | .fileSize | .fileTruncate | .fileSync
-  | .fileLockShared | .fileLockExclusive | .fileUnlock | .readFileOpen =>
+  | .fileLockShared | .fileLockExclusive | .fileUnlock | .readFileOpen | .filesCrash =>
     some "Files binary handles are not modeled by mocore"
   | .displayOpenRaw | .displayPresentRaw | .displayPollEventsRaw | .displaySize
   | .displayScaleFactor | .displaySetTitle | .displaySetCursorRaw
@@ -735,6 +735,8 @@ def IoOp.unmodeled? : IoOp → Option String
   | .displayFileDialogRaw | .displaySetMenuRaw | .displayLoadFontRaw
   | .displayFakeDialogsRaw =>
     some "Display is not modeled by mocore"
+  | .clockWithJitter =>
+    some "Clock jitter is not modeled by mocore"
   | _ => none
 
 /-- Operations modeled directly on one `World` state. -/

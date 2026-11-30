@@ -1554,6 +1554,40 @@ fn scripted_url_matches(entry_url: &str, entry_path: &str, url_prefix: &str) -> 
     url_prefix.ends_with('/') || rest.is_empty() || matches!(rest.as_bytes()[0], b'/' | b'?' | b'#')
 }
 
+pub(crate) fn network_is_fake_val(v: &Value) -> bool {
+    matches!(
+        v.as_capability().inner.downcast_ref::<NetworkCap>(),
+        Some(NetworkCap::Fake { .. } | NetworkCap::FakeScripted { .. })
+    )
+}
+
+pub(crate) fn chaos_net_fake(args: &[Value], op: HostOpId) -> bool {
+    match op {
+        HostOpId::NetworkConnect | HostOpId::NetworkConnectSecure => network_is_fake_val(&args[0]),
+        HostOpId::ConnectionSend | HostOpId::ConnectionReceive => matches!(
+            args[0]
+                .as_capability()
+                .inner
+                .downcast_ref::<ConnectionCap>(),
+            Some(ConnectionCap::Fake(_) | ConnectionCap::Scripted(_))
+        ),
+        _ => false,
+    }
+}
+
+pub(crate) fn chaos_net_error(
+    heap: &Heap,
+    types: &TypeTable,
+    result_ty: u32,
+    op: HostOpId,
+) -> Result<Value, HostError> {
+    let err = match op {
+        HostOpId::NetworkConnect | HostOpId::NetworkConnectSecure => NetErr::TimedOut,
+        _ => NetErr::Closed,
+    };
+    make_network_error(heap, types, result_ty, err, &Value::Unit, 0)
+}
+
 pub(crate) fn call_network(
     heap: &Heap,
     types: &TypeTable,

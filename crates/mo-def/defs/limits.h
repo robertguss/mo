@@ -720,6 +720,7 @@ static inline struct mo_limits mo_limits_default(void) {
 /* Universal capability flight recorder (.motrace): recorded hostop/actor events per trace,
  * total trace file size, rewind checkpoints, and the in-memory recent-trace ring on api servers. */
 #define MO_LIMIT_TRACE_EVENTS 262144
+#define MO_LIMIT_CHAOS_RUNS 1024
 #define MO_LIMIT_TRACE_BYTES (64 << 20)
 #define MO_LIMIT_TRACE_CHECKPOINTS 1024
 #define MO_LIMIT_API_RECENT_TRACES 32

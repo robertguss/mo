@@ -39,6 +39,11 @@ pub fn test_config_from_cli(cli: &Cli) -> TestConfig {
         door_plan: cli.door_plan,
         gated: false,
         first_failure: false,
+        chaos: cli.chaos,
+        chaos_seed: cli.seed.unwrap_or(1),
+        chaos_runs: cli
+            .chaos_runs
+            .map_or_else(|| if cli.seed.is_some() { 1 } else { 16 }, |n| n as usize),
     }
 }
 

@@ -104,11 +104,12 @@
     X(MAKE_FOLDER, "makeFolder") \
     X(READ_ONLY, "readOnly") X(NOW, "now") X(SLEEP, "sleep") X(RANDOM_INT, "randomInt") \
     X(CONSOLE_FAKE, "consoleFake") X(CONSOLE_FAKE_INPUT, "consoleFakeInput") \
-    X(FILES_IN_MEMORY, "filesInMemory") X(CLOCK_FIXED, "clockFixed") \
+    X(FILES_IN_MEMORY, "filesInMemory") X(FILES_CRASH, "filesCrash") X(CLOCK_FIXED, "clockFixed") \
+    X(CLOCK_WITH_JITTER, "clockWithJitter") \
     X(RANDOM_SEEDED, "randomSeeded") X(ARGS_OF, "argsOf") X(ENV_OF, "envOf") \
     X(CONNECT, "connect") X(CONNECT_SECURE, "connectSecure") X(SEND, "send") X(RECEIVE, "receive") \
-    X(NETWORK_FAKE, "networkFake") X(ALLOW_HOSTS, "allowHosts") \
-    X(SQLITE_OPEN, "sqliteOpen") X(SQLITE_FAKE, "sqliteFake") \
+    X(NETWORK_FAKE, "networkFake") X(NETWORK_WITH_CHAOS, "networkWithChaos") X(ALLOW_HOSTS, "allowHosts") \
+    X(SQLITE_OPEN, "sqliteOpen") X(SQLITE_FAKE, "sqliteFake") X(SQLITE_WITH_CHAOS, "sqliteWithChaos") \
     X(SQLITE_RUN, "sqliteRun") X(SQLITE_QUERY, "sqliteQuery") \
     X(SQLITE_EXECUTE_RAW, "sqliteExecuteRaw") \
     X(COMMAND_RUN_RAW, "commandRunRaw") X(COMMAND_WITHIN, "commandWithin") \

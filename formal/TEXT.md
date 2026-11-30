@@ -508,7 +508,7 @@ Each name in the following table means a **nullary S-expression**, e.g.
 | `ListOp` | `size isEmpty get first last append prepend concat reverse take drop set removeAt uncons enumerate contains unique` |
 | `MapOp` | `empty size isEmpty get has set remove keys values entries ofList take` |
 | `SetOp` | `empty size isEmpty has add remove union intersection difference toList ofList` |
-| `IoOp` | `argsList envGet print printError readLine printed printedErrors writeText appendText remove makeFolder readOnly now sleep randomInt consoleFake consoleFakeInput filesInMemory clockFixed randomSeeded argsOf envOf connect connectSecure allowHosts send receive networkFake` |
+| `IoOp` | `argsList envGet print printError readLine printed printedErrors writeText appendText remove makeFolder readOnly now sleep randomInt consoleFake consoleFakeInput filesInMemory filesCrash clockFixed clockWithJitter randomSeeded argsOf envOf connect connectSecure allowHosts send receive networkFake networkWithChaos sqliteWithChaos` |
 
 The non-nullary operation constructors are exactly:
 
@@ -672,6 +672,8 @@ lexically inside spec code may use them, as for `fail`, `printed` and
 | `Random.seeded(n)` | `randomSeeded` | Int | Random | random = four SplitMix64 outputs from n modulo 2⁶⁴ |
 | `Args.of(list)` | `argsOf` | List(Text) | Args | args = list |
 | `Env.of(map)` | `envOf` | Map(Text, Text) | Env | env = map entries |
+
+The spec-only chaos constructors `Files.crash` (`filesCrash`), `Network.with_chaos` (`networkWithChaos`), `Sqlite.with_chaos` (`sqliteWithChaos`) and `Clock.with_jitter` (`clockWithJitter`) are typed in the text format but not modeled: a reached call stops in the executable oracle with the corresponding not-modeled message.
 
 Default list/map fields are empty, now is zero, and random is seed 0's state
 (listed below). Every successful construction
