@@ -636,41 +636,59 @@ impl<'a> Process<'a> {
             .make_real_capability(&self.heap, &self.image.file.types, ty)
     }
 
-    fn call_main_inner(&mut self, main_fn: u32, max_steps: Option<u64>) -> Outcome {
+    fn main_entry_args(&mut self, main_fn: u32) -> Result<Vec<Value>, Box<Outcome>> {
         let fn_def = &self.image.file.functions[main_fn as usize];
+        let replaying = self.host.trace_player().is_some();
         let mut caps_by_kind: HashMap<u32, Value> = HashMap::new();
         let mut args = Vec::with_capacity(fn_def.parameters.len());
         for (param_idx, p) in fn_def.parameters.iter().enumerate() {
             let cap_kind = self.image.file.types.get(p.ty).capability;
             let cap_val = if cap_kind == Some(Capability::Simulation) {
-                let Some(svc_idx) = simulation::find_actor_service_for_param(
-                    &self.image.file,
-                    main_fn,
-                    param_idx as u32,
-                ) else {
-                    return Outcome::Stopped(Defect {
-                        reason: "unknown actor parameter in main".to_string(),
-                        limit_name: None,
-                        limit: 0,
-                        detail: None,
-                        frames: Vec::new(),
-                        variables: Vec::new(),
-                        variables_unavailable: false,
-                    });
-                };
-                match simulation::make_live_actor_capability(self.image, &self.heap, p.ty, svc_idx)
-                {
-                    Ok(v) => v,
-                    Err(reason) => {
-                        return Outcome::Stopped(Defect {
-                            reason,
+                if replaying {
+                    match self.heap.alloc_capability(
+                        Capability::Simulation,
+                        p.ty,
+                        std::rc::Rc::new(mo_host::ReplayHandleCap { id: 0 }),
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return Err(Box::new(Outcome::Stopped(host_error_to_defect(
+                                e.into(),
+                                self.limits.heap_size,
+                            ))));
+                        }
+                    }
+                } else {
+                    let Some(svc_idx) = simulation::find_actor_service_for_param(
+                        &self.image.file,
+                        main_fn,
+                        param_idx as u32,
+                    ) else {
+                        return Err(Box::new(Outcome::Stopped(Defect {
+                            reason: "unknown actor parameter in main".to_string(),
                             limit_name: None,
                             limit: 0,
                             detail: None,
                             frames: Vec::new(),
                             variables: Vec::new(),
                             variables_unavailable: false,
-                        });
+                        })));
+                    };
+                    match simulation::make_live_actor_capability(
+                        self.image, &self.heap, p.ty, svc_idx,
+                    ) {
+                        Ok(v) => v,
+                        Err(reason) => {
+                            return Err(Box::new(Outcome::Stopped(Defect {
+                                reason,
+                                limit_name: None,
+                                limit: 0,
+                                detail: None,
+                                frames: Vec::new(),
+                                variables: Vec::new(),
+                                variables_unavailable: false,
+                            })));
+                        }
                     }
                 }
             } else if let Some(existing) = caps_by_kind.get(&p.ty) {
@@ -685,13 +703,31 @@ impl<'a> Process<'a> {
                         v
                     }
                     Err(e) => {
-                        return Outcome::Stopped(host_error_to_defect(e, self.limits.heap_size));
+                        return Err(Box::new(Outcome::Stopped(host_error_to_defect(
+                            e,
+                            self.limits.heap_size,
+                        ))));
                     }
                 }
             };
             args.push(cap_val);
         }
-        self.call_inner(main_fn, args, max_steps)
+        Ok(args)
+    }
+
+    fn call_main_inner(&mut self, main_fn: u32, max_steps: Option<u64>) -> Outcome {
+        match self.main_entry_args(main_fn) {
+            Ok(args) => self.call_inner(main_fn, args, max_steps),
+            Err(outcome) => *outcome,
+        }
+    }
+
+    /// Executes `main` and reports the number of VM instructions used.
+    pub fn call_main_counted(&mut self, main_fn: u32, max_steps: Option<u64>) -> (Outcome, u64) {
+        match self.main_entry_args(main_fn) {
+            Ok(args) => self.call_inner_counted(main_fn, args, max_steps),
+            Err(outcome) => (*outcome, 0),
+        }
     }
 
     pub fn call(&mut self, fn_idx: u32, args: Vec<Value>) -> Outcome {
@@ -1956,12 +1992,17 @@ impl ExecCtx<'_, '_, '_> {
                             .clone();
                         self.stack.scratch_args.push(v);
                     }
-                    let res = self.host.call(
+                    let mut arg_types = Vec::with_capacity(arg_regs.len());
+                    for &reg in arg_regs {
+                        arg_types.push(fn_def.register_types[reg as usize]);
+                    }
+                    let res = self.host.call_typed(
                         self.heap,
                         &self.file.types,
                         host_op,
                         result_ty,
                         &self.stack.scratch_args,
+                        &arg_types,
                     );
                     self.stack.scratch_args.clear();
                     match res {
@@ -2024,22 +2065,63 @@ impl ExecCtx<'_, '_, '_> {
                             .clone();
                         self.stack.scratch_args.push(v);
                     }
-                    let prog = simulation::ProgramView {
-                        file: self.file,
-                        constants: self.constants,
-                        captureless: self.captureless,
-                        globals: self.globals.as_slice(),
-                        trace: self.trace,
+                    let is_send = sim_op == SimOpId::Send;
+                    let player = if is_send {
+                        self.host.trace_player()
+                    } else {
+                        None
                     };
-                    let res = simulation::exec_sim(
-                        &prog,
-                        self.heap,
-                        sim_op,
-                        descriptor,
-                        tool,
-                        result_ty,
-                        &self.stack.scratch_args,
-                    );
+                    let res = if let Some(player) = player {
+                        player.replay_actor_call(
+                            self.heap,
+                            &self.file.types,
+                            descriptor,
+                            tool,
+                            result_ty,
+                        )
+                    } else {
+                        let prog = simulation::ProgramView {
+                            file: self.file,
+                            constants: self.constants,
+                            captureless: self.captureless,
+                            globals: self.globals.as_slice(),
+                            trace: self.trace,
+                        };
+                        let res = simulation::exec_sim(
+                            &prog,
+                            self.heap,
+                            sim_op,
+                            descriptor,
+                            tool,
+                            result_ty,
+                            &self.stack.scratch_args,
+                        );
+                        if is_send && let Some(recorder) = self.host.trace_recorder() {
+                            let service = &self.file.services[descriptor as usize];
+                            let handler = &service.tools[tool as usize];
+                            let tool_name = self.file.string(handler.name).to_string();
+                            let mut arg_types = Vec::with_capacity(arg_regs.len());
+                            for &reg in arg_regs {
+                                arg_types.push(fn_def.register_types[reg as usize]);
+                            }
+                            let (status, reply) = match &res {
+                                Ok(v) => (0u8, Some(v)),
+                                Err(_) => (1u8, None),
+                            };
+                            recorder.record_actor_call(
+                                &self.file.types,
+                                descriptor,
+                                tool,
+                                tool_name,
+                                &arg_types,
+                                &self.stack.scratch_args,
+                                status,
+                                result_ty,
+                                reply,
+                            );
+                        }
+                        res
+                    };
                     self.stack.scratch_args.clear();
                     match res {
                         Ok(val) => self.write_reg(a[0] as usize, val, false),

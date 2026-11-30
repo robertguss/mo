@@ -12,7 +12,7 @@ use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -79,6 +79,8 @@ pub struct ApiServeOptions<'a> {
     pub library: Option<&'a Path>,
     /// Optional path where readiness JSON is written atomically once listening (`--ready-file`).
     pub ready_file: Option<&'a Path>,
+    /// Optional directory where `.motrace` flight recordings of failed requests are written (`--record`).
+    pub record_dir: Option<&'a Path>,
     /// VM limits.
     pub limits: Limits,
 }
@@ -125,6 +127,8 @@ struct ApiJobMeta {
 struct ApiGeneration {
     id: u64,
     wire: Arc<Vec<u8>>,
+    entry_source: String,
+    program_sha256: [u8; 32],
     wire_fn: u32,
     job_fn: u32,
     default_port: u16,
@@ -399,32 +403,40 @@ fn compile_api_inner(
         }
     };
 
-    let generation = ApiGeneration {
-        id: gen_id,
-        wire,
-        wire_fn,
-        job_fn,
-        default_port: entry_api.port,
-        cors: entry_api.cors.clone(),
-        statics: entry_api
-            .statics
-            .iter()
-            .map(|s| ApiStaticMount {
-                prefix: s.prefix.clone(),
-                dir: s.dir.clone(),
-            })
-            .collect(),
-        jobs: entry_api
-            .jobs
-            .iter()
-            .map(|j| ApiJobMeta {
-                name: j.name.clone(),
-                has_schedule: j.has_schedule,
-                interval_us: j.interval_us,
-            })
-            .collect(),
-        actor_services,
-        actors,
+    let generation = {
+        use sha2::{Digest, Sha256};
+        let mut sha = Sha256::new();
+        sha.update(wire.as_slice());
+        let digest: [u8; 32] = sha.finalize().into();
+        ApiGeneration {
+            id: gen_id,
+            entry_source: String::from_utf8_lossy(entry_file).into_owned(),
+            program_sha256: digest,
+            wire,
+            wire_fn,
+            job_fn,
+            default_port: entry_api.port,
+            cors: entry_api.cors.clone(),
+            statics: entry_api
+                .statics
+                .iter()
+                .map(|s| ApiStaticMount {
+                    prefix: s.prefix.clone(),
+                    dir: s.dir.clone(),
+                })
+                .collect(),
+            jobs: entry_api
+                .jobs
+                .iter()
+                .map(|j| ApiJobMeta {
+                    name: j.name.clone(),
+                    has_schedule: j.has_schedule,
+                    interval_us: j.interval_us,
+                })
+                .collect(),
+            actor_services,
+            actors,
+        }
     };
     Ok((generation, watched))
 }
@@ -1183,6 +1195,17 @@ fn drain_wake_pipe(wake_read: &OwnedFd) {
 }
 
 #[cfg(unix)]
+/// One recent failed-request `.motrace` recording retained in memory.
+pub struct RecentTraceEntry {
+    pub id: u64,
+    pub timestamp_us: u64,
+    pub method: String,
+    pub path: String,
+    pub status: u16,
+    pub reason: String,
+    pub trace_bytes: Vec<u8>,
+}
+
 struct WorkerPool {
     active_gen: Mutex<Arc<ApiGeneration>>,
     queue: Mutex<(VecDeque<HttpConn>, bool)>,
@@ -1198,6 +1221,9 @@ struct WorkerPool {
     bound_port: u16,
     limits: Limits,
     log_mutex: Mutex<()>,
+    recent_traces: Mutex<VecDeque<RecentTraceEntry>>,
+    record_dir: Option<PathBuf>,
+    trace_counter: AtomicU64,
 }
 
 #[cfg(unix)]
@@ -1303,6 +1329,90 @@ fn append_capability_and_actor_args(
 }
 
 #[cfg(unix)]
+fn trace_frames_for(
+    file: &mo_bytecode::BytecodeFile,
+    frames: &[mo_vm::DefectFrame],
+) -> Vec<mo_host::trace::TraceFrame> {
+    frames
+        .iter()
+        .map(|f| {
+            let (file_name, start, end) = match f.span {
+                Some((file_idx, start, end)) => (
+                    String::from_utf8_lossy(&file.files[file_idx as usize]).into_owned(),
+                    start,
+                    end,
+                ),
+                None => (String::new(), 0, 0),
+            };
+            mo_host::trace::TraceFrame {
+                function: file.function_name(f.function).to_string(),
+                file: file_name,
+                start,
+                end,
+            }
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+struct ApiTraceMeta<'a> {
+    status: u16,
+    method: &'a str,
+    path: &'a str,
+    reason: String,
+}
+
+#[cfg(unix)]
+fn finish_api_trace(
+    pool: &WorkerPool,
+    recorder: &mo_host::trace::TraceRecorder,
+    outcome: mo_host::trace::TraceOutcome,
+    total_steps: u64,
+    meta: ApiTraceMeta<'_>,
+) {
+    let ApiTraceMeta {
+        status,
+        method,
+        path,
+        reason,
+    } = meta;
+    use mo_host::trace::encode_trace;
+    let trace = recorder.finish(outcome, total_steps);
+    let Ok(bytes) = encode_trace(&trace) else {
+        return;
+    };
+    let id = pool.trace_counter.fetch_add(1, Ordering::Relaxed) + 1;
+    let timestamp_us = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0);
+    if let Some(dir) = &pool.record_dir {
+        let final_path = dir.join(format!("req-{id}-{status}.motrace"));
+        let tmp_path = dir.join(format!(".req-{id}-{status}.motrace.tmp"));
+        if std::fs::write(&tmp_path, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp_path, &final_path);
+        }
+    }
+    let entry = RecentTraceEntry {
+        id,
+        timestamp_us,
+        method: method.to_string(),
+        path: path.to_string(),
+        status,
+        reason,
+        trace_bytes: bytes,
+    };
+    let mut ring = pool
+        .recent_traces
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ring.push_back(entry);
+    while ring.len() > mo_def::limits::MO_LIMIT_API_RECENT_TRACES as usize {
+        ring.pop_front();
+    }
+}
+
+#[cfg(unix)]
 fn dispatch_vm_request(
     pool: &WorkerPool,
     generation: &ApiGeneration,
@@ -1314,6 +1424,7 @@ fn dispatch_vm_request(
 ) -> DispatchOutcome {
     let image = &worker.image;
     let env_vars = worker_env_vars(pool);
+    let trace_env = env_vars.clone();
     let mut host = match HostContext::stdio_with_root(Vec::new(), env_vars, Some(&pool.data_dir)) {
         Ok(h) => h,
         Err(_) => {
@@ -1325,6 +1436,21 @@ fn dispatch_vm_request(
         }
     };
     host.set_sqlite_pool(worker.sqlite_pool.clone());
+    let recorder = mo_host::trace::TraceRecorder::new(
+        mo_host::trace::TraceKind::ApiRequest,
+        generation.entry_source.clone(),
+        generation.program_sha256,
+        generation.wire_fn,
+        Vec::new(),
+        trace_env,
+        Some(mo_host::trace::RecordedHttpRequest {
+            method: req.method.clone(),
+            target: req.target.clone(),
+            headers: req.headers.clone(),
+            body: req.body.clone(),
+        }),
+    );
+    host.set_trace_recorder(recorder.clone());
     let mut proc = Process::new(image, pool.limits, host);
     let fn_def = &image.file().functions[generation.wire_fn as usize];
     let pcount = fn_def.parameters.len();
@@ -1417,15 +1543,41 @@ fn dispatch_vm_request(
         };
     }
 
-    let (outcome, _) = crate::call_with_budget_isolated(
+    let (outcome, steps_used) = crate::call_with_budget_isolated(
         &mut proc,
         generation.wire_fn,
         args,
         MO_LIMIT_API_REQUEST_WORK,
     );
+    let outcome_is_failed = matches!(&outcome, Outcome::Failed(_));
     let result = match outcome {
         Outcome::Returned(v) => v,
         Outcome::Failed(d) | Outcome::Stopped(d) => {
+            let trace_outcome = if outcome_is_failed {
+                mo_host::trace::TraceOutcome::Failed {
+                    reason: d.reason.clone(),
+                    detail: d.detail.clone(),
+                    frames: trace_frames_for(image.file(), &d.frames),
+                }
+            } else {
+                mo_host::trace::TraceOutcome::Stopped {
+                    reason: d.reason.clone(),
+                    detail: d.detail.clone(),
+                    frames: trace_frames_for(image.file(), &d.frames),
+                }
+            };
+            finish_api_trace(
+                pool,
+                &recorder,
+                trace_outcome,
+                steps_used,
+                ApiTraceMeta {
+                    status: 500,
+                    method: &req.method,
+                    path: req_path,
+                    reason: d.reason.clone(),
+                },
+            );
             let _guard = pool
                 .log_mutex
                 .lock()
@@ -1450,6 +1602,23 @@ fn dispatch_vm_request(
     let res_body_val = proc.heap().extract_field(&result, 2);
     let res_headers = res_headers_val.as_list();
     let res_body = res_body_val.as_bytes();
+    if status_code >= 500 {
+        finish_api_trace(
+            pool,
+            &recorder,
+            mo_host::trace::TraceOutcome::HttpResponse {
+                status: status_code as u16,
+                reason: None,
+            },
+            steps_used,
+            ApiTraceMeta {
+                status: status_code as u16,
+                method: &req.method,
+                path: req_path,
+                reason: format!("http {status_code}"),
+            },
+        );
+    }
     let is_head = req.method.eq_ignore_ascii_case("HEAD");
     let no_body = (100..200).contains(&status_code) || status_code == 204 || status_code == 304;
     let effective_ka = keep_alive && status_code < 500;
@@ -2084,6 +2253,9 @@ pub fn run_serve_api(
         bound_port: actual_port,
         limits: req_limits,
         log_mutex: Mutex::new(()),
+        recent_traces: Mutex::new(VecDeque::new()),
+        record_dir: opts.record_dir.map(Path::to_path_buf),
+        trace_counter: AtomicU64::new(0),
     });
 
     let target_workers = opts

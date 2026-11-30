@@ -17,6 +17,7 @@ mod real_files;
 #[cfg(test)]
 mod slice1d_tests;
 mod sqlite;
+pub mod trace;
 
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -43,6 +44,7 @@ pub use network::{OutboundError, OutboundStream};
 pub use real_files::open_confined_file;
 #[cfg(unix)]
 pub use sqlite::SqlitePool;
+pub use trace::{ReplayHandleCap, TraceMode, TracePlayer, TraceRecorder};
 
 #[expect(
     clippy::expect_used,
@@ -166,6 +168,7 @@ pub struct HostContext {
     allowed_hosts: Option<Vec<network::TargetRule>>,
     read_only_sandbox: bool,
     started: bool,
+    trace_mode: Option<TraceMode>,
 }
 
 impl HostContext {
@@ -194,6 +197,7 @@ impl HostContext {
             allowed_hosts: None,
             read_only_sandbox: false,
             started: false,
+            trace_mode: None,
         }
     }
 
@@ -267,6 +271,7 @@ impl HostContext {
             allowed_hosts: None,
             read_only_sandbox: false,
             started: false,
+            trace_mode: None,
         }
     }
 
@@ -279,6 +284,32 @@ impl HostContext {
     /// Refuses writable (`Files`, `Sqlite`, `Command`) capability creation in read-only sandboxes.
     pub fn set_read_only_sandbox(&mut self, read_only: bool) {
         self.read_only_sandbox = read_only;
+    }
+
+    /// Attaches a flight recorder to this host context.
+    pub fn set_trace_recorder(&mut self, recorder: TraceRecorder) {
+        self.trace_mode = Some(TraceMode::Record(recorder));
+    }
+
+    /// Attaches a flight replay player to this host context.
+    pub fn set_trace_player(&mut self, player: TracePlayer) {
+        self.trace_mode = Some(TraceMode::Replay(player));
+    }
+
+    #[must_use]
+    pub fn trace_recorder(&self) -> Option<TraceRecorder> {
+        match &self.trace_mode {
+            Some(TraceMode::Record(r)) => Some(r.clone()),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn trace_player(&self) -> Option<TracePlayer> {
+        match &self.trace_mode {
+            Some(TraceMode::Replay(p)) => Some(p.clone()),
+            _ => None,
+        }
     }
 
     #[cfg(unix)]
@@ -366,6 +397,9 @@ impl HostContext {
             .get(ty)
             .capability
             .expect("capability type must specify capability kind");
+        if matches!(self.trace_mode, Some(TraceMode::Replay(_))) {
+            return Ok(heap.alloc_capability(cap, ty, Rc::new(ReplayHandleCap { id: 0 }))?);
+        }
         if self.read_only_sandbox
             && matches!(
                 cap,
@@ -484,6 +518,38 @@ impl HostContext {
     }
 
     pub fn call(
+        &mut self,
+        heap: &Heap,
+        types: &TypeTable,
+        op: HostOpId,
+        result_ty: u32,
+        args: &[Value],
+    ) -> Result<Value, HostError> {
+        self.call_typed(heap, types, op, result_ty, args, &[])
+    }
+
+    /// Host operation dispatch with static argument types for flight recording and replay.
+    pub fn call_typed(
+        &mut self,
+        heap: &Heap,
+        types: &TypeTable,
+        op: HostOpId,
+        result_ty: u32,
+        args: &[Value],
+        arg_types: &[u32],
+    ) -> Result<Value, HostError> {
+        let mode = self.trace_mode.clone();
+        if let Some(TraceMode::Replay(player)) = &mode {
+            return player.replay_host_call(heap, types, op, result_ty);
+        }
+        let res = self.dispatch(heap, types, op, result_ty, args);
+        if let Some(TraceMode::Record(recorder)) = &mode {
+            recorder.record_host_op(types, op, result_ty, arg_types, args, &res);
+        }
+        res
+    }
+
+    fn dispatch(
         &mut self,
         heap: &Heap,
         types: &TypeTable,

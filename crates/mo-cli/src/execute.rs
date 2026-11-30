@@ -671,6 +671,7 @@ pub fn execute_cli(
                         .and_then(|b| std::str::from_utf8(b).ok());
                     let lib_dir = cli.library.as_deref().map(bytes_to_path);
                     let ready_file = cli.ready_file.as_deref().map(bytes_to_path);
+                    let record_dir = cli.record.as_deref().map(bytes_to_path);
                     let opts = mo_service::api_server::ApiServeOptions {
                         entry_file: cli.file(0),
                         data_dir: data_dir.as_deref(),
@@ -680,6 +681,7 @@ pub fn execute_cli(
                         watch: cli.watch,
                         library: lib_dir.as_deref(),
                         ready_file: ready_file.as_deref(),
+                        record_dir: record_dir.as_deref(),
                         limits: cli.limits,
                     };
                     return mo_service::api_server::run_serve_api(&opts, output, errors);
@@ -811,6 +813,30 @@ pub fn execute_cli(
             }
         }
         Command::Replay => {
+            if cli.files.len() == 1
+                && mo_host::trace::is_trace_file(bytes_to_path(cli.file(0)).as_ref())
+            {
+                let trace_path = bytes_to_path(cli.file(0)).into_owned();
+                let out_path = cli.output.as_deref().map(bytes_to_path);
+                let lib_dir = cli.library.as_deref().map(bytes_to_path);
+                let opts = mo_upgrade::TraceReplayOptions {
+                    trace_path: trace_path.as_path(),
+                    revised_file: cli.revised.as_deref(),
+                    to_test: cli.to_test,
+                    output_file: out_path.as_deref(),
+                    json: cli.json,
+                    library: lib_dir.as_deref(),
+                    version: MO_VERSION,
+                };
+                return run_on_source_stack(|| mo_upgrade::run_trace_replay(&opts, output, errors))
+                    .unwrap_or_else(|reason| {
+                        let _ = writeln!(
+                            errors,
+                            "mo replay: could not prepare pipeline stack: {reason}"
+                        );
+                        1
+                    });
+            }
             let data_dir = cli.data.as_deref().map(bytes_to_path);
             let artifact = cli.artifact.as_deref().map(bytes_to_path);
             let lib_dir = cli.library.as_deref().map(bytes_to_path);

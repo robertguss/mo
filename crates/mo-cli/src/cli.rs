@@ -177,6 +177,8 @@ pub struct Cli {
     pub files: Vec<Vec<u8>>,
     pub function: Option<Vec<u8>>,
     pub arguments: Vec<Vec<u8>>,
+    pub record: Option<Vec<u8>>,
+    pub to_test: bool,
 }
 
 impl Default for Cli {
@@ -243,6 +245,8 @@ impl Default for Cli {
             files: Vec::new(),
             function: None,
             arguments: Vec::new(),
+            record: None,
+            to_test: false,
         }
     }
 }
@@ -563,11 +567,13 @@ enum FlagId {
     App,
     Standalone,
     Icon,
+    Record,
+    ToTest,
 }
 
 impl FlagId {
-    const fn bit(self) -> u64 {
-        1u64 << (self as u8)
+    const fn bit(self) -> u128 {
+        1u128 << (self as u8)
     }
 }
 
@@ -726,7 +732,25 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         repeated: false,
         value: FlagValue::Text,
         maximum: 0,
-        commands: cmd_mask(&[Command::Emit]),
+        commands: cmd_mask(&[Command::Emit, Command::Replay]),
+    },
+    FlagSpec {
+        id: FlagId::Record,
+        name: b"--record",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Text,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Run, Command::Serve]),
+    },
+    FlagSpec {
+        id: FlagId::ToTest,
+        name: b"--to-test",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Replay]),
     },
     FlagSpec {
         id: FlagId::Port,
@@ -1221,6 +1245,8 @@ fn set_flag(
         FlagId::Calls => out.calls = n as u32,
         FlagId::Seconds => out.seconds = n as u32,
         FlagId::Jobs => out.jobs = n as u32,
+        FlagId::Record => out.record = op_bytes(),
+        FlagId::ToTest => out.to_test = true,
         FlagId::Output => out.output = op_bytes(),
         FlagId::Port => {
             let Some(port) = parse_port(op_slice) else {
@@ -1400,7 +1426,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     out.command = *cmd;
 
     let mut flags = true;
-    let mut seen = 0u64;
+    let mut seen = 0u128;
     let mut i = 2usize;
     while i < argv.len() {
         let arg = argv[i].as_slice();
@@ -1555,12 +1581,22 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     }
     let replay = out.command == Command::Replay;
     let query = out.command == Command::Query;
-    if replay && out.failure == 0 {
+    let replay_trace = replay
+        && out.files.len() == 1
+        && mo_host::trace::is_trace_file(bytes_to_path(&out.files[0]).as_ref());
+    if replay && !replay_trace && out.failure == 0 {
         return Err(refuse("replay needs --failure ID", Some(command), None));
     }
-    if replay && (out.data.is_none() == out.artifact.is_none()) {
+    if replay && !replay_trace && (out.data.is_none() == out.artifact.is_none()) {
         return Err(refuse(
             "give exactly one of --data DIR and --export ARTIFACT",
+            Some(command),
+            None,
+        ));
+    }
+    if replay_trace && (out.data.is_some() || out.artifact.is_some() || out.failure != 0) {
+        return Err(refuse(
+            "a .motrace replay takes no --data, --export or --failure",
             Some(command),
             None,
         ));
@@ -1758,7 +1794,12 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
             "maximum inputs/sequences per promise or recovery check",
         ),
         FlagId::Seconds => ("N", "time budget per promise in seconds"),
-        FlagId::Output => ("FILE", "output bytecode file path"),
+        FlagId::Output => ("FILE", "output file path"),
+        FlagId::Record => (
+            "PATH",
+            "record a .motrace flight trace (file, or directory on serve)",
+        ),
+        FlagId::ToTest => ("", "emit a zero-I/O regression test for the trace"),
         FlagId::Port => ("N", "TCP port to listen on (0..65535)"),
         FlagId::Data => (
             "DIR",
