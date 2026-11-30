@@ -71,7 +71,7 @@ fn render_diags(sources: &SourceMap, diags: &mut DiagBag, errors: &mut dyn Write
     let _ = errors.flush();
 }
 
-fn compile_entry(
+pub(crate) fn compile_entry(
     entry_path: &[u8],
     library: Option<&Path>,
     errors: &mut dyn Write,
@@ -114,7 +114,7 @@ fn compile_entry(
     Ok((image, wire))
 }
 
-fn find_main_entry(image: &Image) -> Option<u32> {
+pub(crate) fn find_main_entry(image: &Image) -> Option<u32> {
     let file = image.file();
     if file.modules.is_empty() {
         return None;
@@ -127,7 +127,7 @@ fn find_main_entry(image: &Image) -> Option<u32> {
     })
 }
 
-fn find_wire_entry(image: &Image) -> Option<u32> {
+pub(crate) fn find_wire_entry(image: &Image) -> Option<u32> {
     let file = image.file();
     if file.modules.is_empty() {
         return None;
@@ -140,14 +140,15 @@ fn find_wire_entry(image: &Image) -> Option<u32> {
         .find_map(|(i, f)| (file.string(f.name) == want).then_some(i as u32))
 }
 
-enum TraceOutcomeClass {
+#[derive(Debug)]
+pub(crate) enum TraceOutcomeClass {
     Returned(String),
     FailedLike(String),
     StoppedLike(String),
     HttpStatus(i64),
 }
 
-fn recorded_class(trace: &TraceFile) -> TraceOutcomeClass {
+pub(crate) fn recorded_class(trace: &TraceFile) -> TraceOutcomeClass {
     match &trace.outcome {
         TraceOutcome::Returned(r) => TraceOutcomeClass::Returned(r.clone()),
         TraceOutcome::Failed { reason, .. } => TraceOutcomeClass::FailedLike(reason.clone()),
@@ -158,7 +159,7 @@ fn recorded_class(trace: &TraceFile) -> TraceOutcomeClass {
     }
 }
 
-fn class_matches(recorded: &TraceOutcomeClass, replayed: &TraceOutcomeClass) -> bool {
+pub(crate) fn class_matches(recorded: &TraceOutcomeClass, replayed: &TraceOutcomeClass) -> bool {
     match (recorded, replayed) {
         (TraceOutcomeClass::Returned(a), TraceOutcomeClass::Returned(b)) => a == b,
         (TraceOutcomeClass::FailedLike(a), TraceOutcomeClass::FailedLike(b)) => a == b,
@@ -168,7 +169,7 @@ fn class_matches(recorded: &TraceOutcomeClass, replayed: &TraceOutcomeClass) -> 
     }
 }
 
-fn class_failed_side(class: &TraceOutcomeClass) -> bool {
+pub(crate) fn class_failed_side(class: &TraceOutcomeClass) -> bool {
     match class {
         TraceOutcomeClass::FailedLike(_) | TraceOutcomeClass::StoppedLike(_) => true,
         TraceOutcomeClass::HttpStatus(s) => *s >= 500,
@@ -181,12 +182,12 @@ fn render_value(image: &Image, ty: u32, val: &mo_heap::Value) -> String {
         .unwrap_or_else(|| "<unprintable>".to_string())
 }
 
-struct ReplayRun {
-    class: TraceOutcomeClass,
-    events_consumed: usize,
+pub(crate) struct ReplayRun {
+    pub(crate) class: TraceOutcomeClass,
+    pub(crate) events_consumed: usize,
 }
 
-fn replay_main(image: &Image, player: TracePlayer) -> Result<ReplayRun, String> {
+pub(crate) fn replay_main(image: &Image, player: TracePlayer) -> Result<ReplayRun, String> {
     let Some(main_fn) = find_main_entry(image) else {
         return Err("the entry module has no main function".to_string());
     };
@@ -206,17 +207,14 @@ fn replay_main(image: &Image, player: TracePlayer) -> Result<ReplayRun, String> 
     })
 }
 
-fn replay_api(
+/// Builds the wire-function arguments for a recorded api request: method, target,
+/// headers, body, and replay capabilities for the remaining parameters.
+pub(crate) fn build_api_args(
+    proc: &mut Process,
     image: &Image,
-    player: TracePlayer,
+    wire_fn: u32,
     req: &RecordedHttpRequest,
-) -> Result<ReplayRun, String> {
-    let Some(wire_fn) = find_wire_entry(image) else {
-        return Err("the entry module declares no api block".to_string());
-    };
-    let mut host = HostContext::stdio(Vec::new(), Vec::new());
-    host.set_trace_player(player.clone());
-    let mut proc = Process::new(image, Limits::default(), host);
+) -> Result<Vec<mo_heap::Value>, String> {
     let file = image.file();
     let fn_def = &file.functions[wire_fn as usize];
     let pcount = fn_def.parameters.len();
@@ -265,7 +263,21 @@ fn replay_api(
             .map_err(|_| "could not prepare replay capability".to_string())?;
         args.push(cap_val);
     }
+    Ok(args)
+}
 
+pub(crate) fn replay_api(
+    image: &Image,
+    player: TracePlayer,
+    req: &RecordedHttpRequest,
+) -> Result<ReplayRun, String> {
+    let Some(wire_fn) = find_wire_entry(image) else {
+        return Err("the entry module declares no api block".to_string());
+    };
+    let mut host = HostContext::stdio(Vec::new(), Vec::new());
+    host.set_trace_player(player.clone());
+    let mut proc = Process::new(image, Limits::default(), host);
+    let args = build_api_args(&mut proc, image, wire_fn, req)?;
     let outcome = proc.call(wire_fn, args);
     let class = match &outcome {
         Outcome::Returned(val) => {

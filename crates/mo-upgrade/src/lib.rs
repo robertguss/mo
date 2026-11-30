@@ -8,6 +8,7 @@ pub mod diff;
 pub mod offline;
 pub mod offline_output;
 pub mod rehearse;
+pub mod rewind;
 pub mod trace_replay;
 
 pub use diff::{DiffOptions, run_diff};

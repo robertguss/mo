@@ -18,6 +18,7 @@ pub mod identity;
 pub mod index;
 pub mod install;
 pub mod render;
+pub mod rewind_cmd;
 pub mod run;
 pub mod sandbox_exec;
 pub mod test_cmd;

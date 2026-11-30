@@ -292,6 +292,11 @@ fn invoke_service_fn(
         keep_running: None,
         trace: prog.trace,
         observer: None,
+        pause_at_step: None,
+        steps_done: 0,
+        captured: None,
+        inspect_target: None,
+        inspected: None,
     };
 
     match ctx.run_controlled() {

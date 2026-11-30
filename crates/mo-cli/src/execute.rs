@@ -654,6 +654,16 @@ pub fn execute_cli(
         return mo_service::upgrade::commands::run_upgrade_check(&opts, output, errors);
     }
     match cli.command {
+        Command::Rewind => {
+            return run_on_source_stack(|| crate::rewind_cmd::run_rewind(cli, output, errors))
+                .unwrap_or_else(|reason| {
+                    let _ = writeln!(
+                        errors,
+                        "mo rewind: could not prepare pipeline stack: {reason}"
+                    );
+                    1
+                });
+        }
         Command::Serve => {
             #[cfg(unix)]
             {

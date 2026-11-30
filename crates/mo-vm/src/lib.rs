@@ -5,6 +5,7 @@
 #[cfg(test)]
 mod fuzz_tests;
 mod number;
+pub mod rewind;
 pub mod simulation;
 
 use std::cell::RefCell;
@@ -529,6 +530,11 @@ fn run_init_function(
         keep_running: None,
         trace: image.trace.as_ref(),
         observer: None,
+        pause_at_step: None,
+        steps_done: 0,
+        captured: None,
+        inspect_target: None,
+        inspected: None,
     };
     let outcome = match ctx.run_controlled() {
         ControlledOutcome::Returned(v) => Outcome::Returned(v),
@@ -813,6 +819,11 @@ impl<'a> Process<'a> {
                 keep_running,
                 trace: self.image.trace.as_ref(),
                 observer: observer.as_deref_mut(),
+                pause_at_step: None,
+                steps_done: 0,
+                captured: None,
+                inspect_target: None,
+                inspected: None,
             };
             ctx.run_controlled()
         };
@@ -837,6 +848,69 @@ impl<'a> Process<'a> {
         args: Vec<Value>,
         work_remaining: Option<u64>,
     ) -> (Outcome, u64) {
+        let (outcome, used, _, _) =
+            self.call_inner_rewind(fn_idx, args, work_remaining, None, None);
+        (outcome, used)
+    }
+
+    /// Executes `fn_idx`, pausing before the instruction at `pause_at` when given.
+    ///
+    /// Returns the outcome, instructions executed, the mid-execution snapshot captured at
+    /// the pause point (or the finished-state snapshot when execution ended first), and the
+    /// structured inspection of `inspect_target` when requested.
+    pub fn call_to_step(
+        &mut self,
+        fn_idx: u32,
+        args: Vec<Value>,
+        target_step: u64,
+        inspect_target: Option<(&str, Option<&str>)>,
+    ) -> (
+        Outcome,
+        u64,
+        Option<rewind::StepSnapshot>,
+        Option<rewind::InspectedValue>,
+    ) {
+        let inspect = inspect_target.map(|(n, p)| (n.to_string(), p.map(str::to_string)));
+        self.call_inner_rewind(
+            fn_idx,
+            args,
+            Some(target_step.saturating_add(1)),
+            Some(target_step),
+            inspect,
+        )
+    }
+
+    /// Executes `main` like [`Process::call_to_step`], preparing capabilities first.
+    pub fn call_main_to_step(
+        &mut self,
+        main_fn: u32,
+        target_step: u64,
+        inspect_target: Option<(&str, Option<&str>)>,
+    ) -> (
+        Outcome,
+        u64,
+        Option<rewind::StepSnapshot>,
+        Option<rewind::InspectedValue>,
+    ) {
+        match self.main_entry_args(main_fn) {
+            Ok(args) => self.call_to_step(main_fn, args, target_step, inspect_target),
+            Err(outcome) => (*outcome, 0, None, None),
+        }
+    }
+
+    fn call_inner_rewind(
+        &mut self,
+        fn_idx: u32,
+        args: Vec<Value>,
+        work_remaining: Option<u64>,
+        pause_at: Option<u64>,
+        inspect_target: Option<(String, Option<String>)>,
+    ) -> (
+        Outcome,
+        u64,
+        Option<rewind::StepSnapshot>,
+        Option<rewind::InspectedValue>,
+    ) {
         let initial_budget = work_remaining.unwrap_or(0);
         let fn_def = &self.image.file.functions[fn_idx as usize];
         let bytes = frame_size_bytes(fn_def.register_types.len());
@@ -852,6 +926,8 @@ impl<'a> Process<'a> {
                     variables_unavailable: false,
                 }),
                 0,
+                None,
+                None,
             );
         }
         if bytes > self.limits.stack_size {
@@ -866,6 +942,8 @@ impl<'a> Process<'a> {
                     variables_unavailable: false,
                 }),
                 0,
+                None,
+                None,
             );
         }
 
@@ -895,20 +973,72 @@ impl<'a> Process<'a> {
             keep_running: None,
             trace: self.image.trace.as_ref(),
             observer: None,
+            pause_at_step: pause_at,
+            steps_done: 0,
+            captured: None,
+            inspect_target,
+            inspected: None,
         };
-        let outcome = match ctx.run_controlled() {
+        let controlled = ctx.run_controlled();
+        let paused = ctx.captured.is_some();
+        let inspected = ctx.inspected.take();
+        let outcome = match controlled {
             ControlledOutcome::Returned(v) => Outcome::Returned(v),
             ControlledOutcome::Failed(d) => Outcome::Failed(d),
             ControlledOutcome::Stopped(d) => Outcome::Stopped(d),
-            ControlledOutcome::Cancelled => Outcome::Stopped(ctx.build_defect(
-                "internal error: instruction budget exhausted".to_string(),
-                None,
-                0,
-                None,
-            )),
+            ControlledOutcome::Cancelled => {
+                if paused {
+                    let used = ctx.steps_done;
+                    return (
+                        Outcome::Returned(Value::Unit),
+                        used,
+                        ctx.captured.take(),
+                        inspected,
+                    );
+                }
+                Outcome::Stopped(ctx.build_defect(
+                    "internal error: instruction budget exhausted".to_string(),
+                    None,
+                    0,
+                    None,
+                ))
+            }
         };
-        let used = initial_budget.saturating_sub(ctx.work_remaining.unwrap_or(0));
-        (outcome, used)
+        let used = if pause_at.is_some() {
+            ctx.steps_done
+        } else {
+            initial_budget.saturating_sub(ctx.work_remaining.unwrap_or(0))
+        };
+        let finished_snap = if pause_at.is_some() {
+            let label = match &outcome {
+                Outcome::Returned(_) => "returned".to_string(),
+                Outcome::Failed(d) => format!("failed: {}", d.reason),
+                Outcome::Stopped(d) => format!("stopped: {}", d.reason),
+            };
+            match &outcome {
+                Outcome::Failed(d) | Outcome::Stopped(d) => Some(rewind::snapshot_from_defect(
+                    &self.image.file,
+                    used,
+                    d,
+                    label,
+                )),
+                Outcome::Returned(_) => Some(rewind::StepSnapshot {
+                    step: used,
+                    function_idx: fn_idx,
+                    function_name: self.image.file.function_name(fn_idx).to_string(),
+                    pc: 0,
+                    span: None,
+                    frames: Vec::new(),
+                    locals: Vec::new(),
+                    host_events_consumed: 0,
+                    finished: true,
+                    outcome: Some(label),
+                }),
+            }
+        } else {
+            None
+        };
+        (outcome, used, finished_snap, inspected)
     }
 }
 
@@ -1000,6 +1130,11 @@ pub(crate) struct ExecCtx<'a, 'k, 'f> {
     pub(crate) keep_running: Option<&'k mut (dyn FnMut() -> bool + 'f)>,
     pub(crate) trace: Option<&'a RefCell<VmTrace>>,
     pub(crate) observer: Option<&'a mut CallObserver>,
+    pub(crate) pause_at_step: Option<u64>,
+    pub(crate) steps_done: u64,
+    pub(crate) captured: Option<rewind::StepSnapshot>,
+    pub(crate) inspect_target: Option<(String, Option<String>)>,
+    pub(crate) inspected: Option<rewind::InspectedValue>,
 }
 
 impl ExecCtx<'_, '_, '_> {
@@ -1199,12 +1334,19 @@ impl ExecCtx<'_, '_, '_> {
             {
                 return ControlledOutcome::Cancelled;
             }
+            if self.pause_at_step == Some(self.steps_done) {
+                let snap = self.capture_snapshot(self.steps_done, false, None);
+                self.inspected = self.capture_inspect();
+                self.captured = Some(snap);
+                return ControlledOutcome::Cancelled;
+            }
             if let Some(ref mut rem) = self.work_remaining {
                 if *rem == 0 {
                     return ControlledOutcome::Cancelled;
                 }
                 *rem -= 1;
             }
+            self.steps_done += 1;
             if let Some(cell) = self.trace {
                 let exceeded = {
                     let mut tr = cell.borrow_mut();
