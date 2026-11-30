@@ -119,6 +119,7 @@ pub enum CheckedOr {
     Absent,
     Bool,
     Option,
+    Result,
 }
 
 /// Resolved `try` propagation metadata (`struct mo_checked_try`).

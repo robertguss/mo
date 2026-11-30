@@ -191,9 +191,13 @@ fn group_by(items: List(T), key: fn(T) : K) : Map(K, List(T))
   var groups = {}
   for item in items
     k = key(item)
-    (existing, rest) = groups.take(k)
-    members = existing or []
-    groups = rest.set(k, members.append(item))
+    case groups.get(k)
+      Some(members):
+        groups = groups.set(k, [])
+        groups = groups.set(k, members.append(item))
+      None:
+        groups = groups.set(k, [item])
+    end
   end
   groups
 end

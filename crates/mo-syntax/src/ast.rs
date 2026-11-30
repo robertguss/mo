@@ -115,6 +115,7 @@ pub enum SyntaxKind {
     Postfix,
     Prefix,
     IfPart,
+    RecordUpdate,
 }
 
 /// Surface token kind, independent of Bison's generated values (`enum mo_syntax_token`).
@@ -195,11 +196,12 @@ pub enum TokenKind {
     Star,
     Slash,
     Percent,
+    With,
 }
 
 impl TokenKind {
     /// Total number of `TokenKind` variants (`MO_T_PERCENT + 1`).
-    pub const COUNT: usize = (Self::Percent as usize) + 1;
+    pub const COUNT: usize = (Self::With as usize) + 1;
 
     /// Zero-based discriminant index in `0..Self::COUNT`.
     #[must_use]
@@ -285,6 +287,7 @@ impl TokenKind {
             Self::Star => "*",
             Self::Slash => "/",
             Self::Percent => "%",
+            Self::With => "with",
         }
     }
 
@@ -343,6 +346,7 @@ impl TokenKind {
             Self::Struct => Some("struct"),
             Self::Enum => Some("enum"),
             Self::Var => Some("var"),
+            Self::With => Some("with"),
             Self::If => Some("if"),
             Self::Else => Some("else"),
             Self::Case => Some("case"),

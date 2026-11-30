@@ -8,8 +8,8 @@ fn update(entries: Map(K, V), key: K, default: V, f: fn(V) : V) : Map(K, V)
     {"a": 1}.update("b", 10, fn(n) n + 1 end) == {"a": 1, "b": 11}
   end
 
-  (existing, rest) = entries.take(key)
-  rest.set(key, f(existing or default))
+  current = entries.get(key) or default
+  entries.set(key, f(current))
 end
 
 test "take removes and returns a value, or leaves the map unchanged"

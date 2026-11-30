@@ -200,7 +200,7 @@ fn bracket_items(tree: &SyntaxTree, nid: NodeId) -> Option<ItemList> {
         }
         SyntaxKind::Tuple => Some(nid),
         SyntaxKind::Fn => n.children.get(1).copied().flatten(),
-        SyntaxKind::Call => n.children.last().copied().flatten(),
+        SyntaxKind::Call | SyntaxKind::RecordUpdate => n.children.last().copied().flatten(),
         SyntaxKind::TypeArgs => {
             closer = TokenKind::RBrack;
             n.children.last().copied().flatten()
@@ -651,6 +651,7 @@ fn blank_trivia(source: &SourceFile, tree: &mut SyntaxTree, root: NodeId) {
             | SyntaxKind::FieldAccess
             | SyntaxKind::Qualified
             | SyntaxKind::Position
+            | SyntaxKind::RecordUpdate
             | SyntaxKind::Int
             | SyntaxKind::Decimal
             | SyntaxKind::Char

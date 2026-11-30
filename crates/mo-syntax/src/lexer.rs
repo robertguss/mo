@@ -78,6 +78,7 @@ const KEYWORDS: &[(&str, TokenKind)] = &[
     ("test", TokenKind::Test),
     ("assert", TokenKind::Assert),
     ("where", TokenKind::Where),
+    ("with", TokenKind::With),
     ("end", TokenKind::End),
     ("service", TokenKind::Service),
     ("api", TokenKind::Api),
@@ -139,7 +140,8 @@ const fn continues(token: TokenKind, before: bool) -> bool {
         | TokenKind::MinusEq
         | TokenKind::Minus
         | TokenKind::Not
-        | TokenKind::Try => !before,
+        | TokenKind::Try
+        | TokenKind::With => !before,
         TokenKind::Eof
         | TokenKind::Error
         | TokenKind::Nl

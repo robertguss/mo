@@ -205,6 +205,7 @@ static const struct {
     {"use", USE},
     {"var", VAR},
     {"where", WHERE},
+    {"with", WITH},
     {"while", WHILE},
     {"service", SERVICE},
     {"api", API},

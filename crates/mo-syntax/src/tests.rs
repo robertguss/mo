@@ -832,7 +832,7 @@ fn grammar_corpus_and_reference_blocks() {
         assert!(check_format_bytes(&bytes, None, 100));
         good_count += 1;
     }
-    assert_eq!(good_count, 13);
+    assert_eq!(good_count, 14);
 
     let mut bad_count = 0usize;
     for entry in std::fs::read_dir(&bad_dir).unwrap() {
@@ -851,7 +851,7 @@ fn grammar_corpus_and_reference_blocks() {
         );
         bad_count += 1;
     }
-    assert_eq!(bad_count, 90);
+    assert_eq!(bad_count, 94);
 
     let mut bad_file_count = 0usize;
     for entry in std::fs::read_dir(&bad_files_dir).unwrap() {

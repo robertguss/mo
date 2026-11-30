@@ -82,7 +82,7 @@ reserved:
 ```text
 allows and assert break case continue else end enum examples expose false fn
 for forbids if implies in is module not or promise return service stop struct test true
-try use var where while
+try use var where while with
 ```
 
 `service` is reserved. The service-clause words `state`, `tools`, `every`,
@@ -381,6 +381,18 @@ there, whatever their order in the declaration. There are no optional fields; a
 field that may be missing has an `Option` type. Records have no methods:
 functions in the record's module work on it (section 5.4).
 
+`record with { field: value, ... }` builds a record that is the same except
+for the named fields. It is still a construction of the whole record: the
+fields are computed in the order they are written, every other field keeps its
+value, and when the old record has no other holder the new one reuses its
+memory.
+
+<!-- mo-example: fragment -->
+```mo
+moved = point with { x: point.x + dx, y: point.y + dy }
+renamed = user with { name: "ana" }
+```
+
 ### 4.2 Choice types
 
 An `enum` declares a choice type: each value is exactly one of its cases. A
@@ -587,8 +599,11 @@ tax = subtotal * 0.2
 ### 6.2 Variables
 
 `var name = value` declares a name that can be assigned again within the
-function or anonymous function that declares it. Assigning to a field, or to a
-field of a field, builds a new record with that field changed:
+function or anonymous function that declares it. The value's type may be
+written out, as in `var counts: Map(Text, Int) = {}`: useful when the value is
+empty, and a check that the value is what was meant when it isn't. Assigning
+to a field, or to a field of a field, builds a new record with that field
+changed:
 
 <!-- mo-example: fragment -->
 ```mo
@@ -678,7 +693,11 @@ and an arm may have a guard, as in `Some(n) if n > 10: "many"`.
 
 A case with named fields is matched by naming them, even when it has only
 one: `NotFound(path: p)`, or `NotFound(path: _)` to ignore the path. The form
-`Circle(p)` is only for a case's one unnamed value.
+`Circle(p)` is only for a case's one unnamed value. When the fields a case or
+record carries don't matter, a trailing `..` ignores them without naming each
+one: `Some(..)` matches any `Some`, `Rectangle(..)` any `Rectangle`, and
+`Rectangle(width: w, ..)` binds the width alone. A case with no fields, such
+as `None`, is matched without parentheses, so `None(..)` is an error.
 
 ### 7.4 is
 
@@ -743,6 +762,22 @@ end
 `x or default` gives the value inside a `Some`, or the default for `None`, and
 computes `default` only for `None`. `x.or_fail(e)` turns `None` into
 `Error(e)`; it is a function, so `e` is computed even when `x` is a `Some`.
+When `None` means the function can't go on, `x or return`, `x or break` and
+`x or continue` leave the function, loop or loop round for the missing case;
+`return` may carry a value, as in `x or return Error(...)`. Like the defaults,
+these sit at the end of the expression, one to an expression:
+
+<!-- mo-example: fragment -->
+```mo
+fn total(xs: List(Option(Int))) : Result(Int, Empty)
+  var sum = 0
+  for x in xs
+    sum += x or continue
+  end
+  Ok(sum)
+end
+```
+
 `case` and `is` handle both cases:
 
 <!-- mo-example: fragment -->
@@ -776,6 +811,11 @@ fn parse_quantity(text: Text) : Result(Int, QuantityError)
   end
 end
 ```
+
+`result or return Error(...)` takes the value out of an `Ok`, or returns a
+failure for the `Error` it found: like `try` with the failure named, when the
+`Error` can't become the function's own failure type (section 8.3). After
+`or return`, `or break` or `or continue`, the `Result` is handled.
 
 ### 8.3 Passing failures upward: try
 

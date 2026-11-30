@@ -315,11 +315,34 @@ impl<'a> InferState<'a> {
                     return false;
                 };
                 let unnamed = bcase.count != 0 && bcase.fields[0].is_none();
-                let arg_children = args.map(|a| self.node(a).children.clone());
+                let mut arg_children = args.map(|a| self.node(a).children.clone());
+                let trailing_rest = arg_children.as_ref().is_some_and(|c| {
+                    c.last().copied().flatten().is_some_and(|x| {
+                        self.node(x).kind == SyntaxKind::Rest && self.node(x).children.is_empty()
+                    })
+                });
+                if trailing_rest {
+                    if bcase.count == 0 {
+                        let span = self.node(node).span;
+                        return self.problem(
+                            ErrorCode::PatternFields,
+                            span,
+                            "the pattern doesn't match the case's fields",
+                            Some("A case without fields has no fields to elide (reference 7.3)."),
+                            None,
+                        );
+                    }
+                    if let Some(c) = arg_children.as_mut() {
+                        c.pop();
+                    }
+                }
                 let bad_shape = (unnamed
                     && arg_children.as_ref().is_none_or(|c| {
-                        c.len() != 1
-                            || c[0].is_some_and(|x| self.node(x).kind == SyntaxKind::NamedArg)
+                        (c.len() != 1 && !(trailing_rest && c.is_empty()))
+                            || c.first()
+                                .copied()
+                                .flatten()
+                                .is_some_and(|x| self.node(x).kind == SyntaxKind::NamedArg)
                     }))
                     || (!unnamed && bcase.count != 0 && args.is_none());
                 if bad_shape {
@@ -449,10 +472,34 @@ impl<'a> InferState<'a> {
             if !self.unify(ty, nominal, 0) {
                 return false;
             }
-            let arg_children = args.map(|a| self.node(a).children.clone());
+            let mut arg_children = args.map(|a| self.node(a).children.clone());
+            let trailing_rest = arg_children.as_ref().is_some_and(|c| {
+                c.last().copied().flatten().is_some_and(|x| {
+                    self.node(x).kind == SyntaxKind::Rest && self.node(x).children.is_empty()
+                })
+            });
+            if trailing_rest {
+                if data_count == 0 {
+                    let span = self.node(node).span;
+                    return self.problem(
+                        ErrorCode::PatternFields,
+                        span,
+                        "the pattern doesn't match the case's fields",
+                        Some("A case without fields has no fields to elide (reference 7.3)."),
+                        Some(self.interfaces.symbol(symbol).name_span),
+                    );
+                }
+                if let Some(c) = arg_children.as_mut() {
+                    c.pop();
+                }
+            }
             let bad_shape = (data_unnamed
                 && arg_children.as_ref().is_none_or(|c| {
-                    c.len() != 1 || c[0].is_some_and(|x| self.node(x).kind == SyntaxKind::NamedArg)
+                    (c.len() != 1 && !(trailing_rest && c.is_empty()))
+                        || c.first()
+                            .copied()
+                            .flatten()
+                            .is_some_and(|x| self.node(x).kind == SyntaxKind::NamedArg)
                 }))
                 || (!data_unnamed && args.is_none() && data_count != 0);
             if bad_shape {

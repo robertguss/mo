@@ -25,7 +25,7 @@ use crate::apis::{lower_apitest_run_job, lower_apitest_send, lower_apitest_start
 use crate::context::{LowerResult, UNSET_EXPR};
 use crate::cps::{BodyLowerer, ContinuationKind};
 use crate::scalar::{lower_error_text, lower_operator, lower_to_text};
-use crate::types::{lower_instance, lower_proof};
+use crate::types::{lower_ctors, lower_instance, lower_proof};
 
 pub(crate) fn lower_cps_kind(b: &BodyLowerer<'_, '_>, r: &CheckedExpression) -> SyntaxKind {
     if r.operation != TokenKind::Eof {
@@ -989,6 +989,45 @@ pub(crate) fn lower_cps_application(
         )?;
         let fname = b.p.instances[inst].fun.name.clone();
         return b.p.expr_call(fname, args);
+    }
+
+    if kind == SyntaxKind::RecordUpdate {
+        let result = b.lower_ty(r.ty)?;
+        let ctors = lower_ctors(b.p, result)?;
+        if ctors.len() != 1 || args.is_empty() {
+            return b.p.refuse(
+                ErrorCode::LowerUnfinished,
+                "record update without one constructor",
+            );
+        }
+        let ctor = &ctors[0];
+        let mut updates = vec![None; ctor.fields.len()];
+        for (i, &arg_e) in args.iter().enumerate().skip(1) {
+            let op_row = b.row(r.operands[i]);
+            let slot = op_row.field.unwrap_or((i - 1) as u32) as usize;
+            if slot < updates.len() {
+                updates[slot] = Some(arg_e);
+            }
+        }
+        let mut names = Vec::with_capacity(ctor.fields.len());
+        let mut con_args = Vec::with_capacity(ctor.fields.len());
+        for update in &updates {
+            let name = b.p.fresh()?;
+            names.push(name.clone());
+            con_args.push(match update {
+                Some(v) => *v,
+                None => b.p.expr_var(name)?,
+            });
+        }
+        let rebuilt = b.p.expr_con(result, ctor.name.clone(), con_args)?;
+        return b.p.alloc_expr(Expr::Case {
+            expr: args[0],
+            arms: vec![Arm {
+                ctor: ctor.name.clone(),
+                names,
+                body: rebuilt,
+            }],
+        });
     }
 
     // 5. Constructors (user struct/enum case or built-in constructor)

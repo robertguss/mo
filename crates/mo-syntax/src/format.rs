@@ -97,6 +97,7 @@ const FIXED_TOKENS: &[(TokenKind, &str)] = &[
     (TokenKind::Test, "test"),
     (TokenKind::Assert, "assert"),
     (TokenKind::Where, "where"),
+    (TokenKind::With, "with"),
     (TokenKind::End, "end"),
     (TokenKind::Service, "service"),
     (TokenKind::Actor, "actor"),
@@ -315,6 +316,7 @@ impl<'a> Printer<'a> {
             .is_some_and(|c| c.node == boundary_owner);
         let mut separate = CommentCursor::new(boundary_owner);
 
+        let pad = owner.is_some_and(|o| self.tree.node(o).kind == SyntaxKind::RecordUpdate);
         self.op(DocKind::AlignLine);
         self.op(DocKind::Group);
         self.text(open);
@@ -335,7 +337,7 @@ impl<'a> Printer<'a> {
             });
 
         if !envelope && !items.is_empty() {
-            self.soft(0);
+            self.soft(usize::from(pad));
         }
 
         let count = items.len();
@@ -364,7 +366,7 @@ impl<'a> Printer<'a> {
         }
         self.op(DocKind::Unnest);
         if !envelope {
-            self.soft(0);
+            self.soft(usize::from(pad));
         }
         self.text(close);
         self.op(DocKind::EndGroup);
@@ -487,10 +489,15 @@ impl<'a> Printer<'a> {
 
     fn postfix_step(&mut self, step_id: NodeId, receiver_opt: Option<NodeId>) {
         let step = self.tree.node(step_id);
-        if step.kind == SyntaxKind::Call || step.kind == SyntaxKind::TypeArgs {
+        if step.kind == SyntaxKind::Call
+            || step.kind == SyntaxKind::TypeArgs
+            || step.kind == SyntaxKind::RecordUpdate
+        {
             if let Some(seq_id) = step.children.last().copied().flatten() {
                 let (open, close) = if step.kind == SyntaxKind::TypeArgs {
                     ("[", "]")
+                } else if step.kind == SyntaxKind::RecordUpdate {
+                    (" with {", "}")
                 } else {
                     ("(", ")")
                 };
@@ -957,6 +964,12 @@ impl<'a> Printer<'a> {
                     self.text("var ");
                 }
                 self.node_opt(child(0));
+                if n.kind == SyntaxKind::Var
+                    && let Some(ty) = child(2)
+                {
+                    self.text(": ");
+                    self.node(ty, None);
+                }
                 self.text(if rewritten.is_some() || n.kind == SyntaxKind::AddAssign {
                     " +="
                 } else if n.kind == SyntaxKind::SubAssign {
@@ -1174,6 +1187,7 @@ impl<'a> Printer<'a> {
                 self.node_opt(n.children[count - 1]);
             }
             SyntaxKind::Call
+            | SyntaxKind::RecordUpdate
             | SyntaxKind::TypeArgs
             | SyntaxKind::FieldAccess
             | SyntaxKind::Qualified
@@ -1254,7 +1268,9 @@ impl<'a> Printer<'a> {
             }
             SyntaxKind::Rest => {
                 self.text("..");
-                self.node_opt(child(0));
+                if let Some(inner) = child(0) {
+                    self.node(inner, None);
+                }
             }
             SyntaxKind::Stop => {
                 self.text("stop ");

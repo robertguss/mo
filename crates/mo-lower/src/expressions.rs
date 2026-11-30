@@ -1658,11 +1658,7 @@ fn finish_task(b: &mut BodyLowerer<'_, '_>, mut t: Task) -> LowerResult<()> {
             let op0_ty = b.lower_ty(b.row(r.operands[0]).ty)?;
             let is_result = matches!(b.p.core_ty(op0_ty), Ty::Result { .. });
             let some_var = b.p.fresh()?;
-            let err_var = if k.kind == ContinuationKind::Try && is_result {
-                Some(b.p.fresh()?)
-            } else {
-                None
-            };
+            let err_var = if is_result { Some(b.p.fresh()?) } else { None };
 
             let (arms, some_arm_idx, none_arm_idx) = if is_result {
                 (
@@ -2017,7 +2013,7 @@ fn can_split_field_rhs(
         if node.assignment
             || node.try_info.is_some()
             || node.match_info.is_some()
-            || node.or_kind == CheckedOr::Option
+            || matches!(node.or_kind, CheckedOr::Option | CheckedOr::Result)
             || matches!(
                 node.operation,
                 TokenKind::And | TokenKind::Or | TokenKind::Implies
@@ -2106,7 +2102,7 @@ fn row_task(b: &mut BodyLowerer<'_, '_>, t: Task) -> LowerResult<()> {
         return b.emit(r.operands[0], t.state, k, t.out);
     }
 
-    if r.or_kind == CheckedOr::Option {
+    if matches!(r.or_kind, CheckedOr::Option | CheckedOr::Result) {
         let rty = b.lower_ty(r.ty)?;
         let (done, out) = branch_join(b, t, rty)?;
         let k = b.alloc_cont(ContinuationKind::Option)?;
@@ -2654,7 +2650,8 @@ fn run_cps_loop(b: &mut BodyLowerer<'_, '_>) -> LowerResult<()> {
                 }
 
                 if r.operation == TokenKind::And
-                    || (r.operation == TokenKind::Or && r.or_kind != CheckedOr::Option)
+                    || (r.operation == TokenKind::Or
+                        && !matches!(r.or_kind, CheckedOr::Option | CheckedOr::Result))
                     || r.operation == TokenKind::Implies
                 {
                     let is_or = r.operation == TokenKind::Or;

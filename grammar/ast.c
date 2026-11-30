@@ -106,9 +106,15 @@ static bool check_case_pattern(struct lexer *lx, const struct node *n) {
                     "a function call can't be matched; a pattern names a case, as in Some(x)");
     }
     const struct node *args = n->kids[1];
+    bool trailing_rest = args->count != 0 && args->kids[args->count - 1]->kind == K_REST &&
+                         args->kids[args->count - 1]->kids[0] == NULL;
+    int effective = args->count - (trailing_rest ? 1 : 0);
     int named = 0;
-    for (int i = 0; i < args->count; i++) {
+    for (int i = 0; i < effective; i++) {
         const struct node *arg = args->kids[i];
+        if (arg->kind == K_REST && arg->kids[0] == NULL) {
+            return fail(lx, arg, ".. can only end a case pattern");
+        }
         bool is_named = arg->kind == K_NAMED_ARG;
         named += is_named;
         if (!check_pattern(lx, is_named ? arg->kids[1] : arg)) {
@@ -118,7 +124,7 @@ static bool check_case_pattern(struct lexer *lx, const struct node *n) {
     if (args->count == 0) {
         return fail(lx, n, "a case with no fields is matched without parentheses");
     }
-    if (named != args->count && !(named == 0 && args->count == 1)) {
+    if (named != effective && !(named == 0 && effective <= 1)) {
         return fail(
             lx, n,
             "a case's fields are matched by name, as in Short(by: amount), unless it has one "
@@ -304,6 +310,13 @@ static MO_MUST_USE bool check(struct lexer *lx, const struct node *n, struct mo_
             pending(stack, alternatives->kids[i - 1], true);
         return true;
     }
+    case K_RECORD_UPDATE:
+        for (int i = n->kids[1]->count; i > 0; i--) {
+            const struct node *arg = n->kids[1]->kids[i - 1];
+            pending(stack, arg->kind == K_NAMED_ARG ? arg->kids[1] : arg, false);
+        }
+        pending(stack, n->kids[0], false);
+        return true;
     case K_CALL:
         return check_call(lx, n, stack);
     case K_TYPE_ARGS:

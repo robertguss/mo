@@ -813,6 +813,7 @@ impl<'a> InferState<'a> {
                     | TokenKind::Implies
                     | TokenKind::Not
                     | TokenKind::DotDot
+                    | TokenKind::With
             )
         {
             return true;
@@ -1791,6 +1792,11 @@ impl<'a> InferState<'a> {
                 let arg_children = self.node(args_nid).children.clone();
                 for ch in arg_children {
                     let arg_nid = ch?;
+                    if self.node(arg_nid).kind == SyntaxKind::Rest
+                        && self.node(arg_nid).children.is_empty()
+                    {
+                        continue;
+                    }
                     let idx = self.builtin_field(data, arg_nid)? as usize;
                     let val_nid = if data.fields[0].is_none() {
                         arg_nid
@@ -1840,6 +1846,11 @@ impl<'a> InferState<'a> {
             let arg_children = self.node(args_nid).children.clone();
             for ch in arg_children {
                 let arg_nid = ch?;
+                if self.node(arg_nid).kind == SyntaxKind::Rest
+                    && self.node(arg_nid).children.is_empty()
+                {
+                    continue;
+                }
                 let val_nid = if unnamed {
                     arg_nid
                 } else {

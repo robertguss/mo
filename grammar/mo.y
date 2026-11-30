@@ -62,7 +62,7 @@ static struct node *OP(struct node *node, int token) {
 %token INT "whole number" DECIMAL "decimal number" CHAR "character" TEXT "text"
 %token TEXT_HEAD "text before #{" TEXT_MID "text between interpolations" TEXT_TAIL "text after }"
 %token MODULE "module" EXPOSE "expose" USE "use" FN "fn" STRUCT "struct" ENUM "enum"
-%token VAR "var" IF "if" ELSE "else" CASE "case" FOR "for" IN "in" WHILE "while"
+%token VAR "var" IF "if" ELSE "else" CASE "case" FOR "for" IN "in" WHILE "while" WITH "with"
 %token BREAK "break" CONTINUE "continue" RETURN "return" TRY "try"
 %token AND "and" OR "or" NOT "not" IS "is" IMPLIES "implies" TRUE "true" FALSE "false"
 %token STOP "stop" PROMISE "promise" ALLOWS "allows" FORBIDS "forbids"
@@ -79,6 +79,17 @@ static struct node *OP(struct node *node, int token) {
 %token SOFT_AUTH "auth" SOFT_VIA "via"
 %token SOFT_GET "get" SOFT_POST "post" SOFT_PUT "put" SOFT_PATCH "patch" SOFT_DELETE "delete"
 %token SOFT_STATIC "static" SOFT_JOB "job" SOFT_SCOPE "scope" SOFT_STATUS "status"
+
+/* `x or return` takes its value greedily: when a name can follow the whole
+ * expression (only the `every` clause's handler does that), the name is the
+ * return's value, never the start of a bare `or return` followed by a handler.
+ * These are the grammar's only precedence rules; nothing else conflicts. */
+%nonassoc RETURN
+%nonassoc NAME SOFT_STATE SOFT_TOOLS SOFT_CALLS SOFT_EVERY SOFT_TOKEN SOFT_FROM SOFT_ENV
+%nonassoc SOFT_ON SOFT_PORT SOFT_CORS SOFT_SQLITE SOFT_AUTH SOFT_VIA SOFT_GET SOFT_POST
+%nonassoc SOFT_PUT SOFT_PATCH SOFT_DELETE SOFT_STATIC SOFT_JOB SOFT_SCOPE SOFT_STATUS
+%nonassoc OR_EXIT_END
+%nonassoc IMPLIES
 
 %start start
 
@@ -500,6 +511,9 @@ simple_statement
     | expr "-=" expr                        { $$ = MK(K_SUB_ASSIGN, @$, $1, $3); }
     | "var" identifier "=" expr             { $$ = MK(K_VAR, @$, $2, $4); }
     | "var" identifier "=" block_if         { $$ = MK(K_VAR, @$, $2, $4); }
+    | "var" identifier ":" type "=" expr    { $$ = MK(K_VAR, @$, $2, $6, $4); }
+    | "var" identifier ":" type "=" block_if
+                                            { $$ = MK(K_VAR, @$, $2, $6, $4); }
     | "return"                              { $$ = MK(K_RETURN, @$, NULL, NULL); }
     | "return" expr                         { $$ = MK(K_RETURN, @$, $2, NULL); }
     | "return" "if" condition               { $$ = MK(K_RETURN, @$, NULL, $3); }
@@ -545,8 +559,16 @@ line_else
     ;
 
 implies
+    : or_exit                               %prec OR_EXIT_END
+    | or_exit "implies" or_exit             { $$ = OP(MK(K_BINARY, @$, $1, $3), IMPLIES); }
+    ;
+
+or_exit
     : or
-    | or "implies" or                       { $$ = OP(MK(K_BINARY, @$, $1, $3), IMPLIES); }
+    | or "or" "return"                      { $$ = OP(MK(K_BINARY, @$, $1, MK(K_RETURN, @3, NULL, NULL)), OR); }
+    | or "or" "return" implies              { $$ = OP(MK(K_BINARY, @$, $1, MK(K_RETURN, @3, $4, NULL)), OR); }
+    | or "or" "break"                       { $$ = OP(MK(K_BINARY, @$, $1, MK(K_BREAK, @3, NULL)), OR); }
+    | or "or" "continue"                    { $$ = OP(MK(K_BINARY, @$, $1, MK(K_CONTINUE, @3, NULL)), OR); }
     ;
 
 or
@@ -605,6 +627,14 @@ postfix
     | postfix "." INT                       { $$ = MK(K_POSITION, @$, $1, $3); }
     | postfix "[" types "]"                 { $$ = MK(K_TYPE_ARGS, @$, $1, $3); }
     | postfix "(" arguments ")"             { $$ = MK(K_CALL, @$, $1, $3); }
+    | postfix "with" "{" record_updates comma "}"
+                                            { $$ = MK(K_RECORD_UPDATE, @$, $1, $4); }
+    ;
+
+record_updates
+    : identifier ":" expr                   { $$ = MK(K_LIST_OF, @$, MK(K_NAMED_ARG, @$, $1, $3)); }
+    | record_updates "," identifier ":" expr
+                                            { $$ = ADD($1, MK(K_NAMED_ARG, @3, $3, $5)); }
     ;
 
 arguments
@@ -620,6 +650,7 @@ argument_list
 argument
     : expr
     | identifier ":" expr                   { $$ = MK(K_NAMED_ARG, @$, $1, $3); }
+    | ".."                                  { $$ = MK(K_REST, @$, NULL); }
     ;
 
 primary
