@@ -41,6 +41,9 @@ const SOFT_KEYWORDS = [
   'patch',
   'delete',
   'status',
+  'static',
+  'job',
+  'scope',
 ];
 
 module.exports = grammar({
@@ -378,7 +381,10 @@ module.exports = grammar({
       $.sqlite_clause,
       $.api_actor_clause,
       $.auth_clause,
+      $.static_clause,
+      $.job_clause,
       $.route_clause,
+      $.scope_clause,
       $.status_clause,
     ),
 
@@ -386,12 +392,36 @@ module.exports = grammar({
     cors_clause: $ => seq('cors', field('origin', $.string), $._newline),
     sqlite_clause: $ => seq('sqlite', field('name', $._identifier), 'from', field('path', $.string), $._newline),
     api_actor_clause: $ => seq('actor', field('name', $._identifier), ':', field('type', $._type), $._newline),
-    auth_clause: $ => seq('auth', field('principal', $._type), 'via', field('handler', $._identifier), $._newline),
+    auth_clause: $ => seq('auth', field('principal', $._type), 'via', field('handler', $.api_handler), $._newline),
+
+    static_clause: $ => seq('static', field('prefix', $.string), 'from', field('path', $.string), $._newline),
+
+    job_clause: $ => seq(
+      'job',
+      field('name', $.string),
+      field('handler', $.api_handler),
+      optional(seq('every', field('interval', $._expr))),
+      $._newline,
+    ),
+
+    api_handler: $ => choice(
+      $._identifier,
+      seq($.type_identifier, '.', $._identifier),
+    ),
+
+    scope_clause: $ => seq(
+      'scope',
+      field('prefix', $.string),
+      $._newline,
+      repeat(choice($.route_clause, $.scope_clause)),
+      'end',
+      $._newline,
+    ),
 
     route_clause: $ => seq(
       field('method', $.http_method),
       field('path', $.string),
-      field('handler', $._identifier),
+      field('handler', $.api_handler),
       $._newline,
     ),
 
@@ -453,6 +483,7 @@ module.exports = grammar({
     var_statement: $ => seq(
       'var',
       field('name', $._identifier),
+      optional(seq(':', field('type', $._type))),
       '=',
       field('value', choice($._expr, $.if_expression)),
     ),
@@ -511,6 +542,7 @@ module.exports = grammar({
       $.type_application,
       $.member_expression,
       $.tuple_index_expression,
+      $.record_update_expression,
       $.case_expression,
       $.lambda_expression,
       $.stop_expression,
@@ -542,11 +574,17 @@ module.exports = grammar({
 
     binary_expression: $ => choice(
       prec.left(PREC.IMPLIES, seq(field('left', $._expr), field('operator', 'implies'), field('right', $._expr))),
-      prec.left(PREC.OR, seq(field('left', $._expr), field('operator', 'or'), field('right', $._expr))),
+      prec.left(PREC.OR, seq(field('left', $._expr), field('operator', 'or'), field('right', choice($._expr, $.or_exit_expression)))),
       prec.left(PREC.AND, seq(field('left', $._expr), field('operator', 'and'), field('right', $._expr))),
       prec.left(PREC.COMPARE, seq(field('left', $._expr), field('operator', choice('==', '!=', '<', '<=', '>', '>=')), field('right', $._expr))),
       prec.left(PREC.SUM, seq(field('left', $._expr), field('operator', choice('+', '-')), field('right', $._expr))),
       prec.left(PREC.PRODUCT, seq(field('left', $._expr), field('operator', choice('*', '/', '%')), field('right', $._expr))),
+    ),
+
+    or_exit_expression: $ => choice(
+      prec.right(seq('return', optional(field('value', $._expr)))),
+      'break',
+      'continue',
     ),
 
     is_expression: $ => prec.left(PREC.COMPARE, seq(
@@ -590,6 +628,15 @@ module.exports = grammar({
       ']',
     )),
 
+    record_update_expression: $ => prec.left(PREC.POSTFIX, seq(
+      field('object', $._expr),
+      'with',
+      '{',
+      commaSep1($.named_argument),
+      optional(','),
+      '}',
+    )),
+
     call_expression: $ => prec.left(PREC.POSTFIX, seq(
       field('function', $._expr),
       field('arguments', $.argument_list),
@@ -597,9 +644,11 @@ module.exports = grammar({
 
     argument_list: $ => seq(
       '(',
-      optional(seq(commaSep1(choice($._expr, $.named_argument)), optional(','))),
+      optional(seq(commaSep1(choice($._expr, $.named_argument, $.field_elision)), optional(','))),
       ')',
     ),
+
+    field_elision: _ => '..',
 
     named_argument: $ => seq(
       field('name', $._identifier),
