@@ -1399,7 +1399,7 @@ impl<'a> ApiCheck<'a> {
             let _ = self.api_report(
                 ErrorCode::ApiBlock,
                 "an api job schedule must be a positive integer duration such as 15.minutes",
-                Some("Write every <N>.seconds, <N>.minutes, <N>.hours or <N>.days."),
+                Some("Write every <N>.seconds, <N>.minutes, <N>.hours, <N>.days or every start."),
             );
             return None;
         };
@@ -1497,10 +1497,13 @@ impl<'a> ApiCheck<'a> {
             );
             return None;
         }
-        let has_schedule = c2.is_some();
+        let on_start = c2.is_some_and(|sched| {
+            tree.node(sched).kind == SyntaxKind::Name && tree.node_text(sched) == Some(b"start")
+        });
+        let has_schedule = c2.is_some() && !on_start;
         let interval_us = match c2 {
-            Some(sched) => self.parse_job_interval_us(api_module, sched)?,
-            None => 0,
+            Some(sched) if !on_start => self.parse_job_interval_us(api_module, sched)?,
+            _ => 0,
         };
         let (sig_id, fn_idx) = self.resolve_api_fn(api_module, c1, ErrorCode::ApiBlock, "job")?;
         let sig = &self.signatures.functions[sig_id.index()];
@@ -1677,6 +1680,7 @@ impl<'a> ApiCheck<'a> {
             name: jname,
             function: fn_idx,
             has_schedule,
+            on_start,
             interval_us,
             params,
             reply,

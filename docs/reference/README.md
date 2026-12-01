@@ -1297,10 +1297,10 @@ ActorType` (up to 16 distinct actor types), `static "/prefix" from "dir"` (up to
 `ETag`/`If-None-Match` `304`, `X-Content-Type-Options: nosniff` and
 `Cache-Control`), `auth Principal via handler` (where `Principal` is a concrete
 `struct` or `enum` and `handler`, a local `fn` or imported `Module.fn`, returns
-`Result(Principal, Error)`), `job "name" handler` or `job "name" handler every
-Duration` clauses (up to 16 distinct whitespace-free job names with positive
-integer `.second(s)`, `.minute(s)`, `.hour(s)` or `.day(s)` intervals), and
-`status` clauses (E0108).
+`Result(Principal, Error)`), `job "name" handler`, `job "name" handler every
+Duration` or `job "name" handler every start` clauses (up to 16 distinct
+whitespace-free job names with positive integer `.second(s)`, `.minute(s)`,
+`.hour(s)` or `.day(s)` intervals), and `status` clauses (E0108).
 
 Each route names an HTTP method, a plain text path template (`""` inside a
 `scope` or starting with `/`), and a non-generic, non-overloaded local `fn` or
@@ -1336,6 +1336,18 @@ authenticated routes, parameter and body schemas from `Json.schema`, and mapped
 error status codes), an interactive HTML page at `GET /docs`, `204` CORS
 preflight on `OPTIONS` when `cors` is set, `405` when a path matches another
 method, and `404` otherwise.
+
+A job written `every start` runs each time the server starts and each time it
+loads new code, before that code answers a request. The jobs run in the order
+written, each with the payload `Json.Null`. If one returns `Error` or stops,
+the jobs after it don't run: `mo serve` reports the job and its reason and exits
+with status 1 without listening, and a server that is already running keeps the
+code it has. The code a server is replacing still answers requests while the new
+code's jobs run. Because the job runs at every start, it leaves alone what an
+earlier run already did (`CREATE TABLE IF NOT EXISTS`). `ApiTest.start` and
+`ApiTest.send` run these jobs first, against the fakes the test passed. When one
+fails there, every request answers status `500` with the text `job NAME failed
+at start: REASON`. `ApiTest.run_job` runs only the job it names.
 
 ```mo
 module Notes

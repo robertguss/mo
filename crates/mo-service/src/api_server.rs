@@ -124,6 +124,7 @@ struct ApiStaticMount {
 struct ApiJobMeta {
     name: String,
     has_schedule: bool,
+    on_start: bool,
     interval_us: u64,
 }
 
@@ -453,6 +454,7 @@ fn compile_api_inner(spec: ApiCompileSpec) -> ApiCompileResult {
                 .map(|j| ApiJobMeta {
                     name: j.name.clone(),
                     has_schedule: j.has_schedule,
+                    on_start: j.on_start,
                     interval_us: j.interval_us,
                 })
                 .collect(),
@@ -1306,6 +1308,7 @@ impl WorkerPool {
             initial_states: exported,
         })
         .map_err(|(_, diag, _)| String::from_utf8_lossy(&diag).trim().to_string())?;
+        run_start_jobs(self, &next_gen)?;
         let actual_preserved: Vec<String> = next_gen
             .actors
             .as_ref()
@@ -2077,6 +2080,80 @@ fn serve_connection(pool: &WorkerPool, cache: &mut Option<WorkerCache>, mut conn
 }
 
 #[cfg(unix)]
+fn run_job(
+    pool: &WorkerPool,
+    worker: &WorkerCache,
+    generation: &ApiGeneration,
+    name: &str,
+) -> Result<(), (&'static str, String)> {
+    let start = Instant::now();
+    let defect = |reason: &str| ("defect", reason.to_string());
+    let ran = (|| {
+        let mut host =
+            HostContext::stdio_with_root(Vec::new(), worker_env_vars(pool), Some(&pool.data_dir))
+                .map_err(|_| defect("the data folder can't be opened"))?;
+        host.set_sqlite_pool(worker.sqlite_pool.clone());
+        let mut proc = Process::new(&worker.image, pool.limits, host);
+        let (Ok(job), Ok(payload)) = (
+            proc.heap().alloc_text(name.to_string()),
+            proc.heap().alloc_text("null".to_string()),
+        ) else {
+            return Err(defect("out of memory"));
+        };
+        let mut args = vec![job, payload];
+        if !append_capability_and_actor_args(
+            &mut proc,
+            generation,
+            &worker.image,
+            generation.job_fn,
+            2,
+            &mut args,
+        ) {
+            return Err(defect("a capability can't be opened"));
+        }
+        match crate::call_with_budget_isolated(
+            &mut proc,
+            generation.job_fn,
+            args,
+            MO_LIMIT_API_JOB_WORK,
+        )
+        .0
+        {
+            Outcome::Returned(v) if v.as_tag() == 0 => Ok(()),
+            Outcome::Returned(mo_heap::Value::ChoiceRef { payload, .. }) => {
+                Err(("error", mo_heap::Value::Ref(payload).as_text().to_string()))
+            }
+            Outcome::Returned(_) => Err(("error", "the job returned Error".to_string())),
+            Outcome::Failed(d) | Outcome::Stopped(d) => Err(defect(&d.reason)),
+        }
+    })();
+    let _g = pool
+        .log_mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    eprintln!(
+        "mo serve: job: {} {} {} {:.2}ms",
+        format_utc_now(),
+        name,
+        ran.as_ref().map_or_else(|(kind, _)| *kind, |()| "ok"),
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+    ran
+}
+
+#[cfg(unix)]
+fn run_start_jobs(pool: &WorkerPool, generation: &ApiGeneration) -> Result<(), String> {
+    let mut cache = None;
+    for job in generation.jobs.iter().filter(|job| job.on_start) {
+        let worker = ensure_worker_cache(&mut cache, generation, pool.limits)
+            .ok_or("the compiled program can't be loaded")?;
+        run_job(pool, worker, generation, &job.name)
+            .map_err(|(_, reason)| format!("job {} failed at start: {reason}", job.name))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn job_worker_main(pool: Arc<WorkerPool>) {
     let mut cache: Option<WorkerCache> = None;
     let mut seen_gen_id = 0u64;
@@ -2103,78 +2180,12 @@ fn job_worker_main(pool: Arc<WorkerPool>) {
         }
 
         if let Some(worker) = ensure_worker_cache(&mut cache, &generation, pool.limits) {
-            let img = &worker.image;
             for (name, interval_us, next_due) in &mut schedules {
                 if pool.is_stopping() {
                     break;
                 }
                 if Instant::now() >= *next_due {
-                    let start = Instant::now();
-                    let env_vars = worker_env_vars(&pool);
-                    let outcome_str = if let Ok(mut host) =
-                        HostContext::stdio_with_root(Vec::new(), env_vars, Some(&pool.data_dir))
-                    {
-                        host.set_sqlite_pool(worker.sqlite_pool.clone());
-                        let mut proc = Process::new(img, pool.limits, host);
-                        let fn_def = &img.file().functions[generation.job_fn as usize];
-                        let mut args = Vec::with_capacity(fn_def.parameters.len());
-                        let mut ok = true;
-                        if let Ok(a0) = proc.heap().alloc_text(name.clone())
-                            && let Ok(a1) = proc.heap().alloc_text("null".to_string())
-                        {
-                            args.push(a0);
-                            args.push(a1);
-                        } else {
-                            ok = false;
-                        }
-                        if ok {
-                            ok = append_capability_and_actor_args(
-                                &mut proc,
-                                &generation,
-                                img,
-                                generation.job_fn,
-                                2,
-                                &mut args,
-                            );
-                        }
-                        if ok {
-                            match crate::call_with_budget_isolated(
-                                &mut proc,
-                                generation.job_fn,
-                                args,
-                                MO_LIMIT_API_JOB_WORK,
-                            )
-                            .0
-                            {
-                                Outcome::Returned(v) => {
-                                    if v.as_tag() == 0 {
-                                        "ok"
-                                    } else {
-                                        "error"
-                                    }
-                                }
-                                Outcome::Failed(_) | Outcome::Stopped(_) => "defect",
-                            }
-                        } else {
-                            "defect"
-                        }
-                    } else {
-                        "defect"
-                    };
-                    let dur_ms = start.elapsed().as_secs_f64() * 1000.0;
-                    {
-                        let _g = pool
-                            .log_mutex
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        eprintln!(
-                            "mo serve: job: {} {} {} {:.2}ms",
-                            format_utc_now(),
-                            name,
-                            outcome_str,
-                            dur_ms
-                        );
-                    }
+                    let _ = run_job(&pool, worker, &generation, name);
                     *next_due = Instant::now() + Duration::from_micros(*interval_us);
                 }
             }
@@ -2362,6 +2373,10 @@ pub fn run_serve_api(
         gen_counter: AtomicU64::new(1),
     });
 
+    if let Err(reason) = run_start_jobs(&pool, &pool.current_gen()) {
+        return report_start_error(errors, &format!("mo serve did not start: {reason}"));
+    }
+
     let admin_handle = if let Some(sock_path) = opts.admin_socket {
         match crate::api_admin::spawn_api_admin_thread(
             sock_path,
@@ -2508,6 +2523,16 @@ pub fn run_serve_api(
                     gen_id: next_id,
                     collect_watch: true,
                     initial_states: exported,
+                })
+                .and_then(|(next_gen, files)| {
+                    match run_start_jobs(&pool, &next_gen) {
+                        Ok(()) => Ok((next_gen, files)),
+                        Err(reason) => Err((
+                            1,
+                            format!("mo serve: reload refused: {reason}\n").into_bytes(),
+                            files,
+                        )),
+                    }
                 }) {
                     Ok((next_gen, next_watch_files)) => {
                         let start_jobs = !next_gen.jobs.is_empty();

@@ -1264,6 +1264,16 @@ fn unknown_job_error(name: Text) : Result(Unit, Text)
   Error("unknown job: #{name}")
 end
 
+## Names the job that failed at start for `ApiTest`.
+fn start_error(name: Text, reason: Text) : Result(Unit, Text)
+  Error("job #{name} failed at start: #{reason}")
+end
+
+## Answers every `ApiTest` request once a job has failed at start.
+fn start_failed(reason: Text) : Response
+  text_response(500, reason)
+end
+
 ## Formats a SQLite open failure during `%api.job` execution.
 fn sqlite_job_error(err: SqliteError) : Result(Unit, Text)
   Error("sqlite open failed: #{err}")

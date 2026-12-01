@@ -451,6 +451,7 @@ pub struct CheckedApiJob {
     pub name: String,
     pub function: CheckedFuncId,
     pub has_schedule: bool,
+    pub on_start: bool,
     pub interval_us: u64,
     pub params: Vec<CheckedApiParam>,
     pub reply: ApiJobReplyKind,
