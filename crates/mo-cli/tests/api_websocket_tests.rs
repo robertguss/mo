@@ -26,6 +26,7 @@ end
 fn say(req: Api.Request) : Api.Response
   text = either(req.text)
   return Api.no_content() if text == "quiet"
+  return Api.text_response(200, "pong") if text == "ping"
   who = either(req.query_param("as"))
   Api.text_response(200, "echo:#{text}").with_sse_publish("room", None, "#{who}:#{text}")
 end
@@ -182,6 +183,22 @@ fn a_websocket_answers_each_message_and_hears_what_is_published() -> Result<(), 
     assert_eq!(receive(&mut ada)?, (0x88, 1000u16.to_be_bytes().to_vec()));
     let mut rest = Vec::new();
     assert_eq!(ada.read_to_end(&mut rest)?, 0, "the server closes after");
+
+    let mut crowd = Vec::new();
+    for _ in 0..200 {
+        crowd.push(open(port, "/chat?key=k", UPGRADE)?.0);
+    }
+    for socket in &mut crowd {
+        for _ in 0..5 {
+            send(socket, 0x81, b"ping")?;
+        }
+    }
+    for socket in &mut crowd {
+        for _ in 0..5 {
+            assert_eq!(text(socket)?, "pong", "a busy server keeps every socket");
+        }
+    }
+    drop(crowd);
 
     let refused = |target: &str, headers: &str| open(port, target, headers).map(|(_, head)| head);
     let head = refused("/chat?as=eve", UPGRADE)?;
