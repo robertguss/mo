@@ -426,7 +426,7 @@ end
 
 A module's cases share one name space: no two of its enums have a case of the
 same name, and no case reuses the name of a type or case that is always in
-scope, such as `Set`, `None` or `Error`. `Option` and `Result` are ordinary choice types (section 8).
+scope, such as `Set`, `None` or `Error`. `Option` and `Result` are ordinary choice types (8.4).
 
 ## 5. Functions
 
@@ -1035,18 +1035,27 @@ and optional `[dependencies]` entries `pkg = { path = "../dir" }` with optional
 root, then across declared path dependencies (`<dir>/src`, `<dir>/lib` and
 `<dir>`, rejecting malformed manifests, missing folders, dependency cycles or
 ambiguous duplicate modules with E1110), and finally in the built-in library.
+A module file belongs to the innermost package whose folder holds it, so a file inside a
+dependency's folder is never read as the importing package's own. A package may use only its own
+modules and those of the dependencies its own `mo.toml` declares, and a module name that two
+packages both have is an E1110.
 
 A dependency entry may also carry `allow`, a list of capability type names (section 11):
 `pkg = { path = "../dir", allow = ["Files", "Clock"] }`, or `allow = []` for none. It is a
 ceiling on that package's own code. No binding or expression in the package's functions,
-constants or services may have a type that names a capability outside the list (E1111), so with
-`allow = []` the package can compute but cannot touch the outside world, whatever it is handed.
-A listed capability covers the handles only it can open: `Files` covers `Files.File`, `Network`
-covers `Connection`, and likewise `Sqlite.Database`, `Command.Process` and `Display.Window`. A
-package's examples and tests are not held to the list. An entry without `allow` sets no ceiling.
-A package's own `mo.toml` cannot give its dependencies more than the package itself was allowed;
-when two packages declare the same dependency, that dependency may use what either grants it.
-A name in `allow` that is not a capability is an E1110.
+constants or services may have a type that is a capability outside the list, or that holds one
+in a field at any depth (E1111). So with `allow = []` the package's code cannot name, receive,
+store or call a capability. `Files` covers `ReadFiles` and `Files.File`, `Network` covers
+`Connection`, and `Sqlite`, `Command` and `Display` cover `Sqlite.Database`, `Command.Process`
+and `Display.Window`; `ReadFiles` alone does not cover `Files.File`. A package's examples and
+tests are not held to the list. An entry without `allow` sets no ceiling. The entry program's
+own `allow` for a package is final: no other package's `mo.toml` widens it, and two entries for
+one package in the entry program's `mo.toml` allow only what both list. Otherwise a package's
+own `mo.toml` cannot give its dependencies more than the package itself was allowed, and a
+dependency that several packages declare may use what any of them grants. A name in `allow`
+that is not a capability is an E1110. The ceiling does not cover three things: a package may
+call a function it is handed and pass it a value of a type parameter, which it cannot itself
+inspect; it may `stop` the program (8.4); and it may declare actors of its own (11.7).
 
 ### 10.4 Constants
 

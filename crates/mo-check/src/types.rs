@@ -35,13 +35,11 @@ pub fn is_capability_name(name: &str) -> bool {
     CAPABILITY_NAMES.contains(&name)
 }
 
-/// Whether a dependency whose `mo.toml` entry lists `allowed` may use `capability`: it is listed,
-/// or it is a handle that only a listed capability can open (`Files.File` under `Files`,
-/// `Connection` under `Network`).
 #[must_use]
 pub fn capability_allowed<S: AsRef<str>>(allowed: &[S], capability: &str) -> bool {
     let opener = match capability {
         "Connection" => "Network",
+        "ReadFiles" => "Files",
         other => other.split('.').next().unwrap_or(other),
     };
     allowed

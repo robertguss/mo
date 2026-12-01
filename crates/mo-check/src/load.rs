@@ -137,8 +137,6 @@ pub struct LoadedModule {
     pub file: u32,
     pub library: bool,
     pub dependency: bool,
-    /// Capabilities this dependency module's code may use (its `mo.toml` `allow` ceiling), or
-    /// `None` when nothing limits it.
     pub allow: Option<Vec<String>>,
     /// Target module index for each `use` line in header order.
     pub uses: Vec<ModuleId>,
@@ -193,6 +191,8 @@ struct DepPackage {
     direct: Vec<usize>,
 }
 
+type FoundModule = (Vec<u8>, Option<Vec<u8>>, usize);
+
 #[derive(Debug)]
 struct PendingModule {
     name: String,
@@ -218,7 +218,6 @@ struct Loader<'s, 'd> {
     embedded: Option<&'static EmbeddedLibrary>,
     entry_direct: Vec<usize>,
     deps: Vec<DepPackage>,
-    /// One row per `[dependencies]` entry: declaring package, declared package, its `allow`.
     grants: Vec<(usize, usize, Option<Vec<String>>)>,
     manifests: Vec<String>,
     memory_only: bool,
@@ -1522,6 +1521,77 @@ impl<'s, 'd> Loader<'s, 'd> {
         true
     }
 
+    fn owned_elsewhere(&self, candidate: &[u8], pkg: usize) -> bool {
+        let Some(real) = canonicalize_path(&bytes_to_path(candidate)) else {
+            return false;
+        };
+        let own = match pkg {
+            0 => self.real_root.as_ref().map_or(0, Vec::len),
+            _ => self.deps[pkg - 1].real_dir.len(),
+        };
+        self.deps
+            .iter()
+            .any(|dep| dep.real_dir.len() > own && is_strictly_under_root(&dep.real_dir, &real))
+    }
+
+    fn resolve_in_package(
+        &mut self,
+        pkg: usize,
+        relative: &str,
+        name: &str,
+        span: Span,
+    ) -> Option<Option<FoundModule>> {
+        let package_roots = |loader: &Self, id: usize| -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+            match id {
+                0 => vec![(loader.root.clone(), loader.real_root.clone())],
+                _ => loader.deps[id - 1]
+                    .root_slash
+                    .iter()
+                    .cloned()
+                    .zip(loader.deps[id - 1].real_roots.iter().cloned().map(Some))
+                    .collect(),
+            }
+        };
+        for (root_slash, real_root) in package_roots(self, pkg) {
+            let candidate = self.join(&root_slash, relative.as_bytes(), span)?;
+            if fs::symlink_metadata(bytes_to_path(&candidate)).is_ok()
+                && !self.owned_elsewhere(&candidate, pkg)
+            {
+                return Some(Some((candidate, real_root, pkg)));
+            }
+        }
+        let direct = match pkg {
+            0 => self.entry_direct.clone(),
+            _ => self.deps[pkg - 1].direct.clone(),
+        };
+        let mut matched: Option<FoundModule> = None;
+        for dep_id in direct {
+            for (root_slash, real_root) in package_roots(self, dep_id) {
+                let candidate = self.join(&root_slash, relative.as_bytes(), span)?;
+                if fs::symlink_metadata(bytes_to_path(&candidate)).is_ok()
+                    && !self.owned_elsewhere(&candidate, dep_id)
+                {
+                    if matched.as_ref().is_some_and(|(_, _, prev)| *prev != dep_id) {
+                        self.report(
+                            ErrorCode::PackageManifest,
+                            span,
+                            "a module is provided by multiple dependencies in mo.toml",
+                            Some(
+                                "Keep module namespaces distinct across \
+                                 [dependencies] in mo.toml.",
+                            ),
+                            Some(name),
+                        );
+                        return None;
+                    }
+                    matched = Some((candidate, real_root, dep_id));
+                    break;
+                }
+            }
+        }
+        Some(matched)
+    }
+
     fn graph(&mut self) -> Option<Vec<ModuleId>> {
         struct Frame {
             id: usize,
@@ -1653,7 +1723,10 @@ impl<'s, 'd> Loader<'s, 'd> {
                     return None;
                 }
 
-                if target.is_none() {
+                let foreign = target.is_some_and(|found| {
+                    !self.items[found].library && self.items[found].pkg != self.items[mod_id].pkg
+                });
+                if target.is_none() || foreign {
                     let Some(relative) = rel_opt else {
                         self.report(
                             ErrorCode::PathTooLong,
@@ -1665,99 +1738,35 @@ impl<'s, 'd> Loader<'s, 'd> {
                         return None;
                     };
                     let mod_pkg = self.items[mod_id].pkg.unwrap_or(0);
-
-                    // 1. Local module root of the importing package.
-                    if mod_pkg == 0 {
-                        let root_prefix = self.root.clone();
-                        let local_cand =
-                            self.join(&root_prefix, relative.as_bytes(), use_path_span)?;
-                        if fs::symlink_metadata(bytes_to_path(&local_cand)).is_ok() {
-                            let confine = self.real_root.clone();
-                            target = self.read_module_in_root(
-                                &local_cand,
-                                confine.as_deref(),
-                                Some(&name),
+                    let resolved =
+                        self.resolve_in_package(mod_pkg, &relative, &name, use_path_span)?;
+                    if let Some(found) = target {
+                        let provider = resolved.as_ref().map(|(_, _, pkg)| *pkg);
+                        if provider != self.items[found].pkg {
+                            self.report(
+                                ErrorCode::PackageManifest,
                                 use_path_span,
-                                false,
-                                Some(0),
-                            );
-                            target?;
-                        }
-                    } else if mod_pkg <= self.deps.len() {
-                        let roots: Vec<(Vec<u8>, Vec<u8>)> = self.deps[mod_pkg - 1]
-                            .root_slash
-                            .iter()
-                            .cloned()
-                            .zip(self.deps[mod_pkg - 1].real_roots.iter().cloned())
-                            .collect();
-                        for (root_slash, real_root) in roots {
-                            let cand =
-                                self.join(&root_slash, relative.as_bytes(), use_path_span)?;
-                            if fs::symlink_metadata(bytes_to_path(&cand)).is_ok() {
-                                target = self.read_module_in_root(
-                                    &cand,
-                                    Some(&real_root),
-                                    Some(&name),
-                                    use_path_span,
-                                    false,
-                                    Some(mod_pkg),
-                                );
-                                target?;
-                                break;
-                            }
-                        }
-                    }
-
-                    // 2. Declared [dependencies] from mo.toml.
-                    if target.is_none() {
-                        let direct: Vec<usize> = if mod_pkg == 0 {
-                            self.entry_direct.clone()
-                        } else {
-                            self.deps[mod_pkg - 1].direct.clone()
-                        };
-                        let mut matched: Option<(usize, Vec<u8>, Vec<u8>)> = None;
-                        for dep_id in direct {
-                            let roots: Vec<(Vec<u8>, Vec<u8>)> = self.deps[dep_id - 1]
-                                .root_slash
-                                .iter()
-                                .cloned()
-                                .zip(self.deps[dep_id - 1].real_roots.iter().cloned())
-                                .collect();
-                            for (root_slash, real_root) in roots {
-                                let cand =
-                                    self.join(&root_slash, relative.as_bytes(), use_path_span)?;
-                                if fs::symlink_metadata(bytes_to_path(&cand)).is_ok() {
-                                    if let Some((prev_dep, _, _)) = &matched
-                                        && *prev_dep != dep_id
-                                    {
-                                        self.report(
-                                            ErrorCode::PackageManifest,
-                                            use_path_span,
-                                            "a module is provided by multiple dependencies in mo.toml",
-                                            Some(
-                                                "Keep module namespaces distinct across \
-                                                 [dependencies] in mo.toml.",
-                                            ),
-                                            Some(&name),
-                                        );
-                                        return None;
+                                match provider {
+                                    Some(_) => "two packages have a module of the same name",
+                                    None => {
+                                        "a package uses a module of a package its mo.toml does not declare"
                                     }
-                                    matched = Some((dep_id, cand, real_root));
-                                    break;
-                                }
-                            }
-                        }
-                        if let Some((dep_id, cand, real_root)) = matched {
-                            target = self.read_module_in_root(
-                                &cand,
-                                Some(&real_root),
+                                },
+                                None,
                                 Some(&name),
-                                use_path_span,
-                                false,
-                                Some(dep_id),
                             );
-                            target?;
+                            return None;
                         }
+                    } else if let Some((cand, real_root, pkg)) = resolved {
+                        target = self.read_module_in_root(
+                            &cand,
+                            real_root.as_deref(),
+                            Some(&name),
+                            use_path_span,
+                            false,
+                            Some(pkg),
+                        );
+                        target?;
                     }
 
                     // 3. Mo's built-in lib/ (disk or embedded).
@@ -1784,6 +1793,16 @@ impl<'s, 'd> Loader<'s, 'd> {
                             )
                         };
                         let full = self.join(&miss_slash, relative.as_bytes(), use_path_span)?;
+                        if self.owned_elsewhere(&full, mod_pkg) {
+                            self.report(
+                                ErrorCode::PackageManifest,
+                                use_path_span,
+                                "a module's file is inside a dependency's folder but outside its module root",
+                                None,
+                                Some(&name),
+                            );
+                            return None;
+                        }
                         target = self.read_module_in_root(
                             &full,
                             miss_real.as_deref(),
@@ -1888,19 +1907,43 @@ impl<'s, 'd> Loader<'s, 'd> {
         true
     }
 
-    /// The capabilities each package's own code may use, indexed like `PendingModule::pkg`;
-    /// `None` is no limit. A package gets what each entry that declares it grants: that entry's
-    /// `allow`, cut down to what the declaring package may itself use.
     fn package_ceilings(&self) -> Vec<Option<Vec<String>>> {
         let mut reached = vec![false; self.deps.len() + 1];
+        let mut fixed = vec![false; self.deps.len() + 1];
         let mut ceilings: Vec<Option<Vec<String>>> = vec![Some(Vec::new()); self.deps.len() + 1];
         reached[0] = true;
         ceilings[0] = None;
+        for (declarer, target, allow) in &self.grants {
+            if *declarer != 0 {
+                continue;
+            }
+            let Some(names) = allow else {
+                continue;
+            };
+            let narrowed = match &ceilings[*target] {
+                Some(current) if fixed[*target] => current
+                    .iter()
+                    .filter(|name| capability_allowed(names, name))
+                    .chain(
+                        names
+                            .iter()
+                            .filter(|name| capability_allowed(current, name)),
+                    )
+                    .cloned()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
+                _ => names.clone(),
+            };
+            ceilings[*target] = Some(narrowed);
+            fixed[*target] = true;
+            reached[*target] = true;
+        }
         let mut changed = true;
         while changed {
             changed = false;
             for (declarer, target, allow) in &self.grants {
-                if !reached[*declarer] {
+                if !reached[*declarer] || fixed[*target] {
                     continue;
                 }
                 let grant = match (&ceilings[*declarer], allow) {
@@ -2098,8 +2141,6 @@ pub fn load_program_bytes(
     load_program_overlay(sources, entry, options, &[], diags)
 }
 
-/// Like [`load_program_bytes`], reading each file whose canonical path is in `overlay` from the
-/// paired bytes instead of from disk (an editor's unsaved buffers).
 #[must_use]
 pub fn load_program_overlay(
     sources: &mut SourceMap,
@@ -2514,8 +2555,6 @@ fn canonicalize_path(path: &Path) -> Option<Vec<u8>> {
     }
 }
 
-/// A dependency folder as diagnostics show it: relative when it is inside the working folder,
-/// as the entry's own files are, and its real path otherwise.
 fn shown_from_cwd(real_dir: &[u8]) -> Vec<u8> {
     std::env::current_dir()
         .ok()

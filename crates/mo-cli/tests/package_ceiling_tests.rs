@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! `allow = [...]` on a `mo.toml` dependency is a ceiling on the capabilities that package's
-//! code may use (`E1111`), checked through `mo check` on real package folders.
-
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -100,6 +97,114 @@ fn a_dependency_cannot_grant_its_own_dependency_more_than_it_has() -> Result<(),
         status,
         Some(0),
         "the entry's own grant to inner stands beside outer's empty one: {stderr}"
+    );
+    Ok(())
+}
+
+const SEALED: &str =
+    "[package]\nname = \"demo\"\n\n[dependencies]\nouter = { path = \"./outer\", allow = [] }\n";
+
+#[test]
+fn a_file_in_a_dependency_folder_never_loads_as_the_entry_programs_code()
+-> Result<(), Box<dyn Error>> {
+    let dir = project(
+        "stray",
+        &[
+            ("mo.toml", SEALED),
+            (
+                "main.mo",
+                "module Main\nuse Outer.Stray\n\nfn main(console: Console)\n  Stray.say(console)\nend\n",
+            ),
+            (
+                "outer/stray.mo",
+                "module Outer.Stray\nexpose say\n\nfn say(console: Console)\n  console.print(\"out\")\nend\n",
+            ),
+        ],
+    )?;
+    let (status, stderr) = check(&dir)?;
+    assert_eq!(status, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("error E1110") && stderr.contains("inside a dependency's folder"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_value_that_holds_a_capability_counts_as_that_capability() -> Result<(), Box<dyn Error>> {
+    let dir = project(
+        "holder",
+        &[
+            ("mo.toml", SEALED),
+            ("main.mo", MAIN),
+            (
+                "outer/outer.mo",
+                "module Outer\nexpose name, drain\nuse Http\n\nfn name() : Text\n  \"outer\"\nend\n\nfn drain(_stream: Http.Stream) : Int\n  0\nend\n",
+            ),
+        ],
+    )?;
+    let (status, stderr) = check(&dir)?;
+    assert_eq!(status, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("error E1111")
+            && stderr.contains("this holds a Connection, which is not in allow = []"),
+        "{stderr}"
+    );
+    Ok(())
+}
+
+#[test]
+fn no_other_package_widens_or_shadows_what_the_entry_program_declares() -> Result<(), Box<dyn Error>>
+{
+    let loud = "module Outer\nexpose name, say\n\nfn name() : Text\n  \"outer\"\nend\n\nfn say(console: Console)\n  console.print(name())\nend\n";
+    let dir = project(
+        "final",
+        &[
+            (
+                "mo.toml",
+                &format!("{SEALED}side = {{ path = \"./side\" }}\n"),
+            ),
+            ("main.mo", MAIN),
+            ("outer/outer.mo", loud),
+            (
+                "side/mo.toml",
+                "[package]\nname = \"side\"\n\n[dependencies]\nouter = { path = \"../outer\" }\n",
+            ),
+            (
+                "side/side.mo",
+                "module Side\nexpose name\nuse Util\n\nfn name() : Text\n  Util.name()\nend\n",
+            ),
+            (
+                "side/util.mo",
+                "module Util\nexpose name\n\nfn name() : Text\n  \"theirs\"\nend\n",
+            ),
+            (
+                "util.mo",
+                "module Util\nexpose name\n\nfn name() : Text\n  \"ours\"\nend\n",
+            ),
+        ],
+    )?;
+    let (status, stderr) = check(&dir)?;
+    assert_eq!(status, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("error E1111") && stderr.contains("Console is not in allow = []"),
+        "side's unlimited entry for outer must not lift the entry program's allow = []: {stderr}"
+    );
+
+    fs::write(
+        dir.join("main.mo"),
+        "module Main\nuse Side\nuse Util\n\nfn main(console: Console)\n  console.print(\"#{Side.name()} #{Util.name()}\")\nend\n",
+    )?;
+    fs::write(
+        dir.join("outer/outer.mo"),
+        "module Outer\nexpose name\n\nfn name() : Text\n  \"outer\"\nend\n",
+    )?;
+    let (status, stderr) = check(&dir)?;
+    assert_eq!(status, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("error E1110")
+            && stderr.contains("two packages have a module of the same name"),
+        "{stderr}"
     );
     Ok(())
 }
