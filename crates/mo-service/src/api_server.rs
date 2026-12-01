@@ -39,8 +39,8 @@ use mo_def::limits::{
     MO_LIMIT_API_KEEPALIVE_REQUESTS, MO_LIMIT_API_QUEUE, MO_LIMIT_API_READ_US,
     MO_LIMIT_API_REQUEST_HEAP, MO_LIMIT_API_REQUEST_WORK, MO_LIMIT_API_SSE_PUBLISH_PER_RESPONSE,
     MO_LIMIT_API_WATCH_POLL_US, MO_LIMIT_API_WORKERS, MO_LIMIT_API_WORKERS_MAX,
-    MO_LIMIT_API_WRITE_US, MO_LIMIT_HOST_PATH_SIZE, MO_LIMIT_STATIC_FILE_BYTES,
-    MO_SOURCE_STACK_SIZE,
+    MO_LIMIT_API_WRITE_US, MO_LIMIT_API_WS_IDLE_US, MO_LIMIT_API_WS_MESSAGE_BYTES,
+    MO_LIMIT_HOST_PATH_SIZE, MO_LIMIT_STATIC_FILE_BYTES, MO_SOURCE_STACK_SIZE,
 };
 use mo_host::HostContext;
 #[cfg(unix)]
@@ -55,6 +55,7 @@ use crate::sse_broker::{
     encode_http_chunk, parse_publish_header, parse_subscribe_header,
 };
 use crate::sse_relay::{SSE_RELAY_HEADER, SseRelayPool, SseRelaySpec, parse_relay_header};
+use crate::websocket::{Step, WEBSOCKET_HEADER, WebSocket};
 
 const UNICODE_METRICS: DisplayMetrics = DisplayMetrics {
     next_grapheme: mo_prim::unicode16::next_grapheme_bytes,
@@ -481,6 +482,7 @@ const fn status_allows_sse_publish(status_code: i64) -> bool {
 
 fn status_reason_phrase(code: i64) -> &'static str {
     match code {
+        101 => "Switching Protocols",
         200 => "OK",
         201 => "Created",
         202 => "Accepted",
@@ -1178,6 +1180,7 @@ struct HttpConn {
     buf: Vec<u8>,
     req_idx: u64,
     idle_deadline: Instant,
+    websocket: Option<WebSocket>,
 }
 
 #[cfg(unix)]
@@ -1335,8 +1338,21 @@ impl WorkerPool {
 
 #[cfg(unix)]
 enum DispatchOutcome {
-    Completed { status: i32, keep_alive: bool },
-    UpgradedSse { status: i32 },
+    Completed {
+        status: i32,
+        keep_alive: bool,
+    },
+    UpgradedSse {
+        status: i32,
+    },
+    UpgradedWebSocket {
+        stream: TcpStream,
+        socket: WebSocket,
+    },
+    Unsent {
+        status: i32,
+        body: Vec<u8>,
+    },
 }
 
 #[cfg(unix)]
@@ -1503,6 +1519,16 @@ fn dispatch_vm_request(
     keep_alive: bool,
     stream_opt: &mut Option<TcpStream>,
 ) -> DispatchOutcome {
+    let websocket_accept = crate::websocket::accept_key(&req.method, &req.headers);
+    if websocket_accept.is_some()
+        && !crate::websocket::origin_allowed(&req.headers, generation.cors.as_deref())
+    {
+        send_error_status_opt(stream_opt, 403, "forbidden_origin");
+        return DispatchOutcome::Completed {
+            status: 403,
+            keep_alive: false,
+        };
+    }
     let image = &worker.image;
     let env_vars = worker_env_vars(pool);
     let trace_env = env_vars.clone();
@@ -1707,6 +1733,7 @@ fn dispatch_vm_request(
     let mut subscribe_spec: Option<SseSubscribeSpec> = None;
     let mut relay_spec: Option<SseRelaySpec> = None;
     let mut publishes: Vec<SsePublishSpec> = Vec::new();
+    let mut websocket_to: Option<String> = None;
     let mut has_content_type = false;
     let mut has_cache_control = false;
     let mut has_accel_buffering = false;
@@ -1724,6 +1751,10 @@ fn dispatch_vm_request(
             if let Some(spec) = parse_subscribe_header(val) {
                 subscribe_spec = Some(spec);
             }
+            continue;
+        }
+        if name.eq_ignore_ascii_case(WEBSOCKET_HEADER) {
+            websocket_to = Some(val.to_string());
             continue;
         }
         if name.eq_ignore_ascii_case(SSE_RELAY_HEADER) {
@@ -1762,6 +1793,23 @@ fn dispatch_vm_request(
         head.push_str(": ");
         head.push_str(&sv);
         head.push_str("\r\n");
+    }
+
+    if status_code == 101
+        && let Some(to) = websocket_to
+    {
+        let Some(stream) = stream_opt.take() else {
+            return DispatchOutcome::Completed {
+                status: 500,
+                keep_alive: false,
+            };
+        };
+        let topics = subscribe_spec.map(|spec| spec.topics).unwrap_or_default();
+        let outcome = upgrade_websocket(pool, req, stream, head, to, websocket_accept, topics);
+        if matches!(outcome, DispatchOutcome::UpgradedWebSocket { .. }) {
+            pool.sse_broker.publish(&publishes);
+        }
+        return outcome;
     }
 
     if status_code == 200
@@ -1884,9 +1932,9 @@ fn dispatch_vm_request(
     }
 
     let Some(stream) = stream_opt.as_mut() else {
-        return DispatchOutcome::Completed {
-            status: 500,
-            keep_alive: false,
+        return DispatchOutcome::Unsent {
+            status: status_code as i32,
+            body: res_body.to_vec(),
         };
     };
     let mut sent = stream.write_all(head.as_bytes()).is_ok();
@@ -1903,7 +1951,172 @@ fn dispatch_vm_request(
 }
 
 #[cfg(unix)]
+fn upgrade_websocket(
+    pool: &WorkerPool,
+    req: &ParsedHttpRequest,
+    mut stream: TcpStream,
+    head: String,
+    to: String,
+    accept: Option<String>,
+    topics: Vec<String>,
+) -> DispatchOutcome {
+    let refuse = |stream: &mut TcpStream, status: i32, wire: &[u8]| {
+        let _ = stream.write_all(wire);
+        DispatchOutcome::Completed {
+            status,
+            keep_alive: false,
+        }
+    };
+    if !to.starts_with('/') || to.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        return refuse(
+            &mut stream,
+            500,
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+    }
+    let Some(accept) = accept else {
+        return refuse(
+            &mut stream,
+            426,
+            b"HTTP/1.1 426 Upgrade Required\r\nUpgrade: websocket\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+    };
+    let handshake = format!(
+        "{head}Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    let registered = stream.try_clone().ok().and_then(|writer| {
+        pool.sse_broker
+            .register_websocket(writer, handshake.into_bytes(), topics)
+    });
+    let Some((id, alive)) = registered else {
+        return refuse(
+            &mut stream,
+            503,
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+    };
+    DispatchOutcome::UpgradedWebSocket {
+        stream,
+        socket: WebSocket {
+            id,
+            _alive: alive,
+            to,
+            headers: crate::websocket::message_headers(&req.headers),
+            partial: None,
+        },
+    }
+}
+
+#[cfg(unix)]
+fn park(pool: &WorkerPool, conn: HttpConn) {
+    let _ = conn.stream.set_nonblocking(true);
+    pool.idle_parked
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(conn);
+    wake_poller(&pool.wake_write);
+}
+
+#[cfg(unix)]
+fn log_request(pool: &WorkerPool, method: &str, path: &str, status: i32, elapsed: Duration) {
+    if !path.starts_with("/__mo") {
+        let mut telem = pool
+            .telemetry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        telem.record(method, path, status, elapsed.as_micros() as u64);
+    }
+    let _guard = pool
+        .log_mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    eprintln!(
+        "mo serve: request: {} {} {} {} {:.2}ms",
+        format_utc_now(),
+        method,
+        path,
+        status,
+        elapsed.as_secs_f64() * 1000.0
+    );
+}
+
+#[cfg(unix)]
+fn answer_message(
+    pool: &WorkerPool,
+    cache: &mut Option<WorkerCache>,
+    socket: &WebSocket,
+    message: Vec<u8>,
+) -> Vec<u8> {
+    let start = Instant::now();
+    let req = ParsedHttpRequest {
+        method: "POST".to_string(),
+        target: socket.to.clone(),
+        http_1_1: true,
+        headers: socket.headers.clone(),
+        body: message,
+    };
+    let path = req.target.split('?').next().unwrap_or(&req.target);
+    let generation = pool.current_gen();
+    let outcome = ensure_worker_cache(cache, &generation, pool.limits)
+        .map(|worker| dispatch_vm_request(pool, &generation, worker, &req, path, false, &mut None));
+    let (status, body) = match outcome {
+        Some(DispatchOutcome::Unsent { status, body }) => (status, body),
+        _ => (500, b"{\"error\":\"internal_server_error\"}".to_vec()),
+    };
+    log_request(pool, "WS", path, status, start.elapsed());
+    body
+}
+
+#[cfg(unix)]
+fn serve_websocket(pool: &WorkerPool, cache: &mut Option<WorkerCache>, mut conn: HttpConn) {
+    let Some(mut socket) = conn.websocket.take() else {
+        return;
+    };
+    let _ = conn.stream.set_nonblocking(true);
+    let mut chunk = [0u8; 16 << 10];
+    match conn.stream.read(&mut chunk) {
+        Ok(0) => return,
+        Ok(n) => conn.buf.extend_from_slice(&chunk[..n]),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            ) => {}
+        Err(_) => return,
+    }
+    while let Some(step) = socket.step(&mut conn.buf) {
+        let (frame, finish) = match step {
+            Step::Nothing => continue,
+            Step::Send(frame) => (frame, false),
+            Step::Close(code) => (crate::websocket::close_frame(code), true),
+            Step::Message(message) => match answer_message(pool, cache, &socket, message) {
+                body if body.is_empty() => continue,
+                body if body.len() > MO_LIMIT_API_WS_MESSAGE_BYTES as usize => {
+                    (crate::websocket::close_frame(1011), true)
+                }
+                body => {
+                    let opcode = match std::str::from_utf8(&body) {
+                        Ok(_) => crate::websocket::TEXT,
+                        Err(_) => crate::websocket::BINARY,
+                    };
+                    (crate::websocket::frame(opcode, &body), false)
+                }
+            },
+        };
+        if !pool.sse_broker.send_to(socket.id, frame, finish) || finish {
+            return;
+        }
+    }
+    conn.websocket = Some(socket);
+    conn.idle_deadline = Instant::now() + Duration::from_micros(MO_LIMIT_API_WS_IDLE_US);
+    park(pool, conn);
+}
+
+#[cfg(unix)]
 fn serve_connection(pool: &WorkerPool, cache: &mut Option<WorkerCache>, mut conn: HttpConn) {
+    if conn.websocket.is_some() {
+        return serve_websocket(pool, cache, conn);
+    }
     let _ = conn.stream.set_nonblocking(false);
     let _ = conn
         .stream
@@ -2022,32 +2235,27 @@ fn serve_connection(pool: &WorkerPool, cache: &mut Option<WorkerCache>, mut conn
 
         let (status, cont) = match outcome {
             DispatchOutcome::Completed { status, keep_alive } => (status, keep_alive),
-            DispatchOutcome::UpgradedSse { status } => (status, false),
+            DispatchOutcome::UpgradedSse { status } | DispatchOutcome::Unsent { status, .. } => {
+                (status, false)
+            }
+            DispatchOutcome::UpgradedWebSocket { stream, socket } => {
+                log_request(pool, &req.method, req_path, 101, start.elapsed());
+                return serve_websocket(
+                    pool,
+                    cache,
+                    HttpConn {
+                        stream,
+                        peer_ip,
+                        buf,
+                        req_idx: 0,
+                        idle_deadline: Instant::now(),
+                        websocket: Some(socket),
+                    },
+                );
+            }
         };
 
-        let elapsed = start.elapsed();
-        let dur_ms = elapsed.as_secs_f64() * 1000.0;
-        if !req_path.starts_with("/__mo") {
-            let mut telem = pool
-                .telemetry
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            telem.record(&req.method, req_path, status, elapsed.as_micros() as u64);
-        }
-        {
-            let _guard = pool
-                .log_mutex
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            eprintln!(
-                "mo serve: request: {} {} {} {} {:.2}ms",
-                format_utc_now(),
-                req.method,
-                req_path,
-                status,
-                dur_ms
-            );
-        }
+        log_request(pool, &req.method, req_path, status, start.elapsed());
         if !cont {
             break;
         }
@@ -2058,23 +2266,18 @@ fn serve_connection(pool: &WorkerPool, cache: &mut Option<WorkerCache>, mut conn
                 && req_idx + 1 < MO_LIMIT_API_KEEPALIVE_REQUESTS
                 && !pool.is_stopping()
             {
-                let _ = stream.set_nonblocking(true);
-                let parked_conn = HttpConn {
-                    stream,
-                    peer_ip,
-                    buf,
-                    req_idx: req_idx + 1,
-                    idle_deadline: Instant::now()
-                        + Duration::from_micros(MO_LIMIT_API_KEEPALIVE_IDLE_US),
-                };
-                {
-                    let mut parked = pool
-                        .idle_parked
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    parked.push(parked_conn);
-                }
-                wake_poller(&pool.wake_write);
+                park(
+                    pool,
+                    HttpConn {
+                        stream,
+                        peer_ip,
+                        buf,
+                        req_idx: req_idx + 1,
+                        idle_deadline: Instant::now()
+                            + Duration::from_micros(MO_LIMIT_API_KEEPALIVE_IDLE_US),
+                        websocket: None,
+                    },
+                );
             }
             break;
         }
@@ -2484,6 +2687,13 @@ pub fn run_serve_api(
 
     let mut next_watch = Instant::now() + Duration::from_micros(MO_LIMIT_API_WATCH_POLL_US);
     let mut idle_conns: Vec<HttpConn> = Vec::new();
+    let queue_full = || {
+        let queued = pool
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        queued.0.len() >= MO_LIMIT_API_QUEUE as usize
+    };
     let enqueue_conn = |conn: HttpConn| {
         let mut g = pool
             .queue
@@ -2666,6 +2876,7 @@ pub fn run_serve_api(
                             req_idx: 0,
                             idle_deadline: Instant::now()
                                 + Duration::from_micros(MO_LIMIT_API_KEEPALIVE_IDLE_US),
+                            websocket: None,
                         });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -2676,6 +2887,7 @@ pub fn run_serve_api(
         }
 
         let mut peek_buf = [0u8; 1];
+        let mut waiting = false;
         for (idx, rev) in ready_conns.into_iter().rev() {
             if rev.intersects(PollFlags::ERR | PollFlags::NVAL) {
                 idle_conns.swap_remove(idx);
@@ -2685,6 +2897,7 @@ pub fn run_serve_api(
                 Ok(0) => {
                     idle_conns.swap_remove(idx);
                 }
+                Ok(_) if idle_conns[idx].websocket.is_some() && queue_full() => waiting = true,
                 Ok(_) => {
                     let conn = idle_conns.swap_remove(idx);
                     let _ = conn.stream.set_nonblocking(false);
@@ -2695,6 +2908,9 @@ pub fn run_serve_api(
                     idle_conns.swap_remove(idx);
                 }
             }
+        }
+        if waiting {
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 

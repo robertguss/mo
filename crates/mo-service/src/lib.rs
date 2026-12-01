@@ -21,6 +21,8 @@ pub mod store;
 #[cfg(unix)]
 mod tls_front;
 pub mod upgrade;
+#[cfg(unix)]
+mod websocket;
 
 use std::any::Any;
 use std::fs;

@@ -15,7 +15,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::Read as _;
-use std::net::TcpStream;
+use std::net::{Shutdown, TcpStream};
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -38,11 +38,11 @@ use rustix::net::{SendFlags, send};
 const fn sse_send_flags() -> SendFlags {
     #[cfg(target_os = "linux")]
     {
-        SendFlags::NOSIGNAL
+        SendFlags::NOSIGNAL.union(SendFlags::DONTWAIT)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        SendFlags::empty()
+        SendFlags::DONTWAIT
     }
 }
 
@@ -242,6 +242,8 @@ struct SubscriberMailbox {
     topics: Vec<String>,
     queue: VecDeque<Vec<u8>>,
     closed: bool,
+    websocket: bool,
+    finish: bool,
 }
 
 struct BrokerState {
@@ -250,7 +252,7 @@ struct BrokerState {
     touch_clock: u64,
     histories: HashMap<String, TopicHistory>,
     subscribers: HashMap<u64, SubscriberMailbox>,
-    new_streams: Vec<(u64, TcpStream)>,
+    new_streams: Vec<(u64, TcpStream, Option<Arc<()>>)>,
     stopping: bool,
     topic_capacity: usize,
     history_capacity: usize,
@@ -406,6 +408,54 @@ impl SseBroker {
         initial_wire_bytes: Vec<u8>,
         spec: SseSubscribeSpec,
     ) -> Result<(), TcpStream> {
+        self.register(stream, initial_wire_bytes, spec, None)
+            .map(|_| ())
+    }
+
+    pub(crate) fn register_websocket(
+        &self,
+        stream: TcpStream,
+        handshake: Vec<u8>,
+        topics: Vec<String>,
+    ) -> Option<(u64, Arc<()>)> {
+        let alive = Arc::new(());
+        let spec = SseSubscribeSpec {
+            topics,
+            last_event_id: None,
+        };
+        self.register(stream, handshake, spec, Some(Arc::clone(&alive)))
+            .ok()
+            .map(|id| (id, alive))
+    }
+
+    pub(crate) fn send_to(&self, client_id: u64, frame: Vec<u8>, finish: bool) -> bool {
+        {
+            let mut st = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(sub) = st.subscribers.get_mut(&client_id).filter(|sub| !sub.closed) else {
+                return false;
+            };
+            if sub.queue.len() >= MO_LIMIT_API_SSE_CLIENT_QUEUE as usize {
+                sub.closed = true;
+            } else {
+                sub.queue.push_back(frame);
+                sub.finish |= finish;
+            }
+        }
+        self.wake();
+        true
+    }
+
+    fn register(
+        &self,
+        stream: TcpStream,
+        initial_wire_bytes: Vec<u8>,
+        spec: SseSubscribeSpec,
+        websocket: Option<Arc<()>>,
+    ) -> Result<u64, TcpStream> {
+        let client_id;
         {
             let mut st = self
                 .state
@@ -414,7 +464,7 @@ impl SseBroker {
             if st.stopping || st.subscribers.len() >= st.client_capacity {
                 return Err(stream);
             }
-            let client_id = st.next_client_id;
+            client_id = st.next_client_id;
             st.next_client_id = st.next_client_id.saturating_add(1);
             let catchup = st.collect_catchup_chunks(&spec.topics, spec.last_event_id.as_deref());
             let mut queue = VecDeque::with_capacity(1 + catchup.len());
@@ -430,12 +480,14 @@ impl SseBroker {
                     topics: spec.topics,
                     queue,
                     closed: false,
+                    websocket: websocket.is_some(),
+                    finish: false,
                 },
             );
-            st.new_streams.push((client_id, stream));
+            st.new_streams.push((client_id, stream, websocket));
         }
         self.wake();
-        Ok(())
+        Ok(client_id)
     }
 
     /// Broadcasts `events` atomically into per-topic history ring buffers and active subscriber
@@ -479,10 +531,12 @@ impl SseBroker {
 
                 let frame = format_sse_event(Some(seq), ev.event.as_deref(), &ev.data);
                 let chunk = encode_http_chunk(&frame);
+                let message = crate::websocket::frame(crate::websocket::TEXT, ev.data.as_bytes());
                 for sub in st.subscribers.values_mut() {
                     if !sub.closed && sub.topics.iter().any(|t| t == &ev.topic) {
                         if sub.queue.len() < MO_LIMIT_API_SSE_CLIENT_QUEUE as usize {
-                            sub.queue.push_back(chunk.clone());
+                            let bytes = if sub.websocket { &message } else { &chunk };
+                            sub.queue.push_back(bytes.clone());
                         } else {
                             // Evict stalled slow consumer without blocking workers or fast tabs.
                             sub.closed = true;
@@ -543,6 +597,16 @@ struct ActiveStream {
     write_offset: usize,
     last_activity: Instant,
     dead: bool,
+    websocket: Option<Arc<()>>,
+    finishing: bool,
+}
+
+#[cfg(unix)]
+fn drop_dead(active: &mut Vec<ActiveStream>) {
+    for a in active.iter().filter(|a| a.dead && a.websocket.is_some()) {
+        let _ = a.stream.shutdown(Shutdown::Both);
+    }
+    active.retain(|a| !a.dead);
 }
 
 #[cfg(unix)]
@@ -571,7 +635,9 @@ fn flush_active_stream(active: &mut ActiveStream) {
             }
             Ok(n) => {
                 active.write_offset += n;
-                active.last_activity = Instant::now();
+                if active.websocket.is_none() {
+                    active.last_activity = Instant::now();
+                }
                 if active.write_offset >= active.write_buf.len() {
                     active.write_buf.clear();
                     active.write_offset = 0;
@@ -594,6 +660,7 @@ fn sse_driver_loop(
     keepalive_interval: Duration,
 ) {
     let ping_chunk = encode_http_chunk(b": ping\n\n");
+    let ping_frame = crate::websocket::frame(crate::websocket::PING, &[]);
     let mut active: Vec<ActiveStream> = Vec::new();
 
     loop {
@@ -606,17 +673,25 @@ fn sse_driver_loop(
                 st.subscribers.clear();
                 st.new_streams.clear();
                 drop(st);
+                let going_away = crate::websocket::close_frame(1001);
                 for a in &mut active {
                     if a.write_offset == a.write_buf.len() {
-                        let _ = send(&a.stream, b"0\r\n\r\n", sse_send_flags());
+                        let bye: &[u8] = if a.websocket.is_some() {
+                            &going_away
+                        } else {
+                            b"0\r\n\r\n"
+                        };
+                        let _ = send(&a.stream, bye, sse_send_flags());
                     }
                 }
                 active.clear();
                 return;
             }
 
-            for (id, stream) in st.new_streams.drain(..) {
-                let _ = stream.set_nonblocking(true);
+            for (id, stream, websocket) in st.new_streams.drain(..) {
+                if websocket.is_none() {
+                    let _ = stream.set_nonblocking(true);
+                }
                 let _ = stream.set_nodelay(true);
                 active.push(ActiveStream {
                     id,
@@ -625,6 +700,8 @@ fn sse_driver_loop(
                     write_offset: 0,
                     last_activity: Instant::now(),
                     dead: false,
+                    websocket,
+                    finishing: false,
                 });
             }
 
@@ -654,6 +731,11 @@ fn sse_driver_loop(
                             a.write_buf.extend_from_slice(&chunk);
                         }
                     }
+                    let reader_gone = a
+                        .websocket
+                        .as_ref()
+                        .is_some_and(|alive| Arc::strong_count(alive) == 1);
+                    a.finishing = sub.finish || reader_gone;
                 } else {
                     a.dead = true;
                 }
@@ -671,16 +753,21 @@ fn sse_driver_loop(
             {
                 a.write_buf.clear();
                 a.write_offset = 0;
-                a.write_buf.extend_from_slice(&ping_chunk);
+                a.write_buf.extend_from_slice(match a.websocket {
+                    Some(_) => &ping_frame,
+                    None => &ping_chunk,
+                });
+                a.last_activity = now;
             }
             flush_active_stream(a);
+            a.dead |= a.finishing;
             if a.dead {
                 dead_ids.push(a.id);
             }
         }
 
         if !dead_ids.is_empty() {
-            active.retain(|a| !a.dead);
+            drop_dead(&mut active);
             let mut st = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -711,7 +798,10 @@ fn sse_driver_loop(
         let mut pfds: Vec<PollFd<'_>> = Vec::with_capacity(1 + active.len());
         pfds.push(PollFd::from_borrowed_fd(wake_read.as_fd(), PollFlags::IN));
         for a in &active {
-            let mut flags = PollFlags::IN;
+            let mut flags = match a.websocket {
+                Some(_) => PollFlags::empty(),
+                None => PollFlags::IN,
+            };
             if a.write_offset < a.write_buf.len() {
                 flags |= PollFlags::OUT;
             }
@@ -775,7 +865,7 @@ fn sse_driver_loop(
         }
 
         if !newly_dead.is_empty() {
-            active.retain(|a| !a.dead);
+            drop_dead(&mut active);
             let mut st = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);

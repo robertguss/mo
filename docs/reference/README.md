@@ -1367,6 +1367,30 @@ order written, the first outermost, and those of an enclosing block run outside
 those of a scope. No wrapper runs for a static file, `/openapi.json`, `/docs`, a
 CORS preflight, a `404` or a `405`.
 
+A `get` route accepts a WebSocket by returning `Api.websocket(topics, to)`.
+`mo serve` then completes the WebSocket handshake of RFC 6455 when the request
+asked for one and answers `426` when it did not; any other response of the
+handler, such as a `403`, is sent as it is. Each text message the client sends
+runs as a `POST` request to `to`, a path that may carry a query: the message is
+the body, the headers are those of the request that opened the socket, without
+the ones that asked for the upgrade and with `Content-Type: text/plain;
+charset=utf-8`, and the wrappers, `auth` and parameter checks of that route
+apply. The response body, when it is not empty, goes back to that client as one
+message whatever the status, a text message when it is UTF-8 and a binary one
+otherwise. The socket also receives the data of every event published to one of
+`topics` with `with_sse_publish`, one text message for each event, without the
+event's name. A message holds at most 65,536 bytes in either direction: `mo
+serve` closes the socket with code `1009` after a longer message, `1011` after a
+longer response, `1003` after a binary message and `1002` after a frame that
+breaks the protocol. It sends a ping every 15 seconds and closes a socket that
+has sent nothing, not even the pong, for 45 seconds. A request for a WebSocket
+that carries an `Origin` header is answered `403` before a handler runs, unless
+that origin names the host in the request's `Host` header or is the origin the
+`cors` clause allows. At most 256 WebSockets and server-sent event streams are
+open at once. A socket stays open across a reload and its next message runs the
+new code. In `mo test`, `ApiTest.send` returns the `101` response itself, and a
+message is tested as the `POST` request it becomes.
+
 ```mo
 module Notes
 use Api

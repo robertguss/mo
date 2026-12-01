@@ -37,6 +37,7 @@ sse_response,
 sse_stream,
 sse_stream_with,
 sse_relay_stream,
+websocket,
 with_sse_subscribe,
 with_sse_relay,
 with_sse_publish,
@@ -509,6 +510,19 @@ fn with_sse_subscribe(res: Response, topics: List(Text), last_event_id: Option(T
     next = next.with_header("X-Accel-Buffering", "no")
   end
   next
+end
+
+## Accepts a WebSocket from a `get` route in `mo serve`. The socket hears the data of every event
+## published to `topics`, and each text message it sends runs the `post` route at `to` with the
+## message as its body; that route's response body, when not empty, goes back as one message.
+fn websocket(topics: List(Text), to: Text) : Response
+  topic_json = Json.Array(normalize_sse_topics(topics).map(fn(t) Json.String(t) end))
+  directive = Json.Object({"topics": topic_json, "last_event_id": Json.Null}).to_text
+  Response(
+    status: 101,
+    headers: [("X-Mo-Websocket", sanitize_sse_line(to).trim), ("X-Mo-Sse-Subscribe", directive)],
+    body: "".bytes
+  )
 end
 
 ## Builds a persistent streaming `200 OK` Server-Sent Events response subscribed to `topics`,
@@ -1331,6 +1345,12 @@ test "request and response builders, path matching and validation helpers"
   assert live_sse.header("X-Accel-Buffering") == Some("no")
   assert live_sse.sse_subscribe_topics == ["claims", "page:1"]
   assert live_sse.text == "retry: 3000\n\nevent: ready\ndata: {\"ok\":true}\n\n"
+
+  socket = websocket(["room\r\n", "room"], " /say\n")
+  assert socket.status == 101
+  assert socket.header("X-Mo-Websocket") == Some("/say")
+  assert socket.sse_subscribe_topics == ["room"]
+  assert websocket([], "/say").sse_subscribe_topics == []
 
   ev_res = json_response(200, {"saved": true}).with_sse_publish_json(
     "page:1\n",

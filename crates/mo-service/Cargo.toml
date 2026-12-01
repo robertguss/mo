@@ -19,6 +19,7 @@ mo-lower.workspace = true
 mo-prim.workspace = true
 mo-syntax.workspace = true
 mo-vm.workspace = true
+ring.workspace = true
 rusqlite = { workspace = true, features = ["blob"] }
 rustls.workspace = true
 rustls-pemfile.workspace = true
