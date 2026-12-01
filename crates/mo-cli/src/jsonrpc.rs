@@ -1,5 +1,3 @@
-//! JSON-RPC 2.0 helpers shared by the stdio MCP servers (`mo mcp`, `mo rewind --mcp`) and `mo lsp`.
-
 use std::io::{BufRead, Write};
 
 use mo_service::binary::push_json_string;
@@ -59,11 +57,8 @@ fn text_result(id: &str, payload: &str, is_error: bool) -> String {
     result(id, &out)
 }
 
-/// Runs one MCP tool by name; returns its text and whether that text is an error.
 pub(crate) type ToolCall<'a> = dyn FnMut(&str, Option<&JsonValue>) -> (String, bool) + 'a;
 
-/// Serves newline-delimited MCP over stdin until it closes. `call` runs one tool and returns its
-/// text payload and whether it is an error.
 pub(crate) fn serve_mcp(
     server_name: &str,
     instructions: Option<&str>,

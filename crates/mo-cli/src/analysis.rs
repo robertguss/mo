@@ -1,5 +1,3 @@
-//! One whole-program check kept in memory for position queries (`mo lsp`, `mo mcp`).
-
 use mo_base::{DiagBag, SourceMap, Span};
 use mo_check::{
     CheckedBindingId, CheckedBody, CheckedProgram, LibraryMode, LoadOptions, ModuleId, SymRef,
@@ -20,8 +18,6 @@ pub(crate) struct Analysis {
     pub program: Option<CheckedProgram>,
 }
 
-/// Checks the program whose entry is `entry` exactly as `mo check` does, reading the files in
-/// `overlay` (canonical path, bytes) from memory.
 pub(crate) fn analyze(
     entry: &[u8],
     library: Option<&[u8]>,
@@ -67,7 +63,6 @@ pub(crate) fn analyze(
     }
 }
 
-/// What a source position names.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Target {
     Symbol(SymRef),
@@ -118,7 +113,6 @@ fn target_definition(program: &CheckedProgram, target: Target) -> Span {
     }
 }
 
-/// The narrowest typed expression, local binding, or declaration name at `offset` in `file`.
 pub(crate) fn hit_at(analysis: &Analysis, file: u32, offset: u32) -> Option<Hit> {
     let program = analysis.program.as_ref()?;
     let mut best: Option<Hit> = None;
@@ -165,7 +159,6 @@ pub(crate) fn hit_at(analysis: &Analysis, file: u32, offset: u32) -> Option<Hit>
     best
 }
 
-/// Every use of what `hit` names, its declaration first.
 pub(crate) fn references(analysis: &Analysis, hit: &Hit) -> Vec<Span> {
     let (Some(program), Some(target)) = (analysis.program.as_ref(), hit.target) else {
         return Vec::new();
@@ -196,7 +189,6 @@ pub(crate) fn references(analysis: &Analysis, hit: &Hit) -> Vec<Span> {
     out.iter().copied().filter(narrowest).collect()
 }
 
-/// The source-map index of the file whose canonical path is `path`.
 pub(crate) fn file_index(sources: &SourceMap, path: &std::path::Path) -> Option<u32> {
     (0..sources.len()).find(|&index| {
         sources

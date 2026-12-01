@@ -1,5 +1,3 @@
-//! `mo mcp`: the compiler's tools for coding agents, as an MCP server on stdin/stdout.
-
 use std::io::Write;
 use std::path::Path;
 use std::process::Command as Process;

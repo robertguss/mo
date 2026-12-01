@@ -1,8 +1,3 @@
-//! `mo lsp`: a Language Server Protocol server on stdin/stdout.
-//!
-//! Every open file is checked as its own program entry, exactly as `mo check FILE` checks it,
-//! with unsaved editor text read in place of the files on disk.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
@@ -82,7 +77,6 @@ fn path_to_uri(path: &Path) -> String {
     out
 }
 
-/// Byte offset of an LSP position (zero-based line, UTF-16 code units) in `text`.
 fn offset_at(text: &str, line: u64, character: u64) -> usize {
     let mut start = 0;
     for _ in 0..line {
@@ -347,7 +341,6 @@ impl Server<'_> {
         }
     }
 
-    /// Handles one message; returns the exit status once the client says `exit`.
     fn handle(&mut self, message: &str, shut_down: &mut bool) -> Option<i32> {
         let parsed = parse_json(message);
         let request = parsed.as_ref();
@@ -456,7 +449,6 @@ fn format_text(text: &str) -> Option<String> {
     child.wait().ok()?.success().then_some(formatted)
 }
 
-/// Runs the `examples` written in the entry file and returns each one that does not hold.
 fn example_failures(analysis: &Analysis, path: &Path) -> Vec<(Span, String)> {
     let (Some(program), Some(file)) = (
         analysis.program.as_ref(),

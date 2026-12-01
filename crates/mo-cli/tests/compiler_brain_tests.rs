@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! End-to-end tests for `mo mcp` (compiler tools for agents) and `mo lsp` (editors), both over
-//! stdin/stdout against the built `mo` binary.
-
 use std::error::Error;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -204,7 +201,6 @@ impl Editor {
         }
     }
 
-    /// Sends a notification and returns the diagnostics the server publishes for it.
     fn notify(&mut self, method: &str, params: &str) -> Result<String, Box<dyn Error>> {
         self.send(&format!(
             "{{\"jsonrpc\":\"2.0\",\"method\":\"{method}\",\"params\":{params}}}"
