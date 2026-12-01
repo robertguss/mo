@@ -115,6 +115,17 @@ fn text_sql_val(opt: Option(Text)) : Sqlite.Value
   end
 end
 
+fn format_utc_iso(t: Time) : Text
+  raw = t.to_text
+  base = raw.drop_suffix("Z") or raw
+  parts = base.split(".")
+  return "#{base}.000000Z" if parts.size == 1
+  whole = parts.first or base
+  frac = parts.get(1) or ""
+  zeros = if frac.byte_count < 6: "0".repeat(6 - frac.byte_count) else: ""
+  "#{whole}.#{frac}#{zeros}Z"
+end
+
 ## Appends an audit event to `arvo_events` and returns its newly generated ULID `id`.
 fn record(
   db: Sqlite.Database,
@@ -130,7 +141,7 @@ fn record(
   undo: Option(Json)
 ) : Result(Text, SqliteError)
   event_id = generate_id(rng, clock)
-  now_iso = clock.now.to_text
+  now_iso = format_utc_iso(clock.now)
   _ins = try db.execute(
     "INSERT INTO arvo_events (id, actor, action, entity_table, entity_id, before_json, after_json, reason, undo_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     [
@@ -251,4 +262,24 @@ test "audit records time-ordered ULID events, decodes Json snapshots, and checks
   assert loaded1 == Some(older)
   assert must_ok_audit(get_by_id(db, "missing")) == None
   assert must_ok_audit(list_recent(db, 0)) == []
+end
+
+test "audit list_recent sorts sub-second timestamps strictly after whole-second timestamps"
+  sql = Sqlite.in_memory()
+  db = must_ok_audit(sql.open("audit_subsec.db"))
+  _init = must_ok_audit(init_schema(db))
+
+  rng = SecureRandom.seeded(515)
+  t_whole = Time.parse("2026-11-21T10:00:00Z") or stop "t_whole"
+  t_sub = Time.parse("2026-11-21T10:00:00.2Z") or stop "t_sub"
+
+  id_w = must_ok_audit(
+    record(db, rng, Clock.fixed(t_whole), "a", "first", "t", "1", None, None, None, None)
+  )
+  id_s = must_ok_audit(
+    record(db, rng, Clock.fixed(t_sub), "a", "second", "t", "2", None, None, None, None)
+  )
+  recent = must_ok_audit(list_recent(db, 2))
+  assert (recent.get(0) or stop "0").id == id_s
+  assert (recent.get(1) or stop "1").id == id_w
 end

@@ -217,9 +217,12 @@ fn run_confined_subprocess(
     errors: &mut (dyn Write + Send),
 ) -> i32 {
     let mut cmd = OsCommand::new(exe);
-    cmd.arg("sandbox-run")
-        .arg("--confine-child")
-        .arg("--rlimit-child");
+    cmd.arg("sandbox-run").arg("--rlimit-child");
+    if cli.unconfined {
+        cmd.arg("--unconfined");
+    } else {
+        cmd.arg("--confine-child");
+    }
     if cli.read_only {
         cmd.arg("--read-only");
     }
@@ -670,7 +673,7 @@ pub fn run_sandbox_run(
     };
 
     if !cli.confine_child
-        && !cli.unconfined
+        && !cli.rlimit_child
         && let Some(exe) = mo_host::confine::trampoline_exe()
     {
         return run_confined_subprocess(cli, exe, output, errors);

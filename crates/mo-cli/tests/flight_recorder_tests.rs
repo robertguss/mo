@@ -433,3 +433,145 @@ fn serve_api_records_5xx_and_defect_motrace_and_replays_to_test() -> Result<(), 
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn motrace_excludes_unaccessed_os_env_writes_mode_0600_and_redacts_to_test()
+-> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("redact")?;
+    let app = dir.join("app");
+    fs::create_dir_all(&app)?;
+    let main_mo = app.join("main.mo");
+    fs::write(
+        &main_mo,
+        r#"module Main
+use Api
+
+api
+  port 0
+  get "/fail" fail_route
+end
+
+fn fail_route(env: Env) : Api.Response
+  _k = env.get("API_SECRET_KEY") or "default"
+  stop "boom"
+end
+"#,
+    )?;
+
+    // 1. Main trace: mode 0600 and no unaccessed OS env leaks.
+    let main_trace = dir.join("main.motrace");
+    let cli_dir = dir.join("cli_app");
+    fs::create_dir_all(&cli_dir)?;
+    let cli_mo = cli_dir.join("main.mo");
+    fs::write(
+        &cli_mo,
+        "module Main\nfn main(env: Env) : Int\n  _k = env.get(\"MODE\")\n  0\nend\n",
+    )?;
+    let run_out = Command::new(mo_bin())
+        .args(["run", "--record"])
+        .arg(&main_trace)
+        .arg(&cli_mo)
+        .env("UNRELATED_SECRET_CANARY", "never-serialize-me-999")
+        .output()?;
+    assert!(run_out.status.success());
+    let run_mode = fs::metadata(&main_trace)?.permissions().mode() & 0o777;
+    assert_eq!(run_mode, 0o600, "run .motrace must be mode 0600");
+    let run_bytes = fs::read(&main_trace)?;
+    assert!(
+        !run_bytes
+            .windows(b"never-serialize-me-999".len())
+            .any(|w| w == b"never-serialize-me-999"),
+        ".motrace must never snapshot process OS env"
+    );
+
+    // 2. Serve trace: mode 0600, no unrelated env canary, and --to-test redacts secret header & env key.
+    let rec_dir = dir.join("rec");
+    fs::create_dir_all(&rec_dir)?;
+    let ready = dir.join("ready.json");
+    let mut cmd = Command::new(mo_bin());
+    cmd.args(["serve", "--record"])
+        .arg(&rec_dir)
+        .args(["--port", "0", "--ready-file"])
+        .arg(&ready)
+        .args(["--data"])
+        .arg(&dir)
+        .arg(&main_mo)
+        .env("UNRELATED_SECRET_CANARY", "never-serialize-me-999")
+        .env("API_SECRET_KEY", "live-api-secret-xyz")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut server = RunningServer(cmd.spawn()?);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let ready_json = loop {
+        if let Ok(j) = fs::read_to_string(&ready) {
+            break j;
+        }
+        assert!(server.0.try_wait()?.is_none());
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let port: u16 = ready_json
+        .split_once("\"port\":")
+        .and_then(|(_, rest)| rest.split_once(','))
+        .ok_or("missing port")?
+        .0
+        .parse()?;
+
+    let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+    stream.write_all(
+        b"GET /fail HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer hdr-secret-abc\r\nConnection: close\r\n\r\n",
+    )?;
+    let mut resp_buf = Vec::new();
+    stream.read_to_end(&mut resp_buf)?;
+    assert_eq!(
+        response_status(&String::from_utf8_lossy(&resp_buf)),
+        Some(500)
+    );
+
+    let trace_path = loop {
+        let found: Vec<PathBuf> = fs::read_dir(&rec_dir)?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "motrace"))
+            .collect();
+        if let Some(p) = found.first() {
+            break p.clone();
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    drop(server);
+
+    let srv_mode = fs::metadata(&trace_path)?.permissions().mode() & 0o777;
+    assert_eq!(srv_mode, 0o600, "serve .motrace must be mode 0600");
+    let srv_bytes = fs::read(&trace_path)?;
+    assert!(
+        !srv_bytes
+            .windows(b"never-serialize-me-999".len())
+            .any(|w| w == b"never-serialize-me-999"),
+        "serve .motrace must never dump process OS env"
+    );
+
+    let to_test_out = Command::new(mo_bin())
+        .args(["replay", "--to-test", "-o"])
+        .arg(&main_mo)
+        .arg(&trace_path)
+        .current_dir(&app)
+        .output()?;
+    assert_eq!(
+        to_test_out.status.code(),
+        Some(0),
+        "to-test failed: {}",
+        String::from_utf8_lossy(&to_test_out.stderr)
+    );
+    let generated = fs::read_to_string(&main_mo)?;
+    assert!(!generated.contains("hdr-secret-abc"), "{generated}");
+    assert!(!generated.contains("live-api-secret-xyz"), "{generated}");
+    assert!(generated.contains("<REDACTED>"), "{generated}");
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

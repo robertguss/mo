@@ -514,6 +514,71 @@ fn is_host_allowed(allowed: &Option<Vec<TargetRule>>, host: &str, port: u16) -> 
         .any(|r| r.host == lower && (r.port == 0 || r.port == port))
 }
 
+fn parse_relay_url_host_port(raw: &str) -> Option<(String, u16)> {
+    if !raw.bytes().all(|b| b >= 33 && b != 0x7f) || raw.contains('#') {
+        return None;
+    }
+    let (default_port, rest) = if let Some(r) = raw.strip_prefix("http://") {
+        (80u16, r)
+    } else {
+        let r = raw.strip_prefix("https://")?;
+        (443u16, r)
+    };
+    let split_at = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..split_at];
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let close = after_open.find(']')?;
+        let inner = &after_open[..close];
+        if inner.is_empty() || inner.contains('[') || !inner.contains(':') {
+            return None;
+        }
+        let suffix = &after_open[close + 1..];
+        let port = if suffix.is_empty() {
+            default_port
+        } else {
+            let p_str = suffix.strip_prefix(':')?;
+            parse_port_digits(p_str.as_bytes())?
+        };
+        (inner, port)
+    } else {
+        let mut colon_iter = authority.match_indices(':');
+        match (colon_iter.next(), colon_iter.next()) {
+            (None, _) => (authority, default_port),
+            (Some((idx, _)), None) => {
+                let h = &authority[..idx];
+                if h.is_empty() {
+                    return None;
+                }
+                let p = parse_port_digits(&authority.as_bytes()[idx + 1..])?;
+                (h, p)
+            }
+            (Some(_), Some(_)) => return None,
+        }
+    };
+    if !host_named(host.as_bytes()) {
+        return None;
+    }
+    Some((host.to_ascii_lowercase(), port))
+}
+
+pub(crate) fn authorize_relay_target(cap_val: &Value, raw_url: &str) -> Option<(String, u16)> {
+    let (host, port) = parse_relay_url_host_port(raw_url)?;
+    let net = crate::downcast_cap::<NetworkCap>(cap_val, "Network capability");
+    let allowed = match net {
+        NetworkCap::Real { allowed }
+        | NetworkCap::Fake { allowed, .. }
+        | NetworkCap::FakeScripted { allowed, .. } => allowed,
+    };
+    if is_host_allowed(allowed, &host, port) {
+        Some((host, port))
+    } else {
+        None
+    }
+}
+
 fn is_loopback_host(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1")
 }

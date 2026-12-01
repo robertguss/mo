@@ -431,4 +431,35 @@ end
 
         let _ = fs::remove_dir_all(&hang_dir);
     }
+
+    #[test]
+    fn sandbox_run_unconfined_still_enforces_timeout_and_rlimit_child() {
+        let dir = unique_temp_dir("unconfined-timeout").expect("temp dir");
+        let prog = dir.join("main.mo");
+        fs::write(
+            &prog,
+            "module Main\n\nfn main(clock: Clock) : Int\n  clock.sleep(10.seconds)\n  0\nend\n",
+        )
+        .expect("write main.mo");
+
+        let out = Command::new(mo_bin())
+            .args(["sandbox-run", "--unconfined", "--timeout", "1", "--json"])
+            .arg(&prog)
+            .output()
+            .expect("spawn sandbox-run --unconfined");
+        assert_eq!(
+            out.status.code(),
+            Some(124),
+            "expected timeout exit 124: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("\"timed_out\":true"), "{stdout}");
+        assert!(
+            stdout.contains("\"refused_reason\":\"sandbox execution timed out\""),
+            "{stdout}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

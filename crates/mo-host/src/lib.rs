@@ -180,6 +180,7 @@ pub struct HostContext {
     open_windows: Rc<Cell<u32>>,
     display_manager: Rc<RefCell<mo_gui::DisplayManager>>,
     allowed_hosts: Option<Vec<network::TargetRule>>,
+    authorized_sse_relays: Vec<(String, u16)>,
     read_only_sandbox: bool,
     started: bool,
     trace_mode: Option<TraceMode>,
@@ -210,6 +211,7 @@ impl HostContext {
             open_windows: Rc::new(Cell::new(0)),
             display_manager: Rc::new(RefCell::new(mo_gui::DisplayManager::new())),
             allowed_hosts: None,
+            authorized_sse_relays: Vec::new(),
             read_only_sandbox: false,
             started: false,
             trace_mode: None,
@@ -285,6 +287,7 @@ impl HostContext {
             open_windows: Rc::new(Cell::new(0)),
             display_manager: Rc::new(RefCell::new(mo_gui::DisplayManager::new())),
             allowed_hosts: None,
+            authorized_sse_relays: Vec::new(),
             read_only_sandbox: false,
             started: false,
             trace_mode: None,
@@ -296,6 +299,15 @@ impl HostContext {
     pub fn set_allowed_hosts(&mut self, hosts: &[String]) -> Result<(), String> {
         self.allowed_hosts = Some(network::parse_allowed_hosts(hosts)?);
         Ok(())
+    }
+
+    /// Reports whether `host:port` was authorized via `Network.authorize_relay_raw` in this host context.
+    #[must_use]
+    pub fn is_sse_relay_authorized(&self, host: &str, port: u16) -> bool {
+        let lower = host.to_ascii_lowercase();
+        self.authorized_sse_relays
+            .iter()
+            .any(|(h, p)| *h == lower && *p == port)
     }
 
     /// Refuses writable (`Files`, `Sqlite`, `Command`) capability creation in read-only sandboxes.
@@ -980,10 +992,20 @@ impl HostContext {
                 }
             }
 
-            // Network & Connection (8 ops)
+            // Network & Connection (9 ops)
             HostOpId::NetworkFake => network::network_fake(heap, result_ty, args[0].clone()),
             HostOpId::NetworkFakeScripted => {
                 network::network_fake_scripted(heap, result_ty, &args[0])
+            }
+            HostOpId::NetworkAuthorizeRelayRaw => {
+                if let Some(target) = network::authorize_relay_target(&args[0], args[1].as_text()) {
+                    if !self.authorized_sse_relays.contains(&target) {
+                        self.authorized_sse_relays.push(target);
+                    }
+                    Ok(Value::Bool(true))
+                } else {
+                    Ok(Value::Bool(false))
+                }
             }
             HostOpId::NetworkConnect
             | HostOpId::NetworkConnectSecure

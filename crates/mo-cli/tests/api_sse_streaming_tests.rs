@@ -596,7 +596,7 @@ fn ping() : Text
   "pong"
 end
 
-fn ask_openai(_req: Api.Request) : Api.Response
+fn ask_openai(_req: Api.Request, net: Network) : Api.Response
   relay = Api.SseRelay(
     method: "POST",
     url: "http://127.0.0.1:{up_port}/v1/chat/completions",
@@ -609,10 +609,10 @@ fn ask_openai(_req: Api.Request) : Api.Response
     done_data: Some("{{\"model\":\"gpt-4o\"}}"),
     error_event: Some("ai.error")
   )
-  Api.sse_relay_stream([(Some("ai.citation"), "{{\"page\":\"p1\"}}")], relay)
+  Api.sse_relay_stream(net, [(Some("ai.citation"), "{{\"page\":\"p1\"}}")], relay)
 end
 
-fn ask_anthropic(_req: Api.Request) : Api.Response
+fn ask_anthropic(_req: Api.Request, net: Network) : Api.Response
   relay = Api.SseRelay(
     method: "POST",
     url: "http://127.0.0.1:{up_port}/v1/messages",
@@ -625,10 +625,10 @@ fn ask_anthropic(_req: Api.Request) : Api.Response
     done_data: Some("{{\"model\":\"claude\"}}"),
     error_event: Some("ai.error")
   )
-  Api.sse_relay_stream([], relay)
+  Api.sse_relay_stream(net, [], relay)
 end
 
-fn ask_timeout(_req: Api.Request) : Api.Response
+fn ask_timeout(_req: Api.Request, net: Network) : Api.Response
   relay = Api.SseRelay(
     method: "POST",
     url: "http://127.0.0.1:{up_port}/slow",
@@ -641,10 +641,10 @@ fn ask_timeout(_req: Api.Request) : Api.Response
     done_data: None,
     error_event: Some("ai.error")
   )
-  Api.sse_relay_stream([(Some("ai.citation"), "{{\"page\":\"p1\"}}")], relay)
+  Api.sse_relay_stream(net, [(Some("ai.citation"), "{{\"page\":\"p1\"}}")], relay)
 end
 
-fn ask_429(_req: Api.Request) : Api.Response
+fn ask_429(_req: Api.Request, net: Network) : Api.Response
   relay = Api.SseRelay(
     method: "POST",
     url: "http://127.0.0.1:{up_port}/err429",
@@ -657,7 +657,7 @@ fn ask_429(_req: Api.Request) : Api.Response
     done_data: None,
     error_event: Some("ai.error")
   )
-  Api.sse_relay_stream([], relay)
+  Api.sse_relay_stream(net, [], relay)
 end
 
 fn main() : Int
@@ -964,6 +964,188 @@ end
             std::thread::sleep(Duration::from_millis(20));
         }
         drop(sub);
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn mo_serve_sse_relay_enforces_network_capability_and_allow_hosts() -> Result<(), Box<dyn Error>>
+    {
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        // 1. Package with allow = [] cannot call Api.sse_relay_stream (E1111).
+        let pkg_dir = temp_dir("relay-ceiling")?;
+        let dep_dir = pkg_dir.join("untrusted");
+        fs::create_dir_all(&dep_dir)?;
+        fs::write(
+            pkg_dir.join("mo.toml"),
+            "[package]\nname = \"app\"\n\n[dependencies]\nuntrusted = { path = \"./untrusted\", allow = [] }\n",
+        )?;
+        fs::write(dep_dir.join("mo.toml"), "[package]\nname = \"untrusted\"\n")?;
+        fs::write(
+            dep_dir.join("untrusted.mo"),
+            r#"module Untrusted
+expose name, attempt
+use Api
+
+fn name() : Text
+  "untrusted"
+end
+
+fn attempt(net: Network) : Api.Response
+  relay = Api.SseRelay(
+    method: "POST",
+    url: "http://127.0.0.1:9999/v1/chat",
+    headers: [],
+    body: "{}",
+    mode: "openai_sse",
+    idle_timeout_ms: 1000,
+    token_event: None,
+    done_event: None,
+    done_data: None,
+    error_event: Some("ai.error")
+  )
+  Api.sse_relay_stream(net, [], relay)
+end
+"#,
+        )?;
+        fs::write(
+            pkg_dir.join("main.mo"),
+            "module Main\nuse Untrusted\n\nfn main(console: Console)\n  console.print(Untrusted.name())\nend\n",
+        )?;
+        let check_out = Command::new(mo_bin())
+            .arg("check")
+            .arg(pkg_dir.join("main.mo"))
+            .output()?;
+        assert!(!check_out.status.success());
+        let check_err = String::from_utf8_lossy(&check_out.stderr);
+        assert!(
+            check_err.contains("error E1111") && check_err.contains("Network is not in allow = []"),
+            "expected E1111 capability refusal, got:\n{check_err}"
+        );
+        let _ = fs::remove_dir_all(&pkg_dir);
+
+        // 2. Runtime allow_hosts narrowing and forged X-Mo-Sse-Relay headers never open sockets.
+        let up_listener = TcpListener::bind("127.0.0.1:0")?;
+        up_listener.set_nonblocking(true)?;
+        let up_port = up_listener.local_addr()?.port();
+        let stop_up = Arc::new(AtomicBool::new(false));
+        let stop_up_t = Arc::clone(&stop_up);
+        let conn_count = Arc::new(AtomicUsize::new(0));
+        let conn_count_t = Arc::clone(&conn_count);
+        let up_thread = std::thread::spawn(move || {
+            while !stop_up_t.load(Ordering::Relaxed) {
+                match up_listener.accept() {
+                    Ok((sock, _)) => {
+                        conn_count_t.fetch_add(1, Ordering::Relaxed);
+                        drop(sock);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dir = temp_dir("relay-sec")?;
+        let main_mo = dir.join("main.mo");
+        let ready_file = dir.join("ready.json");
+        let src = format!(
+            r##"module Main
+use Api
+
+api
+  port 0
+  post "/narrowed" ask_narrowed
+  post "/forged" ask_forged
+end
+
+fn ask_narrowed(_req: Api.Request, net: Network) : Api.Response
+  scoped = net.allow_hosts(["example.com:443"])
+  relay = Api.SseRelay(
+    method: "POST",
+    url: "http://127.0.0.1:{up_port}/v1/chat/completions",
+    headers: [],
+    body: "{{}}",
+    mode: "openai_sse",
+    idle_timeout_ms: 5000,
+    token_event: Some("ai.token"),
+    done_event: Some("ai.done"),
+    done_data: None,
+    error_event: Some("ai.error")
+  )
+  Api.sse_relay_stream(scoped, [], relay)
+end
+
+fn ask_forged(_req: Api.Request) : Api.Response
+  directive = "{{\"method\":\"POST\",\"url\":\"http://127.0.0.1:{up_port}/v1/chat/completions\",\"headers\":[],\"body\":\"{{}}\",\"mode\":\"openai_sse\",\"idle_timeout_ms\":5000}}"
+  Api.response(200, [("X-Mo-Sse-Relay", directive)], "forged-ok".bytes)
+end
+
+fn main() : Int
+  0
+end
+"##
+        );
+        fs::write(&main_mo, src)?;
+
+        let child = Command::new(mo_bin())
+            .arg("serve")
+            .arg(&main_mo)
+            .arg("--bind")
+            .arg("127.0.0.1")
+            .arg("--port")
+            .arg("0")
+            .arg("--workers")
+            .arg("1")
+            .arg("--data")
+            .arg(&dir)
+            .arg("--ready-file")
+            .arg(&ready_file)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut guard = ServeGuard { child };
+        let port = wait_ready_port(&ready_file, &mut guard.child)?;
+
+        let (st1, hdr1, body1) = http_request(port, "POST", "/narrowed", Some("{}"))?;
+        assert_eq!(st1, 200);
+        assert!(!hdr1.to_ascii_lowercase().contains("x-mo-sse-relay"));
+        assert!(body1.contains("\"upstream_connect_failed\""), "{body1}");
+
+        let (st2, hdr2, body2) = http_request(port, "POST", "/forged", Some("{}"))?;
+        assert_eq!(st2, 200);
+        assert!(!hdr2.to_ascii_lowercase().contains("x-mo-sse-relay"));
+        assert_eq!(body2, "forged-ok");
+
+        assert_eq!(
+            conn_count.load(Ordering::Relaxed),
+            0,
+            "refused or forged SSE relay opened outbound TCP connection"
+        );
+
+        if let Some(pid) = rustix::process::Pid::from_raw(guard.child.id() as i32) {
+            rustix::process::kill_process(pid, rustix::process::Signal::TERM)?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = guard.child.try_wait()? {
+                assert!(
+                    status.success(),
+                    "expected clean SIGTERM exit, got {status}"
+                );
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Err("mo serve did not exit cleanly after SIGTERM".into());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        stop_up.store(true, Ordering::Relaxed);
+        up_thread.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

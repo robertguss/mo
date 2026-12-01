@@ -85,6 +85,17 @@ fn session_aad(cookie_name: Text) : Bytes
   "arvo:session:#{cookie_name}".bytes
 end
 
+fn format_utc_iso(t: Time) : Text
+  raw = t.to_text
+  base = raw.drop_suffix("Z") or raw
+  parts = base.split(".")
+  return "#{base}.000000Z" if parts.size == 1
+  whole = parts.first or base
+  frac = parts.get(1) or ""
+  zeros = if frac.byte_count < 6: "0".repeat(6 - frac.byte_count) else: ""
+  "#{whole}.#{frac}#{zeros}Z"
+end
+
 fn prepare_material(
   rng: SecureRandom,
   clock: Clock,
@@ -124,7 +135,7 @@ fn create(
   cfg: SessionConfig
 ) : Result((Session, Text), SessionError)
   (sess, cookie_val, token_hash, now) = try prepare_material(rng, clock, key, member_id, cfg)
-  now_iso = now.to_text
+  now_iso = format_utc_iso(now)
   _ins = try db.execute(
     "INSERT INTO arvo_sessions (id, member_id, token_hash, csrf_token, expires_at, last_seen_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
     [
@@ -132,7 +143,7 @@ fn create(
       Sqlite.String(sess.member_id),
       Sqlite.String(token_hash),
       Sqlite.String(sess.csrf_token),
-      Sqlite.String(sess.expires_at.to_text),
+      Sqlite.String(format_utc_iso(sess.expires_at)),
       Sqlite.String(now_iso),
       Sqlite.String(now_iso)
     ]
@@ -178,7 +189,7 @@ fn load(req: Api.Request, db: Sqlite.Database, clock: Clock, key: Bytes, cfg: Se
   return Ok(None) if row.expires_at <= now
   _upd = try db.execute(
     "UPDATE arvo_sessions SET last_seen_at = ? WHERE id = ?",
-    [Sqlite.String(now.to_text), Sqlite.String(row.id)]
+    [Sqlite.String(format_utc_iso(now)), Sqlite.String(row.id)]
   ).map_error(fn(e) Database(e) end)
   Ok(
     Some(
@@ -229,8 +240,8 @@ fn rotate(
     member_id: member_id,
     token_hash: token_hash,
     csrf_token: sess.csrf_token,
-    expires_at_iso: sess.expires_at.to_text,
-    now_iso: now.to_text
+    expires_at_iso: format_utc_iso(sess.expires_at),
+    now_iso: format_utc_iso(now)
   )
   _tx = try Sqlite.transaction(db, plan, run_rotate_tx, fn(e) Database(e) end)
   Ok((sess, cookie_val))
@@ -252,7 +263,7 @@ end
 fn prune_expired(db: Sqlite.Database, clock: Clock) : Result(Int, SqliteError)
   exec = try db.execute(
     "DELETE FROM arvo_sessions WHERE expires_at <= ?",
-    [Sqlite.String(clock.now.to_text)]
+    [Sqlite.String(format_utc_iso(clock.now))]
   )
   Ok(exec.changes)
 end
@@ -305,7 +316,7 @@ test "session create, load, AAD binding, rotation, expiry, and revocation"
   seen_rows = must_ok_session(
     db.query("SELECT last_seen_at FROM arvo_sessions WHERE id = ?", [Sqlite.String(sess1.id)])
   )
-  assert seen_rows.rows == [[Sqlite.String((t0 + 10.minutes).to_text)]]
+  assert seen_rows.rows == [[Sqlite.String("2026-11-21T12:10:00.000000Z")]]
 
   assert must_ok_session(load(req1, db, clock_later, wrong_key, cfg)) == None
   other_cfg = SessionConfig(cookie_name: "other_cookie", ttl_seconds: 3600, secure?: true)
@@ -350,4 +361,28 @@ test "session create, load, AAD binding, rotation, expiry, and revocation"
     None
   res_cleared = clear_cookie(Api.no_content(), cfg)
   assert (res_cleared.header("Set-Cookie") or "").contains?("Max-Age=0")
+end
+
+test "prune_expired compares sub-second and whole-second timestamps chronologically"
+  sql = Sqlite.in_memory()
+  db = must_ok_session(sql.open("sessions_subsec.db"))
+  _init = must_ok_session(init_schema(db))
+
+  rng = SecureRandom.seeded(91)
+  key = rng.bytes(32)
+  t_half = Time.parse("2026-11-21T12:00:00.5Z") or stop "t_half"
+  t_whole = Time.parse("2026-11-21T12:00:00Z") or stop "t_whole"
+  t_before_half = Time.parse("2026-11-21T12:01:00Z") or stop "t_before_half"
+  cfg_sub = SessionConfig(cookie_name: "arvo_session", ttl_seconds: 60, secure?: true)
+
+  (_s_sub, _c_sub) = must_ok_session(create(db, rng, Clock.fixed(t_half), key, "mem_sub", cfg_sub))
+  assert must_ok_session(prune_expired(db, Clock.fixed(t_before_half))) == 0
+  t_done = Time.parse("2026-11-21T12:01:00.6Z") or stop "t_done"
+  assert must_ok_session(prune_expired(db, Clock.fixed(t_done))) == 1
+
+  (_s_whole, _c_whole) = must_ok_session(
+    create(db, rng, Clock.fixed(t_whole), key, "mem_whole", cfg_sub)
+  )
+  t_prune = Time.parse("2026-11-21T12:01:00.5Z") or stop "t_prune"
+  assert must_ok_session(prune_expired(db, Clock.fixed(t_prune))) == 1
 end

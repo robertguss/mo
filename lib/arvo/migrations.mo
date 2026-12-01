@@ -147,6 +147,17 @@ fn migration_checksum(sql: Text) : Text
   Crypto.sha256(sql.bytes).to_hex
 end
 
+fn format_utc_iso(t: Time) : Text
+  raw = t.to_text
+  base = raw.drop_suffix("Z") or raw
+  parts = base.split(".")
+  return "#{base}.000000Z" if parts.size == 1
+  whole = parts.first or base
+  frac = parts.get(1) or ""
+  zeros = if frac.byte_count < 6: "0".repeat(6 - frac.byte_count) else: ""
+  "#{whole}.#{frac}#{zeros}Z"
+end
+
 fn apply_single_tx(tx_db: Sqlite.Database, plan: ApplyPlan) : Result(Unit, MigrationError)
   for stmt in plan.statements
     try tx_db.run(stmt, []).map_error(fn(e) Sql(e) end)
@@ -220,7 +231,7 @@ fn run(db: Sqlite.Database, clock: Clock, migrations: List(Migration)) : Result(
         migration: m,
         statements: split_statements(m.sql),
         checksum: migration_checksum(m.sql),
-        applied_at_iso: clock.now.to_text
+        applied_at_iso: format_utc_iso(clock.now)
       )
       _tx = try Sqlite.transaction(db, plan, apply_single_tx, fn(e) Sql(e) end)
       count += 1

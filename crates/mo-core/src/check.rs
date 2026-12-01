@@ -1565,6 +1565,10 @@ impl<'a> Checker<'a> {
                     let lt = self.unary(TyTag::List, s_text);
                     self.sig2(net, net, lt)
                 }
+                CoreIoNullaryOp::NetworkAuthorizeRelayRaw => {
+                    let net = self.cap_ty(Cap::Network);
+                    self.sig2(s_bool, net, s_text)
+                }
                 CoreIoNullaryOp::SqliteOpen => {
                     let sq = self.cap_ty(Cap::Sqlite);
                     let db = self.cap_ty(Cap::Database);

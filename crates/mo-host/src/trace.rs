@@ -18,6 +18,33 @@ use crate::HostError;
 
 pub const TRACE_MAGIC: &[u8; 5] = b"MOTR\x01";
 
+/// Returns whether an HTTP header name typically carries credentials or session material.
+#[must_use]
+pub fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-api-key"
+            | "x-csrf-token"
+    )
+}
+
+/// Returns whether an environment variable name suggests a secret, key, or credential.
+#[must_use]
+pub fn is_sensitive_env_name(name: &str) -> bool {
+    let upper = name.trim().to_ascii_uppercase();
+    upper == "DATABASE_URL"
+        || upper.contains("SECRET")
+        || upper.contains("TOKEN")
+        || upper.contains("KEY")
+        || upper.contains("PASSWORD")
+        || upper.contains("CREDENTIAL")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum TraceKind {
@@ -1179,4 +1206,38 @@ impl TracePlayer {
             }
         }
     }
+}
+
+/// Decodes an encoded `.motrace` buffer, strips process env snapshots, redacts sensitive HTTP
+/// request headers and secret-named `Env.get` values, and re-encodes it for HTTP `/__mo` download.
+#[must_use]
+pub fn redact_http_trace_bytes(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut trace = decode_trace(raw).ok()?;
+    trace.env.clear();
+    if let Some(ref mut req) = trace.http_request {
+        for (name, val) in &mut req.headers {
+            if is_sensitive_header_name(name) {
+                *val = "<REDACTED>".to_string();
+            }
+        }
+    }
+    let env_get_op = HostOpId::EnvGet as u32;
+    for ev in &mut trace.events {
+        if let TraceBoundaryEvent::HostOp {
+            op,
+            args_display,
+            result,
+            result_display,
+            ..
+        } = ev
+            && *op == env_get_op
+            && args_display
+                .get(1)
+                .is_some_and(|k| is_sensitive_env_name(k.trim_matches('"')))
+        {
+            *result = TraceEventResult::Saved(Vec::new());
+            *result_display = "\"<REDACTED>\"".to_string();
+        }
+    }
+    encode_trace(&trace).ok()
 }

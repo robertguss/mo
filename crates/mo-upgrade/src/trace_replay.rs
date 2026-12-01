@@ -367,9 +367,16 @@ fn analyze_events(trace: &TraceFile) -> CapScript {
                         .iter()
                         .any(|(k, _)| k == &args_display[1])
                 {
+                    let emitted_val =
+                        if mo_host::trace::is_sensitive_env_name(args_display[1].trim_matches('"'))
+                        {
+                            "\"<REDACTED>\"".to_string()
+                        } else {
+                            val_lit.to_string()
+                        };
                     script
                         .env_entries
-                        .push((args_display[1].clone(), val_lit.to_string()));
+                        .push((args_display[1].clone(), emitted_val));
                 }
             }
             ("Clock", "now") => {
@@ -557,11 +564,12 @@ fn generate_api_test(
         if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("content-length") {
             continue;
         }
-        req_expr = format!(
-            "{req_expr}.with_header({}, {})",
-            mo_text_literal(k),
+        let emitted = if mo_host::trace::is_sensitive_header_name(k) {
+            mo_text_literal("<REDACTED>")
+        } else {
             mo_text_literal(v)
-        );
+        };
+        req_expr = format!("{req_expr}.with_header({}, {emitted})", mo_text_literal(k));
     }
     if !req.body.is_empty()
         && let Ok(text) = std::str::from_utf8(&req.body)

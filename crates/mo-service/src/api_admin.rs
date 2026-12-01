@@ -215,20 +215,66 @@ h1,h2{color:#79c0ff}table{border-collapse:collapse;width:100%;margin:12px 0}th,t
 a{color:#58a6ff}pre{background:#161b22;padding:12px;border-radius:6px;overflow:auto}</style></head>
 <body><h1>Mo Living Inspector (/__mo)</h1><div id="root">Loading…</div>
 <script>
+const esc = s => String(s)
+  .replace(/&/g,'&amp;')
+  .replace(/</g,'&lt;')
+  .replace(/>/g,'&gt;')
+  .replace(/"/g,'&quot;')
+  .replace(/'/g,'&#39;');
 async function refresh(){
   const s = await (await fetch('/__mo/status.json')).json();
-  let h = `<p>gen ${s.generation} | ${s.bind}:${s.port} | uptime ${s.uptime_ms}ms | reqs ${s.total_requests} | errs ${s.total_errors}</p>`;
+  let h = `<p>gen ${esc(s.generation)} | ${esc(s.bind)}:${esc(s.port)} | uptime ${esc(s.uptime_ms)}ms | reqs ${esc(s.total_requests)} | errs ${esc(s.total_errors)}</p>`;
   h += '<h2>Routes</h2><table><tr><th>Route</th><th>Count</th><th>Errors</th><th>Avg us</th><th>Max us</th></tr>';
-  for(const r of s.routes){ h += `<tr><td>${r.route}</td><td>${r.count}</td><td>${r.errors}</td><td>${r.avg_us}</td><td>${r.max_us}</td></tr>`; }
+  for(const r of s.routes){ h += `<tr><td>${esc(r.route)}</td><td>${esc(r.count)}</td><td>${esc(r.errors)}</td><td>${esc(r.avg_us)}</td><td>${esc(r.max_us)}</td></tr>`; }
   h += '</table><h2>Actors</h2>';
-  for(const a of s.actors){ h += `<h3>${a.name} (${a.durable?'durable':'memory'}, calls=${a.call_count})</h3><pre>${JSON.stringify(a.moldable||a.state,null,2)}</pre>`; }
+  for(const a of s.actors){ h += `<h3>${esc(a.name)} (${a.durable?'durable':'memory'}, calls=${esc(a.call_count)})</h3><pre>${esc(JSON.stringify(a.moldable||a.state,null,2))}</pre>`; }
   h += '<h2>Recent Failure Traces</h2><table><tr><th>ID</th><th>Method</th><th>Path</th><th>Status</th><th>Reason</th><th>Download</th></tr>';
-  for(const t of s.recent_traces){ h += `<tr><td>${t.id}</td><td>${t.method}</td><td>${t.path}</td><td>${t.status}</td><td>${t.reason}</td><td><a href="/__mo/traces/${t.id}.motrace">.motrace</a></td></tr>`; }
+  for(const t of s.recent_traces){ h += `<tr><td>${esc(t.id)}</td><td>${esc(t.method)}</td><td>${esc(t.path)}</td><td>${esc(t.status)}</td><td>${esc(t.reason)}</td><td><a href="/__mo/traces/${esc(t.id)}.motrace">.motrace</a></td></tr>`; }
   h += '</table>';
   document.getElementById('root').innerHTML = h;
 }
 refresh(); setInterval(refresh, 2000);
 </script></body></html>"#;
+
+fn is_loopback_host_header(headers: &[(String, String)]) -> bool {
+    let mut hosts = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("host"))
+        .map(|(_, v)| v.trim());
+    let Some(raw) = hosts.next() else {
+        return false;
+    };
+    if hosts.next().is_some() || raw.is_empty() {
+        return false;
+    }
+    let host_only = if let Some(after_open) = raw.strip_prefix('[') {
+        let Some(close) = after_open.find(']') else {
+            return false;
+        };
+        let suffix = &after_open[close + 1..];
+        if !suffix.is_empty()
+            && (!suffix.starts_with(':')
+                || suffix[1..].is_empty()
+                || !suffix[1..].bytes().all(|b| b.is_ascii_digit()))
+        {
+            return false;
+        }
+        &after_open[..close]
+    } else if raw.matches(':').count() == 1
+        && let Some((h, port)) = raw.split_once(':')
+    {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        h
+    } else {
+        raw
+    };
+    host_only.eq_ignore_ascii_case("localhost")
+        || host_only
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
 
 fn write_http_response(
     stream: &mut dyn Write,
@@ -240,13 +286,19 @@ fn write_http_response(
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
         _ => "Internal Server Error",
     };
     let conn = if keep_alive { "keep-alive" } else { "close" };
+    let csp = if content_type.starts_with("text/html") {
+        "Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'\r\n"
+    } else {
+        ""
+    };
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: {conn}\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{csp}Connection: {conn}\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes()).is_ok()
@@ -259,6 +311,7 @@ pub(crate) fn try_serve_dev_inspector(
     pool: &WorkerPool,
     method: &str,
     req_path: &str,
+    req_headers: &[(String, String)],
     keep_alive: bool,
     stream: &mut std::net::TcpStream,
 ) -> Option<(i32, bool)> {
@@ -267,6 +320,17 @@ pub(crate) fn try_serve_dev_inspector(
     }
     if req_path != "/__mo" && !req_path.starts_with("/__mo/") {
         return None;
+    }
+    let peer_loopback = stream.peer_addr().is_ok_and(|a| a.ip().is_loopback());
+    if !peer_loopback || !is_loopback_host_header(req_headers) {
+        let ok = write_http_response(
+            stream,
+            403,
+            "application/json",
+            b"{\"error\":\"forbidden\"}",
+            false,
+        );
+        return Some((403, ok));
     }
     if !method.eq_ignore_ascii_case("GET") {
         let ok = write_http_response(
@@ -308,8 +372,24 @@ pub(crate) fn try_serve_dev_inspector(
         && let Ok(id) = id_str.parse::<u64>()
         && let Some(bytes) = trace_bytes(pool, id)
     {
-        let ok = write_http_response(stream, 200, "application/octet-stream", &bytes, keep_alive);
-        return Some((200, ok));
+        if let Some(redacted) = mo_host::trace::redact_http_trace_bytes(&bytes) {
+            let ok = write_http_response(
+                stream,
+                200,
+                "application/octet-stream",
+                &redacted,
+                keep_alive,
+            );
+            return Some((200, ok));
+        }
+        let ok = write_http_response(
+            stream,
+            500,
+            "application/json",
+            b"{\"error\":\"internal_server_error\"}",
+            keep_alive,
+        );
+        return Some((500, ok));
     }
     let ok = write_http_response(
         stream,
