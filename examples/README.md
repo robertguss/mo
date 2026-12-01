@@ -1,6 +1,6 @@
 # Examples
 
-Twelve core sample programs covering the Language Reference, plus the full-stack Arvo + Inertia v2 starter application. Every `.mo` file parses with the executable grammar (`make -C grammar grammar`) and passes `mo check` and `mo test` in CI.
+Thirteen sample programs covering the Language Reference, plus the full-stack Arvo + Inertia v2 starter application. Every `.mo` file parses with the executable grammar (`make -C grammar grammar`) and passes `mo check` and `mo test` in CI.
 
 ## Core samples
 
@@ -18,6 +18,7 @@ Twelve core sample programs covering the Language Reference, plus the full-stack
 | [`kv.mo`](kv.mo) | A Redis-like store: `SET`, `GET`, `DEL`, `INCR`, and `EXPIRE` | parsing, maps, checked integer limits |
 | [`notes-tool.mo`](notes-tool.mo) | An MCP tool handler that searches Markdown notes | narrowed read-only `Files` capability, typed errors |
 | [`inventory.mo`](inventory.mo) | Generic list helpers and an aligned text table | generics, abilities, functions as values |
+| [`desktop-counter.mo`](desktop-counter.mo) | Headless-tested `Display` window counter using `Display.fake` | `Display` capability, event polling, deterministic UI tests |
 
 ## Full-stack web starter
 

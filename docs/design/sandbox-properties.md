@@ -26,7 +26,7 @@ The compiler front end (`mo-syntax`, `mo-check`, `mo-lower`, `mo-core`, `mo-code
 
 | Evidence | What it is | How it runs |
 | --- | --- | --- |
-| **Safe Rust (`#![forbid(unsafe_code)]`)** | Compiler-enforced memory safety across all 17 workspace crates; linkage audit forbids OpenSSL and system `libsqlite3`. | Every `cargo build` and `bash ci/check.sh rust` |
+| **Safe Rust (`#![forbid(unsafe_code)]`)** | Compiler-enforced memory safety across all 18 workspace crates; linkage audit forbids OpenSSL and system `libsqlite3`. | Every `cargo build` and `bash ci/check.sh rust` |
 | **Load-time verifier** | `crates/mo-bytecode/src/{read,validate,verify}.rs`: refuses malformed, ill-typed, ownership-invalid, or spec-leaking bytecode before execution. | Every image load |
 | **Workspace tests** | Rust unit and integration tests across `crates/*/src/*` and `crates/*/tests/*`, including 48-directory `fuzz/corpus/` replay (`corpus_replay.rs`), Linux Landlock/Seccomp/rlimit child confinement tests (`confinement_tests.rs`), and VM/verifier property and fuzz-smoke tests. | `bash ci/check.sh rust` |
 | **Black-box drivers** | End-to-end tests of CLI, host confinement, live HTTP/TLS, SQLite, Command, services, upgrades, fetch, offline replay, and SIGKILL recovery. | `bash ci/check.sh drivers` |
@@ -147,7 +147,7 @@ The compiler front end (`mo-syntax`, `mo-check`, `mo-lower`, `mo-core`, `mo-code
 
 These are explicitly not guaranteed today:
 
-1. **Bundled C dependency (SQLite).** While all 17 Mo crates enforce `#![forbid(unsafe_code)]` with zero OpenSSL, SQLite itself is C code compiled into `rusqlite` (`bundled` feature), and `ring` contains assembly/C cryptographic primitives.
+1. **Bundled C dependency (SQLite).** While all 18 Mo crates enforce `#![forbid(unsafe_code)]` with zero OpenSSL, SQLite itself is C code compiled into `rusqlite` (`bundled` feature), and `ring` contains assembly/C cryptographic primitives.
 2. **OS-level confinement is child-only and Linux-specific.** Landlock + seccomp confine `Command` subprocesses and live-upgrade compiler children on Linux kernels with Landlock ABI 3+. On macOS and other non-Landlock hosts, `Command` enforces `allow_programs`, working-directory confinement, scrubbed environments, closed descriptors, and process-group timeouts without a kernel filesystem/syscall sandbox. `mo run`, `mo test`, and `mo serve` parent processes rely on Mo's capability boundary and safe-Rust runtime rather than OS sandboxing.
 3. **No default CPU/time limit on `mo run`.** See P9.
 4. **Verified bytecode, not verified compiler.** A bug in `mo-check`, `mo-lower`, or `mo-codegen` can produce verified bytecode that miscompiles the source semantics (a correctness bug, not a sandbox escape); the Lean differential suite and golden corpus guard against this.
