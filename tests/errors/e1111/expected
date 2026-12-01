@@ -1,0 +1,5 @@
+error E1111: a dependency uses a capability its mo.toml entry does not allow  tests/errors/e1111/shout/shout.mo:8:11
+
+  8 | fn loudly(console: Console, text: Text)
+    |           ^^^^^^^ Console is not in allow = []
+

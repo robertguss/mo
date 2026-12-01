@@ -129,7 +129,7 @@ def guide_claims(binary):
     result = run(binary, ["query", "tests/errors/e1413/main.mo", "nothing", "--export",
                           "tests/errors/missing.moex"], 2)
     assert result.stderr == b"mo query: no function of that name in that module\n", result
-    says("This build runs `mo check`, `mo run`, `mo test`, `mo format`, `mo fix`, `mo guide`, `mo emit`, `mo serve`, `mo fetch`, `mo push`, `mo replay`, `mo query`, `mo history`, `mo diff` and `mo install`.",
+    says("This build runs `mo check`, `mo run`, `mo test`, `mo format`, `mo fix`, `mo guide`, `mo emit`, `mo serve`, `mo fetch`, `mo push`, `mo replay`, `mo rewind`, `mo query`, `mo history`, `mo diff`, `mo install`, `mo mcp`, `mo lsp` and `mo deps`.",
          "`mo run [--root DIR] [--state-dir DIR] FILE [ARGS...]` grants `DIR` (`.` by default) as "
          "the starting folder for `Files`, `ReadFiles` and `Command` (and `Sqlite` unless "
          "`--state-dir` sets a separate folder for `Sqlite`), refusing an unreadable folder with "
@@ -315,9 +315,10 @@ def guide_claims(binary):
                               "fn invoke(action: fn() : Int) : Int\n  action()\nend\n\n"
                               "fn main() : Int\n  answer\nend\n", encoding="utf-8")
         deferred = folder / "deferred.mo"
-        deferred.write_text('module Deferred\nhandler = fn() base end\nbase = 13\n'
-                            'fn main() : Int\nhandler()\nend\n'
-                            'test "reads base"\nassert handler() == 13\nend\n', encoding="utf-8")
+        deferred.write_text('module Deferred\nfn read_b() : Int\nb\nend\n'
+                            'a = fn() read_b() end\nb = a()\n'
+                            'fn main() : Int\na() + b\nend\n'
+                            'test "reads base"\nassert a() == 13\nend\n', encoding="utf-8")
         qualified = [folder / "compared.mo", folder / "texted.mo"]
         for path, call in zip(qualified, ('Text.compare("a", "b")', "List.to_text([1])")):
             path.write_text(f"module {path.stem.title()}\n\nfn main(console: Console)\n"
@@ -342,7 +343,7 @@ def guide_claims(binary):
             refuses([command, str(deferred)], 1150,
                     "this constant's deferred function needs globals not yet initialized",
                     "It reports E1150 for a form it checks but cannot compile yet, such as a "
-                    "constant's function value that reads a later constant. The headline is "
+                    "constant's function value whose reads of later constants form a cycle. The headline is "
                     '"this constant\'s deferred function needs globals not yet initialized".')
 
         # E1400 for a promise whose function takes a function; the rest run with --only.
@@ -544,7 +545,7 @@ def guide_claims(binary):
          "memory with zero sockets (including static mounts via `ReadFiles`, `Sqlite.in_memory()` "
          "or `Sqlite.fake()`, `Env.of(...)`, `Actor.start(ActorType)`, etc.).")
     says("This build also checks, formats, fixes, tests and runs composable in-process "
-         "`actor Name ... end` capabilities (reference 11.7, E0111).",
+         "`actor Name ... end` and persistent `durable actor Name ... end` capabilities (reference 11.7, E0111).",
          "`mo test` automatically runs `Module.service.recovery` and `Module.service.promise.N` "
          "on every `actor`.")
     with tempfile.TemporaryDirectory() as folder:

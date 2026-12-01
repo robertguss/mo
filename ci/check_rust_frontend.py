@@ -17,7 +17,7 @@ What this checks:
          `#![forbid(unsafe_code)]` in the first 5 lines of every entry point (`lib.rs`,
          `main.rs`, `build.rs`, `src/bin/*.rs`).
        - `ldd target/release/mo` links zero `libssl`, zero `libcrypto`, and zero `libsqlite3`.
-  2. Lossless `.core` v0.11 canonical round-trip on all 15 `tests/core/` fixtures and
+  2. Lossless `.core` v0.12 canonical round-trip on all 15 `tests/core/` fixtures and
      all 20 `fuzz/corpus/fuzz_core_text/` seeds.
   3. Core typechecker differential parity (`mo-fe core-check-batch` vs Lean `mocore`).
   4. Generated well-typed Core programs (`ci/gen_core.py`, starting at `--seed-start`)
@@ -151,6 +151,13 @@ def check_no_forbidden_linkage(binary: pathlib.Path) -> None:
         assert forbidden not in lower, (
             f"{binary} unexpectedly links {forbidden}:\n{res.stdout}"
         )
+
+
+def display_path(path: pathlib.Path) -> str:
+    try:
+        return str(path.relative_to(ROOT))
+    except ValueError:
+        return str(path)
 
 
 def find_or_build_mo(explicit: str | None, skip_build: bool = False) -> pathlib.Path:
@@ -692,6 +699,13 @@ def _lean_oracle_eval(
     return check_vm.outcome_of(res.stdout)
 
 
+def _is_trusted_stop(outcome: list[str]) -> bool:
+    """Lean `mocore` leaves Json/Crypto/Unicode16 primitives unimplemented by design (trusted),
+    so a stop naming exactly that boundary is the oracle's correct outcome, not a mismatch."""
+    return len(outcome) >= 2 and outcome[0] == "stopped" and \
+        "is a trusted primitive unavailable in mocore" in outcome[1]
+
+
 def check_rust_lowering_and_lean_parity(
     mo_bin: pathlib.Path,
     mo_fe: pathlib.Path,
@@ -855,6 +869,8 @@ def check_rust_lowering_and_lean_parity(
             em = sm = 0
             if mocore is not None:
                 got = _lean_oracle_eval(mocore, core_path, world)
+                if _is_trusted_stop(got):
+                    return name, len(res.stdout.encode("utf-8")), 0, 0, 1
                 assert got == expected, f"case {name}: Lean want={expected}, got={got}"
                 em = 1
                 if (ROOT / "tests/lower-source" / name / "main.mo").is_file():
@@ -870,13 +886,15 @@ def check_rust_lowering_and_lean_parity(
                     m_got = _lean_oracle_eval(mocore, m_core, world)
                     assert got == m_got, f"case {name}: mo-fe={got} != mo={m_got}"
                     sm = 1
-            return name, len(res.stdout.encode("utf-8")), em, sm
+            return name, len(res.stdout.encode("utf-8")), em, sm, 0
 
+        trusted_stops = 0
         with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-            for name, size, em, sm in pool.map(eval_case, check_lower_source.CASES.items()):
+            for name, size, em, sm, ts in pool.map(eval_case, check_lower_source.CASES.items()):
                 lengths[name] = size
                 eval_matched += em
                 self_eval_matched += sm
+                trusted_stops += ts
 
         for family in ("bool", "pattern"):
             sizes = [lengths[f"linear_{family}_{n}"] for n in (4, 8, 16)]
@@ -943,6 +961,8 @@ def check_rust_lowering_and_lean_parity(
                     got = _lean_oracle_eval(mocore, oracle_path, world, actual_target)
                     if anchor and got[0] == "failed":
                         got[0] = "returned"
+                    if _is_trusted_stop(got):
+                        continue
                     assert got == expected, f"spec {name}/{target}: want={expected}, got={got}"
                     matched += 1
             return matched
@@ -973,6 +993,8 @@ def check_rust_lowering_and_lean_parity(
             if mocore is not None:
                 for target, expected in selections.items():
                     got = _lean_oracle_eval(mocore, core_path, world, target)
+                    if _is_trusted_stop(got):
+                        continue
                     assert got == expected, f"module {name}/{target}: want={expected}, got={got}"
                     matched += 1
             return matched
@@ -980,18 +1002,18 @@ def check_rust_lowering_and_lean_parity(
         with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
             eval_matched += sum(pool.map(eval_module, check_lower_source.MODULE_CASES.items()))
 
-    return len(corpus), lean_typechecked, eval_matched, self_eval_matched
+    return len(corpus), lean_typechecked, eval_matched, self_eval_matched, trusted_stops
 
 
 def check_grammar_corpus_parity(
     mo_fe: pathlib.Path, mo_grammar: pathlib.Path | None
 ) -> tuple[int, int, int]:
-    """Verify 106/106 grammar/tests/ (good, bad, bad-files) match Bison mo-grammar 100%."""
+    """Verify 111/111 grammar/tests/ (good, bad, bad-files) match Bison mo-grammar 100%."""
     good = sorted((ROOT / "grammar/tests/good").glob("*.mo"))
     bad = sorted((ROOT / "grammar/tests/bad").glob("*.mo"))
     bad_files = sorted((ROOT / "grammar/tests/bad-files").glob("*.mo"))
     total = len(good) + len(bad) + len(bad_files)
-    assert len(good) == 13 and len(bad) == 90 and len(bad_files) == 3, (
+    assert len(good) == 14 and len(bad) == 94 and len(bad_files) == 3, (
         f"unexpected grammar/tests inventory: good={len(good)}, bad={len(bad)}, bad-files={len(bad_files)}"
     )
 
@@ -1039,7 +1061,7 @@ def check_mo_fe_check_latency(
     assert len(samples) >= 12, f"expected >= 12 samples in examples/, found {len(samples)}"
     results: list[tuple[str, float]] = []
     slow: list[str] = []
-    print(f"mo-fe check latency, best of {runs} runs, limit {limit:.3f} s ({mo_fe.relative_to(ROOT)})")
+    print(f"mo-fe check latency, best of {runs} runs, limit {limit:.3f} s ({display_path(mo_fe)})")
     for sample in samples:
         rel = str(sample.relative_to(ROOT))
         best: float | None = None
@@ -1116,7 +1138,7 @@ def main() -> None:
         print(
             f"Rust safety & linkage audit: {crates_n} crates/{entries_n} entry points "
             f"(#![forbid(unsafe_code)], [lints] workspace = true); "
-            f"{mo_bin.relative_to(ROOT)} clean (zero libssl/libcrypto/libsqlite3)"
+            f"{display_path(mo_bin)} clean (zero libssl/libcrypto/libsqlite3)"
         )
         return
 
@@ -1130,7 +1152,7 @@ def main() -> None:
         mo_fe, mocore, args.generated_count, args.jobs, seed_start=args.seed_start
     )
     emitted_n, accepted_n = check_emitted_core_programs(mo_bin, mo_fe, args.jobs)
-    lower_corpus_n, lower_lean_n, lower_eval_n, lower_self_eval_n = (
+    lower_corpus_n, lower_lean_n, lower_eval_n, lower_self_eval_n, lower_trusted_n = (
         check_rust_lowering_and_lean_parity(mo_bin, mo_fe, mocore, args.jobs)
     )
     seed_end = args.seed_start + gen_n - 1
@@ -1143,7 +1165,8 @@ def main() -> None:
             f"{gen_n} generated Core programs (seeds {args.seed_start}..{seed_end}) matched & printed identically; "
             f"{emitted_n} emitted .core programs round-tripped ({accepted_n} standalone-checked); "
             f"{lower_corpus_n} Rust-lowered programs verified ({lower_lean_n} Lean-typechecked, "
-            f"{lower_eval_n} Lean eval outcomes matched, {lower_self_eval_n} self-consistent); "
+            f"{lower_eval_n} Lean eval outcomes matched, {lower_self_eval_n} self-consistent, "
+            f"{lower_trusted_n} trusted-primitive stops); "
             f"{time.monotonic() - started:.2f}s"
         )
         return
@@ -1161,8 +1184,9 @@ def main() -> None:
         f"{gen_n} generated Core programs (seeds {args.seed_start}..{seed_end}) matched & printed identically; "
         f"{emitted_n} emitted .core programs round-tripped ({accepted_n} standalone-checked); "
         f"{lower_corpus_n} Rust-lowered programs verified ({lower_lean_n} Lean-typechecked, "
-        f"{lower_eval_n} Lean eval outcomes matched, {lower_self_eval_n} self-consistent); "
-        f"{gram_n}/106 grammar fixtures ({gram_good} good, {gram_bad} bad) matched; "
+        f"{lower_eval_n} Lean eval outcomes matched, {lower_self_eval_n} self-consistent, "
+        f"{lower_trusted_n} trusted-primitive stops); "
+        f"{gram_n}/111 grammar fixtures ({gram_good} good, {gram_bad} bad) matched; "
         f"mo-fe check max latency {max_latency:.4f}s (<0.100s on {len(latencies)} samples); "
         f"{time.monotonic() - started:.2f}s"
     )

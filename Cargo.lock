@@ -1206,6 +1206,7 @@ dependencies = [
  "mo-def",
  "mo-syntax",
  "rustix 1.1.6",
+ "sha2",
  "thiserror 2.0.21",
 ]
 
@@ -1293,6 +1294,7 @@ dependencies = [
 name = "mo-heap"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.4.3",
  "mo-bytecode",
  "mo-def",
 ]
@@ -1326,10 +1328,14 @@ name = "mo-lower"
 version = "0.1.0"
 dependencies = [
  "mo-base",
+ "mo-bytecode",
  "mo-check",
+ "mo-codegen",
  "mo-core",
  "mo-def",
+ "mo-host",
  "mo-syntax",
+ "mo-vm",
 ]
 
 [[package]]

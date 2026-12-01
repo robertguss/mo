@@ -64,6 +64,8 @@ def execute(binary, folder, path, command="run", arguments=(), stdin=b""):
     # Bug stack frames carry byte offsets, not program output.
     errors = re.sub(rb"(?m)^(  at [^\n]*\.mo:)\d+\.\.\d+(\))$",
                     rb"\1<span>\2", result.stderr)
+    errors = re.sub(rb"(?m)^(thread '[^']*' )\([0-9]+\)( panicked at )",
+                    rb"\1(<tid>)\2", errors)
     output = test_output(result.stdout, folder) if command == "test" else result.stdout
     return result.returncode, output, errors, written
 

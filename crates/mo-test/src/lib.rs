@@ -9,6 +9,7 @@
 
 pub mod anchors;
 pub mod builders;
+pub(crate) mod chaos;
 pub mod deadline;
 pub mod fakes;
 pub mod gates;

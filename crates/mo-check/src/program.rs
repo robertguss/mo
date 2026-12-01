@@ -845,6 +845,9 @@ pub fn check_program(
     diags: &mut DiagBag,
 ) -> Option<CheckedProgram> {
     let out = check_program_inner(sources, modules, diags);
+    if let Some(program) = &out {
+        crate::ceilings::check_capability_ceilings(program, diags);
+    }
     diags.sort();
     out
 }

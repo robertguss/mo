@@ -8,6 +8,7 @@ license.workspace = true
 mo-base.workspace = true
 mo-def.workspace = true
 mo-syntax.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(unix)'.dependencies]

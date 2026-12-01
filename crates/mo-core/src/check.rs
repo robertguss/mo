@@ -845,8 +845,14 @@ impl<'a> Checker<'a> {
                 | CoreIntOp::WrappingMul
                 | CoreIntOp::SaturatingAdd
                 | CoreIntOp::SaturatingSub
-                | CoreIntOp::SaturatingMul => self.sig2(s_int, s_int, s_int),
-                CoreIntOp::Neg | CoreIntOp::Abs => self.sig1(s_int, s_int),
+                | CoreIntOp::SaturatingMul
+                | CoreIntOp::BitAnd
+                | CoreIntOp::BitOr
+                | CoreIntOp::BitXor
+                | CoreIntOp::Shl
+                | CoreIntOp::Shr
+                | CoreIntOp::Ushr => self.sig2(s_int, s_int, s_int),
+                CoreIntOp::Neg | CoreIntOp::Abs | CoreIntOp::BitNot => self.sig1(s_int, s_int),
                 CoreIntOp::CheckedAdd | CoreIntOp::CheckedSub | CoreIntOp::CheckedMul => {
                     let opt = self.unary(TyTag::Option, s_int);
                     self.sig2(opt, s_int, s_int)
@@ -922,7 +928,16 @@ impl<'a> Checker<'a> {
                 | CoreFloatOp::Sqrt
                 | CoreFloatOp::Floor
                 | CoreFloatOp::Ceil
-                | CoreFloatOp::Round => self.sig1(s_float, s_float),
+                | CoreFloatOp::Round
+                | CoreFloatOp::Sin
+                | CoreFloatOp::Cos
+                | CoreFloatOp::Tan
+                | CoreFloatOp::Asin
+                | CoreFloatOp::Acos
+                | CoreFloatOp::Exp
+                | CoreFloatOp::Ln
+                | CoreFloatOp::Log10 => self.sig1(s_float, s_float),
+                CoreFloatOp::Atan2 | CoreFloatOp::Pow => self.sig2(s_float, s_float, s_float),
                 CoreFloatOp::IsNan | CoreFloatOp::IsInfinite => self.sig1(s_bool, s_float),
                 CoreFloatOp::ToDecimal => {
                     let opt = self.unary(TyTag::Option, s_dec);
@@ -1003,6 +1018,16 @@ impl<'a> Checker<'a> {
                     let o = self.unary(TyTag::Option, s_float);
                     self.sig1(o, s_text)
                 }
+                CoreTextOp::Find | CoreTextOp::Rfind => {
+                    let oi = self.unary(TyTag::Option, s_int);
+                    self.sig2(oi, s_text, s_text)
+                }
+                CoreTextOp::SplitOnce | CoreTextOp::RsplitOnce => {
+                    let pair = self.binary(TyTag::Tuple, s_text, s_text);
+                    let opair = self.unary(TyTag::Option, pair);
+                    self.sig2(opair, s_text, s_text)
+                }
+                CoreTextOp::Slice => self.sig3(s_text, s_text, s_int, s_int),
                 CoreTextOp::Join => {
                     let lt = self.unary(TyTag::List, s_text);
                     self.sig2(s_text, lt, s_text)
@@ -1021,6 +1046,11 @@ impl<'a> Checker<'a> {
                     self.sig1(ot, s_bytes)
                 }
                 CoreBytesOp::Slice => self.sig3(s_bytes, s_bytes, s_int, s_int),
+                CoreBytesOp::Concat => self.sig2(s_bytes, s_bytes, s_bytes),
+                CoreBytesOp::Find => {
+                    let oi = self.unary(TyTag::Option, s_int);
+                    self.sig3(oi, s_bytes, s_bytes, s_int)
+                }
                 CoreBytesOp::Join => {
                     let lb = self.unary(TyTag::List, s_bytes);
                     self.sig1(s_bytes, lb)
@@ -1034,7 +1064,14 @@ impl<'a> Checker<'a> {
                 CoreBytesOp::Zeroed
                 | CoreBytesOp::FromU16Be
                 | CoreBytesOp::FromU32Be
-                | CoreBytesOp::FromI64Be => self.sig1(s_bytes, s_int),
+                | CoreBytesOp::FromI64Be
+                | CoreBytesOp::FromU16Le
+                | CoreBytesOp::FromU32Le
+                | CoreBytesOp::FromI64Le => self.sig1(s_bytes, s_int),
+                CoreBytesOp::FromF32Be
+                | CoreBytesOp::FromF32Le
+                | CoreBytesOp::FromF64Be
+                | CoreBytesOp::FromF64Le => self.sig1(s_bytes, s_float),
                 CoreBytesOp::FromList => {
                     let lb = self.unary(TyTag::List, s_byte);
                     self.sig1(s_bytes, lb)
@@ -1043,9 +1080,21 @@ impl<'a> Checker<'a> {
                     let lb = self.unary(TyTag::List, s_byte);
                     self.sig1(lb, s_bytes)
                 }
-                CoreBytesOp::U16BeAt | CoreBytesOp::U32BeAt | CoreBytesOp::I64BeAt => {
+                CoreBytesOp::U16BeAt
+                | CoreBytesOp::U32BeAt
+                | CoreBytesOp::I64BeAt
+                | CoreBytesOp::U16LeAt
+                | CoreBytesOp::U32LeAt
+                | CoreBytesOp::I64LeAt => {
                     let oi = self.unary(TyTag::Option, s_int);
                     self.sig2(oi, s_bytes, s_int)
+                }
+                CoreBytesOp::F32BeAt
+                | CoreBytesOp::F32LeAt
+                | CoreBytesOp::F64BeAt
+                | CoreBytesOp::F64LeAt => {
+                    let of = self.unary(TyTag::Option, s_float);
+                    self.sig2(of, s_bytes, s_int)
                 }
                 CoreBytesOp::IsEmpty => self.sig1(s_bool, s_bytes),
                 CoreBytesOp::CompareSliceAt => {
@@ -1235,6 +1284,11 @@ impl<'a> Checker<'a> {
                         }
                         CoreMapNullaryOp::Has => self.sig2(s_bool, col, k),
                         CoreMapNullaryOp::Set => self.sig3(col, col, k, v),
+                        CoreMapNullaryOp::Take => {
+                            let ov = self.unary(TyTag::Option, v);
+                            let pair = self.binary(TyTag::Tuple, ov, col);
+                            self.sig2(pair, col, k)
+                        }
                         CoreMapNullaryOp::Remove => self.sig2(col, col, k),
                         CoreMapNullaryOp::Keys => {
                             let lk = self.unary(TyTag::List, k);
@@ -1413,10 +1467,20 @@ impl<'a> Checker<'a> {
                     let m = self.binary(TyTag::Map, s_text, s_text);
                     self.sig1(c, m)
                 }
+                CoreIoNullaryOp::FilesCrash => {
+                    spec = true;
+                    let c = self.cap_ty(Cap::Files);
+                    self.sig2(c, c, s_int)
+                }
                 CoreIoNullaryOp::ClockFixed => {
                     spec = true;
                     let c = self.cap_ty(Cap::Clock);
                     self.sig1(c, s_time)
+                }
+                CoreIoNullaryOp::ClockWithJitter => {
+                    spec = true;
+                    let c = self.cap_ty(Cap::Clock);
+                    self.sig3(c, c, s_int, s_dur)
                 }
                 CoreIoNullaryOp::RandomSeeded => {
                     spec = true;
@@ -1457,6 +1521,11 @@ impl<'a> Checker<'a> {
                     let inner = self.binary(TyTag::Map, s_bytes, s_bytes);
                     let outer = self.binary(TyTag::Map, s_text, inner);
                     self.sig1(net, outer)
+                }
+                CoreIoNullaryOp::NetworkWithChaos => {
+                    spec = true;
+                    let net = self.cap_ty(Cap::Network);
+                    self.sig3(net, net, s_int, s_int)
                 }
                 CoreIoNullaryOp::NetworkFakeScripted => {
                     spec = true;
@@ -1507,6 +1576,11 @@ impl<'a> Checker<'a> {
                     let sq = self.cap_ty(Cap::Sqlite);
                     self.sig0(sq)
                 }
+                CoreIoNullaryOp::SqliteWithChaos => {
+                    spec = true;
+                    let sq = self.cap_ty(Cap::Sqlite);
+                    self.sig3(sq, sq, s_int, s_int)
+                }
                 CoreIoNullaryOp::SqliteRun => {
                     let db = self.cap_ty(Cap::Database);
                     let lv = self.unary(TyTag::List, s_sval);
@@ -1525,6 +1599,11 @@ impl<'a> Checker<'a> {
                     let tup = self.binary(TyTag::Tuple, s_int, s_int);
                     let res = self.binary(TyTag::Result, tup, s_serr);
                     self.sig3(res, db, s_text, lv)
+                }
+                CoreIoNullaryOp::SqliteExecBatch => {
+                    let db = self.cap_ty(Cap::Database);
+                    let res = self.binary(TyTag::Result, s_unit, s_serr);
+                    self.sig2(res, db, s_text)
                 }
                 CoreIoNullaryOp::SqliteStatsRaw => {
                     let db = self.cap_ty(Cap::Database);

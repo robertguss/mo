@@ -82,7 +82,7 @@ reserved:
 ```text
 allows and assert break case continue else end enum examples expose false fn
 for forbids if implies in is module not or promise return service stop struct test true
-try use var where while
+try use var where while with
 ```
 
 `service` is reserved. The service-clause words `state`, `tools`, `every`,
@@ -381,6 +381,18 @@ there, whatever their order in the declaration. There are no optional fields; a
 field that may be missing has an `Option` type. Records have no methods:
 functions in the record's module work on it (section 5.4).
 
+`record with { field: value, ... }` builds a record that is the same except
+for the named fields. It is still a construction of the whole record: the
+fields are computed in the order they are written, every other field keeps its
+value, and when the old record has no other holder the new one reuses its
+memory.
+
+<!-- mo-example: fragment -->
+```mo
+moved = point with { x: point.x + dx, y: point.y + dy }
+renamed = user with { name: "ana" }
+```
+
 ### 4.2 Choice types
 
 An `enum` declares a choice type: each value is exactly one of its cases. A
@@ -414,7 +426,7 @@ end
 
 A module's cases share one name space: no two of its enums have a case of the
 same name, and no case reuses the name of a type or case that is always in
-scope, such as `Set`, `None` or `Error`. `Option` and `Result` are ordinary choice types (section 8).
+scope, such as `Set`, `None` or `Error`. `Option` and `Result` are ordinary choice types (8.4).
 
 ## 5. Functions
 
@@ -587,8 +599,11 @@ tax = subtotal * 0.2
 ### 6.2 Variables
 
 `var name = value` declares a name that can be assigned again within the
-function or anonymous function that declares it. Assigning to a field, or to a
-field of a field, builds a new record with that field changed:
+function or anonymous function that declares it. The value's type may be
+written out, as in `var counts: Map(Text, Int) = {}`: useful when the value is
+empty, and a check that the value is what was meant when it isn't. Assigning
+to a field, or to a field of a field, builds a new record with that field
+changed:
 
 <!-- mo-example: fragment -->
 ```mo
@@ -678,7 +693,11 @@ and an arm may have a guard, as in `Some(n) if n > 10: "many"`.
 
 A case with named fields is matched by naming them, even when it has only
 one: `NotFound(path: p)`, or `NotFound(path: _)` to ignore the path. The form
-`Circle(p)` is only for a case's one unnamed value.
+`Circle(p)` is only for a case's one unnamed value. When the fields a case or
+record carries don't matter, a trailing `..` ignores them without naming each
+one: `Some(..)` matches any `Some`, `Rectangle(..)` any `Rectangle`, and
+`Rectangle(width: w, ..)` binds the width alone. A case with no fields, such
+as `None`, is matched without parentheses, so `None(..)` is an error.
 
 ### 7.4 is
 
@@ -743,6 +762,22 @@ end
 `x or default` gives the value inside a `Some`, or the default for `None`, and
 computes `default` only for `None`. `x.or_fail(e)` turns `None` into
 `Error(e)`; it is a function, so `e` is computed even when `x` is a `Some`.
+When `None` means the function can't go on, `x or return`, `x or break` and
+`x or continue` leave the function, loop or loop round for the missing case;
+`return` may carry a value, as in `x or return Error(...)`. Like the defaults,
+these sit at the end of the expression, one to an expression:
+
+<!-- mo-example: fragment -->
+```mo
+fn total(xs: List(Option(Int))) : Result(Int, Empty)
+  var sum = 0
+  for x in xs
+    sum += x or continue
+  end
+  Ok(sum)
+end
+```
+
 `case` and `is` handle both cases:
 
 <!-- mo-example: fragment -->
@@ -776,6 +811,11 @@ fn parse_quantity(text: Text) : Result(Int, QuantityError)
   end
 end
 ```
+
+`result or return Error(...)` takes the value out of an `Ok`, or returns a
+failure for the `Error` it found: like `try` with the failure named, when the
+`Error` can't become the function's own failure type (section 8.3). After
+`or return`, `or break` or `or continue`, the `Result` is handled.
 
 ### 8.3 Passing failures upward: try
 
@@ -995,6 +1035,44 @@ and optional `[dependencies]` entries `pkg = { path = "../dir" }` with optional
 root, then across declared path dependencies (`<dir>/src`, `<dir>/lib` and
 `<dir>`, rejecting malformed manifests, missing folders, dependency cycles or
 ambiguous duplicate modules with E1110), and finally in the built-in library.
+A module file belongs to the innermost package whose folder holds it, so a file inside a
+dependency's folder is never read as the importing package's own. A package may use only its own
+modules and those of the dependencies its own `mo.toml` declares, and a module name that two
+packages both have is an E1110.
+
+A dependency entry may also carry `allow`, a list of capability type names (section 11):
+`pkg = { path = "../dir", allow = ["Files", "Clock"] }`, or `allow = []` for none. It is a
+ceiling on that package's own code. No binding or expression in the package's functions,
+constants or services may have a type that is a capability outside the list, or that holds one
+in a field at any depth (E1111). So with `allow = []` the package's code cannot name, receive,
+store or call a capability. `Files` covers `ReadFiles` and `Files.File`, `Network` covers
+`Connection`, and `Sqlite`, `Command` and `Display` cover `Sqlite.Database`, `Command.Process`
+and `Display.Window`; `ReadFiles` alone does not cover `Files.File`. A package's examples and
+tests are not held to the list. An entry without `allow` sets no ceiling. The entry program's
+own `allow` for a package is final: no other package's `mo.toml` widens it, and two entries for
+one package in the entry program's `mo.toml` allow only what both list. It holds for every file
+in that package's folder, however another `mo.toml` names the folder or a folder inside it, and
+for a fetched package with the same files under another `rev` or address. It does not follow
+code that another package copies into its own folder. Otherwise a package's
+own `mo.toml` cannot give its dependencies more than the package itself was allowed, and a
+dependency that several packages declare may use what any of them grants. A name in `allow`
+that is not a capability is an E1110. The ceiling does not cover three things: a package may
+call a function it is handed and pass it a value of a type parameter, which it cannot itself
+inspect; it may `stop` the program (8.4); and it may declare actors of its own (11.7), whose
+state the runtime saves under `--data` when an actor is durable.
+
+A dependency may instead name a git repository: `pkg = { git = "https://host/owner/pkg", rev = "v1.2.0" }`.
+`git` is an `https://`, `ssh://` or `file://` address and `rev` is a tag, a branch or a full
+commit id;
+`src` and `allow` apply as they do to a path. `mo deps` fetches every git dependency, and those
+that the fetched packages declare, into `.mo/deps/` beside the entry program's `mo.toml`, and
+records each one's commit and the SHA-256 of its files in `mo.lock`. Checking and running a
+program never use the network. They read `.mo/deps/`, and a git dependency that has not been
+fetched, or whose files differ from what `mo.lock` records, is an E1110. `mo deps` refuses a
+`rev` whose files are no longer those in `mo.lock`, and `mo deps --update` fetches every
+dependency again and writes `mo.lock` anew. A path dependency declared by a fetched package
+must stay inside that package's folder, and `mo deps` refuses a package that holds a symbolic
+link.
 
 ### 10.4 Constants
 
@@ -1839,7 +1917,7 @@ and every type with `Order` has `compare(other: T) : Ordering` (section 9.2).
 `floor_div(b: Int)`, `floor_mod(b: Int)`, and `wrapping_add`, `wrapping_sub`,
 `wrapping_mul`, `saturating_add`, `saturating_sub` and `saturating_mul` (each
 taking `b: Int`), all `: Int`. `checked_add`, `checked_sub` and `checked_mul`
-`(b: Int) : Option(Int)`. `to_decimal : Decimal`, `to_float : Float` (rounded
+`(b: Int) : Option(Int)`. `bit_and`, `bit_or` and `bit_xor` take `b: Int` and give the two's-complement bitwise result `: Int`; `bit_not : Int` complements every bit. `shl(n: Int)`, `shr(n: Int)` and `ushr(n: Int) : Int` shift left, arithmetic right and unsigned right; a count outside `0` to `63` is a bug. `to_decimal : Decimal`, `to_float : Float` (rounded
 to the nearest float), `to_big : BigInt`, `to_byte : Option(Byte)`,
 `to_char : Option(Char)`, `to_text : Text`. `seconds`, `milliseconds`,
 `minutes`, `hours` and `days : Duration`, also named `second`, `millisecond`,
@@ -1856,8 +1934,9 @@ to the nearest float), `to_big : BigInt`, `to_byte : Option(Byte)`,
 (rounded to the nearest float), `to_fixed(places: Int) : Text` (rounded as
 `round` does), `to_text : Text`. `places` is from 0 to 18.
 
-**Float**: `abs`, `floor`, `ceil`, `round` (ties away from zero) and `sqrt`,
-all `: Float`; `nan?` and `infinite? : Bool`; `to_decimal : Option(Decimal)`:
+**Float**: `abs`, `floor`, `ceil`, `round` (ties away from zero), `sqrt`,
+`sin`, `cos`, `tan`, `asin`, `acos`, `exp`, `ln` and `log10`, all `: Float`;
+`atan2(x: Float)` and `pow(n: Float) : Float`; `nan?` and `infinite? : Bool`; `to_decimal : Option(Decimal)`:
 the number the float's text form writes, rounded to 18 places with ties to
 even, so `0.1.to_decimal` is `Some(0.1)`, and `None` for not-a-number, the
 infinities and anything beyond `Decimal`'s range; `to_text : Text`.
@@ -1872,7 +1951,7 @@ carriage return. `split(separator: Text) : List(Text)`: the separator isn't
 empty, and empty pieces are kept, so `"".split(",")` is `[""]`. `trim`,
 `trim_start` and `trim_end : Text` (ASCII white space).
 `starts_with?(prefix: Text)`, `ends_with?(suffix: Text)` and
-`contains?(part: Text) : Bool`. `drop_prefix(prefix: Text)` and
+`contains?(part: Text) : Bool`. `find(part: Text)` and `rfind(part: Text) : Option(Int)` give the first or last character index of `part`, or `None`; an empty `part` is found at `0` or `char_count`. `split_once(separator: Text)` and `rsplit_once(separator: Text) : Option((Text, Text))` split at the first or last nonempty separator, or give `None`; an empty separator is a bug. `slice(from: Int, to: Int) : Text` gives characters from `from` up to `to`, clamped to the end; negative positions are a bug. `drop_prefix(prefix: Text)` and
 `drop_suffix(suffix: Text) : Option(Text)`: `None` when the text doesn't have
 it. `replace(old: Text, new: Text)` (`old` isn't empty), `repeat(n: Int)` (`n`
 is at least 0), `pad_left(width: Int)` and `pad_right(width: Int)`, all
@@ -1914,7 +1993,7 @@ unsigned 16-bit big-endian integer (`0` to `65535`; outside that range is a
 bug), `Bytes.from_u32_be(n: Int) : Bytes` encodes an unsigned 32-bit big-endian
 integer (`0` to `4294967295`; outside that range is a bug), and
 `Bytes.from_i64_be(n: Int) : Bytes` encodes a signed 64-bit big-endian
-two's-complement integer. `u16_be_at(offset: Int) : Option(Int)`,
+two's-complement integer. `concat(other: Bytes) : Bytes` joins two byte strings, and `find(needle: Bytes, from: Int) : Option(Int)` searches from byte index `from`; a negative `from` is a bug, empty `needle` is found at `from` within bounds, and a miss or start past the end gives `None`. The little-endian encoders and decoders `Bytes.from_u16_le`, `Bytes.from_u32_le`, `Bytes.from_i64_le`, `u16_le_at`, `u32_le_at` and `i64_le_at` follow their big-endian counterparts. `Bytes.from_f32_be`, `Bytes.from_f32_le`, `Bytes.from_f64_be` and `Bytes.from_f64_le(value: Float) : Bytes` encode IEEE 754 binary32 or binary64 in the named order, and `f32_be_at`, `f32_le_at`, `f64_be_at` and `f64_le_at(offset: Int) : Option(Float)` decode it. `u16_be_at(offset: Int) : Option(Int)`,
 `u32_be_at(offset: Int) : Option(Int)` and
 `i64_be_at(offset: Int) : Option(Int)` decode 2, 4 or 8 big-endian bytes
 starting at `offset`, giving `None` when `offset < 0` or fewer than the needed
@@ -1928,6 +2007,8 @@ read `count` unsigned big-endian 16-bit (or 8-bit) values from `self` starting a
 element, and sum their pairwise products as an `Int`, giving `None` when any
 offset or `count` is negative, a slice exceeds `size`, or the final sum falls
 outside `Int`.
+
+**BytesBuilder** is a small library module for appending byte, text, integer and floating-point encodings to a buffer, then `build`ing immutable `Bytes`; its operations are ordinary Mo code over `Bytes.concat`.
 
 **List(T)**: `size : Int`, `empty? : Bool`. `get(i: Int)`, `first` and
 `last : Option(T)`; `get` gives `None` for a position below 0 or past the end.
@@ -1956,6 +2037,7 @@ place, as with `set`.
 `has?(key: K) : Bool`, `set(key: K, value: V)`, `remove(key: K)` and
 `update(key: K, default: V, f: fn(V) : V)`, all `: Map(K, V)`; `update` sets
 the key to `f` of its value, or of `default` when it has none.
+`take(key: K) : (Option(V), Map(K, V))` returns the removed value and the remaining map.
 `keys : List(K)`, `values : List(V)` and `entries : List((K, V))`, in insertion
 order.
 
@@ -2364,7 +2446,8 @@ executes one SQL statement with positional `?` parameters,
 `execute(statement: Text, values: List(Sqlite.Value)) : Result(Sqlite.ExecResult, SqliteError)`
 executes one statement and returns `Sqlite.ExecResult(changes: Int, last_insert_rowid: Int)`, and
 `query(statement: Text, values: List(Sqlite.Value)) : Result(Sqlite.Rows, SqliteError)`
-gives `Sqlite.Rows(columns: List(Text), rows: List(List(Sqlite.Value)))`. More
+gives `Sqlite.Rows(columns: List(Text), rows: List(List(Sqlite.Value)))`, and
+`exec_batch(statement: Text) : Result(Unit, SqliteError)` executes a semicolon-separated batch without parameters or result rows. More
 than 16 databases open at once is a bug (13.2); a statement longer than
 1,048,576 bytes, more than 32,766 parameters, a parameter count mismatch,
 multiple statements, embedded NUL, invalid UTF-8 result text or invalid SQL

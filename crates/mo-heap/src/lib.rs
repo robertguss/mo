@@ -16,7 +16,8 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use mo_bytecode::types::TypeTable;
 use mo_bytecode::{BigIntSign, Capability, CaseShape, LayoutKind, NO_INDEX};
@@ -36,84 +37,101 @@ pub enum HeapError {
 
 #[derive(Debug, Default)]
 struct BudgetInner {
-    used: usize,
-    peak: usize,
-    limit: usize,
-    scratch_used: usize,
-    scratch_peak: usize,
+    used: AtomicUsize,
+    peak: AtomicUsize,
+    limit: AtomicUsize,
+    scratch_used: AtomicUsize,
+    scratch_peak: AtomicUsize,
 }
 
 #[derive(Clone, Debug)]
 pub struct HeapBudget {
-    inner: Arc<Mutex<BudgetInner>>,
+    inner: Arc<BudgetInner>,
 }
 
 impl HeapBudget {
     pub fn new(limit: usize) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(BudgetInner {
-                limit,
+            inner: Arc::new(BudgetInner {
+                limit: AtomicUsize::new(limit),
                 ..BudgetInner::default()
-            })),
+            }),
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, BudgetInner> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     pub fn used(&self) -> usize {
-        self.lock().used
+        self.inner.used.load(Ordering::Relaxed)
     }
 
     pub fn peak(&self) -> usize {
-        self.lock().peak
+        self.inner.peak.load(Ordering::Relaxed)
     }
 
     pub fn limit(&self) -> usize {
-        self.lock().limit
+        self.inner.limit.load(Ordering::Relaxed)
     }
 
     /// Updates the heap byte limit in place (used to temporarily scope decode/request budgets).
     pub fn set_limit(&self, limit: usize) {
-        self.lock().limit = limit;
+        self.inner.limit.store(limit, Ordering::Relaxed);
     }
 
     /// Returns currently charged temporary scratch bytes.
     pub fn scratch_used(&self) -> usize {
-        self.lock().scratch_used
+        self.inner.scratch_used.load(Ordering::Relaxed)
     }
 
     /// Returns peak temporary scratch bytes charged against this budget.
     pub fn scratch_peak(&self) -> usize {
-        self.lock().scratch_peak
+        self.inner.scratch_peak.load(Ordering::Relaxed)
     }
 
     pub fn charge(&self, bytes: usize) -> Result<(), HeapError> {
-        let mut budget = self.lock();
-        let next = budget
-            .used
-            .checked_add(bytes)
-            .ok_or(HeapError::OutOfMemory)?;
-        if next > budget.limit {
-            return Err(HeapError::OutOfMemory);
+        let limit = self.inner.limit.load(Ordering::Relaxed);
+        let mut cur = self.inner.used.load(Ordering::Relaxed);
+        loop {
+            let next = cur.checked_add(bytes).ok_or(HeapError::OutOfMemory)?;
+            if next > limit {
+                return Err(HeapError::OutOfMemory);
+            }
+            match self.inner.used.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.inner.peak.fetch_max(next, Ordering::Relaxed);
+                    return Ok(());
+                }
+                Err(observed) => cur = observed,
+            }
         }
-        budget.used = next;
-        budget.peak = budget.peak.max(next);
-        Ok(())
     }
 
     pub fn release(&self, bytes: usize) {
-        let mut budget = self.lock();
-        budget.used = budget.used.saturating_sub(bytes);
+        if bytes == 0 {
+            return;
+        }
+        let mut cur = self.inner.used.load(Ordering::Relaxed);
+        loop {
+            let next = cur.saturating_sub(bytes);
+            match self.inner.used.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(observed) => cur = observed,
+            }
+        }
     }
 
     pub fn can_charge(&self, bytes: usize) -> bool {
-        let budget = self.lock();
-        budget
-            .used
-            .checked_add(bytes)
-            .is_some_and(|next| next <= budget.limit)
+        let used = self.inner.used.load(Ordering::Relaxed);
+        let limit = self.inner.limit.load(Ordering::Relaxed);
+        used.checked_add(bytes).is_some_and(|next| next <= limit)
     }
 }
 
@@ -135,9 +153,16 @@ impl<'a> ScratchGuard<'a> {
         }
         self.budget.charge(bytes)?;
         self.charged = self.charged.saturating_add(bytes);
-        let mut budget = self.budget.lock();
-        budget.scratch_used = budget.scratch_used.saturating_add(bytes);
-        budget.scratch_peak = budget.scratch_peak.max(budget.scratch_used);
+        let prev = self
+            .budget
+            .inner
+            .scratch_used
+            .fetch_add(bytes, Ordering::Relaxed);
+        let next = prev.saturating_add(bytes);
+        self.budget
+            .inner
+            .scratch_peak
+            .fetch_max(next, Ordering::Relaxed);
         Ok(())
     }
 
@@ -145,8 +170,19 @@ impl<'a> ScratchGuard<'a> {
         let n = bytes.min(self.charged);
         if n != 0 {
             self.budget.release(n);
-            let mut budget = self.budget.lock();
-            budget.scratch_used = budget.scratch_used.saturating_sub(n);
+            let mut cur = self.budget.inner.scratch_used.load(Ordering::Relaxed);
+            loop {
+                let next = cur.saturating_sub(n);
+                match self.budget.inner.scratch_used.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => cur = observed,
+                }
+            }
             self.charged -= n;
         }
     }
@@ -192,7 +228,8 @@ impl ChargedBytes {
             .ok_or(HeapError::OutOfMemory)?;
         self.budget.charge(OBJECT_OVERHEAD)?;
         let obj = HeapObj::Bytes(std::mem::take(&mut self.bytes));
-        Ok(Value::Ref(heap_node(&self.budget, total, obj)))
+        let rc_budget = Rc::new(self.budget.clone());
+        Ok(Value::Ref(heap_node(&rc_budget, total, obj)))
     }
 }
 
@@ -246,16 +283,16 @@ pub struct HeapNode {
     immortal: Cell<bool>,
     hash_cache: Cell<Option<u64>>,
     charged_bytes: Cell<usize>,
-    budget: HeapBudget,
+    budget: Rc<HeapBudget>,
     obj: HeapObj,
 }
 
-fn heap_node(budget: &HeapBudget, total: usize, obj: HeapObj) -> HeapRef {
+fn heap_node(budget: &Rc<HeapBudget>, total: usize, obj: HeapObj) -> HeapRef {
     HeapRef(Rc::new(HeapNode {
         immortal: Cell::new(false),
         hash_cache: Cell::new(None),
         charged_bytes: Cell::new(total),
-        budget: budget.clone(),
+        budget: Rc::clone(budget),
         obj,
     }))
 }
@@ -580,8 +617,26 @@ impl Value {
     }
 }
 
+const DEFAULT_HASH_KEY: [u64; 2] = [0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908];
+
+fn process_hash_key() -> [u64; 2] {
+    static KEY: OnceLock<[u64; 2]> = OnceLock::new();
+    *KEY.get_or_init(|| {
+        let mut raw = [0u8; 16];
+        if getrandom::fill(&mut raw).is_ok() {
+            let mut k0 = [0u8; 8];
+            let mut k1 = [0u8; 8];
+            k0.copy_from_slice(&raw[..8]);
+            k1.copy_from_slice(&raw[8..]);
+            [u64::from_le_bytes(k0), u64::from_le_bytes(k1)]
+        } else {
+            DEFAULT_HASH_KEY
+        }
+    })
+}
+
 pub struct Heap {
-    budget: HeapBudget,
+    budget: Rc<HeapBudget>,
     hash_key: [u64; 2],
 }
 
@@ -592,9 +647,13 @@ pub struct Heap {
 )]
 impl Heap {
     pub fn new(limit: usize) -> Self {
+        Self::new_with_hash_key(limit, process_hash_key())
+    }
+
+    pub fn new_with_hash_key(limit: usize, hash_key: [u64; 2]) -> Self {
         Self {
-            budget: HeapBudget::new(limit),
-            hash_key: [0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908],
+            budget: Rc::new(HeapBudget::new(limit)),
+            hash_key,
         }
     }
 
@@ -1082,6 +1141,45 @@ impl Heap {
         Ok(out)
     }
 
+    pub fn bytes_concat(&self, left: &mut Value, right: &Value) -> Result<Value, HeapError> {
+        let rhs = right.as_bytes();
+        if rhs.is_empty() {
+            return Ok(std::mem::replace(left, Value::Unit));
+        }
+        let Value::Ref(ref mut r) = *left else {
+            panic!("expected Bytes");
+        };
+        if r.can_mutate_in_place() {
+            let cur_len = match r.obj() {
+                HeapObj::Bytes(bytes) => bytes.len(),
+                _ => panic!("expected Bytes"),
+            };
+            let new_len = cur_len
+                .checked_add(rhs.len())
+                .ok_or(HeapError::OutOfMemory)?;
+            r.update_charge(
+                OBJECT_OVERHEAD
+                    .checked_add(new_len)
+                    .ok_or(HeapError::OutOfMemory)?,
+            )?;
+            if let Some(HeapObj::Bytes(bytes)) = r.get_mut_unique() {
+                bytes.extend_from_slice(rhs);
+            }
+            return Ok(std::mem::replace(left, Value::Unit));
+        }
+        let lhs = left.as_bytes();
+        let new_len = lhs
+            .len()
+            .checked_add(rhs.len())
+            .ok_or(HeapError::OutOfMemory)?;
+        let mut combined = Vec::with_capacity(new_len);
+        combined.extend_from_slice(lhs);
+        combined.extend_from_slice(rhs);
+        let out = self.alloc_bytes(combined)?;
+        *left = Value::Unit;
+        Ok(out)
+    }
+
     pub fn text_slice(
         &self,
         text: &mut Value,
@@ -1362,6 +1460,34 @@ impl Heap {
         let out = self.alloc_map(copy)?;
         *map = Value::Unit;
         Ok(out)
+    }
+
+    pub fn map_take(
+        &self,
+        types: &TypeTable,
+        map: &mut Value,
+        key: &Value,
+    ) -> Result<(Option<Value>, Value), HeapError> {
+        let hash_key = self.hash_key;
+        let Value::Ref(ref mut r) = *map else {
+            panic!("expected Map");
+        };
+        if r.can_mutate_in_place() {
+            let (removed, new_len) = if let Some(HeapObj::Map(m)) = r.get_mut_unique() {
+                let removed = m.remove_value(types, hash_key, key);
+                (removed, m.len())
+            } else {
+                panic!("expected Map");
+            };
+            r.update_charge(OBJECT_OVERHEAD + new_len * (CELL_SIZE * 2))?;
+            let out = std::mem::replace(map, Value::Unit);
+            return Ok((removed, out));
+        }
+        let mut copy = map.as_map().clone();
+        let removed = copy.remove_value(types, hash_key, key);
+        let out = self.alloc_map(copy)?;
+        *map = Value::Unit;
+        Ok((removed, out))
     }
 
     pub fn set_add(
@@ -1857,5 +1983,41 @@ mod tests {
         let mut d = String::new();
         format_duration(&mut d, 1_500_000);
         assert_eq!(d, "1.5s");
+    }
+
+    #[test]
+    fn lock_free_heap_budget_concurrent_threads_and_random_hash_key() {
+        let heap = Heap::new(10_000);
+        assert_ne!(heap.hash_key(), DEFAULT_HASH_KEY);
+
+        let budget = HeapBudget::new(50_000);
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let b = budget.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..500 {
+                        b.charge(16).expect("within limit");
+                        b.release(16);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("worker join");
+        }
+        assert_eq!(budget.used(), 0);
+        assert!(budget.peak() >= 16);
+        assert_eq!(budget.charge(50_001), Err(HeapError::OutOfMemory));
+        assert_eq!(budget.used(), 0);
+
+        let mut scratch = ScratchGuard::new(&budget);
+        scratch.charge(200).expect("scratch charge");
+        assert_eq!(budget.used(), 200);
+        assert_eq!(budget.scratch_used(), 200);
+        assert_eq!(budget.scratch_peak(), 200);
+        drop(scratch);
+        assert_eq!(budget.used(), 0);
+        assert_eq!(budget.scratch_used(), 0);
+        assert_eq!(budget.scratch_peak(), 200);
     }
 }

@@ -33,6 +33,11 @@ use crate::embedded::{
     EmbeddedLibrary, EmbeddedSource, default_embedded_library, default_library_root,
 };
 use crate::ids::ModuleId;
+use crate::packages::{
+    GitDependency, LOCK_FILE, LockEntry, VENDOR_FOLDER, git_rev_allowed, git_url_allowed,
+    read_lock, tree_sha256, vendor_folder,
+};
+use crate::types::{capability_allowed, is_capability_name};
 
 /// Library modules loaded lazily only when a `use` line (or implicit `api`/`Sqlite`/`Network` mention)
 /// requests them (`src/check/load.c:on_use`).
@@ -136,6 +141,7 @@ pub struct LoadedModule {
     pub file: u32,
     pub library: bool,
     pub dependency: bool,
+    pub allow: Option<Vec<String>>,
     /// Target module index for each `use` line in header order.
     pub uses: Vec<ModuleId>,
     pub syntax: ModuleSyntax,
@@ -187,7 +193,10 @@ struct DepPackage {
     root_slash: Vec<Vec<u8>>,
     real_roots: Vec<Vec<u8>>,
     direct: Vec<usize>,
+    confined: Option<Vec<u8>>,
 }
+
+type FoundModule = (Vec<u8>, Option<Vec<u8>>, usize);
 
 #[derive(Debug)]
 struct PendingModule {
@@ -214,10 +223,16 @@ struct Loader<'s, 'd> {
     embedded: Option<&'static EmbeddedLibrary>,
     entry_direct: Vec<usize>,
     deps: Vec<DepPackage>,
+    grants: Vec<(usize, usize, Option<Vec<String>>)>,
+    lock_root: Option<Vec<u8>>,
+    lock: Option<Vec<LockEntry>>,
+    git_deps: Vec<GitDependency>,
+    collect_git: bool,
     manifests: Vec<String>,
     memory_only: bool,
     upgrade: bool,
     arena_remaining: usize,
+    overlay: &'s [(Vec<u8>, Vec<u8>)],
     #[cfg(test)]
     library_entries_limit: u64,
 }
@@ -244,10 +259,16 @@ impl<'s, 'd> Loader<'s, 'd> {
             embedded,
             entry_direct: Vec::new(),
             deps: Vec::new(),
+            grants: Vec::new(),
+            lock_root: None,
+            lock: None,
+            git_deps: Vec::new(),
+            collect_git: false,
             manifests: Vec::new(),
             memory_only,
             upgrade,
             arena_remaining: arena_limit,
+            overlay: &[],
             #[cfg(test)]
             library_entries_limit: MO_LIMIT_LIBRARY_ENTRIES,
         }
@@ -607,7 +628,17 @@ impl<'s, 'd> Loader<'s, 'd> {
                 return None;
             }
         }
-        let file = match read_regular_file_into_sources(self.sources, file_path) {
+        let unsaved = canonicalize_path(&bytes_to_path(file_path)).and_then(|real| {
+            self.overlay
+                .iter()
+                .find(|(path, _)| *path == real)
+                .map(|(_, text)| text.clone())
+        });
+        let read = match unsaved {
+            Some(text) => self.sources.add_bytes(file_path.to_vec(), text),
+            None => read_regular_file_into_sources(self.sources, file_path),
+        };
+        let file = match read {
             Ok(id) => id,
             Err(err) => {
                 self.source_error(err, file_path, origin);
@@ -888,6 +919,7 @@ impl<'s, 'd> Loader<'s, 'd> {
         real_manifest_dir: &[u8],
         dep_path: &str,
         dep_src: Option<&str>,
+        confine: Option<&[u8]>,
         stack_dirs: &mut Vec<Vec<u8>>,
     ) -> Option<usize> {
         let raw_dir = if dep_path.starts_with('/') {
@@ -910,6 +942,14 @@ impl<'s, 'd> Loader<'s, 'd> {
                 return None;
             }
         };
+        if confine.is_some_and(|root| !is_under_or_equal(root, &resolved_dir)) {
+            self.manifest_error(
+                manifest_path,
+                "a path dependency of a fetched package leaves that package's folder",
+                None,
+            );
+            return None;
+        }
         if stack_dirs.iter().any(|d| d == &resolved_dir) {
             self.manifest_error(
                 manifest_path,
@@ -965,7 +1005,7 @@ impl<'s, 'd> Loader<'s, 'd> {
                 );
                 return None;
             }
-            let sub_slash = self.ensure_trailing_slash(&resolved_sub)?;
+            let sub_slash = self.ensure_trailing_slash(&shown_from_cwd(&resolved_sub))?;
             real_roots.push(resolved_sub);
             root_slash.push(sub_slash);
         } else {
@@ -981,7 +1021,7 @@ impl<'s, 'd> Loader<'s, 'd> {
                     && is_under_or_equal(&resolved_dir, &resolved_sub)
                     && !real_roots.iter().any(|r| r == &resolved_sub)
                 {
-                    let sub_slash = self.ensure_trailing_slash(&resolved_sub)?;
+                    let sub_slash = self.ensure_trailing_slash(&shown_from_cwd(&resolved_sub))?;
                     real_roots.push(resolved_sub);
                     root_slash.push(sub_slash);
                 }
@@ -995,6 +1035,7 @@ impl<'s, 'd> Loader<'s, 'd> {
             root_slash,
             real_roots,
             direct: Vec::new(),
+            confined: confine.map(<[u8]>::to_vec),
         });
 
         let dep_slash = self.ensure_trailing_slash(&resolved_dir)?;
@@ -1005,7 +1046,8 @@ impl<'s, 'd> Loader<'s, 'd> {
                 return None;
             }
             stack_dirs.push(resolved_dir.clone());
-            let direct = self.load_manifest_recursive(&sub_manifest, &resolved_dir, stack_dirs);
+            let direct =
+                self.load_manifest_recursive(&sub_manifest, &resolved_dir, idx + 1, stack_dirs);
             stack_dirs.pop();
             let direct = direct?;
             self.deps[idx].direct = direct;
@@ -1013,10 +1055,79 @@ impl<'s, 'd> Loader<'s, 'd> {
         Some(idx + 1)
     }
 
+    fn git_dependency(
+        &mut self,
+        manifest_path: &[u8],
+        git: String,
+        rev: String,
+    ) -> Option<Option<Vec<u8>>> {
+        let root = bytes_to_path(self.lock_root.as_deref()?).into_owned();
+        let folder = vendor_folder(&git, &rev);
+        let dir = root.join(VENDOR_FOLDER).join(&folder);
+        let known = self.git_deps.iter().find(|dep| dep.folder == folder);
+        let fetched = match known {
+            Some(dep) => dep.fetched,
+            None => {
+                if self.lock.is_none() {
+                    self.lock = read_lock(&root.join(LOCK_FILE));
+                }
+                let Some(lock) = &self.lock else {
+                    self.manifest_error(
+                        manifest_path,
+                        "mo.lock can't be read; run mo deps --update to write it again",
+                        None,
+                    );
+                    return None;
+                };
+                let recorded = lock
+                    .iter()
+                    .find(|entry| entry.folder == folder && entry.git == git && entry.rev == rev);
+                let fetched = recorded.is_some_and(|entry| {
+                    tree_sha256(&dir).is_some_and(|sha256| sha256 == entry.sha256)
+                });
+                if !fetched && !self.collect_git {
+                    self.manifest_error(
+                        manifest_path,
+                        match recorded {
+                            Some(_) if dir.is_dir() => {
+                                "a fetched dependency no longer matches mo.lock; run mo deps"
+                            }
+                            _ => "a git dependency in mo.toml has not been fetched; run mo deps",
+                        },
+                        None,
+                    );
+                    return None;
+                }
+                let sha256 = recorded.map_or_else(String::new, |entry| entry.sha256.clone());
+                self.git_deps.push(GitDependency {
+                    git,
+                    rev,
+                    folder,
+                    fetched,
+                    sha256,
+                });
+                fetched
+            }
+        };
+        if !fetched {
+            return Some(None);
+        }
+        let real = canonicalize_path(&dir);
+        if real.is_none() {
+            self.manifest_error(
+                manifest_path,
+                "a dependency folder in mo.toml does not exist",
+                None,
+            );
+        }
+        real.map(Some)
+    }
+
     fn load_manifest_recursive(
         &mut self,
         manifest_path: &[u8],
         real_manifest_dir: &[u8],
+        declarer: usize,
         stack_dirs: &mut Vec<Vec<u8>>,
     ) -> Option<Vec<usize>> {
         let file = match open_regular_nonblocking(&bytes_to_path(manifest_path)) {
@@ -1297,6 +1408,9 @@ impl<'s, 'd> Loader<'s, 'd> {
                     }
                     let mut dep_path: Option<String> = None;
                     let mut dep_src: Option<String> = None;
+                    let mut dep_allow: Option<Vec<String>> = None;
+                    let mut dep_git: Option<String> = None;
+                    let mut dep_rev: Option<String> = None;
                     loop {
                         let Some(tkey) = toml_parse_bare_key(inner, &mut ip) else {
                             self.manifest_error(
@@ -1317,57 +1431,110 @@ impl<'s, 'd> Loader<'s, 'd> {
                         }
                         ip += 1;
                         toml_skip_ws(ib, &mut ip);
-                        let Some(tval) = toml_parse_string(inner, &mut ip) else {
-                            self.manifest_error(
-                                manifest_path,
-                                "dependency fields in mo.toml must be strings",
-                                None,
-                            );
-                            return None;
-                        };
-                        if tkey == "path" {
-                            if dep_path.is_some() {
+                        if tkey == "allow" {
+                            let Some(names) = toml_parse_string_array(inner, &mut ip) else {
                                 self.manifest_error(
                                     manifest_path,
-                                    "duplicate path key in dependency table",
+                                    "allow in mo.toml must be a list of capability names",
+                                    Some("Write allow = [\"Files\", \"Clock\"], or allow = [] for none."),
+                                );
+                                return None;
+                            };
+                            if dep_allow.is_some() {
+                                self.manifest_error(
+                                    manifest_path,
+                                    "duplicate allow key in dependency table",
                                     None,
                                 );
                                 return None;
                             }
-                            if tval.is_empty() {
+                            if names.iter().any(|name| !is_capability_name(name)) {
                                 self.manifest_error(
                                     manifest_path,
-                                    "dependency path in mo.toml cannot be empty",
-                                    None,
+                                    "allow in mo.toml names something that is not a capability",
+                                    Some("Capabilities are types such as Files, Network, Clock and Console (reference 11)."),
                                 );
                                 return None;
                             }
-                            dep_path = Some(tval);
-                        } else if tkey == "src" {
-                            if dep_src.is_some() {
-                                self.manifest_error(
-                                    manifest_path,
-                                    "duplicate src key in dependency table",
-                                    None,
-                                );
-                                return None;
-                            }
-                            if tval.is_empty() {
-                                self.manifest_error(
-                                    manifest_path,
-                                    "dependency src in mo.toml cannot be empty",
-                                    None,
-                                );
-                                return None;
-                            }
-                            dep_src = Some(tval);
+                            dep_allow = Some(names);
                         } else {
-                            self.manifest_error(
-                                manifest_path,
-                                "unknown key in dependency inline table in mo.toml",
-                                Some("Supported dependency keys are path and src."),
-                            );
-                            return None;
+                            let Some(tval) = toml_parse_string(inner, &mut ip) else {
+                                self.manifest_error(
+                                    manifest_path,
+                                    "dependency fields in mo.toml must be strings",
+                                    None,
+                                );
+                                return None;
+                            };
+                            if tkey == "path" {
+                                if dep_path.is_some() {
+                                    self.manifest_error(
+                                        manifest_path,
+                                        "duplicate path key in dependency table",
+                                        None,
+                                    );
+                                    return None;
+                                }
+                                if tval.is_empty() {
+                                    self.manifest_error(
+                                        manifest_path,
+                                        "dependency path in mo.toml cannot be empty",
+                                        None,
+                                    );
+                                    return None;
+                                }
+                                dep_path = Some(tval);
+                            } else if tkey == "src" {
+                                if dep_src.is_some() {
+                                    self.manifest_error(
+                                        manifest_path,
+                                        "duplicate src key in dependency table",
+                                        None,
+                                    );
+                                    return None;
+                                }
+                                if tval.is_empty() {
+                                    self.manifest_error(
+                                        manifest_path,
+                                        "dependency src in mo.toml cannot be empty",
+                                        None,
+                                    );
+                                    return None;
+                                }
+                                dep_src = Some(tval);
+                            } else if tkey == "git" || tkey == "rev" {
+                                let slot = match tkey {
+                                    "git" => &mut dep_git,
+                                    _ => &mut dep_rev,
+                                };
+                                let valid = match tkey {
+                                    "git" => git_url_allowed(&tval),
+                                    _ => git_rev_allowed(&tval),
+                                };
+                                if slot.is_some() || !valid {
+                                    self.manifest_error(
+                                        manifest_path,
+                                        match tkey {
+                                            "git" => {
+                                                "git in mo.toml must be one https://, ssh:// or file:// address"
+                                            }
+                                            _ => "rev in mo.toml must be one tag name or commit id",
+                                        },
+                                        None,
+                                    );
+                                    return None;
+                                }
+                                *slot = Some(tval);
+                            } else {
+                                self.manifest_error(
+                                    manifest_path,
+                                    "unknown key in dependency inline table in mo.toml",
+                                    Some(
+                                        "Supported dependency keys are path, git, rev, src and allow.",
+                                    ),
+                                );
+                                return None;
+                            }
                         }
                         toml_skip_ws(ib, &mut ip);
                         if ip == ib.len() {
@@ -1392,22 +1559,40 @@ impl<'s, 'd> Loader<'s, 'd> {
                             return None;
                         }
                     }
-                    let Some(dep_path) = dep_path else {
-                        self.manifest_error(
-                            manifest_path,
-                            "a dependency table in mo.toml requires path = \"...\"",
-                            None,
-                        );
-                        return None;
-                    };
                     dep_keys.push(key.to_string());
+                    let (dep_path, confine) = match (dep_path, dep_git, dep_rev) {
+                        (Some(path), None, None) => {
+                            let confine = declarer
+                                .checked_sub(1)
+                                .and_then(|pkg| self.deps[pkg].confined.clone());
+                            (path, confine)
+                        }
+                        (None, Some(git), Some(rev)) => {
+                            match self.git_dependency(manifest_path, git, rev)? {
+                                Some(folder) => {
+                                    (String::from_utf8_lossy(&folder).into_owned(), Some(folder))
+                                }
+                                None => continue,
+                            }
+                        }
+                        _ => {
+                            self.manifest_error(
+                                manifest_path,
+                                "a dependency table in mo.toml requires path = \"...\", or git = \"...\" with rev = \"...\"",
+                                None,
+                            );
+                            return None;
+                        }
+                    };
                     let dep_id = self.resolve_dep_entry(
                         manifest_path,
                         real_manifest_dir,
                         &dep_path,
                         dep_src.as_deref(),
+                        confine.as_deref(),
                         stack_dirs,
                     )?;
+                    self.grants.push((declarer, dep_id, dep_allow));
                     direct_out.push(dep_id);
                 }
             }
@@ -1448,8 +1633,9 @@ impl<'s, 'd> Loader<'s, 'd> {
                 if !meta.is_file() {
                     return self.manifest_error(&cand, "mo.toml is not a regular file", None);
                 }
+                self.lock_root = Some(cur.clone());
                 let mut stack_dirs = vec![cur.clone()];
-                let Some(direct) = self.load_manifest_recursive(&cand, &cur, &mut stack_dirs)
+                let Some(direct) = self.load_manifest_recursive(&cand, &cur, 0, &mut stack_dirs)
                 else {
                     return false;
                 };
@@ -1469,6 +1655,77 @@ impl<'s, 'd> Loader<'s, 'd> {
             }
         }
         true
+    }
+
+    fn owned_elsewhere(&self, candidate: &[u8], pkg: usize) -> bool {
+        let Some(real) = canonicalize_path(&bytes_to_path(candidate)) else {
+            return false;
+        };
+        let own = match pkg {
+            0 => self.real_root.as_ref().map_or(0, Vec::len),
+            _ => self.deps[pkg - 1].real_dir.len(),
+        };
+        self.deps
+            .iter()
+            .any(|dep| dep.real_dir.len() > own && is_strictly_under_root(&dep.real_dir, &real))
+    }
+
+    fn resolve_in_package(
+        &mut self,
+        pkg: usize,
+        relative: &str,
+        name: &str,
+        span: Span,
+    ) -> Option<Option<FoundModule>> {
+        let package_roots = |loader: &Self, id: usize| -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+            match id {
+                0 => vec![(loader.root.clone(), loader.real_root.clone())],
+                _ => loader.deps[id - 1]
+                    .root_slash
+                    .iter()
+                    .cloned()
+                    .zip(loader.deps[id - 1].real_roots.iter().cloned().map(Some))
+                    .collect(),
+            }
+        };
+        for (root_slash, real_root) in package_roots(self, pkg) {
+            let candidate = self.join(&root_slash, relative.as_bytes(), span)?;
+            if fs::symlink_metadata(bytes_to_path(&candidate)).is_ok()
+                && !self.owned_elsewhere(&candidate, pkg)
+            {
+                return Some(Some((candidate, real_root, pkg)));
+            }
+        }
+        let direct = match pkg {
+            0 => self.entry_direct.clone(),
+            _ => self.deps[pkg - 1].direct.clone(),
+        };
+        let mut matched: Option<FoundModule> = None;
+        for dep_id in direct {
+            for (root_slash, real_root) in package_roots(self, dep_id) {
+                let candidate = self.join(&root_slash, relative.as_bytes(), span)?;
+                if fs::symlink_metadata(bytes_to_path(&candidate)).is_ok()
+                    && !self.owned_elsewhere(&candidate, dep_id)
+                {
+                    if matched.as_ref().is_some_and(|(_, _, prev)| *prev != dep_id) {
+                        self.report(
+                            ErrorCode::PackageManifest,
+                            span,
+                            "a module is provided by multiple dependencies in mo.toml",
+                            Some(
+                                "Keep module namespaces distinct across \
+                                 [dependencies] in mo.toml.",
+                            ),
+                            Some(name),
+                        );
+                        return None;
+                    }
+                    matched = Some((candidate, real_root, dep_id));
+                    break;
+                }
+            }
+        }
+        Some(matched)
     }
 
     fn graph(&mut self) -> Option<Vec<ModuleId>> {
@@ -1602,7 +1859,10 @@ impl<'s, 'd> Loader<'s, 'd> {
                     return None;
                 }
 
-                if target.is_none() {
+                let foreign = target.is_some_and(|found| {
+                    !self.items[found].library && self.items[found].pkg != self.items[mod_id].pkg
+                });
+                if target.is_none() || foreign {
                     let Some(relative) = rel_opt else {
                         self.report(
                             ErrorCode::PathTooLong,
@@ -1614,99 +1874,35 @@ impl<'s, 'd> Loader<'s, 'd> {
                         return None;
                     };
                     let mod_pkg = self.items[mod_id].pkg.unwrap_or(0);
-
-                    // 1. Local module root of the importing package.
-                    if mod_pkg == 0 {
-                        let root_prefix = self.root.clone();
-                        let local_cand =
-                            self.join(&root_prefix, relative.as_bytes(), use_path_span)?;
-                        if fs::symlink_metadata(bytes_to_path(&local_cand)).is_ok() {
-                            let confine = self.real_root.clone();
-                            target = self.read_module_in_root(
-                                &local_cand,
-                                confine.as_deref(),
-                                Some(&name),
+                    let resolved =
+                        self.resolve_in_package(mod_pkg, &relative, &name, use_path_span)?;
+                    if let Some(found) = target {
+                        let provider = resolved.as_ref().map(|(_, _, pkg)| *pkg);
+                        if provider != self.items[found].pkg {
+                            self.report(
+                                ErrorCode::PackageManifest,
                                 use_path_span,
-                                false,
-                                Some(0),
-                            );
-                            target?;
-                        }
-                    } else if mod_pkg <= self.deps.len() {
-                        let roots: Vec<(Vec<u8>, Vec<u8>)> = self.deps[mod_pkg - 1]
-                            .root_slash
-                            .iter()
-                            .cloned()
-                            .zip(self.deps[mod_pkg - 1].real_roots.iter().cloned())
-                            .collect();
-                        for (root_slash, real_root) in roots {
-                            let cand =
-                                self.join(&root_slash, relative.as_bytes(), use_path_span)?;
-                            if fs::symlink_metadata(bytes_to_path(&cand)).is_ok() {
-                                target = self.read_module_in_root(
-                                    &cand,
-                                    Some(&real_root),
-                                    Some(&name),
-                                    use_path_span,
-                                    false,
-                                    Some(mod_pkg),
-                                );
-                                target?;
-                                break;
-                            }
-                        }
-                    }
-
-                    // 2. Declared [dependencies] from mo.toml.
-                    if target.is_none() {
-                        let direct: Vec<usize> = if mod_pkg == 0 {
-                            self.entry_direct.clone()
-                        } else {
-                            self.deps[mod_pkg - 1].direct.clone()
-                        };
-                        let mut matched: Option<(usize, Vec<u8>, Vec<u8>)> = None;
-                        for dep_id in direct {
-                            let roots: Vec<(Vec<u8>, Vec<u8>)> = self.deps[dep_id - 1]
-                                .root_slash
-                                .iter()
-                                .cloned()
-                                .zip(self.deps[dep_id - 1].real_roots.iter().cloned())
-                                .collect();
-                            for (root_slash, real_root) in roots {
-                                let cand =
-                                    self.join(&root_slash, relative.as_bytes(), use_path_span)?;
-                                if fs::symlink_metadata(bytes_to_path(&cand)).is_ok() {
-                                    if let Some((prev_dep, _, _)) = &matched
-                                        && *prev_dep != dep_id
-                                    {
-                                        self.report(
-                                            ErrorCode::PackageManifest,
-                                            use_path_span,
-                                            "a module is provided by multiple dependencies in mo.toml",
-                                            Some(
-                                                "Keep module namespaces distinct across \
-                                                 [dependencies] in mo.toml.",
-                                            ),
-                                            Some(&name),
-                                        );
-                                        return None;
+                                match provider {
+                                    Some(_) => "two packages have a module of the same name",
+                                    None => {
+                                        "a package uses a module of a package its mo.toml does not declare"
                                     }
-                                    matched = Some((dep_id, cand, real_root));
-                                    break;
-                                }
-                            }
-                        }
-                        if let Some((dep_id, cand, real_root)) = matched {
-                            target = self.read_module_in_root(
-                                &cand,
-                                Some(&real_root),
+                                },
+                                None,
                                 Some(&name),
-                                use_path_span,
-                                false,
-                                Some(dep_id),
                             );
-                            target?;
+                            return None;
                         }
+                    } else if let Some((cand, real_root, pkg)) = resolved {
+                        target = self.read_module_in_root(
+                            &cand,
+                            real_root.as_deref(),
+                            Some(&name),
+                            use_path_span,
+                            false,
+                            Some(pkg),
+                        );
+                        target?;
                     }
 
                     // 3. Mo's built-in lib/ (disk or embedded).
@@ -1733,6 +1929,16 @@ impl<'s, 'd> Loader<'s, 'd> {
                             )
                         };
                         let full = self.join(&miss_slash, relative.as_bytes(), use_path_span)?;
+                        if self.owned_elsewhere(&full, mod_pkg) {
+                            self.report(
+                                ErrorCode::PackageManifest,
+                                use_path_span,
+                                "a module's file is inside a dependency's folder but outside its module root",
+                                None,
+                                Some(&name),
+                            );
+                            return None;
+                        }
                         target = self.read_module_in_root(
                             &full,
                             miss_real.as_deref(),
@@ -1837,6 +2043,101 @@ impl<'s, 'd> Loader<'s, 'd> {
         true
     }
 
+    fn package_ceilings(&self) -> Vec<Option<Vec<String>>> {
+        let mut reached = vec![false; self.deps.len() + 1];
+        let mut fixed = vec![false; self.deps.len() + 1];
+        let mut ceilings: Vec<Option<Vec<String>>> = vec![Some(Vec::new()); self.deps.len() + 1];
+        reached[0] = true;
+        ceilings[0] = None;
+        let narrow = |current: &[String], names: &[String]| -> Vec<String> {
+            current
+                .iter()
+                .filter(|name| capability_allowed(names, name))
+                .chain(
+                    names
+                        .iter()
+                        .filter(|name| capability_allowed(current, name)),
+                )
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        };
+        let content = |dep: &DepPackage| -> Option<&str> {
+            let path = bytes_to_path(&dep.real_dir);
+            let folder = path.file_name()?.to_str()?;
+            (dep.confined.as_ref() == Some(&dep.real_dir))
+                .then(|| self.git_deps.iter().find(|git| git.folder == folder))?
+                .map(|git| git.sha256.as_str())
+        };
+        for (declarer, sealed, allow) in &self.grants {
+            let (0, Some(names)) = (*declarer, allow) else {
+                continue;
+            };
+            let sealed = &self.deps[*sealed - 1];
+            let folders: Vec<&Vec<u8>> = self
+                .deps
+                .iter()
+                .filter(|dep| {
+                    dep.real_dir == sealed.real_dir
+                        || content(dep).is_some_and(|sha256| Some(sha256) == content(sealed))
+                })
+                .map(|dep| &dep.real_dir)
+                .collect();
+            for (index, dep) in self.deps.iter().enumerate() {
+                if !folders
+                    .iter()
+                    .any(|folder| is_under_or_equal(folder, &dep.real_dir))
+                {
+                    continue;
+                }
+                let target = index + 1;
+                ceilings[target] = Some(match &ceilings[target] {
+                    Some(current) if fixed[target] => narrow(current, names),
+                    _ => names.clone(),
+                });
+                fixed[target] = true;
+                reached[target] = true;
+            }
+        }
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (declarer, target, allow) in &self.grants {
+                if !reached[*declarer] || fixed[*target] {
+                    continue;
+                }
+                let grant = match (&ceilings[*declarer], allow) {
+                    (None, allow) => allow.clone(),
+                    (Some(have), None) => Some(have.clone()),
+                    (Some(have), Some(names)) => Some(
+                        names
+                            .iter()
+                            .filter(|name| capability_allowed(have, name))
+                            .cloned()
+                            .collect(),
+                    ),
+                };
+                let merged = match (&ceilings[*target], grant) {
+                    (Some(current), Some(more)) => {
+                        let mut all = current.clone();
+                        all.extend(more);
+                        all.sort();
+                        all.dedup();
+                        Some(all)
+                    }
+                    _ => None,
+                };
+                if !reached[*target] || merged != ceilings[*target] {
+                    reached[*target] = true;
+                    ceilings[*target] = merged;
+                    changed = true;
+                }
+            }
+        }
+        ceilings
+    }
+
     fn parse_modules(mut self) -> Option<ModuleSet> {
         let mut order = self.graph()?;
         let before = self.diags.len();
@@ -1934,6 +2235,7 @@ impl<'s, 'd> Loader<'s, 'd> {
             return None;
         }
 
+        let ceilings = self.package_ceilings();
         let modules = self
             .items
             .into_iter()
@@ -1945,6 +2247,7 @@ impl<'s, 'd> Loader<'s, 'd> {
                 file: item.file,
                 library: item.library,
                 dependency: item.dependency,
+                allow: item.pkg.and_then(|pkg| ceilings[pkg].clone()),
                 uses: item.uses,
                 syntax,
             })
@@ -1996,6 +2299,17 @@ pub fn load_program_bytes(
     options: &LoadOptions,
     diags: &mut DiagBag,
 ) -> Option<ModuleSet> {
+    load_program_overlay(sources, entry, options, &[], diags)
+}
+
+#[must_use]
+pub fn load_program_overlay(
+    sources: &mut SourceMap,
+    entry: &[u8],
+    options: &LoadOptions,
+    overlay: &[(Vec<u8>, Vec<u8>)],
+    diags: &mut DiagBag,
+) -> Option<ModuleSet> {
     let embedded = match &options.library {
         LibraryMode::Embedded { library, .. } => Some(*library),
         LibraryMode::None | LibraryMode::Directory(_) => None,
@@ -2008,6 +2322,7 @@ pub fn load_program_bytes(
         options.upgrade,
         options.syntax_arena_limit,
     );
+    loader.overlay = overlay;
     let result = load_entry(&mut loader, entry, options);
     let set = match result {
         true => loader.parse_modules(),
@@ -2015,6 +2330,24 @@ pub fn load_program_bytes(
     };
     diags.sort();
     set
+}
+
+pub fn git_dependencies(
+    folder: &Path,
+    diags: &mut DiagBag,
+) -> Option<(Option<PathBuf>, Vec<GitDependency>)> {
+    let mut sources = SourceMap::new();
+    let mut loader = Loader::new(&mut sources, diags, None, false, false, 0);
+    loader.real_root = Some(canonicalize_path(folder)?);
+    loader.collect_git = true;
+    if !loader.discover_and_load_manifest() {
+        return None;
+    }
+    let root = loader
+        .lock_root
+        .as_deref()
+        .map(|root| bytes_to_path(root).into_owned());
+    Some((root, loader.git_deps))
 }
 
 fn load_entry(loader: &mut Loader<'_, '_>, raw_entry: &[u8], options: &LoadOptions) -> bool {
@@ -2401,6 +2734,17 @@ fn canonicalize_path(path: &Path) -> Option<Vec<u8>> {
     }
 }
 
+fn shown_from_cwd(real_dir: &[u8]) -> Vec<u8> {
+    std::env::current_dir()
+        .ok()
+        .and_then(|cwd| canonicalize_path(&cwd))
+        .filter(|cwd| is_strictly_under_root(cwd, real_dir))
+        .map_or_else(
+            || real_dir.to_vec(),
+            |cwd| real_dir[cwd.len() + 1..].to_vec(),
+        )
+}
+
 fn is_strictly_under_root(root: &[u8], candidate: &[u8]) -> bool {
     let n = root.len();
     candidate.starts_with(root) && (n == 1 || candidate.get(n) == Some(&b'/'))
@@ -2505,6 +2849,30 @@ fn toml_parse_bare_key<'a>(s: &'a str, pos: &mut usize) -> Option<&'a str> {
         None
     } else {
         Some(&s[start..*pos])
+    }
+}
+
+fn toml_parse_string_array(s: &str, pos: &mut usize) -> Option<Vec<String>> {
+    let bytes = s.as_bytes();
+    if bytes.get(*pos) != Some(&b'[') {
+        return None;
+    }
+    *pos += 1;
+    let mut out = Vec::new();
+    loop {
+        toml_skip_ws(bytes, pos);
+        if bytes.get(*pos) == Some(&b']') {
+            *pos += 1;
+            return Some(out);
+        }
+        if !out.is_empty() {
+            if bytes.get(*pos) != Some(&b',') {
+                return None;
+            }
+            *pos += 1;
+            toml_skip_ws(bytes, pos);
+        }
+        out.push(toml_parse_string(s, pos)?);
     }
 }
 

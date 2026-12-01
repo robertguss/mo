@@ -787,7 +787,7 @@ fn sse_driver_loop(
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum JsonValue {
+pub enum JsonValue {
     Null,
     Bool(bool),
     Number(String),
@@ -796,14 +796,11 @@ pub(crate) enum JsonValue {
     Object(Vec<(String, JsonValue)>),
 }
 
-pub(crate) fn find_json_field<'a>(
-    entries: &'a [(String, JsonValue)],
-    key: &str,
-) -> Option<&'a JsonValue> {
+pub fn find_json_field<'a>(entries: &'a [(String, JsonValue)], key: &str) -> Option<&'a JsonValue> {
     entries.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
-pub(crate) fn parse_json(raw: &str) -> Option<JsonValue> {
+pub fn parse_json(raw: &str) -> Option<JsonValue> {
     let mut parser = JsonParser {
         bytes: raw.as_bytes(),
         pos: 0,

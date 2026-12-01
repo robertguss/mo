@@ -4,15 +4,22 @@
 //! - HTTP/1.1 keep-alive, `Content-Length` & `Transfer-Encoding: chunked` body parsing
 //! - Confined static asset mounts (`ETag`, `If-None-Match` 304, `Cache-Control`, MIME types)
 //! - CORS headers, worker pool, request/job logging, background scheduled jobs, `--watch` reload
-//! - Safe per-worker `mo_vm::Image` execution (plus serialized live actor handling when declared)
+//! - Safe per-worker `mo_vm::Image` execution paired with a shared multi-worker live actor runtime
 
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[cfg(unix)]
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+#[cfg(unix)]
+use rustix::io::Errno;
 
 use mo_base::{
     DiagBag, Diagnostic, DisplayMetrics, RenderFormat, SourceMap, Span, TerminalEncoding,
@@ -28,16 +35,19 @@ use mo_def::ErrorCode;
 use mo_def::limits::{
     MO_CLI_CHECK_SIZE, MO_LIMIT_API_BODY_BYTES, MO_LIMIT_API_CHUNK_OVERHEAD_BYTES,
     MO_LIMIT_API_HEADER_BYTES, MO_LIMIT_API_HEADERS, MO_LIMIT_API_JOB_POLL_US,
-    MO_LIMIT_API_JOB_WORK, MO_LIMIT_API_KEEPALIVE_IDLE_US, MO_LIMIT_API_KEEPALIVE_REQUESTS,
-    MO_LIMIT_API_QUEUE, MO_LIMIT_API_READ_US, MO_LIMIT_API_REQUEST_HEAP, MO_LIMIT_API_REQUEST_WORK,
-    MO_LIMIT_API_SSE_PUBLISH_PER_RESPONSE, MO_LIMIT_API_WATCH_POLL_US, MO_LIMIT_API_WORKERS,
-    MO_LIMIT_API_WORKERS_MAX, MO_LIMIT_API_WRITE_US, MO_LIMIT_HOST_PATH_SIZE,
-    MO_LIMIT_STATIC_FILE_BYTES, MO_SOURCE_STACK_SIZE,
+    MO_LIMIT_API_JOB_WORK, MO_LIMIT_API_KEEPALIVE_CONNS, MO_LIMIT_API_KEEPALIVE_IDLE_US,
+    MO_LIMIT_API_KEEPALIVE_REQUESTS, MO_LIMIT_API_QUEUE, MO_LIMIT_API_READ_US,
+    MO_LIMIT_API_REQUEST_HEAP, MO_LIMIT_API_REQUEST_WORK, MO_LIMIT_API_SSE_PUBLISH_PER_RESPONSE,
+    MO_LIMIT_API_WATCH_POLL_US, MO_LIMIT_API_WORKERS, MO_LIMIT_API_WORKERS_MAX,
+    MO_LIMIT_API_WRITE_US, MO_LIMIT_HOST_PATH_SIZE, MO_LIMIT_STATIC_FILE_BYTES,
+    MO_SOURCE_STACK_SIZE,
 };
 use mo_host::HostContext;
+#[cfg(unix)]
+use mo_host::SqlitePool;
 use mo_lower::lower_services;
 use mo_syntax::{SyntaxKind, parse_module};
-use mo_vm::{Image, Limits, Outcome, Process};
+use mo_vm::{Image, Limits, Outcome, Process, SharedActorRuntime};
 
 use crate::listener::signals::{install_signal_handlers, is_signalled, reset_signal};
 use crate::sse_broker::{
@@ -69,6 +79,12 @@ pub struct ApiServeOptions<'a> {
     pub library: Option<&'a Path>,
     /// Optional path where readiness JSON is written atomically once listening (`--ready-file`).
     pub ready_file: Option<&'a Path>,
+    /// Optional directory where `.motrace` flight recordings of failed requests are written (`--record`).
+    pub record_dir: Option<&'a Path>,
+    /// Optional mode-`0600` Unix domain socket for live control plane (`--admin-socket`).
+    pub admin_socket: Option<&'a Path>,
+    /// Whether the opt-in `/__mo` developer inspector routes are enabled (`--inspector`).
+    pub inspector: bool,
     /// VM limits.
     pub limits: Limits,
 }
@@ -112,9 +128,11 @@ struct ApiJobMeta {
 }
 
 #[derive(Clone)]
-struct ApiGeneration {
-    id: u64,
+pub(crate) struct ApiGeneration {
+    pub(crate) id: u64,
     wire: Arc<Vec<u8>>,
+    entry_source: String,
+    program_sha256: [u8; 32],
     wire_fn: u32,
     job_fn: u32,
     default_port: u16,
@@ -122,6 +140,7 @@ struct ApiGeneration {
     statics: Vec<ApiStaticMount>,
     jobs: Vec<ApiJobMeta>,
     actor_services: Vec<u32>,
+    pub(crate) actors: Option<Arc<SharedActorRuntime>>,
 }
 
 #[derive(Clone)]
@@ -186,29 +205,22 @@ fn report_start_error(errors: &mut dyn Write, msg: &str) -> i32 {
 
 type ApiCompileResult = Result<(ApiGeneration, Vec<WatchedFile>), (i32, Vec<u8>, Vec<WatchedFile>)>;
 
-fn compile_api_generation(
-    entry_file: &[u8],
-    library: Option<&Path>,
+struct ApiCompileSpec {
+    entry_file: Vec<u8>,
+    library: Option<PathBuf>,
+    data_dir: PathBuf,
     limits: Limits,
     gen_id: u64,
     collect_watch: bool,
-) -> ApiCompileResult {
-    let entry_owned = entry_file.to_vec();
-    let lib_owned = library.map(Path::to_path_buf);
+    initial_states: Vec<mo_vm::ExportedActorState>,
+}
 
+fn compile_api_generation(spec: ApiCompileSpec) -> ApiCompileResult {
     let builder = std::thread::Builder::new()
         .name("mo-api-compile".to_string())
         .stack_size(MO_SOURCE_STACK_SIZE as usize);
     let handle = builder
-        .spawn(move || {
-            compile_api_inner(
-                &entry_owned,
-                lib_owned.as_deref(),
-                limits,
-                gen_id,
-                collect_watch,
-            )
-        })
+        .spawn(move || compile_api_inner(spec))
         .map_err(|e| {
             (
                 1,
@@ -226,13 +238,18 @@ fn compile_api_generation(
     })
 }
 
-fn compile_api_inner(
-    entry_file: &[u8],
-    library: Option<&Path>,
-    limits: Limits,
-    gen_id: u64,
-    collect_watch: bool,
-) -> ApiCompileResult {
+fn compile_api_inner(spec: ApiCompileSpec) -> ApiCompileResult {
+    let ApiCompileSpec {
+        entry_file,
+        library,
+        data_dir,
+        limits,
+        gen_id,
+        collect_watch,
+        initial_states,
+    } = spec;
+    let entry_file = entry_file.as_slice();
+    let library = library.as_deref();
     let mut sources = SourceMap::new();
     let mut diags = DiagBag::new();
     let load_opts = LoadOptions {
@@ -374,31 +391,74 @@ fn compile_api_inner(
         ));
     };
 
-    let generation = ApiGeneration {
-        id: gen_id,
-        wire: Arc::new(wire),
-        wire_fn,
-        job_fn,
-        default_port: entry_api.port,
-        cors: entry_api.cors.clone(),
-        statics: entry_api
-            .statics
-            .iter()
-            .map(|s| ApiStaticMount {
-                prefix: s.prefix.clone(),
-                dir: s.dir.clone(),
-            })
-            .collect(),
-        jobs: entry_api
-            .jobs
-            .iter()
-            .map(|j| ApiJobMeta {
-                name: j.name.clone(),
-                has_schedule: j.has_schedule,
-                interval_us: j.interval_us,
-            })
-            .collect(),
-        actor_services: entry_api.actors.iter().map(|a| a.service_index.0).collect(),
+    let wire = Arc::new(wire);
+    let actor_services: Vec<u32> = entry_api.actors.iter().map(|a| a.service_index.0).collect();
+    let has_durable_actor = actor_services
+        .iter()
+        .any(|&svc_idx| mo_vm::is_durable_actor_service(img.file(), svc_idx as usize));
+    let actors = if actor_services.is_empty() {
+        None
+    } else {
+        let persistence: Option<Box<dyn mo_vm::ActorPersistence>> = if has_durable_actor {
+            match crate::actor_store::SqliteActorPersistence::open(&data_dir) {
+                Ok(store) => Some(Box::new(store)),
+                Err(err) => {
+                    let msg = format!("error E1409: {err}\n").into_bytes();
+                    return Err((1, msg, watched));
+                }
+            }
+        } else {
+            None
+        };
+        match SharedActorRuntime::start_with_options(
+            Arc::clone(&wire),
+            limits,
+            actor_services.clone(),
+            persistence,
+            initial_states,
+        ) {
+            Ok(rt) => Some(rt),
+            Err(err) => {
+                let msg = format!("bug: {err}\n").into_bytes();
+                return Err((70, msg, watched));
+            }
+        }
+    };
+
+    let generation = {
+        use sha2::{Digest, Sha256};
+        let mut sha = Sha256::new();
+        sha.update(wire.as_slice());
+        let digest: [u8; 32] = sha.finalize().into();
+        ApiGeneration {
+            id: gen_id,
+            entry_source: String::from_utf8_lossy(entry_file).into_owned(),
+            program_sha256: digest,
+            wire,
+            wire_fn,
+            job_fn,
+            default_port: entry_api.port,
+            cors: entry_api.cors.clone(),
+            statics: entry_api
+                .statics
+                .iter()
+                .map(|s| ApiStaticMount {
+                    prefix: s.prefix.clone(),
+                    dir: s.dir.clone(),
+                })
+                .collect(),
+            jobs: entry_api
+                .jobs
+                .iter()
+                .map(|j| ApiJobMeta {
+                    name: j.name.clone(),
+                    has_schedule: j.has_schedule,
+                    interval_us: j.interval_us,
+                })
+                .collect(),
+            actor_services,
+            actors,
+        }
     };
     Ok((generation, watched))
 }
@@ -1108,19 +1168,87 @@ fn format_utc_now() -> String {
 }
 
 #[cfg(unix)]
-struct WorkerPool {
-    active_gen: Mutex<Arc<ApiGeneration>>,
-    queue: Mutex<(VecDeque<TcpStream>, bool)>,
+struct HttpConn {
+    stream: TcpStream,
+    peer_ip: Option<String>,
+    buf: Vec<u8>,
+    req_idx: u64,
+    idle_deadline: Instant,
+}
+
+#[cfg(unix)]
+fn make_wake_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    #[cfg(target_os = "linux")]
+    {
+        rustix::pipe::pipe_with(
+            rustix::pipe::PipeFlags::NONBLOCK | rustix::pipe::PipeFlags::CLOEXEC,
+        )
+        .map_err(|e| std::io::Error::from_raw_os_error(e.raw_os_error()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let to_io = |e: Errno| std::io::Error::from_raw_os_error(e.raw_os_error());
+        let (read, write) = rustix::pipe::pipe().map_err(to_io)?;
+        for fd in [&read, &write] {
+            rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC).map_err(to_io)?;
+            let flags = rustix::fs::fcntl_getfl(fd).map_err(to_io)?;
+            rustix::fs::fcntl_setfl(fd, flags | rustix::fs::OFlags::NONBLOCK).map_err(to_io)?;
+        }
+        Ok((read, write))
+    }
+}
+
+#[cfg(unix)]
+fn wake_poller(wake_write: &OwnedFd) {
+    let _ = rustix::io::write(wake_write, &[1u8]);
+}
+
+#[cfg(unix)]
+fn drain_wake_pipe(wake_read: &OwnedFd) {
+    let mut buf = [0u8; 64];
+    loop {
+        match rustix::io::read(wake_read, &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(Errno::INTR) => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+#[cfg(unix)]
+/// One recent failed-request `.motrace` recording retained in memory.
+pub struct RecentTraceEntry {
+    pub id: u64,
+    pub timestamp_us: u64,
+    pub method: String,
+    pub path: String,
+    pub status: u16,
+    pub reason: String,
+    pub trace_bytes: Vec<u8>,
+}
+
+pub(crate) struct WorkerPool {
+    pub(crate) active_gen: Mutex<Arc<ApiGeneration>>,
+    queue: Mutex<(VecDeque<HttpConn>, bool)>,
+    idle_parked: Mutex<Vec<HttpConn>>,
+    wake_write: OwnedFd,
     queue_cv: Condvar,
     job_cv: Condvar,
     sse_broker: SseBroker,
     sse_relay: SseRelayPool,
     stopping: AtomicBool,
-    data_dir: PathBuf,
-    bound_bind: String,
-    bound_port: u16,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) bound_bind: String,
+    pub(crate) bound_port: u16,
     limits: Limits,
     log_mutex: Mutex<()>,
+    pub(crate) recent_traces: Mutex<VecDeque<RecentTraceEntry>>,
+    record_dir: Option<PathBuf>,
+    trace_counter: AtomicU64,
+    pub(crate) telemetry: Mutex<crate::api_admin::ApiTelemetry>,
+    pub(crate) inspector_enabled: bool,
+    gen_counter: AtomicU64,
 }
 
 #[cfg(unix)]
@@ -1137,15 +1265,66 @@ fn worker_env_vars(pool: &WorkerPool) -> Vec<(String, String)> {
 
 #[cfg(unix)]
 impl WorkerPool {
-    fn is_stopping(&self) -> bool {
+    pub(crate) fn is_stopping(&self) -> bool {
         self.stopping.load(Ordering::Relaxed) || is_signalled()
     }
 
-    fn current_gen(&self) -> Arc<ApiGeneration> {
+    pub(crate) fn current_gen(&self) -> Arc<ApiGeneration> {
         self.active_gen
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    pub(crate) fn parked_keepalive_count(&self) -> usize {
+        self.idle_parked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    pub(crate) fn hot_reload(
+        &self,
+        entry_file: &[u8],
+        library: Option<&Path>,
+    ) -> Result<(u64, Vec<String>), String> {
+        let prev = self.current_gen();
+        let exported = prev
+            .actors
+            .as_ref()
+            .map(|rt| rt.export_states())
+            .unwrap_or_default();
+        let preserved_names: Vec<String> = exported.iter().map(|e| e.name.clone()).collect();
+        let next_id = self.gen_counter.fetch_add(1, Ordering::Relaxed) + 1;
+        let (next_gen, _) = compile_api_generation(ApiCompileSpec {
+            entry_file: entry_file.to_vec(),
+            library: library.map(Path::to_path_buf),
+            data_dir: self.data_dir.clone(),
+            limits: self.limits,
+            gen_id: next_id,
+            collect_watch: false,
+            initial_states: exported,
+        })
+        .map_err(|(_, diag, _)| String::from_utf8_lossy(&diag).trim().to_string())?;
+        let actual_preserved: Vec<String> = next_gen
+            .actors
+            .as_ref()
+            .map(|rt| {
+                rt.inspect_actors()
+                    .into_iter()
+                    .filter(|a| preserved_names.contains(&a.name))
+                    .map(|a| a.name)
+                    .collect()
+            })
+            .unwrap_or_default();
+        {
+            let mut ag = self
+                .active_gen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *ag = Arc::new(next_gen);
+        }
+        Ok((next_id, actual_preserved))
     }
 }
 
@@ -1165,37 +1344,164 @@ fn send_error_status_opt(stream_opt: &mut Option<TcpStream>, code: i64, err_code
 struct WorkerCache {
     gen_id: u64,
     image: Image,
+    #[cfg(unix)]
+    sqlite_pool: SqlitePool,
 }
 
-fn ensure_worker_image<'a>(
+fn ensure_worker_cache<'a>(
     cache: &'a mut Option<WorkerCache>,
     generation: &ApiGeneration,
     limits: Limits,
-) -> Option<&'a Image> {
+) -> Option<&'a WorkerCache> {
     let need_load = cache.as_ref().is_none_or(|c| c.gen_id != generation.id);
     if need_load {
+        if let Some(prev) = cache.take() {
+            #[cfg(unix)]
+            prev.sqlite_pool.clear();
+        }
         let file = decode_file(&generation.wire).ok()?;
         let image = Image::init(file, limits).ok()?;
         *cache = Some(WorkerCache {
             gen_id: generation.id,
             image,
+            #[cfg(unix)]
+            sqlite_pool: SqlitePool::new(),
         });
     }
-    cache.as_ref().map(|c| &c.image)
+    cache.as_ref()
+}
+
+fn append_capability_and_actor_args(
+    proc: &mut Process<'_>,
+    generation: &ApiGeneration,
+    image: &Image,
+    fn_idx: u32,
+    param_start: usize,
+    args: &mut Vec<mo_heap::Value>,
+) -> bool {
+    let params = &image.file().functions[fn_idx as usize].parameters;
+    let actor_base = params.len().saturating_sub(generation.actor_services.len());
+    for (i, p) in params.iter().enumerate().skip(param_start) {
+        let cap_kind = image.file().types.get(p.ty).capability;
+        if cap_kind == Some(Capability::Simulation) {
+            let Some(&svc_idx) = generation.actor_services.get(i.saturating_sub(actor_base)) else {
+                return false;
+            };
+            let Some(ref actors) = generation.actors else {
+                return false;
+            };
+            let Ok(v) = proc.make_shared_live_actor(p.ty, svc_idx, Arc::clone(actors)) else {
+                return false;
+            };
+            args.push(v);
+        } else {
+            let Ok(v) = proc.make_real_capability(p.ty) else {
+                return false;
+            };
+            args.push(v);
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+fn trace_frames_for(
+    file: &mo_bytecode::BytecodeFile,
+    frames: &[mo_vm::DefectFrame],
+) -> Vec<mo_host::trace::TraceFrame> {
+    frames
+        .iter()
+        .map(|f| {
+            let (file_name, start, end) = match f.span {
+                Some((file_idx, start, end)) => (
+                    String::from_utf8_lossy(&file.files[file_idx as usize]).into_owned(),
+                    start,
+                    end,
+                ),
+                None => (String::new(), 0, 0),
+            };
+            mo_host::trace::TraceFrame {
+                function: file.function_name(f.function).to_string(),
+                file: file_name,
+                start,
+                end,
+            }
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+struct ApiTraceMeta<'a> {
+    status: u16,
+    method: &'a str,
+    path: &'a str,
+    reason: String,
+}
+
+#[cfg(unix)]
+fn finish_api_trace(
+    pool: &WorkerPool,
+    recorder: &mo_host::trace::TraceRecorder,
+    outcome: mo_host::trace::TraceOutcome,
+    total_steps: u64,
+    meta: ApiTraceMeta<'_>,
+) {
+    let ApiTraceMeta {
+        status,
+        method,
+        path,
+        reason,
+    } = meta;
+    use mo_host::trace::encode_trace;
+    let trace = recorder.finish(outcome, total_steps);
+    let Ok(bytes) = encode_trace(&trace) else {
+        return;
+    };
+    let id = pool.trace_counter.fetch_add(1, Ordering::Relaxed) + 1;
+    let timestamp_us = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0);
+    if let Some(dir) = &pool.record_dir {
+        let final_path = dir.join(format!("req-{id}-{status}.motrace"));
+        let tmp_path = dir.join(format!(".req-{id}-{status}.motrace.tmp"));
+        if std::fs::write(&tmp_path, &bytes).is_ok() {
+            let _ = std::fs::rename(&tmp_path, &final_path);
+        }
+    }
+    let entry = RecentTraceEntry {
+        id,
+        timestamp_us,
+        method: method.to_string(),
+        path: path.to_string(),
+        status,
+        reason,
+        trace_bytes: bytes,
+    };
+    let mut ring = pool
+        .recent_traces
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ring.push_back(entry);
+    while ring.len() > mo_def::limits::MO_LIMIT_API_RECENT_TRACES as usize {
+        ring.pop_front();
+    }
 }
 
 #[cfg(unix)]
 fn dispatch_vm_request(
     pool: &WorkerPool,
     generation: &ApiGeneration,
-    image: &Image,
+    worker: &WorkerCache,
     req: &ParsedHttpRequest,
     req_path: &str,
     keep_alive: bool,
     stream_opt: &mut Option<TcpStream>,
 ) -> DispatchOutcome {
+    let image = &worker.image;
     let env_vars = worker_env_vars(pool);
-    let host = match HostContext::stdio_with_root(Vec::new(), env_vars, Some(&pool.data_dir)) {
+    let trace_env = env_vars.clone();
+    let mut host = match HostContext::stdio_with_root(Vec::new(), env_vars, Some(&pool.data_dir)) {
         Ok(h) => h,
         Err(_) => {
             send_error_status_opt(stream_opt, 500, "internal_server_error");
@@ -1205,6 +1511,22 @@ fn dispatch_vm_request(
             };
         }
     };
+    host.set_sqlite_pool(worker.sqlite_pool.clone());
+    let recorder = mo_host::trace::TraceRecorder::new(
+        mo_host::trace::TraceKind::ApiRequest,
+        generation.entry_source.clone(),
+        generation.program_sha256,
+        generation.wire_fn,
+        Vec::new(),
+        trace_env,
+        Some(mo_host::trace::RecordedHttpRequest {
+            method: req.method.clone(),
+            target: req.target.clone(),
+            headers: req.headers.clone(),
+            body: req.body.clone(),
+        }),
+    );
+    host.set_trace_recorder(recorder.clone());
     let mut proc = Process::new(image, pool.limits, host);
     let fn_def = &image.file().functions[generation.wire_fn as usize];
     let pcount = fn_def.parameters.len();
@@ -1282,44 +1604,56 @@ fn dispatch_vm_request(
     };
     args.push(body_val);
 
-    let actor_base = pcount.saturating_sub(generation.actor_services.len());
-    for (i, p) in fn_def.parameters.iter().enumerate().skip(4) {
-        let cap_kind = image.file().types.get(p.ty).capability;
-        if cap_kind == Some(Capability::Simulation) {
-            let svc_idx = generation.actor_services[i - actor_base];
-            match proc.make_live_actor(p.ty, svc_idx) {
-                Ok(v) => args.push(v),
-                Err(_) => {
-                    send_error_status_opt(stream_opt, 500, "internal_server_error");
-                    return DispatchOutcome::Completed {
-                        status: 500,
-                        keep_alive: false,
-                    };
-                }
-            }
-        } else {
-            match proc.make_real_capability(p.ty) {
-                Ok(v) => args.push(v),
-                Err(_) => {
-                    send_error_status_opt(stream_opt, 500, "internal_server_error");
-                    return DispatchOutcome::Completed {
-                        status: 500,
-                        keep_alive: false,
-                    };
-                }
-            }
-        }
+    if !append_capability_and_actor_args(
+        &mut proc,
+        generation,
+        image,
+        generation.wire_fn,
+        4,
+        &mut args,
+    ) {
+        send_error_status_opt(stream_opt, 500, "internal_server_error");
+        return DispatchOutcome::Completed {
+            status: 500,
+            keep_alive: false,
+        };
     }
 
-    let (outcome, _) = crate::call_with_budget_isolated(
+    let (outcome, steps_used) = crate::call_with_budget_isolated(
         &mut proc,
         generation.wire_fn,
         args,
         MO_LIMIT_API_REQUEST_WORK,
     );
+    let outcome_is_failed = matches!(&outcome, Outcome::Failed(_));
     let result = match outcome {
         Outcome::Returned(v) => v,
         Outcome::Failed(d) | Outcome::Stopped(d) => {
+            let trace_outcome = if outcome_is_failed {
+                mo_host::trace::TraceOutcome::Failed {
+                    reason: d.reason.clone(),
+                    detail: d.detail.clone(),
+                    frames: trace_frames_for(image.file(), &d.frames),
+                }
+            } else {
+                mo_host::trace::TraceOutcome::Stopped {
+                    reason: d.reason.clone(),
+                    detail: d.detail.clone(),
+                    frames: trace_frames_for(image.file(), &d.frames),
+                }
+            };
+            finish_api_trace(
+                pool,
+                &recorder,
+                trace_outcome,
+                steps_used,
+                ApiTraceMeta {
+                    status: 500,
+                    method: &req.method,
+                    path: req_path,
+                    reason: d.reason.clone(),
+                },
+            );
             let _guard = pool
                 .log_mutex
                 .lock()
@@ -1344,6 +1678,23 @@ fn dispatch_vm_request(
     let res_body_val = proc.heap().extract_field(&result, 2);
     let res_headers = res_headers_val.as_list();
     let res_body = res_body_val.as_bytes();
+    if status_code >= 500 {
+        finish_api_trace(
+            pool,
+            &recorder,
+            mo_host::trace::TraceOutcome::HttpResponse {
+                status: status_code as u16,
+                reason: None,
+            },
+            steps_used,
+            ApiTraceMeta {
+                status: status_code as u16,
+                method: &req.method,
+                path: req_path,
+                reason: format!("http {status_code}"),
+            },
+        );
+    }
     let is_head = req.method.eq_ignore_ascii_case("HEAD");
     let no_body = (100..200).contains(&status_code) || status_code == 204 || status_code == 304;
     let effective_ka = keep_alive && status_code < 500;
@@ -1547,21 +1898,20 @@ fn dispatch_vm_request(
 }
 
 #[cfg(unix)]
-fn serve_connection(pool: &WorkerPool, cache: &mut Option<WorkerCache>, stream: TcpStream) {
-    let _ = stream.set_write_timeout(Some(Duration::from_micros(MO_LIMIT_API_WRITE_US)));
-    let peer_ip = stream.peer_addr().ok().map(|addr| addr.ip().to_string());
-    let mut stream_opt = Some(stream);
-    let mut buf = Vec::new();
-    for req_idx in 0..MO_LIMIT_API_KEEPALIVE_REQUESTS {
+fn serve_connection(pool: &WorkerPool, cache: &mut Option<WorkerCache>, mut conn: HttpConn) {
+    let _ = conn.stream.set_nonblocking(false);
+    let _ = conn
+        .stream
+        .set_write_timeout(Some(Duration::from_micros(MO_LIMIT_API_WRITE_US)));
+    let peer_ip = conn.peer_ip.clone();
+    let mut stream_opt = Some(conn.stream);
+    let mut buf = std::mem::take(&mut conn.buf);
+
+    for req_idx in conn.req_idx..MO_LIMIT_API_KEEPALIVE_REQUESTS {
         if pool.is_stopping() {
             break;
         }
-        let timeout_us = if req_idx == 0 {
-            MO_LIMIT_API_READ_US
-        } else {
-            MO_LIMIT_API_KEEPALIVE_IDLE_US
-        };
-        let deadline = Instant::now() + Duration::from_micros(timeout_us);
+        let deadline = Instant::now() + Duration::from_micros(MO_LIMIT_API_READ_US);
         let req = {
             let Some(stream) = stream_opt.as_mut() else {
                 break;
@@ -1615,36 +1965,52 @@ fn serve_connection(pool: &WorkerPool, cache: &mut Option<WorkerCache>, stream: 
 
         let generation = pool.current_gen();
         let outcome = {
-            let static_res = stream_opt.as_mut().and_then(|stream| {
-                try_serve_static_asset(
-                    &generation,
-                    &pool.data_dir,
-                    &req,
+            let insp_res = stream_opt.as_mut().and_then(|stream| {
+                crate::api_admin::try_serve_dev_inspector(
+                    pool,
+                    &req.method,
                     req_path,
                     keep_alive,
                     stream,
                 )
             });
-            if let Some((st, io_ok)) = static_res {
+            if let Some((st, io_ok)) = insp_res {
                 DispatchOutcome::Completed {
                     status: st,
                     keep_alive: io_ok && keep_alive,
                 }
-            } else if let Some(img) = ensure_worker_image(cache, &generation, pool.limits) {
-                dispatch_vm_request(
-                    pool,
-                    &generation,
-                    img,
-                    &req,
-                    req_path,
-                    keep_alive,
-                    &mut stream_opt,
-                )
             } else {
-                send_error_status_opt(&mut stream_opt, 500, "internal_server_error");
-                DispatchOutcome::Completed {
-                    status: 500,
-                    keep_alive: false,
+                let static_res = stream_opt.as_mut().and_then(|stream| {
+                    try_serve_static_asset(
+                        &generation,
+                        &pool.data_dir,
+                        &req,
+                        req_path,
+                        keep_alive,
+                        stream,
+                    )
+                });
+                if let Some((st, io_ok)) = static_res {
+                    DispatchOutcome::Completed {
+                        status: st,
+                        keep_alive: io_ok && keep_alive,
+                    }
+                } else if let Some(worker) = ensure_worker_cache(cache, &generation, pool.limits) {
+                    dispatch_vm_request(
+                        pool,
+                        &generation,
+                        worker,
+                        &req,
+                        req_path,
+                        keep_alive,
+                        &mut stream_opt,
+                    )
+                } else {
+                    send_error_status_opt(&mut stream_opt, 500, "internal_server_error");
+                    DispatchOutcome::Completed {
+                        status: 500,
+                        keep_alive: false,
+                    }
                 }
             }
         };
@@ -1654,7 +2020,15 @@ fn serve_connection(pool: &WorkerPool, cache: &mut Option<WorkerCache>, stream: 
             DispatchOutcome::UpgradedSse { status } => (status, false),
         };
 
-        let dur_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let elapsed = start.elapsed();
+        let dur_ms = elapsed.as_secs_f64() * 1000.0;
+        if !req_path.starts_with("/__mo") {
+            let mut telem = pool
+                .telemetry
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            telem.record(&req.method, req_path, status, elapsed.as_micros() as u64);
+        }
         {
             let _guard = pool
                 .log_mutex
@@ -1670,6 +2044,33 @@ fn serve_connection(pool: &WorkerPool, cache: &mut Option<WorkerCache>, stream: 
             );
         }
         if !cont {
+            break;
+        }
+        // Only loop inline when pipelined request bytes are already buffered; otherwise park the
+        // idle keep-alive socket back on the OS poller so idle tabs never pin worker threads.
+        if buf.is_empty() {
+            if let Some(stream) = stream_opt.take()
+                && req_idx + 1 < MO_LIMIT_API_KEEPALIVE_REQUESTS
+                && !pool.is_stopping()
+            {
+                let _ = stream.set_nonblocking(true);
+                let parked_conn = HttpConn {
+                    stream,
+                    peer_ip,
+                    buf,
+                    req_idx: req_idx + 1,
+                    idle_deadline: Instant::now()
+                        + Duration::from_micros(MO_LIMIT_API_KEEPALIVE_IDLE_US),
+                };
+                {
+                    let mut parked = pool
+                        .idle_parked
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    parked.push(parked_conn);
+                }
+                wake_poller(&pool.wake_write);
+            }
             break;
         }
     }
@@ -1701,7 +2102,8 @@ fn job_worker_main(pool: Arc<WorkerPool>) {
             seen_gen_id = generation.id;
         }
 
-        if let Some(img) = ensure_worker_image(&mut cache, &generation, pool.limits) {
+        if let Some(worker) = ensure_worker_cache(&mut cache, &generation, pool.limits) {
+            let img = &worker.image;
             for (name, interval_us, next_due) in &mut schedules {
                 if pool.is_stopping() {
                     break;
@@ -1709,9 +2111,10 @@ fn job_worker_main(pool: Arc<WorkerPool>) {
                 if Instant::now() >= *next_due {
                     let start = Instant::now();
                     let env_vars = worker_env_vars(&pool);
-                    let outcome_str = if let Ok(host) =
+                    let outcome_str = if let Ok(mut host) =
                         HostContext::stdio_with_root(Vec::new(), env_vars, Some(&pool.data_dir))
                     {
+                        host.set_sqlite_pool(worker.sqlite_pool.clone());
                         let mut proc = Process::new(img, pool.limits, host);
                         let fn_def = &img.file().functions[generation.job_fn as usize];
                         let mut args = Vec::with_capacity(fn_def.parameters.len());
@@ -1725,15 +2128,14 @@ fn job_worker_main(pool: Arc<WorkerPool>) {
                             ok = false;
                         }
                         if ok {
-                            for p in fn_def.parameters.iter().skip(2) {
-                                match proc.make_real_capability(p.ty) {
-                                    Ok(v) => args.push(v),
-                                    Err(_) => {
-                                        ok = false;
-                                        break;
-                                    }
-                                }
-                            }
+                            ok = append_capability_and_actor_args(
+                                &mut proc,
+                                &generation,
+                                img,
+                                generation.job_fn,
+                                2,
+                                &mut args,
+                            );
                         }
                         if ok {
                             match crate::call_with_budget_isolated(
@@ -1812,6 +2214,13 @@ fn shutdown_pool_and_threads(
         pool.queue_cv.notify_all();
         pool.job_cv.notify_all();
     }
+    {
+        let mut parked = pool
+            .idle_parked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        parked.clear();
+    }
     pool.sse_broker.shutdown();
     pool.sse_relay.shutdown();
     for h in worker_handles {
@@ -1860,14 +2269,15 @@ pub fn run_serve_api(
         }
     }
 
-    let mut gen_counter = 1u64;
-    let (initial_gen, mut watched) = match compile_api_generation(
-        opts.entry_file,
-        opts.library,
-        opts.limits,
-        gen_counter,
-        opts.watch,
-    ) {
+    let (initial_gen, mut watched) = match compile_api_generation(ApiCompileSpec {
+        entry_file: opts.entry_file.to_vec(),
+        library: opts.library.map(Path::to_path_buf),
+        data_dir: data_dir.to_path_buf(),
+        limits: opts.limits,
+        gen_id: 1,
+        collect_watch: opts.watch,
+        initial_states: Vec::new(),
+    }) {
         Ok(v) => v,
         Err((st, msg, _)) => {
             let _ = errors.write_all(&msg);
@@ -1911,7 +2321,6 @@ pub fn run_serve_api(
     req_limits.heap_size = MO_LIMIT_API_REQUEST_HEAP as usize;
 
     let has_jobs = !initial_gen.jobs.is_empty();
-    let has_actors = !initial_gen.actor_services.is_empty();
     let sse_broker = match SseBroker::default_broker() {
         Ok(b) => b,
         Err(e) => {
@@ -1921,9 +2330,20 @@ pub fn run_serve_api(
             );
         }
     };
+    let (wake_read, wake_write) = match make_wake_pipe() {
+        Ok(p) => p,
+        Err(e) => {
+            return report_start_error(
+                errors,
+                &format!("mo serve could not create poll wake pipe: {e}"),
+            );
+        }
+    };
     let pool = Arc::new(WorkerPool {
         active_gen: Mutex::new(Arc::new(initial_gen)),
         queue: Mutex::new((VecDeque::new(), false)),
+        idle_parked: Mutex::new(Vec::new()),
+        wake_write,
         queue_cv: Condvar::new(),
         job_cv: Condvar::new(),
         sse_broker,
@@ -1934,16 +2354,33 @@ pub fn run_serve_api(
         bound_port: actual_port,
         limits: req_limits,
         log_mutex: Mutex::new(()),
+        recent_traces: Mutex::new(VecDeque::new()),
+        record_dir: opts.record_dir.map(Path::to_path_buf),
+        trace_counter: AtomicU64::new(0),
+        telemetry: Mutex::new(crate::api_admin::ApiTelemetry::new()),
+        inspector_enabled: opts.inspector,
+        gen_counter: AtomicU64::new(1),
     });
 
-    // If actors are declared, serialize requests onto a single worker so live actor state stays coherent.
-    let target_workers = if has_actors {
-        1
+    let admin_handle = if let Some(sock_path) = opts.admin_socket {
+        match crate::api_admin::spawn_api_admin_thread(
+            sock_path,
+            Arc::clone(&pool),
+            opts.library.map(Path::to_path_buf),
+        ) {
+            Ok(h) => Some(h),
+            Err(err) => {
+                return report_start_error(errors, &format!("mo serve: {err}"));
+            }
+        }
     } else {
-        opts.workers
-            .unwrap_or(MO_LIMIT_API_WORKERS as u32)
-            .clamp(1, MO_LIMIT_API_WORKERS_MAX as u32)
+        None
     };
+
+    let target_workers = opts
+        .workers
+        .unwrap_or(MO_LIMIT_API_WORKERS as u32)
+        .clamp(1, MO_LIMIT_API_WORKERS_MAX as u32);
 
     let mut worker_handles = Vec::with_capacity(target_workers as usize);
     for _ in 0..target_workers {
@@ -1995,6 +2432,9 @@ pub fn run_serve_api(
         && let Err(err) = crate::write_ready_file(ready_path, &listen_url, actual_port, data_dir)
     {
         shutdown_pool_and_threads(&pool, worker_handles, job_handle);
+        if let Some(ah) = admin_handle {
+            let _ = ah.join();
+        }
         return report_start_error(
             errors,
             &format!("mo serve could not write ready file: {err}"),
@@ -2004,21 +2444,71 @@ pub fn run_serve_api(
 
     if writeln!(output, "mo serve: listening on {listen_url}").is_err() || output.flush().is_err() {
         shutdown_pool_and_threads(&pool, worker_handles, job_handle);
+        if let Some(ah) = admin_handle {
+            let _ = ah.join();
+        }
         return report_start_error(errors, "mo serve could not write its listening line");
     }
 
     let mut next_watch = Instant::now() + Duration::from_micros(MO_LIMIT_API_WATCH_POLL_US);
+    let mut idle_conns: Vec<HttpConn> = Vec::new();
+    let enqueue_conn = |conn: HttpConn| {
+        let mut g = pool
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.0.len() < MO_LIMIT_API_QUEUE as usize {
+            g.0.push_back(conn);
+            pool.queue_cv.notify_one();
+        } else {
+            drop(g);
+            let mut s = conn.stream;
+            let _ = send_json_status(&mut s, 503, "service_unavailable", None, false, false);
+        }
+    };
+
     while !is_signalled() {
-        if opts.watch && Instant::now() >= next_watch {
+        {
+            let mut parked = pool
+                .idle_parked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !parked.is_empty() {
+                idle_conns.append(&mut *parked);
+            }
+        }
+        let now = Instant::now();
+        idle_conns.retain(|c| now < c.idle_deadline);
+        while idle_conns.len() > MO_LIMIT_API_KEEPALIVE_CONNS as usize {
+            if let Some((oldest_idx, _)) = idle_conns
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, c)| c.idle_deadline)
+            {
+                idle_conns.swap_remove(oldest_idx);
+            } else {
+                break;
+            }
+        }
+
+        if opts.watch && now >= next_watch {
             if watched.iter().any(WatchedFile::changed) {
-                gen_counter += 1;
-                match compile_api_generation(
-                    opts.entry_file,
-                    opts.library,
-                    opts.limits,
-                    gen_counter,
-                    true,
-                ) {
+                let exported = pool
+                    .current_gen()
+                    .actors
+                    .as_ref()
+                    .map(|rt| rt.export_states())
+                    .unwrap_or_default();
+                let next_id = pool.gen_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                match compile_api_generation(ApiCompileSpec {
+                    entry_file: opts.entry_file.to_vec(),
+                    library: opts.library.map(Path::to_path_buf),
+                    data_dir: data_dir.to_path_buf(),
+                    limits: opts.limits,
+                    gen_id: next_id,
+                    collect_watch: true,
+                    initial_states: exported,
+                }) {
                     Ok((next_gen, next_watch_files)) => {
                         let start_jobs = !next_gen.jobs.is_empty();
                         {
@@ -2069,33 +2559,103 @@ pub fn run_serve_api(
             next_watch = Instant::now() + Duration::from_micros(MO_LIMIT_API_WATCH_POLL_US);
         }
 
-        match listener.accept() {
-            Ok((stream, _)) => {
-                let mut g = pool
-                    .queue
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if g.0.len() < MO_LIMIT_API_QUEUE as usize {
-                    g.0.push_back(stream);
-                    pool.queue_cv.notify_one();
-                } else {
-                    drop(g);
-                    let mut s = stream;
-                    let _ =
-                        send_json_status(&mut s, 503, "service_unavailable", None, false, false);
+        let now = Instant::now();
+        let mut poll_wait = Duration::from_millis(200);
+        if opts.watch {
+            poll_wait = poll_wait.min(next_watch.saturating_duration_since(now));
+        }
+        for c in &idle_conns {
+            poll_wait = poll_wait.min(c.idle_deadline.saturating_duration_since(now));
+        }
+
+        let mut pfds: Vec<PollFd<'_>> = Vec::with_capacity(2 + idle_conns.len());
+        pfds.push(PollFd::from_borrowed_fd(listener.as_fd(), PollFlags::IN));
+        pfds.push(PollFd::from_borrowed_fd(wake_read.as_fd(), PollFlags::IN));
+        for c in &idle_conns {
+            pfds.push(PollFd::from_borrowed_fd(c.stream.as_fd(), PollFlags::IN));
+        }
+
+        let wait_us = poll_wait.as_micros() as u64;
+        let ts = Timespec {
+            tv_sec: (wait_us / 1_000_000) as i64,
+            tv_nsec: ((wait_us % 1_000_000) * 1_000) as i64,
+        };
+        if let Err(err) = poll(&mut pfds, Some(&ts)) {
+            if err == Errno::INTR {
+                continue;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            continue;
+        }
+
+        let listener_ready = pfds[0].revents().contains(PollFlags::IN);
+        let wake_ready = pfds[1].revents().contains(PollFlags::IN);
+        let mut ready_conns: Vec<(usize, PollFlags)> = Vec::new();
+        for (idx, pfd) in pfds.iter().enumerate().skip(2) {
+            let rev = pfd.revents();
+            if !rev.is_empty() {
+                ready_conns.push((idx - 2, rev));
+            }
+        }
+        drop(pfds);
+
+        if wake_ready {
+            drain_wake_pipe(&wake_read);
+        }
+
+        if listener_ready {
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nodelay(true);
+                        let _ = stream.set_nonblocking(false);
+                        let peer_ip = stream.peer_addr().ok().map(|addr| addr.ip().to_string());
+                        enqueue_conn(HttpConn {
+                            stream,
+                            peer_ip,
+                            buf: Vec::new(),
+                            req_idx: 0,
+                            idle_deadline: Instant::now()
+                                + Duration::from_micros(MO_LIMIT_API_KEEPALIVE_IDLE_US),
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let mut peek_buf = [0u8; 1];
+        for (idx, rev) in ready_conns.into_iter().rev() {
+            if rev.intersects(PollFlags::ERR | PollFlags::NVAL) {
+                idle_conns.swap_remove(idx);
+                continue;
             }
-            Err(_) => {
-                std::thread::sleep(Duration::from_millis(20));
+            match idle_conns[idx].stream.peek(&mut peek_buf) {
+                Ok(0) => {
+                    idle_conns.swap_remove(idx);
+                }
+                Ok(_) => {
+                    let conn = idle_conns.swap_remove(idx);
+                    let _ = conn.stream.set_nonblocking(false);
+                    enqueue_conn(conn);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => {
+                    idle_conns.swap_remove(idx);
+                }
             }
         }
     }
 
+    idle_conns.clear();
+
     drop(listener);
     shutdown_pool_and_threads(&pool, worker_handles, job_handle);
+    if let Some(ah) = admin_handle {
+        let _ = ah.join();
+    }
 
     let _ = writeln!(errors, "mo serve: stop: a signal asked the server to stop");
     let _ = errors.flush();

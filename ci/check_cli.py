@@ -169,8 +169,8 @@ def check(binary):
     mistake(["serve", good, "--port", "0", "--data", "state", "--allow-host", "a.example",
              "--allow-host", "b.example"],
             'flag may be given only once (except --only): "--allow-host"')
-    mistake(["bad\n\t\xff"], 'unknown command (expected check, run, test, format, fix, guide, emit, serve, fetch, push, replay, query, rehearse, history, diff, install, index or sandbox-run): "bad\\x0a\\x09\\xc3\\xbf"')
-    mistake([], 'expected a command: check, run, test, format, fix, guide, emit, serve, fetch, push, replay, query, rehearse, history, diff, install, index or sandbox-run')
+    mistake(["bad\n\t\xff"], 'unknown command (expected check, run, test, format, fix, guide, emit, serve, fetch, push, replay, rewind, query, rehearse, history, diff, install, index, sandbox-run, mcp, lsp or deps): "bad\\x0a\\x09\\xc3\\xbf"')
+    mistake([], 'expected a command: check, run, test, format, fix, guide, emit, serve, fetch, push, replay, rewind, query, rehearse, history, diff, install, index, sandbox-run, mcp, lsp or deps')
     mistake(["push", "main.mo"], 'usage: mo push FILE --admin-socket PATH [--base DIGEST] [--migrate Module.function] [--json]: "push"')
     mistake(["diff"], 'command needs a file: "diff"')
     mistake(["diff", good, good, good], f'diff takes one or two files: "{good}"')
@@ -250,7 +250,7 @@ def check(binary):
                              capture_output=True, timeout=30)
     assert fmt_bad.returncode == 1 and not fmt_bad.stdout and b"<stdin>" in fmt_bad.stderr, fmt_bad
     for version in ("--version", "-V"):
-        assert run(binary, [version], 0).stdout == b"mo 0.3.0\n"
+        assert run(binary, [version], 0).stdout == b"mo 0.6.1\n"
     for help_flag in ("--help", "-h"):
         top_help = run(binary, [help_flag], 0)
         assert not top_help.stderr and b"usage: mo <command>" in top_help.stdout, top_help

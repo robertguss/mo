@@ -1,0 +1,5 @@
+[package]
+name = "demo"
+
+[dependencies]
+shout = { path = "./shout", allow = [] }

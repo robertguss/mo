@@ -77,6 +77,7 @@ enum node_kind {
     K_IS,
     K_RANGE,
     K_CALL,      // callee, then arguments
+    K_RECORD_UPDATE, // record, then named field updates
     K_TYPE_ARGS, // callee, then bracketed type arguments
     K_NAMED_ARG,
     K_FIELD_ACCESS, // `x.name`

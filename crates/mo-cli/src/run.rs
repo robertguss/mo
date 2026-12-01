@@ -15,10 +15,13 @@ use mo_def::limits::{
     MO_CLI_ANCHOR_INSTRUCTIONS, MO_LIMIT_BYTECODE_SIZE, MO_LIMIT_DEFECT_TEXT_SIZE,
 };
 use mo_host::HostContext;
+use mo_host::trace::{TraceKind, TraceOutcome as RecOutcome, TraceRecorder, encode_trace};
 use mo_vm::{
     Defect, Image, Outcome, Process, find_actor_service_for_param, is_actor_service,
     render_defect_raw,
 };
+
+use sha2::{Digest, Sha256};
 
 use crate::anchors::{check_anchors, program_has_anchors};
 use crate::cli::{Cli, Command};
@@ -195,10 +198,69 @@ fn stopped_simple(
     70
 }
 
+fn trace_frames(
+    file: &mo_bytecode::BytecodeFile,
+    frames: &[mo_vm::DefectFrame],
+) -> Vec<mo_host::trace::TraceFrame> {
+    frames
+        .iter()
+        .map(|f| {
+            let (file_name, start, end) = match f.span {
+                Some((file_idx, start, end)) => (
+                    String::from_utf8_lossy(&file.files[file_idx as usize]).into_owned(),
+                    start,
+                    end,
+                ),
+                None => (String::new(), 0, 0),
+            };
+            mo_host::trace::TraceFrame {
+                function: file.function_name(f.function).to_string(),
+                file: file_name,
+                start,
+                end,
+            }
+        })
+        .collect()
+}
+
+fn write_trace_recording(dest: &[u8], entry_source: &str, bytes: &[u8], errors: &mut dyn Write) {
+    let dest_path = bytes_to_path(dest);
+    let target = if dest_path.is_dir() {
+        let stem = PathBuf::from(entry_source)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "trace".to_string());
+        let millis = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        dest_path.join(format!("{stem}-{millis}.motrace"))
+    } else {
+        dest_path.into_owned()
+    };
+    if let Err(err) = std::fs::write(&target, bytes) {
+        let _ = errors.write_all(
+            format!(
+                "mo: could not write the flight recording to {}: {}
+",
+                target.display(),
+                io_error_message(&err)
+            )
+            .as_bytes(),
+        );
+        let _ = errors.flush();
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "run wiring threads compile options, host options, and recording options through one call"
+)]
 fn run_loaded_main(
     cli: &Cli,
     image: &Image,
     main_fn: u32,
+    wire: &[u8],
     root_dir: Option<&PathBuf>,
     state_dir: Option<&PathBuf>,
     output: &mut dyn Write,
@@ -255,6 +317,8 @@ fn run_loaded_main(
         }
     }
 
+    let record_args = args.clone();
+    let record_env = env_pairs.clone();
     #[cfg(unix)]
     let host = match HostContext::stdio_with_roots(
         args,
@@ -273,21 +337,88 @@ fn run_loaded_main(
         HostContext::stdio(args, env_pairs)
     };
 
+    let recorder = cli.record.as_ref().map(|_| {
+        let mut sha = Sha256::new();
+        sha.update(wire);
+        let digest: [u8; 32] = sha.finalize().into();
+        let entry_source = String::from_utf8_lossy(cli.file(0)).into_owned();
+        TraceRecorder::new(
+            TraceKind::Main,
+            entry_source,
+            digest,
+            main_fn,
+            record_args.clone(),
+            record_env.clone(),
+            None,
+        )
+    });
+    let mut host = host;
+    if let Some(rec) = &recorder {
+        host.set_trace_recorder(rec.clone());
+    }
+    #[cfg(unix)]
+    let _display_inspector = if let Some(sock_bytes) = &cli.inspect_socket {
+        let sock_path = bytes_to_path(sock_bytes);
+        match mo_host::DisplayInspectServer::start(sock_path.as_ref()) {
+            Ok(srv) => {
+                host.set_display_inspector(srv.registry());
+                Some(srv)
+            }
+            Err(err) => {
+                let _ = writeln!(errors, "mo: {err}");
+                let _ = errors.flush();
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
     let mut process = Process::new(image, cli.limits, host);
-    match process.call_main(main_fn) {
+    let (outcome, steps) = process.call_main_counted(main_fn, Some(u64::MAX));
+    let status = match &outcome {
         Outcome::Returned(val) => {
             let status = val.as_int();
             debug_assert!((0..=255).contains(&status));
             status as i32
         }
         Outcome::Failed(defect) | Outcome::Stopped(defect) => {
-            if !write_defect(errors, Some(file), &defect) {
+            if !write_defect(errors, Some(file), defect) {
                 let _ = errors.write_all(b"mo: could not write the defect report\n");
                 let _ = errors.flush();
             }
             70
         }
+    };
+    if let (Some(rec), Some(dest)) = (&recorder, cli.record.as_ref()) {
+        let result_ty = file.functions[main_fn as usize].result_type;
+        let trace_outcome = match &outcome {
+            Outcome::Returned(val) => RecOutcome::Returned(
+                mo_heap::print::value_print_bounded(&file.types, result_ty, val, true, 1024)
+                    .unwrap_or_else(|| "<unprintable>".to_string()),
+            ),
+            Outcome::Failed(defect) => RecOutcome::Failed {
+                reason: defect.reason.clone(),
+                detail: defect.detail.clone(),
+                frames: trace_frames(file, &defect.frames),
+            },
+            Outcome::Stopped(defect) => RecOutcome::Stopped {
+                reason: defect.reason.clone(),
+                detail: defect.detail.clone(),
+                frames: trace_frames(file, &defect.frames),
+            },
+        };
+        let trace = rec.finish(trace_outcome, steps);
+        match encode_trace(&trace) {
+            Ok(bytes) => write_trace_recording(dest, &trace.entry_source, &bytes, errors),
+            Err(msg) => {
+                let _ = errors.write_all(
+                    format!("mo: could not encode the flight recording: {msg}\n").as_bytes(),
+                );
+                let _ = errors.flush();
+            }
+        }
     }
+    status
 }
 
 /// Loads and runs a precompiled `.bc` bytecode file (`src/tools/run.c:mo_run_bytecode`).
@@ -466,6 +597,7 @@ pub fn run_bytecode(
         cli,
         &image,
         main_fn,
+        &wire,
         root_dir.as_ref(),
         state_dir.as_ref(),
         output,
@@ -592,6 +724,7 @@ pub fn run_program(
         cli,
         &image,
         main_fn,
+        wire,
         root_dir.as_ref(),
         state_dir.as_ref(),
         output,

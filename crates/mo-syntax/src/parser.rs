@@ -414,6 +414,7 @@ impl<'a, 'd> Parser<'a, 'd> {
             TokenKind::Eof
             | TokenKind::Error
             | TokenKind::Nl
+            | TokenKind::With
             | TokenKind::Module
             | TokenKind::Expose
             | TokenKind::Use
@@ -1148,7 +1149,7 @@ impl<'a, 'd> Parser<'a, 'd> {
         let mut n = self.primary()?;
         while matches!(
             self.current.kind,
-            TokenKind::Dot | TokenKind::LParen | TokenKind::LBrack
+            TokenKind::Dot | TokenKind::LParen | TokenKind::LBrack | TokenKind::With
         ) {
             let start = self.tree.node(n).span;
             let step = if self.take(TokenKind::Dot) {
@@ -1186,6 +1187,45 @@ impl<'a, 'd> Parser<'a, 'd> {
                 self.depth -= 1;
                 self.expect_code = saved_code;
                 s
+            } else if self.current.kind == TokenKind::With {
+                self.enter()?;
+                let saved_code = self.expect_code;
+                self.expect_code = Some(ErrorCode::SourceConstruction);
+                let with_start = self.current.span;
+                self.expect(TokenKind::With)?;
+                self.expect(TokenKind::LBrace)?;
+                let args = self.sequence()?;
+                if self.current.kind == TokenKind::RBrace {
+                    return self.err(
+                        ErrorCode::SourceConstruction,
+                        self.current.span,
+                        "a record update changes at least one field",
+                        Some("Write one or more field updates inside the braces, as in rec with { count: 1 }."),
+                    );
+                }
+                loop {
+                    let field_start = self.current.span;
+                    let field = self.name(TokenKind::Name)?;
+                    self.expect(TokenKind::Colon)?;
+                    let val = self.expr(0)?;
+                    let arg =
+                        self.node(SyntaxKind::NamedArg, field_start, &[Some(field), Some(val)])?;
+                    self.append(args, Some(arg))?;
+                    if !self.take(TokenKind::Comma) || self.current.kind == TokenKind::RBrace {
+                        break;
+                    }
+                }
+                self.expect(TokenKind::RBrace)?;
+                self.limit(
+                    args,
+                    MO_LIMIT_FIELDS,
+                    ErrorCode::TooManyFields,
+                    "a record update has too many fields",
+                )?;
+                let s = self.node(SyntaxKind::RecordUpdate, with_start, &[Some(args)])?;
+                self.depth -= 1;
+                self.expect_code = saved_code;
+                s
             } else {
                 self.enter()?;
                 let saved_code = self.expect_code;
@@ -1195,7 +1235,13 @@ impl<'a, 'd> Parser<'a, 'd> {
                 let args = self.sequence()?;
                 if self.current.kind != TokenKind::RParen {
                     loop {
-                        let mut arg = self.expr(0)?;
+                        let mut arg = if self.current.kind == TokenKind::DotDot {
+                            let dd_start = self.current.span;
+                            self.next_tok();
+                            self.node(SyntaxKind::Rest, dd_start, &[])?
+                        } else {
+                            self.expr(0)?
+                        };
                         if self.tree.node(arg).kind == SyntaxKind::Name
                             && self.take(TokenKind::Colon)
                         {
@@ -1245,6 +1291,7 @@ impl<'a, 'd> Parser<'a, 'd> {
                         | SyntaxKind::Qualified
                         | SyntaxKind::Position
                         | SyntaxKind::FieldAccess
+                        | SyntaxKind::RecordUpdate
                 ) {
                     let base = self.tree.node(n).children[0];
                     let payload = self.tree.node(n).children[1];
@@ -1345,7 +1392,8 @@ impl<'a, 'd> Parser<'a, 'd> {
             | TokenKind::Bar
             | TokenKind::Assign
             | TokenKind::PlusEq
-            | TokenKind::MinusEq => 0,
+            | TokenKind::MinusEq
+            | TokenKind::With => 0,
         }
     }
 
@@ -1407,11 +1455,54 @@ impl<'a, 'd> Parser<'a, 'd> {
                 break;
             }
             let op = self.leaf()?;
-            let rhs = self.expr(if op_tok == TokenKind::Is {
-                10
+            let mut exit_rhs = false;
+            let rhs = if op_tok == TokenKind::Or
+                && matches!(
+                    self.current.kind,
+                    TokenKind::Return | TokenKind::Break | TokenKind::Continue
+                ) {
+                exit_rhs = true;
+                let control_start = self.current.span;
+                let control_tok = self.current.kind;
+                self.next_tok();
+                if control_tok == TokenKind::Return {
+                    let value = if !matches!(
+                        self.current.kind,
+                        TokenKind::Nl
+                            | TokenKind::Eof
+                            | TokenKind::End
+                            | TokenKind::Else
+                            | TokenKind::If
+                            | TokenKind::RParen
+                            | TokenKind::RBrack
+                            | TokenKind::RBrace
+                            | TokenKind::Comma
+                            | TokenKind::Colon
+                            | TokenKind::Implies
+                            | TokenKind::Assign
+                            | TokenKind::PlusEq
+                            | TokenKind::MinusEq
+                    ) {
+                        Some(self.expr(2)?)
+                    } else {
+                        None
+                    };
+                    self.node(SyntaxKind::Return, control_start, &[value, None])?
+                } else {
+                    let kind = if control_tok == TokenKind::Break {
+                        SyntaxKind::Break
+                    } else {
+                        SyntaxKind::Continue
+                    };
+                    self.node(kind, control_start, &[None])?
+                }
             } else {
-                level + 1
-            })?;
+                self.expr(if op_tok == TokenKind::Is {
+                    10
+                } else {
+                    level + 1
+                })?
+            };
             let n_kind = self.tree.node(n).kind;
             if level == last_level && matches!(n_kind, SyntaxKind::Binary | SyntaxKind::BinaryChain)
             {
@@ -1439,6 +1530,9 @@ impl<'a, 'd> Parser<'a, 'd> {
                 n = bin;
             }
             last_level = level;
+            if exit_rhs {
+                break;
+            }
             if matches!(level, 2 | 6 | 7) {
                 nonchain = level;
             }
@@ -1506,13 +1600,18 @@ impl<'a, 'd> Parser<'a, 'd> {
         } else if token == TokenKind::Var {
             self.next_tok();
             let v = self.name(TokenKind::Name)?;
+            let ty = if self.take(TokenKind::Colon) {
+                Some(self.parse_type()?)
+            } else {
+                None
+            };
             self.expect(TokenKind::Assign)?;
             let value = if self.current.kind == TokenKind::If {
                 self.if_expr(true)?
             } else {
                 self.expr(0)?
             };
-            self.node(SyntaxKind::Var, start, &[Some(v), Some(value)])?
+            self.node(SyntaxKind::Var, start, &[Some(v), Some(value), ty])?
         } else if matches!(
             token,
             TokenKind::Return | TokenKind::Break | TokenKind::Continue
@@ -1603,6 +1702,7 @@ impl<'a, 'd> Parser<'a, 'd> {
                 TokenKind::Struct | TokenKind::Enum | TokenKind::Test
             ) || (self.current.kind == TokenKind::Actor
                 && self.peek_next() == TokenKind::CapName)
+                || (self.is_current_word("durable") && self.peek_next() == TokenKind::Actor)
                 || (self.current.kind == TokenKind::Fn && self.peek_next() == TokenKind::Name)
             {
                 break;
@@ -1615,13 +1715,17 @@ impl<'a, 'd> Parser<'a, 'd> {
         Ok(n)
     }
 
-    fn clause_word(&mut self, word: &str) -> bool {
+    fn is_current_word(&self, word: &str) -> bool {
         let t = self.current;
         if t.kind != TokenKind::Name {
             return false;
         }
         let slice = &self.lx.source.bytes()[t.span.start as usize..t.span.end as usize];
-        if slice != word.as_bytes() {
+        slice == word.as_bytes()
+    }
+
+    fn clause_word(&mut self, word: &str) -> bool {
+        if !self.is_current_word(word) {
             return false;
         }
         self.next_tok();
@@ -2232,19 +2336,22 @@ impl<'a, 'd> Parser<'a, 'd> {
     fn declaration(&mut self, fragment: bool) -> Result<NodeId, ParseAbort> {
         let start = self.current.span;
         let token = self.current.kind;
+        let is_durable_actor =
+            self.is_current_word("durable") && self.peek_next() == TokenKind::Actor;
         if fragment && token == TokenKind::Fn && self.peek_next() == TokenKind::LParen {
             return self.statement(true);
         }
-        let nested = matches!(
-            token,
-            TokenKind::Fn
-                | TokenKind::Struct
-                | TokenKind::Enum
-                | TokenKind::Test
-                | TokenKind::Service
-                | TokenKind::Actor
-                | TokenKind::Api
-        );
+        let nested = is_durable_actor
+            || matches!(
+                token,
+                TokenKind::Fn
+                    | TokenKind::Struct
+                    | TokenKind::Enum
+                    | TokenKind::Test
+                    | TokenKind::Service
+                    | TokenKind::Actor
+                    | TokenKind::Api
+            );
         if nested {
             self.enter()?;
         }
@@ -2267,7 +2374,12 @@ impl<'a, 'd> Parser<'a, 'd> {
             self.expect(TokenKind::End)?;
             self.expect(TokenKind::Nl)?;
             self.node(block_kind, start, &[Some(clauses)])?
-        } else if token == TokenKind::Actor {
+        } else if token == TokenKind::Actor || is_durable_actor {
+            let durable_leaf = if is_durable_actor {
+                Some(self.leaf()?)
+            } else {
+                None
+            };
             let (ok, parts) = self.declaration_header(DeclHeaderKind::Actor)?;
             valid = ok;
             let clauses = self.sequence()?;
@@ -2283,7 +2395,15 @@ impl<'a, 'd> Parser<'a, 'd> {
             } else {
                 self.previous = self.current.span;
             }
-            self.node(SyntaxKind::Actor, start, &[parts[0], Some(clauses)])?
+            if durable_leaf.is_some() {
+                self.node(
+                    SyntaxKind::Actor,
+                    start,
+                    &[parts[0], Some(clauses), durable_leaf],
+                )?
+            } else {
+                self.node(SyntaxKind::Actor, start, &[parts[0], Some(clauses)])?
+            }
         } else if matches!(token, TokenKind::Struct | TokenKind::Enum) {
             let decl_kind = if token == TokenKind::Struct {
                 DeclHeaderKind::Struct
@@ -2462,8 +2582,14 @@ impl<'a, 'd> Parser<'a, 'd> {
     ) -> Result<(), ParseAbort> {
         let call_span = self.tree.node(call_id).span;
         let arg_count = self.tree.node(args_id).children.len();
+        let trailing_rest = arg_count != 0
+            && self.tree.node(args_id).children[arg_count - 1].is_some_and(|aid| {
+                self.tree.node(aid).kind == SyntaxKind::Rest
+                    && self.tree.node(aid).children.is_empty()
+            });
+        let effective_count = arg_count - usize::from(trailing_rest);
         let mut named = 0usize;
-        for i in 0..arg_count {
+        for i in 0..effective_count {
             if let Some(aid) = self.tree.node(args_id).children[i]
                 && self.tree.node(aid).kind == SyntaxKind::NamedArg
             {
@@ -2471,7 +2597,9 @@ impl<'a, 'd> Parser<'a, 'd> {
             }
         }
         if construct {
-            if arg_count == 0 || (named != arg_count && !(named == 0 && arg_count == 1)) {
+            if effective_count == 0 && !trailing_rest
+                || (named != effective_count && !(named == 0 && effective_count == 1))
+            {
                 return self.err(
                     if pattern {
                         ErrorCode::SourcePattern
@@ -2504,6 +2632,19 @@ impl<'a, 'd> Parser<'a, 'd> {
         }
         for i in 0..arg_count {
             if let Some(arg) = self.tree.node(args_id).children[i] {
+                let empty_rest = self.tree.node(arg).kind == SyntaxKind::Rest
+                    && self.tree.node(arg).children.is_empty();
+                if empty_rest {
+                    if pattern && construct && i + 1 == arg_count {
+                        continue;
+                    }
+                    return self.err(
+                        ErrorCode::SourcePattern,
+                        self.tree.node(arg).span,
+                        ".. can only end a case pattern",
+                        Some("Write elided fields as the final argument, as in User(name: n, ..)."),
+                    );
+                }
                 let target = if self.tree.node(arg).kind == SyntaxKind::NamedArg {
                     self.tree.node(arg).children.get(1).copied().flatten()
                 } else {
@@ -2634,6 +2775,14 @@ impl<'a, 'd> Parser<'a, 'd> {
                     self.validate(cid, true)?;
                 }
                 return Ok(());
+            }
+            if kind == SyntaxKind::RecordUpdate {
+                return self.err(
+                    ErrorCode::SourcePattern,
+                    span,
+                    "a pattern is a name, _, a literal, a case, a tuple or a list",
+                    Some("A pattern matches the forms listed in reference 7.3."),
+                );
             }
             let valid_ctor_call = kind == SyntaxKind::Call
                 && self.tree.node(nid).children[0].is_some_and(|c| self.is_constructor(c));

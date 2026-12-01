@@ -142,18 +142,19 @@ impl MoMap {
         }
     }
 
-    pub fn remove(&mut self, types: &TypeTable, hash_key: [u64; 2], key: &Value) -> bool {
+    pub fn remove_value(
+        &mut self,
+        types: &TypeTable,
+        hash_key: [u64; 2],
+        key: &Value,
+    ) -> Option<Value> {
         if self.active == 0 {
-            return false;
+            return None;
         }
-        let Some(hash) = value_hash(types, hash_key, self.key_type, key) else {
-            return false;
-        };
+        let hash = value_hash(types, hash_key, self.key_type, key)?;
         let (found, slot_idx) = self.find_slot(types, hash_key, hash, key);
-        let Some(entry_idx) = found else {
-            return false;
-        };
-        self.entries[entry_idx] = None;
+        let entry_idx = found?;
+        let removed = self.entries[entry_idx].take().map(|(_, _, value)| value);
         self.slots[slot_idx] = TOMBSTONE_SLOT;
         self.active -= 1;
         self.tombstones += 1;
@@ -161,7 +162,11 @@ impl MoMap {
             let want = (self.active * 2).max(8);
             self.reindex(true, want);
         }
-        true
+        removed
+    }
+
+    pub fn remove(&mut self, types: &TypeTable, hash_key: [u64; 2], key: &Value) -> bool {
+        self.remove_value(types, hash_key, key).is_some()
     }
 
     pub fn drain_values(&mut self, out: &mut Vec<Value>) {

@@ -421,6 +421,18 @@ theorem textOp_safe (op : TextOp) : PrimSafe P (.text op) := by
     simp only [List.mem_map] at hx
     obtain ⟨c, _, rfl⟩ := hx
     exact .char
+  case splitOnce =>
+    invert_args
+    simp only [Prim.eval, evalTextOp, outcomeOk_ite, outcomeOk_ok]
+    refine ⟨fun _ => trivial, fun _ => .optOf fun x hx => ?_⟩
+    obtain ⟨xy, _, rfl⟩ := Option.map_eq_some_iff.mp hx
+    exact .tuple (.cons .text (.cons .text .nil))
+  case rsplitOnce =>
+    invert_args
+    simp only [Prim.eval, evalTextOp, outcomeOk_ite, outcomeOk_ok]
+    refine ⟨fun _ => trivial, fun _ => .optOf fun x hx => ?_⟩
+    obtain ⟨xy, _, rfl⟩ := Option.map_eq_some_iff.mp hx
+    exact .tuple (.cons .text (.cons .text .nil))
   all_goals
     invert_args
     simp only [Prim.eval, evalTextOp, outcomeOk_ite, outcomeOk_ok]
@@ -626,6 +638,47 @@ theorem bytesFromI64Be_inByte (n : Int) : ∀ b ∈ bytesFromI64Be n, InByte b :
   simp only [bytesFromI64Be, List.mem_cons, List.not_mem_nil, or_false] at hb
   rcases hb with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> (unfold InByte; omega)
 
+theorem bytesFromU16Le_inByte (n : Int) : ∀ b ∈ bytesFromU16Le n, InByte b := by
+  intro b hb
+  simp only [bytesFromU16Le, List.mem_cons, List.not_mem_nil, or_false] at hb
+  rcases hb with rfl | rfl <;> (unfold InByte; omega)
+
+theorem bytesFromU32Le_inByte (n : Int) : ∀ b ∈ bytesFromU32Le n, InByte b := by
+  intro b hb
+  simp only [bytesFromU32Le, List.mem_cons, List.not_mem_nil, or_false] at hb
+  rcases hb with rfl | rfl | rfl | rfl <;> (unfold InByte; omega)
+
+theorem bytesFromI64Le_inByte (n : Int) : ∀ b ∈ bytesFromI64Le n, InByte b := by
+  intro b hb
+  exact bytesFromI64Be_inByte n b (List.mem_reverse.mp hb)
+
+theorem intOfNat_mod256_inByte (n : Nat) : InByte (Int.ofNat (n % 256)) := by
+  unfold InByte
+  have h : n % 256 < 256 := Nat.mod_lt n (by decide)
+  have hc : Int.ofNat (n % 256) = ((n % 256 : Nat) : Int) := rfl
+  rw [hc]
+  omega
+
+theorem bytesFromNat32_inByte (bits : Nat) (be : Bool) : ∀ b ∈ bytesFromNat32 bits be, InByte b := by
+  intro b hb
+  unfold bytesFromNat32 at hb
+  split at hb
+  · have hb := List.mem_reverse.mp hb
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hb
+    rcases hb with rfl | rfl | rfl | rfl <;> exact intOfNat_mod256_inByte _
+  · simp only [List.mem_cons, List.not_mem_nil, or_false] at hb
+    rcases hb with rfl | rfl | rfl | rfl <;> exact intOfNat_mod256_inByte _
+
+theorem bytesFromNat64_inByte (bits : Nat) (be : Bool) : ∀ b ∈ bytesFromNat64 bits be, InByte b := by
+  intro b hb
+  unfold bytesFromNat64 at hb
+  split at hb
+  · have hb := List.mem_reverse.mp hb
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hb
+    rcases hb with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> exact intOfNat_mod256_inByte _
+  · simp only [List.mem_cons, List.not_mem_nil, or_false] at hb
+    rcases hb with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> exact intOfNat_mod256_inByte _
+
 theorem bytesOp_safe (op : BytesOp) : PrimSafe P (.bytes op) := by
   cases op
   case slice =>
@@ -666,6 +719,46 @@ theorem bytesOp_safe (op : BytesOp) : PrimSafe P (.bytes op) := by
     invert_args
     simp only [Prim.eval, evalBytesOp, outcomeOk_ite, outcomeOk_ok]
     exact ⟨fun _ => trivial, fun _ => .bytes (bytesFromU32Be_inByte _)⟩
+  case concat =>
+    invert_args
+    rename_i w xs hxs ys hys
+    simp only [Prim.eval, evalBytesOp, outcomeOk_ok]
+    refine .bytes fun b hb => ?_
+    rcases List.mem_append.mp hb with hb | hb
+    · exact hxs b hb
+    · exact hys b hb
+  case find =>
+    invert_args
+    simp only [Prim.eval, evalBytesOp, outcomeOk_ite, outcomeOk_ok]
+    exact ⟨fun _ => trivial, fun _ => .optIntOf⟩
+  case fromU16Le =>
+    invert_args
+    simp only [Prim.eval, evalBytesOp, outcomeOk_ite, outcomeOk_ok]
+    exact ⟨fun _ => trivial, fun _ => .bytes (bytesFromU16Le_inByte _)⟩
+  case fromU32Le =>
+    invert_args
+    simp only [Prim.eval, evalBytesOp, outcomeOk_ite, outcomeOk_ok]
+    exact ⟨fun _ => trivial, fun _ => .bytes (bytesFromU32Le_inByte _)⟩
+  case fromI64Le =>
+    invert_args
+    simp only [Prim.eval, evalBytesOp, outcomeOk_ok]
+    exact .bytes (bytesFromI64Le_inByte _)
+  case fromF32Be =>
+    invert_args
+    simp only [Prim.eval, evalBytesOp, outcomeOk_ok]
+    exact .bytes (bytesFromNat32_inByte _ _)
+  case fromF32Le =>
+    invert_args
+    simp only [Prim.eval, evalBytesOp, outcomeOk_ok]
+    exact .bytes (bytesFromNat32_inByte _ _)
+  case fromF64Be =>
+    invert_args
+    simp only [Prim.eval, evalBytesOp, outcomeOk_ok]
+    exact .bytes (bytesFromNat64_inByte _ _)
+  case fromF64Le =>
+    invert_args
+    simp only [Prim.eval, evalBytesOp, outcomeOk_ok]
+    exact .bytes (bytesFromNat64_inByte _ _)
   all_goals
     invert_args
     simp only [Prim.eval, evalBytesOp, outcomeOk_ok]
@@ -685,6 +778,13 @@ theorem bytesOp_safe (op : BytesOp) : PrimSafe P (.bytes op) := by
   case compareSliceAt => exact .optOrdering
   case dotU16BeBiased => exact .optIntOf
   case dotU8Biased => exact .optIntOf
+  case u16LeAt => exact .optIntOf
+  case u32LeAt => exact .optIntOf
+  case i64LeAt => exact .optIntOf
+  case f32BeAt => exact .optFloat
+  case f32LeAt => exact .optFloat
+  case f64BeAt => exact .optFloat
+  case f64LeAt => exact .optFloat
 
 /-- The whole numbers of a range between two `Int`s are `Int`s. -/
 theorem intRange_ty {a b : Int} (ha : InInt64 a) (hb : InInt64 b) :
@@ -999,6 +1099,13 @@ theorem mapOp_safe (k t : Ty) (op : MapOp) : PrimSafe P (.map k t op) := by
     simp only [List.mem_map] at hx
     obtain ⟨e, he, rfl⟩ := hx
     exact .tuple (.cons (‹∀ e ∈ _, ValTy P e.1 k› e he) (.cons (‹∀ e ∈ _, ValTy P e.2 t› e he) .nil))
+  case take =>
+    refine .tuple (.cons ?_ (.cons ?_ .nil))
+    · exact .optOf fun x hx => by
+        obtain ⟨e, he, rfl⟩ := mapGet_mem hx
+        exact ‹∀ e ∈ _, ValTy P e.2 t› e he
+    · exact .map (fun e he => ‹∀ e ∈ _, ValTy P e.1 k› e (List.mem_filter.mp he).1)
+        (fun e he => ‹∀ e ∈ _, ValTy P e.2 t› e (List.mem_filter.mp he).1)
 
 /-! ## Sets -/
 

@@ -8,8 +8,10 @@
 //! into a standalone `mo` executable while exposing a clean library surface for
 //! Slices 3C (`mo-test`), 3D (`mo-service`), and 3E (`mo-upgrade`).
 
+mod analysis;
 pub mod anchors;
 pub mod cli;
+pub mod deps_cmd;
 pub mod execute;
 pub mod fix;
 pub mod format;
@@ -17,7 +19,11 @@ pub mod fs_util;
 pub mod identity;
 pub mod index;
 pub mod install;
+mod jsonrpc;
+pub mod lsp_cmd;
+pub mod mcp_cmd;
 pub mod render;
+pub mod rewind_cmd;
 pub mod run;
 pub mod sandbox_exec;
 pub mod test_cmd;

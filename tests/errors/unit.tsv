@@ -50,7 +50,8 @@ E1059	crates/mo-check/src/tests.rs	library discovery and import counts beyond wh
 E1060	crates/mo-check/src/tests.rs	library discovery and import counts beyond what a program can write, or an unreadable toolchain folder
 E1100	crates/mo-check/src/tests.rs	library discovery and import counts beyond what a program can write, or an unreadable toolchain folder
 E1102	crates/mo-check/src/tests.rs	library discovery and import counts beyond what a program can write, or an unreadable toolchain folder
-E1107	crates/mo-check/src/tests.rs	needs 2^28 units of checking work, set by the test directly
+E1107	crates/mo-check/src/tests.rs	needs 2^30 units of checking work, set by the test directly
+E1151	crates/mo-lower/src/tests.rs	needs 2^30 bytes of lowering allocation, set by the test directly
 E1401	crates/mo-cli/src/bin/test_cli.rs	the OS refusing the explicit source stack, raised only by fault injection
 E1053	crates/mo-core/src/tests.rs	Core scratch allocation failure, raised through the public checker with fault injection
 E1057	crates/mo-codegen/src/tests.rs	compiler output corrupted at the writer boundary, refused by the real bytecode writer

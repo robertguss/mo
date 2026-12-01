@@ -20,6 +20,7 @@ LIBRARY = "lib"  # the repository's lib/, relative to the working directory ci/c
 
 
 CASES = {
+    "deferred_acyclic": ("handler = fn() base end\nbase = 13\nfn main() : Int\nhandler() + 24\nend", 37),
     "minimum": ("fn main() : Int\nif -9223372036854775808 < 0: 19 else: 1\nend", 19),
     "sum_int_overflow": ("fn main() : Int\n[9223372036854775807, 1, -1].sum\nend",
                          ["stopped", "overflow: Int"]),
@@ -484,7 +485,9 @@ SPEC_CASES = {
 }
 
 REFUSALS = {
-    "deferred_lambda": "handler = fn() base end\nbase = 13\nfn main() : Int\nhandler() + 24\nend",
+    "deferred_lambda": "fn read_b() : Int\nb\nend\n"
+                       "a = fn() read_b() end\nb = a()\n"
+                       "fn main() : Int\na() + b\nend",
     "deferred_alias": "answer = handler()\nhandler = first\nbase = 13\n"
                       "fn first() : Int\nbase\nend\nfn main() : Int\nanswer + 24\nend",
     "deferred_self_alias": "handler = first\nfn first() : Int\nhandler()\nend\nfn main() : Int\n17\nend",

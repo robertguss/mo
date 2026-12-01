@@ -25,7 +25,7 @@ use crate::apis::{lower_apitest_run_job, lower_apitest_send, lower_apitest_start
 use crate::context::{LowerResult, UNSET_EXPR};
 use crate::cps::{BodyLowerer, ContinuationKind};
 use crate::scalar::{lower_error_text, lower_operator, lower_to_text};
-use crate::types::{lower_instance, lower_proof};
+use crate::types::{lower_ctors, lower_instance, lower_proof};
 
 pub(crate) fn lower_cps_kind(b: &BodyLowerer<'_, '_>, r: &CheckedExpression) -> SyntaxKind {
     if r.operation != TokenKind::Eof {
@@ -991,6 +991,45 @@ pub(crate) fn lower_cps_application(
         return b.p.expr_call(fname, args);
     }
 
+    if kind == SyntaxKind::RecordUpdate {
+        let result = b.lower_ty(r.ty)?;
+        let ctors = lower_ctors(b.p, result)?;
+        if ctors.len() != 1 || args.is_empty() {
+            return b.p.refuse(
+                ErrorCode::LowerUnfinished,
+                "record update without one constructor",
+            );
+        }
+        let ctor = &ctors[0];
+        let mut updates = vec![None; ctor.fields.len()];
+        for (i, &arg_e) in args.iter().enumerate().skip(1) {
+            let op_row = b.row(r.operands[i]);
+            let slot = op_row.field.unwrap_or((i - 1) as u32) as usize;
+            if slot < updates.len() {
+                updates[slot] = Some(arg_e);
+            }
+        }
+        let mut names = Vec::with_capacity(ctor.fields.len());
+        let mut con_args = Vec::with_capacity(ctor.fields.len());
+        for update in &updates {
+            let name = b.p.fresh()?;
+            names.push(name.clone());
+            con_args.push(match update {
+                Some(v) => *v,
+                None => b.p.expr_var(name)?,
+            });
+        }
+        let rebuilt = b.p.expr_con(result, ctor.name.clone(), con_args)?;
+        return b.p.alloc_expr(Expr::Case {
+            expr: args[0],
+            arms: vec![Arm {
+                ctor: ctor.name.clone(),
+                names,
+                body: rebuilt,
+            }],
+        });
+    }
+
     // 5. Constructors (user struct/enum case or built-in constructor)
     let is_user_ctor = r.symbol.is_some_and(|s| {
         let dk = b.p.program.interfaces.symbol(s).decl_kind;
@@ -1060,6 +1099,13 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Int.minutes" => Some(Prim::Int(CoreIntOp::Minutes)),
         "Int.hours" => Some(Prim::Int(CoreIntOp::Hours)),
         "Int.days" => Some(Prim::Int(CoreIntOp::Days)),
+        "Int.bit_and" => Some(Prim::Int(CoreIntOp::BitAnd)),
+        "Int.bit_or" => Some(Prim::Int(CoreIntOp::BitOr)),
+        "Int.bit_xor" => Some(Prim::Int(CoreIntOp::BitXor)),
+        "Int.bit_not" => Some(Prim::Int(CoreIntOp::BitNot)),
+        "Int.shl" => Some(Prim::Int(CoreIntOp::Shl)),
+        "Int.shr" => Some(Prim::Int(CoreIntOp::Shr)),
+        "Int.ushr" => Some(Prim::Int(CoreIntOp::Ushr)),
         // BigInt
         "BigInt.abs" => Some(Prim::Big(CoreBigOp::Abs)),
         "BigInt.min" => Some(Prim::Big(CoreBigOp::Min)),
@@ -1077,6 +1123,16 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Float.nan?" => Some(Prim::Float(CoreFloatOp::IsNan)),
         "Float.infinite?" => Some(Prim::Float(CoreFloatOp::IsInfinite)),
         "Float.to_decimal" => Some(Prim::Float(CoreFloatOp::ToDecimal)),
+        "Float.sin" => Some(Prim::Float(CoreFloatOp::Sin)),
+        "Float.cos" => Some(Prim::Float(CoreFloatOp::Cos)),
+        "Float.tan" => Some(Prim::Float(CoreFloatOp::Tan)),
+        "Float.asin" => Some(Prim::Float(CoreFloatOp::Asin)),
+        "Float.acos" => Some(Prim::Float(CoreFloatOp::Acos)),
+        "Float.atan2" => Some(Prim::Float(CoreFloatOp::Atan2)),
+        "Float.exp" => Some(Prim::Float(CoreFloatOp::Exp)),
+        "Float.ln" => Some(Prim::Float(CoreFloatOp::Ln)),
+        "Float.log10" => Some(Prim::Float(CoreFloatOp::Log10)),
+        "Float.pow" => Some(Prim::Float(CoreFloatOp::Pow)),
         // Byte
         "Byte.to_int" => Some(Prim::Byte(CoreByteOp::ToInt)),
         // Bytes
@@ -1103,6 +1159,22 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Bytes.compare_slice_at" => Some(Prim::Bytes(CoreBytesOp::CompareSliceAt)),
         "Bytes.dot_u16_be_biased" => Some(Prim::Bytes(CoreBytesOp::DotU16BeBiased)),
         "Bytes.dot_u8_biased" => Some(Prim::Bytes(CoreBytesOp::DotU8Biased)),
+        "Bytes.concat" => Some(Prim::Bytes(CoreBytesOp::Concat)),
+        "Bytes.find" => Some(Prim::Bytes(CoreBytesOp::Find)),
+        "Bytes.from_u16_le" => Some(Prim::Bytes(CoreBytesOp::FromU16Le)),
+        "Bytes.from_u32_le" => Some(Prim::Bytes(CoreBytesOp::FromU32Le)),
+        "Bytes.from_i64_le" => Some(Prim::Bytes(CoreBytesOp::FromI64Le)),
+        "Bytes.u16_le_at" => Some(Prim::Bytes(CoreBytesOp::U16LeAt)),
+        "Bytes.u32_le_at" => Some(Prim::Bytes(CoreBytesOp::U32LeAt)),
+        "Bytes.i64_le_at" => Some(Prim::Bytes(CoreBytesOp::I64LeAt)),
+        "Bytes.from_f32_be" => Some(Prim::Bytes(CoreBytesOp::FromF32Be)),
+        "Bytes.from_f32_le" => Some(Prim::Bytes(CoreBytesOp::FromF32Le)),
+        "Bytes.from_f64_be" => Some(Prim::Bytes(CoreBytesOp::FromF64Be)),
+        "Bytes.from_f64_le" => Some(Prim::Bytes(CoreBytesOp::FromF64Le)),
+        "Bytes.f32_be_at" => Some(Prim::Bytes(CoreBytesOp::F32BeAt)),
+        "Bytes.f32_le_at" => Some(Prim::Bytes(CoreBytesOp::F32LeAt)),
+        "Bytes.f64_be_at" => Some(Prim::Bytes(CoreBytesOp::F64BeAt)),
+        "Bytes.f64_le_at" => Some(Prim::Bytes(CoreBytesOp::F64LeAt)),
         // Range
         "Range.to_list" => Some(Prim::Range(CoreRangeOp::ToList)),
         "Range.contains?" => Some(Prim::Range(CoreRangeOp::Contains)),
@@ -1178,6 +1250,11 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Text.to_int" => Some(Prim::Text(CoreTextOp::ToInt)),
         "Text.to_decimal" => Some(Prim::Text(CoreTextOp::ToDecimal)),
         "Text.to_float" => Some(Prim::Text(CoreTextOp::ToFloat)),
+        "Text.find" => Some(Prim::Text(CoreTextOp::Find)),
+        "Text.rfind" => Some(Prim::Text(CoreTextOp::Rfind)),
+        "Text.split_once" => Some(Prim::Text(CoreTextOp::SplitOnce)),
+        "Text.rsplit_once" => Some(Prim::Text(CoreTextOp::RsplitOnce)),
+        "Text.slice" => Some(Prim::Text(CoreTextOp::Slice)),
         // IO capability operations
         "Console.print" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::Print))),
         "Console.error" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::PrintError))),
@@ -1191,6 +1268,7 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Console.printed" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::Printed))),
         "Console.printed_errors" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::PrintedErrors))),
         "Files.in_memory" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FilesInMemory))),
+        "Files.crash" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FilesCrash))),
         "Files.read_only" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ReadOnly))),
         "Files.read_text" => Some(Prim::Io(IoOp::ReadText { ro: false })),
         "Files.write_text" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::WriteText))),
@@ -1211,12 +1289,14 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Clock.now" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::Now))),
         "Clock.sleep" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::Sleep))),
         "Clock.fixed" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ClockFixed))),
+        "Clock.with_jitter" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ClockWithJitter))),
         "Random.int" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::RandomInt))),
         "Random.seeded" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::RandomSeeded))),
         "Network.connect" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::Connect))),
         "Network.connect_secure" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ConnectSecure))),
         "Network.allow_hosts" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::AllowHosts))),
         "Network.fake" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::NetworkFake))),
+        "Network.with_chaos" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::NetworkWithChaos))),
         "Network.fake_scripted_raw" => Some(Prim::Io(IoOp::Nullary(
             CoreIoNullaryOp::NetworkFakeScripted,
         ))),
@@ -1227,9 +1307,11 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Connection.receive" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::Receive))),
         "Sqlite.open" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SqliteOpen))),
         "Sqlite.fake" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SqliteFake))),
+        "Sqlite.with_chaos" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SqliteWithChaos))),
         "Sqlite.run" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SqliteRun))),
         "Sqlite.query" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SqliteQuery))),
         "Sqlite.execute_raw" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SqliteExecuteRaw))),
+        "Sqlite.exec_batch" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SqliteExecBatch))),
         "Sqlite.stats_raw" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SqliteStatsRaw))),
         "Sqlite.reset_stats_raw" => Some(Prim::Io(IoOp::Nullary(
             CoreIoNullaryOp::SqliteResetStatsRaw,
@@ -1345,6 +1427,7 @@ fn match_map_op(native: &str) -> Option<CoreMapNullaryOp> {
         "Map.keys" => Some(CoreMapNullaryOp::Keys),
         "Map.values" => Some(CoreMapNullaryOp::Values),
         "Map.entries" => Some(CoreMapNullaryOp::Entries),
+        "Map.take" => Some(CoreMapNullaryOp::Take),
         _ => None,
     }
 }

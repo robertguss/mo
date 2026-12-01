@@ -250,6 +250,8 @@
     X(1109, TOO_MANY_SERVICE_PROMISES, NULL)                                                       \
     /* A mo.toml package manifest is malformed, unreadable, circular or ambiguous. */              \
     X(1110, PACKAGE_MANIFEST, NULL)                                                                \
+    /* A dependency's code uses a capability its mo.toml entry does not allow. */                  \
+    X(1111, CAPABILITY_CEILING, NULL)                                                              \
     /* A checked form not yet implemented by lowering. */                                          \
     X(1150, LOWER_UNFINISHED, NULL)                                                                \
     /* The caller's lowering arena has no room. */                                                 \

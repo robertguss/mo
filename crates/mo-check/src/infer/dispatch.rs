@@ -2,7 +2,7 @@
 //! deferred constraint solving, and anchor input matching (`src/check/infer-dispatch.c` parity).
 
 use mo_def::ErrorCode;
-use mo_syntax::{NodeId, TokenKind};
+use mo_syntax::{NodeId, SyntaxKind, TokenKind};
 
 use crate::checked::CheckedOr;
 use crate::types::SourceTypeKind;
@@ -406,7 +406,34 @@ impl<'a> InferState<'a> {
             }
             let option = self.named(r, "Option");
             if !option && self.named(r, "Result") {
-                return self.or_result(r);
+                let control_exit = graph_opt.is_some_and(|gid| {
+                    self.emitted[gid.index()]
+                        .operands
+                        .get(1)
+                        .copied()
+                        .flatten()
+                        .and_then(|note| self.notes[note.index()].syntax)
+                        .is_some_and(|syn| {
+                            matches!(
+                                self.node(syn).kind,
+                                SyntaxKind::Return | SyntaxKind::Break | SyntaxKind::Continue
+                            )
+                        })
+                });
+                if !control_exit {
+                    return self.or_result(r);
+                }
+                let Some(payload) = self.argument(r, 0) else {
+                    return false;
+                };
+                if !self.unify(value_ty, payload, 0) || !self.unify(fallback, payload, 0) {
+                    return false;
+                }
+                if let Some(gid) = graph_opt {
+                    self.emitted[gid.index()].or_kind = CheckedOr::Result;
+                }
+                self.failures[fid.index()].solved = true;
+                return true;
             }
             let expected_val = if option {
                 let Some(a0) = self.argument(r, 0) else {

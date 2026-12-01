@@ -220,3 +220,47 @@ test "inside another value's text form, a text is quoted and escaped"
   assert ["a \"b\""].to_text == "[\"a \\\"b\\\"\"]"
   assert Some("x\n").to_text == "Some(\"x\\n\")"
 end
+
+test "find and rfind give character indexes"
+  assert "abcabc".find("bc") == Some(1)
+  assert "abcabc".rfind("bc") == Some(4)
+  assert "abc".find("x") == None
+  assert "abc".rfind("x") == None
+  assert "abc".find("") == Some(0)
+  assert "abc".rfind("") == Some(3)
+  assert "café".find("é") == Some(3)
+  assert "a\u{1F600}b\u{1F600}".rfind("\u{1F600}") == Some(3)
+end
+
+test "split_once and rsplit_once split around one separator"
+  assert "a=b=c".split_once("=") == Some(("a", "b=c"))
+  assert "a=b=c".rsplit_once("=") == Some(("a=b", "c"))
+  assert "abc".split_once("x") == None
+  assert "abc".rsplit_once("x") == None
+  assert "=a".split_once("=") == Some(("", "a"))
+  assert "a=".rsplit_once("=") == Some(("a", ""))
+  assert "café=🙂".split_once("=") == Some(("café", "🙂"))
+end
+
+test "slice uses character indexes and clamps the end"
+  assert "abcdef".slice(1, 4) == "bcd"
+  assert "abcdef".slice(4, 99) == "ef"
+  assert "abcdef".slice(99, 100) == ""
+  assert "abcdef".slice(4, 2) == ""
+  assert "café".slice(0, 3) == "caf"
+  assert "café".slice(3, 4) == "é"
+  assert "a\u{1F600}b".slice(1, 2) == "\u{1F600}"
+  assert "a\u{1F600}b".slice(2, 99) == "b"
+end
+
+test "slice leaves shared text intact and can consume uniquely owned text"
+  shared = "abcdef"
+  alias = shared
+  assert shared.slice(1, 4) == "bcd"
+  assert shared == "abcdef"
+  assert alias == "abcdef"
+
+  unique = "  abcdef  ".trim
+  assert unique.slice(2, 5) == "cde"
+  assert unique.slice(5, 2) == ""
+end

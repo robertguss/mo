@@ -35,6 +35,18 @@ pub fn is_capability_name(name: &str) -> bool {
     CAPABILITY_NAMES.contains(&name)
 }
 
+#[must_use]
+pub fn capability_allowed<S: AsRef<str>>(allowed: &[S], capability: &str) -> bool {
+    let opener = match capability {
+        "Connection" => "Network",
+        "ReadFiles" => "Files",
+        other => other.split('.').next().unwrap_or(other),
+    };
+    allowed
+        .iter()
+        .any(|name| name.as_ref() == capability || name.as_ref() == opener)
+}
+
 /// Built-in types always in scope and their generic arity (`src/check/signatures.c:mo_builtin_type`).
 pub const BUILTIN_TYPES: [(&str, u32); 37] = [
     ("Bool", 0),

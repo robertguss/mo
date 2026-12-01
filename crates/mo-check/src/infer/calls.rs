@@ -447,6 +447,217 @@ impl<'a> InferState<'a> {
         out
     }
 
+    pub(crate) fn infer_record_update(
+        &mut self,
+        base: InferValue,
+        args: NodeId,
+        expected: Option<TermId>,
+    ) -> InferValue {
+        let Some(base_ty) = base.ty else {
+            return InferValue::none();
+        };
+        let root = self.root(base_ty);
+        let (variable, kind, owner, arity) = {
+            let t = &self.terms[root.index()];
+            (t.variable, t.shape.kind, t.shape.owner, t.shape.arity)
+        };
+        let invalid = |p: &mut Self| {
+            let span = p.node(args).span;
+            let _ = p.problem(
+                ErrorCode::DataArguments,
+                span,
+                "with updates a record value",
+                Some(
+                    "A functional record update applies to a visible record type (reference 4.1).",
+                ),
+                None,
+            );
+        };
+        if variable || kind != SourceTypeKind::Named {
+            invalid(self);
+            return InferValue::none();
+        }
+        let Some(owner_sym) = owner.as_source() else {
+            invalid(self);
+            return InferValue::none();
+        };
+        if self.interfaces.symbol(owner_sym).decl_kind != SyntaxKind::Struct {
+            invalid(self);
+            return InferValue::none();
+        }
+        let Some(data_id) = self.data_type(owner_sym) else {
+            invalid(self);
+            return InferValue::none();
+        };
+        if !self.visible_data(owner_sym) {
+            return InferValue::none();
+        }
+        if let Some(exp) = expected
+            && !self.unify_as(base_ty, exp, Some(ErrorCode::TypeMismatch))
+        {
+            return InferValue::none();
+        }
+        let (data_sym, data_ty, field_count) = {
+            let d = &self.signatures.data[data_id.index()];
+            (d.symbol, d.ty, d.fields.len())
+        };
+        let mut parameters = [None; 26];
+        let owner_arg_types = self.signatures.types.get(data_ty).arguments.clone();
+        for (i, param_ty) in owner_arg_types.iter().enumerate().take(arity) {
+            let pt = self.signatures.types.get(*param_ty);
+            if pt.kind == SourceTypeKind::Parameter
+                && pt.name.len() == 1
+                && pt.name.as_bytes()[0].is_ascii_uppercase()
+            {
+                let letter = (pt.name.as_bytes()[0] - b'A') as usize;
+                parameters[letter] = self.argument(root, i);
+            }
+        }
+        let arg_children = self.node(args).children.clone();
+        let arg_count = arg_children.len();
+        if !self.charge_arena(field_count, 1)
+            || !self.charge_arena(arg_count, SIZEOF_PTR)
+            || !self.charge_arena(arg_count, 16)
+        {
+            return InferValue::none();
+        }
+        let mut seen = vec![false; field_count];
+        let mut selected: Vec<(u32, TypeId)> = Vec::with_capacity(arg_count);
+        for ch in &arg_children {
+            let Some(arg_nid) = *ch else {
+                return InferValue::none();
+            };
+            let matched = if self.node(arg_nid).kind == SyntaxKind::NamedArg {
+                self.node(arg_nid)
+                    .children
+                    .first()
+                    .copied()
+                    .flatten()
+                    .and_then(|fname| {
+                        let bytes = self.node_text(fname);
+                        self.signatures.data[data_id.index()]
+                            .find_field(bytes)
+                            .map(|f| (f.index, f.ty, f.name_span))
+                    })
+            } else {
+                None
+            };
+            let Some((fidx, fty, fspan)) = matched else {
+                let span = self.node(arg_nid).span;
+                let decl_span = self.interfaces.symbol(data_sym).name_span;
+                let _ = self.problem(
+                    ErrorCode::DataArguments,
+                    span,
+                    "a supplied field doesn't match the record",
+                    Some("A record update names existing fields of the record, each at most once."),
+                    Some(decl_span),
+                );
+                return InferValue::none();
+            };
+            if seen[fidx as usize] {
+                let span = self.node(arg_nid).span;
+                let _ = self.problem(
+                    ErrorCode::DataArguments,
+                    span,
+                    "a supplied field doesn't match the record",
+                    Some("A record update names existing fields of the record, each at most once."),
+                    fspan,
+                );
+                return InferValue::none();
+            }
+            seen[fidx as usize] = true;
+            selected.push((fidx, fty));
+        }
+        let mut out = self.graph(
+            InferValue {
+                ty: Some(base_ty),
+                symbol: Some(data_sym),
+                never: base.never,
+                ..InferValue::default()
+            },
+            arg_count + 1,
+        );
+        if out.ty.is_none() {
+            return out;
+        }
+        if let Some(gid) = out.graph {
+            let g = &mut self.emitted[gid.index()];
+            g.generic = Some(data_ty);
+            g.instantiated = Some(base_ty);
+            g.operands[0] = base.note;
+        }
+        let mut ranges = vec![
+            NoteRange {
+                first: None,
+                last: None,
+            };
+            arg_count
+        ];
+        let mut never = base.never;
+        let before = self.notes_tail;
+        for pass in 0..2 {
+            for (i, ch) in arg_children.iter().enumerate() {
+                let Some(arg_nid) = *ch else {
+                    return InferValue::none();
+                };
+                let Some(value_nid) = self.node(arg_nid).children.get(1).copied().flatten() else {
+                    return InferValue::none();
+                };
+                if self.is_lambda_argument(value_nid) != (pass != 0) {
+                    continue;
+                }
+                let (fidx, fty) = selected[i];
+                let Some(wanted) = self.annotation(fty, Some(&mut parameters), 0) else {
+                    return InferValue::none();
+                };
+                let previous = self.notes_tail;
+                let mut v = self.infer_as(value_nid, Some(wanted), Some(ErrorCode::ArgumentType));
+                if v.ty.is_none() {
+                    return InferValue::none();
+                }
+                if let Some(tail) = self.notes_tail {
+                    self.notes[tail.index()].field_index = Some(fidx);
+                }
+                if self.checked {
+                    let supplied = self.graph(
+                        InferValue {
+                            ty: v.ty,
+                            never: v.never,
+                            ..InferValue::default()
+                        },
+                        1,
+                    );
+                    if supplied.ty.is_none() {
+                        return supplied;
+                    }
+                    if let Some(sgid) = supplied.graph {
+                        self.emitted[sgid.index()].field = Some(fidx);
+                        self.emitted[sgid.index()].operands[0] = v.note;
+                    }
+                    if !self.record_syntax(arg_nid, supplied) {
+                        return InferValue::none();
+                    }
+                    v.note = self.notes_tail;
+                    if let Some(gid) = out.graph {
+                        self.emitted[gid.index()].operands[i + 1] = v.note;
+                    }
+                }
+                let first = match previous {
+                    None => self.notes_head,
+                    Some(prev) => self.notes[prev.index()].next,
+                };
+                ranges[i] = NoteRange {
+                    first,
+                    last: self.notes_tail,
+                };
+                never = never || v.never;
+            }
+        }
+        self.order_notes(before, &ranges);
+        out.never = never;
+        out
+    }
+
     pub(crate) fn ability_function(&mut self, receiver: InferValue, name: NodeId) -> InferValue {
         let Some(recv_ty) = receiver.ty else {
             return InferValue::none();
@@ -2718,7 +2929,19 @@ impl<'a> InferState<'a> {
         let a_root = self.root(a_ty);
         if op == TokenKind::Or && self.terms[a_root.index()].variable {
             let span = self.span;
-            let fallback = self.infer_expression(right, expected);
+            let control_exit = matches!(
+                self.node(right).kind,
+                SyntaxKind::Return | SyntaxKind::Break | SyntaxKind::Continue
+            );
+            let fallback_expected = if control_exit && expected.is_none() {
+                match self.fresh(0) {
+                    Some(f) => Some(f),
+                    None => return InferValue::none(),
+                }
+            } else {
+                expected
+            };
+            let fallback = self.infer_expression(right, fallback_expected);
             let Some(fb_ty) = fallback.ty else {
                 return InferValue::none();
             };
@@ -2790,8 +3013,42 @@ impl<'a> InferState<'a> {
             return out;
         }
         if op == TokenKind::Or && self.named(a_ty, "Result") {
-            let _ = self.or_result(a_ty);
-            return InferValue::none();
+            let control_exit = matches!(
+                self.node(right).kind,
+                SyntaxKind::Return | SyntaxKind::Break | SyntaxKind::Continue
+            );
+            if !control_exit {
+                let _ = self.or_result(a_ty);
+                return InferValue::none();
+            }
+            let Some(payload) = self.argument(a_ty, 0) else {
+                return InferValue::none();
+            };
+            if let Some(exp) = expected
+                && !self.unify_as(payload, exp, self.node_expectation)
+            {
+                return InferValue::none();
+            }
+            let fallback = self.infer_expression(right, Some(payload));
+            if fallback.ty.is_none() {
+                return fallback;
+            }
+            let out = self.graph(
+                InferValue {
+                    ty: Some(payload),
+                    never: a.never,
+                    ..InferValue::default()
+                },
+                2,
+            );
+            if let Some(gid) = out.graph {
+                let g = &mut self.emitted[gid.index()];
+                g.operands[0] = a.note;
+                g.operands[1] = fallback.note;
+                g.operation = TokenKind::Or;
+                g.or_kind = CheckedOr::Result;
+            }
+            return out;
         }
         let operand = if logical {
             self.native("Bool", 0)

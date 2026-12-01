@@ -33,7 +33,7 @@
 (type_identifier) @type
 
 ((type_identifier) @type.builtin
-  (#match? @type.builtin "^(Bool|Int|BigInt|Byte|Decimal|Float|Text|Char|Bytes|Unit|List|Map|Set|Range|Time|Duration|Option|Result|Ordering|Args|Env|Console|Files|ReadFiles|FileError|Entry|EntryKind|Simulation|SimulationError|Clock|Random|Network|Connection|NetworkError|Sqlite|SqliteError|Command|Actor|Order|Json|Http|Api|ApiTest|Unicode16)$"))
+  (#match? @type.builtin "^(Bool|Int|BigInt|Byte|Decimal|Float|Text|Char|Bytes|Unit|List|Map|Set|Range|Time|Duration|Option|Result|Ordering|Args|Env|Console|Files|ReadFiles|FileError|Entry|EntryKind|Simulation|SimulationError|Clock|Random|Network|Connection|NetworkError|Sqlite|SqliteError|Command|Actor|Order|Json|Http|Api|ApiTest|Unicode16|SecureRandom|Crypto|Date|Display|BytesBuilder|Inspect|InspectView)$"))
 
 ((type_identifier) @constructor
   (#match? @constructor "^(Some|None|Ok|Error|Less|Equal|Greater|NotFound|NotAllowed|NotText|Failed|File|Folder|Link|Other|ServiceDown|ToolFailed)$"))
@@ -59,6 +59,7 @@
   name: (type_identifier) @type)
 
 (actor_declaration
+  "durable"? @keyword
   "actor" @keyword
   name: (type_identifier) @type)
 
@@ -101,6 +102,9 @@
   "auth"
   "via"
   "status"
+  "static"
+  "job"
+  "scope"
 ] @keyword
 
 (http_method) @keyword
@@ -109,11 +113,20 @@
   handler: (identifier) @function)
 
 (auth_clause
-  handler: (identifier) @function)
+  handler: (api_handler (identifier) @function))
+
+(job_clause
+  handler: (api_handler (identifier) @function))
+
+(static_clause
+  prefix: (string) @string.special)
+
+(scope_clause
+  prefix: (string) @string.special)
 
 (route_clause
   path: (string) @string.special
-  handler: (identifier) @function)
+  handler: (api_handler (identifier) @function))
 
 ; Specifications and tests
 [
@@ -132,6 +145,7 @@
   "struct"
   "enum"
   "var"
+  "with"
   "where"
   "if"
   "else"

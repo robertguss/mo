@@ -89,6 +89,35 @@ fn check_and_lower(source: &str, with_lib: bool, tests_mode: bool) -> (Option<St
     (Some(printed), diags)
 }
 
+fn check_lower_compile_and_run(source: &str) -> i64 {
+    let mut sources = SourceMap::new();
+    let mut diags = DiagBag::new();
+    let _ = sources
+        .add_bytes(b"main.mo".to_vec(), source.as_bytes().to_vec())
+        .expect("add source");
+    let modules = load_program_sources(&mut sources, None, &mut diags).expect("load");
+    let checked = check_program(Some(&sources), modules, &mut diags).expect("check");
+    let lowered = lower_services(&checked, Some(&sources), &mut diags).expect("lower");
+    let bytes = mo_codegen::compile(&lowered.arena, &lowered.program, &mut diags).expect("compile");
+    assert!(!diags.has_any(), "unexpected diags: {:?}", diags.items());
+    let file = mo_bytecode::load(&bytes).expect("bytecode verifies");
+    let image = mo_vm::Image::init(file, mo_vm::Limits::default()).expect("image init");
+    let entry = image.find_main_entry().expect("main entry");
+    let mut process = mo_vm::Process::new(
+        &image,
+        mo_vm::Limits::default(),
+        mo_host::HostContext::stdio(Vec::new(), Vec::new()),
+    );
+    let outcome = process.call(entry, Vec::new());
+    let returned = match outcome {
+        mo_vm::Outcome::Returned(value) => Ok(value.as_int()),
+        mo_vm::Outcome::Failed(defect) | mo_vm::Outcome::Stopped(defect) => {
+            Err(mo_vm::render_defect(image.file(), &defect))
+        }
+    };
+    returned.expect("VM did not return")
+}
+
 #[test]
 fn lowers_simple_main_and_validates_in_mo_core() {
     let src = "module Main\n\nfn main() : Int\n  40 + 2\nend\n";
@@ -273,8 +302,8 @@ end
 }
 
 #[test]
-fn rejects_e1150_deferred_constant_forward_global() {
-    let src = "module Main\n\nhandler = fn() base end\n\nbase = 13\n\nfn main() : Int\n  handler()\nend\n";
+fn rejects_e1150_cyclic_deferred_constant_global() {
+    let src = "module Main\n\nfn call_a() : Int\n  a()\nend\n\nfn read_b() : Int\n  b\nend\n\na = fn() read_b() end\nb = call_a()\n\nfn main() : Int\n  a() + b\nend\n";
     let (core, diags) = check_and_lower(src, false, false);
     assert!(core.is_none());
     assert_eq!(diags.items().len(), 1);
@@ -283,6 +312,18 @@ fn rejects_e1150_deferred_constant_forward_global() {
         diags.items()[0].message.as_str_lossy(),
         "this constant's deferred function needs globals not yet initialized"
     );
+}
+
+#[test]
+fn runs_acyclic_deferred_constant_reads() {
+    let direct = "module Main\n\nhandler = fn() base end\n\nbase = 13\n\nfn main() : Int\n  handler() + base\nend\n";
+    assert_eq!(check_lower_compile_and_run(direct), 26);
+
+    let through_helper = "module Main\n\nf = fn() helper() end\n\nfn helper() : Int\n  base\nend\n\nbase = 13\n\nfn main() : Int\n  f()\nend\n";
+    assert_eq!(check_lower_compile_and_run(through_helper), 13);
+
+    let higher_order = "module Main\n\nhandler = fn() runner(fn() base end) end\n\nfn runner(action: fn() : Int) : Int\n  action()\nend\n\nbase = 13\n\nfn main() : Int\n  handler()\nend\n";
+    assert_eq!(check_lower_compile_and_run(higher_order), 13);
 }
 
 #[test]

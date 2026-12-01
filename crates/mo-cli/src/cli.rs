@@ -7,8 +7,8 @@ use std::path::Path;
 
 use mo_def::limits::{
     MO_CLI_ARGUMENT_BYTES, MO_CLI_ARGUMENT_SIZE, MO_CLI_ARGUMENTS, MO_DOOR_PLAN_INPUTS,
-    MO_DOOR_PLAN_SEQUENCES, MO_LIMIT_API_WORKERS, MO_LIMIT_API_WORKERS_MAX, MO_LIMIT_CHECK_WALL_US,
-    MO_LIMIT_INSTALL_NAME, MO_LIMIT_QUERY_WORK, MO_LIMIT_TEST_JOBS,
+    MO_DOOR_PLAN_SEQUENCES, MO_LIMIT_API_WORKERS, MO_LIMIT_API_WORKERS_MAX, MO_LIMIT_CHAOS_RUNS,
+    MO_LIMIT_CHECK_WALL_US, MO_LIMIT_INSTALL_NAME, MO_LIMIT_QUERY_WORK, MO_LIMIT_TEST_JOBS,
 };
 use mo_vm::Limits;
 use thiserror::Error;
@@ -39,6 +39,10 @@ pub enum Command {
     SandboxRun = 17,
     Version = 18,
     Help = 19,
+    Rewind = 20,
+    Mcp = 21,
+    Lsp = 22,
+    Deps = 23,
 }
 
 impl Command {
@@ -54,6 +58,7 @@ impl Command {
             Self::Test => Some("test"),
             Self::Replay => Some("replay"),
             Self::Rehearse => Some("rehearse"),
+            Self::Rewind => Some("rewind"),
             Self::Query => Some("query"),
             Self::History => Some("history"),
             Self::Diff => Some("diff"),
@@ -68,6 +73,9 @@ impl Command {
             | Self::Install
             | Self::Index
             | Self::SandboxRun
+            | Self::Mcp
+            | Self::Lsp
+            | Self::Deps
             | Self::Version
             | Self::Help => None,
         }
@@ -95,6 +103,10 @@ impl Command {
             Self::Install => "install",
             Self::Index => "index",
             Self::SandboxRun => "sandbox-run",
+            Self::Rewind => "rewind",
+            Self::Mcp => "mcp",
+            Self::Lsp => "lsp",
+            Self::Deps => "deps",
             Self::Version => "--version",
             Self::Help => "--help",
         }
@@ -168,6 +180,7 @@ pub struct Cli {
     pub install_standalone: bool,
     pub install_icon: Option<Vec<u8>>,
     pub stdin_mode: bool,
+    pub update: bool,
     pub emit_tests: bool,
     pub read_only: bool,
     pub allow_hosts: Option<Vec<u8>>,
@@ -177,6 +190,18 @@ pub struct Cli {
     pub files: Vec<Vec<u8>>,
     pub function: Option<Vec<u8>>,
     pub arguments: Vec<Vec<u8>>,
+    pub record: Option<Vec<u8>>,
+    pub to_test: bool,
+    pub mcp: bool,
+    pub rewind_step: Option<u64>,
+    pub rewind_back: Option<u64>,
+    pub watch_var: Option<Vec<u8>>,
+    pub inspect_expr: Option<Vec<u8>>,
+    pub chaos: bool,
+    pub seed: Option<u64>,
+    pub chaos_runs: Option<u32>,
+    pub inspector: bool,
+    pub inspect_socket: Option<Vec<u8>>,
 }
 
 impl Default for Cli {
@@ -234,6 +259,7 @@ impl Default for Cli {
             install_standalone: false,
             install_icon: None,
             stdin_mode: false,
+            update: false,
             emit_tests: false,
             read_only: false,
             allow_hosts: None,
@@ -243,6 +269,18 @@ impl Default for Cli {
             files: Vec::new(),
             function: None,
             arguments: Vec::new(),
+            record: None,
+            to_test: false,
+            mcp: false,
+            rewind_step: None,
+            rewind_back: None,
+            watch_var: None,
+            inspect_expr: None,
+            chaos: false,
+            seed: None,
+            chaos_runs: None,
+            inspector: false,
+            inspect_socket: None,
         }
     }
 }
@@ -409,6 +447,18 @@ fn parse_number(text: &[u8], bytes: bool, maximum: u64) -> Option<u64> {
     Some(value * scale)
 }
 
+/// Non-negative decimal integer parser (allows zero, unlike [`parse_number`]).
+fn parse_nonnegative(text: &[u8]) -> Option<u64> {
+    if text.is_empty() || !text.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut value = 0u64;
+    for &b in text {
+        value = value.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    Some(value)
+}
+
 fn parse_port(text: &[u8]) -> Option<u16> {
     if text.is_empty() {
         return None;
@@ -549,6 +599,7 @@ enum FlagId {
     Name,
     BinDir,
     Stdin,
+    Update,
     Bind,
     Workers,
     Watch,
@@ -563,11 +614,23 @@ enum FlagId {
     App,
     Standalone,
     Icon,
+    Record,
+    ToTest,
+    Mcp,
+    Step,
+    Back,
+    WatchVar,
+    Inspect,
+    Chaos,
+    Seed,
+    ChaosRuns,
+    Inspector,
+    InspectSocket,
 }
 
 impl FlagId {
-    const fn bit(self) -> u64 {
-        1u64 << (self as u8)
+    const fn bit(self) -> u128 {
+        1u128 << (self as u8)
     }
 }
 
@@ -621,6 +684,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
             Command::Diff,
             Command::Index,
             Command::SandboxRun,
+            Command::Rewind,
         ]),
     },
     FlagSpec {
@@ -720,13 +784,121 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         commands: cmd_mask(&[Command::Test]),
     },
     FlagSpec {
+        id: FlagId::Chaos,
+        name: b"--chaos",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Test]),
+    },
+    FlagSpec {
+        id: FlagId::Seed,
+        name: b"--seed",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Text,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Test]),
+    },
+    FlagSpec {
+        id: FlagId::ChaosRuns,
+        name: b"--chaos-runs",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Count,
+        maximum: MO_LIMIT_CHAOS_RUNS,
+        commands: cmd_mask(&[Command::Test]),
+    },
+    FlagSpec {
         id: FlagId::Output,
         name: b"-o",
         prefix: false,
         repeated: false,
         value: FlagValue::Text,
         maximum: 0,
-        commands: cmd_mask(&[Command::Emit]),
+        commands: cmd_mask(&[Command::Emit, Command::Replay]),
+    },
+    FlagSpec {
+        id: FlagId::Record,
+        name: b"--record",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Text,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Run, Command::Serve]),
+    },
+    FlagSpec {
+        id: FlagId::ToTest,
+        name: b"--to-test",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Replay]),
+    },
+    FlagSpec {
+        id: FlagId::Mcp,
+        name: b"--mcp",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Rewind]),
+    },
+    FlagSpec {
+        id: FlagId::Step,
+        name: b"--step",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Text,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Rewind]),
+    },
+    FlagSpec {
+        id: FlagId::Back,
+        name: b"--back",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Text,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Rewind]),
+    },
+    FlagSpec {
+        id: FlagId::WatchVar,
+        name: b"--watch-var",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Text,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Rewind]),
+    },
+    FlagSpec {
+        id: FlagId::Inspect,
+        name: b"--inspect",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Text,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Rewind]),
+    },
+    FlagSpec {
+        id: FlagId::Inspector,
+        name: b"--inspector",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Serve]),
+    },
+    FlagSpec {
+        id: FlagId::InspectSocket,
+        name: b"--inspect-socket",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Text,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Run]),
     },
     FlagSpec {
         id: FlagId::Port,
@@ -789,7 +961,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         repeated: false,
         value: FlagValue::Text,
         maximum: 0,
-        commands: cmd_mask(&[Command::Replay]),
+        commands: cmd_mask(&[Command::Replay, Command::Rewind]),
     },
     FlagSpec {
         id: FlagId::Recover,
@@ -988,7 +1160,10 @@ const FLAGS_TABLE: &[FlagSpec] = &[
             Command::Diff,
             Command::Install,
             Command::Index,
+            Command::Rewind,
             Command::SandboxRun,
+            Command::Mcp,
+            Command::Lsp,
         ]),
     },
     FlagSpec {
@@ -1062,6 +1237,15 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Format]),
+    },
+    FlagSpec {
+        id: FlagId::Update,
+        name: b"--update",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Deps]),
     },
     FlagSpec {
         id: FlagId::Bind,
@@ -1171,6 +1355,7 @@ fn set_flag(
         FlagId::Standalone => out.install_standalone = true,
         FlagId::Icon => out.install_icon = op_bytes(),
         FlagId::Stdin => out.stdin_mode = true,
+        FlagId::Update => out.update = true,
         FlagId::Bind => {
             if !is_valid_ipv4(op_slice) {
                 return Err(refuse(
@@ -1193,6 +1378,8 @@ fn set_flag(
             out.has_workers = true;
         }
         FlagId::Watch => out.watch = true,
+        FlagId::Inspector => out.inspector = true,
+        FlagId::InspectSocket => out.inspect_socket = op_bytes(),
         FlagId::ReadyFile => out.ready_file = op_bytes(),
         FlagId::Tests => out.emit_tests = true,
         FlagId::Strength => out.strength = op_bytes(),
@@ -1220,7 +1407,44 @@ fn set_flag(
         FlagId::MaxHeap => out.limits.heap_size = n as usize,
         FlagId::Calls => out.calls = n as u32,
         FlagId::Seconds => out.seconds = n as u32,
+        FlagId::Chaos => out.chaos = true,
+        FlagId::Seed => {
+            let Some(seed) = parse_nonnegative(op_slice) else {
+                return Err(refuse(
+                    "seed must be a non-negative decimal integer",
+                    Some(arg),
+                    operand,
+                ));
+            };
+            out.seed = Some(seed);
+        }
+        FlagId::ChaosRuns => out.chaos_runs = Some(n as u32),
         FlagId::Jobs => out.jobs = n as u32,
+        FlagId::Record => out.record = op_bytes(),
+        FlagId::ToTest => out.to_test = true,
+        FlagId::Mcp => out.mcp = true,
+        FlagId::Step => {
+            let Some(step) = parse_nonnegative(op_slice) else {
+                return Err(refuse(
+                    "step must be a non-negative decimal integer",
+                    Some(arg),
+                    operand,
+                ));
+            };
+            out.rewind_step = Some(step);
+        }
+        FlagId::Back => {
+            let Some(back) = parse_nonnegative(op_slice) else {
+                return Err(refuse(
+                    "back must be a non-negative decimal integer",
+                    Some(arg),
+                    operand,
+                ));
+            };
+            out.rewind_back = Some(back);
+        }
+        FlagId::WatchVar => out.watch_var = op_bytes(),
+        FlagId::Inspect => out.inspect_expr = op_bytes(),
         FlagId::Output => out.output = op_bytes(),
         FlagId::Port => {
             let Some(port) = parse_port(op_slice) else {
@@ -1276,7 +1500,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     if argv.len() < 2 {
         return Err(refuse(
             "expected a command: check, run, test, format, fix, guide, emit, serve, \
-             fetch, push, replay, query, rehearse, history, diff, install, index or sandbox-run",
+             fetch, push, replay, rewind, query, rehearse, history, diff, install, index, sandbox-run, mcp, lsp or deps",
             None,
             None,
         ));
@@ -1379,6 +1603,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
         (b"emit", Command::Emit),
         (b"serve", Command::Serve),
         (b"replay", Command::Replay),
+        (b"rewind", Command::Rewind),
         (b"query", Command::Query),
         (b"rehearse", Command::Rehearse),
         (b"history", Command::History),
@@ -1387,12 +1612,15 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
         (b"install", Command::Install),
         (b"index", Command::Index),
         (b"sandbox-run", Command::SandboxRun),
+        (b"mcp", Command::Mcp),
+        (b"lsp", Command::Lsp),
+        (b"deps", Command::Deps),
     ];
 
     let Some((_, cmd)) = COMMAND_NAMES.iter().find(|(name, _)| *name == command) else {
         return Err(refuse(
             "unknown command (expected check, run, test, format, fix, guide, emit, serve, \
-             fetch, push, replay, query, rehearse, history, diff, install, index or sandbox-run)",
+             fetch, push, replay, rewind, query, rehearse, history, diff, install, index, sandbox-run, mcp, lsp or deps)",
             Some(command),
             None,
         ));
@@ -1400,7 +1628,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     out.command = *cmd;
 
     let mut flags = true;
-    let mut seen = 0u64;
+    let mut seen = 0u128;
     let mut i = 2usize;
     while i < argv.len() {
         let arg = argv[i].as_slice();
@@ -1480,8 +1708,11 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
         if arg.is_empty() {
             return Err(refuse("file name must not be empty", Some(arg), None));
         }
-        if out.command == Command::Guide {
-            return Err(refuse("guide takes no files", Some(arg), None));
+        if matches!(
+            out.command,
+            Command::Guide | Command::Mcp | Command::Lsp | Command::Deps
+        ) {
+            return Err(refuse("this command takes no files", Some(arg), None));
         }
         if !out.files.is_empty()
             && matches!(
@@ -1536,12 +1767,24 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     }
     if !matches!(
         out.command,
-        Command::Guide | Command::Serve | Command::Rehearse
+        Command::Guide
+            | Command::Serve
+            | Command::Rehearse
+            | Command::Mcp
+            | Command::Lsp
+            | Command::Deps
     ) && out.files.is_empty()
         && !(out.command == Command::Format && out.stdin_mode)
         && !(out.command == Command::Replay && out.data.is_some())
     {
         return Err(refuse("command needs a file", Some(command), None));
+    }
+    if out.command == Command::Rewind && out.files.len() != 1 {
+        return Err(refuse(
+            "rewind takes exactly one .motrace file",
+            Some(command),
+            None,
+        ));
     }
     if out.command == Command::Query && out.files.len() != 2 {
         return Err(refuse(
@@ -1555,12 +1798,22 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     }
     let replay = out.command == Command::Replay;
     let query = out.command == Command::Query;
-    if replay && out.failure == 0 {
+    let replay_trace = replay
+        && out.files.len() == 1
+        && mo_host::trace::is_trace_file(bytes_to_path(&out.files[0]).as_ref());
+    if replay && !replay_trace && out.failure == 0 {
         return Err(refuse("replay needs --failure ID", Some(command), None));
     }
-    if replay && (out.data.is_none() == out.artifact.is_none()) {
+    if replay && !replay_trace && (out.data.is_none() == out.artifact.is_none()) {
         return Err(refuse(
             "give exactly one of --data DIR and --export ARTIFACT",
+            Some(command),
+            None,
+        ));
+    }
+    if replay_trace && (out.data.is_some() || out.artifact.is_some() || out.failure != 0) {
+        return Err(refuse(
+            "a .motrace replay takes no --data, --export or --failure",
             Some(command),
             None,
         ));
@@ -1758,7 +2011,28 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
             "maximum inputs/sequences per promise or recovery check",
         ),
         FlagId::Seconds => ("N", "time budget per promise in seconds"),
-        FlagId::Output => ("FILE", "output bytecode file path"),
+        FlagId::Chaos => (
+            "",
+            "inject deterministic chaos faults into fake capabilities",
+        ),
+        FlagId::Seed => ("N", "chaos base seed (default 1)"),
+        FlagId::ChaosRuns => ("N", "chaos runs per check (default 16)"),
+        FlagId::Output => ("FILE", "output file path"),
+        FlagId::Record => (
+            "PATH",
+            "record a .motrace flight trace (file, or directory on serve)",
+        ),
+        FlagId::ToTest => ("", "emit a zero-I/O regression test for the trace"),
+        FlagId::Mcp => ("", "speak JSON-RPC 2.0 MCP over stdin/stdout"),
+        FlagId::Step => ("N", "move to exact VM instruction step N"),
+        FlagId::Back => ("N", "move back N VM instruction steps"),
+        FlagId::WatchVar => ("VAR", "find the exact step where local VAR last changed"),
+        FlagId::Inspect => ("PATH", "inspect a local or nested path (var.field.0)"),
+        FlagId::Inspector => (
+            "",
+            "serve opt-in /__mo living inspector dashboard on api servers",
+        ),
+        FlagId::InspectSocket => ("PATH", "expose live Display draw-tree/hit-test Unix socket"),
         FlagId::Port => ("N", "TCP port to listen on (0..65535)"),
         FlagId::Data => (
             "DIR",
@@ -1802,7 +2076,7 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
         FlagId::Mutants => ("", "run mutation checks after all tests pass"),
         FlagId::Jobs => (
             "N",
-            "worker thread count for --mutants and --strength (default: available cores)",
+            "worker thread count for checks, --mutants and --strength (default: available cores)",
         ),
         FlagId::Lib => ("DIR", "override embedded standard library with DIR"),
         FlagId::Root => ("DIR", "starting folder for Files, ReadFiles, and Command"),
@@ -1812,6 +2086,10 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
         FlagId::Stdin => (
             "",
             "read Mo source from stdin and write formatted source to stdout",
+        ),
+        FlagId::Update => (
+            "",
+            "fetch every git dependency again and write mo.lock anew",
         ),
         FlagId::Bind => (
             "HOST",
@@ -1902,6 +2180,10 @@ fn command_help_summary(command: Command) -> (&'static str, &'static str) {
             "usage: mo replay [FILE] --failure ID (--data DIR | --export FILE) [FLAGS]",
             "Replay a recorded service failure offline.",
         ),
+        Command::Rewind => (
+            "usage: mo rewind [FLAGS] FILE.motrace",
+            "Time-travel debug a recorded flight trace step by step.",
+        ),
         Command::Query => (
             "usage: mo query FILE FUNCTION (--data DIR --failure ID | --export FILE | --admin-socket PATH) [FLAGS]",
             "Run a pure query function against service state or a failure record.",
@@ -1929,6 +2211,18 @@ fn command_help_summary(command: Command) -> (&'static str, &'static str) {
         Command::SandboxRun => (
             "usage: mo sandbox-run [FLAGS] FILE [ARGS...]",
             "Compile and run a Mo script under fail-closed capability and OS sandbox bounds.",
+        ),
+        Command::Mcp => (
+            "usage: mo mcp [FLAGS]",
+            "Serve compiler tools to coding agents as an MCP server on stdin/stdout.",
+        ),
+        Command::Lsp => (
+            "usage: mo lsp [FLAGS]",
+            "Serve editors as a Language Server Protocol server on stdin/stdout.",
+        ),
+        Command::Deps => (
+            "usage: mo deps [--update]",
+            "Fetch the git dependencies in mo.toml into .mo/deps and record them in mo.lock.",
         ),
         Command::Version | Command::Help => (
             "usage: mo <command> [FLAGS] [ARGS...]",
@@ -1962,6 +2256,7 @@ pub fn format_help(command: Option<Command>) -> String {
                 Command::Fetch,
                 Command::Push,
                 Command::Replay,
+                Command::Rewind,
                 Command::Query,
                 Command::Rehearse,
                 Command::History,
@@ -1969,6 +2264,9 @@ pub fn format_help(command: Option<Command>) -> String {
                 Command::Install,
                 Command::Index,
                 Command::SandboxRun,
+                Command::Mcp,
+                Command::Lsp,
+                Command::Deps,
             ];
             for &cmd in ALL_COMMANDS {
                 let (_, desc) = command_help_summary(cmd);

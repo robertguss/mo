@@ -1,10 +1,11 @@
 //! Expression tree walker (`src/check/infer.c` parity).
 
-use mo_base::{Edit, Fix, Span};
+use mo_base::{DiagBag, Edit, Fix, Span};
 use mo_def::ErrorCode;
 use mo_def::limits::MO_LIMIT_SOURCE_INFERENCE_DEPTH;
 use mo_syntax::{NodeId, SyntaxKind, TokenKind};
 
+use crate::signatures::resolve_expression_type_in;
 use crate::types::{SourceTypeKind, builtin_case_by_name};
 
 use super::{
@@ -151,6 +152,16 @@ impl<'a> InferState<'a> {
                 }
                 result
             }
+            SyntaxKind::RecordUpdate => {
+                let Some(base_nid) = self.node(node).children.first().copied().flatten() else {
+                    return InferValue::none();
+                };
+                let Some(args) = self.node(node).children.get(1).copied().flatten() else {
+                    return InferValue::none();
+                };
+                let base = self.infer_expression(base_nid, None);
+                self.infer_record_update(base, args, expected)
+            }
             SyntaxKind::Call => {
                 let Some(callee) = self.node(node).children.first().copied().flatten() else {
                     return InferValue::none();
@@ -290,9 +301,14 @@ impl<'a> InferState<'a> {
                 let Some(unit_ty) = self.native("Unit", 0) else {
                     return InferValue::none();
                 };
+                let out_ty = if guard_nid.is_none() {
+                    expected.unwrap_or(unit_ty)
+                } else {
+                    unit_ty
+                };
                 let out = self.graph(
                     InferValue {
-                        ty: Some(unit_ty),
+                        ty: Some(out_ty),
                         never: guard_nid.is_none(),
                         ..InferValue::default()
                     },
@@ -390,9 +406,14 @@ impl<'a> InferState<'a> {
                 let Some(unit_ty) = self.native("Unit", 0) else {
                     return InferValue::none();
                 };
+                let out_ty = if guard_nid.is_none() {
+                    expected.unwrap_or(unit_ty)
+                } else {
+                    unit_ty
+                };
                 let out = self.graph(
                     InferValue {
-                        ty: Some(unit_ty),
+                        ty: Some(out_ty),
                         never: guard_nid.is_none(),
                         ..InferValue::default()
                     },
@@ -478,6 +499,54 @@ impl<'a> InferState<'a> {
         let Some(rhs_nid) = self.node(node).children.get(1).copied().flatten() else {
             return InferValue::none();
         };
+        let annotated = if kind == SyntaxKind::Var
+            && let Some(type_nid) = self.node(node).children.get(2).copied().flatten()
+        {
+            let mut local_diags = DiagBag::new();
+            let resolved = resolve_expression_type_in(
+                self.modules,
+                self.interfaces,
+                self.signatures,
+                self.enclosing.module,
+                self.enclosing.func_sig_id,
+                type_nid,
+                &mut local_diags,
+            );
+            if resolved.is_none() || local_diags.has_any() {
+                if let Some(d) = local_diags.items().first() {
+                    if d.code.number() >= 1000 {
+                        self.fatal = true;
+                    }
+                    let msg = d.message.as_str_lossy().into_owned();
+                    let rsn = d.reason.as_ref().map(|r| r.as_str_lossy().into_owned());
+                    let _ = self.problem(d.code, d.primary.span, msg, rsn.as_deref(), None);
+                } else {
+                    self.fatal = true;
+                    let _ = self.problem(
+                        ErrorCode::CheckNoMemory,
+                        self.node(type_nid).span,
+                        "the checking arena has no room",
+                        None,
+                        None,
+                    );
+                }
+                return InferValue::none();
+            }
+            let Some(resolved_ty) = resolved else {
+                return InferValue::none();
+            };
+            if let Err(err) = self.check_type_abilities(resolved_ty) {
+                let span = self.node(type_nid).span;
+                let _ = self.problem(err.code, span, err.message, err.reason, None);
+                return InferValue::none();
+            }
+            self.annotation(resolved_ty, None, 0)
+        } else {
+            None
+        };
+        if self.fatal {
+            return InferValue::none();
+        }
         let name_kind = self.node(name_nid).kind;
         if matches!(name_kind, SyntaxKind::FieldAccess | SyntaxKind::Postfix) {
             let mut base = name_nid;
@@ -727,13 +796,18 @@ impl<'a> InferState<'a> {
             let expected_rhs = if assignment {
                 local_id.map(|lid| self.locals[lid.index()].ty)
             } else {
-                None
+                annotated
             };
             self.infer_expression(rhs_nid, expected_rhs)
         };
         let Some(rhs_ty) = rhs.ty else {
             return InferValue::none();
         };
+        if let Some(ann) = annotated
+            && !self.unify(rhs_ty, ann, 0)
+        {
+            return InferValue::none();
+        }
         if self.checked && assignment && kind != SyntaxKind::Bind {
             if !self.record_syntax(node, rhs.clone()) {
                 return InferValue::none();
@@ -742,7 +816,7 @@ impl<'a> InferState<'a> {
         }
         if !assignment {
             let ok = if kind == SyntaxKind::Var {
-                self.bind(NameRef::Syntax(name_nid), rhs_ty, true)
+                self.bind(NameRef::Syntax(name_nid), annotated.unwrap_or(rhs_ty), true)
             } else {
                 self.infer_binder(name_nid, rhs_ty)
             };
@@ -948,6 +1022,17 @@ impl<'a> InferState<'a> {
                 SyntaxKind::Call => {
                     let args_nid = self.node(step).children.first().copied().flatten();
                     v = self.infer_call(v, args_nid, None);
+                }
+                SyntaxKind::RecordUpdate => {
+                    let Some(args_nid) = self.node(step).children.first().copied().flatten() else {
+                        return InferValue::none();
+                    };
+                    let exp = if i + 1 == children.len() {
+                        expected
+                    } else {
+                        None
+                    };
+                    v = self.infer_record_update(v, args_nid, exp);
                 }
                 SyntaxKind::FieldAccess => {
                     let Some(member_name) = self.node(step).children.first().copied().flatten()

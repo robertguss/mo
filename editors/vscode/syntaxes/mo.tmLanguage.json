@@ -54,10 +54,11 @@
           }
         },
         {
-          "match": "^\\s*(struct|enum|actor)\\s+([A-Z][A-Za-z0-9]*)\\b",
+          "match": "^\\s*(?:(durable)\\s+)?(struct|enum|actor)\\s+([A-Z][A-Za-z0-9]*)\\b",
           "captures": {
             "1": { "name": "keyword.declaration.type.mo" },
-            "2": { "name": "entity.name.type.mo" }
+            "2": { "name": "keyword.declaration.type.mo" },
+            "3": { "name": "entity.name.type.mo" }
           }
         },
         {
@@ -89,7 +90,7 @@
           }
         },
         {
-          "match": "^\\s*(auth)\\s+([A-Z][A-Za-z0-9]*(?:\\.[A-Z][A-Za-z0-9]*)?)\\s+(via)\\s+([a-z][a-z0-9_]*|_[a-z0-9_]+)\\b",
+          "match": "^\\s*(auth)\\s+([A-Z][A-Za-z0-9]*(?:\\.[A-Z][A-Za-z0-9]*)?)\\s+(via)\\s+((?:[A-Z][A-Za-z0-9]*\\.)?(?:[a-z][a-z0-9_]*|_[a-z0-9_]+))\\b",
           "captures": {
             "1": { "name": "keyword.other.clause.mo" },
             "2": { "name": "entity.name.type.mo" },
@@ -104,7 +105,7 @@
           }
         },
         {
-          "match": "^\\s*(state|tools|calls|every|port|cors|status|actor)\\b",
+          "match": "^\\s*(state|tools|calls|every|port|cors|status|actor|static|scope|job)\\b",
           "captures": {
             "1": { "name": "keyword.other.clause.mo" }
           }
@@ -248,7 +249,7 @@
         },
         {
           "name": "keyword.control.mo",
-          "match": "\\b(if|else|case|for|in|while|break|continue|return|try|where|end)\\b(?![?])"
+          "match": "\\b(if|else|case|for|in|while|break|continue|return|try|where|with|end)\\b(?![?])"
         }
       ]
     },
@@ -260,7 +261,7 @@
         },
         {
           "name": "support.type.builtin.mo",
-          "match": "\\b(Bool|Int|BigInt|Byte|Decimal|Float|Text|Char|Bytes|List|Map|Set|Range|Time|Duration|Option|Result|Ordering|Args|Env|Console|Files|ReadFiles|FileError|Entry|EntryKind|Simulation|SimulationError|Clock|Random|Network|Connection|NetworkError|Sqlite|SqliteError|Command|Actor|Order|Json|Http|Api|ApiTest|Unicode16)\\b"
+          "match": "\\b(Bool|Int|BigInt|Byte|Decimal|Float|Text|Char|Bytes|List|Map|Set|Range|Time|Duration|Option|Result|Ordering|Args|Env|Console|Files|ReadFiles|FileError|Entry|EntryKind|Simulation|SimulationError|Clock|Random|SecureRandom|Crypto|Date|Display|Network|Connection|NetworkError|Sqlite|SqliteError|Command|Actor|Order|Json|Http|Api|ApiTest|Unicode16|BytesBuilder|Inspect|InspectView)\\b"
         },
         {
           "name": "entity.name.type.mo",

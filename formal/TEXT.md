@@ -1,7 +1,7 @@
-# Core text, version 0.11
+# Core text, version 0.12
 
 The Lean implementation in `MoCore/Text/` is the reference codec. Every file
-is `(core 0.11 PAYLOAD)` followed by LF. Constructors are case-sensitive and
+is `(core 0.12 PAYLOAD)` followed by LF. Constructors are case-sensitive and
 named after Lean. A nullary constructor is still a list: `(unit)`.
 
 This is an interchange format, not Mo source or the informal notation in
@@ -12,8 +12,8 @@ value spelling inside a string. C differential tests compare **reports**.
 
 ## Changes from 0.10
 
-Version 0.11 adds `(sqliteValue)`, `(sqliteRows)`, `(sqliteError)` and the
-capability kinds `(sqlite)`, `(database)` and `(command)`. Only 0.11 is accepted; 0.10, older
+Version 0.12 adds the bitwise, floating-point, text-searching/slicing, byte-concatenation/endianness/float-encoding and `Map.take` operations listed below, plus `sqliteExecBatch`. Version 0.11 adds `(sqliteValue)`, `(sqliteRows)`, `(sqliteError)` and the
+capability kinds `(sqlite)`, `(database)` and `(command)`. Only 0.12 is accepted; 0.11, older
 and unknown versions are rejected.
 
 `Sqlite.Value` has five constructors in this order (`Integer`, `Real`, `String`,
@@ -35,7 +35,7 @@ and unknown versions are rejected.
 parameter of the entry function. No World or CapState field is added.
 
 It also adds five `IoOp` operations (`sqliteOpen`, `sqliteFake`, `sqliteRun`,
-`sqliteQuery`, `sqliteExecuteRaw`), which stop with `Sqlite is not modeled by mocore`, keeping prior
+`sqliteQuery`, `sqliteExecuteRaw`, `sqliteExecBatch`), which stop with `Sqlite is not modeled by mocore`, keeping prior
 effects. `sqliteFake` is spec-only.
 
 | IoOp | Argument types | Result |
@@ -45,6 +45,7 @@ effects. `sqliteFake` is spec-only.
 | `sqliteRun` | Sqlite.Database, Text, List(Sqlite.Value) | Result(Unit, SqliteError) |
 | `sqliteQuery` | Sqlite.Database, Text, List(Sqlite.Value) | Result(Sqlite.Rows, SqliteError) |
 | `sqliteExecuteRaw` | Sqlite.Database, Text, List(Sqlite.Value) | Result((Int, Int), SqliteError) |
+| `sqliteExecBatch` | Sqlite.Database, Text | Result(Unit, SqliteError) |
 | `sqliteStatsRaw` | Sqlite.Database | (Int, Int, List(Text)) |
 | `sqliteResetStatsRaw` | Sqlite.Database | Unit |
 | `commandRunRaw` | Command, Text, List(Text), Duration | Result((Int, Bytes, Bytes), Text) |
@@ -256,7 +257,7 @@ payloads and negative zero. Names are always strings, never symbols.
 Parsing is not type checking: an out-of-range integer/byte literal can be
 parsed, then refused by the checker.
 
-C limits each input and each appended canonical document to 8 MiB
+C limits each input and each appended canonical document to 16 MiB
 (`MO_LIMIT_CORE_TEXT_SIZE`), including envelope, escaped strings and final
 LF. Printing is append-and-rollback: failure restores the earlier buffer
 length. Earlier contents do not count toward this document's limit; the
@@ -490,11 +491,11 @@ Each name in the following table means a **nullary S-expression**, e.g.
 
 | Family | Nullary constructors |
 | --- | --- |
-| `IntOp` | `add sub mul div rem neg abs min max pow floorDiv floorMod checkedAdd checkedSub checkedMul wrappingAdd wrappingSub wrappingMul saturatingAdd saturatingSub saturatingMul toText toDecimal toBig toFloat toChar toByte seconds milliseconds minutes hours days` |
+| `IntOp` | `add sub mul div rem neg abs min max pow floorDiv floorMod checkedAdd checkedSub checkedMul wrappingAdd wrappingSub wrappingMul saturatingAdd saturatingSub saturatingMul toText toDecimal toBig toFloat toChar toByte seconds milliseconds minutes hours days bitAnd bitOr bitXor bitNot shl shr ushr` |
 | `BigOp` | `add sub mul div rem neg abs min max pow floorDiv floorMod toInt toText` |
 | `ByteOp` | `toInt toText` |
 | `DecOp` | `add sub mul div rem neg abs min max floor ceil round toInt toText toFixed toFloat` |
-| `FloatOp` | `add sub mul div rem neg abs sqrt floor ceil round isNan isInfinite toDecimal toText` |
+| `FloatOp` | `add sub mul div rem neg abs sqrt floor ceil round isNan isInfinite toDecimal toText sin cos tan asin acos atan2 exp ln log10 pow` |
 | `Base` | `int bigInt byte decimal float bool char text bytes time duration` |
 | `CmpOp` | `lt le gt ge` |
 | `CharOp` | `code isDigit isLetter isWhiteSpace lower upper toText quoted` |
@@ -505,9 +506,9 @@ Each name in the following table means a **nullary S-expression**, e.g.
 | `RangeOp` | `make start end toList contains toText` |
 | `TimeOp` | `sub add subDur checkedAdd toText parse durAdd durSub durMul durNeg inMilliseconds inSeconds durToText` |
 | `ListOp` | `size isEmpty get first last append prepend concat reverse take drop set removeAt uncons enumerate contains unique` |
-| `MapOp` | `empty size isEmpty get has set remove keys values entries ofList` |
+| `MapOp` | `empty size isEmpty get has set remove keys values entries ofList take` |
 | `SetOp` | `empty size isEmpty has add remove union intersection difference toList ofList` |
-| `IoOp` | `argsList envGet print printError readLine printed printedErrors writeText appendText remove makeFolder readOnly now sleep randomInt consoleFake consoleFakeInput filesInMemory clockFixed randomSeeded argsOf envOf connect connectSecure allowHosts send receive networkFake` |
+| `IoOp` | `argsList envGet print printError readLine printed printedErrors writeText appendText remove makeFolder readOnly now sleep randomInt consoleFake consoleFakeInput filesInMemory filesCrash clockFixed clockWithJitter randomSeeded argsOf envOf connect connectSecure allowHosts send receive networkFake networkWithChaos sqliteWithChaos` |
 
 The non-nullary operation constructors are exactly:
 
@@ -671,6 +672,8 @@ lexically inside spec code may use them, as for `fail`, `printed` and
 | `Random.seeded(n)` | `randomSeeded` | Int | Random | random = four SplitMix64 outputs from n modulo 2⁶⁴ |
 | `Args.of(list)` | `argsOf` | List(Text) | Args | args = list |
 | `Env.of(map)` | `envOf` | Map(Text, Text) | Env | env = map entries |
+
+The spec-only chaos constructors `Files.crash` (`filesCrash`), `Network.with_chaos` (`networkWithChaos`), `Sqlite.with_chaos` (`sqliteWithChaos`) and `Clock.with_jitter` (`clockWithJitter`) are typed in the text format but not modeled: a reached call stops in the executable oracle with the corresponding not-modeled message.
 
 Default list/map fields are empty, now is zero, and random is seed 0's state
 (listed below). Every successful construction
@@ -1101,9 +1104,9 @@ need new run/report examples too. Do not silently reinterpret RandomState,
 Boolean `ro`, root, fake index, or a constructor's field order.
 
 Any added constructor or changed shape/meaning advances the minor wire
-version (next `0.11`), updates both Lean and C and their differential corpus,
+version (next `0.13`), updates both Lean and C and their differential corpus,
 and adds tests for rejecting unsupported versions. The current parser
-accepts **only `0.10`** and rejects unknown constructors; there are no ignored
+accepts **only `0.12`** and rejects unknown constructors; there are no ignored
 extension fields or fallback operation names. Support for older versions,
 if wanted, must be explicit. This document, not the informal lowering
 notation or Lean's `Repr`, specifies what the C implementation must write.

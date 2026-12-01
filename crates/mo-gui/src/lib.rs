@@ -4,14 +4,19 @@ pub mod backend_fake;
 #[cfg(feature = "windowing")]
 pub mod backend_winit;
 pub mod dialogs;
+pub mod inspect;
 pub mod protocol;
 pub mod renderer;
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub use backend_fake::FakeWindow;
 pub use dialogs::FileDialogMode;
+#[cfg(unix)]
+pub use inspect::DisplayInspectServer;
+pub use inspect::{DisplayInspectRegistry, DrawCmdInfo, WindowInspectInfo};
 pub use protocol::{
     CursorKind, DRAW_STREAM_MAGIC, DRAW_STREAM_VERSION, DrawCmd, GradientStop, GuiError, GuiEvent,
     KeyModifiers, MAX_DRAW_COMMANDS, MAX_DRAW_STREAM_BYTES, MAX_MENU_ITEMS, MAX_MENUS,
@@ -35,6 +40,7 @@ enum WindowSlot {
 pub struct DisplayManager {
     next_id: u64,
     windows: HashMap<GuiWindowId, WindowSlot>,
+    inspector: Option<Arc<Mutex<DisplayInspectRegistry>>>,
     #[cfg(feature = "windowing")]
     real: Option<backend_winit::RealGuiBackend>,
 }
@@ -52,9 +58,15 @@ impl DisplayManager {
         Self {
             next_id: 1,
             windows: HashMap::new(),
+            inspector: None,
             #[cfg(feature = "windowing")]
             real: None,
         }
+    }
+
+    /// Attaches a live read-only inspector registry (`--inspect-socket`).
+    pub fn set_inspector(&mut self, registry: Arc<Mutex<DisplayInspectRegistry>>) {
+        self.inspector = Some(registry);
     }
 
     /// Opens a real OS window (`fake == false`) or a deterministic headless `FakeWindow` (`fake == true`).
@@ -106,6 +118,7 @@ impl DisplayManager {
         self.next_id = self.next_id.saturating_add(1);
 
         if fake {
+            let title_copy = title.clone();
             let mut win = FakeWindow::open(
                 title,
                 width,
@@ -116,19 +129,33 @@ impl DisplayManager {
                 scripted_events,
             )?;
             win.set_dialog_responses(dialog_responses);
+            let (ww, wh, sc) = (win.width, win.height, win.scale);
             let _ = self.windows.insert(id, WindowSlot::Fake(Box::new(win)));
+            if let Some(ref reg) = self.inspector {
+                reg.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .record_open(id.0, title_copy, ww, wh, sc);
+            }
             return Ok(id);
         }
 
         let _ = dialog_responses;
         #[cfg(feature = "windowing")]
         {
+            let title_copy = title.clone();
             let backend = self
                 .real
                 .get_or_insert_with(backend_winit::RealGuiBackend::new);
             let real_id =
                 backend.open_window(title, width, height, min_width, min_height, resizable)?;
+            let (ww, wh) = backend.size(real_id);
+            let sc = backend.scale_factor(real_id);
             let _ = self.windows.insert(id, WindowSlot::Real(real_id));
+            if let Some(ref reg) = self.inspector {
+                reg.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .record_open(id.0, title_copy, ww, wh, sc);
+            }
             Ok(id)
         }
         #[cfg(not(feature = "windowing"))]
@@ -142,7 +169,8 @@ impl DisplayManager {
 
     /// Decodes a binary draw stream and presents the frame to the target window.
     pub fn present(&mut self, id: GuiWindowId, stream: &[u8]) -> Result<(), GuiError> {
-        match self.windows.get_mut(&id) {
+        let start = Instant::now();
+        let res = match self.windows.get_mut(&id) {
             Some(WindowSlot::Fake(fake)) => fake.present(stream),
             #[cfg(feature = "windowing")]
             Some(WindowSlot::Real(real_id)) => {
@@ -152,7 +180,16 @@ impl DisplayManager {
                 backend.present(*real_id, stream)
             }
             None => Err(GuiError::Closed),
+        };
+        if res.is_ok()
+            && let Some(ref reg) = self.inspector
+            && let Ok(cmds) = decode_draw_stream(stream)
+        {
+            reg.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record_present(id.0, &cmds, start.elapsed().as_micros() as u64);
         }
+        res
     }
 
     /// Polls pending events for `id`, waiting up to `timeout` on real OS windows.
@@ -161,7 +198,7 @@ impl DisplayManager {
         id: GuiWindowId,
         timeout: Duration,
     ) -> Result<Vec<Vec<u8>>, GuiError> {
-        match self.windows.get_mut(&id) {
+        let res = match self.windows.get_mut(&id) {
             Some(WindowSlot::Fake(fake)) => {
                 let _ = timeout;
                 fake.poll_events()
@@ -174,7 +211,16 @@ impl DisplayManager {
                 backend.poll_events(*real_id, timeout)
             }
             None => Err(GuiError::Closed),
+        };
+        if let Ok(ref evs) = res
+            && !evs.is_empty()
+            && let Some(ref reg) = self.inspector
+        {
+            reg.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .record_events(id.0, evs);
         }
+        res
     }
 
     /// Returns the logical `(width, height)` in pixels for an open window.

@@ -23,6 +23,7 @@
 pub mod abilities;
 pub mod apis;
 pub mod captures;
+pub mod ceilings;
 pub mod checked;
 pub mod constants;
 pub mod embedded;
@@ -31,6 +32,7 @@ pub mod infer;
 pub mod load;
 pub mod map_keys;
 pub mod modules;
+pub mod packages;
 pub mod patterns;
 pub mod program;
 pub mod recursion;
@@ -75,9 +77,9 @@ pub use infer::{
     infer_function,
 };
 pub use load::{
-    LibraryMode, LoadOptions, LoadedModule, ModuleSet, ON_USE_LIBRARY_MODULES, is_loaded_on_use,
-    is_reserved_on_use, load_bundle_with_library, load_program, load_program_bytes,
-    load_program_path, load_program_sources,
+    LibraryMode, LoadOptions, LoadedModule, ModuleSet, ON_USE_LIBRARY_MODULES, git_dependencies,
+    is_loaded_on_use, is_reserved_on_use, load_bundle_with_library, load_program,
+    load_program_bytes, load_program_overlay, load_program_path, load_program_sources,
 };
 pub use map_keys::{MapKeyBudget, MapKeyCategory, MapLiteralKey, canonicalize_map_literal_key};
 pub use modules::{
@@ -98,7 +100,7 @@ pub use signatures::{
 pub use types::{
     BUILTIN_CASES, BUILTIN_TYPES, BuiltinCase, CAPABILITY_NAMES, SourceType, SourceTypeKind,
     TypeArena, TypeOwner, builtin_case_by_key, builtin_case_by_name, builtin_case_by_text,
-    builtin_case_by_type, builtin_type_arity, is_capability_name,
+    builtin_case_by_type, builtin_type_arity, capability_allowed, is_capability_name,
 };
 
 /// Front-end checking stage selectable via `mo-fe check --stage=...`.

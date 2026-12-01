@@ -148,4 +148,4 @@ def mutants(binary):
     killed = sum(total["mutants"]["killed"].values())
     assert library.returncode == 0 and killed > 0 and total["mutants"]["survived"] == 0, total
     assert not [r for r in items if r["record"] == "diagnostic"], items
-    assert total["mutants"]["dropped"] == 1 and total["errors"] == 0, total
+    assert total["mutants"]["dropped"] == 0 and total["errors"] == 0, total

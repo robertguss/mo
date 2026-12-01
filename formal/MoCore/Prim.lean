@@ -118,6 +118,21 @@ def evalIntOp (op : IntOp) (vs : List Value) (w : World) : Outcome :=
   | .minutes, [.int a] => okDur (a * 60000000) w
   | .hours, [.int a] => okDur (a * 3600000000) w
   | .days, [.int a] => okDur (a * 86400000000) w
+  | .bitAnd, [.int a, .int b] => okInt (bitAnd64 a b) w
+  | .bitOr, [.int a, .int b] => okInt (bitOr64 a b) w
+  | .bitXor, [.int a, .int b] => okInt (bitXor64 a b) w
+  | .bitNot, [.int a] => okInt (Int.not a) w
+  | .shl, [.int a, .int n] =>
+    if n < 0 ∨ n > 63 then outside "Int.shl with a shift count outside 0 to 63" w
+    else okInt (wrap64 (Int.shiftLeft a n.toNat)) w
+  | .shr, [.int a, .int n] =>
+    if n < 0 ∨ n > 63 then outside "Int.shr with a shift count outside 0 to 63" w
+    else okInt (Int.shiftRight a n.toNat) w
+  | .ushr, [.int a, .int n] =>
+    if n < 0 ∨ n > 63 then outside "Int.ushr with a shift count outside 0 to 63" w
+    else
+      let u := a % 18446744073709551616
+      okInt (wrap64 (Int.shiftRight u n.toNat)) w
   | _, _ => wrongArgs "Int primitive"
 
 def evalBigOp (op : BigOp) (vs : List Value) (w : World) : Outcome :=
@@ -192,6 +207,16 @@ def evalFloatOp (op : FloatOp) (vs : List Value) (w : World) : Outcome :=
   | .floor, [.float a] => ret (f a).floor
   | .ceil, [.float a] => ret (f a).ceil
   | .round, [.float a] => ret (f a).round
+  | .sin, [.float a] => ret (canonicalFloat64 (f a).sin)
+  | .cos, [.float a] => ret (canonicalFloat64 (f a).cos)
+  | .tan, [.float a] => ret (canonicalFloat64 (f a).tan)
+  | .asin, [.float a] => ret (canonicalFloat64 (f a).asin)
+  | .acos, [.float a] => ret (canonicalFloat64 (f a).acos)
+  | .atan2, [.float a, .float b] => ret (canonicalFloat64 (Float.atan2 (f a) (f b)))
+  | .exp, [.float a] => ret (canonicalFloat64 (f a).exp)
+  | .ln, [.float a] => ret (canonicalFloat64 (f a).log)
+  | .log10, [.float a] => ret (canonicalFloat64 (f a).log10)
+  | .pow, [.float a, .float b] => ret (canonicalFloat64 (Float.pow (f a) (f b)))
   | .isNan, [.float a] => .ok (.bool (f a).isNaN) w
   | .isInfinite, [.float a] => .ok (.bool (f a).isInf) w
   | .toDecimal, [.float a] => .ok (optDecOf (floatToDecimal a)) w
@@ -279,6 +304,21 @@ def evalTextOp (op : TextOp) (vs : List Value) (w : World) : Outcome :=
     | some ts => .ok (.text (String.intercalate sep ts)) w
     | none => wrongArgs "List.join"
   | .bytes, [.text a] => .ok (.bytes (textBytes a)) w
+  | .find, [.text a, .text needle] =>
+    .ok (optIntOf ((textFind a needle).map Int.ofNat)) w
+  | .rfind, [.text a, .text needle] =>
+    .ok (optIntOf ((textRfind a needle).map Int.ofNat)) w
+  | .splitOnce, [.text a, .text sep] =>
+    if sep.isEmpty then outside "Text.split_once with an empty separator" w
+    else
+      .ok (optOf ((textSplitOnce a sep).map fun xy => .tuple [.text xy.1, .text xy.2])) w
+  | .rsplitOnce, [.text a, .text sep] =>
+    if sep.isEmpty then outside "Text.rsplit_once with an empty separator" w
+    else
+      .ok (optOf ((textRsplitOnce a sep).map fun xy => .tuple [.text xy.1, .text xy.2])) w
+  | .slice, [.text a, .int fromIdx, .int toIdx] =>
+    if fromIdx < 0 ∨ toIdx < 0 then outside "Text.slice with a negative index" w
+    else .ok (.text (textSlice a fromIdx toIdx)) w
   | _, _ => wrongArgs "Text primitive"
 
 /-! ## Bytes -/
@@ -359,6 +399,32 @@ def evalBytesOp (op : BytesOp) (vs : List Value) (w : World) : Outcome :=
     .ok (optIntOf (bytesDotU16BeBiased a aOff b bOff count bias)) w
   | .dotU8Biased, [.bytes a, .int aOff, .bytes b, .int bOff, .int count, .int bias] =>
     .ok (optIntOf (bytesDotU8Biased a aOff b bOff count bias)) w
+  | .concat, [.bytes a, .bytes b] => .ok (.bytes (a ++ b)) w
+  | .find, [.bytes bs, .bytes needle, .int fromIdx] =>
+    if fromIdx < 0 then outside "Bytes.find with a negative index" w
+    else .ok (optIntOf ((bytesFindFrom bs needle fromIdx).map Int.ofNat)) w
+  | .fromU16Le, [.int n] =>
+    if n < 0 ∨ n > 65535 then outside "Bytes.from_u16_le value outside 0 to 65535" w
+    else .ok (.bytes (bytesFromU16Le n)) w
+  | .fromU32Le, [.int n] =>
+    if n < 0 ∨ n > 4294967295 then outside "Bytes.from_u32_le value outside 0 to 4294967295" w
+    else .ok (.bytes (bytesFromU32Le n)) w
+  | .fromI64Le, [.int n] => .ok (.bytes (bytesFromI64Le n)) w
+  | .u16LeAt, [.bytes bs, .int off] => .ok (optIntOf (bytesU16LeAt bs off)) w
+  | .u32LeAt, [.bytes bs, .int off] => .ok (optIntOf (bytesU32LeAt bs off)) w
+  | .i64LeAt, [.bytes bs, .int off] => .ok (optIntOf (bytesI64LeAt bs off)) w
+  | .fromF32Be, [.float bits] => .ok (.bytes (bytesFromNat32 (float64To32Bits bits) true)) w
+  | .fromF32Le, [.float bits] => .ok (.bytes (bytesFromNat32 (float64To32Bits bits) false)) w
+  | .fromF64Be, [.float bits] =>
+    let x := canonicalFloat64 (Float.ofBits bits)
+    .ok (.bytes (bytesFromNat64 x.toBits.toNat true)) w
+  | .fromF64Le, [.float bits] =>
+    let x := canonicalFloat64 (Float.ofBits bits)
+    .ok (.bytes (bytesFromNat64 x.toBits.toNat false)) w
+  | .f32BeAt, [.bytes bs, .int off] => .ok (optFloat (bytesF32At bs off true)) w
+  | .f32LeAt, [.bytes bs, .int off] => .ok (optFloat (bytesF32At bs off false)) w
+  | .f64BeAt, [.bytes bs, .int off] => .ok (optFloat (bytesF64At bs off true)) w
+  | .f64LeAt, [.bytes bs, .int off] => .ok (optFloat (bytesF64At bs off false)) w
   | _, _ => wrongArgs "Bytes primitive"
 
 /-! ## Ranges -/
@@ -511,6 +577,8 @@ def evalMapOp (op : MapOp) (vs : List Value) (w : World) : Outcome :=
     match pairsOf ps with
     | some kvs => .ok (.map (mapOfPairs kvs)) w
     | none => wrongArgs "List.to_map"
+  | .take, [.map es, k] =>
+    .ok (.tuple [optOf (mapGet k es), .map (mapRemove es k)]) w
   | _, _ => wrongArgs "Map primitive"
 
 /-! ## Sets
@@ -644,10 +712,10 @@ def statePairs (es : List (Value × Value)) : List (String × String) :=
 /-- Host-capability operations outside `mocore`'s small-step model return an `outside` message. -/
 def IoOp.unmodeled? : IoOp → Option String
   | .connect | .connectSecure | .allowHosts | .send | .receive
-  | .networkFake | .networkFakeScripted | .networkRecordedCalls =>
+  | .networkFake | .networkFakeScripted | .networkRecordedCalls | .networkWithChaos =>
     some "Network is not modeled by mocore"
   | .sqliteOpen | .sqliteFake | .sqliteRun | .sqliteQuery | .sqliteExecuteRaw
-  | .sqliteStatsRaw | .sqliteResetStatsRaw =>
+  | .sqliteExecBatch | .sqliteStatsRaw | .sqliteResetStatsRaw | .sqliteWithChaos =>
     some "Sqlite is not modeled by mocore"
   | .commandRunRaw | .commandWithin | .commandAllowPrograms | .commandFake
   | .commandAllowLoopback | .commandSpawnRaw | .commandProcessPid
@@ -658,7 +726,7 @@ def IoOp.unmodeled? : IoOp → Option String
     some "SecureRandom is not modeled by mocore"
   | .writeBytes | .rename | .fileOpen | .fileReadAt | .fileWriteAt
   | .fileSize | .fileTruncate | .fileSync
-  | .fileLockShared | .fileLockExclusive | .fileUnlock | .readFileOpen =>
+  | .fileLockShared | .fileLockExclusive | .fileUnlock | .readFileOpen | .filesCrash =>
     some "Files binary handles are not modeled by mocore"
   | .displayOpenRaw | .displayPresentRaw | .displayPollEventsRaw | .displaySize
   | .displayScaleFactor | .displaySetTitle | .displaySetCursorRaw
@@ -667,6 +735,8 @@ def IoOp.unmodeled? : IoOp → Option String
   | .displayFileDialogRaw | .displaySetMenuRaw | .displayLoadFontRaw
   | .displayFakeDialogsRaw =>
     some "Display is not modeled by mocore"
+  | .clockWithJitter =>
+    some "Clock jitter is not modeled by mocore"
   | _ => none
 
 /-- Operations modeled directly on one `World` state. -/

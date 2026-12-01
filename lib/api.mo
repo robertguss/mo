@@ -1158,7 +1158,7 @@ fn static_etag_bytes(content: Bytes) : Text
   var i = 0
   while i < n
     b = (content.get(i) or 0).to_int
-    h = (h.wrapping_add(b)).wrapping_mul(16777619)
+    h = (h.bit_xor(b)).wrapping_mul(16777619)
     i += 1
   end
   tag_num = if h < 0: -(h.wrapping_add(1)) else: h

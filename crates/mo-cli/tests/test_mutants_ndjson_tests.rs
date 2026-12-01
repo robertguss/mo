@@ -347,3 +347,121 @@ end
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+fn jobs_test_program(broken: bool) -> String {
+    let assertion = if broken {
+        "assert double(3) == 7"
+    } else {
+        "assert double(3) == 6"
+    };
+    format!(
+        r#"module Main
+
+fn double(x: Int) : Int
+  examples
+    double(2) == 4
+    double(0) == 0
+  end
+
+  x * 2
+end
+
+fn positive?(x: Int) : Bool
+  promise
+    result == (x > 0)
+  end
+
+  x > 0
+end
+
+service
+  state List(Int) = []
+  tools snapshots
+  token from env "MO_JOBS_TEST_TOKEN"
+end
+
+fn snapshots(state: List(Int), _now: Time) : List(List(Int))
+  [state]
+end
+
+test "first"
+  {assertion}
+end
+
+test "second"
+  assert positive?(5)
+  assert not positive?(0)
+end
+"#
+    )
+}
+
+fn assert_jobs_output_parity(dir: &Path, broken: bool) -> Result<(), Box<dyn Error>> {
+    let main_mo = dir.join("main.mo");
+    fs::write(&main_mo, jobs_test_program(broken))?;
+    let want_code = if broken { 1 } else { 0 };
+
+    let txt1 = Command::new(mo_bin())
+        .args(["test", "--jobs", "1"])
+        .arg(&main_mo)
+        .output()?;
+    let txt4 = Command::new(mo_bin())
+        .args(["test", "--jobs", "4"])
+        .arg(&main_mo)
+        .output()?;
+    assert_eq!(txt1.status.code(), Some(want_code), "{txt1:?}");
+    assert_eq!(txt4.status.code(), Some(want_code), "{txt4:?}");
+    assert_eq!(txt1.stdout, txt4.stdout, "text stdout must match");
+    assert_eq!(txt1.stderr, txt4.stderr, "text stderr must match");
+
+    let j1 = Command::new(mo_bin())
+        .args(["test", "--json", "--jobs", "1"])
+        .arg(&main_mo)
+        .output()?;
+    let j4 = Command::new(mo_bin())
+        .args(["test", "--json", "--jobs", "4"])
+        .arg(&main_mo)
+        .output()?;
+    assert_eq!(j1.status.code(), Some(want_code), "{j1:?}");
+    assert_eq!(j4.status.code(), Some(want_code), "{j4:?}");
+    assert_eq!(
+        strip_microseconds(&String::from_utf8(j1.stdout)?),
+        strip_microseconds(&String::from_utf8(j4.stdout)?),
+        "parallel --jobs 4 NDJSON must match serial --jobs 1 deterministically"
+    );
+    assert_eq!(j1.stderr, j4.stderr, "json stderr must match");
+    Ok(())
+}
+
+#[test]
+fn test_jobs_parallel_matches_serial_all_passing() -> Result<(), Box<dyn Error>> {
+    let dir = temp_dir("jobs-passing")?;
+    assert_jobs_output_parity(&dir, false)?;
+    let stdout = Command::new(mo_bin())
+        .args(["test", "--jobs", "4"])
+        .arg(dir.join("main.mo"))
+        .output()?;
+    let text = String::from_utf8(stdout.stdout)?;
+    assert!(text.contains("passed Main.test.1"), "{text}");
+    assert!(text.contains("passed Main.test.2"), "{text}");
+    assert!(text.contains("passed Main.service.recovery"), "{text}");
+    assert!(text.contains("passed Main.positive?.promise.1"), "{text}");
+    assert!(text.contains("passed Main.double.example.1"), "{text}");
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn test_jobs_parallel_matches_serial_with_failures() -> Result<(), Box<dyn Error>> {
+    let dir = temp_dir("jobs-failing")?;
+    assert_jobs_output_parity(&dir, true)?;
+    let stdout = Command::new(mo_bin())
+        .args(["test", "--jobs", "4"])
+        .arg(dir.join("main.mo"))
+        .output()?;
+    let text = String::from_utf8(stdout.stdout)?;
+    assert!(text.contains("failed Main.test.1"), "{text}");
+    assert!(text.contains("passed Main.test.2"), "{text}");
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

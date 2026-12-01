@@ -77,6 +77,9 @@ def text_cases(rng, rows):
             elif name == "replace":
                 values = [[f"(text {quote(s)})", f"(text {quote(p)})", f"(text {quote(r)})"]
                           for s in texts for p in ["", "a", "aa", "aba", "🙂"] for r in ["", "β", "ab"]]
+            elif name == "slice":
+                values = [[f"(text {quote(s)})", f"(int {a})", f"(int {b})"] for s in texts
+                          for a in [-1, 0, 1, len(s), len(s) + 1] for b in [-1, 0, 1, len(s), len(s) + 1]]
             elif len(params) == 2:
                 values = [[f"(text {quote(s)})", f"(text {quote(p)})"]
                           for s in texts for p in ["", "a", "aa", "aba", "🙂", "nomatch"]]
@@ -137,6 +140,17 @@ def text_cases(rng, rows):
                 values = [[f"(int {n})"] for n in [-(1 << 63), -1, 0, 1, 65535, 65536, 4294967295, 4294967296, (1 << 63) - 1]]
             elif name == "from_i64_be":
                 values = [[f"(int {n})"] for n in [-(1 << 63), -(1 << 63) + 1, -1, 0, 1, 255, 65535, 4294967295, (1 << 63) - 2, (1 << 63) - 1]]
+            elif name == "concat":
+                values = [[enc(a), enc(b)] for a in byte_sequences[:12] for b in byte_sequences[:6]]
+            elif name == "find":
+                values = [[enc(a), enc(n), f"(int {o})"] for a in byte_sequences[:10]
+                          for n in [b"", b"a", b"\xff", b"nomatch"] for o in [-1, 0, 1, len(a), len(a) + 1]]
+            elif name == "from_u16_le":
+                values = [[f"(int {n})"] for n in [-(1 << 63), -1, 0, 1, 255, 256, 65535, 65536, (1 << 63) - 1]]
+            elif name == "from_u32_le":
+                values = [[f"(int {n})"] for n in [-(1 << 63), -1, 0, 1, 65535, 65536, 4294967295, 4294967296, (1 << 63) - 1]]
+            elif name == "from_i64_le":
+                values = [[f"(int {n})"] for n in [-(1 << 63), -(1 << 63) + 1, -1, 0, 1, 255, 65535, 4294967295, (1 << 63) - 2, (1 << 63) - 1]]
             elif name in {"u16_be_at", "u32_be_at", "i64_be_at"}:
                 be_samples = [
                     b"", b"\x00", b"\x00\x01", b"\xff\xff",
@@ -146,6 +160,19 @@ def text_cases(rng, rows):
                 ] + byte_sequences[:10]
                 values = [[enc(b), f"(int {o})"] for b in be_samples
                           for o in [-(1 << 63), -1, 0, 1, len(b) - 8, len(b) - 4, len(b) - 2, len(b), (1 << 63) - 1]]
+            elif name in {"u16_le_at", "u32_le_at", "i64_le_at"}:
+                le_samples = [b"", b"\x00", b"\x01\x00", b"\xff\xff", b"\x78\x56\x34\x12",
+                              b"\xff\xff\xff\xff\xff\xff\xff\xff", b"\x08\x07\x06\x05\x04\x03\x02\x01"] + byte_sequences[:8]
+                width = {"u16_le_at": 2, "u32_le_at": 4, "i64_le_at": 8}[name]
+                values = [[enc(b), f"(int {o})"] for b in le_samples
+                          for o in [-1, 0, 1, len(b) - width, len(b) - width + 1, len(b)]]
+            elif name in {"from_f32_be", "from_f32_le", "from_f64_be", "from_f64_le"}:
+                values = [[floating(n)] for n in [0, 0x8000000000000000, 0x3ff0000000000000,
+                                                   0x7ff0000000000000, 0x7ff8000000000001]]
+            elif name in {"f32_be_at", "f32_le_at", "f64_be_at", "f64_le_at"}:
+                width = 4 if "f32" in name else 8
+                values = [[enc(b), f"(int {o})"] for b in byte_sequences[:12]
+                          for o in [-1, 0, 1, len(b) - width, len(b) - width + 1, len(b)]]
             elif name == "compare_slice_at":
                 cmp_haystacks = [b"", b"\x00", b"\x7f\x80\xff", b"abcdef", b"\x01\x02\x03\x02\x03"] + byte_sequences[:4]
                 cmp_others = [b"", b"\x00", b"\x7f", b"\x80", b"\xff", b"bc", b"bcd", b"bcde", b"\x02\x03"]
@@ -418,7 +445,11 @@ def cases():
                 samples = decimals + [rng.randrange(-maximum, maximum + 1) for _ in range(96)]
                 values = [[f"(decimal {a})"] for a in samples]
         else:
-            values = [[floating(n)] for n in float_samples]
+            if len(params) == 2:
+                samples = [(a, b) for a in float_samples[:24] for b in float_samples[:12]]
+                values = [[floating(a), floating(b)] for a, b in samples]
+            else:
+                values = [[floating(n)] for n in float_samples]
         for i, args in enumerate(values):
             raw = query(f"{module}.{name}", primitive, args)
             yield f"{module}.{name}-{i}", raw
@@ -577,7 +608,7 @@ def main():
     rows = re.findall(r'^PRIM\(\w+,\s*"([^"]+)",\s*"([^"]+)"',
                       pathlib.Path("crates/mo-def/defs/prims.def").read_text(), re.M)
     expected_rows = {f"{module}.{name}" for module, name in rows
-                     if module not in {"Unicode16", "Crypto"}}
+                     if module not in {"Unicode16", "Crypto", "Json"}}
     covered = {re.search(r'\(text "([^"]+)"\)', raw)[1] for _, raw in generated}
     if covered != expected_rows:
         raise AssertionError(f"primitive oracle coverage differs: {covered ^ expected_rows}")

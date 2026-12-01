@@ -142,13 +142,6 @@ def generate_check_ability_depth(folder):
     write_lines(folder, text + "fn same(a: Option(R0), b: Option(R0)) : Bool\na == b\nend\nfn main()\nend\n")
 
 
-def generate_lower_arena(folder):
-    n = 130000
-    write_lines(folder, "module Main\nfn pick(e: Int) : Int\n  case e\n"
-                + "".join(f"    {i}: {i + 1}\n" for i in range(n))
-                + "    _: 0\n  end\nend\nfn main()\n  stop \"x\"\nend\n")
-
-
 def generate_lower_work(folder):
     write_lines(folder, "module Main\nfn run() : BigInt\n  " + "9" * 60000 + "\nend\nfn main()\n  stop \"x\"\nend\n")
 
@@ -195,7 +188,6 @@ GENERATORS = {
     "check-work": generate_check_work,
     "check-type-depth": generate_check_type_depth,
     "check-ability-depth": generate_check_ability_depth,
-    "lower-arena": generate_lower_arena,
     "lower-work": generate_lower_work,
     "lower-depth": generate_lower_depth,
     "format-limit": generate_format_limit,

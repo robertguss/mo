@@ -119,6 +119,7 @@ pub enum CheckedOr {
     Absent,
     Bool,
     Option,
+    Result,
 }
 
 /// Resolved `try` propagation metadata (`struct mo_checked_try`).
@@ -319,6 +320,7 @@ pub struct CheckedService {
     pub syntax: NodeId,
     pub module: ModuleId,
     pub is_actor: bool,
+    pub is_durable: bool,
     pub actor_symbol: Option<SymRef>,
     pub state: TypeId,
     pub initializer: CheckedBody,

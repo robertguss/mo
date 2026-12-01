@@ -540,7 +540,10 @@ fn constant_bool_expr(
         return None;
     }
     if r.operation == TokenKind::Or
-        && r.or_kind != mo_check::CheckedOr::Option
+        && !matches!(
+            r.or_kind,
+            mo_check::CheckedOr::Option | mo_check::CheckedOr::Result
+        )
         && r.operands.len() == 2
     {
         let left = constant_bool_expr(program, module, body, r.operands[0], depth + 1);

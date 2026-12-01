@@ -174,6 +174,7 @@ fn parse_into_module(
         file,
         library,
         dependency: false,
+        allow: None,
         uses,
         syntax,
     }

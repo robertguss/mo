@@ -145,6 +145,13 @@ two rows in a section.
 | `minutes` | primitive | `INT_MINUTES` | `minute` resolves to the same primitive |
 | `hours` | primitive | `INT_HOURS` | `hour` resolves to the same primitive |
 | `days` | primitive | `INT_DAYS` | `day` resolves to the same primitive |
+| `bit_and(b)` | primitive | `INT_BIT_AND` | |
+| `bit_or(b)` | primitive | `INT_BIT_OR` | |
+| `bit_xor(b)` | primitive | `INT_BIT_XOR` | |
+| `bit_not` | primitive | `INT_BIT_NOT` | |
+| `shl(n)` | primitive | `INT_SHL` | |
+| `shr(n)` | primitive | `INT_SHR` | |
+| `ushr(n)` | primitive | `INT_USHR` | |
 
 ## BigInt
 
@@ -216,6 +223,16 @@ two rows in a section.
 | `infinite?` | primitive | `FLOAT_IS_INFINITE` | |
 | `to_decimal` | primitive | `FLOAT_TO_DECIMAL` | |
 | `to_text` | primitive | `FLOAT_TO_TEXT` | |
+| `sin` | primitive | `FLOAT_SIN` | |
+| `cos` | primitive | `FLOAT_COS` | |
+| `tan` | primitive | `FLOAT_TAN` | |
+| `asin` | primitive | `FLOAT_ASIN` | |
+| `acos` | primitive | `FLOAT_ACOS` | |
+| `atan2(x)` | primitive | `FLOAT_ATAN2` | |
+| `exp` | primitive | `FLOAT_EXP` | |
+| `ln` | primitive | `FLOAT_LN` | |
+| `log10` | primitive | `FLOAT_LOG10` | |
+| `pow(n)` | primitive | `FLOAT_POW` | |
 
 ## Text
 
@@ -257,6 +274,11 @@ no functions, only tests that pin what reference section 14 says they do.
 | `to_text` | lowering | the text itself | |
 | `Text.%quoted` | primitive | `TEXT_QUOTED` | lowering's own: inside another value's text form, a text is quoted and escaped as in code (reference 9.2) |
 | `Text.%structural` | primitive | `TEXT_STRUCTURAL`: the VM's structural text form of a value of any type (`bytecode.md` 8) | lowering's own: `fail` gives both sides of a failed `==` or the value that didn't match a failed `is` (architecture 4.3), and those may have no `Text` ability, as `Bytes` and functions don't, or a `to_text` of their own that stops |
+| `find(needle)` | primitive | `TEXT_FIND` | |
+| `rfind(needle)` | primitive | `TEXT_RFIND` | |
+| `split_once(separator)` | primitive | `TEXT_SPLIT_ONCE` | |
+| `rsplit_once(separator)` | primitive | `TEXT_RSPLIT_ONCE` | |
+| `slice(from, to)` | primitive | `TEXT_SLICE` | |
 
 ## Char
 
@@ -304,6 +326,28 @@ no functions, only tests that pin what reference section 14 says they do.
 | `compare_slice_at(offset, len, other)` | primitive | `BYTES_COMPARE_SLICE_AT` | zero-allocation unsigned lexicographic `memcmp` of a slice against `other`, or `None` out of bounds |
 | `dot_u16_be_biased(a_off, other, b_off, count, bias)` | primitive | `BYTES_DOT_U16_BE_BIASED` | exact sum of `(u16_be(a_i) - bias) * (u16_be(b_i) - bias)` over `count` pairs, or `None` out of bounds or on `Int` overflow |
 | `dot_u8_biased(a_off, other, b_off, count, bias)` | primitive | `BYTES_DOT_U8_BIASED` | exact sum of `(u8(a_i) - bias) * (u8(b_i) - bias)` over `count` pairs, or `None` out of bounds or on `Int` overflow |
+| `concat(other)` | primitive | `BYTES_CONCAT` | |
+| `find(needle, from)` | primitive | `BYTES_FIND` | |
+| `from_u16_le` | primitive | `BYTES_FROM_U16_LE` | |
+| `from_u32_le` | primitive | `BYTES_FROM_U32_LE` | |
+| `from_i64_le` | primitive | `BYTES_FROM_I64_LE` | |
+| `u16_le_at(index)` | primitive | `BYTES_U16_LE_AT` | |
+| `u32_le_at(index)` | primitive | `BYTES_U32_LE_AT` | |
+| `i64_le_at(index)` | primitive | `BYTES_I64_LE_AT` | |
+| `from_f32_be` | primitive | `BYTES_FROM_F32_BE` | |
+| `from_f32_le` | primitive | `BYTES_FROM_F32_LE` | |
+| `from_f64_be` | primitive | `BYTES_FROM_F64_BE` | |
+| `from_f64_le` | primitive | `BYTES_FROM_F64_LE` | |
+| `f32_be_at(index)` | primitive | `BYTES_F32_BE_AT` | |
+| `f32_le_at(index)` | primitive | `BYTES_F32_LE_AT` | |
+| `f64_be_at(index)` | primitive | `BYTES_F64_BE_AT` | |
+| `f64_le_at(index)` | primitive | `BYTES_F64_LE_AT` | |
+
+## BytesBuilder
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| all functions | Mo | `lib/bytes-builder.mo` | mutation is in place when the builder is uniquely owned |
 
 ## Unit
 
@@ -389,6 +433,7 @@ no functions, only tests that pin what reference section 14 says they do.
 | `keys` | primitive | `MAP_KEYS` | |
 | `values` | primitive | `MAP_VALUES` | |
 | `entries` | primitive | `MAP_ENTRIES` | |
+| `take(key)` | primitive | `MAP_TAKE` | |
 
 ## Set(T)
 
@@ -539,6 +584,7 @@ spec code (reference 12.4).
 | `lock_exclusive` | host | `FILES_LOCK_EXCLUSIVE` | acquires a blocking BSD `flock` exclusive lock on a writable `Files.File`; refused with `NotAllowed` on read-only handles |
 | `unlock` | host | `FILES_UNLOCK` | releases any BSD `flock` lock held by the `Files.File` handle (succeeds on unlocked handles; dropping the handle also releases locks automatically) |
 | `Files.in_memory(files)` | host | `FILES_IN_MEMORY` | a fake, for spec code only (reference 12.4); stores raw bytes so binary and `Files.File` ops match real files |
+| `Files.crash(files, seed)` | host | `FILES_CRASH` | spec-only deterministic power-loss crash of an in-memory fake: synced bytes survive, unsynced writes drop or tear per 512-byte sector by `seed` |
 
 ## ReadFiles
 
@@ -582,6 +628,7 @@ Both real and fake network capabilities live in `crates/mo-host/` (with TLS 1.2+
 | `connect_secure(host, port, within)` | host | `NETWORK_CONNECT_SECURE` | |
 | `allow_hosts(hosts)` | host | `NETWORK_ALLOW_HOSTS` | |
 | `Network.fake(peers)` | host | `NETWORK_FAKE` | a fake, for spec code only (reference 12.4) |
+| `Network.with_chaos(network, seed, rate_percent)` | host | `NETWORK_WITH_CHAOS` | spec-only deterministic fault injection (errors, truncated reads) over a fake network |
 | `Network.fake_scripted_raw(scripts)` | host | `NETWORK_FAKE_SCRIPTED` | builds a scripted fake `Network` with per-target `(method, url_prefix)` reply/fault queues |
 | `Network.recorded_calls_raw(net)` | host | `NETWORK_RECORDED_CALLS` | returns recorded `(method, url, headers, body)` tuples for a fake `Network` |
 | `Network.fake_scripted(scripts)` | lowering | `crates/mo-lower/src/applications.rs`, `lib/network.mo` | encodes `Network.FakeReply` scripts and calls `NETWORK_FAKE_SCRIPTED` in spec code |
@@ -613,6 +660,7 @@ starting folder; the fake keeps each database as serialized bytes in memory.
 | --- | --- | --- | --- |
 | `open(path)` | host | `SQLITE_OPEN` | |
 | `Sqlite.fake()` | host | `SQLITE_FAKE` | a fake, for spec code only (reference 12.4) |
+| `Sqlite.with_chaos(sqlite, seed, rate_percent)` | host | `SQLITE_WITH_CHAOS` | spec-only deterministic `Busy`/`IoError` injection over a fake database hub |
 | `Sqlite.in_memory()` | lowering | `crates/mo-lower/src/applications.rs` | spec-only alias for `Sqlite.fake()`, matching `Files.in_memory` |
 | `run(statement, values)` | host | `SQLITE_RUN` | |
 | `query(statement, values)` | host | `SQLITE_QUERY` | |
@@ -627,6 +675,7 @@ starting folder; the fake keeps each database as serialized bytes in memory.
 | `Sqlite.decode_one(rows)` | lowering | `crates/mo-lower/src/abilities.rs`, `lib/sqlite.mo` | single-row variant returning `ExpectedOneRow` when `rows.rows.size != 1` |
 | `Sqlite.decode_optional(rows)` | lowering | `crates/mo-lower/src/abilities.rs`, `lib/sqlite.mo` | optional-row variant (`0` -> `None`, `1` -> `Some`, `>1` -> `ExpectedOneRow`) |
 | `SqliteDecodeError.to_text` | Mo | `lib/sqlite.mo` | |
+| `exec_batch(statement)` | host | `SQLITE_EXEC_BATCH` | several statements in one batch, without result rows |
 
 ## Command
 
@@ -773,6 +822,7 @@ mutex-serialized `mo_live_actor` in `mo serve` and `mo run`.
 | `now` | host | `CLOCK_NOW` | |
 | `sleep(duration)` | host | `CLOCK_SLEEP` | `nanosleep` on a real clock, instant advance on `Clock.fixed` |
 | `Clock.fixed(time)` | host | `CLOCK_FIXED` | a fake, for spec code only (reference 12.4) |
+| `Clock.with_jitter(clock, seed, max_skew)` | host | `CLOCK_WITH_JITTER` | spec-only deterministic clock jitter over a fake clock |
 
 ## Random
 
@@ -1025,3 +1075,12 @@ Functions have no abilities (reference 9.2).
 | `schema_sql()`, `init_schema(db)`, `backoff_seconds(attempts)` | Mo | `lib/arvo/jobs.mo` | `arvo_jobs` DDL + ready index and bounded `15 * 4^(attempts - 1)` backoff (`15..3600` seconds) |
 | `enqueue(db, rng, clock, job_name, payload)`, `enqueue_at(db, rng, clock, queue, job_name, payload, run_at, max_attempts)` | Mo | `lib/arvo/jobs.mo` | transaction-composable ULID job insertion without opening a nested SQLite transaction |
 | `claim_next(db, clock, job_names)`, `complete(db, clock, job_id)`, `fail_or_retry(db, clock, job_id, attempts, max_attempts, error_msg)`, `requeue_stale_running(db, clock, stale_seconds)`, `list_recent(db, limit)` | Mo | `lib/arvo/jobs.mo` | atomic FIFO due-job claiming, completion, retry/terminal-failure transitions, stale lock recovery and `Sqlite.decode[JobRecord]` queries |
+
+## Inspect
+
+`Inspect` (`use Inspect`) defines Moldable `InspectView` projections (`Summary`, `Table`, `Tree`, `KeyValues`, `Diff`) rendered by `--admin-socket`, `/__mo`, and `mo rewind`.
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `summary(text)`, `table(title, columns, rows)`, `tree(label, children)`, `key_values(title, entries)`, `diff(before, after)` | Mo | `lib/inspect.mo` | constructors for structured Moldable inspector views |
+| `to_json(view)`, `render_json(view)` | Mo | `lib/inspect.mo` | `Json` ability implementation and canonical JSON text renderer |

@@ -359,6 +359,8 @@ def constants(binary):
              'fn main() : Int\nanswer + (reader() or 9)\nend\n', 14),
             ('base = 13\nhandler = fn() base end\n'
              'fn main() : Int\nhandler() + 24\nend\n', 37),
+            ('handler = fn() base end\nbase = 13\n'
+             'fn main() : Int\nhandler() + 24\nend\n', 37),
             ('answer = handler(-7)\nhandler = Int.abs\n'
              'fn main() : Int\nanswer + 30\nend\n', 37),
             ('answer = handler(2, 3)\nhandler = Int.pow\n'
@@ -401,11 +403,11 @@ def constants(binary):
                              [f"--roundtrip-{kind}", str(emitted)], 0)
                 assert not result.stdout and not result.stderr
 
-        # A lazy body is not an initialization dependency. Neither a lambda,
-        # a named adapter nor a self-alias may access beyond its creation prefix.
+        # A lazy body is not an initialization dependency. When the reads form
+        # no cycle, the initializers are reordered instead, as the valid cases
+        # above show. A named adapter whose call reads an uninitialized constant,
+        # and a self-alias cycle, still may not access beyond the prefix.
         for body, reason in (
-            ('handler = fn() base end\nbase = 13\n'
-             'fn main() : Int\nhandler() + 24\nend\n', "deferred function"),
             ('answer = handler()\nhandler = first\nbase = 13\n'
              'fn first() : Int\nbase\nend\nfn main() : Int\nanswer + 24\nend\n',
              "deferred function"),

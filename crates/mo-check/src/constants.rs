@@ -2,7 +2,7 @@
 //! (`src/check/constants.c` parity).
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeSet, BinaryHeap};
 
 use mo_base::{DiagBag, Diagnostic, Span};
 use mo_def::ErrorCode;
@@ -216,6 +216,7 @@ struct Dependencies<'a> {
     vertices: Vec<Vertex>,
     sig_to_func: Vec<usize>,
     seen_proofs: Vec<ProofId>,
+    deferred_function_scans: Vec<Option<(BTreeSet<usize>, BTreeSet<usize>)>>,
 }
 
 impl<'a> Dependencies<'a> {
@@ -291,9 +292,14 @@ impl<'a> Dependencies<'a> {
             if row.operands.is_empty() && row.native.is_some() {
                 return Some((CalleeTarget::Native, None));
             }
-            if allow_local_lambda && cur_const.is_none() && row.lambda.is_some() {
-                debug_assert_eq!(row.operands.len(), 1);
-                return Some((CalleeTarget::Native, Some(row.operands[0])));
+            if row.lambda.is_some() {
+                if allow_local_lambda && cur_const.is_none() {
+                    debug_assert_eq!(row.operands.len(), 1);
+                    return Some((CalleeTarget::Native, Some(row.operands[0])));
+                }
+                if cur_const.is_some() {
+                    return Some((CalleeTarget::Native, None));
+                }
             }
             if tree.node(row.syntax).kind == SyntaxKind::Group && row.operands.len() == 1 {
                 at = row.operands[0];
@@ -539,6 +545,188 @@ impl<'a> Dependencies<'a> {
         }
         true
     }
+
+    fn scan_deferred_body(
+        &mut self,
+        body: &CheckedBody,
+        module: ModuleId,
+        root: CheckedExprId,
+        const_targets: &mut BTreeSet<usize>,
+        fn_targets: &mut BTreeSet<usize>,
+    ) -> bool {
+        let modules = self.modules;
+        let tree = &modules.module(module).syntax.tree;
+        let init_span = tree.node(body.expr(root).syntax).span;
+        let n = body.items.len();
+        if !charge_arena(self.arena_remaining, self.diags, init_span, n, 5) {
+            return false;
+        }
+        let mut seen = vec![false; n];
+        let mut stack: Vec<CheckedExprId> = Vec::with_capacity(n);
+        stack.push(root);
+        seen[root.index()] = true;
+
+        while let Some(expr_id) = stack.pop() {
+            let row = body.expr(expr_id);
+            let span = tree.node(row.syntax).span;
+            if !work(self.signatures, self.diags, span) {
+                return false;
+            }
+            if let Some(sym_ref) = row.symbol
+                && self.interfaces.symbol(sym_ref).decl_kind == SyntaxKind::Const
+            {
+                const_targets.insert(self.constants.index_by_symbol(sym_ref));
+            }
+            let mut syntax_nid = row.syntax;
+            if tree.node(syntax_nid).kind == SyntaxKind::Postfix
+                && let Some(last) = tree.node(syntax_nid).children.last().copied().flatten()
+            {
+                syntax_nid = last;
+            }
+            let syntax_kind = tree.node(syntax_nid).kind;
+            let callable = !row.operands.is_empty()
+                && self
+                    .signatures
+                    .types
+                    .get(body.expr(row.operands[0]).ty)
+                    .kind
+                    == SourceTypeKind::Function;
+            let is_fn = row
+                .symbol
+                .is_some_and(|s| self.interfaces.symbol(s).decl_kind == SyntaxKind::Fn);
+            let is_const = row
+                .symbol
+                .is_some_and(|s| self.interfaces.symbol(s).decl_kind == SyntaxKind::Const);
+            if row.native.is_none()
+                && ((syntax_kind == SyntaxKind::Call
+                    && callable
+                    && (row.symbol.is_none() || is_fn || is_const))
+                    || (is_fn && !row.operands.is_empty() && syntax_kind != SyntaxKind::Group))
+            {
+                let Some((target, _)) = self.callee(body, module, row.operands[0], false) else {
+                    return false;
+                };
+                if let CalleeTarget::Known(vertex) = target {
+                    let count = self.constants.items.len();
+                    if vertex < count {
+                        const_targets.insert(vertex);
+                    } else {
+                        fn_targets.insert(vertex - count);
+                    }
+                }
+            }
+            for &op_id in &row.operands {
+                if seen[op_id.index()] {
+                    continue;
+                }
+                seen[op_id.index()] = true;
+                stack.push(op_id);
+            }
+        }
+        true
+    }
+
+    fn deferred_function_scan(
+        &mut self,
+        function: usize,
+    ) -> Option<(BTreeSet<usize>, BTreeSet<usize>)> {
+        if let Some(scan) = &self.deferred_function_scans[function] {
+            return Some(scan.clone());
+        }
+        let functions = self.functions;
+        let f = &functions[function];
+        let root = f.body.root?;
+        let mut const_targets = BTreeSet::new();
+        let mut fn_targets = BTreeSet::new();
+        if !self.scan_deferred_body(
+            &f.body,
+            f.symbol.module,
+            root,
+            &mut const_targets,
+            &mut fn_targets,
+        ) {
+            return None;
+        }
+        let scan = (const_targets, fn_targets);
+        self.deferred_function_scans[function] = Some(scan.clone());
+        Some(scan)
+    }
+
+    fn deferred_constant_targets(&mut self, index: usize) -> Option<BTreeSet<usize>> {
+        let constants = self.constants;
+        let body = &constants.initializers[index];
+        let module = constants.items[index].0.module;
+        let root = body.root?;
+        let modules = self.modules;
+        let tree = &modules.module(module).syntax.tree;
+        let init_span = tree.node(body.expr(root).syntax).span;
+        let n = body.items.len();
+        if !charge_arena(self.arena_remaining, self.diags, init_span, n, 5) {
+            return None;
+        }
+        let mut seen = vec![false; n];
+        let mut stack: Vec<CheckedExprId> = Vec::with_capacity(n);
+        stack.push(root);
+        seen[root.index()] = true;
+        let mut const_targets = BTreeSet::new();
+        let mut fn_targets = BTreeSet::new();
+
+        while let Some(expr_id) = stack.pop() {
+            let row = body.expr(expr_id);
+            let span = tree.node(row.syntax).span;
+            if !work(self.signatures, self.diags, span) {
+                return None;
+            }
+            if row.lambda.is_some() {
+                if let Some(&lambda_body) = row.operands.first()
+                    && !self.scan_deferred_body(
+                        body,
+                        module,
+                        lambda_body,
+                        &mut const_targets,
+                        &mut fn_targets,
+                    )
+                {
+                    return None;
+                }
+                continue;
+            }
+            for &op_id in &row.operands {
+                if seen[op_id.index()] {
+                    continue;
+                }
+                seen[op_id.index()] = true;
+                stack.push(op_id);
+            }
+        }
+
+        let functions = self.functions;
+        let mut seen_functions = vec![false; functions.len()];
+        let mut function_stack: Vec<usize> = fn_targets.iter().copied().collect();
+        while let Some(function) = function_stack.pop() {
+            if seen_functions[function] {
+                continue;
+            }
+            seen_functions[function] = true;
+            let (function_consts, function_calls) = self.deferred_function_scan(function)?;
+            const_targets.extend(function_consts);
+            for callee in function_calls {
+                if !seen_functions[callee] {
+                    function_stack.push(callee);
+                }
+            }
+            let vertex = constants.items.len() + function;
+            for edge in &self.vertices[vertex].edges {
+                if edge.target < constants.items.len() {
+                    const_targets.insert(edge.target);
+                } else if !seen_functions[edge.target - constants.items.len()] {
+                    function_stack.push(edge.target - constants.items.len());
+                }
+            }
+        }
+        const_targets.remove(&index);
+        Some(const_targets)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -592,6 +780,7 @@ pub(crate) fn order_constants(
         vertices: vec![Vertex::default(); total_vertices],
         sig_to_func,
         seen_proofs: Vec::new(),
+        deferred_function_scans: vec![None; functions.len()],
     };
 
     for i in 0..total_vertices {
@@ -607,6 +796,7 @@ pub(crate) fn order_constants(
     }
 
     let mut reverse: Vec<Vec<usize>> = vec![Vec::new(); count];
+    let mut const_edges: Vec<Vec<usize>> = vec![Vec::new(); count];
     let mut seen = vec![0usize; total_vertices];
     let mut stack: Vec<usize> = Vec::with_capacity(total_vertices);
     let mut pending = vec![0usize; count];
@@ -638,6 +828,7 @@ pub(crate) fn order_constants(
                         return None;
                     }
                     reverse[target].push(i);
+                    const_edges[i].push(target);
                     pending[i] += 1;
                 }
                 if seen[target] == epoch {
@@ -648,6 +839,52 @@ pub(crate) fn order_constants(
                     stack.push(target);
                 }
             }
+        }
+    }
+
+    let mut reachability_seen = vec![0usize; count];
+    let mut reachability_stack: Vec<usize> = Vec::with_capacity(count);
+    let mut reachability_epoch = 0usize;
+    for i in 0..count {
+        let deferred_targets = deps.deferred_constant_targets(i)?;
+        let span = interfaces.symbol(constants.items[i].0).declaration_span;
+        for target in deferred_targets {
+            if const_edges[i].contains(&target) {
+                continue;
+            }
+            reachability_epoch += 1;
+            reachability_stack.clear();
+            reachability_stack.push(target);
+            reachability_seen[target] = reachability_epoch;
+            let mut reaches = false;
+            while let Some(at) = reachability_stack.pop() {
+                for &next in &const_edges[at] {
+                    if !work(deps.signatures, deps.diags, span) {
+                        return None;
+                    }
+                    if next == i {
+                        reaches = true;
+                        break;
+                    }
+                    if reachability_seen[next] == reachability_epoch {
+                        continue;
+                    }
+                    reachability_seen[next] = reachability_epoch;
+                    reachability_stack.push(next);
+                }
+                if reaches {
+                    break;
+                }
+            }
+            if reaches {
+                continue;
+            }
+            if !charge_arena(deps.arena_remaining, deps.diags, span, 1, 24) {
+                return None;
+            }
+            reverse[target].push(i);
+            const_edges[i].push(target);
+            pending[i] += 1;
         }
     }
 

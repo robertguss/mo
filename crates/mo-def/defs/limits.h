@@ -46,6 +46,11 @@
 #define MO_LIMIT_MANIFEST_SIZE (64 << 10)
 #define MO_LIMIT_DEPENDENCIES 64
 
+/* Files and total bytes in one fetched git dependency: E1110. mo deps refuses a larger package
+ * and the loader refuses to hash one. */
+#define MO_LIMIT_PACKAGE_FILES 4096
+#define MO_LIMIT_PACKAGE_SIZE (64 << 20)
+
 /* Unqualified names imported by one module, including exposed choice cases: E1060. This
  * bounds expansion when a short use line brings in a large choice interface. */
 #define MO_LIMIT_MODULE_IMPORTS (1 << 20)
@@ -75,9 +80,9 @@
  * exhaustion. The byte limit covers both input and canonical output. Nodes also bound wide
  * lists and the printer's work on caller-built trees. */
 #define MO_LIMIT_CORE_DEPTH 4096
-#define MO_LIMIT_CORE_TEXT_SIZE (8 << 20)
-#define MO_LIMIT_CORE_NODES (1 << 20)
-#define MO_LIMIT_CORE_SCRATCH_SIZE (128 << 20)
+#define MO_LIMIT_CORE_TEXT_SIZE (16 << 20)
+#define MO_LIMIT_CORE_NODES (1 << 21)
+#define MO_LIMIT_CORE_SCRATCH_SIZE (256 << 20)
 
 /* Core checking keeps interned types, prepared expressions, lexical indices and memo answers.
  * Size its two arenas from the interchange node budget, not the text codec's scratch budget.
@@ -155,13 +160,13 @@
 
 /* Inference work shared by every body checked against one preparation, E1107.
  * A hostile program cannot multiply the per-function budget by its functions. */
-#define MO_LIMIT_PROGRAM_CHECK_WORK (UINT64_C(1) << 28)
+#define MO_LIMIT_PROGRAM_CHECK_WORK (UINT64_C(1) << 30)
 
 /* Lowering charges allocation bytes and algorithm steps to this shared budget,
  * independently of the caller arena (E1152). Emitted Core nodes are bounded by
  * MO_LIMIT_CORE_NODES; paths by MO_LIMIT_CORE_DEPTH (E1153). Generic discovery
  * also retains MO_LIMIT_INSTANTIATION_DEPTH (E1153). */
-#define MO_LIMIT_LOWER_WORK (UINT64_C(1) << 28)
+#define MO_LIMIT_LOWER_WORK (UINT64_C(1) << 30)
 
 /* Reserved POSIX stack for source-stage execution, not an input restriction.
  * Tests, fuzzing and source tools use base/stack.h. */
@@ -252,6 +257,7 @@
 #define MO_LIMIT_API_QUEUE 64
 #define MO_LIMIT_API_KEEPALIVE_REQUESTS 100
 #define MO_LIMIT_API_KEEPALIVE_IDLE_US UINT64_C(15000000)
+#define MO_LIMIT_API_KEEPALIVE_CONNS 256
 #define MO_LIMIT_API_WATCH_POLL_US UINT64_C(250000)
 #define MO_LIMIT_API_JOB_POLL_US UINT64_C(250000)
 #define MO_LIMIT_API_JOB_STALE_SECONDS 300
@@ -715,6 +721,22 @@ static inline struct mo_limits mo_limits_default(void) {
 #define MO_LIMIT_BUNDLE_FILES 64
 #define MO_LIMIT_BUNDLE_PATH_BYTES 255
 #define MO_LIMIT_BUNDLE_BYTES (1024 * 1024)
+
+/* Universal capability flight recorder (.motrace): recorded hostop/actor events per trace,
+ * total trace file size, rewind checkpoints, and the in-memory recent-trace ring on api servers. */
+#define MO_LIMIT_TRACE_EVENTS 262144
+#define MO_LIMIT_CHAOS_RUNS 1024
+#define MO_LIMIT_TRACE_BYTES (64 << 20)
+#define MO_LIMIT_TRACE_CHECKPOINTS 1024
+#define MO_LIMIT_API_RECENT_TRACES 32
+
+/* Bytes in one message a client sends to mo lsp. A message carries a whole file as a JSON string,
+ * so this is above MO_LIMIT_FILE_SIZE; a longer message ends the session. */
+#define MO_LIMIT_LSP_MESSAGE_SIZE (32 << 20)
+
+/* Seconds mo lsp lets one example run while the file is edited. An example still running then
+ * is reported as interrupted, so a loop that never ends cannot hold the editor. */
+#define MO_LIMIT_LSP_EXAMPLE_SECONDS 1
 
 /* Installed CLI launcher name and generated wrapper script size (mo install). */
 #define MO_LIMIT_INSTALL_NAME 128

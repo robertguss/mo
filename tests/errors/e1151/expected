@@ -1,7 +1,0 @@
-error E1151: the lowering arena has no room  main.mo:63417:5
-
-  63417 |     63413: 63414
-        |     ^^^^^^^^^^^^
-  63418 |     63414: 63415
-        | ^^^^
-

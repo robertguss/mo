@@ -231,6 +231,73 @@ fn b64url_value(ch: u8) -> Option<u32> {
     }
 }
 
+fn canonical_nan_f64() -> f64 {
+    f64::from_bits(0x7ff8_0000_0000_0000)
+}
+
+fn byte_index_at_char(text: &str, char_index: usize) -> usize {
+    if char_index == 0 {
+        return 0;
+    }
+    match text.char_indices().nth(char_index) {
+        Some((index, _)) => index,
+        None => text.len(),
+    }
+}
+
+fn char_index_at_byte(text: &str, byte_index: usize) -> i64 {
+    text[..byte_index].chars().count() as i64
+}
+
+fn make_pair_option(
+    heap: &Heap,
+    types: &TypeTable,
+    result_ty: u32,
+    value: Option<(Value, Value)>,
+) -> Result<Value, PrimError> {
+    let Some((left, right)) = value else {
+        return Ok(heap.make_option(types, result_ty, None)?);
+    };
+    let pair_ty = types.get(result_ty).cases[1].fields[0].ty;
+    #[expect(
+        clippy::expect_used,
+        reason = "verified bytecode guarantees tuple layout for split_once"
+    )]
+    let layout = types
+        .find_tuple_layout(pair_ty)
+        .expect("tuple layout for split_once");
+    let pair = heap.construct(types, layout, vec![left, right])?;
+    Ok(heap.make_option(types, result_ty, Some(pair))?)
+}
+
+fn canonical_f32(a: f64) -> f32 {
+    if a.is_nan() {
+        f32::from_bits(0x7fc0_0000)
+    } else {
+        a as f32
+    }
+}
+
+fn read_int_le<const N: usize>(bytes: &[u8], signed: bool) -> i64 {
+    let mut raw = [0u8; 8];
+    raw[..N].copy_from_slice(&bytes[..N]);
+    let unsigned = u64::from_le_bytes(raw);
+    match (N, signed) {
+        (2, false) => i64::from(unsigned as u16),
+        (4, false) => i64::from(unsigned as u32),
+        _ => unsigned as i64,
+    }
+}
+
+fn bytes_slice_at(bytes: &[u8], offset: i64, width: usize) -> Option<&[u8]> {
+    if offset < 0 {
+        return None;
+    }
+    let start = offset as usize;
+    let end = start.checked_add(width)?;
+    bytes.get(start..end)
+}
+
 pub fn call(
     heap: &Heap,
     types: &TypeTable,
@@ -459,6 +526,75 @@ pub fn call(
             Ok(heap.alloc_text(out)?)
         }
 
+        PrimId::TextFind | PrimId::TextRfind => {
+            let text = args[0].as_text();
+            let needle = args[1].as_text();
+            let found = if prim == PrimId::TextFind {
+                if needle.is_empty() {
+                    Some(0)
+                } else {
+                    text.find(needle).map(|byte| char_index_at_byte(text, byte))
+                }
+            } else if needle.is_empty() {
+                Some(text.chars().count() as i64)
+            } else {
+                text.rfind(needle)
+                    .map(|byte| char_index_at_byte(text, byte))
+            };
+            Ok(heap.make_option(types, result_ty, found.map(Value::Int))?)
+        }
+        PrimId::TextSplitOnce | PrimId::TextRsplitOnce => {
+            let text = args[0].as_text();
+            let sep = args[1].as_text();
+            if sep.is_empty() {
+                return Err(PrimError::Outside(if prim == PrimId::TextSplitOnce {
+                    "Text.split_once with an empty separator"
+                } else {
+                    "Text.rsplit_once with an empty separator"
+                }));
+            }
+            let split = if prim == PrimId::TextSplitOnce {
+                text.split_once(sep)
+            } else {
+                text.rsplit_once(sep)
+            };
+            let value = match split {
+                Some((before, after)) => Some((
+                    heap.alloc_text(before.to_string())?,
+                    heap.alloc_text(after.to_string())?,
+                )),
+                None => None,
+            };
+            make_pair_option(heap, types, result_ty, value)
+        }
+        PrimId::TextSlice => {
+            let from = args[1].as_int();
+            let to = args[2].as_int();
+            if from < 0 || to < 0 {
+                return Err(PrimError::Outside("Text.slice with a negative index"));
+            }
+            let text = args[0].as_text();
+            let char_count = if text.is_ascii() {
+                text.len()
+            } else {
+                text.chars().count()
+            };
+            let start_char = (from as u64).min(char_count as u64) as usize;
+            let end_char = (to as u64).min(char_count as u64) as usize;
+            if start_char >= end_char {
+                return Ok(heap.text_slice(&mut args[0], 0, 0)?);
+            }
+            let (start, end) = if text.is_ascii() {
+                (start_char, end_char)
+            } else {
+                (
+                    byte_index_at_char(text, start_char),
+                    byte_index_at_char(text, end_char),
+                )
+            };
+            Ok(heap.text_slice(&mut args[0], start, end - start)?)
+        }
+
         // Char primitives
         PrimId::CharCode => Ok(Value::Int(i64::from(args[0].as_char() as u32))),
         PrimId::CharIsAsciiDigit => Ok(Value::Bool(args[0].as_char().is_ascii_digit())),
@@ -509,6 +645,40 @@ pub fn call(
             let end = (to as u64).min(bytes.len() as u64) as usize;
             let start = (from as u64).min(end as u64) as usize;
             Ok(heap.alloc_bytes(bytes[start..end].to_vec())?)
+        }
+        PrimId::BytesConcat => {
+            let total = args[0]
+                .as_bytes()
+                .len()
+                .saturating_add(args[1].as_bytes().len());
+            check_value_bytes_fit(total)?;
+            let [left, right, ..] = args else {
+                unreachable!()
+            };
+            Ok(heap.bytes_concat(left, right)?)
+        }
+        PrimId::BytesFind => {
+            let haystack = args[0].as_bytes();
+            let needle = args[1].as_bytes();
+            let from = args[2].as_int();
+            if from < 0 {
+                return Err(PrimError::Outside("Bytes.find with a negative index"));
+            }
+            if (from as u64) > haystack.len() as u64 {
+                return Ok(heap.make_option(types, result_ty, None)?);
+            }
+            let start = from as usize;
+            let found = if needle.is_empty() {
+                Some(start)
+            } else if needle.len() > haystack.len() - start {
+                None
+            } else {
+                haystack[start..]
+                    .windows(needle.len())
+                    .position(|window| window == needle)
+                    .map(|pos| start + pos)
+            };
+            Ok(heap.make_option(types, result_ty, found.map(|n| Value::Int(n as i64)))?)
         }
         PrimId::BytesJoin => {
             let list = args[0].as_list();
@@ -710,6 +880,101 @@ pub fn call(
             } else {
                 None
             };
+            Ok(heap.make_option(types, result_ty, opt)?)
+        }
+        PrimId::BytesFromU16Le => {
+            let n = args[0].as_int();
+            if !(0..=65535).contains(&n) {
+                return Err(PrimError::Outside(
+                    "Bytes.from_u16_le value outside 0 to 65535",
+                ));
+            }
+            Ok(heap.alloc_bytes((n as u16).to_le_bytes().to_vec())?)
+        }
+        PrimId::BytesFromU32Le => {
+            let n = args[0].as_int();
+            if !(0..=4_294_967_295).contains(&n) {
+                return Err(PrimError::Outside(
+                    "Bytes.from_u32_le value outside 0 to 4294967295",
+                ));
+            }
+            Ok(heap.alloc_bytes((n as u32).to_le_bytes().to_vec())?)
+        }
+        PrimId::BytesFromI64Le => Ok(heap.alloc_bytes(args[0].as_int().to_le_bytes().to_vec())?),
+        PrimId::BytesU16LeAt | PrimId::BytesU32LeAt | PrimId::BytesI64LeAt => {
+            let width = match prim {
+                PrimId::BytesU16LeAt => 2,
+                PrimId::BytesU32LeAt => 4,
+                _ => 8,
+            };
+            let opt = bytes_slice_at(args[0].as_bytes(), args[1].as_int(), width).map(|slice| {
+                let signed = width == 8;
+                let value = match width {
+                    2 => read_int_le::<2>(slice, signed),
+                    4 => read_int_le::<4>(slice, signed),
+                    _ => read_int_le::<8>(slice, signed),
+                };
+                Value::Int(value)
+            });
+            Ok(heap.make_option(types, result_ty, opt)?)
+        }
+        PrimId::BytesFromF32Be | PrimId::BytesFromF32Le => {
+            let value = canonical_f32(args[0].as_float());
+            let raw = if prim == PrimId::BytesFromF32Be {
+                value.to_be_bytes()
+            } else {
+                value.to_le_bytes()
+            };
+            Ok(heap.alloc_bytes(raw.to_vec())?)
+        }
+        PrimId::BytesFromF64Be | PrimId::BytesFromF64Le => {
+            let input = args[0].as_float();
+            let value = if input.is_nan() {
+                canonical_nan_f64()
+            } else {
+                input
+            };
+            let raw = if prim == PrimId::BytesFromF64Be {
+                value.to_be_bytes()
+            } else {
+                value.to_le_bytes()
+            };
+            Ok(heap.alloc_bytes(raw.to_vec())?)
+        }
+        PrimId::BytesF32BeAt
+        | PrimId::BytesF32LeAt
+        | PrimId::BytesF64BeAt
+        | PrimId::BytesF64LeAt => {
+            let width = if matches!(prim, PrimId::BytesF32BeAt | PrimId::BytesF32LeAt) {
+                4
+            } else {
+                8
+            };
+            let big_endian = matches!(prim, PrimId::BytesF32BeAt | PrimId::BytesF64BeAt);
+            let opt = bytes_slice_at(args[0].as_bytes(), args[1].as_int(), width).map(|slice| {
+                let mut value = if width == 4 {
+                    let mut raw = [0u8; 4];
+                    raw.copy_from_slice(slice);
+                    let decoded = if big_endian {
+                        f32::from_be_bytes(raw)
+                    } else {
+                        f32::from_le_bytes(raw)
+                    };
+                    f64::from(decoded)
+                } else {
+                    let mut raw = [0u8; 8];
+                    raw.copy_from_slice(slice);
+                    if big_endian {
+                        f64::from_be_bytes(raw)
+                    } else {
+                        f64::from_le_bytes(raw)
+                    }
+                };
+                if value.is_nan() {
+                    value = canonical_nan_f64();
+                }
+                Value::Float(value)
+            });
             Ok(heap.make_option(types, result_ty, opt)?)
         }
         PrimId::BytesCompareSliceAt => {

@@ -1,4 +1,4 @@
-//! Lossless `.core` v0.11 S-expression parser and canonical printer for all 16
+//! Lossless `.core` v0.12 S-expression parser and canonical printer for all 16
 //! Core document categories, matching `src/core/text.c`, `src/core/text_schema.def`,
 //! and `formal/TEXT.md` byte-for-byte with explicit heap stacks (O(1) call stack
 //! up to `MO_LIMIT_CORE_DEPTH = 4096`).
