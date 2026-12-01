@@ -1057,6 +1057,17 @@ that is not a capability is an E1110. The ceiling does not cover three things: a
 call a function it is handed and pass it a value of a type parameter, which it cannot itself
 inspect; it may `stop` the program (8.4); and it may declare actors of its own (11.7).
 
+A dependency may instead name a git repository: `pkg = { git = "https://host/owner/pkg", rev = "v1.2.0" }`.
+`git` is an `https://`, `ssh://` or `file://` address and `rev` is a tag or a full commit id;
+`src` and `allow` apply as they do to a path. `mo deps` fetches every git dependency, and those
+that the fetched packages declare, into `.mo/deps/` beside the entry program's `mo.toml`, and
+records each one's commit and the SHA-256 of its files in `mo.lock`. Checking and running a
+program never use the network. They read `.mo/deps/`, and a git dependency that has not been
+fetched, or whose files differ from what `mo.lock` records, is an E1110. `mo deps` refuses a
+`rev` whose files are no longer those in `mo.lock`, and `mo deps --update` fetches every
+dependency again and writes `mo.lock` anew. A path dependency declared by a fetched package
+must stay inside that package's folder, and a fetched package may not hold a symbolic link.
+
 ### 10.4 Constants
 
 A module may bind fixed values at its top level:

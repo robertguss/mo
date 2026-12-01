@@ -33,6 +33,10 @@ use crate::embedded::{
     EmbeddedLibrary, EmbeddedSource, default_embedded_library, default_library_root,
 };
 use crate::ids::ModuleId;
+use crate::packages::{
+    GitDependency, LOCK_FILE, LockEntry, VENDOR_FOLDER, git_rev_allowed, git_url_allowed,
+    read_lock, tree_sha256, vendor_folder,
+};
 use crate::types::{capability_allowed, is_capability_name};
 
 /// Library modules loaded lazily only when a `use` line (or implicit `api`/`Sqlite`/`Network` mention)
@@ -189,6 +193,7 @@ struct DepPackage {
     root_slash: Vec<Vec<u8>>,
     real_roots: Vec<Vec<u8>>,
     direct: Vec<usize>,
+    confined: Option<Vec<u8>>,
 }
 
 type FoundModule = (Vec<u8>, Option<Vec<u8>>, usize);
@@ -219,6 +224,10 @@ struct Loader<'s, 'd> {
     entry_direct: Vec<usize>,
     deps: Vec<DepPackage>,
     grants: Vec<(usize, usize, Option<Vec<String>>)>,
+    lock_root: Option<Vec<u8>>,
+    lock: Option<Vec<LockEntry>>,
+    git_deps: Vec<GitDependency>,
+    collect_git: bool,
     manifests: Vec<String>,
     memory_only: bool,
     upgrade: bool,
@@ -251,6 +260,10 @@ impl<'s, 'd> Loader<'s, 'd> {
             entry_direct: Vec::new(),
             deps: Vec::new(),
             grants: Vec::new(),
+            lock_root: None,
+            lock: None,
+            git_deps: Vec::new(),
+            collect_git: false,
             manifests: Vec::new(),
             memory_only,
             upgrade,
@@ -906,6 +919,7 @@ impl<'s, 'd> Loader<'s, 'd> {
         real_manifest_dir: &[u8],
         dep_path: &str,
         dep_src: Option<&str>,
+        confine: Option<&[u8]>,
         stack_dirs: &mut Vec<Vec<u8>>,
     ) -> Option<usize> {
         let raw_dir = if dep_path.starts_with('/') {
@@ -928,6 +942,14 @@ impl<'s, 'd> Loader<'s, 'd> {
                 return None;
             }
         };
+        if confine.is_some_and(|root| !is_under_or_equal(root, &resolved_dir)) {
+            self.manifest_error(
+                manifest_path,
+                "a path dependency of a fetched package leaves that package's folder",
+                None,
+            );
+            return None;
+        }
         if stack_dirs.iter().any(|d| d == &resolved_dir) {
             self.manifest_error(
                 manifest_path,
@@ -1013,6 +1035,7 @@ impl<'s, 'd> Loader<'s, 'd> {
             root_slash,
             real_roots,
             direct: Vec::new(),
+            confined: confine.map(<[u8]>::to_vec),
         });
 
         let dep_slash = self.ensure_trailing_slash(&resolved_dir)?;
@@ -1030,6 +1053,70 @@ impl<'s, 'd> Loader<'s, 'd> {
             self.deps[idx].direct = direct;
         }
         Some(idx + 1)
+    }
+
+    fn git_dependency(
+        &mut self,
+        manifest_path: &[u8],
+        git: String,
+        rev: String,
+    ) -> Option<Option<Vec<u8>>> {
+        let root = bytes_to_path(self.lock_root.as_deref()?).into_owned();
+        let folder = vendor_folder(&git, &rev);
+        let dir = root.join(VENDOR_FOLDER).join(&folder);
+        let known = self.git_deps.iter().find(|dep| dep.folder == folder);
+        let fetched = match known {
+            Some(dep) => dep.fetched,
+            None => {
+                if self.lock.is_none() {
+                    self.lock = read_lock(&root.join(LOCK_FILE));
+                }
+                let Some(lock) = &self.lock else {
+                    self.manifest_error(
+                        manifest_path,
+                        "mo.lock can't be read; run mo deps --update to write it again",
+                        None,
+                    );
+                    return None;
+                };
+                let recorded = lock.iter().find(|entry| entry.folder == folder);
+                let fetched = recorded.is_some_and(|entry| {
+                    tree_sha256(&dir).is_some_and(|sha256| sha256 == entry.sha256)
+                });
+                if !fetched && !self.collect_git {
+                    self.manifest_error(
+                        manifest_path,
+                        match recorded {
+                            Some(_) if dir.is_dir() => {
+                                "a fetched dependency no longer matches mo.lock; run mo deps"
+                            }
+                            _ => "a git dependency in mo.toml has not been fetched; run mo deps",
+                        },
+                        None,
+                    );
+                    return None;
+                }
+                self.git_deps.push(GitDependency {
+                    git,
+                    rev,
+                    folder,
+                    fetched,
+                });
+                fetched
+            }
+        };
+        if !fetched {
+            return Some(None);
+        }
+        let real = canonicalize_path(&dir);
+        if real.is_none() {
+            self.manifest_error(
+                manifest_path,
+                "a dependency folder in mo.toml does not exist",
+                None,
+            );
+        }
+        real.map(Some)
     }
 
     fn load_manifest_recursive(
@@ -1318,6 +1405,8 @@ impl<'s, 'd> Loader<'s, 'd> {
                     let mut dep_path: Option<String> = None;
                     let mut dep_src: Option<String> = None;
                     let mut dep_allow: Option<Vec<String>> = None;
+                    let mut dep_git: Option<String> = None;
+                    let mut dep_rev: Option<String> = None;
                     loop {
                         let Some(tkey) = toml_parse_bare_key(inner, &mut ip) else {
                             self.manifest_error(
@@ -1409,11 +1498,36 @@ impl<'s, 'd> Loader<'s, 'd> {
                                     return None;
                                 }
                                 dep_src = Some(tval);
+                            } else if tkey == "git" || tkey == "rev" {
+                                let slot = match tkey {
+                                    "git" => &mut dep_git,
+                                    _ => &mut dep_rev,
+                                };
+                                let valid = match tkey {
+                                    "git" => git_url_allowed(&tval),
+                                    _ => git_rev_allowed(&tval),
+                                };
+                                if slot.is_some() || !valid {
+                                    self.manifest_error(
+                                        manifest_path,
+                                        match tkey {
+                                            "git" => {
+                                                "git in mo.toml must be one https://, ssh:// or file:// address"
+                                            }
+                                            _ => "rev in mo.toml must be one tag name or commit id",
+                                        },
+                                        None,
+                                    );
+                                    return None;
+                                }
+                                *slot = Some(tval);
                             } else {
                                 self.manifest_error(
                                     manifest_path,
                                     "unknown key in dependency inline table in mo.toml",
-                                    Some("Supported dependency keys are path, src and allow."),
+                                    Some(
+                                        "Supported dependency keys are path, git, rev, src and allow.",
+                                    ),
                                 );
                                 return None;
                             }
@@ -1441,20 +1555,37 @@ impl<'s, 'd> Loader<'s, 'd> {
                             return None;
                         }
                     }
-                    let Some(dep_path) = dep_path else {
-                        self.manifest_error(
-                            manifest_path,
-                            "a dependency table in mo.toml requires path = \"...\"",
-                            None,
-                        );
-                        return None;
-                    };
                     dep_keys.push(key.to_string());
+                    let (dep_path, confine) = match (dep_path, dep_git, dep_rev) {
+                        (Some(path), None, None) => {
+                            let confine = declarer
+                                .checked_sub(1)
+                                .and_then(|pkg| self.deps[pkg].confined.clone());
+                            (path, confine)
+                        }
+                        (None, Some(git), Some(rev)) => {
+                            match self.git_dependency(manifest_path, git, rev)? {
+                                Some(folder) => {
+                                    (String::from_utf8_lossy(&folder).into_owned(), Some(folder))
+                                }
+                                None => continue,
+                            }
+                        }
+                        _ => {
+                            self.manifest_error(
+                                manifest_path,
+                                "a dependency table in mo.toml requires path = \"...\", or git = \"...\" with rev = \"...\"",
+                                None,
+                            );
+                            return None;
+                        }
+                    };
                     let dep_id = self.resolve_dep_entry(
                         manifest_path,
                         real_manifest_dir,
                         &dep_path,
                         dep_src.as_deref(),
+                        confine.as_deref(),
                         stack_dirs,
                     )?;
                     self.grants.push((declarer, dep_id, dep_allow));
@@ -1498,6 +1629,7 @@ impl<'s, 'd> Loader<'s, 'd> {
                 if !meta.is_file() {
                     return self.manifest_error(&cand, "mo.toml is not a regular file", None);
                 }
+                self.lock_root = Some(cur.clone());
                 let mut stack_dirs = vec![cur.clone()];
                 let Some(direct) = self.load_manifest_recursive(&cand, &cur, 0, &mut stack_dirs)
                 else {
@@ -2169,6 +2301,24 @@ pub fn load_program_overlay(
     };
     diags.sort();
     set
+}
+
+pub fn git_dependencies(
+    folder: &Path,
+    diags: &mut DiagBag,
+) -> Option<(Option<PathBuf>, Vec<GitDependency>)> {
+    let mut sources = SourceMap::new();
+    let mut loader = Loader::new(&mut sources, diags, None, false, false, 0);
+    loader.real_root = Some(canonicalize_path(folder)?);
+    loader.collect_git = true;
+    if !loader.discover_and_load_manifest() {
+        return None;
+    }
+    let root = loader
+        .lock_root
+        .as_deref()
+        .map(|root| bytes_to_path(root).into_owned());
+    Some((root, loader.git_deps))
 }
 
 fn load_entry(loader: &mut Loader<'_, '_>, raw_entry: &[u8], options: &LoadOptions) -> bool {

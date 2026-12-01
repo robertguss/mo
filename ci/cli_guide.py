@@ -129,7 +129,7 @@ def guide_claims(binary):
     result = run(binary, ["query", "tests/errors/e1413/main.mo", "nothing", "--export",
                           "tests/errors/missing.moex"], 2)
     assert result.stderr == b"mo query: no function of that name in that module\n", result
-    says("This build runs `mo check`, `mo run`, `mo test`, `mo format`, `mo fix`, `mo guide`, `mo emit`, `mo serve`, `mo fetch`, `mo push`, `mo replay`, `mo rewind`, `mo query`, `mo history`, `mo diff`, `mo install`, `mo mcp` and `mo lsp`.",
+    says("This build runs `mo check`, `mo run`, `mo test`, `mo format`, `mo fix`, `mo guide`, `mo emit`, `mo serve`, `mo fetch`, `mo push`, `mo replay`, `mo rewind`, `mo query`, `mo history`, `mo diff`, `mo install`, `mo mcp`, `mo lsp` and `mo deps`.",
          "`mo run [--root DIR] [--state-dir DIR] FILE [ARGS...]` grants `DIR` (`.` by default) as "
          "the starting folder for `Files`, `ReadFiles` and `Command` (and `Sqlite` unless "
          "`--state-dir` sets a separate folder for `Sqlite`), refusing an unreadable folder with "

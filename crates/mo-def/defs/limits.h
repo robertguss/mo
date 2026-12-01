@@ -46,6 +46,11 @@
 #define MO_LIMIT_MANIFEST_SIZE (64 << 10)
 #define MO_LIMIT_DEPENDENCIES 64
 
+/* Files and total bytes in one fetched git dependency: E1110. mo deps refuses a larger package
+ * and the loader refuses to hash one. */
+#define MO_LIMIT_PACKAGE_FILES 4096
+#define MO_LIMIT_PACKAGE_SIZE (64 << 20)
+
 /* Unqualified names imported by one module, including exposed choice cases: E1060. This
  * bounds expansion when a short use line brings in a large choice interface. */
 #define MO_LIMIT_MODULE_IMPORTS (1 << 20)

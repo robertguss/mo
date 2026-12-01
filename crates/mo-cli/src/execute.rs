@@ -656,6 +656,7 @@ pub fn execute_cli(
     match cli.command {
         Command::Mcp => return crate::mcp_cmd::run_mcp(cli, output, errors),
         Command::Lsp => return crate::lsp_cmd::run_lsp(cli, output, errors),
+        Command::Deps => return crate::deps_cmd::run_deps(cli, output, errors),
         Command::Rewind => {
             return run_on_source_stack(|| crate::rewind_cmd::run_rewind(cli, output, errors))
                 .unwrap_or_else(|reason| {

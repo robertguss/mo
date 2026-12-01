@@ -42,6 +42,7 @@ pub enum Command {
     Rewind = 20,
     Mcp = 21,
     Lsp = 22,
+    Deps = 23,
 }
 
 impl Command {
@@ -74,6 +75,7 @@ impl Command {
             | Self::SandboxRun
             | Self::Mcp
             | Self::Lsp
+            | Self::Deps
             | Self::Version
             | Self::Help => None,
         }
@@ -104,6 +106,7 @@ impl Command {
             Self::Rewind => "rewind",
             Self::Mcp => "mcp",
             Self::Lsp => "lsp",
+            Self::Deps => "deps",
             Self::Version => "--version",
             Self::Help => "--help",
         }
@@ -177,6 +180,7 @@ pub struct Cli {
     pub install_standalone: bool,
     pub install_icon: Option<Vec<u8>>,
     pub stdin_mode: bool,
+    pub update: bool,
     pub emit_tests: bool,
     pub read_only: bool,
     pub allow_hosts: Option<Vec<u8>>,
@@ -255,6 +259,7 @@ impl Default for Cli {
             install_standalone: false,
             install_icon: None,
             stdin_mode: false,
+            update: false,
             emit_tests: false,
             read_only: false,
             allow_hosts: None,
@@ -594,6 +599,7 @@ enum FlagId {
     Name,
     BinDir,
     Stdin,
+    Update,
     Bind,
     Workers,
     Watch,
@@ -1233,6 +1239,15 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         commands: cmd_mask(&[Command::Format]),
     },
     FlagSpec {
+        id: FlagId::Update,
+        name: b"--update",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Deps]),
+    },
+    FlagSpec {
         id: FlagId::Bind,
         name: b"--bind",
         prefix: false,
@@ -1340,6 +1355,7 @@ fn set_flag(
         FlagId::Standalone => out.install_standalone = true,
         FlagId::Icon => out.install_icon = op_bytes(),
         FlagId::Stdin => out.stdin_mode = true,
+        FlagId::Update => out.update = true,
         FlagId::Bind => {
             if !is_valid_ipv4(op_slice) {
                 return Err(refuse(
@@ -1484,7 +1500,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     if argv.len() < 2 {
         return Err(refuse(
             "expected a command: check, run, test, format, fix, guide, emit, serve, \
-             fetch, push, replay, rewind, query, rehearse, history, diff, install, index, sandbox-run, mcp or lsp",
+             fetch, push, replay, rewind, query, rehearse, history, diff, install, index, sandbox-run, mcp, lsp or deps",
             None,
             None,
         ));
@@ -1598,12 +1614,13 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
         (b"sandbox-run", Command::SandboxRun),
         (b"mcp", Command::Mcp),
         (b"lsp", Command::Lsp),
+        (b"deps", Command::Deps),
     ];
 
     let Some((_, cmd)) = COMMAND_NAMES.iter().find(|(name, _)| *name == command) else {
         return Err(refuse(
             "unknown command (expected check, run, test, format, fix, guide, emit, serve, \
-             fetch, push, replay, rewind, query, rehearse, history, diff, install, index, sandbox-run, mcp or lsp)",
+             fetch, push, replay, rewind, query, rehearse, history, diff, install, index, sandbox-run, mcp, lsp or deps)",
             Some(command),
             None,
         ));
@@ -1691,7 +1708,10 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
         if arg.is_empty() {
             return Err(refuse("file name must not be empty", Some(arg), None));
         }
-        if matches!(out.command, Command::Guide | Command::Mcp | Command::Lsp) {
+        if matches!(
+            out.command,
+            Command::Guide | Command::Mcp | Command::Lsp | Command::Deps
+        ) {
             return Err(refuse("this command takes no files", Some(arg), None));
         }
         if !out.files.is_empty()
@@ -1747,7 +1767,12 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     }
     if !matches!(
         out.command,
-        Command::Guide | Command::Serve | Command::Rehearse | Command::Mcp | Command::Lsp
+        Command::Guide
+            | Command::Serve
+            | Command::Rehearse
+            | Command::Mcp
+            | Command::Lsp
+            | Command::Deps
     ) && out.files.is_empty()
         && !(out.command == Command::Format && out.stdin_mode)
         && !(out.command == Command::Replay && out.data.is_some())
@@ -2062,6 +2087,10 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
             "",
             "read Mo source from stdin and write formatted source to stdout",
         ),
+        FlagId::Update => (
+            "",
+            "fetch every git dependency again and write mo.lock anew",
+        ),
         FlagId::Bind => (
             "HOST",
             "IPv4 bind address for api servers (default 127.0.0.1)",
@@ -2191,6 +2220,10 @@ fn command_help_summary(command: Command) -> (&'static str, &'static str) {
             "usage: mo lsp [FLAGS]",
             "Serve editors as a Language Server Protocol server on stdin/stdout.",
         ),
+        Command::Deps => (
+            "usage: mo deps [--update]",
+            "Fetch the git dependencies in mo.toml into .mo/deps and record them in mo.lock.",
+        ),
         Command::Version | Command::Help => (
             "usage: mo <command> [FLAGS] [ARGS...]",
             "Pure-Rust Mo compiler, tester, and runtime.",
@@ -2233,6 +2266,7 @@ pub fn format_help(command: Option<Command>) -> String {
                 Command::SandboxRun,
                 Command::Mcp,
                 Command::Lsp,
+                Command::Deps,
             ];
             for &cmd in ALL_COMMANDS {
                 let (_, desc) = command_help_summary(cmd);
