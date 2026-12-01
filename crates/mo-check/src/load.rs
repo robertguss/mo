@@ -33,6 +33,7 @@ use crate::embedded::{
     EmbeddedLibrary, EmbeddedSource, default_embedded_library, default_library_root,
 };
 use crate::ids::ModuleId;
+use crate::types::{capability_allowed, is_capability_name};
 
 /// Library modules loaded lazily only when a `use` line (or implicit `api`/`Sqlite`/`Network` mention)
 /// requests them (`src/check/load.c:on_use`).
@@ -136,6 +137,9 @@ pub struct LoadedModule {
     pub file: u32,
     pub library: bool,
     pub dependency: bool,
+    /// Capabilities this dependency module's code may use (its `mo.toml` `allow` ceiling), or
+    /// `None` when nothing limits it.
+    pub allow: Option<Vec<String>>,
     /// Target module index for each `use` line in header order.
     pub uses: Vec<ModuleId>,
     pub syntax: ModuleSyntax,
@@ -214,6 +218,8 @@ struct Loader<'s, 'd> {
     embedded: Option<&'static EmbeddedLibrary>,
     entry_direct: Vec<usize>,
     deps: Vec<DepPackage>,
+    /// One row per `[dependencies]` entry: declaring package, declared package, its `allow`.
+    grants: Vec<(usize, usize, Option<Vec<String>>)>,
     manifests: Vec<String>,
     memory_only: bool,
     upgrade: bool,
@@ -245,6 +251,7 @@ impl<'s, 'd> Loader<'s, 'd> {
             embedded,
             entry_direct: Vec::new(),
             deps: Vec::new(),
+            grants: Vec::new(),
             manifests: Vec::new(),
             memory_only,
             upgrade,
@@ -977,7 +984,7 @@ impl<'s, 'd> Loader<'s, 'd> {
                 );
                 return None;
             }
-            let sub_slash = self.ensure_trailing_slash(&resolved_sub)?;
+            let sub_slash = self.ensure_trailing_slash(&shown_from_cwd(&resolved_sub))?;
             real_roots.push(resolved_sub);
             root_slash.push(sub_slash);
         } else {
@@ -993,7 +1000,7 @@ impl<'s, 'd> Loader<'s, 'd> {
                     && is_under_or_equal(&resolved_dir, &resolved_sub)
                     && !real_roots.iter().any(|r| r == &resolved_sub)
                 {
-                    let sub_slash = self.ensure_trailing_slash(&resolved_sub)?;
+                    let sub_slash = self.ensure_trailing_slash(&shown_from_cwd(&resolved_sub))?;
                     real_roots.push(resolved_sub);
                     root_slash.push(sub_slash);
                 }
@@ -1017,7 +1024,8 @@ impl<'s, 'd> Loader<'s, 'd> {
                 return None;
             }
             stack_dirs.push(resolved_dir.clone());
-            let direct = self.load_manifest_recursive(&sub_manifest, &resolved_dir, stack_dirs);
+            let direct =
+                self.load_manifest_recursive(&sub_manifest, &resolved_dir, idx + 1, stack_dirs);
             stack_dirs.pop();
             let direct = direct?;
             self.deps[idx].direct = direct;
@@ -1029,6 +1037,7 @@ impl<'s, 'd> Loader<'s, 'd> {
         &mut self,
         manifest_path: &[u8],
         real_manifest_dir: &[u8],
+        declarer: usize,
         stack_dirs: &mut Vec<Vec<u8>>,
     ) -> Option<Vec<usize>> {
         let file = match open_regular_nonblocking(&bytes_to_path(manifest_path)) {
@@ -1309,6 +1318,7 @@ impl<'s, 'd> Loader<'s, 'd> {
                     }
                     let mut dep_path: Option<String> = None;
                     let mut dep_src: Option<String> = None;
+                    let mut dep_allow: Option<Vec<String>> = None;
                     loop {
                         let Some(tkey) = toml_parse_bare_key(inner, &mut ip) else {
                             self.manifest_error(
@@ -1329,57 +1339,85 @@ impl<'s, 'd> Loader<'s, 'd> {
                         }
                         ip += 1;
                         toml_skip_ws(ib, &mut ip);
-                        let Some(tval) = toml_parse_string(inner, &mut ip) else {
-                            self.manifest_error(
-                                manifest_path,
-                                "dependency fields in mo.toml must be strings",
-                                None,
-                            );
-                            return None;
-                        };
-                        if tkey == "path" {
-                            if dep_path.is_some() {
+                        if tkey == "allow" {
+                            let Some(names) = toml_parse_string_array(inner, &mut ip) else {
                                 self.manifest_error(
                                     manifest_path,
-                                    "duplicate path key in dependency table",
+                                    "allow in mo.toml must be a list of capability names",
+                                    Some("Write allow = [\"Files\", \"Clock\"], or allow = [] for none."),
+                                );
+                                return None;
+                            };
+                            if dep_allow.is_some() {
+                                self.manifest_error(
+                                    manifest_path,
+                                    "duplicate allow key in dependency table",
                                     None,
                                 );
                                 return None;
                             }
-                            if tval.is_empty() {
+                            if names.iter().any(|name| !is_capability_name(name)) {
                                 self.manifest_error(
                                     manifest_path,
-                                    "dependency path in mo.toml cannot be empty",
-                                    None,
+                                    "allow in mo.toml names something that is not a capability",
+                                    Some("Capabilities are types such as Files, Network, Clock and Console (reference 11)."),
                                 );
                                 return None;
                             }
-                            dep_path = Some(tval);
-                        } else if tkey == "src" {
-                            if dep_src.is_some() {
-                                self.manifest_error(
-                                    manifest_path,
-                                    "duplicate src key in dependency table",
-                                    None,
-                                );
-                                return None;
-                            }
-                            if tval.is_empty() {
-                                self.manifest_error(
-                                    manifest_path,
-                                    "dependency src in mo.toml cannot be empty",
-                                    None,
-                                );
-                                return None;
-                            }
-                            dep_src = Some(tval);
+                            dep_allow = Some(names);
                         } else {
-                            self.manifest_error(
-                                manifest_path,
-                                "unknown key in dependency inline table in mo.toml",
-                                Some("Supported dependency keys are path and src."),
-                            );
-                            return None;
+                            let Some(tval) = toml_parse_string(inner, &mut ip) else {
+                                self.manifest_error(
+                                    manifest_path,
+                                    "dependency fields in mo.toml must be strings",
+                                    None,
+                                );
+                                return None;
+                            };
+                            if tkey == "path" {
+                                if dep_path.is_some() {
+                                    self.manifest_error(
+                                        manifest_path,
+                                        "duplicate path key in dependency table",
+                                        None,
+                                    );
+                                    return None;
+                                }
+                                if tval.is_empty() {
+                                    self.manifest_error(
+                                        manifest_path,
+                                        "dependency path in mo.toml cannot be empty",
+                                        None,
+                                    );
+                                    return None;
+                                }
+                                dep_path = Some(tval);
+                            } else if tkey == "src" {
+                                if dep_src.is_some() {
+                                    self.manifest_error(
+                                        manifest_path,
+                                        "duplicate src key in dependency table",
+                                        None,
+                                    );
+                                    return None;
+                                }
+                                if tval.is_empty() {
+                                    self.manifest_error(
+                                        manifest_path,
+                                        "dependency src in mo.toml cannot be empty",
+                                        None,
+                                    );
+                                    return None;
+                                }
+                                dep_src = Some(tval);
+                            } else {
+                                self.manifest_error(
+                                    manifest_path,
+                                    "unknown key in dependency inline table in mo.toml",
+                                    Some("Supported dependency keys are path, src and allow."),
+                                );
+                                return None;
+                            }
                         }
                         toml_skip_ws(ib, &mut ip);
                         if ip == ib.len() {
@@ -1420,6 +1458,7 @@ impl<'s, 'd> Loader<'s, 'd> {
                         dep_src.as_deref(),
                         stack_dirs,
                     )?;
+                    self.grants.push((declarer, dep_id, dep_allow));
                     direct_out.push(dep_id);
                 }
             }
@@ -1461,7 +1500,7 @@ impl<'s, 'd> Loader<'s, 'd> {
                     return self.manifest_error(&cand, "mo.toml is not a regular file", None);
                 }
                 let mut stack_dirs = vec![cur.clone()];
-                let Some(direct) = self.load_manifest_recursive(&cand, &cur, &mut stack_dirs)
+                let Some(direct) = self.load_manifest_recursive(&cand, &cur, 0, &mut stack_dirs)
                 else {
                     return false;
                 };
@@ -1849,6 +1888,52 @@ impl<'s, 'd> Loader<'s, 'd> {
         true
     }
 
+    /// The capabilities each package's own code may use, indexed like `PendingModule::pkg`;
+    /// `None` is no limit. A package gets what each entry that declares it grants: that entry's
+    /// `allow`, cut down to what the declaring package may itself use.
+    fn package_ceilings(&self) -> Vec<Option<Vec<String>>> {
+        let mut reached = vec![false; self.deps.len() + 1];
+        let mut ceilings: Vec<Option<Vec<String>>> = vec![Some(Vec::new()); self.deps.len() + 1];
+        reached[0] = true;
+        ceilings[0] = None;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (declarer, target, allow) in &self.grants {
+                if !reached[*declarer] {
+                    continue;
+                }
+                let grant = match (&ceilings[*declarer], allow) {
+                    (None, allow) => allow.clone(),
+                    (Some(have), None) => Some(have.clone()),
+                    (Some(have), Some(names)) => Some(
+                        names
+                            .iter()
+                            .filter(|name| capability_allowed(have, name))
+                            .cloned()
+                            .collect(),
+                    ),
+                };
+                let merged = match (&ceilings[*target], grant) {
+                    (Some(current), Some(more)) => {
+                        let mut all = current.clone();
+                        all.extend(more);
+                        all.sort();
+                        all.dedup();
+                        Some(all)
+                    }
+                    _ => None,
+                };
+                if !reached[*target] || merged != ceilings[*target] {
+                    reached[*target] = true;
+                    ceilings[*target] = merged;
+                    changed = true;
+                }
+            }
+        }
+        ceilings
+    }
+
     fn parse_modules(mut self) -> Option<ModuleSet> {
         let mut order = self.graph()?;
         let before = self.diags.len();
@@ -1946,6 +2031,7 @@ impl<'s, 'd> Loader<'s, 'd> {
             return None;
         }
 
+        let ceilings = self.package_ceilings();
         let modules = self
             .items
             .into_iter()
@@ -1957,6 +2043,7 @@ impl<'s, 'd> Loader<'s, 'd> {
                 file: item.file,
                 library: item.library,
                 dependency: item.dependency,
+                allow: item.pkg.and_then(|pkg| ceilings[pkg].clone()),
                 uses: item.uses,
                 syntax,
             })
@@ -2427,6 +2514,19 @@ fn canonicalize_path(path: &Path) -> Option<Vec<u8>> {
     }
 }
 
+/// A dependency folder as diagnostics show it: relative when it is inside the working folder,
+/// as the entry's own files are, and its real path otherwise.
+fn shown_from_cwd(real_dir: &[u8]) -> Vec<u8> {
+    std::env::current_dir()
+        .ok()
+        .and_then(|cwd| canonicalize_path(&cwd))
+        .filter(|cwd| is_strictly_under_root(cwd, real_dir))
+        .map_or_else(
+            || real_dir.to_vec(),
+            |cwd| real_dir[cwd.len() + 1..].to_vec(),
+        )
+}
+
 fn is_strictly_under_root(root: &[u8], candidate: &[u8]) -> bool {
     let n = root.len();
     candidate.starts_with(root) && (n == 1 || candidate.get(n) == Some(&b'/'))
@@ -2531,6 +2631,30 @@ fn toml_parse_bare_key<'a>(s: &'a str, pos: &mut usize) -> Option<&'a str> {
         None
     } else {
         Some(&s[start..*pos])
+    }
+}
+
+fn toml_parse_string_array(s: &str, pos: &mut usize) -> Option<Vec<String>> {
+    let bytes = s.as_bytes();
+    if bytes.get(*pos) != Some(&b'[') {
+        return None;
+    }
+    *pos += 1;
+    let mut out = Vec::new();
+    loop {
+        toml_skip_ws(bytes, pos);
+        if bytes.get(*pos) == Some(&b']') {
+            *pos += 1;
+            return Some(out);
+        }
+        if !out.is_empty() {
+            if bytes.get(*pos) != Some(&b',') {
+                return None;
+            }
+            *pos += 1;
+            toml_skip_ws(bytes, pos);
+        }
+        out.push(toml_parse_string(s, pos)?);
     }
 }
 

@@ -1036,6 +1036,18 @@ root, then across declared path dependencies (`<dir>/src`, `<dir>/lib` and
 `<dir>`, rejecting malformed manifests, missing folders, dependency cycles or
 ambiguous duplicate modules with E1110), and finally in the built-in library.
 
+A dependency entry may also carry `allow`, a list of capability type names (section 11):
+`pkg = { path = "../dir", allow = ["Files", "Clock"] }`, or `allow = []` for none. It is a
+ceiling on that package's own code. No binding or expression in the package's functions,
+constants or services may have a type that names a capability outside the list (E1111), so with
+`allow = []` the package can compute but cannot touch the outside world, whatever it is handed.
+A listed capability covers the handles only it can open: `Files` covers `Files.File`, `Network`
+covers `Connection`, and likewise `Sqlite.Database`, `Command.Process` and `Display.Window`. A
+package's examples and tests are not held to the list. An entry without `allow` sets no ceiling.
+A package's own `mo.toml` cannot give its dependencies more than the package itself was allowed;
+when two packages declare the same dependency, that dependency may use what either grants it.
+A name in `allow` that is not a capability is an E1110.
+
 ### 10.4 Constants
 
 A module may bind fixed values at its top level:
