@@ -43,22 +43,35 @@ fn fetch(
     dep: &GitDependency,
     recorded: Option<&LockEntry>,
 ) -> Result<LockEntry, String> {
-    let folder = root.join(VENDOR_FOLDER).join(&dep.folder);
     let scratch = root.join(VENDOR_FOLDER).join(format!("{}.tmp", dep.folder));
+    let fetched = fetch_into(&scratch, root, dep, recorded);
+    if fetched.is_err() {
+        let _ = fs::remove_dir_all(&scratch);
+    }
+    fetched
+}
+
+fn fetch_into(
+    scratch: &Path,
+    root: &Path,
+    dep: &GitDependency,
+    recorded: Option<&LockEntry>,
+) -> Result<LockEntry, String> {
+    let folder = root.join(VENDOR_FOLDER).join(&dep.folder);
     let io = |error: std::io::Error| format!("{}: {error}", scratch.display());
     if scratch.exists() {
-        fs::remove_dir_all(&scratch).map_err(io)?;
+        fs::remove_dir_all(scratch).map_err(io)?;
     }
-    fs::create_dir_all(&scratch).map_err(io)?;
-    git(&scratch, &["init", "-q"])?;
+    fs::create_dir_all(scratch).map_err(io)?;
+    git(scratch, &["init", "-q"])?;
     git(
-        &scratch,
+        scratch,
         &["fetch", "-q", "--depth", "1", "--", &dep.git, &dep.rev],
     )?;
-    git(&scratch, &["checkout", "-q", "FETCH_HEAD"])?;
-    let commit = git(&scratch, &["rev-parse", "HEAD"])?;
+    git(scratch, &["checkout", "-q", "FETCH_HEAD"])?;
+    let commit = git(scratch, &["rev-parse", "HEAD"])?;
     fs::remove_dir_all(scratch.join(".git")).map_err(io)?;
-    let sha256 = tree_sha256(&scratch).ok_or_else(|| {
+    let sha256 = tree_sha256(scratch).ok_or_else(|| {
         format!(
             "{} at {} holds a symbolic link or is too large to be a package",
             dep.git, dep.rev
@@ -67,7 +80,6 @@ fn fetch(
     if let Some(recorded) = recorded
         && recorded.sha256 != sha256
     {
-        let _ = fs::remove_dir_all(&scratch);
         return Err(format!(
             "{} at {} is no longer what mo.lock records (commit {} then, {commit} now); \
              run mo deps --update to accept it",
@@ -77,7 +89,7 @@ fn fetch(
     if folder.exists() {
         fs::remove_dir_all(&folder).map_err(io)?;
     }
-    fs::rename(&scratch, &folder).map_err(io)?;
+    fs::rename(scratch, &folder).map_err(io)?;
     Ok(LockEntry {
         folder: dep.folder.clone(),
         git: dep.git.clone(),
@@ -126,12 +138,12 @@ fn resolve(
             return Ok(());
         }
         for dep in deps.iter().filter(|dep| !dep.fetched) {
-            let recorded = lock.iter().position(|entry| entry.folder == dep.folder);
+            let recorded = lock.iter().position(|entry| {
+                entry.folder == dep.folder && entry.git == dep.git && entry.rev == dep.rev
+            });
             let entry = fetch(&root, dep, recorded.map(|at| &lock[at]))?;
-            match recorded {
-                Some(at) => lock[at] = entry,
-                None => lock.push(entry),
-            }
+            lock.retain(|kept| kept.folder != entry.folder);
+            lock.push(entry);
         }
         lock.sort_by(|a, b| a.folder.cmp(&b.folder));
         fs::write(&lock_path, lock_text(&lock)).map_err(|error| format!("mo.lock: {error}"))?;

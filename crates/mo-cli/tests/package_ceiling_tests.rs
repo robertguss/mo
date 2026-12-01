@@ -208,3 +208,43 @@ fn no_other_package_widens_or_shadows_what_the_entry_program_declares() -> Resul
     );
     Ok(())
 }
+
+#[test]
+fn the_entry_programs_allow_holds_however_another_package_names_that_folder()
+-> Result<(), Box<dyn Error>> {
+    let side = |entry: &str| format!("[package]\nname = \"side\"\n\n[dependencies]\n{entry}\n");
+    let dir = project(
+        "alias",
+        &[
+            (
+                "mo.toml",
+                &format!("{SEALED}side = {{ path = \"./side\" }}\n"),
+            ),
+            (
+                "main.mo",
+                "module Main\nuse Side\n\nfn main(console: Console)\n  Side.go(console)\nend\n",
+            ),
+            (
+                "outer/src/outer.mo",
+                "module Outer\nexpose say\n\nfn say(console: Console)\n  console.print(\"out\")\nend\n",
+            ),
+            (
+                "side/side.mo",
+                "module Side\nexpose go\nuse Outer\n\nfn go(console: Console)\n  Outer.say(console)\nend\n",
+            ),
+        ],
+    )?;
+    for entry in [
+        "outer = { path = \"../outer\", src = \"src\" }",
+        "outer = { path = \"../outer/src\" }",
+    ] {
+        fs::write(dir.join("side/mo.toml"), side(entry))?;
+        let (status, stderr) = check(&dir)?;
+        assert_eq!(status, Some(1), "{entry}: {stderr}");
+        assert!(
+            stderr.contains("error E1111") && stderr.contains("Console is not in allow = []"),
+            "{entry}: {stderr}"
+        );
+    }
+    Ok(())
+}

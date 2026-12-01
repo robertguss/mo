@@ -187,3 +187,53 @@ fn a_fetched_package_stays_in_its_folder_and_git_runs_no_helper() -> Result<(), 
     assert!(!base.join("ran").exists());
     Ok(())
 }
+
+#[test]
+fn the_entry_programs_allow_follows_the_same_files_under_another_rev() -> Result<(), Box<dyn Error>>
+{
+    let base = scratch("alias");
+    let loud = "module Outer\nexpose name, say\n\nfn name() : Text\n  \"outer\"\nend\n\nfn say(console: Console)\n  console.print(name())\nend\n";
+    let outer = publish(&base.join("outer"), &[("outer.mo", loud)])?;
+    let head = Command::new("git")
+        .arg("-C")
+        .arg(base.join("outer"))
+        .args(["rev-parse", "HEAD"])
+        .output()?;
+    let commit = String::from_utf8(head.stdout)?;
+    let app = base.join("app");
+    write(
+        &app,
+        &[
+            (
+                "mo.toml",
+                &format!(
+                    "[dependencies]\nouter = {{ git = \"{outer}\", rev = \"v1\", allow = [] }}\nside = {{ path = \"./side\" }}\n"
+                ),
+            ),
+            (
+                "main.mo",
+                "module Main\nuse Side\n\nfn main(console: Console)\n  Side.go(console)\nend\n",
+            ),
+            (
+                "side/mo.toml",
+                &format!(
+                    "[dependencies]\nouter = {{ git = \"{outer}\", rev = \"{}\" }}\n",
+                    commit.trim()
+                ),
+            ),
+            (
+                "side/side.mo",
+                "module Side\nexpose go\nuse Outer\n\nfn go(console: Console)\n  Outer.say(console)\nend\n",
+            ),
+        ],
+    )?;
+    let (status, _, stderr) = mo(&app, &["deps"])?;
+    assert_eq!(status, Some(0), "{stderr}");
+    let (status, _, stderr) = mo(&app, &["check", "main.mo"])?;
+    assert_eq!(status, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("error E1111") && stderr.contains("Console is not in allow = []"),
+        "{stderr}"
+    );
+    Ok(())
+}

@@ -1050,15 +1050,20 @@ store or call a capability. `Files` covers `ReadFiles` and `Files.File`, `Networ
 and `Display.Window`; `ReadFiles` alone does not cover `Files.File`. A package's examples and
 tests are not held to the list. An entry without `allow` sets no ceiling. The entry program's
 own `allow` for a package is final: no other package's `mo.toml` widens it, and two entries for
-one package in the entry program's `mo.toml` allow only what both list. Otherwise a package's
+one package in the entry program's `mo.toml` allow only what both list. It holds for every file
+in that package's folder, however another `mo.toml` names the folder or a folder inside it, and
+for a fetched package with the same files under another `rev` or address. It does not follow
+code that another package copies into its own folder. Otherwise a package's
 own `mo.toml` cannot give its dependencies more than the package itself was allowed, and a
 dependency that several packages declare may use what any of them grants. A name in `allow`
 that is not a capability is an E1110. The ceiling does not cover three things: a package may
 call a function it is handed and pass it a value of a type parameter, which it cannot itself
-inspect; it may `stop` the program (8.4); and it may declare actors of its own (11.7).
+inspect; it may `stop` the program (8.4); and it may declare actors of its own (11.7), whose
+state the runtime saves under `--data` when an actor is durable.
 
 A dependency may instead name a git repository: `pkg = { git = "https://host/owner/pkg", rev = "v1.2.0" }`.
-`git` is an `https://`, `ssh://` or `file://` address and `rev` is a tag or a full commit id;
+`git` is an `https://`, `ssh://` or `file://` address and `rev` is a tag, a branch or a full
+commit id;
 `src` and `allow` apply as they do to a path. `mo deps` fetches every git dependency, and those
 that the fetched packages declare, into `.mo/deps/` beside the entry program's `mo.toml`, and
 records each one's commit and the SHA-256 of its files in `mo.lock`. Checking and running a
@@ -1066,7 +1071,8 @@ program never use the network. They read `.mo/deps/`, and a git dependency that 
 fetched, or whose files differ from what `mo.lock` records, is an E1110. `mo deps` refuses a
 `rev` whose files are no longer those in `mo.lock`, and `mo deps --update` fetches every
 dependency again and writes `mo.lock` anew. A path dependency declared by a fetched package
-must stay inside that package's folder, and a fetched package may not hold a symbolic link.
+must stay inside that package's folder, and `mo deps` refuses a package that holds a symbolic
+link.
 
 ### 10.4 Constants
 

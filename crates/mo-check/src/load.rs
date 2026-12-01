@@ -1079,7 +1079,9 @@ impl<'s, 'd> Loader<'s, 'd> {
                     );
                     return None;
                 };
-                let recorded = lock.iter().find(|entry| entry.folder == folder);
+                let recorded = lock
+                    .iter()
+                    .find(|entry| entry.folder == folder && entry.git == git && entry.rev == rev);
                 let fetched = recorded.is_some_and(|entry| {
                     tree_sha256(&dir).is_some_and(|sha256| sha256 == entry.sha256)
                 });
@@ -1096,11 +1098,13 @@ impl<'s, 'd> Loader<'s, 'd> {
                     );
                     return None;
                 }
+                let sha256 = recorded.map_or_else(String::new, |entry| entry.sha256.clone());
                 self.git_deps.push(GitDependency {
                     git,
                     rev,
                     folder,
                     fetched,
+                    sha256,
                 });
                 fetched
             }
@@ -2045,31 +2049,56 @@ impl<'s, 'd> Loader<'s, 'd> {
         let mut ceilings: Vec<Option<Vec<String>>> = vec![Some(Vec::new()); self.deps.len() + 1];
         reached[0] = true;
         ceilings[0] = None;
-        for (declarer, target, allow) in &self.grants {
-            if *declarer != 0 {
-                continue;
-            }
-            let Some(names) = allow else {
+        let narrow = |current: &[String], names: &[String]| -> Vec<String> {
+            current
+                .iter()
+                .filter(|name| capability_allowed(names, name))
+                .chain(
+                    names
+                        .iter()
+                        .filter(|name| capability_allowed(current, name)),
+                )
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        };
+        let content = |dep: &DepPackage| -> Option<&str> {
+            let path = bytes_to_path(&dep.real_dir);
+            let folder = path.file_name()?.to_str()?;
+            (dep.confined.as_ref() == Some(&dep.real_dir))
+                .then(|| self.git_deps.iter().find(|git| git.folder == folder))?
+                .map(|git| git.sha256.as_str())
+        };
+        for (declarer, sealed, allow) in &self.grants {
+            let (0, Some(names)) = (*declarer, allow) else {
                 continue;
             };
-            let narrowed = match &ceilings[*target] {
-                Some(current) if fixed[*target] => current
+            let sealed = &self.deps[*sealed - 1];
+            let folders: Vec<&Vec<u8>> = self
+                .deps
+                .iter()
+                .filter(|dep| {
+                    dep.real_dir == sealed.real_dir
+                        || content(dep).is_some_and(|sha256| Some(sha256) == content(sealed))
+                })
+                .map(|dep| &dep.real_dir)
+                .collect();
+            for (index, dep) in self.deps.iter().enumerate() {
+                if !folders
                     .iter()
-                    .filter(|name| capability_allowed(names, name))
-                    .chain(
-                        names
-                            .iter()
-                            .filter(|name| capability_allowed(current, name)),
-                    )
-                    .cloned()
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .into_iter()
-                    .collect(),
-                _ => names.clone(),
-            };
-            ceilings[*target] = Some(narrowed);
-            fixed[*target] = true;
-            reached[*target] = true;
+                    .any(|folder| is_under_or_equal(folder, &dep.real_dir))
+                {
+                    continue;
+                }
+                let target = index + 1;
+                ceilings[target] = Some(match &ceilings[target] {
+                    Some(current) if fixed[target] => narrow(current, names),
+                    _ => names.clone(),
+                });
+                fixed[target] = true;
+                reached[target] = true;
+            }
         }
         let mut changed = true;
         while changed {

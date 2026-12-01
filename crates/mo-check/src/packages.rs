@@ -11,6 +11,7 @@ pub struct GitDependency {
     pub rev: String,
     pub folder: String,
     pub fetched: bool,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,7 +38,9 @@ pub fn git_url_allowed(url: &str) -> bool {
     ["https://", "ssh://", "file://"]
         .iter()
         .any(|scheme| url.len() > scheme.len() && url.starts_with(scheme))
-        && url.bytes().all(|b| b.is_ascii_graphic())
+        && url
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\'))
 }
 
 pub fn git_rev_allowed(rev: &str) -> bool {
