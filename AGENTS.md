@@ -7,7 +7,7 @@ Guidance for coding agents (Claude Code, Codex, Cursor and others) working in th
 
 Mo is a pre-release language and runtime for "living software", designed for agents first. The
 toolchain is one pure-Rust program, `mo` (`check`, `run`, `test`, `format`, `fix`, `emit`,
-`serve`, `fetch`, `push`, `replay`, `rewind`, `query`, `rehearse`, `history`, `diff`, `install`, `index`, `sandbox-run`, `mcp`, `lsp`, `deps`, `guide`),
+`serve`, `fetch`, `push`, `replay`, `rewind`, `query`, `rehearse`, `history`, `diff`, `install`, `mcp`, `lsp`, `deps`, `guide`),
 built from an 18-crate Cargo workspace (`#![forbid(unsafe_code)]`, zero OpenSSL, zero system
 `libsqlite3`) that compiles a whole program from source to bytecode and runs it on its own VM.
 Commit and PR titles say what the change does. Older commits and documents cite decisions as `D2xx`

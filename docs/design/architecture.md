@@ -65,7 +65,7 @@ crates/
   mo-test/      mo test engine: property input generation, shrinking, fake synthesis, recovery/promise simulation, --mutants, --strength
   mo-service/   Durable MCP service loop, SQLite snapshot/log store, operator views, immutable export/fetch, live upgrades, multi-worker api server
   mo-upgrade/   mo diff (authority/wire/state/behavioral contract checks), offline mo replay, mo rewind & mo query, mo rehearse
-  mo-cli/       Unified `mo` CLI (22 commands, embedded docs & lib/), plus test helper binaries
+  mo-cli/       Unified `mo` CLI (20 commands, embedded docs & lib/), plus test helper binaries
   mo-fe/        Thin differential driver (Core execution, format, and check verification against Bison and Lean)
 
 lib/            Standard library written in Mo (embedded into `mo`), including `lib/arvo/` web framework

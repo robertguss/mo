@@ -100,16 +100,18 @@ fn check_sandbox_manifest(
         };
         match cap {
             Capability::Command => {
-                return Err("Command capability is forbidden in mo sandbox-run".to_string());
+                return Err("Command capability is forbidden in mo run --sandbox".to_string());
             }
             Capability::Display => {
-                return Err("Display capability is forbidden in mo sandbox-run".to_string());
+                return Err("Display capability is forbidden in mo run --sandbox".to_string());
             }
             Capability::Window => {
-                return Err("Display.Window capability is forbidden in mo sandbox-run".to_string());
+                return Err(
+                    "Display.Window capability is forbidden in mo run --sandbox".to_string()
+                );
             }
             Capability::Env => {
-                return Err("Env capability is forbidden in mo sandbox-run".to_string());
+                return Err("Env capability is forbidden in mo run --sandbox".to_string());
             }
             Capability::Files if read_only => {
                 return Err(
@@ -189,7 +191,7 @@ fn fail_sandbox(
             },
         );
     } else {
-        let _ = writeln!(errors, "mo sandbox-run: {reason}");
+        let _ = writeln!(errors, "mo run --sandbox: {reason}");
         let _ = errors.flush();
     }
     exit_code
@@ -217,7 +219,7 @@ fn run_confined_subprocess(
     errors: &mut (dyn Write + Send),
 ) -> i32 {
     let mut cmd = OsCommand::new(exe);
-    cmd.arg("sandbox-run").arg("--rlimit-child");
+    cmd.arg("run").arg("--sandbox").arg("--rlimit-child");
     if cli.unconfined {
         cmd.arg("--unconfined");
     } else {
@@ -330,7 +332,7 @@ fn run_confined_subprocess(
         } else {
             let _ = output.write_all(&out_bytes);
             let _ = errors.write_all(&err_bytes);
-            let _ = writeln!(errors, "mo sandbox-run: timed out after {timeout_secs}s");
+            let _ = writeln!(errors, "mo run --sandbox: timed out after {timeout_secs}s");
             let _ = errors.flush();
         }
         return 124;

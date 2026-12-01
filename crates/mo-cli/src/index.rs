@@ -640,7 +640,7 @@ fn render_program_index(prog: &CheckedProgram, sources: &SourceMap) -> String {
     out
 }
 
-/// Executes `mo index [--json] [--lib DIR] FILE` and writes a deterministic JSON symbol/call/test graph.
+/// Executes `mo check --emit=symbols [--lib DIR] FILE` and writes a deterministic JSON symbol/call/test graph.
 #[must_use]
 pub fn run_index(
     cli: &Cli,
@@ -712,7 +712,7 @@ pub fn run_index(
 
     let rendered = render_program_index(&program, &sources);
     if output.write_all(rendered.as_bytes()).is_err() || output.flush().is_err() {
-        let _ = writeln!(errors, "mo index: could not write output");
+        let _ = writeln!(errors, "mo check: could not write output");
         let _ = errors.flush();
         return 1;
     }

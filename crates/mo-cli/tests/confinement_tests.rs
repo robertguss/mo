@@ -443,10 +443,17 @@ end
         .expect("write main.mo");
 
         let out = Command::new(mo_bin())
-            .args(["sandbox-run", "--unconfined", "--timeout", "1", "--json"])
+            .args([
+                "run",
+                "--sandbox",
+                "--unconfined",
+                "--timeout",
+                "1",
+                "--json",
+            ])
             .arg(&prog)
             .output()
-            .expect("spawn sandbox-run --unconfined");
+            .expect("spawn run --sandbox --unconfined");
         assert_eq!(
             out.status.code(),
             Some(124),

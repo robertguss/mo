@@ -4,7 +4,7 @@
 
 Mo is designed for a world where AI agents write a growing share of code, humans read and verify the logic, and services are inspected, diagnosed, and evolved while they run.
 
-> **Status: v0.6.1 (pre-release).** Mo is implemented in 100% pure safe Rust (`#![forbid(unsafe_code)]`, zero OpenSSL, zero system `libsqlite3`). The language, compiler, verifier, VM, testing engine, web framework, flight recorder, and live-upgrade runtime work end to end — see full documentation at [mo.robertguss.com](https://mo.robertguss.com). Contributions are not open yet—star or watch the repository to follow along.
+> **Status: v0.6.1 (pre-release).** Mo is implemented in 100% pure safe Rust (`#![forbid(unsafe_code)]`, zero OpenSSL, zero system `libsqlite3`; desktop OS windowing and `mo install --app` are opt-in behind `--features experimental-gui`). The language, compiler, verifier, VM, testing engine, web framework, flight recorder, and live-upgrade runtime work end to end — see full documentation at [mo.robertguss.com](https://mo.robertguss.com). Contributions are not open yet—star or watch the repository to follow along.
 
 ---
 

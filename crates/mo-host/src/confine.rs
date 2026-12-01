@@ -203,7 +203,7 @@ pub fn confine_compile_child(
     }
 }
 
-/// Applies Landlock + Seccomp-BPF confinement inside a `mo sandbox-run` process.
+/// Applies Landlock + Seccomp-BPF confinement inside a `mo run --sandbox` process.
 pub fn confine_sandbox_child(
     executable: &Path,
     root_dir: Option<&Path>,

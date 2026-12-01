@@ -264,8 +264,8 @@ fn cli_help_flags_and_serve_root_hint() {
 
     // Every subcommand supports --help and -h and exits 0 with accepted flags derived from FLAGS_TABLE.
     let subcommands = [
-        ("check", "--emit=core|bytecode"),
-        ("run", "--root DIR"),
+        ("check", "--emit=core|bytecode|symbols"),
+        ("run", "--sandbox"),
         ("test", "--only NAME"),
         ("format", "--stdin"),
         ("fix", "--lib DIR"),
@@ -280,8 +280,6 @@ fn cli_help_flags_and_serve_root_hint() {
         ("history", "--recover"),
         ("diff", "--json"),
         ("install", "--bin-dir DIR"),
-        ("index", "--json"),
-        ("sandbox-run", "--read-only"),
     ];
     for (cmd, expected_flag) in subcommands {
         for flag in ["--help", "-h"] {
@@ -337,7 +335,9 @@ fn mo_index_emits_compiler_exact_symbols_edges_and_specs() {
     .expect("write app.mo");
 
     let main_str = main_path.to_str().expect("utf8 path");
-    let cli = parse_cli(&argv(&["mo", "index", "--json", main_str])).expect("parse index");
+    let cli = parse_cli(&argv(&["mo", "check", "--emit=symbols", main_str]))
+        .expect("parse check symbols");
+    assert_eq!(cli.emit, EmitKind::Symbols);
     let mut out = Vec::new();
     let mut err = Vec::new();
     assert_eq!(
@@ -382,9 +382,22 @@ fn mo_sandbox_run_enforces_manifest_readonly_and_max_work() {
          end\n",
     )
     .expect("write sandbox-ok.mo");
+    assert!(
+        parse_cli(&argv(&["mo", "run", "--read-only", "app.mo"]))
+            .expect_err("run --read-only without --sandbox")
+            .message
+            .contains("--read-only requires --sandbox")
+    );
+    assert!(
+        parse_cli(&argv(&["mo", "run", "--json", "app.mo"]))
+            .expect_err("run --json without --sandbox")
+            .message
+            .contains("--json on run requires --sandbox")
+    );
     let cli = parse_cli(&argv(&[
         "mo",
-        "sandbox-run",
+        "run",
+        "--sandbox",
         "--read-only",
         "--json",
         "--root",
@@ -423,7 +436,8 @@ fn mo_sandbox_run_enforces_manifest_readonly_and_max_work() {
     .expect("write sandbox-files.mo");
     let cli = parse_cli(&argv(&[
         "mo",
-        "sandbox-run",
+        "run",
+        "--sandbox",
         "--read-only",
         "--json",
         files_path.to_str().unwrap(),
@@ -459,7 +473,8 @@ fn mo_sandbox_run_enforces_manifest_readonly_and_max_work() {
     .expect("write sandbox-cmd.mo");
     let cli = parse_cli(&argv(&[
         "mo",
-        "sandbox-run",
+        "run",
+        "--sandbox",
         "--json",
         cmd_path.to_str().unwrap(),
     ]))
@@ -492,7 +507,8 @@ fn mo_sandbox_run_enforces_manifest_readonly_and_max_work() {
     .expect("write sandbox-net.mo");
     let cli = parse_cli(&argv(&[
         "mo",
-        "sandbox-run",
+        "run",
+        "--sandbox",
         "--json",
         net_path.to_str().unwrap(),
     ]))
@@ -528,7 +544,8 @@ fn mo_sandbox_run_enforces_manifest_readonly_and_max_work() {
     .expect("write sandbox-loop.mo");
     let cli = parse_cli(&argv(&[
         "mo",
-        "sandbox-run",
+        "run",
+        "--sandbox",
         "--max-work",
         "200",
         "--json",
@@ -545,6 +562,31 @@ fn mo_sandbox_run_enforces_manifest_readonly_and_max_work() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[cfg(not(feature = "experimental-gui"))]
+#[test]
+fn install_app_refused_without_experimental_gui_feature() {
+    assert!(
+        parse_cli(&argv(&["mo", "install", "--standalone", "a.mo"]))
+            .expect_err("standalone without --app")
+            .message
+            .contains("--standalone requires --app")
+    );
+    assert!(
+        parse_cli(&argv(&["mo", "install", "--icon", "i.png", "a.mo"]))
+            .expect_err("icon without --app")
+            .message
+            .contains("--icon requires --app")
+    );
+    let err = parse_cli(&argv(&["mo", "install", "--app", "a.mo"]))
+        .expect_err("--app requires experimental-gui feature");
+    assert!(
+        err.message.contains("--features experimental-gui"),
+        "{}",
+        err.message
+    );
+}
+
+#[cfg(feature = "experimental-gui")]
 #[test]
 fn install_app_cli_and_bundles() {
     use mo_base::{DiagBag, SourceMap};

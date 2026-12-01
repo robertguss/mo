@@ -1039,10 +1039,17 @@ pub fn execute_cli(
         Command::Fix => {
             return fix_files(cli, output, errors);
         }
-        Command::Index => {
-            return crate::index::run_index(cli, output, errors);
+        Command::Check if cli.emit == EmitKind::Symbols => {
+            return run_on_source_stack(|| crate::index::run_index(cli, output, errors))
+                .unwrap_or_else(|reason| {
+                    let _ = writeln!(
+                        errors,
+                        "mo check: could not prepare pipeline stack: {reason}"
+                    );
+                    1
+                });
         }
-        Command::SandboxRun => {
+        Command::Run if cli.sandbox => {
             return crate::sandbox_exec::run_sandbox_run(cli, output, errors);
         }
         Command::Check | Command::Run | Command::Test | Command::Emit | Command::Install => {}

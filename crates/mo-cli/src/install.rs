@@ -1,8 +1,12 @@
 //! `mo install` implementation (`src/tools/install.c` parity).
 
 use std::env;
-use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::fs;
+#[cfg(feature = "experimental-gui")]
+use std::fs::File;
+#[cfg(feature = "experimental-gui")]
+use std::io::Read;
+use std::io::Write;
 
 use mo_base::{DiagBag, Diagnostic, SourceMap, Span};
 use mo_def::ErrorCode;
@@ -12,9 +16,11 @@ use mo_def::limits::{
 
 use crate::cli::{Cli, valid_install_name};
 use crate::fs_util::{
-    bytes_to_path, copy_atomic_file, io_error_message, lstat_regular, names_a_source,
-    os_str_to_bytes, path_to_bytes, write_atomic_file,
+    bytes_to_path, io_error_message, names_a_source, os_str_to_bytes, path_to_bytes,
+    write_atomic_file,
 };
+#[cfg(feature = "experimental-gui")]
+use crate::fs_util::{copy_atomic_file, lstat_regular};
 use crate::identity::executable_path;
 
 fn install_error(diags: &mut DiagBag, message: &str, detail: Option<&[u8]>) {
@@ -136,6 +142,7 @@ fn append_shell_quoted(buf: &mut Vec<u8>, limit: usize, s: &[u8]) -> bool {
     append_bytes(buf, limit, b"'")
 }
 
+#[cfg(feature = "experimental-gui")]
 fn join_path(dir: &[u8], child: &str) -> Result<Vec<u8>, ()> {
     let mut out = Vec::with_capacity(dir.len() + 1 + child.len());
     out.extend_from_slice(dir);
@@ -149,6 +156,7 @@ fn join_path(dir: &[u8], child: &str) -> Result<Vec<u8>, ()> {
     Ok(out)
 }
 
+#[cfg(feature = "experimental-gui")]
 fn ensure_resolved_dir(dir: &[u8], desc: &str, diags: &mut DiagBag) -> Option<Vec<u8>> {
     if (dir.len() as u64) >= MO_LIMIT_HOST_PATH_SIZE || dir.is_empty() {
         install_error(diags, "install directory path is too long", Some(dir));
@@ -175,6 +183,7 @@ fn ensure_resolved_dir(dir: &[u8], desc: &str, diags: &mut DiagBag) -> Option<Ve
     }
 }
 
+#[cfg(feature = "experimental-gui")]
 fn validate_png_icon(icon_path: &[u8], diags: &mut DiagBag) -> Result<Vec<u8>, ()> {
     const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
     if lstat_regular(icon_path).is_none() {
@@ -290,6 +299,7 @@ pub fn build_launcher_script(
     build_script_with_paths("mo", &bc_rel, fallback_mo, baked_root, baked_state)
 }
 
+#[cfg(feature = "experimental-gui")]
 fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -305,6 +315,7 @@ fn xml_escape(s: &str) -> String {
     out
 }
 
+#[cfg(feature = "experimental-gui")]
 fn desktop_exec_escape(path_str: &str) -> String {
     let mut out = String::with_capacity(path_str.len() + 2);
     out.push('"');
@@ -321,6 +332,7 @@ fn desktop_exec_escape(path_str: &str) -> String {
     out
 }
 
+#[cfg(feature = "experimental-gui")]
 fn build_icns_from_png(png_bytes: &[u8]) -> Option<Vec<u8>> {
     const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
     if png_bytes.len() < 24 || png_bytes[..8] != PNG_MAGIC {
@@ -352,6 +364,7 @@ fn build_icns_from_png(png_bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Parameters controlling desktop application packaging under `--app`.
+#[cfg(feature = "experimental-gui")]
 pub struct AppBundleParams<'a> {
     pub tool_name: &'a str,
     pub dest_dir: &'a [u8],
@@ -363,6 +376,7 @@ pub struct AppBundleParams<'a> {
 }
 
 /// Creates a macOS `<tool_name>.app` bundle inside `params.dest_dir`.
+#[cfg(feature = "experimental-gui")]
 pub fn install_macos_app_bundle(
     params: &AppBundleParams<'_>,
     sources: &SourceMap,
@@ -594,6 +608,7 @@ pub fn install_macos_app_bundle(
     Some(app_dir)
 }
 
+#[cfg(feature = "experimental-gui")]
 fn install_linux_desktop_app(
     bin_dir_opt: Option<&[u8]>,
     params: &AppBundleParams<'_>,
@@ -881,6 +896,7 @@ pub fn install_program(
 
     let self_mo = executable_path().unwrap_or_else(|| b"mo".to_vec());
 
+    #[cfg(feature = "experimental-gui")]
     if cli.install_app {
         let icon_src = match &cli.install_icon {
             Some(raw_icon) => match validate_png_icon(raw_icon, diags) {
@@ -943,6 +959,15 @@ pub fn install_program(
                 Some(io_error_message(&err).as_bytes()),
             );
         }
+        return;
+    }
+    #[cfg(not(feature = "experimental-gui"))]
+    if cli.install_app {
+        install_error(
+            diags,
+            "--app requires mo built with --features experimental-gui",
+            Some(b"--app"),
+        );
         return;
     }
 

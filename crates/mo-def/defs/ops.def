@@ -58,8 +58,7 @@
     X(FROM_LIST, "fromList") X(TO_LIST, "toList") X(FROM_U16_BE, "fromU16Be") \
     X(FROM_U32_BE, "fromU32Be") X(FROM_I64_BE, "fromI64Be") X(U16_BE_AT, "u16BeAt") \
     X(U32_BE_AT, "u32BeAt") X(I64_BE_AT, "i64BeAt") X(IS_EMPTY, "isEmpty") \
-    X(COMPARE_SLICE_AT, "compareSliceAt") X(DOT_U16_BE_BIASED, "dotU16BeBiased") \
-    X(DOT_U8_BIASED, "dotU8Biased") X(CONCAT, "concat") X(FIND, "find") \
+    X(COMPARE_SLICE_AT, "compareSliceAt") X(CONCAT, "concat") X(FIND, "find") \
     X(FROM_U16_LE, "fromU16Le") X(FROM_U32_LE, "fromU32Le") X(FROM_I64_LE, "fromI64Le") \
     X(U16_LE_AT, "u16LeAt") X(U32_LE_AT, "u32LeAt") X(I64_LE_AT, "i64LeAt") \
     X(FROM_F32_BE, "fromF32Be") X(FROM_F32_LE, "fromF32Le") \

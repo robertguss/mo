@@ -415,8 +415,6 @@ pub fn resolve_operation(prim: &Prim) -> Option<Operation> {
             CoreBytesOp::I64BeAt => PrimId::BytesI64BeAt,
             CoreBytesOp::IsEmpty => PrimId::BytesIsEmpty,
             CoreBytesOp::CompareSliceAt => PrimId::BytesCompareSliceAt,
-            CoreBytesOp::DotU16BeBiased => PrimId::BytesDotU16BeBiased,
-            CoreBytesOp::DotU8Biased => PrimId::BytesDotU8Biased,
             CoreBytesOp::Concat => PrimId::BytesConcat,
             CoreBytesOp::Find => PrimId::BytesFind,
             CoreBytesOp::FromU16Le => PrimId::BytesFromU16Le,

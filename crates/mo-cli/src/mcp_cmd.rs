@@ -188,7 +188,7 @@ fn call_tool(library: Option<&[u8]>, name: &str, args: Option<&JsonValue>) -> (S
             None => run_mo(library, &["test", "--json", &file]),
         },
         "mo_fix" => run_mo(library, &["fix", &file]),
-        "mo_symbols" => run_mo(library, &["index", "--json", &file]),
+        "mo_symbols" => run_mo(library, &["check", "--emit=symbols", &file]),
         "mo_diff" => match extra("old") {
             Some(old) => run_mo(library, &["diff", "--json", &old, &file]),
             None => run_mo(library, &["diff", "--json", &file]),

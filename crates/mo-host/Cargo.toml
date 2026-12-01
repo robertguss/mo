@@ -5,8 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["gui"]
-gui = ["mo-gui/windowing"]
+default = []
+experimental-gui = ["mo-gui/windowing"]
+gui = ["experimental-gui"]
 
 [dependencies]
 getrandom.workspace = true
