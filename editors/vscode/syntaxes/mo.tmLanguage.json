@@ -105,7 +105,7 @@
           }
         },
         {
-          "match": "^\\s*(state|tools|calls|every|port|cors|status|actor|static|scope|job)\\b",
+          "match": "^\\s*(state|tools|calls|every|port|cors|status|actor|static|scope|job|wrap)\\b",
           "captures": {
             "1": { "name": "keyword.other.clause.mo" }
           }

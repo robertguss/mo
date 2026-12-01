@@ -240,6 +240,7 @@ fn bracket_items(tree: &SyntaxTree, nid: NodeId) -> Option<ItemList> {
         | SyntaxKind::ApiRoute
         | SyntaxKind::ApiStatic
         | SyntaxKind::ApiJob
+        | SyntaxKind::ApiWrap
         | SyntaxKind::ApiScope
         | SyntaxKind::Promise
         | SyntaxKind::Anchor
@@ -624,6 +625,7 @@ fn blank_trivia(source: &SourceFile, tree: &mut SyntaxTree, root: NodeId) {
             | SyntaxKind::ApiRoute
             | SyntaxKind::ApiStatic
             | SyntaxKind::ApiJob
+            | SyntaxKind::ApiWrap
             | SyntaxKind::ApiStatus
             | SyntaxKind::Anchor
             | SyntaxKind::Type

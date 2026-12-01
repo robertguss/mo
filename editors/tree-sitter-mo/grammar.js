@@ -43,6 +43,7 @@ const SOFT_KEYWORDS = [
   'status',
   'static',
   'job',
+  'wrap',
   'scope',
 ];
 
@@ -384,6 +385,7 @@ module.exports = grammar({
       $.auth_clause,
       $.static_clause,
       $.job_clause,
+      $.wrap_clause,
       $.route_clause,
       $.scope_clause,
       $.status_clause,
@@ -405,6 +407,8 @@ module.exports = grammar({
       $._newline,
     ),
 
+    wrap_clause: $ => seq('wrap', field('handler', $.api_handler), $._newline),
+
     api_handler: $ => choice(
       $._identifier,
       seq($.type_identifier, '.', $._identifier),
@@ -414,7 +418,7 @@ module.exports = grammar({
       'scope',
       field('prefix', $.string),
       $._newline,
-      repeat(choice($.route_clause, $.scope_clause)),
+      repeat(choice($.route_clause, $.scope_clause, $.wrap_clause)),
       'end',
       $._newline,
     ),

@@ -2191,12 +2191,15 @@ impl<'a, 'd> Parser<'a, 'd> {
                 )?
             } else if self.clause_word("scope") {
                 self.api_scope_block(start)?
+            } else if self.clause_word("wrap") {
+                let handler = self.api_handler_ref()?;
+                self.node(SyntaxKind::ApiWrap, start, &[Some(handler)])?
             } else {
                 return self.err(
                     ErrorCode::SourceSyntax,
                     start,
-                    "an api scope clause starts with get, post, put, patch, delete or scope",
-                    Some("Put routes or nested scope blocks inside scope ... end."),
+                    "an api scope clause starts with get, post, put, patch, delete, wrap or scope",
+                    Some("Put routes, wrap clauses or nested scope blocks inside scope ... end."),
                 );
             };
             self.expect(TokenKind::Nl)?;
@@ -2284,6 +2287,9 @@ impl<'a, 'd> Parser<'a, 'd> {
             )?
         } else if self.clause_word("scope") {
             self.api_scope_block(start)?
+        } else if self.clause_word("wrap") {
+            let handler = self.api_handler_ref()?;
+            self.node(SyntaxKind::ApiWrap, start, &[Some(handler)])?
         } else if self.clause_word("status") {
             let mut variant = self.name(TokenKind::CapName)?;
             if self.take(TokenKind::Dot) {
@@ -2325,7 +2331,7 @@ impl<'a, 'd> Parser<'a, 'd> {
             return self.err(
                 ErrorCode::SourceSyntax,
                 start,
-                "an api clause starts with port, cors, sqlite, actor, auth, static, job, scope, get, post, put, patch, delete or status",
+                "an api clause starts with port, cors, sqlite, actor, auth, static, job, wrap, scope, get, post, put, patch, delete or status",
                 Some("Put each api clause on its own logical line, then close the api block with end."),
             );
         };
@@ -2857,6 +2863,7 @@ impl<'a, 'd> Parser<'a, 'd> {
                 | SyntaxKind::ApiRoute
                 | SyntaxKind::ApiStatic
                 | SyntaxKind::ApiStatus
+                | SyntaxKind::ApiWrap
         ) {
             return Ok(());
         }

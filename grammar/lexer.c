@@ -230,6 +230,7 @@ static const struct {
     {"delete", SOFT_DELETE},
     {"static", SOFT_STATIC},
     {"job", SOFT_JOB},
+    {"wrap", SOFT_WRAP},
     {"scope", SOFT_SCOPE},
     {"status", SOFT_STATUS},
     {"durable", SOFT_DURABLE},

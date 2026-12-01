@@ -871,6 +871,10 @@ impl<'a> Printer<'a> {
                     self.node(interval, None);
                 }
             }
+            SyntaxKind::ApiWrap => {
+                self.clause_word("wrap");
+                self.node_opt(child(0));
+            }
             SyntaxKind::ApiScope => {
                 self.clause_word("scope");
                 self.node_opt(child(0));

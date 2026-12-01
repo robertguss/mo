@@ -469,6 +469,7 @@ impl<'a> InferState<'a> {
             | SyntaxKind::ApiActor
             | SyntaxKind::ApiStatic
             | SyntaxKind::ApiJob
+            | SyntaxKind::ApiWrap
             | SyntaxKind::ApiScope
             | SyntaxKind::ApiAuth
             | SyntaxKind::ApiRoute

@@ -1300,7 +1300,9 @@ ActorType` (up to 16 distinct actor types), `static "/prefix" from "dir"` (up to
 `Result(Principal, Error)`), `job "name" handler`, `job "name" handler every
 Duration` or `job "name" handler every start` clauses (up to 16 distinct
 whitespace-free job names with positive integer `.second(s)`, `.minute(s)`,
-`.hour(s)` or `.day(s)` intervals), and `status` clauses (E0108).
+`.hour(s)` or `.day(s)` intervals), `wrap handler` clauses (up to 16, counting
+those inside its `scope` blocks), and `status` clauses (E0108). A `scope` block
+holds routes, `wrap` clauses and `scope` blocks.
 
 Each route names an HTTP method, a plain text path template (`""` inside a
 `scope` or starting with `/`), and a non-generic, non-overloaded local `fn` or
@@ -1349,6 +1351,22 @@ earlier run already did (`CREATE TABLE IF NOT EXISTS`). `ApiTest.start` and
 fails there, every request answers status `500` with the text `job NAME failed
 at start: REASON`. `ApiTest.run_job` runs only the job it names.
 
+A `wrap handler` clause runs `handler` around every route of its `api` or
+`scope` block and of the scopes inside it, wherever in the block the clause is
+written. `handler` is a non-generic, non-overloaded local `fn` or imported
+`Module.fn` that takes `req: Api.Request` first and `next: fn(Api.Request) :
+Api.Response` second, then any declared `Sqlite.Database`, `actor` or capability
+parameters in any order, and returns `Api.Response` (E0108). `next(req)` runs
+what the handler wraps and returns its response: the wrappers inside this one,
+then `auth`, the checks of the route's parameters and the route, so the response
+may be a `401`, a `422` or a mapped error. A handler that never calls `next`
+answers in the route's place. A route that takes `Api.Request` gets the request
+that was passed to `next`; path parameters and a `Json` body parameter still
+come from the request the server received. The wrappers of one block run in the
+order written, the first outermost, and those of an enclosing block run outside
+those of a scope. No wrapper runs for a static file, `/openapi.json`, `/docs`, a
+CORS preflight, a `404` or a `405`.
+
 ```mo
 module Notes
 use Api
@@ -1366,6 +1384,7 @@ api
   port 8080
   cors "*"
   auth Principal via authenticate
+  wrap no_store
   get "/notes/:id" read_note
   delete "/notes/:id" delete_note
   status Unauthorized = 401
@@ -1375,6 +1394,10 @@ end
 fn authenticate(req: Api.Request, env: Env) : Result(Principal, NoteError)
   return Error(Unauthorized) if req.bearer_token != Some(env.get("API_TOKEN") or "dev")
   Ok(Principal(login: "ada"))
+end
+
+fn no_store(req: Api.Request, next: fn(Api.Request) : Api.Response) : Api.Response
+  next(req).with_header("Cache-Control", "no-store")
 end
 
 ## Reads a note by id.
@@ -1394,6 +1417,7 @@ test "routes run in memory through ApiTest.send"
   assert ApiTest.send(Notes, Api.get("/notes/7"), env).status == 200
   assert ApiTest.send(Notes, Api.delete("/notes/7"), env).status == 401
   assert ApiTest.send(Notes, Api.delete("/notes/7").with_bearer("secret"), env).status == 204
+  assert ApiTest.send(Notes, Api.delete("/notes/7"), env).header("Cache-Control") == Some("no-store")
 end
 ```
 

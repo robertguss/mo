@@ -288,6 +288,15 @@
           "type": "ALIAS",
           "content": {
             "type": "STRING",
+            "value": "wrap"
+          },
+          "named": true,
+          "value": "identifier"
+        },
+        {
+          "type": "ALIAS",
+          "content": {
+            "type": "STRING",
             "value": "scope"
           },
           "named": true,
@@ -1922,6 +1931,10 @@
         },
         {
           "type": "SYMBOL",
+          "name": "wrap_clause"
+        },
+        {
+          "type": "SYMBOL",
           "name": "route_clause"
         },
         {
@@ -2162,6 +2175,27 @@
         }
       ]
     },
+    "wrap_clause": {
+      "type": "SEQ",
+      "members": [
+        {
+          "type": "STRING",
+          "value": "wrap"
+        },
+        {
+          "type": "FIELD",
+          "name": "handler",
+          "content": {
+            "type": "SYMBOL",
+            "name": "api_handler"
+          }
+        },
+        {
+          "type": "SYMBOL",
+          "name": "_newline"
+        }
+      ]
+    },
     "api_handler": {
       "type": "CHOICE",
       "members": [
@@ -2219,6 +2253,10 @@
               {
                 "type": "SYMBOL",
                 "name": "scope_clause"
+              },
+              {
+                "type": "SYMBOL",
+                "name": "wrap_clause"
               }
             ]
           }

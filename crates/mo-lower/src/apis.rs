@@ -4,7 +4,8 @@
 
 use mo_check::{
     ApiAuthMode, ApiJobReplyKind, ApiMethod, ApiParamKind, ApiReplyKind, CheckedApi, CheckedApiJob,
-    CheckedApiRoute, ModuleId, ProofId, SourceType, SourceTypeKind, SymRef, TypeId, TypeOwner,
+    CheckedApiRoute, CheckedApiWrap, ModuleId, ProofId, SourceType, SourceTypeKind, SymRef, TypeId,
+    TypeOwner,
 };
 use mo_core::{
     Arm, CoreInteger, CoreNatural, Expr, ExprId, FnKind, IoOp, ListOp, Lit, Param, Prim, SimOp,
@@ -907,6 +908,17 @@ fn execute_matched_route(
         inner = p.alloc_expr(Expr::Case { expr: acall, arms })?;
     }
 
+    open_dbs(p, api, env, &need_db, &db_vars, inner)
+}
+
+fn open_dbs(
+    p: &mut Lowering<'_>,
+    api: &CheckedApi,
+    env: &DispatchEnv,
+    need_db: &[bool],
+    db_vars: &[String],
+    mut inner: ExprId,
+) -> LowerResult<ExprId> {
     for slot in (0..api.sqlites.len()).rev() {
         if !need_db[slot] {
             continue;
@@ -940,6 +952,35 @@ fn execute_matched_route(
     }
 
     Ok(inner)
+}
+
+fn call_wrap(
+    p: &mut Lowering<'_>,
+    api: &CheckedApi,
+    env: &DispatchEnv,
+    wrap: &CheckedApiWrap,
+    next: ExprId,
+) -> LowerResult<ExprId> {
+    let fn_sym = p.program.function(wrap.function).symbol;
+    let inst = lower_instance(p, fn_sym, &[], None, &[], fn_sym.module, 0)?;
+    let fname = p.instances[inst].fun.name.clone();
+    let mut need_db = vec![false; api.sqlites.len()];
+    let mut db_vars = vec![String::new(); api.sqlites.len()];
+    let mut args = vec![p.expr_var(env.req_var.clone())?, next];
+    for pm in &wrap.params {
+        let var = match pm.kind {
+            ApiParamKind::SqliteDb => {
+                need_db[pm.index as usize] = true;
+                db_vars[pm.index as usize] = p.fresh()?;
+                db_vars[pm.index as usize].clone()
+            }
+            ApiParamKind::Actor => env.actor_vars[pm.index as usize].clone(),
+            _ => env.cap_vars[pm.index as usize].clone(),
+        };
+        args.push(p.expr_var(var)?);
+    }
+    let call = p.expr_call(fname, args)?;
+    open_dbs(p, api, env, &need_db, &db_vars, call)
 }
 
 fn text_eq(p: &mut Lowering<'_>, text_ty: TyId, a: ExprId, b: ExprId) -> LowerResult<ExprId> {
@@ -1077,12 +1118,23 @@ fn emit_single_route_fn(
     let suffix = format!(".%api.route.{route_idx}");
     let fn_idx = new_generated_fn(p, api.module, &suffix, params, base_env.res_ty)?;
 
+    let fn_name = p.instances[fn_idx].fun.name.clone();
+    let mut req_vars = vec![req_p];
+    for _ in &route.wraps {
+        req_vars.push(p.fresh()?);
+    }
     let mut renv = base_env.clone();
-    renv.req_var = req_p;
+    renv.req_var.clone_from(&req_vars[route.wraps.len()]);
     renv.req_body = body_p;
     renv.cap_vars = rcaps;
     renv.actor_vars = ractors;
-    let body = execute_matched_route(p, api, &renv, route, &cap_p)?;
+    let mut body = execute_matched_route(p, api, &renv, route, &cap_p)?;
+    for (level, wrap) in route.wraps.iter().enumerate().rev() {
+        let param = p.make_param(req_vars[level + 1].clone(), base_env.req_ty)?;
+        let next = alloc_named_closure(p, &fn_name, vec![param], body)?;
+        renv.req_var.clone_from(&req_vars[level]);
+        body = call_wrap(p, api, &renv, &api.wraps[*wrap as usize], next)?;
+    }
     p.instances[fn_idx].fun.body = body;
     p.instances[fn_idx].body_set = true;
     Ok(p.instances[fn_idx].fun.name.clone())
