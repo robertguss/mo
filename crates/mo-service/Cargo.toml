@@ -20,6 +20,8 @@ mo-prim.workspace = true
 mo-syntax.workspace = true
 mo-vm.workspace = true
 rusqlite = { workspace = true, features = ["blob"] }
+rustls.workspace = true
+rustls-pemfile.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true

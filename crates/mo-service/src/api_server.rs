@@ -85,6 +85,8 @@ pub struct ApiServeOptions<'a> {
     pub admin_socket: Option<&'a Path>,
     /// Whether the opt-in `/__mo` developer inspector routes are enabled (`--inspector`).
     pub inspector: bool,
+    /// Optional PEM certificate chain and private key (`--tls-cert`, `--tls-key`).
+    pub tls: Option<(&'a Path, &'a Path)>,
     /// VM limits.
     pub limits: Limits,
 }
@@ -2297,6 +2299,20 @@ pub fn run_serve_api(
         }
     };
 
+    let tls = match opts
+        .tls
+        .map(|(cert, key)| crate::tls_front::TlsFront::load(cert, key))
+    {
+        Some(Err(reason)) => {
+            return report_start_error(
+                errors,
+                &format!("mo serve can't use the TLS certificate or key: {reason}"),
+            );
+        }
+        Some(Ok(front)) => Some(front),
+        None => None,
+    };
+
     let bind_host = opts.bind_host.unwrap_or("127.0.0.1");
     let ip: IpAddr = match bind_host.parse() {
         Ok(ip) => ip,
@@ -2442,7 +2458,8 @@ pub fn run_serve_api(
         None
     };
 
-    let listen_url = format!("http://{bind_host}:{actual_port}");
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    let listen_url = format!("{scheme}://{bind_host}:{actual_port}");
     if let Some(ready_path) = opts.ready_file
         && let Err(err) = crate::write_ready_file(ready_path, &listen_url, actual_port, data_dir)
     {
@@ -2635,6 +2652,13 @@ pub fn run_serve_api(
                         let _ = stream.set_nodelay(true);
                         let _ = stream.set_nonblocking(false);
                         let peer_ip = stream.peer_addr().ok().map(|addr| addr.ip().to_string());
+                        let stream = match &tls {
+                            Some(front) => match front.accept(stream) {
+                                Some(plain) => plain,
+                                None => continue,
+                            },
+                            None => stream,
+                        };
                         enqueue_conn(HttpConn {
                             stream,
                             peer_ip,
