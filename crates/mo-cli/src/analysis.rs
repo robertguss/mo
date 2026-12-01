@@ -1,0 +1,207 @@
+//! One whole-program check kept in memory for position queries (`mo lsp`, `mo mcp`).
+
+use mo_base::{DiagBag, SourceMap, Span};
+use mo_check::{
+    CheckedBindingId, CheckedBody, CheckedProgram, LibraryMode, LoadOptions, ModuleId, SymRef,
+    check_program, default_embedded_library, load_program_overlay,
+};
+use mo_core::check_program_services;
+use mo_def::limits::MO_CLI_CHECK_SIZE;
+use mo_lower::lower_services;
+
+use crate::execute::run_on_source_stack;
+use crate::fs_util::bytes_to_path;
+use crate::identity::default_library_root;
+use crate::index::format_source_type;
+
+pub(crate) struct Analysis {
+    pub sources: SourceMap,
+    pub diags: DiagBag,
+    pub program: Option<CheckedProgram>,
+}
+
+/// Checks the program whose entry is `entry` exactly as `mo check` does, reading the files in
+/// `overlay` (canonical path, bytes) from memory.
+pub(crate) fn analyze(
+    entry: &[u8],
+    library: Option<&[u8]>,
+    overlay: &[(Vec<u8>, Vec<u8>)],
+) -> Analysis {
+    let mut sources = SourceMap::new();
+    let mut diags = DiagBag::new();
+    let options = LoadOptions {
+        library: match library {
+            Some(dir) => LibraryMode::Directory(bytes_to_path(dir).into_owned()),
+            None => LibraryMode::Embedded {
+                library: default_embedded_library(),
+                entry_root: default_library_root(),
+            },
+        },
+        upgrade: false,
+        syntax_arena_limit: MO_CLI_CHECK_SIZE as usize,
+    };
+    let program = run_on_source_stack(|| {
+        let modules = load_program_overlay(&mut sources, entry, &options, overlay, &mut diags)?;
+        if diags.has_any() {
+            return None;
+        }
+        let program = check_program(Some(&sources), modules, &mut diags)?;
+        if diags.has_any() {
+            return None;
+        }
+        if let Some(lowered) = lower_services(&program, Some(&sources), &mut diags)
+            && !diags.has_any()
+        {
+            let services = (!lowered.services.items.is_empty()).then_some(&lowered.services);
+            let _ = check_program_services(&lowered.arena, &lowered.program, services, &mut diags);
+        }
+        Some(program)
+    })
+    .ok()
+    .flatten();
+    diags.sort();
+    Analysis {
+        sources,
+        diags,
+        program,
+    }
+}
+
+/// What a source position names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Symbol(SymRef),
+    Local(usize, CheckedBindingId),
+}
+
+pub(crate) struct Hit {
+    pub span: Span,
+    pub ty: String,
+    pub definition: Option<Span>,
+    target: Option<Target>,
+}
+
+fn bodies(program: &CheckedProgram) -> Vec<(ModuleId, &CheckedBody)> {
+    let mut out = Vec::new();
+    for function in &program.functions {
+        out.push((function.symbol.module, &function.body));
+    }
+    for constant in &program.constants {
+        out.push((constant.symbol.module, &constant.initializer));
+    }
+    for spec in &program.specs {
+        out.push((spec.module, &spec.body));
+    }
+    for service in &program.services {
+        out.push((service.module, &service.initializer));
+        for promise in &service.promises {
+            out.push((service.module, &promise.spec.body));
+        }
+    }
+    out
+}
+
+fn contains(span: Span, file: u32, offset: u32) -> bool {
+    span.file == file && span.start <= offset && offset < span.end.max(span.start + 1)
+}
+
+fn type_text(program: &CheckedProgram, ty: mo_check::TypeId) -> String {
+    let mut out = String::new();
+    format_source_type(program, ty, &mut out);
+    out
+}
+
+fn target_definition(program: &CheckedProgram, target: Target) -> Span {
+    match target {
+        Target::Symbol(symbol) => program.interfaces.symbol(symbol).name_span,
+        Target::Local(body, binding) => bodies(program)[body].1.binding(binding).span,
+    }
+}
+
+/// The narrowest typed expression, local binding, or declaration name at `offset` in `file`.
+pub(crate) fn hit_at(analysis: &Analysis, file: u32, offset: u32) -> Option<Hit> {
+    let program = analysis.program.as_ref()?;
+    let mut best: Option<Hit> = None;
+    let mut offer = |span: Span, ty: Option<mo_check::TypeId>, target: Option<Target>| {
+        if contains(span, file, offset) && best.as_ref().is_none_or(|b| span.len() < b.span.len()) {
+            best = Some(Hit {
+                span,
+                ty: ty.map(|t| type_text(program, t)).unwrap_or_default(),
+                definition: target.map(|t| target_definition(program, t)),
+                target,
+            });
+        }
+    };
+    for (index, (module, body)) in bodies(program).into_iter().enumerate() {
+        let tree = &program.modules.module(module).syntax.tree;
+        for expression in &body.items {
+            let target = expression
+                .binding
+                .map(|binding| Target::Local(index, binding))
+                .or_else(|| expression.symbol.map(Target::Symbol));
+            offer(
+                tree.node(expression.syntax).span,
+                Some(expression.ty),
+                target,
+            );
+        }
+        for (id, binding) in body.bindings.iter().enumerate() {
+            let target = Target::Local(index, CheckedBindingId(id as u32));
+            offer(binding.span, Some(binding.ty), Some(target));
+        }
+    }
+    for module in &program.modules.modules {
+        for (index, symbol) in program
+            .interfaces
+            .scope(module.id)
+            .symbols
+            .iter()
+            .enumerate()
+        {
+            let target = Target::Symbol(SymRef::new(module.id, mo_check::SymIdx(index as u32)));
+            offer(symbol.name_span, None, Some(target));
+        }
+    }
+    best
+}
+
+/// Every use of what `hit` names, its declaration first.
+pub(crate) fn references(analysis: &Analysis, hit: &Hit) -> Vec<Span> {
+    let (Some(program), Some(target)) = (analysis.program.as_ref(), hit.target) else {
+        return Vec::new();
+    };
+    let mut out = vec![target_definition(program, target)];
+    for (index, (module, body)) in bodies(program).into_iter().enumerate() {
+        let tree = &program.modules.module(module).syntax.tree;
+        for expression in &body.items {
+            let names = match target {
+                Target::Symbol(symbol) => expression.symbol == Some(symbol),
+                Target::Local(owner, binding) => {
+                    owner == index && expression.binding == Some(binding)
+                }
+            };
+            let span = tree.node(expression.syntax).span;
+            if names && !out.contains(&span) {
+                out.push(span);
+            }
+        }
+    }
+    let encloses = |outer: &Span, inner: &Span| {
+        outer.file == inner.file
+            && outer.start <= inner.start
+            && inner.end <= outer.end
+            && outer != inner
+    };
+    let narrowest = |span: &Span| !out.iter().any(|other| encloses(span, other));
+    out.iter().copied().filter(narrowest).collect()
+}
+
+/// The source-map index of the file whose canonical path is `path`.
+pub(crate) fn file_index(sources: &SourceMap, path: &std::path::Path) -> Option<u32> {
+    (0..sources.len()).find(|&index| {
+        sources
+            .get(index)
+            .and_then(|file| std::fs::canonicalize(bytes_to_path(file.path_bytes())).ok())
+            .is_some_and(|real| real == path)
+    })
+}

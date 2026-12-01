@@ -218,6 +218,7 @@ struct Loader<'s, 'd> {
     memory_only: bool,
     upgrade: bool,
     arena_remaining: usize,
+    overlay: &'s [(Vec<u8>, Vec<u8>)],
     #[cfg(test)]
     library_entries_limit: u64,
 }
@@ -248,6 +249,7 @@ impl<'s, 'd> Loader<'s, 'd> {
             memory_only,
             upgrade,
             arena_remaining: arena_limit,
+            overlay: &[],
             #[cfg(test)]
             library_entries_limit: MO_LIMIT_LIBRARY_ENTRIES,
         }
@@ -607,7 +609,17 @@ impl<'s, 'd> Loader<'s, 'd> {
                 return None;
             }
         }
-        let file = match read_regular_file_into_sources(self.sources, file_path) {
+        let unsaved = canonicalize_path(&bytes_to_path(file_path)).and_then(|real| {
+            self.overlay
+                .iter()
+                .find(|(path, _)| *path == real)
+                .map(|(_, text)| text.clone())
+        });
+        let read = match unsaved {
+            Some(text) => self.sources.add_bytes(file_path.to_vec(), text),
+            None => read_regular_file_into_sources(self.sources, file_path),
+        };
+        let file = match read {
             Ok(id) => id,
             Err(err) => {
                 self.source_error(err, file_path, origin);
@@ -1996,6 +2008,19 @@ pub fn load_program_bytes(
     options: &LoadOptions,
     diags: &mut DiagBag,
 ) -> Option<ModuleSet> {
+    load_program_overlay(sources, entry, options, &[], diags)
+}
+
+/// Like [`load_program_bytes`], reading each file whose canonical path is in `overlay` from the
+/// paired bytes instead of from disk (an editor's unsaved buffers).
+#[must_use]
+pub fn load_program_overlay(
+    sources: &mut SourceMap,
+    entry: &[u8],
+    options: &LoadOptions,
+    overlay: &[(Vec<u8>, Vec<u8>)],
+    diags: &mut DiagBag,
+) -> Option<ModuleSet> {
     let embedded = match &options.library {
         LibraryMode::Embedded { library, .. } => Some(*library),
         LibraryMode::None | LibraryMode::Directory(_) => None,
@@ -2008,6 +2033,7 @@ pub fn load_program_bytes(
         options.upgrade,
         options.syntax_arena_limit,
     );
+    loader.overlay = overlay;
     let result = load_entry(&mut loader, entry, options);
     let set = match result {
         true => loader.parse_modules(),

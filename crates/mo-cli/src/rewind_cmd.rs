@@ -1,14 +1,15 @@
 //! `mo rewind FILE.motrace` — time-travel debugging CLI and stdio JSON-RPC 2.0 MCP server.
 
-use std::io::{BufRead, Write};
+use std::io::Write;
 
+use mo_service::JsonValue;
 use mo_service::binary::push_json_string;
-use mo_service::{JsonValue, find_json_field, parse_json};
 use mo_upgrade::rewind::{RewindSession, RewindState, VerifyFixResult, WatchVarResult};
 use mo_vm::rewind::{InspectedValue, StepSnapshot};
 
 use crate::cli::Cli;
 use crate::fs_util::bytes_to_path;
+use crate::jsonrpc::{arg_string, arg_u64, serve_mcp};
 
 fn json_escape(out: &mut String, s: &str) {
     push_json_string(out, s);
@@ -235,7 +236,14 @@ pub fn run_rewind(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> 
         }
     };
     if cli.mcp {
-        return run_mcp(&mut session, output, errors);
+        return serve_mcp(
+            "mo-rewind",
+            None,
+            TOOLS_LIST,
+            &mut |name, args| call_tool(&mut session, name, args),
+            output,
+            errors,
+        );
     }
 
     let mut out = String::new();
@@ -368,59 +376,6 @@ const TOOLS_LIST: &str = concat!(
     "]}"
 );
 
-fn mcp_text_result(id: &str, payload: &str, is_error: bool) -> String {
-    let mut out = String::from("{\"jsonrpc\":\"2.0\",\"id\":");
-    out.push_str(id);
-    out.push_str(",\"result\":{\"content\":[{\"type\":\"text\",\"text\":");
-    json_escape(&mut out, payload);
-    out.push_str("}],\"isError\":");
-    out.push_str(if is_error { "true" } else { "false" });
-    out.push_str("}}");
-    out
-}
-
-fn mcp_result(id: &str, result_json: &str) -> String {
-    format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{result_json}}}")
-}
-
-fn mcp_error(id: &str, code: i64, message: &str) -> String {
-    let mut out =
-        format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":{code},\"message\":");
-    json_escape(&mut out, message);
-    out.push_str("}}");
-    out
-}
-
-fn json_id_string(id: Option<&JsonValue>) -> String {
-    match id {
-        Some(JsonValue::Number(n)) => n.clone(),
-        Some(JsonValue::String(s)) => {
-            let mut out = String::new();
-            json_escape(&mut out, s);
-            out
-        }
-        _ => "null".to_string(),
-    }
-}
-
-fn arg_u64(args: Option<&JsonValue>, key: &str) -> Option<u64> {
-    if let Some(JsonValue::Object(entries)) = args
-        && let Some(JsonValue::Number(n)) = find_json_field(entries, key)
-    {
-        return n.parse().ok();
-    }
-    None
-}
-
-fn arg_string(args: Option<&JsonValue>, key: &str) -> Option<String> {
-    if let Some(JsonValue::Object(entries)) = args
-        && let Some(JsonValue::String(s)) = find_json_field(entries, key)
-    {
-        return Some(s.clone());
-    }
-    None
-}
-
 fn call_tool(session: &mut RewindSession, name: &str, args: Option<&JsonValue>) -> (String, bool) {
     match name {
         "rewind_state" => match session.state() {
@@ -472,83 +427,4 @@ fn call_tool(session: &mut RewindSession, name: &str, args: Option<&JsonValue>) 
         }
         other => (format!("unknown tool: {other}"), true),
     }
-}
-
-fn run_mcp(session: &mut RewindSession, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
-    let stdin = std::io::stdin();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else {
-            let _ = writeln!(errors, "mo rewind: stdin read failed");
-            return 1;
-        };
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Some(parsed) = parse_json(&line) else {
-            let reply = mcp_error("null", -32700, "parse error");
-            let _ = writeln!(output, "{reply}");
-            let _ = output.flush();
-            continue;
-        };
-        let JsonValue::Object(entries) = &parsed else {
-            let reply = mcp_error("null", -32600, "invalid request");
-            let _ = writeln!(output, "{reply}");
-            let _ = output.flush();
-            continue;
-        };
-        let id = json_id_string(find_json_field(entries, "id"));
-        let is_notification = find_json_field(entries, "id").is_none();
-        let method = match find_json_field(entries, "method") {
-            Some(JsonValue::String(m)) => m.clone(),
-            _ => {
-                if !is_notification {
-                    let reply = mcp_error(&id, -32600, "invalid request");
-                    let _ = writeln!(output, "{reply}");
-                    let _ = output.flush();
-                }
-                continue;
-            }
-        };
-        let reply = match method.as_str() {
-            "initialize" => Some(mcp_result(
-                &id,
-                &format!(
-                    "{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"mo-rewind\",\"version\":\"{}\"}}}}",
-                    crate::identity::MO_VERSION
-                ),
-            )),
-            "notifications/initialized" | "initialized" => None,
-            "ping" => Some(mcp_result(&id, "{}")),
-            "tools/list" => Some(mcp_result(&id, TOOLS_LIST)),
-            "tools/call" => {
-                let params = find_json_field(entries, "params");
-                let (tool_name, tool_args) = match params {
-                    Some(JsonValue::Object(p)) => {
-                        let name = match find_json_field(p, "name") {
-                            Some(JsonValue::String(n)) => n.clone(),
-                            _ => String::new(),
-                        };
-                        (name, find_json_field(p, "arguments"))
-                    }
-                    _ => (String::new(), None),
-                };
-                let (payload, is_error) = call_tool(session, &tool_name, tool_args);
-                Some(mcp_text_result(&id, &payload, is_error))
-            }
-            other => {
-                if other.starts_with("notifications/") {
-                    None
-                } else {
-                    Some(mcp_error(&id, -32601, "method not found"))
-                }
-            }
-        };
-        if let Some(reply) = reply
-            && !is_notification
-        {
-            let _ = writeln!(output, "{reply}");
-            let _ = output.flush();
-        }
-    }
-    0
 }

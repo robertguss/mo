@@ -40,6 +40,8 @@ pub enum Command {
     Version = 18,
     Help = 19,
     Rewind = 20,
+    Mcp = 21,
+    Lsp = 22,
 }
 
 impl Command {
@@ -70,6 +72,8 @@ impl Command {
             | Self::Install
             | Self::Index
             | Self::SandboxRun
+            | Self::Mcp
+            | Self::Lsp
             | Self::Version
             | Self::Help => None,
         }
@@ -98,6 +102,8 @@ impl Command {
             Self::Index => "index",
             Self::SandboxRun => "sandbox-run",
             Self::Rewind => "rewind",
+            Self::Mcp => "mcp",
+            Self::Lsp => "lsp",
             Self::Version => "--version",
             Self::Help => "--help",
         }
@@ -1150,6 +1156,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
             Command::Index,
             Command::Rewind,
             Command::SandboxRun,
+            Command::Mcp,
+            Command::Lsp,
         ]),
     },
     FlagSpec {
@@ -1476,7 +1484,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     if argv.len() < 2 {
         return Err(refuse(
             "expected a command: check, run, test, format, fix, guide, emit, serve, \
-             fetch, push, replay, rewind, query, rehearse, history, diff, install, index or sandbox-run",
+             fetch, push, replay, rewind, query, rehearse, history, diff, install, index, sandbox-run, mcp or lsp",
             None,
             None,
         ));
@@ -1588,12 +1596,14 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
         (b"install", Command::Install),
         (b"index", Command::Index),
         (b"sandbox-run", Command::SandboxRun),
+        (b"mcp", Command::Mcp),
+        (b"lsp", Command::Lsp),
     ];
 
     let Some((_, cmd)) = COMMAND_NAMES.iter().find(|(name, _)| *name == command) else {
         return Err(refuse(
             "unknown command (expected check, run, test, format, fix, guide, emit, serve, \
-             fetch, push, replay, rewind, query, rehearse, history, diff, install, index or sandbox-run)",
+             fetch, push, replay, rewind, query, rehearse, history, diff, install, index, sandbox-run, mcp or lsp)",
             Some(command),
             None,
         ));
@@ -1681,8 +1691,8 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
         if arg.is_empty() {
             return Err(refuse("file name must not be empty", Some(arg), None));
         }
-        if out.command == Command::Guide {
-            return Err(refuse("guide takes no files", Some(arg), None));
+        if matches!(out.command, Command::Guide | Command::Mcp | Command::Lsp) {
+            return Err(refuse("this command takes no files", Some(arg), None));
         }
         if !out.files.is_empty()
             && matches!(
@@ -1737,7 +1747,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     }
     if !matches!(
         out.command,
-        Command::Guide | Command::Serve | Command::Rehearse
+        Command::Guide | Command::Serve | Command::Rehearse | Command::Mcp | Command::Lsp
     ) && out.files.is_empty()
         && !(out.command == Command::Format && out.stdin_mode)
         && !(out.command == Command::Replay && out.data.is_some())
@@ -2173,6 +2183,14 @@ fn command_help_summary(command: Command) -> (&'static str, &'static str) {
             "usage: mo sandbox-run [FLAGS] FILE [ARGS...]",
             "Compile and run a Mo script under fail-closed capability and OS sandbox bounds.",
         ),
+        Command::Mcp => (
+            "usage: mo mcp [FLAGS]",
+            "Serve compiler tools to coding agents as an MCP server on stdin/stdout.",
+        ),
+        Command::Lsp => (
+            "usage: mo lsp [FLAGS]",
+            "Serve editors as a Language Server Protocol server on stdin/stdout.",
+        ),
         Command::Version | Command::Help => (
             "usage: mo <command> [FLAGS] [ARGS...]",
             "Pure-Rust Mo compiler, tester, and runtime.",
@@ -2205,6 +2223,7 @@ pub fn format_help(command: Option<Command>) -> String {
                 Command::Fetch,
                 Command::Push,
                 Command::Replay,
+                Command::Rewind,
                 Command::Query,
                 Command::Rehearse,
                 Command::History,
@@ -2212,6 +2231,8 @@ pub fn format_help(command: Option<Command>) -> String {
                 Command::Install,
                 Command::Index,
                 Command::SandboxRun,
+                Command::Mcp,
+                Command::Lsp,
             ];
             for &cmd in ALL_COMMANDS {
                 let (_, desc) = command_help_summary(cmd);

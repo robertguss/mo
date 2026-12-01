@@ -357,7 +357,7 @@ fn execute_pipeline(
 
 const CHECK_AGAIN: i32 = -1;
 
-fn run_on_source_stack<F, R>(f: F) -> Result<R, String>
+pub(crate) fn run_on_source_stack<F, R>(f: F) -> Result<R, String>
 where
     F: FnOnce() -> R + Send,
     R: Send,
@@ -654,6 +654,8 @@ pub fn execute_cli(
         return mo_service::upgrade::commands::run_upgrade_check(&opts, output, errors);
     }
     match cli.command {
+        Command::Mcp => return crate::mcp_cmd::run_mcp(cli, output, errors),
+        Command::Lsp => return crate::lsp_cmd::run_lsp(cli, output, errors),
         Command::Rewind => {
             return run_on_source_stack(|| crate::rewind_cmd::run_rewind(cli, output, errors))
                 .unwrap_or_else(|reason| {

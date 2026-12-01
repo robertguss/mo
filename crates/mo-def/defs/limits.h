@@ -725,6 +725,14 @@ static inline struct mo_limits mo_limits_default(void) {
 #define MO_LIMIT_TRACE_CHECKPOINTS 1024
 #define MO_LIMIT_API_RECENT_TRACES 32
 
+/* Bytes in one message a client sends to mo lsp. A message carries a whole file as a JSON string,
+ * so this is above MO_LIMIT_FILE_SIZE; a longer message ends the session. */
+#define MO_LIMIT_LSP_MESSAGE_SIZE (32 << 20)
+
+/* Seconds mo lsp lets one example run while the file is edited. An example still running then
+ * is reported as interrupted, so a loop that never ends cannot hold the editor. */
+#define MO_LIMIT_LSP_EXAMPLE_SECONDS 1
+
 /* Installed CLI launcher name and generated wrapper script size (mo install). */
 #define MO_LIMIT_INSTALL_NAME 128
 #define MO_LIMIT_INSTALL_SCRIPT 16384
