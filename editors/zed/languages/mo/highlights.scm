@@ -104,6 +104,7 @@
   "status"
   "static"
   "job"
+  "wrap"
   "scope"
 ] @keyword
 

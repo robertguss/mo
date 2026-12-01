@@ -56,12 +56,13 @@ pub use captures::{check_capture_arguments, check_service_purity};
 pub use checked::{
     ApiAuthMode, ApiJobReplyKind, ApiMethod, ApiParamKind, ApiReplyKind, CheckedAbilityUse,
     CheckedApi, CheckedApiActor, CheckedApiAuth, CheckedApiJob, CheckedApiParam, CheckedApiRoute,
-    CheckedApiSqlite, CheckedApiStatic, CheckedApiStatus, CheckedArm, CheckedBinding, CheckedBody,
-    CheckedCondition, CheckedConstant, CheckedEntry, CheckedEntryResult, CheckedExpression,
-    CheckedFunction, CheckedLambda, CheckedMatch, CheckedOr, CheckedPattern, CheckedPatternKind,
-    CheckedPatternPart, CheckedProgram, CheckedService, CheckedServicePromise, CheckedServiceTimer,
-    CheckedServiceTool, CheckedSpec, CheckedSpecKind, CheckedTry, ConstructorRef, InferredBody,
-    InferredExpression, PurityRule, QueryEntryStatus, QueryInput, ServiceReply, SpecText,
+    CheckedApiSqlite, CheckedApiStatic, CheckedApiStatus, CheckedApiWrap, CheckedArm,
+    CheckedBinding, CheckedBody, CheckedCondition, CheckedConstant, CheckedEntry,
+    CheckedEntryResult, CheckedExpression, CheckedFunction, CheckedLambda, CheckedMatch, CheckedOr,
+    CheckedPattern, CheckedPatternKind, CheckedPatternPart, CheckedProgram, CheckedService,
+    CheckedServicePromise, CheckedServiceTimer, CheckedServiceTool, CheckedSpec, CheckedSpecKind,
+    CheckedTry, ConstructorRef, InferredBody, InferredExpression, PurityRule, QueryEntryStatus,
+    QueryInput, ServiceReply, SpecText,
 };
 pub use embedded::{
     DEFAULT_EMBEDDED_LIBRARY, EmbeddedLibrary, EmbeddedSource, default_embedded_library,

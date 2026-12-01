@@ -6,7 +6,7 @@ use mo_def::ErrorCode;
 use mo_def::limits::{
     MO_LIMIT_API_ACTORS, MO_LIMIT_API_JOBS, MO_LIMIT_API_PATH_SEGMENTS, MO_LIMIT_API_ROUTES,
     MO_LIMIT_API_SCOPE_DEPTH, MO_LIMIT_API_SQLITES, MO_LIMIT_API_STATICS, MO_LIMIT_API_STATUSES,
-    MO_LIMIT_PROGRAM_CHECK_WORK, MO_LIMIT_SOURCE_TYPE_DEPTH,
+    MO_LIMIT_API_WRAPS, MO_LIMIT_PROGRAM_CHECK_WORK, MO_LIMIT_SOURCE_TYPE_DEPTH,
 };
 use mo_syntax::{NodeId, SyntaxKind};
 
@@ -14,7 +14,7 @@ use crate::abilities::{AbilityArena, AbilityContext, SourceAbility};
 use crate::checked::{
     ApiAuthMode, ApiJobReplyKind, ApiMethod, ApiParamKind, ApiReplyKind, CheckedApi,
     CheckedApiActor, CheckedApiAuth, CheckedApiJob, CheckedApiParam, CheckedApiRoute,
-    CheckedApiSqlite, CheckedApiStatic, CheckedApiStatus, CheckedService,
+    CheckedApiSqlite, CheckedApiStatic, CheckedApiStatus, CheckedApiWrap, CheckedService,
 };
 use crate::ids::{
     CheckedFuncId, CheckedServiceId, FuncSigId, ModuleId, ProofId, SymIdx, SymRef, TypeId,
@@ -37,6 +37,13 @@ const API_CAP_ORDER: [&str; 10] = [
     "Command",
     "SecureRandom",
 ];
+
+#[derive(Default)]
+struct CollectedRoutes {
+    wraps: Vec<CheckedApiWrap>,
+    shapes: Vec<String>,
+    routes: Vec<CheckedApiRoute>,
+}
 
 struct ApiCheck<'a> {
     modules: &'a ModuleSet,
@@ -1380,6 +1387,7 @@ impl<'a> ApiCheck<'a> {
             ok_json,
             error_type: err_ty,
             error_json: err_json,
+            wraps: Vec::new(),
         })
     }
 
@@ -1399,7 +1407,7 @@ impl<'a> ApiCheck<'a> {
             let _ = self.api_report(
                 ErrorCode::ApiBlock,
                 "an api job schedule must be a positive integer duration such as 15.minutes",
-                Some("Write every <N>.seconds, <N>.minutes, <N>.hours or <N>.days."),
+                Some("Write every <N>.seconds, <N>.minutes, <N>.hours, <N>.days or every start."),
             );
             return None;
         };
@@ -1497,10 +1505,13 @@ impl<'a> ApiCheck<'a> {
             );
             return None;
         }
-        let has_schedule = c2.is_some();
+        let on_start = c2.is_some_and(|sched| {
+            tree.node(sched).kind == SyntaxKind::Name && tree.node_text(sched) == Some(b"start")
+        });
+        let has_schedule = c2.is_some() && !on_start;
         let interval_us = match c2 {
-            Some(sched) => self.parse_job_interval_us(api_module, sched)?,
-            None => 0,
+            Some(sched) if !on_start => self.parse_job_interval_us(api_module, sched)?,
+            _ => 0,
         };
         let (sig_id, fn_idx) = self.resolve_api_fn(api_module, c1, ErrorCode::ApiBlock, "job")?;
         let sig = &self.signatures.functions[sig_id.index()];
@@ -1539,103 +1550,16 @@ impl<'a> ApiCheck<'a> {
             json: None,
         });
 
-        let mut seen_caps = 0u32;
-        let mut seen_dbs = 0u32;
-        let mut seen_actors = 0u32;
-        for (i, ch) in param_children.iter().enumerate().skip(1) {
-            let pnode = (*ch)?;
-            self.span = fn_tree.node(pnode).span;
-            let pname_node = fn_tree.node(pnode).children.first().copied().flatten()?;
-            let pname = self.syntax_string(fn_mod, pname_node)?;
-            let ptype = fn_args[i];
-            if self.native_type(ptype, "Sqlite.Database") {
-                let Some(db_slot) = Self::find_sqlite_slot(&api.sqlites, &pname) else {
-                    let _ = self.api_report(
-                        ErrorCode::ApiBlock,
-                        "an api job Sqlite.Database parameter has no matching sqlite clause",
-                        Some("Declare sqlite <name> from \"<path>\" in the api block with the same name."),
-                    );
-                    return None;
-                };
-                if (seen_dbs & (1u32 << db_slot)) != 0 {
-                    let _ = self.api_report(
-                        ErrorCode::ApiBlock,
-                        "an api job handler takes the same sqlite database twice",
-                        None,
-                    );
-                    return None;
-                }
-                seen_dbs |= 1u32 << db_slot;
-                params.push(CheckedApiParam {
-                    kind: ApiParamKind::SqliteDb,
-                    name: pname,
-                    ty: ptype,
-                    index: db_slot,
-                    json: None,
-                });
-                continue;
-            }
-            if self.is_actor_type(ptype) {
-                let Some(actor_slot) = self.find_actor_slot(&api.actors, &pname, ptype) else {
-                    if !self.failed {
-                        let _ = self.api_report(
-                            ErrorCode::ApiBlock,
-                            "an api job actor parameter has no matching actor clause",
-                            Some(
-                                "Declare actor <name>: <ActorType> in the api block with the same \
-                                 name and type.",
-                            ),
-                        );
-                    }
-                    return None;
-                };
-                if (seen_actors & (1u32 << actor_slot)) != 0 {
-                    let _ = self.api_report(
-                        ErrorCode::ApiBlock,
-                        "an api job handler takes the same actor twice",
-                        None,
-                    );
-                    return None;
-                }
-                seen_actors |= 1u32 << actor_slot;
-                params.push(CheckedApiParam {
-                    kind: ApiParamKind::Actor,
-                    name: pname,
-                    ty: ptype,
-                    index: actor_slot,
-                    json: None,
-                });
-                continue;
-            }
-            if let Some(cap_slot) = self.cap_slot(ptype) {
-                if (seen_caps & (1u32 << cap_slot)) != 0 {
-                    let _ = self.api_report(
-                        ErrorCode::ApiBlock,
-                        "an api job handler repeats a capability type",
-                        None,
-                    );
-                    return None;
-                }
-                seen_caps |= 1u32 << cap_slot;
-                self.cap_used[cap_slot] = true;
-                params.push(CheckedApiParam {
-                    kind: ApiParamKind::Capability,
-                    name: pname,
-                    ty: ptype,
-                    index: cap_slot as u32,
-                    json: None,
-                });
-                continue;
-            }
-            let _ = self.api_report(
-                ErrorCode::ApiBlock,
-                "an api job handler has an unsupported parameter",
-                Some(
-                    "After payload: Json, pass declared sqlite databases, actors, or capabilities.",
-                ),
-            );
-            return None;
-        }
+        self.resource_params(
+            api,
+            fn_mod,
+            &param_children,
+            &fn_args,
+            1,
+            "job",
+            "After payload: Json, pass declared sqlite databases, actors, or capabilities.",
+            &mut params,
+        )?;
 
         let ret = fn_args[fn_args.len() - 1];
         self.span = fn_tree
@@ -1677,11 +1601,182 @@ impl<'a> ApiCheck<'a> {
             name: jname,
             function: fn_idx,
             has_schedule,
+            on_start,
             interval_us,
             params,
             reply,
             error_type: err_ty,
             error_text: err_text,
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one walk shared by job and wrap handlers"
+    )]
+    fn resource_params(
+        &mut self,
+        api: &CheckedApi,
+        fn_mod: ModuleId,
+        param_children: &[Option<NodeId>],
+        fn_args: &[TypeId],
+        skip: usize,
+        role: &str,
+        hint: &str,
+        params: &mut Vec<CheckedApiParam>,
+    ) -> Option<()> {
+        let fn_tree = &self.modules.module(fn_mod).syntax.tree;
+        let mut seen_caps = 0u32;
+        let mut seen_dbs = 0u32;
+        let mut seen_actors = 0u32;
+        for (i, ch) in param_children.iter().enumerate().skip(skip) {
+            let pnode = (*ch)?;
+            self.span = fn_tree.node(pnode).span;
+            let pname_node = fn_tree.node(pnode).children.first().copied().flatten()?;
+            let pname = self.syntax_string(fn_mod, pname_node)?;
+            let ptype = fn_args[i];
+            if self.native_type(ptype, "Sqlite.Database") {
+                let Some(db_slot) = Self::find_sqlite_slot(&api.sqlites, &pname) else {
+                    let _ = self.api_report(
+                        ErrorCode::ApiBlock,
+                        format!("an api {role} Sqlite.Database parameter has no matching sqlite clause"),
+                        Some("Declare sqlite <name> from \"<path>\" in the api block with the same name."),
+                    );
+                    return None;
+                };
+                if (seen_dbs & (1u32 << db_slot)) != 0 {
+                    let _ = self.api_report(
+                        ErrorCode::ApiBlock,
+                        format!("an api {role} handler takes the same sqlite database twice"),
+                        None,
+                    );
+                    return None;
+                }
+                seen_dbs |= 1u32 << db_slot;
+                params.push(CheckedApiParam {
+                    kind: ApiParamKind::SqliteDb,
+                    name: pname,
+                    ty: ptype,
+                    index: db_slot,
+                    json: None,
+                });
+                continue;
+            }
+            if self.is_actor_type(ptype) {
+                let Some(actor_slot) = self.find_actor_slot(&api.actors, &pname, ptype) else {
+                    if !self.failed {
+                        let _ = self.api_report(
+                            ErrorCode::ApiBlock,
+                            format!("an api {role} actor parameter has no matching actor clause"),
+                            Some(
+                                "Declare actor <name>: <ActorType> in the api block with the same \
+                                 name and type.",
+                            ),
+                        );
+                    }
+                    return None;
+                };
+                if (seen_actors & (1u32 << actor_slot)) != 0 {
+                    let _ = self.api_report(
+                        ErrorCode::ApiBlock,
+                        format!("an api {role} handler takes the same actor twice"),
+                        None,
+                    );
+                    return None;
+                }
+                seen_actors |= 1u32 << actor_slot;
+                params.push(CheckedApiParam {
+                    kind: ApiParamKind::Actor,
+                    name: pname,
+                    ty: ptype,
+                    index: actor_slot,
+                    json: None,
+                });
+                continue;
+            }
+            if let Some(cap_slot) = self.cap_slot(ptype) {
+                if (seen_caps & (1u32 << cap_slot)) != 0 {
+                    let _ = self.api_report(
+                        ErrorCode::ApiBlock,
+                        format!("an api {role} handler repeats a capability type"),
+                        None,
+                    );
+                    return None;
+                }
+                seen_caps |= 1u32 << cap_slot;
+                self.cap_used[cap_slot] = true;
+                params.push(CheckedApiParam {
+                    kind: ApiParamKind::Capability,
+                    name: pname,
+                    ty: ptype,
+                    index: cap_slot as u32,
+                    json: None,
+                });
+                continue;
+            }
+            let _ = self.api_report(
+                ErrorCode::ApiBlock,
+                format!("an api {role} handler has an unsupported parameter"),
+                Some(hint),
+            );
+            return None;
+        }
+        Some(())
+    }
+
+    fn check_wrap_clause(&mut self, api: &CheckedApi, clause: NodeId) -> Option<CheckedApiWrap> {
+        let api_module = api.module;
+        let tree = &self.modules.module(api_module).syntax.tree;
+        let handler = tree.node(clause).children.first().copied().flatten()?;
+        let (sig_id, fn_idx) =
+            self.resolve_api_fn(api_module, handler, ErrorCode::ApiBlock, "wrap")?;
+        let sig = &self.signatures.functions[sig_id.index()];
+        let fn_sym = sig.function;
+        let sig_ty = sig.ty?;
+        let fn_args = self.signatures.types.get(sig_ty).arguments.clone();
+        let fn_mod = fn_sym.module;
+        let fn_tree = &self.modules.module(fn_mod).syntax.tree;
+        let fn_decl = self.interfaces.symbol(fn_sym).declaration;
+        let param_nodes_id = fn_tree.node(fn_decl).children.get(1).copied().flatten()?;
+        let param_children = fn_tree.node(param_nodes_id).children.clone();
+        let (req_ty, res_ty) = (self.req_type?, self.res_type?);
+        let next_args = fn_args.get(1).map_or_else(Vec::new, |next| {
+            let next = self.signatures.types.get(*next);
+            match next.kind {
+                SourceTypeKind::Function => next.arguments.clone(),
+                _ => Vec::new(),
+            }
+        });
+        self.span = tree.node(handler).span;
+        if !(fn_args.len() >= 3
+            && next_args.len() == 2
+            && self.api_same_type(fn_args[0], req_ty, 0)
+            && self.api_same_type(next_args[0], req_ty, 0)
+            && self.api_same_type(next_args[1], res_ty, 0)
+            && self.api_same_type(fn_args[fn_args.len() - 1], res_ty, 0))
+        {
+            let _ = self.api_report(
+                ErrorCode::ApiBlock,
+                "an api wrap handler must take req: Api.Request and next: fn(Api.Request) : Api.Response first and return Api.Response",
+                Some("Write fn name(req: Api.Request, next: fn(Api.Request) : Api.Response, ...) : Api.Response."),
+            );
+            return None;
+        }
+        let mut params = Vec::new();
+        self.resource_params(
+            api,
+            fn_mod,
+            &param_children,
+            &fn_args,
+            2,
+            "wrap",
+            "After req and next, pass declared sqlite databases, actors, or capabilities.",
+            &mut params,
+        )?;
+        Some(CheckedApiWrap {
+            syntax: clause,
+            function: fn_idx,
+            params,
         })
     }
 
@@ -1734,12 +1829,31 @@ impl<'a> ApiCheck<'a> {
         api: &CheckedApi,
         items: NodeId,
         scope_prefix: Option<&str>,
-        shapes: &mut Vec<String>,
-        routes: &mut Vec<CheckedApiRoute>,
+        enclosing: &[u32],
+        found: &mut CollectedRoutes,
     ) -> bool {
         let module = api.module;
         let tree = &self.modules.module(module).syntax.tree;
         let children = tree.node(items).children.clone();
+        let mut active = enclosing.to_vec();
+        for cid in children.iter().copied().flatten() {
+            if tree.node(cid).kind != SyntaxKind::ApiWrap {
+                continue;
+            }
+            self.span = tree.node(cid).span;
+            if found.wraps.len() as u64 >= MO_LIMIT_API_WRAPS {
+                return self.api_report(
+                    ErrorCode::ApiBlock,
+                    "an api block declares too many wrap clauses",
+                    Some("An api block declares at most 16 wrap clauses."),
+                );
+            }
+            let Some(wrap) = self.check_wrap_clause(api, cid) else {
+                return false;
+            };
+            active.push(found.wraps.len() as u32);
+            found.wraps.push(wrap);
+        }
         for ch in children {
             if !self.api_work(1) {
                 return false;
@@ -1749,11 +1863,17 @@ impl<'a> ApiCheck<'a> {
             };
             let ckind = tree.node(cid).kind;
             if ckind == SyntaxKind::ApiRoute {
-                let Some(route) = self.check_route_clause(api, cid, scope_prefix, shapes, routes)
-                else {
+                let Some(mut route) = self.check_route_clause(
+                    api,
+                    cid,
+                    scope_prefix,
+                    &mut found.shapes,
+                    &found.routes,
+                ) else {
                     return false;
                 };
-                routes.push(route);
+                route.wraps.clone_from(&active);
+                found.routes.push(route);
             } else if ckind == SyntaxKind::ApiScope {
                 let Some(prefix_lit) = tree.node(cid).children.first().copied().flatten() else {
                     return false;
@@ -1765,7 +1885,7 @@ impl<'a> ApiCheck<'a> {
                 else {
                     return false;
                 };
-                if !self.collect_routes_in(api, inner, Some(&nested_prefix), shapes, routes) {
+                if !self.collect_routes_in(api, inner, Some(&nested_prefix), &active, found) {
                     return false;
                 }
             }
@@ -2275,6 +2395,7 @@ pub(crate) fn check_apis(
             actors: Vec::new(),
             statics: Vec::new(),
             jobs: Vec::new(),
+            wraps: Vec::new(),
             auth: None,
             routes: Vec::new(),
             statuses: Vec::new(),
@@ -2423,7 +2544,7 @@ pub(crate) fn check_apis(
                         return None;
                     }
                 }
-                SyntaxKind::ApiStatus => {}
+                SyntaxKind::ApiStatus | SyntaxKind::ApiWrap => {}
                 _ => {
                     debug_assert!(false, "unexpected api clause kind");
                 }
@@ -2595,12 +2716,12 @@ pub(crate) fn check_apis(
             return None;
         }
 
-        let mut shapes = Vec::with_capacity(route_count as usize);
-        let mut routes = Vec::with_capacity(route_count as usize);
-        if !p.collect_routes_in(&api, clauses_nid, None, &mut shapes, &mut routes) {
+        let mut found = CollectedRoutes::default();
+        if !p.collect_routes_in(&api, clauses_nid, None, &[], &mut found) {
             return None;
         }
-        api.routes = routes;
+        api.routes = found.routes;
+        api.wraps = found.wraps;
 
         let mut jobs = Vec::with_capacity(job_count as usize);
         for &ch in &clause_children {
@@ -2644,6 +2765,13 @@ pub(crate) fn check_apis(
         }
         for job in &mut api.jobs {
             for param in &mut job.params {
+                if param.kind == ApiParamKind::Capability {
+                    param.index = cap_map[param.index as usize];
+                }
+            }
+        }
+        for wrap in &mut api.wraps {
+            for param in &mut wrap.params {
                 if param.kind == ApiParamKind::Capability {
                     param.index = cap_map[param.index as usize];
                 }

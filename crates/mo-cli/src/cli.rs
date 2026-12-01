@@ -149,6 +149,8 @@ pub struct Cli {
     pub ready_file: Option<Vec<u8>>,
     pub allow_host: Option<Vec<u8>>,
     pub admin_socket: Option<Vec<u8>>,
+    pub tls_cert: Option<Vec<u8>>,
+    pub tls_key: Option<Vec<u8>>,
     pub push_base: Option<Vec<u8>>,
     pub output: Option<Vec<u8>>,
     pub failure: u64,
@@ -228,6 +230,8 @@ impl Default for Cli {
             ready_file: None,
             allow_host: None,
             admin_socket: None,
+            tls_cert: None,
+            tls_key: None,
             push_base: None,
             output: None,
             failure: 0,
@@ -604,6 +608,8 @@ enum FlagId {
     Workers,
     Watch,
     ReadyFile,
+    TlsCert,
+    TlsKey,
     Tests,
     ConfineChild,
     RlimitChild,
@@ -1284,6 +1290,24 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         commands: cmd_mask(&[Command::Serve]),
     },
     FlagSpec {
+        id: FlagId::TlsCert,
+        name: b"--tls-cert",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Text,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Serve]),
+    },
+    FlagSpec {
+        id: FlagId::TlsKey,
+        name: b"--tls-key",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Text,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Serve]),
+    },
+    FlagSpec {
         id: FlagId::Tests,
         name: b"--tests",
         prefix: false,
@@ -1381,6 +1405,8 @@ fn set_flag(
         FlagId::Inspector => out.inspector = true,
         FlagId::InspectSocket => out.inspect_socket = op_bytes(),
         FlagId::ReadyFile => out.ready_file = op_bytes(),
+        FlagId::TlsCert => out.tls_cert = op_bytes(),
+        FlagId::TlsKey => out.tls_key = op_bytes(),
         FlagId::Tests => out.emit_tests = true,
         FlagId::Strength => out.strength = op_bytes(),
         FlagId::Context => out.compile_context = op_bytes(),
@@ -1835,6 +1861,13 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             None,
         ));
     }
+    if out.tls_cert.is_some() != out.tls_key.is_some() {
+        return Err(refuse(
+            "give --tls-cert and --tls-key together",
+            Some(command),
+            None,
+        ));
+    }
     if out.recover && (out.artifact.is_some() || out.admin_socket.is_some()) {
         return Err(refuse(
             "--recover reads a data folder, not --export or --admin-socket",
@@ -2104,6 +2137,11 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
             "PATH",
             "write server readiness JSON atomically once listening",
         ),
+        FlagId::TlsCert => (
+            "FILE",
+            "serve an api over HTTPS with this PEM certificate chain",
+        ),
+        FlagId::TlsKey => ("FILE", "the PEM private key for --tls-cert"),
         FlagId::Tests => ("", "emit bytecode including test functions"),
         FlagId::ConfineChild => ("", "confine internal compile child process"),
         FlagId::RlimitChild => (

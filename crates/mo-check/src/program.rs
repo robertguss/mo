@@ -207,8 +207,8 @@ fn check_sqlite_stats_reachability(
                 return report_violation(diags, span);
             }
         }
-        for job in &api.jobs {
-            if let Some(span) = fn_reaches[job.function.index()] {
+        for wrap in &api.wraps {
+            if let Some(span) = fn_reaches[wrap.function.index()] {
                 return report_violation(diags, span);
             }
         }

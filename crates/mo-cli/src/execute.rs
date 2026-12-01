@@ -685,6 +685,8 @@ pub fn execute_cli(
                     let ready_file = cli.ready_file.as_deref().map(bytes_to_path);
                     let record_dir = cli.record.as_deref().map(bytes_to_path);
                     let admin_socket = cli.admin_socket.as_deref().map(bytes_to_path);
+                    let tls_cert = cli.tls_cert.as_deref().map(bytes_to_path);
+                    let tls_key = cli.tls_key.as_deref().map(bytes_to_path);
                     let opts = mo_service::api_server::ApiServeOptions {
                         entry_file: cli.file(0),
                         data_dir: data_dir.as_deref(),
@@ -697,14 +699,20 @@ pub fn execute_cli(
                         record_dir: record_dir.as_deref(),
                         admin_socket: admin_socket.as_deref(),
                         inspector: cli.inspector,
+                        tls: tls_cert.as_deref().zip(tls_key.as_deref()),
                         limits: cli.limits,
                     };
                     return mo_service::api_server::run_serve_api(&opts, output, errors);
                 }
-                if cli.bind_host.is_some() || cli.has_workers || cli.watch || cli.inspector {
+                if cli.bind_host.is_some()
+                    || cli.has_workers
+                    || cli.watch
+                    || cli.inspector
+                    || cli.tls_cert.is_some()
+                {
                     let _ = writeln!(
                         errors,
-                        "--bind, --workers and --watch apply only to api servers: \"serve\""
+                        "--bind, --workers, --watch and --tls-cert apply only to api servers: \"serve\""
                     );
                     let _ = errors.flush();
                     return 2;

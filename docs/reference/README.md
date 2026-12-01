@@ -1297,10 +1297,12 @@ ActorType` (up to 16 distinct actor types), `static "/prefix" from "dir"` (up to
 `ETag`/`If-None-Match` `304`, `X-Content-Type-Options: nosniff` and
 `Cache-Control`), `auth Principal via handler` (where `Principal` is a concrete
 `struct` or `enum` and `handler`, a local `fn` or imported `Module.fn`, returns
-`Result(Principal, Error)`), `job "name" handler` or `job "name" handler every
-Duration` clauses (up to 16 distinct whitespace-free job names with positive
-integer `.second(s)`, `.minute(s)`, `.hour(s)` or `.day(s)` intervals), and
-`status` clauses (E0108).
+`Result(Principal, Error)`), `job "name" handler`, `job "name" handler every
+Duration` or `job "name" handler every start` clauses (up to 16 distinct
+whitespace-free job names with positive integer `.second(s)`, `.minute(s)`,
+`.hour(s)` or `.day(s)` intervals), `wrap handler` clauses (up to 16, counting
+those inside its `scope` blocks), and `status` clauses (E0108). A `scope` block
+holds routes, `wrap` clauses and `scope` blocks.
 
 Each route names an HTTP method, a plain text path template (`""` inside a
 `scope` or starting with `/`), and a non-generic, non-overloaded local `fn` or
@@ -1337,6 +1339,58 @@ error status codes), an interactive HTML page at `GET /docs`, `204` CORS
 preflight on `OPTIONS` when `cors` is set, `405` when a path matches another
 method, and `404` otherwise.
 
+A job written `every start` runs each time the server starts and each time it
+loads new code, before that code answers a request. The jobs run in the order
+written, each with the payload `Json.Null`. If one returns `Error` or stops,
+the jobs after it don't run: `mo serve` reports the job and its reason and exits
+with status 1 without listening, and a server that is already running keeps the
+code it has. The code a server is replacing still answers requests while the new
+code's jobs run. Because the job runs at every start, it leaves alone what an
+earlier run already did (`CREATE TABLE IF NOT EXISTS`). `ApiTest.start` and
+`ApiTest.send` run these jobs first, against the fakes the test passed. When one
+fails there, every request answers status `500` with the text `job NAME failed
+at start: REASON`. `ApiTest.run_job` runs only the job it names.
+
+A `wrap handler` clause runs `handler` around every route of its `api` or
+`scope` block and of the scopes inside it, wherever in the block the clause is
+written. `handler` is a non-generic, non-overloaded local `fn` or imported
+`Module.fn` that takes `req: Api.Request` first and `next: fn(Api.Request) :
+Api.Response` second, then any declared `Sqlite.Database`, `actor` or capability
+parameters in any order, and returns `Api.Response` (E0108). `next(req)` runs
+what the handler wraps and returns its response: the wrappers inside this one,
+then `auth`, the checks of the route's parameters and the route, so the response
+may be a `401`, a `422` or a mapped error. A handler that never calls `next`
+answers in the route's place. A route that takes `Api.Request` gets the request
+that was passed to `next`; path parameters and a `Json` body parameter still
+come from the request the server received. The wrappers of one block run in the
+order written, the first outermost, and those of an enclosing block run outside
+those of a scope. No wrapper runs for a static file, `/openapi.json`, `/docs`, a
+CORS preflight, a `404` or a `405`.
+
+A `get` route accepts a WebSocket by returning `Api.websocket(topics, to)`.
+`mo serve` then completes the WebSocket handshake of RFC 6455 when the request
+asked for one and answers `426` when it did not; any other response of the
+handler, such as a `403`, is sent as it is. Each text message the client sends
+runs as a `POST` request to `to`, a path that may carry a query: the message is
+the body, the headers are those of the request that opened the socket, without
+the ones that asked for the upgrade and with `Content-Type: text/plain;
+charset=utf-8`, and the wrappers, `auth` and parameter checks of that route
+apply. The response body, when it is not empty, goes back to that client as one
+message whatever the status, a text message when it is UTF-8 and a binary one
+otherwise. The socket also receives the data of every event published to one of
+`topics` with `with_sse_publish`, one text message for each event, without the
+event's name. A message holds at most 65,536 bytes in either direction: `mo
+serve` closes the socket with code `1009` after a longer message, `1011` after a
+longer response, `1003` after a binary message and `1002` after a frame that
+breaks the protocol. It sends a ping every 15 seconds and closes a socket that
+has sent nothing, not even the pong, for 45 seconds. A request for a WebSocket
+that carries an `Origin` header is answered `403` before a handler runs, unless
+that origin names the host in the request's `Host` header or is the origin the
+`cors` clause allows. At most 256 WebSockets and server-sent event streams are
+open at once. A socket stays open across a reload and its next message runs the
+new code. In `mo test`, `ApiTest.send` returns the `101` response itself, and a
+message is tested as the `POST` request it becomes.
+
 ```mo
 module Notes
 use Api
@@ -1354,6 +1408,7 @@ api
   port 8080
   cors "*"
   auth Principal via authenticate
+  wrap no_store
   get "/notes/:id" read_note
   delete "/notes/:id" delete_note
   status Unauthorized = 401
@@ -1363,6 +1418,10 @@ end
 fn authenticate(req: Api.Request, env: Env) : Result(Principal, NoteError)
   return Error(Unauthorized) if req.bearer_token != Some(env.get("API_TOKEN") or "dev")
   Ok(Principal(login: "ada"))
+end
+
+fn no_store(req: Api.Request, next: fn(Api.Request) : Api.Response) : Api.Response
+  next(req).with_header("Cache-Control", "no-store")
 end
 
 ## Reads a note by id.
@@ -1382,6 +1441,7 @@ test "routes run in memory through ApiTest.send"
   assert ApiTest.send(Notes, Api.get("/notes/7"), env).status == 200
   assert ApiTest.send(Notes, Api.delete("/notes/7"), env).status == 401
   assert ApiTest.send(Notes, Api.delete("/notes/7").with_bearer("secret"), env).status == 204
+  assert ApiTest.send(Notes, Api.delete("/notes/7"), env).header("Cache-Control") == Some("no-store")
 end
 ```
 

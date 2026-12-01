@@ -4,7 +4,8 @@
 
 use mo_check::{
     ApiAuthMode, ApiJobReplyKind, ApiMethod, ApiParamKind, ApiReplyKind, CheckedApi, CheckedApiJob,
-    CheckedApiRoute, ModuleId, ProofId, SourceType, SourceTypeKind, SymRef, TypeId, TypeOwner,
+    CheckedApiRoute, CheckedApiWrap, ModuleId, ProofId, SourceType, SourceTypeKind, SymRef, TypeId,
+    TypeOwner,
 };
 use mo_core::{
     Arm, CoreInteger, CoreNatural, Expr, ExprId, FnKind, IoOp, ListOp, Lit, Param, Prim, SimOp,
@@ -907,6 +908,17 @@ fn execute_matched_route(
         inner = p.alloc_expr(Expr::Case { expr: acall, arms })?;
     }
 
+    open_dbs(p, api, env, &need_db, &db_vars, inner)
+}
+
+fn open_dbs(
+    p: &mut Lowering<'_>,
+    api: &CheckedApi,
+    env: &DispatchEnv,
+    need_db: &[bool],
+    db_vars: &[String],
+    mut inner: ExprId,
+) -> LowerResult<ExprId> {
     for slot in (0..api.sqlites.len()).rev() {
         if !need_db[slot] {
             continue;
@@ -940,6 +952,35 @@ fn execute_matched_route(
     }
 
     Ok(inner)
+}
+
+fn call_wrap(
+    p: &mut Lowering<'_>,
+    api: &CheckedApi,
+    env: &DispatchEnv,
+    wrap: &CheckedApiWrap,
+    next: ExprId,
+) -> LowerResult<ExprId> {
+    let fn_sym = p.program.function(wrap.function).symbol;
+    let inst = lower_instance(p, fn_sym, &[], None, &[], fn_sym.module, 0)?;
+    let fname = p.instances[inst].fun.name.clone();
+    let mut need_db = vec![false; api.sqlites.len()];
+    let mut db_vars = vec![String::new(); api.sqlites.len()];
+    let mut args = vec![p.expr_var(env.req_var.clone())?, next];
+    for pm in &wrap.params {
+        let var = match pm.kind {
+            ApiParamKind::SqliteDb => {
+                need_db[pm.index as usize] = true;
+                db_vars[pm.index as usize] = p.fresh()?;
+                db_vars[pm.index as usize].clone()
+            }
+            ApiParamKind::Actor => env.actor_vars[pm.index as usize].clone(),
+            _ => env.cap_vars[pm.index as usize].clone(),
+        };
+        args.push(p.expr_var(var)?);
+    }
+    let call = p.expr_call(fname, args)?;
+    open_dbs(p, api, env, &need_db, &db_vars, call)
 }
 
 fn text_eq(p: &mut Lowering<'_>, text_ty: TyId, a: ExprId, b: ExprId) -> LowerResult<ExprId> {
@@ -1077,12 +1118,23 @@ fn emit_single_route_fn(
     let suffix = format!(".%api.route.{route_idx}");
     let fn_idx = new_generated_fn(p, api.module, &suffix, params, base_env.res_ty)?;
 
+    let fn_name = p.instances[fn_idx].fun.name.clone();
+    let mut req_vars = vec![req_p];
+    for _ in &route.wraps {
+        req_vars.push(p.fresh()?);
+    }
     let mut renv = base_env.clone();
-    renv.req_var = req_p;
+    renv.req_var.clone_from(&req_vars[route.wraps.len()]);
     renv.req_body = body_p;
     renv.cap_vars = rcaps;
     renv.actor_vars = ractors;
-    let body = execute_matched_route(p, api, &renv, route, &cap_p)?;
+    let mut body = execute_matched_route(p, api, &renv, route, &cap_p)?;
+    for (level, wrap) in route.wraps.iter().enumerate().rev() {
+        let param = p.make_param(req_vars[level + 1].clone(), base_env.req_ty)?;
+        let next = alloc_named_closure(p, &fn_name, vec![param], body)?;
+        renv.req_var.clone_from(&req_vars[level]);
+        body = call_wrap(p, api, &renv, &api.wraps[*wrap as usize], next)?;
+    }
     p.instances[fn_idx].fun.body = body;
     p.instances[fn_idx].body_set = true;
     Ok(p.instances[fn_idx].fun.name.clone())
@@ -1940,6 +1992,66 @@ fn default_fake_actor(p: &mut Lowering<'_>, service_index: u32) -> LowerResult<E
     )
 }
 
+fn start_jobs_result(
+    p: &mut Lowering<'_>,
+    api: &CheckedApi,
+    vars: &[String],
+) -> LowerResult<ExprId> {
+    let unit_src = p.types_overlay.builtin("Unit");
+    let text_src = p.types_overlay.builtin("Text");
+    let res_src = p
+        .types_overlay
+        .builtin_applied("Result", vec![unit_src, text_src]);
+    let ret_ty = lower_type(p, res_src, None)?;
+    let mod_name = p.module_name(api.module).to_string();
+    let unit = p.expr_unit()?;
+    let ok = p.copy_text("Ok")?;
+    let mut rest = p.expr_con(ret_ty, ok, vec![unit])?;
+    for job in api.jobs.iter().rev().filter(|job| job.on_start) {
+        let callee = p.concat_text(&mod_name, ".%api.job", "")?;
+        let mut args = vec![p.expr_text(&job.name)?, p.expr_text("null")?];
+        for var in vars {
+            args.push(p.expr_var(var.clone())?);
+        }
+        let ran = p.expr_call(callee, args)?;
+        let name = p.expr_text(&job.name)?;
+        let reason = p.fresh()?;
+        let reason_e = p.expr_var(reason.clone())?;
+        let failed = api_call(p, "start_error", vec![name, reason_e])?;
+        rest = result_case(p, ran, rest, reason, failed)?;
+    }
+    Ok(rest)
+}
+
+fn result_case(
+    p: &mut Lowering<'_>,
+    expr: ExprId,
+    ok_body: ExprId,
+    error_name: String,
+    error_body: ExprId,
+) -> LowerResult<ExprId> {
+    let arms = vec![
+        Arm {
+            ctor: p.copy_text("Ok")?,
+            names: vec![p.fresh()?],
+            body: ok_body,
+        },
+        Arm {
+            ctor: p.copy_text("Error")?,
+            names: vec![error_name],
+            body: error_body,
+        },
+    ];
+    p.alloc_expr(Expr::Case { expr, arms })
+}
+
+fn after_start(p: &mut Lowering<'_>, started: ExprId, body: ExprId) -> LowerResult<ExprId> {
+    let reason = p.fresh()?;
+    let reason_e = p.expr_var(reason.clone())?;
+    let failed = api_call(p, "start_failed", vec![reason_e])?;
+    result_case(p, started, body, reason, failed)
+}
+
 pub(crate) fn lower_apitest_send(
     p: &mut Lowering<'_>,
     api_index: usize,
@@ -1961,6 +2073,8 @@ pub(crate) fn lower_apitest_send(
         ".%api.dispatch"
     };
     let callee = p.concat_text(&mod_name, suffix, "")?;
+    let has_start = api.jobs.iter().any(|job| job.on_start);
+    let mut binds: Vec<(String, ExprId)> = Vec::new();
 
     let mut call_args =
         Vec::with_capacity(1 + usize::from(has_static) + api.capabilities.len() + api.actors.len());
@@ -2019,6 +2133,12 @@ pub(crate) fn lower_apitest_send(
             Some(e) => e,
             None => default_fake_cap(p, wanted)?,
         };
+        let e = if has_start {
+            binds.push((p.fresh()?, e));
+            p.expr_var(binds[binds.len() - 1].0.clone())?
+        } else {
+            e
+        };
         call_args.push(e);
     }
 
@@ -2035,10 +2155,24 @@ pub(crate) fn lower_apitest_send(
             Some(e) => e,
             None => default_fake_actor(p, act.service_index.0)?,
         };
+        let e = if has_start {
+            binds.push((p.fresh()?, e));
+            p.expr_var(binds[binds.len() - 1].0.clone())?
+        } else {
+            e
+        };
         call_args.push(e);
     }
 
     let mut body = p.expr_call(callee, call_args)?;
+    if has_start {
+        let vars: Vec<String> = binds.iter().map(|(var, _)| var.clone()).collect();
+        let started = start_jobs_result(p, &api, &vars)?;
+        body = after_start(p, started, body)?;
+    }
+    for (var, e) in binds.into_iter().rev() {
+        body = p.expr_let(var, e, body)?;
+    }
     for i in (0..supplied).rev() {
         body = p.expr_let(sup_vars[i].clone(), args[1 + i], body)?;
     }
@@ -2253,7 +2387,13 @@ pub(crate) fn lower_apitest_start(
     for (av, _) in &actor_bindings {
         dispatch_args.push(p.expr_var(av.clone())?);
     }
-    let send_body = p.expr_call(dispatch_callee, dispatch_args)?;
+    let mut send_body = p.expr_call(dispatch_callee, dispatch_args)?;
+    let started_var = p.fresh()?;
+    let has_start = api.jobs.iter().any(|job| job.on_start);
+    if has_start {
+        let started = p.expr_var(started_var.clone())?;
+        send_body = after_start(p, started, send_body)?;
+    }
     let send_lam = alloc_named_closure(p, caller_name, vec![req_param], send_body)?;
 
     // 1: run_job(name, payload) -> Result(Unit, Text)
@@ -2287,6 +2427,15 @@ pub(crate) fn lower_apitest_start(
     let openapi_lam = alloc_named_closure(p, caller_name, Vec::new(), openapi_body)?;
 
     let mut out = p.expr_tuple(vec![send_lam, job_lam, routes_lam, openapi_lam])?;
+    if has_start {
+        let vars: Vec<String> = cap_bindings
+            .iter()
+            .chain(&actor_bindings)
+            .map(|(var, _)| var.clone())
+            .collect();
+        let started = start_jobs_result(p, &api, &vars)?;
+        out = p.expr_let(started_var, started, out)?;
+    }
     for (av, ae) in actor_bindings.into_iter().rev() {
         out = p.expr_let(av, ae, out)?;
     }

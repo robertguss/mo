@@ -116,6 +116,7 @@ pub enum SyntaxKind {
     Prefix,
     IfPart,
     RecordUpdate,
+    ApiWrap,
 }
 
 /// Surface token kind, independent of Bison's generated values (`enum mo_syntax_token`).

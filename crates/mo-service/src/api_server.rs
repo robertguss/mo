@@ -39,8 +39,8 @@ use mo_def::limits::{
     MO_LIMIT_API_KEEPALIVE_REQUESTS, MO_LIMIT_API_QUEUE, MO_LIMIT_API_READ_US,
     MO_LIMIT_API_REQUEST_HEAP, MO_LIMIT_API_REQUEST_WORK, MO_LIMIT_API_SSE_PUBLISH_PER_RESPONSE,
     MO_LIMIT_API_WATCH_POLL_US, MO_LIMIT_API_WORKERS, MO_LIMIT_API_WORKERS_MAX,
-    MO_LIMIT_API_WRITE_US, MO_LIMIT_HOST_PATH_SIZE, MO_LIMIT_STATIC_FILE_BYTES,
-    MO_SOURCE_STACK_SIZE,
+    MO_LIMIT_API_WRITE_US, MO_LIMIT_API_WS_IDLE_US, MO_LIMIT_API_WS_MESSAGE_BYTES,
+    MO_LIMIT_HOST_PATH_SIZE, MO_LIMIT_STATIC_FILE_BYTES, MO_SOURCE_STACK_SIZE,
 };
 use mo_host::HostContext;
 #[cfg(unix)]
@@ -55,6 +55,7 @@ use crate::sse_broker::{
     encode_http_chunk, parse_publish_header, parse_subscribe_header,
 };
 use crate::sse_relay::{SSE_RELAY_HEADER, SseRelayPool, SseRelaySpec, parse_relay_header};
+use crate::websocket::{Step, WEBSOCKET_HEADER, WebSocket};
 
 const UNICODE_METRICS: DisplayMetrics = DisplayMetrics {
     next_grapheme: mo_prim::unicode16::next_grapheme_bytes,
@@ -85,6 +86,8 @@ pub struct ApiServeOptions<'a> {
     pub admin_socket: Option<&'a Path>,
     /// Whether the opt-in `/__mo` developer inspector routes are enabled (`--inspector`).
     pub inspector: bool,
+    /// Optional PEM certificate chain and private key (`--tls-cert`, `--tls-key`).
+    pub tls: Option<(&'a Path, &'a Path)>,
     /// VM limits.
     pub limits: Limits,
 }
@@ -124,6 +127,7 @@ struct ApiStaticMount {
 struct ApiJobMeta {
     name: String,
     has_schedule: bool,
+    on_start: bool,
     interval_us: u64,
 }
 
@@ -453,6 +457,7 @@ fn compile_api_inner(spec: ApiCompileSpec) -> ApiCompileResult {
                 .map(|j| ApiJobMeta {
                     name: j.name.clone(),
                     has_schedule: j.has_schedule,
+                    on_start: j.on_start,
                     interval_us: j.interval_us,
                 })
                 .collect(),
@@ -477,6 +482,7 @@ const fn status_allows_sse_publish(status_code: i64) -> bool {
 
 fn status_reason_phrase(code: i64) -> &'static str {
     match code {
+        101 => "Switching Protocols",
         200 => "OK",
         201 => "Created",
         202 => "Accepted",
@@ -1174,6 +1180,7 @@ struct HttpConn {
     buf: Vec<u8>,
     req_idx: u64,
     idle_deadline: Instant,
+    websocket: Option<WebSocket>,
 }
 
 #[cfg(unix)]
@@ -1306,6 +1313,7 @@ impl WorkerPool {
             initial_states: exported,
         })
         .map_err(|(_, diag, _)| String::from_utf8_lossy(&diag).trim().to_string())?;
+        run_start_jobs(self, &next_gen)?;
         let actual_preserved: Vec<String> = next_gen
             .actors
             .as_ref()
@@ -1330,8 +1338,21 @@ impl WorkerPool {
 
 #[cfg(unix)]
 enum DispatchOutcome {
-    Completed { status: i32, keep_alive: bool },
-    UpgradedSse { status: i32 },
+    Completed {
+        status: i32,
+        keep_alive: bool,
+    },
+    UpgradedSse {
+        status: i32,
+    },
+    UpgradedWebSocket {
+        stream: TcpStream,
+        socket: WebSocket,
+    },
+    Unsent {
+        status: i32,
+        body: Vec<u8>,
+    },
 }
 
 #[cfg(unix)]
@@ -1498,6 +1519,16 @@ fn dispatch_vm_request(
     keep_alive: bool,
     stream_opt: &mut Option<TcpStream>,
 ) -> DispatchOutcome {
+    let websocket_accept = crate::websocket::accept_key(&req.method, &req.headers);
+    if websocket_accept.is_some()
+        && !crate::websocket::origin_allowed(&req.headers, generation.cors.as_deref())
+    {
+        send_error_status_opt(stream_opt, 403, "forbidden_origin");
+        return DispatchOutcome::Completed {
+            status: 403,
+            keep_alive: false,
+        };
+    }
     let image = &worker.image;
     let env_vars = worker_env_vars(pool);
     let trace_env = env_vars.clone();
@@ -1702,6 +1733,7 @@ fn dispatch_vm_request(
     let mut subscribe_spec: Option<SseSubscribeSpec> = None;
     let mut relay_spec: Option<SseRelaySpec> = None;
     let mut publishes: Vec<SsePublishSpec> = Vec::new();
+    let mut websocket_to: Option<String> = None;
     let mut has_content_type = false;
     let mut has_cache_control = false;
     let mut has_accel_buffering = false;
@@ -1719,6 +1751,10 @@ fn dispatch_vm_request(
             if let Some(spec) = parse_subscribe_header(val) {
                 subscribe_spec = Some(spec);
             }
+            continue;
+        }
+        if name.eq_ignore_ascii_case(WEBSOCKET_HEADER) {
+            websocket_to = Some(val.to_string());
             continue;
         }
         if name.eq_ignore_ascii_case(SSE_RELAY_HEADER) {
@@ -1757,6 +1793,23 @@ fn dispatch_vm_request(
         head.push_str(": ");
         head.push_str(&sv);
         head.push_str("\r\n");
+    }
+
+    if status_code == 101
+        && let Some(to) = websocket_to
+    {
+        let Some(stream) = stream_opt.take() else {
+            return DispatchOutcome::Completed {
+                status: 500,
+                keep_alive: false,
+            };
+        };
+        let topics = subscribe_spec.map(|spec| spec.topics).unwrap_or_default();
+        let outcome = upgrade_websocket(pool, req, stream, head, to, websocket_accept, topics);
+        if matches!(outcome, DispatchOutcome::UpgradedWebSocket { .. }) {
+            pool.sse_broker.publish(&publishes);
+        }
+        return outcome;
     }
 
     if status_code == 200
@@ -1879,9 +1932,9 @@ fn dispatch_vm_request(
     }
 
     let Some(stream) = stream_opt.as_mut() else {
-        return DispatchOutcome::Completed {
-            status: 500,
-            keep_alive: false,
+        return DispatchOutcome::Unsent {
+            status: status_code as i32,
+            body: res_body.to_vec(),
         };
     };
     let mut sent = stream.write_all(head.as_bytes()).is_ok();
@@ -1898,7 +1951,172 @@ fn dispatch_vm_request(
 }
 
 #[cfg(unix)]
+fn upgrade_websocket(
+    pool: &WorkerPool,
+    req: &ParsedHttpRequest,
+    mut stream: TcpStream,
+    head: String,
+    to: String,
+    accept: Option<String>,
+    topics: Vec<String>,
+) -> DispatchOutcome {
+    let refuse = |stream: &mut TcpStream, status: i32, wire: &[u8]| {
+        let _ = stream.write_all(wire);
+        DispatchOutcome::Completed {
+            status,
+            keep_alive: false,
+        }
+    };
+    if !to.starts_with('/') || to.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+        return refuse(
+            &mut stream,
+            500,
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+    }
+    let Some(accept) = accept else {
+        return refuse(
+            &mut stream,
+            426,
+            b"HTTP/1.1 426 Upgrade Required\r\nUpgrade: websocket\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+    };
+    let handshake = format!(
+        "{head}Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    let registered = stream.try_clone().ok().and_then(|writer| {
+        pool.sse_broker
+            .register_websocket(writer, handshake.into_bytes(), topics)
+    });
+    let Some((id, alive)) = registered else {
+        return refuse(
+            &mut stream,
+            503,
+            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+    };
+    DispatchOutcome::UpgradedWebSocket {
+        stream,
+        socket: WebSocket {
+            id,
+            _alive: alive,
+            to,
+            headers: crate::websocket::message_headers(&req.headers),
+            partial: None,
+        },
+    }
+}
+
+#[cfg(unix)]
+fn park(pool: &WorkerPool, conn: HttpConn) {
+    let _ = conn.stream.set_nonblocking(true);
+    pool.idle_parked
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(conn);
+    wake_poller(&pool.wake_write);
+}
+
+#[cfg(unix)]
+fn log_request(pool: &WorkerPool, method: &str, path: &str, status: i32, elapsed: Duration) {
+    if !path.starts_with("/__mo") {
+        let mut telem = pool
+            .telemetry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        telem.record(method, path, status, elapsed.as_micros() as u64);
+    }
+    let _guard = pool
+        .log_mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    eprintln!(
+        "mo serve: request: {} {} {} {} {:.2}ms",
+        format_utc_now(),
+        method,
+        path,
+        status,
+        elapsed.as_secs_f64() * 1000.0
+    );
+}
+
+#[cfg(unix)]
+fn answer_message(
+    pool: &WorkerPool,
+    cache: &mut Option<WorkerCache>,
+    socket: &WebSocket,
+    message: Vec<u8>,
+) -> Vec<u8> {
+    let start = Instant::now();
+    let req = ParsedHttpRequest {
+        method: "POST".to_string(),
+        target: socket.to.clone(),
+        http_1_1: true,
+        headers: socket.headers.clone(),
+        body: message,
+    };
+    let path = req.target.split('?').next().unwrap_or(&req.target);
+    let generation = pool.current_gen();
+    let outcome = ensure_worker_cache(cache, &generation, pool.limits)
+        .map(|worker| dispatch_vm_request(pool, &generation, worker, &req, path, false, &mut None));
+    let (status, body) = match outcome {
+        Some(DispatchOutcome::Unsent { status, body }) => (status, body),
+        _ => (500, b"{\"error\":\"internal_server_error\"}".to_vec()),
+    };
+    log_request(pool, "WS", path, status, start.elapsed());
+    body
+}
+
+#[cfg(unix)]
+fn serve_websocket(pool: &WorkerPool, cache: &mut Option<WorkerCache>, mut conn: HttpConn) {
+    let Some(mut socket) = conn.websocket.take() else {
+        return;
+    };
+    let _ = conn.stream.set_nonblocking(true);
+    let mut chunk = [0u8; 16 << 10];
+    match conn.stream.read(&mut chunk) {
+        Ok(0) => return,
+        Ok(n) => conn.buf.extend_from_slice(&chunk[..n]),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            ) => {}
+        Err(_) => return,
+    }
+    while let Some(step) = socket.step(&mut conn.buf) {
+        let (frame, finish) = match step {
+            Step::Nothing => continue,
+            Step::Send(frame) => (frame, false),
+            Step::Close(code) => (crate::websocket::close_frame(code), true),
+            Step::Message(message) => match answer_message(pool, cache, &socket, message) {
+                body if body.is_empty() => continue,
+                body if body.len() > MO_LIMIT_API_WS_MESSAGE_BYTES as usize => {
+                    (crate::websocket::close_frame(1011), true)
+                }
+                body => {
+                    let opcode = match std::str::from_utf8(&body) {
+                        Ok(_) => crate::websocket::TEXT,
+                        Err(_) => crate::websocket::BINARY,
+                    };
+                    (crate::websocket::frame(opcode, &body), false)
+                }
+            },
+        };
+        if !pool.sse_broker.send_to(socket.id, frame, finish) || finish {
+            return;
+        }
+    }
+    conn.websocket = Some(socket);
+    conn.idle_deadline = Instant::now() + Duration::from_micros(MO_LIMIT_API_WS_IDLE_US);
+    park(pool, conn);
+}
+
+#[cfg(unix)]
 fn serve_connection(pool: &WorkerPool, cache: &mut Option<WorkerCache>, mut conn: HttpConn) {
+    if conn.websocket.is_some() {
+        return serve_websocket(pool, cache, conn);
+    }
     let _ = conn.stream.set_nonblocking(false);
     let _ = conn
         .stream
@@ -2017,32 +2235,27 @@ fn serve_connection(pool: &WorkerPool, cache: &mut Option<WorkerCache>, mut conn
 
         let (status, cont) = match outcome {
             DispatchOutcome::Completed { status, keep_alive } => (status, keep_alive),
-            DispatchOutcome::UpgradedSse { status } => (status, false),
+            DispatchOutcome::UpgradedSse { status } | DispatchOutcome::Unsent { status, .. } => {
+                (status, false)
+            }
+            DispatchOutcome::UpgradedWebSocket { stream, socket } => {
+                log_request(pool, &req.method, req_path, 101, start.elapsed());
+                return serve_websocket(
+                    pool,
+                    cache,
+                    HttpConn {
+                        stream,
+                        peer_ip,
+                        buf,
+                        req_idx: 0,
+                        idle_deadline: Instant::now(),
+                        websocket: Some(socket),
+                    },
+                );
+            }
         };
 
-        let elapsed = start.elapsed();
-        let dur_ms = elapsed.as_secs_f64() * 1000.0;
-        if !req_path.starts_with("/__mo") {
-            let mut telem = pool
-                .telemetry
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            telem.record(&req.method, req_path, status, elapsed.as_micros() as u64);
-        }
-        {
-            let _guard = pool
-                .log_mutex
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            eprintln!(
-                "mo serve: request: {} {} {} {} {:.2}ms",
-                format_utc_now(),
-                req.method,
-                req_path,
-                status,
-                dur_ms
-            );
-        }
+        log_request(pool, &req.method, req_path, status, start.elapsed());
         if !cont {
             break;
         }
@@ -2053,27 +2266,96 @@ fn serve_connection(pool: &WorkerPool, cache: &mut Option<WorkerCache>, mut conn
                 && req_idx + 1 < MO_LIMIT_API_KEEPALIVE_REQUESTS
                 && !pool.is_stopping()
             {
-                let _ = stream.set_nonblocking(true);
-                let parked_conn = HttpConn {
-                    stream,
-                    peer_ip,
-                    buf,
-                    req_idx: req_idx + 1,
-                    idle_deadline: Instant::now()
-                        + Duration::from_micros(MO_LIMIT_API_KEEPALIVE_IDLE_US),
-                };
-                {
-                    let mut parked = pool
-                        .idle_parked
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    parked.push(parked_conn);
-                }
-                wake_poller(&pool.wake_write);
+                park(
+                    pool,
+                    HttpConn {
+                        stream,
+                        peer_ip,
+                        buf,
+                        req_idx: req_idx + 1,
+                        idle_deadline: Instant::now()
+                            + Duration::from_micros(MO_LIMIT_API_KEEPALIVE_IDLE_US),
+                        websocket: None,
+                    },
+                );
             }
             break;
         }
     }
+}
+
+#[cfg(unix)]
+fn run_job(
+    pool: &WorkerPool,
+    worker: &WorkerCache,
+    generation: &ApiGeneration,
+    name: &str,
+) -> Result<(), (&'static str, String)> {
+    let start = Instant::now();
+    let defect = |reason: &str| ("defect", reason.to_string());
+    let ran = (|| {
+        let mut host =
+            HostContext::stdio_with_root(Vec::new(), worker_env_vars(pool), Some(&pool.data_dir))
+                .map_err(|_| defect("the data folder can't be opened"))?;
+        host.set_sqlite_pool(worker.sqlite_pool.clone());
+        let mut proc = Process::new(&worker.image, pool.limits, host);
+        let (Ok(job), Ok(payload)) = (
+            proc.heap().alloc_text(name.to_string()),
+            proc.heap().alloc_text("null".to_string()),
+        ) else {
+            return Err(defect("out of memory"));
+        };
+        let mut args = vec![job, payload];
+        if !append_capability_and_actor_args(
+            &mut proc,
+            generation,
+            &worker.image,
+            generation.job_fn,
+            2,
+            &mut args,
+        ) {
+            return Err(defect("a capability can't be opened"));
+        }
+        match crate::call_with_budget_isolated(
+            &mut proc,
+            generation.job_fn,
+            args,
+            MO_LIMIT_API_JOB_WORK,
+        )
+        .0
+        {
+            Outcome::Returned(v) if v.as_tag() == 0 => Ok(()),
+            Outcome::Returned(mo_heap::Value::ChoiceRef { payload, .. }) => {
+                Err(("error", mo_heap::Value::Ref(payload).as_text().to_string()))
+            }
+            Outcome::Returned(_) => Err(("error", "the job returned Error".to_string())),
+            Outcome::Failed(d) | Outcome::Stopped(d) => Err(defect(&d.reason)),
+        }
+    })();
+    let _g = pool
+        .log_mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    eprintln!(
+        "mo serve: job: {} {} {} {:.2}ms",
+        format_utc_now(),
+        name,
+        ran.as_ref().map_or_else(|(kind, _)| *kind, |()| "ok"),
+        start.elapsed().as_secs_f64() * 1000.0
+    );
+    ran
+}
+
+#[cfg(unix)]
+fn run_start_jobs(pool: &WorkerPool, generation: &ApiGeneration) -> Result<(), String> {
+    let mut cache = None;
+    for job in generation.jobs.iter().filter(|job| job.on_start) {
+        let worker = ensure_worker_cache(&mut cache, generation, pool.limits)
+            .ok_or("the compiled program can't be loaded")?;
+        run_job(pool, worker, generation, &job.name)
+            .map_err(|(_, reason)| format!("job {} failed at start: {reason}", job.name))?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -2103,78 +2385,12 @@ fn job_worker_main(pool: Arc<WorkerPool>) {
         }
 
         if let Some(worker) = ensure_worker_cache(&mut cache, &generation, pool.limits) {
-            let img = &worker.image;
             for (name, interval_us, next_due) in &mut schedules {
                 if pool.is_stopping() {
                     break;
                 }
                 if Instant::now() >= *next_due {
-                    let start = Instant::now();
-                    let env_vars = worker_env_vars(&pool);
-                    let outcome_str = if let Ok(mut host) =
-                        HostContext::stdio_with_root(Vec::new(), env_vars, Some(&pool.data_dir))
-                    {
-                        host.set_sqlite_pool(worker.sqlite_pool.clone());
-                        let mut proc = Process::new(img, pool.limits, host);
-                        let fn_def = &img.file().functions[generation.job_fn as usize];
-                        let mut args = Vec::with_capacity(fn_def.parameters.len());
-                        let mut ok = true;
-                        if let Ok(a0) = proc.heap().alloc_text(name.clone())
-                            && let Ok(a1) = proc.heap().alloc_text("null".to_string())
-                        {
-                            args.push(a0);
-                            args.push(a1);
-                        } else {
-                            ok = false;
-                        }
-                        if ok {
-                            ok = append_capability_and_actor_args(
-                                &mut proc,
-                                &generation,
-                                img,
-                                generation.job_fn,
-                                2,
-                                &mut args,
-                            );
-                        }
-                        if ok {
-                            match crate::call_with_budget_isolated(
-                                &mut proc,
-                                generation.job_fn,
-                                args,
-                                MO_LIMIT_API_JOB_WORK,
-                            )
-                            .0
-                            {
-                                Outcome::Returned(v) => {
-                                    if v.as_tag() == 0 {
-                                        "ok"
-                                    } else {
-                                        "error"
-                                    }
-                                }
-                                Outcome::Failed(_) | Outcome::Stopped(_) => "defect",
-                            }
-                        } else {
-                            "defect"
-                        }
-                    } else {
-                        "defect"
-                    };
-                    let dur_ms = start.elapsed().as_secs_f64() * 1000.0;
-                    {
-                        let _g = pool
-                            .log_mutex
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        eprintln!(
-                            "mo serve: job: {} {} {} {:.2}ms",
-                            format_utc_now(),
-                            name,
-                            outcome_str,
-                            dur_ms
-                        );
-                    }
+                    let _ = run_job(&pool, worker, &generation, name);
                     *next_due = Instant::now() + Duration::from_micros(*interval_us);
                 }
             }
@@ -2286,6 +2502,20 @@ pub fn run_serve_api(
         }
     };
 
+    let tls = match opts
+        .tls
+        .map(|(cert, key)| crate::tls_front::TlsFront::load(cert, key))
+    {
+        Some(Err(reason)) => {
+            return report_start_error(
+                errors,
+                &format!("mo serve can't use the TLS certificate or key: {reason}"),
+            );
+        }
+        Some(Ok(front)) => Some(front),
+        None => None,
+    };
+
     let bind_host = opts.bind_host.unwrap_or("127.0.0.1");
     let ip: IpAddr = match bind_host.parse() {
         Ok(ip) => ip,
@@ -2362,6 +2592,10 @@ pub fn run_serve_api(
         gen_counter: AtomicU64::new(1),
     });
 
+    if let Err(reason) = run_start_jobs(&pool, &pool.current_gen()) {
+        return report_start_error(errors, &format!("mo serve did not start: {reason}"));
+    }
+
     let admin_handle = if let Some(sock_path) = opts.admin_socket {
         match crate::api_admin::spawn_api_admin_thread(
             sock_path,
@@ -2427,7 +2661,8 @@ pub fn run_serve_api(
         None
     };
 
-    let listen_url = format!("http://{bind_host}:{actual_port}");
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    let listen_url = format!("{scheme}://{bind_host}:{actual_port}");
     if let Some(ready_path) = opts.ready_file
         && let Err(err) = crate::write_ready_file(ready_path, &listen_url, actual_port, data_dir)
     {
@@ -2452,6 +2687,13 @@ pub fn run_serve_api(
 
     let mut next_watch = Instant::now() + Duration::from_micros(MO_LIMIT_API_WATCH_POLL_US);
     let mut idle_conns: Vec<HttpConn> = Vec::new();
+    let queue_full = || {
+        let queued = pool
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        queued.0.len() >= MO_LIMIT_API_QUEUE as usize
+    };
     let enqueue_conn = |conn: HttpConn| {
         let mut g = pool
             .queue
@@ -2508,6 +2750,16 @@ pub fn run_serve_api(
                     gen_id: next_id,
                     collect_watch: true,
                     initial_states: exported,
+                })
+                .and_then(|(next_gen, files)| {
+                    match run_start_jobs(&pool, &next_gen) {
+                        Ok(()) => Ok((next_gen, files)),
+                        Err(reason) => Err((
+                            1,
+                            format!("mo serve: reload refused: {reason}\n").into_bytes(),
+                            files,
+                        )),
+                    }
                 }) {
                     Ok((next_gen, next_watch_files)) => {
                         let start_jobs = !next_gen.jobs.is_empty();
@@ -2610,6 +2862,13 @@ pub fn run_serve_api(
                         let _ = stream.set_nodelay(true);
                         let _ = stream.set_nonblocking(false);
                         let peer_ip = stream.peer_addr().ok().map(|addr| addr.ip().to_string());
+                        let stream = match &tls {
+                            Some(front) => match front.accept(stream) {
+                                Some(plain) => plain,
+                                None => continue,
+                            },
+                            None => stream,
+                        };
                         enqueue_conn(HttpConn {
                             stream,
                             peer_ip,
@@ -2617,6 +2876,7 @@ pub fn run_serve_api(
                             req_idx: 0,
                             idle_deadline: Instant::now()
                                 + Duration::from_micros(MO_LIMIT_API_KEEPALIVE_IDLE_US),
+                            websocket: None,
                         });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -2627,6 +2887,7 @@ pub fn run_serve_api(
         }
 
         let mut peek_buf = [0u8; 1];
+        let mut waiting = false;
         for (idx, rev) in ready_conns.into_iter().rev() {
             if rev.intersects(PollFlags::ERR | PollFlags::NVAL) {
                 idle_conns.swap_remove(idx);
@@ -2636,6 +2897,7 @@ pub fn run_serve_api(
                 Ok(0) => {
                     idle_conns.swap_remove(idx);
                 }
+                Ok(_) if idle_conns[idx].websocket.is_some() && queue_full() => waiting = true,
                 Ok(_) => {
                     let conn = idle_conns.swap_remove(idx);
                     let _ = conn.stream.set_nonblocking(false);
@@ -2646,6 +2908,9 @@ pub fn run_serve_api(
                     idle_conns.swap_remove(idx);
                 }
             }
+        }
+        if waiting {
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 

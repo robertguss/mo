@@ -33,6 +33,8 @@ flags = {
     "--workers": (["4"], {"serve"}),
     "--watch": ([], {"serve"}),
     "--ready-file": (["ready.json"], {"serve"}),
+    "--tls-cert": (["cert.pem"], {"serve"}),
+    "--tls-key": (["key.pem"], {"serve"}),
     "--data": (["state"], {"serve", "replay", "query"}),
     "--allow-host": (["queue.example"], {"serve"}),
     "--admin-socket": (["admin.sock"], {"serve", "push", "query"}),

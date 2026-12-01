@@ -435,6 +435,7 @@ pub struct CheckedApiRoute {
     pub ok_json: Option<ProofId>,
     pub error_type: Option<TypeId>,
     pub error_json: Option<ProofId>,
+    pub wraps: Vec<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -446,11 +447,19 @@ pub struct CheckedApiStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedApiWrap {
+    pub syntax: NodeId,
+    pub function: CheckedFuncId,
+    pub params: Vec<CheckedApiParam>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedApiJob {
     pub syntax: NodeId,
     pub name: String,
     pub function: CheckedFuncId,
     pub has_schedule: bool,
+    pub on_start: bool,
     pub interval_us: u64,
     pub params: Vec<CheckedApiParam>,
     pub reply: ApiJobReplyKind,
@@ -469,6 +478,7 @@ pub struct CheckedApi {
     pub actors: Vec<CheckedApiActor>,
     pub statics: Vec<CheckedApiStatic>,
     pub jobs: Vec<CheckedApiJob>,
+    pub wraps: Vec<CheckedApiWrap>,
     pub auth: Option<CheckedApiAuth>,
     pub routes: Vec<CheckedApiRoute>,
     pub statuses: Vec<CheckedApiStatus>,

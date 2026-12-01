@@ -78,7 +78,7 @@ static struct node *OP(struct node *node, int token) {
 %token SOFT_PORT "port" SOFT_CORS "cors" SOFT_SQLITE "sqlite"
 %token SOFT_AUTH "auth" SOFT_VIA "via"
 %token SOFT_GET "get" SOFT_POST "post" SOFT_PUT "put" SOFT_PATCH "patch" SOFT_DELETE "delete"
-%token SOFT_STATIC "static" SOFT_JOB "job" SOFT_SCOPE "scope" SOFT_STATUS "status" SOFT_DURABLE "durable"
+%token SOFT_STATIC "static" SOFT_JOB "job" SOFT_WRAP "wrap" SOFT_SCOPE "scope" SOFT_STATUS "status" SOFT_DURABLE "durable"
 
 /* `x or return` takes its value greedily: when a name can follow the whole
  * expression (only the `every` clause's handler does that), the name is the
@@ -87,7 +87,7 @@ static struct node *OP(struct node *node, int token) {
 %nonassoc RETURN
 %nonassoc NAME SOFT_STATE SOFT_TOOLS SOFT_CALLS SOFT_EVERY SOFT_TOKEN SOFT_FROM SOFT_ENV
 %nonassoc SOFT_ON SOFT_PORT SOFT_CORS SOFT_SQLITE SOFT_AUTH SOFT_VIA SOFT_GET SOFT_POST
-%nonassoc SOFT_PUT SOFT_PATCH SOFT_DELETE SOFT_STATIC SOFT_JOB SOFT_SCOPE SOFT_STATUS SOFT_DURABLE
+%nonassoc SOFT_PUT SOFT_PATCH SOFT_DELETE SOFT_STATIC SOFT_JOB SOFT_WRAP SOFT_SCOPE SOFT_STATUS SOFT_DURABLE
 %nonassoc OR_EXIT_END
 %nonassoc IMPLIES
 
@@ -135,6 +135,7 @@ identifier
     | SOFT_DELETE
     | SOFT_STATIC
     | SOFT_JOB
+    | SOFT_WRAP
     | SOFT_SCOPE
     | SOFT_STATUS
     | SOFT_DURABLE
@@ -278,6 +279,7 @@ api_clause
     | "job" TEXT api_handler NL             { $$ = MK(K_API_JOB, @$, $2, $3, NULL); }
     | "job" TEXT api_handler "every" expr NL
                                             { $$ = MK(K_API_JOB, @$, $2, $3, $5); }
+    | api_wrap
     | api_route
     | api_scope
     | "status" type_name api_status_fields "=" INT NL
@@ -287,6 +289,10 @@ api_clause
 api_handler
     : identifier
     | CAPNAME "." identifier                { $$ = MK(K_QUALIFIED, @$, $1, $3); }
+    ;
+
+api_wrap
+    : "wrap" api_handler NL                 { $$ = MK(K_API_WRAP, @$, $2); }
     ;
 
 api_route
@@ -306,6 +312,7 @@ api_scope_items
 api_scope_item
     : api_route
     | api_scope
+    | api_wrap
     ;
 
 api_method

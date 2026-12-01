@@ -246,6 +246,7 @@ static MO_MUST_USE bool check(struct lexer *lx, const struct node *n, struct mo_
     case K_API_ROUTE:
     case K_API_STATIC:
     case K_API_STATUS:
+    case K_API_WRAP:
     case K_ACTOR_CALLS:
         return true;
     case K_STRUCT:
