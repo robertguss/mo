@@ -217,6 +217,8 @@ Work proceeds in four disciplined phases, keeping Lean Core proofs, Rust CI gate
   - Powerbox OS file dialogs (`pick_open_file` -> `Files.File`, `pick_folder` -> `Files`), non-blocking native OS dialogs, retained `ImageId` textures, `font_family` measurement, IME, menus, AccessKit, and GPU (`wgpu`/Vello) backend in `crates/mo-gui/`.
   - Production `api` WebSockets, first-class streams, route middleware, `on_start` hooks, optional TLS; interactive `Console` & piped-`stdin`/PTY `Command`; macOS Seatbelt & Windows Job-Object parity.
 - **Exit Criteria:** Zero external wrapper tooling needed for `Arvo`, `MoBrowse`, `Mosh`, `Vellum`, or `Danaflow`; third-party pure packages verified capability-free at compile time.
+- **Built so far:** `mo mcp` (eight compiler tools for agents) and `mo lsp` (diagnostics from unsaved text, a file's `examples` run as it is edited, hover, definition, references, formatting and compiler quick fixes); `allow = [...]` capability ceilings on `mo.toml` dependencies (E1111); git dependencies, `mo.lock` and `mo deps`, which vendors into `.mo/deps` (there is no separate `mo deps vendor`).
+- **Not built:** the incremental compiler (a whole-program check of the largest Arvo starter takes about 0.1 s, so `mo lsp` and `mo mcp` check the whole program on each request); starting `mo lsp` from the VS Code and Zed extensions; and every `Display`, `api`, `Console`, `Command` and platform-parity item above.
 
 ### Phase 4 — Native Speed, Formal Proofs & Everywhere Deployment
 - **Scope:**
