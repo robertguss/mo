@@ -10,11 +10,10 @@ import tempfile
 
 TIME = 'Time.parse("2026-01-01T00:00:00Z") or stop "time"'
 SERVICE = '''module Main
-service
+durable actor Main
   state Int = 0
-  tools snapshot
+  calls snapshot
   every 1.minute tick
-  token from env "TOKEN"
 end
 fn tick(state: Int, _now: Time) : Int
   state + 1
@@ -39,10 +38,6 @@ def results(binary, path, status=0, *flags):
 
 def main():
     binary = pathlib.Path(sys.argv[1]).resolve()
-    checked = subprocess.run([str(binary), 'check',
-                              'tests/lower-source/service-simulation/controls.mo'],
-                             capture_output=True, text=True, timeout=60)
-    assert checked.returncode == 0 and not checked.stdout and not checked.stderr, checked
     passed = results(binary, 'tests/lower-source/service-simulation/main.mo', 0, '--calls', '10')
     assert len(passed) == 11 and all(r['outcome'] == 'passed' for r in passed), passed
     # Each service, the imported Ticks included, gets one recovery check after the other checks.
@@ -60,9 +55,9 @@ def main():
 
         path.write_text(SERVICE + f'''
 test "exactly 10000 scheduled firings succeed"
-  sim = Simulation.start(Main, {TIME})
-  Simulation.advance(sim, 10000.minutes)
-  assert Simulation.send(sim, Main.snapshot) == Ok([10001])
+  sim = Actor.start_at(Main, {TIME})
+  Actor.advance(sim, 10000.minutes)
+  assert Actor.send(sim, Main.snapshot) == Ok([10001])
 end
 ''')
         assert results(binary, path)[0]['outcome'] == 'passed'
@@ -71,13 +66,13 @@ end
                                  'every 1.minute tick\n  every 1.minute second')
         paired += '\nfn second(state: Int, _now: Time) : Int\nstate + 10\nend\n'
         path.write_text(paired + f'''test "simultaneous firings count separately"
-sim = Simulation.start(Main, {TIME})
-Simulation.advance(sim, 5000.minutes)
-assert Simulation.send(sim, Main.snapshot) == Ok([55011])
+sim = Actor.start_at(Main, {TIME})
+Actor.advance(sim, 5000.minutes)
+assert Actor.send(sim, Main.snapshot) == Ok([55011])
 end
 test "two simultaneous firings exceed the limit"
-sim = Simulation.start(Main, {TIME})
-Simulation.advance(sim, 5001.minutes)
+sim = Actor.start_at(Main, {TIME})
+Actor.advance(sim, 5001.minutes)
 end
 ''')
         paired_results = results(binary, path, 1)
@@ -87,20 +82,20 @@ end
 
         body = SERVICE
         failures = [
-            ('Simulation.advance(sim, 10001.minutes)', '10001 firings', '10000'),
-            ('Simulation.advance(sim, -1.second)', 'nonnegative', '9999'),
-            ('Simulation.advance(sim, 9223372036854.seconds)', 'nonnegative', '9999'),
-            ('Simulation.restart(sim)', 'restart', 'crashed or stopped'),
+            ('Actor.advance(sim, 10001.minutes)', '10001 firings', '10000'),
+            ('Actor.advance(sim, -1.second)', 'nonnegative', '9999'),
+            ('Actor.advance(sim, 9223372036854.seconds)', 'nonnegative', '9999'),
+            ('Actor.restart(sim)', 'restart', 'crashed or stopped'),
         ]
         for i in range(12):
             statement, _, _ = failures[i % len(failures)]
             if i in (4, 9):
-                statement = ('assert Simulation.send(sim, Main.snapshot) == Ok([0])\n'
-                             'Simulation.crash(sim)')
-            body += f'\ntest "stop {i}"\nsim = Simulation.start(Main, {TIME})\n{statement}\nend\n'
+                statement = ('assert Actor.send(sim, Main.snapshot) == Ok([0])\n'
+                             'Actor.crash(sim)')
+            body += f'\ntest "stop {i}"\nsim = Actor.start_at(Main, {TIME})\n{statement}\nend\n'
         body += f'''test "store slots were released"
-sim = Simulation.start(Main, {TIME})
-assert Simulation.send(sim, Main.snapshot) == Ok([1])
+sim = Actor.start_at(Main, {TIME})
+assert Actor.send(sim, Main.snapshot) == Ok([1])
 end
 '''
         path.write_text(body)
@@ -124,7 +119,7 @@ end
             (SERVICE.replace('state + 1', 'if state == 0: stop "boom" else: state'),
              'Simulation handler Main.tick at 2026-01-01T00:00:00Z', 'boom'),
         ):
-            path.write_text(source + f'\ntest "startup failure"\n_sim = Simulation.start(Main, {TIME})\nend\n')
+            path.write_text(source + f'\ntest "startup failure"\n_sim = Actor.start_at(Main, {TIME})\nend\n')
             stopped = results(binary, path, 1)
             assert stopped[0]['outcome'] == 'stopped', stopped
             expected = f'{prefix}: service handler failed: stop: {reason}'
@@ -142,8 +137,8 @@ end
         path.write_text(SERVICE.replace('state + 1',
                         'if state == 1: stop "later" else: state + 1') + f'''
 test "deadline failure"
-sim = Simulation.start(Main, {TIME})
-Simulation.advance(sim, 1.minute)
+sim = Actor.start_at(Main, {TIME})
+Actor.advance(sim, 1.minute)
 end
 ''')
         stopped = results(binary, path, 1)
@@ -152,14 +147,17 @@ end
 
         path.write_text(SERVICE.replace('module Main', 'module Main\nuse Ticks') + f'''
 test "wrong service"
-sim = Simulation.start(Main, {TIME})
-_reply = Simulation.send(sim, Ticks.history)
+sim = Actor.start_at(Main, {TIME})
+_reply = Actor.send(sim, Ticks.history)
 end
 ''')
         shutil.copyfile('tests/lower-source/service-simulation/ticks.mo', root / 'ticks.mo')
-        stopped = results(binary, path, 1, '--calls', '10')
-        assert ('Simulation.send selected Ticks.history, but this simulation runs Main; '
-                'nothing was queued or committed') in str(stopped[0]), stopped
+        wrong = subprocess.run([str(binary), 'check', '--json', str(path)],
+                               capture_output=True, text=True, timeout=60)
+        assert wrong.returncode == 1, wrong
+        diags = [json.loads(line) for line in wrong.stdout.splitlines()
+                 if json.loads(line).get('record') == 'diagnostic']
+        assert len(diags) == 1 and diags[0]['code'] == 'E0111', diags
 
         transfers = '''module Main
 enum Chain
@@ -169,10 +167,9 @@ end
 fn chain(n: Int) : Chain
   if n == 0: End else: More(chain(n - 1))
 end
-service
+durable actor Main
   state Int = 0
-  tools input, output, rejection
-  token from env "TOKEN"
+  calls input, output, rejection
 end
 fn input(_state: Int, _now: Time, _value: Chain) : Bool
   true
@@ -193,8 +190,8 @@ end
             ('Main.rejection', 'copy-out', 'tool rejection executed'),
         ):
             path.write_text(transfers + f'''test "saved depth boundary"
-sim = Simulation.start(Main, {TIME})
-_result = Simulation.send(sim, {call})
+sim = Actor.start_at(Main, {TIME})
+_result = Actor.send(sim, {call})
 end
 ''')
             stopped = results(binary, path, 1)

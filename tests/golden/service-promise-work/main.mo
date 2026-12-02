@@ -2,10 +2,9 @@
 ## shown with the step it was judging.
 module Main
 
-service
+durable actor Main
   state Int = 0
-  tools add
-  token from env "COUNT_TOKEN"
+  calls add
 
   promise "the count is counted the long way"
     counted(after) == after

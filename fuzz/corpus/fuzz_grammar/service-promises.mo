@@ -1,10 +1,9 @@
 module Main
 
-service
+durable actor Main
   state Int = 0
-  tools increment
+  calls increment
   every 1.minute tick
-  token from env "COUNTER_TOKEN"
 
   promise "the count never falls"
     after >= before

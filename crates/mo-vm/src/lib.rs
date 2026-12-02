@@ -12,7 +12,10 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-pub use simulation::{ActorInspectInfo, ActorPersistence, ExportedActorState, SharedActorRuntime};
+pub use simulation::{
+    ActorBackend, ActorCallReply, ActorInspectInfo, ExportedActorState, SharedActorRuntime,
+    inspect_actor_state,
+};
 
 use mo_bytecode::{
     AnchorExpectation, BytecodeFile, Capability, CaseShape, ConstantValue, FunctionKind,
@@ -640,6 +643,16 @@ impl<'a> Process<'a> {
         runtime: Arc<SharedActorRuntime>,
     ) -> Result<Value, String> {
         simulation::make_shared_live_actor_capability(&self.heap, ty, service_idx, runtime)
+    }
+
+    /// Creates an external live actor capability handle backed by `backend` (such as `ServiceLoop`).
+    pub fn make_external_actor(
+        &self,
+        ty: u32,
+        service_idx: u32,
+        backend: Arc<dyn ActorBackend>,
+    ) -> Result<Value, String> {
+        simulation::make_external_actor_capability(&self.heap, ty, service_idx, backend)
     }
 
     /// Creates a real host capability value on this process's heap for type `ty`.

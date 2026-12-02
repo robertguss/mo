@@ -85,7 +85,7 @@ def same_image_build_adoption(binary, root):
     data = root / "same-image-build"
     data.mkdir()
     source = data / "main.mo"
-    text = OLD.replace("  tools read\n", "  tools read, broken\n") + (
+    text = OLD.replace("  calls read\n", "  calls read, broken\n") + (
         'fn broken(_state: State, _now: Time) : Int\n  stop "pin this build"\nend\n')
     source.write_text(text)
     serve(binary, source, data, 7)
@@ -139,7 +139,13 @@ def legacy_empty_tail(binary, root):
         db.execute("DELETE FROM log")
         db.execute("UPDATE head SET seq=0")
     source = data / "main.mo"
-    source.write_text("# explicit empty-tail adoption\n" + source.read_text())
+    source.write_text(
+        "# explicit empty-tail adoption\n"
+        + source.read_text()
+        .replace("service\n", "durable actor Main\n", 1)
+        .replace("  tools submit,", "  calls submit,", 1)
+        .replace('  token from env "QUEUE_TOKEN"\n', "", 1)
+    )
     before = database.read_bytes()
     refused = run(binary, "serve", source, "--data", data, "--port", "0")
     assert refused.returncode == 1 and b"E1430" in refused.stderr, refused

@@ -1,7 +1,7 @@
-error E0099: a service clause is repeated or out of order  tests/errors/e0099/main.mo:3:3
+error E0099: standalone service blocks have been retired  tests/errors/e0099/main.mo:2:1
 
-  3 |   tools snapshot
-    |   ^^^^^^^^^^^^^^ a service clause is repeated or out of order
+  2 | service
+    | ^^^^^^^
 
-Write state, tools, zero or more every clauses, token, then any service promises, in that order (reference 11.5).
+Declare a durable actor Name ... end and expose it through an api block with mcp "/mcp" (reference 11.6, 11.7).
 

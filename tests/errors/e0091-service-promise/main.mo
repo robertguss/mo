@@ -1,9 +1,8 @@
 module Main
 
-service
+durable actor Main
   state Int = 0
-  tools echo
-  token from env "TOKEN"
+  calls echo
 
   promise "counting empty consoles is allowed"
     after >= before and count(empty_consoles()) == 1

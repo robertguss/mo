@@ -1,5 +1,14 @@
 module Main
 
-fn helper(sim: Simulation)
+durable actor Main
+  state Int = 0
+  calls read
+end
+
+fn read(s: Int, _now: Time) : Int
+  s
+end
+
+fn helper(sim: Main)
   sim.crash
 end

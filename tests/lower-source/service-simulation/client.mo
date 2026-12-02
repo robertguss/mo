@@ -1,7 +1,7 @@
 module Client
 expose history
-use Ticks
+use Ticks{Ticks}
 
-fn history(sim: Simulation) : Result(List((Time, Int)), SimulationError)
-  Simulation.send(sim, Ticks.history)
+fn history(sim: Ticks) : Result(List((Time, Int)), SimulationError)
+  Actor.send(sim, Ticks.history)
 end

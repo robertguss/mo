@@ -1,8 +1,7 @@
 module Main
-service
+durable actor Main
   state Int = 0
-  tools echo
-  token from env "TOKEN"
+  calls echo
 end
 fn echo(_state: Int, _now: Time, value: T) : T
   value

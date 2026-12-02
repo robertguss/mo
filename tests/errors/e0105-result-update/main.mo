@@ -1,9 +1,8 @@
 module Main
 use Types{Private, Hidden}
-service
+durable actor Main
   state Option(Private) = None
-  tools update, snapshot
-  token from env "TOKEN"
+  calls update, snapshot
 end
 fn update(state: Option(Private), _now: Time) : Result((Option(Private), Bool), Text)
   Ok((state, true))

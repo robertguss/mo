@@ -1,9 +1,8 @@
 module Main
 use Types{Hidden, Visible}
-service
+durable actor Main
   state Int = 0
-  tools visible, snapshot
-  token from env "TOKEN"
+  calls visible, snapshot
 end
 fn visible(_state: Int, _now: Time, value: Visible) : Option(Visible)
   Some(value)

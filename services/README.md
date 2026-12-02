@@ -1,6 +1,6 @@
 # Mo Services
 
-Six real-world services and servers written in Mo, demonstrating Mo's concurrent `api` servers, composable in-process BEAM-style `actor`s, SQLite storage, HTTPS capabilities, and durable MCP `service` runtime.
+Six real-world services and servers written in Mo, demonstrating Mo's concurrent `api` servers, composable in-process BEAM-style `actor`s, `durable actor` persistence, SQLite storage, HTTPS capabilities, and MCP `mcp "/mcp"` endpoints.
 
 ## Services
 
@@ -11,11 +11,11 @@ Six real-world services and servers written in Mo, demonstrating Mo's concurrent
 | [`mo-pulse`](mo-pulse/main.mo) | `services/mo-pulse/main.mo` | `api` + 3 `actor`s | Self-hosted error tracker, batched structured log sink with SQLite inverted full-text search, and HTTPS uptime monitor composing `AlertDedup`, `BatchWriter`, and `UptimePinger` actors. |
 | [`mo-pipe`](mo-pipe/main.mo) | `services/mo-pipe/main.mo` | `api` + `actor` | Single-binary scheduled API sync and ETL daemon with a `PipeScheduler` actor, SQLite watermark cursor tracking, schema-drift alerts, and a status API. |
 | [`mo-vcr`](mo-vcr/main.mo) | `services/mo-vcr/main.mo` | `api` + `actor` | Recording HTTPS proxy, deterministic cassette replay server, chaos-injection actor, and SQLite payload drift inspector. |
-| [`task-queue`](task-queue/main.mo) | `services/task-queue/main.mo` | durable MCP `service` | Durable MCP task queue with lease expiry, retry limits, SQLite snapshot + recovery-log persistence, crash supervision, live operator views, and typed live upgrades. |
+| [`task-queue`](task-queue/main.mo) | `services/task-queue/main.mo` | `api` + `durable actor` | Durable MCP task queue with lease expiry, retry limits, SQLite snapshot + recovery-log persistence, crash supervision, live operator views, and typed live upgrades. |
 
 ## Testing and running
 
-Every service passes `mo test` with zero external sockets or disk side effects (using `ApiTest.send`, `Actor.start`, `Simulation.start`, `Sqlite.in_memory()`, and `Network.fake(...)`):
+Every service passes `mo test` with zero external sockets or disk side effects (using `ApiTest.send`, `ApiTest.mcp_call`, `Actor.start`, `Actor.start_at`, `Sqlite.in_memory()`, and `Network.fake(...)`):
 
 ```sh
 mo test services/mo-gateway/main.mo

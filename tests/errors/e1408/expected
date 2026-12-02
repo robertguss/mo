@@ -1,12 +1,11 @@
-error E1408: mo run does not start services yet  tests/errors/e1408/main.mo:2:1
+error E1408: mo run does not start durable actors; use mo serve  tests/errors/e1408/main.mo:2:1
 
-  2 | service
-    | ^^^^^^^
+  2 | durable actor Main
+    | ^^^^^^^^^^^^^^^^^^
   3 |   state Int = stop "initializer must not run"
     | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-    | ...
-  5 |   token from env "MO_SERVICE_TEST_TOKEN_NOT_READ"
-    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  6 | end
-    | ^^^ mo run does not start services yet
+  4 |   calls snapshot
+    | ^^^^^^^^^^^^^^^^
+  5 | end
+    | ^^^ mo run does not start durable actors; use mo serve
 

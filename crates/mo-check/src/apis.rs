@@ -8,13 +8,14 @@ use mo_def::limits::{
     MO_LIMIT_API_SCOPE_DEPTH, MO_LIMIT_API_SQLITES, MO_LIMIT_API_STATICS, MO_LIMIT_API_STATUSES,
     MO_LIMIT_API_WRAPS, MO_LIMIT_PROGRAM_CHECK_WORK, MO_LIMIT_SOURCE_TYPE_DEPTH,
 };
-use mo_syntax::{NodeId, SyntaxKind};
+use mo_syntax::{NodeId, SyntaxKind, SyntaxTree};
 
 use crate::abilities::{AbilityArena, AbilityContext, SourceAbility};
 use crate::checked::{
     ApiAuthMode, ApiJobReplyKind, ApiMethod, ApiParamKind, ApiReplyKind, CheckedApi,
-    CheckedApiActor, CheckedApiAuth, CheckedApiJob, CheckedApiParam, CheckedApiRoute,
-    CheckedApiSqlite, CheckedApiStatic, CheckedApiStatus, CheckedApiWrap, CheckedService,
+    CheckedApiActor, CheckedApiAuth, CheckedApiJob, CheckedApiMcp, CheckedApiMcpTool,
+    CheckedApiMcpToolKind, CheckedApiParam, CheckedApiRoute, CheckedApiSqlite, CheckedApiStatic,
+    CheckedApiStatus, CheckedApiWrap, CheckedService, ServiceReply,
 };
 use crate::ids::{
     CheckedFuncId, CheckedServiceId, FuncSigId, ModuleId, ProofId, SymIdx, SymRef, TypeId,
@@ -43,6 +44,7 @@ struct CollectedRoutes {
     wraps: Vec<CheckedApiWrap>,
     shapes: Vec<String>,
     routes: Vec<CheckedApiRoute>,
+    mcps: Vec<CheckedApiMcp>,
 }
 
 struct ApiCheck<'a> {
@@ -1805,7 +1807,7 @@ impl<'a> ApiCheck<'a> {
             };
             self.span = tree.node(cid).span;
             let ckind = tree.node(cid).kind;
-            if ckind == SyntaxKind::ApiRoute {
+            if ckind == SyntaxKind::ApiRoute || ckind == SyntaxKind::ApiMcp {
                 *route_count += 1;
                 if *route_count > MO_LIMIT_API_ROUTES {
                     return self.api_report(
@@ -1874,6 +1876,13 @@ impl<'a> ApiCheck<'a> {
                 };
                 route.wraps.clone_from(&active);
                 found.routes.push(route);
+            } else if ckind == SyntaxKind::ApiMcp {
+                let Some(mut mcp) = self.check_mcp_clause(api, cid, scope_prefix, &found.mcps)
+                else {
+                    return false;
+                };
+                mcp.wraps.clone_from(&active);
+                found.mcps.push(mcp);
             } else if ckind == SyntaxKind::ApiScope {
                 let Some(prefix_lit) = tree.node(cid).children.first().copied().flatten() else {
                     return false;
@@ -1891,6 +1900,682 @@ impl<'a> ApiCheck<'a> {
             }
         }
         true
+    }
+
+    fn extract_doc_comment(&self, tree: &SyntaxTree, node: NodeId) -> Option<String> {
+        let mut out = String::new();
+        let mut first = true;
+        for &cid in &tree.node(node).leading {
+            let c = tree.comment(cid);
+            if !c.documentation {
+                continue;
+            }
+            let raw = tree.comment_text(cid);
+            let mut start = 2usize.min(raw.len());
+            if start < raw.len() && raw[start] == b' ' {
+                start += 1;
+            }
+            if !first {
+                out.push('\n');
+            }
+            out.push_str(&String::from_utf8_lossy(&raw[start..]));
+            first = false;
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    fn resolve_mcp_actor_call_target(
+        &mut self,
+        api_module: ModuleId,
+        handler_node: NodeId,
+    ) -> Option<Option<(SymRef, NodeId)>> {
+        let tree = &self.modules.module(api_module).syntax.tree;
+        let hnode = tree.node(handler_node);
+        if hnode.kind != SyntaxKind::Qualified {
+            return Some(None);
+        }
+        let prefix = hnode.children.first().copied().flatten()?;
+        let rhs = hnode.children.get(1).copied().flatten()?;
+        let pnode = tree.node(prefix);
+        let scope = self.interfaces.scope(api_module);
+
+        if pnode.kind == SyntaxKind::Qualified {
+            let mnode = pnode.children.first().copied().flatten()?;
+            let anode = pnode.children.get(1).copied().flatten()?;
+            let mbytes = tree.node_text(mnode)?;
+            let alias = scope.aliases.iter().find(|a| a.name.as_bytes() == mbytes);
+            let Some(al) = alias else {
+                self.span = tree.node(mnode).span;
+                let _ = self.api_report(
+                    ErrorCode::ImportMissing,
+                    "a module prefix isn't in scope",
+                    Some("Use names the modules available to this file (reference 10.3)."),
+                );
+                return None;
+            };
+            let (target_mod, origin, origin_span) = (al.module, al.origin, al.origin_span);
+            if !self.signatures.use_import(api_module, origin, origin_span) {
+                let _ = self.api_report(
+                    ErrorCode::CheckProgramWork,
+                    "the program needs too much import-checking work",
+                    None,
+                );
+                return None;
+            }
+            let target_scope = self.interfaces.scope(target_mod);
+            let abytes = tree.node_text(anode)?;
+            let found = target_scope
+                .find_symbol_index(abytes)
+                .map(|idx| SymRef::new(target_mod, idx))
+                .filter(|&s| self.interfaces.symbol(s).decl_kind == SyntaxKind::Actor);
+            let Some(actor_sym) = found else {
+                self.span = tree.node(anode).span;
+                let _ = self.api_report(
+                    ErrorCode::ApiBlock,
+                    "a three-part mcp handler must name Mod.ActorType.call",
+                    Some("Name an exposed actor type declared in the imported module."),
+                );
+                return None;
+            };
+            let asym = self.interfaces.symbol(actor_sym);
+            if !asym.exported && asym.module != api_module {
+                self.span = tree.node(anode).span;
+                let _ = self.api_report(
+                    ErrorCode::ImportPrivate,
+                    "everything not on expose is private to the module",
+                    Some("Everything not on expose is private to the module (reference 10.1)."),
+                );
+                return None;
+            }
+            return Some(Some((actor_sym, rhs)));
+        }
+
+        let pbytes = tree.node_text(prefix)?;
+        if let Some(local) = scope
+            .find_symbol_index(pbytes)
+            .map(|idx| SymRef::new(api_module, idx))
+            .filter(|&s| self.interfaces.symbol(s).decl_kind == SyntaxKind::Actor)
+        {
+            return Some(Some((local, rhs)));
+        }
+        if let Some(imp) = scope
+            .imported
+            .iter()
+            .find(|i| i.name.as_bytes() == pbytes && i.count == 1)
+        {
+            let (origin, origin_span, sym_ref) = (imp.origin, imp.origin_span, imp.symbol);
+            if self.interfaces.symbol(sym_ref).decl_kind == SyntaxKind::Actor {
+                if !self.signatures.use_import(api_module, origin, origin_span) {
+                    let _ = self.api_report(
+                        ErrorCode::CheckProgramWork,
+                        "the program needs too much import-checking work",
+                        None,
+                    );
+                    return None;
+                }
+                return Some(Some((sym_ref, rhs)));
+            }
+        }
+        Some(None)
+    }
+
+    fn check_mcp_actor_call(
+        &mut self,
+        api: &CheckedApi,
+        tool_node: NodeId,
+        explicit_name: Option<String>,
+        actor_sym: SymRef,
+        call_node: NodeId,
+    ) -> Option<CheckedApiMcpTool> {
+        let api_module = api.module;
+        let tree = &self.modules.module(api_module).syntax.tree;
+        self.span = tree.node(call_node).span;
+        let call_name = self.syntax_string(api_module, call_node)?;
+        let Some((actor_slot, actor_ref)) =
+            api.actors.iter().enumerate().find(|(_, a)| {
+                self.signatures.types.get(a.ty).owner.as_source() == Some(actor_sym)
+            })
+        else {
+            let _ = self.api_report(
+                ErrorCode::ApiBlock,
+                "an mcp actor call references an actor type not declared in this api block",
+                Some("Add actor <name>: <ActorType> inside the api block."),
+            );
+            return None;
+        };
+        let service_idx = actor_ref.service_index;
+        let svc = &self.services[service_idx.0 as usize];
+        let svc_mod = svc.module;
+        let svc_tree = &self.modules.module(svc_mod).syntax.tree;
+        let mut matched_tool: Option<(u32, CheckedFuncId, ServiceReply)> = None;
+        for (ti, t) in svc.tools.iter().enumerate() {
+            if svc_tree.node_text(t.name) == Some(call_name.as_bytes()) {
+                matched_tool = Some((ti as u32, t.function, t.reply));
+                break;
+            }
+        }
+        let Some((tool_idx, fn_id, reply_kind)) = matched_tool else {
+            let _ = self.api_report(
+                ErrorCode::ApiRoute,
+                format!("the actor has no call named {call_name}"),
+                Some("Name a handler listed in the actor's calls clause."),
+            );
+            return None;
+        };
+        let sig_id = self
+            .sig_to_func
+            .iter()
+            .position(|&fid| fid == fn_id)
+            .map(|pos| FuncSigId(pos as u32))?;
+        let sig = &self.signatures.functions[sig_id.index()];
+        let fn_sym = sig.function;
+        let sig_ty = sig.ty?;
+        let fn_args = self.signatures.types.get(sig_ty).arguments.clone();
+        if fn_args.len() < 3 {
+            return None;
+        }
+        let fn_mod = fn_sym.module;
+        let fn_decl = self.interfaces.symbol(fn_sym).declaration;
+        let fn_tree = &self.modules.module(fn_mod).syntax.tree;
+        let param_nodes_id = fn_tree.node(fn_decl).children.get(1).copied().flatten()?;
+        let param_children = fn_tree.node(param_nodes_id).children.clone();
+        let doc = self
+            .extract_doc_comment(tree, tool_node)
+            .or_else(|| self.extract_doc_comment(fn_tree, fn_decl));
+
+        let mut input_params = Vec::with_capacity(fn_args.len().saturating_sub(3));
+        for (k, &arg_ty) in fn_args[2..fn_args.len() - 1].iter().enumerate() {
+            let pnode = param_children[k + 2]?;
+            self.span = self.modules.module(fn_mod).syntax.tree.node(pnode).span;
+            let pname_node = self
+                .modules
+                .module(fn_mod)
+                .syntax
+                .tree
+                .node(pnode)
+                .children
+                .first()
+                .copied()
+                .flatten()?;
+            let pname = self.syntax_string(fn_mod, pname_node)?;
+            let proof = self.prove_ability_with_fallback(
+                arg_ty,
+                SourceAbility::Json,
+                ErrorCode::ApiRoute,
+                "an mcp actor tool parameter lacks the Json ability",
+                "Actor calls exposed via mcp must have Json-encodable parameters.",
+            )?;
+            input_params.push((pname, arg_ty, proof));
+        }
+
+        self.span = self
+            .modules
+            .module(api_module)
+            .syntax
+            .tree
+            .node(tool_node)
+            .span;
+        let raw_ret = fn_args[fn_args.len() - 1];
+        let (read_only, output_ty, error_type) = match reply_kind {
+            ServiceReply::ReadOnly => {
+                if self.native_type(raw_ret, "Result") {
+                    let res_args = self.signatures.types.get(raw_ret).arguments.clone();
+                    (true, res_args[0], Some(res_args[1]))
+                } else {
+                    (true, raw_ret, None)
+                }
+            }
+            ServiceReply::Update => (false, self.signatures.types.get(raw_ret).arguments[1], None),
+            ServiceReply::ResultUpdate => {
+                let res_args = self.signatures.types.get(raw_ret).arguments.clone();
+                let ok_pair_1 = self.signatures.types.get(res_args[0]).arguments[1];
+                (false, ok_pair_1, Some(res_args[1]))
+            }
+        };
+        let output_json = if self.native_type(output_ty, "Unit") {
+            None
+        } else {
+            Some(self.prove_ability_with_fallback(
+                output_ty,
+                SourceAbility::Json,
+                ErrorCode::ApiRoute,
+                "an mcp actor tool return type lacks the Json ability",
+                "Actor calls exposed via mcp must return Unit or a Json type.",
+            )?)
+        };
+        let error_json = if let Some(ety) = error_type {
+            Some(self.prove_ability_with_fallback(
+                ety,
+                SourceAbility::Json,
+                ErrorCode::ApiRoute,
+                "an mcp actor tool error type lacks the Json ability",
+                "MCP tool error types must support Json encoding.",
+            )?)
+        } else {
+            None
+        };
+
+        Some(CheckedApiMcpTool {
+            syntax: tool_node,
+            name: explicit_name.unwrap_or(call_name),
+            description: doc,
+            kind: CheckedApiMcpToolKind::ActorCall {
+                actor_slot: actor_slot as u32,
+                service_idx,
+                tool_idx,
+                read_only,
+                input_params,
+                output_ty,
+                output_json,
+                error_type,
+                error_json,
+            },
+        })
+    }
+
+    fn check_mcp_fn_handler(
+        &mut self,
+        api: &CheckedApi,
+        tool_node: NodeId,
+        explicit_name: Option<String>,
+        handler_node: NodeId,
+    ) -> Option<CheckedApiMcpTool> {
+        let api_module = api.module;
+        let (sig_id, fn_idx) =
+            self.resolve_api_fn(api_module, handler_node, ErrorCode::ApiRoute, "mcp tool")?;
+        let sig = &self.signatures.functions[sig_id.index()];
+        let fn_sym = sig.function;
+        let sig_ty = sig.ty?;
+        let fn_args = self.signatures.types.get(sig_ty).arguments.clone();
+        let fn_mod = fn_sym.module;
+        let fn_decl = self.interfaces.symbol(fn_sym).declaration;
+        let api_tree = &self.modules.module(api_module).syntax.tree;
+        let fn_tree = &self.modules.module(fn_mod).syntax.tree;
+        let default_name = self.interfaces.symbol(fn_sym).name.clone();
+        let doc = self
+            .extract_doc_comment(api_tree, tool_node)
+            .or_else(|| self.extract_doc_comment(fn_tree, fn_decl));
+        let param_nodes_id = fn_tree.node(fn_decl).children.get(1).copied().flatten()?;
+        let param_children = fn_tree.node(param_nodes_id).children.clone();
+        let mut params = Vec::with_capacity(param_children.len());
+
+        let req_ty = self.req_type?;
+        let res_ty = self.res_type?;
+        let mut auth_mode = ApiAuthMode::None;
+        let mut seen_req = false;
+        let mut seen_caps = 0u32;
+        let mut seen_dbs = 0u32;
+        let mut seen_actors = 0u32;
+        let mut arg_idx = 0u32;
+
+        for (i, ch) in param_children.iter().enumerate() {
+            let pnode = (*ch)?;
+            self.span = self.modules.module(fn_mod).syntax.tree.node(pnode).span;
+            let pname_node = self
+                .modules
+                .module(fn_mod)
+                .syntax
+                .tree
+                .node(pnode)
+                .children
+                .first()
+                .copied()
+                .flatten()?;
+            let pname = self.syntax_string(fn_mod, pname_node)?;
+            let ptype = fn_args[i];
+
+            if let Some(ref auth) = api.auth {
+                if self.api_same_type(ptype, auth.principal, 0) {
+                    if auth_mode != ApiAuthMode::None {
+                        let _ = self.api_report(
+                            ErrorCode::ApiRoute,
+                            "an mcp tool handler takes the auth principal twice",
+                            None,
+                        );
+                        return None;
+                    }
+                    auth_mode = ApiAuthMode::Required;
+                    params.push(CheckedApiParam {
+                        kind: ApiParamKind::Auth,
+                        name: pname,
+                        ty: ptype,
+                        index: 0,
+                        json: None,
+                    });
+                    continue;
+                }
+                if self.native_type(ptype, "Option") {
+                    let opt_inner = self.signatures.types.get(ptype).arguments[0];
+                    if self.api_same_type(opt_inner, auth.principal, 0) {
+                        if auth_mode != ApiAuthMode::None {
+                            let _ = self.api_report(
+                                ErrorCode::ApiRoute,
+                                "an mcp tool handler takes the auth principal twice",
+                                None,
+                            );
+                            return None;
+                        }
+                        auth_mode = ApiAuthMode::Optional;
+                        params.push(CheckedApiParam {
+                            kind: ApiParamKind::AuthOptional,
+                            name: pname,
+                            ty: ptype,
+                            index: 0,
+                            json: None,
+                        });
+                        continue;
+                    }
+                }
+            }
+            if self.api_same_type(ptype, req_ty, 0) {
+                if seen_req {
+                    let _ = self.api_report(
+                        ErrorCode::ApiRoute,
+                        "an mcp tool handler takes Request twice",
+                        None,
+                    );
+                    return None;
+                }
+                seen_req = true;
+                params.push(CheckedApiParam {
+                    kind: ApiParamKind::Request,
+                    name: pname,
+                    ty: ptype,
+                    index: 0,
+                    json: None,
+                });
+                continue;
+            }
+            if self.native_type(ptype, "Sqlite.Database") {
+                let Some(db_slot) = Self::find_sqlite_slot(&api.sqlites, &pname) else {
+                    let _ = self.api_report(
+                        ErrorCode::ApiBlock,
+                        "an mcp tool Sqlite.Database parameter has no matching sqlite clause",
+                        Some("Declare sqlite <name> from \"<path>\" in the api block with the same name."),
+                    );
+                    return None;
+                };
+                if (seen_dbs & (1u32 << db_slot)) != 0 {
+                    let _ = self.api_report(
+                        ErrorCode::ApiBlock,
+                        "an mcp tool handler takes the same sqlite database twice",
+                        None,
+                    );
+                    return None;
+                }
+                seen_dbs |= 1u32 << db_slot;
+                params.push(CheckedApiParam {
+                    kind: ApiParamKind::SqliteDb,
+                    name: pname,
+                    ty: ptype,
+                    index: db_slot,
+                    json: None,
+                });
+                continue;
+            }
+            if self.is_actor_type(ptype) {
+                let Some(actor_slot) = self.find_actor_slot(&api.actors, &pname, ptype) else {
+                    if !self.failed {
+                        let _ = self.api_report(
+                            ErrorCode::ApiBlock,
+                            "an mcp tool actor parameter has no matching actor clause",
+                            Some("Declare actor <name>: <ActorType> in the api block with the same name and type."),
+                        );
+                    }
+                    return None;
+                };
+                if (seen_actors & (1u32 << actor_slot)) != 0 {
+                    let _ = self.api_report(
+                        ErrorCode::ApiBlock,
+                        "an mcp tool handler takes the same actor twice",
+                        None,
+                    );
+                    return None;
+                }
+                seen_actors |= 1u32 << actor_slot;
+                params.push(CheckedApiParam {
+                    kind: ApiParamKind::Actor,
+                    name: pname,
+                    ty: ptype,
+                    index: actor_slot,
+                    json: None,
+                });
+                continue;
+            }
+            if let Some(cap_slot) = self.cap_slot(ptype) {
+                if (seen_caps & (1u32 << cap_slot)) != 0 {
+                    let _ = self.api_report(
+                        ErrorCode::ApiRoute,
+                        "an mcp tool handler takes the same capability twice",
+                        None,
+                    );
+                    return None;
+                }
+                seen_caps |= 1u32 << cap_slot;
+                self.cap_used[cap_slot] = true;
+                params.push(CheckedApiParam {
+                    kind: ApiParamKind::Capability,
+                    name: pname,
+                    ty: ptype,
+                    index: cap_slot as u32,
+                    json: None,
+                });
+                continue;
+            }
+            let proof = self.prove_ability_with_fallback(
+                ptype,
+                SourceAbility::Json,
+                ErrorCode::ApiRoute,
+                "an mcp tool parameter lacks the Json ability",
+                "MCP tool parameters must be injected api resources or Json-decodable types.",
+            )?;
+            params.push(CheckedApiParam {
+                kind: ApiParamKind::McpArg,
+                name: pname,
+                ty: ptype,
+                index: arg_idx,
+                json: Some(proof),
+            });
+            arg_idx += 1;
+        }
+
+        let ret_ty = fn_args[fn_args.len() - 1];
+        self.span = self
+            .modules
+            .module(api_module)
+            .syntax
+            .tree
+            .node(tool_node)
+            .span;
+        let (returns_result, ok_type, error_type) = if self.native_type(ret_ty, "Result") {
+            let rargs = self.signatures.types.get(ret_ty).arguments.clone();
+            if rargs.len() != 2 {
+                return None;
+            }
+            (true, rargs[0], Some(rargs[1]))
+        } else {
+            (false, ret_ty, None)
+        };
+        if self.api_same_type(ok_type, res_ty, 0) {
+            let _ = self.api_report(
+                ErrorCode::ApiRoute,
+                "an mcp tool cannot return Api.Response",
+                Some("Return Unit, a Json value, or Result(T, E)."),
+            );
+            return None;
+        }
+        let ok_json = if self.native_type(ok_type, "Unit") {
+            None
+        } else {
+            Some(self.prove_ability_with_fallback(
+                ok_type,
+                SourceAbility::Json,
+                ErrorCode::ApiRoute,
+                "an mcp tool return type lacks the Json ability",
+                "MCP tool return types must be Unit or support Json encoding.",
+            )?)
+        };
+        let error_json = if let Some(ety) = error_type {
+            Some(self.prove_ability_with_fallback(
+                ety,
+                SourceAbility::Json,
+                ErrorCode::ApiRoute,
+                "an mcp tool error type lacks the Json ability",
+                "MCP tool error types must support Json encoding.",
+            )?)
+        } else {
+            None
+        };
+
+        Some(CheckedApiMcpTool {
+            syntax: tool_node,
+            name: explicit_name.unwrap_or(default_name),
+            description: doc,
+            kind: CheckedApiMcpToolKind::HandlerFn {
+                function: fn_idx,
+                auth_mode,
+                params,
+                returns_result,
+                ok_type,
+                ok_json,
+                error_type,
+                error_json,
+            },
+        })
+    }
+
+    fn check_mcp_clause(
+        &mut self,
+        api: &CheckedApi,
+        clause: NodeId,
+        scope_prefix: Option<&str>,
+        prev_mcps: &[CheckedApiMcp],
+    ) -> Option<CheckedApiMcp> {
+        let api_module = api.module;
+        let tree = &self.modules.module(api_module).syntax.tree;
+        let path_lit = tree.node(clause).children.first().copied().flatten()?;
+        let items_seq = tree.node(clause).children.get(1).copied().flatten()?;
+        let path_info = self.parse_route_path(api_module, path_lit, scope_prefix)?;
+        self.span = self
+            .modules
+            .module(api_module)
+            .syntax
+            .tree
+            .node(path_lit)
+            .span;
+        if !path_info.param_names.is_empty()
+            || path_info.clean_path.contains('{')
+            || path_info.clean_path.contains('}')
+        {
+            let _ = self.api_report(
+                ErrorCode::ApiRoute,
+                "an mcp endpoint path cannot have path parameters",
+                Some("Write a static path such as \"/mcp\" or a scoped prefix."),
+            );
+            return None;
+        }
+        let clean_path = path_info.clean_path;
+        if clean_path == "/openapi.json" || clean_path == "/docs" {
+            let _ = self.api_report(
+                ErrorCode::ApiRoute,
+                "an mcp endpoint path conflicts with built-in /openapi.json or /docs",
+                Some("Mount MCP endpoints on a distinct path such as \"/mcp\"."),
+            );
+            return None;
+        }
+        if prev_mcps.iter().any(|m| m.path == clean_path) {
+            let _ = self.api_report(
+                ErrorCode::ApiRoute,
+                "two mcp clauses in an api block have the same path",
+                Some("Each mcp endpoint in an api block must use a distinct URL path."),
+            );
+            return None;
+        }
+        if api
+            .statics
+            .iter()
+            .any(|st| url_prefixes_overlap(&st.prefix, &clean_path))
+        {
+            let _ = self.api_report(
+                ErrorCode::ApiRoute,
+                "an mcp endpoint path conflicts with a static mount",
+                Some("Mount static assets and mcp endpoints on non-overlapping paths."),
+            );
+            return None;
+        }
+
+        let item_children = self
+            .modules
+            .module(api_module)
+            .syntax
+            .tree
+            .node(items_seq)
+            .children
+            .clone();
+        if item_children.len() as u64 > MO_LIMIT_API_ROUTES {
+            let _ = self.api_report(
+                ErrorCode::ApiRoute,
+                "an mcp endpoint exposes too many tools",
+                Some("Expose at most 1024 tools on one mcp endpoint."),
+            );
+            return None;
+        }
+        let mut tools = Vec::with_capacity(item_children.len());
+        for ch in item_children {
+            if !self.api_work(1) {
+                return None;
+            }
+            let Some(tid) = ch else {
+                continue;
+            };
+            let tnode = &self.modules.module(api_module).syntax.tree.node(tid);
+            if tnode.kind != SyntaxKind::ApiMcpTool {
+                continue;
+            }
+            let wire_lit = tnode.children.get(1).copied().flatten();
+            let handler_node = tnode.children.get(2).copied().flatten()?;
+            let explicit_name = if let Some(wlit) = wire_lit {
+                let raw = self.decode_plain_text(api_module, wlit)?;
+                if raw.bytes.is_empty() || raw.bytes.contains(&0) {
+                    self.span = self.modules.module(api_module).syntax.tree.node(wlit).span;
+                    let _ = self.api_report(
+                        ErrorCode::ApiRoute,
+                        "an mcp tool name must be non-empty plain text",
+                        None,
+                    );
+                    return None;
+                }
+                Some(String::from_utf8_lossy(&raw.bytes).into_owned())
+            } else {
+                None
+            };
+            let tool = match self.resolve_mcp_actor_call_target(api_module, handler_node)? {
+                Some((actor_sym, call_node)) => {
+                    self.check_mcp_actor_call(api, tid, explicit_name, actor_sym, call_node)?
+                }
+                None => self.check_mcp_fn_handler(api, tid, explicit_name, handler_node)?,
+            };
+            if tools
+                .iter()
+                .any(|prev: &CheckedApiMcpTool| prev.name == tool.name)
+            {
+                self.span = self.modules.module(api_module).syntax.tree.node(tid).span;
+                let _ = self.api_report(
+                    ErrorCode::ApiRoute,
+                    "two mcp tools on the same endpoint have the same name",
+                    Some("Rename one of the tools with \"custom_name\" before the handler."),
+                );
+                return None;
+            }
+            tools.push(tool);
+        }
+
+        Some(CheckedApiMcp {
+            syntax: clause,
+            path: clean_path,
+            tools,
+            wraps: Vec::new(),
+        })
     }
 
     fn add_error_enum(&mut self, err_ty: Option<TypeId>, enums: &mut Vec<SymRef>) -> bool {
@@ -2398,6 +3083,7 @@ pub(crate) fn check_apis(
             wraps: Vec::new(),
             auth: None,
             routes: Vec::new(),
+            mcps: Vec::new(),
             statuses: Vec::new(),
             capabilities: Vec::new(),
         };
@@ -2527,7 +3213,7 @@ pub(crate) fn check_apis(
                     }
                     auth_clause = Some(c);
                 }
-                SyntaxKind::ApiRoute => {
+                SyntaxKind::ApiRoute | SyntaxKind::ApiMcp => {
                     route_count += 1;
                     if route_count > MO_LIMIT_API_ROUTES {
                         let _ = p.api_report(
@@ -2721,7 +3407,27 @@ pub(crate) fn check_apis(
             return None;
         }
         api.routes = found.routes;
+        api.mcps = found.mcps;
         api.wraps = found.wraps;
+
+        for route in &api.routes {
+            if matches!(
+                route.method,
+                ApiMethod::Get | ApiMethod::Post | ApiMethod::Delete
+            ) && api.mcps.iter().any(|m| m.path == route.path)
+            {
+                p.span = tree.node(route.syntax).span;
+                let _ = p.api_report(
+                    ErrorCode::ApiRoute,
+                    "an api route conflicts with an mcp endpoint path",
+                    Some(
+                        "MCP endpoints handle GET, POST and DELETE on their path; mount REST \
+                         routes on a distinct path.",
+                    ),
+                );
+                return None;
+            }
+        }
 
         let mut jobs = Vec::with_capacity(job_count as usize);
         for &ch in &clause_children {
@@ -2774,6 +3480,17 @@ pub(crate) fn check_apis(
             for param in &mut wrap.params {
                 if param.kind == ApiParamKind::Capability {
                     param.index = cap_map[param.index as usize];
+                }
+            }
+        }
+        for mcp in &mut api.mcps {
+            for tool in &mut mcp.tools {
+                if let CheckedApiMcpToolKind::HandlerFn { params, .. } = &mut tool.kind {
+                    for param in params {
+                        if param.kind == ApiParamKind::Capability {
+                            param.index = cap_map[param.index as usize];
+                        }
+                    }
                 }
             }
         }

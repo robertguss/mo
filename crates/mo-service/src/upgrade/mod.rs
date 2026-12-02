@@ -343,15 +343,40 @@ pub fn program_metadata(program: &StoredProgram) -> Option<CompileMetadata> {
     read_compile_metadata(raw)
 }
 
-/// Finds the primary (non-actor) service in module 0 of `file`.
+/// Finds the target durable actor service index in `file`.
+///
+/// When `actor` is `None`, succeeds when exactly one durable actor exists; when `Some(name)`,
+/// matches the durable actor's module name (or qualified name).
 #[must_use]
-pub fn find_entry_service(file: &BytecodeFile) -> Option<u32> {
+pub fn find_durable_service(file: &BytecodeFile, actor: Option<&str>) -> Option<u32> {
+    let mut found = None;
     for (i, svc) in file.services.iter().enumerate() {
-        if svc.module == 0 && !mo_vm::is_actor_service(file, i) {
-            return Some(i as u32);
+        if !mo_vm::is_durable_actor_service(file, i) {
+            continue;
+        }
+        let mname = file.string(file.modules[svc.module as usize].name);
+        if let Some(target) = actor {
+            let short = target.split('.').next_back().unwrap_or(target);
+            if mname == target || mname == short {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(i as u32);
+            }
+        } else {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(i as u32);
         }
     }
-    None
+    found
+}
+
+/// Finds the sole durable actor service in `file` (compatibility alias for `find_durable_service(file, None)`).
+#[must_use]
+pub fn find_entry_service(file: &BytecodeFile) -> Option<u32> {
+    find_durable_service(file, None)
 }
 
 /// Compares old and candidate programs for upgrade compatibility (`mo_upgrade_compare_programs`).
@@ -910,14 +935,62 @@ fn decode_hex_utf8(hex: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// Loads bytecode bytes and initializes an [`Image`] bounded by restart budgets for `actor`
+/// (or the sole durable actor when `None`), using optional resolved module/schema hints when
+/// an actor type name differs from its declaring module name.
+pub fn load_service_image_with_hint(
+    wire: &[u8],
+    limits: Limits,
+    actor: Option<&str>,
+    module_hint: Option<&str>,
+    expected_schema: Option<&[u8]>,
+) -> Result<(Image, u32), String> {
+    let bc = load_bytecode(wire).map_err(|e| format!("bytecode load failed: {e}"))?;
+    let service = find_durable_service(&bc, actor)
+        .or_else(|| module_hint.and_then(|m| find_durable_service(&bc, Some(m))))
+        .or_else(|| {
+            let schema = expected_schema?;
+            let mut matched = None;
+            for (i, svc) in bc.services.iter().enumerate() {
+                if !mo_vm::is_durable_actor_service(&bc, i) {
+                    continue;
+                }
+                if let Some(mhint) = module_hint
+                    && bc.string(bc.modules[svc.module as usize].name) != mhint
+                {
+                    continue;
+                }
+                let mut svc_schema = Vec::new();
+                if mo_heap::saved::write_schema(&bc.types, svc.state_type, &mut svc_schema).is_ok()
+                    && svc_schema.as_slice() == schema
+                {
+                    if matched.is_some() {
+                        return None;
+                    }
+                    matched = Some(i as u32);
+                }
+            }
+            matched
+        })
+        .ok_or_else(|| "the program declares no matching durable actor".to_string())?;
+    let image = Image::init(bc, limits)
+        .map_err(|b| format!("durable actor initialization failed: {}", b.1.reason))?;
+    Ok((image, service))
+}
+
+/// Loads bytecode bytes and initializes an [`Image`] bounded by restart budgets for `actor`
+/// (or the sole durable actor when `None`).
+pub fn load_service_image_for(
+    wire: &[u8],
+    limits: Limits,
+    actor: Option<&str>,
+) -> Result<(Image, u32), String> {
+    load_service_image_with_hint(wire, limits, actor, None, None)
+}
+
 /// Loads bytecode bytes and initializes an [`Image`] bounded by restart budgets.
 pub fn load_service_image(wire: &[u8], limits: Limits) -> Result<(Image, u32), String> {
-    let bc = load_bytecode(wire).map_err(|e| format!("bytecode load failed: {e}"))?;
-    let service = find_entry_service(&bc)
-        .ok_or_else(|| "the entry module declares no service".to_string())?;
-    let image = Image::init(bc, limits)
-        .map_err(|b| format!("service initialization failed: {}", b.1.reason))?;
-    Ok((image, service))
+    load_service_image_for(wire, limits, None)
 }
 
 /// Computes the 32-byte SHA-256 digest of `data` (convenience wrapper).

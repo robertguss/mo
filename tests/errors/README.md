@@ -76,3 +76,9 @@ use positive duration literals, so zero and negative intervals are rejected by
 E0103 before upgrade compilation succeeds (reported as E1419 by admission).
 The source refusal is covered by the upgrade driver; it is not a runtime E1427
 message test. Revisit this exemption if computed timer intervals become legal.
+
+E0102 (the service token environment-variable check) became unreachable once
+standalone `service ... end` blocks and their `token from env` clauses were
+retired; durable actors expose authentication through `api` `auth` / `wrap`
+instead, and actor `token` clauses are rejected as `E0111`. Revisit this
+exemption if token environment clauses return.

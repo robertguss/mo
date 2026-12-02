@@ -1,4 +1,5 @@
 # code, the unit test that pins it, why no source program raises it
+E0102	tests/errors/README.md	UNREACHABLE: standalone service token clauses were retired when durable actor unified with api auth/wrap
 E1012	crates/mo-def/src/lib.rs	registry only: generic instantiation depth is reported as E1153 by lowering, so no program raises E1012
 E1014	crates/mo-codegen/src/tests.rs	needs a function over 262144 instructions or a bytecode file over 256 MiB, which the Core path limit (E1153) and source limits stop first
 E1015	crates/mo-codegen/src/tests.rs	needs a function over 262144 instructions or a bytecode file over 256 MiB, which the Core path limit (E1153) and source limits stop first
@@ -66,7 +67,7 @@ E1422	ci/check_upgrades.py	generic, capability-bearing and wrong-result migratio
 E1423	ci/check_upgrades.py	division by zero during migration refuses and preserves the folder
 E1424	ci/check_upgrades.py	migration work exhaustion refuses and preserves the folder
 E1425	ci/check_upgrades.py	tampered stored compilation context fails validation without changing the folder
-E1426	ci/check_upgrades.py	a changed token environment clause is refused
+E1426	crates/mo-service/tests/service_unit.rs	a changed token environment clause in historical metadata is refused
 E1427	tests/errors/README.md	UNREACHABLE: checked source timer intervals are positive duration literals; runtime invalid-interval guard is defensive
 E1428	tests/errors/README.md	UNREACHABLE: mo serve exits when its supervisor stops the service, and the only other boundary refusal needs a request from before the last upgrade to outlive the commit deadline
 E1429	ci/check_upgrade_fallback.py	recorded source compilation failure names the recording build before explicit schema-backed fallback

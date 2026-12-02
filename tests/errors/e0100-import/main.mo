@@ -1,7 +1,6 @@
 module Main
 use Helpers { snapshot }
-service
+durable actor Main
   state Int = 0
-  tools snapshot
-  token from env "TOKEN"
+  calls snapshot
 end

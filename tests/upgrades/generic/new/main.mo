@@ -3,10 +3,9 @@ use UpgradeOld
 struct State
   result: Int
 end
-service
+durable actor Main
   state State = State(result: 0)
-  tools read
-  token from env "TOKEN"
+  calls read
 end
 fn read(state: State, _now: Time) : Int
   state.result

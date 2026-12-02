@@ -21,10 +21,12 @@ const PRE_CAPTURE_NOTE: &str =
     "this store predates failure capture, so it holds no failure records";
 const STATE_CHECK_NOTE: &str = "the record's pre-call state failed its check";
 
-/// Options for `mo history DIR [--recover] [--json]`.
+/// Options for `mo history DIR [--actor NAME] [--recover] [--json]`.
 pub struct HistoryOptions<'a> {
     /// Data folder path.
     pub folder: &'a str,
+    /// Optional durable actor selector (`--actor NAME`).
+    pub actor: Option<&'a str>,
     /// Whether `--recover` was passed.
     pub recover: bool,
     /// Whether `--json` was passed.
@@ -57,7 +59,28 @@ pub fn run_history(
         }
     }
 
-    let db_path = Path::new(opts.folder).join("service.sqlite");
+    let db_path =
+        match crate::store_path::resolve_offline_actor_store(Path::new(opts.folder), opts.actor) {
+            Ok(p) => p,
+            Err(msg) => {
+                if opts.json {
+                    let mut out = String::new();
+                    out.push_str("{\"record\":\"history\",\"data\":");
+                    push_json_string(&mut out, opts.folder);
+                    out.push_str(",\"folder\":\"ambiguous\",\"reason\":");
+                    push_json_string(&mut out, &msg);
+                    out.push_str(
+                        "}\n{\"record\":\"totals\",\"errors\":0,\"dropped\":0,\"status\":1}\n",
+                    );
+                    let _ = output.write_all(out.as_bytes());
+                    let _ = output.flush();
+                } else {
+                    let _ = writeln!(errors, "mo history: {msg}");
+                    let _ = errors.flush();
+                }
+                return 1;
+            }
+        };
     match read_history(&db_path, opts.recover) {
         Err((status, _recovered, damaged_seq)) => {
             let msg = folder_error_message(opts.folder, status, damaged_seq);

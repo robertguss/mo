@@ -1,5 +1,5 @@
 module Main
 
 fn helper()
-  _f = Simulation.crash
+  _f = Actor.crash
 end

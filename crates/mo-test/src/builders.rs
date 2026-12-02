@@ -1168,7 +1168,7 @@ fn build_hidden(
             ));
         }
         let ordered = attempt >= random_attempts;
-        let rank = attempt - random_attempts;
+        let rank = attempt.saturating_sub(random_attempts);
         let start_idx = if ordered {
             starts[(rank as usize) % starts.len()]
         } else {

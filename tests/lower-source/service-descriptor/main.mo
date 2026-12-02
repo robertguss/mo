@@ -2,11 +2,10 @@ module Main
 
 initial = 7
 
-service
+durable actor Main
   state Int = identity(initial)
-  tools snapshot
+  calls snapshot
   every 2.minutes tick
-  token from env "SERVICE_TOKEN"
 end
 
 fn identity(value: T) : T

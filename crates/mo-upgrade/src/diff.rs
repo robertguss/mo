@@ -24,7 +24,7 @@ use mo_check::{
     ApiAuthMode, ApiMethod, CheckedBody, CheckedFuncId, CheckedFunction, CheckedProgram,
     CheckedSpecKind, FunctionSignature, LibraryMode, LoadOptions, ModuleId, ServiceReply,
     SourceTypeKind, SymRef, TypeId, check_program, default_embedded_library, default_library_root,
-    is_capability_name, load_bundle_with_library, load_program_bytes,
+    find_durable_actor, is_capability_name, load_bundle_with_library, load_program_bytes,
 };
 use mo_codegen::compile_services;
 use mo_core::check_program_services;
@@ -181,10 +181,7 @@ fn load_side(path: &[u8], library: Option<&Path>) -> Side {
     };
 
     if let Some(ref prog) = side.program {
-        side.entry_service = prog
-            .services
-            .iter()
-            .position(|s| s.module == ModuleId(0) && !s.is_actor);
+        side.entry_service = find_durable_actor(prog, None).ok();
         if let Some(svc_idx) = side.entry_service {
             let mut ldiags = DiagBag::new();
             if let Some(lowered) = lower_services(prog, Some(&side.sources), &mut ldiags)

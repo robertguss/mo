@@ -55,14 +55,14 @@ pub use abilities::{
 pub use captures::{check_capture_arguments, check_service_purity};
 pub use checked::{
     ApiAuthMode, ApiJobReplyKind, ApiMethod, ApiParamKind, ApiReplyKind, CheckedAbilityUse,
-    CheckedApi, CheckedApiActor, CheckedApiAuth, CheckedApiJob, CheckedApiParam, CheckedApiRoute,
-    CheckedApiSqlite, CheckedApiStatic, CheckedApiStatus, CheckedApiWrap, CheckedArm,
-    CheckedBinding, CheckedBody, CheckedCondition, CheckedConstant, CheckedEntry,
-    CheckedEntryResult, CheckedExpression, CheckedFunction, CheckedLambda, CheckedMatch, CheckedOr,
-    CheckedPattern, CheckedPatternKind, CheckedPatternPart, CheckedProgram, CheckedService,
-    CheckedServicePromise, CheckedServiceTimer, CheckedServiceTool, CheckedSpec, CheckedSpecKind,
-    CheckedTry, ConstructorRef, InferredBody, InferredExpression, PurityRule, QueryEntryStatus,
-    QueryInput, ServiceReply, SpecText,
+    CheckedApi, CheckedApiActor, CheckedApiAuth, CheckedApiJob, CheckedApiMcp, CheckedApiMcpTool,
+    CheckedApiMcpToolKind, CheckedApiParam, CheckedApiRoute, CheckedApiSqlite, CheckedApiStatic,
+    CheckedApiStatus, CheckedApiWrap, CheckedArm, CheckedBinding, CheckedBody, CheckedCondition,
+    CheckedConstant, CheckedEntry, CheckedEntryResult, CheckedExpression, CheckedFunction,
+    CheckedLambda, CheckedMatch, CheckedOr, CheckedPattern, CheckedPatternKind, CheckedPatternPart,
+    CheckedProgram, CheckedService, CheckedServicePromise, CheckedServiceTimer, CheckedServiceTool,
+    CheckedSpec, CheckedSpecKind, CheckedTry, ConstructorRef, InferredBody, InferredExpression,
+    PurityRule, QueryEntryStatus, QueryInput, ServiceReply, SpecText,
 };
 pub use embedded::{
     DEFAULT_EMBEDDED_LIBRARY, EmbeddedLibrary, EmbeddedSource, default_embedded_library,
@@ -92,7 +92,10 @@ pub use patterns::{
 };
 pub use program::check_program;
 pub use recursion::check_recursion;
-pub use services::{check_migration_entry, check_query_entry};
+pub use services::{
+    check_migration_entry, check_migration_entry_for_actor, check_query_entry,
+    check_query_entry_for_actor, find_durable_actor,
+};
 pub use signatures::{
     DataSignature, FieldSignature, FunctionSignature, ImportUsage, NativeSignature,
     NominalSignature, Signatures, check_data_recursion, json_type, prepare_available_signatures,

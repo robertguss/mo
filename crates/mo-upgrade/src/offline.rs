@@ -13,8 +13,8 @@ use mo_base::{
 use mo_bytecode::{BytecodeFile, NO_INDEX, ServiceDef, TypeKind, load as load_bytecode};
 use mo_check::{
     CheckedFuncId, CheckedProgram, LibraryMode, LoadOptions, QueryEntryStatus, QueryInput,
-    check_program, check_query_entry, default_embedded_library, default_library_root,
-    load_bundle_with_library, load_program_bytes,
+    check_program, check_query_entry_for_actor, default_embedded_library, default_library_root,
+    find_durable_actor, load_bundle_with_library, load_program_bytes,
 };
 use mo_codegen::compile_services;
 use mo_core::check_program_services;
@@ -66,6 +66,8 @@ pub struct ReplayOptions<'a> {
     pub failure_id: u64,
     /// Optional data directory (`--data`).
     pub data_dir: Option<&'a Path>,
+    /// Optional durable actor selector (`--actor`).
+    pub actor: Option<&'a str>,
     /// Optional export artifact path (`--export`).
     pub artifact: Option<&'a Path>,
     /// Optional revised source file path (`--fix`).
@@ -92,6 +94,8 @@ pub struct QueryOptions<'a> {
     pub failure_id: u64,
     /// Optional data directory (`--data`).
     pub data_dir: Option<&'a Path>,
+    /// Optional durable actor selector (`--actor`).
+    pub actor: Option<&'a str>,
     /// Optional export artifact path (`--export`).
     pub artifact: Option<&'a Path>,
     /// Optional live admin Unix socket (`--admin-socket`).
@@ -526,6 +530,7 @@ fn read_artifact_input(path: &Path, wanted_failure: u64) -> Result<OfflineInput,
 /// Reads a failure pair from a stopped data folder (`read_folder` in `src/tools/offline.c`).
 fn read_folder_input(
     folder: &Path,
+    actor: Option<&str>,
     recover: bool,
     wanted_failure: u64,
 ) -> Result<OfflineInput, OfflineRefusal> {
@@ -538,7 +543,8 @@ fn read_folder_input(
             None,
         ));
     }
-    let db_path = folder.join("service.sqlite");
+    let db_path = mo_service::store_path::resolve_offline_actor_store(folder, actor)
+        .map_err(|msg| OfflineRefusal::new("folder", msg, None, None))?;
     let pair = read_history_pair(&db_path, recover, wanted_failure).map_err(|st| {
         OfflineRefusal::new(
             "folder",
@@ -616,10 +622,15 @@ fn read_folder_input(
 
 /// Fetches a live state export from `--admin-socket` (`read_live` in `src/tools/offline.c`).
 #[cfg(unix)]
-fn read_live_input(socket: &Path, wanted_failure: u64) -> Result<OfflineInput, OfflineRefusal> {
-    let bytes = mo_service::fetch::fetch_live_export(
+fn read_live_input(
+    socket: &Path,
+    actor: Option<&str>,
+    wanted_failure: u64,
+) -> Result<OfflineInput, OfflineRefusal> {
+    let bytes = mo_service::fetch::fetch_live_export_for(
         socket,
         (wanted_failure != 0).then_some(wanted_failure),
+        actor,
     )
     .map_err(|msg| {
         OfflineRefusal::new(
@@ -875,11 +886,8 @@ fn check_budgets_compat(rec: &FailureRecord) -> Result<(), OfflineRefusal> {
     Ok(())
 }
 
-fn find_main_service_checked(program: &CheckedProgram) -> Option<usize> {
-    program
-        .services
-        .iter()
-        .position(|s| s.module == mo_check::ModuleId(0) && !s.is_actor)
+fn find_main_service_checked(program: &CheckedProgram, actor: Option<&str>) -> Option<usize> {
+    find_durable_actor(program, actor.map(str::as_bytes)).ok()
 }
 
 fn load_replay_sources(
@@ -929,7 +937,17 @@ fn load_replay_sources(
         ));
         return None;
     }
-    let db_path = folder.join("service.sqlite");
+    let db_path = match mo_service::store_path::resolve_offline_actor_store(folder, opts.actor) {
+        Ok(p) => p,
+        Err(msg) => {
+            let _ = diags.push(Diagnostic::new(
+                ErrorCode::UpgradeSourceMismatch,
+                Span::NONE,
+                msg,
+            ));
+            return None;
+        }
+    };
     let pair = read_history_pair(&db_path, opts.recover, opts.failure_id).ok();
     let rec = pair
         .as_ref()
@@ -1010,6 +1028,7 @@ fn load_replay_sources(
 fn compile_revision(
     revised_path: &[u8],
     library: Option<&Path>,
+    actor: Option<&str>,
     errors: &mut dyn Write,
 ) -> Result<(Image, u32), OfflineRefusal> {
     let mut sources = SourceMap::new();
@@ -1028,7 +1047,7 @@ fn compile_revision(
         if diags.has_any() {
             return None;
         }
-        let svc_idx = find_main_service_checked(&prog);
+        let svc_idx = find_main_service_checked(&prog, actor);
         let lowered = lower_services(&prog, Some(&sources), &mut diags)?;
         if diags.has_any() {
             return None;
@@ -1226,7 +1245,7 @@ pub fn run_replay(opts: &ReplayOptions<'_>, output: &mut dyn Write, errors: &mut
             errors,
         );
     };
-    let service_opt = find_main_service_checked(&program);
+    let service_opt = find_main_service_checked(&program, opts.actor);
     let Some(lowered) =
         lower_services(&program, Some(&sources), &mut diags).filter(|_| !diags.has_any())
     else {
@@ -1316,7 +1335,7 @@ pub fn run_replay(opts: &ReplayOptions<'_>, output: &mut dyn Write, errors: &mut
         let input = if let Some(art) = opts.artifact {
             read_artifact_input(art, opts.failure_id)?
         } else if let Some(dir) = opts.data_dir {
-            read_folder_input(dir, opts.recover, opts.failure_id)?
+            read_folder_input(dir, opts.actor, opts.recover, opts.failure_id)?
         } else {
             return Err(OfflineRefusal::new(
                 "format",
@@ -1363,7 +1382,7 @@ pub fn run_replay(opts: &ReplayOptions<'_>, output: &mut dyn Write, errors: &mut
             )?;
         }
         let rev = if let Some(rev_path) = opts.revised {
-            let (rev_img, rev_svc) = compile_revision(rev_path, opts.library, errors)?;
+            let (rev_img, rev_svc) = compile_revision(rev_path, opts.library, opts.actor, errors)?;
             let rev_handler = check_revision_compat(rec, rev_img.file(), rev_svc, &input.schema)?;
             Some((rev_img, rev_svc, rev_handler))
         } else {
@@ -1550,12 +1569,12 @@ fn find_query_handler_checked(
 fn read_query_input(opts: &QueryOptions<'_>) -> Result<OfflineInput, OfflineRefusal> {
     #[cfg(unix)]
     if let Some(sock) = opts.admin_socket {
-        return read_live_input(sock, opts.failure_id);
+        return read_live_input(sock, opts.actor, opts.failure_id);
     }
     if let Some(art) = opts.artifact {
         read_artifact_input(art, opts.failure_id)
     } else if let Some(dir) = opts.data_dir {
-        read_folder_input(dir, opts.recover, opts.failure_id)
+        read_folder_input(dir, opts.actor, opts.recover, opts.failure_id)
     } else {
         Err(OfflineRefusal::new(
             "format",
@@ -1666,7 +1685,7 @@ pub fn run_query(opts: &QueryOptions<'_>, output: &mut dyn Write, errors: &mut d
         );
     };
 
-    let service_opt = find_main_service_checked(&program);
+    let service_opt = find_main_service_checked(&program, opts.actor);
     let query_kind = if opts.failure_id == 0 {
         QueryInput::State
     } else {
@@ -1718,11 +1737,12 @@ pub fn run_query(opts: &QueryOptions<'_>, output: &mut dyn Write, errors: &mut d
         prefetched_input = Some(input);
     }
 
-    let entry = check_query_entry(
+    let entry = check_query_entry_for_actor(
         &mut program,
         opts.function.as_bytes(),
         query_kind,
         handler_fn_id,
+        opts.actor.map(str::as_bytes),
         &mut diags,
     );
     let query_fn_id = match entry {

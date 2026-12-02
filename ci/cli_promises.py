@@ -1100,10 +1100,9 @@ def vacuous_promises(binary):
         # Service promise vacuity: unreached implies fails, then passes when tool example hits it.
         svc_unreached = (
             'module Main\n'
-            'service\n'
+            'durable actor Main\n'
             '  state Int = 0\n'
-            '  tools bump\n'
-            '  token from env "TOK"\n\n'
+            '  calls bump\n\n'
             '  promise on bump\n'
             '    amount == 7129384756 implies after == before + amount\n'
             '  end\n'
@@ -1116,7 +1115,7 @@ def vacuous_promises(binary):
         items = records(run(binary, ['test', '--json', '--calls', '5', str(path)], 1), 'test')
         assert items[1]['name'] == 'Main.service.promise.1'
         assert items[1]['outcome'] == 'failed' and items[1]['vacuous'] is True, items
-        assert items[1]['line']['line'] == 8 and items[2]['outcome'] == 'passed', items
+        assert items[1]['line']['line'] == 7 and items[2]['outcome'] == 'passed', items
 
         svc_covered = svc_unreached.replace(
             '  (state + amount, state + amount)\n',

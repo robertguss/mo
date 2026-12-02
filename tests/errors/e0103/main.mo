@@ -1,8 +1,7 @@
 module Main
-service
+durable actor Main
   state Int = "wrong"
-  tools snapshot
-  token from env "TOKEN"
+  calls snapshot
 end
 fn snapshot(state: Int, _now: Time) : List(Int)
   [state]

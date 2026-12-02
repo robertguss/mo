@@ -387,4 +387,46 @@ fn upgrade_protocol_and_compile_error_codes_exercised() {
         assert_eq!(err.1, "budget");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // 4. E1426 (UpgradeChangedAccess): historical token mismatch in metadata is refused.
+    let (bundle, source_digest) = write_bundle(
+        "main.mo",
+        &[BundleFile {
+            path: "main.mo".to_string(),
+            content: b"module Main\n".to_vec(),
+        }],
+    )
+    .expect("write dummy bundle");
+    let prog = StoredProgram {
+        source: source_digest,
+        build: [0u8; 32],
+        schema: [1u8; 32],
+        context_digest: [0u8; 32],
+        image: 7,
+        ordinal: 0,
+        bundle,
+        context: Vec::new(),
+    };
+    let old_meta = CompileMetadata {
+        token: "OLD_TOKEN".to_string(),
+        schema: vec![1, 2, 3],
+        types: Vec::new(),
+        tools: Vec::new(),
+        timers: Vec::new(),
+    };
+    let next_meta = CompileMetadata {
+        token: String::new(),
+        ..old_meta.clone()
+    };
+    let mut rep_access = UpgradeReport::default();
+    assert!(!mo_service::upgrade::compare_programs(
+        &prog,
+        Some(&old_meta),
+        &prog,
+        Some(&next_meta),
+        None,
+        &mut rep_access,
+    ));
+    assert_eq!(rep_access.code, ErrorCode::UpgradeChangedAccess as u16);
+    assert_eq!(rep_access.class, "access");
 }

@@ -301,6 +301,9 @@ pub fn build_descriptor(
 
     let mut tool_vals = VecDeque::with_capacity(service.tools.len());
     for t in &service.tools {
+        if source.string(t.name).starts_with('%') {
+            continue;
+        }
         tool_vals.push_back(b.make_tool(t)?);
     }
     let tools_list = heap.alloc_list(tool_vals).ok()?;

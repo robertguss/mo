@@ -1,9 +1,8 @@
 module Main
 
-service
+durable actor Main
   state List(Int) = []
-  tools add
-  token from env "TOKEN"
+  calls add
 end
 
 fn add(state: List(Int), _now: Time) : (List(Int), Bool)

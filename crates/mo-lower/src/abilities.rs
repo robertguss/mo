@@ -843,7 +843,6 @@ fn derive_text(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<()> {
                             };
                             Some(vec![label.to_string()])
                         }
-                        Ty::SimulationError => Some(vec!["reason".to_string()]),
                         Ty::NetworkError => {
                             let ls: Vec<String> = match i {
                                 0 => vec!["host".to_string()],

@@ -1,7 +1,11 @@
-error E0050: no visible function has this dot-call name  tests/errors/e0050-simulation-dot/main.mo:4:7
+error E0050: the actor declares no such call  tests/errors/e0050-simulation-dot/main.mo:13:7
 
-  4 |   sim.crash
-    |       ^^^^^ not visible in this block
+  13 |   sim.crash
+     |       ^^^^^ not visible in this block
 
-Simulation operations are called through the module, as in Simulation.crash(sim), not as dot calls (reference 12.4).
+  --> tests/errors/e0050-simulation-dot/main.mo:3:15
+  3 | durable actor Main
+    |               ^^^^ declared here
+
+Actor dot calls invoke handlers listed in the actor's calls clause, or visible functions taking the actor handle first (reference 11.7).
 

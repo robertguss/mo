@@ -150,6 +150,7 @@ pub struct Cli {
     pub output: Option<Vec<u8>>,
     pub failure: u64,
     pub fetch_failure: u64,
+    pub actor: Option<Vec<u8>>,
     pub artifact: Option<Vec<u8>>,
     pub revised: Option<Vec<u8>>,
     pub recover: bool,
@@ -232,6 +233,7 @@ impl Default for Cli {
             output: None,
             failure: 0,
             fetch_failure: 0,
+            actor: None,
             artifact: None,
             revised: None,
             recover: false,
@@ -630,6 +632,7 @@ enum FlagId {
     ChaosRuns,
     Inspector,
     InspectSocket,
+    Actor,
 }
 
 impl FlagId {
@@ -1332,6 +1335,25 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         maximum: 3600,
         commands: cmd_mask(&[Command::Run]),
     },
+    FlagSpec {
+        id: FlagId::Actor,
+        name: b"--actor",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Text,
+        maximum: 0,
+        commands: cmd_mask(&[
+            Command::Check,
+            Command::Emit,
+            Command::Test,
+            Command::Serve,
+            Command::Push,
+            Command::Replay,
+            Command::Query,
+            Command::Rehearse,
+            Command::History,
+        ]),
+    },
 ];
 
 fn set_flag(
@@ -1500,6 +1522,7 @@ fn set_flag(
         FlagId::ReadOnly => out.read_only = true,
         FlagId::AllowHosts => out.allow_hosts = op_bytes(),
         FlagId::Timeout => out.timeout_seconds = n as u32,
+        FlagId::Actor => out.actor = op_bytes(),
     }
     Ok(())
 }
@@ -1559,6 +1582,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
         let mut seen_socket = false;
         let mut seen_export = false;
         let mut seen_out = false;
+        let mut seen_actor = false;
         let fetch_usage =
             "usage: mo fetch --admin-socket PATH --export state|failure ID --out FILE";
         let mut i = 2usize;
@@ -1578,6 +1602,15 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
                     return Err(refuse(fetch_usage, None, None));
                 }
                 out.admin_socket = Some(val.to_vec());
+            } else if arg == b"--actor" && !seen_actor && i + 1 < argv.len() {
+                seen_actor = true;
+                i += 1;
+                let val = argv[i].as_slice();
+                check_option_budget(val, &mut count, &mut total)?;
+                if val.is_empty() || val[0] == b'-' {
+                    return Err(refuse(fetch_usage, None, None));
+                }
+                out.actor = Some(val.to_vec());
             } else if arg == b"--out" && !seen_out && i + 1 < argv.len() {
                 seen_out = true;
                 i += 1;
@@ -1929,16 +1962,6 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             None,
         ));
     }
-    if out.command == Command::Serve
-        && out.files.is_empty()
-        && (out.bind_host.is_some() || out.has_workers || out.watch)
-    {
-        return Err(refuse(
-            "--bind, --workers and --watch apply only to api servers",
-            Some(command),
-            None,
-        ));
-    }
     if out.command == Command::Push && out.admin_socket.is_none() {
         return Err(refuse(
             "usage: mo push FILE --admin-socket PATH [--base DIGEST] \
@@ -2243,6 +2266,7 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
             "bundle the mo runtime inside the --app package for standalone launch",
         ),
         FlagId::Icon => ("PATH", "PNG icon file path for --app bundle packaging"),
+        FlagId::Actor => ("NAME", "select a durable actor by name when multiple exist"),
     }
 }
 
@@ -2381,6 +2405,9 @@ pub fn format_help(command: Option<Command>) -> String {
             let _ = writeln!(out, "{usage}\n\n{desc}\n\nFlags:");
             out.push_str(
                 "  --admin-socket PATH       Unix domain socket path for operator/admin tools\n",
+            );
+            out.push_str(
+                "  --actor NAME              select a durable actor by name when multiple exist\n",
             );
             out.push_str("  --export state|failure ID export kind (state or failure ID)\n");
             out.push_str("  --out FILE                destination artifact path\n");

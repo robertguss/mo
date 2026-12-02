@@ -1,20 +1,19 @@
 module Main
 
-service
+durable actor Main
   state Int = 0
-  tools add
-  token from env "TOKEN"
+  calls add
 end
 
 fn add(state: Int, _now: Time, amount: Int) : (Int, Int)
   (state + amount, state)
 end
 
-fn echo(_sim: Simulation, n: Int) : Int
+fn echo(_sim: Main, n: Int) : Int
   promise "it gives n back"
     result == n
-    allows _sim: Simulation.start(Main, t0), n: 1, result: 1
-    forbids _sim: Simulation.start(Main, t0), n: 1, result: 2
+    allows _sim: Actor.start_at(Main, t0), n: 1, result: 1
+    forbids _sim: Actor.start_at(Main, t0), n: 1, result: 2
   end
 
   n

@@ -1,10 +1,9 @@
 module Main
 use Types{Private, Visible, Reply}
-service
+durable actor Main
   state Option(Private) = None
-  tools read, update, try_update, snapshot
+  calls read, update, try_update, snapshot
   every 1.minute tick
-  token from env "TOKEN"
 end
 fn read(_state: Option(Private), _now: Time, value: Visible(Int)) : Option(Visible(Int))
   Some(value)

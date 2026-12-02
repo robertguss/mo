@@ -29,10 +29,9 @@ struct Box
   label: Text
   count: Int
 end
-service
+durable actor Main
   state Box = Box(label: "seed", count: 0)
-  tools broken, add
-  token from env "OPERATOR_TOKEN"
+  calls broken, add
 end
 fn broken(state: Box, _now: Time, n: Int) : Bool
   if n > state.count
@@ -287,10 +286,9 @@ def history_corrupt_state(binary, folder, data):
 
 
 CONTROLS = r'''module Main
-service
+durable actor Main
   state Text = "a\u{9B}b\u{202E}c\u{7F}"
-  tools get
-  token from env "OPERATOR_TOKEN"
+  calls get
 end
 fn get(state: Text, _now: Time) : Int
   state.char_count
@@ -616,12 +614,12 @@ def replays(binary, folder, data, artifacts):
         else:
             assert not result.stdout, result.stdout
     serviceless = program(folder, "serviceless", FAILING.replace(
-        'service\n  state Box = Box(label: "seed", count: 0)\n  tools broken, add\n'
-        '  token from env "OPERATOR_TOKEN"\nend\n', ""))
+        'durable actor Main\n  state Box = Box(label: "seed", count: 0)\n  calls broken, add\n'
+        'end\n', ""))
     refused(binary, replay_args(file, data, "1", "--fix", serviceless), "revised_program",
             "REVISED's main module declares no service")
-    unnamed_fix = program(folder, "unnamed-fix", FAILING.replace("tools broken, add",
-                                                                 "tools broke, add")
+    unnamed_fix = program(folder, "unnamed-fix", FAILING.replace("calls broken, add",
+                                                                 "calls broke, add")
                           .replace("fn broken(", "fn broke("))
     missing_handler = refused(binary, replay_args(file, data, "1", "--fix", unnamed_fix),
                               "revised_handler", "has no tool of the recorded handler's name")
@@ -635,10 +633,9 @@ def replays(binary, folder, data, artifacts):
 
 
 SPIN = '''module Main
-service
+durable actor Main
   state Int = 0
-  tools spin
-  token from env "OPERATOR_TOKEN"
+  calls spin
 end
 fn spin(state: Int, _now: Time, n: Int) : Bool
   var total = state
@@ -779,11 +776,10 @@ struct Gauge
   armed: Bool
   count: Int
 end
-service
+durable actor Main
   state Gauge = Gauge(armed: false, count: 0)
-  tools peek, bump, arm, disarm
+  calls peek, bump, arm, disarm
   every 1.second tick
-  token from env "OPERATOR_TOKEN"
 end
 ## Reads the count plus n, and fails past 3.
 fn peek(state: Gauge, _now: Time, n: Int) : Int

@@ -46,6 +46,8 @@ enum node_kind {
     K_API_SCOPE,
     K_API_STATUS,
     K_API_WRAP,
+    K_API_MCP,
+    K_API_MCP_TOOL,
     K_PROMISE,
     K_ANCHOR,
     K_EXAMPLES,
