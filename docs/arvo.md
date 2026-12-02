@@ -89,7 +89,7 @@ Every Arvo module is written in pure Mo and tested with `mo test`:
 | `Arvo.Changeset` | [`lib/arvo/changeset.mo`](../lib/arvo/changeset.mo) | Ecto/Ash-style validation accumulator producing `Map(Text, List(Text))` and Inertia `useForm().errors` (`Record<string, string>`) JSON payloads. |
 | `Arvo.Migrations` | [`lib/arvo/migrations.mo`](../lib/arvo/migrations.mo) | Versioned SQLite migration runner tracked in `_arvo_migrations` with SHA-256 checksum verification, transactional execution, and trigger-aware SQL splitting. |
 | `Arvo.Audit` | [`lib/arvo/audit.mo`](../lib/arvo/audit.mo) | Append-only `arvo_events` audit log with before/after/undo JSON snapshots, lexicographically time-ordered ULID primary keys, and optimistic concurrency helpers (`version` checks). |
-| `Arvo.Jobs` | [`lib/arvo/jobs.mo`](../lib/arvo/jobs.mo) | Durable SQLite-backed background job queue (`arvo_jobs`) with transactional `enqueue` / `enqueue_at`, atomic `BEGIN IMMEDIATE` claiming, exponential backoff retries, and stale-lock recovery. |
+| `Arvo.Jobs` | [`lib/arvo/jobs.mo`](../lib/arvo/jobs.mo) | Durable SQLite-backed background job queue (`arvo_jobs`) with transactional `enqueue` / `enqueue_at`, atomic `BEGIN IMMEDIATE` claiming, one-shot `drain_once` dispatching, exponential backoff retries, and stale-lock recovery. |
 | `Arvo.WebTest` | [`lib/arvo/web-test.mo`](../lib/arvo/web-test.mo) | Stateful cookie-jar, CSRF, and Inertia v2 test client for zero-socket end-to-end testing with `ApiTest.send`. |
 
 ---

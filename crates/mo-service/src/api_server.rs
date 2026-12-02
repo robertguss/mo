@@ -8,11 +8,12 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener};
 #[cfg(unix)]
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -25,7 +26,7 @@ use mo_base::{
     DiagBag, Diagnostic, DisplayMetrics, RenderFormat, SourceMap, Span, TerminalEncoding,
     render_diagnostic_default,
 };
-use mo_bytecode::{Capability, load as decode_file};
+use mo_bytecode::{Capability, TypeKind, load as decode_file, types::TypeTable};
 use mo_check::{
     LibraryMode, LoadOptions, check_program, default_embedded_library, default_library_root,
     load_bundle_with_library, load_program_bytes,
@@ -36,13 +37,13 @@ use mo_def::ErrorCode;
 use mo_def::limits::{
     MO_CLI_CHECK_SIZE, MO_LIMIT_API_BODY_BYTES, MO_LIMIT_API_CHUNK_OVERHEAD_BYTES,
     MO_LIMIT_API_HEADER_BYTES, MO_LIMIT_API_HEADERS, MO_LIMIT_API_JOB_POLL_US,
-    MO_LIMIT_API_JOB_WORK, MO_LIMIT_API_KEEPALIVE_CONNS, MO_LIMIT_API_KEEPALIVE_IDLE_US,
-    MO_LIMIT_API_KEEPALIVE_REQUESTS, MO_LIMIT_API_QUEUE, MO_LIMIT_API_READ_US,
-    MO_LIMIT_API_REQUEST_HEAP, MO_LIMIT_API_REQUEST_WORK, MO_LIMIT_API_SSE_PUBLISH_PER_RESPONSE,
+    MO_LIMIT_API_JOB_QUEUE, MO_LIMIT_API_JOB_WORK, MO_LIMIT_API_KEEPALIVE_CONNS,
+    MO_LIMIT_API_KEEPALIVE_IDLE_US, MO_LIMIT_API_KEEPALIVE_REQUESTS, MO_LIMIT_API_QUEUE,
+    MO_LIMIT_API_READ_US, MO_LIMIT_API_REQUEST_HEAP, MO_LIMIT_API_REQUEST_WORK,
+    MO_LIMIT_API_SSE_PUBLISH_PER_RESPONSE, MO_LIMIT_API_TLS_HANDSHAKE_US,
     MO_LIMIT_API_WATCH_POLL_US, MO_LIMIT_API_WORKERS, MO_LIMIT_API_WORKERS_MAX,
-    MO_LIMIT_API_WRITE_US, MO_LIMIT_API_WS_IDLE_US, MO_LIMIT_API_WS_MESSAGE_BYTES,
-    MO_LIMIT_HOST_PATH_SIZE, MO_LIMIT_MCP_SESSIONS, MO_LIMIT_STATIC_FILE_BYTES,
-    MO_SOURCE_STACK_SIZE,
+    MO_LIMIT_API_WRITE_US, MO_LIMIT_HOST_PATH_SIZE, MO_LIMIT_MCP_SESSIONS,
+    MO_LIMIT_STATIC_FILE_BYTES, MO_SOURCE_STACK_SIZE,
 };
 use mo_host::HostContext;
 #[cfg(unix)]
@@ -54,19 +55,23 @@ use mo_vm::{Image, Limits, Outcome, Process, SharedActorRuntime};
 use crate::binary::bundle::read_bundle;
 use crate::binary::hex_encode;
 #[cfg(unix)]
+use crate::client_stream::{ClientStream, TlsServerConfig};
+#[cfg(unix)]
 use crate::durable_actors::{DurableActorHost, DurableActorStartConfig};
 use crate::listener::signals::{install_signal_handlers, is_signalled, reset_signal};
 use crate::sse_broker::{
-    SSE_PUBLISH_HEADER, SSE_SUBSCRIBE_HEADER, SseBroker, SsePublishSpec, SseSubscribeSpec,
-    encode_http_chunk, parse_publish_header, parse_subscribe_header,
+    SseBroker, SsePublishSpec, SseSubscribeSpec, encode_http_chunk, validate_publish_spec,
+    validate_subscribe_spec,
 };
-use crate::sse_relay::{SSE_RELAY_HEADER, SseRelayPool, SseRelaySpec, parse_relay_header};
+#[cfg(unix)]
+use crate::sse_relay::{RawSseRelayInput, SseRelayPool, SseRelaySpec, validate_relay_spec};
 use crate::store::history::read_program_from_file_recovering;
 use crate::store_path::{
     inspect_bundle_actors, resolve_durable_actor_stores, resolve_offline_actor_store,
 };
 use crate::upgrade::bundle::bundle_from_path_opts;
-use crate::websocket::{Step, WEBSOCKET_HEADER, WebSocket};
+#[cfg(unix)]
+use crate::ws_hub::{WsHub, WsWorkerTask, encode_reply_frame};
 
 const MCP_OPEN_SESSION_HEADER: &str = "X-Mo-Mcp-Session";
 const MCP_SESSION_ID_HEADER: &str = "X-Mo-Mcp-Session-Id";
@@ -174,7 +179,7 @@ struct ApiJobMeta {
     interval_us: u64,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct DurableActorSpec {
     pub(crate) svc_idx: u32,
     pub(crate) actor_name: String,
@@ -182,7 +187,7 @@ pub(crate) struct DurableActorSpec {
 }
 
 #[derive(Clone)]
-pub(crate) struct ApiGeneration {
+pub(crate) struct CompiledApiArtifact {
     pub(crate) id: u64,
     wire: Arc<Vec<u8>>,
     entry_source: String,
@@ -195,10 +200,56 @@ pub(crate) struct ApiGeneration {
     jobs: Vec<ApiJobMeta>,
     mcp_paths: Vec<String>,
     actor_services: Vec<u32>,
+    ephemeral_services: Vec<u32>,
+    pub(crate) durable_specs: Vec<DurableActorSpec>,
+    durable_bundle: Option<(Vec<u8>, [u8; 32])>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ApiGeneration {
+    pub(crate) id: u64,
+    wire: Arc<Vec<u8>>,
+    entry_source: String,
+    program_sha256: [u8; 32],
+    wire_fn: u32,
+    job_fn: u32,
+    cors: Option<String>,
+    statics: Vec<ApiStaticMount>,
+    jobs: Vec<ApiJobMeta>,
+    mcp_paths: Vec<String>,
+    actor_services: Vec<u32>,
     pub(crate) actors: Option<Arc<SharedActorRuntime>>,
     pub(crate) durable_specs: Vec<DurableActorSpec>,
+    durable_bundle: Option<(Vec<u8>, [u8; 32])>,
     #[cfg(unix)]
     pub(crate) durable_actors: BTreeMap<u32, Arc<DurableActorHost>>,
+}
+
+impl ApiGeneration {
+    fn from_artifact(
+        artifact: CompiledApiArtifact,
+        actors: Option<Arc<SharedActorRuntime>>,
+        #[cfg(unix)] durable_actors: BTreeMap<u32, Arc<DurableActorHost>>,
+    ) -> Self {
+        Self {
+            id: artifact.id,
+            wire: artifact.wire,
+            entry_source: artifact.entry_source,
+            program_sha256: artifact.program_sha256,
+            wire_fn: artifact.wire_fn,
+            job_fn: artifact.job_fn,
+            cors: artifact.cors,
+            statics: artifact.statics,
+            jobs: artifact.jobs,
+            mcp_paths: artifact.mcp_paths,
+            actor_services: artifact.actor_services,
+            actors,
+            durable_specs: artifact.durable_specs,
+            durable_bundle: artifact.durable_bundle,
+            #[cfg(unix)]
+            durable_actors,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -261,7 +312,8 @@ fn report_start_error(errors: &mut dyn Write, msg: &str) -> i32 {
     write_diags_text(&sources, &mut diags, errors)
 }
 
-type ApiCompileResult = Result<(ApiGeneration, Vec<WatchedFile>), (i32, Vec<u8>, Vec<WatchedFile>)>;
+type ApiCompileResult =
+    Result<(CompiledApiArtifact, Vec<WatchedFile>), (i32, Vec<u8>, Vec<WatchedFile>)>;
 
 struct ApiCompileSpec {
     entry_file: Option<Vec<u8>>,
@@ -271,13 +323,12 @@ struct ApiCompileSpec {
     limits: Limits,
     gen_id: u64,
     collect_watch: bool,
-    initial_states: Vec<mo_vm::ExportedActorState>,
-    #[cfg(unix)]
-    existing_durable: BTreeMap<String, Arc<DurableActorHost>>,
-    update_durable_descriptors: bool,
 }
 
-fn compile_api_generation(spec: ApiCompileSpec) -> ApiCompileResult {
+/// Phase A lock-free compilation of an API generation artifact: validates syntax, types,
+/// lowering, Core, bytecode, routes, middleware, MCP endpoints, and `UpgradeOld` context
+/// without opening any SQLite store or starting/mutating live actors.
+fn compile_api_artifact(spec: ApiCompileSpec) -> ApiCompileResult {
     let builder = std::thread::Builder::new()
         .name("mo-api-compile".to_string())
         .stack_size(MO_SOURCE_STACK_SIZE as usize);
@@ -309,13 +360,8 @@ fn compile_api_inner(spec: ApiCompileSpec) -> ApiCompileResult {
         limits,
         gen_id,
         collect_watch,
-        initial_states,
-        #[cfg(unix)]
-        existing_durable,
-        update_durable_descriptors,
     } = spec;
-    #[cfg(not(unix))]
-    let _ = update_durable_descriptors;
+    let passed_bundle = bundle_bytes.clone();
     let library = library.as_deref();
     let mut sources = SourceMap::new();
     let mut diags = DiagBag::new();
@@ -517,8 +563,6 @@ fn compile_api_inner(spec: ApiCompileSpec) -> ApiCompileResult {
     let actor_services: Vec<u32> = entry_api.actors.iter().map(|a| a.service_index.0).collect();
     let mut durable_specs = Vec::new();
     let mut ephemeral_services = Vec::new();
-    #[cfg(unix)]
-    let mut durable_actors: BTreeMap<u32, Arc<DurableActorHost>> = BTreeMap::new();
 
     for &svc_idx in &actor_services {
         if mo_vm::is_durable_actor_service(img.file(), svc_idx as usize) {
@@ -528,16 +572,6 @@ fn compile_api_inner(spec: ApiCompileSpec) -> ApiCompileResult {
                 .actor_symbol
                 .map(|sym| program.interfaces.symbol(sym).name.clone())
                 .unwrap_or_else(|| module_name.clone());
-            #[cfg(unix)]
-            if let Some(existing) = existing_durable
-                .get(&actor_name)
-                .or_else(|| existing_durable.get(&module_name))
-            {
-                if update_durable_descriptors {
-                    existing.set_descriptor(svc_idx);
-                }
-                durable_actors.insert(svc_idx, Arc::clone(existing));
-            }
             durable_specs.push(DurableActorSpec {
                 svc_idx,
                 actor_name,
@@ -548,29 +582,42 @@ fn compile_api_inner(spec: ApiCompileSpec) -> ApiCompileResult {
         }
     }
 
-    let actors = if ephemeral_services.is_empty() {
+    let durable_bundle = if durable_specs.is_empty() {
         None
-    } else {
-        match SharedActorRuntime::start_with_states(
-            Arc::clone(&wire),
-            limits,
-            ephemeral_services,
-            initial_states,
+    } else if let Some(b) = passed_bundle {
+        use sha2::{Digest, Sha256};
+        let mut sha = Sha256::new();
+        sha.update(&b);
+        let digest: [u8; 32] = sha.finalize().into();
+        Some((b, digest))
+    } else if let Some(ref entry_raw) = entry_file {
+        let mut b_sources = SourceMap::new();
+        let mut b_diags = DiagBag::new();
+        match bundle_from_path_opts(
+            entry_raw,
+            library,
+            true,
+            false,
+            &mut b_diags,
+            &mut b_sources,
         ) {
-            Ok(rt) => Some(rt),
-            Err(err) => {
-                let msg = format!("bug: {err}\n").into_bytes();
-                return Err((70, msg, watched));
+            Some(pair) => Some(pair),
+            None => {
+                let mut buf = Vec::new();
+                let st = write_diags_text(&b_sources, &mut b_diags, &mut buf);
+                return Err((st, buf, watched));
             }
         }
+    } else {
+        None
     };
 
-    let generation = {
+    let artifact = {
         use sha2::{Digest, Sha256};
         let mut sha = Sha256::new();
         sha.update(wire.as_slice());
         let digest: [u8; 32] = sha.finalize().into();
-        ApiGeneration {
+        CompiledApiArtifact {
             id: gen_id,
             entry_source: entry_source_str,
             program_sha256: digest,
@@ -599,13 +646,12 @@ fn compile_api_inner(spec: ApiCompileSpec) -> ApiCompileResult {
                 .collect(),
             mcp_paths: entry_api.mcps.iter().map(|m| m.path.clone()).collect(),
             actor_services,
-            actors,
+            ephemeral_services,
             durable_specs,
-            #[cfg(unix)]
-            durable_actors,
+            durable_bundle,
         }
     };
-    Ok((generation, watched))
+    Ok((artifact, watched))
 }
 
 struct ParsedHttpRequest {
@@ -656,8 +702,9 @@ fn has_ctl_bytes(s: &[u8], allow_tab: bool) -> bool {
         .any(|&c| c == 0x7f || (c < 0x20 && !(allow_tab && c == b'\t')))
 }
 
+#[cfg(unix)]
 fn send_json_status(
-    stream: &mut TcpStream,
+    stream: &mut ClientStream,
     code: i64,
     err_code: &str,
     cors: Option<&str>,
@@ -691,8 +738,9 @@ fn send_json_status(
     stream.flush().is_ok()
 }
 
+#[cfg(unix)]
 fn read_http_request(
-    stream: &mut TcpStream,
+    stream: &mut ClientStream,
     buf: &mut Vec<u8>,
     deadline: Instant,
     mcp_paths: &[String],
@@ -1139,7 +1187,7 @@ fn try_serve_static_asset(
     req: &ParsedHttpRequest,
     req_path: &str,
     keep_alive: bool,
-    stream: &mut TcpStream,
+    stream: &mut ClientStream,
 ) -> Option<(i32, bool)> {
     if generation.statics.is_empty() {
         return None;
@@ -1321,12 +1369,11 @@ fn format_utc_now() -> String {
 
 #[cfg(unix)]
 struct HttpConn {
-    stream: TcpStream,
+    stream: ClientStream,
     peer_ip: Option<String>,
     buf: Vec<u8>,
     req_idx: u64,
     idle_deadline: Instant,
-    websocket: Option<WebSocket>,
 }
 
 #[cfg(unix)]
@@ -1384,7 +1431,7 @@ pub struct RecentTraceEntry {
 struct DispatchGateState {
     in_flight: usize,
     quiescing: bool,
-    staged: Option<Arc<ApiGeneration>>,
+    staged: Option<CompiledApiArtifact>,
 }
 
 struct DispatchGate {
@@ -1430,14 +1477,19 @@ impl DispatchGate {
         }
     }
 
-    fn set_staged(&self, next_gen: Arc<ApiGeneration>) {
-        self.state
+    fn try_stage(&self, next_artifact: CompiledApiArtifact) -> Result<(), String> {
+        let mut st = self
+            .state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .staged = Some(next_gen);
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.quiescing || st.staged.is_some() {
+            return Err("another upgrade or reload is already in progress".to_string());
+        }
+        st.staged = Some(next_artifact);
+        Ok(())
     }
 
-    fn take_staged(&self) -> Option<Arc<ApiGeneration>> {
+    fn take_staged(&self) -> Option<CompiledApiArtifact> {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1459,6 +1511,41 @@ impl DispatchGate {
         st.quiescing = true;
     }
 
+    fn begin_quiesce_and_wait(&self, timeout: Duration) -> Result<QuiesceFinishGuard<'_>, String> {
+        let mut st = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while st.quiescing {
+            st = self
+                .cv
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        if st.staged.is_some() {
+            return Err("another upgrade or reload is already staged".to_string());
+        }
+        st.quiescing = true;
+        let deadline = Instant::now() + timeout;
+        while st.in_flight > 0 {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                st.quiescing = false;
+                self.cv.notify_all();
+                return Err("timed out waiting for in-flight api requests to quiesce".to_string());
+            }
+            let (guard, _) = self
+                .cv
+                .wait_timeout(st, rem)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st = guard;
+        }
+        Ok(QuiesceFinishGuard {
+            gate: self,
+            clear_staged: false,
+        })
+    }
+
     fn in_flight(&self) -> usize {
         self.state
             .lock()
@@ -1476,6 +1563,17 @@ impl DispatchGate {
         }
         st.quiescing = false;
         self.cv.notify_all();
+    }
+}
+
+struct QuiesceFinishGuard<'a> {
+    gate: &'a DispatchGate,
+    clear_staged: bool,
+}
+
+impl Drop for QuiesceFinishGuard<'_> {
+    fn drop(&mut self) {
+        self.gate.finish_quiesce(self.clear_staged);
     }
 }
 
@@ -1535,16 +1633,52 @@ impl crate::protocol::server::UpgradeSync for PoolUpgradeSync {
     }
 }
 
+#[cfg(unix)]
+struct QueuedJob {
+    name: String,
+    payload: Vec<u8>,
+}
+
+#[cfg(unix)]
+struct WorkerQueueState {
+    conns: VecDeque<HttpConn>,
+    ws_tasks: VecDeque<WsWorkerTask>,
+    stopping: bool,
+}
+
+#[cfg(unix)]
+#[derive(Clone)]
+struct DurableHostSettings {
+    authorities: Vec<String>,
+    upgrade_sync: Arc<dyn crate::protocol::server::UpgradeSync>,
+    on_stop_wake: Arc<dyn Fn() + Send + Sync>,
+    unconfined: bool,
+    executable: PathBuf,
+    build_digest: [u8; 32],
+}
+
 pub(crate) struct WorkerPool {
     pub(crate) active_gen: Mutex<Arc<ApiGeneration>>,
     dispatch_gate: DispatchGate,
-    queue: Mutex<(VecDeque<HttpConn>, bool)>,
-    idle_parked: Mutex<Vec<HttpConn>>,
+    reload_mu: Mutex<()>,
+    #[cfg(unix)]
+    queue: Mutex<WorkerQueueState>,
+    #[cfg(unix)]
+    keepalive_inbox: Mutex<Vec<HttpConn>>,
+    keepalive_count: AtomicUsize,
+    #[cfg(unix)]
+    job_tx: SyncSender<QueuedJob>,
+    #[cfg(unix)]
+    job_rx: Mutex<Receiver<QueuedJob>>,
+    #[cfg(unix)]
     wake_write: Arc<OwnedFd>,
     queue_cv: Condvar,
     job_cv: Condvar,
     sse_broker: SseBroker,
+    #[cfg(unix)]
     sse_relay: SseRelayPool,
+    #[cfg(unix)]
+    ws_hub: Arc<WsHub>,
     mcp_sessions: Mutex<VecDeque<String>>,
     stopping: AtomicBool,
     pub(crate) data_dir: PathBuf,
@@ -1552,6 +1686,8 @@ pub(crate) struct WorkerPool {
     pub(crate) bound_port: u16,
     library: Option<PathBuf>,
     limits: Limits,
+    #[cfg(unix)]
+    durable_cfg: OnceLock<DurableHostSettings>,
     log_mutex: Mutex<()>,
     pub(crate) recent_traces: Mutex<VecDeque<RecentTraceEntry>>,
     record_dir: Option<PathBuf>,
@@ -1574,6 +1710,9 @@ fn worker_env_vars(pool: &WorkerPool) -> Vec<(String, String)> {
 }
 
 #[cfg(unix)]
+type SpecReloadResult = Result<(u64, Vec<String>, Vec<WatchedFile>), (Vec<u8>, Vec<WatchedFile>)>;
+
+#[cfg(unix)]
 impl WorkerPool {
     pub(crate) fn is_stopping(&self) -> bool {
         self.stopping.load(Ordering::Relaxed) || is_signalled()
@@ -1591,10 +1730,15 @@ impl WorkerPool {
     }
 
     pub(crate) fn parked_keepalive_count(&self) -> usize {
-        self.idle_parked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .len()
+        self.keepalive_count.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn sse_client_count(&self) -> usize {
+        self.sse_broker.active_client_count()
+    }
+
+    pub(crate) fn ws_client_count(&self) -> usize {
+        self.ws_hub.active_client_count()
     }
 
     pub(crate) fn stopped_actor_exit_code(&self) -> Option<i32> {
@@ -1636,6 +1780,74 @@ impl WorkerPool {
         guard.retain(|s| s != sid);
     }
 
+    fn enqueue_spawned_jobs(&self, generation: &ApiGeneration, jobs: Vec<QueuedJob>) {
+        if jobs.is_empty() || self.is_stopping() {
+            return;
+        }
+        let mut pushed_any = false;
+        for job in jobs {
+            let eligible = generation
+                .jobs
+                .iter()
+                .any(|meta| meta.name == job.name && !meta.has_schedule && !meta.on_start);
+            if !eligible {
+                let _g = self
+                    .log_mutex
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                eprintln!(
+                    "mo serve: job: {} {} skipped unmatchable_or_scheduled",
+                    format_utc_now(),
+                    job.name
+                );
+                continue;
+            }
+            match self.job_tx.try_send(job) {
+                Ok(()) => pushed_any = true,
+                Err(TrySendError::Full(dropped)) | Err(TrySendError::Disconnected(dropped)) => {
+                    let _g = self
+                        .log_mutex
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    eprintln!(
+                        "mo serve: job: {} {} dropped queue_full",
+                        format_utc_now(),
+                        dropped.name
+                    );
+                }
+            }
+        }
+        if pushed_any {
+            let _g = self
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.queue_cv.notify_one();
+        }
+    }
+
+    fn enqueue_ws_task(&self, task: WsWorkerTask) {
+        if self.is_stopping() {
+            return;
+        }
+        let mut guard = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !guard.stopping {
+            guard.ws_tasks.push_back(task);
+            self.queue_cv.notify_one();
+        }
+    }
+
+    fn try_pop_queued_job(&self) -> Option<QueuedJob> {
+        self.job_rx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .try_recv()
+            .ok()
+    }
+
     pub(crate) fn collect_existing_durable(
         generation: &ApiGeneration,
     ) -> BTreeMap<String, Arc<DurableActorHost>> {
@@ -1648,20 +1860,15 @@ impl WorkerPool {
         map
     }
 
+    /// Phase A for `mo push`: compiles the candidate bundle into a pure [`CompiledApiArtifact`]
+    /// without mutating or snapshotting live actor runtimes or opening SQLite stores.
     pub(crate) fn stage_bundle(
         &self,
         bundle_bytes: &[u8],
         context_bytes: Option<&[u8]>,
     ) -> Result<(), String> {
-        let prev = self.current_gen();
-        let exported = prev
-            .actors
-            .as_ref()
-            .map(|rt| rt.export_states())
-            .unwrap_or_default();
-        let existing_durable = Self::collect_existing_durable(&prev);
         let next_id = self.gen_counter.fetch_add(1, Ordering::Relaxed) + 1;
-        let (next_gen, _) = compile_api_generation(ApiCompileSpec {
+        let (artifact, _) = compile_api_artifact(ApiCompileSpec {
             entry_file: None,
             bundle_bytes: Some(bundle_bytes.to_vec()),
             compile_context: context_bytes.map(<[u8]>::to_vec),
@@ -1669,52 +1876,19 @@ impl WorkerPool {
             limits: self.limits,
             gen_id: next_id,
             collect_watch: false,
-            initial_states: exported,
-            existing_durable,
-            update_durable_descriptors: false,
         })
         .map_err(|(_, diag, _)| String::from_utf8_lossy(&diag).trim().to_string())?;
-        self.dispatch_gate.set_staged(Arc::new(next_gen));
-        Ok(())
+        self.dispatch_gate.try_stage(artifact)
     }
 
+    /// Phase B commit for `mo push`: runs under active `DispatchGate` quiesce (`in_flight == 0`)
+    /// after `ProtocolServer` has committed durable state, exports ephemeral actor state cleanly,
+    /// runs `every start` jobs synchronously, swaps `active_gen`, and clears `reloading = false`.
     pub(crate) fn commit_staged_bundle(self: &Arc<Self>) {
-        let Some(arc_next) = self.dispatch_gate.take_staged() else {
+        let Some(artifact) = self.dispatch_gate.take_staged() else {
             self.dispatch_gate.finish_quiesce(true);
             return;
         };
-        #[cfg(unix)]
-        for (&svc_idx, host) in &arc_next.durable_actors {
-            host.set_descriptor(svc_idx);
-        }
-        let has_on_start = arc_next.jobs.iter().any(|j| j.on_start);
-        {
-            let mut ag = self
-                .active_gen
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *ag = Arc::clone(&arc_next);
-        }
-        self.job_cv.notify_all();
-        self.dispatch_gate.finish_quiesce(false);
-        if has_on_start {
-            let pool_bg = Arc::clone(self);
-            let gen_bg = Arc::clone(&arc_next);
-            let _ = std::thread::Builder::new()
-                .name("mo-on-start".to_string())
-                .spawn(move || {
-                    if let Err(reason) = run_start_jobs(&pool_bg, &gen_bg) {
-                        eprintln!("mo serve: {reason}");
-                    }
-                });
-        }
-    }
-
-    pub(crate) fn hot_reload(
-        &self,
-        entry_file: &[u8],
-        library: Option<&Path>,
-    ) -> Result<(u64, Vec<String>), String> {
         let prev = self.current_gen();
         let exported = prev
             .actors
@@ -1722,22 +1896,252 @@ impl WorkerPool {
             .map(|rt| rt.export_states())
             .unwrap_or_default();
         let existing_durable = Self::collect_existing_durable(&prev);
-        let preserved_names: Vec<String> = exported.iter().map(|e| e.name.clone()).collect();
+        let mut durable_actors = BTreeMap::new();
+        for spec in &artifact.durable_specs {
+            if let Some(host) = existing_durable
+                .get(&spec.actor_name)
+                .or_else(|| existing_durable.get(&spec.module_name))
+            {
+                host.set_descriptor(spec.svc_idx);
+                durable_actors.insert(spec.svc_idx, Arc::clone(host));
+            }
+        }
+        let next_actors = if artifact.ephemeral_services.is_empty() {
+            None
+        } else {
+            match SharedActorRuntime::start_with_states(
+                Arc::clone(&artifact.wire),
+                self.limits,
+                artifact.ephemeral_services.clone(),
+                exported,
+            ) {
+                Ok(rt) => Some(rt),
+                Err(err) => {
+                    eprintln!("mo serve: staged actor activation failed: {err}");
+                    self.dispatch_gate.finish_quiesce(false);
+                    return;
+                }
+            }
+        };
+        let next_gen = ApiGeneration::from_artifact(artifact, next_actors, durable_actors);
+        if let Err(reason) = run_start_jobs_quiesced(self, &next_gen) {
+            eprintln!("mo serve: {reason}");
+            self.dispatch_gate.finish_quiesce(false);
+            return;
+        }
+        let prev_gen_drop = {
+            let mut ag = self
+                .active_gen
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::replace(&mut *ag, Arc::new(next_gen))
+        };
+        drop(prev_gen_drop);
+        self.job_cv.notify_all();
+        self.dispatch_gate.finish_quiesce(false);
+    }
+
+    fn snapshot_durable_stores(
+        &self,
+        prev_specs: &[DurableActorSpec],
+        next_specs: &[DurableActorSpec],
+    ) -> Result<Vec<(PathBuf, PathBuf, bool)>, String> {
+        let mut pairs: Vec<(u32, String)> = Vec::new();
+        for s in prev_specs.iter().chain(next_specs.iter()) {
+            if !pairs.iter().any(|(_, nm)| nm == &s.actor_name) {
+                pairs.push((s.svc_idx, s.actor_name.clone()));
+            }
+        }
+        if pairs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let layout = resolve_durable_actor_stores(&self.data_dir, &pairs)?;
+        let suffix_path = |p: &Path, suffix: &str| {
+            let mut os = p.as_os_str().to_os_string();
+            os.push(suffix);
+            PathBuf::from(os)
+        };
+        let mut tracked = Vec::new();
+        for (_, _, db_path) in layout {
+            for candidate in [
+                db_path.clone(),
+                suffix_path(&db_path, "-wal"),
+                suffix_path(&db_path, "-shm"),
+            ] {
+                let bak = suffix_path(&candidate, ".reload-bak");
+                let _ = std::fs::remove_file(&bak);
+                let existed = candidate.exists();
+                if existed {
+                    std::fs::copy(&candidate, &bak).map_err(|e| {
+                        format!(
+                            "could not snapshot durable store {} before reload: {e}",
+                            candidate.display()
+                        )
+                    })?;
+                }
+                tracked.push((candidate, bak, existed));
+            }
+        }
+        Ok(tracked)
+    }
+
+    fn discard_store_backups(backups: &[(PathBuf, PathBuf, bool)]) {
+        for (_, bak, _) in backups {
+            let _ = std::fs::remove_file(bak);
+        }
+    }
+
+    fn restore_store_backups(backups: &[(PathBuf, PathBuf, bool)]) {
+        for (orig, bak, existed) in backups {
+            let _ = std::fs::remove_file(orig);
+            if *existed && bak.exists() {
+                let _ = std::fs::rename(bak, orig);
+            } else {
+                let _ = std::fs::remove_file(bak);
+            }
+        }
+    }
+
+    fn reload_from_spec(
+        &self,
+        entry_file: &[u8],
+        library: Option<&Path>,
+        collect_watch: bool,
+    ) -> SpecReloadResult {
+        // Phase A: compile artifact completely lock-free while prev keeps serving traffic.
         let next_id = self.gen_counter.fetch_add(1, Ordering::Relaxed) + 1;
-        let (next_gen, _) = compile_api_generation(ApiCompileSpec {
+        let (artifact, watched) = compile_api_artifact(ApiCompileSpec {
             entry_file: Some(entry_file.to_vec()),
             bundle_bytes: None,
             compile_context: None,
             library: library.map(Path::to_path_buf),
             limits: self.limits,
             gen_id: next_id,
-            collect_watch: false,
-            initial_states: exported,
-            existing_durable,
-            update_durable_descriptors: true,
+            collect_watch,
         })
-        .map_err(|(_, diag, _)| String::from_utf8_lossy(&diag).trim().to_string())?;
-        run_start_jobs(self, &next_gen)?;
+        .map_err(|(_, diag, wf)| (diag, wf))?;
+
+        // Phase B: serialize reloads, drain in_flight == 0, quiesce prev actors/stores, adopt or
+        // migrate, run `every start`, and swap atomically (rolling back cleanly on any failure).
+        let _reload_guard = self
+            .reload_mu
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _quiesce_guard = self
+            .dispatch_gate
+            .begin_quiesce_and_wait(Duration::from_secs(30))
+            .map_err(|err| {
+                (
+                    format!("mo serve: reload refused: {err}\n").into_bytes(),
+                    watched.clone(),
+                )
+            })?;
+
+        let prev = self.current_gen();
+        let exported = prev
+            .actors
+            .as_ref()
+            .map(|rt| rt.export_states())
+            .unwrap_or_default();
+        let preserved_names: Vec<String> = exported.iter().map(|e| e.name.clone()).collect();
+
+        let durable_changed = !prev.durable_actors.is_empty() || !artifact.durable_specs.is_empty();
+        let mut closed_prev_durable = false;
+        let mut store_backups = Vec::new();
+        let durable_actors = if !durable_changed {
+            BTreeMap::new()
+        } else if prev.durable_specs == artifact.durable_specs
+            && prev.durable_bundle == artifact.durable_bundle
+        {
+            prev.durable_actors.clone()
+        } else {
+            let Some(cfg) = self.durable_cfg.get() else {
+                return Err((
+                    b"mo serve: reload refused: durable actor host config unavailable\n".to_vec(),
+                    watched,
+                ));
+            };
+            // Close prev ServiceLoop & ServiceStore handles completely before snapshotting/opening next stores.
+            for host in prev.durable_actors.values() {
+                host.shutdown();
+            }
+            closed_prev_durable = true;
+            store_backups =
+                match self.snapshot_durable_stores(&prev.durable_specs, &artifact.durable_specs) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        self.reopen_prev_durable_best_effort(cfg, &prev, &[]);
+                        return Err((
+                            format!("mo serve: reload refused: {err}\n").into_bytes(),
+                            watched,
+                        ));
+                    }
+                };
+            match start_durable_hosts(
+                &self.data_dir,
+                self.library.as_deref(),
+                self.limits,
+                cfg,
+                &artifact.durable_specs,
+                artifact.durable_bundle.as_ref(),
+                true,
+                true,
+            ) {
+                Ok(hosts) => hosts,
+                Err(err) => {
+                    self.reopen_prev_durable_best_effort(cfg, &prev, &store_backups);
+                    return Err((
+                        format!("mo serve: reload refused: {err}\n").into_bytes(),
+                        watched,
+                    ));
+                }
+            }
+        };
+
+        let next_actors = if artifact.ephemeral_services.is_empty() {
+            None
+        } else {
+            match SharedActorRuntime::start_with_states(
+                Arc::clone(&artifact.wire),
+                self.limits,
+                artifact.ephemeral_services.clone(),
+                exported,
+            ) {
+                Ok(rt) => Some(rt),
+                Err(err) => {
+                    if closed_prev_durable {
+                        for host in durable_actors.values() {
+                            host.shutdown();
+                        }
+                        if let Some(cfg) = self.durable_cfg.get() {
+                            self.reopen_prev_durable_best_effort(cfg, &prev, &store_backups);
+                        }
+                    }
+                    return Err((
+                        format!("mo serve: reload refused: {err}\n").into_bytes(),
+                        watched,
+                    ));
+                }
+            }
+        };
+
+        let next_gen = ApiGeneration::from_artifact(artifact, next_actors, durable_actors);
+        if let Err(reason) = run_start_jobs_quiesced(self, &next_gen) {
+            if closed_prev_durable {
+                for host in next_gen.durable_actors.values() {
+                    host.shutdown();
+                }
+                if let Some(cfg) = self.durable_cfg.get() {
+                    self.reopen_prev_durable_best_effort(cfg, &prev, &store_backups);
+                }
+            }
+            return Err((
+                format!("mo serve: reload refused: {reason}\n").into_bytes(),
+                watched,
+            ));
+        }
+
+        Self::discard_store_backups(&store_backups);
         let mut actual_preserved: Vec<String> = next_gen
             .actors
             .as_ref()
@@ -1752,14 +2156,62 @@ impl WorkerPool {
         for host in next_gen.durable_actors.values() {
             actual_preserved.push(host.actor_name().to_string());
         }
-        {
+
+        let old_gen = {
             let mut ag = self
                 .active_gen
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *ag = Arc::new(next_gen);
+            std::mem::replace(&mut *ag, Arc::new(next_gen))
+        };
+        drop(old_gen);
+        self.job_cv.notify_all();
+        Ok((next_id, actual_preserved, watched))
+    }
+
+    fn reopen_prev_durable_best_effort(
+        &self,
+        cfg: &DurableHostSettings,
+        prev: &ApiGeneration,
+        store_backups: &[(PathBuf, PathBuf, bool)],
+    ) {
+        Self::restore_store_backups(store_backups);
+        if prev.durable_specs.is_empty() {
+            return;
         }
-        Ok((next_id, actual_preserved))
+        match start_durable_hosts(
+            &self.data_dir,
+            self.library.as_deref(),
+            self.limits,
+            cfg,
+            &prev.durable_specs,
+            prev.durable_bundle.as_ref(),
+            false,
+            false,
+        ) {
+            Ok(reopened) => {
+                let mut ag = self
+                    .active_gen
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut cloned = (**ag).clone();
+                cloned.durable_actors = reopened;
+                *ag = Arc::new(cloned);
+            }
+            Err(err) => {
+                eprintln!("mo serve: rollback durable restore failed: {err}");
+            }
+        }
+    }
+
+    pub(crate) fn hot_reload(
+        &self,
+        entry_file: &[u8],
+        library: Option<&Path>,
+    ) -> Result<(u64, Vec<String>), String> {
+        self.reload_from_spec(entry_file, library, false)
+            .map(|(id, preserved, _)| (id, preserved))
+            .map_err(|(diag, _)| String::from_utf8_lossy(&diag).trim().to_string())
     }
 }
 
@@ -1773,17 +2225,17 @@ enum DispatchOutcome {
         status: i32,
     },
     UpgradedWebSocket {
-        stream: TcpStream,
-        socket: WebSocket,
+        status: i32,
     },
     Unsent {
         status: i32,
+        content_type: Option<String>,
         body: Vec<u8>,
     },
 }
 
 #[cfg(unix)]
-fn send_error_status_opt(stream_opt: &mut Option<TcpStream>, code: i64, err_code: &str) {
+fn send_error_status_opt(stream_opt: &mut Option<ClientStream>, code: i64, err_code: &str) {
     if let Some(stream) = stream_opt.as_mut() {
         let _ = send_json_status(stream, code, err_code, None, false, false);
     }
@@ -1964,23 +2416,255 @@ fn finish_api_trace(
 }
 
 #[cfg(unix)]
-fn dispatch_vm_request(
+struct WsUpgradeSpec {
+    topics: Vec<String>,
+    to: String,
+    on_connect: Option<String>,
+    on_close: Option<String>,
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct DecodedEffects {
+    subscribe: Option<SseSubscribeSpec>,
+    publishes: Vec<SsePublishSpec>,
+    relay: Option<SseRelaySpec>,
+    ws_upgrade: Option<WsUpgradeSpec>,
+    jobs: Vec<QueuedJob>,
+}
+
+#[cfg(unix)]
+fn extract_struct_field(
+    heap: &mo_heap::Heap,
+    types: &TypeTable,
+    ty: u32,
+    val: &mo_heap::Value,
+    field_idx: u32,
+) -> mo_heap::Value {
+    match types.get(ty).kind {
+        TypeKind::Choice => heap.extract_case_field(types, ty, val, 0, field_idx),
+        _ => heap.extract_field(val, field_idx),
+    }
+}
+
+#[cfg(unix)]
+fn struct_field_ty(types: &TypeTable, ty: u32, field_idx: usize) -> Option<u32> {
+    let td = types.get(ty);
+    match td.kind {
+        TypeKind::Choice => td.cases.first()?.fields.get(field_idx).map(|f| f.ty),
+        _ => td.fields.get(field_idx).map(|f| f.ty),
+    }
+}
+
+#[cfg(unix)]
+fn extract_option_text(
+    heap: &mo_heap::Heap,
+    types: &TypeTable,
+    opt_ty: u32,
+    val: &mo_heap::Value,
+) -> Option<String> {
+    let tag = val.as_tag();
+    let td = types.get(opt_ty);
+    if td.cases.get(tag as usize).is_some_and(|c| c.name == "Some") {
+        Some(
+            heap.extract_case_field(types, opt_ty, val, tag, 0)
+                .as_text()
+                .to_string(),
+        )
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn decode_response_effects(
+    file: &mo_bytecode::BytecodeFile,
+    heap: &mo_heap::Heap,
+    host: &HostContext,
+    result_ty: u32,
+    result: &mo_heap::Value,
+) -> DecodedEffects {
+    let mut out = DecodedEffects::default();
+    let types = &file.types;
+    let Some(&eff_list_ty) = types.get(result_ty).parameters.get(3) else {
+        return out;
+    };
+    let Some(&eff_ty) = types.get(eff_list_ty).parameters.first() else {
+        return out;
+    };
+    let eff_td = types.get(eff_ty);
+    let eff_val_list = heap.extract_field(result, 3);
+    for eff_val in eff_val_list.as_list() {
+        let tag = eff_val.as_tag();
+        let Some(case) = eff_td.cases.get(tag as usize) else {
+            continue;
+        };
+        match case.name.as_str() {
+            "SseSubscribe" => {
+                let topics_val = heap.extract_case_field(types, eff_ty, eff_val, tag, 0);
+                let topics: Vec<String> = topics_val
+                    .as_list()
+                    .iter()
+                    .map(|v| v.as_text().to_string())
+                    .collect();
+                let last_id = case.fields.get(1).and_then(|f| {
+                    let v = heap.extract_case_field(types, eff_ty, eff_val, tag, 1);
+                    extract_option_text(heap, types, f.ty, &v)
+                });
+                if let Some(spec) = validate_subscribe_spec(topics, last_id) {
+                    out.subscribe = Some(spec);
+                }
+            }
+            "SsePublishEffect" => {
+                if out.publishes.len() >= MO_LIMIT_API_SSE_PUBLISH_PER_RESPONSE as usize {
+                    continue;
+                }
+                let topic = heap
+                    .extract_case_field(types, eff_ty, eff_val, tag, 0)
+                    .as_text()
+                    .to_string();
+                let event = case.fields.get(1).and_then(|f| {
+                    let v = heap.extract_case_field(types, eff_ty, eff_val, tag, 1);
+                    extract_option_text(heap, types, f.ty, &v)
+                });
+                let data = heap
+                    .extract_case_field(types, eff_ty, eff_val, tag, 2)
+                    .as_text()
+                    .to_string();
+                if let Some(ev) = validate_publish_spec(topic, event, data) {
+                    out.publishes.push(ev);
+                }
+            }
+            "SseRelayEffect" => {
+                let Some(relay_ty) = case.fields.first().map(|f| f.ty) else {
+                    continue;
+                };
+                let relay_val = heap.extract_case_field(types, eff_ty, eff_val, tag, 0);
+                let method = extract_struct_field(heap, types, relay_ty, &relay_val, 0)
+                    .as_text()
+                    .to_string();
+                let url = extract_struct_field(heap, types, relay_ty, &relay_val, 1)
+                    .as_text()
+                    .to_string();
+                let hdrs_val = extract_struct_field(heap, types, relay_ty, &relay_val, 2);
+                let headers: Vec<(String, String)> = hdrs_val
+                    .as_list()
+                    .iter()
+                    .map(|pair| {
+                        (
+                            heap.extract_field(pair, 0).as_text().to_string(),
+                            heap.extract_field(pair, 1).as_text().to_string(),
+                        )
+                    })
+                    .collect();
+                let body = extract_struct_field(heap, types, relay_ty, &relay_val, 3)
+                    .as_text()
+                    .to_string();
+                let mode = extract_struct_field(heap, types, relay_ty, &relay_val, 4)
+                    .as_text()
+                    .to_string();
+                let idle_timeout_ms =
+                    extract_struct_field(heap, types, relay_ty, &relay_val, 5).as_int();
+                let opt_field = |idx: usize| -> Option<String> {
+                    let fty = struct_field_ty(types, relay_ty, idx)?;
+                    let v = extract_struct_field(heap, types, relay_ty, &relay_val, idx as u32);
+                    extract_option_text(heap, types, fty, &v)
+                };
+                let token_event = opt_field(6);
+                let done_event = opt_field(7);
+                let done_data = opt_field(8);
+                let error_event = opt_field(9);
+                if let Some(spec) = validate_relay_spec(RawSseRelayInput {
+                    method,
+                    url,
+                    headers,
+                    body,
+                    mode,
+                    idle_timeout_ms,
+                    token_event,
+                    done_event,
+                    done_data,
+                    error_event,
+                }) && host.is_sse_relay_authorized(&spec.target.host, spec.target.port)
+                {
+                    out.relay = Some(spec);
+                }
+            }
+            "WebSocketUpgrade" => {
+                let topics_val = heap.extract_case_field(types, eff_ty, eff_val, tag, 0);
+                let topics: Vec<String> = topics_val
+                    .as_list()
+                    .iter()
+                    .map(|v| v.as_text().to_string())
+                    .collect();
+                let to = heap
+                    .extract_case_field(types, eff_ty, eff_val, tag, 1)
+                    .as_text()
+                    .to_string();
+                let on_connect = case.fields.get(2).and_then(|f| {
+                    let v = heap.extract_case_field(types, eff_ty, eff_val, tag, 2);
+                    extract_option_text(heap, types, f.ty, &v)
+                });
+                let on_close = case.fields.get(3).and_then(|f| {
+                    let v = heap.extract_case_field(types, eff_ty, eff_val, tag, 3);
+                    extract_option_text(heap, types, f.ty, &v)
+                });
+                out.ws_upgrade = Some(WsUpgradeSpec {
+                    topics,
+                    to,
+                    on_connect,
+                    on_close,
+                });
+            }
+            "SpawnJob" => {
+                if out.jobs.len() >= MO_LIMIT_API_JOB_QUEUE as usize {
+                    continue;
+                }
+                let name = heap
+                    .extract_case_field(types, eff_ty, eff_val, tag, 0)
+                    .as_text()
+                    .to_string();
+                let payload = heap
+                    .extract_case_field(types, eff_ty, eff_val, tag, 1)
+                    .as_bytes()
+                    .to_vec();
+                out.jobs.push(QueuedJob { name, payload });
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+struct VmWireOutput {
+    status_code: i64,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+    effects: DecodedEffects,
+    is_mcp_route: bool,
+}
+
+#[cfg(unix)]
+fn run_vm_wire_dispatch(
     pool: &WorkerPool,
-    generation: &ApiGeneration,
-    worker: &WorkerCache,
+    cache: &mut Option<WorkerCache>,
     req: &ParsedHttpRequest,
     req_path: &str,
-    keep_alive: bool,
-    stream_opt: &mut Option<TcpStream>,
-) -> DispatchOutcome {
+    websocket_accept: Option<&str>,
+    stream_opt: &mut Option<ClientStream>,
+) -> Result<(Arc<ApiGeneration>, VmWireOutput), DispatchOutcome> {
+    let _dispatch_guard = pool.enter_dispatch();
+    let generation = pool.current_gen();
+
     let is_mcp_route = generation.mcp_paths.iter().any(|p| p == req_path);
     if is_mcp_route {
         if req.body.len() > MCP_MAX_BODY_BYTES {
             send_error_status_opt(stream_opt, 413, "payload_too_large");
-            return DispatchOutcome::Completed {
+            return Err(DispatchOutcome::Completed {
                 status: 413,
                 keep_alive: false,
-            };
+            });
         }
         if matches!(req.method.as_str(), "POST" | "DELETE")
             && let Some((_, sid)) = req
@@ -1990,33 +2674,41 @@ fn dispatch_vm_request(
             && !pool.has_mcp_session(sid.trim())
         {
             send_error_status_opt(stream_opt, 404, "session_not_found");
-            return DispatchOutcome::Completed {
+            return Err(DispatchOutcome::Completed {
                 status: 404,
                 keep_alive: false,
-            };
+            });
         }
     }
 
-    let websocket_accept = crate::websocket::accept_key(&req.method, &req.headers);
     if websocket_accept.is_some()
         && !crate::websocket::origin_allowed(&req.headers, generation.cors.as_deref())
     {
         send_error_status_opt(stream_opt, 403, "forbidden_origin");
-        return DispatchOutcome::Completed {
+        return Err(DispatchOutcome::Completed {
             status: 403,
             keep_alive: false,
-        };
+        });
     }
+
+    let Some(worker) = ensure_worker_cache(cache, &generation, pool.limits) else {
+        send_error_status_opt(stream_opt, 500, "internal_server_error");
+        return Err(DispatchOutcome::Completed {
+            status: 500,
+            keep_alive: false,
+        });
+    };
+
     let image = &worker.image;
     let env_vars = worker_env_vars(pool);
     let mut host = match HostContext::stdio_with_root(Vec::new(), env_vars, Some(&pool.data_dir)) {
         Ok(h) => h,
         Err(_) => {
             send_error_status_opt(stream_opt, 500, "internal_server_error");
-            return DispatchOutcome::Completed {
+            return Err(DispatchOutcome::Completed {
                 status: 500,
                 keep_alive: false,
-            };
+            });
         }
     };
     host.set_sqlite_pool(worker.sqlite_pool.clone());
@@ -2042,18 +2734,18 @@ fn dispatch_vm_request(
     let mut args = Vec::with_capacity(pcount);
     let Ok(m_val) = proc.heap().alloc_text(req.method.clone()) else {
         send_error_status_opt(stream_opt, 500, "internal_server_error");
-        return DispatchOutcome::Completed {
+        return Err(DispatchOutcome::Completed {
             status: 500,
             keep_alive: false,
-        };
+        });
     };
     args.push(m_val);
     let Ok(t_val) = proc.heap().alloc_text(req.target.clone()) else {
         send_error_status_opt(stream_opt, 500, "internal_server_error");
-        return DispatchOutcome::Completed {
+        return Err(DispatchOutcome::Completed {
             status: 500,
             keep_alive: false,
-        };
+        });
     };
     args.push(t_val);
 
@@ -2061,70 +2753,70 @@ fn dispatch_vm_request(
     let pair_ty = image.file().types.get(list_ty).parameters[0];
     let Some(pair_layout) = image.file().types.find_tuple_layout(pair_ty) else {
         send_error_status_opt(stream_opt, 500, "internal_server_error");
-        return DispatchOutcome::Completed {
+        return Err(DispatchOutcome::Completed {
             status: 500,
             keep_alive: false,
-        };
+        });
     };
     let mut hdr_items = VecDeque::with_capacity(req.headers.len());
     for (k, v) in &req.headers {
         let Ok(kv) = proc.heap().alloc_text(k.clone()) else {
             send_error_status_opt(stream_opt, 500, "internal_server_error");
-            return DispatchOutcome::Completed {
+            return Err(DispatchOutcome::Completed {
                 status: 500,
                 keep_alive: false,
-            };
+            });
         };
         let Ok(vv) = proc.heap().alloc_text(v.clone()) else {
             send_error_status_opt(stream_opt, 500, "internal_server_error");
-            return DispatchOutcome::Completed {
+            return Err(DispatchOutcome::Completed {
                 status: 500,
                 keep_alive: false,
-            };
+            });
         };
         let Ok(pair) = proc
             .heap()
             .construct(&image.file().types, pair_layout, vec![kv, vv])
         else {
             send_error_status_opt(stream_opt, 500, "internal_server_error");
-            return DispatchOutcome::Completed {
+            return Err(DispatchOutcome::Completed {
                 status: 500,
                 keep_alive: false,
-            };
+            });
         };
         hdr_items.push_back(pair);
     }
     let Ok(hdr_list) = proc.heap().alloc_list(hdr_items) else {
         send_error_status_opt(stream_opt, 500, "internal_server_error");
-        return DispatchOutcome::Completed {
+        return Err(DispatchOutcome::Completed {
             status: 500,
             keep_alive: false,
-        };
+        });
     };
     args.push(hdr_list);
 
     let Ok(body_val) = proc.heap().alloc_bytes(req.body.clone()) else {
         send_error_status_opt(stream_opt, 500, "internal_server_error");
-        return DispatchOutcome::Completed {
+        return Err(DispatchOutcome::Completed {
             status: 500,
             keep_alive: false,
-        };
+        });
     };
     args.push(body_val);
 
     if !append_capability_and_actor_args(
         &mut proc,
-        generation,
+        &generation,
         image,
         generation.wire_fn,
         4,
         &mut args,
     ) {
         send_error_status_opt(stream_opt, 500, "internal_server_error");
-        return DispatchOutcome::Completed {
+        return Err(DispatchOutcome::Completed {
             status: 500,
             keep_alive: false,
-        };
+        });
     }
 
     let (outcome, steps_used) = crate::call_with_budget_isolated(
@@ -2171,10 +2863,10 @@ fn dispatch_vm_request(
                 req.method, req_path, d.reason
             );
             send_error_status_opt(stream_opt, 500, "internal_server_error");
-            return DispatchOutcome::Completed {
+            return Err(DispatchOutcome::Completed {
                 status: 500,
                 keep_alive: false,
-            };
+            });
         }
     };
 
@@ -2183,9 +2875,24 @@ fn dispatch_vm_request(
         status_code = 500;
     }
     let res_headers_val = proc.heap().extract_field(&result, 1);
-    let res_body_val = proc.heap().extract_field(&result, 2);
-    let res_headers = res_headers_val.as_list();
-    let res_body = res_body_val.as_bytes();
+    let headers: Vec<(String, String)> = res_headers_val
+        .as_list()
+        .iter()
+        .map(|pair| {
+            (
+                proc.heap().extract_field(pair, 0).as_text().to_string(),
+                proc.heap().extract_field(pair, 1).as_text().to_string(),
+            )
+        })
+        .collect();
+    let body = proc.heap().extract_field(&result, 2).as_bytes().to_vec();
+    let effects = decode_response_effects(
+        image.file(),
+        proc.heap(),
+        proc.host(),
+        fn_def.result_type,
+        &result,
+    );
     if status_code >= 500 {
         finish_api_trace(
             pool,
@@ -2203,17 +2910,58 @@ fn dispatch_vm_request(
             },
         );
     }
+
+    Ok((
+        generation,
+        VmWireOutput {
+            status_code,
+            headers,
+            body,
+            effects,
+            is_mcp_route,
+        },
+    ))
+}
+
+#[cfg(unix)]
+fn dispatch_vm_request(
+    pool: &WorkerPool,
+    cache: &mut Option<WorkerCache>,
+    req: &ParsedHttpRequest,
+    req_path: &str,
+    keep_alive: bool,
+    trailing_buf: &mut Vec<u8>,
+    stream_opt: &mut Option<ClientStream>,
+) -> DispatchOutcome {
+    let websocket_accept = crate::websocket::accept_key(&req.method, &req.headers);
+    let (generation, vm_out) = match run_vm_wire_dispatch(
+        pool,
+        cache,
+        req,
+        req_path,
+        websocket_accept.as_deref(),
+        stream_opt,
+    ) {
+        Ok(ok) => ok,
+        Err(early) => return early,
+    };
+
+    let VmWireOutput {
+        status_code,
+        headers: res_headers,
+        body: res_body,
+        mut effects,
+        is_mcp_route,
+    } = vm_out;
+
     let is_head = req.method.eq_ignore_ascii_case("HEAD");
     let no_body = (100..200).contains(&status_code) || status_code == 204 || status_code == 304;
     let effective_ka = keep_alive && status_code < 500;
 
-    let mut subscribe_spec: Option<SseSubscribeSpec> = None;
-    let mut relay_spec: Option<SseRelaySpec> = None;
-    let mut publishes: Vec<SsePublishSpec> = Vec::new();
-    let mut websocket_to: Option<String> = None;
     let mut mcp_session_action: Option<String> = None;
     let mut mcp_session_close_id: Option<String> = None;
     let mut has_content_type = false;
+    let mut content_type_val: Option<String> = None;
     let mut has_cache_control = false;
     let mut has_accel_buffering = false;
 
@@ -2221,45 +2969,13 @@ fn dispatch_vm_request(
         "HTTP/1.1 {status_code} {}\r\n",
         status_reason_phrase(status_code)
     );
-    for pair in res_headers {
-        let name_val = proc.heap().extract_field(pair, 0);
-        let val_val = proc.heap().extract_field(pair, 1);
-        let name = name_val.as_text();
-        let val = val_val.as_text();
+    for (name, val) in &res_headers {
         if name.eq_ignore_ascii_case(MCP_OPEN_SESSION_HEADER) {
             mcp_session_action = Some(val.trim().to_string());
             continue;
         }
         if name.eq_ignore_ascii_case(MCP_SESSION_ID_HEADER) {
             mcp_session_close_id = Some(val.trim().to_string());
-            continue;
-        }
-        if name.eq_ignore_ascii_case(SSE_SUBSCRIBE_HEADER) {
-            if let Some(spec) = parse_subscribe_header(val) {
-                subscribe_spec = Some(spec);
-            }
-            continue;
-        }
-        if name.eq_ignore_ascii_case(WEBSOCKET_HEADER) {
-            websocket_to = Some(val.to_string());
-            continue;
-        }
-        if name.eq_ignore_ascii_case(SSE_RELAY_HEADER) {
-            if let Some(spec) = parse_relay_header(val)
-                && proc
-                    .host()
-                    .is_sse_relay_authorized(&spec.target.host, spec.target.port)
-            {
-                relay_spec = Some(spec);
-            }
-            continue;
-        }
-        if name.eq_ignore_ascii_case(SSE_PUBLISH_HEADER) {
-            if publishes.len() < MO_LIMIT_API_SSE_PUBLISH_PER_RESPONSE as usize
-                && let Some(ev) = parse_publish_header(val)
-            {
-                publishes.push(ev);
-            }
             continue;
         }
         if name.eq_ignore_ascii_case("content-length")
@@ -2270,6 +2986,7 @@ fn dispatch_vm_request(
         }
         if name.eq_ignore_ascii_case("content-type") {
             has_content_type = true;
+            content_type_val = Some(val.clone());
         } else if name.eq_ignore_ascii_case("cache-control") {
             has_cache_control = true;
         } else if name.eq_ignore_ascii_case("x-accel-buffering") {
@@ -2300,7 +3017,7 @@ fn dispatch_vm_request(
     }
 
     if status_code == 101
-        && let Some(to) = websocket_to
+        && let Some(ws) = effects.ws_upgrade.take()
     {
         let Some(stream) = stream_opt.take() else {
             return DispatchOutcome::Completed {
@@ -2308,17 +3025,35 @@ fn dispatch_vm_request(
                 keep_alive: false,
             };
         };
-        let topics = subscribe_spec.map(|spec| spec.topics).unwrap_or_default();
-        let outcome = upgrade_websocket(pool, req, stream, head, to, websocket_accept, topics);
+        let mut connect_hook = None;
+        let outcome = upgrade_websocket(
+            pool,
+            req,
+            stream,
+            head,
+            ws,
+            websocket_accept,
+            trailing_buf,
+            &mut connect_hook,
+        );
         if matches!(outcome, DispatchOutcome::UpgradedWebSocket { .. }) {
-            pool.sse_broker.publish(&publishes);
+            if !effects.publishes.is_empty() {
+                pool.sse_broker.publish(&effects.publishes);
+                pool.ws_hub.publish(&effects.publishes);
+            }
+            if !effects.jobs.is_empty() {
+                pool.enqueue_spawned_jobs(&generation, effects.jobs);
+            }
+            if let Some(hook) = connect_hook {
+                run_ws_connect_hook(pool, cache, hook.ws_id, &hook.path, &hook.base_headers);
+            }
         }
         return outcome;
     }
 
     if status_code == 200
         && !is_head
-        && let Some(sub_spec) = subscribe_spec
+        && let Some(sub_spec) = effects.subscribe.take()
     {
         if !has_content_type {
             head.push_str("Content-Type: text/event-stream; charset=utf-8\r\n");
@@ -2332,7 +3067,7 @@ fn dispatch_vm_request(
         head.push_str("Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
         let mut initial_wire = head.into_bytes();
         if !res_body.is_empty() {
-            initial_wire.extend_from_slice(&encode_http_chunk(res_body));
+            initial_wire.extend_from_slice(&encode_http_chunk(&res_body));
         }
         if let Some(stream) = stream_opt.take() {
             match pool
@@ -2340,8 +3075,12 @@ fn dispatch_vm_request(
                 .register_client(stream, initial_wire, sub_spec)
             {
                 Ok(()) => {
-                    if !publishes.is_empty() {
-                        pool.sse_broker.publish(&publishes);
+                    if !effects.publishes.is_empty() {
+                        pool.sse_broker.publish(&effects.publishes);
+                        pool.ws_hub.publish(&effects.publishes);
+                    }
+                    if !effects.jobs.is_empty() {
+                        pool.enqueue_spawned_jobs(&generation, effects.jobs);
                     }
                     return DispatchOutcome::UpgradedSse { status: 200 };
                 }
@@ -2369,7 +3108,7 @@ fn dispatch_vm_request(
 
     if status_code == 200
         && !is_head
-        && let Some(r_spec) = relay_spec
+        && let Some(r_spec) = effects.relay.take()
     {
         if !has_content_type {
             head.push_str("Content-Type: text/event-stream; charset=utf-8\r\n");
@@ -2383,13 +3122,17 @@ fn dispatch_vm_request(
         head.push_str("Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
         let mut initial_wire = head.into_bytes();
         if !res_body.is_empty() {
-            initial_wire.extend_from_slice(&encode_http_chunk(res_body));
+            initial_wire.extend_from_slice(&encode_http_chunk(&res_body));
         }
         if let Some(stream) = stream_opt.take() {
             match pool.sse_relay.spawn(stream, initial_wire, r_spec) {
                 Ok(()) => {
-                    if !publishes.is_empty() {
-                        pool.sse_broker.publish(&publishes);
+                    if !effects.publishes.is_empty() {
+                        pool.sse_broker.publish(&effects.publishes);
+                        pool.ws_hub.publish(&effects.publishes);
+                    }
+                    if !effects.jobs.is_empty() {
+                        pool.enqueue_spawned_jobs(&generation, effects.jobs);
                     }
                     return DispatchOutcome::UpgradedSse { status: 200 };
                 }
@@ -2421,10 +3164,6 @@ fn dispatch_vm_request(
         };
     }
 
-    if status_allows_sse_publish(status_code) && !publishes.is_empty() {
-        pool.sse_broker.publish(&publishes);
-    }
-
     let conn_val = if effective_ka { "keep-alive" } else { "close" };
     if no_body {
         head.push_str(&format!("Connection: {conn_val}\r\n\r\n"));
@@ -2436,17 +3175,34 @@ fn dispatch_vm_request(
     }
 
     let Some(stream) = stream_opt.as_mut() else {
+        if status_allows_sse_publish(status_code) && !effects.publishes.is_empty() {
+            pool.sse_broker.publish(&effects.publishes);
+            pool.ws_hub.publish(&effects.publishes);
+        }
+        if (200..400).contains(&status_code) && !effects.jobs.is_empty() {
+            pool.enqueue_spawned_jobs(&generation, effects.jobs);
+        }
         return DispatchOutcome::Unsent {
             status: status_code as i32,
-            body: res_body.to_vec(),
+            content_type: content_type_val,
+            body: res_body,
         };
     };
     let mut sent = stream.write_all(head.as_bytes()).is_ok();
     if sent && !no_body && !is_head && !res_body.is_empty() {
-        sent = stream.write_all(res_body).is_ok();
+        sent = stream.write_all(&res_body).is_ok();
     }
     if sent {
         sent = stream.flush().is_ok();
+    }
+    if sent {
+        if status_allows_sse_publish(status_code) && !effects.publishes.is_empty() {
+            pool.sse_broker.publish(&effects.publishes);
+            pool.ws_hub.publish(&effects.publishes);
+        }
+        if (200..400).contains(&status_code) && !effects.jobs.is_empty() {
+            pool.enqueue_spawned_jobs(&generation, effects.jobs);
+        }
     }
     DispatchOutcome::Completed {
         status: status_code as i32,
@@ -2455,23 +3211,45 @@ fn dispatch_vm_request(
 }
 
 #[cfg(unix)]
+struct WsConnectHook {
+    ws_id: u64,
+    path: String,
+    base_headers: Vec<(String, String)>,
+}
+
+#[cfg(unix)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "validates and activates an upgraded WebSocket stream in ws_hub"
+)]
 fn upgrade_websocket(
     pool: &WorkerPool,
     req: &ParsedHttpRequest,
-    mut stream: TcpStream,
+    mut stream: ClientStream,
     head: String,
-    to: String,
+    ws: WsUpgradeSpec,
     accept: Option<String>,
-    topics: Vec<String>,
+    trailing_buf: &mut Vec<u8>,
+    connect_hook_out: &mut Option<WsConnectHook>,
 ) -> DispatchOutcome {
-    let refuse = |stream: &mut TcpStream, status: i32, wire: &[u8]| {
+    let refuse = |stream: &mut ClientStream, status: i32, wire: &[u8]| {
         let _ = stream.write_all(wire);
+        let _ = stream.flush();
         DispatchOutcome::Completed {
             status,
             keep_alive: false,
         }
     };
-    if !to.starts_with('/') || to.bytes().any(|b| b.is_ascii_control() || b == b' ') {
+    if !crate::websocket::valid_route_target(&ws.to)
+        || ws
+            .on_connect
+            .as_deref()
+            .is_some_and(|p| !crate::websocket::valid_route_target(p))
+        || ws
+            .on_close
+            .as_deref()
+            .is_some_and(|p| !crate::websocket::valid_route_target(p))
+    {
         return refuse(
             &mut stream,
             500,
@@ -2485,36 +3263,49 @@ fn upgrade_websocket(
             b"HTTP/1.1 426 Upgrade Required\r\nUpgrade: websocket\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         );
     };
-    let handshake = format!(
-        "{head}Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-    );
-    let registered = stream.try_clone().ok().and_then(|writer| {
-        pool.sse_broker
-            .register_websocket(writer, handshake.into_bytes(), topics)
-    });
-    let Some((id, alive)) = registered else {
+    let Some(reservation) = pool.ws_hub.try_reserve() else {
         return refuse(
             &mut stream,
             503,
             b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         );
     };
-    DispatchOutcome::UpgradedWebSocket {
-        stream,
-        socket: WebSocket {
-            id,
-            _alive: alive,
-            to,
-            headers: crate::websocket::message_headers(&req.headers),
-            partial: None,
-        },
+    let handshake = format!(
+        "{head}Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    if stream.write_all(handshake.as_bytes()).is_err() || stream.flush().is_err() {
+        return DispatchOutcome::Completed {
+            status: 500,
+            keep_alive: false,
+        };
     }
+    let base_hdrs = crate::websocket::base_headers(&req.headers);
+    let initial_trailing = std::mem::take(trailing_buf);
+    let has_on_connect = ws.on_connect.is_some();
+    let ws_id = pool.ws_hub.activate(
+        reservation,
+        stream,
+        ws.topics,
+        ws.to,
+        base_hdrs.clone(),
+        has_on_connect,
+        ws.on_close,
+        initial_trailing,
+    );
+    if let Some(connect_path) = ws.on_connect {
+        *connect_hook_out = Some(WsConnectHook {
+            ws_id,
+            path: connect_path,
+            base_headers: base_hdrs,
+        });
+    }
+    DispatchOutcome::UpgradedWebSocket { status: 101 }
 }
 
 #[cfg(unix)]
 fn park(pool: &WorkerPool, conn: HttpConn) {
     let _ = conn.stream.set_nonblocking(true);
-    pool.idle_parked
+    pool.keepalive_inbox
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(conn);
@@ -2545,85 +3336,132 @@ fn log_request(pool: &WorkerPool, method: &str, path: &str, status: i32, elapsed
 }
 
 #[cfg(unix)]
-fn answer_message(
+fn run_ws_connect_hook(
     pool: &WorkerPool,
     cache: &mut Option<WorkerCache>,
-    socket: &WebSocket,
-    message: Vec<u8>,
-) -> Vec<u8> {
+    ws_id: u64,
+    connect_path: &str,
+    base_headers: &[(String, String)],
+) {
     let start = Instant::now();
     let req = ParsedHttpRequest {
         method: "POST".to_string(),
-        target: socket.to.clone(),
+        target: connect_path.to_string(),
         http_1_1: true,
-        headers: socket.headers.clone(),
-        body: message,
+        headers: base_headers.to_vec(),
+        body: Vec::new(),
     };
     let path = req.target.split('?').next().unwrap_or(&req.target);
-    let outcome = {
-        let _dispatch_guard = pool.enter_dispatch();
-        let generation = pool.current_gen();
-        ensure_worker_cache(cache, &generation, pool.limits).map(|worker| {
-            dispatch_vm_request(pool, &generation, worker, &req, path, false, &mut None)
-        })
-    };
-    let (status, body) = match outcome {
-        Some(DispatchOutcome::Unsent { status, body }) => (status, body),
-        _ => (500, b"{\"error\":\"internal_server_error\"}".to_vec()),
+    let mut dummy_buf = Vec::new();
+    let outcome = dispatch_vm_request(pool, cache, &req, path, false, &mut dummy_buf, &mut None);
+    let (status, content_type, body) = match outcome {
+        DispatchOutcome::Unsent {
+            status,
+            content_type,
+            body,
+        } => (status, content_type, body),
+        _ => (500, None, Vec::new()),
     };
     log_request(pool, "WS", path, status, start.elapsed());
-    body
+    let next_task = if status >= 500 {
+        pool.ws_hub.finish_dispatch(ws_id, None, Some(1011))
+    } else {
+        match encode_reply_frame(content_type.as_deref(), &body) {
+            Ok(frame_opt) => pool.ws_hub.finish_dispatch(ws_id, frame_opt, None),
+            Err(code) => pool.ws_hub.finish_dispatch(ws_id, None, Some(code)),
+        }
+    };
+    if let Some(next) = next_task {
+        run_ws_worker_task(pool, cache, next);
+    }
 }
 
 #[cfg(unix)]
-fn serve_websocket(pool: &WorkerPool, cache: &mut Option<WorkerCache>, mut conn: HttpConn) {
-    let Some(mut socket) = conn.websocket.take() else {
-        return;
-    };
-    let _ = conn.stream.set_nonblocking(true);
-    let mut chunk = [0u8; 16 << 10];
-    match conn.stream.read(&mut chunk) {
-        Ok(0) => return,
-        Ok(n) => conn.buf.extend_from_slice(&chunk[..n]),
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-            ) => {}
-        Err(_) => return,
-    }
-    while let Some(step) = socket.step(&mut conn.buf) {
-        let (frame, finish) = match step {
-            Step::Nothing => continue,
-            Step::Send(frame) => (frame, false),
-            Step::Close(code) => (crate::websocket::close_frame(code), true),
-            Step::Message(message) => match answer_message(pool, cache, &socket, message) {
-                body if body.is_empty() => continue,
-                body if body.len() > MO_LIMIT_API_WS_MESSAGE_BYTES as usize => {
-                    (crate::websocket::close_frame(1011), true)
+fn run_ws_worker_task(pool: &WorkerPool, cache: &mut Option<WorkerCache>, mut task: WsWorkerTask) {
+    loop {
+        match task {
+            WsWorkerTask::Message {
+                ws_id,
+                to,
+                headers,
+                payload,
+                is_binary,
+            } => {
+                let start = Instant::now();
+                let req = ParsedHttpRequest {
+                    method: "POST".to_string(),
+                    target: to,
+                    http_1_1: true,
+                    headers: crate::websocket::message_headers(&headers, is_binary),
+                    body: payload,
+                };
+                let path = req.target.split('?').next().unwrap_or(&req.target);
+                let mut dummy_buf = Vec::new();
+                let outcome =
+                    dispatch_vm_request(pool, cache, &req, path, false, &mut dummy_buf, &mut None);
+                let (status, content_type, body) = match outcome {
+                    DispatchOutcome::Unsent {
+                        status,
+                        content_type,
+                        body,
+                    } => (status, content_type, body),
+                    _ => (
+                        500,
+                        Some("application/json".to_string()),
+                        b"{\"error\":\"internal_server_error\"}".to_vec(),
+                    ),
+                };
+                log_request(pool, "WS", path, status, start.elapsed());
+                let next_task = match encode_reply_frame(content_type.as_deref(), &body) {
+                    Ok(frame_opt) => pool.ws_hub.finish_dispatch(ws_id, frame_opt, None),
+                    Err(code) => pool.ws_hub.finish_dispatch(ws_id, None, Some(code)),
+                };
+                if let Some(next) = next_task {
+                    task = next;
+                } else {
+                    break;
                 }
-                body => {
-                    let opcode = match std::str::from_utf8(&body) {
-                        Ok(_) => crate::websocket::TEXT,
-                        Err(_) => crate::websocket::BINARY,
-                    };
-                    (crate::websocket::frame(opcode, &body), false)
-                }
-            },
-        };
-        if !pool.sse_broker.send_to(socket.id, frame, finish) || finish {
-            return;
+            }
+            WsWorkerTask::Close {
+                path: close_path,
+                mut headers,
+                code,
+            } => {
+                let start = Instant::now();
+                headers.push(("Content-Type".to_string(), "application/json".to_string()));
+                let req = ParsedHttpRequest {
+                    method: "POST".to_string(),
+                    target: close_path,
+                    http_1_1: true,
+                    headers,
+                    body: format!("{{\"code\":{code}}}").into_bytes(),
+                };
+                let path = req.target.split('?').next().unwrap_or(&req.target);
+                let mut dummy_buf = Vec::new();
+                let outcome =
+                    dispatch_vm_request(pool, cache, &req, path, false, &mut dummy_buf, &mut None);
+                let status = match outcome {
+                    DispatchOutcome::Unsent { status, .. }
+                    | DispatchOutcome::Completed { status, .. } => status,
+                    DispatchOutcome::UpgradedSse { status }
+                    | DispatchOutcome::UpgradedWebSocket { status } => status,
+                };
+                log_request(pool, "WS", path, status, start.elapsed());
+                break;
+            }
         }
     }
-    conn.websocket = Some(socket);
-    conn.idle_deadline = Instant::now() + Duration::from_micros(MO_LIMIT_API_WS_IDLE_US);
-    park(pool, conn);
 }
 
 #[cfg(unix)]
 fn serve_connection(pool: &WorkerPool, cache: &mut Option<WorkerCache>, mut conn: HttpConn) {
-    if conn.websocket.is_some() {
-        return serve_websocket(pool, cache, conn);
+    if conn.stream.needs_handshake()
+        && conn
+            .stream
+            .complete_handshake(Duration::from_micros(MO_LIMIT_API_TLS_HANDSHAKE_US))
+            .is_err()
+    {
+        return;
     }
     let _ = conn.stream.set_nonblocking(false);
     let _ = conn
@@ -2726,49 +3564,24 @@ fn serve_connection(pool: &WorkerPool, cache: &mut Option<WorkerCache>, mut conn
                         keep_alive: io_ok && keep_alive,
                     }
                 } else {
-                    let _dispatch_guard = pool.enter_dispatch();
-                    let generation = pool.current_gen();
-                    if let Some(worker) = ensure_worker_cache(cache, &generation, pool.limits) {
-                        dispatch_vm_request(
-                            pool,
-                            &generation,
-                            worker,
-                            &req,
-                            req_path,
-                            keep_alive,
-                            &mut stream_opt,
-                        )
-                    } else {
-                        send_error_status_opt(&mut stream_opt, 500, "internal_server_error");
-                        DispatchOutcome::Completed {
-                            status: 500,
-                            keep_alive: false,
-                        }
-                    }
+                    dispatch_vm_request(
+                        pool,
+                        cache,
+                        &req,
+                        req_path,
+                        keep_alive,
+                        &mut buf,
+                        &mut stream_opt,
+                    )
                 }
             }
         };
 
         let (status, cont) = match outcome {
             DispatchOutcome::Completed { status, keep_alive } => (status, keep_alive),
-            DispatchOutcome::UpgradedSse { status } | DispatchOutcome::Unsent { status, .. } => {
-                (status, false)
-            }
-            DispatchOutcome::UpgradedWebSocket { stream, socket } => {
-                log_request(pool, &req.method, req_path, 101, start.elapsed());
-                return serve_websocket(
-                    pool,
-                    cache,
-                    HttpConn {
-                        stream,
-                        peer_ip,
-                        buf,
-                        req_idx: 0,
-                        idle_deadline: Instant::now(),
-                        websocket: Some(socket),
-                    },
-                );
-            }
+            DispatchOutcome::UpgradedSse { status }
+            | DispatchOutcome::UpgradedWebSocket { status }
+            | DispatchOutcome::Unsent { status, .. } => (status, false),
         };
 
         log_request(pool, &req.method, req_path, status, start.elapsed());
@@ -2791,7 +3604,6 @@ fn serve_connection(pool: &WorkerPool, cache: &mut Option<WorkerCache>, mut conn
                         req_idx: req_idx + 1,
                         idle_deadline: Instant::now()
                             + Duration::from_micros(MO_LIMIT_API_KEEPALIVE_IDLE_US),
-                        websocket: None,
                     },
                 );
             }
@@ -2801,11 +3613,12 @@ fn serve_connection(pool: &WorkerPool, cache: &mut Option<WorkerCache>, mut conn
 }
 
 #[cfg(unix)]
-fn run_job(
+fn run_job_with_payload(
     pool: &WorkerPool,
     worker: &WorkerCache,
     generation: &ApiGeneration,
     name: &str,
+    payload: &[u8],
 ) -> Result<(), (&'static str, String)> {
     let start = Instant::now();
     let defect = |reason: &str| ("defect", reason.to_string());
@@ -2815,13 +3628,13 @@ fn run_job(
                 .map_err(|_| defect("the data folder can't be opened"))?;
         host.set_sqlite_pool(worker.sqlite_pool.clone());
         let mut proc = Process::new(&worker.image, pool.limits, host);
-        let (Ok(job), Ok(payload)) = (
+        let (Ok(job), Ok(payload_val)) = (
             proc.heap().alloc_text(name.to_string()),
-            proc.heap().alloc_text("null".to_string()),
+            proc.heap().alloc_bytes(payload.to_vec()),
         ) else {
             return Err(defect("out of memory"));
         };
-        let mut args = vec![job, payload];
+        let mut args = vec![job, payload_val];
         if !append_capability_and_actor_args(
             &mut proc,
             generation,
@@ -2863,13 +3676,41 @@ fn run_job(
 }
 
 #[cfg(unix)]
+fn run_spawned_job(pool: &WorkerPool, cache: &mut Option<WorkerCache>, job: QueuedJob) {
+    let _dispatch_guard = pool.enter_dispatch();
+    let generation = pool.current_gen();
+    let eligible = generation
+        .jobs
+        .iter()
+        .any(|jm| jm.name == job.name && !jm.has_schedule && !jm.on_start);
+    if !eligible {
+        return;
+    }
+    if let Some(worker) = ensure_worker_cache(cache, &generation, pool.limits) {
+        let _ = run_job_with_payload(pool, worker, &generation, &job.name, &job.payload);
+    }
+}
+
+#[cfg(unix)]
+fn run_start_jobs_quiesced(pool: &WorkerPool, generation: &ApiGeneration) -> Result<(), String> {
+    let mut cache = None;
+    for job in generation.jobs.iter().filter(|job| job.on_start) {
+        let worker = ensure_worker_cache(&mut cache, generation, pool.limits)
+            .ok_or("the compiled program can't be loaded")?;
+        run_job_with_payload(pool, worker, generation, &job.name, b"null")
+            .map_err(|(_, reason)| format!("job {} failed at start: {reason}", job.name))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 fn run_start_jobs(pool: &WorkerPool, generation: &ApiGeneration) -> Result<(), String> {
     let mut cache = None;
     for job in generation.jobs.iter().filter(|job| job.on_start) {
         let _dispatch_guard = pool.enter_dispatch();
         let worker = ensure_worker_cache(&mut cache, generation, pool.limits)
             .ok_or("the compiled program can't be loaded")?;
-        run_job(pool, worker, generation, &job.name)
+        run_job_with_payload(pool, worker, generation, &job.name, b"null")
             .map_err(|(_, reason)| format!("job {} failed at start: {reason}", job.name))?;
     }
     Ok(())
@@ -2915,14 +3756,18 @@ fn job_worker_main(pool: Arc<WorkerPool>) {
                         break;
                     }
                     if Instant::now() >= *next_due {
-                        let _ = run_job(&pool, worker, &generation, name);
+                        let _ = run_job_with_payload(&pool, worker, &generation, name, b"null");
                         *next_due = Instant::now() + Duration::from_micros(*interval_us);
                     }
                 }
             }
         }
 
-        let mut wait = Duration::from_micros(MO_LIMIT_API_JOB_POLL_US);
+        let mut wait = if schedules.is_empty() {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_micros(MO_LIMIT_API_JOB_POLL_US)
+        };
         let now = Instant::now();
         for (_, _, due) in &schedules {
             let rem = due.saturating_duration_since(now);
@@ -2934,9 +3779,42 @@ fn job_worker_main(pool: Arc<WorkerPool>) {
             .queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !guard.1 && !pool.is_stopping() {
+        if !guard.stopping && !pool.is_stopping() {
             let _ = pool.job_cv.wait_timeout(guard, wait);
         }
+    }
+}
+
+#[cfg(unix)]
+enum WorkerItem {
+    Conn(HttpConn),
+    Ws(WsWorkerTask),
+    Job(QueuedJob),
+}
+
+#[cfg(unix)]
+fn next_worker_item(pool: &WorkerPool) -> Option<WorkerItem> {
+    let mut guard = pool
+        .queue
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    loop {
+        if guard.stopping {
+            return None;
+        }
+        if let Some(conn) = guard.conns.pop_front() {
+            return Some(WorkerItem::Conn(conn));
+        }
+        if let Some(ws) = guard.ws_tasks.pop_front() {
+            return Some(WorkerItem::Ws(ws));
+        }
+        if let Some(job) = pool.try_pop_queued_job() {
+            return Some(WorkerItem::Job(job));
+        }
+        guard = pool
+            .queue_cv
+            .wait(guard)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
     }
 }
 
@@ -2952,17 +3830,21 @@ fn shutdown_pool_and_threads(
             .queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        g.1 = true;
+        g.stopping = true;
+        g.conns.clear();
+        g.ws_tasks.clear();
         pool.queue_cv.notify_all();
         pool.job_cv.notify_all();
     }
     {
-        let mut parked = pool
-            .idle_parked
+        let mut inbox = pool
+            .keepalive_inbox
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        parked.clear();
+        inbox.clear();
+        pool.keepalive_count.store(0, Ordering::Relaxed);
     }
+    pool.ws_hub.shutdown();
     pool.sse_broker.shutdown();
     pool.sse_relay.shutdown();
     for h in worker_handles {
@@ -2971,6 +3853,125 @@ fn shutdown_pool_and_threads(
     if let Some(jh) = job_handle {
         let _ = jh.join();
     }
+}
+
+#[cfg(unix)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "coordinates store resolution and startup across declared durable actors"
+)]
+fn start_durable_hosts_with_io(
+    data_dir: &Path,
+    library: Option<&Path>,
+    limits: Limits,
+    cfg: &DurableHostSettings,
+    specs: &[DurableActorSpec],
+    durable_bundle: Option<&(Vec<u8>, [u8; 32])>,
+    upgrade: bool,
+    adopt: bool,
+    migration: Option<&str>,
+    output: &mut dyn Write,
+    errors: &mut dyn Write,
+) -> Result<BTreeMap<u32, Arc<DurableActorHost>>, i32> {
+    let mut hosts = BTreeMap::new();
+    if specs.is_empty() {
+        return Ok(hosts);
+    }
+    let store_pairs: Vec<(u32, String)> = specs
+        .iter()
+        .map(|s| (s.svc_idx, s.actor_name.clone()))
+        .collect();
+    let store_layout = match resolve_durable_actor_stores(data_dir, &store_pairs) {
+        Ok(v) => v,
+        Err(msg) => {
+            return Err(report_start_error(errors, &format!("mo serve: {msg}")));
+        }
+    };
+    let multi_durable = store_layout.len() > 1;
+    for (svc_idx, actor_name, db_path) in store_layout {
+        let module_name = specs
+            .iter()
+            .find(|s| s.svc_idx == svc_idx)
+            .map_or_else(|| actor_name.clone(), |s| s.module_name.clone());
+        let actor_selector = multi_durable.then(|| actor_name.clone());
+        let host = match DurableActorHost::start(
+            DurableActorStartConfig {
+                bundle_spec: crate::serve::OwnedDurableBundleSpec {
+                    candidate: durable_bundle.cloned(),
+                    actor: actor_selector.clone(),
+                    db_path,
+                    library: library.map(Path::to_path_buf),
+                    upgrade,
+                    adopt,
+                    migration: migration.map(str::to_string),
+                    unconfined: cfg.unconfined,
+                    limits,
+                    executable: cfg.executable.clone(),
+                    build_digest: cfg.build_digest,
+                    now_monotonic_us: 0,
+                },
+                actor_name,
+                module_name,
+                upgrade_actor_selector: actor_selector,
+                descriptor: svc_idx,
+                authorities: cfg.authorities.clone(),
+                upgrade_sync: Some(Arc::clone(&cfg.upgrade_sync)),
+                on_stop_wake: Some(Arc::clone(&cfg.on_stop_wake)),
+            },
+            output,
+            errors,
+        ) {
+            Ok(h) => h,
+            Err(rc) => {
+                for h in hosts.values() {
+                    h.shutdown();
+                }
+                return Err(rc);
+            }
+        };
+        hosts.insert(svc_idx, host);
+    }
+    Ok(hosts)
+}
+
+#[cfg(unix)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "starts or upgrades durable actor stores into isolated diagnostic buffers during reload"
+)]
+fn start_durable_hosts(
+    data_dir: &Path,
+    library: Option<&Path>,
+    limits: Limits,
+    cfg: &DurableHostSettings,
+    specs: &[DurableActorSpec],
+    durable_bundle: Option<&(Vec<u8>, [u8; 32])>,
+    upgrade: bool,
+    adopt: bool,
+) -> Result<BTreeMap<u32, Arc<DurableActorHost>>, String> {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    start_durable_hosts_with_io(
+        data_dir,
+        library,
+        limits,
+        cfg,
+        specs,
+        durable_bundle,
+        upgrade,
+        adopt,
+        None,
+        &mut out,
+        &mut err,
+    )
+    .map_err(|_| {
+        let msg = String::from_utf8_lossy(&err).trim().to_string();
+        if msg.is_empty() {
+            "durable actor upgrade failed".to_string()
+        } else {
+            msg
+        }
+    })
 }
 
 /// Runs an HTTP/1.1 `api` server (`src/tools/api-server.c:mo_serve_maybe_api`), backing any
@@ -3043,7 +4044,8 @@ pub fn run_serve_api(
             (None, None)
         };
 
-    let (mut initial_gen, mut watched) = match compile_api_generation(ApiCompileSpec {
+    // Phase A: lock-free compilation before opening any socket, SQLite store, or live actor.
+    let (artifact, mut watched) = match compile_api_artifact(ApiCompileSpec {
         entry_file: opts.entry_file.map(<[u8]>::to_vec),
         bundle_bytes: recorded_bundle,
         compile_context: recorded_context,
@@ -3051,9 +4053,6 @@ pub fn run_serve_api(
         limits: opts.limits,
         gen_id: 1,
         collect_watch: opts.watch && opts.entry_file.is_some(),
-        initial_states: Vec::new(),
-        existing_durable: BTreeMap::new(),
-        update_durable_descriptors: true,
     }) {
         Ok(v) => v,
         Err((st, msg, _)) => {
@@ -3063,17 +4062,14 @@ pub fn run_serve_api(
         }
     };
 
-    let tls = match opts
-        .tls
-        .map(|(cert, key)| crate::tls_front::TlsFront::load(cert, key))
-    {
+    let tls = match opts.tls.map(|(cert, key)| TlsServerConfig::load(cert, key)) {
         Some(Err(reason)) => {
             return report_start_error(
                 errors,
                 &format!("mo serve can't use the TLS certificate or key: {reason}"),
             );
         }
-        Some(Ok(front)) => Some(front),
+        Some(Ok(cfg)) => Some(cfg),
         None => None,
     };
 
@@ -3093,7 +4089,7 @@ pub fn run_serve_api(
             "mo serve: --inspector requires a loopback --bind address (127.0.0.1 or ::1); use --admin-socket in production",
         );
     }
-    let requested_port = opts.port.unwrap_or(initial_gen.default_port);
+    let requested_port = opts.port.unwrap_or(artifact.default_port);
     let listener = match TcpListener::bind(SocketAddr::new(ip, requested_port)) {
         Ok(l) => l,
         Err(e) => {
@@ -3126,98 +4122,64 @@ pub fn run_serve_api(
     let wake_write = Arc::new(wake_write);
     let upgrade_sync = Arc::new(PoolUpgradeSync::new());
 
-    if !initial_gen.durable_specs.is_empty() {
-        let candidate_bundle = if let Some(entry_raw) = opts.entry_file {
-            let mut b_sources = SourceMap::new();
-            let mut b_diags = DiagBag::new();
-            match bundle_from_path_opts(
-                entry_raw,
-                opts.library,
-                true,
-                false,
-                &mut b_diags,
-                &mut b_sources,
-            ) {
-                Some(pair) => Some(pair),
-                None => {
-                    let _ = write_diags_text(&b_sources, &mut b_diags, errors);
-                    return 1;
-                }
-            }
-        } else {
-            None
-        };
-
-        let store_pairs: Vec<(u32, String)> = initial_gen
-            .durable_specs
-            .iter()
-            .map(|s| (s.svc_idx, s.actor_name.clone()))
-            .collect();
-        let store_layout = match resolve_durable_actor_stores(data_dir, &store_pairs) {
-            Ok(v) => v,
-            Err(msg) => return report_start_error(errors, &format!("mo serve: {msg}")),
-        };
-
-        let mut authorities = vec![
-            format!("127.0.0.1:{actual_port}"),
-            format!("localhost:{actual_port}"),
-        ];
-        if let Some(ah) = opts.allow_host {
-            authorities.push(ah.to_string());
-        }
-        let upgrade_sync_trait: Arc<dyn crate::protocol::server::UpgradeSync> =
-            Arc::clone(&upgrade_sync) as Arc<dyn crate::protocol::server::UpgradeSync>;
-        let wake_fd = Arc::clone(&wake_write);
-        let on_stop_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            wake_poller(&wake_fd);
-        });
-
-        let multi_durable = store_layout.len() > 1;
-        for (svc_idx, actor_name, db_path) in store_layout {
-            let module_name = initial_gen
-                .durable_specs
-                .iter()
-                .find(|s| s.svc_idx == svc_idx)
-                .map_or_else(|| actor_name.clone(), |s| s.module_name.clone());
-            let actor_selector = multi_durable.then(|| actor_name.clone());
-            let host = match DurableActorHost::start(
-                DurableActorStartConfig {
-                    bundle_spec: crate::serve::OwnedDurableBundleSpec {
-                        candidate: candidate_bundle.clone(),
-                        actor: actor_selector.clone(),
-                        db_path,
-                        library: opts.library.map(Path::to_path_buf),
-                        upgrade: opts.upgrade,
-                        adopt: opts.adopt,
-                        migration: opts.migration.map(str::to_string),
-                        unconfined: opts.unconfined,
-                        limits: opts.limits,
-                        executable: opts.executable.clone(),
-                        build_digest: opts.build_digest,
-                        now_monotonic_us: 0,
-                    },
-                    actor_name,
-                    module_name,
-                    upgrade_actor_selector: actor_selector,
-                    descriptor: svc_idx,
-                    authorities: authorities.clone(),
-                    upgrade_sync: Some(Arc::clone(&upgrade_sync_trait)),
-                    on_stop_wake: Some(Arc::clone(&on_stop_wake)),
-                },
-                output,
-                errors,
-            ) {
-                Ok(h) => h,
-                Err(rc) => {
-                    for h in initial_gen.durable_actors.values() {
-                        h.shutdown();
-                    }
-                    return rc;
-                }
-            };
-            initial_gen.durable_actors.insert(svc_idx, host);
-        }
+    let mut authorities = vec![
+        format!("127.0.0.1:{actual_port}"),
+        format!("localhost:{actual_port}"),
+    ];
+    if let Some(ah) = opts.allow_host {
+        authorities.push(ah.to_string());
     }
+    let wake_fd = Arc::clone(&wake_write);
+    let on_stop_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        wake_poller(&wake_fd);
+    });
+    let durable_cfg = DurableHostSettings {
+        authorities,
+        upgrade_sync: Arc::clone(&upgrade_sync) as Arc<dyn crate::protocol::server::UpgradeSync>,
+        on_stop_wake,
+        unconfined: opts.unconfined,
+        executable: opts.executable.clone(),
+        build_digest: opts.build_digest,
+    };
+
+    let initial_durable_actors = match start_durable_hosts_with_io(
+        data_dir,
+        opts.library,
+        opts.limits,
+        &durable_cfg,
+        &artifact.durable_specs,
+        artifact.durable_bundle.as_ref(),
+        opts.upgrade,
+        opts.adopt,
+        opts.migration,
+        output,
+        errors,
+    ) {
+        Ok(hosts) => hosts,
+        Err(rc) => return rc,
+    };
+
+    let initial_actors = if artifact.ephemeral_services.is_empty() {
+        None
+    } else {
+        match SharedActorRuntime::start_with_states(
+            Arc::clone(&artifact.wire),
+            opts.limits,
+            artifact.ephemeral_services.clone(),
+            Vec::new(),
+        ) {
+            Ok(rt) => Some(rt),
+            Err(err) => {
+                for h in initial_durable_actors.values() {
+                    h.shutdown();
+                }
+                return report_start_error(errors, &format!("mo serve did not start: {err}"));
+            }
+        }
+    };
+
+    let initial_gen =
+        ApiGeneration::from_artifact(artifact, initial_actors, initial_durable_actors);
 
     let mut req_limits = opts.limits;
     req_limits.heap_size = MO_LIMIT_API_REQUEST_HEAP as usize;
@@ -3226,22 +4188,55 @@ pub fn run_serve_api(
     let sse_broker = match SseBroker::default_broker() {
         Ok(b) => b,
         Err(e) => {
+            for h in initial_gen.durable_actors.values() {
+                h.shutdown();
+            }
             return report_start_error(
                 errors,
                 &format!("mo serve could not start SSE broker: {e}"),
             );
         }
     };
+    let ws_sink_pool: Arc<OnceLock<Weak<WorkerPool>>> = Arc::new(OnceLock::new());
+    let ws_sink_ref = Arc::clone(&ws_sink_pool);
+    let ws_hub = match WsHub::default_hub(Arc::new(move |task| {
+        if let Some(pool) = ws_sink_ref.get().and_then(Weak::upgrade) {
+            pool.enqueue_ws_task(task);
+        }
+    })) {
+        Ok(hub) => Arc::new(hub),
+        Err(e) => {
+            sse_broker.shutdown();
+            for h in initial_gen.durable_actors.values() {
+                h.shutdown();
+            }
+            return report_start_error(
+                errors,
+                &format!("mo serve could not start WebSocket hub: {e}"),
+            );
+        }
+    };
+
+    let (job_tx, job_rx) = std::sync::mpsc::sync_channel(MO_LIMIT_API_JOB_QUEUE as usize);
     let pool = Arc::new(WorkerPool {
         active_gen: Mutex::new(Arc::new(initial_gen)),
         dispatch_gate: DispatchGate::new(),
-        queue: Mutex::new((VecDeque::new(), false)),
-        idle_parked: Mutex::new(Vec::new()),
+        reload_mu: Mutex::new(()),
+        queue: Mutex::new(WorkerQueueState {
+            conns: VecDeque::new(),
+            ws_tasks: VecDeque::new(),
+            stopping: false,
+        }),
+        keepalive_inbox: Mutex::new(Vec::new()),
+        keepalive_count: AtomicUsize::new(0),
+        job_tx,
+        job_rx: Mutex::new(job_rx),
         wake_write,
         queue_cv: Condvar::new(),
         job_cv: Condvar::new(),
         sse_broker,
         sse_relay: SseRelayPool::default_pool(),
+        ws_hub,
         mcp_sessions: Mutex::new(VecDeque::new()),
         stopping: AtomicBool::new(false),
         data_dir: data_dir.to_path_buf(),
@@ -3249,6 +4244,7 @@ pub fn run_serve_api(
         bound_port: actual_port,
         library: opts.library.map(Path::to_path_buf),
         limits: req_limits,
+        durable_cfg: OnceLock::new(),
         log_mutex: Mutex::new(()),
         recent_traces: Mutex::new(VecDeque::new()),
         record_dir: opts.record_dir.map(Path::to_path_buf),
@@ -3257,9 +4253,17 @@ pub fn run_serve_api(
         inspector_enabled: opts.inspector,
         gen_counter: AtomicU64::new(1),
     });
+    let _ = ws_sink_pool.set(Arc::downgrade(&pool));
     let _ = upgrade_sync.pool.set(Arc::downgrade(&pool));
+    let _ = pool.durable_cfg.set(durable_cfg);
 
     if let Err(reason) = run_start_jobs(&pool, &pool.current_gen()) {
+        pool.ws_hub.shutdown();
+        pool.sse_broker.shutdown();
+        pool.sse_relay.shutdown();
+        for h in pool.current_gen().durable_actors.values() {
+            h.shutdown();
+        }
         return report_start_error(errors, &format!("mo serve did not start: {reason}"));
     }
 
@@ -3271,6 +4275,12 @@ pub fn run_serve_api(
         ) {
             Ok(h) => Some(h),
             Err(err) => {
+                pool.ws_hub.shutdown();
+                pool.sse_broker.shutdown();
+                pool.sse_relay.shutdown();
+                for h in pool.current_gen().durable_actors.values() {
+                    h.shutdown();
+                }
                 return report_start_error(errors, &format!("mo serve: {err}"));
             }
         }
@@ -3291,25 +4301,12 @@ pub fn run_serve_api(
             .stack_size(2 << 20)
             .spawn(move || {
                 let mut cache: Option<WorkerCache> = None;
-                loop {
-                    let stream = {
-                        let mut guard = p
-                            .queue
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        while guard.0.is_empty() && !guard.1 {
-                            guard = p
-                                .queue_cv
-                                .wait(guard)
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        }
-                        if let Some(s) = guard.0.pop_front() {
-                            s
-                        } else {
-                            break;
-                        }
-                    };
-                    serve_connection(&p, &mut cache, stream);
+                while let Some(item) = next_worker_item(&p) {
+                    match item {
+                        WorkerItem::Conn(conn) => serve_connection(&p, &mut cache, conn),
+                        WorkerItem::Ws(task) => run_ws_worker_task(&p, &mut cache, task),
+                        WorkerItem::Job(job) => run_spawned_job(&p, &mut cache, job),
+                    }
                 }
             })
         {
@@ -3353,26 +4350,21 @@ pub fn run_serve_api(
     }
 
     let mut next_watch = Instant::now() + Duration::from_micros(MO_LIMIT_API_WATCH_POLL_US);
-    let mut idle_conns: Vec<HttpConn> = Vec::new();
-    let queue_full = || {
-        let queued = pool
-            .queue
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        queued.0.len() >= MO_LIMIT_API_QUEUE as usize
-    };
+    let mut keepalive_conns: Vec<HttpConn> = Vec::new();
     let enqueue_conn = |conn: HttpConn| {
         let mut g = pool
             .queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if g.0.len() < MO_LIMIT_API_QUEUE as usize {
-            g.0.push_back(conn);
+        if g.conns.len() < MO_LIMIT_API_QUEUE as usize {
+            g.conns.push_back(conn);
             pool.queue_cv.notify_one();
         } else {
             drop(g);
             let mut s = conn.stream;
-            let _ = send_json_status(&mut s, 503, "service_unavailable", None, false, false);
+            if !s.needs_handshake() {
+                let _ = send_json_status(&mut s, 503, "service_unavailable", None, false, false);
+            }
         }
     };
 
@@ -3384,69 +4376,37 @@ pub fn run_serve_api(
         }
         {
             let mut parked = pool
-                .idle_parked
+                .keepalive_inbox
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if !parked.is_empty() {
-                idle_conns.append(&mut *parked);
+                keepalive_conns.append(&mut *parked);
             }
         }
         let now = Instant::now();
-        idle_conns.retain(|c| now < c.idle_deadline);
-        while idle_conns.len() > MO_LIMIT_API_KEEPALIVE_CONNS as usize {
-            if let Some((oldest_idx, _)) = idle_conns
+        keepalive_conns.retain(|c| now < c.idle_deadline);
+        while keepalive_conns.len() > MO_LIMIT_API_KEEPALIVE_CONNS as usize {
+            if let Some((oldest_idx, _)) = keepalive_conns
                 .iter()
                 .enumerate()
                 .min_by_key(|(_, c)| c.idle_deadline)
             {
-                idle_conns.swap_remove(oldest_idx);
+                keepalive_conns.swap_remove(oldest_idx);
             } else {
                 break;
             }
         }
+        pool.keepalive_count
+            .store(keepalive_conns.len(), Ordering::Relaxed);
 
         if opts.watch && now >= next_watch {
-            if watched.iter().any(WatchedFile::changed) {
-                let prev = pool.current_gen();
-                let exported = prev
-                    .actors
-                    .as_ref()
-                    .map(|rt| rt.export_states())
-                    .unwrap_or_default();
-                let existing_durable = WorkerPool::collect_existing_durable(&prev);
-                let next_id = pool.gen_counter.fetch_add(1, Ordering::Relaxed) + 1;
-                match compile_api_generation(ApiCompileSpec {
-                    entry_file: opts.entry_file.map(<[u8]>::to_vec),
-                    bundle_bytes: None,
-                    compile_context: None,
-                    library: opts.library.map(Path::to_path_buf),
-                    limits: opts.limits,
-                    gen_id: next_id,
-                    collect_watch: true,
-                    initial_states: exported,
-                    existing_durable,
-                    update_durable_descriptors: true,
-                })
-                .and_then(|(next_gen, files)| {
-                    match run_start_jobs(&pool, &next_gen) {
-                        Ok(()) => Ok((next_gen, files)),
-                        Err(reason) => Err((
-                            1,
-                            format!("mo serve: reload refused: {reason}\n").into_bytes(),
-                            files,
-                        )),
-                    }
-                }) {
-                    Ok((next_gen, next_watch_files)) => {
-                        let start_jobs = !next_gen.jobs.is_empty();
-                        {
-                            let mut ag = pool
-                                .active_gen
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            *ag = Arc::new(next_gen);
-                        }
+            if watched.iter().any(WatchedFile::changed)
+                && let Some(entry_raw) = opts.entry_file
+            {
+                match pool.reload_from_spec(entry_raw, opts.library, true) {
+                    Ok((_, _, next_watch_files)) => {
                         watched = next_watch_files;
+                        let start_jobs = !pool.current_gen().jobs.is_empty();
                         if start_jobs && job_handle.is_none() {
                             let p = Arc::clone(&pool);
                             job_handle = std::thread::Builder::new()
@@ -3462,13 +4422,11 @@ pub fn run_serve_api(
                         let _ = writeln!(
                             errors,
                             "mo serve: reload: {}",
-                            opts.entry_file
-                                .map(|b| String::from_utf8_lossy(b).into_owned())
-                                .unwrap_or_else(|| "<recorded>".to_string())
+                            String::from_utf8_lossy(entry_raw)
                         );
                         let _ = errors.flush();
                     }
-                    Err((_, diag_bytes, next_files)) => {
+                    Err((diag_bytes, next_files)) => {
                         let _g = pool
                             .log_mutex
                             .lock()
@@ -3494,14 +4452,14 @@ pub fn run_serve_api(
         if opts.watch {
             poll_wait = poll_wait.min(next_watch.saturating_duration_since(now));
         }
-        for c in &idle_conns {
+        for c in &keepalive_conns {
             poll_wait = poll_wait.min(c.idle_deadline.saturating_duration_since(now));
         }
 
-        let mut pfds: Vec<PollFd<'_>> = Vec::with_capacity(2 + idle_conns.len());
+        let mut pfds: Vec<PollFd<'_>> = Vec::with_capacity(2 + keepalive_conns.len());
         pfds.push(PollFd::from_borrowed_fd(listener.as_fd(), PollFlags::IN));
         pfds.push(PollFd::from_borrowed_fd(wake_read.as_fd(), PollFlags::IN));
-        for c in &idle_conns {
+        for c in &keepalive_conns {
             pfds.push(PollFd::from_borrowed_fd(c.stream.as_fd(), PollFlags::IN));
         }
 
@@ -3536,16 +4494,16 @@ pub fn run_serve_api(
         if listener_ready {
             loop {
                 match listener.accept() {
-                    Ok((stream, _)) => {
-                        let _ = stream.set_nodelay(true);
-                        let _ = stream.set_nonblocking(false);
-                        let peer_ip = stream.peer_addr().ok().map(|addr| addr.ip().to_string());
+                    Ok((tcp, _)) => {
+                        let _ = tcp.set_nodelay(true);
+                        let _ = tcp.set_nonblocking(false);
+                        let peer_ip = tcp.peer_addr().ok().map(|addr| addr.ip().to_string());
                         let stream = match &tls {
-                            Some(front) => match front.accept(stream) {
-                                Some(plain) => plain,
+                            Some(cfg) => match cfg.wrap_stream(tcp) {
+                                Some(s) => s,
                                 None => continue,
                             },
-                            None => stream,
+                            None => ClientStream::Plain(tcp),
                         };
                         enqueue_conn(HttpConn {
                             stream,
@@ -3554,7 +4512,6 @@ pub fn run_serve_api(
                             req_idx: 0,
                             idle_deadline: Instant::now()
                                 + Duration::from_micros(MO_LIMIT_API_KEEPALIVE_IDLE_US),
-                            websocket: None,
                         });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -3564,35 +4521,37 @@ pub fn run_serve_api(
             }
         }
 
-        let mut peek_buf = [0u8; 1];
-        let mut waiting = false;
         for (idx, rev) in ready_conns.into_iter().rev() {
             if rev.intersects(PollFlags::ERR | PollFlags::NVAL) {
-                idle_conns.swap_remove(idx);
+                keepalive_conns.swap_remove(idx);
                 continue;
             }
-            match idle_conns[idx].stream.peek(&mut peek_buf) {
-                Ok(0) => {
-                    idle_conns.swap_remove(idx);
+            let max_drain = MO_LIMIT_API_HEADER_BYTES as usize + 64;
+            let read_res = {
+                let conn = &mut keepalive_conns[idx];
+                conn.stream.read_nonblocking_drain(&mut conn.buf, max_drain)
+            };
+            match read_res {
+                Ok((_, eof)) => {
+                    if !keepalive_conns[idx].buf.is_empty() {
+                        let conn = keepalive_conns.swap_remove(idx);
+                        let _ = conn.stream.set_nonblocking(false);
+                        enqueue_conn(conn);
+                    } else if eof {
+                        keepalive_conns.swap_remove(idx);
+                    }
                 }
-                Ok(_) if idle_conns[idx].websocket.is_some() && queue_full() => waiting = true,
-                Ok(_) => {
-                    let conn = idle_conns.swap_remove(idx);
-                    let _ = conn.stream.set_nonblocking(false);
-                    enqueue_conn(conn);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(_) => {
-                    idle_conns.swap_remove(idx);
+                    keepalive_conns.swap_remove(idx);
                 }
             }
         }
-        if waiting {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        pool.keepalive_count
+            .store(keepalive_conns.len(), Ordering::Relaxed);
     }
 
-    idle_conns.clear();
+    keepalive_conns.clear();
+    pool.keepalive_count.store(0, Ordering::Relaxed);
 
     drop(listener);
     shutdown_pool_and_threads(&pool, worker_handles, job_handle);

@@ -14,40 +14,35 @@
 //!   ([`MO_LIMIT_API_SSE_KEEPALIVE_US`] in production).
 
 use std::collections::{HashMap, VecDeque};
+#[cfg(unix)]
 use std::io::Read as _;
-use std::net::{Shutdown, TcpStream};
+#[cfg(unix)]
 use std::os::fd::{AsFd, OwnedFd};
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use std::thread::{self, JoinHandle};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use mo_def::limits::MO_LIMIT_API_SSE_KEEPALIVE_US;
 use mo_def::limits::{
     MO_LIMIT_API_SSE_CLIENT_QUEUE, MO_LIMIT_API_SSE_CLIENTS, MO_LIMIT_API_SSE_EVENT_BYTES,
-    MO_LIMIT_API_SSE_HISTORY, MO_LIMIT_API_SSE_KEEPALIVE_US, MO_LIMIT_API_SSE_PUBLISH_PER_RESPONSE,
-    MO_LIMIT_API_SSE_TOPICS, MO_LIMIT_API_SSE_TOPICS_PER_CLIENT,
+    MO_LIMIT_API_SSE_HISTORY, MO_LIMIT_API_SSE_PUBLISH_PER_RESPONSE, MO_LIMIT_API_SSE_TOPICS,
+    MO_LIMIT_API_SSE_TOPICS_PER_CLIENT,
 };
+
+#[cfg(unix)]
+use crate::client_stream::ClientStream;
 
 #[cfg(unix)]
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 #[cfg(unix)]
 use rustix::io::Errno;
-#[cfg(unix)]
-use rustix::net::{SendFlags, send};
 
 #[cfg(unix)]
-const fn sse_send_flags() -> SendFlags {
-    #[cfg(target_os = "linux")]
-    {
-        SendFlags::NOSIGNAL.union(SendFlags::DONTWAIT)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        SendFlags::DONTWAIT
-    }
-}
-
-#[cfg(unix)]
-fn make_wake_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+pub(crate) fn make_wake_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     #[cfg(target_os = "linux")]
     {
         rustix::pipe::pipe_with(
@@ -68,27 +63,19 @@ fn make_wake_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     }
 }
 
-/// Internal response header stripped by `mo serve` to upgrade a `200 OK` response into a live SSE
-/// subscription managed by [`SseBroker`].
-pub(crate) const SSE_SUBSCRIBE_HEADER: &str = "x-mo-sse-subscribe";
-
-/// Internal repeatable response header stripped by `mo serve` to broadcast an SSE event across all
-/// open matching topic subscribers.
-pub(crate) const SSE_PUBLISH_HEADER: &str = "x-mo-sse-publish";
-
 const MAX_TOPIC_BYTES: usize = 256;
 const MAX_EVENT_NAME_BYTES: usize = 256;
 const MAX_JSON_DEPTH: usize = 16;
 const MAX_CLIENT_WRITE_BUF_BYTES: usize = (MO_LIMIT_API_SSE_EVENT_BYTES as usize) * 8;
 
-/// Parsed `X-Mo-Sse-Subscribe` directive extracted from an `api` route handler response.
+/// Validated `Api.Effect.SseSubscribe` directive extracted from `%api.wire`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SseSubscribeSpec {
     pub topics: Vec<String>,
     pub last_event_id: Option<String>,
 }
 
-/// Parsed `X-Mo-Sse-Publish` directive extracted from an `api` route handler response.
+/// Validated `Api.Effect.SsePublish` directive extracted from `%api.wire`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SsePublishSpec {
     pub topic: String,
@@ -102,21 +89,11 @@ pub(crate) fn sanitize_single_line(raw: &str) -> String {
         .collect()
 }
 
-/// Parses `{"topics":[...],"last_event_id":<string|null>}` from an internal `X-Mo-Sse-Subscribe`
-/// header value.
-pub(crate) fn parse_subscribe_header(raw: &str) -> Option<SseSubscribeSpec> {
-    let JsonValue::Object(obj) = parse_json(raw)? else {
-        return None;
-    };
+/// Validates and deduplicates topic strings for SSE/WebSocket subscriptions.
+pub(crate) fn normalize_topics(raw_topics: Vec<String>) -> Vec<String> {
     let mut topics = Vec::new();
-    let Some(JsonValue::Array(arr)) = find_json_field(&obj, "topics") else {
-        return None;
-    };
-    for item in arr {
-        let JsonValue::String(t) = item else {
-            continue;
-        };
-        let clean = sanitize_single_line(t).trim().to_string();
+    for t in raw_topics {
+        let clean = sanitize_single_line(&t).trim().to_string();
         if clean.is_empty() || clean.len() > MAX_TOPIC_BYTES {
             continue;
         }
@@ -127,63 +104,50 @@ pub(crate) fn parse_subscribe_header(raw: &str) -> Option<SseSubscribeSpec> {
             }
         }
     }
+    topics
+}
+
+/// Validates and normalizes decoded `Api.Effect.SseSubscribe` fields.
+pub(crate) fn validate_subscribe_spec(
+    raw_topics: Vec<String>,
+    last_event_id: Option<String>,
+) -> Option<SseSubscribeSpec> {
+    let topics = normalize_topics(raw_topics);
     if topics.is_empty() {
         return None;
     }
-
-    let last_event_id = match find_json_field(&obj, "last_event_id") {
-        Some(JsonValue::String(s)) => {
-            let clean = sanitize_single_line(s).trim().to_string();
-            if clean.is_empty() { None } else { Some(clean) }
-        }
-        _ => None,
-    };
-
+    let clean_id = last_event_id.and_then(|s| {
+        let clean = sanitize_single_line(&s).trim().to_string();
+        if clean.is_empty() { None } else { Some(clean) }
+    });
     Some(SseSubscribeSpec {
         topics,
-        last_event_id,
+        last_event_id: clean_id,
     })
 }
 
-/// Parses `{"topic":"...","event":<string|null>,"data":"..."}` from an internal
-/// `X-Mo-Sse-Publish` header value.
-pub(crate) fn parse_publish_header(raw: &str) -> Option<SsePublishSpec> {
-    let JsonValue::Object(obj) = parse_json(raw)? else {
-        return None;
-    };
-    let Some(JsonValue::String(topic_raw)) = find_json_field(&obj, "topic") else {
-        return None;
-    };
-    let topic = sanitize_single_line(topic_raw).trim().to_string();
+/// Validates and normalizes decoded `Api.Effect.SsePublish` fields.
+pub(crate) fn validate_publish_spec(
+    topic_raw: String,
+    event_raw: Option<String>,
+    data: String,
+) -> Option<SsePublishSpec> {
+    let topic = sanitize_single_line(&topic_raw).trim().to_string();
     if topic.is_empty() || topic.len() > MAX_TOPIC_BYTES {
         return None;
     }
-
-    let event = match find_json_field(&obj, "event") {
-        Some(JsonValue::String(ev_raw)) => {
-            let clean = sanitize_single_line(ev_raw).trim().to_string();
-            if clean.is_empty() || clean.len() > MAX_EVENT_NAME_BYTES {
-                None
-            } else {
-                Some(clean)
-            }
+    let event = event_raw.and_then(|ev| {
+        let clean = sanitize_single_line(&ev).trim().to_string();
+        if clean.is_empty() || clean.len() > MAX_EVENT_NAME_BYTES {
+            None
+        } else {
+            Some(clean)
         }
-        Some(JsonValue::Null) | None => None,
-        Some(_) => return None,
-    };
-
-    let Some(JsonValue::String(data_raw)) = find_json_field(&obj, "data") else {
-        return None;
-    };
-    if data_raw.len() > MO_LIMIT_API_SSE_EVENT_BYTES as usize {
+    });
+    if data.len() > MO_LIMIT_API_SSE_EVENT_BYTES as usize {
         return None;
     }
-
-    Some(SsePublishSpec {
-        topic,
-        event,
-        data: data_raw.clone(),
-    })
+    Some(SsePublishSpec { topic, event, data })
 }
 
 /// Encodes `payload` as a single HTTP/1.1 `Transfer-Encoding: chunked` frame.
@@ -242,23 +206,23 @@ struct SubscriberMailbox {
     topics: Vec<String>,
     queue: VecDeque<Vec<u8>>,
     closed: bool,
-    websocket: bool,
-    finish: bool,
 }
 
+#[cfg(unix)]
 struct BrokerState {
     next_seq: u64,
     next_client_id: u64,
     touch_clock: u64,
     histories: HashMap<String, TopicHistory>,
     subscribers: HashMap<u64, SubscriberMailbox>,
-    new_streams: Vec<(u64, TcpStream, Option<Arc<()>>)>,
+    new_streams: Vec<(u64, ClientStream)>,
     stopping: bool,
     topic_capacity: usize,
     history_capacity: usize,
     client_capacity: usize,
 }
 
+#[cfg(unix)]
 impl BrokerState {
     fn new(topic_capacity: usize, history_capacity: usize, client_capacity: usize) -> Self {
         Self {
@@ -400,61 +364,14 @@ impl SseBroker {
         let _ = rustix::io::write(&self.wake_write, &[1u8]);
     }
 
-    /// Registers an upgraded SSE TCP connection with initial HTTP response wire bytes and catchup
+    /// Registers an upgraded SSE client stream with initial HTTP response wire bytes and catchup
     /// replay based on `spec.last_event_id`. Returns `Err(stream)` if shutting down or at capacity.
     pub(crate) fn register_client(
         &self,
-        stream: TcpStream,
+        stream: ClientStream,
         initial_wire_bytes: Vec<u8>,
         spec: SseSubscribeSpec,
-    ) -> Result<(), TcpStream> {
-        self.register(stream, initial_wire_bytes, spec, None)
-            .map(|_| ())
-    }
-
-    pub(crate) fn register_websocket(
-        &self,
-        stream: TcpStream,
-        handshake: Vec<u8>,
-        topics: Vec<String>,
-    ) -> Option<(u64, Arc<()>)> {
-        let alive = Arc::new(());
-        let spec = SseSubscribeSpec {
-            topics,
-            last_event_id: None,
-        };
-        self.register(stream, handshake, spec, Some(Arc::clone(&alive)))
-            .ok()
-            .map(|id| (id, alive))
-    }
-
-    pub(crate) fn send_to(&self, client_id: u64, frame: Vec<u8>, finish: bool) -> bool {
-        {
-            let mut st = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(sub) = st.subscribers.get_mut(&client_id).filter(|sub| !sub.closed) else {
-                return false;
-            };
-            if sub.queue.len() >= MO_LIMIT_API_SSE_CLIENT_QUEUE as usize {
-                sub.closed = true;
-            } else {
-                sub.queue.push_back(frame);
-                sub.finish |= finish;
-            }
-        }
-        self.wake();
-        true
-    }
-
-    fn register(
-        &self,
-        stream: TcpStream,
-        initial_wire_bytes: Vec<u8>,
-        spec: SseSubscribeSpec,
-        websocket: Option<Arc<()>>,
-    ) -> Result<u64, TcpStream> {
+    ) -> Result<(), ClientStream> {
         let client_id;
         {
             let mut st = self
@@ -480,14 +397,12 @@ impl SseBroker {
                     topics: spec.topics,
                     queue,
                     closed: false,
-                    websocket: websocket.is_some(),
-                    finish: false,
                 },
             );
-            st.new_streams.push((client_id, stream, websocket));
+            st.new_streams.push((client_id, stream));
         }
         self.wake();
-        Ok(client_id)
+        Ok(())
     }
 
     /// Broadcasts `events` atomically into per-topic history ring buffers and active subscriber
@@ -531,12 +446,10 @@ impl SseBroker {
 
                 let frame = format_sse_event(Some(seq), ev.event.as_deref(), &ev.data);
                 let chunk = encode_http_chunk(&frame);
-                let message = crate::websocket::frame(crate::websocket::TEXT, ev.data.as_bytes());
                 for sub in st.subscribers.values_mut() {
                     if !sub.closed && sub.topics.iter().any(|t| t == &ev.topic) {
                         if sub.queue.len() < MO_LIMIT_API_SSE_CLIENT_QUEUE as usize {
-                            let bytes = if sub.websocket { &message } else { &chunk };
-                            sub.queue.push_back(bytes.clone());
+                            sub.queue.push_back(chunk.clone());
                         } else {
                             // Evict stalled slow consumer without blocking workers or fast tabs.
                             sub.closed = true;
@@ -552,7 +465,6 @@ impl SseBroker {
     }
 
     /// Returns the number of currently registered live SSE subscribers.
-    #[cfg(test)]
     pub(crate) fn active_client_count(&self) -> usize {
         self.state
             .lock()
@@ -592,25 +504,20 @@ impl Drop for SseBroker {
 #[cfg(unix)]
 struct ActiveStream {
     id: u64,
-    stream: TcpStream,
+    stream: ClientStream,
     write_buf: Vec<u8>,
     write_offset: usize,
     last_activity: Instant,
     dead: bool,
-    websocket: Option<Arc<()>>,
-    finishing: bool,
 }
 
 #[cfg(unix)]
 fn drop_dead(active: &mut Vec<ActiveStream>) {
-    for a in active.iter().filter(|a| a.dead && a.websocket.is_some()) {
-        let _ = a.stream.shutdown(Shutdown::Both);
-    }
     active.retain(|a| !a.dead);
 }
 
 #[cfg(unix)]
-fn drain_wake_pipe(wake_read: &OwnedFd) {
+pub(crate) fn drain_wake_pipe(wake_read: &OwnedFd) {
     let mut discard = [0u8; 64];
     loop {
         match rustix::io::read(wake_read, &mut discard) {
@@ -624,28 +531,37 @@ fn drain_wake_pipe(wake_read: &OwnedFd) {
 
 #[cfg(unix)]
 fn flush_active_stream(active: &mut ActiveStream) {
+    if active.dead {
+        return;
+    }
+    if active.write_offset >= active.write_buf.len() {
+        match active.stream.flush_nonblocking() {
+            Ok(_) => return,
+            Err(_) => {
+                active.dead = true;
+                return;
+            }
+        }
+    }
     while !active.dead && active.write_offset < active.write_buf.len() {
-        match send(
-            &active.stream,
-            &active.write_buf[active.write_offset..],
-            sse_send_flags(),
-        ) {
+        match active
+            .stream
+            .write_nonblocking(&active.write_buf[active.write_offset..])
+        {
             Ok(0) => {
                 active.dead = true;
             }
             Ok(n) => {
                 active.write_offset += n;
-                if active.websocket.is_none() {
-                    active.last_activity = Instant::now();
-                }
+                active.last_activity = Instant::now();
                 if active.write_offset >= active.write_buf.len() {
                     active.write_buf.clear();
                     active.write_offset = 0;
                     break;
                 }
             }
-            Err(Errno::INTR) => continue,
-            Err(e) if e == Errno::AGAIN || e == Errno::WOULDBLOCK => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
             Err(_) => {
                 active.dead = true;
             }
@@ -660,7 +576,6 @@ fn sse_driver_loop(
     keepalive_interval: Duration,
 ) {
     let ping_chunk = encode_http_chunk(b": ping\n\n");
-    let ping_frame = crate::websocket::frame(crate::websocket::PING, &[]);
     let mut active: Vec<ActiveStream> = Vec::new();
 
     loop {
@@ -673,25 +588,18 @@ fn sse_driver_loop(
                 st.subscribers.clear();
                 st.new_streams.clear();
                 drop(st);
-                let going_away = crate::websocket::close_frame(1001);
                 for a in &mut active {
                     if a.write_offset == a.write_buf.len() {
-                        let bye: &[u8] = if a.websocket.is_some() {
-                            &going_away
-                        } else {
-                            b"0\r\n\r\n"
-                        };
-                        let _ = send(&a.stream, bye, sse_send_flags());
+                        let _ = a.stream.write_nonblocking(b"0\r\n\r\n");
+                        let _ = a.stream.flush_nonblocking();
                     }
                 }
                 active.clear();
                 return;
             }
 
-            for (id, stream, websocket) in st.new_streams.drain(..) {
-                if websocket.is_none() {
-                    let _ = stream.set_nonblocking(true);
-                }
+            for (id, stream) in st.new_streams.drain(..) {
+                let _ = stream.set_nonblocking(true);
                 let _ = stream.set_nodelay(true);
                 active.push(ActiveStream {
                     id,
@@ -700,8 +608,6 @@ fn sse_driver_loop(
                     write_offset: 0,
                     last_activity: Instant::now(),
                     dead: false,
-                    websocket,
-                    finishing: false,
                 });
             }
 
@@ -731,11 +637,6 @@ fn sse_driver_loop(
                             a.write_buf.extend_from_slice(&chunk);
                         }
                     }
-                    let reader_gone = a
-                        .websocket
-                        .as_ref()
-                        .is_some_and(|alive| Arc::strong_count(alive) == 1);
-                    a.finishing = sub.finish || reader_gone;
                 } else {
                     a.dead = true;
                 }
@@ -749,18 +650,15 @@ fn sse_driver_loop(
                 continue;
             }
             if a.write_offset >= a.write_buf.len()
+                && !a.stream.wants_write()
                 && now.saturating_duration_since(a.last_activity) >= keepalive_interval
             {
                 a.write_buf.clear();
                 a.write_offset = 0;
-                a.write_buf.extend_from_slice(match a.websocket {
-                    Some(_) => &ping_frame,
-                    None => &ping_chunk,
-                });
+                a.write_buf.extend_from_slice(&ping_chunk);
                 a.last_activity = now;
             }
             flush_active_stream(a);
-            a.dead |= a.finishing;
             if a.dead {
                 dead_ids.push(a.id);
             }
@@ -782,7 +680,7 @@ fn sse_driver_loop(
             let mut min_wait = Duration::from_millis(250);
             let now_for_wait = Instant::now();
             for a in &active {
-                if a.write_offset < a.write_buf.len() {
+                if a.write_offset < a.write_buf.len() || a.stream.wants_write() {
                     min_wait = Duration::from_millis(10);
                     break;
                 }
@@ -798,11 +696,8 @@ fn sse_driver_loop(
         let mut pfds: Vec<PollFd<'_>> = Vec::with_capacity(1 + active.len());
         pfds.push(PollFd::from_borrowed_fd(wake_read.as_fd(), PollFlags::IN));
         for a in &active {
-            let mut flags = match a.websocket {
-                Some(_) => PollFlags::empty(),
-                None => PollFlags::IN,
-            };
-            if a.write_offset < a.write_buf.len() {
+            let mut flags = PollFlags::IN;
+            if a.write_offset < a.write_buf.len() || a.stream.wants_write() {
                 flags |= PollFlags::OUT;
             }
             pfds.push(PollFd::from_borrowed_fd(a.stream.as_fd(), flags));
@@ -1115,12 +1010,18 @@ impl JsonParser<'_> {
 #[cfg(all(unix, test))]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
 
     #[test]
-    fn directive_header_parsers_validate_and_sanitize() {
-        let sub = parse_subscribe_header(
-            r#"{"topics":[" page:1\r\n ", "claims", "page:1", ""], "last_event_id":" 42\n "}"#,
+    fn spec_validators_sanitize_and_bound_inputs() {
+        let sub = validate_subscribe_spec(
+            vec![
+                " page:1\r\n ".to_string(),
+                "claims".to_string(),
+                "page:1".to_string(),
+                String::new(),
+            ],
+            Some(" 42\n ".to_string()),
         );
         assert_eq!(
             sub,
@@ -1129,11 +1030,12 @@ mod tests {
                 last_event_id: Some("42".to_string()),
             })
         );
-        assert_eq!(parse_subscribe_header(r#"{"topics":[]}"#), None);
-        assert_eq!(parse_subscribe_header("not json"), None);
+        assert_eq!(validate_subscribe_spec(Vec::new(), None), None);
 
-        let pub_ev = parse_publish_header(
-            "{\"topic\":\" page:1\\n \",\"event\":\" blocks\\r \",\"data\":\"line1\\nline2\\u0021\\uD83D\\uDE00\"}",
+        let pub_ev = validate_publish_spec(
+            " page:1\n ".to_string(),
+            Some(" blocks\r ".to_string()),
+            "line1\nline2!\u{1F600}".to_string(),
         );
         assert_eq!(
             pub_ev,
@@ -1144,7 +1046,7 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_publish_header(r#"{"topic":"","event":null,"data":"x"}"#),
+            validate_publish_spec(String::new(), None, "x".to_string()),
             None
         );
     }
@@ -1229,7 +1131,7 @@ mod tests {
 
         broker
             .register_client(
-                s1,
+                ClientStream::Plain(s1),
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
                     .to_vec(),
                 SseSubscribeSpec {
@@ -1272,7 +1174,7 @@ mod tests {
         let (s2, _) = listener.accept()?;
         broker
             .register_client(
-                s2,
+                ClientStream::Plain(s2),
                 Vec::new(),
                 SseSubscribeSpec {
                     topics: vec!["page:beta".to_string()],
@@ -1284,7 +1186,7 @@ mod tests {
         let _c3 = TcpStream::connect(addr)?;
         let (s3, _) = listener.accept()?;
         let cap_res = broker.register_client(
-            s3,
+            ClientStream::Plain(s3),
             Vec::new(),
             SseSubscribeSpec {
                 topics: vec!["page:gamma".to_string()],

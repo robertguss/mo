@@ -2082,12 +2082,14 @@ fn emit_wire_fn(p: &mut Lowering<'_>, api: &CheckedApi, disp_fn_name: &str) -> L
         parameters: 0,
     });
     let hdrs_src = p.types_overlay.builtin_applied("List", vec![pair_src]);
+    let eff_src = lib_data_source(p, "Api", "Effect")?;
+    let effs_src = p.types_overlay.builtin_applied("List", vec![eff_src]);
     let ret_src = p.types_overlay.alloc(SourceType {
         kind: SourceTypeKind::Tuple,
         name: "()".to_string(),
         module: None,
         owner: TypeOwner::None,
-        arguments: vec![int_src, hdrs_src, bytes_src],
+        arguments: vec![int_src, hdrs_src, bytes_src, effs_src],
         height: 3,
         parameters: 0,
     });
@@ -2152,16 +2154,18 @@ fn emit_wire_fn(p: &mut Lowering<'_>, api: &CheckedApi, disp_fn_name: &str) -> L
     let st_v = p.fresh()?;
     let rh_v = p.fresh()?;
     let rb_v = p.fresh()?;
+    let re_v = p.fresh()?;
     let t0 = p.expr_var(st_v.clone())?;
     let t1 = p.expr_var(rh_v.clone())?;
     let t2 = p.expr_var(rb_v.clone())?;
-    let tup = p.expr_tuple(vec![t0, t1, t2])?;
+    let t3 = p.expr_var(re_v.clone())?;
+    let tup = p.expr_tuple(vec![t0, t1, t2, t3])?;
     let res_ctor = p.copy_text("Response")?;
     let unpack_res = p.alloc_expr(Expr::Case {
         expr: call_disp,
         arms: vec![Arm {
             ctor: res_ctor,
-            names: vec![st_v, rh_v, rb_v],
+            names: vec![st_v, rh_v, rb_v, re_v],
             body: tup,
         }],
     })?;
@@ -2403,11 +2407,12 @@ fn execute_matched_job(
     api: &CheckedApi,
     job: &CheckedApiJob,
     job_ret_ty: TyId,
-    payload_json_var: &str,
+    payload_bytes_var: &str,
     cap_vars: &[String],
     actor_vars: &[String],
 ) -> LowerResult<ExprId> {
     p.span = p.syntax_node(api.module, job.syntax).span;
+    let bytes_ty = builtin_ty(p, "Bytes")?;
     let mut need_db = vec![false; api.sqlites.len()];
     for pm in job.params.iter().skip(1) {
         if pm.kind == ApiParamKind::SqliteDb {
@@ -2420,7 +2425,14 @@ fn execute_matched_job(
             db_vars[s] = p.fresh()?;
         }
     }
-    let payload_var = p.fresh()?;
+    let p0 = &job.params[0];
+    let p0_st = p.source_type(p0.ty);
+    let p0_is_bytes = p0_st.owner == TypeOwner::None && p0_st.name == "Bytes";
+    let payload_var = if p0_is_bytes {
+        payload_bytes_var.to_string()
+    } else {
+        p.fresh()?
+    };
     let fn_sym = p.program.function(job.function).symbol;
     let fn_inst = lower_instance(p, fn_sym, &[], None, &[], fn_sym.module, 0)?;
     let fname = p.instances[fn_inst].fun.name.clone();
@@ -2504,8 +2516,34 @@ fn execute_matched_job(
         })?;
     }
 
-    let pjv = p.expr_var(payload_json_var.to_string())?;
-    let parsed = api_call(p, "parse_job_payload", vec![pjv])?;
+    if p0_is_bytes {
+        return Ok(inner);
+    }
+
+    let pbv = p.expr_var(payload_bytes_var.to_string())?;
+    if let Some(pjson) = p0.json {
+        let parsed = lower_json_decode_call(p, pjson, None, api.module, 0, bytes_ty, pbv, true)?;
+        let perr = p.fresh()?;
+        let pev = p.expr_var(perr.clone())?;
+        let perr_b = api_call(p, "job_decode_error", vec![pev])?;
+        return p.alloc_expr(Expr::Case {
+            expr: parsed,
+            arms: vec![
+                Arm {
+                    ctor: ok_ctor,
+                    names: vec![payload_var],
+                    body: inner,
+                },
+                Arm {
+                    ctor: err_ctor,
+                    names: vec![perr],
+                    body: perr_b,
+                },
+            ],
+        });
+    }
+
+    let parsed = api_call(p, "parse_job_payload_bytes", vec![pbv])?;
     let perr = p.fresh()?;
     let pev = p.expr_var(perr.clone())?;
     let perr_b = p.expr_con(job_ret_ty, err_ctor.clone(), vec![pev])?;
@@ -2533,13 +2571,14 @@ fn emit_job_fn(p: &mut Lowering<'_>, api: &CheckedApi) -> LowerResult<()> {
         .types_overlay
         .builtin_applied("Result", vec![unit_src, text_src]);
     let text_ty = lower_type(p, text_src, None)?;
+    let bytes_ty = builtin_ty(p, "Bytes")?;
     let job_ret_ty = lower_type(p, res_src, None)?;
 
     let p_name = p.fresh()?;
     let p_payload = p.fresh()?;
     let mut params = vec![
         p.make_param(p_name.clone(), text_ty)?,
-        p.make_param(p_payload.clone(), text_ty)?,
+        p.make_param(p_payload.clone(), bytes_ty)?,
     ];
     let mut cap_vars = Vec::with_capacity(api.capabilities.len());
     for cname in &api.capabilities {
@@ -2743,7 +2782,9 @@ fn start_jobs_result(
     let mut rest = p.expr_con(ret_ty, ok, vec![unit])?;
     for job in api.jobs.iter().rev().filter(|job| job.on_start) {
         let callee = p.concat_text(&mod_name, ".%api.job", "")?;
-        let mut args = vec![p.expr_text(&job.name)?, p.expr_text("null")?];
+        let null_text = p.expr_text("null")?;
+        let null_bytes = p.expr_prim(Prim::Text(CoreTextOp::Bytes), vec![null_text])?;
+        let mut args = vec![p.expr_text(&job.name)?, null_bytes];
         for var in vars {
             args.push(p.expr_var(var.clone())?);
         }
@@ -2928,13 +2969,13 @@ pub(crate) fn lower_apitest_run_job(
     let name_var = p.fresh()?;
     let payload_var = p.fresh()?;
     let pv = p.expr_var(payload_var.clone())?;
-    let payload_text = api_call(p, "encode_job_payload", vec![pv])?;
+    let payload_bytes = api_call(p, "encode_job_payload_bytes", vec![pv])?;
 
     let mod_name = p.module_name(api.module).to_string();
     let callee = p.concat_text(&mod_name, ".%api.job", "")?;
     let mut call_args = Vec::with_capacity(2 + api.capabilities.len() + api.actors.len());
     call_args.push(p.expr_var(name_var.clone())?);
-    call_args.push(payload_text);
+    call_args.push(payload_bytes);
 
     for wanted in &api.capabilities {
         let mut chosen = None;
@@ -3136,11 +3177,11 @@ pub(crate) fn lower_apitest_start(
     let jname_param = p.make_param(jname_var.clone(), text_ty)?;
     let jpayload_param = p.make_param(jpayload_var.clone(), json_ty)?;
     let jpv = p.expr_var(jpayload_var)?;
-    let jpayload_text = api_call(p, "encode_job_payload", vec![jpv])?;
+    let jpayload_bytes = api_call(p, "encode_job_payload_bytes", vec![jpv])?;
     let job_callee = p.concat_text(&mod_name, ".%api.job", "")?;
     let mut job_args = Vec::with_capacity(2 + cap_bindings.len() + actor_bindings.len());
     job_args.push(p.expr_var(jname_var)?);
-    job_args.push(jpayload_text);
+    job_args.push(jpayload_bytes);
     for (cv, _) in &cap_bindings {
         job_args.push(p.expr_var(cv.clone())?);
     }
