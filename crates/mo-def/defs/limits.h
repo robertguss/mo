@@ -121,6 +121,9 @@
  * more: E1009. Generated promise results and closure environments are not source parameters. */
 #define MO_LIMIT_PARAMETERS 255
 
+/* Type parameters of one generic function, struct, or enum. Bitmasks fit in u32. */
+#define MO_LIMIT_TYPE_PARAMETERS 32
+
 /* Fields of one record or case, elements of one tuple, and values one closure captures.
  * construct and make_closure take each as an operand, so this is at most MO_LIMIT_OPERANDS. The
  * checker refuses more: E1010. The loader refuses a type or layout with more. */

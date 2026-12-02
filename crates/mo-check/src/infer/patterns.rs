@@ -5,6 +5,7 @@ use mo_base::{Edit, Fix, Span};
 use mo_def::ErrorCode;
 use mo_def::limits::{
     MO_LIMIT_NESTING_DEPTH, MO_LIMIT_PROGRAM_CHECK_WORK, MO_LIMIT_SOURCE_CHECK_WORK,
+    MO_LIMIT_TYPE_PARAMETERS,
 };
 use mo_syntax::{NodeId, SyntaxKind};
 
@@ -465,7 +466,7 @@ impl<'a> InferState<'a> {
             if !self.visible_data(owner_sym) {
                 return false;
             }
-            let mut params = [None; 26];
+            let mut params = [None; MO_LIMIT_TYPE_PARAMETERS as usize];
             let Some(nominal) = self.annotation(data_ty, Some(&mut params), 0) else {
                 return false;
             };
@@ -767,6 +768,7 @@ impl<'a> InferState<'a> {
         let mut pat_cap = 0usize;
         for ac in &arm_children {
             if let Some(arm_nid) = *ac
+                && self.node(arm_nid).kind == SyntaxKind::Arm
                 && let Some(Some(alts)) = self.node(arm_nid).children.first()
             {
                 pat_cap += self.node(*alts).children.len();
@@ -785,6 +787,7 @@ impl<'a> InferState<'a> {
             scrutinee,
             ty: input_ty,
             catch_all: None,
+            else_arm: None,
         });
 
         let mut emitted = self.graph(InferValue::with_type(result_ty), 1 + 2 * arm_count);
@@ -814,73 +817,106 @@ impl<'a> InferState<'a> {
             let Some(arm_nid) = *ac else {
                 return InferValue::none();
             };
+            let arm_kind = self.node(arm_nid).kind;
             let mark = self.active_locals_head;
             let old_path = self.capture_path;
-            let (alts_nid, guard_opt, body_nid) = {
-                let ch = &self.node(arm_nid).children;
-                (
-                    ch.first().copied().flatten(),
-                    ch.get(1).copied().flatten(),
-                    ch.get(2).copied().flatten(),
-                )
-            };
-            let (Some(alts_nid), Some(body_nid)) = (alts_nid, body_nid) else {
-                return InferValue::none();
-            };
-            let alt_children = self.node(alts_nid).children.clone();
-            self.pattern_group += 1;
-            let group = self.pattern_group;
-
-            for (j, alt_opt) in alt_children.iter().enumerate() {
-                let Some(alt_nid) = *alt_opt else {
+            let mut pattern_count = 0usize;
+            let mut guard_operand = None;
+            let body_nid = if arm_kind == SyntaxKind::ElseArm {
+                if i + 1 < arm_count {
+                    let span = self.node(arm_nid).span;
+                    self.type_label = Some("else: must be the last arm".to_string());
+                    let _ = self.problem(
+                        ErrorCode::PatternFields,
+                        span,
+                        "an arm follows else in case",
+                        Some(
+                            "else: matches every remaining case, so it must be the last arm of \
+                             case (reference 7.2).",
+                        ),
+                        None,
+                    );
+                    return InferValue::none();
+                }
+                self.match_checks[check_idx].else_arm = Some(arm_nid);
+                let Some(body_nid) = self.node(arm_nid).children.first().copied().flatten() else {
                     return InferValue::none();
                 };
-                let mut normalized = None;
-                if !self.infer_pattern(alt_nid, input_ty, group, (j + 1) as u32, &mut normalized) {
+                body_nid
+            } else {
+                let (alts_nid, guard_opt, body_nid) = {
+                    let ch = &self.node(arm_nid).children;
+                    (
+                        ch.first().copied().flatten(),
+                        ch.get(1).copied().flatten(),
+                        ch.get(2).copied().flatten(),
+                    )
+                };
+                let (Some(alts_nid), Some(body_nid)) = (alts_nid, body_nid) else {
                     return InferValue::none();
-                }
-                if normalized.is_none() && self.match_checks[check_idx].catch_all.is_none() {
-                    self.match_checks[check_idx].catch_all = Some(alt_nid);
-                }
-                if guard_opt.is_none() {
-                    self.match_checks[check_idx].patterns.push(normalized);
-                }
-                let mut cur = self.active_locals_head;
-                while cur != mark {
-                    let Some(lid) = cur else {
-                        break;
+                };
+                let alt_children = self.node(alts_nid).children.clone();
+                pattern_count = alt_children.len();
+                self.pattern_group += 1;
+                let group = self.pattern_group;
+
+                for (j, alt_opt) in alt_children.iter().enumerate() {
+                    let Some(alt_nid) = *alt_opt else {
+                        return InferValue::none();
                     };
-                    if self.locals[lid.index()].pattern_alternative != (j + 1) as u32 {
-                        let span = self.node(alt_nid).span;
-                        let prev_span = self.locals[lid.index()].name.span(self.tree());
-                        let _ = self.problem(
-                            ErrorCode::PatternAlternatives,
-                            span,
-                            "the alternatives don't bind the same names",
-                            Some(
-                                "Arms with the same body share a line; their names must be \
-                                 visible throughout that body (reference 7.2).",
-                            ),
-                            Some(prev_span),
-                        );
+                    let mut normalized = None;
+                    if !self.infer_pattern(
+                        alt_nid,
+                        input_ty,
+                        group,
+                        (j + 1) as u32,
+                        &mut normalized,
+                    ) {
                         return InferValue::none();
                     }
-                    cur = self.locals[lid.index()].previous;
+                    if normalized.is_none() && self.match_checks[check_idx].catch_all.is_none() {
+                        self.match_checks[check_idx].catch_all = Some(alt_nid);
+                    }
+                    if guard_opt.is_none() {
+                        self.match_checks[check_idx].patterns.push(normalized);
+                    }
+                    let mut cur = self.active_locals_head;
+                    while cur != mark {
+                        let Some(lid) = cur else {
+                            break;
+                        };
+                        if self.locals[lid.index()].pattern_alternative != (j + 1) as u32 {
+                            let span = self.node(alt_nid).span;
+                            let prev_span = self.locals[lid.index()].name.span(self.tree());
+                            let _ = self.problem(
+                                ErrorCode::PatternAlternatives,
+                                span,
+                                "the alternatives don't bind the same names",
+                                Some(
+                                    "Arms with the same body share a line; their names must be \
+                                     visible throughout that body (reference 7.2).",
+                                ),
+                                Some(prev_span),
+                            );
+                            return InferValue::none();
+                        }
+                        cur = self.locals[lid.index()].previous;
+                    }
                 }
-            }
 
-            let mut guard_operand = None;
-            if let Some(guard_nid) = guard_opt {
-                let guard = self.infer_condition(guard_nid, true);
-                if guard.ty.is_none() {
-                    return guard;
+                if let Some(guard_nid) = guard_opt {
+                    let guard = self.infer_condition(guard_nid, true);
+                    if guard.ty.is_none() {
+                        return guard;
+                    }
+                    if let Some(gid) = emitted.graph {
+                        guard_operand = Some(operand);
+                        self.emitted[gid.index()].operands[operand] = guard.note;
+                        operand += 1;
+                    }
                 }
-                if let Some(gid) = emitted.graph {
-                    guard_operand = Some(operand);
-                    self.emitted[gid.index()].operands[operand] = guard.note;
-                    operand += 1;
-                }
-            }
+                body_nid
+            };
             if !self.push_capture_path(node, i as u32) {
                 return InferValue::none();
             }
@@ -898,7 +934,7 @@ impl<'a> InferState<'a> {
             if let Some(mid) = match_emitted_id {
                 self.matches_emitted[mid.index()].arms.push(EmittedArm {
                     syntax: arm_nid,
-                    pattern_count: alt_children.len(),
+                    pattern_count,
                     guard_operand,
                     body_operand,
                 });

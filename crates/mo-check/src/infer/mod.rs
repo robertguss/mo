@@ -17,7 +17,9 @@ use mo_def::ErrorCode;
 use mo_def::limits::{MO_LIMIT_PROGRAM_CHECK_WORK, MO_LIMIT_SOURCE_CHECK_WORK};
 use mo_syntax::{NodeId, SyntaxKind, SyntaxNode, SyntaxTree, TokenKind};
 
-use crate::abilities::{AbilityArena, AbilityCache, AbilityContext, TypeArgument};
+use crate::abilities::{
+    AbilityArena, AbilityCache, AbilityContext, ParamConstraints, TypeArgument,
+};
 use crate::checked::{CheckedAbilityUse, CheckedOr, ConstructorRef, InferredExpression};
 use crate::ids::{
     CheckedPatternId, CheckedServiceId, DataSigId, FuncSigId, ModuleId, SymRef, TypeId,
@@ -327,6 +329,9 @@ pub(crate) struct EmittedLambda {
     pub loop_ctx: Option<CaptureLoopId>,
     pub path: Option<CapturePathId>,
     pub depth: u32,
+    pub scoped_call: Option<crate::checked::ScopedLambdaArg>,
+    pub cap_captures: Vec<(LocalId, Span, Span)>,
+    pub generic_captures: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -352,6 +357,7 @@ pub(crate) struct Emitted {
     pub tool: Option<u32>,
     pub field: Option<u32>,
     pub receiver_slot: Option<usize>,
+    pub user_ability: Option<(SymRef, u32)>,
     pub arguments: Vec<TypeArgument>,
     pub abilities: Vec<CheckedAbilityUse>,
     pub or_kind: CheckedOr,
@@ -364,7 +370,8 @@ pub(crate) struct Emitted {
     pub try_result: Option<TermId>,
     pub failure: Option<FailureId>,
     pub function_type: Option<TypeId>,
-    pub requirements: [u8; 26],
+    pub type_parameters: Vec<TypeId>,
+    pub requirements: Vec<ParamConstraints>,
     pub parameters: Vec<TermId>,
     pub json_decode: bool,
 }
@@ -380,6 +387,7 @@ impl Default for Emitted {
             tool: None,
             field: None,
             receiver_slot: None,
+            user_ability: None,
             arguments: Vec::new(),
             abilities: Vec::new(),
             or_kind: CheckedOr::Absent,
@@ -392,7 +400,8 @@ impl Default for Emitted {
             try_result: None,
             failure: None,
             function_type: None,
-            requirements: [0; 26],
+            type_parameters: Vec::new(),
+            requirements: Vec::new(),
             parameters: Vec::new(),
             json_decode: false,
         }
@@ -443,6 +452,7 @@ pub(crate) struct InferValue {
     pub callee: Option<NoteId>,
     pub dispatch: Option<DispatchId>,
     pub function_type: Option<TypeId>,
+    pub user_ability: Option<(SymRef, u32)>,
     pub parameters: Vec<TermId>,
     pub json_decode: bool,
     pub never: bool,
@@ -512,6 +522,7 @@ pub(crate) struct MatchCheck {
     pub scrutinee: NodeId,
     pub ty: TermId,
     pub catch_all: Option<NodeId>,
+    pub else_arm: Option<NodeId>,
 }
 
 /// Synthetic or source enclosing-function metadata passed into inference.
@@ -523,7 +534,8 @@ pub(crate) struct EnclosingContext {
     pub declaration: NodeId,
     pub owner_kind: SyntaxKind,
     pub fn_type: TypeId,
-    pub requirements: [u8; 26],
+    pub type_parameters: Vec<TypeId>,
+    pub requirements: Vec<ParamConstraints>,
     /// Parameter name refs when checking a normal function, function promise, or service promise.
     pub param_names: Vec<NameRef>,
 }
@@ -620,6 +632,30 @@ impl<'a> InferState<'a> {
         let mut ctx =
             AbilityContext::with_parts(arena, cache, self.interfaces, self.signatures, self.work);
         let proof = ctx.prove_ability(ty, ability);
+        let (arena, cache, work, err) = ctx.into_parts();
+        *self.abilities_arena = arena;
+        self.ability_cache = cache;
+        self.work = work;
+        match proof {
+            Some(pid) => Ok(pid),
+            None => Err(err.unwrap_or_else(|| crate::abilities::AbilityFailure {
+                code: ErrorCode::CheckWork,
+                message: "the function needs too much ability-checking work".to_string(),
+                reason: None,
+            })),
+        }
+    }
+
+    pub(crate) fn prove_user_ability(
+        &mut self,
+        ty: TypeId,
+        ability: SymRef,
+    ) -> Result<crate::ids::ProofId, crate::abilities::AbilityFailure> {
+        let arena = std::mem::take(self.abilities_arena);
+        let cache = std::mem::take(&mut self.ability_cache);
+        let mut ctx =
+            AbilityContext::with_parts(arena, cache, self.interfaces, self.signatures, self.work);
+        let proof = ctx.prove_user_ability(ty, ability);
         let (arena, cache, work, err) = ctx.into_parts();
         *self.abilities_arena = arena;
         self.ability_cache = cache;
@@ -776,7 +812,10 @@ impl<'a> InferState<'a> {
             ErrorCode::DataArguments => "supplied fields don't match the declaration".to_string(),
             ErrorCode::DataPrivate => "the type's insides aren't exposed".to_string(),
             ErrorCode::FieldMissing => "no field with this name".to_string(),
-            ErrorCode::PatternFields => "matched fields don't fit this constructor".to_string(),
+            ErrorCode::PatternFields => self
+                .type_label
+                .take()
+                .unwrap_or_else(|| "matched fields don't fit this constructor".to_string()),
             ErrorCode::CaseCatchAll => "covers cases without naming them".to_string(),
             ErrorCode::PatternAlternatives => "the alternatives bind different names".to_string(),
             ErrorCode::CaseIncomplete => "a possible value isn't covered".to_string(),

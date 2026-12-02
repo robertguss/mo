@@ -770,7 +770,8 @@ fn check_specs(
                 declaration: item,
                 owner_kind: SyntaxKind::Test,
                 fn_type: test_fn_ty,
-                requirements: [0; 26],
+                type_parameters: Vec::new(),
+                requirements: Vec::new(),
                 param_names: Vec::new(),
             };
             let mut halt = false;
@@ -1220,22 +1221,24 @@ fn check_program_inner(
         let is_status = result_ty.is_builtin_named("Int");
         let is_wrapped = result_ty.is_builtin_named("Result")
             && result_ty.arguments.len() == 2
-            && signatures
-                .types
-                .get(result_ty.arguments[0])
-                .is_builtin_named("Unit")
             && signatures.types.get(result_ty.arguments[1]).parameters == 0;
-        if !is_unit && !is_status && !is_wrapped {
+        let wrapped_arg0 = is_wrapped.then(|| signatures.types.get(result_ty.arguments[0]));
+        let is_wrapped_unit = wrapped_arg0.is_some_and(|t| t.is_builtin_named("Unit"));
+        let is_wrapped_status = wrapped_arg0.is_some_and(|t| t.is_builtin_named("Int"));
+        let is_wrapped_result = is_wrapped_unit || is_wrapped_status;
+        if !is_unit && !is_status && !is_wrapped_result {
             let _ = report(
                 diags,
                 ErrorCode::MainContract,
                 entry_span,
                 "main has an invalid signature",
-                Some("main returns nothing, an Int, or Result(Unit, E) (reference 11.2)."),
+                Some(
+                    "main returns nothing, an Int, Result(Unit, E), or Result(Int, E) (reference 11.2).",
+                ),
             );
             return None;
         }
-        let error_text = if is_wrapped {
+        let error_text = if is_wrapped_result {
             let err_ty_id = signatures.types.get(result_ty_id).arguments[1];
             let arena = std::mem::take(&mut abilities_arena);
             let mut ctx = AbilityContext::with_arena(arena, &interfaces, &mut signatures, 0);
@@ -1277,6 +1280,8 @@ fn check_program_inner(
                 CheckedEntryResult::Unit
             } else if is_status {
                 CheckedEntryResult::Status
+            } else if is_wrapped_status {
+                CheckedEntryResult::ResultStatus
             } else {
                 CheckedEntryResult::Result
             },
@@ -1364,7 +1369,7 @@ fn check_program_inner(
         return None;
     }
 
-    // Generic capability-capture flow (`E0090`).
+    // Generic & scoped capability-capture flow (`E0091`).
     if !check_capture_arguments(
         &modules,
         &interfaces,

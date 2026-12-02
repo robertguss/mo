@@ -2412,3 +2412,106 @@ fn cross_module_named_pattern_defaults_do_not_overflow_caller_syntax_tree() {
         diags.items()
     );
 }
+
+#[test]
+fn slice_1_4_generics_else_user_ability_and_scoped_captures() {
+    // 1. Scoped `List.sort_by` + `List.map` + user HOF forwarding (`cap-closure-scoped`).
+    let mut sources = SourceMap::new();
+    let mut diags = DiagBag::new();
+    let opts = LoadOptions {
+        library: LibraryMode::default_embedded(),
+        ..LoadOptions::default()
+    };
+    let path_str = repo_root()
+        .join("tests/golden/cap-closure-scoped/main.mo")
+        .to_string_lossy()
+        .into_owned();
+    let set = load_program(&mut sources, &path_str, &opts, &mut diags).expect("load");
+    let checked = check_program(Some(&sources), set, &mut diags);
+    assert!(
+        checked.is_some(),
+        "unexpected diagnostics: {:?}",
+        diags.items()
+    );
+
+    // 2. Declaration-order implicit generic parameters (`B` before `A`) and explicit `[Key, Val]`.
+    let gen_src = "\
+module Main
+struct User
+  id: Int
+end
+fn implicit_order(b: B, a: A) : (A, B)
+  (a, b)
+end
+fn explicit_order[Key, Val](k: Key, v: Val) : (Key, Val) where Key: Equal + Text, Val: Text
+  (k, v)
+end
+fn main() : Result(Int, Text)
+  _ = implicit_order[Text, Int](\"x\", 2)
+  _ = explicit_order[Int, Text](1, \"y\")
+  Ok(2)
+end
+";
+    let mut s2 = SourceMap::new();
+    let mut d2 = DiagBag::new();
+    s2.add_bytes("main.mo", gen_src.as_bytes()).expect("add");
+    let m2 = load_program_sources(&mut s2, None, &mut d2).expect("load");
+    let c2 = check_program(Some(&s2), m2, &mut d2).expect("check");
+    assert_eq!(
+        c2.entry.result,
+        crate::checked::CheckedEntryResult::ResultStatus
+    );
+    let imp_fn = c2
+        .functions
+        .iter()
+        .find(|f| c2.interfaces.symbol(f.symbol).name == "implicit_order")
+        .expect("implicit_order");
+    let imp_sig = &c2.signatures.functions[imp_fn.signature.index()];
+    let param_names: Vec<&str> = imp_sig
+        .type_parameters
+        .iter()
+        .map(|&tid| c2.signatures.types.get(tid).name.as_str())
+        .collect();
+    assert_eq!(param_names, vec!["B", "A"]);
+
+    // 3. Explicit `[User]` stops implicit quantification on typos (`E0048`), `else:` rejects
+    // non-last / redundant (`E0067`), user ability rejects missing (`E0080`) / bad sig (`E0082`),
+    // and escaping capability captures reject with `E0091`.
+    for (src, expected_code) in [
+        (
+            "module Main\nstruct User\n  id: Int\nend\nfn f[User](u: Usre) : User\n  u\nend\nfn main()\nend\n",
+            ErrorCode::TypeName,
+        ),
+        (
+            "module Main\nfn f(n: Int) : Int\n  case n\n    else: 0\n    1: 1\n  end\nend\nfn main()\nend\n",
+            ErrorCode::PatternFields,
+        ),
+        (
+            "module Main\nfn f(b: Bool) : Int\n  case b\n    true: 1\n    false: 0\n    else: 2\n  end\nend\nfn main()\nend\n",
+            ErrorCode::PatternFields,
+        ),
+        (
+            "module Main\nability Ab\n  fn show(self: Self) : Text\nend\nstruct S\n  x: Int\nend\nfn g[T](v: T) : Text where T: Ab\n  v.show\nend\nfn main()\n  _ = g(S(x: 1))\nend\n",
+            ErrorCode::AbilityMissing,
+        ),
+        (
+            "module Main\nability Ab\n  fn show(self: Self) : Text\nend\nstruct S\n  x: Int\nend\nfn show(s: S) : Int\n  s.x\nend\nfn g[T](v: T) : Text where T: Ab\n  v.show\nend\nfn main()\n  _ = g(S(x: 1))\nend\n",
+            ErrorCode::AbilityCustomizer,
+        ),
+        (
+            "module Main\nfn keep(f: fn()) : fn()\n  f\nend\nfn run(c: Console) : fn()\n  keep(fn() c.print(\"x\") end)\nend\nfn main()\nend\n",
+            ErrorCode::CapabilityCapture,
+        ),
+    ] {
+        let mut sm = SourceMap::new();
+        let mut db = DiagBag::new();
+        sm.add_bytes("main.mo", src.as_bytes()).expect("add");
+        let ms = load_program_sources(&mut sm, None, &mut db).expect("load");
+        assert!(check_program(Some(&sm), ms, &mut db).is_none());
+        assert!(
+            db.items().iter().any(|d| d.code == expected_code),
+            "expected {expected_code:?}, got {:?} for:\n{src}",
+            db.items()
+        );
+    }
+}

@@ -1,17 +1,17 @@
-//! Generic capability-capture checking (`E0090`) and service/query/migration purity checks
-//! (`E0102`, `E1411`, `E1420`) (`src/check/captures.c` parity).
+//! Generic & scoped capability-capture checking (`E0091`) and service/query/migration purity
+//! checks (`E0102`, `E1411`, `E1420`) (`src/check/captures.c` parity).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use mo_base::{DiagBag, Diagnostic, Label, Span};
 use mo_def::ErrorCode;
 use mo_def::limits::{MO_LIMIT_PROGRAM_CHECK_WORK, MO_LIMIT_SOURCE_ABILITY_DEPTH};
-use mo_syntax::SyntaxKind;
+use mo_syntax::{SyntaxKind, SyntaxTree, TokenKind};
 
 use crate::abilities::{AbilityArena, SourceAbility, TypeArgument};
 use crate::checked::{
-    CheckedBody, CheckedConstant, CheckedFunction, CheckedService, CheckedSpec, CheckedSpecKind,
-    PurityRule,
+    CheckedBody, CheckedConstant, CheckedExpression, CheckedFunction, CheckedOr, CheckedService,
+    CheckedSpec, CheckedSpecKind, PurityRule,
 };
 use crate::ids::{CheckedFuncId, ModuleId, ProofId, SymRef, TypeId};
 use crate::load::ModuleSet;
@@ -107,8 +107,8 @@ impl<'a> CapturesCtx<'a> {
                 return true;
             }
             SourceTypeKind::Parameter => {
-                if let Some(letter) = ty.param_letter() {
-                    *parameters |= 1u32 << letter;
+                if let Some(slot) = ty.param_slot() {
+                    *parameters |= 1u32 << slot;
                 }
                 return true;
             }
@@ -196,10 +196,10 @@ impl<'a> CapturesCtx<'a> {
             return true;
         }
         for arg in arguments {
-            let Some(letter) = self.signatures.types.get(arg.parameter).param_letter() else {
+            let Some(slot) = self.signatures.types.get(arg.parameter).param_slot() else {
                 continue;
             };
-            if (self.free[callee_idx] & (1u32 << letter)) == 0 {
+            if (self.free[callee_idx] & (1u32 << slot)) == 0 {
                 continue;
             }
             let mut parameters = 0u32;
@@ -230,12 +230,12 @@ impl<'a> CapturesCtx<'a> {
             if parameters != 0
                 && let Some(caller_id) = caller
             {
-                let own_reqs = self.signatures.functions
+                let own_reqs = &self.signatures.functions
                     [self.functions[caller_id.index()].signature.index()]
                 .requirements;
-                for (j, &req) in own_reqs.iter().enumerate() {
+                for (j, req) in own_reqs.iter().enumerate() {
                     if (parameters & (1u32 << j)) != 0
-                        && (req & SourceAbility::Number.bit()) == 0
+                        && !req.has_builtin(SourceAbility::Number)
                         && (self.free[caller_id.index()] & (1u32 << j)) == 0
                     {
                         self.free[caller_id.index()] |= 1u32 << j;
@@ -273,6 +273,11 @@ impl<'a> CapturesCtx<'a> {
         {
             return false;
         }
+        for um in &proof.user_methods {
+            if !self.check_use(caller, Some(um.function), &um.arguments) {
+                return false;
+            }
+        }
         for &part in &proof.parts {
             if !self.check_proof(caller, part, depth + 1) {
                 return false;
@@ -286,6 +291,13 @@ impl<'a> CapturesCtx<'a> {
         for &part in &proof.decode_parts {
             if !self.check_proof(caller, part, depth + 1) {
                 return false;
+            }
+        }
+        for um in &proof.user_methods {
+            for &part in &um.parts {
+                if !self.check_proof(caller, part, depth + 1) {
+                    return false;
+                }
             }
         }
         true
@@ -393,8 +405,245 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+fn is_direct_fn_call(p: &CheckedExpression, interfaces: &ModuleInterfaces) -> bool {
+    p.operation == TokenKind::Eof
+        && p.lambda.is_none()
+        && p.match_info.is_none()
+        && p.try_info.is_none()
+        && p.or_kind == CheckedOr::Absent
+        && p.field.is_none()
+        && p.service.is_none()
+        && !p.assignment
+        && p.user_ability.is_none()
+        && (p
+            .symbol
+            .is_some_and(|s| interfaces.symbol(s).decl_kind == SyntaxKind::Fn)
+            || p.native.as_deref().is_some_and(|n| n.contains('.')))
+}
+
+fn is_indirect_fn_call(p: &CheckedExpression, tree: &SyntaxTree) -> bool {
+    p.operation == TokenKind::Eof
+        && p.symbol.is_none()
+        && p.native.is_none()
+        && p.user_ability.is_none()
+        && p.field.is_none()
+        && p.service.is_none()
+        && p.lambda.is_none()
+        && p.match_info.is_none()
+        && p.try_info.is_none()
+        && p.or_kind == CheckedOr::Absent
+        && !p.assignment
+        && matches!(
+            tree.node(p.syntax).kind,
+            SyntaxKind::Call | SyntaxKind::Postfix
+        )
+}
+
+fn is_callee_param_non_escaping(
+    callee_symbol: Option<SymRef>,
+    callee_native: Option<&str>,
+    param_index: u32,
+    non_escaping: &[u32],
+    sym_to_func: &HashMap<SymRef, usize>,
+    signatures: &Signatures,
+) -> bool {
+    if param_index >= 32 {
+        return false;
+    }
+    if let Some(sym) = callee_symbol {
+        return sym_to_func
+            .get(&sym)
+            .is_some_and(|&fidx| (non_escaping[fidx] & (1u32 << param_index)) != 0);
+    }
+    if let Some(nat) = callee_native {
+        return signatures
+            .native
+            .iter()
+            .find(|n| n.qualified == nat)
+            .is_some_and(|n| (n.non_escaping_params & (1u32 << param_index)) != 0);
+    }
+    false
+}
+
+fn compute_non_escaping_params(
+    modules: &ModuleSet,
+    interfaces: &ModuleInterfaces,
+    signatures: &Signatures,
+    functions: &[CheckedFunction],
+) -> (Vec<u32>, HashMap<SymRef, usize>) {
+    let mut sym_to_func = HashMap::with_capacity(functions.len());
+    let mut non_escaping = vec![0u32; functions.len()];
+    let mut fn_parents: Vec<Vec<Option<(usize, usize)>>> = Vec::with_capacity(functions.len());
+
+    for (i, func) in functions.iter().enumerate() {
+        sym_to_func.insert(func.symbol, i);
+        let body = &func.body;
+        let mut mask = 0u32;
+        for (k, &bid) in func.parameters.iter().take(32).enumerate() {
+            let pty = body.binding(bid).ty;
+            if signatures.types.get(pty).kind == SourceTypeKind::Function {
+                mask |= 1u32 << k;
+            }
+        }
+        non_escaping[i] = mask;
+        if mask == 0 {
+            fn_parents.push(Vec::new());
+            continue;
+        }
+        let mut parents = vec![None; body.items.len()];
+        for (pid, row) in body.items.iter().enumerate() {
+            for (slot, &op_id) in row.operands.iter().enumerate() {
+                parents[op_id.index()] = Some((pid, slot));
+            }
+        }
+        fn_parents.push(parents);
+    }
+
+    loop {
+        let mut changed = false;
+        for (i, func) in functions.iter().enumerate() {
+            let mut mask = non_escaping[i];
+            if mask == 0 {
+                continue;
+            }
+            let tree = &modules
+                .module(interfaces.symbol(func.symbol).module)
+                .syntax
+                .tree;
+            let body = &func.body;
+            let parents = &fn_parents[i];
+            for (k, &bid) in func.parameters.iter().take(32).enumerate() {
+                if (mask & (1u32 << k)) == 0 {
+                    continue;
+                }
+                let mut safe = true;
+                for (r_idx, row) in body.items.iter().enumerate() {
+                    if row.binding != Some(bid) || !row.operands.is_empty() {
+                        continue;
+                    }
+                    let mut cur = r_idx;
+                    let use_ok = loop {
+                        let Some((p_idx, slot)) = parents[cur] else {
+                            break false;
+                        };
+                        let p = &body.items[p_idx];
+                        if tree.node(p.syntax).kind == SyntaxKind::Group {
+                            cur = p_idx;
+                            continue;
+                        }
+                        if is_indirect_fn_call(p, tree) && slot == 0 {
+                            break true;
+                        }
+                        if is_direct_fn_call(p, interfaces) {
+                            let param_idx = if p.receiver.is_some()
+                                && p.operands.first().copied() == p.receiver
+                            {
+                                Some(slot as u32)
+                            } else if slot >= 1 {
+                                Some((slot - 1) as u32)
+                            } else {
+                                None
+                            };
+                            if let Some(pi) = param_idx {
+                                break is_callee_param_non_escaping(
+                                    p.symbol,
+                                    p.native.as_deref(),
+                                    pi,
+                                    &non_escaping,
+                                    &sym_to_func,
+                                    signatures,
+                                );
+                            }
+                        }
+                        break false;
+                    };
+                    if !use_ok {
+                        safe = false;
+                        break;
+                    }
+                }
+                if safe {
+                    for lam in &body.lambdas {
+                        if !lam.captures.contains(&bid) {
+                            continue;
+                        }
+                        let lam_ok = lam.scoped_call.as_ref().is_some_and(|sc| {
+                            is_callee_param_non_escaping(
+                                sc.callee_symbol,
+                                sc.callee_native.as_deref(),
+                                sc.param_index,
+                                &non_escaping,
+                                &sym_to_func,
+                                signatures,
+                            )
+                        });
+                        if !lam_ok {
+                            safe = false;
+                            break;
+                        }
+                    }
+                }
+                if !safe {
+                    mask &= !(1u32 << k);
+                    changed = true;
+                }
+            }
+            non_escaping[i] = mask;
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    (non_escaping, sym_to_func)
+}
+
+fn check_body_scoped_captures(
+    body: &CheckedBody,
+    non_escaping: &[u32],
+    sym_to_func: &HashMap<SymRef, usize>,
+    signatures: &Signatures,
+    diags: &mut DiagBag,
+    any_error: &mut bool,
+) -> u32 {
+    let mut escaping_generic = 0u32;
+    for lam in &body.lambdas {
+        let non_escaping_ok = lam.scoped_call.as_ref().is_some_and(|sc| {
+            is_callee_param_non_escaping(
+                sc.callee_symbol,
+                sc.callee_native.as_deref(),
+                sc.param_index,
+                non_escaping,
+                sym_to_func,
+                signatures,
+            )
+        });
+        if non_escaping_ok {
+            continue;
+        }
+        escaping_generic |= lam.generic_captures;
+        for cap in &lam.cap_captures {
+            *any_error = true;
+            let diag = Diagnostic::new(
+                ErrorCode::CapabilityCapture,
+                cap.use_span,
+                "an anonymous function can't capture a capability",
+            )
+            .with_primary_text("pass capabilities as parameters instead")
+            .with_reason(
+                "Anonymous functions can't capture capabilities, or values holding them \
+                 (reference 11.4).",
+            )
+            .with_secondary(Label::with_text(cap.decl_span, "declared here"));
+            let _ = diags.push(diag);
+        }
+    }
+    escaping_generic
+}
+
 /// Rejects generic function instantiations whose anonymous functions capture a type parameter
-/// instantiated with a capability or capability-holding value (`mo_check_capture_arguments`).
+/// instantiated with a capability or capability-holding value, and validates deferred
+/// scoped-capability closure captures (`mo_check_capture_arguments`).
 #[must_use]
 #[expect(
     clippy::too_many_arguments,
@@ -411,22 +660,97 @@ pub fn check_capture_arguments(
     services: &[CheckedService],
     diags: &mut DiagBag,
 ) -> bool {
-    if functions.is_empty() {
-        return true;
-    }
+    let (non_escaping, sym_to_func) = if functions.is_empty() {
+        (Vec::new(), HashMap::new())
+    } else {
+        compute_non_escaping_params(modules, interfaces, signatures, functions)
+    };
+
+    let mut any_cap_error = false;
     let mut free = vec![0u32; functions.len()];
     let mut any = 0u32;
     for (i, func) in functions.iter().enumerate() {
-        free[i] = func.body.capture_free_parameters;
+        let esc = check_body_scoped_captures(
+            &func.body,
+            &non_escaping,
+            &sym_to_func,
+            signatures,
+            diags,
+            &mut any_cap_error,
+        );
+        free[i] = func.body.capture_free_parameters | esc;
         any |= free[i];
     }
     for spec in specs {
+        let esc = check_body_scoped_captures(
+            &spec.body,
+            &non_escaping,
+            &sym_to_func,
+            signatures,
+            diags,
+            &mut any_cap_error,
+        );
         if let Some(subj) = spec.subject {
-            free[subj.index()] |= spec.body.capture_free_parameters;
-            any |= spec.body.capture_free_parameters;
+            let combined = spec.body.capture_free_parameters | esc;
+            free[subj.index()] |= combined;
+            any |= combined;
         }
     }
-    if any == 0 {
+    for c in constants {
+        let _ = check_body_scoped_captures(
+            &c.initializer,
+            &non_escaping,
+            &sym_to_func,
+            signatures,
+            diags,
+            &mut any_cap_error,
+        );
+    }
+    for svc in services {
+        let _ = check_body_scoped_captures(
+            &svc.initializer,
+            &non_escaping,
+            &sym_to_func,
+            signatures,
+            diags,
+            &mut any_cap_error,
+        );
+        for timer in &svc.timers {
+            let _ = check_body_scoped_captures(
+                &timer.interval,
+                &non_escaping,
+                &sym_to_func,
+                signatures,
+                diags,
+                &mut any_cap_error,
+            );
+        }
+        for promise in &svc.promises {
+            let _ = check_body_scoped_captures(
+                &promise.spec.body,
+                &non_escaping,
+                &sym_to_func,
+                signatures,
+                diags,
+                &mut any_cap_error,
+            );
+            for anchor in &promise.anchors {
+                let _ = check_body_scoped_captures(
+                    &anchor.body,
+                    &non_escaping,
+                    &sym_to_func,
+                    signatures,
+                    diags,
+                    &mut any_cap_error,
+                );
+            }
+        }
+    }
+    if any_cap_error {
+        diags.sort();
+        return false;
+    }
+    if any == 0 || functions.is_empty() {
         return true;
     }
     let mut ctx = CapturesCtx {

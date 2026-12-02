@@ -1,6 +1,6 @@
 E0066 9.1
 0:26..27
-a type parameter isn't a distinct single capital letter
-Your own types take type parameters, which are single capital letters (reference 9.1; names in reference 2.3).
-type parameters must be distinct single letters
+a type parameter isn't valid
+Your own types and generic functions take distinct capitalized type parameter names that don't shadow built-in types (reference 9.1; names in reference 2.3).
+type parameters must be distinct capitalized names
 fixes 0

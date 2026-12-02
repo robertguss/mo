@@ -507,8 +507,7 @@ arguments they are function values, as in `shapes.map(Shape.to_text)`.
 
 ### 5.5 Generic functions
 
-A single capital letter in a signature is a type parameter, and `where` asks
-for abilities (section 9):
+A generic function either lists its type parameters explicitly in brackets right after its name (single letters or capitalized names like `fn pair[Key, Val](...)`), or omits the brackets to quantify single capital letters in left-to-right first-mention declaration order across parameters and return type. When brackets are given, only the listed names are type parameters, and `where` asks for abilities separated by `+` or commas (section 9):
 
 ```mo
 fn largest(items: List(T)) : Option(T) where T: Order
@@ -525,7 +524,7 @@ own copy of the function, and such a call would need copies without end: for
 `Tree(List(T))`, `Tree(List(List(T)))`, and so on.
 
 When a generic function's type parameters aren't decided by its arguments,
-supply them in brackets before the call, in alphabetical order:
+supply them in brackets before the call, in declaration order:
 `Json.decode[User](text)` or `Json.schema[User]()`.
 
 ### 5.6 Functions as values
@@ -546,9 +545,10 @@ end)
 
 An anonymous function can read names in scope where it is made and can declare
 and assign its own local `var` bindings, but it can't assign a `var` from an
-enclosing function and can't capture a capability (section 11.4), so it can do
-only what its parameters allow; it may take a capability as a parameter. So
-printing each item works in a `for` loop, not inside `map`.
+enclosing function. It can capture a capability only when passed inline directly
+into a non-escaping parameter of a call (such as `List.map` or
+`Sqlite.transaction`), never when bound to a name, stored in data, or returned
+(section 11.4); an escaping closure still can do only what its parameters allow.
 
 An anonymous function may read a `var` from the function around it only if
 nothing assigns that `var` after the anonymous function is made, including in
@@ -676,11 +676,13 @@ end
 ```
 
 The arms must cover every possible value; if they don't, the error lists what's
-missing. When the value is a choice type, a whole arm can't be a catch-all, `_`
-or a name: list the cases, so that a case added later shows every place that
-must handle it. Inside a pattern, `_` and names may stand for anything, as in
-`Error(_)`. Arms with the same body share a line, as in `Saturday | Sunday: "weekend"`,
-and an arm may have a guard, as in `Some(n) if n > 10: "many"`.
+missing. When the value is a choice type, a pattern arm can't be a bare
+catch-all, `_` or a name: list the cases, or write an explicit final `else:`
+arm (`else: expr` or a multi-line `else:` block) when remaining cases share one
+fallback; `else:` must be the last arm and must not be redundant. Inside a
+pattern, `_` and names may stand for anything, as in `Error(_)`. Arms with
+the same body share a line, as in `Saturday | Sunday: "weekend"`, and an arm
+may have a guard, as in `Some(n) if n > 10: "many"`.
 
 ### 7.3 Patterns
 
@@ -873,7 +875,7 @@ value.
 
 ### 9.1 Generic types
 
-`List(T)`, `Map(K, V)` and your own types take type parameters:
+`List(T)`, `Map(K, V)` and your own types take type parameters (single letters or capitalized names like `Key`, `Val`):
 
 ```mo
 struct Page(T)
@@ -967,8 +969,18 @@ fn to_text(money: Money) : Text
 end
 ```
 
-There are no user-defined abilities in v0.1. Code that needs something other
-than these six takes a function as a parameter.
+Static user-defined abilities are declared at top level with `ability Name ... end`, listing pure `fn` signatures using `Self` for the conforming type (and exported with `expose Name`). A type `T` satisfies an ability `A` structurally when `T`'s declaring module (or `A`'s declaring module) defines pure top-level functions matching every method signature in `A`, and generic functions constrained with `where T: A` (or `Mod.A`) call methods either as `x.method(...)` or `A.method(x, ...)`, monomorphized statically with zero runtime dispatch.
+
+<!-- mo-example: fragment -->
+```mo
+ability Summary
+  fn summarize(x: Self) : Text
+end
+
+fn show[Item](x: Item) : Text where Item: Summary
+  x.summarize
+end
+```
 
 `Json` (with `use Json`) gives `x.to_json : Json`, `Json.encode(x)`,
 `Json.encode_pretty(x)`, `Json.decode[T](input)` and
@@ -1156,8 +1168,9 @@ folder the program was started in. `main` can't list a `Connection`, a `Sqlite.D
 or a `Files.File`: a program gets them only from a `Network`, a `Sqlite`, a `Files` or a `ReadFiles`.
 
 `main` returns nothing, and the program exits with status 0; or an `Int`, the
-exit status, from 0 to 255; or `Result(Unit, E)`, where `Error(e)` prints `e`'s
-text form to standard error and exits with status 1.
+exit status, from 0 to 255; or `Result(Unit, E)` (exit 0 on `Ok(Unit)`) or
+`Result(Int, E)` (validating and returning the `Int` exit status on `Ok(code)`),
+where `Error(e)` prints `e`'s text form to standard error and exits with status 1.
 
 ```mo
 ## Prints the first line of each file named on the command line.
@@ -1193,8 +1206,11 @@ summary = try summarize(files.within("reports").read_only)
 
 - Records may hold capabilities, so a function that needs several can take one
   record.
-- Anonymous functions can't capture capabilities, or values holding them. A
-  function that needs one takes it as a parameter.
+- Anonymous functions can't capture capabilities, or values holding them, when
+  they can escape (bound to a name, stored, or returned); an inline lambda
+  passed directly to a non-escaping function parameter borrows outer
+  capabilities safely for the duration of that call. Otherwise pass capabilities
+  as parameters.
 - Only the runtime makes real capabilities. Tests, examples and promises use
   fakes (section 12.4).
 - Capabilities have no abilities: they can't be compared, printed or used as
@@ -2540,9 +2556,11 @@ gives `Error(Sqlite.SqlFailed(message: ...))`; and `ATTACH`, `DETACH`,
 `NotPermitted(reason: Text)`, and `SqlFailed(message: Text)`. The cases of both
 types are written with `Sqlite.` in front, in expressions and in patterns, as in
 `Sqlite.Integer(7)` and `Sqlite.NotPermitted(reason: _)`. Both have text forms
-and comparisons. `Sqlite.transaction(db: Sqlite.Database,
-ctx: C, work: fn(Sqlite.Database, C) : Result(T, E), on_sql: fn(SqliteError) :
-E) : Result(T, E)` runs `work` inside `BEGIN IMMEDIATE`, committing on `Ok` and
+and comparisons. `Sqlite.transaction(db: Sqlite.Database, work: fn(Sqlite.Database) :
+Result(T, E), on_sql: fn(SqliteError) : E) : Result(T, E)` and
+`Sqlite.transaction_with(db: Sqlite.Database, ctx: C, work: fn(Sqlite.Database, C) :
+Result(T, E), on_sql: fn(SqliteError) : E) : Result(T, E)` run `work` inside
+`BEGIN IMMEDIATE`, committing on `Ok` and
 rolling back on `Error` while preserving `work`'s error value, and
 `Sqlite.decode[T](rows: Sqlite.Rows) : Result(List(T), SqliteDecodeError)`,
 `Sqlite.decode_one[T](rows: Sqlite.Rows) : Result(T, SqliteDecodeError)` and
@@ -2693,15 +2711,16 @@ Sections 11.5, 11.6 and 11.7 fix the order and number of `api` and `actor` claus
 module      = "module" Path NL ("expose" exposed ("," exposed)* NL)? use* item*
 exposed     = name | Name | Name "(" ".." ")"
 use         = "use" Path ("as" Name)? ("{" (name | Name) ("," (name | Name))* "}")? NL
-item        = function | struct | enum | test | actor | api | name "=" expr NL
+item        = function | struct | enum | ability | test | actor | api | name "=" expr NL
+ability     = "ability" Name NL ("fn" name "(" params? ")" (":" type)? NL)+ "end" NL
 actor       = "durable"? "actor" Name NL ("state" type "=" expr NL | "calls" name ("," name)* NL | "every" expr name NL | promise)* "end" NL
 api         = "api" NL api-clause* "end" NL
 api-clause  = "port" digits NL | "cors" text NL | "sqlite" name "from" text NL | "actor" name ":" type NL | "static" text "from" text NL | "auth" type "via" (Name ".")? name NL | "job" text (Name ".")? name ("every" expr)? NL | "status" Name ("." Name)? ("(" "_" ("," "_")* ")")? "=" digits NL | "wrap" (Name ".")? name NL | api-route | api-mcp
 api-route   = ("get" | "post" | "put" | "patch" | "delete") text (Name ".")? ((Name ".")? name) NL | "scope" text NL (api-route | api-mcp | "wrap" (Name ".")? ((Name ".")? name) NL)* "end" NL
 api-mcp     = "mcp" text NL (("tool"? text?) ((Name ".")? Name ".")? name NL)* "end" NL
-function    = "fn" name "(" params? ")" (":" type)? where? NL (promise | examples)* statement* "end" NL
+function    = "fn" name ("[" Name ("," Name)* "]")? "(" params? ")" (":" type)? where? NL (promise | examples)* statement* "end" NL
 params      = name ":" type ("," name ":" type)*
-where       = "where" Name ":" Name ("," Name ":" Name)*
+where       = "where" Name ":" Name ("." Name)? ("+" Name ("." Name)?)* ("," Name ":" Name ("." Name)? ("+" Name ("." Name)?)*)*
 type        = Name ("." Name)? ("(" type ("," type)* ")")?
             | "(" type ("," type)+ ")"
             | "fn" "(" (type ("," type)*)? ")" (":" type)?
@@ -2731,7 +2750,7 @@ expr        = "if" expr ":" expr "else" (":" expr | expr)        # one-line if; 
             | "stop" text
 literal     = whole | decimal | char | text | "true" | "false"
 arg         = expr | name ":" expr
-arm         = pattern ("|" pattern)* ("if" expr)? ":" simple? NL
+arm         = (pattern ("|" pattern)* ("if" expr)? | "else") ":" simple? NL
 target      = name ("." name)* | "_" | "(" binding ("," binding)+ ")"
 binding     = name | "_" | "(" binding ("," binding)+ ")"
 pattern     = "_" | name | literal | "-" number | Name ("." Name)?

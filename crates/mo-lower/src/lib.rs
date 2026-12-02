@@ -174,7 +174,10 @@ fn emit_entry(p: &mut Lowering<'_>, main_idx: Option<usize>) -> LowerResult<()> 
         }
     }
 
-    let add_console = checked.result == CheckedEntryResult::Result && console_var.is_none();
+    let add_console = matches!(
+        checked.result,
+        CheckedEntryResult::Result | CheckedEntryResult::ResultStatus
+    ) && console_var.is_none();
     let mut w_params = main_params.clone();
     let mut w_meta_params = main_meta_params;
     if add_console || has_actor_param {
@@ -219,7 +222,7 @@ fn emit_entry(p: &mut Lowering<'_>, main_idx: Option<usize>) -> LowerResult<()> 
             let zero = p.expr_int(0)?;
             p.expr_let(tmp, call, zero)?
         }
-        CheckedEntryResult::Result => {
+        CheckedEntryResult::Result | CheckedEntryResult::ResultStatus => {
             let Some(err_proof) = checked.error_text else {
                 return p.refuse(
                     ErrorCode::LowerUnfinished,
@@ -228,7 +231,12 @@ fn emit_entry(p: &mut Lowering<'_>, main_idx: Option<usize>) -> LowerResult<()> 
             };
             let ok_var = p.fresh()?;
             let err_var = p.fresh()?;
-            let ok_body = p.expr_int(0)?;
+            let ok_body = if checked.result == CheckedEntryResult::ResultStatus {
+                let ov = p.expr_var(ok_var.clone())?;
+                status_check(p, ov)?
+            } else {
+                p.expr_int(0)?
+            };
             let ev = p.expr_var(err_var.clone())?;
             let text_e = lower_to_text(p, err_proof, None, ModuleId(0), 0, ev)?;
             let cv = p.expr_var(console_var.unwrap_or_default())?;

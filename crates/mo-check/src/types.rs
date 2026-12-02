@@ -3,6 +3,8 @@
 
 use std::collections::HashMap;
 
+use mo_def::limits::MO_LIMIT_TYPE_PARAMETERS;
+
 use crate::ids::{ModuleId, NativeSigId, SymRef, TypeId};
 
 /// Built-in capability type names in `MO_CAP_*` order (`src/base/capabilities.c`),
@@ -608,7 +610,9 @@ pub struct SourceType {
     pub arguments: Vec<TypeId>,
     /// Longest path to a leaf; a leaf has height 0.
     pub height: u32,
-    /// Bitmask of abstract single-letter parameters `'A'..='Z'` (bits 0..25).
+    /// Declaration-order type parameter slot `0..MO_LIMIT_TYPE_PARAMETERS` for `Parameter` types.
+    pub param_index: Option<u8>,
+    /// Bitmask of abstract type parameters (`bits 0..MO_LIMIT_TYPE_PARAMETERS`).
     pub parameters: u32,
 }
 
@@ -618,18 +622,15 @@ impl SourceType {
         self.kind == SourceTypeKind::Named && self.module.is_none() && self.name == target
     }
 
-    /// Returns the `0..26` parameter letter index if this is a `Parameter` type.
+    /// Returns the `0..MO_LIMIT_TYPE_PARAMETERS` declaration-order slot if this is a `Parameter` type.
     #[must_use]
-    pub fn param_letter(&self) -> Option<usize> {
+    pub fn param_slot(&self) -> Option<usize> {
         if self.kind != SourceTypeKind::Parameter {
             return None;
         }
-        let b = *self.name.as_bytes().first()?;
-        if b.is_ascii_uppercase() {
-            Some((b - b'A') as usize)
-        } else {
-            None
-        }
+        self.param_index
+            .filter(|&slot| u64::from(slot) < MO_LIMIT_TYPE_PARAMETERS)
+            .map(usize::from)
     }
 }
 
@@ -639,6 +640,7 @@ struct InternKey {
     module: Option<ModuleId>,
     owner: TypeOwner,
     name: String,
+    param_index: Option<u8>,
     arguments: Vec<TypeId>,
 }
 
@@ -670,7 +672,7 @@ impl TypeArena {
         &self.types[id.index()]
     }
 
-    /// Interns a type node, computing its `height` and `parameters` mask from its children.
+    /// Interns a non-parameter type node, computing its `height` and `parameters` mask from children.
     pub fn intern(
         &mut self,
         kind: SourceTypeKind,
@@ -679,12 +681,48 @@ impl TypeArena {
         owner: TypeOwner,
         arguments: Vec<TypeId>,
     ) -> TypeId {
+        self.intern_with_slot(kind, name, module, owner, None, arguments)
+    }
+
+    /// Interns a `Parameter` type node at declaration-order `slot`.
+    pub fn intern_param(
+        &mut self,
+        name: impl Into<String>,
+        module: Option<ModuleId>,
+        owner: TypeOwner,
+        slot: u8,
+    ) -> TypeId {
+        self.intern_with_slot(
+            SourceTypeKind::Parameter,
+            name,
+            module,
+            owner,
+            Some(slot),
+            Vec::new(),
+        )
+    }
+
+    fn intern_with_slot(
+        &mut self,
+        kind: SourceTypeKind,
+        name: impl Into<String>,
+        module: Option<ModuleId>,
+        owner: TypeOwner,
+        param_index: Option<u8>,
+        arguments: Vec<TypeId>,
+    ) -> TypeId {
         let name = name.into();
+        let param_index = if kind == SourceTypeKind::Parameter {
+            param_index
+        } else {
+            None
+        };
         let key = InternKey {
             kind,
             module,
             owner,
             name: name.clone(),
+            param_index,
             arguments: arguments.clone(),
         };
         if let Some(&existing) = self.index.get(&key) {
@@ -692,10 +730,9 @@ impl TypeArena {
         }
         let mut height = 0u32;
         let mut parameters = if kind == SourceTypeKind::Parameter {
-            name.as_bytes()
-                .first()
-                .filter(|b| b.is_ascii_uppercase())
-                .map_or(0, |&b| 1u32 << u32::from(b - b'A'))
+            param_index
+                .filter(|&slot| u64::from(slot) < MO_LIMIT_TYPE_PARAMETERS)
+                .map_or(0, |slot| 1u32 << u32::from(slot))
         } else {
             0
         };
@@ -715,6 +752,7 @@ impl TypeArena {
             owner,
             arguments,
             height,
+            param_index,
             parameters,
         });
         self.index.insert(key, id);
@@ -753,32 +791,14 @@ impl TypeArena {
 
     /// Interns the canonical `Option(T)` template type (`mo_builtin_template`).
     pub fn intern_option_template(&mut self) -> TypeId {
-        let param_t = self.intern(
-            SourceTypeKind::Parameter,
-            "T",
-            None,
-            TypeOwner::BuiltinOption,
-            Vec::new(),
-        );
+        let param_t = self.intern_param("T", None, TypeOwner::BuiltinOption, 0);
         self.intern_builtin_applied("Option", vec![param_t])
     }
 
     /// Interns the canonical `Result(T, E)` template type (`mo_builtin_template`).
     pub fn intern_result_template(&mut self) -> TypeId {
-        let param_t = self.intern(
-            SourceTypeKind::Parameter,
-            "T",
-            None,
-            TypeOwner::BuiltinResult,
-            Vec::new(),
-        );
-        let param_e = self.intern(
-            SourceTypeKind::Parameter,
-            "E",
-            None,
-            TypeOwner::BuiltinResult,
-            Vec::new(),
-        );
+        let param_t = self.intern_param("T", None, TypeOwner::BuiltinResult, 0);
+        let param_e = self.intern_param("E", None, TypeOwner::BuiltinResult, 1);
         self.intern_builtin_applied("Result", vec![param_t, param_e])
     }
 
@@ -794,6 +814,7 @@ impl TypeArena {
             || ta.module != tb.module
             || ta.owner != tb.owner
             || ta.name != tb.name
+            || ta.param_index != tb.param_index
             || ta.arguments.len() != tb.arguments.len()
         {
             return false;

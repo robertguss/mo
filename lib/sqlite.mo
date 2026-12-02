@@ -7,6 +7,7 @@ execute,
 stats,
 reset_stats,
 transaction,
+transaction_with,
 decode,
 decode_one,
 decode_optional,
@@ -75,15 +76,14 @@ end
 ## Runs `work` inside a `BEGIN IMMEDIATE` transaction, committing on `Ok` and rolling back on `Error`.
 fn transaction(
   db: Sqlite.Database,
-  ctx: C,
-  work: fn(Sqlite.Database, C) : Result(T, E),
+  work: fn(Sqlite.Database) : Result(T, E),
   on_sql: fn(SqliteError) : E
 ) : Result(T, E)
   case db.run("BEGIN IMMEDIATE", [])
     Error(sql_err): return Error(on_sql(sql_err))
     Ok(_): Unit
   end
-  case work(db, ctx)
+  case work(db)
     Ok(val):
       case db.run("COMMIT", [])
         Ok(_): Ok(val)
@@ -95,6 +95,16 @@ fn transaction(
       _rb = db.run("ROLLBACK", [])
       Error(app_err)
   end
+end
+
+## Runs `work(tx, ctx)` inside a `BEGIN IMMEDIATE` transaction, committing on `Ok` and rolling back on `Error`.
+fn transaction_with(
+  db: Sqlite.Database,
+  ctx: C,
+  work: fn(Sqlite.Database, C) : Result(T, E),
+  on_sql: fn(SqliteError) : E
+) : Result(T, E)
+  transaction(db, fn(tx) work(tx, ctx) end, on_sql)
 end
 
 ## Decodes every row in `rows` into a struct `T` by matching SQL column names to field names.
@@ -604,20 +614,25 @@ test "db.execute, foreign keys, typed row decoding, and transactions"
   _s3 = must_ok(
     db.run("CREATE TABLE ledger(id INTEGER PRIMARY KEY AUTOINCREMENT, amount INTEGER NOT NULL)", [])
   )
-  ok_tx = Sqlite.transaction(db, 50, transfer_step, fn(e) DbErr("#{e}") end)
+  ok_tx = Sqlite.transaction_with(db, 50, transfer_step, fn(e) DbErr("#{e}") end)
   assert ok_tx == Ok(1)
   rolled_back = Sqlite.transaction(
     db,
-    -10,
-    fn(tx_db, d)
+    fn(tx_db)
       _ins = must_ok(tx_db.execute("INSERT INTO ledger(amount) VALUES (999)", []))
-      transfer_step(tx_db, d)
+      transfer_step(tx_db, -10)
     end,
     fn(e) DbErr("#{e}") end
   )
   assert rolled_back == Error(InsufficientFunds)
-  ledger_rows = must_ok(db.query("SELECT amount FROM ledger", []))
-  assert ledger_rows.rows == [[Sqlite.Integer(50)]]
+  ok_closure = Sqlite.transaction(
+    db,
+    fn(tx_db) transfer_step(tx_db, 25) end,
+    fn(e) DbErr("#{e}") end
+  )
+  assert ok_closure == Ok(2)
+  ledger_rows = must_ok(db.query("SELECT amount FROM ledger ORDER BY id", []))
+  assert ledger_rows.rows == [[Sqlite.Integer(50)], [Sqlite.Integer(25)]]
 end
 
 fn assert_query_budget(db: Sqlite.Database, max_queries: Int) : Unit
@@ -675,7 +690,8 @@ test "exec_batch runs multiple statements, reports errors, enforces the authoriz
   db = must_ok(sql.open("batch.db"))
   assert db.exec_batch(
     "CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items VALUES (1, 'one'); INSERT INTO items VALUES (2, 'two');"
-  ) == Ok(Unit)
+  ) ==
+    Ok(Unit)
   rows = must_ok(db.query("SELECT id, name FROM items ORDER BY id", []))
   assert rows.rows == [
     [Sqlite.Integer(1), Sqlite.String("one")],

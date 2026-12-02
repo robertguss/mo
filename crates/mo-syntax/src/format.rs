@@ -543,6 +543,41 @@ impl<'a> Printer<'a> {
         self.node_opt(field_opt);
     }
 
+    fn format_case_arm_body(&mut self, body_id: NodeId, arm_id: NodeId) {
+        let n = self.tree.node(arm_id);
+        let body = self.tree.node(body_id);
+        let first_stmt = if body.children.len() == 1 {
+            body.children[0]
+        } else {
+            None
+        };
+        let inline_body = first_stmt.is_some_and(|stmt_id| {
+            let stmt = self.tree.node(stmt_id);
+            if !stmt.leading.is_empty() {
+                return false;
+            }
+            let only_id = if stmt.kind == SyntaxKind::ExprStmt {
+                stmt.children.first().copied().flatten().unwrap_or(stmt_id)
+            } else {
+                stmt_id
+            };
+            !matches!(
+                self.tree.node(only_id).kind,
+                SyntaxKind::For | SyntaxKind::While | SyntaxKind::Case | SyntaxKind::If
+            )
+        });
+        if inline_body {
+            self.text(" ");
+            self.node_opt(first_stmt);
+            self.op(DocKind::LineIf);
+            self.op(DocKind::Nest);
+            self.emit_comments(&n.ending, false);
+            self.op(DocKind::Unnest);
+        } else {
+            self.block_body(Some(body_id), arm_id);
+        }
+    }
+
     fn node_opt(&mut self, nid: Option<NodeId>) {
         match nid {
             Some(id) => self.node(id, None),
@@ -671,6 +706,9 @@ impl<'a> Printer<'a> {
                 self.op(DocKind::Group);
                 self.text("fn ");
                 self.node_opt(child(0));
+                if let Some(tparams) = child(6) {
+                    self.sequence_brackets(None, tparams, "[", "]");
+                }
                 if let Some(params) = child(1) {
                     self.sequence_brackets(None, params, "(", ")");
                 } else {
@@ -733,11 +771,37 @@ impl<'a> Printer<'a> {
                         let p = self.tree.node(pair);
                         self.node_opt(p.children.first().copied().flatten());
                         self.text(": ");
-                        self.node_opt(p.children.get(1).copied().flatten());
+                        for (j, &ab) in p.children.iter().skip(1).enumerate() {
+                            if j != 0 {
+                                self.text(" + ");
+                            }
+                            self.node_opt(ab);
+                        }
                     } else {
                         self.doc.ok = false;
                     }
                 }
+            }
+            SyntaxKind::Ability => {
+                self.clause_word("ability");
+                self.node_opt(child(0));
+                self.block_body(child(1), nid);
+                self.text("end");
+            }
+            SyntaxKind::AbilityMethod => {
+                self.op(DocKind::Group);
+                self.text("fn ");
+                self.node_opt(child(0));
+                if let Some(params) = child(1) {
+                    self.sequence_brackets(None, params, "(", ")");
+                } else {
+                    self.doc.ok = false;
+                }
+                if let Some(ret) = child(2) {
+                    self.text(" : ");
+                    self.node(ret, None);
+                }
+                self.op(DocKind::EndGroup);
             }
             SyntaxKind::Struct | SyntaxKind::Enum => {
                 self.text(if n.kind == SyntaxKind::Struct {
@@ -1110,37 +1174,15 @@ impl<'a> Printer<'a> {
                     self.doc.ok = false;
                     return;
                 };
-                let body = self.tree.node(body_id);
-                let first_stmt = if body.children.len() == 1 {
-                    body.children[0]
-                } else {
-                    None
+                self.format_case_arm_body(body_id, nid);
+            }
+            SyntaxKind::ElseArm => {
+                self.text("else:");
+                let Some(body_id) = child(0) else {
+                    self.doc.ok = false;
+                    return;
                 };
-                let inline_body = first_stmt.is_some_and(|stmt_id| {
-                    let stmt = self.tree.node(stmt_id);
-                    if !stmt.leading.is_empty() {
-                        return false;
-                    }
-                    let only_id = if stmt.kind == SyntaxKind::ExprStmt {
-                        stmt.children.first().copied().flatten().unwrap_or(stmt_id)
-                    } else {
-                        stmt_id
-                    };
-                    !matches!(
-                        self.tree.node(only_id).kind,
-                        SyntaxKind::For | SyntaxKind::While | SyntaxKind::Case | SyntaxKind::If
-                    )
-                });
-                if inline_body {
-                    self.text(" ");
-                    self.node_opt(first_stmt);
-                    self.op(DocKind::LineIf);
-                    self.op(DocKind::Nest);
-                    self.emit_comments(&n.ending, false);
-                    self.op(DocKind::Unnest);
-                } else {
-                    self.block_body(Some(body_id), nid);
-                }
+                self.format_case_arm_body(body_id, nid);
             }
             SyntaxKind::Lambda => {
                 self.text("fn");

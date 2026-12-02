@@ -134,23 +134,30 @@ fn format_function_sig(prog: &CheckedProgram, sig: &FunctionSignature, out: &mut
     }
     let ab_names = ["Equal", "Hash", "Order", "Text", "Number", "Json"];
     let mut any_req = false;
-    for (i, &mask) in sig.requirements.iter().enumerate() {
-        if mask == 0 {
+    for (i, req) in sig.requirements.iter().enumerate() {
+        if req.is_empty() {
             continue;
         }
         out.push_str(if any_req { ", " } else { " where " });
-        out.push((b'A' + i as u8) as char);
+        out.push_str(&prog.signatures.types.get(sig.type_parameters[i]).name);
         out.push_str(": ");
         any_req = true;
         let mut first = true;
         for (b, ab) in ab_names.iter().enumerate() {
-            if (mask & (1u8 << b)) != 0 {
+            if (req.builtins & (1u8 << b)) != 0 {
                 if !first {
                     out.push_str(" + ");
                 }
                 out.push_str(ab);
                 first = false;
             }
+        }
+        for &user_sym in &req.users {
+            if !first {
+                out.push_str(" + ");
+            }
+            out.push_str(&prog.interfaces.symbol(user_sym).name);
+            first = false;
         }
     }
 }

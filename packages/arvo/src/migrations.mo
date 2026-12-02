@@ -26,13 +26,6 @@ struct AppliedMigration
   applied_at: Time
 end
 
-struct ApplyPlan
-  migration: Migration
-  statements: List(Text)
-  checksum: Text
-  applied_at_iso: Text
-end
-
 tracking_table_ddl = "CREATE TABLE IF NOT EXISTS _arvo_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at TEXT NOT NULL) STRICT"
 
 fn ident_word_char?(ch: Char) : Bool
@@ -158,22 +151,6 @@ fn format_utc_iso(t: Time) : Text
   "#{whole}.#{frac}#{zeros}Z"
 end
 
-fn apply_single_tx(tx_db: Sqlite.Database, plan: ApplyPlan) : Result(Unit, MigrationError)
-  for stmt in plan.statements
-    try tx_db.run(stmt, []).map_error(fn(e) Sql(e) end)
-  end
-  _ins = try tx_db.execute(
-    "INSERT INTO _arvo_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)",
-    [
-      Sqlite.Integer(plan.migration.version),
-      Sqlite.String(plan.migration.name),
-      Sqlite.String(plan.checksum),
-      Sqlite.String(plan.applied_at_iso)
-    ]
-  ).map_error(fn(e) Sql(e) end)
-  Ok(Unit)
-end
-
 ## Returns the ascending list of already-applied migration version numbers in `db`.
 fn applied_versions(db: Sqlite.Database) : Result(List(Int), MigrationError)
   try db.run(tracking_table_ddl, []).map_error(fn(e) Sql(e) end)
@@ -227,13 +204,28 @@ fn run(db: Sqlite.Database, clock: Clock, migrations: List(Migration)) : Result(
   var count = 0
   for m in migrations
     if not applied_map.has?(m.version)
-      plan = ApplyPlan(
-        migration: m,
-        statements: split_statements(m.sql),
-        checksum: migration_checksum(m.sql),
-        applied_at_iso: format_utc_iso(clock.now)
+      stmts = split_statements(m.sql)
+      checksum = migration_checksum(m.sql)
+      applied_at_iso = format_utc_iso(clock.now)
+      _tx = try Sqlite.transaction(
+        db,
+        fn(tx_db)
+          for stmt in stmts
+            try tx_db.run(stmt, []).map_error(fn(e) Sql(e) end)
+          end
+          _ins = try tx_db.execute(
+            "INSERT INTO _arvo_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)",
+            [
+              Sqlite.Integer(m.version),
+              Sqlite.String(m.name),
+              Sqlite.String(checksum),
+              Sqlite.String(applied_at_iso)
+            ]
+          ).map_error(fn(e) Sql(e) end)
+          Ok(Unit)
+        end,
+        fn(e) Sql(e) end
       )
-      _tx = try Sqlite.transaction(db, plan, apply_single_tx, fn(e) Sql(e) end)
       count += 1
     end
   end

@@ -132,6 +132,22 @@ pub struct CheckedTry {
     pub abilities: Vec<CheckedAbilityUse>,
 }
 
+/// Direct call target receiving an inline anonymous function expression without local binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopedLambdaArg {
+    pub callee_symbol: Option<SymRef>,
+    pub callee_native: Option<String>,
+    pub param_index: u32,
+}
+
+/// Capability capture deferred until cross-function non-escaping parameter analysis completes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeferredCapabilityCapture {
+    pub binding: CheckedBindingId,
+    pub use_span: Span,
+    pub decl_span: Span,
+}
+
 /// Checked anonymous function (`struct mo_checked_lambda`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedLambda {
@@ -142,6 +158,12 @@ pub struct CheckedLambda {
     pub body: CheckedExprId,
     /// Captured bindings in first-use order (capture by value).
     pub captures: Vec<CheckedBindingId>,
+    /// Direct call site consuming this inline lambda without binding/storing/returning it.
+    pub scoped_call: Option<ScopedLambdaArg>,
+    /// Capability captures deferred for validation against callee `non_escaping` params (`E0091`).
+    pub cap_captures: Vec<DeferredCapabilityCapture>,
+    /// Generic type-parameter mask captured only if this lambda escapes (`E0091`).
+    pub generic_captures: u32,
 }
 
 /// Typed expression node in written postorder (`struct mo_checked_expression`).
@@ -158,6 +180,7 @@ pub struct CheckedExpression {
     pub tool: Option<u32>,
     pub field: Option<u32>,
     pub receiver: Option<CheckedExprId>,
+    pub user_ability: Option<(SymRef, u32)>,
     pub arguments: Vec<TypeArgument>,
     pub abilities: Vec<CheckedAbilityUse>,
     pub or_kind: CheckedOr,
@@ -534,6 +557,7 @@ pub enum CheckedEntryResult {
     Unit,
     Status,
     Result,
+    ResultStatus,
 }
 
 /// Checked `main` entry contract (`struct mo_checked_entry`).

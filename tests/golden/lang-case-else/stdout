@@ -1,0 +1,6 @@
+zero
+small
+other:15
+red
+fallback:Blue
+fallback:Custom("gold")

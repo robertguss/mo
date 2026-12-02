@@ -3,6 +3,7 @@
 
 use mo_base::{DiagBag, Edit, Fix};
 use mo_def::ErrorCode;
+use mo_def::limits::MO_LIMIT_TYPE_PARAMETERS;
 use mo_syntax::{NodeId, SyntaxKind, TokenKind};
 
 use crate::checked::{CheckedOr, ServiceReply};
@@ -265,7 +266,7 @@ impl<'a> InferState<'a> {
         if !self.visible_data(owner_sym) {
             return InferValue::none();
         }
-        let mut parameters = [None; 26];
+        let mut parameters = [None; MO_LIMIT_TYPE_PARAMETERS as usize];
         let Some(ty) = self.annotation(data_ty, Some(&mut parameters), 0) else {
             return InferValue::none();
         };
@@ -501,16 +502,11 @@ impl<'a> InferState<'a> {
             let d = &self.signatures.data[data_id.index()];
             (d.symbol, d.ty, d.fields.len())
         };
-        let mut parameters = [None; 26];
+        let mut parameters = [None; MO_LIMIT_TYPE_PARAMETERS as usize];
         let owner_arg_types = self.signatures.types.get(data_ty).arguments.clone();
         for (i, param_ty) in owner_arg_types.iter().enumerate().take(arity) {
-            let pt = self.signatures.types.get(*param_ty);
-            if pt.kind == SourceTypeKind::Parameter
-                && pt.name.len() == 1
-                && pt.name.as_bytes()[0].is_ascii_uppercase()
-            {
-                let letter = (pt.name.as_bytes()[0] - b'A') as usize;
-                parameters[letter] = self.argument(root, i);
+            if let Some(slot) = self.signatures.types.get(*param_ty).param_slot() {
+                parameters[slot] = self.argument(root, i);
             }
         }
         let arg_children = self.node(args).children.clone();
@@ -1053,6 +1049,46 @@ impl<'a> InferState<'a> {
                 ty_module == Some(self.enclosing.module) || self.interfaces.symbol(os).insides
             });
 
+        if !ty_var
+            && ty_kind == SourceTypeKind::Parameter
+            && let Some(slot) = self
+                .enclosing
+                .type_parameters
+                .iter()
+                .position(|&tp| self.signatures.types.get(tp).name == ty_name)
+            && let Some(req) = self.enclosing.requirements.get(slot)
+        {
+            let user_abilities = req.users.clone();
+            let method_bytes = self.node_text(name);
+            let mut matches: Vec<(SymRef, usize)> = Vec::new();
+            for ab_sym in user_abilities {
+                if let Some((_, ab_sig)) = self.signatures.ability_signature_by_symbol(ab_sym) {
+                    for (midx, m) in ab_sig.methods.iter().enumerate() {
+                        if m.name.as_bytes() == method_bytes
+                            && m.params.first() == Some(&ab_sig.self_ty)
+                        {
+                            matches.push((ab_sym, midx));
+                        }
+                    }
+                }
+            }
+            if matches.len() == 1 {
+                return self.user_ability_method_value(matches[0].0, name);
+            }
+            if matches.len() > 1 {
+                let s1 = self.interfaces.symbol(matches[1].0).name_span;
+                let span = self.node(name).span;
+                let _ = self.problem(
+                    ErrorCode::NameClash,
+                    span,
+                    "more than one ability constraint defines this dot-call method",
+                    Some("Use Ability.method(x) to pick which ability to call (reference 9.2)."),
+                    Some(s1),
+                );
+                return InferValue::none();
+            }
+        }
+
         if (field_info.is_none() || !visible)
             && matches!(self.node_text(name), b"to_text" | b"compare" | b"to_json")
         {
@@ -1145,37 +1181,20 @@ impl<'a> InferState<'a> {
         let Some(did) = data_id else {
             return InferValue::none();
         };
-        let (data_ty_id, params_nid, owner_mod) = {
-            let d = &self.signatures.data[did.index()];
-            (d.ty, d.parameters, d.symbol.module)
-        };
-        let mut parameters = [None; 26];
-        for i in 0..ty_arity {
-            let Some(pnid) = params_nid else {
-                return InferValue::none();
-            };
-            let param_child = self
-                .modules
-                .module(owner_mod)
-                .syntax
-                .tree
-                .node(pnid)
-                .children[i];
-            let Some(pc) = param_child else {
-                return InferValue::none();
-            };
-            let letter_byte = self
-                .modules
-                .module(owner_mod)
-                .syntax
-                .tree
-                .node_text(pc)
-                .and_then(|b| b.first().copied())
-                .unwrap_or(b'A');
+        let data_ty_id = self.signatures.data[did.index()].ty;
+        let owner_arg_types = self.signatures.types.get(data_ty_id).arguments.clone();
+        let mut parameters = [None; MO_LIMIT_TYPE_PARAMETERS as usize];
+        for (i, &param_ty) in owner_arg_types.iter().enumerate().take(ty_arity) {
+            let slot = self
+                .signatures
+                .types
+                .get(param_ty)
+                .param_slot()
+                .unwrap_or(i);
             let Some(arg_t) = self.argument(ty, i) else {
                 return InferValue::none();
             };
-            parameters[(letter_byte - b'A') as usize] = Some(arg_t);
+            parameters[slot] = Some(arg_t);
             if self.failed {
                 return InferValue::none();
             }
@@ -1350,7 +1369,7 @@ impl<'a> InferState<'a> {
         {
             return InferValue::none();
         }
-        if self.checked && resolved.symbol.is_some() {
+        if self.checked && (resolved.symbol.is_some() || resolved.user_ability.is_some()) {
             if !self.record_syntax(name, resolved.clone()) {
                 return InferValue::none();
             }
@@ -2624,8 +2643,10 @@ impl<'a> InferState<'a> {
                     g.service = ce.service;
                     g.tool = ce.tool;
                     g.function_type = ce.function_type;
+                    g.type_parameters = ce.type_parameters;
                     g.requirements = ce.requirements;
                     g.parameters = ce.parameters;
+                    g.user_ability = ce.user_ability;
                     g.json_decode = ce.json_decode;
                 }
                 if receiver.is_some() {
@@ -2679,7 +2700,7 @@ impl<'a> InferState<'a> {
         if callee.ty.is_none() {
             return InferValue::none();
         }
-        let Some(fn_ty_id) = callee
+        let Some(_fn_ty_id) = callee
             .function_type
             .filter(|_| !callee.parameters.is_empty())
         else {
@@ -2696,7 +2717,7 @@ impl<'a> InferState<'a> {
             );
             return InferValue::none();
         };
-        let expected_count = self.signatures.types.get(fn_ty_id).parameters.count_ones() as usize;
+        let expected_count = callee.parameters.len();
         let arg_children = self.node(args).children.clone();
         if expected_count != arg_children.len() {
             let span = self.node(args).span;

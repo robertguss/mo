@@ -275,6 +275,7 @@ mod tests {
     fn pin_named_limits() {
         assert_eq!(limits::MO_LIMIT_BYTECODE_SIZE, 256 << 20);
         assert_eq!(limits::MO_LIMIT_PARAMETERS, 255);
+        assert_eq!(limits::MO_LIMIT_TYPE_PARAMETERS, 32);
         assert_eq!(limits::MO_LIMIT_BYTECODE_PARAMETERS, 256);
         assert_eq!(limits::MO_LIMIT_FIELDS, 65535);
         assert_eq!(limits::MO_LIMIT_CHOICE_CASES, 65535);

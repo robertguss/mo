@@ -128,7 +128,8 @@ fn build_service_promise_context(
         declaration: item,
         owner_kind: SyntaxKind::Fn,
         fn_type: fn_ty,
-        requirements: [0; 26],
+        type_parameters: Vec::new(),
+        requirements: Vec::new(),
         param_names,
     }
 }

@@ -231,6 +231,7 @@ static const struct {
     {"mcp", SOFT_MCP},
     {"status", SOFT_STATUS},
     {"durable", SOFT_DURABLE},
+    {"ability", SOFT_ABILITY},
     {"as", SOFT_AS},
 };
 

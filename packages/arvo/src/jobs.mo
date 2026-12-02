@@ -179,17 +179,6 @@ fn claim_due_in_tx(tx_db: Sqlite.Database, now_iso: Text, names_opt: Option(List
   Ok(Some(claimed))
 end
 
-fn run_claim_tx(tx_db: Sqlite.Database, ctx: (Text, List(Text))) : Result(
-  Option(JobRecord),
-  JobError
-)
-  claim_due_in_tx(tx_db, ctx.0, Some(ctx.1))
-end
-
-fn run_claim_any_tx(tx_db: Sqlite.Database, now_iso: Text) : Result(Option(JobRecord), JobError)
-  claim_due_in_tx(tx_db, now_iso, None)
-end
-
 ## Atomically claims the oldest due `'pending'` job whose `job_name` is in `job_names` (`BEGIN IMMEDIATE`).
 fn claim_next(db: Sqlite.Database, clock: Clock, job_names: List(Text)) : Result(
   Option(JobRecord),
@@ -197,7 +186,11 @@ fn claim_next(db: Sqlite.Database, clock: Clock, job_names: List(Text)) : Result
 )
   return Ok(None) if job_names.empty?
   now_iso = format_utc_iso(clock.now)
-  Sqlite.transaction(db, (now_iso, job_names), run_claim_tx, fn(e) Sql(e) end)
+  Sqlite.transaction(
+    db,
+    fn(tx_db) claim_due_in_tx(tx_db, now_iso, Some(job_names)) end,
+    fn(e) Sql(e) end
+  )
 end
 
 fn complete_at(db: Sqlite.Database, now: Time, job_id: Text) : Result(Unit, SqliteError)
@@ -265,7 +258,12 @@ fn drain_once(
   handler: fn(JobRecord) : Result(Unit, Text)
 ) : Result(Bool, SqliteError)
   return Error(Sqlite.SqlFailed(message: "worker_id must not be empty")) if worker_id.trim.empty?
-  claimed = case Sqlite.transaction(db, format_utc_iso(now), run_claim_any_tx, fn(e) Sql(e) end)
+  now_iso = format_utc_iso(now)
+  claimed = case Sqlite.transaction(
+    db,
+    fn(tx_db) claim_due_in_tx(tx_db, now_iso, None) end,
+    fn(e) Sql(e) end
+  )
     Ok(v): v
     Error(Sql(e)): return Error(e)
     Error(Decode(de)): return Error(Sqlite.SqlFailed(message: de.to_text))
@@ -310,13 +308,6 @@ fn list_recent(db: Sqlite.Database, limit: Int) : Result(List(JobRecord), JobErr
   Sqlite.decode[JobRecord](rows).map_error(fn(e) Decode(e) end)
 end
 
-fn enqueue_then_abort_tx(tx_db: Sqlite.Database, ctx: (SecureRandom, Clock)) : Result(Unit, Text)
-  try tx_db.run("INSERT INTO domain_items (name) VALUES ('draft')", []).map_error(fn(e) "#{e}" end)
-  _jid = try enqueue(tx_db, ctx.0, ctx.1, "csv.import", Json.Object({"rows": Json.int(3)}))
-    .map_error(fn(e) "#{e}" end)
-  Error("abort domain write")
-end
-
 test "enqueue, transactional rollback, FIFO claim_next, backoff retry, terminal failed, and stale recovery"
   sql = Sqlite.in_memory()
   assert sql.open("jobs.db") is Ok(db)
@@ -330,7 +321,19 @@ test "enqueue, transactional rollback, FIFO claim_next, backoff retry, terminal 
   c0 = Clock.fixed(t0)
 
   # Transactional rollback: enqueue inside a failing transaction leaves zero jobs and zero domain rows
-  tx_res = Sqlite.transaction(db, (rng, c0), enqueue_then_abort_tx, fn(e) "#{e}" end)
+  tx_res = Sqlite.transaction[Unit, Text](
+    db,
+    fn(tx_db)
+      try tx_db.run("INSERT INTO domain_items (name) VALUES ('draft')", []).map_error(
+        fn(e) "#{e}" end
+      )
+      _jid = try enqueue(tx_db, rng, c0, "csv.import", Json.Object({"rows": Json.int(3)})).map_error(
+        fn(e) "#{e}" end
+      )
+      Error("abort domain write")
+    end,
+    fn(e) "#{e}" end
+  )
   assert tx_res == Error("abort domain write")
   assert list_recent(db, 10) == Ok([])
   assert db.query("SELECT name FROM domain_items", []) ==

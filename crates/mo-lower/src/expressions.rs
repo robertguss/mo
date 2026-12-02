@@ -948,6 +948,7 @@ fn loop_expr(
                         owner: TypeOwner::None,
                         arguments: map_args.clone(),
                         height: b.p.source_type(coll_src).height,
+                        param_index: None,
                         parameters: b.p.source_type(coll_src).parameters,
                     });
                     let pair_ty = b.lower_ty(tuple_src)?;
@@ -2541,10 +2542,10 @@ fn row_task(b: &mut BodyLowerer<'_, '_>, t: Task) -> LowerResult<()> {
         return b.finish(Some(e), t.state, t_cont, t.out);
     }
 
-    let qualified = r
-        .native
-        .as_deref()
-        .is_some_and(|n| r.receiver.is_none() && (n.contains('.') || lower_cps_ability_native(&r)));
+    let qualified =
+        r.native.as_deref().is_some_and(|n| {
+            r.receiver.is_none() && (n.contains('.') || lower_cps_ability_native(&r))
+        }) || (r.user_ability.is_some() && r.receiver.is_none());
     if r.operands.is_empty()
         && (r
             .symbol

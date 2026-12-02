@@ -79,7 +79,7 @@ static struct node *OP(struct node *node, int token) {
 %token SOFT_AUTH "auth" SOFT_VIA "via"
 %token SOFT_GET "get" SOFT_POST "post" SOFT_PUT "put" SOFT_PATCH "patch" SOFT_DELETE "delete"
 %token SOFT_STATIC "static" SOFT_JOB "job" SOFT_WRAP "wrap" SOFT_SCOPE "scope" SOFT_MCP "mcp" SOFT_STATUS "status" SOFT_DURABLE "durable"
-%token SOFT_AS "as"
+%token SOFT_ABILITY "ability" SOFT_AS "as"
 
 /* `x or return` takes its value greedily: when a name can follow the whole
  * expression (only the `every` clause's handler does that), the name is the
@@ -88,7 +88,7 @@ static struct node *OP(struct node *node, int token) {
 %nonassoc RETURN
 %nonassoc NAME SOFT_STATE SOFT_CALLS SOFT_EVERY SOFT_FROM
 %nonassoc SOFT_ON SOFT_PORT SOFT_CORS SOFT_SQLITE SOFT_AUTH SOFT_VIA SOFT_GET SOFT_POST
-%nonassoc SOFT_PUT SOFT_PATCH SOFT_DELETE SOFT_STATIC SOFT_JOB SOFT_WRAP SOFT_SCOPE SOFT_MCP SOFT_STATUS SOFT_DURABLE SOFT_AS
+%nonassoc SOFT_PUT SOFT_PATCH SOFT_DELETE SOFT_STATIC SOFT_JOB SOFT_WRAP SOFT_SCOPE SOFT_MCP SOFT_STATUS SOFT_DURABLE SOFT_ABILITY SOFT_AS
 %nonassoc OR_EXIT_END
 %nonassoc IMPLIES
 
@@ -138,6 +138,7 @@ identifier
     | SOFT_MCP
     | SOFT_STATUS
     | SOFT_DURABLE
+    | SOFT_ABILITY
     | SOFT_AS
     ;
 
@@ -199,6 +200,7 @@ top_item
     : function
     | struct
     | enum
+    | ability_decl
     | test
     | actor_decl
     | api_decl
@@ -214,6 +216,7 @@ fragment_item
     : function
     | struct
     | enum
+    | ability_decl
     | test
     | actor_decl
     | api_decl
@@ -407,8 +410,28 @@ named_fields
 /* Functions */
 
 function
-    : "fn" identifier "(" parameters ")" function_result where NL specification statements "end" NL
-                                            { $$ = MK(K_FN, @$, $2, $4, $6, $7, $9, $10); }
+    : "fn" identifier opt_fn_type_params "(" parameters ")" function_result where NL specification statements "end" NL
+                                            { $$ = MK(K_FN, @$, $2, $5, $7, $8, $10, $11, $3); }
+    ;
+
+opt_fn_type_params
+    : %empty                                { $$ = NULL; }
+    | "[" capnames "]"                      { $$ = $2; }
+    ;
+
+ability_decl
+    : "ability" CAPNAME NL ability_methods "end" NL
+                                            { $$ = MK(K_ABILITY, @$, $2, $4); }
+    ;
+
+ability_methods
+    : %empty                                { $$ = LEAF(K_LIST_OF, @$); }
+    | ability_methods ability_method        { $$ = ADD($1, $2); }
+    ;
+
+ability_method
+    : "fn" identifier "(" parameters ")" function_result NL
+                                            { $$ = MK(K_ABILITY_METHOD, @$, $2, $4, $6); }
     ;
 
 parameters
@@ -436,7 +459,8 @@ constraints
     ;
 
 constraint
-    : CAPNAME ":" CAPNAME                   { $$ = MK(K_LIST_OF, @$, $1, $3); }
+    : CAPNAME ":" type_name                 { $$ = MK(K_LIST_OF, @$, $1, $3); }
+    | constraint "+" type_name              { $$ = ADD($1, $3); }
     ;
 
 comma
@@ -754,6 +778,8 @@ case_lines
 case_line
     : arm_head ":" NL                       { $$ = MK(K_ARM, @$, $1->kids[0], $1->kids[1], NULL); }
     | arm_head ":" simple_statement NL      { $$ = MK(K_ARM, @$, $1->kids[0], $1->kids[1], $3); }
+    | "else" ":" NL                         { $$ = MK(K_ELSE_ARM, @$, NULL); }
+    | "else" ":" simple_statement NL        { $$ = MK(K_ELSE_ARM, @$, $3); }
     | statement
     ;
 

@@ -669,7 +669,8 @@ starting folder; the fake keeps each database as serialized bytes in memory.
 | `reset_stats_raw` | host | `SQLITE_RESET_STATS_RAW` | clears the statement counts and templates recorded on a fake or in-memory test database |
 | `stats()` | Mo | `lib/sqlite.mo` | wraps `SQLITE_STATS_RAW` into `Sqlite.QueryStats` for N+1 query budget assertions |
 | `reset_stats()` | Mo | `lib/sqlite.mo` | clears fake `Sqlite.QueryStats` counters and statements |
-| `Sqlite.transaction(db, ctx, work, on_sql)` | Mo | `lib/sqlite.mo` | runs `BEGIN IMMEDIATE`, commits on `Ok`, rolls back on `Error` |
+| `Sqlite.transaction(db, work, on_sql)` | Mo | `lib/sqlite.mo` | runs `BEGIN IMMEDIATE`, commits on `Ok`, rolls back on `Error` |
+| `Sqlite.transaction_with(db, ctx, work, on_sql)` | Mo | `lib/sqlite.mo` | context-passing transaction helper forwarding `ctx` to `work(tx, ctx)` |
 | `Sqlite.decode(rows)` | lowering | `crates/mo-lower/src/abilities.rs`, `lib/sqlite.mo` | compiler-derived struct row decoder with column-name matching and cell validation |
 | `Sqlite.decode_one(rows)` | lowering | `crates/mo-lower/src/abilities.rs`, `lib/sqlite.mo` | single-row variant returning `ExpectedOneRow` when `rows.rows.size != 1` |
 | `Sqlite.decode_optional(rows)` | lowering | `crates/mo-lower/src/abilities.rs`, `lib/sqlite.mo` | optional-row variant (`0` -> `None`, `1` -> `Some`, `>1` -> `ExpectedOneRow`) |

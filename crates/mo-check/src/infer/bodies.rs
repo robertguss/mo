@@ -10,12 +10,13 @@ use mo_syntax::{NodeId, SyntaxKind, TokenKind};
 use crate::abilities::AbilityArena;
 use crate::checked::{
     CheckedApi, CheckedArm, CheckedBinding, CheckedBody, CheckedCondition, CheckedConstant,
-    CheckedExpression, CheckedFunction, CheckedLambda, CheckedMatch, CheckedService, CheckedSpec,
-    CheckedSpecKind, CheckedTry, ConstructorRef, InferredBody, InferredExpression,
+    CheckedExpression, CheckedFunction, CheckedLambda, CheckedMatch, CheckedPattern,
+    CheckedPatternKind, CheckedService, CheckedSpec, CheckedSpecKind, CheckedTry, ConstructorRef,
+    InferredBody, InferredExpression,
 };
 use crate::ids::{
-    CheckedBindingId, CheckedExprId, CheckedLambdaId, CheckedMatchId, FuncSigId, ModuleId, SymRef,
-    TypeId,
+    CheckedBindingId, CheckedExprId, CheckedLambdaId, CheckedMatchId, CheckedPatternId, FuncSigId,
+    ModuleId, SymRef, TypeId,
 };
 use crate::load::ModuleSet;
 use crate::modules::ModuleInterfaces;
@@ -84,8 +85,8 @@ fn infer_body_core(
     diags: &mut DiagBag,
     arena_remaining: &mut usize,
     checked_out: Option<&mut CheckedFunction>,
-    mut spec: Option<&mut CheckedSpec>,
-    mut conditions: Option<&mut Vec<CheckedCondition>>,
+    spec: Option<&mut CheckedSpec>,
+    conditions: Option<&mut Vec<CheckedCondition>>,
     halt: &mut bool,
 ) -> Option<InferredBody> {
     debug_assert!(signatures.work <= MO_LIMIT_PROGRAM_CHECK_WORK);
@@ -112,7 +113,8 @@ fn infer_body_core(
     );
     let want_checked = checked_out.is_some();
     let fn_type_id = enclosing.fn_type;
-    let requirements = enclosing.requirements;
+    let type_parameters = enclosing.type_parameters.clone();
+    let requirements = enclosing.requirements.clone();
     let fn_sig_id = enclosing.func_sig_id;
     let owner_sym = enclosing.owner_symbol;
 
@@ -192,7 +194,7 @@ fn infer_body_core(
         }
 
         let instance = if anchor {
-            p.function_value(fn_type_id, requirements)
+            p.function_value(fn_type_id, type_parameters, requirements)
         } else {
             let fn_t = p.annotation(fn_type_id, None, 0)?;
             InferValue::with_type(fn_t)
@@ -580,25 +582,44 @@ fn infer_body_core(
                 let scrutinee_ty = op_notes[0].and_then(|on| p.notes[on.index()].resolved_type)?;
                 let mut checked_arms = Vec::with_capacity(arm_data.len());
                 for arm in &arm_data {
-                    if !p.charge_arena(arm.pattern_count, SIZEOF_PTR) {
-                        return None;
-                    }
                     let guard = arm.guard_operand.map(|idx| operands[idx]);
                     let body = operands[arm.body_operand];
-                    let pats_nid = p.node(arm.syntax).children.first().copied().flatten()?;
-                    let pat_children = p.node(pats_nid).children.clone();
-                    let mut checked_pats = Vec::with_capacity(arm.pattern_count);
-                    for ch in pat_children.iter().take(arm.pattern_count) {
-                        let pnid = (*ch)?;
-                        let cpid = p.checked_pattern(
-                            pnid,
-                            scrutinee_ty,
-                            &notes_by_syntax,
-                            &mut out_patterns,
-                            0,
-                        )?;
-                        checked_pats.push(cpid);
-                    }
+                    let checked_pats = if p.node(arm.syntax).kind == SyntaxKind::ElseArm {
+                        if !p.charge_arena(1, SIZEOF_PTR) {
+                            return None;
+                        }
+                        let cpid = CheckedPatternId(out_patterns.len() as u32);
+                        out_patterns.push(CheckedPattern {
+                            kind: CheckedPatternKind::Any,
+                            syntax: arm.syntax,
+                            ty: scrutinee_ty,
+                            binding: None,
+                            constructor: None,
+                            arguments: Vec::new(),
+                            abilities: Vec::new(),
+                            parts: Vec::new(),
+                        });
+                        vec![cpid]
+                    } else {
+                        if !p.charge_arena(arm.pattern_count, SIZEOF_PTR) {
+                            return None;
+                        }
+                        let pats_nid = p.node(arm.syntax).children.first().copied().flatten()?;
+                        let pat_children = p.node(pats_nid).children.clone();
+                        let mut checked_pats = Vec::with_capacity(arm.pattern_count);
+                        for ch in pat_children.iter().take(arm.pattern_count) {
+                            let pnid = (*ch)?;
+                            let cpid = p.checked_pattern(
+                                pnid,
+                                scrutinee_ty,
+                                &notes_by_syntax,
+                                &mut out_patterns,
+                                0,
+                            )?;
+                            checked_pats.push(cpid);
+                        }
+                        checked_pats
+                    };
                     checked_arms.push(CheckedArm {
                         syntax: arm.syntax,
                         patterns: checked_pats,
@@ -657,12 +678,25 @@ fn infer_body_core(
                     let bidx = p.notes[bnote.index()].binding_index?;
                     caps_out.push(CheckedBindingId(bidx));
                 }
+                let mut cap_captures_out = Vec::with_capacity(lam.cap_captures.len());
+                for &(local_id, use_span, decl_span) in &lam.cap_captures {
+                    let bnote = p.locals[local_id.index()].binding?;
+                    let bidx = p.notes[bnote.index()].binding_index?;
+                    cap_captures_out.push(crate::checked::DeferredCapabilityCapture {
+                        binding: CheckedBindingId(bidx),
+                        use_span,
+                        decl_span,
+                    });
+                }
                 let clid = CheckedLambdaId(out_lambdas.len() as u32);
                 out_lambdas.push(CheckedLambda {
                     number: lam.number,
                     parameters: params_out,
                     body: operands[0],
                     captures: caps_out,
+                    scoped_call: lam.scoped_call,
+                    cap_captures: cap_captures_out,
+                    generic_captures: lam.generic_captures,
                 });
                 Some(clid)
             } else {
@@ -687,6 +721,7 @@ fn infer_body_core(
                 tool: g.tool,
                 field: g.field,
                 receiver,
+                user_ability: g.user_ability,
                 arguments: g.arguments.clone(),
                 abilities: g.abilities.clone(),
                 or_kind: g.or_kind,
@@ -699,13 +734,13 @@ fn infer_body_core(
             });
         }
 
-        if promise && let Some(conds) = conditions.as_deref_mut() {
+        if promise && let Some(conds) = conditions {
             for (i, cond) in conds.iter_mut().enumerate() {
                 let sn = spec_notes[i]?;
                 cond.expression = CheckedExprId(p.notes[sn.index()].row_index?);
             }
         }
-        if anchor && let Some(sp) = spec.as_deref_mut() {
+        if anchor && let Some(sp) = spec {
             if !p.charge_arena(slots, 4) {
                 return None;
             }
@@ -809,7 +844,8 @@ fn fn_enclosing_context(
         declaration: decl,
         owner_kind: sym.decl_kind,
         fn_type: fn_ty,
-        requirements: sig.requirements,
+        type_parameters: sig.type_parameters.clone(),
+        requirements: sig.requirements.clone(),
         param_names,
     })
 }
@@ -970,7 +1006,8 @@ pub fn check_constant(
         declaration: sym.declaration,
         owner_kind: SyntaxKind::Const,
         fn_type: fn_ty,
-        requirements: [0; 26],
+        type_parameters: Vec::new(),
+        requirements: Vec::new(),
         param_names: Vec::new(),
     };
     let mut checked = CheckedFunction {
@@ -1070,7 +1107,8 @@ pub fn check_service_value(
         declaration: clause,
         owner_kind: clause_kind,
         fn_type: fn_ty,
-        requirements: [0; 26],
+        type_parameters: Vec::new(),
+        requirements: Vec::new(),
         param_names: Vec::new(),
     };
     let mut checked = CheckedFunction {

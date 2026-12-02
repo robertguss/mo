@@ -25,6 +25,8 @@ enum node_kind {
     K_FIELD,
     K_ENUM,
     K_CASE_DECL,
+    K_ABILITY,
+    K_ABILITY_METHOD,
     K_TEST,
     K_CONST,
     K_SERVICE,
@@ -72,6 +74,7 @@ enum node_kind {
     K_LINE_IF, // one-line form: condition, value, else value
     K_CASE,
     K_ARM, // alternatives, guard or NULL, statement on the arm's line or NULL
+    K_ELSE_ARM, // statement on the else arm's line or NULL
     K_LAMBDA,
     K_BINARY, // op holds the operator token
     K_NEGATE,

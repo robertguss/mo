@@ -485,8 +485,9 @@ class Run:
     def upgrade(self, target=None, killing=None, stale=False, load=True):
         """Pushes the next variant, or the invalid one, while calls go on; may kill mid-push."""
         if target is None:
-            target = ({0: 1, 1: 2, 2: 4}.get(self.program, 3)
-                      if self.random.random() < 0.8 else 3)
+            invalid_target = 3 if self.program < 4 else 6
+            target = ({0: 1, 1: 2, 2: 4}.get(self.program, invalid_target)
+                      if self.random.random() < 0.8 else invalid_target)
         if killing is None:
             killing = self.random.random() < 0.5
         self.requested_push_kills += int(killing)

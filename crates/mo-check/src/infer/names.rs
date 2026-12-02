@@ -3,8 +3,10 @@
 
 use mo_base::Span;
 use mo_def::ErrorCode;
-use mo_def::limits::MO_LIMIT_FIELDS;
+use mo_def::limits::{MO_LIMIT_FIELDS, MO_LIMIT_TYPE_PARAMETERS};
 use mo_syntax::{NodeId, SyntaxKind};
+
+use crate::abilities::ParamConstraints;
 
 use crate::ids::{DataSigId, ModuleId, NativeSigId, SymIdx, SymRef, TypeId};
 use crate::modules::{ModuleScope, is_source_builtin};
@@ -17,6 +19,14 @@ use super::{
 };
 
 impl<'a> InferState<'a> {
+    pub(crate) fn enclosing_parameter_by_name(&self, name: &[u8]) -> Option<TypeId> {
+        self.enclosing
+            .type_parameters
+            .iter()
+            .copied()
+            .find(|&tp| self.signatures.types.get(tp).name.as_bytes() == name)
+    }
+
     pub(crate) fn length_habit(&self, name: NodeId) -> Option<&'static str> {
         let text = self.node_text(name);
         if text == b"len" || text == b"length" {
@@ -469,10 +479,7 @@ impl<'a> InferState<'a> {
                     return None;
                 }
                 let pref_bytes = self.node_text(pref);
-                let fn_params = self.signatures.types.get(self.enclosing.fn_type).parameters;
-                let parameter = pref_bytes.len() == 1
-                    && pref_bytes[0].is_ascii_uppercase()
-                    && (fn_params & (1u32 << (pref_bytes[0] - b'A'))) != 0;
+                let parameter = self.enclosing_parameter_by_name(pref_bytes).is_some();
                 if ty_def.is_some() || is_source_builtin(pref_bytes) || parameter {
                     return None;
                 }
@@ -661,8 +668,13 @@ impl<'a> InferState<'a> {
         None
     }
 
-    pub(crate) fn function_value(&mut self, ty_id: TypeId, requirements: [u8; 26]) -> InferValue {
-        let mut params = [None; 26];
+    pub(crate) fn function_value(
+        &mut self,
+        ty_id: TypeId,
+        type_parameters: Vec<TypeId>,
+        requirements: Vec<ParamConstraints>,
+    ) -> InferValue {
+        let mut params = [None; MO_LIMIT_TYPE_PARAMETERS as usize];
         let Some(term) = self.annotation(ty_id, Some(&mut params), 0) else {
             return InferValue::none();
         };
@@ -670,50 +682,87 @@ impl<'a> InferState<'a> {
         if out.ty.is_none() {
             return out;
         }
-        let mask = self.signatures.types.get(ty_id).parameters;
-        if mask == 0 {
+        let count = type_parameters.len();
+        if count == 0 {
             return out;
         }
-        let count = mask.count_ones() as usize;
         if !self.charge_arena(count, SIZEOF_PTR) {
             return InferValue::none();
         }
         let mut compact = Vec::with_capacity(count);
-        for (i, slot) in params.iter_mut().enumerate() {
-            if (mask & (1u32 << i)) != 0 {
-                let tid = match *slot {
-                    Some(existing) => existing,
-                    None => {
-                        let Some(f) = self.fresh(0) else {
-                            return InferValue::none();
-                        };
-                        *slot = Some(f);
-                        f
-                    }
-                };
-                compact.push(tid);
-            }
+        for &tp in &type_parameters {
+            let slot = self.signatures.types.get(tp).param_slot().unwrap_or(0);
+            let tid = match params[slot] {
+                Some(existing) => existing,
+                None => {
+                    let Some(f) = self.fresh(0) else {
+                        return InferValue::none();
+                    };
+                    params[slot] = Some(f);
+                    f
+                }
+            };
+            compact.push(tid);
         }
         out.function_type = Some(ty_id);
         out.parameters = compact.clone();
         if let Some(gid) = out.graph {
             let g = &mut self.emitted[gid.index()];
             g.function_type = Some(ty_id);
+            g.type_parameters = type_parameters;
             g.requirements = requirements;
             g.parameters = compact;
         }
         out
     }
 
+    pub(crate) fn user_ability_method_value(
+        &mut self,
+        ability_sym: SymRef,
+        method_name: NodeId,
+    ) -> InferValue {
+        let mbytes = self.node_text(method_name);
+        let Some((_, ab_sig)) = self.signatures.ability_signature_by_symbol(ability_sym) else {
+            return InferValue::none();
+        };
+        let found = ab_sig
+            .methods
+            .iter()
+            .enumerate()
+            .find(|(_, m)| m.name.as_bytes() == mbytes)
+            .map(|(i, m)| (i as u32, m.ty, ab_sig.self_ty));
+        let Some((method_idx, method_ty, self_ty)) = found else {
+            let span = self.node(method_name).span;
+            let decl_span = self.interfaces.symbol(ability_sym).name_span;
+            let _ = self.problem(
+                ErrorCode::NameUnknown,
+                span,
+                "no method with this name on the ability",
+                Some("Call a method declared inside ability ... end (reference 9.2)."),
+                Some(decl_span),
+            );
+            return InferValue::none();
+        };
+        let mut req = ParamConstraints::default();
+        req.add(crate::abilities::AbilityRef::User(ability_sym));
+        let mut out = self.function_value(method_ty, vec![self_ty], vec![req]);
+        out.user_ability = Some((ability_sym, method_idx));
+        if let Some(gid) = out.graph {
+            self.emitted[gid.index()].user_ability = Some((ability_sym, method_idx));
+        }
+        out
+    }
+
     pub(crate) fn native_identifier(&mut self, native_id: NativeSigId) -> InferValue {
-        let (spec_only, name, qualified, ty_id, requirements) = {
+        let (spec_only, name, qualified, ty_id, type_parameters, requirements) = {
             let nat = &self.signatures.native[native_id.index()];
             (
                 nat.spec_only,
                 nat.name.clone(),
                 nat.qualified.clone(),
                 nat.ty,
-                nat.requirements,
+                nat.type_parameters.clone(),
+                nat.requirements.clone(),
             )
         };
         if spec_only && !self.spec {
@@ -759,7 +808,7 @@ impl<'a> InferState<'a> {
             );
             return InferValue::none();
         }
-        let out = self.function_value(ty_id, requirements);
+        let out = self.function_value(ty_id, type_parameters, requirements);
         if let Some(gid) = out.graph {
             self.emitted[gid.index()].native = Some(qualified);
         }
@@ -784,9 +833,13 @@ impl<'a> InferState<'a> {
             lo < self.signatures.functions.len()
                 && self.signatures.functions[lo].function == sym_ref
         );
-        let (ty_opt, requirements) = {
+        let (ty_opt, type_parameters, requirements) = {
             let sig = &self.signatures.functions[lo];
-            (sig.ty, sig.requirements)
+            (
+                sig.ty,
+                sig.type_parameters.clone(),
+                sig.requirements.clone(),
+            )
         };
         let Some(ty_id) = ty_opt else {
             debug_assert!(self.signatures.recovering);
@@ -795,7 +848,7 @@ impl<'a> InferState<'a> {
             self.unavailable = true;
             return InferValue::none();
         };
-        let mut out = self.function_value(ty_id, requirements);
+        let mut out = self.function_value(ty_id, type_parameters, requirements);
         out.symbol = Some(sym_ref);
         let sym = self.interfaces.symbol(sym_ref);
         let fn_scope = self.interfaces.scope(sym.module);
@@ -1021,12 +1074,7 @@ impl<'a> InferState<'a> {
         if self.failed {
             return InferValue::none();
         }
-        let bit = if pref_bytes.len() == 1 && pref_bytes[0].is_ascii_uppercase() {
-            1u32 << (pref_bytes[0] - b'A')
-        } else {
-            0
-        };
-        let fn_params = self.signatures.types.get(self.enclosing.fn_type).parameters;
+        let param_ty = self.enclosing_parameter_by_name(pref_bytes);
 
         let ty_opt = if let Some((bname, arity)) = builtin {
             let Some(t) = self.native(bname, arity as usize) else {
@@ -1046,9 +1094,8 @@ impl<'a> InferState<'a> {
                 return InferValue::none();
             }
             self.fresh(0)
-        } else if (fn_params & bit) != 0 {
-            let pty = self.parameter_type(self.enclosing.fn_type, bit);
-            pty.and_then(|pt| self.annotation(pt, None, 0))
+        } else if let Some(pt) = param_ty {
+            self.annotation(pt, None, 0)
         } else {
             let def = self.definition(prefix, None);
             if self.failed {
@@ -1072,7 +1119,7 @@ impl<'a> InferState<'a> {
                 }
                 return InferValue::none();
             };
-            let mut params = [None; 26];
+            let mut params = [None; MO_LIMIT_TYPE_PARAMETERS as usize];
             self.annotation(nom_ty, Some(&mut params), 0)
         };
 
@@ -1142,6 +1189,19 @@ impl<'a> InferState<'a> {
         let pref_bytes = prefix.map(|p| self.node_text(p));
         if let Some(builtin) = builtin_case_by_name(node_bytes, pref_bytes) {
             return self.builtin_construct(builtin, None, None);
+        }
+        if let Some(pref) = prefix
+            && self.node(pref).kind == SyntaxKind::CapName
+        {
+            let pref_def = self.definition(pref, None);
+            if self.failed {
+                return InferValue::none();
+            }
+            if let Some((ab_sym, _)) = pref_def
+                && self.interfaces.symbol(ab_sym).decl_kind == SyntaxKind::Ability
+            {
+                return self.user_ability_method_value(ab_sym, node);
+            }
         }
         if let Some(pref) = prefix
             && matches!(node_bytes, b"to_text" | b"compare" | b"to_json")
@@ -1231,7 +1291,7 @@ impl<'a> InferState<'a> {
                 return InferValue::none();
             }
             if self.signatures.data[data_id.index()].fields.is_empty() {
-                let mut params = [None; 26];
+                let mut params = [None; MO_LIMIT_TYPE_PARAMETERS as usize];
                 let Some(inst) = self.annotation(data_ty, Some(&mut params), 0) else {
                     return InferValue::none();
                 };
@@ -1268,6 +1328,22 @@ impl<'a> InferState<'a> {
                 Some(
                     "Receive an actor handle as a parameter, declare actor <name>: <Type> in an \
                      api block, or call Actor.start(<Type>) in a test (reference 11.7).",
+                ),
+                Some(decl_span),
+            );
+            return InferValue::none();
+        }
+
+        if decl_kind == SyntaxKind::Ability {
+            let span = self.node(node).span;
+            let decl_span = self.interfaces.symbol(sym_ref).name_span;
+            let _ = self.problem(
+                ErrorCode::AbilityMissing,
+                span,
+                "an ability is not a value",
+                Some(
+                    "Use an ability in a where bound or call its methods as A.method(x) or \
+                     x.method (reference 9.2).",
                 ),
                 Some(decl_span),
             );

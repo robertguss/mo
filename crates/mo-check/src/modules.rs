@@ -465,59 +465,83 @@ impl<'a, 'd> Resolver<'a, 'd> {
                 if !kept {
                     return false;
                 }
-            } else if end - i > 1 && !functions {
-                let first_span = symbols[i].name_span;
-                let first_name = symbols[i].name.clone();
-                for sym in &symbols[i + 1..end] {
-                    let kept = if all_cases {
-                        self.error(
-                            ErrorCode::CaseClash,
-                            sym.name_span,
-                            "a choice case clashes with another name",
-                            Some("A module's cases share one name space (reference 4.2)."),
-                            &first_name,
-                            Some(first_span),
-                        )
-                    } else {
-                        self.error(
-                            ErrorCode::NameClash,
-                            sym.name_span,
-                            "a clash between names",
-                            Some("A clash between names is an error (reference 10.3)."),
-                            &first_name,
-                            Some(first_span),
-                        )
-                    };
-                    if !kept {
+            } else {
+                if symbols[i].decl_kind == SyntaxKind::Ability
+                    && matches!(
+                        symbols[i].name.as_str(),
+                        "Hash" | "Order" | "Number" | "Json"
+                    )
+                {
+                    let first_span = symbols[i].name_span;
+                    let first_name = symbols[i].name.clone();
+                    if !self.error(
+                        ErrorCode::AbilityRequirement,
+                        first_span,
+                        "an ability reuses a built-in ability name",
+                        Some(
+                            "Hash, Order, Number, Text, Equal and Json are built-in abilities \
+                             (reference 9.2).",
+                        ),
+                        &first_name,
+                        None,
+                    ) {
                         return false;
                     }
                 }
-            } else if end - i > 1 {
-                symbols[i].overload_count = (end - i) as u32;
-                for j in i..end {
-                    let rec = symbols[j].receiver;
-                    let dup = rec.is_none_or(|r| seen[r.index()] == i + 1);
-                    if dup {
-                        let other_span = symbols[if j == i { i + 1 } else { i }].name_span;
-                        let name = symbols[j].name.clone();
-                        let span = symbols[j].name_span;
-                        if !self.error(
-                            ErrorCode::Overload,
-                            span,
-                            "the functions don't have different local receiver types",
-                            Some(
-                                "Two functions share a name only when their first parameters are \
-                                 different types declared in that module (reference 5.1).",
-                            ),
-                            &name,
-                            Some(other_span),
-                        ) {
+                if end - i > 1 && !functions {
+                    let first_span = symbols[i].name_span;
+                    let first_name = symbols[i].name.clone();
+                    for sym in &symbols[i + 1..end] {
+                        let kept = if all_cases {
+                            self.error(
+                                ErrorCode::CaseClash,
+                                sym.name_span,
+                                "a choice case clashes with another name",
+                                Some("A module's cases share one name space (reference 4.2)."),
+                                &first_name,
+                                Some(first_span),
+                            )
+                        } else {
+                            self.error(
+                                ErrorCode::NameClash,
+                                sym.name_span,
+                                "a clash between names",
+                                Some("A clash between names is an error (reference 10.3)."),
+                                &first_name,
+                                Some(first_span),
+                            )
+                        };
+                        if !kept {
                             return false;
                         }
-                        break;
                     }
-                    if let Some(r) = rec {
-                        seen[r.index()] = i + 1;
+                } else if end - i > 1 {
+                    symbols[i].overload_count = (end - i) as u32;
+                    for j in i..end {
+                        let rec = symbols[j].receiver;
+                        let dup = rec.is_none_or(|r| seen[r.index()] == i + 1);
+                        if dup {
+                            let other_span = symbols[if j == i { i + 1 } else { i }].name_span;
+                            let name = symbols[j].name.clone();
+                            let span = symbols[j].name_span;
+                            if !self.error(
+                                ErrorCode::Overload,
+                                span,
+                                "the functions don't have different local receiver types",
+                                Some(
+                                    "Two functions share a name only when their first parameters \
+                                     are different types declared in that module (reference 5.1).",
+                                ),
+                                &name,
+                                Some(other_span),
+                            ) {
+                                return false;
+                            }
+                            break;
+                        }
+                        if let Some(r) = rec {
+                            seen[r.index()] = i + 1;
+                        }
                     }
                 }
             }
@@ -595,12 +619,23 @@ impl<'a, 'd> Resolver<'a, 'd> {
                     continue;
                 }
                 let _ = owner;
-                if all && decl_kind == SyntaxKind::Actor {
+                if all && (decl_kind == SyntaxKind::Actor || decl_kind == SyntaxKind::Ability) {
+                    let (msg, reason) = if decl_kind == SyntaxKind::Actor {
+                        (
+                            "an actor has no insides to expose",
+                            "Expose an actor by name without (..) (reference 11.7).",
+                        )
+                    } else {
+                        (
+                            "an ability has no insides to expose",
+                            "Expose an ability by name without (..) (reference 9.2).",
+                        )
+                    };
                     if !self.error(
                         ErrorCode::ExposeInsides,
                         item_node.span,
-                        "an actor has no insides to expose",
-                        Some("Expose an actor by name without (..) (reference 11.7)."),
+                        msg,
+                        Some(reason),
                         &sym_name,
                         Some(sym_name_span),
                     ) {
