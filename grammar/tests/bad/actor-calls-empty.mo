@@ -1,4 +1,4 @@
 # error: unexpected end of line
-service
-  tools
+actor Counter
+  calls
 end

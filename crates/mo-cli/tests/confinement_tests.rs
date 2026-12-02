@@ -325,10 +325,9 @@ struct Count
   value: Int
 end
 
-service
+durable actor Counter
   state Int = 0
-  tools read_count, inc
-  token from env "COUNTER_TOKEN"
+  calls read_count, inc
 end
 
 fn read_count(state: Int, _at: Time) : Count
@@ -342,9 +341,9 @@ end
 
 test "counter increments"
   t0 = Time.parse("2026-01-01T00:00:00Z") or stop "time"
-  sim = Simulation.start(Main, t0)
-  assert Simulation.send(sim, Main.inc, 2) == Ok((2, 2))
-  assert Simulation.send(sim, Main.read_count) == Ok(Count(value: 2))
+  ctr = Actor.start_at(Counter, t0)
+  assert Actor.send(ctr, Counter.inc, 2) == Ok(2)
+  assert Actor.send(ctr, Counter.read_count) == Ok(Count(value: 2))
 end
 "#;
         let (bundle, digest) = write_bundle(

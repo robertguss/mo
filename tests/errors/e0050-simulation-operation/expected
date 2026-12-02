@@ -1,7 +1,7 @@
-error E0050: the module or type has no function with this name  tests/errors/e0050-simulation-operation/main.mo:4:14
+error E0050: the module or type has no function with this name  tests/errors/e0050-simulation-operation/main.mo:13:9
 
-  4 |   Simulation.reset(sim)
-    |              ^^^^^ no function of this name
+  13 |   Actor.reset(sim)
+     |         ^^^^^ no function of this name
 
-Simulation's operations are start, send, advance, crash and restart (reference 12.4).
+Actor's operations are start, start_at, send, state, advance, crash and restart (reference 11.7).
 

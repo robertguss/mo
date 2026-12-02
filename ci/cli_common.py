@@ -51,10 +51,9 @@ def records(result, command):
 
 SERVE_COUNTER = """module Counter
 
-service
+durable actor Counter
   state Int = 0
-  tools add, read
-  token from env "COUNTER_TOKEN"
+  calls add, read
 
   promise on add
     after == before + amount
@@ -76,7 +75,7 @@ fn read(state: Int, _now: Time) : Text
   state.to_text
 end
 """
-SERVE_HALTING = (SERVE_COUNTER.replace("tools add, read", "tools add, read, halt") +
+SERVE_HALTING = (SERVE_COUNTER.replace("calls add, read", "calls add, read, halt") +
                  '\n## Always stops.\nfn halt(_state: Int, _now: Time) : Text\n'
                  '  stop "halted on purpose"\nend\n')
 SERVE_EDITS = (("(state + amount, state + amount)", "(state + amount, state * amount)"),
@@ -97,11 +96,10 @@ struct Spare
   value: Int
 end
 
-service
+durable actor Overloaded
   state Count = Count(value: 0)
-  tools halt
+  calls halt
   every 1.hour tick
-  token from env "COUNTER_TOKEN"
 end
 
 ## Always stops.
@@ -124,11 +122,10 @@ end
 SERVE_FORGED = "mo serve: failure: forged: y"
 SERVE_FORGING = f"""module Forging
 
-service
+durable actor Forging
   state Text = "x\\n{SERVE_FORGED}"
-  tools read
+  calls read
   every 1.millisecond tick
-  token from env "COUNTER_TOKEN"
 end
 
 ## Reads the text.

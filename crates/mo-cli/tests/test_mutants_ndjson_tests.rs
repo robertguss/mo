@@ -302,10 +302,10 @@ end
 
 actor Counter
   state CounterState = CounterState(total: 0)
-  call add(delta: Int) : Int
+  calls add
 end
 
-fn add(s: CounterState, delta: Int) : (CounterState, Int)
+fn add(s: CounterState, _now: Time, delta: Int) : (CounterState, Int)
   next = s.total + delta
   (CounterState(total: next), next)
 end
@@ -316,10 +316,10 @@ end
 
 test "two concurrent simulations stay isolated across parallel --jobs workers"
   t0 = Time.parse("2026-11-22T09:00:00Z") or stop "t0"
-  sim1 = Simulation.start(Counter, t0)
-  sim2 = Simulation.start(Counter, t0)
-  assert sim1.Counter.add(2) == Ok(2)
-  assert sim2.Counter.add(5) == Ok(5)
+  sim1 = Actor.start_at(Counter, t0)
+  sim2 = Actor.start_at(Counter, t0)
+  assert sim1.add(2) == 2
+  assert sim2.add(5) == 5
   _ = bump(10)
 end
 "#,
@@ -374,10 +374,9 @@ fn positive?(x: Int) : Bool
   x > 0
 end
 
-service
+durable actor Snapshots
   state List(Int) = []
-  tools snapshots
-  token from env "MO_JOBS_TEST_TOKEN"
+  calls snapshots
 end
 
 fn snapshots(state: List(Int), _now: Time) : List(List(Int))

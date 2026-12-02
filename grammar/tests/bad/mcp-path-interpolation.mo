@@ -1,4 +1,5 @@
 # error: unexpected text before #{
-service
-  token from env "#{token}"
+api
+  mcp "/#{id}"
+  end
 end

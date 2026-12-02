@@ -67,6 +67,7 @@ const fn is_block_scope(kind: SyntaxKind) -> bool {
             | SyntaxKind::Actor
             | SyntaxKind::Api
             | SyntaxKind::ApiScope
+            | SyntaxKind::ApiMcp
             | SyntaxKind::If
             | SyntaxKind::Else
             | SyntaxKind::Case
@@ -242,6 +243,8 @@ fn bracket_items(tree: &SyntaxTree, nid: NodeId) -> Option<ItemList> {
         | SyntaxKind::ApiJob
         | SyntaxKind::ApiWrap
         | SyntaxKind::ApiScope
+        | SyntaxKind::ApiMcp
+        | SyntaxKind::ApiMcpTool
         | SyntaxKind::Promise
         | SyntaxKind::Anchor
         | SyntaxKind::Examples
@@ -585,6 +588,7 @@ fn blank_trivia(source: &SourceFile, tree: &mut SyntaxTree, root: NodeId) {
             SyntaxKind::Test
             | SyntaxKind::Actor
             | SyntaxKind::ApiScope
+            | SyntaxKind::ApiMcp
             | SyntaxKind::While
             | SyntaxKind::If
             | SyntaxKind::IfPart
@@ -626,6 +630,7 @@ fn blank_trivia(source: &SourceFile, tree: &mut SyntaxTree, root: NodeId) {
             | SyntaxKind::ApiStatic
             | SyntaxKind::ApiJob
             | SyntaxKind::ApiWrap
+            | SyntaxKind::ApiMcpTool
             | SyntaxKind::ApiStatus
             | SyntaxKind::Anchor
             | SyntaxKind::Type

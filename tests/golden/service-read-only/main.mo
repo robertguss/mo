@@ -1,10 +1,9 @@
 module Main
 
-service
+durable actor Main
   state List(Int) = []
-  tools snapshots
+  calls snapshots
   every 1.minute tick
-  token from env "MO_SERVICE_TEST_TOKEN_NOT_READ"
 end
 
 fn snapshots(state: List(Int), _now: Time) : List(List(Int))

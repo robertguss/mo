@@ -22,15 +22,16 @@ use crate::protocol::{Pf, ProtocolFunctions, build_protocol_image};
 use crate::store::history::{FolderStatus, read_program_from_file};
 
 use super::bundle::{bundle_from_path, bundle_from_path_opts};
-use super::compile::compile_image_sync;
 use super::{UpgradeReport, compare_programs, program_metadata};
 
-/// Options for `mo check CANDIDATE --upgrade-from OLD [--migrate M] [--json]`.
+/// Options for `mo check CANDIDATE --upgrade-from OLD [--migrate M] [--actor NAME] [--json]`.
 pub struct UpgradeCheckOptions<'a> {
     /// Candidate entry `.mo` file path.
     pub candidate_path: &'a [u8],
-    /// Old entry `.mo` file path or data folder containing `service.sqlite`.
+    /// Old entry `.mo` file path or data folder containing durable actor store(s).
     pub old_path: &'a Path,
+    /// Optional durable actor selector (`--actor NAME`).
+    pub actor: Option<&'a str>,
     /// Optional migration function name.
     pub migration: Option<&'a str>,
     /// Optional explicit library directory.
@@ -41,7 +42,7 @@ pub struct UpgradeCheckOptions<'a> {
     pub build_digest: [u8; 32],
 }
 
-/// Executes `mo check CANDIDATE --upgrade-from OLD [--migrate M] [--json]`.
+/// Executes `mo check CANDIDATE --upgrade-from OLD [--migrate M] [--actor NAME] [--json]`.
 pub fn run_upgrade_check(
     opts: &UpgradeCheckOptions<'_>,
     output: &mut dyn Write,
@@ -52,7 +53,14 @@ pub fn run_upgrade_check(
     // Distinguish data folder vs `.mo` source path using `is_dir()` (`src/tools/upgrade-commands.c:82`).
     let is_folder = std::fs::metadata(opts.old_path).is_ok_and(|m| m.is_dir());
     let (old_bundle, old_ctx) = if is_folder {
-        let old_sqlite = opts.old_path.join("service.sqlite");
+        let old_sqlite =
+            match crate::store_path::resolve_offline_actor_store(opts.old_path, opts.actor) {
+                Ok(p) => p,
+                Err(msg) => {
+                    report.refuse(ErrorCode::UpgradeSourceMismatch as u16, "store", msg);
+                    return emit_report(opts.json, opts.migration, &report, output, errors);
+                }
+            };
         let folder_str = opts.old_path.to_string_lossy();
         match read_program_from_file(&old_sqlite) {
             Ok(Some(p)) => (p.bundle, Some(p.context)),
@@ -103,12 +111,13 @@ pub fn run_upgrade_check(
     report.base = Some(crate::binary::sha256_bytes(&old_bundle));
     report.candidate = Some(cand_digest);
 
-    let Some(old_img) = compile_image_sync(
+    let Some(old_img) = crate::upgrade::compile::compile_image_sync_for(
         &old_bundle,
         None,
         None,
         if is_folder { old_ctx.as_deref() } else { None },
         opts.library,
+        opts.actor,
         opts.build_digest,
         0,
         &mut report,
@@ -124,12 +133,13 @@ pub fn run_upgrade_check(
     } else {
         Some(old_bundle.as_slice())
     };
-    let Some(next_img) = compile_image_sync(
+    let Some(next_img) = crate::upgrade::compile::compile_image_sync_for(
         &cand_bundle,
         next_old,
         opts.migration,
         if is_folder { old_ctx.as_deref() } else { None },
         opts.library,
+        opts.actor,
         opts.build_digest,
         old_img.program.ordinal + 1,
         &mut report,
@@ -187,12 +197,14 @@ fn emit_report(
     if report.code == 0 { 0 } else { 1 }
 }
 
-/// Options for `mo push FILE --admin-socket PATH [--base DIGEST] [--migrate M] [--json]`.
+/// Options for `mo push FILE --admin-socket PATH [--actor NAME] [--base DIGEST] [--migrate M] [--json]`.
 pub struct PushOptions<'a> {
     /// Candidate entry `.mo` file path.
     pub candidate_path: &'a [u8],
     /// Admin Unix domain socket path.
     pub admin_socket: &'a Path,
+    /// Optional durable actor selector (`--actor NAME`).
+    pub actor: Option<&'a str>,
     /// Optional expected base 64-hex source digest.
     pub base_hex: Option<&'a str>,
     /// Optional migration function name.
@@ -309,6 +321,7 @@ pub fn run_push(opts: &PushOptions<'_>, output: &mut dyn Write, errors: &mut dyn
 
     if opts.base_hex.is_none()
         && opts.migration.is_none()
+        && opts.actor.is_none()
         && let Some(rc) = crate::api_admin::try_push_api(
             opts.admin_socket,
             opts.candidate_path,
@@ -365,7 +378,7 @@ pub fn run_push(opts: &PushOptions<'_>, output: &mut dyn Write, errors: &mut dyn
 
     let mut client =
         match AdminRpcClient::new(opts.admin_socket, Duration::from_micros(MO_LIMIT_FETCH_US)) {
-            Ok(c) => c,
+            Ok(c) => c.with_actor(opts.actor),
             Err(msg) => return push_failure(opts.json, &msg, output, errors),
         };
 

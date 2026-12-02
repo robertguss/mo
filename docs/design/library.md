@@ -798,21 +798,26 @@ helpers that lowered `api` servers (`crates/mo-lower/src/apis.rs`) and handlers 
 | `header`, `headers_named`, `bearer_token`, `query_param` and `text` on an `Api.Request` | Mo | `lib/api.mo` | case-insensitive single and multi-header lookup and Bearer extraction |
 | `Api.response(status, headers, body)`, `Api.json_response(status, value)`, `Api.text_response(status, body)`, `Api.html_response(status, html)`, `Api.no_content()`, `Api.redirect(location)`, `Api.redirect_see_other(location)`, `Api.redirect_with(status, location)`, `Api.sse_response(events)`, `Api.sse_stream(topics, initial)`, `Api.sse_stream_with(topics, last_id, retry_ms, initial)`, `Api.sse_relay_stream(net, initial, relay)`, `Api.websocket(topics, to)`, `Api.serve_static_fake(req, prefix, dir, files)` | Mo | `lib/api.mo` | response constructors, 3xx redirects, one-shot/streaming SSE, capability-gated outbound HTTP-to-SSE relay, WebSocket accept and `ApiTest.send` static asset serving |
 | `ok?`, `with_header`, `add_header`, `with_sse_subscribe`, `with_sse_relay`, `with_sse_publish`, `with_sse_publish_json`, `header`, `headers_named`, `sse_subscribe_topics`, `sse_relay_spec`, `sse_published_events`, `text` and `json` on an `Api.Response` | Mo | `lib/api.mo` | response header appending, streaming SSE pub/sub/relay directives and `ApiTest.send` inspection |
-| `Api.encode_job_payload(payload)`, `Api.parse_job_payload(raw)`, `Api.unknown_job_error(name)`, `Api.sqlite_job_error(err)` | Mo | `lib/api.mo` | JSON payload encoding/decoding and error formatting for lowered `%api.job` and `ApiTest.run_job` dispatch |
-| `ApiTest.send(module, request, ...)`, `ApiTest.run_job(module, name, payload, ...)` | lowering | `crates/mo-lower/src/apis.rs` | spec-only direct calls to `Module.%api.dispatch` and `Module.%api.job` with real or synthesized fake capabilities and actors |
+| `Api.encode_job_payload(payload)`, `Api.parse_job_payload(raw)`, `Api.unknown_job_error(name)`, `Api.sqlite_job_error(err)`, `Api.mcp_parse_request(request, tools)`, `Api.mcp_tool_ok(id, text, structured)`, `Api.mcp_tool_err(id, msg)` | Mo | `lib/api.mo` | JSON payload encoding/decoding for lowered `%api.job`/`ApiTest.run_job` and MCP `"2025-06-18"` JSON-RPC request/response helpers |
+| `ApiTest.send(module, request, ...)`, `ApiTest.run_job(module, name, payload, ...)`, `ApiTest.mcp_call(app, path, tool, args, ...)` | lowering | `crates/mo-lower/src/apis.rs` | spec-only direct calls to `Module.%api.dispatch` and `Module.%api.job`, plus `tools/call` dispatch over `app.send` with real or synthesized fake capabilities and actors |
 
 ## Actor
 
-`actor Name ... end` declares a typed in-process BEAM actor capability (reference 11.7). Its
-handlers compile to a service descriptor (`_MO_ACTOR`) without durable storage or tokens, and calls
-dispatch over `MO_SIM_SEND` against either a deterministic `mo_simulation` in tests or a
-mutex-serialized `mo_live_actor` in `mo serve` and `mo run`.
+`actor Name ... end` declares a typed in-process BEAM actor capability, and
+`durable actor Name ... end` adds deterministic durable storage and schema
+migration (reference 11.7). Ephemeral actors compile calls over `MO_SIM_SEND`
+against deterministic tests or `SharedActorRuntime`; durable actors are backed
+by `ServiceStore` and `ServiceLoop` across both tests and `mo serve`.
 
 | Function | Where | Implemented by | Why |
 | --- | --- | --- | --- |
-| `Actor.start(Type)`, `Actor.start_at(Type, time)` | lowering | `crates/mo-lower/src/applications.rs` | spec-only deterministic actor handles backed by `MO_SIM_START` |
-| `Actor.send(handle, Type.call, ...)` | lowering | `crates/mo-lower/src/applications.rs` | explicit `MO_SIM_SEND` returning `Result(Reply, SimulationError)` with state projected out |
-| `Actor.advance(handle, duration)`, `Actor.crash(handle)`, `Actor.restart(handle)` | lowering | `crates/mo-lower/src/applications.rs` | spec-only fake clock and supervisor controls backed by `MO_SIM_ADVANCE`, `MO_SIM_CRASH` and `MO_SIM_RESTART` |
+| `Actor.start(Type)` | instruction | `SIM_START` | spec-only deterministic actor handle backed by `ServiceStore` |
+| `Actor.start_at(Type, time)` | lowering | `crates/mo-lower/src/applications.rs` | spec-only deterministic actor handle with explicit initial fake time on `MO_SIM_START` |
+| `Actor.send(handle, Type.call, ...)` | instruction | `SIM_SEND` | explicit tool dispatch returning `Result(Reply, SimulationError)` with state projected out |
+| `Actor.state(handle)` | lowering | `crates/mo-lower/src/applications.rs` | spec-only read of current actor state returning `Result(State, SimulationError)` via synthetic read-only `%actor.state` on `MO_SIM_SEND` |
+| `Actor.advance(handle, duration)` | instruction | `SIM_ADVANCE` | every due deadline on the fake timeline |
+| `Actor.crash(handle)` | instruction | `SIM_CRASH` | discard loop, retain open store and clock |
+| `Actor.restart(handle)` | instruction | `SIM_RESTART` | real recovery and fresh supervisor |
 
 ## Clock
 
@@ -941,21 +946,6 @@ ligature rules, and treats spacing combining marks (`Mc`) as zero. For
 example, `का` has width 1 in Mo and 2 there. Single scalars and complex
 clusters can therefore differ; neither policy specifies a font's rendering.
 Mo's policy is versioned with `Unicode16`, not the environment.
-
-## Simulation
-
-The fake capability is created only in spec code. Helpers that receive it
-may use the remaining operations. Selectors are compile-time syntax, not
-function values. `send` returns `Result(R, SimulationError)` for the complete
-declared tool result R; none of these operations defines a transport schema.
-
-| Function | Where | Implemented by | Why |
-| --- | --- | --- | --- |
-| `Simulation.start(module, at)` | instruction | `SIM_START` | spec-only fake store and real service loop |
-| `Simulation.send(handle, module.tool, args)` | instruction | `SIM_SEND` | selected tool signature and cross-heap saved codec |
-| `Simulation.advance(handle, by)` | instruction | `SIM_ADVANCE` | every due deadline on the fake timeline |
-| `Simulation.crash(handle)` | instruction | `SIM_CRASH` | discard loop, retain open store and clock |
-| `Simulation.restart(handle)` | instruction | `SIM_RESTART` | real recovery and fresh supervisor |
 
 ## Functions
 

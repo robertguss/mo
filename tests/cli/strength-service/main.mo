@@ -1,9 +1,8 @@
 module Main
 
-service
+durable actor Main
   state Int = initial()
-  tools add
-  token from env "COUNTER_TOKEN"
+  calls add
 end
 
 fn initial() : Int

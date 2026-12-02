@@ -1122,13 +1122,129 @@ fn refuse_query(
     QueryEntryStatus::Refused
 }
 
-/// Validates a `mo query` entry function against the main module's service (`mo_check_query_entry`).
+fn find_durable_actor_parts(
+    modules: &ModuleSet,
+    interfaces: &ModuleInterfaces,
+    services: &[CheckedService],
+    actor: Option<&[u8]>,
+) -> Result<usize, (&'static str, &'static str)> {
+    let actor_matches = |s: &CheckedService, target: &[u8]| -> bool {
+        if !s.is_actor {
+            return false;
+        }
+        let Some(sym) = s.actor_symbol else {
+            return false;
+        };
+        let aname = interfaces.symbol(sym).name.as_bytes();
+        if aname == target {
+            return true;
+        }
+        let mname = modules.module(s.module).name.as_bytes();
+        target.len() == mname.len() + 1 + aname.len()
+            && target.starts_with(mname)
+            && target[mname.len()] == b'.'
+            && &target[mname.len() + 1..] == aname
+    };
+
+    if let Some(target) = actor {
+        let mut matched: Option<usize> = None;
+        for (i, s) in services.iter().enumerate() {
+            if actor_matches(s, target) {
+                if matched.is_some() {
+                    return Err((
+                        "multiple actors have that name",
+                        "Qualify the actor name as ModuleName.ActorName.",
+                    ));
+                }
+                matched = Some(i);
+            }
+        }
+        if matched.is_none() {
+            for (i, s) in services.iter().enumerate() {
+                if s.is_actor && modules.module(s.module).name.as_bytes() == target {
+                    if matched.is_some() {
+                        matched = None;
+                        break;
+                    }
+                    matched = Some(i);
+                }
+            }
+        }
+        let Some(idx) = matched else {
+            return Err((
+                "the program has no matching actor",
+                "Pass the name of a durable actor declared in this program.",
+            ));
+        };
+        if !services[idx].is_durable {
+            return Err((
+                "the actor is not durable",
+                "Declare the actor with durable actor Name ... end to persist state and support queries or migrations.",
+            ));
+        }
+        return Ok(idx);
+    }
+
+    let mut durable_idx: Option<usize> = None;
+    for (i, s) in services.iter().enumerate() {
+        if s.is_durable {
+            if durable_idx.is_some() {
+                return Err((
+                    "the program declares multiple durable actors",
+                    "Specify which durable actor to inspect or migrate with --actor NAME.",
+                ));
+            }
+            durable_idx = Some(i);
+        }
+    }
+    if let Some(idx) = durable_idx {
+        return Ok(idx);
+    }
+    if services.iter().any(|s| s.is_actor) {
+        return Err((
+            "the program has no durable actor",
+            "Only durable actor declarations persist state; change actor Name to durable actor Name.",
+        ));
+    }
+    Err((
+        "the program has no durable actor",
+        "Declare a durable actor Name ... end in this program.",
+    ))
+}
+
+/// Resolves the target durable actor index in `program` (`--actor NAME`, or the sole durable actor).
+pub fn find_durable_actor(
+    program: &CheckedProgram,
+    actor: Option<&[u8]>,
+) -> Result<usize, (&'static str, &'static str)> {
+    find_durable_actor_parts(
+        &program.modules,
+        &program.interfaces,
+        &program.services,
+        actor,
+    )
+}
+
+/// Validates a `mo query` entry function against the sole durable actor (`mo_check_query_entry`).
 #[must_use]
 pub fn check_query_entry(
     program: &mut CheckedProgram,
     name: &[u8],
     input: QueryInput,
     handler: Option<CheckedFuncId>,
+    diags: &mut DiagBag,
+) -> QueryEntryStatus {
+    check_query_entry_for_actor(program, name, input, handler, None, diags)
+}
+
+/// Validates a `mo query` entry function against `actor` (or the sole durable actor when `None`).
+#[must_use]
+pub fn check_query_entry_for_actor(
+    program: &mut CheckedProgram,
+    name: &[u8],
+    input: QueryInput,
+    handler: Option<CheckedFuncId>,
+    actor: Option<&[u8]>,
     diags: &mut DiagBag,
 ) -> QueryEntryStatus {
     debug_assert_eq!(input == QueryInput::Failure, handler.is_some());
@@ -1180,20 +1296,14 @@ pub fn check_query_entry(
         return QueryEntryStatus::NoFunction;
     }
     p.span = group_sym.name_span;
-    let service = program
-        .services
-        .iter()
-        .find(|s| s.module == ModuleId(0) && !s.is_actor);
-    let Some(service) = service else {
-        return refuse_query(
-            &mut p,
-            ErrorCode::QueryState,
-            "the program has no service to query",
-            "A query reads the state of the main module's service, and this program's main \
-             module declares no service.",
-        );
+    let svc_idx = match find_durable_actor_parts(p.modules, p.interfaces, &program.services, actor)
+    {
+        Ok(idx) => idx,
+        Err((msg, hint)) => {
+            return refuse_query(&mut p, ErrorCode::QueryState, msg, hint);
+        }
     };
-    let svc_state = service.state;
+    let svc_state = program.services[svc_idx].state;
     let mut selected: Option<FuncSigId> = None;
     for i in 0..group_sym.overload_count {
         if !p.work(1) {
@@ -1334,13 +1444,25 @@ pub fn check_query_entry(
     }
 }
 
-/// Validates a `--migrate` upgrade function against `old_state` and the main service's new state
-/// (`mo_check_migration_entry`).
+/// Validates a `--migrate` upgrade function against `old_state` and the sole durable actor's
+/// new state (`mo_check_migration_entry`).
 #[must_use]
 pub fn check_migration_entry(
     program: &mut CheckedProgram,
     name: &[u8],
     old_state: TypeId,
+    diags: &mut DiagBag,
+) -> QueryEntryStatus {
+    check_migration_entry_for_actor(program, name, old_state, None, diags)
+}
+
+/// Validates a `--migrate` upgrade function against `old_state` and `actor` (or sole durable actor).
+#[must_use]
+pub fn check_migration_entry_for_actor(
+    program: &mut CheckedProgram,
+    name: &[u8],
+    old_state: TypeId,
+    actor: Option<&[u8]>,
     diags: &mut DiagBag,
 ) -> QueryEntryStatus {
     let mut arena_remaining = usize::MAX / 2;
@@ -1391,20 +1513,14 @@ pub fn check_migration_entry(
         return QueryEntryStatus::NoFunction;
     }
     p.span = group_sym.name_span;
-    let service = program
-        .services
-        .iter()
-        .find(|s| s.module == ModuleId(0) && !s.is_actor);
-    let Some(service) = service else {
-        return refuse_query(
-            &mut p,
-            ErrorCode::UpgradeMigrationSignature,
-            "the program has no service to migrate",
-            "A migration reads the state of the main module's service, and this program's \
-             main module declares no service.",
-        );
+    let svc_idx = match find_durable_actor_parts(p.modules, p.interfaces, &program.services, actor)
+    {
+        Ok(idx) => idx,
+        Err((msg, hint)) => {
+            return refuse_query(&mut p, ErrorCode::UpgradeMigrationSignature, msg, hint);
+        }
     };
-    let svc_state = service.state;
+    let svc_state = program.services[svc_idx].state;
     let mut selected: Option<FuncSigId> = None;
     for i in 0..group_sym.overload_count {
         if !p.work(1) {

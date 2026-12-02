@@ -353,6 +353,7 @@ pub enum ApiParamKind {
     QueryRequired,
     QueryOptional,
     Body,
+    McpArg,
 }
 
 /// Auth mode of an `api` route (`enum mo_api_auth_mode`).
@@ -468,6 +469,47 @@ pub struct CheckedApiJob {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckedApiMcpToolKind {
+    ActorCall {
+        actor_slot: u32,
+        service_idx: CheckedServiceId,
+        tool_idx: u32,
+        read_only: bool,
+        input_params: Vec<(String, TypeId, ProofId)>,
+        output_ty: TypeId,
+        output_json: Option<ProofId>,
+        error_type: Option<TypeId>,
+        error_json: Option<ProofId>,
+    },
+    HandlerFn {
+        function: CheckedFuncId,
+        auth_mode: ApiAuthMode,
+        params: Vec<CheckedApiParam>,
+        returns_result: bool,
+        ok_type: TypeId,
+        ok_json: Option<ProofId>,
+        error_type: Option<TypeId>,
+        error_json: Option<ProofId>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedApiMcpTool {
+    pub syntax: NodeId,
+    pub name: String,
+    pub description: Option<String>,
+    pub kind: CheckedApiMcpToolKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckedApiMcp {
+    pub syntax: NodeId,
+    pub path: String,
+    pub tools: Vec<CheckedApiMcpTool>,
+    pub wraps: Vec<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedApi {
     pub syntax: NodeId,
     pub module: ModuleId,
@@ -481,6 +523,7 @@ pub struct CheckedApi {
     pub wraps: Vec<CheckedApiWrap>,
     pub auth: Option<CheckedApiAuth>,
     pub routes: Vec<CheckedApiRoute>,
+    pub mcps: Vec<CheckedApiMcp>,
     pub statuses: Vec<CheckedApiStatus>,
     pub capabilities: Vec<String>,
 }

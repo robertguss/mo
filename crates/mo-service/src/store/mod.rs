@@ -15,7 +15,8 @@ use std::time::Duration;
 use mo_bytecode::{FNV_OFFSET, fnv1a};
 use mo_def::limits::{
     MO_LIMIT_FAILURE_MESSAGE_BYTES, MO_LIMIT_SAVED_BYTES, MO_LIMIT_SERVE_STORE_WAIT_US,
-    MO_LIMIT_STORE_CACHE_KIB, MO_LIMIT_STORE_ROW, MO_LIMIT_STORE_SQL, MO_LIMIT_STORES,
+    MO_LIMIT_STORE_CACHE_KIB, MO_LIMIT_STORE_MEMORY, MO_LIMIT_STORE_ROW, MO_LIMIT_STORE_SQL,
+    MO_LIMIT_STORES,
 };
 use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
@@ -290,6 +291,12 @@ pub(crate) fn configure_defensive(conn: &Connection) -> Result<(), StoreStatus> 
         .map_err(|e| map_sqlite_error(&e))?;
     conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, MO_LIMIT_STORE_SQL as i32)
         .map_err(|e| map_sqlite_error(&e))?;
+    conn.query_row(
+        &format!("PRAGMA hard_heap_limit = {MO_LIMIT_STORE_MEMORY}"),
+        [],
+        |_| Ok(()),
+    )
+    .map_err(|e| map_sqlite_error(&e))?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
         .map_err(|e| map_sqlite_error(&e))?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)
@@ -344,6 +351,7 @@ impl ServiceStore {
 
     fn open_inner(path: Option<&Path>, wait: bool) -> Result<Self, StoreStatus> {
         let mut existed_empty = false;
+        let mut existed_before = false;
         if let Some(p) = path {
             let s = p.as_os_str();
             if s.is_empty() {
@@ -352,13 +360,21 @@ impl ServiceStore {
             if s == ":memory:" {
                 return Err(StoreStatus::MemoryPath);
             }
-            if let Ok(meta) = std::fs::metadata(p)
-                && meta.len() == 0
-            {
-                existed_empty = true;
-                if !wait {
-                    return Err(StoreStatus::Corrupt);
+            match std::fs::symlink_metadata(p) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(StoreStatus::Io);
+                    }
+                    existed_before = true;
+                    if meta.len() == 0 {
+                        existed_empty = true;
+                        if !wait {
+                            return Err(StoreStatus::Corrupt);
+                        }
+                    }
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(StoreStatus::Io),
             }
         }
 
@@ -366,9 +382,12 @@ impl ServiceStore {
             return Err(StoreStatus::Handles);
         }
 
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_FULL_MUTEX;
+        if path.is_some() {
+            flags |= OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        }
         let conn = match path {
             Some(p) => {
                 #[cfg(unix)]
@@ -376,6 +395,10 @@ impl ServiceStore {
                 let res = Connection::open_with_flags(p, flags);
                 #[cfg(unix)]
                 let _ = rustix::process::umask(prev_mask);
+                if res.is_ok() && !existed_before {
+                    #[cfg(unix)]
+                    let _ = rustix::fs::chmod(p, rustix::fs::Mode::from_bits_truncate(0o600));
+                }
                 res
             }
             None => Connection::open_with_flags(":memory:", flags),

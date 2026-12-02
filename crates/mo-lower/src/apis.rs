@@ -4,7 +4,8 @@
 
 use mo_check::{
     ApiAuthMode, ApiJobReplyKind, ApiMethod, ApiParamKind, ApiReplyKind, CheckedApi, CheckedApiJob,
-    CheckedApiRoute, CheckedApiWrap, ModuleId, ProofId, SourceType, SourceTypeKind, SymRef, TypeId,
+    CheckedApiMcp, CheckedApiMcpTool, CheckedApiMcpToolKind, CheckedApiParam, CheckedApiRoute,
+    CheckedApiWrap, ModuleId, ProofId, ServiceReply, SourceType, SourceTypeKind, SymRef, TypeId,
     TypeOwner,
 };
 use mo_core::{
@@ -15,7 +16,7 @@ use mo_def::ErrorCode;
 use mo_def::core_ops::{CoreIoNullaryOp, CoreListNullaryOp, CoreTextOp};
 use mo_syntax::{NodeId, SyntaxKind};
 
-use crate::abilities::{lower_json_decode_call, lower_json_schema, lower_to_json};
+use crate::abilities::{lower_from_json, lower_json_decode_call, lower_json_schema, lower_to_json};
 use crate::context::{LowerResult, Lowering};
 use crate::scalar::lower_to_text;
 use crate::types::{lower_ctors, lower_instance, lower_type};
@@ -338,7 +339,8 @@ fn build_route_operation_json(
             | ApiParamKind::Request
             | ApiParamKind::SqliteDb
             | ApiParamKind::Actor
-            | ApiParamKind::Capability => {}
+            | ApiParamKind::Capability
+            | ApiParamKind::McpArg => {}
         }
     }
     let has_oa_params = !oa_params.is_empty();
@@ -414,7 +416,7 @@ fn build_route_operation_json(
     json_obj_owned(p, json_ty, fields)
 }
 
-fn new_generated_fn(
+pub(crate) fn new_generated_fn(
     p: &mut Lowering<'_>,
     module: ModuleId,
     suffix: &str,
@@ -500,6 +502,7 @@ fn emit_openapi_fn(p: &mut Lowering<'_>, api: &CheckedApi) -> LowerResult<usize>
 #[derive(Clone)]
 struct DispatchEnv {
     openapi_fn_name: String,
+    mcp_fn_names: Vec<String>,
     req_ty: TyId,
     res_ty: TyId,
     text_ty: TyId,
@@ -707,7 +710,8 @@ fn bind_route_params(
             ApiParamKind::Path
             | ApiParamKind::QueryRequired
             | ApiParamKind::QueryOptional
-            | ApiParamKind::Body => p.fresh()?,
+            | ApiParamKind::Body
+            | ApiParamKind::McpArg => p.fresh()?,
         };
         arg_vars.push(v);
     }
@@ -722,7 +726,8 @@ fn bind_route_params(
             | ApiParamKind::Request
             | ApiParamKind::SqliteDb
             | ApiParamKind::Actor
-            | ApiParamKind::Capability => {}
+            | ApiParamKind::Capability
+            | ApiParamKind::McpArg => {}
             ApiParamKind::Path => {
                 let cv = p.expr_var(captured_var.to_string())?;
                 let idx_e = p.expr_int(u64::from(pm.index))?;
@@ -806,15 +811,19 @@ fn bind_route_params(
     Ok(expr)
 }
 
-fn execute_matched_route(
+fn run_with_auth_and_dbs<F>(
     p: &mut Lowering<'_>,
     api: &CheckedApi,
     env: &DispatchEnv,
-    route: &CheckedApiRoute,
-    captured_var: &str,
-) -> LowerResult<ExprId> {
+    auth_mode: ApiAuthMode,
+    params: &[CheckedApiParam],
+    mut make_inner: F,
+) -> LowerResult<ExprId>
+where
+    F: FnMut(&mut Lowering<'_>, &str, &[String]) -> LowerResult<ExprId>,
+{
     let mut need_db = vec![false; api.sqlites.len()];
-    if route.auth_mode != ApiAuthMode::None
+    if auth_mode != ApiAuthMode::None
         && let Some(ref auth) = api.auth
     {
         for pm in &auth.params {
@@ -823,7 +832,7 @@ fn execute_matched_route(
             }
         }
     }
-    for pm in &route.params {
+    for pm in params {
         if pm.kind == ApiParamKind::SqliteDb {
             need_db[pm.index as usize] = true;
         }
@@ -835,15 +844,15 @@ fn execute_matched_route(
             db_vars[s] = p.fresh()?;
         }
     }
-    let auth_var = if route.auth_mode != ApiAuthMode::None {
+    let auth_var = if auth_mode != ApiAuthMode::None {
         p.fresh()?
     } else {
         String::new()
     };
 
-    let mut inner = bind_route_params(p, api, env, route, captured_var, &auth_var, &db_vars)?;
+    let mut inner = make_inner(p, &auth_var, &db_vars)?;
 
-    if route.auth_mode != ApiAuthMode::None
+    if auth_mode != ApiAuthMode::None
         && let Some(ref auth) = api.auth
     {
         let afn_sym = p.program.function(auth.function).symbol;
@@ -860,18 +869,22 @@ fn execute_matched_route(
             aargs.push(p.expr_var(vname)?);
         }
         let acall = p.expr_call(afname, aargs)?;
-        let arms = if route.auth_mode == ApiAuthMode::Required {
+        let ok_ctor = p.copy_text("Ok")?;
+        let err_ctor = p.copy_text("Error")?;
+        let none_ctor = p.copy_text("None")?;
+        let some_ctor = p.copy_text("Some")?;
+        let arms = if auth_mode == ApiAuthMode::Required {
             let aerr = p.fresh()?;
             let aev = p.expr_var(aerr.clone())?;
             let err_body = encode_domain_error(p, api, env, auth.error_type, auth.error_json, aev)?;
             vec![
                 Arm {
-                    ctor: p.copy_text("Ok")?,
+                    ctor: ok_ctor,
                     names: vec![auth_var],
                     body: inner,
                 },
                 Arm {
-                    ctor: p.copy_text("Error")?,
+                    ctor: err_ctor,
                     names: vec![aerr],
                     body: err_body,
                 },
@@ -883,23 +896,20 @@ fn execute_matched_route(
             let opt_prin_ty = lower_type(p, opt_prin_src, None)?;
             let ok_m = p.fresh()?;
             let aerr = p.fresh()?;
-            let inner_err =
-                bind_route_params(p, api, env, route, captured_var, &auth_var, &db_vars)?;
+            let inner_err = make_inner(p, &auth_var, &db_vars)?;
             let ok_mv = p.expr_var(ok_m.clone())?;
-            let some_ctor = p.copy_text("Some")?;
             let some_p = p.expr_con(opt_prin_ty, some_ctor, vec![ok_mv])?;
             let ok_body = p.expr_let(auth_var.clone(), some_p, inner)?;
-            let none_ctor = p.copy_text("None")?;
             let none_p = p.expr_con(opt_prin_ty, none_ctor, Vec::new())?;
             let err_body = p.expr_let(auth_var, none_p, inner_err)?;
             vec![
                 Arm {
-                    ctor: p.copy_text("Ok")?,
+                    ctor: ok_ctor,
                     names: vec![ok_m],
                     body: ok_body,
                 },
                 Arm {
-                    ctor: p.copy_text("Error")?,
+                    ctor: err_ctor,
                     names: vec![aerr],
                     body: err_body,
                 },
@@ -909,6 +919,25 @@ fn execute_matched_route(
     }
 
     open_dbs(p, api, env, &need_db, &db_vars, inner)
+}
+
+fn execute_matched_route(
+    p: &mut Lowering<'_>,
+    api: &CheckedApi,
+    env: &DispatchEnv,
+    route: &CheckedApiRoute,
+    captured_var: &str,
+) -> LowerResult<ExprId> {
+    run_with_auth_and_dbs(
+        p,
+        api,
+        env,
+        route.auth_mode,
+        &route.params,
+        |p, auth_var, db_vars| {
+            bind_route_params(p, api, env, route, captured_var, auth_var, db_vars)
+        },
+    )
 }
 
 fn open_dbs(
@@ -987,6 +1016,668 @@ fn text_eq(p: &mut Lowering<'_>, text_ty: TyId, a: ExprId, b: ExprId) -> LowerRe
     p.expr_prim(Prim::Eq(text_ty), vec![a, b])
 }
 
+fn is_user_struct_type(p: &Lowering<'_>, ty: TypeId) -> bool {
+    let st = p.source_type(ty);
+    st.kind == SourceTypeKind::Named
+        && st
+            .owner
+            .as_source()
+            .is_some_and(|sym| p.program.interfaces.symbol(sym).decl_kind == SyntaxKind::Struct)
+}
+
+fn is_option_source_type(p: &Lowering<'_>, ty: TypeId) -> bool {
+    let st = p.source_type(ty);
+    st.kind == SourceTypeKind::Named
+        && st.module.is_none()
+        && st.name == "Option"
+        && st.arguments.len() == 1
+}
+
+fn build_mcp_output_schema(
+    p: &mut Lowering<'_>,
+    api: &CheckedApi,
+    json_ty: TyId,
+    ty: TypeId,
+    proof: Option<ProofId>,
+) -> LowerResult<Option<ExprId>> {
+    let Some(ok_pr) = proof else {
+        return Ok(None);
+    };
+    let seen = empty_text_list(p)?;
+    let inner = lower_json_schema(p, ok_pr, None, api.module, 0, seen)?;
+    if is_user_struct_type(p, ty) {
+        return Ok(Some(inner));
+    }
+    let obj_str = json_str(p, json_ty, "object")?;
+    let val_req = json_str(p, json_ty, "value")?;
+    let req_arr = json_arr(p, json_ty, vec![val_req])?;
+    let props = json_obj(p, json_ty, vec![("value", inner)])?;
+    let add_false = json_bool(p, json_ty, false)?;
+    Ok(Some(json_obj(
+        p,
+        json_ty,
+        vec![
+            ("type", obj_str),
+            ("properties", props),
+            ("required", req_arr),
+            ("additionalProperties", add_false),
+        ],
+    )?))
+}
+
+fn build_mcp_tools_json(
+    p: &mut Lowering<'_>,
+    api: &CheckedApi,
+    mcp: &CheckedApiMcp,
+) -> LowerResult<ExprId> {
+    let json_src = lib_data_source(p, "Json", "Json")?;
+    let json_ty = lower_type(p, json_src, None)?;
+    let mut tool_objs = Vec::with_capacity(mcp.tools.len());
+
+    for tool in &mcp.tools {
+        let mut fields: Vec<(&str, ExprId)> = Vec::new();
+        fields.push(("name", json_str(p, json_ty, &tool.name)?));
+        if let Some(ref desc) = tool.description {
+            fields.push(("description", json_str(p, json_ty, desc)?));
+        }
+
+        let mut prop_pairs: Vec<(String, ExprId)> = Vec::new();
+        let mut req_names: Vec<ExprId> = Vec::new();
+        let (out_ty, out_proof, is_read_only) = match &tool.kind {
+            CheckedApiMcpToolKind::ActorCall {
+                read_only,
+                input_params,
+                output_ty,
+                output_json,
+                ..
+            } => {
+                for (pname, pty, proof) in input_params {
+                    let seen = empty_text_list(p)?;
+                    let sv = lower_json_schema(p, *proof, None, api.module, 0, seen)?;
+                    prop_pairs.push((pname.clone(), sv));
+                    if !is_option_source_type(p, *pty) {
+                        req_names.push(json_str(p, json_ty, pname)?);
+                    }
+                }
+                (*output_ty, *output_json, *read_only)
+            }
+            CheckedApiMcpToolKind::HandlerFn {
+                params,
+                ok_type,
+                ok_json,
+                ..
+            } => {
+                for pm in params {
+                    if pm.kind != ApiParamKind::McpArg {
+                        continue;
+                    }
+                    let Some(proof) = pm.json else {
+                        return p.refuse(
+                            ErrorCode::LowerUnfinished,
+                            "MCP arg parameter missing Json proof",
+                        );
+                    };
+                    let seen = empty_text_list(p)?;
+                    let sv = lower_json_schema(p, proof, None, api.module, 0, seen)?;
+                    prop_pairs.push((pm.name.clone(), sv));
+                    if !is_option_source_type(p, pm.ty) {
+                        req_names.push(json_str(p, json_ty, &pm.name)?);
+                    }
+                }
+                (*ok_type, *ok_json, false)
+            }
+        };
+
+        let type_obj = json_str(p, json_ty, "object")?;
+        let props_obj = json_obj_owned(p, json_ty, prop_pairs)?;
+        let req_arr = json_arr(p, json_ty, req_names)?;
+        let add_false = json_bool(p, json_ty, false)?;
+        let input_schema = json_obj(
+            p,
+            json_ty,
+            vec![
+                ("type", type_obj),
+                ("properties", props_obj),
+                ("required", req_arr),
+                ("additionalProperties", add_false),
+            ],
+        )?;
+        fields.push(("inputSchema", input_schema));
+
+        if let Some(os) = build_mcp_output_schema(p, api, json_ty, out_ty, out_proof)? {
+            fields.push(("outputSchema", os));
+        }
+        if is_read_only {
+            let ro_true = json_bool(p, json_ty, true)?;
+            let ro = json_obj(p, json_ty, vec![("readOnlyHint", ro_true)])?;
+            fields.push(("annotations", ro));
+        }
+        tool_objs.push(json_obj(p, json_ty, fields)?);
+    }
+
+    json_arr(p, json_ty, tool_objs)
+}
+
+fn wrap_mcp_structured_ok(
+    p: &mut Lowering<'_>,
+    api: &CheckedApi,
+    id_var: &str,
+    ok_ty: TypeId,
+    ok_json: Option<ProofId>,
+    val_expr: ExprId,
+) -> LowerResult<ExprId> {
+    let json_src = lib_data_source(p, "Json", "Json")?;
+    let json_ty = lower_type(p, json_src, None)?;
+    let opt_json_src = p.types_overlay.builtin_applied("Option", vec![json_src]);
+    let opt_json_ty = lower_type(p, opt_json_src, None)?;
+    let empty_txt = p.expr_text("")?;
+    let id_e = p.expr_var(id_var.to_string())?;
+
+    if let Some(proof) = ok_json {
+        let v_var = p.fresh()?;
+        let vv = p.expr_var(v_var.clone())?;
+        let encoded = lower_to_json(p, proof, None, api.module, 0, vv)?;
+        let sc = if is_user_struct_type(p, ok_ty) {
+            encoded
+        } else {
+            json_obj(p, json_ty, vec![("value", encoded)])?
+        };
+        let some_ctor = p.copy_text("Some")?;
+        let some_sc = p.expr_con(opt_json_ty, some_ctor, vec![sc])?;
+        let call = api_call(p, "mcp_tool_ok", vec![id_e, some_sc, empty_txt])?;
+        p.expr_let(v_var, val_expr, call)
+    } else {
+        let tmp = p.fresh()?;
+        let none_ctor = p.copy_text("None")?;
+        let none_sc = p.expr_con(opt_json_ty, none_ctor, Vec::new())?;
+        let call = api_call(p, "mcp_tool_ok", vec![id_e, none_sc, empty_txt])?;
+        p.expr_let(tmp, val_expr, call)
+    }
+}
+
+struct McpDecodeTarget<'a> {
+    api_module: ModuleId,
+    id_var: &'a str,
+    args_var: &'a str,
+    pname: &'a str,
+    pty: TypeId,
+    proof: ProofId,
+    var_name: &'a str,
+}
+
+fn decode_mcp_param(
+    p: &mut Lowering<'_>,
+    target: &McpDecodeTarget<'_>,
+    body: ExprId,
+) -> LowerResult<ExprId> {
+    let path_e = p.expr_text("")?;
+    let strict_e = p.expr_bool(true)?;
+    let pname_e = p.expr_text(target.pname)?;
+    let av = p.expr_var(target.args_var.to_string())?;
+
+    let decode_from =
+        |p: &mut Lowering<'_>, raw_expr: ExprId, ok_body: ExprId| -> LowerResult<ExprId> {
+            let decoded = lower_from_json(
+                p,
+                target.proof,
+                None,
+                target.api_module,
+                0,
+                raw_expr,
+                path_e,
+                strict_e,
+            )?;
+            let dec_err = p.fresh()?;
+            let dev = p.expr_var(dec_err.clone())?;
+            let iv = p.expr_var(target.id_var.to_string())?;
+            let ptxt = p.expr_text(target.pname)?;
+            let err_resp = api_call(p, "mcp_decode_error", vec![iv, ptxt, dev])?;
+            let ok_ctor = p.copy_text("Ok")?;
+            let err_ctor = p.copy_text("Error")?;
+            p.alloc_expr(Expr::Case {
+                expr: decoded,
+                arms: vec![
+                    Arm {
+                        ctor: ok_ctor,
+                        names: vec![target.var_name.to_string()],
+                        body: ok_body,
+                    },
+                    Arm {
+                        ctor: err_ctor,
+                        names: vec![dec_err],
+                        body: err_resp,
+                    },
+                ],
+            })
+        };
+
+    if is_option_source_type(p, target.pty) {
+        let raw_expr = api_call(p, "mcp_object_get_optional", vec![av, pname_e])?;
+        decode_from(p, raw_expr, body)
+    } else {
+        let req_res = api_call(p, "mcp_object_get_required", vec![av, pname_e])?;
+        let raw_var = p.fresh()?;
+        let rv = p.expr_var(raw_var.clone())?;
+        let dec_case = decode_from(p, rv, body)?;
+        let msg_var = p.fresh()?;
+        let mv = p.expr_var(msg_var.clone())?;
+        let iv2 = p.expr_var(target.id_var.to_string())?;
+        let missing_resp = api_call(p, "mcp_missing_arg_response", vec![iv2, mv])?;
+        let ok_ctor = p.copy_text("Ok")?;
+        let err_ctor = p.copy_text("Error")?;
+        p.alloc_expr(Expr::Case {
+            expr: req_res,
+            arms: vec![
+                Arm {
+                    ctor: ok_ctor,
+                    names: vec![raw_var],
+                    body: dec_case,
+                },
+                Arm {
+                    ctor: err_ctor,
+                    names: vec![msg_var],
+                    body: missing_resp,
+                },
+            ],
+        })
+    }
+}
+
+fn check_unknown_mcp_args(
+    p: &mut Lowering<'_>,
+    env: &DispatchEnv,
+    id_var: &str,
+    args_var: &str,
+    allowed_names: &[&str],
+    inner: ExprId,
+) -> LowerResult<ExprId> {
+    let mut allowed_exprs = Vec::with_capacity(allowed_names.len());
+    for name in allowed_names {
+        allowed_exprs.push(p.expr_text(name)?);
+    }
+    let allowed_list = p.expr_lit_list(env.text_ty, allowed_exprs)?;
+    let av = p.expr_var(args_var.to_string())?;
+    let unk = api_call(p, "mcp_unknown_argument", vec![av, allowed_list])?;
+    let bad_var = p.fresh()?;
+    let bv = p.expr_var(bad_var.clone())?;
+    let iv = p.expr_var(id_var.to_string())?;
+    let err_resp = api_call(p, "mcp_unknown_arg_response", vec![iv, bv])?;
+    let none_ctor = p.copy_text("None")?;
+    let some_ctor = p.copy_text("Some")?;
+    p.alloc_expr(Expr::Case {
+        expr: unk,
+        arms: vec![
+            Arm {
+                ctor: none_ctor,
+                names: Vec::new(),
+                body: inner,
+            },
+            Arm {
+                ctor: some_ctor,
+                names: vec![bad_var],
+                body: err_resp,
+            },
+        ],
+    })
+}
+
+fn execute_mcp_actor_tool(
+    p: &mut Lowering<'_>,
+    api: &CheckedApi,
+    env: &DispatchEnv,
+    tool: &CheckedApiMcpTool,
+    id_var: &str,
+    args_var: &str,
+) -> LowerResult<ExprId> {
+    let CheckedApiMcpToolKind::ActorCall {
+        actor_slot,
+        service_idx,
+        tool_idx,
+        input_params,
+        output_ty,
+        output_json,
+        error_json,
+        ..
+    } = &tool.kind
+    else {
+        return p.refuse(ErrorCode::LowerUnfinished, "expected ActorCall MCP tool");
+    };
+
+    let svc = &p.program.services[service_idx.0 as usize];
+    let reply_kind = svc.tools[*tool_idx as usize].reply;
+    let fn_id = svc.tools[*tool_idx as usize].function;
+    let sig_id = p.program.function(fn_id).signature;
+    let Some(ft) = p.program.signatures.functions[sig_id.index()].ty else {
+        return p.refuse(ErrorCode::LowerUnfinished, "actor tool missing signature");
+    };
+    let fn_sig_args = p.source_type(ft).arguments.clone();
+    let raw_ret_ty = lower_type(p, fn_sig_args[fn_sig_args.len() - 1], None)?;
+    let mut sim_arg_tys = Vec::with_capacity(input_params.len());
+    let mut arg_vars = Vec::with_capacity(input_params.len());
+    for (_, pty, _) in input_params {
+        sim_arg_tys.push(lower_type(p, *pty, None)?);
+        arg_vars.push(p.fresh()?);
+    }
+
+    let mut send_args = Vec::with_capacity(1 + arg_vars.len());
+    send_args.push(p.expr_var(env.actor_vars[*actor_slot as usize].clone())?);
+    for av in &arg_vars {
+        send_args.push(p.expr_var(av.clone())?);
+    }
+    let desc = p.number_text(u64::from(service_idx.0))?;
+    let tool_num = p.number_text(u64::from(*tool_idx))?;
+    let sent = p.expr_prim(
+        Prim::Sim(SimOp::Send {
+            descriptor: CoreNatural { digits: desc },
+            tool: CoreNatural { digits: tool_num },
+            arguments: sim_arg_tys,
+            result: raw_ret_ty,
+        }),
+        send_args,
+    )?;
+
+    let raw_v = p.fresh()?;
+    let sim_err_v = p.fresh()?;
+    let rv_e = p.expr_var(raw_v.clone())?;
+    let ok_body = if let Some(ejson) = error_json {
+        let ok_v = p.fresh()?;
+        let err_v = p.fresh()?;
+        let ok_e = p.expr_var(ok_v.clone())?;
+        let val_e = if matches!(reply_kind, ServiceReply::ResultUpdate) {
+            p.expr_proj(ok_e, 1)?
+        } else {
+            ok_e
+        };
+        let ok_branch = wrap_mcp_structured_ok(p, api, id_var, *output_ty, *output_json, val_e)?;
+        let ev = p.expr_var(err_v.clone())?;
+        let ej = lower_to_json(p, *ejson, None, api.module, 0, ev)?;
+        let id_e = p.expr_var(id_var.to_string())?;
+        let err_branch = api_call(p, "mcp_tool_err", vec![id_e, ej])?;
+        let ok_ctor = p.copy_text("Ok")?;
+        let err_ctor = p.copy_text("Error")?;
+        p.alloc_expr(Expr::Case {
+            expr: rv_e,
+            arms: vec![
+                Arm {
+                    ctor: ok_ctor,
+                    names: vec![ok_v],
+                    body: ok_branch,
+                },
+                Arm {
+                    ctor: err_ctor,
+                    names: vec![err_v],
+                    body: err_branch,
+                },
+            ],
+        })?
+    } else {
+        let val_e = if matches!(reply_kind, ServiceReply::Update) {
+            p.expr_proj(rv_e, 1)?
+        } else {
+            rv_e
+        };
+        wrap_mcp_structured_ok(p, api, id_var, *output_ty, *output_json, val_e)?
+    };
+    let sev = p.expr_var(sim_err_v.clone())?;
+    let id_e2 = p.expr_var(id_var.to_string())?;
+    let err_body = api_call(p, "mcp_actor_down", vec![id_e2, sev])?;
+    let ok_ctor = p.copy_text("Ok")?;
+    let err_ctor = p.copy_text("Error")?;
+    let mut inner = p.alloc_expr(Expr::Case {
+        expr: sent,
+        arms: vec![
+            Arm {
+                ctor: ok_ctor,
+                names: vec![raw_v],
+                body: ok_body,
+            },
+            Arm {
+                ctor: err_ctor,
+                names: vec![sim_err_v],
+                body: err_body,
+            },
+        ],
+    })?;
+
+    for (idx, (pname, pty, proof)) in input_params.iter().enumerate().rev() {
+        inner = decode_mcp_param(
+            p,
+            &McpDecodeTarget {
+                api_module: api.module,
+                id_var,
+                args_var,
+                pname,
+                pty: *pty,
+                proof: *proof,
+                var_name: &arg_vars[idx],
+            },
+            inner,
+        )?;
+    }
+    let allowed: Vec<&str> = input_params.iter().map(|(n, _, _)| n.as_str()).collect();
+    check_unknown_mcp_args(p, env, id_var, args_var, &allowed, inner)
+}
+
+fn execute_mcp_handler_tool(
+    p: &mut Lowering<'_>,
+    api: &CheckedApi,
+    env: &DispatchEnv,
+    tool: &CheckedApiMcpTool,
+    id_var: &str,
+    args_var: &str,
+) -> LowerResult<ExprId> {
+    let CheckedApiMcpToolKind::HandlerFn {
+        function,
+        auth_mode,
+        params,
+        returns_result,
+        ok_type,
+        ok_json,
+        error_json,
+        ..
+    } = &tool.kind
+    else {
+        return p.refuse(ErrorCode::LowerUnfinished, "expected HandlerFn MCP tool");
+    };
+
+    run_with_auth_and_dbs(p, api, env, *auth_mode, params, |p, auth_var, db_vars| {
+        let mut arg_vars = Vec::with_capacity(params.len());
+        for pm in params {
+            let v = match pm.kind {
+                ApiParamKind::Auth | ApiParamKind::AuthOptional => auth_var.to_string(),
+                ApiParamKind::Request => env.req_var.clone(),
+                ApiParamKind::SqliteDb => db_vars[pm.index as usize].clone(),
+                ApiParamKind::Actor => env.actor_vars[pm.index as usize].clone(),
+                ApiParamKind::Capability => env.cap_vars[pm.index as usize].clone(),
+                _ => p.fresh()?,
+            };
+            arg_vars.push(v);
+        }
+
+        let fn_sym = p.program.function(*function).symbol;
+        let fn_inst = lower_instance(p, fn_sym, &[], None, &[], fn_sym.module, 0)?;
+        let fname = p.instances[fn_inst].fun.name.clone();
+        let mut call_args = Vec::with_capacity(arg_vars.len());
+        for av in &arg_vars {
+            call_args.push(p.expr_var(av.clone())?);
+        }
+        let call = p.expr_call(fname, call_args)?;
+
+        let mut inner = if *returns_result {
+            let ok_v = p.fresh()?;
+            let err_v = p.fresh()?;
+            let ov = p.expr_var(ok_v.clone())?;
+            let ok_branch = wrap_mcp_structured_ok(p, api, id_var, *ok_type, *ok_json, ov)?;
+            let Some(ejson) = error_json else {
+                return p.refuse(
+                    ErrorCode::LowerUnfinished,
+                    "Result MCP tool missing error proof",
+                );
+            };
+            let ev = p.expr_var(err_v.clone())?;
+            let ej = lower_to_json(p, *ejson, None, api.module, 0, ev)?;
+            let id_e = p.expr_var(id_var.to_string())?;
+            let err_branch = api_call(p, "mcp_tool_err", vec![id_e, ej])?;
+            let ok_ctor = p.copy_text("Ok")?;
+            let err_ctor = p.copy_text("Error")?;
+            p.alloc_expr(Expr::Case {
+                expr: call,
+                arms: vec![
+                    Arm {
+                        ctor: ok_ctor,
+                        names: vec![ok_v],
+                        body: ok_branch,
+                    },
+                    Arm {
+                        ctor: err_ctor,
+                        names: vec![err_v],
+                        body: err_branch,
+                    },
+                ],
+            })?
+        } else {
+            wrap_mcp_structured_ok(p, api, id_var, *ok_type, *ok_json, call)?
+        };
+
+        let mut allowed: Vec<&str> = Vec::new();
+        for (idx, pm) in params.iter().enumerate().rev() {
+            if pm.kind != ApiParamKind::McpArg {
+                continue;
+            }
+            let Some(proof) = pm.json else {
+                return p.refuse(ErrorCode::LowerUnfinished, "MCP arg missing Json proof");
+            };
+            allowed.push(&pm.name);
+            inner = decode_mcp_param(
+                p,
+                &McpDecodeTarget {
+                    api_module: api.module,
+                    id_var,
+                    args_var,
+                    pname: &pm.name,
+                    pty: pm.ty,
+                    proof,
+                    var_name: &arg_vars[idx],
+                },
+                inner,
+            )?;
+        }
+        allowed.reverse();
+        check_unknown_mcp_args(p, env, id_var, args_var, &allowed, inner)
+    })
+}
+
+fn execute_mcp_endpoint(
+    p: &mut Lowering<'_>,
+    api: &CheckedApi,
+    env: &DispatchEnv,
+    mcp_idx: usize,
+) -> LowerResult<ExprId> {
+    let mcp = &api.mcps[mcp_idx];
+    p.span = p.syntax_node(api.module, mcp.syntax).span;
+    let tools_json = build_mcp_tools_json(p, api, mcp)?;
+    let mod_name = p.module_name(api.module).to_string();
+    let mod_e = p.expr_text(&mod_name)?;
+    let req_e = p.expr_var(env.req_var.clone())?;
+    let parsed = api_call(p, "mcp_parse_request", vec![req_e, mod_e, tools_json])?;
+
+    let reply_res_var = p.fresh()?;
+    let reply_body = p.expr_var(reply_res_var.clone())?;
+    let id_var = p.fresh()?;
+    let tname_var = p.fresh()?;
+    let args_var = p.fresh()?;
+
+    let id_e = p.expr_var(id_var.clone())?;
+    let tname_e = p.expr_var(tname_var.clone())?;
+    let mut call_dispatch = api_call(p, "mcp_unknown_tool_response", vec![id_e, tname_e])?;
+    for tool in mcp.tools.iter().rev() {
+        let tn_e = p.expr_var(tname_var.clone())?;
+        let lit_e = p.expr_text(&tool.name)?;
+        let cond = text_eq(p, env.text_ty, tn_e, lit_e)?;
+        let then_body = match &tool.kind {
+            CheckedApiMcpToolKind::ActorCall { .. } => {
+                execute_mcp_actor_tool(p, api, env, tool, &id_var, &args_var)?
+            }
+            CheckedApiMcpToolKind::HandlerFn { .. } => {
+                execute_mcp_handler_tool(p, api, env, tool, &id_var, &args_var)?
+            }
+        };
+        call_dispatch = p.expr_if(cond, then_body, call_dispatch)?;
+    }
+
+    let reply_ctor = p.copy_text("McpReply")?;
+    let call_ctor = p.copy_text("McpCall")?;
+    p.alloc_expr(Expr::Case {
+        expr: parsed,
+        arms: vec![
+            Arm {
+                ctor: reply_ctor,
+                names: vec![reply_res_var],
+                body: reply_body,
+            },
+            Arm {
+                ctor: call_ctor,
+                names: vec![id_var, tname_var, args_var],
+                body: call_dispatch,
+            },
+        ],
+    })
+}
+
+fn emit_single_mcp_fn(
+    p: &mut Lowering<'_>,
+    api: &CheckedApi,
+    base_env: &DispatchEnv,
+    mcp_idx: usize,
+) -> LowerResult<String> {
+    let mcp = &api.mcps[mcp_idx];
+    p.span = p.syntax_node(api.module, mcp.syntax).span;
+    let req_p = p.fresh()?;
+    let body_p = p.fresh()?;
+    let mut params = vec![
+        p.make_param(req_p.clone(), base_env.req_ty)?,
+        p.make_param(body_p.clone(), base_env.bytes_ty)?,
+    ];
+    let mut rcaps = Vec::with_capacity(api.capabilities.len());
+    for cname in &api.capabilities {
+        let cv = p.fresh()?;
+        let cty = builtin_ty(p, cname)?;
+        params.push(p.make_param(cv.clone(), cty)?);
+        rcaps.push(cv);
+    }
+    let sim_ty = builtin_ty(p, "Simulation")?;
+    let mut ractors = Vec::with_capacity(api.actors.len());
+    for _ in 0..api.actors.len() {
+        let av = p.fresh()?;
+        params.push(p.make_param(av.clone(), sim_ty)?);
+        ractors.push(av);
+    }
+
+    let suffix = format!(".%api.mcp.{mcp_idx}");
+    let fn_idx = new_generated_fn(p, api.module, &suffix, params, base_env.res_ty)?;
+    let fn_name = p.instances[fn_idx].fun.name.clone();
+    let mut req_vars = vec![req_p];
+    for _ in &mcp.wraps {
+        req_vars.push(p.fresh()?);
+    }
+    let mut renv = base_env.clone();
+    renv.req_var.clone_from(&req_vars[mcp.wraps.len()]);
+    renv.req_body = body_p;
+    renv.cap_vars = rcaps;
+    renv.actor_vars = ractors;
+
+    let mut body = execute_mcp_endpoint(p, api, &renv, mcp_idx)?;
+    for (level, wrap) in mcp.wraps.iter().enumerate().rev() {
+        let param = p.make_param(req_vars[level + 1].clone(), base_env.req_ty)?;
+        let next = alloc_named_closure(p, &fn_name, vec![param], body)?;
+        renv.req_var.clone_from(&req_vars[level]);
+        body = call_wrap(p, api, &renv, &api.wraps[*wrap as usize], next)?;
+    }
+    p.instances[fn_idx].fun.body = body;
+    p.instances[fn_idx].body_set = true;
+    Ok(p.instances[fn_idx].fun.name.clone())
+}
+
 fn builtin_openapi_fallback(
     p: &mut Lowering<'_>,
     api: &CheckedApi,
@@ -1063,7 +1754,7 @@ fn builtin_openapi_fallback(
     let oa_ign = p.fresh()?;
     let oa_none = p.copy_text("None")?;
     let oa_some = p.copy_text("Some")?;
-    p.alloc_expr(Expr::Case {
+    let mut out = p.alloc_expr(Expr::Case {
         expr: oa_match,
         arms: vec![
             Arm {
@@ -1077,7 +1768,43 @@ fn builtin_openapi_fallback(
                 body: oa_if,
             },
         ],
-    })
+    })?;
+
+    for (mcp_idx, mcp) in api.mcps.iter().enumerate().rev() {
+        let mcp_pat = p.expr_text(&mcp.path)?;
+        let rp_m = p.expr_var(env.req_path.clone())?;
+        let m_match = api_call(p, "match_path", vec![mcp_pat, rp_m])?;
+        let mut margs = Vec::with_capacity(2 + env.cap_vars.len() + env.actor_vars.len());
+        margs.push(p.expr_var(env.req_var.clone())?);
+        margs.push(p.expr_var(env.req_body.clone())?);
+        for cv in &env.cap_vars {
+            margs.push(p.expr_var(cv.clone())?);
+        }
+        for av in &env.actor_vars {
+            margs.push(p.expr_var(av.clone())?);
+        }
+        let mcall = p.expr_call(env.mcp_fn_names[mcp_idx].clone(), margs)?;
+        let m_ign = p.fresh()?;
+        let mcp_none = p.copy_text("None")?;
+        let mcp_some = p.copy_text("Some")?;
+        out = p.alloc_expr(Expr::Case {
+            expr: m_match,
+            arms: vec![
+                Arm {
+                    ctor: mcp_none,
+                    names: Vec::new(),
+                    body: out,
+                },
+                Arm {
+                    ctor: mcp_some,
+                    names: vec![m_ign],
+                    body: mcall,
+                },
+            ],
+        })?;
+    }
+
+    Ok(out)
 }
 
 fn emit_single_route_fn(
@@ -1306,6 +2033,7 @@ fn emit_route_chunks(
 
         let chunk_env = DispatchEnv {
             openapi_fn_name: base_env.openapi_fn_name.clone(),
+            mcp_fn_names: base_env.mcp_fn_names.clone(),
             req_ty: base_env.req_ty,
             res_ty: base_env.res_ty,
             text_ty: base_env.text_ty,
@@ -1485,8 +2213,9 @@ fn emit_dispatch_fns(
     let param_tys: Vec<TyId> = route_params.iter().map(|pm| pm.ty).collect();
     let route_fn_idx = new_generated_fn(p, api.module, ".%api.route", route_params, res_ty)?;
 
-    let env = DispatchEnv {
+    let mut env = DispatchEnv {
         openapi_fn_name,
+        mcp_fn_names: Vec::new(),
         req_ty,
         res_ty,
         text_ty,
@@ -1503,6 +2232,11 @@ fn emit_dispatch_fns(
     for r in 0..api.routes.len() {
         route_fn_names.push(emit_single_route_fn(p, api, &env, r)?);
     }
+    let mut mcp_fn_names = Vec::with_capacity(api.mcps.len());
+    for m in 0..api.mcps.len() {
+        mcp_fn_names.push(emit_single_mcp_fn(p, api, &env, m)?);
+    }
+    env.mcp_fn_names = mcp_fn_names;
 
     let first_next = emit_route_chunks(p, api, &env, &route_fn_names)?;
     let chunk0_end = api.routes.len().min(ROUTE_CHUNK_SIZE);
@@ -2449,4 +3183,54 @@ pub(crate) fn lower_apitest_start(
         out = p.expr_let(sup_vars[i].clone(), args[i], out)?;
     }
     Ok(out)
+}
+
+pub(crate) fn lower_apitest_mcp_call(
+    p: &mut Lowering<'_>,
+    app_expr: ExprId,
+    path_expr: ExprId,
+    tool_expr: ExprId,
+    args_expr: ExprId,
+) -> LowerResult<ExprId> {
+    let app_var = p.fresh()?;
+    let path_var = p.fresh()?;
+    let tool_var = p.fresh()?;
+    let args_var = p.fresh()?;
+    let send_fn_var = p.fresh()?;
+    let init_res_var = p.fresh()?;
+
+    let av = p.expr_var(app_var.clone())?;
+    let send_fn = p.expr_proj(av, 0)?;
+
+    let pv1 = p.expr_var(path_var.clone())?;
+    let init_req = api_call(p, "make_mcp_init_request", vec![pv1])?;
+    let sv1 = p.expr_var(send_fn_var.clone())?;
+    p.charge_alloc(1, 8, 8)?;
+    let init_call = p.alloc_expr(Expr::App {
+        func: sv1,
+        args: vec![init_req],
+    })?;
+
+    let ir1 = p.expr_var(init_res_var.clone())?;
+    let is_ok = api_call(p, "ok?", vec![ir1])?;
+    let ir2 = p.expr_var(init_res_var.clone())?;
+    let pv2 = p.expr_var(path_var.clone())?;
+    let tv = p.expr_var(tool_var.clone())?;
+    let argsv = p.expr_var(args_var.clone())?;
+    let call_req = api_call(p, "make_mcp_call_request", vec![ir2, pv2, tv, argsv])?;
+    let sv2 = p.expr_var(send_fn_var.clone())?;
+    p.charge_alloc(1, 8, 8)?;
+    let tool_call = p.alloc_expr(Expr::App {
+        func: sv2,
+        args: vec![call_req],
+    })?;
+    let ir3 = p.expr_var(init_res_var.clone())?;
+    let branch = p.expr_if(is_ok, tool_call, ir3)?;
+
+    let e1 = p.expr_let(init_res_var, init_call, branch)?;
+    let e2 = p.expr_let(send_fn_var, send_fn, e1)?;
+    let e3 = p.expr_let(args_var, args_expr, e2)?;
+    let e4 = p.expr_let(tool_var, tool_expr, e3)?;
+    let e5 = p.expr_let(path_var, path_expr, e4)?;
+    p.expr_let(app_var, app_expr, e5)
 }

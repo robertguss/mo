@@ -5,7 +5,10 @@ use std::fmt::Write as _;
 
 use mo_bytecode::types::TypeTable;
 use mo_bytecode::{BytecodeFile, TypeKind};
-use mo_check::{CheckedProgram, ModuleId, SourceType, SourceTypeKind, SymRef, TypeId, TypeOwner};
+use mo_check::{
+    CheckedProgram, ModuleId, SourceType, SourceTypeKind, SymRef, TypeId, TypeOwner,
+    find_durable_actor,
+};
 use mo_def::limits::{
     MO_LIMIT_SAVED_DEPTH, MO_LIMIT_SOURCE_TYPE_DEPTH, MO_LIMIT_UPGRADE_RESTART_WORK,
 };
@@ -21,14 +24,14 @@ use crate::binary::compile_context::{
 
 use super::find_entry_service;
 
-/// Synthesizes `UpgradeOld*.mo` source modules exposing the entry service's `State` type and
+/// Synthesizes `UpgradeOld*.mo` source modules exposing `svc_idx`'s `State` type and
 /// all reachable user-defined nominal types (`src/tools/upgrade-types.c:mo_upgrade_old_sources`).
 #[must_use]
-pub fn generate_upgrade_old_sources(program: &CheckedProgram) -> Option<Vec<CompileFile>> {
-    let svc = program
-        .services
-        .iter()
-        .find(|s| s.module.0 == 0 && !s.is_actor)?;
+pub fn generate_upgrade_old_sources_for(
+    program: &CheckedProgram,
+    svc_idx: usize,
+) -> Option<Vec<CompileFile>> {
+    let svc = program.services.get(svc_idx).filter(|s| s.is_durable)?;
     let state_ty = svc.state;
     let owner = program
         .signatures
@@ -163,6 +166,13 @@ pub fn generate_upgrade_old_sources(program: &CheckedProgram) -> Option<Vec<Comp
 
     out.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
     Some(out)
+}
+
+/// Synthesizes `UpgradeOld*.mo` source modules for the sole durable actor in `program`.
+#[must_use]
+pub fn generate_upgrade_old_sources(program: &CheckedProgram) -> Option<Vec<CompileFile>> {
+    let idx = find_durable_actor(program, None).ok()?;
+    generate_upgrade_old_sources_for(program, idx)
 }
 
 fn collect_type(
@@ -313,20 +323,25 @@ pub enum MetadataError {
     Other,
 }
 
-/// Computes canonical `MOCS\x01` compile metadata for a checked + compiled service program
+/// Computes canonical `MOCS\x01` compile metadata for durable actor `svc_idx`
 /// (`src/tools/upgrade-metadata.c:mo_upgrade_metadata`).
-pub fn build_compile_metadata(
+pub fn build_compile_metadata_for(
     program: &CheckedProgram,
     image: &Image,
+    svc_idx: u32,
 ) -> Result<Vec<u8>, MetadataError> {
     let file = image.file();
-    let svc_idx = find_entry_service(file).ok_or(MetadataError::Other)?;
-    let svc = &file.services[svc_idx as usize];
+    let svc = file
+        .services
+        .get(svc_idx as usize)
+        .filter(|_| mo_vm::is_durable_actor_service(file, svc_idx as usize))
+        .ok_or(MetadataError::Other)?;
 
     let mut schema = Vec::new();
     write_schema(&file.types, svc.state_type, &mut schema).map_err(|_| MetadataError::Other)?;
 
-    let old_files = generate_upgrade_old_sources(program).ok_or(MetadataError::Other)?;
+    let old_files =
+        generate_upgrade_old_sources_for(program, svc_idx as usize).ok_or(MetadataError::Other)?;
     let token = file.string(svc.token_env).to_string();
 
     let mut flags = vec![0u8; file.types.items.len()];
@@ -336,6 +351,10 @@ pub fn build_compile_metadata(
 
     let mut tools = Vec::with_capacity(svc.tools.len());
     for tool in &svc.tools {
+        let tname = file.string(tool.name);
+        if tname.starts_with('%') {
+            continue;
+        }
         let mut hasher = Sha256::new();
         hasher.update((u32::from(tool.read_only)).to_le_bytes());
         let desc = file.string(tool.description);
@@ -354,7 +373,7 @@ pub fn build_compile_metadata(
         let mut digest = [0u8; 32];
         digest.copy_from_slice(&digest_raw);
         tools.push(CompileToolEntry {
-            name: file.string(tool.name).to_string(),
+            name: tname.to_string(),
             digest,
         });
     }
@@ -399,6 +418,15 @@ pub fn build_compile_metadata(
         timers,
     };
     write_compile_metadata(&meta).ok_or(MetadataError::Other)
+}
+
+/// Computes canonical `MOCS\x01` compile metadata for the sole durable actor in `program`.
+pub fn build_compile_metadata(
+    program: &CheckedProgram,
+    image: &Image,
+) -> Result<Vec<u8>, MetadataError> {
+    let svc_idx = find_entry_service(image.file()).ok_or(MetadataError::Other)?;
+    build_compile_metadata_for(program, image, svc_idx)
 }
 
 fn hash_type(hasher: &mut Sha256, types: &TypeTable, ty: u32, flags: &[u8]) -> Option<()> {

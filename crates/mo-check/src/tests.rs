@@ -1538,7 +1538,8 @@ fn nonregular_mutual_data_recursion_and_service_expr_type_resolvers() {
     let svc_entry = ws.write(
         "svc/main.mo",
         b"module Main\nstruct State\n  n: Int\nend\n\
-          service\n  state State = State(n: 0)\nend\n\
+          durable actor Counter\n  state State = State(n: 0)\n  calls inc\nend\n\
+          fn inc(s: State, _now: Time) : Int\n  s.n\nend\n\
           fn id(x: T) : T\n  x\nend\n",
     );
     let svc_out = run_stage(
@@ -1553,7 +1554,7 @@ fn nonregular_mutual_data_recursion_and_service_expr_type_resolvers() {
     let tree = &svc_set.modules[0].syntax.tree;
     let items_nid = tree.node(svc_set.modules[0].syntax.root).children[1].unwrap();
     let svc_nid = tree.node(items_nid).children[1].unwrap();
-    let svc_clauses = tree.node(svc_nid).children[0].unwrap();
+    let svc_clauses = tree.node(svc_nid).children[1].unwrap();
     let state_clause = tree.node(svc_clauses).children[0].unwrap();
     let mut d = DiagBag::new();
     let state_ty = resolve_service_type(
@@ -1994,15 +1995,14 @@ fn captures_polymorphic_recursion_and_constant_dag_ordering() {
 
 #[test]
 fn services_fixes_promises_queries_migrations_and_apis() {
-    // 1. Service handlers reply classification, promises/anchors, and query/migration entry helpers.
+    // 1. Durable actor handlers reply classification, promises/anchors, and query/migration entry helpers.
     let svc_src = "module Main\n\
                    struct State\n  value: Int\nend\n\
                    struct OldState\n  value: Int\nend\n\
-                   service\n\
+                   durable actor Counter\n\
                      state State = State(value: 0)\n\
-                     tools read, bump, maybe_bump\n\
+                     calls read, bump, maybe_bump\n\
                      every 2.minutes tick\n\
-                     token from env \"SERVICE_TOKEN\"\n\
                      promise \"bump adds n\" on bump\n\
                        after.value == before.value + n\n\
                        allows before: State(value: 1), after: State(value: 4), now: Time.parse(\"2026-01-01T00:00:00Z\") or stop \"t\", n: 3, reply: 1\n\
@@ -2018,11 +2018,13 @@ fn services_fixes_promises_queries_migrations_and_apis() {
     let (prog, diags) = check_inline_program(svc_src, false);
     assert!(
         prog.is_some() && !diags.has_any(),
-        "service failed: {:?}",
+        "durable actor failed: {:?}",
         diags.items()
     );
     let mut prog = prog.unwrap();
     assert_eq!(prog.services.len(), 1);
+    assert!(prog.services[0].is_actor);
+    assert!(prog.services[0].is_durable);
     assert_eq!(prog.services[0].tools.len(), 3);
     assert_eq!(prog.services[0].tools[0].reply, ServiceReply::ReadOnly);
     assert_eq!(prog.services[0].tools[1].reply, ServiceReply::Update);
@@ -2058,9 +2060,9 @@ fn services_fixes_promises_queries_migrations_and_apis() {
     let mres = check_migration_entry(&mut prog, b"migrate", old_ty, &mut mdiags);
     assert!(matches!(mres, QueryEntryStatus::Accepted(_)) && !mdiags.has_any());
 
-    // 2. Bare `State` return in service tool produces E0103 with an auto-fix that compiles cleanly.
+    // 2. Bare `State` return in actor call produces E0103 with an auto-fix that compiles cleanly.
     let bare_state = "module Main\n\
-                      service\n  state Int = 0\n  tools bump\n  token from env \"TOKEN\"\nend\n\
+                      durable actor Counter\n  state Int = 0\n  calls bump\nend\n\
                       fn bump(state: Int, _now: Time) : Int\n  state + 1\nend\n";
     let (prog, diags) = check_inline_program(bare_state, false);
     assert!(prog.is_none());
@@ -2084,20 +2086,31 @@ fn services_fixes_promises_queries_migrations_and_apis() {
         );
     }
 
-    // 3. HTTP `api` block with actor, route, `main` actor capability, and `ApiTest.send`.
+    // 3. HTTP `api` block with actor, route, `mcp "/mcp"`, `Actor.state`, `ApiTest.mcp_call`, `main` actor capability.
     let api_src = "module Main\n\
                    use Api\n\
+                   use Json\n\
                    struct CounterState\n  total: Int\nend\n\
-                   actor Counter\n  state CounterState = CounterState(total: 0)\n  calls inc, current\nend\n\
+                   durable actor Counter\n  state CounterState = CounterState(total: 0)\n  calls inc, current\nend\n\
+                   ## Increment counter.\n\
                    fn inc(s: CounterState, _t: Time, d: Int) : (CounterState, Int)\n  (CounterState(total: s.total + d), s.total + d)\nend\n\
+                   ## Read current value.\n\
                    fn current(s: CounterState, _t: Time) : Int\n  s.total\nend\n\
-                   api\n  actor ctr: Counter\n  get \"/c\" read_c\nend\n\
+                   api\n  actor ctr: Counter\n  get \"/c\" read_c\n  mcp \"/mcp\"\n    Counter.current\n    \"add\" Counter.inc\n    tool \"sum_direct\" sum_fn\n  end\nend\n\
                    fn read_c(ctr: Counter) : Int\n  ctr.current\nend\n\
+                   fn sum_fn(ctr: Counter, a: Int, b: Int) : Int\n  ctr.inc(a + b)\nend\n\
                    fn main(io: Console, ctr: Counter)\n  _v = ctr.inc(5)\n  io.print(\"#{ctr.current}\")\nend\n\
                    test \"actor test\"\n\
                      c = Actor.start(Counter)\n\
                      assert c.inc(3) == 3\n\
+                     st = Actor.state(c)\n\
+                     assert st == Ok(CounterState(total: 3))\n\
                      assert ApiTest.send(Main, Api.get(\"/c\"), c).text == \"3\"\n\
+                     app = ApiTest.start(Main, c)\n\
+                     res = ApiTest.mcp_call(app, \"/mcp\", \"add\", Json.Object({\"d\": Json.int(2)}))\n\
+                     assert res.status == 200\n\
+                     res2 = app.mcp_call(\"/mcp\", \"current\", Json.Object({}))\n\
+                     assert res2.status == 200\n\
                    end\n";
     let (prog, diags) = check_inline_program(api_src, true);
     assert!(
@@ -2108,10 +2121,57 @@ fn services_fixes_promises_queries_migrations_and_apis() {
     let prog = prog.unwrap();
     assert_eq!(prog.services.len(), 1);
     assert!(prog.services[0].is_actor);
+    assert!(prog.services[0].is_durable);
     assert_eq!(prog.apis.len(), 1);
     assert_eq!(prog.apis[0].routes.len(), 1);
+    assert_eq!(prog.apis[0].mcps.len(), 1);
+    assert_eq!(prog.apis[0].mcps[0].tools.len(), 3);
+    assert_eq!(prog.apis[0].mcps[0].tools[0].name, "current");
+    assert_eq!(
+        prog.apis[0].mcps[0].tools[0].description.as_deref(),
+        Some("Read current value.")
+    );
+    assert!(matches!(
+        prog.apis[0].mcps[0].tools[0].kind,
+        crate::checked::CheckedApiMcpToolKind::ActorCall {
+            read_only: true,
+            ..
+        }
+    ));
+    assert!(matches!(
+        prog.apis[0].mcps[0].tools[1].kind,
+        crate::checked::CheckedApiMcpToolKind::ActorCall {
+            read_only: false,
+            ..
+        }
+    ));
     assert_eq!(prog.apis[0].actors.len(), 1);
     assert_eq!(prog.entry.capabilities.len(), 2);
+
+    // 4. Ephemeral actor refused for query; Actor.state outside spec emits E0098; Simulation.* emits E0099.
+    let eph_src = "module Main\nstruct EState\n  v: Int\nend\nactor E\n  state EState = EState(v: 0)\n  calls peek\nend\nfn peek(s: EState, _t: Time) : Int\n  s.v\nend\nfn inspect(s: EState) : Int\n  s.v\nend\nfn main()\nend\n";
+    let (mut eprog, ediags) = check_inline_program(eph_src, false);
+    assert!(!ediags.has_any(), "{:?}", ediags.items());
+    let mut qd2 = DiagBag::new();
+    let q2 = check_query_entry(
+        eprog.as_mut().unwrap(),
+        b"inspect",
+        QueryInput::State,
+        None,
+        &mut qd2,
+    );
+    assert!(matches!(q2, QueryEntryStatus::Refused));
+    assert_eq!(qd2.items()[0].code, ErrorCode::QueryState);
+
+    let state_bad = "module Main\nstruct CState\n  v: Int\nend\nactor C\n  state CState = CState(v: 0)\n  calls peek\nend\nfn peek(s: CState, _t: Time) : Int\n  s.v\nend\nfn main()\n  c = Actor.start(C)\n  _ = Actor.state(c)\nend\n";
+    let (p_bad, d_bad) = check_inline_program(state_bad, false);
+    assert!(p_bad.is_none());
+    assert_eq!(d_bad.items()[0].code, ErrorCode::FakeOutsideSpec);
+
+    let sim_bad = "module Main\nfn main()\nend\ntest \"old sim\"\n  _ = Simulation.start(Main, Time.parse(\"2026-01-01T00:00:00Z\") or stop \"t\")\nend\n";
+    let (p_sim, d_sim) = check_inline_program(sim_bad, true);
+    assert!(p_sim.is_none());
+    assert_eq!(d_sim.items()[0].code, ErrorCode::ServiceBlock);
 }
 
 #[test]

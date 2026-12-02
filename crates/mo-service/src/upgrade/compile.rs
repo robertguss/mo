@@ -48,8 +48,8 @@ use crate::binary::compile_context::read_compile_context;
 use crate::binary::sha256_bytes;
 use crate::store::programs::StoredProgram;
 
-use super::bundle::compile_bundle;
-use super::{UpgradeImage, UpgradeReport, load_service_image};
+use super::bundle::compile_bundle_for;
+use super::{UpgradeImage, UpgradeReport, load_service_image_with_hint};
 
 /// Returns `true` if the running kernel supports Linux Landlock ABI >= 3 and Seccomp
 /// `SECCOMP_RET_KILL_PROCESS` on a supported architecture.
@@ -111,6 +111,7 @@ pub struct CompileJob {
     bundle: Vec<u8>,
     build_digest: [u8; 32],
     ordinal: u64,
+    actor: Option<String>,
 }
 
 /// Poll state of a running [`CompileJob`].
@@ -142,6 +143,39 @@ impl CompileJob {
         build_digest: [u8; 32],
         ordinal: u64,
     ) -> Result<Self, String> {
+        Self::start_for_actor(
+            executable,
+            library,
+            bundle,
+            old_bundle,
+            migration,
+            context,
+            run_checks,
+            confine,
+            build_digest,
+            ordinal,
+            None,
+        )
+    }
+
+    /// Starts an asynchronous child compile (`<exe> emit --bundle ...`) for `actor` (or sole durable actor).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "spawning a compile child requires executable, library, bundle, old/migration/context inputs, check/confine flags, identity, and actor selector"
+    )]
+    pub fn start_for_actor(
+        executable: &Path,
+        library: Option<&Path>,
+        bundle: Vec<u8>,
+        old_bundle: Option<&[u8]>,
+        migration: Option<&str>,
+        context: Option<&[u8]>,
+        run_checks: bool,
+        confine: bool,
+        build_digest: [u8; 32],
+        ordinal: u64,
+        actor: Option<&str>,
+    ) -> Result<Self, String> {
         let work_dir = create_private_work_dir()?;
 
         let source_path = work_dir.join("candidate.mosb");
@@ -164,6 +198,9 @@ impl CompileJob {
         }
         if let Some(lib) = library {
             cmd.arg("--lib").arg(lib);
+        }
+        if let Some(actor_name) = actor {
+            cmd.arg("--actor").arg(actor_name);
         }
         let old_path = if let Some(old) = old_bundle {
             let p = work_dir.join("old.mosb");
@@ -215,6 +252,7 @@ impl CompileJob {
             bundle,
             build_digest,
             ordinal,
+            actor: actor.map(str::to_string),
         })
     }
 
@@ -240,6 +278,9 @@ impl CompileJob {
         }
         if let Some(ref lib) = self.library {
             cmd.arg("--lib").arg(lib);
+        }
+        if let Some(ref actor_name) = self.actor {
+            cmd.arg("--actor").arg(actor_name);
         }
         if let Some(ref old_p) = self.old_path {
             cmd.arg("--old-bundle").arg(old_p);
@@ -393,7 +434,17 @@ impl CompileJob {
                         "compiled candidate metadata is invalid".to_string(),
                     ))));
                 };
-                let (image, service) = match load_service_image(&wire, mo_vm::Limits::default()) {
+                let module_hint = self
+                    .actor
+                    .as_deref()
+                    .and_then(|a| crate::store_path::resolve_durable_actor_module(&self.bundle, a));
+                let (image, service) = match load_service_image_with_hint(
+                    &wire,
+                    mo_vm::Limits::default(),
+                    self.actor.as_deref(),
+                    module_hint.as_deref(),
+                    Some(&meta.schema),
+                ) {
                     Ok(v) => v,
                     Err(msg) => {
                         return CompilePoll::Finished(Box::new(Err((
@@ -458,6 +509,41 @@ pub fn execute_emit_bundle(
     context_path: Option<&Path>,
     context_out_path: Option<&Path>,
     library: Option<&Path>,
+    build_digest: [u8; 32],
+    rlimit_child: bool,
+    confine_child: bool,
+    errors: &mut dyn Write,
+) -> i32 {
+    execute_emit_bundle_for(
+        bundle_path,
+        output_path,
+        old_bundle_path,
+        migration,
+        context_path,
+        context_out_path,
+        library,
+        None,
+        build_digest,
+        rlimit_child,
+        confine_child,
+        errors,
+    )
+}
+
+/// Handles `mo emit FILE --bundle` targeting `actor` (or the sole durable actor).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLI emit --bundle entrypoint forwards all optional bundle compilation flags"
+)]
+pub fn execute_emit_bundle_for(
+    bundle_path: &Path,
+    output_path: &Path,
+    old_bundle_path: Option<&Path>,
+    migration: Option<&str>,
+    context_path: Option<&Path>,
+    context_out_path: Option<&Path>,
+    library: Option<&Path>,
+    actor: Option<&str>,
     build_digest: [u8; 32],
     rlimit_child: bool,
     confine_child: bool,
@@ -537,13 +623,14 @@ pub fn execute_emit_bundle(
 
     let mut sources = SourceMap::new();
     let mut diags = DiagBag::new();
-    let compiled = compile_bundle(
+    let compiled = compile_bundle_for(
         &bundle_bytes,
         old_bytes.as_deref(),
         migration,
         ctx_bytes.as_deref(),
         library,
         build_digest,
+        actor,
         &mut diags,
         &mut sources,
     );
@@ -608,15 +695,45 @@ pub fn compile_image_sync(
     ordinal: u64,
     report: &mut UpgradeReport,
 ) -> Option<UpgradeImage> {
+    compile_image_sync_for(
+        bundle_bytes,
+        old_bundle,
+        migration,
+        context,
+        library,
+        None,
+        build_digest,
+        ordinal,
+        report,
+    )
+}
+
+/// Synchronously compiles a bundle in-process into an [`UpgradeImage`] for `actor` (or sole durable actor).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "synchronous bundle compile forwards all inputs and populates UpgradeReport"
+)]
+pub fn compile_image_sync_for(
+    bundle_bytes: &[u8],
+    old_bundle: Option<&[u8]>,
+    migration: Option<&str>,
+    context: Option<&[u8]>,
+    library: Option<&Path>,
+    actor: Option<&str>,
+    build_digest: [u8; 32],
+    ordinal: u64,
+    report: &mut UpgradeReport,
+) -> Option<UpgradeImage> {
     let mut sources = SourceMap::new();
     let mut diags = DiagBag::new();
-    let compiled = compile_bundle(
+    let compiled = compile_bundle_for(
         bundle_bytes,
         old_bundle,
         migration,
         context,
         library,
         build_digest,
+        actor,
         &mut diags,
         &mut sources,
     );

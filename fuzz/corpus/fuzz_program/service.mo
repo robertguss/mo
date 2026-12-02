@@ -2,11 +2,10 @@ module Main
 struct State
   values: List(Int)
 end
-service
+durable actor Main
   state State = (fn(x) fn(y) State(values: [x + y]) end end)(2)(1)
-  tools update, snapshots
+  calls update, snapshots
   every 1.minute tick
-  token from env "TOKEN"
 end
 fn update(state: State, _now: Time, value: Int) : (State, Unit)
   (State(values: state.values.append(value)), Unit)

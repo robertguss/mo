@@ -3,10 +3,9 @@ struct Counter
   count: Int
   step: Int
 end
-service
+durable actor Main
   state Counter = Counter(count: 9223372036854775000, step: 800)
-  tools bump
-  token from env "OPERATOR_TOKEN"
+  calls bump
 end
 fn bump(state: Counter, _now: Time, times: Int) : (Counter, Int)
   next = state.count + state.step * times

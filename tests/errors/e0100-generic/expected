@@ -1,6 +1,6 @@
 error E0100: a service handler is generic  tests/errors/e0100-generic/main.mo:4:9
 
-  4 |   tools echo
+  4 |   calls echo
     |         ^^^^ a service handler is generic
 
 Tools and timers have concrete signatures; call generic helpers through concrete wrappers (reference 11.5).

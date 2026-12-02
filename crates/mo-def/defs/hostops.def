@@ -182,11 +182,11 @@ FAILUREOP(STATS, mo_store_failure_stats)
 #ifndef SIMOP
 #define SIMOP(id, module, name, spec_only)
 #endif
-SIMOP(START,   "Simulation", "start",   true)
-SIMOP(SEND,    "Simulation", "send",    false)
-SIMOP(ADVANCE, "Simulation", "advance", false)
-SIMOP(CRASH,   "Simulation", "crash",   false)
-SIMOP(RESTART, "Simulation", "restart", false)
+SIMOP(START,   "Actor", "start",   true)
+SIMOP(SEND,    "Actor", "send",    false)
+SIMOP(ADVANCE, "Actor", "advance", false)
+SIMOP(CRASH,   "Actor", "crash",   false)
+SIMOP(RESTART, "Actor", "restart", false)
 #undef SIMOP
 
 #ifndef LISTENEROP

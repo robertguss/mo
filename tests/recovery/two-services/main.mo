@@ -2,10 +2,9 @@
 module Main
 use Tally
 
-service
+durable actor Main
   state Int = 0
-  tools add, total
-  token from env "MAIN_TOKEN"
+  calls add, total
 end
 
 fn add(state: Int, _now: Time, n: Bool) : (Int, Int)

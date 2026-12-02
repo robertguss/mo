@@ -331,6 +331,9 @@ fn service_description(
 
 fn lower_services_block<'b>(p: &mut Lowering<'b>) -> LowerResult<Services> {
     let count = p.program.services.len();
+    p.actor_base_tool_counts.clear();
+    p.actor_base_tool_counts.reserve(count);
+    p.actor_state_tools = vec![None; count];
     let mut items = Vec::with_capacity(count);
     let duration_src = p.types_overlay.builtin("Duration");
     let text_src = p.types_overlay.builtin("Text");
@@ -369,6 +372,7 @@ fn lower_services_block<'b>(p: &mut Lowering<'b>) -> LowerResult<Services> {
             String::new()
         };
 
+        p.actor_base_tool_counts.push(tool_count);
         let mut tools = Vec::with_capacity(tool_count);
         for j in 0..tool_count {
             let (t_name_nid, t_func, t_reply) = {
@@ -590,6 +594,9 @@ fn run_lowering(
         }
     }
     service_data.data_shapes = shapes;
+    for (svc_idx, tool) in std::mem::take(&mut p.extra_service_tools) {
+        service_data.items[svc_idx].tools.push(tool);
+    }
 
     let fun_decls = p.instances.iter().map(|inst| inst.fun.clone()).collect();
     let const_decls = p.consts.iter().map(|c| c.decl.clone()).collect();

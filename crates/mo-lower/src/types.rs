@@ -823,9 +823,7 @@ pub(crate) fn lower_ctors(p: &mut Lowering<'_>, ty: TyId) -> LowerResult<Vec<Cto
             vec![("Entry", vec![text, ek])]
         }
         Ty::SimulationError => {
-            let text_src = p.types_overlay.builtin("Text");
-            let text = lower_type(p, text_src, None)?;
-            vec![("ServiceDown", vec![]), ("ToolFailed", vec![text])]
+            vec![("ServiceDown", vec![]), ("ToolFailed", vec![])]
         }
         Ty::NetworkError => {
             let text_src = p.types_overlay.builtin("Text");

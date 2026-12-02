@@ -1,15 +1,15 @@
 module Ticks
+expose Ticks, History(..), history
 
 struct History
   entries: List((Time, Int))
 end
 
-service
+durable actor Ticks
   state History = History(entries: [])
-  tools history
+  calls history
   every 1.minute first
   every 2.minutes second
-  token from env "TOKEN"
 end
 
 fn first(state: History, now: Time) : History

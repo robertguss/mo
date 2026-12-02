@@ -1,0 +1,7 @@
+error E0111: Actor.send must name one of the actor's calls  tests/errors/e0111-actor-send/main.mo:13:19
+
+  13 |   Actor.send(sim, Main.helper)
+     |                   ^^^^^^^^^^^ Actor.send must name one of the actor's calls
+
+Write ActorType.call_name or Module.call_name matching the handle's actor type (reference 11.7).
+

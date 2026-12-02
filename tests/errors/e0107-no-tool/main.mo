@@ -1,9 +1,8 @@
 module Main
 
-service
+durable actor Main
   state Int = 0
-  tools add
-  token from env "COUNTER_TOKEN"
+  calls add
 
   promise "a removal never adds" on remove
     after <= before

@@ -1,8 +1,7 @@
 module Main
-service
+durable actor Main
   state Int = 0
-  tools paid?
-  token from env "TOKEN"
+  calls paid?
 end
 fn paid?(_state: Int, _now: Time) : Bool
   true

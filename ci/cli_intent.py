@@ -83,10 +83,9 @@ def promise_selection(binary):
 
 COUNTER = '''module Main
 
-service
+durable actor Main
   state Int = 0
-  tools add, total
-  token from env "COUNTER_TOKEN"
+  calls add, total
 end
 
 struct Total
@@ -122,7 +121,7 @@ def recovery_checks(binary):
         *((f"Main.service.promise.{n}", "promise") for n in range(1, 8)),
         ("Main.service.recovery", "recovery")], items
     span = items[-2]["span"]
-    assert (span["line"], span["column"], span["end_line"]) == (15, 1, 102), span
+    assert (span["line"], span["column"], span["end_line"]) == (16, 1, 102), span
     tests = "services/task-queue/queue-tests.mo"
     listed = run(binary, ["test", "--list", "--in", "QueueTests", tests], 0).stdout.decode()
     assert "QueueTests.test.1\n" in listed and "service" not in listed, listed
@@ -179,7 +178,7 @@ def recovery_checks(binary):
         assert (defect["reason"], defect["detail"], defect["span"]["line"]) == ("stop", "no start", 4)
 
 
-SERVICE_PROMISES = COUNTER.replace('  token from env "COUNTER_TOKEN"\nend\n', '''  token from env "COUNTER_TOKEN"
+SERVICE_PROMISES = COUNTER.replace('  calls add, total\nend\n', '''  calls add, total
 
   promise "reading the total changes nothing" on total
     after == before and reply.count == before
@@ -213,7 +212,7 @@ def service_promise_checks(binary):
         mutant_listed = run(binary, ["test", "--mutants", "--list", str(path)], 0).stdout
         assert mutant_listed == (b"Main.service.promise.1\nMain.service.promise.2\n"
                                  b"Main.service.recovery\nmutant " + str(path).encode() +
-                                 b":26:10 Main.add: arithmetic, `+` to `-`\n"
+                                 b":25:10 Main.add: arithmetic, `+` to `-`\n"
                                  b"function Main.add: 1 mutant\nfunction Main.total: 0 mutants\n"), mutant_listed
         full = without_time(run(binary, ["test", "--json", str(path)], 0))
         items = full[1:-1]

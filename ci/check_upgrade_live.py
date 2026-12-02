@@ -23,11 +23,10 @@ TOKEN = "LiveServiceToken0123456789"
 ENV = {**os.environ, "TOKEN": TOKEN}
 
 V1 = '''module Main
-service
+durable actor Main
   state Int = 0
-  tools add, read, gone, fail_now
+  calls add, read, gone, fail_now
   every 40.second tick
-  token from env "TOKEN"
 end
 
 fn add(state: Int, _now: Time, amount: Int) : (Int, Int)
@@ -51,11 +50,10 @@ fn tick(state: Int, _now: Time) : Int
 end
 '''
 V2 = '''module Main
-service
+durable actor Main
   state Int = 0
-  tools add, read, double
+  calls add, read, double
   every 40.second tick
-  token from env "TOKEN"
 end
 
 fn add(state: Int, _now: Time, amount: Int) : (Int, Int)
@@ -80,11 +78,10 @@ struct Counter
   label: Text
 end
 
-service
+durable actor Main
   state Counter = Counter(value: 0, label: "new")
-  tools add, read, double
+  calls add, read, double
   every 40.second tick
-  token from env "TOKEN"
 end
 
 fn migrate(old: Int) : Counter

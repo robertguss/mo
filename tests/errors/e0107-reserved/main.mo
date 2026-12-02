@@ -1,9 +1,8 @@
 module Main
 
-service
+durable actor Main
   state Int = 0
-  tools add
-  token from env "COUNTER_TOKEN"
+  calls add
 
   promise "an addition never shrinks the count" on add
     after >= before

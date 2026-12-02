@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use mo_base::{DiagBag, Diagnostic, SourceMap, Span};
 use mo_bytecode::load as load_bytecode;
 use mo_check::{
-    CheckedProgram, LibraryMode, LoadOptions, check_migration_entry, check_program,
-    default_embedded_library, default_library_root, load_bundle_with_library, load_program_bytes,
+    CheckedProgram, LibraryMode, LoadOptions, check_migration_entry_for_actor, check_program,
+    default_embedded_library, default_library_root, find_durable_actor, load_bundle_with_library,
+    load_program_bytes,
 };
 use mo_codegen::compile_services;
 use mo_core::check_program_services;
@@ -25,8 +26,7 @@ use crate::binary::compile_context::{
 use crate::binary::sha256_bytes;
 use crate::store::programs::StoredProgram;
 
-use super::find_entry_service;
-use super::types::{MetadataError, build_compile_metadata};
+use super::types::{MetadataError, build_compile_metadata_for, generate_upgrade_old_sources_for};
 
 /// Builds a canonical `MOSB\x01` bundle from an entry `.mo` file on disk
 /// (`mo_upgrade_bundle_with_library`), requiring a service declaration in the entry module.
@@ -82,30 +82,31 @@ pub fn bundle_from_path_opts(
 
     if require_service {
         let entry_span = set.modules[0].syntax.span;
-        let mut has_service_node = false;
-        let root = set.modules[0].syntax.tree.node(set.modules[0].syntax.root);
-        if let Some(items_id) = root.children.get(1).copied().flatten() {
-            for child in set.modules[0]
-                .syntax
+        let has_durable_actor = set.modules.iter().filter(|m| !m.library).any(|m| {
+            let root = m.syntax.tree.node(m.syntax.root);
+            let Some(items_id) = root.children.get(1).copied().flatten() else {
+                return false;
+            };
+            m.syntax
                 .tree
                 .node(items_id)
                 .children
                 .iter()
                 .flatten()
-            {
-                if set.modules[0].syntax.tree.node(*child).kind == mo_syntax::SyntaxKind::Service {
-                    has_service_node = true;
-                }
-            }
-        }
-        if !has_service_node {
+                .any(|&ch| {
+                    let n = m.syntax.tree.node(ch);
+                    n.kind == mo_syntax::SyntaxKind::Actor
+                        && n.children.get(2).copied().flatten().is_some()
+                })
+        });
+        if !has_durable_actor {
             let _ = diags.push(
                 Diagnostic::new(
                     ErrorCode::ToolServiceStart,
                     entry_span,
-                    "this module has no service to start",
+                    "this program has no durable actor to start",
                 )
-                .with_primary_text("a service block declares one (reference 11.5)"),
+                .with_primary_text("a durable actor block declares one (reference 11.7)"),
             );
             return None;
         }
@@ -232,6 +233,33 @@ pub fn check_bundle_program(
     diags: &mut DiagBag,
     sources: &mut SourceMap,
 ) -> Option<CheckedBundleProgram> {
+    check_bundle_program_for(
+        bundle_bytes,
+        old_bundle_or_meta,
+        migration,
+        existing_context,
+        library,
+        None,
+        diags,
+        sources,
+    )
+}
+
+/// Loads and type-checks a `MOSB\x01` bundle targeting `actor` (or the sole durable actor).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bundle check takes bundle, optional old bundle, migration, context, library, actor, and diagnostics"
+)]
+pub fn check_bundle_program_for(
+    bundle_bytes: &[u8],
+    old_bundle_or_meta: Option<&[u8]>,
+    migration: Option<&str>,
+    existing_context: Option<&[u8]>,
+    library: Option<&Path>,
+    actor: Option<&str>,
+    diags: &mut DiagBag,
+    sources: &mut SourceMap,
+) -> Option<CheckedBundleProgram> {
     let parsed_bundle = match read_bundle(bundle_bytes) {
         Some(b) => b,
         None => {
@@ -303,7 +331,8 @@ pub fn check_bundle_program(
             if old_diags.has_any() {
                 return None;
             }
-            old_files = super::types::generate_upgrade_old_sources(&old_prog)?;
+            let old_actor_idx = find_durable_actor(&old_prog, actor.map(str::as_bytes)).ok()?;
+            old_files = generate_upgrade_old_sources_for(&old_prog, old_actor_idx)?;
         }
     } else if let Some(ctx_raw) = existing_context
         && let Some(ctx) = read_compile_context(ctx_raw)
@@ -389,6 +418,35 @@ pub fn compile_bundle(
     diags: &mut DiagBag,
     sources: &mut SourceMap,
 ) -> Option<CompiledBundle> {
+    compile_bundle_for(
+        bundle_bytes,
+        old_bundle_or_meta,
+        migration,
+        existing_context,
+        library,
+        build_digest,
+        None,
+        diags,
+        sources,
+    )
+}
+
+/// Compiles a `MOSB\x01` bundle targeting `actor` (or the sole durable actor).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "bundle compilation takes bundle, optional old bundle, migration, context, library, identity, actor, and diagnostics"
+)]
+pub fn compile_bundle_for(
+    bundle_bytes: &[u8],
+    old_bundle_or_meta: Option<&[u8]>,
+    migration: Option<&str>,
+    existing_context: Option<&[u8]>,
+    library: Option<&Path>,
+    build_digest: [u8; 32],
+    actor: Option<&str>,
+    diags: &mut DiagBag,
+    sources: &mut SourceMap,
+) -> Option<CompiledBundle> {
     let CheckedBundleProgram {
         mut program,
         bundle_digest,
@@ -396,12 +454,13 @@ pub fn compile_bundle(
         mut selected_migration,
         is_retained,
         schema_synthesized,
-    } = check_bundle_program(
+    } = check_bundle_program_for(
         bundle_bytes,
         old_bundle_or_meta,
         migration,
         existing_context,
         library,
+        actor,
         diags,
         sources,
     )?;
@@ -451,7 +510,13 @@ pub fn compile_bundle(
             ));
             return None;
         };
-        let status = check_migration_entry(&mut program, mig_name.as_bytes(), old_state_ty, diags);
+        let status = check_migration_entry_for_actor(
+            &mut program,
+            mig_name.as_bytes(),
+            old_state_ty,
+            actor.map(str::as_bytes),
+            diags,
+        );
         match status {
             mo_check::QueryEntryStatus::Accepted(fn_id) if !diags.has_any() => {
                 migration_fn_id = Some(fn_id);
@@ -498,16 +563,32 @@ pub fn compile_bundle(
             return None;
         }
     };
-    let Some(service_idx) = find_entry_service(&bc) else {
-        let _ = diags.push(
-            Diagnostic::new(
-                ErrorCode::ToolServiceStart,
-                program.modules.modules[0].syntax.span,
-                "this module has no service to start",
-            )
-            .with_primary_text("a service block declares one (reference 11.5)"),
-        );
-        return None;
+    let service_idx = match find_durable_actor(&program, actor.map(str::as_bytes)) {
+        Ok(idx) if idx < bc.services.len() && mo_vm::is_durable_actor_service(&bc, idx) => {
+            idx as u32
+        }
+        Ok(_) => {
+            let _ = diags.push(
+                Diagnostic::new(
+                    ErrorCode::ToolServiceStart,
+                    program.modules.modules[0].syntax.span,
+                    "compiled bytecode missing matching durable actor service",
+                )
+                .with_primary_text("a durable actor block declares one (reference 11.7)"),
+            );
+            return None;
+        }
+        Err((msg, reason)) => {
+            let _ = diags.push(
+                Diagnostic::new(
+                    ErrorCode::ToolServiceStart,
+                    program.modules.modules[0].syntax.span,
+                    msg,
+                )
+                .with_primary_text(reason),
+            );
+            return None;
+        }
     };
 
     let init_limits = Limits {
@@ -527,7 +608,7 @@ pub fn compile_bundle(
         }
     };
 
-    let meta_bytes = match build_compile_metadata(&program, &image) {
+    let meta_bytes = match build_compile_metadata_for(&program, &image, service_idx) {
         Ok(b) => b,
         Err(MetadataError::Timer { name, defect }) => {
             let _ = diags.push(Diagnostic::new(

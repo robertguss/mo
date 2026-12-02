@@ -5,6 +5,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use mo_bytecode::{BytecodeFile, FNV_OFFSET, NO_INDEX, TypeKind, fnv1a};
 use mo_def::ErrorCode;
@@ -52,6 +53,23 @@ use super::{Pf, ProtocolFunctions, body_marks, build_protocol_image, choice_fiel
 
 const PROTOCOL_VERSION_TEXT: &str = "0.1.0";
 
+/// Synchronization bridge between a durable actor's `ProtocolServer` and an external HTTP/API host.
+///
+/// Compiles/stages the replacement API generation before activation, quiesces in-flight API
+/// dispatches while draining pending actor calls, and swaps descriptors + `active_gen` atomically.
+pub trait UpgradeSync: Send + Sync {
+    /// Compiles and stages the new `MOSB\x01` bundle and `MOCC\x01` compile context before swap.
+    fn prepare(&self, bundle: &[u8], context: &[u8]) -> Result<(), String>;
+    /// Blocks new API dispatches from starting until `commit` or `abort` completes.
+    fn begin_quiesce(&self);
+    /// Returns the number of API dispatches currently in flight.
+    fn in_flight(&self) -> usize;
+    /// Atomically activates the staged generation and unblocks waiting dispatches.
+    fn commit(&self);
+    /// Discards any staged generation and unblocks waiting dispatches without swapping.
+    fn abort(&self);
+}
+
 /// Optional admin listener & upgrade compiler attachment.
 pub struct AdminConfig {
     /// Unix domain socket listener for operator views, exports, and live upgrades.
@@ -62,6 +80,10 @@ pub struct AdminConfig {
     pub library: Option<PathBuf>,
     /// Confinement policy for compile children.
     pub children: UpgradeChildren,
+    /// Optional durable actor selector when running inside a multi-actor `api` host.
+    pub actor: Option<String>,
+    /// Optional synchronization bridge with an embedding API host during live upgrade commit.
+    pub upgrade_sync: Option<Arc<dyn UpgradeSync>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +137,8 @@ struct UpgradeState {
     executable: PathBuf,
     library: Option<PathBuf>,
     children: UpgradeChildren,
+    actor: Option<String>,
+    upgrade_sync: Option<Arc<dyn UpgradeSync>>,
 }
 
 /// Complete live protocol server driving a [`ServiceLoop`] over primary TCP and optional admin
@@ -207,6 +231,8 @@ impl ProtocolServer {
                     executable: cfg.executable,
                     library: cfg.library,
                     children: cfg.children,
+                    actor: cfg.actor,
+                    upgrade_sync: cfg.upgrade_sync,
                 };
                 (Some(cfg.listener), Some(up))
             }
@@ -294,6 +320,32 @@ impl ProtocolServer {
         self.service.store().is_unsafe()
     }
 
+    /// Returns a read-only reference to the underlying [`ServiceLoop`].
+    #[must_use]
+    pub fn service(&self) -> &ServiceLoop {
+        &self.service
+    }
+
+    /// Executes an external call (such as an `api` route call) against the wrapped [`ServiceLoop`],
+    /// forwarding all [`ServiceEvent`] items to the configured event sink.
+    pub fn dispatch_external_call(
+        &mut self,
+        tool: u32,
+        encoded_args: &[Vec<u8>],
+    ) -> crate::service_loop::ToolCallResult {
+        self.now = self.listener.now();
+        let res = self.service.call_tool(
+            tool,
+            encoded_args.to_vec(),
+            self.now.wall_us,
+            self.now.monotonic_us,
+        );
+        for ev in &res.events {
+            (self.event_sink)(ev);
+        }
+        res
+    }
+
     /// Returns the current monotonic timestamp in microseconds from the server's clock.
     #[must_use]
     pub fn now_monotonic_us(&self) -> u64 {
@@ -303,6 +355,17 @@ impl ProtocolServer {
     /// Runs one poll iteration up to `until_us` (`mo_protocol_server_poll`).
     #[cfg(unix)]
     pub fn poll_once(&mut self, until_us: u64) -> Result<(), String> {
+        self.poll_once_with_quiesce(until_us, &mut |_| {})
+    }
+
+    /// Runs one poll iteration up to `until_us`, invoking `drain_external` while quiescing an
+    /// external API host during a coordinated live upgrade swap.
+    #[cfg(unix)]
+    pub fn poll_once_with_quiesce(
+        &mut self,
+        until_us: u64,
+        drain_external: &mut dyn FnMut(&mut Self),
+    ) -> Result<(), String> {
         self.now = self.listener.now();
 
         // Advance timers before sleeping.
@@ -316,7 +379,7 @@ impl ProtocolServer {
         }
 
         // Advance any active live upgrade compilation / slot expiry.
-        self.poll_upgrade();
+        self.poll_upgrade(drain_external);
 
         // Expire idle export pins.
         if let Some(ref pin) = self.state_export
@@ -435,7 +498,7 @@ impl ProtocolServer {
             }
         }
 
-        self.poll_upgrade();
+        self.poll_upgrade(drain_external);
         Ok(())
     }
 
@@ -2145,7 +2208,7 @@ impl ProtocolServer {
                                 let old_bundle =
                                     up.migration.as_ref().map(|_| active.bundle.as_slice());
                                 let confine = up.children == UpgradeChildren::Confined;
-                                if let Ok(job) = CompileJob::start(
+                                if let Ok(job) = CompileJob::start_for_actor(
                                     &up.executable,
                                     up.library.as_deref(),
                                     bundle,
@@ -2156,6 +2219,7 @@ impl ProtocolServer {
                                     confine,
                                     self.service.build_digest(),
                                     active.ordinal + 1,
+                                    up.actor.as_deref(),
                                 ) {
                                     up.job = Some(job);
                                 }
@@ -2263,7 +2327,7 @@ impl ProtocolServer {
                 if up.job.is_none() && up.compiled_result.is_none() {
                     let old_bundle = up.migration.as_ref().map(|_| active.bundle.as_slice());
                     let confine = up.children == UpgradeChildren::Confined;
-                    let job = match CompileJob::start(
+                    let job = match CompileJob::start_for_actor(
                         &up.executable,
                         up.library.as_deref(),
                         bundle,
@@ -2274,6 +2338,7 @@ impl ProtocolServer {
                         confine,
                         self.service.build_digest(),
                         active.ordinal + 1,
+                        up.actor.as_deref(),
                     ) {
                         Ok(j) => j,
                         Err(msg) => {
@@ -2307,15 +2372,12 @@ impl ProtocolServer {
                     c.phase = ConnPhase::UpgradeWait;
                     c.deadline_us = now_us.saturating_add(120_000_000);
                 }
-                if up.compiled_result.is_some() {
-                    self.poll_upgrade();
-                }
             }
             _ => self.send_fallback(idx, "invalid_arguments", "none"),
         }
     }
 
-    fn poll_upgrade(&mut self) {
+    fn poll_upgrade(&mut self, drain_external: &mut dyn FnMut(&mut Self)) {
         let now_us = self.now.monotonic_us;
         let poll_res = {
             let Some(ref mut up) = self.upgrade else {
@@ -2350,7 +2412,15 @@ impl ProtocolServer {
         };
 
         // Take ownership of the finished job and waiting connection.
-        let (wait_conn, req_id_str, migration, active_prog, candidate_digest, unconfined) = {
+        let (
+            wait_conn,
+            req_id_str,
+            migration,
+            active_prog,
+            candidate_digest,
+            unconfined,
+            upgrade_sync,
+        ) = {
             let Some(ref mut up) = self.upgrade else {
                 return;
             };
@@ -2361,10 +2431,36 @@ impl ProtocolServer {
             let act = up.active_program.clone();
             let cand = up.candidate;
             let unc = up.children == UpgradeChildren::Unconfined;
+            let sync = up.upgrade_sync.clone();
             up.slot = None;
             up.stage = None;
-            (wc, rid, mig, act, cand, unc)
+            (wc, rid, mig, act, cand, unc, sync)
         };
+
+        struct UpgradeQuiesceGuard<'a> {
+            sync: &'a dyn UpgradeSync,
+            active: bool,
+        }
+
+        impl<'a> UpgradeQuiesceGuard<'a> {
+            fn begin(sync: &'a dyn UpgradeSync) -> Self {
+                sync.begin_quiesce();
+                Self { sync, active: true }
+            }
+
+            fn commit(mut self) {
+                self.sync.commit();
+                self.active = false;
+            }
+        }
+
+        impl Drop for UpgradeQuiesceGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    self.sync.abort();
+                }
+            }
+        }
 
         let mut report = UpgradeReport {
             unconfined,
@@ -2400,13 +2496,6 @@ impl ProtocolServer {
                 };
                 let old_meta = program_metadata(&active);
                 let next_meta = program_metadata(&cand_img.program);
-                let old_state_type_name = self
-                    .service
-                    .file()
-                    .types
-                    .get(self.service.service_def().state_type)
-                    .name
-                    .as_deref();
                 if compare_programs(
                     &active,
                     old_meta.as_ref(),
@@ -2414,115 +2503,165 @@ impl ProtocolServer {
                     next_meta.as_ref(),
                     migration.as_deref(),
                     &mut report,
-                ) && let Some(migrated_bytes) = run_migration_state(
-                    &cand_img.image,
-                    cand_img.service,
-                    migration.as_deref(),
-                    old_state_type_name,
-                    self.service.encoded_state(),
-                    true,
-                    cand_img.schema_synthesized,
-                    &mut report,
                 ) {
-                    let head = self.service.sequence();
-                    let prev_snap = StoreRecord {
-                        kind: StoreRecordKind::State,
-                        sequence: head,
-                        image: self.service.image_key(),
-                        bytes: self.service.encoded_state().to_vec(),
-                    };
-                    let next_snap = StoreRecord {
-                        kind: StoreRecordKind::State,
-                        sequence: head,
-                        image: cand_img.program.image,
-                        bytes: migrated_bytes.clone(),
-                    };
-                    report.activated = true;
-                    report.ordinal = cand_img.program.ordinal;
-                    report.head = head;
-                    report.message = format!(
-                        "activated ordinal {} at sequence {}",
-                        cand_img.program.ordinal, head
-                    );
-                    let report_json = report.to_json(migration.as_deref());
-                    let activation = StoreActivation {
-                        previous: active.clone(),
-                        candidate: cand_img.program.clone(),
-                        previous_state: prev_snap,
-                        candidate_state: next_snap,
-                        migration: migration.clone().unwrap_or_default(),
-                        report_json,
-                    };
-
-                    match self.service.prepare_swap(
-                        cand_img.image,
-                        cand_img.service,
-                        migrated_bytes,
-                        now_us,
-                    ) {
-                        Err(_) => {
-                            report.activated = false;
-                            report.refuse(
-                                ErrorCode::UpgradeInvalidValue as u16,
-                                "swap",
-                                "failed to prepare candidate service state",
-                            );
-                        }
-                        Ok(prepared) => match self.service.store_mut().activate(&activation) {
-                            ActivationStatus::Activated => {
-                                self.service.finish_swap(prepared);
-                                // Clear pinned exports across image swap (`protocol-upgrade.c:584`).
-                                self.state_export = None;
-                                self.failure_export = None;
-                                // Rebuild cached MCP catalogs for the new program!
-                                if let Ok((ch, dty, dval, cp, ca)) = prepare_catalogs(
-                                    &self.protocol,
-                                    &self.fns,
-                                    self.service.image(),
-                                    self.service.service_index(),
-                                ) {
-                                    self._catalog_heap = ch;
-                                    self.descriptor_ty = dty;
-                                    self.descriptor_val = dval;
-                                    self.catalog_json_primary = cp;
-                                    self.catalog_json_admin = ca;
+                    if let Some(ref sync) = upgrade_sync
+                        && let Err(err) =
+                            sync.prepare(&cand_img.program.bundle, &cand_img.program.context)
+                    {
+                        report.activated = false;
+                        report.refuse(
+                            ErrorCode::UpgradeSourceMismatch as u16,
+                            "api",
+                            format!("api generation hot-swap refused upgrade: {err}"),
+                        );
+                    }
+                    if report.code == 0 {
+                        let quiesce_guard = upgrade_sync
+                            .as_ref()
+                            .map(|sync| UpgradeQuiesceGuard::begin(sync.as_ref()));
+                        if let Some(ref sync) = upgrade_sync {
+                            let deadline =
+                                std::time::Instant::now() + std::time::Duration::from_secs(30);
+                            while sync.in_flight() > 0 {
+                                if std::time::Instant::now() >= deadline {
+                                    break;
                                 }
-                                activated_prog = Some(cand_img.program);
-                                let elapsed = now_us.saturating_sub(self.started_us);
-                                self.service.push_event_summary(ServiceEventSummary {
-                                    number: 0,
-                                    kind: "upgrade",
-                                    reason: format!(
-                                        "accepted ordinal {} from {} to {}; answered 0; dropped 0",
-                                        report.ordinal,
-                                        hex_encode(&active.source),
-                                        hex_encode(&candidate_digest)
-                                    ),
-                                    handler_name: String::new(),
-                                    wall_us: self.now.wall_us,
-                                    elapsed_us: elapsed,
-                                    record_id: 0,
-                                    record_unavailable: String::new(),
-                                });
-                                self.broadcast_list_changed();
+                                drain_external(self);
                             }
-                            ActivationStatus::Refused => {
+                            if sync.in_flight() > 0 {
                                 report.activated = false;
                                 report.refuse(
                                     ErrorCode::UpgradeSourceMismatch as u16,
-                                    "store",
-                                    "store refused activation transaction",
+                                    "api",
+                                    "timed out waiting for in-flight api requests to quiesce",
                                 );
                             }
-                            ActivationStatus::Unsafe => {
-                                report.activated = false;
-                                report.refuse(
-                                    ErrorCode::UpgradeSourceMismatch as u16,
-                                    "store",
-                                    "store activation commit outcome is uncertain",
-                                );
+                        }
+                        let old_state_type_name = self
+                            .service
+                            .file()
+                            .types
+                            .get(self.service.service_def().state_type)
+                            .name
+                            .as_deref();
+                        if report.code == 0
+                            && let Some(migrated_bytes) = run_migration_state(
+                                &cand_img.image,
+                                cand_img.service,
+                                migration.as_deref(),
+                                old_state_type_name,
+                                self.service.encoded_state(),
+                                true,
+                                cand_img.schema_synthesized,
+                                &mut report,
+                            )
+                        {
+                            let head = self.service.sequence();
+                            let prev_snap = StoreRecord {
+                                kind: StoreRecordKind::State,
+                                sequence: head,
+                                image: self.service.image_key(),
+                                bytes: self.service.encoded_state().to_vec(),
+                            };
+                            let next_snap = StoreRecord {
+                                kind: StoreRecordKind::State,
+                                sequence: head,
+                                image: cand_img.program.image,
+                                bytes: migrated_bytes.clone(),
+                            };
+                            report.activated = true;
+                            report.ordinal = cand_img.program.ordinal;
+                            report.head = head;
+                            report.message = format!(
+                                "activated ordinal {} at sequence {}",
+                                cand_img.program.ordinal, head
+                            );
+                            let report_json = report.to_json(migration.as_deref());
+                            let activation = StoreActivation {
+                                previous: active.clone(),
+                                candidate: cand_img.program.clone(),
+                                previous_state: prev_snap,
+                                candidate_state: next_snap,
+                                migration: migration.clone().unwrap_or_default(),
+                                report_json,
+                            };
+
+                            match self.service.prepare_swap(
+                                cand_img.image,
+                                cand_img.service,
+                                migrated_bytes,
+                                now_us,
+                            ) {
+                                Err(_) => {
+                                    report.activated = false;
+                                    report.refuse(
+                                        ErrorCode::UpgradeInvalidValue as u16,
+                                        "swap",
+                                        "failed to prepare candidate service state",
+                                    );
+                                }
+                                Ok(prepared) => {
+                                    match self.service.store_mut().activate(&activation) {
+                                        ActivationStatus::Activated => {
+                                            self.service.finish_swap(prepared);
+                                            // Clear pinned exports across image swap (`protocol-upgrade.c:584`).
+                                            self.state_export = None;
+                                            self.failure_export = None;
+                                            // Rebuild cached MCP catalogs for the new program!
+                                            if let Ok((ch, dty, dval, cp, ca)) = prepare_catalogs(
+                                                &self.protocol,
+                                                &self.fns,
+                                                self.service.image(),
+                                                self.service.service_index(),
+                                            ) {
+                                                self._catalog_heap = ch;
+                                                self.descriptor_ty = dty;
+                                                self.descriptor_val = dval;
+                                                self.catalog_json_primary = cp;
+                                                self.catalog_json_admin = ca;
+                                            }
+                                            activated_prog = Some(cand_img.program.clone());
+                                            if let Some(guard) = quiesce_guard {
+                                                guard.commit();
+                                            }
+                                            let elapsed = now_us.saturating_sub(self.started_us);
+                                            self.service.push_event_summary(ServiceEventSummary {
+                                            number: 0,
+                                            kind: "upgrade",
+                                            reason: format!(
+                                                "accepted ordinal {} from {} to {}; answered 0; dropped 0",
+                                                report.ordinal,
+                                                hex_encode(&active.source),
+                                                hex_encode(&candidate_digest)
+                                            ),
+                                            handler_name: String::new(),
+                                            wall_us: self.now.wall_us,
+                                            elapsed_us: elapsed,
+                                            record_id: 0,
+                                            record_unavailable: String::new(),
+                                        });
+                                            self.broadcast_list_changed();
+                                        }
+                                        ActivationStatus::Refused => {
+                                            report.activated = false;
+                                            report.refuse(
+                                                ErrorCode::UpgradeSourceMismatch as u16,
+                                                "store",
+                                                "store refused activation transaction",
+                                            );
+                                        }
+                                        ActivationStatus::Unsafe => {
+                                            report.activated = false;
+                                            report.refuse(
+                                                ErrorCode::UpgradeSourceMismatch as u16,
+                                                "store",
+                                                "store activation commit outcome is uncertain",
+                                            );
+                                        }
+                                    }
+                                }
                             }
-                        },
+                        }
                     }
                 }
             }

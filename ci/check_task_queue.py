@@ -8,6 +8,7 @@ import os
 import pathlib
 import select
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -21,15 +22,15 @@ QUEUE_TEST_RESULTS = 23
 MAIN_RESULTS = 12
 SERVICE_CHECKS = [*(f'Main.service.promise.{n}' for n in range(1, 8)), 'Main.service.recovery']
 DESCRIPTION_LIMIT = 4096
-INT = {'type': 'string', 'pattern': '^-?[0-9]+$'}
+INT = {'type': 'integer'}
 INITIALIZE = {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {
-    'protocolVersion': '2025-11-25', 'capabilities': {},
+    'protocolVersion': '2025-06-18', 'capabilities': {},
     'clientInfo': {'name': 'check', 'version': '1'}}}
-ALL_JOBS = {'case': 'AllJobs'}
+ALL_JOBS = 'all_jobs'
 
 
 class Queue:
-    """One mo serve process and a client that keeps under the token's rate limit."""
+    """One mo serve process and an MCP HTTP client against the task-queue api."""
 
     def __init__(self, binary, data):
         self.process = subprocess.Popen(
@@ -43,6 +44,7 @@ class Queue:
             self.kill()
             raise
         self.next_id = 100
+        self.session_id = None
 
     def listening(self):
         line = b''
@@ -52,18 +54,27 @@ class Queue:
             chunk = self.process.stdout.read(1)
             assert chunk, (line, self.process.stderr.read())
             line += chunk
-        prefix, suffix = b'mo serve: listening on http://127.0.0.1:', b'/mcp\n'
+        prefix, suffix = b'mo serve: listening on http://127.0.0.1:', b'\n'
         assert line.startswith(prefix) and line.endswith(suffix), line
         return int(line[len(prefix):-len(suffix)])
 
-    def post(self, body, token=TOKEN):
+    def post(self, body, token=TOKEN, return_headers=False):
         connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=30)
-        connection.request('POST', '/mcp', body, {
-            'Authorization': f'Bearer {token}', 'Content-Type': 'application/json',
-            'MCP-Protocol-Version': '2025-11-25'})
+        headers = {
+            'Authorization': f'Bearer {token}',
+            'Accept': 'application/json, text/event-stream',
+            'Content-Type': 'application/json',
+            'MCP-Protocol-Version': '2025-06-18',
+        }
+        if self.session_id is not None:
+            headers['Mcp-Session-Id'] = self.session_id
+        connection.request('POST', '/mcp', body, headers)
         response = connection.getresponse()
         data = response.read()
+        resp_headers = {k.lower(): v for k, v in response.getheaders()}
         connection.close()
+        if return_headers:
+            return response.status, data, resp_headers
         return response.status, data
 
     def rpc(self, method, params=None, request_id=None):
@@ -72,39 +83,45 @@ class Queue:
                    'method': method}
         if params is not None:
             message['params'] = params
-        status, body = self.post(json.dumps(message))
+        status, body, resp_headers = self.post(json.dumps(message), return_headers=True)
         assert status == 200, (status, body)
+        if 'mcp-session-id' in resp_headers:
+            self.session_id = resp_headers['mcp-session-id']
         return json.loads(body)
 
     def call(self, tool, request_id=None, **arguments):
-        """A tool call's structuredContent and isError, after pacing to the rate limit."""
-        time.sleep(0.06)
+        """A tool call's structuredContent (or None for Unit) and isError."""
         result = self.rpc('tools/call', {'name': tool, 'arguments': arguments}, request_id)['result']
+        is_error = bool(result.get('isError', False))
         assert len(result['content']) == 1 and result['content'][0]['type'] == 'text', result
-        assert json.loads(result['content'][0]['text']) == result['structuredContent'], result
-        return result['structuredContent'], result['isError']
+        content = result.get('structuredContent')
+        if is_error:
+            assert content is not None and json.loads(result['content'][0]['text']) == content['error'], result
+        elif content is not None:
+            assert json.loads(result['content'][0]['text']) == content, result
+        else:
+            assert result['content'][0]['text'] == 'ok', result
+        return content, is_error
 
     def ok(self, tool, **arguments):
         content, failed = self.call(tool, **arguments)
         assert not failed, (tool, content)
-        return content['value']
+        if content is None:
+            return None
+        return content['value'] if list(content.keys()) == ['value'] else content
 
     def job(self, id):
-        return self.ok('list', filter=ALL_JOBS, after=str(int(id) - 1), limit='1')['jobs'][0]
+        return self.ok('list', filter=ALL_JOBS, after=int(id) - 1, limit=1)['jobs'][0]
 
     def every_job(self):
-        """Read as the list tool tells agents to: halve the limit on response_limit."""
-        jobs, after, limit = [], '0', 100
+        """Read all pages from `list`."""
+        jobs, after, limit = [], 0, 100
         while True:
-            content, failed = self.call('list', filter=ALL_JOBS, after=after, limit=str(limit))
-            if failed:
-                assert content['error']['code'] == 'response_limit' and limit > 1, content
-                limit //= 2
-                continue
-            jobs += content['value']['jobs']
-            if content['value']['next']['case'] == 'None':
+            page = self.ok('list', filter=ALL_JOBS, after=after, limit=limit)
+            jobs += page['jobs']
+            if page['next'] is None:
                 return jobs
-            after = content['value']['next']['value']
+            after = page['next']
 
     def stop(self):
         self.process.send_signal(signal.SIGTERM)
@@ -177,15 +194,12 @@ def restart_fault(binary):
 
 
 def catalog(queue):
-    assert queue.rpc('initialize', INITIALIZE['params'])['result']['protocolVersion'] == '2025-11-25'
+    init = queue.rpc('initialize', INITIALIZE['params'])
+    assert init['result']['protocolVersion'] == '2025-06-18', init
+    assert queue.session_id, 'expected Mcp-Session-Id header on initialize'
     assert queue.post('{"jsonrpc":"2.0","method":"notifications/initialized"}')[0] == 202
-    tools, cursor = [], None
-    while True:
-        page = queue.rpc('tools/list', {'cursor': cursor} if cursor else None)['result']
-        tools += page['tools']
-        cursor = page.get('nextCursor')
-        if cursor is None:
-            break
+    page = queue.rpc('tools/list', None)['result']
+    tools = page['tools']
     assert [tool['name'] for tool in tools] == ['submit', 'lease', 'heartbeat', 'acknowledge',
                                                 'fail', 'list', 'stats'], tools
     for tool in tools:
@@ -202,9 +216,8 @@ def catalog(queue):
     listing = schemas['list']
     assert sorted(listing['required']) == ['after', 'filter', 'limit'], listing
     assert listing['properties']['after'] == INT and listing['properties']['limit'] == INT, listing
-    filters = listing['$defs'][listing['properties']['filter']['$ref'].rsplit('/', 1)[1]]['oneOf']
-    assert [choice['properties']['case']['const'] for choice in filters] == [
-        'AllJobs', 'Ready', 'Leased', 'Done', 'Dead'], listing
+    assert listing['properties']['filter'] == {
+        'type': 'string', 'enum': ['all_jobs', 'ready', 'leased', 'done', 'dead']}, listing
 
 
 def parsed(text):
@@ -212,77 +225,76 @@ def parsed(text):
 
 
 def lifecycle(queue):
-    assert queue.ok('lease') == {'case': 'None'}
-    assert queue.ok('submit', payload='write the runbook') == '1'
+    assert queue.ok('lease') is None
+    assert queue.ok('submit', payload='write the runbook') == 1
     before = datetime.datetime.now(datetime.timezone.utc)
     taken = queue.ok('lease')
     after = datetime.datetime.now(datetime.timezone.utc)
-    until = taken['value']['state']['fields']['until']
+    until = taken['state']['leased']['until']
     assert before + datetime.timedelta(minutes=30) - datetime.timedelta(seconds=1) <= parsed(until)
     assert parsed(until) <= after + datetime.timedelta(minutes=30), until
-    assert taken == {'case': 'Some', 'value': {
-        'id': '1', 'payload': 'write the runbook', 'attempts': '1',
-        'state': {'case': 'Leased', 'fields': {'until': until}}}}, taken
-    assert queue.ok('heartbeat', id='1', attempt='1') is None
-    assert queue.ok('acknowledge', id='1', attempt='1') is None
-    assert queue.job('1') == {'id': '1', 'payload': 'write the runbook', 'attempts': '1',
-                              'state': {'case': 'Done'}}
+    assert taken == {
+        'id': 1, 'payload': 'write the runbook', 'attempts': 1,
+        'state': {'leased': {'until': until}}}, taken
+    assert queue.ok('heartbeat', id=1, attempt=1) is None
+    assert queue.ok('acknowledge', id=1, attempt=1) is None
+    assert queue.job(1) == {'id': 1, 'payload': 'write the runbook', 'attempts': 1,
+                            'state': 'done'}
     counted = queue.ok('stats')
     assert sorted(counted) == ['dead', 'done', 'leased', 'limit', 'now', 'ready', 'total'], counted
     assert {key: value for key, value in counted.items() if key != 'now'} == {
-        'total': '1', 'ready': '0', 'leased': '0', 'done': '1', 'dead': '0', 'limit': '5000'}, counted
-    page = queue.ok('list', filter={'case': 'Done'}, after='0', limit='100')
-    assert sorted(page) == ['jobs', 'next', 'now'] and page['next'] == {'case': 'None'}, page
+        'total': 1, 'ready': 0, 'leased': 0, 'done': 1, 'dead': 0, 'limit': 5000}, counted
+    page = queue.ok('list', filter='done', after=0, limit=100)
+    assert sorted(page) == ['jobs', 'next', 'now'] and page['next'] is None, page
     assert abs(parsed(page['now']) - datetime.datetime.now(datetime.timezone.utc)) < \
         datetime.timedelta(seconds=30), page
 
-    content, failed = queue.call('acknowledge', id='1', attempt='1')
-    assert failed and content == {'error': {'kind': 'application', 'value': {
-        'case': 'NotLeased', 'fields': {'id': '1'}}}}, content
-    content, failed = queue.call('heartbeat', id='9', attempt='1')
-    assert failed and content == {'error': {'kind': 'application', 'value': {
-        'case': 'NoSuchJob', 'fields': {'id': '9'}}}}, content
-    content, failed = queue.call('list', filter=ALL_JOBS, after='0', limit='0')
-    assert failed and content == {'error': {'kind': 'application', 'value': {
-        'case': 'BadPage', 'fields': {'after': '0', 'limit': '0', 'max_limit': '100'}}}}, content
+    content, failed = queue.call('acknowledge', id=1, attempt=1)
+    assert failed and content == {'error': {'not_leased': {'id': 1}}}, content
+    content, failed = queue.call('heartbeat', id=9, attempt=1)
+    assert failed and content == {'error': {'no_such_job': {'id': 9}}}, content
+    content, failed = queue.call('list', filter=ALL_JOBS, after=0, limit=0)
+    assert failed and content == {'error': {'bad_page': {'after': 0, 'limit': 0, 'max_limit': 100}}}, content
 
 
 def size_limits(queue):
     worst = '\x01' * 2048
-    id = queue.ok('submit', payload=worst)
+    job_id = queue.ok('submit', payload=worst)
     longest = '\x01' * 128
     content, failed = queue.call('lease', request_id=longest)
-    assert not failed and content['value']['value']['payload'] == worst, content
+    assert not failed and content['value']['payload'] == worst, content
     content, failed = queue.call('list', request_id=longest, filter=ALL_JOBS,
-                                 after=str(int(id) - 1), limit='1')
-    assert not failed and content['value']['jobs'][0]['payload'] == worst, content
-    assert queue.ok('acknowledge', id=id, attempt='1') is None
+                                 after=job_id - 1, limit=1)
+    assert not failed and content['jobs'][0]['payload'] == worst, content
+    assert queue.ok('acknowledge', id=job_id, attempt=1) is None
 
     content, failed = queue.call('submit', payload='x' * 2049)
-    assert failed and content == {'error': {'kind': 'application', 'value': {
-        'case': 'PayloadTooLarge', 'fields': {'limit': '2048', 'bytes': '2049'}}}}, content
-    jobs = queue.ok('list', filter=ALL_JOBS, after='0', limit='100')['jobs']
+    assert failed and content == {'error': {'payload_too_large': {'limit': 2048, 'bytes': 2049}}}, content
+    jobs = queue.ok('list', filter=ALL_JOBS, after=0, limit=100)['jobs']
 
-    time.sleep(0.06)
-    status, body = queue.post(json.dumps({
-        'jsonrpc': '2.0', 'id': 3, 'method': 'tools/call',
-        'params': {'name': 'submit', 'arguments': {'payload': 'x' * (17 << 10)}}}))
-    assert status == 413 and not body, (status, body)
-    assert queue.ok('list', filter=ALL_JOBS, after='0', limit='100')['jobs'] == jobs
+    big_len = (10 << 20) + 64
+    with socket.create_connection(('127.0.0.1', queue.port), timeout=30) as sock:
+        hdr = (
+            f'POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{queue.port}\r\n'
+            f'Authorization: Bearer {TOKEN}\r\nAccept: application/json\r\n'
+            f'Content-Type: application/json\r\nContent-Length: {big_len}\r\n'
+            f'Connection: close\r\n\r\n'
+        ).encode()
+        sock.sendall(hdr)
+        resp = b''
+        while chunk := sock.recv(4096):
+            resp += chunk
+    assert resp.startswith(b'HTTP/1.1 413'), resp[:200]
+    assert queue.ok('list', filter=ALL_JOBS, after=0, limit=100)['jobs'] == jobs
 
 
 def paging(queue):
     first = queue.ok('submit', payload='x' * 2048)
     for _ in range(9):
         queue.ok('submit', payload='x' * 2048)
-    content, failed = queue.call('list', filter={'case': 'Ready'}, after='0', limit='100')
-    assert failed, content
-    error = content['error']
-    assert error['kind'] == 'runtime' and error['code'] == 'response_limit', error
-    assert error['effect'] == 'none', error
-    page = queue.ok('list', filter={'case': 'Ready'}, after='0', limit='5')
+    page = queue.ok('list', filter='ready', after=0, limit=5)
     assert [job['id'] for job in page['jobs']][0] == first and len(page['jobs']) == 5, page
-    assert page['next'] == {'case': 'Some', 'value': page['jobs'][-1]['id']}, page
+    assert page['next'] == page['jobs'][-1]['id'], page
 
 
 def main():
@@ -313,10 +325,10 @@ def main():
             assert queue.job(accepted)['payload'] == 'survive the kill'
             while True:
                 taken = queue.ok('lease')
-                assert taken['case'] == 'Some', 'the accepted job was never leased'
-                if taken['value']['id'] == accepted:
+                assert taken is not None, 'the accepted job was never leased'
+                if taken['id'] == accepted:
                     break
-            assert taken['value']['payload'] == 'survive the kill', taken
+            assert taken['payload'] == 'survive the kill', taken
         except BaseException:
             queue.kill()
             raise

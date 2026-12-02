@@ -1,8 +1,7 @@
-service
+durable actor Main
   state Int = )
-  tools tick
+  calls tick
   every 1.minute tick
-  token from env "TOKEN"
 end
 fn after()
 end

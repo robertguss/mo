@@ -1,9 +1,8 @@
 module Main
 
-service
+durable actor Main
   state List(Int) = stop "the start value stops before any restart"
-  tools snapshots
-  token from env "MO_SERVICE_TEST_TOKEN_NOT_READ"
+  calls snapshots
 end
 
 fn snapshots(state: List(Int), _now: Time) : List(List(Int))

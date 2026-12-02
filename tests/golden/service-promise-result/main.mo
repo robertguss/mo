@@ -2,10 +2,9 @@
 ## holds on every reply; the second is false for every refusal, which leaves the balance alone.
 module Main
 
-service
+durable actor Main
   state Int = 10
-  tools withdraw
-  token from env "BANK_TOKEN"
+  calls withdraw
 
   promise "a withdrawal pays out what it took" on withdraw
     reply is Ok(paid) implies paid == before - after
