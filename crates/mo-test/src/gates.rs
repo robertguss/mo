@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use mo_base::{DiagBag, Diagnostic, RenderWriter, SourceMap, Span, TerminalEncoding};
-use mo_check::{CheckedProgram, check_program, load_program_sources};
+use mo_check::{CheckedProgram, check_program, load_program_sources_preserving_packages};
 use mo_def::ErrorCode;
 use mo_def::limits::{
     MO_CLI_DIAGNOSTIC_SIZE, MO_LIMIT_GATE_STEP_FLOOR, MO_LIMIT_GATE_STEP_MULTIPLE,
@@ -387,8 +387,12 @@ fn try_mutant_isolated(ctx: &MutantContext<'_>, m: &Mutant) -> MutantTrial {
             broken_fallback: "its sources could not be built",
         };
     };
-    let Some(set) = load_program_sources(&mut mutated_sources, Some(ctx.lib_flags), &mut sub_diags)
-    else {
+    let Some(set) = load_program_sources_preserving_packages(
+        &mut mutated_sources,
+        &ctx.program.modules,
+        Some(ctx.lib_flags),
+        &mut sub_diags,
+    ) else {
         return MutantTrial {
             verdict: Verdict::Broken,
             by: None,

@@ -1,5 +1,5 @@
 ## RFC 6265 HTTP Cookie parsing and injection-safe `Set-Cookie` response builders.
-module Arvo.Cookie
+module Cookie
 expose SameSite(..),
 CookieOptions(..),
 default_options,

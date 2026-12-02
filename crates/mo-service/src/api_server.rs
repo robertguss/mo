@@ -456,6 +456,19 @@ fn compile_api_inner(spec: ApiCompileSpec) -> ApiCompileResult {
         let st = write_diags_text(&sources, &mut diags, &mut buf);
         return Err((st, buf, watched));
     };
+    if collect_watch {
+        let mut seen_manifests = Vec::<PathBuf>::new();
+        for w in &watched {
+            seen_manifests.push(w.path.clone());
+        }
+        for man in &modules.manifests {
+            let p = PathBuf::from(man);
+            if p.exists() && !seen_manifests.contains(&p) {
+                seen_manifests.push(p.clone());
+                watched.push(WatchedFile::snapshot(p));
+            }
+        }
+    }
     if diags.has_any() {
         let mut buf = Vec::new();
         let st = write_diags_text(&sources, &mut diags, &mut buf);

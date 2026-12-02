@@ -768,17 +768,23 @@ impl<'a, 'd> Resolver<'a, 'd> {
             let Some(path_nid) = use_node.children.first().copied().flatten() else {
                 continue;
             };
-            let path_children = &tree.node(path_nid).children;
-            let Some(last_nid) = path_children.last().copied().flatten() else {
-                continue;
+            let alias_nid = use_node.children.get(2).copied().flatten();
+            let bound_nid = if let Some(anid) = alias_nid {
+                anid
+            } else {
+                let path_children = &tree.node(path_nid).children;
+                let Some(last_nid) = path_children.last().copied().flatten() else {
+                    continue;
+                };
+                last_nid
             };
-            let last_node = tree.node(last_nid);
-            let Some(alias_bytes) = tree.node_text(last_nid) else {
+            let bound_node = tree.node(bound_nid);
+            let Some(alias_bytes) = tree.node_text(bound_nid) else {
                 continue;
             };
             let alias = String::from_utf8_lossy(alias_bytes).into_owned();
             if is_source_builtin(alias.as_bytes()) {
-                if !self.reserved(last_node.span, &alias) {
+                if !self.reserved(bound_node.span, &alias) {
                     return false;
                 }
             } else {

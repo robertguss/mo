@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 /// One embedded `.mo` source file inside the standard library (`struct mo_embedded_source`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EmbeddedSource {
-    /// Relative path from `lib/` using `/` separators (e.g. `"list.mo"`, `"arvo/cookie.mo"`).
+    /// Relative path from `lib/` using `/` separators (e.g. `"list.mo"`, `"json.mo"`).
     pub path: &'static str,
     /// Raw UTF-8 source bytes.
     pub bytes: &'static [u8],

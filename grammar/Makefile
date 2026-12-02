@@ -34,7 +34,7 @@ GRAMMAR_CHECK = cd $(ROOT) && \
 	$(1) examples/*.mo && \
 	$(1) examples/*/*.mo && \
 	$(1) lib/*.mo && \
-	$(1) lib/*/*.mo && \
+	$(1) packages/*/src/*.mo && \
 	$(1) tools/*.mo && \
 	$(1) tools/*/*.mo && \
 	$(1) services/*/*.mo && \

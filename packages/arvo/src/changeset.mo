@@ -1,6 +1,6 @@
 ## Ash/Ecto-style validation accumulator producing `Map(Text, List(Text))` and Inertia
 ## `useForm().errors` (`Record<string, string>`) JSON payloads.
-module Arvo.Changeset
+module Changeset
 expose Changeset(..),
 new,
 add_error,

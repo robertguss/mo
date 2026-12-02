@@ -3,8 +3,11 @@ module Shop.OrderBook
 expose Order, OrderError(..), Tree(..), place, total, max_items
 use Shop.Catalog
 use Shop.Money{Money, add, Currency}
+use Shop.Aliased as Alias
+use Shop.Items as ItemsAlias {item, Tag}
 
 max_items = 100
+as = 1
 
 struct Order
   id: Int

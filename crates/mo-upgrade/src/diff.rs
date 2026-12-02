@@ -24,7 +24,7 @@ use mo_check::{
     ApiAuthMode, ApiMethod, CheckedBody, CheckedFuncId, CheckedFunction, CheckedProgram,
     CheckedSpecKind, FunctionSignature, LibraryMode, LoadOptions, ModuleId, ServiceReply,
     SourceTypeKind, SymRef, TypeId, check_program, default_embedded_library, default_library_root,
-    find_durable_actor, is_capability_name, load_bundle_with_library, load_program_bytes,
+    find_durable_actor, is_capability_name, load_bundle_with_template, load_program_bytes,
 };
 use mo_codegen::compile_services;
 use mo_core::check_program_services;
@@ -1227,9 +1227,13 @@ fn try_run_contracts(
         upgrade: false,
         syntax_arena_limit: MO_CLI_CHECK_SIZE as usize,
     };
-    let Some(set) = load_bundle_with_library(&mut synth_sources, &load_opts, &mut synth_diags)
-        .filter(|_| !synth_diags.has_any())
-    else {
+    let Some(set) = load_bundle_with_template(
+        &mut synth_sources,
+        Some(&new_p.modules),
+        &load_opts,
+        &mut synth_diags,
+    )
+    .filter(|_| !synth_diags.has_any()) else {
         return false;
     };
     let Some(prog) = check_program(Some(&synth_sources), set, &mut synth_diags)

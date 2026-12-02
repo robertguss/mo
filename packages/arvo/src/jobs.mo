@@ -1,6 +1,6 @@
 ## Durable SQLite-backed background job queue (`arvo_jobs`) with transactional enqueue,
 ## atomic `BEGIN IMMEDIATE` claiming, exponential backoff retries, and stale-lock recovery.
-module Arvo.Jobs
+module Jobs
 expose JobRecord(..),
 JobError(..),
 schema_sql,
@@ -14,7 +14,7 @@ fail_or_retry,
 requeue_stale_running,
 list_recent,
 drain_once
-use Arvo.Audit
+use Audit
 use Json
 
 default_queue = "default"
@@ -138,11 +138,10 @@ fn enqueue_at(
   Ok(job_id)
 end
 
-fn claim_due_in_tx(
-  tx_db: Sqlite.Database,
-  now_iso: Text,
-  names_opt: Option(List(Text))
-) : Result(Option(JobRecord), JobError)
+fn claim_due_in_tx(tx_db: Sqlite.Database, now_iso: Text, names_opt: Option(List(Text))) : Result(
+  Option(JobRecord),
+  JobError
+)
   rows = case names_opt
     Some(names):
       return Ok(None) if names.empty?
@@ -152,11 +151,10 @@ fn claim_due_in_tx(
         "SELECT #{select_cols} FROM arvo_jobs WHERE state = 'pending' AND run_at <= ? AND job_name IN (#{placeholders}) ORDER BY run_at ASC, id ASC LIMIT 1",
         params
       ).map_error(fn(e) Sql(e) end)
-    None:
-      try tx_db.query(
-        "SELECT #{select_cols} FROM arvo_jobs WHERE state = 'pending' AND run_at <= ? ORDER BY run_at ASC, id ASC LIMIT 1",
-        [Sqlite.String(now_iso)]
-      ).map_error(fn(e) Sql(e) end)
+    None: try tx_db.query(
+      "SELECT #{select_cols} FROM arvo_jobs WHERE state = 'pending' AND run_at <= ? ORDER BY run_at ASC, id ASC LIMIT 1",
+      [Sqlite.String(now_iso)]
+    ).map_error(fn(e) Sql(e) end)
   end
   maybe_job = try Sqlite.decode_optional[JobRecord](rows).map_error(fn(e) Decode(e) end)
   job = case maybe_job
@@ -419,7 +417,8 @@ test "enqueue, transactional rollback, FIFO claim_next, backoff retry, terminal 
     Json.Object({"n": Json.int(9)}),
     d0 + 5.minutes,
     2
-  ) is Ok(d_future_id)
+  ) is
+    Ok(d_future_id)
   assert drain_once(drain_db, d0, "worker-1", fn(_) Ok(Unit) end) == Ok(false)
 
   assert enqueue_at(
@@ -431,7 +430,8 @@ test "enqueue, transactional rollback, FIFO claim_next, backoff retry, terminal 
     Json.Object({"n": Json.int(1)}),
     d0,
     2
-  ) is Ok(d_ok_id)
+  ) is
+    Ok(d_ok_id)
   assert enqueue_at(
     drain_db,
     rng,
@@ -439,24 +439,43 @@ test "enqueue, transactional rollback, FIFO claim_next, backoff retry, terminal 
     default_queue,
     "flaky.task",
     Json.Object({"n": Json.int(2)}),
-    d0 + 1.seconds,
+    d0 + 1.second,
     2
-  ) is Ok(d_flaky_id)
+  ) is
+    Ok(d_flaky_id)
 
   d_work = d0 + 2.seconds
-  assert drain_once(drain_db, d_work, "worker-1", fn(j)
-    return Ok(Unit) if j.job_name == "ok.task"
-    Error("unexpected")
-  end) == Ok(true)
-  assert drain_once(drain_db, d_work, "worker-1", fn(j)
-    Error("boom #{j.attempts}")
-  end) == Ok(true)
+  assert drain_once(
+    drain_db,
+    d_work,
+    "worker-1",
+    fn(j)
+      return Ok(Unit) if j.job_name == "ok.task"
+      Error("unexpected")
+    end
+  ) ==
+    Ok(true)
+  assert drain_once(
+    drain_db,
+    d_work,
+    "worker-1",
+    fn(j)
+      Error("boom #{j.attempts}")
+    end
+  ) ==
+    Ok(true)
   # Backoff from attempt 1 = 15s, so +5s is not yet due
   assert drain_once(drain_db, d_work + 5.seconds, "worker-1", fn(_) Ok(Unit) end) == Ok(false)
   # Past 15s backoff, attempt 2 fails terminally (max_attempts = 2)
-  assert drain_once(drain_db, d_work + 16.seconds, "worker-1", fn(j)
-    Error("boom #{j.attempts}")
-  end) == Ok(true)
+  assert drain_once(
+    drain_db,
+    d_work + 16.seconds,
+    "worker-1",
+    fn(j)
+      Error("boom #{j.attempts}")
+    end
+  ) ==
+    Ok(true)
   assert drain_once(drain_db, d_work + 20.seconds, "worker-1", fn(_) Ok(Unit) end) == Ok(false)
 
   assert list_recent(drain_db, 10) is Ok(d_recs)
@@ -472,9 +491,15 @@ test "enqueue, transactional rollback, FIFO claim_next, backoff retry, terminal 
   assert fut_rec.attempts == 0
 
   # Once 5m elapses, the future job becomes due and drains cleanly
-  assert drain_once(drain_db, d0 + 6.minutes, "worker-1", fn(j)
-    return Ok(Unit) if j.job_name == "later.task"
-    Error("unexpected")
-  end) == Ok(true)
+  assert drain_once(
+    drain_db,
+    d0 + 6.minutes,
+    "worker-1",
+    fn(j)
+      return Ok(Unit) if j.job_name == "later.task"
+      Error("unexpected")
+    end
+  ) ==
+    Ok(true)
   assert drain_once(drain_db, d0 + 6.minutes, "worker-1", fn(_) Ok(Unit) end) == Ok(false)
 end

@@ -896,17 +896,41 @@ impl<'a, 'd> Preparation<'a, 'd> {
                         }
                     }
                 }
-            } else if lhs == b"Sqlite" {
-                ty_name = match rhs {
-                    b"Database" => Some("Sqlite.Database".to_owned()),
-                    b"Value" => Some("Sqlite.Value".to_owned()),
-                    b"Rows" => Some("Sqlite.Rows".to_owned()),
-                    _ => None,
+            } else {
+                let aliased_lib = self.owner.module().and_then(|mod_id| {
+                    let scope = self.interfaces.scope(mod_id);
+                    let used = scope.find_alias(lhs)?;
+                    let target = self.interfaces.scope(used.module);
+                    target
+                        .library
+                        .then_some((target.name.clone()?, used.origin, used.origin_span))
+                });
+                let eff_lhs = aliased_lib
+                    .as_ref()
+                    .map(|(n, _, _)| n.as_bytes())
+                    .unwrap_or(lhs);
+                let resolved = if eff_lhs == b"Sqlite" {
+                    match rhs {
+                        b"Database" => Some("Sqlite.Database".to_owned()),
+                        b"Value" => Some("Sqlite.Value".to_owned()),
+                        b"Rows" => Some("Sqlite.Rows".to_owned()),
+                        _ => None,
+                    }
+                } else if eff_lhs == b"Files" && rhs == b"File" {
+                    Some("Files.File".to_owned())
+                } else if (eff_lhs == b"ApiTest" || eff_lhs == b"Api") && rhs == b"App" {
+                    Some("ApiTest.App".to_owned())
+                } else {
+                    None
                 };
-            } else if lhs == b"Files" && rhs == b"File" {
-                ty_name = Some("Files.File".to_owned());
-            } else if lhs == b"ApiTest" && rhs == b"App" {
-                ty_name = Some("ApiTest.App".to_owned());
+                if let Some(name) = resolved {
+                    if let Some((_, orig, orig_span)) = aliased_lib
+                        && !self.use_origin(name_node.span, orig, orig_span)
+                    {
+                        return None;
+                    }
+                    ty_name = Some(name);
+                }
             }
         }
 

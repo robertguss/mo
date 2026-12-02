@@ -78,9 +78,11 @@ pub use infer::{
     infer_function,
 };
 pub use load::{
-    LibraryMode, LoadOptions, LoadedModule, ModuleSet, ON_USE_LIBRARY_MODULES, git_dependencies,
-    is_loaded_on_use, is_reserved_on_use, load_bundle_with_library, load_program,
+    LibraryMode, LoadOptions, LoadedModule, LoadedPackage, LoadedPackageDep, ModuleSet,
+    MvsSnapshot, ON_USE_LIBRARY_MODULES, collect_mvs_snapshot, git_dependencies, is_loaded_on_use,
+    is_reserved_on_use, load_bundle_with_library, load_bundle_with_template, load_program,
     load_program_bytes, load_program_overlay, load_program_path, load_program_sources,
+    load_program_sources_preserving_packages,
 };
 pub use map_keys::{MapKeyBudget, MapKeyCategory, MapLiteralKey, canonicalize_map_literal_key};
 pub use modules::{

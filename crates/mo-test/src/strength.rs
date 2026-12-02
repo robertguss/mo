@@ -12,7 +12,8 @@ use mo_base::{
 };
 use mo_check::{
     CheckedBody, CheckedPatternId, CheckedProgram, CheckedSpecKind, ConstructorRef, LibraryMode,
-    LoadOptions, ModuleId, SourceTypeKind, SymRef, TypeId, check_program, load_bundle_with_library,
+    LoadOptions, ModuleId, SourceTypeKind, SymRef, TypeId, check_program,
+    load_bundle_with_template,
 };
 use mo_def::ErrorCode;
 use mo_def::limits::{
@@ -910,9 +911,14 @@ fn measure_one(
         upgrade: false,
         syntax_arena_limit: MO_CLI_CHECK_SIZE as usize,
     };
-    let checked = load_bundle_with_library(&mut replaced_sources, &load_opts, &mut diags)
-        .filter(|_| !diags.has_any())
-        .and_then(|set| check_program(Some(&replaced_sources), set, &mut diags));
+    let checked = load_bundle_with_template(
+        &mut replaced_sources,
+        Some(&program.modules),
+        &load_opts,
+        &mut diags,
+    )
+    .filter(|_| !diags.has_any())
+    .and_then(|set| check_program(Some(&replaced_sources), set, &mut diags));
     let Some(checked) = checked.filter(|_| !diags.has_any()) else {
         if let Some(first) = diags.items().first() {
             let formatted = format!("E{:04}: {}", first.code.number(), first.message);

@@ -1,6 +1,6 @@
 ## AEAD-sealed short-lived flash cookie (`arvo_flash`) carrying one-hop notices, alerts,
 ## and validation error bags across `303 See Other` redirects.
-module Arvo.Flash
+module Flash
 expose FlashData(..),
 cookie_name,
 empty,
@@ -12,7 +12,7 @@ attach,
 take,
 clear_if_present
 use Api
-use Arvo.Cookie
+use Cookie
 use Crypto
 use Json
 

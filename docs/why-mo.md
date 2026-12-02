@@ -117,7 +117,7 @@ Rather than forcing every workload through one abstraction, Mo gives three disti
 - **`actor Name ... end`** — Composable, in-process BEAM-style state machines with private state, serialized message handlers, periodic `every` timers, and machine-checked `promise` invariants. An `api` server can hold `actor` capabilities (such as rate limiters, SSE hubs, token budgeters, or batch writers) inside the same binary—eliminating external Redis/Celery infrastructure for many workloads.
 - **`service ... end`** — Durable, single-writer stateful services exposed over authenticated MCP/HTTP with SQLite snapshot + recovery-log persistence, crash supervision, live operator introspection, failure capture, offline replay, and typed live upgrades.
 
-On top of `api` + `Sqlite` + `Crypto` + `actor`, the pure-Mo **[Arvo](arvo.md)** web framework (`lib/arvo/`) provides sessions, CSRF, flash messages, form/multipart parsing, changesets, SQLite migrations, audit logs, durable background jobs, and Inertia v2 integration—all compiled into one standalone binary.
+On top of `api` + `Sqlite` + `Crypto` + `actor`, the pure-Mo **[Arvo](arvo.md)** web framework (`packages/arvo/`) provides sessions, CSRF, flash messages, form/multipart parsing, changesets, SQLite migrations, audit logs, durable background jobs, and Inertia v2 integration—all compiled into one standalone binary.
 
 ### 8. Operating living software safely
 

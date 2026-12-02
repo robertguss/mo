@@ -1,6 +1,6 @@
 ## Stateful cookie, CSRF, and Inertia v2 test client wrapping `Api.Request` and `Api.Response`
 ## for zero-socket end-to-end tests with `ApiTest.send`.
-module Arvo.WebTest
+module WebTest
 expose Client(..),
 InertiaPage(..),
 new,
@@ -14,7 +14,7 @@ cookie,
 redirect_location,
 inertia_page
 use Api
-use Arvo.Csrf
+use Csrf
 use Json
 
 ## Stateful browser-like test client holding a cookie jar, optional Inertia version, and default headers.
