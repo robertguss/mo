@@ -24,6 +24,9 @@ fn join(req: Api.Request) : Api.Response
 end
 
 fn say(req: Api.Request) : Api.Response
+  if req.header("Content-Type") == Some("application/octet-stream")
+    return Api.response(200, [("Content-Type", "application/octet-stream")], req.body)
+  end
   text = either(req.text)
   return Api.no_content() if text == "quiet"
   return Api.text_response(200, "pong") if text == "ping"
@@ -45,7 +48,15 @@ end
 test "a socket is a get that upgrades and a post for each message"
   joined = ApiTest.send(Main, Api.get("/chat?key=k&as=ada"))
   assert joined.status == 101
-  assert joined.header("X-Mo-Websocket") == Some("/chat/say?as=ada")
+  assert joined.header("X-Mo-Websocket") == None
+  assert joined.effects == [
+    Api.WebSocketUpgrade(
+      topics: ["room"],
+      to: "/chat/say?as=ada",
+      on_connect: None,
+      on_close: None
+    )
+  ]
   assert joined.sse_subscribe_topics == ["room"]
   assert ApiTest.send(Main, Api.get("/chat")).status == 403
   said = ApiTest.send(Main, Api.post("/chat/say?as=ada").with_text("hi"))
@@ -177,7 +188,9 @@ fn a_websocket_answers_each_message_and_hears_what_is_published() -> Result<(), 
     assert_eq!(text(&mut ada)?, "LOUD", "no reply came for quiet");
     assert_eq!(text(&mut bob)?, "LOUD");
 
-    send(&mut bob, 0x82, &[1, 2, 3])?;
+    send(&mut bob, 0x82, &[1, 2, 255, 0])?;
+    assert_eq!(receive(&mut bob)?, (0x82, vec![1, 2, 255, 0]));
+    send(&mut bob, 0x83, &[1, 2, 3])?;
     assert_eq!(receive(&mut bob)?, (0x88, 1003u16.to_be_bytes().to_vec()));
     send(&mut ada, 0x88, &1000u16.to_be_bytes())?;
     assert_eq!(receive(&mut ada)?, (0x88, 1000u16.to_be_bytes().to_vec()));

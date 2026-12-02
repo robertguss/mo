@@ -8,6 +8,8 @@ pub(crate) mod api_admin;
 pub mod api_server;
 pub mod binary;
 #[cfg(unix)]
+mod client_stream;
+#[cfg(unix)]
 pub mod durable_actors;
 pub mod fetch;
 pub mod history;
@@ -17,14 +19,15 @@ pub mod serve;
 pub mod service_loop;
 pub(crate) mod sse_broker;
 pub use sse_broker::{JsonValue, find_json_field, parse_json};
+#[cfg(unix)]
 pub(crate) mod sse_relay;
 pub mod store;
 pub mod store_path;
-#[cfg(unix)]
-mod tls_front;
 pub mod upgrade;
 #[cfg(unix)]
 mod websocket;
+#[cfg(unix)]
+mod ws_hub;
 
 use std::any::Any;
 use std::fs;

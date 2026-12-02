@@ -1527,19 +1527,34 @@ impl<'a> ApiCheck<'a> {
         let param_children = fn_tree.node(param_nodes_id).children.clone();
         let param_count = param_children.len();
         let json_ty = self.json_type?;
-        if param_count == 0 || !self.api_same_type(fn_args[0], json_ty, 0) {
+        if param_count == 0 {
+            self.span = tree.node(c1).span;
+            let _ = self.api_report(
+                ErrorCode::ApiBlock,
+                "an api job handler's first parameter must be payload: Bytes, Json, or a Json-decodable type",
+                Some("Write fn run(payload: Bytes, ...), fn run(payload: Json, ...), or fn run(payload: T, ...)."),
+            );
+            return None;
+        }
+        let p0_ty = fn_args[0];
+        let p0_is_bytes = self.native_type(p0_ty, "Bytes");
+        let p0_is_json = self.api_same_type(p0_ty, json_ty, 0);
+        let p0_json_proof = if p0_is_bytes || p0_is_json {
+            None
+        } else {
             self.span = param_children
                 .first()
                 .copied()
                 .flatten()
                 .map_or_else(|| tree.node(c1).span, |n| fn_tree.node(n).span);
-            let _ = self.api_report(
+            Some(self.prove_ability_with_fallback(
+                p0_ty,
+                SourceAbility::Json,
                 ErrorCode::ApiBlock,
-                "an api job handler's first parameter must be payload: Json",
-                Some("Write fn run(payload: Json, ...) : Result(Unit, E) or : Unit."),
-            );
-            return None;
-        }
+                "an api job handler's first parameter must be payload: Bytes, Json, or a type with Json",
+                "Write fn run(payload: Bytes, ...), fn run(payload: Json, ...), or fn run(payload: T, ...) where T supports Json decoding.",
+            )?)
+        };
         let mut params = Vec::with_capacity(param_count);
         let p0_node = param_children[0]?;
         let p0_name_node = fn_tree.node(p0_node).children.first().copied().flatten()?;
@@ -1547,9 +1562,9 @@ impl<'a> ApiCheck<'a> {
         params.push(CheckedApiParam {
             kind: ApiParamKind::Body,
             name: p0_name,
-            ty: fn_args[0],
+            ty: p0_ty,
             index: 0,
-            json: None,
+            json: p0_json_proof,
         });
 
         self.resource_params(
@@ -1559,7 +1574,7 @@ impl<'a> ApiCheck<'a> {
             &fn_args,
             1,
             "job",
-            "After payload: Json, pass declared sqlite databases, actors, or capabilities.",
+            "After the payload parameter, pass declared sqlite databases, actors, or capabilities.",
             &mut params,
         )?;
 

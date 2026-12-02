@@ -4,17 +4,16 @@
 //!
 //! Design invariants:
 //! - Route handlers stay bounded and deterministic inside `MO_LIMIT_API_REQUEST_WORK`: they
-//!   build an `Api.SseRelay` directive header (`X-Mo-Sse-Relay`) and return initial SSE frames
-//!   (such as retrieved workspace citations).
-//! - `mo serve` strips `X-Mo-Sse-Relay` on every response, flushes initial SSE chunks to the
-//!   client immediately, and hands off upstream streaming to a bounded `mo-api-sse-relay` worker
-//!   off `MO_LIMIT_API_WORKERS` using [`mo_host::OutboundStream`] with per-chunk idle timeouts.
+//!   build an `Api.Effect.SseRelay(spec)` value and return initial SSE frames (such as citations).
+//! - `mo serve` reads `Effect.SseRelay` directly from `%api.wire`, checks
+//!   `HostContext::is_sse_relay_authorized`, flushes initial SSE chunks to the client immediately,
+//!   and hands off upstream streaming to a bounded `mo-api-sse-relay` worker off
+//!   `MO_LIMIT_API_WORKERS` using [`mo_host::OutboundStream`] with per-chunk idle timeouts.
 //! - Supports `raw`, `openai_sse`, and `anthropic_sse` upstream SSE transforms, enforcing header,
-//!   line, and body size caps without ever leaking directive headers or credentials on the wire.
+//!   line, and body size caps without leaking credentials on the wire.
 
 use std::io::Write as _;
 use std::mem;
-use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -28,14 +27,11 @@ use mo_def::limits::{
 use mo_host::{OutboundError, OutboundStream};
 
 use crate::binary::push_json_string;
+use crate::client_stream::ClientStream;
 use crate::sse_broker::{
     JsonValue, encode_http_chunk, find_json_field, format_sse_event, parse_json,
     sanitize_single_line,
 };
-
-/// Internal response header stripped by `mo serve` to stream an upstream HTTP/SSE response
-/// directly to the caller as chunked `text/event-stream`.
-pub(crate) const SSE_RELAY_HEADER: &str = "x-mo-sse-relay";
 
 const MAX_RELAY_HEADERS: usize = 64;
 const MAX_METHOD_BYTES: usize = 16;
@@ -61,7 +57,7 @@ pub(crate) struct ParsedUrl {
     pub path: String,
 }
 
-/// Validated `X-Mo-Sse-Relay` directive extracted from an `api` route handler response.
+/// Validated `Api.Effect.SseRelayEffect` directive extracted from an `api` route handler response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SseRelaySpec {
     pub method: String,
@@ -106,10 +102,10 @@ impl SseRelayPool {
     /// first and closing gracefully on upstream completion, error, client disconnect, or shutdown.
     pub(crate) fn spawn(
         &self,
-        client: TcpStream,
+        client: ClientStream,
         initial_wire: Vec<u8>,
         spec: SseRelaySpec,
-    ) -> Result<(), Option<TcpStream>> {
+    ) -> Result<(), Option<ClientStream>> {
         if self.stopping.load(Ordering::Relaxed) {
             return Err(Some(client));
         }
@@ -285,10 +281,10 @@ fn is_hop_by_hop_or_framing_header(name: &str) -> bool {
         || name.eq_ignore_ascii_case("transfer-encoding")
 }
 
-fn parse_optional_event_name(obj: &[(String, JsonValue)], key: &str) -> Option<Option<String>> {
-    match find_json_field(obj, key) {
-        None | Some(JsonValue::Null) => Some(None),
-        Some(JsonValue::String(s)) => {
+fn clean_optional_event_name(raw_opt: Option<&str>) -> Option<Option<String>> {
+    match raw_opt {
+        None => Some(None),
+        Some(s) => {
             let clean = sanitize_single_line(s).trim().to_string();
             if clean.is_empty() {
                 Some(None)
@@ -298,24 +294,26 @@ fn parse_optional_event_name(obj: &[(String, JsonValue)], key: &str) -> Option<O
                 Some(Some(clean))
             }
         }
-        Some(_) => None,
     }
 }
 
-/// Parses and validates `X-Mo-Sse-Relay` JSON directive emitted by `Api.with_sse_relay` / `Api.sse_relay_stream`.
-pub(crate) fn parse_relay_header(raw: &str) -> Option<SseRelaySpec> {
-    let max_raw = (MO_LIMIT_API_SSE_RELAY_BODY_BYTES as usize).saturating_add(65536);
-    if raw.len() > max_raw {
-        return None;
-    }
-    let JsonValue::Object(obj) = parse_json(raw)? else {
-        return None;
-    };
+/// Raw decoded `Api.SseRelay` fields extracted directly from `Api.Effect.SseRelay`.
+pub(crate) struct RawSseRelayInput {
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+    pub mode: String,
+    pub idle_timeout_ms: i64,
+    pub token_event: Option<String>,
+    pub done_event: Option<String>,
+    pub done_data: Option<String>,
+    pub error_event: Option<String>,
+}
 
-    let Some(JsonValue::String(method_raw)) = find_json_field(&obj, "method") else {
-        return None;
-    };
-    let method = method_raw.trim().to_string();
+/// Validates and normalizes `Api.Effect.SseRelay` fields into a runtime [`SseRelaySpec`].
+pub(crate) fn validate_relay_spec(raw: RawSseRelayInput) -> Option<SseRelaySpec> {
+    let method = raw.method.trim().to_string();
     if method.is_empty()
         || method.len() > MAX_METHOD_BYTES
         || !method.bytes().all(|b| b.is_ascii_alphabetic())
@@ -323,90 +321,57 @@ pub(crate) fn parse_relay_header(raw: &str) -> Option<SseRelaySpec> {
         return None;
     }
 
-    let Some(JsonValue::String(url_raw)) = find_json_field(&obj, "url") else {
-        return None;
-    };
-    let target = parse_outbound_url(url_raw)?;
+    let target = parse_outbound_url(&raw.url)?;
 
+    if raw.headers.len() > MAX_RELAY_HEADERS {
+        return None;
+    }
     let mut headers = Vec::new();
-    if let Some(h_val) = find_json_field(&obj, "headers") {
-        let JsonValue::Array(arr) = h_val else {
-            return None;
-        };
-        if arr.len() > MAX_RELAY_HEADERS {
+    for (name, val) in raw.headers {
+        if !is_valid_header_pair(&name, &val) {
             return None;
         }
-        for pair in arr {
-            let JsonValue::Array(items) = pair else {
-                return None;
-            };
-            if items.len() != 2 {
-                return None;
-            }
-            let (JsonValue::String(name), JsonValue::String(val)) = (&items[0], &items[1]) else {
-                return None;
-            };
-            if !is_valid_header_pair(name, val) {
-                return None;
-            }
-            if !is_hop_by_hop_or_framing_header(name) {
-                headers.push((name.clone(), val.clone()));
-            }
+        if !is_hop_by_hop_or_framing_header(&name) {
+            headers.push((name, val));
         }
     }
 
-    let body = match find_json_field(&obj, "body") {
-        None | Some(JsonValue::Null) => String::new(),
-        Some(JsonValue::String(s)) => {
-            if s.len() > MO_LIMIT_API_SSE_RELAY_BODY_BYTES as usize {
-                return None;
-            }
-            s.clone()
-        }
-        Some(_) => return None,
-    };
+    if raw.body.len() > MO_LIMIT_API_SSE_RELAY_BODY_BYTES as usize {
+        return None;
+    }
 
-    let mode = match find_json_field(&obj, "mode") {
-        Some(JsonValue::String(m)) => match m.as_str() {
-            "raw" => SseRelayMode::Raw,
-            "openai_sse" => SseRelayMode::OpenAiSse,
-            "anthropic_sse" => SseRelayMode::AnthropicSse,
-            _ => return None,
-        },
+    let mode = match raw.mode.as_str() {
+        "raw" => SseRelayMode::Raw,
+        "openai_sse" => SseRelayMode::OpenAiSse,
+        "anthropic_sse" => SseRelayMode::AnthropicSse,
         _ => return None,
     };
 
     let max_idle_ms = MO_LIMIT_API_SSE_RELAY_IDLE_US / 1000;
-    let idle_ms = match find_json_field(&obj, "idle_timeout_ms") {
-        None | Some(JsonValue::Null) => max_idle_ms,
-        Some(JsonValue::Number(num_str)) => {
-            let parsed = num_str.trim().parse::<u64>().ok()?;
-            parsed.clamp(MIN_IDLE_TIMEOUT_MS, max_idle_ms)
-        }
-        Some(_) => return None,
-    };
+    let idle_ms = u64::try_from(raw.idle_timeout_ms)
+        .unwrap_or(0)
+        .clamp(MIN_IDLE_TIMEOUT_MS, max_idle_ms);
 
-    let token_event =
-        parse_optional_event_name(&obj, "token_event")?.unwrap_or_else(|| "ai.token".to_string());
-    let done_event = parse_optional_event_name(&obj, "done_event")?;
-    let done_data = match find_json_field(&obj, "done_data") {
-        None | Some(JsonValue::Null) => None,
-        Some(JsonValue::String(s)) => {
+    let token_event = clean_optional_event_name(raw.token_event.as_deref())?
+        .unwrap_or_else(|| "ai.token".to_string());
+    let done_event = clean_optional_event_name(raw.done_event.as_deref())?;
+    let done_data = match raw.done_data {
+        None => None,
+        Some(s) => {
             if s.len() > MO_LIMIT_API_SSE_RELAY_LINE_BYTES as usize {
                 return None;
             }
-            Some(s.clone())
+            Some(s)
         }
-        Some(_) => return None,
     };
-    let error_event =
-        parse_optional_event_name(&obj, "error_event")?.unwrap_or_else(|| "ai.error".to_string());
+    let error_event = clean_optional_event_name(raw.error_event.as_deref())?
+        .unwrap_or_else(|| "ai.error".to_string());
 
     Some(SseRelaySpec {
         method,
         target,
         headers,
-        body,
+        body: raw.body,
         mode,
         idle_timeout: Duration::from_millis(idle_ms),
         token_event,
@@ -891,7 +856,7 @@ fn transform_sse_frame(spec: &SseRelaySpec, frame: RawSseFrame) -> FrameAction {
     }
 }
 
-fn write_chunk_and_flush(client: &mut TcpStream, sse_bytes: &[u8]) -> bool {
+fn write_chunk_and_flush(client: &mut ClientStream, sse_bytes: &[u8]) -> bool {
     if sse_bytes.is_empty() {
         return true;
     }
@@ -899,13 +864,13 @@ fn write_chunk_and_flush(client: &mut TcpStream, sse_bytes: &[u8]) -> bool {
     client.write_all(&chunk).is_ok() && client.flush().is_ok()
 }
 
-fn finish_chunked_stream(client: &mut TcpStream) {
+fn finish_chunked_stream(client: &mut ClientStream) {
     let _ = client.write_all(b"0\r\n\r\n");
     let _ = client.flush();
 }
 
 fn emit_relay_error(
-    client: &mut TcpStream,
+    client: &mut ClientStream,
     error_event: &str,
     code: &str,
     status: Option<u16>,
@@ -929,7 +894,7 @@ fn emit_relay_error(
     finish_chunked_stream(client);
 }
 
-fn emit_done_if_configured(client: &mut TcpStream, spec: &SseRelaySpec) {
+fn emit_done_if_configured(client: &mut ClientStream, spec: &SseRelaySpec) {
     if let Some(done_ev) = &spec.done_event {
         let data = spec.done_data.as_deref().unwrap_or("{}");
         let sse = format_sse_event(None, Some(done_ev), data);
@@ -1012,7 +977,7 @@ fn read_response_head(
 }
 
 fn process_frames(
-    client: &mut TcpStream,
+    client: &mut ClientStream,
     spec: &SseRelaySpec,
     frames: &mut Vec<RawSseFrame>,
 ) -> Result<bool, Option<String>> {
@@ -1032,7 +997,7 @@ fn process_frames(
 }
 
 fn run_relay(
-    mut client: TcpStream,
+    mut client: ClientStream,
     initial_wire: Vec<u8>,
     spec: SseRelaySpec,
     stopping: Arc<AtomicBool>,
@@ -1315,28 +1280,28 @@ fn run_relay(
 mod tests {
     use super::*;
     use std::io::Read as _;
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
 
     #[test]
-    fn relay_header_parser_validates_fields_and_strips_framing_headers() {
-        let raw = r#"{
-            "method":"POST",
-            "url":"https://api.openai.com/v1/chat/completions",
-            "headers":[
-                ["Authorization","Bearer secret-key"],
-                ["Content-Type","application/json"],
-                ["Host","evil.example"],
-                ["Transfer-Encoding","chunked"]
+    fn relay_spec_validator_validates_fields_and_strips_framing_headers() {
+        let valid = RawSseRelayInput {
+            method: "POST".to_string(),
+            url: "https://api.openai.com/v1/chat/completions".to_string(),
+            headers: vec![
+                ("Authorization".to_string(), "Bearer secret-key".to_string()),
+                ("Content-Type".to_string(), "application/json".to_string()),
+                ("Host".to_string(), "evil.example".to_string()),
+                ("Transfer-Encoding".to_string(), "chunked".to_string()),
             ],
-            "body":"{\"model\":\"gpt-4o-mini\",\"stream\":true}",
-            "mode":"openai_sse",
-            "idle_timeout_ms":5000,
-            "token_event":"ai.token",
-            "done_event":"ai.done",
-            "done_data":"{\"model\":\"gpt-4o-mini\"}",
-            "error_event":"ai.error"
-        }"#;
-        let spec = parse_relay_header(raw).expect("valid relay directive");
+            body: "{\"model\":\"gpt-4o-mini\",\"stream\":true}".to_string(),
+            mode: "openai_sse".to_string(),
+            idle_timeout_ms: 5000,
+            token_event: Some("ai.token".to_string()),
+            done_event: Some("ai.done".to_string()),
+            done_data: Some("{\"model\":\"gpt-4o-mini\"}".to_string()),
+            error_event: Some("ai.error".to_string()),
+        };
+        let spec = validate_relay_spec(valid).expect("valid relay directive");
         assert_eq!(spec.method, "POST");
         assert_eq!(spec.target.host, "api.openai.com");
         assert_eq!(spec.target.port, 443);
@@ -1354,17 +1319,48 @@ mod tests {
         assert_eq!(spec.done_event.as_deref(), Some("ai.done"));
 
         assert_eq!(
-            parse_relay_header(r#"{"method":"GET","url":"ftp://x/a","mode":"raw"}"#),
+            validate_relay_spec(RawSseRelayInput {
+                method: "GET".to_string(),
+                url: "ftp://x/a".to_string(),
+                headers: Vec::new(),
+                body: String::new(),
+                mode: "raw".to_string(),
+                idle_timeout_ms: 5000,
+                token_event: None,
+                done_event: None,
+                done_data: None,
+                error_event: None,
+            }),
             None
         );
         assert_eq!(
-            parse_relay_header(
-                r#"{"method":"GET","url":"http://example.com/","headers":[["Bad\nName","v"]],"mode":"raw"}"#
-            ),
+            validate_relay_spec(RawSseRelayInput {
+                method: "GET".to_string(),
+                url: "http://example.com/".to_string(),
+                headers: vec![("Bad\nName".to_string(), "v".to_string())],
+                body: String::new(),
+                mode: "raw".to_string(),
+                idle_timeout_ms: 5000,
+                token_event: None,
+                done_event: None,
+                done_data: None,
+                error_event: None,
+            }),
             None
         );
         assert_eq!(
-            parse_relay_header(r#"{"method":"GET","url":"http://example.com/","mode":"unknown"}"#),
+            validate_relay_spec(RawSseRelayInput {
+                method: "GET".to_string(),
+                url: "http://example.com/".to_string(),
+                headers: Vec::new(),
+                body: String::new(),
+                mode: "unknown".to_string(),
+                idle_timeout_ms: 5000,
+                token_event: None,
+                done_event: None,
+                done_data: None,
+                error_event: None,
+            }),
             None
         );
     }
@@ -1516,7 +1512,7 @@ mod tests {
             error_event: "ai.error".into(),
         };
         let init = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1d\r\nevent: ai.citation\ndata: {}\n\n\r\n".to_vec();
-        pool.spawn(srv_stream, init, spec_ok)
+        pool.spawn(ClientStream::Plain(srv_stream), init, spec_ok)
             .map_err(|_| "spawn ok")?;
         let mut out1 = String::new();
         client_rx.read_to_string(&mut out1)?;
@@ -1543,7 +1539,7 @@ mod tests {
             error_event: "ai.error".into(),
         };
         pool.spawn(
-            srv_stream2,
+            ClientStream::Plain(srv_stream2),
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec(),
             spec_timeout,
         )
