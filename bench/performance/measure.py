@@ -17,8 +17,8 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 HERE = pathlib.Path(__file__).resolve().parent
-BINARY = ROOT / "build/bench-release/debug/mo"
-FLAGS = "-O2 -g -pthread"
+BINARY = ROOT / "target/release/mo"
+BUILD_CMD = ["cargo", "build", "--release", "--bin", "mo"]
 RUN_CASES = {
     "greet": "greet-sample",
     "wc": "sample-wc",
@@ -65,15 +65,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=9)
     parser.add_argument("--output", type=pathlib.Path, required=True)
+    parser.add_argument("--mo", type=pathlib.Path, default=None,
+                        help="measure an existing mo binary instead of running cargo build")
     args = parser.parse_args()
     if args.runs < 5:
         parser.error("--runs must be at least 5")
-    build = ["make", "-B", "-j4", "CC=gcc", "BUILD=build/bench-release",
-             f"DEBUG={FLAGS}", "all"]
-    subprocess.run(build, cwd=ROOT, stdout=sys.stderr, check=True)
+    if args.mo is not None:
+        binary = args.mo.resolve()
+        build = ["prebuilt", str(binary)]
+    else:
+        binary = BINARY
+        build = BUILD_CMD
+        subprocess.run(build, cwd=ROOT, stdout=sys.stderr, check=True)
     samples = sorted((ROOT / "examples").glob("*.mo"))
-    if len(samples) != 12:
-        raise RuntimeError(f"expected twelve samples, found {len(samples)}")
+    if len(samples) < 12:
+        raise RuntimeError(f"expected at least twelve samples, found {len(samples)}")
     jobs = []
     with tempfile.TemporaryDirectory(prefix="mo-bench-") as isolated:
         for sample in samples:
@@ -95,7 +101,7 @@ def main():
             jobs.append((program, "run", [program], ROOT, b"", expected))
         measurements = []
         for program, command, arguments, cwd, stdin, expected in jobs:
-            argv = [str(BINARY), command, *arguments]
+            argv = [str(binary), command, *arguments]
             measure(argv, cwd, stdin, expected)
             measurements.append({
                 "program": program, "command": command, "arguments": arguments[1:],
@@ -108,7 +114,7 @@ def main():
             for index in order:
                 program, command, arguments, cwd, stdin, expected = jobs[index]
                 measurements[index]["runs"].append(
-                    measure([str(BINARY), command, *arguments], cwd, stdin, expected))
+                    measure([str(binary), command, *arguments], cwd, stdin, expected))
         load_after = os.getloadavg()
     for row in measurements:
         walls = [run["wall_s"] for run in row["runs"]]
@@ -122,6 +128,12 @@ def main():
     cpu_model = next(line.split(":", 1)[1].strip() for line in cpu_info.splitlines()
                      if line.startswith("model name"))
     cgroup = pathlib.Path("/sys/fs/cgroup/cpu.max")
+    rustc_ver = subprocess.check_output(["rustc", "--version"], text=True).splitlines()[0]
+    cargo_ver = subprocess.check_output(["cargo", "--version"], text=True).splitlines()[0]
+    try:
+        binary_rel = str(binary.relative_to(ROOT))
+    except ValueError:
+        binary_rel = str(binary)
     result = {
         "recorded_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "commit": git("rev-parse", "HEAD"), "git_status": git("status", "--porcelain"),
@@ -131,10 +143,10 @@ def main():
                     "cpu_max": cgroup.read_text().strip() if cgroup.exists() else None,
                     "memory": pathlib.Path("/proc/meminfo").read_text().splitlines()[0],
                     "python": platform.python_version(),
-                    "compiler": subprocess.check_output(["gcc", "--version"], text=True)
-                    .splitlines()[0], "load_before": load_before, "load_after": load_after},
-        "build_command": build, "binary": str(BINARY.relative_to(ROOT)),
-        "binary_sha256": hashlib.sha256(BINARY.read_bytes()).hexdigest(),
+                    "compiler": f"{rustc_ver}; {cargo_ver}",
+                    "load_before": load_before, "load_after": load_after},
+        "build_command": build, "binary": binary_rel,
+        "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
         "source_sha256": {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest()
                           for path in [pathlib.Path(__file__).resolve(), *sorted(HERE.glob("*.mo"))]},
         "method": {"clock": "perf_counter_ns wall time around subprocess.run",

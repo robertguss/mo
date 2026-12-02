@@ -144,6 +144,57 @@ def validate(root, rows, rules):
                         f"{rule}: {name} has the wrong status for {field}"
     missing = rules.keys() - indexed.keys()
     assert not missing, f"reference rules with no entry: {', '.join(sorted(missing))}"
+    check_bidirectional_surfaces(root, rules)
+
+
+EXPERIMENTAL_MODULES = {"Display"}
+
+
+def check_bidirectional_surfaces(root, rules):
+    """Fail if any shipped CLI subcommand, grammar keyword token, or non-experimental stdlib module
+    is omitted from Reference v0.1, or if an EXPERIMENTAL_MODULES entry is already documented."""
+    cli_rs = root / "crates/mo-cli/src/cli.rs"
+    if cli_rs.is_file():
+        src = cli_rs.read_text(encoding="utf-8")
+        m = re.search(r"const ALL_COMMANDS:\s*&\[Command\]\s*=\s*&\[(.*?)\];", src, re.S)
+        assert m is not None, "could not parse ALL_COMMANDS from crates/mo-cli/src/cli.rs"
+        commands = [
+            re.sub(r"(?<!^)(?=[A-Z])", "-", name).lower()
+            for name in re.findall(r"Command::([A-Za-z]+)", m.group(1))
+        ]
+        sec_13_4 = " ".join(v for k, v in rules.items() if k.startswith("13.4/"))
+        for cmd in commands:
+            assert re.search(rf"`mo\s+{re.escape(cmd)}\b", sec_13_4) is not None, (
+                f"CLI command `mo {cmd}` is missing from Reference section 13.4"
+            )
+
+    grammar_y = root / "grammar/mo.y"
+    if grammar_y.is_file():
+        header = grammar_y.read_text(encoding="utf-8").split("\n%%\n", 1)[0]
+        b2 = rules.get("B/2", "")
+        assert b2, "missing Appendix B grammar rule B/2 in Reference"
+        non_keywords = {"NAME", "CHAR", "TEXT"}
+        for tok, kw in re.findall(r'^%token\s+([A-Z_]+)\s+"([a-z]+)"', header, re.M):
+            if tok in non_keywords:
+                continue
+            assert f'"{kw}"' in b2, (
+                f'grammar keyword "{kw}" ({tok}) in grammar/mo.y is missing from Reference Appendix B (B/2)'
+            )
+
+    lib_dir = root / "lib"
+    if lib_dir.is_dir() and any(k.startswith("14/") for k in rules):
+        sec_14 = " ".join(v for k, v in rules.items() if k.startswith("14/"))
+        for path in sorted(lib_dir.glob("*.mo")):
+            mod = "".join(part.capitalize() for part in path.stem.split("-"))
+            documented = re.search(rf"\b{re.escape(mod)}\b", sec_14) is not None
+            if mod in EXPERIMENTAL_MODULES:
+                assert not documented, (
+                    f"experimental module {mod} is now documented in section 14; remove from EXPERIMENTAL_MODULES"
+                )
+            else:
+                assert documented, (
+                    f"stdlib module {mod} ({path.relative_to(root)}) is not documented in Reference section 14"
+                )
 
 
 def main():

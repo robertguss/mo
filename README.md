@@ -199,21 +199,25 @@ Set up syntax highlighting and format-on-save for **Zed** or **Cursor / VS Code*
 
 | Command | What it does |
 | --- | --- |
-| `mo check FILE` | Whole-program type, ability, capability, and exhaustiveness check (`--json`, `--emit=core`, `--emit=bytecode`). |
-| `mo run FILE [ARGS...]` | Compile and run a `.mo` program—or load, verify, and run a compiled `.bc` bytecode file directly (`--root`, `--state-dir`). |
+| `mo check FILE` | Whole-program type, ability, capability, and exhaustiveness check (`--json`, `--emit=core`, `--emit=bytecode`, `--emit=symbols`). |
+| `mo run FILE [ARGS...]` | Compile and run a `.mo` or `.bc` program (`--root`, `--state-dir`), or confine it under `--sandbox` (`--read-only`, `--allow-hosts`, `--timeout`, `--max-work`, `--json`). |
 | `mo test FILE` | Run `examples`, `promise`s (with non-vacuity checks and shrinking), `test`s, and automatic `service`/`actor` recovery checks (`--mutants`, `--only`, `--in`, `--list`, `--json`). |
 | `mo format FILE...` | Canonical 100-column formatter (`--stdin` for editor integration). |
 | `mo fix FILE...` | Apply unambiguous single-fix compiler suggestions automatically. |
 | `mo emit FILE -o OUT.bc` | Compile and write portable, verified `MOBC` v0.3 bytecode. |
-| `mo install FILE` | Compile a `.mo` entry point to verified `.bc` and install an executable launcher onto `~/.local/bin`. |
-| `mo serve FILE` | Serve a declarative `api` server (`--bind`, `--port`, `--workers`, `--watch`, `--data`) or durable MCP `service` (`--port`, `--data`, `--admin-socket`). |
+| `mo install FILE` | Compile a `.mo` entry point to verified `.bc` and install an executable launcher onto `~/.local/bin` (`--app` requires `--features experimental-gui`). |
+| `mo serve FILE` | Serve a declarative `api` server (`--bind`, `--port`, `--workers`, `--watch`, `--data`, `--inspector`) or durable MCP `service` (`--port`, `--data`, `--admin-socket`). |
 | `mo diff [OLD] NEW` | Report capability authority, public/wire API, saved-state schema, and behavioral contract deltas against Git `HEAD` or `OLD`. |
 | `mo fetch` | Fetch a verified, mode-`0600` state or failure export (`.moex`) over `--admin-socket`. |
 | `mo push FILE` | Push a typed live upgrade (with optional migration) to a running `service` over `--admin-socket`. |
 | `mo rehearse` | Rehearse a candidate upgrade and migration offline against an exported state snapshot. |
 | `mo history DIR` | Inspect a stopped service data directory (snapshots, log tail, retained failures). |
-| `mo replay FILE` | Replay a captured failure offline with the exact inputs and budgets, and verify a candidate `--fix`. |
+| `mo replay FILE` | Replay a captured failure or `.motrace` offline with the exact inputs and budgets, and verify a candidate `--fix`. |
+| `mo rewind FILE.motrace` | Step deterministically through a recorded flight trace (`--step`, `--back`, `--watch-var`, `--inspect`, `--mcp`). |
 | `mo query FILE FN` | Run a pure Mo query function against live service state, an exported `.moex` artifact, or a captured failure. |
+| `mo deps [--update]` | Fetch and lock git dependencies declared in `mo.toml` into `.mo/deps/` and `mo.lock`. |
+| `mo mcp` | Serve compiler intelligence (`mo_check`, `mo_symbols`, `mo_type_at`, `mo_references`, ...) over MCP stdio. |
+| `mo lsp` | Serve diagnostics, hover, definitions, references, formatting, and quick fixes over LSP stdio. |
 | `mo guide` | Print the embedded build guide, or the full Language Reference with `--reference`. |
 
 ---

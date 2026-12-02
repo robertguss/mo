@@ -1,40 +1,35 @@
 {
-  "recorded_utc": "2026-10-24T11:56:47.772641+00:00",
-  "commit": "636876209f3f1a08f303faa78bb7789ba1fb31ff",
-  "git_status": "",
+  "recorded_utc": "2026-12-01T23:55:17.743224+00:00",
+  "commit": "04e806e2ccb363aa76f0c36beb9f4eafeddd2534",
+  "git_status": "M bench/performance/measure.py\n?? bench/performance/compare_baselines.py",
   "machine": {
-    "platform": "Linux-6.1.158+-x86_64-with-glibc2.36",
-    "cpu": "Intel(R) Xeon(R) Processor @ 2.60GHz",
-    "logical_cpus": 4,
-    "affinity_cpus": 4,
+    "platform": "Linux-6.12.115-x86_64-with-glibc2.39",
+    "cpu": "AMD EPYC 9554P 64-Core Processor",
+    "logical_cpus": 8,
+    "affinity_cpus": 8,
     "cpu_max": null,
-    "memory": "MemTotal:        8147608 kB",
-    "python": "3.11.6",
-    "compiler": "gcc (Debian 12.2.0-14+deb12u1) 12.2.0",
+    "memory": "MemTotal:       32854140 kB",
+    "python": "3.15.2",
+    "compiler": "rustc 1.97.1 (8bab26f4f 2026-07-14); cargo 1.97.1 (c980f4866 2026-06-30)",
     "load_before": [
-      1.11083984375,
-      0.98291015625,
-      0.482421875
+      0.990234375,
+      2.53515625,
+      2.26806640625
     ],
     "load_after": [
-      1.08544921875,
-      0.984375,
-      0.4912109375
+      1.07421875,
+      2.451171875,
+      2.24609375
     ]
   },
   "build_command": [
-    "make",
-    "-B",
-    "-j4",
-    "CC=gcc",
-    "BUILD=build/bench-release",
-    "DEBUG=-O2 -g -pthread",
-    "all"
+    "prebuilt",
+    "/home/exedev/.cache/mbx/targets/v1/ef526e4f8f74a0cd891396cae02de3a87d5eccc4562d917f2e007059017285a1/release/mo"
   ],
-  "binary": "build/bench-release/debug/mo",
-  "binary_sha256": "f253eed621ad35e751f80ac588f00e1d1c61d83e379e659dcb9394f3ab7766f6",
+  "binary": "/home/exedev/.cache/mbx/targets/v1/ef526e4f8f74a0cd891396cae02de3a87d5eccc4562d917f2e007059017285a1/release/mo",
+  "binary_sha256": "a9094e2e4439c78daaa401843ab7634bc03f98c09201c0646f28b98921a995a7",
   "source_sha256": {
-    "bench/performance/measure.py": "ee71d23af5a8b234cbb1f1be8fc306c46b4b69fd3ed6ce409f07caaf97d4d74a",
+    "bench/performance/measure.py": "4a4ca5392d0545dbf5453102fe0d1827179fd8d7d7a48207943dcb090bc5a8c2",
     "bench/performance/list-building.mo": "32bcdbddccc556f46807c8ed32abe1f79e419c206335d542087b45ecbd9ee3ff",
     "bench/performance/map-updates.mo": "76a7efba849267a6604a69c6879893a198aba6e92f7f17f691aa776e0aefd88b",
     "bench/performance/text-processing.mo": "2073a18a395174249181ea2c8151b3a12bbc522d63825224b1a4ea075079dd09"
@@ -59,54 +54,54 @@
       "expected_stdout": "",
       "runs": [
         {
-          "wall_s": 0.03313233,
-          "user_s": 0.024602999999999042,
-          "system_s": 0.008201000000000125
+          "wall_s": 0.028708419,
+          "user_s": 0.027679999999999927,
+          "system_s": 0.0
         },
         {
-          "wall_s": 0.032247847,
-          "user_s": 0.02796999999999983,
-          "system_s": 0.0039959999999998885
+          "wall_s": 0.028084713,
+          "user_s": 0.021630000000000038,
+          "system_s": 0.0036079999999998336
         },
         {
-          "wall_s": 0.032343064,
-          "user_s": 0.024024999999998187,
-          "system_s": 0.008008000000000237
+          "wall_s": 0.028418097,
+          "user_s": 0.021606000000000236,
+          "system_s": 0.0036010000000001874
         },
         {
-          "wall_s": 0.031730033,
-          "user_s": 0.01571299999999809,
-          "system_s": 0.015712999999999866
+          "wall_s": 0.030358372,
+          "user_s": 0.027302999999999855,
+          "system_s": 0.0
         },
         {
-          "wall_s": 0.031539441,
-          "user_s": 0.026811999999999614,
-          "system_s": 0.0044680000000001385
+          "wall_s": 0.027937854,
+          "user_s": 0.021268000000000953,
+          "system_s": 0.0035449999999999093
         },
         {
-          "wall_s": 0.031812866,
-          "user_s": 0.02365999999999957,
-          "system_s": 0.00788600000000006
+          "wall_s": 0.028131752,
+          "user_s": 0.01406799999999997,
+          "system_s": 0.010550999999999977
         },
         {
-          "wall_s": 0.031367415,
-          "user_s": 0.01331800000000527,
-          "system_s": 0.017757000000000023
+          "wall_s": 0.028328475,
+          "user_s": 0.017395999999999745,
+          "system_s": 0.007016999999999829
         },
         {
-          "wall_s": 0.031850667,
-          "user_s": 0.027651999999996235,
-          "system_s": 0.003950000000000564
+          "wall_s": 0.028612086,
+          "user_s": 0.0228900000000003,
+          "system_s": 0.0038290000000000823
         },
         {
-          "wall_s": 0.032373382,
-          "user_s": 0.02408900000000358,
-          "system_s": 0.00802999999999976
+          "wall_s": 0.02872202,
+          "user_s": 0.0223949999999995,
+          "system_s": 0.0036969999999998393
         }
       ],
-      "median_s": 0.031850667,
-      "min_s": 0.031367415,
-      "max_s": 0.03313233
+      "median_s": 0.028418097,
+      "min_s": 0.027937854,
+      "max_s": 0.030358372
     },
     {
       "program": "examples/account.mo",
@@ -114,57 +109,173 @@
       "arguments": [],
       "cwd": ".",
       "stdin": "",
-      "expected_stdout": "passed Account.deposit.promise.1  examples/account.mo:34:3\npassed Account.deposit.example.1  examples/account.mo:41:5\npassed Account.deposit.example.2  examples/account.mo:42:5\npassed Account.deposit.example.3  examples/account.mo:43:5\npassed Account.deposit.example.4  examples/account.mo:44:5\npassed Account.withdraw.promise.1  examples/account.mo:54:3\npassed Account.withdraw.promise.2  examples/account.mo:60:3\npassed Account.withdraw.example.1  examples/account.mo:67:5\npassed Account.withdraw.example.2  examples/account.mo:68:5\npassed Account.withdraw.example.3  examples/account.mo:69:5\npassed Account.withdraw.example.4  examples/account.mo:70:5\npassed Account.transfer.promise.1  examples/account.mo:81:3\npassed Account.transfer.example.1  examples/account.mo:89:5\npassed Account.transfer.example.2  examples/account.mo:90:5\npassed Account.test.1  examples/account.mo:106:1\npassed Account.test.2  examples/account.mo:111:1\n16 passed, 0 failed, 0 stopped\n",
+      "expected_stdout": "passed Account.open.example.1  examples/account.mo:23:5\npassed Account.deposit.promise.1  examples/account.mo:38:3\npassed Account.deposit.example.1  examples/account.mo:43:5\npassed Account.deposit.example.2  examples/account.mo:44:5\npassed Account.deposit.example.3  examples/account.mo:45:5\npassed Account.deposit.example.4  examples/account.mo:46:5\npassed Account.deposit.example.5  examples/account.mo:47:5\npassed Account.deposit.example.6  examples/account.mo:48:5\npassed Account.withdraw.promise.1  examples/account.mo:58:3\npassed Account.withdraw.example.1  examples/account.mo:64:5\npassed Account.withdraw.example.2  examples/account.mo:65:5\npassed Account.withdraw.example.3  examples/account.mo:66:5\npassed Account.withdraw.example.4  examples/account.mo:67:5\npassed Account.withdraw.example.5  examples/account.mo:68:5\npassed Account.withdraw.example.6  examples/account.mo:69:5\npassed Account.transfer.promise.1  examples/account.mo:80:3\npassed Account.transfer.example.1  examples/account.mo:86:5\npassed Account.transfer.example.2  examples/account.mo:87:5\npassed Account.test.1  examples/account.mo:103:1\npassed Account.test.2  examples/account.mo:108:1\n20 passed, 0 failed, 0 stopped\n",
       "runs": [
         {
-          "wall_s": 0.043574639,
-          "user_s": 0.03546800000000161,
-          "system_s": 0.007881999999999945
+          "wall_s": 0.056907152,
+          "user_s": 0.06524299999999994,
+          "system_s": 0.007674999999999987
         },
         {
-          "wall_s": 0.046025328,
-          "user_s": 0.03817799999999849,
-          "system_s": 0.007635000000000058
+          "wall_s": 0.057312224,
+          "user_s": 0.053582999999999714,
+          "system_s": 0.017864000000000102
         },
         {
-          "wall_s": 0.042803336,
-          "user_s": 0.038629000000000246,
-          "system_s": 0.003867000000000065
+          "wall_s": 0.058098143,
+          "user_s": 0.0761630000000002,
+          "system_s": 0.0034849999999999604
         },
         {
-          "wall_s": 0.042056496,
-          "user_s": 0.030409999999996273,
-          "system_s": 0.011403999999999748
+          "wall_s": 0.057252235,
+          "user_s": 0.06827299999999958,
+          "system_s": 0.006836000000000064
         },
         {
-          "wall_s": 0.041611404,
-          "user_s": 0.037195000000004086,
-          "system_s": 0.004132999999999942
+          "wall_s": 0.06565775,
+          "user_s": 0.0788189999999993,
+          "system_s": 0.011726000000000125
         },
         {
-          "wall_s": 0.041740484,
-          "user_s": 0.02643199999999979,
-          "system_s": 0.015104000000000006
+          "wall_s": 0.059445355,
+          "user_s": 0.052224999999999966,
+          "system_s": 0.014864999999999906
         },
         {
-          "wall_s": 0.04193055,
-          "user_s": 0.041612999999998124,
-          "system_s": 0.0
+          "wall_s": 0.056682787,
+          "user_s": 0.06701299999999932,
+          "system_s": 0.010555000000000092
         },
         {
-          "wall_s": 0.041735602,
-          "user_s": 0.037322000000003186,
-          "system_s": 0.004146999999999679
+          "wall_s": 0.057415267,
+          "user_s": 0.06623800000000024,
+          "system_s": 0.010470999999999897
         },
         {
-          "wall_s": 0.042180959,
-          "user_s": 0.030506000000002587,
-          "system_s": 0.011440000000000339
+          "wall_s": 0.058586477,
+          "user_s": 0.058859999999999246,
+          "system_s": 0.020817000000000085
         }
       ],
-      "median_s": 0.042056496,
-      "min_s": 0.041611404,
-      "max_s": 0.046025328
+      "median_s": 0.057415267,
+      "min_s": 0.056682787,
+      "max_s": 0.06565775
+    },
+    {
+      "program": "examples/desktop-counter.mo",
+      "command": "check",
+      "arguments": [],
+      "cwd": ".",
+      "stdin": "",
+      "expected_stdout": "",
+      "runs": [
+        {
+          "wall_s": 0.040323177,
+          "user_s": 0.01975400000000005,
+          "system_s": 0.019755000000000023
+        },
+        {
+          "wall_s": 0.042741562,
+          "user_s": 0.033952000000000204,
+          "system_s": 0.007533000000000012
+        },
+        {
+          "wall_s": 0.040615301,
+          "user_s": 0.030846999999999625,
+          "system_s": 0.007711999999999941
+        },
+        {
+          "wall_s": 0.039832777,
+          "user_s": 0.02817100000000039,
+          "system_s": 0.008048999999999973
+        },
+        {
+          "wall_s": 0.042746899,
+          "user_s": 0.02352699999999963,
+          "system_s": 0.01568399999999981
+        },
+        {
+          "wall_s": 0.040012925,
+          "user_s": 0.02896700000000152,
+          "system_s": 0.007249000000000283
+        },
+        {
+          "wall_s": 0.040430246,
+          "user_s": 0.03554800000000036,
+          "system_s": 0.003949000000000424
+        },
+        {
+          "wall_s": 0.041185798,
+          "user_s": 0.026127000000000677,
+          "system_s": 0.011208000000000329
+        },
+        {
+          "wall_s": 0.040725004,
+          "user_s": 0.030986999999999654,
+          "system_s": 0.00774000000000008
+        }
+      ],
+      "median_s": 0.040615301,
+      "min_s": 0.039832777,
+      "max_s": 0.042746899
+    },
+    {
+      "program": "examples/desktop-counter.mo",
+      "command": "test",
+      "arguments": [],
+      "cwd": ".",
+      "stdin": "",
+      "expected_stdout": "passed DesktopCounter.test.1  examples/desktop-counter.mo:258:1\n1 passed, 0 failed, 0 stopped\n",
+      "runs": [
+        {
+          "wall_s": 0.120095,
+          "user_s": 0.09443999999999986,
+          "system_s": 0.02363399999999999
+        },
+        {
+          "wall_s": 0.127401593,
+          "user_s": 0.10927699999999962,
+          "system_s": 0.01675699999999991
+        },
+        {
+          "wall_s": 0.119606664,
+          "user_s": 0.0843790000000002,
+          "system_s": 0.031220000000000026
+        },
+        {
+          "wall_s": 0.119336452,
+          "user_s": 0.08472599999999986,
+          "system_s": 0.032340000000000035
+        },
+        {
+          "wall_s": 0.123337571,
+          "user_s": 0.0940600000000007,
+          "system_s": 0.020534000000000052
+        },
+        {
+          "wall_s": 0.116182482,
+          "user_s": 0.08995199999999848,
+          "system_s": 0.023471999999999937
+        },
+        {
+          "wall_s": 0.115907684,
+          "user_s": 0.08534000000000042,
+          "system_s": 0.02713499999999991
+        },
+        {
+          "wall_s": 0.117233455,
+          "user_s": 0.09192,
+          "system_s": 0.024070000000000036
+        },
+        {
+          "wall_s": 0.123831563,
+          "user_s": 0.08435300000000012,
+          "system_s": 0.03512000000000004
+        }
+      ],
+      "median_s": 0.119606664,
+      "min_s": 0.115907684,
+      "max_s": 0.127401593
     },
     {
       "program": "examples/expenses.mo",
@@ -175,54 +286,54 @@
       "expected_stdout": "",
       "runs": [
         {
-          "wall_s": 0.020830988,
-          "user_s": 0.008196999999999122,
-          "system_s": 0.012278000000000011
+          "wall_s": 0.029826381,
+          "user_s": 0.010693000000000286,
+          "system_s": 0.017793999999999977
         },
         {
-          "wall_s": 0.02037277,
-          "user_s": 0.016104000000002117,
-          "system_s": 0.004026000000000085
+          "wall_s": 0.028974215,
+          "user_s": 0.014752000000000542,
+          "system_s": 0.011063999999999963
         },
         {
-          "wall_s": 0.021550084,
-          "user_s": 0.008505000000003093,
-          "system_s": 0.012757999999999825
+          "wall_s": 0.029181172,
+          "user_s": 0.02258199999999988,
+          "system_s": 0.003766999999999854
         },
         {
-          "wall_s": 0.021433037,
-          "user_s": 0.012703000000001907,
-          "system_s": 0.008469000000000282
+          "wall_s": 0.029802115,
+          "user_s": 0.01483999999999952,
+          "system_s": 0.01465200000000011
         },
         {
-          "wall_s": 0.019608503,
-          "user_s": 0.019323999999997454,
+          "wall_s": 0.029218197,
+          "user_s": 0.020763999999999783,
+          "system_s": 0.006921000000000177
+        },
+        {
+          "wall_s": 0.028621251,
+          "user_s": 0.025011000000001005,
           "system_s": 0.0
         },
         {
-          "wall_s": 0.019677599,
-          "user_s": 0.015551000000002091,
-          "system_s": 0.0038879999999998915
+          "wall_s": 0.029002646,
+          "user_s": 0.027137999999998996,
+          "system_s": 0.0
         },
         {
-          "wall_s": 0.0201345,
-          "user_s": 0.015870999999997082,
-          "system_s": 0.0039679999999999715
+          "wall_s": 0.029225808,
+          "user_s": 0.015824999999999534,
+          "system_s": 0.011968999999999674
         },
         {
-          "wall_s": 0.020960346,
-          "user_s": 0.016470999999995684,
-          "system_s": 0.004118000000000066
-        },
-        {
-          "wall_s": 0.022720815,
-          "user_s": 0.013486000000000331,
-          "system_s": 0.008989999999999831
+          "wall_s": 0.029756337,
+          "user_s": 0.014960000000000306,
+          "system_s": 0.011218999999999646
         }
       ],
-      "median_s": 0.020830988,
-      "min_s": 0.019608503,
-      "max_s": 0.022720815
+      "median_s": 0.029218197,
+      "min_s": 0.028621251,
+      "max_s": 0.029826381
     },
     {
       "program": "examples/expenses.mo",
@@ -230,57 +341,57 @@
       "arguments": [],
       "cwd": ".",
       "stdin": "",
-      "expected_stdout": "passed Expenses.parse_line.example.1  examples/expenses.mo:31:5\npassed Expenses.parse_line.example.2  examples/expenses.mo:32:5\npassed Expenses.parse_line.example.3  examples/expenses.mo:33:5\npassed Expenses.parse_line.example.4  examples/expenses.mo:34:5\npassed Expenses.parse_line.example.5  examples/expenses.mo:35:5\npassed Expenses.totals.example.1  examples/expenses.mo:51:5\npassed Expenses.totals.example.2  examples/expenses.mo:52:5\npassed Expenses.layout.example.1  examples/expenses.mo:65:5\npassed Expenses.test.1  examples/expenses.mo:120:1\n9 passed, 0 failed, 0 stopped\n",
+      "expected_stdout": "passed Expenses.parse_line.example.1  examples/expenses.mo:31:5\npassed Expenses.parse_line.example.2  examples/expenses.mo:32:5\npassed Expenses.parse_line.example.3  examples/expenses.mo:33:5\npassed Expenses.parse_line.example.4  examples/expenses.mo:34:5\npassed Expenses.parse_line.example.5  examples/expenses.mo:35:5\npassed Expenses.totals.example.1  examples/expenses.mo:51:5\npassed Expenses.totals.example.2  examples/expenses.mo:52:5\npassed Expenses.layout.example.1  examples/expenses.mo:65:5\npassed Expenses.test.1  examples/expenses.mo:120:1\npassed Expenses.test.2  examples/expenses.mo:129:1\n10 passed, 0 failed, 0 stopped\n",
       "runs": [
         {
-          "wall_s": 0.037551484,
-          "user_s": 0.03314500000000109,
-          "system_s": 0.0041439999999999255
+          "wall_s": 0.061086526,
+          "user_s": 0.057280999999999915,
+          "system_s": 0.012906000000000029
         },
         {
-          "wall_s": 0.035423083,
-          "user_s": 0.02345899999999901,
-          "system_s": 0.011730000000000018
+          "wall_s": 0.054042603,
+          "user_s": 0.06723299999999988,
+          "system_s": 0.0
         },
         {
-          "wall_s": 0.035742999,
-          "user_s": 0.026548999999999268,
-          "system_s": 0.008850000000000247
+          "wall_s": 0.058375694,
+          "user_s": 0.04999600000000015,
+          "system_s": 0.020957000000000114
         },
         {
-          "wall_s": 0.034807205,
-          "user_s": 0.019212000000003115,
-          "system_s": 0.015368999999999744
+          "wall_s": 0.052924701,
+          "user_s": 0.03729700000000058,
+          "system_s": 0.021723999999999855
         },
         {
-          "wall_s": 0.034560208,
-          "user_s": 0.03007300000000157,
-          "system_s": 0.004297000000000217
+          "wall_s": 0.060834971,
+          "user_s": 0.04670699999999961,
+          "system_s": 0.009344999999999715
         },
         {
-          "wall_s": 0.035592868,
-          "user_s": 0.023575999999998487,
-          "system_s": 0.011788000000000132
+          "wall_s": 0.051478511,
+          "user_s": 0.0463679999999993,
+          "system_s": 0.008696999999999733
         },
         {
-          "wall_s": 0.034068878,
-          "user_s": 0.011284000000003402,
-          "system_s": 0.02256199999999975
+          "wall_s": 0.052441603,
+          "user_s": 0.04403899999999972,
+          "system_s": 0.004892999999999592
         },
         {
-          "wall_s": 0.034941824,
-          "user_s": 0.026022000000004653,
-          "system_s": 0.00867400000000007
+          "wall_s": 0.052168135,
+          "user_s": 0.06724799999999931,
+          "system_s": 0.0036730000000000373
         },
         {
-          "wall_s": 0.036100494,
-          "user_s": 0.019937999999996237,
-          "system_s": 0.01595000000000013
+          "wall_s": 0.05217125,
+          "user_s": 0.06448100000000068,
+          "system_s": 0.007592000000000265
         }
       ],
-      "median_s": 0.035423083,
-      "min_s": 0.034068878,
-      "max_s": 0.037551484
+      "median_s": 0.052924701,
+      "min_s": 0.051478511,
+      "max_s": 0.061086526
     },
     {
       "program": "examples/expenses.mo",
@@ -293,54 +404,54 @@
       "expected_stdout": "rent  900.00\nfood   15.50\nfun     3.50\n",
       "runs": [
         {
-          "wall_s": 0.036180109,
-          "user_s": 0.027896999999999395,
-          "system_s": 0.007970000000000033
+          "wall_s": 0.05079834,
+          "user_s": 0.038097999999999965,
+          "system_s": 0.008389999999999953
         },
         {
-          "wall_s": 0.035553888,
-          "user_s": 0.030809999999998894,
-          "system_s": 0.004402999999999935
+          "wall_s": 0.047950265,
+          "user_s": 0.03716199999999947,
+          "system_s": 0.007457000000000047
         },
         {
-          "wall_s": 0.036584416,
-          "user_s": 0.02826199999999801,
-          "system_s": 0.008073999999999693
+          "wall_s": 0.047977306,
+          "user_s": 0.03963200000000011,
+          "system_s": 0.007925999999999878
         },
         {
-          "wall_s": 0.03424623,
-          "user_s": 0.021194000000001267,
-          "system_s": 0.012716000000000172
+          "wall_s": 0.047810327,
+          "user_s": 0.043083999999999456,
+          "system_s": 0.003921000000000063
         },
         {
-          "wall_s": 0.034748168,
-          "user_s": 0.023020999999999958,
-          "system_s": 0.01150999999999991
+          "wall_s": 0.050168504,
+          "user_s": 0.04026100000000099,
+          "system_s": 0.00805200000000017
         },
         {
-          "wall_s": 0.037264318,
-          "user_s": 0.02876399999999535,
-          "system_s": 0.008217999999999837
+          "wall_s": 0.049118672,
+          "user_s": 0.04216000000000086,
+          "system_s": 0.00387000000000004
         },
         {
-          "wall_s": 0.033760959,
-          "user_s": 0.029319000000000983,
-          "system_s": 0.00418900000000022
+          "wall_s": 0.049428994,
+          "user_s": 0.03792699999999982,
+          "system_s": 0.007709000000000188
         },
         {
-          "wall_s": 0.034173532,
-          "user_s": 0.01695599999999331,
-          "system_s": 0.016955999999999527
+          "wall_s": 0.053325347,
+          "user_s": 0.03837400000000102,
+          "system_s": 0.011573000000000278
         },
         {
-          "wall_s": 0.034708296,
-          "user_s": 0.02682500000000232,
-          "system_s": 0.007664999999999367
+          "wall_s": 0.048118525,
+          "user_s": 0.02996699999999919,
+          "system_s": 0.014949999999999797
         }
       ],
-      "median_s": 0.034748168,
-      "min_s": 0.033760959,
-      "max_s": 0.037264318
+      "median_s": 0.049118672,
+      "min_s": 0.047810327,
+      "max_s": 0.053325347
     },
     {
       "program": "examples/find.mo",
@@ -351,54 +462,54 @@
       "expected_stdout": "",
       "runs": [
         {
-          "wall_s": 0.020613645,
-          "user_s": 0.016282000000000352,
-          "system_s": 0.004070999999999936
+          "wall_s": 0.028159634,
+          "user_s": 0.026772000000000018,
+          "system_s": 0.0
         },
         {
-          "wall_s": 0.021140405,
-          "user_s": 0.016719000000001927,
-          "system_s": 0.0041799999999998505
+          "wall_s": 0.029745933,
+          "user_s": 0.016013000000000055,
+          "system_s": 0.009608000000000061
         },
         {
-          "wall_s": 0.019473744,
-          "user_s": 0.011473999999999762,
-          "system_s": 0.007681000000000271
+          "wall_s": 0.028821599,
+          "user_s": 0.01529999999999987,
+          "system_s": 0.011475000000000124
         },
         {
-          "wall_s": 0.019380395,
-          "user_s": 0.014293999999999585,
-          "system_s": 0.004764999999999908
+          "wall_s": 0.028495333,
+          "user_s": 0.02661099999999994,
+          "system_s": 0.0
         },
         {
-          "wall_s": 0.01901761,
-          "user_s": 0.01125199999999893,
-          "system_s": 0.00750099999999998
+          "wall_s": 0.028078944,
+          "user_s": 0.017663999999999902,
+          "system_s": 0.007064999999999877
         },
         {
-          "wall_s": 0.019179274,
-          "user_s": 0.015149000000000967,
-          "system_s": 0.0037880000000001246
+          "wall_s": 0.028432239,
+          "user_s": 0.018610999999999933,
+          "system_s": 0.007445000000000146
         },
         {
-          "wall_s": 0.019103645,
-          "user_s": 0.015103999999993789,
-          "system_s": 0.0037760000000002236
+          "wall_s": 0.03140612,
+          "user_s": 0.017419000000000295,
+          "system_s": 0.008782000000000068
         },
         {
-          "wall_s": 0.019219906,
-          "user_s": 0.015150000000005548,
-          "system_s": 0.0037880000000001246
+          "wall_s": 0.028530605,
+          "user_s": 0.0148539999999997,
+          "system_s": 0.011105999999999838
         },
         {
-          "wall_s": 0.018995288,
-          "user_s": 0.011234999999999218,
-          "system_s": 0.007490000000000663
+          "wall_s": 0.031464967,
+          "user_s": 0.02458700000000036,
+          "system_s": 0.003566999999999876
         }
       ],
-      "median_s": 0.019219906,
-      "min_s": 0.018995288,
-      "max_s": 0.021140405
+      "median_s": 0.028530605,
+      "min_s": 0.028078944,
+      "max_s": 0.031464967
     },
     {
       "program": "examples/find.mo",
@@ -406,57 +517,57 @@
       "arguments": [],
       "cwd": ".",
       "stdin": "",
-      "expected_stdout": "passed Find.parse_args.example.1  examples/find.mo:35:5\npassed Find.parse_args.example.2  examples/find.mo:36:5\npassed Find.parse_args.example.3  examples/find.mo:38:5\npassed Find.parse_args.example.4  examples/find.mo:39:5\npassed Find.parse_args.example.5  examples/find.mo:40:5\npassed Find.matches.example.1  examples/find.mo:70:5\npassed Find.matches.example.2  examples/find.mo:71:5\npassed Find.test.1  examples/find.mo:121:1\npassed Find.test.2  examples/find.mo:128:1\n9 passed, 0 failed, 0 stopped\n",
+      "expected_stdout": "passed Find.parse_args.example.1  examples/find.mo:35:5\npassed Find.parse_args.example.2  examples/find.mo:36:5\npassed Find.parse_args.example.3  examples/find.mo:38:5\npassed Find.parse_args.example.4  examples/find.mo:39:5\npassed Find.parse_args.example.5  examples/find.mo:40:5\npassed Find.matches.example.1  examples/find.mo:70:5\npassed Find.matches.example.2  examples/find.mo:71:5\npassed Find.test.1  examples/find.mo:121:1\npassed Find.test.2  examples/find.mo:128:1\npassed Find.test.3  examples/find.mo:134:1\n10 passed, 0 failed, 0 stopped\n",
       "runs": [
         {
-          "wall_s": 0.03305781,
-          "user_s": 0.02870799999999818,
-          "system_s": 0.004101000000000132
+          "wall_s": 0.056688316,
+          "user_s": 0.05741799999999997,
+          "system_s": 0.011591000000000018
         },
         {
-          "wall_s": 0.032917937,
-          "user_s": 0.028572000000000486,
-          "system_s": 0.0040879999999998695
+          "wall_s": 0.05307879,
+          "user_s": 0.06114700000000006,
+          "system_s": 0.0034080000000000776
         },
         {
-          "wall_s": 0.03346675,
-          "user_s": 0.029088000000001557,
-          "system_s": 0.004154999999999909
+          "wall_s": 0.050790738,
+          "user_s": 0.04877100000000034,
+          "system_s": 0.017490999999999923
         },
         {
-          "wall_s": 0.033562208,
-          "user_s": 0.02593899999999394,
-          "system_s": 0.0074110000000002785
+          "wall_s": 0.051428337,
+          "user_s": 0.05210300000000068,
+          "system_s": 0.0138370000000001
         },
         {
-          "wall_s": 0.032387507,
-          "user_s": 0.024112000000002354,
-          "system_s": 0.00803799999999999
+          "wall_s": 0.050948503,
+          "user_s": 0.029517000000000237,
+          "system_s": 0.021468000000000043
         },
         {
-          "wall_s": 0.034341065,
-          "user_s": 0.03414400000000484,
-          "system_s": 0.0
+          "wall_s": 0.051019258,
+          "user_s": 0.030846000000000373,
+          "system_s": 0.027800000000000047
         },
         {
-          "wall_s": 0.032264922,
-          "user_s": 0.02401200000000614,
-          "system_s": 0.008003999999999678
+          "wall_s": 0.049017321,
+          "user_s": 0.05075800000000008,
+          "system_s": 0.00952900000000012
         },
         {
-          "wall_s": 0.034256384,
-          "user_s": 0.02974400000000088,
-          "system_s": 0.004249000000000613
+          "wall_s": 0.049660437,
+          "user_s": 0.030419000000000196,
+          "system_s": 0.024823999999999735
         },
         {
-          "wall_s": 0.032511282,
-          "user_s": 0.024260999999995647,
-          "system_s": 0.008085999999999594
+          "wall_s": 0.05416206,
+          "user_s": 0.057781000000000304,
+          "system_s": 0.013826000000000338
         }
       ],
-      "median_s": 0.03305781,
-      "min_s": 0.032264922,
-      "max_s": 0.034341065
+      "median_s": 0.051019258,
+      "min_s": 0.049017321,
+      "max_s": 0.056688316
     },
     {
       "program": "examples/find.mo",
@@ -470,54 +581,54 @@
       "expected_stdout": "tests/golden/sample-find/data/pets.txt:1: A cat sat.\ntests/golden/sample-find/data/pets.txt:4: catalog\n",
       "runs": [
         {
-          "wall_s": 0.038505723,
-          "user_s": 0.030561999999999756,
-          "system_s": 0.007635999999999976
+          "wall_s": 0.046990419,
+          "user_s": 0.03735199999999983,
+          "system_s": 0.007670999999999983
         },
         {
-          "wall_s": 0.032736096,
-          "user_s": 0.02437799999999868,
-          "system_s": 0.0081260000000003
+          "wall_s": 0.045101129,
+          "user_s": 0.03620200000000029,
+          "system_s": 0.008044999999999969
         },
         {
-          "wall_s": 0.032253878,
-          "user_s": 0.01596800000000087,
-          "system_s": 0.015991999999999784
+          "wall_s": 0.046832553,
+          "user_s": 0.043535999999999575,
+          "system_s": 0.0
         },
         {
-          "wall_s": 0.033239519,
-          "user_s": 0.02470800000000395,
-          "system_s": 0.008253999999999984
+          "wall_s": 0.046306261,
+          "user_s": 0.026343999999999923,
+          "system_s": 0.018821999999999894
         },
         {
-          "wall_s": 0.033229023,
-          "user_s": 0.02062199999999592,
-          "system_s": 0.01237300000000019
+          "wall_s": 0.045368778,
+          "user_s": 0.031003999999999365,
+          "system_s": 0.011626000000000136
         },
         {
-          "wall_s": 0.031584502,
-          "user_s": 0.027429999999995403,
-          "system_s": 0.003918000000000088
+          "wall_s": 0.044435119,
+          "user_s": 0.03438300000000005,
+          "system_s": 0.007641000000000009
         },
         {
-          "wall_s": 0.032246399,
-          "user_s": 0.028008999999997286,
-          "system_s": 0.004001000000000143
+          "wall_s": 0.045150382,
+          "user_s": 0.028211999999999904,
+          "system_s": 0.01607499999999984
         },
         {
-          "wall_s": 0.032709149,
-          "user_s": 0.01803099999999347,
-          "system_s": 0.014394999999999492
+          "wall_s": 0.045697897,
+          "user_s": 0.027896000000000143,
+          "system_s": 0.013990000000000169
         },
         {
-          "wall_s": 0.032172024,
-          "user_s": 0.023958000000000368,
-          "system_s": 0.007990000000000386
+          "wall_s": 0.045959064,
+          "user_s": 0.03943899999999978,
+          "system_s": 0.003956000000000071
         }
       ],
-      "median_s": 0.032709149,
-      "min_s": 0.031584502,
-      "max_s": 0.038505723
+      "median_s": 0.045697897,
+      "min_s": 0.044435119,
+      "max_s": 0.046990419
     },
     {
       "program": "examples/greet.mo",
@@ -528,54 +639,54 @@
       "expected_stdout": "",
       "runs": [
         {
-          "wall_s": 0.026853352,
-          "user_s": 0.015147000000002464,
-          "system_s": 0.011359999999999815
+          "wall_s": 0.027036483,
+          "user_s": 0.019975000000000076,
+          "system_s": 0.003354999999999997
         },
         {
-          "wall_s": 0.018369567,
-          "user_s": 0.014486000000001553,
-          "system_s": 0.0036209999999998743
-        },
-        {
-          "wall_s": 0.018283486,
-          "user_s": 0.013521999999998258,
-          "system_s": 0.0045079999999999565
-        },
-        {
-          "wall_s": 0.017974931,
-          "user_s": 0.010626000000002023,
-          "system_s": 0.007083999999999868
-        },
-        {
-          "wall_s": 0.017489026,
-          "user_s": 0.006901000000006263,
-          "system_s": 0.010350999999999999
-        },
-        {
-          "wall_s": 0.017608409,
-          "user_s": 0.010398999999999603,
-          "system_s": 0.006933000000000078
-        },
-        {
-          "wall_s": 0.017387221,
-          "user_s": 0.012844000000001188,
-          "system_s": 0.004281000000000201
-        },
-        {
-          "wall_s": 0.017568193,
-          "user_s": 0.017267000000003918,
+          "wall_s": 0.027335699,
+          "user_s": 0.023081999999999603,
           "system_s": 0.0
         },
         {
-          "wall_s": 0.018535139,
-          "user_s": 0.01362200000000513,
-          "system_s": 0.004540999999999684
+          "wall_s": 0.031161286,
+          "user_s": 0.018994000000000177,
+          "system_s": 0.007626000000000133
+        },
+        {
+          "wall_s": 0.027043884,
+          "user_s": 0.011803999999999704,
+          "system_s": 0.011723999999999846
+        },
+        {
+          "wall_s": 0.026949565,
+          "user_s": 0.02025199999999927,
+          "system_s": 0.0040719999999998535
+        },
+        {
+          "wall_s": 0.026393218,
+          "user_s": 0.015946999999998823,
+          "system_s": 0.007972999999999786
+        },
+        {
+          "wall_s": 0.026568908,
+          "user_s": 0.016158000000000783,
+          "system_s": 0.006441000000000141
+        },
+        {
+          "wall_s": 0.026941392,
+          "user_s": 0.02030500000000046,
+          "system_s": 0.0041120000000001156
+        },
+        {
+          "wall_s": 0.028902979,
+          "user_s": 0.020383999999999958,
+          "system_s": 0.008178000000000019
         }
       ],
-      "median_s": 0.017974931,
-      "min_s": 0.017387221,
-      "max_s": 0.026853352
+      "median_s": 0.027036483,
+      "min_s": 0.026393218,
+      "max_s": 0.031161286
     },
     {
       "program": "examples/greet.mo",
@@ -586,54 +697,54 @@
       "expected_stdout": "passed Greet.greeting.example.1  examples/greet.mo:6:5\npassed Greet.greeting.example.2  examples/greet.mo:7:5\npassed Greet.test.1  examples/greet.mo:17:1\n3 passed, 0 failed, 0 stopped\n",
       "runs": [
         {
-          "wall_s": 0.0332168,
-          "user_s": 0.028811999999998505,
-          "system_s": 0.004116000000000231
+          "wall_s": 0.044647335,
+          "user_s": 0.036899000000000015,
+          "system_s": 0.007394000000000012
         },
         {
-          "wall_s": 0.028491373,
-          "user_s": 0.02422599999999875,
-          "system_s": 0.004037999999999986
+          "wall_s": 0.045235569,
+          "user_s": 0.02442000000000011,
+          "system_s": 0.017441999999999958
         },
         {
-          "wall_s": 0.02798057,
-          "user_s": 0.02379499999999979,
-          "system_s": 0.003964999999999996
+          "wall_s": 0.049017402,
+          "user_s": 0.040283999999999764,
+          "system_s": 0.007319999999999993
         },
         {
-          "wall_s": 0.02821426,
-          "user_s": 0.027935999999996852,
-          "system_s": 0.0
+          "wall_s": 0.045654693,
+          "user_s": 0.03661699999999968,
+          "system_s": 0.006800000000000139
         },
         {
-          "wall_s": 0.027564567,
-          "user_s": 0.019548999999997818,
-          "system_s": 0.007819999999999716
+          "wall_s": 0.043643102,
+          "user_s": 0.03155000000000108,
+          "system_s": 0.010502000000000233
         },
         {
-          "wall_s": 0.02730152,
-          "user_s": 0.022561000000003162,
-          "system_s": 0.004513999999999907
+          "wall_s": 0.043704303,
+          "user_s": 0.03778600000000054,
+          "system_s": 0.003435000000000077
         },
         {
-          "wall_s": 0.027976947,
-          "user_s": 0.02777499999999833,
-          "system_s": 0.0
+          "wall_s": 0.044168924,
+          "user_s": 0.024303999999998993,
+          "system_s": 0.017360000000000042
         },
         {
-          "wall_s": 0.028945273,
-          "user_s": 0.016379999999998063,
-          "system_s": 0.012285000000000323
+          "wall_s": 0.044593505,
+          "user_s": 0.035790999999999684,
+          "system_s": 0.007172999999999874
         },
         {
-          "wall_s": 0.028336789,
-          "user_s": 0.016051999999994848,
-          "system_s": 0.012038999999999689
+          "wall_s": 0.044689167,
+          "user_s": 0.03198599999999985,
+          "system_s": 0.010656999999999694
         }
       ],
-      "median_s": 0.02821426,
-      "min_s": 0.02730152,
-      "max_s": 0.0332168
+      "median_s": 0.044647335,
+      "min_s": 0.043643102,
+      "max_s": 0.049017402
     },
     {
       "program": "examples/greet.mo",
@@ -644,54 +755,54 @@
       "expected_stdout": "Hello, world!\n",
       "runs": [
         {
-          "wall_s": 0.02831909,
-          "user_s": 0.016056999999999988,
-          "system_s": 0.012041999999999886
+          "wall_s": 0.041373128,
+          "user_s": 0.03189200000000003,
+          "system_s": 0.00804100000000002
         },
         {
-          "wall_s": 0.028568362,
-          "user_s": 0.028321000000001817,
+          "wall_s": 0.041626826,
+          "user_s": 0.03483400000000003,
+          "system_s": 0.0038719999999999866
+        },
+        {
+          "wall_s": 0.041828835,
+          "user_s": 0.03673100000000051,
+          "system_s": 0.004081000000000001
+        },
+        {
+          "wall_s": 0.04195272,
+          "user_s": 0.039988000000000135,
           "system_s": 0.0
         },
         {
-          "wall_s": 0.028645543,
-          "user_s": 0.01623599999999925,
-          "system_s": 0.012177000000000326
+          "wall_s": 0.041275852,
+          "user_s": 0.03434500000000007,
+          "system_s": 0.0038169999999997373
         },
         {
-          "wall_s": 0.032443576,
-          "user_s": 0.02261800000000136,
-          "system_s": 0.007538999999999962
+          "wall_s": 0.042498951,
+          "user_s": 0.02817300000000067,
+          "system_s": 0.010743000000000169
         },
         {
-          "wall_s": 0.028873193,
-          "user_s": 0.020468999999998516,
-          "system_s": 0.008186999999999944
+          "wall_s": 0.040742249,
+          "user_s": 0.03217600000000154,
+          "system_s": 0.008000000000000007
         },
         {
-          "wall_s": 0.027451016,
-          "user_s": 0.01945599999999814,
-          "system_s": 0.007782000000000178
+          "wall_s": 0.042315007,
+          "user_s": 0.03162200000000048,
+          "system_s": 0.008075000000000276
         },
         {
-          "wall_s": 0.027732201,
-          "user_s": 0.02360000000000184,
-          "system_s": 0.00393399999999966
-        },
-        {
-          "wall_s": 0.028163799,
-          "user_s": 0.011971000000002618,
-          "system_s": 0.015960999999999892
-        },
-        {
-          "wall_s": 0.029670779,
-          "user_s": 0.025134000000001322,
-          "system_s": 0.00418900000000022
+          "wall_s": 0.041988572,
+          "user_s": 0.03570799999999963,
+          "system_s": 0.00387100000000018
         }
       ],
-      "median_s": 0.028568362,
-      "min_s": 0.027451016,
-      "max_s": 0.032443576
+      "median_s": 0.041828835,
+      "min_s": 0.040742249,
+      "max_s": 0.042498951
     },
     {
       "program": "examples/inventory.mo",
@@ -702,54 +813,54 @@
       "expected_stdout": "",
       "runs": [
         {
-          "wall_s": 0.022369422,
-          "user_s": 0.007365000000000066,
-          "system_s": 0.01473200000000019
+          "wall_s": 0.041868974,
+          "user_s": 0.028491999999999962,
+          "system_s": 0.008048
         },
         {
-          "wall_s": 0.021439925,
-          "user_s": 0.008478999999997683,
-          "system_s": 0.012719000000000147
+          "wall_s": 0.0308076,
+          "user_s": 0.02167399999999997,
+          "system_s": 0.007224000000000008
         },
         {
-          "wall_s": 0.02831544,
-          "user_s": 0.024036999999999864,
-          "system_s": 0.0040079999999997895
+          "wall_s": 0.032364525,
+          "user_s": 0.026567000000000007,
+          "system_s": 0.0038199999999999346
         },
         {
-          "wall_s": 0.021594856,
-          "user_s": 0.012803999999995597,
-          "system_s": 0.008536000000000321
+          "wall_s": 0.030996251,
+          "user_s": 0.026563000000000336,
+          "system_s": 0.0037089999999999623
         },
         {
-          "wall_s": 0.022404756,
-          "user_s": 0.017710999999998478,
-          "system_s": 0.004428000000000321
+          "wall_s": 0.030600162,
+          "user_s": 0.024335999999999913,
+          "system_s": 0.0040800000000000836
         },
         {
-          "wall_s": 0.020548,
-          "user_s": 0.012188000000001864,
-          "system_s": 0.008125999999999856
+          "wall_s": 0.031415213,
+          "user_s": 0.014587999999999823,
+          "system_s": 0.015063999999999744
         },
         {
-          "wall_s": 0.021209947,
-          "user_s": 0.016760999999995363,
-          "system_s": 0.004189999999999916
+          "wall_s": 0.030521074,
+          "user_s": 0.019425000000000026,
+          "system_s": 0.007639999999999869
         },
         {
-          "wall_s": 0.020489282,
-          "user_s": 0.012143000000001791,
-          "system_s": 0.008096000000000103
+          "wall_s": 0.030766749,
+          "user_s": 0.018787999999998917,
+          "system_s": 0.0112779999999999
         },
         {
-          "wall_s": 0.021813242,
-          "user_s": 0.012729000000000212,
-          "system_s": 0.008486000000000438
+          "wall_s": 0.030937674,
+          "user_s": 0.02878500000000095,
+          "system_s": 0.0
         }
       ],
-      "median_s": 0.021594856,
-      "min_s": 0.020489282,
-      "max_s": 0.02831544
+      "median_s": 0.030937674,
+      "min_s": 0.030521074,
+      "max_s": 0.041868974
     },
     {
       "program": "examples/inventory.mo",
@@ -757,57 +868,57 @@
       "arguments": [],
       "cwd": ".",
       "stdin": "",
-      "expected_stdout": "passed Inventory.top_by.example.1  examples/inventory.mo:25:5\npassed Inventory.top_by.example.2  examples/inventory.mo:26:5\npassed Inventory.top_by.example.3  examples/inventory.mo:27:5\npassed Inventory.count_by.example.1  examples/inventory.mo:36:5\npassed Inventory.count_by.example.2  examples/inventory.mo:37:5\npassed Inventory.first_by.example.1  examples/inventory.mo:50:5\npassed Inventory.first_by.example.2  examples/inventory.mo:51:5\npassed Inventory.table.example.1  examples/inventory.mo:69:5\npassed Inventory.test.1  examples/inventory.mo:118:1\npassed Inventory.test.2  examples/inventory.mo:127:1\n10 passed, 0 failed, 0 stopped\n",
+      "expected_stdout": "passed Inventory.top_by.example.1  examples/inventory.mo:25:5\npassed Inventory.top_by.example.2  examples/inventory.mo:26:5\npassed Inventory.top_by.example.3  examples/inventory.mo:27:5\npassed Inventory.count_by.example.1  examples/inventory.mo:36:5\npassed Inventory.count_by.example.2  examples/inventory.mo:37:5\npassed Inventory.first_by.example.1  examples/inventory.mo:50:5\npassed Inventory.first_by.example.2  examples/inventory.mo:51:5\npassed Inventory.table.example.1  examples/inventory.mo:69:5\npassed Inventory.test.1  examples/inventory.mo:118:1\npassed Inventory.test.2  examples/inventory.mo:127:1\npassed Inventory.test.3  examples/inventory.mo:131:1\n11 passed, 0 failed, 0 stopped\n",
       "runs": [
         {
-          "wall_s": 0.038354963,
-          "user_s": 0.0339109999999998,
-          "system_s": 0.004238999999999882
+          "wall_s": 0.058703072,
+          "user_s": 0.07496800000000015,
+          "system_s": 0.003934999999999966
         },
         {
-          "wall_s": 0.039430116,
-          "user_s": 0.027405000000001678,
-          "system_s": 0.011744999999999894
+          "wall_s": 0.057875562,
+          "user_s": 0.06392799999999976,
+          "system_s": 0.007530000000000037
         },
         {
-          "wall_s": 0.039207605,
-          "user_s": 0.03119800000000339,
-          "system_s": 0.007800000000000029
+          "wall_s": 0.055882257,
+          "user_s": 0.07269399999999937,
+          "system_s": 0.00367099999999998
         },
         {
-          "wall_s": 0.039793015,
-          "user_s": 0.027669000000003052,
-          "system_s": 0.011857999999999702
+          "wall_s": 0.055910019,
+          "user_s": 0.06868099999999977,
+          "system_s": 0.0036199999999999566
         },
         {
-          "wall_s": 0.038988222,
-          "user_s": 0.034863999999998896,
-          "system_s": 0.00386299999999995
+          "wall_s": 0.059384635,
+          "user_s": 0.06404799999999966,
+          "system_s": 0.015530000000000044
         },
         {
-          "wall_s": 0.038049733,
-          "user_s": 0.030200999999998146,
-          "system_s": 0.007562999999999764
+          "wall_s": 0.055086044,
+          "user_s": 0.05240699999999876,
+          "system_s": 0.017465000000000064
         },
         {
-          "wall_s": 0.037914628,
-          "user_s": 0.03768800000000283,
-          "system_s": 0.0
+          "wall_s": 0.056753002,
+          "user_s": 0.04674499999999959,
+          "system_s": 0.015865999999999936
         },
         {
-          "wall_s": 0.037811096,
-          "user_s": 0.030047999999993635,
-          "system_s": 0.007514999999999716
+          "wall_s": 0.05650288,
+          "user_s": 0.050857000000000596,
+          "system_s": 0.01724199999999998
         },
         {
-          "wall_s": 0.039228485,
-          "user_s": 0.030304999999998472,
-          "system_s": 0.00865899999999975
+          "wall_s": 0.05591113,
+          "user_s": 0.0638829999999988,
+          "system_s": 0.011287999999999965
         }
       ],
-      "median_s": 0.038988222,
-      "min_s": 0.037811096,
-      "max_s": 0.039793015
+      "median_s": 0.05650288,
+      "min_s": 0.055086044,
+      "max_s": 0.059384635
     },
     {
       "program": "examples/inventory.mo",
@@ -818,54 +929,54 @@
       "expected_stdout": "The three most valuable stocks:\nproduct    category  price  stock\nDesk lamp  office    24.50     40\nNotebook   office     3.20    300\nKettle     kitchen   39.90     12\n\nkitchen: 2\noffice: 2\nhome: 1\n\nOne from each category: Kettle, Desk lamp, Doormat\n",
       "runs": [
         {
-          "wall_s": 0.039311083,
-          "user_s": 0.023431999999999675,
-          "system_s": 0.015621000000000107
+          "wall_s": 0.052917531,
+          "user_s": 0.03878099999999973,
+          "system_s": 0.011642000000000041
         },
         {
-          "wall_s": 0.041544176,
-          "user_s": 0.022486000000000672,
-          "system_s": 0.01873799999999992
+          "wall_s": 0.055730091,
+          "user_s": 0.04700799999999994,
+          "system_s": 0.008306000000000036
         },
         {
-          "wall_s": 0.039286748,
-          "user_s": 0.02732899999999816,
-          "system_s": 0.011712000000000167
+          "wall_s": 0.052827116,
+          "user_s": 0.03499500000000033,
+          "system_s": 0.01587699999999992
         },
         {
-          "wall_s": 0.038768638,
-          "user_s": 0.03082200000000057,
-          "system_s": 0.007706000000000213
+          "wall_s": 0.052666708,
+          "user_s": 0.047703999999999525,
+          "system_s": 0.004033000000000175
         },
         {
-          "wall_s": 0.038613845,
-          "user_s": 0.030696000000006052,
-          "system_s": 0.007673999999999737
+          "wall_s": 0.051820889,
+          "user_s": 0.03129900000000063,
+          "system_s": 0.019681999999999977
         },
         {
-          "wall_s": 0.037254445,
-          "user_s": 0.028807999999997946,
-          "system_s": 0.008231000000000321
+          "wall_s": 0.050506516,
+          "user_s": 0.0280370000000012,
+          "system_s": 0.01998500000000014
         },
         {
-          "wall_s": 0.037612543,
-          "user_s": 0.03318099999999902,
-          "system_s": 0.004148999999999958
+          "wall_s": 0.05330132,
+          "user_s": 0.04841199999999901,
+          "system_s": 0.004164999999999974
         },
         {
-          "wall_s": 0.040097645,
-          "user_s": 0.02786700000000053,
-          "system_s": 0.011942000000000341
+          "wall_s": 0.052101085,
+          "user_s": 0.05152999999999963,
+          "system_s": 0.0
         },
         {
-          "wall_s": 0.040357402,
-          "user_s": 0.03603700000000032,
-          "system_s": 0.004005000000000258
+          "wall_s": 0.052584584,
+          "user_s": 0.04283500000000018,
+          "system_s": 0.00787699999999969
         }
       ],
-      "median_s": 0.039286748,
-      "min_s": 0.037254445,
-      "max_s": 0.041544176
+      "median_s": 0.052666708,
+      "min_s": 0.050506516,
+      "max_s": 0.055730091
     },
     {
       "program": "examples/job-queue.mo",
@@ -876,54 +987,54 @@
       "expected_stdout": "",
       "runs": [
         {
-          "wall_s": 0.036035874,
-          "user_s": 0.027801000000000187,
-          "system_s": 0.007942999999999811
+          "wall_s": 0.032454729,
+          "user_s": 0.01587100000000019,
+          "system_s": 0.012696999999999958
         },
         {
-          "wall_s": 0.037087498,
-          "user_s": 0.024540999999999258,
-          "system_s": 0.01223099999999988
+          "wall_s": 0.033155941,
+          "user_s": 0.03171300000000077,
+          "system_s": 0.0
         },
         {
-          "wall_s": 0.035952836,
-          "user_s": 0.02774000000000143,
-          "system_s": 0.007899999999999796
+          "wall_s": 0.032190936,
+          "user_s": 0.02554999999999996,
+          "system_s": 0.003650000000000153
         },
         {
-          "wall_s": 0.035781702,
-          "user_s": 0.023673000000002276,
-          "system_s": 0.011835999999999736
+          "wall_s": 0.032413698,
+          "user_s": 0.027314000000000505,
+          "system_s": 0.00390199999999985
         },
         {
-          "wall_s": 0.035459108,
-          "user_s": 0.019517999999997926,
-          "system_s": 0.015614000000000239
+          "wall_s": 0.032602478,
+          "user_s": 0.02672699999999928,
+          "system_s": 0.003817999999999877
         },
         {
-          "wall_s": 0.034888049,
-          "user_s": 0.01923500000000189,
-          "system_s": 0.015387999999999735
+          "wall_s": 0.032487367,
+          "user_s": 0.027803000000000466,
+          "system_s": 0.003953999999999791
         },
         {
-          "wall_s": 0.035114992,
-          "user_s": 0.03090999999999866,
-          "system_s": 0.0038640000000000896
+          "wall_s": 0.036840118,
+          "user_s": 0.03443600000000124,
+          "system_s": 0.0
         },
         {
-          "wall_s": 0.035594071,
-          "user_s": 0.01962699999999984,
-          "system_s": 0.015702000000000105
+          "wall_s": 0.032532705,
+          "user_s": 0.027203000000000088,
+          "system_s": 0.0039009999999999323
         },
         {
-          "wall_s": 0.036281363,
-          "user_s": 0.027990000000002624,
-          "system_s": 0.007979999999999876
+          "wall_s": 0.034092022,
+          "user_s": 0.018515999999999977,
+          "system_s": 0.014813000000000187
         }
       ],
-      "median_s": 0.035781702,
-      "min_s": 0.034888049,
-      "max_s": 0.037087498
+      "median_s": 0.032532705,
+      "min_s": 0.032190936,
+      "max_s": 0.036840118
     },
     {
       "program": "examples/job-queue.mo",
@@ -931,57 +1042,57 @@
       "arguments": [],
       "cwd": ".",
       "stdin": "",
-      "expected_stdout": "passed JobQueue.submit.promise.1  examples/job-queue.mo:39:3\npassed JobQueue.lease.promise.1  examples/job-queue.mo:55:3\npassed JobQueue.lease.example.1  examples/job-queue.mo:65:5\npassed JobQueue.lease.example.2  examples/job-queue.mo:66:5\npassed JobQueue.acknowledge.promise.1  examples/job-queue.mo:82:3\npassed JobQueue.fail.promise.1  examples/job-queue.mo:100:3\npassed JobQueue.fail.example.1  examples/job-queue.mo:108:5\npassed JobQueue.fail.example.2  examples/job-queue.mo:109:5\npassed JobQueue.fail.example.3  examples/job-queue.mo:110:5\npassed JobQueue.fail.example.4  examples/job-queue.mo:111:5\npassed JobQueue.expire.example.1  examples/job-queue.mo:121:5\npassed JobQueue.expire.example.2  examples/job-queue.mo:122:5\npassed JobQueue.test.1  examples/job-queue.mo:184:1\n13 passed, 0 failed, 0 stopped\n",
+      "expected_stdout": "passed JobQueue.submit.promise.1  examples/job-queue.mo:49:3\npassed JobQueue.submit.example.1  examples/job-queue.mo:54:5\npassed JobQueue.submit.example.2  examples/job-queue.mo:55:5\npassed JobQueue.lease.promise.1  examples/job-queue.mo:68:3\npassed JobQueue.lease.example.1  examples/job-queue.mo:73:5\npassed JobQueue.lease.example.2  examples/job-queue.mo:74:5\npassed JobQueue.lease.example.3  examples/job-queue.mo:75:5\npassed JobQueue.lease.example.4  examples/job-queue.mo:76:5\npassed JobQueue.heartbeat.promise.1  examples/job-queue.mo:95:3\npassed JobQueue.heartbeat.example.1  examples/job-queue.mo:110:5\npassed JobQueue.heartbeat.example.2  examples/job-queue.mo:112:5\npassed JobQueue.acknowledge.promise.1  examples/job-queue.mo:124:3\npassed JobQueue.acknowledge.example.1  examples/job-queue.mo:135:5\npassed JobQueue.acknowledge.example.2  examples/job-queue.mo:137:5\npassed JobQueue.fail.promise.1  examples/job-queue.mo:149:3\npassed JobQueue.fail.example.1  examples/job-queue.mo:160:5\npassed JobQueue.fail.example.2  examples/job-queue.mo:161:5\npassed JobQueue.fail.example.3  examples/job-queue.mo:162:5\npassed JobQueue.fail.example.4  examples/job-queue.mo:163:5\npassed JobQueue.fail.example.5  examples/job-queue.mo:164:5\npassed JobQueue.expire.example.1  examples/job-queue.mo:174:5\npassed JobQueue.expire.example.2  examples/job-queue.mo:175:5\npassed JobQueue.test.1  examples/job-queue.mo:239:1\npassed JobQueue.test.2  examples/job-queue.mo:253:1\npassed JobQueue.test.3  examples/job-queue.mo:273:1\npassed JobQueue.test.4  examples/job-queue.mo:296:1\n26 passed, 0 failed, 0 stopped\n",
       "runs": [
         {
-          "wall_s": 0.050355589,
-          "user_s": 0.03856400000000093,
-          "system_s": 0.01156899999999994
+          "wall_s": 0.065547576,
+          "user_s": 0.07604999999999995,
+          "system_s": 0.015978000000000048
         },
         {
-          "wall_s": 0.050447983,
-          "user_s": 0.038619000000000625,
-          "system_s": 0.011585999999999874
+          "wall_s": 0.073007106,
+          "user_s": 0.06661299999999937,
+          "system_s": 0.03042899999999993
         },
         {
-          "wall_s": 0.051443472,
-          "user_s": 0.03147299999999831,
-          "system_s": 0.019671999999999912
-        },
-        {
-          "wall_s": 0.050431151,
-          "user_s": 0.050155999999994094,
+          "wall_s": 0.068658142,
+          "user_s": 0.10662099999999963,
           "system_s": 0.0
         },
         {
-          "wall_s": 0.049214591,
-          "user_s": 0.04483199999999954,
-          "system_s": 0.004078999999999944
+          "wall_s": 0.065450192,
+          "user_s": 0.08614999999999995,
+          "system_s": 0.012839000000000045
         },
         {
-          "wall_s": 0.049502688,
-          "user_s": 0.04928800000000422,
-          "system_s": 0.0
+          "wall_s": 0.067113424,
+          "user_s": 0.07112000000000052,
+          "system_s": 0.024932000000000176
         },
         {
-          "wall_s": 0.049186716,
-          "user_s": 0.03668500000000563,
-          "system_s": 0.012236999999999831
+          "wall_s": 0.064465768,
+          "user_s": 0.06167299999999898,
+          "system_s": 0.0308130000000002
         },
         {
-          "wall_s": 0.050678957,
-          "user_s": 0.04202200000000289,
-          "system_s": 0.008403999999999634
+          "wall_s": 0.067255997,
+          "user_s": 0.07333799999999968,
+          "system_s": 0.01978200000000019
         },
         {
-          "wall_s": 0.051163355,
-          "user_s": 0.05089399999999955,
-          "system_s": 0.0
+          "wall_s": 0.06610176,
+          "user_s": 0.08434899999999956,
+          "system_s": 0.006781000000000148
+        },
+        {
+          "wall_s": 0.067141335,
+          "user_s": 0.0799789999999998,
+          "system_s": 0.013891000000000098
         }
       ],
-      "median_s": 0.050431151,
-      "min_s": 0.049186716,
-      "max_s": 0.051443472
+      "median_s": 0.067113424,
+      "min_s": 0.064465768,
+      "max_s": 0.073007106
     },
     {
       "program": "examples/json-query.mo",
@@ -992,54 +1103,54 @@
       "expected_stdout": "",
       "runs": [
         {
-          "wall_s": 0.022348681,
-          "user_s": 0.017669999999998964,
-          "system_s": 0.004418000000000255
+          "wall_s": 0.029244127,
+          "user_s": 0.022733000000000114,
+          "system_s": 0.0037889999999999313
         },
         {
-          "wall_s": 0.021794388,
-          "user_s": 0.021547999999999234,
+          "wall_s": 0.02799537,
+          "user_s": 0.017597000000000307,
+          "system_s": 0.0070390000000000175
+        },
+        {
+          "wall_s": 0.027481175,
+          "user_s": 0.02429300000000012,
           "system_s": 0.0
         },
         {
-          "wall_s": 0.025268328,
-          "user_s": 0.016631000000000284,
-          "system_s": 0.008315000000000072
+          "wall_s": 0.029183826,
+          "user_s": 0.01487000000000016,
+          "system_s": 0.011123999999999912
         },
         {
-          "wall_s": 0.02350087,
-          "user_s": 0.015472000000002595,
-          "system_s": 0.007735999999999965
+          "wall_s": 0.027177013,
+          "user_s": 0.015338999999999103,
+          "system_s": 0.011476000000000042
         },
         {
-          "wall_s": 0.021878497,
-          "user_s": 0.01296299999999917,
-          "system_s": 0.008642000000000039
+          "wall_s": 0.028494892,
+          "user_s": 0.020986000000000615,
+          "system_s": 0.0035889999999998423
         },
         {
-          "wall_s": 0.021456917,
-          "user_s": 0.017697999999995773,
-          "system_s": 0.0035400000000000986
+          "wall_s": 0.026993369,
+          "user_s": 0.015079999999999316,
+          "system_s": 0.011309999999999931
         },
         {
-          "wall_s": 0.021742476,
-          "user_s": 0.0085679999999968,
-          "system_s": 0.01285200000000053
+          "wall_s": 0.027496797,
+          "user_s": 0.02118399999999987,
+          "system_s": 0.003530000000000033
         },
         {
-          "wall_s": 0.023487728,
-          "user_s": 0.02316199999999924,
-          "system_s": 0.0
-        },
-        {
-          "wall_s": 0.032938328,
-          "user_s": 0.020347000000001003,
-          "system_s": 0.012208000000000219
+          "wall_s": 0.028713997,
+          "user_s": 0.019693000000000183,
+          "system_s": 0.008243000000000222
         }
       ],
-      "median_s": 0.022348681,
-      "min_s": 0.021456917,
-      "max_s": 0.032938328
+      "median_s": 0.02799537,
+      "min_s": 0.026993369,
+      "max_s": 0.029244127
     },
     {
       "program": "examples/json-query.mo",
@@ -1047,57 +1158,57 @@
       "arguments": [],
       "cwd": ".",
       "stdin": "",
-      "expected_stdout": "passed JsonQuery.parse.example.1  examples/json-query.mo:35:5\npassed JsonQuery.parse.example.2  examples/json-query.mo:36:5\npassed JsonQuery.parse.example.3  examples/json-query.mo:37:5\npassed JsonQuery.parse.example.4  examples/json-query.mo:38:5\npassed JsonQuery.parse.example.5  examples/json-query.mo:39:5\npassed JsonQuery.hex_value.example.1  examples/json-query.mo:98:5\npassed JsonQuery.hex_value.example.2  examples/json-query.mo:99:5\npassed JsonQuery.hex_value.example.3  examples/json-query.mo:100:5\npassed JsonQuery.pretty.example.1  examples/json-query.mo:199:5\npassed JsonQuery.pretty.example.2  examples/json-query.mo:200:5\npassed JsonQuery.quoted.example.1  examples/json-query.mo:224:5\npassed JsonQuery.quoted.example.2  examples/json-query.mo:225:5\npassed JsonQuery.at_path.example.1  examples/json-query.mo:256:5\npassed JsonQuery.at_path.example.2  examples/json-query.mo:261:5\npassed JsonQuery.at_path.example.3  examples/json-query.mo:262:5\npassed JsonQuery.test.1  examples/json-query.mo:312:1\n16 passed, 0 failed, 0 stopped\n",
+      "expected_stdout": "passed JsonQuery.test.1  examples/json-query.mo:44:1\npassed JsonQuery.test.2  examples/json-query.mo:53:1\n2 passed, 0 failed, 0 stopped\n",
       "runs": [
         {
-          "wall_s": 0.043500243,
-          "user_s": 0.03142400000000123,
-          "system_s": 0.011782999999999877
+          "wall_s": 0.054424721,
+          "user_s": 0.0372530000000002,
+          "system_s": 0.014014000000000082
         },
         {
-          "wall_s": 0.038664413,
-          "user_s": 0.034610000000000696,
-          "system_s": 0.0038450000000000983
+          "wall_s": 0.046830592,
+          "user_s": 0.028236999999999846,
+          "system_s": 0.016349000000000058
         },
         {
-          "wall_s": 0.045132683,
-          "user_s": 0.032562999999999676,
-          "system_s": 0.012211000000000194
+          "wall_s": 0.046243678,
+          "user_s": 0.03914799999999996,
+          "system_s": 0.003565999999999958
         },
         {
-          "wall_s": 0.041941323,
-          "user_s": 0.022736000000001866,
-          "system_s": 0.018956000000000195
+          "wall_s": 0.048176693,
+          "user_s": 0.03313200000000016,
+          "system_s": 0.01135799999999998
         },
         {
-          "wall_s": 0.040681427,
-          "user_s": 0.028227999999998588,
-          "system_s": 0.012097999999999942
+          "wall_s": 0.045196903,
+          "user_s": 0.03406999999999982,
+          "system_s": 0.007570999999999994
         },
         {
-          "wall_s": 0.0386549,
-          "user_s": 0.03417800000000426,
-          "system_s": 0.0042719999999998315
+          "wall_s": 0.045375728,
+          "user_s": 0.03913799999999945,
+          "system_s": 0.003913999999999973
         },
         {
-          "wall_s": 0.037855313,
-          "user_s": 0.03762400000000099,
+          "wall_s": 0.045716495,
+          "user_s": 0.03049400000000091,
+          "system_s": 0.011314999999999742
+        },
+        {
+          "wall_s": 0.046106104,
+          "user_s": 0.04392499999999977,
           "system_s": 0.0
         },
         {
-          "wall_s": 0.040052968,
-          "user_s": 0.031781999999999755,
-          "system_s": 0.007948999999999984
-        },
-        {
-          "wall_s": 0.053462554,
-          "user_s": 0.044950000000000045,
-          "system_s": 0.00817299999999932
+          "wall_s": 0.047383202,
+          "user_s": 0.03333300000000072,
+          "system_s": 0.011191999999999869
         }
       ],
-      "median_s": 0.040681427,
-      "min_s": 0.037855313,
-      "max_s": 0.053462554
+      "median_s": 0.046243678,
+      "min_s": 0.045196903,
+      "max_s": 0.054424721
     },
     {
       "program": "examples/json-query.mo",
@@ -1110,54 +1221,54 @@
       "expected_stdout": "\"a\"\n",
       "runs": [
         {
-          "wall_s": 0.038974257,
-          "user_s": 0.038703999999999184,
-          "system_s": 0.0
+          "wall_s": 0.043655401,
+          "user_s": 0.032177999999999596,
+          "system_s": 0.007166000000000006
         },
         {
-          "wall_s": 0.038282334,
-          "user_s": 0.03383699999999834,
-          "system_s": 0.004230000000000178
+          "wall_s": 0.045688684,
+          "user_s": 0.03477300000000039,
+          "system_s": 0.007240999999999942
         },
         {
-          "wall_s": 0.042106584,
-          "user_s": 0.0379870000000011,
-          "system_s": 0.003797999999999746
+          "wall_s": 0.044206549,
+          "user_s": 0.031460000000000043,
+          "system_s": 0.011768
         },
         {
-          "wall_s": 0.040453579,
-          "user_s": 0.032162999999997055,
-          "system_s": 0.008039999999999825
+          "wall_s": 0.043304048,
+          "user_s": 0.019038999999999362,
+          "system_s": 0.022785000000000055
         },
         {
-          "wall_s": 0.040633872,
-          "user_s": 0.02416900000000055,
-          "system_s": 0.016112999999999822
+          "wall_s": 0.042022754,
+          "user_s": 0.03498100000000015,
+          "system_s": 0.0038869999999997518
         },
         {
-          "wall_s": 0.03970809,
-          "user_s": 0.035481999999994684,
-          "system_s": 0.003942000000000334
+          "wall_s": 0.04877416,
+          "user_s": 0.04206800000000044,
+          "system_s": 0.0046200000000000685
         },
         {
-          "wall_s": 0.037713389,
-          "user_s": 0.029913000000000523,
-          "system_s": 0.007477999999999874
+          "wall_s": 0.043347733,
+          "user_s": 0.03850800000000021,
+          "system_s": 0.0038930000000001463
         },
         {
-          "wall_s": 0.043464503,
-          "user_s": 0.0313549999999978,
-          "system_s": 0.011757999999999935
+          "wall_s": 0.043642752,
+          "user_s": 0.03409200000000112,
+          "system_s": 0.007582999999999895
         },
         {
-          "wall_s": 0.039044895,
-          "user_s": 0.03101000000000198,
-          "system_s": 0.007751999999999981
+          "wall_s": 0.043218231,
+          "user_s": 0.031185999999999936,
+          "system_s": 0.008909999999999751
         }
       ],
-      "median_s": 0.03970809,
-      "min_s": 0.037713389,
-      "max_s": 0.043464503
+      "median_s": 0.043642752,
+      "min_s": 0.042022754,
+      "max_s": 0.04877416
     },
     {
       "program": "examples/kv.mo",
@@ -1168,54 +1279,54 @@
       "expected_stdout": "",
       "runs": [
         {
-          "wall_s": 0.036814218,
+          "wall_s": 0.035685231,
+          "user_s": 0.026756000000000224,
+          "system_s": 0.00841499999999995
+        },
+        {
+          "wall_s": 0.057342429,
+          "user_s": 0.03911499999999979,
+          "system_s": 0.015633000000000008
+        },
+        {
+          "wall_s": 0.031751354,
+          "user_s": 0.026372000000000284,
+          "system_s": 0.003899000000000097
+        },
+        {
+          "wall_s": 0.030312264,
+          "user_s": 0.023718000000000572,
+          "system_s": 0.003952999999999873
+        },
+        {
+          "wall_s": 0.029638622,
           "user_s": 0.028414000000001494,
-          "system_s": 0.00811900000000021
+          "system_s": 0.0
         },
         {
-          "wall_s": 0.036512315,
-          "user_s": 0.02415500000000037,
-          "system_s": 0.012077999999999811
+          "wall_s": 0.030236321,
+          "user_s": 0.025580999999998966,
+          "system_s": 0.003562999999999761
         },
         {
-          "wall_s": 0.037034767,
-          "user_s": 0.02043300000000059,
-          "system_s": 0.01634700000000011
+          "wall_s": 0.030060289,
+          "user_s": 0.022926999999999254,
+          "system_s": 0.003290999999999933
         },
         {
-          "wall_s": 0.048281799,
-          "user_s": 0.04396300000000508,
-          "system_s": 0.003999000000000308
+          "wall_s": 0.03004806,
+          "user_s": 0.021428999999999476,
+          "system_s": 0.007142999999999677
         },
         {
-          "wall_s": 0.047061321,
-          "user_s": 0.031122000000003425,
-          "system_s": 0.01556000000000024
-        },
-        {
-          "wall_s": 0.035925942,
-          "user_s": 0.03169900000000325,
-          "system_s": 0.0039639999999998565
-        },
-        {
-          "wall_s": 0.035481111,
-          "user_s": 0.019562000000000523,
-          "system_s": 0.015649999999999942
-        },
-        {
-          "wall_s": 0.038039531,
-          "user_s": 0.026381000000000654,
-          "system_s": 0.011305999999999816
-        },
-        {
-          "wall_s": 0.036271145,
-          "user_s": 0.032013999999996656,
-          "system_s": 0.004001999999999839
+          "wall_s": 0.030829252,
+          "user_s": 0.01795399999999958,
+          "system_s": 0.010773000000000366
         }
       ],
-      "median_s": 0.036814218,
-      "min_s": 0.035481111,
-      "max_s": 0.048281799
+      "median_s": 0.030312264,
+      "min_s": 0.029638622,
+      "max_s": 0.057342429
     },
     {
       "program": "examples/kv.mo",
@@ -1223,57 +1334,57 @@
       "arguments": [],
       "cwd": ".",
       "stdin": "",
-      "expected_stdout": "passed Kv.parse.example.1  examples/kv.mo:57:5\npassed Kv.parse.example.2  examples/kv.mo:58:5\npassed Kv.parse.example.3  examples/kv.mo:59:5\npassed Kv.parse.example.4  examples/kv.mo:60:5\npassed Kv.parse.example.5  examples/kv.mo:61:5\npassed Kv.parse.example.6  examples/kv.mo:62:5\npassed Kv.parse.example.7  examples/kv.mo:63:5\npassed Kv.apply.promise.1  examples/kv.mo:89:3\npassed Kv.increment.example.1  examples/kv.mo:122:5\npassed Kv.increment.example.2  examples/kv.mo:123:5\npassed Kv.increment.example.3  examples/kv.mo:124:5\npassed Kv.increment.example.4  examples/kv.mo:125:5\npassed Kv.expire.example.1  examples/kv.mo:147:5\npassed Kv.expire.example.2  examples/kv.mo:148:5\npassed Kv.expire.example.3  examples/kv.mo:149:5\npassed Kv.expire.example.4  examples/kv.mo:150:5\npassed Kv.test.1  examples/kv.mo:212:1\npassed Kv.test.2  examples/kv.mo:222:1\n18 passed, 0 failed, 0 stopped\n",
+      "expected_stdout": "passed Kv.parse.example.1  examples/kv.mo:57:5\npassed Kv.parse.example.2  examples/kv.mo:58:5\npassed Kv.parse.example.3  examples/kv.mo:59:5\npassed Kv.parse.example.4  examples/kv.mo:60:5\npassed Kv.parse.example.5  examples/kv.mo:61:5\npassed Kv.parse.example.6  examples/kv.mo:62:5\npassed Kv.parse.example.7  examples/kv.mo:63:5\npassed Kv.apply.promise.1  examples/kv.mo:89:3\npassed Kv.apply.example.1  examples/kv.mo:94:5\npassed Kv.increment.example.1  examples/kv.mo:122:5\npassed Kv.increment.example.2  examples/kv.mo:123:5\npassed Kv.increment.example.3  examples/kv.mo:124:5\npassed Kv.increment.example.4  examples/kv.mo:125:5\npassed Kv.expire.example.1  examples/kv.mo:147:5\npassed Kv.expire.example.2  examples/kv.mo:148:5\npassed Kv.expire.example.3  examples/kv.mo:149:5\npassed Kv.expire.example.4  examples/kv.mo:150:5\npassed Kv.expire.example.5  examples/kv.mo:151:5\npassed Kv.expire.example.6  examples/kv.mo:155:5\npassed Kv.expire.example.7  examples/kv.mo:156:5\npassed Kv.test.1  examples/kv.mo:218:1\npassed Kv.test.2  examples/kv.mo:228:1\n22 passed, 0 failed, 0 stopped\n",
       "runs": [
         {
-          "wall_s": 0.040597004,
-          "user_s": 0.03225399999999823,
-          "system_s": 0.008062999999999931
+          "wall_s": 0.059611433,
+          "user_s": 0.06358599999999992,
+          "system_s": 0.01041700000000001
         },
         {
-          "wall_s": 0.043320837,
-          "user_s": 0.03527199999999908,
-          "system_s": 0.007838000000000012
+          "wall_s": 0.100296414,
+          "user_s": 0.09679799999999972,
+          "system_s": 0.018401
         },
         {
-          "wall_s": 0.044856805,
-          "user_s": 0.03648499999999899,
-          "system_s": 0.008108000000000004
+          "wall_s": 0.074096046,
+          "user_s": 0.0521609999999999,
+          "system_s": 0.02775799999999995
         },
         {
-          "wall_s": 0.059479086,
-          "user_s": 0.05523399999999867,
-          "system_s": 0.003944999999999865
+          "wall_s": 0.055111301,
+          "user_s": 0.04311099999999968,
+          "system_s": 0.021785000000000165
         },
         {
-          "wall_s": 0.048852288,
-          "user_s": 0.028334999999998445,
-          "system_s": 0.020239999999999814
+          "wall_s": 0.054429087,
+          "user_s": 0.043376999999999555,
+          "system_s": 0.01973400000000014
         },
         {
-          "wall_s": 0.041160853,
-          "user_s": 0.029773999999996192,
-          "system_s": 0.011165000000000092
+          "wall_s": 0.054778456,
+          "user_s": 0.0456430000000001,
+          "system_s": 0.02481800000000023
         },
         {
-          "wall_s": 0.050864115,
-          "user_s": 0.04638999999999527,
-          "system_s": 0.004216999999999693
+          "wall_s": 0.054436898,
+          "user_s": 0.04407800000000073,
+          "system_s": 0.02377600000000024
         },
         {
-          "wall_s": 0.042375043,
-          "user_s": 0.029500000000005855,
-          "system_s": 0.012643000000000182
+          "wall_s": 0.055035007,
+          "user_s": 0.05320400000000092,
+          "system_s": 0.017745000000000122
         },
         {
-          "wall_s": 0.040980873,
-          "user_s": 0.03261100000000283,
-          "system_s": 0.008153000000000077
+          "wall_s": 0.055105041,
+          "user_s": 0.06127700000000047,
+          "system_s": 0.014452999999999605
         }
       ],
-      "median_s": 0.043320837,
-      "min_s": 0.040597004,
-      "max_s": 0.059479086
+      "median_s": 0.055105041,
+      "min_s": 0.054429087,
+      "max_s": 0.100296414
     },
     {
       "program": "examples/kv.mo",
@@ -1284,54 +1395,54 @@
       "expected_stdout": "OK\n(integer) 2\n\"2\"\n(integer) 1\nOK\n(error) the value is not an integer\n(integer) 2\n(nil)\n(error) ten is not an integer\n(error) wrong number of arguments for GET\n(error) no command\n(error) unknown command FLY\n(integer) 0\n(integer) 1\n\"x\"\n(integer) 1\n(nil)\n",
       "runs": [
         {
-          "wall_s": 0.037477065,
-          "user_s": 0.03354799999999969,
-          "system_s": 0.0037279999999997315
+          "wall_s": 0.049997809,
+          "user_s": 0.03225200000000017,
+          "system_s": 0.016124000000000027
         },
         {
-          "wall_s": 0.03713675,
-          "user_s": 0.022121000000002056,
-          "system_s": 0.014745000000000008
+          "wall_s": 0.052070642,
+          "user_s": 0.03315200000000029,
+          "system_s": 0.015168999999999988
         },
         {
-          "wall_s": 0.037153578,
-          "user_s": 0.01637500000000003,
-          "system_s": 0.020468000000000153
+          "wall_s": 0.049475814,
+          "user_s": 0.04085300000000025,
+          "system_s": 0.00817000000000001
         },
         {
-          "wall_s": 0.050372275,
-          "user_s": 0.0500419999999977,
-          "system_s": 0.0
+          "wall_s": 0.051016764,
+          "user_s": 0.04675100000000043,
+          "system_s": 0.003929000000000071
         },
         {
-          "wall_s": 0.037533248,
-          "user_s": 0.03724499999999864,
-          "system_s": 0.0
+          "wall_s": 0.051535225,
+          "user_s": 0.040763000000000105,
+          "system_s": 0.008389000000000202
         },
         {
-          "wall_s": 0.037954801,
-          "user_s": 0.02094600000000213,
-          "system_s": 0.01675699999999969
+          "wall_s": 0.055558276,
+          "user_s": 0.040952000000000766,
+          "system_s": 0.01182799999999995
         },
         {
-          "wall_s": 0.037139756,
-          "user_s": 0.02213800000000532,
-          "system_s": 0.014759000000000189
+          "wall_s": 0.05002527,
+          "user_s": 0.03556599999999932,
+          "system_s": 0.010709999999999997
         },
         {
-          "wall_s": 0.042442504,
-          "user_s": 0.026786999999998784,
-          "system_s": 0.01530699999999996
+          "wall_s": 0.049713146,
+          "user_s": 0.03988199999999864,
+          "system_s": 0.007264000000000159
         },
         {
-          "wall_s": 0.037134144,
-          "user_s": 0.024588999999998862,
-          "system_s": 0.012294000000000693
+          "wall_s": 0.050339417,
+          "user_s": 0.03561000000000014,
+          "system_s": 0.011868999999999907
         }
       ],
-      "median_s": 0.037477065,
-      "min_s": 0.037134144,
-      "max_s": 0.050372275
+      "median_s": 0.050339417,
+      "min_s": 0.049475814,
+      "max_s": 0.055558276
     },
     {
       "program": "examples/notes-tool.mo",
@@ -1342,54 +1453,54 @@
       "expected_stdout": "",
       "runs": [
         {
-          "wall_s": 0.031463608,
-          "user_s": 0.02338100000000054,
-          "system_s": 0.007794000000000079
+          "wall_s": 0.02748427,
+          "user_s": 0.022193999999999825,
+          "system_s": 0.003701999999999983
         },
         {
-          "wall_s": 0.030213372,
-          "user_s": 0.021373999999998006,
-          "system_s": 0.008550000000000058
+          "wall_s": 0.030430629,
+          "user_s": 0.02596199999999982,
+          "system_s": 0.0035490000000000244
         },
         {
-          "wall_s": 0.030557443,
-          "user_s": 0.025953000000001225,
-          "system_s": 0.00432599999999983
+          "wall_s": 0.02891079,
+          "user_s": 0.01914199999999955,
+          "system_s": 0.007758999999999849
         },
         {
-          "wall_s": 0.040536579,
-          "user_s": 0.014530000000000598,
-          "system_s": 0.02179500000000001
+          "wall_s": 0.028026896,
+          "user_s": 0.01114499999999996,
+          "system_s": 0.014858999999999956
         },
         {
-          "wall_s": 0.030175329,
-          "user_s": 0.014946999999999377,
-          "system_s": 0.014947999999999961
-        },
-        {
-          "wall_s": 0.032105363,
-          "user_s": 0.02782799999999952,
-          "system_s": 0.003975000000000062
-        },
-        {
-          "wall_s": 0.030626213,
-          "user_s": 0.030393999999994037,
+          "wall_s": 0.0271349,
+          "user_s": 0.024682000000000315,
           "system_s": 0.0
         },
         {
-          "wall_s": 0.03399695,
-          "user_s": 0.03369199999999495,
-          "system_s": 0.0
+          "wall_s": 0.0280837,
+          "user_s": 0.019420000000000215,
+          "system_s": 0.007767999999999997
         },
         {
-          "wall_s": 0.031017851,
-          "user_s": 0.023052999999997326,
-          "system_s": 0.007683999999999358
+          "wall_s": 0.027633991,
+          "user_s": 0.013510999999999385,
+          "system_s": 0.010133999999999865
+        },
+        {
+          "wall_s": 0.029997816,
+          "user_s": 0.023580000000000823,
+          "system_s": 0.0038109999999997868
+        },
+        {
+          "wall_s": 0.028114035,
+          "user_s": 0.012224999999999042,
+          "system_s": 0.012176000000000187
         }
       ],
-      "median_s": 0.031017851,
-      "min_s": 0.030175329,
-      "max_s": 0.040536579
+      "median_s": 0.0280837,
+      "min_s": 0.0271349,
+      "max_s": 0.030430629
     },
     {
       "program": "examples/notes-tool.mo",
@@ -1397,57 +1508,57 @@
       "arguments": [],
       "cwd": ".",
       "stdin": "",
-      "expected_stdout": "passed NotesTool.search_notes.promise.1  examples/notes-tool.mo:35:3\npassed NotesTool.test.1  examples/notes-tool.mo:63:1\npassed NotesTool.test.2  examples/notes-tool.mo:78:1\npassed NotesTool.test.3  examples/notes-tool.mo:84:1\n4 passed, 0 failed, 0 stopped\n",
+      "expected_stdout": "passed NotesTool.search_notes.promise.1  examples/notes-tool.mo:35:3\npassed NotesTool.search_notes.example.1  examples/notes-tool.mo:40:5\npassed NotesTool.search_notes.example.2  examples/notes-tool.mo:42:5\npassed NotesTool.search_notes.example.3  examples/notes-tool.mo:44:5\npassed NotesTool.test.1  examples/notes-tool.mo:66:1\npassed NotesTool.test.2  examples/notes-tool.mo:81:1\npassed NotesTool.test.3  examples/notes-tool.mo:87:1\n7 passed, 0 failed, 0 stopped\n",
       "runs": [
         {
-          "wall_s": 0.04967807,
-          "user_s": 0.03287900000000121,
-          "system_s": 0.016439000000000092
+          "wall_s": 0.047972879,
+          "user_s": 0.04976799999999981,
+          "system_s": 0.010664000000000007
         },
         {
-          "wall_s": 0.032360347,
-          "user_s": 0.024110000000000298,
-          "system_s": 0.008036000000000154
+          "wall_s": 0.049060958,
+          "user_s": 0.033023000000000025,
+          "system_s": 0.021023000000000014
         },
         {
-          "wall_s": 0.032672015,
-          "user_s": 0.025212999999997265,
-          "system_s": 0.0072030000000000705
+          "wall_s": 0.047706043,
+          "user_s": 0.035827000000000275,
+          "system_s": 0.025057000000000107
         },
         {
-          "wall_s": 0.03501537,
-          "user_s": 0.025827999999997076,
-          "system_s": 0.008608999999999867
+          "wall_s": 0.048153508,
+          "user_s": 0.039820999999999884,
+          "system_s": 0.019918000000000102
         },
         {
-          "wall_s": 0.032370765,
-          "user_s": 0.02411400000000441,
-          "system_s": 0.008037000000000294
+          "wall_s": 0.047850647,
+          "user_s": 0.026211999999999236,
+          "system_s": 0.026208999999999705
         },
         {
-          "wall_s": 0.033029785,
-          "user_s": 0.02871900000000238,
-          "system_s": 0.00410300000000019
+          "wall_s": 0.047443082,
+          "user_s": 0.053728999999998805,
+          "system_s": 0.006721000000000199
         },
         {
-          "wall_s": 0.032423842,
-          "user_s": 0.024159000000004482,
-          "system_s": 0.008052999999999866
+          "wall_s": 0.048298303,
+          "user_s": 0.04989000000000132,
+          "system_s": 0.010689999999999866
         },
         {
-          "wall_s": 0.034880559,
-          "user_s": 0.030801000000003853,
-          "system_s": 0.003850000000000353
+          "wall_s": 0.04751657,
+          "user_s": 0.04730400000000046,
+          "system_s": 0.013514999999999944
         },
         {
-          "wall_s": 0.034429548,
-          "user_s": 0.018962999999999397,
-          "system_s": 0.01517100000000049
+          "wall_s": 0.048227106,
+          "user_s": 0.04659800000000125,
+          "system_s": 0.014349000000000167
         }
       ],
-      "median_s": 0.033029785,
-      "min_s": 0.032360347,
-      "max_s": 0.04967807
+      "median_s": 0.047972879,
+      "min_s": 0.047443082,
+      "max_s": 0.049060958
     },
     {
       "program": "examples/rate-limit.mo",
@@ -1458,54 +1569,54 @@
       "expected_stdout": "",
       "runs": [
         {
-          "wall_s": 0.033753615,
-          "user_s": 0.016717999999997346,
-          "system_s": 0.01671800000000001
+          "wall_s": 0.028020507,
+          "user_s": 0.015025000000000066,
+          "system_s": 0.01131799999999994
         },
         {
-          "wall_s": 0.034014888,
-          "user_s": 0.022470999999999464,
-          "system_s": 0.011235999999999802
+          "wall_s": 0.029834834,
+          "user_s": 0.02442800000000034,
+          "system_s": 0.003998999999999975
         },
         {
-          "wall_s": 0.038111227,
-          "user_s": 0.029210000000002623,
-          "system_s": 0.00841499999999984
+          "wall_s": 0.027053398,
+          "user_s": 0.01872100000000021,
+          "system_s": 0.007488999999999857
         },
         {
-          "wall_s": 0.042351022,
-          "user_s": 0.030581000000005076,
-          "system_s": 0.011467999999999812
+          "wall_s": 0.028139263,
+          "user_s": 0.018793999999999755,
+          "system_s": 0.007516999999999996
         },
         {
-          "wall_s": 0.030460904,
-          "user_s": 0.030219999999999914,
-          "system_s": 0.0
+          "wall_s": 0.027651679,
+          "user_s": 0.019128999999999508,
+          "system_s": 0.007652000000000214
         },
         {
-          "wall_s": 0.031087459,
-          "user_s": 0.019261000000000195,
-          "system_s": 0.011556999999999817
+          "wall_s": 0.028840977,
+          "user_s": 0.023475000000001245,
+          "system_s": 0.003940000000000055
         },
         {
-          "wall_s": 0.029758053,
-          "user_s": 0.025235999999999592,
-          "system_s": 0.004205999999999932
+          "wall_s": 0.028455763,
+          "user_s": 0.019860999999998796,
+          "system_s": 0.007945000000000313
         },
         {
-          "wall_s": 0.03658658,
-          "user_s": 0.0161329999999964,
-          "system_s": 0.020165999999999684
+          "wall_s": 0.028709971,
+          "user_s": 0.0239269999999987,
+          "system_s": 0.0038560000000003036
         },
         {
-          "wall_s": 0.030980215,
-          "user_s": 0.02629200000000509,
-          "system_s": 0.004381999999999664
+          "wall_s": 0.028562703,
+          "user_s": 0.015736000000000416,
+          "system_s": 0.011801999999999868
         }
       ],
-      "median_s": 0.033753615,
-      "min_s": 0.029758053,
-      "max_s": 0.042351022
+      "median_s": 0.028455763,
+      "min_s": 0.027053398,
+      "max_s": 0.029834834
     },
     {
       "program": "examples/rate-limit.mo",
@@ -1513,57 +1624,57 @@
       "arguments": [],
       "cwd": ".",
       "stdin": "",
-      "expected_stdout": "passed RateLimit.new_limiter.example.1  examples/rate-limit.mo:28:5\npassed RateLimit.new_limiter.example.2  examples/rate-limit.mo:29:5\npassed RateLimit.new_limiter.example.3  examples/rate-limit.mo:30:5\npassed RateLimit.request.promise.1  examples/rate-limit.mo:39:3\npassed RateLimit.test.1  examples/rate-limit.mo:86:1\npassed RateLimit.test.2  examples/rate-limit.mo:98:1\n6 passed, 0 failed, 0 stopped\n",
+      "expected_stdout": "passed RateLimit.new_limiter.example.1  examples/rate-limit.mo:28:5\npassed RateLimit.new_limiter.example.2  examples/rate-limit.mo:29:5\npassed RateLimit.new_limiter.example.3  examples/rate-limit.mo:30:5\npassed RateLimit.new_limiter.example.4  examples/rate-limit.mo:31:5\npassed RateLimit.new_limiter.example.5  examples/rate-limit.mo:32:5\npassed RateLimit.new_limiter.example.6  examples/rate-limit.mo:33:5\npassed RateLimit.new_limiter.example.7  examples/rate-limit.mo:34:5\npassed RateLimit.request.promise.1  examples/rate-limit.mo:43:3\npassed RateLimit.wait_for_one.example.1  examples/rate-limit.mo:70:5\npassed RateLimit.test.1  examples/rate-limit.mo:82:1\npassed RateLimit.test.2  examples/rate-limit.mo:94:1\n11 passed, 0 failed, 0 stopped\n",
       "runs": [
         {
-          "wall_s": 0.049692905,
-          "user_s": 0.04942100000000238,
-          "system_s": 0.0
+          "wall_s": 0.10200675,
+          "user_s": 0.10230800000000029,
+          "system_s": 0.012919000000000014
         },
         {
-          "wall_s": 0.06100979,
-          "user_s": 0.04860599999999948,
-          "system_s": 0.01215199999999994
+          "wall_s": 0.092508389,
+          "user_s": 0.07522799999999963,
+          "system_s": 0.027719999999999967
         },
         {
-          "wall_s": 0.058556719,
-          "user_s": 0.03887800000000041,
-          "system_s": 0.019439000000000206
+          "wall_s": 0.096549316,
+          "user_s": 0.09368700000000008,
+          "system_s": 0.010845000000000216
         },
         {
-          "wall_s": 0.049483396,
-          "user_s": 0.03694799999999532,
-          "system_s": 0.012316000000000216
+          "wall_s": 0.095615748,
+          "user_s": 0.09799500000000005,
+          "system_s": 0.008172999999999764
         },
         {
-          "wall_s": 0.048389342,
-          "user_s": 0.037053000000000225,
-          "system_s": 0.011115999999999904
+          "wall_s": 0.094292801,
+          "user_s": 0.09516900000000028,
+          "system_s": 0.012884999999999813
         },
         {
-          "wall_s": 0.048526084,
-          "user_s": 0.040258999999998935,
-          "system_s": 0.008040999999999965
+          "wall_s": 0.094030981,
+          "user_s": 0.08602099999999879,
+          "system_s": 0.012749999999999595
         },
         {
-          "wall_s": 0.048652108,
-          "user_s": 0.040377999999996916,
-          "system_s": 0.008075999999999972
+          "wall_s": 0.093715331,
+          "user_s": 0.0937260000000002,
+          "system_s": 0.010440000000000005
         },
         {
-          "wall_s": 0.055790299,
-          "user_s": 0.05153200000000169,
-          "system_s": 0.0039639999999998565
+          "wall_s": 0.09426586,
+          "user_s": 0.08993700000000082,
+          "system_s": 0.017987999999999893
         },
         {
-          "wall_s": 0.049779862,
-          "user_s": 0.03811100000000067,
-          "system_s": 0.011434000000000388
+          "wall_s": 0.097496994,
+          "user_s": 0.10705199999999948,
+          "system_s": 0.011693999999999871
         }
       ],
-      "median_s": 0.049692905,
-      "min_s": 0.048389342,
-      "max_s": 0.06100979
+      "median_s": 0.094292801,
+      "min_s": 0.092508389,
+      "max_s": 0.10200675
     },
     {
       "program": "examples/todo.mo",
@@ -1574,54 +1685,54 @@
       "expected_stdout": "",
       "runs": [
         {
-          "wall_s": 0.034915595,
-          "user_s": 0.02693700000000021,
-          "system_s": 0.007696999999999843
+          "wall_s": 0.031966964,
+          "user_s": 0.017277999999999683,
+          "system_s": 0.012943000000000038
         },
         {
-          "wall_s": 0.037527538,
-          "user_s": 0.033109000000003164,
-          "system_s": 0.004138000000000197
+          "wall_s": 0.029500307,
+          "user_s": 0.018912999999999958,
+          "system_s": 0.007565000000000044
         },
         {
-          "wall_s": 0.036922744,
-          "user_s": 0.03255999999999659,
-          "system_s": 0.004070000000000018
+          "wall_s": 0.029201392,
+          "user_s": 0.026478,
+          "system_s": 0.0
         },
         {
-          "wall_s": 0.035325379,
-          "user_s": 0.023366000000002884,
-          "system_s": 0.01168300000000011
+          "wall_s": 0.029530252,
+          "user_s": 0.01963999999999988,
+          "system_s": 0.007837000000000094
         },
         {
-          "wall_s": 0.034625966,
-          "user_s": 0.030075999999993996,
-          "system_s": 0.004296999999999773
+          "wall_s": 0.02960995,
+          "user_s": 0.02338600000000035,
+          "system_s": 0.0038970000000002614
         },
         {
-          "wall_s": 0.034324819,
-          "user_s": 0.018912999999997737,
-          "system_s": 0.015131000000000228
+          "wall_s": 0.029154191,
+          "user_s": 0.023263000000000034,
+          "system_s": 0.0038890000000000313
         },
         {
-          "wall_s": 0.034383723,
-          "user_s": 0.0227740000000054,
-          "system_s": 0.011387000000000036
+          "wall_s": 0.029524102,
+          "user_s": 0.012698999999999572,
+          "system_s": 0.012699999999999712
         },
         {
-          "wall_s": 0.035744368,
-          "user_s": 0.027568999999999733,
-          "system_s": 0.007877000000000134
+          "wall_s": 0.029228813,
+          "user_s": 0.027177000000000007,
+          "system_s": 0.0
         },
         {
-          "wall_s": 0.03738008,
-          "user_s": 0.02886599999999362,
-          "system_s": 0.008246999999999893
+          "wall_s": 0.031409865,
+          "user_s": 0.02257499999999979,
+          "system_s": 0.007439999999999891
         }
       ],
-      "median_s": 0.035325379,
-      "min_s": 0.034324819,
-      "max_s": 0.037527538
+      "median_s": 0.029524102,
+      "min_s": 0.029154191,
+      "max_s": 0.031966964
     },
     {
       "program": "examples/todo.mo",
@@ -1629,57 +1740,57 @@
       "arguments": [],
       "cwd": ".",
       "stdin": "",
-      "expected_stdout": "passed Todo.parse_command.example.1  examples/todo.mo:41:5\npassed Todo.parse_command.example.2  examples/todo.mo:42:5\npassed Todo.parse_command.example.3  examples/todo.mo:43:5\npassed Todo.parse_command.example.4  examples/todo.mo:44:5\npassed Todo.parse_command.example.5  examples/todo.mo:45:5\npassed Todo.parse_items.example.1  examples/todo.mo:60:5\npassed Todo.parse_items.example.2  examples/todo.mo:62:5\npassed Todo.parse_items.example.3  examples/todo.mo:63:5\npassed Todo.format.example.1  examples/todo.mo:81:5\npassed Todo.apply.promise.1  examples/todo.mo:93:3\npassed Todo.apply.example.1  examples/todo.mo:100:5\npassed Todo.apply.example.2  examples/todo.mo:101:5\npassed Todo.apply.example.3  examples/todo.mo:102:5\npassed Todo.test.1  examples/todo.mo:140:1\npassed Todo.test.2  examples/todo.mo:151:1\n15 passed, 0 failed, 0 stopped\n",
+      "expected_stdout": "passed Todo.parse_command.example.1  examples/todo.mo:41:5\npassed Todo.parse_command.example.2  examples/todo.mo:42:5\npassed Todo.parse_command.example.3  examples/todo.mo:43:5\npassed Todo.parse_command.example.4  examples/todo.mo:44:5\npassed Todo.parse_command.example.5  examples/todo.mo:45:5\npassed Todo.parse_items.example.1  examples/todo.mo:60:5\npassed Todo.parse_items.example.2  examples/todo.mo:62:5\npassed Todo.parse_items.example.3  examples/todo.mo:63:5\npassed Todo.format.example.1  examples/todo.mo:81:5\npassed Todo.apply.promise.1  examples/todo.mo:93:3\npassed Todo.apply.example.1  examples/todo.mo:98:5\npassed Todo.apply.example.2  examples/todo.mo:99:5\npassed Todo.apply.example.3  examples/todo.mo:100:5\npassed Todo.apply.example.4  examples/todo.mo:101:5\npassed Todo.test.1  examples/todo.mo:139:1\npassed Todo.test.2  examples/todo.mo:150:1\n16 passed, 0 failed, 0 stopped\n",
       "runs": [
         {
-          "wall_s": 0.037618147,
-          "user_s": 0.037345999999999435,
-          "system_s": 0.0
+          "wall_s": 0.054305403,
+          "user_s": 0.061411000000000104,
+          "system_s": 0.007233999999999963
         },
         {
-          "wall_s": 0.046748627,
-          "user_s": 0.03088899999999839,
-          "system_s": 0.015502000000000127
+          "wall_s": 0.056494067,
+          "user_s": 0.06841700000000017,
+          "system_s": 0.00790499999999994
         },
         {
-          "wall_s": 0.044092884,
-          "user_s": 0.03586000000000311,
-          "system_s": 0.007969000000000115
+          "wall_s": 0.052031402,
+          "user_s": 0.03468800000000005,
+          "system_s": 0.02841399999999994
         },
         {
-          "wall_s": 0.0378052,
-          "user_s": 0.026314999999996758,
-          "system_s": 0.0112779999999999
+          "wall_s": 0.051802763,
+          "user_s": 0.06399899999999992,
+          "system_s": 0.007532000000000094
         },
         {
-          "wall_s": 0.0368452,
-          "user_s": 0.028480999999999312,
-          "system_s": 0.00813700000000006
+          "wall_s": 0.051241288,
+          "user_s": 0.06123400000000068,
+          "system_s": 0.0068109999999999005
         },
         {
-          "wall_s": 0.036261802,
-          "user_s": 0.03605200000000508,
-          "system_s": 0.0
+          "wall_s": 0.051638409,
+          "user_s": 0.05812300000000015,
+          "system_s": 0.006480000000000263
         },
         {
-          "wall_s": 0.036002369,
-          "user_s": 0.023868999999997698,
-          "system_s": 0.011934000000000111
+          "wall_s": 0.06179006,
+          "user_s": 0.06670800000000021,
+          "system_s": 0.015861000000000125
         },
         {
-          "wall_s": 0.037425628,
-          "user_s": 0.01859900000000181,
-          "system_s": 0.018599000000000032
+          "wall_s": 0.053034033,
+          "user_s": 0.05450300000000041,
+          "system_s": 0.014091000000000076
         },
         {
-          "wall_s": 0.049109245,
-          "user_s": 0.040752000000004784,
-          "system_s": 0.008149999999999658
+          "wall_s": 0.05305272,
+          "user_s": 0.04964400000000069,
+          "system_s": 0.021269000000000204
         }
       ],
-      "median_s": 0.037618147,
-      "min_s": 0.036002369,
-      "max_s": 0.049109245
+      "median_s": 0.053034033,
+      "min_s": 0.051241288,
+      "max_s": 0.06179006
     },
     {
       "program": "examples/todo.mo",
@@ -1692,54 +1803,54 @@
       "expected_stdout": "",
       "runs": [
         {
-          "wall_s": 0.045962,
-          "user_s": 0.04135399999999834,
-          "system_s": 0.004135000000000222
+          "wall_s": 0.048133848,
+          "user_s": 0.04235900000000026,
+          "system_s": 0.0042360000000000175
         },
         {
-          "wall_s": 0.035461501,
-          "user_s": 0.02733699999999928,
-          "system_s": 0.0078099999999996506
+          "wall_s": 0.05114168,
+          "user_s": 0.035826000000000136,
+          "system_s": 0.01102000000000003
         },
         {
-          "wall_s": 0.035057869,
-          "user_s": 0.027030999999997363,
-          "system_s": 0.007722999999999924
+          "wall_s": 0.047310454,
+          "user_s": 0.03823499999999935,
+          "system_s": 0.007653999999999828
         },
         {
-          "wall_s": 0.035616161,
-          "user_s": 0.030906000000001654,
-          "system_s": 0.004414999999999836
+          "wall_s": 0.047182685,
+          "user_s": 0.032268000000000185,
+          "system_s": 0.010755999999999766
         },
         {
-          "wall_s": 0.035239606,
-          "user_s": 0.027187000000004957,
-          "system_s": 0.007767999999999997
+          "wall_s": 0.047225868,
+          "user_s": 0.039791999999998495,
+          "system_s": 0.0036329999999997753
         },
         {
-          "wall_s": 0.034898969,
-          "user_s": 0.026948999999994783,
-          "system_s": 0.007698999999999678
+          "wall_s": 0.047238337,
+          "user_s": 0.03885900000000042,
+          "system_s": 0.007727000000000039
         },
         {
-          "wall_s": 0.033856564,
-          "user_s": 0.03360200000000191,
-          "system_s": 0.0
+          "wall_s": 0.050744048,
+          "user_s": 0.028235000000000454,
+          "system_s": 0.018644000000000105
         },
         {
-          "wall_s": 0.0362539,
-          "user_s": 0.03596600000000194,
-          "system_s": 0.0
+          "wall_s": 0.048607743,
+          "user_s": 0.041818999999998496,
+          "system_s": 0.0038569999999999993
         },
         {
-          "wall_s": 0.034664025,
-          "user_s": 0.02578799999999859,
-          "system_s": 0.008595999999999826
+          "wall_s": 0.047930696,
+          "user_s": 0.03854899999999972,
+          "system_s": 0.007715000000000138
         }
       ],
-      "median_s": 0.035239606,
-      "min_s": 0.033856564,
-      "max_s": 0.045962
+      "median_s": 0.047930696,
+      "min_s": 0.047182685,
+      "max_s": 0.05114168
     },
     {
       "program": "examples/wc.mo",
@@ -1750,54 +1861,54 @@
       "expected_stdout": "",
       "runs": [
         {
-          "wall_s": 0.023011748,
-          "user_s": 0.018169000000000324,
-          "system_s": 0.004541999999999824
+          "wall_s": 0.030664108,
+          "user_s": 0.022180999999999784,
+          "system_s": 0.007539999999999991
         },
         {
-          "wall_s": 0.018998329,
-          "user_s": 0.01870699999999914,
-          "system_s": 0.0
+          "wall_s": 0.037403977,
+          "user_s": 0.027267000000000152,
+          "system_s": 0.00900500000000004
         },
         {
-          "wall_s": 0.018443971,
-          "user_s": 0.00910299999999964,
-          "system_s": 0.009103000000000083
+          "wall_s": 0.028397988,
+          "user_s": 0.022331000000000323,
+          "system_s": 0.0037679999999999936
         },
         {
-          "wall_s": 0.018644938,
-          "user_s": 0.01833899999999744,
-          "system_s": 0.0
+          "wall_s": 0.027593722,
+          "user_s": 0.018613000000000213,
+          "system_s": 0.00735700000000028
         },
         {
-          "wall_s": 0.019084063,
-          "user_s": 0.018838999999999828,
-          "system_s": 0.0
+          "wall_s": 0.027362117,
+          "user_s": 0.01965200000000067,
+          "system_s": 0.003929999999999989
         },
         {
-          "wall_s": 0.018593003,
-          "user_s": 0.013732000000004518,
-          "system_s": 0.004578000000000415
+          "wall_s": 0.027504589,
+          "user_s": 0.010951000000000377,
+          "system_s": 0.014600999999999864
         },
         {
-          "wall_s": 0.026524354,
-          "user_s": 0.026286999999996397,
-          "system_s": 0.0
+          "wall_s": 0.028558967,
+          "user_s": 0.019640000000000768,
+          "system_s": 0.00789200000000001
         },
         {
-          "wall_s": 0.018852454,
-          "user_s": 0.00929000000000002,
-          "system_s": 0.00929100000000016
+          "wall_s": 0.027682624,
+          "user_s": 0.01748300000000036,
+          "system_s": 0.007054999999999811
         },
         {
-          "wall_s": 0.018232089,
-          "user_s": 0.017989000000000033,
-          "system_s": 0.0
+          "wall_s": 0.029497382,
+          "user_s": 0.019202999999999193,
+          "system_s": 0.006402000000000019
         }
       ],
-      "median_s": 0.018852454,
-      "min_s": 0.018232089,
-      "max_s": 0.026524354
+      "median_s": 0.028397988,
+      "min_s": 0.027362117,
+      "max_s": 0.037403977
     },
     {
       "program": "examples/wc.mo",
@@ -1805,57 +1916,57 @@
       "arguments": [],
       "cwd": ".",
       "stdin": "",
-      "expected_stdout": "passed Wc.count.example.1  examples/wc.mo:14:5\npassed Wc.count.example.2  examples/wc.mo:15:5\npassed Wc.count.example.3  examples/wc.mo:16:5\npassed Wc.row.example.1  examples/wc.mo:32:5\npassed Wc.test.1  examples/wc.mo:62:1\n5 passed, 0 failed, 0 stopped\n",
+      "expected_stdout": "passed Wc.count.example.1  examples/wc.mo:14:5\npassed Wc.count.example.2  examples/wc.mo:15:5\npassed Wc.count.example.3  examples/wc.mo:16:5\npassed Wc.row.example.1  examples/wc.mo:32:5\npassed Wc.test.1  examples/wc.mo:62:1\npassed Wc.test.2  examples/wc.mo:75:1\n6 passed, 0 failed, 0 stopped\n",
       "runs": [
         {
-          "wall_s": 0.037067934,
-          "user_s": 0.022055999999999187,
-          "system_s": 0.01470400000000005
+          "wall_s": 0.048328929,
+          "user_s": 0.034267999999999965,
+          "system_s": 0.02040900000000001
         },
         {
-          "wall_s": 0.030436372,
-          "user_s": 0.025911000000000683,
-          "system_s": 0.004318000000000044
+          "wall_s": 0.048894519,
+          "user_s": 0.04195499999999974,
+          "system_s": 0.014168999999999987
         },
         {
-          "wall_s": 0.03062768,
-          "user_s": 0.022751000000003074,
-          "system_s": 0.007583999999999591
+          "wall_s": 0.046289737,
+          "user_s": 0.024503000000000164,
+          "system_s": 0.024503000000000164
         },
         {
-          "wall_s": 0.034904172,
-          "user_s": 0.026949000000001888,
-          "system_s": 0.007700000000000262
+          "wall_s": 0.046812634,
+          "user_s": 0.030352999999999852,
+          "system_s": 0.018232999999999944
         },
         {
-          "wall_s": 0.030245873,
-          "user_s": 0.01865699999999748,
-          "system_s": 0.011194000000000148
+          "wall_s": 0.046404978,
+          "user_s": 0.026958999999999733,
+          "system_s": 0.015405000000000335
         },
         {
-          "wall_s": 0.029320517,
-          "user_s": 0.025456999999995844,
-          "system_s": 0.0036359999999997505
+          "wall_s": 0.046410156,
+          "user_s": 0.03834099999999907,
+          "system_s": 0.003833999999999893
         },
         {
-          "wall_s": 0.029111358,
-          "user_s": 0.02066899999999805,
-          "system_s": 0.008268000000000164
+          "wall_s": 0.051531649,
+          "user_s": 0.04543499999999945,
+          "system_s": 0.014394999999999936
         },
         {
-          "wall_s": 0.031654046,
-          "user_s": 0.019649999999998613,
-          "system_s": 0.011788999999999827
+          "wall_s": 0.047963345,
+          "user_s": 0.046490999999999616,
+          "system_s": 0.010836999999999986
         },
         {
-          "wall_s": 0.029701275,
-          "user_s": 0.021061000000003105,
-          "system_s": 0.008346000000000409
+          "wall_s": 0.046752194,
+          "user_s": 0.04134600000000077,
+          "system_s": 0.004134000000000082
         }
       ],
-      "median_s": 0.030436372,
-      "min_s": 0.029111358,
-      "max_s": 0.037067934
+      "median_s": 0.046812634,
+      "min_s": 0.046289737,
+      "max_s": 0.051531649
     },
     {
       "program": "examples/wc.mo",
@@ -1869,54 +1980,54 @@
       "expected_stdout": "      2       3      14 tests/golden/sample-wc/data/a.txt\n      1       1       6 tests/golden/sample-wc/data/b.txt\n      3       4      20 total\n",
       "runs": [
         {
-          "wall_s": 0.031410263,
-          "user_s": 0.026689000000001073,
-          "system_s": 0.0044480000000000075
-        },
-        {
-          "wall_s": 0.031084506,
-          "user_s": 0.011548000000001224,
-          "system_s": 0.019247000000000014
-        },
-        {
-          "wall_s": 0.030078045,
-          "user_s": 0.02608899999999892,
-          "system_s": 0.0037280000000001756
-        },
-        {
-          "wall_s": 0.033413354,
-          "user_s": 0.028967999999998995,
-          "system_s": 0.004137999999999753
-        },
-        {
-          "wall_s": 0.031269496,
-          "user_s": 0.026591000000003362,
-          "system_s": 0.0044319999999999915
-        },
-        {
-          "wall_s": 0.030003555,
-          "user_s": 0.02552400000000432,
-          "system_s": 0.00425399999999998
-        },
-        {
-          "wall_s": 0.030877249,
-          "user_s": 0.03060100000000432,
+          "wall_s": 0.048398853,
+          "user_s": 0.04736600000000024,
           "system_s": 0.0
         },
         {
-          "wall_s": 0.030014066,
-          "user_s": 0.01856300000000033,
-          "system_s": 0.01113799999999987
+          "wall_s": 0.04978893,
+          "user_s": 0.038508999999999904,
+          "system_s": 0.00810999999999995
         },
         {
-          "wall_s": 0.029636585,
-          "user_s": 0.018380999999997982,
-          "system_s": 0.011027999999999594
+          "wall_s": 0.043938011,
+          "user_s": 0.028711999999999627,
+          "system_s": 0.010766999999999971
+        },
+        {
+          "wall_s": 0.04447598,
+          "user_s": 0.026582000000000328,
+          "system_s": 0.015190000000000037
+        },
+        {
+          "wall_s": 0.043503414,
+          "user_s": 0.03461599999999976,
+          "system_s": 0.007695000000000007
+        },
+        {
+          "wall_s": 0.043895627,
+          "user_s": 0.02211199999999991,
+          "system_s": 0.018479000000000134
+        },
+        {
+          "wall_s": 0.046065473,
+          "user_s": 0.04021399999999886,
+          "system_s": 0.00402199999999997
+        },
+        {
+          "wall_s": 0.044000463,
+          "user_s": 0.02603900000000081,
+          "system_s": 0.014931999999999945
+        },
+        {
+          "wall_s": 0.042978273,
+          "user_s": 0.03043999999999869,
+          "system_s": 0.011426999999999854
         }
       ],
-      "median_s": 0.030877249,
-      "min_s": 0.029636585,
-      "max_s": 0.033413354
+      "median_s": 0.044000463,
+      "min_s": 0.042978273,
+      "max_s": 0.04978893
     },
     {
       "program": "bench/performance/list-building.mo",
@@ -1927,54 +2038,54 @@
       "expected_stdout": "100000 4999950000\n",
       "runs": [
         {
-          "wall_s": 0.145784926,
-          "user_s": 0.12982799999999983,
-          "system_s": 0.015738999999999947
+          "wall_s": 0.098122454,
+          "user_s": 0.08726900000000004,
+          "system_s": 0.007948999999999984
         },
         {
-          "wall_s": 0.145235878,
-          "user_s": 0.13289999999999935,
-          "system_s": 0.012081999999999926
+          "wall_s": 0.100167745,
+          "user_s": 0.08128700000000011,
+          "system_s": 0.014913000000000065
         },
         {
-          "wall_s": 0.140769487,
-          "user_s": 0.12848400000000026,
-          "system_s": 0.012045000000000083
+          "wall_s": 0.100038032,
+          "user_s": 0.07659100000000052,
+          "system_s": 0.019641999999999937
         },
         {
-          "wall_s": 0.146946911,
-          "user_s": 0.13083600000000217,
-          "system_s": 0.01585900000000029
+          "wall_s": 0.10192698,
+          "user_s": 0.08008599999999966,
+          "system_s": 0.02011099999999999
         },
         {
-          "wall_s": 0.141433857,
-          "user_s": 0.13333699999999737,
-          "system_s": 0.007845999999999798
+          "wall_s": 0.097829238,
+          "user_s": 0.08725500000000075,
+          "system_s": 0.00787899999999997
         },
         {
-          "wall_s": 0.146169546,
-          "user_s": 0.1340099999999964,
-          "system_s": 0.01183000000000023
+          "wall_s": 0.096847989,
+          "user_s": 0.07105700000000148,
+          "system_s": 0.022438999999999876
         },
         {
-          "wall_s": 0.140913311,
-          "user_s": 0.1406069999999957,
-          "system_s": 0.0
+          "wall_s": 0.0988466,
+          "user_s": 0.08229300000000173,
+          "system_s": 0.015674000000000188
         },
         {
-          "wall_s": 0.141244628,
-          "user_s": 0.128783999999996,
-          "system_s": 0.01207400000000014
+          "wall_s": 0.098936844,
+          "user_s": 0.08369500000000052,
+          "system_s": 0.012493000000000087
         },
         {
-          "wall_s": 0.142528881,
-          "user_s": 0.1381680000000003,
-          "system_s": 0.004066000000000791
+          "wall_s": 0.105870943,
+          "user_s": 0.09450600000000087,
+          "system_s": 0.008615999999999957
         }
       ],
-      "median_s": 0.142528881,
-      "min_s": 0.140769487,
-      "max_s": 0.146946911
+      "median_s": 0.098936844,
+      "min_s": 0.096847989,
+      "max_s": 0.105870943
     },
     {
       "program": "bench/performance/map-updates.mo",
@@ -1985,54 +2096,54 @@
       "expected_stdout": "1000 100000 100\n",
       "runs": [
         {
-          "wall_s": 0.181625923,
-          "user_s": 0.17729500000000087,
-          "system_s": 0.00402900000000006
+          "wall_s": 0.150629315,
+          "user_s": 0.1406609999999997,
+          "system_s": 0.00803799999999999
         },
         {
-          "wall_s": 0.182990401,
-          "user_s": 0.17434300000000036,
-          "system_s": 0.007934000000000108
+          "wall_s": 0.153421306,
+          "user_s": 0.14838799999999974,
+          "system_s": 0.0040160000000000196
         },
         {
-          "wall_s": 0.178220774,
-          "user_s": 0.16988399999999615,
-          "system_s": 0.008090000000000153
+          "wall_s": 0.157607328,
+          "user_s": 0.14384399999999964,
+          "system_s": 0.01221899999999998
         },
         {
-          "wall_s": 0.181839485,
-          "user_s": 0.17352300000000298,
-          "system_s": 0.008070999999999717
+          "wall_s": 0.151589752,
+          "user_s": 0.13990499999999972,
+          "system_s": 0.007772999999999808
         },
         {
-          "wall_s": 0.178864788,
-          "user_s": 0.16646599999999978,
-          "system_s": 0.012180000000000302
+          "wall_s": 0.150677014,
+          "user_s": 0.14107300000000045,
+          "system_s": 0.008071999999999857
         },
         {
-          "wall_s": 0.181339389,
-          "user_s": 0.1729479999999981,
-          "system_s": 0.00804399999999994
+          "wall_s": 0.152385073,
+          "user_s": 0.14630399999999888,
+          "system_s": 0.003978000000000037
         },
         {
-          "wall_s": 0.209921559,
-          "user_s": 0.1934220000000053,
-          "system_s": 0.01612200000000019
+          "wall_s": 0.153012005,
+          "user_s": 0.13918199999999992,
+          "system_s": 0.011930999999999692
         },
         {
-          "wall_s": 0.18007657,
-          "user_s": 0.17580200000000445,
-          "system_s": 0.0039959999999998885
+          "wall_s": 0.160854204,
+          "user_s": 0.14412999999999876,
+          "system_s": 0.008306000000000147
         },
         {
-          "wall_s": 0.178523404,
-          "user_s": 0.17425599999999974,
-          "system_s": 0.003961999999999577
+          "wall_s": 0.150786185,
+          "user_s": 0.14085200000000064,
+          "system_s": 0.00804999999999989
         }
       ],
-      "median_s": 0.181339389,
-      "min_s": 0.178220774,
-      "max_s": 0.209921559
+      "median_s": 0.152385073,
+      "min_s": 0.150629315,
+      "max_s": 0.160854204
     },
     {
       "program": "bench/performance/text-processing.mo",
@@ -2043,54 +2154,54 @@
       "expected_stdout": "30000 130000\n",
       "runs": [
         {
-          "wall_s": 0.061034768,
-          "user_s": 0.05320199999999886,
-          "system_s": 0.007601999999999887
+          "wall_s": 0.058626808,
+          "user_s": 0.05024300000000004,
+          "system_s": 0.007732000000000072
         },
         {
-          "wall_s": 0.061108788,
-          "user_s": 0.048694000000001125,
-          "system_s": 0.012173000000000211
+          "wall_s": 0.059047453,
+          "user_s": 0.04072600000000026,
+          "system_s": 0.014837999999999907
         },
         {
-          "wall_s": 0.06166291,
-          "user_s": 0.046040000000004966,
-          "system_s": 0.015346999999999777
+          "wall_s": 0.058765384,
+          "user_s": 0.04986900000000016,
+          "system_s": 0.0038370000000000903
         },
         {
-          "wall_s": 0.063212634,
-          "user_s": 0.05511699999999564,
-          "system_s": 0.007874000000000159
+          "wall_s": 0.059939269,
+          "user_s": 0.04747900000000005,
+          "system_s": 0.012029000000000067
         },
         {
-          "wall_s": 0.060103216,
-          "user_s": 0.05549299999999846,
-          "system_s": 0.004268999999999856
+          "wall_s": 0.062302553,
+          "user_s": 0.050950999999999524,
+          "system_s": 0.007328000000000223
         },
         {
-          "wall_s": 0.061470911,
-          "user_s": 0.057151000000004615,
-          "system_s": 0.004081999999999919
+          "wall_s": 0.058244981,
+          "user_s": 0.04393400000000014,
+          "system_s": 0.012039999999999829
         },
         {
-          "wall_s": 0.062285678,
-          "user_s": 0.04957799999999679,
-          "system_s": 0.012394999999999712
+          "wall_s": 0.060570097,
+          "user_s": 0.04665999999999926,
+          "system_s": 0.011664999999999814
         },
         {
-          "wall_s": 0.058954413,
-          "user_s": 0.04186299999999932,
-          "system_s": 0.016745000000000232
+          "wall_s": 0.060274807,
+          "user_s": 0.049924000000000746,
+          "system_s": 0.007681000000000271
         },
         {
-          "wall_s": 0.059543607,
-          "user_s": 0.04745199999999983,
-          "system_s": 0.011862999999999957
+          "wall_s": 0.059165848,
+          "user_s": 0.05486799999999903,
+          "system_s": 0.003921000000000063
         }
       ],
-      "median_s": 0.061108788,
-      "min_s": 0.058954413,
-      "max_s": 0.063212634
+      "median_s": 0.059165848,
+      "min_s": 0.058244981,
+      "max_s": 0.062302553
     }
   ]
 }

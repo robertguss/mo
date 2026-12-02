@@ -896,6 +896,7 @@ An ability is something a type can do. There are six, all built in:
 | `Order` | `<`, `<=`, `>`, `>=`, `sort`, `min` and `max` | `fn compare(a: T, b: T) : Ordering` |
 | `Text` | a text form, for `#{...}` and printing | `fn to_text(x: T) : Text` |
 | `Number` | `+`, `-`, `*`, `/`, `%` and `sum` | nothing: only `Int`, `BigInt`, `Decimal` and `Float` have it; times and durations also add and subtract (3.9) |
+| `Json` | `to_json`, `Json.encode`, `Json.decode[T]` and `Json.schema[T]` | `fn to_json(x: T) : Json` and `fn from_json(j: Json) : Result(T, Text)` |
 
 <!-- mo-example: fragment -->
 ```mo
@@ -1447,11 +1448,11 @@ end
 
 ### 11.7 Actors
 
-A module declares at most one in-process stateful actor capability with `actor Name ... end`, and never alongside `service` (E0111, E0099). Its clauses occur in order: `state Type = expr`, `calls fn1, fn2, ...` naming at least one local handler, zero or more `every Duration fn` timers, and zero or more `promise` or `promise on call` invariants (section 12.2); an `actor` has no `token` clause (E0111). `actor` and `Actor` are reserved, while `calls` remains an ordinary identifier outside its clause position.
+A module declares at most one in-process stateful actor capability with `actor Name ... end` or persistent `durable actor Name ... end`, and never alongside `service` (E0111, E0099). Its clauses occur in order: `state Type = expr`, `calls fn1, fn2, ...` naming at least one local handler, zero or more `every Duration fn` timers, and zero or more `promise` or `promise on call` invariants (section 12.2); an `actor` has no `token` clause (E0111). `actor` and `Actor` are reserved, while `durable` and `calls` remain ordinary identifiers outside their clause positions.
 
 `Name` is an opaque capability type (without abilities and never exposed with `(..)`): it can be listed once per actor type on `main` (section 11.2), bound with `actor name: Name` in an `api` block (section 11.6), passed as a function parameter, or started deterministically in tests with `Actor.start(Name)` or `Actor.start_at(Name, at)` (section 12.4). Actor state, call inputs and replies follow `service`'s purity, visibility and update rules (section 11.5): a handler takes `(State, Time, ...)` and returns `Reply` (read-only), `(State, Reply)` (updating), or `Result((State, Reply), E)` (updating on `Ok`).
 
-Calling `handle.call(args...)` (or `handle.call` with no extra arguments) sends a synchronous message into the actor's isolated heap and projects the state out, returning `Reply` or `Result(Reply, E)` and stopping the caller if the actor is stopped or the handler fails with a bug; `Actor.send(handle, Name.call, args...)` returns `Result(ProjectedReply, SimulationError)` instead. In `mo serve` and `mo run`, each declared actor runs in memory with serialized mailbox access, timers and supervisor restarts (5 failures in 60 seconds restart from its initial state, and 3 restarts in 10 minutes stop it); `mo test` runs `Module.service.recovery` and `Module.service.promise.N` on every actor.
+Calling `handle.call(args...)` (or `handle.call` with no extra arguments) sends a synchronous message into the actor's isolated heap and projects the state out, returning `Reply` or `Result(Reply, E)` and stopping the caller if the actor is stopped or the handler fails with a bug; `Actor.send(handle, Name.call, args...)` returns `Result(ProjectedReply, SimulationError)` instead. In `mo serve` and `mo run`, each declared actor runs in memory with serialized mailbox access, timers and supervisor restarts (5 failures in 60 seconds restart from its initial state, and 3 restarts in 10 minutes stop it); a `durable actor` started under `mo serve --data DIR` additionally persists state transitions in SQLite WAL/snapshots across restarts and `mo push` reloads. `mo test` runs `Module.service.recovery` and `Module.service.promise.N` on every actor.
 
 ```mo
 module RateLimit
@@ -1852,9 +1853,12 @@ first, and its other holders keep the old value.
 ### 13.4 The `mo` command
 
 Each command is given the file of the program's main module; `mo check` and `mo
-test` also accept a library module. `mo check FILE`
-reports the program's errors, `mo run [--root DIR] [--state-dir DIR] FILE [ARGS...]` runs it with the
-arguments after the file's name (granting `DIR`, `.` by default, as the starting folder for `Files`, `ReadFiles` and `Command`, and for `Sqlite` unless `--state-dir` names another folder), and `mo test FILE` checks its examples,
+test` also accept a library module. `mo check [--emit=core|bytecode|symbols] FILE`
+reports the program's errors or emits lowered Mo Core, disassembled bytecode, or
+a compiler-exact symbol/call/test JSON index, `mo run [--sandbox [--read-only]
+[--allow-hosts HOSTS] [--timeout SECONDS] [--max-work N] [--json]] [--record PATH]
+[--root DIR] [--state-dir DIR] FILE [ARGS...]` runs a `.mo` program or compiled `.bc`
+file with the arguments after the file's name (granting `DIR`, `.` by default, as the starting folder for `Files`, `ReadFiles` and `Command`, and for `Sqlite` unless `--state-dir` names another folder, or running under fail-closed `--sandbox` capability and OS limits), and `mo test FILE` checks its examples,
 promises and tests. `mo diff [OLD] NEW` compares `NEW` against `OLD`, or against
 Git `HEAD` when `OLD` is omitted: it reports authority changes (capability
 parameters and literal `within`, `read_only`, `allow_hosts` and `allow_programs` narrowings),
@@ -1867,9 +1871,9 @@ main to emit (E0079). `mo install FILE [--name NAME] [--bin-dir DIR] [--root DIR
 on 127.0.0.1, with its saved state in the folder `DIR`, which must exist;
 `--allow-host` also accepts requests that give `NAME` as their host, as a proxy
 in front of it does, and `mo serve FILE [--port N] [--bind HOST] [--workers N]
-[--watch] [--data DIR] [--ready-file PATH]` runs an `api` server `FILE` declares (section 11.6)
+[--watch] [--data DIR] [--ready-file PATH] [--inspector] [--record DIR]` runs an `api` server `FILE` declares (section 11.6)
 over concurrent HTTP/1.1 keep-alive (defaulting to `127.0.0.1`, `8` workers
-from `1` to `64`, the `api` block's `port` or an ephemeral OS port when `--port 0` is given, and `.` for `--data`; `--ready-file PATH` atomically writes JSON with `url`, `port`, `pid`, `data_dir` and `started_at` once the listener is bound and ready), logging
+from `1` to `64`, the `api` block's `port` or an ephemeral OS port when `--port 0` is given, and `.` for `--data`; `--ready-file PATH` atomically writes JSON with `url`, `port`, `pid`, `data_dir` and `started_at` once the listener is bound and ready; `--inspector` serves the local `/__mo` dashboard and refuses non-loopback `--bind` addresses and non-loopback `Host` headers), logging
 sanitized request lines, pooling per-worker SQLite connections with automatic
 rollback on defect, running declared `api` background jobs (periodic `every`
 ticks and durable `arvo_jobs` queue rows with exponential-backoff retry and
@@ -1879,10 +1883,12 @@ isolating each request so a handler bug logs a failure and answers status `500`
 without stopping the server. Public HTTP on a service exposes only the service's declared tools. When
 `--admin-socket PATH` is given, `mo serve` binds a mode-0600 Unix domain socket
 at `PATH` exposing built-in operator views and live `mo push` upgrade tools,
-authenticated by OS filesystem permissions.
+authenticated by OS filesystem permissions; `mo push FILE --admin-socket PATH`
+pushes a typed live upgrade (with optional `--base DIGEST` and `--migrate Module.fn`)
+to that running service.
 `mo fetch --admin-socket PATH --export state|failure ID --out FILE`,
 run on the same host, saves an export of the state or of one retained failure
-over the admin socket to a new private file. `mo format` and `mo fix` rewrite the files they are given, and `mo format --stdin` formats standard input to standard output.
+over the admin socket to a new private file. `mo format` and `mo fix` rewrite the files they are given, and `mo format --stdin` formats standard input to standard output. `mo deps [--update]` fetches and locks git dependencies into `.mo/deps` and `mo.lock` (section 10.3), `mo mcp` runs the stdio MCP tool server for coding agents, and `mo lsp` runs the stdio Language Server Protocol server for editors.
 `mo guide` needs no file. It prints a short guide for agents writing Mo,
 matched to the installed version: how to work with the `mo` command, a small
 complete program with its tests, and when a task is done. `mo guide
@@ -1941,7 +1947,9 @@ was `reproduced`. `FILE` must be the unchanged program that recorded the
 failure, and the `mo` that replays it the one that recorded it. `--fix
 REVISED` then runs the handler of the same name in the program `REVISED` on
 the same inputs, and its verdict is `verified` only when the original failure
-reproduced and the revision succeeded. `mo query FILE FUNCTION` runs a
+reproduced and the revision succeeded. `mo replay FILE.motrace [--fix REVISED] [--to-test]`
+replays any recorded flight trace with zero I/O or synthesizes a redacted zero-I/O
+regression test, `mo rewind FILE.motrace [--step N] [--back N] [--watch-var VAR] [--inspect PATH] [--mcp]` steps deterministically through a `.motrace` flight trace, and `mo rehearse --artifact ARTIFACT --old-bundle OLD --candidate CANDIDATE` validates a candidate upgrade offline against an exported state artifact. `mo query FILE FUNCTION` runs a
 function of the program over an exported or live state (`--export ARTIFACT` or
 `--admin-socket PATH`) or over a retained failure's inputs (`--failure ID` with
 `--data DIR`, `--export ARTIFACT` or `--admin-socket PATH`). The function takes
@@ -1954,8 +1962,8 @@ result they report holds, 1 when it does not or they refuse, and 2 for a mistake
 in the command; `mo query` exits 70 when its function stops with a bug
 (section 13.2).
 
-`mo check --json`, `mo test --json`, `mo diff --json`, and `--json` on `mo
-replay`, `mo query` and `mo history` write one JSON object per line to standard
+`mo check --json`, `mo test --json`, `mo diff --json`, `mo run --sandbox --json`, and `--json` on `mo
+replay`, `mo rewind`, `mo query`, `mo push`, `mo rehearse` and `mo history` write one JSON object per line to standard
 output: first the format's version, then one for each error and for each
 example, promise and test run or each outcome reported (including `mutant_killed`, `mutant_survived` and `mutant_summary` on `mo test --json --mutants`, and `strength_case` and `strength_summary` on `mo test --json --strength DIR`), and last the totals and
 the exit status. Within a major version of the format, every field keeps its
@@ -2566,8 +2574,10 @@ Text)` build requests; and `header(name: Text) : Option(Text)`,
 `Api.text_response(status: Int, body: Text)`, `Api.html_response(status: Int,
 html: Text)`, `Api.no_content()`, `Api.redirect(location: Text)` (`302`),
 `Api.redirect_see_other(location: Text)` (`303`), `Api.redirect_with(status:
-Int, location: Text)` (`301`, `302`, `303`, `307` or `308`) and
-`Api.sse_response(events: List((Option(Text), Text)))` build responses, and a
+Int, location: Text)` (`301`, `302`, `303`, `307` or `308`),
+`Api.sse_response(events: List((Option(Text), Text)))`,
+`Api.with_sse_relay(res: Api.Response, net: Network, relay: Api.SseRelay) : Api.Response` and
+`Api.sse_relay_stream(net: Network, initial_events: List((Option(Text), Text)), relay: Api.SseRelay) : Api.Response` (the relay helpers require a `Network` capability and enforce its `allow_hosts` allowlist before opening any upstream relay) build responses, and a
 response has `with_header(name: Text, value: Text)`, `add_header(name: Text,
 value: Text)`, `ok? : Bool`, `header(name: Text) : Option(Text)`,
 `headers_named(name: Text) : List(Text)`, `text : Text` and
@@ -2637,11 +2647,21 @@ in years 1 to 9999 with `Equal`, `Hash`, `Order`, `Text` (`"YYYY-MM-DD"`) and
 `2026-01-31` plus 1 month is `2026-02-28`), `days_between(a: Date, b: Date) : Int`,
 `first_of_month : Date`, `end_of_month : Date` and `short_label : Text`.
 
+**Inspect**, with `use Inspect`, builds structured inspector projections rendered
+by `--admin-socket`, `/__mo` and `mo rewind`: `InspectView` (`Summary(text: Text)`,
+`Table(title: Text, columns: List(Text), rows: List(List(Text)))`,
+`Tree(label: Text, children: List(InspectView))`,
+`KeyValues(title: Text, entries: List((Text, Text)))` and
+`Diff(before: Text, after: Text)`), constructed with `Inspect.summary`,
+`Inspect.table`, `Inspect.tree`, `Inspect.key_values` and `Inspect.diff`, and
+encoded via `Inspect.to_json(view: InspectView) : Json` and
+`Inspect.render_json(view: InspectView) : Text`.
+
 ## 15. What comes later
 
 Live upgrades, including migrating saved state to a changed type, are tools
 (`docs/design/upgrades.md`) and change no rule in this reference. Demanding that
-a function update its input in place (Phase 8); packages and user-defined
+a function update its input in place (Phase 8); user-defined
 abilities (Phase 9). Phases 8 and 9 change no rule in this reference.
 
 ## Appendix A. Errors
@@ -2682,10 +2702,10 @@ exposed     = name | Name | Name "(" ".." ")"
 use         = "use" Path ("{" (name | Name) ("," (name | Name))* "}")? NL
 item        = function | struct | enum | test | service | actor | api | name "=" expr NL
 service     = "service" NL ("state" type "=" expr NL | "tools" name ("," name)* NL | "every" expr name NL | "token" "from" "env" text NL | promise)* "end" NL
-actor       = "actor" Name NL ("state" type "=" expr NL | "calls" name ("," name)* NL | "every" expr name NL | promise)* "end" NL
+actor       = "durable"? "actor" Name NL ("state" type "=" expr NL | "calls" name ("," name)* NL | "every" expr name NL | promise)* "end" NL
 api         = "api" NL api-clause* "end" NL
-api-clause  = "port" digits NL | "cors" text NL | "sqlite" name "from" text NL | "actor" name ":" type NL | "static" text "from" text NL | "auth" type "via" (Name ".")? name NL | "job" text (Name ".")? name ("every" expr)? NL | "status" Name ("." Name)? ("(" "_" ("," "_")* ")")? "=" digits NL | api-route
-api-route   = ("get" | "post" | "put" | "patch" | "delete") text (Name ".")? name NL | "scope" text NL api-route* "end" NL
+api-clause  = "port" digits NL | "cors" text NL | "sqlite" name "from" text NL | "actor" name ":" type NL | "static" text "from" text NL | "auth" type "via" (Name ".")? name NL | "job" text (Name ".")? name ("every" expr)? NL | "status" Name ("." Name)? ("(" "_" ("," "_")* ")")? "=" digits NL | "wrap" (Name ".")? name NL | api-route
+api-route   = ("get" | "post" | "put" | "patch" | "delete") text (Name ".")? name NL | "scope" text NL (api-route | "wrap" (Name ".")? name NL)* "end" NL
 function    = "fn" name "(" params? ")" (":" type)? where? NL (promise | examples)* statement* "end" NL
 params      = name ":" type ("," name ":" type)*
 where       = "where" Name ":" Name ("," Name ":" Name)*
@@ -2710,12 +2730,13 @@ expr        = "if" expr ":" expr "else" (":" expr | expr)        # one-line if; 
             | expr ("implies" | "or" | "and") expr | "not" expr
             | expr ("==" | "!=" | "<" | "<=" | ">" | ">=") expr | expr "is" pattern
             | expr ".." expr | expr ("+" | "-" | "*" | "/" | "%") expr | ("-" | "try") expr
-            | expr "." (name | Name | digits) | expr "[" type ("," type)* "]" | expr "(" (arg ("," arg)*)? ")"
+            | expr "." (name | Name | digits) | expr "[" type ("," type)* "]" | expr "(" (arg ("," arg)*)? ")" | expr "with" "{" (name ":" expr ("," name ":" expr)*)? "}"
             | literal | name | Name | "(" expr ")" | "(" expr ("," expr)+ ")"
             | "[" (expr ("," expr)*)? "]" | "{" (expr ":" expr ("," expr ":" expr)*)? "}"
             | "case" expr NL arm (arm | statement)* "end"
             | "fn" "(" (name ("," name)*)? ")" (expr | NL statement*) "end"
             | "stop" text
+literal     = whole | decimal | char | text | "true" | "false"
 arg         = expr | name ":" expr
 arm         = pattern ("|" pattern)* ("if" expr)? ":" simple? NL
 target      = name ("." name)* | "_" | "(" binding ("," binding)+ ")"

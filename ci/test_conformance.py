@@ -196,6 +196,74 @@ class ConformanceCheck(unittest.TestCase):
                          "2.3/1\t- First line continues.\n2.3/2\t- Second rule.\n"
                          "2.3/3\tfn var\n2.3/4\t| `Int` | whole |\nB/1\tA final rule.\n")
 
+    def test_bidirectional_cli_grammar_and_stdlib_checks(self):
+        self.reference.write_text(
+            "## 13. Command\n\n### 13.4 The `mo` command\n\n"
+            "Use `mo check FILE`.\n\n"
+            "## 14. The core library\n\n"
+            "**Json** decodes values.\n\n"
+            "## Appendix B. Grammar\n\n"
+            "Summary below.\n\n"
+            "```text\nstatement = \"fn\" name\n```\n"
+        )
+        self.snapshot.write_text(
+            "13.4/1\tUse `mo check FILE`.\n"
+            "14/1\t**Json** decodes values.\n"
+            "B/1\tSummary below.\n"
+            "B/2\tstatement = \"fn\" name\n"
+        )
+        self.index.write_text(
+            HEADER
+            + "13.4/1\tgood\t\t\t\n"
+            + "14/1\tgood\t\t\t\n"
+            + "B/1\tgood\t\t\t\n"
+            + "B/2\tgood\t\t\t\n"
+        )
+        cli_path = self.root / "crates/mo-cli/src/cli.rs"
+        cli_path.parent.mkdir(parents=True, exist_ok=True)
+        cli_path.write_text("const ALL_COMMANDS: &[Command] = &[Command::Check];\n")
+        grammar_path = self.root / "grammar/mo.y"
+        grammar_path.parent.mkdir(parents=True, exist_ok=True)
+        grammar_path.write_text('%token NAME "name"\n%token FN "fn"\n%%\nstart : ;\n')
+        lib_dir = self.root / "lib"
+        lib_dir.mkdir(exist_ok=True)
+        (lib_dir / "json.mo").write_text("module Json\n")
+        (lib_dir / "display.mo").write_text("module Display\n")
+        self.assertEqual(self.command().returncode, 0)
+
+        # Undocumented CLI subcommand fails.
+        cli_path.write_text("const ALL_COMMANDS: &[Command] = &[Command::Check, Command::Run];\n")
+        self.rejected("CLI command `mo run` is missing")
+        cli_path.write_text("const ALL_COMMANDS: &[Command] = &[Command::Check];\n")
+
+        # Undocumented grammar keyword fails.
+        grammar_path.write_text('%token NAME "name"\n%token FN "fn"\n%token DURABLE "durable"\n%%\nstart : ;\n')
+        self.rejected('grammar keyword "durable" (DURABLE)')
+        grammar_path.write_text('%token NAME "name"\n%token FN "fn"\n%%\nstart : ;\n')
+
+        # Undocumented stdlib module fails.
+        (lib_dir / "foo-bar.mo").write_text("module FooBar\n")
+        self.rejected("stdlib module FooBar (lib/foo-bar.mo) is not documented")
+        (lib_dir / "foo-bar.mo").unlink()
+
+        # Stale experimental allowlist fails if Display is documented in section 14.
+        self.reference.write_text(
+            "## 13. Command\n\n### 13.4 The `mo` command\n\n"
+            "Use `mo check FILE`.\n\n"
+            "## 14. The core library\n\n"
+            "**Json** and **Display**.\n\n"
+            "## Appendix B. Grammar\n\n"
+            "Summary below.\n\n"
+            "```text\nstatement = \"fn\" name\n```\n"
+        )
+        self.snapshot.write_text(
+            "13.4/1\tUse `mo check FILE`.\n"
+            "14/1\t**Json** and **Display**.\n"
+            "B/1\tSummary below.\n"
+            "B/2\tstatement = \"fn\" name\n"
+        )
+        self.rejected("experimental module Display is now documented")
+
 
 if __name__ == "__main__":
     unittest.main()
