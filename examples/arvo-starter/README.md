@@ -1,6 +1,6 @@
 # Arvo + Inertia v2 Starter
 
-Minimal full-stack reference application combining Mo's declarative `api` server and pure-Mo `Arvo.*` framework (`lib/arvo/*.mo`) with Inertia v2, React 19, TypeScript, Tailwind CSS v4, and Vite—deploying as a single Mo binary + static asset directory with zero Node runtime in production.
+Minimal full-stack reference application combining Mo's declarative `api` server and the pure-Mo `arvo` package (`packages/arvo/src/*.mo` via [`mo.toml`](mo.toml)) with Inertia v2, React 19, TypeScript, Tailwind CSS v4, and Vite—deploying as a single Mo binary + static asset directory with zero Node runtime in production.
 
 ## Architecture Demonstrated
 

@@ -1,10 +1,10 @@
 ## Double-submit + session-bound CSRF protection compatible with `@inertiajs/react` and Axios
 ## (`XSRF-TOKEN` readable cookie + `X-XSRF-TOKEN` request header).
-module Arvo.Csrf
+module Csrf
 expose cookie_name, header_name, safe_method?, verify, verify_token, attach_cookie, clear_cookie
 use Api
-use Arvo.Cookie
-use Arvo.Session
+use Cookie
+use Session
 use Crypto
 
 cookie_name = "XSRF-TOKEN"

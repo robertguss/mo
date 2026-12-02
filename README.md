@@ -225,7 +225,8 @@ Set up syntax highlighting and format-on-save for **Zed** or **Cursor / VS Code*
 ## What's in this repository
 
 - **[`crates/`](Cargo.toml)** — 18 pure safe Rust crates (`mo-def`, `mo-base`, `mo-syntax`, `mo-check`, `mo-lower`, `mo-core`, `mo-codegen`, `mo-bytecode`, `mo-heap`, `mo-prim`, `mo-host`, `mo-gui`, `mo-vm`, `mo-test`, `mo-service`, `mo-upgrade`, `mo-cli`, `mo-fe`).
-- **[`lib/`](docs/design/library.md)** — Standard library written in Mo (embedded in the `mo` binary), including `Http`, `Json`, `Sqlite`, `Command`, `Crypto`, `Date`, `Unicode16`, `Api`, and the 12-module **[Arvo](docs/arvo.md)** web framework (`lib/arvo/`).
+- **[`lib/`](docs/design/library.md)** — Standard library written in Mo (embedded in the `mo` binary), including `Http`, `Json`, `Sqlite`, `Command`, `Crypto`, `Date`, `Unicode16`, and `Api`.
+- **[`packages/`](packages/arvo/README.md)** — First-party `mo.toml` packages, including the 12-module **[Arvo](docs/arvo.md)** web framework (`packages/arvo/`).
 - **[`examples/`](examples/README.md)** — Thirteen core sample programs plus the full-stack **[Arvo + Inertia v2 starter](examples/arvo-starter/README.md)**.
 - **[`tools/`](tools/README.md)** — Ten real CLI programs written in Mo, including `mox` (HTTP client), `moloc` (polyglot line counter), `moq` (JSON/CSV/SQLite slicer), `gh-sync`, `dev-pulse`, `work-etl`, `mo-harness` (confined coding-agent harness), `linkcheck`, `notioncopy`, and `tally`.
 - **[`services/`](services/README.md)** — Six services written in Mo: `mo-gateway` (LLM proxy & token budgeter), `mo-pocket` (backend-in-a-box), `mo-pulse` (error tracker & uptime monitor), `mo-pipe` (scheduled ETL daemon), `mo-vcr` (recording HTTPS chaos proxy), and `task-queue` (durable MCP service).

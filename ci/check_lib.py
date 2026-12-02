@@ -15,9 +15,9 @@ def main(argv):
     if len(argv) != 1:
         raise SystemExit("usage: check_lib.py MO")
     binary = str(pathlib.Path(argv[0]).resolve())
-    sources = sorted((root / "lib").rglob("*.mo"))
+    sources = sorted((root / "lib").rglob("*.mo")) + sorted((root / "packages").glob("*/src/*.mo"))
     if not sources:
-        raise SystemExit("no library files found in lib/")
+        raise SystemExit("no library or package files found in lib/ or packages/")
     failed = []
     for source in sources:
         path = str(source.relative_to(root))

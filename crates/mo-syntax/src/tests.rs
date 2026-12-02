@@ -818,6 +818,12 @@ fn formatter_rules_and_fixed_points() {
     );
     // API clauses.
     check_format_source(
+        "module Main\nuse PkgA.Utils as UtilsA  # keep alias\nuse PkgB.Utils as UtilsB { val, Box }\nas = 1\n",
+        Some(
+            "module Main\nuse PkgA.Utils as UtilsA  # keep alias\nuse PkgB.Utils as UtilsB{val, Box}\nas = 1\n",
+        ),
+    );
+    check_format_source(
         "api\njob \"mercury.sync\" MercurySync.run every 15.minutes\n\
          job \"tick\" tick every 1.seconds\n\
          job \"csv.import\" CsvImport.run\n\

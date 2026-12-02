@@ -231,10 +231,11 @@ static const struct {
     {"mcp", SOFT_MCP},
     {"status", SOFT_STATUS},
     {"durable", SOFT_DURABLE},
+    {"as", SOFT_AS},
 };
 
 static int name_context_token(int token) {
-    return token >= SOFT_STATE && token <= SOFT_DURABLE ? NAME : token;
+    return token >= SOFT_STATE && token <= SOFT_AS ? NAME : token;
 }
 
 static int keyword(const unsigned char *text, size_t length) {

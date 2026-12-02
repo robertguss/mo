@@ -170,10 +170,12 @@ fn parse_into_module(
     }
     LoadedModule {
         id: ModuleId(id),
+        local_name: name.clone(),
         name,
         file,
         library,
         dependency: false,
+        package: if library { None } else { Some(0) },
         allow: None,
         uses,
         syntax,
@@ -211,7 +213,8 @@ fn embedded_library_matches_disk_lib() {
         disk_files.len(),
         "embedded lib file count must equal disk lib/**/*.mo"
     );
-    assert!(embedded.files.len() >= 30);
+    assert!(embedded.files.len() >= 20);
+    assert!(embedded.find("arvo/cookie.mo").is_none());
     for (emb, (rel, bytes)) in embedded.files.iter().zip(disk_files.iter()) {
         assert_eq!(emb.path, rel);
         assert_eq!(emb.bytes, bytes.as_slice());
@@ -562,6 +565,8 @@ fn corpus_diagnostics_byte_for_byte() {
                     modules,
                     order,
                     manifests: Vec::new(),
+                    packages: Vec::new(),
+                    lock_root: None,
                     arena_remaining: 64 << 20,
                 };
                 match phase {
@@ -1006,6 +1011,8 @@ fn independent_errors_and_name_rules_with_fixes() {
         modules: vec![m0, m1],
         order: vec![ModuleId(0), ModuleId(1)],
         manifests: Vec::new(),
+        packages: Vec::new(),
+        lock_root: None,
         arena_remaining: mo_def::limits::MO_CLI_CHECK_SIZE as usize,
     };
     let mut diags = DiagBag::new();
@@ -1043,6 +1050,8 @@ fn independent_errors_and_name_rules_with_fixes() {
             modules: vec![m0, m1],
             order: vec![ModuleId(1), ModuleId(0)],
             manifests: Vec::new(),
+            packages: Vec::new(),
+            lock_root: None,
             arena_remaining: mo_def::limits::MO_CLI_CHECK_SIZE as usize,
         };
         let mut d = DiagBag::new();
@@ -1072,6 +1081,8 @@ fn independent_errors_and_name_rules_with_fixes() {
             modules: vec![fm0, fm1],
             order: vec![ModuleId(1), ModuleId(0)],
             manifests: Vec::new(),
+            packages: Vec::new(),
+            lock_root: None,
             arena_remaining: mo_def::limits::MO_CLI_CHECK_SIZE as usize,
         };
         let mut d2 = DiagBag::new();
@@ -1100,6 +1111,8 @@ fn function_signatures_and_native_table_parity() {
         modules: vec![m0],
         order: vec![ModuleId(0)],
         manifests: Vec::new(),
+        packages: Vec::new(),
+        lock_root: None,
         arena_remaining: mo_def::limits::MO_CLI_CHECK_SIZE as usize,
     };
     let mut diags = DiagBag::new();
@@ -1211,12 +1224,12 @@ fn package_manifests_full_parity() {
     assert!(
         set.modules
             .iter()
-            .any(|m| m.name == "Alpha" && m.dependency)
+            .any(|m| m.local_name == "Alpha" && m.name == "DepSrc.Alpha" && m.dependency)
     );
     assert!(
         set.modules
             .iter()
-            .any(|m| m.name == "LeafMod" && m.dependency)
+            .any(|m| m.local_name == "LeafMod" && m.name == "Leaf.LeafMod" && m.dependency)
     );
     assert!(
         set.modules
@@ -1224,14 +1237,31 @@ fn package_manifests_full_parity() {
             .all(|m| !(m.name == "Main" && m.dependency))
     );
 
-    // Local shadow & Arvo.Cookie override via mo.toml.
+    // Local shadow, package-qualified namespace resolution (`use PkgA.Utils as UtilsA`),
+    // two deps defining the same `module Utils`, and `use ... as` checks.
     ws.write(
-        "dep_arvo/src/arvo/cookie.mo",
-        b"module Arvo.Cookie\nexpose external_arvo\nfn external_arvo() : Int\n  99\nend\n",
+        "dep_acme/src/acme/cookie.mo",
+        b"module Acme.Cookie\nexpose external_acme\nfn external_acme() : Int\n  99\nend\n",
+    );
+    ws.write(
+        "pkg_a/mo.toml",
+        b"[package]\nname = \"pkg-a\"\nversion = \"0.1.0\"\n",
+    );
+    ws.write(
+        "pkg_a/src/utils.mo",
+        b"module Utils\nexpose val, Box(..)\nstruct Box\n  n: Int\nend\nfn val() : Int\n  10\nend\n",
+    );
+    ws.write(
+        "pkg_b/mo.toml",
+        b"[package]\nname = \"pkg-b\"\nversion = \"0.1.0\"\n",
+    );
+    ws.write(
+        "pkg_b/src/utils.mo",
+        b"module Utils\nexpose val, Wrap(..)\nenum Wrap\n  WrappedOk\nend\nfn val() : Int\n  20\nend\n",
     );
     fs::write(
         &manifest,
-        b"[package]\nname = \"override-app\"\n[dependencies]\narvo = { path = \"../dep_arvo\" }\nalpha = { path = \"../dep_src\" }\n",
+        b"[package]\nname = \"override-app\"\n[dependencies]\nacme = { path = \"../dep_acme\" }\nalpha = { path = \"../dep_src\" }\npkg-a = { path = \"../pkg_a\" }\npkg-b = { path = \"../pkg_b\" }\n",
     )
     .unwrap();
     let local_alpha = ws.write(
@@ -1240,15 +1270,64 @@ fn package_manifests_full_parity() {
     );
     fs::write(
         &entry,
-        b"module Main\nuse Alpha\nuse Arvo.Cookie\nfn main() : Int\n  Alpha.local_alpha() + Cookie.external_arvo()\nend\n",
+        b"module Main\nuse Alpha\nuse Acme.Cookie\nuse PkgA.Utils as UtilsA\nuse PkgB.Utils as UtilsB\nfn unwrap_box(b: UtilsA.Box) : Int\n  b.n\nend\nfn main() : Int\n  b = UtilsA.Box(n: UtilsA.val())\n  case UtilsB.WrappedOk\n  UtilsB.WrappedOk : Alpha.local_alpha() + Cookie.external_acme() + unwrap_box(b) + UtilsB.val()\n  end\nend\n",
     )
     .unwrap();
     let out = run_stage(
         entry.to_str().unwrap(),
         &LoadOptions::default(),
-        CheckStage::Signatures,
+        CheckStage::Full,
     );
-    assert!(out.ok(), "override app failed: {:?}", out.diags.items());
+    assert!(
+        out.ok(),
+        "override + pkg namespace + alias app failed: {:?}",
+        out.diags.items()
+    );
+
+    // Unused `use ... as Alias` triggers E0093.
+    fs::write(
+        &entry,
+        b"module Main\nuse PkgA.Utils as UnusedA\nfn main() : Int\n  1\nend\n",
+    )
+    .unwrap();
+    let out = run_stage(
+        entry.to_str().unwrap(),
+        &LoadOptions::default(),
+        CheckStage::Full,
+    );
+    assert!(
+        out.diags
+            .items()
+            .iter()
+            .any(|d| d.code == ErrorCode::UnusedImport),
+        "expected unused alias E0093, got: {:?}",
+        out.diags.items()
+    );
+
+    // Undeclared transitive dependency import triggers E0035.
+    fs::write(
+        &manifest,
+        b"[package]\nname = \"trans-app\"\n[dependencies]\nalpha = { path = \"../dep_src\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        &entry,
+        b"module Main\nuse Leaf.LeafMod\nfn main() : Int\n  LeafMod.leaf_val()\nend\n",
+    )
+    .unwrap();
+    let out = run_stage(
+        entry.to_str().unwrap(),
+        &LoadOptions::default(),
+        CheckStage::Load,
+    );
+    assert!(
+        out.diags
+            .items()
+            .iter()
+            .any(|d| d.code == ErrorCode::ModuleName),
+        "expected undeclared transitive E0035, got: {:?}",
+        out.diags.items()
+    );
     fs::remove_file(&local_alpha).unwrap();
 
     // Ambiguous dependency module -> E1110.

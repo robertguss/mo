@@ -8,8 +8,9 @@
 //! syntax trees only after the complete graph succeeds.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Read;
 #[cfg(unix)]
@@ -28,33 +29,23 @@ use mo_syntax::{
     ModuleSyntax, NodeId, ParseOptions, ParsedHeader, SyntaxKind, SyntaxTree,
     parse_module_with_options, read_header_with_options,
 };
+use sha2::{Digest, Sha256};
 
 use crate::embedded::{
     EmbeddedLibrary, EmbeddedSource, default_embedded_library, default_library_root,
 };
 use crate::ids::ModuleId;
 use crate::packages::{
-    GitDependency, LOCK_FILE, LockEntry, VENDOR_FOLDER, git_rev_allowed, git_url_allowed,
-    read_lock, tree_sha256, vendor_folder,
+    GitDependency, GitSelector, LOCK_FILE, LockEntry, SemVer, VENDOR_FOLDER, git_rev_allowed,
+    git_subdir_allowed, git_url_allowed, kebab_to_cap_case, normalize_dep_key, read_lock,
+    tree_sha256, vendor_folder,
 };
 use crate::types::{capability_allowed, is_capability_name};
 
 /// Library modules loaded lazily only when a `use` line (or implicit `api`/`Sqlite`/`Network` mention)
 /// requests them (`src/check/load.c:on_use`).
-pub const ON_USE_LIBRARY_MODULES: [&str; 22] = [
+pub const ON_USE_LIBRARY_MODULES: [&str; 10] = [
     "Api",
-    "Arvo.Audit",
-    "Arvo.Auth",
-    "Arvo.Changeset",
-    "Arvo.Cookie",
-    "Arvo.Csrf",
-    "Arvo.Flash",
-    "Arvo.Form",
-    "Arvo.Inertia",
-    "Arvo.Jobs",
-    "Arvo.Migrations",
-    "Arvo.Session",
-    "Arvo.WebTest",
     "Command",
     "Crypto",
     "Date",
@@ -73,7 +64,7 @@ pub fn is_loaded_on_use(name: &str) -> bool {
 
 #[must_use]
 pub fn is_reserved_on_use(name: &str) -> bool {
-    is_loaded_on_use(name) && !name.starts_with("Arvo.")
+    is_loaded_on_use(name)
 }
 
 fn file_loaded_on_use(relative: &str) -> bool {
@@ -133,14 +124,45 @@ impl Default for LoadOptions {
     }
 }
 
+/// Declared dependency edge stored on [`LoadedPackage`] for source-bundle reconstruction.
+#[derive(Debug, Clone)]
+pub struct LoadedPackageDep {
+    pub key: String,
+    pub target: usize,
+    pub src: Option<String>,
+    pub allow: Option<Vec<String>>,
+}
+
+/// Resolved package metadata stored on [`ModuleSet`] (`0` = root package, `1..` = dependencies).
+#[derive(Debug, Clone)]
+pub struct LoadedPackage {
+    pub name: Option<String>,
+    pub version: Option<String>,
+    pub prefix: String,
+    pub real_dir: Vec<u8>,
+    pub deps: Vec<LoadedPackageDep>,
+}
+
+/// Snapshot returned by [`collect_mvs_snapshot`] for `mo deps` resolution.
+#[derive(Debug, Clone)]
+pub struct MvsSnapshot {
+    pub lock_root: Option<PathBuf>,
+    pub requirements: Vec<GitDependency>,
+}
+
 /// One loaded module inside a [`ModuleSet`].
 #[derive(Debug, Clone)]
 pub struct LoadedModule {
     pub id: ModuleId,
+    /// Canonical program-wide `CapCase` dotted module name (`"Main"`, `"PkgA.Utils"`, `"Arvo.Session"`).
     pub name: String,
+    /// Unprefixed module header name inside its owning package (`"Utils"`, `"Session"`).
+    pub local_name: String,
     pub file: u32,
     pub library: bool,
     pub dependency: bool,
+    /// Owning package index (`None` for stdlib, `Some(0)` for entry project, `Some(1..)` for deps).
+    pub package: Option<usize>,
     pub allow: Option<Vec<String>>,
     /// Target module index for each `use` line in header order.
     pub uses: Vec<ModuleId>,
@@ -160,6 +182,10 @@ pub struct ModuleSet {
     pub order: Vec<ModuleId>,
     /// Manifest (`mo.toml`) paths loaded during discovery.
     pub manifests: Vec<String>,
+    /// Resolved package graph (`0` = root package, `1..` = dependencies).
+    pub packages: Vec<LoadedPackage>,
+    /// Root directory holding `mo.toml` / `mo.lock`, if any.
+    pub lock_root: Option<Vec<u8>>,
     /// Remaining shared checking arena byte budget after syntax loading (`MO_CLI_CHECK_SIZE`).
     pub arena_remaining: usize,
 }
@@ -190,17 +216,58 @@ impl ModuleSet {
 struct DepPackage {
     real_dir: Vec<u8>,
     src_override: String,
+    pkg_name: Option<String>,
+    pkg_version: Option<String>,
+    dep_key_hint: String,
+    canonical_prefix: String,
+    manifest_bytes: Option<Vec<u8>>,
+    git_identity: Option<(String, Option<String>, String)>,
+    git_sha256: Option<String>,
     root_slash: Vec<Vec<u8>>,
     real_roots: Vec<Vec<u8>>,
+    local_modules: HashMap<String, usize>,
+    deps: HashMap<String, usize>,
     direct: Vec<usize>,
+    dep_records: Vec<LoadedPackageDep>,
     confined: Option<Vec<u8>>,
 }
 
-type FoundModule = (Vec<u8>, Option<Vec<u8>>, usize);
+#[derive(Debug, Clone)]
+enum DepSource {
+    Path(String),
+    Git {
+        git: String,
+        subdir: Option<String>,
+        selector: GitSelector,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct ParsedDep {
+    key: String,
+    norm_key: String,
+    source: DepSource,
+    src: Option<String>,
+    allow: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone)]
+struct ParsedManifest {
+    pkg_name: Option<String>,
+    pkg_version: Option<String>,
+    deps: Vec<ParsedDep>,
+}
+
+type FoundModule = (Vec<u8>, Option<Vec<u8>>, usize, String);
+type StreamTarget = (String, Option<String>, (u64, Option<u64>));
+type GitIdentity = (String, Option<String>, String);
+type GitMeta = (GitIdentity, String);
+type FetchedGitDep = (Vec<u8>, GitIdentity, String);
 
 #[derive(Debug)]
 struct PendingModule {
     name: String,
+    local_name: String,
     header: ParsedHeader,
     file: u32,
     library: bool,
@@ -214,22 +281,34 @@ struct Loader<'s, 'd> {
     sources: &'s mut SourceMap,
     diags: &'d mut DiagBag,
     items: Vec<PendingModule>,
-    name_index: HashMap<String, usize>,
+    stdlib_index: HashMap<String, usize>,
+    entry_local_modules: HashMap<String, usize>,
+    entry_deps: HashMap<String, usize>,
+    entry_direct: Vec<usize>,
+    entry_pkg_name: Option<String>,
+    entry_pkg_version: Option<String>,
+    entry_dep_records: Vec<LoadedPackageDep>,
     root: Vec<u8>,
     real_root: Option<Vec<u8>>,
     real_library: Option<Vec<u8>>,
     real_entry: Option<Vec<u8>>,
     entry_library_rel: Option<String>,
     embedded: Option<&'static EmbeddedLibrary>,
-    entry_direct: Vec<usize>,
     deps: Vec<DepPackage>,
     grants: Vec<(usize, usize, Option<Vec<String>>)>,
     lock_root: Option<Vec<u8>>,
     lock: Option<Vec<LockEntry>>,
     git_deps: Vec<GitDependency>,
     collect_git: bool,
+    root_path_overrides: HashMap<String, usize>,
+    root_rev_overrides: HashMap<(String, Option<String>), String>,
+    root_streams: HashSet<StreamTarget>,
+    seen_version_streams: HashMap<(String, Option<String>), Vec<SemVer>>,
     manifests: Vec<String>,
     memory_only: bool,
+    virtual_bundle: bool,
+    virtual_files: HashMap<Vec<u8>, u32>,
+    precomputed_ceilings: Option<Vec<Option<Vec<String>>>>,
     upgrade: bool,
     arena_remaining: usize,
     overlay: &'s [(Vec<u8>, Vec<u8>)],
@@ -250,22 +329,34 @@ impl<'s, 'd> Loader<'s, 'd> {
             sources,
             diags,
             items: Vec::new(),
-            name_index: HashMap::new(),
+            stdlib_index: HashMap::new(),
+            entry_local_modules: HashMap::new(),
+            entry_deps: HashMap::new(),
+            entry_direct: Vec::new(),
+            entry_pkg_name: None,
+            entry_pkg_version: None,
+            entry_dep_records: Vec::new(),
             root: Vec::new(),
             real_root: None,
             real_library: None,
             real_entry: None,
             entry_library_rel: None,
             embedded,
-            entry_direct: Vec::new(),
             deps: Vec::new(),
             grants: Vec::new(),
             lock_root: None,
             lock: None,
             git_deps: Vec::new(),
             collect_git: false,
+            root_path_overrides: HashMap::new(),
+            root_rev_overrides: HashMap::new(),
+            root_streams: HashSet::new(),
+            seen_version_streams: HashMap::new(),
             manifests: Vec::new(),
             memory_only,
+            virtual_bundle: false,
+            virtual_files: HashMap::new(),
+            precomputed_ceilings: None,
             upgrade,
             arena_remaining: arena_limit,
             overlay: &[],
@@ -494,8 +585,30 @@ impl<'s, 'd> Loader<'s, 'd> {
         }
     }
 
-    fn find(&self, name: &str) -> Option<usize> {
-        self.name_index.get(name).copied()
+    fn find_stdlib(&self, name: &str) -> Option<usize> {
+        self.stdlib_index.get(name).copied()
+    }
+
+    fn find_in_pkg(&self, pkg: Option<usize>, local_name: &str) -> Option<usize> {
+        match pkg {
+            None => self.stdlib_index.get(local_name).copied(),
+            Some(0) => self.entry_local_modules.get(local_name).copied(),
+            Some(p) => self.deps[p - 1].local_modules.get(local_name).copied(),
+        }
+    }
+
+    fn insert_in_pkg(&mut self, pkg: Option<usize>, local_name: String, id: usize) {
+        match pkg {
+            None => {
+                self.stdlib_index.insert(local_name, id);
+            }
+            Some(0) => {
+                self.entry_local_modules.insert(local_name, id);
+            }
+            Some(p) => {
+                self.deps[p - 1].local_modules.insert(local_name, id);
+            }
+        }
     }
 
     fn index_module_pkg(
@@ -518,9 +631,9 @@ impl<'s, 'd> Loader<'s, 'd> {
             return None;
         }
         let header_path_span = parsed.tree.node(parsed.header.path).span;
-        let name = self.path_text(&parsed.tree, parsed.header.path, false)?;
+        let local_name = self.path_text(&parsed.tree, parsed.header.path, false)?;
         if let Some(exp) = expected
-            && name != exp
+            && local_name != exp
         {
             let diag = Diagnostic::new(
                 ErrorCode::ModuleName,
@@ -539,9 +652,18 @@ impl<'s, 'd> Loader<'s, 'd> {
             let _ = self.diags.push(diag);
             return None;
         }
-        let previous = self.find(&name);
-        if previous.is_some() || (!library && is_reserved_on_use(&name)) {
-            let conflict = match previous {
+        let reserved_conflict = if library {
+            self.find_stdlib(&local_name).or_else(|| {
+                self.items
+                    .iter()
+                    .position(|item| !item.library && item.local_name == local_name)
+            })
+        } else {
+            self.find_stdlib(&local_name)
+                .or_else(|| self.find_in_pkg(pkg, &local_name))
+        };
+        if reserved_conflict.is_some() || (!library && is_reserved_on_use(&local_name)) {
+            let conflict = match reserved_conflict {
                 Some(prev) if library && !self.items[prev].library => {
                     let prev_mod = &self.items[prev];
                     prev_mod.header.tree.node(prev_mod.header.header.path).span
@@ -553,16 +675,17 @@ impl<'s, 'd> Loader<'s, 'd> {
                 conflict,
                 "a program can't declare a library module's name",
                 Some("A program can't declare a module with a library module's name (reference 10.3)."),
-                Some(&name),
+                Some(&local_name),
             );
             return None;
         }
         let use_count = parsed.tree.node(parsed.header.uses).children.len();
         let id = self.items.len();
         let dependency = !library && matches!(pkg, Some(p) if p != 0);
-        self.name_index.insert(name.clone(), id);
+        self.insert_in_pkg(pkg, local_name.clone(), id);
         self.items.push(PendingModule {
-            name,
+            name: local_name.clone(),
+            local_name,
             header: parsed,
             file,
             library,
@@ -599,6 +722,30 @@ impl<'s, 'd> Loader<'s, 'd> {
         library: bool,
         pkg: Option<usize>,
     ) -> Option<usize> {
+        if self.virtual_bundle && !library {
+            let norm = self.normal_path(file_path)?;
+            if let Some(root) = confine_root
+                && !is_under_root_lex(root, &norm, true)
+            {
+                self.report_bytes(
+                    ErrorCode::ModuleOutsideRoot,
+                    origin,
+                    "a module's file is outside its root folder",
+                    None,
+                    Some(file_path),
+                );
+                return None;
+            }
+            let Some(&file) = self.virtual_files.get(&norm) else {
+                self.source_error(
+                    SourceError::Unreadable("missing virtual bundle module".to_string()),
+                    file_path,
+                    origin,
+                );
+                return None;
+            };
+            return self.index_module_pkg(file, expected, origin, false, pkg);
+        }
         if expected.is_some() || (library && self.real_library.is_some()) {
             let root = if library {
                 self.real_library.as_deref()
@@ -913,271 +1060,81 @@ impl<'s, 'd> Loader<'s, 'd> {
         false
     }
 
-    fn resolve_dep_entry(
-        &mut self,
-        manifest_path: &[u8],
-        real_manifest_dir: &[u8],
-        dep_path: &str,
-        dep_src: Option<&str>,
-        confine: Option<&[u8]>,
-        stack_dirs: &mut Vec<Vec<u8>>,
-    ) -> Option<usize> {
-        let raw_dir = if dep_path.starts_with('/') {
-            dep_path.as_bytes().to_vec()
-        } else {
-            let base_slash = self.ensure_trailing_slash(real_manifest_dir)?;
-            self.join(&base_slash, dep_path.as_bytes(), Span::NONE)?
-        };
-        let resolved_dir = match canonicalize_path(&bytes_to_path(&raw_dir)) {
-            Some(r) if fs::metadata(bytes_to_path(&r)).is_ok_and(|m| m.is_dir()) => r,
-            _ => {
-                self.manifest_error(
-                    manifest_path,
-                    "a dependency folder in mo.toml does not exist",
-                    Some(
-                        "Check that each path = \"...\" under [dependencies] points to an \
-                         existing folder.",
-                    ),
-                );
-                return None;
-            }
-        };
-        if confine.is_some_and(|root| !is_under_or_equal(root, &resolved_dir)) {
-            self.manifest_error(
-                manifest_path,
-                "a path dependency of a fetched package leaves that package's folder",
-                None,
-            );
-            return None;
+    fn virtual_dir_exists(&self, dir: &[u8]) -> bool {
+        let norm_dir = dir.strip_suffix(b"/").unwrap_or(dir);
+        if norm_dir.is_empty() {
+            return !self.virtual_files.is_empty();
         }
-        if stack_dirs.iter().any(|d| d == &resolved_dir) {
-            self.manifest_error(
-                manifest_path,
-                "mo.toml dependencies form a cycle",
-                Some("Remove the circular path dependency between mo.toml manifests."),
-            );
-            return None;
-        }
-        let norm_src = dep_src.unwrap_or("");
-        for (idx, existing) in self.deps.iter().enumerate() {
-            if existing.real_dir == resolved_dir && existing.src_override == norm_src {
-                return Some(idx + 1);
-            }
-        }
-        if (self.deps.len() as u64) >= MO_LIMIT_DEPENDENCIES {
-            self.manifest_error(
-                manifest_path,
-                "the program declares too many dependencies",
-                Some("A program may load at most 64 path dependencies via mo.toml."),
-            );
-            return None;
-        }
+        self.virtual_files
+            .keys()
+            .any(|k| is_under_root_lex(norm_dir, k, true))
+    }
 
-        let mut real_roots = Vec::new();
-        let mut root_slash = Vec::new();
-        if let Some(src_rel) = dep_src {
-            if src_rel.starts_with('/') || src_rel.contains('\\') {
-                self.manifest_error(
-                    manifest_path,
-                    "a dependency src override in mo.toml must be a relative folder",
-                    Some("Use a relative subfolder inside the dependency, such as \"src\"."),
-                );
+    fn read_manifest_bytes(&mut self, manifest_path: &[u8]) -> Option<Vec<u8>> {
+        let raw = if self.virtual_bundle {
+            let norm = join_lexical_path(b"", manifest_path)?;
+            let &file = self.virtual_files.get(&norm)?;
+            let bytes = self.sources.get(file)?.bytes();
+            if (bytes.len() as u64) > MO_LIMIT_MANIFEST_SIZE {
+                self.manifest_error(manifest_path, "mo.toml exceeds 64 KiB", None);
                 return None;
             }
-            let dep_slash = self.ensure_trailing_slash(&resolved_dir)?;
-            let sub_cand = self.join(&dep_slash, src_rel.as_bytes(), Span::NONE)?;
-            let resolved_sub = match canonicalize_path(&bytes_to_path(&sub_cand)) {
-                Some(r) if fs::metadata(bytes_to_path(&r)).is_ok_and(|m| m.is_dir()) => r,
-                _ => {
-                    self.manifest_error(
-                        manifest_path,
-                        "a dependency src folder in mo.toml does not exist",
-                        None,
-                    );
+            bytes.to_vec()
+        } else {
+            let file = match open_regular_nonblocking(&bytes_to_path(manifest_path)) {
+                Ok(f) => f,
+                Err(ManifestOpenError::NotRegular) => {
+                    self.manifest_error(manifest_path, "mo.toml is not a regular file", None);
+                    return None;
+                }
+                Err(ManifestOpenError::Unreadable) => {
+                    self.manifest_error(manifest_path, "mo.toml can't be read", None);
                     return None;
                 }
             };
-            if !is_under_or_equal(&resolved_dir, &resolved_sub) {
-                self.manifest_error(
-                    manifest_path,
-                    "a dependency src folder escapes its package folder",
-                    None,
-                );
-                return None;
-            }
-            let sub_slash = self.ensure_trailing_slash(&shown_from_cwd(&resolved_sub))?;
-            real_roots.push(resolved_sub);
-            root_slash.push(sub_slash);
-        } else {
-            let dep_slash = self.ensure_trailing_slash(&resolved_dir)?;
-            for sub in ["src", "lib", ""] {
-                let cand = if sub.is_empty() {
-                    resolved_dir.clone()
-                } else {
-                    self.join(&dep_slash, sub.as_bytes(), Span::NONE)?
-                };
-                if let Some(resolved_sub) = canonicalize_path(&bytes_to_path(&cand))
-                    && fs::metadata(bytes_to_path(&resolved_sub)).is_ok_and(|m| m.is_dir())
-                    && is_under_or_equal(&resolved_dir, &resolved_sub)
-                    && !real_roots.iter().any(|r| r == &resolved_sub)
-                {
-                    let sub_slash = self.ensure_trailing_slash(&shown_from_cwd(&resolved_sub))?;
-                    real_roots.push(resolved_sub);
-                    root_slash.push(sub_slash);
-                }
-            }
-        }
-
-        let idx = self.deps.len();
-        self.deps.push(DepPackage {
-            real_dir: resolved_dir.clone(),
-            src_override: norm_src.to_string(),
-            root_slash,
-            real_roots,
-            direct: Vec::new(),
-            confined: confine.map(<[u8]>::to_vec),
-        });
-
-        let dep_slash = self.ensure_trailing_slash(&resolved_dir)?;
-        let sub_manifest = self.join(&dep_slash, b"mo.toml", Span::NONE)?;
-        if let Ok(meta) = fs::metadata(bytes_to_path(&sub_manifest)) {
-            if !meta.is_file() {
-                self.manifest_error(&sub_manifest, "mo.toml is not a regular file", None);
-                return None;
-            }
-            stack_dirs.push(resolved_dir.clone());
-            let direct =
-                self.load_manifest_recursive(&sub_manifest, &resolved_dir, idx + 1, stack_dirs);
-            stack_dirs.pop();
-            let direct = direct?;
-            self.deps[idx].direct = direct;
-        }
-        Some(idx + 1)
-    }
-
-    fn git_dependency(
-        &mut self,
-        manifest_path: &[u8],
-        git: String,
-        rev: String,
-    ) -> Option<Option<Vec<u8>>> {
-        let root = bytes_to_path(self.lock_root.as_deref()?).into_owned();
-        let folder = vendor_folder(&git, &rev);
-        let dir = root.join(VENDOR_FOLDER).join(&folder);
-        let known = self.git_deps.iter().find(|dep| dep.folder == folder);
-        let fetched = match known {
-            Some(dep) => dep.fetched,
-            None => {
-                if self.lock.is_none() {
-                    self.lock = read_lock(&root.join(LOCK_FILE));
-                }
-                let Some(lock) = &self.lock else {
-                    self.manifest_error(
-                        manifest_path,
-                        "mo.lock can't be read; run mo deps --update to write it again",
-                        None,
-                    );
-                    return None;
-                };
-                let recorded = lock
-                    .iter()
-                    .find(|entry| entry.folder == folder && entry.git == git && entry.rev == rev);
-                let fetched = recorded.is_some_and(|entry| {
-                    tree_sha256(&dir).is_some_and(|sha256| sha256 == entry.sha256)
-                });
-                if !fetched && !self.collect_git {
-                    self.manifest_error(
-                        manifest_path,
-                        match recorded {
-                            Some(_) if dir.is_dir() => {
-                                "a fetched dependency no longer matches mo.lock; run mo deps"
-                            }
-                            _ => "a git dependency in mo.toml has not been fetched; run mo deps",
-                        },
-                        None,
-                    );
+            let meta = match file.metadata() {
+                Ok(m) if m.is_file() => m,
+                _ => {
+                    self.manifest_error(manifest_path, "mo.toml is not a regular file", None);
                     return None;
                 }
-                let sha256 = recorded.map_or_else(String::new, |entry| entry.sha256.clone());
-                self.git_deps.push(GitDependency {
-                    git,
-                    rev,
-                    folder,
-                    fetched,
-                    sha256,
-                });
-                fetched
-            }
-        };
-        if !fetched {
-            return Some(None);
-        }
-        let real = canonicalize_path(&dir);
-        if real.is_none() {
-            self.manifest_error(
-                manifest_path,
-                "a dependency folder in mo.toml does not exist",
-                None,
-            );
-        }
-        real.map(Some)
-    }
-
-    fn load_manifest_recursive(
-        &mut self,
-        manifest_path: &[u8],
-        real_manifest_dir: &[u8],
-        declarer: usize,
-        stack_dirs: &mut Vec<Vec<u8>>,
-    ) -> Option<Vec<usize>> {
-        let file = match open_regular_nonblocking(&bytes_to_path(manifest_path)) {
-            Ok(f) => f,
-            Err(ManifestOpenError::NotRegular) => {
-                self.manifest_error(manifest_path, "mo.toml is not a regular file", None);
+            };
+            if meta.len() > MO_LIMIT_MANIFEST_SIZE {
+                self.manifest_error(manifest_path, "mo.toml exceeds 64 KiB", None);
                 return None;
             }
-            Err(ManifestOpenError::Unreadable) => {
+            let mut raw = Vec::new();
+            if file
+                .take(MO_LIMIT_MANIFEST_SIZE + 1)
+                .read_to_end(&mut raw)
+                .is_err()
+            {
                 self.manifest_error(manifest_path, "mo.toml can't be read", None);
                 return None;
             }
-        };
-        let meta = match file.metadata() {
-            Ok(m) if m.is_file() => m,
-            _ => {
-                self.manifest_error(manifest_path, "mo.toml is not a regular file", None);
+            if (raw.len() as u64) > MO_LIMIT_MANIFEST_SIZE {
+                self.manifest_error(manifest_path, "mo.toml exceeds 64 KiB", None);
                 return None;
             }
+            raw
         };
-        if meta.len() > MO_LIMIT_MANIFEST_SIZE {
-            self.manifest_error(manifest_path, "mo.toml exceeds 64 KiB", None);
-            return None;
-        }
-        let mut raw = Vec::new();
-        if file
-            .take(MO_LIMIT_MANIFEST_SIZE + 1)
-            .read_to_end(&mut raw)
-            .is_err()
-        {
-            self.manifest_error(manifest_path, "mo.toml can't be read", None);
-            return None;
-        }
-        if (raw.len() as u64) > MO_LIMIT_MANIFEST_SIZE {
-            self.manifest_error(manifest_path, "mo.toml exceeds 64 KiB", None);
-            return None;
-        }
         if (self.manifests.len() as u64) < MO_LIMIT_DEPENDENCIES + 1 {
             self.manifests
                 .push(String::from_utf8_lossy(manifest_path).into_owned());
         }
+        Some(raw)
+    }
+
+    fn parse_manifest_bytes(&mut self, manifest_path: &[u8], raw: &[u8]) -> Option<ParsedManifest> {
         if raw.contains(&0) {
             self.manifest_error(manifest_path, "mo.toml contains a NUL byte", None);
             return None;
         }
-        if !is_valid_utf8(&raw) {
+        if !is_valid_utf8(raw) {
             self.manifest_error(manifest_path, "mo.toml is not valid UTF-8", None);
             return None;
         }
-        let Ok(text) = std::str::from_utf8(&raw) else {
+        let Ok(text) = std::str::from_utf8(raw) else {
             self.manifest_error(manifest_path, "mo.toml is not valid UTF-8", None);
             return None;
         };
@@ -1191,11 +1148,10 @@ impl<'s, 'd> Loader<'s, 'd> {
 
         let mut section = Section::None;
         let mut seen_pkg = false;
-        let mut seen_pkg_name = false;
-        let mut seen_pkg_version = false;
+        let mut pkg_name: Option<String> = None;
+        let mut pkg_version: Option<String> = None;
         let mut seen_deps = false;
-        let mut dep_keys: Vec<String> = Vec::new();
-        let mut direct_out: Vec<usize> = Vec::new();
+        let mut deps: Vec<ParsedDep> = Vec::new();
 
         for raw_line in text.split('\n') {
             let line_full = raw_line.strip_suffix('\r').unwrap_or(raw_line);
@@ -1325,7 +1281,7 @@ impl<'s, 'd> Loader<'s, 'd> {
                         return None;
                     }
                     if key == "name" {
-                        if seen_pkg_name {
+                        if pkg_name.is_some() {
                             self.manifest_error(
                                 manifest_path,
                                 "duplicate package name in mo.toml",
@@ -1341,9 +1297,9 @@ impl<'s, 'd> Loader<'s, 'd> {
                             );
                             return None;
                         }
-                        seen_pkg_name = true;
+                        pkg_name = Some(val);
                     } else if key == "version" {
-                        if seen_pkg_version {
+                        if pkg_version.is_some() {
                             self.manifest_error(
                                 manifest_path,
                                 "duplicate package version in mo.toml",
@@ -1359,7 +1315,7 @@ impl<'s, 'd> Loader<'s, 'd> {
                             );
                             return None;
                         }
-                        seen_pkg_version = true;
+                        pkg_version = Some(val);
                     } else {
                         self.manifest_error(
                             manifest_path,
@@ -1370,7 +1326,11 @@ impl<'s, 'd> Loader<'s, 'd> {
                     }
                 }
                 Section::Deps => {
-                    if dep_keys.iter().any(|prev| prev == key) {
+                    let norm_key = normalize_dep_key(key);
+                    if deps
+                        .iter()
+                        .any(|prev| prev.key == key || prev.norm_key == norm_key)
+                    {
                         self.manifest_error(
                             manifest_path,
                             "duplicate dependency key in mo.toml",
@@ -1378,7 +1338,7 @@ impl<'s, 'd> Loader<'s, 'd> {
                         );
                         return None;
                     }
-                    if (dep_keys.len() as u64) >= MO_LIMIT_DEPENDENCIES {
+                    if (deps.len() as u64) >= MO_LIMIT_DEPENDENCIES {
                         self.manifest_error(
                             manifest_path,
                             "too many dependencies in mo.toml",
@@ -1411,6 +1371,8 @@ impl<'s, 'd> Loader<'s, 'd> {
                     let mut dep_allow: Option<Vec<String>> = None;
                     let mut dep_git: Option<String> = None;
                     let mut dep_rev: Option<String> = None;
+                    let mut dep_version: Option<SemVer> = None;
+                    let mut dep_subdir: Option<String> = None;
                     loop {
                         let Some(tkey) = toml_parse_bare_key(inner, &mut ip) else {
                             self.manifest_error(
@@ -1466,74 +1428,100 @@ impl<'s, 'd> Loader<'s, 'd> {
                                 );
                                 return None;
                             };
-                            if tkey == "path" {
-                                if dep_path.is_some() {
+                            match tkey {
+                                "path" => {
+                                    if dep_path.is_some() {
+                                        self.manifest_error(
+                                            manifest_path,
+                                            "duplicate path key in dependency table",
+                                            None,
+                                        );
+                                        return None;
+                                    }
+                                    if tval.is_empty() {
+                                        self.manifest_error(
+                                            manifest_path,
+                                            "dependency path in mo.toml cannot be empty",
+                                            None,
+                                        );
+                                        return None;
+                                    }
+                                    dep_path = Some(tval);
+                                }
+                                "src" => {
+                                    if dep_src.is_some() {
+                                        self.manifest_error(
+                                            manifest_path,
+                                            "duplicate src key in dependency table",
+                                            None,
+                                        );
+                                        return None;
+                                    }
+                                    if tval.is_empty() {
+                                        self.manifest_error(
+                                            manifest_path,
+                                            "dependency src in mo.toml cannot be empty",
+                                            None,
+                                        );
+                                        return None;
+                                    }
+                                    dep_src = Some(tval);
+                                }
+                                "git" => {
+                                    if dep_git.is_some() || !git_url_allowed(&tval) {
+                                        self.manifest_error(
+                                            manifest_path,
+                                            "git in mo.toml must be one https://, ssh:// or file:// address",
+                                            None,
+                                        );
+                                        return None;
+                                    }
+                                    dep_git = Some(tval);
+                                }
+                                "rev" => {
+                                    if dep_rev.is_some() || !git_rev_allowed(&tval) {
+                                        self.manifest_error(
+                                            manifest_path,
+                                            "rev in mo.toml must be one tag name or commit id",
+                                            None,
+                                        );
+                                        return None;
+                                    }
+                                    dep_rev = Some(tval);
+                                }
+                                "version" => {
+                                    let parsed_ver = SemVer::parse(&tval);
+                                    if dep_version.is_some() || parsed_ver.is_none() {
+                                        self.manifest_error(
+                                            manifest_path,
+                                            "version in mo.toml must be strict X.Y.Z semantic version",
+                                            Some("Write e.g. version = \"1.2.3\" without leading v."),
+                                        );
+                                        return None;
+                                    }
+                                    dep_version = parsed_ver;
+                                }
+                                "subdir" => {
+                                    if dep_subdir.is_some() || !git_subdir_allowed(&tval) {
+                                        self.manifest_error(
+                                            manifest_path,
+                                            "subdir in mo.toml must be a safe relative folder path",
+                                            None,
+                                        );
+                                        return None;
+                                    }
+                                    dep_subdir = Some(tval);
+                                }
+                                _ => {
                                     self.manifest_error(
                                         manifest_path,
-                                        "duplicate path key in dependency table",
-                                        None,
+                                        "unknown key in dependency inline table in mo.toml",
+                                        Some(
+                                            "Supported dependency keys are path, git, rev, version, subdir, src and allow.",
+                                        ),
                                     );
                                     return None;
                                 }
-                                if tval.is_empty() {
-                                    self.manifest_error(
-                                        manifest_path,
-                                        "dependency path in mo.toml cannot be empty",
-                                        None,
-                                    );
-                                    return None;
-                                }
-                                dep_path = Some(tval);
-                            } else if tkey == "src" {
-                                if dep_src.is_some() {
-                                    self.manifest_error(
-                                        manifest_path,
-                                        "duplicate src key in dependency table",
-                                        None,
-                                    );
-                                    return None;
-                                }
-                                if tval.is_empty() {
-                                    self.manifest_error(
-                                        manifest_path,
-                                        "dependency src in mo.toml cannot be empty",
-                                        None,
-                                    );
-                                    return None;
-                                }
-                                dep_src = Some(tval);
-                            } else if tkey == "git" || tkey == "rev" {
-                                let slot = match tkey {
-                                    "git" => &mut dep_git,
-                                    _ => &mut dep_rev,
-                                };
-                                let valid = match tkey {
-                                    "git" => git_url_allowed(&tval),
-                                    _ => git_rev_allowed(&tval),
-                                };
-                                if slot.is_some() || !valid {
-                                    self.manifest_error(
-                                        manifest_path,
-                                        match tkey {
-                                            "git" => {
-                                                "git in mo.toml must be one https://, ssh:// or file:// address"
-                                            }
-                                            _ => "rev in mo.toml must be one tag name or commit id",
-                                        },
-                                        None,
-                                    );
-                                    return None;
-                                }
-                                *slot = Some(tval);
-                            } else {
-                                self.manifest_error(
-                                    manifest_path,
-                                    "unknown key in dependency inline table in mo.toml",
-                                    Some(
-                                        "Supported dependency keys are path, git, rev, src and allow.",
-                                    ),
-                                );
-                                return None;
                             }
                         }
                         toml_skip_ws(ib, &mut ip);
@@ -1559,46 +1547,39 @@ impl<'s, 'd> Loader<'s, 'd> {
                             return None;
                         }
                     }
-                    dep_keys.push(key.to_string());
-                    let (dep_path, confine) = match (dep_path, dep_git, dep_rev) {
-                        (Some(path), None, None) => {
-                            let confine = declarer
-                                .checked_sub(1)
-                                .and_then(|pkg| self.deps[pkg].confined.clone());
-                            (path, confine)
-                        }
-                        (None, Some(git), Some(rev)) => {
-                            match self.git_dependency(manifest_path, git, rev)? {
-                                Some(folder) => {
-                                    (String::from_utf8_lossy(&folder).into_owned(), Some(folder))
-                                }
-                                None => continue,
-                            }
-                        }
+                    let source = match (dep_path, dep_git, dep_rev, dep_version, dep_subdir) {
+                        (Some(path), None, None, None, None) => DepSource::Path(path),
+                        (None, Some(git), Some(rev), None, subdir) => DepSource::Git {
+                            git,
+                            subdir,
+                            selector: GitSelector::Rev(rev),
+                        },
+                        (None, Some(git), None, Some(ver), subdir) => DepSource::Git {
+                            git,
+                            subdir,
+                            selector: GitSelector::Version(ver),
+                        },
                         _ => {
                             self.manifest_error(
                                 manifest_path,
-                                "a dependency table in mo.toml requires path = \"...\", or git = \"...\" with rev = \"...\"",
+                                "a dependency table in mo.toml requires path = \"...\", or git = \"...\" with version = \"...\" or rev = \"...\"",
                                 None,
                             );
                             return None;
                         }
                     };
-                    let dep_id = self.resolve_dep_entry(
-                        manifest_path,
-                        real_manifest_dir,
-                        &dep_path,
-                        dep_src.as_deref(),
-                        confine.as_deref(),
-                        stack_dirs,
-                    )?;
-                    self.grants.push((declarer, dep_id, dep_allow));
-                    direct_out.push(dep_id);
+                    deps.push(ParsedDep {
+                        key: key.to_string(),
+                        norm_key,
+                        source,
+                        src: dep_src,
+                        allow: dep_allow,
+                    });
                 }
             }
         }
 
-        if seen_pkg && !seen_pkg_name {
+        if seen_pkg && pkg_name.is_none() {
             self.manifest_error(
                 manifest_path,
                 "[package] in mo.toml requires name = \"...\"",
@@ -1606,10 +1587,607 @@ impl<'s, 'd> Loader<'s, 'd> {
             );
             return None;
         }
-        Some(direct_out)
+        Some(ParsedManifest {
+            pkg_name,
+            pkg_version,
+            deps,
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors path, src override, confinement root, cycle stack, and git identity checks together"
+    )]
+    fn resolve_dep_entry(
+        &mut self,
+        manifest_path: &[u8],
+        real_manifest_dir: &[u8],
+        dep_path: &str,
+        dep_src: Option<&str>,
+        dep_key: &str,
+        confine: Option<&[u8]>,
+        git_meta: Option<GitMeta>,
+        stack_dirs: &mut Vec<Vec<u8>>,
+    ) -> Option<usize> {
+        let resolved_dir = if self.virtual_bundle {
+            let Some(cand) = join_lexical_path(real_manifest_dir, dep_path.as_bytes()) else {
+                self.manifest_error(
+                    manifest_path,
+                    "a dependency folder in mo.toml does not exist",
+                    None,
+                );
+                return None;
+            };
+            if !self.virtual_dir_exists(&cand) {
+                self.manifest_error(
+                    manifest_path,
+                    "a dependency folder in mo.toml does not exist",
+                    None,
+                );
+                return None;
+            }
+            cand
+        } else {
+            let raw_dir = if dep_path.starts_with('/') {
+                dep_path.as_bytes().to_vec()
+            } else {
+                let base_slash = self.ensure_trailing_slash(real_manifest_dir)?;
+                self.join(&base_slash, dep_path.as_bytes(), Span::NONE)?
+            };
+            match canonicalize_path(&bytes_to_path(&raw_dir)) {
+                Some(r) if fs::metadata(bytes_to_path(&r)).is_ok_and(|m| m.is_dir()) => r,
+                _ => {
+                    self.manifest_error(
+                        manifest_path,
+                        "a dependency folder in mo.toml does not exist",
+                        Some(
+                            "Check that each path = \"...\" under [dependencies] points to an \
+                             existing folder.",
+                        ),
+                    );
+                    return None;
+                }
+            }
+        };
+        if confine.is_some_and(|root| !is_under_root_lex(root, &resolved_dir, false)) {
+            self.manifest_error(
+                manifest_path,
+                "a path dependency of a fetched package leaves that package's folder",
+                None,
+            );
+            return None;
+        }
+        if stack_dirs.iter().any(|d| d == &resolved_dir) {
+            self.manifest_error(
+                manifest_path,
+                "mo.toml dependencies form a cycle",
+                Some("Remove the circular path dependency between mo.toml manifests."),
+            );
+            return None;
+        }
+        let norm_src = dep_src.unwrap_or("");
+        for (idx, existing) in self.deps.iter().enumerate() {
+            let same_dir = existing.real_dir == resolved_dir && existing.src_override == norm_src;
+            let same_git = git_meta.as_ref().is_some_and(|(gi, _)| {
+                existing.git_identity.as_ref() == Some(gi) && existing.src_override == norm_src
+            });
+            if same_dir || same_git {
+                return Some(idx + 1);
+            }
+        }
+        if (self.deps.len() as u64) >= MO_LIMIT_DEPENDENCIES {
+            self.manifest_error(
+                manifest_path,
+                "the program declares too many dependencies",
+                Some("A program may load at most 64 path dependencies via mo.toml."),
+            );
+            return None;
+        }
+
+        let mut real_roots = Vec::new();
+        let mut root_slash = Vec::new();
+        if let Some(src_rel) = dep_src {
+            if src_rel.starts_with('/') || src_rel.contains('\\') {
+                self.manifest_error(
+                    manifest_path,
+                    "a dependency src override in mo.toml must be a relative folder",
+                    Some("Use a relative subfolder inside the dependency, such as \"src\"."),
+                );
+                return None;
+            }
+            if self.virtual_bundle {
+                let Some(resolved_sub) = join_lexical_path(&resolved_dir, src_rel.as_bytes())
+                else {
+                    self.manifest_error(
+                        manifest_path,
+                        "a dependency src folder escapes its package folder",
+                        None,
+                    );
+                    return None;
+                };
+                if !is_under_root_lex(&resolved_dir, &resolved_sub, false) {
+                    self.manifest_error(
+                        manifest_path,
+                        "a dependency src folder escapes its package folder",
+                        None,
+                    );
+                    return None;
+                }
+                if !self.virtual_dir_exists(&resolved_sub) {
+                    self.manifest_error(
+                        manifest_path,
+                        "a dependency src folder in mo.toml does not exist",
+                        None,
+                    );
+                    return None;
+                }
+                let sub_slash = self.ensure_trailing_slash(&resolved_sub)?;
+                real_roots.push(resolved_sub);
+                root_slash.push(sub_slash);
+            } else {
+                let dep_slash = self.ensure_trailing_slash(&resolved_dir)?;
+                let sub_cand = self.join(&dep_slash, src_rel.as_bytes(), Span::NONE)?;
+                let resolved_sub = match canonicalize_path(&bytes_to_path(&sub_cand)) {
+                    Some(r) if fs::metadata(bytes_to_path(&r)).is_ok_and(|m| m.is_dir()) => r,
+                    _ => {
+                        self.manifest_error(
+                            manifest_path,
+                            "a dependency src folder in mo.toml does not exist",
+                            None,
+                        );
+                        return None;
+                    }
+                };
+                if !is_under_or_equal(&resolved_dir, &resolved_sub) {
+                    self.manifest_error(
+                        manifest_path,
+                        "a dependency src folder escapes its package folder",
+                        None,
+                    );
+                    return None;
+                }
+                let sub_slash = self.ensure_trailing_slash(&shown_from_cwd(&resolved_sub))?;
+                real_roots.push(resolved_sub);
+                root_slash.push(sub_slash);
+            }
+        } else if self.virtual_bundle {
+            for sub in [b"src".as_slice(), b"lib".as_slice(), b"".as_slice()] {
+                if let Some(resolved_sub) = join_lexical_path(&resolved_dir, sub)
+                    && self.virtual_dir_exists(&resolved_sub)
+                    && !real_roots.iter().any(|r| r == &resolved_sub)
+                {
+                    let sub_slash = self.ensure_trailing_slash(&resolved_sub)?;
+                    real_roots.push(resolved_sub);
+                    root_slash.push(sub_slash);
+                }
+            }
+        } else {
+            let dep_slash = self.ensure_trailing_slash(&resolved_dir)?;
+            for sub in ["src", "lib", ""] {
+                let cand = if sub.is_empty() {
+                    resolved_dir.clone()
+                } else {
+                    self.join(&dep_slash, sub.as_bytes(), Span::NONE)?
+                };
+                if let Some(resolved_sub) = canonicalize_path(&bytes_to_path(&cand))
+                    && fs::metadata(bytes_to_path(&resolved_sub)).is_ok_and(|m| m.is_dir())
+                    && is_under_or_equal(&resolved_dir, &resolved_sub)
+                    && !real_roots.iter().any(|r| r == &resolved_sub)
+                {
+                    let sub_slash = self.ensure_trailing_slash(&shown_from_cwd(&resolved_sub))?;
+                    real_roots.push(resolved_sub);
+                    root_slash.push(sub_slash);
+                }
+            }
+        }
+
+        let idx = self.deps.len();
+        let (git_identity, git_sha256) = match git_meta {
+            Some((gi, sha)) => (Some(gi), Some(sha)),
+            None => (None, None),
+        };
+        self.deps.push(DepPackage {
+            real_dir: resolved_dir.clone(),
+            src_override: norm_src.to_string(),
+            pkg_name: None,
+            pkg_version: None,
+            dep_key_hint: dep_key.to_string(),
+            canonical_prefix: kebab_to_cap_case(dep_key),
+            manifest_bytes: None,
+            git_identity,
+            git_sha256,
+            root_slash,
+            real_roots,
+            local_modules: HashMap::new(),
+            deps: HashMap::new(),
+            direct: Vec::new(),
+            dep_records: Vec::new(),
+            confined: confine.map(<[u8]>::to_vec),
+        });
+
+        if self.virtual_bundle {
+            let sub_manifest = join_lexical_path(&resolved_dir, b"mo.toml")?;
+            if self.virtual_files.contains_key(&sub_manifest) {
+                stack_dirs.push(resolved_dir.clone());
+                let ok =
+                    self.load_manifest_recursive(&sub_manifest, &resolved_dir, idx + 1, stack_dirs);
+                stack_dirs.pop();
+                if !ok {
+                    return None;
+                }
+            }
+        } else {
+            let dep_slash = self.ensure_trailing_slash(&resolved_dir)?;
+            let sub_manifest = self.join(&dep_slash, b"mo.toml", Span::NONE)?;
+            if let Ok(meta) = fs::metadata(bytes_to_path(&sub_manifest)) {
+                if !meta.is_file() {
+                    self.manifest_error(&sub_manifest, "mo.toml is not a regular file", None);
+                    return None;
+                }
+                stack_dirs.push(resolved_dir.clone());
+                let ok =
+                    self.load_manifest_recursive(&sub_manifest, &resolved_dir, idx + 1, stack_dirs);
+                stack_dirs.pop();
+                if !ok {
+                    return None;
+                }
+            }
+        }
+        Some(idx + 1)
+    }
+
+    fn git_dependency(
+        &mut self,
+        manifest_path: &[u8],
+        dep_key: &str,
+        git: String,
+        subdir: Option<String>,
+        selector: GitSelector,
+    ) -> Option<Option<FetchedGitDep>> {
+        if self.virtual_bundle {
+            self.manifest_error(
+                manifest_path,
+                "a git dependency in a source bundle must be rewritten to a bundled path",
+                None,
+            );
+            return None;
+        }
+        let root = bytes_to_path(self.lock_root.as_deref()?).into_owned();
+        if let GitSelector::Version(ver) = selector {
+            let stream_target = (git.clone(), subdir.clone());
+            let prev_versions = self.seen_version_streams.entry(stream_target).or_default();
+            for prev in prev_versions.iter() {
+                if !ver.compatible_with(*prev) {
+                    let both_in_root = self.root_streams.contains(&(
+                        git.clone(),
+                        subdir.clone(),
+                        ver.stream_key(),
+                    )) && self.root_streams.contains(&(
+                        git.clone(),
+                        subdir.clone(),
+                        prev.stream_key(),
+                    ));
+                    if !both_in_root {
+                        self.report_bytes(
+                            ErrorCode::PackageManifest,
+                            Span::NONE,
+                            "incompatible versions required for git dependency",
+                            Some(
+                                "Align compatible SemVer requirements or declare explicit overrides in the root mo.toml.",
+                            ),
+                            Some(git.as_bytes()),
+                        );
+                        return None;
+                    }
+                }
+            }
+            if !prev_versions.contains(&ver) {
+                prev_versions.push(ver);
+            }
+        }
+
+        if self.lock.is_none() {
+            self.lock = read_lock(&root.join(LOCK_FILE));
+        }
+        let Some(lock) = self.lock.as_ref() else {
+            self.manifest_error(
+                manifest_path,
+                "mo.lock can't be read; run mo deps --update to write it again",
+                None,
+            );
+            return None;
+        };
+
+        let recorded: Option<&LockEntry> = match &selector {
+            GitSelector::Rev(rev) => lock
+                .iter()
+                .find(|entry| entry.git == git && entry.subdir == subdir && entry.rev == *rev),
+            GitSelector::Version(ver) => lock
+                .iter()
+                .filter(|entry| entry.git == git && entry.subdir == subdir)
+                .filter_map(|entry| {
+                    let lv = entry.version.as_deref().and_then(SemVer::parse)?;
+                    (lv.compatible_with(*ver) && lv >= *ver).then_some((lv, entry))
+                })
+                .max_by_key(|(lv, _)| *lv)
+                .map(|(_, entry)| entry),
+        };
+
+        let folder = recorded.map_or_else(
+            || vendor_folder(&git, subdir.as_deref(), &selector.folder_key()),
+            |entry| entry.folder.clone(),
+        );
+        let dir = root.join(VENDOR_FOLDER).join(&folder);
+        let fetched = recorded
+            .is_some_and(|entry| tree_sha256(&dir).is_some_and(|sha256| sha256 == entry.sha256));
+        if !fetched && !self.collect_git {
+            self.manifest_error(
+                manifest_path,
+                match recorded {
+                    Some(_) if dir.is_dir() => {
+                        "a fetched dependency no longer matches mo.lock; run mo deps"
+                    }
+                    _ => "a git dependency in mo.toml has not been fetched; run mo deps",
+                },
+                None,
+            );
+            return None;
+        }
+        let sha256 = recorded.map_or_else(String::new, |entry| entry.sha256.clone());
+        let commit = recorded.map_or_else(String::new, |entry| entry.commit.clone());
+
+        let already_recorded = self.git_deps.iter().any(|existing| {
+            existing.git == git && existing.subdir == subdir && existing.selector == selector
+        });
+        if !already_recorded {
+            self.git_deps.push(GitDependency {
+                git: git.clone(),
+                subdir: subdir.clone(),
+                selector,
+                folder,
+                fetched,
+                sha256: sha256.clone(),
+                commit: commit.clone(),
+                dep_key: dep_key.to_string(),
+            });
+        }
+        if !fetched {
+            return Some(None);
+        }
+        let Some(real) = canonicalize_path(&dir) else {
+            self.manifest_error(
+                manifest_path,
+                "a dependency folder in mo.toml does not exist",
+                None,
+            );
+            return None;
+        };
+        Some(Some((real, (git, subdir, commit), sha256)))
+    }
+
+    fn resolve_single_dep(
+        &mut self,
+        manifest_path: &[u8],
+        real_manifest_dir: &[u8],
+        declarer: usize,
+        dep: &ParsedDep,
+        stack_dirs: &mut Vec<Vec<u8>>,
+    ) -> Option<Option<usize>> {
+        let (dep_path, confine, git_meta) = match &dep.source {
+            DepSource::Path(path) => {
+                let confine = declarer
+                    .checked_sub(1)
+                    .and_then(|pkg| self.deps[pkg].confined.clone());
+                (path.clone(), confine, None)
+            }
+            DepSource::Git {
+                git,
+                subdir,
+                selector,
+            } => {
+                if declarer != 0
+                    && let Some(&override_id) = self.root_path_overrides.get(&dep.norm_key)
+                {
+                    return Some(Some(override_id));
+                }
+                let effective_selector = if declarer != 0
+                    && let Some(root_rev) =
+                        self.root_rev_overrides.get(&(git.clone(), subdir.clone()))
+                {
+                    GitSelector::Rev(root_rev.clone())
+                } else {
+                    selector.clone()
+                };
+                match self.git_dependency(
+                    manifest_path,
+                    &dep.key,
+                    git.clone(),
+                    subdir.clone(),
+                    effective_selector,
+                )? {
+                    Some((folder, gi, sha)) => (
+                        String::from_utf8_lossy(&folder).into_owned(),
+                        Some(folder),
+                        Some((gi, sha)),
+                    ),
+                    None => return Some(None),
+                }
+            }
+        };
+        let dep_id = self.resolve_dep_entry(
+            manifest_path,
+            real_manifest_dir,
+            &dep_path,
+            dep.src.as_deref(),
+            &dep.key,
+            confine.as_deref(),
+            git_meta,
+            stack_dirs,
+        )?;
+        Some(Some(dep_id))
+    }
+
+    fn load_manifest_recursive(
+        &mut self,
+        manifest_path: &[u8],
+        real_manifest_dir: &[u8],
+        declarer: usize,
+        stack_dirs: &mut Vec<Vec<u8>>,
+    ) -> bool {
+        let Some(raw) = self.read_manifest_bytes(manifest_path) else {
+            return false;
+        };
+        let Some(parsed) = self.parse_manifest_bytes(manifest_path, &raw) else {
+            return false;
+        };
+
+        if declarer == 0 {
+            self.entry_pkg_name = parsed.pkg_name.clone();
+            self.entry_pkg_version = parsed.pkg_version.clone();
+            let mut rev_by_target: HashMap<(String, Option<String>), Vec<String>> = HashMap::new();
+            for dep in &parsed.deps {
+                if let DepSource::Git {
+                    git,
+                    subdir,
+                    selector,
+                } = &dep.source
+                {
+                    match selector {
+                        GitSelector::Rev(r) => {
+                            rev_by_target
+                                .entry((git.clone(), subdir.clone()))
+                                .or_default()
+                                .push(r.clone());
+                        }
+                        GitSelector::Version(v) => {
+                            self.root_streams
+                                .insert((git.clone(), subdir.clone(), v.stream_key()));
+                        }
+                    }
+                }
+            }
+            for (target, revs) in rev_by_target {
+                let first = &revs[0];
+                if revs.iter().all(|r| r == first) {
+                    self.root_rev_overrides.insert(target, first.clone());
+                }
+            }
+        } else {
+            let pkg = &mut self.deps[declarer - 1];
+            pkg.pkg_name = parsed.pkg_name.clone();
+            pkg.pkg_version = parsed.pkg_version.clone();
+            pkg.manifest_bytes = Some(raw);
+            if let Some(ref name) = pkg.pkg_name {
+                pkg.canonical_prefix = kebab_to_cap_case(name);
+            }
+        }
+
+        let mut resolved_slots: Vec<Option<usize>> = vec![None; parsed.deps.len()];
+        if declarer == 0 {
+            // Resolve root path deps first so `root_path_overrides` applies regardless of manifest order.
+            for (slot, dep) in parsed.deps.iter().enumerate() {
+                if !matches!(dep.source, DepSource::Path(_)) {
+                    continue;
+                }
+                let Some(maybe_id) =
+                    self.resolve_single_dep(manifest_path, real_manifest_dir, 0, dep, stack_dirs)
+                else {
+                    return false;
+                };
+                if let Some(dep_id) = maybe_id {
+                    self.root_path_overrides
+                        .entry(dep.norm_key.clone())
+                        .or_insert(dep_id);
+                    if let Some(ref pn) = self.deps[dep_id - 1].pkg_name {
+                        self.root_path_overrides
+                            .entry(normalize_dep_key(pn))
+                            .or_insert(dep_id);
+                    }
+                    resolved_slots[slot] = Some(dep_id);
+                }
+            }
+            for (slot, dep) in parsed.deps.iter().enumerate() {
+                if matches!(dep.source, DepSource::Path(_)) {
+                    continue;
+                }
+                let Some(maybe_id) =
+                    self.resolve_single_dep(manifest_path, real_manifest_dir, 0, dep, stack_dirs)
+                else {
+                    return false;
+                };
+                resolved_slots[slot] = maybe_id;
+            }
+        } else {
+            for (slot, dep) in parsed.deps.iter().enumerate() {
+                let Some(maybe_id) = self.resolve_single_dep(
+                    manifest_path,
+                    real_manifest_dir,
+                    declarer,
+                    dep,
+                    stack_dirs,
+                ) else {
+                    return false;
+                };
+                resolved_slots[slot] = maybe_id;
+            }
+        }
+
+        let mut direct_out = Vec::new();
+        let mut deps_map = HashMap::new();
+        let mut dep_records = Vec::new();
+        for (dep, maybe_id) in parsed.deps.into_iter().zip(resolved_slots) {
+            let Some(dep_id) = maybe_id else {
+                continue;
+            };
+            self.grants.push((declarer, dep_id, dep.allow.clone()));
+            deps_map.insert(dep.norm_key, dep_id);
+            direct_out.push(dep_id);
+            dep_records.push(LoadedPackageDep {
+                key: dep.key,
+                target: dep_id,
+                src: dep.src,
+                allow: dep.allow,
+            });
+        }
+        if declarer == 0 {
+            self.entry_direct = direct_out;
+            self.entry_deps = deps_map;
+            self.entry_dep_records = dep_records;
+        } else {
+            let pkg = &mut self.deps[declarer - 1];
+            pkg.direct = direct_out;
+            pkg.deps = deps_map;
+            pkg.dep_records = dep_records;
+        }
+        true
     }
 
     fn discover_and_load_manifest(&mut self) -> bool {
+        if self.virtual_bundle {
+            let Some(mut cur) = self.real_root.clone() else {
+                return true;
+            };
+            while let Some(cand) = join_lexical_path(&cur, b"mo.toml") {
+                if self.virtual_files.contains_key(&cand) {
+                    self.lock_root = Some(cur.clone());
+                    let mut stack_dirs = vec![cur.clone()];
+                    return self.load_manifest_recursive(&cand, &cur, 0, &mut stack_dirs);
+                }
+                if cur.is_empty() || cur == b"/" {
+                    break;
+                }
+                if let Some(slash) = cur.iter().rposition(|&b| b == b'/') {
+                    if slash == 0 && cur.starts_with(b"/") {
+                        cur.truncate(1);
+                    } else {
+                        cur.truncate(slash);
+                    }
+                } else {
+                    cur.clear();
+                }
+            }
+            return true;
+        }
         if self.memory_only
             || self.upgrade
             || self.real_entry.is_some()
@@ -1635,12 +2213,7 @@ impl<'s, 'd> Loader<'s, 'd> {
                 }
                 self.lock_root = Some(cur.clone());
                 let mut stack_dirs = vec![cur.clone()];
-                let Some(direct) = self.load_manifest_recursive(&cand, &cur, 0, &mut stack_dirs)
-                else {
-                    return false;
-                };
-                self.entry_direct = direct;
-                return true;
+                return self.load_manifest_recursive(&cand, &cur, 0, &mut stack_dirs);
             }
             if cur == b"/" {
                 break;
@@ -1658,7 +2231,12 @@ impl<'s, 'd> Loader<'s, 'd> {
     }
 
     fn owned_elsewhere(&self, candidate: &[u8], pkg: usize) -> bool {
-        let Some(real) = canonicalize_path(&bytes_to_path(candidate)) else {
+        let real = if self.virtual_bundle {
+            join_lexical_path(b"", candidate)
+        } else {
+            canonicalize_path(&bytes_to_path(candidate))
+        };
+        let Some(real) = real else {
             return false;
         };
         let own = match pkg {
@@ -1667,50 +2245,277 @@ impl<'s, 'd> Loader<'s, 'd> {
         };
         self.deps
             .iter()
-            .any(|dep| dep.real_dir.len() > own && is_strictly_under_root(&dep.real_dir, &real))
+            .any(|dep| dep.real_dir.len() > own && is_under_root_lex(&dep.real_dir, &real, true))
     }
 
-    fn resolve_in_package(
+    fn pkg_roots(&self, pkg: usize) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+        match pkg {
+            0 => vec![(self.root.clone(), self.real_root.clone())],
+            _ => self.deps[pkg - 1]
+                .root_slash
+                .iter()
+                .cloned()
+                .zip(self.deps[pkg - 1].real_roots.iter().cloned().map(Some))
+                .collect(),
+        }
+    }
+
+    fn pkg_deps(&self, pkg: usize) -> &HashMap<String, usize> {
+        match pkg {
+            0 => &self.entry_deps,
+            _ => &self.deps[pkg - 1].deps,
+        }
+    }
+
+    fn pkg_direct(&self, pkg: usize) -> &[usize] {
+        match pkg {
+            0 => &self.entry_direct,
+            _ => &self.deps[pkg - 1].direct,
+        }
+    }
+
+    fn probe_pkg_file(
         &mut self,
         pkg: usize,
         relative: &str,
-        name: &str,
+        expected_local: &str,
         span: Span,
     ) -> Option<Option<FoundModule>> {
-        let package_roots = |loader: &Self, id: usize| -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
-            match id {
-                0 => vec![(loader.root.clone(), loader.real_root.clone())],
-                _ => loader.deps[id - 1]
-                    .root_slash
-                    .iter()
-                    .cloned()
-                    .zip(loader.deps[id - 1].real_roots.iter().cloned().map(Some))
-                    .collect(),
-            }
-        };
-        for (root_slash, real_root) in package_roots(self, pkg) {
-            let candidate = self.join(&root_slash, relative.as_bytes(), span)?;
-            if fs::symlink_metadata(bytes_to_path(&candidate)).is_ok()
-                && !self.owned_elsewhere(&candidate, pkg)
+        if self.memory_only && !self.virtual_bundle {
+            return Some(None);
+        }
+        let roots = self.pkg_roots(pkg);
+        for (root_slash, real_root) in roots {
+            let cand = self.join(&root_slash, relative.as_bytes(), span)?;
+            if self.virtual_bundle {
+                let norm = self.normal_path(&cand)?;
+                if self.virtual_files.contains_key(&norm) && !self.owned_elsewhere(&norm, pkg) {
+                    return Some(Some((norm, real_root, pkg, expected_local.to_string())));
+                }
+            } else if fs::symlink_metadata(bytes_to_path(&cand)).is_ok()
+                && !self.owned_elsewhere(&cand, pkg)
             {
-                return Some(Some((candidate, real_root, pkg)));
+                return Some(Some((cand, real_root, pkg, expected_local.to_string())));
             }
         }
-        let direct = match pkg {
-            0 => self.entry_direct.clone(),
-            _ => self.deps[pkg - 1].direct.clone(),
-        };
-        let mut matched: Option<FoundModule> = None;
-        for dep_id in direct {
-            for (root_slash, real_root) in package_roots(self, dep_id) {
-                let candidate = self.join(&root_slash, relative.as_bytes(), span)?;
-                if fs::symlink_metadata(bytes_to_path(&candidate)).is_ok()
-                    && !self.owned_elsewhere(&candidate, dep_id)
+        Some(None)
+    }
+
+    fn resolve_use_target(
+        &mut self,
+        mod_id: usize,
+        name: &str,
+        rel_opt: Option<&str>,
+        use_path_span: Span,
+    ) -> Option<usize> {
+        let is_lib_importer = self.items[mod_id].library;
+        let mod_pkg = self.items[mod_id].pkg.unwrap_or(0);
+
+        if is_lib_importer {
+            if let Some(t) = self.find_stdlib(name) {
+                return Some(t);
+            }
+            if is_loaded_on_use(name) {
+                if self.real_library.is_some() {
+                    let full = self.library_file_from_rel(rel_opt, use_path_span)?;
+                    return self.read_module(&full, Some(name), use_path_span, true);
+                }
+                if let Some(rel) = rel_opt
+                    && let Some(src) = self.embedded.and_then(|e| e.find(rel))
                 {
-                    if matched.as_ref().is_some_and(|(_, _, prev)| *prev != dep_id) {
+                    return self.read_embedded_module(src, Some(name), use_path_span);
+                }
+            }
+            if self.memory_only && !self.virtual_bundle {
+                self.source_error(
+                    SourceError::Unreadable("missing in-memory module".to_string()),
+                    name.as_bytes(),
+                    use_path_span,
+                );
+                return None;
+            }
+            let full = self.library_file_from_rel(rel_opt, use_path_span)?;
+            self.report_bytes(
+                ErrorCode::ModuleMissing,
+                use_path_span,
+                "a library module's file can't be found",
+                Some(
+                    "Every module is found under its root folder (reference 2.1); \
+                     the toolchain library has its own root.",
+                ),
+                Some(&full),
+            );
+            return None;
+        }
+
+        // 1. Hot-upgrade synthetic `UpgradeOld.*` modules in root package.
+        if self.upgrade && name.starts_with("UpgradeOld.") {
+            if let Some(t) = self.find_in_pkg(Some(mod_pkg), name) {
+                return Some(t);
+            }
+            let src_text = format!("module {name}\n");
+            let file = match self
+                .sources
+                .add_bytes(name.as_bytes().to_vec(), src_text.into_bytes())
+            {
+                Ok(id) => id,
+                Err(err) => {
+                    self.source_error(err, name.as_bytes(), use_path_span);
+                    return None;
+                }
+            };
+            return self.index_module_pkg(file, Some(name), use_path_span, false, Some(0));
+        }
+
+        // 2. Embedded / disk standard library.
+        if let Some(t) = self.find_stdlib(name) {
+            return Some(t);
+        }
+        if is_reserved_on_use(name) {
+            if self.real_library.is_some() {
+                let full = self.library_file_from_rel(rel_opt, use_path_span)?;
+                return self.read_module(&full, Some(name), use_path_span, true);
+            }
+            if let Some(rel) = rel_opt
+                && let Some(src) = self.embedded.and_then(|e| e.find(rel))
+            {
+                return self.read_embedded_module(src, Some(name), use_path_span);
+            }
+        }
+
+        let Some(relative) = rel_opt else {
+            self.report(
+                ErrorCode::PathTooLong,
+                use_path_span,
+                "a module's path is too long",
+                None,
+                None,
+            );
+            return None;
+        };
+
+        // 3. Intra-package lookup (`mod_pkg`).
+        if let Some(t) = self.find_in_pkg(Some(mod_pkg), name) {
+            return Some(t);
+        }
+        if let Some((cand, real_root, pkg, exp)) =
+            self.probe_pkg_file(mod_pkg, relative, name, use_path_span)?
+        {
+            return self.read_module_in_root(
+                &cand,
+                real_root.as_deref(),
+                Some(&exp),
+                use_path_span,
+                false,
+                Some(pkg),
+            );
+        }
+
+        // 4. Direct declared `[dependencies]` of `mod_pkg`.
+        let (seg1, rest_opt) = match name.split_once('.') {
+            Some((a, b)) => (a, Some(b)),
+            None => (name, None),
+        };
+        let seg1_key = cap_to_dep_key(seg1);
+        let declared_dep = seg1_key
+            .as_deref()
+            .and_then(|k| self.pkg_deps(mod_pkg).get(k).copied());
+
+        if let Some(dep_id) = declared_dep {
+            if let Some(rest) = rest_opt {
+                if let Some(t) = self.find_in_pkg(Some(dep_id), rest) {
+                    return Some(t);
+                }
+                if let Ok(mp) = module_path(rest.as_bytes())
+                    && let Some((cand, real_root, pkg, exp)) =
+                        self.probe_pkg_file(dep_id, mp.as_str(), rest, use_path_span)?
+                {
+                    if !self.virtual_bundle
+                        && self.is_owned_elsewhere_header_match(
+                            &cand,
+                            mod_pkg,
+                            relative,
+                            name,
+                            use_path_span,
+                        )
+                    {
                         self.report(
                             ErrorCode::PackageManifest,
-                            span,
+                            use_path_span,
+                            "a module's file is inside a dependency's folder but outside its module root",
+                            None,
+                            Some(name),
+                        );
+                        return None;
+                    }
+                    return self.read_module_in_root(
+                        &cand,
+                        real_root.as_deref(),
+                        Some(&exp),
+                        use_path_span,
+                        false,
+                        Some(pkg),
+                    );
+                }
+            }
+            if let Some(t) = self.find_in_pkg(Some(dep_id), name) {
+                return Some(t);
+            }
+            if let Some((cand, real_root, pkg, exp)) =
+                self.probe_pkg_file(dep_id, relative, name, use_path_span)?
+            {
+                return self.read_module_in_root(
+                    &cand,
+                    real_root.as_deref(),
+                    Some(&exp),
+                    use_path_span,
+                    false,
+                    Some(pkg),
+                );
+            }
+            if rest_opt.is_none()
+                && let Some(pkg_cap) = self.deps[dep_id - 1]
+                    .pkg_name
+                    .as_deref()
+                    .map(kebab_to_cap_case)
+                && pkg_cap != name
+            {
+                if let Some(t) = self.find_in_pkg(Some(dep_id), &pkg_cap) {
+                    return Some(t);
+                }
+                if let Ok(mp) = module_path(pkg_cap.as_bytes())
+                    && let Some((cand, real_root, pkg, exp)) =
+                        self.probe_pkg_file(dep_id, mp.as_str(), &pkg_cap, use_path_span)?
+                {
+                    return self.read_module_in_root(
+                        &cand,
+                        real_root.as_deref(),
+                        Some(&exp),
+                        use_path_span,
+                        false,
+                        Some(pkg),
+                    );
+                }
+            }
+        } else {
+            enum DirectMatch {
+                Indexed(usize),
+                File(FoundModule),
+            }
+            let direct = self.pkg_direct(mod_pkg).to_vec();
+            let mut matched: Option<(usize, DirectMatch)> = None;
+            for dep_id in direct {
+                let candidate = if let Some(t) = self.find_in_pkg(Some(dep_id), name) {
+                    Some(DirectMatch::Indexed(t))
+                } else {
+                    self.probe_pkg_file(dep_id, relative, name, use_path_span)?
+                        .map(DirectMatch::File)
+                };
+                if let Some(m) = candidate {
+                    if matched.as_ref().is_some_and(|(prev, _)| *prev != dep_id) {
+                        self.report(
+                            ErrorCode::PackageManifest,
+                            use_path_span,
                             "a module is provided by multiple dependencies in mo.toml",
                             Some(
                                 "Keep module namespaces distinct across \
@@ -1720,12 +2525,175 @@ impl<'s, 'd> Loader<'s, 'd> {
                         );
                         return None;
                     }
-                    matched = Some((candidate, real_root, dep_id));
-                    break;
+                    matched = Some((dep_id, m));
                 }
             }
+            if let Some((_, m)) = matched {
+                return match m {
+                    DirectMatch::Indexed(t) => Some(t),
+                    DirectMatch::File((cand, real_root, pkg, exp)) => self.read_module_in_root(
+                        &cand,
+                        real_root.as_deref(),
+                        Some(&exp),
+                        use_path_span,
+                        false,
+                        Some(pkg),
+                    ),
+                };
+            }
         }
-        Some(matched)
+
+        // 5. Detect undeclared transitive dependency (`E0035`) before falling through to missing file.
+        let direct = self.pkg_direct(mod_pkg).to_vec();
+        for p in 1..=self.deps.len() {
+            if direct.contains(&p) || p == mod_pkg {
+                continue;
+            }
+            let pkg_matches = seg1_key.as_deref().is_some_and(|sk| {
+                self.deps[p - 1]
+                    .pkg_name
+                    .as_deref()
+                    .map(normalize_dep_key)
+                    .as_deref()
+                    == Some(sk)
+                    || normalize_dep_key(&self.deps[p - 1].dep_key_hint) == sk
+            });
+            let mut transitive_hit = false;
+            let mut missing_dep_name: Option<String> = None;
+            if let Some(rest) = rest_opt
+                && pkg_matches
+            {
+                let rest_exists = self.find_in_pkg(Some(p), rest).is_some()
+                    || (module_path(rest.as_bytes()).ok().is_some_and(|mp| {
+                        self.probe_pkg_file(p, mp.as_str(), rest, use_path_span)
+                            .flatten()
+                            .is_some()
+                    }));
+                if rest_exists {
+                    transitive_hit = true;
+                    missing_dep_name = seg1_key.clone();
+                }
+            }
+            if !transitive_hit {
+                let full_exists = self.find_in_pkg(Some(p), name).is_some()
+                    || self
+                        .probe_pkg_file(p, relative, name, use_path_span)
+                        .flatten()
+                        .is_some();
+                if full_exists {
+                    transitive_hit = true;
+                    missing_dep_name = self.deps[p - 1]
+                        .pkg_name
+                        .clone()
+                        .or_else(|| Some(self.deps[p - 1].dep_key_hint.clone()));
+                }
+            }
+            if transitive_hit {
+                let dep_label = missing_dep_name.as_deref().unwrap_or(name);
+                let msg = format!("this package's mo.toml does not declare dependency {dep_label}");
+                self.report(
+                    ErrorCode::ModuleName,
+                    use_path_span,
+                    &msg,
+                    Some("Declare every direct dependency under [dependencies] in mo.toml before importing from it."),
+                    Some(name),
+                );
+                return None;
+            }
+        }
+
+        // 6. Closed in-memory `SourceMap` without disk/virtual files.
+        if self.memory_only && !self.virtual_bundle {
+            self.source_error(
+                SourceError::Unreadable("missing in-memory module".to_string()),
+                name.as_bytes(),
+                use_path_span,
+            );
+            return None;
+        }
+
+        // 7. Standard missing-module diagnostic under the importing module's root.
+        let (miss_slash, miss_real) = if mod_pkg == 0 {
+            (self.root.clone(), self.real_root.clone())
+        } else {
+            let dep = &self.deps[mod_pkg - 1];
+            (
+                dep.root_slash
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| dep.real_dir.clone()),
+                dep.real_roots.first().cloned(),
+            )
+        };
+        let full = self.join(&miss_slash, relative.as_bytes(), use_path_span)?;
+        if self.owned_elsewhere(&full, mod_pkg) {
+            self.report(
+                ErrorCode::PackageManifest,
+                use_path_span,
+                "a module's file is inside a dependency's folder but outside its module root",
+                None,
+                Some(name),
+            );
+            return None;
+        }
+        self.read_module_in_root(
+            &full,
+            miss_real.as_deref(),
+            Some(name),
+            use_path_span,
+            false,
+            Some(mod_pkg),
+        )
+    }
+
+    fn is_owned_elsewhere_header_match(
+        &mut self,
+        cand: &[u8],
+        mod_pkg: usize,
+        relative: &str,
+        expected_full_name: &str,
+        span: Span,
+    ) -> bool {
+        let own_slash = if mod_pkg == 0 {
+            self.root.clone()
+        } else {
+            let dep = &self.deps[mod_pkg - 1];
+            dep.root_slash
+                .first()
+                .cloned()
+                .unwrap_or_else(|| dep.real_dir.clone())
+        };
+        let Some(full) = self.join(&own_slash, relative.as_bytes(), span) else {
+            return false;
+        };
+        if !self.owned_elsewhere(&full, mod_pkg) {
+            return false;
+        }
+        let Some(real_full) = canonicalize_path(&bytes_to_path(&full)) else {
+            return false;
+        };
+        let Some(real_cand) = canonicalize_path(&bytes_to_path(cand)) else {
+            return false;
+        };
+        if real_full != real_cand {
+            return false;
+        }
+        let mut tmp_sources = SourceMap::new();
+        let Ok(fid) = read_regular_file_into_sources(&mut tmp_sources, cand) else {
+            return false;
+        };
+        let mut tmp_diags = DiagBag::new();
+        let Some(hdr) = read_header_with_options(
+            &tmp_sources,
+            fid,
+            &mut tmp_diags,
+            ParseOptions {
+                arena_limit: MO_CLI_CHECK_SIZE as usize,
+            },
+        ) else {
+            return false;
+        };
+        extract_path_text(&hdr.tree, hdr.header.path, false).as_deref() == Some(expected_full_name)
     }
 
     fn graph(&mut self) -> Option<Vec<ModuleId>> {
@@ -1787,171 +2755,8 @@ impl<'s, 'd> Loader<'s, 'd> {
                     return None;
                 };
 
-                let mut target = self.find(&name);
-                if target.is_none() && self.upgrade && name.starts_with("UpgradeOld.") {
-                    let src_text = format!("module {name}\n");
-                    let file = match self
-                        .sources
-                        .add_bytes(name.as_bytes().to_vec(), src_text.into_bytes())
-                    {
-                        Ok(id) => id,
-                        Err(err) => {
-                            self.source_error(err, name.as_bytes(), use_path_span);
-                            return None;
-                        }
-                    };
-                    target = self.index_module(file, Some(&name), use_path_span, false);
-                    target?;
-                }
-
-                if target.is_none() && self.real_library.is_some() && is_reserved_on_use(&name) {
-                    let full = self.library_file_from_rel(rel_opt.as_deref(), use_path_span)?;
-                    target = self.read_module(&full, Some(&name), use_path_span, true);
-                    target?;
-                } else if target.is_none()
-                    && self.embedded.is_some()
-                    && is_reserved_on_use(&name)
-                    && let Some(rel) = rel_opt.as_deref()
-                    && let Some(src) = self.embedded.and_then(|e| e.find(rel))
-                {
-                    target = self.read_embedded_module(src, Some(&name), use_path_span);
-                    target?;
-                }
-
-                let is_lib_importer = self.items[mod_id].library;
-                if self.memory_only
-                    && (target.is_none()
-                        || (is_lib_importer && target.is_some_and(|t| !self.items[t].library)))
-                {
-                    self.source_error(
-                        SourceError::Unreadable("missing in-memory module".to_string()),
-                        name.as_bytes(),
-                        use_path_span,
-                    );
-                    return None;
-                }
-
-                if is_lib_importer && target.is_none() && is_loaded_on_use(&name) {
-                    if self.real_library.is_some() {
-                        let full = self.library_file_from_rel(rel_opt.as_deref(), use_path_span)?;
-                        target = self.read_module(&full, Some(&name), use_path_span, true);
-                        target?;
-                    } else if let Some(rel) = rel_opt.as_deref()
-                        && let Some(src) = self.embedded.and_then(|e| e.find(rel))
-                    {
-                        target = self.read_embedded_module(src, Some(&name), use_path_span);
-                        target?;
-                    }
-                }
-
-                if is_lib_importer && target.is_none_or(|t| !self.items[t].library) {
-                    let full = self.library_file_from_rel(rel_opt.as_deref(), use_path_span)?;
-                    self.report_bytes(
-                        ErrorCode::ModuleMissing,
-                        use_path_span,
-                        "a library module's file can't be found",
-                        Some(
-                            "Every module is found under its root folder (reference 2.1); \
-                             the toolchain library has its own root.",
-                        ),
-                        Some(&full),
-                    );
-                    return None;
-                }
-
-                let foreign = target.is_some_and(|found| {
-                    !self.items[found].library && self.items[found].pkg != self.items[mod_id].pkg
-                });
-                if target.is_none() || foreign {
-                    let Some(relative) = rel_opt else {
-                        self.report(
-                            ErrorCode::PathTooLong,
-                            use_path_span,
-                            "a module's path is too long",
-                            None,
-                            None,
-                        );
-                        return None;
-                    };
-                    let mod_pkg = self.items[mod_id].pkg.unwrap_or(0);
-                    let resolved =
-                        self.resolve_in_package(mod_pkg, &relative, &name, use_path_span)?;
-                    if let Some(found) = target {
-                        let provider = resolved.as_ref().map(|(_, _, pkg)| *pkg);
-                        if provider != self.items[found].pkg {
-                            self.report(
-                                ErrorCode::PackageManifest,
-                                use_path_span,
-                                match provider {
-                                    Some(_) => "two packages have a module of the same name",
-                                    None => {
-                                        "a package uses a module of a package its mo.toml does not declare"
-                                    }
-                                },
-                                None,
-                                Some(&name),
-                            );
-                            return None;
-                        }
-                    } else if let Some((cand, real_root, pkg)) = resolved {
-                        target = self.read_module_in_root(
-                            &cand,
-                            real_root.as_deref(),
-                            Some(&name),
-                            use_path_span,
-                            false,
-                            Some(pkg),
-                        );
-                        target?;
-                    }
-
-                    // 3. Mo's built-in lib/ (disk or embedded).
-                    if target.is_none() && is_loaded_on_use(&name) {
-                        if self.real_library.is_some() {
-                            let full =
-                                self.library_file_from_rel(Some(&relative), use_path_span)?;
-                            target = self.read_module(&full, Some(&name), use_path_span, true);
-                            target?;
-                        } else if let Some(src) = self.embedded.and_then(|e| e.find(&relative)) {
-                            target = self.read_embedded_module(src, Some(&name), use_path_span);
-                            target?;
-                        }
-                    }
-
-                    // 4. Standard missing-module diagnostic under the importing module's root.
-                    if target.is_none() {
-                        let (miss_slash, miss_real) = if mod_pkg == 0 {
-                            (self.root.clone(), self.real_root.clone())
-                        } else {
-                            (
-                                self.deps[mod_pkg - 1].root_slash[0].clone(),
-                                Some(self.deps[mod_pkg - 1].real_roots[0].clone()),
-                            )
-                        };
-                        let full = self.join(&miss_slash, relative.as_bytes(), use_path_span)?;
-                        if self.owned_elsewhere(&full, mod_pkg) {
-                            self.report(
-                                ErrorCode::PackageManifest,
-                                use_path_span,
-                                "a module's file is inside a dependency's folder but outside its module root",
-                                None,
-                                Some(&name),
-                            );
-                            return None;
-                        }
-                        target = self.read_module_in_root(
-                            &full,
-                            miss_real.as_deref(),
-                            Some(&name),
-                            use_path_span,
-                            false,
-                            Some(mod_pkg),
-                        );
-                        target?;
-                    }
-                }
-
-                let target_id = target?;
+                let target_id =
+                    self.resolve_use_target(mod_id, &name, rel_opt.as_deref(), use_path_span)?;
                 self.items[mod_id].uses[cur_use_idx] = ModuleId(target_id as u32);
 
                 if self.items[target_id].state == 1 {
@@ -1977,7 +2782,7 @@ impl<'s, 'd> Loader<'s, 'd> {
                             let edge_span = tree.node(edge_path).span;
                             diag = diag.with_secondary(Label::with_text(
                                 edge_span,
-                                self.items[next.id].name.as_str(),
+                                self.items[next.id].local_name.as_str(),
                             ));
                         }
                     }
@@ -2019,7 +2824,7 @@ impl<'s, 'd> Loader<'s, 'd> {
     }
 
     fn load_named_library(&mut self, name: &str, file: &str) -> bool {
-        if self.find(name).is_some() {
+        if self.find_stdlib(name).is_some() {
             return true;
         }
         if let Some(real_lib) = self.real_library.clone() {
@@ -2044,6 +2849,9 @@ impl<'s, 'd> Loader<'s, 'd> {
     }
 
     fn package_ceilings(&self) -> Vec<Option<Vec<String>>> {
+        if let Some(ref precomputed) = self.precomputed_ceilings {
+            return precomputed.clone();
+        }
         let mut reached = vec![false; self.deps.len() + 1];
         let mut fixed = vec![false; self.deps.len() + 1];
         let mut ceilings: Vec<Option<Vec<String>>> = vec![Some(Vec::new()); self.deps.len() + 1];
@@ -2063,13 +2871,9 @@ impl<'s, 'd> Loader<'s, 'd> {
                 .into_iter()
                 .collect()
         };
-        let content = |dep: &DepPackage| -> Option<&str> {
-            let path = bytes_to_path(&dep.real_dir);
-            let folder = path.file_name()?.to_str()?;
-            (dep.confined.as_ref() == Some(&dep.real_dir))
-                .then(|| self.git_deps.iter().find(|git| git.folder == folder))?
-                .map(|git| git.sha256.as_str())
-        };
+        fn content(dep: &DepPackage) -> Option<&str> {
+            dep.git_sha256.as_deref()
+        }
         for (declarer, sealed, allow) in &self.grants {
             let (0, Some(names)) = (*declarer, allow) else {
                 continue;
@@ -2087,7 +2891,7 @@ impl<'s, 'd> Loader<'s, 'd> {
             for (index, dep) in self.deps.iter().enumerate() {
                 if !folders
                     .iter()
-                    .any(|folder| is_under_or_equal(folder, &dep.real_dir))
+                    .any(|folder| is_under_root_lex(folder, &dep.real_dir, false))
                 {
                     continue;
                 }
@@ -2110,13 +2914,7 @@ impl<'s, 'd> Loader<'s, 'd> {
                 let grant = match (&ceilings[*declarer], allow) {
                     (None, allow) => allow.clone(),
                     (Some(have), None) => Some(have.clone()),
-                    (Some(have), Some(names)) => Some(
-                        names
-                            .iter()
-                            .filter(|name| capability_allowed(have, name))
-                            .cloned()
-                            .collect(),
-                    ),
+                    (Some(have), Some(names)) => Some(narrow(have, names)),
                 };
                 let merged = match (&ceilings[*target], grant) {
                     (Some(current), Some(more)) => {
@@ -2136,6 +2934,163 @@ impl<'s, 'd> Loader<'s, 'd> {
             }
         }
         ceilings
+    }
+
+    fn populate_from_template(&mut self, tmpl: &ModuleSet) {
+        self.root = tmpl.root_bytes.clone();
+        self.lock_root = tmpl.lock_root.clone();
+        self.manifests = tmpl.manifests.clone();
+        if let Some(p0) = tmpl.packages.first() {
+            self.real_root = Some(p0.real_dir.clone());
+            self.entry_pkg_name = p0.name.clone();
+            self.entry_pkg_version = p0.version.clone();
+            self.entry_dep_records = p0.deps.clone();
+            self.entry_direct = p0.deps.iter().map(|d| d.target).collect();
+            self.entry_deps = p0
+                .deps
+                .iter()
+                .map(|d| (normalize_dep_key(&d.key), d.target))
+                .collect();
+        }
+        for p in tmpl.packages.iter().skip(1) {
+            self.deps.push(DepPackage {
+                real_dir: p.real_dir.clone(),
+                src_override: String::new(),
+                pkg_name: p.name.clone(),
+                pkg_version: p.version.clone(),
+                dep_key_hint: p.prefix.clone(),
+                canonical_prefix: p.prefix.clone(),
+                manifest_bytes: None,
+                git_identity: None,
+                git_sha256: None,
+                root_slash: Vec::new(),
+                real_roots: Vec::new(),
+                local_modules: HashMap::new(),
+                deps: p
+                    .deps
+                    .iter()
+                    .map(|d| (normalize_dep_key(&d.key), d.target))
+                    .collect(),
+                direct: p.deps.iter().map(|d| d.target).collect(),
+                dep_records: p.deps.clone(),
+                confined: None,
+            });
+        }
+        if !tmpl.packages.is_empty() {
+            let mut ceilings = vec![None; tmpl.packages.len()];
+            for m in &tmpl.modules {
+                if !m.library
+                    && let Some(p) = m.package
+                    && p < ceilings.len()
+                {
+                    ceilings[p] = m.allow.clone();
+                }
+            }
+            self.precomputed_ceilings = Some(ceilings);
+        }
+    }
+
+    fn assign_canonical_names(&mut self) {
+        if self.precomputed_ceilings.is_none() {
+            let mut counts: HashMap<String, usize> = HashMap::new();
+            for dep in &self.deps {
+                let stem = kebab_to_cap_case(dep.pkg_name.as_deref().unwrap_or(&dep.dep_key_hint));
+                *counts.entry(stem).or_insert(0) += 1;
+            }
+            let mut used_prefixes: HashSet<String> = HashSet::new();
+            for p in 0..self.deps.len() {
+                let pkg_id = p + 1;
+                let base = kebab_to_cap_case(
+                    self.deps[p]
+                        .pkg_name
+                        .as_deref()
+                        .unwrap_or(&self.deps[p].dep_key_hint),
+                );
+                let mut prefix = if counts.get(&base).copied().unwrap_or(0) <= 1 {
+                    base
+                } else {
+                    let mut hasher = Sha256::new();
+                    if let Some(ref sha) = self.deps[p].git_sha256 {
+                        hasher.update(sha.as_bytes());
+                    } else {
+                        if let Some(ref man) = self.deps[p].manifest_bytes {
+                            hasher.update(man);
+                        }
+                        let mut mod_slices: Vec<(String, Vec<u8>)> = self
+                            .items
+                            .iter()
+                            .filter(|item| item.pkg == Some(pkg_id))
+                            .map(|item| {
+                                let bytes = self
+                                    .sources
+                                    .get(item.file)
+                                    .map_or(&b""[..], |s| s.bytes())
+                                    .to_vec();
+                                (item.local_name.clone(), bytes)
+                            })
+                            .collect();
+                        mod_slices.sort_by(|a, b| a.0.cmp(&b.0));
+                        for (lname, bytes) in mod_slices {
+                            hasher.update(lname.as_bytes());
+                            hasher.update([0]);
+                            hasher.update((bytes.len() as u64).to_le_bytes());
+                            hasher.update(&bytes);
+                        }
+                    }
+                    let digest = hasher.finalize();
+                    let mut hex_buf = String::with_capacity(6);
+                    for byte in &digest[..3] {
+                        let _ = write!(hex_buf, "{byte:02x}");
+                    }
+                    format!("{base}H{hex_buf}")
+                };
+                while !used_prefixes.insert(prefix.clone()) {
+                    prefix.push('X');
+                }
+                self.deps[p].canonical_prefix = prefix;
+            }
+        }
+
+        let mut used_names: HashSet<String> = HashSet::new();
+        for item in &self.items {
+            if item.library || item.pkg == Some(0) || item.pkg.is_none() {
+                used_names.insert(item.name.clone());
+            }
+        }
+        for pkg_id in 1..=self.deps.len() {
+            let prefix = self.deps[pkg_id - 1].canonical_prefix.clone();
+            let prefix_dot = format!("{prefix}.");
+            for item in &mut self.items {
+                if item.pkg != Some(pkg_id) {
+                    continue;
+                }
+                let preferred =
+                    if item.local_name == prefix || item.local_name.starts_with(&prefix_dot) {
+                        item.local_name.clone()
+                    } else {
+                        format!("{prefix}.{}", item.local_name)
+                    };
+                let mut chosen = if !used_names.contains(&preferred) {
+                    preferred
+                } else {
+                    let mut alt = format!("{prefix}.{}", item.local_name);
+                    let mut bump = 1u32;
+                    while used_names.contains(&alt) {
+                        alt = format!("{prefix}.{bump}.{}", item.local_name);
+                        bump += 1;
+                    }
+                    alt
+                };
+                if !used_names.insert(chosen.clone()) {
+                    let mut bump = 1u32;
+                    while !used_names.insert(format!("{chosen}H{bump}")) {
+                        bump += 1;
+                    }
+                    chosen = format!("{chosen}H{bump}");
+                }
+                item.name = chosen;
+            }
+        }
     }
 
     fn parse_modules(mut self) -> Option<ModuleSet> {
@@ -2164,14 +3119,18 @@ impl<'s, 'd> Loader<'s, 'd> {
                     }
                 }
             }
-            if self.items[i].name != "Api" && syntax_mentions_apitest(&module.tree) {
+            if !(self.items[i].library && self.items[i].local_name == "Api")
+                && syntax_mentions_apitest(&module.tree)
+            {
                 has_api = true;
             }
-            if self.items[i].name != "Sqlite" && syntax_mentions_sqlite(&module.tree) {
+            if !(self.items[i].library && self.items[i].local_name == "Sqlite")
+                && syntax_mentions_sqlite(&module.tree)
+            {
                 has_sqlite = true;
             }
-            if self.items[i].name != "Network"
-                && self.items[i].name != "Http"
+            if !(self.items[i].library
+                && matches!(self.items[i].local_name.as_str(), "Network" | "Http"))
                 && syntax_mentions_network(&module.tree)
             {
                 has_network = true;
@@ -2179,15 +3138,16 @@ impl<'s, 'd> Loader<'s, 'd> {
             parsed_syntax.push(module);
         }
 
-        let need_api = has_api && (self.find("Api").is_none() || self.find("Json").is_none());
+        let need_api =
+            has_api && (self.find_stdlib("Api").is_none() || self.find_stdlib("Json").is_none());
         let need_sqlite = (has_sqlite || has_api)
-            && (self.find("Sqlite").is_none()
-                || self.find("Json").is_none()
-                || self.find("Date").is_none());
+            && (self.find_stdlib("Sqlite").is_none()
+                || self.find_stdlib("Json").is_none()
+                || self.find_stdlib("Date").is_none());
         let need_network = has_network
-            && (self.find("Network").is_none()
-                || self.find("Http").is_none()
-                || self.find("Json").is_none());
+            && (self.find_stdlib("Network").is_none()
+                || self.find_stdlib("Http").is_none()
+                || self.find_stdlib("Json").is_none());
 
         if need_api || need_sqlite || need_network {
             let prev_count = self.items.len();
@@ -2235,7 +3195,30 @@ impl<'s, 'd> Loader<'s, 'd> {
             return None;
         }
 
+        self.assign_canonical_names();
         let ceilings = self.package_ceilings();
+        let mut packages = Vec::with_capacity(self.deps.len() + 1);
+        packages.push(LoadedPackage {
+            name: self.entry_pkg_name,
+            version: self.entry_pkg_version,
+            prefix: String::from("Main"),
+            real_dir: self
+                .lock_root
+                .clone()
+                .or_else(|| self.real_root.clone())
+                .unwrap_or_default(),
+            deps: self.entry_dep_records,
+        });
+        for dep in self.deps {
+            packages.push(LoadedPackage {
+                name: dep.pkg_name,
+                version: dep.pkg_version,
+                prefix: dep.canonical_prefix,
+                real_dir: dep.real_dir,
+                deps: dep.dep_records,
+            });
+        }
+
         let modules = self
             .items
             .into_iter()
@@ -2244,9 +3227,11 @@ impl<'s, 'd> Loader<'s, 'd> {
             .map(|(idx, (item, syntax))| LoadedModule {
                 id: ModuleId(idx as u32),
                 name: item.name,
+                local_name: item.local_name,
                 file: item.file,
                 library: item.library,
                 dependency: item.dependency,
+                package: item.pkg,
                 allow: item.pkg.and_then(|pkg| ceilings[pkg].clone()),
                 uses: item.uses,
                 syntax,
@@ -2259,6 +3244,8 @@ impl<'s, 'd> Loader<'s, 'd> {
             modules,
             order,
             manifests: self.manifests,
+            packages,
+            lock_root: self.lock_root,
             arena_remaining: self.arena_remaining,
         })
     }
@@ -2332,10 +3319,8 @@ pub fn load_program_overlay(
     set
 }
 
-pub fn git_dependencies(
-    folder: &Path,
-    diags: &mut DiagBag,
-) -> Option<(Option<PathBuf>, Vec<GitDependency>)> {
+#[must_use]
+pub fn collect_mvs_snapshot(folder: &Path, diags: &mut DiagBag) -> Option<MvsSnapshot> {
     let mut sources = SourceMap::new();
     let mut loader = Loader::new(&mut sources, diags, None, false, false, 0);
     loader.real_root = Some(canonicalize_path(folder)?);
@@ -2343,11 +3328,22 @@ pub fn git_dependencies(
     if !loader.discover_and_load_manifest() {
         return None;
     }
-    let root = loader
+    let lock_root = loader
         .lock_root
         .as_deref()
         .map(|root| bytes_to_path(root).into_owned());
-    Some((root, loader.git_deps))
+    Some(MvsSnapshot {
+        lock_root,
+        requirements: loader.git_deps,
+    })
+}
+
+pub fn git_dependencies(
+    folder: &Path,
+    diags: &mut DiagBag,
+) -> Option<(Option<PathBuf>, Vec<GitDependency>)> {
+    let snapshot = collect_mvs_snapshot(folder, diags)?;
+    Some((snapshot.lock_root, snapshot.requirements))
 }
 
 fn load_entry(loader: &mut Loader<'_, '_>, raw_entry: &[u8], options: &LoadOptions) -> bool {
@@ -2535,10 +3531,27 @@ pub fn load_bundle_with_library(
     options: &LoadOptions,
     diags: &mut DiagBag,
 ) -> Option<ModuleSet> {
+    load_bundle_with_template(sources, None, options, diags)
+}
+
+/// Loads an in-memory bundle, preserving multi-package manifests (`virtual_bundle`) when `mo.toml`
+/// is present in `sources`, or cloning package boundaries from `template` when mutating/rechecking.
+#[must_use]
+pub fn load_bundle_with_template(
+    sources: &mut SourceMap,
+    template: Option<&ModuleSet>,
+    options: &LoadOptions,
+    diags: &mut DiagBag,
+) -> Option<ModuleSet> {
     let count = sources.len();
     if count == 0 || u64::from(count) > MO_LIMIT_FILES {
         return None;
     }
+    let has_manifest = (0..count).any(|i| {
+        sources
+            .get(i)
+            .is_some_and(|s| s.path_bytes() == b"mo.toml" || s.path_bytes().ends_with(b"/mo.toml"))
+    });
     let embedded = match &options.library {
         LibraryMode::Embedded { library, .. } => Some(*library),
         LibraryMode::None | LibraryMode::Directory(_) => None,
@@ -2552,12 +3565,149 @@ pub fn load_bundle_with_library(
         options.syntax_arena_limit,
     );
     let mut ok = true;
-    for i in 0..count {
-        if loader.index_module(i, None, Span::NONE, false).is_none() {
-            ok = false;
-            break;
+
+    if has_manifest {
+        for i in 0..count {
+            let Some(path) = loader.sources.get(i).map(|f| f.path_bytes().to_vec()) else {
+                ok = false;
+                break;
+            };
+            let Some(norm) = loader.normal_path(&path) else {
+                ok = false;
+                break;
+            };
+            loader.virtual_files.insert(norm, i);
+        }
+        loader.virtual_bundle = true;
+        if ok {
+            let Some(entry_path) = loader
+                .sources
+                .get(0)
+                .map(|f| f.path_bytes().to_vec())
+                .and_then(|p| loader.normal_path(&p))
+            else {
+                diags.sort();
+                return None;
+            };
+            if loader
+                .index_module_pkg(0, None, Span::NONE, false, Some(0))
+                .is_some()
+            {
+                let (entry_path_span, relative) = {
+                    let item = &loader.items[0];
+                    let tree = &item.header.tree;
+                    let pnode = item.header.header.path;
+                    (tree.node(pnode).span, extract_path_text(tree, pnode, true))
+                };
+                if let Some(relative) = relative {
+                    let a = entry_path.len();
+                    let b = relative.len();
+                    if a < b
+                        || entry_path[a - b..] != *relative.as_bytes()
+                        || (a > b && entry_path[a - b - 1] != b'/')
+                    {
+                        loader.report(
+                            ErrorCode::ModuleName,
+                            entry_path_span,
+                            "the module's name doesn't match its file",
+                            Some(
+                                "Each part of a module's name becomes a lowercase folder or file name \
+                                 with hyphens between words (reference 2.1).",
+                            ),
+                            Some(&relative),
+                        );
+                        ok = false;
+                    } else {
+                        let root = entry_path[..a - b].to_vec();
+                        let real_dir = root.strip_suffix(b"/").unwrap_or(&root).to_vec();
+                        loader.root = root;
+                        loader.real_root = Some(real_dir);
+                        if !loader.discover_and_load_manifest() {
+                            ok = false;
+                        }
+                    }
+                } else {
+                    loader.report(
+                        ErrorCode::PathTooLong,
+                        entry_path_span,
+                        "a module's path is too long",
+                        None,
+                        None,
+                    );
+                    ok = false;
+                }
+            } else {
+                ok = false;
+            }
+            if ok {
+                for i in 1..count {
+                    let is_upgrade_old = loader.sources.get(i).is_some_and(|s| {
+                        s.path_bytes() == b"UpgradeOld"
+                            || s.path_bytes().starts_with(b"UpgradeOld.")
+                    });
+                    if is_upgrade_old
+                        && loader
+                            .index_module_pkg(i, None, Span::NONE, false, Some(0))
+                            .is_none()
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && options.upgrade && loader.find_in_pkg(Some(0), "UpgradeOld").is_none() {
+                let placeholder = b"module UpgradeOld\n";
+                match loader
+                    .sources
+                    .add_bytes(b"<UpgradeOld>".to_vec(), placeholder.to_vec())
+                {
+                    Ok(file) => {
+                        if loader
+                            .index_module_pkg(file, Some("UpgradeOld"), Span::NONE, false, Some(0))
+                            .is_none()
+                        {
+                            ok = false;
+                        }
+                    }
+                    Err(err) => {
+                        loader.source_error(err, b"<UpgradeOld>", Span::NONE);
+                        ok = false;
+                    }
+                }
+            }
+        }
+    } else if let Some(tmpl) = template.filter(|t| !t.packages.is_empty()) {
+        loader.populate_from_template(tmpl);
+        let nonlib_pkgs: Vec<Option<usize>> = tmpl
+            .modules
+            .iter()
+            .filter(|m| !m.library)
+            .map(|m| m.package)
+            .collect();
+        for i in 0..count {
+            let pkg = nonlib_pkgs.get(i as usize).copied().flatten().or(Some(0));
+            if loader
+                .index_module_pkg(i, None, Span::NONE, false, pkg)
+                .is_none()
+            {
+                ok = false;
+                break;
+            }
+        }
+    } else {
+        for i in 0..count {
+            if loader.sources.get(i).is_some_and(|s| {
+                s.path_bytes() == b"mo.lock" || s.path_bytes().ends_with(b"/mo.lock")
+            }) {
+                continue;
+            }
+            if loader.index_module(i, None, Span::NONE, false).is_none() {
+                ok = false;
+                break;
+            }
         }
     }
+
     if ok {
         match &options.library {
             LibraryMode::Directory(lib_path) => {
@@ -2595,6 +3745,26 @@ pub fn load_program_sources(
     library_flags: Option<&[bool]>,
     diags: &mut DiagBag,
 ) -> Option<ModuleSet> {
+    load_program_sources_impl(sources, None, library_flags, diags)
+}
+
+/// Loads a closed in-memory set of sources preserving package namespaces and ceilings from `template`.
+#[must_use]
+pub fn load_program_sources_preserving_packages(
+    sources: &mut SourceMap,
+    template: &ModuleSet,
+    library_flags: Option<&[bool]>,
+    diags: &mut DiagBag,
+) -> Option<ModuleSet> {
+    load_program_sources_impl(sources, Some(template), library_flags, diags)
+}
+
+fn load_program_sources_impl(
+    sources: &mut SourceMap,
+    template: Option<&ModuleSet>,
+    library_flags: Option<&[bool]>,
+    diags: &mut DiagBag,
+) -> Option<ModuleSet> {
     let count = sources.len();
     if count == 0 || u64::from(count) > MO_LIMIT_FILES {
         return None;
@@ -2607,12 +3777,28 @@ pub fn load_program_sources(
         false,
         MO_CLI_CHECK_SIZE as usize,
     );
+    if let Some(tmpl) = template.filter(|t| !t.packages.is_empty()) {
+        loader.populate_from_template(tmpl);
+    }
     let mut ok = true;
     for i in 0..count {
         let is_lib = library_flags
             .and_then(|flags| flags.get(i as usize).copied())
             .unwrap_or(false);
-        if loader.index_module(i, None, Span::NONE, is_lib).is_none() {
+        let pkg = if is_lib {
+            None
+        } else if let Some(tmpl) = template.filter(|t| !t.packages.is_empty()) {
+            tmpl.modules
+                .get(i as usize)
+                .and_then(|m| m.package)
+                .or(Some(0))
+        } else {
+            Some(0)
+        };
+        if loader
+            .index_module_pkg(i, None, Span::NONE, is_lib, pkg)
+            .is_none()
+        {
             ok = false;
             break;
         }
@@ -2754,6 +3940,85 @@ fn is_under_or_equal(root: &[u8], candidate: &[u8]) -> bool {
     let n = root.len();
     candidate.starts_with(root)
         && (n == 1 || candidate.len() == n || candidate.get(n) == Some(&b'/'))
+}
+
+fn is_under_root_lex(root: &[u8], candidate: &[u8], strict: bool) -> bool {
+    let r = if root.len() > 1 {
+        root.strip_suffix(b"/").unwrap_or(root)
+    } else {
+        root
+    };
+    if r.is_empty() {
+        return if strict { !candidate.is_empty() } else { true };
+    }
+    if r == b"/" {
+        return if strict {
+            candidate.len() > 1 && candidate.starts_with(b"/")
+        } else {
+            candidate.starts_with(b"/")
+        };
+    }
+    let n = r.len();
+    if strict {
+        candidate.len() > n && candidate.starts_with(r) && candidate.get(n) == Some(&b'/')
+    } else {
+        candidate.starts_with(r) && (candidate.len() == n || candidate.get(n) == Some(&b'/'))
+    }
+}
+
+fn join_lexical_path(base_dir: &[u8], rel: &[u8]) -> Option<Vec<u8>> {
+    let is_abs = rel.starts_with(b"/") || base_dir.starts_with(b"/");
+    let mut segs: Vec<&[u8]> = Vec::new();
+    if !rel.starts_with(b"/") {
+        for seg in base_dir.split(|&b| b == b'/') {
+            if seg.is_empty() || seg == b"." {
+                continue;
+            }
+            if seg == b".." {
+                if segs.pop().is_none() && !is_abs {
+                    return None;
+                }
+            } else {
+                segs.push(seg);
+            }
+        }
+    }
+    for seg in rel.split(|&b| b == b'/') {
+        if seg.is_empty() || seg == b"." {
+            continue;
+        }
+        if seg == b".." {
+            if segs.pop().is_none() && !is_abs {
+                return None;
+            }
+        } else {
+            segs.push(seg);
+        }
+    }
+    let mut out = Vec::new();
+    if is_abs {
+        out.push(b'/');
+    }
+    for (i, seg) in segs.iter().enumerate() {
+        if i > 0 {
+            out.push(b'/');
+        }
+        if out.len() + seg.len() > MO_LIMIT_PATH_SIZE as usize {
+            return None;
+        }
+        out.extend_from_slice(seg);
+    }
+    if (out.len() as u64) > MO_LIMIT_PATH_SIZE {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn cap_to_dep_key(seg: &str) -> Option<String> {
+    let mp = module_path(seg.as_bytes()).ok()?;
+    let stem = mp.as_str().strip_suffix(".mo").unwrap_or(mp.as_str());
+    Some(normalize_dep_key(stem))
 }
 
 enum ManifestOpenError {

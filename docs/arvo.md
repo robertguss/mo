@@ -2,7 +2,7 @@
 
 > **Named after Arvo Pärt** — *tintinnabuli* for web software: two clear voices in harmony (pure, compiler-verified domain logic and thin, capability-confined web edges), with every piece earning its place.
 
-**Arvo** is a pure-Mo web framework built into the standard library under [`lib/arvo/`](../lib/arvo/) (loaded lazily on `use Arvo.*`). Paired with Mo's declarative `api ... end` server, SQLite WAL storage, in-process `actor`s, and a Vite-built frontend via **Inertia v2**, a single compiled `mo` binary serves a complete modern web application—with **zero Node runtime in production** and **zero external Redis/Celery infrastructure**.
+**Arvo** is a pure-Mo web framework packaged under [`packages/arvo/`](../packages/arvo/README.md) (imported by adding `arvo` under `[dependencies]` in `mo.toml` and writing `use Arvo.*`). Paired with Mo's declarative `api ... end` server, SQLite WAL storage, in-process `actor`s, and a Vite-built frontend via **Inertia v2**, a single compiled `mo` binary serves a complete modern web application—with **zero Node runtime in production** and **zero external Redis/Celery infrastructure**.
 
 See [`examples/arvo-starter/`](../examples/arvo-starter/README.md) for a complete, runnable full-stack starter application (Mo + Arvo + Inertia v2 + React 19 + TypeScript + Tailwind CSS v4 + Vite).
 
@@ -73,24 +73,24 @@ What `mo check` verifies statically before the server starts:
 
 ---
 
-## Included Modules (`lib/arvo/`)
+## Included Modules (`packages/arvo/`)
 
 Every Arvo module is written in pure Mo and tested with `mo test`:
 
 | Module | File | Responsibility |
 | --- | --- | --- |
-| `Arvo.Cookie` | [`lib/arvo/cookie.mo`](../lib/arvo/cookie.mo) | RFC 6265 cookie parsing and injection-safe `Set-Cookie` builders (`HttpOnly`, `Secure`, `SameSite`, `Max-Age`, `Path`). |
-| `Arvo.Session` | [`lib/arvo/session.mo`](../lib/arvo/session.mo) | AES-256-GCM encrypted session cookies backed by revocable SQLite `arvo_sessions` rows. Raw tokens never touch disk—SQLite stores only `Crypto.sha256(raw_token).to_hex`. Supports create, load, rotate, and revoke. |
-| `Arvo.Csrf` | [`lib/arvo/csrf.mo`](../lib/arvo/csrf.mo) | Session-bound double-submit CSRF protection compatible with `@inertiajs/react` and Axios (`XSRF-TOKEN` cookie + `X-XSRF-TOKEN` header), verified in constant time. |
-| `Arvo.Auth` | [`lib/arvo/auth.mo`](../lib/arvo/auth.mo) | Email normalization, constant-time allowlist checks, scrypt password hashing/verification (`Crypto.hash_password` / `Crypto.verify_password`), dual-cookie login/logout responses, and CSRF guards. |
-| `Arvo.Flash` | [`lib/arvo/flash.mo`](../lib/arvo/flash.mo) | AEAD-sealed short-lived `arvo_flash` cookie carrying one-hop notices, alerts, and validation error bags across `303 See Other` redirects. |
-| `Arvo.Form` | [`lib/arvo/form.mo`](../lib/arvo/form.mo) | Bounded `application/x-www-form-urlencoded` and `multipart/form-data` request body parsers for forms and file uploads. |
-| `Arvo.Inertia` | [`lib/arvo/inertia.mo`](../lib/arvo/inertia.mo) | Inertia v2 server protocol: `X-Inertia` JSON responses, XSS-escaped initial HTML shells, Vite dev HMR vs. production `manifest.json` SHA-256 asset versioning, `409 Conflict` + `X-Inertia-Location` reloads, and `X-Inertia-Partial-Data` partial reloads. |
-| `Arvo.Changeset` | [`lib/arvo/changeset.mo`](../lib/arvo/changeset.mo) | Ecto/Ash-style validation accumulator producing `Map(Text, List(Text))` and Inertia `useForm().errors` (`Record<string, string>`) JSON payloads. |
-| `Arvo.Migrations` | [`lib/arvo/migrations.mo`](../lib/arvo/migrations.mo) | Versioned SQLite migration runner tracked in `_arvo_migrations` with SHA-256 checksum verification, transactional execution, and trigger-aware SQL splitting. |
-| `Arvo.Audit` | [`lib/arvo/audit.mo`](../lib/arvo/audit.mo) | Append-only `arvo_events` audit log with before/after/undo JSON snapshots, lexicographically time-ordered ULID primary keys, and optimistic concurrency helpers (`version` checks). |
-| `Arvo.Jobs` | [`lib/arvo/jobs.mo`](../lib/arvo/jobs.mo) | Durable SQLite-backed background job queue (`arvo_jobs`) with transactional `enqueue` / `enqueue_at`, atomic `BEGIN IMMEDIATE` claiming, one-shot `drain_once` dispatching, exponential backoff retries, and stale-lock recovery. |
-| `Arvo.WebTest` | [`lib/arvo/web-test.mo`](../lib/arvo/web-test.mo) | Stateful cookie-jar, CSRF, and Inertia v2 test client for zero-socket end-to-end testing with `ApiTest.send`. |
+| `Arvo.Cookie` | [`packages/arvo/cookie.mo`](../packages/arvo/src/cookie.mo) | RFC 6265 cookie parsing and injection-safe `Set-Cookie` builders (`HttpOnly`, `Secure`, `SameSite`, `Max-Age`, `Path`). |
+| `Arvo.Session` | [`packages/arvo/session.mo`](../packages/arvo/src/session.mo) | AES-256-GCM encrypted session cookies backed by revocable SQLite `arvo_sessions` rows. Raw tokens never touch disk—SQLite stores only `Crypto.sha256(raw_token).to_hex`. Supports create, load, rotate, and revoke. |
+| `Arvo.Csrf` | [`packages/arvo/csrf.mo`](../packages/arvo/src/csrf.mo) | Session-bound double-submit CSRF protection compatible with `@inertiajs/react` and Axios (`XSRF-TOKEN` cookie + `X-XSRF-TOKEN` header), verified in constant time. |
+| `Arvo.Auth` | [`packages/arvo/auth.mo`](../packages/arvo/src/auth.mo) | Email normalization, constant-time allowlist checks, scrypt password hashing/verification (`Crypto.hash_password` / `Crypto.verify_password`), dual-cookie login/logout responses, and CSRF guards. |
+| `Arvo.Flash` | [`packages/arvo/flash.mo`](../packages/arvo/src/flash.mo) | AEAD-sealed short-lived `arvo_flash` cookie carrying one-hop notices, alerts, and validation error bags across `303 See Other` redirects. |
+| `Arvo.Form` | [`packages/arvo/form.mo`](../packages/arvo/src/form.mo) | Bounded `application/x-www-form-urlencoded` and `multipart/form-data` request body parsers for forms and file uploads. |
+| `Arvo.Inertia` | [`packages/arvo/inertia.mo`](../packages/arvo/src/inertia.mo) | Inertia v2 server protocol: `X-Inertia` JSON responses, XSS-escaped initial HTML shells, Vite dev HMR vs. production `manifest.json` SHA-256 asset versioning, `409 Conflict` + `X-Inertia-Location` reloads, and `X-Inertia-Partial-Data` partial reloads. |
+| `Arvo.Changeset` | [`packages/arvo/changeset.mo`](../packages/arvo/src/changeset.mo) | Ecto/Ash-style validation accumulator producing `Map(Text, List(Text))` and Inertia `useForm().errors` (`Record<string, string>`) JSON payloads. |
+| `Arvo.Migrations` | [`packages/arvo/migrations.mo`](../packages/arvo/src/migrations.mo) | Versioned SQLite migration runner tracked in `_arvo_migrations` with SHA-256 checksum verification, transactional execution, and trigger-aware SQL splitting. |
+| `Arvo.Audit` | [`packages/arvo/audit.mo`](../packages/arvo/src/audit.mo) | Append-only `arvo_events` audit log with before/after/undo JSON snapshots, lexicographically time-ordered ULID primary keys, and optimistic concurrency helpers (`version` checks). |
+| `Arvo.Jobs` | [`packages/arvo/jobs.mo`](../packages/arvo/src/jobs.mo) | Durable SQLite-backed background job queue (`arvo_jobs`) with transactional `enqueue` / `enqueue_at`, atomic `BEGIN IMMEDIATE` claiming, one-shot `drain_once` dispatching, exponential backoff retries, and stale-lock recovery. |
+| `Arvo.WebTest` | [`packages/arvo/web-test.mo`](../packages/arvo/src/web-test.mo) | Stateful cookie-jar, CSRF, and Inertia v2 test client for zero-socket end-to-end testing with `ApiTest.send`. |
 
 ---
 

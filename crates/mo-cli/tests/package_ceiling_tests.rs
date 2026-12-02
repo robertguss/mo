@@ -28,6 +28,18 @@ fn check(dir: &Path) -> Result<(Option<i32>, String), Box<dyn Error>> {
     Ok((out.status.code(), String::from_utf8(out.stderr)?))
 }
 
+fn run(dir: &Path) -> Result<(Option<i32>, String, String), Box<dyn Error>> {
+    let out = Command::new(env!("CARGO_BIN_EXE_mo"))
+        .arg("run")
+        .arg(dir.join("main.mo"))
+        .output()?;
+    Ok((
+        out.status.code(),
+        String::from_utf8(out.stdout)?,
+        String::from_utf8(out.stderr)?,
+    ))
+}
+
 const MAIN: &str =
     "module Main\nuse Outer\n\nfn main(console: Console)\n  console.print(Outer.name())\nend\n";
 
@@ -193,19 +205,54 @@ fn no_other_package_widens_or_shadows_what_the_entry_program_declares() -> Resul
 
     fs::write(
         dir.join("main.mo"),
-        "module Main\nuse Side\nuse Util\n\nfn main(console: Console)\n  console.print(\"#{Side.name()} #{Util.name()}\")\nend\n",
+        "module Main\nuse Side\nuse Util\nuse Side.Util as SideUtil\n\nfn main(console: Console)\n  console.print(\"#{Side.name()} #{Util.name()} #{SideUtil.name()}\")\nend\n",
     )?;
     fs::write(
         dir.join("outer/outer.mo"),
         "module Outer\nexpose name\n\nfn name() : Text\n  \"outer\"\nend\n",
     )?;
-    let (status, stderr) = check(&dir)?;
-    assert_eq!(status, Some(1), "{stderr}");
-    assert!(
-        stderr.contains("error E1110")
-            && stderr.contains("two packages have a module of the same name"),
-        "{stderr}"
+    let (status, stdout, stderr) = run(&dir)?;
+    assert_eq!(
+        (status, stdout.as_str()),
+        (Some(0), "theirs ours theirs\n"),
+        "two packages with same-named Util must coexist cleanly under namespaces and aliases: {stderr}"
     );
+    Ok(())
+}
+
+#[test]
+fn two_dependencies_with_same_module_name_coexist_with_aliases() -> Result<(), Box<dyn Error>> {
+    let dir = project(
+        "same-utils",
+        &[
+            (
+                "mo.toml",
+                "[package]\nname = \"app\"\n\n[dependencies]\npkg-a = { path = \"./pkg-a\" }\npkg-b = { path = \"./pkg-b\" }\n",
+            ),
+            (
+                "pkg-a/mo.toml",
+                "[package]\nname = \"pkg-a\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "pkg-a/src/utils.mo",
+                "module Utils\nexpose tag\n\nfn tag() : Text\n  \"A\"\nend\n",
+            ),
+            (
+                "pkg-b/mo.toml",
+                "[package]\nname = \"pkg-b\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "pkg-b/src/utils.mo",
+                "module Utils\nexpose tag\n\nfn tag() : Text\n  \"B\"\nend\n",
+            ),
+            (
+                "main.mo",
+                "module Main\nuse PkgA.Utils as UtilsA\nuse PkgB.Utils as UtilsB\n\nfn main(console: Console)\n  console.print(\"#{UtilsA.tag()}+#{UtilsB.tag()}\")\nend\n",
+            ),
+        ],
+    )?;
+    let (status, stdout, stderr) = run(&dir)?;
+    assert_eq!((status, stdout.as_str()), (Some(0), "A+B\n"), "{stderr}");
     Ok(())
 }
 

@@ -85,6 +85,9 @@ fn inspect_bundle_actor_records(bundle_bytes: &[u8]) -> Option<(bool, Vec<(Strin
     let mut actors = Vec::new();
     let mut entry_has_api = false;
     for f in &parsed.files {
+        if !f.path.ends_with(".mo") {
+            continue;
+        }
         let mut sources = SourceMap::new();
         let Ok(fid) = sources.add_bytes(f.path.as_bytes().to_vec(), f.content.clone()) else {
             continue;

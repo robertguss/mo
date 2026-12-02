@@ -1,6 +1,6 @@
 ## Inertia v2 server protocol: `X-Inertia` JSON responses, XSS-hardened initial HTML shell,
 ## Vite dev HMR and production `manifest.json` assets, partial reloads, and `303`/`409` redirects.
-module Arvo.Inertia
+module Inertia
 expose InertiaConfig(..),
 dev_config,
 request?,
@@ -16,7 +16,7 @@ redirect,
 location,
 validation_error
 use Api
-use Arvo.Flash
+use Flash
 use Crypto
 use Json
 

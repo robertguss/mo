@@ -658,6 +658,11 @@ impl<'a> Printer<'a> {
                 } else {
                     self.doc.ok = false;
                 }
+                if let Some(alias) = child(2) {
+                    self.text(" ");
+                    self.clause_word("as");
+                    self.node(alias, None);
+                }
                 if let Some(items) = child(1) {
                     self.sequence_brackets(None, items, "{", "}");
                 }

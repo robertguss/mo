@@ -1,6 +1,6 @@
 ## Append-only `arvo_events` audit trail with before/after/undo JSON snapshots,
 ## lexicographically time-ordered ULID primary keys, and optimistic concurrency helpers.
-module Arvo.Audit
+module Audit
 expose AuditEntry(..),
 AuditError(..),
 VersionConflict(..),
