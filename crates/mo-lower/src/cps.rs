@@ -64,6 +64,7 @@ pub(crate) enum ContinuationKind {
     For,
     Option,
     Try,
+    Stop,
     Text,
     Promise,
     Anchor,

@@ -2811,7 +2811,7 @@ impl<'a> InferState<'a> {
             let span = self.span;
             let control_exit = matches!(
                 self.node(right).kind,
-                SyntaxKind::Return | SyntaxKind::Break | SyntaxKind::Continue
+                SyntaxKind::Return | SyntaxKind::Break | SyntaxKind::Continue | SyntaxKind::Stop
             );
             let fallback_expected = if control_exit && expected.is_none() {
                 match self.fresh(0) {
@@ -2895,7 +2895,7 @@ impl<'a> InferState<'a> {
         if op == TokenKind::Or && self.named(a_ty, "Result") {
             let control_exit = matches!(
                 self.node(right).kind,
-                SyntaxKind::Return | SyntaxKind::Break | SyntaxKind::Continue
+                SyntaxKind::Return | SyntaxKind::Break | SyntaxKind::Continue | SyntaxKind::Stop
             );
             if !control_exit {
                 let _ = self.or_result(a_ty);

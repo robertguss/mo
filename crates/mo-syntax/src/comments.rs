@@ -307,7 +307,9 @@ fn bracket_items(tree: &SyntaxTree, nid: NodeId, next: TokenKind) -> Option<Item
         | SyntaxKind::Position
         | SyntaxKind::Int
         | SyntaxKind::Decimal
+        | SyntaxKind::Float
         | SyntaxKind::Char
+        | SyntaxKind::Byte
         | SyntaxKind::Text
         | SyntaxKind::TextInterpolated
         | SyntaxKind::True
@@ -694,7 +696,9 @@ fn blank_trivia(source: &SourceFile, tree: &mut SyntaxTree, root: NodeId) {
             | SyntaxKind::RecordUpdate
             | SyntaxKind::Int
             | SyntaxKind::Decimal
+            | SyntaxKind::Float
             | SyntaxKind::Char
+            | SyntaxKind::Byte
             | SyntaxKind::Text
             | SyntaxKind::TextInterpolated
             | SyntaxKind::True

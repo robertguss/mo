@@ -406,7 +406,9 @@ impl<'a, 'd> Parser<'a, 'd> {
             TokenKind::CapName => SyntaxKind::CapName,
             TokenKind::Int => SyntaxKind::Int,
             TokenKind::Decimal => SyntaxKind::Decimal,
+            TokenKind::Float => SyntaxKind::Float,
             TokenKind::Char => SyntaxKind::Char,
+            TokenKind::Byte => SyntaxKind::Byte,
             TokenKind::True => SyntaxKind::True,
             TokenKind::False => SyntaxKind::False,
             TokenKind::Underscore => SyntaxKind::Underscore,
@@ -1073,7 +1075,9 @@ impl<'a, 'd> Parser<'a, 'd> {
             token,
             TokenKind::Int
                 | TokenKind::Decimal
+                | TokenKind::Float
                 | TokenKind::Char
+                | TokenKind::Byte
                 | TokenKind::Name
                 | TokenKind::CapName
                 | TokenKind::Underscore
@@ -1090,10 +1094,6 @@ impl<'a, 'd> Parser<'a, 'd> {
         }
         if token == TokenKind::Fn {
             return self.lambda();
-        }
-        if self.take(TokenKind::Stop) {
-            let reason = self.name(TokenKind::Text)?;
-            return self.node(SyntaxKind::Stop, start, &[Some(reason)]);
         }
         if let Some(bracket) = match token {
             TokenKind::LParen => Some(BracketKind::Paren),
@@ -1404,7 +1404,9 @@ impl<'a, 'd> Parser<'a, 'd> {
             | TokenKind::Underscore
             | TokenKind::Int
             | TokenKind::Decimal
+            | TokenKind::Float
             | TokenKind::Char
+            | TokenKind::Byte
             | TokenKind::Text
             | TokenKind::TextHead
             | TokenKind::TextMid
@@ -1481,13 +1483,22 @@ impl<'a, 'd> Parser<'a, 'd> {
             };
             last_level = 5;
             node
+        } else if self.take(TokenKind::Stop) {
+            self.enter()?;
+            let reason = self.expr(10)?;
+            self.depth -= 1;
+            self.node(SyntaxKind::Stop, start, &[Some(reason)])?
         } else if matches!(token, TokenKind::Minus | TokenKind::Try) {
             let prefix = self.sequence()?;
             while matches!(self.current.kind, TokenKind::Minus | TokenKind::Try) {
                 let op = self.leaf()?;
                 self.append(prefix, Some(op))?;
             }
-            let value = self.postfix()?;
+            let value = if self.current.kind == TokenKind::Stop {
+                self.expr(10)?
+            } else {
+                self.postfix()?
+            };
             if self.tree.node(prefix).children.len() == 1 {
                 let kind = if token == TokenKind::Minus {
                     SyntaxKind::Negate
@@ -2018,6 +2029,14 @@ impl<'a, 'd> Parser<'a, 'd> {
         Ok(spec)
     }
 
+    fn opt_wire_name(&mut self) -> Result<Option<NodeId>, ParseAbort> {
+        if self.clause_word("as") {
+            Ok(Some(self.name(TokenKind::Text)?))
+        } else {
+            Ok(None)
+        }
+    }
+
     fn member(&mut self, record: bool) -> Result<Option<NodeId>, ParseAbort> {
         if record {
             if self.current.kind.is_keyword()
@@ -2036,7 +2055,15 @@ impl<'a, 'd> Parser<'a, 'd> {
             let field_span = self.tree.node(field).span;
             self.expect(TokenKind::Colon)?;
             let ty = self.parse_type()?;
-            let n = self.node(SyntaxKind::Field, field_span, &[Some(field), Some(ty)])?;
+            let n = if let Some(wire) = self.opt_wire_name()? {
+                self.node(
+                    SyntaxKind::Field,
+                    field_span,
+                    &[Some(field), Some(ty), Some(wire)],
+                )?
+            } else {
+                self.node(SyntaxKind::Field, field_span, &[Some(field), Some(ty)])?
+            };
             self.expect(TokenKind::Nl)?;
             return Ok(Some(n));
         }
@@ -2068,8 +2095,15 @@ impl<'a, 'd> Parser<'a, 'd> {
                         let field_span = self.tree.node(field).span;
                         self.expect(TokenKind::Colon)?;
                         let ty = self.parse_type()?;
-                        let f =
-                            self.node(SyntaxKind::Field, field_span, &[Some(field), Some(ty)])?;
+                        let f = if let Some(wire) = self.opt_wire_name()? {
+                            self.node(
+                                SyntaxKind::Field,
+                                field_span,
+                                &[Some(field), Some(ty), Some(wire)],
+                            )?
+                        } else {
+                            self.node(SyntaxKind::Field, field_span, &[Some(field), Some(ty)])?
+                        };
                         self.append(seq, Some(f))?;
                     }
                     if !self.take(TokenKind::Comma) || self.current.kind == TokenKind::RParen {
@@ -2089,7 +2123,15 @@ impl<'a, 'd> Parser<'a, 'd> {
             self.expect(TokenKind::RParen)?;
             self.depth -= 1;
         }
-        let n = self.node(SyntaxKind::CaseDecl, id_span, &[Some(id), fields])?;
+        let n = if let Some(wire) = self.opt_wire_name()? {
+            self.node(
+                SyntaxKind::CaseDecl,
+                id_span,
+                &[Some(id), fields, Some(wire)],
+            )?
+        } else {
+            self.node(SyntaxKind::CaseDecl, id_span, &[Some(id), fields])?
+        };
         self.expect(TokenKind::Nl)?;
         Ok(Some(n))
     }
@@ -2871,6 +2913,7 @@ impl<'a, 'd> Parser<'a, 'd> {
                     | SyntaxKind::Decimal
                     | SyntaxKind::Text
                     | SyntaxKind::Char
+                    | SyntaxKind::Byte
                     | SyntaxKind::True
                     | SyntaxKind::False
             ) || (kind == SyntaxKind::Qualified && self.is_constructor(nid))
@@ -3179,7 +3222,9 @@ impl<'a, 'd> Parser<'a, 'd> {
                 | TokenKind::LBrace
                 | TokenKind::Int
                 | TokenKind::Decimal
+                | TokenKind::Float
                 | TokenKind::Char
+                | TokenKind::Byte
                 | TokenKind::Text
                 | TokenKind::TextHead
                 | TokenKind::True

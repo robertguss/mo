@@ -523,6 +523,38 @@ pub fn call(
             let opt = float_to_decimal(args[0].as_float()).map(Value::Decimal);
             Ok(heap.make_option(types, result_ty, opt)?)
         }
+        PrimId::FloatToInt => {
+            let f = args[0].as_float();
+            let opt = if f.is_finite()
+                && f.floor() == f
+                && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&f)
+            {
+                Some(Value::Int(f as i64))
+            } else {
+                None
+            };
+            Ok(heap.make_option(types, result_ty, opt)?)
+        }
+        PrimId::FloatMin | PrimId::FloatMax => {
+            let a = args[0].as_float();
+            let b = args[1].as_float();
+            let out = if a.is_nan() || b.is_nan() {
+                canonical_nan()
+            } else if a == 0.0 && b == 0.0 {
+                if prim == PrimId::FloatMin {
+                    if a.is_sign_negative() { a } else { b }
+                } else if a.is_sign_positive() {
+                    a
+                } else {
+                    b
+                }
+            } else if (prim == PrimId::FloatMin && a < b) || (prim == PrimId::FloatMax && a > b) {
+                a
+            } else {
+                b
+            };
+            Ok(Value::Float(out))
+        }
 
         PrimId::TimeCheckedAdd => {
             let sum = i128::from(args[0].as_time()) + i128::from(args[1].as_duration());

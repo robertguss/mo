@@ -1021,8 +1021,50 @@ fn is_json_struct(p: &Lowering<'_>, d: &DerivedEntry) -> bool {
     matches!(p.core_ty(d.ty), Ty::Entry | Ty::SqliteRows)
 }
 
+fn data_signature_for_ctor<'a>(
+    p: &'a Lowering<'_>,
+    proof_id: ProofId,
+    ty: TyId,
+    ctor_idx: usize,
+) -> Option<&'a mo_check::DataSignature> {
+    if !matches!(p.core_ty(ty), Ty::Data(_)) {
+        return None;
+    }
+    let owner_sym = p.source_type(p.proof(proof_id).ty).owner.as_source()?;
+    let sym = p.program.interfaces.symbol(owner_sym);
+    let target_sym = if sym.decl_kind == SyntaxKind::Struct {
+        owner_sym
+    } else if sym.decl_kind == SyntaxKind::Enum {
+        SymRef::new(owner_sym.module, *sym.cases.get(ctor_idx)?)
+    } else {
+        return None;
+    };
+    p.program
+        .signatures
+        .data_signature_by_symbol(target_sym)
+        .map(|(_, sig)| sig)
+}
+
+fn ctor_tag(
+    p: &mut Lowering<'_>,
+    proof_id: ProofId,
+    ty: TyId,
+    ctor_idx: usize,
+    ctor: &CtorDecl,
+) -> LowerResult<String> {
+    if let Some(wire) = data_signature_for_ctor(p, proof_id, ty, ctor_idx)
+        .and_then(|sig| sig.wire_name.as_ref())
+        .cloned()
+    {
+        p.charge_alloc(wire.len() + 1, 1, 1)?;
+        return Ok(wire);
+    }
+    snake_string(p, &ctor.name)
+}
+
 fn ctor_labels(
     p: &mut Lowering<'_>,
+    proof_id: ProofId,
     ty: TyId,
     ctor_idx: usize,
     ctor: &CtorDecl,
@@ -1035,7 +1077,23 @@ fn ctor_labels(
         if count == 1 && ctor.fields[0].name == "0" {
             return Ok((Vec::new(), true));
         }
-        return Ok((ctor.fields.iter().map(|f| f.name.clone()).collect(), false));
+        let sig_wires: Option<Vec<Option<String>>> =
+            data_signature_for_ctor(p, proof_id, ty, ctor_idx).map(|sig| {
+                (0..count)
+                    .map(|j| sig.field_by_index(j).wire_key().map(str::to_owned))
+                    .collect()
+            });
+        return Ok((
+            (0..count)
+                .map(|j| {
+                    sig_wires
+                        .as_ref()
+                        .and_then(|w| w[j].clone())
+                        .unwrap_or_else(|| ctor.fields[j].name.clone())
+                })
+                .collect(),
+            false,
+        ));
     }
     if matches!(p.core_ty(ty), Ty::Result { .. }) {
         return Ok((Vec::new(), true));
@@ -1134,6 +1192,7 @@ pub(crate) fn lower_to_json(
         }
         Ty::Int => json_call(p, "int", vec![value]),
         Ty::Byte => json_call(p, "encode_byte", vec![value]),
+        Ty::Bytes => json_call(p, "encode_bytes", vec![value]),
         Ty::Float => json_call(p, "encode_float", vec![value]),
         Ty::Decimal => json_call(p, "encode_decimal_str", vec![value]),
         Ty::BigInt => json_call(p, "encode_big_int", vec![value]),
@@ -1227,6 +1286,7 @@ pub(crate) fn lower_from_json(
         Ty::Bool => "decode_bool",
         Ty::Int => "decode_int",
         Ty::Byte => "decode_byte",
+        Ty::Bytes => "decode_bytes",
         Ty::Float => "decode_float",
         Ty::Decimal => "decode_decimal",
         Ty::BigInt => "decode_big_int",
@@ -1334,6 +1394,7 @@ pub(crate) fn lower_json_schema(
             json_call(p, "schema_type", vec![s])?
         }
         Ty::Byte => json_call(p, "schema_byte", Vec::new())?,
+        Ty::Bytes => json_call(p, "schema_bytes", Vec::new())?,
         Ty::Float => {
             let s = p.expr_text("number")?;
             json_call(p, "schema_type", vec![s])?
@@ -1559,7 +1620,7 @@ pub(crate) fn lower_sqlite_decode_call(
             "Sqlite.decode target missing struct owner",
         );
     };
-    let (data_ty, field_orig_tys) = {
+    let (data_ty, field_orig_tys, col_names) = {
         let Some((_, data)) = p.program.signatures.data_signature_by_symbol(target_sym) else {
             return p.refuse(
                 ErrorCode::LowerUnfinished,
@@ -1567,19 +1628,29 @@ pub(crate) fn lower_sqlite_decode_call(
             );
         };
         let mut tys = Vec::with_capacity(data.fields.len());
+        let mut names = Vec::with_capacity(data.fields.len());
         for j in 0..data.fields.len() {
-            tys.push(data.field_by_index(j).ty);
+            let f = data.field_by_index(j);
+            tys.push(f.ty);
+            names.push(f.wire_key().map(str::to_owned));
         }
-        (data.ty, tys)
+        (data.ty, tys, names)
     };
 
     let ctors = lower_ctors(p, target_ty)?;
     let ctor = &ctors[0];
     let fcount = ctor.fields.len();
+    let effective_cols: Vec<String> = (0..fcount)
+        .map(|j| {
+            col_names[j]
+                .clone()
+                .unwrap_or_else(|| ctor.fields[j].name.clone())
+        })
+        .collect();
 
     let mut col_items = Vec::with_capacity(fcount);
-    for f in &ctor.fields {
-        col_items.push(p.expr_text(&f.name)?);
+    for col in &effective_cols {
+        col_items.push(p.expr_text(col)?);
     }
     let required_list = p.expr_lit_list(text_ty, col_items)?;
 
@@ -1629,7 +1700,7 @@ pub(crate) fn lower_sqlite_decode_call(
             })
             .map(|ab| ab.implementation);
 
-        let col_name = ctor.fields[j].name.clone();
+        let col_name = effective_cols[j].clone();
         let cell_var = p.fresh()?;
         let row_v = p.expr_var(row_var.clone())?;
         let idx_v = p.expr_var(indices_var.clone())?;
@@ -1894,6 +1965,117 @@ fn json_object_from_pairs(
     p.expr_con(json_ty, ctor, vec![map_lit])
 }
 
+/// Emits a JSON object for `struct` or named-field `enum` case fields, omitting `None` values
+/// on `Option(T)` fields while preserving source field declaration order.
+fn json_fields_object(
+    p: &mut Lowering<'_>,
+    derived_idx: usize,
+    first: usize,
+    json_ty: TyId,
+    ctor: &CtorDecl,
+    names: &[String],
+    labels: &[String],
+) -> LowerResult<ExprId> {
+    let Some(first_opt) = ctor
+        .fields
+        .iter()
+        .position(|f| matches!(p.core_ty(f.ty), Ty::Option(_)))
+    else {
+        let mut encoded = Vec::with_capacity(ctor.fields.len());
+        for (j, name) in names.iter().enumerate() {
+            let ve = p.expr_var(name.clone())?;
+            encoded.push(part_to_json(p, derived_idx, first + j, ve)?);
+        }
+        return json_object_from_pairs(p, json_ty, labels, &encoded);
+    };
+
+    let text_src = p.types_overlay.builtin("Text");
+    let text_ty = lower_type(p, text_src, None)?;
+    let (owner, depth) = {
+        let d = &p.derived[derived_idx];
+        (d.owner, d.depth)
+    };
+
+    let mut prefix_flat = Vec::with_capacity(first_opt * 2);
+    for j in 0..first_opt {
+        let ve = p.expr_var(names[j].clone())?;
+        let val = part_to_json(p, derived_idx, first + j, ve)?;
+        prefix_flat.push(p.expr_text(&labels[j])?);
+        prefix_flat.push(val);
+    }
+    let init_map = p.expr_lit_map(text_ty, json_ty, prefix_flat)?;
+
+    let mut step_vars = Vec::with_capacity(ctor.fields.len() - first_opt + 1);
+    for _ in first_opt..=ctor.fields.len() {
+        step_vars.push(p.fresh()?);
+    }
+
+    let final_map = p.expr_var(step_vars[step_vars.len() - 1].clone())?;
+    let obj_ctor = p.copy_text("Object")?;
+    let mut body = p.expr_con(json_ty, obj_ctor, vec![final_map])?;
+
+    for (k, j) in (first_opt..ctor.fields.len()).enumerate().rev() {
+        p.work(1)?;
+        let cur_mv = &step_vars[k];
+        let next_mv = &step_vars[k + 1];
+        let ve = p.expr_var(names[j].clone())?;
+        let step_expr = if matches!(p.core_ty(ctor.fields[j].ty), Ty::Option(_)) {
+            let (mut field_proof, mut field_subst) = {
+                let d = &p.derived[derived_idx];
+                (p.proof(d.proof).parts[first + j], d.subst)
+            };
+            lower_proof(p, &mut field_proof, &mut field_subst)?;
+            let inner_proof = p.proof(field_proof).parts[0];
+            let inner_var = p.fresh()?;
+            let iv_e = p.expr_var(inner_var.clone())?;
+            let inner_enc = lower_to_json(p, inner_proof, field_subst, owner, depth, iv_e)?;
+            let mv_some = p.expr_var(cur_mv.clone())?;
+            let key_e = p.expr_text(&labels[j])?;
+            let some_set = p.expr_prim(
+                Prim::Map {
+                    key: text_ty,
+                    value: json_ty,
+                    op: MapOp::Nullary(CoreMapNullaryOp::Set),
+                },
+                vec![mv_some, key_e, inner_enc],
+            )?;
+            let mv_none = p.expr_var(cur_mv.clone())?;
+            let none_ctor = p.copy_text("None")?;
+            let some_ctor = p.copy_text("Some")?;
+            p.alloc_expr(Expr::Case {
+                expr: ve,
+                arms: vec![
+                    Arm {
+                        ctor: none_ctor,
+                        names: Vec::new(),
+                        body: mv_none,
+                    },
+                    Arm {
+                        ctor: some_ctor,
+                        names: vec![inner_var],
+                        body: some_set,
+                    },
+                ],
+            })?
+        } else {
+            let val = part_to_json(p, derived_idx, first + j, ve)?;
+            let mv = p.expr_var(cur_mv.clone())?;
+            let key_e = p.expr_text(&labels[j])?;
+            p.expr_prim(
+                Prim::Map {
+                    key: text_ty,
+                    value: json_ty,
+                    op: MapOp::Nullary(CoreMapNullaryOp::Set),
+                },
+                vec![mv, key_e, val],
+            )?
+        };
+        body = p.expr_let(next_mv.clone(), step_expr, body)?;
+    }
+
+    p.expr_let(step_vars[0].clone(), init_map, body)
+}
+
 fn derive_to_json(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<()> {
     let (span, ty, proof_id, subst, owner, depth, inst_idx) = {
         let d = &p.derived[derived_idx];
@@ -1981,27 +2163,24 @@ fn derive_to_json(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<()> {
                 p.work(1)?;
                 let fcount = ctor.fields.len();
                 let mut names = Vec::with_capacity(fcount);
-                let mut encoded = Vec::with_capacity(fcount);
-                for j in 0..fcount {
-                    let vn = p.fresh()?;
-                    let ve = p.expr_var(vn.clone())?;
-                    encoded.push(part_to_json(p, derived_idx, first + j, ve)?);
-                    names.push(vn);
+                for _ in 0..fcount {
+                    names.push(p.fresh()?);
                 }
-                let (labels, unnamed) = ctor_labels(p, ty, i, ctor)?;
+                let (labels, unnamed) = ctor_labels(p, proof_id, ty, i, ctor)?;
                 let arm_body = if record {
-                    json_object_from_pairs(p, json_ty, &labels, &encoded)?
+                    json_fields_object(p, derived_idx, first, json_ty, ctor, &names, &labels)?
                 } else if fcount == 0 {
-                    let tag = snake_string(p, &ctor.name)?;
+                    let tag = ctor_tag(p, proof_id, ty, i, ctor)?;
                     let t_e = p.expr_text(&tag)?;
                     let sc = p.copy_text("String")?;
                     p.expr_con(json_ty, sc, vec![t_e])?
                 } else {
-                    let tag = snake_string(p, &ctor.name)?;
+                    let tag = ctor_tag(p, proof_id, ty, i, ctor)?;
                     let payload = if unnamed {
-                        encoded[0]
+                        let ve = p.expr_var(names[0].clone())?;
+                        part_to_json(p, derived_idx, first, ve)?
                     } else {
-                        json_object_from_pairs(p, json_ty, &labels, &encoded)?
+                        json_fields_object(p, derived_idx, first, json_ty, ctor, &names, &labels)?
                     };
                     json_object_from_pairs(p, json_ty, &[tag], &[payload])?
                 };
@@ -2441,7 +2620,7 @@ fn derive_from_json(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<()>
         _ => {
             let ctors = lower_ctors(p, ty)?;
             if is_json_struct(p, &p.derived[derived_idx]) {
-                let (labels, _) = ctor_labels(p, ty, 0, &ctors[0])?;
+                let (labels, _) = ctor_labels(p, proof_id, ty, 0, &ctors[0])?;
                 let vv = p.expr_var(val_var)?;
                 decode_fields_object(
                     p,
@@ -2480,11 +2659,11 @@ fn derive_from_json(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<()>
                         let str_var = jnames[0].clone();
                         let mut branch =
                             bad_enum_case(p, ret_ty, &val_var, &path_var, &type_label)?;
-                        for ctor in ctors.iter().rev() {
+                        for (i, ctor) in ctors.iter().enumerate().rev() {
                             if !ctor.fields.is_empty() {
                                 continue;
                             }
-                            let tag = snake_string(p, &ctor.name)?;
+                            let tag = ctor_tag(p, proof_id, ty, i, ctor)?;
                             let sv = p.expr_var(str_var.clone())?;
                             let tv = p.expr_text(&tag)?;
                             let cond = p.expr_prim(Prim::Eq(text_ty), vec![sv, tv])?;
@@ -2501,8 +2680,8 @@ fn derive_from_json(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<()>
                             if ctor.fields.is_empty() {
                                 continue;
                             }
-                            let tag = snake_string(p, &ctor.name)?;
-                            let (labels, unnamed) = ctor_labels(p, ty, i, ctor)?;
+                            let tag = ctor_tag(p, proof_id, ty, i, ctor)?;
+                            let (labels, unnamed) = ctor_labels(p, proof_id, ty, i, ctor)?;
                             let mv = p.expr_var(map_var.clone())?;
                             let tag_e = p.expr_text(&tag)?;
                             let get_e = p.expr_prim(
@@ -2685,12 +2864,12 @@ fn derive_json_schema(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<(
         _ => {
             let ctors = lower_ctors(p, ty)?;
             if is_json_struct(p, &p.derived[derived_idx]) {
-                let (labels, _) = ctor_labels(p, ty, 0, &ctors[0])?;
+                let (labels, _) = ctor_labels(p, proof_id, ty, 0, &ctors[0])?;
                 schema_fields_object(p, derived_idx, 0, &ctors[0], &labels, &next_seen_var)?
             } else if ctors.iter().all(|c| c.fields.is_empty()) {
                 let mut tags = Vec::with_capacity(ctors.len());
-                for c in &ctors {
-                    let t = snake_string(p, &c.name)?;
+                for (i, c) in ctors.iter().enumerate() {
+                    let t = ctor_tag(p, proof_id, ty, i, c)?;
                     tags.push(p.expr_text(&t)?);
                 }
                 let tag_list = p.expr_lit_list(text_ty, tags)?;
@@ -2699,13 +2878,13 @@ fn derive_json_schema(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<(
                 let mut variants = Vec::with_capacity(ctors.len());
                 let mut first = 0usize;
                 for (i, ctor) in ctors.iter().enumerate() {
-                    let tag = snake_string(p, &ctor.name)?;
+                    let tag = ctor_tag(p, proof_id, ty, i, ctor)?;
                     let v = if ctor.fields.is_empty() {
                         let te = p.expr_text(&tag)?;
                         let one_list = p.expr_lit_list(text_ty, vec![te])?;
                         json_call(p, "schema_enum_strings", vec![one_list])?
                     } else {
-                        let (labels, unnamed) = ctor_labels(p, ty, i, ctor)?;
+                        let (labels, unnamed) = ctor_labels(p, proof_id, ty, i, ctor)?;
                         let inner = if unnamed {
                             let sv = p.expr_var(next_seen_var.clone())?;
                             part_json_schema(p, derived_idx, first, sv)?

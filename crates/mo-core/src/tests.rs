@@ -1350,6 +1350,12 @@ fn test_tail_and_inference() {
          \"\") (lit (int 3))) (lit (text \"middle\"))) (lit (text \"outer\"))) (var \"x\"))",
         Some(ErrorCode::CoreCheckType),
     );
+    expression("(int)", "(stopExpr (lit (text \"computed\")))", None);
+    expression(
+        "(int)",
+        "(let_ \"x\" (stopExpr (lit (text \"computed\"))) (lit (int 1)))",
+        Some(ErrorCode::CoreCheckInference),
+    );
     check_prog(
         "(Program () ((FunDecl \"main\" ((\"x\" (int)) (\"x\" (text))) (int) (var \"x\") \
          \"Main\" (function) 0) (FunDecl \"main\" () (text) (lit (text \"later\")) \
@@ -1437,6 +1443,11 @@ fn test_refusals() {
             "(int)",
             "(fail (lit (text \"detail\")))",
             ErrorCode::CoreCheckFail,
+        ),
+        (
+            "(int)",
+            "(stopExpr (lit (int 7)))",
+            ErrorCode::CoreCheckType,
         ),
         ("(int)", "(jump \"absent\" ())", ErrorCode::CoreCheckJump),
     ];

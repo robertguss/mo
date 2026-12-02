@@ -1,0 +1,35 @@
+passed Main.test.1  tests/golden/stop-dynamic/main.mo:17:1
+stopped Main.test.2  tests/golden/stop-dynamic/main.mo:21:1
+  bug: stop
+  detail: id=42
+  at Main.require_id  tests/golden/stop-dynamic/main.mo:7:5
+  at Main.test.2  tests/golden/stop-dynamic/main.mo:22:10
+  x = 42
+  bad = false
+  msg = "unused"
+stopped Main.test.3  tests/golden/stop-dynamic/main.mo:25:1
+  bug: stop
+  detail: missing opt
+  at Main.main_or  tests/golden/stop-dynamic/main.mo:12:14
+  at Main.test.3  tests/golden/stop-dynamic/main.mo:26:10
+  opt = None
+  res = Ok(1)
+  tag = "opt"
+stopped Main.test.4  tests/golden/stop-dynamic/main.mo:29:1
+  bug: stop
+  detail: error res
+  at Main.main_or  tests/golden/stop-dynamic/main.mo:13:14
+  at Main.test.4  tests/golden/stop-dynamic/main.mo:30:10
+  a = 1
+  opt = Some(1)
+  res = Error("boom")
+  tag = "res"
+stopped Main.test.5  tests/golden/stop-dynamic/main.mo:33:1
+  bug: stop
+  detail: guarded stop
+  at Main.require_id  tests/golden/stop-dynamic/main.mo:5:5
+  at Main.test.5  tests/golden/stop-dynamic/main.mo:34:10
+  x = 7
+  bad = true
+  msg = "guarded stop"
+1 passed, 0 failed, 4 stopped

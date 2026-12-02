@@ -53,7 +53,10 @@ case command
   Skip: continue
   Done: break
   Fail: stop "unreachable"
+  Dynamic: stop "id=#{command}"
 end
+_ = opt or stop make_msg(code)
+_ = stop try fallible()
 f = fn(a, b) a + b end
 g = fn() 42 end
 h = fn(_) 0 end

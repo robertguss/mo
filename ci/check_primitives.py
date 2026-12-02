@@ -70,7 +70,7 @@ def text_cases(rng, rows):
                 values = [[f"(int {n})"] for n in [-(1 << 63), -1, 0, 1, (1 << 63)-1]]
             elif name == "from_chars":
                 values = [["(list (" + " ".join(f"(char {quote(c)})" for c in s) + "))"] for s in texts]
-            elif name in {"to_int", "to_decimal", "to_float"}:
+            elif name in {"to_int", "to_big", "to_decimal", "to_float"}:
                 values = [[f"(text {quote(s)})"] for s in number_texts]
             elif name in {"repeat", "pad_left", "pad_right"}:
                 values = [[f"(text {quote(s)})", f"(int {n})"] for s in texts for n in [-1, 0, 1, 2, 7]]

@@ -755,7 +755,17 @@ impl<'a> Printer<'a> {
                 self.op(DocKind::Unnest);
                 self.text("end");
             }
-            SyntaxKind::Param | SyntaxKind::Field | SyntaxKind::NamedArg | SyntaxKind::MapEntry => {
+            SyntaxKind::Field => {
+                self.node_opt(child(0));
+                self.text(": ");
+                self.node_opt(child(1));
+                if let Some(wire) = child(2) {
+                    self.text(" ");
+                    self.clause_word("as");
+                    self.node(wire, None);
+                }
+            }
+            SyntaxKind::Param | SyntaxKind::NamedArg | SyntaxKind::MapEntry => {
                 self.node_opt(child(0));
                 self.text(": ");
                 self.node_opt(child(1));
@@ -824,6 +834,11 @@ impl<'a> Printer<'a> {
                     } else {
                         self.brackets(None, nid, &[Some(fields)], "(", ")");
                     }
+                }
+                if let Some(wire) = child(2) {
+                    self.text(" ");
+                    self.clause_word("as");
+                    self.node(wire, None);
                 }
             }
             SyntaxKind::Test => {
@@ -1303,7 +1318,9 @@ impl<'a> Printer<'a> {
             }
             SyntaxKind::Int
             | SyntaxKind::Decimal
+            | SyntaxKind::Float
             | SyntaxKind::Char
+            | SyntaxKind::Byte
             | SyntaxKind::Text
             | SyntaxKind::True
             | SyntaxKind::False

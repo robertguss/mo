@@ -215,6 +215,12 @@ def parseIntText (s : String) : Option Int :=
     let v : Int := if neg then -(digitsValue ds : Int) else digitsValue ds
     if InInt64 v then some v else none
 
+/-- `Text.to_big`: an optional `-` and ASCII digits, with no 64-bit limit. -/
+def parseBigIntText (s : String) : Option Int :=
+  let (neg, ds) := splitSign s.toList
+  if ds.isEmpty || !ds.all isDigitChar then none
+  else some (if neg then -(digitsValue ds : Int) else digitsValue ds)
+
 /-- `Text.to_decimal`: an optional `-`, ASCII digits, and an optional `.`
 followed by one to 18 digits, in the `Decimal` range. The count of `10^-18`. -/
 def parseDecimalText (s : String) : Option Int :=
@@ -287,6 +293,37 @@ def bitOr64 (a b : Int) : Int := wrap64 (Int.ofNat (bits64 a ||| bits64 b))
 def bitXor64 (a b : Int) : Int := wrap64 (Int.ofNat (bits64 a ^^^ bits64 b))
 
 def canonicalNan64Bits : UInt64 := UInt64.ofNat 0x7ff8000000000000
+
+/-- `Float.to_int`: finite exact whole numbers strictly within 64-bit signed range. -/
+def floatToInt (bits : UInt64) : Option Int :=
+  if bits.toNat / 2 ^ 52 % 2048 = 2047 then none
+  else
+    let neg := bits.toNat ≥ 2 ^ 63
+    let (n, d) := floatRatio bits
+    if n = 0 then some 0
+    else if n % d ≠ 0 then none
+    else
+      let mag := n / d
+      let v : Int := if neg then -(mag : Int) else (mag : Int)
+      if InInt64 v then some v else none
+
+/-- IEEE-754 minimum (`-0.0 < +0.0`, NaN propagates canonically). -/
+def floatMin (a b : UInt64) : UInt64 :=
+  let x := Float.ofBits a
+  let y := Float.ofBits b
+  if x.isNaN || y.isNaN then canonicalNan64Bits
+  else if a.toNat % 2 ^ 63 = 0 && b.toNat % 2 ^ 63 = 0 then
+    if a.toNat ≥ 2 ^ 63 then a else b
+  else if x < y then a else b
+
+/-- IEEE-754 maximum (`-0.0 < +0.0`, NaN propagates canonically). -/
+def floatMax (a b : UInt64) : UInt64 :=
+  let x := Float.ofBits a
+  let y := Float.ofBits b
+  if x.isNaN || y.isNaN then canonicalNan64Bits
+  else if a.toNat % 2 ^ 63 = 0 && b.toNat % 2 ^ 63 = 0 then
+    if a.toNat < 2 ^ 63 then a else b
+  else if y < x then a else b
 
 def canonicalNan32Bits : Nat := 0x7fc00000
 

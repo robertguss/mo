@@ -299,5 +299,9 @@ PRIM(BYTES_F32_BE_AT,           "Bytes",     "f32_be_at",         "fn(Bytes, Int
 PRIM(BYTES_F32_LE_AT,           "Bytes",     "f32_le_at",         "fn(Bytes, Int) : Option(Float)",            "bb",  "")
 PRIM(BYTES_F64_BE_AT,           "Bytes",     "f64_be_at",         "fn(Bytes, Int) : Option(Float)",            "bb",  "")
 PRIM(BYTES_F64_LE_AT,           "Bytes",     "f64_le_at",         "fn(Bytes, Int) : Option(Float)",            "bb",  "")
+PRIM(FLOAT_TO_INT,              "Float",     "to_int",            "fn(Float) : Option(Int)",                   "b",   "")
+PRIM(FLOAT_MIN,                 "Float",     "min",               "fn(Float, Float) : Float",                  "bb",  "")
+PRIM(FLOAT_MAX,                 "Float",     "max",               "fn(Float, Float) : Float",                  "bb",  "")
+PRIM(TEXT_TO_BIG,               "Text",      "to_big",            "fn(Text) : Option(BigInt)",                 "b",   "")
 
 #undef PRIM

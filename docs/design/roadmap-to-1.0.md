@@ -2,9 +2,9 @@
 
 ## Goal Description
 
-Mo (`v0.6.1`) already possesses a structural foundation designed for an AI-first language: **zero ambient authority with built-in deterministic fakes**, **co-located executable specifications (`examples`, non-vacuous `promise`, and `mo diff` behavioral contract verification)**, **Perceus value semantics**, and a **pure-Rust toolchain backed by a Bison LR(1) grammar, Lean 4 Core proofs, and TLA+ models**.
+Mo (now at **`v0.8.0`**, after shipping Phases 0–1 on top of the `v0.6.1` baseline) already possesses a structural foundation designed for an AI-first language: **zero ambient authority with built-in deterministic fakes**, **co-located executable specifications (`examples`, non-vacuous `promise`, and `mo diff` behavioral contract verification)**, **Perceus value semantics**, and a **pure-Rust toolchain backed by a Bison LR(1) grammar, Lean 4 Core proofs, and TLA+ models**.
 
-This **Master Plan** solidifies the complete, ordered roadmap from `v0.6.1` through **Public Beta (`v0.9.0`, Gate 1)** and **Mo `1.0.0` Launch (Gate 2)**. Each phase is designed as a self-contained milestone broken into small, verifiable PR slices.
+This **Master Plan** solidifies the complete, ordered roadmap from `v0.8.0` through **Public Beta (`v0.9.0`, Gate 1)** and **Mo `1.0.0` Launch (Gate 2)**. Each phase is designed as a self-contained milestone broken into small, verifiable PR slices.
 
 ### The Mo 1.0 Identity Contract
 

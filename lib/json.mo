@@ -139,6 +139,10 @@ fn encode_byte(b: Byte) : Json
   int(b.to_int)
 end
 
+fn encode_bytes(b: Bytes) : Json
+  String(b.to_base64url)
+end
+
 fn encode_float(f: Float) : Json
   if f.nan? or f.infinite?
     stop "non-finite Float has no JSON number"
@@ -243,33 +247,36 @@ fn decode_decimal(v: Json, at_path: Text) : Result(Decimal, JsonDecodeError)
     String(s): s.to_decimal.or_fail(
       Mismatch(path: at_path, message: "expected Decimal string, found #{quoted(s)}")
     )
-    Null | Boolean(_) | Number(_) | Array(_) | Object(_): Error(
-      mismatch_at(at_path, "Decimal string", v)
+    Number(num): num.to_decimal.or_fail(
+      Mismatch(path: at_path, message: "expected Decimal, found #{num.text}")
+    )
+    Null | Boolean(_) | Array(_) | Object(_): Error(
+      mismatch_at(at_path, "Decimal", v)
     )
   end
-end
-
-fn parse_big_int(s: Text) : Option(BigInt)
-  chars = s.chars
-  negative = chars.first == Some('-')
-  digits = if negative: chars.drop(1) else: chars
-  return None if digits.empty?
-  var acc = 0.to_big
-  ten = 10.to_big
-  for c in digits
-    return None if not c.ascii_digit?
-    acc = acc * ten + (c.code - '0'.code).to_big
-  end
-  Some(if negative: -acc else: acc)
 end
 
 fn decode_big_int(v: Json, at_path: Text) : Result(BigInt, JsonDecodeError)
   case v
-    String(s): parse_big_int(s).or_fail(
+    String(s): s.to_big.or_fail(
       Mismatch(path: at_path, message: "expected BigInt string, found #{quoted(s)}")
     )
+    Number(num): num.text.to_big.or_fail(
+      Mismatch(path: at_path, message: "expected whole BigInt, found #{num.text}")
+    )
+    Null | Boolean(_) | Array(_) | Object(_): Error(
+      mismatch_at(at_path, "BigInt", v)
+    )
+  end
+end
+
+fn decode_bytes(v: Json, at_path: Text) : Result(Bytes, JsonDecodeError)
+  case v
+    String(s): Bytes.from_base64url(s).or_fail(
+      Mismatch(path: at_path, message: "expected base64url Bytes string, found #{quoted(s)}")
+    )
     Null | Boolean(_) | Number(_) | Array(_) | Object(_): Error(
-      mismatch_at(at_path, "BigInt string", v)
+      mismatch_at(at_path, "base64url Bytes string", v)
     )
   end
 end
@@ -449,6 +456,10 @@ end
 
 fn schema_byte() : Json
   Object({"type": String("integer"), "minimum": int(0), "maximum": int(255)})
+end
+
+fn schema_bytes() : Json
+  Object({"type": String("string"), "contentEncoding": String("base64url")})
 end
 
 fn schema_char() : Json
@@ -1134,10 +1145,23 @@ test "derived Json ability round-trips scalars, collections and tuples"
   assert round_trip_strict(3.5) == Ok(3.5)
   assert round_trip_strict(12.340) == Ok(12.34)
   assert encode(12.34) == "\"12.34\""
-  assert decode[Decimal]("12.34") is Error(Mismatch(path: "", message: _))
+  assert decode[Decimal]("12.34") == Ok(12.34)
+  assert decode[Decimal]("1e-18") == Ok(0.000000000000000001)
+  assert decode[Decimal]("1e-19") is Error(Mismatch(path: "", message: _))
   big = 10.to_big.pow(30) + 7.to_big
   assert round_trip_strict(big) == Ok(big)
   assert round_trip_strict(-big) == Ok(-big)
+  assert decode[BigInt]("1267650600228229401496703205376") == Ok(2.to_big.pow(100))
+  assert decode[BigInt]("1.5") is Error(Mismatch(path: "", message: _))
+  assert decode[BigInt]("1e3") is Error(Mismatch(path: "", message: _))
+  raw_bytes = Bytes.from_hex("00ff2a") or stop "valid hex bytes"
+  assert encode(raw_bytes) == "\"AP8q\""
+  assert round_trip_strict(raw_bytes) == Ok(raw_bytes)
+  assert decode[Bytes]("\"not*base64url\"") is Error(Mismatch(path: "", message: _))
+  assert schema[Bytes]() == Object({
+    "type": String("string"),
+    "contentEncoding": String("base64url")
+  })
   assert round_trip_strict('é') == Ok('é')
   assert decode[Char]("\"ab\"") is Error(Mismatch(path: "", message: _))
   stamp = Time.parse("2026-03-15T10:30:00Z") or stop "valid timestamp"
@@ -1151,6 +1175,11 @@ test "derived Json ability round-trips scalars, collections and tuples"
 end
 
 test "structs support Option omission, lenient vs strict decoding, Bytes input and dotted paths"
+  assert encode(UserPatch(name: "Ada", bio: None, age: None)) == "{\"name\":\"Ada\"}"
+  assert encode(UserPatch(name: "Ada", bio: Some("hi"), age: None)) ==
+    "{\"name\":\"Ada\",\"bio\":\"hi\"}"
+  assert encode([Some(1), None]) == "[1,null]"
+  assert encode[Option(Int)](None) == "null"
   assert decode[UserPatch]("{\"name\":\"Ada\"}") == Ok(UserPatch(name: "Ada", bio: None, age: None))
   assert decode_strict[UserPatch]("{\"name\":\"Ada\"}") ==
     Ok(UserPatch(name: "Ada", bio: None, age: None))

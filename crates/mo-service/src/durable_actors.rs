@@ -71,6 +71,8 @@ fn handle_actor_msg(
     }
 }
 
+const MAX_ACTOR_BATCH: usize = 8;
+
 fn drain_actor_messages(
     rx: &mpsc::Receiver<DurableActorMsg>,
     server: &mut ProtocolServer,
@@ -78,16 +80,23 @@ fn drain_actor_messages(
     actor_name: &str,
     call_count: &AtomicU64,
     wait_timeout: Option<Duration>,
-) {
-    loop {
+) -> bool {
+    let mut processed = 0usize;
+    while processed < MAX_ACTOR_BATCH {
         match rx.try_recv() {
-            Ok(msg) => handle_actor_msg(msg, server, stop_requested, actor_name, call_count),
+            Ok(msg) => {
+                handle_actor_msg(msg, server, stop_requested, actor_name, call_count);
+                processed += 1;
+            }
             Err(mpsc::TryRecvError::Disconnected) => {
                 *stop_requested = true;
-                return;
+                return false;
             }
             Err(mpsc::TryRecvError::Empty) => break,
         }
+    }
+    if processed == MAX_ACTOR_BATCH {
+        return true;
     }
     if let Some(timeout) = wait_timeout {
         match rx.recv_timeout(timeout) {
@@ -96,6 +105,7 @@ fn drain_actor_messages(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
+    false
 }
 
 /// Configuration for spawning one [`DurableActorHost`].
@@ -251,7 +261,7 @@ impl DurableActorHost {
 
                 let mut stop_requested = false;
                 loop {
-                    drain_actor_messages(
+                    let more_pending = drain_actor_messages(
                         &rx,
                         &mut server,
                         &mut stop_requested,
@@ -266,11 +276,14 @@ impl DurableActorHost {
                             break;
                         }
                     }
-                    let until_us = server
-                        .now_monotonic_us()
-                        .saturating_add(MO_CLI_SERVE_TICK_US);
+                    let now_us = server.now_monotonic_us();
+                    let until_us = if more_pending {
+                        now_us
+                    } else {
+                        now_us.saturating_add(MO_CLI_SERVE_TICK_US)
+                    };
                     let mut drain_external = |srv: &mut ProtocolServer| {
-                        drain_actor_messages(
+                        let _ = drain_actor_messages(
                             &rx,
                             srv,
                             &mut stop_requested,

@@ -125,6 +125,7 @@ fn restrict_calls(
                 | Expr::If { .. }
                 | Expr::Prim { .. }
                 | Expr::Stop(_)
+                | Expr::StopExpr(_)
                 | Expr::Fail(_)
                 | Expr::Join { .. }
                 | Expr::Jump { .. } => {}

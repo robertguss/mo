@@ -150,7 +150,9 @@ const fn continues(token: TokenKind, before: bool) -> bool {
         | TokenKind::Underscore
         | TokenKind::Int
         | TokenKind::Decimal
+        | TokenKind::Float
         | TokenKind::Char
+        | TokenKind::Byte
         | TokenKind::Text
         | TokenKind::Module
         | TokenKind::Expose
@@ -662,6 +664,91 @@ impl<'a> Lexer<'a> {
         TokenKind::Name
     }
 
+    fn scan_byte_literal(&mut self, diags: &mut DiagBag) -> TokenKind {
+        if !self.advance(diags) || !self.advance(diags) {
+            return TokenKind::Error;
+        }
+        let Some(ch) = self.peek(0) else {
+            self.lex_error(
+                diags,
+                ErrorCode::SourceText,
+                "this byte literal has no closing '",
+            );
+            return TokenKind::Error;
+        };
+        if ch == 10 || ch == 13 || ch == b'\'' {
+            self.lex_error(
+                diags,
+                ErrorCode::SourceText,
+                "a byte literal holds one byte",
+            );
+            return TokenKind::Error;
+        }
+        if !self.advance(diags) {
+            return TokenKind::Error;
+        }
+        if ch == b'\\' {
+            let Some(esc) = self.peek(0) else {
+                self.lex_error(
+                    diags,
+                    ErrorCode::SourceText,
+                    "byte literals use \\n, \\r, \\t, \\\\, \\', \\0 and \\xHH",
+                );
+                return TokenKind::Error;
+            };
+            if matches!(esc, b'n' | b'r' | b't' | b'\\' | b'\'' | b'0') {
+                if !self.advance(diags) {
+                    return TokenKind::Error;
+                }
+            } else if esc == b'x' {
+                if !self.advance(diags) {
+                    return TokenKind::Error;
+                }
+                for _ in 0..2 {
+                    if !self.peek(0).is_some_and(|h| {
+                        is_digit(h) || (b'a'..=b'f').contains(&h) || (b'A'..=b'F').contains(&h)
+                    }) {
+                        self.lex_error(
+                            diags,
+                            ErrorCode::SourceText,
+                            "byte escape \\xHH needs two hexadecimal digits",
+                        );
+                        return TokenKind::Error;
+                    }
+                    if !self.advance(diags) {
+                        return TokenKind::Error;
+                    }
+                }
+            } else {
+                self.lex_error(
+                    diags,
+                    ErrorCode::SourceText,
+                    "byte literals use \\n, \\r, \\t, \\\\, \\', \\0 and \\xHH",
+                );
+                return TokenKind::Error;
+            }
+        } else if !(0x20..=0x7e).contains(&ch) {
+            self.lex_error(
+                diags,
+                ErrorCode::SourceText,
+                "a byte literal holds printable ASCII (0x20..0x7E) or a byte escape",
+            );
+            return TokenKind::Error;
+        }
+        if self.peek(0) != Some(b'\'') {
+            self.lex_error(
+                diags,
+                ErrorCode::SourceText,
+                "a byte literal holds one byte",
+            );
+            return TokenKind::Error;
+        }
+        if !self.advance(diags) {
+            return TokenKind::Error;
+        }
+        TokenKind::Byte
+    }
+
     fn scan_literal(&mut self, diags: &mut DiagBag) -> TokenKind {
         let Some(c) = self.peek(0) else {
             return TokenKind::Error;
@@ -698,16 +785,31 @@ impl<'a> Lexer<'a> {
                     }
                     kind = TokenKind::Decimal;
                 }
+                if matches!(self.peek(0), Some(b'e' | b'E')) {
+                    if !self.advance(diags) {
+                        return TokenKind::Error;
+                    }
+                    if matches!(self.peek(0), Some(b'+' | b'-')) && !self.advance(diags) {
+                        return TokenKind::Error;
+                    }
+                    if !self.scan_digits(diags, 10) {
+                        return TokenKind::Error;
+                    }
+                    kind = TokenKind::Float;
+                }
             }
             if self.peek(0).is_some_and(|b| is_alnum(b) || b == b'_') {
                 self.lex_error(
                     diags,
                     ErrorCode::SourceNumber,
-                    "Mo has no number suffixes or exponents",
+                    "a number can't be followed directly by a letter; Mo has no number suffixes",
                 );
                 return TokenKind::Error;
             }
             return kind;
+        }
+        if c == b'b' && self.peek(1) == Some(b'\'') {
+            return self.scan_byte_literal(diags);
         }
         if c == b'\'' {
             if !self.advance(diags) {
@@ -927,7 +1029,9 @@ impl<'a> Lexer<'a> {
                     | TokenKind::CapName
                     | TokenKind::Int
                     | TokenKind::Decimal
+                    | TokenKind::Float
                     | TokenKind::Char
+                    | TokenKind::Byte
                     | TokenKind::Text
                     | TokenKind::TextTail
                     | TokenKind::True
@@ -1269,6 +1373,7 @@ impl<'a> Lexer<'a> {
 
             token.kind = match c {
                 None => TokenKind::Eof,
+                Some(b'b') if self.peek(1) == Some(b'\'') => self.scan_literal(diags),
                 Some(b) if is_lower(b) || is_upper(b) || b == b'_' => self.scan_word(diags),
                 Some(b) if is_digit(b) || b == b'"' || b == b'\'' => self.scan_literal(diags),
                 Some(b'[')

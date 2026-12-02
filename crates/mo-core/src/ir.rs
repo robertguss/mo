@@ -488,7 +488,7 @@ pub struct Arm {
     pub body: ExprId,
 }
 
-/// Core expression (`struct mo_core_expr`, all 17 variants).
+/// Core expression (`struct mo_core_expr`, all 18 variants).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expr {
     Lit(Lit),
@@ -535,6 +535,7 @@ pub enum Expr {
         args: Vec<ExprId>,
     },
     Stop(String),
+    StopExpr(ExprId),
     Fail(ExprId),
     Join {
         name: String,

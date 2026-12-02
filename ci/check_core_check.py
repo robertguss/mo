@@ -155,10 +155,11 @@ def signatures():
     add("dec", "toText", D, T)
     add("dec", "toFixed", D + "|" + I, T)
     add("dec", "toFloat", D, F)
-    add("float", "add sub mul div rem", F + "|" + F, F)
+    add("float", "add sub mul div rem min max", F + "|" + F, F)
     add("float", "neg abs sqrt floor ceil round", F, F)
     add("float", "isNan isInfinite", F, "(bool)")
     add("float", "toDecimal", F, O(D))
+    add("float", "toInt", F, O(I))
     add("float", "toText", F, T)
     table.append(("(not)", ["(bool)"], "(bool)", False))
     for (
@@ -182,7 +183,7 @@ def signatures():
     add("text", "dropPrefix dropSuffix", T + "|" + T, O(T))
     add("text", "replace", "|".join([T] * 3), T)
     add("text", "repeat padLeft padRight", T + "|" + I, T)
-    for op, ret in [("toInt", I), ("toDecimal", D), ("toFloat", F)]:
+    for op, ret in [("toInt", I), ("toBig", B), ("toDecimal", D), ("toFloat", F)]:
         add("text", op, T, O(ret))
     add("text", "join", L(T) + "|" + T, T)
     add("text", "bytes", T, "(bytes)")
@@ -445,11 +446,9 @@ def rule_cases():
     I, U = "(int)", "(unit)"
     cases = [
         ("inferred-tuple-stop", program('(tuple ((stop "x")))', "(tuple ((int)))"), 5),
-        (
-            "inferred-lambda-stop",
-            program('(let_ "f" (lam () (stop "x")) (lit (int 1)))'),
-            5,
-        ),
+        ("inferred-lambda-stop", program('(let_ "f" (lam () (stop "x")) (lit (int 1)))'), 5),
+        ("stopExpr-ok", program('(stopExpr (lit (text "computed")))'), 0),
+        ("stopExpr-bad-type", program('(stopExpr (lit (int 7)))'), 5),
         ("expected-lambda-stop", program('(lam () (stop "x"))', "(fn () (int))"), 0),
         (
             "non-tail-bound-jump",
@@ -640,7 +639,7 @@ def mutate(program_tree):
             q = replace(p, (2, i, field), value)
             yield f"function-{i}-{label}", q
     expr_tags = set(
-        "lit var global let_ lam app call tuple proj con case_ if_ prim stop fail join jump".split()
+        "lit var global let_ lam app call tuple proj con case_ if_ prim stop stopExpr fail join jump".split()
     )
     found = [
         (path, e)

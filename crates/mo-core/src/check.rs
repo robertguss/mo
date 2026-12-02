@@ -937,8 +937,14 @@ impl<'a> Checker<'a> {
                 | CoreFloatOp::Exp
                 | CoreFloatOp::Ln
                 | CoreFloatOp::Log10 => self.sig1(s_float, s_float),
-                CoreFloatOp::Atan2 | CoreFloatOp::Pow => self.sig2(s_float, s_float, s_float),
+                CoreFloatOp::Atan2 | CoreFloatOp::Pow | CoreFloatOp::Min | CoreFloatOp::Max => {
+                    self.sig2(s_float, s_float, s_float)
+                }
                 CoreFloatOp::IsNan | CoreFloatOp::IsInfinite => self.sig1(s_bool, s_float),
+                CoreFloatOp::ToInt => {
+                    let opt = self.unary(TyTag::Option, s_int);
+                    self.sig1(opt, s_float)
+                }
                 CoreFloatOp::ToDecimal => {
                     let opt = self.unary(TyTag::Option, s_dec);
                     self.sig1(opt, s_float)
@@ -1008,6 +1014,10 @@ impl<'a> Checker<'a> {
                 }
                 CoreTextOp::ToInt => {
                     let o = self.unary(TyTag::Option, s_int);
+                    self.sig1(o, s_text)
+                }
+                CoreTextOp::ToBig => {
+                    let o = self.unary(TyTag::Option, s_big);
                     self.sig1(o, s_text)
                 }
                 CoreTextOp::ToDecimal => {
@@ -2133,7 +2143,7 @@ impl<'a> Checker<'a> {
                 Expr::Call { args, .. } | Expr::Tuple(args) | Expr::Jump { args, .. } => {
                     child_exprs.extend_from_slice(args);
                 }
-                Expr::Proj { expr: inner, .. } | Expr::Fail(inner) => {
+                Expr::Proj { expr: inner, .. } | Expr::StopExpr(inner) | Expr::Fail(inner) => {
                     child_exprs.push(*inner);
                 }
                 Expr::Con { ty, args, .. } => {
@@ -2739,6 +2749,14 @@ fn check_body<'a>(
                     }
                     Expr::Stop(_) => {
                         finish_frame!(frame, expect_answer(e_idx, frame.exp, frame.exp));
+                    }
+                    Expr::StopExpr(_) => {
+                        let inner = preps[e_idx].children[0];
+                        let text_ty = c.scalar(TyTag::Text);
+                        let ctx = frame.ctx;
+                        frame.state = TcState::FailArg;
+                        stack.push(frame);
+                        push_child!(inner, ctx, None, Some(text_ty));
                     }
                     Expr::Fail(_) => {
                         if !c.spec {

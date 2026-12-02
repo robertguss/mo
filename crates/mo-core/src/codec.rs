@@ -1251,6 +1251,7 @@ impl<'a> Decoder<'a> {
             BuildCase { headers: Vec<(String, Vec<String>)> },
             BuildIf,
             BuildPrim { prim: Prim, argc: usize },
+            BuildStopExpr,
             BuildFail,
             BuildJoin { name: String, params: Vec<Param> },
             BuildJump { name: String, argc: usize },
@@ -1434,6 +1435,14 @@ impl<'a> Decoder<'a> {
                             let msg = self.pool.expect_string(args[0])?;
                             results.push(self.arena.alloc_expr(Expr::Stop(msg)));
                         }
+                        "stopExpr" => {
+                            self.expect_arity(id, args, 1)?;
+                            tasks.push(ExprTask::BuildStopExpr);
+                            tasks.push(ExprTask::Enter {
+                                id: args[0],
+                                depth: cd,
+                            });
+                        }
                         "fail" => {
                             self.expect_arity(id, args, 1)?;
                             tasks.push(ExprTask::BuildFail);
@@ -1535,6 +1544,10 @@ impl<'a> Decoder<'a> {
                     let start = results.len().saturating_sub(argc);
                     let args = results.split_off(start);
                     results.push(self.arena.alloc_expr(Expr::Prim { prim, args }));
+                }
+                ExprTask::BuildStopExpr => {
+                    let inner = pop_item(&mut results, root_id)?;
+                    results.push(self.arena.alloc_expr(Expr::StopExpr(inner)));
                 }
                 ExprTask::BuildFail => {
                     let inner = pop_item(&mut results, root_id)?;
@@ -3236,6 +3249,12 @@ impl<'a> Printer<'a> {
                             self.write_string(msg)?;
                             self.push_byte(b')')?;
                         }
+                        Expr::StopExpr(inner) => {
+                            self.begin_tagged("stopExpr", depth)?;
+                            self.push_byte(b' ')?;
+                            stack.push(Task::Close);
+                            stack.push(Task::Expr(*inner, cd));
+                        }
                         Expr::Let { name, bound, body } => {
                             self.begin_tagged("let_", depth)?;
                             self.push_byte(b' ')?;
@@ -4523,7 +4542,7 @@ pub fn detect_kind(bytes: &[u8]) -> Option<CoreTextKind> {
         "io" | "unicode16" | "crypto" | "sim" | "big" | "dec" | "not" | "cmp" | "eq"
         | "structural" => Some(CoreTextKind::Primitive),
         "lit" | "var" | "global" | "let_" | "lam" | "app" | "call" | "proj" | "case_" | "if_"
-        | "prim" | "fail" | "join" | "jump" => Some(CoreTextKind::Expr),
+        | "prim" | "stopExpr" | "fail" | "join" | "jump" => Some(CoreTextKind::Expr),
         "console" | "files" | "readFiles" | "clock" | "random" | "args" | "env" | "network"
         | "connection" | "sqlite" | "database" | "command" | "secureRandom" | "file"
         | "process" => Some(CoreTextKind::Cap),

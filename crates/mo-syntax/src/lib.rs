@@ -20,7 +20,7 @@ mod tests;
 pub use ast::{
     CommentAnchor, CommentId, DURATION_UNITS, Header, ModuleSyntax, NodeId, ParsedHeader,
     SyntaxComment, SyntaxKind, SyntaxNode, SyntaxTree, TextSlice, TokenKind, TreeCompareOptions,
-    duration_unit, trees_equal,
+    decode_byte_literal, duration_unit, trees_equal,
 };
 pub use format::{DisplayWidthFn, FormatError, FormatOptions, format_module};
 pub use parser::{

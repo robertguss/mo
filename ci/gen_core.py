@@ -266,6 +266,8 @@ class Gen:
         if choice == "prim":
             made = self.primitive(ty, env, d)
             return made if made is not None else self.build(ty, env, depth)
+        if r.randrange(2) == 0:
+            return f'(stopExpr {self.expr(sc("text"), env, d, False)})'
         return f'(stop {quote("generated " + str(r.randrange(100)))})'
 
     def case(self, ty, env, d, stoppable):

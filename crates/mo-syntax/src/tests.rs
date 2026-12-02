@@ -884,7 +884,7 @@ fn grammar_corpus_and_reference_blocks() {
         assert!(check_format_bytes(&bytes, None, 100));
         good_count += 1;
     }
-    assert_eq!(good_count, 15);
+    assert_eq!(good_count, 16);
 
     let mut bad_count = 0usize;
     for entry in std::fs::read_dir(&bad_dir).unwrap() {
@@ -903,7 +903,7 @@ fn grammar_corpus_and_reference_blocks() {
         );
         bad_count += 1;
     }
-    assert_eq!(bad_count, 94);
+    assert_eq!(bad_count, 95);
 
     let mut bad_file_count = 0usize;
     for entry in std::fs::read_dir(&bad_files_dir).unwrap() {
@@ -1297,4 +1297,39 @@ fn alternating_branch_comment_indentation_does_not_reorder_comments() {
     let source = "module Main\n\nfn f(flag: Bool) : Int\n  if flag\n    1\n    # first\n  # second\n    # third\n  else\n    2\n  end\nend\n";
     let expected = "module Main\n\nfn f(flag: Bool) : Int\n  if flag\n    1\n    # first\n  # second\n  # third\n  else\n    2\n  end\nend\n";
     check_format_source(source, Some(expected));
+}
+
+#[test]
+fn wire_names_parse_and_format_on_structs_and_enums() {
+    let source = "module Main\n\nstruct Event\n  event_type: Text as \"type\"\n  object_id: Text as \"objectID\"\n  as_of: Int\nend\n\nenum Status\n  InProgress as \"in_progress\"\n  Custom(Int) as \"custom_code\"\n  Named(id: Text as \"item_id\", count: Int) as \"named_item\"\nend\n";
+    check_format_source(source, Some(source));
+}
+
+#[test]
+fn scientific_floats_and_byte_literals_parse_and_format() {
+    let source = "module Main\n\nfn check(b: Byte, n: Int) : Text\n  _ = 1e-6\n  _ = 6.022e23\n  _ = 1_000.5E+3\n  _ = 0x1e\n  _ = 1..10\n  _ = n.to_text\n  _ = 1.to_text\n  _ = b'\\0'\n  _ = b'\\n'\n  _ = b'\\r'\n  _ = b'\\t'\n  _ = b'\\\\'\n  _ = b'\\''\n  _ = b'\\xFF'\n  case b\n    b'a': \"a\"\n    b'\\x00': \"nul\"\n    _: \"other\"\n  end\nend\n";
+    check_format_source(source, Some(source));
+
+    for bad in [
+        b"x = 1e\n".as_slice(),
+        b"x = 1e+\n",
+        b"x = 10ms\n",
+        b"x = b''\n",
+        b"x = b'\\u{41}'\n",
+        b"x = b'\\xF'\n",
+        b"x = b'ab'\n",
+    ] {
+        let f = Fixture::from_bytes(bad, true);
+        assert!(
+            f.diags.has_any(),
+            "expected error for {:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+}
+
+#[test]
+fn dynamic_stop_parses_and_formats() {
+    let source = "module Main\n\nfn check(opt: Option(Int), msg: Text) : Int\n  _ = stop \"id=#{msg}\"\n  _ = opt or stop msg\n  _ = stop try Ok(msg)\n  if false\n    stop \"never\"\n  end\n  opt or stop \"bad #{msg}\"\nend\n";
+    check_format_source(source, Some(source));
 }

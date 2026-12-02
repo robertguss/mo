@@ -137,7 +137,7 @@ static bool check_case_pattern(struct lexer *lx, const struct node *n) {
 static bool check_pattern(struct lexer *lx, const struct node *n) {
     enum node_kind kind = n->kind;
     if (kind == K_UNDERSCORE || kind == K_NAME || kind == K_INT || kind == K_DECIMAL ||
-        kind == K_CHAR || kind == K_TEXT || kind == K_TRUE || kind == K_FALSE ||
+        kind == K_CHAR || kind == K_BYTE || kind == K_TEXT || kind == K_TRUE || kind == K_FALSE ||
         kind == K_CAPNAME) {
         return true;
     }
@@ -368,7 +368,9 @@ static MO_MUST_USE bool check(struct lexer *lx, const struct node *n, struct mo_
     case K_RANGE:
     case K_INT:
     case K_DECIMAL:
+    case K_FLOAT:
     case K_CHAR:
+    case K_BYTE:
     case K_TEXT:
     case K_TEXT_INTERPOLATED:
     case K_TRUE:

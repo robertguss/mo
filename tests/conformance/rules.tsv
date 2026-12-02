@@ -99,7 +99,7 @@ rule	accepts	refuses	stops	gap	drivers	cost	untestable
 8.3/1	fail-try-wrap,ref-functions	e0085,e0086
 8.3/2	fail-try-wrap	e0087,e0087-ambiguous,e0412
 8.4/1	fail-option-basics	e0050-unwrap	fail-bug-stop
-8.4/2	ref-functions	e0007-stop	fail-bug-stop,lang-stop
+8.4/2	ref-functions		fail-bug-stop,lang-stop		crates/mo-lower/src/tests.rs:lowers_dynamic_stop_and_literal_stop
 9.1/1	lang-generic-types,lang-generics-multichar	e0049,e0066
 9.1/2	lang-enum-tree	e0084
 9.2/1	lang-abilities-order,lang-abilities-custom-text,lang-abilities-hash	e0075,e0080
@@ -108,7 +108,7 @@ rule	accepts	refuses	stops	gap	drivers	cost	untestable
 9.2/4	lang-abilities-order,lang-abilities-custom-order
 9.2/5	lang-abilities-text-forms,lang-abilities-custom-text
 9.2/6	ref-library-natives,ref-abilities,num-bigint,num-decimal-exact,num-float-arithmetic	e0075,e0076
-9.2/7	json-ability				crates/mo-lower/src/tests.rs:lowers_json_ability_and_schema
+9.2/7	json-ability,json-wire-names				crates/mo-lower/src/tests.rs:lowers_json_ability_and_schema,crates/mo-lower/src/tests.rs:lowers_json_wire_names_omit_none_and_bytes
 9.2/8	lang-abilities-hash,lang-abilities-order,col-map-equality,lang-abilities-structural	e0080,e0080-bytes,e0080-capability,e0080-map-set,e0080-range			crates/mo-check/src/tests.rs:abilities_customizers_cycles_and_depth_limit
 9.2/9	lang-abilities-order,ref-abilities
 9.2/10	lang-abilities-order,num-bigint,num-decimal-exact,ref-abilities
@@ -128,14 +128,14 @@ rule	accepts	refuses	stops	gap	drivers	cost	untestable
 9.2/24	lang-abilities-custom-order,lang-abilities-custom-text,mod-hidden-customized	e0082
 9.2/25	lang-generic-functions,lang-ability-user	e0080-user-ability,e0081,e0082-user-ability
 9.2/26	json-ability				crates/mo-lower/src/tests.rs:lowers_json_ability_and_schema
-9.2/27	json-ability				lib/json.mo:encode,lib/json.mo:encode_pretty
+9.2/27	json-ability,json-wire-names				lib/json.mo:encode,lib/json.mo:encode_pretty,crates/mo-lower/src/tests.rs:lowers_json_wire_names_omit_none_and_bytes
 10.1/1	mod-brace-import,mod-qualified	e0008,e0027,e0039
 10.1/2	tst-private-names	e0041
 10.2/1	mod-hidden-type	e0040,e0047,e0064
 10.3/1	mod-qualified,mod-brace-import,mod-choice-cases,mod-type-named-like-module	e0035,e0036,e0037,e0037-http,e0038,e0038-import-repeat,e0038-module-case,e0038-module-imported-case,e0044,e0046,e0048,e1110			crates/mo-check/src/tests.rs:package_manifests_full_parity,crates/mo-cli/tests/package_ceiling_tests.rs:two_dependencies_with_same_module_name_coexist_with_aliases
 10.3/2		e1111			crates/mo-cli/tests/package_ceiling_tests.rs:a_listed_capability_covers_the_handles_only_it_can_open,crates/mo-cli/tests/package_ceiling_tests.rs:a_dependency_cannot_grant_its_own_dependency_more_than_it_has,crates/mo-cli/tests/package_ceiling_tests.rs:a_value_that_holds_a_capability_counts_as_that_capability,crates/mo-cli/tests/package_ceiling_tests.rs:no_other_package_widens_or_shadows_what_the_entry_program_declares,crates/mo-cli/tests/package_ceiling_tests.rs:the_entry_programs_allow_holds_however_another_package_names_that_folder,crates/mo-cli/tests/package_git_tests.rs:the_entry_programs_allow_follows_the_same_files_under_another_rev
 10.3/3		e1110			crates/mo-cli/tests/package_git_tests.rs:mo_deps_fetches_locks_and_refuses_what_changed,crates/mo-cli/tests/package_git_tests.rs:a_fetched_package_stays_in_its_folder_and_git_runs_no_helper,crates/mo-cli/tests/package_git_tests.rs:mvs_diamond_selects_min_maximum_never_floats_and_unifies_types,crates/mo-cli/tests/package_git_tests.rs:mvs_major_conflict_fails_unless_aliased_in_root,crates/mo-cli/tests/package_git_tests.rs:subdir_monorepo_extracts_only_subpkg_ignores_outside_files_and_refuses_symlinks,crates/mo-cli/tests/package_git_tests.rs:root_overrides_transitive_allow_intersection_prune_and_multi_pkg_bundle
-10.4/1	lang-constants,mod-constants
+10.4/1	lang-constants,mod-constants,constant-dispatch-table				crates/mo-lower/src/tests.rs:runs_constant_dispatch_table_above_referenced_constant_and_customizer
 10.4/2	lang-constants,mod-constants,service-read-only	e0089	fail-bug-constant-stop				A constant has no effects, so no program can observe how many times it is computed.
 10.5/1	mod-type-bare-after-use,lang-bindings,cap-files-walk,cap-network-error	e0045			ci/check_simulation.py:main
 11.1/1	cap-record-of-capabilities,tst-fakes	e0091
@@ -237,9 +237,9 @@ rule	accepts	refuses	stops	gap	drivers	cost	untestable
 13.4/6					ci/cli_common.py:records,ci/check_cli.py:check,ci/check_offline.py:replays,ci/check_offline.py:queries,crates/mo-cli/tests/test_mutants_ndjson_tests.rs:mutants_ndjson_reports_surviving_mutant_and_kill_rate,crates/mo-cli/tests/test_mutants_ndjson_tests.rs:strength_ndjson_and_parallel_jobs_deterministic		No program can show that a field keeps its name, type and meaning in later versions of the format.
 14/1	lang-dot-calls,lang-dot-calls-cases,col-range-loops,ref-abilities,ref-case-receivers,ref-qualified-abilities	e0050-unknown-member	fail-bug-take-negative
 14/2	num-int-functions,num-int-checked,ref-library-natives,ref-time		fail-bug-pow-negative,fail-bug-duration-unit-overflow
-14/3	num-bigint,ref-library-natives,ref-bigint
+14/3	num-bigint,ref-library-natives,ref-bigint				lib/big-int.mo:parse
 14/4	num-decimal-rounding,num-decimal-int,num-float-convert,num-decimal-boundaries		fail-bug-decimal-places
-14/5	ref-library-natives,num-decimal-boundaries
+14/5	ref-library-natives,num-decimal-boundaries				lib/float.mo:parse
 14/6	txt-counts,txt-lines-words,txt-split-join,txt-trim-pad,txt-search,txt-replace-repeat,txt-parse-numbers,ref-library-natives		fail-bug-split-empty,fail-bug-replace-empty,fail-bug-repeat-negative		crates/mo-prim/src/lib.rs:text_and_bytes_prims_and_unimplemented_errors,ci/check_primitives.py:text_cases
 14/7	txt-case-chars,txt-chars-roundtrip
 14/8	ref-library-natives,txt-invalid-utf8-file,cap-network-forms,cap-files-binary,dx-bytes-lambda-discard		fail-bug-slice-negative		crates/mo-prim/src/lib.rs:text_and_bytes_prims_and_unimplemented_errors
@@ -277,7 +277,7 @@ rule	accepts	refuses	stops	gap	drivers	cost	untestable
 14/40	lib-crypto-date				lib/crypto.mo:seal,lib/crypto.mo:open,lib/crypto.mo:hash_password,crates/mo-prim/src/crypto.rs:sha256_fips_180_4_and_hmac_rfc_4231,crates/mo-prim/src/crypto.rs:aes_256_gcm_nist_vectors_and_errors,crates/mo-prim/src/crypto.rs:scrypt_rfc_7914_phc_and_constant_time_eq,ci/check_crypto.py:main
 14/41	lib-crypto-date				lib/date.mo:from_ymd,lib/date.mo:parse_iso,lib/date.mo:from_time_utc,lib/date.mo:add_months,lib/date.mo:days_between,lib/date.mo:to_json,lib/date.mo:from_json
 14/42					lib/inspect.mo:to_json,lib/inspect.mo:render_json
-15/1							Roadmap only: it names later phases and changes no rule of v0.1.
+15/1							Roadmap only: it names later phases and changes no rule of v0.8.
 A/1		e0412			ci/check_errors.py:check_cases
 A/2		e0412			ci/check_errors.py:check_cases
 A/3		e0412,e0050			ci/check_cli.py:check,ci/cli_intent.py:fix_command,crates/mo-base/src/tests.rs:diag_bag_validation_sorting_and_limits		No program can show that a code never changes its meaning in future versions.

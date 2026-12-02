@@ -368,15 +368,27 @@ static int number(struct lexer *lx, struct node **value, int line, int col) {
             }
             token = DECIMAL;
         }
+        if (peek(lx, 0) == 'e' || peek(lx, 0) == 'E') {
+            advance(lx);
+            if (peek(lx, 0) == '+' || peek(lx, 0) == '-') {
+                advance(lx);
+            }
+            if (!digits(lx, 10, line, col)) {
+                return YYerror;
+            }
+            token = FLOAT;
+        }
     }
     int next = peek(lx, 0);
     if (is_alnum(next) || next == '_') {
         mo_lexer_error(lx, lx->line, lx->col,
-                       "a number can't be followed directly by a letter; Mo has no number suffixes "
-                       "or exponents");
+                       "a number can't be followed directly by a letter; Mo has no number suffixes");
         return YYerror;
     }
-    *value = leaf(lx, token == INT ? K_INT : K_DECIMAL, token, line, col);
+    enum node_kind nkind = token == FLOAT     ? K_FLOAT
+                           : token == DECIMAL ? K_DECIMAL
+                                              : K_INT;
+    *value = leaf(lx, nkind, token, line, col);
     return token;
 }
 
@@ -643,6 +655,60 @@ static int character(struct lexer *lx, struct node **value, int line, int col) {
     return CHAR;
 }
 
+static bool is_hex_byte(int c) {
+    return is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+static int byte_literal(struct lexer *lx, struct node **value, int line, int col) {
+    advance(lx); // 'b'
+    advance(lx); // opening quote
+    int c = peek(lx, 0);
+    if (c == '\'') {
+        mo_lexer_error(lx, line, col, "a byte literal holds one byte");
+        return YYerror;
+    }
+    if (c == '\n' || c == '\r' || c == -1) {
+        mo_lexer_error(lx, line, col, "this byte literal has no closing '");
+        return YYerror;
+    }
+    if (c == '\\') {
+        advance(lx);
+        int e = peek(lx, 0);
+        if (e == 'n' || e == 'r' || e == 't' || e == '\\' || e == '\'' || e == '0') {
+            advance(lx);
+        } else if (e == 'x') {
+            advance(lx);
+            if (!is_hex_byte(peek(lx, 0))) {
+                mo_lexer_error(lx, line, col, "byte escape \\xHH needs two hexadecimal digits");
+                return YYerror;
+            }
+            advance(lx);
+            if (!is_hex_byte(peek(lx, 0))) {
+                mo_lexer_error(lx, line, col, "byte escape \\xHH needs two hexadecimal digits");
+                return YYerror;
+            }
+            advance(lx);
+        } else {
+            mo_lexer_error(lx, line, col,
+                           "byte literals use \\n, \\r, \\t, \\\\, \\', \\0 and \\xHH");
+            return YYerror;
+        }
+    } else if (c < 0x20 || c > 0x7e) {
+        mo_lexer_error(lx, line, col,
+                       "a byte literal holds printable ASCII (0x20..0x7E) or a byte escape");
+        return YYerror;
+    } else {
+        advance(lx);
+    }
+    if (peek(lx, 0) != '\'') {
+        mo_lexer_error(lx, line, col, "a byte literal holds one byte");
+        return YYerror;
+    }
+    advance(lx);
+    *value = leaf(lx, K_BYTE, BYTE, line, col);
+    return BYTE;
+}
+
 static bool starts_type_after_bracket(const unsigned char *bytes, size_t length, size_t pos) {
     for (;;) {
         while (pos < length && (bytes[pos] == ' ' || bytes[pos] == '\t' || bytes[pos] == '\n' ||
@@ -703,6 +769,9 @@ static int scan(struct lexer *lx, struct node **value, int *line, int *col, bool
     if (c == -1) {
         *value = NULL;
         return YYEOF;
+    }
+    if (c == 'b' && peek(lx, 1) == '\'') {
+        return byte_literal(lx, value, *line, *col);
     }
     if (is_lower(c) || c == '_') {
         return name(lx, value, *line, *col);
