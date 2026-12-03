@@ -1,0 +1,24 @@
+==================
+Module import aliases
+==================
+
+module Main
+use Shop.Catalog as Cat
+use Shop.Money as Cash{Money, add}
+use Shop.Order
+
+---
+
+(source_file
+  (module_header
+    (module_path (type_identifier))
+    (use_clause
+      (module_path (type_identifier) (type_identifier))
+      (type_identifier))
+    (use_clause
+      (module_path (type_identifier) (type_identifier))
+      (type_identifier)
+      (type_identifier)
+      (identifier))
+    (use_clause
+      (module_path (type_identifier) (type_identifier)))))

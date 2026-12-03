@@ -1,12 +1,24 @@
 //! Canonical source bundle codec (`MOSB\x01`), exact port of `src/base/bundle.c`.
 
 use mo_base::utf8::is_valid_utf8;
-use mo_def::limits::{MO_LIMIT_BUNDLE_BYTES, MO_LIMIT_BUNDLE_FILES, MO_LIMIT_BUNDLE_PATH_BYTES};
+use mo_def::limits::{
+    MO_LIMIT_BUNDLE_BYTES, MO_LIMIT_BUNDLE_FILES, MO_LIMIT_BUNDLE_PATH_BYTES, MO_LIMIT_DEPENDENCIES,
+};
 
 use super::{read_u32_le, sha256_bytes};
 
 /// Binary magic header for canonical source bundles.
 pub const BUNDLE_MAGIC: &[u8; 5] = b"MOSB\x01";
+
+const MAX_MANIFESTS: u64 = MO_LIMIT_DEPENDENCIES + 1;
+
+fn is_manifest(path: &str) -> bool {
+    path.rsplit('/').next() == Some("mo.toml")
+}
+
+fn file_counts_fit(files: u64, manifests: u64) -> bool {
+    manifests <= MAX_MANIFESTS && files - manifests <= MO_LIMIT_BUNDLE_FILES
+}
 
 /// One entry in a canonical source bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,7 +73,15 @@ pub fn valid_bundle_path(path: &str) -> bool {
 /// Returns `(encoded_bytes, sha256_digest)` on success, or `None` if limits or invariants fail.
 #[must_use]
 pub fn write_bundle(entry: &str, files: &[BundleFile]) -> Option<(Vec<u8>, [u8; 32])> {
-    if !valid_bundle_path(entry) || files.is_empty() || files.len() as u64 > MO_LIMIT_BUNDLE_FILES {
+    if !valid_bundle_path(entry)
+        || is_manifest(entry)
+        || files.is_empty()
+        || files.len() as u64 > MO_LIMIT_BUNDLE_FILES + MAX_MANIFESTS
+        || !file_counts_fit(
+            files.len() as u64,
+            files.iter().filter(|f| is_manifest(&f.path)).count() as u64,
+        )
+    {
         return None;
     }
     let mut order: Vec<usize> = (0..files.len()).collect();
@@ -131,16 +151,17 @@ pub fn read_bundle(bytes: &[u8]) -> Option<SourceBundle> {
     let entry_slice = bytes.get(pos..pos.checked_add(entry_len)?)?;
     pos += entry_len;
     let entry = std::str::from_utf8(entry_slice).ok()?;
-    if !valid_bundle_path(entry) {
+    if !valid_bundle_path(entry) || is_manifest(entry) {
         return None;
     }
     let count = read_u32_le(bytes, &mut pos)? as usize;
-    if count == 0 || count as u64 > MO_LIMIT_BUNDLE_FILES {
+    if count == 0 || count as u64 > MO_LIMIT_BUNDLE_FILES + MAX_MANIFESTS {
         return None;
     }
 
     let mut files = Vec::with_capacity(count);
     let mut has_entry = false;
+    let mut manifests = 0;
     for idx in 0..count {
         let plen = read_u32_le(bytes, &mut pos)? as usize;
         if plen == 0 || plen as u64 > MO_LIMIT_BUNDLE_PATH_BYTES {
@@ -150,6 +171,10 @@ pub fn read_bundle(bytes: &[u8]) -> Option<SourceBundle> {
         pos += plen;
         let path = std::str::from_utf8(pslice).ok()?;
         if !valid_bundle_path(path) {
+            return None;
+        }
+        manifests += u64::from(is_manifest(path));
+        if !file_counts_fit(idx as u64 + 1, manifests) {
             return None;
         }
         if idx > 0 {

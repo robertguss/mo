@@ -705,16 +705,18 @@ def guide_claims(binary):
             "end\n")
         result = run(binary, ["test", str(source)], 0)
         assert b"1 passed, 0 failed, 0 stopped" in result.stdout, (result.stdout, result.stderr)
-    says("Under `lib/arvo/` (loaded lazily on `use Arvo.*`), the pure-Mo Arvo web framework provides "
+    says("Under `packages/arvo/` (a first-party `mo.toml` package imported via `[dependencies]` `arvo = { path = \"...\" }` and `use Arvo.*`), the pure-Mo Arvo web framework provides "
          "`Arvo.Cookie`, `Arvo.Session`",
          "`Arvo.Csrf`", "`Arvo.Flash`", "`Arvo.Form`", "`Arvo.Inertia`",
          "`Arvo.Changeset`, `Arvo.Migrations`, `Arvo.Audit`, `Arvo.Auth`, and `Arvo.WebTest`",
          "`Arvo.Jobs` (`use Arvo.Jobs`) provides the durable SQLite `arvo_jobs` queue",
          "`ApiTest.run_job(Module, name, payload, ...)`",
-         "When a `mo.toml` manifest sits in the entry `.mo` file's folder or an ancestor folder")
+         "Write `use Module.Path as Alias` when aliasing an imported module",
+         "With `mo.toml`, `use` searches the built-in library first, then the importing package's own roots, then its direct dependencies.")
     with tempfile.TemporaryDirectory() as folder:
         standalone = pathlib.Path(folder) / "mo"
         shutil.copy2(binary, standalone)
+        shutil.copytree(root / "packages" / "arvo", pathlib.Path(folder) / "packages" / "arvo")
         dep_dir = pathlib.Path(folder) / "dep" / "src"
         dep_dir.mkdir(parents=True)
         (dep_dir / "helper.mo").write_text(
@@ -722,13 +724,13 @@ def guide_claims(binary):
         app_dir = pathlib.Path(folder) / "app"
         app_dir.mkdir()
         (app_dir / "mo.toml").write_text(
-            "[package]\nname = \"guide-app\"\n[dependencies]\nhelper = { path = \"../dep\" }\n")
+            "[package]\nname = \"guide-app\"\n[dependencies]\nhelper = { path = \"../dep\" }\narvo = { path = \"../packages/arvo\" }\n")
         source = app_dir / "main.mo"
         source.write_text(
             "module Main\n"
             "use Api\n"
             "use Json\n"
-            "use Arvo.Cookie\n"
+            "use Arvo.Cookie as Ck\n"
             "use Arvo.Jobs\n"
             "use Arvo.Session\n"
             "use Arvo.WebTest\n"
@@ -743,8 +745,8 @@ def guide_claims(binary):
             "fn get_ok() : Text\n"
             "  Helper.tag()\n"
             "end\n\n"
-            "test \"standalone binary loads embedded Arvo.*, jobs, and mo.toml dependencies\"\n"
-            "  res = Cookie.set(Api.text_response(200, Helper.tag()), \"sid\", \"abc\", Cookie.default_options())\n"
+            "test \"standalone binary loads packages/arvo, aliases, jobs, and mo.toml dependencies\"\n"
+            "  res = Ck.set(Api.text_response(200, Helper.tag()), \"sid\", \"abc\", Ck.default_options())\n"
             "  client = WebTest.absorb(WebTest.new(), res)\n"
             "  assert WebTest.cookie(client, \"sid\") == Some(\"abc\")\n"
             "  assert Session.default_config(true).cookie_name == \"arvo_session\"\n"

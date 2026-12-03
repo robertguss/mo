@@ -45,6 +45,10 @@
  * program: E1110. */
 #define MO_LIMIT_MANIFEST_SIZE (64 << 10)
 #define MO_LIMIT_DEPENDENCIES 64
+/* One lock row per dependency; budget for manifest text plus the generated metadata. */
+#define MO_LIMIT_LOCK_SIZE (8 << 20)
+/* Captured bytes per Git command output stream. */
+#define MO_LIMIT_GIT_OUTPUT (1 << 20)
 
 /* Files and total bytes in one fetched git dependency: E1110. mo deps refuses a larger package
  * and the loader refuses to hash one. */

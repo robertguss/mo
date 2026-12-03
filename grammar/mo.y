@@ -80,6 +80,7 @@ static struct node *OP(struct node *node, int token) {
 %token SOFT_AUTH "auth" SOFT_VIA "via"
 %token SOFT_GET "get" SOFT_POST "post" SOFT_PUT "put" SOFT_PATCH "patch" SOFT_DELETE "delete"
 %token SOFT_STATIC "static" SOFT_JOB "job" SOFT_WRAP "wrap" SOFT_SCOPE "scope" SOFT_MCP "mcp" SOFT_STATUS "status" SOFT_TOOL "tool" SOFT_DURABLE "durable"
+%token SOFT_AS "as"
 
 /* `x or return` takes its value greedily: when a name can follow the whole
  * expression (only the `every` clause's handler does that), the name is the
@@ -88,7 +89,7 @@ static struct node *OP(struct node *node, int token) {
 %nonassoc RETURN
 %nonassoc NAME SOFT_STATE SOFT_CALLS SOFT_EVERY SOFT_FROM
 %nonassoc SOFT_ON SOFT_PORT SOFT_CORS SOFT_SQLITE SOFT_AUTH SOFT_VIA SOFT_GET SOFT_POST
-%nonassoc SOFT_PUT SOFT_PATCH SOFT_DELETE SOFT_STATIC SOFT_JOB SOFT_WRAP SOFT_SCOPE SOFT_MCP SOFT_STATUS SOFT_TOOL SOFT_DURABLE
+%nonassoc SOFT_PUT SOFT_PATCH SOFT_DELETE SOFT_STATIC SOFT_JOB SOFT_WRAP SOFT_SCOPE SOFT_MCP SOFT_STATUS SOFT_TOOL SOFT_DURABLE SOFT_AS
 %nonassoc OR_EXIT_END
 %nonassoc IMPLIES
 
@@ -139,6 +140,7 @@ identifier
     | SOFT_STATUS
     | SOFT_TOOL
     | SOFT_DURABLE
+    | SOFT_AS
     ;
 
 module_header
@@ -172,9 +174,12 @@ uses
     ;
 
 use
-    : "use" module_path NL                  { $$ = MK(K_USE, @$, $2, NULL); }
+    : "use" module_path NL                  { $$ = MK(K_USE, @$, $2, NULL, NULL); }
+    | "use" module_path "as" CAPNAME NL     { $$ = MK(K_USE, @$, $2, NULL, $4); }
     | "use" module_path "{" use_items "}" NL
-                                            { $$ = MK(K_USE, @$, $2, $4); }
+                                            { $$ = MK(K_USE, @$, $2, $4, NULL); }
+    | "use" module_path "as" CAPNAME "{" use_items "}" NL
+                                            { $$ = MK(K_USE, @$, $2, $6, $4); }
     ;
 
 use_items

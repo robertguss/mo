@@ -449,7 +449,9 @@ pub(crate) fn check_imports(
         signatures.work += 1;
         let tree = &modules.module(module).syntax.tree;
         let origin_node = tree.node(origin);
-        let has_list = parent == i && origin_node.children.get(1).copied().flatten().is_some();
+        let has_alias = parent == i && origin_node.children.get(2).copied().flatten().is_some();
+        let has_list =
+            parent == i && !has_alias && origin_node.children.get(1).copied().flatten().is_some();
         let starts_underscore =
             parent != i && tree.node_text(origin).and_then(|b| b.first()) == Some(&b'_');
         if used || has_list || starts_underscore {
@@ -458,9 +460,10 @@ pub(crate) fn check_imports(
         let span = if parent == i {
             origin_node
                 .children
-                .first()
+                .get(2)
                 .copied()
                 .flatten()
+                .or_else(|| origin_node.children.first().copied().flatten())
                 .map_or(origin_span, |c0| tree.node(c0).span)
         } else {
             origin_span

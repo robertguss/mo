@@ -1,6 +1,6 @@
 # Arvo + Inertia v2 Starter
 
-Minimal full-stack reference application combining Mo's declarative `api` server and pure-Mo `Arvo.*` framework (`lib/arvo/*.mo`) with Inertia v2, React 19, TypeScript, Tailwind CSS v4, and Vite—deploying as a single Mo binary + static asset directory with zero Node runtime in production.
+Minimal full-stack reference application combining Mo's declarative `api` server and the pure-Mo `arvo` package (`packages/arvo/src/*.mo` via [`mo.toml`](mo.toml)) with Inertia v2, React 19, TypeScript, Tailwind CSS v4, and Vite. Production runs the Mo binary, the application and Arvo sources, and the built assets. It does not need Node.
 
 ## Architecture Demonstrated
 
@@ -38,14 +38,13 @@ Saving any `.mo` file recompiles and reloads the Mo server in milliseconds; savi
 
 ## Production (`vite build` + single-binary `mo serve`)
 
-Build the fingerprinted frontend bundle once during CI/deploy, then serve everything (static hashed JS/CSS with `ETag`/`304` + Inertia pages + SQLite WAL) directly from `mo`:
+Build the fingerprinted frontend bundle once during CI/deploy. Ship the starter `.mo` files and `mo.toml` alongside `packages/arvo/`, including its `mo.toml` and `src/`. Preserve their relative layout so `../../packages/arvo` resolves from the starter, or adjust the path in the starter manifest. From the repository root:
 
 ```sh
-cd examples/arvo-starter/frontend
-npm ci && npm run build
+(cd examples/arvo-starter/frontend && npm ci && npm run build)
 
 mkdir -p /var/lib/arvo-starter
-cp -R ../public /var/lib/arvo-starter/public
+cp -R examples/arvo-starter/public /var/lib/arvo-starter/
 
 ARVO_SECRET_KEY="$(cat /etc/arvo/secret.hex)" \
 ARVO_ALLOWLIST="ada@household.local,grace@household.local" \

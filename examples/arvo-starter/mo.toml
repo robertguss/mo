@@ -1,0 +1,6 @@
+[package]
+name = "arvo-starter"
+version = "0.8.0"
+
+[dependencies]
+arvo = { path = "../../packages/arvo", allow = ["Sqlite", "Clock", "SecureRandom"] }

@@ -29,7 +29,7 @@ use mo_base::{
 use mo_bytecode::{Capability, TypeKind, load as decode_file, types::TypeTable};
 use mo_check::{
     LibraryMode, LoadOptions, check_program, default_embedded_library, default_library_root,
-    load_bundle_with_library, load_program_bytes,
+    load_bundle_with_library,
 };
 use mo_codegen::compile_services;
 use mo_core::check_program_services;
@@ -274,10 +274,27 @@ impl WatchedFile {
     }
 
     fn check_loaded_bytes(&mut self, bytes: &[u8]) {
+        #[cfg(unix)]
+        let open = || {
+            rustix::fs::open(
+                &self.path,
+                rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK,
+                rustix::fs::Mode::empty(),
+            )
+            .map(std::fs::File::from)
+            .map_err(std::io::Error::from)
+        };
+        #[cfg(not(unix))]
+        let open = || std::fs::File::open(&self.path);
         let mut disk = Vec::new();
         self.changed_during_compile = self.size != bytes.len() as u64
-            || std::fs::File::open(&self.path)
-                .and_then(|f| f.take(self.size.saturating_add(1)).read_to_end(&mut disk))
+            || open()
+                .and_then(|f| {
+                    if !f.metadata()?.is_file() {
+                        return Err(std::io::ErrorKind::InvalidInput.into());
+                    }
+                    f.take(self.size.saturating_add(1)).read_to_end(&mut disk)
+                })
                 .is_err()
             || disk != bytes;
     }
@@ -288,6 +305,19 @@ impl WatchedFile {
             || cur.exists != self.exists
             || cur.size != self.size
             || cur.mtime != self.mtime
+    }
+}
+
+fn watch_path(watched: &mut Vec<WatchedFile>, path: &Path, bytes: Option<&[u8]>) {
+    let watch = if let Some(index) = watched.iter().position(|w| w.path == path) {
+        &mut watched[index]
+    } else {
+        let index = watched.len();
+        watched.push(WatchedFile::snapshot(path.to_path_buf()));
+        &mut watched[index]
+    };
+    if let Some(bytes) = bytes {
+        watch.check_loaded_bytes(bytes);
     }
 }
 
@@ -385,6 +415,7 @@ fn compile_api_inner(spec: ApiCompileSpec) -> ApiCompileResult {
         syntax_arena_limit: MO_CLI_CHECK_SIZE as usize,
     };
 
+    let mut watched = Vec::new();
     let (entry_source_str, modules) = if let Some(raw_bundle) = bundle_bytes {
         let Some(parsed) = read_bundle(&raw_bundle) else {
             let _ = diags.push(Diagnostic::new(
@@ -428,7 +459,17 @@ fn compile_api_inner(spec: ApiCompileSpec) -> ApiCompileResult {
         }
         (parsed.entry, m)
     } else if let Some(ref entry_raw) = entry_file {
-        let m = load_program_bytes(&mut sources, entry_raw.as_slice(), &load_opts, &mut diags);
+        let mut watch_manifest = |path: &Path, loaded: Option<&[u8]>| {
+            watch_path(&mut watched, path, loaded);
+        };
+        let m = mo_check::load::load_program_with_manifest_observer(
+            &mut sources,
+            entry_raw,
+            &load_opts,
+            &[],
+            &mut diags,
+            collect_watch.then_some(&mut watch_manifest),
+        );
         (String::from_utf8_lossy(entry_raw).into_owned(), m)
     } else {
         let _ = diags.push(Diagnostic::new(
@@ -441,19 +482,14 @@ fn compile_api_inner(spec: ApiCompileSpec) -> ApiCompileResult {
         return Err((st, buf, Vec::new()));
     };
 
-    let mut watched = Vec::new();
     if collect_watch && let Some(ref entry_raw) = entry_file {
         let entry_p = PathBuf::from(String::from_utf8_lossy(entry_raw).into_owned());
-        watched.push(WatchedFile::snapshot(entry_p));
+        watch_path(&mut watched, &entry_p, None);
         for idx in 0..sources.len() {
             if let Some(f) = sources.get(idx) {
                 let p = PathBuf::from(f.path_lossy().as_ref());
-                if let Some(registered) = watched.iter_mut().find(|w| w.path == p) {
-                    registered.check_loaded_bytes(f.bytes());
-                } else if p.is_file() {
-                    let mut registered = WatchedFile::snapshot(p);
-                    registered.check_loaded_bytes(f.bytes());
-                    watched.push(registered);
+                if p.is_file() || p == entry_p {
+                    watch_path(&mut watched, &p, Some(f.bytes()));
                 }
             }
         }
@@ -4743,7 +4779,9 @@ pub fn run_serve_api(
                             *w = WatchedFile::snapshot(w.path.clone());
                         }
                         for nf in next_files {
-                            if !watched.iter().any(|w| w.path == nf.path) {
+                            if let Some(w) = watched.iter_mut().find(|w| w.path == nf.path) {
+                                *w = nf;
+                            } else {
                                 watched.push(nf);
                             }
                         }

@@ -552,6 +552,10 @@ impl<'a, 'd> Parser<'a, 'd> {
             let use_start = self.current.span;
             self.next_tok();
             let use_path = self.path()?;
+            let mut alias = None;
+            if self.clause_word("as") {
+                alias = Some(self.name(TokenKind::CapName)?);
+            }
             let mut items = None;
             if self.take(TokenKind::LBrace) {
                 let seq = self.sequence()?;
@@ -571,7 +575,11 @@ impl<'a, 'd> Parser<'a, 'd> {
                 items = Some(seq);
             }
             self.expect(TokenKind::Nl)?;
-            let use_node = self.node(SyntaxKind::Use, use_start, &[Some(use_path), items])?;
+            let use_node = if alias.is_some() {
+                self.node(SyntaxKind::Use, use_start, &[Some(use_path), items, alias])?
+            } else {
+                self.node(SyntaxKind::Use, use_start, &[Some(use_path), items])?
+            };
             self.append(uses, Some(use_node))?;
         }
         if self.tree.node(uses).children.is_empty() {

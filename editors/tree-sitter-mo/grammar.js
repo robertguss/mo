@@ -45,6 +45,7 @@ const SOFT_KEYWORDS = [
   'job',
   'wrap',
   'scope',
+  'as',
 ];
 
 module.exports = grammar({
@@ -129,6 +130,7 @@ module.exports = grammar({
     use_clause: $ => seq(
       'use',
       field('module', $.module_path),
+      optional(seq('as', field('alias', $.type_identifier))),
       optional(seq('{', commaSep1(choice($._identifier, $.type_identifier)), '}')),
       $._newline,
     ),

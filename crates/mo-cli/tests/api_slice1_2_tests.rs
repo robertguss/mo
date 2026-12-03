@@ -300,6 +300,71 @@ fn wait_for_writes(
 }
 
 #[test]
+fn watch_recovers_when_a_new_dependency_manifest_is_repaired() -> Result<(), Box<dyn Error>> {
+    let dir = temp_dir("watch-package")?;
+    let root = dir.join("app");
+    let data = dir.join("data");
+    let ready = dir.join("ready.json");
+    let log = dir.join("stderr.log");
+    fs::create_dir_all(&data)?;
+    fs::create_dir_all(root.join("old"))?;
+    fs::create_dir_all(root.join("new"))?;
+    for (folder, version) in [("old", "one"), ("new", "two")] {
+        fs::write(
+            root.join(folder).join("version.mo"),
+            format!("module Version\nexpose label\nfn label() : Text\n  \"{version}\"\nend\n"),
+        )?;
+    }
+    let project = |folder| format!("[dependencies]\nversion = {{ path = \"./{folder}\" }}\n");
+    let manifest = root.join("mo.toml");
+    let new_manifest = root.join("new/mo.toml");
+    fs::write(&manifest, project("old"))?;
+    fs::write(&new_manifest, "[not-a-section]\n")?;
+    let main = root.join("main.mo");
+    fs::write(
+        &main,
+        "module Main\nuse Version\napi\n  port 0\n  get \"/version\" version\nend\nfn version() : Text\n  Version.label()\nend\n",
+    )?;
+    let child = Command::new(mo_bin())
+        .arg("serve")
+        .arg(&main)
+        .args(["--port", "0", "--watch", "--data"])
+        .arg(&data)
+        .arg("--ready-file")
+        .arg(&ready)
+        .args(if cfg!(target_os = "linux") {
+            None
+        } else {
+            Some("--unconfined")
+        })
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&log)?)
+        .spawn()?;
+    let mut guard = ServerGuard { child, dir };
+    let port = wait_ready_port(&ready, &mut guard.child)?;
+    let version = || -> Result<Vec<u8>, Box<dyn Error>> {
+        let (status, _, body) = http_raw(port, "GET", "/version", &[], None)?;
+        assert_eq!(status, 200);
+        Ok(body)
+    };
+    assert_eq!(version()?, b"\"one\"");
+    fs::write(manifest, project("new"))?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !fs::read_to_string(&log)?.contains("error E1110") {
+        assert!(Instant::now() < deadline, "{}", fs::read_to_string(&log)?);
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert_eq!(version()?, b"\"one\"");
+    fs::write(new_manifest, "[package]\nname = \"version\"\n")?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while version()? != b"\"two\"" {
+        assert!(Instant::now() < deadline, "{}", fs::read_to_string(&log)?);
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    Ok(())
+}
+
+#[test]
 fn hot_reload_quiesces_adopts_migrates_and_rolls_back_without_lost_writes()
 -> Result<(), Box<dyn Error>> {
     let dir = temp_dir("quiesce-reload")?;

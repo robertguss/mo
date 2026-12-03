@@ -2115,28 +2115,25 @@ impl<'a> InferState<'a> {
             let own_mod = self.enclosing.module;
             let own_scope = self.interfaces.scope(own_mod);
             let pbytes = self.node_text(prefix);
-            let current = if let Some(ref own_name) = own_scope.name {
-                own_name.as_bytes() == pbytes
-            } else if let Some(hp) = self
-                .modules
-                .module(own_mod)
-                .syntax
-                .header
-                .as_ref()
-                .map(|h| h.path)
-            {
-                let hn = self.node(hp);
-                hn.children.len() == 1
-                    && hn.children[0].is_some_and(|c0| self.node_text(c0) == pbytes)
-            } else {
-                false
-            };
-            if current {
-                target_mod = Some(own_mod);
-            } else {
-                let (tm, al) = self.prefix_module(prefix);
+            let current = own_scope.name.as_deref().map(str::as_bytes) == Some(pbytes)
+                || self
+                    .modules
+                    .module(own_mod)
+                    .syntax
+                    .header
+                    .as_ref()
+                    .map(|h| h.path)
+                    .is_some_and(|hp| {
+                        let hn = self.node(hp);
+                        hn.children.len() == 1
+                            && hn.children[0].is_some_and(|c0| self.node_text(c0) == pbytes)
+                    });
+            let (tm, al) = self.prefix_module(prefix);
+            if al.is_some() || !current {
                 target_mod = tm;
                 alias = al;
+            } else {
+                target_mod = Some(own_mod);
             }
         }
         let mut api_index = None;

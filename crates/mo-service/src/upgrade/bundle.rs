@@ -141,29 +141,171 @@ pub(crate) fn bundle_from_loaded_program(
 
     let mut files: Vec<BundleFile> = Vec::new();
     let mut entry_rel = String::new();
-    for (idx, m) in set.modules.iter().enumerate() {
-        if m.library || m.name == "UpgradeOld" || m.name.starts_with("UpgradeOld.") {
-            continue;
+    if set.manifests.is_empty() {
+        for (idx, m) in set.modules.iter().enumerate() {
+            if m.library || m.name == "UpgradeOld" || m.name.starts_with("UpgradeOld.") {
+                continue;
+            }
+            let sf = sources.get(m.file)?;
+            let sf_path = sf.path_lossy();
+            let rel = relative_bundle_path(&entry_dir, Path::new(sf_path.as_ref()))?;
+            if !valid_bundle_path(&rel) {
+                let _ = diags.push(Diagnostic::new(
+                    ErrorCode::UpgradeBundleFormat,
+                    Span::NONE,
+                    format!("source file path `{rel}` cannot be stored in a bundle"),
+                ));
+                return None;
+            }
+            if idx == 0 {
+                entry_rel = rel.clone();
+            }
+            if !files.iter().any(|f| f.path == rel) {
+                files.push(BundleFile {
+                    path: rel,
+                    content: sf.bytes().to_vec(),
+                });
+            }
         }
-        let sf = sources.get(m.file)?;
-        let sf_path = sf.path_lossy();
-        let rel = relative_bundle_path(&entry_dir, Path::new(sf_path.as_ref()))?;
-        if !valid_bundle_path(&rel) {
-            let _ = diags.push(Diagnostic::new(
-                ErrorCode::UpgradeBundleFormat,
-                Span::NONE,
-                format!("source file path `{rel}` cannot be stored in a bundle"),
-            ));
-            return None;
+    } else {
+        let bundle_root =
+            PathBuf::from(String::from_utf8_lossy(&set.packages[0].real_dir).as_ref());
+        let mut pkg_virtual_dirs: Vec<String> = vec![String::new(); set.packages.len()];
+        pkg_virtual_dirs[0] = ".mo/bundle-root".to_string();
+        let mut used_packages = vec![false; set.packages.len()];
+        used_packages[0] = true;
+        for (p, dir_slot) in pkg_virtual_dirs.iter_mut().enumerate().skip(1) {
+            let slug_src = set.packages[p]
+                .name
+                .as_deref()
+                .unwrap_or(&set.packages[p].prefix);
+            let slug = sanitize_bundle_slug(slug_src);
+            *dir_slot = format!(".mo/bundle-deps/p{p}-{slug}");
         }
-        if idx == 0 {
-            entry_rel = rel.clone();
+
+        for (idx, m) in set.modules.iter().enumerate() {
+            if m.library || m.name == "UpgradeOld" || m.name.starts_with("UpgradeOld.") {
+                continue;
+            }
+            let sf = sources.get(m.file)?;
+            let sf_path = PathBuf::from(sf.path_lossy().as_ref());
+            let p = m.package.unwrap_or(0);
+            used_packages[p] = true;
+            let pkg_real = if p == 0 {
+                bundle_root.clone()
+            } else {
+                PathBuf::from(String::from_utf8_lossy(&set.packages[p].real_dir).as_ref())
+            };
+            let inner = relative_bundle_path(&pkg_real, &sf_path)?;
+            let rel = format!("{}/{inner}", pkg_virtual_dirs[p]);
+            if !valid_bundle_path(&rel) {
+                let _ = diags.push(Diagnostic::new(
+                    ErrorCode::UpgradeBundleFormat,
+                    Span::NONE,
+                    format!("source file path `{rel}` cannot be stored in a bundle"),
+                ));
+                return None;
+            }
+            if idx == 0 {
+                entry_rel = rel.clone();
+            }
+            if !files.iter().any(|f| f.path == rel) {
+                files.push(BundleFile {
+                    path: rel,
+                    content: sf.bytes().to_vec(),
+                });
+            }
         }
-        if !files.iter().any(|f| f.path == rel) {
-            files.push(BundleFile {
-                path: rel,
-                content: sf.bytes().to_vec(),
-            });
+
+        let source_packages = used_packages.clone();
+        // A reachable source package may get an import or grant through a
+        // manifest-only package. Retain those edges even without a source file.
+        loop {
+            let mut changed = false;
+            for (p, pkg) in set.packages.iter().enumerate() {
+                if !used_packages[p] && pkg.deps.iter().any(|dep| used_packages[dep.target]) {
+                    used_packages[p] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for (p, pkg) in set.packages.iter().enumerate() {
+            if !used_packages[p] {
+                continue;
+            }
+            let mut toml_text = String::new();
+            if p != 0 || pkg.name.is_some() {
+                toml_text.push_str("[package]\n");
+                if let Some(ref name) = pkg.name {
+                    toml_text.push_str("name = \"");
+                    push_toml_escaped(&mut toml_text, name);
+                    toml_text.push_str("\"\n");
+                }
+                if let Some(ref version) = pkg.version {
+                    toml_text.push_str("version = \"");
+                    push_toml_escaped(&mut toml_text, version);
+                    toml_text.push_str("\"\n");
+                }
+                if p != 0 {
+                    toml_text.push_str("bundle-prefix = \"");
+                    push_toml_escaped(&mut toml_text, &pkg.prefix);
+                    toml_text.push_str("\"\n");
+                    if let Some(allow) = &pkg.allow {
+                        toml_text.push_str("bundle-allow = \"");
+                        push_toml_escaped(&mut toml_text, &allow.join(","));
+                        toml_text.push_str("\"\n");
+                    }
+                }
+            }
+            if pkg.deps.iter().any(|dep| used_packages[dep.target]) {
+                toml_text.push_str("[dependencies]\n");
+                for dep in pkg.deps.iter().filter(|dep| used_packages[dep.target]) {
+                    let target_dir = &pkg_virtual_dirs[dep.target];
+                    let tail = target_dir.strip_prefix(".mo/bundle-deps/")?;
+                    let rel_path = if p == 0 {
+                        format!("../bundle-deps/{tail}")
+                    } else {
+                        format!("../{tail}")
+                    };
+                    toml_text.push_str(&dep.key);
+                    toml_text.push_str(" = { path = \"");
+                    push_toml_escaped(&mut toml_text, &rel_path);
+                    toml_text.push('"');
+                    if source_packages[dep.target]
+                        && let Some(ref src_rel) = set.packages[dep.target].src
+                    {
+                        toml_text.push_str(", src = \"");
+                        push_toml_escaped(&mut toml_text, src_rel);
+                        toml_text.push('"');
+                    }
+                    if let Some(ref allow) = dep.allow {
+                        toml_text.push_str(", allow = [");
+                        for (ci, cap) in allow.iter().enumerate() {
+                            if ci > 0 {
+                                toml_text.push_str(", ");
+                            }
+                            toml_text.push('"');
+                            push_toml_escaped(&mut toml_text, cap);
+                            toml_text.push('"');
+                        }
+                        toml_text.push(']');
+                    }
+                    toml_text.push_str(" }\n");
+                }
+            }
+            let manifest_path = format!("{}/mo.toml", pkg_virtual_dirs[p]);
+            if !valid_bundle_path(&manifest_path) {
+                return None;
+            }
+            if !files.iter().any(|f| f.path == manifest_path) {
+                files.push(BundleFile {
+                    path: manifest_path,
+                    content: toml_text.into_bytes(),
+                });
+            }
         }
     }
 
@@ -178,6 +320,34 @@ pub(crate) fn bundle_from_loaded_program(
         ));
         None
     })
+}
+
+fn sanitize_bundle_slug(raw: &str) -> String {
+    let s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(32)
+        .collect();
+    if s.is_empty() { "dep".to_string() } else { s }
+}
+
+fn push_toml_escaped(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
 }
 
 fn relative_bundle_path(base: &Path, path: &Path) -> Option<String> {

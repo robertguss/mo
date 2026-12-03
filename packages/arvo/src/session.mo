@@ -1,6 +1,6 @@
 ## AES-256-GCM encrypted session cookies backed by revocable `arvo_sessions` rows in SQLite.
 ## Raw tokens never touch disk: SQLite stores only `Crypto.sha256(raw_token).to_hex`.
-module Arvo.Session
+module Session
 expose Session(..),
 SessionConfig(..),
 SessionError(..),
@@ -16,7 +16,7 @@ prune_expired,
 attach_cookie,
 clear_cookie
 use Api
-use Arvo.Cookie
+use Cookie
 use Crypto
 
 default_ttl_seconds = 1209600

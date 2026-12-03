@@ -1,6 +1,6 @@
 ## App-level authentication helpers: email normalization and constant-time allowlist checks,
 ## scrypt password hashing/verification, dual-cookie login/logout responses, and CSRF guards.
-module Arvo.Auth
+module Auth
 expose normalize_email,
 email_allowed?,
 hash_password,
@@ -9,8 +9,8 @@ login_response,
 logout_response,
 require_csrf
 use Api
-use Arvo.Csrf
-use Arvo.Session
+use Csrf
+use Session
 use Crypto
 
 ## Trims leading/trailing whitespace and lowercases ASCII letters in `email`.

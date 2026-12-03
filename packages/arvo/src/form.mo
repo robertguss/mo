@@ -1,5 +1,5 @@
 ## Bounded `application/x-www-form-urlencoded` and `multipart/form-data` request body parsers.
-module Arvo.Form
+module Form
 expose FormError(..),
 UploadedFile(..),
 MultipartForm(..),

@@ -1155,12 +1155,26 @@ impl<'a> InferState<'a> {
         }
         let Some((sym_ref, count)) = def else {
             if let Some(pref) = prefix {
-                let pbytes = self.node_text(pref);
+                let scope = self.interfaces.scope(self.enclosing.module);
+                let alias = self.find_alias_idx(scope, pref);
+                let pbytes = if let Some(idx) = alias {
+                    let target = self.interfaces.scope(scope.aliases[idx].module);
+                    if target.library {
+                        target.name.as_deref().unwrap_or("").as_bytes()
+                    } else {
+                        b""
+                    }
+                } else {
+                    self.node_text(pref)
+                };
                 let nbytes = self.node_text(node);
                 let found_nat = self.signatures.native.iter().position(|nat| {
                     nat.module.as_bytes() == pbytes && nat.name.as_bytes() == nbytes
                 });
                 if let Some(idx) = found_nat {
+                    if !self.use_alias(alias, node) {
+                        return InferValue::none();
+                    }
                     return self.native_identifier(NativeSigId(idx as u32));
                 }
             }

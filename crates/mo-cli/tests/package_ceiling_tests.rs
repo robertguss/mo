@@ -28,8 +28,115 @@ fn check(dir: &Path) -> Result<(Option<i32>, String), Box<dyn Error>> {
     Ok((out.status.code(), String::from_utf8(out.stderr)?))
 }
 
+fn run(dir: &Path) -> Result<(Option<i32>, String, String), Box<dyn Error>> {
+    let out = Command::new(env!("CARGO_BIN_EXE_mo"))
+        .arg("run")
+        .arg(dir.join("main.mo"))
+        .output()?;
+    Ok((
+        out.status.code(),
+        String::from_utf8(out.stdout)?,
+        String::from_utf8(out.stderr)?,
+    ))
+}
+
 const MAIN: &str =
     "module Main\nuse Outer\n\nfn main(console: Console)\n  console.print(Outer.name())\nend\n";
+
+#[test]
+fn bundle_keeps_nested_package_ceilings_and_module_identities() -> Result<(), Box<dyn Error>> {
+    use mo_base::{DiagBag, SourceMap};
+    use mo_service::upgrade::bundle::{bundle_from_path_opts, check_bundle_program};
+
+    let inner = "module Inner\nexpose greet, own\nfn greet() : Text\n  \"inner\"\nend\nfn own(_clock: Clock) : Int\n  0\nend\n";
+    let dir = project(
+        "bundle",
+        &[
+            (
+                "mo.toml",
+                "[dependencies]\nouter = { path = \"./outer\", src = \"src\", allow = [\"Clock\"] }\ninner = { path = \"./outer/inner\" }\nother = { path = \"./other\" }\n",
+            ),
+            (
+                "lib/main.mo",
+                "module Main\nuse Inner as First\nuse Other.Inner as Second\nfn main(console: Console)\n  console.print(\"#{First.greet()}#{Second.greet()}\")\nend\n",
+            ),
+            (
+                "outer/mo.toml",
+                "[dependencies]\ninner = { path = \"./inner\" }\n",
+            ),
+            ("outer/src/unused.mo", "module Unused\n"),
+            ("outer/inner/mo.toml", "[package]\nname = \"same\"\n"),
+            ("outer/inner/inner.mo", inner),
+            ("other/mo.toml", "[package]\nname = \"same\"\n"),
+            (
+                "other/inner.mo",
+                "module Inner\nexpose greet\nfn greet() : Text\n  \"other\"\nend\n",
+            ),
+        ],
+    )?;
+    let entry = dir.join("lib/main.mo");
+    let path = entry.to_str().ok_or("non-UTF-8 test directory")?.as_bytes();
+    let make_bundle = || {
+        let mut diags = DiagBag::new();
+        bundle_from_path_opts(path, None, false, false, &mut diags, &mut SourceMap::new())
+            .map(|(bytes, _)| bytes)
+            .ok_or_else(|| format!("bundle serialization failed: {:?}", diags.items()))
+    };
+    let mut disk_diags = DiagBag::new();
+    let disk = mo_check::load_program_bytes(
+        &mut SourceMap::new(),
+        path,
+        &mo_check::LoadOptions::default(),
+        &mut disk_diags,
+    )
+    .ok_or_else(|| format!("disk load failed: {:?}", disk_diags.items()))?;
+    let mut bundle_diags = DiagBag::new();
+    let bundle = check_bundle_program(
+        &make_bundle()?,
+        None,
+        None,
+        None,
+        None,
+        &mut bundle_diags,
+        &mut SourceMap::new(),
+    )
+    .ok_or_else(|| format!("bundle check failed: {:?}", bundle_diags.items()))?;
+    let names = |set: &mo_check::load::ModuleSet| {
+        set.modules
+            .iter()
+            .filter(|m| m.is_dependency())
+            .map(|m| m.name.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(names(&disk), names(&bundle.program.modules));
+    assert_eq!(names(&disk).len(), 2);
+    fs::write(
+        dir.join("outer/inner/inner.mo"),
+        inner.replace("Clock", "Console"),
+    )?;
+    let mut denied = DiagBag::new();
+    assert!(
+        check_bundle_program(
+            &make_bundle()?,
+            None,
+            None,
+            None,
+            None,
+            &mut denied,
+            &mut SourceMap::new(),
+        )
+        .is_none()
+    );
+    assert!(
+        denied
+            .items()
+            .iter()
+            .any(|d| d.code == mo_def::ErrorCode::CapabilityCeiling),
+        "{:?}",
+        denied.items()
+    );
+    Ok(())
+}
 
 #[test]
 fn a_listed_capability_covers_the_handles_only_it_can_open() -> Result<(), Box<dyn Error>> {
@@ -193,19 +300,54 @@ fn no_other_package_widens_or_shadows_what_the_entry_program_declares() -> Resul
 
     fs::write(
         dir.join("main.mo"),
-        "module Main\nuse Side\nuse Util\n\nfn main(console: Console)\n  console.print(\"#{Side.name()} #{Util.name()}\")\nend\n",
+        "module Main\nuse Side\nuse Util\nuse Side.Util as SideUtil\n\nfn main(console: Console)\n  console.print(\"#{Side.name()} #{Util.name()} #{SideUtil.name()}\")\nend\n",
     )?;
     fs::write(
         dir.join("outer/outer.mo"),
         "module Outer\nexpose name\n\nfn name() : Text\n  \"outer\"\nend\n",
     )?;
-    let (status, stderr) = check(&dir)?;
-    assert_eq!(status, Some(1), "{stderr}");
-    assert!(
-        stderr.contains("error E1110")
-            && stderr.contains("two packages have a module of the same name"),
-        "{stderr}"
+    let (status, stdout, stderr) = run(&dir)?;
+    assert_eq!(
+        (status, stdout.as_str()),
+        (Some(0), "theirs ours theirs\n"),
+        "two packages with same-named Util must coexist cleanly under namespaces and aliases: {stderr}"
     );
+    Ok(())
+}
+
+#[test]
+fn two_dependencies_with_same_module_name_coexist_with_aliases() -> Result<(), Box<dyn Error>> {
+    let dir = project(
+        "same-utils",
+        &[
+            (
+                "mo.toml",
+                "[package]\nname = \"app\"\n\n[dependencies]\npkg-a = { path = \"./pkg-a\" }\npkg-b = { path = \"./pkg-b\" }\n",
+            ),
+            (
+                "pkg-a/mo.toml",
+                "[package]\nname = \"pkg-a\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "pkg-a/src/utils.mo",
+                "module Utils\nexpose tag\n\nfn tag() : Text\n  \"A\"\nend\n",
+            ),
+            (
+                "pkg-b/mo.toml",
+                "[package]\nname = \"pkg-b\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "pkg-b/src/utils.mo",
+                "module Utils\nexpose tag\n\nfn tag() : Text\n  \"B\"\nend\n",
+            ),
+            (
+                "main.mo",
+                "module Main\nuse PkgA.Utils as UtilsA\nuse PkgB.Utils as UtilsB\n\nfn main(console: Console)\n  console.print(\"#{UtilsA.tag()}+#{UtilsB.tag()}\")\nend\n",
+            ),
+        ],
+    )?;
+    let (status, stdout, stderr) = run(&dir)?;
+    assert_eq!((status, stdout.as_str()), (Some(0), "A+B\n"), "{stderr}");
     Ok(())
 }
 

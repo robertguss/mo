@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use mo_base::{DiagBag, SourceMap};
+use mo_check::{LoadOptions, load_bundle_with_library};
 use mo_def::ErrorCode;
 use mo_syntax::{SyntaxKind, parse_module};
 
@@ -85,9 +86,41 @@ fn module_name_from_syntax(p: &mo_syntax::ModuleSyntax) -> String {
 
 fn inspect_bundle_actor_records(bundle_bytes: &[u8]) -> Option<(bool, Vec<(String, String)>)> {
     let parsed = read_bundle(bundle_bytes)?;
+    if parsed
+        .files
+        .iter()
+        .any(|f| f.path == "mo.toml" || f.path.ends_with("/mo.toml"))
+    {
+        let mut sources = SourceMap::new();
+        for f in parsed
+            .files
+            .iter()
+            .filter(|f| f.path == parsed.entry)
+            .chain(parsed.files.iter().filter(|f| f.path != parsed.entry))
+        {
+            sources
+                .add_bytes(f.path.as_bytes().to_vec(), f.content.clone())
+                .ok()?;
+        }
+        let opts = LoadOptions {
+            upgrade: true,
+            ..LoadOptions::default()
+        };
+        let set = load_bundle_with_library(&mut sources, &opts, &mut DiagBag::new())?;
+        let mut actors = Vec::new();
+        let mut entry_has_api = false;
+        for (i, m) in set.modules.iter().enumerate().filter(|(_, m)| !m.library) {
+            let api = inspect_actor_syntax(&m.syntax, &m.name, &mut actors);
+            entry_has_api |= i == 0 && api;
+        }
+        return Some((entry_has_api, actors));
+    }
     let mut actors = Vec::new();
     let mut entry_has_api = false;
     for f in &parsed.files {
+        if f.path == "mo.lock" || f.path.ends_with("/mo.lock") {
+            continue;
+        }
         let mut sources = SourceMap::new();
         let Ok(fid) = sources.add_bytes(f.path.as_bytes().to_vec(), f.content.clone()) else {
             continue;
@@ -96,30 +129,36 @@ fn inspect_bundle_actor_records(bundle_bytes: &[u8]) -> Option<(bool, Vec<(Strin
         let Some(p) = parse_module(&sources, fid, &mut diags) else {
             continue;
         };
-        let root = p.tree.node(p.root);
-        let mod_name = module_name_from_syntax(&p);
-        let Some(items_id) = root.children.get(1).copied().flatten() else {
-            continue;
-        };
-        let is_entry = f.path == parsed.entry;
-        for ch in &p.tree.node(items_id).children {
-            let Some(item) = *ch else {
-                continue;
-            };
-            let node = p.tree.node(item);
-            if node.kind == SyntaxKind::Api && is_entry {
-                entry_has_api = true;
-            } else if node.kind == SyntaxKind::Actor
-                && node.children.get(2).copied().flatten().is_some()
-                && let Some(name_nid) = node.children.first().copied().flatten()
-                && let Some(name_bytes) = p.tree.node_text(name_nid)
-                && let Ok(name) = std::str::from_utf8(name_bytes)
-            {
-                actors.push((mod_name.clone(), name.to_string()));
-            }
-        }
+        let api = inspect_actor_syntax(&p, &module_name_from_syntax(&p), &mut actors);
+        entry_has_api |= f.path == parsed.entry && api;
     }
     Some((entry_has_api, actors))
+}
+
+fn inspect_actor_syntax(
+    p: &mo_syntax::ModuleSyntax,
+    module: &str,
+    actors: &mut Vec<(String, String)>,
+) -> bool {
+    let root = p.tree.node(p.root);
+    let Some(items) = root.children.get(1).copied().flatten() else {
+        return false;
+    };
+    let mut api = false;
+    for &item in p.tree.node(items).children.iter().flatten() {
+        let node = p.tree.node(item);
+        if node.kind == SyntaxKind::Api {
+            api = true;
+        } else if node.kind == SyntaxKind::Actor
+            && node.children.get(2).copied().flatten().is_some()
+            && let Some(name) = node.children.first().copied().flatten()
+            && let Some(bytes) = p.tree.node_text(name)
+            && let Ok(name) = std::str::from_utf8(bytes)
+        {
+            actors.push((module.to_string(), name.to_string()));
+        }
+    }
+    api
 }
 
 /// Extracts the declared `durable actor Name` names (and whether the entry module declares an

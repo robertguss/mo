@@ -55,6 +55,32 @@ fn bundle_codec_roundtrip_and_rejections() {
 }
 
 #[test]
+fn bundle_manifests_do_not_consume_source_file_slots() {
+    let source = |i| BundleFile {
+        path: format!("source{i}.mo"),
+        content: b"module Main\n".to_vec(),
+    };
+    let manifest = |i| BundleFile {
+        path: format!("package{i}/mo.toml"),
+        content: Vec::new(),
+    };
+    let files: Vec<_> = (0..64).map(source).chain((0..65).map(manifest)).collect();
+    let (wire, _) = write_bundle("source0.mo", &files).expect("sources plus manifests fit");
+    assert_eq!(
+        read_bundle(&wire)
+            .expect("read the full bundle")
+            .files
+            .len(),
+        129
+    );
+    for extra in [source(64), manifest(65)] {
+        let mut too_many = files.clone();
+        too_many.push(extra);
+        assert!(write_bundle("source0.mo", &too_many).is_none());
+    }
+}
+
+#[test]
 fn compile_metadata_and_context_roundtrip() {
     let meta = CompileMetadata {
         token: "APP_TOKEN".to_string(),

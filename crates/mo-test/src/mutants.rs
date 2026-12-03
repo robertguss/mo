@@ -352,7 +352,8 @@ impl Walker<'_> {
 #[must_use]
 pub fn module_tested(program: &CheckedProgram, module: ModuleId) -> bool {
     let idx = module.index();
-    idx == 0 || (!program.modules.modules[idx].library && !program.modules.modules[idx].dependency)
+    idx == 0
+        || (!program.modules.modules[idx].library && !program.modules.modules[idx].is_dependency())
 }
 
 /// Lists all candidate mutants across tested functions in module+source order (`mo_list_mutants`).

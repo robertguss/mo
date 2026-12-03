@@ -260,7 +260,7 @@ pub fn select_tests(
             CheckedSpecKind::Promise => ObservationKind::Promise,
         };
         let m = program.modules.module(spec.module);
-        if spec.module.0 != 0 && (m.library || m.dependency) {
+        if spec.module.0 != 0 && (m.library || m.is_dependency()) {
             continue;
         }
         let Some(full) = format_spec_name(program, spec, kind, &mut work) else {

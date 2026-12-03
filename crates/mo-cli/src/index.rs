@@ -297,7 +297,8 @@ pub(crate) fn render_program_index(prog: &CheckedProgram, sources: &SourceMap) -
         let _ = write!(
             out,
             ",\"library\":{},\"dependency\":{}",
-            m.library, m.dependency
+            m.library,
+            m.is_dependency()
         );
 
         let uses: Vec<String> = m

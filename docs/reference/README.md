@@ -1022,11 +1022,14 @@ an `Order`, every `Order` has passed `place`'s checks.
 ### 10.3 use
 
 `use Shop.Catalog` lets this module write `Catalog.find(...)` and
-`Catalog.Item`. `use Shop.Money{Money, add}` also brings those names in
-unqualified, and a choice type's exposed cases come with it. A module may
+`Catalog.Item`. `use Shop.Catalog as Cat` binds the module prefix locally under
+the alias `Cat` (`Cat.find(...)`, `Cat.Item`). `use Shop.Money{Money, add}` also
+brings those names in unqualified, and a choice type's exposed cases come with
+it. If you combine a list and an alias, using a listed name does not count as
+using the alias. `ApiTest` is reserved for API tests, not an import alias. A module may
 declare a type with its own name, as the module `Account` declares `Account`:
 `Account.open(...)` calls the module's function, and `Account` in a type is the
-type. There are no wildcards and no aliases. A clash between names is an error that suggests the
+type. There are no wildcards. A clash between names or aliases is an error that suggests the
 qualified form, and so is a cycle of modules that use each other. The
 library's `Command`, `Crypto`, `Date`, `Http`, `Json` and `Unicode16` modules are used the same way. Every
 library module reserves its name, so a program can't declare a module named
@@ -1036,14 +1039,17 @@ library module reserves its name, so a program can't declare a module named
 to report its retirement, E0099). When a `mo.toml` manifest sits in
 the entry module's folder or an ancestor folder (with `[package]` `name = "..."`
 and optional `[dependencies]` entries `pkg = { path = "../dir" }` with optional
-`src = "..."`), `use` resolves a module first under the importing package's
-root, then across declared path dependencies (`<dir>/src`, `<dir>/lib` and
-`<dir>`, rejecting malformed manifests, missing folders, dependency cycles or
-ambiguous duplicate modules with E1110), and finally in the built-in library.
+`src = "..."`), module names are scoped per package (`(PackageId, LocalName)`):
+`use` resolves first in the built-in library, then inside the importing package's
+own roots, and finally across that package's declared `[dependencies]`. In a
+qualified import, the capitalized dependency key selects the package: `use PkgA.Utils`
+looks for `Utils` inside `pkg-a`. Distinct packages can expose modules with the
+same local name; bind them as distinct aliases, for example
+`use PkgA.Utils as AUtils` and `use PkgB.Utils as BUtils`. Malformed manifests,
+missing folders, dependency cycles, ambiguous imports and undeclared transitive
+imports are E1110.
 A module file belongs to the innermost package whose folder holds it, so a file inside a
-dependency's folder is never read as the importing package's own. A package may use only its own
-modules and those of the dependencies its own `mo.toml` declares, and a module name that two
-packages both have is an E1110.
+dependency's folder is never read as the importing package's own.
 
 A dependency entry may also carry `allow`, a list of capability type names (section 11):
 `pkg = { path = "../dir", allow = ["Files", "Clock"] }`, or `allow = []` for none. It is a
@@ -1066,18 +1072,25 @@ call a function it is handed and pass it a value of a type parameter, which it c
 inspect; it may `stop` the program (8.4); and it may declare actors of its own (11.7), whose
 state the runtime saves under `--data` when an actor is durable.
 
-A dependency may instead name a git repository: `pkg = { git = "https://host/owner/pkg", rev = "v1.2.0" }`.
-`git` is an `https://`, `ssh://` or `file://` address and `rev` is a tag, a branch or a full
-commit id;
-`src` and `allow` apply as they do to a path. `mo deps` fetches every git dependency, and those
-that the fetched packages declare, into `.mo/deps/` beside the entry program's `mo.toml`, and
-records each one's commit and the SHA-256 of its files in `mo.lock`. Checking and running a
-program never use the network. They read `.mo/deps/`, and a git dependency that has not been
-fetched, or whose files differ from what `mo.lock` records, is an E1110. `mo deps` refuses a
-`rev` whose files are no longer those in `mo.lock`, and `mo deps --update` fetches every
-dependency again and writes `mo.lock` anew. A path dependency declared by a fetched package
-must stay inside that package's folder, and `mo deps` refuses a package that holds a symbolic
-link.
+A dependency may instead name a git repository with either an exact revision or a strict
+`X.Y.Z` semantic version: `pkg = { git = "https://host/owner/pkg", version = "1.2.0" }` or
+`pkg = { git = "https://host/owner/pkg", rev = "v1.2.0" }`, with optional `subdir = "packages/..."`
+to extract a single monorepo subfolder. `git` is an `https://`, `ssh://` or `file://` address,
+`version` resolves tags `<subdir>/vX.Y.Z`, `<subdir>/X.Y.Z`, `vX.Y.Z` or `X.Y.Z`, and `rev` is a tag,
+a branch or a full commit id; `src` and `allow` apply as they do to a path. `mo deps` runs
+Go-style Minimal Version Selection (MVS), picking the highest requested version in each compatible
+SemVer stream (one stream per major version, or per minor version before 1.0)
+without floating to newer unrequested upstream tags, refusing incompatible streams
+with E1110 unless explicitly aliased side-by-side in the root `mo.toml`, honoring root `path` and `rev`
+overrides, unifying identical resolved dependencies so types match across diamonds, pruning stale
+`.mo/deps/` entries, and recording `subdir`, `version` or `rev`, commit id and tree SHA-256 in `mo.lock`.
+Checking and running a program never use the network. They read `.mo/deps/`, and a git dependency that
+has not been fetched, or whose files differ from what `mo.lock` records, is an E1110.
+`mo deps` reuses valid cached files without checking remote refs. When it must
+fetch a locked dependency again, it refuses a moved ref or a checksum mismatch.
+`mo deps --update` fetches again and writes `mo.lock` anew.
+A path dependency declared by a fetched package must stay inside that package's folder,
+and `mo deps` refuses a package or `subdir` that traverses or holds a symbolic link.
 
 ### 10.4 Constants
 
@@ -1916,7 +1929,7 @@ pushes a typed live upgrade (with optional `--actor NAME`, `--base DIGEST` and `
 to a running durable actor.
 `mo fetch --admin-socket PATH [--actor NAME] --export state|failure ID --out FILE`,
 run on the same host, saves an export of the state or of one retained failure
-over the admin socket to a new private file. `mo format` and `mo fix` rewrite the files they are given, and `mo format --stdin` formats standard input to standard output. `mo deps [--update]` fetches and locks git dependencies into `.mo/deps` and `mo.lock` (section 10.3), `mo mcp` runs the stdio MCP tool server for coding agents, and `mo lsp` runs the stdio Language Server Protocol server for editors.
+over the admin socket to a new private file. `mo format` and `mo fix` rewrite the files they are given, and `mo format --stdin` formats standard input to standard output. `mo deps [--update]` fetches and locks git dependencies (including SemVer MVS `version` requirements and `subdir` monorepo subpackages) into `.mo/deps` and `mo.lock` (section 10.3), `mo mcp` runs the stdio MCP tool server for coding agents, and `mo lsp` runs the stdio Language Server Protocol server for editors.
 `mo guide` needs no file. It prints a short guide for agents writing Mo,
 matched to the installed version: how to work with the `mo` command, a small
 complete program with its tests, and when a task is done. `mo guide
@@ -2663,19 +2676,19 @@ by `--admin-socket`, `/__mo` and `mo rewind`: `InspectView` (`Summary(text: Text
 encoded via `Inspect.to_json(view: InspectView) : Json` and
 `Inspect.render_json(view: InspectView) : Text`.
 
-The embedded Arvo web-framework modules are separate from the core API above:
-[Arvo.Audit](../../lib/arvo/audit.mo),
-[Arvo.Auth](../../lib/arvo/auth.mo),
-[Arvo.Changeset](../../lib/arvo/changeset.mo),
-[Arvo.Cookie](../../lib/arvo/cookie.mo),
-[Arvo.Csrf](../../lib/arvo/csrf.mo),
-[Arvo.Flash](../../lib/arvo/flash.mo),
-[Arvo.Form](../../lib/arvo/form.mo),
-[Arvo.Inertia](../../lib/arvo/inertia.mo),
-[Arvo.Jobs](../../lib/arvo/jobs.mo),
-[Arvo.Migrations](../../lib/arvo/migrations.mo),
-[Arvo.Session](../../lib/arvo/session.mo),
-[Arvo.WebTest](../../lib/arvo/web-test.mo).
+The first-party Arvo web framework is a separate package, not part of the embedded standard library:
+[Arvo.Audit](../../packages/arvo/src/audit.mo),
+[Arvo.Auth](../../packages/arvo/src/auth.mo),
+[Arvo.Changeset](../../packages/arvo/src/changeset.mo),
+[Arvo.Cookie](../../packages/arvo/src/cookie.mo),
+[Arvo.Csrf](../../packages/arvo/src/csrf.mo),
+[Arvo.Flash](../../packages/arvo/src/flash.mo),
+[Arvo.Form](../../packages/arvo/src/form.mo),
+[Arvo.Inertia](../../packages/arvo/src/inertia.mo),
+[Arvo.Jobs](../../packages/arvo/src/jobs.mo),
+[Arvo.Migrations](../../packages/arvo/src/migrations.mo),
+[Arvo.Session](../../packages/arvo/src/session.mo),
+[Arvo.WebTest](../../packages/arvo/src/web-test.mo).
 
 ## 15. What comes later
 
@@ -2719,7 +2732,7 @@ Sections 11.5, 11.6 and 11.7 fix the order and number of `api` and `actor` claus
 ```text
 module      = "module" Path NL ("expose" exposed ("," exposed)* NL)? use* item*
 exposed     = name | Name | Name "(" ".." ")"
-use         = "use" Path ("{" (name | Name) ("," (name | Name))* "}")? NL
+use         = "use" Path ("as" Name)? ("{" (name | Name) ("," (name | Name))* "}")? NL
 item        = function | struct | enum | test | actor | api | name "=" expr NL
 actor       = "durable"? "actor" Name NL ("state" type "=" expr NL | "calls" name ("," name)* NL | "every" expr name NL | promise)* "end" NL
 api         = "api" NL api-clause* "end" NL

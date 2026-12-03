@@ -1,6 +1,6 @@
 ## Durable SQLite-backed background job queue (`arvo_jobs`) with transactional enqueue,
 ## atomic `BEGIN IMMEDIATE` claiming, exponential backoff retries, and stale-lock recovery.
-module Arvo.Jobs
+module Jobs
 expose JobRecord(..),
 JobError(..),
 schema_sql,
@@ -14,7 +14,7 @@ fail_or_retry,
 requeue_stale_running,
 list_recent,
 drain_once
-use Arvo.Audit
+use Audit
 use Json
 
 default_queue = "default"

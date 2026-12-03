@@ -12,7 +12,8 @@ use mo_base::{
 };
 use mo_check::{
     CheckedBody, CheckedPatternId, CheckedProgram, CheckedSpecKind, ConstructorRef, LibraryMode,
-    LoadOptions, ModuleId, SourceTypeKind, SymRef, TypeId, check_program, load_bundle_with_library,
+    LoadOptions, ModuleId, SourceTypeKind, SymRef, TypeId, check_program,
+    load_bundle_with_template,
 };
 use mo_def::ErrorCode;
 use mo_def::limits::{
@@ -265,19 +266,32 @@ fn apply_replacement(
     wrong_sources: &SourceMap,
     replacement: &ModuleSyntax,
 ) -> Option<SourceMap> {
-    let mut target_module = None;
-    for (idx, m) in program.modules.modules.iter().enumerate() {
-        if !m.library
-            && module_named(
-                &replacement.tree,
-                replacement.header.as_ref().map(|h| h.path),
-                &m.name,
-            )
-        {
-            target_module = Some(idx);
-            break;
+    let named = |name: &str| {
+        module_named(
+            &replacement.tree,
+            replacement.header.as_ref().map(|h| h.path),
+            name,
+        )
+    };
+    let modules = program
+        .modules
+        .modules
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| !m.library);
+    let observed = modules.clone().find(|(_, m)| named(&m.name));
+    let target_module = if let Some((idx, _)) = observed {
+        Some(idx)
+    } else {
+        let mut matches = modules.filter(|(_, m)| named(&m.local_name));
+        let first = matches.next();
+        if matches.next().is_some() {
+            v.reason =
+                truncate_reason("its module header is ambiguous; use its package-qualified name");
+            return None;
         }
-    }
+        first.map(|(idx, _)| idx)
+    };
     let Some(module_idx) = target_module else {
         v.reason = truncate_reason("its module header names none of the program's modules");
         return None;
@@ -910,9 +924,14 @@ fn measure_one(
         upgrade: false,
         syntax_arena_limit: MO_CLI_CHECK_SIZE as usize,
     };
-    let checked = load_bundle_with_library(&mut replaced_sources, &load_opts, &mut diags)
-        .filter(|_| !diags.has_any())
-        .and_then(|set| check_program(Some(&replaced_sources), set, &mut diags));
+    let checked = load_bundle_with_template(
+        &mut replaced_sources,
+        Some(&program.modules),
+        &load_opts,
+        &mut diags,
+    )
+    .filter(|_| !diags.has_any())
+    .and_then(|set| check_program(Some(&replaced_sources), set, &mut diags));
     let Some(checked) = checked.filter(|_| !diags.has_any()) else {
         if let Some(first) = diags.items().first() {
             let formatted = format!("E{:04}: {}", first.code.number(), first.message);

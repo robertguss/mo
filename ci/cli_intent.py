@@ -417,6 +417,28 @@ def diff_command(binary):
         git_items = records(run(binary, ["diff", "--json", str(tracked)], 0), "diff")
         assert next(r for r in git_items if r["record"] == "diff")["contracts"]["passed"] == 3, git_items
 
+        # Contract source uses the old alias; the new program imports the same module
+        # under a different name. Run the contract rather than reporting a changed signature.
+        for side in (old_dir, new_dir):
+            (side / "bounds.mo").write_text(
+                "module Bounds\nexpose cap\nfn cap(n: Int) : Int\n  if n > 10: 10 else: n\nend\n"
+            )
+        old.write_text(
+            "module Main\nexpose clamp\nuse Bounds as OldBounds\n"
+            "fn clamp(n: Int) : Int\n"
+            "  promise\n    result <= OldBounds.cap(n)\n  end\n"
+            "  OldBounds.cap(n)\nend\n"
+        )
+        new.write_text(
+            "module Main\nexpose clamp\nuse Bounds as NewBounds\n"
+            "fn clamp(n: Int) : Int\n  NewBounds.cap(n)\nend\n"
+        )
+        same = records(run(binary, ["diff", "--json", str(old), str(new)], 0), "diff")
+        assert next(r for r in same if r["record"] == "diff")["contracts"]["passed"] == 1, same
+        new.write_text(new.read_text().replace("NewBounds.cap(n)\n", "NewBounds.cap(n) + 1\n"))
+        broken_alias = records(run(binary, ["diff", "--json", str(old), str(new)], 1), "diff")
+        assert next(r for r in broken_alias if r["record"] == "diff")["contracts"]["failed"] == 1, broken_alias
+
 
 def fix_command(binary):
     """`mo fix` applies every fix offered alone, checks again, and reports what is left (MO-48)."""

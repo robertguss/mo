@@ -22,4 +22,4 @@ Thirteen sample programs covering the Language Reference, plus the full-stack Ar
 
 ## Full-stack web starter
 
-- **[`arvo-starter/`](arvo-starter/README.md)** — Complete full-stack web application built with Mo's declarative `api` server, the pure-Mo [Arvo](../docs/arvo.md) web framework (`lib/arvo/`), SQLite WAL, and Inertia v2 + React 19 + TypeScript + Tailwind CSS v4 + Vite, with zero-socket end-to-end tests (`mo test examples/arvo-starter/main.mo`).
+- **[`arvo-starter/`](arvo-starter/README.md)** — Complete full-stack web application built with Mo's declarative `api` server, the pure-Mo [Arvo](../docs/arvo.md) web framework (`packages/arvo/`), SQLite WAL, and Inertia v2 + React 19 + TypeScript + Tailwind CSS v4 + Vite, with zero-socket end-to-end tests (`mo test examples/arvo-starter/main.mo`).

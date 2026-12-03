@@ -68,7 +68,8 @@ crates/
   mo-cli/       Unified `mo` CLI (20 commands, embedded docs & lib/), plus test helper binaries
   mo-fe/        Thin differential driver (Core execution, format, and check verification against Bison and Lean)
 
-lib/            Standard library written in Mo (embedded into `mo`), including `lib/arvo/` web framework
+lib/            Standard library written in Mo (embedded into `mo`)
+packages/       First-party Mo packages with `mo.toml` manifests (including `packages/arvo/`)
 runtime/        Embedded Mo HTTP/MCP protocol and operator-view modules compiled into `mo-service`
 grammar/        Executable Bison LR(1) grammar (`mo.y`) proving syntactic unambiguity
 formal/         Lean 4 formalization of Mo Core, type-safety proofs, and `mocore` oracle
@@ -98,8 +99,8 @@ The parser is hand-written recursive descent so diagnostics know which block is 
 
 `mo-check` loads the whole program starting from the entry file:
 
-1. **Embedded standard library (`lib/`):** Built into `mo-check` so the `mo` binary runs standalone anywhere without an external `lib/` directory (`--lib DIR` overrides for stdlib development). Core modules load automatically; optional modules (`Command`, `Crypto`, `Date`, `Http`, `Json`, `Unicode16`, `Api`, `Arvo.*`) load lazily on `use`.
-2. **Packages (`mo.toml`):** When a `mo.toml` manifest sits in the entry module's directory or an ancestor, `use` resolves modules in the importing package first, then declared local path dependencies (`<dir>/src`, `<dir>/lib`, `<dir>`), then embedded `lib/`.
+1. **Embedded standard library (`lib/`):** Built into `mo-check` so the `mo` binary runs standalone anywhere without an external `lib/` directory (`--lib DIR` overrides for stdlib development). Core modules load automatically; optional modules (`Command`, `Crypto`, `Date`, `Http`, `Json`, `Unicode16`, `Api`) load lazily on `use`.
+2. **Packages (`mo.toml`):** The loader searches the built-in library first. When a `mo.toml` sits in the entry module's directory or an ancestor, `(PackageId, LocalName)` namespaces then scope imports to each package's own files and direct `[dependencies]` (local path `<dir>/src`, `<dir>/lib`, `<dir>` or MVS-locked git packages in `.mo/deps/`). Import paths can select a dependency by its key, and `use Module.Path as Alias` assigns a local module prefix.
 3. **Checking passes:** Resolves `expose`/`use` visibility, checks types and generic constraints, verifies built-in abilities (`Equal`, `Order`, `Hash`, `Text`, `Json`), verifies capability flow and spec-only boundaries, checks exhaustive `case` patterns, validates `service`, `actor`, and `api` declarations (route parameters, auth principals, exhaustive `status` mappings, wire visibility), and attaches machine-applicable edits for `mo fix`.
 
 ---
