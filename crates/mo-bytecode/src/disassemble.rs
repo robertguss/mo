@@ -7,8 +7,9 @@ use mo_def::limits::MO_LIMIT_BYTECODE_TEXT_SIZE;
 use mo_def::{Opcode, OperandKind};
 
 use crate::{
-    AnchorExpectation, BigIntSign, BytecodeFile, ConstantValue, FunctionKind, LayoutKind,
-    LoadError, NO_INDEX, OPCODE_MASK, OPCODE_VARIABLE_SHIFT, ParamOwnership, TypeField, TypeKind,
+    AnchorExpectation, BYTECODE_MAJOR, BYTECODE_MINOR, BigIntSign, BytecodeFile, ConstantValue,
+    FunctionKind, LayoutKind, LoadError, NO_INDEX, OPCODE_MASK, OPCODE_VARIABLE_SHIFT,
+    ParamOwnership, TypeField, TypeKind,
 };
 
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -651,7 +652,9 @@ impl<'a> Printer<'a> {
     }
 
     fn print_file(&mut self, file: &BytecodeFile) -> Result<(), LoadError> {
-        self.text("bytecode 0.3 indexed\nstrings\n")?;
+        self.number("bytecode ", u32::from(BYTECODE_MAJOR))?;
+        self.number(".", u32::from(BYTECODE_MINOR))?;
+        self.text(" indexed\nstrings\n")?;
         for (i, s) in file.strings.iter().enumerate() {
             self.number("  s", i as u32)?;
             self.text(" ")?;
@@ -692,14 +695,14 @@ impl<'a> Printer<'a> {
     }
 }
 
-/// Verifies `bytes` with [`crate::load`] and renders its canonical `bytecode 0.3 indexed`
+/// Verifies `bytes` with [`crate::load`] and renders its canonical `bytecode 0.4 indexed`
 /// disassembly (matching `mo_bytecode_disassemble` in `src/bytecode/disassemble.c`).
 pub fn disassemble(bytes: &[u8]) -> Result<String, LoadError> {
     let file = crate::load(bytes)?;
     disassemble_file(&file)
 }
 
-/// Renders the canonical `bytecode 0.3 indexed` disassembly of an already verified [`BytecodeFile`].
+/// Renders the canonical `bytecode 0.4 indexed` disassembly of an already verified [`BytecodeFile`].
 pub fn disassemble_file(file: &BytecodeFile) -> Result<String, LoadError> {
     let mut printer = Printer::new(file);
     printer.print_file(file)?;

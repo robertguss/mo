@@ -582,12 +582,6 @@ end
 ## per-chunk idle timeout, and streams SSE frames/deltas until completion or error. When disallowed,
 ## emits the sanitized error SSE event and leaves `X-Mo-Sse-Relay` unset.
 fn with_sse_relay(res: Response, net: Network, relay: SseRelay) : Response
-  if not net.authorize_relay_raw(relay.url)
-    err_frame = format_sse_frame((relay.error_event, "{\"error\":\"upstream_connect_failed\"}"))
-    combined = res.body.concat(err_frame.bytes)
-    next = Response(status: res.status, headers: res.headers, body: combined)
-    return ensure_sse_headers(next)
-  end
   hdr_json = Json.Array(
     relay.headers.map(fn(h) Json.Array([Json.String(h.0), Json.String(h.1)]) end)
   )
@@ -603,6 +597,13 @@ fn with_sse_relay(res: Response, net: Network, relay: SseRelay) : Response
     "done_data": optional_json_text(relay.done_data),
     "error_event": optional_json_text(relay.error_event)
   }).to_text
+  if not net.authorize_relay_raw(directive)
+    err_frame = format_sse_frame((relay.error_event, "{\"error\":\"upstream_connect_failed\"}"))
+    combined = res.body.concat(err_frame.bytes)
+    headers = res.headers.filter(fn(h) h.0.ascii_lowercase != "x-mo-sse-relay" end)
+    next = Response(status: res.status, headers: headers, body: combined)
+    return ensure_sse_headers(next)
+  end
   next = res.with_header("X-Mo-Sse-Relay", directive)
   ensure_sse_headers(next)
 end
@@ -1717,6 +1718,10 @@ test "request and response builders, path matching and validation helpers"
 
   narrow_net = fake_net.allow_hosts(["example.org:443"])
   denied_res = sse_relay_stream(narrow_net, [], relay_in)
+  previous = relay_res.add_header("x-mO-sSe-ReLaY", "duplicate")
+  replaced = with_sse_relay(previous, narrow_net, relay_in)
+  assert replaced.header("X-Mo-Sse-Relay") == None
+  assert replaced.text == "#{relay_res.text}#{denied_res.text}"
   assert denied_res.status == 200
   assert denied_res.sse_relay_spec == None
   assert denied_res.text == "event: ai.error\ndata: {\"error\":\"upstream_connect_failed\"}\n\n"

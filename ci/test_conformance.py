@@ -121,11 +121,16 @@ class ConformanceCheck(unittest.TestCase):
         (self.root / "lib").mkdir()
         (self.root / "lib/json.mo").write_text("module Json\n\nfn to_decimal(n: Int) : Int\n"
                                                "  n\nend\n")
-        self.index.write_text(HEADER + "3/1\t\t\t\t\tlib/json.mo:to_decimal\n")
+        module_row = "14/1\t[Json](../../lib/json.mo) decodes values.\n"
+        with self.reference.open("a") as stream:
+            stream.write("\n## 14. The core library\n\n" + module_row.split("\t", 1)[1])
+        with self.snapshot.open("a") as stream:
+            stream.write(module_row)
+        self.index.write_text(HEADER + "3/1\tgood\n14/1\t\t\t\t\tlib/json.mo:to_decimal\n")
         self.assertEqual(self.command().returncode, 0)
         (self.root / "lib/json.mo").write_text("module Json\n\nfn to_number(n: Int) : Int\n"
                                                "  n\nend\n")
-        self.rejected("3/1: no test to_decimal in lib/json.mo")
+        self.rejected("14/1: no test to_decimal in lib/json.mo")
 
     def test_section_report_includes_subsections_and_exact_diagnostics(self):
         self.reference.write_text("## 3. Values\n\nValues never change.\n\n"
@@ -197,21 +202,24 @@ class ConformanceCheck(unittest.TestCase):
                          "2.3/3\tfn var\n2.3/4\t| `Int` | whole |\nB/1\tA final rule.\n")
 
     def test_bidirectional_cli_grammar_and_stdlib_checks(self):
-        self.reference.write_text(
+        reference = (
             "## 13. Command\n\n### 13.4 The `mo` command\n\n"
-            "Use `mo check FILE`.\n\n"
+            "Use `mo check FILE` or `mo fetch`.\n\n"
             "## 14. The core library\n\n"
-            "**Json** decodes values.\n\n"
+            "**[Json](../../lib/json.mo)** decodes values. "
+            "[Arvo.Tools](../../lib/arvo/tools.mo) provides tools.\n\n"
             "## Appendix B. Grammar\n\n"
             "Summary below.\n\n"
-            "```text\nstatement = \"fn\" name\n```\n"
+            "```text\nstatement = \"fn\" name \"durable\"\n```\n"
         )
-        self.snapshot.write_text(
-            "13.4/1\tUse `mo check FILE`.\n"
-            "14/1\t**Json** decodes values.\n"
-            "B/1\tSummary below.\n"
-            "B/2\tstatement = \"fn\" name\n"
-        )
+
+        def write_reference(source):
+            self.reference.write_text(source)
+            inventory = self.command("--inventory")
+            self.assertEqual(inventory.returncode, 0, inventory.stderr)
+            self.snapshot.write_text(inventory.stdout)
+
+        write_reference(reference)
         self.index.write_text(
             HEADER
             + "13.4/1\tgood\t\t\t\n"
@@ -221,48 +229,41 @@ class ConformanceCheck(unittest.TestCase):
         )
         cli_path = self.root / "crates/mo-cli/src/cli.rs"
         cli_path.parent.mkdir(parents=True, exist_ok=True)
-        cli_path.write_text("const ALL_COMMANDS: &[Command] = &[Command::Check];\n")
+        commands = ('const COMMAND_NAMES: &[(&[u8], Command)] = &[(b"check", Command::Check)];\n'
+                    'fn parse() { if command == b"fetch" {} }\n')
+        cli_path.write_text(commands)
         grammar_path = self.root / "grammar/mo.y"
         grammar_path.parent.mkdir(parents=True, exist_ok=True)
-        grammar_path.write_text('%token NAME "name"\n%token FN "fn"\n%%\nstart : ;\n')
+        grammar = '%token NAME "name"\n%token FN "fn" DURABLE "durable"\n%%\nstart : ;\n'
+        grammar_path.write_text(grammar)
         lib_dir = self.root / "lib"
-        lib_dir.mkdir(exist_ok=True)
+        (lib_dir / "arvo").mkdir(parents=True)
         (lib_dir / "json.mo").write_text("module Json\n")
+        (lib_dir / "arvo/tools.mo").write_text("module Arvo.Tools\n")
         (lib_dir / "display.mo").write_text("module Display\n")
-        self.assertEqual(self.command().returncode, 0)
+        result = self.command()
+        self.assertEqual(result.returncode, 0, result.stderr)
 
-        # Undocumented CLI subcommand fails.
-        cli_path.write_text("const ALL_COMMANDS: &[Command] = &[Command::Check, Command::Run];\n")
-        self.rejected("CLI command `mo run` is missing")
-        cli_path.write_text("const ALL_COMMANDS: &[Command] = &[Command::Check];\n")
+        cli_path.write_text(commands.replace("Command::Check)", 'Command::Check), (b"run", Command::Run)'))
+        self.rejected("CLI commands: missing ['run']; not shipped []")
+        cli_path.write_text(commands)
 
-        # Undocumented grammar keyword fails.
-        grammar_path.write_text('%token NAME "name"\n%token FN "fn"\n%token DURABLE "durable"\n%%\nstart : ;\n')
-        self.rejected('grammar keyword "durable" (DURABLE)')
-        grammar_path.write_text('%token NAME "name"\n%token FN "fn"\n%%\nstart : ;\n')
+        write_reference(reference.replace("`mo fetch`", "`mo index`"))
+        self.rejected("CLI commands: missing ['fetch']; not shipped ['index']")
+        write_reference(reference.replace('"durable"', '"imaginary"'))
+        self.rejected("grammar keywords: missing ['durable']; not shipped ['imaginary']")
+        write_reference(reference)
 
-        # Undocumented stdlib module fails.
-        (lib_dir / "foo-bar.mo").write_text("module FooBar\n")
-        self.rejected("stdlib module FooBar (lib/foo-bar.mo) is not documented")
-        (lib_dir / "foo-bar.mo").unlink()
+        (lib_dir / "arvo/extra.mo").write_text("module Arvo.Extra\n")
+        self.rejected("missing [('Arvo.Extra', 'lib/arvo/extra.mo')]; not shipped []")
+        (lib_dir / "arvo/extra.mo").unlink()
 
-        # Stale experimental allowlist fails if Display is documented in section 14.
-        self.reference.write_text(
-            "## 13. Command\n\n### 13.4 The `mo` command\n\n"
-            "Use `mo check FILE`.\n\n"
-            "## 14. The core library\n\n"
-            "**Json** and **Display**.\n\n"
-            "## Appendix B. Grammar\n\n"
-            "Summary below.\n\n"
-            "```text\nstatement = \"fn\" name\n```\n"
-        )
-        self.snapshot.write_text(
-            "13.4/1\tUse `mo check FILE`.\n"
-            "14/1\t**Json** and **Display**.\n"
-            "B/1\tSummary below.\n"
-            "B/2\tstatement = \"fn\" name\n"
-        )
-        self.rejected("experimental module Display is now documented")
+        write_reference(reference.replace("[Arvo.Tools]", "[Arvo.Invented]"))
+        self.rejected("missing [('Arvo.Tools', 'lib/arvo/tools.mo')]; "
+                      "not shipped [('Arvo.Invented', 'lib/arvo/tools.mo')]")
+        write_reference(reference.replace("provides tools.", "provides tools. "
+                                          "[Display](../../lib/display.mo)."))
+        self.rejected("not shipped [('Display', 'lib/display.mo')]")
 
 
 if __name__ == "__main__":

@@ -23,8 +23,11 @@ use mo_def::limits::{
     MO_LIMIT_API_SSE_RELAY_BODY_BYTES, MO_LIMIT_API_SSE_RELAY_CONNECT_US,
     MO_LIMIT_API_SSE_RELAY_HEADER_BYTES, MO_LIMIT_API_SSE_RELAY_IDLE_US,
     MO_LIMIT_API_SSE_RELAY_LINE_BYTES, MO_LIMIT_API_SSE_RELAY_TOTAL_US, MO_LIMIT_API_SSE_RELAYS,
-    MO_LIMIT_API_WRITE_US, MO_LIMIT_HOST_NAME,
+    MO_LIMIT_API_WRITE_US,
 };
+#[cfg(test)]
+use mo_host::relay::parse_outbound_url;
+use mo_host::relay::{ParsedUrl, parse_relay_target};
 use mo_host::{OutboundError, OutboundStream};
 
 use crate::binary::push_json_string;
@@ -50,15 +53,6 @@ pub(crate) enum SseRelayMode {
     Raw,
     OpenAiSse,
     AnthropicSse,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ParsedUrl {
-    pub secure: bool,
-    pub authority: String,
-    pub host: String,
-    pub port: u16,
-    pub path: String,
 }
 
 /// Validated `X-Mo-Sse-Relay` directive extracted from an `api` route handler response.
@@ -189,88 +183,6 @@ fn plain_ascii(s: &str, lowest: u8) -> bool {
     s.bytes().all(|b| b >= lowest && b != 0x7f)
 }
 
-fn parse_port_str(raw: &str) -> Option<u16> {
-    if raw.is_empty() || raw.len() > 5 || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let port = raw.parse::<u32>().ok()?;
-    if (1..=65535).contains(&port) {
-        Some(port as u16)
-    } else {
-        None
-    }
-}
-
-/// Validates and decomposes an `http://` or `https://` URL without fragment/control chars.
-pub(crate) fn parse_outbound_url(raw: &str) -> Option<ParsedUrl> {
-    if !plain_ascii(raw, 33) || raw.contains('#') {
-        return None;
-    }
-    let (secure, rest) = if let Some(r) = raw.strip_prefix("http://") {
-        (false, r)
-    } else {
-        let r = raw.strip_prefix("https://")?;
-        (true, r)
-    };
-
-    let split_at = rest.find(['/', '?']).unwrap_or(rest.len());
-    let authority = &rest[..split_at];
-    let tail = &rest[split_at..];
-    if authority.is_empty() || authority.contains('@') {
-        return None;
-    }
-
-    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
-        let close = after_open.find(']')?;
-        let inner = &after_open[..close];
-        if inner.is_empty() || inner.contains('[') || !inner.contains(':') {
-            return None;
-        }
-        let suffix = &after_open[close + 1..];
-        let port = if suffix.is_empty() {
-            if secure { 443 } else { 80 }
-        } else {
-            let p_str = suffix.strip_prefix(':')?;
-            parse_port_str(p_str)?
-        };
-        (inner.to_string(), port)
-    } else {
-        let mut colon_iter = authority.match_indices(':');
-        match (colon_iter.next(), colon_iter.next()) {
-            (None, _) => (authority.to_string(), if secure { 443 } else { 80 }),
-            (Some((idx, _)), None) => {
-                let h = &authority[..idx];
-                if h.is_empty() {
-                    return None;
-                }
-                let p = parse_port_str(&authority[idx + 1..])?;
-                (h.to_string(), p)
-            }
-            (Some(_), Some(_)) => return None,
-        }
-    };
-
-    if host.is_empty() || host.len() > MO_LIMIT_HOST_NAME as usize {
-        return None;
-    }
-
-    let path = if tail.is_empty() {
-        "/".to_string()
-    } else if tail.starts_with('/') {
-        tail.to_string()
-    } else {
-        format!("/{tail}")
-    };
-
-    Some(ParsedUrl {
-        secure,
-        authority: authority.to_string(),
-        host,
-        port,
-        path,
-    })
-}
-
 fn is_valid_header_pair(name: &str, value: &str) -> bool {
     !name.is_empty()
         && plain_ascii(name, 33)
@@ -304,13 +216,7 @@ fn parse_optional_event_name(obj: &[(String, JsonValue)], key: &str) -> Option<O
 
 /// Parses and validates `X-Mo-Sse-Relay` JSON directive emitted by `Api.with_sse_relay` / `Api.sse_relay_stream`.
 pub(crate) fn parse_relay_header(raw: &str) -> Option<SseRelaySpec> {
-    let max_raw = (MO_LIMIT_API_SSE_RELAY_BODY_BYTES as usize).saturating_add(65536);
-    if raw.len() > max_raw {
-        return None;
-    }
-    let JsonValue::Object(obj) = parse_json(raw)? else {
-        return None;
-    };
+    let (obj, target) = parse_relay_target(raw)?;
 
     let Some(JsonValue::String(method_raw)) = find_json_field(&obj, "method") else {
         return None;
@@ -322,11 +228,6 @@ pub(crate) fn parse_relay_header(raw: &str) -> Option<SseRelaySpec> {
     {
         return None;
     }
-
-    let Some(JsonValue::String(url_raw)) = find_json_field(&obj, "url") else {
-        return None;
-    };
-    let target = parse_outbound_url(url_raw)?;
 
     let mut headers = Vec::new();
     if let Some(h_val) = find_json_field(&obj, "headers") {

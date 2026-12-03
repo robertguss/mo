@@ -152,6 +152,13 @@ def check(binary):
                  ["serve", good, good, "--port", "0", "--data", "state"],
                  ["serve", "--json", good, "--port", "0", "--data", "state"]):
         mistake(args)
+    mistake(["check", "--emit=symbols", "--upgrade-from", "old.mo", good],
+            '--upgrade-from and --emit=symbols cannot be combined: "--upgrade-from" "--emit=symbols"')
+    mistake(["run", "--sandbox", "--json", "missing.bc"],
+            'mo run --sandbox requires a source file, not .bc bytecode: "missing.bc"')
+    for flag in ("--state-dir", "--record", "--inspect-socket"):
+        mistake(["run", "--sandbox", flag, "unused", good],
+                f'{flag} and --sandbox cannot be combined: "{flag}" "--sandbox"')
     mistake(["serve", good, "--port", "65536", "--data", "state"],
             'invalid port (expected a decimal integer from 0 to 65535): "--port" "65536"')
     mistake(["serve", good, "--port", "0", "--data", "-x"],

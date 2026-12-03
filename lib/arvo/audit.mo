@@ -164,8 +164,10 @@ end
 fn list_recent(db: Sqlite.Database, limit: Int) : Result(List(AuditEntry), AuditError)
   return Ok([]) if limit <= 0
   capped = if limit > 1000: 1000 else: limit
+  # Pad legacy Time.to_text fractions before sorting so equal instants tie on id.
+  time_key = "substr(created_at, 1, 19) || '.' || substr(substr(rtrim(created_at, 'Z'), 21) || '000000', 1, 6) || 'Z'"
   rows = try db.query(
-    "SELECT id, actor AS actor_name, action, entity_table, entity_id, before_json, after_json, reason, undo_json, created_at FROM arvo_events ORDER BY created_at DESC, id DESC LIMIT ?",
+    "SELECT id, actor AS actor_name, action, entity_table, entity_id, before_json, after_json, reason, undo_json, created_at FROM arvo_events ORDER BY (#{time_key}) DESC, id DESC LIMIT ?",
     [Sqlite.Integer(capped)]
   ).map_error(fn(e) Sql(e) end)
   Sqlite.decode[AuditEntry](rows).map_error(fn(e) Decode(e) end)
@@ -282,4 +284,15 @@ test "audit list_recent sorts sub-second timestamps strictly after whole-second 
   recent = must_ok_audit(list_recent(db, 2))
   assert (recent.get(0) or stop "0").id == id_s
   assert (recent.get(1) or stop "1").id == id_w
+end
+
+test "list_recent orders mixed timestamp formats by microsecond then descending id"
+  db = must_ok_audit(Sqlite.in_memory().open("mixed.db"))
+  _init = must_ok_audit(init_schema(db))
+  seed = "INSERT INTO arvo_events (id, actor, action, entity_table, entity_id, created_at) VALUES (?, 'a', 'insert', 't', '1', ?)"
+  for (id, stamp) in [("e", "2026-11-21T10:00:00Z"), ("d", "2026-11-21T10:00:00.000000Z"), ("b", "2026-11-21T10:00:00.1Z"), ("c", "2026-11-21T10:00:00.100000Z"), ("a", "2026-11-21T10:00:00.100001Z")]
+    _row = must_ok_audit(db.execute(seed, [Sqlite.String(id), Sqlite.String(stamp)]))
+  end
+  recent = must_ok_audit(list_recent(db, 5))
+  assert recent.map(fn(entry) entry.id end) == ["a", "c", "b", "e", "d"]
 end

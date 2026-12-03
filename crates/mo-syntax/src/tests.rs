@@ -407,6 +407,13 @@ fn services_and_headers() {
 }
 
 #[test]
+fn api_routes_reject_mcp_only_handler_references() {
+    let f = Fixture::from_str("module M\napi\nget \"/\" A.B.handler\nend\n", false);
+    assert!(f.diags.has_any());
+    assert_eq!(f.diags.items()[0].code, ErrorCode::SourceSyntax);
+}
+
+#[test]
 fn syntax_diagnostics_and_recovery() {
     let cases: &[(&[u8], ErrorCode, bool)] = &[
         (b"\"\xff\"\n", ErrorCode::SourceUtf8, true),

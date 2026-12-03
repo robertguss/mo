@@ -1880,10 +1880,19 @@ first, and its other holders keep the old value.
 Each command is given the file of the program's main module; `mo check` and `mo
 test` also accept a library module. `mo check [--emit=core|bytecode|symbols] FILE`
 reports the program's errors or emits lowered Mo Core, disassembled bytecode, or
-a compiler-exact symbol/call/test JSON index, `mo run [--sandbox [--read-only]
-[--allow-hosts HOSTS] [--timeout SECONDS] [--max-work N] [--json]] [--record PATH]
-[--root DIR] [--state-dir DIR] FILE [ARGS...]` runs a `.mo` program or compiled `.bc`
-file with the arguments after the file's name (granting `DIR`, `.` by default, as the starting folder for `Files`, `ReadFiles` and `Command`, and for `Sqlite` unless `--state-dir` names another folder, or running under fail-closed `--sandbox` capability and OS limits), and `mo test FILE` checks its examples,
+a compiler-exact symbol/call/test JSON index after those checks pass. With
+`--emit=symbols --json`, success still writes one index object; a check failure
+writes the usual diagnostic record stream. `--emit=symbols` cannot be combined
+with `--upgrade-from`.
+`mo run [--record PATH] [--root DIR] [--state-dir DIR] FILE [ARGS...]` runs a
+`.mo` program or compiled `.bc` file with the arguments after the file's name.
+`DIR` (default `.`) is the starting folder for `Files`, `ReadFiles`, `Command`
+and `Sqlite`, unless `--state-dir` names another folder for `Sqlite`.
+`mo run --sandbox [--root DIR] [--read-only] [--allow-hosts HOSTS]
+[--timeout SECONDS] [--max-work N] [--json] FILE.mo [ARGS...]` runs source under
+fail-closed capability and OS limits. It does not take `--record`,
+`--state-dir` or `--inspect-socket`.
+`mo test FILE` checks its examples,
 promises and tests. `mo diff [OLD] NEW` compares `NEW` against `OLD`, or against
 Git `HEAD` when `OLD` is omitted: it reports authority changes (capability
 parameters and literal `within`, `read_only`, `allow_hosts` and `allow_programs` narrowings),
@@ -1991,14 +2000,16 @@ result they report holds, 1 when it does not or they refuse, and 2 for a mistake
 in the command; `mo query` exits 70 when its function stops with a bug
 (section 13.2).
 
-`mo check --json`, `mo test --json`, `mo diff --json`, `mo run --sandbox --json`, and `--json` on `mo
-replay`, `mo rewind`, `mo query`, `mo push`, `mo rehearse` and `mo history` write one JSON object per line to standard
+`mo check --json`, `mo test --json`, `mo diff --json`, and `--json` on
+`mo replay`, `mo query` and `mo history` write one JSON object per line to standard
 output: first the format's version, then one for each error and for each
 example, promise and test run or each outcome reported (including `mutant_killed`, `mutant_survived` and `mutant_summary` on `mo test --json --mutants`, and `strength_case` and `strength_summary` on `mo test --json --strength DIR`), and last the totals and
 the exit status. Within a major version of the format, every field keeps its
 name, type and meaning, and an error's code keeps its meaning; new fields and
 new kinds of object may be added, so a reader skips what it doesn't know. A
-message's wording may change.
+message's wording may change. With `--json`, `mo run --sandbox`, `mo rewind`,
+`mo push` and `mo rehearse` emit a single report or state object rather than
+a version-and-totals stream.
 
 ## 14. The core library
 
@@ -2038,7 +2049,7 @@ the number the float's text form writes, rounded to 18 places with ties to
 even, so `0.1.to_decimal` is `Some(0.1)`, and `None` for not-a-number, the
 infinities and anything beyond `Decimal`'s range; `to_text : Text`.
 
-**Text**: `byte_count : Int`, `char_count : Int`, `empty? : Bool`,
+**[Text](../../lib/text.mo)**: `byte_count : Int`, `char_count : Int`, `empty? : Bool`,
 `chars : List(Char)`, `bytes : Bytes`. `lines : List(Text)`: split where `\n`
 or `\r\n` ends a line, without the line endings; `""` has none, a final line
 break doesn't start another line, and a `\r` alone stays in its line.
@@ -2099,9 +2110,9 @@ compares the `len` bytes starting at `offset` against `other` in unsigned byte
 order without allocating a slice, giving `None` when `offset < 0`, `len < 0`,
 or `offset + len` exceeds `size`.
 
-**BytesBuilder** is a small library module for appending byte, text, integer and floating-point encodings to a buffer, then `build`ing immutable `Bytes`; its operations are ordinary Mo code over `Bytes.concat`.
+**[BytesBuilder](../../lib/bytes-builder.mo)** is a small library module for appending byte, text, integer and floating-point encodings to a buffer, then `build`ing immutable `Bytes`; its operations are ordinary Mo code over `Bytes.concat`.
 
-**List(T)**: `size : Int`, `empty? : Bool`. `get(i: Int)`, `first` and
+**[List](../../lib/list.mo)(T)**: `size : Int`, `empty? : Bool`. `get(i: Int)`, `first` and
 `last : Option(T)`; `get` gives `None` for a position below 0 or past the end.
 `append(x: T)`, `prepend(x: T)`, `concat(other: List(T))`, `reverse`,
 `take(n: Int)` and `drop(n: Int)`, all `: List(T)`; `n` is at least 0, and
@@ -2124,7 +2135,7 @@ empty list). On a `List(Text)`,
 which a key given more than once gets its last value and keeps its first
 place, as with `set`.
 
-**Map(K, V)**: `size : Int`, `empty? : Bool`, `get(key: K) : Option(V)`,
+**[Map](../../lib/map.mo)(K, V)**: `size : Int`, `empty? : Bool`, `get(key: K) : Option(V)`,
 `has?(key: K) : Bool`, `set(key: K, value: V)`, `remove(key: K)` and
 `update(key: K, default: V, f: fn(V) : V)`, all `: Map(K, V)`; `update` sets
 the key to `f` of its value, or of `default` when it has none.
@@ -2132,20 +2143,20 @@ the key to `f` of its value, or of `default` when it has none.
 `keys : List(K)`, `values : List(V)` and `entries : List((K, V))`, in insertion
 order.
 
-**Set(T)**: `size : Int`, `empty? : Bool`, `has?(x: T) : Bool`; `add(x: T)`,
+**[Set](../../lib/set.mo)(T)**: `size : Int`, `empty? : Bool`, `has?(x: T) : Bool`; `add(x: T)`,
 `remove(x: T)`, `union(other: Set(T))`, `intersection(other: Set(T))` and
 `difference(other: Set(T))`, all `: Set(T)`; `to_list : List(T)`. `Set.empty`
 is a constant: the empty set.
 
 **Range**: `for` loops over it; `to_list : List(Int)`, `contains?(n: Int) : Bool`.
 
-**Option(T)**: `x or default` (an operator) gives a `T`;
+**[Option](../../lib/option.mo)(T)**: `x or default` (an operator) gives a `T`;
 `or_fail(e: E) : Result(T, E)`; `map(f: fn(T) : U) : Option(U)`.
 
-**Result(T, E)**: `map(f: fn(T) : U) : Result(U, E)`,
+**[Result](../../lib/result.mo)(T, E)**: `map(f: fn(T) : U) : Result(U, E)`,
 `map_error(f: fn(E) : F) : Result(T, F)`.
 
-**Time**: `checked_add(d: Duration) : Option(Time)`, `to_text : Text`, and the
+**[Time](../../lib/time.mo)**: `checked_add(d: Duration) : Option(Time)`, `to_text : Text`, and the
 operators of section 3.9. `to_text` writes RFC 3339 in UTC, with `Z`, and a
 fraction of a second only when there is one, as short as it can be:
 `2026-10-12T02:15:00Z`, `2026-10-12T02:15:00.5Z`.
@@ -2171,7 +2182,7 @@ bytes `a`, FF, FE, `b` read as `a`, two U+FFFD, `b`. A fake also has `printed` a
 outside tests, examples and promises is an error (section 12.4).
 `Console.fake() : Console`, `Console.fake_input(lines: List(Text)) : Console`.
 
-**Files**: `read_text(path: Text) : Result(Text, FileError)`,
+**[Files](../../lib/files.mo)**: `read_text(path: Text) : Result(Text, FileError)`,
 `read_bytes(path: Text) : Result(Bytes, FileError)`,
 `write_text(path: Text, text: Text)` (replaces the whole file),
 `write_bytes(path: Text, data: Bytes)` (replaces or creates the file with raw
@@ -2226,7 +2237,7 @@ directly inside a folder, each subfolder once. Files that make one path both a
 file and a folder, as `{"a": "x", "a/b": "y"}` do, are a bug (13.2).
 So are keys that aren't plain relative paths, such as `"/a"`, `"./a"`, `"a/"`, `"a//b"` or
 paths containing NUL.
-**ReadFiles** has `read_text`,
+**[ReadFiles](../../lib/read-files.mo)** has `read_text`,
 `read_bytes`, `open` (opening an existing confined regular file read-only as a `Files.File`, giving `Error(NotFound(path: path))` if missing), `list`, `entries`, `walk`, `exists?` and `within`. Paths are relative and use `/`; `"."` is the capability's own
 folder, and no path can leave it. Given a path that contains NUL or would leave
 the folder, such as `"../a.txt"`, reading, writing, removing and listing give
@@ -2242,7 +2253,7 @@ gives `Error(Failed(path: path, reason: "not a folder"))`, and reading, writing,
 appending to or removing a folder gives
 `Error(Failed(path: path, reason: "is a folder"))`.
 
-**FileError**: `NotFound(path: Text)`, `NotAllowed(path: Text)`,
+**[FileError](../../lib/file-error.mo)**: `NotFound(path: Text)`, `NotAllowed(path: Text)`,
 `NotText(path: Text)`, when `read_text` finds a file that isn't valid UTF-8,
 and `Failed(path: Text, reason: Text)`. Its text forms are
 `PATH: no such file`, `PATH: not allowed`, `PATH: not text` and
@@ -2260,7 +2271,7 @@ CSPRNG, failing closed on error; `SecureRandom.seeded(seed: Int) : SecureRandom`
 makes a deterministic fake in tests, examples and promises. **Args** and
 **Env** fakes: `Args.of(list: List(Text))`, `Env.of(map: Map(Text, Text))`.
 
-**Network**:
+**[Network](../../lib/network.mo)**:
 `connect(host: Text, port: Int, within: Duration) : Result(Connection, NetworkError)`
 looks `host` up and opens an unencrypted TCP connection to `port`.
 `connect_secure(host: Text, port: Int, within: Duration) : Result(Connection, NetworkError)`
@@ -2336,7 +2347,7 @@ test "a fake network answers the request it holds"
 end
 ```
 
-**Json**, with `use Json`: `Json.parse(text: Text) : Result(Json, JsonError)`
+**[Json](../../lib/json.mo)**, with `use Json`: `Json.parse(text: Text) : Result(Json, JsonError)`
 reads JSON as RFC 8259 defines it, into this type:
 
 <!-- mo-example: fragment -->
@@ -2383,7 +2394,7 @@ the `Bool` or the array's items at a path. Every lookup gives `None` when the
 path is absent or the value has another kind, and `int_at` also when the number
 isn't a whole number that fits an `Int`. None of them stops the program.
 
-**Http**, with `use Http`, is an HTTP/1.1 client over a `Network`. A program
+**[Http](../../lib/http.mo)**, with `use Http`, is an HTTP/1.1 client over a `Network`. A program
 builds a `Request` a step at a time and sends it, and gets a `Response`:
 
 <!-- mo-example: fragment -->
@@ -2509,7 +2520,7 @@ test "a fake network answers an API call"
 end
 ```
 
-**Unicode16**, following Unicode 16.0: `graphemes(text: Text) : List(Text)`,
+**[Unicode16](../../lib/unicode16.mo)**, following Unicode 16.0: `graphemes(text: Text) : List(Text)`,
 `display_width(text: Text) : Int`, and `normalize_nfc`, `lowercase` and
 `uppercase(text: Text) : Text`. `letter?(c: Char) : Bool` tests General_Category
 L (`Lu`, `Ll`, `Lt`, `Lm`, `Lo`); `digit?(c: Char) : Bool` tests General_Category
@@ -2524,7 +2535,7 @@ characters; and 1 otherwise, ambiguous characters and a lone flag letter
 included. A later runtime adds `Unicode17` beside it, so what a program computes
 changes only when its `use` line does.
 
-**Sqlite**: `open(path: Text) : Result(Sqlite.Database, SqliteError)` opens or
+**[Sqlite](../../lib/sqlite.mo)**: `open(path: Text) : Result(Sqlite.Database, SqliteError)` opens or
 creates a SQLite database at `path` inside the capability's folder (an existing
 non-database file gives `Error(Sqlite.SqlFailed(message: ...))`, while an empty
 file counts as a new database), checking paths by `Files`'s rules and checking
@@ -2585,7 +2596,7 @@ test "a fake sqlite database shares state across opens"
 end
 ```
 
-**Api**, with `use Api` (loaded automatically for modules declaring `api`),
+**[Api](../../lib/api.mo)**, with `use Api` (loaded automatically for modules declaring `api`),
 defines `Request(method: Text, path: Text, query: List((Text, Text)), headers:
 List((Text, Text)), body: Bytes)` and `Response(status: Int, headers:
 List((Text, Text)), body: Bytes)` for section 11.6's HTTP servers and
@@ -2612,7 +2623,7 @@ value: Text)`, `ok? : Bool`, `header(name: Text) : Option(Text)`,
 `headers_named(name: Text) : List(Text)`, `text : Text` and
 `json : Result(Json, Json.JsonError)`. In tests, examples and promises, `ApiTest.start(Module, ...caps) : ApiTest.App` starts an opaque test capability handle for `Module`'s `api` block (synthesizing empty fakes for omitted capabilities and sharing those fake capabilities across copies and helpers), with `app.send(req: Api.Request) : Api.Response`, `app.run_job(name: Text, payload: Json) : Result(Unit, Text)`, `app.mcp_call(path: Text, tool: Text, args: Json) : Api.Response` (`ApiTest.mcp_call(app, path, tool, args)`), `app.routes() : List(ApiTest.RouteSpec)` (`RouteSpec(method: Text, path_template: Text, auth_mode: Text, has_json_body?: Bool, job_names: List(Text))`) and `app.openapi_json() : Text`.
 
-**Command**, with `use Command`, runs confined external programs without a
+**[Command](../../lib/command.mo)**, with `use Command`, runs confined external programs without a
 shell: `command.run(program: Text, args: List(Text), within: Duration) : Result(Command.Output, Command.CommandError)`
 resolves `program` (a plain basename with no `/`, `\`, `.` or `..`) and runs it
 directly with `args` inside `command`'s working folder, closing extra file
@@ -2648,7 +2659,7 @@ test "a fake command capability enforces folder and program narrowing"
 end
 ```
 
-**Crypto**, with `use Crypto`, provides pure-Rust cryptographic primitives:
+**[Crypto](../../lib/crypto.mo)**, with `use Crypto`, provides pure-Rust cryptographic primitives:
 `Crypto.sha256(data: Bytes) : Bytes`, `Crypto.hmac_sha256(key: Bytes, data: Bytes) : Bytes`,
 `Crypto.constant_time_eq?(a: Bytes, b: Bytes) : Bool`,
 `Crypto.seal(key: Bytes, nonce: Bytes, plaintext: Bytes, aad: Bytes) : Result(Bytes, Crypto.CryptoError)`
@@ -2664,7 +2675,7 @@ salt), and `Crypto.verify_password(password: Text, encoded: Text) : Bool`.
 `InvalidNonceLength(expected: Int, got: Int)`, `InvalidSaltLength(got: Int)`,
 `DecryptionFailed` and `EncodingFailed(reason: Text)`.
 
-**Date**, with `use Date`, provides an opaque validated Gregorian calendar `Date`
+**[Date](../../lib/date.mo)**, with `use Date`, provides an opaque validated Gregorian calendar `Date`
 in years 1 to 9999 with `Equal`, `Hash`, `Order`, `Text` (`"YYYY-MM-DD"`) and
 `Json` (`"YYYY-MM-DD"`), plus `Weekday` (`Monday` through `Sunday`),
 `Date.from_ymd(year: Int, month: Int, day: Int) : Option(Date)`,
@@ -2676,7 +2687,7 @@ in years 1 to 9999 with `Equal`, `Hash`, `Order`, `Text` (`"YYYY-MM-DD"`) and
 `2026-01-31` plus 1 month is `2026-02-28`), `days_between(a: Date, b: Date) : Int`,
 `first_of_month : Date`, `end_of_month : Date` and `short_label : Text`.
 
-**Inspect**, with `use Inspect`, builds structured inspector projections rendered
+**[Inspect](../../lib/inspect.mo)**, with `use Inspect`, builds structured inspector projections rendered
 by `--admin-socket`, `/__mo` and `mo rewind`: `InspectView` (`Summary(text: Text)`,
 `Table(title: Text, columns: List(Text), rows: List(List(Text)))`,
 `Tree(label: Text, children: List(InspectView))`,
@@ -2685,6 +2696,20 @@ by `--admin-socket`, `/__mo` and `mo rewind`: `InspectView` (`Summary(text: Text
 `Inspect.table`, `Inspect.tree`, `Inspect.key_values` and `Inspect.diff`, and
 encoded via `Inspect.to_json(view: InspectView) : Json` and
 `Inspect.render_json(view: InspectView) : Text`.
+
+The embedded Arvo web-framework modules are separate from the core API above:
+[Arvo.Audit](../../lib/arvo/audit.mo),
+[Arvo.Auth](../../lib/arvo/auth.mo),
+[Arvo.Changeset](../../lib/arvo/changeset.mo),
+[Arvo.Cookie](../../lib/arvo/cookie.mo),
+[Arvo.Csrf](../../lib/arvo/csrf.mo),
+[Arvo.Flash](../../lib/arvo/flash.mo),
+[Arvo.Form](../../lib/arvo/form.mo),
+[Arvo.Inertia](../../lib/arvo/inertia.mo),
+[Arvo.Jobs](../../lib/arvo/jobs.mo),
+[Arvo.Migrations](../../lib/arvo/migrations.mo),
+[Arvo.Session](../../lib/arvo/session.mo),
+[Arvo.WebTest](../../lib/arvo/web-test.mo).
 
 ## 15. What comes later
 
@@ -2733,7 +2758,7 @@ item        = function | struct | enum | test | actor | api | name "=" expr NL
 actor       = "durable"? "actor" Name NL ("state" type "=" expr NL | "calls" name ("," name)* NL | "every" expr name NL | promise)* "end" NL
 api         = "api" NL api-clause* "end" NL
 api-clause  = "port" digits NL | "cors" text NL | "sqlite" name "from" text NL | "actor" name ":" type NL | "static" text "from" text NL | "auth" type "via" (Name ".")? name NL | "job" text (Name ".")? name ("every" expr)? NL | "status" Name ("." Name)? ("(" "_" ("," "_")* ")")? "=" digits NL | "wrap" (Name ".")? name NL | api-route | api-mcp
-api-route   = ("get" | "post" | "put" | "patch" | "delete") text (Name ".")? ((Name ".")? name) NL | "scope" text NL (api-route | api-mcp | "wrap" (Name ".")? ((Name ".")? name) NL)* "end" NL
+api-route   = ("get" | "post" | "put" | "patch" | "delete") text (Name ".")? name NL | "scope" text NL (api-route | api-mcp | "wrap" (Name ".")? name NL)* "end" NL
 api-mcp     = "mcp" text NL (("tool"? text?) ((Name ".")? Name ".")? name NL)* "end" NL
 function    = "fn" name "(" params? ")" (":" type)? where? NL (promise | examples)* statement* "end" NL
 params      = name ":" type ("," name ":" type)*
@@ -2759,7 +2784,7 @@ expr        = "if" expr ":" expr "else" (":" expr | expr)        # one-line if; 
             | expr ("implies" | "or" | "and") expr | "not" expr
             | expr ("==" | "!=" | "<" | "<=" | ">" | ">=") expr | expr "is" pattern
             | expr ".." expr | expr ("+" | "-" | "*" | "/" | "%") expr | ("-" | "try") expr
-            | expr "." (name | Name | digits) | expr "[" type ("," type)* "]" | expr "(" (arg ("," arg)*)? ")" | expr "with" "{" (name ":" expr ("," name ":" expr)*)? "}"
+            | expr "." (name | Name | digits) | expr "[" type ("," type)* "]" | expr "(" (arg ("," arg)*)? ")" | expr "with" "{" name ":" expr ("," name ":" expr)* ","? "}"
             | literal | name | Name | "(" expr ")" | "(" expr ("," expr)+ ")"
             | "[" (expr ("," expr)*)? "]" | "{" (expr ":" expr ("," expr ":" expr)*)? "}"
             | "case" expr NL arm (arm | statement)* "end"
