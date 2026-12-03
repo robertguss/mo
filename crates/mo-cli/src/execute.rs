@@ -28,6 +28,7 @@ use crate::identity::{
     MO_EMBEDDED_GUIDE, MO_EMBEDDED_REFERENCE, MO_VERSION, default_library_root, executable_path,
     runtime_identity_digest, version_line,
 };
+use crate::index::render_program_index;
 use crate::install::install_program;
 use crate::render::{TestTotals, write_diagnostics, write_test_item, write_version};
 use crate::run::{is_bytecode_path, run_bytecode, run_program};
@@ -293,7 +294,9 @@ fn execute_pipeline(
     }
 
     let mut printed: Option<Vec<u8>> = None;
-    if cli.emit == EmitKind::Core {
+    if cli.emit == EmitKind::Symbols {
+        printed = Some(render_program_index(&program, sources).into_bytes());
+    } else if cli.emit == EmitKind::Core {
         match print_program(&lowered.arena, &lowered.program) {
             Ok(text) if (text.len() as u64) <= MO_LIMIT_CORE_TEXT_SIZE => {
                 printed = Some(text.into_bytes());
@@ -430,7 +433,10 @@ fn check_program_cmd(
         let _ = writeln!(errors, "{mistake}");
         let _ = errors.flush();
         2
-    } else if cli.json && !work.version && work.status != 0 {
+    } else if cli.emit == EmitKind::Symbols && !diags.has_any() && work.status == 0 {
+        // The index itself is the complete success response, even with --json.
+        0
+    } else if cli.json && !work.version && work.status != 0 && cli.command == Command::Test {
         let _ = errors.write_all(b"mo: could not write version record\n");
         let _ = errors.flush();
         1
@@ -1039,24 +1045,17 @@ pub fn execute_cli(
         Command::Fix => {
             return fix_files(cli, output, errors);
         }
-        Command::Check if cli.emit == EmitKind::Symbols => {
-            return run_on_source_stack(|| crate::index::run_index(cli, output, errors))
-                .unwrap_or_else(|reason| {
-                    let _ = writeln!(
-                        errors,
-                        "mo check: could not prepare pipeline stack: {reason}"
-                    );
-                    1
-                });
-        }
         Command::Run if cli.sandbox => {
             return crate::sandbox_exec::run_sandbox_run(cli, output, errors);
         }
         Command::Check | Command::Run | Command::Test | Command::Emit | Command::Install => {}
     }
 
-    // Test writes its version record once its selection is checked.
-    let version = cli.json && cli.command != Command::Test && cli.command != Command::Query;
+    // Tests defer the version record until selection; symbols need it only on failure.
+    let version = cli.json
+        && cli.command != Command::Test
+        && cli.command != Command::Query
+        && cli.emit != EmitKind::Symbols;
     if version && !write_version(output, cli.command) {
         let _ = errors.write_all(b"mo: could not write version record\n");
         let _ = errors.flush();

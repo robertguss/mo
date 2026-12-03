@@ -17,8 +17,7 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 HERE = pathlib.Path(__file__).resolve().parent
-BINARY = ROOT / "target/release/mo"
-BUILD_CMD = ["cargo", "build", "--release", "--bin", "mo"]
+BUILD_CMD = ["cargo", "build", "--release", "--bin", "mo", "--message-format=json-render-diagnostics"]
 RUN_CASES = {
     "greet": "greet-sample",
     "wc": "sample-wc",
@@ -61,6 +60,16 @@ def measure(argv, cwd, stdin, expected):
     }
 
 
+def build_binary():
+    result = subprocess.run(BUILD_CMD, cwd=ROOT, stdout=subprocess.PIPE, text=True, check=True)
+    for line in result.stdout.splitlines():
+        message = json.loads(line)
+        if (message["reason"] == "compiler-artifact" and message.get("executable")
+                and message["target"]["name"] == "mo" and "bin" in message["target"]["kind"]):
+            return pathlib.Path(message["executable"]).resolve()
+    raise RuntimeError("cargo did not report the built mo executable")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs", type=int, default=9)
@@ -72,11 +81,14 @@ def main():
         parser.error("--runs must be at least 5")
     if args.mo is not None:
         binary = args.mo.resolve()
-        build = ["prebuilt", str(binary)]
+        build = None
+        compiler = None
     else:
-        binary = BINARY
+        binary = build_binary()
         build = BUILD_CMD
-        subprocess.run(build, cwd=ROOT, stdout=sys.stderr, check=True)
+        rustc_ver = subprocess.check_output(["rustc", "--version"], text=True).splitlines()[0]
+        cargo_ver = subprocess.check_output(["cargo", "--version"], text=True).splitlines()[0]
+        compiler = f"{rustc_ver}; {cargo_ver}"
     samples = sorted((ROOT / "examples").glob("*.mo"))
     if len(samples) < 12:
         raise RuntimeError(f"expected at least twelve samples, found {len(samples)}")
@@ -128,8 +140,6 @@ def main():
     cpu_model = next(line.split(":", 1)[1].strip() for line in cpu_info.splitlines()
                      if line.startswith("model name"))
     cgroup = pathlib.Path("/sys/fs/cgroup/cpu.max")
-    rustc_ver = subprocess.check_output(["rustc", "--version"], text=True).splitlines()[0]
-    cargo_ver = subprocess.check_output(["cargo", "--version"], text=True).splitlines()[0]
     try:
         binary_rel = str(binary.relative_to(ROOT))
     except ValueError:
@@ -143,7 +153,7 @@ def main():
                     "cpu_max": cgroup.read_text().strip() if cgroup.exists() else None,
                     "memory": pathlib.Path("/proc/meminfo").read_text().splitlines()[0],
                     "python": platform.python_version(),
-                    "compiler": f"{rustc_ver}; {cargo_ver}",
+                    "compiler": compiler,
                     "load_before": load_before, "load_after": load_after},
         "build_command": build, "binary": binary_rel,
         "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),

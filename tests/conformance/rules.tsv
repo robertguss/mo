@@ -276,6 +276,7 @@ rule	accepts	refuses	stops	gap	drivers	cost	untestable
 14/40	lib-crypto-date				lib/crypto.mo:seal,lib/crypto.mo:open,lib/crypto.mo:hash_password,crates/mo-prim/src/crypto.rs:sha256_fips_180_4_and_hmac_rfc_4231,crates/mo-prim/src/crypto.rs:aes_256_gcm_nist_vectors_and_errors,crates/mo-prim/src/crypto.rs:scrypt_rfc_7914_phc_and_constant_time_eq,ci/check_crypto.py:main
 14/41	lib-crypto-date				lib/date.mo:from_ymd,lib/date.mo:parse_iso,lib/date.mo:from_time_utc,lib/date.mo:add_months,lib/date.mo:days_between,lib/date.mo:to_json,lib/date.mo:from_json
 14/42					lib/inspect.mo:to_json,lib/inspect.mo:render_json
+14/43					ci/check_conformance.py:check_bidirectional_surfaces
 15/1							Roadmap only: it names later phases and changes no rule of v0.1.
 A/1		e0412			ci/check_errors.py:check_cases
 A/2		e0412			ci/check_errors.py:check_cases

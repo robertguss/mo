@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Mo Bytecode v0.3 (`MOBC`) binary reader, writer, disassembler, structural validator, and verifier.
+//! Mo Bytecode v0.4 (`MOBC`) binary reader, writer, disassembler, structural validator, and verifier.
 
 pub mod disassemble;
 pub mod read;
@@ -19,7 +19,7 @@ pub use write::{WriteError, encode, write};
 
 pub const BYTECODE_MAGIC: [u8; 4] = *b"MOBC";
 pub const BYTECODE_MAJOR: u16 = 0;
-pub const BYTECODE_MINOR: u16 = 3;
+pub const BYTECODE_MINOR: u16 = 4;
 pub const BYTECODE_HEADER_SIZE: usize = 20;
 pub const BYTECODE_FLAGS_NONE: u32 = 0;
 pub const BYTECODE_FLAGS_SERVICES: u32 = 1;
@@ -555,7 +555,7 @@ impl BytecodeFile {
     }
 }
 
-/// Decode, structurally validate, and verify a `.bc` v0.3 binary image.
+/// Decode, structurally validate, and verify a `.bc` v0.4 binary image.
 pub fn load(bytes: &[u8]) -> Result<BytecodeFile, LoadError> {
     let file = read::decode(bytes)?;
     verify::verify_module(&file)?;
@@ -599,7 +599,7 @@ mod tests {
     #[test]
     fn minimal_bytecode_decodes_and_validates() {
         let raw = build_minimal_bc();
-        let file = load(&raw).expect("minimal .bc v0.3 must load");
+        let file = load(&raw).expect("minimal .bc v0.4 must load");
         assert_eq!(file.header.major, BYTECODE_MAJOR);
         assert_eq!(file.header.minor, BYTECODE_MINOR);
         assert!(file.functions.is_empty());
@@ -620,7 +620,7 @@ mod tests {
 
         // Unsupported version
         let mut bad_ver = valid.clone();
-        bad_ver[6] = 4;
+        bad_ver[6] = 255;
         assert!(load(&bad_ver).is_err());
 
         // Unknown header flags
@@ -640,6 +640,18 @@ mod tests {
         let sum = fnv1a(FNV_OFFSET, &trailing[BYTECODE_HEADER_SIZE..]);
         trailing[12..20].copy_from_slice(&sum.to_le_bytes());
         assert!(load(&trailing).is_err());
+    }
+
+    #[test]
+    fn rejects_previous_wire_version_before_decoding() {
+        let mut old = build_minimal_bc();
+        old[6..8].copy_from_slice(&3u16.to_le_bytes());
+        let load_error = load(&old).expect_err("must not interpret v0.3 primitive IDs as v0.4");
+        let text_error = disassemble::disassemble(&old).expect_err("must not disassemble v0.3");
+        for error in [load_error, text_error] {
+            assert_eq!(error.offset, 6);
+            assert_eq!(error.reason, "unsupported version or flags");
+        }
     }
 
     #[test]

@@ -1,4 +1,5 @@
 import errno
+import json
 import os
 import pathlib
 import subprocess
@@ -182,6 +183,10 @@ def anchors(binary):
                 assert not result.stdout
             else:
                 assert b"Main.twice.promise.1.allows.1" in result.stdout
+        symbols = run(binary, ["check", "--emit=symbols", str(path)], 0)
+        assert not symbols.stderr and json.loads(symbols.stdout)["entry_module"] == "Main"
+        symbols_json = run(binary, ["check", "--emit=symbols", "--json", str(path)], 0)
+        assert not symbols_json.stderr and symbols_json.stdout == symbols.stdout
         result = run(binary, ["run", str(path)], 37)
         assert result.stdout == b"main\n" and not result.stderr
 
@@ -202,9 +207,11 @@ def anchors(binary):
                 assert diags[-1]["headline"] == "a forbids anchor was accepted"
                 assert not diags[-1]["secondary"]
             for args in (["check"], ["run"], ["check", "--emit=core"],
-                         ["check", "--emit=bytecode"]):
+                         ["check", "--emit=bytecode"], ["check", "--emit=symbols"]):
                 result = run(binary, [*args, str(path)], 1)
                 assert not result.stdout and b"E1405" in result.stderr
+            symbols_json = run(binary, ["check", "--emit=symbols", "--json", str(path)], 1)
+            assert records(symbols_json, "check") == items
 
         # A second false condition must retain its own source line, while a
         # rejected forbids may short-circuit before a later stop.

@@ -2069,7 +2069,28 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             Some(b"--sandbox"),
         ));
     }
-    if out.json && out.emit != EmitKind::None {
+    if out.sandbox && out.state_dir.is_some() {
+        return Err(refuse(
+            "--state-dir and --sandbox cannot be combined",
+            Some(b"--state-dir"),
+            Some(b"--sandbox"),
+        ));
+    }
+    if out.sandbox && out.file(0).ends_with(b".bc") {
+        return Err(refuse(
+            "mo run --sandbox requires a source file, not .bc bytecode",
+            Some(out.file(0)),
+            None,
+        ));
+    }
+    if out.emit == EmitKind::Symbols && out.upgrade_from.is_some() {
+        return Err(refuse(
+            "--upgrade-from and --emit=symbols cannot be combined",
+            Some(b"--upgrade-from"),
+            Some(b"--emit=symbols"),
+        ));
+    }
+    if out.json && matches!(out.emit, EmitKind::Core | EmitKind::Bytecode) {
         return Err(refuse(
             "--json and --emit cannot be combined",
             Some(b"--json"),

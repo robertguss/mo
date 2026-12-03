@@ -45,7 +45,7 @@ fn tools_list() -> String {
         ),
         file_tool(
             "mo_symbols",
-            "Index a program: modules, types, functions, call edges and specs",
+            "Index a program: modules, types, functions, call edges and specs; returns diagnostic records on check failure",
             "",
         ),
         file_tool(
@@ -188,7 +188,7 @@ fn call_tool(library: Option<&[u8]>, name: &str, args: Option<&JsonValue>) -> (S
             None => run_mo(library, &["test", "--json", &file]),
         },
         "mo_fix" => run_mo(library, &["fix", &file]),
-        "mo_symbols" => run_mo(library, &["check", "--emit=symbols", &file]),
+        "mo_symbols" => run_mo(library, &["check", "--emit=symbols", "--json", &file]),
         "mo_diff" => match extra("old") {
             Some(old) => run_mo(library, &["diff", "--json", &old, &file]),
             None => run_mo(library, &["diff", "--json", &file]),
