@@ -238,31 +238,7 @@ fn write_trace_recording(dest: &[u8], entry_source: &str, bytes: &[u8], errors: 
     } else {
         dest_path.into_owned()
     };
-    let write_res = {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-
-            let _ = std::fs::remove_file(&target);
-            let prev_mask = rustix::process::umask(rustix::fs::Mode::from_bits_truncate(0o077));
-            let opened = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-                .open(&target);
-            let _ = rustix::process::umask(prev_mask);
-            opened.and_then(|mut file| {
-                let _ = rustix::fs::fchmod(&file, rustix::fs::Mode::from_bits_truncate(0o600));
-                std::io::Write::write_all(&mut file, bytes)
-            })
-        }
-        #[cfg(not(unix))]
-        {
-            std::fs::write(&target, bytes)
-        }
-    };
-    if let Err(err) = write_res {
+    if let Err(err) = mo_host::trace_file::write_recording(&target, bytes) {
         let _ = errors.write_all(
             format!(
                 "mo: could not write the flight recording to {}: {}

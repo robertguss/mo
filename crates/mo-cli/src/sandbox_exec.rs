@@ -517,9 +517,13 @@ fn compile_and_run_sandboxed(
         None => None,
     };
 
+    let apply_limits = if cli.unconfined && !cli.confine_child {
+        mo_host::confine::apply_unconfined_sandbox_rlimits
+    } else {
+        mo_host::confine::apply_child_rlimits
+    };
     if cli.rlimit_child
-        && let Err(step) =
-            mo_host::confine::apply_child_rlimits(MO_LIMIT_CHECK_MEMORY, MO_LIMIT_CHECK_CPU_SECONDS)
+        && let Err(step) = apply_limits(MO_LIMIT_CHECK_MEMORY, MO_LIMIT_CHECK_CPU_SECONDS)
     {
         return fail_sandbox(
             cli,

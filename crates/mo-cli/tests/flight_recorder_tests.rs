@@ -29,6 +29,181 @@ fn temp_dir(tag: &str) -> Result<PathBuf, Box<dyn Error>> {
     Ok(dir)
 }
 
+#[test]
+fn exported_trace_replays_sensitive_options_and_scrubs_forwarded_values()
+-> Result<(), Box<dyn Error>> {
+    use mo_host::trace::{
+        RecordedHttpRequest, TraceBoundaryEvent, TraceEventResult, decode_trace, encode_trace,
+        redact_http_trace_bytes,
+    };
+
+    let dir = temp_dir("export-options")?;
+    let source = dir.join("main.mo");
+    let raw = dir.join("raw.motrace");
+    let exported = dir.join("export.motrace");
+    fs::write(
+        &source,
+        r#"module Main
+
+fn main(env: Env, console: Console) : Int
+  token = env.get("TEST_TOKEN") or stop "missing token"
+  console.print(token)
+  case env.get("UNSET_SECRET")
+    Some(_): 1
+    None: 0
+  end
+end
+"#,
+    )?;
+    let token = "fixture-\"value\"";
+    let xsrf = "fixture-xsrf-value";
+    let run = Command::new(mo_bin())
+        .args(["run", "--record"])
+        .arg(&raw)
+        .arg(&source)
+        .env("TEST_TOKEN", token)
+        .env_remove("UNSET_SECRET")
+        .output()?;
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let mut trace = decode_trace(&fs::read(&raw)?)?;
+    trace.args.push(xsrf.to_owned());
+    trace.http_request = Some(RecordedHttpRequest {
+        method: "GET".into(),
+        target: "/".into(),
+        body: xsrf.as_bytes().into(),
+        headers: vec![
+            ("X-Xsrf-Token".into(), xsrf.into()),
+            ("X-Forwarded".into(), xsrf.into()),
+        ],
+    });
+    let (text, display) = trace
+        .events
+        .iter()
+        .find_map(|e| match e {
+            TraceBoundaryEvent::HostOp {
+                op,
+                args_saved,
+                args_display,
+                ..
+            } if *op == mo_def::HostOpId::ConsolePrint as u32 => {
+                Some((args_saved[1].clone(), args_display[1].clone()))
+            }
+            _ => None,
+        })
+        .ok_or("missing recorded console argument")?;
+    trace.events.insert(
+        0,
+        TraceBoundaryEvent::ActorCall {
+            seq: 0,
+            descriptor: 0,
+            tool: 0,
+            tool_name: "fixture".into(),
+            args_saved: vec![text.clone()],
+            args_display: vec![display.clone()],
+            status: 0,
+            reply_saved: Some(text),
+            reply_display: display,
+        },
+    );
+    let input = encode_trace(&trace)?;
+    let bytes = redact_http_trace_bytes(&input).ok_or("expected export")?;
+    let searchable = String::from_utf8_lossy(&bytes);
+    for secret in [xsrf, token, "fixture-\\\"value\\\""] {
+        assert!(!searchable.contains(secret));
+    }
+    let mut clean = decode_trace(&bytes)?;
+    let TraceBoundaryEvent::ActorCall {
+        args_saved,
+        args_display,
+        reply_saved,
+        reply_display,
+        ..
+    } = clean.events.remove(0)
+    else {
+        return Err("expected actor call".into());
+    };
+    assert_eq!(args_display[0], "\"<REDACTED>\"");
+    assert_eq!(args_display[0], reply_display);
+    assert_eq!(Some(&args_saved[0]), reply_saved.as_ref());
+    // Remove the synthetic actor event: the remaining real events must replay, not
+    // merely decode as a trace container. In particular Env.get still returns Some/None.
+    fs::write(&exported, encode_trace(&clean)?)?;
+    let replay = Command::new(mo_bin())
+        .arg("replay")
+        .arg(exported)
+        .output()?;
+    assert!(
+        replay.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&replay.stdout),
+        String::from_utf8_lossy(&replay.stderr)
+    );
+
+    fs::write(&raw, &input)?;
+    let generated = Command::new(mo_bin())
+        .args(["replay", "--to-test"])
+        .arg(&raw)
+        .output()?;
+    assert!(
+        generated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&generated.stderr)
+    );
+    let block = std::str::from_utf8(&generated.stdout)?;
+    assert!(block.contains("\"TEST_TOKEN\": \"<REDACTED>\""), "{block}");
+    assert!(!block.contains("UNSET_SECRET"));
+
+    // With -o the original module is part of the export, too.
+    let dest = dir.join("generated.mo");
+    let original = fs::read_to_string(&source)?;
+    fs::write(&source, format!("{original}\n## fixture: {xsrf}\n"))?;
+    let refused = Command::new(mo_bin())
+        .args(["replay", "--to-test", "-o"])
+        .arg(&dest)
+        .arg(&raw)
+        .output()?;
+    assert!(!refused.status.success());
+    assert!(!dest.exists());
+    fs::write(&source, original)?;
+
+    let mut large = trace.clone();
+    large
+        .env
+        .extend((0..70).map(|i| (format!("KEY_{i}"), format!("value_{i}"))));
+    assert!(redact_http_trace_bytes(&encode_trace(&large)?).is_none());
+
+    // A copied opaque choice cannot be rewritten as if it were a Text leaf.
+    let some = trace
+        .events
+        .iter()
+        .find_map(|e| match e {
+            TraceBoundaryEvent::HostOp {
+                result: TraceEventResult::Saved(bytes),
+                result_display,
+                ..
+            } if result_display.starts_with("Some(") => Some(bytes.clone()),
+            _ => None,
+        })
+        .ok_or("missing Some")?;
+    if let TraceBoundaryEvent::ActorCall { reply_saved, .. } = &mut trace.events[0] {
+        *reply_saved = Some(some);
+    }
+    fs::write(&raw, encode_trace(&trace)?)?;
+    assert!(redact_http_trace_bytes(&fs::read(&raw)?).is_none());
+    let refused = Command::new(mo_bin())
+        .args(["replay", "--to-test"])
+        .arg(&raw)
+        .output()?;
+    assert!(!refused.status.success());
+    assert!(refused.stdout.is_empty());
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
 fn json_string_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     let needle = format!("\"{key}\":\"");
     let start = line.find(&needle)? + needle.len();
