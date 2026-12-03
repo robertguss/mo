@@ -37,12 +37,12 @@ use mo_def::limits::{
     MO_CLI_CHECK_SIZE, MO_LIMIT_API_BODY_BYTES, MO_LIMIT_API_CHUNK_OVERHEAD_BYTES,
     MO_LIMIT_API_HEADER_BYTES, MO_LIMIT_API_HEADERS, MO_LIMIT_API_JOB_POLL_US,
     MO_LIMIT_API_JOB_WORK, MO_LIMIT_API_KEEPALIVE_CONNS, MO_LIMIT_API_KEEPALIVE_IDLE_US,
-    MO_LIMIT_API_KEEPALIVE_REQUESTS, MO_LIMIT_API_QUEUE, MO_LIMIT_API_READ_US,
-    MO_LIMIT_API_REQUEST_HEAP, MO_LIMIT_API_REQUEST_WORK, MO_LIMIT_API_SSE_PUBLISH_PER_RESPONSE,
-    MO_LIMIT_API_WATCH_POLL_US, MO_LIMIT_API_WORKERS, MO_LIMIT_API_WORKERS_MAX,
-    MO_LIMIT_API_WRITE_US, MO_LIMIT_API_WS_IDLE_US, MO_LIMIT_API_WS_MESSAGE_BYTES,
-    MO_LIMIT_HOST_PATH_SIZE, MO_LIMIT_MCP_SESSIONS, MO_LIMIT_STATIC_FILE_BYTES,
-    MO_SOURCE_STACK_SIZE,
+    MO_LIMIT_API_KEEPALIVE_REQUESTS, MO_LIMIT_API_MCP_BODY_BYTES, MO_LIMIT_API_QUEUE,
+    MO_LIMIT_API_READ_US, MO_LIMIT_API_REQUEST_HEAP, MO_LIMIT_API_REQUEST_WORK,
+    MO_LIMIT_API_SSE_PUBLISH_PER_RESPONSE, MO_LIMIT_API_WATCH_POLL_US, MO_LIMIT_API_WORKERS,
+    MO_LIMIT_API_WORKERS_MAX, MO_LIMIT_API_WRITE_US, MO_LIMIT_API_WS_IDLE_US,
+    MO_LIMIT_API_WS_MESSAGE_BYTES, MO_LIMIT_HOST_PATH_SIZE, MO_LIMIT_MCP_SESSION_ID_BYTES,
+    MO_LIMIT_MCP_SESSIONS, MO_LIMIT_STATIC_FILE_BYTES, MO_SOURCE_STACK_SIZE,
 };
 use mo_host::HostContext;
 #[cfg(unix)]
@@ -54,7 +54,9 @@ use mo_vm::{Image, Limits, Outcome, Process, SharedActorRuntime};
 use crate::binary::bundle::read_bundle;
 use crate::binary::hex_encode;
 #[cfg(unix)]
-use crate::durable_actors::{DurableActorHost, DurableActorStartConfig};
+use crate::durable_actors::{
+    ActorCallAbi, DurableActorHost, DurableActorStartConfig, actor_call_abi,
+};
 use crate::listener::signals::{install_signal_handlers, is_signalled, reset_signal};
 use crate::sse_broker::{
     SSE_PUBLISH_HEADER, SSE_SUBSCRIBE_HEADER, SseBroker, SsePublishSpec, SseSubscribeSpec,
@@ -70,7 +72,7 @@ use crate::websocket::{Step, WEBSOCKET_HEADER, WebSocket};
 
 const MCP_OPEN_SESSION_HEADER: &str = "X-Mo-Mcp-Session";
 const MCP_SESSION_ID_HEADER: &str = "X-Mo-Mcp-Session-Id";
-const MCP_MAX_BODY_BYTES: usize = 10 * 1024 * 1024;
+const MCP_MAX_BODY_BYTES: usize = MO_LIMIT_API_MCP_BODY_BYTES as usize;
 
 const UNICODE_METRICS: DisplayMetrics = DisplayMetrics {
     next_grapheme: mo_prim::unicode16::next_grapheme_bytes,
@@ -149,15 +151,16 @@ pub fn probe_entry_api(entry_path: &[u8]) -> bool {
 }
 
 /// Checks whether a data directory's recorded program declares a top-level `api` block.
-#[must_use]
-pub fn probe_data_dir_api(data_dir: &Path, actor: Option<&str>) -> bool {
-    let Ok(db_path) = resolve_offline_actor_store(data_dir, actor) else {
-        return false;
-    };
+pub fn probe_data_dir_api(data_dir: &Path, actor: Option<&str>) -> Result<bool, String> {
+    crate::store_path::refuse_legacy_actor_store(data_dir)?;
+    let db_path = resolve_offline_actor_store(data_dir, actor)?;
     let Ok(Some(prog)) = read_program_from_file_recovering(&db_path) else {
-        return false;
+        return Ok(false);
     };
-    inspect_bundle_actors(&prog.bundle).is_some_and(|(has_api, _)| has_api)
+    if crate::store_path::uses_retired_service(&prog.bundle) {
+        return Err(crate::store_path::RETIRED_STORE_MESSAGE.to_string());
+    }
+    Ok(inspect_bundle_actors(&prog.bundle).is_some_and(|(has_api, _)| has_api))
 }
 
 #[derive(Clone)]
@@ -179,6 +182,8 @@ pub(crate) struct DurableActorSpec {
     pub(crate) svc_idx: u32,
     pub(crate) actor_name: String,
     pub(crate) module_name: String,
+    #[cfg(unix)]
+    call_abi: ActorCallAbi,
 }
 
 #[derive(Clone)]
@@ -274,7 +279,6 @@ struct ApiCompileSpec {
     initial_states: Vec<mo_vm::ExportedActorState>,
     #[cfg(unix)]
     existing_durable: BTreeMap<String, Arc<DurableActorHost>>,
-    update_durable_descriptors: bool,
 }
 
 fn compile_api_generation(spec: ApiCompileSpec) -> ApiCompileResult {
@@ -312,10 +316,7 @@ fn compile_api_inner(spec: ApiCompileSpec) -> ApiCompileResult {
         initial_states,
         #[cfg(unix)]
         existing_durable,
-        update_durable_descriptors,
     } = spec;
-    #[cfg(not(unix))]
-    let _ = update_durable_descriptors;
     let library = library.as_deref();
     let mut sources = SourceMap::new();
     let mut diags = DiagBag::new();
@@ -529,19 +530,23 @@ fn compile_api_inner(spec: ApiCompileSpec) -> ApiCompileResult {
                 .map(|sym| program.interfaces.symbol(sym).name.clone())
                 .unwrap_or_else(|| module_name.clone());
             #[cfg(unix)]
-            if let Some(existing) = existing_durable
-                .get(&actor_name)
-                .or_else(|| existing_durable.get(&module_name))
-            {
-                if update_durable_descriptors {
-                    existing.set_descriptor(svc_idx);
-                }
+            if let Some(existing) = existing_durable.get(&format!("{module_name}.{actor_name}")) {
                 durable_actors.insert(svc_idx, Arc::clone(existing));
             }
+            #[cfg(unix)]
+            let call_abi = actor_call_abi(img.file(), svc_idx).ok_or_else(|| {
+                (
+                    1,
+                    b"error E1409: durable actor call schema is invalid\n".to_vec(),
+                    watched.clone(),
+                )
+            })?;
             durable_specs.push(DurableActorSpec {
                 svc_idx,
                 actor_name,
                 module_name,
+                #[cfg(unix)]
+                call_abi,
             });
         } else if !ephemeral_services.contains(&svc_idx) {
             ephemeral_services.push(svc_idx);
@@ -1502,11 +1507,17 @@ impl PoolUpgradeSync {
 }
 
 impl crate::protocol::server::UpgradeSync for PoolUpgradeSync {
-    fn prepare(&self, bundle: &[u8], context: &[u8]) -> Result<(), String> {
+    fn prepare(&self, bundle: &[u8], context: &[u8], actor: Option<&str>) -> Result<(), String> {
         let Some(pool) = self.pool.get().and_then(Weak::upgrade) else {
             return Ok(());
         };
-        pool.stage_bundle(bundle, (!context.is_empty()).then_some(context))
+        let permit = pool
+            .reserve_reload()
+            .ok_or("another API reload is in progress")?;
+        pool.stage_bundle(bundle, (!context.is_empty()).then_some(context), actor)?;
+        // The actor thread now owns the staged generation through commit or abort.
+        std::mem::forget(permit);
+        Ok(())
     }
 
     fn begin_quiesce(&self) {
@@ -1531,6 +1542,7 @@ impl crate::protocol::server::UpgradeSync for PoolUpgradeSync {
     fn abort(&self) {
         if let Some(pool) = self.pool.get().and_then(Weak::upgrade) {
             pool.dispatch_gate.finish_quiesce(true);
+            pool.reload_pending.store(false, Ordering::Release);
         }
     }
 }
@@ -1538,6 +1550,7 @@ impl crate::protocol::server::UpgradeSync for PoolUpgradeSync {
 pub(crate) struct WorkerPool {
     pub(crate) active_gen: Mutex<Arc<ApiGeneration>>,
     dispatch_gate: DispatchGate,
+    reload_pending: AtomicBool,
     queue: Mutex<(VecDeque<HttpConn>, bool)>,
     idle_parked: Mutex<Vec<HttpConn>>,
     wake_write: Arc<OwnedFd>,
@@ -1545,7 +1558,8 @@ pub(crate) struct WorkerPool {
     job_cv: Condvar,
     sse_broker: SseBroker,
     sse_relay: SseRelayPool,
-    mcp_sessions: Mutex<VecDeque<String>>,
+    mcp_sessions: Mutex<VecDeque<(String, String)>>,
+    mcp_authorities: Vec<String>,
     stopping: AtomicBool,
     pub(crate) data_dir: PathBuf,
     pub(crate) bound_bind: String,
@@ -1574,7 +1588,24 @@ fn worker_env_vars(pool: &WorkerPool) -> Vec<(String, String)> {
 }
 
 #[cfg(unix)]
+struct ReloadPermit<'a>(&'a AtomicBool);
+
+#[cfg(unix)]
+impl Drop for ReloadPermit<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(unix)]
 impl WorkerPool {
+    fn reserve_reload(&self) -> Option<ReloadPermit<'_>> {
+        self.reload_pending
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()?;
+        Some(ReloadPermit(&self.reload_pending))
+    }
+
     pub(crate) fn is_stopping(&self) -> bool {
         self.stopping.load(Ordering::Relaxed) || is_signalled()
     }
@@ -1605,35 +1636,35 @@ impl WorkerPool {
             .find_map(|h| h.exit_code())
     }
 
-    pub(crate) fn has_mcp_session(&self, sid: &str) -> bool {
+    fn has_mcp_session(&self, path: &str, sid: &str) -> bool {
         let guard = self
             .mcp_sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.iter().any(|s| s == sid)
+        guard.iter().any(|(p, s)| p == path && s == sid)
     }
 
-    pub(crate) fn open_mcp_session(&self) -> String {
-        let mut raw = [0u8; 16];
-        let _ = getrandom::fill(&mut raw);
+    fn open_mcp_session(&self, path: &str) -> Option<String> {
+        let mut raw = [0u8; MO_LIMIT_MCP_SESSION_ID_BYTES as usize / 2];
+        getrandom::fill(&mut raw).ok()?;
         let sid = hex_encode(&raw);
         let mut guard = self
             .mcp_sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while guard.len() >= MO_LIMIT_MCP_SESSIONS as usize {
+        if guard.len() >= MO_LIMIT_MCP_SESSIONS as usize {
             guard.pop_front();
         }
-        guard.push_back(sid.clone());
-        sid
+        guard.push_back((path.to_string(), sid.clone()));
+        Some(sid)
     }
 
-    pub(crate) fn close_mcp_session(&self, sid: &str) {
+    fn close_mcp_session(&self, path: &str, sid: &str) {
         let mut guard = self
             .mcp_sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.retain(|s| s != sid);
+        guard.retain(|(p, s)| p != path || s != sid);
     }
 
     pub(crate) fn collect_existing_durable(
@@ -1641,9 +1672,10 @@ impl WorkerPool {
     ) -> BTreeMap<String, Arc<DurableActorHost>> {
         let mut map = BTreeMap::new();
         for host in generation.durable_actors.values() {
-            map.insert(host.actor_name().to_string(), Arc::clone(host));
-            map.entry(host.module_name().to_string())
-                .or_insert_with(|| Arc::clone(host));
+            map.insert(
+                format!("{}.{}", host.module_name(), host.actor_name()),
+                Arc::clone(host),
+            );
         }
         map
     }
@@ -1652,6 +1684,7 @@ impl WorkerPool {
         &self,
         bundle_bytes: &[u8],
         context_bytes: Option<&[u8]>,
+        actor: Option<&str>,
     ) -> Result<(), String> {
         let prev = self.current_gen();
         let exported = prev
@@ -1671,14 +1704,16 @@ impl WorkerPool {
             collect_watch: false,
             initial_states: exported,
             existing_durable,
-            update_durable_descriptors: false,
         })
         .map_err(|(_, diag, _)| String::from_utf8_lossy(&diag).trim().to_string())?;
+        check_durable_reload(&prev, &next_gen, actor)?;
+        run_start_jobs(self, &next_gen)?;
         self.dispatch_gate.set_staged(Arc::new(next_gen));
         Ok(())
     }
 
     pub(crate) fn commit_staged_bundle(self: &Arc<Self>) {
+        let _permit = ReloadPermit(&self.reload_pending);
         let Some(arc_next) = self.dispatch_gate.take_staged() else {
             self.dispatch_gate.finish_quiesce(true);
             return;
@@ -1687,7 +1722,6 @@ impl WorkerPool {
         for (&svc_idx, host) in &arc_next.durable_actors {
             host.set_descriptor(svc_idx);
         }
-        let has_on_start = arc_next.jobs.iter().any(|j| j.on_start);
         {
             let mut ag = self
                 .active_gen
@@ -1697,17 +1731,6 @@ impl WorkerPool {
         }
         self.job_cv.notify_all();
         self.dispatch_gate.finish_quiesce(false);
-        if has_on_start {
-            let pool_bg = Arc::clone(self);
-            let gen_bg = Arc::clone(&arc_next);
-            let _ = std::thread::Builder::new()
-                .name("mo-on-start".to_string())
-                .spawn(move || {
-                    if let Err(reason) = run_start_jobs(&pool_bg, &gen_bg) {
-                        eprintln!("mo serve: {reason}");
-                    }
-                });
-        }
     }
 
     pub(crate) fn hot_reload(
@@ -1715,6 +1738,9 @@ impl WorkerPool {
         entry_file: &[u8],
         library: Option<&Path>,
     ) -> Result<(u64, Vec<String>), String> {
+        let _permit = self
+            .reserve_reload()
+            .ok_or("another API reload is in progress")?;
         let prev = self.current_gen();
         let exported = prev
             .actors
@@ -1734,9 +1760,9 @@ impl WorkerPool {
             collect_watch: false,
             initial_states: exported,
             existing_durable,
-            update_durable_descriptors: true,
         })
         .map_err(|(_, diag, _)| String::from_utf8_lossy(&diag).trim().to_string())?;
+        check_durable_reload(&prev, &next_gen, None)?;
         run_start_jobs(self, &next_gen)?;
         let mut actual_preserved: Vec<String> = next_gen
             .actors
@@ -1752,6 +1778,9 @@ impl WorkerPool {
         for host in next_gen.durable_actors.values() {
             actual_preserved.push(host.actor_name().to_string());
         }
+        for (&idx, host) in &next_gen.durable_actors {
+            host.set_descriptor(idx);
+        }
         {
             let mut ag = self
                 .active_gen
@@ -1759,8 +1788,41 @@ impl WorkerPool {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             *ag = Arc::new(next_gen);
         }
+        self.job_cv.notify_all();
         Ok((next_id, actual_preserved))
     }
+}
+
+#[cfg(unix)]
+fn check_durable_reload(
+    previous: &ApiGeneration,
+    next: &ApiGeneration,
+    upgraded_actor: Option<&str>,
+) -> Result<(), String> {
+    if previous.durable_specs.len() != next.durable_specs.len() {
+        return Err(
+            "durable actor bindings changed; restart the API to change its actor layout".into(),
+        );
+    }
+    for after in &next.durable_specs {
+        let Some(before) = previous.durable_specs.iter().find(|before| {
+            before.actor_name == after.actor_name && before.module_name == after.module_name
+        }) else {
+            return Err(
+                "durable actor bindings changed; restart the API to change its actor layout".into(),
+            );
+        };
+        let name = format!("{}.{}", after.module_name, after.actor_name);
+        if !next.durable_actors.contains_key(&after.svc_idx) {
+            return Err(format!("durable actor `{name}` has no running host"));
+        }
+        if upgraded_actor != Some(name.as_str()) && before.call_abi != after.call_abi {
+            return Err(format!(
+                "the call interface of durable actor `{name}` changed; upgrade that actor explicitly"
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -1943,6 +2005,38 @@ fn finish_api_trace(
 }
 
 #[cfg(unix)]
+fn mcp_admitted(headers: &[(String, String)], authorities: &[String], cors: Option<&str>) -> bool {
+    let mut hosts = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("host"));
+    let Some((_, host)) = hosts.next() else {
+        return false;
+    };
+    if hosts.next().is_some() || !authorities.iter().any(|a| a.eq_ignore_ascii_case(host)) {
+        return false;
+    }
+    let mut origins = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("origin"));
+    let Some((_, origin)) = origins.next() else {
+        return true;
+    };
+    if origins.next().is_some() {
+        return false;
+    }
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    matches!(scheme, "http" | "https")
+        && !authority.is_empty()
+        && !authority
+            .bytes()
+            .any(|b| matches!(b, b'/' | b'?' | b'#' | b'@' | b',' | b' ' | b'\t'))
+        && (authority.eq_ignore_ascii_case(host)
+            || cors.is_some_and(|allowed| allowed.eq_ignore_ascii_case(origin)))
+}
+
+#[cfg(unix)]
 fn dispatch_vm_request(
     pool: &WorkerPool,
     generation: &ApiGeneration,
@@ -1954,6 +2048,17 @@ fn dispatch_vm_request(
 ) -> DispatchOutcome {
     let is_mcp_route = generation.mcp_paths.iter().any(|p| p == req_path);
     if is_mcp_route {
+        if !mcp_admitted(
+            &req.headers,
+            &pool.mcp_authorities,
+            generation.cors.as_deref(),
+        ) {
+            send_error_status_opt(stream_opt, 403, "forbidden_authority");
+            return DispatchOutcome::Completed {
+                status: 403,
+                keep_alive: false,
+            };
+        }
         if req.body.len() > MCP_MAX_BODY_BYTES {
             send_error_status_opt(stream_opt, 413, "payload_too_large");
             return DispatchOutcome::Completed {
@@ -1966,7 +2071,7 @@ fn dispatch_vm_request(
                 .headers
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("mcp-session-id"))
-            && !pool.has_mcp_session(sid.trim())
+            && !pool.has_mcp_session(req_path, sid.trim())
         {
             send_error_status_opt(stream_opt, 404, "session_not_found");
             return DispatchOutcome::Completed {
@@ -2265,14 +2370,20 @@ fn dispatch_vm_request(
 
     if is_mcp_route && let Some(ref action) = mcp_session_action {
         if action == "open" {
-            let sid = pool.open_mcp_session();
+            let Some(sid) = pool.open_mcp_session(req_path) else {
+                send_error_status_opt(stream_opt, 503, "session_unavailable");
+                return DispatchOutcome::Completed {
+                    status: 503,
+                    keep_alive: false,
+                };
+            };
             head.push_str("Mcp-Session-Id: ");
             head.push_str(&sid);
             head.push_str("\r\n");
         } else if action == "close"
             && let Some(ref sid) = mcp_session_close_id
         {
-            pool.close_mcp_session(sid);
+            pool.close_mcp_session(req_path, sid);
         }
     }
 
@@ -2990,6 +3101,11 @@ pub fn run_serve_api(
         }
     }
 
+    if let Err(reason) = crate::store_path::refuse_legacy_actor_store(data_dir) {
+        return report_start_error(errors, &reason);
+    }
+
+    let mut checked_candidate = None;
     let (recorded_bundle, recorded_context): (Option<Vec<u8>>, Option<Vec<u8>>) =
         if opts.entry_file.is_none() {
             let db_path = match resolve_offline_actor_store(data_dir, opts.actor) {
@@ -3016,6 +3132,71 @@ pub fn run_serve_api(
                     );
                 }
             }
+        } else if let (Some(entry), Some(migration)) = (opts.entry_file, opts.migration) {
+            let mut sources = SourceMap::new();
+            let mut diags = DiagBag::new();
+            let Some(candidate) =
+                bundle_from_path_opts(entry, opts.library, true, false, &mut diags, &mut sources)
+            else {
+                return write_diags_text(&sources, &mut diags, errors);
+            };
+            let selected = opts.actor.and_then(|name| {
+                crate::store_path::resolve_actor_identity(&candidate.0, Some(name))
+                    .map(|(_, name)| name)
+            });
+            if opts.actor.is_some() && selected.is_none() {
+                return report_start_error(
+                    errors,
+                    "the selected durable actor is not in the candidate",
+                );
+            }
+            let db = match resolve_offline_actor_store(data_dir, selected.as_deref()) {
+                Ok(p) => p,
+                Err(reason) => return report_start_error(errors, &reason),
+            };
+            let old = match read_program_from_file_recovering(&db) {
+                Ok(Some(p)) => p,
+                _ => {
+                    return report_start_error(
+                        errors,
+                        "startup migration requires a readable recorded actor program",
+                    );
+                }
+            };
+            if crate::store_path::uses_retired_service(&old.bundle) {
+                return report_start_error(errors, crate::store_path::RETIRED_STORE_MESSAGE);
+            }
+            let context = if old.source == candidate.1 {
+                old.context
+            } else {
+                let mut sources = SourceMap::new();
+                let Some(checked) = crate::upgrade::bundle::check_bundle_program_for(
+                    &candidate.0,
+                    Some(&old.bundle),
+                    Some(migration),
+                    Some(&old.context),
+                    opts.library,
+                    opts.actor,
+                    &mut diags,
+                    &mut sources,
+                ) else {
+                    return write_diags_text(&sources, &mut diags, errors);
+                };
+                let Some((context, _)) = crate::binary::compile_context::write_compile_context(
+                    migration,
+                    &checked.old_files,
+                    None,
+                ) else {
+                    return report_start_error(
+                        errors,
+                        "could not encode the startup migration context",
+                    );
+                };
+                context
+            };
+            let bundle = candidate.0.clone();
+            checked_candidate = Some(candidate);
+            (Some(bundle), Some(context))
         } else {
             (None, None)
         };
@@ -3030,7 +3211,6 @@ pub fn run_serve_api(
         collect_watch: opts.watch && opts.entry_file.is_some(),
         initial_states: Vec::new(),
         existing_durable: BTreeMap::new(),
-        update_durable_descriptors: true,
     }) {
         Ok(v) => v,
         Err((st, msg, _)) => {
@@ -3102,9 +3282,32 @@ pub fn run_serve_api(
     };
     let wake_write = Arc::new(wake_write);
     let upgrade_sync = Arc::new(PoolUpgradeSync::new());
+    let admin_listener = match opts
+        .admin_socket
+        .map(crate::api_admin::BoundApiAdmin::bind)
+        .transpose()
+    {
+        Ok(listener) => listener,
+        Err(reason) => return report_start_error(errors, &reason),
+    };
+    let mut mcp_authorities = vec![
+        format!("127.0.0.1:{actual_port}"),
+        format!("localhost:{actual_port}"),
+        format!("[::1]:{actual_port}"),
+    ];
+    if let Ok(address) = bind_host.parse::<std::net::IpAddr>()
+        && !address.is_unspecified()
+    {
+        mcp_authorities.push(SocketAddr::new(address, actual_port).to_string());
+    }
+    if let Some(allowed) = opts.allow_host {
+        mcp_authorities.push(allowed.to_string());
+    }
 
     if !initial_gen.durable_specs.is_empty() {
-        let candidate_bundle = if let Some(entry_raw) = opts.entry_file {
+        let candidate_bundle = if checked_candidate.is_some() {
+            checked_candidate
+        } else if let Some(entry_raw) = opts.entry_file {
             let mut b_sources = SourceMap::new();
             let mut b_diags = DiagBag::new();
             match bundle_from_path_opts(
@@ -3130,18 +3333,48 @@ pub fn run_serve_api(
             .iter()
             .map(|s| (s.svc_idx, s.actor_name.clone()))
             .collect();
-        let store_layout = match resolve_durable_actor_stores(data_dir, &store_pairs) {
+        let mut store_layout = match resolve_durable_actor_stores(data_dir, &store_pairs) {
             Ok(v) => v,
             Err(msg) => return report_start_error(errors, &format!("mo serve: {msg}")),
         };
-
-        let mut authorities = vec![
-            format!("127.0.0.1:{actual_port}"),
-            format!("localhost:{actual_port}"),
-        ];
-        if let Some(ah) = opts.allow_host {
-            authorities.push(ah.to_string());
+        let startup_change = opts.upgrade || opts.adopt;
+        if startup_change && initial_gen.jobs.iter().any(|job| job.on_start) {
+            return report_start_error(
+                errors,
+                "checked startup with `every start` jobs is not supported; use a live push instead",
+            );
         }
+        let selected = if let Some(selector) = opts.actor {
+            let mut matches = initial_gen.durable_specs.iter().filter(|spec| {
+                selector == spec.actor_name
+                    || selector == format!("{}.{}", spec.module_name, spec.actor_name)
+            });
+            let selected = matches.next().filter(|_| matches.next().is_none());
+            match selected {
+                Some(spec) => Some(spec.svc_idx),
+                None => {
+                    return report_start_error(
+                        errors,
+                        "the selected durable actor is not uniquely bound to this API",
+                    );
+                }
+            }
+        } else if let [(idx, _, _)] = store_layout.as_slice() {
+            Some(*idx)
+        } else if startup_change {
+            return report_start_error(
+                errors,
+                "pass --actor NAME for a checked startup with multiple durable actors",
+            );
+        } else {
+            None
+        };
+        // Start and validate the other actors against their recorded programs before
+        // the selected actor is allowed to commit its upgrade.
+        if startup_change {
+            store_layout.sort_by_key(|(idx, _, _)| Some(*idx) == selected);
+        }
+
         let upgrade_sync_trait: Arc<dyn crate::protocol::server::UpgradeSync> =
             Arc::clone(&upgrade_sync) as Arc<dyn crate::protocol::server::UpgradeSync>;
         let wake_fd = Arc::clone(&wake_write);
@@ -3149,24 +3382,36 @@ pub fn run_serve_api(
             wake_poller(&wake_fd);
         });
 
-        let multi_durable = store_layout.len() > 1;
         for (svc_idx, actor_name, db_path) in store_layout {
-            let module_name = initial_gen
+            let Some(spec) = initial_gen
                 .durable_specs
                 .iter()
                 .find(|s| s.svc_idx == svc_idx)
-                .map_or_else(|| actor_name.clone(), |s| s.module_name.clone());
-            let actor_selector = multi_durable.then(|| actor_name.clone());
+            else {
+                return report_start_error(errors, "store layout contains an unbound actor");
+            };
+            let module_name = spec.module_name.clone();
+            let actor_selector = Some(format!("{module_name}.{actor_name}"));
+            let change_this_actor = startup_change && Some(svc_idx) == selected;
+            let use_recorded = opts.entry_file.is_none()
+                || (startup_change && !change_this_actor && db_path.exists());
             let host = match DurableActorHost::start(
                 DurableActorStartConfig {
                     bundle_spec: crate::serve::OwnedDurableBundleSpec {
-                        candidate: candidate_bundle.clone(),
+                        candidate: if use_recorded {
+                            None
+                        } else {
+                            candidate_bundle.clone()
+                        },
                         actor: actor_selector.clone(),
                         db_path,
                         library: opts.library.map(Path::to_path_buf),
-                        upgrade: opts.upgrade,
-                        adopt: opts.adopt,
-                        migration: opts.migration.map(str::to_string),
+                        upgrade: change_this_actor && opts.upgrade,
+                        adopt: change_this_actor && opts.adopt,
+                        migration: opts
+                            .migration
+                            .filter(|_| change_this_actor)
+                            .map(str::to_string),
                         unconfined: opts.unconfined,
                         limits: opts.limits,
                         executable: opts.executable.clone(),
@@ -3177,7 +3422,8 @@ pub fn run_serve_api(
                     module_name,
                     upgrade_actor_selector: actor_selector,
                     descriptor: svc_idx,
-                    authorities: authorities.clone(),
+                    api_call_abi: spec.call_abi.clone(),
+                    authorities: mcp_authorities.clone(),
                     upgrade_sync: Some(Arc::clone(&upgrade_sync_trait)),
                     on_stop_wake: Some(Arc::clone(&on_stop_wake)),
                 },
@@ -3199,7 +3445,6 @@ pub fn run_serve_api(
     let mut req_limits = opts.limits;
     req_limits.heap_size = MO_LIMIT_API_REQUEST_HEAP as usize;
 
-    let has_jobs = !initial_gen.jobs.is_empty();
     let sse_broker = match SseBroker::default_broker() {
         Ok(b) => b,
         Err(e) => {
@@ -3212,6 +3457,7 @@ pub fn run_serve_api(
     let pool = Arc::new(WorkerPool {
         active_gen: Mutex::new(Arc::new(initial_gen)),
         dispatch_gate: DispatchGate::new(),
+        reload_pending: AtomicBool::new(false),
         queue: Mutex::new((VecDeque::new(), false)),
         idle_parked: Mutex::new(Vec::new()),
         wake_write,
@@ -3220,6 +3466,7 @@ pub fn run_serve_api(
         sse_broker,
         sse_relay: SseRelayPool::default_pool(),
         mcp_sessions: Mutex::new(VecDeque::new()),
+        mcp_authorities,
         stopping: AtomicBool::new(false),
         data_dir: data_dir.to_path_buf(),
         bound_bind: bind_host.to_string(),
@@ -3240,12 +3487,8 @@ pub fn run_serve_api(
         return report_start_error(errors, &format!("mo serve did not start: {reason}"));
     }
 
-    let admin_handle = if let Some(sock_path) = opts.admin_socket {
-        match crate::api_admin::spawn_api_admin_thread(
-            sock_path,
-            Arc::clone(&pool),
-            opts.library.map(Path::to_path_buf),
-        ) {
+    let admin_handle = if let Some(listener) = admin_listener {
+        match listener.spawn(Arc::clone(&pool), opts.library.map(Path::to_path_buf)) {
             Ok(h) => Some(h),
             Err(err) => {
                 return report_start_error(errors, &format!("mo serve: {err}"));
@@ -3294,15 +3537,13 @@ pub fn run_serve_api(
         }
     }
 
-    let mut job_handle = if has_jobs {
+    let job_handle = {
         let p = Arc::clone(&pool);
         std::thread::Builder::new()
             .name("mo-api-jobs".to_string())
             .stack_size(2 << 20)
             .spawn(move || job_worker_main(p))
             .ok()
-    } else {
-        None
     };
 
     let scheme = if tls.is_some() { "https" } else { "http" };
@@ -3383,7 +3624,9 @@ pub fn run_serve_api(
         }
 
         if opts.watch && now >= next_watch {
-            if watched.iter().any(WatchedFile::changed) {
+            if watched.iter().any(WatchedFile::changed)
+                && let Some(_permit) = pool.reserve_reload()
+            {
                 let prev = pool.current_gen();
                 let exported = prev
                     .actors
@@ -3402,10 +3645,11 @@ pub fn run_serve_api(
                     collect_watch: true,
                     initial_states: exported,
                     existing_durable,
-                    update_durable_descriptors: true,
                 })
                 .and_then(|(next_gen, files)| {
-                    match run_start_jobs(&pool, &next_gen) {
+                    match check_durable_reload(&prev, &next_gen, None)
+                        .and_then(|()| run_start_jobs(&pool, &next_gen))
+                    {
                         Ok(()) => Ok((next_gen, files)),
                         Err(reason) => Err((
                             1,
@@ -3415,7 +3659,9 @@ pub fn run_serve_api(
                     }
                 }) {
                     Ok((next_gen, next_watch_files)) => {
-                        let start_jobs = !next_gen.jobs.is_empty();
+                        for (&idx, host) in &next_gen.durable_actors {
+                            host.set_descriptor(idx);
+                        }
                         {
                             let mut ag = pool
                                 .active_gen
@@ -3424,14 +3670,7 @@ pub fn run_serve_api(
                             *ag = Arc::new(next_gen);
                         }
                         watched = next_watch_files;
-                        if start_jobs && job_handle.is_none() {
-                            let p = Arc::clone(&pool);
-                            job_handle = std::thread::Builder::new()
-                                .name("mo-api-jobs".to_string())
-                                .stack_size(2 << 20)
-                                .spawn(move || job_worker_main(p))
-                                .ok();
-                        }
+                        pool.job_cv.notify_all();
                         let _g = pool
                             .log_mutex
                             .lock()

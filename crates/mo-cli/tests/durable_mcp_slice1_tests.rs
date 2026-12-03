@@ -313,6 +313,7 @@ end
         let child = Command::new(mo_bin())
             .args([
                 "serve",
+                "--unconfined",
                 "--data",
                 data.to_str().ok_or("utf8")?,
                 "--port",
@@ -490,20 +491,60 @@ end
             String::from_utf8_lossy(&fetch_beta.stderr)
         );
 
+        let push_alpha = || {
+            Command::new(mo_bin())
+                .arg("push")
+                .arg(v2_dir.join("main.mo"))
+                .arg("--admin-socket")
+                .arg(&sock1)
+                .args([
+                    "--actor",
+                    "Alpha",
+                    "--migrate",
+                    "AlphaMod.migrate_alpha",
+                    "--json",
+                ])
+                .output()
+        };
+
+        // A failing candidate start job must not publish the new API or migrate Alpha.
+        fs::write(
+            v2_dir.join("main.mo"),
+            format!(
+                "{}\nfn refuse_start(_payload: Json) : Result(Unit, Text)\n  Error(\"not ready\")\nend\n",
+                main_v2
+                    .replace("module Main", "module Main\nuse Json")
+                    .replace(
+                        "  port 8080",
+                        "  port 8080\n  job \"startup\" refuse_start every start"
+                    )
+            ),
+        )?;
+        let refused = push_alpha()?;
+        assert!(!refused.status.success());
+        let report = String::from_utf8(refused.stdout)?;
+        assert!(report.contains("job startup failed at start"), "{report}");
+        let (st, _, health) = http_raw(port, "GET", "/health", &[], &[])?;
+        assert_eq!(st, 200);
+        assert_eq!(health, br#""ok""#);
+
+        fs::write(v2_dir.join("main.mo"), main_v2)?;
+        // Reordering Beta's calls cannot be published by an upgrade targeting Alpha.
+        fs::write(
+            v2_dir.join("beta-mod.mo"),
+            beta_mo.replace("calls set_note, boom", "calls boom, set_note"),
+        )?;
+        let refused = push_alpha()?;
+        assert!(!refused.status.success());
+        let report = String::from_utf8(refused.stdout)?;
+        assert!(
+            report.contains("the call interface of durable actor `BetaMod.Beta` changed"),
+            "{report}"
+        );
+
         // Live `mo push` targeting `--actor Alpha` with `--migrate`.
-        let push = Command::new(mo_bin())
-            .args([
-                "push",
-                v2_dir.join("main.mo").to_str().ok_or("utf8")?,
-                "--admin-socket",
-                sock1.to_str().ok_or("utf8")?,
-                "--actor",
-                "Alpha",
-                "--migrate",
-                "AlphaMod.migrate_alpha",
-                "--json",
-            ])
-            .output()?;
+        fs::write(v2_dir.join("beta-mod.mo"), beta_mo)?;
+        let push = push_alpha()?;
         let push_out = String::from_utf8(push.stdout)?;
         assert!(
             push.status.success(),
@@ -660,6 +701,162 @@ end
     );
 
     let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn api_startup_migration_preserves_the_store_on_listener_failure() -> Result<(), Box<dyn Error>> {
+    let dir = temp_dir("checked-restart")?;
+    let data = dir.join("data");
+    let old = dir.join("old");
+    let new = dir.join("new");
+    for folder in [&data, &old, &new] {
+        fs::create_dir(folder)?;
+    }
+
+    let api = r#"
+api
+  actor counter: Counter
+  mcp "/mcp"
+    Counter.read_value
+  end
+end
+"#;
+    let old_program = r#"module Main
+struct State
+  count: Int
+end
+
+durable actor Counter
+  state State = State(count: 7)
+  calls read_value
+end
+
+fn read_value(s: State, _at: Time) : Int
+  s.count
+end
+"#;
+    let new_program = r#"module Main
+use UpgradeOld
+
+struct State
+  value: Int
+end
+
+durable actor Counter
+  state State = State(value: 0)
+  calls read_value
+end
+
+fn read_value(s: State, _at: Time) : Int
+  s.value
+end
+
+fn migrate(old: UpgradeOld.State) : State
+  State(value: old.count + 10)
+end
+"#;
+    let old_source = old.join("main.mo");
+    let new_source = new.join("main.mo");
+    fs::write(&old_source, format!("{old_program}{api}"))?;
+    fs::write(&new_source, format!("{new_program}{api}"))?;
+
+    let make_server = || {
+        let mut cmd = Command::new(mo_bin());
+        cmd.args(["serve", "--port", "0", "--data"])
+            .arg(&data)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        cmd
+    };
+    let read = |port| -> Result<Vec<u8>, Box<dyn Error>> {
+        let (status, _, body) = http_raw(port, "POST", "/mcp", &[],
+            br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_value","arguments":{}}}"#)?;
+        assert_eq!(status, 200);
+        Ok(body)
+    };
+
+    let legacy = data.join("actors.sqlite");
+    fs::write(&legacy, b"legacy snapshot")?;
+    let refusal = make_server().arg(&old_source).output()?;
+    assert!(!refusal.status.success());
+    assert!(String::from_utf8_lossy(&refusal.stderr).contains("legacy durable actor snapshots"));
+    assert_eq!(fs::read(&legacy)?, b"legacy snapshot");
+    assert!(!data.join("service.sqlite").exists());
+    fs::remove_file(legacy)?;
+
+    {
+        let ready = dir.join("ready-old.json");
+        let mut server = ChildGuard(
+            make_server()
+                .arg("--ready-file")
+                .arg(&ready)
+                .arg(&old_source)
+                .spawn()?,
+        );
+        let port = wait_ready_port(&mut server.0, &ready)?;
+        assert!(String::from_utf8_lossy(&read(port)?).contains("\"value\":7"));
+    }
+
+    let db = data.join("service.sqlite");
+    let get_active = || -> Result<mo_service::store::programs::StoredProgram, Box<dyn Error>> {
+        mo_service::store::history::read_program_from_file(&db)
+            .map_err(|err| format!("expected a readable store: {err:?}"))?
+            .ok_or_else(|| "expected a recorded program".into())
+    };
+    let before = get_active()?;
+    let wrong_owner = new.join("other.mo");
+    fs::write(
+        &wrong_owner,
+        format!(
+            "{}{api}",
+            old_program.replacen("module Main", "module Other", 1)
+        ),
+    )?;
+    let refusal = make_server().arg(&wrong_owner).output()?;
+    assert!(!refusal.status.success());
+    assert!(
+        String::from_utf8_lossy(&refusal.stderr)
+            .contains("saved state belongs to actor `Main.Counter`")
+    );
+    assert_eq!(get_active()?, before);
+
+    let blocked = dir.join("admin.sock");
+    fs::write(&blocked, b"not a socket")?;
+    let upgrade = || {
+        let mut cmd = make_server();
+        cmd.args([
+            "--unconfined",
+            "--upgrade",
+            "--actor",
+            "Counter",
+            "--migrate",
+            "migrate",
+        ])
+        .arg(&new_source);
+        cmd
+    };
+    let refusal = upgrade().arg("--admin-socket").arg(&blocked).output()?;
+    assert!(!refusal.status.success());
+    assert!(String::from_utf8_lossy(&refusal.stderr).contains("could not bind --admin-socket"));
+    assert_eq!(get_active()?, before);
+    assert_eq!(fs::read(&blocked)?, b"not a socket");
+
+    {
+        let ready = dir.join("ready-new.json");
+        let mut server = ChildGuard(upgrade().arg("--ready-file").arg(&ready).spawn()?);
+        let port = wait_ready_port(&mut server.0, &ready)?;
+        assert!(String::from_utf8_lossy(&read(port)?).contains("\"value\":17"));
+    }
+    assert_eq!(get_active()?.ordinal, 1);
+    {
+        let ready = dir.join("ready-restart.json");
+        let mut server = ChildGuard(make_server().arg("--ready-file").arg(&ready).spawn()?);
+        let port = wait_ready_port(&mut server.0, &ready)?;
+        assert!(String::from_utf8_lossy(&read(port)?).contains("\"value\":17"));
+    }
+    fs::remove_dir_all(&dir)?;
     Ok(())
 }
 
@@ -922,8 +1119,7 @@ test "ApiTest.mcp_call and app.mcp_call cover actor calls, DI, wrap and auth"
   assert r1.text.contains?(":7")
 
   r2 = app.mcp_call("/scoped/tools", "current", Json.Object({}))
-  assert r2.status == 200
-  assert r2.text.contains?(":7")
+  assert r2.status == 401
 
   unauth = ApiTest.mcp_call(app, "/scoped/tools", "whoami", Json.Object({}))
   assert unauth.status == 401
@@ -1024,6 +1220,25 @@ end
         )?;
         assert_eq!(st, 200);
         assert!(String::from_utf8_lossy(&who_body).contains("ada:7"));
+
+        let (st, _, current_body) = http_raw(
+            port,
+            "POST",
+            "/scoped/tools",
+            &[("Authorization", "Bearer secret-tok")],
+            br#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"current","arguments":{}}}"#,
+        )?;
+        assert_eq!(st, 200);
+        assert!(
+            String::from_utf8_lossy(&current_body).contains("\"structuredContent\":{\"value\":7}")
+        );
+
+        let (st, head, _) = http_raw(port, "GET", "/scoped/tools", &[], &[])?;
+        assert_eq!(st, 405);
+        assert_eq!(
+            extract_header(&head, "Allow").as_deref(),
+            Some("POST, DELETE")
+        );
 
         let (st, _, _) = http_raw(
             port,
@@ -1162,6 +1377,10 @@ end
         (
             "durable_only",
             "module Main\ndurable actor Solo\n  state Int = 0\n  calls ok\nend\nfn ok(s: Int, _t: Time) : Text\n  \"#{s}\"\nend\n",
+        ),
+        (
+            "durable_main_param",
+            "module Main\ndurable actor Solo\n  state Int = 0\n  calls tick\nend\nfn tick(s: Int, _t: Time) : (Int, Int)\n  (s + 1, s + 1)\nend\nfn main(solo: Solo) : Int\n  solo.tick\nend\n",
         ),
     ] {
         let p = write_case(tag, src)?;

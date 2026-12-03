@@ -597,6 +597,7 @@ static inline struct mo_limits mo_limits_default(void) {
 #define MO_LIMIT_MCP_HEADER_HEAP (1 << 20)
 #define MO_LIMIT_MCP_HEADER_WORK UINT64_C(1000000)
 #define MO_LIMIT_MCP_BODY_BYTES (16 << 10)
+#define MO_LIMIT_API_MCP_BODY_BYTES (10 * 1024 * 1024)
 #define MO_LIMIT_MCP_REQUEST_WORK UINT64_C(32000000)
 #define MO_LIMIT_MCP_BIGINT_DIGITS 4096
 #define MO_LIMIT_MCP_VALUE_DEPTH 60
@@ -679,6 +680,10 @@ static inline struct mo_limits mo_limits_default(void) {
 #define MO_LIMIT_UPGRADE_SLOT_IDLE_US UINT64_C(60000000)
 /* How often the server checks a compiling candidate or a waiting commit. */
 #define MO_LIMIT_UPGRADE_POLL_US UINT64_C(10000)
+#define MO_LIMIT_UPGRADE_QUIESCE_US UINT64_C(30000000)
+#define MO_LIMIT_UPGRADE_COMMIT_US                                                                  \
+    (MO_LIMIT_UPGRADE_COMPILE_WALL_US + MO_LIMIT_CHECK_WALL_US + MO_LIMIT_UPGRADE_QUIESCE_US +        \
+     MO_LIMIT_MCP_WRITE_US)
 
 /* ASan and TSan reserve a very large virtual shadow; sanitizer test builds retain
  * CPU/wall limits but cannot use the production address-space ceiling. */

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use mo_def::limits::MO_CLI_SERVE_TICK_US;
+use mo_def::limits::{MO_CLI_SERVE_TICK_US, MO_LIMIT_UPGRADE_COMMIT_US, MO_SOURCE_STACK_SIZE};
 use mo_vm::{ActorBackend, ActorCallReply, ActorInspectInfo, inspect_actor_state};
 
 use crate::listener::{Listener, ListenerInjectHandle};
@@ -29,6 +29,35 @@ enum DurableActorMsg {
         reply: mpsc::SyncSender<ActorInspectInfo>,
     },
     Stop,
+}
+
+pub(crate) type ActorCallAbi = Vec<(usize, String, bool, Vec<Vec<u8>>)>;
+
+pub(crate) fn actor_call_abi(bc: &mo_bytecode::BytecodeFile, service: u32) -> Option<ActorCallAbi> {
+    bc.services
+        .get(service as usize)?
+        .tools
+        .iter()
+        .enumerate()
+        .filter_map(|(ordinal, tool)| {
+            let name = bc.string(tool.name);
+            (!name.starts_with('%')).then_some((ordinal, name, tool))
+        })
+        .map(|(ordinal, name, tool)| {
+            let schemas = tool
+                .argument_types
+                .iter()
+                .copied()
+                .chain([tool.result_type])
+                .map(|ty| {
+                    let mut schema = Vec::new();
+                    mo_heap::saved::write_schema(&bc.types, ty, &mut schema).ok()?;
+                    Some(schema)
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some((ordinal, name.to_string(), tool.read_only, schemas))
+        })
+        .collect()
 }
 
 fn handle_actor_msg(
@@ -120,6 +149,7 @@ pub struct DurableActorStartConfig {
     pub upgrade_actor_selector: Option<String>,
     /// Current `BytecodeFile` service descriptor index in the active generation.
     pub descriptor: u32,
+    pub(crate) api_call_abi: ActorCallAbi,
     /// Allowed `Host` authorities for MCP protocol requests.
     pub authorities: Vec<String>,
     /// Optional synchronization bridge with an embedding API host during live upgrade commit.
@@ -134,6 +164,7 @@ pub struct DurableActorHost {
     actor_name: String,
     module_name: String,
     descriptor: AtomicU32,
+    owner_thread: thread::ThreadId,
     db_path: PathBuf,
     tx: Mutex<Option<mpsc::Sender<DurableActorMsg>>>,
     primary_wake: ListenerInjectHandle,
@@ -194,13 +225,20 @@ impl DurableActorHost {
 
         let handle = thread::Builder::new()
             .name(format!("mo-actor-{thread_actor_name}"))
-            .stack_size(2 << 20)
+            .stack_size(MO_SOURCE_STACK_SIZE as usize)
             .spawn(move || {
                 let mut out_buf = Vec::new();
                 let mut err_buf = Vec::new();
                 let opened = match open_or_upgrade_durable_service(
                     &cfg.bundle_spec.as_input(),
-                    &mut |_, _, _| Ok(()),
+                    &mut |image, _, errors| {
+                        let actual = actor_call_abi(image.image.file(), image.service);
+                        if actual.as_ref() != Some(&cfg.api_call_abi) {
+                            let _ = writeln!(errors, "mo serve: actor {thread_actor_name} has a different call interface from the API generation");
+                            return Err(1);
+                        }
+                        Ok(())
+                    },
                     &mut out_buf,
                     &mut err_buf,
                 ) {
@@ -341,6 +379,7 @@ impl DurableActorHost {
                     actor_name,
                     module_name,
                     descriptor: AtomicU32::new(desc),
+                    owner_thread: handle.thread().id(),
                     db_path,
                     tx: Mutex::new(Some(tx)),
                     primary_wake,
@@ -455,15 +494,16 @@ impl DurableActorHost {
         }
         let (server_end, mut client_end) =
             UnixStream::pair().map_err(|e| format!("bridge socketpair failed: {e}"))?;
-        let _ = client_end.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ =
+            client_end.set_read_timeout(Some(Duration::from_micros(MO_LIMIT_UPGRADE_COMMIT_US)));
         let _ = client_end.set_write_timeout(Some(Duration::from_secs(10)));
+        self.admin_inject.inject(server_end);
         client_end
             .write_all(req_wire)
             .map_err(|e| format!("bridge write failed: {e}"))?;
         client_end
             .flush()
             .map_err(|e| format!("bridge flush failed: {e}"))?;
-        self.admin_inject.inject(server_end);
         Ok(client_end)
     }
 
@@ -498,7 +538,7 @@ impl Drop for DurableActorHost {
 
 impl ActorBackend for DurableActorHost {
     fn call(&self, tool: u32, encoded_args: Vec<Vec<u8>>) -> ActorCallReply {
-        if self.stopped.load(Ordering::Relaxed) {
+        if self.stopped.load(Ordering::Relaxed) || thread::current().id() == self.owner_thread {
             return ActorCallReply::Down;
         }
         let sender = {

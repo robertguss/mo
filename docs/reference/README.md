@@ -1354,8 +1354,10 @@ written, each with the payload `Json.Null`. If one returns `Error` or stops,
 the jobs after it don't run: `mo serve` reports the job and its reason and exits
 with status 1 without listening, and a server that is already running keeps the
 code it has. The code a server is replacing still answers requests while the new
-code's jobs run. Because the job runs at every start, it leaves alone what an
-earlier run already did (`CREATE TABLE IF NOT EXISTS`). `ApiTest.start` and
+code's jobs run. For an API with durable actors, checked startup (`--upgrade`
+or `--adopt`) refuses `every start` jobs before activation; use a live push
+instead. Because the job runs at every start, it leaves alone what an earlier
+run already did (`CREATE TABLE IF NOT EXISTS`). `ApiTest.start` and
 `ApiTest.send` run these jobs first, against the fakes the test passed. When one
 fails there, every request answers status `500` with the text `job NAME failed
 at start: REASON`. `ApiTest.run_job` runs only the job it names.
@@ -1402,13 +1404,17 @@ message is tested as the `POST` request it becomes.
 
 An `mcp "/path" ... end` block inside `api` or `scope` serves MCP Streamable HTTP
 (`"2025-06-18"`) on `POST` (requiring `Accept: application/json, text/event-stream`
-and returning `Mcp-Session-Id` on `initialize`), `GET` SSE notifications, and
-`DELETE` session termination under a 10 MiB request-body limit (`413` above it)
-and up to 64 workers, wrapped by enclosing `api`/`scope` `wrap` middleware and
-`auth`. Each entry has the form `[tool] ["wire_name"] target`: either
+and returning `Mcp-Session-Id` on `initialize`) and `DELETE` session termination.
+Public `api` endpoints do not offer a GET notification stream (`405`). Standalone
+durable actor and Unix admin MCP can stream tool changes. The public endpoint
+matches its literal path, enforces a 10 MiB body limit (`413` above it), checks
+`Host` against the listener and `--allow-host`, and accepts a browser `Origin`
+only for that host or an explicitly configured origin. Enclosing `api`/`scope`
+`wrap` middleware applies. Each entry has the form `[tool] ["wire_name"] target`: either
 `ActorType.call_name`, which resolves the unique `actor` binding of `ActorType`
 on the `api`, derives MCP `inputSchema`, `outputSchema`, and doc-comment
-`description`, and marks `annotations.readOnlyHint = true` when the actor call
+`description`, requires authentication if the API declares `auth`, and marks
+`annotations.readOnlyHint = true` when the actor call
 returns `Reply` or read-only `Result(Reply, E)` rather than `(State, Reply)` or
 `Result((State, Reply), E)`; or a local `fn` or `Module.fn` handler accepting
 typed JSON parameters plus any `api` dependency-injected parameters

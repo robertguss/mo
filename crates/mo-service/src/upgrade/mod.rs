@@ -356,8 +356,7 @@ pub fn find_durable_service(file: &BytecodeFile, actor: Option<&str>) -> Option<
         }
         let mname = file.string(file.modules[svc.module as usize].name);
         if let Some(target) = actor {
-            let short = target.split('.').next_back().unwrap_or(target);
-            if mname == target || mname == short {
+            if mname == target {
                 if found.is_some() {
                     return None;
                 }
@@ -946,8 +945,7 @@ pub fn load_service_image_with_hint(
     expected_schema: Option<&[u8]>,
 ) -> Result<(Image, u32), String> {
     let bc = load_bytecode(wire).map_err(|e| format!("bytecode load failed: {e}"))?;
-    let service = find_durable_service(&bc, actor)
-        .or_else(|| module_hint.and_then(|m| find_durable_service(&bc, Some(m))))
+    let service = find_durable_service(&bc, module_hint.or(actor))
         .or_else(|| {
             let schema = expected_schema?;
             let mut matched = None;

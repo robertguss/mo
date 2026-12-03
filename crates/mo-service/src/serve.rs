@@ -66,6 +66,7 @@ use crate::protocol::server::{AdminConfig, ProtocolServer};
 use crate::service_loop::{ServiceEvent, ServiceLoop, service_status_text};
 use crate::store::programs::{ActivationStatus, StoreActivation, StoredProgram};
 use crate::store::{ServiceStore, StoreRecord, StoreRecordKind, StoreStatus};
+use crate::store_path::{RETIRED_STORE_MESSAGE, resolve_actor_identity, uses_retired_service};
 use crate::upgrade::bundle::bundle_from_path;
 use crate::upgrade::compile::{CompileJob, CompilePoll, compile_image_sync_for};
 use crate::upgrade::{
@@ -77,6 +78,8 @@ use crate::upgrade::{
 pub struct ServeOptions<'a> {
     /// Optional entry `.mo` file path (`None` restarts from recorded `program.bundle`).
     pub entry_file: Option<&'a [u8]>,
+    /// Optional selector for the durable actor that owns the store.
+    pub actor: Option<&'a str>,
     /// Required data folder path (`--data`).
     pub data_dir: &'a Path,
     /// TCP port (`0` selects an ephemeral port).
@@ -247,6 +250,14 @@ pub fn open_or_upgrade_durable_service(
         }
     };
 
+    if recorded
+        .as_ref()
+        .is_some_and(|rec| uses_retired_service(&rec.bundle))
+    {
+        emit_diag(errors, ErrorCode::ToolServiceStart, RETIRED_STORE_MESSAGE);
+        return Err(1);
+    }
+
     // Inspect store head & snapshot without replaying yet (`src/tools/upgrade-commands.c:280`).
     let restart_records = match store.load() {
         Ok(recs) => recs,
@@ -288,6 +299,51 @@ pub fn open_or_upgrade_durable_service(
             }
         },
     };
+
+    let qualified_name = |(module, name): (String, String)| format!("{module}.{name}");
+    let actor_identity = resolve_actor_identity(&bundle_bytes, spec.actor).map(qualified_name);
+    let owner = match store.read_actor_owner() {
+        Ok(Some(owner)) if Some(owner.as_str()) != actor_identity.as_deref() => {
+            emit_diag(
+                errors,
+                ErrorCode::ToolServiceStart,
+                &format!("saved state belongs to actor `{owner}`"),
+            );
+            return Err(1);
+        }
+        Ok(owner) => owner,
+        Err(st) => {
+            emit_diag(
+                errors,
+                ErrorCode::ToolServiceStart,
+                st.text().unwrap_or("invalid actor owner"),
+            );
+            return Err(1);
+        }
+    };
+    if owner.is_none()
+        && let Some(rec) = &recorded
+    {
+        let previous_actor = resolve_actor_identity(&rec.bundle, None)
+            .or_else(|| {
+                if spec.db_path.parent().and_then(Path::file_name)
+                    != Some(std::ffi::OsStr::new("actors"))
+                {
+                    return None;
+                }
+                let stem = spec.db_path.file_stem()?.to_str()?;
+                resolve_actor_identity(&rec.bundle, Some(stem)).filter(|(_, name)| name == stem)
+            })
+            .map(qualified_name);
+        if previous_actor.is_none() || previous_actor != actor_identity {
+            emit_diag(
+                errors,
+                ErrorCode::ToolServiceStart,
+                "the recorded program does not identify this actor as the owner of saved state",
+            );
+            return Err(1);
+        }
+    }
 
     let mut report = UpgradeReport {
         candidate: Some(cand_digest),
@@ -522,8 +578,9 @@ pub fn open_or_upgrade_durable_service(
     }
 
     let expected_recovery_image = head_info.as_ref().map(|(_, img, _, _)| *img);
+    store.pending_owner = actor_identity;
 
-    let service_loop = if changed {
+    let mut service_loop = if changed {
         let Some(prev_prog) = recorded else {
             report.refuse(
                 ErrorCode::UpgradeInvalidValue as u16,
@@ -581,18 +638,7 @@ pub fn open_or_upgrade_durable_service(
                 migration: spec.migration.unwrap_or("").to_string(),
                 report_json: report.to_json(spec.migration),
             };
-            if store.activate(&act) != ActivationStatus::Activated {
-                report.refuse(
-                    ErrorCode::UpgradeInvalidValue as u16,
-                    "store",
-                    "activation failed; reopen the folder before retrying",
-                );
-                let _ = write!(errors, "{}", report.to_text());
-                return Err(1);
-            }
-            let _ = write!(output, "{}", report.to_text());
-            let _ = output.flush();
-            match ServiceLoop::open_from_state(
+            let mut svc = match ServiceLoop::open_from_state(
                 cand_img.image,
                 cand_img.service,
                 store,
@@ -613,7 +659,19 @@ pub fn open_or_upgrade_durable_service(
                     let _ = write!(errors, "{}", report.to_text());
                     return Err(1);
                 }
+            };
+            if svc.store_mut().activate(&act) != ActivationStatus::Activated {
+                report.refuse(
+                    ErrorCode::UpgradeInvalidValue as u16,
+                    "store",
+                    "activation failed; reopen the folder before retrying",
+                );
+                let _ = write!(errors, "{}", report.to_text());
+                return Err(1);
             }
+            let _ = write!(output, "{}", report.to_text());
+            let _ = output.flush();
+            svc
         } else {
             let Some(old_img) = old_compiled else {
                 report.refuse(
@@ -866,6 +924,15 @@ pub fn open_or_upgrade_durable_service(
         svc
     };
 
+    if let Err(st) = service_loop.store_mut().record_pending_actor_owner() {
+        emit_diag(
+            errors,
+            ErrorCode::ToolServiceStart,
+            st.text().unwrap_or("could not record actor owner"),
+        );
+        return Err(1);
+    }
+
     Ok(OpenedDurableService {
         service_loop,
         program: cand_img.program,
@@ -887,6 +954,11 @@ pub fn run_serve_service(
             ErrorCode::ToolServiceStart,
             &format!("mo serve could not watch for stop signals: {e}"),
         );
+        return 1;
+    }
+
+    if let Err(reason) = crate::store_path::refuse_legacy_actor_store(opts.data_dir) {
+        emit_diag(errors, ErrorCode::ToolServiceStart, &reason);
         return 1;
     }
 
@@ -945,7 +1017,7 @@ pub fn run_serve_service(
     let opened = match open_or_upgrade_durable_service(
         &DurableBundleInput {
             candidate: candidate_bundle,
-            actor: None,
+            actor: opts.actor,
             db_path: &db_path,
             library: opts.library,
             upgrade: opts.upgrade,

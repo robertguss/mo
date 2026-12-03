@@ -22,7 +22,7 @@ use mo_def::limits::{
     MO_LIMIT_MCP_VALUE_DEPTH, MO_LIMIT_MCP_VIEW_BYTES, MO_LIMIT_MCP_VIEW_MEMORY,
     MO_LIMIT_MCP_VIEW_NAME_BYTES, MO_LIMIT_MCP_VIEW_TIMERS, MO_LIMIT_MCP_WRITE_US,
     MO_LIMIT_SERVICE_FAILURE_WINDOW_US, MO_LIMIT_SERVICE_RESTART_WINDOW_US,
-    MO_LIMIT_UPGRADE_SLOT_IDLE_US,
+    MO_LIMIT_UPGRADE_COMMIT_US, MO_LIMIT_UPGRADE_QUIESCE_US, MO_LIMIT_UPGRADE_SLOT_IDLE_US,
 };
 use mo_heap::saved::decode_value;
 use mo_heap::{Heap, Value};
@@ -59,7 +59,7 @@ const PROTOCOL_VERSION_TEXT: &str = "0.1.0";
 /// dispatches while draining pending actor calls, and swaps descriptors + `active_gen` atomically.
 pub trait UpgradeSync: Send + Sync {
     /// Compiles and stages the new `MOSB\x01` bundle and `MOCC\x01` compile context before swap.
-    fn prepare(&self, bundle: &[u8], context: &[u8]) -> Result<(), String>;
+    fn prepare(&self, bundle: &[u8], context: &[u8], actor: Option<&str>) -> Result<(), String>;
     /// Blocks new API dispatches from starting until `commit` or `abort` completes.
     fn begin_quiesce(&self);
     /// Returns the number of API dispatches currently in flight.
@@ -2370,7 +2370,7 @@ impl ProtocolServer {
                     .and_then(|c| c.request_id_json.clone());
                 if let Some(c) = self.connections[idx].as_mut() {
                     c.phase = ConnPhase::UpgradeWait;
-                    c.deadline_us = now_us.saturating_add(120_000_000);
+                    c.deadline_us = now_us.saturating_add(MO_LIMIT_UPGRADE_COMMIT_US);
                 }
             }
             _ => self.send_fallback(idx, "invalid_arguments", "none"),
@@ -2420,6 +2420,7 @@ impl ProtocolServer {
             candidate_digest,
             unconfined,
             upgrade_sync,
+            upgrade_actor,
         ) = {
             let Some(ref mut up) = self.upgrade else {
                 return;
@@ -2432,9 +2433,10 @@ impl ProtocolServer {
             let cand = up.candidate;
             let unc = up.children == UpgradeChildren::Unconfined;
             let sync = up.upgrade_sync.clone();
+            let actor = up.actor.clone();
             up.slot = None;
             up.stage = None;
-            (wc, rid, mig, act, cand, unc, sync)
+            (wc, rid, mig, act, cand, unc, sync, actor)
         };
 
         struct UpgradeQuiesceGuard<'a> {
@@ -2505,8 +2507,11 @@ impl ProtocolServer {
                     &mut report,
                 ) {
                     if let Some(ref sync) = upgrade_sync
-                        && let Err(err) =
-                            sync.prepare(&cand_img.program.bundle, &cand_img.program.context)
+                        && let Err(err) = sync.prepare(
+                            &cand_img.program.bundle,
+                            &cand_img.program.context,
+                            upgrade_actor.as_deref(),
+                        )
                     {
                         report.activated = false;
                         report.refuse(
@@ -2520,8 +2525,8 @@ impl ProtocolServer {
                             .as_ref()
                             .map(|sync| UpgradeQuiesceGuard::begin(sync.as_ref()));
                         if let Some(ref sync) = upgrade_sync {
-                            let deadline =
-                                std::time::Instant::now() + std::time::Duration::from_secs(30);
+                            let deadline = std::time::Instant::now()
+                                + std::time::Duration::from_micros(MO_LIMIT_UPGRADE_QUIESCE_US);
                             while sync.in_flight() > 0 {
                                 if std::time::Instant::now() >= deadline {
                                     break;
@@ -2784,14 +2789,19 @@ impl ProtocolServer {
             return None;
         }
         let mut rnd = [0u8; (MO_LIMIT_MCP_SESSION_ID_BYTES / 2) as usize];
-        let _ = getrandom::fill(&mut rnd);
+        getrandom::fill(&mut rnd).ok()?;
         let id = hex_encode(&rnd);
-        self.sessions.push(SessionSlot {
+        let slot = SessionSlot {
             id: id.clone(),
             admin,
             live: true,
             stream_conn: None,
-        });
+        };
+        if let Some(reusable) = self.sessions.iter_mut().find(|s| !s.live) {
+            *reusable = slot;
+        } else {
+            self.sessions.push(slot);
+        }
         Some(id)
     }
 

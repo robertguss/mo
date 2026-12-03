@@ -554,11 +554,13 @@ pub fn execute_cli(
             if cli.rlimit_child || cli.confine_child {
                 mo_host::confine::enter_own_process_group();
             }
+            let apply_limits = if cli.confine_child {
+                mo_host::confine::apply_child_rlimits
+            } else {
+                mo_host::confine::apply_unconfined_sandbox_rlimits
+            };
             if cli.rlimit_child
-                && let Err(step) = mo_host::confine::apply_child_rlimits(
-                    MO_LIMIT_CHECK_MEMORY,
-                    MO_LIMIT_CHECK_CPU_SECONDS,
-                )
+                && let Err(step) = apply_limits(MO_LIMIT_CHECK_MEMORY, MO_LIMIT_CHECK_CPU_SECONDS)
             {
                 let _ = writeln!(errors, "mo: cannot confine the child: {step}");
                 let _ = errors.flush();
@@ -709,10 +711,16 @@ pub fn execute_cli(
                 let data_dir = cli.data.as_deref().map(bytes_to_path);
                 let is_api = if cli.files.len() == 1 {
                     mo_service::api_server::probe_entry_api(cli.file(0))
-                } else if cli.files.is_empty() {
-                    data_dir
-                        .as_deref()
-                        .is_some_and(|d| mo_service::api_server::probe_data_dir_api(d, actor))
+                } else if cli.files.is_empty()
+                    && let Some(dir) = data_dir.as_deref()
+                {
+                    match mo_service::api_server::probe_data_dir_api(dir, actor) {
+                        Ok(is_api) => is_api,
+                        Err(reason) => {
+                            let _ = writeln!(errors, "mo serve: {reason}");
+                            return 1;
+                        }
+                    }
                 } else {
                     false
                 };
@@ -807,6 +815,7 @@ pub fn execute_cli(
                 let build_digest = runtime_identity_digest().unwrap_or([0u8; 32]);
                 let opts = mo_service::serve::ServeOptions {
                     entry_file: (!cli.files.is_empty()).then(|| cli.file(0)),
+                    actor,
                     data_dir: data_dir.as_ref(),
                     port: cli.port,
                     bind: None,

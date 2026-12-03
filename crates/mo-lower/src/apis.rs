@@ -1596,7 +1596,14 @@ fn execute_mcp_endpoint(
         let cond = text_eq(p, env.text_ty, tn_e, lit_e)?;
         let then_body = match &tool.kind {
             CheckedApiMcpToolKind::ActorCall { .. } => {
-                execute_mcp_actor_tool(p, api, env, tool, &id_var, &args_var)?
+                let auth = if api.auth.is_some() {
+                    ApiAuthMode::Required
+                } else {
+                    ApiAuthMode::None
+                };
+                run_with_auth_and_dbs(p, api, env, auth, &[], |p, _, _| {
+                    execute_mcp_actor_tool(p, api, env, tool, &id_var, &args_var)
+                })?
             }
             CheckedApiMcpToolKind::HandlerFn { .. } => {
                 execute_mcp_handler_tool(p, api, env, tool, &id_var, &args_var)?
@@ -1754,7 +1761,7 @@ fn builtin_openapi_fallback(
     let oa_ign = p.fresh()?;
     let oa_none = p.copy_text("None")?;
     let oa_some = p.copy_text("Some")?;
-    let mut out = p.alloc_expr(Expr::Case {
+    p.alloc_expr(Expr::Case {
         expr: oa_match,
         arms: vec![
             Arm {
@@ -1768,12 +1775,20 @@ fn builtin_openapi_fallback(
                 body: oa_if,
             },
         ],
-    })?;
+    })
+}
 
+fn dispatch_mcp_paths(
+    p: &mut Lowering<'_>,
+    api: &CheckedApi,
+    env: &DispatchEnv,
+    mut out: ExprId,
+) -> LowerResult<ExprId> {
     for (mcp_idx, mcp) in api.mcps.iter().enumerate().rev() {
         let mcp_pat = p.expr_text(&mcp.path)?;
         let rp_m = p.expr_var(env.req_path.clone())?;
-        let m_match = api_call(p, "match_path", vec![mcp_pat, rp_m])?;
+        // Match the same literal path as the native transport's admission policy.
+        let m_match = text_eq(p, env.text_ty, mcp_pat, rp_m)?;
         let mut margs = Vec::with_capacity(2 + env.cap_vars.len() + env.actor_vars.len());
         margs.push(p.expr_var(env.req_var.clone())?);
         margs.push(p.expr_var(env.req_body.clone())?);
@@ -1784,24 +1799,7 @@ fn builtin_openapi_fallback(
             margs.push(p.expr_var(av.clone())?);
         }
         let mcall = p.expr_call(env.mcp_fn_names[mcp_idx].clone(), margs)?;
-        let m_ign = p.fresh()?;
-        let mcp_none = p.copy_text("None")?;
-        let mcp_some = p.copy_text("Some")?;
-        out = p.alloc_expr(Expr::Case {
-            expr: m_match,
-            arms: vec![
-                Arm {
-                    ctor: mcp_none,
-                    names: Vec::new(),
-                    body: out,
-                },
-                Arm {
-                    ctor: mcp_some,
-                    names: vec![m_ign],
-                    body: mcall,
-                },
-            ],
-        })?;
+        out = p.expr_if(m_match, mcall, out)?;
     }
 
     Ok(out)
@@ -2252,6 +2250,7 @@ fn emit_dispatch_fns(
     )?;
     let f_lit = p.expr_bool(false)?;
     let chain_let = p.expr_let(init_matched, f_lit, chain)?;
+    let chain_let = dispatch_mcp_paths(p, api, &env, chain_let)?;
     let req_v = p.expr_var(env.req_var.clone())?;
     let ign2 = p.fresh()?;
     let ign3 = p.fresh()?;

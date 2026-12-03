@@ -94,13 +94,8 @@ impl AdminRpcClient {
             Some(name) => format!("X-Mo-Actor: {name}\r\n"),
             None => String::new(),
         };
-        let target = match &self.actor {
-            Some(name) => format!("/mcp?actor={name}"),
-            None => "/mcp".to_string(),
-        };
-
         let req = format!(
-            "POST {target} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+            "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
              MCP-Protocol-Version: 2025-11-25\r\n{actor_header}Connection: close\r\nContent-Length: {}\r\n\r\n{}",
             body.len(),
             body
@@ -112,7 +107,7 @@ impl AdminRpcClient {
         if rem.is_zero() {
             return Err("timed out".to_string());
         }
-        let _ = stream.set_read_timeout(Some(rem.min(Duration::from_secs(30))));
+        let _ = stream.set_read_timeout(Some(rem.min(Duration::from_secs(1))));
         let _ = stream.set_write_timeout(Some(rem.min(Duration::from_secs(30))));
 
         stream
@@ -138,7 +133,9 @@ impl AdminRpcClient {
                 Err(e)
                     if matches!(
                         e.kind(),
-                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
                     ) =>
                 {
                     continue;

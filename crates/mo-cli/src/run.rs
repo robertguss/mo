@@ -121,6 +121,27 @@ pub fn valid_bytecode_entry(file: &BytecodeFile, main_fn: u32) -> bool {
     true
 }
 
+fn main_starts_durable_actor(file: &BytecodeFile, main_fn: u32) -> bool {
+    file.functions[main_fn as usize]
+        .parameters
+        .iter()
+        .enumerate()
+        .any(|(idx, _)| {
+            find_actor_service_for_param(file, main_fn, idx as u32)
+                .is_some_and(|service| is_durable_actor_service(file, service as usize))
+        })
+}
+
+fn refuse_durable_main(diags: &mut DiagBag) -> i32 {
+    bytecode_error(
+        diags,
+        ErrorCode::ToolServiceUnavailable,
+        "mo run does not start durable actors; use mo serve",
+        None,
+    );
+    1
+}
+
 #[cfg(unix)]
 fn check_cli_folder(path: &[u8], flag_label: &str, diags: &mut DiagBag) -> Option<PathBuf> {
     use crate::fs_util::errno_message;
@@ -586,6 +607,9 @@ pub fn run_bytecode(
         return 1;
     };
 
+    if main_starts_durable_actor(&bc_file, main_fn) {
+        return refuse_durable_main(diags);
+    }
     if !valid_bytecode_entry(&bc_file, main_fn) {
         bytecode_error(
             diags,
@@ -682,6 +706,11 @@ pub fn run_program(
     };
 
     let main_fn = find_core_entry(core, &bc_file);
+    if cli.command == Command::Run
+        && main_fn.is_some_and(|idx| main_starts_durable_actor(&bc_file, idx))
+    {
+        return refuse_durable_main(diags);
+    }
     let anchors = program_has_anchors(program);
     let init_res = if anchors {
         Image::init_bounded(bc_file, cli.limits, MO_CLI_ANCHOR_INSTRUCTIONS)
