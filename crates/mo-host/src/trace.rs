@@ -9,7 +9,10 @@ use std::sync::{Arc, Mutex};
 use mo_bytecode::types::TypeTable;
 use mo_bytecode::{Capability, TypeKind};
 use mo_def::HostOpId;
-use mo_def::limits::{MO_LIMIT_TRACE_BYTES, MO_LIMIT_TRACE_EVENTS};
+use mo_def::limits::{
+    MO_LIMIT_TRACE_BYTES, MO_LIMIT_TRACE_EVENTS, MO_LIMIT_TRACE_REDACTION_PATTERN_BYTES,
+    MO_LIMIT_TRACE_REDACTION_PATTERNS,
+};
 use mo_heap::print::value_print_bounded;
 use mo_heap::saved::{decode_value, encode_value};
 use mo_heap::{Heap, Value};
@@ -17,6 +20,34 @@ use mo_heap::{Heap, Value};
 use crate::HostError;
 
 pub const TRACE_MAGIC: &[u8; 5] = b"MOTR\x01";
+
+/// Returns whether an HTTP header name typically carries credentials or session material.
+#[must_use]
+pub fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "set-cookie"
+            | "x-api-key"
+            | "x-csrf-token"
+            | "x-xsrf-token"
+    )
+}
+
+/// Returns whether an environment variable name suggests a secret, key, or credential.
+#[must_use]
+pub fn is_sensitive_env_name(name: &str) -> bool {
+    let upper = name.trim().to_ascii_uppercase();
+    upper == "DATABASE_URL"
+        || upper.contains("SECRET")
+        || upper.contains("TOKEN")
+        || upper.contains("KEY")
+        || upper.contains("PASSWORD")
+        || upper.contains("CREDENTIAL")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -746,11 +777,17 @@ impl TraceRecorder {
         types: &TypeTable,
         arg_types: &[u32],
         args: &[Value],
+        private_arg: Option<usize>,
     ) -> (Vec<Vec<u8>>, Vec<String>, u64) {
         let mut saved = Vec::with_capacity(args.len());
         let mut display = Vec::with_capacity(args.len());
         let mut cap_id = 0u64;
         for (i, arg) in args.iter().enumerate() {
+            if Some(i) == private_arg {
+                saved.push(Vec::new());
+                display.push("<REDACTED>".to_owned());
+                continue;
+            }
             let ty = arg_types.get(i).copied().unwrap_or(0);
             let is_cap = types
                 .items
@@ -802,7 +839,11 @@ impl TraceRecorder {
         args: &[Value],
         res: &Result<Value, HostError>,
     ) {
-        let (args_saved, args_display, cap_id) = self.encode_args(types, arg_types, args);
+        // The directive includes upstream headers and body. Replay needs only
+        // the authorization result, not another copy of those credentials.
+        let private_arg = (op == HostOpId::NetworkAuthorizeRelayRaw).then_some(1);
+        let (args_saved, args_display, cap_id) =
+            self.encode_args(types, arg_types, args, private_arg);
         let result = match res {
             Ok(v) => {
                 let ty_kind = types
@@ -888,7 +929,7 @@ impl TraceRecorder {
         reply_ty: u32,
         reply: Option<&Value>,
     ) {
-        let (args_saved, args_display, _) = self.encode_args(types, arg_types, args);
+        let (args_saved, args_display, _) = self.encode_args(types, arg_types, args, None);
         let (reply_saved, reply_display) = match reply {
             Some(v) => {
                 let mut buf = Vec::new();
@@ -1179,4 +1220,314 @@ impl TracePlayer {
             }
         }
     }
+}
+
+// MOSV values carry their schema before the payload. Only rewrite the leaf encodings
+// we know here; an opaque value that contains a credential must not be exported.
+const REDACTED: &str = "<REDACTED>";
+const QUOTED_REDACTED: &str = "\"<REDACTED>\"";
+
+fn saved_parts(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let mut r = Reader {
+        bytes: bytes.strip_prefix(b"MOSV\x01")?,
+        pos: 0,
+    };
+    let schema = r.len_bytes().ok()?;
+    Some((schema, &r.bytes[r.pos..]))
+}
+
+fn leaf_bytes(payload: &[u8]) -> Option<&[u8]> {
+    let mut r = Reader {
+        bytes: payload,
+        pos: 0,
+    };
+    let value = r.len_bytes().ok()?;
+    (r.pos == payload.len()).then_some(value)
+}
+
+fn redact_leaf(saved: &mut Vec<u8>, payload_len: usize) -> Option<()> {
+    saved.truncate(saved.len().checked_sub(payload_len)?);
+    put_str(saved, REDACTED).ok()
+}
+
+#[derive(Default)]
+struct Secrets(Vec<String>);
+
+impl Secrets {
+    fn add(&mut self, value: &str) -> Option<()> {
+        // Bound both the number of substring searches per byte and the memory used
+        // to construct escaped spellings. Refuse the export rather than skip a value.
+        if value.is_empty() || value == REDACTED || self.0.iter().any(|v| v == value) {
+            return Some(());
+        }
+        if self.0.len() + 2 > MO_LIMIT_TRACE_REDACTION_PATTERNS as usize
+            || value.len() > MO_LIMIT_TRACE_REDACTION_PATTERN_BYTES as usize
+        {
+            return None;
+        }
+        self.0.push(value.to_owned());
+        let mut literal = String::new();
+        mo_heap::print::quote_structural(&mut literal, value, Some('"'));
+        let escaped = &literal[1..literal.len() - 1];
+        if escaped != value {
+            self.0.push(escaped.to_owned());
+        }
+        Some(())
+    }
+
+    fn header(&mut self, name: &str, value: &str) -> Option<()> {
+        self.add(value)?;
+        if name.eq_ignore_ascii_case("authorization")
+            || name.eq_ignore_ascii_case("proxy-authorization")
+        {
+            if let Some((_, token)) = value.split_once(char::is_whitespace) {
+                self.add(token.trim())?;
+            }
+        } else if name.eq_ignore_ascii_case("cookie") || name.eq_ignore_ascii_case("set-cookie") {
+            for cookie in value.split(';') {
+                if let Some((_, token)) = cookie.split_once('=') {
+                    self.add(token.trim().trim_matches('"'))?;
+                }
+                if name.eq_ignore_ascii_case("set-cookie") {
+                    break;
+                }
+            }
+        }
+        Some(())
+    }
+
+    fn matches(&self, s: &str) -> bool {
+        self.0.iter().any(|p| s.len() >= p.len() && s.contains(p))
+    }
+
+    fn matches_bytes(&self, bytes: &[u8]) -> bool {
+        // A valid UTF-8 credential cannot span an invalid UTF-8 sequence.
+        !self.0.is_empty()
+            && bytes
+                .utf8_chunks()
+                .any(|c| !c.valid().is_empty() && self.matches(c.valid()))
+    }
+
+    fn field(&self, s: &mut String) {
+        if self.matches(s) {
+            *s = REDACTED.to_owned();
+        }
+    }
+
+    fn pair(&self, saved: &mut Vec<u8>, display: &mut String) -> Option<()> {
+        if self.matches_bytes(saved) {
+            let (schema, payload) = saved_parts(saved)?;
+            if self.matches_bytes(schema)
+                || !matches!(schema.first(), Some(10 | 11))
+                || !self.matches_bytes(leaf_bytes(payload)?)
+            {
+                return None;
+            }
+            *display = if schema.first() == Some(&10) {
+                QUOTED_REDACTED.to_owned()
+            } else {
+                format!(
+                    "bytes[{}]",
+                    REDACTED
+                        .bytes()
+                        .map(|b| b.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            redact_leaf(saved, payload.len())?;
+        } else if self.matches(display) {
+            // Display-only data has no trustworthy shape for a replacement literal.
+            return None;
+        }
+        Some(())
+    }
+}
+
+/// Exportable trace and the checks for its final rendered representation.
+pub struct RedactedTrace {
+    pub trace: TraceFile,
+    secrets: Secrets,
+}
+
+impl RedactedTrace {
+    /// Also check source text included by `--to-test -o` before writing any bytes.
+    #[must_use]
+    pub fn permits_text(&self, output: &str) -> bool {
+        !self.secrets.matches(output)
+    }
+}
+
+/// Removes credential sources first, then handles copies (including copies in earlier
+/// events). Returns `None` when a safe, type-preserving export cannot be made.
+#[must_use]
+pub fn redact_trace_for_export(mut trace: TraceFile) -> Option<RedactedTrace> {
+    let mut secrets = Secrets::default();
+    for (k, v) in trace.env.drain(..) {
+        if is_sensitive_env_name(&k) {
+            secrets.add(&v)?;
+        }
+    }
+    if let Some(req) = &mut trace.http_request {
+        for (k, v) in &mut req.headers {
+            if is_sensitive_header_name(k) {
+                secrets.header(k.trim(), v)?;
+                *v = REDACTED.to_owned();
+            }
+        }
+    }
+    for event in &mut trace.events {
+        let TraceBoundaryEvent::HostOp {
+            op,
+            args_saved,
+            result,
+            result_display,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        if *op != HostOpId::EnvGet as u32 {
+            continue;
+        }
+        // Displays can be unprintable or truncated; use the canonical Text argument.
+        let (schema, key) = saved_parts(args_saved.get(1)?)?;
+        if schema.first() != Some(&10) {
+            return None;
+        }
+        if !is_sensitive_env_name(std::str::from_utf8(leaf_bytes(key)?).ok()?) {
+            continue;
+        }
+        let TraceEventResult::Saved(saved) = result else {
+            return None;
+        };
+        let (schema, payload) = saved_parts(saved)?;
+        if schema.first() != Some(&18) {
+            return None;
+        }
+        // Option.Text stores its case tag, field count, then (for Some) a Text leaf.
+        let tag = payload.get(..4)?;
+        let fields = payload.get(4..8)?;
+        let leaf = payload.get(8..)?;
+        if tag == 0u32.to_le_bytes() && fields == tag && leaf.is_empty() {
+            *result_display = "None".to_owned();
+        } else if tag == 1u32.to_le_bytes() && fields == tag {
+            secrets.add(std::str::from_utf8(leaf_bytes(leaf)?).ok()?)?;
+            redact_leaf(saved, leaf.len())?;
+            *result_display = format!("Some({QUOTED_REDACTED})");
+        } else {
+            return None;
+        }
+    }
+    if secrets.0.is_empty() {
+        return Some(RedactedTrace { trace, secrets });
+    }
+    if secrets.matches(&trace.entry_source) {
+        return None;
+    }
+    for arg in &mut trace.args {
+        secrets.field(arg);
+    }
+    if let Some(req) = &mut trace.http_request {
+        secrets.field(&mut req.method);
+        secrets.field(&mut req.target);
+        for (k, v) in &mut req.headers {
+            secrets.field(k);
+            secrets.field(v);
+        }
+        if secrets.matches_bytes(&req.body) {
+            req.body = REDACTED.as_bytes().to_vec();
+        }
+    }
+    match &mut trace.outcome {
+        TraceOutcome::Returned(s) => {
+            if secrets.matches(s) {
+                if !s.starts_with('"') || !s.ends_with('"') {
+                    return None;
+                }
+                *s = QUOTED_REDACTED.to_owned();
+            }
+        }
+        TraceOutcome::Failed {
+            reason,
+            detail,
+            frames,
+        }
+        | TraceOutcome::Stopped {
+            reason,
+            detail,
+            frames,
+        } => {
+            secrets.field(reason);
+            if let Some(s) = detail {
+                secrets.field(s);
+            }
+            for frame in frames {
+                secrets.field(&mut frame.file);
+                secrets.field(&mut frame.function);
+            }
+        }
+        TraceOutcome::HttpResponse { reason, .. } => {
+            if let Some(s) = reason {
+                secrets.field(s);
+            }
+        }
+    }
+    for event in &mut trace.events {
+        let (args, displays) = match event {
+            TraceBoundaryEvent::HostOp {
+                op_name,
+                args_saved,
+                args_display,
+                result,
+                result_display,
+                ..
+            } => {
+                secrets.field(op_name);
+                match result {
+                    TraceEventResult::Saved(saved) => secrets.pair(saved, result_display)?,
+                    TraceEventResult::HostBug { reason, detail } => {
+                        secrets.field(reason);
+                        if let Some(s) = detail {
+                            secrets.field(s);
+                        }
+                        secrets.field(result_display);
+                    }
+                    _ => secrets.field(result_display),
+                }
+                (args_saved, args_display)
+            }
+            TraceBoundaryEvent::ActorCall {
+                tool_name,
+                args_saved,
+                args_display,
+                reply_saved,
+                reply_display,
+                ..
+            } => {
+                secrets.field(tool_name);
+                if let Some(saved) = reply_saved {
+                    secrets.pair(saved, reply_display)?;
+                } else {
+                    secrets.field(reply_display);
+                }
+                (args_saved, args_display)
+            }
+        };
+        if args.len() != displays.len() {
+            return None;
+        }
+        for (saved, display) in args.iter_mut().zip(displays) {
+            secrets.pair(saved, display)?;
+        }
+    }
+    Some(RedactedTrace { trace, secrets })
+}
+
+/// Applies the same export policy as `mo replay --to-test` to an inspector download.
+#[must_use]
+pub fn redact_http_trace_bytes(raw: &[u8]) -> Option<Vec<u8>> {
+    let trace = redact_trace_for_export(decode_trace(raw).ok()?)?;
+    let bytes = encode_trace(&trace.trace).ok()?;
+    (!trace.secrets.matches_bytes(&bytes)).then_some(bytes)
 }

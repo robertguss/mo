@@ -295,6 +295,7 @@ def signatures():
     add("io", "connect", C("network") + "|" + T + "|" + I + "|(duration)", failed(C("connection")))
     add("io", "connectSecure", C("network") + "|" + T + "|" + I + "|(duration)", failed(C("connection")))
     add("io", "allowHosts", C("network") + "|" + L(T), C("network"))
+    add("io", "networkAuthorizeRelayRaw", C("network") + "|" + T, "(bool)")
     add("io", "send", C("connection") + "|(bytes)", failed(U))
     add("io", "receive", C("connection") + "|" + I, failed("(bytes)"))
     add("io", "networkFake", f"(map {T} (map (bytes) (bytes)))", C("network"), True)

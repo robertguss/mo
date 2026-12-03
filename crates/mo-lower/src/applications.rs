@@ -1303,6 +1303,9 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Network.recorded_calls_raw" => Some(Prim::Io(IoOp::Nullary(
             CoreIoNullaryOp::NetworkRecordedCalls,
         ))),
+        "Network.authorize_relay_raw" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::NetworkAuthorizeRelayRaw,
+        ))),
         "Connection.send" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::Send))),
         "Connection.receive" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::Receive))),
         "Sqlite.open" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SqliteOpen))),

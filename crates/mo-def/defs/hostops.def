@@ -150,6 +150,7 @@ HOSTOP(FILES_CRASH,            "Files",     "crash",          "fn(Files, Int) : 
 HOSTOP(CLOCK_WITH_JITTER,      "Clock",     "with_jitter",    "fn(Clock, Int, Duration) : Clock",                     "bbb", "Clock.with_jitter needs a fake; negative jitter duration", true)
 HOSTOP(NETWORK_WITH_CHAOS,     "Network",   "with_chaos",     "fn(Network, Int, Int) : Network",                      "bbb", "Network.with_chaos needs a fake; fault rate outside 0 to 100", true)
 HOSTOP(SQLITE_WITH_CHAOS,      "Sqlite",    "with_chaos",     "fn(Sqlite, Int, Int) : Sqlite",                        "bbb", "Sqlite.with_chaos needs a fake; fault rate outside 0 to 100", true)
+HOSTOP(NETWORK_AUTHORIZE_RELAY_RAW, "Network", "authorize_relay_raw", "fn(Network, Text) : Bool",                         "bb",  "", false)
 
 #undef HOSTOP
 

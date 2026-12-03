@@ -1,5 +1,5 @@
-//! Pure-Rust CLI parser matching `src/tools/cli.c` byte-for-byte across all
-//! 17 commands, all 44 flags, option budgets, value parsers, and cross-flag rules.
+//! Pure-Rust CLI parser across all `mo` commands, flags, option budgets, value parsers,
+//! and cross-flag rules.
 
 use std::borrow::Cow;
 use std::ffi::OsStr;
@@ -15,7 +15,7 @@ use thiserror::Error;
 
 use crate::fs_util::{bytes_to_path, os_str_to_bytes};
 
-/// All 17 top-level `mo` commands (`enum mo_command` in `src/tools/tools.h`).
+/// All top-level `mo` commands and `--version` / `--help` dispatch variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Command {

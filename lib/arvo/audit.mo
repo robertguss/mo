@@ -115,6 +115,17 @@ fn text_sql_val(opt: Option(Text)) : Sqlite.Value
   end
 end
 
+fn format_utc_iso(t: Time) : Text
+  raw = t.to_text
+  base = raw.drop_suffix("Z") or raw
+  parts = base.split(".")
+  return "#{base}.000000Z" if parts.size == 1
+  whole = parts.first or base
+  frac = parts.get(1) or ""
+  zeros = if frac.byte_count < 6: "0".repeat(6 - frac.byte_count) else: ""
+  "#{whole}.#{frac}#{zeros}Z"
+end
+
 ## Appends an audit event to `arvo_events` and returns its newly generated ULID `id`.
 fn record(
   db: Sqlite.Database,
@@ -130,7 +141,7 @@ fn record(
   undo: Option(Json)
 ) : Result(Text, SqliteError)
   event_id = generate_id(rng, clock)
-  now_iso = clock.now.to_text
+  now_iso = format_utc_iso(clock.now)
   _ins = try db.execute(
     "INSERT INTO arvo_events (id, actor, action, entity_table, entity_id, before_json, after_json, reason, undo_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     [
@@ -153,8 +164,10 @@ end
 fn list_recent(db: Sqlite.Database, limit: Int) : Result(List(AuditEntry), AuditError)
   return Ok([]) if limit <= 0
   capped = if limit > 1000: 1000 else: limit
+  # Pad legacy Time.to_text fractions before sorting so equal instants tie on id.
+  time_key = "substr(created_at, 1, 19) || '.' || substr(substr(rtrim(created_at, 'Z'), 21) || '000000', 1, 6) || 'Z'"
   rows = try db.query(
-    "SELECT id, actor AS actor_name, action, entity_table, entity_id, before_json, after_json, reason, undo_json, created_at FROM arvo_events ORDER BY created_at DESC, id DESC LIMIT ?",
+    "SELECT id, actor AS actor_name, action, entity_table, entity_id, before_json, after_json, reason, undo_json, created_at FROM arvo_events ORDER BY (#{time_key}) DESC, id DESC LIMIT ?",
     [Sqlite.Integer(capped)]
   ).map_error(fn(e) Sql(e) end)
   Sqlite.decode[AuditEntry](rows).map_error(fn(e) Decode(e) end)
@@ -251,4 +264,35 @@ test "audit records time-ordered ULID events, decodes Json snapshots, and checks
   assert loaded1 == Some(older)
   assert must_ok_audit(get_by_id(db, "missing")) == None
   assert must_ok_audit(list_recent(db, 0)) == []
+end
+
+test "audit list_recent sorts sub-second timestamps strictly after whole-second timestamps"
+  sql = Sqlite.in_memory()
+  db = must_ok_audit(sql.open("audit_subsec.db"))
+  _init = must_ok_audit(init_schema(db))
+
+  rng = SecureRandom.seeded(515)
+  t_whole = Time.parse("2026-11-21T10:00:00Z") or stop "t_whole"
+  t_sub = Time.parse("2026-11-21T10:00:00.2Z") or stop "t_sub"
+
+  id_w = must_ok_audit(
+    record(db, rng, Clock.fixed(t_whole), "a", "first", "t", "1", None, None, None, None)
+  )
+  id_s = must_ok_audit(
+    record(db, rng, Clock.fixed(t_sub), "a", "second", "t", "2", None, None, None, None)
+  )
+  recent = must_ok_audit(list_recent(db, 2))
+  assert (recent.get(0) or stop "0").id == id_s
+  assert (recent.get(1) or stop "1").id == id_w
+end
+
+test "list_recent orders mixed timestamp formats by microsecond then descending id"
+  db = must_ok_audit(Sqlite.in_memory().open("mixed.db"))
+  _init = must_ok_audit(init_schema(db))
+  seed = "INSERT INTO arvo_events (id, actor, action, entity_table, entity_id, created_at) VALUES (?, 'a', 'insert', 't', '1', ?)"
+  for (id, stamp) in [("e", "2026-11-21T10:00:00Z"), ("d", "2026-11-21T10:00:00.000000Z"), ("b", "2026-11-21T10:00:00.1Z"), ("c", "2026-11-21T10:00:00.100000Z"), ("a", "2026-11-21T10:00:00.100001Z")]
+    _row = must_ok_audit(db.execute(seed, [Sqlite.String(id), Sqlite.String(stamp)]))
+  end
+  recent = must_ok_audit(list_recent(db, 5))
+  assert recent.map(fn(entry) entry.id end) == ["a", "c", "b", "e", "d"]
 end

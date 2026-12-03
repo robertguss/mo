@@ -211,7 +211,7 @@ mod tests {
 
     #[test]
     fn pin_hostop_and_simop_counts_and_boundaries() {
-        assert_eq!(HOSTOP_COUNT, 96);
+        assert_eq!(HOSTOP_COUNT, 97);
         assert_eq!(HostOpId::ArgsList as u32, 0);
         assert_eq!(HostOpId::ConsoleFakeInput as u32, 10);
         assert_eq!(HostOpId::FilesSync as u32, 58);
@@ -237,7 +237,8 @@ mod tests {
         assert_eq!(HostOpId::ClockWithJitter as u32, 93);
         assert_eq!(HostOpId::NetworkWithChaos as u32, 94);
         assert_eq!(HostOpId::SqliteWithChaos as u32, 95);
-        assert_eq!(HostOpId::from_u32(96), None);
+        assert_eq!(HostOpId::NetworkAuthorizeRelayRaw as u32, 96);
+        assert_eq!(HostOpId::from_u32(97), None);
 
         let args_list = HostOpId::ArgsList.info();
         assert_eq!(args_list.module, "Args");
@@ -380,7 +381,7 @@ mod tests {
         assert_eq!(CoreListNullaryOp::ALL.len(), 17);
         assert_eq!(CoreMapNullaryOp::ALL.len(), 12);
         assert_eq!(CoreSetOp::ALL.len(), 11);
-        assert_eq!(CoreIoNullaryOp::ALL.len(), 84);
+        assert_eq!(CoreIoNullaryOp::ALL.len(), 85);
 
         // Verify round-trip wire_name <-> from_wire_name on every family.
         for &op in CoreTypedOp::ALL {

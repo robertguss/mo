@@ -562,10 +562,26 @@ fn optional_json_text(value: Option(Text)) : Json
   end
 end
 
+fn ensure_sse_headers(res: Response) : Response
+  var next = res
+  if next.header("Content-Type") == None
+    next = next.with_header("Content-Type", "text/event-stream; charset=utf-8")
+  end
+  if next.header("Cache-Control") == None
+    next = next.with_header("Cache-Control", "no-cache, no-transform")
+  end
+  if next.header("X-Accel-Buffering") == None
+    next = next.with_header("X-Accel-Buffering", "no")
+  end
+  next
+end
+
 ## Upgrades a `Response` into a live server-relayed Server-Sent Events stream in `mo serve`.
-## `mo serve` flushes `res.body` first, strips `X-Mo-Sse-Relay`, opens the upstream HTTP/HTTPS
-## request with per-chunk idle timeout, and streams SSE frames/deltas until completion or error.
-fn with_sse_relay(res: Response, relay: SseRelay) : Response
+## Requires a `Network` capability whose allowlist permits `relay.url`. When allowed, `mo serve`
+## flushes `res.body` first, strips `X-Mo-Sse-Relay`, opens the upstream HTTP/HTTPS request with
+## per-chunk idle timeout, and streams SSE frames/deltas until completion or error. When disallowed,
+## emits the sanitized error SSE event and leaves `X-Mo-Sse-Relay` unset.
+fn with_sse_relay(res: Response, net: Network, relay: SseRelay) : Response
   hdr_json = Json.Array(
     relay.headers.map(fn(h) Json.Array([Json.String(h.0), Json.String(h.1)]) end)
   )
@@ -581,22 +597,20 @@ fn with_sse_relay(res: Response, relay: SseRelay) : Response
     "done_data": optional_json_text(relay.done_data),
     "error_event": optional_json_text(relay.error_event)
   }).to_text
-  var next = res.with_header("X-Mo-Sse-Relay", directive)
-  if next.header("Content-Type") == None
-    next = next.with_header("Content-Type", "text/event-stream; charset=utf-8")
+  if not net.authorize_relay_raw(directive)
+    err_frame = format_sse_frame((relay.error_event, "{\"error\":\"upstream_connect_failed\"}"))
+    combined = res.body.concat(err_frame.bytes)
+    headers = res.headers.filter(fn(h) h.0.ascii_lowercase != "x-mo-sse-relay" end)
+    next = Response(status: res.status, headers: headers, body: combined)
+    return ensure_sse_headers(next)
   end
-  if next.header("Cache-Control") == None
-    next = next.with_header("Cache-Control", "no-cache, no-transform")
-  end
-  if next.header("X-Accel-Buffering") == None
-    next = next.with_header("X-Accel-Buffering", "no")
-  end
-  next
+  next = res.with_header("X-Mo-Sse-Relay", directive)
+  ensure_sse_headers(next)
 end
 
 ## Builds a `200 OK` Server-Sent Events response that immediately emits `initial_events` and then
-## streams live upstream deltas/events according to `relay`.
-fn sse_relay_stream(initial_events: List((Option(Text), Text)), relay: SseRelay) : Response
+## streams live upstream deltas/events according to `relay`, authorized by `net`.
+fn sse_relay_stream(net: Network, initial_events: List((Option(Text), Text)), relay: SseRelay) : Response
   payload = initial_events.map(format_sse_frame).join("")
   base = Response(
     status: 200,
@@ -607,7 +621,7 @@ fn sse_relay_stream(initial_events: List((Option(Text), Text)), relay: SseRelay)
     ],
     body: payload.bytes
   )
-  with_sse_relay(base, relay)
+  with_sse_relay(base, net, relay)
 end
 
 ## Attaches a server-side SSE publish directive for `topic` onto any HTTP response.
@@ -1375,9 +1389,20 @@ test "request and response builders, path matching and validation helpers"
     done_data: Some("{\"model\":\"gpt-4o-mini\"}"),
     error_event: Some("ai.error")
   )
-  relay_res = sse_relay_stream([(Some("ai.citation"), "{\"page_id\":\"p1\"}")], relay_in)
+  fake_net = Network.fake({})
+  relay_res = sse_relay_stream(fake_net, [(Some("ai.citation"), "{\"page_id\":\"p1\"}")], relay_in)
   assert relay_res.status == 200
   assert relay_res.header("Content-Type") == Some("text/event-stream; charset=utf-8")
   assert relay_res.text == "event: ai.citation\ndata: {\"page_id\":\"p1\"}\n\n"
   assert relay_res.sse_relay_spec == Some(relay_in)
+
+  narrow_net = fake_net.allow_hosts(["example.org:443"])
+  denied_res = sse_relay_stream(narrow_net, [], relay_in)
+  previous = relay_res.add_header("x-mO-sSe-ReLaY", "duplicate")
+  replaced = with_sse_relay(previous, narrow_net, relay_in)
+  assert replaced.header("X-Mo-Sse-Relay") == None
+  assert replaced.text == "#{relay_res.text}#{denied_res.text}"
+  assert denied_res.status == 200
+  assert denied_res.sse_relay_spec == None
+  assert denied_res.text == "event: ai.error\ndata: {\"error\":\"upstream_connect_failed\"}\n\n"
 end

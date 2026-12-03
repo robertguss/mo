@@ -369,7 +369,7 @@ fn analyze_events(trace: &TraceFile) -> CapScript {
                 {
                     script
                         .env_entries
-                        .push((args_display[1].clone(), val_lit.to_string()));
+                        .push((args_display[1].clone(), val_lit.to_owned()));
                 }
             }
             ("Clock", "now") => {
@@ -638,6 +638,13 @@ pub fn run_trace_replay(
     let fixing = opts.revised_file.is_some();
 
     if opts.to_test {
+        let Some(trace) = mo_host::trace::redact_trace_for_export(trace) else {
+            let _ = writeln!(
+                errors,
+                "mo replay: trace cannot be safely redacted for export"
+            );
+            return 1;
+        };
         return run_to_test(opts, &trace, &entry_bytes, output, errors);
     }
 
@@ -751,7 +758,7 @@ pub fn run_trace_replay(
 
 fn run_to_test(
     opts: &TraceReplayOptions<'_>,
-    trace: &TraceFile,
+    export: &mo_host::trace::RedactedTrace,
     entry_bytes: &[u8],
     output: &mut dyn Write,
     errors: &mut dyn Write,
@@ -763,6 +770,7 @@ fn run_to_test(
             return 1;
         }
     };
+    let trace = &export.trace;
     let block = match trace.kind {
         TraceKind::Main => {
             let Some(main_fn) = find_main_entry(&image) else {
@@ -798,6 +806,10 @@ fn run_to_test(
         }
     };
 
+    if !export.permits_text(&block) {
+        let _ = writeln!(errors, "mo replay: cannot safely export generated test");
+        return 1;
+    }
     match opts.output_file {
         Some(dest) => {
             let mut content = match read_source_text(trace, opts.revised_file) {
@@ -812,6 +824,13 @@ fn run_to_test(
                 None => String::new(),
             };
             content.push_str(&block);
+            if !export.permits_text(&content) {
+                let _ = writeln!(
+                    errors,
+                    "mo replay: cannot safely export source with generated test"
+                );
+                return 1;
+            }
             if let Err(err) = std::fs::write(dest, content) {
                 let _ = writeln!(
                     errors,

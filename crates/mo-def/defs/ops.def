@@ -134,5 +134,6 @@
     X(DISPLAY_CLOSE, "displayClose") X(DISPLAY_RENDER_PNG_RAW, "displayRenderPngRaw") \
     X(DISPLAY_FAKE_RAW, "displayFakeRaw") X(DISPLAY_FILE_DIALOG_RAW, "displayFileDialogRaw") \
     X(DISPLAY_SET_MENU_RAW, "displaySetMenuRaw") X(DISPLAY_LOAD_FONT_RAW, "displayLoadFontRaw") \
-    X(DISPLAY_FAKE_DIALOGS_RAW, "displayFakeDialogsRaw") X(SQLITE_EXEC_BATCH, "sqliteExecBatch")
+    X(DISPLAY_FAKE_DIALOGS_RAW, "displayFakeDialogsRaw") X(SQLITE_EXEC_BATCH, "sqliteExecBatch") \
+    X(NETWORK_AUTHORIZE_RELAY_RAW, "networkAuthorizeRelayRaw")
 // clang-format on

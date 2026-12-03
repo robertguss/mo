@@ -391,7 +391,7 @@ inductive IoOp where
   | writeText | appendText | remove | makeFolder
   | list (ro : Bool) | entries (ro : Bool) | «exists» (ro : Bool) | within (ro : Bool) | readOnly
   | now | sleep | randomInt
-  | connect | connectSecure | allowHosts | send | receive
+  | connect | connectSecure | allowHosts | networkAuthorizeRelayRaw | send | receive
   | sqliteOpen | sqliteRun | sqliteQuery | sqliteExecuteRaw | sqliteExecBatch | sqliteStatsRaw | sqliteResetStatsRaw
   | commandRunRaw | commandWithin | commandAllowPrograms | commandAllowLoopback
   | commandSpawnRaw | commandProcessPid | commandProcessAlive
@@ -658,6 +658,7 @@ def IoOp.sig : IoOp → List Ty × Ty
   | .connect | .connectSecure =>
     ([.cap .network, .text, .int, .duration], .result (.cap .connection) .networkError)
   | .allowHosts => ([.cap .network, .list .text], .cap .network)
+  | .networkAuthorizeRelayRaw => ([.cap .network, .text], .bool)
   | .send => ([.cap .connection, .bytes], .result .unit .networkError)
   | .receive => ([.cap .connection, .int], .result .bytes .networkError)
   | .consoleFake => ([], .cap .console)

@@ -58,11 +58,20 @@ fn wait_ready_port(child: &mut Child, ready_file: &Path) -> Result<u16, Box<dyn 
     Err("timed out waiting for mo serve ready file".into())
 }
 
-fn http_get(port: u16, method: &str, path: &str) -> Result<(u16, Vec<u8>), Box<dyn Error>> {
+fn http_get_with_headers(
+    port: u16,
+    method: &str,
+    path: &str,
+    host_header: &str,
+    extra_headers: &[(&str, &str)],
+) -> Result<(u16, String, Vec<u8>), Box<dyn Error>> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let req =
-        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host_header}\r\n");
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("Connection: close\r\n\r\n");
     stream.write_all(req.as_bytes())?;
     stream.flush()?;
     let mut resp = Vec::new();
@@ -71,13 +80,19 @@ fn http_get(port: u16, method: &str, path: &str) -> Result<(u16, Vec<u8>), Box<d
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .ok_or("missing HTTP header separator")?;
-    let head = std::str::from_utf8(&resp[..sep])?;
+    let head = std::str::from_utf8(&resp[..sep])?.to_string();
     let status: u16 = head
         .split_whitespace()
         .nth(1)
         .ok_or("missing status")?
         .parse()?;
-    Ok((status, resp[sep + 4..].to_vec()))
+    Ok((status, head, resp[sep + 4..].to_vec()))
+}
+
+fn http_get(port: u16, method: &str, path: &str) -> Result<(u16, Vec<u8>), Box<dyn Error>> {
+    let host = format!("127.0.0.1:{port}");
+    let (status, _head, body) = http_get_with_headers(port, method, path, &host, &[])?;
+    Ok((status, body))
 }
 
 #[cfg(unix)]
@@ -213,7 +228,14 @@ fn durable_actor_admin_socket_inspector_moldable_and_mo_push() -> Result<(), Box
         assert_eq!(st, 200);
         assert_eq!(String::from_utf8_lossy(&v1), "\"v1\"");
 
-        let (st, boom) = http_get(port, "GET", "/boom")?;
+        let (st, boom) = http_get_with_headers(
+            port,
+            "GET",
+            "/boom",
+            &format!("127.0.0.1:{port}"),
+            &[("Authorization", "Bearer ctrl-secret-token-777")],
+        )
+        .map(|(s, _, b)| (s, b))?;
         assert_eq!(st, 500, "boom body: {}", String::from_utf8_lossy(&boom));
 
         let (st, status_body) = unix_get(&sock1, "/status")?;
@@ -241,13 +263,40 @@ fn durable_actor_admin_socket_inspector_moldable_and_mo_push() -> Result<(), Box
             trace_raw.starts_with(b"MOTR\x01"),
             "trace magic over admin socket"
         );
+        assert!(
+            trace_raw
+                .windows(b"ctrl-secret-token-777".len())
+                .any(|w| w == b"ctrl-secret-token-777"),
+            "unix admin socket trace must preserve full replay fidelity"
+        );
 
-        let (st, html) = http_get(port, "GET", "/__mo")?;
+        let (st, html_head, html) =
+            http_get_with_headers(port, "GET", "/__mo", &format!("127.0.0.1:{port}"), &[])?;
         assert_eq!(st, 200);
-        assert!(String::from_utf8_lossy(&html).contains("Mo Living Inspector"));
+        assert!(
+            html_head.contains("Content-Security-Policy:"),
+            "{html_head}"
+        );
+        let html_str = String::from_utf8_lossy(&html);
+        assert!(html_str.contains("Mo Living Inspector"));
+        assert!(html_str.contains("const esc ="));
+
+        let (bad_host_st, _, _) =
+            http_get_with_headers(port, "GET", "/__mo", "evil.example.com", &[])?;
+        assert_eq!(
+            bad_host_st, 403,
+            "DNS-rebinding Host header on /__mo must return 403"
+        );
+
         let (st, mo_trace) = http_get(port, "GET", "/__mo/traces/1.motrace")?;
         assert_eq!(st, 200);
         assert!(mo_trace.starts_with(b"MOTR\x01"));
+        assert!(
+            !mo_trace
+                .windows(b"ctrl-secret-token-777".len())
+                .any(|w| w == b"ctrl-secret-token-777"),
+            "HTTP /__mo trace must redact Authorization credentials"
+        );
 
         let push = Command::new(mo_bin())
             .args([
@@ -304,6 +353,35 @@ fn durable_actor_admin_socket_inspector_moldable_and_mo_push() -> Result<(), Box
     assert_eq!(st, 200);
     assert_eq!(String::from_utf8_lossy(&b3), "\"3\"");
 
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn inspector_refuses_non_loopback_bind() -> Result<(), Box<dyn Error>> {
+    let dir = temp_dir("insp-nonloopback")?;
+    let main_mo = dir.join("main.mo");
+    fs::write(&main_mo, api_source("v1"))?;
+    let out = Command::new(mo_bin())
+        .args([
+            "serve",
+            "--bind",
+            "0.0.0.0",
+            "--port",
+            "0",
+            "--inspector",
+            "--data",
+        ])
+        .arg(&dir)
+        .arg(&main_mo)
+        .output()?;
+    assert!(!out.status.success());
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("loopback"),
+        "expected loopback refusal, got:\n{stderr}"
+    );
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }

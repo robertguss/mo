@@ -293,6 +293,8 @@
 
 /* Outbound HTTP-to-SSE relay bounds in `mo serve`. */
 #define MO_LIMIT_API_SSE_RELAYS 64
+/* Distinct relay directives one request can authorize before sending its response. */
+#define MO_LIMIT_API_SSE_RELAY_APPROVALS 256
 #define MO_LIMIT_API_SSE_RELAY_IDLE_US UINT64_C(60000000)
 #define MO_LIMIT_API_SSE_RELAY_TOTAL_US UINT64_C(300000000)
 #define MO_LIMIT_API_SSE_RELAY_CONNECT_US UINT64_C(15000000)
@@ -732,6 +734,9 @@ static inline struct mo_limits mo_limits_default(void) {
 #define MO_LIMIT_TRACE_EVENTS 262144
 #define MO_LIMIT_CHAOS_RUNS 1024
 #define MO_LIMIT_TRACE_BYTES (64 << 20)
+/* Refuse export rather than skip a credential when either search budget is exceeded. */
+#define MO_LIMIT_TRACE_REDACTION_PATTERNS 64
+#define MO_LIMIT_TRACE_REDACTION_PATTERN_BYTES 65536
 #define MO_LIMIT_TRACE_CHECKPOINTS 1024
 #define MO_LIMIT_API_RECENT_TRACES 32
 

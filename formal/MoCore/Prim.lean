@@ -711,7 +711,7 @@ def statePairs (es : List (Value × Value)) : List (String × String) :=
 
 /-- Host-capability operations outside `mocore`'s small-step model return an `outside` message. -/
 def IoOp.unmodeled? : IoOp → Option String
-  | .connect | .connectSecure | .allowHosts | .send | .receive
+  | .connect | .connectSecure | .allowHosts | .networkAuthorizeRelayRaw | .send | .receive
   | .networkFake | .networkFakeScripted | .networkRecordedCalls | .networkWithChaos =>
     some "Network is not modeled by mocore"
   | .sqliteOpen | .sqliteFake | .sqliteRun | .sqliteQuery | .sqliteExecuteRaw

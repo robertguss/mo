@@ -655,6 +655,7 @@ pub fn resolve_operation(prim: &Prim) -> Option<Operation> {
                     CoreIoNullaryOp::ReadFileOpen => HostOpId::ReadfilesOpen,
                     CoreIoNullaryOp::NetworkFakeScripted => HostOpId::NetworkFakeScripted,
                     CoreIoNullaryOp::NetworkRecordedCalls => HostOpId::NetworkRecordedCalls,
+                    CoreIoNullaryOp::NetworkAuthorizeRelayRaw => HostOpId::NetworkAuthorizeRelayRaw,
                     CoreIoNullaryOp::SqliteStatsRaw => HostOpId::SqliteStatsRaw,
                     CoreIoNullaryOp::SqliteResetStatsRaw => HostOpId::SqliteResetStatsRaw,
                     CoreIoNullaryOp::CommandAllowLoopback => HostOpId::CommandAllowLoopback,

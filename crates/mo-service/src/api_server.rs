@@ -1485,10 +1485,7 @@ fn finish_api_trace(
         .unwrap_or(0);
     if let Some(dir) = &pool.record_dir {
         let final_path = dir.join(format!("req-{id}-{status}.motrace"));
-        let tmp_path = dir.join(format!(".req-{id}-{status}.motrace.tmp"));
-        if std::fs::write(&tmp_path, &bytes).is_ok() {
-            let _ = std::fs::rename(&tmp_path, &final_path);
-        }
+        let _ = mo_host::trace_file::write_recording(&final_path, &bytes);
     }
     let entry = RecentTraceEntry {
         id,
@@ -1531,7 +1528,6 @@ fn dispatch_vm_request(
     }
     let image = &worker.image;
     let env_vars = worker_env_vars(pool);
-    let trace_env = env_vars.clone();
     let mut host = match HostContext::stdio_with_root(Vec::new(), env_vars, Some(&pool.data_dir)) {
         Ok(h) => h,
         Err(_) => {
@@ -1549,7 +1545,7 @@ fn dispatch_vm_request(
         generation.program_sha256,
         generation.wire_fn,
         Vec::new(),
-        trace_env,
+        Vec::new(),
         Some(mo_host::trace::RecordedHttpRequest {
             method: req.method.clone(),
             target: req.target.clone(),
@@ -1758,7 +1754,9 @@ fn dispatch_vm_request(
             continue;
         }
         if name.eq_ignore_ascii_case(SSE_RELAY_HEADER) {
-            if let Some(spec) = parse_relay_header(val) {
+            if proc.host().is_sse_relay_authorized(val)
+                && let Some(spec) = parse_relay_header(val)
+            {
                 relay_spec = Some(spec);
             }
             continue;
@@ -2188,6 +2186,7 @@ fn serve_connection(pool: &WorkerPool, cache: &mut Option<WorkerCache>, mut conn
                     pool,
                     &req.method,
                     req_path,
+                    &req.headers,
                     keep_alive,
                     stream,
                 )
@@ -2526,6 +2525,12 @@ pub fn run_serve_api(
             );
         }
     };
+    if opts.inspector && !ip.is_loopback() {
+        return report_start_error(
+            errors,
+            "mo serve: --inspector requires a loopback --bind address (127.0.0.1 or ::1); use --admin-socket in production",
+        );
+    }
     let requested_port = opts.port.unwrap_or(initial_gen.default_port);
     let listener = match TcpListener::bind(SocketAddr::new(ip, requested_port)) {
         Ok(l) => l,

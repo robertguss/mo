@@ -15,14 +15,18 @@ mod files_common;
 mod network;
 #[cfg(unix)]
 mod real_files;
+pub mod relay;
+pub mod relay_json;
 #[cfg(test)]
 mod slice1d_tests;
 mod sqlite;
 pub mod trace;
+pub mod trace_file;
 
+use sha2::{Digest, Sha256};
 use std::cell::Cell;
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
 #[cfg(unix)]
 use std::os::fd::{AsFd, OwnedFd};
@@ -180,6 +184,7 @@ pub struct HostContext {
     open_windows: Rc<Cell<u32>>,
     display_manager: Rc<RefCell<mo_gui::DisplayManager>>,
     allowed_hosts: Option<Vec<network::TargetRule>>,
+    authorized_sse_relays: HashSet<[u8; 32]>,
     read_only_sandbox: bool,
     started: bool,
     trace_mode: Option<TraceMode>,
@@ -210,6 +215,7 @@ impl HostContext {
             open_windows: Rc::new(Cell::new(0)),
             display_manager: Rc::new(RefCell::new(mo_gui::DisplayManager::new())),
             allowed_hosts: None,
+            authorized_sse_relays: HashSet::new(),
             read_only_sandbox: false,
             started: false,
             trace_mode: None,
@@ -285,6 +291,7 @@ impl HostContext {
             open_windows: Rc::new(Cell::new(0)),
             display_manager: Rc::new(RefCell::new(mo_gui::DisplayManager::new())),
             allowed_hosts: None,
+            authorized_sse_relays: HashSet::new(),
             read_only_sandbox: false,
             started: false,
             trace_mode: None,
@@ -296,6 +303,13 @@ impl HostContext {
     pub fn set_allowed_hosts(&mut self, hosts: &[String]) -> Result<(), String> {
         self.allowed_hosts = Some(network::parse_allowed_hosts(hosts)?);
         Ok(())
+    }
+
+    /// Reports whether this exact serialized directive was authorized in this host context.
+    #[must_use]
+    pub fn is_sse_relay_authorized(&self, directive: &str) -> bool {
+        let digest: [u8; 32] = Sha256::digest(directive.as_bytes()).into();
+        self.authorized_sse_relays.contains(&digest)
     }
 
     /// Refuses writable (`Files`, `Sqlite`, `Command`) capability creation in read-only sandboxes.
@@ -980,10 +994,26 @@ impl HostContext {
                 }
             }
 
-            // Network & Connection (8 ops)
+            // Network & Connection (9 ops)
             HostOpId::NetworkFake => network::network_fake(heap, result_ty, args[0].clone()),
             HostOpId::NetworkFakeScripted => {
                 network::network_fake_scripted(heap, result_ty, &args[0])
+            }
+            HostOpId::NetworkAuthorizeRelayRaw => {
+                let directive = args[1].as_text();
+                if network::authorize_relay_directive(&args[0], directive) {
+                    // Avoid retaining a second copy of potentially sensitive headers.
+                    let digest: [u8; 32] = Sha256::digest(directive.as_bytes()).into();
+                    if self.authorized_sse_relays.len()
+                        >= mo_def::limits::MO_LIMIT_API_SSE_RELAY_APPROVALS as usize
+                    {
+                        return Ok(Value::Bool(self.authorized_sse_relays.contains(&digest)));
+                    }
+                    self.authorized_sse_relays.insert(digest);
+                    Ok(Value::Bool(true))
+                } else {
+                    Ok(Value::Bool(false))
+                }
             }
             HostOpId::NetworkConnect
             | HostOpId::NetworkConnectSecure
@@ -1418,6 +1448,97 @@ mod tests {
                 res_file,
             }
         }
+    }
+
+    #[test]
+    fn relay_approval_is_specific_to_serialized_directive() {
+        let types = TypeTable::finish(
+            vec![
+                cap_type(Capability::Network),
+                base_type(TypeKind::Bool),
+                base_type(TypeKind::Text),
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+        let heap = Heap::new(1024 * 1024);
+        let mut ctx = HostContext::stdio(Vec::new(), Vec::new());
+        let recorder = TraceRecorder::new(
+            trace::TraceKind::Main,
+            String::new(),
+            [0; 32],
+            0,
+            vec![],
+            vec![],
+            None,
+        );
+        ctx.set_trace_recorder(recorder.clone());
+        ctx.set_allowed_hosts(&["example.org:443".into()]).unwrap();
+        let net = ctx.make_real_capability(&heap, &types, 0).unwrap();
+        let directive = r#"{"method":"GET","url":"https://example.org/events","mode":"raw","headers":[["X-Test","blue"]],"body":"sample","idle_timeout_ms":2500,"token_event":"item","done_event":"end","done_data":"ok","error_event":"fail"}"#;
+        let other = directive.replace("example.org", "example.net");
+        for (raw, expected) in [(directive, true), (&other, false)] {
+            let args = [net.clone(), heap.alloc_text(raw.into()).unwrap()];
+            let result = ctx
+                .call_typed(
+                    &heap,
+                    &types,
+                    HostOpId::NetworkAuthorizeRelayRaw,
+                    1,
+                    &args,
+                    &[0, 2],
+                )
+                .unwrap();
+            assert!(matches!(result, Value::Bool(v) if v == expected));
+            assert_eq!(ctx.is_sse_relay_authorized(raw), expected);
+        }
+        for (before, after) in [
+            ("GET", "POST"),
+            ("/events", "/updates"),
+            ("raw", "openai_sse"),
+            ("blue", "green"),
+            ("sample", "message"),
+            ("2500", "3000"),
+            ("item", "token"),
+            ("end", "done"),
+            ("\"ok\"", "\"complete\""),
+            ("fail", "error"),
+        ] {
+            assert!(!ctx.is_sse_relay_authorized(&directive.replace(before, after)));
+        }
+        assert!(!ctx.is_sse_relay_authorized(&format!(" {directive}")));
+        let recording = recorder.finish(trace::TraceOutcome::Returned("0".into()), 0);
+        assert_eq!(recording.events.len(), 2);
+        for event in recording.events {
+            let trace::TraceBoundaryEvent::HostOp {
+                args_saved,
+                args_display,
+                ..
+            } = event
+            else {
+                unreachable!();
+            };
+            assert!(args_saved[1].is_empty());
+            assert_eq!(args_display[1], "<REDACTED>");
+        }
+        for i in 1..=mo_def::limits::MO_LIMIT_API_SSE_RELAY_APPROVALS {
+            let raw = directive.replace("sample", &i.to_string());
+            let args = [net.clone(), heap.alloc_text(raw.clone()).unwrap()];
+            let expected = i < mo_def::limits::MO_LIMIT_API_SSE_RELAY_APPROVALS;
+            let result = ctx
+                .call_typed(
+                    &heap,
+                    &types,
+                    HostOpId::NetworkAuthorizeRelayRaw,
+                    1,
+                    &args,
+                    &[0, 2],
+                )
+                .unwrap();
+            assert!(matches!(result, Value::Bool(v) if v == expected));
+            assert_eq!(ctx.is_sse_relay_authorized(&raw), expected);
+        }
+        assert!(ctx.is_sse_relay_authorized(directive));
     }
 
     #[test]

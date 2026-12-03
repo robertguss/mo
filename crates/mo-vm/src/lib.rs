@@ -574,6 +574,12 @@ impl<'a> Process<'a> {
         &self.heap
     }
 
+    /// Returns the immutable host context for capability authorization checks.
+    #[must_use]
+    pub fn host(&self) -> &HostContext {
+        &self.host
+    }
+
     /// Returns the mutable host context for constructing fake capabilities.
     pub fn host_mut(&mut self) -> &mut HostContext {
         &mut self.host
