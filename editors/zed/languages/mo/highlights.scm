@@ -27,6 +27,10 @@
   "use" @keyword
   module: (module_path) @namespace)
 
+(use_clause
+  "as" @keyword
+  alias: (type_identifier) @namespace)
+
 "expose" @keyword
 
 ; Types and built-ins

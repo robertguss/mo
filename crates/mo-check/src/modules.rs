@@ -783,7 +783,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
                 continue;
             };
             let alias = String::from_utf8_lossy(alias_bytes).into_owned();
-            if is_source_builtin(alias.as_bytes()) {
+            if is_source_builtin(alias.as_bytes()) || alias == "ApiTest" {
                 if !self.reserved(bound_node.span, &alias) {
                     return false;
                 }

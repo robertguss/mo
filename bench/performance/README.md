@@ -5,12 +5,14 @@ This is a baseline, not a speedup claim or a new CI gate.
 
 ## Recorded baseline
 
-[results.json](results.json) contains the raw runs from 1 December 2026 at 23:55 UTC,
-measured on clean commit `04e806e` (`04e806e2`).
-The later results commit adds only this record and documentation, not measured code.
+[results.json](results.json) contains the raw runs from 1 December 2026 at 23:55 UTC.
+The checkout was at `04e806e2` with a modified `measure.py` and an untracked
+`compare_baselines.py`. The recorded harness hash matches the script as first
+committed in `75d90cc3`. The run used a prebuilt executable, identified by the
+recorded binary hash; its build command was not captured.
 The machine exposed eight logical CPUs and 32,854,140 KiB of RAM, with an AMD EPYC 9554P
-64-Core Processor. The kernel was Linux 6.12.115-x86_64, `rustc` was 1.97.1 (`cargo` 1.97.1),
-and Python was 3.15.2. All eight CPUs were in the process affinity set. The cgroup quota was
+64-Core Processor. The host ran Linux 6.12.115-x86_64, with `rustc` and `cargo` 1.97.1
+and Python 3.15.2 installed. All eight CPUs were in the process affinity set. The cgroup quota was
 not exposed. One-minute load averages were 0.99 before and 1.07 after the serial run.
 
 All values below are milliseconds, shown as median [minimum, maximum] over nine runs.
@@ -49,11 +51,10 @@ All 370 invocations passed output validation, including 37 warmups and 333 recor
 | text-processing | 61.09 ms | 24.04 ms | 14.92 ms | 1.42 ms | 1.61x | 16.98x |
 | cold-start | 44.11 ms | 4.54 ms | 9.28 ms | 0.71 ms | 0.49x | 6.40x |
 
-These baselines establish two facts directly relevant to VM optimization work:
-precompiled `.bc` cold-start (`4.54 ms`) is twice as fast as Python 3 (`9.28 ms`),
-while tight VM execution loops (`list-building`, `map-updates`) currently run
-3.8x–5.1x slower than CPython and 52x–68x slower than compiled Rust because of
-interpreter dispatch overhead and reference-counted boxed values.
+In this run, precompiled `.bc` cold-start (`4.54 ms`) took about half as long
+as Python 3 (`9.28 ms`). End to end, the precompiled list and map workloads
+took 3.8x–5.1x as long as CPython and 52x–68x as long as optimized Rust.
+These timings do not isolate the cost of individual VM operations.
 
 ## Reproduce
 
@@ -65,7 +66,7 @@ python3 bench/performance/compare_baselines.py --mo target/release/mo
 ```
 
 Run without other builds, tests, or benchmarks. Unless `--mo PATH` is given, `measure.py`
-rebuilds the release binary before timing starts:
+rebuilds the release binary before timing starts and measures the executable reported by Cargo:
 
 ```sh
 cargo build --release --bin mo
@@ -74,7 +75,8 @@ cargo build --release --bin mo
 The script prints milliseconds and writes JSON with all individual wall, user CPU, and
 system CPU times in seconds. It records the Git commit, dirty status, source and binary
 hashes, build command, `rustc`/`cargo` versions, kernel, CPU, memory, CPU affinity, and
-load averages. `cpu_max: null` means that the host does not expose the cgroup CPU quota file.
+load averages. For a prebuilt binary, the build command and compiler fields are null.
+`cpu_max: null` means that the host does not expose the cgroup CPU quota file.
 
 ## Method
 

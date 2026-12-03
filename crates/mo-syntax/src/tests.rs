@@ -407,6 +407,13 @@ fn services_and_headers() {
 }
 
 #[test]
+fn api_routes_reject_mcp_only_handler_references() {
+    let f = Fixture::from_str("module M\napi\nget \"/\" A.B.handler\nend\n", false);
+    assert!(f.diags.has_any());
+    assert_eq!(f.diags.items()[0].code, ErrorCode::SourceSyntax);
+}
+
+#[test]
 fn syntax_diagnostics_and_recovery() {
     let cases: &[(&[u8], ErrorCode, bool)] = &[
         (b"\"\xff\"\n", ErrorCode::SourceUtf8, true),
@@ -889,7 +896,7 @@ fn grammar_corpus_and_reference_blocks() {
         );
         bad_count += 1;
     }
-    assert_eq!(bad_count, 94);
+    assert_eq!(bad_count, 97);
 
     let mut bad_file_count = 0usize;
     for entry in std::fs::read_dir(&bad_files_dir).unwrap() {

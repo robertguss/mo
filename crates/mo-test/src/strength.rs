@@ -266,19 +266,32 @@ fn apply_replacement(
     wrong_sources: &SourceMap,
     replacement: &ModuleSyntax,
 ) -> Option<SourceMap> {
-    let mut target_module = None;
-    for (idx, m) in program.modules.modules.iter().enumerate() {
-        if !m.library
-            && module_named(
-                &replacement.tree,
-                replacement.header.as_ref().map(|h| h.path),
-                &m.name,
-            )
-        {
-            target_module = Some(idx);
-            break;
+    let named = |name: &str| {
+        module_named(
+            &replacement.tree,
+            replacement.header.as_ref().map(|h| h.path),
+            name,
+        )
+    };
+    let modules = program
+        .modules
+        .modules
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| !m.library);
+    let observed = modules.clone().find(|(_, m)| named(&m.name));
+    let target_module = if let Some((idx, _)) = observed {
+        Some(idx)
+    } else {
+        let mut matches = modules.filter(|(_, m)| named(&m.local_name));
+        let first = matches.next();
+        if matches.next().is_some() {
+            v.reason =
+                truncate_reason("its module header is ambiguous; use its package-qualified name");
+            return None;
         }
-    }
+        first.map(|(idx, _)| idx)
+    };
     let Some(module_idx) = target_module else {
         v.reason = truncate_reason("its module header names none of the program's modules");
         return None;

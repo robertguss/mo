@@ -313,14 +313,100 @@ fn mvs_diamond_selects_min_maximum_never_floats_and_unifies_types() -> Result<()
 
     let (status, _, stderr) = mo(&app, &["deps"])?;
     assert_eq!(status, Some(0), "{stderr}");
-    let lock = fs::read_to_string(app.join("mo.lock"))?;
-    assert!(lock.contains("version = \"1.2.0\""), "lock: {lock}");
-    assert!(
-        !lock.contains("1.5.0") && !lock.contains("1.0.0\" }"),
-        "MVS must select max(1.0.0, 1.2.0) = 1.2.0, never float to 1.5.0: {lock}"
-    );
+    let lock_path = app.join("mo.lock");
+    let lock = mo_check::packages::read_lock(&lock_path).ok_or("valid lock")?;
+    let shared_locks: Vec<_> = lock.iter().filter(|row| row.git == shared_url).collect();
+    assert_eq!(shared_locks.len(), 1, "{lock:?}");
+    assert_eq!(shared_locks[0].selector.folder_key(), "v:1.2.0");
     let (status, stdout, stderr) = mo(&app, &["run", "main.mo"])?;
     assert_eq!((status, stdout.as_str()), (Some(0), "1.2.0\n"), "{stderr}");
+
+    // Losing the cache must not lose the lock for the version selected through Mid.
+    let lock_bytes = fs::read(&lock_path)?;
+    fs::remove_dir_all(app.join(".mo/deps"))?;
+    git(&shared_dir, &["tag", "-f", "v1.2.0", "v1.5.0"])?;
+    let (status, _, stderr) = mo(&app, &["deps"])?;
+    assert_eq!(status, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("run mo deps --update to accept it"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(&lock_path)?, lock_bytes);
+
+    // Dropping Mid drops its 1.2.0 requirement, even with the old lock present.
+    git(&shared_dir, &["tag", "-f", "v1.2.0", "v1.5.0^"])?;
+    let (status, _, stderr) = mo(&app, &["deps"])?;
+    assert_eq!(status, Some(0), "{stderr}");
+    write(
+        &app,
+        &[
+            (
+                "mo.toml",
+                &format!(
+                    "[dependencies]\nshared = {{ git = \"{shared_url}\", version = \"1.0.0\" }}\n"
+                ),
+            ),
+            (
+                "main.mo",
+                "module Main\nuse Shared\nfn main(console: Console)\n  console.print(Shared.show(Shared.make()))\nend\n",
+            ),
+        ],
+    )?;
+    let (status, _, stderr) = mo(&app, &["deps"])?;
+    assert_eq!(status, Some(0), "{stderr}");
+    let (status, stdout, stderr) = mo(&app, &["run", "main.mo"])?;
+    assert_eq!((status, stdout.as_str()), (Some(0), "1.0.0\n"), "{stderr}");
+    let lock = mo_check::packages::read_lock(&lock_path).ok_or("valid lock")?;
+    assert_eq!(lock.len(), 1, "{lock:?}");
+    assert_eq!(lock[0].selector.folder_key(), "v:1.0.0");
+    Ok(())
+}
+
+#[test]
+fn failed_update_keeps_the_working_lock_and_cache() -> Result<(), Box<dyn Error>> {
+    let base = scratch("update-rollback");
+    let index = base.join("index");
+    let aux = base.join("aux");
+    let original = "module Index\nexpose version\nfn version() : Text\n  \"original\"\nend\n";
+    let index_url = publish(&index, &[("index.mo", original)])?;
+    let aux_url = publish_tag(&aux, "v1.2.0", &[("inner.mo", INNER)])?;
+    let app = base.join("app");
+    write(
+        &app,
+        &[
+            (
+                "mo.toml",
+                &format!(
+                    "[dependencies]\nindex = {{ git = \"{index_url}\", rev = \"v1\" }}\naux = {{ git = \"{aux_url}\", version = \"1.2.0\" }}\n"
+                ),
+            ),
+            (
+                "main.mo",
+                "module Main\nuse Index\nfn main(console: Console)\n  console.print(Index.version())\nend\n",
+            ),
+        ],
+    )?;
+    let (status, _, stderr) = mo(&app, &["deps"])?;
+    assert_eq!(status, Some(0), "{stderr}");
+    let lock = fs::read(app.join("mo.lock"))?;
+    publish(
+        &index,
+        &[("index.mo", &original.replace("original", "updated"))],
+    )?;
+    git(&aux, &["tag", "-d", "v1.2.0"])?;
+    let (status, _, stderr) = mo(&app, &["deps", "--update"])?;
+    assert_eq!(status, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("has no git tag matching version 1.2.0"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(app.join("mo.lock"))?, lock);
+    let (status, stdout, stderr) = mo(&app, &["run", "main.mo"])?;
+    assert_eq!(
+        (status, stdout.as_str()),
+        (Some(0), "original\n"),
+        "{stderr}"
+    );
     Ok(())
 }
 
@@ -444,6 +530,17 @@ fn subdir_monorepo_extracts_only_subpkg_ignores_outside_files_and_refuses_symlin
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
     let mono_url = publish_tag(&mono, "packages/foo/v1.0.0", &refs)?;
+    git(
+        &mono,
+        &[
+            "tag",
+            "-f",
+            "-a",
+            "packages/foo/v1.0.0",
+            "-m",
+            "foo release",
+        ],
+    )?;
 
     let app = base.join("app");
     write(
@@ -480,6 +577,23 @@ fn subdir_monorepo_extracts_only_subpkg_ignores_outside_files_and_refuses_symlin
         (Some(0), "from-subdir\n"),
         "{stderr}"
     );
+
+    // A tag moved by an unrelated monorepo commit still changes its locked identity.
+    publish_tag(
+        &mono,
+        "packages/foo/v1.0.0",
+        &[("unrelated/readme.txt", "added outside of foo")],
+    )?;
+    fs::remove_dir_all(app.join(".mo/deps"))?;
+    let (status, _, stderr) = mo(&app, &["deps"])?;
+    assert_eq!(status, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("is no longer what mo.lock records"),
+        "{stderr}"
+    );
+    assert_eq!(fs::read_to_string(app.join("mo.lock"))?, lock);
+    let (status, _, stderr) = mo(&app, &["deps", "--update"])?;
+    assert_eq!(status, Some(0), "{stderr}");
 
     // Refusing symlink traversal on `subdir` inside cloned repo.
     #[cfg(unix)]

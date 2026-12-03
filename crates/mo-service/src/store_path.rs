@@ -6,10 +6,14 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use mo_base::{DiagBag, SourceMap};
+use mo_check::{LoadOptions, load_bundle_with_library};
+use mo_def::ErrorCode;
 use mo_syntax::{SyntaxKind, parse_module};
 
 use crate::binary::bundle::read_bundle;
-use crate::store::history::read_program_from_file;
+use crate::store::history::read_store_identity;
+
+pub(crate) const RETIRED_STORE_MESSAGE: &str = "saved state uses the retired `service` format; keep this data folder and export its state with the previous Mo version before migrating";
 
 /// Validates an actor selector passed via `--actor` or `?actor=` to prevent path traversal.
 pub fn validate_actor_name(name: &str) -> Result<(), String> {
@@ -82,10 +86,39 @@ fn module_name_from_syntax(p: &mo_syntax::ModuleSyntax) -> String {
 
 fn inspect_bundle_actor_records(bundle_bytes: &[u8]) -> Option<(bool, Vec<(String, String)>)> {
     let parsed = read_bundle(bundle_bytes)?;
+    if parsed
+        .files
+        .iter()
+        .any(|f| f.path == "mo.toml" || f.path.ends_with("/mo.toml"))
+    {
+        let mut sources = SourceMap::new();
+        for f in parsed
+            .files
+            .iter()
+            .filter(|f| f.path == parsed.entry)
+            .chain(parsed.files.iter().filter(|f| f.path != parsed.entry))
+        {
+            sources
+                .add_bytes(f.path.as_bytes().to_vec(), f.content.clone())
+                .ok()?;
+        }
+        let opts = LoadOptions {
+            upgrade: true,
+            ..LoadOptions::default()
+        };
+        let set = load_bundle_with_library(&mut sources, &opts, &mut DiagBag::new())?;
+        let mut actors = Vec::new();
+        let mut entry_has_api = false;
+        for (i, m) in set.modules.iter().enumerate().filter(|(_, m)| !m.library) {
+            let api = inspect_actor_syntax(&m.syntax, &m.name, &mut actors);
+            entry_has_api |= i == 0 && api;
+        }
+        return Some((entry_has_api, actors));
+    }
     let mut actors = Vec::new();
     let mut entry_has_api = false;
     for f in &parsed.files {
-        if !f.path.ends_with(".mo") {
+        if f.path == "mo.lock" || f.path.ends_with("/mo.lock") {
             continue;
         }
         let mut sources = SourceMap::new();
@@ -96,30 +129,36 @@ fn inspect_bundle_actor_records(bundle_bytes: &[u8]) -> Option<(bool, Vec<(Strin
         let Some(p) = parse_module(&sources, fid, &mut diags) else {
             continue;
         };
-        let root = p.tree.node(p.root);
-        let mod_name = module_name_from_syntax(&p);
-        let Some(items_id) = root.children.get(1).copied().flatten() else {
-            continue;
-        };
-        let is_entry = f.path == parsed.entry;
-        for ch in &p.tree.node(items_id).children {
-            let Some(item) = *ch else {
-                continue;
-            };
-            let node = p.tree.node(item);
-            if node.kind == SyntaxKind::Api && is_entry {
-                entry_has_api = true;
-            } else if node.kind == SyntaxKind::Actor
-                && node.children.get(2).copied().flatten().is_some()
-                && let Some(name_nid) = node.children.first().copied().flatten()
-                && let Some(name_bytes) = p.tree.node_text(name_nid)
-                && let Ok(name) = std::str::from_utf8(name_bytes)
-            {
-                actors.push((mod_name.clone(), name.to_string()));
-            }
-        }
+        let api = inspect_actor_syntax(&p, &module_name_from_syntax(&p), &mut actors);
+        entry_has_api |= f.path == parsed.entry && api;
     }
     Some((entry_has_api, actors))
+}
+
+fn inspect_actor_syntax(
+    p: &mo_syntax::ModuleSyntax,
+    module: &str,
+    actors: &mut Vec<(String, String)>,
+) -> bool {
+    let root = p.tree.node(p.root);
+    let Some(items) = root.children.get(1).copied().flatten() else {
+        return false;
+    };
+    let mut api = false;
+    for &item in p.tree.node(items).children.iter().flatten() {
+        let node = p.tree.node(item);
+        if node.kind == SyntaxKind::Api {
+            api = true;
+        } else if node.kind == SyntaxKind::Actor
+            && node.children.get(2).copied().flatten().is_some()
+            && let Some(name) = node.children.first().copied().flatten()
+            && let Some(bytes) = p.tree.node_text(name)
+            && let Ok(name) = std::str::from_utf8(bytes)
+        {
+            actors.push((module.to_string(), name.to_string()));
+        }
+    }
+    api
 }
 
 /// Extracts the declared `durable actor Name` names (and whether the entry module declares an
@@ -136,39 +175,91 @@ pub fn inspect_bundle_actors(bundle_bytes: &[u8]) -> Option<(bool, Vec<String>)>
 /// Resolves an actor selector (`Name` or `Module.Name`) in a bundle to its declaring module name.
 #[must_use]
 pub fn resolve_durable_actor_module(bundle_bytes: &[u8], actor: &str) -> Option<String> {
-    let (_, pairs) = inspect_bundle_actor_records(bundle_bytes)?;
-    let mut matched: Option<String> = None;
-    for (mod_name, act_name) in pairs {
-        if act_name == actor || mod_name == actor || format!("{mod_name}.{act_name}") == actor {
-            if matched.is_some() {
-                return None;
-            }
-            matched = Some(mod_name);
-        }
-    }
-    matched
+    resolve_actor_identity(bundle_bytes, Some(actor)).map(|(module, _)| module)
 }
 
-/// Reads the sole durable actor name (or module name fallback) from a store's recorded program.
-#[must_use]
-pub fn read_store_actor_name(store_path: &Path) -> Option<String> {
-    let Ok(Some(prog)) = read_program_from_file(store_path) else {
-        return None;
-    };
-    let (_, actors) = inspect_bundle_actors(&prog.bundle)?;
-    if actors.len() == 1 {
-        return actors.into_iter().next();
+pub(crate) fn resolve_actor_identity(
+    bundle: &[u8],
+    actor: Option<&str>,
+) -> Option<(String, String)> {
+    let (_, pairs) = inspect_bundle_actor_records(bundle)?;
+    let mut matches: Vec<_> = pairs
+        .iter()
+        .filter(|(module, name)| actor.is_none_or(|a| a == name || a == format!("{module}.{name}")))
+        .collect();
+    if matches.is_empty()
+        && let Some(actor) = actor
+    {
+        matches.extend(pairs.iter().filter(|(module, _)| actor == module));
     }
-    let bundle = read_bundle(&prog.bundle)?;
-    let entry = bundle.files.iter().find(|f| f.path == bundle.entry)?;
-    let mut sources = SourceMap::new();
-    let fid = sources
-        .add_bytes(entry.path.as_bytes().to_vec(), entry.content.clone())
-        .ok()?;
-    let mut diags = DiagBag::new();
-    let p = parse_module(&sources, fid, &mut diags)?;
-    let mod_name = module_name_from_syntax(&p);
-    (!mod_name.is_empty()).then_some(mod_name)
+    match matches.as_slice() {
+        [one] => Some((*one).clone()),
+        _ => None,
+    }
+}
+
+pub(crate) fn uses_retired_service(bundle: &[u8]) -> bool {
+    read_bundle(bundle).is_some_and(|bundle| {
+        bundle.files.into_iter().any(|f| {
+            let mut sources = SourceMap::new();
+            let Ok(id) = sources.add_bytes(f.path.into_bytes(), f.content) else {
+                return false;
+            };
+            let mut diags = DiagBag::new();
+            let _ = parse_module(&sources, id, &mut diags);
+            diags
+                .items()
+                .iter()
+                .any(|d| d.code == ErrorCode::ServiceBlock)
+        })
+    })
+}
+
+pub(crate) fn refuse_legacy_actor_store(data_dir: &Path) -> Result<(), String> {
+    let path = data_dir.join("actors.sqlite");
+    if reject_if_symlink(&path)? {
+        return Err(format!(
+            "{} contains legacy durable actor snapshots; keep this data folder and export them with the previous Mo version before migrating",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn read_store_actor_name(store_path: &Path, recover: bool) -> Result<Option<String>, String> {
+    let (owner, program) = read_store_identity(store_path, recover).map_err(|e| {
+        format!(
+            "could not determine the owner of {}: {e:?}",
+            store_path.display()
+        )
+    })?;
+    if let Some(owner) = owner {
+        let Some((module, name)) = owner.rsplit_once('.') else {
+            return Err(format!(
+                "invalid recorded actor owner in {}",
+                store_path.display()
+            ));
+        };
+        for segment in module.split('.').chain(std::iter::once(name)) {
+            validate_actor_name(segment)?;
+        }
+        return Ok(Some(name.to_string()));
+    }
+    let Some(prog) = program else {
+        return Ok(None);
+    };
+    if uses_retired_service(&prog.bundle) {
+        return Err(RETIRED_STORE_MESSAGE.to_string());
+    }
+    let (_, actors) = inspect_bundle_actors(&prog.bundle)
+        .ok_or_else(|| format!("invalid recorded bundle in {}", store_path.display()))?;
+    if actors.len() == 1 {
+        return Ok(actors.into_iter().next());
+    }
+    Err(format!(
+        "{} has no unambiguous recorded actor owner",
+        store_path.display()
+    ))
 }
 
 fn reject_if_symlink(path: &Path) -> Result<bool, String> {
@@ -210,19 +301,30 @@ pub fn resolve_durable_actor_stores(
 
     if durable_actors.len() == 1 {
         let (svc_idx, name) = &durable_actors[0];
-        if has_service_sqlite {
-            return Ok(vec![(*svc_idx, name.clone(), service_sqlite)]);
-        }
         let per_actor = actors_dir.join(format!("{name}.sqlite"));
         if reject_if_symlink(&per_actor)? {
             ensure_private_dir(&actors_dir)?;
+            if has_service_sqlite {
+                match read_store_actor_name(&service_sqlite, true)? {
+                    Some(owner) if owner != *name => {}
+                    _ => {
+                        return Err(format!(
+                            "cannot choose between two stores for actor `{name}`"
+                        ));
+                    }
+                }
+            }
             return Ok(vec![(*svc_idx, name.clone(), per_actor)]);
         }
         return Ok(vec![(*svc_idx, name.clone(), service_sqlite)]);
     }
 
     let owner_in_service_sqlite = if has_service_sqlite {
-        read_store_actor_name(&service_sqlite)
+        Some(
+            read_store_actor_name(&service_sqlite, true)?.ok_or_else(|| {
+                format!("{} has no recorded actor owner", service_sqlite.display())
+            })?,
+        )
     } else {
         None
     };
@@ -296,7 +398,10 @@ pub fn discover_durable_actor_stores(
     let actor_files = list_actor_store_files(data_dir)?;
     let mut out = Vec::with_capacity(usize::from(has_service) + actor_files.len());
     if has_service {
-        out.push((read_store_actor_name(&service_sqlite), service_sqlite));
+        out.push((
+            read_store_actor_name(&service_sqlite, false)?,
+            service_sqlite,
+        ));
     }
     for (name, path) in actor_files {
         out.push((Some(name), path));
@@ -335,7 +440,7 @@ pub fn resolve_offline_actor_store(
             return Ok(p.clone());
         }
         if has_service {
-            match read_store_actor_name(&service_sqlite) {
+            match read_store_actor_name(&service_sqlite, false)? {
                 Some(ref found) if found == name => return Ok(service_sqlite),
                 Some(other) => {
                     let mut avail = vec![other];
@@ -376,7 +481,9 @@ pub fn resolve_offline_actor_store(
 
     let mut names = Vec::new();
     if has_service {
-        names.push(read_store_actor_name(&service_sqlite).unwrap_or_else(|| "service".to_string()));
+        names.push(
+            read_store_actor_name(&service_sqlite, false)?.unwrap_or_else(|| "service".to_string()),
+        );
     }
     for (n, _) in &actor_files {
         names.push(n.clone());

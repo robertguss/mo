@@ -1,4 +1,4 @@
-# Mo Bytecode v0.3
+# Mo Bytecode v0.4
 
 **Implementation contract.** This is the contract between Mo's bytecode compiler
 (`crates/mo-codegen`) and its virtual machine (`crates/mo-vm`), part of
@@ -234,8 +234,10 @@ Strings are a byte length followed by UTF-8 bytes, without a terminator.
 Filenames use the same length/bytes encoding but permit arbitrary non-NUL
 bytes. There are at most `MO_LIMIT_FILES` rows, each at most
 `MO_LIMIT_STRING_SIZE` bytes. They are metadata, not runtime Bytes constants.
-Binary and both text codecs accept only version 0.3, rejecting 0.2 and any
-other major/minor; there is no compatibility inference from section contents.
+Version 0.4 renumbers primitive IDs after removing two Bytes operations.
+The binary loader rejects all other major/minor versions, including 0.3.
+Recompile source to run it with this version; section contents cannot establish
+which primitive numbering a file uses. The text formats below use the same version.
 `UINT32_MAX` (`ff ff ff ff`, `MO_BYTECODE_NO_INDEX`) marks an absent optional
 index, never a table entry. Type and layout entries use the per-kind forms
 below, not the memory representation of `struct mo_type` or `struct mo_layout`.
@@ -1386,7 +1388,7 @@ payloads. No decoded-only fields are written.
 
 ```text
 file        = indexed | shorthand
-indexed     = "bytecode 0.3 indexed"
+indexed     = "bytecode 0.4 indexed"
               strings types layouts constants globals init functions modules files debug
               [ services ]
 strings     = "strings" { S Q } "end"
@@ -1520,7 +1522,7 @@ No indexed globals, init, functions, modules or debug sections occur in
 shorthand, and no shorthand items occur in indexed text.
 
 ```text
-shorthand   = "bytecode 0.3 shorthand"
+shorthand   = "bytecode 0.4 shorthand"
               [ strings ] [ types ] [ layouts ] [ constants ] [ files ] { item }
               [ services ]
 item        = nominal | global_decl | init_decl | function_decl | module_decl
@@ -1694,7 +1696,7 @@ links. Declarations and conditions include both present and absent locations.
 This is the canonical indexed text:
 
 ```text
-bytecode 0.3 indexed
+bytecode 0.4 indexed
 strings
   s0 "unused"
   s1 "Hidden"
@@ -1831,7 +1833,7 @@ In `Demo.identity`, `registers []` adds no registers beyond parameter `r0`.
 The shorthand spells out metadata defaults here to show their indexed form.
 
 ```text
-bytecode 0.3 shorthand
+bytecode 0.4 shorthand
 strings
   s0 "unused"
   s1 "Hidden"
@@ -2036,7 +2038,7 @@ renumbers a seed or an indexed file.
 
 ## 11. Versions
 
-The format's version is 0.3. The same build writes and reads a file,
+The format's version is 0.4. The same build writes and reads a file,
 so the loader accepts only its own version. Phase 5's upgrades need files
 built by one version to load in another, and decide then what stays
 compatible.

@@ -68,6 +68,7 @@ static struct node *OP(struct node *node, int token) {
 %token STOP "stop" PROMISE "promise" ALLOWS "allows" FORBIDS "forbids"
 %token EXAMPLES "examples" TEST "test" ASSERT "assert" WHERE "where" END "end"
 %token API "api" ACTOR "actor"
+%token SERVICE
 %token LPAREN "(" RPAREN ")" LBRACK "[" RBRACK "]" LBRACE "{" RBRACE "}"
 %token COMMA "," COLON ":" DOT "." DOTDOT ".." BAR "|"
 %token ASSIGN "=" PLUSEQ "+=" MINUSEQ "-="
@@ -78,7 +79,7 @@ static struct node *OP(struct node *node, int token) {
 %token SOFT_PORT "port" SOFT_CORS "cors" SOFT_SQLITE "sqlite"
 %token SOFT_AUTH "auth" SOFT_VIA "via"
 %token SOFT_GET "get" SOFT_POST "post" SOFT_PUT "put" SOFT_PATCH "patch" SOFT_DELETE "delete"
-%token SOFT_STATIC "static" SOFT_JOB "job" SOFT_WRAP "wrap" SOFT_SCOPE "scope" SOFT_MCP "mcp" SOFT_STATUS "status" SOFT_DURABLE "durable"
+%token SOFT_STATIC "static" SOFT_JOB "job" SOFT_WRAP "wrap" SOFT_SCOPE "scope" SOFT_MCP "mcp" SOFT_STATUS "status" SOFT_TOOL "tool" SOFT_DURABLE "durable"
 %token SOFT_AS "as"
 
 /* `x or return` takes its value greedily: when a name can follow the whole
@@ -88,7 +89,7 @@ static struct node *OP(struct node *node, int token) {
 %nonassoc RETURN
 %nonassoc NAME SOFT_STATE SOFT_CALLS SOFT_EVERY SOFT_FROM
 %nonassoc SOFT_ON SOFT_PORT SOFT_CORS SOFT_SQLITE SOFT_AUTH SOFT_VIA SOFT_GET SOFT_POST
-%nonassoc SOFT_PUT SOFT_PATCH SOFT_DELETE SOFT_STATIC SOFT_JOB SOFT_WRAP SOFT_SCOPE SOFT_MCP SOFT_STATUS SOFT_DURABLE SOFT_AS
+%nonassoc SOFT_PUT SOFT_PATCH SOFT_DELETE SOFT_STATIC SOFT_JOB SOFT_WRAP SOFT_SCOPE SOFT_MCP SOFT_STATUS SOFT_TOOL SOFT_DURABLE SOFT_AS
 %nonassoc OR_EXIT_END
 %nonassoc IMPLIES
 
@@ -137,6 +138,7 @@ identifier
     | SOFT_SCOPE
     | SOFT_MCP
     | SOFT_STATUS
+    | SOFT_TOOL
     | SOFT_DURABLE
     | SOFT_AS
     ;
@@ -274,6 +276,10 @@ api_clause
 api_handler
     : identifier
     | CAPNAME "." identifier                { $$ = MK(K_QUALIFIED, @$, $1, $3); }
+    ;
+
+mcp_handler
+    : api_handler
     | CAPNAME "." CAPNAME "." identifier    { $$ = MK(K_QUALIFIED, @$, MK(K_QUALIFIED, @1, $1, $3), $5); }
     ;
 
@@ -300,10 +306,10 @@ api_mcp_items
     ;
 
 api_mcp_item
-    : api_handler NL                        { $$ = MK(K_API_MCP_TOOL, @$, NULL, NULL, $1); }
-    | TEXT api_handler NL                   { $$ = MK(K_API_MCP_TOOL, @$, NULL, $1, $2); }
-    | NAME api_handler NL                   { $$ = MK(K_API_MCP_TOOL, @$, $1, NULL, $2); }
-    | NAME TEXT api_handler NL              { $$ = MK(K_API_MCP_TOOL, @$, $1, $2, $3); }
+    : mcp_handler NL                        { $$ = MK(K_API_MCP_TOOL, @$, NULL, NULL, $1); }
+    | TEXT mcp_handler NL                   { $$ = MK(K_API_MCP_TOOL, @$, NULL, $1, $2); }
+    | "tool" mcp_handler NL                 { $$ = MK(K_API_MCP_TOOL, @$, $1, NULL, $2); }
+    | "tool" TEXT mcp_handler NL            { $$ = MK(K_API_MCP_TOOL, @$, $1, $2, $3); }
     ;
 
 api_scope_items

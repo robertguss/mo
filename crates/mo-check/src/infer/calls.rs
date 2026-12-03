@@ -2128,12 +2128,12 @@ impl<'a> InferState<'a> {
                         hn.children.len() == 1
                             && hn.children[0].is_some_and(|c0| self.node_text(c0) == pbytes)
                     });
-            if current {
-                target_mod = Some(own_mod);
-            } else {
-                let (tm, al) = self.prefix_module(prefix);
+            let (tm, al) = self.prefix_module(prefix);
+            if al.is_some() || !current {
                 target_mod = tm;
                 alias = al;
+            } else {
+                target_mod = Some(own_mod);
             }
         }
         let mut api_index = None;

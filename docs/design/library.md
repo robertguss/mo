@@ -625,7 +625,7 @@ Both real and fake network capabilities live in `crates/mo-host/` (with TLS 1.2+
 | `connect(host, port, within)` | host | `NETWORK_CONNECT` | |
 | `connect_secure(host, port, within)` | host | `NETWORK_CONNECT_SECURE` | |
 | `allow_hosts(hosts)` | host | `NETWORK_ALLOW_HOSTS` | |
-| `authorize_relay_raw(url)` | host | `NETWORK_AUTHORIZE_RELAY_RAW` | authorizes an outbound SSE relay URL against the capability's host rules for this request |
+| `authorize_relay_raw(directive)` | host | `NETWORK_AUTHORIZE_RELAY_RAW` | approves the exact serialized SSE relay directive for this request if its URL matches the capability's host rules |
 | `Network.fake(peers)` | host | `NETWORK_FAKE` | a fake, for spec code only (reference 12.4) |
 | `Network.with_chaos(network, seed, rate_percent)` | host | `NETWORK_WITH_CHAOS` | spec-only deterministic fault injection (errors, truncated reads) over a fake network |
 | `Network.fake_scripted_raw(scripts)` | host | `NETWORK_FAKE_SCRIPTED` | builds a scripted fake `Network` with per-target `(method, url_prefix)` reply/fault queues |

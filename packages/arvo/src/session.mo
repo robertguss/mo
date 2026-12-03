@@ -261,8 +261,10 @@ end
 
 ## Deletes sessions whose `expires_at <= clock.now`, returning the count deleted.
 fn prune_expired(db: Sqlite.Database, clock: Clock) : Result(Int, SqliteError)
+  # Older rows omit the fraction at whole seconds and trim trailing fractional zeros.
+  expiry_key = "substr(expires_at, 1, 19) || '.' || substr(substr(rtrim(expires_at, 'Z'), 21) || '000000', 1, 6) || 'Z'"
   exec = try db.execute(
-    "DELETE FROM arvo_sessions WHERE expires_at <= ?",
+    "DELETE FROM arvo_sessions WHERE (#{expiry_key}) <= ?",
     [Sqlite.String(format_utc_iso(clock.now))]
   )
   Ok(exec.changes)
@@ -385,4 +387,19 @@ test "prune_expired compares sub-second and whole-second timestamps chronologica
   )
   t_prune = Time.parse("2026-11-21T12:01:00.5Z") or stop "t_prune"
   assert must_ok_session(prune_expired(db, Clock.fixed(t_prune))) == 1
+end
+
+test "prune_expired handles legacy and fixed-width rows at the exact microsecond"
+  db = must_ok_session(Sqlite.in_memory().open("mixed.db"))
+  _init = must_ok_session(init_schema(db))
+  seed = "INSERT INTO arvo_sessions (id, member_id, token_hash, csrf_token, expires_at, last_seen_at, created_at) VALUES (?1, 'member', ?1, 'csrf', ?1, ?1, ?1)"
+  for stamp in ["2026-11-21T12:00:00Z", "2026-11-21T12:00:00.1Z", "2026-11-21T12:00:00.100000Z", "2026-11-21T12:00:00.100001Z"]
+    _row = must_ok_session(db.execute(seed, [Sqlite.String(stamp)]))
+  end
+  whole = Time.parse("2026-11-21T12:00:00Z") or stop "whole"
+  tenth = Time.parse("2026-11-21T12:00:00.1Z") or stop "tenth"
+  next_tick = Time.parse("2026-11-21T12:00:00.100001Z") or stop "next_tick"
+  assert must_ok_session(prune_expired(db, Clock.fixed(whole))) == 1
+  assert must_ok_session(prune_expired(db, Clock.fixed(tenth))) == 2
+  assert must_ok_session(prune_expired(db, Clock.fixed(next_tick))) == 1
 end

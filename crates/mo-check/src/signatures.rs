@@ -176,8 +176,6 @@ impl Signatures {
         debug_assert!(lo < self.imports.len() && self.imports[lo].origin == origin);
         if lo < self.imports.len() && self.imports[lo].origin == origin {
             self.imports[lo].used = true;
-            let parent = self.imports[lo].parent;
-            self.imports[parent].used = true;
         }
         true
     }
@@ -897,9 +895,11 @@ impl<'a, 'd> Preparation<'a, 'd> {
                     }
                 }
             } else {
-                let aliased_lib = self.owner.module().and_then(|mod_id| {
+                let use_binding = self.owner.module().and_then(|mod_id| {
                     let scope = self.interfaces.scope(mod_id);
-                    let used = scope.find_alias(lhs)?;
+                    scope.find_alias(lhs)
+                });
+                let aliased_lib = use_binding.and_then(|used| {
                     let target = self.interfaces.scope(used.module);
                     target
                         .library
@@ -908,7 +908,7 @@ impl<'a, 'd> Preparation<'a, 'd> {
                 let eff_lhs = aliased_lib
                     .as_ref()
                     .map(|(n, _, _)| n.as_bytes())
-                    .unwrap_or(lhs);
+                    .unwrap_or_else(|| if use_binding.is_some() { b"" } else { lhs });
                 let resolved = if eff_lhs == b"Sqlite" {
                     match rhs {
                         b"Database" => Some("Sqlite.Database".to_owned()),

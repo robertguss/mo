@@ -1,9 +1,12 @@
 use std::fmt;
 use std::fmt::Write as _;
 use std::fs;
-use std::path::Path;
+use std::io::Read as _;
+use std::path::{Component, Path};
 
-use mo_def::limits::{MO_LIMIT_MANIFEST_SIZE, MO_LIMIT_PACKAGE_FILES, MO_LIMIT_PACKAGE_SIZE};
+use mo_def::limits::{
+    MO_LIMIT_DEPENDENCIES, MO_LIMIT_LOCK_SIZE, MO_LIMIT_PACKAGE_FILES, MO_LIMIT_PACKAGE_SIZE,
+};
 use sha2::{Digest, Sha256};
 
 /// Strict `MAJOR.MINOR.PATCH` semantic version used by MVS resolution.
@@ -44,12 +47,8 @@ impl SemVer {
 
     /// Returns whether two versions belong to the same SemVer compatibility stream.
     #[must_use]
-    pub const fn compatible_with(self, other: Self) -> bool {
-        if self.major == 0 || other.major == 0 {
-            self.major == other.major && self.minor == other.minor
-        } else {
-            self.major == other.major
-        }
+    pub fn compatible_with(self, other: Self) -> bool {
+        self.stream_key() == other.stream_key()
     }
 }
 
@@ -91,11 +90,7 @@ pub struct GitDependency {
     pub git: String,
     pub subdir: Option<String>,
     pub selector: GitSelector,
-    pub folder: String,
     pub fetched: bool,
-    pub sha256: String,
-    pub commit: String,
-    pub dep_key: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,14 +98,39 @@ pub struct LockEntry {
     pub folder: String,
     pub git: String,
     pub subdir: Option<String>,
-    pub version: Option<String>,
-    pub rev: String,
+    pub selector: GitSelector,
     pub commit: String,
     pub sha256: String,
 }
 
 pub const VENDOR_FOLDER: &str = ".mo/deps";
 pub const LOCK_FILE: &str = "mo.lock";
+
+/// Finds the lock row that satisfies a manifest's selector.
+pub fn select_lock<'a>(
+    lock: &'a [LockEntry],
+    git: &str,
+    subdir: Option<&str>,
+    selector: &GitSelector,
+) -> Option<&'a LockEntry> {
+    let matches = lock
+        .iter()
+        .filter(|entry| entry.git == git && entry.subdir.as_deref() == subdir);
+    match selector {
+        GitSelector::Rev(_) => matches
+            .into_iter()
+            .find(|entry| &entry.selector == selector),
+        GitSelector::Version(required) => matches
+            .filter_map(|entry| match entry.selector {
+                GitSelector::Version(ver) if ver.compatible_with(*required) && ver >= *required => {
+                    Some((ver, entry))
+                }
+                _ => None,
+            })
+            .max_by_key(|(ver, _)| *ver)
+            .map(|(_, entry)| entry),
+    }
+}
 
 fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -179,9 +199,13 @@ pub fn git_subdir_allowed(subdir: &str) -> bool {
         && subdir
             .bytes()
             .all(|b| b.is_ascii_graphic() && !matches!(b, b'"' | b'\\'))
-        && subdir
-            .split('/')
-            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+        && subdir.split('/').all(|seg| {
+            !seg.contains(':')
+                && matches!(
+                    Path::new(seg).components().next(),
+                    Some(Component::Normal(_))
+                )
+        })
 }
 
 /// Returns candidate git tag names in resolution priority order for `(subdir, ver)`.
@@ -217,6 +241,22 @@ pub fn vendor_folder(git: &str, subdir: Option<&str>, selector_key: &str) -> Str
         .collect();
     let prefix = if name.is_empty() { "dep" } else { &name };
     format!("{prefix}-{}", &hex(&hasher.finalize())[..16])
+}
+
+fn legacy_vendor_folder(git: &str, rev: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(git.as_bytes());
+    hasher.update([0]);
+    hasher.update(rev.as_bytes());
+    let stem = git.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+    let stem: String = stem
+        .strip_suffix(".git")
+        .unwrap_or(stem)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .take(32)
+        .collect();
+    format!("{stem}-{}", &hex(&hasher.finalize())[..12])
 }
 
 fn hash_folder(dir: &Path, relative: &str, hasher: &mut Sha256, budget: &mut (u64, u64)) -> bool {
@@ -340,6 +380,9 @@ fn parse_lock_table(table: &str) -> Option<Vec<(String, String)>> {
 /// Parses `mo.lock` content from a UTF-8 string.
 #[must_use]
 pub fn read_lock_str(text: &str) -> Option<Vec<LockEntry>> {
+    if text.len() as u64 > MO_LIMIT_LOCK_SIZE {
+        return None;
+    }
     let mut entries = Vec::new();
     for line in text.lines() {
         if line.is_empty() || line.starts_with('#') || line == "[packages]" {
@@ -354,20 +397,26 @@ pub fn read_lock_str(text: &str) -> Option<Vec<LockEntry>> {
                 .map(|(_, v)| v.as_str())
         };
         let git = get("git")?.to_string();
+        if !git_url_allowed(&git)
+            || entries.len() as u64 >= MO_LIMIT_DEPENDENCIES
+            || entries.iter().any(|e: &LockEntry| e.folder == folder)
+        {
+            return None;
+        }
         let subdir = get("subdir").map(ToOwned::to_owned);
         if let Some(ref sub) = subdir
             && !git_subdir_allowed(sub)
         {
             return None;
         }
-        let version = get("version").map(ToOwned::to_owned);
-        if let Some(ref ver) = version
-            && SemVer::parse(ver).is_none()
-        {
-            return None;
-        }
-        let rev = get("rev").unwrap_or("").to_string();
-        if version.is_none() && rev.is_empty() {
+        let selector = match (get("version"), get("rev")) {
+            (Some(ver), None) => GitSelector::Version(SemVer::parse(ver)?),
+            (None, Some(rev)) if git_rev_allowed(rev) => GitSelector::Rev(rev.to_string()),
+            _ => return None,
+        };
+        let legacy = matches!(&selector, GitSelector::Rev(rev)
+            if subdir.is_none() && folder == legacy_vendor_folder(&git, rev));
+        if !legacy && folder != vendor_folder(&git, subdir.as_deref(), &selector.folder_key()) {
             return None;
         }
         let commit = get("commit")?.to_string();
@@ -376,8 +425,7 @@ pub fn read_lock_str(text: &str) -> Option<Vec<LockEntry>> {
             folder: folder.to_string(),
             git,
             subdir,
-            version,
-            rev,
+            selector,
             commit,
             sha256,
         });
@@ -386,14 +434,16 @@ pub fn read_lock_str(text: &str) -> Option<Vec<LockEntry>> {
 }
 
 pub fn read_lock(path: &Path) -> Option<Vec<LockEntry>> {
-    let text = match fs::read(path) {
-        Ok(bytes) if bytes.len() as u64 <= MO_LIMIT_MANIFEST_SIZE => {
-            String::from_utf8(bytes).ok()?
-        }
-        Ok(_) => return None,
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
-        Err(_) => return None,
-    };
+        _ => return None,
+    }
+    let file = crate::load::open_regular_nonblocking(path).ok()?;
+    let mut text = String::new();
+    file.take(MO_LIMIT_LOCK_SIZE + 1)
+        .read_to_string(&mut text)
+        .ok()?;
     read_lock_str(&text)
 }
 
@@ -404,11 +454,13 @@ pub fn lock_text(entries: &[LockEntry]) -> String {
         if let Some(ref sub) = entry.subdir {
             let _ = write!(out, ", subdir = \"{sub}\"");
         }
-        if let Some(ref ver) = entry.version {
-            let _ = write!(out, ", version = \"{ver}\"");
-        }
-        if !entry.rev.is_empty() && entry.version.is_none() {
-            let _ = write!(out, ", rev = \"{}\"", entry.rev);
+        match &entry.selector {
+            GitSelector::Version(ver) => {
+                let _ = write!(out, ", version = \"{ver}\"");
+            }
+            GitSelector::Rev(rev) => {
+                let _ = write!(out, ", rev = \"{rev}\"");
+            }
         }
         let _ = writeln!(
             out,

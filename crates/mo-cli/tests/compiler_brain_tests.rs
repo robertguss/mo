@@ -87,6 +87,12 @@ fn mcp_serves_compiler_tools_to_an_agent() -> Result<(), Box<dyn Error>> {
         "mo_check",
         "{\"file\":\"/no/such/main.mo\"}".into(),
     ));
+    input.push_str(&call(6, "mo_symbols", format!("{{\"file\":{path}}}")));
+    input.push_str(&call(
+        7,
+        "mo_symbols",
+        "{\"file\":\"/no/such/main.mo\"}".into(),
+    ));
     child
         .stdin
         .take()
@@ -95,7 +101,7 @@ fn mcp_serves_compiler_tools_to_an_agent() -> Result<(), Box<dyn Error>> {
     let output = child.wait_with_output()?;
     let stdout = String::from_utf8(output.stdout)?;
     let replies: Vec<&str> = stdout.lines().collect();
-    assert_eq!(replies.len(), 5, "{stdout}");
+    assert_eq!(replies.len(), 7, "{stdout}");
 
     for tool in [
         "mo_check",
@@ -136,6 +142,22 @@ fn mcp_serves_compiler_tools_to_an_agent() -> Result<(), Box<dyn Error>> {
             && replies[4].contains("\"isError\":false"),
         "a check that finds errors is still a successful tool call: {}",
         replies[4]
+    );
+    assert!(
+        replies[5].contains("\\\"schema_version\\\":1")
+            && !replies[5].contains("\\\"record\\\":")
+            && replies[5].contains("\"isError\":false"),
+        "symbols on success contain only the index: {}",
+        replies[5]
+    );
+    assert!(
+        replies[6].contains("\\\"record\\\":\\\"version\\\"")
+            && replies[6].contains("\\\"record\\\":\\\"diagnostic\\\"")
+            && replies[6].contains("\\\"record\\\":\\\"totals\\\"")
+            && !replies[6].contains("\\\"schema_version\\\":")
+            && replies[6].contains("\"isError\":false"),
+        "compiler errors are returned as symbol tool diagnostic records: {}",
+        replies[6]
     );
     Ok(())
 }

@@ -150,51 +150,54 @@ def validate(root, rows, rules):
 EXPERIMENTAL_MODULES = {"Display"}
 
 
+def check_inventory(shipped, documented, surface, section):
+    missing = sorted(shipped - documented)
+    stale = sorted(documented - shipped)
+    assert not missing and not stale, (
+        f"{section} {surface}: missing {missing}; not shipped {stale}"
+    )
+
+
 def check_bidirectional_surfaces(root, rules):
-    """Fail if any shipped CLI subcommand, grammar keyword token, or non-experimental stdlib module
-    is omitted from Reference v0.1, or if an EXPERIMENTAL_MODULES entry is already documented."""
+    """Compare the implementation and Reference inventories in both directions."""
     cli_rs = root / "crates/mo-cli/src/cli.rs"
     if cli_rs.is_file():
         src = cli_rs.read_text(encoding="utf-8")
-        m = re.search(r"const ALL_COMMANDS:\s*&\[Command\]\s*=\s*&\[(.*?)\];", src, re.S)
-        assert m is not None, "could not parse ALL_COMMANDS from crates/mo-cli/src/cli.rs"
-        commands = [
-            re.sub(r"(?<!^)(?=[A-Z])", "-", name).lower()
-            for name in re.findall(r"Command::([A-Za-z]+)", m.group(1))
-        ]
-        sec_13_4 = " ".join(v for k, v in rules.items() if k.startswith("13.4/"))
-        for cmd in commands:
-            assert re.search(rf"`mo\s+{re.escape(cmd)}\b", sec_13_4) is not None, (
-                f"CLI command `mo {cmd}` is missing from Reference section 13.4"
-            )
+        table = re.search(r"const COMMAND_NAMES:[^=]+=\s*&\[(.*?)\];", src, re.S)
+        assert table is not None, "could not parse COMMAND_NAMES from crates/mo-cli/src/cli.rs"
+        commands = set(re.findall(r'\(b"([a-z][a-z0-9-]*)",\s*Command::\w+\)', table[1]))
+        # The parser handles fetch separately. Top-level help and version flags are not commands.
+        commands.update(re.findall(r'if command == b"([a-z][a-z0-9-]*)"', src))
+        section = " ".join(v for k, v in rules.items() if k.startswith("13.4/"))
+        documented = set(re.findall(r"`mo\s+([a-z][a-z0-9-]*)(?=[`\s])", section))
+        check_inventory(commands, documented, "CLI commands", "Reference §13.4")
 
     grammar_y = root / "grammar/mo.y"
     if grammar_y.is_file():
         header = grammar_y.read_text(encoding="utf-8").split("\n%%\n", 1)[0]
         b2 = rules.get("B/2", "")
         assert b2, "missing Appendix B grammar rule B/2 in Reference"
-        non_keywords = {"NAME", "CHAR", "TEXT"}
-        for tok, kw in re.findall(r'^%token\s+([A-Z_]+)\s+"([a-z]+)"', header, re.M):
-            if tok in non_keywords:
-                continue
-            assert f'"{kw}"' in b2, (
-                f'grammar keyword "{kw}" ({tok}) in grammar/mo.y is missing from Reference Appendix B (B/2)'
-            )
+        token_lines = re.findall(r"^%token\s+([^\n]+)", header, re.M)
+        keywords = {
+            word for line in token_lines
+            for token, word in re.findall(r'([A-Z_]+)\s+"([a-z]+)"', line)
+            if token not in {"NAME", "CHAR", "TEXT"}
+        }
+        documented = set(re.findall(r'"([a-z]+)"', b2))
+        check_inventory(keywords, documented, "grammar keywords", "Reference Appendix B")
 
     lib_dir = root / "lib"
-    if lib_dir.is_dir() and any(k.startswith("14/") for k in rules):
-        sec_14 = " ".join(v for k, v in rules.items() if k.startswith("14/"))
-        for path in sorted(lib_dir.glob("*.mo")):
-            mod = "".join(part.capitalize() for part in path.stem.split("-"))
-            documented = re.search(rf"\b{re.escape(mod)}\b", sec_14) is not None
-            if mod in EXPERIMENTAL_MODULES:
-                assert not documented, (
-                    f"experimental module {mod} is now documented in section 14; remove from EXPERIMENTAL_MODULES"
-                )
-            else:
-                assert documented, (
-                    f"stdlib module {mod} ({path.relative_to(root)}) is not documented in Reference section 14"
-                )
+    if lib_dir.is_dir():
+        module_name = r"[A-Z][A-Za-z0-9]*(?:\.[A-Z][A-Za-z0-9]*)*"
+        shipped = set()
+        for path in sorted(lib_dir.rglob("*.mo")):
+            module = re.search(rf"^module\s+({module_name})\s*$", path.read_text(encoding="utf-8"), re.M)
+            assert module is not None, f"missing module declaration in {path.relative_to(root)}"
+            if module[1] not in EXPERIMENTAL_MODULES:
+                shipped.add((module[1], path.relative_to(root).as_posix()))
+        section = " ".join(v for k, v in rules.items() if k.startswith("14/"))
+        documented = set(re.findall(rf"\[({module_name})\]\(\.\./\.\./(lib/[\w./-]+\.mo)\)", section))
+        check_inventory(shipped, documented, "library modules (name, source)", "Reference §14")
 
 
 def main():

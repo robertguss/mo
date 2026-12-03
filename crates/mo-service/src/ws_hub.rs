@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 use mo_def::limits::{
     MO_LIMIT_API_SSE_CLIENT_QUEUE, MO_LIMIT_API_SSE_KEEPALIVE_US,
-    MO_LIMIT_API_SSE_PUBLISH_PER_RESPONSE, MO_LIMIT_API_WS_CLIENTS, MO_LIMIT_API_WS_IDLE_US,
-    MO_LIMIT_API_WS_MESSAGE_BYTES,
+    MO_LIMIT_API_SSE_PUBLISH_PER_RESPONSE, MO_LIMIT_API_WRITE_US, MO_LIMIT_API_WS_CLIENTS,
+    MO_LIMIT_API_WS_IDLE_US, MO_LIMIT_API_WS_MESSAGE_BYTES,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::Errno;
@@ -33,7 +33,6 @@ use crate::websocket::{
 };
 
 const MAX_WS_WRITE_BUF_BYTES: usize = (MO_LIMIT_API_WS_MESSAGE_BYTES as usize) * 8;
-const MAX_WS_PENDING_MSGS: usize = MO_LIMIT_API_SSE_CLIENT_QUEUE as usize;
 
 /// Work item emitted by [`WsHub`] for execution on [`crate::api_server::WorkerPool`].
 pub(crate) enum WsWorkerTask {
@@ -45,6 +44,7 @@ pub(crate) enum WsWorkerTask {
         is_binary: bool,
     },
     Close {
+        ws_id: u64,
         path: String,
         headers: Vec<(String, String)>,
         code: u16,
@@ -82,6 +82,7 @@ struct WsMailbox {
     busy: bool,
     closing: bool,
     closed: bool,
+    disconnected: Option<u16>,
     force_close_code: Option<u16>,
 }
 
@@ -111,6 +112,48 @@ impl WsHubState {
             new_sessions: Vec::new(),
         }
     }
+
+    // A slot stays reserved until its last message and close hook have both finished.
+    // Thus at most one task per reserved slot can be handed to the worker queue.
+    fn next_dispatch(&mut self, ws_id: u64) -> Option<WsWorkerTask> {
+        let mb = self.mailboxes.get_mut(&ws_id)?;
+        if let Some((payload, is_binary)) = mb.pending_msgs.pop_front() {
+            mb.busy = true;
+            return Some(WsWorkerTask::Message {
+                ws_id,
+                to: mb.to.clone(),
+                headers: mb.headers.clone(),
+                payload,
+                is_binary,
+            });
+        }
+        mb.busy = false;
+        if let Some(code) = mb.disconnected {
+            if let Some(path) = mb.on_close.take() {
+                mb.busy = true;
+                return Some(WsWorkerTask::Close {
+                    ws_id,
+                    path,
+                    headers: std::mem::take(&mut mb.headers),
+                    code,
+                });
+            }
+            self.mailboxes.remove(&ws_id);
+        }
+        None
+    }
+
+    fn disconnect(&mut self, ws_id: u64, code: u16) -> Option<WsWorkerTask> {
+        let mb = self.mailboxes.get_mut(&ws_id)?;
+        mb.disconnected = Some(code);
+        mb.closing = true;
+        mb.out_queue.clear();
+        if mb.busy {
+            None
+        } else {
+            self.next_dispatch(ws_id)
+        }
+    }
 }
 
 /// Dedicated bounded manager for all active WebSocket connections (`ws_sessions`).
@@ -130,7 +173,7 @@ impl WsHub {
         )
     }
 
-    pub(crate) fn with_limits(
+    fn with_limits(
         keepalive_interval: Duration,
         idle_timeout: Duration,
         capacity: usize,
@@ -193,7 +236,7 @@ impl WsHub {
         has_on_connect: bool,
         on_close: Option<String>,
         initial_trailing: Vec<u8>,
-    ) -> u64 {
+    ) -> Option<u64> {
         let _ = stream.set_nonblocking(true);
         let _ = stream.set_nodelay(true);
         let shared = Arc::new(Mutex::new(stream));
@@ -203,6 +246,9 @@ impl WsHub {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.stopping {
+                return None;
+            }
             st.reserved = st.reserved.saturating_sub(1);
             reservation.committed = true;
             ws_id = st.next_id;
@@ -219,6 +265,7 @@ impl WsHub {
                     busy: has_on_connect,
                     closing: false,
                     closed: false,
+                    disconnected: None,
                     force_close_code: None,
                 },
             );
@@ -229,7 +276,7 @@ impl WsHub {
             });
         }
         self.wake();
-        ws_id
+        Some(ws_id)
     }
 
     /// Completes `on_connect` (or an inbound message) on `ws_id`, queuing an optional reply
@@ -246,42 +293,32 @@ impl WsHub {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mb = st.mailboxes.get_mut(&ws_id)?;
-            if !mb.closed {
+            if !mb.closed && !mb.closing {
                 if let Some(code) = close_code_opt {
                     mb.out_queue.push_back(close_frame(code));
                     mb.closing = true;
                     mb.force_close_code = Some(code);
-                    mb.busy = false;
                     mb.pending_msgs.clear();
-                    None
-                } else {
-                    if let Some(frame_bytes) = reply_frame {
-                        if mb.out_queue.len() < MO_LIMIT_API_SSE_CLIENT_QUEUE as usize {
-                            mb.out_queue.push_back(frame_bytes);
-                        } else {
-                            mb.closed = true;
-                        }
-                    }
-                    if let Some((payload, is_binary)) = mb.pending_msgs.pop_front() {
-                        Some(WsWorkerTask::Message {
-                            ws_id,
-                            to: mb.to.clone(),
-                            headers: mb.headers.clone(),
-                            payload,
-                            is_binary,
-                        })
+                } else if let Some(frame_bytes) = reply_frame {
+                    if mb.out_queue.len() < MO_LIMIT_API_SSE_CLIENT_QUEUE as usize {
+                        mb.out_queue.push_back(frame_bytes);
                     } else {
-                        mb.busy = false;
-                        None
+                        mb.closed = true;
                     }
                 }
-            } else {
-                mb.busy = false;
-                None
             }
+            st.next_dispatch(ws_id)
         };
         self.wake();
         next_task
+    }
+
+    pub(crate) fn finish_close(&self, ws_id: u64) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mailboxes
+            .remove(&ws_id);
     }
 
     /// Broadcasts `events` as `OP_TEXT` WebSocket frames to all matching `ws_sessions`.
@@ -368,7 +405,9 @@ pub(crate) fn encode_reply_frame(
     if body.len() > MAX_MESSAGE {
         return Err(1011);
     }
-    let opcode = if crate::websocket::is_binary_content_type(content_type) {
+    let opcode = if crate::websocket::is_binary_content_type(content_type)
+        || std::str::from_utf8(body).is_err()
+    {
         BINARY
     } else {
         TEXT
@@ -386,6 +425,7 @@ struct ActiveWs {
     last_ping_tx: Instant,
     last_rx: Instant,
     closing: bool,
+    close_deadline: Option<Instant>,
     close_code: u16,
     dead: bool,
 }
@@ -453,7 +493,7 @@ fn step_inbound_frames(
         };
         active.last_rx = Instant::now();
         match step {
-            Step::Nothing | Step::Pong => {}
+            Step::Nothing => {}
             Step::Send(pong) => pongs_to_send.push(pong),
             Step::Close {
                 reply_code,
@@ -470,7 +510,7 @@ fn step_inbound_frames(
         }
     }
 
-    if !pongs_to_send.is_empty() || !newly_enqueued.is_empty() {
+    if active.closing || !pongs_to_send.is_empty() || !newly_enqueued.is_empty() {
         let mut dispatch_task: Option<WsWorkerTask> = None;
         {
             let mut st = state
@@ -482,26 +522,19 @@ fn step_inbound_frames(
                         mb.out_queue.push_back(f);
                     }
                 }
-                if !active.closing {
-                    for msg in newly_enqueued {
-                        if !mb.busy {
-                            mb.busy = true;
-                            dispatch_task = Some(WsWorkerTask::Message {
-                                ws_id: active.id,
-                                to: mb.to.clone(),
-                                headers: mb.headers.clone(),
-                                payload: msg.0,
-                                is_binary: msg.1,
-                            });
-                        } else if mb.pending_msgs.len() < MAX_WS_PENDING_MSGS {
-                            mb.pending_msgs.push_back(msg);
-                        } else {
-                            mb.closed = true;
-                            active.dead = true;
-                            active.close_code = 1008;
-                            break;
-                        }
+                mb.closing |= active.closing;
+                for msg in newly_enqueued {
+                    if mb.pending_msgs.len() < MO_LIMIT_API_SSE_CLIENT_QUEUE as usize {
+                        mb.pending_msgs.push_back(msg);
+                    } else {
+                        mb.closed = true;
+                        active.dead = true;
+                        active.close_code = 1008;
+                        break;
                     }
+                }
+                if !mb.busy {
+                    dispatch_task = st.next_dispatch(active.id);
                 }
             } else {
                 active.dead = true;
@@ -539,6 +572,7 @@ fn ws_driver_loop(
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if st.stopping {
                 let mut close_hooks = Vec::new();
+                let mut sessions = Vec::new();
                 for a in &active {
                     let mut g = a
                         .stream
@@ -549,18 +583,23 @@ fn ws_driver_loop(
                         let _ = g.flush_nonblocking();
                     }
                     g.shutdown_both();
-                    if let Some(mb) = st.mailboxes.get(&a.id)
-                        && let Some(ref path) = mb.on_close
-                    {
-                        close_hooks.push(WsWorkerTask::Close {
-                            path: path.clone(),
-                            headers: mb.headers.clone(),
-                            code: 1001,
-                        });
+                    sessions.push(a.id);
+                }
+                for mut pending in st.new_sessions.drain(..) {
+                    if let Some(stream) = Arc::get_mut(&mut pending.stream) {
+                        let stream = stream
+                            .get_mut()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let _ = stream.write_nonblocking(&going_away);
+                        stream.shutdown_both();
+                    }
+                    sessions.push(pending.id);
+                }
+                for id in sessions {
+                    if let Some(hook) = st.disconnect(id, 1001) {
+                        close_hooks.push(hook);
                     }
                 }
-                st.mailboxes.clear();
-                st.new_sessions.clear();
                 drop(st);
                 active.clear();
                 for hook in close_hooks {
@@ -583,6 +622,7 @@ fn ws_driver_loop(
                     last_ping_tx: now,
                     last_rx: now,
                     closing: false,
+                    close_deadline: None,
                     close_code: 1000,
                     dead: false,
                 });
@@ -649,18 +689,26 @@ fn ws_driver_loop(
                 a.out_buf.extend_from_slice(&going_away);
             } else if !a.dead
                 && !a.closing
-                && a.out_offset >= a.out_buf.len()
-                && !a
-                    .stream
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .wants_write()
                 && now.saturating_duration_since(a.last_ping_tx) >= keepalive_interval
+                && a.out_buf.len().saturating_sub(a.out_offset) + ping_frame.len()
+                    <= MAX_WS_WRITE_BUF_BYTES
             {
-                a.out_buf.clear();
                 a.out_buf.extend_from_slice(&ping_frame);
-                a.out_offset = 0;
                 a.last_ping_tx = now;
+            }
+            if a.closing {
+                let deadline = *a
+                    .close_deadline
+                    .get_or_insert_with(|| now + Duration::from_micros(MO_LIMIT_API_WRITE_US));
+                if now >= deadline {
+                    a.dead = true;
+                }
+                let mut st = state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(mb) = st.mailboxes.get_mut(&a.id) {
+                    mb.closing = true;
+                }
             }
             flush_ws_stream(a);
             if a.closing && a.out_offset >= a.out_buf.len() {
@@ -708,13 +756,18 @@ fn ws_driver_loop(
 
         let mut ready_events: Vec<(usize, PollFlags)> = Vec::new();
         let wake_ready = {
-            let guards: Vec<MutexGuard<'_, ClientStream>> = active
+            let mut guards: Vec<MutexGuard<'_, ClientStream>> = active
                 .iter()
                 .map(|a| {
                     a.stream
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
                 })
+                .collect();
+            let buffered: Vec<_> = guards
+                .iter_mut()
+                .zip(&active)
+                .map(|(g, a)| !a.closing && g.has_plaintext())
                 .collect();
             let mut pfds: Vec<PollFd<'_>> = Vec::with_capacity(1 + guards.len());
             pfds.push(PollFd::from_borrowed_fd(wake_read.as_fd(), PollFlags::IN));
@@ -730,7 +783,11 @@ fn ws_driver_loop(
                 }
                 pfds.push(PollFd::from_borrowed_fd(g.as_fd(), flags));
             }
-            let wait_us = poll_wait.as_micros() as u64;
+            let wait_us = if buffered.iter().any(|&ready| ready) {
+                0
+            } else {
+                poll_wait.as_micros() as u64
+            };
             let ts = Timespec {
                 tv_sec: (wait_us / 1_000_000) as i64,
                 tv_nsec: ((wait_us % 1_000_000) * 1_000) as i64,
@@ -739,7 +796,10 @@ fn ws_driver_loop(
                 Ok(_) => {
                     let wr = pfds[0].revents().contains(PollFlags::IN);
                     for (idx, pfd) in pfds.iter().enumerate().skip(1) {
-                        let rev = pfd.revents();
+                        let mut rev = pfd.revents();
+                        if buffered[idx - 1] {
+                            rev |= PollFlags::IN;
+                        }
                         if !rev.is_empty() {
                             ready_events.push((idx - 1, rev));
                         }
@@ -832,14 +892,8 @@ fn cleanup_dead_ws(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (id, code) in dead_ids {
-            if let Some(mb) = st.mailboxes.remove(&id)
-                && let Some(path) = mb.on_close
-            {
-                close_hooks.push(WsWorkerTask::Close {
-                    path,
-                    headers: mb.headers,
-                    code,
-                });
+            if let Some(hook) = st.disconnect(id, code) {
+                close_hooks.push(hook);
             }
         }
     }
@@ -855,16 +909,43 @@ mod tests {
     use std::net::{TcpListener, TcpStream};
 
     #[test]
+    fn stopped_hub_cannot_activate_a_reserved_socket() -> Result<(), Box<dyn std::error::Error>> {
+        let hub = WsHub::with_limits(
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            1,
+            Arc::new(|_| {}),
+        )?;
+        let reservation = hub.try_reserve().ok_or("expected a reservation")?;
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let _client = TcpStream::connect(listener.local_addr()?)?;
+        let (stream, _) = listener.accept()?;
+        hub.shutdown();
+
+        assert!(
+            hub.activate(
+                reservation,
+                ClientStream::Plain(stream),
+                Vec::new(),
+                "/say".to_string(),
+                Vec::new(),
+                false,
+                None,
+                Vec::new(),
+            )
+            .is_none()
+        );
+        assert_eq!(hub.active_client_count(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn ws_hub_enforces_capacity_and_idle_liveness_timeout() -> Result<(), Box<dyn std::error::Error>>
     {
-        let closed_codes: Arc<Mutex<Vec<u16>>> = Arc::new(Mutex::new(Vec::new()));
-        let closed_ref = Arc::clone(&closed_codes);
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
         let sink: WsTaskSink = Arc::new(move |task| {
-            if let WsWorkerTask::Close { code, .. } = task {
-                closed_ref
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(code);
+            if let WsWorkerTask::Close { ws_id, code, .. } = task {
+                let _ = closed_tx.send((ws_id, code));
             }
         });
         let hub = WsHub::with_limits(
@@ -909,16 +990,12 @@ mod tests {
             "{received:?}"
         );
 
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while hub.active_client_count() > 0 && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        let (ws_id, code) = closed_rx.recv_timeout(Duration::from_secs(2))?;
+        assert_eq!(code, 1001);
+        assert!(hub.try_reserve().is_none());
+        hub.finish_close(ws_id);
         assert_eq!(hub.active_client_count(), 0);
-        let codes = closed_codes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        assert_eq!(codes, vec![1001]);
+        assert!(hub.try_reserve().is_some());
 
         hub.shutdown();
         Ok(())

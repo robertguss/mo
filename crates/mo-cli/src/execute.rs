@@ -28,6 +28,7 @@ use crate::identity::{
     MO_EMBEDDED_GUIDE, MO_EMBEDDED_REFERENCE, MO_VERSION, default_library_root, executable_path,
     runtime_identity_digest, version_line,
 };
+use crate::index::render_program_index;
 use crate::install::install_program;
 use crate::render::{TestTotals, write_diagnostics, write_test_item, write_version};
 use crate::run::{is_bytecode_path, run_bytecode, run_program};
@@ -295,7 +296,9 @@ fn execute_pipeline(
     }
 
     let mut printed: Option<Vec<u8>> = None;
-    if cli.emit == EmitKind::Core {
+    if cli.emit == EmitKind::Symbols {
+        printed = Some(render_program_index(&program, sources).into_bytes());
+    } else if cli.emit == EmitKind::Core {
         match print_program(&lowered.arena, &lowered.program) {
             Ok(text) if (text.len() as u64) <= MO_LIMIT_CORE_TEXT_SIZE => {
                 printed = Some(text.into_bytes());
@@ -432,7 +435,10 @@ fn check_program_cmd(
         let _ = writeln!(errors, "{mistake}");
         let _ = errors.flush();
         2
-    } else if cli.json && !work.version && work.status != 0 {
+    } else if cli.emit == EmitKind::Symbols && !diags.has_any() && work.status == 0 {
+        // The index itself is the complete success response, even with --json.
+        0
+    } else if cli.json && !work.version && work.status != 0 && cli.command == Command::Test {
         let _ = errors.write_all(b"mo: could not write version record\n");
         let _ = errors.flush();
         1
@@ -548,11 +554,13 @@ pub fn execute_cli(
             if cli.rlimit_child || cli.confine_child {
                 mo_host::confine::enter_own_process_group();
             }
+            let apply_limits = if cli.confine_child {
+                mo_host::confine::apply_child_rlimits
+            } else {
+                mo_host::confine::apply_unconfined_sandbox_rlimits
+            };
             if cli.rlimit_child
-                && let Err(step) = mo_host::confine::apply_child_rlimits(
-                    MO_LIMIT_CHECK_MEMORY,
-                    MO_LIMIT_CHECK_CPU_SECONDS,
-                )
+                && let Err(step) = apply_limits(MO_LIMIT_CHECK_MEMORY, MO_LIMIT_CHECK_CPU_SECONDS)
             {
                 let _ = writeln!(errors, "mo: cannot confine the child: {step}");
                 let _ = errors.flush();
@@ -703,10 +711,16 @@ pub fn execute_cli(
                 let data_dir = cli.data.as_deref().map(bytes_to_path);
                 let is_api = if cli.files.len() == 1 {
                     mo_service::api_server::probe_entry_api(cli.file(0))
-                } else if cli.files.is_empty() {
-                    data_dir
-                        .as_deref()
-                        .is_some_and(|d| mo_service::api_server::probe_data_dir_api(d, actor))
+                } else if cli.files.is_empty()
+                    && let Some(dir) = data_dir.as_deref()
+                {
+                    match mo_service::api_server::probe_data_dir_api(dir, actor) {
+                        Ok(is_api) => is_api,
+                        Err(reason) => {
+                            let _ = writeln!(errors, "mo serve: {reason}");
+                            return 1;
+                        }
+                    }
                 } else {
                     false
                 };
@@ -801,6 +815,7 @@ pub fn execute_cli(
                 let build_digest = runtime_identity_digest().unwrap_or([0u8; 32]);
                 let opts = mo_service::serve::ServeOptions {
                     entry_file: (!cli.files.is_empty()).then(|| cli.file(0)),
+                    actor,
                     data_dir: data_dir.as_ref(),
                     port: cli.port,
                     bind: None,
@@ -1124,24 +1139,17 @@ pub fn execute_cli(
         Command::Fix => {
             return fix_files(cli, output, errors);
         }
-        Command::Check if cli.emit == EmitKind::Symbols => {
-            return run_on_source_stack(|| crate::index::run_index(cli, output, errors))
-                .unwrap_or_else(|reason| {
-                    let _ = writeln!(
-                        errors,
-                        "mo check: could not prepare pipeline stack: {reason}"
-                    );
-                    1
-                });
-        }
         Command::Run if cli.sandbox => {
             return crate::sandbox_exec::run_sandbox_run(cli, output, errors);
         }
         Command::Check | Command::Run | Command::Test | Command::Emit | Command::Install => {}
     }
 
-    // Test writes its version record once its selection is checked.
-    let version = cli.json && cli.command != Command::Test && cli.command != Command::Query;
+    // Tests defer the version record until selection; symbols need it only on failure.
+    let version = cli.json
+        && cli.command != Command::Test
+        && cli.command != Command::Query
+        && cli.emit != EmitKind::Symbols;
     if version && !write_version(output, cli.command) {
         let _ = errors.write_all(b"mo: could not write version record\n");
         let _ = errors.flush();

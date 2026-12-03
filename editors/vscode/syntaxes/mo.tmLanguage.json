@@ -32,10 +32,12 @@
           }
         },
         {
-          "match": "^\\s*(use)\\s+([A-Z][A-Za-z0-9]*(?:\\.[A-Z][A-Za-z0-9]*)*)\\b",
+          "match": "^\\s*(use)\\s+([A-Z][A-Za-z0-9]*(?:\\.[A-Z][A-Za-z0-9]*)*)\\b(?:\\s+(as)\\s+([A-Z][A-Za-z0-9]*)\\b)?",
           "captures": {
             "1": { "name": "keyword.control.import.mo" },
-            "2": { "name": "entity.name.namespace.mo" }
+            "2": { "name": "entity.name.namespace.mo" },
+            "3": { "name": "keyword.control.import.mo" },
+            "4": { "name": "entity.name.namespace.mo" }
           }
         },
         {

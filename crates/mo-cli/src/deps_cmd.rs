@@ -1,22 +1,23 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command as Process;
+use std::process::{Command as Process, Stdio};
 
-use mo_base::{DiagBag, SourceMap};
+use mo_base::{DiagBag, Diagnostic, SourceMap, Span};
 use mo_check::collect_mvs_snapshot;
 use mo_check::packages::{
     GitDependency, GitSelector, LOCK_FILE, LockEntry, SemVer, VENDOR_FOLDER, lock_text, read_lock,
-    subdir_rel_tags, tree_sha256, vendor_folder,
+    select_lock, subdir_rel_tags, tree_sha256, vendor_folder,
 };
-use mo_def::limits::MO_LIMIT_DEPENDENCIES;
+use mo_def::ErrorCode;
+use mo_def::limits::{MO_LIMIT_DEPENDENCIES, MO_LIMIT_GIT_OUTPUT, MO_LIMIT_LOCK_SIZE};
 
 use crate::cli::Cli;
 use crate::render::write_diagnostics;
 
 fn git(folder: &Path, arguments: &[&str]) -> Result<String, String> {
-    let ran = Process::new("git")
+    let mut child = Process::new("git")
         .arg("-C")
         .arg(folder)
         .args([
@@ -24,86 +25,80 @@ fn git(folder: &Path, arguments: &[&str]) -> Result<String, String> {
             "core.autocrlf=false",
             "-c",
             "advice.detachedHead=false",
+            "--literal-pathspecs",
         ])
         .args(arguments)
         .env("GIT_ALLOW_PROTOCOL", "https:ssh:file")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|error| format!("git can't be run: {error}"))?;
-    match ran.status.success() {
-        true => Ok(String::from_utf8_lossy(&ran.stdout).trim().to_string()),
-        false => Err(format!(
+    let mut stdout = child.stdout.take().ok_or("missing Git stdout pipe")?;
+    let mut stderr = child.stderr.take().ok_or("missing Git stderr pipe")?;
+    let read = |pipe: &mut dyn Read| {
+        let mut bytes = Vec::new();
+        pipe.take(MO_LIMIT_GIT_OUTPUT + 1).read_to_end(&mut bytes)?;
+        Ok::<_, std::io::Error>(bytes)
+    };
+    let (status, out, err) = std::thread::scope(|scope| {
+        let err = scope.spawn(move || read(&mut stderr));
+        let out = read(&mut stdout);
+        if !out
+            .as_ref()
+            .is_ok_and(|bytes| bytes.len() as u64 <= MO_LIMIT_GIT_OUTPUT)
+        {
+            let _ = child.kill();
+        }
+        drop(stdout);
+        (child.wait(), out, err.join())
+    });
+    let io_error = |error: std::io::Error| format!("git {} failed: {error}", arguments[0]);
+    let status = status.map_err(io_error)?;
+    let out = out.map_err(io_error)?;
+    let err = err
+        .map_err(|_| "the Git stderr reader failed")?
+        .map_err(io_error)?;
+    if out.len() as u64 > MO_LIMIT_GIT_OUTPUT || err.len() as u64 > MO_LIMIT_GIT_OUTPUT {
+        return Err(format!("git {} produced too much output", arguments[0]));
+    }
+    if status.success() {
+        Ok(String::from_utf8_lossy(&out).trim().to_string())
+    } else {
+        Err(format!(
             "git {} failed: {}",
             arguments[0],
-            String::from_utf8_lossy(&ran.stderr).trim()
-        )),
+            String::from_utf8_lossy(&err).trim()
+        ))
     }
-}
-
-fn git_ls_remote_tags(git_url: &str) -> Result<HashMap<String, String>, String> {
-    let ran = Process::new("git")
-        .args([
-            "-c",
-            "core.autocrlf=false",
-            "ls-remote",
-            "--tags",
-            "--refs",
-            "--",
-            git_url,
-        ])
-        .env("GIT_ALLOW_PROTOCOL", "https:ssh:file")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .map_err(|error| format!("git can't be run: {error}"))?;
-    if !ran.status.success() {
-        return Err(format!(
-            "git ls-remote failed for {}: {}",
-            git_url,
-            String::from_utf8_lossy(&ran.stderr).trim()
-        ));
-    }
-    let mut tags = HashMap::new();
-    let stdout = String::from_utf8_lossy(&ran.stdout);
-    for line in stdout.lines() {
-        let Some((sha, refname)) = line.split_once('\t') else {
-            continue;
-        };
-        if let Some(tag) = refname.strip_prefix("refs/tags/") {
-            tags.insert(tag.to_string(), sha.trim().to_string());
-        }
-    }
-    Ok(tags)
 }
 
 fn resolve_version_tag(
+    work_dir: &Path,
     git_url: &str,
     subdir: Option<&str>,
     version: SemVer,
-    tag_cache: &mut HashMap<String, HashMap<String, String>>,
-) -> Result<String, String> {
-    let tags = match tag_cache.get(git_url) {
-        Some(cached) => cached,
-        None => {
-            let fetched = git_ls_remote_tags(git_url)?;
-            tag_cache.insert(git_url.to_string(), fetched);
-            tag_cache
-                .get(git_url)
-                .ok_or_else(|| "tag cache lookup failed".to_string())?
-        }
-    };
-    for cand in subdir_rel_tags(subdir, version) {
-        if tags.contains_key(&cand) {
-            return Ok(cand);
+) -> Result<(String, String), String> {
+    let refs: Vec<_> = subdir_rel_tags(subdir, version)
+        .into_iter()
+        .filter(|tag| !tag.contains(['*', '?', '[']))
+        .map(|tag| format!("refs/tags/{tag}"))
+        .collect();
+    let mut args = vec!["ls-remote", "--tags", "--refs", "--", git_url];
+    args.extend(refs.iter().map(String::as_str));
+    let advertised = git(work_dir, &args)?;
+    for candidate in refs {
+        if let Some(oid) = advertised.lines().find_map(|line| {
+            let (oid, reference) = line.split_once('\t')?;
+            (reference == candidate).then_some(oid)
+        }) {
+            return Ok((candidate, oid.to_string()));
         }
     }
-    match subdir {
-        Some(sub) => Err(format!(
-            "{git_url} (subdir {sub}) has no git tag matching version {version}"
-        )),
-        None => Err(format!(
-            "{git_url} has no git tag matching version {version}"
-        )),
-    }
+    let where_ = subdir.map_or_else(String::new, |sub| format!(" (subdir {sub})"));
+    Err(format!(
+        "{git_url}{where_} has no git tag matching version {version}"
+    ))
 }
 
 fn extract_subdir(clone_dir: &Path, subdir: &str, dest: &Path) -> Result<(), String> {
@@ -126,101 +121,81 @@ fn extract_subdir(clone_dir: &Path, subdir: &str, dest: &Path) -> Result<(), Str
 }
 
 fn fetch(
-    root: &Path,
-    git_url: &str,
-    subdir: Option<&str>,
-    selector: &GitSelector,
-    fetch_ref: &str,
-    folder_name: &str,
+    vendor: &Path,
+    target: &AggregatedTarget,
+    selector: GitSelector,
     recorded: Option<&LockEntry>,
 ) -> Result<LockEntry, String> {
-    let scratch = root.join(VENDOR_FOLDER).join(format!("{folder_name}.tmp"));
-    let clone_scratch = subdir.is_some().then(|| {
-        root.join(VENDOR_FOLDER)
-            .join(format!("{folder_name}.clone.tmp"))
-    });
-    let fetched = fetch_into(
-        &scratch,
-        clone_scratch.as_deref(),
-        root,
-        git_url,
-        subdir,
-        selector,
-        fetch_ref,
-        folder_name,
-        recorded,
+    let git_url = &target.git;
+    let subdir = target.subdir.as_deref();
+    let folder = recorded.map_or_else(
+        || vendor_folder(git_url, subdir, &selector.folder_key()),
+        |entry| entry.folder.clone(),
     );
-    if fetched.is_err() {
-        let _ = fs::remove_dir_all(&scratch);
-    }
-    if let Some(ref clone_dir) = clone_scratch {
-        let _ = fs::remove_dir_all(clone_dir);
-    }
-    fetched
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "atomic git fetch, optional subdir extraction, lock verification, and LockEntry assembly"
-)]
-fn fetch_into(
-    scratch: &Path,
-    clone_scratch: Option<&Path>,
-    root: &Path,
-    git_url: &str,
-    subdir: Option<&str>,
-    selector: &GitSelector,
-    fetch_ref: &str,
-    folder_name: &str,
-    recorded: Option<&LockEntry>,
-) -> Result<LockEntry, String> {
-    let folder = root.join(VENDOR_FOLDER).join(folder_name);
-    let io = |error: std::io::Error| format!("{}: {error}", scratch.display());
-    if scratch.exists() {
-        fs::remove_dir_all(scratch).map_err(io)?;
-    }
-    let work_dir = clone_scratch.unwrap_or(scratch);
-    if work_dir.exists() {
-        fs::remove_dir_all(work_dir).map_err(io)?;
-    }
-    fs::create_dir_all(work_dir).map_err(io)?;
+    let scratch = vendor.join(format!("{folder}.tmp"));
+    let clone_scratch = vendor.join(format!("{folder}.clone.tmp"));
+    let work_dir = if subdir.is_some() {
+        &clone_scratch
+    } else {
+        &scratch
+    };
+    let io = |error: std::io::Error| format!("{}: {error}", work_dir.display());
+    fs::create_dir(work_dir).map_err(io)?;
     git(work_dir, &["init", "-q"])?;
+    let (fetch_ref, expected_oid) = match &selector {
+        GitSelector::Rev(rev) => (rev.clone(), None),
+        GitSelector::Version(ver) => {
+            let (reference, oid) = resolve_version_tag(work_dir, git_url, subdir, *ver)?;
+            (reference, Some(oid))
+        }
+    };
     git(
         work_dir,
-        &["fetch", "-q", "--depth", "1", "--", git_url, fetch_ref],
+        &[
+            "fetch",
+            "-q",
+            "--depth",
+            "1",
+            "--no-tags",
+            "--",
+            git_url,
+            &fetch_ref,
+        ],
     )?;
-    git(work_dir, &["checkout", "-q", "FETCH_HEAD"])?;
-    let commit = git(work_dir, &["rev-parse", "HEAD"])?;
-    fs::remove_dir_all(work_dir.join(".git")).map_err(io)?;
-    if let (Some(clone_dir), Some(sub)) = (clone_scratch, subdir) {
-        extract_subdir(clone_dir, sub, scratch)?;
-        let _ = fs::remove_dir_all(clone_dir);
+    if let Some(expected) = expected_oid
+        && git(work_dir, &["rev-parse", "FETCH_HEAD"])? != expected
+    {
+        return Err(format!("{git_url} at {fetch_ref} changed during fetch"));
     }
-    let sha256 = tree_sha256(scratch).ok_or_else(|| {
+    let commit = git(work_dir, &["rev-parse", "FETCH_HEAD^{commit}"])?;
+    let moved = || {
+        format!(
+            "{git_url} at {fetch_ref} is no longer what mo.lock records; run mo deps --update to accept it"
+        )
+    };
+    if recorded.is_some_and(|entry| entry.commit != commit) {
+        return Err(moved());
+    }
+    if let Some(sub) = subdir {
+        git(work_dir, &["checkout", "-q", "FETCH_HEAD", "--", sub])?;
+        extract_subdir(work_dir, sub, &scratch)?;
+        fs::remove_dir_all(work_dir).map_err(io)?;
+    } else {
+        git(work_dir, &["checkout", "-q", "FETCH_HEAD"])?;
+        fs::remove_dir_all(work_dir.join(".git")).map_err(io)?;
+    }
+    let sha256 = tree_sha256(&scratch).ok_or_else(|| {
         format!("{git_url} at {fetch_ref} holds a symbolic link or is too large to be a package")
     })?;
-    if let Some(recorded) = recorded
-        && recorded.sha256 != sha256
-    {
-        return Err(format!(
-            "{git_url} at {fetch_ref} is no longer what mo.lock records (commit {} then, {commit} now); \
-             run mo deps --update to accept it",
-            recorded.commit
-        ));
+    if recorded.is_some_and(|entry| entry.sha256 != sha256) {
+        return Err(moved());
     }
-    if folder.exists() {
-        fs::remove_dir_all(&folder).map_err(io)?;
-    }
-    fs::rename(scratch, &folder).map_err(io)?;
+    fs::rename(&scratch, vendor.join(&folder)).map_err(io)?;
     Ok(LockEntry {
-        folder: folder_name.to_string(),
-        git: git_url.to_string(),
-        subdir: subdir.map(ToOwned::to_owned),
-        version: match selector {
-            GitSelector::Version(v) => Some(v.to_string()),
-            GitSelector::Rev(_) => None,
-        },
-        rev: fetch_ref.to_string(),
+        folder,
+        git: target.git.clone(),
+        subdir: target.subdir.clone(),
+        selector,
         commit,
         sha256,
     })
@@ -237,7 +212,6 @@ struct AggregatedTarget {
     git: String,
     subdir: Option<String>,
     selector: GitSelector,
-    folder: String,
     all_fetched: bool,
 }
 
@@ -264,8 +238,6 @@ fn aggregate_mvs_targets(reqs: &[GitDependency]) -> Vec<AggregatedTarget> {
                 && *new_v > *cur_v
             {
                 existing.selector = GitSelector::Version(*new_v);
-                existing.folder = req.folder.clone();
-                existing.all_fetched &= req.fetched;
             }
         } else {
             order.push(gkey.clone());
@@ -275,7 +247,6 @@ fn aggregate_mvs_targets(reqs: &[GitDependency]) -> Vec<AggregatedTarget> {
                     git: req.git.clone(),
                     subdir: req.subdir.clone(),
                     selector: req.selector.clone(),
-                    folder: req.folder.clone(),
                     all_fetched: req.fetched,
                 },
             );
@@ -284,35 +255,103 @@ fn aggregate_mvs_targets(reqs: &[GitDependency]) -> Vec<AggregatedTarget> {
     order.into_iter().filter_map(|k| map.remove(&k)).collect()
 }
 
-fn match_lock_folder<'a>(
-    lock: &'a [LockEntry],
-    target: &AggregatedTarget,
-) -> Option<&'a LockEntry> {
-    match &target.selector {
-        GitSelector::Rev(rev) => lock
-            .iter()
-            .find(|e| e.git == target.git && e.subdir == target.subdir && e.rev == *rev),
-        GitSelector::Version(ver) => lock
-            .iter()
-            .filter(|e| e.git == target.git && e.subdir == target.subdir)
-            .filter_map(|e| {
-                let lv = e.version.as_deref().and_then(SemVer::parse)?;
-                (lv.compatible_with(*ver) && lv >= *ver).then_some((lv, e))
-            })
-            .max_by_key(|(lv, _)| *lv)
-            .map(|(_, e)| e),
+struct Stage {
+    dir: PathBuf,
+    keep_backup: bool,
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        if !self.keep_backup {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
-fn find_lock_root(start: &Path) -> Option<PathBuf> {
-    let mut cur = fs::canonicalize(start).ok()?;
-    loop {
-        if cur.join("mo.toml").is_file() {
-            return Some(cur);
+impl Stage {
+    fn open(vendor: &Path) -> Result<Self, String> {
+        let parent = vendor.parent().ok_or("vendor folder has no parent")?;
+        fs::create_dir_all(parent).map_err(|error| format!(".mo: {error}"))?;
+        let dir = parent.join("deps-stage");
+        fs::create_dir(&dir).map_err(|error| format!("{}: {error}", dir.display()))?;
+        Ok(Self {
+            dir,
+            keep_backup: false,
+        })
+    }
+
+    fn publish(
+        &mut self,
+        vendor: &Path,
+        lock_path: &Path,
+        old: &[LockEntry],
+        lock: &[LockEntry],
+    ) -> Result<(), String> {
+        let text = lock_text(lock);
+        if text.len() as u64 > MO_LIMIT_LOCK_SIZE {
+            return Err("mo.lock exceeds the lockfile size limit".to_string());
         }
-        if !cur.pop() {
-            return None;
+        let staged_lock = self.dir.join(LOCK_FILE);
+        let backup = self.dir.join(".backup");
+        let staged_vendor = &self.dir;
+        let err = |error| format!("committing dependencies: {error}");
+        fs::write(&staged_lock, text).map_err(err)?;
+        fs::create_dir(&backup).map_err(err)?;
+        if !lock.is_empty() {
+            fs::create_dir_all(vendor).map_err(err)?;
         }
+        let mut moved = Vec::new();
+        let result = (|| -> std::io::Result<()> {
+            for entry in lock {
+                let staged = staged_vendor.join(&entry.folder);
+                if !staged.is_dir() {
+                    continue;
+                }
+                let dest = vendor.join(&entry.folder);
+                let saved = backup.join(&entry.folder);
+                let index = moved.len();
+                match fs::rename(&dest, &saved) {
+                    Ok(()) => moved.push((entry, true, false)),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        moved.push((entry, false, false));
+                    }
+                    Err(error) => return Err(error),
+                }
+                fs::rename(&staged, &dest)?;
+                moved[index].2 = true;
+            }
+            fs::rename(&staged_lock, lock_path)
+        })();
+        if let Err(error) = result {
+            let mut rollback_error = None;
+            for (entry, had_old, installed) in moved.into_iter().rev() {
+                let dest = vendor.join(&entry.folder);
+                if installed
+                    && let Err(error) = fs::rename(&dest, staged_vendor.join(&entry.folder))
+                {
+                    rollback_error = Some(error);
+                    continue;
+                }
+                if had_old && let Err(error) = fs::rename(backup.join(&entry.folder), &dest) {
+                    rollback_error = Some(error);
+                }
+            }
+            if let Some(rollback_error) = rollback_error {
+                self.keep_backup = true;
+                return Err(format!(
+                    "{}; could not restore dependency cache: {rollback_error}; backups are in {}",
+                    err(error),
+                    backup.display()
+                ));
+            }
+            return Err(err(error));
+        }
+        for entry in old {
+            if !lock.iter().any(|e| e.folder == entry.folder) {
+                let _ = fs::remove_dir_all(vendor.join(&entry.folder));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -322,98 +361,101 @@ fn resolve(
     output: &mut dyn Write,
     diags: &mut DiagBag,
 ) -> Result<(), String> {
-    let mut update = update;
-    let mut tag_cache: HashMap<String, HashMap<String, String>> = HashMap::new();
-    if update && let Some(root) = find_lock_root(start) {
-        let lock_path = root.join(LOCK_FILE);
-        if lock_path.exists() {
-            fs::remove_file(&lock_path).map_err(|error| format!("mo.lock: {error}"))?;
-        }
-        update = false;
+    let snapshot = collect_mvs_snapshot(start, &[], None, diags).ok_or_else(String::new)?;
+    let root = snapshot
+        .lock_root
+        .ok_or("no mo.toml in this folder or a folder above it")?;
+    let lock_path = root.join(LOCK_FILE);
+    let old = match read_lock(&lock_path) {
+        Some(lock) => lock,
+        None if update => Vec::new(),
+        None => return Err("mo.lock can't be read; run mo deps --update to write it again".into()),
+    };
+    if snapshot.requirements.is_empty() && !lock_path.exists() {
+        return Ok(());
     }
+    let vendor = root.join(VENDOR_FOLDER);
+    let mut stage = Stage::open(&vendor)?;
+    let mut selected = if update { Vec::new() } else { old.clone() };
+    let mut downloaded = Vec::<LockEntry>::new();
     for _ in 0..=MO_LIMIT_DEPENDENCIES {
-        let Some(snapshot) = collect_mvs_snapshot(start, diags) else {
-            return Err(String::new());
-        };
-        let root = snapshot
-            .lock_root
-            .ok_or("no mo.toml in this folder or a folder above it")?;
-        let lock_path = root.join(LOCK_FILE);
-        if std::mem::take(&mut update) && lock_path.exists() {
-            fs::remove_file(&lock_path).map_err(|error| format!("mo.lock: {error}"))?;
-            continue;
-        }
-        let mut lock = read_lock(&lock_path).ok_or("mo.lock can't be read")?;
+        let staged_vendor = &stage.dir;
+        let snapshot = collect_mvs_snapshot(start, &selected, Some(staged_vendor), diags)
+            .ok_or_else(String::new)?;
         let targets = aggregate_mvs_targets(&snapshot.requirements);
-        let vendor = root.join(VENDOR_FOLDER);
-        if snapshot.requirements.iter().all(|dep| dep.fetched) {
-            let active_folders: HashSet<String> = targets
-                .iter()
-                .filter_map(|t| match_lock_folder(&lock, t).map(|e| e.folder.clone()))
-                .collect();
-            lock.retain(|entry| active_folders.contains(&entry.folder));
-            for entry in fs::read_dir(&vendor).into_iter().flatten().flatten() {
-                if !lock
-                    .iter()
-                    .any(|kept| entry.file_name() == kept.folder.as_str())
-                {
-                    let _ = fs::remove_dir_all(entry.path());
-                }
-            }
-            if !lock.is_empty() || lock_path.exists() {
-                fs::write(&lock_path, lock_text(&lock))
-                    .map_err(|error| format!("mo.lock: {error}"))?;
-            }
-            for entry in &lock {
-                let _ = writeln!(output, "{} {} {}", entry.git, entry.rev, entry.commit);
-            }
-            return Ok(());
+        if targets.len() as u64 > MO_LIMIT_DEPENDENCIES {
+            return Err("the program declares too many dependencies".to_string());
         }
-        for target in targets.iter().filter(|t| !t.all_fetched) {
-            let fetch_ref = match &target.selector {
-                GitSelector::Rev(r) => r.clone(),
-                GitSelector::Version(v) => {
-                    resolve_version_tag(&target.git, target.subdir.as_deref(), *v, &mut tag_cache)?
-                }
-            };
-            let target_folder = vendor_folder(
-                &target.git,
-                target.subdir.as_deref(),
-                &target.selector.folder_key(),
-            );
-            let recorded = lock.iter().position(|entry| {
-                entry.folder == target_folder
-                    && entry.git == target.git
-                    && entry.subdir == target.subdir
-            });
-            let entry = fetch(
-                &root,
+        let complete = targets.iter().all(|target| target.all_fetched);
+        let mut converged = complete;
+        let mut next = Vec::with_capacity(targets.len());
+        for target in targets {
+            let previous = select_lock(
+                &selected,
                 &target.git,
                 target.subdir.as_deref(),
                 &target.selector,
-                &fetch_ref,
-                &target_folder,
-                recorded.map(|at| &lock[at]),
-            )?;
-            if let GitSelector::Version(sel_v) = target.selector {
-                let stream = sel_v.stream_key();
-                lock.retain(|kept| {
-                    !(kept.git == target.git
-                        && kept.subdir == target.subdir
-                        && kept
-                            .version
-                            .as_deref()
-                            .and_then(SemVer::parse)
-                            .is_some_and(|lv| lv.stream_key() == stream))
-                });
+            );
+            // Restore recorded selections before descending into their manifests.
+            // Only lower a selection after the current graph is fully available.
+            let selector = match previous {
+                Some(row) if !complete => row.selector.clone(),
+                _ => target.selector.clone(),
+            };
+            if let Some(row) = previous
+                && target.all_fetched
+                && row.selector == selector
+            {
+                next.push(row.clone());
+                continue;
             }
-            lock.retain(|kept| kept.folder != entry.folder);
-            lock.push(entry);
+            converged = false;
+            let exact = |entry: &&LockEntry| {
+                entry.git == target.git
+                    && entry.subdir == target.subdir
+                    && entry.selector == selector
+            };
+            if let Some(row) = downloaded.iter().find(exact) {
+                next.push(row.clone());
+                continue;
+            }
+            let recorded = (!update).then(|| old.iter().find(exact)).flatten();
+            if let Some(row) = recorded
+                && tree_sha256(&vendor.join(&row.folder)).as_ref() == Some(&row.sha256)
+            {
+                next.push(row.clone());
+                continue;
+            }
+            let entry = fetch(staged_vendor, &target, selector, recorded)?;
+            downloaded.push(entry.clone());
+            next.push(entry);
         }
-        lock.sort_by(|a, b| a.folder.cmp(&b.folder));
-        fs::write(&lock_path, lock_text(&lock)).map_err(|error| format!("mo.lock: {error}"))?;
+        next.sort_by(|a, b| a.folder.cmp(&b.folder));
+        if converged {
+            if let Some(git) = snapshot.incompatible_git {
+                let _ = diags.push(Diagnostic::new(
+                    ErrorCode::PackageManifest,
+                    Span::NONE,
+                    format!("incompatible versions required for git dependency: {git}"),
+                ));
+                return Err(String::new());
+            }
+            stage.publish(&vendor, &lock_path, &old, &next)?;
+            for entry in next {
+                let selector = match entry.selector {
+                    GitSelector::Rev(rev) => rev,
+                    GitSelector::Version(ver) => ver.to_string(),
+                };
+                let package = entry
+                    .subdir
+                    .map_or_else(|| entry.git.clone(), |sub| format!("{} ({sub})", entry.git));
+                let _ = writeln!(output, "{package} {selector} {}", entry.commit);
+            }
+            return Ok(());
+        }
+        selected = next;
     }
-    Err("the program declares too many dependencies".to_string())
+    Err("dependency selection did not converge".to_string())
 }
 
 pub fn run_deps(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
@@ -425,17 +467,9 @@ pub fn run_deps(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i3
             return 1;
         }
     };
-    let saved = find_lock_root(&start)
-        .map(|root| root.join(LOCK_FILE))
-        .and_then(|path| fs::read(&path).ok().map(|bytes| (path, bytes)));
     match resolve(&start, cli.update, output, &mut diags) {
         Ok(()) => 0,
         Err(reason) => {
-            if let Some((path, bytes)) = saved
-                && cli.update
-            {
-                let _ = fs::write(path, bytes);
-            }
             if reason.is_empty() {
                 return write_diagnostics(
                     output,

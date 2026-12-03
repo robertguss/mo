@@ -17,7 +17,7 @@ fn is_library_spec(p: &Lowering<'_>, spec: &CheckedSpec) -> bool {
         return false;
     }
     let loaded = p.program.modules.module(m);
-    loaded.library || loaded.dependency
+    loaded.library || loaded.is_dependency()
 }
 
 fn reserve_spec(

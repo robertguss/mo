@@ -1,4 +1,4 @@
-//! Exact `.bc` v0.3 (`MOBC`) binary encoder and verified writer matching `src/bytecode/write.c`.
+//! Exact `.bc` v0.4 (`MOBC`) binary encoder and verified writer.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -453,7 +453,7 @@ impl<'a> Writer<'a> {
     }
 }
 
-/// Encodes `file` to `.bc` v0.3 bytes and structurally validates the encoded bytes
+/// Encodes `file` to `.bc` v0.4 bytes and structurally validates the encoded bytes
 /// via [`read::decode`] (matching `mo_bytecode_encode` in `src/bytecode/write.c`).
 pub fn encode(file: &BytecodeFile) -> Result<Vec<u8>, WriteError> {
     let bytes = Writer::new(file).finish()?;
@@ -467,7 +467,7 @@ pub fn encode(file: &BytecodeFile) -> Result<Vec<u8>, WriteError> {
     Ok(bytes)
 }
 
-/// Encodes `file` to `.bc` v0.3 bytes and runs full section-9 verification
+/// Encodes `file` to `.bc` v0.4 bytes and runs full section-9 verification
 /// (matching `mo_bytecode_write` in `src/bytecode/write.c`).
 pub fn write(file: &BytecodeFile) -> Result<Vec<u8>, WriteError> {
     let bytes = Writer::new(file).finish()?;

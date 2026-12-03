@@ -84,7 +84,9 @@ impl Drop for RealOpenFile {
 }
 
 pub(crate) struct ResolverState {
+    #[cfg(target_os = "linux")]
     pub(crate) kernel_probed: bool,
+    #[cfg(target_os = "linux")]
     pub(crate) kernel_available: bool,
     pub(crate) force_fallback: bool,
 }
@@ -92,7 +94,9 @@ pub(crate) struct ResolverState {
 impl ResolverState {
     pub(crate) fn new() -> Self {
         Self {
+            #[cfg(target_os = "linux")]
             kernel_probed: false,
+            #[cfg(target_os = "linux")]
             kernel_available: false,
             force_fallback: false,
         }
@@ -1756,6 +1760,9 @@ pub fn open_confined_file(
     let res = resolve(&mut resolver, mount_fd.as_fd(), subpath, PathMode::Read).ok()?;
     let size = u64::try_from(res.stat.st_size).ok()?;
     let mtime_sec = res.stat.st_mtime;
+    #[cfg(target_os = "macos")]
+    let mtime_nsec = res.stat.st_mtime_nsec;
+    #[cfg(not(target_os = "macos"))]
     let mtime_nsec = res.stat.st_mtime_nsec as i64;
     let file = std::fs::File::from(res.fd);
     Some((file, size, mtime_sec, mtime_nsec))

@@ -200,18 +200,32 @@ fn claim_next(db: Sqlite.Database, clock: Clock, job_names: List(Text)) : Result
   Sqlite.transaction(db, (now_iso, job_names), run_claim_tx, fn(e) Sql(e) end)
 end
 
-fn complete_at(db: Sqlite.Database, now: Time, job_id: Text) : Result(Unit, SqliteError)
+fn finish_claim_filter(job_id: Text, claim: Option(Int)) : (Text, List(Sqlite.Value))
+  case claim
+    Some(attempt): (
+      "id = ? AND state = 'running' AND attempts = ?",
+      [Sqlite.String(job_id), Sqlite.Integer(attempt)]
+    )
+    None: ("id = ?", [Sqlite.String(job_id)])
+  end
+end
+
+fn complete_at(db: Sqlite.Database, now: Time, job_id: Text, claim: Option(Int)) : Result(
+  Unit,
+  SqliteError
+)
   now_iso = format_utc_iso(now)
+  (predicate, params) = finish_claim_filter(job_id, claim)
   _upd = try db.execute(
-    "UPDATE arvo_jobs SET state = 'completed', locked_at = NULL, updated_at = ? WHERE id = ?",
-    [Sqlite.String(now_iso), Sqlite.String(job_id)]
+    "UPDATE arvo_jobs SET state = 'completed', locked_at = NULL, updated_at = ? WHERE #{predicate}",
+    [Sqlite.String(now_iso)].concat(params)
   )
   Ok(Unit)
 end
 
 ## Marks `job_id` as `'completed'` and clears `locked_at`.
 fn complete(db: Sqlite.Database, clock: Clock, job_id: Text) : Result(Unit, SqliteError)
-  complete_at(db, clock.now, job_id)
+  complete_at(db, clock.now, job_id, None)
 end
 
 fn fail_or_retry_at(
@@ -220,25 +234,22 @@ fn fail_or_retry_at(
   job_id: Text,
   attempts: Int,
   max_attempts: Int,
-  error_msg: Text
+  error_msg: Text,
+  claim: Option(Int)
 ) : Result(Unit, SqliteError)
   now_iso = format_utc_iso(now)
+  (predicate, params) = finish_claim_filter(job_id, claim)
   if attempts < max_attempts
     next_run_iso = format_utc_iso(now + backoff_seconds(attempts).seconds)
     _upd = try db.execute(
-      "UPDATE arvo_jobs SET state = 'pending', run_at = ?, locked_at = NULL, last_error = ?, updated_at = ? WHERE id = ?",
-      [
-        Sqlite.String(next_run_iso),
-        Sqlite.String(error_msg),
-        Sqlite.String(now_iso),
-        Sqlite.String(job_id)
-      ]
+      "UPDATE arvo_jobs SET state = 'pending', run_at = ?, locked_at = NULL, last_error = ?, updated_at = ? WHERE #{predicate}",
+      [Sqlite.String(next_run_iso), Sqlite.String(error_msg), Sqlite.String(now_iso)].concat(params)
     )
     return Ok(Unit)
   end
   _upd = try db.execute(
-    "UPDATE arvo_jobs SET state = 'failed', locked_at = NULL, last_error = ?, updated_at = ? WHERE id = ?",
-    [Sqlite.String(error_msg), Sqlite.String(now_iso), Sqlite.String(job_id)]
+    "UPDATE arvo_jobs SET state = 'failed', locked_at = NULL, last_error = ?, updated_at = ? WHERE #{predicate}",
+    [Sqlite.String(error_msg), Sqlite.String(now_iso)].concat(params)
   )
   Ok(Unit)
 end
@@ -253,19 +264,25 @@ fn fail_or_retry(
   max_attempts: Int,
   error_msg: Text
 ) : Result(Unit, SqliteError)
-  fail_or_retry_at(db, clock.now, job_id, attempts, max_attempts, error_msg)
+  fail_or_retry_at(db, clock.now, job_id, attempts, max_attempts, error_msg, None)
 end
 
-## Atomically claims at most one due `'pending'` job as `worker_id`, runs `handler`,
-## and completes or schedules retry/failure. Returns `Ok(true)` if a job ran, or `Ok(false)` when empty.
+## Atomically claims at most one due `'pending'` job and runs `handler(job, context)`.
+## Pass capabilities the handler needs in `context`, or pass `Unit` if it needs none.
+## Completes or schedules retry/failure only if that attempt still owns the claim.
+## Returns `Ok(true)` if a job ran, or `Ok(false)` when empty.
 fn drain_once(
   db: Sqlite.Database,
-  now: Time,
-  worker_id: Text,
-  handler: fn(JobRecord) : Result(Unit, Text)
+  clock: Clock,
+  context: T,
+  handler: fn(JobRecord, T) : Result(Unit, Text)
 ) : Result(Bool, SqliteError)
-  return Error(Sqlite.SqlFailed(message: "worker_id must not be empty")) if worker_id.trim.empty?
-  claimed = case Sqlite.transaction(db, format_utc_iso(now), run_claim_any_tx, fn(e) Sql(e) end)
+  claimed = case Sqlite.transaction(
+    db,
+    format_utc_iso(clock.now),
+    run_claim_any_tx,
+    fn(e) Sql(e) end
+  )
     Ok(v): v
     Error(Sql(e)): return Error(e)
     Error(Decode(de)): return Error(Sqlite.SqlFailed(message: de.to_text))
@@ -274,12 +291,20 @@ fn drain_once(
     Some(j): j
     None: return Ok(false)
   end
-  case handler(job)
+  case handler(job, context)
     Ok(_):
-      try complete_at(db, now, job.id)
+      try complete_at(db, clock.now, job.id, Some(job.attempts))
       Ok(true)
     Error(msg):
-      try fail_or_retry_at(db, now, job.id, job.attempts, job.max_attempts, msg)
+      try fail_or_retry_at(
+        db,
+        clock.now,
+        job.id,
+        job.attempts,
+        job.max_attempts,
+        msg,
+        Some(job.attempts)
+      )
       Ok(true)
   end
 end
@@ -400,13 +425,12 @@ test "enqueue, transactional rollback, FIFO claim_next, backoff retry, terminal 
   assert failed_rec.last_error == Some("502 again")
   assert failed_rec.to_json.text_at("state") == Some("failed")
 
-  # drain_once: empty, blank worker_id error, future-scheduled, completion, backoff retry, and terminal failure
+  # drain_once: empty, future-scheduled, completion, backoff retry, and terminal failure
   assert sql.open("drain.db") is Ok(drain_db)
   assert init_schema(drain_db) == Ok(Unit)
   d0 = t0 + 2.hours
   dc = Clock.fixed(d0)
-  assert drain_once(drain_db, d0, " ", fn(_) Ok(Unit) end) is Error(Sqlite.SqlFailed(message: _))
-  assert drain_once(drain_db, d0, "worker-1", fn(_) Ok(Unit) end) == Ok(false)
+  assert drain_once(drain_db, Clock.fixed(d0), Unit, fn(_, _) Ok(Unit) end) == Ok(false)
 
   assert enqueue_at(
     drain_db,
@@ -419,7 +443,7 @@ test "enqueue, transactional rollback, FIFO claim_next, backoff retry, terminal 
     2
   ) is
     Ok(d_future_id)
-  assert drain_once(drain_db, d0, "worker-1", fn(_) Ok(Unit) end) == Ok(false)
+  assert drain_once(drain_db, Clock.fixed(d0), Unit, fn(_, _) Ok(Unit) end) == Ok(false)
 
   assert enqueue_at(
     drain_db,
@@ -447,9 +471,9 @@ test "enqueue, transactional rollback, FIFO claim_next, backoff retry, terminal 
   d_work = d0 + 2.seconds
   assert drain_once(
     drain_db,
-    d_work,
-    "worker-1",
-    fn(j)
+    Clock.fixed(d_work),
+    Unit,
+    fn(j, _)
       return Ok(Unit) if j.job_name == "ok.task"
       Error("unexpected")
     end
@@ -457,28 +481,47 @@ test "enqueue, transactional rollback, FIFO claim_next, backoff retry, terminal 
     Ok(true)
   assert drain_once(
     drain_db,
-    d_work,
-    "worker-1",
-    fn(j)
+    Clock.fixed(d_work),
+    Unit,
+    fn(j, _)
       Error("boom #{j.attempts}")
     end
   ) ==
     Ok(true)
   # Backoff from attempt 1 = 15s, so +5s is not yet due
-  assert drain_once(drain_db, d_work + 5.seconds, "worker-1", fn(_) Ok(Unit) end) == Ok(false)
+  assert drain_once(drain_db, Clock.fixed(d_work + 5.seconds), Unit, fn(_, _) Ok(Unit) end) ==
+    Ok(false)
   # Past 15s backoff, attempt 2 fails terminally (max_attempts = 2)
   assert drain_once(
     drain_db,
-    d_work + 16.seconds,
-    "worker-1",
-    fn(j)
+    Clock.fixed(d_work + 16.seconds),
+    Unit,
+    fn(j, _)
       Error("boom #{j.attempts}")
     end
   ) ==
     Ok(true)
-  assert drain_once(drain_db, d_work + 20.seconds, "worker-1", fn(_) Ok(Unit) end) == Ok(false)
+  assert drain_once(drain_db, Clock.fixed(d_work + 20.seconds), Unit, fn(_, _) Ok(Unit) end) ==
+    Ok(false)
+
+  # A late failure must not put a newer completed attempt back in the queue.
+  assert enqueue(drain_db, rng, dc, "retry.race", Json.Null) is Ok(raced_id)
+  assert drain_once(
+    drain_db,
+    dc,
+    (drain_db, dc),
+    fn(_, ctx)
+      assert requeue_stale_running(ctx.0, ctx.1, 0) == Ok(1)
+      assert drain_once(ctx.0, ctx.1, Unit, fn(_, _) Ok(Unit) end) == Ok(true)
+      Error("late failure")
+    end
+  ) ==
+    Ok(true)
 
   assert list_recent(drain_db, 10) is Ok(d_recs)
+  raced = d_recs.find(fn(r) r.id == raced_id end) or stop "raced job missing"
+  assert raced.state == "completed"
+  assert raced.attempts == 2
   ok_rec = d_recs.find(fn(r) r.id == d_ok_id end) or stop "ok_rec missing"
   assert ok_rec.state == "completed"
   assert ok_rec.attempts == 1
@@ -493,13 +536,13 @@ test "enqueue, transactional rollback, FIFO claim_next, backoff retry, terminal 
   # Once 5m elapses, the future job becomes due and drains cleanly
   assert drain_once(
     drain_db,
-    d0 + 6.minutes,
-    "worker-1",
-    fn(j)
+    Clock.fixed(d0 + 6.minutes),
+    Unit,
+    fn(j, _)
       return Ok(Unit) if j.job_name == "later.task"
       Error("unexpected")
     end
   ) ==
     Ok(true)
-  assert drain_once(drain_db, d0 + 6.minutes, "worker-1", fn(_) Ok(Unit) end) == Ok(false)
+  assert drain_once(drain_db, Clock.fixed(d0 + 6.minutes), Unit, fn(_, _) Ok(Unit) end) == Ok(false)
 end

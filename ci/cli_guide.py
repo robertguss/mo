@@ -712,7 +712,7 @@ def guide_claims(binary):
          "`Arvo.Jobs` (`use Arvo.Jobs`) provides the durable SQLite `arvo_jobs` queue",
          "`ApiTest.run_job(Module, name, payload, ...)`",
          "Write `use Module.Path as Alias` when aliasing an imported module",
-         "When a `mo.toml` manifest sits in the entry `.mo` file's folder or an ancestor folder")
+         "With `mo.toml`, `use` searches the built-in library first, then the importing package's own roots, then its direct dependencies.")
     with tempfile.TemporaryDirectory() as folder:
         standalone = pathlib.Path(folder) / "mo"
         shutil.copy2(binary, standalone)

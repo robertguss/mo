@@ -8,7 +8,7 @@ pub mod failures;
 pub mod history;
 pub mod programs;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -286,6 +286,47 @@ pub(crate) fn ensure_table_ready(
     }
 }
 
+const ACTOR_OWNER_TABLE: (&str, &str) = (
+    "actor_owner",
+    "CREATE TABLE actor_owner(id INTEGER PRIMARY KEY CHECK(id=1), name TEXT NOT NULL) STRICT",
+);
+
+pub(crate) fn read_actor_owner_conn(conn: &Connection) -> Result<Option<String>, StoreStatus> {
+    let (name, ddl) = ACTOR_OWNER_TABLE;
+    match table_state(conn, name, ddl) {
+        (TableState::Absent, _) => Ok(None),
+        (TableState::Same, _) => conn
+            .query_row("SELECT name FROM actor_owner WHERE id=1", [], |r| r.get(0))
+            .optional()
+            .map_err(|e| map_sqlite_error(&e)),
+        (TableState::Different, _) => Err(StoreStatus::Corrupt),
+        (TableState::Failed, st) => Err(st),
+    }
+}
+
+// Allow aliases of the operator's data directory, but leave the managed actor
+// subdirectory and database basename for SQLite's no-follow check.
+pub(crate) fn canonical_store_path(path: &Path) -> std::io::Result<PathBuf> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file = path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let parent =
+        if file != "service.sqlite" && parent.file_name().is_some_and(|name| name == "actors") {
+            std::fs::canonicalize(
+                parent
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new(".")),
+            )?
+            .join("actors")
+        } else {
+            std::fs::canonicalize(parent)?
+        };
+    Ok(parent.join(file))
+}
+
 pub(crate) fn configure_defensive(conn: &Connection) -> Result<(), StoreStatus> {
     conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MO_LIMIT_STORE_ROW as i32)
         .map_err(|e| map_sqlite_error(&e))?;
@@ -316,6 +357,7 @@ pub struct ServiceStore {
     pub(crate) conn: Connection,
     pub(crate) is_unsafe: bool,
     pub(crate) evicted_kinds: u64,
+    pub(crate) pending_owner: Option<String>,
     slot_claimed: bool,
 }
 
@@ -377,6 +419,11 @@ impl ServiceStore {
                 Err(_) => return Err(StoreStatus::Io),
             }
         }
+        let path = path
+            .map(canonical_store_path)
+            .transpose()
+            .map_err(|_| StoreStatus::Io)?;
+        let path = path.as_deref();
 
         if !claim_store_slot() {
             return Err(StoreStatus::Handles);
@@ -415,6 +462,7 @@ impl ServiceStore {
             conn,
             is_unsafe: false,
             evicted_kinds: 0,
+            pending_owner: None,
             slot_claimed: true,
         };
 
@@ -473,6 +521,28 @@ impl ServiceStore {
                 .map_err(|_| StoreStatus::Io)?;
         }
         Ok(store)
+    }
+
+    pub(crate) fn read_actor_owner(&self) -> Result<Option<String>, StoreStatus> {
+        read_actor_owner_conn(&self.conn)
+    }
+
+    pub(crate) fn record_pending_actor_owner(&self) -> Result<(), StoreStatus> {
+        let Some(name) = self.pending_owner.as_deref() else {
+            return Ok(());
+        };
+        if let Some(owner) = self.read_actor_owner()? {
+            return if owner == name {
+                Ok(())
+            } else {
+                Err(StoreStatus::Corrupt)
+            };
+        }
+        ensure_table_ready(&self.conn, ACTOR_OWNER_TABLE.0, ACTOR_OWNER_TABLE.1)?;
+        self.conn
+            .execute("INSERT INTO actor_owner(id, name) VALUES (1, ?1)", [name])
+            .map_err(|e| map_sqlite_error(&e))?;
+        Ok(())
     }
 
     /// Marks the store unsafe after an uncertain write failure.

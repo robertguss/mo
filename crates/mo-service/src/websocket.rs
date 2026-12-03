@@ -19,7 +19,6 @@ pub(crate) struct WebSocketFramer {
 
 pub(crate) enum Step {
     Nothing,
-    Pong,
     Send(Vec<u8>),
     Message { payload: Vec<u8>, is_binary: bool },
     Close { reply_code: u16, hook_code: u16 },
@@ -217,18 +216,27 @@ impl WebSocketFramer {
                 }
             }
             CLOSE => {
-                let hook_code = if payload.len() >= 2 {
-                    u16::from_be_bytes([payload[0], payload[1]])
-                } else {
-                    1000
+                let code = match payload.as_slice() {
+                    [] => 1000,
+                    [_] => 1002,
+                    [hi, lo, reason @ ..] => {
+                        let code = u16::from_be_bytes([*hi, *lo]);
+                        if !matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999) {
+                            1002
+                        } else if std::str::from_utf8(reason).is_err() {
+                            1007
+                        } else {
+                            code
+                        }
+                    }
                 };
                 Step::Close {
-                    reply_code: 1000,
-                    hook_code,
+                    reply_code: code,
+                    hook_code: code,
                 }
             }
             PING => Step::Send(frame(PONG, &payload)),
-            PONG => Step::Pong,
+            PONG => Step::Nothing,
             0x3..=0x7 => Step::Close {
                 reply_code: 1003,
                 hook_code: 1003,
@@ -293,7 +301,6 @@ mod tests {
             while let Some(step) = socket.step(&mut buf) {
                 seen.push(match step {
                     Step::Nothing => "nothing".to_string(),
-                    Step::Pong => "pong".to_string(),
                     Step::Send(bytes) => format!("send {bytes:?}"),
                     Step::Message { payload, is_binary } => {
                         if is_binary {
@@ -317,7 +324,7 @@ mod tests {
                 "hello",
                 long.as_str(),
                 "nothing",
-                "pong",
+                "nothing",
                 "bin [255, 0, 254, 1]",
             ]
         );
@@ -344,7 +351,7 @@ mod tests {
         assert_eq!(close(masked(0x80, b"hi")), (1002, 1002));
         assert_eq!(close(masked(0x83, b"hi")), (1003, 1003));
         assert_eq!(close(masked(0x81, &[0xFF, 0xFE])), (1007, 1007));
-        assert_eq!(close(masked(0x88, &1001u16.to_be_bytes())), (1000, 1001));
+        assert_eq!(close(masked(0x88, &1001u16.to_be_bytes())), (1001, 1001));
         let mut huge = masked(0x81, &vec![b'a'; MAX_MESSAGE + 1]);
         huge.truncate(14);
         assert_eq!(close(huge), (1009, 1009));

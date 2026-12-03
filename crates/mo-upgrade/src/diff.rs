@@ -8,7 +8,7 @@
 //! 4. Behavioral contracts (splicing OLD promises/examples/service promises plus any private
 //!    helpers they call into NEW and executing them via `mo-test`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
@@ -774,6 +774,63 @@ struct HelperMap {
     const_alias: Vec<Option<String>>,
     need_fn: Vec<bool>,
     need_const: Vec<bool>,
+    alias_edits: HashMap<u32, Vec<(Span, String)>>,
+}
+
+fn contract_alias_edits(
+    old: &CheckedProgram,
+    new: &CheckedProgram,
+) -> HashMap<u32, Vec<(Span, String)>> {
+    let mut edits = HashMap::new();
+    for module in old.modules.modules.iter().filter(|m| !m.library) {
+        let Some(next) = new.modules.find_by_name(&module.name) else {
+            continue;
+        };
+        let old_scope = old.interfaces.scope(module.id);
+        let new_scope = new.interfaces.scope(next);
+        let mut renames = HashMap::new();
+        for alias in &old_scope.aliases {
+            let name = &old.modules.module(alias.module).name;
+            let Some(target) = new.modules.find_by_name(name) else {
+                continue;
+            };
+            if new_scope
+                .find_alias(alias.name.as_bytes())
+                .is_some_and(|a| a.module == target)
+            {
+                continue;
+            }
+            if let Some(other) = new_scope.aliases.iter().find(|a| a.module == target) {
+                renames.insert(alias.name.as_bytes(), other.name.as_str());
+            }
+        }
+        if renames.is_empty() {
+            continue;
+        }
+        let tree = &module.syntax.tree;
+        let mut replacements = Vec::new();
+        for index in 0..tree.node_count() {
+            let node = tree.node(NodeId(index as u32));
+            let is_access = matches!(node.kind, SyntaxKind::Qualified | SyntaxKind::FieldAccess)
+                || (node.kind == SyntaxKind::Postfix
+                    && node.children.get(1).copied().flatten().is_some_and(|step| {
+                        matches!(
+                            tree.node(step).kind,
+                            SyntaxKind::Qualified | SyntaxKind::FieldAccess
+                        )
+                    }));
+            if is_access
+                && node.children.len() >= 2
+                && let Some(prefix) = node.children[0]
+                && tree.node(prefix).kind == SyntaxKind::CapName
+                && let Some(replacement) = tree.node_text(prefix).and_then(|key| renames.get(key))
+            {
+                replacements.push((tree.node(prefix).span, (*replacement).to_string()));
+            }
+        }
+        edits.insert(module.file, replacements);
+    }
+    edits
 }
 
 fn mark_helpers_in_body(
@@ -827,6 +884,14 @@ fn append_rewritten_range(
     out: &mut Vec<u8>,
 ) {
     let mut edits: Vec<(u32, u32, String)> = Vec::new();
+    if let Some(aliases) = hm.alias_edits.get(&file) {
+        edits.extend(
+            aliases
+                .iter()
+                .filter(|(s, _)| s.start >= range_start && s.end <= range_end)
+                .map(|(s, name)| (s.start, s.end, name.clone())),
+        );
+    }
     for e in &body.items {
         let Some(sp) = expr_ident_span(tree, e.syntax) else {
             continue;
@@ -902,6 +967,7 @@ fn try_run_contracts(
         const_alias: vec![None; old_p.constants.len()],
         need_fn: vec![false; old_p.functions.len()],
         need_const: vec![false; old_p.constants.len()],
+        alias_edits: contract_alias_edits(old_p, new_p),
     };
 
     for (k, item) in items.iter().enumerate() {
@@ -1169,9 +1235,6 @@ fn try_run_contracts(
                     continue;
                 };
                 let name_syn = om_tree.node(name_id);
-                let Some(osrc) = old_s.sources.get(decl.span.file) else {
-                    continue;
-                };
                 let bstart = fn_body_start(om_tree, decl_id);
                 let header_end = decl
                     .children
@@ -1183,8 +1246,19 @@ fn try_run_contracts(
                 let mut snippet = Vec::new();
                 snippet.extend_from_slice(b"\nfn ");
                 snippet.extend_from_slice(alias.as_bytes());
-                snippet.extend_from_slice(
-                    &osrc.bytes()[name_syn.span.end as usize..header_end as usize],
+                append_rewritten_range(
+                    old_s,
+                    old_p,
+                    om_tree,
+                    &f.body,
+                    decl.span.file,
+                    name_syn.span.end,
+                    header_end,
+                    None,
+                    &hm,
+                    None,
+                    None,
+                    &mut snippet,
                 );
                 snippet.push(b'\n');
                 append_rewritten_range(

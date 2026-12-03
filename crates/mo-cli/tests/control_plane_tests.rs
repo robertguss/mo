@@ -207,6 +207,7 @@ fn durable_actor_admin_socket_inspector_moldable_and_mo_push() -> Result<(), Box
                 "--admin-socket",
                 sock1.to_str().ok_or("utf8")?,
                 "--inspector",
+                "--unconfined",
             ])
             .arg(&main_v1)
             .stdout(Stdio::null())

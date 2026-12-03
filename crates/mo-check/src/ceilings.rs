@@ -47,7 +47,11 @@ fn check_body(
     diags: &mut DiagBag,
 ) {
     let owner = program.modules.module(module);
-    let Some(allow) = &owner.allow else {
+    let Some(allow) = owner
+        .package
+        .and_then(|pkg| program.modules.packages.get(pkg))
+        .and_then(|pkg| pkg.allow.as_ref())
+    else {
         return;
     };
     let tree = &owner.syntax.tree;

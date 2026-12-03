@@ -174,9 +174,7 @@ fn parse_into_module(
         name,
         file,
         library,
-        dependency: false,
         package: if library { None } else { Some(0) },
-        allow: None,
         uses,
         syntax,
     }
@@ -566,7 +564,6 @@ fn corpus_diagnostics_byte_for_byte() {
                     order,
                     manifests: Vec::new(),
                     packages: Vec::new(),
-                    lock_root: None,
                     arena_remaining: 64 << 20,
                 };
                 match phase {
@@ -1012,7 +1009,6 @@ fn independent_errors_and_name_rules_with_fixes() {
         order: vec![ModuleId(0), ModuleId(1)],
         manifests: Vec::new(),
         packages: Vec::new(),
-        lock_root: None,
         arena_remaining: mo_def::limits::MO_CLI_CHECK_SIZE as usize,
     };
     let mut diags = DiagBag::new();
@@ -1051,7 +1047,6 @@ fn independent_errors_and_name_rules_with_fixes() {
             order: vec![ModuleId(1), ModuleId(0)],
             manifests: Vec::new(),
             packages: Vec::new(),
-            lock_root: None,
             arena_remaining: mo_def::limits::MO_CLI_CHECK_SIZE as usize,
         };
         let mut d = DiagBag::new();
@@ -1082,7 +1077,6 @@ fn independent_errors_and_name_rules_with_fixes() {
             order: vec![ModuleId(1), ModuleId(0)],
             manifests: Vec::new(),
             packages: Vec::new(),
-            lock_root: None,
             arena_remaining: mo_def::limits::MO_CLI_CHECK_SIZE as usize,
         };
         let mut d2 = DiagBag::new();
@@ -1112,7 +1106,6 @@ fn function_signatures_and_native_table_parity() {
         order: vec![ModuleId(0)],
         manifests: Vec::new(),
         packages: Vec::new(),
-        lock_root: None,
         arena_remaining: mo_def::limits::MO_CLI_CHECK_SIZE as usize,
     };
     let mut diags = DiagBag::new();
@@ -1166,6 +1159,57 @@ fn function_signatures_and_native_table_parity() {
     let (_, bytes_empty) = sigs.find_native("Bytes", "empty").unwrap();
     assert_eq!(sigs.types.get(bytes_empty.ty).kind, SourceTypeKind::Named);
     assert_eq!(sigs.types.get(bytes_empty.ty).name, "Bytes");
+}
+
+#[test]
+fn native_library_members_resolve_under_an_import_alias() {
+    let ws = TempDir::new("native-alias");
+    let entry = ws.write(
+        "main.mo",
+        b"module Main\nuse Sqlite as Db\ntest \"open a database\"\n  _db = Db.in_memory()\n  assert 1 == 1\nend\n",
+    );
+    let out = run_stage(
+        entry.to_str().unwrap(),
+        &LoadOptions::default(),
+        CheckStage::Full,
+    );
+    assert!(out.ok(), "{:?}", out.diags.items());
+}
+
+#[test]
+fn package_prefixes_and_root_overrides_match_declared_keys() {
+    let ws = TempDir::new("package-prefixes");
+    let entry = ws.write(
+        "app/main.mo",
+        b"module Main\nuse AB.Helper\nuse Other as Extra\nfn main() : Int\n  Helper.value() + Extra.value()\nend\n",
+    );
+    ws.write(
+        "app/mo.toml",
+        b"[dependencies]\na-b = { path = \"../first\" }\nother = { path = \"../empty\" }\nlocal = { path = \"../local\" }\n",
+    );
+    ws.write("empty/mo.toml", b"[package]\nname = \"empty\"\n");
+    ws.write(
+        "first/mo.toml",
+        b"[dependencies]\nlocal = { git = \"https://example.invalid/local\", version = \"1.0.0\" }\n",
+    );
+    ws.write(
+        "first/helper.mo",
+        b"module Helper\nexpose value\nuse Value\nfn value() : Int\n  Value.value()\nend\n",
+    );
+    ws.write(
+        "first/other.mo",
+        b"module Other\nexpose value\nfn value() : Int\n  5\nend\n",
+    );
+    ws.write(
+        "local/value.mo",
+        b"module Value\nexpose value\nfn value() : Int\n  6\nend\n",
+    );
+    let out = run_stage(
+        entry.to_str().unwrap(),
+        &LoadOptions::default(),
+        CheckStage::Full,
+    );
+    assert!(out.ok(), "{:?}", out.diags.items());
 }
 
 #[test]
@@ -1224,17 +1268,17 @@ fn package_manifests_full_parity() {
     assert!(
         set.modules
             .iter()
-            .any(|m| m.local_name == "Alpha" && m.name == "DepSrc.Alpha" && m.dependency)
+            .any(|m| m.local_name == "Alpha" && m.name == "DepSrc.Alpha" && m.is_dependency())
     );
     assert!(
         set.modules
             .iter()
-            .any(|m| m.local_name == "LeafMod" && m.name == "Leaf.LeafMod" && m.dependency)
+            .any(|m| m.local_name == "LeafMod" && m.name == "Leaf.LeafMod" && m.is_dependency())
     );
     assert!(
         set.modules
             .iter()
-            .all(|m| !(m.name == "Main" && m.dependency))
+            .all(|m| !(m.name == "Main" && m.is_dependency()))
     );
 
     // Local shadow, package-qualified namespace resolution (`use PkgA.Utils as UtilsA`),
@@ -1284,10 +1328,10 @@ fn package_manifests_full_parity() {
         out.diags.items()
     );
 
-    // Unused `use ... as Alias` triggers E0093.
+    // Using the named import does not count as using the alias.
     fs::write(
         &entry,
-        b"module Main\nuse PkgA.Utils as UnusedA\nfn main() : Int\n  1\nend\n",
+        b"module Main\nuse PkgA.Utils as UnusedA{val}\nfn main() : Int\n  val()\nend\n",
     )
     .unwrap();
     let out = run_stage(
@@ -1303,8 +1347,9 @@ fn package_manifests_full_parity() {
         "expected unused alias E0093, got: {:?}",
         out.diags.items()
     );
+    assert_eq!(out.diags.len(), 1, "{:?}", out.diags.items());
 
-    // Undeclared transitive dependency import triggers E0035.
+    // Undeclared transitive dependency import triggers E1110.
     fs::write(
         &manifest,
         b"[package]\nname = \"trans-app\"\n[dependencies]\nalpha = { path = \"../dep_src\" }\n",
@@ -1324,8 +1369,11 @@ fn package_manifests_full_parity() {
         out.diags
             .items()
             .iter()
-            .any(|d| d.code == ErrorCode::ModuleName),
-        "expected undeclared transitive E0035, got: {:?}",
+            .any(|d| d.code == ErrorCode::PackageManifest
+                && d.message
+                    .as_str_lossy()
+                    .contains("does not declare dependency")),
+        "expected undeclared transitive E1110, got: {:?}",
         out.diags.items()
     );
     fs::remove_file(&local_alpha).unwrap();

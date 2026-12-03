@@ -1539,6 +1539,15 @@ impl<'a> ApiCheck<'a> {
         let p0_ty = fn_args[0];
         let p0_is_bytes = self.native_type(p0_ty, "Bytes");
         let p0_is_json = self.api_same_type(p0_ty, json_ty, 0);
+        if (on_start || has_schedule) && !p0_is_bytes && !p0_is_json {
+            self.span = tree.node(c1).span;
+            let _ = self.api_report(
+                ErrorCode::ApiBlock,
+                "a scheduled or startup job payload must be Bytes or Json",
+                Some("Scheduled and startup jobs receive null. Use Bytes or Json for the first parameter."),
+            );
+            return None;
+        }
         let p0_json_proof = if p0_is_bytes || p0_is_json {
             None
         } else {

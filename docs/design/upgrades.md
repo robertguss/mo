@@ -53,8 +53,9 @@ host paths participate. Paths use `/`, are relative, contain no empty, `.` or
 Duplicates are refused. Imports resolve only inside the bundle or the build's
 standard library. The entry must name one included file.
 
-Proposed bounds: 64 files, 255 path bytes, 1 MiB total bundle, 8 KiB decoded
-pages. These are admission limits, not claims that every bundle within them
+Bounds: 64 source files plus up to 65 `mo.toml` manifests (one for the entry
+package and one per dependency), 255 bytes per path, 1 MiB total bundle, and
+8 KiB decoded pages. These are admission limits, not claims that every bundle within them
 compiles. Compiler limits still apply. The reader checks every addition before
 allocation; readers get CBMC reachability controls and fuzz seeds.
 

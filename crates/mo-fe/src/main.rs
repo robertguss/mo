@@ -2875,7 +2875,7 @@ mod tests {
         assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
         assert!(err.is_empty());
         let emitted = String::from_utf8(out.clone()).unwrap();
-        assert!(emitted.contains("(core 0.12 (Program "));
+        assert!(emitted.contains("(core 0.13 (Program "));
         assert!(emitted.contains("Greet.main"));
 
         // `mo-fe lower --tests` emits specs/examples/tests in Core text.
@@ -2933,10 +2933,10 @@ mod tests {
         assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
         assert!(err.is_empty());
         let dis = String::from_utf8(out.clone()).unwrap();
-        assert!(dis.starts_with("bytecode 0.3 indexed\n"), "got: {dis}");
+        assert!(dis.starts_with("bytecode 0.4 indexed\n"), "got: {dis}");
         assert!(dis.contains("Greet.main.entry"), "got: {dis}");
 
-        // 2. `mo-fe emit FILE.mo -o -` produces verified MOBC v0.3 bytecode runnable on mo-vm.
+        // 2. `mo-fe emit FILE.mo -o -` produces verified MOBC v0.4 bytecode runnable on mo-vm.
         out.clear();
         err.clear();
         let code = dispatch(
@@ -2993,7 +2993,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("mo-fe-core-exec-{}.core", std::process::id()));
         std::fs::write(
             &tmp,
-            "(core 0.12 (Program () ((FunDecl \"entry\" () (float) (lit (float 0x8000000000000000)) \"Generated\" (function) 0)) () \"entry\" (noSource)))\n",
+            "(core 0.13 (Program () ((FunDecl \"entry\" () (float) (lit (float 0x8000000000000000)) \"Generated\" (function) 0)) () \"entry\" (noSource)))\n",
         )
         .unwrap();
         let mut out = Vec::new();

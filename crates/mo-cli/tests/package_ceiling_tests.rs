@@ -44,6 +44,101 @@ const MAIN: &str =
     "module Main\nuse Outer\n\nfn main(console: Console)\n  console.print(Outer.name())\nend\n";
 
 #[test]
+fn bundle_keeps_nested_package_ceilings_and_module_identities() -> Result<(), Box<dyn Error>> {
+    use mo_base::{DiagBag, SourceMap};
+    use mo_service::upgrade::bundle::{bundle_from_path_opts, check_bundle_program};
+
+    let inner = "module Inner\nexpose greet, own\nfn greet() : Text\n  \"inner\"\nend\nfn own(_clock: Clock) : Int\n  0\nend\n";
+    let dir = project(
+        "bundle",
+        &[
+            (
+                "mo.toml",
+                "[dependencies]\nouter = { path = \"./outer\", src = \"src\", allow = [\"Clock\"] }\ninner = { path = \"./outer/inner\" }\nother = { path = \"./other\" }\n",
+            ),
+            (
+                "lib/main.mo",
+                "module Main\nuse Inner as First\nuse Other.Inner as Second\nfn main(console: Console)\n  console.print(\"#{First.greet()}#{Second.greet()}\")\nend\n",
+            ),
+            (
+                "outer/mo.toml",
+                "[dependencies]\ninner = { path = \"./inner\" }\n",
+            ),
+            ("outer/src/unused.mo", "module Unused\n"),
+            ("outer/inner/mo.toml", "[package]\nname = \"same\"\n"),
+            ("outer/inner/inner.mo", inner),
+            ("other/mo.toml", "[package]\nname = \"same\"\n"),
+            (
+                "other/inner.mo",
+                "module Inner\nexpose greet\nfn greet() : Text\n  \"other\"\nend\n",
+            ),
+        ],
+    )?;
+    let entry = dir.join("lib/main.mo");
+    let path = entry.to_str().ok_or("non-UTF-8 test directory")?.as_bytes();
+    let make_bundle = || {
+        let mut diags = DiagBag::new();
+        bundle_from_path_opts(path, None, false, false, &mut diags, &mut SourceMap::new())
+            .map(|(bytes, _)| bytes)
+            .ok_or_else(|| format!("bundle serialization failed: {:?}", diags.items()))
+    };
+    let mut disk_diags = DiagBag::new();
+    let disk = mo_check::load_program_bytes(
+        &mut SourceMap::new(),
+        path,
+        &mo_check::LoadOptions::default(),
+        &mut disk_diags,
+    )
+    .ok_or_else(|| format!("disk load failed: {:?}", disk_diags.items()))?;
+    let mut bundle_diags = DiagBag::new();
+    let bundle = check_bundle_program(
+        &make_bundle()?,
+        None,
+        None,
+        None,
+        None,
+        &mut bundle_diags,
+        &mut SourceMap::new(),
+    )
+    .ok_or_else(|| format!("bundle check failed: {:?}", bundle_diags.items()))?;
+    let names = |set: &mo_check::load::ModuleSet| {
+        set.modules
+            .iter()
+            .filter(|m| m.is_dependency())
+            .map(|m| m.name.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(names(&disk), names(&bundle.program.modules));
+    assert_eq!(names(&disk).len(), 2);
+    fs::write(
+        dir.join("outer/inner/inner.mo"),
+        inner.replace("Clock", "Console"),
+    )?;
+    let mut denied = DiagBag::new();
+    assert!(
+        check_bundle_program(
+            &make_bundle()?,
+            None,
+            None,
+            None,
+            None,
+            &mut denied,
+            &mut SourceMap::new(),
+        )
+        .is_none()
+    );
+    assert!(
+        denied
+            .items()
+            .iter()
+            .any(|d| d.code == mo_def::ErrorCode::CapabilityCeiling),
+        "{:?}",
+        denied.items()
+    );
+    Ok(())
+}
+
+#[test]
 fn a_listed_capability_covers_the_handles_only_it_can_open() -> Result<(), Box<dyn Error>> {
     let keeper = "module Outer\nexpose name, keep\n\nfn name() : Text\n  \"outer\"\nend\n\nfn keep(_file: Files.File) : Int\n  0\nend\n";
     let manifest = |allow: &str| {

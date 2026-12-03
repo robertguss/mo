@@ -2098,11 +2098,15 @@ impl<'a, 'd> Parser<'a, 'd> {
     }
 
     fn api_handler_ref(&mut self) -> Result<NodeId, ParseAbort> {
+        self.handler_ref(false)
+    }
+
+    fn handler_ref(&mut self, allow_qualified_actor: bool) -> Result<NodeId, ParseAbort> {
         if self.current.kind == TokenKind::CapName {
             let first = self.name(TokenKind::CapName)?;
             let first_span = self.tree.node(first).span;
             self.expect(TokenKind::Dot)?;
-            if self.current.kind == TokenKind::CapName {
+            if allow_qualified_actor && self.current.kind == TokenKind::CapName {
                 let second = self.name(TokenKind::CapName)?;
                 let prefix = self.node(
                     SyntaxKind::Qualified,
@@ -2174,7 +2178,7 @@ impl<'a, 'd> Parser<'a, 'd> {
         } else {
             None
         };
-        let handler = self.api_handler_ref()?;
+        let handler = self.handler_ref(true)?;
         self.expect(TokenKind::Nl)?;
         self.node(
             SyntaxKind::ApiMcpTool,
