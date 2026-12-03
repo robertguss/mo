@@ -35,14 +35,12 @@ pub enum Command {
     History = 13,
     Diff = 14,
     Install = 15,
-    Index = 16,
-    SandboxRun = 17,
-    Version = 18,
-    Help = 19,
-    Rewind = 20,
-    Mcp = 21,
-    Lsp = 22,
-    Deps = 23,
+    Version = 16,
+    Help = 17,
+    Rewind = 18,
+    Mcp = 19,
+    Lsp = 20,
+    Deps = 21,
 }
 
 impl Command {
@@ -71,8 +69,6 @@ impl Command {
             | Self::Serve
             | Self::Fetch
             | Self::Install
-            | Self::Index
-            | Self::SandboxRun
             | Self::Mcp
             | Self::Lsp
             | Self::Deps
@@ -101,8 +97,6 @@ impl Command {
             Self::History => "history",
             Self::Diff => "diff",
             Self::Install => "install",
-            Self::Index => "index",
-            Self::SandboxRun => "sandbox-run",
             Self::Rewind => "rewind",
             Self::Mcp => "mcp",
             Self::Lsp => "lsp",
@@ -120,6 +114,7 @@ pub enum EmitKind {
     None,
     Core,
     Bytecode,
+    Symbols,
 }
 
 /// Parsed command-line invocation (`struct mo_cli` in `src/tools/tools.h`).
@@ -184,6 +179,7 @@ pub struct Cli {
     pub stdin_mode: bool,
     pub update: bool,
     pub emit_tests: bool,
+    pub sandbox: bool,
     pub read_only: bool,
     pub allow_hosts: Option<Vec<u8>>,
     pub timeout_seconds: u32,
@@ -265,6 +261,7 @@ impl Default for Cli {
             stdin_mode: false,
             update: false,
             emit_tests: false,
+            sandbox: false,
             read_only: false,
             allow_hosts: None,
             timeout_seconds: 0,
@@ -614,6 +611,7 @@ enum FlagId {
     ConfineChild,
     RlimitChild,
     Jobs,
+    Sandbox,
     ReadOnly,
     AllowHosts,
     Timeout,
@@ -681,6 +679,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         maximum: 0,
         commands: cmd_mask(&[
             Command::Check,
+            Command::Run,
             Command::Test,
             Command::Replay,
             Command::Query,
@@ -688,8 +687,6 @@ const FLAGS_TABLE: &[FlagSpec] = &[
             Command::Rehearse,
             Command::Push,
             Command::Diff,
-            Command::Index,
-            Command::SandboxRun,
             Command::Rewind,
         ]),
     },
@@ -736,12 +733,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         repeated: false,
         value: FlagValue::Bytes,
         maximum: usize::MAX as u64,
-        commands: cmd_mask(&[
-            Command::Run,
-            Command::Test,
-            Command::Query,
-            Command::SandboxRun,
-        ]),
+        commands: cmd_mask(&[Command::Run, Command::Test, Command::Query]),
     },
     FlagSpec {
         id: FlagId::MaxDepth,
@@ -750,12 +742,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         repeated: false,
         value: FlagValue::Count,
         maximum: u32::MAX as u64,
-        commands: cmd_mask(&[
-            Command::Run,
-            Command::Test,
-            Command::Query,
-            Command::SandboxRun,
-        ]),
+        commands: cmd_mask(&[Command::Run, Command::Test, Command::Query]),
     },
     FlagSpec {
         id: FlagId::MaxHeap,
@@ -764,12 +751,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         repeated: false,
         value: FlagValue::Bytes,
         maximum: usize::MAX as u64,
-        commands: cmd_mask(&[
-            Command::Run,
-            Command::Test,
-            Command::Query,
-            Command::SandboxRun,
-        ]),
+        commands: cmd_mask(&[Command::Run, Command::Test, Command::Query]),
     },
     FlagSpec {
         id: FlagId::Calls,
@@ -985,7 +967,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         repeated: false,
         value: FlagValue::Count,
         maximum: u64::MAX,
-        commands: cmd_mask(&[Command::Query, Command::SandboxRun]),
+        commands: cmd_mask(&[Command::Run, Command::Query]),
     },
     FlagSpec {
         id: FlagId::Bundle,
@@ -1003,7 +985,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         repeated: false,
         value: FlagValue::None,
         maximum: 0,
-        commands: cmd_mask(&[Command::Emit, Command::Test, Command::SandboxRun]),
+        commands: cmd_mask(&[Command::Run, Command::Emit, Command::Test]),
     },
     FlagSpec {
         id: FlagId::RlimitChild,
@@ -1012,7 +994,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         repeated: false,
         value: FlagValue::None,
         maximum: 0,
-        commands: cmd_mask(&[Command::Emit, Command::Test, Command::SandboxRun]),
+        commands: cmd_mask(&[Command::Run, Command::Emit, Command::Test]),
     },
     FlagSpec {
         id: FlagId::UpgradeFrom,
@@ -1072,7 +1054,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         repeated: false,
         value: FlagValue::None,
         maximum: 0,
-        commands: cmd_mask(&[Command::Serve, Command::SandboxRun]),
+        commands: cmd_mask(&[Command::Run, Command::Serve]),
     },
     FlagSpec {
         id: FlagId::Context,
@@ -1165,9 +1147,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
             Command::Push,
             Command::Diff,
             Command::Install,
-            Command::Index,
             Command::Rewind,
-            Command::SandboxRun,
             Command::Mcp,
             Command::Lsp,
         ]),
@@ -1179,7 +1159,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         repeated: false,
         value: FlagValue::Text,
         maximum: 0,
-        commands: cmd_mask(&[Command::Run, Command::Install, Command::SandboxRun]),
+        commands: cmd_mask(&[Command::Run, Command::Install]),
     },
     FlagSpec {
         id: FlagId::StateDir,
@@ -1317,13 +1297,22 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         commands: cmd_mask(&[Command::Emit]),
     },
     FlagSpec {
+        id: FlagId::Sandbox,
+        name: b"--sandbox",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Run]),
+    },
+    FlagSpec {
         id: FlagId::ReadOnly,
         name: b"--read-only",
         prefix: false,
         repeated: false,
         value: FlagValue::None,
         maximum: 0,
-        commands: cmd_mask(&[Command::SandboxRun]),
+        commands: cmd_mask(&[Command::Run]),
     },
     FlagSpec {
         id: FlagId::AllowHosts,
@@ -1332,7 +1321,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         repeated: false,
         value: FlagValue::Text,
         maximum: 0,
-        commands: cmd_mask(&[Command::SandboxRun]),
+        commands: cmd_mask(&[Command::Run]),
     },
     FlagSpec {
         id: FlagId::Timeout,
@@ -1341,7 +1330,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         repeated: false,
         value: FlagValue::Count,
         maximum: 3600,
-        commands: cmd_mask(&[Command::SandboxRun]),
+        commands: cmd_mask(&[Command::Run]),
     },
 ];
 
@@ -1488,7 +1477,14 @@ fn set_flag(
         FlagId::Emit => match &arg[7..] {
             b"core" => out.emit = EmitKind::Core,
             b"bytecode" => out.emit = EmitKind::Bytecode,
-            _ => return Err(refuse("--emit must be core or bytecode", Some(arg), None)),
+            b"symbols" => out.emit = EmitKind::Symbols,
+            _ => {
+                return Err(refuse(
+                    "--emit must be core, bytecode or symbols",
+                    Some(arg),
+                    None,
+                ));
+            }
         },
         FlagId::Failure => {
             let Some(fid) = parse_failure_id(op_slice) else {
@@ -1500,6 +1496,7 @@ fn set_flag(
         FlagId::Fix => out.revised = op_bytes(),
         FlagId::Recover => out.recover = true,
         FlagId::MaxWork => out.max_work = n,
+        FlagId::Sandbox => out.sandbox = true,
         FlagId::ReadOnly => out.read_only = true,
         FlagId::AllowHosts => out.allow_hosts = op_bytes(),
         FlagId::Timeout => out.timeout_seconds = n as u32,
@@ -1526,7 +1523,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     if argv.len() < 2 {
         return Err(refuse(
             "expected a command: check, run, test, format, fix, guide, emit, serve, \
-             fetch, push, replay, rewind, query, rehearse, history, diff, install, index, sandbox-run, mcp, lsp or deps",
+             fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp or deps",
             None,
             None,
         ));
@@ -1636,8 +1633,6 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
         (b"push", Command::Push),
         (b"diff", Command::Diff),
         (b"install", Command::Install),
-        (b"index", Command::Index),
-        (b"sandbox-run", Command::SandboxRun),
         (b"mcp", Command::Mcp),
         (b"lsp", Command::Lsp),
         (b"deps", Command::Deps),
@@ -1646,7 +1641,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     let Some((_, cmd)) = COMMAND_NAMES.iter().find(|(name, _)| *name == command) else {
         return Err(refuse(
             "unknown command (expected check, run, test, format, fix, guide, emit, serve, \
-             fetch, push, replay, rewind, query, rehearse, history, diff, install, index, sandbox-run, mcp, lsp or deps)",
+             fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp or deps)",
             Some(command),
             None,
         ));
@@ -1750,8 +1745,6 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
                     | Command::Replay
                     | Command::Push
                     | Command::Install
-                    | Command::Index
-                    | Command::SandboxRun
             )
         {
             return Err(refuse("command takes exactly one file", Some(arg), None));
@@ -1774,7 +1767,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             ));
         }
         out.files.push(arg.to_vec());
-        if matches!(out.command, Command::Run | Command::SandboxRun) {
+        if out.command == Command::Run {
             out.arguments = argv[i + 1..].to_vec();
             break;
         }
@@ -1996,7 +1989,108 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     if out.install_icon.is_some() && !out.install_app {
         return Err(refuse("--icon requires --app", Some(b"--icon"), None));
     }
-    if out.json && out.emit != EmitKind::None {
+    #[cfg(not(feature = "experimental-gui"))]
+    if out.install_app {
+        return Err(refuse(
+            "--app requires mo built with --features experimental-gui",
+            Some(b"--app"),
+            None,
+        ));
+    }
+    if out.command == Command::Run && !out.sandbox {
+        if out.json {
+            return Err(refuse(
+                "--json on run requires --sandbox",
+                Some(b"--json"),
+                None,
+            ));
+        }
+        if out.read_only {
+            return Err(refuse(
+                "--read-only requires --sandbox",
+                Some(b"--read-only"),
+                None,
+            ));
+        }
+        if out.allow_hosts.is_some() {
+            return Err(refuse(
+                "--allow-hosts requires --sandbox",
+                Some(b"--allow-hosts"),
+                None,
+            ));
+        }
+        if out.timeout_seconds > 0 {
+            return Err(refuse(
+                "--timeout requires --sandbox",
+                Some(b"--timeout"),
+                None,
+            ));
+        }
+        if (seen & FlagId::MaxWork.bit()) != 0 {
+            return Err(refuse(
+                "--max-work on run requires --sandbox",
+                Some(b"--max-work"),
+                None,
+            ));
+        }
+        if out.unconfined {
+            return Err(refuse(
+                "--unconfined requires --sandbox",
+                Some(b"--unconfined"),
+                None,
+            ));
+        }
+        if out.confine_child {
+            return Err(refuse(
+                "--confine-child requires --sandbox",
+                Some(b"--confine-child"),
+                None,
+            ));
+        }
+        if out.rlimit_child {
+            return Err(refuse(
+                "--rlimit-child requires --sandbox",
+                Some(b"--rlimit-child"),
+                None,
+            ));
+        }
+    }
+    if out.sandbox && out.record.is_some() {
+        return Err(refuse(
+            "--record and --sandbox cannot be combined",
+            Some(b"--record"),
+            Some(b"--sandbox"),
+        ));
+    }
+    if out.sandbox && out.inspect_socket.is_some() {
+        return Err(refuse(
+            "--inspect-socket and --sandbox cannot be combined",
+            Some(b"--inspect-socket"),
+            Some(b"--sandbox"),
+        ));
+    }
+    if out.sandbox && out.state_dir.is_some() {
+        return Err(refuse(
+            "--state-dir and --sandbox cannot be combined",
+            Some(b"--state-dir"),
+            Some(b"--sandbox"),
+        ));
+    }
+    if out.sandbox && out.file(0).ends_with(b".bc") {
+        return Err(refuse(
+            "mo run --sandbox requires a source file, not .bc bytecode",
+            Some(out.file(0)),
+            None,
+        ));
+    }
+    if out.emit == EmitKind::Symbols && out.upgrade_from.is_some() {
+        return Err(refuse(
+            "--upgrade-from and --emit=symbols cannot be combined",
+            Some(b"--upgrade-from"),
+            Some(b"--emit=symbols"),
+        ));
+    }
+    if out.json && matches!(out.emit, EmitKind::Core | EmitKind::Bytecode) {
         return Err(refuse(
             "--json and --emit cannot be combined",
             Some(b"--json"),
@@ -2076,8 +2170,8 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
             "additional allowed HTTP Host header for service requests",
         ),
         FlagId::Emit => (
-            "core|bytecode",
-            "print lowered Mo Core or disassembled bytecode",
+            "core|bytecode|symbols",
+            "print lowered Mo Core, disassembled bytecode, or symbol index JSON",
         ),
         FlagId::Failure => ("ID", "recorded failure record ID"),
         FlagId::Export => ("FILE", "MOEX state/failure export artifact path"),
@@ -2148,17 +2242,18 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
             "",
             "apply resource limits to internal compile child process",
         ),
+        FlagId::Sandbox => ("", "run under fail-closed capability and OS sandbox bounds"),
         FlagId::ReadOnly => (
             "",
-            "deny writable Files, Sqlite, and Command capabilities in sandbox-run",
+            "deny writable Files, Sqlite, and Command capabilities in run --sandbox",
         ),
         FlagId::AllowHosts => (
             "HOSTS",
-            "comma-separated host[:port] allowlist enabling Network in sandbox-run",
+            "comma-separated host[:port] allowlist enabling Network in run --sandbox",
         ),
         FlagId::Timeout => (
             "SECONDS",
-            "wall-clock timeout in seconds for sandbox-run (1..3600)",
+            "wall-clock timeout in seconds for run --sandbox (1..3600)",
         ),
         FlagId::App => (
             "",
@@ -2242,14 +2337,6 @@ fn command_help_summary(command: Command) -> (&'static str, &'static str) {
             "usage: mo install [FLAGS] FILE",
             "Compile a Mo program to bytecode and install an executable or desktop app.",
         ),
-        Command::Index => (
-            "usage: mo index [FLAGS] FILE",
-            "Emit compiler-exact JSON index of modules, types, functions, edges, and specs.",
-        ),
-        Command::SandboxRun => (
-            "usage: mo sandbox-run [FLAGS] FILE [ARGS...]",
-            "Compile and run a Mo script under fail-closed capability and OS sandbox bounds.",
-        ),
         Command::Mcp => (
             "usage: mo mcp [FLAGS]",
             "Serve compiler tools to coding agents as an MCP server on stdin/stdout.",
@@ -2300,8 +2387,6 @@ pub fn format_help(command: Option<Command>) -> String {
                 Command::History,
                 Command::Diff,
                 Command::Install,
-                Command::Index,
-                Command::SandboxRun,
                 Command::Mcp,
                 Command::Lsp,
                 Command::Deps,

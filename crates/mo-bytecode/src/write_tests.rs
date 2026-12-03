@@ -81,7 +81,7 @@ fn empty_file_encodes_60_bytes_and_disassembles() {
     let text = disassemble(&bytes).expect("empty file disassembles");
     assert_eq!(
         text,
-        "bytecode 0.3 indexed\n\
+        "bytecode 0.4 indexed\n\
          strings\nend\n\
          types\nend\n\
          layouts\nend\n\

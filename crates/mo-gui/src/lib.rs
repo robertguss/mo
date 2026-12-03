@@ -162,7 +162,7 @@ impl DisplayManager {
         {
             let _ = (min_width, min_height, resizable, scripted_events);
             Err(GuiError::HeadlessBuild(
-                "mo was built without the `gui` windowing feature; use Display.fake or rebuild with `--features gui`".to_string(),
+                "mo was built without the `experimental-gui` windowing feature; use Display.fake or rebuild with `--features experimental-gui`".to_string(),
             ))
         }
     }

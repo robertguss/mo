@@ -889,7 +889,7 @@ fn older_fuzz_corpus_seeds_rejected_cleanly_for_version() {
         "verified-switch-reset.bc",
     ] {
         let bytes = fs::read(corpus.join(name)).expect("read corpus seed");
-        let err = load(&bytes).expect_err("v0.1/v0.2 seeds must be rejected by v0.3 loader");
+        let err = load(&bytes).expect_err("v0.1/v0.2 seeds must be rejected by v0.4 loader");
         assert!(
             err.reason.contains("unsupported version"),
             "seed {name}: unexpected error {err}"

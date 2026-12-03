@@ -1,3 +1,4 @@
+#[cfg(feature = "windowing")]
 use std::process::Command;
 
 /// Native file or folder chooser mode requested by `Display`.
@@ -22,6 +23,7 @@ impl FileDialogMode {
 /// Runs the platform's native OS file or folder chooser dialog using OS CLI tools
 /// (`osascript` on macOS, `zenity` or `kdialog` on Linux, PowerShell Windows Forms
 /// on Windows). Returns `Ok(None)` if the user cancelled.
+#[cfg(feature = "windowing")]
 pub fn run_native_file_dialog(
     mode: FileDialogMode,
     title: &str,
@@ -37,6 +39,7 @@ pub fn run_native_file_dialog(
     }
 }
 
+#[cfg(any(feature = "windowing", test))]
 fn sanitize_ext(filter_ext: &str) -> String {
     filter_ext
         .trim()
@@ -47,6 +50,7 @@ fn sanitize_ext(filter_ext: &str) -> String {
         .collect()
 }
 
+#[cfg(feature = "windowing")]
 fn trim_dialog_output(bytes: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(bytes);
     let trimmed = text.trim_end_matches(['\r', '\n']);
@@ -57,6 +61,7 @@ fn trim_dialog_output(bytes: &[u8]) -> Option<String> {
     }
 }
 
+#[cfg(feature = "windowing")]
 fn run_macos_dialog(
     mode: FileDialogMode,
     title: &str,
@@ -104,6 +109,7 @@ fn run_macos_dialog(
     Err(format!("osascript dialog failed: {}", stderr.trim()))
 }
 
+#[cfg(feature = "windowing")]
 fn run_linux_dialog(
     mode: FileDialogMode,
     title: &str,
@@ -125,11 +131,13 @@ fn run_linux_dialog(
     }
 }
 
+#[cfg(feature = "windowing")]
 enum ToolAttempt {
     Missing,
     Failed(String),
 }
 
+#[cfg(feature = "windowing")]
 fn try_zenity(
     mode: FileDialogMode,
     title: &str,
@@ -160,6 +168,7 @@ fn try_zenity(
     run_dialog_process(cmd, "zenity")
 }
 
+#[cfg(feature = "windowing")]
 fn try_kdialog(
     mode: FileDialogMode,
     title: &str,
@@ -195,6 +204,7 @@ fn try_kdialog(
     run_dialog_process(cmd, "kdialog")
 }
 
+#[cfg(feature = "windowing")]
 fn run_dialog_process(mut cmd: Command, name: &str) -> Result<Option<String>, ToolAttempt> {
     let out = match cmd.output() {
         Ok(o) => o,
@@ -215,6 +225,7 @@ fn run_dialog_process(mut cmd: Command, name: &str) -> Result<Option<String>, To
     )))
 }
 
+#[cfg(feature = "windowing")]
 fn run_windows_dialog(
     mode: FileDialogMode,
     title: &str,

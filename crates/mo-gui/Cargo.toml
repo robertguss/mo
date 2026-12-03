@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = ["windowing"]
+default = []
 windowing = ["dep:winit", "dep:softbuffer", "dep:arboard"]
 
 [dependencies]

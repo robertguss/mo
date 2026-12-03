@@ -1,23 +1,14 @@
-//! `mo index`: deterministic compiler-exact JSON AST, symbol, call-graph, and spec exporter.
+//! Deterministic JSON symbol, call-graph, and spec exporter for checked programs.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::io::Write;
 
-use mo_base::{DiagBag, SourceMap, Span};
+use mo_base::{SourceMap, Span};
 use mo_check::{
-    CheckedBody, CheckedProgram, CheckedSpecKind, FunctionSignature, LibraryMode, LoadOptions,
-    ModuleId, SourceTypeKind, SymRef, TypeId, check_program, default_embedded_library,
-    load_program_bytes,
+    CheckedBody, CheckedProgram, CheckedSpecKind, FunctionSignature, SourceTypeKind, SymRef, TypeId,
 };
-use mo_def::limits::MO_CLI_CHECK_SIZE;
 use mo_syntax::SyntaxKind;
 use sha2::{Digest, Sha256};
-
-use crate::cli::Cli;
-use crate::fs_util::bytes_to_path;
-use crate::identity::default_library_root;
-use crate::render::write_diagnostics;
 
 pub(crate) fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
@@ -240,7 +231,7 @@ fn push_str_array(out: &mut String, items: &[String]) {
     out.push(']');
 }
 
-fn render_program_index(prog: &CheckedProgram, sources: &SourceMap) -> String {
+pub(crate) fn render_program_index(prog: &CheckedProgram, sources: &SourceMap) -> String {
     let mut out = String::with_capacity(8192);
     out.push_str("{\"schema_version\":1,\"entry_module\":");
     let entry_name = prog.modules.modules.first().map_or("", |m| m.name.as_str());
@@ -636,85 +627,5 @@ fn render_program_index(prog: &CheckedProgram, sources: &SourceMap) -> String {
     out.push(']');
     out.push('}');
     out.push('\n');
-    let _ = ModuleId(0);
     out
-}
-
-/// Executes `mo index [--json] [--lib DIR] FILE` and writes a deterministic JSON symbol/call/test graph.
-#[must_use]
-pub fn run_index(
-    cli: &Cli,
-    output: &mut (dyn Write + Send),
-    errors: &mut (dyn Write + Send),
-) -> i32 {
-    let mut sources = SourceMap::new();
-    let mut diags = DiagBag::new();
-
-    let library = match &cli.library {
-        Some(dir) => LibraryMode::Directory(bytes_to_path(dir).into_owned()),
-        None => LibraryMode::Embedded {
-            library: default_embedded_library(),
-            entry_root: default_library_root(),
-        },
-    };
-    let load_opts = LoadOptions {
-        library,
-        upgrade: false,
-        syntax_arena_limit: MO_CLI_CHECK_SIZE as usize,
-    };
-
-    let entry = cli.file(0);
-    let Some(modules) = load_program_bytes(&mut sources, entry, &load_opts, &mut diags) else {
-        return write_diagnostics(
-            output,
-            errors,
-            cli.json,
-            cli.command,
-            &sources,
-            &mut diags,
-            None,
-        );
-    };
-    if diags.has_any() {
-        return write_diagnostics(
-            output,
-            errors,
-            cli.json,
-            cli.command,
-            &sources,
-            &mut diags,
-            None,
-        );
-    }
-
-    let Some(program) = check_program(Some(&sources), modules, &mut diags) else {
-        return write_diagnostics(
-            output,
-            errors,
-            cli.json,
-            cli.command,
-            &sources,
-            &mut diags,
-            None,
-        );
-    };
-    if diags.has_any() {
-        return write_diagnostics(
-            output,
-            errors,
-            cli.json,
-            cli.command,
-            &sources,
-            &mut diags,
-            None,
-        );
-    }
-
-    let rendered = render_program_index(&program, &sources);
-    if output.write_all(rendered.as_bytes()).is_err() || output.flush().is_err() {
-        let _ = writeln!(errors, "mo index: could not write output");
-        let _ = errors.flush();
-        return 1;
-    }
-    0
 }

@@ -22,8 +22,9 @@ name = "mo-test-cli"
 path = "src/bin/test_cli.rs"
 
 [features]
-default = ["gui"]
-gui = ["mo-host/gui"]
+default = []
+experimental-gui = ["mo-host/experimental-gui"]
+gui = ["experimental-gui"]
 
 [dependencies]
 mo-base.workspace = true

@@ -1,7 +1,7 @@
-# Core text, version 0.12
+# Core text, version 0.13
 
 The Lean implementation in `MoCore/Text/` is the reference codec. Every file
-is `(core 0.12 PAYLOAD)` followed by LF. Constructors are case-sensitive and
+is `(core 0.13 PAYLOAD)` followed by LF. Constructors are case-sensitive and
 named after Lean. A nullary constructor is still a list: `(unit)`.
 
 This is an interchange format, not Mo source or the informal notation in
@@ -12,8 +12,10 @@ value spelling inside a string. C differential tests compare **reports**.
 
 ## Changes from 0.10
 
+Version 0.13 removes the `dotU16BeBiased` and `dotU8Biased` Bytes operations.
+
 Version 0.12 adds the bitwise, floating-point, text-searching/slicing, byte-concatenation/endianness/float-encoding and `Map.take` operations listed below, plus `sqliteExecBatch`. Version 0.11 adds `(sqliteValue)`, `(sqliteRows)`, `(sqliteError)` and the
-capability kinds `(sqlite)`, `(database)` and `(command)`. Only 0.12 is accepted; 0.11, older
+capability kinds `(sqlite)`, `(database)` and `(command)`. Only 0.13 is accepted; 0.12, older
 and unknown versions are rejected.
 
 `Sqlite.Value` has five constructors in this order (`Integer`, `Real`, `String`,
@@ -501,7 +503,7 @@ Each name in the following table means a **nullary S-expression**, e.g.
 | `CmpOp` | `lt le gt ge` |
 | `CharOp` | `code isDigit isLetter isWhiteSpace lower upper toText quoted` |
 | `TextOp` | `concat byteCount charCount isEmpty chars fromChars lines words split trim trimStart trimEnd startsWith endsWith contains dropPrefix dropSuffix replace repeat padLeft padRight lower upper toInt toDecimal toFloat join bytes quoted` |
-| `BytesOp` | `size get decodeUtf8 slice join toHex fromHex toBase64url fromBase64url empty zeroed fromList toList fromU16Be fromU32Be fromI64Be u16BeAt u32BeAt i64BeAt isEmpty compareSliceAt dotU16BeBiased dotU8Biased` |
+| `BytesOp` | `size get decodeUtf8 slice join toHex fromHex toBase64url fromBase64url empty zeroed fromList toList fromU16Be fromU32Be fromI64Be u16BeAt u32BeAt i64BeAt isEmpty compareSliceAt` |
 | `UnicodeOp` | `graphemes displayWidth normalizeNfc lowercase uppercase letter digit` |
 | `CryptoOp` | `sha256 hmacSha256 constantTimeEq sealRaw openRaw hashPasswordRaw verifyPassword hmacSha1 verifySignatureRaw` |
 | `RangeOp` | `make start end toList contains toText` |
@@ -1105,9 +1107,9 @@ need new run/report examples too. Do not silently reinterpret RandomState,
 Boolean `ro`, root, fake index, or a constructor's field order.
 
 Any added constructor or changed shape/meaning advances the minor wire
-version (next `0.13`), updates both Lean and C and their differential corpus,
+version (next `0.14`), updates both Lean and C and their differential corpus,
 and adds tests for rejecting unsupported versions. The current parser
-accepts **only `0.12`** and rejects unknown constructors; there are no ignored
+accepts **only `0.13`** and rejects unknown constructors; there are no ignored
 extension fields or fallback operation names. Support for older versions,
 if wanted, must be explicit. This document, not the informal lowering
 notation or Lean's `Repr`, specifies what the C implementation must write.

@@ -181,7 +181,7 @@ mod tests {
 
     #[test]
     fn pin_prim_counts_and_boundaries() {
-        assert_eq!(PRIM_COUNT, 232);
+        assert_eq!(PRIM_COUNT, 230);
         assert_eq!(PrimId::IntAbs as u32, 0);
         assert_eq!(PrimId::FloatToText as u32, 61);
         assert_eq!(PrimId::BytesDecodeUtf8 as u32, 103);
@@ -190,13 +190,11 @@ mod tests {
         assert_eq!(PrimId::BytesCompareSliceAt as u32, 186);
         assert_eq!(PrimId::JsonQuoteRaw as u32, 187);
         assert_eq!(PrimId::JsonParseRaw as u32, 188);
-        assert_eq!(PrimId::BytesDotU16BeBiased as u32, 189);
-        assert_eq!(PrimId::BytesDotU8Biased as u32, 190);
-        assert_eq!(PrimId::CryptoHmacSha1 as u32, 191);
-        assert_eq!(PrimId::CryptoVerifySignatureRaw as u32, 192);
-        assert_eq!(PrimId::MapTake as u32, 193);
-        assert_eq!(PrimId::BytesF64LeAt as u32, 231);
-        assert_eq!(PrimId::from_u32(232), None);
+        assert_eq!(PrimId::CryptoHmacSha1 as u32, 189);
+        assert_eq!(PrimId::CryptoVerifySignatureRaw as u32, 190);
+        assert_eq!(PrimId::MapTake as u32, 191);
+        assert_eq!(PrimId::BytesF64LeAt as u32, 229);
+        assert_eq!(PrimId::from_u32(230), None);
 
         let first = PrimId::IntAbs.info();
         assert_eq!(first.module, "Int");
@@ -355,7 +353,7 @@ mod tests {
     fn pin_core_ops_and_version_parity() {
         use core_ops::*;
 
-        assert_eq!(MO_CORE_TEXT_VERSION, "0.12");
+        assert_eq!(MO_CORE_TEXT_VERSION, "0.13");
         assert_eq!(CoreTypedOp::ALL.len(), 2);
         assert_eq!(CoreTypedOp::Eq.wire_name(), "eq");
         assert_eq!(CoreTypedOp::Structural.wire_name(), "structural");
@@ -372,7 +370,7 @@ mod tests {
         assert_eq!(CoreCmpOp::ALL.len(), 4);
         assert_eq!(CoreCharOp::ALL.len(), 8);
         assert_eq!(CoreTextOp::ALL.len(), 34);
-        assert_eq!(CoreBytesOp::ALL.len(), 39);
+        assert_eq!(CoreBytesOp::ALL.len(), 37);
         assert_eq!(CoreUnicodeOp::ALL.len(), 7);
         assert_eq!(CoreCryptoOp::ALL.len(), 9);
         assert_eq!(CoreJsonOp::ALL.len(), 2);

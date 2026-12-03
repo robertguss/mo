@@ -4,7 +4,7 @@
 
 Mo is designed for a world where AI agents write a growing share of code, humans read and verify the logic, and services are inspected, diagnosed, and evolved while they run.
 
-> **Status: v0.6.1 (pre-release).** Mo is implemented in 100% pure safe Rust (`#![forbid(unsafe_code)]`, zero OpenSSL, zero system `libsqlite3`). The language, compiler, verifier, VM, testing engine, web framework, flight recorder, and live-upgrade runtime work end to end — see full documentation at [mo.robertguss.com](https://mo.robertguss.com). Contributions are not open yet—star or watch the repository to follow along.
+> **Status: v0.6.1 (pre-release).** Mo is implemented in 100% pure safe Rust (`#![forbid(unsafe_code)]`, zero OpenSSL, zero system `libsqlite3`; desktop OS windowing and `mo install --app` are opt-in behind `--features experimental-gui`). The language, compiler, verifier, VM, testing engine, web framework, flight recorder, and live-upgrade runtime work end to end — see full documentation at [mo.robertguss.com](https://mo.robertguss.com). Contributions are not open yet—star or watch the repository to follow along.
 
 ---
 
@@ -153,7 +153,7 @@ end
 | **Built-in abilities & exact math** | Compiler-derived `Equal`, `Order`, `Hash`, `Text`, and `Json` (lenient external `Json.decode[T]`, strict `api` input validation); 128-bit `Decimal`, checked 64-bit `Int`, `BigInt`, and `Date`. | Removes JSON/serialization boilerplate and prevents silent floating-point currency or integer-overflow bugs. |
 | **Web APIs, Actors & Arvo** | Multi-worker `api ... end` servers with automatic OpenAPI 3.1 + `/docs`, type-driven `auth`, exhaustive `status`, static mounts, background `job`s, composable `actor`s, and the pure-Mo **[Arvo](docs/arvo.md)** web framework (Inertia v2, sessions, CSRF, migrations, jobs). | One standalone binary replaces an HTTP server, OpenAPI generator, job runner, and in-memory state store—zero Node or Redis in production. |
 | **Durable services & live ops** | `service ... end` over MCP/HTTP with SQLite snapshot/log persistence, Unix-socket `--admin-socket` operator views, immutable `mo fetch`, offline `mo replay` & `mo query`, and typed live upgrades (`mo push`, `mo rehearse`). | Separates runtime self-healing from code deployment—agents diagnose failures offline and humans review diffs before live upgrades. |
-| **Pure safe Rust & verified bytecode** | 18-crate `#![forbid(unsafe_code)]` Cargo workspace, zero OpenSSL, zero system `libsqlite3`, verified `MOBC` v0.3 bytecode, embedded `lib/` and docs, `mo emit` and `mo install`. | Memory-safe runtime by construction, portable standalone binaries, and bytecode verified before execution. |
+| **Pure safe Rust & verified bytecode** | 18-crate `#![forbid(unsafe_code)]` Cargo workspace, zero OpenSSL, zero system `libsqlite3`, verified `MOBC` v0.4 bytecode, embedded `lib/` and docs, `mo emit` and `mo install`. | Memory-safe runtime by construction, portable standalone binaries, and bytecode verified before execution. |
 
 ---
 
@@ -199,21 +199,25 @@ Set up syntax highlighting and format-on-save for **Zed** or **Cursor / VS Code*
 
 | Command | What it does |
 | --- | --- |
-| `mo check FILE` | Whole-program type, ability, capability, and exhaustiveness check (`--json`, `--emit=core`, `--emit=bytecode`). |
-| `mo run FILE [ARGS...]` | Compile and run a `.mo` program—or load, verify, and run a compiled `.bc` bytecode file directly (`--root`, `--state-dir`). |
+| `mo check FILE` | Whole-program type, ability, capability, and exhaustiveness check (`--json`, `--emit=core`, `--emit=bytecode`, `--emit=symbols`). |
+| `mo run FILE [ARGS...]` | Run source (`.mo`) or bytecode (`.bc`) with `--root` and `--state-dir`. Use `mo run --sandbox FILE.mo` for source-only sandboxed runs (`--read-only`, `--allow-hosts`, `--timeout`, `--max-work`, `--json`). |
 | `mo test FILE` | Run `examples`, `promise`s (with non-vacuity checks and shrinking), `test`s, and automatic `service`/`actor` recovery checks (`--mutants`, `--only`, `--in`, `--list`, `--json`). |
 | `mo format FILE...` | Canonical 100-column formatter (`--stdin` for editor integration). |
 | `mo fix FILE...` | Apply unambiguous single-fix compiler suggestions automatically. |
-| `mo emit FILE -o OUT.bc` | Compile and write portable, verified `MOBC` v0.3 bytecode. |
-| `mo install FILE` | Compile a `.mo` entry point to verified `.bc` and install an executable launcher onto `~/.local/bin`. |
-| `mo serve FILE` | Serve a declarative `api` server (`--bind`, `--port`, `--workers`, `--watch`, `--data`) or durable MCP `service` (`--port`, `--data`, `--admin-socket`). |
+| `mo emit FILE -o OUT.bc` | Compile and write portable, verified `MOBC` v0.4 bytecode. Re-emit older bytecode from source. |
+| `mo install FILE` | Compile a `.mo` entry point to verified `.bc` and install an executable launcher onto `~/.local/bin` (`--app` requires `--features experimental-gui`). |
+| `mo serve FILE` | Serve a declarative `api` server (`--bind`, `--port`, `--workers`, `--watch`, `--data`, `--inspector`) or durable MCP `service` (`--port`, `--data`, `--admin-socket`). |
 | `mo diff [OLD] NEW` | Report capability authority, public/wire API, saved-state schema, and behavioral contract deltas against Git `HEAD` or `OLD`. |
 | `mo fetch` | Fetch a verified, mode-`0600` state or failure export (`.moex`) over `--admin-socket`. |
 | `mo push FILE` | Push a typed live upgrade (with optional migration) to a running `service` over `--admin-socket`. |
 | `mo rehearse` | Rehearse a candidate upgrade and migration offline against an exported state snapshot. |
 | `mo history DIR` | Inspect a stopped service data directory (snapshots, log tail, retained failures). |
-| `mo replay FILE` | Replay a captured failure offline with the exact inputs and budgets, and verify a candidate `--fix`. |
+| `mo replay FILE` | Replay a captured failure or `.motrace` offline with the exact inputs and budgets, and verify a candidate `--fix`. |
+| `mo rewind FILE.motrace` | Step deterministically through a recorded flight trace (`--step`, `--back`, `--watch-var`, `--inspect`, `--mcp`). |
 | `mo query FILE FN` | Run a pure Mo query function against live service state, an exported `.moex` artifact, or a captured failure. |
+| `mo deps [--update]` | Fetch and lock git dependencies declared in `mo.toml` into `.mo/deps/` and `mo.lock`. |
+| `mo mcp` | Serve compiler intelligence (`mo_check`, `mo_symbols`, `mo_type_at`, `mo_references`, ...) over MCP stdio. |
+| `mo lsp` | Serve diagnostics, hover, definitions, references, formatting, and quick fixes over LSP stdio. |
 | `mo guide` | Print the embedded build guide, or the full Language Reference with `--reference`. |
 
 ---
@@ -243,7 +247,7 @@ Set up syntax highlighting and format-on-save for **Zed** or **Cursor / VS Code*
 | **[Arvo Web Framework](docs/arvo.md)** | Web developers | Building full-stack single-binary web apps with Mo, `api`, SQLite, and Inertia v2. |
 | **[Architecture](docs/design/architecture.md)** | Contributors & systems readers | Compiler pipeline, 18-crate boundaries, Perceus memory model, VM, and test strategy. |
 | **[Sandbox Properties](docs/design/sandbox-properties.md)** | Security readers | Threat model, numbered guarantees (P1–P11), enforcement points, verification evidence, and gaps. |
-| **[Bytecode Specification](docs/design/bytecode.md)** | VM readers | `MOBC` v0.3 binary format, instruction set, ownership verifier, and text format. |
+| **[Bytecode Specification](docs/design/bytecode.md)** | VM readers | `MOBC` v0.4 binary format, instruction set, ownership verifier, and text format. |
 | **[Library Map](docs/design/library.md)** | Systems readers | Exact mapping of every core function and operator across instructions, primitives, host ops, lowering, and `lib/*.mo`. |
 | **[Roadmap](docs/ROADMAP.md)** | Everyone | What has shipped and where Mo is heading next. |
 

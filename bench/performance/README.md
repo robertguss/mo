@@ -1,74 +1,82 @@
 # Release command timings
 
-MO-122 records the twelve samples and three small Mo workloads on one standard Amp orb.
+MO-122 records the thirteen samples and three small Mo workloads on the pure-Rust toolchain.
 This is a baseline, not a speedup claim or a new CI gate.
 
 ## Recorded baseline
 
-[results.json](results.json) contains the raw runs from 24 October 2026 at 11:56 UTC,
-measured on clean commit
-[`6368762`](https://github.com/robertguss/mo/commit/636876209f3f1a08f303faa78bb7789ba1fb31ff).
-The later results commit adds only this record and documentation, not measured code.
-The standard orb exposed four logical CPUs and 8,147,608 KiB of RAM, with an Intel Xeon
-processor reported at 2.60 GHz. The kernel was Linux 6.1.158+, GCC was Debian 12.2.0, and
-Python was 3.11.6. All four CPUs were in the process affinity set. The cgroup quota was
-not exposed. One-minute load averages were 1.11 before and 1.09 after the serial run,
-following the release build. No other build, check, or profiler ran during measurement.
+[results.json](results.json) contains the raw runs from 1 December 2026 at 23:55 UTC.
+The checkout was at `04e806e2` with a modified `measure.py` and an untracked
+`compare_baselines.py`. The recorded harness hash matches the script as first
+committed in `75d90cc3`. The run used a prebuilt executable, identified by the
+recorded binary hash; its build command was not captured.
+The machine exposed eight logical CPUs and 32,854,140 KiB of RAM, with an AMD EPYC 9554P
+64-Core Processor. The host ran Linux 6.12.115-x86_64, with `rustc` and `cargo` 1.97.1
+and Python 3.15.2 installed. All eight CPUs were in the process affinity set. The cgroup quota was
+not exposed. One-minute load averages were 0.99 before and 1.07 after the serial run.
 
 All values below are milliseconds, shown as median [minimum, maximum] over nine runs.
-All 350 invocations passed output validation, including 35 warmups and 315 recorded runs.
+All 370 invocations passed output validation, including 37 warmups and 333 recorded runs.
 
 | Sample | `mo check` | `mo run` | `mo test` |
 | --- | --- | --- | --- |
-| account.mo | 31.851 [31.367, 33.132] | n/a | 42.056 [41.611, 46.025] |
-| expenses.mo | 20.831 [19.609, 22.721] | 34.748 [33.761, 37.264] | 35.423 [34.069, 37.551] |
-| find.mo | 19.220 [18.995, 21.140] | 32.709 [31.585, 38.506] | 33.058 [32.265, 34.341] |
-| greet.mo | 17.975 [17.387, 26.853] | 28.568 [27.451, 32.444] | 28.214 [27.302, 33.217] |
-| inventory.mo | 21.595 [20.489, 28.315] | 39.287 [37.254, 41.544] | 38.988 [37.811, 39.793] |
-| job-queue.mo | 35.782 [34.888, 37.087] | n/a | 50.431 [49.187, 51.443] |
-| json-query.mo | 22.349 [21.457, 32.938] | 39.708 [37.713, 43.465] | 40.681 [37.855, 53.463] |
-| kv.mo | 36.814 [35.481, 48.282] | 37.477 [37.134, 50.372] | 43.321 [40.597, 59.479] |
-| notes-tool.mo | 31.018 [30.175, 40.537] | n/a | 33.030 [32.360, 49.678] |
-| rate-limit.mo | 33.754 [29.758, 42.351] | n/a | 49.693 [48.389, 61.010] |
-| todo.mo | 35.325 [34.325, 37.528] | 35.240 [33.857, 45.962] | 37.618 [36.002, 49.109] |
-| wc.mo | 18.852 [18.232, 26.524] | 30.877 [29.637, 33.413] | 30.436 [29.111, 37.068] |
+| account.mo | 28.418 [27.938, 30.358] | n/a | 57.415 [56.683, 65.658] |
+| desktop-counter.mo | 40.615 [39.833, 42.747] | n/a | 119.607 [115.908, 127.402] |
+| expenses.mo | 29.218 [28.621, 29.826] | 49.119 [47.810, 53.325] | 52.925 [51.479, 61.087] |
+| find.mo | 28.531 [28.079, 31.465] | 45.698 [44.435, 46.990] | 51.019 [49.017, 56.688] |
+| greet.mo | 27.036 [26.393, 31.161] | 41.829 [40.742, 42.499] | 44.647 [43.643, 49.017] |
+| inventory.mo | 30.938 [30.521, 41.869] | 52.667 [50.507, 55.730] | 56.503 [55.086, 59.385] |
+| job-queue.mo | 32.533 [32.191, 36.840] | n/a | 67.113 [64.466, 73.007] |
+| json-query.mo | 27.995 [26.993, 29.244] | 43.643 [42.023, 48.774] | 46.244 [45.197, 54.425] |
+| kv.mo | 30.312 [29.639, 57.342] | 50.339 [49.476, 55.558] | 55.105 [54.429, 100.296] |
+| notes-tool.mo | 28.084 [27.135, 30.431] | n/a | 47.973 [47.443, 49.061] |
+| rate-limit.mo | 28.456 [27.053, 29.835] | n/a | 94.293 [92.508, 102.007] |
+| todo.mo | 29.524 [29.154, 31.967] | 47.931 [47.183, 51.142] | 53.034 [51.241, 61.790] |
+| wc.mo | 28.398 [27.362, 37.404] | 44.000 [42.978, 49.789] | 46.813 [46.290, 51.532] |
 
 | Benchmark | `mo run` wall time | Median user + system CPU time |
 | --- | --- | --- |
-| list-building.mo | 142.529 [140.769, 146.947] | 142.234 |
-| map-updates.mo | 181.339 [178.221, 209.922] | 180.992 |
-| text-processing.mo | 61.109 [58.954, 63.213] | 60.867 |
+| list-building.mo | 98.937 [96.848, 105.871] | 96.200 |
+| map-updates.mo | 152.385 [150.629, 160.854] | 150.282 |
+| text-processing.mo | 59.166 [58.245, 62.303] | 57.975 |
 
-The CPU times are within 1% of wall time for these workloads, consistent with one CPU
-doing the work rather than waiting on external I/O. The short sample commands also pay
-startup and compiler costs. These numbers cannot be read as VM-only times or as the
-throughput of the underlying C collection functions. Observed run-to-run variation,
-including the 209.922 ms map run, stays in the recorded ranges rather than being discarded.
+## Cross-language baselines
+
+[compare_baselines.py](compare_baselines.py) runs equivalent workloads across `mo run` (from source `.mo` and precompiled `.bc`), Python 3, and optimized Rust (`rustc -O`). Seven recorded runs per entry after one warmup on `rustc 1.97.1` and Python `3.15.2`:
+
+| Workload | `mo run .mo` | `mo run .bc` | Python 3 | `rustc -O` | `mo .bc` / Python | `mo .bc` / Rust |
+| --- | --- | --- | --- | --- | --- | --- |
+| list-building | 99.10 ms | 61.41 ms | 16.30 ms | 1.19 ms | 3.77x | 51.61x |
+| map-updates | 152.41 ms | 118.84 ms | 23.45 ms | 1.75 ms | 5.07x | 68.03x |
+| text-processing | 61.09 ms | 24.04 ms | 14.92 ms | 1.42 ms | 1.61x | 16.98x |
+| cold-start | 44.11 ms | 4.54 ms | 9.28 ms | 0.71 ms | 0.49x | 6.40x |
+
+In this run, precompiled `.bc` cold-start (`4.54 ms`) took about half as long
+as Python 3 (`9.28 ms`). End to end, the precompiled list and map workloads
+took 3.8x–5.1x as long as CPython and 52x–68x as long as optimized Rust.
+These timings do not isolate the cost of individual VM operations.
 
 ## Reproduce
 
-From the repository root, with GCC, make, Python 3, and a Linux orb:
+From the repository root, with Cargo (`rustc`), Python 3, and a Linux host:
 
 ```sh
 python3 bench/performance/measure.py --output /tmp/mo-timings.json
+python3 bench/performance/compare_baselines.py --mo target/release/mo
 ```
 
-Run without other builds, tests, or benchmarks. The script always rebuilds in a separate
-directory with this command, before any timing starts:
+Run without other builds, tests, or benchmarks. Unless `--mo PATH` is given, `measure.py`
+rebuilds the release binary before timing starts and measures the executable reported by Cargo:
 
 ```sh
-make -B -j4 CC=gcc BUILD=build/bench-release DEBUG='-O2 -g -pthread' all
+cargo build --release --bin mo
 ```
-
-The Makefile has no release target. Its `debug` directory name is fixed in the build rules,
-so the optimized binary is `build/bench-release/debug/mo`. The overridden flags replace
-`-O0` with `-O2`. Debug symbols remain for profiling. Assertions remain enabled, as required
-by Mo's implementation contract. No sanitizer, profiler, native CPU tuning, or LTO is enabled.
 
 The script prints milliseconds and writes JSON with all individual wall, user CPU, and
 system CPU times in seconds. It records the Git commit, dirty status, source and binary
-hashes, build command, compiler, kernel, CPU, memory, CPU affinity, and load averages.
-`cpu_max: null` means that the orb does not expose the cgroup CPU quota file.
+hashes, build command, `rustc`/`cargo` versions, kernel, CPU, memory, CPU affinity, and
+load averages. For a prebuilt binary, the build command and compiler fields are null.
+`cpu_max: null` means that the host does not expose the cgroup CPU quota file.
 
 ## Method
 
@@ -86,13 +94,13 @@ Build time and profiling runs are excluded.
 
 Every invocation must exit 0, have empty stderr, and match expected stdout byte for byte.
 An error, timeout, or output mismatch aborts without writing a new results file. Sample
-outputs, arguments, and stdin come from `tests/golden/`. All twelve have check and test
+outputs, arguments, and stdin come from `tests/golden/`. All thirteen have check and test
 times. Eight also have run times using the golden workloads named in `RUN_CASES` in the
-script. The other four are library modules without `main`, so running them would measure
-an E0079 rejection. `todo list` runs in a temporary empty working directory and cannot
-read a developer's saved to-do list. These tiny golden inputs are correctness examples,
-not large application-throughput workloads. Test times include all examples, generated
-promise cases, and tests under the CLI's default settings.
+script. The other five are library modules or GUI samples without `main`, so running them
+without a harness would measure an E0079 rejection. `todo list` runs in a temporary empty
+working directory and cannot read a developer's saved to-do list. These tiny golden inputs
+are correctness examples, not large application-throughput workloads. Test times include all
+examples, generated promise cases, and tests under the CLI's default settings.
 
 The three benchmark outputs are derived independently of the implementation:
 
@@ -108,30 +116,16 @@ Input generation and consumption of the results both occur inside the timed comm
 
 ## Profiling separately
 
-For attribution only, build a different binary and aggregate five runs per benchmark:
+For attribution only, inspect release VM symbols under `perf` (with `CARGO_PROFILE_RELEASE_DEBUG=true`):
 
 ```sh
-make -j4 CC=gcc BUILD=build/bench-profile DEBUG='-O2 -g -pg -pthread' all
-mkdir -p build/bench-profile/profiles
-for name in list-building map-updates text-processing; do
-  rm -f build/bench-profile/profiles/"$name".*
-  for i in 1 2 3 4 5; do
-    GMON_OUT_PREFIX="$PWD/build/bench-profile/profiles/$name" \
-      build/bench-profile/debug/mo run "bench/performance/$name.mo"
-  done
-  gprof -b build/bench-profile/debug/mo build/bench-profile/profiles/"$name".* \
-    > "build/bench-profile/$name.txt"
-done
+CARGO_PROFILE_RELEASE_DEBUG=true cargo build --release --bin mo
+perf record -g -- target/release/mo run bench/performance/map-updates.mo
+perf report
 ```
 
-The initial profile found `mo_vm_execute` and VM register access prominent in list building.
-Map updates also spent samples in `round_hash` and `mo_hash`. These map to
-`src/vm/execute.c`, `src/vm/process.c`, and `src/base/hash.c`. Text processing showed VM
-work, byte conversion, and list appends, but had only 11 profiler ticks across five runs.
-That is too little evidence to name one dominant function. gprof instruments function
-calls and changes their costs. Its times are not mixed with the baseline results.
-
-The measurements do not justify another timing threshold. One orb and warm-cache runs do
-not establish cross-orb stability. The existing drivers gate remains unchanged and measures
-the best of five debug-build `mo check` invocations against 0.1 seconds. It is not the median
+The baseline results keep pure release-profile timings separate from profiler runs.
+The measurements do not justify another timing threshold. One host and warm-cache runs do
+not establish cross-machine stability. The existing drivers gate remains unchanged and measures
+the best of five `mo check` invocations against 0.1 seconds. It is not the median
 release-build statistic recorded here.

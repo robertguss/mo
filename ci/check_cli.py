@@ -152,6 +152,13 @@ def check(binary):
                  ["serve", good, good, "--port", "0", "--data", "state"],
                  ["serve", "--json", good, "--port", "0", "--data", "state"]):
         mistake(args)
+    mistake(["check", "--emit=symbols", "--upgrade-from", "old.mo", good],
+            '--upgrade-from and --emit=symbols cannot be combined: "--upgrade-from" "--emit=symbols"')
+    mistake(["run", "--sandbox", "--json", "missing.bc"],
+            'mo run --sandbox requires a source file, not .bc bytecode: "missing.bc"')
+    for flag in ("--state-dir", "--record", "--inspect-socket"):
+        mistake(["run", "--sandbox", flag, "unused", good],
+                f'{flag} and --sandbox cannot be combined: "{flag}" "--sandbox"')
     mistake(["serve", good, "--port", "65536", "--data", "state"],
             'invalid port (expected a decimal integer from 0 to 65535): "--port" "65536"')
     mistake(["serve", good, "--port", "0", "--data", "-x"],
@@ -169,8 +176,8 @@ def check(binary):
     mistake(["serve", good, "--port", "0", "--data", "state", "--allow-host", "a.example",
              "--allow-host", "b.example"],
             'flag may be given only once (except --only): "--allow-host"')
-    mistake(["bad\n\t\xff"], 'unknown command (expected check, run, test, format, fix, guide, emit, serve, fetch, push, replay, rewind, query, rehearse, history, diff, install, index, sandbox-run, mcp, lsp or deps): "bad\\x0a\\x09\\xc3\\xbf"')
-    mistake([], 'expected a command: check, run, test, format, fix, guide, emit, serve, fetch, push, replay, rewind, query, rehearse, history, diff, install, index, sandbox-run, mcp, lsp or deps')
+    mistake(["bad\n\t\xff"], 'unknown command (expected check, run, test, format, fix, guide, emit, serve, fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp or deps): "bad\\x0a\\x09\\xc3\\xbf"')
+    mistake([], 'expected a command: check, run, test, format, fix, guide, emit, serve, fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp or deps')
     mistake(["push", "main.mo"], 'usage: mo push FILE --admin-socket PATH [--base DIGEST] [--migrate Module.function] [--json]: "push"')
     mistake(["diff"], 'command needs a file: "diff"')
     mistake(["diff", good, good, good], f'diff takes one or two files: "{good}"')
@@ -205,11 +212,16 @@ def check(binary):
             (["replay", "--max-heap", "1MiB", good, "--failure", "1", "--data", "d"],
              'flag is not accepted by this command: "--max-heap"')):
         mistake(args, message)
+    sandbox_only_flags = {"--json", "--unconfined", "--max-work", "--read-only", "--allow-hosts", "--timeout"}
     for flag, (value, allowed) in flags.items():
         for command in ("check", "run", "test", "format", "fix", "guide"):
             args = [command, flag, *value, *([] if command == "guide" else [good])]
             if command not in allowed:
                 mistake(args, f'flag is not accepted by this command: "{flag}"')
+            elif command == "run" and flag in sandbox_only_flags:
+                mistake(args)
+                run(binary, ["run", "--sandbox", flag, *value, good], 0)
+                mistake(["run", "--sandbox", flag, *value, flag, *value, good])
             else:
                 run(binary, args, 2 if command == "test" else 0)
                 if flag != "--only":

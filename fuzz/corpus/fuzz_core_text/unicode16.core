@@ -1,1 +1,1 @@
-(core 0.12 (unicode16 (normalizeNfc)))
+(core 0.13 (unicode16 (normalizeNfc)))
