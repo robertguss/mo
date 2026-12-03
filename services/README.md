@@ -35,9 +35,13 @@ mo serve services/mo-pocket/main.mo --port 8080 --data /tmp/mo-pocket-data
 
 Start the durable MCP `task-queue` service with a token and optional Unix admin socket:
 
+The old `service` version's SQLite store cannot be opened by the new durable actor.
+Keep the original data directory and export its state with the previous Mo version
+before migrating. A new data directory starts an empty queue, not an imported one.
+
 ```sh
 mkdir -p /tmp/task-queue-data
-TASK_QUEUE_TOKEN="change-me" \
+QUEUE_TOKEN="change-me" \
   mo serve services/task-queue/main.mo \
     --port 8000 \
     --data /tmp/task-queue-data \

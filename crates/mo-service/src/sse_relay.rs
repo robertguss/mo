@@ -20,20 +20,20 @@ use std::time::{Duration, Instant};
 
 use mo_def::limits::{
     MO_LIMIT_API_SSE_RELAY_BODY_BYTES, MO_LIMIT_API_SSE_RELAY_CONNECT_US,
-    MO_LIMIT_API_SSE_RELAY_HEADER_BYTES, MO_LIMIT_API_SSE_RELAY_IDLE_US,
-    MO_LIMIT_API_SSE_RELAY_LINE_BYTES, MO_LIMIT_API_SSE_RELAY_TOTAL_US, MO_LIMIT_API_SSE_RELAYS,
-    MO_LIMIT_API_WRITE_US, MO_LIMIT_HOST_NAME,
+    MO_LIMIT_API_SSE_RELAY_HEADER_BYTES, MO_LIMIT_API_SSE_RELAY_HEADERS,
+    MO_LIMIT_API_SSE_RELAY_IDLE_US, MO_LIMIT_API_SSE_RELAY_LINE_BYTES,
+    MO_LIMIT_API_SSE_RELAY_TOTAL_US, MO_LIMIT_API_SSE_RELAYS, MO_LIMIT_API_WRITE_US,
 };
+use mo_host::relay::{ParsedUrl, parse_outbound_url};
 use mo_host::{OutboundError, OutboundStream};
 
 use crate::binary::push_json_string;
 use crate::client_stream::ClientStream;
 use crate::sse_broker::{
-    JsonValue, encode_http_chunk, find_json_field, format_sse_event, parse_json,
+    JsonValue, StreamCommit, encode_http_chunk, find_json_field, format_sse_event, parse_json,
     sanitize_single_line,
 };
 
-const MAX_RELAY_HEADERS: usize = 64;
 const MAX_METHOD_BYTES: usize = 16;
 const MAX_EVENT_NAME_BYTES: usize = 256;
 const MAX_ERROR_DETAIL_BYTES: usize = 256;
@@ -46,15 +46,6 @@ pub(crate) enum SseRelayMode {
     Raw,
     OpenAiSse,
     AnthropicSse,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ParsedUrl {
-    pub secure: bool,
-    pub authority: String,
-    pub host: String,
-    pub port: u16,
-    pub path: String,
 }
 
 /// Validated `Api.Effect.SseRelayEffect` directive extracted from an `api` route handler response.
@@ -105,6 +96,7 @@ impl SseRelayPool {
         client: ClientStream,
         initial_wire: Vec<u8>,
         spec: SseRelaySpec,
+        on_commit: Option<StreamCommit>,
     ) -> Result<(), Option<ClientStream>> {
         if self.stopping.load(Ordering::Relaxed) {
             return Err(Some(client));
@@ -141,7 +133,14 @@ impl SseRelayPool {
                     }
                 }
                 let _guard = ActiveGuard(state);
-                run_relay(client, initial_wire, spec, stopping, total_timeout);
+                run_relay(
+                    client,
+                    initial_wire,
+                    spec,
+                    stopping,
+                    total_timeout,
+                    on_commit,
+                );
             });
 
         if spawn_res.is_err() {
@@ -183,88 +182,6 @@ impl SseRelayPool {
 
 fn plain_ascii(s: &str, lowest: u8) -> bool {
     s.bytes().all(|b| b >= lowest && b != 0x7f)
-}
-
-fn parse_port_str(raw: &str) -> Option<u16> {
-    if raw.is_empty() || raw.len() > 5 || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let port = raw.parse::<u32>().ok()?;
-    if (1..=65535).contains(&port) {
-        Some(port as u16)
-    } else {
-        None
-    }
-}
-
-/// Validates and decomposes an `http://` or `https://` URL without fragment/control chars.
-pub(crate) fn parse_outbound_url(raw: &str) -> Option<ParsedUrl> {
-    if !plain_ascii(raw, 33) || raw.contains('#') {
-        return None;
-    }
-    let (secure, rest) = if let Some(r) = raw.strip_prefix("http://") {
-        (false, r)
-    } else {
-        let r = raw.strip_prefix("https://")?;
-        (true, r)
-    };
-
-    let split_at = rest.find(['/', '?']).unwrap_or(rest.len());
-    let authority = &rest[..split_at];
-    let tail = &rest[split_at..];
-    if authority.is_empty() || authority.contains('@') {
-        return None;
-    }
-
-    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
-        let close = after_open.find(']')?;
-        let inner = &after_open[..close];
-        if inner.is_empty() || inner.contains('[') || !inner.contains(':') {
-            return None;
-        }
-        let suffix = &after_open[close + 1..];
-        let port = if suffix.is_empty() {
-            if secure { 443 } else { 80 }
-        } else {
-            let p_str = suffix.strip_prefix(':')?;
-            parse_port_str(p_str)?
-        };
-        (inner.to_string(), port)
-    } else {
-        let mut colon_iter = authority.match_indices(':');
-        match (colon_iter.next(), colon_iter.next()) {
-            (None, _) => (authority.to_string(), if secure { 443 } else { 80 }),
-            (Some((idx, _)), None) => {
-                let h = &authority[..idx];
-                if h.is_empty() {
-                    return None;
-                }
-                let p = parse_port_str(&authority[idx + 1..])?;
-                (h.to_string(), p)
-            }
-            (Some(_), Some(_)) => return None,
-        }
-    };
-
-    if host.is_empty() || host.len() > MO_LIMIT_HOST_NAME as usize {
-        return None;
-    }
-
-    let path = if tail.is_empty() {
-        "/".to_string()
-    } else if tail.starts_with('/') {
-        tail.to_string()
-    } else {
-        format!("/{tail}")
-    };
-
-    Some(ParsedUrl {
-        secure,
-        authority: authority.to_string(),
-        host,
-        port,
-        path,
-    })
 }
 
 fn is_valid_header_pair(name: &str, value: &str) -> bool {
@@ -311,6 +228,51 @@ pub(crate) struct RawSseRelayInput {
     pub error_event: Option<String>,
 }
 
+impl RawSseRelayInput {
+    /// Same key order and JSON encoding as `Api.with_sse_relay`, before normalization.
+    pub(crate) fn authorization_directive(&self) -> String {
+        let mut out = String::new();
+        out.push_str("{\"method\":");
+        push_json_string(&mut out, &self.method);
+        out.push_str(",\"url\":");
+        push_json_string(&mut out, &self.url);
+        out.push_str(",\"headers\":[");
+        for (i, (name, value)) in self.headers.iter().enumerate() {
+            if i != 0 {
+                out.push(',');
+            }
+            out.push('[');
+            push_json_string(&mut out, name);
+            out.push(',');
+            push_json_string(&mut out, value);
+            out.push(']');
+        }
+        out.push_str("],\"body\":");
+        push_json_string(&mut out, &self.body);
+        out.push_str(",\"mode\":");
+        push_json_string(&mut out, &self.mode);
+        out.push_str(",\"idle_timeout_ms\":");
+        out.push_str(&self.idle_timeout_ms.to_string());
+        for (key, value) in [
+            ("token_event", &self.token_event),
+            ("done_event", &self.done_event),
+            ("done_data", &self.done_data),
+            ("error_event", &self.error_event),
+        ] {
+            out.push(',');
+            push_json_string(&mut out, key);
+            out.push(':');
+            if let Some(value) = value {
+                push_json_string(&mut out, value);
+            } else {
+                out.push_str("null");
+            }
+        }
+        out.push('}');
+        out
+    }
+}
+
 /// Validates and normalizes `Api.Effect.SseRelay` fields into a runtime [`SseRelaySpec`].
 pub(crate) fn validate_relay_spec(raw: RawSseRelayInput) -> Option<SseRelaySpec> {
     let method = raw.method.trim().to_string();
@@ -323,7 +285,7 @@ pub(crate) fn validate_relay_spec(raw: RawSseRelayInput) -> Option<SseRelaySpec>
 
     let target = parse_outbound_url(&raw.url)?;
 
-    if raw.headers.len() > MAX_RELAY_HEADERS {
+    if raw.headers.len() > MO_LIMIT_API_SSE_RELAY_HEADERS as usize {
         return None;
     }
     let mut headers = Vec::new();
@@ -1002,6 +964,7 @@ fn run_relay(
     spec: SseRelaySpec,
     stopping: Arc<AtomicBool>,
     total_timeout: Duration,
+    on_commit: Option<StreamCommit>,
 ) {
     let _ = client.set_nodelay(true);
     let _ = client.set_write_timeout(Some(Duration::from_micros(MO_LIMIT_API_WRITE_US)));
@@ -1009,6 +972,9 @@ fn run_relay(
     // 1. Flush HTTP 200 headers and initial chunks (e.g. ai.citation) to the browser immediately.
     if client.write_all(&initial_wire).is_err() || client.flush().is_err() {
         return;
+    }
+    if let Some(on_commit) = on_commit {
+        on_commit();
     }
     if stopping.load(Ordering::Relaxed) {
         finish_chunked_stream(&mut client);
@@ -1512,7 +1478,7 @@ mod tests {
             error_event: "ai.error".into(),
         };
         let init = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1d\r\nevent: ai.citation\ndata: {}\n\n\r\n".to_vec();
-        pool.spawn(ClientStream::Plain(srv_stream), init, spec_ok)
+        pool.spawn(ClientStream::Plain(srv_stream), init, spec_ok, None)
             .map_err(|_| "spawn ok")?;
         let mut out1 = String::new();
         client_rx.read_to_string(&mut out1)?;
@@ -1542,6 +1508,7 @@ mod tests {
             ClientStream::Plain(srv_stream2),
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec(),
             spec_timeout,
+            None,
         )
         .map_err(|_| "spawn timeout")?;
         let mut out2 = String::new();

@@ -1,1 +1,1 @@
-(core 0.12 (tuple ((entry) (entryKind) (fn ((int) (text)) (bool)) (map (text) (list (byte))) (cap (readFiles)))))
+(core 0.13 (tuple ((entry) (entryKind) (fn ((int) (text)) (bool)) (map (text) (list (byte))) (cap (readFiles)))))

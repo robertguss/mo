@@ -18,8 +18,8 @@ use crate::binary::{read_u32_le, read_u64_le};
 use super::programs::{StoredProgram, UPGRADE_TABLES, parse_program_row, read_active_program_conn};
 use super::{
     CORE_TABLES, FRAME_HEADER_BYTES, STORE_FRAME_BYTES, StoreRecord, StoreRecordKind, StoreStatus,
-    TableState, claim_store_slot, configure_defensive, decode_frame, map_sqlite_error,
-    read_user_version, release_store_slot, table_state,
+    TableState, canonical_store_path, claim_store_slot, configure_defensive, decode_frame,
+    map_sqlite_error, read_actor_owner_conn, read_user_version, release_store_slot, table_state,
 };
 
 /// Offline folder inspection status (`enum mo_store_folder`).
@@ -183,6 +183,7 @@ fn open_offline(path: &Path, recover: bool) -> Result<(Connection, bool), Folder
             }
         }
     }
+    let canonical = canonical_store_path(path).map_err(|_| classify_open_io_error(path))?;
 
     if !claim_store_slot() {
         return Err(FolderStatus::Handles);
@@ -190,7 +191,7 @@ fn open_offline(path: &Path, recover: bool) -> Result<(Connection, bool), Folder
 
     let open_ro = || {
         let conn = Connection::open_with_flags(
-            path,
+            &canonical,
             OpenFlags::SQLITE_OPEN_READ_ONLY
                 | OpenFlags::SQLITE_OPEN_FULL_MUTEX
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -232,7 +233,7 @@ fn open_offline(path: &Path, recover: bool) -> Result<(Connection, bool), Folder
         Ok(conn) => Ok((conn, false)),
         Err(FolderStatus::Recovery) if recover => {
             let conn = Connection::open_with_flags(
-                path,
+                &canonical,
                 OpenFlags::SQLITE_OPEN_READ_WRITE
                     | OpenFlags::SQLITE_OPEN_FULL_MUTEX
                     | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -315,6 +316,17 @@ fn read_program_from_file_impl(
     let (conn, _recovered) = open_offline(path, recover)?;
     let guard = OfflineGuard { conn };
     read_active_program_conn(&guard.conn).map_err(store_to_folder)
+}
+
+pub(crate) fn read_store_identity(
+    path: &Path,
+    recover: bool,
+) -> Result<(Option<String>, Option<StoredProgram>), FolderStatus> {
+    let (conn, _) = open_offline(path, recover)?;
+    let guard = OfflineGuard { conn };
+    let owner = read_actor_owner_conn(&guard.conn).map_err(store_to_folder)?;
+    let program = read_active_program_conn(&guard.conn).map_err(store_to_folder)?;
+    Ok((owner, program))
 }
 
 /// Result of looking up a retained program by `(image, build, schema)` in a stopped store

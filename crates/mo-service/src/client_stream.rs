@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Native in-worker TLS and plaintext socket stream wrapper (`ClientStream`).
+//! Native TLS and plaintext socket stream wrapper (`ClientStream`).
 //!
 //! Accepts raw TCP connections on the listener thread preserving true peer IP, runs
-//! `rustls` server handshakes inside worker threads under `MO_LIMIT_API_TLS_HANDSHAKE_US`,
+//! nonblocking `rustls` handshakes before dispatch to workers,
 //! and provides safe non-blocking read/write helpers for poll-based HTTP, SSE, and WebSocket pools.
 
 use std::io::{self, ErrorKind, Read, Write};
@@ -11,10 +11,9 @@ use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::io::Errno;
+use rustix::event::PollFlags;
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 
 const TLS_RECORD_BUF_LIMIT: usize = 64 << 10;
@@ -49,8 +48,7 @@ impl TlsServerConfig {
         })
     }
 
-    /// Wraps an accepted TCP connection in a pending `rustls::ServerConnection` ready for
-    /// worker-thread handshake completion.
+    /// Wraps an accepted TCP connection for nonblocking handshake on the listener thread.
     pub(crate) fn wrap_stream(&self, sock: TcpStream) -> Option<ClientStream> {
         let mut conn = ServerConnection::new(Arc::clone(&self.config)).ok()?;
         conn.set_buffer_limit(Some(TLS_RECORD_BUF_LIMIT));
@@ -92,7 +90,8 @@ impl ClientStream {
         self.tcp().set_write_timeout(dur)
     }
 
-    pub(crate) fn shutdown_both(&self) {
+    pub(crate) fn shutdown_both(&mut self) {
+        self.close_notify();
         let _ = self.tcp().shutdown(Shutdown::Both);
     }
 
@@ -103,51 +102,39 @@ impl ClientStream {
         }
     }
 
-    /// Drives the TLS server handshake to completion on a worker thread within `timeout`,
-    /// returning `Ok(())` with the underlying socket switched back to blocking mode.
-    pub(crate) fn complete_handshake(&mut self, timeout: Duration) -> Result<(), ()> {
-        let Self::Tls(t) = self else {
-            return Ok(());
-        };
-        if t.sock.set_nonblocking(true).is_err() {
-            return Err(());
+    pub(crate) fn handshake_interest(&self) -> PollFlags {
+        let mut interests = PollFlags::empty();
+        if let Self::Tls(t) = self {
+            if t.conn.wants_read() {
+                interests |= PollFlags::IN;
+            }
+            if t.conn.wants_write() {
+                interests |= PollFlags::OUT;
+            }
         }
-        let deadline = Instant::now() + timeout;
-        loop {
-            if !t.conn.is_handshaking() && !t.conn.wants_write() {
-                let _ = t.sock.set_nonblocking(false);
-                return Ok(());
-            }
+        interests
+    }
+
+    pub(crate) fn advance_handshake(&mut self) -> io::Result<bool> {
+        if let Self::Tls(t) = self {
             match t.conn.complete_io(&mut t.sock) {
-                Ok(_) => continue,
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        return Err(());
-                    }
-                    let mut flags = PollFlags::empty();
-                    if t.conn.wants_read() {
-                        flags |= PollFlags::IN;
-                    }
-                    if t.conn.wants_write() {
-                        flags |= PollFlags::OUT;
-                    }
-                    if flags.is_empty() {
-                        continue;
-                    }
-                    let ts = Timespec {
-                        tv_sec: left.as_secs() as i64,
-                        tv_nsec: i64::from(left.subsec_nanos()),
-                    };
-                    let mut pfds = [PollFd::from_borrowed_fd(t.sock.as_fd(), flags)];
-                    match poll(&mut pfds, Some(&ts)) {
-                        Ok(_) => {}
-                        Err(Errno::INTR) => continue,
-                        Err(_) => return Err(()),
-                    }
-                }
-                Err(_) => return Err(()),
+                Ok(_) => {}
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                Err(e) => return Err(e),
             }
+        }
+        Ok(!self.needs_handshake())
+    }
+
+    /// `poll` sees ciphertext at the socket, not plaintext already buffered by rustls.
+    pub(crate) fn has_plaintext(&mut self) -> bool {
+        match self {
+            Self::Plain(_) => false,
+            Self::Tls(t) => t
+                .conn
+                .reader()
+                .into_first_chunk()
+                .is_ok_and(|bytes| !bytes.is_empty()),
         }
     }
 
@@ -165,22 +152,7 @@ impl ClientStream {
         let Self::Tls(t) = self else {
             return Ok(true);
         };
-        while t.conn.wants_write() {
-            match t.conn.write_tls(&mut t.sock) {
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        ErrorKind::WriteZero,
-                        "tls nonblocking write returned zero bytes",
-                    ));
-                }
-                Ok(_) => {}
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
-                    return Ok(false);
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Ok(true)
+        flush_tls_nonblocking(t)
     }
 
     /// Non-blocking write that never duplicates plaintext across TLS `WouldBlock` retries.
@@ -224,10 +196,29 @@ impl ClientStream {
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok((total, false)),
+                Err(_) if total != 0 => return Ok((total, true)),
                 Err(e) => return Err(e),
             }
         }
         Ok((total, false))
+    }
+}
+
+impl ClientStream {
+    fn close_notify(&mut self) {
+        if let Self::Tls(t) = self
+            && !t.conn.is_handshaking()
+            && t.sock.set_nonblocking(true).is_ok()
+        {
+            t.conn.send_close_notify();
+            let _ = flush_tls_nonblocking(t);
+        }
+    }
+}
+
+impl Drop for ClientStream {
+    fn drop(&mut self) {
+        self.close_notify();
     }
 }
 

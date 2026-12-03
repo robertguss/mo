@@ -272,6 +272,9 @@ impl CompileJob {
         cmd.arg("test")
             .arg(&self.source_path)
             .arg("--bundle")
+            // Each worker has its own image and source stack. Keep both inside
+            // the child's fixed address-space limit regardless of host CPU count.
+            .args(["--jobs", "1"])
             .arg("--rlimit-child");
         if self.confine {
             cmd.arg("--confine-child");
@@ -552,8 +555,13 @@ pub fn execute_emit_bundle_for(
     if rlimit_child || confine_child {
         mo_host::confine::enter_own_process_group();
     }
+    let apply_limits = if confine_child {
+        mo_host::confine::apply_child_rlimits
+    } else {
+        mo_host::confine::apply_unconfined_sandbox_rlimits
+    };
     if rlimit_child
-        && let Err(step) = mo_host::confine::apply_child_rlimits(
+        && let Err(step) = apply_limits(
             MO_LIMIT_UPGRADE_COMPILE_MEMORY,
             MO_LIMIT_UPGRADE_COMPILE_CPU_SECONDS,
         )

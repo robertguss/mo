@@ -13,6 +13,8 @@
 //! - Idle connections emit `: ping\n\n` chunked keepalives at `keepalive_interval`
 //!   ([`MO_LIMIT_API_SSE_KEEPALIVE_US`] in production).
 
+pub use mo_host::relay_json::{JsonValue, find_json_field, parse_json};
+
 use std::collections::{HashMap, VecDeque};
 #[cfg(unix)]
 use std::io::Read as _;
@@ -65,7 +67,6 @@ pub(crate) fn make_wake_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
 
 const MAX_TOPIC_BYTES: usize = 256;
 const MAX_EVENT_NAME_BYTES: usize = 256;
-const MAX_JSON_DEPTH: usize = 16;
 const MAX_CLIENT_WRITE_BUF_BYTES: usize = (MO_LIMIT_API_SSE_EVENT_BYTES as usize) * 8;
 
 /// Validated `Api.Effect.SseSubscribe` directive extracted from `%api.wire`.
@@ -90,10 +91,13 @@ pub(crate) fn sanitize_single_line(raw: &str) -> String {
 }
 
 /// Validates and deduplicates topic strings for SSE/WebSocket subscriptions.
-pub(crate) fn normalize_topics(raw_topics: Vec<String>) -> Vec<String> {
+pub(crate) fn normalize_topics<'a>(raw_topics: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut topics = Vec::new();
     for t in raw_topics {
-        let clean = sanitize_single_line(&t).trim().to_string();
+        if t.len() > MAX_TOPIC_BYTES {
+            continue;
+        }
+        let clean = sanitize_single_line(t).trim().to_string();
         if clean.is_empty() || clean.len() > MAX_TOPIC_BYTES {
             continue;
         }
@@ -112,7 +116,7 @@ pub(crate) fn validate_subscribe_spec(
     raw_topics: Vec<String>,
     last_event_id: Option<String>,
 ) -> Option<SseSubscribeSpec> {
-    let topics = normalize_topics(raw_topics);
+    let topics = normalize_topics(raw_topics.iter().map(String::as_str));
     if topics.is_empty() {
         return None;
     }
@@ -215,7 +219,7 @@ struct BrokerState {
     touch_clock: u64,
     histories: HashMap<String, TopicHistory>,
     subscribers: HashMap<u64, SubscriberMailbox>,
-    new_streams: Vec<(u64, ClientStream)>,
+    new_streams: Vec<NewStream>,
     stopping: bool,
     topic_capacity: usize,
     history_capacity: usize,
@@ -315,6 +319,9 @@ impl BrokerState {
     }
 }
 
+#[cfg(unix)]
+pub(crate) type StreamCommit = Box<dyn FnOnce() + Send>;
+
 /// Multi-worker Server-Sent Events pub/sub broker backed by a single non-blocking poll thread.
 #[cfg(unix)]
 pub(crate) struct SseBroker {
@@ -371,6 +378,7 @@ impl SseBroker {
         stream: ClientStream,
         initial_wire_bytes: Vec<u8>,
         spec: SseSubscribeSpec,
+        on_commit: Option<StreamCommit>,
     ) -> Result<(), ClientStream> {
         let client_id;
         {
@@ -378,28 +386,29 @@ impl SseBroker {
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if st.stopping || st.subscribers.len() >= st.client_capacity {
+            if st.stopping
+                || st.subscribers.len() >= st.client_capacity
+                || initial_wire_bytes.len() > MAX_CLIENT_WRITE_BUF_BYTES
+            {
                 return Err(stream);
             }
             client_id = st.next_client_id;
             st.next_client_id = st.next_client_id.saturating_add(1);
             let catchup = st.collect_catchup_chunks(&spec.topics, spec.last_event_id.as_deref());
-            let mut queue = VecDeque::with_capacity(1 + catchup.len());
-            if !initial_wire_bytes.is_empty() {
-                queue.push_back(initial_wire_bytes);
-            }
-            for chunk in catchup {
-                queue.push_back(chunk);
-            }
             st.subscribers.insert(
                 client_id,
                 SubscriberMailbox {
                     topics: spec.topics,
-                    queue,
+                    queue: catchup.into(),
                     closed: false,
                 },
             );
-            st.new_streams.push((client_id, stream));
+            st.new_streams.push(NewStream {
+                id: client_id,
+                stream,
+                initial_wire_bytes,
+                on_commit,
+            });
         }
         self.wake();
         Ok(())
@@ -502,12 +511,21 @@ impl Drop for SseBroker {
 }
 
 #[cfg(unix)]
+struct NewStream {
+    id: u64,
+    stream: ClientStream,
+    initial_wire_bytes: Vec<u8>,
+    on_commit: Option<StreamCommit>,
+}
+
+#[cfg(unix)]
 struct ActiveStream {
     id: u64,
     stream: ClientStream,
     write_buf: Vec<u8>,
     write_offset: usize,
     last_activity: Instant,
+    on_commit: Option<StreamCommit>,
     dead: bool,
 }
 
@@ -598,15 +616,22 @@ fn sse_driver_loop(
                 return;
             }
 
-            for (id, stream) in st.new_streams.drain(..) {
+            for NewStream {
+                id,
+                stream,
+                initial_wire_bytes,
+                on_commit,
+            } in st.new_streams.drain(..)
+            {
                 let _ = stream.set_nonblocking(true);
                 let _ = stream.set_nodelay(true);
                 active.push(ActiveStream {
                     id,
                     stream,
-                    write_buf: Vec::new(),
+                    write_buf: initial_wire_bytes,
                     write_offset: 0,
                     last_activity: Instant::now(),
+                    on_commit,
                     dead: false,
                 });
             }
@@ -617,7 +642,9 @@ fn sse_driver_loop(
                         a.dead = true;
                         continue;
                     }
-                    if !sub.queue.is_empty() {
+                    // A streaming response commits on its initial bytes, not on unrelated
+                    // catchup or events queued while the initial write was blocked.
+                    if a.on_commit.is_none() && !sub.queue.is_empty() {
                         if a.write_offset >= a.write_buf.len() {
                             a.write_buf.clear();
                             a.write_offset = 0;
@@ -644,6 +671,7 @@ fn sse_driver_loop(
         }
 
         let now = Instant::now();
+        let mut committed = false;
         for a in &mut active {
             if a.dead {
                 dead_ids.push(a.id);
@@ -651,6 +679,7 @@ fn sse_driver_loop(
             }
             if a.write_offset >= a.write_buf.len()
                 && !a.stream.wants_write()
+                && a.on_commit.is_none()
                 && now.saturating_duration_since(a.last_activity) >= keepalive_interval
             {
                 a.write_buf.clear();
@@ -659,6 +688,14 @@ fn sse_driver_loop(
                 a.last_activity = now;
             }
             flush_active_stream(a);
+            if !a.dead
+                && a.write_offset == a.write_buf.len()
+                && !a.stream.wants_write()
+                && let Some(on_commit) = a.on_commit.take()
+            {
+                on_commit();
+                committed = true;
+            }
             if a.dead {
                 dead_ids.push(a.id);
             }
@@ -674,7 +711,9 @@ fn sse_driver_loop(
             }
         }
 
-        let poll_wait = if active.is_empty() {
+        let poll_wait = if committed {
+            Duration::ZERO
+        } else if active.is_empty() {
             Duration::from_millis(250)
         } else {
             let mut min_wait = Duration::from_millis(250);
@@ -766,242 +805,6 @@ fn sse_driver_loop(
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             for id in newly_dead {
                 st.subscribers.remove(&id);
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum JsonValue {
-    Null,
-    Bool(bool),
-    Number(String),
-    String(String),
-    Array(Vec<JsonValue>),
-    Object(Vec<(String, JsonValue)>),
-}
-
-pub fn find_json_field<'a>(entries: &'a [(String, JsonValue)], key: &str) -> Option<&'a JsonValue> {
-    entries.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
-}
-
-pub fn parse_json(raw: &str) -> Option<JsonValue> {
-    let mut parser = JsonParser {
-        bytes: raw.as_bytes(),
-        pos: 0,
-    };
-    let val = parser.parse_value(0)?;
-    parser.skip_ws();
-    if parser.pos == parser.bytes.len() {
-        Some(val)
-    } else {
-        None
-    }
-}
-
-struct JsonParser<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl JsonParser<'_> {
-    fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len()
-            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
-        {
-            self.pos += 1;
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn consume(&mut self, expected: &[u8]) -> bool {
-        if self.bytes[self.pos..].starts_with(expected) {
-            self.pos += expected.len();
-            true
-        } else {
-            false
-        }
-    }
-
-    fn parse_value(&mut self, depth: usize) -> Option<JsonValue> {
-        if depth >= MAX_JSON_DEPTH {
-            return None;
-        }
-        self.skip_ws();
-        match self.peek()? {
-            b'{' => self.parse_object(depth + 1),
-            b'[' => self.parse_array(depth + 1),
-            b'"' => self.parse_string().map(JsonValue::String),
-            b't' => self.consume(b"true").then_some(JsonValue::Bool(true)),
-            b'f' => self.consume(b"false").then_some(JsonValue::Bool(false)),
-            b'n' => self.consume(b"null").then_some(JsonValue::Null),
-            b'-' | b'0'..=b'9' => self.skip_number(),
-            _ => None,
-        }
-    }
-
-    fn skip_number(&mut self) -> Option<JsonValue> {
-        let full_start = self.pos;
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        let start = self.pos;
-        while matches!(self.peek(), Some(b'0'..=b'9')) {
-            self.pos += 1;
-        }
-        if self.pos == start {
-            return None;
-        }
-        if self.peek() == Some(b'.') {
-            self.pos += 1;
-            let fstart = self.pos;
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-            if self.pos == fstart {
-                return None;
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            let estart = self.pos;
-            while matches!(self.peek(), Some(b'0'..=b'9')) {
-                self.pos += 1;
-            }
-            if self.pos == estart {
-                return None;
-            }
-        }
-        let num_str = std::str::from_utf8(&self.bytes[full_start..self.pos])
-            .ok()?
-            .to_string();
-        Some(JsonValue::Number(num_str))
-    }
-
-    fn parse_hex4(&mut self) -> Option<u16> {
-        let hex = self.bytes.get(self.pos..self.pos + 4)?;
-        let s = std::str::from_utf8(hex).ok()?;
-        let v = u16::from_str_radix(s, 16).ok()?;
-        self.pos += 4;
-        Some(v)
-    }
-
-    fn parse_string(&mut self) -> Option<String> {
-        if self.peek()? != b'"' {
-            return None;
-        }
-        self.pos += 1;
-        let mut out = Vec::new();
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            self.pos += 1;
-            if b == b'"' {
-                return String::from_utf8(out).ok();
-            }
-            if b < 0x20 {
-                return None;
-            }
-            if b == b'\\' {
-                let esc = *self.bytes.get(self.pos)?;
-                self.pos += 1;
-                match esc {
-                    b'"' => out.push(b'"'),
-                    b'\\' => out.push(b'\\'),
-                    b'/' => out.push(b'/'),
-                    b'b' => out.push(0x08),
-                    b'f' => out.push(0x0c),
-                    b'n' => out.push(b'\n'),
-                    b'r' => out.push(b'\r'),
-                    b't' => out.push(b'\t'),
-                    b'u' => {
-                        let code = self.parse_hex4()?;
-                        let ch = if (0xD800..=0xDBFF).contains(&code) {
-                            if !self.consume(b"\\u") {
-                                return None;
-                            }
-                            let low = self.parse_hex4()?;
-                            if !(0xDC00..=0xDFFF).contains(&low) {
-                                return None;
-                            }
-                            let cp = 0x10000
-                                + ((u32::from(code) - 0xD800) << 10)
-                                + (u32::from(low) - 0xDC00);
-                            char::from_u32(cp)?
-                        } else if (0xDC00..=0xDFFF).contains(&code) {
-                            return None;
-                        } else {
-                            char::from_u32(u32::from(code))?
-                        };
-                        let mut tmp = [0u8; 4];
-                        out.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
-                    }
-                    _ => return None,
-                }
-            } else {
-                out.push(b);
-            }
-        }
-        None
-    }
-
-    fn parse_array(&mut self, depth: usize) -> Option<JsonValue> {
-        self.pos += 1; // '['
-        self.skip_ws();
-        let mut items = Vec::new();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Some(JsonValue::Array(items));
-        }
-        loop {
-            items.push(self.parse_value(depth)?);
-            self.skip_ws();
-            match self.peek()? {
-                b',' => {
-                    self.pos += 1;
-                }
-                b']' => {
-                    self.pos += 1;
-                    return Some(JsonValue::Array(items));
-                }
-                _ => return None,
-            }
-        }
-    }
-
-    fn parse_object(&mut self, depth: usize) -> Option<JsonValue> {
-        self.pos += 1; // '{'
-        self.skip_ws();
-        let mut entries = Vec::new();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Some(JsonValue::Object(entries));
-        }
-        loop {
-            self.skip_ws();
-            let k = self.parse_string()?;
-            self.skip_ws();
-            if self.peek()? != b':' {
-                return None;
-            }
-            self.pos += 1;
-            let v = self.parse_value(depth)?;
-            entries.push((k, v));
-            self.skip_ws();
-            match self.peek()? {
-                b',' => {
-                    self.pos += 1;
-                }
-                b'}' => {
-                    self.pos += 1;
-                    return Some(JsonValue::Object(entries));
-                }
-                _ => return None,
             }
         }
     }
@@ -1138,6 +941,7 @@ mod tests {
                     topics: vec!["page:alpha".to_string()],
                     last_event_id: None,
                 },
+                None,
             )
             .map_err(|_| "unexpected capacity rejection for c1")?;
 
@@ -1180,6 +984,7 @@ mod tests {
                     topics: vec!["page:beta".to_string()],
                     last_event_id: None,
                 },
+                None,
             )
             .map_err(|_| "unexpected capacity rejection for c2")?;
 
@@ -1192,6 +997,7 @@ mod tests {
                 topics: vec!["page:gamma".to_string()],
                 last_event_id: None,
             },
+            None,
         );
         assert!(cap_res.is_err(), "third client should exceed capacity=2");
 

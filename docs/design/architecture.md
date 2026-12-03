@@ -25,7 +25,7 @@ One pure-Rust executable, `mo`, compiles a whole Mo program from source to verif
 
 - **Front end (`mo-syntax`, `mo-check`, `mo-lower`, `mo-core`):** Parses `.mo` files (preserving trivia for formatting), resolves modules (including embedded `lib/` and `mo.toml` path dependencies), checks types, abilities, capabilities, exhaustiveness, and `service`/`actor`/`api` declarations, lowers everything to monomorphic **Mo Core**, and validates the Core IR.
 - **Mo Core (`formal/` + `crates/mo-core`):** The small, strict, monomorphic functional language every Mo feature lowers to. Defined and proven type-safe in Lean 4, exchanged via a lossless S-expression text format ([`formal/TEXT.md`](../../formal/TEXT.md)) so the Rust toolchain is continuously differential-tested against the Lean evaluator.
-- **Bytecode compiler (`mo-codegen`):** Runs whole-program borrow inference, inserts precise Perceus reference counting and in-place memory reuse (`RESET`/`REUSE`/`FREE_TOKEN`/`SET_FIELD`), performs reachability pruning and register recycling, and emits `MOBC` v0.3 bytecode.
+- **Bytecode compiler (`mo-codegen`):** Runs whole-program borrow inference, inserts precise Perceus reference counting and in-place memory reuse (`RESET`/`REUSE`/`FREE_TOKEN`/`SET_FIELD`), performs reachability pruning and register recycling, and emits `MOBC` v0.4 bytecode.
 - **Loader, verifier & VM (`mo-bytecode`, `mo-heap`, `mo-prim`, `mo-host`, `mo-vm`):** Loads `.bc` bytecode, verifies structural integrity, static types, ownership/leak freedom, and spec-code isolation before running, and executes in isolated per-process heaps. The VM never sees source code, syntax trees, or Core.
 
 ### Shared contracts (`crates/mo-def/defs/`)
@@ -55,8 +55,8 @@ crates/
   mo-check/     Whole-program loader (embedded lib/, lazy on_use, mo.toml), type/ability/capability/exhaustiveness/api/actor/service checker
   mo-lower/     Monomorphization, derived abilities (Order/Text/Json/Sqlite.decode), CPS/join-point lowering to Mo Core
   mo-core/      Mo Core IR, lossless v0.11 S-expression codec, metadata validator, bidirectional Core typechecker
-  mo-codegen/   Whole-program borrow inference, Perceus RC & reuse, register recycling, MOBC v0.3 emission
-  mo-bytecode/  MOBC v0.3 binary reader, writer, disassembler, structural validator, type/ownership/spec verifier
+  mo-codegen/   Whole-program borrow inference, Perceus RC & reuse, register recycling, MOBC v0.4 emission
+  mo-bytecode/  MOBC v0.4 binary reader, writer, disassembler, structural validator, type/ownership/spec verifier
   mo-heap/      Perceus reference-counted heap, Value/Cell representation, HeapBudget, insertion-ordered collections, Decimal/BigInt/Float, saved-state codec
   mo-prim/      Pure primitives: checked/wrapping/saturating math, text/bytes, Unicode 16.0, pure-Rust Crypto (sha2/hmac/aes-gcm/scrypt/subtle)
   mo-host/      Capability traits + real & fake implementations (Args, Env, Console, Files, Clock, Random, SecureRandom, Network/rustls, Sqlite/bundled rusqlite, Command/Landlock, Display)
@@ -133,7 +133,7 @@ In `mo-heap`, every value fits in a compact `Value` representation managed insid
 
 ## 6. Bytecode verification & VM (`mo-bytecode`, `mo-vm`)
 
-Every bytecode image (`MOBC` v0.3, specified in [`bytecode.md`](bytecode.md)) is validated and verified by `mo-bytecode` before `mo-vm` executes a single instruction—whether freshly compiled or loaded from a `.bc` file on disk (`mo run FILE.bc`):
+Every bytecode image (`MOBC` v0.4, specified in [`bytecode.md`](bytecode.md)) is validated and verified by `mo-bytecode` before `mo-vm` executes a single instruction—whether freshly compiled or loaded from a `.bc` file on disk (`mo run FILE.bc`):
 
 - Structural decoding and bounds checks against `limits.h`
 - Static type verification of every instruction, primitive, host operation, call, closure, and switch
@@ -162,7 +162,7 @@ All outside-world effects enter exclusively through capability objects dispatche
 
 ## 8. Services, actors, APIs & upgrades (`mo-service`, `mo-upgrade`)
 
-- **Declarative `api` servers (`mo-service/src/api_server.rs`):** Multi-worker HTTP/1.1 keep-alive and native in-worker `rustls` HTTPS server (`--bind`, `--port`, `--workers`, `--watch`, `--data`, `--tls-cert`, `--tls-key`) with strictly isolated bounded pools (idle keep-alive, SSE streams, and WebSocket sessions via `WsHub`), full RFC 6455 text/binary/fragmented/lifecycle WebSockets, typed `Api.Effect` dispatch (SSE, WebSockets, bounded `Effect.SpawnJob` worker queue), and two-phase quiescent hot-reload. Each request runs in an isolated `mo-vm` process with per-worker SQLite pooling, automatic rollback on handler stops, confined static mounts (`ETag`/`304`), OpenAPI 3.1 + `/docs`, sanitized single-line request logs, and periodic/`every start`/spawned/`arvo_jobs` background job execution.
+- **Declarative `api` servers (`mo-service/src/api_server.rs`):** Multi-worker HTTP/1.1 keep-alive and native `rustls` HTTPS server (`--bind`, `--port`, `--workers`, `--watch`, `--data`, `--tls-cert`, `--tls-key`) with strictly isolated bounded pools (idle keep-alive, SSE streams, and WebSocket sessions via `WsHub`), full RFC 6455 text/binary/fragmented/lifecycle WebSockets, typed `Api.Effect` dispatch (SSE, WebSockets, bounded `Effect.SpawnJob` worker queue), and two-phase quiescent hot-reload. Each request runs in an isolated `mo-vm` process with per-worker SQLite pooling, automatic rollback on handler stops, confined static mounts (`ETag`/`304`), OpenAPI 3.1 + `/docs`, sanitized single-line request logs, and periodic/`every start`/spawned/`arvo_jobs` background job execution.
 - **In-process `actor`s (`mo-vm/src/simulation.rs` + `mo-service`):** Serialized state machines with private state, periodic timers, and cross-heap message copying via the saved-state codec so caller and actor heaps never share mutable state.
 - **Durable MCP `service`s (`mo-service`):** Single-writer state machine persisted to SQLite (`service.sqlite`) with snapshots and recovery logs (`docs/design/saved-state.md`). HTTP policy, JSON-RPC validation, wire encoding, and operator-view rendering run in embedded Mo modules (`runtime/*.mo`). Public HTTP exposes only declared service tools; `--admin-socket PATH` (mode `0600`) exposes the nine read-only operator views (`mo-overview`, `mo-state`, `mo-mailbox`, `mo-timers`, `mo-memory`, `mo-supervisor`, `mo-log`, `mo-export`, `mo-failures`) and three upgrade tools (`mo-upgrade-open`, `mo-upgrade-page`, `mo-upgrade-commit`).
 - **Offline diagnosis & diffs (`mo-upgrade`):**

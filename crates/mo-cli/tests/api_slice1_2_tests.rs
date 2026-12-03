@@ -276,6 +276,29 @@ fn extract_json_uint(raw: &str, field: &str) -> Result<usize, Box<dyn Error>> {
     Ok(digits.parse()?)
 }
 
+fn wait_for_writes(
+    child: &mut Child,
+    committed: &AtomicU64,
+    failed: &AtomicBool,
+    target: u64,
+) -> Result<(), Box<dyn Error>> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while committed.load(Ordering::Relaxed) < target {
+        if let Some(status) = child.try_wait()? {
+            return Err(format!("server exited before {target} writes: {status}").into());
+        }
+        if failed.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            return Err(format!(
+                "wanted {target} writes, saw {}",
+                committed.load(Ordering::Relaxed)
+            )
+            .into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
 #[test]
 fn hot_reload_quiesces_adopts_migrates_and_rolls_back_without_lost_writes()
 -> Result<(), Box<dyn Error>> {
@@ -380,6 +403,11 @@ end
         .args(["--data"])
         .arg(&watch_data)
         .args(["--port", "0", "--workers", "2", "--watch"])
+        .args(if cfg!(target_os = "linux") {
+            None
+        } else {
+            Some("--unconfined")
+        })
         .args(["--ready-file"])
         .arg(&watch_ready)
         .stdout(Stdio::null())
@@ -411,9 +439,7 @@ end
             }
         }));
     }
-    while w_commits.load(Ordering::Relaxed) < 15 {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_writes(&mut watch_guard.child, &w_commits, &w_err, 15)?;
     let watch_tmp = watch_src.join("main.mo.tmp");
     let main_v1b = main_v1.replace("  \"v1\"", "  \"v1b\"");
     fs::write(&watch_tmp, &main_v1b)?;
@@ -426,7 +452,8 @@ end
         }
         assert!(
             Instant::now() < watch_deadline,
-            "--watch did not hot-reload to v1b"
+            "--watch did not hot-reload to v1b: {}",
+            fs::read_to_string(&watch_err_log).unwrap_or_default()
         );
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -458,6 +485,11 @@ end
         .args(["--data"])
         .arg(&data)
         .args(["--port", "0", "--workers", "4"])
+        .args(if cfg!(target_os = "linux") {
+            None
+        } else {
+            Some("--unconfined")
+        })
         .args(["--ready-file"])
         .arg(&ready_file)
         .args(["--admin-socket"])
@@ -494,9 +526,7 @@ end
     }
 
     // Let concurrent load establish active writes before Phase B hot-reload.
-    while committed.load(Ordering::Relaxed) < 25 {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_writes(&mut guard.child, &committed, &worker_err, 25)?;
 
     // 1. Explicit --admin-socket POST /reload (with `every start` job + direct actor adoption)
     let tmp_main = v1_dir.join("main.mo.tmp");
@@ -537,6 +567,10 @@ end
     );
     assert!(bad_body.contains("\"ok\":false"), "{bad_body}");
     assert!(bad_body.contains("bad start hook"), "{bad_body}");
+    let (status, _, counts) = http_raw(port, "GET", "/counts", &[], None)?;
+    assert_eq!(status, 200);
+    let counts = String::from_utf8(counts)?;
+    assert!(counts.ends_with(":booted-v2\""), "{counts}");
 
     // 3. Live `mo push --migrate` changing `DiskState` schema (`UpgradeOld`) under concurrent load.
     let disk_v3 = r##"module DiskMod
@@ -591,9 +625,7 @@ end
     assert!(push_out.contains("\"status\":\"accepted\""), "{push_out}");
 
     let before_stop = committed.load(Ordering::Relaxed);
-    while committed.load(Ordering::Relaxed) < before_stop + 20 {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    wait_for_writes(&mut guard.child, &committed, &worker_err, before_stop + 20)?;
     running.store(false, Ordering::Relaxed);
     for h in load_threads {
         h.join().map_err(|_| "load thread panicked")?;
@@ -893,7 +925,7 @@ end
     );
     drop(overflow_ws);
 
-    // 2. While 256 WebSockets stay open, burst 300 HTTP keep-alive connections (exceeding 256
+    // 2. While 256 WebSockets stay open, open 270 HTTP keep-alive connections (exceeding 256
     // keep-alive pool cap) and confirm zero WS evictions and zero worker starvation.
     let mut parked_http = Vec::new();
     for i in 0..270 {
@@ -904,17 +936,15 @@ end
         let (st, _, body) = read_http_head_and_body(&mut s)?;
         assert_eq!(st, 200, "http burst #{i} failed while 256 WS open");
         assert_eq!(body, b"\"ok\"");
-        if parked_http.len() < 32 {
-            parked_http.push(s);
-        }
+        parked_http.push(s);
     }
     // Verify a parked keep-alive socket still accepts a second HTTP request!
     write!(
-        parked_http[0],
+        parked_http[269],
         "GET /ping HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
     )?;
-    parked_http[0].flush()?;
-    let (ka_st, _, ka_body) = read_http_head_and_body(&mut parked_http[0])?;
+    parked_http[269].flush()?;
+    let (ka_st, _, ka_body) = read_http_head_and_body(&mut parked_http[269])?;
     assert_eq!(ka_st, 200);
     assert_eq!(ka_body, b"\"ok\"");
     drop(parked_http);
@@ -1152,7 +1182,7 @@ end
     ws_send_frame(&mut wss, 0x88, &1001u16.to_be_bytes())?;
     assert_eq!(
         ws_read_frame(&mut wss)?,
-        (0x88, 1000u16.to_be_bytes().to_vec())
+        (0x88, 1001u16.to_be_bytes().to_vec())
     );
     drop(wss);
 

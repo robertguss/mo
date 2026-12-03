@@ -1334,10 +1334,15 @@ non-generic, non-overloaded local `fn` or imported `Module.fn` taking `payload:
 Bytes`, `payload: Json`, or a concrete typed `payload: T` where `T` has `Json`
 first, followed by any declared `Sqlite.Database`, `actor` or capability
 parameters in any order, and returning `Unit` or `Result(Unit, E)` where `E` has
-`Text` (E0108). An unscheduled `job "name" handler` may also be triggered
+`Text` (E0108). `every start` and periodic jobs must accept `Bytes` or `Json`,
+since they receive the encoded JSON value `null`. An unscheduled `job "name" handler` may also be triggered
 asynchronously after a response commits via `res.with_job(name, payload)` or
 `res.with_job_json(name, value)` (`Api.Effect.SpawnJob`, queued up to 256
-pending spawns in `mo serve`).
+pending spawns in `mo serve`). Committed 2xx and 3xx responses and successful
+WebSocket upgrades can spawn jobs. Pending spawns are not durable; if the API
+generation changes before a job starts, `mo serve` drops it and logs the reason.
+Applications that need a durable queue can call `Arvo.Jobs.drain_once`
+from their own worker or periodic job; `mo serve` does not drain it automatically.
 
 A route returns `Api.Response`, `Unit` (status `204`), a `Json` value (status
 `200`), or `Result` of one of those and either `Api.Response` or a concrete
@@ -1357,9 +1362,11 @@ loads new code, before that code answers a request. The jobs run in the order
 written, each with the payload `Json.Null`. If one returns `Error` or stops,
 the jobs after it don't run: `mo serve` reports the job and its reason and exits
 with status 1 without listening, and a server that is already running keeps the
-code it has. The code a server is replacing still answers requests while the new
-code's jobs run. Because the job runs at every start, it leaves alone what an
-earlier run already did (`CREATE TABLE IF NOT EXISTS`). `ApiTest.start` and
+code it has. The old code still answers requests while the new code compiles. Dispatch
+pauses before the new code's start jobs run and resumes at activation or refusal. For an API with durable actors, checked startup (`--upgrade`
+or `--adopt`) refuses `every start` jobs before activation; use a live push
+instead. Because the job runs at every start, it leaves alone what an earlier
+run already did (`CREATE TABLE IF NOT EXISTS`). `ApiTest.start` and
 `ApiTest.send` run these jobs first, against the fakes the test passed. When one
 fails there, every request answers status `500` with the text `job NAME failed
 at start: REASON`. `ApiTest.run_job` runs only the job it names.
@@ -1380,17 +1387,21 @@ order written, the first outermost, and those of an enclosing block run outside
 those of a scope. No wrapper runs for a static file, `/openapi.json`, `/docs`, a
 CORS preflight, a `404` or a `405`.
 
-A `get` route accepts a WebSocket by returning `Api.websocket(topics, to)` or `Api.websocket_with(topics, to, on_connect, on_close)` (or chaining `.with_ws_connect(path)` / `.with_ws_close(path)`). `mo serve` then completes the WebSocket handshake of RFC 6455 when the request asked for one and answers `426` when it did not; any other response of the handler, such as a `403`, is sent as it is. When `on_connect` is set, opening the socket dispatches a `POST` request to `on_connect` with the sanitized upgrade headers and an empty body (sending any non-empty response body back as a message, or closing with `1011` on status `>= 500`). Each text or binary message the client sends (including fragmented continuation frames) runs as a `POST` request to `to`, a path that may carry a query: the message is the body, the headers are those of the request that opened the socket without the upgrade headers and with `Content-Type: text/plain; charset=utf-8` for text frames or `Content-Type: application/octet-stream` for binary frames, and the wrappers, `auth` and parameter checks of that route apply. A non-empty response body goes back to that client as one WebSocket frame (`OP_BINARY` when `Content-Type` is `application/octet-stream`, and `OP_TEXT` otherwise). When `on_close` is set, closing the socket dispatches a `POST` request to `on_close` with `Content-Type: application/json` and body `{"code": <code>}`. The socket also receives the data of every event published to one of `topics` with `with_sse_publish`, one text message for each event, without the event's name. A message holds at most 65,536 bytes in either direction: `mo serve` closes the socket with code `1009` after a longer message, `1011` after a longer response, `1007` after invalid UTF-8 in a text message, `1003` after an unsupported opcode and `1002` after a frame that breaks the protocol. It sends a ping every 15 seconds and closes a socket that has sent nothing, not even the pong, for 45 seconds. A request for a WebSocket that carries an `Origin` header is answered `403` before a handler runs, unless that origin names the host in the request's `Host` header or is the origin the `cors` clause allows. `mo serve` isolates connection pools so up to 256 idle keep-alive connections, up to 256 server-sent event streams, and up to 256 WebSockets may be open independently (`503` when SSE or WebSocket capacity is full). A socket stays open across a reload and its next message runs the new code. In `mo test`, `ApiTest.send` returns the `101` response with its `WebSocketUpgrade` effect, and messages and hooks are tested as the `POST` requests they become.
+A `get` route accepts a WebSocket by returning `Api.websocket(topics, to)` or `Api.websocket_with(topics, to, on_connect, on_close)` (or chaining `.with_ws_connect(path)` / `.with_ws_close(path)`). `mo serve` then completes the WebSocket handshake of RFC 6455 when the request asked for one and answers `426` when it did not; any other response of the handler, such as a `403`, is sent as it is. When `on_connect` is set, opening the socket dispatches a `POST` request to `on_connect` with the sanitized upgrade headers and an empty body (sending any non-empty response body back as a message, or closing with `1011` on status `>= 500`). Each text or binary message the client sends (including fragmented continuation frames) runs as a `POST` request to `to`, a path that may carry a query: the message is the body, the headers are those of the request that opened the socket without the upgrade headers and with `Content-Type: text/plain; charset=utf-8` for text frames or `Content-Type: application/octet-stream` for binary frames, and the wrappers, `auth` and parameter checks of that route apply. A non-empty response body goes back to that client as one WebSocket frame (`OP_BINARY` when `Content-Type` is `application/octet-stream` or the body is not valid UTF-8, and `OP_TEXT` otherwise). When `on_close` is set, closing the socket dispatches a `POST` request to `on_close` with `Content-Type: application/json` and body `{"code": <code>}`. The socket also receives the data of every event published to one of `topics` with `with_sse_publish`, one text message for each event, without the event's name. A message holds at most 65,536 bytes in either direction: `mo serve` closes the socket with code `1009` after a longer message, `1011` after a longer response, `1007` after invalid UTF-8 in a text message, `1003` after an unsupported opcode and `1002` after a frame that breaks the protocol. It sends a ping every 15 seconds and closes a socket that has sent nothing, not even the pong, for 45 seconds. A request for a WebSocket that carries an `Origin` header is answered `403` before a handler runs, unless that origin names the host in the request's `Host` header or is the origin the `cors` clause allows. `mo serve` isolates connection pools so up to 256 idle keep-alive connections, up to 256 server-sent event streams, and up to 256 WebSockets may be open independently (`503` when SSE or WebSocket capacity is full). A socket stays open across a reload and its next message runs the new code. In `mo test`, `ApiTest.send` returns the `101` response with its `WebSocketUpgrade` effect, and messages and hooks are tested as the `POST` requests they become.
 
 An `mcp "/path" ... end` block inside `api` or `scope` serves MCP Streamable HTTP
 (`"2025-06-18"`) on `POST` (requiring `Accept: application/json, text/event-stream`
-and returning `Mcp-Session-Id` on `initialize`), `GET` SSE notifications, and
-`DELETE` session termination under a 10 MiB request-body limit (`413` above it)
-and up to 64 workers, wrapped by enclosing `api`/`scope` `wrap` middleware and
-`auth`. Each entry has the form `[tool] ["wire_name"] target`: either
+and returning `Mcp-Session-Id` on `initialize`) and `DELETE` session termination.
+Public `api` endpoints do not offer a GET notification stream (`405`). Standalone
+durable actor and Unix admin MCP can stream tool changes. The public endpoint
+matches its literal path, enforces a 10 MiB body limit (`413` above it), checks
+`Host` against the listener and `--allow-host`, and accepts a browser `Origin`
+only for that host or an explicitly configured origin. Enclosing `api`/`scope`
+`wrap` middleware applies. Each entry has the form `[tool] ["wire_name"] target`: either
 `ActorType.call_name`, which resolves the unique `actor` binding of `ActorType`
 on the `api`, derives MCP `inputSchema`, `outputSchema`, and doc-comment
-`description`, and marks `annotations.readOnlyHint = true` when the actor call
+`description`, requires authentication if the API declares `auth`, and marks
+`annotations.readOnlyHint = true` when the actor call
 returns `Reply` or read-only `Result(Reply, E)` rather than `(State, Reply)` or
 `Result((State, Reply), E)`; or a local `fn` or `Module.fn` handler accepting
 typed JSON parameters plus any `api` dependency-injected parameters
@@ -1862,10 +1873,19 @@ first, and its other holders keep the old value.
 Each command is given the file of the program's main module; `mo check` and `mo
 test` also accept a library module. `mo check [--emit=core|bytecode|symbols] FILE`
 reports the program's errors or emits lowered Mo Core, disassembled bytecode, or
-a compiler-exact symbol/call/test JSON index, `mo run [--sandbox [--read-only]
-[--allow-hosts HOSTS] [--timeout SECONDS] [--max-work N] [--json]] [--record PATH]
-[--root DIR] [--state-dir DIR] FILE [ARGS...]` runs a `.mo` program or compiled `.bc`
-file with the arguments after the file's name (granting `DIR`, `.` by default, as the starting folder for `Files`, `ReadFiles` and `Command`, and for `Sqlite` unless `--state-dir` names another folder, or running under fail-closed `--sandbox` capability and OS limits), and `mo test FILE` checks its examples,
+a compiler-exact symbol/call/test JSON index after those checks pass. With
+`--emit=symbols --json`, success still writes one index object; a check failure
+writes the usual diagnostic record stream. `--emit=symbols` cannot be combined
+with `--upgrade-from`.
+`mo run [--record PATH] [--root DIR] [--state-dir DIR] FILE [ARGS...]` runs a
+`.mo` program or compiled `.bc` file with the arguments after the file's name.
+`DIR` (default `.`) is the starting folder for `Files`, `ReadFiles`, `Command`
+and `Sqlite`, unless `--state-dir` names another folder for `Sqlite`.
+`mo run --sandbox [--root DIR] [--read-only] [--allow-hosts HOSTS]
+[--timeout SECONDS] [--max-work N] [--json] FILE.mo [ARGS...]` runs source under
+fail-closed capability and OS limits. It does not take `--record`,
+`--state-dir` or `--inspect-socket`.
+`mo test FILE` checks its examples,
 promises and tests. `mo diff [OLD] NEW` compares `NEW` against `OLD`, or against
 Git `HEAD` when `OLD` is omitted: it reports authority changes (capability
 parameters and literal `within`, `read_only`, `allow_hosts` and `allow_programs` narrowings),
@@ -1873,18 +1893,16 @@ exposed signature, `api` route, `mcp` endpoint and `cors`, and actor call change
 `OLD`'s promises, actor promises and examples against `NEW`, exiting 1 when
 authority expands or a contract fails or stops. `mo emit FILE -o OUT` checks the program as `mo check` does
 and writes its bytecode to `OUT`; `-o` is required, and a library module has no
-main to emit (E0079). `mo install FILE [--name NAME] [--bin-dir DIR] [--root DIR] [--state-dir DIR]` compiles a main program to verified bytecode and installs an executable launcher in `DIR` (`~/.local/bin` by default). `mo serve FILE --port N --data DIR [--allow-host NAME]
-[`FILE` | (`--data DIR` alone to restart recorded state)] [--actor NAME] --port N [--bind HOST] [--workers N] [--watch] --data DIR [--allow-host NAME] [--admin-socket PATH] [--ready-file PATH] [--upgrade [--migrate Module.fn] | --adopt]` runs an `api` server and/or `durable actor` program (sections 11.5, 11.6 and 11.7; `--actor NAME` selects a durable actor store when more than one exists, storing one durable actor at `<data>/service.sqlite` and multiple at `<data>/actors/<Name>.sqlite`)
+main to emit (E0079). `mo install FILE [--name NAME] [--bin-dir DIR] [--root DIR] [--state-dir DIR]` compiles a main program to verified bytecode and installs an executable launcher in `DIR` (`~/.local/bin` by default). `mo serve [FILE] --port N --data DIR [--actor NAME] [--bind HOST] [--workers N] [--watch] [--allow-host NAME] [--admin-socket PATH] [--ready-file PATH] [--upgrade [--migrate Module.fn] | --adopt]` runs a `durable actor` program, with or without an `api` block (sections 11.5, 11.6 and 11.7; omit `FILE` to restart recorded state; `--actor NAME` selects a durable actor store when more than one exists, storing one durable actor at `<data>/service.sqlite` and multiple at `<data>/actors/<Name>.sqlite`)
 on 127.0.0.1, with its saved state in the folder `DIR`, which must exist;
 `--allow-host` also accepts requests that give `NAME` as their host, as a proxy
 in front of it does, and `mo serve FILE [--port N] [--bind HOST] [--workers N]
 [--watch] [--data DIR] [--ready-file PATH] [--tls-cert FILE --tls-key FILE] [--inspector] [--record DIR]` runs an `api` server `FILE` declares (section 11.6)
-over concurrent HTTP/1.1 keep-alive or native in-worker `rustls` TLS 1.2/1.3 HTTPS when `--tls-cert` and `--tls-key` are given (defaulting to `127.0.0.1`, `8` workers
-from `1` to `64`, the `api` block's `port` or an ephemeral OS port when `--port 0` is given, and `.` for `--data`; `--ready-file PATH` atomically writes JSON with `url`, `port`, `pid`, `data_dir` and `started_at` once the listener is bound and ready; `--inspector` serves the local `/__mo` dashboard and refuses non-loopback `--bind` addresses and non-loopback `Host` headers; handshake timeouts exceed 10 seconds close connections, and isolated pools bound idle keep-alive connections, SSE streams, and WebSockets to 256 each), logging
+over concurrent HTTP/1.1 keep-alive or native `rustls` TLS 1.2/1.3 HTTPS when `--tls-cert` and `--tls-key` are given (defaulting to `127.0.0.1`, `8` workers
+from `1` to `64`, the `api` block's `port` or an ephemeral OS port when `--port 0` is given, and `.` for `--data`; `--ready-file PATH` atomically writes JSON with `url`, `port`, `pid`, `data_dir` and `started_at` once the listener is bound and ready; `--inspector` serves the local `/__mo` dashboard and refuses non-loopback `--bind` addresses and non-loopback `Host` headers; handshakes that exceed 10 seconds are closed, and isolated pools bound idle keep-alive connections, SSE streams, and WebSockets to 256 each), logging
 sanitized request lines, pooling per-worker SQLite connections with automatic
 rollback on defect, running declared `api` background jobs (periodic `every`
-ticks, `every start` hooks, bounded `Effect.SpawnJob` spawns up to 256 queued jobs, and durable `arvo_jobs` queue rows with exponential-backoff retry and
-stale-lock recovery), reloading changed `.mo` modules and
+ticks, `every start` hooks, bounded `Effect.SpawnJob` spawns up to 256 queued jobs with up to 256 KiB per payload and 1 MiB per response), reloading changed `.mo` modules and
 `mo.toml` path dependencies across a two-phase quiescent swap under `--watch`, and
 isolating each request so a handler bug logs a failure and answers status `500`
 without stopping the server. Public HTTP exposes the `api` block's routes,
@@ -1973,14 +1991,16 @@ result they report holds, 1 when it does not or they refuse, and 2 for a mistake
 in the command; `mo query` exits 70 when its function stops with a bug
 (section 13.2).
 
-`mo check --json`, `mo test --json`, `mo diff --json`, `mo run --sandbox --json`, and `--json` on `mo
-replay`, `mo rewind`, `mo query`, `mo push`, `mo rehearse` and `mo history` write one JSON object per line to standard
+`mo check --json`, `mo test --json`, `mo diff --json`, and `--json` on
+`mo replay`, `mo query` and `mo history` write one JSON object per line to standard
 output: first the format's version, then one for each error and for each
 example, promise and test run or each outcome reported (including `mutant_killed`, `mutant_survived` and `mutant_summary` on `mo test --json --mutants`, and `strength_case` and `strength_summary` on `mo test --json --strength DIR`), and last the totals and
 the exit status. Within a major version of the format, every field keeps its
 name, type and meaning, and an error's code keeps its meaning; new fields and
 new kinds of object may be added, so a reader skips what it doesn't know. A
-message's wording may change.
+message's wording may change. With `--json`, `mo run --sandbox`, `mo rewind`,
+`mo push` and `mo rehearse` emit a single report or state object rather than
+a version-and-totals stream.
 
 ## 14. The core library
 
@@ -2020,7 +2040,7 @@ the number the float's text form writes, rounded to 18 places with ties to
 even, so `0.1.to_decimal` is `Some(0.1)`, and `None` for not-a-number, the
 infinities and anything beyond `Decimal`'s range; `to_text : Text`.
 
-**Text**: `byte_count : Int`, `char_count : Int`, `empty? : Bool`,
+**[Text](../../lib/text.mo)**: `byte_count : Int`, `char_count : Int`, `empty? : Bool`,
 `chars : List(Char)`, `bytes : Bytes`. `lines : List(Text)`: split where `\n`
 or `\r\n` ends a line, without the line endings; `""` has none, a final line
 break doesn't start another line, and a `\r` alone stays in its line.
@@ -2081,9 +2101,9 @@ compares the `len` bytes starting at `offset` against `other` in unsigned byte
 order without allocating a slice, giving `None` when `offset < 0`, `len < 0`,
 or `offset + len` exceeds `size`.
 
-**BytesBuilder** is a small library module for appending byte, text, integer and floating-point encodings to a buffer, then `build`ing immutable `Bytes`; its operations are ordinary Mo code over `Bytes.concat`.
+**[BytesBuilder](../../lib/bytes-builder.mo)** is a small library module for appending byte, text, integer and floating-point encodings to a buffer, then `build`ing immutable `Bytes`; its operations are ordinary Mo code over `Bytes.concat`.
 
-**List(T)**: `size : Int`, `empty? : Bool`. `get(i: Int)`, `first` and
+**[List](../../lib/list.mo)(T)**: `size : Int`, `empty? : Bool`. `get(i: Int)`, `first` and
 `last : Option(T)`; `get` gives `None` for a position below 0 or past the end.
 `append(x: T)`, `prepend(x: T)`, `concat(other: List(T))`, `reverse`,
 `take(n: Int)` and `drop(n: Int)`, all `: List(T)`; `n` is at least 0, and
@@ -2106,7 +2126,7 @@ empty list). On a `List(Text)`,
 which a key given more than once gets its last value and keeps its first
 place, as with `set`.
 
-**Map(K, V)**: `size : Int`, `empty? : Bool`, `get(key: K) : Option(V)`,
+**[Map](../../lib/map.mo)(K, V)**: `size : Int`, `empty? : Bool`, `get(key: K) : Option(V)`,
 `has?(key: K) : Bool`, `set(key: K, value: V)`, `remove(key: K)` and
 `update(key: K, default: V, f: fn(V) : V)`, all `: Map(K, V)`; `update` sets
 the key to `f` of its value, or of `default` when it has none.
@@ -2114,20 +2134,20 @@ the key to `f` of its value, or of `default` when it has none.
 `keys : List(K)`, `values : List(V)` and `entries : List((K, V))`, in insertion
 order.
 
-**Set(T)**: `size : Int`, `empty? : Bool`, `has?(x: T) : Bool`; `add(x: T)`,
+**[Set](../../lib/set.mo)(T)**: `size : Int`, `empty? : Bool`, `has?(x: T) : Bool`; `add(x: T)`,
 `remove(x: T)`, `union(other: Set(T))`, `intersection(other: Set(T))` and
 `difference(other: Set(T))`, all `: Set(T)`; `to_list : List(T)`. `Set.empty`
 is a constant: the empty set.
 
 **Range**: `for` loops over it; `to_list : List(Int)`, `contains?(n: Int) : Bool`.
 
-**Option(T)**: `x or default` (an operator) gives a `T`;
+**[Option](../../lib/option.mo)(T)**: `x or default` (an operator) gives a `T`;
 `or_fail(e: E) : Result(T, E)`; `map(f: fn(T) : U) : Option(U)`.
 
-**Result(T, E)**: `map(f: fn(T) : U) : Result(U, E)`,
+**[Result](../../lib/result.mo)(T, E)**: `map(f: fn(T) : U) : Result(U, E)`,
 `map_error(f: fn(E) : F) : Result(T, F)`.
 
-**Time**: `checked_add(d: Duration) : Option(Time)`, `to_text : Text`, and the
+**[Time](../../lib/time.mo)**: `checked_add(d: Duration) : Option(Time)`, `to_text : Text`, and the
 operators of section 3.9. `to_text` writes RFC 3339 in UTC, with `Z`, and a
 fraction of a second only when there is one, as short as it can be:
 `2026-10-12T02:15:00Z`, `2026-10-12T02:15:00.5Z`.
@@ -2153,7 +2173,7 @@ bytes `a`, FF, FE, `b` read as `a`, two U+FFFD, `b`. A fake also has `printed` a
 outside tests, examples and promises is an error (section 12.4).
 `Console.fake() : Console`, `Console.fake_input(lines: List(Text)) : Console`.
 
-**Files**: `read_text(path: Text) : Result(Text, FileError)`,
+**[Files](../../lib/files.mo)**: `read_text(path: Text) : Result(Text, FileError)`,
 `read_bytes(path: Text) : Result(Bytes, FileError)`,
 `write_text(path: Text, text: Text)` (replaces the whole file),
 `write_bytes(path: Text, data: Bytes)` (replaces or creates the file with raw
@@ -2208,7 +2228,7 @@ directly inside a folder, each subfolder once. Files that make one path both a
 file and a folder, as `{"a": "x", "a/b": "y"}` do, are a bug (13.2).
 So are keys that aren't plain relative paths, such as `"/a"`, `"./a"`, `"a/"`, `"a//b"` or
 paths containing NUL.
-**ReadFiles** has `read_text`,
+**[ReadFiles](../../lib/read-files.mo)** has `read_text`,
 `read_bytes`, `open` (opening an existing confined regular file read-only as a `Files.File`, giving `Error(NotFound(path: path))` if missing), `list`, `entries`, `walk`, `exists?` and `within`. Paths are relative and use `/`; `"."` is the capability's own
 folder, and no path can leave it. Given a path that contains NUL or would leave
 the folder, such as `"../a.txt"`, reading, writing, removing and listing give
@@ -2224,7 +2244,7 @@ gives `Error(Failed(path: path, reason: "not a folder"))`, and reading, writing,
 appending to or removing a folder gives
 `Error(Failed(path: path, reason: "is a folder"))`.
 
-**FileError**: `NotFound(path: Text)`, `NotAllowed(path: Text)`,
+**[FileError](../../lib/file-error.mo)**: `NotFound(path: Text)`, `NotAllowed(path: Text)`,
 `NotText(path: Text)`, when `read_text` finds a file that isn't valid UTF-8,
 and `Failed(path: Text, reason: Text)`. Its text forms are
 `PATH: no such file`, `PATH: not allowed`, `PATH: not text` and
@@ -2242,7 +2262,7 @@ CSPRNG, failing closed on error; `SecureRandom.seeded(seed: Int) : SecureRandom`
 makes a deterministic fake in tests, examples and promises. **Args** and
 **Env** fakes: `Args.of(list: List(Text))`, `Env.of(map: Map(Text, Text))`.
 
-**Network**:
+**[Network](../../lib/network.mo)**:
 `connect(host: Text, port: Int, within: Duration) : Result(Connection, NetworkError)`
 looks `host` up and opens an unencrypted TCP connection to `port`.
 `connect_secure(host: Text, port: Int, within: Duration) : Result(Connection, NetworkError)`
@@ -2318,7 +2338,7 @@ test "a fake network answers the request it holds"
 end
 ```
 
-**Json**, with `use Json`: `Json.parse(text: Text) : Result(Json, JsonError)`
+**[Json](../../lib/json.mo)**, with `use Json`: `Json.parse(text: Text) : Result(Json, JsonError)`
 reads JSON as RFC 8259 defines it, into this type:
 
 <!-- mo-example: fragment -->
@@ -2365,7 +2385,7 @@ the `Bool` or the array's items at a path. Every lookup gives `None` when the
 path is absent or the value has another kind, and `int_at` also when the number
 isn't a whole number that fits an `Int`. None of them stops the program.
 
-**Http**, with `use Http`, is an HTTP/1.1 client over a `Network`. A program
+**[Http](../../lib/http.mo)**, with `use Http`, is an HTTP/1.1 client over a `Network`. A program
 builds a `Request` a step at a time and sends it, and gets a `Response`:
 
 <!-- mo-example: fragment -->
@@ -2491,7 +2511,7 @@ test "a fake network answers an API call"
 end
 ```
 
-**Unicode16**, following Unicode 16.0: `graphemes(text: Text) : List(Text)`,
+**[Unicode16](../../lib/unicode16.mo)**, following Unicode 16.0: `graphemes(text: Text) : List(Text)`,
 `display_width(text: Text) : Int`, and `normalize_nfc`, `lowercase` and
 `uppercase(text: Text) : Text`. `letter?(c: Char) : Bool` tests General_Category
 L (`Lu`, `Ll`, `Lt`, `Lm`, `Lo`); `digit?(c: Char) : Bool` tests General_Category
@@ -2506,7 +2526,7 @@ characters; and 1 otherwise, ambiguous characters and a lone flag letter
 included. A later runtime adds `Unicode17` beside it, so what a program computes
 changes only when its `use` line does.
 
-**Sqlite**: `open(path: Text) : Result(Sqlite.Database, SqliteError)` opens or
+**[Sqlite](../../lib/sqlite.mo)**: `open(path: Text) : Result(Sqlite.Database, SqliteError)` opens or
 creates a SQLite database at `path` inside the capability's folder (an existing
 non-database file gives `Error(Sqlite.SqlFailed(message: ...))`, while an empty
 file counts as a new database), checking paths by `Files`'s rules and checking
@@ -2567,9 +2587,9 @@ test "a fake sqlite database shares state across opens"
 end
 ```
 
-**Api**, with `use Api` (loaded automatically for modules declaring `api`), defines `Request(method: Text, path: Text, query: List((Text, Text)), headers: List((Text, Text)), body: Bytes)`, `Effect` (`SseSubscribe(topics: List(Text), last_event_id: Option(Text))`, `SsePublishEffect(topic: Text, event: Option(Text), data: Text)`, `SseRelayEffect(spec: SseRelay)`, `WebSocketUpgrade(topics: List(Text), to: Text, on_connect: Option(Text), on_close: Option(Text))`, and `SpawnJob(name: Text, payload: Bytes)`), and `Response(status: Int, headers: List((Text, Text)), body: Bytes, effects: List(Effect))` for section 11.6's HTTP servers and `ApiTest.send`. `Api.request(method: Text, target: Text)` and `Api.get`, `Api.post`, `Api.put`, `Api.patch` and `Api.delete(target: Text)` split `target` at `?` into a normalized path and percent-decoded query list; `with_header(name: Text, value: Text)`, `add_header(name: Text, value: Text)`, `with_bearer(token: Text)`, `with_query(name: Text, value: Text)`, `with_json(value: T)` (where `T: Json`), `with_text(body: Text)` and `with_bytes(body: Bytes, content_type: Text)` build requests; and `header(name: Text) : Option(Text)`, `headers_named(name: Text) : List(Text)`, `bearer_token : Option(Text)`, `query_param(name: Text) : Option(Text)` and `text : Option(Text)` inspect them. `Api.response(status: Int, headers: List((Text, Text)), body: Bytes)`, `Api.json_response(status: Int, value: T)` (where `T: Json`), `Api.text_response(status: Int, body: Text)`, `Api.html_response(status: Int, html: Text)`, `Api.no_content()`, `Api.redirect(location: Text)` (`302`), `Api.redirect_see_other(location: Text)` (`303`), `Api.redirect_with(status: Int, location: Text)` (`301`, `302`, `303`, `307` or `308`), `Api.sse_response(events: List((Option(Text), Text)))`, `Api.sse_stream(topics: List(Text), initial: List((Option(Text), Text)))`, `Api.sse_stream_with(topics: List(Text), last_event_id: Option(Text), retry_ms: Int, initial: List((Option(Text), Text)))`, `Api.with_sse_relay(res: Api.Response, net: Network, relay: Api.SseRelay) : Api.Response`, `Api.sse_relay_stream(net: Network, initial_events: List((Option(Text), Text)), relay: Api.SseRelay) : Api.Response` (the relay helpers require a `Network` capability and enforce its `allow_hosts` allowlist before attaching `SseRelayEffect`), `Api.websocket(topics: List(Text), to: Text)` and `Api.websocket_with(topics: List(Text), to: Text, on_connect: Option(Text), on_close: Option(Text))` build responses, and a response has `with_header(name: Text, value: Text)`, `add_header(name: Text, value: Text)`, `with_ws_connect(path: Text)`, `with_ws_close(path: Text)`, `with_job(name: Text, payload: Bytes)`, `with_job_json(name: Text, payload: T)` (where `T: Json`), `ok? : Bool`, `header(name: Text) : Option(Text)`, `headers_named(name: Text) : List(Text)`, `sse_subscribe_topics : List(Text)`, `sse_published_events : List(SsePublish)`, `sse_relay_spec : Option(SseRelay)`, `spawned_jobs : List((Text, Bytes))`, `text : Text` and `json : Result(Json, Json.JsonError)`. In tests, examples and promises, `ApiTest.start(Module, ...caps) : ApiTest.App` starts an opaque test capability handle for `Module`'s `api` block (synthesizing empty fakes for omitted capabilities and sharing those fake capabilities across copies and helpers), with `app.send(req: Api.Request) : Api.Response`, `app.run_job(name: Text, payload: T) : Result(Unit, Text)` (accepting `Bytes` or `Json`), `app.mcp_call(path: Text, tool: Text, args: Json) : Api.Response` (`ApiTest.mcp_call(app, path, tool, args)`), `app.routes() : List(ApiTest.RouteSpec)` (`RouteSpec(method: Text, path_template: Text, auth_mode: Text, has_json_body?: Bool, job_names: List(Text))`) and `app.openapi_json() : Text`.
+**[Api](../../lib/api.mo)**, with `use Api` (loaded automatically for modules declaring `api`), defines `Request(method: Text, path: Text, query: List((Text, Text)), headers: List((Text, Text)), body: Bytes)`, `Effect` (`SseSubscribe(topics: List(Text), last_event_id: Option(Text))`, `SsePublishEffect(topic: Text, event: Option(Text), data: Text)`, `SseRelayEffect(spec: SseRelay)`, `WebSocketUpgrade(topics: List(Text), to: Text, on_connect: Option(Text), on_close: Option(Text))`, and `SpawnJob(name: Text, payload: Bytes)`), and `Response(status: Int, headers: List((Text, Text)), body: Bytes, effects: List(Effect))` for section 11.6's HTTP servers and `ApiTest.send`. `Api.request(method: Text, target: Text)` and `Api.get`, `Api.post`, `Api.put`, `Api.patch` and `Api.delete(target: Text)` split `target` at `?` into a normalized path and percent-decoded query list; `with_header(name: Text, value: Text)`, `add_header(name: Text, value: Text)`, `with_bearer(token: Text)`, `with_query(name: Text, value: Text)`, `with_json(value: T)` (where `T: Json`), `with_text(body: Text)` and `with_bytes(body: Bytes, content_type: Text)` build requests; and `header(name: Text) : Option(Text)`, `headers_named(name: Text) : List(Text)`, `bearer_token : Option(Text)`, `query_param(name: Text) : Option(Text)` and `text : Option(Text)` inspect them. `Api.response(status: Int, headers: List((Text, Text)), body: Bytes)`, `Api.json_response(status: Int, value: T)` (where `T: Json`), `Api.text_response(status: Int, body: Text)`, `Api.html_response(status: Int, html: Text)`, `Api.no_content()`, `Api.redirect(location: Text)` (`302`), `Api.redirect_see_other(location: Text)` (`303`), `Api.redirect_with(status: Int, location: Text)` (`301`, `302`, `303`, `307` or `308`), `Api.sse_response(events: List((Option(Text), Text)))`, `Api.sse_stream(topics: List(Text), initial: List((Option(Text), Text)))`, `Api.sse_stream_with(topics: List(Text), last_event_id: Option(Text), retry_ms: Option(Int), initial: List((Option(Text), Text)))`, `Api.with_sse_relay(res: Api.Response, net: Network, relay: Api.SseRelay) : Api.Response`, `Api.sse_relay_stream(net: Network, initial_events: List((Option(Text), Text)), relay: Api.SseRelay) : Api.Response` (the relay helpers require a `Network` capability and enforce its `allow_hosts` allowlist before attaching `SseRelayEffect`), `Api.websocket(topics: List(Text), to: Text)` and `Api.websocket_with(topics: List(Text), to: Text, on_connect: Option(Text), on_close: Option(Text))` build responses, and a response has `with_header(name: Text, value: Text)`, `add_header(name: Text, value: Text)`, `with_ws_connect(path: Text)`, `with_ws_close(path: Text)`, `with_job(name: Text, payload: Bytes)`, `with_job_json(name: Text, payload: T)` (where `T: Json`), `ok? : Bool`, `header(name: Text) : Option(Text)`, `headers_named(name: Text) : List(Text)`, `sse_subscribe_topics : List(Text)`, `sse_published_events : List(SsePublish)`, `sse_relay_spec : Option(SseRelay)`, `spawned_jobs : List((Text, Bytes))`, `text : Text` and `json : Result(Json, Json.JsonError)`. In tests, examples and promises, `ApiTest.start(Module, ...caps) : ApiTest.App` starts an opaque test capability handle for `Module`'s `api` block (synthesizing empty fakes for omitted capabilities and sharing those fake capabilities across copies and helpers), with `app.send(req: Api.Request) : Api.Response`, `app.run_job(name: Text, payload: Json) : Result(Unit, Text)`, `app.mcp_call(path: Text, tool: Text, args: Json) : Api.Response` (`ApiTest.mcp_call(app, path, tool, args)`), `app.routes() : List(ApiTest.RouteSpec)` (`RouteSpec(method: Text, path_template: Text, auth_mode: Text, has_json_body?: Bool, job_names: List(Text))`) and `app.openapi_json() : Text`.
 
-**Command**, with `use Command`, runs confined external programs without a
+**[Command](../../lib/command.mo)**, with `use Command`, runs confined external programs without a
 shell: `command.run(program: Text, args: List(Text), within: Duration) : Result(Command.Output, Command.CommandError)`
 resolves `program` (a plain basename with no `/`, `\`, `.` or `..`) and runs it
 directly with `args` inside `command`'s working folder, closing extra file
@@ -2605,7 +2625,7 @@ test "a fake command capability enforces folder and program narrowing"
 end
 ```
 
-**Crypto**, with `use Crypto`, provides pure-Rust cryptographic primitives:
+**[Crypto](../../lib/crypto.mo)**, with `use Crypto`, provides pure-Rust cryptographic primitives:
 `Crypto.sha256(data: Bytes) : Bytes`, `Crypto.hmac_sha256(key: Bytes, data: Bytes) : Bytes`,
 `Crypto.constant_time_eq?(a: Bytes, b: Bytes) : Bool`,
 `Crypto.seal(key: Bytes, nonce: Bytes, plaintext: Bytes, aad: Bytes) : Result(Bytes, Crypto.CryptoError)`
@@ -2621,7 +2641,7 @@ salt), and `Crypto.verify_password(password: Text, encoded: Text) : Bool`.
 `InvalidNonceLength(expected: Int, got: Int)`, `InvalidSaltLength(got: Int)`,
 `DecryptionFailed` and `EncodingFailed(reason: Text)`.
 
-**Date**, with `use Date`, provides an opaque validated Gregorian calendar `Date`
+**[Date](../../lib/date.mo)**, with `use Date`, provides an opaque validated Gregorian calendar `Date`
 in years 1 to 9999 with `Equal`, `Hash`, `Order`, `Text` (`"YYYY-MM-DD"`) and
 `Json` (`"YYYY-MM-DD"`), plus `Weekday` (`Monday` through `Sunday`),
 `Date.from_ymd(year: Int, month: Int, day: Int) : Option(Date)`,
@@ -2633,7 +2653,7 @@ in years 1 to 9999 with `Equal`, `Hash`, `Order`, `Text` (`"YYYY-MM-DD"`) and
 `2026-01-31` plus 1 month is `2026-02-28`), `days_between(a: Date, b: Date) : Int`,
 `first_of_month : Date`, `end_of_month : Date` and `short_label : Text`.
 
-**Inspect**, with `use Inspect`, builds structured inspector projections rendered
+**[Inspect](../../lib/inspect.mo)**, with `use Inspect`, builds structured inspector projections rendered
 by `--admin-socket`, `/__mo` and `mo rewind`: `InspectView` (`Summary(text: Text)`,
 `Table(title: Text, columns: List(Text), rows: List(List(Text)))`,
 `Tree(label: Text, children: List(InspectView))`,
@@ -2642,6 +2662,20 @@ by `--admin-socket`, `/__mo` and `mo rewind`: `InspectView` (`Summary(text: Text
 `Inspect.table`, `Inspect.tree`, `Inspect.key_values` and `Inspect.diff`, and
 encoded via `Inspect.to_json(view: InspectView) : Json` and
 `Inspect.render_json(view: InspectView) : Text`.
+
+The embedded Arvo web-framework modules are separate from the core API above:
+[Arvo.Audit](../../lib/arvo/audit.mo),
+[Arvo.Auth](../../lib/arvo/auth.mo),
+[Arvo.Changeset](../../lib/arvo/changeset.mo),
+[Arvo.Cookie](../../lib/arvo/cookie.mo),
+[Arvo.Csrf](../../lib/arvo/csrf.mo),
+[Arvo.Flash](../../lib/arvo/flash.mo),
+[Arvo.Form](../../lib/arvo/form.mo),
+[Arvo.Inertia](../../lib/arvo/inertia.mo),
+[Arvo.Jobs](../../lib/arvo/jobs.mo),
+[Arvo.Migrations](../../lib/arvo/migrations.mo),
+[Arvo.Session](../../lib/arvo/session.mo),
+[Arvo.WebTest](../../lib/arvo/web-test.mo).
 
 ## 15. What comes later
 
@@ -2690,7 +2724,7 @@ item        = function | struct | enum | test | actor | api | name "=" expr NL
 actor       = "durable"? "actor" Name NL ("state" type "=" expr NL | "calls" name ("," name)* NL | "every" expr name NL | promise)* "end" NL
 api         = "api" NL api-clause* "end" NL
 api-clause  = "port" digits NL | "cors" text NL | "sqlite" name "from" text NL | "actor" name ":" type NL | "static" text "from" text NL | "auth" type "via" (Name ".")? name NL | "job" text (Name ".")? name ("every" expr)? NL | "status" Name ("." Name)? ("(" "_" ("," "_")* ")")? "=" digits NL | "wrap" (Name ".")? name NL | api-route | api-mcp
-api-route   = ("get" | "post" | "put" | "patch" | "delete") text (Name ".")? ((Name ".")? name) NL | "scope" text NL (api-route | api-mcp | "wrap" (Name ".")? ((Name ".")? name) NL)* "end" NL
+api-route   = ("get" | "post" | "put" | "patch" | "delete") text (Name ".")? name NL | "scope" text NL (api-route | api-mcp | "wrap" (Name ".")? name NL)* "end" NL
 api-mcp     = "mcp" text NL (("tool"? text?) ((Name ".")? Name ".")? name NL)* "end" NL
 function    = "fn" name "(" params? ")" (":" type)? where? NL (promise | examples)* statement* "end" NL
 params      = name ":" type ("," name ":" type)*
@@ -2716,7 +2750,7 @@ expr        = "if" expr ":" expr "else" (":" expr | expr)        # one-line if; 
             | expr ("implies" | "or" | "and") expr | "not" expr
             | expr ("==" | "!=" | "<" | "<=" | ">" | ">=") expr | expr "is" pattern
             | expr ".." expr | expr ("+" | "-" | "*" | "/" | "%") expr | ("-" | "try") expr
-            | expr "." (name | Name | digits) | expr "[" type ("," type)* "]" | expr "(" (arg ("," arg)*)? ")" | expr "with" "{" (name ":" expr ("," name ":" expr)*)? "}"
+            | expr "." (name | Name | digits) | expr "[" type ("," type)* "]" | expr "(" (arg ("," arg)*)? ")" | expr "with" "{" name ":" expr ("," name ":" expr)* ","? "}"
             | literal | name | Name | "(" expr ")" | "(" expr ("," expr)+ ")"
             | "[" (expr ("," expr)*)? "]" | "{" (expr ":" expr ("," expr ":" expr)*)? "}"
             | "case" expr NL arm (arm | statement)* "end"

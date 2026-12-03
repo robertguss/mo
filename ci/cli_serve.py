@@ -195,8 +195,10 @@ def serve_guide():
             "A `NAME` without a port means port 80.",
             "The flag never changes which saved data the program recovers.",
             "`DIR` exists. `mo serve` never creates it",
-            "saved state goes in `DIR/service.sqlite`; when more than one `durable actor` exists, "
-            "each actor's saved state goes in `DIR/actors/<Name>.sqlite`",
+            "In a fresh folder, one durable actor uses `DIR/service.sqlite`; multiple actors use "
+            "`DIR/actors/<Name>.sqlite`",
+            "Existing stores stay with their owners when an API adds actors",
+            "Folders with legacy `actors.sqlite` snapshots or a recorded `service` program are refused",
             "Only one `mo serve` can use a `DIR` at a time.",
             "`mo serve` listens on 127.0.0.1 by default.",
             "mo serve: listening on http://127.0.0.1:PORT/mcp",

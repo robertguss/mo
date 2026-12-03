@@ -267,6 +267,9 @@
 #define MO_LIMIT_API_WATCH_POLL_US UINT64_C(250000)
 #define MO_LIMIT_API_JOB_POLL_US UINT64_C(250000)
 #define MO_LIMIT_API_JOB_QUEUE 256
+#define MO_LIMIT_API_JOB_PAYLOAD_BYTES (256 * 1024)
+#define MO_LIMIT_API_JOB_RESPONSE_BYTES (1024 * 1024)
+#define MO_LIMIT_API_SSE_RELAY_HEADERS 64
 #define MO_LIMIT_STATIC_FILE_BYTES (64 * 1024 * 1024)
 #define MO_LIMIT_API_HEADER_BYTES 32768
 #define MO_LIMIT_API_HEADERS 128
@@ -294,6 +297,8 @@
 
 /* Outbound HTTP-to-SSE relay bounds in `mo serve`. */
 #define MO_LIMIT_API_SSE_RELAYS 64
+/* Distinct relay directives one request can authorize before sending its response. */
+#define MO_LIMIT_API_SSE_RELAY_APPROVALS 256
 #define MO_LIMIT_API_SSE_RELAY_IDLE_US UINT64_C(60000000)
 #define MO_LIMIT_API_SSE_RELAY_TOTAL_US UINT64_C(300000000)
 #define MO_LIMIT_API_SSE_RELAY_CONNECT_US UINT64_C(15000000)
@@ -596,6 +601,7 @@ static inline struct mo_limits mo_limits_default(void) {
 #define MO_LIMIT_MCP_HEADER_HEAP (1 << 20)
 #define MO_LIMIT_MCP_HEADER_WORK UINT64_C(1000000)
 #define MO_LIMIT_MCP_BODY_BYTES (16 << 10)
+#define MO_LIMIT_API_MCP_BODY_BYTES (10 * 1024 * 1024)
 #define MO_LIMIT_MCP_REQUEST_WORK UINT64_C(32000000)
 #define MO_LIMIT_MCP_BIGINT_DIGITS 4096
 #define MO_LIMIT_MCP_VALUE_DEPTH 60
@@ -678,6 +684,10 @@ static inline struct mo_limits mo_limits_default(void) {
 #define MO_LIMIT_UPGRADE_SLOT_IDLE_US UINT64_C(60000000)
 /* How often the server checks a compiling candidate or a waiting commit. */
 #define MO_LIMIT_UPGRADE_POLL_US UINT64_C(10000)
+#define MO_LIMIT_UPGRADE_QUIESCE_US UINT64_C(30000000)
+#define MO_LIMIT_UPGRADE_COMMIT_US                                                                  \
+    (MO_LIMIT_UPGRADE_COMPILE_WALL_US + MO_LIMIT_CHECK_WALL_US + MO_LIMIT_UPGRADE_QUIESCE_US +        \
+     MO_LIMIT_MCP_WRITE_US)
 
 /* ASan and TSan reserve a very large virtual shadow; sanitizer test builds retain
  * CPU/wall limits but cannot use the production address-space ceiling. */
@@ -733,6 +743,9 @@ static inline struct mo_limits mo_limits_default(void) {
 #define MO_LIMIT_TRACE_EVENTS 262144
 #define MO_LIMIT_CHAOS_RUNS 1024
 #define MO_LIMIT_TRACE_BYTES (64 << 20)
+/* Refuse export rather than skip a credential when either search budget is exceeded. */
+#define MO_LIMIT_TRACE_REDACTION_PATTERNS 64
+#define MO_LIMIT_TRACE_REDACTION_PATTERN_BYTES 65536
 #define MO_LIMIT_TRACE_CHECKPOINTS 1024
 #define MO_LIMIT_API_RECENT_TRACES 32
 

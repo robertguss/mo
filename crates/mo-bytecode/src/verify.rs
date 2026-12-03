@@ -1,4 +1,4 @@
-//! Full Mo Bytecode v0.3 ownership, borrow, token, known-case, and type verifier
+//! Full Mo Bytecode v0.4 ownership, borrow, token, known-case, and type verifier
 //! (`docs/design/bytecode.md` §9, matching `src/bytecode/verify.c`,
 //! `verify-instruction.c`, `verify-program.c`, and `signature.c`).
 

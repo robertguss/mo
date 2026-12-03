@@ -353,7 +353,7 @@ mod tests {
     fn pin_core_ops_and_version_parity() {
         use core_ops::*;
 
-        assert_eq!(MO_CORE_TEXT_VERSION, "0.12");
+        assert_eq!(MO_CORE_TEXT_VERSION, "0.13");
         assert_eq!(CoreTypedOp::ALL.len(), 2);
         assert_eq!(CoreTypedOp::Eq.wire_name(), "eq");
         assert_eq!(CoreTypedOp::Structural.wire_name(), "structural");

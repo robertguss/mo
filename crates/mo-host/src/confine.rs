@@ -121,6 +121,22 @@ pub fn kill_child_tree(pid: u32) {
 /// Each target is clamped to the process's existing hard limit so containers with tighter
 /// pre-existing hard limits do not fail with `EPERM`.
 pub fn apply_child_rlimits(memory_bytes: u64, cpu_seconds: u64) -> Result<(), &'static str> {
+    apply_limits(Some(memory_bytes), cpu_seconds)
+}
+
+/// macOS does not support lowering RLIMIT_AS. Only the explicitly unconfined
+/// sandbox may use VM heap limits without a kernel address-space limit.
+pub fn apply_unconfined_sandbox_rlimits(
+    memory_bytes: u64,
+    cpu_seconds: u64,
+) -> Result<(), &'static str> {
+    apply_limits(
+        (!cfg!(target_os = "macos")).then_some(memory_bytes),
+        cpu_seconds,
+    )
+}
+
+fn apply_limits(memory_bytes: Option<u64>, cpu_seconds: u64) -> Result<(), &'static str> {
     #[cfg(unix)]
     {
         use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
@@ -144,7 +160,9 @@ pub fn apply_child_rlimits(memory_bytes: u64, cpu_seconds: u64) -> Result<(), &'
 
         set_bound(Resource::Core, 0, "setrlimit(RLIMIT_CORE)")?;
         set_bound(Resource::Cpu, cpu_seconds, "setrlimit(RLIMIT_CPU)")?;
-        set_bound(Resource::As, memory_bytes, "setrlimit(RLIMIT_AS)")?;
+        if let Some(bytes) = memory_bytes {
+            set_bound(Resource::As, bytes, "setrlimit(RLIMIT_AS)")?;
+        }
         Ok(())
     }
     #[cfg(not(unix))]
@@ -502,7 +520,7 @@ mod linux {
     };
     use seccompiler::{
         BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
-        SeccompRule, TargetArch, sock_filter,
+        SeccompRule, TargetArch,
     };
 
     const SYSTEM_READ: BitFlags<AccessFs> = landlock::make_bitflags!(AccessFs::{
@@ -767,6 +785,8 @@ mod linux {
 
     #[cfg(target_arch = "x86_64")]
     fn apply_x32_kill_filter() -> Result<(), String> {
+        use seccompiler::sock_filter;
+
         // Reject x32 ABI syscalls (nr >= 0x4000_0000) with KILL_PROCESS (matching C confine.c).
         const BPF_LD: u16 = 0x00;
         const BPF_W: u16 = 0x00;
