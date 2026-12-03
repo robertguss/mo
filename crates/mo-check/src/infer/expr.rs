@@ -471,6 +471,8 @@ impl<'a> InferState<'a> {
             | SyntaxKind::ApiJob
             | SyntaxKind::ApiWrap
             | SyntaxKind::ApiScope
+            | SyntaxKind::ApiMcp
+            | SyntaxKind::ApiMcpTool
             | SyntaxKind::ApiAuth
             | SyntaxKind::ApiRoute
             | SyntaxKind::ApiStatus

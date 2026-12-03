@@ -14,7 +14,7 @@ use mo_service::binary::compile_context::read_compile_context;
 use mo_service::binary::export::read_export;
 use mo_service::binary::hex_encode;
 use mo_service::history::build_refusal;
-use mo_service::upgrade::compile::compile_image_sync;
+use mo_service::upgrade::compile::compile_image_sync_for;
 use mo_service::upgrade::{UpgradeReport, compare_programs, program_metadata, run_migration_state};
 
 /// Options for `mo rehearse --artifact ARTIFACT --old-bundle BUNDLE --candidate FILE ...`.
@@ -25,6 +25,8 @@ pub struct RehearseOptions<'a> {
     pub old_bundle: &'a Path,
     /// Candidate program bundle (`MOSB\x01`).
     pub candidate: &'a Path,
+    /// Optional durable actor selector (`--actor NAME`).
+    pub actor: Option<&'a str>,
     /// Optional migration function name (`--migrate`).
     pub migration: Option<&'a str>,
     /// Optional recorded compile context file (`MOCC\x01`, `--context`).
@@ -163,12 +165,13 @@ pub fn run_rehearse(
     };
 
     let retained = recorded_context.as_deref();
-    let Some(old_img) = compile_image_sync(
+    let Some(old_img) = compile_image_sync_for(
         &old_bundle,
         None,
         None,
         retained,
         opts.library,
+        opts.actor,
         opts.build_digest,
         0,
         &mut report,
@@ -197,12 +200,13 @@ pub fn run_rehearse(
     } else {
         Some(old_bundle.as_slice())
     };
-    let Some(next_img) = compile_image_sync(
+    let Some(next_img) = compile_image_sync_for(
         &candidate,
         next_old,
         opts.migration,
         retained,
         opts.library,
+        opts.actor,
         opts.build_digest,
         1,
         &mut report,

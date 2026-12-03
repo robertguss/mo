@@ -19,10 +19,9 @@ OLD = '''module Main
 struct State
   old_field: Int
 end
-service
+durable actor Main
   state State = State(old_field: 7)
-  tools read
-  token from env "TOKEN"
+  calls read
 end
 fn read(state: State, _now: Time) : Int
   state.old_field
@@ -33,10 +32,9 @@ use UpgradeOld
 struct State
   new_field: Int
 end
-service
+durable actor Main
   state State = State(new_field: 999)
-  tools read
-  token from env "TOKEN"
+  calls read
 end
 fn read(state: State, _now: Time) : Int
   state.new_field
@@ -196,7 +194,7 @@ def main():
             work = int(report["vm_work"]) + int(report["native_work"])
             assert 1048576 < work <= 16777216, report
         serve(binary, None, heavy, 200007)
-        new.write_text(NEW.replace("  tools read\n", "  tools read\n  every 0.seconds tick\n") +
+        new.write_text(NEW.replace("  calls read\n", "  calls read\n  every 0.seconds tick\n") +
                        "fn tick(state: State, _now: Time) : State\n  state\nend\n")
         before = refusal_db.read_bytes()
         timer = run(binary, "serve", new, "--data", refusing, "--port", "0", "--upgrade", "--migrate", "migrate")
@@ -221,9 +219,6 @@ def main():
             new.write_text(text)
             result = run(binary, "check", new, "--upgrade-from", old, "--migrate", "migrate", "--json")
             assert result.returncode == 1 and json.loads(result.stdout)["code"] == "E1422", result
-        new.write_text(NEW.replace('"TOKEN"', '"OTHER_TOKEN"'))
-        result = run(binary, "check", new, "--upgrade-from", old, "--migrate", "migrate", "--json")
-        assert result.returncode == 1 and json.loads(result.stdout)["code"] == "E1426", result
         generic = root / "generic-data"
         generic.mkdir()
         fixtures = pathlib.Path(__file__).resolve().parent.parent / "tests/upgrades/generic"
@@ -240,7 +235,13 @@ def main():
             assert db.execute("SELECT count(*) FROM log").fetchone()[0] == 2
         # Shift debug locations without changing the handlers' results, forcing an image mismatch.
         legacy_source = legacy / "main.mo"
-        legacy_source.write_text("# explicitly adopted revision\n" + legacy_source.read_text())
+        legacy_source.write_text(
+            "# explicitly adopted revision\n"
+            + legacy_source.read_text()
+            .replace("service\n", "durable actor Main\n", 1)
+            .replace("  tools submit,", "  calls submit,", 1)
+            .replace('  token from env "QUEUE_TOKEN"\n', "", 1)
+        )
         before = legacy_db.read_bytes()
         rejected = run(binary, "serve", legacy_source, "--data", legacy, "--port", "0")
         assert rejected.returncode == 1, rejected

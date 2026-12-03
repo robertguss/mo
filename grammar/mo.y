@@ -67,27 +67,28 @@ static struct node *OP(struct node *node, int token) {
 %token AND "and" OR "or" NOT "not" IS "is" IMPLIES "implies" TRUE "true" FALSE "false"
 %token STOP "stop" PROMISE "promise" ALLOWS "allows" FORBIDS "forbids"
 %token EXAMPLES "examples" TEST "test" ASSERT "assert" WHERE "where" END "end"
-%token SERVICE "service" API "api" ACTOR "actor"
+%token API "api" ACTOR "actor"
+%token SERVICE
 %token LPAREN "(" RPAREN ")" LBRACK "[" RBRACK "]" LBRACE "{" RBRACE "}"
 %token COMMA "," COLON ":" DOT "." DOTDOT ".." BAR "|"
 %token ASSIGN "=" PLUSEQ "+=" MINUSEQ "-="
 %token EQ "==" NE "!=" LT "<" LE "<=" GT ">" GE ">="
 %token PLUS "+" MINUS "-" STAR "*" SLASH "/" PERCENT "%"
-%token SOFT_STATE "state" SOFT_TOOLS "tools" SOFT_CALLS "calls" SOFT_EVERY "every"
-%token SOFT_TOKEN "token" SOFT_FROM "from" SOFT_ENV "env" SOFT_ON "on"
+%token SOFT_STATE "state" SOFT_CALLS "calls" SOFT_EVERY "every"
+%token SOFT_FROM "from" SOFT_ON "on"
 %token SOFT_PORT "port" SOFT_CORS "cors" SOFT_SQLITE "sqlite"
 %token SOFT_AUTH "auth" SOFT_VIA "via"
 %token SOFT_GET "get" SOFT_POST "post" SOFT_PUT "put" SOFT_PATCH "patch" SOFT_DELETE "delete"
-%token SOFT_STATIC "static" SOFT_JOB "job" SOFT_WRAP "wrap" SOFT_SCOPE "scope" SOFT_STATUS "status" SOFT_DURABLE "durable"
+%token SOFT_STATIC "static" SOFT_JOB "job" SOFT_WRAP "wrap" SOFT_SCOPE "scope" SOFT_MCP "mcp" SOFT_STATUS "status" SOFT_TOOL "tool" SOFT_DURABLE "durable"
 
 /* `x or return` takes its value greedily: when a name can follow the whole
  * expression (only the `every` clause's handler does that), the name is the
  * return's value, never the start of a bare `or return` followed by a handler.
  * These are the grammar's only precedence rules; nothing else conflicts. */
 %nonassoc RETURN
-%nonassoc NAME SOFT_STATE SOFT_TOOLS SOFT_CALLS SOFT_EVERY SOFT_TOKEN SOFT_FROM SOFT_ENV
+%nonassoc NAME SOFT_STATE SOFT_CALLS SOFT_EVERY SOFT_FROM
 %nonassoc SOFT_ON SOFT_PORT SOFT_CORS SOFT_SQLITE SOFT_AUTH SOFT_VIA SOFT_GET SOFT_POST
-%nonassoc SOFT_PUT SOFT_PATCH SOFT_DELETE SOFT_STATIC SOFT_JOB SOFT_WRAP SOFT_SCOPE SOFT_STATUS SOFT_DURABLE
+%nonassoc SOFT_PUT SOFT_PATCH SOFT_DELETE SOFT_STATIC SOFT_JOB SOFT_WRAP SOFT_SCOPE SOFT_MCP SOFT_STATUS SOFT_TOOL SOFT_DURABLE
 %nonassoc OR_EXIT_END
 %nonassoc IMPLIES
 
@@ -116,12 +117,9 @@ fragment
 identifier
     : NAME
     | SOFT_STATE
-    | SOFT_TOOLS
     | SOFT_CALLS
     | SOFT_EVERY
-    | SOFT_TOKEN
     | SOFT_FROM
-    | SOFT_ENV
     | SOFT_ON
     | SOFT_PORT
     | SOFT_CORS
@@ -137,7 +135,9 @@ identifier
     | SOFT_JOB
     | SOFT_WRAP
     | SOFT_SCOPE
+    | SOFT_MCP
     | SOFT_STATUS
+    | SOFT_TOOL
     | SOFT_DURABLE
     ;
 
@@ -197,7 +197,6 @@ top_item
     | struct
     | enum
     | test
-    | service
     | actor_decl
     | api_decl
     | identifier "=" expr NL                { $$ = MK(K_CONST, @$, $1, $3); }
@@ -213,14 +212,9 @@ fragment_item
     | struct
     | enum
     | test
-    | service
     | actor_decl
     | api_decl
     | statement
-    ;
-
-service
-    : "service" NL service_clauses "end" NL { $$ = MK(K_SERVICE, @$, $3); }
     ;
 
 actor_decl
@@ -237,27 +231,14 @@ actor_clauses
 
 actor_clause
     : "state" type "=" expr NL             { $$ = MK(K_SERVICE_STATE, @$, $2, $4); }
-    | "calls" service_tools NL              { $$ = MK(K_ACTOR_CALLS, @$, $2); }
+    | "calls" actor_tools NL                { $$ = MK(K_ACTOR_CALLS, @$, $2); }
     | "every" expr identifier NL            { $$ = MK(K_SERVICE_EVERY, @$, $2, $3); }
     | promise
     ;
 
-service_clauses
-    : %empty                                { $$ = LEAF(K_LIST_OF, @$); }
-    | service_clauses service_clause         { $$ = ADD($1, $2); }
-    ;
-
-service_clause
-    : "state" type "=" expr NL             { $$ = MK(K_SERVICE_STATE, @$, $2, $4); }
-    | "tools" service_tools NL              { $$ = MK(K_SERVICE_TOOLS, @$, $2); }
-    | "every" expr identifier NL            { $$ = MK(K_SERVICE_EVERY, @$, $2, $3); }
-    | "token" "from" "env" TEXT NL         { $$ = MK(K_SERVICE_TOKEN, @$, $4); }
-    | promise
-    ;
-
-service_tools
+actor_tools
     : identifier                            { $$ = MK(K_LIST_OF, @$, $1); }
-    | service_tools "," identifier          { $$ = ADD($1, $3); }
+    | actor_tools "," identifier            { $$ = ADD($1, $3); }
     ;
 
 api_decl
@@ -282,6 +263,7 @@ api_clause
     | api_wrap
     | api_route
     | api_scope
+    | api_mcp
     | "status" type_name api_status_fields "=" INT NL
                                             { $$ = MK(K_API_STATUS, @$, $2, $3, $5); }
     ;
@@ -289,6 +271,11 @@ api_clause
 api_handler
     : identifier
     | CAPNAME "." identifier                { $$ = MK(K_QUALIFIED, @$, $1, $3); }
+    ;
+
+mcp_handler
+    : api_handler
+    | CAPNAME "." CAPNAME "." identifier    { $$ = MK(K_QUALIFIED, @$, MK(K_QUALIFIED, @1, $1, $3), $5); }
     ;
 
 api_wrap
@@ -304,6 +291,22 @@ api_scope
                                             { $$ = MK(K_API_SCOPE, @$, $2, $4); }
     ;
 
+api_mcp
+    : "mcp" TEXT NL api_mcp_items "end" NL  { $$ = MK(K_API_MCP, @$, $2, $4); }
+    ;
+
+api_mcp_items
+    : %empty                                { $$ = LEAF(K_LIST_OF, @$); }
+    | api_mcp_items api_mcp_item            { $$ = ADD($1, $2); }
+    ;
+
+api_mcp_item
+    : mcp_handler NL                        { $$ = MK(K_API_MCP_TOOL, @$, NULL, NULL, $1); }
+    | TEXT mcp_handler NL                   { $$ = MK(K_API_MCP_TOOL, @$, NULL, $1, $2); }
+    | "tool" mcp_handler NL                 { $$ = MK(K_API_MCP_TOOL, @$, $1, NULL, $2); }
+    | "tool" TEXT mcp_handler NL            { $$ = MK(K_API_MCP_TOOL, @$, $1, $2, $3); }
+    ;
+
 api_scope_items
     : %empty                                { $$ = LEAF(K_LIST_OF, @$); }
     | api_scope_items api_scope_item        { $$ = ADD($1, $2); }
@@ -312,6 +315,7 @@ api_scope_items
 api_scope_item
     : api_route
     | api_scope
+    | api_mcp
     | api_wrap
     ;
 

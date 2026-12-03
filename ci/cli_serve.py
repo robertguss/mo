@@ -24,11 +24,10 @@ def service_commands(binary):
     with tempfile.TemporaryDirectory(prefix='mo-service-') as directory:
         folder = pathlib.Path(directory)
         path = folder / 'counter.mo'
-        source = ('module Counter\nexpose snapshots\n\nservice\n'
+        source = ('module Counter\nexpose snapshots\n\ndurable actor Counter\n'
                   '  state Int = stop "service initializer ran"\n'
-                  '  tools snapshots\n'
-                  '  every 1.minute tick\n'
-                  '  token from env "MO_SERVICE_TEST_TOKEN_NOT_READ"\nend\n\n'
+                  '  calls snapshots\n'
+                  '  every 1.minute tick\nend\n\n'
                   'fn snapshots(state: Int, _now: Time) : List(Int)\n'
                   '  [state]\nend\n\n'
                   'fn tick(state: Int, _now: Time) : Int\n  state + 1\nend\n\n'
@@ -51,7 +50,7 @@ def service_commands(binary):
         assert items[2]['defect']['detail'] == 'service initializer ran', items[2]
         result = run(binary, ['run', str(path)], 1, env=env)
         assert not result.stdout
-        assert b'error E1408: mo run does not start services yet' in result.stderr
+        assert b'error E1408: mo run does not start durable actors; use mo serve' in result.stderr
         emitted = folder / 'counter.bc'
         result = run(binary, ['emit', str(path), '-o', str(emitted)], 0, env=env)
         assert not result.stdout and not result.stderr
@@ -66,14 +65,12 @@ def service_commands(binary):
         run(test_helper(binary, "test-cli"), ['--run-bytecode', str(emitted)], 0)
         result = run(binary, ['check', '--emit=bytecode', str(path)], 0, env=env)
         assert b'\nservices\n  S0 ' in result.stdout and not result.stderr
-        assert b'MO_SERVICE_TEST_TOKEN_NOT_READ' in result.stdout
         indexed = folder / 'counter.bytecode'
         indexed.write_bytes(result.stdout)
         run(test_helper(binary, "test-cli"), ['--roundtrip-bytecode', str(indexed)], 0)
         result = run(binary, ['check', '--emit=core', str(path)], 0, env=env)
         assert b'"Counter.%service.start"' in result.stdout and not result.stderr
         assert b'Counter.%service.interval.1' in result.stdout
-        assert b'MO_SERVICE_TEST_TOKEN_NOT_READ' not in result.stdout
         path.write_text(source)
         main = folder / 'main.mo'
         main.write_text('module Main\nuse Counter { snapshots }\n'
@@ -87,8 +84,8 @@ def service_commands(binary):
 
         main.write_text('module Main\nuse Counter { snapshots }\n'
                         'struct First\nvalue: Int\nend\nstruct Second\nvalue: Bool\nend\n'
-                        'service\nstate Second = stop "not started"\ntools snapshot\n'
-                        'token from env "SECOND_TOKEN_NOT_READ"\nend\n'
+                        'durable actor SecondActor\nstate Second = stop "not started"\ncalls snapshot\n'
+                        'end\n'
                         'fn snapshot(state: First, _now: Time) : List(First)\n[state]\nend\n'
                         'fn snapshot(state: Second, _now: Time) : List(Second)\n[state]\nend\n'
                         'fn main(console: Console)\n'
@@ -146,8 +143,8 @@ def service_commands(binary):
         (folder / 'job-queue.mo').write_text((root / 'examples/job-queue.mo').read_text())
         for handler in ('heartbeat', 'acknowledge', 'fail'):
             path.write_text('module Main\nuse JobQueue\n'
-                            'service\n  state JobQueue.Queue = JobQueue.empty\n'
-                            '  tools change\n  token from env "TOKEN"\nend\n'
+                            'durable actor Main\n  state JobQueue.Queue = JobQueue.empty\n'
+                            '  calls change\nend\n'
                             'fn change(state: JobQueue.Queue, now: Time, id: Int, attempt: Int)'
                             ' : Result(JobQueue.Queue, JobQueue.QueueError)\n'
                             f'  JobQueue.{handler}(state, now, id, attempt)\nend\n')
@@ -161,15 +158,14 @@ def service_commands(binary):
 
 
 def service_refusals(binary):
-    source = ('module Main\nservice\n  state Int = 0\n  tools snapshot\n'
-              '  every 1.minute tick\n  token from env "TOKEN"\nend\n'
+    source = ('module Main\ndurable actor Main\n  state Int = 0\n  calls snapshot\n'
+              '  every 1.minute tick\nend\n'
               'fn snapshot(state: Int, _now: Time) : List(Int)\n  [state]\nend\n'
               'fn tick(state: Int, _now: Time) : Int\n  state\nend\n')
     cases = [
-        ('state Int = 0', 'state Int = 0\n  state Int = 1', 'E0099'),
-        ('  tools snapshot\n', '', 'E0099'),
-        ('  token from env "TOKEN"\n', '', 'E0099'),
-        ('tools snapshot', 'tools snapshot, snapshot', 'E0099'),
+        ('state Int = 0', 'state Int = 0\n  state Int = 1', 'E0111'),
+        ('  calls snapshot\n', '', 'E0111'),
+        ('calls snapshot', 'calls snapshot, snapshot', 'E0099'),
         ('1.minute tick', '1.minute snapshot', 'E0099'),
         ('_now: Time) : List(Int)', '_now: Int) : List(Int)', 'E0100'),
         ('fn tick(state: Int, _now: Time)', 'fn tick(state: Int, _now: Time, _extra: Int)',
@@ -177,8 +173,6 @@ def service_refusals(binary):
         ('fn tick(state: Int, _now: Time) : Int\n  state',
          'fn tick(state: Int, _now: Time) : List(Int)\n  [state]', 'E0100'),
     ]
-    cases += [('"TOKEN"', json.dumps(name, ensure_ascii=False), 'E0102')
-              for name in ('', 'lowercase', '1TOKEN', 'TOKEN-NAME', 'TÖKEN')]
     cases += [('1.minute', interval, 'E0103')
               for interval in ('0.seconds', '-1.seconds', '1.5.seconds', '(1.minute)',
                                'Duration.seconds(1)', '1.minute + 1.minute')]
@@ -190,33 +184,32 @@ def service_refusals(binary):
             path.write_text(source.replace(old, new))
             items = records(run(binary, ['check', '--json', str(path)], 1), 'check')
             assert [r['code'] for r in items[1:-1]] == [code], (new, items)
-        for name in ('TOKEN', '_TOKEN_2', 'T0', '_'):
-            path.write_text(source.replace('"TOKEN"', json.dumps(name)))
-            run(binary, ['check', str(path)], 0)
 
 
 def serve_guide():
     guide = (root / "docs/agent-guide.md").read_text(encoding="utf-8")
     for sentence in (
-            "`mo serve FILE --port N --data DIR [--allow-host NAME]` runs the service that the "
-            "module in `FILE` declares.",
+            "`mo serve FILE --port N --data DIR [--allow-host NAME]` runs the `api` server or "
+            "`durable actor` that the program in `FILE` declares.",
             "`--allow-host NAME` also accepts requests whose `Host` is `NAME`",
             "A `NAME` without a port means port 80.",
             "The flag never changes which saved data the program recovers.",
             "`DIR` exists. `mo serve` never creates it",
-            "Saved state goes in `DIR/service.sqlite`.",
+            "In a fresh folder, one durable actor uses `DIR/service.sqlite`; multiple actors use "
+            "`DIR/actors/<Name>.sqlite`",
+            "Existing stores stay with their owners when an API adds actors",
+            "Folders with legacy `actors.sqlite` snapshots or a recorded `service` program are refused",
             "Only one `mo serve` can use a `DIR` at a time.",
-            "A missing or invalid token is E1409, and the message names the variable.",
-            "`mo serve` listens on 127.0.0.1 only.",
+            "`mo serve` listens on 127.0.0.1 by default.",
             "mo serve: listening on http://127.0.0.1:PORT/mcp",
             "Any other well-formed `Host` gets status 421, and a malformed or missing one gets 400.",
             SERVE_COUNTER,
-            "A missing or wrong token gets status 401.",
             "-H 'Content-Type: application/json'",
             "-H 'MCP-Protocol-Version: 2025-11-25'",
             f"-d '{SERVE_INITIALIZE}'",
             SERVE_INITIALIZED, SERVE_LIST, SERVE_ADD, SERVE_READ,
-            "An `Int` argument is a JSON string",
+            "On standalone durable-actor MCP and `--admin-socket`, an `Int` argument is a JSON "
+            "string",
             "mo serve: failure: NAME: REASON\nmo serve: restart: N of M: REASON\n"
             "mo serve: stop: REASON\n",
             "`NAME` is the word `service` when no tool or timer is responsible",
@@ -235,7 +228,6 @@ def serve_guide():
             "`journalctl -o cat`",
             "These line shapes are stable, and changing one is a breaking change.",
             "The words of `REASON` are not stable",
-            "The token never appears in output, logs or errors.",
             "- 0: SIGTERM or SIGINT stopped it. It closes its port, so a new connection is refused, "
             "and finishes the open ones first, which their deadlines bound to about 25 seconds.",
             "- 69: supervision stopped the service.",
@@ -308,8 +300,6 @@ def serve_command(binary):
             assert serve_structured(served.post(SERVE_READ, token)) == {"value": "0"}
             assert serve_structured(served.post(SERVE_ADD, token)) == {"value": "5"}
             assert serve_structured(served.post(SERVE_READ, token)) == {"value": "5"}
-            status, body = served.post(SERVE_READ, "WrongCanary42")
-            assert status == 401 and token.encode() not in body, (status, body)
             assert served.post(SERVE_READ, token, {"Host": "elsewhere.example"})[0] == 421
             named = {"Host": f"localhost:{served.port}"}
             assert serve_structured(served.post(SERVE_READ, token, named)) == {"value": "5"}
@@ -449,8 +439,8 @@ def serve_command(binary):
         pages.mkdir()
         names = [f"t{i}" for i in range(SERVE_TOOL_PAGE + 1)]
         (pages / "paged.mo").write_text(
-            'module Paged\n\nservice\n  state Int = 0\n  tools ' + ", ".join(names) +
-            '\n  token from env "COUNTER_TOKEN"\nend\n' + "".join(
+            'module Paged\n\ndurable actor Paged\n  state Int = 0\n  calls ' + ", ".join(names) +
+            '\nend\n' + "".join(
                 f"\n## Reads the count.\nfn {name}(state: Int, _now: Time) : Text\n"
                 "  state.to_text\nend\n" for name in names))
         paged_state = folder / "paged-state"
@@ -511,14 +501,6 @@ def serve_command(binary):
         errors = refused(counter, counter)
         assert b"Not a directory" in errors, errors
 
-        missing = {key: value for key, value in env.items() if key != "COUNTER_TOKEN"}
-        errors = refused(environment=missing)
-        assert b"environment variable COUNTER_TOKEN" in errors, errors
-        invalid = "Not a valid canary"
-        errors = refused(environment={**env, "COUNTER_TOKEN": invalid})
-        assert b"environment variable COUNTER_TOKEN" in errors, errors
-        assert invalid.encode() not in errors, errors
-
         crash = folder / "crash.mo"
         crash.write_text(SERVE_COUNTER.replace("module Counter", "module Crash")
                          .replace("state Int = 0", 'state Int = stop "start refused"'))
@@ -532,7 +514,8 @@ def serve_command(binary):
 
         constant = folder / "constant.mo"
         constant.write_text(SERVE_COUNTER.replace("module Counter", "module Constant")
-                            .replace("service\n", 'limit = (999.to_byte or stop "constant failed").to_int\n\nservice\n', 1)
+                            .replace("durable actor Counter\n",
+                                     'limit = (999.to_byte or stop "constant failed").to_int\n\ndurable actor Counter\n', 1)
                             .replace("  state.to_text\n", "  (state + limit).to_text\n"))
         served = Served(binary, constant, fresh, env, folder)
         try:
@@ -550,13 +533,13 @@ def serve_command(binary):
         assert result.returncode == 1 and b"E1409" in result.stderr, result
         assert b"could not write its listening line" in result.stderr, result
 
-        (folder / "aaa.mo").write_text('module Aaa\nexpose peek\n\nservice\n  state Int = 7\n'
-                                       '  tools peek\n  token from env "MO_SERVE_OTHER_TOKEN"\n'
+        (folder / "aaa.mo").write_text('module Aaa\nexpose peek\n\nactor Aaa\n  state Int = 7\n'
+                                       '  calls peek\n'
                                        'end\n\n## Peeks.\nfn peek(state: Int, _now: Time) : Text\n'
                                        '  state.to_text\nend\n')
         entry = folder / "zzz.mo"
-        entry.write_text('module Zzz\nuse Aaa\n\nservice\n  state Int = 3\n  tools look\n'
-                         '  token from env "COUNTER_TOKEN"\nend\n\n## Looks.\n'
+        entry.write_text('module Zzz\nuse Aaa\n\ndurable actor Zzz\n  state Int = 3\n  calls look\n'
+                         'end\n\n## Looks.\n'
                          'fn look(state: Int, now: Time) : Text\n'
                          '  "#{state}#{Aaa.peek(1, now)}"\nend\n')
         imported = folder / "imported"
@@ -570,7 +553,7 @@ def serve_command(binary):
             assert served.finish(0, signal.SIGTERM) == SERVE_SIGNALLED
         def timed(name, every, parameter, body):
             source = (SERVE_COUNTER.replace("module Counter", f"module {name}")
-                      .replace("  token from", f"  every {every} tick\n  token from"))
+                      .replace("  calls add, read\n", f"  calls add, read\n  every {every} tick\n"))
             path = folder / f"{name.lower()}.mo"
             path.write_text(source + f"\nfn tick({parameter}: Int, _now: Time) : Int\n  {body}\nend\n")
             state = folder / f"{name.lower()}-state"
@@ -619,7 +602,7 @@ def serve_command(binary):
         plain_state = folder / "plain-state"
         plain_state.mkdir()
         errors = refused(plain, plain_state)
-        assert b"this module has no service to start" in errors, errors
+        assert b"this program has no durable actor to start" in errors, errors
 
         for output in outputs:
             assert token.encode() not in output, output

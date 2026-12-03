@@ -255,6 +255,7 @@ impl ServiceStore {
         }
         let res = (|| -> Result<(), StoreStatus> {
             ensure_upgrade_tables(&self.conn)?;
+            self.record_pending_actor_owner()?;
             let existing = read_active_program_conn(&self.conn)?;
             let head = self.current_head()?;
             let version = read_user_version(&self.conn)?;
@@ -427,6 +428,7 @@ impl ServiceStore {
 
         let res = (|| -> Result<(), ()> {
             ensure_upgrade_tables(&self.conn).map_err(|_| ())?;
+            self.record_pending_actor_owner().map_err(|_| ())?;
             let existing = read_active_program_conn(&self.conn).map_err(|_| ())?;
             let head = self.current_head().map_err(|_| ())?.ok_or(())?;
             if act.candidate_state.sequence != head {

@@ -1307,6 +1307,326 @@ fn sqlite_job_error(err: SqliteError) : Result(Unit, Text)
   Error("sqlite open failed: #{err}")
 end
 
+enum McpParsed
+  McpReply(res: Response)
+  McpCall(id: Json, tool_name: Text, arguments: Json)
+end
+
+fn mcp_accepts_json?(req: Request) : Bool
+  accepts = req.headers.filter(fn(h) h.0.ascii_lowercase == "accept" end).map(fn(h) h.1 end)
+  return true if accepts.empty?
+  var non_empty = false
+  for raw in accepts
+    trimmed_raw = raw.trim
+    if trimmed_raw.empty?
+      continue
+    end
+    non_empty = true
+    for part in trimmed_raw.split(",")
+      media = (part.split(";").first or "").trim.ascii_lowercase
+      if media == "application/json" or media == "application/*" or media == "*/*"
+        return true
+      end
+    end
+  end
+  not non_empty
+end
+
+fn mcp_protocol_supported?(ver: Text) : Bool
+  ver == "2025-06-18" or ver == "2025-03-26" or ver == "2024-11-05"
+end
+
+fn mcp_error_response(id_json: Json, code: Int, message: Text) : Response
+  encoded_json_response(
+    200,
+    Json.Object({
+      "jsonrpc": Json.String("2.0"),
+      "id": id_json,
+      "error": Json.Object({"code": Json.int(code), "message": Json.String(message)})
+    })
+  )
+end
+
+fn mcp_bad_request(status: Int, code: Int, message: Text) : Response
+  encoded_json_response(
+    status,
+    Json.Object({
+      "jsonrpc": Json.String("2.0"),
+      "id": Json.Null,
+      "error": Json.Object({"code": Json.int(code), "message": Json.String(message)})
+    })
+  )
+end
+
+fn mcp_parse_request(req: Request, server_name: Text, tools_json: Json) : McpParsed
+  if req.method == "GET"
+    return McpReply(
+      res: encoded_json_response(405, Json.Object({"error": Json.String("method_not_allowed")}))
+        .with_header("Allow", "POST, DELETE")
+    )
+  end
+  if req.method == "DELETE"
+    delete_res = case req.header("Mcp-Session-Id")
+      Some(sid) if not sid.trim.empty?:
+        Response(
+          status: 200,
+          headers: [("X-Mo-Mcp-Session", "close"), ("X-Mo-Mcp-Session-Id", sid.trim)],
+          body: "".bytes
+        )
+      Some(_) | None:
+        encoded_json_response(400, Json.Object({"error": Json.String("missing_mcp_session_id")}))
+    end
+    return McpReply(res: delete_res)
+  end
+  if req.method != "POST"
+    return McpReply(
+      res: encoded_json_response(405, Json.Object({"error": Json.String("method_not_allowed")}))
+        .with_header("Allow", "POST, DELETE")
+    )
+  end
+  if req.body.size > 10485760
+    return McpReply(
+      res: encoded_json_response(413, Json.Object({"error": Json.String("payload_too_large")}))
+    )
+  end
+  if not mcp_accepts_json?(req)
+    return McpReply(
+      res: encoded_json_response(406, Json.Object({"error": Json.String("not_acceptable")}))
+    )
+  end
+  body_text = case req.body.decode_utf8
+    Some(s): s
+    None:
+      return McpReply(res: mcp_bad_request(400, -32700, "request body is not valid UTF-8"))
+  end
+  parsed = case Json.parse(body_text)
+    Ok(j): j
+    Error(_): return McpReply(res: mcp_bad_request(400, -32700, "parse error"))
+  end
+  obj = case parsed
+    Json.Object(m): m
+    Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_):
+      return McpReply(res: mcp_bad_request(400, -32600, "invalid JSON-RPC request"))
+  end
+  if obj.get("jsonrpc") != Some(Json.String("2.0"))
+    return McpReply(res: mcp_bad_request(400, -32600, "jsonrpc must be \"2.0\""))
+  end
+  method = case obj.get("method")
+    Some(Json.String(m)) if not m.empty?: m
+    Some(_) | None:
+      return McpReply(res: mcp_bad_request(400, -32600, "method must be a non-empty string"))
+  end
+  req_id = case obj.get("id")
+    None:
+      case req.header("MCP-Protocol-Version")
+        Some(pv) if not mcp_protocol_supported?(pv.trim):
+          return McpReply(
+            res: encoded_json_response(
+              400,
+              Json.Object({"error": Json.String("unsupported_protocol_version")})
+            )
+          )
+        Some(_) | None: Unit
+      end
+      return McpReply(res: Response(status: 202, headers: [], body: "".bytes))
+    Some(Json.String(s)): Json.String(s)
+    Some(Json.Number(n)): Json.Number(n)
+    Some(Json.Null) | Some(Json.Boolean(_)) | Some(Json.Array(_)) | Some(Json.Object(_)):
+      return McpReply(res: mcp_bad_request(400, -32600, "request id must be a string or number"))
+  end
+  if method != "initialize"
+    case req.header("MCP-Protocol-Version")
+      Some(pv) if not mcp_protocol_supported?(pv.trim):
+        return McpReply(
+          res: encoded_json_response(
+            400,
+            Json.Object({"error": Json.String("unsupported_protocol_version")})
+          )
+        )
+      Some(_) | None: Unit
+    end
+  end
+  if method == "initialize"
+    body = Json.Object({
+      "jsonrpc": Json.String("2.0"),
+      "id": req_id,
+      "result": Json.Object({
+        "protocolVersion": Json.String("2025-06-18"),
+        "capabilities": Json.Object({"tools": Json.Object({})}),
+        "serverInfo": Json.Object({
+          "name": Json.String(server_name),
+          "version": Json.String("0.1.0")
+        })
+      })
+    })
+    return McpReply(
+      res: encoded_json_response(200, body)
+        .with_header("MCP-Protocol-Version", "2025-06-18")
+        .with_header("X-Mo-Mcp-Session", "open")
+    )
+  end
+  if method == "ping"
+    return McpReply(
+      res: encoded_json_response(
+        200,
+        Json.Object({"jsonrpc": Json.String("2.0"), "id": req_id, "result": Json.Object({})})
+      )
+    )
+  end
+  if method == "tools/list"
+    return McpReply(
+      res: encoded_json_response(
+        200,
+        Json.Object({
+          "jsonrpc": Json.String("2.0"),
+          "id": req_id,
+          "result": Json.Object({"tools": tools_json})
+        })
+      )
+    )
+  end
+  if method == "tools/call"
+    pobj = case obj.get("params")
+      Some(Json.Object(m)): m
+      Some(_) | None:
+        return McpReply(
+          res: mcp_error_response(req_id, -32602, "tools/call requires params object")
+        )
+    end
+    tname = case pobj.get("name")
+      Some(Json.String(n)) if not n.empty?: n
+      Some(_) | None:
+        return McpReply(res: mcp_error_response(req_id, -32602, "tools/call requires tool name"))
+    end
+    args_json = case pobj.get("arguments")
+      None: Json.Object({})
+      Some(Json.Object(am)): Json.Object(am)
+      Some(_):
+        return McpReply(
+          res: mcp_error_response(req_id, -32602, "tools/call arguments must be a JSON object")
+        )
+    end
+    return McpCall(id: req_id, tool_name: tname, arguments: args_json)
+  end
+  McpReply(res: mcp_error_response(req_id, -32601, "method not found: #{method}"))
+end
+
+fn mcp_unknown_argument(args: Json, allowed: List(Text)) : Option(Text)
+  case args
+    Json.Object(m):
+      for kv in m.entries
+        return Some(kv.0) if not allowed.contains?(kv.0)
+      end
+      None
+    Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_): None
+  end
+end
+
+fn mcp_object_get_required(args: Json, name: Text) : Result(Json, Text)
+  case args.get(name)
+    Some(v): Ok(v)
+    None: Error("missing required argument: #{name}")
+  end
+end
+
+fn mcp_object_get_optional(args: Json, name: Text) : Json
+  case args.get(name)
+    Some(v): v
+    None: Json.Null
+  end
+end
+
+fn mcp_missing_arg_response(id_json: Json, msg: Text) : Response
+  mcp_error_response(id_json, -32602, msg)
+end
+
+fn mcp_unknown_tool_response(id_json: Json, tool_name: Text) : Response
+  mcp_error_response(id_json, -32602, "unknown tool: #{tool_name}")
+end
+
+fn mcp_unknown_arg_response(id_json: Json, key: Text) : Response
+  mcp_error_response(id_json, -32602, "unknown argument: #{key}")
+end
+
+fn mcp_decode_error(id_json: Json, param_name: Text, err: Json.JsonDecodeError) : Response
+  reason = case err
+    Json.NotUtf8: "not valid UTF-8"
+    Json.Syntax(pe): "#{pe}"
+    Json.Mismatch(path: ptr, message: msg):
+      if ptr.empty?: msg else: "#{ptr}: #{msg}"
+  end
+  mcp_error_response(id_json, -32602, "invalid argument #{param_name}: #{reason}")
+end
+
+fn mcp_tool_ok(id_json: Json, structured: Option(Json), fallback_text: Text) : Response
+  result_obj = case structured
+    Some(sc):
+      txt = if fallback_text.empty?: sc.to_text else: fallback_text
+      Json.Object({
+        "content": Json.Array([Json.Object({"type": Json.String("text"), "text": Json.String(txt)})]),
+        "structuredContent": sc
+      })
+    None:
+      txt = if fallback_text.empty?: "ok" else: fallback_text
+      Json.Object({
+        "content": Json.Array([Json.Object({"type": Json.String("text"), "text": Json.String(txt)})])
+      })
+  end
+  encoded_json_response(200, Json.Object({"jsonrpc": Json.String("2.0"), "id": id_json, "result": result_obj}))
+end
+
+fn mcp_tool_err(id_json: Json, err_json: Json) : Response
+  txt = case err_json
+    Json.String(s): s
+    Json.Null | Json.Boolean(_) | Json.Number(_) | Json.Array(_) | Json.Object(_): err_json.to_text
+  end
+  result_obj = Json.Object({
+    "content": Json.Array([Json.Object({"type": Json.String("text"), "text": Json.String(txt)})]),
+    "structuredContent": Json.Object({"error": err_json}),
+    "isError": Json.Boolean(true)
+  })
+  encoded_json_response(200, Json.Object({"jsonrpc": Json.String("2.0"), "id": id_json, "result": result_obj}))
+end
+
+fn mcp_actor_down(id_json: Json, err: SimulationError) : Response
+  mcp_tool_err(id_json, Json.String("#{err}"))
+end
+
+fn make_mcp_init_request(path: Text) : Request
+  body = Json.Object({
+    "jsonrpc": Json.String("2.0"),
+    "id": Json.int(1),
+    "method": Json.String("initialize"),
+    "params": Json.Object({
+      "protocolVersion": Json.String("2025-06-18"),
+      "capabilities": Json.Object({}),
+      "clientInfo": Json.Object({"name": Json.String("ApiTest"), "version": Json.String("0.1.0")})
+    })
+  })
+  post(path)
+    .with_header("Accept", "application/json, text/event-stream")
+    .with_header("MCP-Protocol-Version", "2025-06-18")
+    .with_json(body)
+end
+
+fn make_mcp_call_request(init_res: Response, path: Text, tool_name: Text, args: Json) : Request
+  body = Json.Object({
+    "jsonrpc": Json.String("2.0"),
+    "id": Json.int(2),
+    "method": Json.String("tools/call"),
+    "params": Json.Object({"name": Json.String(tool_name), "arguments": args})
+  })
+  var req = post(path)
+    .with_header("Accept", "application/json, text/event-stream")
+    .with_header("MCP-Protocol-Version", "2025-06-18")
+  case init_res.header("Mcp-Session-Id")
+    Some(sid) if not sid.trim.empty?:
+      req = req.with_header("Mcp-Session-Id", sid.trim)
+    Some(_) | None: Unit
+  end
+  req.with_json(body)
+end
+
 test "request and response builders, path matching and validation helpers"
   req = post("/users?dry_run=true").with_bearer("tok123").with_json({"name": "Ada"})
   assert req.method == "POST"
@@ -1405,4 +1725,40 @@ test "request and response builders, path matching and validation helpers"
   assert denied_res.status == 200
   assert denied_res.sse_relay_spec == None
   assert denied_res.text == "event: ai.error\ndata: {\"error\":\"upstream_connect_failed\"}\n\n"
+
+  tools_schema = Json.Array([Json.Object({"name": Json.String("ping")})])
+  bad_get = get("/mcp")
+  case mcp_parse_request(bad_get, "Demo", tools_schema)
+    McpReply(res: r):
+      assert r.status == 405
+      assert r.header("Allow") == Some("POST, DELETE")
+    McpCall(id: _, tool_name: _, arguments: _): assert false
+  end
+
+  init_req = make_mcp_init_request("/mcp")
+  case mcp_parse_request(init_req, "Demo", tools_schema)
+    McpReply(res: r):
+      assert r.status == 200
+      assert r.header("MCP-Protocol-Version") == Some("2025-06-18")
+      assert r.header("X-Mo-Mcp-Session") == Some("open")
+      case mcp_parse_request(
+        make_mcp_call_request(
+          r.with_header("Mcp-Session-Id", "sess-1"),
+          "/mcp",
+          "ping",
+          Json.Object({"x": Json.int(1)})
+        ),
+        "Demo",
+        tools_schema
+      )
+        McpCall(id: _, tool_name: tname, arguments: args_obj):
+          assert tname == "ping"
+          assert mcp_unknown_argument(args_obj, ["x"]) == None
+          assert mcp_unknown_argument(args_obj, []) == Some("x")
+          assert mcp_object_get_required(args_obj, "x") == Ok(Json.int(1))
+          assert mcp_object_get_optional(args_obj, "missing") == Json.Null
+        McpReply(res: _): assert false
+      end
+    McpCall(id: _, tool_name: _, arguments: _): assert false
+  end
 end

@@ -3,11 +3,12 @@
 //! Durable Mo service runtime, SQLite store, MCP/HTTP protocol server, operator views,
 //! immutable export/fetch, offline history, live upgrades, and multi-worker `api` server.
 
-pub mod actor_store;
 #[cfg(unix)]
 pub(crate) mod api_admin;
 pub mod api_server;
 pub mod binary;
+#[cfg(unix)]
+pub mod durable_actors;
 pub mod fetch;
 pub mod history;
 pub mod listener;
@@ -18,6 +19,7 @@ pub(crate) mod sse_broker;
 pub use sse_broker::{JsonValue, find_json_field, parse_json};
 pub(crate) mod sse_relay;
 pub mod store;
+pub mod store_path;
 #[cfg(unix)]
 mod tls_front;
 pub mod upgrade;

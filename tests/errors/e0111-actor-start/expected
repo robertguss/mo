@@ -1,0 +1,7 @@
+error E0111: Actor.start must name a visible actor type  tests/errors/e0111-actor-start/main.mo:4:25
+
+  4 |   _sim = Actor.start_at(Main, Time.parse("2026-01-01T00:00:00Z") or stop "time")
+    |                         ^^^^ Actor.start must name a visible actor type
+
+Write Actor.start(RateLimiter) or Actor.start(Mod.RateLimiter) naming an actor declared in scope (reference 11.7).
+

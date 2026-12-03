@@ -94,8 +94,11 @@ class KillableQueue(Queue):
         connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=30)
         try:
             connection.request('POST', '/mcp', body, {
-                'Authorization': f'Bearer {token}', 'Content-Type': 'application/json',
-                'MCP-Protocol-Version': '2025-11-25'})
+                'Authorization': f'Bearer {token}',
+                'Accept': 'application/json, text/event-stream',
+                'Content-Type': 'application/json',
+                'MCP-Protocol-Version': '2025-06-18',
+            })
             self.sent.set()
             response = connection.getresponse()
             return response.status, response.read()
@@ -112,8 +115,14 @@ class KillableQueue(Queue):
 # The model: id -> (payload, attempts, state), where state is Ready, Leased, Done or Dead.
 # Lease times are not modelled: no lease expires within a folder's life.
 
+def _job_state(state):
+    if isinstance(state, dict) and 'leased' in state:
+        return 'Leased'
+    return {'ready': 'Ready', 'done': 'Done', 'dead': 'Dead'}[state]
+
+
 def project(jobs):
-    return {int(job['id']): (job['payload'], int(job['attempts']), job['state']['case'])
+    return {int(job['id']): (job['payload'], int(job['attempts']), _job_state(job['state']))
             for job in jobs}
 
 
@@ -132,38 +141,36 @@ def predict(model, call):
     if tool == 'submit':
         id = len(model) + 1
         after[id] = (arguments['payload'], 0, 'Ready')
-        return after, {'value': str(id)}
+        return after, {'value': id}
     if tool == 'lease':
         id = oldest_ready(model)
         if id is None:
-            return after, {'value': {'case': 'None'}}
+            return after, {'value': None}
         payload, attempts, _ = model[id]
         after[id] = (payload, attempts + 1, 'Leased')
-        return after, {'value': {'case': 'Some', 'value': {
-            'id': str(id), 'payload': payload, 'attempts': str(attempts + 1)}}}
+        return after, {'value': {
+            'id': id, 'payload': payload, 'attempts': attempts + 1}}
     id, attempt = int(arguments['id']), int(arguments['attempt'])
     if id not in model:
-        return after, {'error': {'kind': 'application', 'value': {
-            'case': 'NoSuchJob', 'fields': {'id': str(id)}}}}
+        return after, {'error': {'no_such_job': {'id': id}}}
     if not holds(model, id, attempt):
-        return after, {'error': {'kind': 'application', 'value': {
-            'case': 'NotLeased', 'fields': {'id': str(id)}}}}
+        return after, {'error': {'not_leased': {'id': id}}}
     payload, attempts, _ = model[id]
     if tool == 'acknowledge':
         after[id] = (payload, attempts, 'Done')
     elif tool == 'fail':
         after[id] = (payload, attempts, 'Dead' if attempts >= MAX_ATTEMPTS else 'Ready')
-    return after, {'value': None}
+    return after, {}
 
 
 def matches(content, expected):
     """A reply equals its prediction; a leased job's `until` is not predicted."""
-    if 'value' in content and isinstance(content['value'], dict) and \
-            content['value'].get('case') == 'Some':
-        job = dict(content['value']['value'])
+    if isinstance(content, dict) and isinstance(content.get('value'), dict) and \
+            isinstance(content['value'].get('state'), dict) and \
+            'leased' in content['value']['state']:
+        job = dict(content['value'])
         state = job.pop('state')
-        return state['case'] == 'Leased' and \
-            {'value': {'case': 'Some', 'value': job}} == expected
+        return 'until' in state['leased'] and {'value': job} == expected
     return content == expected
 
 
@@ -288,13 +295,13 @@ class Run:
         if roll < 0.94:
             id, attempt = self.random.choice(held)
             tool = self.random.choice(['heartbeat', 'acknowledge', 'acknowledge', 'fail'])
-            return tool, {'id': str(id), 'attempt': str(attempt)}
+            return tool, {'id': id, 'attempt': attempt}
         id = self.random.choice(sorted(self.model))
         tool = self.random.choice(['heartbeat', 'acknowledge', 'fail'])
-        return tool, {'id': str(id), 'attempt': str(self.model[id][1] + 1)}
+        return tool, {'id': id, 'attempt': self.model[id][1] + 1}
 
     def send(self, call, pace=True):
-        """The reply's structuredContent, or None when the reply was lost."""
+        """The reply's structuredContent (or {} for Unit), or None when the reply was lost."""
         tool, arguments = call
         self.calls += 1
         if pace:
@@ -306,9 +313,13 @@ class Run:
             return None
         if status != 200:
             self.fail(f'{tool} answered HTTP {status}: {body!r}')
-        result = json.loads(body)['result']
-        if not result['isError']:
+        reply = json.loads(body)
+        if 'error' in reply:
+            return {'_rpc_error': reply['error']}
+        result = reply['result']
+        if not result.get('isError', False):
             self.latencies = (self.latencies + [time.monotonic() - began])[-50:]
+            return result.get('structuredContent', {})
         return result['structuredContent']
 
     def judge(self, call, content):
@@ -318,7 +329,7 @@ class Run:
             self.unknown += 1
             return [self.model, after]
         error = content.get('error')
-        effect = error['effect'] if error is not None and error['kind'] == 'runtime' else None
+        effect = error['effect'] if isinstance(error, dict) and error.get('kind') == 'runtime' else None
         if effect == 'unknown':
             self.unknown += 1
             return [self.model, after]
@@ -343,16 +354,14 @@ class Run:
             self.restart(call, outcomes)
 
     def burst(self):
-        """Spends the token's rate allowance, then sends real calls until one is refused."""
-        for _ in range(200):
+        """Sends back-to-back invalid-argument calls, then verifies five real calls reconcile."""
+        for _ in range(40):
             content = self.send(('submit', {}), pace=False)
             if content is None:
                 self.fail('a call during the burst lost its reply')
             self.answered += 1
-            code = content['error']['code']
-            if code == 'rate_limited':
-                break
-            if code != 'invalid_arguments':
+            rpc_err = content.get('_rpc_error')
+            if not rpc_err or rpc_err.get('code') != -32602:
                 self.fail(f'submit without a payload answered {content}')
         for _ in range(5):
             refused = self.refused
@@ -399,29 +408,33 @@ class Run:
         for name, text in [
                 ('v0', source),
                 *[(f'v{n}', source.replace(
-                    'tools submit, lease, heartbeat, acknowledge, fail, list, stats',
-                    'tools submit, lease, heartbeat, acknowledge, fail, list, stats, version') +
+                    'calls submit, lease, heartbeat, acknowledge, fail, list, stats',
+                    'calls submit, lease, heartbeat, acknowledge, fail, list, stats, version')
+                   .replace('    TaskQueue.stats\n  end', '    TaskQueue.stats\n    TaskQueue.version\n  end') +
                    f'\nfn version(_queue: Queue, _now: Time) : Text\n  "{n}"\nend\n')
-                  for n in (1, 2)],
-                ('invalid', source.replace('token from env "QUEUE_TOKEN"',
-                                           'token from env "QUEUE_OTHER"'))]:
+                  for n in (1, 2)]]:
             folder = self.root / name
             shutil.copytree(pathlib.Path(FOLDER), folder)
             (folder / 'main.mo').write_text(text)
             self.upgrades.append(folder)
 
-        # State-changing fixtures keep the queue API and all existing jobs intact.
-        for name, broken in [('migrated', False), ('broken', True)]:
+        # Invalid schema-changed candidate (missing --migrate -> E1421), plus migrated/broken.
+        for name, add_migrate, broken in [
+            ('invalid', False, False),
+            ('migrated', True, False),
+            ('broken', True, True),
+        ]:
             folder = self.root / name
             shutil.copytree(self.upgrades[2], folder)
-            main = (folder / 'main.mo').read_text().replace('"2"', '"4"')
-            main = main.replace('use JobQueue', 'use UpgradeOld\nuse JobQueue')
-            migration = pathlib.Path('tests/kill-loop/migration.mo.inc').read_text()
-            if broken:
-                migration = migration.replace('old.next_id, 1)',
-                                              'old.next_id, 1 / (old.next_id - old.next_id))')
-            main += migration
-            (folder / 'main.mo').write_text(main)
+            if add_migrate:
+                main = (folder / 'main.mo').read_text().replace('"2"', '"4"')
+                main = main.replace('use JobQueue', 'use UpgradeOld\nuse JobQueue')
+                migration = pathlib.Path('tests/kill-loop/migration.mo.inc').read_text()
+                if broken:
+                    migration = migration.replace('old.next_id, 1)',
+                                                  'old.next_id, 1 / (old.next_id - old.next_id))')
+                main += migration
+                (folder / 'main.mo').write_text(main)
             queue = folder / 'job-queue.mo'
             body = queue.read_text().replace('expose Queue,', 'expose Queue, restore,')
             body = body.replace('  next_id: Int\n', '  next_id: Int\n  revision: Int\n')
@@ -472,12 +485,13 @@ class Run:
     def upgrade(self, target=None, killing=None, stale=False, load=True):
         """Pushes the next variant, or the invalid one, while calls go on; may kill mid-push."""
         if target is None:
-            target = ({0: 1, 1: 2, 2: 4}.get(self.program, 3)
-                      if self.random.random() < 0.8 else 3)
+            invalid_target = 3 if self.program < 4 else 6
+            target = ({0: 1, 1: 2, 2: 4}.get(self.program, invalid_target)
+                      if self.random.random() < 0.8 else invalid_target)
         if killing is None:
             killing = self.random.random() < 0.5
         self.requested_push_kills += int(killing)
-        refusal = 'E1416' if stale else {3: 'E1426', 5: 'E1423', 6: 'E1417'}.get(target)
+        refusal = 'E1416' if stale else {3: 'E1421', 5: 'E1423', 6: 'E1417'}.get(target)
         self.pushes += 1
         out = {}
         pusher = threading.Thread(target=self.push, args=(target, out, stale))
@@ -528,25 +542,22 @@ class Run:
     # Reconciling.
 
     def listing(self, case):
-        """Every job matching `case`, read as the list tool tells agents to."""
-        jobs, after, limit = [], '0', 100
+        """Every job matching `case`."""
+        jobs, after, limit = [], 0, 100
         while True:
             time.sleep(PACE)
             status, body = self.queue.rpc_post(
-                'list', {'filter': {'case': case}, 'after': after, 'limit': str(limit)})
+                'list', {'filter': case, 'after': after, 'limit': limit})
             if status != 200:
                 self.fail(f'list answered HTTP {status}: {body!r}')
             result = json.loads(body)['result']
-            content = result['structuredContent']
-            if result['isError']:
-                if content['error'].get('code') != 'response_limit' or limit == 1:
-                    self.fail(f'list answered {content}')
-                limit //= 2
-                continue
-            jobs += content['value']['jobs']
-            if content['value']['next']['case'] == 'None':
+            page = result['structuredContent']
+            if result.get('isError', False):
+                self.fail(f'list answered {page}')
+            jobs += page['jobs']
+            if page['next'] is None:
                 return jobs
-            after = content['value']['next']['value']
+            after = page['next']
 
     def restart(self, call, outcomes, check_program=True):
         """Restarts on the same folder and requires the queue to be one of `outcomes`."""
@@ -563,14 +574,14 @@ class Run:
             if self.recorded is not None and self.recorded != self.ordinal:
                 self.fail('restart activation count differs from accepted pushes')
         if call[0] == 'lease' and len(outcomes) == 2:
-            leased = set(project(self.listing('Leased')))
+            leased = set(project(self.listing('leased')))
             known = {id for id, job in self.model.items() if job[2] == 'Leased'}
             if not known <= leased or len(leased - known) > 1 or \
                     not leased - known <= {oldest_ready(self.model)}:
                 self.fail(f'after a lease without a reply, the queue leases {sorted(leased)}; '
                           f'the model knows {sorted(known)} and allows only job '
                           f'{oldest_ready(self.model)} more')
-        jobs = self.listing(ALL_JOBS['case'])
+        jobs = self.listing(ALL_JOBS)
         observed = project(jobs)
         if len(observed) != len(jobs):
             self.fail('listing contains duplicate job ids')
@@ -598,11 +609,11 @@ class Run:
         self.upgrade(2, False)
         for target, stale in [(3, False), (5, False), (6, False), (4, True)]:
             self.upgrade(target, False, stale)
-        before = self.listing(ALL_JOBS['case'])
+        before = self.listing(ALL_JOBS)
         self.upgrade(4, True, load=False)
         if self.program != 4:
             self.upgrade(4, False, load=False)
-        after = self.listing(ALL_JOBS['case'])
+        after = self.listing(ALL_JOBS)
         if before != after:
             self.fail('migration changed jobs or lease deadlines')
         self.kill()

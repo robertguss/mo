@@ -66,15 +66,15 @@ def guide_claims(binary):
         assert f"`{name}`" in guide
     # ci/check_offline.py exercises the offline commands' claims against real data folders.
     assert ("On the service host, `mo history`, `mo replay` and `mo query` read a stopped data "
-            "folder or an artifact without starting the service, as Diagnose a failure offline "
+            "folder or an artifact without starting the server, as Diagnose a failure offline "
             "says.") in guide
-    assert "mo fetch --admin-socket PATH --export failure ID --out failure.moex" in guide
+    assert "mo fetch --admin-socket PATH [--actor NAME] --export failure ID --out failure.moex" in guide
     # ci/check_upgrade_live.py and ci/check_upgrade_remote.py exercise these claims through
     # mo serve, mo push, mo query and mo fetch over --admin-socket.
     for name in SERVE_UPGRADE_NAMES:
         assert f"`{name}`" in guide
     for sentence in ("Exit 1 means a refusal or client failure; exit 2 means invalid command usage or base digest.",
-                     "Public HTTP (`--port N`) exposes only the tools declared in `service ... end`.",
+                     "Public HTTP (`--port N`) exposes the `api` block's routes, static mounts, and `mcp \"/path\"` endpoints",
                      "Only the nine operator views are read-only; the three upgrade tools carry "
                      "`readOnlyHint: false`, and commit carries `destructiveHint: true`.",
                      "When `--base` is omitted, `mo push` reads the active program's source digest "
@@ -83,7 +83,7 @@ def guide_claims(binary):
                      "nothing",
                      "Where the host can confine, `--unconfined` changes nothing.",
                      "a new GET replaces it.",
-                     "fetch an export with `mo fetch`, and replay or query a fetched export with "
+                     "fetch an export with `mo fetch` (`[--actor NAME]`), and replay or query a fetched export with "
                      "the same `mo` build and the deployed source."):
         assert sentence in guide, f"docs/agent-guide.md no longer says: {sentence}"
     assert ("A wrong version that stops is kept out of the rate, and so is one that does not check "
@@ -93,8 +93,8 @@ def guide_claims(binary):
             "`NEW` is given) to `NEW`: capability authority (including `Files.within`, "
             "`ReadFiles.within`, `Files.read_only`, `Network.allow_hosts`, `Command.within` and "
             "`Command.allow_programs` narrowings), exposed "
-            "signatures and service tools, saved state schema (`migration_required`), and "
-            "behavioral contracts by running `OLD`'s promises, service promises and examples "
+            "signatures and actor calls, saved state schema (`migration_required`), and "
+            "behavioral contracts by running `OLD`'s promises, actor promises and examples "
             "against `NEW`.") in guide
     blocks = guide.split("```mo\n")
     assert len(blocks) == 3, "the guide has two Mo programs: the API call and its example"
@@ -124,7 +124,7 @@ def guide_claims(binary):
     says("`mo replay`, `mo query` and `mo history` exit 0 when the requested result holds, 1 when "
          "it does not or a check refused, and 2 for a mistake in the command")
     assert ("The function is not generic (E1410), holds no capability or function in its "
-            "parameters or result (E1411), takes the main service's state type first (E1412) and "
+            "parameters or result (E1411), takes the selected durable actor's state type first (E1412) and "
             "then exactly the inputs above (E1413).") in " ".join(guide.split())
     with tempfile.TemporaryDirectory() as empty:
         result = run(binary, ["history", empty], 1)
@@ -155,40 +155,40 @@ def guide_claims(binary):
          "compile, use that instead.",
          "Deleting a required spec, promise or capability to silence a diagnostic leaves the "
          "task undone.")
-    says("This build checks, formats, fixes and serves `service ... end` blocks (reference 11.5).",
+    says("Standalone `service ... end` blocks and `Simulation` have been retired (E0099, reference 11.5); "
+         "use `durable actor Name ... end` (reference 11.7) exposed through `api` `mcp \"/mcp\"` (reference 11.6).",
          "`mo check --emit=bytecode FILE` prints the program's bytecode as indexed text, with a "
-         "`services` section holding one descriptor for each module that declares a service, "
+         "`services` section holding one descriptor for each module that declares an actor, "
          "including imported modules.",
          "It works on a module without `main`.",
-         "`mo emit FILE -o OUT` writes the same descriptors and accepts a service without `main`.",
-         "Neither command evaluates a service's start value or reads its token, and `mo run` "
-         "still does not start a service (E1408).",
+         "`mo emit FILE -o OUT` writes the same descriptors and accepts a `durable actor` or `api` module without `main`.",
+         "Neither command evaluates an actor's start value, and `mo run` "
+         "still refuses durable-actor and `api`-only entry modules (E1408).",
          "`mo check --emit=core FILE` shows the start value and timer intervals as ordinary "
-         "functions but no service registration, so Core output alone cannot reconstruct a service.",
-         "`mo test` never reads a service's token, and starts a service on its own only in the "
-         "service's recovery check, below.",
-         "Tests and examples can explicitly start one with `Simulation.start(Module, at)`, "
-         "send registered tools with `Simulation.send(handle, Module.tool, args...)`, "
+         "functions but no actor registration, so Core output alone cannot reconstruct a durable actor.",
+         "`mo test` runs `Actor.start(ActorType)` and `Actor.start_at(ActorType, at)` in memory and "
+         "starts an actor automatically only in its recovery check, below.",
+         "Tests and examples can send calls with `Actor.send(handle, ActorType.call, args...)`, "
+         "read state with `Actor.state(handle)` (`E0098` outside tests, examples and promises), "
          "advance its fake clock, and crash/restart through the real log and snapshot path "
          "backed by an in-memory store.",
-         "`send` returns the complete declared handler result inside another `Result`; "
+         "`send` returns the projected handler reply inside `Result(ProjectedReply, SimulationError)`; "
          "an application `Error` is still inside `Ok`.",
          "Helpers may receive the handle.",
-         "A promise whose inputs include a `Simulation` is E1400; promises over a service's "
-         "sequences of steps are deferred.",
-         "Importing a service module does not start it.",
+         "A promise whose inputs include an actor capability or `ApiTest.App` is E1400.",
+         "Importing an actor module does not start it.",
          "`mo fix` applies neither alternative.",
-         "A `Result(State, E)` tool receives no fixes.",
+         "A `Result(State, E)` callable receives no fixes.",
          "Functions on the module's `expose` line receive no fixes because callers in other "
          "modules cannot be updated.",
          "Functions whose names end in `?` receive no fixes because a `?` name must still "
          "return `Bool`.")
-    refuses(['run', 'tests/errors/e1408/main.mo'], '1408', 'mo run does not start services yet',
-            '`mo run` on a service entry module still refuses with E1408, '
-            '"mo run does not start services yet".')
+    refuses(['run', 'tests/errors/e1408/main.mo'], '1408', 'mo run does not start durable actors; use mo serve',
+            '`mo run` on a durable-actor entry module refuses with E1408, '
+            '"mo run does not start durable actors; use mo serve".')
     refuses(['check', 'tests/errors/e0101/main.mo'], '0101',
             'a service tool returns only its state',
-            'A service tool that returns exactly `State` or `Result(State, E)` gets E0101, '
+            'An actor callable that returns exactly `State` or `Result(State, E)` gets E0101, '
             '"a service tool returns only its state".')
     refuses(['check', 'tests/errors/e0100-generic/main.mo'], '0100',
             'a service handler is generic',
@@ -198,19 +198,19 @@ def guide_claims(binary):
     assert not simulation.stderr and simulation.stdout.endswith(b"11 passed, 0 failed, 0 stopped\n")
     refused = run(binary, ['test', 'tests/errors/e1400-simulation/main.mo'], 1)
     assert b"error E1400: " in refused.stderr and b"promise" in refused.stderr, refused.stderr
-    says("`mo test` runs one recovery check for each service in the program, named after its "
+    says("`mo test` runs one recovery check for each actor in the program, named after its "
          "module, such as `Counter.service.recovery` (reference 12.5).",
          "Its author writes nothing for it.",
          "`--list` prints it after its module's other checks, and `--only` and `--in` select it.",
-         "A service's own promises (reference 12.2) are checked on the same sequences.",
+         "An actor's own promises (reference 12.2) are checked on the same sequences.",
          "Each is named after its position, such as `Counter.service.promise.1`, listed just "
          "before the recovery check, and judged after every step it covers, restarts included.",
-         "Every service check runs its whole plan of 200 sequences, which `--calls` caps; "
+         "Every actor check runs its whole plan of 200 sequences, which `--calls` caps; "
          "`--seconds` does not apply.",
          "A promise body that runs past `MO_LIMIT_SERVICE_WORK` stops with that bug.",
-         "For `counter.mo` under Run a service, `mo test counter.mo` prints "
-         "`passed Counter.service.promise.1  counter.mo:8:3`, "
-         "`passed Counter.service.promise.2  counter.mo:13:3` and "
+         "For `counter.mo` under Run a durable actor, `mo test counter.mo` prints "
+         "`passed Counter.service.promise.1  counter.mo:7:3`, "
+         "`passed Counter.service.promise.2  counter.mo:12:3` and "
          "`passed Counter.service.recovery  counter.mo:3:1`, then `3 passed, 0 failed, 0 stopped`.",
          "When the start value stops, the check stops with that bug.",
          "`mo test FILE` checks its examples, promises, tests and recovery checks.",
@@ -221,8 +221,8 @@ def guide_claims(binary):
                                  capture_output=True, timeout=60)
         assert counter.returncode == 0 and not counter.stderr, counter
         assert counter.stdout == (
-            b"passed Counter.service.promise.1  counter.mo:8:3\n"
-            b"passed Counter.service.promise.2  counter.mo:13:3\n"
+            b"passed Counter.service.promise.1  counter.mo:7:3\n"
+            b"passed Counter.service.promise.2  counter.mo:12:3\n"
             b"passed Counter.service.recovery  counter.mo:3:1\n"
             b"3 passed, 0 failed, 0 stopped\n"), counter.stdout
         listed = subprocess.run([str(binary), "test", "--list", "counter.mo"], cwd=directory,
@@ -234,8 +234,8 @@ def guide_claims(binary):
                                        cwd=directory, capture_output=True, timeout=30)
         assert mutant_listed.stdout.decode().splitlines() == [
             "Counter.service.promise.1", "Counter.service.promise.2", "Counter.service.recovery",
-            "mutant counter.mo:20:10 Counter.add: arithmetic, `+` to `-`",
-            "mutant counter.mo:20:26 Counter.add: arithmetic, `+` to `-`",
+            "mutant counter.mo:19:10 Counter.add: arithmetic, `+` to `-`",
+            "mutant counter.mo:19:26 Counter.add: arithmetic, `+` to `-`",
             "function Counter.add: 2 mutants", "function Counter.read: 0 mutants"], mutant_listed
         run(binary, ["format", str(pathlib.Path(directory) / "counter.mo")], 0)
         assert (pathlib.Path(directory) / "counter.mo").read_text() == SERVE_COUNTER
@@ -264,9 +264,9 @@ def guide_claims(binary):
              "`mo format` and `mo fix` rewrite the files they are given.")
         says("`mo emit FILE -o OUT` checks the program as `mo check` does, then writes its bytecode "
              "to `OUT`. `-o` is required, and `OUT` is never a source file of the program. A module "
-             "with neither `main` nor a service is E0079, as for `mo run`, and a file that cannot be written is "
+             "with neither `main`, an `api`, nor a `durable actor` is E0079, as for `mo run`, and a file that cannot be written is "
              "E1404. `mo run OUT [ARGS...]` loads, verifies and runs an emitted bytecode file directly without "
-             "source files; an unreadable or invalid bytecode file is E1404, a service entry module is E1408, "
+             "source files; an unreadable or invalid bytecode file is E1404, a durable-actor or `api`-only entry module is E1408, "
              "and a module without `main` is E0079.")
         unused = folder / "unused.mo"
         unused.write_text("module Unused\n\nfn one(x: Int) : Int\n  1\nend\n", encoding="utf-8")
@@ -544,7 +544,7 @@ def guide_claims(binary):
          "`SqliteError` cases (`OutsideFolder`, `NotPermitted`, `SqlFailed`) and `Sqlite.Value` cases are written with `Sqlite.` in front.",
          "`Sqlite.fake()` keeps databases in memory so two opens of one path on one fake share tables and rows.")
     says("This build checks, formats, fixes, tests and serves declarative `api ... end` HTTP/REST "
-         "servers (reference 11.6) alongside `lib/api.mo` (`use Api`).",
+         "and MCP servers (reference 11.6) alongside `lib/api.mo` (`use Api`).",
          "`static \"/prefix\" from \"rel/dir\"`",
          "nested `scope \"/prefix\" ... end` blocks (up to 8 levels deep)",
          "`mo serve FILE [--port N] [--bind HOST] [--workers N] [--watch] [--data DIR]`",

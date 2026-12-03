@@ -3,8 +3,9 @@
 ## meaning this program, job-queue.mo, lib/ or the compiler's output, refuses the
 ## saved data of a running queue.
 module Main
-expose JobFilter(..), Page(..), PageError(..), Stats(..), SubmitError(..)
-use JobQueue{Queue, Job, QueueError}
+expose TaskQueue, JobFilter(..), Page(..), PageError(..), Stats(..), SubmitError(..), TaskError(..)
+use Api
+use JobQueue{Queue, Job}
 
 max_payload_bytes = 2048
 max_jobs = 5000
@@ -12,11 +13,10 @@ max_page_jobs = 100
 lease_length = 30.minutes
 full_advice = "This limit counts every job ever submitted and never falls, so retrying cannot help. Tell a person."
 
-service
+durable actor TaskQueue
   state Queue = JobQueue.empty
-  tools submit, lease, heartbeat, acknowledge, fail, list, stats
+  calls submit, lease, heartbeat, acknowledge, fail, list, stats
   every 1.minute expire
-  token from env "QUEUE_TOKEN"
 
   promise
     ids(before).all?(fn(id) ids(after).contains?(id) end)
@@ -101,6 +101,33 @@ service
   end
 end
 
+fn require_bearer(req: Api.Request, next: fn(Api.Request) : Api.Response, env: Env) : Api.Response
+  expected = env.get("QUEUE_TOKEN") or ""
+  if expected.empty? or req.bearer_token != Some(expected)
+    return Api.response(
+      401,
+      [("Content-Type", "application/json")],
+      "{\"error\":\"unauthorized\"}".bytes
+    )
+  end
+  next(req)
+end
+
+api
+  port 8080
+  actor queue: TaskQueue
+  wrap require_bearer
+  mcp "/mcp"
+    TaskQueue.submit
+    TaskQueue.lease
+    TaskQueue.heartbeat
+    TaskQueue.acknowledge
+    TaskQueue.fail
+    TaskQueue.list
+    TaskQueue.stats
+  end
+end
+
 enum SubmitError
   PayloadTooLarge(limit: Int, bytes: Int)
   QueueFull(limit: Int, advice: Text)
@@ -134,13 +161,27 @@ struct Stats
   now: Time
 end
 
+enum TaskError
+  NoSuchJob(id: Int)
+  NotLeased(id: Int)
+  BadLease(milliseconds: Int)
+end
+
+fn wrap_queue_error(err: JobQueue.QueueError) : TaskError
+  case err
+    JobQueue.NoSuchJob(id: id): NoSuchJob(id: id)
+    JobQueue.NotLeased(id: id): NotLeased(id: id)
+    JobQueue.BadLease(length: length): BadLease(milliseconds: length.in_milliseconds)
+  end
+end
+
 ## Adds a task and returns its id. Every Int in this service, in arguments and
-## replies, is a JSON string.
+## replies, is a JSON integer.
 ## `payload` is free text handed to a worker unchanged, at most 2,048 bytes. Give
 ## a short brief and say where the rest is. It is kept for good and any token
 ## holder can read it, so keep secrets out.
 ## PayloadTooLarge gives the limit and the size sent: shorten it. HTTP 413 means
-## the request body passed 16 KiB, so the payload never reached the queue:
+## the request body passed 10 MiB, so the payload never reached the queue:
 ## shorten it.
 ## QueueFull: the limit of 5,000 counts every job ever submitted, including Done
 ## and Dead, and never falls. Retrying cannot help, so tell a person.
@@ -199,15 +240,14 @@ end
 ##   your id and attempt.
 ## - response_limit: on `list`, lower `limit`. On a tool that changes the queue,
 ##   the change was applied.
-fn lease(queue: Queue, now: Time) : Result((Queue, Option(Job)), QueueError)
-  JobQueue.lease(queue, now, lease_length)
+fn lease(queue: Queue, now: Time) : Result((Queue, Option(Job)), TaskError)
+  JobQueue.lease(queue, now, lease_length).map_error(wrap_queue_error)
 end
 
 ## Renews your lease for 30 minutes from now without counting an attempt. Call it
 ## about every 10 minutes while working, and before any step that may block for
-## over 20 minutes. `id` is `job.id` and `attempt` is `job.attempts`, both JSON
-## strings from `lease`. Safe to retry.
-## NotLeased: read the job with `list`, using filter {"case":"AllJobs"}, `after`
+## over 20 minutes. `id` is `job.id` and `attempt` is `job.attempts`. Safe to retry.
+## NotLeased: read the job with `list`, using filter `"all_jobs"`, `after`
 ## id - 1 and `limit` 1, then compare. Done with your attempt: your acknowledge
 ## landed, so that is success. Ready or Leased with your attempt: your lease ran
 ## out, so stop. Dead: stop and report. More attempts than yours: a later attempt
@@ -215,17 +255,16 @@ end
 ## NoSuchJob: the id is wrong; do not retry.
 ## Never repeat a call that got handler_failed, work_limit or memory_limit: it
 ## can stop the service for everyone.
-fn heartbeat(queue: Queue, now: Time, id: Int, attempt: Int) : Result((Queue, Unit), QueueError)
-  after = try JobQueue.heartbeat(queue, now, id, attempt)
+fn heartbeat(queue: Queue, now: Time, id: Int, attempt: Int) : Result((Queue, Unit), TaskError)
+  after = try JobQueue.heartbeat(queue, now, id, attempt).map_error(wrap_queue_error)
   Ok((after, Unit))
 end
 
 ## Marks your leased job Done. A task ends at hand-off: acknowledge when your PR
 ## opens or your work is delivered, not after a person reviews it. `id` is
-## `job.id` and `attempt` is `job.attempts`, both JSON strings from `lease`. Safe
-## to retry.
+## `job.id` and `attempt` is `job.attempts`. Safe to retry.
 ## NotLeased does not mean your work failed: read the job with `list`, using
-## filter {"case":"AllJobs"}, `after` id - 1 and `limit` 1, then compare. Done
+## filter `"all_jobs"`, `after` id - 1 and `limit` 1, then compare. Done
 ## with your attempt: your earlier acknowledge landed, so that is success. Ready
 ## or Leased with your attempt: your lease ran out, so stop and tell the
 ## coordinator what you delivered. Dead: stop and report. More attempts than
@@ -233,16 +272,16 @@ end
 ## NoSuchJob: the id is wrong; do not retry.
 ## Never repeat a call that got handler_failed, work_limit or memory_limit: it
 ## can stop the service for everyone.
-fn acknowledge(queue: Queue, now: Time, id: Int, attempt: Int) : Result((Queue, Unit), QueueError)
-  after = try JobQueue.acknowledge(queue, now, id, attempt)
+fn acknowledge(queue: Queue, now: Time, id: Int, attempt: Int) : Result((Queue, Unit), TaskError)
+  after = try JobQueue.acknowledge(queue, now, id, attempt).map_error(wrap_queue_error)
   Ok((after, Unit))
 end
 
 ## Gives your leased job back when you cannot finish it. It goes back to Ready,
 ## or to Dead on its third attempt, and a Dead job is never retried. The queue
 ## may hand the same job to the next `lease`. `id` is `job.id` and `attempt` is
-## `job.attempts`, both JSON strings from `lease`. Safe to retry.
-## NotLeased: read the job with `list`, using filter {"case":"AllJobs"}, `after`
+## `job.attempts`. Safe to retry.
+## NotLeased: read the job with `list`, using filter `"all_jobs"`, `after`
 ## id - 1 and `limit` 1, then compare. Done with your attempt: an earlier
 ## acknowledge landed. Ready or Leased with your attempt: your lease ran out or
 ## your earlier fail landed, so stop. Dead: stop and report. More attempts than
@@ -250,8 +289,8 @@ end
 ## NoSuchJob: the id is wrong; do not retry.
 ## Never repeat a call that got handler_failed, work_limit or memory_limit: it
 ## can stop the service for everyone.
-fn fail(queue: Queue, now: Time, id: Int, attempt: Int) : Result((Queue, Unit), QueueError)
-  after = try JobQueue.fail(queue, now, id, attempt)
+fn fail(queue: Queue, now: Time, id: Int, attempt: Int) : Result((Queue, Unit), TaskError)
+  after = try JobQueue.fail(queue, now, id, attempt).map_error(wrap_queue_error)
   Ok((after, Unit))
 end
 

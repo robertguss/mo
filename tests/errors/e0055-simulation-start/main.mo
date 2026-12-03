@@ -1,5 +1,5 @@
 module Main
 
 test "arity"
-  Simulation.start()
+  Actor.start_at()
 end

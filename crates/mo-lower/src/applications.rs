@@ -7,7 +7,8 @@ use mo_check::{
     SourceAbility,
 };
 use mo_core::{
-    Arm, CoreInteger, CoreNatural, Expr, ExprId, IoOp, ListOp, Lit, MapOp, Prim, SimOp, Ty, TyId,
+    Arm, CoreInteger, CoreNatural, Expr, ExprId, IoOp, ListOp, Lit, MapOp, Prim, ServiceTool,
+    SimOp, Ty, TyId,
 };
 use mo_def::ErrorCode;
 use mo_def::core_ops::{
@@ -21,7 +22,10 @@ use crate::abilities::{
     lower_compare, lower_from_json, lower_json_decode_call, lower_json_schema,
     lower_sqlite_decode_call, lower_to_json,
 };
-use crate::apis::{lower_apitest_run_job, lower_apitest_send, lower_apitest_start};
+use crate::apis::{
+    lower_apitest_mcp_call, lower_apitest_run_job, lower_apitest_send, lower_apitest_start,
+    new_generated_fn,
+};
 use crate::context::{LowerResult, UNSET_EXPR};
 use crate::cps::{BodyLowerer, ContinuationKind};
 use crate::scalar::{lower_error_text, lower_operator, lower_to_text};
@@ -357,6 +361,9 @@ pub(crate) fn lower_cps_application(
             };
         }
         if let Some(app_op) = native.strip_prefix("ApiTest.App.") {
+            if app_op == "mcp_call" {
+                return lower_apitest_mcp_call(b.p, args[0], args[1], args[2], args[3]);
+            }
             let slot = match app_op {
                 "send" => 0,
                 "run_job" => 1,
@@ -375,40 +382,6 @@ pub(crate) fn lower_cps_application(
                 func,
                 args: call_args,
             });
-        }
-
-        // Simulation.*
-        if let Some(member) = native.strip_prefix("Simulation.") {
-            let desc = b.p.number_text(u64::from(r.service.map_or(0, |s| s.0)))?;
-            let tool = b.p.number_text(u64::from(r.tool.unwrap_or(0)))?;
-            let sim_op = match member {
-                "start" => SimOp::Start {
-                    descriptor: CoreNatural { digits: desc },
-                },
-                "send" => {
-                    let mut arg_tys = Vec::with_capacity(r.operands.len().saturating_sub(1));
-                    for &op in r.operands.iter().skip(1) {
-                        arg_tys.push(b.lower_ty(b.row(op).ty)?);
-                    }
-                    let ok_src = b.p.source_type(r.ty).arguments[0];
-                    let res_ty = b.lower_ty(ok_src)?;
-                    SimOp::Send {
-                        descriptor: CoreNatural { digits: desc },
-                        tool: CoreNatural { digits: tool },
-                        arguments: arg_tys,
-                        result: res_ty,
-                    }
-                }
-                "advance" => SimOp::Advance,
-                "crash" => SimOp::Crash,
-                "restart" => SimOp::Restart,
-                _ => {
-                    return b
-                        .p
-                        .refuse(ErrorCode::LowerUnfinished, "unknown Simulation operation");
-                }
-            };
-            return b.p.expr_prim(Prim::Sim(sim_op), args);
         }
 
         // Actor.*
@@ -439,6 +412,115 @@ pub(crate) fn lower_cps_application(
                         _ => SimOp::Restart,
                     };
                     return b.p.expr_prim(Prim::Sim(sim_op), args);
+                }
+                "state" => {
+                    let svc_idx = r.service.map_or(0, |s| s.0 as usize);
+                    let (tool_idx, opt_state_ty) =
+                        if let Some(cached) = b.p.actor_state_tools[svc_idx] {
+                            cached
+                        } else {
+                            let svc_mod = b.p.program.services[svc_idx].module;
+                            let state_src = b.p.program.services[svc_idx].state;
+                            let state_ty = b.lower_ty(state_src)?;
+                            let opt_base = b.p.types_overlay.builtin("Option");
+                            let base_src = b.p.source_type(opt_base).clone();
+                            let state_height = b.p.source_type(state_src).height;
+                            let opt_src = b.p.types_overlay.alloc(mo_check::SourceType {
+                                kind: base_src.kind,
+                                name: base_src.name,
+                                module: base_src.module,
+                                owner: base_src.owner,
+                                arguments: vec![state_src],
+                                height: state_height.saturating_add(1),
+                                parameters: 0,
+                            });
+                            let opt_state_ty = b.lower_ty(opt_src)?;
+                            let time_src = b.p.types_overlay.builtin("Time");
+                            let time_ty = b.lower_ty(time_src)?;
+                            let s_var = b.p.fresh()?;
+                            let n_var = b.p.fresh()?;
+                            let params = vec![
+                                b.p.make_param(s_var.clone(), state_ty)?,
+                                b.p.make_param(n_var, time_ty)?,
+                            ];
+                            let suffix = format!(".%actor.state.{svc_idx}");
+                            let inst_idx =
+                                new_generated_fn(b.p, svc_mod, &suffix, params, opt_state_ty)?;
+                            let some_ctor = b.p.copy_text("Some")?;
+                            let s_ref = b.p.expr_var(s_var)?;
+                            let body = b.p.expr_con(opt_state_ty, some_ctor, vec![s_ref])?;
+                            b.p.instances[inst_idx].fun.body = body;
+                            b.p.instances[inst_idx].body_set = true;
+                            let fn_index = b.p.instances[inst_idx].index;
+                            let tname = b.p.copy_text("%actor.state")?;
+                            let tool_idx = b.p.actor_base_tool_counts[svc_idx];
+                            b.p.extra_service_tools.push((
+                                svc_idx,
+                                ServiceTool {
+                                    name: tname,
+                                    function: fn_index,
+                                    read_only: true,
+                                    description: String::new(),
+                                    argument_names: Vec::new(),
+                                },
+                            ));
+                            b.p.actor_state_tools[svc_idx] = Some((tool_idx, opt_state_ty));
+                            (tool_idx, opt_state_ty)
+                        };
+                    let desc = b.p.number_text(svc_idx as u64)?;
+                    let tool_num = b.p.number_text(tool_idx as u64)?;
+                    let sent = b.p.expr_prim(
+                        Prim::Sim(SimOp::Send {
+                            descriptor: CoreNatural { digits: desc },
+                            tool: CoreNatural { digits: tool_num },
+                            arguments: Vec::new(),
+                            result: opt_state_ty,
+                        }),
+                        args,
+                    )?;
+                    let ok_ctor = b.p.copy_text("Ok")?;
+                    let err_ctor = b.p.copy_text("Error")?;
+                    let some_ctor = b.p.copy_text("Some")?;
+                    let none_ctor = b.p.copy_text("None")?;
+                    let opt_v = b.p.fresh()?;
+                    let st_v = b.p.fresh()?;
+                    let err_v = b.p.fresh()?;
+                    let opt_e = b.p.expr_var(opt_v.clone())?;
+                    let st_e = b.p.expr_var(st_v.clone())?;
+                    let ok_res = b.p.expr_con(result, ok_ctor.clone(), vec![st_e])?;
+                    let none_stop = b.p.expr_stop("actor state unavailable")?;
+                    let unwrapped = b.p.alloc_expr(Expr::Case {
+                        expr: opt_e,
+                        arms: vec![
+                            Arm {
+                                ctor: none_ctor,
+                                names: Vec::new(),
+                                body: none_stop,
+                            },
+                            Arm {
+                                ctor: some_ctor,
+                                names: vec![st_v],
+                                body: ok_res,
+                            },
+                        ],
+                    })?;
+                    let ev_e = b.p.expr_var(err_v.clone())?;
+                    let err_res = b.p.expr_con(result, err_ctor.clone(), vec![ev_e])?;
+                    return b.p.alloc_expr(Expr::Case {
+                        expr: sent,
+                        arms: vec![
+                            Arm {
+                                ctor: ok_ctor,
+                                names: vec![opt_v],
+                                body: unwrapped,
+                            },
+                            Arm {
+                                ctor: err_ctor,
+                                names: vec![err_v],
+                                body: err_res,
+                            },
+                        ],
+                    });
                 }
                 "call" | "send" => {
                     let is_send = member == "send";

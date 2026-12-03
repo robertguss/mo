@@ -581,6 +581,7 @@ impl<'a> Printer<'a> {
                 | SyntaxKind::Actor
                 | SyntaxKind::Api
                 | SyntaxKind::ApiScope
+                | SyntaxKind::ApiMcp
         );
         if block {
             self.op(DocKind::AlignLine);
@@ -769,10 +770,9 @@ impl<'a> Printer<'a> {
             }
             SyntaxKind::Actor => {
                 if child(2).is_some() {
-                    self.text("durable actor ");
-                } else {
-                    self.text("actor ");
+                    self.clause_word("durable");
                 }
+                self.text("actor ");
                 self.node_opt(child(0));
                 self.block_body(child(1), nid);
                 self.text("end");
@@ -880,6 +880,22 @@ impl<'a> Printer<'a> {
                 self.node_opt(child(0));
                 self.block_body(child(1), nid);
                 self.text("end");
+            }
+            SyntaxKind::ApiMcp => {
+                self.clause_word("mcp");
+                self.node_opt(child(0));
+                self.block_body(child(1), nid);
+                self.text("end");
+            }
+            SyntaxKind::ApiMcpTool => {
+                if child(0).is_some() {
+                    self.clause_word("tool");
+                }
+                if let Some(name_node) = child(1) {
+                    self.node(name_node, None);
+                    self.text(" ");
+                }
+                self.node_opt(child(2));
             }
             SyntaxKind::ApiStatus => {
                 self.clause_word("status");

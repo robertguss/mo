@@ -1,5 +1,5 @@
-error E1412: a query's function does not take the service state first  tests/errors/e1412/main.mo:13:4
+error E1412: a query's function does not take the service state first  tests/errors/e1412/main.mo:12:4
 
-  13 | fn double(text: Text) : Text
+  12 | fn double(text: Text) : Text
      |    ^^^^^^ a query's function does not take the service state first
 

@@ -2,7 +2,7 @@
 //! special forms, and `try` propagation (`src/check/infer-calls.c` parity).
 
 use mo_base::{DiagBag, Edit, Fix};
-use mo_def::{ErrorCode, SIMOPS, SimOpId};
+use mo_def::ErrorCode;
 use mo_syntax::{NodeId, SyntaxKind, TokenKind};
 
 use crate::checked::{CheckedOr, ServiceReply};
@@ -802,6 +802,7 @@ impl<'a> InferState<'a> {
                     b"run_job" => Some(("ApiTest.App.run_job", 4usize)),
                     b"routes" => Some(("ApiTest.App.routes", 2usize)),
                     b"openapi_json" => Some(("ApiTest.App.openapi_json", 2usize)),
+                    b"mcp_call" => Some(("ApiTest.App.mcp_call", 5usize)),
                     _ => None,
                 };
                 if let Some((native_name, fn_arity)) = op_info {
@@ -860,6 +861,29 @@ impl<'a> InferState<'a> {
                                 args_mut[1] = text_term;
                                 args_mut[2] = json_term;
                                 args_mut[3] = res_term;
+                            }
+                        }
+                        b"mcp_call" => {
+                            let Some(json_src) = self.find_lib_type("Json", "Json") else {
+                                return InferValue::none();
+                            };
+                            let Some(res_src) = self.find_lib_type("Api", "Response") else {
+                                return InferValue::none();
+                            };
+                            let Some(text_term) = self.native("Text", 0) else {
+                                return InferValue::none();
+                            };
+                            let Some(json_term) = self.annotation(json_src, None, 0) else {
+                                return InferValue::none();
+                            };
+                            let Some(res_term) = self.annotation(res_src, None, 0) else {
+                                return InferValue::none();
+                            };
+                            if let Some(args_mut) = self.terms[fn_term.index()].arguments.as_mut() {
+                                args_mut[1] = text_term;
+                                args_mut[2] = text_term;
+                                args_mut[3] = json_term;
+                                args_mut[4] = res_term;
                             }
                         }
                         b"routes" => {
@@ -1069,7 +1093,7 @@ impl<'a> InferState<'a> {
             } else if self.named(ty, "ApiTest.App") {
                 habit = Some(
                     "ApiTest.App's operations are app.send(req), app.run_job(name, payload), \
-                     app.routes() and app.openapi_json().",
+                     app.mcp_call(path, tool, args_json), app.routes() and app.openapi_json().",
                 );
             }
             let span = self.node(name).span;
@@ -1335,307 +1359,19 @@ impl<'a> InferState<'a> {
         self.infer_call(resolved, args, Some(&receiver))
     }
 
-    pub(crate) fn simulation_call(&mut self, name: NodeId, args: Option<NodeId>) -> InferValue {
-        let nbytes = self.node_text(name);
-        let Some(sim_info) = SIMOPS.iter().find(|op| op.name.as_bytes() == nbytes) else {
-            let span = self.node(name).span;
-            let _ = self.problem(
-                ErrorCode::NameUnknown,
-                span,
-                UNKNOWN_MEMBER_MSG,
-                Some(
-                    "Simulation's operations are start, send, advance, crash and restart \
-                     (reference 12.4).",
-                ),
-                None,
-            );
-            return InferValue::none();
-        };
-        let Some(args_nid) = args else {
-            let span = self.node(name).span;
-            let _ = self.problem(
-                ErrorCode::CallArguments,
-                span,
-                "a simulation operation needs a direct call",
-                Some(
-                    "Simulation operations are not values; call one directly, as in \
-                     Simulation.crash(sim) (reference 12.4).",
-                ),
-                None,
-            );
-            if let Some(err) = self.error.as_mut()
-                && err.code == ErrorCode::CallArguments
-                && err.primary.span.start == span.start
-            {
-                err.primary.text = Some("call this operation directly".into());
-            }
-            return InferValue::none();
-        };
-        let op = sim_info.op;
-        if op == SimOpId::Start && !self.spec {
-            let span = self.node(name).span;
-            let _ = self.problem(
-                ErrorCode::FakeOutsideSpec,
-                span,
-                "a fake capability is made only in a test, example or promise",
-                Some(
-                    "Fakes are made only in tests, examples and promises, never in a module's \
-                     constants or its functions (reference 12.4).",
-                ),
-                None,
-            );
-            return InferValue::none();
-        }
-        let arg_children = self.node(args_nid).children.clone();
-        let arg_count = arg_children.len();
-        let selector = match op {
-            SimOpId::Start => Some(0usize),
-            SimOpId::Send => Some(1usize),
-            SimOpId::Advance | SimOpId::Crash | SimOpId::Restart => None,
-        };
-        let mut count = match op {
-            SimOpId::Start | SimOpId::Advance => 2usize,
-            SimOpId::Send | SimOpId::Crash | SimOpId::Restart => 1usize,
-        };
-        let bad_args = |this: &mut Self| -> InferValue {
-            let reason = match op {
-                SimOpId::Start => "Simulation.start takes a service module and a start Time.",
-                SimOpId::Send => {
-                    "Simulation.send takes the handle, Module.tool, then the tool's arguments \
-                     after State and Time, which send supplies."
-                }
-                SimOpId::Advance => "Simulation.advance takes the handle and a Duration.",
-                SimOpId::Crash => "Simulation.crash takes only the handle.",
-                SimOpId::Restart => "Simulation.restart takes only the handle.",
-            };
-            let span = this.node(args_nid).span;
-            let _ = this.problem(
-                ErrorCode::CallArguments,
-                span,
-                "a simulation call's arguments don't match its parameters",
-                Some(reason),
-                None,
-            );
-            InferValue::none()
-        };
-        if (op == SimOpId::Send && arg_count < 2) || (op != SimOpId::Send && arg_count != count) {
-            return bad_args(self);
-        }
-
-        let mut service_index = 0usize;
-        let mut tool_index = 0usize;
-        let mut sig_args_opt: Option<Vec<TypeId>> = None;
-
-        if let Some(sel_idx) = selector {
-            let mut prefix = arg_children.get(sel_idx).copied().flatten();
-            let mut tool_nid = None;
-            if op == SimOpId::Send
-                && let Some(pnid) = prefix
-            {
-                let pnode = self.node(pnid);
-                if pnode.children.len() == 2
-                    && matches!(pnode.kind, SyntaxKind::FieldAccess | SyntaxKind::Qualified)
-                {
-                    tool_nid = pnode.children[1];
-                    prefix = pnode.children[0];
-                } else if pnode.kind == SyntaxKind::Postfix
-                    && pnode.children.len() == 2
-                    && let Some(c1) = pnode.children[1]
-                    && matches!(
-                        self.node(c1).kind,
-                        SyntaxKind::FieldAccess | SyntaxKind::Qualified
-                    )
-                {
-                    tool_nid = self.node(c1).children.first().copied().flatten();
-                    prefix = pnode.children[0];
-                } else {
-                    prefix = None;
-                }
-            }
-            let mut target_mod = None;
-            let mut alias = None;
-            if let Some(pnid) = prefix
-                && self.node(pnid).kind == SyntaxKind::CapName
-            {
-                let own_mod = self.enclosing.module;
-                let own_scope = self.interfaces.scope(own_mod);
-                let pbytes = self.node_text(pnid);
-                let current = if let Some(ref own_name) = own_scope.name {
-                    own_name.as_bytes() == pbytes
-                } else if let Some(hdr_path) = self
-                    .modules
-                    .module(own_mod)
-                    .syntax
-                    .header
-                    .as_ref()
-                    .map(|h| h.path)
-                {
-                    let hnode = self.node(hdr_path);
-                    hnode.children.len() == 1
-                        && hnode.children[0].is_some_and(|c0| self.node_text(c0) == pbytes)
-                } else {
-                    false
-                };
-                if current {
-                    target_mod = Some(own_mod);
-                } else {
-                    let (tm, al) = self.prefix_module(pnid);
-                    target_mod = tm;
-                    alias = al;
-                }
-            }
-            let mut found_svc = false;
-            let mut named_actor = false;
-            if let (Some(tmod), Some(view)) = (target_mod, self.services_view) {
-                for (i, svc) in view.services.iter().enumerate() {
-                    if !self.work() {
-                        return InferValue::none();
-                    }
-                    if svc.module == tmod {
-                        if svc.is_actor {
-                            named_actor = true;
-                            break;
-                        }
-                        found_svc = true;
-                        service_index = i;
-                        break;
-                    }
-                }
-            }
-            if found_svc
-                && op == SimOpId::Send
-                && let (Some(tnid), Some(view)) = (tool_nid, self.services_view)
-            {
-                let svc_mod = view.services[service_index].module;
-                let tool_count = view.services[service_index].tools.len();
-                for ti in 0..tool_count {
-                    if !self.work() {
-                        return InferValue::none();
-                    }
-                    let cand_nid = view.services[service_index].tools[ti].name;
-                    let cand_bytes = self
-                        .modules
-                        .module(svc_mod)
-                        .syntax
-                        .tree
-                        .node_text(cand_nid)
-                        .unwrap_or(&[]);
-                    if self.node_text(tnid) == cand_bytes {
-                        tool_index = ti;
-                        let fn_id = view.services[service_index].tools[ti].function;
-                        let sig_id = view.function_sigs[fn_id.index()];
-                        if let Some(sig_ty) = self.signatures.functions[sig_id.index()].ty {
-                            let sargs = self.signatures.types.get(sig_ty).arguments.clone();
-                            count = sargs.len() - 1;
-                            sig_args_opt = Some(sargs);
-                        }
-                        break;
-                    }
-                }
-            }
-            if !found_svc || (op == SimOpId::Send && sig_args_opt.is_none()) {
-                let start = op == SimOpId::Start;
-                let span = prefix.map_or_else(|| self.node(args_nid).span, |n| self.node(n).span);
-                let _ = self.problem(
-                    ErrorCode::ServiceHandler,
-                    span,
-                    if start {
-                        "Simulation.start must name a service module"
-                    } else {
-                        "Simulation.send must name a registered tool"
-                    },
-                    Some(if named_actor {
-                        "That module declares an actor, not a service; use Actor.start and actor \
-                         dot calls or Actor.send instead (reference 11.7)."
-                    } else if start {
-                        "Name the current module or one it uses directly, as in \
-                         Simulation.start(TaskQueue, at); that module must declare a service \
-                         (reference 12.4)."
-                    } else {
-                        "Write the service module and one of its tools directly, as in \
-                         TaskQueue.submit; timers and other functions are not tools \
-                         (reference 12.4)."
-                    }),
-                    None,
-                );
-                return InferValue::none();
-            }
-            if let Some(pnid) = prefix
-                && !self.use_alias(alias, pnid)
-            {
-                return InferValue::none();
-            }
-        }
-        if arg_count != count {
-            return bad_args(self);
-        }
-        let result_ty = match op {
-            SimOpId::Start => self.native("Simulation", 0),
-            SimOpId::Send => self.native("Result", 2),
-            SimOpId::Advance | SimOpId::Crash | SimOpId::Restart => self.native("Unit", 0),
-        };
-        let Some(result_ty) = result_ty else {
-            return InferValue::none();
-        };
-        if op == SimOpId::Send {
-            let Some(ref sargs) = sig_args_opt else {
-                return InferValue::none();
-            };
-            let Some(ok_t) = self.annotation(sargs[sargs.len() - 1], None, 0) else {
-                return InferValue::none();
-            };
-            let Some(err_t) = self.native("SimulationError", 0) else {
-                return InferValue::none();
-            };
-            if let Some(args_mut) = self.terms[result_ty.index()].arguments.as_mut() {
-                args_mut[0] = ok_t;
-                args_mut[1] = err_t;
-            }
-        }
-        let emit_count = count - usize::from(selector.is_some());
-        let mut out = self.graph(InferValue::with_type(result_ty), emit_count);
-        if out.ty.is_none() {
-            return out;
-        }
-        if let Some(gid) = out.graph {
-            let g = &mut self.emitted[gid.index()];
-            g.native = Some(format!("{}.{}", sim_info.module, sim_info.name));
-            g.service = Some(CheckedServiceId(service_index as u32));
-            g.tool = Some(tool_index as u32);
-        }
-        let mut emitted_idx = 0usize;
-        for (i, ch) in arg_children.iter().enumerate().take(count) {
-            if selector == Some(i) {
-                continue;
-            }
-            let Some(arg_nid) = *ch else {
-                return InferValue::none();
-            };
-            let wanted = if op == SimOpId::Start {
-                self.native("Time", 0)
-            } else if i == 0 {
-                self.native("Simulation", 0)
-            } else if op == SimOpId::Advance {
-                self.native("Duration", 0)
-            } else if let Some(ref sargs) = sig_args_opt {
-                self.annotation(sargs[i], None, 0)
-            } else {
-                None
-            };
-            let Some(wanted_ty) = wanted else {
-                return InferValue::none();
-            };
-            let input = self.infer_as(arg_nid, Some(wanted_ty), Some(ErrorCode::ArgumentType));
-            if input.ty.is_none() {
-                return InferValue::none();
-            }
-            if let Some(gid) = out.graph {
-                self.emitted[gid.index()].operands[emitted_idx] = input.note;
-            }
-            emitted_idx += 1;
-            out.never = out.never || input.never;
-        }
-        out
+    pub(crate) fn simulation_call(&mut self, name: NodeId, _args: Option<NodeId>) -> InferValue {
+        let span = self.node(name).span;
+        let _ = self.problem(
+            ErrorCode::ServiceBlock,
+            span,
+            "Simulation has been retired",
+            Some(
+                "Use Actor.start, Actor.send, Actor.state, Actor.advance, Actor.crash and \
+                 Actor.restart with actor declarations instead (reference 11.7, 12.4).",
+            ),
+            None,
+        );
+        InferValue::none()
     }
 
     fn resolve_actor_type_arg(&mut self, arg: NodeId) -> Option<SymRef> {
@@ -1662,13 +1398,14 @@ impl<'a> InferState<'a> {
     }
 
     pub(crate) fn actor_call(&mut self, name: NodeId, args: Option<NodeId>) -> InferValue {
-        const OPS: [(&str, &str); 6] = [
+        const OPS: [(&str, &str); 7] = [
             ("start", "Actor.start"),
             ("start_at", "Actor.start_at"),
             ("send", "Actor.send"),
             ("advance", "Actor.advance"),
             ("crash", "Actor.crash"),
             ("restart", "Actor.restart"),
+            ("state", "Actor.state"),
         ];
         let nbytes = self.node_text(name);
         let Some(op) = OPS.iter().position(|(m, _)| m.as_bytes() == nbytes) else {
@@ -1678,8 +1415,8 @@ impl<'a> InferState<'a> {
                 span,
                 UNKNOWN_MEMBER_MSG,
                 Some(
-                    "Actor's operations are start, start_at, send, advance, crash and restart \
-                     (reference 11.7).",
+                    "Actor's operations are start, start_at, send, state, advance, crash and \
+                     restart (reference 11.7).",
                 ),
                 None,
             );
@@ -1707,8 +1444,8 @@ impl<'a> InferState<'a> {
                 span,
                 "a fake capability is made only in a test, example or promise",
                 Some(
-                    "Actor test controls (start, start_at, advance, crash, restart) are allowed \
-                     only in tests, examples and promises (reference 11.7, 12.4).",
+                    "Actor test controls (start, start_at, state, advance, crash, restart) are \
+                     allowed only in tests, examples and promises (reference 11.7, 12.4).",
                 ),
                 None,
             );
@@ -1808,15 +1545,16 @@ impl<'a> InferState<'a> {
             return out;
         }
 
-        // send (2), advance (3), crash (4), restart (5)
+        // send (2), advance (3), crash (4), restart (5), state (6)
         if (op == 2 && arg_count < 2)
             || (op == 3 && arg_count != 2)
-            || ((op == 4 || op == 5) && arg_count != 1)
+            || ((op == 4 || op == 5 || op == 6) && arg_count != 1)
         {
             let span = self.node(args_nid).span;
             let reason = match op {
                 2 => "Actor.send takes the actor handle, ActorType.call, and the call's arguments.",
                 3 => "Actor.advance takes the actor handle and a Duration.",
+                6 => "Actor.state takes only the actor handle.",
                 _ => "Actor.crash and Actor.restart take only the actor handle.",
             };
             let _ = self.problem(
@@ -1869,6 +1607,41 @@ impl<'a> InferState<'a> {
             );
             return InferValue::none();
         };
+
+        if op == 6 {
+            let Some(view) = self.services_view else {
+                return InferValue::none();
+            };
+            let svc_state_src = view.services[svc_idx].state;
+            let Some(state_term) = self.annotation(svc_state_src, None, 0) else {
+                return InferValue::none();
+            };
+            let Some(sim_err) = self.native("SimulationError", 0) else {
+                return InferValue::none();
+            };
+            let Some(res_term) = self.native("Result", 2) else {
+                return InferValue::none();
+            };
+            if let Some(args_mut) = self.terms[res_term.index()].arguments.as_mut() {
+                args_mut[0] = state_term;
+                args_mut[1] = sim_err;
+            }
+            let out = self.graph(
+                InferValue {
+                    ty: Some(res_term),
+                    never: handle.never,
+                    ..InferValue::default()
+                },
+                1,
+            );
+            if let Some(gid) = out.graph {
+                let g = &mut self.emitted[gid.index()];
+                g.native = Some("Actor.state".to_string());
+                g.service = Some(CheckedServiceId(svc_idx as u32));
+                g.operands[0] = handle.note;
+            }
+            return out;
+        }
 
         if op != 2 {
             let Some(unit_ty) = self.native("Unit", 0) else {
@@ -2159,7 +1932,8 @@ impl<'a> InferState<'a> {
         let is_start = nbytes == b"start";
         let is_send = nbytes == b"send";
         let is_job = nbytes == b"run_job";
-        if !is_start && !is_send && !is_job {
+        let is_mcp = nbytes == b"mcp_call";
+        if !is_start && !is_send && !is_job && !is_mcp {
             let span = self.node(name).span;
             let _ = self.problem(
                 ErrorCode::NameUnknown,
@@ -2167,8 +1941,9 @@ impl<'a> InferState<'a> {
                 UNKNOWN_MEMBER_MSG,
                 Some(
                     "ApiTest's operations are start(Module, ...capabilities), \
-                     send(Module, req, ...capabilities) and \
-                     run_job(Module, name, payload, ...capabilities).",
+                     send(Module, req, ...capabilities), \
+                     run_job(Module, name, payload, ...capabilities) and \
+                     mcp_call(app, path, tool, args_json).",
                 ),
                 None,
             );
@@ -2183,15 +1958,19 @@ impl<'a> InferState<'a> {
                     "ApiTest.start needs a direct call"
                 } else if is_send {
                     "ApiTest.send needs a direct call"
-                } else {
+                } else if is_job {
                     "ApiTest.run_job needs a direct call"
+                } else {
+                    "ApiTest.mcp_call needs a direct call"
                 },
                 Some(if is_start {
                     "Call ApiTest.start(Module) directly."
                 } else if is_send {
                     "Call ApiTest.send(Module, req) directly."
-                } else {
+                } else if is_job {
                     "Call ApiTest.run_job(Module, name, payload) directly."
+                } else {
+                    "Call ApiTest.mcp_call(app, path, tool, args_json) directly."
                 }),
                 None,
             );
@@ -2211,6 +1990,91 @@ impl<'a> InferState<'a> {
             );
             return InferValue::none();
         }
+        let arg_children = self.node(args_nid).children.clone();
+        let arg_count = arg_children.len();
+        if is_mcp {
+            if arg_count != 4 {
+                let span = self.node(args_nid).span;
+                let _ = self.problem(
+                    ErrorCode::CallArguments,
+                    span,
+                    "ApiTest.mcp_call takes 4 arguments",
+                    Some("Write ApiTest.mcp_call(app, \"/mcp\", \"tool_name\", args_json)."),
+                    None,
+                );
+                return InferValue::none();
+            }
+            if self.find_lib_type("Api", "Response").is_none() {
+                let span = self.node(name).span;
+                let _ = self.problem(
+                    ErrorCode::ImportMissing,
+                    span,
+                    "ApiTest.mcp_call needs the Api library module",
+                    Some("Bring Api into scope with use Api."),
+                    None,
+                );
+                return InferValue::none();
+            }
+            if self.find_lib_type("Json", "Json").is_none() {
+                let span = self.node(name).span;
+                let _ = self.problem(
+                    ErrorCode::ImportMissing,
+                    span,
+                    "ApiTest.mcp_call needs the Json library module",
+                    Some("Bring Json into scope with use Json."),
+                    None,
+                );
+                return InferValue::none();
+            }
+            let Some(app_ty) = self.native("ApiTest.App", 0) else {
+                return InferValue::none();
+            };
+            let Some(text_ty) = self.native("Text", 0) else {
+                return InferValue::none();
+            };
+            let Some(json_src) = self.find_lib_type("Json", "Json") else {
+                return InferValue::none();
+            };
+            let Some(res_src) = self.find_lib_type("Api", "Response") else {
+                return InferValue::none();
+            };
+            let Some(json_ty) = self.annotation(json_src, None, 0) else {
+                return InferValue::none();
+            };
+            let Some(res_ty) = self.annotation(res_src, None, 0) else {
+                return InferValue::none();
+            };
+            let expected_tys = [app_ty, text_ty, text_ty, json_ty];
+            let mut vals = Vec::with_capacity(4);
+            let mut never = false;
+            for (ch, &want) in arg_children.iter().zip(expected_tys.iter()) {
+                let Some(arg_nid) = *ch else {
+                    return InferValue::none();
+                };
+                let val = self.infer_as(arg_nid, Some(want), Some(ErrorCode::ArgumentType));
+                if val.ty.is_none() {
+                    return InferValue::none();
+                }
+                never = never || val.never;
+                vals.push(val);
+            }
+            let out = self.graph(
+                InferValue {
+                    ty: Some(res_ty),
+                    never,
+                    ..InferValue::default()
+                },
+                4,
+            );
+            if let Some(gid) = out.graph {
+                let g = &mut self.emitted[gid.index()];
+                g.native = Some("ApiTest.App.mcp_call".to_string());
+                for (i, val) in vals.iter().enumerate() {
+                    g.operands[i] = val.note;
+                }
+            }
+            return out;
+        }
         let min_args = if is_job {
             3usize
         } else if is_send {
@@ -2218,8 +2082,6 @@ impl<'a> InferState<'a> {
         } else {
             1usize
         };
-        let arg_children = self.node(args_nid).children.clone();
-        let arg_count = arg_children.len();
         if arg_count < min_args {
             let span = self.node(args_nid).span;
             let _ = self.problem(

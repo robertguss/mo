@@ -1,2 +1,2 @@
-# error: unexpected service
+# error: unexpected SERVICE
 x = service

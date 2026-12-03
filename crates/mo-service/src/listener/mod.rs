@@ -4,6 +4,8 @@
 pub mod credentials;
 pub mod signals;
 
+#[cfg(unix)]
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 #[cfg(unix)]
@@ -11,6 +13,8 @@ use std::os::fd::AsFd;
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use mo_def::limits::{MO_LIMIT_MCP_CONNECTIONS, MO_LIMIT_MCP_TOKEN_BYTES};
@@ -179,11 +183,95 @@ struct Slot {
     generation: u64,
 }
 
+/// Cross-thread handle to inject accepted Unix domain connections and/or wake a headless [`Listener`].
+#[cfg(unix)]
+#[derive(Clone)]
+pub struct ListenerInjectHandle {
+    pending: Arc<Mutex<VecDeque<UnixStream>>>,
+    wake_tx: Arc<UnixStream>,
+}
+
+#[cfg(unix)]
+impl ListenerInjectHandle {
+    /// Queues an already-accepted/paired [`UnixStream`] for pickup in [`Listener::accept`] and wakes polling.
+    pub fn inject(&self, stream: UnixStream) {
+        let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.push_back(stream);
+        let _ = (&*self.wake_tx).write(b"w");
+    }
+
+    /// Wakes `poll`/`wait_pair` immediately without enqueuing a stream.
+    pub fn wake(&self) {
+        let _guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = (&*self.wake_tx).write(b"w");
+    }
+}
+
+#[cfg(unix)]
+fn drain_nonblocking_unix(rx: &mut UnixStream) {
+    let mut buf = [0u8; 64];
+    loop {
+        match rx.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+/// Binds a `0600` Unix domain socket cleanly, refusing symlinks or non-sockets and probing/replacing
+/// dead sockets left after abrupt termination (`SIGKILL`).
+#[cfg(unix)]
+pub fn bind_unix_socket(path: &Path) -> Result<UnixListener, ListenerStatus> {
+    #[cfg(target_os = "linux")]
+    const UNIX_PATH_LIMIT: usize = 108;
+    #[cfg(not(target_os = "linux"))]
+    const UNIX_PATH_LIMIT: usize = 104;
+    let raw = path.as_os_str();
+    if raw.is_empty() || raw.len() >= UNIX_PATH_LIMIT {
+        return Err(ListenerStatus::Config);
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        use std::os::unix::fs::FileTypeExt;
+        if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+            return Err(ListenerStatus::Io);
+        }
+        // Probe whether a live server is still listening on this socket.
+        match UnixStream::connect(path) {
+            Ok(_) => return Err(ListenerStatus::Io),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                ) =>
+            {
+                let _ = std::fs::remove_file(path);
+            }
+            Err(_) => return Err(ListenerStatus::Io),
+        }
+    }
+
+    let prev_mask = rustix::process::umask(rustix::fs::Mode::from_bits_truncate(0o177));
+    let bind_res = UnixListener::bind(path);
+    let _ = rustix::process::umask(prev_mask);
+    let unix = bind_res.map_err(|_| ListenerStatus::Io)?;
+    // Enforce 0600 permissions explicitly regardless of prior umask.
+    let _ = rustix::fs::chmod(path, rustix::fs::Mode::from_bits_truncate(0o600));
+    unix.set_nonblocking(true).map_err(|_| ListenerStatus::Io)?;
+    Ok(unix)
+}
+
 /// Nonblocking TCP or Unix domain socket listener with bounded connection table.
 pub struct Listener {
     socket: Option<ListenerSocket>,
     #[cfg(unix)]
     unix_path: Option<PathBuf>,
+    #[cfg(unix)]
+    wake_rx: Option<UnixStream>,
+    #[cfg(unix)]
+    pending: Option<Arc<Mutex<VecDeque<UnixStream>>>>,
     port: u16,
     bearer: Option<Bearer>,
     is_admin: bool,
@@ -254,6 +342,10 @@ impl Listener {
             socket: Some(ListenerSocket::Tcp(tcp)),
             #[cfg(unix)]
             unix_path: None,
+            #[cfg(unix)]
+            wake_rx: None,
+            #[cfg(unix)]
+            pending: None,
             port: bound_port,
             bearer,
             is_admin: false,
@@ -263,51 +355,47 @@ impl Listener {
         })
     }
 
+    /// Creates a headless listener with an internal wake pipe + Unix-stream injection queue
+    /// for driving `ProtocolServer` from background workers or `--admin-socket`.
+    #[cfg(unix)]
+    pub fn open_headless_with_wake(is_admin: bool) -> io::Result<(Self, ListenerInjectHandle)> {
+        let (wake_rx, wake_tx) = UnixStream::pair()?;
+        wake_rx.set_nonblocking(true)?;
+        wake_tx.set_nonblocking(true)?;
+        let pending = Arc::new(Mutex::new(VecDeque::new()));
+        let handle = ListenerInjectHandle {
+            pending: Arc::clone(&pending),
+            wake_tx: Arc::new(wake_tx),
+        };
+        Ok((
+            Self {
+                socket: None,
+                unix_path: None,
+                wake_rx: Some(wake_rx),
+                pending: Some(pending),
+                port: 0,
+                bearer: None,
+                is_admin,
+                epoch: Instant::now(),
+                slots: Self::new_slots(),
+                next_generation: 1,
+            },
+            handle,
+        ))
+    }
+
     /// Opens a `0600` Unix domain socket admin listener (`mo_listener_open_unix`).
     ///
     /// Probes an existing socket path to distinguish an active listener (refused with `Io`)
     /// from a stale socket file left after `SIGKILL` (unlinked and replaced).
     #[cfg(unix)]
     pub fn open_unix(path: &Path) -> Result<Self, ListenerStatus> {
-        #[cfg(target_os = "linux")]
-        const UNIX_PATH_LIMIT: usize = 108;
-        #[cfg(not(target_os = "linux"))]
-        const UNIX_PATH_LIMIT: usize = 104;
-        let raw = path.as_os_str();
-        if raw.is_empty() || raw.len() >= UNIX_PATH_LIMIT {
-            return Err(ListenerStatus::Config);
-        }
-        if let Ok(meta) = std::fs::symlink_metadata(path) {
-            use std::os::unix::fs::FileTypeExt;
-            if !meta.file_type().is_socket() {
-                return Err(ListenerStatus::Io);
-            }
-            // Probe whether a live server is still listening on this socket.
-            match UnixStream::connect(path) {
-                Ok(_) => return Err(ListenerStatus::Io),
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-                    ) =>
-                {
-                    let _ = std::fs::remove_file(path);
-                }
-                Err(_) => return Err(ListenerStatus::Io),
-            }
-        }
-
-        let prev_mask = rustix::process::umask(rustix::fs::Mode::from_bits_truncate(0o177));
-        let bind_res = UnixListener::bind(path);
-        let _ = rustix::process::umask(prev_mask);
-        let unix = bind_res.map_err(|_| ListenerStatus::Io)?;
-        // Enforce 0600 permissions explicitly regardless of prior umask.
-        let _ = rustix::fs::chmod(path, rustix::fs::Mode::from_bits_truncate(0o600));
-        unix.set_nonblocking(true).map_err(|_| ListenerStatus::Io)?;
-
+        let unix = bind_unix_socket(path)?;
         Ok(Self {
             socket: Some(ListenerSocket::Unix(unix)),
             unix_path: Some(path.to_path_buf()),
+            wake_rx: None,
+            pending: None,
             port: 0,
             bearer: None,
             is_admin: true,
@@ -347,8 +435,12 @@ impl Listener {
     pub fn stop_accepting(&mut self) {
         self.socket = None;
         #[cfg(unix)]
-        if let Some(path) = self.unix_path.take() {
-            let _ = std::fs::remove_file(path);
+        {
+            self.pending = None;
+            self.wake_rx = None;
+            if let Some(path) = self.unix_path.take() {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 
@@ -372,11 +464,8 @@ impl Listener {
         let Some(slot_idx) = self.slots.iter().position(|s| s.stream.is_none()) else {
             return Err(ListenerStatus::Full);
         };
-        let Some(ref sock) = self.socket else {
-            return Err(ListenerStatus::Again);
-        };
-        let stream = match sock {
-            ListenerSocket::Tcp(l) => match l.accept() {
+        let stream = match &self.socket {
+            Some(ListenerSocket::Tcp(l)) => match l.accept() {
                 Ok((s, _)) => {
                     let _ = s.set_nonblocking(true);
                     let _ = s.set_nodelay(true);
@@ -388,7 +477,7 @@ impl Listener {
                 Err(_) => return Err(ListenerStatus::Io),
             },
             #[cfg(unix)]
-            ListenerSocket::Unix(listener) => match listener.accept() {
+            Some(ListenerSocket::Unix(listener)) => match listener.accept() {
                 Ok((s, _)) => {
                     let _ = s.set_nonblocking(true);
                     ConnStream::Unix(s)
@@ -398,6 +487,30 @@ impl Listener {
                 }
                 Err(_) => return Err(ListenerStatus::Io),
             },
+            None => {
+                #[cfg(unix)]
+                {
+                    if let (Some(pending), Some(rx)) = (&self.pending, &mut self.wake_rx) {
+                        let mut guard = pending.lock().unwrap_or_else(PoisonError::into_inner);
+                        if let Some(s) = guard.pop_front() {
+                            let _ = s.set_nonblocking(true);
+                            if guard.is_empty() {
+                                drain_nonblocking_unix(rx);
+                            }
+                            ConnStream::Unix(s)
+                        } else {
+                            drain_nonblocking_unix(rx);
+                            return Err(ListenerStatus::Again);
+                        }
+                    } else {
+                        return Err(ListenerStatus::Again);
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    return Err(ListenerStatus::Again);
+                }
+            }
         };
         let generation = self.next_generation;
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
@@ -467,9 +580,10 @@ impl Listener {
 
     #[cfg(unix)]
     fn listener_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
-        match self.socket.as_ref()? {
-            ListenerSocket::Tcp(l) => Some(l.as_fd()),
-            ListenerSocket::Unix(listener) => Some(listener.as_fd()),
+        match self.socket.as_ref() {
+            Some(ListenerSocket::Tcp(l)) => Some(l.as_fd()),
+            Some(ListenerSocket::Unix(listener)) => Some(listener.as_fd()),
+            None => self.wake_rx.as_ref().map(AsFd::as_fd),
         }
     }
 

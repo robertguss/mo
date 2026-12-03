@@ -17,7 +17,7 @@ use mo_def::limits::{
 use mo_host::HostContext;
 use mo_host::trace::{TraceKind, TraceOutcome as RecOutcome, TraceRecorder, encode_trace};
 use mo_vm::{
-    Defect, Image, Outcome, Process, find_actor_service_for_param, is_actor_service,
+    Defect, Image, Outcome, Process, find_actor_service_for_param, is_durable_actor_service,
     render_defect_raw,
 };
 
@@ -119,6 +119,27 @@ pub fn valid_bytecode_entry(file: &BytecodeFile, main_fn: u32) -> bool {
         seen_caps |= bit;
     }
     true
+}
+
+fn main_starts_durable_actor(file: &BytecodeFile, main_fn: u32) -> bool {
+    file.functions[main_fn as usize]
+        .parameters
+        .iter()
+        .enumerate()
+        .any(|(idx, _)| {
+            find_actor_service_for_param(file, main_fn, idx as u32)
+                .is_some_and(|service| is_durable_actor_service(file, service as usize))
+        })
+}
+
+fn refuse_durable_main(diags: &mut DiagBag) -> i32 {
+    bytecode_error(
+        diags,
+        ErrorCode::ToolServiceUnavailable,
+        "mo run does not start durable actors; use mo serve",
+        None,
+    );
+    1
 }
 
 #[cfg(unix)]
@@ -533,18 +554,6 @@ pub fn run_bytecode(
         }
     };
 
-    for (idx, svc) in bc_file.services.iter().enumerate() {
-        if svc.module == 0 && !is_actor_service(&bc_file, idx) {
-            bytecode_error(
-                diags,
-                ErrorCode::ToolServiceUnavailable,
-                "mo run does not start services yet",
-                None,
-            );
-            return 1;
-        }
-    }
-
     let main_fn = if bc_file.modules.is_empty() {
         None
     } else {
@@ -557,6 +566,38 @@ pub fn run_bytecode(
     };
 
     let Some(main_fn) = main_fn else {
+        if let Some(m0) = bc_file.modules.first() {
+            let mod0 = bc_file.string(m0.name);
+            let want_wire = format!("{mod0}.%api.wire");
+            let has_api = bc_file.functions.iter().any(|f| {
+                f.module == 0
+                    && f.kind == FunctionKind::Function
+                    && bc_file.string(f.name) == want_wire
+            });
+            if has_api {
+                bytecode_error(
+                    diags,
+                    ErrorCode::ToolServiceUnavailable,
+                    "mo run does not start api servers; use mo serve",
+                    None,
+                );
+                return 1;
+            }
+            let has_durable = bc_file
+                .services
+                .iter()
+                .enumerate()
+                .any(|(idx, svc)| svc.module == 0 && is_durable_actor_service(&bc_file, idx));
+            if has_durable {
+                bytecode_error(
+                    diags,
+                    ErrorCode::ToolServiceUnavailable,
+                    "mo run does not start durable actors; use mo serve",
+                    None,
+                );
+                return 1;
+            }
+        }
         bytecode_error(
             diags,
             ErrorCode::MainContract,
@@ -566,6 +607,9 @@ pub fn run_bytecode(
         return 1;
     };
 
+    if main_starts_durable_actor(&bc_file, main_fn) {
+        return refuse_durable_main(diags);
+    }
     if !valid_bytecode_entry(&bc_file, main_fn) {
         bytecode_error(
             diags,
@@ -662,6 +706,11 @@ pub fn run_program(
     };
 
     let main_fn = find_core_entry(core, &bc_file);
+    if cli.command == Command::Run
+        && main_fn.is_some_and(|idx| main_starts_durable_actor(&bc_file, idx))
+    {
+        return refuse_durable_main(diags);
+    }
     let anchors = program_has_anchors(program);
     let init_res = if anchors {
         Image::init_bounded(bc_file, cli.limits, MO_CLI_ANCHOR_INSTRUCTIONS)

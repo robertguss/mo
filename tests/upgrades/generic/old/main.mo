@@ -9,10 +9,9 @@ end
 struct State
   box: Box(Node)
 end
-service
+durable actor Main
   state State = State(box: Box(value: Leaf(value: 7)))
-  tools read
-  token from env "TOKEN"
+  calls read
 end
 fn read(state: State, _now: Time) : Int
   case state.box.value

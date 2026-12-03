@@ -234,15 +234,14 @@ end
             "E0079",
         ),
         (
-            "service-state",
+            "durable-actor-state",
             r#"module Main
 struct Holder
   app: Option(ApiTest.App)
 end
-service
+durable actor BadDurable
   state Holder = Holder(app: None)
-  tools ping
-  token from env "TOK"
+  calls ping
 end
 fn ping(_s: Holder, _now: Time) : Int
   0

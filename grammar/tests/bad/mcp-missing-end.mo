@@ -1,3 +1,5 @@
 # error: unexpected end of file
-service
-  state Int = 0
+api
+  mcp "/mcp"
+    ping
+end

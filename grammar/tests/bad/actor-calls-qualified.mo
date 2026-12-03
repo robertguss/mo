@@ -1,4 +1,4 @@
 # error: unexpected capitalized name
-service
-  tools Other.tool
+actor Counter
+  calls Other.call_it
 end

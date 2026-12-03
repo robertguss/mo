@@ -1,6 +1,6 @@
 error E0104: a service value holds a capability or function  tests/errors/e0104-function/main.mo:4:9
 
-  4 |   tools snapshot
+  4 |   calls snapshot
     |         ^^^^^^^^ a service value holds a capability or function
 
 Service state, tool inputs and tool results cannot contain capabilities or functions (reference 11.5).

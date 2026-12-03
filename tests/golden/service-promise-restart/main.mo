@@ -3,11 +3,10 @@
 ## service promise sees the loss.
 module Main
 
-service
+durable actor Main
   state List(Int) = []
-  tools add
+  calls add
   every 1.minute tidy
-  token from env "NUMBERS_TOKEN"
 
   promise "no number is ever lost"
     before.all?(fn(n) after.contains?(n) end)

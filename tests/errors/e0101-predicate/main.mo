@@ -1,8 +1,7 @@
 module Main
-service
+durable actor Main
   state Bool = false
-  tools active?
-  token from env "TOKEN"
+  calls active?
 end
 fn active?(state: Bool, _now: Time) : Bool
   not state

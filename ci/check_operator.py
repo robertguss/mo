@@ -35,11 +35,10 @@ struct Secret
   large: Text
   long_map: Map(Text, Text)
 end
-service
+durable actor Main
   state Secret = initial()
-  tools mo_state
+  calls mo_state
   every 1.hour tick
-  token from env "OPERATOR_TOKEN"
 end
 fn initial() : Secret
   Secret(answer: 42, text: "private é", bytes: "abc".bytes,
@@ -63,11 +62,10 @@ struct Wide
   empties: List(Text)
   answer: Int
 end
-service
+durable actor Main
   state Wide = Wide(ints: (1..20001).to_list, texts: (1..10001).to_list.map(fn(i) i.to_text end),
     empties: (1..6001).to_list.map(fn(_i) "" end), answer: 42)
-  tools read
-  token from env "OPERATOR_TOKEN"
+  calls read
 end
 fn read(state: Wide, _now: Time) : Int
   state.answer
@@ -76,10 +74,9 @@ end
 
 
 FAILING = '''module Main
-service
+durable actor Main
   state Text = "x".repeat(20000)
-  tools broken, add
-  token from env "OPERATOR_TOKEN"
+  calls broken, add
 end
 fn broken(_state: Text, _now: Time, _n: Int) : Bool
   stop "operator failure"
@@ -316,9 +313,6 @@ def private_state(rpc, call):
     retained = call("mo-failures")
     assert retained["records"] == [] and retained["truncated"] == 0, retained
     assert retained["next"] is None and retained["unavailable"] == [], retained
-    for token in ["", "WrongOperatorCanary"]:
-        status, _ = rpc("tools/call", {"name": "mo_state"}, token, admin=False)
-        assert status == 401
     for name in ["mo-export"]:
         status, body = rpc("tools/call", {"name": name})
         assert status == 200 and body["error"]["code"] == -32602

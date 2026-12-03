@@ -104,28 +104,6 @@ fn execute_pipeline(
         return out;
     }
 
-    let mut entry_service = None;
-    for (idx, service) in program.services.iter().enumerate() {
-        if service.module.0 == 0 && !service.is_actor {
-            entry_service = Some(idx);
-            if matches!(cli.command, Command::Run | Command::Install) {
-                let span = program
-                    .modules
-                    .module(service.module)
-                    .syntax
-                    .tree
-                    .node(service.syntax)
-                    .span;
-                let message = "mo run does not start services yet";
-                let _ = diags.push(
-                    Diagnostic::new(ErrorCode::ToolServiceUnavailable, span, message)
-                        .with_primary_text(message),
-                );
-                return out;
-            }
-        }
-    }
-
     let mut entry_api = None;
     for (idx, api) in program.apis.iter().enumerate() {
         if api.module.0 == 0 {
@@ -141,6 +119,30 @@ fn execute_pipeline(
                     .node(api.syntax)
                     .span;
                 let message = "mo run does not start api servers; use mo serve";
+                let _ = diags.push(
+                    Diagnostic::new(ErrorCode::ToolServiceUnavailable, span, message)
+                        .with_primary_text(message),
+                );
+                return out;
+            }
+        }
+    }
+
+    let mut entry_service = None;
+    for (idx, service) in program.services.iter().enumerate() {
+        if service.module.0 == 0 && service.is_durable {
+            entry_service = Some(idx);
+            if matches!(cli.command, Command::Run | Command::Install)
+                && program.entry.function.is_none()
+            {
+                let span = program
+                    .modules
+                    .module(service.module)
+                    .syntax
+                    .tree
+                    .node(service.syntax)
+                    .span;
+                let message = "mo run does not start durable actors; use mo serve";
                 let _ = diags.push(
                     Diagnostic::new(ErrorCode::ToolServiceUnavailable, span, message)
                         .with_primary_text(message),
@@ -511,6 +513,20 @@ fn deferred_command_error(errors: &mut dyn Write, label: &str, slice: &str) -> i
     1
 }
 
+fn parse_actor_flag<'a>(cli: &'a Cli, errors: &mut dyn Write) -> Result<Option<&'a str>, i32> {
+    let Some(raw) = cli.actor.as_deref() else {
+        return Ok(None);
+    };
+    match std::str::from_utf8(raw) {
+        Ok(s) => Ok(Some(s)),
+        Err(_) => {
+            let _ = writeln!(errors, "mo: --actor is not valid UTF-8");
+            let _ = errors.flush();
+            Err(2)
+        }
+    }
+}
+
 /// Executes a parsed [`Cli`] command, writing to `output` and `errors` and returning the
 /// POSIX process exit code (`src/tools/execute.c:mo_cli_execute`).
 #[must_use]
@@ -538,11 +554,13 @@ pub fn execute_cli(
             if cli.rlimit_child || cli.confine_child {
                 mo_host::confine::enter_own_process_group();
             }
+            let apply_limits = if cli.confine_child {
+                mo_host::confine::apply_child_rlimits
+            } else {
+                mo_host::confine::apply_unconfined_sandbox_rlimits
+            };
             if cli.rlimit_child
-                && let Err(step) = mo_host::confine::apply_child_rlimits(
-                    MO_LIMIT_CHECK_MEMORY,
-                    MO_LIMIT_CHECK_CPU_SECONDS,
-                )
+                && let Err(step) = apply_limits(MO_LIMIT_CHECK_MEMORY, MO_LIMIT_CHECK_CPU_SECONDS)
             {
                 let _ = writeln!(errors, "mo: cannot confine the child: {step}");
                 let _ = errors.flush();
@@ -622,8 +640,12 @@ pub fn execute_cli(
                 PathBuf::from(os)
             };
             let lib_dir = cli.library.as_deref().map(bytes_to_path);
+            let actor = match parse_actor_flag(cli, errors) {
+                Ok(a) => a,
+                Err(rc) => return rc,
+            };
             let build_digest = runtime_identity_digest().unwrap_or([0u8; 32]);
-            return mo_service::upgrade::compile::execute_emit_bundle(
+            return mo_service::upgrade::compile::execute_emit_bundle_for(
                 bundle_path.as_ref(),
                 out_path.as_ref(),
                 old_bundle.as_deref(),
@@ -631,6 +653,7 @@ pub fn execute_cli(
                 ctx_in.as_deref(),
                 Some(ctx_out_buf.as_path()),
                 lib_dir.as_deref(),
+                actor,
                 build_digest,
                 cli.rlimit_child,
                 cli.confine_child,
@@ -647,11 +670,16 @@ pub fn execute_cli(
             .migration
             .as_deref()
             .and_then(|b| std::str::from_utf8(b).ok());
+        let actor = match parse_actor_flag(cli, errors) {
+            Ok(a) => a,
+            Err(rc) => return rc,
+        };
         let lib_dir = cli.library.as_deref().map(bytes_to_path);
         let build_digest = runtime_identity_digest().unwrap_or([0u8; 32]);
         let opts = mo_service::upgrade::commands::UpgradeCheckOptions {
             candidate_path: cli.file(0),
             old_path: old_path.as_ref(),
+            actor,
             migration,
             library: lib_dir.as_deref(),
             json: cli.json,
@@ -676,15 +704,33 @@ pub fn execute_cli(
         Command::Serve => {
             #[cfg(unix)]
             {
-                let is_api = cli.files.len() == 1
-                    && !cli.upgrade
-                    && !cli.adopt
-                    && cli.migration.is_none()
-                    && mo_service::api_server::probe_entry_api(cli.file(0));
+                let actor = match parse_actor_flag(cli, errors) {
+                    Ok(a) => a,
+                    Err(rc) => return rc,
+                };
+                let data_dir = cli.data.as_deref().map(bytes_to_path);
+                let is_api = if cli.files.len() == 1 {
+                    mo_service::api_server::probe_entry_api(cli.file(0))
+                } else if cli.files.is_empty()
+                    && let Some(dir) = data_dir.as_deref()
+                {
+                    match mo_service::api_server::probe_data_dir_api(dir, actor) {
+                        Ok(is_api) => is_api,
+                        Err(reason) => {
+                            let _ = writeln!(errors, "mo serve: {reason}");
+                            return 1;
+                        }
+                    }
+                } else {
+                    false
+                };
                 if is_api {
-                    let data_dir = cli.data.as_deref().map(bytes_to_path);
                     let bind_host = cli
                         .bind_host
+                        .as_deref()
+                        .and_then(|b| std::str::from_utf8(b).ok());
+                    let allow_host = cli
+                        .allow_host
                         .as_deref()
                         .and_then(|b| std::str::from_utf8(b).ok());
                     let lib_dir = cli.library.as_deref().map(bytes_to_path);
@@ -693,11 +739,22 @@ pub fn execute_cli(
                     let admin_socket = cli.admin_socket.as_deref().map(bytes_to_path);
                     let tls_cert = cli.tls_cert.as_deref().map(bytes_to_path);
                     let tls_key = cli.tls_key.as_deref().map(bytes_to_path);
+                    let migration = cli
+                        .migration
+                        .as_deref()
+                        .and_then(|b| std::str::from_utf8(b).ok());
+                    let executable = executable_path()
+                        .map(|b| bytes_to_path(&b).into_owned())
+                        .or_else(|| std::env::current_exe().ok())
+                        .unwrap_or_else(|| PathBuf::from("mo"));
+                    let build_digest = runtime_identity_digest().unwrap_or([0u8; 32]);
                     let opts = mo_service::api_server::ApiServeOptions {
-                        entry_file: cli.file(0),
+                        entry_file: (!cli.files.is_empty()).then(|| cli.file(0)),
+                        actor,
                         data_dir: data_dir.as_deref(),
                         port: cli.has_port.then_some(cli.port),
                         bind_host,
+                        allow_host,
                         workers: cli.has_workers.then_some(cli.workers),
                         watch: cli.watch,
                         library: lib_dir.as_deref(),
@@ -706,7 +763,13 @@ pub fn execute_cli(
                         admin_socket: admin_socket.as_deref(),
                         inspector: cli.inspector,
                         tls: tls_cert.as_deref().zip(tls_key.as_deref()),
+                        upgrade: cli.upgrade,
+                        adopt: cli.adopt,
+                        migration,
+                        unconfined: cli.unconfined,
                         limits: cli.limits,
+                        executable,
+                        build_digest,
                     };
                     return mo_service::api_server::run_serve_api(&opts, output, errors);
                 }
@@ -752,6 +815,7 @@ pub fn execute_cli(
                 let build_digest = runtime_identity_digest().unwrap_or([0u8; 32]);
                 let opts = mo_service::serve::ServeOptions {
                     entry_file: (!cli.files.is_empty()).then(|| cli.file(0)),
+                    actor,
                     data_dir: data_dir.as_ref(),
                     port: cli.port,
                     bind: None,
@@ -791,10 +855,15 @@ pub fn execute_cli(
                     );
                     return 2;
                 };
+                let actor = match parse_actor_flag(cli, errors) {
+                    Ok(a) => a,
+                    Err(rc) => return rc,
+                };
                 let sock_path = bytes_to_path(sock_raw);
                 let out_path = bytes_to_path(out_raw);
                 let opts = mo_service::fetch::FetchOptions {
                     admin_socket: sock_path.as_ref(),
+                    actor,
                     output_path: out_path.as_ref(),
                     failure_id: (cli.fetch_failure > 0).then_some(cli.fetch_failure),
                     json: cli.json,
@@ -816,6 +885,10 @@ pub fn execute_cli(
                     );
                     return 2;
                 };
+                let actor = match parse_actor_flag(cli, errors) {
+                    Ok(a) => a,
+                    Err(rc) => return rc,
+                };
                 let sock_path = bytes_to_path(sock_raw);
                 let base_hex = cli
                     .push_base
@@ -829,6 +902,7 @@ pub fn execute_cli(
                 let opts = mo_service::upgrade::commands::PushOptions {
                     candidate_path: cli.file(0),
                     admin_socket: sock_path.as_ref(),
+                    actor,
                     base_hex,
                     migration,
                     library: lib_dir.as_deref(),
@@ -866,6 +940,10 @@ pub fn execute_cli(
                         1
                     });
             }
+            let actor = match parse_actor_flag(cli, errors) {
+                Ok(a) => a,
+                Err(rc) => return rc,
+            };
             let data_dir = cli.data.as_deref().map(bytes_to_path);
             let artifact = cli.artifact.as_deref().map(bytes_to_path);
             let lib_dir = cli.library.as_deref().map(bytes_to_path);
@@ -874,6 +952,7 @@ pub fn execute_cli(
                 file: (!cli.files.is_empty()).then(|| cli.file(0)),
                 failure_id: cli.failure,
                 data_dir: data_dir.as_deref(),
+                actor,
                 artifact: artifact.as_deref(),
                 revised: cli.revised.as_deref(),
                 recover: cli.recover,
@@ -900,6 +979,10 @@ pub fn execute_cli(
                 let _ = writeln!(errors, "mo query: function name is not valid UTF-8");
                 return 2;
             };
+            let actor = match parse_actor_flag(cli, errors) {
+                Ok(a) => a,
+                Err(rc) => return rc,
+            };
             let data_dir = cli.data.as_deref().map(bytes_to_path);
             let artifact = cli.artifact.as_deref().map(bytes_to_path);
             let admin_socket = cli.admin_socket.as_deref().map(bytes_to_path);
@@ -910,6 +993,7 @@ pub fn execute_cli(
                 function,
                 failure_id: cli.failure,
                 data_dir: data_dir.as_deref(),
+                actor,
                 artifact: artifact.as_deref(),
                 admin_socket: admin_socket.as_deref(),
                 recover: cli.recover,
@@ -941,6 +1025,10 @@ pub fn execute_cli(
                 );
                 return 2;
             };
+            let actor = match parse_actor_flag(cli, errors) {
+                Ok(a) => a,
+                Err(rc) => return rc,
+            };
             let artifact = bytes_to_path(art_raw);
             let old_bundle = bytes_to_path(old_raw);
             let candidate = bytes_to_path(cand_raw);
@@ -955,6 +1043,7 @@ pub fn execute_cli(
                 artifact: artifact.as_ref(),
                 old_bundle: old_bundle.as_ref(),
                 candidate: candidate.as_ref(),
+                actor,
                 migration,
                 compile_context: compile_context.as_deref(),
                 library: lib_dir.as_deref(),
@@ -971,10 +1060,15 @@ pub fn execute_cli(
                 });
         }
         Command::History => {
+            let actor = match parse_actor_flag(cli, errors) {
+                Ok(a) => a,
+                Err(rc) => return rc,
+            };
             let folder_cow = String::from_utf8_lossy(cli.file(0));
             let build_digest = runtime_identity_digest().unwrap_or([0u8; 32]);
             let opts = mo_service::history::HistoryOptions {
                 folder: folder_cow.as_ref(),
+                actor,
                 recover: cli.recover,
                 json: cli.json,
                 version: MO_VERSION,

@@ -32,6 +32,7 @@ pub struct AdminRpcClient {
     socket_path: PathBuf,
     deadline: Instant,
     last_sent: Option<Instant>,
+    actor: Option<String>,
 }
 
 impl AdminRpcClient {
@@ -49,7 +50,15 @@ impl AdminRpcClient {
             socket_path: socket_path.to_path_buf(),
             deadline: Instant::now() + total_timeout,
             last_sent: None,
+            actor: None,
         })
+    }
+
+    /// Targets a specific durable actor when communicating with a multi-actor `--admin-socket`.
+    #[must_use]
+    pub fn with_actor(mut self, actor: Option<&str>) -> Self {
+        self.actor = actor.map(str::to_string);
+        self
     }
 
     /// Returns `true` if deadline has expired or a stop signal arrived.
@@ -81,9 +90,13 @@ impl AdminRpcClient {
         body.push_str(arguments_json);
         body.push_str("}}");
 
+        let actor_header = match &self.actor {
+            Some(name) => format!("X-Mo-Actor: {name}\r\n"),
+            None => String::new(),
+        };
         let req = format!(
             "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
-             MCP-Protocol-Version: 2025-11-25\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+             MCP-Protocol-Version: 2025-11-25\r\n{actor_header}Connection: close\r\nContent-Length: {}\r\n\r\n{}",
             body.len(),
             body
         );
@@ -94,7 +107,7 @@ impl AdminRpcClient {
         if rem.is_zero() {
             return Err("timed out".to_string());
         }
-        let _ = stream.set_read_timeout(Some(rem.min(Duration::from_secs(30))));
+        let _ = stream.set_read_timeout(Some(rem.min(Duration::from_secs(1))));
         let _ = stream.set_write_timeout(Some(rem.min(Duration::from_secs(30))));
 
         stream
@@ -120,7 +133,9 @@ impl AdminRpcClient {
                 Err(e)
                     if matches!(
                         e.kind(),
-                        std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+                        std::io::ErrorKind::Interrupted
+                            | std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
                     ) =>
                 {
                     continue;
@@ -268,6 +283,8 @@ fn b64_val(c: u8) -> Option<u8> {
 pub struct FetchOptions<'a> {
     /// Admin Unix domain socket path.
     pub admin_socket: &'a Path,
+    /// Optional durable actor selector (`--actor NAME`).
+    pub actor: Option<&'a str>,
     /// Output `.moex` file path (must not already exist).
     pub output_path: &'a Path,
     /// Optional failure record id (`None` or `0` fetches current live state).
@@ -280,9 +297,20 @@ pub struct FetchOptions<'a> {
 /// socket (`src/tools/fetch.c:mo_fetch_live_export` parity, used by `mo query --admin-socket`).
 #[cfg(unix)]
 pub fn fetch_live_export(admin_socket: &Path, failure_id: Option<u64>) -> Result<Vec<u8>, String> {
+    fetch_live_export_for(admin_socket, failure_id, None)
+}
+
+/// Fetches a live state or failure `MOEX\x01` export artifact for `actor` (or the sole durable actor).
+#[cfg(unix)]
+pub fn fetch_live_export_for(
+    admin_socket: &Path,
+    failure_id: Option<u64>,
+    actor: Option<&str>,
+) -> Result<Vec<u8>, String> {
     let _ = install_signal_handlers();
     let (proto, fns) = build_protocol_image()?;
-    let mut client = AdminRpcClient::new(admin_socket, Duration::from_micros(MO_LIMIT_FETCH_US))?;
+    let mut client = AdminRpcClient::new(admin_socket, Duration::from_micros(MO_LIMIT_FETCH_US))?
+        .with_actor(actor);
     let mut consumer = ExportConsumer::default();
     let mut export_id_hex = String::new();
     let mut offset = 0usize;
@@ -362,7 +390,7 @@ pub fn run_fetch(opts: &FetchOptions<'_>, output: &mut dyn Write, errors: &mut d
 
     let mut client =
         match AdminRpcClient::new(opts.admin_socket, Duration::from_micros(MO_LIMIT_FETCH_US)) {
-            Ok(c) => c,
+            Ok(c) => c.with_actor(opts.actor),
             Err(msg) => {
                 let _ = writeln!(errors, "mo fetch: {msg}");
                 return 1;

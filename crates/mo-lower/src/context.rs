@@ -11,7 +11,7 @@ use mo_check::{
 };
 use mo_core::{
     BodyMeta, ConstDecl, CoreArena, CoreInteger, CoreNatural, CtorDecl, Expr, ExprId, FnDecl,
-    FnKind, FnMeta, ListOp, Lit, MapOp, Param, Prim, ServiceShape, Ty, TyId,
+    FnKind, FnMeta, ListOp, Lit, MapOp, Param, Prim, ServiceShape, ServiceTool, Ty, TyId,
 };
 use mo_def::ErrorCode;
 use mo_def::limits::{MO_LIMIT_CORE_NODES, MO_LIMIT_LOWER_WORK};
@@ -365,6 +365,10 @@ pub(crate) struct Lowering<'a> {
     /// Per-function linked list of generic/monomorphized subject instances for promise expansion.
     pub(crate) promise_heads: Vec<Option<usize>>,
     pub(crate) promise_next: Vec<Option<usize>>,
+    /// Per-actor base tool counts and lazily synthesized `%actor.state` tools.
+    pub(crate) actor_base_tool_counts: Vec<usize>,
+    pub(crate) actor_state_tools: Vec<Option<(usize, TyId)>>,
+    pub(crate) extra_service_tools: Vec<(usize, ServiceTool)>,
 }
 
 impl<'a> Lowering<'a> {
@@ -413,6 +417,9 @@ impl<'a> Lowering<'a> {
             spec_instances: Vec::new(),
             promise_heads: Vec::new(),
             promise_next: Vec::new(),
+            actor_base_tool_counts: Vec::new(),
+            actor_state_tools: Vec::new(),
+            extra_service_tools: Vec::new(),
         })
     }
 

@@ -8,14 +8,15 @@ pub mod failures;
 pub mod history;
 pub mod programs;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
 use mo_bytecode::{FNV_OFFSET, fnv1a};
 use mo_def::limits::{
     MO_LIMIT_FAILURE_MESSAGE_BYTES, MO_LIMIT_SAVED_BYTES, MO_LIMIT_SERVE_STORE_WAIT_US,
-    MO_LIMIT_STORE_CACHE_KIB, MO_LIMIT_STORE_ROW, MO_LIMIT_STORE_SQL, MO_LIMIT_STORES,
+    MO_LIMIT_STORE_CACHE_KIB, MO_LIMIT_STORE_MEMORY, MO_LIMIT_STORE_ROW, MO_LIMIT_STORE_SQL,
+    MO_LIMIT_STORES,
 };
 use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
@@ -285,11 +286,58 @@ pub(crate) fn ensure_table_ready(
     }
 }
 
+const ACTOR_OWNER_TABLE: (&str, &str) = (
+    "actor_owner",
+    "CREATE TABLE actor_owner(id INTEGER PRIMARY KEY CHECK(id=1), name TEXT NOT NULL) STRICT",
+);
+
+pub(crate) fn read_actor_owner_conn(conn: &Connection) -> Result<Option<String>, StoreStatus> {
+    let (name, ddl) = ACTOR_OWNER_TABLE;
+    match table_state(conn, name, ddl) {
+        (TableState::Absent, _) => Ok(None),
+        (TableState::Same, _) => conn
+            .query_row("SELECT name FROM actor_owner WHERE id=1", [], |r| r.get(0))
+            .optional()
+            .map_err(|e| map_sqlite_error(&e)),
+        (TableState::Different, _) => Err(StoreStatus::Corrupt),
+        (TableState::Failed, st) => Err(st),
+    }
+}
+
+// Allow aliases of the operator's data directory, but leave the managed actor
+// subdirectory and database basename for SQLite's no-follow check.
+pub(crate) fn canonical_store_path(path: &Path) -> std::io::Result<PathBuf> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file = path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+    let parent =
+        if file != "service.sqlite" && parent.file_name().is_some_and(|name| name == "actors") {
+            std::fs::canonicalize(
+                parent
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new(".")),
+            )?
+            .join("actors")
+        } else {
+            std::fs::canonicalize(parent)?
+        };
+    Ok(parent.join(file))
+}
+
 pub(crate) fn configure_defensive(conn: &Connection) -> Result<(), StoreStatus> {
     conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, MO_LIMIT_STORE_ROW as i32)
         .map_err(|e| map_sqlite_error(&e))?;
     conn.set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, MO_LIMIT_STORE_SQL as i32)
         .map_err(|e| map_sqlite_error(&e))?;
+    conn.query_row(
+        &format!("PRAGMA hard_heap_limit = {MO_LIMIT_STORE_MEMORY}"),
+        [],
+        |_| Ok(()),
+    )
+    .map_err(|e| map_sqlite_error(&e))?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true)
         .map_err(|e| map_sqlite_error(&e))?;
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_TRIGGER, false)
@@ -309,6 +357,7 @@ pub struct ServiceStore {
     pub(crate) conn: Connection,
     pub(crate) is_unsafe: bool,
     pub(crate) evicted_kinds: u64,
+    pub(crate) pending_owner: Option<String>,
     slot_claimed: bool,
 }
 
@@ -344,6 +393,7 @@ impl ServiceStore {
 
     fn open_inner(path: Option<&Path>, wait: bool) -> Result<Self, StoreStatus> {
         let mut existed_empty = false;
+        let mut existed_before = false;
         if let Some(p) = path {
             let s = p.as_os_str();
             if s.is_empty() {
@@ -352,23 +402,39 @@ impl ServiceStore {
             if s == ":memory:" {
                 return Err(StoreStatus::MemoryPath);
             }
-            if let Ok(meta) = std::fs::metadata(p)
-                && meta.len() == 0
-            {
-                existed_empty = true;
-                if !wait {
-                    return Err(StoreStatus::Corrupt);
+            match std::fs::symlink_metadata(p) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() {
+                        return Err(StoreStatus::Io);
+                    }
+                    existed_before = true;
+                    if meta.len() == 0 {
+                        existed_empty = true;
+                        if !wait {
+                            return Err(StoreStatus::Corrupt);
+                        }
+                    }
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(StoreStatus::Io),
             }
         }
+        let path = path
+            .map(canonical_store_path)
+            .transpose()
+            .map_err(|_| StoreStatus::Io)?;
+        let path = path.as_deref();
 
         if !claim_store_slot() {
             return Err(StoreStatus::Handles);
         }
 
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_CREATE
             | OpenFlags::SQLITE_OPEN_FULL_MUTEX;
+        if path.is_some() {
+            flags |= OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        }
         let conn = match path {
             Some(p) => {
                 #[cfg(unix)]
@@ -376,6 +442,10 @@ impl ServiceStore {
                 let res = Connection::open_with_flags(p, flags);
                 #[cfg(unix)]
                 let _ = rustix::process::umask(prev_mask);
+                if res.is_ok() && !existed_before {
+                    #[cfg(unix)]
+                    let _ = rustix::fs::chmod(p, rustix::fs::Mode::from_bits_truncate(0o600));
+                }
                 res
             }
             None => Connection::open_with_flags(":memory:", flags),
@@ -392,6 +462,7 @@ impl ServiceStore {
             conn,
             is_unsafe: false,
             evicted_kinds: 0,
+            pending_owner: None,
             slot_claimed: true,
         };
 
@@ -450,6 +521,28 @@ impl ServiceStore {
                 .map_err(|_| StoreStatus::Io)?;
         }
         Ok(store)
+    }
+
+    pub(crate) fn read_actor_owner(&self) -> Result<Option<String>, StoreStatus> {
+        read_actor_owner_conn(&self.conn)
+    }
+
+    pub(crate) fn record_pending_actor_owner(&self) -> Result<(), StoreStatus> {
+        let Some(name) = self.pending_owner.as_deref() else {
+            return Ok(());
+        };
+        if let Some(owner) = self.read_actor_owner()? {
+            return if owner == name {
+                Ok(())
+            } else {
+                Err(StoreStatus::Corrupt)
+            };
+        }
+        ensure_table_ready(&self.conn, ACTOR_OWNER_TABLE.0, ACTOR_OWNER_TABLE.1)?;
+        self.conn
+            .execute("INSERT INTO actor_owner(id, name) VALUES (1, ?1)", [name])
+            .map_err(|e| map_sqlite_error(&e))?;
+        Ok(())
     }
 
     /// Marks the store unsafe after an uncertain write failure.

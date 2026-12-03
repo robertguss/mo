@@ -4,11 +4,10 @@ expose step
 
 step = 1
 
-service
+durable actor Tally
   state (List(Text), Int) = ([], 0)
-  tools note
+  calls note
   every 5.minutes tick
-  token from env "TALLY_TOKEN"
 end
 
 fn note(state: (List(Text), Int), _now: Time, text: Text) : ((List(Text), Int), Int)

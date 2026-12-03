@@ -80,14 +80,17 @@ Names are ASCII; text and comments may use any Unicode. These words are
 reserved:
 
 ```text
-allows and assert break case continue else end enum examples expose false fn
-for forbids if implies in is module not or promise return service stop struct test true
-try use var where while with
+actor allows and api assert break case continue else end enum examples expose
+false fn for forbids if implies in is module not or promise return service
+stop struct test true try use var where while with
 ```
 
-`service` is reserved. The service-clause words `state`, `tools`, `every`,
-`token`, `from` and `env` remain ordinary identifiers outside their clause
-positions (section 11.5).
+`actor`, `api` and `service` are reserved (`service` is reserved for its
+retirement error, E0099). The actor and API clause words `durable`, `state`,
+`calls`, `every`, `mcp`, `tool`, `port`, `cors`, `sqlite`, `static`, `auth`,
+`via`, `job`, `wrap`, `scope`, `status`, `get`, `post`, `put`, `patch`,
+`delete`, `from` and `on` remain ordinary identifiers outside their clause
+positions (sections 11.5, 11.6 and 11.7).
 
 ### 2.4 Lines
 
@@ -1028,8 +1031,9 @@ qualified form, and so is a cycle of modules that use each other. The
 library's `Command`, `Crypto`, `Date`, `Http`, `Json` and `Unicode16` modules are used the same way. Every
 library module reserves its name, so a program can't declare a module named
 `Command`, `Crypto`, `Date`, `FileError`, `Files`, `Http`, `Json`, `List`, `Map`, `Option`, `ReadFiles`,
-`Result`, `Set`, `Text`, `Time` or `Unicode16`. The built-in `Simulation` and
-`Sqlite` modules also reserve their names. When a `mo.toml` manifest sits in
+`Result`, `Set`, `Text`, `Time` or `Unicode16`. The built-in `Actor`, `Sqlite` and
+`Simulation` modules also reserve their names (with `Simulation` reserved only
+to report its retirement, E0099). When a `mo.toml` manifest sits in
 the entry module's folder or an ancestor folder (with `[package]` `name = "..."`
 and optional `[dependencies]` entries `pkg = { path = "../dir" }` with optional
 `src = "..."`), `use` resolves a module first under the importing package's
@@ -1044,7 +1048,7 @@ packages both have is an E1110.
 A dependency entry may also carry `allow`, a list of capability type names (section 11):
 `pkg = { path = "../dir", allow = ["Files", "Clock"] }`, or `allow = []` for none. It is a
 ceiling on that package's own code. No binding or expression in the package's functions,
-constants or services may have a type that is a capability outside the list, or that holds one
+constants or actors may have a type that is a capability outside the list, or that holds one
 in a field at any depth (E1111). So with `allow = []` the package's code cannot name, receive,
 store or call a capability. `Files` covers `ReadFiles` and `Files.File`, `Network` covers
 `Connection`, and `Sqlite`, `Command` and `Display` cover `Sqlite.Database`, `Command.Process`
@@ -1091,8 +1095,8 @@ runs, in the order of their dependencies. A constant depends on the constants
 it uses, directly or through the functions it calls. So a constant may use one
 written below it, or one in another module, but constants that depend on each
 other in a cycle are an error. A constant that stops stops the program before
-it starts. Module-level bindings are constants, not mutable state. A service
-declares its state separately (section 11.5); handlers receive that state as
+it starts. Module-level bindings are constants, not mutable state. An actor
+declares its state separately (sections 11.5 and 11.7); handlers receive that state as
 an argument and return any replacement state.
 
 ### 10.5 Always in scope
@@ -1190,30 +1194,29 @@ summary = try summarize(files.within("reports").read_only)
   keys.
 - There are no log statements. To report something, print it or return it.
 
-### 11.5 Service blocks
+### 11.5 Actor handlers and persistence rules
 
-This build checks service blocks. `mo run` of a service entry module still reports E1408; see the end of this section.
+Standalone `service ... end` blocks are retired and refused with E0099,
+directing programs to `durable actor Name ... end` (section 11.7) and
+`api ... mcp "/mcp" ... end` (section 11.6). `mo run` of a durable-actor or
+`api`-only entry module reports E1408; see sections 11.6 and 11.7.
 
-A module may declare one top-level `service ... end` block. Its clauses name
-the state type and start value, local functions offered as tools, timer
-handlers, the environment variable holding its access token, and the promises
-the service keeps (section 12.2).
-`service` is reserved. The clause words `state`, `tools`, `every`, `token`,
-`from`, `env` and `on` remain ordinary identifiers outside their clause positions.
+An `actor` or `durable actor` block (section 11.7) names the private `state`
+type and start value, local functions exposed under `calls`, zero or more `every`
+timer handlers, and zero or more actor promises (section 12.2).
 
-Clauses occur in this order: exactly one `state`, exactly one `tools` naming
-at least one function, zero or more `every` clauses, exactly one `token`, then
-zero or more service promises. Empty services and timer-only services are refused. No function name
-may appear twice anywhere in the block, including across tools and timers.
+Clauses occur in this order: one `state`, one `calls` naming at least one
+function, zero or more `every` clauses, then zero or more actor promises. Empty
+actors and timer-only actors are refused (E0111). No function name may appear
+twice anywhere in the block, including across calls and timers (E0099).
 
 ```mo
 module Counter
 
-service
+durable actor Counter
   state Int = 0
-  tools increment, snapshots
+  calls increment, snapshots
   every 1.minute tick
-  token from env "COUNTER_TOKEN"
 end
 
 fn increment(state: Int, _now: Time, amount: Int) : (Int, Bool)
@@ -1230,80 +1233,85 @@ end
 ```
 
 The start value has the declared state type. The runtime uses it only when
-there is no saved state. Each tool is a function declared in this module
-whose first two parameters are the state type and `Time`, the moment the message arrived.
-The service selects the local overload whose first parameter exactly matches
-its state type, then requires that signature to contain no unresolved generic
-parameters. Generic helpers can be called through concrete wrappers. A service
-block has no explicit generic-specialization syntax. The state, handler inputs
-and handler results must contain neither capabilities nor function values,
-including inside records, choices, tuples and collections.
+there is no saved state. Each callable is a function declared in this module
+whose first two parameters are the state type and `Time`, the moment the call
+arrived. The actor selects the local overload whose first parameter exactly
+matches its state type, then requires that signature to contain no unresolved
+generic parameters. Generic helpers can be called through concrete wrappers. An
+actor block has no explicit generic-specialization syntax. The state, handler
+inputs and handler results must contain neither capabilities nor function
+values, including inside records, choices, tuples and collections.
 
-Tool names cannot end in `?` (E0106). Arguments after State and Time, the reply
-and any application error must have visible fields and cases, including nested
-types (E0105). Imported wire types need their representation exposed with `(..)`;
-types declared in this module are visible locally. Private service state need
-not be exposed. These wire checks run after the bare-state result check E0101.
+Callable names cannot end in `?` (E0106). Arguments after State and Time, the
+reply and any application error must have visible fields and cases, including
+nested types (E0105). Imported wire types need their representation exposed with
+`(..)`; types declared in this module are visible locally. Private actor state
+need not be exposed. These wire checks run after the bare-state result check
+E0101.
 
-A tool updates stored state only when it returns `(State, Reply)` or
-`Result((State, Reply), E)`. Returning exactly `State`, or `Result(State, E)`, is an error.
-For a bare `State` result, the error offers two fixes: return `(state, Unit)` to
-update state, or wrap the value in a record to return it as read-only data.
-`Result(State, E)` receives no fixes. `mo fix` applies neither alternative.
-The suggested adapters retain the tool's name and `##` comment, rename the
-original function to a helper, and rebind the module's references to that
-helper. A function on the module's `expose` line receives no fixes, because a
-fix can't update callers in other modules. Nor does a function whose name ends
-in `?`: it must return `Bool` (section 2.3), so neither adapter could keep its name.
-Every other result shape is a read-only reply,
-including `List(State)`, `Option(State)` and records containing state.
-Read-only messages are neither logged nor saved. Logged and saved mean the
-service's state and its recovery log: a record of a failed call kept for
-diagnosis (section 13.4) is neither, and keeping one never changes the state,
-the log or what recovery restores.
+A callable updates stored state only when it returns `(State, Reply)` or
+`Result((State, Reply), E)`. Returning exactly `State`, or `Result(State, E)`,
+is an error (E0101). For a bare `State` result, the error offers two fixes: return
+`(state, Unit)` to update state, or wrap the value in a record to return it as
+read-only data. `Result(State, E)` receives no fixes. `mo fix` applies neither
+alternative. The suggested adapters retain the callable's name and `##` comment,
+rename the original function to a helper, and rebind the module's references to
+that helper. A function on the module's `expose` line receives no fixes,
+because a fix can't update callers in other modules. Nor does a function whose
+name ends in `?`: it must return `Bool` (section 2.3), so neither adapter could
+keep its name. Every other result shape is a read-only reply, including
+`List(State)`, `Option(State)` and records containing state. Read-only calls
+are neither logged nor saved. Logged and saved mean the actor's state and its
+recovery log: a record of a failed call kept for diagnosis (section 13.4) is
+neither, and keeping one never changes the state, the log or what recovery
+restores.
 
 Each `every` clause has a duration literal with a whole-number value of at
 least 1, such as `1.minute` or `30.seconds`, and a local handler with exactly
 the signature `(State, Time): State`. Simultaneous ticks follow the source
-order of the `every` clauses. Unlike a tool returning bare state, a timer
+order of the `every` clauses. Unlike a call returning bare state, a timer
 handler returns replacement state. Handlers remain ordinary functions that
 examples, promises and tests can call directly.
 
-The token source is a plain text literal naming an environment variable. The
-name is nonempty and contains only uppercase ASCII letters, digits and `_`,
-and cannot start with a digit. Checking does not read that variable or run a
-service. This build checks, tests, formats and fixes service modules, but
-`mo run` of a service entry module reports E1408, "mo run does not start
-services yet". Importing a service module does not start it.
+Checking does not run an actor. This build checks, tests, formats and fixes
+`actor` and `durable actor` modules, recording one descriptor in emitted
+bytecode for each declared actor, while `mo run` of a `durable actor` or
+`api`-only entry module reports E1408 (`mo run does not start durable actors; use mo serve`,
+or `mo run does not start api servers; use mo serve`). Importing an actor module
+does not start it.
 
-`mo serve` (section 13.4) exposes a service through authenticated MCP over
-plain HTTP/1.1. It provides no new Mo function or capability. A tool's
-`structuredContent` is an object with `value` on success or `error` on failure;
-one text-content block contains the same compact object. Runtime errors report
-an effect of `none`, `applied` or `unknown` on this call's service state. An effect
-does not promise retry safety; an updating call whose response is lost has an
-unknown effect from the client's perspective.
+`mo serve` (section 13.4) persists each `durable actor` in SQLite WAL/snapshots
+(`<data>/service.sqlite` when one exists, or `<data>/actors/<Name>.sqlite` when
+more than one exists) and exposes it publicly through `api` `mcp "/path"`
+endpoints (MCP `"2025-06-18"`, section 11.6) or directly over `--admin-socket`
+for operator views and `mo push` upgrades (MCP `"2025-11-25"`). On `--admin-socket`
+and standalone durable-actor MCP, `structuredContent` is an object with `value`
+on success or `error` on failure, one text-content block holds the compact JSON,
+and runtime errors report an effect of `none`, `applied` or `unknown` on saved
+state. An effect does not promise retry safety; an updating call whose response
+is lost has an unknown effect from the client's perspective.
 
 ### 11.6 API servers
 
-A module declares at most one HTTP API server with `api ... end`, and never
-alongside `service` (E0108). An `api` block has at least one route (`get`,
-`post`, `put`, `patch` or `delete`, directly or inside `scope "/prefix" ... end`
-blocks nested up to 8 levels deep) and optional `port` (`0` to `65535`, by
-default `8000`), `cors` (a nonempty single-line origin or `"*"`), `sqlite name
-from "path"` (up to 16 relative paths inside `--data` with no `..`), `actor name:
-ActorType` (up to 16 distinct actor types), `static "/prefix" from "dir"` (up to
-8 non-overlapping URL prefixes mapped to confined relative folders inside
-`--data`, served before route dispatch on `GET` and `HEAD` with MIME types,
-`ETag`/`If-None-Match` `304`, `X-Content-Type-Options: nosniff` and
-`Cache-Control`), `auth Principal via handler` (where `Principal` is a concrete
-`struct` or `enum` and `handler`, a local `fn` or imported `Module.fn`, returns
-`Result(Principal, Error)`), `job "name" handler`, `job "name" handler every
-Duration` or `job "name" handler every start` clauses (up to 16 distinct
-whitespace-free job names with positive integer `.second(s)`, `.minute(s)`,
-`.hour(s)` or `.day(s)` intervals), `wrap handler` clauses (up to 16, counting
-those inside its `scope` blocks), and `status` clauses (E0108). A `scope` block
-holds routes, `wrap` clauses and `scope` blocks.
+A module declares at most one HTTP and MCP server with `api ... end` (E0108). An
+`api` block has at least one HTTP route (`get`, `post`, `put`, `patch` or
+`delete`) or `mcp` endpoint, directly or inside `scope "/prefix" ... end` blocks
+nested up to 8 levels deep, and optional `port` (`0` to `65535`, by default
+`8000`, `1` to `64` `--workers`), `cors` (a nonempty single-line origin or
+`"*"`), `sqlite name from "path"` (up to 16 relative paths inside `--data` with
+no `..`), `actor name: ActorType` (up to 16 distinct actor types), `static
+"/prefix" from "dir"` (up to 8 non-overlapping URL prefixes mapped to confined
+relative folders inside `--data`, served before route dispatch on `GET` and
+`HEAD` with MIME types, `ETag`/`If-None-Match` `304`, `X-Content-Type-Options:
+nosniff` and `Cache-Control`), `auth Principal via handler` (where `Principal`
+is a concrete `struct` or `enum` and `handler`, a local `fn` or imported
+`Module.fn`, returns `Result(Principal, Error)`), `job "name" handler`, `job
+"name" handler every Duration` or `job "name" handler every start` clauses (up to
+16 distinct whitespace-free job names with positive integer `.second(s)`,
+`.minute(s)`, `.hour(s)` or `.day(s)` intervals), `wrap handler` clauses (up to
+16, counting those inside its `scope` blocks), and `status` clauses (E0108). A
+`scope` block holds HTTP routes, `mcp` endpoints, `wrap` clauses and `scope`
+blocks.
 
 Each route names an HTTP method, a plain text path template (`""` inside a
 `scope` or starting with `/`), and a non-generic, non-overloaded local `fn` or
@@ -1346,8 +1354,10 @@ written, each with the payload `Json.Null`. If one returns `Error` or stops,
 the jobs after it don't run: `mo serve` reports the job and its reason and exits
 with status 1 without listening, and a server that is already running keeps the
 code it has. The code a server is replacing still answers requests while the new
-code's jobs run. Because the job runs at every start, it leaves alone what an
-earlier run already did (`CREATE TABLE IF NOT EXISTS`). `ApiTest.start` and
+code's jobs run. For an API with durable actors, checked startup (`--upgrade`
+or `--adopt`) refuses `every start` jobs before activation; use a live push
+instead. Because the job runs at every start, it leaves alone what an earlier
+run already did (`CREATE TABLE IF NOT EXISTS`). `ApiTest.start` and
 `ApiTest.send` run these jobs first, against the fakes the test passed. When one
 fails there, every request answers status `500` with the text `job NAME failed
 at start: REASON`. `ApiTest.run_job` runs only the job it names.
@@ -1391,6 +1401,25 @@ that origin names the host in the request's `Host` header or is the origin the
 open at once. A socket stays open across a reload and its next message runs the
 new code. In `mo test`, `ApiTest.send` returns the `101` response itself, and a
 message is tested as the `POST` request it becomes.
+
+An `mcp "/path" ... end` block inside `api` or `scope` serves MCP Streamable HTTP
+(`"2025-06-18"`) on `POST` (requiring `Accept: application/json, text/event-stream`
+and returning `Mcp-Session-Id` on `initialize`) and `DELETE` session termination.
+Public `api` endpoints do not offer a GET notification stream (`405`). Standalone
+durable actor and Unix admin MCP can stream tool changes. The public endpoint
+matches its literal path, enforces a 10 MiB body limit (`413` above it), checks
+`Host` against the listener and `--allow-host`, and accepts a browser `Origin`
+only for that host or an explicitly configured origin. Enclosing `api`/`scope`
+`wrap` middleware applies. Each entry has the form `[tool] ["wire_name"] target`: either
+`ActorType.call_name`, which resolves the unique `actor` binding of `ActorType`
+on the `api`, derives MCP `inputSchema`, `outputSchema`, and doc-comment
+`description`, requires authentication if the API declares `auth`, and marks
+`annotations.readOnlyHint = true` when the actor call
+returns `Reply` or read-only `Result(Reply, E)` rather than `(State, Reply)` or
+`Result((State, Reply), E)`; or a local `fn` or `Module.fn` handler accepting
+typed JSON parameters plus any `api` dependency-injected parameters
+(`Principal`, `Option(Principal)`, `Api.Request`, `actor` handles, `Sqlite.Database`,
+capabilities) and returning `T` or `Result(T, E)` (E0109).
 
 ```mo
 module Notes
@@ -1448,11 +1477,11 @@ end
 
 ### 11.7 Actors
 
-A module declares at most one in-process stateful actor capability with `actor Name ... end` or persistent `durable actor Name ... end`, and never alongside `service` (E0111, E0099). Its clauses occur in order: `state Type = expr`, `calls fn1, fn2, ...` naming at least one local handler, zero or more `every Duration fn` timers, and zero or more `promise` or `promise on call` invariants (section 12.2); an `actor` has no `token` clause (E0111). `actor` and `Actor` are reserved, while `durable` and `calls` remain ordinary identifiers outside their clause positions.
+A module declares at most one in-process stateful actor capability with `actor Name ... end` or persistent `durable actor Name ... end` (E0111, E0099). Its clauses occur in order: `state Type = expr`, `calls fn1, fn2, ...` naming at least one local handler, zero or more `every Duration fn` timers, and zero or more `promise` or `promise on call` invariants (section 12.2); an `actor` has no `token` clause (E0111). `actor` and `Actor` are reserved, while `durable` and `calls` remain ordinary identifiers outside their clause positions.
 
-`Name` is an opaque capability type (without abilities and never exposed with `(..)`): it can be listed once per actor type on `main` (section 11.2), bound with `actor name: Name` in an `api` block (section 11.6), passed as a function parameter, or started deterministically in tests with `Actor.start(Name)` or `Actor.start_at(Name, at)` (section 12.4). Actor state, call inputs and replies follow `service`'s purity, visibility and update rules (section 11.5): a handler takes `(State, Time, ...)` and returns `Reply` (read-only), `(State, Reply)` (updating), or `Result((State, Reply), E)` (updating on `Ok`).
+`Name` is an opaque capability type (without abilities and never exposed with `(..)`): it can be listed once per actor type on `main` (section 11.2), bound with `actor name: Name` in an `api` block (section 11.6), passed as a function parameter, or started deterministically in tests with `Actor.start(Name)` or `Actor.start_at(Name, at)` and inspected with `Actor.state(handle)` (section 12.4). Actor state, call inputs and replies follow section 11.5's purity, visibility and update rules: a handler takes `(State, Time, ...)` and returns `Reply` (read-only), `(State, Reply)` (updating), or `Result((State, Reply), E)` (updating on `Ok`).
 
-Calling `handle.call(args...)` (or `handle.call` with no extra arguments) sends a synchronous message into the actor's isolated heap and projects the state out, returning `Reply` or `Result(Reply, E)` and stopping the caller if the actor is stopped or the handler fails with a bug; `Actor.send(handle, Name.call, args...)` returns `Result(ProjectedReply, SimulationError)` instead. In `mo serve` and `mo run`, each declared actor runs in memory with serialized mailbox access, timers and supervisor restarts (5 failures in 60 seconds restart from its initial state, and 3 restarts in 10 minutes stop it); a `durable actor` started under `mo serve --data DIR` additionally persists state transitions in SQLite WAL/snapshots across restarts and `mo push` reloads. `mo test` runs `Module.service.recovery` and `Module.service.promise.N` on every actor.
+Calling `handle.call(args...)` (or `handle.call` with no extra arguments) sends a synchronous message into the actor's isolated heap and projects the state out, returning `Reply` or `Result(Reply, E)` and stopping the caller if the actor is stopped or the handler fails with a bug; `Actor.send(handle, Name.call, args...)` returns `Result(ProjectedReply, SimulationError)` instead. In `mo serve` and `mo run`, each non-durable `actor` runs in memory with serialized mailbox access, timers and supervisor restarts (5 failures in 60 seconds restart from its initial state, and 3 restarts in 10 minutes stop it); a `durable actor` started under `mo serve --data DIR` persists state transitions in SQLite WAL/snapshots (`<data>/service.sqlite` when one durable actor exists, or `<data>/actors/<Name>.sqlite` when more than one exists) across restarts and `mo push` reloads. `mo test` runs `Module.service.recovery` and `Module.service.promise.N` on every actor.
 
 ```mo
 module RateLimit
@@ -1575,23 +1604,22 @@ shrinks values separately for each instance, and a failure names its concrete
 types. This checks those instances, not every possible substitution for the
 function's type parameters.
 
-A promise about a whole service is written in its `service` block, after
-`token`. A step promise holds across every step the service takes: a tool call,
-a clock advance, or a crash and restart. Its body reads `before`, `after` and
-`now`. A tool promise, `promise on submit` (or `promise "…" on submit`), holds
-after every call to that tool that replied, and also reads the tool's arguments
-by name and `reply`, what the caller received. Any anchors give each of those
-names a value. `mo test` checks service promises on the recovery check's
-generated sequences (section 12.5) and reports a failure as a short sequence
-that still fails.
+A promise about a whole actor is written in its `actor` or `durable actor`
+block, after `calls` and any `every` timers. A step promise holds across every
+step the actor takes: a call, a clock advance, or a crash and restart. Its
+body reads `before`, `after` and `now`. A call promise, `promise on submit` (or
+`promise "…" on submit`), holds after every call to that handler that replied,
+and also reads the call's arguments by name and `reply`, what the caller
+received. Any anchors give each of those names a value. `mo test` checks actor
+promises on the recovery check's generated sequences (section 12.5) and reports
+a failure as a short sequence that still fails.
 
 ```mo
 module Counter
 
-service
+actor Counter
   state Int = 0
-  tools add
-  token from env "COUNTER_TOKEN"
+  calls add
 
   promise
     after >= before
@@ -1609,11 +1637,11 @@ end
 
 For a crash and restart, `before` is the state at the crash and `after` the
 state once recovery and the restart's startup ticks have run. `reply` is `R` for
-a tool that returns `(State, R)` or a read-only `R`, and `Result(R, E)` for one
-that returns `Result((State, R), E)`. A tool parameter named `before`, `after`,
-`now` or `reply`, an `on` that names none of the block's tools, or a service
-promise outside a `service` block is E0107. A service has at most 64 service
-promises (E1109).
+a call that returns `(State, R)` or a read-only `R`, and `Result(R, E)` for one
+that returns `Result((State, R), E)`. A call parameter named `before`, `after`,
+`now` or `reply`, an `on` that names none of the block's calls, or an actor
+promise outside an `actor` block is E0107. An actor has at most 64 promises
+(E1109).
 
 There are no preconditions. What a caller must guarantee becomes a type, such
 as a `Quantity` that its module never builds negative, or a failure, such as
@@ -1645,63 +1673,66 @@ the lines written to standard output and standard error;
 map of the requests it answers (section 14); `Sqlite.fake()` and
 `Sqlite.in_memory()`, an in-memory SQLite capability (section 14);
 `Command.fake(replies)`, from a map of encoded command exchanges (section 14);
-`Simulation.start(module, at)` for a test service; and
-`ApiTest.start(Module, ...)` (returning a reusable `ApiTest.App` handle),
-`ApiTest.send(Module, request, ...)` or `ApiTest.run_job(Module, name, payload,
-...)` to dispatch an `Api.Request` or a declared background job directly
-against `Module`'s `api` block in memory with optional fake capabilities
-(synthesizing empty fakes for any capabilities omitted). Fakes are made only
-there, never in a module's constants or its functions. `printed` and
-`printed_errors` can be used only there too, where every console is a fake,
-and using them anywhere else is an error.
+`Actor.start(ActorType)` and `Actor.start_at(ActorType, at)` for an actor handle
+(with `Actor.send`, `Actor.state`, `Actor.advance`, `Actor.crash` and
+`Actor.restart`); and `ApiTest.start(Module, ...)` (returning a reusable
+`ApiTest.App` handle), `ApiTest.send(Module, request, ...)`,
+`ApiTest.run_job(Module, name, payload, ...)` and `ApiTest.mcp_call(app, path,
+tool, args, ...)` to dispatch an `Api.Request`, a background job or an MCP
+`tools/call` request directly against `Module`'s `api` block in memory with
+optional fake capabilities (synthesizing empty fakes for any capabilities
+omitted). Fakes are made only there, never in a module's constants or its
+functions. `printed` and `printed_errors` can be used only there too, where every
+console is a fake, and using them anywhere else is an error.
 
-`Simulation.start(Module, at: Time) : Simulation` starts the selected service
-with an in-memory store and runs its startup ticks. `Simulation.send(handle,
-Module.tool, args...)` supplies state and the current fake time, then returns
-`Result(R, SimulationError)` for the tool's complete declared result R. Only
-direct module and registered tool selectors are allowed, including registered
-tools not listed in `expose`. Timers, other private functions and function
-values are not selectors. Arguments after the selector exactly match the
-tool's parameters after State and Time. An application `Error(e)` is returned
-as `Ok(Error(e))`; it does not count toward the failure limit. `ServiceDown` means
-nothing was queued, and `ToolFailed` means a handler defect or work/memory
-limit, with no update committed. A state-changing `Ok(r)` means committed.
-Each `ToolFailed` counts toward the service's failure limit: 5 within 60 seconds
-of simulated time restart the service from its last saved state, and 3 such
-restarts within 10 minutes stop it, after which `send` returns `ServiceDown` until `restart`.
-Call these operations through the module, as in `Simulation.crash(sim)`; dot
-calls such as `sim.crash` are not available.
+`Actor.start(ActorType)` starts an actor at the default initial clock time with an
+in-memory store and runs its startup ticks; `Actor.start_at(ActorType, at: Time)
+: ActorType` sets the starting fake time (`E0098` outside tests, examples and
+promises). `Actor.send(handle, ActorType.call, args...)` supplies state and the
+current fake time, then returns `Result(R, SimulationError)` for the projected
+reply `R` (`Reply` for `(State, Reply)` or read-only `Reply`, `Result(Reply, E)`
+for `Result((State, Reply), E)`). `Actor.state(handle) : Result(State,
+SimulationError)` reads the actor's current `State` without logging a write
+(`E0098` outside tests, examples and promises). Only direct `ActorType.call`
+selectors listed in `calls` are allowed. An application `Error(e)` is returned
+as `Ok(Error(e))`; it does not count toward the failure limit. `ServiceDown`
+means nothing was queued, and `ToolFailed` means a handler defect or work/memory
+limit, with no update committed. A state-changing `Ok(r)` means committed. The
+older `Simulation` module has been retired (`E0099`/`E0038`).
 
-`Simulation.advance(handle, by: Duration)`, `Simulation.crash(handle)` and
-`Simulation.restart(handle)` return Unit. Advance visits each deadline in
-order, supplies that deadline as `now`, and drains simultaneous timers in
-service source order. Zero does nothing. A crashed service's clock advances
-without running handlers. Before advancing a running service, all due firings
-are counted separately; more than 10,000 is a bug with no clock movement,
-execution or commit. Negative advances and times beyond year 9999 are bugs.
-Each successful operation returns with an empty mailbox. Send is synchronous
-and cannot be interrupted by crash.
+Each `ToolFailed` counts toward the actor's failure limit: 5 within 60 seconds
+of simulated time restart the actor from its last saved state, and 3 such
+restarts within 10 minutes stop it, after which `Actor.send` and `Actor.state`
+return `ServiceDown` (and dot calls `handle.call(...)` stop) until
+`Actor.restart`. Dot calls invoke actor calls (`handle.call(...)`), while
+`Actor.start`, `Actor.start_at`, `Actor.send`, `Actor.state`, `Actor.advance`,
+`Actor.crash` and `Actor.restart` are called through `Actor`.
 
-Crash is idempotent. It discards live state, timers and supervisor history,
-but retains the same open store and clock. Restart recovers through the real
-log and snapshots, emits no replies for replay, and starts fresh supervision
-and startup ticks. Restarting a running service or selecting another service's
-tool is a bug. Copies of the capability share its identity; its last release
-closes the service and then the store. Helpers holding the handle may use all
-operations except start. Like other capabilities, Simulation cannot be stored
-in service state or tool signatures, and cannot be a main parameter.
+`Actor.advance(handle, by: Duration)`, `Actor.crash(handle)` and
+`Actor.restart(handle)` return Unit. Advance visits each deadline in order,
+supplies that deadline as `now`, and drains simultaneous timers in actor source
+order. Zero does nothing. A crashed actor's clock advances without running
+handlers. Before advancing a running actor, all due firings are counted
+separately; more than 10,000 is a bug with no clock movement, execution or
+commit. Negative advances and times beyond year 9999 are bugs. Each successful
+operation returns with an empty mailbox. `send` is synchronous and cannot be
+interrupted by `crash`.
 
-Startup, timer, persistence and invalid-recovery failures stop the test with
-a bug report, not a SimulationError. Arguments and replies are copied into and
-out of the service, limited to 128 levels of nesting, 1,048,576 values and 16 MiB encoded, including
-read-only and application Error replies. Copy-in failure queues and commits
-nothing. Updating messages also obey the aggregate saved-message byte limit;
-an admission refusal reports that no handler ran and does not count toward the
-failure limit. Read-only messages are not saved. Copy-out failure names the
-executed tool and any committed update; it does not roll back or retry.
-A promise whose inputs include a `Simulation` is E1400: `mo test` generates
-steps against a service only in its recovery check (section 12.5), which also
-checks the promises written in its `service` block (section 12.2).
+Crash is idempotent. It discards live state, timers and supervisor history, but
+retains the same open store and clock. Restart recovers through the real log
+and snapshots, emits no replies for replay, and starts fresh supervision and
+startup ticks. Restarting a running actor or selecting another actor's call is a
+bug (or static `E0111`). Copies of an actor capability share its identity; its
+last release closes the actor and its store. Helpers holding the handle may use
+dot calls and `Actor.send`, `Actor.state`, `Actor.advance`, `Actor.crash` and
+`Actor.restart`. Startup, timer, persistence and invalid-recovery failures stop
+the test with a bug report, not a `SimulationError`. Arguments and replies are
+copied into and out of the actor, limited to 128 levels of nesting, 1,048,576
+values and 16 MiB encoded, including read-only and application Error replies;
+read-only calls and `Actor.state` are not saved. A promise whose inputs include
+an actor capability or `ApiTest.App` is E1400: `mo test` generates steps against
+an actor only in its recovery check (section 12.5), which also checks the
+promises written in its `actor` block (section 12.2).
 
 A capability is a handle on something outside the program, and a fake is a
 handle on something kept for the test. Every use of one fake sees the same
@@ -1721,44 +1752,44 @@ end
 
 ### 12.5 Recovery checks
 
-`mo test` checks that every service in the program recovers what it
-committed. Each service gets one recovery check, named after its module, as in
-`Counter.service.recovery`; its author writes nothing for it.
+`mo test` checks that every `actor` and `durable actor` in the program recovers
+what it committed. Each actor gets one recovery check, named after its module,
+as in `Counter.service.recovery`; its author writes nothing for it.
 
-The check runs the service on an in-memory store, as `Simulation` does,
-through generated sequences of steps. A step calls a tool, advances the clock,
-or crashes the service and then restarts it. Tool arguments are generated from
-the tool's parameter types, as a promise's inputs are, and often reuse values
-an earlier reply returned, keeping the values of one reply together, so a
+The check runs the actor on an in-memory store, as `Actor.start` does, through
+generated sequences of steps. A step calls one of its handlers, advances the
+clock, or crashes the actor and then restarts it. Call arguments are generated
+from the handler's parameter types, as a promise's inputs are, and often reuse
+values an earlier reply returned, keeping the values of one reply together, so a
 sequence can acknowledge the job it leased. Every sequence ends with a crash
 and a restart. Crashes fall between steps, never inside a commit.
 
-After each restart, the recovered state must equal the state the service held
-just before the crash. The service commits each update before it replies, so
+After each restart, the recovered state must equal the state the actor held
+just before the crash. Updating handlers commit each update before replying, so
 that is the state an uninterrupted run reaches from the same committed updates
 and timer firings. Equal means the same saved encoding, which is stricter than
 `==`: a Map or Set keeps its order and a Float its bits. The state is compared
-before the restart's startup ticks run; timers that fell due while the service
+before the restart's startup ticks run; timers that fell due while the actor
 was down are not run.
 
 The check fails when a recovered state differs, or when recovery refuses the
 store. Application errors, `ToolFailed`, failing timer handlers, `ServiceDown`
 and the supervisor's restarts and stops are ordinary steps; after a stop, the
 next step is a restart, compared against the state at the stop. When the start
-value or an interval fails as the service first opens, the check stops with
-that failure.
+value or an interval fails as the actor first opens, the check stops with that
+failure.
 
-The same sequences check the service's promises (section 12.2): after each
-step every step promise, and after each call that replied every promise on that
-tool. Each is listed and selected as `Module.service.promise.N`, numbered in
-source order, just before its service's recovery check, and fails on its own.
-A promise body runs under the same work limit as a tool call; one that runs
-past it stops that promise.
+The same sequences check the actor's promises (section 12.2): after each step
+every step promise, and after each call that replied every promise on that
+handler. Each is listed and selected as `Module.service.promise.N`, numbered in
+source order, just before its actor's recovery check, and fails on its own. A
+promise body runs under the same work limit as an actor call; one that runs past
+it stops that promise.
 
 Every check is listed and selected like any other (section 13.4). It runs its
-whole plan: `--calls` sequences, 200 by default, each seeded from the service's
-name and its number, so every run reports the same result. `--seconds` does not
-apply. A sequence has at most 64 steps and 8 restarts.
+whole plan: `--calls` sequences, 200 by default, each seeded from the actor's
+module name and its number, so every run reports the same result. `--seconds`
+does not apply. A sequence has at most 64 steps and 8 restarts.
 
 A failing sequence is shrunk: steps are deleted, a crash always with its
 restart, then arguments are simplified and advances shortened, within 200
@@ -1789,7 +1820,7 @@ report:
 - `int`: an Int literal raised by one.
 
 Each operator or literal in a function's code gives one mutant. Promises,
-examples, tests, a service block and code outside a function are never
+examples, tests, an actor block and code outside a function are never
 changed. The functions changed are those of the file given and of the program
 modules it imports; a library module's functions are changed only when `mo
 test` is given that module. A mutant the checker refuses, such as `name or
@@ -1871,12 +1902,12 @@ fail-closed capability and OS limits. It does not take `--record`,
 promises and tests. `mo diff [OLD] NEW` compares `NEW` against `OLD`, or against
 Git `HEAD` when `OLD` is omitted: it reports authority changes (capability
 parameters and literal `within`, `read_only`, `allow_hosts` and `allow_programs` narrowings),
-exposed signature, `api` route and `cors`, and service tool changes, state schema changes, and runs
-`OLD`'s promises, service promises and examples against `NEW`, exiting 1 when
+exposed signature, `api` route, `mcp` endpoint and `cors`, and actor call changes, state schema changes, and runs
+`OLD`'s promises, actor promises and examples against `NEW`, exiting 1 when
 authority expands or a contract fails or stops. `mo emit FILE -o OUT` checks the program as `mo check` does
 and writes its bytecode to `OUT`; `-o` is required, and a library module has no
 main to emit (E0079). `mo install FILE [--name NAME] [--bin-dir DIR] [--root DIR] [--state-dir DIR]` compiles a main program to verified bytecode and installs an executable launcher in `DIR` (`~/.local/bin` by default). `mo serve FILE --port N --data DIR [--allow-host NAME]
-[--admin-socket PATH] [--ready-file PATH]` runs the service `FILE` declares (section 11.5) over MCP
+[`FILE` | (`--data DIR` alone to restart recorded state)] [--actor NAME] --port N [--bind HOST] [--workers N] [--watch] --data DIR [--allow-host NAME] [--admin-socket PATH] [--ready-file PATH] [--upgrade [--migrate Module.fn] | --adopt]` runs an `api` server and/or `durable actor` program (sections 11.5, 11.6 and 11.7; `--actor NAME` selects a durable actor store when more than one exists, storing one durable actor at `<data>/service.sqlite` and multiple at `<data>/actors/<Name>.sqlite`)
 on 127.0.0.1, with its saved state in the folder `DIR`, which must exist;
 `--allow-host` also accepts requests that give `NAME` as their host, as a proxy
 in front of it does, and `mo serve FILE [--port N] [--bind HOST] [--workers N]
@@ -1889,13 +1920,16 @@ ticks and durable `arvo_jobs` queue rows with exponential-backoff retry and
 stale-lock recovery) in isolated processes, reloading changed `.mo` modules and
 `mo.toml` path dependencies under `--watch`, and
 isolating each request so a handler bug logs a failure and answers status `500`
-without stopping the server. Public HTTP on a service exposes only the service's declared tools. When
+without stopping the server. Public HTTP exposes the `api` block's routes,
+static mounts and `mcp "/path"` endpoints. When
 `--admin-socket PATH` is given, `mo serve` binds a mode-0600 Unix domain socket
-at `PATH` exposing built-in operator views and live `mo push` upgrade tools,
+at `PATH` exposing operator views (`/status`, `/actors`, `/traces`, `/reload`)
+and `ProtocolServer` `/mcp` (`mo-*` views and `mo-upgrade-*` tools; use
+`?actor=NAME` or `X-Mo-Actor: NAME` when multiple durable actors exist),
 authenticated by OS filesystem permissions; `mo push FILE --admin-socket PATH`
-pushes a typed live upgrade (with optional `--base DIGEST` and `--migrate Module.fn`)
-to that running service.
-`mo fetch --admin-socket PATH --export state|failure ID --out FILE`,
+pushes a typed live upgrade (with optional `--actor NAME`, `--base DIGEST` and `--migrate Module.fn`)
+to a running durable actor.
+`mo fetch --admin-socket PATH [--actor NAME] --export state|failure ID --out FILE`,
 run on the same host, saves an export of the state or of one retained failure
 over the admin socket to a new private file. `mo format` and `mo fix` rewrite the files they are given, and `mo format --stdin` formats standard input to standard output. `mo deps [--update]` fetches and locks git dependencies into `.mo/deps` and `mo.lock` (section 10.3), `mo mcp` runs the stdio MCP tool server for coding agents, and `mo lsp` runs the stdio Language Server Protocol server for editors.
 `mo guide` needs no file. It prints a short guide for agents writing Mo,
@@ -1906,8 +1940,8 @@ complete program with its tests, and when a task is done. `mo guide
 or an example, promise, test or recovery check fails, and 2 for a mistake in
 the command itself. Once the program runs, `mo run` exits with the program's own status
 (section 11.2), or 70 after a bug (section 13.2). `mo serve` exits with 0 after
-SIGTERM or SIGINT, 1 when it cannot start the service, 69 when repeated failures
-stop the service, 75 when another process holds its saved state for longer than the
+SIGTERM or SIGINT, 1 when it cannot start the server or durable actor, 69 when repeated failures
+stop a durable actor, 75 when another process holds saved state for longer than the
 10 seconds it waits, and 70 when it dies any other way.
 
 `mo test` runs every example, promise, test and recovery check unless it's told
@@ -1915,8 +1949,8 @@ which. Each has a full name: its function's name, or a test's module's, then
 its kind and a number counted from 1 in source order, such as
 `Wc.count.example.3` for the third example of `Wc.count`,
 `Account.transfer.promise.1`, or `Wc.test.2` for the second test in `Wc`. A
-recovery check's full name is its service module's, then `service.recovery`,
-and a service promise's its service module's, then `service.promise` and its
+recovery check's full name is its actor module's, then `service.recovery`,
+and an actor promise's its actor module's, then `service.promise` and its
 number (section 12.5). `--only NAME` runs the one with that full name, and can be given more
 than once; `--in MODULE` runs one module's, still checking the whole program;
 and `--list` prints the full names without running anything. `--strength DIR`
@@ -1925,8 +1959,8 @@ examples kill, and how many any of its checks kills; it takes no `--only`, `--in
 matches nothing is a mistake in the command.
 
 Each promise runs up to `--calls` generated inputs, 200 by default, and stops
-after `--seconds`, 2 by default, passing on the inputs it reached; each service
-check runs all of its `--calls` sequences (section 12.5). `mo test FILE
+after `--seconds`, 2 by default, passing on the inputs it reached; each actor
+recovery check runs all of its `--calls` sequences (section 12.5). `mo test FILE
 --mutants` runs every check with no time limit, then tries every mutant
 (section 12.6) if all checks pass, and before the totals counts the mutants
 tried, those killed by each kind of check and by the program no longer
@@ -1943,14 +1977,15 @@ past one is a bug whose report names the limit (section 13.2). A call in tail
 position takes its caller's place on the stack and doesn't count toward the
 depth (section 5.3). A program can't set its own limits.
 
-`mo history DIR` shows what a stopped service's data folder holds, without
-starting the service or running any of its code: the last snapshot of its
+`mo history DIR [--actor NAME]` shows what a stopped durable actor's data folder holds, without
+starting the server or running any of its code: the last snapshot of its
 state and the sequence it was taken at, the messages logged after it by
 sequence, handler, arrival time and argument sizes, and each retained failure
-record with the build that recorded it. It never waits for the folder and
-refuses one a running service owns; `--recover` lets it first roll back a write
-that a stopped service left unfinished. `mo replay FILE --failure ID (--data
-DIR | --export ARTIFACT)` runs a retained failure's handler again on the state,
+record with the build that recorded it (`--actor NAME` selects a store when `>1`
+durable actors exist). It never waits for the folder and
+refuses one a running server owns; `--recover` lets it first roll back a write
+that a stopped server left unfinished. `mo replay FILE --failure ID (--data
+DIR | --export ARTIFACT) [--actor NAME]` runs a retained failure's handler again on the state,
 arrival time and arguments it recorded, and reports whether the same failure
 was `reproduced`. `FILE` must be the unchanged program that recorded the
 failure, and the `mo` that replays it the one that recorded it. `--fix
@@ -1958,11 +1993,11 @@ REVISED` then runs the handler of the same name in the program `REVISED` on
 the same inputs, and its verdict is `verified` only when the original failure
 reproduced and the revision succeeded. `mo replay FILE.motrace [--fix REVISED] [--to-test]`
 replays any recorded flight trace with zero I/O or synthesizes a redacted zero-I/O
-regression test, `mo rewind FILE.motrace [--step N] [--back N] [--watch-var VAR] [--inspect PATH] [--mcp]` steps deterministically through a `.motrace` flight trace, and `mo rehearse --artifact ARTIFACT --old-bundle OLD --candidate CANDIDATE` validates a candidate upgrade offline against an exported state artifact. `mo query FILE FUNCTION` runs a
+regression test, `mo rewind FILE.motrace [--step N] [--back N] [--watch-var VAR] [--inspect PATH] [--mcp]` steps deterministically through a `.motrace` flight trace, and `mo rehearse --artifact ARTIFACT --old-bundle OLD --candidate CANDIDATE [--actor NAME]` validates a candidate upgrade offline against an exported state artifact. `mo query FILE FUNCTION` runs a
 function of the program over an exported or live state (`--export ARTIFACT` or
-`--admin-socket PATH`) or over a retained failure's inputs (`--failure ID` with
+`--admin-socket PATH`, with `--actor NAME` when multiple durable actors exist) or over a retained failure's inputs (`--failure ID` with
 `--data DIR`, `--export ARTIFACT` or `--admin-socket PATH`). The function takes
-the state type of `FILE`'s service, then for a failure `Time` and the handler's
+the state type of the selected durable actor in `FILE`, then for a failure `Time` and the handler's
 arguments in order, and its parameters and result hold no capability or
 function. A query takes `mo run`'s limits and `--max-work`, the instructions it
 may run, by default 1,073,741,824. Each of these commands refuses an input it
@@ -2592,7 +2627,7 @@ Int, location: Text)` (`301`, `302`, `303`, `307` or `308`),
 response has `with_header(name: Text, value: Text)`, `add_header(name: Text,
 value: Text)`, `ok? : Bool`, `header(name: Text) : Option(Text)`,
 `headers_named(name: Text) : List(Text)`, `text : Text` and
-`json : Result(Json, Json.JsonError)`. In tests, examples and promises, `ApiTest.start(Module, ...caps) : ApiTest.App` starts an opaque test capability handle for `Module`'s `api` block (synthesizing empty fakes for omitted capabilities and sharing those fake capabilities across copies and helpers), with `app.send(req: Api.Request) : Api.Response`, `app.run_job(name: Text, payload: Json) : Result(Unit, Text)`, `app.routes() : List(ApiTest.RouteSpec)` (`RouteSpec(method: Text, path_template: Text, auth_mode: Text, has_json_body?: Bool, job_names: List(Text))`) and `app.openapi_json() : Text`.
+`json : Result(Json, Json.JsonError)`. In tests, examples and promises, `ApiTest.start(Module, ...caps) : ApiTest.App` starts an opaque test capability handle for `Module`'s `api` block (synthesizing empty fakes for omitted capabilities and sharing those fake capabilities across copies and helpers), with `app.send(req: Api.Request) : Api.Response`, `app.run_job(name: Text, payload: Json) : Result(Unit, Text)`, `app.mcp_call(path: Text, tool: Text, args: Json) : Api.Response` (`ApiTest.mcp_call(app, path, tool, args)`), `app.routes() : List(ApiTest.RouteSpec)` (`RouteSpec(method: Text, path_template: Text, auth_mode: Text, has_json_body?: Bool, job_names: List(Text))`) and `app.openapi_json() : Text`.
 
 **[Command](../../lib/command.mo)**, with `use Command`, runs confined external programs without a
 shell: `command.run(program: Text, args: List(Text), within: Duration) : Result(Command.Output, Command.CommandError)`
@@ -2719,18 +2754,18 @@ warnings: a problem is an error, or it isn't reported.
 The executable grammar, `grammar/mo.y`, is the authority, and this is its
 summary. `x*` means zero or more, `x+` one or more, `x?` optional, and `NL` a
 line break as section 2.4 defines it.
-Sections 11.5, 11.6 and 11.7 fix the order and number of `service`, `api` and `actor` clauses.
+Sections 11.5, 11.6 and 11.7 fix the order and number of `api` and `actor` clauses.
 
 ```text
 module      = "module" Path NL ("expose" exposed ("," exposed)* NL)? use* item*
 exposed     = name | Name | Name "(" ".." ")"
 use         = "use" Path ("{" (name | Name) ("," (name | Name))* "}")? NL
-item        = function | struct | enum | test | service | actor | api | name "=" expr NL
-service     = "service" NL ("state" type "=" expr NL | "tools" name ("," name)* NL | "every" expr name NL | "token" "from" "env" text NL | promise)* "end" NL
+item        = function | struct | enum | test | actor | api | name "=" expr NL
 actor       = "durable"? "actor" Name NL ("state" type "=" expr NL | "calls" name ("," name)* NL | "every" expr name NL | promise)* "end" NL
 api         = "api" NL api-clause* "end" NL
-api-clause  = "port" digits NL | "cors" text NL | "sqlite" name "from" text NL | "actor" name ":" type NL | "static" text "from" text NL | "auth" type "via" (Name ".")? name NL | "job" text (Name ".")? name ("every" expr)? NL | "status" Name ("." Name)? ("(" "_" ("," "_")* ")")? "=" digits NL | "wrap" (Name ".")? name NL | api-route
-api-route   = ("get" | "post" | "put" | "patch" | "delete") text (Name ".")? name NL | "scope" text NL (api-route | "wrap" (Name ".")? name NL)* "end" NL
+api-clause  = "port" digits NL | "cors" text NL | "sqlite" name "from" text NL | "actor" name ":" type NL | "static" text "from" text NL | "auth" type "via" (Name ".")? name NL | "job" text (Name ".")? name ("every" expr)? NL | "status" Name ("." Name)? ("(" "_" ("," "_")* ")")? "=" digits NL | "wrap" (Name ".")? name NL | api-route | api-mcp
+api-route   = ("get" | "post" | "put" | "patch" | "delete") text (Name ".")? name NL | "scope" text NL (api-route | api-mcp | "wrap" (Name ".")? name NL)* "end" NL
+api-mcp     = "mcp" text NL (("tool"? text?) ((Name ".")? Name ".")? name NL)* "end" NL
 function    = "fn" name "(" params? ")" (":" type)? where? NL (promise | examples)* statement* "end" NL
 params      = name ":" type ("," name ":" type)*
 where       = "where" Name ":" Name ("," Name ":" Name)*

@@ -1,10 +1,10 @@
 module TaskQueue
+expose TaskQueue, submit, lease
 use JobQueue
 
-service
+durable actor TaskQueue
   state JobQueue.Queue = JobQueue.empty
-  tools submit, lease
-  token from env "TOKEN"
+  calls submit, lease
 end
 
 fn submit(state: JobQueue.Queue, _now: Time, payload: Text) : (JobQueue.Queue, Int)

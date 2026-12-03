@@ -1,7 +1,7 @@
 ## The handler of an MCP tool that searches Markdown notes. It is handed one
 ## read-only notes folder, takes a typed input, and returns typed hits, or a
 ## typed error that the tool reports to its caller. Connecting it to MCP comes
-## with services, in a later version.
+## with an `api` block (`mcp "/mcp"`).
 module NotesTool
 expose SearchInput(..), SearchOutput(..), Hit(..), ToolError(..), search_notes
 

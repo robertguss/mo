@@ -1,8 +1,7 @@
 module Main
-service
+durable actor Main
   state Option(Console) = None
-  tools snapshot
-  token from env "TOKEN"
+  calls snapshot
 end
 fn snapshot(_state: Option(Console), _now: Time) : Bool
   true

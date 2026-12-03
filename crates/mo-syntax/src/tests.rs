@@ -347,17 +347,41 @@ fn declarations_and_statements() {
 
 #[test]
 fn services_and_headers() {
-    let source = "module Counter\nservice\n\
-                  token from env \"COUNTER_TOKEN\"\n\
-                  every interval(from) tick\n\
-                  state List(Int) = []\n\
-                  tools state, tools, every, token, from, env\n\
-                  every 1.minute env\n\
-                  end\nservice\nend\n";
+    let source = "module Counter\n\
+                  durable actor Counter\n\
+                  state Int = 0\n\
+                  calls inc, add\n\
+                  every 1.minute tick\n\
+                  end\n\
+                  api\n\
+                  actor counter: Counter\n\
+                  mcp \"/mcp\"\n\
+                  Counter.inc\n\
+                  \"add_alias\" Counter.add\n\
+                  tool \"ping\" Host.Net.ping\n\
+                  end\n\
+                  scope \"/v1\"\n\
+                  mcp \"/mcp\"\n\
+                  handle_tool\n\
+                  end\n\
+                  end\n\
+                  end\n";
     for fragment in [false, true] {
         let f = Fixture::from_str(source, fragment);
-        assert!(f.module.is_some() && !f.diags.has_any());
+        assert!(
+            f.module.is_some() && !f.diags.has_any(),
+            "{:?}",
+            f.diags.items()
+        );
         check_spans(&f, f.module.as_ref().unwrap().root);
+    }
+
+    // Standalone `service ... end` emits E0099 and recovers cleanly past nested blocks.
+    let retired = "module Legacy\nservice\nstate Int = 0\nend\nfn after() : Int\n1\nend\n";
+    for fragment in [false, true] {
+        let rf = Fixture::from_str(retired, fragment);
+        assert_eq!(rf.diags.len(), 1, "{:?}", rf.diags.items());
+        assert_eq!(rf.diags.items()[0].code, ErrorCode::ServiceBlock);
     }
 
     // Header-only read skips broken body bytes.
@@ -380,6 +404,13 @@ fn services_and_headers() {
     assert!(read_header(&sources, bad, &mut diags).is_none());
     assert_eq!(diags.len(), 1);
     assert_eq!(diags.items()[0].code, ErrorCode::SourceHeader);
+}
+
+#[test]
+fn api_routes_reject_mcp_only_handler_references() {
+    let f = Fixture::from_str("module M\napi\nget \"/\" A.B.handler\nend\n", false);
+    assert!(f.diags.has_any());
+    assert_eq!(f.diags.items()[0].code, ErrorCode::SourceSyntax);
 }
 
 #[test]
@@ -797,12 +828,20 @@ fn formatter_rules_and_fixed_points() {
         "api\njob \"mercury.sync\" MercurySync.run every 15.minutes\n\
          job \"tick\" tick every 1.seconds\n\
          job \"csv.import\" CsvImport.run\n\
-         get \"/health\" health\nend\n",
+         get \"/health\" health\n\
+         mcp \"/mcp\"\n\
+         Counter.inc\n\
+         tool \"ping\" Host.Net.ping\n\
+         end\nend\n",
         Some(
             "api\n  job \"mercury.sync\" MercurySync.run every 15.minutes\n\
              \x20 job \"tick\" tick every 1.second\n\
              \x20 job \"csv.import\" CsvImport.run\n\
-             \x20 get \"/health\" health\nend\n",
+             \x20 get \"/health\" health\n\
+             \x20 mcp \"/mcp\"\n\
+             \x20   Counter.inc\n\
+             \x20   tool \"ping\" Host.Net.ping\n\
+             \x20 end\nend\n",
         ),
     );
 }
@@ -851,7 +890,7 @@ fn grammar_corpus_and_reference_blocks() {
         );
         bad_count += 1;
     }
-    assert_eq!(bad_count, 94);
+    assert_eq!(bad_count, 97);
 
     let mut bad_file_count = 0usize;
     for entry in std::fs::read_dir(&bad_files_dir).unwrap() {

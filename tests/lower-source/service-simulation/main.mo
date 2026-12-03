@@ -1,12 +1,10 @@
 module Main
-use Ticks
-use Controls
+use Ticks{Ticks}
 use Client
 
-service
+durable actor Main
   state Int = 0
-  tools add, snapshot, reject, defect, busy
-  token from env "TOKEN"
+  calls add, snapshot, reject, defect, busy
 end
 
 fn add(state: Int, _now: Time, amount: Int) : (Int, Int)
@@ -32,90 +30,92 @@ fn busy(state: Int, _now: Time) : (Int, Int)
   (state, state)
 end
 
-fn helper(sim: Simulation) : Result((Int, Int), SimulationError)
+fn helper(sim: Main) : Result(Int, SimulationError)
   examples
-    helper(Simulation.start(Main, t0)) == Ok((3, 0))
+    helper(Actor.start_at(Main, t0)) == Ok(0)
   end
 
-  Simulation.send(sim, Main.add, 3)
+  Actor.send(sim, Main.add, 3)
 end
 
 t0 = Time.parse("2026-01-01T00:00:00Z") or stop "time"
 
 test "a simulation can pass through a helper"
-  sim = Simulation.start(Main, t0)
-  assert helper(sim) == Ok((3, 0))
-  Controls.reset(sim)
-  assert helper(sim) == Ok((6, 3))
+  sim = Actor.start_at(Main, t0)
+  assert helper(sim) == Ok(0)
+  Actor.crash(sim)
+  Actor.advance(sim, 0.seconds)
+  Actor.restart(sim)
+  assert helper(sim) == Ok(3)
 end
 
 test "aliases see the same lifecycle and state; repeated crash is harmless"
-  sim = Simulation.start(Main, t0)
+  sim = Actor.start_at(Main, t0)
   alias = sim
-  assert helper(alias) == Ok((3, 0))
-  Simulation.crash(sim)
-  Simulation.crash(alias)
+  assert helper(alias) == Ok(0)
+  Actor.crash(sim)
+  Actor.crash(alias)
   assert helper(alias) == Error(ServiceDown)
-  Simulation.advance(alias, 5.minutes)
-  Simulation.restart(alias)
-  assert helper(sim) == Ok((6, 3))
+  Actor.advance(alias, 5.minutes)
+  Actor.restart(alias)
+  assert helper(sim) == Ok(3)
 end
 
 test "application Error and read-only results do not consume failure windows"
-  sim = Simulation.start(Main, t0)
-  assert helper(sim) == Ok((3, 0))
+  sim = Actor.start_at(Main, t0)
+  assert helper(sim) == Ok(0)
   for _i in 0..20
-    assert Simulation.send(sim, Main.reject) == Ok(Error("application rejection"))
-    assert Simulation.send(sim, Main.snapshot) == Ok([3])
+    assert Actor.send(sim, Main.reject) == Ok(Error("application rejection"))
+    assert Actor.send(sim, Main.snapshot) == Ok([3])
   end
-  Simulation.crash(sim)
-  Simulation.restart(sim)
-  assert Simulation.send(sim, Main.snapshot) == Ok([3])
+  Actor.crash(sim)
+  Actor.restart(sim)
+  assert Actor.send(sim, Main.snapshot) == Ok([3])
 end
 
 test "D308 keeps state at internal restart and explicit restart resets its windows"
-  sim = Simulation.start(Main, t0)
-  assert helper(sim) == Ok((3, 0))
+  sim = Actor.start_at(Main, t0)
+  assert helper(sim) == Ok(0)
   for _i in 0..5
-    assert Simulation.send(sim, Main.defect) == Error(ToolFailed)
+    assert Actor.send(sim, Main.defect) == Error(ToolFailed)
   end
-  assert Simulation.send(sim, Main.snapshot) == Ok([3])
+  assert Actor.send(sim, Main.snapshot) == Ok([3])
   for _i in 0..10
-    assert Simulation.send(sim, Main.defect) == Error(ToolFailed)
+    assert Actor.send(sim, Main.defect) == Error(ToolFailed)
   end
   assert helper(sim) == Error(ServiceDown)
-  Simulation.crash(sim)
-  Simulation.crash(sim)
-  Simulation.restart(sim)
+  Actor.crash(sim)
+  Actor.crash(sim)
+  Actor.restart(sim)
   for _i in 0..5
-    assert Simulation.send(sim, Main.defect) == Error(ToolFailed)
+    assert Actor.send(sim, Main.defect) == Error(ToolFailed)
   end
-  assert helper(sim) == Ok((6, 3))
+  assert helper(sim) == Ok(3)
 end
 
 test "work failure leaves the committed state unchanged"
-  sim = Simulation.start(Main, t0)
-  assert helper(sim) == Ok((3, 0))
-  assert Simulation.send(sim, Main.busy) == Error(ToolFailed)
-  assert Simulation.send(sim, Main.snapshot) == Ok([3])
+  sim = Actor.start_at(Main, t0)
+  assert helper(sim) == Ok(0)
+  assert Actor.send(sim, Main.busy) == Error(ToolFailed)
+  assert Actor.send(sim, Main.snapshot) == Ok([3])
 end
 
 test "recovery crosses the snapshot boundary"
-  sim = Simulation.start(Main, t0)
+  sim = Actor.start_at(Main, t0)
   for i in 0..103
-    assert Simulation.send(sim, Main.add, 7) == Ok(((i + 1) * 7, i * 7))
+    assert Actor.send(sim, Main.add, 7) == Ok(i * 7)
   end
-  Simulation.crash(sim)
-  Simulation.restart(sim)
-  assert Simulation.send(sim, Main.snapshot) == Ok([721])
+  Actor.crash(sim)
+  Actor.restart(sim)
+  assert Actor.send(sim, Main.snapshot) == Ok([721])
 end
 
 test "every deadline runs at its time, with source-order ties and before send"
-  sim = Simulation.start(Ticks, t0)
-  assert Simulation.send(sim, Ticks.history) == Ok([(t0, 1), (t0, 2)])
-  Simulation.advance(sim, 0.seconds)
-  assert Simulation.send(sim, Ticks.history) == Ok([(t0, 1), (t0, 2)])
-  Simulation.advance(sim, 31.minutes)
+  sim = Actor.start_at(Ticks, t0)
+  assert Actor.send(sim, Ticks.history) == Ok([(t0, 1), (t0, 2)])
+  Actor.advance(sim, 0.seconds)
+  assert Actor.send(sim, Ticks.history) == Ok([(t0, 1), (t0, 2)])
+  Actor.advance(sim, 31.minutes)
   var expected = [(t0, 1), (t0, 2)]
   for i in 1..32
     expected = expected.append((t0 + i.minutes, 1))
@@ -124,11 +124,11 @@ test "every deadline runs at its time, with source-order ties and before send"
     end
   end
   assert Client.history(sim) == Ok(expected)
-  Simulation.crash(sim)
-  Simulation.advance(sim, 2.minutes)
-  Simulation.restart(sim)
+  Actor.crash(sim)
+  Actor.advance(sim, 2.minutes)
+  Actor.restart(sim)
   expected = expected.append((t0 + 33.minutes, 1)).append((t0 + 33.minutes, 2))
-  assert Simulation.send(sim, Ticks.history) == Ok(expected)
+  assert Actor.send(sim, Ticks.history) == Ok(expected)
 end
 
 test "ordinary runs in a simulation program still compare with Lean"

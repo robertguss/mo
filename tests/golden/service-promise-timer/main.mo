@@ -2,11 +2,10 @@
 ## promise, so the failing step is a clock advance. The tool promise holds.
 module Main
 
-service
+durable actor Main
   state Int = 0
-  tools top_up
+  calls top_up
   every 1.hour charge
-  token from env "CREDIT_TOKEN"
 
   promise "the balance never goes below zero"
     after >= 0

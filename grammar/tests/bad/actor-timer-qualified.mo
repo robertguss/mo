@@ -1,4 +1,4 @@
 # error: unexpected capitalized name
-service
+actor Counter
   every 1.minute Other.tick
 end

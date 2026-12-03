@@ -1,8 +1,7 @@
 module Main
-service
+durable actor Main
   state Int = 0
-  tools increment
-  token from env "TOKEN"
+  calls increment
 end
 ## Add one.
 fn increment(state: Int, _now: Time) : Int

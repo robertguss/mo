@@ -207,6 +207,7 @@ fn durable_actor_admin_socket_inspector_moldable_and_mo_push() -> Result<(), Box
                 "--admin-socket",
                 sock1.to_str().ok_or("utf8")?,
                 "--inspector",
+                "--unconfined",
             ])
             .arg(&main_v1)
             .stdout(Stdio::null())
@@ -313,8 +314,8 @@ fn durable_actor_admin_socket_inspector_moldable_and_mo_push() -> Result<(), Box
             "mo push api failed: {push_out} {}",
             String::from_utf8_lossy(&push.stderr)
         );
-        assert!(push_out.contains("\"ok\":true"), "{push_out}");
-        assert!(push_out.contains("\"generation\":2"), "{push_out}");
+        assert!(push_out.contains("\"status\":\"accepted\""), "{push_out}");
+        assert!(push_out.contains("\"ordinal\":\"1\""), "{push_out}");
 
         let (st, v2) = http_get(port, "GET", "/version")?;
         assert_eq!(st, 200);

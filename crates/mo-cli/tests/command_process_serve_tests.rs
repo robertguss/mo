@@ -43,14 +43,25 @@ mod unix_tests {
 
     const MCP_SOURCE: &str = r#"module App
 
-service
+durable actor Counter
   state Int = 0
-  tools count
-  token from env "MO_READY_TEST_TOKEN"
+  calls count
 end
 
 fn count(state: Int, _at: Time) : Text
   "count: #{state}"
+end
+
+api
+  actor counter: Counter
+  get "/health" health
+  mcp "/mcp"
+    Counter.count
+  end
+end
+
+fn health() : Text
+  "ok"
 end
 "#;
 
@@ -114,9 +125,22 @@ end
         let (server, json) = wait_for_ready(&mut command, &dir.join("ready.json"))?;
         let port = ready_port(&json)?;
         assert!(
-            json.contains(&format!("\"url\":\"http://127.0.0.1:{port}/mcp\"")),
+            json.contains(&format!("\"url\":\"http://127.0.0.1:{port}\"")),
             "{json}"
         );
+        let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"count","arguments":{}}}"#;
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(req.as_bytes())?;
+        stream.flush()?;
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp)?;
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.contains("count: 0"), "{resp_str}");
         drop(server);
         fs::remove_dir_all(dir)?;
         Ok(())
@@ -845,10 +869,9 @@ struct State
   proc: Option(Command.Process)
 end
 
-service
+durable actor BadActor
   state State = State(proc: None)
-  tools ping
-  token from env "TOK"
+  calls ping
 end
 
 fn ping(_s: State, _at: Time) : Text

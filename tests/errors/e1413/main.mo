@@ -1,9 +1,8 @@
 module Main
 
-service
+durable actor Main
   state Int = 0
-  tools add
-  token from env "TOKEN"
+  calls add
 end
 
 fn add(state: Int, _now: Time) : (Int, Bool)

@@ -299,12 +299,17 @@ pub fn run_bundle_test(
             None => None,
         };
         let lib_dir = cli.library.as_deref().map(bytes_to_path);
-        let Some(checked) = mo_service::upgrade::bundle::check_bundle_program(
+        let actor = cli
+            .actor
+            .as_deref()
+            .and_then(|b| std::str::from_utf8(b).ok());
+        let Some(checked) = mo_service::upgrade::bundle::check_bundle_program_for(
             &bundle_bytes,
             old_bytes.as_deref(),
             None,
             ctx_bytes.as_deref(),
             lib_dir.as_deref(),
+            actor,
             diags,
             sources,
         ) else {

@@ -1,9 +1,8 @@
 module Main
 
-service
+durable actor Main
   state Int = 0
-  tools read
-  token from env "COUNTER_TOKEN"
+  calls read
 
   promise "the count is never negative 1"
     after >= 0

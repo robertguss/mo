@@ -250,6 +250,10 @@ impl<'a> Recovery<'a> {
         let mut inputs = Vec::with_capacity(service.tools.len());
         let mut sendable = Vec::new();
         for (i, tool) in service.tools.iter().enumerate() {
+            if file.string(tool.name).starts_with('%') {
+                inputs.push(None);
+                continue;
+            }
             match Inputs::init(
                 &file.types,
                 &tool.argument_types,

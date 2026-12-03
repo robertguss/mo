@@ -9,10 +9,9 @@ import sys
 from check_operator import serving
 
 SOURCE = '''module Main
-service
+durable actor Main
  state Text = "a".repeat(20000)
- tools change, count
- token from env "OPERATOR_TOKEN"
+ calls change, count
 end
 fn change(state: Text, _now: Time) : (Text, Int)
  ("#{state}b", state.byte_count + 1)
@@ -52,11 +51,7 @@ def check(binary):
         assert first["pages"] == 3 and first["offset"] == 0 and first["length"] == 8192
         assert first["digest"] is None and first["sequence"] == first["encoded_sequence"] == "0"
         assert call("mo-memory")["pinned_export_bytes"] > first["total"]
-        # Public HTTP refuses bad tokens before routing, and refuses operator views even with valid token.
-        for token in ["", "WrongExportCanary"]:
-            status, _ = rpc("tools/call", {"name": "mo-export", "arguments": {"kind": "state"}},
-                            token, admin=False)
-            assert status == 401
+        # Public HTTP refuses operator views (including export).
         status, denied = rpc("tools/call", {"name": "mo-export", "arguments": {"kind": "state"}},
                              admin=False)
         assert status == 200 and denied["error"]["code"] == -32602, denied

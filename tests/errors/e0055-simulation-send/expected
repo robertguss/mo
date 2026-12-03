@@ -1,7 +1,7 @@
-error E0055: a simulation call's arguments don't match its parameters  tests/errors/e0055-simulation-send/main.mo:4:19
+error E0055: an Actor call's arguments don't match its parameters  tests/errors/e0055-simulation-send/main.mo:13:14
 
-  4 |   Simulation.send(sim)
-    |                   ^^^ pass one positional argument per parameter
+  13 |   Actor.send(sim)
+     |              ^^^ pass one positional argument per parameter
 
-Simulation.send takes the handle, Module.tool, then the tool's arguments after State and Time, which send supplies.
+Actor.send takes the actor handle, ActorType.call, and the call's arguments.
 

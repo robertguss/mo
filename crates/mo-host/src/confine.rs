@@ -520,7 +520,7 @@ mod linux {
     };
     use seccompiler::{
         BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
-        SeccompRule, TargetArch, sock_filter,
+        SeccompRule, TargetArch,
     };
 
     const SYSTEM_READ: BitFlags<AccessFs> = landlock::make_bitflags!(AccessFs::{
@@ -785,6 +785,8 @@ mod linux {
 
     #[cfg(target_arch = "x86_64")]
     fn apply_x32_kill_filter() -> Result<(), String> {
+        use seccompiler::sock_filter;
+
         // Reject x32 ABI syscalls (nr >= 0x4000_0000) with KILL_PROCESS (matching C confine.c).
         const BPF_LD: u16 = 0x00;
         const BPF_W: u16 = 0x00;
