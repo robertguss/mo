@@ -300,6 +300,28 @@ pub fn open_or_upgrade_durable_service(
         },
     };
 
+    let mut report = UpgradeReport {
+        candidate: Some(cand_digest),
+        base: recorded.as_ref().map(|r| r.source),
+        ..UpgradeReport::default()
+    };
+    let changed = recorded.as_ref().is_some_and(|r| r.source != cand_digest);
+    if let Some(rec) = &recorded
+        && changed
+        && !spec.upgrade
+    {
+        report.refuse(
+            ErrorCode::UpgradeSourceMismatch as u16,
+            "source",
+            format!(
+                "source differs from recorded digest {}; use --upgrade",
+                hex_encode(&rec.source)
+            ),
+        );
+        let _ = write!(errors, "{}", report.to_text());
+        return Err(1);
+    }
+
     let qualified_name = |(module, name): (String, String)| format!("{module}.{name}");
     let actor_identity = resolve_actor_identity(&bundle_bytes, spec.actor).map(qualified_name);
     let owner = match store.read_actor_owner() {
@@ -343,28 +365,6 @@ pub fn open_or_upgrade_durable_service(
             );
             return Err(1);
         }
-    }
-
-    let mut report = UpgradeReport {
-        candidate: Some(cand_digest),
-        base: recorded.as_ref().map(|r| r.source),
-        ..UpgradeReport::default()
-    };
-
-    let changed = recorded.as_ref().is_some_and(|r| r.source != cand_digest);
-    if changed && !spec.upgrade {
-        if let Some(ref rec) = recorded {
-            report.refuse(
-                ErrorCode::UpgradeSourceMismatch as u16,
-                "source",
-                format!(
-                    "source differs from recorded digest {}; use --upgrade",
-                    hex_encode(&rec.source)
-                ),
-            );
-            let _ = write!(errors, "{}", report.to_text());
-        }
-        return Err(1);
     }
 
     let children = UpgradeChildren::detect(spec.unconfined);

@@ -816,6 +816,12 @@ end
     )?;
     let refusal = make_server().arg(&wrong_owner).output()?;
     assert!(!refusal.status.success());
+    assert!(String::from_utf8_lossy(&refusal.stderr).contains("E1430: source differs"));
+    let refusal = make_server()
+        .args(["--upgrade", "--unconfined"])
+        .arg(&wrong_owner)
+        .output()?;
+    assert!(!refusal.status.success());
     assert!(
         String::from_utf8_lossy(&refusal.stderr)
             .contains("saved state belongs to actor `Main.Counter`")

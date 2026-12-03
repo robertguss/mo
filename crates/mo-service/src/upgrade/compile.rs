@@ -272,6 +272,9 @@ impl CompileJob {
         cmd.arg("test")
             .arg(&self.source_path)
             .arg("--bundle")
+            // Each worker has its own image and source stack. Keep both inside
+            // the child's fixed address-space limit regardless of host CPU count.
+            .args(["--jobs", "1"])
             .arg("--rlimit-child");
         if self.confine {
             cmd.arg("--confine-child");
