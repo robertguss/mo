@@ -71,6 +71,17 @@ pub fn bundle_from_path_opts(
         return None;
     }
 
+    bundle_from_loaded_program(&set, sources, allow_upgrade_old, require_service, diags)
+}
+
+/// Serializes the files already read by the loader, without rereading their contents.
+pub(crate) fn bundle_from_loaded_program(
+    set: &mo_check::load::ModuleSet,
+    sources: &SourceMap,
+    allow_upgrade_old: bool,
+    require_service: bool,
+    diags: &mut DiagBag,
+) -> Option<(Vec<u8>, [u8; 32])> {
     // Collect non-library, non-UpgradeOld source files and compute normalized paths relative
     // to the common root directory of the entry file.
     let entry_file_idx = set.modules[0].file;

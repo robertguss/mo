@@ -2,6 +2,7 @@
 module Api
 expose Request(..),
 Response(..),
+Effect(..),
 RouteSpec(..),
 SsePublish(..),
 SseRelay(..),
@@ -38,13 +39,19 @@ sse_stream,
 sse_stream_with,
 sse_relay_stream,
 websocket,
+websocket_with,
+with_ws_connect,
+with_ws_close,
 with_sse_subscribe,
 with_sse_relay,
 with_sse_publish,
 with_sse_publish_json,
+with_job,
+with_job_json,
 sse_subscribe_topics,
 sse_relay_spec,
 sse_published_events,
+spawned_jobs,
 percent_decode,
 parse_query_string,
 match_path,
@@ -79,7 +86,10 @@ apply_cors,
 openapi_docs_html,
 serve_static_fake,
 encode_job_payload,
+encode_job_payload_bytes,
 parse_job_payload,
+parse_job_payload_bytes,
+job_decode_error,
 unknown_job_error,
 sqlite_job_error,
 render_json
@@ -97,6 +107,7 @@ struct Response
   status: Int
   headers: List((Text, Text))
   body: Bytes
+  effects: List(Effect)
 end
 
 ## Metadata describing one declared route on an `api` block.
@@ -127,6 +138,15 @@ struct SseRelay
   done_event: Option(Text)
   done_data: Option(Text)
   error_event: Option(Text)
+end
+
+## Typed server runtime effect attached to an `Api.Response`.
+enum Effect
+  SseSubscribe(topics: List(Text), last_event_id: Option(Text))
+  SsePublishEffect(topic: Text, event: Option(Text), data: Text)
+  SseRelayEffect(spec: SseRelay)
+  WebSocketUpgrade(topics: List(Text), to: Text, on_connect: Option(Text), on_close: Option(Text))
+  SpawnJob(name: Text, payload: Bytes)
 end
 
 fn hex_nibble(b: Int) : Option(Int)
@@ -364,7 +384,7 @@ end
 
 ## Builds a custom HTTP response.
 fn response(status: Int, headers: List((Text, Text)), body: Bytes) : Response
-  Response(status: status, headers: headers, body: body)
+  Response(status: status, headers: headers, body: body, effects: [])
 end
 
 ## Builds a JSON response from any value whose type has `Json`.
@@ -377,7 +397,8 @@ fn text_response(status: Int, body: Text) : Response
   Response(
     status: status,
     headers: [("Content-Type", "text/plain; charset=utf-8")],
-    body: body.bytes
+    body: body.bytes,
+    effects: []
   )
 end
 
@@ -386,23 +407,24 @@ fn html_response(status: Int, html: Text) : Response
   Response(
     status: status,
     headers: [("Content-Type", "text/html; charset=utf-8")],
-    body: html.bytes
+    body: html.bytes,
+    effects: []
   )
 end
 
 ## Builds a `204 No Content` response.
 fn no_content() : Response
-  Response(status: 204, headers: [], body: "".bytes)
+  Response(status: 204, headers: [], body: "".bytes, effects: [])
 end
 
 ## Builds a `302 Found` redirect response.
 fn redirect(location: Text) : Response
-  Response(status: 302, headers: [("Location", location)], body: "".bytes)
+  Response(status: 302, headers: [("Location", location)], body: "".bytes, effects: [])
 end
 
 ## Builds a `303 See Other` redirect response.
 fn redirect_see_other(location: Text) : Response
-  Response(status: 303, headers: [("Location", location)], body: "".bytes)
+  Response(status: 303, headers: [("Location", location)], body: "".bytes, effects: [])
 end
 
 ## Builds an HTTP redirect response with an explicit 3xx redirect status (`301`, `302`, `303`, `307`, or `308`).
@@ -410,7 +432,7 @@ fn redirect_with(status: Int, location: Text) : Response
   if status != 301 and status != 302 and status != 303 and status != 307 and status != 308
     stop "Api.redirect_with requires status 301, 302, 303, 307 or 308"
   end
-  Response(status: status, headers: [("Location", location)], body: "".bytes)
+  Response(status: status, headers: [("Location", location)], body: "".bytes, effects: [])
 end
 
 fn sanitize_sse_line(raw: Text) : Text
@@ -451,7 +473,8 @@ fn sse_response(events: List((Option(Text), Text))) : Response
   Response(
     status: 200,
     headers: [("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache")],
-    body: payload.bytes
+    body: payload.bytes,
+    effects: []
   )
 end
 
@@ -486,20 +509,8 @@ fn headers_named(res: Response, name: Text) : List(Text)
   res.headers.filter(fn(h) h.0.ascii_lowercase == low end).map(fn(h) h.1 end)
 end
 
-## Upgrades a `Response` into a persistent chunked SSE subscription in `mo serve`
-## for all non-empty deduplicated `topics`, optionally replaying missed events since `last_event_id`.
-fn with_sse_subscribe(res: Response, topics: List(Text), last_event_id: Option(Text)) : Response
-  clean_topics = normalize_sse_topics(topics)
-  return res if clean_topics.empty?
-  clean_id_json = case last_event_id
-    Some(raw):
-      cleaned = sanitize_sse_line(raw).trim
-      if cleaned.empty?: Json.Null else: Json.String(cleaned)
-    None: Json.Null
-  end
-  topic_json = Json.Array(clean_topics.map(fn(t) Json.String(t) end))
-  directive = Json.Object({"topics": topic_json, "last_event_id": clean_id_json}).to_text
-  var next = res.with_header("X-Mo-Sse-Subscribe", directive)
+fn ensure_sse_headers(res: Response) : Response
+  var next = res
   if next.header("Content-Type") == None
     next = next.with_header("Content-Type", "text/event-stream; charset=utf-8")
   end
@@ -512,17 +523,124 @@ fn with_sse_subscribe(res: Response, topics: List(Text), last_event_id: Option(T
   next
 end
 
-## Accepts a WebSocket from a `get` route in `mo serve`. The socket hears the data of every event
-## published to `topics`, and each text message it sends runs the `post` route at `to` with the
-## message as its body; that route's response body, when not empty, goes back as one message.
-fn websocket(topics: List(Text), to: Text) : Response
-  topic_json = Json.Array(normalize_sse_topics(topics).map(fn(t) Json.String(t) end))
-  directive = Json.Object({"topics": topic_json, "last_event_id": Json.Null}).to_text
+fn sanitize_opt_target(raw_opt: Option(Text)) : Option(Text)
+  case raw_opt
+    Some(raw):
+      clean = sanitize_sse_line(raw).trim
+      if clean.empty?: None else: Some(clean)
+    None: None
+  end
+end
+
+fn without_sse_subscribe(effects: List(Effect)) : List(Effect)
+  effects.filter(fn(eff)
+    case eff
+      SseSubscribe(topics: _, last_event_id: _): false
+      SsePublishEffect(topic: _, event: _, data: _) | SseRelayEffect(spec: _) | WebSocketUpgrade(
+        topics: _,
+        to: _,
+        on_connect: _,
+        on_close: _
+      ) | SpawnJob(name: _, payload: _): true
+    end
+  end)
+end
+
+fn without_sse_relay(effects: List(Effect)) : List(Effect)
+  effects.filter(fn(eff)
+    case eff
+      SseRelayEffect(spec: _): false
+      SseSubscribe(topics: _, last_event_id: _) | SsePublishEffect(topic: _, event: _, data: _) | WebSocketUpgrade(
+        topics: _,
+        to: _,
+        on_connect: _,
+        on_close: _
+      ) | SpawnJob(name: _, payload: _): true
+    end
+  end)
+end
+
+## Upgrades a `Response` into a persistent chunked SSE subscription in `mo serve`
+## for all non-empty deduplicated `topics`, optionally replaying missed events since `last_event_id`.
+fn with_sse_subscribe(res: Response, topics: List(Text), last_event_id: Option(Text)) : Response
+  clean_topics = normalize_sse_topics(topics)
+  return res if clean_topics.empty?
+  clean_id = sanitize_opt_target(last_event_id)
+  var next = Response(
+    status: res.status,
+    headers: res.headers,
+    body: res.body,
+    effects: without_sse_subscribe(res.effects).append(
+      SseSubscribe(topics: clean_topics, last_event_id: clean_id)
+    )
+  )
+  ensure_sse_headers(next)
+end
+
+## Accepts a WebSocket from a `get` route in `mo serve`, optionally calling `on_connect`
+## (empty body) and `on_close` (`{"code": <code>}`) `post` routes on connect and disconnect.
+fn websocket_with(topics: List(Text), to: Text, on_connect: Option(Text), on_close: Option(Text)) : Response
+  clean_topics = normalize_sse_topics(topics)
+  clean_to = sanitize_sse_line(to).trim
   Response(
     status: 101,
-    headers: [("X-Mo-Websocket", sanitize_sse_line(to).trim), ("X-Mo-Sse-Subscribe", directive)],
-    body: "".bytes
+    headers: [],
+    body: "".bytes,
+    effects: [
+      WebSocketUpgrade(
+        topics: clean_topics,
+        to: clean_to,
+        on_connect: sanitize_opt_target(on_connect),
+        on_close: sanitize_opt_target(on_close)
+      )
+    ]
   )
+end
+
+## Accepts a WebSocket from a `get` route in `mo serve`. The socket hears the data of every event
+## published to `topics`, and each frame it sends runs the `post` route at `to` with the message
+## body (`text/plain; charset=utf-8` for text, `application/octet-stream` for binary); non-empty
+## responses return as WebSocket frames (`OP_BINARY` for `application/octet-stream`, `OP_TEXT` otherwise).
+fn websocket(topics: List(Text), to: Text) : Response
+  websocket_with(topics, to, None, None)
+end
+
+## Attaches a `post` lifecycle hook route path invoked when an upgraded WebSocket connects.
+fn with_ws_connect(res: Response, path: Text) : Response
+  clean_path = sanitize_opt_target(Some(path))
+  updated = res.effects.map(fn(eff)
+    case eff
+      WebSocketUpgrade(topics: ts, to: dst, on_connect: _, on_close: ocl): WebSocketUpgrade(
+        topics: ts,
+        to: dst,
+        on_connect: clean_path,
+        on_close: ocl
+      )
+      SseSubscribe(topics: _, last_event_id: _) | SsePublishEffect(topic: _, event: _, data: _) | SseRelayEffect(
+        spec: _
+      ) | SpawnJob(name: _, payload: _): eff
+    end
+  end)
+  Response(status: res.status, headers: res.headers, body: res.body, effects: updated)
+end
+
+## Attaches a `post` lifecycle hook route path invoked (`{"code": <code>}`) when a WebSocket closes.
+fn with_ws_close(res: Response, path: Text) : Response
+  clean_path = sanitize_opt_target(Some(path))
+  updated = res.effects.map(fn(eff)
+    case eff
+      WebSocketUpgrade(topics: ts, to: dst, on_connect: oc, on_close: _): WebSocketUpgrade(
+        topics: ts,
+        to: dst,
+        on_connect: oc,
+        on_close: clean_path
+      )
+      SseSubscribe(topics: _, last_event_id: _) | SsePublishEffect(topic: _, event: _, data: _) | SseRelayEffect(
+        spec: _
+      ) | SpawnJob(name: _, payload: _): eff
+    end
+  end)
+  Response(status: res.status, headers: res.headers, body: res.body, effects: updated)
 end
 
 ## Builds a persistent streaming `200 OK` Server-Sent Events response subscribed to `topics`,
@@ -545,7 +663,8 @@ fn sse_stream_with(
       ("Cache-Control", "no-cache, no-transform"),
       ("X-Accel-Buffering", "no")
     ],
-    body: payload.bytes
+    body: payload.bytes,
+    effects: []
   )
   with_sse_subscribe(base, topics, last_event_id)
 end
@@ -555,56 +674,57 @@ fn sse_stream(topics: List(Text), initial_events: List((Option(Text), Text))) : 
   sse_stream_with(topics, None, None, initial_events)
 end
 
+fn relay_auth_field(name: Text, value: Json) : Text
+  key = Json.String(name).to_text
+  "#{key}:#{value.to_text}"
+end
+
 fn optional_json_text(value: Option(Text)) : Json
   case value
-    Some(s): Json.String(s)
+    Some(text): Json.String(text)
     None: Json.Null
   end
 end
 
-fn ensure_sse_headers(res: Response) : Response
-  var next = res
-  if next.header("Content-Type") == None
-    next = next.with_header("Content-Type", "text/event-stream; charset=utf-8")
-  end
-  if next.header("Cache-Control") == None
-    next = next.with_header("Cache-Control", "no-cache, no-transform")
-  end
-  if next.header("X-Accel-Buffering") == None
-    next = next.with_header("X-Accel-Buffering", "no")
-  end
-  next
-end
-
 ## Upgrades a `Response` into a live server-relayed Server-Sent Events stream in `mo serve`.
 ## Requires a `Network` capability whose allowlist permits `relay.url`. When allowed, `mo serve`
-## flushes `res.body` first, strips `X-Mo-Sse-Relay`, opens the upstream HTTP/HTTPS request with
-## per-chunk idle timeout, and streams SSE frames/deltas until completion or error. When disallowed,
-## emits the sanitized error SSE event and leaves `X-Mo-Sse-Relay` unset.
+## flushes `res.body` first, opens the upstream HTTP/HTTPS request with per-chunk idle timeout,
+## and streams SSE frames/deltas until completion or error. When disallowed, emits the sanitized
+## error SSE event and leaves no relay effect attached.
 fn with_sse_relay(res: Response, net: Network, relay: SseRelay) : Response
-  hdr_json = Json.Array(
-    relay.headers.map(fn(h) Json.Array([Json.String(h.0), Json.String(h.1)]) end)
-  )
-  directive = Json.Object({
-    "method": Json.String(relay.method),
-    "url": Json.String(relay.url),
-    "headers": hdr_json,
-    "body": Json.String(relay.body),
-    "mode": Json.String(relay.mode),
-    "idle_timeout_ms": Json.int(relay.idle_timeout_ms),
-    "token_event": optional_json_text(relay.token_event),
-    "done_event": optional_json_text(relay.done_event),
-    "done_data": optional_json_text(relay.done_data),
-    "error_event": optional_json_text(relay.error_event)
-  }).to_text
+  fields = [
+    relay_auth_field("method", Json.String(relay.method)),
+    relay_auth_field("url", Json.String(relay.url)),
+    relay_auth_field(
+      "headers",
+      Json.Array(relay.headers.map(fn(h) Json.Array([Json.String(h.0), Json.String(h.1)]) end))
+    ),
+    relay_auth_field("body", Json.String(relay.body)),
+    relay_auth_field("mode", Json.String(relay.mode)),
+    relay_auth_field("idle_timeout_ms", Json.int(relay.idle_timeout_ms)),
+    relay_auth_field("token_event", optional_json_text(relay.token_event)),
+    relay_auth_field("done_event", optional_json_text(relay.done_event)),
+    relay_auth_field("done_data", optional_json_text(relay.done_data)),
+    relay_auth_field("error_event", optional_json_text(relay.error_event))
+  ].join(",")
+  directive = "{#{fields}}"
   if not net.authorize_relay_raw(directive)
     err_frame = format_sse_frame((relay.error_event, "{\"error\":\"upstream_connect_failed\"}"))
     combined = res.body.concat(err_frame.bytes)
-    headers = res.headers.filter(fn(h) h.0.ascii_lowercase != "x-mo-sse-relay" end)
-    next = Response(status: res.status, headers: headers, body: combined)
+    next = Response(
+      status: res.status,
+      headers: res.headers.filter(fn(h) h.0.ascii_lowercase != "x-mo-sse-relay" end),
+      body: combined,
+      effects: without_sse_relay(res.effects)
+    )
     return ensure_sse_headers(next)
   end
-  next = res.with_header("X-Mo-Sse-Relay", directive)
+  next = Response(
+    status: res.status,
+    headers: res.headers,
+    body: res.body,
+    effects: without_sse_relay(res.effects).append(SseRelayEffect(spec: relay))
+  )
   ensure_sse_headers(next)
 end
 
@@ -619,142 +739,126 @@ fn sse_relay_stream(net: Network, initial_events: List((Option(Text), Text)), re
       ("Cache-Control", "no-cache, no-transform"),
       ("X-Accel-Buffering", "no")
     ],
-    body: payload.bytes
+    body: payload.bytes,
+    effects: []
   )
   with_sse_relay(base, net, relay)
 end
 
-## Attaches a server-side SSE publish directive for `topic` onto any HTTP response.
-## `mo serve` broadcasts attached events to matching SSE subscribers on 2xx responses and
-## strips the internal directive header before sending the HTTP response to the caller.
+## Attaches a server-side SSE publish effect for `topic` onto any HTTP response.
+## `mo serve` broadcasts attached events to matching SSE and WebSocket subscribers on 2xx responses.
 fn with_sse_publish(res: Response, topic: Text, event: Option(Text), data: Text) : Response
   clean_topic = sanitize_sse_line(topic).trim
   return res if clean_topic.empty?
-  ev_json = case event
-    Some(raw):
-      cleaned = sanitize_sse_line(raw).trim
-      if cleaned.empty?: Json.Null else: Json.String(cleaned)
-    None: Json.Null
-  end
-  directive = Json.Object({
-    "topic": Json.String(clean_topic),
-    "event": ev_json,
-    "data": Json.String(data)
-  }).to_text
-  res.add_header("X-Mo-Sse-Publish", directive)
+  clean_event = sanitize_opt_target(event)
+  Response(
+    status: res.status,
+    headers: res.headers,
+    body: res.body,
+    effects: res.effects.append(
+      SsePublishEffect(topic: clean_topic, event: clean_event, data: data)
+    )
+  )
 end
 
-## Attaches a JSON-encoded server-side SSE publish directive onto an HTTP response.
+## Attaches a JSON-encoded server-side SSE publish effect onto an HTTP response.
 fn with_sse_publish_json(res: Response, topic: Text, event: Text, payload: Json) : Response
   with_sse_publish(res, topic, Some(event), payload.to_text)
 end
 
-## Returns the subscribed SSE topics requested by an `Api.Response` (for `ApiTest.send`).
-fn sse_subscribe_topics(res: Response) : List(Text)
-  raw = case res.header("X-Mo-Sse-Subscribe")
-    Some(v): v
-    None: return []
-  end
-  parsed = case Json.parse(raw)
-    Ok(j): j
-    Error(_): return []
-  end
-  arr = case parsed.get("topics")
-    Some(Json.Array(items)): items
-    Some(_) | None: return []
-  end
-  var out = []
-  for item in arr
-    case item
-      Json.String(s) if not s.empty?: out = out.append(s)
-      Json.String(_) | Json.Null | Json.Boolean(_) | Json.Number(_) | Json.Array(_) | Json.Object(_): Unit
-    end
-  end
-  out
-end
-
-## Returns all SSE publish directives attached to an `Api.Response` (for `ApiTest.send`).
-fn sse_published_events(res: Response) : List(SsePublish)
-  raw_headers = res.headers_named("X-Mo-Sse-Publish")
-  var out = []
-  for raw in raw_headers
-    parsed = case Json.parse(raw)
-      Ok(j): j
-      Error(_): continue
-    end
-    topic = case parsed.text_at("topic")
-      Some(t) if not t.empty?: t
-      Some(_) | None: continue
-    end
-    data = parsed.text_at("data") or ""
-    event = case parsed.text_at("event")
-      Some(ev) if not ev.empty?: Some(ev)
-      Some(_) | None: None
-    end
-    out = out.append(SsePublish(topic: topic, event: event, data: data))
-  end
-  out
-end
-
-## Returns the outbound SSE relay directive attached to an `Api.Response` (for `ApiTest.send`).
-fn sse_relay_spec(res: Response) : Option(SseRelay)
-  raw = case res.header("X-Mo-Sse-Relay")
-    Some(v): v
-    None: return None
-  end
-  parsed = case Json.parse(raw)
-    Ok(j): j
-    Error(_): return None
-  end
-  method = parsed.text_at("method") or ""
-  url = parsed.text_at("url") or ""
-  mode = parsed.text_at("mode") or ""
-  return None if method.empty? or url.empty? or mode.empty?
-  var hdrs = []
-  case parsed.get("headers")
-    Some(Json.Array(items)):
-      for pair in items
-        case pair
-          Json.Array(kv):
-            if kv.size == 2
-              k_opt = case kv.get(0)
-                Some(Json.String(k)): Some(k)
-                Some(Json.Null) | Some(Json.Boolean(_)) | Some(Json.Number(_)) | Some(Json.Array(_)) | Some(
-                  Json.Object(_)
-                ) | None: None
-              end
-              v_opt = case kv.get(1)
-                Some(Json.String(v)): Some(v)
-                Some(Json.Null) | Some(Json.Boolean(_)) | Some(Json.Number(_)) | Some(Json.Array(_)) | Some(
-                  Json.Object(_)
-                ) | None: None
-              end
-              case (k_opt, v_opt)
-                (Some(k), Some(v)): hdrs = hdrs.append((k, v))
-                (Some(_), None) | (None, Some(_)) | (None, None): Unit
-              end
-            end
-          Json.String(_) | Json.Null | Json.Boolean(_) | Json.Number(_) | Json.Object(_): Unit
-        end
-      end
-    Some(Json.String(_)) | Some(Json.Null) | Some(Json.Boolean(_)) | Some(Json.Number(_)) | Some(
-      Json.Object(_)
-    ) | None: Unit
-  end
-  Some(
-    SseRelay(
-      method: method,
-      url: url,
-      headers: hdrs,
-      body: parsed.text_at("body") or "",
-      mode: mode,
-      idle_timeout_ms: parsed.int_at("idle_timeout_ms") or 60000,
-      token_event: parsed.text_at("token_event"),
-      done_event: parsed.text_at("done_event"),
-      done_data: parsed.text_at("done_data"),
-      error_event: parsed.text_at("error_event")
-    )
+## Enqueues a named background `job "name" handler` after a 2xx/3xx response flushes
+## or a WebSocket upgrade succeeds.
+fn with_job(res: Response, name: Text, payload: Bytes) : Response
+  clean_name = sanitize_sse_line(name).trim
+  return res if clean_name.empty?
+  Response(
+    status: res.status,
+    headers: res.headers,
+    body: res.body,
+    effects: res.effects.append(SpawnJob(name: clean_name, payload: payload))
   )
+end
+
+## Enqueues a named background `job "name" handler` execution with a JSON-encoded payload.
+fn with_job_json(res: Response, name: Text, payload: T) : Response where T: Json
+  with_job(res, name, payload.to_json.to_text.bytes)
+end
+
+## Returns the subscribed SSE or WebSocket topics requested by an `Api.Response` (for `ApiTest.send`).
+fn sse_subscribe_topics(res: Response) : List(Text)
+  var out = []
+  for eff in res.effects
+    case eff
+      SseSubscribe(topics: ts, last_event_id: _):
+        if res.status != 101
+          out = ts
+        end
+      WebSocketUpgrade(topics: ts, to: _, on_connect: _, on_close: _):
+        if res.status == 101
+          out = ts
+        end
+      SsePublishEffect(topic: _, event: _, data: _) | SseRelayEffect(spec: _) | SpawnJob(
+        name: _,
+        payload: _
+      ): Unit
+    end
+  end
+  out
+end
+
+## Returns all SSE publish effects attached to an `Api.Response` (for `ApiTest.send`).
+fn sse_published_events(res: Response) : List(SsePublish)
+  var out = []
+  for eff in res.effects
+    case eff
+      SsePublishEffect(topic: topic, event: event, data: data) if not topic.empty?: out = out.append(
+        SsePublish(topic: topic, event: event, data: data)
+      )
+      SsePublishEffect(topic: _, event: _, data: _) | SseSubscribe(topics: _, last_event_id: _) | SseRelayEffect(
+        spec: _
+      ) | WebSocketUpgrade(topics: _, to: _, on_connect: _, on_close: _) | SpawnJob(
+        name: _,
+        payload: _
+      ): Unit
+    end
+  end
+  out
+end
+
+## Returns the outbound SSE relay effect attached to an `Api.Response` (for `ApiTest.send`).
+fn sse_relay_spec(res: Response) : Option(SseRelay)
+  var found = None
+  for eff in res.effects
+    case eff
+      SseRelayEffect(spec: s) if not s.method.empty? and not s.url.empty? and not s.mode.empty?: found =
+      Some(s)
+      SseRelayEffect(spec: _) | SseSubscribe(topics: _, last_event_id: _) | SsePublishEffect(
+        topic: _,
+        event: _,
+        data: _
+      ) | WebSocketUpgrade(topics: _, to: _, on_connect: _, on_close: _) | SpawnJob(
+        name: _,
+        payload: _
+      ): Unit
+    end
+  end
+  found
+end
+
+## Returns all background `SpawnJob` directives attached to an `Api.Response` (for `ApiTest.send`).
+fn spawned_jobs(res: Response) : List((Text, Bytes))
+  var out = []
+  for eff in res.effects
+    case eff
+      SpawnJob(name: name, payload: payload) if not name.empty?: out = out.append((name, payload))
+      SpawnJob(name: _, payload: _) | SseSubscribe(topics: _, last_event_id: _) | SsePublishEffect(
+        topic: _,
+        event: _,
+        data: _
+      ) | SseRelayEffect(spec: _) | WebSocketUpgrade(topics: _, to: _, on_connect: _, on_close: _): Unit
+    end
+  end
+  out
 end
 
 ## Decodes a response's body as UTF-8 text (or empty string if non-UTF-8).
@@ -820,7 +924,8 @@ fn encoded_json_response(status: Int, body_json: Json) : Response
   Response(
     status: status,
     headers: [("Content-Type", "application/json")],
-    body: body_json.to_text.bytes
+    body: body_json.to_text.bytes,
+    effects: []
   )
 end
 
@@ -1091,7 +1196,8 @@ fn cors_preflight(origin: Text) : Response
       ("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS"),
       ("Access-Control-Allow-Headers", "Authorization, Content-Type")
     ],
-    body: "".bytes
+    body: "".bytes,
+    effects: []
   )
 end
 
@@ -1253,7 +1359,8 @@ fn serve_static_fake(req: Request, prefix: Text, rel_dir: Text, files: ReadFiles
           ("Cache-Control", cache_ctl),
           ("X-Content-Type-Options", "nosniff")
         ],
-        body: "".bytes
+        body: "".bytes,
+        effects: []
       )
     )
   end
@@ -1268,7 +1375,8 @@ fn serve_static_fake(req: Request, prefix: Text, rel_dir: Text, files: ReadFiles
         ("Cache-Control", cache_ctl),
         ("X-Content-Type-Options", "nosniff")
       ],
-      body: out_body
+      body: out_body,
+      effects: []
     )
   )
 end
@@ -1278,12 +1386,38 @@ fn encode_job_payload(payload: Json) : Text
   payload.to_text
 end
 
+## Encodes a JSON job payload as UTF-8 bytes for `%api.job`.
+fn encode_job_payload_bytes(payload: Json) : Bytes
+  payload.to_text.bytes
+end
+
 ## Parses a JSON job payload, defaulting `""` to `Json.Null`.
 fn parse_job_payload(raw: Text) : Result(Json, Text)
   return Ok(Json.Null) if raw.empty?
   case Json.parse(raw)
     Ok(j): Ok(j)
     Error(_): Error("invalid job payload JSON")
+  end
+end
+
+## Parses a UTF-8 JSON job payload from raw bytes, defaulting empty bytes to `Json.Null`.
+fn parse_job_payload_bytes(raw: Bytes) : Result(Json, Text)
+  return Ok(Json.Null) if raw.size == 0
+  txt = case raw.decode_utf8
+    Some(s): s
+    None: return Error("job payload is not valid UTF-8")
+  end
+  parse_job_payload(txt)
+end
+
+## Formats a `Json.JsonDecodeError` on a typed job payload as `Error(reason)`.
+fn job_decode_error(err: Json.JsonDecodeError) : Result(Unit, Text)
+  case err
+    Json.NotUtf8: Error("job payload is not valid UTF-8")
+    Json.Syntax(pe): Error("invalid job payload JSON: #{pe}")
+    Json.Mismatch(path: ptr, message: reason):
+      where_at = if ptr.empty?: "" else: " at #{ptr}"
+      Error("invalid job payload#{where_at}: #{reason}")
   end
 end
 
@@ -1367,14 +1501,16 @@ fn mcp_parse_request(req: Request, server_name: Text, tools_json: Json) : McpPar
   end
   if req.method == "DELETE"
     delete_res = case req.header("Mcp-Session-Id")
-      Some(sid) if not sid.trim.empty?:
-        Response(
-          status: 200,
-          headers: [("X-Mo-Mcp-Session", "close"), ("X-Mo-Mcp-Session-Id", sid.trim)],
-          body: "".bytes
-        )
-      Some(_) | None:
-        encoded_json_response(400, Json.Object({"error": Json.String("missing_mcp_session_id")}))
+      Some(sid) if not sid.trim.empty?: Response(
+        status: 200,
+        headers: [("X-Mo-Mcp-Session", "close"), ("X-Mo-Mcp-Session-Id", sid.trim)],
+        body: "".bytes,
+        effects: []
+      )
+      Some(_) | None: encoded_json_response(
+        400,
+        Json.Object({"error": Json.String("missing_mcp_session_id")})
+      )
     end
     return McpReply(res: delete_res)
   end
@@ -1396,8 +1532,7 @@ fn mcp_parse_request(req: Request, server_name: Text, tools_json: Json) : McpPar
   end
   body_text = case req.body.decode_utf8
     Some(s): s
-    None:
-      return McpReply(res: mcp_bad_request(400, -32700, "request body is not valid UTF-8"))
+    None: return McpReply(res: mcp_bad_request(400, -32700, "request body is not valid UTF-8"))
   end
   parsed = case Json.parse(body_text)
     Ok(j): j
@@ -1405,44 +1540,45 @@ fn mcp_parse_request(req: Request, server_name: Text, tools_json: Json) : McpPar
   end
   obj = case parsed
     Json.Object(m): m
-    Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_):
-      return McpReply(res: mcp_bad_request(400, -32600, "invalid JSON-RPC request"))
+    Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_): return McpReply(
+      res: mcp_bad_request(400, -32600, "invalid JSON-RPC request")
+    )
   end
   if obj.get("jsonrpc") != Some(Json.String("2.0"))
     return McpReply(res: mcp_bad_request(400, -32600, "jsonrpc must be \"2.0\""))
   end
   method = case obj.get("method")
     Some(Json.String(m)) if not m.empty?: m
-    Some(_) | None:
-      return McpReply(res: mcp_bad_request(400, -32600, "method must be a non-empty string"))
+    Some(_) | None: return McpReply(
+      res: mcp_bad_request(400, -32600, "method must be a non-empty string")
+    )
   end
   req_id = case obj.get("id")
     None:
       case req.header("MCP-Protocol-Version")
-        Some(pv) if not mcp_protocol_supported?(pv.trim):
-          return McpReply(
-            res: encoded_json_response(
-              400,
-              Json.Object({"error": Json.String("unsupported_protocol_version")})
-            )
-          )
-        Some(_) | None: Unit
-      end
-      return McpReply(res: Response(status: 202, headers: [], body: "".bytes))
-    Some(Json.String(s)): Json.String(s)
-    Some(Json.Number(n)): Json.Number(n)
-    Some(Json.Null) | Some(Json.Boolean(_)) | Some(Json.Array(_)) | Some(Json.Object(_)):
-      return McpReply(res: mcp_bad_request(400, -32600, "request id must be a string or number"))
-  end
-  if method != "initialize"
-    case req.header("MCP-Protocol-Version")
-      Some(pv) if not mcp_protocol_supported?(pv.trim):
-        return McpReply(
+        Some(pv) if not mcp_protocol_supported?(pv.trim): return McpReply(
           res: encoded_json_response(
             400,
             Json.Object({"error": Json.String("unsupported_protocol_version")})
           )
         )
+        Some(_) | None: Unit
+      end
+      return McpReply(res: Response(status: 202, headers: [], body: "".bytes, effects: []))
+    Some(Json.String(s)): Json.String(s)
+    Some(Json.Number(n)): Json.Number(n)
+    Some(Json.Null) | Some(Json.Boolean(_)) | Some(Json.Array(_)) | Some(Json.Object(_)): return McpReply(
+      res: mcp_bad_request(400, -32600, "request id must be a string or number")
+    )
+  end
+  if method != "initialize"
+    case req.header("MCP-Protocol-Version")
+      Some(pv) if not mcp_protocol_supported?(pv.trim): return McpReply(
+        res: encoded_json_response(
+          400,
+          Json.Object({"error": Json.String("unsupported_protocol_version")})
+        )
+      )
       Some(_) | None: Unit
     end
   end
@@ -1460,8 +1596,7 @@ fn mcp_parse_request(req: Request, server_name: Text, tools_json: Json) : McpPar
       })
     })
     return McpReply(
-      res: encoded_json_response(200, body)
-        .with_header("MCP-Protocol-Version", "2025-06-18")
+      res: encoded_json_response(200, body).with_header("MCP-Protocol-Version", "2025-06-18")
         .with_header("X-Mo-Mcp-Session", "open")
     )
   end
@@ -1488,23 +1623,22 @@ fn mcp_parse_request(req: Request, server_name: Text, tools_json: Json) : McpPar
   if method == "tools/call"
     pobj = case obj.get("params")
       Some(Json.Object(m)): m
-      Some(_) | None:
-        return McpReply(
-          res: mcp_error_response(req_id, -32602, "tools/call requires params object")
-        )
+      Some(_) | None: return McpReply(
+        res: mcp_error_response(req_id, -32602, "tools/call requires params object")
+      )
     end
     tname = case pobj.get("name")
       Some(Json.String(n)) if not n.empty?: n
-      Some(_) | None:
-        return McpReply(res: mcp_error_response(req_id, -32602, "tools/call requires tool name"))
+      Some(_) | None: return McpReply(
+        res: mcp_error_response(req_id, -32602, "tools/call requires tool name")
+      )
     end
     args_json = case pobj.get("arguments")
       None: Json.Object({})
       Some(Json.Object(am)): Json.Object(am)
-      Some(_):
-        return McpReply(
-          res: mcp_error_response(req_id, -32602, "tools/call arguments must be a JSON object")
-        )
+      Some(_): return McpReply(
+        res: mcp_error_response(req_id, -32602, "tools/call arguments must be a JSON object")
+      )
     end
     return McpCall(id: req_id, tool_name: tname, arguments: args_json)
   end
@@ -1552,8 +1686,7 @@ fn mcp_decode_error(id_json: Json, param_name: Text, err: Json.JsonDecodeError) 
   reason = case err
     Json.NotUtf8: "not valid UTF-8"
     Json.Syntax(pe): "#{pe}"
-    Json.Mismatch(path: ptr, message: msg):
-      if ptr.empty?: msg else: "#{ptr}: #{msg}"
+    Json.Mismatch(path: ptr, message: msg): if ptr.empty?: msg else: "#{ptr}: #{msg}"
   end
   mcp_error_response(id_json, -32602, "invalid argument #{param_name}: #{reason}")
 end
@@ -1572,7 +1705,10 @@ fn mcp_tool_ok(id_json: Json, structured: Option(Json), fallback_text: Text) : R
         "content": Json.Array([Json.Object({"type": Json.String("text"), "text": Json.String(txt)})])
       })
   end
-  encoded_json_response(200, Json.Object({"jsonrpc": Json.String("2.0"), "id": id_json, "result": result_obj}))
+  encoded_json_response(
+    200,
+    Json.Object({"jsonrpc": Json.String("2.0"), "id": id_json, "result": result_obj})
+  )
 end
 
 fn mcp_tool_err(id_json: Json, err_json: Json) : Response
@@ -1585,7 +1721,10 @@ fn mcp_tool_err(id_json: Json, err_json: Json) : Response
     "structuredContent": Json.Object({"error": err_json}),
     "isError": Json.Boolean(true)
   })
-  encoded_json_response(200, Json.Object({"jsonrpc": Json.String("2.0"), "id": id_json, "result": result_obj}))
+  encoded_json_response(
+    200,
+    Json.Object({"jsonrpc": Json.String("2.0"), "id": id_json, "result": result_obj})
+  )
 end
 
 fn mcp_actor_down(id_json: Json, err: SimulationError) : Response
@@ -1603,10 +1742,10 @@ fn make_mcp_init_request(path: Text) : Request
       "clientInfo": Json.Object({"name": Json.String("ApiTest"), "version": Json.String("0.1.0")})
     })
   })
-  post(path)
-    .with_header("Accept", "application/json, text/event-stream")
-    .with_header("MCP-Protocol-Version", "2025-06-18")
-    .with_json(body)
+  post(path).with_header("Accept", "application/json, text/event-stream").with_header(
+    "MCP-Protocol-Version",
+    "2025-06-18"
+  ).with_json(body)
 end
 
 fn make_mcp_call_request(init_res: Response, path: Text, tool_name: Text, args: Json) : Request
@@ -1616,12 +1755,12 @@ fn make_mcp_call_request(init_res: Response, path: Text, tool_name: Text, args: 
     "method": Json.String("tools/call"),
     "params": Json.Object({"name": Json.String(tool_name), "arguments": args})
   })
-  var req = post(path)
-    .with_header("Accept", "application/json, text/event-stream")
-    .with_header("MCP-Protocol-Version", "2025-06-18")
+  var req = post(path).with_header("Accept", "application/json, text/event-stream").with_header(
+    "MCP-Protocol-Version",
+    "2025-06-18"
+  )
   case init_res.header("Mcp-Session-Id")
-    Some(sid) if not sid.trim.empty?:
-      req = req.with_header("Mcp-Session-Id", sid.trim)
+    Some(sid) if not sid.trim.empty?: req = req.with_header("Mcp-Session-Id", sid.trim)
     Some(_) | None: Unit
   end
   req.with_json(body)
@@ -1682,9 +1821,32 @@ test "request and response builders, path matching and validation helpers"
 
   socket = websocket(["room\r\n", "room"], " /say\n")
   assert socket.status == 101
-  assert socket.header("X-Mo-Websocket") == Some("/say")
+  assert socket.headers == []
+  assert socket.effects == [
+    WebSocketUpgrade(topics: ["room"], to: "/say", on_connect: None, on_close: None)
+  ]
   assert socket.sse_subscribe_topics == ["room"]
   assert websocket([], "/say").sse_subscribe_topics == []
+
+  ws_hooks = websocket_with(["room"], "/say", Some(" /joined "), None).with_ws_close(" /left ")
+  assert ws_hooks.effects == [
+    WebSocketUpgrade(
+      topics: ["room"],
+      to: "/say",
+      on_connect: Some("/joined"),
+      on_close: Some("/left")
+    )
+  ]
+
+  job_res = no_content().with_job("bytes.job", "raw".bytes).with_job_json(
+    "json.job",
+    Json.Object({"ok": Json.Boolean(true)})
+  )
+  assert job_res.spawned_jobs == [("bytes.job", "raw".bytes), ("json.job", "{\"ok\":true}".bytes)]
+  assert job_res.effects == [
+    SpawnJob(name: "bytes.job", payload: "raw".bytes),
+    SpawnJob(name: "json.job", payload: "{\"ok\":true}".bytes)
+  ]
 
   ev_res = json_response(200, {"saved": true}).with_sse_publish_json(
     "page:1\n",

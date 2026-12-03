@@ -164,6 +164,8 @@ pub(crate) fn status_json(pool: &WorkerPool) -> String {
     let durable_count = generation.durable_actors.len();
     let actors = collect_all_actors(pool);
     let parked = pool.parked_keepalive_count();
+    let sse_clients = pool.sse_client_count();
+    let ws_clients = pool.ws_client_count();
     let telem = pool
         .telemetry
         .lock()
@@ -176,8 +178,14 @@ pub(crate) fn status_json(pool: &WorkerPool) -> String {
     out.push_str(",\"bind\":");
     push_json_string(&mut out, &pool.bound_bind);
     out.push_str(&format!(
-        ",\"port\":{},\"uptime_ms\":{},\"total_requests\":{},\"total_errors\":{},\"parked_keepalive\":{},\"routes\":[",
-        pool.bound_port, uptime_ms, telem.total_requests, telem.total_errors, parked
+        ",\"port\":{},\"uptime_ms\":{},\"total_requests\":{},\"total_errors\":{},\"parked_keepalive\":{},\"sse_clients\":{},\"ws_clients\":{},\"routes\":[",
+        pool.bound_port,
+        uptime_ms,
+        telem.total_requests,
+        telem.total_errors,
+        parked,
+        sse_clients,
+        ws_clients
     ));
     for (i, (route, stats)) in telem.routes.iter().enumerate() {
         if i > 0 {
@@ -329,7 +337,7 @@ pub(crate) fn try_serve_dev_inspector(
     req_path: &str,
     req_headers: &[(String, String)],
     keep_alive: bool,
-    stream: &mut std::net::TcpStream,
+    stream: &mut crate::client_stream::ClientStream,
 ) -> Option<(i32, bool)> {
     if !pool.inspector_enabled {
         return None;

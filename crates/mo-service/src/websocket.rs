@@ -1,10 +1,6 @@
 #![forbid(unsafe_code)]
 
-use std::sync::Arc;
-
 use mo_def::limits::MO_LIMIT_API_WS_MESSAGE_BYTES;
-
-pub(crate) const WEBSOCKET_HEADER: &str = "x-mo-websocket";
 
 pub(crate) const TEXT: u8 = 0x1;
 pub(crate) const BINARY: u8 = 0x2;
@@ -14,21 +10,18 @@ const CLOSE: u8 = 0x8;
 const PONG: u8 = 0xA;
 
 const ACCEPT_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-const MAX_MESSAGE: usize = MO_LIMIT_API_WS_MESSAGE_BYTES as usize;
+pub(crate) const MAX_MESSAGE: usize = MO_LIMIT_API_WS_MESSAGE_BYTES as usize;
 
-pub(crate) struct WebSocket {
-    pub(crate) id: u64,
-    pub(crate) _alive: Arc<()>,
-    pub(crate) to: String,
-    pub(crate) headers: Vec<(String, String)>,
-    pub(crate) partial: Option<Vec<u8>>,
+#[derive(Default)]
+pub(crate) struct WebSocketFramer {
+    partial: Option<(u8, Vec<u8>)>,
 }
 
 pub(crate) enum Step {
     Nothing,
     Send(Vec<u8>),
-    Message(Vec<u8>),
-    Close(u16),
+    Message { payload: Vec<u8>, is_binary: bool },
+    Close { reply_code: u16, hook_code: u16 },
 }
 
 fn header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -68,7 +61,11 @@ pub(crate) fn origin_allowed(headers: &[(String, String)], cors: Option<&str>) -
     same_host || cors.is_some_and(|allowed| allowed == "*" || allowed.eq_ignore_ascii_case(origin))
 }
 
-pub(crate) fn message_headers(handshake: &[(String, String)]) -> Vec<(String, String)> {
+pub(crate) fn valid_route_target(target: &str) -> bool {
+    target.starts_with('/') && !target.bytes().any(|b| b.is_ascii_control() || b == b' ')
+}
+
+pub(crate) fn base_headers(handshake: &[(String, String)]) -> Vec<(String, String)> {
     let dropped = |name: &str| {
         let name = name.to_ascii_lowercase();
         name.starts_with("sec-websocket-")
@@ -77,16 +74,33 @@ pub(crate) fn message_headers(handshake: &[(String, String)]) -> Vec<(String, St
                 "upgrade" | "connection" | "content-length" | "content-type" | "transfer-encoding"
             )
     };
-    let mut headers: Vec<(String, String)> = handshake
+    handshake
         .iter()
         .filter(|(name, _)| !dropped(name))
         .cloned()
-        .collect();
+        .collect()
+}
+
+pub(crate) fn message_headers(
+    base_handshake: &[(String, String)],
+    is_binary: bool,
+) -> Vec<(String, String)> {
+    let mut headers = base_handshake.to_vec();
     headers.push((
         "Content-Type".to_string(),
-        "text/plain; charset=utf-8".to_string(),
+        if is_binary {
+            "application/octet-stream".to_string()
+        } else {
+            "text/plain; charset=utf-8".to_string()
+        },
     ));
     headers
+}
+
+pub(crate) fn is_binary_content_type(content_type: Option<&str>) -> bool {
+    content_type
+        .and_then(|ct| ct.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/octet-stream"))
 }
 
 pub(crate) fn frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
@@ -154,39 +168,83 @@ fn take_frame(buf: &mut Vec<u8>) -> Result<Option<(bool, u8, Vec<u8>)>, u16> {
     Ok(Some((fin, opcode, payload)))
 }
 
-impl WebSocket {
+impl WebSocketFramer {
     pub(crate) fn step(&mut self, buf: &mut Vec<u8>) -> Option<Step> {
         let (fin, opcode, payload) = match take_frame(buf) {
             Ok(Some(frame)) => frame,
             Ok(None) => return None,
-            Err(code) => return Some(Step::Close(code)),
+            Err(code) => {
+                return Some(Step::Close {
+                    reply_code: code,
+                    hook_code: code,
+                });
+            }
         };
         Some(match opcode {
-            TEXT | CONTINUATION => {
-                let message = match (opcode, self.partial.take()) {
-                    (TEXT, None) => payload,
-                    (CONTINUATION, Some(mut so_far)) => {
+            TEXT | BINARY | CONTINUATION => {
+                let (orig_opcode, message) = match (opcode, self.partial.take()) {
+                    (TEXT | BINARY, None) => (opcode, payload),
+                    (CONTINUATION, Some((orig, mut so_far))) => {
                         so_far.extend_from_slice(&payload);
-                        so_far
+                        (orig, so_far)
                     }
-                    _ => return Some(Step::Close(1002)),
+                    _ => {
+                        return Some(Step::Close {
+                            reply_code: 1002,
+                            hook_code: 1002,
+                        });
+                    }
                 };
                 if message.len() > MAX_MESSAGE {
-                    Step::Close(1009)
+                    Step::Close {
+                        reply_code: 1009,
+                        hook_code: 1009,
+                    }
                 } else if !fin {
-                    self.partial = Some(message);
+                    self.partial = Some((orig_opcode, message));
                     Step::Nothing
-                } else if std::str::from_utf8(&message).is_err() {
-                    Step::Close(1007)
+                } else if orig_opcode == TEXT && std::str::from_utf8(&message).is_err() {
+                    Step::Close {
+                        reply_code: 1007,
+                        hook_code: 1007,
+                    }
                 } else {
-                    Step::Message(message)
+                    Step::Message {
+                        payload: message,
+                        is_binary: orig_opcode == BINARY,
+                    }
                 }
             }
-            BINARY => Step::Close(1003),
-            CLOSE => Step::Close(1000),
+            CLOSE => {
+                let code = match payload.as_slice() {
+                    [] => 1000,
+                    [_] => 1002,
+                    [hi, lo, reason @ ..] => {
+                        let code = u16::from_be_bytes([*hi, *lo]);
+                        if !matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999) {
+                            1002
+                        } else if std::str::from_utf8(reason).is_err() {
+                            1007
+                        } else {
+                            code
+                        }
+                    }
+                };
+                Step::Close {
+                    reply_code: code,
+                    hook_code: code,
+                }
+            }
             PING => Step::Send(frame(PONG, &payload)),
             PONG => Step::Nothing,
-            _ => Step::Close(1002),
+            0x3..=0x7 => Step::Close {
+                reply_code: 1003,
+                hook_code: 1003,
+            },
+            _ => Step::Close {
+                reply_code: 1002,
+                hook_code: 1002,
+            },
         })
     }
 }
@@ -226,19 +284,16 @@ mod tests {
     }
 
     #[test]
-    fn frames_arrive_in_pieces_and_a_message_spans_fragments_around_a_ping() {
-        let mut socket = WebSocket {
-            id: 1,
-            _alive: Arc::new(()),
-            to: "/say".to_string(),
-            headers: Vec::new(),
-            partial: None,
-        };
+    fn frames_arrive_in_pieces_and_messages_span_fragments_for_text_and_binary() {
+        let mut socket = WebSocketFramer::default();
         let long = "é".repeat(100);
         let mut wire = masked(0x01, b"he");
         wire.extend(masked(0x89, b"p"));
         wire.extend(masked(0x80, b"llo"));
         wire.extend(masked(0x81, long.as_bytes()));
+        wire.extend(masked(0x02, &[0xFF, 0x00]));
+        wire.extend(masked(0x8A, b"pong-ok"));
+        wire.extend(masked(0x80, &[0xFE, 0x01]));
         let mut buf = Vec::new();
         let mut seen = Vec::new();
         for byte in wire {
@@ -247,14 +302,31 @@ mod tests {
                 seen.push(match step {
                     Step::Nothing => "nothing".to_string(),
                     Step::Send(bytes) => format!("send {bytes:?}"),
-                    Step::Message(bytes) => String::from_utf8(bytes).unwrap_or_default(),
-                    Step::Close(code) => format!("close {code}"),
+                    Step::Message { payload, is_binary } => {
+                        if is_binary {
+                            format!("bin {payload:?}")
+                        } else {
+                            String::from_utf8(payload).unwrap_or_default()
+                        }
+                    }
+                    Step::Close {
+                        reply_code,
+                        hook_code,
+                    } => format!("close {reply_code}:{hook_code}"),
                 });
             }
         }
         assert_eq!(
             seen,
-            ["nothing", "send [138, 1, 112]", "hello", long.as_str()]
+            [
+                "nothing",
+                "send [138, 1, 112]",
+                "hello",
+                long.as_str(),
+                "nothing",
+                "nothing",
+                "bin [255, 0, 254, 1]",
+            ]
         );
         assert!(buf.is_empty());
     }
@@ -262,29 +334,39 @@ mod tests {
     #[test]
     fn a_frame_that_breaks_the_protocol_closes_with_its_code() {
         let close = |wire: Vec<u8>| {
-            let mut socket = WebSocket {
-                id: 1,
-                _alive: Arc::new(()),
-                to: "/say".to_string(),
-                headers: Vec::new(),
-                partial: None,
-            };
+            let mut socket = WebSocketFramer::default();
             let mut buf = wire;
             match socket.step(&mut buf) {
-                Some(Step::Close(code)) => code,
-                _ => 0,
+                Some(Step::Close {
+                    reply_code,
+                    hook_code,
+                }) => (reply_code, hook_code),
+                _ => (0, 0),
             }
         };
         let mut unmasked = masked(0x81, b"hi");
         unmasked[1] &= 0x7F;
-        assert_eq!(close(unmasked), 1002);
-        assert_eq!(close(masked(0xC1, b"hi")), 1002);
-        assert_eq!(close(masked(0x80, b"hi")), 1002);
-        assert_eq!(close(masked(0x82, b"hi")), 1003);
-        assert_eq!(close(masked(0x81, &[0xFF, 0xFE])), 1007);
-        assert_eq!(close(masked(0x88, &1001u16.to_be_bytes())), 1000);
+        assert_eq!(close(unmasked), (1002, 1002));
+        assert_eq!(close(masked(0xC1, b"hi")), (1002, 1002));
+        assert_eq!(close(masked(0x80, b"hi")), (1002, 1002));
+        assert_eq!(close(masked(0x83, b"hi")), (1003, 1003));
+        assert_eq!(close(masked(0x81, &[0xFF, 0xFE])), (1007, 1007));
+        assert_eq!(close(masked(0x88, &1001u16.to_be_bytes())), (1001, 1001));
         let mut huge = masked(0x81, &vec![b'a'; MAX_MESSAGE + 1]);
         huge.truncate(14);
-        assert_eq!(close(huge), 1009);
+        assert_eq!(close(huge), (1009, 1009));
+
+        // Invalid UTF-8 in a fragmented binary message is valid binary, not 1007.
+        let mut bin_frag = masked(0x02, &[0xFF]);
+        bin_frag.extend(masked(0x80, &[0xFE]));
+        let mut framer = WebSocketFramer::default();
+        assert!(matches!(framer.step(&mut bin_frag), Some(Step::Nothing)));
+        assert!(matches!(
+            framer.step(&mut bin_frag),
+            Some(Step::Message {
+                payload,
+                is_binary: true
+            }) if payload == vec![0xFF, 0xFE]
+        ));
     }
 }

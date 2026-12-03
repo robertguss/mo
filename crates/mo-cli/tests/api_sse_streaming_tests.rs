@@ -1118,7 +1118,9 @@ end
 
         let (st2, hdr2, body2) = http_request(port, "POST", "/forged", Some("{}"))?;
         assert_eq!(st2, 200);
-        assert!(!hdr2.to_ascii_lowercase().contains("x-mo-sse-relay"));
+        let hdr2_low = hdr2.to_ascii_lowercase();
+        assert!(!hdr2_low.contains("text/event-stream"), "{hdr2}");
+        assert!(!hdr2_low.contains("transfer-encoding: chunked"), "{hdr2}");
         assert_eq!(body2, "forged-ok");
 
         assert_eq!(

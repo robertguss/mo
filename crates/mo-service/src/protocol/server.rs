@@ -64,6 +64,8 @@ pub trait UpgradeSync: Send + Sync {
     fn begin_quiesce(&self);
     /// Returns the number of API dispatches currently in flight.
     fn in_flight(&self) -> usize;
+    /// Builds and validates the candidate API runtime while dispatch is quiesced.
+    fn prepare_activation(&self) -> Result<(), String>;
     /// Atomically activates the staged generation and unblocks waiting dispatches.
     fn commit(&self);
     /// Discards any staged generation and unblocks waiting dispatches without swapping.
@@ -2606,31 +2608,47 @@ impl ProtocolServer {
                                     );
                                 }
                                 Ok(prepared) => {
-                                    match self.service.store_mut().activate(&activation) {
-                                        ActivationStatus::Activated => {
-                                            self.service.finish_swap(prepared);
-                                            // Clear pinned exports across image swap (`protocol-upgrade.c:584`).
-                                            self.state_export = None;
-                                            self.failure_export = None;
-                                            // Rebuild cached MCP catalogs for the new program!
-                                            if let Ok((ch, dty, dval, cp, ca)) = prepare_catalogs(
-                                                &self.protocol,
-                                                &self.fns,
-                                                self.service.image(),
-                                                self.service.service_index(),
-                                            ) {
-                                                self._catalog_heap = ch;
-                                                self.descriptor_ty = dty;
-                                                self.descriptor_val = dval;
-                                                self.catalog_json_primary = cp;
-                                                self.catalog_json_admin = ca;
-                                            }
-                                            activated_prog = Some(cand_img.program.clone());
-                                            if let Some(guard) = quiesce_guard {
-                                                guard.commit();
-                                            }
-                                            let elapsed = now_us.saturating_sub(self.started_us);
-                                            self.service.push_event_summary(ServiceEventSummary {
+                                    let api_ready = upgrade_sync
+                                        .as_ref()
+                                        .map_or(Ok(()), |sync| sync.prepare_activation());
+                                    if let Err(reason) = api_ready {
+                                        report.activated = false;
+                                        report.refuse(
+                                            ErrorCode::UpgradeSourceMismatch as u16,
+                                            "api",
+                                            format!(
+                                                "api generation hot-swap refused upgrade: {reason}"
+                                            ),
+                                        );
+                                    } else {
+                                        match self.service.store_mut().activate(&activation) {
+                                            ActivationStatus::Activated => {
+                                                self.service.finish_swap(prepared);
+                                                // Clear pinned exports across image swap (`protocol-upgrade.c:584`).
+                                                self.state_export = None;
+                                                self.failure_export = None;
+                                                // Rebuild cached MCP catalogs for the new program!
+                                                if let Ok((ch, dty, dval, cp, ca)) =
+                                                    prepare_catalogs(
+                                                        &self.protocol,
+                                                        &self.fns,
+                                                        self.service.image(),
+                                                        self.service.service_index(),
+                                                    )
+                                                {
+                                                    self._catalog_heap = ch;
+                                                    self.descriptor_ty = dty;
+                                                    self.descriptor_val = dval;
+                                                    self.catalog_json_primary = cp;
+                                                    self.catalog_json_admin = ca;
+                                                }
+                                                activated_prog = Some(cand_img.program.clone());
+                                                if let Some(guard) = quiesce_guard {
+                                                    guard.commit();
+                                                }
+                                                let elapsed =
+                                                    now_us.saturating_sub(self.started_us);
+                                                self.service.push_event_summary(ServiceEventSummary {
                                             number: 0,
                                             kind: "upgrade",
                                             reason: format!(
@@ -2645,23 +2663,24 @@ impl ProtocolServer {
                                             record_id: 0,
                                             record_unavailable: String::new(),
                                         });
-                                            self.broadcast_list_changed();
-                                        }
-                                        ActivationStatus::Refused => {
-                                            report.activated = false;
-                                            report.refuse(
-                                                ErrorCode::UpgradeSourceMismatch as u16,
-                                                "store",
-                                                "store refused activation transaction",
-                                            );
-                                        }
-                                        ActivationStatus::Unsafe => {
-                                            report.activated = false;
-                                            report.refuse(
-                                                ErrorCode::UpgradeSourceMismatch as u16,
-                                                "store",
-                                                "store activation commit outcome is uncertain",
-                                            );
+                                                self.broadcast_list_changed();
+                                            }
+                                            ActivationStatus::Refused => {
+                                                report.activated = false;
+                                                report.refuse(
+                                                    ErrorCode::UpgradeSourceMismatch as u16,
+                                                    "store",
+                                                    "store refused activation transaction",
+                                                );
+                                            }
+                                            ActivationStatus::Unsafe => {
+                                                report.activated = false;
+                                                report.refuse(
+                                                    ErrorCode::UpgradeSourceMismatch as u16,
+                                                    "store",
+                                                    "store activation commit outcome is uncertain",
+                                                );
+                                            }
                                         }
                                     }
                                 }
