@@ -1484,29 +1484,8 @@ fn finish_api_trace(
         .map(|d| d.as_micros() as u64)
         .unwrap_or(0);
     if let Some(dir) = &pool.record_dir {
-        use std::os::unix::fs::OpenOptionsExt;
-
         let final_path = dir.join(format!("req-{id}-{status}.motrace"));
-        let tmp_path = dir.join(format!(".req-{id}-{status}.motrace.tmp"));
-        let _ = std::fs::remove_file(&tmp_path);
-        let prev_mask = rustix::process::umask(rustix::fs::Mode::from_bits_truncate(0o077));
-        let opened = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-            .open(&tmp_path);
-        let _ = rustix::process::umask(prev_mask);
-        if let Ok(mut file) = opened {
-            let _ = rustix::fs::fchmod(&file, rustix::fs::Mode::from_bits_truncate(0o600));
-            if std::io::Write::write_all(&mut file, &bytes).is_ok() {
-                drop(file);
-                let _ = std::fs::rename(&tmp_path, &final_path);
-            } else {
-                drop(file);
-                let _ = std::fs::remove_file(&tmp_path);
-            }
-        }
+        let _ = mo_host::trace_file::write_recording(&final_path, &bytes);
     }
     let entry = RecentTraceEntry {
         id,
@@ -1775,10 +1754,8 @@ fn dispatch_vm_request(
             continue;
         }
         if name.eq_ignore_ascii_case(SSE_RELAY_HEADER) {
-            if let Some(spec) = parse_relay_header(val)
-                && proc
-                    .host()
-                    .is_sse_relay_authorized(&spec.target.host, spec.target.port)
+            if proc.host().is_sse_relay_authorized(val)
+                && let Some(spec) = parse_relay_header(val)
             {
                 relay_spec = Some(spec);
             }
