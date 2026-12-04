@@ -365,6 +365,7 @@ E := (lit L)
    | (if_ E E E)
    | (prim P (E*))
    | (stop S)
+   | (stopExpr E)
    | (fail E)
    | (join S ((S T)*) E E)
    | (jump S (E*))
@@ -498,11 +499,11 @@ Each name in the following table means a **nullary S-expression**, e.g.
 | `BigOp` | `add sub mul div rem neg abs min max pow floorDiv floorMod toInt toText` |
 | `ByteOp` | `toInt toText` |
 | `DecOp` | `add sub mul div rem neg abs min max floor ceil round toInt toText toFixed toFloat` |
-| `FloatOp` | `add sub mul div rem neg abs sqrt floor ceil round isNan isInfinite toDecimal toText sin cos tan asin acos atan2 exp ln log10 pow` |
+| `FloatOp` | `add sub mul div rem neg abs sqrt floor ceil round isNan isInfinite toDecimal toText sin cos tan asin acos atan2 exp ln log10 pow min max toInt` |
 | `Base` | `int bigInt byte decimal float bool char text bytes time duration` |
 | `CmpOp` | `lt le gt ge` |
 | `CharOp` | `code isDigit isLetter isWhiteSpace lower upper toText quoted` |
-| `TextOp` | `concat byteCount charCount isEmpty chars fromChars lines words split trim trimStart trimEnd startsWith endsWith contains dropPrefix dropSuffix replace repeat padLeft padRight lower upper toInt toDecimal toFloat join bytes quoted` |
+| `TextOp` | `concat byteCount charCount isEmpty chars fromChars lines words split trim trimStart trimEnd startsWith endsWith contains dropPrefix dropSuffix replace repeat padLeft padRight lower upper toInt toDecimal toFloat join bytes quoted find rfind splitOnce rsplitOnce slice toBig` |
 | `BytesOp` | `size get decodeUtf8 slice join toHex fromHex toBase64url fromBase64url empty zeroed fromList toList fromU16Be fromU32Be fromI64Be u16BeAt u32BeAt i64BeAt isEmpty compareSliceAt` |
 | `UnicodeOp` | `graphemes displayWidth normalizeNfc lowercase uppercase letter digit` |
 | `CryptoOp` | `sha256 hmacSha256 constantTimeEq sealRaw openRaw hashPasswordRaw verifyPassword hmacSha1 verifySignatureRaw` |

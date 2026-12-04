@@ -686,6 +686,10 @@ impl<'a> Lowering<'a> {
         self.alloc_expr(Expr::Stop(s))
     }
 
+    pub(crate) fn expr_stop_expr(&mut self, reason: ExprId) -> LowerResult<ExprId> {
+        self.alloc_expr(Expr::StopExpr(reason))
+    }
+
     pub(crate) fn expr_tuple(&mut self, items: Vec<ExprId>) -> LowerResult<ExprId> {
         self.charge_alloc(items.len(), 8, 8)?;
         self.alloc_expr(Expr::Tuple(items))
@@ -772,7 +776,9 @@ impl<'a> Lowering<'a> {
             | Expr::Con { args, .. }
             | Expr::Prim { args, .. }
             | Expr::Jump { args, .. } => args.get(at).copied(),
-            Expr::Proj { expr: inner, .. } | Expr::Fail(inner) => (at == 0).then_some(*inner),
+            Expr::Proj { expr: inner, .. } | Expr::StopExpr(inner) | Expr::Fail(inner) => {
+                (at == 0).then_some(*inner)
+            }
             Expr::Case { expr: scrut, arms } => {
                 if at == 0 {
                     Some(*scrut)

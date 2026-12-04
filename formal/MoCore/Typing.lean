@@ -64,6 +64,9 @@ inductive Typing (P : Program) (scope : Nat) (spec : Bool) : Ctx → JCtx → Ex
       TypingArgs P scope spec Γ args p.sig.1 → Typing P scope spec Γ Δ (.prim p args) p.sig.2
   /-- `stop` fits wherever a value is expected (reference 8.4). -/
   | stop {Γ Δ r τ} : Typing P scope spec Γ Δ (.stop r) τ
+  /-- Dynamic `stop` evaluates a `Text` reason and fits any expected type. -/
+  | stopExpr {Γ Δ reason τ} : Typing P scope spec Γ [] reason .text →
+      Typing P scope spec Γ Δ (.stopExpr reason) τ
   /-- Failure never returns, but its detail must be Text. -/
   | fail {Γ Δ detail τ} : spec = true → Typing P scope spec Γ [] detail .text →
       Typing P scope spec Γ Δ (.fail detail) τ

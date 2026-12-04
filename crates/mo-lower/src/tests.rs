@@ -43,27 +43,34 @@ impl Drop for TempDir {
     }
 }
 
-fn check_and_lower(source: &str, with_lib: bool, tests_mode: bool) -> (Option<String>, DiagBag) {
-    let mut sources = SourceMap::new();
-    let mut diags = DiagBag::new();
-    let _tmp_guard;
-    let modules = if with_lib {
+fn load_test_program(
+    sources: &mut SourceMap,
+    source: &str,
+    with_lib: bool,
+    diags: &mut DiagBag,
+) -> (Option<mo_check::ModuleSet>, Option<TempDir>) {
+    if with_lib {
         let tmp = TempDir::new("lib");
         let path = tmp.write("main.mo", source);
-        _tmp_guard = Some(tmp);
         let options = LoadOptions {
             library: LibraryMode::default_embedded(),
             ..LoadOptions::default()
         };
         let path_str = path.to_string_lossy().into_owned();
-        load_program(&mut sources, &path_str, &options, &mut diags)
+        let modules = load_program(sources, &path_str, &options, diags);
+        (modules, Some(tmp))
     } else {
-        _tmp_guard = None;
         let _ = sources
             .add_bytes(b"main.mo".to_vec(), source.as_bytes().to_vec())
             .expect("add source");
-        load_program_sources(&mut sources, None, &mut diags)
-    };
+        (load_program_sources(sources, None, diags), None)
+    }
+}
+
+fn check_and_lower(source: &str, with_lib: bool, tests_mode: bool) -> (Option<String>, DiagBag) {
+    let mut sources = SourceMap::new();
+    let mut diags = DiagBag::new();
+    let (modules, _tmp_guard) = load_test_program(&mut sources, source, with_lib, &mut diags);
     let Some(modules) = modules else {
         return (None, diags);
     };
@@ -89,13 +96,11 @@ fn check_and_lower(source: &str, with_lib: bool, tests_mode: bool) -> (Option<St
     (Some(printed), diags)
 }
 
-fn check_lower_compile_and_run(source: &str) -> i64 {
+fn check_lower_compile_and_run_with_lib(source: &str, with_lib: bool) -> i64 {
     let mut sources = SourceMap::new();
     let mut diags = DiagBag::new();
-    let _ = sources
-        .add_bytes(b"main.mo".to_vec(), source.as_bytes().to_vec())
-        .expect("add source");
-    let modules = load_program_sources(&mut sources, None, &mut diags).expect("load");
+    let (modules, _tmp_guard) = load_test_program(&mut sources, source, with_lib, &mut diags);
+    let modules = modules.expect("load");
     let checked = check_program(Some(&sources), modules, &mut diags).expect("check");
     let lowered = lower_services(&checked, Some(&sources), &mut diags).expect("lower");
     let bytes = mo_codegen::compile(&lowered.arena, &lowered.program, &mut diags).expect("compile");
@@ -116,6 +121,10 @@ fn check_lower_compile_and_run(source: &str) -> i64 {
         }
     };
     returned.expect("VM did not return")
+}
+
+fn check_lower_compile_and_run(source: &str) -> i64 {
+    check_lower_compile_and_run_with_lib(source, false)
 }
 
 #[test]
@@ -476,4 +485,226 @@ end
     assert!(core.is_some() && !diags.has_any(), "{:?}", diags.items());
     let exit_code = check_lower_compile_and_run(src);
     assert_eq!(exit_code, 30);
+}
+
+#[test]
+fn lowers_json_wire_names_omit_none_and_bytes() {
+    let src = r#"module Main
+
+use Json
+
+struct Patch
+  kind: Text as "type"
+  bio: Option(Text)
+  data: Bytes as "raw"
+end
+
+enum Msg
+  Ping as "PING"
+  Data(item_id: Text as "itemID", note: Option(Text)) as "data_msg"
+end
+
+fn main() : Int
+  b = Bytes.from_hex("0102ff") or stop "hex"
+  p = Patch(kind: "add", bio: None, data: b)
+  encoded = Json.encode(p)
+  if encoded != "{\"type\":\"add\",\"raw\":\"AQL_\"}"
+    return 1
+  end
+  if Json.decode_strict[Patch](encoded) != Ok(p)
+    return 2
+  end
+  if Json.encode(Ping) != "\"PING\""
+    return 3
+  end
+  m = Data(item_id: "x", note: None)
+  if Json.encode(m) != "{\"data_msg\":{\"itemID\":\"x\"}}"
+    return 4
+  end
+  if Json.decode_strict[Msg](Json.encode(m)) != Ok(m)
+    return 5
+  end
+  0
+end
+"#;
+    let (core, diags) = check_and_lower(src, true, false);
+    assert!(core.is_some() && !diags.has_any(), "{:?}", diags.items());
+    assert_eq!(check_lower_compile_and_run_with_lib(src, true), 0);
+}
+
+#[test]
+fn lowers_scientific_floats_and_byte_literals_in_exprs_and_patterns() {
+    let src = r#"module Main
+
+fn classify(b: Byte) : Int
+  case b
+    b'a': 10
+    b'\n': 20
+    b'\r': 30
+    b'\t': 40
+    b'\\': 50
+    b'\'': 60
+    b'\0': 70
+    b'\xFF': 80
+    _: 0
+  end
+end
+
+fn main() : Int
+  f1 = 1e-6
+  f2 = 6.022e23
+  f3 = 1_000.5E+3
+  f4 = -1e-6
+  return 1 if f1 + f4 != 0.0
+  return 2 if f3 != 1000500.0
+  return 3 if not (f2 > 6.0e23)
+  sum = classify(97) + classify(10) + classify(13) + classify(9) + classify(b'\\') + classify(b'\'') + classify(0) + classify(255)
+  return 4 if sum != 360
+  0
+end
+"#;
+    let (core, diags) = check_and_lower(src, false, false);
+    assert!(core.is_some() && !diags.has_any(), "{:?}", diags.items());
+    assert_eq!(check_lower_compile_and_run(src), 0);
+}
+
+fn check_lower_compile_and_run_stop(source: &str) -> Result<i64, String> {
+    let mut sources = SourceMap::new();
+    let mut diags = DiagBag::new();
+    let (modules, _tmp_guard) = load_test_program(&mut sources, source, false, &mut diags);
+    let modules = modules.expect("load");
+    let checked = check_program(Some(&sources), modules, &mut diags).expect("check");
+    let lowered = lower_services(&checked, Some(&sources), &mut diags).expect("lower");
+    let bytes = mo_codegen::compile(&lowered.arena, &lowered.program, &mut diags).expect("compile");
+    assert!(!diags.has_any(), "unexpected diags: {:?}", diags.items());
+    let file = mo_bytecode::load(&bytes).expect("bytecode verifies");
+    let image = mo_vm::Image::init(file, mo_vm::Limits::default()).expect("image init");
+    let entry = image.find_main_entry().expect("main entry");
+    let mut process = mo_vm::Process::new(
+        &image,
+        mo_vm::Limits::default(),
+        mo_host::HostContext::stdio(Vec::new(), Vec::new()),
+    );
+    match process.call(entry, Vec::new()) {
+        mo_vm::Outcome::Returned(value) => Ok(value.as_int()),
+        mo_vm::Outcome::Failed(defect) | mo_vm::Outcome::Stopped(defect) => {
+            Err(mo_vm::render_defect(image.file(), &defect))
+        }
+    }
+}
+
+#[test]
+fn lowers_dynamic_stop_and_literal_stop() {
+    let src_interp = r#"module Main
+
+fn main() : Int
+  x = 42
+  if false
+    stop "fixed"
+  end
+  stop "id=#{x}"
+end
+"#;
+    let (core, diags) = check_and_lower(src_interp, false, false);
+    assert!(!diags.has_any(), "{:?}", diags.items());
+    let core_text = core.expect("core text");
+    assert!(core_text.contains("(stop \"fixed\")"), "{core_text}");
+    assert!(core_text.contains("(stopExpr "), "{core_text}");
+    let err = check_lower_compile_and_run_stop(src_interp).unwrap_err();
+    assert!(err.contains("detail: id=42"), "{err}");
+
+    let src_opt = r#"module Main
+
+fn main() : Int
+  var opt: Option(Int) = None
+  msg = "opt missing #{7}"
+  v = opt or stop msg
+  v
+end
+"#;
+    let err = check_lower_compile_and_run_stop(src_opt).unwrap_err();
+    assert!(err.contains("detail: opt missing 7"), "{err}");
+
+    let src_res = r#"module Main
+
+fn main() : Int
+  var res: Result(Int, Text) = Error("bad")
+  tag = "failed"
+  v = res or stop "res #{tag}"
+  v
+end
+"#;
+    let err = check_lower_compile_and_run_stop(src_res).unwrap_err();
+    assert!(err.contains("detail: res failed"), "{err}");
+
+    let src_guarded = r#"module Main
+
+fn check(bad: Bool, msg: Text) : Int
+  if bad
+    stop msg
+  else
+    0
+  end
+end
+
+fn main() : Int
+  if check(false, "ignored") != 0
+    return 1
+  end
+  check(true, "guarded")
+end
+"#;
+    let err = check_lower_compile_and_run_stop(src_guarded).unwrap_err();
+    assert!(err.contains("detail: guarded"), "{err}");
+}
+
+#[test]
+fn runs_constant_dispatch_table_above_referenced_constant_and_customizer() {
+    let src = r##"module Main
+
+use Json
+
+handlers = [("ping", handle_ping)]
+
+fn handle_ping(name: Text) : Text
+  "#{name}#{footer}"
+end
+
+footer = "---"
+
+struct Tagged
+  label: Text
+end
+
+fn to_json(t: Tagged) : Json
+  Json.String("#{t.label}#{footer}")
+end
+
+fn to_text(t: Tagged) : Text
+  "#{t.label}#{footer}"
+end
+
+fn format_tag(t: Tagged) : Text
+  t.to_text
+end
+
+fn encode_tag(t: Tagged) : Text
+  Json.encode(t)
+end
+
+formatter = format_tag
+encoder = encode_tag
+
+fn main() : Int
+  ping = handlers.first.map(fn(p) p.1("ok") end) or ""
+  return 1 if ping != "ok---"
+  t = Tagged(label: "tag")
+  return 2 if formatter(t) != "tag---"
+  return 3 if encoder(t) != "\"tag---\""
+  0
+end
+"##;
+    let (core, diags) = check_and_lower(src, true, false);
+    assert!(core.is_some() && !diags.has_any(), "{:?}", diags.items());
+    assert_eq!(check_lower_compile_and_run_with_lib(src, true), 0);
 }

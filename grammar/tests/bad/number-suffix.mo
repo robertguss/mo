@@ -1,2 +1,2 @@
-# error: Mo has no number suffixes or exponents
+# error: Mo has no number suffixes
 x = 10ms

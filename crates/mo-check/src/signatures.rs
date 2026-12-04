@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 
 use mo_base::{DiagBag, Diagnostic, Label, SourceMap, Span};
 use mo_def::limits::{
-    MO_LIMIT_NESTING_DEPTH, MO_LIMIT_PARAMETERS, MO_LIMIT_PROGRAM_CHECK_WORK,
+    MO_LIMIT_FILE_SIZE, MO_LIMIT_NESTING_DEPTH, MO_LIMIT_PARAMETERS, MO_LIMIT_PROGRAM_CHECK_WORK,
     MO_LIMIT_SOURCE_TYPE_DEPTH, MO_LIMIT_TYPE_PARAMETERS,
 };
 use mo_def::{ErrorCode, HOSTOPS, PRIMS};
@@ -39,11 +39,21 @@ pub struct FieldSignature {
     pub name: Option<String>,
     pub name_node: Option<NodeId>,
     pub name_span: Option<Span>,
+    /// Optional explicit wire name declared with `as "..."`.
+    pub wire_name: Option<String>,
     pub annotation: NodeId,
     pub annotation_span: Span,
     pub ty: TypeId,
     /// Zero-based declaration order index.
     pub index: u32,
+}
+
+impl FieldSignature {
+    /// Returns the explicit wire name if set, otherwise the source field name.
+    #[must_use]
+    pub fn wire_key(&self) -> Option<&str> {
+        self.wire_name.as_deref().or(self.name.as_deref())
+    }
 }
 
 /// Prepared signature of one `struct` or `enum` case (`struct mo_data_signature`).
@@ -52,6 +62,8 @@ pub struct DataSignature {
     pub symbol: SymRef,
     pub ty: TypeId,
     pub parameters: Option<NodeId>,
+    /// Optional explicit wire name declared on an enum case with `as "..."`.
+    pub wire_name: Option<String>,
     /// Fields sorted by `(name, index)` for binary search (or single unnamed payload).
     pub fields: Vec<FieldSignature>,
     /// Maps declaration index `0..fields.len()` to the sorted position inside `fields`.
@@ -62,6 +74,12 @@ pub struct DataSignature {
 }
 
 impl DataSignature {
+    /// Returns the explicit wire name for this case if set, otherwise `case_name`.
+    #[must_use]
+    pub fn effective_case_wire<'a>(&'a self, case_name: &'a str) -> &'a str {
+        self.wire_name.as_deref().unwrap_or(case_name)
+    }
+
     #[must_use]
     pub fn field_by_index(&self, index: usize) -> &FieldSignature {
         &self.fields[self.by_index[index]]
@@ -1880,6 +1898,55 @@ impl<'a, 'd> Preparation<'a, 'd> {
         )
     }
 
+    fn decode_wire_name(
+        &mut self,
+        tree: &SyntaxTree,
+        wire_nid: Option<NodeId>,
+        empty_code: ErrorCode,
+    ) -> Result<Option<(String, Span)>, ()> {
+        struct WireNameBudget;
+
+        impl crate::map_keys::MapKeyBudget for WireNameBudget {
+            fn charge_work(&mut self, _amount: usize) -> bool {
+                true
+            }
+
+            fn charge_bytes(&mut self, bytes: usize) -> bool {
+                bytes as u64 <= MO_LIMIT_FILE_SIZE
+            }
+        }
+
+        let Some(wnid) = wire_nid else {
+            return Ok(None);
+        };
+        let span = tree.node(wnid).span;
+        let mut budget = WireNameBudget;
+        let Some(key) = crate::map_keys::canonicalize_map_literal_key(&mut budget, tree, wnid)
+        else {
+            let _ = self.problem(
+                empty_code,
+                span,
+                "wire name must be a valid plain text literal",
+                Some("Write `as \"wire_name\"` with a non-empty, non-interpolated string literal."),
+            );
+            return Err(());
+        };
+        debug_assert_eq!(key.category, crate::map_keys::MapKeyCategory::Text);
+        let Ok(text) = String::from_utf8(key.bytes) else {
+            return Err(());
+        };
+        if text.is_empty() {
+            let _ = self.problem(
+                empty_code,
+                span,
+                "a wire name cannot be empty",
+                Some("Use a non-empty wire name such as `as \"type\"`."),
+            );
+            return Err(());
+        }
+        Ok(Some((text, span)))
+    }
+
     fn data_signature(&mut self, sym_ref: SymRef) -> Option<DataSignature> {
         let sym = self.interfaces.symbol(sym_ref);
         let owner_ref = match sym.owner {
@@ -1919,6 +1986,22 @@ impl<'a, 'd> Preparation<'a, 'd> {
         } else {
             1
         };
+        let empty_code = if sym.decl_kind == SyntaxKind::Struct {
+            ErrorCode::SourceStruct
+        } else {
+            ErrorCode::SourceEnum
+        };
+        let case_wire = if sym.decl_kind == SyntaxKind::CaseDecl {
+            self.decode_wire_name(
+                tree,
+                sym_decl.children.get(2).copied().flatten(),
+                ErrorCode::SourceEnum,
+            )
+            .ok()?
+            .map(|(text, _)| text)
+        } else {
+            None
+        };
         let fields_nid = sym_decl.children.get(fields_slot).copied().flatten();
         let unnamed = fields_nid.is_some_and(|f| tree.node(f).kind == SyntaxKind::Type);
         let count = match fields_nid {
@@ -1928,17 +2011,24 @@ impl<'a, 'd> Preparation<'a, 'd> {
         };
 
         let mut items = Vec::with_capacity(count);
+        let mut wire_spans = Vec::with_capacity(count);
         for i in 0..count {
             let fields_root = fields_nid?;
-            let (name_nid, ann_nid) = if unnamed {
-                (None, fields_root)
+            let (name_nid, ann_nid, wire_nid) = if unnamed {
+                (None, fields_root, None)
             } else {
                 let field_nid = tree.node(fields_root).children[i]?;
                 let field_node = tree.node(field_nid);
                 (
                     field_node.children.first().copied().flatten(),
                     field_node.children.get(1).copied().flatten()?,
+                    field_node.children.get(2).copied().flatten(),
                 )
+            };
+            let (wire_name, wire_span) = match self.decode_wire_name(tree, wire_nid, empty_code) {
+                Ok(Some((w, s))) => (Some(w), Some(s)),
+                Ok(None) => (None, None),
+                Err(()) => return None,
             };
             let field_ty = self.resolve(tree, Some(ann_nid))?;
             if let Some(nn) = name_nid
@@ -1949,10 +2039,12 @@ impl<'a, 'd> Preparation<'a, 'd> {
             let name = name_nid
                 .map(|nn| String::from_utf8_lossy(tree.node_text(nn).unwrap_or(b"")).into_owned());
             let name_span = name_nid.map(|nn| tree.node(nn).span);
+            wire_spans.push(wire_span);
             items.push(FieldSignature {
                 name,
                 name_node: name_nid,
                 name_span,
+                wire_name,
                 annotation: ann_nid,
                 annotation_span: tree.node(ann_nid).span,
                 ty: field_ty,
@@ -1981,6 +2073,31 @@ impl<'a, 'd> Preparation<'a, 'd> {
                     return None;
                 }
             }
+            let mut wire_entries: Vec<(&str, Span, u32)> = Vec::with_capacity(items.len());
+            for item in &items {
+                if let Some(key) = item.wire_key() {
+                    let span = wire_spans[item.index as usize]
+                        .or(item.name_span)
+                        .unwrap_or(item.annotation_span);
+                    wire_entries.push((key, span, item.index));
+                }
+            }
+            wire_entries.sort_by(|a, b| {
+                a.0.as_bytes()
+                    .cmp(b.0.as_bytes())
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            for i in 1..wire_entries.len() {
+                if wire_entries[i - 1].0 == wire_entries[i].0 {
+                    let _ = self.problem(
+                        ErrorCode::FieldRepeated,
+                        wire_entries[i].1,
+                        "a record or case maps two fields to the same wire name",
+                        Some("Give every field in a struct or case a distinct wire name (reference 4)."),
+                    );
+                    return None;
+                }
+            }
         }
 
         let mut by_index = vec![0usize; count];
@@ -1992,6 +2109,7 @@ impl<'a, 'd> Preparation<'a, 'd> {
             symbol: sym_ref,
             ty: data_ty,
             parameters: parameters_nid,
+            wire_name: case_wire,
             fields: items,
             by_index,
             hash_parameters: 0,
@@ -2543,6 +2661,59 @@ pub fn prepare_available_signatures(
             if let Some(data_sig) = p.data_signature(sym_ref) {
                 p.signatures.data.push(data_sig);
             } else {
+                if is_fatal_signature_failure(p.diags) {
+                    p.diags.sort();
+                    return None;
+                }
+                p.failed = false;
+                p.signatures.recovering = true;
+            }
+        }
+    }
+
+    // Check that cases within each enum map to distinct effective wire names.
+    for (m, scope) in interfaces.scopes.iter().enumerate() {
+        let tree = &set.module(ModuleId(m as u32)).syntax.tree;
+        for sym in &scope.symbols {
+            if sym.decl_kind != SyntaxKind::Enum {
+                continue;
+            }
+            let mut entries: Vec<(String, Span, usize)> = Vec::with_capacity(sym.cases.len());
+            for (order, &case_idx) in sym.cases.iter().enumerate() {
+                let case_ref = SymRef::new(ModuleId(m as u32), case_idx);
+                let Some((_, data_sig)) = p.signatures.data_signature_by_symbol(case_ref) else {
+                    continue;
+                };
+                let case_sym = scope.symbol(case_idx);
+                let span = tree
+                    .node(case_sym.declaration)
+                    .children
+                    .get(2)
+                    .copied()
+                    .flatten()
+                    .map_or(case_sym.name_span, |w| tree.node(w).span);
+                entries.push((
+                    data_sig.effective_case_wire(&case_sym.name).to_owned(),
+                    span,
+                    order,
+                ));
+            }
+            entries.sort_by(|a, b| {
+                a.0.as_bytes()
+                    .cmp(b.0.as_bytes())
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            let dup_span = entries
+                .windows(2)
+                .find(|w| w[0].0 == w[1].0)
+                .map(|w| w[1].1);
+            if let Some(span) = dup_span {
+                let _ = p.problem(
+                    ErrorCode::CaseClash,
+                    span,
+                    "two cases in an enum map to the same wire name",
+                    Some("Give every case in an enum a distinct wire name (reference 4.2)."),
+                );
                 if is_fatal_signature_failure(p.diags) {
                     p.diags.sort();
                     return None;

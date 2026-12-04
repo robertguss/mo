@@ -4,7 +4,7 @@ Mo evolves through concrete engineering milestones backed by real programs and v
 
 For the canonical multi-phase engineering roadmap toward Mo 1.0 (Phases 0–4, architectural convergence decisions, Public Beta Gate 1, and Mo 1.0 Gate 2), see [Master Roadmap to Mo 1.0](design/roadmap-to-1.0.md).
 
-## Shipped (`v0.6.1`, pure safe Rust)
+## Shipped (`v0.8.0`, pure safe Rust)
 
 Everything below is implemented and tested on `main`:
 
@@ -21,8 +21,8 @@ Everything below is implemented and tested on `main`:
 
 See [Master Roadmap to Mo 1.0](design/roadmap-to-1.0.md) for full details and per-phase exit gates:
 
-- **Phase 0 (`v0.7.0` — Security, Pruning & Spec Truth-Sync):** Close remaining capability/inspector security gaps, remove specialized quantized dot primitives, feature-gate desktop OS windowing behind `experimental-gui`, consolidate CLI surface (`22` → `20` commands), repair performance benchmarks, and enforce bidirectional reference conformance.
-- **Phase 1 (`v0.8.0` — Runtime Unification & Language Freeze):** Unify `service`, `actor`, and `durable actor` on one durable store, move MCP into `api`, add package-scoped module namespaces + MVS, extract `arvo` into a first-party `mo.toml` package, and freeze Mo 1.0 surface syntax.
+- **Phase 0 (`v0.7.0` — Shipped):** Closed remaining capability/inspector security gaps, removed specialized quantized dot primitives, feature-gated desktop OS windowing behind `experimental-gui`, consolidated CLI surface (`22` → `20` commands), repaired performance benchmarks, and enforced bidirectional reference conformance.
+- **Phase 1 (`v0.8.0` — Shipped):** Unified `service`, `actor`, and `durable actor` on one durable store, moved MCP into `api`, added package-scoped module namespaces + MVS, extracted `arvo` into a first-party `mo.toml` package, and froze the `v0.8` surface syntax (`as "wire_name"`, omit-`None` `Json`, scientific floats, byte literals, dynamic `stop expr`, user abilities, multi-char generics, fallible `main`, scoped capability closures).
 - **Phase 2 (`v0.8.5` — Stdlib Battery Pack & Structured Concurrency):** Zero-allocation `Map`/`Set` cursors, core 1.0 stdlib modules (`Url`, `Path`, `Regex`, `Cli`, `Base64`, `Csv`, `Toml`, `Ndjson`, `Uuid`, `Compress`, `Tz`), per-read `idle_timeout` streaming `Http` & `WebSocket` client, and deterministic `Task.all`/`Task.race`.
 - **Phase 3 (`v0.9.0` — Public Beta Gate):** Content-addressed incremental compiler, full `mo lsp` in VS Code & Zed, slimmed Quickstart `mo guide` + `mo doc`, checkpointed $O(1)$ `mo rewind` v2, and Public Beta launch.
 - **Phase 4 (`v1.0.0` — Native Speed, Sandbox Parity & 1.0 Launch):** RRB-Vector/HAMT collections, Cranelift JIT/AOT native backend + self-contained `mo build`, macOS/Windows OS confinement parity, published agent benchmark comparison, and **Mo 1.0.0** release.

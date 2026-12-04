@@ -555,7 +555,7 @@ class Run:
             if result.get('isError', False):
                 self.fail(f'list answered {page}')
             jobs += page['jobs']
-            if page['next'] is None:
+            if page.get('next') is None:
                 return jobs
             after = page['next']
 

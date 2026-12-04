@@ -6,7 +6,7 @@ namespace MoCore
 partial def exprNodes (e : Expr) : List Expr :=
   e :: (match e with
     | .let_ _ a b | .join _ _ a b => exprNodes a ++ exprNodes b
-    | .lam _ b | .proj b _ | .fail b => exprNodes b
+    | .lam _ b | .proj b _ | .stopExpr b | .fail b => exprNodes b
     | .app f xs => exprNodes f ++ xs.flatMap exprNodes
     | .call _ xs | .tuple xs | .con _ _ xs | .prim _ xs | .jump _ xs => xs.flatMap exprNodes
     | .case_ s arms => exprNodes s ++ arms.flatMap (fun (_, _, b) => exprNodes b)

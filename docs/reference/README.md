@@ -1,4 +1,4 @@
-# Mo Language Reference, v0.1
+# Mo Language Reference, v0.8
 
 **Version 0.1, approved on 12 October 2026.** This is core Mo, the language that later
 versions build services, live upgrades and approved intent on. It is written to
@@ -191,7 +191,7 @@ capped = level.saturating_add(10)  # caps at the largest Int
 
 `BigInt` holds whole numbers of any size, with the same arithmetic: `n.to_big`
 converts to one, and `big.to_int` returns `None` when the value doesn't fit. `Byte` holds 0 to 255,
-for binary data; `n.to_byte` returns an `Option(Byte)`. `Byte` has no
+for binary data, written as decimal or hex integers or byte literals (`b'a'`, `b'\n'`, `b'\r'`, `b'\t'`, `b'\\'`, `b'\''`, `b'\0'`, `b'\xFF'`, usable in expressions and `case` patterns); `n.to_byte` returns an `Option(Byte)`. `Byte` has no
 arithmetic (section 9.2): convert it with `to_int` first.
 
 ### 3.3 Decimal and Float
@@ -206,10 +206,11 @@ left side, as it does for `Int`. A decimal's text form is its shortest exact
 spelling: `15.5`, `3`, `0.001`.
 
 `Float` is a 64-bit IEEE 754 binary floating-point number, for science and
-graphics. A number literal takes the type its context needs: in `x * 0.5`, with
+graphics. A literal with a decimal exponent (`1e-6`, `6.022e23`, `1_000.5E+3`) is
+always a `Float`. Other number literals take the type their context needs: in `x * 0.5`, with
 `x` a `Float`, `0.5` is a `Float`, and in `price * 2`, with `price` a
 `Decimal`, `2` is a `Decimal`. A literal with nothing to decide its type is an
-`Int`, or a `Decimal` if it has a decimal point. Dividing an `Int` by an `Int`
+`Int`, or a `Decimal` if it has a decimal point without an exponent. Dividing an `Int` by an `Int`
 gives an `Int`, so convert first to get a fraction:
 `total.to_decimal / count.to_decimal`. Converting is explicit:
 
@@ -380,9 +381,11 @@ sum = origin.x + origin.y
 ```
 
 When a record is built, its fields are computed in the order they are written
-there, whatever their order in the declaration. There are no optional fields; a
-field that may be missing has an `Option` type. Records have no methods:
-functions in the record's module work on it (section 5.4).
+there, whatever their order in the declaration. A field may add `as "wire_name"`
+(a non-empty plain text literal unique within the `struct`) to rename its JSON
+key and `Sqlite.decode` column name while keeping Mo's `snake_case` field name.
+There are no optional fields; a field that may be missing has an `Option` type.
+Records have no methods: functions in the record's module work on it (section 5.4).
 
 `record with { field: value, ... }` builds a record that is the same except
 for the named fields. It is still a construction of the whole record: the
@@ -418,7 +421,9 @@ end
 ```
 
 A case is built like a record, by naming its fields, or from its one unnamed
-value: `Circle(2.5)`. Types may be generic and recursive:
+value: `Circle(2.5)`. A case or named case field may add `as "wire_name"` (a
+non-empty plain text literal unique among that enum's case wire names or that
+case's field wire names) to override its JSON serialization and decoding key. Types may be generic and recursive:
 
 ```mo
 enum Tree(T)
@@ -865,8 +870,9 @@ rate = case rates.get(currency)
 end
 ```
 
-Reaching a `stop` is a bug: the program stops and reports the reason. The
-reason is fixed text, and `#{...}` in it is an error. A `stop` fits wherever a
+Reaching a `stop` is a bug: the program stops and reports the reason. Its
+operand may be any `Text` expression (fixed text, interpolated text, or a
+computed expression). A `stop` fits wherever a
 value is expected, because control never comes back from it. So does a block
 or arm that ends in `return`: it leaves the function instead of giving a
 value.
@@ -987,21 +993,27 @@ end
 `Json.decode_strict[T](input)` (where `input` is `Text` or `Bytes`),
 `Json.from_json[T](json)`, `Json.from_json_strict[T](json)` and
 `Json.schema[T]()`. `Bool`, `Int`, `Byte`, `Float`, `Text`, `Char`, `Decimal`,
-`BigInt`, `Time`, `Unit`, `Json` and `JsonNumber` have `Json`; `Decimal` and
-`BigInt` encode as exact JSON strings, `Time` as RFC 3339 text, `Byte` as `0`
-to `255`, and `Unit` as `null`. `Bytes`, `Range`, `Duration`, functions,
+`BigInt`, `Bytes`, `Time`, `Unit`, `Json` and `JsonNumber` have `Json`; `Decimal` and
+`BigInt` encode as exact JSON strings and decode from either `Json.String` or
+`Json.Number`, `Bytes` encodes as unpadded `base64url` JSON strings (schema
+`{"type": "string", "contentEncoding": "base64url"}`), `Time` as RFC 3339 text,
+`Byte` as `0` to `255`, and `Unit` as `null`. `Range`, `Duration`, functions,
 capabilities and maps whose keys aren't `Text` don't have `Json`. Tuples,
-`List(T)`, `Set(T)`, `Map(Text, V)`, `Option(T)` (`None` is `null`), records
-and choice types have `Json` whenever all their parts do and no two cases of a
-choice share a `snake_case` JSON tag.
+`List(T)`, `Set(T)`, `Map(Text, V)`, `Option(T)` (`None` is `null` in lists,
+maps, tuples, and at top level), records and choice types have `Json` whenever all
+their parts do and no two cases of a choice share an effective JSON wire name.
 
-A record's JSON form is an object of its fields; a missing field of type
-`Option(T)` decodes as `None`, `decode` and `from_json` ignore unknown object
-fields, and `decode_strict` and `from_json_strict` reject an unknown field with
+A record's JSON form is an object of its fields using each field's `as "wire_name"`
+key (or its field name); a struct or named-case field of type `Option(T)` emits
+its property only when `Some(v)` and omits the key when `None` (matching
+`Json.schema[T]()`), while a missing optional key decodes as `None`. `decode`
+and `from_json` ignore unknown object fields, and `decode_strict` and
+`from_json_strict` reject an unknown field with
 `Mismatch(path: path, message: message)` naming the dotted path. A choice case
-with no fields is its `snake_case` string (`InProgress` is `"in_progress"`), a
-case with one unnamed value is `{"case_name": value}`, and a case with named
-fields is `{"case_name": {...}}`. A type customizes `Json` in its own module
+with no fields is its wire name string (its `as "wire_name"` or `snake_case`
+name, so `InProgress` is `"in_progress"`), a case with one unnamed value is
+`{"case_wire_name": value}`, and a case with named fields is
+`{"case_wire_name": {...}}`. A type customizes `Json` in its own module
 with `fn to_json(x: T) : Json` and `fn from_json(value: Json) : Result(T, Text)`.
 
 ## 10. Modules
@@ -2051,9 +2063,9 @@ to the nearest float), `to_big : BigInt`, `to_byte : Option(Byte)`,
 `minutes`, `hours` and `days : Duration`, also named `second`, `millisecond`,
 `minute`, `hour` and `day` respectively (3.9).
 
-**BigInt**: the arithmetic operators, `abs`, `min(b: BigInt)`, `max(b: BigInt)`,
+**[BigInt](../../lib/big-int.mo)**: the arithmetic operators, `abs`, `min(b: BigInt)`, `max(b: BigInt)`,
 `pow(n: Int)`, `floor_div(b: BigInt)` and `floor_mod(b: BigInt)`, all
-`: BigInt`; `to_int : Option(Int)`, `to_text : Text`. **Byte**:
+`: BigInt`; `to_int : Option(Int)`, `to_text : Text`, `BigInt.parse(text: Text) : Option(BigInt)`. **Byte**:
 `to_int : Int`, `to_text : Text`.
 
 **Decimal**: `abs`, `min(b: Decimal)`, `max(b: Decimal)`, `round(places: Int)`
@@ -2062,9 +2074,13 @@ to the nearest float), `to_big : BigInt`, `to_byte : Option(Byte)`,
 (rounded to the nearest float), `to_fixed(places: Int) : Text` (rounded as
 `round` does), `to_text : Text`. `places` is from 0 to 18.
 
-**Float**: `abs`, `floor`, `ceil`, `round` (ties away from zero), `sqrt`,
+**[Float](../../lib/float.mo)**: `Float.pi`, `Float.infinity`, `Float.nan : Float`, `Float.parse(text: Text) : Option(Float)`;
+`abs`, `floor`, `ceil`, `round` (ties away from zero), `sqrt`,
 `sin`, `cos`, `tan`, `asin`, `acos`, `exp`, `ln` and `log10`, all `: Float`;
-`atan2(x: Float)` and `pow(n: Float) : Float`; `nan?` and `infinite? : Bool`; `to_decimal : Option(Decimal)`:
+`min(b: Float)`, `max(b: Float)` (IEEE 754 `-0.0 < +0.0` and NaN-propagating),
+`atan2(x: Float)` and `pow(n: Float) : Float`; `nan?`, `infinite?` and `finite? : Bool`;
+`to_int : Option(Int)` (`None` unless finite, whole, and strictly within signed 64-bit `Int`),
+`to_decimal : Option(Decimal)`:
 the number the float's text form writes, rounded to 18 places with ties to
 even, so `0.1.to_decimal` is `Some(0.1)`, and `None` for not-a-number, the
 infinities and anything beyond `Decimal`'s range; `to_text : Text`.
@@ -2087,6 +2103,7 @@ is at least 0), `pad_left(width: Int)` and `pad_right(width: Int)`, all
 already as wide, or wider, unchanged, even for a width below 0.
 `ascii_lowercase` and `ascii_uppercase : Text`. `to_int : Option(Int)`: an
 optional `-` and ASCII digits, in the `Int` range, and nothing else.
+`to_big : Option(BigInt)`: an optional `-` and ASCII digits of any size, and nothing else.
 `to_decimal : Option(Decimal)`: an optional `-`, one or more ASCII digits, then
 optionally `.` and 1 to 18 digits, in the `Decimal` range, and nothing else, so
 `"1."` and `".5"` give `None`.
@@ -2591,7 +2608,7 @@ rolling back on `Error` while preserving `work`'s error value, and
 `Sqlite.decode[T](rows: Sqlite.Rows) : Result(List(T), SqliteDecodeError)`,
 `Sqlite.decode_one[T](rows: Sqlite.Rows) : Result(T, SqliteDecodeError)` and
 `Sqlite.decode_optional[T](rows: Sqlite.Rows) : Result(Option(T),
-SqliteDecodeError)` decode SQL columns by field name into a struct `T` whose
+SqliteDecodeError)` decode SQL columns by each field's `as "wire_name"` (or field name) into a struct `T` whose
 fields are `Int`, `Bool` (`0` or `1`), `Float` (`Real` or `Integer`), `Text`,
 `Bytes`, `Decimal`, `Time`, `Date.Date`, `Option(U)` (`Null` gives `None`) or
 any `Json` type decoded from JSON text, reporting `MissingColumn(name: Text)`,
@@ -2764,9 +2781,9 @@ where       = "where" Name ":" Name ("." Name)? ("+" Name ("." Name)?)* ("," Nam
 type        = Name ("." Name)? ("(" type ("," type)* ")")?
             | "(" type ("," type)+ ")"
             | "fn" "(" (type ("," type)*)? ")" (":" type)?
-struct      = "struct" Name ("(" Name ("," Name)* ")")? NL (name ":" type NL)+ "end" NL
+struct      = "struct" Name ("(" Name ("," Name)* ")")? NL (name ":" type ("as" text)? NL)+ "end" NL
 enum        = "enum" Name ("(" Name ("," Name)* ")")? NL (case NL)+ "end" NL
-case        = Name | Name "(" type ")" | Name "(" name ":" type ("," name ":" type)* ")"
+case        = Name ("as" text)? | Name "(" type ")" ("as" text)? | Name "(" name ":" type ("as" text)? ("," name ":" type ("as" text)?)* ")" ("as" text)?
 promise     = "promise" text? ("on" name)? NL (expr NL)+ (("allows" | "forbids") anchor ("," anchor)* NL)* "end" NL
 anchor      = name ":" expr
 examples    = "examples" NL (expr NL)+ "end" NL
@@ -2781,14 +2798,13 @@ block_if    = "if" expr NL statement* ("else" "if" expr NL statement*)* ("else" 
 expr        = "if" expr ":" expr "else" (":" expr | expr)        # one-line if; "else if" chains
             | expr ("implies" | "or" | "and") expr | "not" expr
             | expr ("==" | "!=" | "<" | "<=" | ">" | ">=") expr | expr "is" pattern
-            | expr ".." expr | expr ("+" | "-" | "*" | "/" | "%") expr | ("-" | "try") expr
+            | expr ".." expr | expr ("+" | "-" | "*" | "/" | "%") expr | ("-" | "try" | "stop") expr
             | expr "." (name | Name | digits) | expr "[" type ("," type)* "]" | expr "(" (arg ("," arg)*)? ")" | expr "with" "{" name ":" expr ("," name ":" expr)* ","? "}"
             | literal | name | Name | "(" expr ")" | "(" expr ("," expr)+ ")"
             | "[" (expr ("," expr)*)? "]" | "{" (expr ":" expr ("," expr ":" expr)*)? "}"
             | "case" expr NL arm (arm | statement)* "end"
             | "fn" "(" (name ("," name)*)? ")" (expr | NL statement*) "end"
-            | "stop" text
-literal     = whole | decimal | char | text | "true" | "false"
+literal     = whole | decimal | float | char | byte | text | "true" | "false"
 arg         = expr | name ":" expr
 arm         = (pattern ("|" pattern)* ("if" expr)? | "else") ":" simple? NL
 target      = name ("." name)* | "_" | "(" binding ("," binding)+ ")"
@@ -2816,7 +2832,7 @@ chain; the others do, left to right.
 | 7 | `..` |
 | 8 | `+` `-` |
 | 9 | `*` `/` `%` |
-| 10 | `-` (negation) and `try` |
+| 10 | `-` (negation), `try`, and `stop` |
 | 11 | `.name`, `.0`, `[T]`, and calls |
 
 ## Appendix C. Habits from other languages

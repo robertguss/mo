@@ -29,7 +29,8 @@ def floatOps : List (String × FloatOp) :=
    ("sqrt", .sqrt), ("floor", .floor), ("ceil", .ceil), ("round", .round),
    ("isNan", .isNan), ("isInfinite", .isInfinite), ("toDecimal", .toDecimal), ("toText", .toText),
    ("sin", .sin), ("cos", .cos), ("tan", .tan), ("asin", .asin), ("acos", .acos),
-   ("atan2", .atan2), ("exp", .exp), ("ln", .ln), ("log10", .log10), ("pow", .pow)]
+   ("atan2", .atan2), ("exp", .exp), ("ln", .ln), ("log10", .log10), ("pow", .pow),
+   ("min", .min), ("max", .max), ("toInt", .toInt)]
 def bases : List (String × Base) :=
   [("int", .int), ("bigInt", .bigInt), ("byte", .byte), ("decimal", .decimal),
    ("float", .float), ("bool", .bool), ("char", .char), ("text", .text),
@@ -48,7 +49,7 @@ def textOps : List (String × TextOp) :=
    ("upper", .upper), ("toInt", .toInt), ("toDecimal", .toDecimal), ("toFloat", .toFloat),
    ("join", .join), ("bytes", .bytes), ("quoted", .quoted),
    ("find", .find), ("rfind", .rfind), ("splitOnce", .splitOnce), ("rsplitOnce", .rsplitOnce),
-   ("slice", .slice)]
+   ("slice", .slice), ("toBig", .toBig)]
 def bytesOps : List (String × BytesOp) :=
   [("size", .size), ("get", .get), ("decodeUtf8", .decodeUtf8), ("slice", .slice), ("join", .join),
    ("toHex", .toHex), ("fromHex", .fromHex), ("toBase64url", .toBase64url),

@@ -221,6 +221,9 @@ def evalFloatOp (op : FloatOp) (vs : List Value) (w : World) : Outcome :=
   | .isInfinite, [.float a] => .ok (.bool (f a).isInf) w
   | .toDecimal, [.float a] => .ok (optDecOf (floatToDecimal a)) w
   | .toText, [.float a] => .ok (.text (floatToText (f a))) w
+  | .min, [.float a, .float b] => .ok (.float (floatMin a b)) w
+  | .max, [.float a, .float b] => .ok (.float (floatMax a b)) w
+  | .toInt, [.float a] => .ok (optIntOf (floatToInt a)) w
   | _, _ => wrongArgs "Float primitive"
 
 /-- `<`, `<=`, `>` and `>=` at a base type. -/
@@ -297,6 +300,7 @@ def evalTextOp (op : TextOp) (vs : List Value) (w : World) : Outcome :=
   | .lower, [.text a] => .ok (.text (textLower a)) w
   | .upper, [.text a] => .ok (.text (textUpper a)) w
   | .toInt, [.text a] => .ok (optIntOf (parseIntText a)) w
+  | .toBig, [.text a] => .ok (optOf ((parseBigIntText a).map .bigInt)) w
   | .toDecimal, [.text a] => .ok (optDecOf (parseDecimalText a)) w
   | .toFloat, [.text a] => .ok (optFloat (parseFloatText a)) w
   | .join, [.list xs, .text sep] =>

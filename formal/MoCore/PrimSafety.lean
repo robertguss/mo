@@ -211,6 +211,11 @@ theorem ValTy.optIntOf {o : Option Int} : ValTy P (optIntOf o) (.option .int) :=
   · exact .noneV
   · exact .optInt
 
+theorem ValTy.optBigOf {o : Option Int} : ValTy P (MoCore.optOf (o.map Value.bigInt)) (.option .bigInt) := by
+  refine ValTy.optOf fun _ h => ?_
+  obtain ⟨_, _, rfl⟩ := Option.map_eq_some_iff.mp h
+  exact .bigInt
+
 theorem ValTy.optDecOf {o : Option Int} : ValTy P (optDecOf o) (.option .decimal) := by
   cases o
   · exact .noneV
@@ -348,6 +353,7 @@ theorem floatOp_safe (op : FloatOp) : PrimSafe P (.float op) := by
     | exact .bool
     | exact .text
     | exact .optDecOf
+    | exact .optIntOf
 
 theorem not_safe : PrimSafe P .not := by
   invert_args
@@ -443,6 +449,7 @@ theorem textOp_safe (op : TextOp) : PrimSafe P (.text op) := by
     | exact .texts
     | exact .optText
     | exact .optIntOf
+    | exact .optBigOf
     | exact .optDecOf
     | exact .optFloat
     | exact .textBytes

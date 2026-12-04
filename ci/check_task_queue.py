@@ -119,7 +119,7 @@ class Queue:
         while True:
             page = self.ok('list', filter=ALL_JOBS, after=after, limit=limit)
             jobs += page['jobs']
-            if page['next'] is None:
+            if page.get('next') is None:
                 return jobs
             after = page['next']
 
@@ -245,7 +245,7 @@ def lifecycle(queue):
     assert {key: value for key, value in counted.items() if key != 'now'} == {
         'total': 1, 'ready': 0, 'leased': 0, 'done': 1, 'dead': 0, 'limit': 5000}, counted
     page = queue.ok('list', filter='done', after=0, limit=100)
-    assert sorted(page) == ['jobs', 'next', 'now'] and page['next'] is None, page
+    assert sorted(page) == ['jobs', 'now'] and page.get('next') is None, page
     assert abs(parsed(page['now']) - datetime.datetime.now(datetime.timezone.utc)) < \
         datetime.timedelta(seconds=30), page
 

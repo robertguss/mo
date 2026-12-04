@@ -59,7 +59,8 @@ static struct node *OP(struct node *node, int token) {
 %token START_FILE START_FRAGMENT
 %token NL "end of line"
 %token NAME "name" CAPNAME "capitalized name" UNDERSCORE "_"
-%token INT "whole number" DECIMAL "decimal number" CHAR "character" TEXT "text"
+%token INT "whole number" DECIMAL "decimal number" FLOAT "floating-point number"
+%token CHAR "character" BYTE "byte" TEXT "text"
 %token TEXT_HEAD "text before #{" TEXT_MID "text between interpolations" TEXT_TAIL "text after }"
 %token MODULE "module" EXPOSE "expose" USE "use" FN "fn" STRUCT "struct" ENUM "enum"
 %token VAR "var" IF "if" ELSE "else" CASE "case" FOR "for" IN "in" WHILE "while" WITH "with"
@@ -389,7 +390,8 @@ struct
 
 fields
     : %empty                                { $$ = LEAF(K_LIST_OF, @$); }
-    | fields identifier ":" type NL         { $$ = ADD($1, MK(K_FIELD, @2, $2, $4)); }
+    | fields identifier ":" type opt_wire_name NL
+                                            { struct node *f = MK(K_FIELD, @2, $2, $4); $$ = ADD($1, $5 ? ADD(f, $5) : f); }
     ;
 
 enum
@@ -403,14 +405,21 @@ cases
     ;
 
 case
-    : CAPNAME                               { $$ = MK(K_CASE_DECL, @$, $1, NULL); }
-    | CAPNAME "(" type ")"                  { $$ = MK(K_CASE_DECL, @$, $1, $3); }
-    | CAPNAME "(" named_fields comma ")"    { $$ = MK(K_CASE_DECL, @$, $1, $3); }
+    : CAPNAME opt_wire_name                 { struct node *c = MK(K_CASE_DECL, @$, $1, NULL); $$ = $2 ? ADD(c, $2) : c; }
+    | CAPNAME "(" type ")" opt_wire_name    { struct node *c = MK(K_CASE_DECL, @$, $1, $3); $$ = $5 ? ADD(c, $5) : c; }
+    | CAPNAME "(" named_fields comma ")" opt_wire_name
+                                            { struct node *c = MK(K_CASE_DECL, @$, $1, $3); $$ = $6 ? ADD(c, $6) : c; }
     ;
 
 named_fields
-    : identifier ":" type                   { $$ = MK(K_LIST_OF, @$, MK(K_FIELD, @$, $1, $3)); }
-    | named_fields "," identifier ":" type  { $$ = ADD($1, MK(K_FIELD, @3, $3, $5)); }
+    : identifier ":" type opt_wire_name     { struct node *f = MK(K_FIELD, @$, $1, $3); $$ = MK(K_LIST_OF, @$, $4 ? ADD(f, $4) : f); }
+    | named_fields "," identifier ":" type opt_wire_name
+                                            { struct node *f = MK(K_FIELD, @3, $3, $5); $$ = ADD($1, $6 ? ADD(f, $6) : f); }
+    ;
+
+opt_wire_name
+    : %empty                                { $$ = NULL; }
+    | "as" TEXT                             { $$ = $2; }
     ;
 
 /* Functions */
@@ -661,6 +670,7 @@ unary
     : postfix
     | "-" unary                             { $$ = MK(K_NEGATE, @$, $2); }
     | "try" unary                           { $$ = MK(K_TRY, @$, $2); }
+    | "stop" unary                          { $$ = MK(K_STOP, @$, $2); }
     ;
 
 postfix
@@ -699,7 +709,9 @@ argument
 primary
     : INT
     | DECIMAL
+    | FLOAT
     | CHAR
+    | BYTE
     | text
     | identifier
     | CAPNAME
@@ -717,7 +729,6 @@ primary
     | "{" map_entries comma "}"             { $$ = $2; }
     | case_expr
     | lambda
-    | "stop" TEXT                           { $$ = MK(K_STOP, @$, $2); }
     ;
 
 /* The tuple's elements after its first. */

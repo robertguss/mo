@@ -218,6 +218,29 @@ impl<'a> InferState<'a> {
             return true;
         };
         let node = self.node(node_id);
+        if node.kind == SyntaxKind::Float {
+            let text = self.node_text(node_id);
+            let mut buf = String::with_capacity(text.len());
+            for &b in text {
+                if b != b'_' {
+                    buf.push(char::from(b));
+                }
+            }
+            if buf.parse::<f64>().is_ok_and(f64::is_finite) {
+                return true;
+            }
+            let span = node.span;
+            return self.problem(
+                ErrorCode::LiteralRange,
+                span,
+                "a number literal doesn't fit its type",
+                Some(
+                    "A number literal takes its context's numeric type and must fit that type's \
+                     range (reference 3.3).",
+                ),
+                None,
+            );
+        }
         if !matches!(node.kind, SyntaxKind::Int | SyntaxKind::Decimal) {
             return true;
         }
@@ -736,31 +759,42 @@ impl<'a> InferState<'a> {
             {
                 continue;
             }
-            if self.node(tp.syntax).kind != SyntaxKind::Int || !self.named(tp.ty, "Byte") {
+            let syn_kind = self.node(tp.syntax).kind;
+            if !self.named(tp.ty, "Byte") {
                 continue;
             }
-            let text = self.node_text(tp.syntax);
-            let base: u32 = if text.len() > 2 && text[1] == b'x' {
-                16
-            } else if text.len() > 2 && text[1] == b'b' {
-                2
-            } else {
-                10
-            };
-            let start = if base == 10 { 0usize } else { 2usize };
-            let mut value = 0u32;
-            for &c in &text[start..] {
-                if c == b'_' {
+            let value = if syn_kind == SyntaxKind::Byte {
+                let Some(b) = mo_syntax::decode_byte_literal(self.node_text(tp.syntax)) else {
                     continue;
-                }
-                let digit: u32 = match c {
-                    b'a'..=b'f' => u32::from(c - b'a') + 10,
-                    b'A'..=b'F' => u32::from(c - b'A') + 10,
-                    _ => u32::from(c - b'0'),
                 };
-                debug_assert!(digit < base && value <= (255 - digit) / base);
-                value = value * base + digit;
-            }
+                u32::from(b)
+            } else if syn_kind == SyntaxKind::Int {
+                let text = self.node_text(tp.syntax);
+                let base: u32 = if text.len() > 2 && text[1] == b'x' {
+                    16
+                } else if text.len() > 2 && text[1] == b'b' {
+                    2
+                } else {
+                    10
+                };
+                let start = if base == 10 { 0usize } else { 2usize };
+                let mut value = 0u32;
+                for &c in &text[start..] {
+                    if c == b'_' {
+                        continue;
+                    }
+                    let digit: u32 = match c {
+                        b'a'..=b'f' => u32::from(c - b'a') + 10,
+                        b'A'..=b'F' => u32::from(c - b'A') + 10,
+                        _ => u32::from(c - b'0'),
+                    };
+                    debug_assert!(digit < base && value <= (255 - digit) / base);
+                    value = value * base + digit;
+                }
+                value
+            } else {
+                continue;
+            };
             if !self.charge_arena(16, 1) {
                 return true;
             }

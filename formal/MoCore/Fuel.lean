@@ -182,6 +182,9 @@ theorem evalWithGlobals_agrees_succ {P : Program} :
     | fail detail =>
       simp only [evalWithGlobals] at h ⊢
       exact bind_agrees (ih globals ρ w detail) (fun _ _ _ => rfl) h
+    | stopExpr reason =>
+      simp only [evalWithGlobals] at h ⊢
+      exact bind_agrees (ih globals ρ w reason) (fun _ _ _ => rfl) h
     | join j ps body rest =>
       simp only [evalWithGlobals] at h ⊢
       exact catchJump_agrees (ih globals) (ih globals ρ w rest) h

@@ -81,6 +81,7 @@ fn body_valid(
             | Expr::If { .. }
             | Expr::Prim { .. }
             | Expr::Stop(_)
+            | Expr::StopExpr(_)
             | Expr::Fail(_)
             | Expr::Jump { .. } => 0,
         };
@@ -131,7 +132,7 @@ fn body_valid(
                     stack.push((arg, next_depth));
                 }
             }
-            Expr::Proj { expr: inner, .. } | Expr::Fail(inner) => {
+            Expr::Proj { expr: inner, .. } | Expr::StopExpr(inner) | Expr::Fail(inner) => {
                 stack.push((*inner, next_depth));
             }
             Expr::Case { expr: scrut, arms } => {

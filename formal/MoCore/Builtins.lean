@@ -109,6 +109,51 @@ def numericReturns (t : Ty) (e : Expr) (expected : String) : Bool :=
   : List (UInt64 × UInt64 × String)).all fun (a, b, want) =>
     numericReturns .float (prim (.float .rem) [.lit (.float a), .lit (.float b)]) want
 
+-- Float.min / Float.max propagate NaN and keep -0.0 < +0.0.
+#guard ([
+  (0x8000000000000000, 0x0000000000000000, "0x8000000000000000"),
+  (0x0000000000000000, 0x8000000000000000, "0x8000000000000000"),
+  (0x3ff0000000000000, 0x7ff8000000000001, "0x7ff8000000000000"),
+  (0x7ff8000000000001, 0x3ff0000000000000, "0x7ff8000000000000"),
+  (0xfff0000000000000, 0x7ff0000000000000, "0xfff0000000000000")]
+  : List (UInt64 × UInt64 × String)).all fun (a, b, want) =>
+    numericReturns .float (prim (.float .min) [.lit (.float a), .lit (.float b)]) want
+
+#guard ([
+  (0x8000000000000000, 0x0000000000000000, "0x0000000000000000"),
+  (0x0000000000000000, 0x8000000000000000, "0x0000000000000000"),
+  (0x3ff0000000000000, 0x7ff8000000000001, "0x7ff8000000000000"),
+  (0x7ff8000000000001, 0x3ff0000000000000, "0x7ff8000000000000"),
+  (0xfff0000000000000, 0x7ff0000000000000, "0x7ff0000000000000")]
+  : List (UInt64 × UInt64 × String)).all fun (a, b, want) =>
+    numericReturns .float (prim (.float .max) [.lit (.float a), .lit (.float b)]) want
+
+-- Float.to_int converts finite whole floats within i64, guarding 2^63.
+#guard ([
+  (0x0000000000000000, "Some(0)"),
+  (0x8000000000000000, "Some(0)"),
+  (0x4045000000000000, "Some(42)"),
+  (0x3ff8000000000000, "None"),
+  (0xc3e0000000000000, "Some(-9223372036854775808)"),
+  (0x43e0000000000000, "None"),
+  (0x43dfffffffffffff, "Some(9223372036854774784)"),
+  (0x7ff0000000000000, "None"),
+  (0x7ff8000000000000, "None")]
+  : List (UInt64 × String)).all fun (a, want) =>
+    numericReturns (.option .int) (prim (.float .toInt) [.lit (.float a)]) want
+
+#guard ([
+  ("0", "Some(0)"),
+  ("-0", "Some(0)"),
+  ("1267650600228229401496703205376", "Some(1267650600228229401496703205376)"),
+  ("-1267650600228229401496703205376", "Some(-1267650600228229401496703205376)"),
+  ("", "None"),
+  ("-", "None"),
+  ("+1", "None"),
+  ("1_0", "None"),
+  ("1.5", "None")]).all fun (s, want) =>
+    numericReturns (.option .bigInt) (top .toBig [str s]) want
+
 def numberChecks : Expr :=
   let big (n : Int) := Expr.lit (.bigInt n)
   let bop (o : BigOp) (xs : List Expr) := prim (.big o) xs
@@ -602,6 +647,18 @@ def setLoop : Expr :=
 
 -- A bug while computing the detail stays a bug, not an assertion failure.
 #guard stops program (DSL.fail (stop "detail stopped")) tUnit (.stop "detail stopped")
+
+-- Dynamic stop evaluates its Text reason in ordinary code, keeps prior effects,
+-- and propagates any inner stop when computing the reason.
+#guard typedAs? program [] (DSL.stopExpr (cat [str "id=", intText (int 7)])) tUnit
+#guard !typedAs? program [] (DSL.stopExpr (int 7)) tUnit
+#guard stops program (DSL.stopExpr (cat [str "id=", intText (int 7)])) tUnit (.stop "id=7")
+#guard match run program
+    (seq (DSL.stopExpr (seq (print (v "console") (str "before stop")) (str "computed")))
+      (print (v "console") (str "after"))) {} (handles [("console", .console)]) with
+  | .stopped (.stop "computed") w => w.stdout == ["before stop"]
+  | _ => false
+#guard stops program (DSL.stopExpr (stop "reason stopped")) tUnit (.stop "reason stopped")
 
 /-! ## Program initialization and the spec boundary -/
 

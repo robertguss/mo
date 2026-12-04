@@ -28,6 +28,7 @@ compact text form:
 | `if c then a else b` | `.if_` | `ite`, `and_`, `or_` |
 | `%op(e1, ..., en)` | `.prim` | `prim`, `iadd`, `top`, `lop`, `mop`, `sop`, `io`, ... |
 | `stop "reason"` | `.stop` | `stop` |
+| `stop expr` | `.stopExpr` | `stopExpr` |
 | `fail detail` | `.fail` | `fail` |
 | `join j(x: T, ...) = body in rest` | `.join` | `forList`, `forSet`, `whileLoop`, `forRange` |
 | `jump j(e1, ..., en)` | `.jump` | `nextRound`, `breakLoop`, `ret` |

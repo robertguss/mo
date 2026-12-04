@@ -327,7 +327,19 @@ pub(crate) fn lower_literal(
         }
         Ty::Int => Lit::Int(decode_number(p, &bytes, false, negative)?),
         Ty::BigInt => Lit::BigInt(decode_number(p, &bytes, false, negative)?),
-        Ty::Byte => Lit::Byte(decode_number(p, &bytes, false, negative)?),
+        Ty::Byte => {
+            if kind == SyntaxKind::Byte {
+                let Some(byte) = mo_syntax::decode_byte_literal(&bytes) else {
+                    return p.refuse(ErrorCode::LowerUnfinished, "invalid byte literal");
+                };
+                Lit::Byte(CoreInteger {
+                    negative: false,
+                    digits: byte.to_string(),
+                })
+            } else {
+                Lit::Byte(decode_number(p, &bytes, false, negative)?)
+            }
+        }
         Ty::Decimal => Lit::Decimal(decode_number(p, &bytes, true, negative)?),
         Ty::Range
         | Ty::Time

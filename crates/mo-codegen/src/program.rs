@@ -81,7 +81,7 @@ impl<'a> Compiler<'a> {
                     stack.push((*then_, next));
                     stack.push((*cond, next));
                 }
-                Expr::Proj { expr, .. } | Expr::Fail(expr) => {
+                Expr::Proj { expr, .. } | Expr::StopExpr(expr) | Expr::Fail(expr) => {
                     stack.push((*expr, next));
                 }
                 Expr::Join { body, rest, .. } => {

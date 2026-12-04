@@ -95,7 +95,9 @@ pub enum SyntaxKind {
     Position,
     Int,
     Decimal,
+    Float,
     Char,
+    Byte,
     Text,
     TextInterpolated,
     True,
@@ -136,7 +138,9 @@ pub enum TokenKind {
     Underscore,
     Int,
     Decimal,
+    Float,
     Char,
+    Byte,
     Text,
     TextHead,
     TextMid,
@@ -228,7 +232,9 @@ impl TokenKind {
             Self::Underscore => "_",
             Self::Int => "integer",
             Self::Decimal => "decimal",
+            Self::Float => "floating-point number",
             Self::Char => "character",
+            Self::Byte => "byte",
             Self::Text => "text",
             Self::TextHead | Self::TextMid => "text interpolation",
             Self::TextTail => "text tail",
@@ -415,7 +421,9 @@ impl TokenKind {
             | Self::Underscore
             | Self::Int
             | Self::Decimal
+            | Self::Float
             | Self::Char
+            | Self::Byte
             | Self::Text
             | Self::TextHead
             | Self::TextMid
@@ -834,4 +842,34 @@ pub fn trees_equal(
     opts: TreeCompareOptions,
 ) -> bool {
     serialize_tree(a, a_root, opts) == serialize_tree(b, b_root, opts)
+}
+
+/// Decodes a validated `b'...'` byte literal token into its single `u8` value.
+#[must_use]
+pub fn decode_byte_literal(bytes: &[u8]) -> Option<u8> {
+    if bytes.len() < 4 || !bytes.starts_with(b"b'") || !bytes.ends_with(b"'") {
+        return None;
+    }
+    let inner = &bytes[2..bytes.len() - 1];
+    match inner {
+        [c] if (0x20..=0x7e).contains(c) && *c != b'\\' && *c != b'\'' => Some(*c),
+        [b'\\', b'n'] => Some(b'\n'),
+        [b'\\', b'r'] => Some(b'\r'),
+        [b'\\', b't'] => Some(b'\t'),
+        [b'\\', b'\\'] => Some(b'\\'),
+        [b'\\', b'\''] => Some(b'\''),
+        [b'\\', b'0'] => Some(0),
+        [b'\\', b'x', hi, lo] => {
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            Some((hex(*hi)? << 4) | hex(*lo)?)
+        }
+        _ => None,
+    }
 }

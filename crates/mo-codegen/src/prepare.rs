@@ -66,7 +66,7 @@ impl<'a> Compiler<'a> {
         }
         let core_id = self.node(node_id).core;
         match self.arena.expr(core_id) {
-            Expr::Stop(_) | Expr::Fail(_) | Expr::Jump { .. } => return true,
+            Expr::Stop(_) | Expr::StopExpr(_) | Expr::Fail(_) | Expr::Jump { .. } => return true,
             Expr::Lam { .. } => {
                 let lifted_idx = self.node(node_id).index as usize;
                 let result = self.types.items[expected as usize].result;
@@ -609,7 +609,7 @@ impl<'a> Compiler<'a> {
                 n.index = idx;
                 n.ty = elem_ty;
             }
-            Expr::Fail(inner) => {
+            Expr::Fail(inner) | Expr::StopExpr(inner) => {
                 if !self.prepare_children(func_idx, node_id, &[*inner], NO_INDEX, depth) {
                     return None;
                 }

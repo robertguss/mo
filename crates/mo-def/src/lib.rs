@@ -181,7 +181,7 @@ mod tests {
 
     #[test]
     fn pin_prim_counts_and_boundaries() {
-        assert_eq!(PRIM_COUNT, 230);
+        assert_eq!(PRIM_COUNT, 234);
         assert_eq!(PrimId::IntAbs as u32, 0);
         assert_eq!(PrimId::FloatToText as u32, 61);
         assert_eq!(PrimId::BytesDecodeUtf8 as u32, 103);
@@ -194,17 +194,21 @@ mod tests {
         assert_eq!(PrimId::CryptoVerifySignatureRaw as u32, 190);
         assert_eq!(PrimId::MapTake as u32, 191);
         assert_eq!(PrimId::BytesF64LeAt as u32, 229);
-        assert_eq!(PrimId::from_u32(230), None);
+        assert_eq!(PrimId::FloatToInt as u32, 230);
+        assert_eq!(PrimId::FloatMin as u32, 231);
+        assert_eq!(PrimId::FloatMax as u32, 232);
+        assert_eq!(PrimId::TextToBig as u32, 233);
+        assert_eq!(PrimId::from_u32(234), None);
 
         let first = PrimId::IntAbs.info();
         assert_eq!(first.module, "Int");
         assert_eq!(first.name, "abs");
         assert_eq!(first.params, "b");
 
-        let last = PrimId::BytesF64LeAt.info();
-        assert_eq!(last.module, "Bytes");
-        assert_eq!(last.name, "f64_le_at");
-        assert_eq!(last.params, "bb");
+        let last = PrimId::TextToBig.info();
+        assert_eq!(last.module, "Text");
+        assert_eq!(last.name, "to_big");
+        assert_eq!(last.params, "b");
     }
 
     #[test]
@@ -366,11 +370,11 @@ mod tests {
         assert_eq!(CoreBigOp::ALL.len(), 14);
         assert_eq!(CoreByteOp::ALL.len(), 2);
         assert_eq!(CoreDecOp::ALL.len(), 16);
-        assert_eq!(CoreFloatOp::ALL.len(), 25);
+        assert_eq!(CoreFloatOp::ALL.len(), 28);
         assert_eq!(CoreBase::ALL.len(), 11);
         assert_eq!(CoreCmpOp::ALL.len(), 4);
         assert_eq!(CoreCharOp::ALL.len(), 8);
-        assert_eq!(CoreTextOp::ALL.len(), 34);
+        assert_eq!(CoreTextOp::ALL.len(), 35);
         assert_eq!(CoreBytesOp::ALL.len(), 37);
         assert_eq!(CoreUnicodeOp::ALL.len(), 7);
         assert_eq!(CoreCryptoOp::ALL.len(), 9);

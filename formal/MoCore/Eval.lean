@@ -129,6 +129,11 @@ def evalWithGlobals : Nat → Program → Env → Env → World → Expr → Out
         | _ => .wrong "if on a value that isn't a Bool"
     | .prim p args => evalArgs (evalWithGlobals n P globals) ρ w args fun vs w' => Prim.eval p vs w' P
     | .stop r => .stopped (.stop r) w
+    | .stopExpr reason =>
+      (evalWithGlobals n P globals ρ w reason).bind fun v w' =>
+        match v with
+        | .text s => .stopped (.stop s) w'
+        | _ => .wrong "stop with a reason that isn't Text"
     | .fail detail =>
       (evalWithGlobals n P globals ρ w detail).bind fun v w' =>
         match v with
