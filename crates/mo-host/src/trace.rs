@@ -135,6 +135,11 @@ pub enum TraceBoundaryEvent {
         result: TraceEventResult,
         result_display: String,
     },
+    TaskChoice {
+        seq: u64,
+        call_site: u64,
+        chosen_branch: u32,
+    },
     ActorCall {
         seq: u64,
         descriptor: u32,
@@ -151,7 +156,9 @@ pub enum TraceBoundaryEvent {
 impl TraceBoundaryEvent {
     pub fn seq(&self) -> u64 {
         match self {
-            Self::HostOp { seq, .. } | Self::ActorCall { seq, .. } => *seq,
+            Self::HostOp { seq, .. }
+            | Self::ActorCall { seq, .. }
+            | Self::TaskChoice { seq, .. } => *seq,
         }
     }
 }
@@ -340,6 +347,16 @@ pub fn encode_trace(trace: &TraceFile) -> Result<Vec<u8>, String> {
                 }
                 put_event_result(&mut out, result)?;
                 put_str(&mut out, result_display)?;
+            }
+            TraceBoundaryEvent::TaskChoice {
+                seq,
+                call_site,
+                chosen_branch,
+            } => {
+                out.push(3);
+                put_u64(&mut out, *seq);
+                put_u64(&mut out, *call_site);
+                put_u32(&mut out, *chosen_branch);
             }
             TraceBoundaryEvent::ActorCall {
                 seq,
@@ -569,6 +586,16 @@ pub fn decode_trace(bytes: &[u8]) -> Result<TraceFile, String> {
     let mut events = Vec::with_capacity(nevents.min(1 << 20) as usize);
     for _ in 0..nevents {
         match r.u8()? {
+            3 => {
+                let seq = r.u64()?;
+                let call_site = r.u64()?;
+                let chosen_branch = r.u32()?;
+                events.push(TraceBoundaryEvent::TaskChoice {
+                    seq,
+                    call_site,
+                    chosen_branch,
+                });
+            }
             1 => {
                 let seq = r.u64()?;
                 let op = r.u32()?;
@@ -765,6 +792,74 @@ impl TraceRecorder {
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn fork_task_branch(&self) -> Self {
+        let inner = self.lock();
+        Self::new(
+            inner.kind,
+            String::new(),
+            inner.program_sha256,
+            inner.entry_fn,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+    }
+
+    pub fn record_task_choice(&self, call_site: u64, chosen_branch: u32) {
+        let mut inner = self.lock();
+        if inner.events.len() >= MO_LIMIT_TRACE_EVENTS as usize {
+            inner.overflowed = true;
+            return;
+        }
+        let seq = inner.next_seq;
+        inner.next_seq += 1;
+        inner.events.push(TraceBoundaryEvent::TaskChoice {
+            seq,
+            call_site,
+            chosen_branch,
+        });
+    }
+
+    pub fn append_task_branch(&self, branch: &Self) {
+        let mut child = branch.lock();
+        let mut parent = self.lock();
+        let base = parent.next_cap_id - 1;
+        let shifted = |id: &mut u64| {
+            if *id != 0 {
+                *id += base;
+            }
+        };
+        parent.next_cap_id += child.next_cap_id - 1;
+        parent.overflowed |= child.overflowed;
+        for mut event in child.events.drain(..) {
+            if parent.events.len() >= MO_LIMIT_TRACE_EVENTS as usize {
+                parent.overflowed = true;
+                break;
+            }
+            let seq = match &mut event {
+                TraceBoundaryEvent::HostOp {
+                    seq,
+                    cap_id,
+                    result,
+                    ..
+                } => {
+                    shifted(cap_id);
+                    match result {
+                        TraceEventResult::Capability { handle_id, .. }
+                        | TraceEventResult::OkCapability { handle_id, .. } => shifted(handle_id),
+                        _ => {}
+                    }
+                    seq
+                }
+                TraceBoundaryEvent::ActorCall { seq, .. }
+                | TraceBoundaryEvent::TaskChoice { seq, .. } => seq,
+            };
+            *seq = parent.next_seq;
+            parent.next_seq += 1;
+            parent.events.push(event);
+        }
     }
 
     fn logical_cap_id(&self, key: usize) -> u64 {
@@ -1097,6 +1192,24 @@ impl TracePlayer {
     #[must_use]
     pub fn events_total(&self) -> usize {
         self.lock().events.len()
+    }
+
+    pub fn task_choice(&self, expected: u64) -> Option<u32> {
+        let mut inner = self.lock();
+        let TraceBoundaryEvent::TaskChoice {
+            call_site,
+            chosen_branch,
+            ..
+        } = inner.events.get(inner.cursor)?
+        else {
+            return None;
+        };
+        if *call_site != expected {
+            return None;
+        }
+        let branch = *chosen_branch;
+        inner.cursor += 1;
+        Some(branch)
     }
 
     fn diverged(what: String) -> HostError {
@@ -1567,6 +1680,7 @@ pub fn redact_trace_for_export(mut trace: TraceFile) -> Option<RedactedTrace> {
                 }
                 (args_saved, args_display)
             }
+            TraceBoundaryEvent::TaskChoice { .. } => continue,
         };
         if args.len() != displays.len() {
             return None;

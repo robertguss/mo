@@ -138,6 +138,7 @@ pub struct ScopedLambdaArg {
     pub callee_symbol: Option<SymRef>,
     pub callee_native: Option<String>,
     pub param_index: u32,
+    pub task: bool,
 }
 
 /// Capability capture deferred until cross-function non-escaping parameter analysis completes.

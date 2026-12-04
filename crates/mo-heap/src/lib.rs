@@ -651,8 +651,16 @@ impl Heap {
     }
 
     pub fn new_with_hash_key(limit: usize, hash_key: [u64; 2]) -> Self {
+        Self::with_budget_and_hash_key(HeapBudget::new(limit), hash_key)
+    }
+
+    pub fn with_budget(budget: HeapBudget) -> Self {
+        Self::with_budget_and_hash_key(budget, process_hash_key())
+    }
+
+    pub fn with_budget_and_hash_key(budget: HeapBudget, hash_key: [u64; 2]) -> Self {
         Self {
-            budget: Rc::new(HeapBudget::new(limit)),
+            budget: Rc::new(budget),
             hash_key,
         }
     }

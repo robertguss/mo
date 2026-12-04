@@ -2500,6 +2500,56 @@ pub(crate) fn make_live_actor_capability(
         .map_err(|_| "running out of memory".to_string())
 }
 
+pub(crate) struct WorkerActor {
+    ty: u32,
+    descriptor: u32,
+    target: WorkerActorTarget,
+}
+
+enum WorkerActorTarget {
+    Shared(Arc<SharedActorRuntime>),
+    External(Arc<dyn ActorBackend>),
+}
+
+pub(crate) fn worker_actor(value: &Value) -> Option<WorkerActor> {
+    let cap = value.as_capability();
+    let (descriptor, target) = match cap.inner.downcast_ref::<SimHandle>()? {
+        SimHandle::SharedActor {
+            descriptor,
+            runtime,
+        } => (*descriptor, WorkerActorTarget::Shared(Arc::clone(runtime))),
+        SimHandle::ExternalActor {
+            descriptor,
+            backend,
+        } => (
+            *descriptor,
+            WorkerActorTarget::External(Arc::clone(backend)),
+        ),
+        _ => return None,
+    };
+    Some(WorkerActor {
+        ty: cap.type_idx,
+        descriptor,
+        target,
+    })
+}
+
+impl WorkerActor {
+    pub(crate) fn restore(&self, heap: &Heap) -> Result<Value, String> {
+        match &self.target {
+            WorkerActorTarget::Shared(runtime) => make_shared_live_actor_capability(
+                heap,
+                self.ty,
+                self.descriptor,
+                Arc::clone(runtime),
+            ),
+            WorkerActorTarget::External(backend) => {
+                make_external_actor_capability(heap, self.ty, self.descriptor, Arc::clone(backend))
+            }
+        }
+    }
+}
+
 pub(crate) fn make_shared_live_actor_capability(
     heap: &Heap,
     ty: u32,

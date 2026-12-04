@@ -1,6 +1,6 @@
 # Write a finished Mo program
 
-This page is the procedure for a finished Mo program. Correct Mo is Language Reference v0.8. `mo guide --reference` prints that reference. Section 13.4 says this guide covers how to work with the `mo` command, a small complete program with its tests, and when a task is done.
+This page is the procedure for a finished Mo program. Correct Mo is Language Reference v0.8.5. `mo guide --reference` prints that reference. Section 13.4 says this guide covers how to work with the `mo` command, a small complete program with its tests, and when a task is done.
 
 ## Know this build
 
@@ -144,6 +144,12 @@ environment names in `env.to_map` are redacted in recordings and generated tests
 `spawn_spec`. A spawned process accepts `write_stdin(bytes, within)` and
 `close_stdin`. `with_env`, `allow_workspace_paths`, and `allow_read_path`
 make custom subprocess grants explicit.
+
+After `use Task`, use `Task.all`, `Task.both`, `Task.race`, and
+`Task.map_bounded` for bounded concurrent work. `Task.all` and
+`Task.map_bounded` return results in input order. Put root-capability
+captures in inline task functions. Keep single-stream handles local to the
+task that opens them. Tests run tasks serially, and traces retain race choices.
 
 ## Write this program
 

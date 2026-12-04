@@ -49,15 +49,13 @@ struct RealCommandCap {
     allowed: Option<Vec<String>>,
     loopback: crate::network::LoopbackAccess,
     profile: Rc<CommandProfile>,
-    open_folders: Rc<Cell<u32>>,
+    open_folders: std::sync::Arc<crate::HandleCounter>,
 }
 
 #[cfg(unix)]
 impl Drop for RealCommandCap {
     fn drop(&mut self) {
-        let cur = self.open_folders.get();
-        debug_assert!(cur != 0);
-        self.open_folders.set(cur.saturating_sub(1));
+        self.open_folders.release();
     }
 }
 
@@ -88,8 +86,9 @@ enum CommandCap {
 type CapturedProcessOutput = Result<Value, &'static str>;
 
 pub(crate) struct CommandCounters<'a> {
-    pub open_folders: &'a Rc<Cell<u32>>,
-    pub open_processes: &'a Rc<Cell<u32>>,
+    pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
+    pub open_folders: &'a std::sync::Arc<crate::HandleCounter>,
+    pub open_processes: &'a std::sync::Arc<crate::HandleCounter>,
 }
 
 #[cfg(unix)]
@@ -141,7 +140,7 @@ struct RealProcessState {
 #[cfg(unix)]
 struct RealProcessCap {
     state: RefCell<RealProcessState>,
-    open_processes: Rc<Cell<u32>>,
+    open_processes: std::sync::Arc<crate::HandleCounter>,
 }
 
 #[cfg(target_os = "linux")]
@@ -264,9 +263,7 @@ impl Drop for RealProcessCap {
         reap_and_kill_tree(&mut st);
         let _ = take_drainer_bounded(&mut st.out_reader, Duration::from_millis(250));
         let _ = take_drainer_bounded(&mut st.err_reader, Duration::from_millis(250));
-        let cur = self.open_processes.get();
-        debug_assert!(cur != 0);
-        self.open_processes.set(cur.saturating_sub(1));
+        self.open_processes.release();
     }
 }
 
@@ -280,12 +277,12 @@ struct FakeProcessCap {
     stderr: Vec<u8>,
     out_cursor: Cell<usize>,
     err_cursor: Cell<usize>,
-    open_processes: Rc<Cell<u32>>,
+    open_processes: std::sync::Arc<crate::HandleCounter>,
 }
 
 impl Drop for FakeProcessCap {
     fn drop(&mut self) {
-        self.open_processes.set(self.open_processes.get() - 1);
+        self.open_processes.release();
     }
 }
 
@@ -746,10 +743,11 @@ fn spawn_confined_child(
     invocation: (&str, &Value),
     cpu_seconds: u64,
     require_confinement: bool,
-    deadline: Option<ExecDeadline>,
+    execution: (Option<ExecDeadline>, Option<&std::sync::atomic::AtomicBool>),
     piped_stdin: bool,
 ) -> Result<(Child, TempDirGuard), (&'static str, String)> {
     let (prog, cmd_args_val) = invocation;
+    let (deadline, cancel) = execution;
     if root.forbidden {
         let esc = root.prefix.as_deref().unwrap_or("");
         return Err(("outside_folder:", esc.to_string()));
@@ -903,7 +901,7 @@ fn spawn_confined_child(
     if let Some((_, path)) = &exec_status {
         cmd.env(crate::confine::EXEC_STATUS_PATH, path);
     }
-    let child = launch_command(cmd, exec_status, deadline)?;
+    let child = launch_command(cmd, exec_status, deadline, cancel)?;
     Ok((child, tmp_guard))
 }
 
@@ -912,26 +910,39 @@ fn launch_command(
     mut cmd: Command,
     exec_status: Option<(UnixListener, PathBuf)>,
     deadline: Option<ExecDeadline>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Child, (&'static str, String)> {
-    if deadline.is_some_and(|deadline| deadline.remaining().is_none()) {
+    if deadline.is_some_and(|deadline| deadline.remaining().is_none())
+        || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    {
         return Err(("timed_out", String::new()));
     }
     let child = cmd
         .spawn()
         .map_err(|_| ("spawn_failed:fork failed", String::new()))?;
     drop(cmd);
-    confirm_command_exec(child, exec_status, deadline)
+    confirm_command_exec(child, exec_status, deadline, cancel)
 }
 
 #[cfg(unix)]
 fn wait_exec_status(
     socket: &impl AsFd,
     deadline: ExecDeadline,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), (&'static str, String)> {
-    use rustix::event::{PollFd, PollFlags, poll};
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use rustix::io::Errno;
     loop {
-        let timeout = deadline.remaining().ok_or(("timed_out", String::new()))?;
+        let mut timeout = deadline.remaining().ok_or(("timed_out", String::new()))?;
+        if let Some(cancel) = cancel {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(("timed_out", String::new()));
+            }
+            timeout = timeout.min(Timespec {
+                tv_sec: 0,
+                tv_nsec: 20_000_000,
+            });
+        }
         let mut fds = [PollFd::new(socket, PollFlags::IN | PollFlags::HUP)];
         match poll(&mut fds, Some(&timeout)) {
             Ok(0) | Err(Errno::INTR) => {}
@@ -945,10 +956,11 @@ fn wait_exec_status(
 fn read_exec_status(
     stream: &mut UnixStream,
     deadline: ExecDeadline,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<(), (&'static str, String)> {
     let mut status = [0u8; crate::confine::EXEC_STATUS_BYTES];
     loop {
-        wait_exec_status(stream, deadline)?;
+        wait_exec_status(stream, deadline, cancel)?;
         match stream.read(&mut status) {
             Ok(0) => return Ok(()),
             Ok(count) => {
@@ -968,6 +980,7 @@ fn confirm_command_exec(
     mut child: Child,
     exec_status: Option<(UnixListener, PathBuf)>,
     deadline: Option<ExecDeadline>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Child, (&'static str, String)> {
     let timed_out = || ("timed_out", String::new());
     let confirm_exec = || {
@@ -981,7 +994,7 @@ fn confirm_command_exec(
                 ))
             })
             .ok_or_else(timed_out)?;
-        wait_exec_status(&listener, timeout)?;
+        wait_exec_status(&listener, timeout, cancel)?;
         let (mut stream, _) = listener
             .accept()
             .map_err(|error| ("spawn_failed:exec status accept: ", error.to_string()))?;
@@ -990,10 +1003,12 @@ fn confirm_command_exec(
         stream
             .write_all(&[1])
             .map_err(|error| ("spawn_failed:exec status acknowledge: ", error.to_string()))?;
-        read_exec_status(&mut stream, timeout)
+        read_exec_status(&mut stream, timeout, cancel)
     };
     let result = confirm_exec();
-    let result = if deadline.is_some_and(|deadline| deadline.remaining().is_none()) {
+    let result = if deadline.is_some_and(|deadline| deadline.remaining().is_none())
+        || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    {
         Err(timed_out())
     } else {
         result
@@ -1015,7 +1030,7 @@ fn confirm_command_exec(
 #[cfg(unix)]
 pub(crate) fn make_real_command(
     heap: &Heap,
-    open_folders: &Rc<Cell<u32>>,
+    open_folders: &std::sync::Arc<crate::HandleCounter>,
     folder_fd: BorrowedFd<'_>,
     ty: u32,
 ) -> Result<Value, HostError> {
@@ -1029,7 +1044,10 @@ pub(crate) fn make_real_command(
         reason: "too many folders open at once",
         detail: None,
     })?;
-    open_folders.set(open_folders.get() + 1);
+    open_folders.reserve(
+        mo_def::limits::MO_LIMIT_OPEN_FOLDERS,
+        "too many folders open at once",
+    )?;
     let cap = CommandCap::Real(RealCommandCap {
         fd,
         pending: false,
@@ -1038,9 +1056,61 @@ pub(crate) fn make_real_command(
         allowed: None,
         loopback: crate::network::LoopbackAccess::Denied,
         profile: Rc::new(CommandProfile::default()),
-        open_folders: Rc::clone(open_folders),
+        open_folders: std::sync::Arc::clone(open_folders),
     });
     Ok(heap.alloc_capability(Capability::Command, ty, Rc::new(cap))?)
+}
+
+#[cfg(unix)]
+pub(crate) struct WorkerCommand {
+    fd: OwnedFd,
+    pending: bool,
+    forbidden: bool,
+    prefix: Option<String>,
+    allowed: Option<Vec<String>>,
+    loopback: crate::network::LoopbackAccess,
+    profile: CommandProfile,
+}
+
+#[cfg(unix)]
+pub(crate) fn worker_seed(cap: &Value) -> Option<WorkerCommand> {
+    let CommandCap::Real(real) = crate::downcast_cap::<CommandCap>(cap, "Command capability")
+    else {
+        return None;
+    };
+    Some(WorkerCommand {
+        fd: fcntl_dupfd_cloexec(&real.fd, 0).ok()?,
+        pending: real.pending,
+        forbidden: real.forbidden,
+        prefix: real.prefix.clone(),
+        allowed: real.allowed.clone(),
+        loopback: real.loopback.clone(),
+        profile: (*real.profile).clone(),
+    })
+}
+
+#[cfg(unix)]
+pub(crate) fn restore_worker(
+    heap: &Heap,
+    open_folders: &std::sync::Arc<crate::HandleCounter>,
+    seed: &WorkerCommand,
+    ty: u32,
+) -> Result<Value, HostError> {
+    let fd = fcntl_dupfd_cloexec(&seed.fd, 0).map_err(|_| HostError::Internal {
+        reason: "could not duplicate worker command folder",
+    })?;
+    open_folders.reserve(MO_LIMIT_OPEN_FOLDERS, "too many folders open at once")?;
+    let command = CommandCap::Real(RealCommandCap {
+        fd,
+        pending: seed.pending,
+        forbidden: seed.forbidden,
+        prefix: seed.prefix.clone(),
+        allowed: seed.allowed.clone(),
+        loopback: seed.loopback.clone(),
+        profile: Rc::new(seed.profile.clone()),
+        open_folders: std::sync::Arc::clone(open_folders),
+    });
+    Ok(heap.alloc_capability(Capability::Command, ty, Rc::new(command))?)
 }
 
 pub(crate) fn command_fake(
@@ -1065,7 +1135,7 @@ pub(crate) fn command_fake(
 
 fn command_allow_loopback(
     heap: &Heap,
-    _open_folders: &Rc<Cell<u32>>,
+    _open_folders: &std::sync::Arc<crate::HandleCounter>,
     result_ty: u32,
     args: &[Value],
 ) -> Result<Value, HostError> {
@@ -1102,7 +1172,10 @@ fn command_allow_loopback(
                 reason: "too many folders open at once",
                 detail: None,
             })?;
-            open_folders.set(open_folders.get() + 1);
+            open_folders.reserve(
+                mo_def::limits::MO_LIMIT_OPEN_FOLDERS,
+                "too many folders open at once",
+            )?;
             let new_cap = CommandCap::Real(RealCommandCap {
                 fd,
                 pending: r.pending,
@@ -1111,7 +1184,7 @@ fn command_allow_loopback(
                 allowed: r.allowed.clone(),
                 loopback,
                 profile: Rc::clone(&r.profile),
-                open_folders: Rc::clone(open_folders),
+                open_folders: std::sync::Arc::clone(open_folders),
             });
             Ok(heap.alloc_capability(Capability::Command, result_ty, Rc::new(new_cap))?)
         }
@@ -1120,7 +1193,7 @@ fn command_allow_loopback(
 
 fn command_allow_programs(
     heap: &Heap,
-    open_folders: &Rc<Cell<u32>>,
+    open_folders: &std::sync::Arc<crate::HandleCounter>,
     result_ty: u32,
     args: &[Value],
 ) -> Result<Value, HostError> {
@@ -1171,7 +1244,10 @@ fn command_allow_programs(
                 reason: "too many folders open at once",
                 detail: None,
             })?;
-            open_folders.set(open_folders.get() + 1);
+            open_folders.reserve(
+                mo_def::limits::MO_LIMIT_OPEN_FOLDERS,
+                "too many folders open at once",
+            )?;
             let new_cap = CommandCap::Real(RealCommandCap {
                 fd,
                 pending: r.pending,
@@ -1180,7 +1256,7 @@ fn command_allow_programs(
                 allowed: Some(next_allowed),
                 loopback: r.loopback.clone(),
                 profile: Rc::clone(&r.profile),
-                open_folders: Rc::clone(open_folders),
+                open_folders: std::sync::Arc::clone(open_folders),
             });
             Ok(heap.alloc_capability(Capability::Command, result_ty, Rc::new(new_cap))?)
         }
@@ -1239,7 +1315,7 @@ fn command_within_fake(
 fn command_within_real(
     heap: &Heap,
     resolver: &mut ResolverState,
-    open_folders: &Rc<Cell<u32>>,
+    open_folders: &std::sync::Arc<crate::HandleCounter>,
     orig: &RealCommandCap,
     result_ty: u32,
     raw: &str,
@@ -1261,7 +1337,10 @@ fn command_within_real(
                     forbidden: bool,
                     prefix: Option<String>|
      -> Result<Value, HostError> {
-        open_folders.set(open_folders.get() + 1);
+        open_folders.reserve(
+            mo_def::limits::MO_LIMIT_OPEN_FOLDERS,
+            "too many folders open at once",
+        )?;
         let cap = CommandCap::Real(RealCommandCap {
             fd,
             pending,
@@ -1270,7 +1349,7 @@ fn command_within_real(
             allowed: orig.allowed.clone(),
             loopback: orig.loopback.clone(),
             profile: Rc::clone(&orig.profile),
-            open_folders: Rc::clone(open_folders),
+            open_folders: std::sync::Arc::clone(open_folders),
         });
         Ok(heap.alloc_capability(Capability::Command, result_ty, Rc::new(cap))?)
     };
@@ -1331,7 +1410,7 @@ fn command_spawn_fake(
     heap: &Heap,
     types: &TypeTable,
     fake: &FakeCommandCap,
-    open_processes: &Rc<Cell<u32>>,
+    open_processes: &std::sync::Arc<crate::HandleCounter>,
     result_ty: u32,
     args: &[Value],
     stdin: Option<&[u8]>,
@@ -1346,7 +1425,10 @@ fn command_spawn_fake(
             fake.next_pid.set(pid + 1);
             let ok_tag = find_case_tag(types, result_ty, "Ok");
             let proc_ty = types.get(result_ty).cases[ok_tag as usize].fields[0].ty;
-            open_processes.set(open_processes.get() + 1);
+            open_processes.reserve(
+                mo_def::limits::MO_LIMIT_OPEN_PROCESSES,
+                "too many processes open at once",
+            )?;
             let proc_cap = ProcessCap::Fake(FakeProcessCap {
                 pid,
                 alive: Cell::new(true),
@@ -1357,7 +1439,7 @@ fn command_spawn_fake(
                 stderr,
                 out_cursor: Cell::new(0),
                 err_cursor: Cell::new(0),
-                open_processes: Rc::clone(open_processes),
+                open_processes: std::sync::Arc::clone(open_processes),
             });
             let proc_val =
                 heap.alloc_capability(Capability::Process, proc_ty, Rc::new(proc_cap))?;
@@ -1371,21 +1453,30 @@ fn command_spawn_real(
     heap: &Heap,
     types: &TypeTable,
     resolver: &mut ResolverState,
-    open_processes: &Rc<Cell<u32>>,
+    controls: (
+        &std::sync::Arc<crate::HandleCounter>,
+        Option<&std::sync::atomic::AtomicBool>,
+    ),
     root: &RealCommandCap,
     result_ty: u32,
     args: &[Value],
 ) -> Result<Value, HostError> {
+    let (open_processes, cancel) = controls;
     let prog = args[1].as_text();
     let stdin = args.get(3).map(Value::as_bytes);
     let cpu_seconds = ((MO_LIMIT_COMMAND_DURATION_US as u64) / 1_000_000).saturating_add(1);
+    let reservation = crate::HandleReservation::acquire(
+        open_processes,
+        MO_LIMIT_OPEN_PROCESSES,
+        "too many processes open at once",
+    )?;
     let (mut child, tmp_guard) = match spawn_confined_child(
         resolver,
         root,
         (prog, &args[2]),
         cpu_seconds,
         true,
-        None,
+        (None, cancel),
         stdin.is_some(),
     ) {
         Ok(pair) => pair,
@@ -1428,7 +1519,7 @@ fn command_spawn_real(
             mo_def::limits::MO_LIMIT_COMMAND_START_SECONDS,
         ));
         let wrote = deadline
-            .and_then(|deadline| write_child_stdin(pipe, bytes, deadline).ok())
+            .and_then(|deadline| write_child_stdin(pipe, bytes, deadline, cancel).ok())
             .unwrap_or(0);
         if wrote != bytes.len() {
             crate::confine::kill_child_tree(raw_pid);
@@ -1443,7 +1534,6 @@ fn command_spawn_real(
         }
     }
 
-    open_processes.set(open_processes.get() + 1);
     let proc_cap = ProcessCap::Real(RealProcessCap {
         state: RefCell::new(RealProcessState {
             pid,
@@ -1457,7 +1547,7 @@ fn command_spawn_real(
             poll_done: None,
             _tmp_guard: tmp_guard,
         }),
-        open_processes: Rc::clone(open_processes),
+        open_processes: reservation.retain(),
     });
 
     let ok_tag = find_case_tag(types, result_ty, "Ok");
@@ -1474,8 +1564,9 @@ fn command_run_real(
     root: &RealCommandCap,
     result_ty: u32,
     args: &[Value],
-    timeout_us: i64,
+    deadline_input: (i64, Option<&std::sync::atomic::AtomicBool>),
 ) -> Result<Value, HostError> {
+    let (timeout_us, cancel) = deadline_input;
     let prog = args[1].as_text();
     let stdin = args.get(4).map(|_| args[3].as_bytes());
     let deadline = ExecDeadline::after(Duration::from_micros(timeout_us as u64)).ok_or(
@@ -1491,7 +1582,7 @@ fn command_run_real(
         (prog, &args[2]),
         cpu_seconds,
         false,
-        Some(deadline),
+        (Some(deadline), cancel),
         stdin.is_some(),
     ) {
         Ok(pair) => pair,
@@ -1538,6 +1629,10 @@ fn command_run_real(
 
     let mut leader_exited = false;
     while out_pipe.is_some() || err_pipe.is_some() || in_pipe.is_some() || !leader_exited {
+        if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+            timed_out = true;
+            break;
+        }
         let Some(rem) = deadline.remaining() else {
             timed_out = true;
             break;
@@ -1759,6 +1854,7 @@ fn process_wait_real(
     proc_cap: &RealProcessCap,
     result_ty: u32,
     timeout_us: i64,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Value, HostError> {
     let mut st = proc_cap.state.borrow_mut();
     if let Some(ref cached) = st.captured {
@@ -1778,7 +1874,9 @@ fn process_wait_real(
             break;
         }
         let now = Instant::now();
-        if now >= deadline {
+        if now >= deadline
+            || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        {
             timed_out = true;
             break;
         }
@@ -1913,16 +2011,26 @@ fn write_child_stdin(
     pipe: &mut std::process::ChildStdin,
     bytes: &[u8],
     deadline: ExecDeadline,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> std::io::Result<usize> {
-    use rustix::event::{PollFd, PollFlags, poll};
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use rustix::io::Errno;
 
     fcntl_setfl(&*pipe, OFlags::NONBLOCK)?;
     let mut sent = 0;
     while sent < bytes.len() {
-        let Some(remaining) = deadline.remaining() else {
+        let Some(mut remaining) = deadline.remaining() else {
             break;
         };
+        if let Some(cancel) = cancel {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            remaining = remaining.min(Timespec {
+                tv_sec: 0,
+                tv_nsec: 20_000_000,
+            });
+        }
         let mut fds = [PollFd::new(pipe, PollFlags::OUT)];
         match poll(&mut fds, Some(&remaining)) {
             Ok(0) | Err(Errno::INTR) => continue,
@@ -2016,7 +2124,10 @@ fn set_command_profile(
         reason: "too many folders open at once",
         detail: None,
     })?;
-    root.open_folders.set(root.open_folders.get() + 1);
+    root.open_folders.reserve(
+        mo_def::limits::MO_LIMIT_OPEN_FOLDERS,
+        "too many folders open at once",
+    )?;
     Ok(CommandCap::Real(RealCommandCap {
         fd,
         pending: root.pending,
@@ -2025,7 +2136,7 @@ fn set_command_profile(
         allowed: root.allowed.clone(),
         loopback: root.loopback.clone(),
         profile: Rc::new(profile),
-        open_folders: Rc::clone(&root.open_folders),
+        open_folders: std::sync::Arc::clone(&root.open_folders),
     }))
 }
 
@@ -2229,9 +2340,15 @@ pub(crate) fn call_command(
             match cap {
                 CommandCap::Fake(f) => command_run_fake(heap, types, f, result_ty, args, stdin),
                 #[cfg(unix)]
-                CommandCap::Real(r) => {
-                    command_run_real(heap, types, resolver, r, result_ty, args, timeout_us)
-                }
+                CommandCap::Real(r) => command_run_real(
+                    heap,
+                    types,
+                    resolver,
+                    r,
+                    result_ty,
+                    args,
+                    (timeout_us, counters.cancel),
+                ),
             }
         }
         HostOpId::CommandSpawnRaw | HostOpId::CommandSpawnStdinRaw => {
@@ -2257,9 +2374,15 @@ pub(crate) fn call_command(
                     command_spawn_fake(heap, types, f, open_processes, result_ty, args, stdin)
                 }
                 #[cfg(unix)]
-                CommandCap::Real(r) => {
-                    command_spawn_real(heap, types, resolver, open_processes, r, result_ty, args)
-                }
+                CommandCap::Real(r) => command_spawn_real(
+                    heap,
+                    types,
+                    resolver,
+                    (open_processes, counters.cancel),
+                    r,
+                    result_ty,
+                    args,
+                ),
             }
         }
         HostOpId::CommandProcessWriteStdinRaw => {
@@ -2289,7 +2412,7 @@ pub(crate) fn call_command(
                     else {
                         return command_error_tag(heap, types, result_ty, "timed_out", "");
                     };
-                    match write_child_stdin(pipe, bytes, deadline) {
+                    match write_child_stdin(pipe, bytes, deadline, counters.cancel) {
                         Ok(count) => count,
                         Err(error) => {
                             return command_error_tag(
@@ -2386,7 +2509,9 @@ pub(crate) fn call_command(
                 crate::downcast_cap::<ProcessCap>(&args[0], "Command.Process capability");
             match proc_cap {
                 #[cfg(unix)]
-                ProcessCap::Real(r) => process_wait_real(heap, types, r, result_ty, timeout_us),
+                ProcessCap::Real(r) => {
+                    process_wait_real(heap, types, r, result_ty, timeout_us, counters.cancel)
+                }
                 ProcessCap::Fake(f) => {
                     f.alive.set(false);
                     if f.killed.get() {
@@ -2486,7 +2611,7 @@ mod tests {
 
         let deadline = ExecDeadline::after(Duration::from_millis(50)).unwrap();
         assert_eq!(
-            confirm_command_exec(child, Some((status, path)), Some(deadline)).unwrap_err(),
+            confirm_command_exec(child, Some((status, path)), Some(deadline), None).unwrap_err(),
             ("timed_out", String::new())
         );
         assert_eq!(

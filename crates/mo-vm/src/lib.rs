@@ -7,6 +7,7 @@ mod fuzz_tests;
 mod number;
 pub mod rewind;
 pub mod simulation;
+mod task;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -1346,6 +1347,35 @@ impl ExecCtx<'_, '_, '_> {
             .expect("readable register holds value")
     }
 
+    fn finish_return(&mut self, ret_val: Value) -> Option<ControlledOutcome> {
+        let done = self.pop_frame();
+        self.stack.regs.truncate(done.base);
+        self.stack.states.truncate(done.base);
+        *self.stack_bytes -= done.frame_bytes;
+        if let Some(ref mut obs) = self.observer {
+            while obs
+                .pending
+                .last()
+                .is_some_and(|(depth, _)| *depth == self.stack.frames.len())
+            {
+                if let Some((_, pending_args)) = obs.pending.pop()
+                    && obs.calls.len() < VM_OBSERVED_CALLS
+                {
+                    obs.calls.push(ObservedCall {
+                        arguments: pending_args,
+                        result: ret_val.clone(),
+                    });
+                }
+            }
+        }
+        if self.stack.frames.is_empty() {
+            return Some(ControlledOutcome::Returned(ret_val));
+        }
+        self.write_reg(done.destination as usize, ret_val, false);
+        self.cur_frame_mut().pc = done.resume_pc;
+        None
+    }
+
     pub(crate) fn run_controlled(&mut self) -> ControlledOutcome {
         loop {
             if let Some(ref mut keep) = self.keep_running
@@ -1714,6 +1744,11 @@ impl ExecCtx<'_, '_, '_> {
                         obs.pending
                             .push((return_depth, self.stack.scratch_args.clone()));
                     }
+                    let task_target = if !is_closure {
+                        task::Task::called(self.file, callee_idx)
+                    } else {
+                        None
+                    };
                     #[expect(
                         clippy::expect_used,
                         reason = "bytecode verifier guarantees closure target register is live"
@@ -1745,6 +1780,25 @@ impl ExecCtx<'_, '_, '_> {
                             self.stack.states[idx] = RegState::Moved;
                             drop(self.stack.regs[idx].take());
                         }
+                    }
+
+                    if let Some(task) = task_target
+                        && let Some(outcome) = task::execute(task, self, callee.result_type)
+                    {
+                        self.stack.scratch_args.clear();
+                        match outcome {
+                            Err(outcome) => return *outcome,
+                            Ok(value) if tail => {
+                                if let Some(outcome) = self.finish_return(value) {
+                                    return outcome;
+                                }
+                            }
+                            Ok(value) => {
+                                self.write_reg(a[0] as usize, value, false);
+                                self.cur_frame_mut().pc = next_pc;
+                            }
+                        }
+                        continue;
                     }
 
                     if let Some(cell) = self.trace {
@@ -1828,31 +1882,9 @@ impl ExecCtx<'_, '_, '_> {
                 }
                 Opcode::Ret => {
                     let ret_val = self.consume_reg(a[0] as usize);
-                    let done = self.pop_frame();
-                    self.stack.regs.truncate(done.base);
-                    self.stack.states.truncate(done.base);
-                    *self.stack_bytes -= done.frame_bytes;
-                    if let Some(ref mut obs) = self.observer {
-                        while obs
-                            .pending
-                            .last()
-                            .is_some_and(|(depth, _)| *depth == self.stack.frames.len())
-                        {
-                            if let Some((_, pending_args)) = obs.pending.pop()
-                                && obs.calls.len() < VM_OBSERVED_CALLS
-                            {
-                                obs.calls.push(ObservedCall {
-                                    arguments: pending_args,
-                                    result: ret_val.clone(),
-                                });
-                            }
-                        }
+                    if let Some(outcome) = self.finish_return(ret_val) {
+                        return outcome;
                     }
-                    if self.stack.frames.is_empty() {
-                        return ControlledOutcome::Returned(ret_val);
-                    }
-                    self.write_reg(done.destination as usize, ret_val, false);
-                    self.cur_frame_mut().pc = done.resume_pc;
                     continue;
                 }
                 Opcode::Stop => {

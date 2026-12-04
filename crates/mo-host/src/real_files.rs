@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 #[cfg(target_os = "linux")]
 use std::mem::MaybeUninit;
 #[cfg(target_os = "linux")]
@@ -58,14 +58,12 @@ struct RealFolderInner {
 
 pub(crate) struct RealFolder {
     inner: RefCell<RealFolderInner>,
-    open_folders: Rc<Cell<u32>>,
+    open_folders: std::sync::Arc<crate::HandleCounter>,
 }
 
 impl Drop for RealFolder {
     fn drop(&mut self) {
-        let cur = self.open_folders.get();
-        debug_assert!(cur != 0);
-        self.open_folders.set(cur.saturating_sub(1));
+        self.open_folders.release();
     }
 }
 
@@ -73,14 +71,12 @@ pub(crate) struct RealOpenFile {
     fd: OwnedFd,
     path: Value,
     read_only: bool,
-    open_files: Rc<Cell<u32>>,
+    open_files: std::sync::Arc<crate::HandleCounter>,
 }
 
 impl Drop for RealOpenFile {
     fn drop(&mut self) {
-        let cur = self.open_files.get();
-        debug_assert!(cur != 0);
-        self.open_files.set(cur.saturating_sub(1));
+        self.open_files.release();
     }
 }
 
@@ -130,7 +126,7 @@ pub(crate) fn open_root_dir(path: &Path) -> Result<OwnedFd, String> {
 
 pub(crate) fn make_real_folder_cap(
     heap: &Heap,
-    open_folders: &Rc<Cell<u32>>,
+    open_folders: &std::sync::Arc<crate::HandleCounter>,
     root_fd: BorrowedFd<'_>,
     cap: Capability,
     ty: u32,
@@ -153,9 +149,12 @@ pub(crate) fn make_real_folder_cap(
             parent: None,
             prefix: String::new(),
         }),
-        open_folders: Rc::clone(open_folders),
+        open_folders: std::sync::Arc::clone(open_folders),
     };
-    open_folders.set(open_folders.get() + 1);
+    open_folders.reserve(
+        mo_def::limits::MO_LIMIT_OPEN_FOLDERS,
+        "too many folders open at once",
+    )?;
     let cap_obj = crate::FolderCap::Real(Rc::new(folder));
     Ok(heap.alloc_capability(cap, ty, Rc::new(cap_obj))?)
 }
@@ -1011,7 +1010,7 @@ fn narrow_real_folder(
     heap: &Heap,
     types: &TypeTable,
     resolver: &mut ResolverState,
-    open_folders: &Rc<Cell<u32>>,
+    open_folders: &std::sync::Arc<crate::HandleCounter>,
     original: &Rc<RealFolder>,
     op: HostOpId,
     result_ty: u32,
@@ -1092,9 +1091,12 @@ fn narrow_real_folder(
             },
             prefix,
         }),
-        open_folders: Rc::clone(open_folders),
+        open_folders: std::sync::Arc::clone(open_folders),
     };
-    open_folders.set(open_folders.get() + 1);
+    open_folders.reserve(
+        mo_def::limits::MO_LIMIT_OPEN_FOLDERS,
+        "too many folders open at once",
+    )?;
 
     #[expect(
         clippy::expect_used,
@@ -1116,7 +1118,7 @@ fn real_write_bytes_or_open(
     heap: &Heap,
     types: &TypeTable,
     resolver: &mut ResolverState,
-    open_files: &Rc<Cell<u32>>,
+    open_files: &std::sync::Arc<crate::HandleCounter>,
     folder: &Rc<RealFolder>,
     op: HostOpId,
     result_ty: u32,
@@ -1226,9 +1228,12 @@ fn real_write_bytes_or_open(
         fd: file_fd,
         path: args[1].clone(),
         read_only: false,
-        open_files: Rc::clone(open_files),
+        open_files: std::sync::Arc::clone(open_files),
     });
-    open_files.set(open_files.get() + 1);
+    open_files.reserve(
+        mo_def::limits::MO_LIMIT_OPEN_FILES,
+        "too many files open at once",
+    )?;
     let cap_val = heap.alloc_capability(Capability::File, file_ty, Rc::new(handle))?;
     make_file_ok(heap, types, result_ty, cap_val)
 }
@@ -1389,8 +1394,8 @@ pub(crate) fn call_real_folder(
     heap: &Heap,
     types: &TypeTable,
     resolver: &mut ResolverState,
-    open_folders: &Rc<Cell<u32>>,
-    open_files: &Rc<Cell<u32>>,
+    open_folders: &std::sync::Arc<crate::HandleCounter>,
+    open_files: &std::sync::Arc<crate::HandleCounter>,
     folder: &Rc<RealFolder>,
     op: HostOpId,
     result_ty: u32,
@@ -1479,9 +1484,12 @@ pub(crate) fn call_real_folder(
                     fd: resolved.fd,
                     path: args[1].clone(),
                     read_only: true,
-                    open_files: Rc::clone(open_files),
+                    open_files: std::sync::Arc::clone(open_files),
                 });
-                open_files.set(open_files.get() + 1);
+                open_files.reserve(
+                    mo_def::limits::MO_LIMIT_OPEN_FILES,
+                    "too many files open at once",
+                )?;
                 let cap_val = heap.alloc_capability(Capability::File, file_ty, Rc::new(handle))?;
                 make_file_ok(heap, types, result_ty, cap_val)
             } else {

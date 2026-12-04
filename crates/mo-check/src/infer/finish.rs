@@ -625,12 +625,21 @@ impl<'a> InferState<'a> {
             let Some(mut cur) = start_opt else {
                 continue;
             };
+            let mut in_list = false;
             let found = loop {
                 let Some(&(pnote, slot)) = parent_of.get(&cur) else {
                     break None;
                 };
                 let psyn = self.notes[pnote.index()].syntax;
                 if psyn.is_some_and(|s| self.node(s).kind == SyntaxKind::Group) {
+                    cur = pnote;
+                    continue;
+                }
+                if psyn.is_some_and(|s| self.node(s).kind == SyntaxKind::List) {
+                    if in_list {
+                        break None;
+                    }
+                    in_list = true;
                     cur = pnote;
                     continue;
                 }
@@ -664,10 +673,26 @@ impl<'a> InferState<'a> {
                 let Some(param_index) = param_index else {
                     break None;
                 };
+                let task = pg.symbol.is_some_and(|target| {
+                    let scope = self.interfaces.scope(target.module);
+                    if !scope.library || scope.name.as_deref() != Some("Task") {
+                        return false;
+                    }
+                    match self.interfaces.symbol(target).name.as_str() {
+                        "all" | "race" => in_list && param_index == 0,
+                        "both" => !in_list && param_index <= 1,
+                        "map_bounded" => !in_list && param_index == 2,
+                        _ => false,
+                    }
+                });
+                if in_list && !task {
+                    break None;
+                }
                 break Some(ScopedLambdaArg {
                     callee_symbol: pg.symbol,
                     callee_native: pg.native.clone(),
                     param_index,
+                    task,
                 });
             };
             out[lam_idx] = found;
@@ -707,7 +732,17 @@ impl<'a> InferState<'a> {
                 }
                 if capability {
                     let prev_span = self.locals[cap.local.index()].name.span(self.tree());
-                    if self.checked && scoped_call.is_some() {
+                    if scoped_call.as_ref().is_some_and(|call| call.task)
+                        && !crate::captures::task_accepts_capture(self.signatures.types.get(ty_id))
+                    {
+                        let _ = self.problem(
+                            ErrorCode::CapabilityCapture,
+                            cap.use_span,
+                            "a task cannot capture this capability or a value holding it",
+                            Some("Keep single-stream handles in the task that opens them (reference 14)."),
+                            Some(prev_span),
+                        );
+                    } else if self.checked && scoped_call.is_some() {
                         self.lambdas[lam_idx].cap_captures.push((
                             cap.local,
                             cap.use_span,

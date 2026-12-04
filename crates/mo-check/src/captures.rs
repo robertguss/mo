@@ -598,6 +598,26 @@ fn compute_non_escaping_params(
     (non_escaping, sym_to_func)
 }
 
+pub(crate) fn task_accepts_capture(ty: &crate::types::SourceType) -> bool {
+    ty.kind == SourceTypeKind::Named
+        && ty.module.is_none()
+        && matches!(
+            ty.name.as_str(),
+            "Network"
+                | "Files"
+                | "ReadFiles"
+                | "Command"
+                | "Sqlite"
+                | "Clock"
+                | "Env"
+                | "Args"
+                | "SecureRandom"
+                | "Console"
+                | "Actor"
+                | "Simulation"
+        )
+}
+
 fn check_body_scoped_captures(
     body: &CheckedBody,
     non_escaping: &[u32],
@@ -608,6 +628,11 @@ fn check_body_scoped_captures(
 ) -> u32 {
     let mut escaping_generic = 0u32;
     for lam in &body.lambdas {
+        if lam.scoped_call.as_ref().is_some_and(|call| call.task) {
+            escaping_generic |= lam.generic_captures;
+            continue;
+        }
+
         let non_escaping_ok = lam.scoped_call.as_ref().is_some_and(|sc| {
             is_callee_param_non_escaping(
                 sc.callee_symbol,

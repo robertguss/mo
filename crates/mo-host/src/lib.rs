@@ -23,9 +23,10 @@ mod sqlite;
 pub mod trace;
 pub mod trace_file;
 pub mod websocket;
+mod worker;
+pub use worker::{WorkerCapability, WorkerHost};
 
 use sha2::{Digest, Sha256};
-use std::cell::Cell;
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -92,6 +93,68 @@ impl From<HeapError> for HostError {
     fn from(_: HeapError) -> Self {
         Self::OutOfMemory {
             value_bytes_limit: false,
+        }
+    }
+}
+
+pub(crate) struct HandleCounter(std::sync::atomic::AtomicU32);
+
+impl HandleCounter {
+    fn new(count: u32) -> Self {
+        Self(std::sync::atomic::AtomicU32::new(count))
+    }
+
+    fn get(&self) -> u32 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn reserve(&self, limit: u64, reason: &'static str) -> Result<(), HostError> {
+        use std::sync::atomic::Ordering;
+        self.0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+                (u64::from(count) < limit).then(|| count + 1)
+            })
+            .map(|_| ())
+            .map_err(|_| HostError::Bug {
+                reason,
+                detail: None,
+            })
+    }
+
+    fn release(&self) {
+        let count = self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        debug_assert!(count > 0);
+    }
+}
+
+pub(crate) struct HandleReservation<'a> {
+    counter: &'a std::sync::Arc<HandleCounter>,
+    reserved: bool,
+}
+
+impl<'a> HandleReservation<'a> {
+    pub(crate) fn acquire(
+        counter: &'a std::sync::Arc<HandleCounter>,
+        limit: u64,
+        reason: &'static str,
+    ) -> Result<Self, HostError> {
+        counter.reserve(limit, reason)?;
+        Ok(Self {
+            counter,
+            reserved: true,
+        })
+    }
+
+    pub(crate) fn retain(mut self) -> std::sync::Arc<HandleCounter> {
+        self.reserved = false;
+        std::sync::Arc::clone(self.counter)
+    }
+}
+
+impl Drop for HandleReservation<'_> {
+    fn drop(&mut self) {
+        if self.reserved {
+            self.counter.release();
         }
     }
 }
@@ -227,18 +290,22 @@ pub struct HostContext {
     resolver: ResolverState,
     #[cfg(unix)]
     sqlite_pool: Option<SqlitePool>,
-    open_folders: Rc<Cell<u32>>,
-    open_files: Rc<Cell<u32>>,
-    open_connections: Rc<Cell<u32>>,
-    open_databases: Rc<Cell<u32>>,
-    open_processes: Rc<Cell<u32>>,
-    open_windows: Rc<Cell<u32>>,
+    open_folders: std::sync::Arc<crate::HandleCounter>,
+    open_files: std::sync::Arc<crate::HandleCounter>,
+    open_connections: std::sync::Arc<crate::HandleCounter>,
+    open_databases: std::sync::Arc<crate::HandleCounter>,
+    open_processes: std::sync::Arc<crate::HandleCounter>,
+    open_windows: std::sync::Arc<crate::HandleCounter>,
     display_manager: Rc<RefCell<mo_gui::DisplayManager>>,
     allowed_hosts: Option<Vec<network::TargetRule>>,
     authorized_sse_relays: HashSet<[u8; 32]>,
     read_only_sandbox: bool,
     started: bool,
     trace_mode: Option<TraceMode>,
+    task_parallel: bool,
+    task_inline: bool,
+    task_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    task_input: Option<std::sync::Arc<std::sync::Mutex<BufReader<io::Stdin>>>>,
     chaos: Option<chaos::ChaosController>,
 }
 
@@ -259,12 +326,12 @@ impl HostContext {
             resolver: ResolverState::new(),
             #[cfg(unix)]
             sqlite_pool: None,
-            open_folders: Rc::new(Cell::new(0)),
-            open_files: Rc::new(Cell::new(0)),
-            open_connections: Rc::new(Cell::new(0)),
-            open_databases: Rc::new(Cell::new(0)),
-            open_processes: Rc::new(Cell::new(0)),
-            open_windows: Rc::new(Cell::new(0)),
+            open_folders: std::sync::Arc::new(crate::HandleCounter::new(0)),
+            open_files: std::sync::Arc::new(crate::HandleCounter::new(0)),
+            open_connections: std::sync::Arc::new(crate::HandleCounter::new(0)),
+            open_databases: std::sync::Arc::new(crate::HandleCounter::new(0)),
+            open_processes: std::sync::Arc::new(crate::HandleCounter::new(0)),
+            open_windows: std::sync::Arc::new(crate::HandleCounter::new(0)),
             display_manager: Rc::new(RefCell::new(mo_gui::DisplayManager::new())),
             allowed_hosts: None,
             authorized_sse_relays: HashSet::new(),
@@ -272,7 +339,30 @@ impl HostContext {
             started: false,
             trace_mode: None,
             chaos: None,
+            task_parallel: false,
+            task_inline: false,
+            task_cancel: None,
+            task_input: None,
         }
+    }
+
+    pub fn enable_parallel_tasks(&mut self) {
+        self.task_parallel = true;
+        self.task_input = Some(std::sync::Arc::new(std::sync::Mutex::new(BufReader::new(
+            io::stdin(),
+        ))));
+    }
+
+    pub fn set_inline_tasks(&mut self, inline: bool) -> bool {
+        std::mem::replace(&mut self.task_inline, inline)
+    }
+
+    pub fn tasks_are_inline(&self) -> bool {
+        self.task_inline
+    }
+
+    pub fn parallel_tasks_enabled(&self) -> bool {
+        self.task_parallel && self.trace_player().is_none()
     }
 
     /// Creates a stdio host context rooted at `root_dir` for real `Files` / `ReadFiles` /
@@ -336,12 +426,12 @@ impl HostContext {
             resolver: ResolverState::new(),
             #[cfg(unix)]
             sqlite_pool: None,
-            open_folders: Rc::new(Cell::new(0)),
-            open_files: Rc::new(Cell::new(0)),
-            open_connections: Rc::new(Cell::new(0)),
-            open_databases: Rc::new(Cell::new(0)),
-            open_processes: Rc::new(Cell::new(0)),
-            open_windows: Rc::new(Cell::new(0)),
+            open_folders: std::sync::Arc::new(crate::HandleCounter::new(0)),
+            open_files: std::sync::Arc::new(crate::HandleCounter::new(0)),
+            open_connections: std::sync::Arc::new(crate::HandleCounter::new(0)),
+            open_databases: std::sync::Arc::new(crate::HandleCounter::new(0)),
+            open_processes: std::sync::Arc::new(crate::HandleCounter::new(0)),
+            open_windows: std::sync::Arc::new(crate::HandleCounter::new(0)),
             display_manager: Rc::new(RefCell::new(mo_gui::DisplayManager::new())),
             allowed_hosts: None,
             authorized_sse_relays: HashSet::new(),
@@ -349,6 +439,10 @@ impl HostContext {
             started: false,
             trace_mode: None,
             chaos: None,
+            task_parallel: false,
+            task_inline: false,
+            task_cancel: None,
+            task_input: None,
         }
     }
 
@@ -470,6 +564,33 @@ impl HostContext {
         }
     }
 
+    fn use_console_input<T>(&mut self, read: impl FnOnce(&mut dyn BufRead) -> T) -> T {
+        use std::sync::TryLockError;
+        let Some(shared) = &self.task_input else {
+            return read(&mut self.input);
+        };
+        if let Some(cancel) = &self.task_cancel {
+            loop {
+                match shared.try_lock() {
+                    Ok(lock) => return read(&mut worker::WorkerInput::new(lock, cancel)),
+                    Err(TryLockError::Poisoned(poisoned)) => {
+                        return read(&mut worker::WorkerInput::new(poisoned.into_inner(), cancel));
+                    }
+                    Err(TryLockError::WouldBlock) => {
+                        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                            return read(&mut io::empty());
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+            }
+        }
+        let mut lock = shared
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        read(&mut *lock)
+    }
+
     #[cfg(unix)]
     fn ensure_root_fd(&mut self) -> Result<&OwnedFd, HostError> {
         if let Some(ref fd) = self.root_fd {
@@ -544,7 +665,7 @@ impl HostContext {
             }
             #[cfg(unix)]
             Capability::Files | Capability::ReadFiles => {
-                let open_folders = Rc::clone(&self.open_folders);
+                let open_folders = std::sync::Arc::clone(&self.open_folders);
                 let root_fd = self.ensure_root_fd()?;
                 real_files::make_real_folder_cap(heap, &open_folders, root_fd.as_fd(), cap, ty)
             }
@@ -556,13 +677,13 @@ impl HostContext {
             }
             #[cfg(unix)]
             Capability::Sqlite => {
-                let open_folders = Rc::clone(&self.open_folders);
+                let open_folders = std::sync::Arc::clone(&self.open_folders);
                 let sqlite_fd = self.ensure_sqlite_fd()?;
                 sqlite::make_real_sqlite(heap, &open_folders, sqlite_fd.as_fd(), ty)
             }
             #[cfg(unix)]
             Capability::Command => {
-                let open_folders = Rc::clone(&self.open_folders);
+                let open_folders = std::sync::Arc::clone(&self.open_folders);
                 let root_fd = self.ensure_root_fd()?;
                 command::make_real_command(heap, &open_folders, root_fd.as_fd(), ty)
             }
@@ -866,9 +987,9 @@ impl HostContext {
                 let state = downcast_cap::<ConsoleState>(&args[0], "Console capability");
                 match state {
                     ConsoleState::Fake(fake) => fake.borrow_mut().read_line(heap, types, result_ty),
-                    ConsoleState::Real => {
-                        read_console_line(&mut self.input, heap, types, result_ty)
-                    }
+                    ConsoleState::Real => self.use_console_input(|input| {
+                        read_console_line(input, heap, types, result_ty)
+                    }),
                 }
             }
             HostOpId::ConsoleReadBytes => {
@@ -884,7 +1005,8 @@ impl HostContext {
                     ConsoleState::Fake(fake) => {
                         read_console_bytes(&mut fake.borrow_mut().input, heap, count as usize)
                     }
-                    ConsoleState::Real => read_console_bytes(&mut self.input, heap, count as usize),
+                    ConsoleState::Real => self
+                        .use_console_input(|input| read_console_bytes(input, heap, count as usize)),
                 }
             }
             HostOpId::ConsoleWrittenBytes => {
@@ -949,7 +1071,11 @@ impl HostContext {
             }
             HostOpId::ClockMonotonic => clock_random::clock_monotonic(&args[0]),
             HostOpId::ClockNow => clock_random::clock_now(&args[0]),
-            HostOpId::ClockSleep => clock_random::clock_sleep(&args[0], args[1].as_duration()),
+            HostOpId::ClockSleep => clock_random::clock_sleep(
+                &args[0],
+                args[1].as_duration(),
+                self.task_cancel.as_deref(),
+            ),
 
             // Random & SecureRandom (4 ops)
             HostOpId::RandomSeeded => {
@@ -1143,9 +1269,15 @@ impl HostContext {
             | HostOpId::ConnectionWebsocketFrameRaw
             | HostOpId::ConnectionWebsocketStepRaw
             | HostOpId::ConnectionSend
-            | HostOpId::ConnectionReceive => {
-                network::call_network(heap, types, &self.open_connections, op, result_ty, args)
-            }
+            | HostOpId::ConnectionReceive => network::call_network(
+                heap,
+                types,
+                &self.open_connections,
+                op,
+                result_ty,
+                args,
+                self.task_cancel.as_deref(),
+            ),
 
             // Sqlite & Sqlite.Database (8 ops)
             HostOpId::SqliteFake => sqlite::sqlite_fake(heap, result_ty, args.first()),
@@ -1192,6 +1324,7 @@ impl HostContext {
                 #[cfg(unix)]
                 &mut self.resolver,
                 command::CommandCounters {
+                    cancel: self.task_cancel.as_deref(),
                     open_folders: &self.open_folders,
                     open_processes: &self.open_processes,
                 },
