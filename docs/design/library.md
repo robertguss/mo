@@ -334,6 +334,7 @@ no functions, only tests that pin what reference section 14 says they do.
 | `i64_be_at(offset)` | primitive | `BYTES_I64_BE_AT` | reads 8 big-endian bytes as signed 64-bit `Int`, or `None` out of bounds |
 | `empty?` | primitive | `BYTES_IS_EMPTY` | `true` iff `size == 0`, matching `Text.empty?`, `List.empty?`, `Map.empty?`, and `Set.empty?` |
 | `compare_slice_at(offset, len, other)` | primitive | `BYTES_COMPARE_SLICE_AT` | zero-allocation unsigned lexicographic `memcmp` of a slice against `other`, or `None` out of bounds |
+| `push(byte)` | primitive | `BYTES_PUSH` | Appends one byte |
 | `concat(other)` | primitive | `BYTES_CONCAT` | |
 | `find(needle, from)` | primitive | `BYTES_FIND` | |
 | `from_u16_le` | primitive | `BYTES_FROM_U16_LE` | |

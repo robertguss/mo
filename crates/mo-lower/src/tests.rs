@@ -96,31 +96,44 @@ fn check_and_lower(source: &str, with_lib: bool, tests_mode: bool) -> (Option<St
     (Some(printed), diags)
 }
 
-fn check_lower_compile_and_run_with_lib(source: &str, with_lib: bool) -> i64 {
+fn compile_test_image(source: &str, with_lib: bool) -> mo_vm::Image {
     let mut sources = SourceMap::new();
     let mut diags = DiagBag::new();
     let (modules, _tmp_guard) = load_test_program(&mut sources, source, with_lib, &mut diags);
+    assert!(modules.is_some(), "load failed: {:?}", diags.items());
     let modules = modules.expect("load");
-    let checked = check_program(Some(&sources), modules, &mut diags).expect("check");
-    let lowered = lower_services(&checked, Some(&sources), &mut diags).expect("lower");
-    let bytes = mo_codegen::compile(&lowered.arena, &lowered.program, &mut diags).expect("compile");
+    let checked = check_program(Some(&sources), modules, &mut diags);
+    assert!(checked.is_some(), "check failed: {:?}", diags.items());
+    let checked = checked.expect("check");
+    let lowered = lower_services(&checked, Some(&sources), &mut diags);
+    assert!(lowered.is_some(), "lowering failed: {:?}", diags.items());
+    let lowered = lowered.expect("lower");
+    let bytes = mo_codegen::compile(&lowered.arena, &lowered.program, &mut diags);
     assert!(!diags.has_any(), "unexpected diags: {:?}", diags.items());
+    let bytes = bytes.expect("compile");
     let file = mo_bytecode::load(&bytes).expect("bytecode verifies");
-    let image = mo_vm::Image::init(file, mo_vm::Limits::default()).expect("image init");
+    mo_vm::Image::init(file, mo_vm::Limits::default()).expect("image init")
+}
+
+fn returned(image: &mo_vm::Image, outcome: mo_vm::Outcome) -> mo_heap::Value {
+    match outcome {
+        mo_vm::Outcome::Returned(value) => Ok(value),
+        mo_vm::Outcome::Failed(defect) | mo_vm::Outcome::Stopped(defect) => {
+            Err(mo_vm::render_defect(image.file(), &defect))
+        }
+    }
+    .expect("VM returned a value")
+}
+
+fn check_lower_compile_and_run_with_lib(source: &str, with_lib: bool) -> i64 {
+    let image = compile_test_image(source, with_lib);
     let entry = image.find_main_entry().expect("main entry");
     let mut process = mo_vm::Process::new(
         &image,
         mo_vm::Limits::default(),
         mo_host::HostContext::stdio(Vec::new(), Vec::new()),
     );
-    let outcome = process.call(entry, Vec::new());
-    let returned = match outcome {
-        mo_vm::Outcome::Returned(value) => Ok(value.as_int()),
-        mo_vm::Outcome::Failed(defect) | mo_vm::Outcome::Stopped(defect) => {
-            Err(mo_vm::render_defect(image.file(), &defect))
-        }
-    };
-    returned.expect("VM did not return")
+    returned(&image, process.call(entry, Vec::new())).as_int()
 }
 
 fn check_lower_compile_and_run(source: &str) -> i64 {
@@ -707,4 +720,185 @@ end
     let (core, diags) = check_and_lower(src, true, false);
     assert!(core.is_some() && !diags.has_any(), "{:?}", diags.items());
     assert_eq!(check_lower_compile_and_run_with_lib(src, true), 0);
+}
+
+#[test]
+fn collection_cursors_iterate_without_heap_space() {
+    let image = compile_test_image(
+        r#"module Main
+
+struct Row
+  n: Int
+  label: Text
+end
+
+enum Item
+  Blank
+  Number(n: Int, label: Text)
+end
+
+fn integers() : Map(Int, Int)
+  var many: Map(Int, Int) = {}
+  for n in 0..10001
+    many = many.set(n, n)
+  end
+  many.remove(1)
+end
+
+many = integers()
+members = (0..10001).to_list.to_set.remove(1)
+texts = {"ab": "c", "x": "yz"}
+decimals = {0: 1.25, 1: 2.75}
+ranges = {0: 1..3}
+rows = {0: Row(n: 6, label: "row")}
+choices = {0: Number(n: 7, label: "item")}
+text_members = ["abc"].to_set
+decimal_members = [1.25, 2.75].to_set
+row_members = [Row(n: 8, label: "set")].to_set
+
+fn main() : Int
+  var sum = 0
+  for (key, value) in many
+    sum += key + value
+  end
+  for n in members
+    sum += n
+  end
+  for (key, value) in texts
+    sum += key.byte_count + value.byte_count
+  end
+  for (_, d) in decimals
+    if d > 1.0
+      sum += 1
+    end
+  end
+  for (_, r) in ranges
+    for _ in r
+      sum += 1
+    end
+  end
+  for (_, row) in rows
+    sum += row.n
+  end
+  for (_, choice) in choices
+    case choice
+      Blank: sum += 100
+      Number(n: n, label: _): sum += n
+    end
+  end
+  for t in text_members
+    sum += t.byte_count
+  end
+  for d in decimal_members
+    if d > 1.0
+      sum += 1
+    end
+  end
+  for row in row_members
+    sum += row.n
+  end
+  for _ in members
+    sum += 1
+  end
+  return 0 if sum == 150025033
+  1
+end
+"#,
+        false,
+    );
+    let limits = mo_vm::Limits {
+        heap_size: 0,
+        ..mo_vm::Limits::default()
+    };
+    let mut process = mo_vm::Process::new(
+        &image,
+        limits,
+        mo_host::HostContext::stdio(Vec::new(), Vec::new()),
+    );
+    let entry = image.find_main_entry().expect("main entry");
+    assert_eq!(
+        returned(&image, process.call(entry, Vec::new())).as_int(),
+        0
+    );
+    assert_eq!(process.memory_peak(), 0);
+}
+
+#[test]
+fn collection_cursors_keep_the_original_snapshot_after_mutation() {
+    let source = r#"module Main
+
+fn main() : Int
+  var map = {1: 2, 3: 4, 5: 6}.remove(3)
+  var set = [1, 3, 5].to_set.remove(3)
+  var order = 0
+  for pair in map
+    map = map.remove(5).set(9, 9)
+    order = order * 10 + pair.0 + pair.1
+  end
+  for item in set
+    set = set.remove(5).add(9)
+    order = order * 10 + item
+  end
+  return 0 if map.keys != [1, 9] or set.to_list != [1, 9]
+  return 1 if order == 4115
+  0
+end
+"#;
+    assert_eq!(check_lower_compile_and_run(source), 1);
+}
+
+#[test]
+fn bytes_builder_grows_one_buffer() {
+    let image = compile_test_image(
+        r#"module Main
+
+use BytesBuilder
+
+fn grow(seed: Bytes, count: Int) : Bytes
+  var builder = BytesBuilder.from_bytes(seed)
+  for _ in 0..count
+    builder = builder.push_byte(b'a')
+  end
+  return builder.build if builder.size == count and not builder.empty?
+  stop "invalid builder size"
+end
+
+fn main() : Int
+  grow(Bytes.empty, 1).size
+end
+"#,
+        true,
+    );
+    let file = image.file();
+    let find = |name: &str| {
+        (0..file.functions.len() as u32)
+            .find(|&index| file.function_name(index) == name)
+            .expect("compiled function")
+    };
+    for name in ["BytesBuilder.size", "BytesBuilder.empty?"] {
+        assert_eq!(
+            file.functions[find(name) as usize].parameters[0].ownership,
+            mo_bytecode::ParamOwnership::Borrowed
+        );
+    }
+    assert_eq!(
+        file.functions[find("BytesBuilder.push_byte") as usize].parameters[0].ownership,
+        mo_bytecode::ParamOwnership::Owned
+    );
+    let count = 100_000;
+    let mut process = mo_vm::Process::new(
+        &image,
+        mo_vm::Limits::default(),
+        mo_host::HostContext::stdio(Vec::new(), Vec::new()),
+    );
+    let seed = process.heap().alloc_bytes(Vec::new()).expect("seed");
+    let id = seed.as_heap_ref().node_id();
+    let overhead = process.memory_used();
+    let value = returned(
+        &image,
+        process.call(find("Main.grow"), vec![seed, mo_heap::Value::Int(count)]),
+    );
+    assert_eq!(value.as_heap_ref().node_id(), id);
+    assert_eq!(value.as_bytes(), vec![b'a'; count as usize]);
+    assert_eq!(process.memory_peak(), overhead + count as usize);
 }

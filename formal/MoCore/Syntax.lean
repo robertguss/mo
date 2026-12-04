@@ -314,7 +314,7 @@ inductive BytesOp where
   | size | get | decodeUtf8 | slice | join | toHex | fromHex | toBase64url | fromBase64url
   | empty | zeroed | fromList | toList | fromU16Be | fromU32Be | fromI64Be
   | u16BeAt | u32BeAt | i64BeAt | isEmpty | compareSliceAt
-  | concat | find | fromU16Le | fromU32Le | fromI64Le | u16LeAt | u32LeAt | i64LeAt
+  | push | concat | find | fromU16Le | fromU32Le | fromI64Le | u16LeAt | u32LeAt | i64LeAt
   | fromF32Be | fromF32Le | fromF64Be | fromF64Le | f32BeAt | f32LeAt | f64BeAt | f64LeAt
   deriving DecidableEq, Repr, Inhabited
 
@@ -542,6 +542,7 @@ def BytesOp.sig : BytesOp → List Ty × Ty
   | .u16BeAt | .u32BeAt | .i64BeAt => ([.bytes, .int], .option .int)
   | .isEmpty => ([.bytes], .bool)
   | .compareSliceAt => ([.bytes, .int, .int, .bytes], .option .ordering)
+  | .push => ([.bytes, .byte], .bytes)
   | .concat => ([.bytes, .bytes], .bytes)
   | .find => ([.bytes, .bytes, .int], .option .int)
   | .fromU16Le | .fromU32Le | .fromI64Le => ([.int], .bytes)

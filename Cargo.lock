@@ -1335,6 +1335,7 @@ dependencies = [
  "mo-codegen",
  "mo-core",
  "mo-def",
+ "mo-heap",
  "mo-host",
  "mo-syntax",
  "mo-vm",

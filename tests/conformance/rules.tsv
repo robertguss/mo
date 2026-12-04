@@ -242,8 +242,8 @@ rule	accepts	refuses	stops	gap	drivers	cost	untestable
 14/5	ref-library-natives,num-decimal-boundaries				lib/float.mo:parse
 14/6	txt-counts,txt-lines-words,txt-split-join,txt-trim-pad,txt-search,txt-replace-repeat,txt-parse-numbers,ref-library-natives		fail-bug-split-empty,fail-bug-replace-empty,fail-bug-repeat-negative		crates/mo-prim/src/lib.rs:text_and_bytes_prims_and_unimplemented_errors,ci/check_primitives.py:text_cases
 14/7	txt-case-chars,txt-chars-roundtrip
-14/8	ref-library-natives,txt-invalid-utf8-file,cap-network-forms,cap-files-binary,dx-bytes-lambda-discard		fail-bug-slice-negative		crates/mo-prim/src/lib.rs:text_and_bytes_prims_and_unimplemented_errors
-14/9					lib/bytes-builder.mo:build
+14/8	ref-library-natives,txt-invalid-utf8-file,cap-network-forms,cap-files-binary,dx-bytes-lambda-discard		fail-bug-slice-negative		crates/mo-prim/src/lib.rs:text_and_bytes_prims_and_unimplemented_errors,lib/bytes-builder.mo:push_byte
+14/9					lib/bytes-builder.mo:build,crates/mo-lower/src/tests.rs:bytes_builder_grows_one_buffer
 14/10	col-list-basics,col-list-slicing,col-list-map-find,col-list-enumerate-zip,ref-library-natives,col-list-order-ties		fail-bug-take-negative,fail-bug-drop-negative
 14/11	col-map-basics,col-map-order,col-map-counting,col-map-equality
 14/12	col-set-basics

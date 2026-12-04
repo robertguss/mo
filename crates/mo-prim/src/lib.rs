@@ -198,6 +198,7 @@ pub fn call(
         | PrimId::BytesI64BeAt
         | PrimId::BytesIsEmpty
         | PrimId::BytesCompareSliceAt
+        | PrimId::BytesPush
         | PrimId::BytesConcat
         | PrimId::BytesFind
         | PrimId::BytesFromU16Le

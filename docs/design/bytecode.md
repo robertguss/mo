@@ -865,6 +865,18 @@ None runs off the end of the code.
 | `prim r_d, p, t, r_1, …, r_n` | a primitive (section 6). `t` is the function type of its signature at its instantiation, such as `fn(List(Int), Int) : Option(Int)` for `List.get`, so the verifier and the VM know the type of every argument and of the result, even for a primitive with no parameters, such as `Set.empty` |
 | `host r_d, h, r_c, r_1, …, r_n` | a capability operation (section 7). `r_c` is the capability, which it reads. A fake constructor has no capability to call through, so it is `host r_d, h, r_1, …, r_n`, and only spec code may use it (section 9) |
 | `sim r_d, op, D, T, r_1, …, r_n` | opcode 87, VM-handled `SIMOP` family; fixed immediate operation/descriptor/tool indices, all argument registers borrowed. START=0, SEND=1, ADVANCE=2, CRASH=3, RESTART=4. Start takes Time, returns Simulation and is spec-only. Send takes the handle plus descriptor-selected tool arguments and returns Result(complete handler result, SimulationError). Advance takes handle/Duration; crash/restart take handle; controls return Unit. Controls require D=T=0; start requires T=0. The verifier checks all indices, arities and types against service descriptors; no fixed host signature is used. |
+| `map_next r_d, r_map, r_from` | opcode 88, searches the Map slots in insertion order starting at nonnegative Int `r_from` and writes the next occupied slot as Int, or -1 at the end. |
+| `map_key r_d, r_map, r_slot` | opcode 89, writes the key at the given Int slot. |
+| `map_val r_d, r_map, r_slot` | opcode 90, writes the value at the given Int slot. |
+| `set_next r_d, r_set, r_from` | opcode 91, searches Set slots in the same way as `map_next`. |
+| `set_elem r_d, r_set, r_slot` | opcode 92, writes the element at the given Int slot. |
+
+Cursor instructions borrow the collection and index registers. Projections write
+an owned copy of the stored value and trap on negative, out-of-bounds, or vacant
+slots. The next instructions trap on negative starts. Advancing from the previous
+slot plus one scans each slot at most once. Table compaction keeps scan work
+linear in the number of entries. The loop retains the original collection, so a
+write to another binding uses copy-on-write.
 
 `set_field`, and every primitive that "changes" a collection, work the same
 way:

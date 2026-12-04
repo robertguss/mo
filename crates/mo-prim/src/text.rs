@@ -712,6 +712,11 @@ pub fn call(
             let start = (from as u64).min(end as u64) as usize;
             Ok(heap.alloc_bytes(bytes[start..end].to_vec())?)
         }
+        PrimId::BytesPush => {
+            let byte = args[1].as_byte();
+            check_value_bytes_fit(args[0].as_bytes().len().saturating_add(1))?;
+            Ok(heap.bytes_push(&mut args[0], byte)?)
+        }
         PrimId::BytesConcat => {
             let total = args[0]
                 .as_bytes()

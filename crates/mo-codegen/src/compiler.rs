@@ -105,6 +105,7 @@ pub struct OwnershipSlot {
 /// Adjacency list edge in the ownership graph (`struct edge`).
 #[derive(Debug, Clone, Copy)]
 pub struct Edge {
+    pub projection: bool,
     pub to: u32,
     pub next: u32,
 }

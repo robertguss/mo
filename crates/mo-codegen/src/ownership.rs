@@ -2,7 +2,7 @@
 //! matching `src/codegen/ownership.c`.
 
 use mo_bytecode::{
-    ABILITY_EQUAL, ABILITY_HASH, FunctionKind, NO_INDEX, ParamOwnership, TypeKind,
+    ABILITY_EQUAL, ABILITY_HASH, CaseShape, FunctionKind, NO_INDEX, ParamOwnership, TypeKind,
     types::compute_abilities,
 };
 use mo_core::Expr;
@@ -88,6 +88,10 @@ impl<'a> Compiler<'a> {
     }
 
     fn depends(&mut self, from: u32, to: u32) -> bool {
+        self.add_dependency(from, to, false)
+    }
+
+    fn add_dependency(&mut self, from: u32, to: u32, projection: bool) -> bool {
         if from == NO_INDEX || to == NO_INDEX || from == to {
             return true;
         }
@@ -104,7 +108,11 @@ impl<'a> Compiler<'a> {
         }
         let edge_id = self.edges.len() as u32;
         let next = self.ownership[from as usize].edges;
-        self.edges.push(Edge { to, next });
+        self.edges.push(Edge {
+            projection,
+            to,
+            next,
+        });
         self.ownership[from as usize].edges = edge_id;
         true
     }
@@ -132,7 +140,14 @@ impl<'a> Compiler<'a> {
         }
     }
 
-    fn borrow_walk(&mut self, func_idx: usize, node_id: NodeId, tail: bool, depth: u32) -> bool {
+    fn borrow_walk(
+        &mut self,
+        func_idx: usize,
+        node_id: NodeId,
+        tail: bool,
+        depth: u32,
+        ref_fields: &mut Vec<u32>,
+    ) -> bool {
         debug_assert!(u64::from(depth) < MO_LIMIT_CORE_DEPTH);
         let core_id = self.node(node_id).core;
         let reg = self.node(node_id).reg;
@@ -140,7 +155,7 @@ impl<'a> Compiler<'a> {
         let children = self.node(node_id).children.clone();
 
         if matches!(self.arena.expr(core_id), Expr::Case { .. }) {
-            if !self.borrow_walk(func_idx, children[0], false, depth + 1) {
+            if !self.borrow_walk(func_idx, children[0], false, depth + 1, ref_fields) {
                 return false;
             }
             let scrut_reg = self.node(children[0]).reg;
@@ -150,15 +165,25 @@ impl<'a> Compiler<'a> {
             for (i, &arm_id) in children[1..].iter().enumerate() {
                 let body_id = self.node(arm_id).children[0];
                 let binds = self.node(arm_id).binds.clone();
+                let ref_projection = children.len() == 2
+                    && self.types.items[scrut_ty as usize].kind == TypeKind::Choice
+                    && self.types.case_shape(scrut_ty, cases[i]) == CaseShape::Ref;
                 if !binds.is_empty() && self.reuses_ctor(scrut_ty, cases[i], body_id, 0) {
                     self.seed(scrut_flow);
                 }
                 for b in binds {
                     let field = self.flow_id(func_idx, b);
-                    self.seed(field);
+                    if ref_projection {
+                        ref_fields.push(field);
+                        if !self.add_dependency(field, scrut_flow, true) {
+                            return false;
+                        }
+                    } else {
+                        self.seed(field);
+                    }
                 }
                 let body_flow = self.flow_id(func_idx, self.node(body_id).reg);
-                if !self.borrow_walk(func_idx, body_id, tail, depth + 1)
+                if !self.borrow_walk(func_idx, body_id, tail, depth + 1, ref_fields)
                     || !self.depends(own, body_flow)
                     || !self.depends(body_flow, own)
                 {
@@ -174,7 +199,7 @@ impl<'a> Compiler<'a> {
                         Expr::Join { .. } => true,
                         _ => false,
                     };
-                if !self.borrow_walk(func_idx, child, child_tail, depth + 1) {
+                if !self.borrow_walk(func_idx, child, child_tail, depth + 1, ref_fields) {
                     return false;
                 }
             }
@@ -269,6 +294,7 @@ impl<'a> Compiler<'a> {
     }
 
     pub fn borrow_infer(&mut self) -> bool {
+        let mut ref_fields = Vec::new();
         let count = self.function_count as usize;
         for i in 0..count {
             if self.funs[i].kind == FunctionKind::Init {
@@ -287,7 +313,7 @@ impl<'a> Compiler<'a> {
                 self.seed(fid);
             }
             if let Some(body) = self.bodies[i].body
-                && !self.borrow_walk(i, body, true, 0)
+                && !self.borrow_walk(i, body, true, 0, &mut ref_fields)
             {
                 return false;
             }
@@ -299,21 +325,15 @@ impl<'a> Compiler<'a> {
                 queue.push(i as u32);
             }
         }
-        let mut at = 0usize;
-        while at < queue.len() {
-            let cur = queue[at] as usize;
-            at += 1;
-            let mut e = self.ownership[cur].edges;
-            while e != NO_INDEX {
-                let edge = self.edges[e as usize];
-                let to = edge.to as usize;
-                if !self.ownership[to].owned {
-                    self.ownership[to].owned = true;
-                    queue.push(edge.to);
-                }
-                e = edge.next;
+        self.propagate_ownership(&mut queue, true);
+        queue.clear();
+        for field in ref_fields {
+            if !self.ownership[field as usize].owned {
+                self.seed(field);
+                queue.push(field);
             }
         }
+        self.propagate_ownership(&mut queue, false);
 
         for i in 0..count {
             let pcount = self.funs[i].parameters.len();
@@ -326,6 +346,24 @@ impl<'a> Compiler<'a> {
             }
         }
         true
+    }
+
+    fn propagate_ownership(&mut self, queue: &mut Vec<u32>, follow_projection_edges: bool) {
+        let mut at = 0usize;
+        while at < queue.len() {
+            let cur = queue[at] as usize;
+            at += 1;
+            let mut e = self.ownership[cur].edges;
+            while e != NO_INDEX {
+                let edge = self.edges[e as usize];
+                let to = edge.to as usize;
+                if (follow_projection_edges || !edge.projection) && !self.ownership[to].owned {
+                    self.ownership[to].owned = true;
+                    queue.push(edge.to);
+                }
+                e = edge.next;
+            }
+        }
     }
 
     pub fn live_charge(&mut self, func_idx: usize, count: u64) -> bool {

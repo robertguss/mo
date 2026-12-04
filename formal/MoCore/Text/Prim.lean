@@ -57,7 +57,7 @@ def bytesOps : List (String × BytesOp) :=
    ("fromList", .fromList), ("toList", .toList), ("fromU16Be", .fromU16Be),
    ("fromU32Be", .fromU32Be), ("fromI64Be", .fromI64Be), ("u16BeAt", .u16BeAt),
    ("u32BeAt", .u32BeAt), ("i64BeAt", .i64BeAt), ("isEmpty", .isEmpty),
-   ("compareSliceAt", .compareSliceAt), ("concat", .concat), ("find", .find),
+   ("compareSliceAt", .compareSliceAt), ("push", .push), ("concat", .concat), ("find", .find),
    ("fromU16Le", .fromU16Le), ("fromU32Le", .fromU32Le), ("fromI64Le", .fromI64Le),
    ("u16LeAt", .u16LeAt), ("u32LeAt", .u32LeAt), ("i64LeAt", .i64LeAt),
    ("fromF32Be", .fromF32Be), ("fromF32Le", .fromF32Le), ("fromF64Be", .fromF64Be),

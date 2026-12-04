@@ -4,15 +4,17 @@
 use mo_check::{
     CheckedAbilityUse, CheckedBindingId, CheckedBody, CheckedExprId, CheckedExpression, CheckedOr,
     CheckedPatternId, CheckedPatternKind, CheckedSpecKind, ConstructorRef, ModuleId, SourceAbility,
-    SourceType, SourceTypeKind, TypeOwner,
+    SourceTypeKind,
 };
-use mo_core::{Arm, Expr, ExprId, FnKind, ListOp, Lit, MapOp, Prim, Ty, TyId};
-use mo_def::ErrorCode;
+use mo_core::{
+    Arm, CodegenHint, CoreInteger, Expr, ExprId, FnKind, ListOp, Lit, MapOp, Prim, Ty, TyId,
+};
 use mo_def::core_ops::{
     CoreBase, CoreCmpOp, CoreIntOp, CoreListNullaryOp, CoreMapNullaryOp, CoreRangeOp, CoreSetOp,
     CoreTextOp,
 };
 use mo_def::limits::{MO_LIMIT_CORE_DEPTH, MO_LIMIT_NESTING_DEPTH};
+use mo_def::{ErrorCode, Opcode};
 use mo_syntax::{SyntaxKind, TokenKind};
 
 use crate::applications::{
@@ -826,8 +828,117 @@ enum ForCollection {
     None,
     Range,
     List(TyId),
-    MapCountOnly,
-    MapIndexed { key: TyId, value: TyId },
+    CountOnly,
+    Set(TyId),
+    Map { key: TyId, value: TyId },
+}
+
+fn loop_fallback_nodes(p: &Lowering<'_>, expr: ExprId) -> u32 {
+    1 + (0..)
+        .map_while(|index| p.expr_child(expr, index))
+        .map(|child| loop_fallback_nodes(p, child))
+        .sum::<u32>()
+}
+
+fn fallback_loop_binding(
+    b: &mut BodyLowerer<'_, '_>,
+    out: &mut ExprSlot,
+    prim: Prim,
+    snapshot: &str,
+) -> LowerResult<String> {
+    let input = b.p.expr_var(snapshot.to_owned())?;
+    let bound = b.p.expr_prim(prim, vec![input])?;
+    let name = b.p.fresh()?;
+    let binding = b.cps_let(name.clone(), bound)?;
+    let bound_nodes = loop_fallback_nodes(b.p, bound);
+    b.p.arena
+        .set_codegen_hint(binding, CodegenHint::SkipLet { bound_nodes });
+    b.write_slot(*out, binding);
+    *out = ExprSlot::LetBody(binding);
+    Ok(name)
+}
+
+fn cursor_hint(
+    b: &mut BodyLowerer<'_, '_>,
+    expr: ExprId,
+    fallback_primitive: ExprId,
+    opcode: Opcode,
+    collection: &str,
+    slot: &str,
+) -> LowerResult<()> {
+    let subtree_nodes = loop_fallback_nodes(b.p, expr);
+    let collection = b.p.expr_var(collection.to_owned())?;
+    let slot = b.p.expr_var(slot.to_owned())?;
+    b.p.arena.set_codegen_hint(
+        expr,
+        CodegenHint::Cursor {
+            opcode,
+            fallback_primitive,
+            args: [collection, slot],
+            subtree_nodes,
+        },
+    );
+    Ok(())
+}
+
+fn loop_get(
+    b: &mut BodyLowerer<'_, '_>,
+    ty: TyId,
+    list: &str,
+    slot: &str,
+) -> LowerResult<(ExprId, String)> {
+    let list = b.p.expr_var(list.to_owned())?;
+    let index = b.p.expr_var(slot.to_owned())?;
+    let get = b.p.expr_prim(
+        Prim::List {
+            ty,
+            op: ListOp::Nullary(CoreListNullaryOp::Get),
+        },
+        vec![list, index],
+    )?;
+    let value = b.p.fresh()?;
+    Ok((get, value))
+}
+
+fn loop_case(
+    b: &mut BodyLowerer<'_, '_>,
+    get: ExprId,
+    name: String,
+    body: ExprId,
+) -> LowerResult<ExprId> {
+    let none = b.p.copy_text("None")?;
+    let some = b.p.copy_text("Some")?;
+    let missing = b.p.expr_stop("unreachable loop index")?;
+    b.p.alloc_expr(Expr::Case {
+        expr: get,
+        arms: vec![
+            Arm {
+                ctor: none,
+                names: Vec::new(),
+                body: missing,
+            },
+            Arm {
+                ctor: some,
+                names: vec![name],
+                body,
+            },
+        ],
+    })
+}
+
+fn cursor_element(
+    b: &mut BodyLowerer<'_, '_>,
+    ty: TyId,
+    list: &str,
+    slot: &str,
+    snapshot: &str,
+    opcode: Opcode,
+) -> LowerResult<ExprId> {
+    let (get, name) = loop_get(b, ty, list, slot)?;
+    let result = b.p.expr_var(name.clone())?;
+    let fallback = loop_case(b, get, name, result)?;
+    cursor_hint(b, fallback, get, opcode, snapshot, slot)?;
+    Ok(fallback)
 }
 
 fn loop_expr(
@@ -843,154 +954,125 @@ fn loop_expr(
     let mut out = t.out;
 
     let mut coll_kind = ForCollection::None;
-    let mut list_var = String::new();
+    let mut snapshot = String::new();
     let mut end_var = String::new();
-    let mut map_keys_var = String::new();
-    let mut map_vals_var = String::new();
+    let mut first_list = String::new();
+    let mut second_list = String::new();
 
     if is_for {
         let iter_val = iterable.take().unwrap_or(UNSET_EXPR);
         let coll_src = b.row(r.operands[0]).ty;
         let coll_ty = b.lower_ty(coll_src)?;
-        let pat_kind = r.pattern.map(|pid| b.pattern(pid).kind);
+        let discard = r.binding.is_none()
+            && r.pattern
+                .is_none_or(|pid| b.pattern(pid).kind == CheckedPatternKind::Any);
 
-        if let Ty::Map { key, value } = *b.p.core_ty(coll_ty)
-            && r.binding.is_none()
-            && matches!(
-                pat_kind,
-                None | Some(CheckedPatternKind::Any | CheckedPatternKind::Tuple)
-            )
-        {
-            let count_only = matches!(pat_kind, None | Some(CheckedPatternKind::Any));
-            list_var = b.p.fresh()?;
-            let held = b.cps_let(list_var.clone(), iter_val)?;
-            b.write_slot(out, held);
-            out = ExprSlot::LetBody(held);
+        snapshot = b.p.fresh()?;
+        let held = b.cps_let(snapshot.clone(), iter_val)?;
+        b.write_slot(out, held);
+        out = ExprSlot::LetBody(held);
 
-            if count_only {
-                coll_kind = ForCollection::MapCountOnly;
-                let lv = b.p.expr_var(list_var.clone())?;
-                let sz = b.cps_unary(
+        let (limit_prim, limit_input) = match *b.p.core_ty(coll_ty) {
+            Ty::Range => {
+                coll_kind = ForCollection::Range;
+                (Prim::Range(CoreRangeOp::End), &snapshot)
+            }
+            Ty::List(elem) => {
+                coll_kind = ForCollection::List(elem);
+                (
+                    Prim::List {
+                        ty: elem,
+                        op: ListOp::Nullary(CoreListNullaryOp::Size),
+                    },
+                    &snapshot,
+                )
+            }
+            Ty::Set(elem) if discard => {
+                coll_kind = ForCollection::CountOnly;
+                (
+                    Prim::Set {
+                        ty: elem,
+                        op: CoreSetOp::Size,
+                    },
+                    &snapshot,
+                )
+            }
+            Ty::Set(elem) => {
+                coll_kind = ForCollection::Set(elem);
+                first_list = fallback_loop_binding(
+                    b,
+                    &mut out,
+                    Prim::Set {
+                        ty: elem,
+                        op: CoreSetOp::ToList,
+                    },
+                    &snapshot,
+                )?;
+                (
+                    Prim::List {
+                        ty: elem,
+                        op: ListOp::Nullary(CoreListNullaryOp::Size),
+                    },
+                    &first_list,
+                )
+            }
+            Ty::Map { key, value } if discard => {
+                coll_kind = ForCollection::CountOnly;
+                (
                     Prim::Map {
                         key,
                         value,
                         op: MapOp::Nullary(CoreMapNullaryOp::Size),
                     },
-                    lv,
-                )?;
-                end_var = b.p.fresh()?;
-                let limit = b.cps_let(end_var.clone(), sz)?;
-                b.write_slot(out, limit);
-                out = ExprSlot::LetBody(limit);
-            } else {
-                coll_kind = ForCollection::MapIndexed { key, value };
-                let lv1 = b.p.expr_var(list_var.clone())?;
-                let ks_e = b.cps_unary(
+                    &snapshot,
+                )
+            }
+            Ty::Map { key, value } => {
+                coll_kind = ForCollection::Map { key, value };
+                first_list = fallback_loop_binding(
+                    b,
+                    &mut out,
                     Prim::Map {
                         key,
                         value,
                         op: MapOp::Nullary(CoreMapNullaryOp::Keys),
                     },
-                    lv1,
+                    &snapshot,
                 )?;
-                map_keys_var = b.p.fresh()?;
-                let ks_let = b.cps_let(map_keys_var.clone(), ks_e)?;
-                b.write_slot(out, ks_let);
-                out = ExprSlot::LetBody(ks_let);
-
-                let lv2 = b.p.expr_var(list_var.clone())?;
-                let vs_e = b.cps_unary(
+                second_list = fallback_loop_binding(
+                    b,
+                    &mut out,
                     Prim::Map {
                         key,
                         value,
                         op: MapOp::Nullary(CoreMapNullaryOp::Values),
                     },
-                    lv2,
+                    &snapshot,
                 )?;
-                map_vals_var = b.p.fresh()?;
-                let vs_let = b.cps_let(map_vals_var.clone(), vs_e)?;
-                b.write_slot(out, vs_let);
-                out = ExprSlot::LetBody(vs_let);
-
-                let mkv = b.p.expr_var(map_keys_var.clone())?;
-                let sz_e = b.cps_unary(
+                (
                     Prim::List {
                         ty: key,
                         op: ListOp::Nullary(CoreListNullaryOp::Size),
                     },
-                    mkv,
-                )?;
-                end_var = b.p.fresh()?;
-                let lim_let = b.cps_let(end_var.clone(), sz_e)?;
-                b.write_slot(out, lim_let);
-                out = ExprSlot::LetBody(lim_let);
+                    &first_list,
+                )
             }
+            _ => {
+                return b.p.refuse(
+                    ErrorCode::LowerUnfinished,
+                    "unsupported for-loop collection",
+                );
+            }
+        };
+        if matches!(coll_kind, ForCollection::Map { .. } | ForCollection::Set(_)) {
+            end_var = fallback_loop_binding(b, &mut out, limit_prim, limit_input)?;
         } else {
-            let (converted_iter, kind) = match *b.p.core_ty(coll_ty) {
-                Ty::Range => (iter_val, ForCollection::Range),
-                Ty::List(elem) => (iter_val, ForCollection::List(elem)),
-                Ty::Set(elem) => {
-                    let e = b.cps_unary(
-                        Prim::Set {
-                            ty: elem,
-                            op: CoreSetOp::ToList,
-                        },
-                        iter_val,
-                    )?;
-                    (e, ForCollection::List(elem))
-                }
-                Ty::Map { key, value } => {
-                    let map_args = b.p.source_type(coll_src).arguments.clone();
-                    let tuple_src = b.p.types_overlay.alloc(SourceType {
-                        kind: SourceTypeKind::Tuple,
-                        name: "Tuple".to_string(),
-                        module: None,
-                        owner: TypeOwner::None,
-                        arguments: map_args.clone(),
-                        height: b.p.source_type(coll_src).height,
-                        param_index: None,
-                        parameters: b.p.source_type(coll_src).parameters,
-                    });
-                    let pair_ty = b.lower_ty(tuple_src)?;
-                    let e = b.cps_unary(
-                        Prim::Map {
-                            key,
-                            value,
-                            op: MapOp::Nullary(CoreMapNullaryOp::Entries),
-                        },
-                        iter_val,
-                    )?;
-                    (e, ForCollection::List(pair_ty))
-                }
-                _ => {
-                    return b.p.refuse(
-                        ErrorCode::LowerUnfinished,
-                        "unsupported for-loop collection",
-                    );
-                }
-            };
-            coll_kind = kind;
-            list_var = b.p.fresh()?;
-            let held = b.cps_let(list_var.clone(), converted_iter)?;
-            b.write_slot(out, held);
-            out = ExprSlot::LetBody(held);
-
-            let lv = b.p.expr_var(list_var.clone())?;
-            let lim_e = match coll_kind {
-                ForCollection::Range => b.cps_unary(Prim::Range(CoreRangeOp::End), lv)?,
-                ForCollection::List(elem) => b.cps_unary(
-                    Prim::List {
-                        ty: elem,
-                        op: ListOp::Nullary(CoreListNullaryOp::Size),
-                    },
-                    lv,
-                )?,
-                _ => UNSET_EXPR,
-            };
+            let collection = b.p.expr_var(limit_input.clone())?;
+            let size = b.cps_unary(limit_prim, collection)?;
             end_var = b.p.fresh()?;
-            let lim_let = b.cps_let(end_var.clone(), lim_e)?;
-            b.write_slot(out, lim_let);
-            out = ExprSlot::LetBody(lim_let);
+            let limit = b.cps_let(end_var.clone(), size)?;
+            b.write_slot(out, limit);
+            out = ExprSlot::LetBody(limit);
         }
     }
 
@@ -1075,174 +1157,118 @@ fn loop_expr(
         {
             b.set_binder(round_join, 0, bid)?;
         }
-        let pos_v0 = b.p.expr_var(again_pos.clone())?;
-        let end_v = b.p.expr_var(end_var)?;
-        let cond = b.p.expr_prim(
+        let cursor = match coll_kind {
+            ForCollection::Map { .. } => Some(Opcode::MapNext),
+            ForCollection::Set(_) => Some(Opcode::SetNext),
+            _ => None,
+        };
+        let pos = b.p.expr_var(again_pos.clone())?;
+        let end = b.p.expr_var(end_var)?;
+        let in_bounds = b.p.expr_prim(
             Prim::Cmp {
                 base: CoreBase::Int,
                 op: CoreCmpOp::Lt,
             },
-            vec![pos_v0, end_v],
+            vec![pos, end],
         )?;
+        let mut gate_out = ExprSlot::JoinBody(round_join);
+        let (slot, cond) = if let Some(opcode) = cursor {
+            let pos = b.p.expr_var(again_pos.clone())?;
+            let digits = b.p.number_text(1)?;
+            let exhausted = b.p.alloc_expr(Expr::Lit(Lit::Int(CoreInteger {
+                digits,
+                negative: true,
+            })))?;
+            let fallback = b.p.expr_if(in_bounds, pos, exhausted)?;
+            cursor_hint(b, fallback, in_bounds, opcode, &snapshot, &again_pos)?;
+            let slot = b.p.fresh()?;
+            let let_slot = b.cps_let(slot.clone(), fallback)?;
+            if let Expr::Join { body, .. } = b.p.arena.expr_mut(round_join) {
+                *body = let_slot;
+            }
+            gate_out = ExprSlot::LetBody(let_slot);
+            let zero = b.p.expr_int(0)?;
+            let current = b.p.expr_var(slot.clone())?;
+            let exists = b.p.expr_prim(
+                Prim::Cmp {
+                    base: CoreBase::Int,
+                    op: CoreCmpOp::Le,
+                },
+                vec![zero, current],
+            )?;
+            (slot, exists)
+        } else {
+            (again_pos, in_bounds)
+        };
         let done_j = b.cps_jump(done_k, None)?;
         let gate = b.p.expr_if(cond, UNSET_EXPR, done_j)?;
-        if let Expr::Join { body, .. } = b.p.arena.expr_mut(round_join) {
-            *body = gate;
-        }
-        let pos_v1 = b.p.expr_var(again_pos.clone())?;
+        b.write_slot(gate_out, gate);
+        body_out = ExprSlot::IfThen(gate);
+        let pos = b.p.expr_var(slot.clone())?;
         let one = b.p.expr_int(1)?;
-        let step =
-            b.p.expr_prim(Prim::Int(CoreIntOp::Add), vec![pos_v1, one])?;
+        let step = b.p.expr_prim(Prim::Int(CoreIntOp::Add), vec![pos, one])?;
         b.cont_mut(again_k).extra = Some(step);
 
-        match coll_kind {
+        let start = match coll_kind {
             ForCollection::Range => {
-                body_out = ExprSlot::IfThen(gate);
-                element = Some(b.p.expr_var(again_pos)?);
-                let lv = b.p.expr_var(list_var)?;
-                let start = b.cps_unary(Prim::Range(CoreRangeOp::Start), lv)?;
-                b.cont_mut(initial_k).extra = Some(start);
+                element = Some(b.p.expr_var(slot.clone())?);
+                let range = b.p.expr_var(snapshot.clone())?;
+                b.cps_unary(Prim::Range(CoreRangeOp::Start), range)?
             }
-            ForCollection::MapCountOnly => {
-                let zero = b.p.expr_int(0)?;
-                b.cont_mut(initial_k).extra = Some(zero);
-                body_out = ExprSlot::IfThen(gate);
+            _ => b.p.expr_int(0)?,
+        };
+        b.cont_mut(initial_k).extra = Some(start);
+
+        match coll_kind {
+            ForCollection::List(elem) => {
+                let (get, name) = loop_get(b, elem, &snapshot, &slot)?;
+                let select = loop_case(b, get, name.clone(), UNSET_EXPR)?;
+                b.write_slot(body_out, select);
+                body_out = ExprSlot::CaseArmBody(select, 1);
+                element = Some(b.p.expr_var(name)?);
             }
-            ForCollection::MapIndexed { key, value } => {
-                let zero = b.p.expr_int(0)?;
-                b.cont_mut(initial_k).extra = Some(zero);
-                let imp1 = b.p.expr_stop("unreachable map index")?;
-                let imp2 = b.p.expr_stop("unreachable map index")?;
-                let pat_imp = b.p.expr_stop("unreachable loop binding failure")?;
-
-                let k_some_var = b.p.fresh()?;
-                let v_some_var = b.p.fresh()?;
-
-                let mv_e = b.p.expr_var(map_vals_var)?;
-                let pv_v = b.p.expr_var(again_pos.clone())?;
-                let v_get = b.p.expr_prim(
-                    Prim::List {
-                        ty: value,
-                        op: ListOp::Nullary(CoreListNullaryOp::Get),
-                    },
-                    vec![mv_e, pv_v],
-                )?;
-                let v_none_ctor = b.p.copy_text("None")?;
-                let v_some_ctor = b.p.copy_text("Some")?;
-                let v_case = b.p.alloc_expr(Expr::Case {
-                    expr: v_get,
-                    arms: vec![
-                        Arm {
-                            ctor: v_none_ctor,
-                            names: Vec::new(),
-                            body: imp2,
-                        },
-                        Arm {
-                            ctor: v_some_ctor,
-                            names: vec![v_some_var.clone()],
-                            body: UNSET_EXPR,
-                        },
-                    ],
-                })?;
-
-                let mk_e = b.p.expr_var(map_keys_var)?;
-                let pv_k = b.p.expr_var(again_pos)?;
-                let k_get = b.p.expr_prim(
-                    Prim::List {
-                        ty: key,
-                        op: ListOp::Nullary(CoreListNullaryOp::Get),
-                    },
-                    vec![mk_e, pv_k],
-                )?;
-                let k_none_ctor = b.p.copy_text("None")?;
-                let k_some_ctor = b.p.copy_text("Some")?;
-                let k_case = b.p.alloc_expr(Expr::Case {
-                    expr: k_get,
-                    arms: vec![
-                        Arm {
-                            ctor: k_none_ctor,
-                            names: Vec::new(),
-                            body: imp1,
-                        },
-                        Arm {
-                            ctor: k_some_ctor,
-                            names: vec![k_some_var.clone()],
-                            body: v_case,
-                        },
-                    ],
-                })?;
-                if let Expr::If { then_, .. } = b.p.arena.expr_mut(gate) {
-                    *then_ = k_case;
-                }
-
-                let pair_vals = [b.p.expr_var(k_some_var)?, b.p.expr_var(v_some_var)?];
-                let Some(pat_id) = r.pattern else {
-                    return b
-                        .p
-                        .refuse(ErrorCode::LowerUnfinished, "map loop missing tuple pattern");
-                };
-                let yes_slot = pattern_parts(
+            ForCollection::Set(elem) => {
+                element = Some(cursor_element(
                     b,
-                    pat_id,
-                    &pair_vals,
-                    None,
-                    pat_imp,
-                    ExprSlot::CaseArmBody(v_case, 1),
-                )?;
-                body_out = ExprSlot::Root(yes_slot);
+                    elem,
+                    &first_list,
+                    &slot,
+                    &snapshot,
+                    Opcode::SetElem,
+                )?);
             }
-            ForCollection::List(elem_ty) => {
-                let zero = b.p.expr_int(0)?;
-                b.cont_mut(initial_k).extra = Some(zero);
-                let lv = b.p.expr_var(list_var)?;
-                let pv = b.p.expr_var(again_pos)?;
-                let get_e = b.p.expr_prim(
-                    Prim::List {
-                        ty: elem_ty,
-                        op: ListOp::Nullary(CoreListNullaryOp::Get),
-                    },
-                    vec![lv, pv],
-                )?;
-                let imp = b.p.expr_stop("unreachable list index")?;
-                let some_var = b.p.fresh()?;
-                let none_ctor = b.p.copy_text("None")?;
-                let some_ctor = b.p.copy_text("Some")?;
-                let select = b.p.alloc_expr(Expr::Case {
-                    expr: get_e,
-                    arms: vec![
-                        Arm {
-                            ctor: none_ctor,
-                            names: Vec::new(),
-                            body: imp,
-                        },
-                        Arm {
-                            ctor: some_ctor,
-                            names: vec![some_var.clone()],
-                            body: UNSET_EXPR,
-                        },
-                    ],
-                })?;
-                if let Expr::If { then_, .. } = b.p.arena.expr_mut(gate) {
-                    *then_ = select;
-                }
-                if let Some(bid) = r.binding {
-                    let bname = b.binding_name(bid);
-                    let sv = b.p.expr_var(some_var)?;
-                    let item = b.cps_let(bname.clone(), sv)?;
-                    b.set_binder(item, 0, bid)?;
-                    if let Expr::Case { arms, .. } = b.p.arena.expr_mut(select) {
-                        arms[1].body = item;
-                    }
-                    body_out = ExprSlot::LetBody(item);
-                    element = Some(b.p.expr_var(bname)?);
+            ForCollection::Map { key, value } => {
+                let k = cursor_element(b, key, &first_list, &slot, &snapshot, Opcode::MapKey)?;
+                let v = cursor_element(b, value, &second_list, &slot, &snapshot, Opcode::MapVal)?;
+                let k_name = b.p.fresh()?;
+                let v_name = b.p.fresh()?;
+                let k_binding = b.cps_let(k_name.clone(), k)?;
+                let v_binding = b.cps_let(v_name.clone(), v)?;
+                b.write_slot(body_out, k_binding);
+                b.write_slot(ExprSlot::LetBody(k_binding), v_binding);
+                body_out = ExprSlot::LetBody(v_binding);
+                let fields = [b.p.expr_var(k_name)?, b.p.expr_var(v_name)?];
+                if let Some(pat_id) = r.pattern
+                    && b.pattern(pat_id).kind == CheckedPatternKind::Tuple
+                {
+                    let impossible = b.p.expr_stop("unreachable loop binding failure")?;
+                    let yes = pattern_parts(b, pat_id, &fields, None, impossible, body_out)?;
+                    body_out = ExprSlot::Root(yes);
                 } else {
-                    body_out = ExprSlot::CaseArmBody(select, 1);
-                    element = Some(b.p.expr_var(some_var)?);
+                    element = Some(b.p.alloc_expr(Expr::Tuple(fields.to_vec()))?);
                 }
             }
-            ForCollection::None => {
-                body_out = ExprSlot::IfThen(gate);
-            }
+            ForCollection::None | ForCollection::Range | ForCollection::CountOnly => {}
+        }
+
+        if let Some(bid) = r.binding
+            && !matches!(coll_kind, ForCollection::Range)
+            && let Some(item) = element
+        {
+            let bind = b.cps_let(b.binding_name(bid), item)?;
+            b.set_binder(bind, 0, bid)?;
+            b.write_slot(body_out, bind);
+            body_out = ExprSlot::LetBody(bind);
         }
     }
 
@@ -1251,14 +1277,12 @@ fn loop_expr(
         *rest = init_jump;
     }
 
-    let is_map_indexed = matches!(
-        coll_kind,
-        ForCollection::MapCountOnly | ForCollection::MapIndexed { .. }
-    );
     if is_for
-        && !is_map_indexed
         && r.binding.is_none()
+        && !matches!(coll_kind, ForCollection::CountOnly)
         && let Some(pat_id) = r.pattern
+        && !(matches!(coll_kind, ForCollection::Map { .. })
+            && b.pattern(pat_id).kind == CheckedPatternKind::Tuple)
     {
         let success_slot = b.alloc_root_slot();
         let imp = b.p.expr_stop("unreachable loop binding failure")?;

@@ -5,7 +5,7 @@ use mo_bytecode::{
     ConstantDef, ConstantValue, FunctionDef, FunctionKind, NO_INDEX, ParamOwnership, ParameterDef,
     TypeKind,
 };
-use mo_core::{Expr, ExprId, ListOp, Prim};
+use mo_core::{CodegenHint, Expr, ExprId, ListOp, Prim};
 use mo_def::limits::{
     MO_LIMIT_CORE_DEPTH, MO_LIMIT_CORE_NODES, MO_LIMIT_FIELDS, MO_LIMIT_PARAMETERS,
 };
@@ -359,8 +359,21 @@ impl<'a> Compiler<'a> {
             .and_then(|bm| bm.spans.get(preorder as usize).copied().flatten());
         self.span = span;
 
+        let hint = self.arena.codegen_hint(expr_id);
+        if let Some(CodegenHint::SkipLet { bound_nodes }) = hint
+            && let Expr::Let { body, .. } = self.arena.expr(expr_id)
+        {
+            self.bodies[func_idx].preorder += bound_nodes;
+            return self.prepare_expr(func_idx, *body, expected, depth + 1);
+        }
+        let core = match hint {
+            Some(CodegenHint::Cursor {
+                fallback_primitive, ..
+            }) => fallback_primitive,
+            _ => expr_id,
+        };
         let node_id = self.alloc_node(Node {
-            core: expr_id,
+            core,
             span,
             ty: NO_INDEX,
             reg: NO_INDEX,
@@ -376,6 +389,34 @@ impl<'a> Compiler<'a> {
             temporary: true,
             scrutinee_dead: false,
         });
+
+        if let Some(CodegenHint::Cursor {
+            opcode,
+            args,
+            subtree_nodes,
+            ..
+        }) = hint
+        {
+            let collection_node = self.prepare_expr(func_idx, args[0], NO_INDEX, depth + 1)?;
+            let slot_node = self.prepare_expr(func_idx, args[1], NO_INDEX, depth + 1)?;
+            self.bodies[func_idx].preorder = preorder + subtree_nodes;
+            let collection_ty = self.node(collection_node).ty;
+            let ty = match opcode {
+                Opcode::MapNext | Opcode::SetNext => self.scalar_type(TypeKind::Int)?,
+                Opcode::MapKey | Opcode::MapVal | Opcode::SetElem => {
+                    self.types.items[collection_ty as usize].parameters
+                        [usize::from(opcode == Opcode::MapVal)]
+                }
+                _ => return None,
+            };
+            let reg = self.add_register(func_idx, ty, NO_INDEX)?;
+            let n = self.node_mut(node_id);
+            n.children = vec![collection_node, slot_node];
+            n.operation.opcode = Some(opcode);
+            n.ty = ty;
+            n.reg = reg;
+            return Some(node_id);
+        }
 
         match self.arena.expr(expr_id) {
             Expr::Lit(lit) => {

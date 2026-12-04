@@ -146,13 +146,15 @@ mod tests {
 
     #[test]
     fn pin_opcode_counts_and_boundaries() {
-        assert_eq!(OPCODE_COUNT, 87);
+        assert_eq!(OPCODE_COUNT, 92);
         assert_eq!(Opcode::Move.number(), 1);
         assert_eq!(Opcode::Sim.number(), 87);
         assert_eq!(Opcode::from_u16(0), None);
         assert_eq!(Opcode::from_u16(1), Some(Opcode::Move));
         assert_eq!(Opcode::from_u16(87), Some(Opcode::Sim));
-        assert_eq!(Opcode::from_u16(88), None);
+        assert_eq!(Opcode::from_u16(88), Some(Opcode::MapNext));
+        assert_eq!(Opcode::from_u16(92), Some(Opcode::SetElem));
+        assert_eq!(Opcode::from_u16(93), None);
 
         let mv = Opcode::Move.info();
         assert_eq!(mv.name, "move");
@@ -181,7 +183,7 @@ mod tests {
 
     #[test]
     fn pin_prim_counts_and_boundaries() {
-        assert_eq!(PRIM_COUNT, 234);
+        assert_eq!(PRIM_COUNT, 235);
         assert_eq!(PrimId::IntAbs as u32, 0);
         assert_eq!(PrimId::FloatToText as u32, 61);
         assert_eq!(PrimId::BytesDecodeUtf8 as u32, 103);
@@ -198,7 +200,8 @@ mod tests {
         assert_eq!(PrimId::FloatMin as u32, 231);
         assert_eq!(PrimId::FloatMax as u32, 232);
         assert_eq!(PrimId::TextToBig as u32, 233);
-        assert_eq!(PrimId::from_u32(234), None);
+        assert_eq!(PrimId::from_u32(234), Some(PrimId::BytesPush));
+        assert_eq!(PrimId::from_u32(235), None);
 
         let first = PrimId::IntAbs.info();
         assert_eq!(first.module, "Int");
@@ -375,7 +378,7 @@ mod tests {
         assert_eq!(CoreCmpOp::ALL.len(), 4);
         assert_eq!(CoreCharOp::ALL.len(), 8);
         assert_eq!(CoreTextOp::ALL.len(), 35);
-        assert_eq!(CoreBytesOp::ALL.len(), 37);
+        assert_eq!(CoreBytesOp::ALL.len(), 38);
         assert_eq!(CoreUnicodeOp::ALL.len(), 7);
         assert_eq!(CoreCryptoOp::ALL.len(), 9);
         assert_eq!(CoreJsonOp::ALL.len(), 2);

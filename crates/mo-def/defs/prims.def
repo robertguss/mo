@@ -304,4 +304,6 @@ PRIM(FLOAT_MIN,                 "Float",     "min",               "fn(Float, Flo
 PRIM(FLOAT_MAX,                 "Float",     "max",               "fn(Float, Float) : Float",                  "bb",  "")
 PRIM(TEXT_TO_BIG,               "Text",      "to_big",            "fn(Text) : Option(BigInt)",                 "b",   "")
 
+PRIM(BYTES_PUSH,               "Bytes",     "push",             "fn(Bytes, Byte) : Bytes",                   "ob",  "")
+
 #undef PRIM

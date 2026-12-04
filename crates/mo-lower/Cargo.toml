@@ -14,6 +14,7 @@ mo-syntax.workspace = true
 [dev-dependencies]
 mo-bytecode.workspace = true
 mo-codegen.workspace = true
+mo-heap.workspace = true
 mo-host.workspace = true
 mo-vm.workspace = true
 

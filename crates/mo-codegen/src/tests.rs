@@ -827,3 +827,33 @@ fn codegen_internal_error_codes_and_entry_refusal() {
         assert_eq!(res, Err(ErrorCode::CodegenRegisterWork));
     }
 }
+
+#[test]
+fn dead_ref_scrutinee_drops_before_arm() {
+    let source = r#"(core 0.13
+  (Program
+    ((DataDecl "Buffer" ((Ctor "Buffer" (("bytes" (bytes)))))))
+    ((FunDecl "main" () (bytes)
+       (let_ "buffer"
+         (con (data "Buffer") "Buffer" ((prim (bytes (zeroed)) ((lit (int 1))))))
+         (case_ (var "buffer")
+           (("Buffer" ("contents")
+             (prim (bytes (push)) ((var "contents") (lit (byte 65))))))))
+       "Main" (function) 0))
+    ()
+    "main"
+    (noSource)))
+"#;
+    let (bytecode, value) = run_core_source(source);
+    assert_eq!(value.as_bytes(), &[0, 65]);
+    let text = disassemble(&bytecode).expect("disassembly");
+    let mut arm = text
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| !line.starts_with("case_field "));
+    assert!(arm.next().is_some());
+    assert!(
+        arm.next().is_some_and(|line| line.starts_with("drop ")),
+        "{text}"
+    );
+}

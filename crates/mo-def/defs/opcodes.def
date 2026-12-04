@@ -110,4 +110,10 @@ OPCODE(CLEAR, 86, "clear", 1, 0, NONE, W, NONE, NONE, NONE)
 
 OPCODE(SIM, 87, "sim", 4, MO_LIMIT_BYTECODE_PARAMETERS, R, W, INDEX, INDEX, INDEX)
 
+OPCODE(MAP_NEXT, 88, "map_next", 3, 0, NONE, W, R, R, NONE)
+OPCODE(MAP_KEY, 89, "map_key", 3, 0, NONE, W, R, R, NONE)
+OPCODE(MAP_VAL, 90, "map_val", 3, 0, NONE, W, R, R, NONE)
+OPCODE(SET_NEXT, 91, "set_next", 3, 0, NONE, W, R, R, NONE)
+OPCODE(SET_ELEM, 92, "set_elem", 3, 0, NONE, W, R, R, NONE)
+
 #undef OPCODE

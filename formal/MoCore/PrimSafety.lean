@@ -782,6 +782,13 @@ theorem bytesOp_safe (op : BytesOp) : PrimSafe P (.bytes op) := by
   case u32BeAt => exact .optIntOf
   case i64BeAt => exact .optIntOf
   case isEmpty => exact .bool
+  case push =>
+    refine .bytes fun n hn => ?_
+    rcases List.mem_append.mp hn with hn | hn
+    · exact ‹∀ b ∈ _, InByte b› n hn
+    · simp only [List.mem_singleton] at hn
+      subst n
+      assumption
   case compareSliceAt => exact .optOrdering
   case u16LeAt => exact .optIntOf
   case u32LeAt => exact .optIntOf

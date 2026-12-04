@@ -2107,3 +2107,59 @@ fn fuzz_bc_mutations_never_panic() {
         "expected most random mutations to be rejected"
     );
 }
+
+#[test]
+fn collection_cursor_instructions_require_matching_register_types() {
+    for op in [
+        Opcode::MapNext,
+        Opcode::MapKey,
+        Opcode::MapVal,
+        Opcode::SetNext,
+        Opcode::SetElem,
+    ] {
+        let mut b = BcBuilder::new();
+        let int = b.add_prim(TypeKind::Int);
+        let text = b.add_prim(TypeKind::Text);
+        let boolean = b.add_prim(TypeKind::Bool);
+        let map = b.add_map(text, boolean);
+        let set = b.add_set(text);
+        let collection = if matches!(op, Opcode::SetNext | Opcode::SetElem) {
+            set
+        } else {
+            map
+        };
+        let result = match op {
+            Opcode::MapKey | Opcode::SetElem => text,
+            Opcode::MapVal => boolean,
+            _ => int,
+        };
+        let mut code = Vec::new();
+        emit(&mut code, op, 0, &[2, 0, 1]);
+        emit(&mut code, Opcode::Ret, 0, &[2]);
+        let function = b.add_fn(
+            "cursor",
+            FunctionKind::Function,
+            false,
+            vec![
+                (collection, ParamOwnership::Borrowed),
+                (int, ParamOwnership::Borrowed),
+            ],
+            result,
+            vec![],
+            vec![collection, int, result],
+            code,
+        ) as usize;
+        assert!(
+            crate::disassemble(&b.encode())
+                .expect("verified bytecode")
+                .contains(op.info().name)
+        );
+
+        b.functions[function].register_types[2] = if result == int { text } else { int };
+        assert_reject(&b, "collection cursor result type");
+        b.functions[function].register_types[2] = result;
+        b.functions[function].register_types[1] = boolean;
+        b.functions[function].parameters[1].ty = boolean;
+        assert_reject(&b, "collection cursor operand type");
+    }
+}
