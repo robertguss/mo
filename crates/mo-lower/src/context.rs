@@ -36,6 +36,7 @@ pub struct LowerOptions {
     pub collect_promises: bool,
     /// Include service descriptors and data shapes (`mo_lower_services` mode).
     pub include_services: bool,
+    pub reachable_library: bool,
     /// Optional zero-generic query function to reserve and report its Core function index.
     pub query: Option<CheckedFuncId>,
     /// Maximum lowering work units (`MO_LIMIT_LOWER_WORK`).
@@ -50,6 +51,7 @@ impl Default for LowerOptions {
             promise_vacuity: false,
             collect_promises: false,
             include_services: false,
+            reachable_library: false,
             query: None,
             work_limit: MO_LIMIT_LOWER_WORK,
             arena_limit: MO_LIMIT_LOWER_WORK as usize,

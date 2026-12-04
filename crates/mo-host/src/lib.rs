@@ -287,6 +287,8 @@ pub struct HostContext {
     #[cfg(unix)]
     state_fd: Option<OwnedFd>,
     #[cfg(unix)]
+    assets_fd: Option<OwnedFd>,
+    #[cfg(unix)]
     resolver: ResolverState,
     #[cfg(unix)]
     sqlite_pool: Option<SqlitePool>,
@@ -322,6 +324,8 @@ impl HostContext {
             root_fd: None,
             #[cfg(unix)]
             state_fd: None,
+            #[cfg(unix)]
+            assets_fd: None,
             #[cfg(unix)]
             resolver: ResolverState::new(),
             #[cfg(unix)]
@@ -399,6 +403,12 @@ impl HostContext {
         })
     }
 
+    #[cfg(unix)]
+    pub fn set_bundled_assets(&mut self, path: &Path) -> Result<(), String> {
+        self.assets_fd = Some(real_files::open_root_dir(path)?);
+        Ok(())
+    }
+
     pub fn with_io<R, W1, W2>(
         args: Vec<String>,
         env: Vec<(String, String)>,
@@ -422,6 +432,8 @@ impl HostContext {
             root_fd: None,
             #[cfg(unix)]
             state_fd: None,
+            #[cfg(unix)]
+            assets_fd: None,
             #[cfg(unix)]
             resolver: ResolverState::new(),
             #[cfg(unix)]
@@ -666,7 +678,13 @@ impl HostContext {
             #[cfg(unix)]
             Capability::Files | Capability::ReadFiles => {
                 let open_folders = std::sync::Arc::clone(&self.open_folders);
-                let root_fd = self.ensure_root_fd()?;
+                let root_fd = if cap == Capability::ReadFiles
+                    && let Some(fd) = &self.assets_fd
+                {
+                    fd
+                } else {
+                    self.ensure_root_fd()?
+                };
                 real_files::make_real_folder_cap(heap, &open_folders, root_fd.as_fd(), cap, ty)
             }
             Capability::Clock => clock_random::make_real_clock(heap, ty),

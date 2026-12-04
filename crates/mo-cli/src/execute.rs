@@ -17,7 +17,7 @@ use mo_def::limits::{
     MO_CLI_CHECK_SIZE, MO_LIMIT_BYTECODE_TEXT_SIZE, MO_LIMIT_CHECK_CPU_SECONDS,
     MO_LIMIT_CHECK_MEMORY, MO_LIMIT_CORE_TEXT_SIZE, MO_LIMIT_FIX_ROUNDS, MO_SOURCE_STACK_SIZE,
 };
-use mo_lower::{lower_services, lower_test_services};
+use mo_lower::{LowerOptions, lower_services, lower_test_services, lower_with_options};
 
 use crate::anchors::program_has_anchors;
 use crate::cli::{Cli, Command, EmitKind};
@@ -108,8 +108,10 @@ fn execute_pipeline(
     for (idx, api) in program.apis.iter().enumerate() {
         if api.module.0 == 0 {
             entry_api = Some(idx);
-            if matches!(cli.command, Command::Run | Command::Install)
-                && program.entry.function.is_none()
+            if matches!(
+                cli.command,
+                Command::Run | Command::Install | Command::Build
+            ) && program.entry.function.is_none()
             {
                 let span = program
                     .modules
@@ -243,6 +245,13 @@ fn execute_pipeline(
     let anchors = program_has_anchors(&program);
     let lowered_opt = if cli.emit_tests {
         lower_test_services(&program, Some(sources), diags)
+    } else if cli.command == Command::Build {
+        let options = LowerOptions {
+            include_services: true,
+            reachable_library: true,
+            ..LowerOptions::default()
+        };
+        lower_with_options(&program, Some(sources), &options, diags)
     } else {
         lower_services(&program, Some(sources), diags)
     };
@@ -260,6 +269,7 @@ fn execute_pipeline(
     let checking = matches!(cli.command, Command::Check | Command::Fix);
     let emitting = cli.command == Command::Emit;
     let installing = cli.command == Command::Install;
+    let building = cli.command == Command::Build;
     if checking && cli.emit == EmitKind::None && !cli.reuse && !anchors {
         return out;
     }
@@ -271,6 +281,7 @@ fn execute_pipeline(
         || cli.reuse
         || emitting
         || installing
+        || building
     {
         let Some(compiled) =
             compile_services(&lowered.arena, &lowered.program, services_opt, diags)
@@ -360,6 +371,9 @@ fn execute_pipeline(
         && let Some(out_path) = &cli.output
     {
         write_bytecode_file(out_path, sources, &wire, diags);
+    }
+    if building && !diags.has_any() {
+        crate::build_cmd::write(cli, sources, &wire, output, diags);
     }
     if installing && !diags.has_any() {
         install_program(cli, sources, &wire, output, diags);
@@ -1194,7 +1208,12 @@ pub fn execute_cli(
         Command::Run if cli.sandbox => {
             return crate::sandbox_exec::run_sandbox_run(cli, output, errors);
         }
-        Command::Check | Command::Run | Command::Test | Command::Emit | Command::Install => {}
+        Command::Check
+        | Command::Run
+        | Command::Test
+        | Command::Emit
+        | Command::Build
+        | Command::Install => {}
     }
 
     // Tests defer the version record until selection; symbols need it only on failure.

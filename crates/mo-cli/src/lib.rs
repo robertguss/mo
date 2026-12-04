@@ -10,6 +10,7 @@
 
 mod analysis;
 pub mod anchors;
+pub mod build_cmd;
 pub mod cli;
 pub mod deps_cmd;
 mod doc;

@@ -45,6 +45,12 @@ pub fn test_config_from_cli(cli: &Cli) -> TestConfig {
             .chaos_runs
             .map_or_else(|| if cli.seed.is_some() { 1 } else { 16 }, |n| n as usize),
         recording: None,
+        coverage: cli.coverage,
+        lcov: cli
+            .lcov
+            .as_deref()
+            .map(bytes_to_path)
+            .map(|path| path.into_owned()),
     }
 }
 

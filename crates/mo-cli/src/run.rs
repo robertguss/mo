@@ -341,7 +341,7 @@ fn run_loaded_main(
 
     let record_args = args.clone();
     #[cfg(unix)]
-    let host = match HostContext::stdio_with_roots(
+    let mut host = match HostContext::stdio_with_roots(
         args,
         env_pairs,
         root_dir.map(PathBuf::as_path),
@@ -352,6 +352,12 @@ fn run_loaded_main(
             return stopped_simple(errors, "could not open the starting folder", None, 0);
         }
     };
+    #[cfg(unix)]
+    if let Some(path) = &cli.bundled_assets
+        && let Err(reason) = host.set_bundled_assets(path)
+    {
+        return stopped_simple(errors, &reason, None, 0);
+    }
     #[cfg(not(unix))]
     let host = {
         let _ = (root_dir, state_dir);
@@ -544,7 +550,17 @@ pub fn run_bytecode(
         return 1;
     }
 
-    let bc_file = match load_bytecode(&wire) {
+    run_bytecode_wire(cli, &wire, output, errors, diags)
+}
+
+pub(crate) fn run_bytecode_wire(
+    cli: &Cli,
+    wire: &[u8],
+    output: &mut dyn Write,
+    errors: &mut dyn Write,
+    diags: &mut DiagBag,
+) -> i32 {
+    let bc_file = match load_bytecode(wire) {
         Ok(f) => f,
         Err(err) => {
             bytecode_error(
@@ -643,7 +659,7 @@ pub fn run_bytecode(
         cli,
         &image,
         main_fn,
-        &wire,
+        wire,
         Vec::new(),
         root_dir.as_ref(),
         state_dir.as_ref(),
@@ -757,7 +773,7 @@ pub fn run_program(
 
     if matches!(
         cli.command,
-        Command::Check | Command::Emit | Command::Install
+        Command::Check | Command::Emit | Command::Build | Command::Install
     ) {
         return 0;
     }

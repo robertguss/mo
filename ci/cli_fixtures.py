@@ -189,6 +189,11 @@ def anchors(binary):
         assert not symbols_json.stderr and symbols_json.stdout == symbols.stdout
         result = run(binary, ["run", str(path)], 37)
         assert result.stdout == b"main\n" and not result.stderr
+        built = pathlib.Path(directory) / "standalone"
+        result = run(binary, ["build", str(path), "-o", str(built)], 0)
+        assert not result.stdout and not result.stderr
+        result = subprocess.run([built], capture_output=True, timeout=10)
+        assert (result.returncode, result.stdout, result.stderr) == (37, b"main\n", b"")
 
         for allows, forbids in ((True, False), (False, True), (True, True)):
             bad = source.replace("result: 6", "result: 5") if allows else source
