@@ -108,11 +108,15 @@ def reply_fields(body):
         if isinstance(result, dict):
             if isinstance(result.get('tools'), list):
                 listed = [t.get('name') for t in result['tools'] if isinstance(t, dict)]
-            if 'isError' in result:
-                is_error = result['isError']
+            if 'content' in result or 'isError' in result:
+                is_error = result.get('isError', False)
             content = result.get('structuredContent')
-            if is_error and isinstance(content, dict) and isinstance(content.get('error'), dict):
-                error = content['error'].get('code') or content['error'].get('kind')
+            if is_error and isinstance(content, dict):
+                detail = content.get('error')
+                if isinstance(detail, str):
+                    error = detail
+                elif isinstance(detail, dict):
+                    error = detail.get('code') or detail.get('kind') or next(iter(detail), None)
     return is_error, error, listed
 
 

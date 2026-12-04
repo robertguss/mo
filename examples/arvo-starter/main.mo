@@ -290,8 +290,7 @@ test "end-to-end Arvo + Inertia v2 flow: manifest, static ETag/304, auth, CSRF, 
   assert mismatch_res.status == 409
   assert mismatch_res.header("X-Inertia-Location") == Some("/?status=due")
 
-  # 7. Multipart CSV upload + Audit.record trail + optimistic concurrency check
-  csv_payload = "name,category,amount_cents\nCity Water,utilities,3800\nRent,housing,185000\n"
+  csv_payload = "name,category,amount_cents\n\"City Water, East\",utilities,3800\nRent,housing,185000\n"
   mp_body = Bytes.join([
     "--arvoBoundary\r\nContent-Disposition: form-data; name=\"default_category\"\r\n\r\nutilities\r\n"
       .bytes,
@@ -314,6 +313,38 @@ test "end-to-end Arvo + Inertia v2 flow: manifest, static ETag/304, auth, CSRF, 
   )
   assert upload_res.status == 200
   assert Json.decode_strict[Map(Text, Int)](upload_res.text) == Ok({"imported": 2})
+
+  db = case sql.open("starter.sqlite")
+    Ok(opened): opened
+    Error(_): stop "expected starter database"
+  end
+  assert db.query("SELECT name FROM bills WHERE amount_cents = 3800", []) is Ok(water) and
+    water.rows == [[Sqlite.String("City Water, East")]]
+
+  invalid_csv = "name,category,amount_cents\nRollback bill,utilities,9100\nInvalid bill,housing,0\n"
+  invalid_body = (mp_body.decode_utf8 or stop "multipart body is UTF-8").replace(
+    csv_payload,
+    invalid_csv
+  ).bytes
+  invalid_upload = ApiTest.send(
+    Main,
+    WebTest.prepare(
+      c_ready,
+      Api.post("/imports/csv").with_bytes(
+        invalid_body,
+        "multipart/form-data; boundary=arvoBoundary"
+      )
+    ),
+    sql,
+    clock,
+    files,
+    env,
+    rng
+  )
+  assert invalid_upload.status == 422
+  assert db.query("SELECT name FROM bills WHERE name = ?", [Sqlite.String("Rollback bill")]) is
+    Ok(rolled_back) and
+    rolled_back.rows.empty?
 
   pay_ok_res = ApiTest.send(
     Main,

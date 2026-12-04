@@ -227,14 +227,11 @@ fn post_create_record(
 ) : Result(StoredRecord, PocketError)
   return Error(InvalidCollection(name: collection)) if not valid_collection?(collection)
   try init_pocket_db(db)
-  try db.run(
+  inserted = try db.execute(
     "INSERT INTO records (collection, owner, payload) VALUES (?, ?, ?)",
     [Sqlite.String(collection), Sqlite.String(user.email), Sqlite.String(body.data.to_text)]
   ).map_error(fn(e) PocketDbFailed(message: "#{e}") end)
-  id_rows = try db.query("SELECT last_insert_rowid()", []).map_error(
-    fn(e) PocketDbFailed(message: "#{e}") end
-  )
-  rec_id = cell_int(id_rows.rows.first or [], 0)
+  rec_id = inserted.last_insert_rowid
   _ev = hub.publish_change(collection, "created", rec_id, user.email)
   Ok(StoredRecord(id: rec_id, collection: collection, owner: user.email, data: body.data))
 end

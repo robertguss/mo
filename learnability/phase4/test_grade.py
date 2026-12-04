@@ -132,7 +132,7 @@ class Grading(unittest.TestCase):
         self.assertEqual((status, verdict['success'], verdict['reasons']), (0, True, []))
         status, verdict = self.graded(self.session(SYNTHETIC))
         self.assertEqual((status, verdict['success']), (1, False))
-        self.assertEqual(verdict['reasons'], ['HiddenTests.test.1 failed'])
+        self.assertEqual(verdict['reasons'], ['HiddenTests.test.1 stopped: actor handler failed'])
 
     def test_a_renamed_tool_fails_on_the_tests_compile_error(self):
         def rename(folder):
@@ -142,11 +142,11 @@ class Grading(unittest.TestCase):
         status, verdict = self.graded(self.session(SYNTHETIC / 'hidden' / 'reference', rename))
         self.assertEqual(status, 1)
         self.assertEqual(verdict['reasons'][0],
-                         "main.mo's service declaration differs from the variant's")
+                         "main.mo's actor or API declaration differs from the variant's")
         self.assertTrue(any(' E0' in reason or reason.startswith('E0')
                             for reason in verdict['reasons'][1:]), verdict['reasons'])
 
-    def test_a_changed_service_declaration_fails(self):
+    def test_a_changed_actor_or_api_declaration_fails(self):
         def slower_timer(folder):
             text = (folder / 'main.mo').read_text()
             (folder / 'main.mo').write_text(text.replace('every 1.minute expire',
@@ -158,11 +158,15 @@ class Grading(unittest.TestCase):
                 text.replace('fail, list, stats', 'fail, list, stats, total') +
                 '\n## Counts every job.\nfn total(queue: Queue, _now: Time) : Int\n'
                 '  JobQueue.jobs(queue).size\nend\n')
-        for edit in (slower_timer, added_tool):
+        def moved_mcp_route(folder):
+            path = folder / 'main.mo'
+            path.write_text(path.read_text().replace('mcp "/mcp"', 'mcp "/tools"'))
+
+        for edit in (slower_timer, added_tool, moved_mcp_route):
             status, verdict = self.graded(self.session(SYNTHETIC / 'hidden' / 'reference', edit))
             self.assertEqual(status, 1, edit.__name__)
             self.assertEqual(verdict['reasons'],
-                             ["main.mo's service declaration differs from the variant's"])
+                             ["main.mo's actor or API declaration differs from the variant's"])
 
     def test_an_edited_queue_tests_file_is_noted_and_not_used(self):
         def weaken(folder):

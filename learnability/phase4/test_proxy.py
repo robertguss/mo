@@ -98,7 +98,7 @@ class Live(unittest.TestCase):
         self.assertEqual(upstream_status, 200)
         self.assertEqual((listed_status, listed_reply), (upstream_status, upstream))
         status, reply = rpc(self.proxy.url, call(2, 'submit', payload='brief one'), self.token)
-        self.assertEqual((status, reply['result']['isError']), (200, False))
+        self.assertEqual((status, reply['result'].get('isError', False)), (200, False))
         request, response = self.logged()[-2:]
         self.assertEqual((request['direction'], request['rpc'], request['id'], request['tool'],
                           request['authorized']), ('request', 'tools/call', 2, 'submit', True))
@@ -143,10 +143,9 @@ class Live(unittest.TestCase):
         payload = 'a payload long enough to arrive in many small chunks ' * 4
         status, reply = rpc(self.proxy.url, call(5, 'submit', payload=payload), self.token,
                             chunked=True)
-        self.assertEqual((status, reply['result']['isError']), (200, False))
-        _, page = rpc(self.proxy.url, call(6, 'list', filter={'case': 'AllJobs'}, after='0',
-                                           limit='1'), self.token)
-        self.assertEqual(page['result']['structuredContent']['value']['jobs'][0]['payload'],
+        self.assertEqual((status, reply['result'].get('isError', False)), (200, False))
+        _, page = rpc(self.proxy.url, call(6, 'list', filter='all_jobs', after=0, limit=1), self.token)
+        self.assertEqual(page['result']['structuredContent']['jobs'][0]['payload'],
                          payload)
         self.assertEqual(self.logged()[0]['body']['params']['arguments']['payload'], payload)
 

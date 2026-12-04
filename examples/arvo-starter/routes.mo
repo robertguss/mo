@@ -21,6 +21,7 @@ use Arvo.Form
 use Arvo.Inertia
 use Arvo.Migrations
 use Arvo.Session
+use Csv
 use Json
 
 ## Authenticated household member + active SQLite-backed session.
@@ -530,45 +531,51 @@ fn import_csv(
   csv_text = try upload.data.decode_utf8.or_fail(BadUpload(reason: "CSV is not valid UTF-8"))
   default_cat = Form.field(mp.fields, "default_category") or "utilities"
 
-  var imported = 0
-  now_iso = clock.now.to_text
-  for (idx, raw_line) in csv_text.lines.enumerate
-    line = raw_line.trim
-    continue if line.empty?
-    continue if idx == 0 and line.ascii_lowercase.starts_with?("name,")
-    cols = line.split(",")
-    if cols.size < 3
-      return Error(BadUpload(reason: "expected 3 CSV columns at line #{idx + 1}"))
-    end
-    bname = (cols.get(0) or "").trim
-    bcat_raw = (cols.get(1) or "").trim
-    bcat = if bcat_raw.empty?: default_cat else: bcat_raw
-    cents = try (cols.get(2) or "").trim.to_int.or_fail(
-      BadUpload(reason: "invalid amount_cents at line #{idx + 1}")
-    )
-    if bname.empty? or cents <= 0
-      return Error(BadUpload(reason: "invalid bill row at line #{idx + 1}"))
-    end
-    _ins = try db.execute(
-      "INSERT INTO bills (name, category, amount_cents, status, version, created_at) VALUES (?, ?, ?, 'due', 1, ?)",
-      [Sqlite.String(bname), Sqlite.String(bcat), Sqlite.Integer(cents), Sqlite.String(now_iso)]
-    ).map_error(fn(e) ServerFailed(reason: "#{e}") end)
-    imported += 1
-  end
-
-  _ev = try Audit.record(
+  rows = try Csv.parse(csv_text).map_error(fn(e) BadUpload(reason: "invalid CSV: #{e}") end)
+  Sqlite.transaction(
     db,
-    rng,
-    clock,
-    member.email,
-    "bills.csv_import",
-    "bills",
-    upload.filename,
-    None,
-    Some({"filename": upload.filename, "imported": imported.to_text}.to_json),
-    Some("Multipart CSV upload"),
-    None
-  ).map_error(fn(e) ServerFailed(reason: "#{e}") end)
+    fn(tx)
+      var imported = 0
+      now_iso = clock.now.to_text
+      for (idx, cols) in rows.enumerate
+        first = (cols.first or "").trim.ascii_lowercase
+        continue if cols.size == 1 and first.empty?
+        continue if idx == 0 and first == "name"
+        if cols.size < 3
+          return Error(BadUpload(reason: "expected 3 CSV columns at line #{idx + 1}"))
+        end
+        bname = (cols.get(0) or "").trim
+        bcat_raw = (cols.get(1) or "").trim
+        bcat = if bcat_raw.empty?: default_cat else: bcat_raw
+        cents = try (cols.get(2) or "").trim.to_int.or_fail(
+          BadUpload(reason: "invalid amount_cents at line #{idx + 1}")
+        )
+        if bname.empty? or cents <= 0
+          return Error(BadUpload(reason: "invalid bill row at line #{idx + 1}"))
+        end
+        _ins = try tx.execute(
+          "INSERT INTO bills (name, category, amount_cents, status, version, created_at) VALUES (?, ?, ?, 'due', 1, ?)",
+          [Sqlite.String(bname), Sqlite.String(bcat), Sqlite.Integer(cents), Sqlite.String(now_iso)]
+        ).map_error(fn(e) ServerFailed(reason: "#{e}") end)
+        imported += 1
+      end
 
-  Ok({"imported": imported})
+      _ev = try Audit.record(
+        tx,
+        rng,
+        clock,
+        member.email,
+        "bills.csv_import",
+        "bills",
+        upload.filename,
+        None,
+        Some({"filename": upload.filename, "imported": imported.to_text}.to_json),
+        Some("Multipart CSV upload"),
+        None
+      ).map_error(fn(e) ServerFailed(reason: "#{e}") end)
+
+      Ok({"imported": imported})
+    end,
+    fn(e) ServerFailed(reason: "#{e}") end
+  )
 end

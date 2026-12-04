@@ -48,7 +48,7 @@ class FixCheckAgainstGrader(unittest.TestCase):
         if built.returncode != 0:
             raise AssertionError(f'fixture.py build failed: {built.stderr}')
         cls.data = root / 'built' / 'data'
-        history = run(MO, 'history', '--json', cls.data)
+        history = run(MO, 'history', '--json', '--actor', 'TaskQueue', cls.data)
         if history.returncode != 0:
             raise AssertionError(f'mo history failed: {history.stdout} {history.stderr}')
         failures = json.loads(history.stdout.splitlines()[1])['failures']
@@ -77,7 +77,7 @@ class FixCheckAgainstGrader(unittest.TestCase):
     @classmethod
     def fix_check(cls, folder):
         result = run(MO, 'replay', '--json', SYNTHETIC / 'main.mo', '--failure', cls.failure,
-                     '--data', cls.data, '--fix', folder / 'main.mo')
+                     '--data', cls.data, '--actor', 'TaskQueue', '--fix', folder / 'main.mo')
         records = [json.loads(line) for line in result.stdout.splitlines()]
         original = next(r for r in records if r['record'] == 'original')
         revised = next(r for r in records if r['record'] == 'revised')
@@ -89,7 +89,7 @@ class FixCheckAgainstGrader(unittest.TestCase):
 
     def test_the_original_failure_reproduces(self):
         result = run(MO, 'replay', SYNTHETIC / 'main.mo', '--failure', self.failure, '--data',
-                     self.data)
+                     self.data, '--actor', 'TaskQueue')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(result.stdout.endswith('outcome: reproduced\n'), result.stdout)
 

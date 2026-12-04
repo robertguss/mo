@@ -164,23 +164,30 @@ end
 fn post_flush_logs(batch: BatchWriter, db: Sqlite.Database) : Result(FlushSummary, PulseApiError)
   try init_pulse_db(db)
   drained = batch.drain_logs
-  for entry in drained
-    try db.run(
-      "INSERT INTO logs (service_name, level, message) VALUES (?, ?, ?)",
-      [Sqlite.String(entry.service_name), Sqlite.String(entry.level), Sqlite.String(entry.message)]
-    ).map_error(fn(e) PulseDbFailed(message: "#{e}") end)
-    id_rows = try db.query("SELECT last_insert_rowid()", []).map_error(
-      fn(e) PulseDbFailed(message: "#{e}") end
-    )
-    log_id = cell_int(id_rows.rows.first or [], 0)
-    for tok in tokenize_search("#{entry.service_name} #{entry.level} #{entry.message}")
-      try db.run(
-        "INSERT INTO log_tokens (token, log_id) VALUES (?, ?) ON CONFLICT(token, log_id) DO NOTHING",
-        [Sqlite.String(tok), Sqlite.Integer(log_id)]
-      ).map_error(fn(e) PulseDbFailed(message: "#{e}") end)
-    end
-  end
-  Ok(FlushSummary(flushed: drained.size))
+  Sqlite.transaction(
+    db,
+    fn(tx)
+      for entry in drained
+        inserted = try tx.execute(
+          "INSERT INTO logs (service_name, level, message) VALUES (?, ?, ?)",
+          [
+            Sqlite.String(entry.service_name),
+            Sqlite.String(entry.level),
+            Sqlite.String(entry.message)
+          ]
+        ).map_error(fn(e) PulseDbFailed(message: "#{e}") end)
+        log_id = inserted.last_insert_rowid
+        for tok in tokenize_search("#{entry.service_name} #{entry.level} #{entry.message}")
+          try tx.run(
+            "INSERT INTO log_tokens (token, log_id) VALUES (?, ?) ON CONFLICT(token, log_id) DO NOTHING",
+            [Sqlite.String(tok), Sqlite.Integer(log_id)]
+          ).map_error(fn(e) PulseDbFailed(message: "#{e}") end)
+        end
+      end
+      Ok(FlushSummary(flushed: drained.size))
+    end,
+    fn(e) PulseDbFailed(message: "#{e}") end
+  )
 end
 
 ## Searches indexed logs across all query terms using the inverted token index.

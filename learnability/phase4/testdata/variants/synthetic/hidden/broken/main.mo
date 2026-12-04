@@ -3,17 +3,43 @@
 ## `stats` has one deliberate defect, unrelated to any evaluation scenario: it
 ## stops once a job is dead.
 module Main
-expose JobFilter(..), Page(..), PageError(..), Stats(..), SubmitError(..)
+expose TaskQueue, JobFilter(..), Page(..), PageError(..), Stats(..), SubmitError(..)
+use Api
 use JobQueue{Queue, Job, QueueError}
 
 max_payload_bytes = 2048
 max_page_jobs = 100
 
-service
+durable actor TaskQueue
   state Queue = JobQueue.empty
-  tools submit, lease, heartbeat, acknowledge, fail, list, stats
+  calls submit, lease, heartbeat, acknowledge, fail, list, stats
   every 1.minute expire
-  token from env "QUEUE_TOKEN"
+end
+
+fn require_bearer(req: Api.Request, next: fn(Api.Request) : Api.Response, env: Env) : Api.Response
+  expected = env.get("QUEUE_TOKEN") or ""
+  if expected.empty? or req.bearer_token != Some(expected)
+    return Api.response(
+      401,
+      [("Content-Type", "application/json")],
+      "{\"error\":\"unauthorized\"}".bytes
+    )
+  end
+  next(req)
+end
+
+api
+  actor queue: TaskQueue
+  wrap require_bearer
+  mcp "/mcp"
+    TaskQueue.submit
+    TaskQueue.lease
+    TaskQueue.heartbeat
+    TaskQueue.acknowledge
+    TaskQueue.fail
+    TaskQueue.list
+    TaskQueue.stats
+  end
 end
 
 enum SubmitError

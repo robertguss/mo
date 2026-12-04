@@ -228,36 +228,43 @@ fn post_run_pipeline(scheduler: PipeScheduler, db: Sqlite.Database, net: Network
   items = doc.list_at("items") or []
   next_cur = doc.text_at("next_cursor")
 
-  var missing_accum = []
-  var drift_count = 0
-  for (idx, item) in items.enumerate
-    rec_id = item.text_at("id") or "row_#{idx}"
-    try db.run(
-      [
-        "INSERT INTO synced_records (pipeline, record_id, payload) VALUES (?, ?, ?) ",
-        "ON CONFLICT(pipeline, record_id) DO UPDATE SET payload = excluded.payload"
-      ].join(""),
-      [Sqlite.String(name), Sqlite.String(rec_id), Sqlite.String(item.to_text)]
-    ).map_error(fn(e) PipeDbError(message: "#{e}") end)
-
-    for req_field in spec.required_fields
-      if item.get(req_field) == None or item.get(req_field) == Some(Json.Null)
-        drift_count += 1
-        if not missing_accum.contains?(req_field)
-          missing_accum = missing_accum.append(req_field)
-        end
-        try db.run(
-          "INSERT INTO drift_alerts (pipeline, record_id, missing_field) VALUES (?, ?, ?)",
-          [Sqlite.String(name), Sqlite.String(rec_id), Sqlite.String(req_field)]
+  (drift_count, missing_accum) = try Sqlite.transaction(
+    db,
+    fn(tx)
+      var missing_accum = []
+      var drift_count = 0
+      for (idx, item) in items.enumerate
+        rec_id = item.text_at("id") or "row_#{idx}"
+        try tx.run(
+          [
+            "INSERT INTO synced_records (pipeline, record_id, payload) VALUES (?, ?, ?) ",
+            "ON CONFLICT(pipeline, record_id) DO UPDATE SET payload = excluded.payload"
+          ].join(""),
+          [Sqlite.String(name), Sqlite.String(rec_id), Sqlite.String(item.to_text)]
         ).map_error(fn(e) PipeDbError(message: "#{e}") end)
-      end
-    end
-  end
 
-  case next_cur
-    Some(c) if not c.empty?: try save_watermark(db, name, c)
-    Some(_) | None: Unit
-  end
+        for req_field in spec.required_fields
+          if item.get(req_field) == None or item.get(req_field) == Some(Json.Null)
+            drift_count += 1
+            if not missing_accum.contains?(req_field)
+              missing_accum = missing_accum.append(req_field)
+            end
+            try tx.run(
+              "INSERT INTO drift_alerts (pipeline, record_id, missing_field) VALUES (?, ?, ?)",
+              [Sqlite.String(name), Sqlite.String(rec_id), Sqlite.String(req_field)]
+            ).map_error(fn(e) PipeDbError(message: "#{e}") end)
+          end
+        end
+      end
+
+      case next_cur
+        Some(c) if not c.empty?: try save_watermark(tx, name, c)
+        Some(_) | None: Unit
+      end
+      Ok((drift_count, missing_accum))
+    end,
+    fn(e) PipeDbError(message: "#{e}") end
+  )
 
   _updated = try scheduler.record_run(name, items.size, drift_count)
   Ok(

@@ -178,8 +178,9 @@ fn cell_str(row: List(Sqlite.Value), idx: Int) : Text
   if row.get(idx) is Some(Sqlite.String(s)): s else: ""
 end
 
-fn cell_int(row: List(Sqlite.Value), idx: Int) : Int
-  if row.get(idx) is Some(Sqlite.Integer(n)): n else: 0
+struct CassetteReply
+  status: Int
+  resp_body: Text
 end
 
 fn normalize_payload(raw: Text) : Text
@@ -221,8 +222,11 @@ fn post_proxy(chaos: ChaosController, db: Sqlite.Database, net: Network, req: Pr
           Sqlite.String(req_body)
         ]
       ).map_error(fn(e) StorageError(message: "#{e}") end)
-      row = try rows.rows.first.or_fail(CassetteMiss(url: req.url))
-      Ok(ProxyResult(source: "cassette", upstream_status: cell_int(row, 0), body: cell_str(row, 1)))
+      cached = try Sqlite.decode_optional[CassetteReply](rows).map_error(
+        fn(e) StorageError(message: "#{e}") end
+      )
+      reply = try cached.or_fail(CassetteMiss(url: req.url))
+      Ok(ProxyResult(source: "cassette", upstream_status: reply.status, body: reply.resp_body))
     Record:
       base = Http.request(method, req.url)
       built = if req_body.empty?: base else: base.text(req_body)

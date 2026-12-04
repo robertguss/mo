@@ -75,7 +75,7 @@ class Harness(unittest.TestCase):
         self.mo(session, "check", "main.mo")
         self.mo(session, "check")  # refused: names no file
         self.mo(session, "check", "mian.mo")  # misspelt: reads no program
-        self.mo(session, "fix", "--json", "main.mo")  # refused: a flag fix doesn't take
+        self.mo(session, "fix", "--list", "main.mo")
         ran = self.mo(session, "run", "main.mo")
         self.source(session, "002")
         (work / "answers").mkdir()
@@ -201,9 +201,11 @@ class Harness(unittest.TestCase):
     def test_fix_runs_are_logged(self):
         session = self.start()
         self.source(session, "001")
-        self.mo(session, "fix", "main.mo")
-        self.assertEqual((session / "log/001/command").read_text(), "fix\n")
-        self.assertEqual(sorted(os.listdir(session / "log/001")), ["command", "src"])
+        for number, flags in (("001", []), ("002", ["--json"])):
+            self.mo(session, "fix", *flags, "main.mo")
+            logged = session / "log" / number
+            self.assertEqual((logged / "command").read_text(), "fix\n")
+            self.assertEqual(sorted(os.listdir(logged)), ["command", "src"])
 
     def test_concurrent_runs_get_distinct_numbers(self):
         session = self.start()

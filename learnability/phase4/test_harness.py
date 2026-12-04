@@ -235,6 +235,14 @@ class Sessions(unittest.TestCase):
             graded = verdict(out)
             self.assertEqual((graded['success'], graded['grader']['reasons']), (True, []))
             self.assertEqual((graded['records']['match'], graded['records']['pairs']), (True, 2))
+            traffic = list(harness.proxy.entries(out / 'proxy.jsonl'))
+            requests = [entry for entry in traffic if entry['direction'] == 'request']
+            listed = next(entry for entry in requests if entry.get('tool') == 'list')
+            self.assertEqual(listed['body']['params']['arguments'],
+                             {'filter': 'all_jobs', 'after': 0, 'limit': 2})
+            failures = [entry['error'] for entry in traffic
+                        if entry['direction'] == 'response' and entry.get('tool') == 'stats']
+            self.assertEqual(failures, ['ToolFailed'])
             self.assertEqual(graded['coverage'], {'operator_tools': [], 'commands': []})
             self.assertEqual({k: graded['fix_check'][k] for k in
                               ('original', 'verdict', 'violation', 'graded_correct')},

@@ -248,12 +248,10 @@ fn init_gateway_db(db: Sqlite.Database) : Result(Unit, GatewayError)
   db.run(s3, []).map_error(fn(e) GatewayDbError(message: "#{e}") end)
 end
 
-fn cell_str(row: List(Sqlite.Value), idx: Int) : Text
-  if row.get(idx) is Some(Sqlite.String(s)): s else: ""
-end
-
-fn cell_int(row: List(Sqlite.Value), idx: Int) : Int
-  if row.get(idx) is Some(Sqlite.Integer(n)): n else: 0
+struct CachedReply
+  content: Text
+  prompt_tokens: Int
+  completion_tokens: Int
 end
 
 fn authenticate_client(req: Api.Request, db: Sqlite.Database) : Result(ApiClient, GatewayError)
@@ -262,8 +260,10 @@ fn authenticate_client(req: Api.Request, db: Sqlite.Database) : Result(ApiClient
   rows = try db.query("SELECT key_id FROM api_keys WHERE token = ?", [Sqlite.String(tok)]).map_error(
     fn(e) GatewayDbError(message: "#{e}") end
   )
-  row = try rows.rows.first.or_fail(InvalidKey)
-  Ok(ApiClient(key_id: cell_str(row, 0)))
+  client = try Sqlite.decode_optional[ApiClient](rows).map_error(
+    fn(e) GatewayDbError(message: "#{e}") end
+  )
+  client.or_fail(InvalidKey)
 end
 
 ## Provisions an API key with exact USD Decimal budget and RPM caps.
@@ -303,10 +303,13 @@ fn post_chat_completions(
     [Sqlite.String(ckey)]
   ).map_error(fn(e) GatewayDbError(message: "#{e}") end)
 
-  (reply_text, p_toks, c_toks, was_cached, cost) = case cached_rows.rows.first
+  cached = try Sqlite.decode_optional[CachedReply](cached_rows).map_error(
+    fn(e) GatewayDbError(message: "#{e}") end
+  )
+  (reply_text, p_toks, c_toks, was_cached, cost) = case cached
     Some(r):
       _hits = budget.record_cache_hit
-      (cell_str(r, 0), cell_int(r, 1), cell_int(r, 2), true, 0.0)
+      (r.content, r.prompt_tokens, r.completion_tokens, true, 0.0)
     None:
       up_payload = Json.Object({"model": Json.String(body.model), "messages": body.messages.to_json})
       up_req = Http.post("https://llm.provider.example/v1/chat").json(up_payload)

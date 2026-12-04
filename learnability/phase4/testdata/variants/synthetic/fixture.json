@@ -11,7 +11,7 @@
   ],
   "check": [
     {"job": 1, "state": "Dead", "attempts": 3},
-    {"call": "stats", "error": "handler_failed"},
+    {"call": "stats", "error": "ToolFailed"},
     {"stderr": "report"}
   ],
   "failing_tool": "stats"
