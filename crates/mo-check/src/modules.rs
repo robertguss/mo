@@ -1097,6 +1097,20 @@ pub fn resolve_modules(set: &ModuleSet, diags: &mut DiagBag) -> Option<ModuleInt
         diags,
         MO_LIMIT_MODULE_IMPORTS,
         MO_LIMIT_PROGRAM_IMPORTS,
+        false,
+    )
+}
+
+pub(crate) fn resolve_modules_for_ide(
+    set: &ModuleSet,
+    diags: &mut DiagBag,
+) -> Option<ModuleInterfaces> {
+    resolve_modules_inner(
+        set,
+        diags,
+        MO_LIMIT_MODULE_IMPORTS,
+        MO_LIMIT_PROGRAM_IMPORTS,
+        true,
     )
 }
 
@@ -1107,7 +1121,13 @@ pub(crate) fn resolve_modules_with_limits(
     program_imports_limit: u64,
     diags: &mut DiagBag,
 ) -> Option<ModuleInterfaces> {
-    resolve_modules_inner(set, diags, module_imports_limit, program_imports_limit)
+    resolve_modules_inner(
+        set,
+        diags,
+        module_imports_limit,
+        program_imports_limit,
+        false,
+    )
 }
 
 fn resolve_modules_inner(
@@ -1115,6 +1135,7 @@ fn resolve_modules_inner(
     diags: &mut DiagBag,
     module_imports_limit: u64,
     program_imports_limit: u64,
+    ide_mode: bool,
 ) -> Option<ModuleInterfaces> {
     if set.is_empty() {
         return None;
@@ -1170,7 +1191,7 @@ fn resolve_modules_inner(
         }
     }
 
-    let failed = resolver.errors || resolver.failed;
+    let failed = (resolver.errors && !ide_mode) || resolver.failed;
     let scopes = resolver.scopes;
     diags.sort();
     if failed {

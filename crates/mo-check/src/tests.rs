@@ -176,7 +176,7 @@ fn parse_into_module(
         library,
         package: if library { None } else { Some(0) },
         uses,
-        syntax,
+        syntax: syntax.into(),
     }
 }
 

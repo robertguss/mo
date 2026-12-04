@@ -93,7 +93,7 @@ pub use modules::{
 pub use patterns::{
     CoverageOutcome, MatchPattern, MatchPatternArena, MatchPatternId, patterns_cover,
 };
-pub use program::check_program;
+pub use program::{CheckOptions, check_program, check_program_with_options};
 pub use recursion::check_recursion;
 pub use services::{
     check_migration_entry, check_migration_entry_for_actor, check_query_entry,

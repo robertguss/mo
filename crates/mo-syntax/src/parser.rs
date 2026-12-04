@@ -20,12 +20,14 @@ use crate::lexer::{Lexer, Token};
 pub struct ParseOptions {
     /// Maximum byte budget for the syntax arena plus comment attachment scratch (`E1054`).
     pub arena_limit: usize,
+    pub tolerant: bool,
 }
 
 impl Default for ParseOptions {
     fn default() -> Self {
         Self {
             arena_limit: MO_CLI_CHECK_SIZE as usize,
+            tolerant: false,
         }
     }
 }
@@ -104,10 +106,15 @@ struct Parser<'a, 'd> {
 }
 
 impl<'a, 'd> Parser<'a, 'd> {
-    fn new(source: &'a SourceFile, file: u32, diags: &'d mut DiagBag, arena_limit: usize) -> Self {
+    fn new(
+        source: &'a SourceFile,
+        file: u32,
+        diags: &'d mut DiagBag,
+        options: ParseOptions,
+    ) -> Self {
         Self {
-            lx: Lexer::new(source, file),
-            tree: SyntaxTree::with_budget(arena_limit),
+            lx: Lexer::new(source, file).with_tolerant(options.tolerant),
+            tree: SyntaxTree::with_budget(options.arena_limit),
             meta: Vec::new(),
             diags,
             current: Token::empty(file),
@@ -222,6 +229,9 @@ impl<'a, 'd> Parser<'a, 'd> {
     fn expect(&mut self, token: TokenKind) -> Result<(), ParseAbort> {
         let previous = self.previous;
         if !self.take(token) {
+            if self.lx.tolerant && token == TokenKind::Nl && self.current.kind == TokenKind::Eof {
+                return Ok(());
+            }
             let code = self.expect_code.unwrap_or(ErrorCode::SourceSyntax);
             let sec = code.section().unwrap_or("");
             let rule = match code {
@@ -260,11 +270,54 @@ impl<'a, 'd> Parser<'a, 'd> {
                 message.push_str(h);
             }
             let reason = format!("{rule} (reference {sec}).");
+            if self.lx.tolerant && token == TokenKind::End && self.current.kind == TokenKind::Eof {
+                self.recover_missing(code, self.current.span, &message, Some(&reason))?;
+                return Ok(());
+            }
             return self.err(code, self.current.span, &message, Some(&reason));
         }
         if token == TokenKind::Nl {
             self.previous = previous;
         }
+        Ok(())
+    }
+
+    fn recover_missing(
+        &mut self,
+        code: ErrorCode,
+        span: Span,
+        message: &str,
+        reason: Option<&str>,
+    ) -> Result<(), ParseAbort> {
+        self.lx.error(self.diags, code, span, message, reason);
+        if self.lx.fatal {
+            return Err(ParseAbort);
+        }
+        self.lx.failed = false;
+        Ok(())
+    }
+
+    fn unfinished_delimiter(&self) -> bool {
+        self.lx.tolerant
+            && matches!(
+                self.current.kind,
+                TokenKind::Eof | TokenKind::Nl | TokenKind::End
+            )
+    }
+
+    fn close_delimiter(&mut self, close: TokenKind, contents: NodeId) -> Result<(), ParseAbort> {
+        if !self.unfinished_delimiter() {
+            return self.expect(close);
+        }
+        let code = self.expect_code.unwrap_or(ErrorCode::SourceSyntax);
+        let span = Span::new(self.previous.file, self.previous.end, self.previous.end);
+        self.recover_missing(
+            code,
+            span,
+            &format!("expected {}", close.diagnostic_name()),
+            Some("Close the opening delimiter after its contents."),
+        )?;
+        self.tree.node_mut(contents).incomplete = true;
         Ok(())
     }
 
@@ -1120,7 +1173,9 @@ impl<'a, 'd> Parser<'a, 'd> {
                 BracketKind::Brack => TokenKind::RBrack,
                 BracketKind::Brace => TokenKind::RBrace,
             };
-            if self.current.kind != close || bracket == BracketKind::Paren {
+            if (self.current.kind != close || bracket == BracketKind::Paren)
+                && (!self.unfinished_delimiter() || bracket == BracketKind::Paren)
+            {
                 loop {
                     let item_start = self.current.span;
                     let item = if bracket == BracketKind::Brack && self.take(TokenKind::DotDot) {
@@ -1148,6 +1203,9 @@ impl<'a, 'd> Parser<'a, 'd> {
                     if bracket == BracketKind::Paren {
                         self.tree.node_mut(n).kind = SyntaxKind::Tuple;
                     }
+                    if self.unfinished_delimiter() {
+                        break;
+                    }
                     if self.current.kind == close {
                         if bracket == BracketKind::Paren && self.tree.node(n).children.len() < 2 {
                             return self.err(
@@ -1161,7 +1219,7 @@ impl<'a, 'd> Parser<'a, 'd> {
                     }
                 }
             }
-            self.expect(close)?;
+            self.close_delimiter(close, n)?;
             if self.tree.node(n).kind == SyntaxKind::Tuple {
                 self.limit(
                     n,
@@ -1221,8 +1279,20 @@ impl<'a, 'd> Parser<'a, 'd> {
                     TokenKind::Int => (TokenKind::Int, SyntaxKind::Position),
                     _ => (TokenKind::Name, SyntaxKind::FieldAccess),
                 };
-                let field = self.name(field_tok)?;
-                self.node(step_kind, dot, &[Some(field)])?
+                if self.unfinished_delimiter() {
+                    self.recover_missing(
+                        ErrorCode::SourceSyntax,
+                        dot,
+                        "expected a member after .",
+                        Some("A member access has a name after the dot (reference 5.3)."),
+                    )?;
+                    let step = self.node(SyntaxKind::FieldAccess, dot, &[None])?;
+                    self.tree.node_mut(step).incomplete = true;
+                    step
+                } else {
+                    let field = self.name(field_tok)?;
+                    self.node(step_kind, dot, &[Some(field)])?
+                }
             } else if self.current.kind == TokenKind::LBrack {
                 self.enter()?;
                 let saved_code = self.expect_code;
@@ -1294,7 +1364,7 @@ impl<'a, 'd> Parser<'a, 'd> {
                 let call_start = self.current.span;
                 self.expect(TokenKind::LParen)?;
                 let args = self.sequence()?;
-                if self.current.kind != TokenKind::RParen {
+                if self.current.kind != TokenKind::RParen && !self.unfinished_delimiter() {
                     loop {
                         let mut arg = if self.current.kind == TokenKind::DotDot {
                             let dd_start = self.current.span;
@@ -1312,12 +1382,15 @@ impl<'a, 'd> Parser<'a, 'd> {
                                 self.node(SyntaxKind::NamedArg, arg_span, &[Some(arg), Some(val)])?;
                         }
                         self.append(args, Some(arg))?;
-                        if !self.take(TokenKind::Comma) || self.current.kind == TokenKind::RParen {
+                        if !self.take(TokenKind::Comma)
+                            || self.current.kind == TokenKind::RParen
+                            || self.unfinished_delimiter()
+                        {
                             break;
                         }
                     }
                 }
-                self.expect(TokenKind::RParen)?;
+                self.close_delimiter(TokenKind::RParen, args)?;
                 let is_ctor = self.is_constructor(n);
                 self.limit(
                     args,
@@ -1371,6 +1444,7 @@ impl<'a, 'd> Parser<'a, 'd> {
                     };
                     let single = self.node(step_kind, start, &[Some(n), step_child0])?;
                     self.tree.node_mut(single).token = step_tok;
+                    self.tree.node_mut(single).incomplete = self.tree.node(step).incomplete;
                     self.meta[single.0 as usize].postfix_start = step_start;
                     n = single;
                     continue;
@@ -3707,7 +3781,7 @@ fn parse_internal(
     options: ParseOptions,
 ) -> Option<ModuleSyntax> {
     let source = sources.get(file)?;
-    let mut parser = Parser::new(source, file, diags, options.arena_limit);
+    let mut parser = Parser::new(source, file, diags, options);
     let (root, header) = parser.parse_run(fragment).ok()?;
     let module_span = Span::new(file, 0, source.len());
     let raw_comments = std::mem::take(&mut parser.lx.comments);
@@ -3783,7 +3857,7 @@ pub fn read_header_with_options(
     options: ParseOptions,
 ) -> Option<ParsedHeader> {
     let source = sources.get(file)?;
-    let mut parser = Parser::new(source, file, diags, options.arena_limit);
+    let mut parser = Parser::new(source, file, diags, options);
     parser.lx.header_only = true;
     parser.next_tok();
     let (_, header) = parser.header().ok()?;

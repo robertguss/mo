@@ -685,3 +685,78 @@ fn install_app_cli_and_bundles() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn workspace_cache_types_broken_overlays() {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use crate::WorkspaceCache;
+    use crate::analysis::hit_at;
+
+    let dir = temp_dir("workspace");
+    let main = dir.join("main.mo");
+    let helper = dir.join("helper.mo");
+    let source = "module Main\nuse Helper\n\nstruct User\n  age: Int\nend\n\nfn years(user: User) : Int\n  age = Helper.identity(user.age)\n  user.\n  age";
+    fs::write(&main, "module Main\n").unwrap();
+    fs::write(
+        &helper,
+        "module Helper\nexpose identity\nfn identity(x: Int) : Int\n  x\nend\n",
+    )
+    .unwrap();
+    let entry = main.as_os_str().as_encoded_bytes();
+    let mut cache = WorkspaceCache::default();
+    let mut overlay = [(entry.to_vec(), source.as_bytes().to_vec())];
+    let first = cache.analyze(entry, None, &overlay);
+    assert!(first.diags.has_any());
+
+    let (elapsed, second) = (0..5)
+        .map(|_| {
+            overlay[0].1.push(b' ');
+            let start = Instant::now();
+            let analysis = cache.analyze(entry, None, &overlay);
+            (start.elapsed(), analysis)
+        })
+        .min_by_key(|(elapsed, _)| *elapsed)
+        .unwrap();
+    let user = (source.find("user.\n").unwrap() + 1) as u32;
+    let age = (source.rfind("age").unwrap() + 1) as u32;
+    let after = hit_at(&second, 0, age).expect("retain types after the trailing dot");
+    let receiver = hit_at(&second, 0, user).expect("retain the incomplete member receiver");
+    assert_eq!(receiver.ty, "Main.User");
+    assert_eq!(after.ty, "Int");
+
+    let syntax = |analysis: &crate::Analysis| {
+        Arc::clone(
+            &analysis
+                .program
+                .as_ref()
+                .unwrap()
+                .modules
+                .modules
+                .iter()
+                .find(|m| m.name == "Helper")
+                .unwrap()
+                .syntax,
+        )
+    };
+    assert!(Arc::ptr_eq(&syntax(&first), &syntax(&second)));
+    fs::write(
+        &helper,
+        "module Helper\nexpose identity\nfn identity(x: Text) : Text\n  x\nend\n",
+    )
+    .unwrap();
+    let third = cache.analyze(entry, None, &overlay);
+    assert!(!Arc::ptr_eq(&syntax(&second), &syntax(&third)));
+    assert!(
+        third
+            .diags
+            .items()
+            .iter()
+            .any(|diag| diag.code == mo_def::ErrorCode::ArgumentType),
+        "{:?}",
+        third.diags.items()
+    );
+    fs::remove_dir_all(dir).unwrap();
+    assert!(elapsed < Duration::from_millis(15), "{elapsed:?}");
+}
