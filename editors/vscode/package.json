@@ -1,7 +1,7 @@
 {
   "name": "mo-language",
   "displayName": "Mo",
-  "description": "Syntax highlighting, indentation, snippets, and mo format integration for the Mo language.",
+  "description": "Language services, syntax highlighting, indentation, and snippets for the Mo language.",
   "version": "0.3.0",
   "publisher": "mo-lang",
   "license": "MIT",
@@ -59,7 +59,7 @@
         "mo.executablePath": {
           "type": "string",
           "default": "mo",
-          "description": "Path to the mo executable used for document formatting (falls back to ~/.local/bin/mo when not on PATH)."
+          "description": "Path to the mo executable used for language services and formatting (falls back to ~/.local/bin/mo when not on PATH)."
         }
       }
     },

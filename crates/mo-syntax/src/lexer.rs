@@ -1216,7 +1216,17 @@ impl<'a> Lexer<'a> {
         kind
     }
 
-    fn starts_statement_after_dot(&self, token: Token) -> bool {
+    fn starts_statement_after_dot(&self, dot: Token, token: Token) -> bool {
+        let indent = |line: u32| {
+            let start = self.source.line_starts()[(line - 1) as usize] as usize;
+            self.source.bytes()[start..]
+                .iter()
+                .take_while(|&&b| b == b' ' || b == b'\t')
+                .count()
+        };
+        if indent(token.line) <= indent(dot.line) {
+            return true;
+        }
         match token.kind {
             TokenKind::CapName | TokenKind::Int => false,
             TokenKind::Name => {
@@ -1438,6 +1448,7 @@ impl<'a> Lexer<'a> {
                     TokenKind::Name | TokenKind::Underscore | TokenKind::Comma
                 ));
         token.span.end = self.pos;
+        let preceding = self.preceding;
         if token.kind != TokenKind::Eof && token.kind != TokenKind::Error {
             self.preceding = token;
             self.preceding_line = self.line;
@@ -1456,7 +1467,7 @@ impl<'a> Lexer<'a> {
                 || (newline
                     && ((self.tolerant
                         && self.last == TokenKind::Dot
-                        && self.starts_statement_after_dot(token))
+                        && self.starts_statement_after_dot(preceding, token))
                         || (!continues(self.last, false) && !continues(token.kind, true)))));
         if split || self.last == TokenKind::Eof || self.last == TokenKind::Nl {
             self.line_opens = 0;

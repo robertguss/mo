@@ -10,13 +10,14 @@ use mo_service::binary::push_json_string;
 use mo_service::{JsonValue, parse_json};
 use mo_test::{ObservationKind, TestConfig, TestTotals};
 
-use crate::analysis::{Analysis, analyze, file_index, hit_at, references};
+use crate::analysis::{Analysis, WorkspaceCache, file_index, hit_at, references};
 use crate::cli::Cli;
 use crate::execute::run_on_source_stack;
 use crate::fs_util::bytes_to_path;
+use crate::ide::{completion, rename_spans, signature_help, symbol_kind};
 use crate::jsonrpc::{arg_string, arg_u64, error, field, id_string, result};
 
-const CAPABILITIES: &str = "{\"capabilities\":{\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":true},\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"documentFormattingProvider\":true,\"codeActionProvider\":true},\"serverInfo\":{\"name\":\"mo\"}}";
+const CAPABILITIES: &str = "{\"capabilities\":{\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":true},\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"documentFormattingProvider\":true,\"codeActionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"]},\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"renameProvider\":{\"prepareProvider\":true}},\"serverInfo\":{\"name\":\"mo\"}}";
 
 fn read_message(reader: &mut impl BufRead) -> Option<String> {
     let mut length = None;
@@ -117,7 +118,8 @@ struct Server<'a> {
     docs: BTreeMap<PathBuf, String>,
     dirty: BTreeSet<PathBuf>,
     published: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
-    cache: Option<(PathBuf, Analysis)>,
+    workspace: WorkspaceCache,
+    cache: BTreeMap<PathBuf, Analysis>,
 }
 
 impl Server<'_> {
@@ -131,7 +133,7 @@ impl Server<'_> {
     }
 
     fn ensure_analysis(&mut self, path: &Path) {
-        if self.cache.as_ref().is_none_or(|(owner, _)| owner != path) {
+        if !self.cache.contains_key(path) {
             let overlay: Vec<(Vec<u8>, Vec<u8>)> = self
                 .docs
                 .iter()
@@ -142,14 +144,28 @@ impl Server<'_> {
                     )
                 })
                 .collect();
-            let analysis = analyze(path.as_os_str().as_encoded_bytes(), self.library, &overlay);
-            self.cache = Some((path.to_path_buf(), analysis));
+            let analysis = self.workspace.analyze_with_specs(
+                path.as_os_str().as_encoded_bytes(),
+                self.library,
+                &overlay,
+            );
+            self.cache.insert(path.to_path_buf(), analysis);
         }
+    }
+
+    fn invalidate(&mut self, path: &Path) {
+        self.cache.retain(|owner, analysis| {
+            let affected = owner == path || file_index(&analysis.sources, path).is_some();
+            if affected && self.docs.contains_key(owner) {
+                self.dirty.insert(owner.clone());
+            }
+            !affected
+        });
     }
 
     fn publish(&mut self, path: &Path) {
         self.ensure_analysis(path);
-        let Some((_, analysis)) = &self.cache else {
+        let Some(analysis) = self.cache.get(path) else {
             return;
         };
         let mut by_file: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
@@ -238,12 +254,21 @@ impl Server<'_> {
             character,
         );
         self.ensure_analysis(path);
-        let Some((_, analysis)) = &self.cache else {
+        let Some(analysis) = self.cache.get(path) else {
             return "null".to_string();
         };
-        let Some(hit) = file_index(&analysis.sources, path)
-            .and_then(|file| hit_at(analysis, file, offset as u32))
-        else {
+        let Some(file) = file_index(&analysis.sources, path) else {
+            return "null".to_string();
+        };
+        match method {
+            "textDocument/completion" => return completion(analysis, file, offset as u32),
+            "textDocument/signatureHelp" => {
+                return signature_help(analysis, file, offset as u32)
+                    .unwrap_or_else(|| "null".to_string());
+            }
+            _ => {}
+        }
+        let Some(hit) = hit_at(analysis, file, offset as u32) else {
             return "null".to_string();
         };
         match method {
@@ -267,8 +292,123 @@ impl Server<'_> {
                     .collect();
                 format!("[{}]", places.join(","))
             }
+            "textDocument/prepareRename" => {
+                let Some(definition) = hit.definition else {
+                    return "null".to_string();
+                };
+                let Some(source) = analysis.sources.get(definition.file) else {
+                    return "null".to_string();
+                };
+                let name = std::str::from_utf8(
+                    &source.bytes()[definition.start as usize..definition.end as usize],
+                )
+                .unwrap_or_default();
+                let target = rename_spans(analysis, &hit, name).and_then(|spans| {
+                    spans.into_iter().find(|span| {
+                        span.file == file
+                            && span.start <= offset as u32
+                            && offset as u32 <= span.end
+                    })
+                });
+                if let Some(span) = target {
+                    let mut result = String::new();
+                    let text = self.docs.get(path).map_or("", String::as_str);
+                    push_range(&mut result, text, span.start, span.end);
+                    result
+                } else {
+                    "null".to_string()
+                }
+            }
+            "textDocument/rename" => {
+                let Some(name) = arg_string(params, "newName") else {
+                    return "null".to_string();
+                };
+                let Some(spans) = rename_spans(analysis, &hit, &name) else {
+                    return "null".to_string();
+                };
+                let mut changes: BTreeMap<String, Vec<String>> = BTreeMap::new();
+                for span in spans {
+                    let Some((path, text)) = file_text(analysis, span.file) else {
+                        return "null".to_string();
+                    };
+                    let mut edit = String::from(r#"{"range":"#);
+                    push_range(&mut edit, &text, span.start, span.end);
+                    edit.push_str(r#","newText":"#);
+                    push_json_string(&mut edit, &name);
+                    edit.push('}');
+                    changes.entry(path_to_uri(&path)).or_default().push(edit);
+                }
+                let edits = changes
+                    .into_iter()
+                    .map(|(uri, edits)| {
+                        let mut key = String::new();
+                        push_json_string(&mut key, &uri);
+                        format!("{key}:[{}]", edits.join(","))
+                    })
+                    .collect::<Vec<_>>();
+                format!(r#"{{"changes":{{{}}}}}"#, edits.join(","))
+            }
             _ => "null".to_string(),
         }
+    }
+
+    fn symbols(&mut self, path: Option<&Path>, query: &str) -> String {
+        let files: Vec<_> = path.map_or_else(
+            || self.docs.keys().cloned().collect(),
+            |p| vec![p.to_path_buf()],
+        );
+        let mut symbols = BTreeSet::new();
+        for file in files {
+            self.ensure_analysis(&file);
+            let Some(analysis) = self.cache.get(&file) else {
+                continue;
+            };
+            let Some(program) = &analysis.program else {
+                continue;
+            };
+            let selected = file_index(&analysis.sources, &file);
+            for module in &program.modules.modules {
+                if module.library || (path.is_some() && Some(module.file) != selected) {
+                    continue;
+                }
+                for symbol in &program.interfaces.scope(module.id).symbols {
+                    if !symbol.name.to_ascii_lowercase().contains(query) {
+                        continue;
+                    }
+                    let mut out = String::from(r#"{"name":"#);
+                    push_json_string(&mut out, &symbol.name);
+                    out.push_str(&format!(r#","kind":{}"#, symbol_kind(symbol.decl_kind)));
+                    if path.is_some() {
+                        let Some((_, text)) = file_text(analysis, module.file) else {
+                            continue;
+                        };
+                        out.push_str(r#","range":"#);
+                        push_range(
+                            &mut out,
+                            &text,
+                            symbol.declaration_span.start,
+                            symbol.declaration_span.end,
+                        );
+                        out.push_str(r#","selectionRange":"#);
+                        push_range(
+                            &mut out,
+                            &text,
+                            symbol.name_span.start,
+                            symbol.name_span.end,
+                        );
+                    } else {
+                        let Some(location) = location(analysis, symbol.name_span) else {
+                            continue;
+                        };
+                        out.push_str(r#","location":"#);
+                        out.push_str(&location);
+                    }
+                    out.push('}');
+                    symbols.insert(out);
+                }
+            }
+        }
+        format!("[{}]", symbols.into_iter().collect::<Vec<_>>().join(","))
     }
 
     fn code_actions(&mut self, path: &Path, params: Option<&JsonValue>) -> String {
@@ -284,7 +424,7 @@ impl Server<'_> {
         };
         let (from, to) = (bound("start"), bound("end"));
         self.ensure_analysis(path);
-        let Some((_, analysis)) = &self.cache else {
+        let Some(analysis) = self.cache.get(path) else {
             return "null".to_string();
         };
         let file = file_index(&analysis.sources, path);
@@ -368,23 +508,24 @@ impl Server<'_> {
                 });
                 if let Some(text) = text {
                     self.docs.insert(path.clone(), text);
-                    self.cache = None;
                     if method == "textDocument/didOpen" {
+                        self.cache.clear();
                         self.dirty.extend(self.docs.keys().cloned());
                     } else {
+                        self.invalidate(&path);
                         self.dirty.insert(path);
                     }
                 }
                 None
             }
-            ("textDocument/didSave", Some(_)) => {
-                self.cache = None;
-                self.dirty.extend(self.docs.keys().cloned());
+            ("textDocument/didSave", Some(path)) => {
+                self.invalidate(&path);
+                self.dirty.insert(path);
                 None
             }
             ("textDocument/didClose", Some(path)) => {
                 self.docs.remove(&path);
-                self.cache = None;
+                self.invalidate(&path);
                 for file in self.published.remove(&path).unwrap_or_default() {
                     let mut clear = String::from(
                         "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":",
@@ -396,9 +537,24 @@ impl Server<'_> {
                 None
             }
             (
-                "textDocument/hover" | "textDocument/definition" | "textDocument/references",
+                "textDocument/hover"
+                | "textDocument/definition"
+                | "textDocument/references"
+                | "textDocument/completion"
+                | "textDocument/signatureHelp"
+                | "textDocument/prepareRename"
+                | "textDocument/rename",
                 Some(path),
             ) => Some(self.position_request(&method, &path, params)),
+            ("textDocument/documentSymbol", Some(path)) => Some(self.symbols(Some(&path), "")),
+            ("workspace/symbol", _) => Some(
+                self.symbols(
+                    None,
+                    &arg_string(params, "query")
+                        .unwrap_or_default()
+                        .to_ascii_lowercase(),
+                ),
+            ),
             ("textDocument/codeAction", Some(path)) => Some(self.code_actions(&path, params)),
             ("textDocument/formatting", Some(path)) => Some(self.formatting(&path)),
             _ if has_id => {
@@ -531,7 +687,8 @@ pub fn run_lsp(cli: &Cli, output: &mut dyn Write, _errors: &mut dyn Write) -> i3
         docs: BTreeMap::new(),
         dirty: BTreeSet::new(),
         published: BTreeMap::new(),
-        cache: None,
+        workspace: WorkspaceCache::default(),
+        cache: BTreeMap::new(),
     };
     let mut shut_down = false;
     while let Ok(first) = receiver.recv() {

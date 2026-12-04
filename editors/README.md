@@ -71,10 +71,10 @@ and structural indentation (`indents.scm`).
 
 ## Language server (`mo lsp`)
 
-`mo lsp` speaks the Language Server Protocol on stdin and stdout. It checks each open file as
-`mo check FILE` would, from the unsaved text, marks each of the file's `examples` that does not
-hold as it is edited, and answers hover, go to definition, find references, formatting and the
-compiler's fixes as quick fixes. Any editor with a generic LSP client can start it.
+The Mo language server runs over stdio. It checks unsaved text and can answer completion,
+signature help, hover, definition, and references while code is incomplete. It also offers
+document and workspace symbols, rename, formatting, and quick fixes. Valid examples run on
+edit and report failures as diagnostics. Any editor with an LSP client can start `mo lsp`.
 
 ### Neovim
 
@@ -90,6 +90,6 @@ vim.api.nvim_create_autocmd('FileType', {
 
 ### Cursor, VS Code and Zed
 
-The extensions in this folder do not start `mo lsp` yet. In both editors a language server is
-started by extension code (a bundled language client in VS Code, a compiled extension in Zed),
-which these two extensions do not have.
+The VS Code and Cursor extension starts `mo lsp` automatically for Mo files. Set
+`mo.executablePath` to use a specific binary. The Zed development extension starts
+`mo lsp` when `mo` is on the worktree's shell PATH.

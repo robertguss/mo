@@ -1,4 +1,5 @@
 [workspace]
+exclude = ["editors/zed"]
 resolver = "3"
 members = [
     "crates/mo-def",
