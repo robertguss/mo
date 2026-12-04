@@ -188,6 +188,7 @@ def service_refusals(binary):
 
 def serve_guide():
     guide = (root / "docs/agent-guide.md").read_text(encoding="utf-8")
+    guide += "\n" + (root / "docs/agent-operations.md").read_text(encoding="utf-8")
     for sentence in (
             "`mo serve FILE --port N --data DIR [--allow-host NAME]` runs the `api` server or "
             "`durable actor` that the program in `FILE` declares.",

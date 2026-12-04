@@ -1356,6 +1356,28 @@ impl<'a> InferState<'a> {
         }
         let mut resolved = self.member(receiver.clone(), name, called);
         let Some(res_ty) = resolved.ty else {
+            let shape = &self.terms[r.index()].shape;
+            let span = self.node(name).span;
+            let edit_span = match self.node_text(name) {
+                b"length" if site.is_none() => Some(span),
+                b"len" if args.is_some_and(|args| self.node(args).children.is_empty()) => site
+                    .map(|site| self.node(site).span)
+                    .filter(|call| call.len() == 2)
+                    .map(|call| mo_base::Span::new(span.file, span.start, call.end)),
+                _ => None,
+            };
+            if shape.owner == crate::types::TypeOwner::None
+                && matches!(shape.name.as_str(), "List" | "Map" | "Set" | "Bytes")
+                && let Some(edit) = edit_span
+                && let Some(error) = &mut self.error
+                && error.code == ErrorCode::NameUnknown
+                && error.primary.span == span
+            {
+                error.fixes.push(Fix::new(
+                    Some("use size for this collection".into()),
+                    vec![Edit::new(edit, "size")],
+                ));
+            }
             return resolved;
         };
         if !*called {

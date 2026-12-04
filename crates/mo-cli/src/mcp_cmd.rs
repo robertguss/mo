@@ -11,7 +11,7 @@ use crate::cli::{Cli, Command};
 use crate::fs_util::bytes_to_path;
 use crate::ide::rename_spans;
 use crate::index::render_program_index;
-use crate::jsonrpc::{arg_string, arg_u64, serve_mcp};
+use crate::jsonrpc::{arg_string, arg_u64, field, serve_mcp};
 use crate::render::{write_diagnostics, write_version};
 
 const INSTRUCTIONS: &str = "Tools over the Mo compiler. Records are the newline-delimited JSON of \
@@ -33,6 +33,9 @@ fn tools_list() -> String {
         )
     };
     let tools = [
+        String::from(
+            r#"{"name":"mo_doc","description":"Look up a library signature or CLI topic","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"list":{"type":"boolean"}}}}"#,
+        ),
         file_tool(
             "mo_check",
             "Check a program; returns diagnostic records",
@@ -235,6 +238,14 @@ fn call_tool(
     name: &str,
     args: Option<&JsonValue>,
 ) -> (String, bool) {
+    if name == "mo_doc" {
+        let query = arg_string(args, "query");
+        let list = matches!(field(args, "list"), Some(JsonValue::Bool(true)));
+        return crate::doc::lookup(query.as_deref(), list, false).map_or_else(
+            || ("unknown documentation query".to_string(), true),
+            |text| (text, false),
+        );
+    }
     if matches!(
         name,
         "mo_type_at" | "mo_references" | "mo_hover" | "mo_definition" | "mo_rename"

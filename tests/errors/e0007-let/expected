@@ -5,12 +5,20 @@ error E0007: expected line break, found snake_case name; Mo binds a name with na
 
 Use the declaration or statement's syntax and close its delimiters (reference 2.4).
 
+Fix: remove the binding keyword
+  tests/errors/e0007-let/main.mo:4:3
+  4 |   x = 1
+
 error E0007: expected line break, found snake_case name; Mo binds a name with name = value, and a changeable one with var  tests/errors/e0007-let/main.mo:9:9
 
   9 |   const y = 2
     |         ^
 
 Use the declaration or statement's syntax and close its delimiters (reference 2.4).
+
+Fix: remove the binding keyword
+  tests/errors/e0007-let/main.mo:9:3
+  9 |   y = 2
 
 error E0007: expected line break, found :  tests/errors/e0007-let/main.mo:14:5
 

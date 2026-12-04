@@ -12,6 +12,7 @@ mod analysis;
 pub mod anchors;
 pub mod cli;
 pub mod deps_cmd;
+mod doc;
 pub mod execute;
 pub mod fix;
 pub mod format;

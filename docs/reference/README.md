@@ -1918,6 +1918,10 @@ a compiler-exact symbol/call/test JSON index after those checks pass. With
 `--emit=symbols --json`, success still writes one index object; a check failure
 writes the usual diagnostic record stream. `--emit=symbols` cannot be combined
 with `--upgrade-from`.
+Use `mo fix --dry-run` to inspect proposed fixes without changing a file. `--json`
+writes the same diagnostics and edits as structured records.
+Use `mo doc` with a library or topic name to look up its embedded signature
+and reference prose. `--list` lists names and `--json` returns structured entries.
 `mo run [--record PATH] [--root DIR] [--state-dir DIR] FILE [ARGS...]` runs a
 `.mo` program or compiled `.bc` file with the arguments after the file's name.
 `DIR` (default `.`) is the starting folder for `Files`, `ReadFiles`, `Command`

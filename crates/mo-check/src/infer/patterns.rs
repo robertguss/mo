@@ -601,7 +601,11 @@ impl<'a> InferState<'a> {
                     };
                     let Some((fidx, fty)) = field_info else {
                         let span = self.node(arg).span;
-                        return self.problem(
+                        let ignore_fields = data_count > 1
+                            && children.len() == 1
+                            && !trailing_rest
+                            && self.node(arg).kind == SyntaxKind::Underscore;
+                        let _ = self.problem(
                             ErrorCode::PatternFields,
                             span,
                             "a matched field is absent or repeated",
@@ -611,6 +615,17 @@ impl<'a> InferState<'a> {
                             ),
                             Some(decl_span),
                         );
+                        if ignore_fields
+                            && let Some(error) = &mut self.error
+                            && error.code == ErrorCode::PatternFields
+                            && error.primary.span == span
+                        {
+                            error.fixes.push(Fix::new(
+                                Some("ignore the named fields".into()),
+                                vec![Edit::new(span, "..")],
+                            ));
+                        }
+                        return false;
                     };
                     if seen[fidx as usize] {
                         let span = self.node(arg).span;

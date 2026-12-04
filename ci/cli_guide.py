@@ -1,3 +1,4 @@
+import json
 import pathlib
 import shutil
 import subprocess
@@ -8,8 +9,9 @@ from cli_common import (
 )
 
 flags = {
-    "--json": ([], {"check", "run", "test", "replay", "query", "history", "push", "diff"}),
-    "--list": ([], {"test"}),
+    "--json": ([], {"check", "run", "test", "fix", "doc", "replay", "query", "history", "push", "diff"}),
+    "--list": ([], {"test", "doc"}),
+    "--dry-run": ([], {"fix"}),
     "--reference": ([], {"guide"}),
     "--only": (["Main.test.1"], {"test"}),
     "--in": (["Main"], {"test"}),
@@ -55,12 +57,36 @@ flags = {
 }
 
 
+def doc_commands(binary):
+    for name in ("Http.post", "Task.map_bounded", "Text.split", "cli"):
+        card = run(binary, ["doc", name], 0).stdout
+        assert 0 < len(card) <= 560, (name, card)
+        assert run(binary, ["guide", name], 0).stdout == card
+    listing = run(binary, ["doc", "--list", "Task"], 0).stdout
+    assert b"Task.map_bounded\n" in listing
+    assert run(binary, ["doc", "--json", "Http.post"], 0).stdout.startswith(b'{"query":"Http.post","entries":')
+    assert not run(binary, ["guide", "no/such/main.mo"], 2).stdout
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "mo_doc", "arguments": {"query": "Http.post"}}}
+    reply = subprocess.run([binary, "mcp"], input=json.dumps(call) + "\n",
+                           text=True, capture_output=True, check=True, timeout=10)
+    result = json.loads(reply.stdout)["result"]
+    assert not result["isError"]
+    assert result["content"][0]["text"].encode() == run(binary, ["doc", "Http.post"], 0).stdout
+
+
 def guide_claims(binary):
     """`mo guide` tells agents what this build does; each claim is checked against the build.
 
     When one of these fails, the build changed: update docs/agent-guide.md to match, then this
     test. Never edit only the test."""
     guide = (root / "docs/agent-guide.md").read_text(encoding="utf-8")
+    assert len(guide.encode("utf-8")) <= 10_000
+    assert run(binary, ["guide"], 0).stdout.decode("utf-8") == guide
+    quickstart = guide
+    operations = (root / "docs/agent-operations.md").read_text(encoding="utf-8")
+    assert run(binary, ["guide", "operations"], 0).stdout.decode("utf-8") == operations
+    guide = quickstart + "\n" + operations
     # The live operator driver exercises these guide claims through the real admin socket.
     for name in SERVE_OPERATOR_NAMES:
         assert f"`{name}`" in guide
@@ -96,7 +122,7 @@ def guide_claims(binary):
             "signatures and actor calls, saved state schema (`migration_required`), and "
             "behavioral contracts by running `OLD`'s promises, actor promises and examples "
             "against `NEW`.") in guide
-    blocks = guide.split("```mo\n")
+    blocks = quickstart.split("```mo\n")
     assert len(blocks) == 3, "the guide has two Mo programs: the API call and its example"
     program = blocks[2].split("```\n", 1)[0]
 
@@ -136,7 +162,7 @@ def guide_claims(binary):
     result = run(binary, ["query", "tests/errors/e1413/main.mo", "nothing", "--export",
                           "tests/errors/missing.moex"], 2)
     assert result.stderr == b"mo query: no function of that name in that module\n", result
-    says("This build runs `mo check`, `mo run`, `mo test`, `mo format`, `mo fix`, `mo guide`, `mo emit`, `mo serve`, `mo fetch`, `mo push`, `mo replay`, `mo rewind`, `mo query`, `mo history`, `mo diff`, `mo install`, `mo mcp`, `mo lsp` and `mo deps`.",
+    says("This build runs `mo check`, `mo run`, `mo test`, `mo format`, `mo fix`, `mo guide`, `mo doc`, `mo emit`, `mo serve`, `mo fetch`, `mo push`, `mo replay`, `mo rewind`, `mo query`, `mo history`, `mo diff`, `mo install`, `mo mcp`, `mo lsp` and `mo deps`.",
          "`mo run [--root DIR] [--state-dir DIR] FILE [ARGS...]` grants `DIR` (`.` by default) as "
          "the starting folder for `Files`, `ReadFiles` and `Command` (and `Sqlite` unless "
          "`--state-dir` sets a separate folder for `Sqlite`), refusing an unreadable folder with "

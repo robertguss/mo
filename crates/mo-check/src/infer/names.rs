@@ -1,7 +1,7 @@
 //! Lexical scopes, bindings, captures, symbol/overload/module resolution, and identifier
 //! inference (`src/check/infer-names.c` parity).
 
-use mo_base::Span;
+use mo_base::{Edit, Fix, Span};
 use mo_def::ErrorCode;
 use mo_def::limits::{MO_LIMIT_FIELDS, MO_LIMIT_TYPE_PARAMETERS};
 use mo_syntax::{NodeId, SyntaxKind};
@@ -1254,7 +1254,29 @@ impl<'a> InferState<'a> {
                 self.node(node).kind,
                 SyntaxKind::CapName | SyntaxKind::Qualified
             ) {
-                let _ = self.unfinished();
+                let span = self.node(node).span;
+                let replacement = match self.node_text(node) {
+                    b"True" => Some("true"),
+                    b"False" => Some("false"),
+                    _ => None,
+                };
+                let _ = self.problem(
+                    ErrorCode::NameUnknown,
+                    span,
+                    "no value of this name is visible",
+                    Some("Use a visible name or a declared case (reference 10.3)."),
+                    None,
+                );
+                if let Some(replacement) = replacement
+                    && let Some(error) = &mut self.error
+                    && error.code == ErrorCode::NameUnknown
+                    && error.primary.span == span
+                {
+                    error.fixes.push(Fix::new(
+                        Some("use a lowercase boolean".into()),
+                        vec![Edit::new(span, replacement)],
+                    ));
+                }
             } else {
                 let key = self.node_text(node).to_vec();
                 let expired = self.names.get(&key).and_then(|s| s.expired);
