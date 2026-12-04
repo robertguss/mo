@@ -211,6 +211,7 @@ pub(crate) struct CompiledApiArtifact {
     ephemeral_services: Vec<u32>,
     pub(crate) durable_specs: Vec<DurableActorSpec>,
     durable_bundle: Option<(Vec<u8>, [u8; 32])>,
+    trace_bundle: Arc<Vec<u8>>,
 }
 
 #[derive(Clone)]
@@ -636,6 +637,14 @@ fn compile_api_inner(spec: ApiCompileSpec) -> ApiCompileResult {
         }
     }
 
+    let trace_bundle = passed_bundle
+        .as_ref()
+        .cloned()
+        .or_else(|| {
+            bundle_from_loaded_program(&program.modules, &sources, true, false, &mut DiagBag::new())
+                .map(|(bundle, _)| bundle)
+        })
+        .unwrap_or_default();
     let durable_bundle = if durable_specs.is_empty() {
         None
     } else if let Some(b) = passed_bundle {
@@ -659,6 +668,7 @@ fn compile_api_inner(spec: ApiCompileSpec) -> ApiCompileResult {
         CompiledApiArtifact {
             id: gen_id,
             entry_source: entry_source_str,
+            trace_bundle: Arc::new(trace_bundle),
             program_sha256: digest,
             wire,
             wire_fn,
@@ -2489,6 +2499,7 @@ struct ApiTraceMeta<'a> {
 fn finish_api_trace(
     pool: &WorkerPool,
     recorder: &mo_host::trace::TraceRecorder,
+    bundle: &[u8],
     outcome: mo_host::trace::TraceOutcome,
     total_steps: u64,
     meta: ApiTraceMeta<'_>,
@@ -2500,7 +2511,8 @@ fn finish_api_trace(
         reason,
     } = meta;
     use mo_host::trace::encode_trace;
-    let trace = recorder.finish(outcome, total_steps);
+    let mut trace = recorder.finish(outcome, total_steps);
+    trace.source_bundle = bundle.to_vec();
     let Ok(bytes) = encode_trace(&trace) else {
         return;
     };
@@ -3027,6 +3039,7 @@ fn run_vm_wire_dispatch(
             finish_api_trace(
                 pool,
                 &recorder,
+                &generation.trace_bundle,
                 trace_outcome,
                 steps_used,
                 ApiTraceMeta {
@@ -3080,6 +3093,7 @@ fn run_vm_wire_dispatch(
         finish_api_trace(
             pool,
             &recorder,
+            &generation.trace_bundle,
             mo_host::trace::TraceOutcome::HttpResponse {
                 status: status_code as u16,
                 reason: None,

@@ -144,6 +144,7 @@ pub(crate) enum RegState {
     Token,
 }
 
+#[derive(Clone)]
 pub(crate) struct Frame {
     pub(crate) function: u32,
     pub(crate) pc: u32,
@@ -770,16 +771,37 @@ impl<'a> Process<'a> {
         &mut self,
         fn_idx: u32,
         args: Vec<Value>,
+        keep_running: Option<&mut dyn FnMut() -> bool>,
+        observer: Option<&mut CallObserver>,
+    ) -> ControlledOutcome {
+        self.call_controlled_inner(fn_idx, args, keep_running, observer, None)
+            .0
+    }
+
+    pub fn call_controlled_counted(
+        &mut self,
+        fn_idx: u32,
+        args: Vec<Value>,
+        keep_running: Option<&mut dyn FnMut() -> bool>,
+    ) -> (ControlledOutcome, u64) {
+        self.call_controlled_inner(fn_idx, args, keep_running, None, None)
+    }
+
+    fn call_controlled_inner(
+        &mut self,
+        fn_idx: u32,
+        args: Vec<Value>,
         mut keep_running: Option<&mut dyn FnMut() -> bool>,
         mut observer: Option<&mut CallObserver>,
-    ) -> ControlledOutcome {
+        work_remaining: Option<u64>,
+    ) -> (ControlledOutcome, u64) {
         if let Some(ref mut keep) = keep_running
             && !keep()
         {
             if let Some(ref mut obs) = observer {
                 obs.pending.clear();
             }
-            return ControlledOutcome::Cancelled;
+            return (ControlledOutcome::Cancelled, 0);
         }
         let fn_def = &self.image.file.functions[fn_idx as usize];
         let bytes = frame_size_bytes(fn_def.register_types.len());
@@ -787,29 +809,35 @@ impl<'a> Process<'a> {
             if let Some(ref mut obs) = observer {
                 obs.pending.clear();
             }
-            return ControlledOutcome::Stopped(Defect {
-                reason: "out of stack".to_string(),
-                limit_name: Some("--max-depth"),
-                limit: self.limits.call_depth as usize,
-                detail: None,
-                frames: Vec::new(),
-                variables: Vec::new(),
-                variables_unavailable: false,
-            });
+            return (
+                ControlledOutcome::Stopped(Defect {
+                    reason: "out of stack".to_string(),
+                    limit_name: Some("--max-depth"),
+                    limit: self.limits.call_depth as usize,
+                    detail: None,
+                    frames: Vec::new(),
+                    variables: Vec::new(),
+                    variables_unavailable: false,
+                }),
+                0,
+            );
         }
         if bytes > self.limits.stack_size {
             if let Some(ref mut obs) = observer {
                 obs.pending.clear();
             }
-            return ControlledOutcome::Stopped(Defect {
-                reason: "out of stack".to_string(),
-                limit_name: Some("--max-stack"),
-                limit: self.limits.stack_size,
-                detail: None,
-                frames: Vec::new(),
-                variables: Vec::new(),
-                variables_unavailable: false,
-            });
+            return (
+                ControlledOutcome::Stopped(Defect {
+                    reason: "out of stack".to_string(),
+                    limit_name: Some("--max-stack"),
+                    limit: self.limits.stack_size,
+                    detail: None,
+                    frames: Vec::new(),
+                    variables: Vec::new(),
+                    variables_unavailable: false,
+                }),
+                0,
+            );
         }
 
         if let Some(ref cell) = self.image.trace {
@@ -835,7 +863,7 @@ impl<'a> Process<'a> {
                 limits: self.limits,
                 stack: &mut stack,
                 stack_bytes: &mut stack_bytes,
-                work_remaining: None,
+                work_remaining,
                 keep_running,
                 trace: self.image.trace.as_ref(),
                 observer: observer.as_deref_mut(),
@@ -845,7 +873,18 @@ impl<'a> Process<'a> {
                 inspect_target: None,
                 inspected: None,
             };
-            ctx.run_controlled()
+            let outcome = match ctx.run_controlled() {
+                ControlledOutcome::Cancelled if work_remaining.is_some() => {
+                    ControlledOutcome::Stopped(ctx.build_defect(
+                        "internal error: instruction budget exhausted".to_string(),
+                        None,
+                        0,
+                        None,
+                    ))
+                }
+                outcome => outcome,
+            };
+            (outcome, ctx.steps_done)
         };
         if let Some(obs) = observer {
             obs.pending.clear();
@@ -868,9 +907,15 @@ impl<'a> Process<'a> {
         args: Vec<Value>,
         work_remaining: Option<u64>,
     ) -> (Outcome, u64) {
-        let (outcome, used, _, _) =
-            self.call_inner_rewind(fn_idx, args, work_remaining, None, None);
-        (outcome, used)
+        let (controlled, steps) =
+            self.call_controlled_inner(fn_idx, args, None, None, work_remaining);
+        let outcome = match controlled {
+            ControlledOutcome::Returned(value) => Outcome::Returned(value),
+            ControlledOutcome::Failed(defect) => Outcome::Failed(defect),
+            ControlledOutcome::Stopped(defect) => Outcome::Stopped(defect),
+            ControlledOutcome::Cancelled => unreachable!(),
+        };
+        (outcome, if work_remaining.is_some() { steps } else { 0 })
     }
 
     /// Executes `fn_idx`, pausing before the instruction at `pause_at` when given.
@@ -890,17 +935,13 @@ impl<'a> Process<'a> {
         Option<rewind::StepSnapshot>,
         Option<rewind::InspectedValue>,
     ) {
-        let inspect = inspect_target.map(|(n, p)| (n.to_string(), p.map(str::to_string)));
-        self.call_inner_rewind(
-            fn_idx,
-            args,
-            Some(target_step.saturating_add(1)),
-            Some(target_step),
-            inspect,
+        self.rewind_legacy(
+            rewind::RewindEntry::Call(fn_idx, args),
+            target_step,
+            inspect_target,
         )
     }
 
-    /// Executes `main` like [`Process::call_to_step`], preparing capabilities first.
     pub fn call_main_to_step(
         &mut self,
         main_fn: u32,
@@ -912,73 +953,104 @@ impl<'a> Process<'a> {
         Option<rewind::StepSnapshot>,
         Option<rewind::InspectedValue>,
     ) {
-        match self.main_entry_args(main_fn) {
-            Ok(args) => self.call_to_step(main_fn, args, target_step, inspect_target),
-            Err(outcome) => (*outcome, 0, None, None),
-        }
+        self.rewind_legacy(
+            rewind::RewindEntry::Main(main_fn),
+            target_step,
+            inspect_target,
+        )
     }
 
-    fn call_inner_rewind(
+    fn rewind_legacy(
         &mut self,
-        fn_idx: u32,
-        args: Vec<Value>,
-        work_remaining: Option<u64>,
-        pause_at: Option<u64>,
-        inspect_target: Option<(String, Option<String>)>,
+        entry: rewind::RewindEntry<'_>,
+        target: u64,
+        inspect: Option<(&str, Option<&str>)>,
     ) -> (
         Outcome,
         u64,
         Option<rewind::StepSnapshot>,
         Option<rewind::InspectedValue>,
     ) {
-        let initial_budget = work_remaining.unwrap_or(0);
-        let fn_def = &self.image.file.functions[fn_idx as usize];
-        let bytes = frame_size_bytes(fn_def.register_types.len());
-        if self.limits.call_depth < 1 {
-            return (
-                Outcome::Stopped(Defect {
-                    reason: "out of stack".to_string(),
-                    limit_name: Some("--max-depth"),
-                    limit: self.limits.call_depth as usize,
-                    detail: None,
-                    frames: Vec::new(),
-                    variables: Vec::new(),
-                    variables_unavailable: false,
-                }),
-                0,
-                None,
-                None,
-            );
-        }
-        if bytes > self.limits.stack_size {
-            return (
-                Outcome::Stopped(Defect {
-                    reason: "out of stack".to_string(),
-                    limit_name: Some("--max-stack"),
-                    limit: self.limits.stack_size,
-                    detail: None,
-                    frames: Vec::new(),
-                    variables: Vec::new(),
-                    variables_unavailable: false,
-                }),
-                0,
-                None,
-                None,
-            );
-        }
+        let seek = self.rewind_to(entry, target, target.saturating_add(1), inspect);
+        (seek.outcome, seek.step, seek.snapshot, seek.inspected)
+    }
 
-        let mut stack = VmStack::with_initial_frame(&self.image.file, fn_idx, args, bytes);
-        let mut stack_bytes = bytes;
-
-        if let Some(ref cell) = self.image.trace {
-            let mut tr = cell.borrow_mut();
-            if let Some(ref mut entered) = tr.entered
-                && let Some(slot) = entered.get_mut(fn_idx as usize)
-            {
-                *slot = true;
+    pub fn rewind_to(
+        &mut self,
+        entry: rewind::RewindEntry<'_>,
+        target: u64,
+        limit: u64,
+        inspect: Option<(&str, Option<&str>)>,
+    ) -> rewind::RewindRun {
+        use rewind::{RewindEntry, RewindRun, VmCheckpoint};
+        let failed = |outcome| RewindRun {
+            outcome,
+            step: 0,
+            snapshot: None,
+            inspected: None,
+            value: None,
+            checkpoint: None,
+        };
+        let stop = |reason: &str| {
+            failed(Outcome::Stopped(Defect {
+                reason: reason.to_string(),
+                limit_name: None,
+                limit: 0,
+                detail: None,
+                frames: Vec::new(),
+                variables: Vec::new(),
+                variables_unavailable: false,
+            }))
+        };
+        let entry = match entry {
+            RewindEntry::Main(function) => {
+                if self.image.file.functions.get(function as usize).is_none() {
+                    return stop("invalid rewind entry function");
+                }
+                match self.main_entry_args(function) {
+                    Ok(args) => RewindEntry::Call(function, args),
+                    Err(outcome) => return failed(*outcome),
+                }
             }
-        }
-
+            other => other,
+        };
+        let (fn_idx, mut stack, mut stack_bytes, steps_done) = match entry {
+            RewindEntry::Checkpoint(previous) => {
+                if previous.checksum != self.image.file.program_checksum
+                    || previous.step > target
+                    || self
+                        .host
+                        .trace_player()
+                        .is_none_or(|player| !player.seek(previous.cursor))
+                {
+                    return stop("invalid rewind checkpoint");
+                }
+                (
+                    previous.entry_fn,
+                    VmCheckpoint::clone_stack(&previous.stack),
+                    previous.stack_bytes,
+                    previous.step,
+                )
+            }
+            RewindEntry::Call(function, args) => {
+                let Some(f) = self.image.file.functions.get(function as usize) else {
+                    return stop("invalid rewind entry function");
+                };
+                let bytes = frame_size_bytes(f.register_types.len());
+                if self.limits.call_depth == 0 || bytes > self.limits.stack_size {
+                    return stop("out of stack");
+                }
+                (
+                    function,
+                    VmStack::with_initial_frame(&self.image.file, function, args, bytes),
+                    bytes,
+                    0,
+                )
+            }
+            RewindEntry::Main(_) => return stop("invalid rewind entry function"),
+        };
+        let inspect_target =
+            inspect.map(|(name, path)| (name.to_string(), path.map(str::to_string)));
         let mut ctx = ExecCtx {
             file: &self.image.file,
             constants: &self.image.constants,
@@ -989,76 +1061,99 @@ impl<'a> Process<'a> {
             limits: self.limits,
             stack: &mut stack,
             stack_bytes: &mut stack_bytes,
-            work_remaining,
+            work_remaining: Some(limit.saturating_sub(steps_done)),
             keep_running: None,
-            trace: self.image.trace.as_ref(),
+            trace: None,
             observer: None,
-            pause_at_step: pause_at,
-            steps_done: 0,
+            pause_at_step: Some(target),
+            steps_done,
             captured: None,
             inspect_target,
             inspected: None,
         };
         let controlled = ctx.run_controlled();
-        let paused = ctx.captured.is_some();
+        let step = ctx.steps_done;
         let inspected = ctx.inspected.take();
+        let value = inspect.and_then(|(name, _)| ctx.capture_local(name));
+        let cursor = ctx
+            .host
+            .trace_player()
+            .map_or(0, |player| player.events_consumed());
+        if let Some(mut snapshot) = ctx.captured.take() {
+            snapshot.host_events_consumed = cursor;
+            let checkpoint = ctx
+                .host
+                .trace_player()
+                .filter(|_| {
+                    !ctx.stack
+                        .regs
+                        .iter()
+                        .flatten()
+                        .any(simulation::is_in_memory_simulation)
+                })
+                .map(|_| VmCheckpoint {
+                    stack: VmCheckpoint::clone_stack(ctx.stack),
+                    stack_bytes: *ctx.stack_bytes,
+                    step,
+                    cursor,
+                    entry_fn: fn_idx,
+                    checksum: self.image.file.program_checksum,
+                });
+            return RewindRun {
+                outcome: Outcome::Returned(Value::Unit),
+                step,
+                snapshot: Some(snapshot),
+                inspected,
+                value,
+                checkpoint,
+            };
+        }
         let outcome = match controlled {
             ControlledOutcome::Returned(v) => Outcome::Returned(v),
             ControlledOutcome::Failed(d) => Outcome::Failed(d),
             ControlledOutcome::Stopped(d) => Outcome::Stopped(d),
-            ControlledOutcome::Cancelled => {
-                if paused {
-                    let used = ctx.steps_done;
-                    return (
-                        Outcome::Returned(Value::Unit),
-                        used,
-                        ctx.captured.take(),
-                        inspected,
-                    );
-                }
-                Outcome::Stopped(ctx.build_defect(
-                    "internal error: instruction budget exhausted".to_string(),
-                    None,
-                    0,
-                    None,
-                ))
-            }
+            ControlledOutcome::Cancelled => Outcome::Stopped(ctx.build_defect(
+                "internal error: instruction budget exhausted".to_string(),
+                None,
+                0,
+                None,
+            )),
         };
-        let used = if pause_at.is_some() {
-            ctx.steps_done
-        } else {
-            initial_budget.saturating_sub(ctx.work_remaining.unwrap_or(0))
+        let mut snapshot = match &outcome {
+            Outcome::Failed(defect) => rewind::snapshot_from_defect(
+                &self.image.file,
+                step,
+                defect,
+                format!("failed: {}", defect.reason),
+            ),
+            Outcome::Stopped(defect) => rewind::snapshot_from_defect(
+                &self.image.file,
+                step,
+                defect,
+                format!("stopped: {}", defect.reason),
+            ),
+            Outcome::Returned(_) => rewind::StepSnapshot {
+                step,
+                function_idx: fn_idx,
+                function_name: self.image.file.function_name(fn_idx).to_string(),
+                pc: 0,
+                span: None,
+                frames: Vec::new(),
+                locals: Vec::new(),
+                host_events_consumed: cursor,
+                finished: true,
+                outcome: Some("returned".to_string()),
+            },
         };
-        let finished_snap = if pause_at.is_some() {
-            let label = match &outcome {
-                Outcome::Returned(_) => "returned".to_string(),
-                Outcome::Failed(d) => format!("failed: {}", d.reason),
-                Outcome::Stopped(d) => format!("stopped: {}", d.reason),
-            };
-            match &outcome {
-                Outcome::Failed(d) | Outcome::Stopped(d) => Some(rewind::snapshot_from_defect(
-                    &self.image.file,
-                    used,
-                    d,
-                    label,
-                )),
-                Outcome::Returned(_) => Some(rewind::StepSnapshot {
-                    step: used,
-                    function_idx: fn_idx,
-                    function_name: self.image.file.function_name(fn_idx).to_string(),
-                    pc: 0,
-                    span: None,
-                    frames: Vec::new(),
-                    locals: Vec::new(),
-                    host_events_consumed: 0,
-                    finished: true,
-                    outcome: Some(label),
-                }),
-            }
-        } else {
-            None
-        };
-        (outcome, used, finished_snap, inspected)
+        snapshot.host_events_consumed = cursor;
+        RewindRun {
+            outcome,
+            step,
+            snapshot: Some(snapshot),
+            inspected,
+            value,
+            checkpoint: None,
+        }
     }
 }
 
@@ -2293,8 +2388,13 @@ impl ExecCtx<'_, '_, '_> {
                             .clone();
                         self.stack.scratch_args.push(v);
                     }
-                    let is_send = sim_op == SimOpId::Send;
-                    let player = if is_send {
+                    let record_boundary = sim_op == SimOpId::Send
+                        && !self
+                            .stack
+                            .scratch_args
+                            .first()
+                            .is_some_and(simulation::is_in_memory_simulation);
+                    let player = if record_boundary {
                         self.host.trace_player()
                     } else {
                         None
@@ -2324,7 +2424,7 @@ impl ExecCtx<'_, '_, '_> {
                             result_ty,
                             &self.stack.scratch_args,
                         );
-                        if is_send && let Some(recorder) = self.host.trace_recorder() {
+                        if record_boundary && let Some(recorder) = self.host.trace_recorder() {
                             let service = &self.file.services[descriptor as usize];
                             let handler = &service.tools[tool as usize];
                             let tool_name = self.file.string(handler.name).to_string();

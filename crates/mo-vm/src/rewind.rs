@@ -5,9 +5,60 @@ use mo_bytecode::TypeKind;
 use mo_bytecode::types::TypeTable;
 use mo_heap::hash::inline_payload_to_value;
 use mo_heap::print::value_print_bounded;
-use mo_heap::{HeapObj, Value};
+use mo_heap::{HeapObj, ReuseToken, Value};
 
-use crate::{Defect, ExecCtx, RegState};
+use crate::{Defect, ExecCtx, Outcome, RegState, VmStack};
+
+pub struct VmCheckpoint {
+    pub(crate) stack: VmStack,
+    pub(crate) stack_bytes: usize,
+    pub(crate) step: u64,
+    pub(crate) cursor: usize,
+    pub(crate) entry_fn: u32,
+    pub(crate) checksum: u64,
+}
+
+impl VmCheckpoint {
+    pub(crate) fn clone_stack(stack: &VmStack) -> VmStack {
+        VmStack {
+            frames: stack.frames.clone(),
+            regs: stack
+                .regs
+                .iter()
+                .map(|register| match register {
+                    Some(Value::Token(token)) => Some(Value::Token(ReuseToken {
+                        layout: token.layout,
+                        slot: None,
+                    })),
+                    other => other.clone(),
+                })
+                .collect(),
+            states: stack.states.clone(),
+            scratch_args: Vec::new(),
+        }
+    }
+}
+
+pub enum RewindEntry<'a> {
+    Main(u32),
+    Call(u32, Vec<Value>),
+    Checkpoint(&'a VmCheckpoint),
+}
+
+pub struct RewindValue {
+    pub ty: u32,
+    pub value: Value,
+    pub hash_key: [u64; 2],
+}
+
+pub struct RewindRun {
+    pub outcome: Outcome,
+    pub step: u64,
+    pub snapshot: Option<StepSnapshot>,
+    pub inspected: Option<InspectedValue>,
+    pub value: Option<RewindValue>,
+    pub checkpoint: Option<VmCheckpoint>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RewindFrame {
@@ -153,6 +204,11 @@ impl ExecCtx<'_, '_, '_> {
 
     pub(crate) fn capture_inspect(&self) -> Option<InspectedValue> {
         let (name, path) = self.inspect_target.as_ref()?;
+        let raw = self.capture_local(name)?;
+        inspect_value_path(&self.file.types, raw.ty, &raw.value, path.as_deref()).ok()
+    }
+
+    pub(crate) fn capture_local(&self, name: &str) -> Option<RewindValue> {
         let top = self.stack.frames.last()?;
         let fn_def = &self.file.functions[top.function as usize];
         let dbg = &self.file.debug[top.function as usize];
@@ -161,7 +217,7 @@ impl ExecCtx<'_, '_, '_> {
         let mut best_start = 0u32;
         for rn in &dbg.names {
             let reg = rn.reg as usize;
-            if self.file.string(rn.name) == name.as_str()
+            if self.file.string(rn.name) == name
                 && rn.code_start <= top.pc
                 && top.pc < rn.code_end
                 && readable.get(reg).copied().unwrap_or(false)
@@ -174,8 +230,12 @@ impl ExecCtx<'_, '_, '_> {
                 found = Some((ty, val.clone()));
             }
         }
-        let (ty, val) = found?;
-        inspect_value_path(&self.file.types, ty, &val, path.as_deref()).ok()
+        let (ty, value) = found?;
+        Some(RewindValue {
+            ty,
+            value,
+            hash_key: self.heap.hash_key(),
+        })
     }
 }
 
@@ -505,5 +565,44 @@ fn val_ref_fields(val: &Value) -> Result<Option<Vec<Value>>, String> {
         HeapObj::Record { fields, .. } | HeapObj::Tuple { fields, .. } => Ok(Some(fields.clone())),
         HeapObj::CaseBlock { fields, .. } => Ok(Some(fields.clone())),
         _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mo_heap::Heap;
+
+    #[test]
+    fn checkpoint_reuse_token_keeps_layout_without_sharing_slot() -> Result<(), mo_heap::HeapError>
+    {
+        let heap = Heap::new(1024);
+        let value = heap.alloc_text("checkpoint".into())?;
+        let token = ReuseToken {
+            layout: 42,
+            slot: Some(value.as_heap_ref().clone()),
+        };
+        let stack = VmStack {
+            frames: Vec::new(),
+            regs: vec![Some(Value::Token(token))],
+            states: vec![RegState::Token],
+            scratch_args: Vec::new(),
+        };
+        let clone = VmCheckpoint::clone_stack(&stack);
+        assert!(matches!(
+            clone.regs.as_slice(),
+            [Some(Value::Token(ReuseToken {
+                layout: 42,
+                slot: None
+            }))]
+        ));
+        assert!(matches!(
+            stack.regs.as_slice(),
+            [Some(Value::Token(ReuseToken {
+                layout: 42,
+                slot: Some(_)
+            }))]
+        ));
+        Ok(())
     }
 }

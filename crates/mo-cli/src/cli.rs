@@ -834,7 +834,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         repeated: false,
         value: FlagValue::Text,
         maximum: 0,
-        commands: cmd_mask(&[Command::Run, Command::Serve]),
+        commands: cmd_mask(&[Command::Run, Command::Serve, Command::Test]),
     },
     FlagSpec {
         id: FlagId::ToTest,
@@ -2195,7 +2195,7 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
         FlagId::Output => ("FILE", "output file path"),
         FlagId::Record => (
             "PATH",
-            "record a .motrace flight trace (file, or directory on serve)",
+            "record a .motrace flight trace (directory for serve or test)",
         ),
         FlagId::ToTest => ("", "emit a zero-I/O regression test for the trace"),
         FlagId::Mcp => ("", "speak JSON-RPC 2.0 MCP over stdin/stdout"),

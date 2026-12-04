@@ -1158,6 +1158,18 @@ enum SimHandle {
         backend: Arc<dyn ActorBackend>,
     },
 }
+pub(crate) fn is_in_memory_simulation(value: &Value) -> bool {
+    if let Value::Ref(reference) = value
+        && let mo_heap::HeapObj::Capability(capability) = reference.obj()
+    {
+        matches!(
+            capability.inner.downcast_ref::<SimHandle>(),
+            Some(SimHandle::Simulation(_))
+        )
+    } else {
+        false
+    }
+}
 
 /// Outcome of dispatching an encoded call to an actor runtime or external host.
 pub enum ActorCallReply {

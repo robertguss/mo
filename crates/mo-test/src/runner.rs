@@ -25,6 +25,7 @@ use crate::anchors::{check_anchors, program_has_anchors};
 use crate::chaos;
 use crate::deadline::{Deadline, set_thread_clock_mode, thread_clock_mode};
 use crate::promises::{promises_supported, run_promise_test};
+use crate::recording::TestRecording;
 use crate::render::{
     Observation, ObservationKind, TestOutcome, TestResult, TestTotals, VacuityKind, runtime_span,
     write_test_result,
@@ -50,6 +51,7 @@ pub struct TestConfig {
     pub chaos: bool,
     pub chaos_seed: u64,
     pub chaos_runs: usize,
+    pub recording: Option<TestRecording>,
 }
 
 impl Default for TestConfig {
@@ -69,6 +71,7 @@ impl Default for TestConfig {
             chaos: false,
             chaos_seed: 1,
             chaos_runs: 16,
+            recording: None,
         }
     }
 }
@@ -637,35 +640,44 @@ fn run_one(
         if let Some(c) = &controller {
             host.set_chaos(c.clone());
         }
+        let recorder = config
+            .recording
+            .as_ref()
+            .map(|config| config.start(function, &mut host));
         let mut process = Process::new(image, config.limits, host);
-        let outcome = if !config.door_plan || config.gated {
-            Some(process.call(function, Vec::new()))
+        let (controlled, steps) = if !config.door_plan || config.gated {
+            process.call_controlled_counted(function, Vec::new(), None)
         } else {
-            let ctrl = match Deadline::start(u32::try_from(config.seconds).unwrap_or(u32::MAX)) {
+            match Deadline::start(u32::try_from(config.seconds).unwrap_or(u32::MAX)) {
                 Ok(mut deadline) => {
                     let mut keep = || deadline.running();
-                    process.call_controlled(function, Vec::new(), Some(&mut keep), None)
+                    process.call_controlled_counted(function, Vec::new(), Some(&mut keep))
                 }
-                Err(_) => ControlledOutcome::Cancelled,
-            };
-            match ctrl {
-                ControlledOutcome::Cancelled => None,
-                ControlledOutcome::Returned(v) => Some(Outcome::Returned(v)),
-                ControlledOutcome::Failed(d) => Some(Outcome::Failed(d)),
-                ControlledOutcome::Stopped(d) => Some(Outcome::Stopped(d)),
+                Err(_) => (ControlledOutcome::Cancelled, 0),
             }
         };
-        (outcome, controller)
+        let outcome = match controlled {
+            ControlledOutcome::Cancelled => None,
+            ControlledOutcome::Returned(v) => Some(Outcome::Returned(v)),
+            ControlledOutcome::Failed(d) => Some(Outcome::Failed(d)),
+            ControlledOutcome::Stopped(d) => Some(Outcome::Stopped(d)),
+        };
+        (
+            outcome,
+            controller,
+            recorder.map(|recorder| (recorder, steps)),
+        )
     };
 
     let mut chaos_note: Option<String> = None;
+    let mut recorded = None;
     let outcome_opt = if config.chaos {
         let runs = config.chaos_runs.max(1);
         let mut outcome_acc = None;
         for i in 0..runs {
             let seed = config.chaos_seed.wrapping_add(i as u64);
             let rate = chaos::CHAOS_RATES[i % chaos::CHAOS_RATES.len()];
-            let (out, controller) = run_once(Some((seed, rate, None)));
+            let (out, controller, recording) = run_once(Some((seed, rate, None)));
             let Some(out) = out else {
                 outcome_acc = None;
                 break;
@@ -677,7 +689,7 @@ fn run_one(
             let fired_events = controller.map_or_else(Vec::new, |c| c.recorded_faults());
             let fired: Vec<usize> = fired_events.iter().map(|e| e.index).collect();
             let mut reproduces = |subset: &std::collections::BTreeSet<usize>| -> bool {
-                let (again, _) = run_once(Some((seed, rate, Some(subset.clone()))));
+                let (again, _, _) = run_once(Some((seed, rate, Some(subset.clone()))));
                 !matches!(again, Some(Outcome::Returned(_)) | None)
             };
             let minimal = chaos::shrink_chaos_faults(&mut reproduces, &fired);
@@ -701,11 +713,13 @@ fn run_one(
                 fired.len()
             ));
             outcome_acc = Some(Some(out));
+            recorded = recording;
             break;
         }
         outcome_acc.unwrap_or_default()
     } else {
-        let (out, _) = run_once(None);
+        let (out, _, recording) = run_once(None);
+        recorded = recording;
         out
     };
     let Some(outcome_raw) = outcome_opt else {
@@ -753,6 +767,13 @@ fn run_one(
             (TestOutcome::Stopped, Some(defect), Span::NONE)
         }
     };
+
+    if let (Some(config), Some((recorder, steps)), Some(defect)) =
+        (&config.recording, recorded, &defect_opt)
+    {
+        let outcome = crate::recording::defect_outcome(defect, outcome);
+        config.write(recorder.finish(outcome, steps), file, &[], obs, diags);
+    }
 
     let result = TestResult {
         observation: obs,
@@ -902,6 +923,20 @@ fn test_program(
     totals: &mut TestTotals,
     gated: Option<&mut GatedRun>,
 ) {
+    let configured;
+    let config = if config.recording.is_some() {
+        use sha2::{Digest, Sha256};
+        configured = TestConfig {
+            recording: config.recording.clone().map(|mut record| {
+                record.digest = Sha256::digest(wire).into();
+                record
+            }),
+            ..config.clone()
+        };
+        &configured
+    } else {
+        config
+    };
     let bc_file = match load_bytecode(wire) {
         Ok(f) => f,
         Err(err) => {

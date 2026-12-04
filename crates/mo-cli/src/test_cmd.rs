@@ -11,7 +11,7 @@ use mo_def::limits::{
     MO_CLI_CHECK_SIZE, MO_LIMIT_BUNDLE_BYTES, MO_LIMIT_BUNDLE_FILES, MO_LIMIT_BUNDLE_PATH_BYTES,
     MO_LIMIT_TEST_JOBS,
 };
-use mo_test::{TestConfig, TestSelection, TestTotals};
+use mo_test::{TestConfig, TestRecording, TestSelection, TestTotals};
 
 use crate::cli::Cli;
 use crate::fs_util::bytes_to_path;
@@ -44,6 +44,7 @@ pub fn test_config_from_cli(cli: &Cli) -> TestConfig {
         chaos_runs: cli
             .chaos_runs
             .map_or_else(|| if cli.seed.is_some() { 1 } else { 16 }, |n| n as usize),
+        recording: None,
     }
 }
 
@@ -68,7 +69,36 @@ pub fn run_tests(
     diags: &mut DiagBag,
     totals: &mut TestTotals,
 ) {
-    let cfg = test_config_from_cli(cli);
+    let mut cfg = test_config_from_cli(cli);
+    if let Some(dir) = cli.record.as_deref() {
+        let dir = bytes_to_path(dir);
+        if let Err(err) = fs::create_dir_all(&dir) {
+            mo_test::test_report_error(
+                diags,
+                "could not create recording directory",
+                Span::NONE,
+                Some(&err.to_string()),
+            );
+            return;
+        }
+        let Some((bundle, _)) = mo_service::upgrade::bundle::bundle_from_loaded_program(
+            &program.modules,
+            sources,
+            true,
+            false,
+            diags,
+        ) else {
+            return;
+        };
+        let Some(entry) = sources.get(program.modules.modules[0].file) else {
+            return;
+        };
+        cfg.recording = Some(TestRecording::new(
+            dir.into_owned(),
+            entry.path_lossy().into_owned(),
+            bundle,
+        ));
+    }
     mo_test::run_tests(&cfg, program, sources, selection, output, diags, totals);
 }
 

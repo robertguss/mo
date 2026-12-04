@@ -399,3 +399,146 @@ fn rewind_mcp_stdio_all_six_tools() -> Result<(), Box<dyn Error>> {
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn rewind_reads_legacy_and_standalone_recordings() -> Result<(), Box<dyn Error>> {
+    use mo_host::trace::{decode_trace, encode_trace};
+
+    let dir = temp_dir("standalone")?;
+    let trace_path = record_loop_trace(&dir)?;
+    let mut trace = decode_trace(&fs::read(&trace_path)?)?;
+    assert!(!trace.source_bundle.is_empty());
+    let before = rewind_json(&trace_path, &["--json", "--step", "20"])?;
+    trace.source_bundle.clear();
+    let mut legacy = encode_trace(&trace)?;
+    legacy.truncate(legacy.len() - 8);
+    legacy[4] = 1;
+    let legacy_path = dir.join("legacy.motrace");
+    fs::write(&legacy_path, &legacy)?;
+    assert_eq!(decode_trace(&legacy)?, trace);
+    let legacy_state = rewind_json(&legacy_path, &["--json", "--step", "20"])?;
+    assert_eq!(json_number_field(&legacy_state, "step"), Some(20));
+    fs::remove_file(dir.join("main.mo"))?;
+    let standalone = rewind_json(&trace_path, &["--json", "--step", "20"])?;
+    assert_eq!(before, standalone);
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn test_recordings_preserve_shrunk_inputs_and_export_tests() -> Result<(), Box<dyn Error>> {
+    use mo_host::trace::{TraceBoundaryEvent, TraceKind, decode_trace};
+
+    let dir = temp_dir("test-record")?;
+    let source = dir.join("main.mo");
+    let output = dir.join("recordings");
+    fs::write(
+        &source,
+        r#"module Main
+
+fn negate(n: Int) : Int
+  promise "small numbers are preserved"
+    n >= 3 implies result == n
+  end
+
+  if n > 0: 0 else: n
+end
+
+test "plain failure"
+  assert negate(4) == 4
+end
+
+actor Counter
+  state Int = 0
+  calls bump
+end
+
+fn bump(state: Int, _now: Time) : (Int, Int)
+  (state + 1, state + 1)
+end
+
+test "local actor calls stay in memory"
+  counter = Actor.start(Counter)
+  assert counter.bump == 1
+  assert counter.bump == 3
+end
+"#,
+    )?;
+    let run = Command::new(mo_bin())
+        .args(["test", "--record"])
+        .arg(&output)
+        .arg(&source)
+        .output()?;
+    assert_eq!(
+        run.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let paths = fs::read_dir(&output)?
+        .map(|entry| entry.map(|e| e.path()))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(paths.len(), 3, "{}", String::from_utf8_lossy(&run.stdout));
+    fs::remove_file(&source)?;
+    for path in paths {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+        }
+        let trace = decode_trace(&fs::read(&path)?)?;
+        assert_eq!(trace.kind, TraceKind::TestFailure);
+        assert!(
+            !trace
+                .events
+                .iter()
+                .any(|event| matches!(event, TraceBoundaryEvent::ActorCall { .. }))
+        );
+        let state = rewind_json(&path, &["--json"])?;
+        assert!(state.contains("\"kind\":\"test-failure\""), "{state}");
+        let replay = Command::new(mo_bin()).arg("replay").arg(&path).output()?;
+        assert!(
+            replay.status.success(),
+            "{}",
+            String::from_utf8_lossy(&replay.stderr)
+        );
+        let test = Command::new(mo_bin())
+            .args(["replay", "--to-test", "-o"])
+            .arg(&source)
+            .arg(&path)
+            .output()?;
+        assert!(
+            test.status.success(),
+            "{}",
+            String::from_utf8_lossy(&test.stderr)
+        );
+        let generated = fs::read_to_string(&source)?;
+        let block = generated
+            .rsplit_once("\ntest \"replay ")
+            .ok_or("missing regression test")?
+            .1;
+        if trace.initial_args.is_empty() {
+            assert!(
+                block.contains("assert negate(4) == 4")
+                    || block.contains("assert counter.bump == 3"),
+                "{block}"
+            );
+        } else {
+            assert_eq!(trace.initial_args.len(), 2);
+            assert!(block.contains("n = 3"), "{block}");
+            assert!(
+                block.contains("assert n >= 3 implies result == n"),
+                "{block}"
+            );
+        }
+        let checked = Command::new(mo_bin()).arg("check").arg(&source).output()?;
+        assert!(
+            checked.status.success(),
+            "{}",
+            String::from_utf8_lossy(&checked.stderr)
+        );
+        fs::remove_file(&source)?;
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}

@@ -290,7 +290,7 @@ fn record_and_replay_main_with_files_clock_env_and_defect() -> Result<(), Box<dy
     );
     assert!(trace.is_file(), "trace written");
     let magic = fs::read(&trace)?;
-    assert!(magic.starts_with(b"MOTR\x01"), "trace magic");
+    assert!(magic.starts_with(b"MOTR\x02"), "trace magic");
 
     fs::remove_file(root.join("input.txt"))?;
 
@@ -536,7 +536,7 @@ fn serve_api_records_5xx_and_defect_motrace_and_replays_to_test() -> Result<(), 
     drop(server);
 
     let bytes = fs::read(&trace_path)?;
-    assert!(bytes.starts_with(b"MOTR\x01"), "trace magic");
+    assert!(bytes.starts_with(b"MOTR\x02"), "trace magic");
 
     let replay = Command::new(mo_bin())
         .args(["replay", "--json"])
