@@ -2487,11 +2487,13 @@ method or header.
 `request.send(network: Network) : Result(Response, HttpError)` opens one
 connection with the request's timeout as its `within`, writes the request,
 reads the response to its end, and lets the connection close. A URL is
-`http://` or `https://`, a host, then an optional `:` and port from 1 to 65,535,
-an optional path and an optional query. Without a port it is 80 for `http://`
+`http://` or `https://`, a host (including IPv4 and bracketed IPv6), then an
+optional `:` and port from 1 to 65,535, an optional path and an optional query.
+`Http` uses `Url.parse`, sends the bracketed IPv6 authority in the `Host` header,
+and passes the bare IPv6 address to `Network`. Without a port it is 80 for `http://`
 and 443 for `https://`, and without a path it is `/`. A URL of any other form,
-or one that holds a space, a control character, a `#`, or a `@` in its host,
-gives `Error(BadUrl(url))`. `send` opens its connection with `connect` for
+or one with user information, a fragment, malformed percent escapes, a space, or a
+control character, gives `Error(BadUrl(url))`. `send` opens its connection with `connect` for
 `http://` and `connect_secure` for `https://`. A method that isn't ASCII letters gives `Error(BadHeader(name))` with
 the method as the name. So does a header whose name is empty or holds a space,
 a `:` or a control character, whose value holds a control character, or whose
@@ -2761,6 +2763,62 @@ of key-value pairs.
 `Order`. Build one with `new()` and `push(item)`. `peek` gives the smallest item
 as an option, and `pop` gives that option and the remaining queue. `size` and
 `empty?` describe the queue.
+
+**[Url](../../lib/url.mo)**, after `use Url`, parses absolute RFC 3986 URIs with `Url.parse(text)`.
+`to_text` writes the URI with a lowercase scheme. Read its `scheme`, `authority`,
+`userinfo`, `host`, `port`, `port_text`, `path`, `query`, and `fragment`.
+`host` gives an IPv6 address without brackets. `with_path` and `with_query`
+validate a replacement component. `resolve(reference)` and `join(reference)`
+resolve relative references, including dot segments, against a base URL.
+`Url.percent_encode` escapes all but unreserved characters, and
+`percent_decode` checks escapes and UTF-8. `encode_query` and `decode_query`
+use ordered name-value pairs. `query_params` retains repeated keys and
+`query_param` returns the first value for a key.
+
+**[Path](../../lib/path.mo)**, after `use Path`, works on lexical POSIX paths. `normalize` and
+`join` simplify slash, dot and dot-dot components. `parent`, `file_name`,
+`stem`, and `extension` inspect components. `with_extension` replaces the
+final extension or removes it when the extension is empty. `relative_to`
+gives a relative route between compatible roots. `absolute?` tests for a
+leading slash. `safe_relative?` rejects absolute paths, NUL, and a normalized
+path beginning with `..`. The filesystem capability still checks containment.
+
+**[Cli](../../lib/cli.mo)**, after `use Cli`, builds a named command `spec` with `flag`, `option`,
+and `subcommand`. `parse` accepts `--flag`, short names such as `-v`, and
+`--option=value` or `--option value`. After `--`, all arguments are positional.
+`-h` and `--help` return rendered help for the active command. Otherwise
+`Arguments` gives the command path, flags, last value for each option, and the
+positional arguments. `value_or_env` can fall back to a caller-provided `Env`.
+
+**[Base64](../../lib/base64.mo)**, after `use Base64`, provides RFC 4648 standard `encode`,
+`encode_unpadded`, and `decode`, and URL-safe `encode_url` and `decode_url`.
+`encode` pads to a multiple of four characters. `encode_url` omits padding.
+Each decoder accepts unpadded input or the correct padding for its alphabet.
+
+**[Csv](../../lib/csv.mo)**, after `use Csv`, reads comma-separated rows with `parse` or with a
+custom separator using `parse_with_delimiter`. Quoted fields can contain
+newlines and escaped quotes. `parse_records` takes column names from the first
+row and checks duplicate names and row widths. `encode` and
+`encode_with_delimiter` escape fields and write CRLF record separators.
+
+**[Ndjson](../../lib/ndjson.mo)**, after `use Ndjson`, parses and writes one JSON value per line.
+`parse` and `decode_as[T]` skip blank lines and report failures with 1-based
+input line numbers. `encode` and `encode_from[T]` put each compact JSON value
+on its own line, ending each record with a line feed.
+
+**[Toml](../../lib/toml.mo)**, after `use Toml`, parses TOML 1.0 into scalar, array, and table
+variants. The parser limits nesting to 128 levels. `to_json` represents date
+and time literals and nonfinite floats as strings. `Toml.decode[T](text)`
+uses `T`'s `Json` ability and distinguishes TOML syntax errors from typed
+decoding errors.
+
+**[Uuid](../../lib/uuid.mo)**, after `use Uuid`, parses canonical hyphenated UUIDs and exposes
+`to_bytes`, `to_text`, `to_ulid`, and `parse_ulid`. `v4(SecureRandom)` and
+`v4_from_bytes(bytes)` set the UUIDv4 variant and version bits.
+`v7(Clock, SecureRandom)` and `v7_at(time, entropy)` create UUIDv7 values
+using millisecond timestamps and ten entropy bytes. `ulid(Clock, SecureRandom)`
+combines the same 48-bit timestamp with 80 random bits. Timestamp-based
+constructors return `None` for times before the Unix epoch.
 
 The first-party Arvo web framework is a separate package, not part of the embedded standard library:
 [Arvo.Audit](../../packages/arvo/src/audit.mo),

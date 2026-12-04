@@ -802,9 +802,57 @@ typed `Json`, `JsonNumber`, `JsonError` and `JsonProblem` wrappers in `lib/json.
 | --- | --- | --- | --- |
 | `PriorityQueue` | Mo | `lib/priority-queue.mo` | binary min-heap using indexed list updates |
 
+## Url
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `Url` | Mo | `lib/url.mo` | URI parsing, reference resolution, and percent encoding |
+
+## Path
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `Path` | Mo | `lib/path.mo` | lexical POSIX path processing |
+
+## Cli
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `Cli` | Mo | `lib/cli.mo` | declarative command specs, argument parsing, and deterministic help |
+
+## Base64
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `Base64` | Mo | `lib/base64.mo` | standard and URL-safe alphabets on the native base64url codec |
+
+## Csv
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `Csv` | Mo | `lib/csv.mo` | quoted field state machine and CRLF writer |
+
+## Ndjson
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `Ndjson` | Mo | `lib/ndjson.mo` | line-oriented JSON with typed decode and line errors |
+
+## Toml
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `Toml` | Mo | `lib/toml.mo` | recursive parser, TOML value representation, and typed decode via Json |
+
+## Uuid
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `Uuid` | Mo | `lib/uuid.mo` | UUIDv4, UUIDv7, and ULIDs with explicit clock and randomness |
+
 ## Http
 
-`Http` is a module of the library, written in Mo on `Bytes` and the `Network` capability. The VM
+`Http` is a module of the library, written in Mo on `Url`, `Bytes`, and the `Network` capability. The VM
 needs nothing new for it. The only host code that touches a response's bytes is `receive`, which copies
 them and reads none.
 

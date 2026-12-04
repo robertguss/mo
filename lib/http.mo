@@ -39,6 +39,7 @@ ok?,
 reply,
 replies
 use Json
+use Url
 
 struct Request
   method: Text
@@ -237,34 +238,10 @@ fn query(request: Request, name: Text, value: Text) : Request
 
   mark = if request.url.contains?("?"): "&" else: "?"
   var changed = request
-  changed.url = "#{request.url}#{mark}#{encoded(name)}=#{encoded(value)}"
+  changed.url = "#{request.url}#{mark}#{Url.percent_encode(name)}=#{Url.percent_encode(value)}"
   changed
 end
 
-## The text with every byte but an ASCII letter, a digit, `-`, `.`, `_` and `~` written as `%`
-## and two hexadecimal digits.
-fn encoded(text: Text) : Text
-  text.chars.map(fn(c) escaped(c) end).join("")
-end
-
-fn escaped(c: Char) : Text
-  return c.to_text if c.ascii_letter? or c.ascii_digit? or "-._~".contains?(c.to_text)
-  bytes = c.to_text.bytes
-  (0..bytes.size).to_list.map(fn(i) percent(bytes, i) end).join("")
-end
-
-fn percent(bytes: Bytes, at: Int) : Text
-  byte = case bytes.get(at)
-    Some(b): b.to_int
-    None: stop "the position is inside the bytes"
-  end
-  digits = "0123456789ABCDEF".chars
-  high = digits.get(byte / 16) or '0'
-  low = digits.get(byte % 16) or '0'
-  "%#{high}#{low}"
-end
-
-## The request with `pairs` percent-encoded as its `application/x-www-form-urlencoded` body.
 fn form(request: Request, pairs: List((Text, Text))) : Request
   examples
     post("http://example.org/token").form([
@@ -278,7 +255,7 @@ fn form(request: Request, pairs: List((Text, Text))) : Request
     post("http://example.org/token").form([]).body == "".bytes
   end
 
-  encoded_body = pairs.map(fn(p) "#{encoded(p.0)}=#{encoded(p.1)}" end).join("&")
+  encoded_body = Url.encode_query(pairs)
   with_body(request, "application/x-www-form-urlencoded", encoded_body.bytes)
 end
 
@@ -1439,35 +1416,22 @@ fn parsed(url: Text) : Option(Target)
     parsed("http://a/b#c") == None
   end
 
-  return None if not plain?(url, 33) or url.contains?("#")
-  (secure, rest) = try address(url)
-  authority = (rest.split("?").first or "").split("/").first or ""
-  parts = authority.split(":")
-  host = try parts.first
-  return None if host.empty? or host.contains?("@") or parts.size > 2
-  port = case parts.get(1)
-    Some(written): try number(written)
-    None: if secure: 443 else: 80
-  end
+  uri = try Url.parse(url)
+  scheme = Url.scheme(uri)
+  return None if scheme != "http" and scheme != "https"
+  return None if Url.fragment(uri).some? or Url.userinfo(uri).some?
+  host = try Url.percent_decode(try Url.host(uri))
+  return None if host.empty?
+  authority = try Url.authority(uri)
+  secure = scheme == "https"
+  port = if Url.port_text(uri).some?: try Url.port(uri) else: if secure: 443 else: 80
   return None if port < 1 or port > 65535
-  path = rest.drop_prefix(authority) or ""
+  path = Url.path(uri)
+  target = if path.empty?: "/" else: path
+  suffix = Url.query(uri).map(fn(q) "?#{q}" end) or ""
   Some(
-    Target(
-      secure: secure,
-      authority: authority,
-      host: host,
-      port: port,
-      path: if path.starts_with?("/"): path else: "/#{path}"
-    )
+    Target(secure: secure, authority: authority, host: host, port: port, path: "#{target}#{suffix}")
   )
-end
-
-## Whether the URL is `https`, and what follows its scheme. `None` for any other scheme.
-fn address(url: Text) : Option((Bool, Text))
-  case url.drop_prefix("http://")
-    Some(rest): Some((false, rest))
-    None: url.drop_prefix("https://").map(fn(rest) (true, rest) end)
-  end
 end
 
 ## The number written in ASCII digits alone. A sign is not a digit.
@@ -1782,4 +1746,16 @@ test "HTTP builders support typed JSON and case-insensitive header replacement"
   assert request.bytes("a/b", "é".bytes).body == "é".bytes
   assert request.json(payload).body == "{\"value\":7}".bytes
   assert decode_json[TestPayload](reply(200, "{\"value\":7}")) == Ok(payload)
+end
+
+test "an IPv6 HTTP request dials the bare address and sends the bracketed authority"
+  request = get("http://[::1]:8080/health?ready=1")
+  assert wire(request) is Ok(written)
+  assert written.target.host == "::1"
+  assert written.target.port == 8080
+  assert written.bytes.decode_utf8 ==
+    Some("GET /health?ready=1 HTTP/1.1\r\nHost: [::1]:8080\r\nConnection: close\r\n\r\n")
+  response = reply(200, "ready")
+  network = Network.fake(replies([(request, response)]))
+  assert request.send(network) == Ok(response)
 end

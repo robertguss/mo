@@ -44,19 +44,27 @@ use crate::types::{capability_allowed, is_capability_name};
 
 /// Library modules loaded lazily only when a `use` line (or implicit `api`/`Sqlite`/`Network` mention)
 /// requests them (`src/check/load.c:on_use`).
-pub const ON_USE_LIBRARY_MODULES: [&str; 12] = [
+pub const ON_USE_LIBRARY_MODULES: [&str; 20] = [
     "Api",
     "BTreeMap",
+    "Base64",
+    "Cli",
     "Command",
     "Crypto",
+    "Csv",
     "Date",
     "Display",
     "Http",
     "Json",
+    "Ndjson",
     "Network",
+    "Path",
     "PriorityQueue",
     "Sqlite",
+    "Toml",
     "Unicode16",
+    "Url",
+    "Uuid",
 ];
 
 #[must_use]
@@ -3232,6 +3240,10 @@ impl<'s, 'd> Loader<'s, 'd> {
                 return None;
             }
             if self.items.len() > prev_count {
+                for item in &mut self.items {
+                    item.state = 0;
+                }
+                order = self.graph()?;
                 for i in prev_count..self.items.len() {
                     let file = self.items[i].file;
                     let opts = ParseOptions {
@@ -3243,10 +3255,6 @@ impl<'s, 'd> Loader<'s, 'd> {
                         .saturating_sub(module.tree.used_bytes());
                     parsed_syntax.push(module);
                 }
-                for item in &mut self.items {
-                    item.state = 0;
-                }
-                order = self.graph()?;
             }
         }
 
