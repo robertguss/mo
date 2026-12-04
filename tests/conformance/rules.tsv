@@ -301,7 +301,8 @@ rule	accepts	refuses	stops	gap	drivers	cost	untestable
 14/64					lib/websocket.mo:connect,lib/websocket.mo:next,ci/cli_gates.py:outbound_websocket,ci/cli_gates.py:outbound_stream_confinement
 14/65					ci/cli_gates.py:binary_console_and_env_trace
 14/66					lib/command.mo:with_stdin,ci/cli_gates.py:command_binary_stdin
-14/67					ci/check_conformance.py:check_bidirectional_surfaces
+14/67					lib/task.mo:all,lib/task.mo:race,lib/task.mo:map_bounded,ci/cli_gates.py:structured_tasks
+14/68					ci/check_conformance.py:check_bidirectional_surfaces
 15/1							Roadmap only: it names later phases and changes no rule of v0.8.
 A/1		e0412			ci/check_errors.py:check_cases
 A/2		e0412			ci/check_errors.py:check_cases

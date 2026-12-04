@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Duration;
@@ -30,7 +30,7 @@ pub(crate) enum DisplayCap {
 struct WindowCapInner {
     manager: Rc<RefCell<DisplayManager>>,
     id: GuiWindowId,
-    open_windows: Rc<Cell<u32>>,
+    open_windows: std::sync::Arc<crate::HandleCounter>,
     closed: bool,
 }
 
@@ -39,9 +39,7 @@ impl Drop for WindowCapInner {
         if !self.closed {
             self.closed = true;
             let _ = self.manager.borrow_mut().close_window(self.id);
-            let cur = self.open_windows.get();
-            debug_assert!(cur != 0);
-            self.open_windows.set(cur.saturating_sub(1));
+            self.open_windows.release();
         }
     }
 }
@@ -56,9 +54,7 @@ impl WindowCap {
         if !inner.closed {
             inner.closed = true;
             let _ = inner.manager.borrow_mut().close_window(inner.id);
-            let cur = inner.open_windows.get();
-            debug_assert!(cur != 0);
-            inner.open_windows.set(cur.saturating_sub(1));
+            inner.open_windows.release();
         }
     }
 }
@@ -167,7 +163,7 @@ pub(crate) fn call_display(
     heap: &Heap,
     types: &TypeTable,
     manager: &Rc<RefCell<DisplayManager>>,
-    open_windows: &Rc<Cell<u32>>,
+    open_windows: &std::sync::Arc<crate::HandleCounter>,
     op: HostOpId,
     result_ty: u32,
     args: &[Value],
@@ -235,14 +231,17 @@ pub(crate) fn call_display(
                 Ok(id) => id,
                 Err(e) => return make_result_err(heap, types, result_ty, e.to_string()),
             };
-            open_windows.set(open_windows.get().saturating_add(1));
+            open_windows.reserve(
+                mo_def::limits::MO_LIMIT_OPEN_WINDOWS,
+                "too many windows open at once",
+            )?;
             let ok_tag = find_case_tag(types, result_ty, "Ok");
             let win_ty = types.get(result_ty).cases[ok_tag as usize].fields[0].ty;
             let cap = WindowCap {
                 inner: RefCell::new(WindowCapInner {
                     manager: win_mgr,
                     id: gui_id,
-                    open_windows: Rc::clone(open_windows),
+                    open_windows: std::sync::Arc::clone(open_windows),
                     closed: false,
                 }),
             };

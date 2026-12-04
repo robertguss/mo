@@ -61,8 +61,32 @@ fn saved_tag(kind: TypeKind) -> u8 {
     }
 }
 
+enum Output<'a> {
+    Plain(&'a mut Vec<u8>),
+    Charged(&'a mut crate::ChargedBytes),
+}
+
+impl Output<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Plain(bytes) => bytes.len(),
+            Self::Charged(bytes) => bytes.as_slice().len(),
+        }
+    }
+
+    fn append(&mut self, data: &[u8]) -> Result<(), SavedError> {
+        match self {
+            Self::Plain(bytes) => {
+                bytes.extend_from_slice(data);
+                Ok(())
+            }
+            Self::Charged(bytes) => bytes.extend(data).map_err(|_| SavedError::Memory),
+        }
+    }
+}
+
 struct Writer<'a> {
-    out: &'a mut Vec<u8>,
+    out: Output<'a>,
     limit: usize,
     track_sharing: bool,
     shared: bool,
@@ -72,7 +96,7 @@ struct Writer<'a> {
 impl<'a> Writer<'a> {
     fn new(out: &'a mut Vec<u8>, limit: usize, track_sharing: bool) -> Self {
         Self {
-            out,
+            out: Output::Plain(out),
             limit,
             track_sharing,
             shared: false,
@@ -84,8 +108,7 @@ impl<'a> Writer<'a> {
         if bytes.len() > self.limit.saturating_sub(self.out.len()) {
             return Err(SavedError::TooLarge);
         }
-        self.out.extend_from_slice(bytes);
-        Ok(())
+        self.out.append(bytes)
     }
 
     fn write_u8(&mut self, v: u8) -> Result<(), SavedError> {
@@ -387,6 +410,37 @@ pub fn encode_value_budget(
     encode_inner(types, ty, val, &mut w, 0, &mut nodes, node_limit)?;
     out.extend_from_slice(&bytes);
     Ok(nodes)
+}
+
+pub fn encode_value_charged(
+    heap: &Heap,
+    types: &TypeTable,
+    ty: u32,
+    value: &Value,
+) -> Result<crate::ChargedBytes, SavedError> {
+    let mut shape = Vec::new();
+    write_schema(types, ty, &mut shape)?;
+    let mut bytes = crate::ChargedBytes::new(heap.budget().clone());
+    let mut writer = Writer {
+        out: Output::Charged(&mut bytes),
+        limit: MO_LIMIT_SAVED_BYTES as usize,
+        track_sharing: false,
+        shared: false,
+        visited: HashSet::new(),
+    };
+    writer.append(SAVED_MAGIC)?;
+    writer.write_u32(u32::try_from(shape.len()).map_err(|_| SavedError::TooLarge)?)?;
+    writer.append(&shape)?;
+    encode_inner(
+        types,
+        ty,
+        value,
+        &mut writer,
+        0,
+        &mut 0,
+        MO_LIMIT_SAVED_NODES as u32,
+    )?;
+    Ok(bytes)
 }
 
 pub fn encode_value_unshared(

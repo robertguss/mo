@@ -65,6 +65,28 @@ pub(crate) fn make_real_clock(heap: &Heap, ty: u32) -> Result<Value, HostError> 
     )?)
 }
 
+pub(crate) fn clock_worker_start(cap: &Value) -> Option<Instant> {
+    match crate::downcast_cap::<ClockState>(cap, "Clock capability") {
+        ClockState::Real(start) => Some(*start),
+        _ => None,
+    }
+}
+
+pub(crate) fn make_worker_clock(heap: &Heap, ty: u32, start: Instant) -> Result<Value, HostError> {
+    Ok(heap.alloc_capability(
+        Capability::Clock,
+        ty,
+        std::rc::Rc::new(ClockState::Real(start)),
+    )?)
+}
+
+pub(crate) fn secure_random_worker(cap: &Value) -> bool {
+    matches!(
+        crate::downcast_cap::<SecureRandomState>(cap, "SecureRandom capability"),
+        SecureRandomState::Real
+    )
+}
+
 pub(crate) fn make_fixed_clock(heap: &Heap, ty: u32, time_us: i64) -> Result<Value, HostError> {
     Ok(heap.alloc_capability(
         Capability::Clock,
@@ -192,7 +214,11 @@ fn realtime_microseconds() -> Result<i128, HostError> {
     }
 }
 
-pub(crate) fn clock_sleep(cap: &Value, duration_us: i64) -> Result<Value, HostError> {
+pub(crate) fn clock_sleep(
+    cap: &Value,
+    duration_us: i64,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Value, HostError> {
     if duration_us < 0 {
         return Err(HostError::Bug {
             reason: "negative sleep duration",
@@ -230,8 +256,18 @@ pub(crate) fn clock_sleep(cap: &Value, duration_us: i64) -> Result<Value, HostEr
                     detail: None,
                 });
             }
-            if duration_us > 0 {
-                std::thread::sleep(Duration::from_micros(duration_us as u64));
+            let duration = Duration::from_micros(duration_us as u64);
+            if let Some(flag) = cancel {
+                let started = Instant::now();
+                while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    let remaining = duration.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(20)));
+                }
+            } else if !duration.is_zero() {
+                std::thread::sleep(duration);
             }
             Ok(Value::Unit)
         }

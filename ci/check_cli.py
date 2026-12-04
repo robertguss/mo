@@ -13,7 +13,7 @@ from cli_common import records, root, run, test_helper, utf8_locale
 from cli_fixtures import anchors, constants, filenames, lower_source_fixtures, source_stack
 from cli_gates import (
     binary_console_and_env_trace, command_binary_stdin, file_tree_confinement, mutants,
-    outbound_stream_confinement, outbound_websocket,
+    outbound_stream_confinement, outbound_websocket, structured_tasks,
 )
 from cli_guide import emit_command, flags, guide_claims, install_command
 from cli_intent import (
@@ -38,6 +38,7 @@ def check(binary):
     command_binary_stdin(binary)
     outbound_stream_confinement(binary)
     outbound_websocket(binary)
+    structured_tasks(binary)
     service_commands(binary)
     service_refusals(binary)
     serve_command(binary)
@@ -270,7 +271,7 @@ def check(binary):
                              capture_output=True, timeout=30)
     assert fmt_bad.returncode == 1 and not fmt_bad.stdout and b"<stdin>" in fmt_bad.stderr, fmt_bad
     for version in ("--version", "-V"):
-        assert run(binary, [version], 0).stdout == b"mo 0.8.0\n"
+        assert run(binary, [version], 0).stdout == b"mo 0.8.5\n"
     for help_flag in ("--help", "-h"):
         top_help = run(binary, [help_flag], 0)
         assert not top_help.stderr and b"usage: mo <command>" in top_help.stdout, top_help

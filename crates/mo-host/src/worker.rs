@@ -1,0 +1,281 @@
+use std::io::{self, BufRead, BufReader};
+#[cfg(unix)]
+use std::os::fd::{AsFd, OwnedFd};
+use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use mo_bytecode::Capability;
+use mo_bytecode::types::TypeTable;
+use mo_heap::{Heap, Value};
+
+use super::{
+    ArgsState, ConsoleState, EnvState, HandleCounter, HostContext, HostError, clock_random, network,
+};
+
+pub(crate) struct WorkerInput<'a> {
+    reader: std::sync::MutexGuard<'a, BufReader<io::Stdin>>,
+    cancel: &'a AtomicBool,
+}
+
+impl<'a> WorkerInput<'a> {
+    pub(crate) fn new(
+        reader: std::sync::MutexGuard<'a, BufReader<io::Stdin>>,
+        cancel: &'a AtomicBool,
+    ) -> Self {
+        Self { reader, cancel }
+    }
+}
+
+impl BufRead for WorkerInput<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        #[cfg(unix)]
+        if self.reader.buffer().is_empty() {
+            use rustix::event::{PollFd, PollFlags, Timespec, poll};
+            let interval = Timespec {
+                tv_sec: 0,
+                tv_nsec: 20_000_000,
+            };
+            while !self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                let mut fds = [PollFd::new(
+                    self.reader.get_ref(),
+                    PollFlags::IN | PollFlags::HUP,
+                )];
+                match poll(&mut fds, Some(&interval)) {
+                    Ok(0) | Err(rustix::io::Errno::INTR) => {}
+                    Ok(_) => return self.reader.fill_buf(),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            return Ok(&[]);
+        }
+        if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(&[]);
+        }
+        self.reader.fill_buf()
+    }
+
+    fn consume(&mut self, count: usize) {
+        self.reader.consume(count);
+    }
+}
+
+impl io::Read for WorkerInput<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let buffered = self.fill_buf()?;
+        let count = bytes.len().min(buffered.len());
+        bytes[..count].copy_from_slice(&buffered[..count]);
+        self.consume(count);
+        Ok(count)
+    }
+}
+
+pub struct WorkerHost {
+    #[cfg(unix)]
+    root: Option<OwnedFd>,
+    #[cfg(unix)]
+    state: Option<OwnedFd>,
+    allowed_hosts: Option<Vec<network::TargetRule>>,
+    input: Option<Arc<Mutex<BufReader<io::Stdin>>>>,
+    read_only: bool,
+    terminal_input: bool,
+    folders: Arc<HandleCounter>,
+    files: Arc<HandleCounter>,
+    connections: Arc<HandleCounter>,
+    databases: Arc<HandleCounter>,
+    processes: Arc<HandleCounter>,
+}
+
+enum Seed {
+    Args(Vec<String>),
+    Env(Vec<(String, String)>),
+    Console,
+    Clock(Instant),
+    Network(Option<Vec<network::TargetRule>>),
+    SecureRandom,
+    #[cfg(unix)]
+    Folder(Capability, OwnedFd),
+    #[cfg(unix)]
+    Sqlite(OwnedFd),
+    #[cfg(unix)]
+    Command(super::command::WorkerCommand),
+}
+
+pub struct WorkerCapability {
+    ty: u32,
+    seed: Seed,
+}
+
+impl HostContext {
+    pub fn fork_worker_host(&self) -> Option<WorkerHost> {
+        #[cfg(unix)]
+        let duplicate = |fd: &Option<OwnedFd>| match fd {
+            Some(fd) => rustix::io::fcntl_dupfd_cloexec(fd, 0).ok().map(Some),
+            None => Some(None),
+        };
+        Some(WorkerHost {
+            #[cfg(unix)]
+            root: duplicate(&self.root_fd)?,
+            #[cfg(unix)]
+            state: duplicate(&self.state_fd)?,
+            allowed_hosts: self.allowed_hosts.clone(),
+            input: self.task_input.clone(),
+            read_only: self.read_only_sandbox,
+            terminal_input: self.terminal_input,
+            folders: Arc::clone(&self.open_folders),
+            files: Arc::clone(&self.open_files),
+            connections: Arc::clone(&self.open_connections),
+            databases: Arc::clone(&self.open_databases),
+            processes: Arc::clone(&self.open_processes),
+        })
+    }
+
+    pub fn fork_worker_capability(&mut self, value: &Value) -> Option<WorkerCapability> {
+        let cap = value.as_capability();
+        let seed = match cap.kind {
+            Capability::Args => {
+                let args = cap.inner.downcast_ref::<ArgsState>()?;
+                Seed::Args(
+                    args.list
+                        .as_list()
+                        .iter()
+                        .map(|value| value.as_text().to_owned())
+                        .collect(),
+                )
+            }
+            Capability::Env => {
+                let env = cap.inner.downcast_ref::<EnvState>()?;
+                Seed::Env(
+                    env.map
+                        .as_map()
+                        .iter()
+                        .map(|(key, value)| (key.as_text().to_owned(), value.as_text().to_owned()))
+                        .collect(),
+                )
+            }
+            Capability::Console => match cap.inner.downcast_ref::<ConsoleState>()? {
+                ConsoleState::Real => Seed::Console,
+                ConsoleState::Fake(_) => return None,
+            },
+            Capability::Clock => Seed::Clock(clock_random::clock_worker_start(value)?),
+            Capability::Network => Seed::Network(network::worker_allowed_hosts(value)?),
+            Capability::SecureRandom if clock_random::secure_random_worker(value) => {
+                Seed::SecureRandom
+            }
+            #[cfg(unix)]
+            Capability::Files | Capability::ReadFiles => {
+                let super::FolderCap::Real(folder) =
+                    cap.inner.downcast_ref::<super::FolderCap>()?
+                else {
+                    return None;
+                };
+                Seed::Folder(
+                    cap.kind,
+                    super::real_files::resolve_folder_root(&mut self.resolver, folder).ok()?,
+                )
+            }
+            #[cfg(unix)]
+            Capability::Sqlite => Seed::Sqlite(super::sqlite::worker_root(value)?),
+            #[cfg(unix)]
+            Capability::Command => Seed::Command(super::command::worker_seed(value)?),
+            _ => return None,
+        };
+        Some(WorkerCapability {
+            ty: cap.type_idx,
+            seed,
+        })
+    }
+}
+
+impl WorkerHost {
+    pub fn start(&self, cancel: Arc<AtomicBool>) -> Result<HostContext, HostError> {
+        let mut host = HostContext::stdio(Vec::new(), Vec::new());
+        #[cfg(unix)]
+        {
+            let duplicate = |fd: &Option<OwnedFd>| {
+                fd.as_ref()
+                    .map(|fd| rustix::io::fcntl_dupfd_cloexec(fd, 0))
+                    .transpose()
+                    .map_err(|_| HostError::Internal {
+                        reason: "could not duplicate worker host folder",
+                    })
+            };
+            host.root_fd = duplicate(&self.root)?;
+            host.state_fd = duplicate(&self.state)?;
+        }
+        host.allowed_hosts = self.allowed_hosts.clone();
+        host.read_only_sandbox = self.read_only;
+        host.terminal_input = self.terminal_input;
+        host.open_folders = Arc::clone(&self.folders);
+        host.open_files = Arc::clone(&self.files);
+        host.open_connections = Arc::clone(&self.connections);
+        host.open_databases = Arc::clone(&self.databases);
+        host.open_processes = Arc::clone(&self.processes);
+        host.task_input = self.input.clone();
+        host.task_cancel = Some(cancel);
+        host.task_inline = true;
+        Ok(host)
+    }
+}
+
+impl WorkerCapability {
+    pub fn restore(
+        &self,
+        host: &mut HostContext,
+        heap: &Heap,
+        types: &TypeTable,
+    ) -> Result<Value, HostError> {
+        match &self.seed {
+            Seed::Args(args) => {
+                let list = heap.alloc_list(
+                    args.iter()
+                        .cloned()
+                        .map(|text| heap.alloc_text(text))
+                        .collect::<Result<_, _>>()?,
+                )?;
+                Ok(heap.alloc_capability(Capability::Args, self.ty, Rc::new(ArgsState { list }))?)
+            }
+            Seed::Env(entries) => {
+                let text = super::find_text_type(types).unwrap_or_default();
+                let mut map = mo_heap::table::MoMap::new(text, text);
+                for (key, value) in entries {
+                    map.set(
+                        types,
+                        heap.hash_key(),
+                        heap.alloc_text(key.clone())?,
+                        heap.alloc_text(value.clone())?,
+                    );
+                }
+                let map = heap.alloc_map(map)?;
+                Ok(heap.alloc_capability(Capability::Env, self.ty, Rc::new(EnvState { map }))?)
+            }
+            Seed::Console => Ok(heap.alloc_capability(
+                Capability::Console,
+                self.ty,
+                Rc::new(ConsoleState::Real),
+            )?),
+            Seed::Clock(start) => clock_random::make_worker_clock(heap, self.ty, *start),
+            Seed::Network(allowed) => {
+                network::make_real_network_restricted(heap, self.ty, allowed.clone())
+            }
+            Seed::SecureRandom => clock_random::make_real_secure_random(heap, self.ty),
+            #[cfg(unix)]
+            Seed::Folder(kind, fd) => super::real_files::make_real_folder_cap(
+                heap,
+                &host.open_folders,
+                fd.as_fd(),
+                *kind,
+                self.ty,
+            ),
+            #[cfg(unix)]
+            Seed::Sqlite(fd) => {
+                super::sqlite::make_real_sqlite(heap, &host.open_folders, fd.as_fd(), self.ty)
+            }
+            #[cfg(unix)]
+            Seed::Command(seed) => {
+                super::command::restore_worker(heap, &host.open_folders, seed, self.ty)
+            }
+        }
+    }
+}

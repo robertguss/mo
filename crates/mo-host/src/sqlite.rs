@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::VecDeque;
 #[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -37,15 +37,13 @@ static SQLITE_OPEN_MUTEX: Mutex<()> = Mutex::new(());
 #[cfg(unix)]
 struct RealSqliteRoot {
     fd: OwnedFd,
-    open_folders: Rc<Cell<u32>>,
+    open_folders: std::sync::Arc<crate::HandleCounter>,
 }
 
 #[cfg(unix)]
 impl Drop for RealSqliteRoot {
     fn drop(&mut self) {
-        let cur = self.open_folders.get();
-        debug_assert!(cur != 0);
-        self.open_folders.set(cur.saturating_sub(1));
+        self.open_folders.release();
     }
 }
 
@@ -204,7 +202,7 @@ pub(crate) fn chaos_sqlite_error(
 
 pub(crate) struct DatabaseCap {
     handle: DbHandle,
-    open_databases: Rc<Cell<u32>>,
+    open_databases: std::sync::Arc<crate::HandleCounter>,
 }
 
 impl DatabaseCap {
@@ -246,9 +244,7 @@ impl Drop for DatabaseCap {
             }
             _ => {}
         }
-        let cur = self.open_databases.get();
-        debug_assert!(cur != 0);
-        self.open_databases.set(cur.saturating_sub(1));
+        self.open_databases.release();
     }
 }
 
@@ -828,7 +824,7 @@ impl Drop for ClearAuthorizerGuard<'_> {
 #[cfg(unix)]
 pub(crate) fn make_real_sqlite(
     heap: &Heap,
-    open_folders: &Rc<Cell<u32>>,
+    open_folders: &std::sync::Arc<crate::HandleCounter>,
     folder_fd: BorrowedFd<'_>,
     ty: u32,
 ) -> Result<Value, HostError> {
@@ -842,12 +838,23 @@ pub(crate) fn make_real_sqlite(
         reason: "too many folders open at once",
         detail: None,
     })?;
-    open_folders.set(open_folders.get() + 1);
+    open_folders.reserve(
+        mo_def::limits::MO_LIMIT_OPEN_FOLDERS,
+        "too many folders open at once",
+    )?;
     let root = RealSqliteRoot {
         fd,
-        open_folders: Rc::clone(open_folders),
+        open_folders: std::sync::Arc::clone(open_folders),
     };
     Ok(heap.alloc_capability(Capability::Sqlite, ty, Rc::new(SqliteCap::Real(root)))?)
+}
+
+#[cfg(unix)]
+pub(crate) fn worker_root(cap: &Value) -> Option<OwnedFd> {
+    match crate::downcast_cap::<SqliteCap>(cap, "Sqlite capability") {
+        SqliteCap::Real(root) => fcntl_dupfd_cloexec(&root.fd, 0).ok(),
+        SqliteCap::Fake(_) => None,
+    }
 }
 
 pub(crate) fn sqlite_fake(
@@ -929,7 +936,7 @@ pub(crate) fn sqlite_fake(
 fn wrap_database(
     heap: &Heap,
     types: &TypeTable,
-    open_databases: &Rc<Cell<u32>>,
+    open_databases: &std::sync::Arc<crate::HandleCounter>,
     result_ty: u32,
     handle: DbHandle,
 ) -> Result<Value, HostError> {
@@ -941,10 +948,13 @@ fn wrap_database(
     }
     let ok_tag = find_case_tag(types, result_ty, "Ok");
     let db_ty = types.get(result_ty).cases[ok_tag as usize].fields[0].ty;
-    open_databases.set(open_databases.get() + 1);
+    open_databases.reserve(
+        mo_def::limits::MO_LIMIT_OPEN_DATABASES,
+        "too many databases open at once",
+    )?;
     let cap = DatabaseCap {
         handle,
-        open_databases: Rc::clone(open_databases),
+        open_databases: std::sync::Arc::clone(open_databases),
     };
     let db_val = heap.alloc_capability(Capability::Database, db_ty, Rc::new(cap))?;
     make_sqlite_ok(heap, types, result_ty, db_val)
@@ -953,7 +963,7 @@ fn wrap_database(
 fn open_ephemeral(
     heap: &Heap,
     types: &TypeTable,
-    open_databases: &Rc<Cell<u32>>,
+    open_databases: &std::sync::Arc<crate::HandleCounter>,
     result_ty: u32,
     is_fake: bool,
 ) -> Result<Value, HostError> {
@@ -992,7 +1002,7 @@ fn open_ephemeral(
 fn open_fake(
     heap: &Heap,
     types: &TypeTable,
-    open_databases: &Rc<Cell<u32>>,
+    open_databases: &std::sync::Arc<crate::HandleCounter>,
     hub: &Rc<RefCell<FakeSqliteHub>>,
     result_ty: u32,
     norm: &str,
@@ -1082,7 +1092,7 @@ fn open_real(
     heap: &Heap,
     types: &TypeTable,
     resolver: &mut ResolverState,
-    open_databases: &Rc<Cell<u32>>,
+    open_databases: &std::sync::Arc<crate::HandleCounter>,
     sqlite_pool: Option<&SqlitePool>,
     root: &RealSqliteRoot,
     result_ty: u32,
@@ -1680,7 +1690,7 @@ pub(crate) fn call_sqlite(
     types: &TypeTable,
     #[cfg(unix)] resolver: &mut ResolverState,
     #[cfg(unix)] sqlite_pool: Option<&SqlitePool>,
-    open_databases: &Rc<Cell<u32>>,
+    open_databases: &std::sync::Arc<crate::HandleCounter>,
     op: HostOpId,
     result_ty: u32,
     args: &[Value],

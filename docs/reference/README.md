@@ -1,4 +1,4 @@
-# Mo Language Reference, v0.8
+# Mo Language Reference, v0.8.5
 
 **Version 0.1, approved on 12 October 2026.** This is core Mo, the language that later
 versions build services, live upgrades and approved intent on. It is written to
@@ -2904,6 +2904,17 @@ variables and rejects loader-sensitive names, PATH, and TMPDIR.
 `allow_workspace_paths` grants paths resolved within the command folder.
 `allow_read_path` grants read access to a path resolved through ReadFiles.
 Commands take up to 512 arguments and 1 MiB of argument bytes.
+
+**[Task](../../lib/task.mo)**, after `use Task`, runs tasks with a bounded lifetime.
+`Task.all` takes a list of zero-argument functions and returns results in
+input order. `Task.both` returns a pair, and `Task.race` gives the first
+completed result or `None` for an empty list. `Task.map_bounded` takes a
+list, a concurrency bound from 1 to 64, and a function to apply. Inline task
+closures may capture root capabilities such as Clock, Files, and Network.
+Single-stream handles such as Connection and Command.Process are rejected.
+Workers share the heap budget and finish before their caller returns.
+Tests run tasks serially, and chaos testing permutes their order using
+the recorded seed. Flight recordings retain a race's selected branch.
 
 The first-party Arvo web framework is a separate package, not part of the embedded standard library:
 [Arvo.Audit](../../packages/arvo/src/audit.mo),

@@ -373,6 +373,7 @@ fn run_loaded_main(
         )
     });
     let mut host = host;
+    host.enable_parallel_tasks();
     if let Some(rec) = &recorder {
         host.set_trace_recorder(rec.clone());
     }

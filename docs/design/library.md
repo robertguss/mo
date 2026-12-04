@@ -927,6 +927,12 @@ opt-in and happens after parsing a complete response.
 | `ok?`, `header(name)`, `headers_named(name)`, `text`, `json`, and `decode_json[T]` on a `Response` | Mo | `lib/http.mo` | `json` is `Json.parse` on the body |
 | `Http.reply(status, body)`, `Http.replies(exchanges)` | Mo | `lib/http.mo` | for tests: `replies` writes each request with the writer `send` uses, under its host and port |
 
+## Task
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `all`, `both`, `race`, and `map_bounded` | Mo | `lib/task.mo` | sequential definitions with bounded parallel dispatch in `crates/mo-vm/src/task.rs` |
+
 ## Websocket
 
 The WebSocket client uses the framing code shared with the server in

@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::{self, BufReader, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -101,14 +101,12 @@ enum RealTransport {
 
 struct SocketLease {
     transport: RealTransport,
-    open_connections: Rc<Cell<u32>>,
+    open_connections: std::sync::Arc<crate::HandleCounter>,
 }
 
 impl Drop for SocketLease {
     fn drop(&mut self) {
-        let count = self.open_connections.get();
-        debug_assert!(count > 0);
-        self.open_connections.set(count.saturating_sub(1));
+        self.open_connections.release();
     }
 }
 
@@ -306,10 +304,15 @@ impl OutboundStream {
         }
         let total_deadline = saturating_deadline(total_timeout);
         let connect_deadline = saturating_deadline(connect_timeout).min(total_deadline);
-        let addrs = resolve_host_with_deadline(host, port, connect_deadline)?;
+        let addrs = resolve_host_with_deadline(host, port, connect_deadline, None)?;
         let stream = open_tcp_socket(&addrs, connect_deadline)?;
         let transport = if secure {
-            RealTransport::Tls(Box::new(tls_handshake(stream, host, connect_deadline)?))
+            RealTransport::Tls(Box::new(tls_handshake(
+                stream,
+                host,
+                connect_deadline,
+                None,
+            )?))
         } else {
             RealTransport::Plain(stream)
         };
@@ -406,7 +409,11 @@ fn resolve_host_with_deadline(
     host: &str,
     port: u16,
     deadline: Instant,
+    cancel: Option<&AtomicBool>,
 ) -> Result<Vec<SocketAddr>, NetErr> {
+    if let Ok(address) = host.parse::<std::net::IpAddr>() {
+        return Ok(vec![SocketAddr::new(address, port)]);
+    }
     let claimed = {
         let pool = LOOKUP_POOL
             .lock()
@@ -477,20 +484,25 @@ fn resolve_host_with_deadline(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     while slot.state == LookupState::Running {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            slot.state = LookupState::Abandoned;
+            return Err(NetErr::Closed);
+        }
         let now = Instant::now();
         if now >= deadline {
             slot.state = LookupState::Abandoned;
             return Err(NetErr::TimedOut);
         }
-        let rem = deadline - now;
-        let (guard, wait_res) = cvar
-            .wait_timeout(slot, rem)
+        let remaining = deadline - now;
+        let wait = if cancel.is_some() {
+            remaining.min(Duration::from_millis(20))
+        } else {
+            remaining
+        };
+        let (guard, _) = cvar
+            .wait_timeout(slot, wait)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         slot = guard;
-        if slot.state == LookupState::Running && wait_res.timed_out() {
-            slot.state = LookupState::Abandoned;
-            return Err(NetErr::TimedOut);
-        }
     }
     let Some(outcome) = slot.outcome.take() else {
         slot.state = LookupState::Free;
@@ -666,15 +678,6 @@ pub(crate) fn network_loopback_access(cap_val: &Value, require_real: bool) -> Lo
 // ---------------------------------------------------------------------------
 
 #[cfg(unix)]
-fn wait_fd(
-    fd: std::os::fd::BorrowedFd<'_>,
-    events: rustix::event::PollFlags,
-    deadline: Instant,
-) -> Result<(), NetErr> {
-    wait_fd_interruptible(fd, events, deadline, None)
-}
-
-#[cfg(unix)]
 fn wait_fd_interruptible(
     fd: std::os::fd::BorrowedFd<'_>,
     events: rustix::event::PollFlags,
@@ -710,6 +713,63 @@ fn wait_fd_interruptible(
             Err(e) => return Err(NetErr::Broken(e.to_string())),
         }
     }
+}
+
+#[cfg(unix)]
+fn open_tcp_interruptible(
+    addrs: &[SocketAddr],
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Result<TcpStream, NetErr> {
+    use rustix::event::PollFlags;
+    use rustix::io::Errno;
+    use rustix::net::{AddressFamily, SocketFlags, SocketType, connect, socket_with, sockopt};
+
+    let mut error = NetErr::Refused;
+    for address in addrs {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(NetErr::Closed);
+        }
+        let family = if address.is_ipv4() {
+            AddressFamily::INET
+        } else {
+            AddressFamily::INET6
+        };
+        #[cfg(target_vendor = "apple")]
+        let opened =
+            socket_with(family, SocketType::STREAM, SocketFlags::empty(), None).and_then(|fd| {
+                rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+                rustix::fs::fcntl_setfl(&fd, rustix::fs::OFlags::NONBLOCK)?;
+                Ok(fd)
+            });
+        #[cfg(not(target_vendor = "apple"))]
+        let opened = socket_with(
+            family,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+            None,
+        );
+        let fd = match opened {
+            Ok(fd) => fd,
+            Err(err) => {
+                error = NetErr::Broken(err.to_string());
+                continue;
+            }
+        };
+        let connected = match connect(&fd, address) {
+            Err(Errno::INPROGRESS | Errno::INTR) => {
+                wait_fd_interruptible(fd.as_fd(), PollFlags::OUT, deadline, Some(cancel))?;
+                sockopt::socket_error(&fd).and_then(|result| result)
+            }
+            result => result,
+        };
+        match connected {
+            Ok(()) => return Ok(TcpStream::from(fd)),
+            Err(Errno::CONNREFUSED) => error = NetErr::Refused,
+            Err(err) => error = NetErr::Broken(err.to_string()),
+        }
+    }
+    Err(error)
 }
 
 fn open_tcp_socket(addrs: &[SocketAddr], deadline: Instant) -> Result<TcpStream, NetErr> {
@@ -953,13 +1013,14 @@ fn tls_flush_writes_interruptible(
     Ok(())
 }
 
-fn tls_flush_writes(tls: &mut RealTls, deadline: Instant) -> Result<(), NetErr> {
-    tls_flush_writes_interruptible(tls, deadline, None)
-}
-
-fn tls_handshake(stream: TcpStream, host: &str, deadline: Instant) -> Result<RealTls, NetErr> {
+fn tls_handshake(
+    stream: TcpStream,
+    host: &str,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+) -> Result<RealTls, NetErr> {
     let root_store = load_root_store()?;
-    tls_handshake_with_store(stream, host, deadline, root_store)
+    tls_handshake_with_store(stream, host, deadline, root_store, cancel)
 }
 
 fn tls_handshake_with_store(
@@ -967,6 +1028,7 @@ fn tls_handshake_with_store(
     host: &str,
     deadline: Instant,
     root_store: Arc<RootCertStore>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<RealTls, NetErr> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = ClientConfig::builder_with_provider(provider)
@@ -985,6 +1047,12 @@ fn tls_handshake_with_store(
     let mut tls = RealTls { stream, conn };
 
     while tls.conn.is_handshaking() {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err(NetErr::Closed);
+        }
+        if Instant::now() >= deadline {
+            return Err(NetErr::TimedOut);
+        }
         if tls.conn.wants_write() {
             match tls.conn.write_tls(&mut tls.stream) {
                 Ok(0) => return Err(NetErr::Closed),
@@ -996,7 +1064,7 @@ fn tls_handshake_with_store(
                         if tls.conn.wants_read() {
                             flags |= rustix::event::PollFlags::IN;
                         }
-                        wait_fd(tls.stream.as_fd(), flags, deadline)?;
+                        wait_fd_interruptible(tls.stream.as_fd(), flags, deadline, cancel)?;
                     }
                     continue;
                 }
@@ -1019,7 +1087,12 @@ fn tls_handshake_with_store(
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     #[cfg(unix)]
-                    wait_fd(tls.stream.as_fd(), rustix::event::PollFlags::IN, deadline)?;
+                    wait_fd_interruptible(
+                        tls.stream.as_fd(),
+                        rustix::event::PollFlags::IN,
+                        deadline,
+                        cancel,
+                    )?;
                     continue;
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -1038,14 +1111,18 @@ fn tls_handshake_with_store(
         }
     }
 
-    tls_flush_writes(&mut tls, deadline)?;
+    tls_flush_writes_interruptible(&mut tls, deadline, cancel)?;
     Ok(tls)
 }
 
-fn real_send_all(conn: &mut RealConnection, bytes: &[u8]) -> Result<(), NetErr> {
+fn real_send_all(
+    conn: &mut RealConnection,
+    bytes: &[u8],
+    cancel: Option<&AtomicBool>,
+) -> Result<(), NetErr> {
     let deadline = conn.op_deadline();
     let socket = conn.socket.as_mut().ok_or(NetErr::Closed)?;
-    transport_send_all(&mut socket.transport, bytes, deadline, None)
+    transport_send_all(&mut socket.transport, bytes, deadline, cancel)
 }
 
 #[cfg(unix)]
@@ -1115,10 +1192,14 @@ fn transport_send_all(
     }
 }
 
-fn real_receive_some(conn: &mut RealConnection, buf: &mut [u8]) -> Result<usize, NetErr> {
+fn real_receive_some(
+    conn: &mut RealConnection,
+    buf: &mut [u8],
+    cancel: Option<&AtomicBool>,
+) -> Result<usize, NetErr> {
     let deadline = conn.op_deadline();
     let socket = conn.socket.as_mut().ok_or(NetErr::Closed)?;
-    transport_receive_some(&mut socket.transport, buf, deadline, None)
+    transport_receive_some(&mut socket.transport, buf, deadline, cancel)
 }
 
 #[cfg(unix)]
@@ -1475,6 +1556,13 @@ pub(crate) fn parse_allowed_hosts(hosts: &[String]) -> Result<Vec<TargetRule>, S
     Ok(rules)
 }
 
+pub(crate) fn worker_allowed_hosts(cap: &Value) -> Option<Option<Vec<TargetRule>>> {
+    match crate::downcast_cap::<NetworkCap>(cap, "Network capability") {
+        NetworkCap::Real { allowed, .. } => Some(allowed.clone()),
+        _ => None,
+    }
+}
+
 pub(crate) fn make_real_network_restricted(
     heap: &Heap,
     ty: u32,
@@ -1741,6 +1829,11 @@ pub(crate) fn connect_unix(
                 detail: None,
             });
         }
+        let reservation = crate::HandleReservation::acquire(
+            &host.open_connections,
+            MO_LIMIT_OPEN_CONNECTIONS,
+            "too many connections open at once",
+        )?;
         let opened = (|| {
             let NetworkCap::Real { allowed: None, .. } = cap else {
                 return Err(NetErr::Refused);
@@ -1771,7 +1864,12 @@ pub(crate) fn connect_unix(
             match connect(&fd, &address) {
                 Ok(()) => {}
                 Err(Errno::INPROGRESS | Errno::INTR) => {
-                    wait_fd(fd.as_fd(), rustix::event::PollFlags::OUT, deadline)?;
+                    wait_fd_interruptible(
+                        fd.as_fd(),
+                        rustix::event::PollFlags::OUT,
+                        deadline,
+                        host.task_cancel.as_deref(),
+                    )?;
                     sockopt::socket_error(&fd)
                         .and_then(|result| result)
                         .map_err(|_| NetErr::Refused)?;
@@ -1793,11 +1891,10 @@ pub(crate) fn connect_unix(
             Ok(connection) => connection,
             Err(error) => return make_network_error(heap, types, result_ty, error, &args[2], 0),
         };
-        host.open_connections.set(host.open_connections.get() + 1);
         let conn = RealConnection {
             socket: Some(SocketLease {
                 transport: RealTransport::Unix(stream),
-                open_connections: Rc::clone(&host.open_connections),
+                open_connections: reservation.retain(),
             }),
             started,
             idle_timeout,
@@ -1824,10 +1921,11 @@ pub(crate) fn connect_unix(
 pub(crate) fn call_network(
     heap: &Heap,
     types: &TypeTable,
-    open_connections: &Rc<Cell<u32>>,
+    open_connections: &std::sync::Arc<crate::HandleCounter>,
     op: HostOpId,
     result_ty: u32,
     args: &[Value],
+    cancel: Option<&AtomicBool>,
 ) -> Result<Value, HostError> {
     match op {
         HostOpId::NetworkRecordedCalls => {
@@ -2066,12 +2164,25 @@ pub(crate) fn call_network(
                                 detail: None,
                             });
                         }
+                        let reservation = crate::HandleReservation::acquire(
+                            open_connections,
+                            MO_LIMIT_OPEN_CONNECTIONS,
+                            "too many connections open at once",
+                        )?;
                         let opened = (|| {
                             let addresses =
-                                resolve_host_with_deadline(host_str, port_u16, deadline)?;
+                                resolve_host_with_deadline(host_str, port_u16, deadline, cancel)?;
+                            #[cfg(unix)]
+                            let stream = match cancel {
+                                Some(cancel) => {
+                                    open_tcp_interruptible(&addresses, deadline, cancel)?
+                                }
+                                None => open_tcp_socket(&addresses, deadline)?,
+                            };
+                            #[cfg(not(unix))]
                             let stream = open_tcp_socket(&addresses, deadline)?;
                             if secure {
-                                tls_handshake(stream, host_str, deadline)
+                                tls_handshake(stream, host_str, deadline, cancel)
                                     .map(|tls| RealTransport::Tls(Box::new(tls)))
                             } else {
                                 Ok(RealTransport::Plain(stream))
@@ -2085,10 +2196,9 @@ pub(crate) fn call_network(
                                 );
                             }
                         };
-                        open_connections.set(open_connections.get() + 1);
                         SocketLease {
                             transport,
-                            open_connections: Rc::clone(open_connections),
+                            open_connections: reservation.retain(),
                         }
                     };
                     let real_conn = RealConnection {
@@ -2288,7 +2398,7 @@ pub(crate) fn call_network(
                 }
                 ConnectionCap::Real(cell) => {
                     let mut real = cell.borrow_mut();
-                    match real_send_all(&mut real, bytes) {
+                    match real_send_all(&mut real, bytes, cancel) {
                         Ok(()) => make_network_ok(heap, types, result_ty, Value::Unit),
                         Err(err) => {
                             make_network_error(heap, types, result_ty, err, &Value::Unit, 0)
@@ -2404,7 +2514,7 @@ pub(crate) fn call_network(
                     scratch.charge(most_usize)?;
                     let mut buf = vec![0u8; most_usize];
                     let mut real = cell.borrow_mut();
-                    match real_receive_some(&mut real, &mut buf) {
+                    match real_receive_some(&mut real, &mut buf, cancel) {
                         Ok(n) => {
                             buf.truncate(n);
                             drop(scratch);
@@ -2495,13 +2605,14 @@ mod tests {
         trusted_store.add(ca_der.clone()).unwrap();
         let trusted_store = Arc::new(trusted_store);
         let tcp = open_tcp_socket(&[addr], deadline).unwrap();
-        let tls = tls_handshake_with_store(tcp, "127.0.0.1", deadline, Arc::clone(&trusted_store))
-            .expect("trusted IP SAN handshake");
-        let open_conns = Rc::new(Cell::new(1));
+        let tls =
+            tls_handshake_with_store(tcp, "127.0.0.1", deadline, Arc::clone(&trusted_store), None)
+                .expect("trusted IP SAN handshake");
+        let open_conns = std::sync::Arc::new(crate::HandleCounter::new(1));
         let mut rconn = RealConnection {
             socket: Some(SocketLease {
                 transport: RealTransport::Tls(Box::new(tls)),
-                open_connections: Rc::clone(&open_conns),
+                open_connections: std::sync::Arc::clone(&open_conns),
             }),
             started: Instant::now(),
             idle_timeout: Duration::from_secs(5),
@@ -2509,23 +2620,24 @@ mod tests {
             return_to: None,
             websocket: ClientFrames::new(),
         };
-        real_send_all(&mut rconn, b"ping-tls").unwrap();
+        real_send_all(&mut rconn, b"ping-tls", None).unwrap();
         let mut buf = [0u8; 64];
-        let n = real_receive_some(&mut rconn, &mut buf).unwrap();
+        let n = real_receive_some(&mut rconn, &mut buf, None).unwrap();
         assert_eq!(&buf[..n], b"ping-tls");
-        let eof = real_receive_some(&mut rconn, &mut buf).unwrap();
+        let eof = real_receive_some(&mut rconn, &mut buf, None).unwrap();
         assert_eq!(eof, 0);
         drop(rconn);
         assert_eq!(open_conns.get(), 0);
 
         // 2. Trusted CA + matching DNS SAN + SNI ("localhost") succeeds.
         let tcp = open_tcp_socket(&[addr], deadline).unwrap();
-        let tls = tls_handshake_with_store(tcp, "localhost", deadline, Arc::clone(&trusted_store))
-            .expect("trusted DNS SAN handshake");
+        let tls =
+            tls_handshake_with_store(tcp, "localhost", deadline, Arc::clone(&trusted_store), None)
+                .expect("trusted DNS SAN handshake");
         let mut rconn = RealConnection {
             socket: Some(SocketLease {
                 transport: RealTransport::Tls(Box::new(tls)),
-                open_connections: Rc::new(Cell::new(1)),
+                open_connections: std::sync::Arc::new(crate::HandleCounter::new(1)),
             }),
             started: Instant::now(),
             idle_timeout: Duration::from_secs(5),
@@ -2533,8 +2645,8 @@ mod tests {
             return_to: None,
             websocket: ClientFrames::new(),
         };
-        real_send_all(&mut rconn, b"sni").unwrap();
-        let n = real_receive_some(&mut rconn, &mut buf).unwrap();
+        real_send_all(&mut rconn, b"sni", None).unwrap();
+        let n = real_receive_some(&mut rconn, &mut buf, None).unwrap();
         assert_eq!(&buf[..n], b"sni");
         drop(rconn);
 
@@ -2543,17 +2655,22 @@ mod tests {
         let mut wrong_store = RootCertStore::empty();
         wrong_store.add(other_ca).unwrap();
         let tcp = open_tcp_socket(&[addr], deadline).unwrap();
-        let err = tls_handshake_with_store(tcp, "127.0.0.1", deadline, Arc::new(wrong_store))
+        let err = tls_handshake_with_store(tcp, "127.0.0.1", deadline, Arc::new(wrong_store), None)
             .err()
             .expect("untrusted cert must fail");
         assert!(matches!(err, NetErr::Certificate(_)), "got {err:?}");
 
         // 4. Trusted CA + wrong hostname -> Certificate error.
         let tcp = open_tcp_socket(&[addr], deadline).unwrap();
-        let err =
-            tls_handshake_with_store(tcp, "wrong.example", deadline, Arc::clone(&trusted_store))
-                .err()
-                .expect("wrong hostname must fail");
+        let err = tls_handshake_with_store(
+            tcp,
+            "wrong.example",
+            deadline,
+            Arc::clone(&trusted_store),
+            None,
+        )
+        .err()
+        .expect("wrong hostname must fail");
         assert!(matches!(err, NetErr::Certificate(_)), "got {err:?}");
 
         handle.join().unwrap();
@@ -2569,13 +2686,14 @@ mod tests {
             drop(s2);
         });
         let tcp = open_tcp_socket(&[plain_addr], deadline).unwrap();
-        let err = tls_handshake_with_store(tcp, "127.0.0.1", deadline, Arc::clone(&trusted_store))
-            .err()
-            .expect("plain HTTP must fail TLS");
+        let err =
+            tls_handshake_with_store(tcp, "127.0.0.1", deadline, Arc::clone(&trusted_store), None)
+                .err()
+                .expect("plain HTTP must fail TLS");
         assert!(matches!(err, NetErr::Broken(_)), "got {err:?}");
 
         let tcp = open_tcp_socket(&[plain_addr], deadline).unwrap();
-        let err = tls_handshake_with_store(tcp, "127.0.0.1", deadline, trusted_store)
+        let err = tls_handshake_with_store(tcp, "127.0.0.1", deadline, trusted_store, None)
             .err()
             .expect("raw close must fail TLS");
         assert!(matches!(err, NetErr::Closed), "got {err:?}");

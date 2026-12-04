@@ -409,3 +409,142 @@ def outbound_websocket(binary):
             result = subprocess.run([str(binary), "run", str(source)], capture_output=True, timeout=6)
             assert result.returncode == 0, result.stderr
             peer.result(timeout=5)
+
+
+def structured_tasks(binary):
+    with tempfile.TemporaryDirectory() as folder:
+        directory = pathlib.Path(folder)
+        one = directory / "one"
+        two = directory / "two"
+        one.mkdir()
+        two.mkdir()
+        src = one / "main.mo"
+        src.write_text(
+            'module Main\n'
+            'use Task\n'
+            'seed = 40 + 2\n'
+            'fn main(clock: Clock, console: Console) : Int\n'
+            '  (a, b) = Task.both(fn()\n'
+            '    clock.sleep(400.milliseconds)\n'
+            '    seed\n'
+            '  end, fn()\n'
+            '    clock.sleep(400.milliseconds)\n'
+            '    seed + 1\n'
+            '  end)\n'
+            '  winner = Task.race([fn()\n'
+            '    clock.sleep(3.seconds)\n'
+            '    1\n'
+            '  end, fn()\n'
+            '    clock.sleep(25.milliseconds)\n'
+            '    2\n'
+            '  end])\n'
+            '  console.print("#{a},#{b},#{winner or 0}")\n'
+            '  if (a, b, winner) == (42, 43, Some(2)): 0 else: 1\n'
+            'end\n',
+        )
+        trace = one / "tasks.motrace"
+        started = time.monotonic()
+        result = run(binary, ["run", "--record", str(trace), str(src)], 0, timeout=8)
+        elapsed = time.monotonic() - started
+        assert elapsed < 2.5, elapsed
+        assert result.stdout == b"42,43,2\n", result
+        replay = run(binary, ["replay", "--json", str(trace)], 0)
+        assert b'"verdict":"reproduced"' in replay.stdout, replay
+        assert run(binary, ["replay", "--json", str(trace)], 0).stdout == replay.stdout
+        rewound = run(binary, ["rewind", "--json", "--back", "5", str(trace)], 0)
+        assert run(binary, ["rewind", "--json", "--back", "5", str(trace)], 0).stdout == rewound.stdout
+
+        failed = one / "failed.motrace"
+        src.write_text(
+            'module Main\n'
+            'use Task\n'
+            'fn main(clock: Clock) : Int\n'
+            '  results = Task.all([fn()\n'
+            '    clock.sleep(10.seconds)\n'
+            '    5\n'
+            '  end, fn()\n'
+            '    if clock.monotonic >= 0.seconds\n'
+            '      stop "branch stopped"\n'
+            '    end\n'
+            '    7\n'
+            '  end])\n'
+            '  results.first or 1\n'
+            'end\n',
+        )
+        started = time.monotonic()
+        failure = run(binary, ["run", "--record", str(failed), str(src)], 70, timeout=5)
+        assert time.monotonic() - started < 3, failure.stderr
+        assert b"branch stopped" in failure.stderr, failure.stderr
+        assert b'"verdict":"reproduced"' in run(binary, ["replay", "--json", str(failed)], 0).stdout
+
+        src.write_text(
+            'module Main\n'
+            'use Task\n'
+            'fn main(clock: Clock) : Int\n'
+            '  results = Task.all([fn() allocate(clock) end, fn() allocate(clock) end])\n'
+            '  if results == [200000, 200000]: 0 else: 1\n'
+            'end\n'
+            'fn allocate(clock: Clock) : Int\n'
+            '  bytes = Bytes.zeroed(200000)\n'
+            '  clock.sleep(200.milliseconds)\n'
+            '  bytes.size\n'
+            'end\n',
+        )
+        run(binary, ["run", "--max-heap", "1048576", str(src)], 0)
+        limited = run(binary, ["run", "--max-heap", "300000", str(src)], 70)
+        assert b"--max-heap" in limited.stderr, limited.stderr
+
+        invalid = two / "main.mo"
+        for capability in ("Connection", "Sqlite.Database", "Files.File", "Command.Process",
+                           "Random", "Display", "Display.Window"):
+            addon = capability.split(".")[0]
+            imports = f"use {addon}\n" if addon in ("Command", "Display") else ""
+            invalid.write_text(
+                'module Main\n'
+                'use Task\n'
+                f'{imports}'
+                f'fn read_one(handle: {capability}) : List(Int)\n'
+                '  Task.all([fn() borrow(handle) end])\n'
+                'end\n'
+                f'fn borrow(handle: {capability}) : Int\n'
+                '  1\n'
+                'end\n',
+            )
+            check = run(binary, ["check", str(invalid)], 1)
+            assert b"E0091" in check.stderr, (capability, check.stderr)
+
+    with socket.socket() as listener, tempfile.TemporaryDirectory() as folder:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(5)
+        port = listener.getsockname()[1]
+        source = pathlib.Path(folder) / "main.mo"
+        source.write_text(
+            'module Main\n'
+            'use Task\n'
+            'fn main(net: Network) : Int\n'
+            '  values = Task.both(fn() one(net) end, fn() one(net) end)\n'
+            '  if values == (13, 13): 0 else: 1\n'
+            'end\n'
+            'fn one(net: Network) : Int\n'
+            f'  case net.connect("127.0.0.1", {port}, 2.seconds)\n'
+            '    Error(_): 0\n'
+            '    Ok(connection):\n'
+            '      case connection.receive(1)\n'
+            '        Ok(_): 13\n'
+            '        Error(_): 0\n'
+            '      end\n'
+            '  end\n'
+            'end\n',
+        )
+
+        def wait_for_both():
+            with listener.accept()[0] as first, listener.accept()[0] as second:
+                first.sendall(b"x")
+                second.sendall(b"x")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            peer = executor.submit(wait_for_both)
+            result = run(binary, ["run", str(source)], 0, timeout=6)
+            assert not result.stderr
+            peer.result(timeout=5)

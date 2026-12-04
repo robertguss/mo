@@ -1,4 +1,4 @@
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
@@ -194,14 +194,12 @@ pub(crate) struct FakeOpenFileCap {
     pub(crate) path: Value,
     pub(crate) handle_id: u64,
     pub(crate) read_only: bool,
-    pub(crate) open_files: Rc<Cell<u32>>,
+    pub(crate) open_files: std::sync::Arc<crate::HandleCounter>,
 }
 
 impl Drop for FakeOpenFileCap {
     fn drop(&mut self) {
-        let cur = self.open_files.get();
-        debug_assert!(cur != 0);
-        self.open_files.set(cur.saturating_sub(1));
+        self.open_files.release();
         if let Ok(mut fs) = self.fs.try_borrow_mut() {
             fs.release_lock(&self.key, self.handle_id);
         }
@@ -337,7 +335,7 @@ pub(crate) fn files_in_memory(
 pub(crate) fn call_fake_folder(
     heap: &Heap,
     types: &TypeTable,
-    open_files: &Rc<Cell<u32>>,
+    open_files: &std::sync::Arc<crate::HandleCounter>,
     folder: &FakeFolderCap,
     op: HostOpId,
     result_ty: u32,
@@ -532,10 +530,13 @@ pub(crate) fn call_fake_folder(
                 path: args[1].clone(),
                 handle_id,
                 read_only: false,
-                open_files: Rc::clone(open_files),
+                open_files: std::sync::Arc::clone(open_files),
             });
             // Increment open_files before constructing capability so its Drop always balances it.
-            open_files.set(open_files.get() + 1);
+            open_files.reserve(
+                mo_def::limits::MO_LIMIT_OPEN_FILES,
+                "too many files open at once",
+            )?;
             let cap_val = heap.alloc_capability(Capability::File, file_ty, Rc::new(handle))?;
             let result = make_file_ok(heap, types, result_ty, cap_val)?;
             if let Some(empty) = empty_val {
@@ -567,10 +568,13 @@ pub(crate) fn call_fake_folder(
                 path: args[1].clone(),
                 handle_id,
                 read_only: true,
-                open_files: Rc::clone(open_files),
+                open_files: std::sync::Arc::clone(open_files),
             });
             // Increment open_files before constructing capability so its Drop always balances it.
-            open_files.set(open_files.get() + 1);
+            open_files.reserve(
+                mo_def::limits::MO_LIMIT_OPEN_FILES,
+                "too many files open at once",
+            )?;
             let cap_val = heap.alloc_capability(Capability::File, file_ty, Rc::new(handle))?;
             make_file_ok(heap, types, result_ty, cap_val)
         }

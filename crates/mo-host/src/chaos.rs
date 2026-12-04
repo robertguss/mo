@@ -59,6 +59,19 @@ pub struct ChaosController {
 }
 
 impl ChaosController {
+    pub fn task_order(&self, count: usize) -> Vec<usize> {
+        let mut order = (0..count).collect::<Vec<_>>();
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for remaining in (2..=count).rev() {
+            let next = inner.rng.range_u64(remaining as u64) as usize;
+            order.swap(remaining - 1, next);
+        }
+        order
+    }
+
     pub fn new(config: ChaosConfig) -> Self {
         Self {
             inner: Arc::new(Mutex::new(ChaosInner {
