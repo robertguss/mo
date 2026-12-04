@@ -160,6 +160,29 @@ HOSTOP(FILES_REMOVE_FOLDER, "Files", "remove_folder", "fn(Files, Text) : Result(
 HOSTOP(FILES_REMOVE_ALL, "Files", "remove_all", "fn(Files, Text) : Result(Unit, FileError)", "bb", "", false)
 HOSTOP(FILES_TEMP_FOLDER, "Files", "temp_folder", "fn(Files, Text) : Result(Text, FileError)", "bb", "", false)
 
+HOSTOP(ENV_TO_MAP, "Env", "to_map", "fn(Env) : Map(Text, Text)", "b", "", false)
+HOSTOP(CONSOLE_WRITE, "Console", "write", "fn(Console, Text)", "bb", "printing to an output that is gone", false)
+HOSTOP(CONSOLE_WRITE_ERROR, "Console", "write_error", "fn(Console, Text)", "bb", "printing to an output that is gone", false)
+HOSTOP(CONSOLE_FLUSH, "Console", "flush", "fn(Console)", "b", "printing to an output that is gone", false)
+HOSTOP(CONSOLE_READ_BYTES, "Console", "read_bytes", "fn(Console, Int) : Bytes", "bb", "byte count outside the console read limit", false)
+HOSTOP(CONSOLE_WRITE_BYTES, "Console", "write_bytes", "fn(Console, Bytes)", "bb", "printing to an output that is gone", false)
+HOSTOP(CONSOLE_ISATTY, "Console", "isatty?", "fn(Console) : Bool", "b", "", false)
+HOSTOP(CONSOLE_FAKE_BYTES, "Console", "fake_bytes", "fn(Bytes) : Console", "b", "", true)
+HOSTOP(CONSOLE_WRITTEN_BYTES, "Console", "written_bytes", "fn(Console) : Bytes", "b", "", true)
+HOSTOP(CONNECTION_SET_TIMEOUTS, "Connection", "set_timeouts", "fn(Connection, Duration, Option(Duration)) : Result(Unit, NetworkError)", "bbb", "", false)
+HOSTOP(CONNECTION_RECYCLE, "Connection", "recycle", "fn(Connection)", "b", "", false)
+HOSTOP(NETWORK_CONNECT_UNIX, "Network", "connect_unix", "fn(Network, Files, Text, Duration) : Result(Connection, NetworkError)", "bbbb", "too many connections open at once", false)
+HOSTOP(CONNECTION_WEBSOCKET_KEY_RAW, "Connection", "websocket_key_raw", "fn(Connection) : (Text, Text)", "b", "", false)
+HOSTOP(CONNECTION_WEBSOCKET_FRAME_RAW, "Connection", "websocket_frame_raw", "fn(Connection, Int, Bytes) : Option(Bytes)", "bbb", "", false)
+HOSTOP(CONNECTION_WEBSOCKET_STEP_RAW, "Connection", "websocket_step_raw", "fn(Connection, Bytes) : Option((Int, Bytes))", "bb", "", false)
+HOSTOP(COMMAND_WITH_ENV, "Command", "with_env_raw", "fn(Command, Map(Text, Text)) : Result(Command, Text)", "bb", "", false)
+HOSTOP(COMMAND_ALLOW_WORKSPACE_PATHS_RAW, "Command", "allow_workspace_paths_raw", "fn(Command, List(Text)) : Result(Command, Text)", "bb", "", false)
+HOSTOP(COMMAND_ALLOW_READ_PATH_RAW, "Command", "allow_read_path_raw", "fn(Command, ReadFiles, Text) : Result(Command, Text)", "bbb", "", false)
+HOSTOP(COMMAND_RUN_STDIN_RAW, "Command", "run_stdin_raw", "fn(Command, Text, List(Text), Bytes, Duration) : Result((Int, Bytes, Bytes), Text)", "bbbbb", "timeout below 1ms or above 1 hour; too many command arguments", false)
+HOSTOP(COMMAND_SPAWN_STDIN_RAW, "Command", "spawn_stdin_raw", "fn(Command, Text, List(Text), Bytes) : Result(Command.Process, Text)", "bbbb", "too many processes open at once; too many command arguments", false)
+HOSTOP(COMMAND_PROCESS_WRITE_STDIN_RAW, "Command", "write_stdin_raw", "fn(Command.Process, Bytes, Duration) : Result(Int, Text)", "bbb", "timeout below 1ms or above 1 hour", false)
+HOSTOP(COMMAND_PROCESS_CLOSE_STDIN_RAW, "Command", "close_stdin_raw", "fn(Command.Process) : Result(Unit, Text)", "b", "", false)
+
 #undef HOSTOP
 
 /* Runtime-owned store capability. No Mo type, signature or bytecode operation:

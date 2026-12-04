@@ -131,6 +131,28 @@
     X(CONSOLE_FAKE, "consoleFake") X(CONSOLE_FAKE_INPUT, "consoleFakeInput") \
     X(FILES_IN_MEMORY, "filesInMemory") X(FILES_CRASH, "filesCrash") X(CLOCK_FIXED, "clockFixed") \
     X(CLOCK_WITH_JITTER, "clockWithJitter") \
+    X(ENV_TO_MAP, "envToMap") \
+    X(CONSOLE_WRITE, "consoleWrite") \
+    X(CONSOLE_WRITE_ERROR, "consoleWriteError") \
+    X(CONSOLE_FLUSH, "consoleFlush") \
+    X(CONSOLE_READ_BYTES, "consoleReadBytes") \
+    X(CONSOLE_WRITE_BYTES, "consoleWriteBytes") \
+    X(CONSOLE_ISATTY, "consoleIsatty") \
+    X(CONSOLE_FAKE_BYTES, "consoleFakeBytes") \
+    X(CONSOLE_WRITTEN_BYTES, "consoleWrittenBytes") \
+    X(CONNECTION_SET_TIMEOUTS, "connectionSetTimeouts") \
+    X(CONNECTION_RECYCLE, "connectionRecycle") \
+    X(NETWORK_CONNECT_UNIX, "networkConnectUnix") \
+    X(CONNECTION_WEBSOCKET_KEY_RAW, "connectionWebsocketKeyRaw") \
+    X(CONNECTION_WEBSOCKET_FRAME_RAW, "connectionWebsocketFrameRaw") \
+    X(CONNECTION_WEBSOCKET_STEP_RAW, "connectionWebsocketStepRaw") \
+    X(COMMAND_WITH_ENV, "commandWithEnv") \
+    X(COMMAND_ALLOW_WORKSPACE_PATHS_RAW, "commandAllowWorkspacePathsRaw") \
+    X(COMMAND_ALLOW_READ_PATH_RAW, "commandAllowReadPathRaw") \
+    X(COMMAND_RUN_STDIN_RAW, "commandRunStdinRaw") \
+    X(COMMAND_SPAWN_STDIN_RAW, "commandSpawnStdinRaw") \
+    X(COMMAND_PROCESS_WRITE_STDIN_RAW, "commandProcessWriteStdinRaw") \
+    X(COMMAND_PROCESS_CLOSE_STDIN_RAW, "commandProcessCloseStdinRaw") \
     X(CLOCK_MONOTONIC, "clockMonotonic") \
     X(FILES_IN_MEMORY_BYTES, "filesInMemoryBytes") \
     X(FILES_STAT_RAW, "filesStatRaw") \

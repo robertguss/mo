@@ -740,6 +740,28 @@ def IoOp.unmodeled? : IoOp → Option String
   | .displayFileDialogRaw | .displaySetMenuRaw | .displayLoadFontRaw
   | .displayFakeDialogsRaw =>
     some "Display is not modeled by mocore"
+  | .envToMap => some "Env operation is not modeled by mocore"
+  | .consoleWrite => some "Console operation is not modeled by mocore"
+  | .consoleWriteError => some "Console operation is not modeled by mocore"
+  | .consoleFlush => some "Console operation is not modeled by mocore"
+  | .consoleReadBytes => some "Console operation is not modeled by mocore"
+  | .consoleWriteBytes => some "Console operation is not modeled by mocore"
+  | .consoleIsatty => some "Console operation is not modeled by mocore"
+  | .consoleFakeBytes => some "Console operation is not modeled by mocore"
+  | .consoleWrittenBytes => some "Console operation is not modeled by mocore"
+  | .connectionSetTimeouts => some "Connection operation is not modeled by mocore"
+  | .connectionRecycle => some "Connection operation is not modeled by mocore"
+  | .networkConnectUnix => some "Network operation is not modeled by mocore"
+  | .connectionWebsocketKeyRaw => some "Connection operation is not modeled by mocore"
+  | .connectionWebsocketFrameRaw => some "Connection operation is not modeled by mocore"
+  | .connectionWebsocketStepRaw => some "Connection operation is not modeled by mocore"
+  | .commandWithEnv => some "Command operation is not modeled by mocore"
+  | .commandAllowWorkspacePathsRaw => some "Command operation is not modeled by mocore"
+  | .commandAllowReadPathRaw => some "Command operation is not modeled by mocore"
+  | .commandRunStdinRaw => some "Command operation is not modeled by mocore"
+  | .commandSpawnStdinRaw => some "Command operation is not modeled by mocore"
+  | .commandProcessWriteStdinRaw => some "Command operation is not modeled by mocore"
+  | .commandProcessCloseStdinRaw => some "Command operation is not modeled by mocore"
   | .clockMonotonic => some "Clock monotonic time is not modeled by mocore"
   | .filesInMemoryBytes | .filesStatRaw | .readFilesStatRaw
   | .filesRemoveFolder | .filesRemoveAll | .filesTempFolder =>

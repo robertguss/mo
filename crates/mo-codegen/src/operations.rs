@@ -647,6 +647,40 @@ pub fn resolve_operation(prim: &Prim) -> Option<Operation> {
                     CoreIoNullaryOp::RandomInt => HostOpId::RandomInt,
                     CoreIoNullaryOp::ConsoleFake => HostOpId::ConsoleFake,
                     CoreIoNullaryOp::ConsoleFakeInput => HostOpId::ConsoleFakeInput,
+                    CoreIoNullaryOp::EnvToMap => HostOpId::EnvToMap,
+                    CoreIoNullaryOp::ConsoleWrite => HostOpId::ConsoleWrite,
+                    CoreIoNullaryOp::ConsoleWriteError => HostOpId::ConsoleWriteError,
+                    CoreIoNullaryOp::ConsoleFlush => HostOpId::ConsoleFlush,
+                    CoreIoNullaryOp::ConsoleReadBytes => HostOpId::ConsoleReadBytes,
+                    CoreIoNullaryOp::ConsoleWriteBytes => HostOpId::ConsoleWriteBytes,
+                    CoreIoNullaryOp::ConsoleIsatty => HostOpId::ConsoleIsatty,
+                    CoreIoNullaryOp::ConsoleFakeBytes => HostOpId::ConsoleFakeBytes,
+                    CoreIoNullaryOp::ConsoleWrittenBytes => HostOpId::ConsoleWrittenBytes,
+                    CoreIoNullaryOp::ConnectionSetTimeouts => HostOpId::ConnectionSetTimeouts,
+                    CoreIoNullaryOp::ConnectionRecycle => HostOpId::ConnectionRecycle,
+                    CoreIoNullaryOp::NetworkConnectUnix => HostOpId::NetworkConnectUnix,
+                    CoreIoNullaryOp::ConnectionWebsocketKeyRaw => {
+                        HostOpId::ConnectionWebsocketKeyRaw
+                    }
+                    CoreIoNullaryOp::ConnectionWebsocketFrameRaw => {
+                        HostOpId::ConnectionWebsocketFrameRaw
+                    }
+                    CoreIoNullaryOp::ConnectionWebsocketStepRaw => {
+                        HostOpId::ConnectionWebsocketStepRaw
+                    }
+                    CoreIoNullaryOp::CommandWithEnv => HostOpId::CommandWithEnv,
+                    CoreIoNullaryOp::CommandAllowWorkspacePathsRaw => {
+                        HostOpId::CommandAllowWorkspacePathsRaw
+                    }
+                    CoreIoNullaryOp::CommandAllowReadPathRaw => HostOpId::CommandAllowReadPathRaw,
+                    CoreIoNullaryOp::CommandRunStdinRaw => HostOpId::CommandRunStdinRaw,
+                    CoreIoNullaryOp::CommandSpawnStdinRaw => HostOpId::CommandSpawnStdinRaw,
+                    CoreIoNullaryOp::CommandProcessWriteStdinRaw => {
+                        HostOpId::CommandProcessWriteStdinRaw
+                    }
+                    CoreIoNullaryOp::CommandProcessCloseStdinRaw => {
+                        HostOpId::CommandProcessCloseStdinRaw
+                    }
                     CoreIoNullaryOp::ClockMonotonic => HostOpId::ClockMonotonic,
                     CoreIoNullaryOp::FilesInMemoryBytes => HostOpId::FilesInMemoryBytes,
                     CoreIoNullaryOp::FilesStatRaw => HostOpId::FilesStatRaw,

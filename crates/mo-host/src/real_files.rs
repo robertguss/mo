@@ -648,7 +648,7 @@ pub(crate) fn dir_fd_path(dir_fd: BorrowedFd<'_>, verify_identity: bool) -> Opti
     }
 }
 
-fn resolve_folder_root(
+pub(crate) fn resolve_folder_root(
     resolver: &mut ResolverState,
     folder: &Rc<RealFolder>,
 ) -> Result<OwnedFd, FileProblem> {
@@ -1808,6 +1808,22 @@ pub fn open_confined_file(
     let mtime_nsec = res.stat.st_mtime_nsec as i64;
     let file = std::fs::File::from(res.fd);
     Some((file, size, mtime_sec, mtime_nsec))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn confined_socket(
+    resolver: &mut ResolverState,
+    folder: &Rc<RealFolder>,
+    path: &str,
+) -> Result<OwnedFd, FileProblem> {
+    let relative = normalize_path(path.as_bytes())?;
+    let root = resolve_folder_root(resolver, folder)?;
+    let socket = openat2_beneath(root.as_fd(), &relative, true).map_err(errno_to_problem)?;
+    let stat = fstat(&socket).map_err(errno_to_problem)?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::Socket {
+        return Err(FileProblem::failed("not a Unix socket"));
+    }
+    Ok(socket)
 }
 
 fn remove_tree(

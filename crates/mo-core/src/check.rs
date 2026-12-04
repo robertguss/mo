@@ -1550,6 +1550,130 @@ impl<'a> Checker<'a> {
                     let lt = self.unary(TyTag::List, s_text);
                     self.sig1(c, lt)
                 }
+                CoreIoNullaryOp::EnvToMap => {
+                    let env = self.cap_ty(Cap::Env);
+                    let map_1 = self.binary(TyTag::Map, s_text, s_text);
+                    self.sig1(map_1, env)
+                }
+                CoreIoNullaryOp::ConsoleWrite => {
+                    let console = self.cap_ty(Cap::Console);
+                    self.sig2(s_unit, console, s_text)
+                }
+                CoreIoNullaryOp::ConsoleWriteError => {
+                    let console = self.cap_ty(Cap::Console);
+                    self.sig2(s_unit, console, s_text)
+                }
+                CoreIoNullaryOp::ConsoleFlush => {
+                    let console = self.cap_ty(Cap::Console);
+                    self.sig1(s_unit, console)
+                }
+                CoreIoNullaryOp::ConsoleReadBytes => {
+                    let console = self.cap_ty(Cap::Console);
+                    self.sig2(s_bytes, console, s_int)
+                }
+                CoreIoNullaryOp::ConsoleWriteBytes => {
+                    let console = self.cap_ty(Cap::Console);
+                    self.sig2(s_unit, console, s_bytes)
+                }
+                CoreIoNullaryOp::ConsoleIsatty => {
+                    let console = self.cap_ty(Cap::Console);
+                    self.sig1(s_bool, console)
+                }
+                CoreIoNullaryOp::ConsoleFakeBytes => {
+                    spec = true;
+                    let console = self.cap_ty(Cap::Console);
+                    self.sig1(console, s_bytes)
+                }
+                CoreIoNullaryOp::ConsoleWrittenBytes => {
+                    spec = true;
+                    let console = self.cap_ty(Cap::Console);
+                    self.sig1(s_bytes, console)
+                }
+                CoreIoNullaryOp::ConnectionSetTimeouts => {
+                    let connection = self.cap_ty(Cap::Connection);
+                    let option_1 = self.unary(TyTag::Option, s_dur);
+                    let result_2 = self.binary(TyTag::Result, s_unit, s_nerr);
+                    self.sig3(result_2, connection, s_dur, option_1)
+                }
+                CoreIoNullaryOp::ConnectionRecycle => {
+                    let connection = self.cap_ty(Cap::Connection);
+                    self.sig1(s_unit, connection)
+                }
+                CoreIoNullaryOp::NetworkConnectUnix => {
+                    let network = self.cap_ty(Cap::Network);
+                    let files = self.cap_ty(Cap::Files);
+                    let connection = self.cap_ty(Cap::Connection);
+                    let result_3 = self.binary(TyTag::Result, connection, s_nerr);
+                    self.sig4(result_3, network, files, s_text, s_dur)
+                }
+                CoreIoNullaryOp::ConnectionWebsocketKeyRaw => {
+                    let connection = self.cap_ty(Cap::Connection);
+                    let tuple_1 = self.binary(TyTag::Tuple, s_text, s_text);
+                    self.sig1(tuple_1, connection)
+                }
+                CoreIoNullaryOp::ConnectionWebsocketFrameRaw => {
+                    let connection = self.cap_ty(Cap::Connection);
+                    let option_1 = self.unary(TyTag::Option, s_bytes);
+                    self.sig3(option_1, connection, s_int, s_bytes)
+                }
+                CoreIoNullaryOp::ConnectionWebsocketStepRaw => {
+                    let connection = self.cap_ty(Cap::Connection);
+                    let tuple_1 = self.binary(TyTag::Tuple, s_int, s_bytes);
+                    let option_2 = self.unary(TyTag::Option, tuple_1);
+                    self.sig2(option_2, connection, s_bytes)
+                }
+                CoreIoNullaryOp::CommandWithEnv => {
+                    let command = self.cap_ty(Cap::Command);
+                    let map_1 = self.binary(TyTag::Map, s_text, s_text);
+                    let result_2 = self.binary(TyTag::Result, command, s_text);
+                    self.sig2(result_2, command, map_1)
+                }
+                CoreIoNullaryOp::CommandAllowWorkspacePathsRaw => {
+                    let command = self.cap_ty(Cap::Command);
+                    let list_1 = self.unary(TyTag::List, s_text);
+                    let result_2 = self.binary(TyTag::Result, command, s_text);
+                    self.sig2(result_2, command, list_1)
+                }
+                CoreIoNullaryOp::CommandAllowReadPathRaw => {
+                    let command = self.cap_ty(Cap::Command);
+                    let read_files = self.cap_ty(Cap::ReadFiles);
+                    let result_2 = self.binary(TyTag::Result, command, s_text);
+                    self.sig3(result_2, command, read_files, s_text)
+                }
+                CoreIoNullaryOp::CommandRunStdinRaw => {
+                    let command = self.cap_ty(Cap::Command);
+                    let list_1 = self.unary(TyTag::List, s_text);
+                    let tuple_2 = self.intern(
+                        TyTag::Tuple,
+                        vec![s_int, s_bytes, s_bytes],
+                        "",
+                        Cap::Console,
+                    );
+                    let result_3 = self.binary(TyTag::Result, tuple_2, s_text);
+                    Signature {
+                        ret: result_3,
+                        args: SigArgs::Selected(vec![command, s_text, list_1, s_bytes, s_dur]),
+                        count: 5,
+                        spec: false,
+                    }
+                }
+                CoreIoNullaryOp::CommandSpawnStdinRaw => {
+                    let command = self.cap_ty(Cap::Command);
+                    let list_1 = self.unary(TyTag::List, s_text);
+                    let process = self.cap_ty(Cap::Process);
+                    let result_3 = self.binary(TyTag::Result, process, s_text);
+                    self.sig4(result_3, command, s_text, list_1, s_bytes)
+                }
+                CoreIoNullaryOp::CommandProcessWriteStdinRaw => {
+                    let process = self.cap_ty(Cap::Process);
+                    let result_1 = self.binary(TyTag::Result, s_int, s_text);
+                    self.sig3(result_1, process, s_bytes, s_dur)
+                }
+                CoreIoNullaryOp::CommandProcessCloseStdinRaw => {
+                    let process = self.cap_ty(Cap::Process);
+                    let result_1 = self.binary(TyTag::Result, s_unit, s_text);
+                    self.sig1(result_1, process)
+                }
                 CoreIoNullaryOp::ClockMonotonic => {
                     let clock = self.cap_ty(Cap::Clock);
                     self.sig1(s_dur, clock)

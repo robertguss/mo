@@ -1,9 +1,11 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fs;
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 #[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+#[cfg(unix)]
+use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(unix)]
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -28,25 +30,8 @@ use mo_heap::{Heap, ScratchGuard, Value};
 use rustix::fs::{Access, AtFlags, CWD, FileType, OFlags, access, fcntl_setfl, fstat, statat};
 #[cfg(unix)]
 use rustix::io::fcntl_dupfd_cloexec;
-#[cfg(unix)]
-use rustix::io::read as read_fd;
 #[cfg(target_os = "linux")]
 use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
-
-#[cfg(unix)]
-fn make_cloexec_pipe() -> Result<(OwnedFd, OwnedFd), rustix::io::Errno> {
-    #[cfg(target_os = "linux")]
-    {
-        rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let (read, write) = rustix::pipe::pipe()?;
-        rustix::io::fcntl_setfd(&read, rustix::io::FdFlags::CLOEXEC)?;
-        rustix::io::fcntl_setfd(&write, rustix::io::FdFlags::CLOEXEC)?;
-        Ok((read, write))
-    }
-}
 
 use crate::HostError;
 #[cfg(unix)]
@@ -63,6 +48,7 @@ struct RealCommandCap {
     prefix: Option<String>,
     allowed: Option<Vec<String>>,
     loopback: crate::network::LoopbackAccess,
+    profile: Rc<CommandProfile>,
     open_folders: Rc<Cell<u32>>,
 }
 
@@ -75,6 +61,7 @@ impl Drop for RealCommandCap {
     }
 }
 
+#[derive(Clone)]
 struct FakeCommandCap {
     replies: Value, // Map(Bytes, Bytes)
     prefix: Option<String>,
@@ -82,6 +69,13 @@ struct FakeCommandCap {
     allowed: Option<Vec<String>>,
     loopback: crate::network::LoopbackAccess,
     next_pid: Rc<Cell<i64>>,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Default)]
+struct CommandProfile {
+    env: Vec<(String, String)>,
+    paths: Vec<crate::confine::CommandPath>,
 }
 
 enum CommandCap {
@@ -280,6 +274,7 @@ struct FakeProcessCap {
     pid: i64,
     alive: Cell<bool>,
     killed: Cell<bool>,
+    stdin_open: Cell<bool>,
     status: i64,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
@@ -476,6 +471,7 @@ fn lookup_fake_reply(
     fake: &FakeCommandCap,
     prog: &str,
     cmd_args_val: &Value,
+    stdin: Option<&[u8]>,
 ) -> Result<FakeLookup, HostError> {
     if fake.forbidden {
         let esc = fake.prefix.as_deref().unwrap_or("");
@@ -515,6 +511,11 @@ fn lookup_fake_reply(
         key_bytes.push(b'\n');
     }
 
+    if let Some(bytes) = stdin {
+        key_bytes.extend_from_slice(bytes.len().to_string().as_bytes());
+        key_bytes.push(b':');
+        key_bytes.extend_from_slice(bytes);
+    }
     let key_val = heap.alloc_bytes(key_bytes)?;
     let Some(reply_val) = fake
         .replies
@@ -656,15 +657,14 @@ fn make_temp_dir() -> Option<TempDirGuard> {
         if candidate.to_string_lossy().len() >= MO_LIMIT_HOST_PATH_SIZE as usize {
             return None;
         }
-        match fs::create_dir(&candidate) {
-            Ok(()) => {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700));
-                }
-                return Some(TempDirGuard(candidate));
-            }
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => return Some(TempDirGuard(candidate)),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
             Err(_) => return None,
         }
@@ -743,12 +743,13 @@ fn spawn_pipe_drainer<R: Read + Send + 'static>(
 fn spawn_confined_child(
     resolver: &mut ResolverState,
     root: &RealCommandCap,
-    prog: &str,
-    cmd_args_val: &Value,
+    invocation: (&str, &Value),
     cpu_seconds: u64,
     require_confinement: bool,
     deadline: Option<ExecDeadline>,
+    piped_stdin: bool,
 ) -> Result<(Child, TempDirGuard), (&'static str, String)> {
+    let (prog, cmd_args_val) = invocation;
     if root.forbidden {
         let esc = root.prefix.as_deref().unwrap_or("");
         return Err(("outside_folder:", esc.to_string()));
@@ -781,14 +782,9 @@ fn spawn_confined_child(
 
     let cmd_args = cmd_args_val.as_list();
     let mut arg_strs = Vec::with_capacity(cmd_args.len());
-    for a in cmd_args.iter() {
-        let s = a.as_text();
-        if s.len() as u64 > MO_LIMIT_COMMAND_ARG_BYTES || s.as_bytes().contains(&0) {
-            return Err(("spawn_failed:invalid command argument", String::new()));
-        }
-        arg_strs.push(s.to_string());
+    for value in cmd_args {
+        arg_strs.push(value.as_text());
     }
-
     let Some(exe_path) = resolve_executable(prog) else {
         return Err(("spawn_failed:program not found: ", prog.to_string()));
     };
@@ -817,7 +813,9 @@ fn spawn_confined_child(
     };
     let can_confine = crate::confine::can_confine();
     let trampoline = crate::confine::trampoline_exe();
-    if (require_confinement || root.loopback != crate::network::LoopbackAccess::Denied)
+    if (require_confinement
+        || root.loopback != crate::network::LoopbackAccess::Denied
+        || !root.profile.paths.is_empty())
         && (!can_confine || trampoline.is_none())
     {
         return Err(("spawn_failed:confinement unavailable", String::new()));
@@ -825,12 +823,12 @@ fn spawn_confined_child(
 
     let mut exec_status = None;
     let mut cmd = if let Some(trampoline) = trampoline {
-        let (read, write) =
-            make_cloexec_pipe().map_err(|_| ("spawn_failed:pipe failed", String::new()))?;
-        exec_status = Some(read);
+        let path = tmp_guard.0.join(".mo-exec-status");
+        let listener = UnixListener::bind(&path)
+            .map_err(|error| ("spawn_failed:exec status socket: ", error.to_string()))?;
+        exec_status = Some((listener, path));
         let mut c = Command::new(trampoline);
-        c.stdin(Stdio::from(write))
-            .arg(crate::confine::INTERNAL_COMMAND_TRAMPOLINE_ARG)
+        c.arg(crate::confine::INTERNAL_COMMAND_TRAMPOLINE_ARG)
             .arg("--dev")
             .arg(workdir_stat.st_dev.to_string())
             .arg("--ino")
@@ -868,15 +866,30 @@ fn spawn_confined_child(
                 c.arg("--loopback-ports").arg(csv);
             }
         }
+        for path in &root.profile.paths {
+            c.arg(if path.writable {
+                "--workspace-path"
+            } else {
+                "--read-path"
+            })
+            .arg(&path.path)
+            .arg(path.device.to_string())
+            .arg(path.inode.to_string());
+        }
         c.arg("--exe").arg(&exe_path).arg("--").args(&arg_strs);
         c
     } else {
         let mut c = Command::new(&exe_path);
-        c.stdin(Stdio::null()).args(&arg_strs);
+        c.args(&arg_strs);
         c
     };
 
     cmd.process_group(0)
+        .stdin(if piped_stdin {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .current_dir(&workdir_path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -885,9 +898,10 @@ fn spawn_confined_child(
         .env("HOME", &workdir_path)
         .env("TMPDIR", &tmp_guard.0)
         .env("LANG", "C.UTF-8")
-        .env("GIT_CONFIG_NOSYSTEM", "1");
-    if exec_status.is_some() {
-        cmd.env(crate::confine::EXEC_STATUS_STDIN, "1");
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .envs(root.profile.env.iter().map(|(key, value)| (key, value)));
+    if let Some((_, path)) = &exec_status {
+        cmd.env(crate::confine::EXEC_STATUS_PATH, path);
     }
     let child = launch_command(cmd, exec_status, deadline)?;
     Ok((child, tmp_guard))
@@ -896,7 +910,7 @@ fn spawn_confined_child(
 #[cfg(unix)]
 fn launch_command(
     mut cmd: Command,
-    exec_status: Option<OwnedFd>,
+    exec_status: Option<(UnixListener, PathBuf)>,
     deadline: Option<ExecDeadline>,
 ) -> Result<Child, (&'static str, String)> {
     if deadline.is_some_and(|deadline| deadline.remaining().is_none()) {
@@ -910,46 +924,73 @@ fn launch_command(
 }
 
 #[cfg(unix)]
+fn wait_exec_status(
+    socket: &impl AsFd,
+    deadline: ExecDeadline,
+) -> Result<(), (&'static str, String)> {
+    use rustix::event::{PollFd, PollFlags, poll};
+    use rustix::io::Errno;
+    loop {
+        let timeout = deadline.remaining().ok_or(("timed_out", String::new()))?;
+        let mut fds = [PollFd::new(socket, PollFlags::IN | PollFlags::HUP)];
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(0) | Err(Errno::INTR) => {}
+            Ok(_) => return Ok(()),
+            Err(error) => return Err(("spawn_failed:exec status poll: ", error.to_string())),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn read_exec_status(
+    stream: &mut UnixStream,
+    deadline: ExecDeadline,
+) -> Result<(), (&'static str, String)> {
+    let mut status = [0u8; crate::confine::EXEC_STATUS_BYTES];
+    loop {
+        wait_exec_status(stream, deadline)?;
+        match stream.read(&mut status) {
+            Ok(0) => return Ok(()),
+            Ok(count) => {
+                return Err((
+                    "spawn_failed:",
+                    String::from_utf8_lossy(&status[..count]).into_owned(),
+                ));
+            }
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(error) => return Err(("spawn_failed:exec status read: ", error.to_string())),
+        }
+    }
+}
+
+#[cfg(unix)]
 fn confirm_command_exec(
     mut child: Child,
-    exec_status: Option<OwnedFd>,
+    exec_status: Option<(UnixListener, PathBuf)>,
     deadline: Option<ExecDeadline>,
 ) -> Result<Child, (&'static str, String)> {
     let timed_out = || ("timed_out", String::new());
     let confirm_exec = || {
-        let Some(read) = exec_status else {
+        let Some((listener, path)) = exec_status else {
             return Ok(());
         };
-        let mut status = [0u8; crate::confine::EXEC_STATUS_BYTES];
-        loop {
-            if let Some(deadline) = deadline {
-                let timeout = deadline.remaining().ok_or_else(timed_out)?;
-                let mut fds = [rustix::event::PollFd::new(
-                    &read,
-                    rustix::event::PollFlags::IN,
-                )];
-                match rustix::event::poll(&mut fds, Some(&timeout)) {
-                    Ok(0) | Err(rustix::io::Errno::INTR) => continue,
-                    Ok(_) => {}
-                    Err(err) => {
-                        return Err(("spawn_failed:exec status poll failed: ", err.to_string()));
-                    }
-                }
-            }
-            match read_fd(&read, &mut status) {
-                Ok(0) => return Ok(()),
-                Ok(n) => {
-                    return Err((
-                        "spawn_failed:",
-                        String::from_utf8_lossy(&status[..n]).into_owned(),
-                    ));
-                }
-                Err(rustix::io::Errno::INTR) => continue,
-                Err(err) => {
-                    return Err(("spawn_failed:exec status pipe failed: ", err.to_string()));
-                }
-            }
-        }
+        let timeout = deadline
+            .or_else(|| {
+                ExecDeadline::after(Duration::from_secs(
+                    mo_def::limits::MO_LIMIT_COMMAND_START_SECONDS,
+                ))
+            })
+            .ok_or_else(timed_out)?;
+        wait_exec_status(&listener, timeout)?;
+        let (mut stream, _) = listener
+            .accept()
+            .map_err(|error| ("spawn_failed:exec status accept: ", error.to_string()))?;
+        fs::remove_file(&path)
+            .map_err(|error| ("spawn_failed:exec status unlink: ", error.to_string()))?;
+        stream
+            .write_all(&[1])
+            .map_err(|error| ("spawn_failed:exec status acknowledge: ", error.to_string()))?;
+        read_exec_status(&mut stream, timeout)
     };
     let result = confirm_exec();
     let result = if deadline.is_some_and(|deadline| deadline.remaining().is_none()) {
@@ -996,6 +1037,7 @@ pub(crate) fn make_real_command(
         prefix: None,
         allowed: None,
         loopback: crate::network::LoopbackAccess::Denied,
+        profile: Rc::new(CommandProfile::default()),
         open_folders: Rc::clone(open_folders),
     });
     Ok(heap.alloc_capability(Capability::Command, ty, Rc::new(cap))?)
@@ -1068,6 +1110,7 @@ fn command_allow_loopback(
                 prefix: r.prefix.clone(),
                 allowed: r.allowed.clone(),
                 loopback,
+                profile: Rc::clone(&r.profile),
                 open_folders: Rc::clone(open_folders),
             });
             Ok(heap.alloc_capability(Capability::Command, result_ty, Rc::new(new_cap))?)
@@ -1136,6 +1179,7 @@ fn command_allow_programs(
                 prefix: r.prefix.clone(),
                 allowed: Some(next_allowed),
                 loopback: r.loopback.clone(),
+                profile: Rc::clone(&r.profile),
                 open_folders: Rc::clone(open_folders),
             });
             Ok(heap.alloc_capability(Capability::Command, result_ty, Rc::new(new_cap))?)
@@ -1225,6 +1269,7 @@ fn command_within_real(
             prefix,
             allowed: orig.allowed.clone(),
             loopback: orig.loopback.clone(),
+            profile: Rc::clone(&orig.profile),
             open_folders: Rc::clone(open_folders),
         });
         Ok(heap.alloc_capability(Capability::Command, result_ty, Rc::new(cap))?)
@@ -1269,9 +1314,10 @@ fn command_run_fake(
     fake: &FakeCommandCap,
     result_ty: u32,
     args: &[Value],
+    stdin: Option<&[u8]>,
 ) -> Result<Value, HostError> {
     let prog = args[1].as_text();
-    match lookup_fake_reply(heap, types, fake, prog, &args[2])? {
+    match lookup_fake_reply(heap, types, fake, prog, &args[2], stdin)? {
         FakeLookup::Ok(status, out_slice, err_slice) => {
             command_ok_tuple(heap, types, result_ty, status, out_slice, err_slice)
         }
@@ -1288,9 +1334,10 @@ fn command_spawn_fake(
     open_processes: &Rc<Cell<u32>>,
     result_ty: u32,
     args: &[Value],
+    stdin: Option<&[u8]>,
 ) -> Result<Value, HostError> {
     let prog = args[1].as_text();
-    match lookup_fake_reply(heap, types, fake, prog, &args[2])? {
+    match lookup_fake_reply(heap, types, fake, prog, &args[2], stdin)? {
         FakeLookup::Err(prefix, detail) => {
             command_error_tag(heap, types, result_ty, prefix, &detail)
         }
@@ -1304,6 +1351,7 @@ fn command_spawn_fake(
                 pid,
                 alive: Cell::new(true),
                 killed: Cell::new(false),
+                stdin_open: Cell::new(stdin.is_some()),
                 status,
                 stdout,
                 stderr,
@@ -1329,14 +1377,22 @@ fn command_spawn_real(
     args: &[Value],
 ) -> Result<Value, HostError> {
     let prog = args[1].as_text();
+    let stdin = args.get(3).map(Value::as_bytes);
     let cpu_seconds = ((MO_LIMIT_COMMAND_DURATION_US as u64) / 1_000_000).saturating_add(1);
-    let (mut child, tmp_guard) =
-        match spawn_confined_child(resolver, root, prog, &args[2], cpu_seconds, true, None) {
-            Ok(pair) => pair,
-            Err((prefix, detail)) => {
-                return command_error_tag(heap, types, result_ty, prefix, &detail);
-            }
-        };
+    let (mut child, tmp_guard) = match spawn_confined_child(
+        resolver,
+        root,
+        (prog, &args[2]),
+        cpu_seconds,
+        true,
+        None,
+        stdin.is_some(),
+    ) {
+        Ok(pair) => pair,
+        Err((prefix, detail)) => {
+            return command_error_tag(heap, types, result_ty, prefix, &detail);
+        }
+    };
 
     let raw_pid = child.id();
     let pid = i64::from(raw_pid);
@@ -1364,6 +1420,28 @@ fn command_spawn_real(
         },
         None => None,
     };
+
+    if let Some(bytes) = stdin
+        && let Some(pipe) = child.stdin.as_mut()
+    {
+        let deadline = ExecDeadline::after(Duration::from_secs(
+            mo_def::limits::MO_LIMIT_COMMAND_START_SECONDS,
+        ));
+        let wrote = deadline
+            .and_then(|deadline| write_child_stdin(pipe, bytes, deadline).ok())
+            .unwrap_or(0);
+        if wrote != bytes.len() {
+            crate::confine::kill_child_tree(raw_pid);
+            let _ = child.wait();
+            return command_error_tag(
+                heap,
+                types,
+                result_ty,
+                "spawn_failed:initial stdin incomplete",
+                "",
+            );
+        }
+    }
 
     open_processes.set(open_processes.get() + 1);
     let proc_cap = ProcessCap::Real(RealProcessCap {
@@ -1399,6 +1477,7 @@ fn command_run_real(
     timeout_us: i64,
 ) -> Result<Value, HostError> {
     let prog = args[1].as_text();
+    let stdin = args.get(4).map(|_| args[3].as_bytes());
     let deadline = ExecDeadline::after(Duration::from_micros(timeout_us as u64)).ok_or(
         HostError::Internal {
             reason: "command deadline overflowed",
@@ -1409,11 +1488,11 @@ fn command_run_real(
     let (mut child, tmp_guard) = match spawn_confined_child(
         resolver,
         root,
-        prog,
-        &args[2],
+        (prog, &args[2]),
         cpu_seconds,
         false,
         Some(deadline),
+        stdin.is_some(),
     ) {
         Ok(pair) => pair,
         Err((prefix, detail)) => {
@@ -1423,6 +1502,24 @@ fn command_run_real(
 
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
+    let mut in_pipe = child.stdin.take();
+    let mut pending = stdin.unwrap_or_default();
+    if pending.is_empty() {
+        in_pipe.take();
+    }
+    if let Some(ref pipe) = in_pipe
+        && fcntl_setfl(pipe, OFlags::NONBLOCK).is_err()
+    {
+        crate::confine::kill_child_tree(child.id());
+        let _ = child.wait();
+        return command_error_tag(
+            heap,
+            types,
+            result_ty,
+            "spawn_failed:stdin is unavailable",
+            "",
+        );
+    }
     if let Some(ref p) = out_pipe {
         let _ = fcntl_setfl(p.as_fd(), OFlags::NONBLOCK);
     }
@@ -1440,22 +1537,22 @@ fn command_run_real(
     let max_out = MO_LIMIT_COMMAND_OUTPUT_BYTES as usize;
 
     let mut leader_exited = false;
-    while out_pipe.is_some() || err_pipe.is_some() || !leader_exited {
+    while out_pipe.is_some() || err_pipe.is_some() || in_pipe.is_some() || !leader_exited {
         let Some(rem) = deadline.remaining() else {
             timed_out = true;
             break;
         };
 
-        if out_pipe.is_some() || err_pipe.is_some() {
+        if out_pipe.is_some() || err_pipe.is_some() || in_pipe.is_some() {
             let ts = rem.min(rustix::event::Timespec {
                 tv_sec: 0,
                 tv_nsec: 20_000_000,
             });
 
-            let mut poll_ready = [false; 2];
+            let mut poll_ready = [false; 3];
             {
-                let mut pfds = Vec::with_capacity(2);
-                let mut indices = Vec::with_capacity(2);
+                let mut pfds = Vec::with_capacity(3);
+                let mut indices = Vec::with_capacity(3);
                 if let Some(ref p) = out_pipe {
                     pfds.push(rustix::event::PollFd::new(p, rustix::event::PollFlags::IN));
                     indices.push(0usize);
@@ -1464,12 +1561,17 @@ fn command_run_real(
                     pfds.push(rustix::event::PollFd::new(p, rustix::event::PollFlags::IN));
                     indices.push(1usize);
                 }
+                if let Some(ref p) = in_pipe {
+                    pfds.push(rustix::event::PollFd::new(p, rustix::event::PollFlags::OUT));
+                    indices.push(2usize);
+                }
                 match rustix::event::poll(&mut pfds, Some(&ts)) {
                     Ok(_) => {
                         for (pfd, idx) in pfds.iter().zip(indices) {
                             let rev = pfd.revents();
                             if rev.intersects(
                                 rustix::event::PollFlags::IN
+                                    | rustix::event::PollFlags::OUT
                                     | rustix::event::PollFlags::HUP
                                     | rustix::event::PollFlags::ERR,
                             ) {
@@ -1535,6 +1637,29 @@ fn command_run_real(
                 too_large |= l;
                 oom |= o;
             }
+            if poll_ready[2]
+                && let Some(pipe) = in_pipe.as_mut()
+            {
+                match pipe.write(pending) {
+                    Ok(0) => {
+                        in_pipe.take();
+                    }
+                    Ok(count) => {
+                        pending = &pending[count..];
+                        if pending.is_empty() {
+                            in_pipe.take();
+                        }
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            ErrorKind::WouldBlock | ErrorKind::Interrupted
+                        ) => {}
+                    Err(_) => {
+                        in_pipe.take();
+                    }
+                }
+            }
             if too_large || oom {
                 break;
             }
@@ -1563,6 +1688,7 @@ fn command_run_real(
     }
     drop(out_pipe);
     drop(err_pipe);
+    drop(in_pipe);
     drop(tmp_guard);
 
     if oom {
@@ -1782,6 +1908,142 @@ fn process_poll_real(
 // Public dispatch
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
+fn write_child_stdin(
+    pipe: &mut std::process::ChildStdin,
+    bytes: &[u8],
+    deadline: ExecDeadline,
+) -> std::io::Result<usize> {
+    use rustix::event::{PollFd, PollFlags, poll};
+    use rustix::io::Errno;
+
+    fcntl_setfl(&*pipe, OFlags::NONBLOCK)?;
+    let mut sent = 0;
+    while sent < bytes.len() {
+        let Some(remaining) = deadline.remaining() else {
+            break;
+        };
+        let mut fds = [PollFd::new(pipe, PollFlags::OUT)];
+        match poll(&mut fds, Some(&remaining)) {
+            Ok(0) | Err(Errno::INTR) => continue,
+            Ok(_) => {}
+            Err(error) => return Err(error.into()),
+        }
+        match pipe.write(&bytes[sent..]) {
+            Ok(0) => break,
+            Ok(count) => sent += count,
+            Err(error)
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+            Err(error) if sent == 0 => return Err(error),
+            Err(_) => break,
+        }
+    }
+    Ok(sent)
+}
+
+#[cfg(unix)]
+fn extra_command_path(
+    resolver: &mut ResolverState,
+    root: BorrowedFd<'_>,
+    input: &str,
+    writable: bool,
+) -> Option<crate::confine::CommandPath> {
+    let relative = normalize_path(input.as_bytes()).ok()?;
+    let resolved = resolve(resolver, root, &relative, PathMode::Folder)
+        .or_else(|_| resolve(resolver, root, &relative, PathMode::Read))
+        .ok()?;
+    let path = dir_fd_path(resolved.fd.as_fd(), true)?;
+    Some(crate::confine::CommandPath {
+        path: PathBuf::from(path),
+        device: i128::from(resolved.stat.st_dev),
+        inode: i128::from(resolved.stat.st_ino),
+        writable,
+    })
+}
+
+fn collect_command_env(entries: &Value) -> Option<Vec<(String, String)>> {
+    let mut env = Vec::new();
+    let mut bytes = 0usize;
+    for (key, value) in entries.as_map().iter() {
+        let key = key.as_text();
+        let value = value.as_text();
+        let upper = key.to_ascii_uppercase();
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            || value.as_bytes().contains(&0)
+            || upper.starts_with("LD_")
+            || upper.starts_with("DYLD_")
+            || upper.starts_with("MO_")
+            || matches!(
+                upper.as_str(),
+                "PATH"
+                    | "TMPDIR"
+                    | "HOME"
+                    | "BASH_ENV"
+                    | "ENV"
+                    | "GCONV_PATH"
+                    | "LOCPATH"
+                    | "GLIBC_TUNABLES"
+                    | "LIBPATH"
+                    | "SHLIB_PATH"
+            )
+        {
+            return None;
+        }
+        bytes = bytes.saturating_add(key.len() + value.len() + 2);
+        if bytes as u64 > mo_def::limits::MO_LIMIT_COMMAND_ENV_BYTES {
+            return None;
+        }
+        env.push((key.to_owned(), value.to_owned()));
+    }
+    Some(env)
+}
+
+#[cfg(unix)]
+fn set_command_profile(
+    root: &RealCommandCap,
+    profile: CommandProfile,
+) -> Result<CommandCap, HostError> {
+    if u64::from(root.open_folders.get()) >= MO_LIMIT_OPEN_FOLDERS {
+        return Err(HostError::Bug {
+            reason: "too many folders open at once",
+            detail: None,
+        });
+    }
+    let fd = fcntl_dupfd_cloexec(&root.fd, 0).map_err(|_| HostError::Bug {
+        reason: "too many folders open at once",
+        detail: None,
+    })?;
+    root.open_folders.set(root.open_folders.get() + 1);
+    Ok(CommandCap::Real(RealCommandCap {
+        fd,
+        pending: root.pending,
+        forbidden: root.forbidden,
+        prefix: root.prefix.clone(),
+        allowed: root.allowed.clone(),
+        loopback: root.loopback.clone(),
+        profile: Rc::new(profile),
+        open_folders: Rc::clone(&root.open_folders),
+    }))
+}
+
+fn command_arguments_error(values: &Value) -> Option<&'static str> {
+    let mut bytes = 0usize;
+    for value in values.as_list() {
+        let text = value.as_text();
+        if text.as_bytes().contains(&0) || text.len() as u64 > MO_LIMIT_COMMAND_ARG_BYTES {
+            return Some("spawn_failed:invalid command argument");
+        }
+        bytes = bytes.saturating_add(text.len() + 1);
+        if bytes as u64 > mo_def::limits::MO_LIMIT_COMMAND_TOTAL_ARG_BYTES {
+            return Some("spawn_failed:command arguments exceed total byte limit");
+        }
+    }
+    None
+}
+
 pub(crate) fn call_command(
     heap: &Heap,
     types: &TypeTable,
@@ -1794,6 +2056,136 @@ pub(crate) fn call_command(
     let open_folders = counters.open_folders;
     let open_processes = counters.open_processes;
     match op {
+        HostOpId::CommandWithEnv
+        | HostOpId::CommandAllowWorkspacePathsRaw
+        | HostOpId::CommandAllowReadPathRaw => {
+            let cap = crate::downcast_cap::<CommandCap>(&args[0], "Command capability");
+            let env = if op == HostOpId::CommandWithEnv {
+                let Some(env) = collect_command_env(&args[1]) else {
+                    return command_error_tag(
+                        heap,
+                        types,
+                        result_ty,
+                        "spawn_failed:environment is not permitted",
+                        "",
+                    );
+                };
+                Some(env)
+            } else {
+                None
+            };
+            let next = match cap {
+                CommandCap::Fake(fake) => CommandCap::Fake(fake.clone()),
+                #[cfg(unix)]
+                CommandCap::Real(root) => {
+                    let mut profile = (*root.profile).clone();
+                    if let Some(env) = env {
+                        profile.env = env;
+                    } else {
+                        let paths = if op == HostOpId::CommandAllowWorkspacePathsRaw {
+                            let inside = if root.pending {
+                                resolve(
+                                    resolver,
+                                    root.fd.as_fd(),
+                                    root.prefix.as_deref().unwrap_or_default(),
+                                    PathMode::Folder,
+                                )
+                                .ok()
+                                .map(|resolved| resolved.fd)
+                            } else {
+                                fcntl_dupfd_cloexec(&root.fd, 0).ok()
+                            };
+                            let Some(inside) = inside.filter(|_| !root.forbidden) else {
+                                return command_error_tag(
+                                    heap,
+                                    types,
+                                    result_ty,
+                                    "outside_folder:",
+                                    "",
+                                );
+                            };
+                            let requested = args[1].as_list();
+                            if (requested.len() + profile.paths.len()) as u64
+                                > mo_def::limits::MO_LIMIT_COMMAND_EXTRA_PATHS
+                            {
+                                return command_error_tag(
+                                    heap,
+                                    types,
+                                    result_ty,
+                                    "spawn_failed:too many extra paths",
+                                    "",
+                                );
+                            }
+                            requested
+                                .iter()
+                                .map(|value| {
+                                    extra_command_path(
+                                        resolver,
+                                        inside.as_fd(),
+                                        value.as_text(),
+                                        true,
+                                    )
+                                })
+                                .collect::<Option<Vec<_>>>()
+                        } else {
+                            let read = crate::downcast_cap::<crate::FolderCap>(
+                                &args[1],
+                                "ReadFiles capability",
+                            );
+                            let crate::FolderCap::Real(read) = read else {
+                                return command_error_tag(
+                                    heap,
+                                    types,
+                                    result_ty,
+                                    "outside_folder:",
+                                    args[2].as_text(),
+                                );
+                            };
+                            let folder =
+                                crate::real_files::resolve_folder_root(resolver, read).ok();
+                            folder
+                                .and_then(|fd| {
+                                    extra_command_path(
+                                        resolver,
+                                        fd.as_fd(),
+                                        args[2].as_text(),
+                                        false,
+                                    )
+                                })
+                                .map(|path| vec![path])
+                        };
+                        let Some(paths) = paths else {
+                            return command_error_tag(
+                                heap,
+                                types,
+                                result_ty,
+                                "outside_folder:",
+                                "",
+                            );
+                        };
+                        if (paths.len() + profile.paths.len()) as u64
+                            > mo_def::limits::MO_LIMIT_COMMAND_EXTRA_PATHS
+                        {
+                            return command_error_tag(
+                                heap,
+                                types,
+                                result_ty,
+                                "spawn_failed:too many extra paths",
+                                "",
+                            );
+                        }
+                        profile.paths.extend(paths);
+                    }
+                    set_command_profile(root, profile)?
+                }
+            };
+            #[cfg(not(unix))]
+            let _ = env;
+            let ok = find_case_tag(types, result_ty, "Ok");
+            let ty = types.get(result_ty).cases[ok as usize].fields[0].ty;
+            let value = heap.alloc_capability(Capability::Command, ty, Rc::new(next))?;
+            Ok(heap.make_case(types, result_ty, ok, vec![value])?)
+        }
         HostOpId::CommandAllowLoopback => {
             command_allow_loopback(heap, open_folders, result_ty, args)
         }
@@ -1811,8 +2203,13 @@ pub(crate) fn call_command(
                 }
             }
         }
-        HostOpId::CommandRunRaw => {
-            let timeout_us = args[3].as_duration();
+        HostOpId::CommandRunRaw | HostOpId::CommandRunStdinRaw => {
+            let (stdin, timeout) = if op == HostOpId::CommandRunStdinRaw {
+                (Some(args[3].as_bytes()), &args[4])
+            } else {
+                (None, &args[3])
+            };
+            let timeout_us = timeout.as_duration();
             if !(1000..=MO_LIMIT_COMMAND_DURATION_US).contains(&timeout_us) {
                 return Err(HostError::Bug {
                     reason: "timeout below 1ms or above 1 hour",
@@ -1825,16 +2222,20 @@ pub(crate) fn call_command(
                     detail: None,
                 });
             }
+            if let Some(error) = command_arguments_error(&args[2]) {
+                return command_error_tag(heap, types, result_ty, error, "");
+            }
             let cap = crate::downcast_cap::<CommandCap>(&args[0], "Command capability");
             match cap {
-                CommandCap::Fake(f) => command_run_fake(heap, types, f, result_ty, args),
+                CommandCap::Fake(f) => command_run_fake(heap, types, f, result_ty, args, stdin),
                 #[cfg(unix)]
                 CommandCap::Real(r) => {
                     command_run_real(heap, types, resolver, r, result_ty, args, timeout_us)
                 }
             }
         }
-        HostOpId::CommandSpawnRaw => {
+        HostOpId::CommandSpawnRaw | HostOpId::CommandSpawnStdinRaw => {
+            let stdin = args.get(3).map(Value::as_bytes);
             if u64::from(open_processes.get()) >= MO_LIMIT_OPEN_PROCESSES {
                 return Err(HostError::Bug {
                     reason: "too many processes open at once",
@@ -1847,10 +2248,13 @@ pub(crate) fn call_command(
                     detail: None,
                 });
             }
+            if let Some(error) = command_arguments_error(&args[2]) {
+                return command_error_tag(heap, types, result_ty, error, "");
+            }
             let cap = crate::downcast_cap::<CommandCap>(&args[0], "Command capability");
             match cap {
                 CommandCap::Fake(f) => {
-                    command_spawn_fake(heap, types, f, open_processes, result_ty, args)
+                    command_spawn_fake(heap, types, f, open_processes, result_ty, args, stdin)
                 }
                 #[cfg(unix)]
                 CommandCap::Real(r) => {
@@ -1858,6 +2262,72 @@ pub(crate) fn call_command(
                 }
             }
         }
+        HostOpId::CommandProcessWriteStdinRaw => {
+            let proc = crate::downcast_cap::<ProcessCap>(&args[0], "Command.Process capability");
+            let bytes = args[1].as_bytes();
+            let timeout = args[2].as_duration();
+            if !(1000..=MO_LIMIT_COMMAND_DURATION_US).contains(&timeout) {
+                return Err(HostError::Bug {
+                    reason: "timeout below 1ms or above 1 hour",
+                    detail: None,
+                });
+            }
+            let written = match proc {
+                #[cfg(unix)]
+                ProcessCap::Real(real) => {
+                    let mut proc = real.state.borrow_mut();
+                    let Some(pipe) = proc.child.stdin.as_mut() else {
+                        return command_error_tag(
+                            heap,
+                            types,
+                            result_ty,
+                            "spawn_failed:stdin is closed",
+                            "",
+                        );
+                    };
+                    let Some(deadline) = ExecDeadline::after(Duration::from_micros(timeout as u64))
+                    else {
+                        return command_error_tag(heap, types, result_ty, "timed_out", "");
+                    };
+                    match write_child_stdin(pipe, bytes, deadline) {
+                        Ok(count) => count,
+                        Err(error) => {
+                            return command_error_tag(
+                                heap,
+                                types,
+                                result_ty,
+                                "spawn_failed:stdin write failed: ",
+                                &error.to_string(),
+                            );
+                        }
+                    }
+                }
+                ProcessCap::Fake(fake) if fake.stdin_open.get() && fake.alive.get() => bytes.len(),
+                ProcessCap::Fake(_) => {
+                    return command_error_tag(
+                        heap,
+                        types,
+                        result_ty,
+                        "spawn_failed:stdin is closed",
+                        "",
+                    );
+                }
+            };
+            Ok(heap.make_result(types, result_ty, Ok(Value::Int(written as i64)))?)
+        }
+
+        HostOpId::CommandProcessCloseStdinRaw => {
+            let proc = crate::downcast_cap::<ProcessCap>(&args[0], "Command.Process capability");
+            match proc {
+                #[cfg(unix)]
+                ProcessCap::Real(real) => {
+                    real.state.borrow_mut().child.stdin.take();
+                }
+                ProcessCap::Fake(fake) => fake.stdin_open.set(false),
+            }
+            command_ok_unit(heap, types, result_ty)
+        }
+
         HostOpId::CommandProcessPid => {
             let proc_cap =
                 crate::downcast_cap::<ProcessCap>(&args[0], "Command.Process capability");
@@ -1990,14 +2460,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn command_run_times_out_while_launcher_still_holds_exec_status_pipe() {
-        let (read, write) = make_cloexec_pipe().unwrap();
+    fn command_run_times_out_if_launcher_never_connects_to_status_socket() {
+        let tmp = make_temp_dir().unwrap();
+        let path = tmp.0.join(".mo-exec-status");
+        let status = UnixListener::bind(&path).unwrap();
         let mut child = Command::new("/bin/sh")
             .args([
                 "-c",
                 "printf x; sleep 5; printf y; exec /bin/true </dev/null",
             ])
-            .stdin(Stdio::from(write))
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .process_group(0)
             .spawn()
@@ -2010,15 +2482,15 @@ mod tests {
             .read_exact(&mut ready)
             .unwrap();
         assert_eq!(ready, *b"x");
-        let stdout = fcntl_dupfd_cloexec(child.stdout.as_ref().unwrap(), 0).unwrap();
+        let mut stdout = child.stdout.take().unwrap();
 
         let deadline = ExecDeadline::after(Duration::from_millis(50)).unwrap();
         assert_eq!(
-            confirm_command_exec(child, Some(read), Some(deadline)).unwrap_err(),
+            confirm_command_exec(child, Some((status, path)), Some(deadline)).unwrap_err(),
             ("timed_out", String::new())
         );
         assert_eq!(
-            read_fd(stdout, &mut ready).unwrap(),
+            stdout.read(&mut ready).unwrap(),
             0,
             "launcher ran past the deadline"
         );

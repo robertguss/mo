@@ -327,6 +327,35 @@ fn unwrap_case_rendering<'a>(rendered: &'a str, case: &str) -> Option<&'a str> {
     }
 }
 
+fn env_map_literals(mut rendered: &str) -> Option<Vec<(&str, &str)>> {
+    fn literal(text: &str) -> Option<(&str, &str)> {
+        let body = text.strip_prefix('"')?;
+        let mut escape = false;
+        for (index, ch) in body.char_indices() {
+            if ch == '"' && !escape {
+                return Some(text.split_at(index + 2));
+            }
+            escape = !escape && ch == '\\';
+        }
+        None
+    }
+
+    rendered = rendered.strip_prefix('{')?.strip_suffix('}')?.trim();
+    let mut pairs = Vec::new();
+    while !rendered.is_empty() {
+        let (key, after_key) = literal(rendered)?;
+        let (value, after_value) = literal(after_key.trim_start().strip_prefix(':')?.trim_start())?;
+        pairs.push((key, value));
+        let tail = after_value.trim_start();
+        rendered = if tail.is_empty() {
+            tail
+        } else {
+            tail.strip_prefix(',')?.trim_start()
+        };
+    }
+    Some(pairs)
+}
+
 struct CapScript {
     env_entries: Vec<(String, String)>,
     clock_iso: Option<String>,
@@ -370,6 +399,23 @@ fn analyze_events(trace: &TraceFile) -> CapScript {
                     script
                         .env_entries
                         .push((args_display[1].clone(), val_lit.to_owned()));
+                }
+            }
+            ("Env", "to_map") => {
+                for (key, value) in env_map_literals(result_display).unwrap_or_default() {
+                    if !script
+                        .env_entries
+                        .iter()
+                        .any(|(existing, _)| existing == key)
+                    {
+                        let value = if mo_host::trace::is_sensitive_env_name(key.trim_matches('"'))
+                        {
+                            "\"<REDACTED>\""
+                        } else {
+                            value
+                        };
+                        script.env_entries.push((key.to_owned(), value.to_owned()));
+                    }
                 }
             }
             ("Clock", "now") => {

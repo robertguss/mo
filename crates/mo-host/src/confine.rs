@@ -18,7 +18,7 @@ use rustix::time::{ClockId, Timespec, clock_gettime};
 /// Hidden `argv[1]` sentinel triggering the safe self-exec confinement trampoline for `Command`.
 pub const INTERNAL_COMMAND_TRAMPOLINE_ARG: &str = "--mo-internal-confine-command";
 #[cfg(unix)]
-pub(crate) const EXEC_STATUS_STDIN: &str = "MO_EXEC_STATUS_STDIN";
+pub(crate) const EXEC_STATUS_PATH: &str = "MO_EXEC_STATUS_PATH";
 #[cfg(unix)]
 pub(crate) const EXEC_STATUS_BYTES: usize = 256;
 
@@ -263,15 +263,25 @@ pub fn confine_sandbox_child(
     }
 }
 
+#[cfg(unix)]
+#[derive(Clone)]
+pub(crate) struct CommandPath {
+    pub(crate) path: PathBuf,
+    pub(crate) device: i128,
+    pub(crate) inode: i128,
+    pub(crate) writable: bool,
+}
+
 /// Applies fail-closed Landlock (ABI V3–V6) + Seccomp-BPF confinement to a `Command.run_raw`
 /// or `Command.spawn_raw` child process.
-pub fn confine_command_child(
+fn confine_command_child(
     executable: &Path,
     work_dir: &Path,
     tmp_dir: &Path,
     parent_pid: u32,
     allow_loopback: bool,
     loopback_ports_filter: Option<&[u16]>,
+    paths: &[CommandPath],
 ) -> Result<(), String> {
     #[cfg(all(
         target_os = "linux",
@@ -286,6 +296,7 @@ pub fn confine_command_child(
             parent_pid,
             allow_loopback,
             loopback_ports_filter,
+            paths,
         )
     }
     #[cfg(not(all(
@@ -301,6 +312,7 @@ pub fn confine_command_child(
             parent_pid,
             allow_loopback,
             loopback_ports_filter,
+            paths,
         );
         Err("confinement is unsupported on this host".to_string())
     }
@@ -326,7 +338,7 @@ pub fn maybe_run_command_trampoline(args: impl IntoIterator<Item = OsString>) ->
 }
 
 #[cfg(unix)]
-fn fail_trampoline(status: Option<&std::os::fd::OwnedFd>, step: &str) -> u8 {
+fn fail_trampoline(status: Option<&std::os::unix::net::UnixStream>, step: &str) -> u8 {
     use std::io::Write;
     if let Some(status) = status {
         write_exec_failure(status, step);
@@ -344,20 +356,21 @@ fn write_exec_failure(status: impl std::os::fd::AsFd, step: &str) {
 
 #[cfg(unix)]
 fn run_trampoline_inner(args: Vec<OsString>) -> u8 {
-    use std::os::fd::AsFd;
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
-    let status = if std::env::var_os(EXEC_STATUS_STDIN).is_some() {
-        // Stdin carries the pipe through the first exec; restore null stdin for the target.
-        let stdin = std::io::stdin();
-        match rustix::io::fcntl_dupfd_cloexec(stdin.as_fd(), 3) {
-            Ok(fd) => Some(fd),
-            Err(_) => {
-                let step = "could not duplicate exec status pipe";
-                write_exec_failure(stdin.as_fd(), step);
-                return fail_trampoline(None, step);
+    let status = if let Some(path) = std::env::var_os(EXEC_STATUS_PATH) {
+        match UnixStream::connect(path) {
+            Ok(mut status) => {
+                let mut acknowledged = [0];
+                if status.read_exact(&mut acknowledged).is_err() || acknowledged != [1] {
+                    return fail_trampoline(None, "could not acknowledge exec status socket");
+                }
+                Some(status)
             }
+            Err(_) => return fail_trampoline(None, "could not connect to exec status socket"),
         }
     } else {
         None
@@ -376,6 +389,7 @@ fn run_trampoline_inner(args: Vec<OsString>) -> u8 {
     let mut loopback_ports_filter: Option<Vec<u16>> = None;
     let mut exe_path: Option<PathBuf> = None;
     let mut cmd_args: Vec<OsString> = Vec::new();
+    let mut paths = Vec::new();
 
     let mut i = 0usize;
     while i < args.len() {
@@ -444,6 +458,29 @@ fn run_trampoline_inner(args: Vec<OsString>) -> u8 {
                 }
                 loopback_ports_filter = Some(parsed);
             }
+            "--workspace-path" | "--read-path" => {
+                let (Some(path), Some(device), Some(inode)) = (
+                    args.get(i + 1).map(PathBuf::from),
+                    args.get(i + 2)
+                        .and_then(|v| v.to_str())
+                        .and_then(|v| v.parse().ok()),
+                    args.get(i + 3)
+                        .and_then(|v| v.to_str())
+                        .and_then(|v| v.parse().ok()),
+                ) else {
+                    return fail("invalid path grant");
+                };
+                if paths.len() as u64 >= mo_def::limits::MO_LIMIT_COMMAND_EXTRA_PATHS {
+                    return fail("too many path grants");
+                }
+                paths.push(CommandPath {
+                    path,
+                    device,
+                    inode,
+                    writable: a == "--workspace-path",
+                });
+                i += 3;
+            }
             "--exe" => {
                 i += 1;
                 exe_path = args.get(i).map(PathBuf::from);
@@ -486,16 +523,14 @@ fn run_trampoline_inner(args: Vec<OsString>) -> u8 {
             ppid,
             allow_loopback,
             loopback_ports_filter.as_deref(),
+            &paths,
         )
     {
         return fail(&step);
     }
 
     let mut target = Command::new(&exe);
-    target
-        .args(&cmd_args)
-        .stdin(Stdio::null())
-        .env_remove(EXEC_STATUS_STDIN);
+    target.args(&cmd_args).env_remove(EXEC_STATUS_PATH);
     if deadline.is_some_and(|deadline| deadline.remaining().is_none()) {
         return fail("exec deadline expired");
     }
@@ -1258,6 +1293,7 @@ mod linux {
         parent_pid: u32,
         allow_loopback: bool,
         loopback_ports_filter: Option<&[u16]>,
+        paths: &[super::CommandPath],
     ) -> Result<(), String> {
         rustix::thread::set_no_new_privs(true).map_err(|e| format!("no_new_privs: {e}"))?;
 
@@ -1295,6 +1331,28 @@ mod linux {
         ruleset = allow_path(ruleset, executable, AccessFs::Execute | AccessFs::ReadFile)?;
         ruleset = allow_path(ruleset, work_dir, COMMAND_OWN)?;
         ruleset = allow_path(ruleset, tmp_dir, COMMAND_OWN)?;
+        for allowed in paths {
+            let file =
+                PathFd::new(&allowed.path).map_err(|_| "could not open path grant".to_owned())?;
+            let stat =
+                rustix::fs::fstat(&file).map_err(|_| "could not stat path grant".to_owned())?;
+            if i128::from(stat.st_dev) != allowed.device || i128::from(stat.st_ino) != allowed.inode
+            {
+                return Err("path grant changed before confinement".to_owned());
+            }
+            let mut access = if allowed.writable {
+                COMMAND_OWN
+            } else {
+                AccessFs::ReadDir | AccessFs::ReadFile
+            };
+            if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Directory
+            {
+                access &= FILE_ONLY_MASK;
+            }
+            ruleset = ruleset
+                .add_rule(PathBeneath::new(file, access))
+                .map_err(|error| format!("path grant: {error}"))?;
+        }
         ruleset = allow_path(
             ruleset,
             Path::new("/dev/null"),

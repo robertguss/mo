@@ -448,7 +448,7 @@ pub fn run_push(opts: &PushOptions<'_>, output: &mut dyn Write, errors: &mut dyn
     let total_len = bundle.len();
     for (idx, chunk) in bundle.chunks(page_sz).enumerate() {
         let offset = idx * page_sz;
-        let b64_chunk = encode_base64(chunk);
+        let b64_chunk = mo_host::websocket::encode_base64(chunk);
         let page_args = format!(
             "{{\"slot\":\"{slot}\",\"index\":{idx},\"offset\":{offset},\"total\":{total_len},\"bytes\":\"{b64_chunk}\"}}"
         );
@@ -505,30 +505,6 @@ fn call_upgrade_tool(
         }
         return Ok(reply);
     }
-}
-
-pub(crate) fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = chunk.get(1).copied().map_or(0u32, u32::from);
-        let b2 = chunk.get(2).copied().map_or(0u32, u32::from);
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3f) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
 }
 
 fn emit_push_reply(

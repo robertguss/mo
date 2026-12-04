@@ -509,7 +509,8 @@ def guide_claims(binary):
         assert result.stdout == b"1\n", (result.stdout, result.stderr)
         assert not (pathlib.Path(folder) / ":memory:").exists()
     says("`.send(network)` gives `Result(Response, Http.HttpError)`.",
-         "A status such as 404 is a response and not an error.",
+         "A status such as 404 is a response.",
+         "Redirects and reuse are opt-in through `follow_redirects(max_hops)` and `keep_alive`",
          "`Network.fake(Http.replies([(request, Http.reply(200, body))]))` answers exactly that "
          "request, so the test builds the request the program builds. The order of `header` calls "
          "with different names does not matter.")

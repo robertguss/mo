@@ -1,8 +1,14 @@
+import base64
+import concurrent.futures
+import hashlib
 import json
 import pathlib
+import socket
 import struct
 import subprocess
+import sys
 import tempfile
+import time
 
 from cli_common import records, root, run
 
@@ -195,3 +201,211 @@ def file_tree_confinement(binary):
         assert not (capability / name).exists()
         assert sentinel.read_bytes() == b"outside"
         assert not nested.exists()
+
+
+def binary_console_and_env_trace(binary):
+    with tempfile.TemporaryDirectory() as folder:
+        directory = pathlib.Path(folder)
+        source = directory / "main.mo"
+        trace = directory / "io.motrace"
+        source.write_text(
+            'module Main\n'
+            'fn main(console: Console, env: Env) : Int\n'
+            '  lead = console.read_line or ""\n'
+            '  payload = console.read_bytes(4)\n'
+            '  values = env.to_map\n'
+            '  console.write(lead)\n'
+            '  console.write_bytes(payload)\n'
+            '  console.write_error("err")\n'
+            '  console.flush\n'
+            '  if values.get("MO_EXAMPLE_MODE") == Some("demo") and not console.isatty?: 0 else: 1\n'
+            'end\n',
+        )
+        record = subprocess.run(
+            [str(binary), "run", "--record", str(trace), str(source)],
+            input=b"header\r\n\x00\x80\xff\n",
+            capture_output=True,
+            timeout=5,
+            env={"MO_EXAMPLE_MODE": "demo", "MO_TEST_SECRET": "private-canary-7298"},
+        )
+        assert (record.returncode, record.stdout, record.stderr) == (0, b"header\x00\x80\xff\n", b"err"), record
+        raw = trace.read_bytes()
+        assert b"private-canary-7298" not in raw and b"<REDACTED>" in raw
+        replay = run(binary, ["replay", str(trace)], 0)
+        assert b"diverged" not in replay.stderr, replay
+        run(binary, ["replay", "--to-test", "-o", str(source), str(trace)], 0)
+        generated = source.read_bytes()
+        assert b"private-canary-7298" not in generated
+        assert b'MO_EXAMPLE_MODE' in generated and b'<REDACTED>' in generated
+
+
+def command_binary_stdin(binary):
+    if not sys.platform.startswith("linux"):
+        return
+    with tempfile.TemporaryDirectory() as folder:
+        directory = pathlib.Path(folder)
+        source = directory / "main.mo"
+        (directory / "work").mkdir()
+        (directory / "readable").mkdir()
+        (directory / "readable" / "token").write_bytes(b"ok")
+        source.write_text(
+            'module Main\n'
+            'use Command\n'
+            'fn main(command: Command, read: ReadFiles) : Result(Int, Command.CommandError)\n'
+            '  forall_env = command.with_env({"LD_PRELOAD": "blocked"})\n'
+            '  if forall_env.ok?\n'
+            '    stop "accepted loader environment"\n'
+            '  end\n'
+            '  if command.allow_workspace_paths(["../outside"]).ok?\n'
+            '    stop "accepted outside workspace"\n'
+            '  end\n'
+            '  selected = try command.within("work").allow_read_path(read, "readable")\n'
+            '  configured = try selected.with_env({"MODE": "stdio"})\n'
+            '  prepared = Command.spec("sh", ["-c", "printf $MODE; cat ../readable/token; printf %131072s \'\'; printf %131072s \'\' >&2; cat"]).with_stdin("x".repeat(131072).bytes)\n'
+            '  result = try prepared.run_spec(configured, 3.seconds)\n'
+            '  if result.status != 0 or result.stdout.byte_count != 262151 or result.stderr.byte_count != 131072\n'
+            '    stop "duplex input/output did not complete"\n'
+            '  end\n'
+            '  if not result.stdout.starts_with?("stdiook") or not result.stdout.ends_with?("xxx")\n'
+            '    stop "did not use explicit env, read path, or input"\n'
+            '  end\n'
+            '  proc = try Command.spec("cat", []).with_stdin("a".bytes).spawn_spec(configured)\n'
+            '  count = try proc.write_stdin("b".bytes, 1.second)\n'
+            '  try proc.close_stdin\n'
+            '  tail = try proc.wait(2.seconds)\n'
+            '  Ok(if count == 1 and tail.stdout == "ab": 0 else: 1)\n'
+            'end\n',
+        )
+        run(binary, ["run", "--root", str(directory), str(source)], 0)
+
+
+def outbound_stream_confinement(binary):
+    with socket.socket() as listener, tempfile.TemporaryDirectory() as folder:
+        directory = pathlib.Path(folder)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(5)
+        port = listener.getsockname()[1]
+        source = directory / "main.mo"
+        source.write_text(
+            'module Main\n'
+            'use Http\n'
+            'fn main(network: Network) : Result(Int, Http.HttpError)\n'
+            f'  request = Http.get("http://127.0.0.1:{port}/").keep_alive\n'
+            '  first = try request.send(network)\n'
+            '  streamed = request.within(150.milliseconds).total_timeout(None).idle_timeout(700.milliseconds)\n'
+            '  stream = try streamed.open_stream(network)\n'
+            '  second = try stream.collect\n'
+            '  Ok(if first.text == Some("once") and second.text == Some("twice"): 0 else: 1)\n'
+            'end\n',
+        )
+
+        def peer():
+            with listener.accept()[0] as stream, stream.makefile("rb") as request:
+                stream.settimeout(4)
+                for body, delay in ((b"once", False), (b"twice", True)):
+                    head = request.readline()
+                    assert head == b"GET / HTTP/1.1\r\n", head
+                    while request.readline() not in (b"", b"\r\n"):
+                        pass
+                    stream.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode())
+                    if delay:
+                        time.sleep(0.3)
+                    stream.sendall(body)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            worker = executor.submit(peer)
+            result = subprocess.run([str(binary), "run", str(source)], capture_output=True, timeout=6)
+            assert result.returncode == 0, result.stderr
+            worker.result(timeout=5)
+
+    if not sys.platform.startswith("linux"):
+        return
+    with (tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX) as listener,
+          socket.socket(socket.AF_UNIX) as outside_listener):
+        directory = pathlib.Path(folder)
+        workspace = directory / "workspace"
+        workspace.mkdir()
+        sock = workspace / "service.sock"
+        listener.bind(str(sock))
+        listener.listen()
+        listener.settimeout(5)
+        outside = directory / "outside.sock"
+        outside_listener.bind(str(outside))
+        outside_listener.listen()
+        (workspace / "escape.sock").symlink_to(outside)
+        source = directory / "main.mo"
+        source.write_text(
+            'module Main\n'
+            'fn main(network: Network, files: Files) : Result(Int, NetworkError)\n'
+            '  connection = try network.connect_unix(files, "service.sock", 1.second)\n'
+            '  try connection.send("ping".bytes)\n'
+            '  response = try connection.receive(4)\n'
+            '  refused = network.connect_unix(files, "escape.sock", 1.second)\n'
+            '  Ok(if response == "pong".bytes and refused.error?: 0 else: 1)\n'
+            'end\n',
+        )
+
+        def unix_peer():
+            with listener.accept()[0] as stream:
+                stream.settimeout(4)
+                assert stream.recv(4) == b"ping"
+                stream.sendall(b"pong")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            worker = executor.submit(unix_peer)
+            result = subprocess.run(
+                [str(binary), "run", "--root", str(workspace), str(source)],
+                capture_output=True,
+                timeout=6,
+            )
+            assert result.returncode == 0, result.stderr
+            worker.result(timeout=5)
+
+
+def outbound_websocket(binary):
+    with socket.socket() as listener, tempfile.TemporaryDirectory() as folder:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(5)
+        port = listener.getsockname()[1]
+        source = pathlib.Path(folder) / "main.mo"
+        source.write_text(
+            'module Main\n'
+            'use Websocket\n'
+            'fn main(net: Network) : Result(Int, Websocket.WebSocketError)\n'
+            f'  socket = try Websocket.with_headers(net, "ws://127.0.0.1:{port}/chat", [("Authorization", "Bearer fixture")], 2.seconds)\n'
+            '  (message, next) = try socket.next\n'
+            '  try next.send_bytes(Bytes.from_list([0, 255]))\n'
+            '  Ok(if message == Websocket.TextMessage(body: "hi"): 0 else: 1)\n'
+            'end\n',
+        )
+
+        def websocket_peer():
+            with listener.accept()[0] as stream, stream.makefile("rb") as request:
+                stream.settimeout(4)
+                assert request.readline() == b"GET /chat HTTP/1.1\r\n"
+                headers = {}
+                for line in request:
+                    if line == b"\r\n":
+                        break
+                    name, value = line.split(b":", 1)
+                    headers[name.lower()] = value.strip()
+                assert headers[b"authorization"] == b"Bearer fixture"
+                nonce = headers[b"sec-websocket-key"]
+                assert len(base64.b64decode(nonce, validate=True)) == 16
+                assert nonce != b"dGhlIHNhbXBsZSBub25jZQ=="
+                accepted = base64.b64encode(hashlib.sha1(nonce + b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest())
+                stream.sendall(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                    b"Connection: Upgrade\r\nSec-WebSocket-Accept: " + accepted + b"\r\n\r\n\x81\x02hi"
+                )
+                wire = request.read(8)
+                assert wire[:2] == b"\x82\x82", wire
+                assert bytes(value ^ key for value, key in zip(wire[6:], wire[2:6])) == b"\x00\xff"
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            peer = executor.submit(websocket_peer)
+            result = subprocess.run([str(binary), "run", str(source)], capture_output=True, timeout=6)
+            assert result.returncode == 0, result.stderr
+            peer.result(timeout=5)
