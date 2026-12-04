@@ -138,17 +138,29 @@ The compiler front end (`mo-syntax`, `mo-check`, `mo-lower`, `mo-core`, `mo-code
 
 - **Unix-socket administration (`--admin-socket`) & loopback-only `--inspector`:** Public HTTP listeners serve only application routes—never operator views or code uploads—unless explicitly started with `--inspector` on a loopback `--bind` address (`mo serve` refuses `--inspector` on non-loopback addresses, validates both loopback peer IP and loopback `Host` header against DNS rebinding, escapes dashboard DOM content with a strict CSP, and redacts sensitive HTTP headers and secret env payloads on `/__mo/traces/*.motrace`). Live introspection (`mo-overview` through `mo-failures`), `mo fetch`, `mo query`, and `mo push` bind exclusively to an opt-in mode-`0600` Unix domain socket protected by OS filesystem permissions. Flight recordings (`.motrace`) are written mode-`0600` without ambient process OS environment dumps, and `mo replay --to-test` redacts secret headers and secret env keys.
 - **No unattended LLM live deploys:** Runtime self-healing happens at the process/supervision boundary; code fixes are verified offline (`mo replay --fix`, `mo diff`, `mo rehearse`) and reviewed by a human before deployment.
-- **Confined upgrade compiler & `Command` children:** Live-upgrade compilation runs in a separate child process with an empty environment, no store file descriptors, resource limits, and Linux Landlock + seccomp confinement where supported (hosts without Landlock refuse live upgrades unless explicitly started with `--unconfined`). `Command` children likewise run without a shell under `allow_programs`, folder confinement, scrubbed environments, timeouts, and Linux Landlock + seccomp.
+- **Confined upgrade compiler & `Command` children:** Upgrade compilers receive an empty environment, closed store descriptors, and child limits. `Command` uses an explicit executable allowlist, authorized paths, a scrubbed environment, and a process-group timeout. Supervised operations use the OS boundary below.
 - **Write access to `--data DIR`:** Anyone with filesystem write access to a service's data folder holds full state and upgrade authority over that service.
 
 ---
+
+## Child confinement by platform
+
+| Boundary | Linux | Apple Silicon macOS |
+| --- | --- | --- |
+| `Command` reads and writes | Landlock grants system paths, the executable, the work and temp directories, and explicit path grants. | Seatbelt grants system paths, the executable, the work and temp directories, and canonical explicit path grants. |
+| `Command` network | Seccomp filters socket types. Landlock limits TCP connections to ports listening on loopback when the child starts, intersected with an explicit port list when given. | Seatbelt denies network by default. Seatbelt grants outbound `localhost:port` rules for TCP ports listening on loopback when the child starts, intersected with an explicit port list when given. |
+| `mo run --sandbox` | Landlock grants read-only or writable access to the selected root. Seccomp denies the network unless the host allowlist enables it. | Seatbelt grants read-only or writable access to the canonical root. It permits outbound networking only when the host allowlist enables it. Mo applies the host allowlist on both platforms. |
+| Upgrade or bundle compile | Landlock confines writes to the scratch directory and seccomp denies networking. | Seatbelt confines writes to the canonical scratch directory and denies networking. |
+| Child limits | CPU, address space, and core dumps. | CPU and core dumps. The VM's heap, stack, and work limits still apply. |
+
+Linux requires Landlock ABI 3 for filesystem confinement and ABI 4 for Command network grants. macOS requires an executable `/usr/bin/sandbox-exec`; an error compiling or applying its profile refuses the child. Seatbelt resolves grants to their canonical paths before quoting or selecting them. Linux filters sockets by syscall and TCP port. Seatbelt's `localhost` matcher covers addresses on the current host, including its non-loopback interfaces, for the allowed port. See [Microsoft's Seatbelt backend documentation](https://github.com/microsoft/mxc/blob/main/docs/backends/seatbelt/seatbelt-backend.md#what-seatbelt-can-and-cant-enforce).
 
 ## Gaps
 
 These are explicitly not guaranteed today:
 
 1. **Bundled C dependency (SQLite).** While all 18 Mo crates enforce `#![forbid(unsafe_code)]` with zero OpenSSL, SQLite itself is C code compiled into `rusqlite` (`bundled` feature), and `ring` contains assembly/C cryptographic primitives.
-2. **OS-level confinement is child-only and Linux-specific.** Landlock + seccomp confine `Command` subprocesses and live-upgrade compiler children on Linux kernels with Landlock ABI 3+. On macOS and other non-Landlock hosts, `Command` enforces `allow_programs`, working-directory confinement, scrubbed environments, closed descriptors, and process-group timeouts without a kernel filesystem/syscall sandbox. `mo run`, `mo test`, and `mo serve` parent processes rely on Mo's capability boundary and safe-Rust runtime rather than OS sandboxing.
+2. **OS-level confinement applies at the child boundary.** Ordinary `mo run`, `mo test`, and the `mo serve` parent use Mo's capability boundary and safe-Rust runtime. A host without the required kernel facility refuses operations that require confinement.
 3. **No default CPU/time limit on `mo run`.** See P9.
 4. **Verified bytecode, not verified compiler.** A bug in `mo-check`, `mo-lower`, or `mo-codegen` can produce verified bytecode that miscompiles the source semantics (a correctness bug, not a sandbox escape); the Lean differential suite and golden corpus guard against this.
 5. **Process-kill tests do not prove power-loss durability.** SIGKILL recovery drills validate crash consistency across process death with an intact OS page cache, not arbitrary disk firmware reordering.

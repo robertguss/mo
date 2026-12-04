@@ -3,7 +3,7 @@
 //! End-to-end confinement & resource-limit verification tests for `Command.run_raw`,
 //! `mo emit --bundle --confine-child --rlimit-child`, and `mo test --bundle --confine-child --rlimit-child`.
 
-#[cfg(all(unix, test))]
+#[cfg(all(target_os = "linux", test))]
 mod unix_confinement {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -468,4 +468,47 @@ end
         );
         let _ = fs::remove_dir_all(&dir);
     }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64", test))]
+#[test]
+fn seatbelt_confines_command_and_sandbox_children() {
+    use std::fs;
+    use std::process::Command;
+
+    assert!(mo_host::confine::can_confine());
+    let folder = std::env::temp_dir().join(format!("mo-seatbelt-live-{}", std::process::id()));
+    let workspace = folder.join("work");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(folder.join("private.txt"), "outside").unwrap();
+    let program = workspace.join("main.mo");
+    fs::write(
+        &program,
+        r#"module Main
+use Command
+fn main(cmd: Command) : Result(Int, Command.CommandError)
+  run = try cmd.allow_programs(["sh"]).run("sh", ["-c", "printf allowed > inside.txt && ! cat ../private.txt"], 5.seconds)
+  Ok(run.status)
+end
+"#,
+    ).unwrap();
+    let mo = env!("CARGO_BIN_EXE_mo");
+    let command = Command::new(mo)
+        .args(["run", "--root"])
+        .arg(&workspace)
+        .arg(&program)
+        .output()
+        .unwrap();
+    assert!(command.status.success(), "{:?}", command.stderr);
+    assert_eq!(fs::read(workspace.join("inside.txt")).unwrap(), b"allowed");
+
+    fs::write(&program, "module Main\nfn main() : Int\n  0\nend\n").unwrap();
+    let sandbox = Command::new(mo)
+        .args(["run", "--sandbox", "--read-only", "--root"])
+        .arg(&workspace)
+        .arg(&program)
+        .output()
+        .unwrap();
+    assert!(sandbox.status.success(), "{:?}", sandbox.stderr);
+    fs::remove_dir_all(folder).unwrap();
 }
