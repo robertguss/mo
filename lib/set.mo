@@ -1,6 +1,7 @@
 ## Set's operations of reference sections 3.8, 9.2 and 14. The operations are C primitives;
 ## lowering derives the text form, including each member's own text form.
 module Set
+expose contains?, subset?, disjoint?, symmetric_difference, filter, map, any?, all?
 
 test "empty is a constant with no members"
   empty = [1].to_set.remove(1)
@@ -165,4 +166,72 @@ test "text forms use insertion order and the to_set suffix"
   assert ['\n', '\'', 'é'].to_set.to_text == "['\\n', '\\'', 'é'].to_set"
   assert [[2, 1].to_set, Set.empty].to_set.to_text == "[[2, 1].to_set, [].to_set].to_set"
   assert Some([2, 1].to_set).to_text == "Some([2, 1].to_set)"
+end
+
+test "set combinators preserve first insertion order"
+  left = [3, 1, 2].to_set
+  right = [2, 5].to_set
+  assert left.contains?(2) and left.has?(2)
+  assert [2, 1].to_set.subset?(left)
+  assert not left.disjoint?(right)
+  assert left.disjoint?([7].to_set)
+  assert left.symmetric_difference(right).to_list == [3, 1, 5]
+  assert left.filter(fn(n) n > 1 end).to_list == [3, 2]
+  assert left.map(fn(n) n % 2 end).to_list == [1, 0]
+  assert left.any?(fn(n) n > 1 end)
+  assert left.all?(fn(n) n > 0 end)
+end
+
+fn contains?(items: Set(T), item: T) : Bool
+  items.has?(item)
+end
+
+fn subset?(left: Set(T), right: Set(T)) : Bool
+  for item in left
+    return false if not right.has?(item)
+  end
+  true
+end
+
+fn disjoint?(left: Set(T), right: Set(T)) : Bool
+  for item in left
+    return false if right.has?(item)
+  end
+  true
+end
+
+fn symmetric_difference(left: Set(T), right: Set(T)) : Set(T)
+  left.difference(right).union(right.difference(left))
+end
+
+fn filter(items: Set(T), pred: fn(T) : Bool) : Set(T)
+  var out = Set.empty
+  for item in items
+    if pred(item)
+      out = out.add(item)
+    end
+  end
+  out
+end
+
+fn map(items: Set(T), f: fn(T) : U) : Set(U)
+  var out = Set.empty
+  for item in items
+    out = out.add(f(item))
+  end
+  out
+end
+
+fn any?(items: Set(T), pred: fn(T) : Bool) : Bool
+  for item in items
+    return true if pred(item)
+  end
+  false
+end
+
+fn all?(items: Set(T), pred: fn(T) : Bool) : Bool
+  for item in items
+    return false if not pred(item)
+  end
+  true
 end

@@ -2461,21 +2461,25 @@ enum HttpError
 end
 ```
 
-`Http.get(url: Text)` and `Http.post(url: Text)` give a `Request`, and
-`Http.request(method: Text, url: Text)` gives one with any other method. It
+`Http.get(url: Text)`, `Http.post(url: Text)`, `Http.put(url: Text)`,
+`Http.patch(url: Text)`, and `Http.delete(url: Text)` give a `Request`.
+`Http.request(method: Text, url: Text)` accepts any method. The request
 starts with no headers, an empty body, a timeout of 30 seconds and a
 `body_limit` of 16,777,216 bytes.
-`request.header(name: Text, value: Text)` adds a header.
+`request.add_header(name: Text, value: Text)` and its alias `request.header(name, value)`
+append a header. `request.with_header(name, value)` replaces all headers of that name
+ignoring ASCII case. `request.bearer(token)` replaces the authorization header with
+`Bearer <token>`.
 `request.query(name: Text, value: Text)` adds a query parameter to the URL, and
 writes every byte of the name and the value as `%` and two hexadecimal digits
 except ASCII letters, digits, `-`, `.`, `_` and `~`.
 `request.form(pairs: List((Text, Text)))` sets the body to `pairs` written with
 that same percent-encoding as `name=value` joined by `&`, with the content type
 `application/x-www-form-urlencoded`;
-`request.json(value: Json)` sets the body to `value` as compact JSON with the
-content type `application/json`, and `request.text(text: Text)` sets it to
-`text` with `text/plain; charset=utf-8`; each replaces a `Content-Type` header
-the request already had. `request.within(timeout: Duration)` sets the timeout,
+`request.json[T](value: T)` uses the `Json` ability to write compact JSON with
+`application/json`. `request.text(text: Text)` sets the UTF-8 body with
+`text/plain; charset=utf-8`, and `request.bytes(content_type: Text, body: Bytes)`
+sets a raw body. Each replaces the request's existing `Content-Type` headers. `request.within(timeout: Duration)` sets the timeout,
 and `request.max_body(bytes: Int)` sets `body_limit`.
 Each gives a new `Request`, and none of them fails: `send` reports a bad URL,
 method or header.
@@ -2526,7 +2530,10 @@ name, without regard to case, and `response.headers_named(name: Text) : List(Tex
 gives every header value with that name in response order. `response.text : Option(Text)` gives the body
 when it is UTF-8. `response.json : Result(Json, HttpError)` parses the body:
 `Error(NotJson(error))` holds `Json.parse`'s error, and a body that isn't UTF-8
-gives `Error(BadResponse(reason))`.
+gives `Error(BadResponse(reason))`. `Http.decode_json[T](response) : Result(T, Json.JsonDecodeError)`
+uses `Json.decode[T]` on the body. An open `Http.Stream` has `status`, `headers`,
+and `header(name: Text)` accessors, also available as `stream_status`, `stream_headers`,
+and `stream_header(name)`.
 
 For a test, `Http.reply(status: Int, body: Text) : Response` gives a response
 whose one header is its `Content-Length`, and
@@ -2710,6 +2717,50 @@ by `--admin-socket`, `/__mo` and `mo rewind`: `InspectView` (`Summary(text: Text
 `Inspect.table`, `Inspect.tree`, `Inspect.key_values` and `Inspect.diff`, and
 encoded via `Inspect.to_json(view: InspectView) : Json` and
 `Inspect.render_json(view: InspectView) : Text`.
+
+**Option and Result** add lazy callbacks. `Option.and_then` runs on `Some` and
+`or_else` supplies a fallback for `None`. `filter` drops a value when the predicate
+is false. `some?` and `none?` test the case, `flatten` joins nested options, and
+`zip` pairs two present values. `to_result(error)` is equivalent to `or_fail(error)`.
+`Result.and_then` runs on `Ok` and `or_else` can recover from `Error`.
+`unwrap_or` returns its fallback for an error. `ok?` and `error?` test the case,
+and `ok` and `error` return the corresponding payload as an option.
+
+**List** provides `try_map`, which stops on the first `Error`, and `partition`,
+which returns the matching and remaining items in order. `find_index` returns the
+first matching index and `find_map` the first `Some`. `take_while` and `drop_while`
+work on the leading run of matching items. `slice(from, to)` uses zero-based,
+half-open indices clamped to the list. `chunks(width)` includes a short final
+chunk and `windows(width)` returns overlapping full windows. Both return an empty
+list for nonpositive widths. `pop_first` and `pop_last` return the removed item
+as an option and the remaining list.
+
+**Map and Set** offer `contains?` as an alias of `has?`. `Map.merge` uses the
+right-hand value for shared keys and `merge_with` calls a resolver with the
+left value followed by the right value. Both retain left-hand key positions
+and append new keys in right-hand order. `map_values` acts on values, and
+`filter`, `filter_map`, `any?`, and `all?` pass the key and value separately.
+`Set.subset?` and `disjoint?` test membership relationships.
+`symmetric_difference` keeps elements in only one input, in left-then-right order.
+`filter`, `map`, `any?`, and `all?` visit elements in insertion order.
+
+**Text and [Bytes](../../lib/bytes.mo)** support custom padding and byte searches. `Text.pad_left_with(width, fill)`
+and `pad_right_with(width, fill)` use one `Char` per added position and count
+Unicode scalar values. `Bytes.contains?`, `starts_with?`, and `ends_with?`
+match raw bytes, including an empty match at either end.
+
+**[BTreeMap](../../lib/b-tree-map.mo)**, after `use BTreeMap`, is an ordered map with `new()`, `empty?`,
+`get`, `set`, `remove`, and `contains?`. Keys use `Order`. `first` and `last`
+return optional pairs. `pop_first` and `pop_last` also return the updated map.
+`range(from, to)` selects keys in the half-open range. `keys`, `values`, and
+`entries` traverse in key order. `equals?` compares entries, `to_text` displays
+them, and `to_json` and `BTreeMap.from_json[Key, Val]` encode and decode the list
+of key-value pairs.
+
+**[PriorityQueue](../../lib/priority-queue.mo)**, after `use PriorityQueue`, is a min-heap over items with
+`Order`. Build one with `new()` and `push(item)`. `peek` gives the smallest item
+as an option, and `pop` gives that option and the remaining queue. `size` and
+`empty?` describe the queue.
 
 The first-party Arvo web framework is a separate package, not part of the embedded standard library:
 [Arvo.Audit](../../packages/arvo/src/audit.mo),

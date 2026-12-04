@@ -13,7 +13,18 @@ sort_by_desc,
 sort,
 min,
 max,
-group_by
+group_by,
+try_map,
+partition,
+find_index,
+find_map,
+take_while,
+drop_while,
+slice,
+chunks,
+windows,
+pop_first,
+pop_last
 
 ## The results of f on each element, in order.
 fn map(items: List(T), f: fn(T) : U) : List(U)
@@ -195,8 +206,7 @@ fn group_by(items: List(T), key: fn(T) : K) : Map(K, List(T))
       Some(members):
         groups = groups.set(k, [])
         groups = groups.set(k, members.append(item))
-      None:
-        groups = groups.set(k, [item])
+      None: groups = groups.set(k, [item])
     end
   end
   groups
@@ -331,4 +341,141 @@ test "sort handles a long list"
   assert sorted.last == Some(100)
   assert sorted == sorted.sort
   assert sorted.reverse.sort == sorted
+end
+
+test "list selection and splitting preserve order and stop at the first failure"
+  items = [2, 4, 1, 6, 8]
+  even = fn(n) n % 2 == 0 end
+  assert items.partition(even) == ([2, 4, 6, 8], [1])
+  assert items.find_index(even) == Some(0)
+  assert items.find_index(fn(n) n == 6 end) == Some(3)
+  assert items.find_index(fn(n) n < 0 end) == None
+  assert items.find_map(fn(n) if n > 4: Some(n.to_text) else: None end) == Some("6")
+  assert items.take_while(even) == [2, 4]
+  assert items.drop_while(even) == [1, 6, 8]
+  assert items.slice(-1, 2) == [2, 4]
+  assert items.slice(0, 1) == [2]
+  assert items.slice(3, 99) == [6, 8]
+  assert items.slice(3, 1) == []
+  assert items.chunks(2) == [[2, 4], [1, 6], [8]]
+  assert items.chunks(1) == [[2], [4], [1], [6], [8]]
+  assert items.chunks(0) == []
+  assert items.chunks(99) == [items]
+  assert items.windows(3) == [[2, 4, 1], [4, 1, 6], [1, 6, 8]]
+  assert items.windows(0) == []
+  assert items.windows(1) == [[2], [4], [1], [6], [8]]
+  assert items.windows(5) == [items]
+  assert items.windows(6) == []
+  assert items.pop_first == (Some(2), [4, 1, 6, 8])
+  assert items.pop_last == (Some(8), [2, 4, 1, 6])
+  assert items.take(0).pop_first == (None, [])
+  assert items.take(0).pop_last == (None, [])
+  assert items.try_map(fn(n) if even(n): Ok(n * 2) else: Error(n) end) == Error(1)
+end
+
+fn try_map(items: List(T), f: fn(T) : Result(U, E)) : Result(List(U), E)
+  var out = []
+  for item in items
+    out = out.append(try f(item))
+  end
+  Ok(out)
+end
+
+fn partition(items: List(T), pred: fn(T) : Bool) : (List(T), List(T))
+  var passed = []
+  var rejected = []
+  for item in items
+    if pred(item)
+      passed = passed.append(item)
+    else
+      rejected = rejected.append(item)
+    end
+  end
+  (passed, rejected)
+end
+
+fn find_index(items: List(T), pred: fn(T) : Bool) : Option(Int)
+  var index = 0
+  for item in items
+    return Some(index) if pred(item)
+    index += 1
+  end
+  None
+end
+
+fn find_map(items: List(T), f: fn(T) : Option(U)) : Option(U)
+  for item in items
+    if f(item) is Some(found)
+      return Some(found)
+    end
+  end
+  None
+end
+
+fn prefix_length(items: List(T), pred: fn(T) : Bool) : Int
+  var count = 0
+  for item in items
+    break if not pred(item)
+    count += 1
+  end
+  count
+end
+
+fn take_while(items: List(T), pred: fn(T) : Bool) : List(T)
+  count = prefix_length(items, pred)
+  items.take(count)
+end
+
+fn drop_while(items: List(T), pred: fn(T) : Bool) : List(T)
+  count = prefix_length(items, pred)
+  items.drop(count)
+end
+
+fn slice(items: List(T), start: Int, end_at: Int) : List(T)
+  from = start.max(0)
+  to = end_at.min(items.size).max(from)
+  var out = []
+  for index in from..to
+    case items.get(index)
+      Some(item): out = out.append(item)
+      None: stop "list slice index"
+    end
+  end
+  out
+end
+
+fn chunks(items: List(T), width: Int) : List(List(T))
+  return [] if width < 1
+  step = width.min(items.size)
+  var out = []
+  var start = 0
+  while start < items.size
+    end_at = (start + step).min(items.size)
+    out = out.append(slice(items, start, end_at))
+    start = end_at
+  end
+  out
+end
+
+fn windows(items: List(T), width: Int) : List(List(T))
+  return [] if width < 1 or width > items.size
+  var out = []
+  for start in 0..(items.size - width + 1)
+    out = out.append(slice(items, start, start + width))
+  end
+  out
+end
+
+fn pop_first(items: List(T)) : (Option(T), List(T))
+  case items.first
+    Some(item): (Some(item), items.drop(1))
+    None: (None, items)
+  end
+end
+
+fn pop_last(items: List(T)) : (Option(T), List(T))
+  case items.last
+    Some(item): (Some(item), items.take(items.size - 1))
+    None: (None, items)
+  end
 end
