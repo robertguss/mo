@@ -1,0 +1,5 @@
+{
+  "area": "cli",
+  "brief": "Return the documented result for a search with no matches.",
+  "golden": "sample-find-none"
+}

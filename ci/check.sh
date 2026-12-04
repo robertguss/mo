@@ -244,6 +244,8 @@ if have python3; then
 			env PYTHONDONTWRITEBYTECODE=1 python3 learnability/harness/test_session.py "$mo_bin"
 		later "Benchmark v0: tasks frozen, references pass, broken solutions and start folders fail ($mo_bin)" \
 			python3 bench/v0/grade.py --check --mo "$mo_bin"
+		later "Head-to-head tasks: pinned inputs and reference solutions ($mo_bin)" \
+			python3 bench/head-to-head/grade_head_to_head.py --mo "$mo_bin"
 		later "The learnability protocol's Wilson and kappa calculator" \
 			env PYTHONDONTWRITEBYTECODE=1 python3 learnability/test_wilson.py
 		later "The round report's first-retry numbers, from the reference tally" \

@@ -1,0 +1,5 @@
+{
+  "area": "services",
+  "brief": "Check command capability narrowing with a fake.",
+  "golden": "cap-command-fake"
+}

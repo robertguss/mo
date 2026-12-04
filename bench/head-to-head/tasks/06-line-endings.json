@@ -1,0 +1,5 @@
+{
+  "area": "cli",
+  "brief": "Normalize console line endings as the fixture specifies.",
+  "golden": "cap-console-line-endings"
+}

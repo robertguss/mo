@@ -1,0 +1,5 @@
+{
+  "area": "data",
+  "brief": "Encode record field and choice names using their wire names.",
+  "golden": "json-wire-names"
+}

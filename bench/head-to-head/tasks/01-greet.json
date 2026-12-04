@@ -1,0 +1,5 @@
+{
+  "area": "cli",
+  "brief": "Print the greeting for the first named argument.",
+  "golden": "greet-sample"
+}

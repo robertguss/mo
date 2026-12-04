@@ -1,16 +1,20 @@
 # Write a finished Mo program
 
-This page is the procedure for a finished Mo program. Correct Mo is Language Reference v0.9.0. `mo guide --reference` prints that reference. Section 13.4 says this guide covers how to work with the `mo` command, a small complete program with its tests, and when a task is done.
+This page is the procedure for a finished Mo program. Correct Mo is Language Reference v0.9.5. `mo guide --reference` prints that reference. Section 13.4 says this guide covers how to work with the `mo` command, a small complete program with its tests, and when a task is done.
 
 ## Know this build
 
 The language headings below use the present tense of the reference.
 
-This build runs `mo check`, `mo run`, `mo test`, `mo format`, `mo fix`, `mo guide`, `mo doc`, `mo emit`, `mo serve`, `mo fetch`, `mo push`, `mo replay`, `mo rewind`, `mo query`, `mo history`, `mo diff`, `mo install`, `mo mcp`, `mo lsp` and `mo deps`.
+This build runs `mo check`, `mo run`, `mo test`, `mo format`, `mo fix`, `mo guide`, `mo doc`, `mo emit`, `mo build`, `mo serve`, `mo fetch`, `mo push`, `mo replay`, `mo rewind`, `mo query`, `mo history`, `mo diff`, `mo install`, `mo mcp`, `mo lsp` and `mo deps`.
 
 `mo fix FILE` makes each edit that `mo check` shows as an error's only fix, checks again, and prints the errors that are left, as `mo check` does. It rewrites only the files it is given. `mo format --stdin` formats standard input to standard output for editors without touching files on disk.
 
 `mo emit FILE -o OUT` checks the program as `mo check` does, then writes its bytecode to `OUT`. `-o` is required, and `OUT` is never a source file of the program. A module with neither `main`, an `api`, nor a `durable actor` is E0079, as for `mo run`, and a file that cannot be written is E1404. `mo run OUT [ARGS...]` loads, verifies and runs an emitted bytecode file directly without source files; an unreadable or invalid bytecode file is E1404, a durable-actor or `api`-only entry module is E1408, and a module without `main` is E0079.
+
+`mo build FILE -o OUT` packages verified bytecode with the runtime for the current platform. Copy the executable to another machine of the same architecture and OS. The program takes its original arguments. Use `--root` and `--state-dir` to select its runtime folders and `--asset-dir` to embed the files that its `ReadFiles` capability sees. The executable checks the embedded payload's SHA-256 before loading it. On Apple Silicon the build applies an ad-hoc signature.
+
+`mo check --reuse --json FILE` reports parameter ownership, constructor allocations, and reuse instructions with bytecode positions and source spans. `mo test --coverage --json --lcov PATH FILE` emits coverage records for the project's modules and writes LCOV line and branch data. A function counts as covered by a promise when one of its promise checks executes.
 
 `mo run [--root DIR] [--state-dir DIR] FILE [ARGS...]` grants `DIR` (`.` by default) as the starting folder for `Files`, `ReadFiles` and `Command` (and `Sqlite` unless `--state-dir` sets a separate folder for `Sqlite`), refusing an unreadable folder with E1404 while keeping relative-path containment inside each folder. `mo install FILE [--name NAME] [--bin-dir DIR] [--root DIR] [--state-dir DIR]` compiles `FILE` to verified bytecode under `DIR/.mo-libexec/<name>.bc` (`~/.local/bin` by default) and writes an executable launcher `DIR/<name>` (accepting leading `--mo-root` and `--mo-state-dir` overrides at run time).
 

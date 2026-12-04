@@ -1,0 +1,5 @@
+{
+  "area": "data",
+  "brief": "Reject trailing input after a JSON value.",
+  "golden": "sample-json-query-trailing"
+}

@@ -1,0 +1,5 @@
+{
+  "area": "data",
+  "brief": "Read the expense rows and total them by category.",
+  "golden": "sample-expenses"
+}

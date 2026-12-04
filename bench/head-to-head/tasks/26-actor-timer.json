@@ -1,0 +1,5 @@
+{
+  "area": "services",
+  "brief": "Check actor promises across the timer fixture.",
+  "golden": "service-promise-timer"
+}

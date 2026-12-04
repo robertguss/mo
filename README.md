@@ -4,7 +4,7 @@
 
 Mo is designed for a world where AI agents write a growing share of code, humans read and verify the logic, and services are inspected, diagnosed, and evolved while they run.
 
-> **Mo v0.9.0 is a public beta.** The safe Rust toolchain targets Linux and Apple Silicon macOS. The standard library and documentation are embedded in the binary. Desktop windowing and `mo install --app` are available in builds with `experimental-gui`. Read the docs at [mo.robertguss.com](https://mo.robertguss.com) and send beta feedback through [GitHub Issues](https://github.com/robertguss/mo/issues).
+> **Mo v0.9.5 is the Gate 2 release candidate.** The safe Rust toolchain targets Linux and Apple Silicon macOS. The standard library and documentation are embedded in the binary. Desktop windowing and `mo install --app` are available in builds with `experimental-gui`. Read the docs at [mo.robertguss.com](https://mo.robertguss.com) and send beta feedback through [GitHub Issues](https://github.com/robertguss/mo/issues).
 
 ---
 

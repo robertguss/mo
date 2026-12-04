@@ -129,3 +129,59 @@ The measurements do not justify another timing threshold. One host and warm-cach
 not establish cross-machine stability. The existing drivers gate remains unchanged and measures
 the best of five `mo check` invocations against 0.1 seconds. It is not the median
 release-build statistic recorded here.
+
+## v0.9.5 release candidate
+
+The output-checked workloads in [compare_languages.py](compare_languages.py) run
+the same list, map, text, and process-start examples in Mo, Python, Node.js, and
+optimized Rust. The Mo rows include direct execution from source and launch of a
+standalone binary produced by `mo build`. Builds are outside the timed region.
+Each runtime has one warmup and seven measured launches. The reported memory is
+the maximum peak RSS among the measured processes.
+
+```sh
+python3 bench/performance/compare_languages.py --mo target/release/mo --output /tmp/mo-polyglot.json
+python3 bench/performance/compare_snapshots.py /path/to/mo-v0.9.0 target/release/mo
+```
+
+[Individual measurements](results-v0.9.5.json) were recorded on Linux with Python 3.15.2, Node.js 26.13.1, and rustc 1.98.1. The timing wrapper launches a fresh process with a warm filesystem cache.
+
+| Workload | Runtime | Median wall (ms) | Peak RSS (KiB) |
+| --- | --- | ---: | ---: |
+| list-building | mo run | 120.803 | 27144 |
+| list-building | mo build | 71.696 | 9988 |
+| list-building | Python 3 | 24.159 | 15868 |
+| list-building | Node.js | 36.761 | 61076 |
+| list-building | Rust | 2.068 | 3128 |
+| map-updates | mo run | 176.806 | 24392 |
+| map-updates | mo build | 127.660 | 7160 |
+| map-updates | Python 3 | 23.218 | 11900 |
+| map-updates | Node.js | 31.156 | 54968 |
+| map-updates | Rust | 2.524 | 2308 |
+| text-processing | mo run | 68.425 | 24588 |
+| text-processing | mo build | 22.417 | 8764 |
+| text-processing | Python 3 | 16.789 | 13364 |
+| text-processing | Node.js | 39.660 | 60284 |
+| text-processing | Rust | 2.214 | 2428 |
+| cold-start | mo run | 50.287 | 24288 |
+| cold-start | mo build | 2.704 | 6900 |
+| cold-start | Python 3 | 10.718 | 11772 |
+| cold-start | Node.js | 24.384 | 47996 |
+| cold-start | Rust | 1.541 | 2304 |
+
+The shared collection workloads keep the previous value alive across each of 2,000
+updates and verify the old values in a checksum. The map updates run inside an
+actor handler, with one call to populate state and one to apply the updates.
+Below are five-run medians from the Linux runner pinned to one logical CPU.
+Times include compilation and process startup. The baseline is the v0.9.0
+source tree at `4209b774`; the candidate binary includes Slices 4.1–4.4.
+
+| Workload | v0.9.0 (ms) | Phase 4 (ms) |
+| --- | ---: | ---: |
+| List 10,000 | 537.766 | 60.618 |
+| List 100,000 | 5074.193 | 94.228 |
+| Map 20,000 (actor) | 2064.355 | 106.793 |
+
+The `measure.py` driver also records both snapshot programs and the startup of a
+standalone greeting executable. The [head-to-head task suite](../head-to-head/README.md)
+covers 30 capability and correctness cases, graded separately from these timings.

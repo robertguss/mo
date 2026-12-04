@@ -81,7 +81,7 @@ def guide_claims(binary):
     When one of these fails, the build changed: update docs/agent-guide.md to match, then this
     test. Never edit only the test."""
     guide = (root / "docs/agent-guide.md").read_text(encoding="utf-8")
-    assert len(guide.encode("utf-8")) <= 10_000
+    assert len(guide.encode("utf-8")) <= 9_500
     assert run(binary, ["guide"], 0).stdout.decode("utf-8") == guide
     quickstart = guide
     operations = (root / "docs/agent-operations.md").read_text(encoding="utf-8")
@@ -162,7 +162,7 @@ def guide_claims(binary):
     result = run(binary, ["query", "tests/errors/e1413/main.mo", "nothing", "--export",
                           "tests/errors/missing.moex"], 2)
     assert result.stderr == b"mo query: no function of that name in that module\n", result
-    says("This build runs `mo check`, `mo run`, `mo test`, `mo format`, `mo fix`, `mo guide`, `mo doc`, `mo emit`, `mo serve`, `mo fetch`, `mo push`, `mo replay`, `mo rewind`, `mo query`, `mo history`, `mo diff`, `mo install`, `mo mcp`, `mo lsp` and `mo deps`.",
+    says("This build runs `mo check`, `mo run`, `mo test`, `mo format`, `mo fix`, `mo guide`, `mo doc`, `mo emit`, `mo build`, `mo serve`, `mo fetch`, `mo push`, `mo replay`, `mo rewind`, `mo query`, `mo history`, `mo diff`, `mo install`, `mo mcp`, `mo lsp` and `mo deps`.",
          "`mo run [--root DIR] [--state-dir DIR] FILE [ARGS...]` grants `DIR` (`.` by default) as "
          "the starting folder for `Files`, `ReadFiles` and `Command` (and `Sqlite` unless "
          "`--state-dir` sets a separate folder for `Sqlite`), refusing an unreadable folder with "

@@ -153,7 +153,7 @@ The compiler front end (`mo-syntax`, `mo-check`, `mo-lower`, `mo-core`, `mo-code
 | Upgrade or bundle compile | Landlock confines writes to the scratch directory and seccomp denies networking. | Seatbelt confines writes to the canonical scratch directory and denies networking. |
 | Child limits | CPU, address space, and core dumps. | CPU and core dumps. The VM's heap, stack, and work limits still apply. |
 
-Linux requires Landlock ABI 3 for filesystem confinement and ABI 4 for Command network grants. macOS requires an executable `/usr/bin/sandbox-exec`; an error compiling or applying its profile refuses the child. Seatbelt resolves grants to their canonical paths before quoting or selecting them. Linux filters sockets by syscall and TCP port. Seatbelt's `localhost` matcher covers addresses on the current host, including its non-loopback interfaces, for the allowed port. See [Microsoft's Seatbelt backend documentation](https://github.com/microsoft/mxc/blob/main/docs/backends/seatbelt/seatbelt-backend.md#what-seatbelt-can-and-cant-enforce).
+Linux requires Landlock ABI 3 for filesystem confinement and ABI 4 for Command network grants. macOS requires an executable `/usr/bin/sandbox-exec`. An error compiling or applying its profile refuses the child. Seatbelt resolves file grants to canonical paths and permits metadata lookup for path resolution. It restricts file contents to the granted paths. Linux filters sockets by syscall and TCP port. Seatbelt's `localhost` matcher covers addresses on the current host, including its non-loopback interfaces, for the allowed port. See [Microsoft's Seatbelt backend documentation](https://github.com/microsoft/mxc/blob/main/docs/backends/seatbelt/seatbelt-backend.md#what-seatbelt-can-and-cant-enforce).
 
 ## Gaps
 

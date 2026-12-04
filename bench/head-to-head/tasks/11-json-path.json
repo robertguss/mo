@@ -1,0 +1,5 @@
+{
+  "area": "data",
+  "brief": "Select a value using the given JSON path.",
+  "golden": "sample-json-query-path"
+}

@@ -1,0 +1,5 @@
+{
+  "area": "services",
+  "brief": "Run the actor counter and return its updated total.",
+  "golden": "actor-run"
+}

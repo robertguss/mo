@@ -2,14 +2,14 @@
 
 ## Goal Description
 
-Mo (now at **`v0.8.0`**, after shipping Phases 0–1 on top of the `v0.6.1` baseline) already possesses a structural foundation designed for an AI-first language: **zero ambient authority with built-in deterministic fakes**, **co-located executable specifications (`examples`, non-vacuous `promise`, and `mo diff` behavioral contract verification)**, **Perceus value semantics**, and a **pure-Rust toolchain backed by a Bison LR(1) grammar, Lean 4 Core proofs, and TLA+ models**.
+Mo at the **`v0.9.5`** release-candidate milestone already possesses a structural foundation designed for an AI-first language: **zero ambient authority with built-in deterministic fakes**, **co-located executable specifications (`examples`, non-vacuous `promise`, and `mo diff` behavioral contract verification)**, **Perceus value semantics**, and a **pure-Rust toolchain backed by a Bison LR(1) grammar, Lean 4 Core proofs, and TLA+ models**.
 
-This **Master Plan** solidifies the complete, ordered roadmap from `v0.8.0` through **Public Beta (`v0.9.0`, Gate 1)** and **Mo `1.0.0` Launch (Gate 2)**. Each phase is designed as a self-contained milestone broken into small, verifiable PR slices.
+This **Master Plan** solidifies the complete, ordered roadmap from `v0.8.0` through **Public Beta (`v0.9.0`, Gate 1)** and **`v0.9.5` Release Candidate (Gate 2)**. Each phase is designed as a self-contained milestone broken into small, verifiable PR slices.
 
 ### The Mo 1.0 Identity Contract
 
 - **What Mo 1.0 IS:** An AI-first, human-verified language and single-binary runtime for **capability-confined CLIs, autonomous coding/research agent harnesses, data/ETL pipelines, and single-binary web/API backends**.
-- **What Mo 1.0 Core IS NOT:** A desktop GUI widget/browser engine (`Display` / `crates/mo-gui` windowing is quarantined onto an opt-in experimental track outside the 1.0 language spec and default TCB) or a collection of app-specific compute kernels (`Bytes.dot_*_biased` removed in favor of general VM/Cranelift speed).
+- **What Mo 1.0 Core IS NOT:** A desktop GUI widget/browser engine (`Display` / `crates/mo-gui` windowing is quarantined onto an opt-in experimental track outside the 1.0 language spec and default TCB) or a collection of app-specific compute kernels (`Bytes.dot_*_biased` removed in favor of general VM improvements).
 
 ```mermaid
 flowchart TD
@@ -18,8 +18,8 @@ flowchart TD
     P1 --> P2["Phase 2: 1.0 Stdlib Battery Pack, Streaming Agent I/O & Structured Concurrency (v0.8.5)"]
     P2 --> P3["Phase 3: Fault-Tolerant LSP/MCP, Lean Agent Guide & True Time-Travel (v0.9.0)"]
     P3 --> G1(["Gate 1: Public Beta Promotion & Early Adopters (v0.9)"])
-    G1 --> P4["Phase 4: HAMT/RRB Collections, Cranelift Native AOT/JIT, mo build & OS Sandbox Parity"]
-    P4 --> G2(["Gate 2: Mo 1.0 Release & Head-to-Head Agent Benchmark"])
+    G1 --> P4["Phase 4: Persistent Collections, Pre-decoded VM, mo build & OS Confinement"]
+    P4 --> G2(["Gate 2: v0.9.5 Release Candidate"])
 ```
 
 ---
@@ -92,14 +92,15 @@ Make every security, capability, and specification claim in the repo 100% true a
 
 ---
 
-### Phase 4: Persistent Collections, Cranelift Native Speed, OS Sandbox Parity & Mo 1.0 (`v0.9.0` → `v1.0.0`)
+### Phase 4: Runtime and Deployment (`v0.9.0` → `v0.9.5`)
 
-- **4.1 Persistent COW Collections & Heap Optimization:**
-  - RRB-Vector `List` and insertion-ordered HAMT `Map`/`Set` with transient unique updates in [crates/mo-heap/src/lib.rs](../../crates/mo-heap/src/lib.rs) and [table.rs](../../crates/mo-heap/src/table.rs); compact 16-byte `Value`; non-atomic `Cell<usize>` `HeapBudget`; deeper `mo-lower` field-split reuse and `mo check --reuse` ([simulation.rs](../../crates/mo-vm/src/simulation.rs)).
-- **4.2 Cranelift JIT/AOT Backend & Native `mo build`:**
-  - Pure-Rust Cranelift backend compiling verified `MOBC` bytecode to `x86_64`/`aarch64` machine code preserving Perceus RC, overflow/budget checks, and Lean Core parity; standalone native executable emission in [install.rs](../../crates/mo-cli/src/install.rs); `mo test --coverage`.
-- **4.3 Cross-Platform OS Confinement & Mo 1.0 Launch:**
-  - macOS Seatbelt and Windows Job Object + Restricted Token confinement in [confine.rs](../../crates/mo-host/src/confine.rs); reproducible head-to-head AI-agent benchmark suite (Mo vs Python vs TypeScript vs Rust); freeze `Language Reference v1.0`, `MOBC v1.0`, and `MOSV v1.0` → **Release Mo 1.0.0**.
+- **4.1** Use 16-byte values, batched heap accounting, and persistent 32-way lists.
+- **4.2** Share the ordered maps and sets through a bitmap trie and insertion log. Report constructor reuse after nested updates and conditional branches.
+- **4.3** Pre-decode verified instructions and run fused operations through the existing VM, with the same work limits and rewind behavior.
+- **4.4** Package verified bytecode in a standalone ELF or Mach-O with `mo build`. Report line, branch, and promise coverage with `mo test --coverage`.
+- **4.5** Use Linux Landlock with seccomp and macOS Seatbelt for command, sandbox, and upgrade compiler children.
+- **4.6** Run the benchmark suite, pin v0.9.0 MOBC/MOSV/MOTR inputs, and gate the v0.9.5 release candidate on the Rust, drivers, static, benchmark, and Lean checks.
+
 
 ---
 
@@ -111,6 +112,6 @@ Make every security, capability, and specification claim in the repo 100% true a
 | **Phase 1** | `v0.8.0` | Unified `actor`/`durable actor` + `api` (with MCP) live; `mo.toml` package namespaces + MVS live; `arvo` extracted as external package; surface syntax frozen. |
 | **Phase 2** | `v0.8.5` | Zero-alloc `Map`/`Set` iteration; core 1.0 stdlib modules shipped; idle-timeout streaming `Http` + `Task.all`/`Task.race` passing chaos & `.motrace` replay tests. |
 | **Phase 3** | `v0.9.0` (**Public Beta**) | `mo lsp` completion + broken-buffer hover/def live in VS Code & Zed; `mo guide` <= 2,500 tokens + `mo doc`; $O(1)$ `mo rewind` v2; all `services/` & `tools/` modernized. |
-| **Phase 4** | `v1.0.0` (**1.0 Launch**) | RRB/HAMT $O(\log N)$ shared updates; Cranelift native backend + single-binary `mo build`; Linux/macOS/Windows sandbox parity; head-to-head AI benchmark published. |
+| **Phase 4** | `v0.9.5` (**Gate 2 RC**) | Persistent shared collections, pre-decoded VM, standalone builds and coverage, Linux and macOS child confinement, compatibility fixtures, and published benchmark results. |
 
 *(Historical note: this document supersedes the earlier roadmap notes in [vision-and-roadmap.md](vision-and-roadmap.md).)*

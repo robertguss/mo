@@ -1,0 +1,5 @@
+{
+  "area": "cli",
+  "brief": "Count lines, words, and characters for each named file.",
+  "golden": "sample-wc"
+}

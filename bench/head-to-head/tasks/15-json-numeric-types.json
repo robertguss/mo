@@ -1,0 +1,5 @@
+{
+  "area": "data",
+  "brief": "Handle the fixture's numeric conversions and limits.",
+  "golden": "lib-json-numbers"
+}
