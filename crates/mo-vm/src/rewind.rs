@@ -26,7 +26,7 @@ impl VmCheckpoint {
                 .regs
                 .iter()
                 .map(|register| match register {
-                    Some(Value::TokenSlot { layout, .. }) => Some(Value::TokenEmpty(*layout)),
+                    Value::TokenSlot { layout, .. } => Value::TokenEmpty(*layout),
                     other => other.clone(),
                 })
                 .collect(),
@@ -143,8 +143,8 @@ impl ExecCtx<'_, '_, '_> {
                             self.stack.states[top.base + reg],
                             RegState::Value | RegState::Borrowed | RegState::Owned
                         )
-                        && let Some(val) = &self.stack.regs[top.base + reg]
                     {
+                        let val = &self.stack.regs[top.base + reg];
                         let ty = fn_def.register_types[reg];
                         let (rendered, truncated) =
                             crate::format_defect_variable(&self.file.types, ty, val);
@@ -219,12 +219,15 @@ impl ExecCtx<'_, '_, '_> {
                 && top.pc < rn.code_end
                 && readable.get(reg).copied().unwrap_or(false)
                 && reg < top.reg_count
-                && let Some(val) = &self.stack.regs[top.base + reg]
+                && matches!(
+                    self.stack.states[top.base + reg],
+                    RegState::Value | RegState::Borrowed | RegState::Owned
+                )
                 && (found.is_none() || rn.code_start >= best_start)
             {
                 best_start = rn.code_start;
                 let ty = fn_def.register_types[reg];
-                found = Some((ty, val.clone()));
+                found = Some((ty, self.stack.regs[top.base + reg].clone()));
             }
         }
         let (ty, value) = found?;
@@ -586,18 +589,15 @@ mod tests {
         };
         let stack = VmStack {
             frames: Vec::new(),
-            regs: vec![Some(token)],
+            regs: vec![token],
             states: vec![RegState::Token],
             scratch_args: Vec::new(),
         };
         let clone = VmCheckpoint::clone_stack(&stack);
-        assert!(matches!(
-            clone.regs.as_slice(),
-            [Some(Value::TokenEmpty(42))]
-        ));
+        assert!(matches!(clone.regs.as_slice(), [Value::TokenEmpty(42)]));
         assert!(matches!(
             stack.regs.as_slice(),
-            [Some(Value::TokenSlot { layout: 42, .. })]
+            [Value::TokenSlot { layout: 42, .. }]
         ));
         Ok(())
     }

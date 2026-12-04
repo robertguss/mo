@@ -2,6 +2,7 @@
 
 //! Safe Rust Mo bytecode interpreter, image initialization, call frames, and defect reporting.
 
+mod decode;
 #[cfg(test)]
 mod fuzz_tests;
 mod number;
@@ -18,10 +19,12 @@ pub use simulation::{
     inspect_actor_state,
 };
 
+use crate::decode::{DecodedFunction, Fusion};
 use mo_bytecode::{
     AnchorExpectation, BytecodeFile, Capability, CaseShape, ConstantValue, FunctionKind,
-    LayoutKind, OPCODE_MASK, OPCODE_VARIABLE_SHIFT, ParamOwnership, TypeKind,
+    LayoutKind, ParamOwnership, TypeKind,
 };
+
 use mo_def::limits::{MO_DEFAULT_CALL_DEPTH, MO_DEFAULT_HEAP_SIZE, MO_DEFAULT_STACK_SIZE};
 use mo_def::{HostOpId, Opcode, PrimId, SimOpId};
 use mo_heap::equal::value_equal;
@@ -157,7 +160,7 @@ pub(crate) struct Frame {
 
 pub(crate) struct VmStack {
     pub(crate) frames: Vec<Frame>,
-    pub(crate) regs: Vec<Option<Value>>,
+    pub(crate) regs: Vec<Value>,
     pub(crate) states: Vec<RegState>,
     pub(crate) scratch_args: Vec<Value>,
 }
@@ -171,10 +174,10 @@ impl VmStack {
     ) -> Self {
         let fn_def = &file.functions[fn_idx as usize];
         let reg_count = fn_def.register_types.len();
-        let mut regs = vec![None; reg_count];
+        let mut regs = vec![Value::Unit; reg_count];
         let mut states = vec![RegState::Undefined; reg_count];
         for (i, (param, val)) in fn_def.parameters.iter().zip(args).enumerate() {
-            regs[i] = Some(val);
+            regs[i] = val;
             states[i] = if file.types.is_reference(param.ty) {
                 match param.ownership {
                     ParamOwnership::Owned => RegState::Owned,
@@ -207,6 +210,7 @@ pub(crate) fn frame_size_bytes(register_count: usize) -> usize {
 
 pub struct Image {
     file: BytecodeFile,
+    decoded: Vec<DecodedFunction>,
     _image_heap: Heap,
     constants: Vec<Value>,
     globals: Vec<Option<Value>>,
@@ -377,8 +381,10 @@ impl Image {
         }
 
         let globals = vec![None; file.globals.len()];
+        let decoded = DecodedFunction::build(&file);
         let mut image = Self {
             file,
+            decoded,
             _image_heap: image_heap,
             constants,
             globals,
@@ -530,6 +536,7 @@ fn run_init_function(
 
     let mut ctx = ExecCtx {
         file: &image.file,
+        decoded: &image.decoded,
         constants: &image.constants,
         captureless: &image.captureless_closures,
         globals: Globals::Mutable(&mut image.globals),
@@ -862,6 +869,7 @@ impl<'a> Process<'a> {
         let outcome = {
             let mut ctx = ExecCtx {
                 file: &self.image.file,
+                decoded: &self.image.decoded,
                 constants: &self.image.constants,
                 captureless: &self.image.captureless_closures,
                 globals: Globals::ReadOnly(&self.image.globals),
@@ -1060,6 +1068,7 @@ impl<'a> Process<'a> {
             inspect.map(|(name, path)| (name.to_string(), path.map(str::to_string)));
         let mut ctx = ExecCtx {
             file: &self.image.file,
+            decoded: &self.image.decoded,
             constants: &self.image.constants,
             captureless: &self.image.captureless_closures,
             globals: Globals::ReadOnly(&self.image.globals),
@@ -1095,7 +1104,6 @@ impl<'a> Process<'a> {
                     !ctx.stack
                         .regs
                         .iter()
-                        .flatten()
                         .any(simulation::is_in_memory_simulation)
                 })
                 .map(|_| VmCheckpoint {
@@ -1240,6 +1248,7 @@ impl Globals<'_> {
 
 pub(crate) struct ExecCtx<'a, 'k, 'f> {
     pub(crate) file: &'a BytecodeFile,
+    pub(crate) decoded: &'a [DecodedFunction],
     pub(crate) constants: &'a [Value],
     pub(crate) captureless: &'a HashMap<u32, Value>,
     pub(crate) globals: Globals<'a>,
@@ -1300,8 +1309,8 @@ impl ExecCtx<'_, '_, '_> {
                                     self.stack.states[top.base + reg],
                                     RegState::Value | RegState::Borrowed | RegState::Owned
                                 )
-                                && let Some(val) = &self.stack.regs[top.base + reg]
                             {
+                                let val = &self.stack.regs[top.base + reg];
                                 let ty = fn_def.register_types[reg];
                                 let (rendered, truncated) =
                                     format_defect_variable(&self.file.types, ty, val);
@@ -1386,7 +1395,7 @@ impl ExecCtx<'_, '_, '_> {
     #[inline]
     fn write_value_reg(&mut self, reg: usize, value: Value) {
         let idx = self.cur_frame().base + reg;
-        self.stack.regs[idx] = Some(value);
+        self.stack.regs[idx] = value;
         self.stack.states[idx] = RegState::Value;
     }
 
@@ -1399,7 +1408,7 @@ impl ExecCtx<'_, '_, '_> {
         let fn_def = &self.file.functions[fn_idx as usize];
         let is_ref = self.file.types.is_reference(fn_def.register_types[reg]);
         let idx = base + reg;
-        self.stack.regs[idx] = Some(value);
+        self.stack.regs[idx] = value;
         self.stack.states[idx] = if is_ref {
             if borrowed {
                 RegState::Borrowed
@@ -1412,10 +1421,6 @@ impl ExecCtx<'_, '_, '_> {
     }
 
     #[inline]
-    #[expect(
-        clippy::expect_used,
-        reason = "verified bytecode guarantees consumed register holds a live value"
-    )]
     fn consume_reg(&mut self, reg: usize) -> Value {
         let (fn_idx, base) = {
             let f = self.cur_frame();
@@ -1426,27 +1431,16 @@ impl ExecCtx<'_, '_, '_> {
         let idx = base + reg;
         if is_ref {
             self.stack.states[idx] = RegState::Moved;
-            self.stack.regs[idx]
-                .take()
-                .expect("owned register holds value")
+            std::mem::replace(&mut self.stack.regs[idx], Value::Unit)
         } else {
-            self.stack.regs[idx]
-                .as_ref()
-                .expect("value register holds value")
-                .clone()
+            self.stack.regs[idx].clone()
         }
     }
 
     #[inline]
-    #[expect(
-        clippy::expect_used,
-        reason = "verified bytecode guarantees readable register holds a live value"
-    )]
     fn read_reg(&self, reg: usize) -> &Value {
         let idx = self.cur_frame().base + reg;
-        self.stack.regs[idx]
-            .as_ref()
-            .expect("readable register holds value")
+        &self.stack.regs[idx]
     }
 
     fn finish_return(&mut self, ret_val: Value) -> Option<ControlledOutcome> {
@@ -1479,13 +1473,38 @@ impl ExecCtx<'_, '_, '_> {
     }
 
     pub(crate) fn run_controlled(&mut self) -> ControlledOutcome {
+        if self.trace.is_none()
+            && self.observer.is_none()
+            && self.pause_at_step.is_none()
+            && self.keep_running.is_none()
+        {
+            self.run_loop::<true>()
+        } else {
+            self.run_loop::<false>()
+        }
+    }
+
+    #[inline]
+    fn move_register(&mut self, base: usize, to: u32, from: u32) {
+        let src = from as usize;
+        let borrowed = self.stack.states[base + src] == RegState::Borrowed;
+        let val = if borrowed {
+            self.read_reg(src).clone()
+        } else {
+            self.consume_reg(src)
+        };
+        self.write_reg(to as usize, val, borrowed);
+    }
+
+    fn run_loop<const FAST: bool>(&mut self) -> ControlledOutcome {
         loop {
-            if let Some(ref mut keep) = self.keep_running
+            if !FAST
+                && let Some(ref mut keep) = self.keep_running
                 && !keep()
             {
                 return ControlledOutcome::Cancelled;
             }
-            if self.pause_at_step == Some(self.steps_done) {
+            if !FAST && self.pause_at_step == Some(self.steps_done) {
                 let snap = self.capture_snapshot(self.steps_done, false, None);
                 self.inspected = self.capture_inspect();
                 self.captured = Some(snap);
@@ -1498,7 +1517,7 @@ impl ExecCtx<'_, '_, '_> {
                 *rem -= 1;
             }
             self.steps_done += 1;
-            if let Some(cell) = self.trace {
+            if !FAST && let Some(cell) = self.trace {
                 let exceeded = {
                     let mut tr = cell.borrow_mut();
                     let prev = tr.steps;
@@ -1515,18 +1534,69 @@ impl ExecCtx<'_, '_, '_> {
             };
             let fn_def = &self.file.functions[fn_idx as usize];
             let code = &fn_def.code;
-            let head = code[pc as usize];
-            let op_num = (head & OPCODE_MASK) as u16;
-            let var_count = (head >> OPCODE_VARIABLE_SHIFT) as usize;
-            #[expect(
-                clippy::expect_used,
-                reason = "bytecode verifier validates every instruction opcode"
-            )]
-            let op = Opcode::from_u16(op_num).expect("validated opcode");
-            let info = op.info();
-            let fixed = info.fixed_count as usize;
-            let a = &code[pc as usize + 1..];
-            let next_pc = pc + 1 + (fixed as u32) + (var_count as u32);
+            let program = &self.decoded[fn_idx as usize];
+            let decoded = program.instruction(pc);
+            let op = decoded.op;
+            let var_count = decoded.variable;
+            let fixed = decoded.fixed;
+            let a = if let Some(inline) = &decoded.inline {
+                &inline[..fixed]
+            } else {
+                &code[pc as usize + 1..]
+            };
+            let next_pc = decoded.next_pc;
+
+            if FAST
+                && let Some(fusion) = decoded.fusion
+                && self.work_remaining.is_none_or(|remaining| remaining != 0)
+            {
+                let following = program.instruction(next_pc);
+                let operands = following
+                    .inline
+                    .as_ref()
+                    .map_or(&code[next_pc as usize + 1..], |words| {
+                        &words[..following.fixed]
+                    });
+                let next = match fusion {
+                    Fusion::CompareBranch => {
+                        let lhs = self.stack.regs[base + a[1] as usize].as_int();
+                        let rhs = self.stack.regs[base + a[2] as usize].as_int();
+                        let flag = match op {
+                            Opcode::LtInt => lhs < rhs,
+                            Opcode::LeInt => lhs <= rhs,
+                            Opcode::EqInt => lhs == rhs,
+                            _ => unreachable!("decoded integer comparison"),
+                        };
+                        self.stack.regs[base + a[0] as usize] = Value::Bool(flag);
+                        self.stack.states[base + a[0] as usize] = RegState::Value;
+                        if flag { operands[1] } else { operands[2] }
+                    }
+                    Fusion::AddConst => {
+                        let lhs = self.stack.regs[base + a[1] as usize].as_int();
+                        let rhs = self.stack.regs[base + a[2] as usize].as_int();
+                        let Some(sum) = lhs.checked_add(rhs) else {
+                            return self.stop("overflow: Int", None, 0, None);
+                        };
+                        self.stack.regs[base + a[0] as usize] = Value::Int(sum);
+                        self.stack.states[base + a[0] as usize] = RegState::Value;
+                        self.stack.regs[base + operands[0] as usize] =
+                            self.constants[operands[1] as usize].clone();
+                        self.stack.states[base + operands[0] as usize] = RegState::Value;
+                        following.next_pc
+                    }
+                    Fusion::MovePair => {
+                        self.move_register(base, a[0], a[1]);
+                        self.move_register(base, operands[0], operands[1]);
+                        following.next_pc
+                    }
+                };
+                if let Some(remaining) = &mut self.work_remaining {
+                    *remaining -= 1;
+                }
+                self.steps_done += 1;
+                self.cur_frame_mut().pc = next;
+                continue;
+            }
 
             match op {
                 Opcode::AddInt => {
@@ -1728,19 +1798,10 @@ impl ExecCtx<'_, '_, '_> {
                         Err(number::NumberError::OutOfMemory) => return self.oom(),
                     }
                 }
-                Opcode::Move => {
-                    let src = a[1] as usize;
-                    let borrowed = self.stack.states[base + src] == RegState::Borrowed;
-                    let val = if borrowed {
-                        self.read_reg(src).clone()
-                    } else {
-                        self.consume_reg(src)
-                    };
-                    self.write_reg(a[0] as usize, val, borrowed);
-                }
+                Opcode::Move => self.move_register(base, a[0], a[1]),
                 Opcode::Clear => {
                     let idx = base + a[0] as usize;
-                    self.stack.regs[idx] = None;
+                    self.stack.regs[idx] = Value::Unit;
                     self.stack.states[idx] = RegState::Undefined;
                 }
                 Opcode::Dup => {
@@ -1829,15 +1890,8 @@ impl ExecCtx<'_, '_, '_> {
                     let arg_regs =
                         &a[if tail { 1 } else { 2 }..if tail { 1 } else { 2 } + var_count];
                     self.stack.scratch_args.clear();
-                    #[expect(
-                        clippy::expect_used,
-                        reason = "bytecode verifier guarantees call arguments are initialized"
-                    )]
                     for &reg in arg_regs {
-                        let v = self.stack.regs[base + reg as usize]
-                            .as_ref()
-                            .expect("readable register holds value")
-                            .clone();
+                        let v = self.stack.regs[base + reg as usize].clone();
                         self.stack.scratch_args.push(v);
                     }
                     if let Some(ref mut obs) = self.observer
@@ -1854,17 +1908,8 @@ impl ExecCtx<'_, '_, '_> {
                     } else {
                         None
                     };
-                    #[expect(
-                        clippy::expect_used,
-                        reason = "bytecode verifier guarantees closure target register is live"
-                    )]
                     let env_val = if is_closure {
-                        Some(
-                            self.stack.regs[base + target_word as usize]
-                                .as_ref()
-                                .expect("readable register holds value")
-                                .clone(),
-                        )
+                        Some(self.stack.regs[base + target_word as usize].clone())
                     } else {
                         None
                     };
@@ -1874,7 +1919,7 @@ impl ExecCtx<'_, '_, '_> {
                             if self.file.types.is_reference(fn_def.register_types[r]) {
                                 let idx = base + r;
                                 self.stack.states[idx] = RegState::Moved;
-                                drop(self.stack.regs[idx].take());
+                                self.stack.regs[idx] = Value::Unit;
                             }
                         }
                     }
@@ -1883,7 +1928,7 @@ impl ExecCtx<'_, '_, '_> {
                         if self.file.types.is_reference(fn_def.register_types[r]) {
                             let idx = base + r;
                             self.stack.states[idx] = RegState::Moved;
-                            drop(self.stack.regs[idx].take());
+                            self.stack.regs[idx] = Value::Unit;
                         }
                     }
 
@@ -1923,16 +1968,16 @@ impl ExecCtx<'_, '_, '_> {
                     };
                     if tail {
                         for slot in &mut self.stack.regs[new_base..] {
-                            *slot = None;
+                            *slot = Value::Unit;
                         }
-                        self.stack.regs.resize(new_base + callee_regs, None);
+                        self.stack.regs.resize(new_base + callee_regs, Value::Unit);
                         self.stack
                             .states
                             .resize(new_base + callee_regs, RegState::Undefined);
                         self.stack.states[new_base..new_base + callee_regs]
                             .fill(RegState::Undefined);
                     } else {
-                        self.stack.regs.resize(new_base + callee_regs, None);
+                        self.stack.regs.resize(new_base + callee_regs, Value::Unit);
                         self.stack
                             .states
                             .resize(new_base + callee_regs, RegState::Undefined);
@@ -1943,7 +1988,7 @@ impl ExecCtx<'_, '_, '_> {
                         .zip(self.stack.scratch_args.drain(..))
                         .enumerate()
                     {
-                        self.stack.regs[new_base + i] = Some(val);
+                        self.stack.regs[new_base + i] = val;
                         self.stack.states[new_base + i] = if self.file.types.is_reference(param.ty)
                         {
                             match param.ownership {
@@ -1956,7 +2001,7 @@ impl ExecCtx<'_, '_, '_> {
                     }
                     if let Some(env) = env_val {
                         let env_slot = callee.parameters.len();
-                        self.stack.regs[new_base + env_slot] = Some(env);
+                        self.stack.regs[new_base + env_slot] = env;
                         self.stack.states[new_base + env_slot] = RegState::Owned;
                     }
 
@@ -2152,7 +2197,7 @@ impl ExecCtx<'_, '_, '_> {
                     let val = self.consume_reg(a[1] as usize);
                     let token = self.heap.reset(val);
                     let idx = base + a[0] as usize;
-                    self.stack.regs[idx] = Some(Value::from_token(token));
+                    self.stack.regs[idx] = Value::from_token(token);
                     self.stack.states[idx] = RegState::Token;
                 }
                 Opcode::Reuse => {
@@ -2160,11 +2205,9 @@ impl ExecCtx<'_, '_, '_> {
                     let tok_idx = base + tok_reg;
                     let layout_idx = a[2];
                     let field_regs = &a[3..3 + var_count];
-                    let can_fit = match self.stack.regs[tok_idx].as_ref() {
-                        Some(Value::TokenSlot { slot, .. }) => {
-                            self.heap.can_reuse(Some(slot), var_count)
-                        }
-                        Some(Value::TokenEmpty(_)) => self.heap.can_reuse(None, var_count),
+                    let can_fit = match &self.stack.regs[tok_idx] {
+                        Value::TokenSlot { slot, .. } => self.heap.can_reuse(Some(slot), var_count),
+                        Value::TokenEmpty(_) => self.heap.can_reuse(None, var_count),
                         _ => unreachable!("expected ReuseToken"),
                     };
                     if !can_fit {
@@ -2175,7 +2218,9 @@ impl ExecCtx<'_, '_, '_> {
                         fields.push(self.consume_reg(reg as usize));
                     }
                     self.stack.states[tok_idx] = RegState::Moved;
-                    let token = match self.stack.regs[tok_idx].take().and_then(Value::into_token) {
+                    let token = match std::mem::replace(&mut self.stack.regs[tok_idx], Value::Unit)
+                        .into_token()
+                    {
                         Some(t) => t,
                         _ => unreachable!("expected ReuseToken"),
                     };
@@ -2190,7 +2235,9 @@ impl ExecCtx<'_, '_, '_> {
                 Opcode::FreeToken => {
                     let idx = base + a[0] as usize;
                     self.stack.states[idx] = RegState::Moved;
-                    if let Some(t) = self.stack.regs[idx].take().and_then(Value::into_token) {
+                    if let Some(t) =
+                        std::mem::replace(&mut self.stack.regs[idx], Value::Unit).into_token()
+                    {
                         self.heap.free_token(t);
                     }
                 }
@@ -2209,29 +2256,17 @@ impl ExecCtx<'_, '_, '_> {
                     self.stack.scratch_args.clear();
                     self.stack.scratch_args.resize(var_count, Value::Unit);
                     let types = &self.file.types;
-                    #[expect(
-                        clippy::expect_used,
-                        reason = "verified bytecode guarantees primitive operand registers hold values"
-                    )]
                     for (i, &reg) in arg_regs.iter().enumerate() {
                         let r = reg as usize;
                         let idx = base + r;
                         if modes[i] != b'o' {
-                            self.stack.scratch_args[i] = self.stack.regs[idx]
-                                .as_ref()
-                                .expect("readable register holds value")
-                                .clone();
+                            self.stack.scratch_args[i] = self.stack.regs[idx].clone();
                         } else {
                             let ty = fn_def.register_types[r];
                             self.stack.scratch_args[i] = if types.is_reference(ty) {
-                                self.stack.regs[idx]
-                                    .take()
-                                    .expect("owned register holds value")
+                                std::mem::replace(&mut self.stack.regs[idx], Value::Unit)
                             } else {
-                                self.stack.regs[idx]
-                                    .as_ref()
-                                    .expect("value register holds value")
-                                    .clone()
+                                self.stack.regs[idx].clone()
                             };
                         }
                     }
@@ -2262,11 +2297,13 @@ impl ExecCtx<'_, '_, '_> {
                                     let r = reg as usize;
                                     let ty = fn_def.register_types[r];
                                     let idx = base + r;
-                                    if types.is_reference(ty) && self.stack.regs[idx].is_none() {
-                                        self.stack.regs[idx] = Some(std::mem::replace(
+                                    if types.is_reference(ty)
+                                        && matches!(self.stack.regs[idx], Value::Unit)
+                                    {
+                                        self.stack.regs[idx] = std::mem::replace(
                                             &mut self.stack.scratch_args[i],
                                             Value::Unit,
-                                        ));
+                                        );
                                     }
                                 }
                             }
@@ -2317,15 +2354,8 @@ impl ExecCtx<'_, '_, '_> {
                     let arg_regs = &a[2..2 + var_count];
                     let result_ty = fn_def.register_types[a[0] as usize];
                     self.stack.scratch_args.clear();
-                    #[expect(
-                        clippy::expect_used,
-                        reason = "verified bytecode guarantees hostop operand registers hold values"
-                    )]
                     for &reg in arg_regs {
-                        let v = self.stack.regs[base + reg as usize]
-                            .as_ref()
-                            .expect("readable register holds value")
-                            .clone();
+                        let v = self.stack.regs[base + reg as usize].clone();
                         self.stack.scratch_args.push(v);
                     }
                     let mut arg_types = Vec::with_capacity(arg_regs.len());
@@ -2390,15 +2420,8 @@ impl ExecCtx<'_, '_, '_> {
                     let arg_regs = &a[4..4 + var_count];
                     let result_ty = fn_def.register_types[a[0] as usize];
                     self.stack.scratch_args.clear();
-                    #[expect(
-                        clippy::expect_used,
-                        reason = "verified bytecode guarantees simop operand registers hold values"
-                    )]
                     for &reg in arg_regs {
-                        let v = self.stack.regs[base + reg as usize]
-                            .as_ref()
-                            .expect("readable register holds value")
-                            .clone();
+                        let v = self.stack.regs[base + reg as usize].clone();
                         self.stack.scratch_args.push(v);
                     }
                     let record_boundary = sim_op == SimOpId::Send
@@ -2425,6 +2448,7 @@ impl ExecCtx<'_, '_, '_> {
                             file: self.file,
                             constants: self.constants,
                             captureless: self.captureless,
+                            decoded: self.decoded,
                             globals: self.globals.as_slice(),
                             trace: self.trace,
                         };
@@ -2715,7 +2739,7 @@ mod tests {
 
     fn insn(op: Opcode, var_count: u32, operands: &[u32]) -> Vec<u32> {
         let mut words = Vec::with_capacity(1 + operands.len());
-        words.push((var_count << OPCODE_VARIABLE_SHIFT) | u32::from(op.number()));
+        words.push((var_count << mo_bytecode::OPCODE_VARIABLE_SHIFT) | u32::from(op.number()));
         words.extend_from_slice(operands);
         words
     }
@@ -2785,6 +2809,85 @@ mod tests {
             files: Vec::new(),
             debug,
             services: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn fused_and_observed_dispatch_agree_at_every_work_cutoff() {
+        let code: Vec<u32> = [
+            insn(Opcode::AddInt, 0, &[2, 0, 1]),
+            insn(Opcode::Const, 0, &[3, 0]),
+            insn(Opcode::Move, 0, &[4, 2]),
+            insn(Opcode::Move, 0, &[5, 3]),
+            insn(Opcode::EqInt, 0, &[6, 4, 5]),
+            insn(Opcode::Branch, 0, &[6, 21, 23]),
+            insn(Opcode::Ret, 0, &[1]),
+            insn(Opcode::Ret, 0, &[4]),
+        ]
+        .concat();
+        let function = FunctionDef {
+            name: 1,
+            module: 0,
+            kind: FunctionKind::Function,
+            spec_code: false,
+            parameters: vec![
+                ParameterDef {
+                    ty: 0,
+                    ownership: ParamOwnership::Owned
+                };
+                2
+            ],
+            result_type: 0,
+            capture_types: Vec::new(),
+            register_types: vec![0, 0, 0, 0, 0, 0, 1],
+            code,
+        };
+        let file = synthetic_file(
+            vec![function],
+            vec![ConstantDef {
+                ty: 0,
+                value: ConstantValue::Immediate64(5i64.to_le_bytes()),
+            }],
+        );
+        let limits = Limits::default();
+        let image = Image::init(file, limits).unwrap();
+        let mut process = Process::new(&image, limits, HostContext::stdio(Vec::new(), Vec::new()));
+        let summarize = |(outcome, steps)| {
+            let value = match outcome {
+                ControlledOutcome::Returned(value) => Ok(value.as_int()),
+                ControlledOutcome::Failed(defect) | ControlledOutcome::Stopped(defect) => {
+                    Err(render_defect_raw(image.file(), &defect))
+                }
+                ControlledOutcome::Cancelled => Err("cancelled".to_owned()),
+            };
+            (value, steps)
+        };
+
+        for (lhs, expected) in [(2, Some(3)), (3, Some(6)), (i64::MAX, None)] {
+            for work in 0..=8 {
+                let args = vec![Value::Int(lhs), Value::Int(3)];
+                let fast = summarize(process.call_controlled_inner(
+                    0,
+                    args.clone(),
+                    None,
+                    None,
+                    Some(work),
+                ));
+                let mut observer = CallObserver::new(u32::MAX);
+                let observed = summarize(process.call_controlled_inner(
+                    0,
+                    args,
+                    None,
+                    Some(&mut observer),
+                    Some(work),
+                ));
+                assert_eq!(fast, observed, "argument {lhs}, budget {work}");
+                if work >= 7
+                    && let Some(expected) = expected
+                {
+                    assert_eq!(fast, (Ok(expected), 7));
+                }
+            }
         }
     }
 

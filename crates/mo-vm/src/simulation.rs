@@ -236,6 +236,7 @@ fn read_log_record_header(bytes: &[u8]) -> Option<(LogRecordHeader, usize)> {
 
 pub(crate) struct ProgramView<'a> {
     pub file: &'a BytecodeFile,
+    pub decoded: &'a [crate::decode::DecodedFunction],
     pub constants: &'a [Value],
     pub captureless: &'a HashMap<u32, Value>,
     pub globals: &'a [Option<Value>],
@@ -246,6 +247,7 @@ impl<'a> ProgramView<'a> {
     pub fn from_image(image: &'a Image) -> Self {
         Self {
             file: &image.file,
+            decoded: &image.decoded,
             constants: &image.constants,
             captureless: &image.captureless_closures,
             globals: &image.globals,
@@ -282,6 +284,7 @@ fn invoke_service_fn(
 
     let mut ctx = ExecCtx {
         file: prog.file,
+        decoded: prog.decoded,
         constants: prog.constants,
         captureless: prog.captureless,
         globals: Globals::ReadOnly(prog.globals),
@@ -1564,6 +1567,7 @@ fn eval_actor_moldable_state(
     let mut stack_bytes = frame_bytes;
     let mut ctx = ExecCtx {
         file,
+        decoded: prog.decoded,
         heap,
         constants: prog.constants,
         captureless: prog.captureless,
