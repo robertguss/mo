@@ -1293,6 +1293,7 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Bytes.i64_be_at" => Some(Prim::Bytes(CoreBytesOp::I64BeAt)),
         "Bytes.empty?" => Some(Prim::Bytes(CoreBytesOp::IsEmpty)),
         "Bytes.compare_slice_at" => Some(Prim::Bytes(CoreBytesOp::CompareSliceAt)),
+        "Bytes.push" => Some(Prim::Bytes(CoreBytesOp::Push)),
         "Bytes.concat" => Some(Prim::Bytes(CoreBytesOp::Concat)),
         "Bytes.find" => Some(Prim::Bytes(CoreBytesOp::Find)),
         "Bytes.from_u16_le" => Some(Prim::Bytes(CoreBytesOp::FromU16Le)),

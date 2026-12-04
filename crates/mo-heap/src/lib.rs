@@ -1141,8 +1141,15 @@ impl Heap {
         Ok(out)
     }
 
+    pub fn bytes_push(&self, bytes: &mut Value, byte: u8) -> Result<Value, HeapError> {
+        self.bytes_extend(bytes, &[byte])
+    }
+
     pub fn bytes_concat(&self, left: &mut Value, right: &Value) -> Result<Value, HeapError> {
-        let rhs = right.as_bytes();
+        self.bytes_extend(left, right.as_bytes())
+    }
+
+    fn bytes_extend(&self, left: &mut Value, rhs: &[u8]) -> Result<Value, HeapError> {
         if rhs.is_empty() {
             return Ok(std::mem::replace(left, Value::Unit));
         }

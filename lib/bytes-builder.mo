@@ -64,7 +64,7 @@ fn push_byte(builder: BytesBuilder, byte: Byte) : BytesBuilder
     BytesBuilder.new().push_byte(65).build == Bytes.from_list([65])
   end
 
-  BytesBuilder(bytes: builder.bytes.concat(Bytes.from_list([byte])))
+  BytesBuilder(bytes: builder.bytes.push(byte))
 end
 
 ## Appends bytes.
@@ -140,6 +140,13 @@ test "builder appends bytes text and zeroes"
   assert not builder.empty?
   assert builder.build == Bytes.from_list([65, 206, 178, 0])
   assert BytesBuilder.new().empty?
+end
+
+test "appending preserves an older holder"
+  original = BytesBuilder.new().push_byte(65)
+  extended = original.push_byte(66).push_bytes(Bytes.from_list([67]))
+  assert original.build == Bytes.from_list([65])
+  assert extended.build == Bytes.from_list([65, 66, 67])
 end
 
 test "concat joins bytes and find searches from an index"

@@ -1320,11 +1320,19 @@ impl<'a> Compiler<'a> {
                         } else {
                             NO_INDEX
                         };
-                        if lay != NO_INDEX
-                            && s_info.state == RefState::Owned
+                        let can_consume = s_info.state == RefState::Owned
                             && s_info.owned
                             && !s_info.protected
-                            && self.node(arm_id).scrutinee_dead
+                            && self.node(arm_id).scrutinee_dead;
+                        if can_consume
+                            && lay == NO_INDEX
+                            && self.types.case_shape(s_type, case_id) == CaseShape::Ref
+                            && !self.drop_reg(func_idx, s_reg, span)
+                        {
+                            return false;
+                        }
+                        if can_consume
+                            && lay != NO_INDEX
                             && self.reuses_ctor(s_type, case_id, body_id, 0)
                         {
                             let Some(tok) = self.add_register(func_idx, s_type, NO_INDEX) else {

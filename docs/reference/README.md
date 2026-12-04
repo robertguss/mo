@@ -2138,7 +2138,7 @@ unsigned 16-bit big-endian integer (`0` to `65535`; outside that range is a
 bug), `Bytes.from_u32_be(n: Int) : Bytes` encodes an unsigned 32-bit big-endian
 integer (`0` to `4294967295`; outside that range is a bug), and
 `Bytes.from_i64_be(n: Int) : Bytes` encodes a signed 64-bit big-endian
-two's-complement integer. `concat(other: Bytes) : Bytes` joins two byte strings, and `find(needle: Bytes, from: Int) : Option(Int)` searches from byte index `from`; a negative `from` is a bug, empty `needle` is found at `from` within bounds, and a miss or start past the end gives `None`. The little-endian encoders and decoders `Bytes.from_u16_le`, `Bytes.from_u32_le`, `Bytes.from_i64_le`, `u16_le_at`, `u32_le_at` and `i64_le_at` follow their big-endian counterparts. `Bytes.from_f32_be`, `Bytes.from_f32_le`, `Bytes.from_f64_be` and `Bytes.from_f64_le(value: Float) : Bytes` encode IEEE 754 binary32 or binary64 in the named order, and `f32_be_at`, `f32_le_at`, `f64_be_at` and `f64_le_at(offset: Int) : Option(Float)` decode it. `u16_be_at(offset: Int) : Option(Int)`,
+two's-complement integer. `push(byte: Byte) : Bytes` appends one byte, `concat(other: Bytes) : Bytes` joins two byte strings, and `find(needle: Bytes, from: Int) : Option(Int)` searches from byte index `from`; a negative `from` is a bug, empty `needle` is found at `from` within bounds, and a miss or start past the end gives `None`. The little-endian encoders and decoders `Bytes.from_u16_le`, `Bytes.from_u32_le`, `Bytes.from_i64_le`, `u16_le_at`, `u32_le_at` and `i64_le_at` follow their big-endian counterparts. `Bytes.from_f32_be`, `Bytes.from_f32_le`, `Bytes.from_f64_be` and `Bytes.from_f64_le(value: Float) : Bytes` encode IEEE 754 binary32 or binary64 in the named order, and `f32_be_at`, `f32_le_at`, `f64_be_at` and `f64_le_at(offset: Int) : Option(Float)` decode it. `u16_be_at(offset: Int) : Option(Int)`,
 `u32_be_at(offset: Int) : Option(Int)` and
 `i64_be_at(offset: Int) : Option(Int)` decode 2, 4 or 8 big-endian bytes
 starting at `offset`, giving `None` when `offset < 0` or fewer than the needed
@@ -2147,7 +2147,7 @@ compares the `len` bytes starting at `offset` against `other` in unsigned byte
 order without allocating a slice, giving `None` when `offset < 0`, `len < 0`,
 or `offset + len` exceeds `size`.
 
-**[BytesBuilder](../../lib/bytes-builder.mo)** is a small library module for appending byte, text, integer and floating-point encodings to a buffer, then `build`ing immutable `Bytes`; its operations are ordinary Mo code over `Bytes.concat`.
+**[BytesBuilder](../../lib/bytes-builder.mo)** is a small library module for appending byte, text, integer and floating-point encodings to a buffer, then `build`ing immutable `Bytes`; its append operations use `Bytes.push` and `Bytes.concat`. When the buffer is uniquely owned, appending a byte takes amortized constant time.
 
 **[List](../../lib/list.mo)(T)**: `size : Int`, `empty? : Bool`. `get(i: Int)`, `first` and
 `last : Option(T)`; `get` gives `None` for a position below 0 or past the end.

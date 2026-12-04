@@ -1,7 +1,10 @@
 //! Mo Core IR types mirroring `formal/MoCore/Syntax.lean`, `src/core/core.h`,
 //! `src/core/text_schema.def`, and `src/base/service.h`.
 
+use std::collections::HashMap;
+
 use mo_base::Span;
+use mo_def::Opcode;
 use mo_def::core_ops::{
     CoreBase, CoreBigOp, CoreByteOp, CoreBytesOp, CoreCharOp, CoreCmpOp, CoreCryptoOp, CoreDecOp,
     CoreFloatOp, CoreIntOp, CoreIoNullaryOp, CoreJsonOp, CoreListNullaryOp, CoreMapNullaryOp,
@@ -20,12 +23,26 @@ pub struct ExprId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ValueId(pub u32);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodegenHint {
+    SkipLet {
+        bound_nodes: u32,
+    },
+    Cursor {
+        opcode: Opcode,
+        fallback_primitive: ExprId,
+        args: [ExprId; 2],
+        subtree_nodes: u32,
+    },
+}
+
 /// Arena owning recursive Core [`Ty`], [`Expr`], and [`Value`] nodes.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CoreArena {
     tys: Vec<Ty>,
     exprs: Vec<Expr>,
     values: Vec<Value>,
+    codegen_hints: Option<HashMap<ExprId, CodegenHint>>,
 }
 
 impl CoreArena {
@@ -35,6 +52,7 @@ impl CoreArena {
             tys: Vec::new(),
             exprs: Vec::new(),
             values: Vec::new(),
+            codegen_hints: None,
         }
     }
 
@@ -86,6 +104,17 @@ impl CoreArena {
     #[must_use]
     pub fn expr_count(&self) -> usize {
         self.exprs.len()
+    }
+
+    pub fn set_codegen_hint(&mut self, id: ExprId, hint: CodegenHint) {
+        self.codegen_hints
+            .get_or_insert_with(HashMap::new)
+            .insert(id, hint);
+    }
+
+    #[must_use]
+    pub fn codegen_hint(&self, id: ExprId) -> Option<CodegenHint> {
+        self.codegen_hints.as_ref()?.get(&id).copied()
     }
 
     pub fn alloc_value(&mut self, value: Value) -> ValueId {

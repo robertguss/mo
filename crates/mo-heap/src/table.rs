@@ -49,6 +49,18 @@ impl MoMap {
             .filter_map(|e| e.as_ref().map(|(_, k, v)| (k, v)))
     }
 
+    pub fn next_entry(&self, from: usize) -> Option<usize> {
+        let offset = self.entries.get(from..)?.iter().position(Option::is_some)?;
+        Some(from + offset)
+    }
+
+    pub fn entry_at(&self, slot: usize) -> Option<(&Value, &Value)> {
+        self.entries
+            .get(slot)?
+            .as_ref()
+            .map(|(_, key, value)| (key, value))
+    }
+
     fn find_slot(
         &self,
         types: &TypeTable,
@@ -204,6 +216,14 @@ impl MoSet {
 
     pub fn iter(&self) -> impl Iterator<Item = &Value> {
         self.inner.iter().map(|(k, _)| k)
+    }
+
+    pub fn next_entry(&self, from: usize) -> Option<usize> {
+        self.inner.next_entry(from)
+    }
+
+    pub fn entry_at(&self, slot: usize) -> Option<&Value> {
+        self.inner.entry_at(slot).map(|(elem, _)| elem)
     }
 
     pub fn contains(&self, types: &TypeTable, hash_key: [u64; 2], elem: &Value) -> bool {

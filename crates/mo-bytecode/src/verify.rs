@@ -902,6 +902,24 @@ fn verify_instruction(
                 return Err(err("field result type"));
             }
         }
+        Opcode::MapNext | Opcode::MapKey | Opcode::MapVal | Opcode::SetNext | Opcode::SetElem => {
+            let collection = file.types.get(reg(a[1]));
+            let expected = match op {
+                Opcode::SetNext | Opcode::SetElem => TypeKind::Set,
+                _ => TypeKind::Map,
+            };
+            if collection.kind != expected || !kind(a[2], TypeKind::Int) {
+                return Err(err("collection cursor operand type"));
+            }
+            let valid_result = match op {
+                Opcode::MapNext | Opcode::SetNext => kind(a[0], TypeKind::Int),
+                Opcode::MapVal => reg(a[0]) == collection.parameters[1],
+                _ => reg(a[0]) == collection.parameters[0],
+            };
+            if !valid_result {
+                return Err(err("collection cursor result type"));
+            }
+        }
         Opcode::CaseField => {
             let t = file.types.get(reg(a[1]));
             if t.kind != TypeKind::Choice {

@@ -1056,6 +1056,7 @@ impl<'a> Checker<'a> {
                     self.sig1(ot, s_bytes)
                 }
                 CoreBytesOp::Slice => self.sig3(s_bytes, s_bytes, s_int, s_int),
+                CoreBytesOp::Push => self.sig2(s_bytes, s_bytes, s_byte),
                 CoreBytesOp::Concat => self.sig2(s_bytes, s_bytes, s_bytes),
                 CoreBytesOp::Find => {
                     let oi = self.unary(TyTag::Option, s_int);

@@ -1931,6 +1931,41 @@ impl ExecCtx<'_, '_, '_> {
                     let val = self.heap.extract_field(obj, a[2]);
                     self.write_reg(a[0] as usize, val, false);
                 }
+                Opcode::MapNext
+                | Opcode::MapKey
+                | Opcode::MapVal
+                | Opcode::SetNext
+                | Opcode::SetElem => {
+                    let collection = self.read_reg(a[1] as usize);
+                    let Ok(slot) = usize::try_from(self.read_reg(a[2] as usize).as_int()) else {
+                        return self.stop("invalid collection cursor", None, 0, None);
+                    };
+                    let value = match op {
+                        Opcode::MapNext => Some(Value::Int(
+                            collection
+                                .as_map()
+                                .next_entry(slot)
+                                .map_or(-1, |next| next as i64),
+                        )),
+                        Opcode::SetNext => Some(Value::Int(
+                            collection
+                                .as_set()
+                                .next_entry(slot)
+                                .map_or(-1, |next| next as i64),
+                        )),
+                        Opcode::MapKey | Opcode::MapVal => {
+                            collection.as_map().entry_at(slot).map(|(key, value)| {
+                                if op == Opcode::MapKey { key } else { value }.clone()
+                            })
+                        }
+                        Opcode::SetElem => collection.as_set().entry_at(slot).cloned(),
+                        _ => unreachable!(),
+                    };
+                    let Some(value) = value else {
+                        return self.stop("invalid collection cursor", None, 0, None);
+                    };
+                    self.write_reg(a[0] as usize, value, false);
+                }
                 Opcode::CaseField => {
                     let src = a[1] as usize;
                     let ty = fn_def.register_types[src];

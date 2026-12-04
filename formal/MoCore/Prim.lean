@@ -399,6 +399,7 @@ def evalBytesOp (op : BytesOp) (vs : List Value) (w : World) : Outcome :=
   | .isEmpty, [.bytes bs] => .ok (.bool bs.isEmpty) w
   | .compareSliceAt, [.bytes bs, .int off, .int len, .bytes other] =>
     .ok (optOrdering (bytesCompareSliceAt bs off len other)) w
+  | .push, [.bytes bs, .byte b] => .ok (.bytes (bs ++ [b])) w
   | .concat, [.bytes a, .bytes b] => .ok (.bytes (a ++ b)) w
   | .find, [.bytes bs, .bytes needle, .int fromIdx] =>
     if fromIdx < 0 then outside "Bytes.find with a negative index" w

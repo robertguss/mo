@@ -65,7 +65,7 @@
     X(FROM_F32_BE, "fromF32Be") X(FROM_F32_LE, "fromF32Le") \
     X(FROM_F64_BE, "fromF64Be") X(FROM_F64_LE, "fromF64Le") \
     X(F32_BE_AT, "f32BeAt") X(F32_LE_AT, "f32LeAt") \
-    X(F64_BE_AT, "f64BeAt") X(F64_LE_AT, "f64LeAt")
+    X(F64_BE_AT, "f64BeAt") X(F64_LE_AT, "f64LeAt") X(PUSH, "push")
 #define MO_CORE_UNICODE_OPS(X) \
     X(GRAPHEMES, "graphemes") X(DISPLAY_WIDTH, "displayWidth") X(NORMALIZE_NFC, "normalizeNfc") \
     X(LOWERCASE, "lowercase") X(UPPERCASE, "uppercase") X(LETTER, "letter") X(DIGIT, "digit")

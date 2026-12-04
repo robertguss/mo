@@ -1257,6 +1257,9 @@ def sqliteTy (ok : Ty) : Ty := .result ok .sqliteError
   passes program (eq (tOpt tInt)
     (prim (.bytes .i64BeAt) [.lit (.bytes [0, 0, 0, 0, 0, 0, 0, 0]), int 9223372036854775807])
     (none_ tInt)) &&
+  passes program (eq .bytes
+    (prim (.bytes .push) [.lit (.bytes [0x12]), .lit (.byte 0x34)])
+    (.lit (.bytes [0x12, 0x34]))) &&
   passes program (prim (.bytes .isEmpty) [.lit (.bytes [])]) &&
   passes program (not_ (prim (.bytes .isEmpty) [.lit (.bytes [0])])) &&
   passes program (eq (tOpt .ordering)
