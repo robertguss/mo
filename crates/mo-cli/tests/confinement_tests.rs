@@ -478,6 +478,7 @@ fn seatbelt_confines_command_and_sandbox_children() {
 
     assert!(mo_host::confine::can_confine());
     let folder = std::env::temp_dir().join(format!("mo-seatbelt-live-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&folder);
     let workspace = folder.join("work");
     fs::create_dir_all(&workspace).unwrap();
     fs::write(folder.join("private.txt"), "outside").unwrap();
@@ -488,11 +489,14 @@ fn seatbelt_confines_command_and_sandbox_children() {
 use Command
 fn main(console: Console, cmd: Command) : Result(Int, Command.CommandError)
   run = try cmd.allow_programs(["sh"]).run("sh", ["-c", "printf allowed > inside.txt && ! cat ../private.txt"], 5.seconds)
-  console.error("status=#{run.status} stderr=#{run.stderr}") if run.status != 0
+  if run.status != 0
+    console.error("status=#{run.status} stderr=#{run.stderr}")
+  end
   Ok(run.status)
 end
 "#,
-    ).unwrap();
+    )
+    .unwrap();
     let mo = env!("CARGO_BIN_EXE_mo");
     let command = Command::new(mo)
         .args(["run", "--root"])
@@ -515,7 +519,12 @@ end
         .arg(&program)
         .output()
         .unwrap();
-    assert!(sandbox.status.success(), "{:?}", sandbox.stderr);
+    assert!(
+        sandbox.status.success(),
+        "code={:?} stderr={}",
+        sandbox.status.code(),
+        String::from_utf8_lossy(&sandbox.stderr)
+    );
     fs::remove_dir_all(folder).unwrap();
 }
 
