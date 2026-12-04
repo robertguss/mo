@@ -109,6 +109,45 @@ impl WorkspaceCache {
             program,
         }
     }
+
+    pub(crate) fn analyze_with_specs(
+        &mut self,
+        entry: &[u8],
+        library: Option<&[u8]>,
+        overlay: &[(Vec<u8>, Vec<u8>)],
+    ) -> Analysis {
+        let fast = self.analyze(entry, library, overlay);
+        if !fast.diags.has_any()
+            && fast.program.as_ref().is_some_and(|program| {
+                program
+                    .modules
+                    .modules
+                    .iter()
+                    .filter(|m| !m.library)
+                    .any(|m| {
+                        let tree = &m.syntax.tree;
+                        (0..tree.node_count()).any(|id| {
+                            matches!(
+                                tree.node(mo_syntax::NodeId(id as u32)).kind,
+                                mo_syntax::SyntaxKind::Examples
+                                    | mo_syntax::SyntaxKind::Promise
+                                    | mo_syntax::SyntaxKind::Test
+                            )
+                        })
+                    })
+            })
+        {
+            let checked = analyze(entry, library, overlay);
+            if checked.program.is_some() {
+                return checked;
+            }
+            return Analysis {
+                diags: checked.diags,
+                ..fast
+            };
+        }
+        fast
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -120,8 +159,29 @@ enum Target {
 pub(crate) struct Hit {
     pub span: Span,
     pub ty: String,
+    pub type_id: Option<mo_check::TypeId>,
     pub definition: Option<Span>,
     target: Option<Target>,
+}
+
+impl Hit {
+    pub(crate) fn symbol(&self) -> Option<SymRef> {
+        match self.target {
+            Some(Target::Symbol(symbol)) => Some(symbol),
+            None | Some(Target::Local(_, _)) => None,
+        }
+    }
+
+    pub(crate) fn has_binding_named(&self, program: &CheckedProgram, name: &str) -> bool {
+        if let Some(Target::Local(owner, _)) = self.target {
+            return bodies(program)[owner]
+                .1
+                .bindings
+                .iter()
+                .any(|binding| binding.name == name);
+        }
+        false
+    }
 }
 
 fn bodies(program: &CheckedProgram) -> Vec<(ModuleId, &CheckedBody)> {
@@ -148,7 +208,7 @@ fn contains(span: Span, file: u32, offset: u32) -> bool {
     span.file == file && span.start <= offset && offset < span.end.max(span.start + 1)
 }
 
-fn type_text(program: &CheckedProgram, ty: mo_check::TypeId) -> String {
+pub(crate) fn type_text(program: &CheckedProgram, ty: mo_check::TypeId) -> String {
     let mut out = String::new();
     format_source_type(program, ty, &mut out);
     out
@@ -168,6 +228,7 @@ pub(crate) fn hit_at(analysis: &Analysis, file: u32, offset: u32) -> Option<Hit>
         if contains(span, file, offset) && best.as_ref().is_none_or(|b| span.len() < b.span.len()) {
             best = Some(Hit {
                 span,
+                type_id: ty,
                 ty: ty.map(|t| type_text(program, t)).unwrap_or_default(),
                 definition: target.map(|t| target_definition(program, t)),
                 target,

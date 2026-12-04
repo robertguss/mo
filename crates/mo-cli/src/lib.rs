@@ -16,6 +16,7 @@ pub mod execute;
 pub mod fix;
 pub mod format;
 pub mod fs_util;
+mod ide;
 pub mod identity;
 pub mod index;
 pub mod install;

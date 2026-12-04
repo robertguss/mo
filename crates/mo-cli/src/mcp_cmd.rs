@@ -6,15 +6,20 @@ use mo_base::{SourceMap, Span};
 use mo_service::JsonValue;
 use mo_service::binary::push_json_string;
 
-use crate::analysis::{analyze, file_index, hit_at, references};
-use crate::cli::Cli;
+use crate::analysis::{Analysis, WorkspaceCache, file_index, hit_at, references};
+use crate::cli::{Cli, Command};
 use crate::fs_util::bytes_to_path;
+use crate::ide::rename_spans;
+use crate::index::render_program_index;
 use crate::jsonrpc::{arg_string, arg_u64, serve_mcp};
+use crate::render::{write_diagnostics, write_version};
 
 const INSTRUCTIONS: &str = "Tools over the Mo compiler. Records are the newline-delimited JSON of \
 `mo <command> --json`; lines and columns are 1-based. Read `mo guide` for the language.";
 
-const POSITION: &str = "\"file\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\"},\"column\":{\"type\":\"integer\"},\"entry\":{\"type\":\"string\",\"description\":\"program entry file when it is not `file`\"}},\"required\":[\"file\",\"line\",\"column\"]}}";
+const POSITION: &str = "\"file\":{\"type\":\"string\"},\"line\":{\"type\":\"integer\"},\"column\":{\"type\":\"integer\"},\"entry\":{\"type\":\"string\",\"description\":\"program entry file when it is not `file`\"},\"text\":{\"type\":\"string\",\"description\":\"Unsaved source for file\"}},\"required\":[\"file\",\"line\",\"column\"]}}";
+
+const OVERLAY: &str = r#","entry":{"type":"string"},"text":{"type":"string","description":"Unsaved source for file"}"#;
 
 fn tools_list() -> String {
     let file_tool = |name: &str, description: &str, extra: &str| {
@@ -31,7 +36,7 @@ fn tools_list() -> String {
         file_tool(
             "mo_check",
             "Check a program; returns diagnostic records",
-            "",
+            OVERLAY,
         ),
         file_tool(
             "mo_test",
@@ -46,7 +51,7 @@ fn tools_list() -> String {
         file_tool(
             "mo_symbols",
             "Index a program: modules, types, functions, call edges and specs; returns diagnostic records on check failure",
-            "",
+            OVERLAY,
         ),
         file_tool(
             "mo_diff",
@@ -61,6 +66,19 @@ fn tools_list() -> String {
         position_tool(
             "mo_type_at",
             "Type of the expression at a position, and where what it names is defined",
+        ),
+        position_tool("mo_hover", "Read the type at a source position"),
+        position_tool(
+            "mo_definition",
+            "Locate the definition at a source position",
+        ),
+        file_tool(
+            "mo_diagnostics",
+            "Check an in-progress source file",
+            OVERLAY,
+        ),
+        String::from(
+            r#"{"name":"mo_rename","description":"Compute edits to rename a symbol","inputSchema":{"type":"object","properties":{"file":{"type":"string"},"entry":{"type":"string"},"line":{"type":"integer"},"column":{"type":"integer"},"newName":{"type":"string"}},"required":["file","line","column","newName"]}}"#,
         ),
         position_tool(
             "mo_references",
@@ -119,7 +137,21 @@ fn offset_at(sources: &SourceMap, file: u32, line: u32, column: u32) -> Option<u
     Some(span.start + before as u32)
 }
 
-fn position_tool(library: Option<&[u8]>, name: &str, args: Option<&JsonValue>) -> (String, bool) {
+fn overlay(args: Option<&JsonValue>, file: &str) -> Option<(Vec<u8>, Vec<u8>)> {
+    let text = arg_string(args, "text")?;
+    let path = std::fs::canonicalize(file).unwrap_or_else(|_| file.into());
+    Some((
+        path.as_os_str().as_encoded_bytes().to_vec(),
+        text.into_bytes(),
+    ))
+}
+
+fn position_tool(
+    cache: &mut WorkspaceCache,
+    library: Option<&[u8]>,
+    name: &str,
+    args: Option<&JsonValue>,
+) -> (String, bool) {
     let (Some(file), Some(line), Some(column)) = (
         arg_string(args, "file"),
         arg_u64(args, "line"),
@@ -131,10 +163,15 @@ fn position_tool(library: Option<&[u8]>, name: &str, args: Option<&JsonValue>) -
         );
     };
     let entry = arg_string(args, "entry").unwrap_or_else(|| file.clone());
-    let analysis = analyze(entry.as_bytes(), library, &[]);
+    let overlay = overlay(args, &file);
+    let analysis = if name == "mo_references" || name == "mo_rename" {
+        cache.analyze_with_specs(entry.as_bytes(), library, overlay.as_slice())
+    } else {
+        cache.analyze(entry.as_bytes(), library, overlay.as_slice())
+    };
     if analysis.program.is_none() {
         return (
-            "the program has errors; run mo_check and fix them first".to_string(),
+            "no module could be analyzed; run mo_check for diagnostics".to_string(),
             true,
         );
     }
@@ -149,7 +186,26 @@ fn position_tool(library: Option<&[u8]>, name: &str, args: Option<&JsonValue>) -
         return ("nothing is named at this position".to_string(), true);
     };
     let mut out = String::new();
-    if name == "mo_references" {
+    if name == "mo_rename" {
+        let Some(name) = arg_string(args, "newName") else {
+            return ("missing required argument: newName".to_string(), true);
+        };
+        let Some(edits) = rename_spans(&analysis, &hit, &name) else {
+            return ("cannot rename this symbol to that name".to_string(), true);
+        };
+        out.push_str(r#"{"edits":["#);
+        for (i, span) in edits.into_iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(r#"{"span":"#);
+            push_span(&mut out, &analysis.sources, span);
+            out.push_str(r#","newText":"#);
+            push_json_string(&mut out, &name);
+            out.push('}');
+        }
+        out.push_str("]}");
+    } else if name == "mo_references" {
         out.push_str("{\"references\":[");
         for (i, span) in references(&analysis, &hit).into_iter().enumerate() {
             if i > 0 {
@@ -173,22 +229,44 @@ fn position_tool(library: Option<&[u8]>, name: &str, args: Option<&JsonValue>) -
     (out, false)
 }
 
-fn call_tool(library: Option<&[u8]>, name: &str, args: Option<&JsonValue>) -> (String, bool) {
-    if matches!(name, "mo_type_at" | "mo_references") {
-        return position_tool(library, name, args);
+fn call_tool(
+    cache: &mut WorkspaceCache,
+    library: Option<&[u8]>,
+    name: &str,
+    args: Option<&JsonValue>,
+) -> (String, bool) {
+    if matches!(
+        name,
+        "mo_type_at" | "mo_references" | "mo_hover" | "mo_definition" | "mo_rename"
+    ) {
+        return position_tool(cache, library, name, args);
     }
     let Some(file) = arg_string(args, "file") else {
         return ("missing required argument: file".to_string(), true);
     };
     let extra = |key: &str| arg_string(args, key);
     match name {
-        "mo_check" => run_mo(library, &["check", "--json", &file]),
+        "mo_check" | "mo_diagnostics" | "mo_symbols" => {
+            let entry = arg_string(args, "entry").unwrap_or_else(|| file.clone());
+            let overlay = overlay(args, &file);
+            let mut analysis = if name == "mo_symbols" {
+                cache.analyze_with_specs(entry.as_bytes(), library, overlay.as_slice())
+            } else {
+                cache.analyze(entry.as_bytes(), library, overlay.as_slice())
+            };
+            if name == "mo_symbols"
+                && !analysis.diags.has_any()
+                && let Some(program) = &analysis.program
+            {
+                return (render_program_index(program, &analysis.sources), false);
+            }
+            (diagnostic_records(&mut analysis), false)
+        }
         "mo_test" => match extra("only") {
             Some(only) => run_mo(library, &["test", "--json", "--only", &only, &file]),
             None => run_mo(library, &["test", "--json", &file]),
         },
         "mo_fix" => run_mo(library, &["fix", &file]),
-        "mo_symbols" => run_mo(library, &["check", "--emit=symbols", "--json", &file]),
         "mo_diff" => match extra("old") {
             Some(old) => run_mo(library, &["diff", "--json", &old, &file]),
             None => run_mo(library, &["diff", "--json", &file]),
@@ -201,13 +279,29 @@ fn call_tool(library: Option<&[u8]>, name: &str, args: Option<&JsonValue>) -> (S
     }
 }
 
+fn diagnostic_records(analysis: &mut Analysis) -> String {
+    let mut out = Vec::new();
+    let _ = write_version(&mut out, Command::Check);
+    let _ = write_diagnostics(
+        &mut out,
+        &mut std::io::sink(),
+        true,
+        Command::Check,
+        &analysis.sources,
+        &mut analysis.diags,
+        None,
+    );
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 pub fn run_mcp(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
     let library = cli.library.as_deref();
+    let mut cache = WorkspaceCache::default();
     serve_mcp(
         "mo",
         Some(INSTRUCTIONS),
         &tools_list(),
-        &mut |name, args| call_tool(library, name, args),
+        &mut |name, args| call_tool(&mut cache, library, name, args),
         output,
         errors,
     )

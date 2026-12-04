@@ -11,3 +11,7 @@ languages = ["languages/mo"]
 repository = "https://github.com/robertguss/mo"
 rev = "main"
 path = "editors/tree-sitter-mo"
+
+[language_servers.mo]
+name = "Mo Language Server"
+languages = ["Mo"]

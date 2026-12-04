@@ -402,3 +402,79 @@ fn lsp_offers_compiler_fixes_and_survives_an_example_that_never_ends() -> Result
     );
     editor.finish()
 }
+
+#[test]
+fn lsp_completes_and_renames_in_a_broken_workspace() -> Result<(), Box<dyn Error>> {
+    let dir = temp_dir("lsp-complete")?;
+    let file = dir.join("main.mo");
+    let helper = dir.join("helper.mo");
+    fs::write(
+        &helper,
+        "module Helper\nexpose add\nfn add(x: Int, y: Int) : Int\n  x + y\nend\n",
+    )?;
+    let text = "module Main\nuse Helper\nstruct User\n  age: Int\nend\nfn answer(user: User) : Int\n  result = Helper.add(user.age, 2)\n  result\nend\n";
+    fs::write(&file, text)?;
+    let mut editor = Editor::start()?;
+    editor.open(&file, text)?;
+    let broken = text.replace("  result\nend\n", "  user.\n  Helper.add(result,\n");
+    assert!(
+        editor
+            .change(&file, &broken)?
+            .contains("expected a member after .")
+    );
+    let completion = editor.at("textDocument/completion", &file, 7, 7)?;
+    assert!(completion.contains(r#""label":"age""#), "{completion}");
+    let signature = editor.at("textDocument/signatureHelp", &file, 8, 20)?;
+    assert!(
+        signature.contains(r#""activeParameter":1"#) && signature.contains("add(x: Int, y: Int)"),
+        "{signature}"
+    );
+    let uri = format!("file://{}", file.display());
+    let symbols = editor.request(
+        "textDocument/documentSymbol",
+        &format!(r#"{{"textDocument":{{"uri":{}}}}}"#, json_text(&uri)),
+    )?;
+    assert!(symbols.contains(r#""name":"answer""#), "{symbols}");
+    let workspace = editor.request("workspace/symbol", r#"{"query":"add"}"#)?;
+    assert!(workspace.contains(r#""name":"add""#), "{workspace}");
+    let prepared = editor.at("textDocument/prepareRename", &file, 6, 19)?;
+    assert!(!prepared.contains(r#""result":null"#), "{prepared}");
+    let renamed = editor.request("textDocument/rename", &format!(
+        r#"{{"textDocument":{{"uri":{}}},"position":{{"line":6,"character":19}},"newName":"sum"}}"#,
+        json_text(&uri)
+    ))?;
+    for expected in ["main.mo", "helper.mo", r#""newText":"sum""#] {
+        assert!(renamed.contains(expected), "{renamed}");
+    }
+    editor.finish()
+}
+
+#[test]
+fn mcp_renames_without_writing_and_keeps_partial_types() -> Result<(), Box<dyn Error>> {
+    let dir = temp_dir("mcp-rename")?;
+    let file = dir.join("main.mo");
+    let text =
+        "module Main\nfn first(x: Int) : Int\n  x\nend\nfn second() : Int\n  first(1)\nend\n";
+    fs::write(&file, text)?;
+    let path = json_text(&file.to_string_lossy());
+    let mut child = mo("mcp")?;
+    let mut stdin = child.stdin.take().ok_or("stdin")?;
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"mo_rename","arguments":{{"file":{path},"line":2,"column":5,"newName":"identity"}}}}}}"#
+    )?;
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"mo_symbols","arguments":{{"file":{path}}}}}}}"#
+    )?;
+    drop(stdin);
+    let stdout = String::from_utf8(child.wait_with_output()?.stdout)?;
+    assert_eq!(
+        stdout.matches(r#"\"newText\":\"identity\""#).count(),
+        2,
+        "{stdout}"
+    );
+    assert!(stdout.contains(r#"\"schema_version\":1"#), "{stdout}");
+    assert_eq!(fs::read_to_string(file)?, text);
+    Ok(())
+}
