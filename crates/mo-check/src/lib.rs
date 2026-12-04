@@ -49,8 +49,8 @@ use mo_base::{DiagBag, SourceMap};
 
 pub use abilities::{
     AbilityArena, AbilityCache, AbilityContext, AbilityFailure, AbilityImplementation,
-    AbilityImplementationKind, SourceAbility, TypeArgument, check_signature_abilities,
-    snake_case_name,
+    AbilityImplementationKind, AbilityRef, ParamConstraints, SourceAbility, TypeArgument,
+    UserAbilityMethodProof, check_signature_abilities, snake_case_name,
 };
 pub use captures::{check_capture_arguments, check_service_purity};
 pub use checked::{
@@ -61,8 +61,9 @@ pub use checked::{
     CheckedConstant, CheckedEntry, CheckedEntryResult, CheckedExpression, CheckedFunction,
     CheckedLambda, CheckedMatch, CheckedOr, CheckedPattern, CheckedPatternKind, CheckedPatternPart,
     CheckedProgram, CheckedService, CheckedServicePromise, CheckedServiceTimer, CheckedServiceTool,
-    CheckedSpec, CheckedSpecKind, CheckedTry, ConstructorRef, InferredBody, InferredExpression,
-    PurityRule, QueryEntryStatus, QueryInput, ServiceReply, SpecText,
+    CheckedSpec, CheckedSpecKind, CheckedTry, ConstructorRef, DeferredCapabilityCapture,
+    InferredBody, InferredExpression, PurityRule, QueryEntryStatus, QueryInput, ScopedLambdaArg,
+    ServiceReply, SpecText,
 };
 pub use embedded::{
     DEFAULT_EMBEDDED_LIBRARY, EmbeddedLibrary, EmbeddedSource, default_embedded_library,
@@ -99,9 +100,10 @@ pub use services::{
     check_query_entry_for_actor, find_durable_actor,
 };
 pub use signatures::{
-    DataSignature, FieldSignature, FunctionSignature, ImportUsage, NativeSignature,
-    NominalSignature, Signatures, check_data_recursion, json_type, prepare_available_signatures,
-    prepare_signatures, resolve_expression_type, resolve_expression_type_in, resolve_service_type,
+    AbilityMethodSignature, AbilitySignature, DataSignature, FieldSignature, FunctionSignature,
+    ImportUsage, NativeSignature, NominalSignature, Signatures, check_data_recursion, json_type,
+    prepare_available_signatures, prepare_signatures, resolve_expression_type,
+    resolve_expression_type_in, resolve_service_type,
 };
 pub use types::{
     BUILTIN_CASES, BUILTIN_TYPES, BuiltinCase, CAPABILITY_NAMES, SourceType, SourceTypeKind,

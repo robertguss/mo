@@ -377,12 +377,20 @@ impl<'a> Dependencies<'a> {
         {
             return false;
         }
+        for um in &imp.user_methods {
+            if let Some(target) = self.function_vertex(um.function)
+                && !self.add_edge(from, target, span)
+            {
+                return false;
+            }
+        }
         if imp.kind == AbilityImplementationKind::Parameter
             && !trusted
-            && matches!(
-                imp.ability,
-                SourceAbility::Text | SourceAbility::Order | SourceAbility::Json
-            )
+            && (imp.user_ability.is_some()
+                || matches!(
+                    imp.ability,
+                    SourceAbility::Text | SourceAbility::Order | SourceAbility::Json
+                ))
         {
             self.vertices[from].unknown = true;
             self.vertices[from].span = span;
@@ -400,6 +408,13 @@ impl<'a> Dependencies<'a> {
         for &part in &imp.decode_parts {
             if !self.proof_edges(from, part, span, depth + 1) {
                 return false;
+            }
+        }
+        for um in &imp.user_methods {
+            for &part in &um.parts {
+                if !self.proof_edges(from, part, span, depth + 1) {
+                    return false;
+                }
             }
         }
         true
@@ -523,13 +538,15 @@ impl<'a> Dependencies<'a> {
                 }
             }
             for abil in &row.abilities {
-                let imp_ability = self.abilities.get(abil.implementation).ability;
+                let imp = self.abilities.get(abil.implementation);
+                let imp_ability = imp.ability;
                 if (abil.operand.is_some()
                     || (library_call
-                        && matches!(
-                            imp_ability,
-                            SourceAbility::Text | SourceAbility::Order | SourceAbility::Json
-                        )))
+                        && (imp.user_ability.is_some()
+                            || matches!(
+                                imp_ability,
+                                SourceAbility::Text | SourceAbility::Order | SourceAbility::Json
+                            ))))
                     && !self.proof_edges(from, abil.implementation, span, 0)
                 {
                     return false;

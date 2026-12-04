@@ -233,6 +233,7 @@ static const struct {
     {"status", SOFT_STATUS},
     {"tool", SOFT_TOOL},
     {"durable", SOFT_DURABLE},
+    {"ability", SOFT_ABILITY},
     {"as", SOFT_AS},
 };
 

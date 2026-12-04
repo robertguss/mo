@@ -3,22 +3,25 @@
 //! column validation, `try` error-wrapper resolution, and normalized `CheckedPattern` building
 //! (`src/check/infer-finish.c` parity).
 
+use std::collections::HashMap;
+
 use mo_base::Label;
 use mo_def::ErrorCode;
+use mo_def::limits::MO_LIMIT_TYPE_PARAMETERS;
 use mo_syntax::{NodeId, SyntaxKind, TokenKind};
 
-use crate::abilities::{SourceAbility, TypeArgument};
+use crate::abilities::{ParamConstraints, SourceAbility, TypeArgument};
 use crate::checked::{
-    CheckedAbilityUse, CheckedPattern, CheckedPatternKind, CheckedPatternPart, ConstructorRef,
-    InferredExpression,
+    CheckedAbilityUse, CheckedOr, CheckedPattern, CheckedPatternKind, CheckedPatternPart,
+    ConstructorRef, InferredExpression, ScopedLambdaArg,
 };
 use crate::ids::{
     CheckedBindingId, CheckedExprId, CheckedPatternId, DataSigId, ProofId, SymRef, TypeId,
 };
 use crate::patterns::{CoverageOutcome, KEY_BYTE_BASE, patterns_cover};
 use crate::types::{
-    SourceType, SourceTypeKind, TypeOwner, builtin_case_by_key, builtin_case_by_text,
-    builtin_case_by_type, is_capability_name,
+    SourceTypeKind, TypeOwner, builtin_case_by_key, builtin_case_by_text, builtin_case_by_type,
+    is_capability_name,
 };
 
 use super::{
@@ -197,10 +200,13 @@ impl<'a> InferState<'a> {
         if ty.owner != TypeOwner::Source(owner_sym) {
             return false;
         }
-        let Some(letter) = ty.param_letter() else {
+        let Some(slot) = ty.param_slot() else {
             return false;
         };
-        (self.enclosing.requirements[letter] & SourceAbility::Number.bit()) != 0
+        self.enclosing
+            .requirements
+            .get(slot)
+            .is_some_and(|r| r.has_builtin(SourceAbility::Number))
     }
 
     fn check_literal_range(&mut self, note_id: NoteId) -> bool {
@@ -320,17 +326,21 @@ impl<'a> InferState<'a> {
                         (
                             ce.symbol,
                             ce.function_type,
-                            ce.requirements,
+                            ce.type_parameters.clone(),
+                            ce.requirements.clone(),
                             ce.parameters.clone(),
+                            ce.user_ability,
                             ce.json_decode,
                         )
                     };
                     let ge = &mut self.emitted[ng.index()];
                     ge.symbol = copied.0;
                     ge.function_type = copied.1;
-                    ge.requirements = copied.2;
-                    ge.parameters = copied.3;
-                    ge.json_decode = copied.4;
+                    ge.type_parameters = copied.2;
+                    ge.requirements = copied.3;
+                    ge.parameters = copied.4;
+                    ge.user_ability = copied.5;
+                    ge.json_decode = copied.6;
                 }
             }
             if self.partial
@@ -452,14 +462,14 @@ impl<'a> InferState<'a> {
             return true;
         }
         if kind == SourceTypeKind::Parameter {
-            let letter = (name.as_bytes()[0] - b'A') as usize;
-            debug_assert!(letter < 26);
+            let slot = self.signatures.types.get(ty_id).param_slot().unwrap_or(0);
             let is_number = owner
                 .as_source()
                 .and_then(|s| self.signatures.function_signature_by_symbol(s))
-                .is_some_and(|(_, f)| (f.requirements[letter] & SourceAbility::Number.bit()) != 0);
+                .and_then(|(_, f)| f.requirements.get(slot))
+                .is_some_and(|r| r.has_builtin(SourceAbility::Number));
             if !is_number {
-                *unknown |= 1u32 << letter;
+                *unknown |= 1u32 << slot;
             }
             return true;
         }
@@ -567,9 +577,87 @@ impl<'a> InferState<'a> {
         true
     }
 
+    fn compute_scoped_lambda_calls(&self) -> Vec<Option<ScopedLambdaArg>> {
+        let mut out = vec![None; self.lambdas.len()];
+        if self.lambdas.is_empty() || !self.checked {
+            return out;
+        }
+        let mut parent_of: HashMap<NoteId, (NoteId, usize)> = HashMap::new();
+        let mut lam_notes: Vec<Option<NoteId>> = vec![None; self.lambdas.len()];
+        for nid in self.iter_notes() {
+            let Some(gid) = self.notes[nid.index()].graph else {
+                continue;
+            };
+            let g = &self.emitted[gid.index()];
+            if let Some(lid) = g.lambda {
+                lam_notes[lid.index()] = Some(nid);
+            }
+            for (slot, &op_opt) in g.operands.iter().enumerate() {
+                if let Some(op_nid) = op_opt {
+                    parent_of.insert(op_nid, (nid, slot));
+                }
+            }
+        }
+        for (lam_idx, start_opt) in lam_notes.into_iter().enumerate() {
+            let Some(mut cur) = start_opt else {
+                continue;
+            };
+            let found = loop {
+                let Some(&(pnote, slot)) = parent_of.get(&cur) else {
+                    break None;
+                };
+                let psyn = self.notes[pnote.index()].syntax;
+                if psyn.is_some_and(|s| self.node(s).kind == SyntaxKind::Group) {
+                    cur = pnote;
+                    continue;
+                }
+                let Some(pgid) = self.notes[pnote.index()].graph else {
+                    break None;
+                };
+                let pg = &self.emitted[pgid.index()];
+                let is_direct_fn = pg.operation == TokenKind::Eof
+                    && pg.lambda.is_none()
+                    && pg.match_emitted.is_none()
+                    && pg.try_result.is_none()
+                    && pg.or_kind == CheckedOr::Absent
+                    && pg.field.is_none()
+                    && pg.service.is_none()
+                    && !pg.assignment
+                    && pg.user_ability.is_none()
+                    && (pg
+                        .symbol
+                        .is_some_and(|s| self.interfaces.symbol(s).decl_kind == SyntaxKind::Fn)
+                        || pg.native.as_deref().is_some_and(|n| n.contains('.')));
+                if !is_direct_fn {
+                    break None;
+                }
+                let param_index = if pg.receiver_slot == Some(0) {
+                    Some(slot as u32)
+                } else if slot >= 1 {
+                    Some((slot - 1) as u32)
+                } else {
+                    None
+                };
+                let Some(param_index) = param_index else {
+                    break None;
+                };
+                break Some(ScopedLambdaArg {
+                    callee_symbol: pg.symbol,
+                    callee_native: pg.native.clone(),
+                    param_index,
+                });
+            };
+            out[lam_idx] = found;
+        }
+        out
+    }
+
     pub(crate) fn finish_captures(&mut self) -> bool {
+        let scoped_calls = self.compute_scoped_lambda_calls();
         let lam_count = self.lambdas.len();
         for lam_idx in (0..lam_count).rev() {
+            let scoped_call = scoped_calls[lam_idx].clone();
+            self.lambdas[lam_idx].scoped_call = scoped_call.clone();
             let cap_count = self.lambdas[lam_idx].captures.len();
             for cap_idx in 0..cap_count {
                 let cap = self.lambdas[lam_idx].captures[cap_idx];
@@ -596,18 +684,33 @@ impl<'a> InferState<'a> {
                 }
                 if capability {
                     let prev_span = self.locals[cap.local.index()].name.span(self.tree());
-                    let _ = self.problem(
-                        ErrorCode::CapabilityCapture,
-                        cap.use_span,
-                        "an anonymous function can't capture a capability",
-                        Some(
-                            "Anonymous functions can't capture capabilities, or values holding \
-                             them (reference 11.4).",
-                        ),
-                        Some(prev_span),
-                    );
+                    if self.checked && scoped_call.is_some() {
+                        self.lambdas[lam_idx].cap_captures.push((
+                            cap.local,
+                            cap.use_span,
+                            prev_span,
+                        ));
+                        if !self.capture_assignment(lam_idx, cap_idx) && self.fatal {
+                            return false;
+                        }
+                    } else {
+                        let _ = self.problem(
+                            ErrorCode::CapabilityCapture,
+                            cap.use_span,
+                            "an anonymous function can't capture a capability",
+                            Some(
+                                "Anonymous functions can't capture capabilities, or values holding \
+                                 them (reference 11.4).",
+                            ),
+                            Some(prev_span),
+                        );
+                    }
                 } else {
-                    self.capture_free |= unknown;
+                    if self.checked && scoped_call.is_some() {
+                        self.lambdas[lam_idx].generic_captures |= unknown;
+                    } else {
+                        self.capture_free |= unknown;
+                    }
                     if !self.capture_assignment(lam_idx, cap_idx) && self.fatal {
                         return false;
                     }
@@ -710,8 +813,8 @@ impl<'a> InferState<'a> {
                     span,
                     "a choice arm is a catch-all",
                     Some(
-                        "A whole arm over a choice type can't be _ or a name; list the cases \
-                         (reference 7.2).",
+                        "A whole arm over a choice type can't be _ or a name; list the cases or \
+                         end with else: (reference 7.2).",
                     ),
                 );
                 continue;
@@ -732,8 +835,25 @@ impl<'a> InferState<'a> {
             self.signatures.work = program_work;
             match outcome {
                 CoverageOutcome::LimitFailed => return false,
-                CoverageOutcome::Exhaustive => {}
+                CoverageOutcome::Exhaustive => {
+                    if let Some(else_nid) = check.else_arm {
+                        let span = self.node(else_nid).span;
+                        self.type_label = Some("already covered by earlier arms".to_string());
+                        self.defer(
+                            ErrorCode::PatternFields,
+                            span,
+                            "else arm is unreachable",
+                            Some(
+                                "Earlier arms already cover every possible value, so else: can \
+                                 never run (reference 7.2).",
+                            ),
+                        );
+                    }
+                }
                 CoverageOutcome::Missing(missing) => {
+                    if check.else_arm.is_some() {
+                        continue;
+                    }
                     if !self.charge_arena(8192, 1) {
                         return true;
                     }
@@ -968,15 +1088,15 @@ impl<'a> InferState<'a> {
         };
         let data_args = self.signatures.types.get(data_ty).arguments.clone();
         let actual_args = self.signatures.types.get(actual).arguments.clone();
-        let mut parameters = [None; 26];
+        let mut parameters = [None; MO_LIMIT_TYPE_PARAMETERS as usize];
         for (i, &act_arg) in actual_args.iter().enumerate() {
-            let letter = self
+            let slot = self
                 .signatures
                 .types
                 .get(data_args[i])
-                .param_letter()
+                .param_slot()
                 .unwrap_or(0);
-            parameters[letter] = Some(self.annotation(act_arg, None, 0)?);
+            parameters[slot] = Some(self.annotation(act_arg, None, 0)?);
         }
         let term = self.annotation(field_ty, Some(&mut parameters), 0)?;
         self.finish_type(term, 0)
@@ -1121,70 +1241,54 @@ impl<'a> InferState<'a> {
     }
 
     pub(crate) fn finish_function_use(&mut self, gid: EmittedId) -> bool {
-        let Some(fn_ty_id) = self.emitted[gid.index()].function_type else {
+        if self.emitted[gid.index()].function_type.is_none() {
             return true;
-        };
-        let (params_mask, reqs, param_terms, sym_opt) = {
+        }
+        let (type_parameters, reqs, param_terms, sym_opt) = {
             let g = &self.emitted[gid.index()];
             (
-                self.signatures.types.get(fn_ty_id).parameters,
-                g.requirements,
+                g.type_parameters.clone(),
+                g.requirements.clone(),
                 g.parameters.clone(),
                 g.symbol,
             )
         };
-        let count = params_mask.count_ones() as usize;
-        let mut proof_count = 0usize;
-        for r in reqs {
-            proof_count += (r & 0x3f).count_ones() as usize;
-        }
+        let count = type_parameters.len();
+        let proof_count: usize = reqs.iter().map(ParamConstraints::proof_count).sum();
         if !self.charge_arena(count, 16) || !self.charge_arena(proof_count, 24) {
             return false;
         }
         let mut arguments = Vec::with_capacity(count);
         let mut proofs = Vec::with_capacity(proof_count);
-        let mut at = 0usize;
-        for (i, &req_mask) in reqs.iter().enumerate() {
-            let bit = 1u32 << i;
-            if (params_mask & bit) == 0 {
-                continue;
-            }
-            let Some(actual) = self.finish_type(param_terms[at], 0) else {
+        for (i, &param_type) in type_parameters.iter().enumerate() {
+            let Some(actual) = self.finish_type(param_terms[i], 0) else {
                 return false;
-            };
-            let param_type = match self.parameter_type(fn_ty_id, bit) {
-                Some(pt) => pt,
-                None => {
-                    // Phantom parameter (e.g. `Json.schema[T]()`).
-                    if !self.charge_arena(1, SIZEOF_SOURCE_TYPE) {
-                        return false;
-                    }
-                    let pname = char::from(b'A' + (i as u8)).to_string();
-                    let owner = match sym_opt {
-                        Some(s) => TypeOwner::Source(s),
-                        None => TypeOwner::None,
-                    };
-                    self.signatures.types.alloc_override(SourceType {
-                        kind: SourceTypeKind::Parameter,
-                        name: pname,
-                        module: sym_opt.map(|s| s.module),
-                        owner,
-                        arguments: Vec::new(),
-                        height: 0,
-                        parameters: bit,
-                    })
-                }
             };
             arguments.push(TypeArgument {
                 parameter: param_type,
                 ty: actual,
             });
-            at += 1;
+            let Some(req) = reqs.get(i) else {
+                continue;
+            };
             for ability in SourceAbility::ALL {
-                if (req_mask & ability.bit()) == 0 {
+                if !req.has_builtin(ability) {
                     continue;
                 }
                 let imp = match self.prove_ability(actual, ability) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        return self.problem(err.code, self.span, err.message, err.reason, None);
+                    }
+                };
+                proofs.push(CheckedAbilityUse {
+                    operand: None,
+                    implementation: imp,
+                    parameter: Some(param_type),
+                });
+            }
+            for &ab_sym in &req.users {
+                let imp = match self.prove_user_ability(actual, ab_sym) {
                     Ok(p) => p,
                     Err(err) => {
                         return self.problem(err.code, self.span, err.message, err.reason, None);

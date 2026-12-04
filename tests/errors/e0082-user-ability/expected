@@ -1,0 +1,7 @@
+error E0082: summarize doesn't have the right signature for ability Summary  tests/errors/e0082-user-ability/main.mo:20:7
+
+  20 |   _ = show(Item(x: 1))
+     |       ^^^^ summarize doesn't have the right signature for ability Summary
+
+Implement each method of an ability with its exact parameter and return types (reference 9.2).
+

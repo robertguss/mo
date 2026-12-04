@@ -4,12 +4,15 @@
 
 use std::collections::VecDeque;
 
-use mo_base::{DiagBag, Diagnostic, SourceMap, Span};
-use mo_def::limits::{MO_LIMIT_NESTING_DEPTH, MO_LIMIT_PARAMETERS, MO_LIMIT_PROGRAM_CHECK_WORK};
+use mo_base::{DiagBag, Diagnostic, Label, SourceMap, Span};
+use mo_def::limits::{
+    MO_LIMIT_NESTING_DEPTH, MO_LIMIT_PARAMETERS, MO_LIMIT_PROGRAM_CHECK_WORK,
+    MO_LIMIT_SOURCE_TYPE_DEPTH, MO_LIMIT_TYPE_PARAMETERS,
+};
 use mo_def::{ErrorCode, HOSTOPS, PRIMS};
 use mo_syntax::{DURATION_UNITS, NodeId, SyntaxKind, SyntaxTree, TokenKind, parse_module};
 
-use crate::abilities::SourceAbility;
+use crate::abilities::{AbilityRef, ParamConstraints, SourceAbility};
 use crate::ids::{DataSigId, FuncSigId, ModuleId, NativeSigId, NominalId, SymRef, TypeId};
 use crate::load::ModuleSet;
 use crate::modules::{ModuleInterfaces, ModuleScope};
@@ -113,8 +116,10 @@ pub struct FunctionSignature {
     pub function: SymRef,
     /// Function type (`SourceTypeKind::Function`), or `None` when recovery discarded an invalid signature.
     pub ty: Option<TypeId>,
-    /// Per-parameter (`'A'..='Z'`) required ability bitmask.
-    pub requirements: [u8; 26],
+    /// Type parameters in declaration (or left-to-right first-mention) slot order `0..32`.
+    pub type_parameters: Vec<TypeId>,
+    /// Per-parameter slot required ability constraints.
+    pub requirements: Vec<ParamConstraints>,
 }
 
 /// Prepared signature of one native primitive or host capability operation
@@ -125,8 +130,28 @@ pub struct NativeSignature {
     pub name: String,
     pub qualified: String,
     pub ty: TypeId,
-    pub requirements: [u8; 26],
+    pub type_parameters: Vec<TypeId>,
+    pub requirements: Vec<ParamConstraints>,
+    pub non_escaping_params: u32,
     pub spec_only: bool,
+}
+
+/// Prepared signature of one method declared inside an `ability ... end` block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AbilityMethodSignature {
+    pub name: String,
+    pub span: Span,
+    pub ty: TypeId,
+    pub params: Vec<TypeId>,
+    pub ret_ty: TypeId,
+}
+
+/// Prepared signature of a static user-defined `ability` (`SymRef`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AbilitySignature {
+    pub symbol: SymRef,
+    pub self_ty: TypeId,
+    pub methods: Vec<AbilityMethodSignature>,
 }
 
 /// All prepared signatures and interned types for a program (`struct mo_signatures`).
@@ -139,6 +164,8 @@ pub struct Signatures {
     pub data: Vec<DataSignature>,
     /// Sorted by `symbol` (`SymRef`).
     pub nominals: Vec<NominalSignature>,
+    /// Sorted by `symbol` (`SymRef`).
+    pub abilities: Vec<AbilitySignature>,
     /// Sorted by `(customizer_target_owner, function_name)`.
     pub customizers: Vec<FuncSigId>,
     /// All native signatures (`PRIMS`, `HOSTOPS`, `Sqlite.in_memory`, singular duration aliases).
@@ -152,6 +179,18 @@ pub struct Signatures {
 }
 
 impl Signatures {
+    /// Binary search for an ability signature by its declaring `SymRef`.
+    #[must_use]
+    pub fn ability_signature_by_symbol(
+        &self,
+        symbol: SymRef,
+    ) -> Option<(usize, &AbilitySignature)> {
+        self.abilities
+            .binary_search_by_key(&symbol, |a| a.symbol)
+            .ok()
+            .map(|idx| (idx, &self.abilities[idx]))
+    }
+
     /// Credits the import route selected by name/type lookup (`mo_use_import`).
     /// Returns `false` when the shared program work budget is exhausted.
     #[must_use]
@@ -439,7 +478,9 @@ struct Preparation<'a, 'd> {
     interfaces: &'a ModuleInterfaces,
     diags: &'d mut DiagBag,
     owner: ResolveOwner,
-    parameters: [Option<TypeId>; 26],
+    parameters: Vec<(Vec<u8>, TypeId)>,
+    explicit_fn_params: bool,
+    self_param: Option<TypeId>,
     signatures: &'a mut Signatures,
     span: Span,
     native_span: Span,
@@ -448,7 +489,64 @@ struct Preparation<'a, 'd> {
     native: bool,
 }
 
+fn is_reserved_type_param_name(bytes: &[u8]) -> bool {
+    if builtin_type_arity(bytes).is_some() || bytes == b"Self" {
+        return true;
+    }
+    std::str::from_utf8(bytes).is_ok_and(is_capability_name)
+}
+
 impl<'a, 'd> Preparation<'a, 'd> {
+    fn register_explicit_type_params(
+        &mut self,
+        tree: &SyntaxTree,
+        params_nid: NodeId,
+        owner: TypeOwner,
+    ) -> bool {
+        let children = &tree.node(params_nid).children;
+        if children.len() as u64 > MO_LIMIT_TYPE_PARAMETERS {
+            let _ = self.problem(
+                ErrorCode::DataParameters,
+                tree.node(params_nid).span,
+                "a type parameter list exceeds the limit",
+                Some(
+                    "Your own types and generic functions take up to 32 distinct capitalized \
+                     type parameters (reference 9.1).",
+                ),
+            );
+            return false;
+        }
+        for &child in children {
+            let Some(param_nid) = child else {
+                return false;
+            };
+            let bytes = tree.node_text(param_nid).unwrap_or(b"");
+            if is_reserved_type_param_name(bytes)
+                || self.parameters.iter().any(|(n, _)| n.as_slice() == bytes)
+            {
+                let _ = self.problem(
+                    ErrorCode::DataParameters,
+                    tree.node(param_nid).span,
+                    "a type parameter isn't valid",
+                    Some(
+                        "Your own types and generic functions take distinct capitalized type \
+                         parameter names that don't shadow built-in types (reference 9.1; names \
+                         in reference 2.3).",
+                    ),
+                );
+                return false;
+            }
+            let slot = self.parameters.len() as u8;
+            let name = String::from_utf8_lossy(bytes).into_owned();
+            let param_ty =
+                self.signatures
+                    .types
+                    .intern_param(name, self.owner.module(), owner, slot);
+            self.parameters.push((bytes.to_vec(), param_ty));
+        }
+        true
+    }
+
     fn problem(
         &mut self,
         code: ErrorCode,
@@ -464,7 +562,7 @@ impl<'a, 'd> Preparation<'a, 'd> {
             ErrorCode::BoolName => "must be Bool or a function returning Bool".to_owned(),
             ErrorCode::FieldRepeated => "this field is declared twice".to_owned(),
             ErrorCode::DataParameters => {
-                "type parameters must be distinct single letters".to_owned()
+                "type parameters must be distinct capitalized names".to_owned()
             }
             _ => message.clone(),
         };
@@ -716,9 +814,26 @@ impl<'a, 'd> Preparation<'a, 'd> {
         let name_text = tree.node_text(name_nid).unwrap_or(b"");
 
         if name_node.kind == SyntaxKind::CapName
-            && name_text.len() == 1
-            && name_text[0].is_ascii_uppercase()
-            && let Some(param_ty) = self.parameters[(name_text[0] - b'A') as usize]
+            && name_text == b"Self"
+            && let Some(self_ty) = self.self_param
+        {
+            if count == 0 {
+                return Some(self_ty);
+            }
+            let _ = self.problem(
+                ErrorCode::TypeArguments,
+                syn.span,
+                "a type parameter is used as a generic type",
+                Some("A type parameter can't take type arguments (reference 9.1)."),
+            );
+            return None;
+        }
+
+        if name_node.kind == SyntaxKind::CapName
+            && let Some(&(_, param_ty)) = self
+                .parameters
+                .iter()
+                .find(|(n, _)| n.as_slice() == name_text)
         {
             if count == 0 {
                 return Some(param_ty);
@@ -727,10 +842,7 @@ impl<'a, 'd> Preparation<'a, 'd> {
                 ErrorCode::TypeArguments,
                 syn.span,
                 "a type parameter is used as a generic type",
-                Some(
-                    "A type parameter is a single capital letter, not a generic type constructor \
-                     (reference 9.1).",
-                ),
+                Some("A type parameter can't take type arguments (reference 9.1)."),
             );
             return None;
         }
@@ -801,6 +913,7 @@ impl<'a, 'd> Preparation<'a, 'd> {
                 }
             }
             if ty_name.is_none()
+                && !self.explicit_fn_params
                 && name_text.len() == 1
                 && name_text[0].is_ascii_uppercase()
                 && self.owner.allows_fresh_fn_param()
@@ -810,21 +923,20 @@ impl<'a, 'd> Preparation<'a, 'd> {
                         ErrorCode::TypeArguments,
                         syn.span,
                         "a type parameter is used as a generic type",
-                        Some(
-                            "A type parameter is a single capital letter, not a generic type \
-                             constructor (reference 9.1).",
-                        ),
+                        Some("A type parameter can't take type arguments (reference 9.1)."),
                     );
                     return None;
                 }
+                let slot = self.parameters.len() as u8;
                 let letter = char::from(name_text[0]).to_string();
-                return Some(self.signatures.types.intern(
-                    SourceTypeKind::Parameter,
+                let param_ty = self.signatures.types.intern_param(
                     letter,
                     self.owner.module(),
                     self.owner.type_owner(),
-                    Vec::new(),
-                ));
+                    slot,
+                );
+                self.parameters.push((name_text.to_vec(), param_ty));
+                return Some(param_ty);
             }
         } else if name_node.kind == SyntaxKind::Qualified
             && let Some(lhs_nid) = name_node.children.first().copied().flatten()
@@ -1346,23 +1458,57 @@ impl<'a, 'd> Preparation<'a, 'd> {
         true
     }
 
+    fn resolve_ability_ref(
+        &mut self,
+        tree: &SyntaxTree,
+        ability_nid: NodeId,
+    ) -> Option<AbilityRef> {
+        let ab_node = tree.node(ability_nid);
+        if ab_node.kind == SyntaxKind::CapName {
+            let ab_text = tree.node_text(ability_nid).unwrap_or(b"");
+            if let Some(ab) = SourceAbility::from_bytes(ab_text) {
+                return Some(AbilityRef::Builtin(ab));
+            }
+        }
+        if matches!(ab_node.kind, SyntaxKind::CapName | SyntaxKind::Qualified) {
+            match self.definition(tree, ability_nid) {
+                Err(()) => return None,
+                Ok(Some(sym_ref))
+                    if self.interfaces.symbol(sym_ref).decl_kind == SyntaxKind::Ability =>
+                {
+                    return Some(AbilityRef::User(sym_ref));
+                }
+                Ok(_) => {}
+            }
+        }
+        let _ = self.problem(
+            ErrorCode::AbilityRequirement,
+            ab_node.span,
+            "where names an unknown ability",
+            Some(
+                "Where asks for Equal, Hash, Order, Text, Number, Json, or a declared ability \
+                 in scope (reference 5.5, 9.2).",
+            ),
+        );
+        None
+    }
+
     fn requirements(
         &mut self,
         tree: &SyntaxTree,
         fn_decl: NodeId,
         ty_id: TypeId,
-    ) -> Option<[u8; 26]> {
-        let mut out = [0u8; 26];
+    ) -> Option<Vec<ParamConstraints>> {
+        let mut out = vec![ParamConstraints::default(); self.parameters.len()];
         let mut keys = 0u32;
         if !self.dependencies(ty_id, true, &mut keys) {
             return None;
         }
         for (i, slot) in out.iter_mut().enumerate() {
             if (keys & (1u32 << i)) != 0 {
-                *slot |= SourceAbility::Hash.bit();
+                slot.add(AbilityRef::Builtin(SourceAbility::Hash));
             }
         }
-        let ty_parameters = self.signatures.types.get(ty_id).parameters;
         let where_nid = tree.node(fn_decl).children.get(3).copied().flatten();
         if let Some(where_node_id) = where_nid {
             for &clause_opt in &tree.node(where_node_id).children {
@@ -1371,51 +1517,221 @@ impl<'a, 'd> Preparation<'a, 'd> {
                 };
                 let clause = tree.node(clause_nid);
                 let name_nid = clause.children.first().copied().flatten()?;
-                let ability_nid = clause.children.get(1).copied().flatten()?;
                 let name_text = tree.node_text(name_nid).unwrap_or(b"");
-                let letter = name_text
-                    .first()
-                    .copied()
-                    .filter(u8::is_ascii_uppercase)
-                    .map(|b| (b - b'A') as usize);
-                let valid_letter = name_text.len() == 1
-                    && letter.is_some_and(|l| (ty_parameters & (1u32 << l)) != 0);
-                if !valid_letter {
+                let Some(slot) = self
+                    .parameters
+                    .iter()
+                    .position(|(n, _)| n.as_slice() == name_text)
+                else {
                     let _ = self.problem(
                         ErrorCode::AbilityRequirement,
                         tree.node(name_nid).span,
                         "where doesn't name a type parameter in this signature",
                         Some(
-                            "A single capital letter in a signature is a type parameter, and \
-                             where asks for abilities (reference 5.5).",
-                        ),
-                    );
-                    return None;
-                }
-                let ability_text = tree.node_text(ability_nid).unwrap_or(b"");
-                let Some(ability) = SourceAbility::from_bytes(ability_text) else {
-                    let _ = self.problem(
-                        ErrorCode::AbilityRequirement,
-                        tree.node(ability_nid).span,
-                        "where names an ability other than the six built in",
-                        Some(
-                            "Where asks for one of Equal, Hash, Order, Text, Number or Json \
-                             (reference 5.5).",
+                            "A type parameter in a signature is written in [...] or as a single \
+                             capital letter, and where asks for abilities (reference 5.5).",
                         ),
                     );
                     return None;
                 };
-                if let Some(l) = letter {
-                    out[l] |= ability.bit();
+                for &ability_opt in clause.children.iter().skip(1) {
+                    let ability_nid = ability_opt?;
+                    let ab = self.resolve_ability_ref(tree, ability_nid)?;
+                    out[slot].add(ab);
                 }
             }
         }
-        for slot in &mut out {
-            if (*slot & (SourceAbility::Hash.bit() | SourceAbility::Order.bit())) != 0 {
-                *slot |= SourceAbility::Equal.bit();
-            }
-        }
         Some(out)
+    }
+
+    fn type_contains_capability(&self, ty_id: TypeId, depth: u32) -> bool {
+        if u64::from(depth) > MO_LIMIT_SOURCE_TYPE_DEPTH {
+            return true;
+        }
+        let ty = self.signatures.types.get(ty_id);
+        match ty.kind {
+            SourceTypeKind::Parameter => false,
+            SourceTypeKind::Named => {
+                if ty.module.is_none() && is_capability_name(&ty.name) {
+                    return true;
+                }
+                if let Some(owner_sym) = ty.owner.as_source() {
+                    if self.interfaces.symbol(owner_sym).decl_kind == SyntaxKind::Actor {
+                        return true;
+                    }
+                    if let Some((_, nom)) = self.signatures.nominal_signature_by_symbol(owner_sym) {
+                        if nom.holds_capability {
+                            return true;
+                        }
+                        let nom_args = self.signatures.types.get(nom.ty).arguments.clone();
+                        for (i, &arg_ty) in ty.arguments.iter().enumerate() {
+                            let param_mask = nom_args
+                                .get(i)
+                                .map_or(0, |&p| self.signatures.types.get(p).parameters);
+                            if (nom.capture_parameters & param_mask) != 0
+                                && self.type_contains_capability(arg_ty, depth + 1)
+                            {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                }
+                ty.arguments
+                    .iter()
+                    .any(|&arg_ty| self.type_contains_capability(arg_ty, depth + 1))
+            }
+            SourceTypeKind::Tuple | SourceTypeKind::Function => ty
+                .arguments
+                .iter()
+                .any(|&arg_ty| self.type_contains_capability(arg_ty, depth + 1)),
+        }
+    }
+
+    fn ability_signature(&mut self, sym_ref: SymRef) -> Option<AbilitySignature> {
+        let sym = self.interfaces.symbol(sym_ref);
+        let tree = &self.set.module(sym.module).syntax.tree;
+        let decl_node = tree.node(sym.declaration);
+        let methods_nid = decl_node.children.get(1).copied().flatten()?;
+        let method_children = &tree.node(methods_nid).children;
+        if method_children.is_empty() {
+            let _ = self.problem(
+                ErrorCode::AbilityCustomizer,
+                sym.name_span,
+                "an ability must declare at least one method",
+                Some("Declare at least one fn method inside ability ... end (reference 9.2)."),
+            );
+            return None;
+        }
+        let self_ty = self.signatures.types.intern_param(
+            "Self",
+            Some(sym.module),
+            TypeOwner::Source(sym_ref),
+            0,
+        );
+        self.owner = ResolveOwner::Symbol {
+            sym: sym_ref,
+            decl_kind: SyntaxKind::Ability,
+        };
+        self.span = sym.declaration_span;
+        self.parameters.clear();
+        self.explicit_fn_params = false;
+        self.self_param = Some(self_ty);
+
+        let mut methods: Vec<AbilityMethodSignature> = Vec::with_capacity(method_children.len());
+        for &m_opt in method_children {
+            let Some(m_nid) = m_opt else {
+                self.self_param = None;
+                return None;
+            };
+            let m_node = tree.node(m_nid);
+            let m_name_nid = m_node.children.first().copied().flatten()?;
+            let m_name_node = tree.node(m_name_nid);
+            let m_name =
+                String::from_utf8_lossy(tree.node_text(m_name_nid).unwrap_or(b"")).into_owned();
+            if let Some(prev) = methods.iter().find(|prev| prev.name == m_name) {
+                let mut diag = Diagnostic::new(
+                    ErrorCode::AbilityCustomizer,
+                    m_name_node.span,
+                    "an ability declares duplicate method names",
+                )
+                .with_reason("Each method inside an ability needs a unique name (reference 9.2).")
+                .with_secondary(Label::with_text(prev.span, "first declared here"));
+                if let Some(r) = self.interfaces.scope(sym.module).name.as_deref() {
+                    let _ = r;
+                }
+                diag = diag.with_primary_text(m_name);
+                let kept = self.diags.push(diag).unwrap_or(false);
+                self.failed = !kept;
+                self.self_param = None;
+                return None;
+            }
+            let params_nid = m_node.children.get(1).copied().flatten()?;
+            let param_children = &tree.node(params_nid).children;
+            let mut params = Vec::with_capacity(param_children.len());
+            let mut arguments = Vec::with_capacity(param_children.len() + 1);
+            for &param_opt in param_children {
+                let param_nid = param_opt?;
+                let param_node = tree.node(param_nid);
+                let param_name = param_node.children.first().copied().flatten()?;
+                let param_ann = param_node.children.get(1).copied().flatten();
+                let Some(param_ty) = self.resolve(tree, param_ann) else {
+                    self.self_param = None;
+                    return None;
+                };
+                if !self.question_name(tree, param_name, param_ty) {
+                    self.self_param = None;
+                    return None;
+                }
+                if self.type_contains_capability(param_ty, 0) {
+                    let span =
+                        param_ann.map_or_else(|| tree.node(param_name).span, |n| tree.node(n).span);
+                    let _ = self.problem(
+                        ErrorCode::AbilityCustomizer,
+                        span,
+                        "an ability method cannot take a capability",
+                        Some("Ability methods are pure operations over Self and value types (reference 9.2)."),
+                    );
+                    self.self_param = None;
+                    return None;
+                }
+                params.push(param_ty);
+                arguments.push(param_ty);
+            }
+            let ret_nid = m_node.children.get(2).copied().flatten();
+            let Some(ret_ty) = self.resolve(tree, ret_nid) else {
+                self.self_param = None;
+                return None;
+            };
+            if self.type_contains_capability(ret_ty, 0) {
+                let span = ret_nid.map_or(m_name_node.span, |n| tree.node(n).span);
+                let _ = self.problem(
+                    ErrorCode::AbilityCustomizer,
+                    span,
+                    "an ability method cannot return a capability",
+                    Some("Ability methods are pure operations over Self and value types (reference 9.2)."),
+                );
+                self.self_param = None;
+                return None;
+            }
+            let m_ty = self.signatures.types.intern(
+                SourceTypeKind::Function,
+                "fn",
+                None,
+                TypeOwner::None,
+                arguments
+                    .into_iter()
+                    .chain(std::iter::once(ret_ty))
+                    .collect(),
+            );
+            if !self.question_name(tree, m_name_nid, m_ty) {
+                self.self_param = None;
+                return None;
+            }
+            if self.signatures.types.get(m_ty).parameters == 0 {
+                let _ = self.problem(
+                    ErrorCode::AbilityCustomizer,
+                    m_name_node.span,
+                    "an ability method signature must use Self",
+                    Some("Mention Self in the parameters or return type of each ability method (reference 9.2)."),
+                );
+                self.self_param = None;
+                return None;
+            }
+            methods.push(AbilityMethodSignature {
+                name: m_name,
+                span: m_name_node.span,
+                ty: m_ty,
+                params,
+                ret_ty,
+            });
+        }
+        self.self_param = None;
+        Some(AbilitySignature {
+            symbol: sym_ref,
+            self_ty,
+            methods,
+        })
     }
 
     fn is_json_nominal(&self, ty_id: TypeId, name: &str) -> bool {
@@ -1576,48 +1892,18 @@ impl<'a, 'd> Preparation<'a, 'd> {
             decl_kind: owner.decl_kind,
         };
         self.span = sym.declaration_span;
-        self.parameters = [None; 26];
+        self.parameters.clear();
+        self.explicit_fn_params = false;
 
         let tree = &self.set.module(owner.module).syntax.tree;
         let owner_decl = tree.node(owner.declaration);
         let parameters_nid = owner_decl.children.get(1).copied().flatten();
-        let arity = parameters_nid.map_or(0usize, |p| tree.node(p).children.len());
-        let mut type_args = Vec::with_capacity(arity);
-        if let Some(params_id) = parameters_nid {
-            for &child in &tree.node(params_id).children {
-                let param_nid = child?;
-                let text = tree.node_text(param_nid).unwrap_or(b"");
-                let letter_idx = text
-                    .first()
-                    .copied()
-                    .filter(u8::is_ascii_uppercase)
-                    .map(|b| (b - b'A') as usize);
-                let Some(l) = letter_idx
-                    .filter(|&l| text.len() == 1 && arity <= 26 && self.parameters[l].is_none())
-                else {
-                    let _ = self.problem(
-                        ErrorCode::DataParameters,
-                        tree.node(param_nid).span,
-                        "a type parameter isn't a distinct single capital letter",
-                        Some(
-                            "Your own types take type parameters, which are single capital \
-                             letters (reference 9.1; names in reference 2.3).",
-                        ),
-                    );
-                    return None;
-                };
-                let letter = char::from(text[0]).to_string();
-                let arg_ty = self.signatures.types.intern(
-                    SourceTypeKind::Parameter,
-                    letter,
-                    Some(owner.module),
-                    TypeOwner::Source(owner_ref),
-                    Vec::new(),
-                );
-                self.parameters[l] = Some(arg_ty);
-                type_args.push(arg_ty);
-            }
+        if let Some(params_id) = parameters_nid
+            && !self.register_explicit_type_params(tree, params_id, TypeOwner::Source(owner_ref))
+        {
+            return None;
         }
+        let type_args: Vec<TypeId> = self.parameters.iter().map(|(_, ty)| *ty).collect();
 
         let data_ty = self.signatures.types.intern(
             SourceTypeKind::Named,
@@ -1799,7 +2085,8 @@ impl<'a, 'd> Preparation<'a, 'd> {
         let ret_nid = tree.node(fn_nid).children.get(2).copied().flatten();
 
         self.owner = ResolveOwner::Native { id: native_id };
-        self.parameters = [None; 26];
+        self.parameters.clear();
+        self.explicit_fn_params = false;
 
         let param_children = &tree.node(params_nid).children;
         let mut arguments = Vec::with_capacity(param_children.len() + 1);
@@ -1818,13 +2105,16 @@ impl<'a, 'd> Preparation<'a, 'd> {
             arguments.clone(),
         );
         let final_ty = if is_function { fn_ty } else { arguments[0] };
+        let type_parameters: Vec<TypeId> = self.parameters.iter().map(|(_, ty)| *ty).collect();
         let reqs = self.requirements(tree, fn_nid, final_ty)?;
         Some(NativeSignature {
             module: module_name.to_owned(),
             name: name.to_owned(),
             qualified: qualified.to_owned(),
             ty: final_ty,
+            type_parameters,
             requirements: reqs,
+            non_escaping_params: 0,
             spec_only,
         })
     }
@@ -1922,8 +2212,7 @@ pub fn check_data_recursion(
                 for i in 0..arg_count {
                     let arg_id = self.signatures.types.get(ty_id).arguments[i];
                     let target_param_id = self.signatures.types.get(callee_ty).arguments[i];
-                    let Some(target_letter) =
-                        self.signatures.types.get(target_param_id).param_letter()
+                    let Some(target_slot) = self.signatures.types.get(target_param_id).param_slot()
                     else {
                         continue;
                     };
@@ -1931,15 +2220,15 @@ pub fn check_data_recursion(
                         let a = self.signatures.types.get(arg_id);
                         (a.parameters, a.kind)
                     };
-                    for letter in 0..26 {
+                    for slot in 0..(MO_LIMIT_TYPE_PARAMETERS as usize) {
                         if !self.work() {
                             return false;
                         }
-                        if (arg_params & (1u32 << letter)) == 0 {
+                        if (arg_params & (1u32 << slot)) == 0 {
                             continue;
                         }
-                        let source = self.parameter_node(caller, letter);
-                        let target = self.parameter_node(callee_id, target_letter);
+                        let source = self.parameter_node(caller, slot);
+                        let target = self.parameter_node(callee_id, target_slot);
                         self.edges[source].push(Edge {
                             target,
                             caller: caller_sym,
@@ -2041,7 +2330,7 @@ pub fn check_data_recursion(
             .get(p.signatures.nominals[i].ty)
             .parameters;
         p.masks[i] = mask;
-        for j in 0..26 {
+        for j in 0..(MO_LIMIT_TYPE_PARAMETERS as usize) {
             if !p.work() {
                 return false;
             }
@@ -2169,6 +2458,7 @@ pub fn prepare_available_signatures(
         functions: Vec::new(),
         data: Vec::new(),
         nominals: Vec::new(),
+        abilities: Vec::new(),
         customizers: Vec::new(),
         native: Vec::new(),
         imports: Vec::new(),
@@ -2183,7 +2473,9 @@ pub fn prepare_available_signatures(
         owner: ResolveOwner::Synthetic {
             module: ModuleId(0),
         },
-        parameters: [None; 26],
+        parameters: Vec::new(),
+        explicit_fn_params: false,
+        self_param: None,
         signatures: &mut out,
         span: Span::new(u32::MAX, 0, 0),
         native_span: set.modules[0].syntax.span,
@@ -2311,8 +2603,29 @@ pub fn prepare_available_signatures(
         }
     }
 
+    // 3b. Prepare all user-defined ability signatures (before functions so `where` resolves them).
+    for (m, scope) in interfaces.scopes.iter().enumerate() {
+        for (j, sym) in scope.symbols.iter().enumerate() {
+            if sym.decl_kind != SyntaxKind::Ability {
+                continue;
+            }
+            let sym_ref = SymRef::new(ModuleId(m as u32), crate::ids::SymIdx(j as u32));
+            if let Some(ab_sig) = p.ability_signature(sym_ref) {
+                p.signatures.abilities.push(ab_sig);
+            } else {
+                if is_fatal_signature_failure(p.diags) {
+                    p.diags.sort();
+                    return None;
+                }
+                p.failed = false;
+                p.signatures.recovering = true;
+            }
+        }
+    }
+
     // 4. Prepare all top-level function signatures.
-    p.parameters = [None; 26];
+    p.parameters.clear();
+    p.explicit_fn_params = false;
     for (m, scope) in interfaces.scopes.iter().enumerate() {
         let tree = &set.module(ModuleId(m as u32)).syntax.tree;
         for (j, sym) in scope.symbols.iter().enumerate() {
@@ -2324,16 +2637,25 @@ pub fn prepare_available_signatures(
             p.signatures.functions.push(FunctionSignature {
                 function: fn_ref,
                 ty: None,
-                requirements: [0u8; 26],
+                type_parameters: Vec::new(),
+                requirements: Vec::new(),
             });
             p.owner = ResolveOwner::Symbol {
                 sym: fn_ref,
                 decl_kind: SyntaxKind::Fn,
             };
             p.span = sym.declaration_span;
+            p.parameters.clear();
+            p.explicit_fn_params = false;
 
             let fn_node = tree.node(sym.declaration);
-            let resolved = (|| -> Option<(TypeId, [u8; 26])> {
+            let resolved = (|| -> Option<(TypeId, Vec<TypeId>, Vec<ParamConstraints>)> {
+                if let Some(tp_nid) = fn_node.children.get(6).copied().flatten() {
+                    p.explicit_fn_params = true;
+                    if !p.register_explicit_type_params(tree, tp_nid, TypeOwner::Source(fn_ref)) {
+                        return None;
+                    }
+                }
                 let params_nid = fn_node.children.get(1).copied().flatten()?;
                 let param_children = &tree.node(params_nid).children;
                 debug_assert!(param_children.len() <= MO_LIMIT_PARAMETERS as usize);
@@ -2364,21 +2686,34 @@ pub fn prepare_available_signatures(
                 if !p.question_name(tree, fn_name_nid, fn_ty) {
                     return None;
                 }
-                if scope.library && scope.name.as_deref() == Some("Json") && sym.name == "schema" {
+                if scope.library
+                    && scope.name.as_deref() == Some("Json")
+                    && sym.name == "schema"
+                    && p.parameters.is_empty()
+                {
+                    let phantom_ty = p.signatures.types.intern_param(
+                        "T",
+                        Some(sym.module),
+                        TypeOwner::Source(fn_ref),
+                        0,
+                    );
+                    p.parameters.push((b"T".to_vec(), phantom_ty));
                     let mut schema_ty: SourceType = p.signatures.types.get(fn_ty).clone();
-                    schema_ty.parameters = 1u32 << (b'T' - b'A');
+                    schema_ty.parameters = 1u32;
                     fn_ty = p.signatures.types.alloc_override(schema_ty);
                 }
+                let type_params: Vec<TypeId> = p.parameters.iter().map(|(_, ty)| *ty).collect();
                 let reqs = p.requirements(tree, sym.declaration, fn_ty)?;
                 if !p.customizer(fn_ref, fn_ty) {
                     return None;
                 }
-                Some((fn_ty, reqs))
+                Some((fn_ty, type_params, reqs))
             })();
 
             match resolved {
-                Some((fn_ty, reqs)) => {
+                Some((fn_ty, type_params, reqs)) => {
                     p.signatures.functions[sig_idx].ty = Some(fn_ty);
+                    p.signatures.functions[sig_idx].type_parameters = type_params;
                     p.signatures.functions[sig_idx].requirements = reqs;
                 }
                 None => {
@@ -2533,7 +2868,9 @@ pub fn resolve_service_type(
         interfaces,
         diags,
         owner: ResolveOwner::Synthetic { module },
-        parameters: [None; 26],
+        parameters: Vec::new(),
+        explicit_fn_params: false,
+        self_param: None,
         signatures,
         span: node.span,
         native_span: set.modules[0].syntax.span,
@@ -2542,29 +2879,6 @@ pub fn resolve_service_type(
         native: false,
     };
     p.resolve(tree, target)
-}
-
-fn collect_function_parameters(
-    types: &TypeArena,
-    ty_id: TypeId,
-    owner: TypeOwner,
-    out: &mut [Option<TypeId>; 26],
-) {
-    let ty = types.get(ty_id);
-    if ty.parameters == 0 {
-        return;
-    }
-    if ty.kind == SourceTypeKind::Parameter {
-        if ty.owner == owner
-            && let Some(letter) = ty.param_letter()
-        {
-            out[letter] = Some(ty_id);
-        }
-        return;
-    }
-    for &arg in &ty.arguments {
-        collect_function_parameters(types, arg, owner, out);
-    }
 }
 
 /// Resolves an explicit type annotation inside a function body (`mo_resolve_expression_type`).
@@ -2603,17 +2917,13 @@ pub fn resolve_expression_type_in(
     syntax: NodeId,
     diags: &mut DiagBag,
 ) -> Option<TypeId> {
-    let mut parameters = [None; 26];
+    let mut parameters = Vec::new();
     if let Some(enclosing_id) = enclosing {
-        let fn_sym = signatures.functions[enclosing_id.index()].function;
-        let fn_ty = signatures.functions[enclosing_id.index()].ty;
-        if let Some(ty_id) = fn_ty {
-            collect_function_parameters(
-                &signatures.types,
-                ty_id,
-                TypeOwner::Source(fn_sym),
-                &mut parameters,
-            );
+        for &param_ty in &signatures.functions[enclosing_id.index()].type_parameters {
+            parameters.push((
+                signatures.types.get(param_ty).name.as_bytes().to_vec(),
+                param_ty,
+            ));
         }
     }
     let tree = &set.module(module).syntax.tree;
@@ -2624,6 +2934,8 @@ pub fn resolve_expression_type_in(
         diags,
         owner: ResolveOwner::Synthetic { module },
         parameters,
+        explicit_fn_params: false,
+        self_param: None,
         signatures,
         span,
         native_span: set.modules[0].syntax.span,

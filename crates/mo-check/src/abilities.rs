@@ -9,14 +9,14 @@ use mo_base::{DiagBag, Diagnostic, Span};
 use mo_def::ErrorCode;
 use mo_def::limits::{
     MO_LIMIT_PROGRAM_CHECK_WORK, MO_LIMIT_SOURCE_ABILITY_DEPTH, MO_LIMIT_SOURCE_CHECK_WORK,
-    MO_LIMIT_SOURCE_TYPE_DEPTH,
+    MO_LIMIT_SOURCE_TYPE_DEPTH, MO_LIMIT_TYPE_PARAMETERS,
 };
 use mo_syntax::SyntaxKind;
 
-use crate::ids::{FuncSigId, ProofId, SymRef, TypeId};
+use crate::ids::{FuncSigId, ProofId, SymIdx, SymRef, TypeId};
 use crate::load::ModuleSet;
 use crate::modules::ModuleInterfaces;
-use crate::signatures::Signatures;
+use crate::signatures::{AbilityMethodSignature, Signatures};
 use crate::types::{
     SourceTypeKind, TypeOwner, builtin_case_by_key, builtin_case_by_type, is_capability_name,
 };
@@ -79,6 +79,58 @@ impl SourceAbility {
     }
 }
 
+/// Reference to either a built-in or user-defined ability in a `where` constraint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AbilityRef {
+    Builtin(SourceAbility),
+    User(SymRef),
+}
+
+/// Ability requirements collected for one type-parameter declaration slot.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct ParamConstraints {
+    pub builtins: u8,
+    pub users: Vec<SymRef>,
+}
+
+impl ParamConstraints {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.builtins == 0 && self.users.is_empty()
+    }
+
+    #[must_use]
+    pub const fn has_builtin(&self, ability: SourceAbility) -> bool {
+        (self.builtins & ability.bit()) != 0
+    }
+
+    #[must_use]
+    pub fn has_user(&self, ability: SymRef) -> bool {
+        self.users.contains(&ability)
+    }
+
+    pub fn add(&mut self, ability: AbilityRef) {
+        match ability {
+            AbilityRef::Builtin(ab) => {
+                self.builtins |= ab.bit();
+                if matches!(ab, SourceAbility::Hash | SourceAbility::Order) {
+                    self.builtins |= SourceAbility::Equal.bit();
+                }
+            }
+            AbilityRef::User(sym) => {
+                if !self.users.contains(&sym) {
+                    self.users.push(sym);
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn proof_count(&self) -> usize {
+        (self.builtins & 0x3f).count_ones() as usize + self.users.len()
+    }
+}
+
 /// How an ability proof is realized (`enum mo_ability_implementation_kind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AbilityImplementationKind {
@@ -95,12 +147,22 @@ pub struct TypeArgument {
     pub ty: TypeId,
 }
 
+/// Conformance proof for one method of a static user-defined ability.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UserAbilityMethodProof {
+    pub function: SymRef,
+    pub arguments: Vec<TypeArgument>,
+    pub parts: Vec<ProofId>,
+    pub part_parameters: Vec<TypeId>,
+}
+
 /// One arena-allocated ability proof node (`struct mo_ability_implementation`).
 ///
 /// Recursive nominal proofs form a shared cyclic graph addressed by [`ProofId`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AbilityImplementation {
     pub ability: SourceAbility,
+    pub user_ability: Option<SymRef>,
     pub ty: TypeId,
     pub kind: AbilityImplementationKind,
     pub parts: Vec<ProofId>,
@@ -115,6 +177,17 @@ pub struct AbilityImplementation {
     pub decode_arguments: Vec<TypeArgument>,
     pub decode_parts: Vec<ProofId>,
     pub decode_part_parameters: Vec<TypeId>,
+    pub user_methods: Vec<UserAbilityMethodProof>,
+}
+
+impl AbilityImplementation {
+    #[must_use]
+    pub const fn ability_ref(&self) -> AbilityRef {
+        match self.user_ability {
+            Some(sym) => AbilityRef::User(sym),
+            None => AbilityRef::Builtin(self.ability),
+        }
+    }
 }
 
 /// Arena storing [`AbilityImplementation`] proof graph nodes.
@@ -152,6 +225,7 @@ impl AbilityArena {
         let id = ProofId(self.proofs.len() as u32);
         self.proofs.push(AbilityImplementation {
             ability,
+            user_ability: None,
             ty,
             kind: AbilityImplementationKind::Native,
             parts: Vec::new(),
@@ -166,6 +240,31 @@ impl AbilityArena {
             decode_arguments: Vec::new(),
             decode_parts: Vec::new(),
             decode_part_parameters: Vec::new(),
+            user_methods: Vec::new(),
+        });
+        id
+    }
+
+    pub fn alloc_user(&mut self, ability: SymRef, ty: TypeId) -> ProofId {
+        let id = ProofId(self.proofs.len() as u32);
+        self.proofs.push(AbilityImplementation {
+            ability: SourceAbility::Equal,
+            user_ability: Some(ability),
+            ty,
+            kind: AbilityImplementationKind::Function,
+            parts: Vec::new(),
+            part_parameters: Vec::new(),
+            function: None,
+            arguments: Vec::new(),
+            encode_function: None,
+            encode_arguments: Vec::new(),
+            encode_parts: Vec::new(),
+            encode_part_parameters: Vec::new(),
+            decode_function: None,
+            decode_arguments: Vec::new(),
+            decode_parts: Vec::new(),
+            decode_part_parameters: Vec::new(),
+            user_methods: Vec::new(),
         });
         id
     }
@@ -189,6 +288,7 @@ struct CacheEntry {
 #[derive(Debug, Clone, Default)]
 pub struct AbilityCache {
     entries: HashMap<TypeId, CacheEntry>,
+    user_entries: HashMap<(TypeId, SymRef), ProofId>,
 }
 
 impl AbilityCache {
@@ -199,7 +299,17 @@ impl AbilityCache {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.user_entries.clear();
     }
+}
+
+enum UserMethodMatch {
+    Matched {
+        type_args: Vec<TypeArgument>,
+        reqs: Vec<(TypeId, TypeId, AbilityRef)>,
+    },
+    BadSignature,
+    WrongReceiver,
 }
 
 struct BoundCustomizerPlan {
@@ -522,17 +632,17 @@ impl<'a> AbilityContext<'a> {
     }
 
     fn parameter_requirements(&mut self, ty_id: TypeId) -> u8 {
-        let (letter, owner, param_mask) = {
+        let (slot, owner, param_mask) = {
             let ty = self.signatures.types.get(ty_id);
-            let Some(letter) = ty.param_letter() else {
+            let Some(slot) = ty.param_slot() else {
                 return 0;
             };
-            (letter, ty.owner, ty.parameters)
+            (slot, ty.owner, ty.parameters)
         };
         match owner {
             TypeOwner::Source(sym) => {
                 if let Some((_, fn_sig)) = self.signatures.function_signature_by_symbol(sym) {
-                    return fn_sig.requirements[letter];
+                    return fn_sig.requirements.get(slot).map_or(0, |r| r.builtins);
                 }
                 if let Some((_, data)) = self.signatures.nominal_signature_by_symbol(sym)
                     && (data.key_parameters & param_mask) != 0
@@ -545,7 +655,10 @@ impl<'a> AbilityContext<'a> {
                 if !self.charge_work(0) {
                     return 0;
                 }
-                self.signatures.native[native_id.index()].requirements[letter]
+                self.signatures.native[native_id.index()]
+                    .requirements
+                    .get(slot)
+                    .map_or(0, |r| r.builtins)
             }
             TypeOwner::None | TypeOwner::BuiltinOption | TypeOwner::BuiltinResult => 0,
         }
@@ -558,9 +671,9 @@ impl<'a> AbilityContext<'a> {
         receiver_id: TypeId,
     ) -> Option<BoundCustomizerPlan> {
         let fn_sym = self.signatures.functions[fn_id.index()].function;
-        let fn_reqs = self.signatures.functions[fn_id.index()].requirements;
+        let fn_reqs = &self.signatures.functions[fn_id.index()].requirements;
         let arg_count = self.signatures.types.get(ty_id).arguments.len();
-        debug_assert!(arg_count <= 26);
+        debug_assert!(arg_count as u64 <= MO_LIMIT_TYPE_PARAMETERS);
 
         let mut arguments: Vec<TypeArgument> = Vec::with_capacity(arg_count);
         for j in 0..arg_count {
@@ -575,18 +688,18 @@ impl<'a> AbilityContext<'a> {
             self.signatures
                 .types
                 .get(arg.parameter)
-                .name
-                .as_bytes()
-                .first()
-                .copied()
-                .unwrap_or(0)
+                .param_slot()
+                .unwrap_or(usize::MAX)
         });
 
         let mut reqs = Vec::new();
         for arg in &arguments {
-            let letter = self.signatures.types.get(arg.parameter).param_letter()?;
+            let slot = self.signatures.types.get(arg.parameter).param_slot()?;
+            let Some(req) = fn_reqs.get(slot) else {
+                continue;
+            };
             for ab in SourceAbility::ALL {
-                if (fn_reqs[letter] & ab.bit()) == 0 {
+                if !req.has_builtin(ab) {
                     continue;
                 }
                 reqs.push((arg.parameter, arg.ty, ab));
@@ -1166,10 +1279,433 @@ impl<'a> AbilityContext<'a> {
         Some(root_proof)
     }
 
-    /// Proves that `ty` satisfies `ability` (`mo_prove_ability`).
+    /// Proves that `ty` satisfies builtin `ability` (`mo_prove_ability`).
     #[must_use]
     pub fn prove_ability(&mut self, ty: TypeId, ability: SourceAbility) -> Option<ProofId> {
         self.prove_inner(ty, ability, 0)
+    }
+
+    fn missing_user(&mut self, ty_id: TypeId, ability_sym: SymRef) -> bool {
+        let mut preview = TypePreview::new();
+        if !self.preview_type(&mut preview, ty_id, 0) {
+            return false;
+        }
+        let ab_name = &self.interfaces.symbol(ability_sym).name;
+        let message = format!("type {} doesn't have {ab_name}", preview.as_str());
+        self.fail(
+            ErrorCode::AbilityMissing,
+            message,
+            Some(
+                "Implement every method of the ability in the type's module or the ability's \
+                 module (reference 9.2).",
+            ),
+        )
+    }
+
+    fn parameter_user_requirements(&mut self, ty_id: TypeId) -> Vec<SymRef> {
+        let (slot, owner) = {
+            let ty = self.signatures.types.get(ty_id);
+            let Some(slot) = ty.param_slot() else {
+                return Vec::new();
+            };
+            (slot, ty.owner)
+        };
+        match owner {
+            TypeOwner::Source(sym) => self
+                .signatures
+                .function_signature_by_symbol(sym)
+                .and_then(|(_, fn_sig)| fn_sig.requirements.get(slot))
+                .map(|r| r.users.clone())
+                .unwrap_or_default(),
+            TypeOwner::Native(native_id) => {
+                if !self.charge_work(0) {
+                    return Vec::new();
+                }
+                self.signatures.native[native_id.index()]
+                    .requirements
+                    .get(slot)
+                    .map(|r| r.users.clone())
+                    .unwrap_or_default()
+            }
+            TypeOwner::None | TypeOwner::BuiltinOption | TypeOwner::BuiltinResult => Vec::new(),
+        }
+    }
+
+    fn replace_self(
+        &mut self,
+        ty_id: TypeId,
+        self_ty: TypeId,
+        concrete_self: TypeId,
+        depth: u32,
+    ) -> Option<TypeId> {
+        if !self.charge_work(depth) {
+            return None;
+        }
+        if ty_id == self_ty {
+            return Some(concrete_self);
+        }
+        let (params_mask, kind, arg_count) = {
+            let ty = self.signatures.types.get(ty_id);
+            (ty.parameters, ty.kind, ty.arguments.len())
+        };
+        if params_mask == 0 || kind == SourceTypeKind::Parameter {
+            return Some(ty_id);
+        }
+        let mut new_args = Vec::with_capacity(arg_count);
+        let mut changed = false;
+        for i in 0..arg_count {
+            let orig = self.signatures.types.get(ty_id).arguments[i];
+            let sub = self.replace_self(orig, self_ty, concrete_self, depth + 1)?;
+            changed = changed || sub != orig;
+            new_args.push(sub);
+        }
+        if !changed {
+            return Some(ty_id);
+        }
+        let (name, module, owner) = {
+            let ty = self.signatures.types.get(ty_id);
+            (ty.name.clone(), ty.module, ty.owner)
+        };
+        Some(
+            self.signatures
+                .types
+                .intern(kind, name, module, owner, new_args),
+        )
+    }
+
+    fn unify_cand_type(
+        &mut self,
+        cand_ty: TypeId,
+        expected_ty: TypeId,
+        cand_owner: SymRef,
+        bindings: &mut [Option<TypeId>],
+        depth: u32,
+    ) -> Result<bool, ()> {
+        if !self.charge_work(depth) {
+            return Err(());
+        }
+        let cand_is_own_param = {
+            let ct = self.signatures.types.get(cand_ty);
+            ct.kind == SourceTypeKind::Parameter && ct.owner == TypeOwner::Source(cand_owner)
+        };
+        if cand_is_own_param {
+            let Some(slot) = self.signatures.types.get(cand_ty).param_slot() else {
+                return Ok(false);
+            };
+            if slot >= bindings.len() {
+                return Ok(false);
+            }
+            if let Some(prev) = bindings[slot] {
+                return Ok(prev == expected_ty);
+            }
+            bindings[slot] = Some(expected_ty);
+            return Ok(true);
+        }
+        let (ckind, cname, cmod, cowner, cargs, ekind, ename, emod, eowner, eargs) = {
+            let c = self.signatures.types.get(cand_ty);
+            let e = self.signatures.types.get(expected_ty);
+            (
+                c.kind,
+                c.name.clone(),
+                c.module,
+                c.owner,
+                c.arguments.clone(),
+                e.kind,
+                e.name.clone(),
+                e.module,
+                e.owner,
+                e.arguments.clone(),
+            )
+        };
+        if cand_ty == expected_ty {
+            return Ok(true);
+        }
+        if ckind != ekind
+            || cname != ename
+            || cmod != emod
+            || cowner != eowner
+            || cargs.len() != eargs.len()
+        {
+            return Ok(false);
+        }
+        if ckind == SourceTypeKind::Parameter {
+            return Ok(false);
+        }
+        for (&ca, &ea) in cargs.iter().zip(eargs.iter()) {
+            if !self.unify_cand_type(ca, ea, cand_owner, bindings, depth + 1)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn match_user_method_signature(
+        &mut self,
+        cand_sym: SymRef,
+        method: &AbilityMethodSignature,
+        self_ty: TypeId,
+        concrete_self: TypeId,
+    ) -> Option<UserMethodMatch> {
+        let (fn_ty_id, type_params, reqs) = {
+            let Some((_, sig)) = self.signatures.function_signature_by_symbol(cand_sym) else {
+                return Some(UserMethodMatch::WrongReceiver);
+            };
+            let Some(fn_ty_id) = sig.ty else {
+                return Some(UserMethodMatch::WrongReceiver);
+            };
+            (
+                fn_ty_id,
+                sig.type_parameters.clone(),
+                sig.requirements.clone(),
+            )
+        };
+        let fn_args = self.signatures.types.get(fn_ty_id).arguments.clone();
+        let Some((&cand_ret, cand_params)) = fn_args.split_last() else {
+            return Some(UserMethodMatch::WrongReceiver);
+        };
+
+        let self_pos = method.params.iter().position(|&p| p == self_ty);
+        if let Some(idx) = self_pos {
+            let Some(&cand_p) = cand_params.get(idx) else {
+                return Some(UserMethodMatch::WrongReceiver);
+            };
+            let exp_p = self.replace_self(method.params[idx], self_ty, concrete_self, 0)?;
+            let mut probe = vec![None; type_params.len()];
+            let Ok(recv_matches) = self.unify_cand_type(cand_p, exp_p, cand_sym, &mut probe, 0)
+            else {
+                return None;
+            };
+            if !recv_matches {
+                return Some(UserMethodMatch::WrongReceiver);
+            }
+        }
+
+        if cand_params.len() != method.params.len() {
+            return Some(if self_pos.is_some() {
+                UserMethodMatch::BadSignature
+            } else {
+                UserMethodMatch::WrongReceiver
+            });
+        }
+
+        let mut expected_params = Vec::with_capacity(method.params.len());
+        for &mp in &method.params {
+            expected_params.push(self.replace_self(mp, self_ty, concrete_self, 0)?);
+        }
+        let expected_ret = self.replace_self(method.ret_ty, self_ty, concrete_self, 0)?;
+
+        let mut bindings = vec![None; type_params.len()];
+        for (&cp, &ep) in cand_params.iter().zip(expected_params.iter()) {
+            let Ok(ok) = self.unify_cand_type(cp, ep, cand_sym, &mut bindings, 0) else {
+                return None;
+            };
+            if !ok {
+                return Some(if self_pos.is_some() {
+                    UserMethodMatch::BadSignature
+                } else {
+                    UserMethodMatch::WrongReceiver
+                });
+            }
+        }
+        let Ok(ret_ok) = self.unify_cand_type(cand_ret, expected_ret, cand_sym, &mut bindings, 0)
+        else {
+            return None;
+        };
+        if !ret_ok {
+            return Some(UserMethodMatch::BadSignature);
+        }
+
+        let mut type_args = Vec::with_capacity(type_params.len());
+        let mut out_reqs = Vec::new();
+        for (i, &param_id) in type_params.iter().enumerate() {
+            let Some(actual_ty) = bindings[i] else {
+                return Some(UserMethodMatch::BadSignature);
+            };
+            type_args.push(TypeArgument {
+                parameter: param_id,
+                ty: actual_ty,
+            });
+            if let Some(req) = reqs.get(i) {
+                for ab in SourceAbility::ALL {
+                    if req.has_builtin(ab) {
+                        out_reqs.push((param_id, actual_ty, AbilityRef::Builtin(ab)));
+                    }
+                }
+                for &uab in &req.users {
+                    out_reqs.push((param_id, actual_ty, AbilityRef::User(uab)));
+                }
+            }
+        }
+        Some(UserMethodMatch::Matched {
+            type_args,
+            reqs: out_reqs,
+        })
+    }
+
+    fn prove_user_inner(
+        &mut self,
+        ty_id: TypeId,
+        ability_sym: SymRef,
+        depth: u32,
+    ) -> Option<ProofId> {
+        if !self.charge_work(0) {
+            return None;
+        }
+        if u64::from(depth) > MO_LIMIT_SOURCE_ABILITY_DEPTH {
+            let _ = self.fail(
+                ErrorCode::CheckAbilityDepth,
+                "the ability dependency path is too deep",
+                None,
+            );
+            return None;
+        }
+        if let Some(&existing) = self.cache.user_entries.get(&(ty_id, ability_sym)) {
+            return Some(existing);
+        }
+
+        let ty_kind = self.signatures.types.get(ty_id).kind;
+        if ty_kind == SourceTypeKind::Parameter {
+            let users = self.parameter_user_requirements(ty_id);
+            if self.error.is_some() {
+                return None;
+            }
+            if !users.contains(&ability_sym) {
+                let _ = self.missing_user(ty_id, ability_sym);
+                return None;
+            }
+            let proof_id = self.arena.alloc_user(ability_sym, ty_id);
+            self.arena.get_mut(proof_id).kind = AbilityImplementationKind::Parameter;
+            self.cache
+                .user_entries
+                .insert((ty_id, ability_sym), proof_id);
+            return Some(proof_id);
+        }
+
+        let denied = {
+            let ty = self.signatures.types.get(ty_id);
+            let is_actor = ty
+                .owner
+                .as_source()
+                .is_some_and(|sym| self.interfaces.symbol(sym).decl_kind == SyntaxKind::Actor);
+            let is_cap = ty.kind == SourceTypeKind::Named
+                && ty.module.is_none()
+                && is_capability_name(&ty.name);
+            ty.kind == SourceTypeKind::Function || is_actor || is_cap
+        };
+        if denied {
+            let _ = self.missing_user(ty_id, ability_sym);
+            return None;
+        }
+
+        let proof_id = self.arena.alloc_user(ability_sym, ty_id);
+        self.cache
+            .user_entries
+            .insert((ty_id, ability_sym), proof_id);
+
+        let (_, ab_sig) = self.signatures.ability_signature_by_symbol(ability_sym)?;
+        let (self_ty, methods) = (ab_sig.self_ty, ab_sig.methods.clone());
+        let ab_name = self.interfaces.symbol(ability_sym).name.clone();
+
+        let decl_mod = self
+            .signatures
+            .types
+            .get(ty_id)
+            .owner
+            .as_source()
+            .map(|s| self.interfaces.symbol(s).module);
+        let mut search_mods = Vec::with_capacity(2);
+        if let Some(dm) = decl_mod {
+            search_mods.push(dm);
+        }
+        if decl_mod != Some(ability_sym.module) {
+            search_mods.push(ability_sym.module);
+        }
+
+        let mut user_methods = Vec::with_capacity(methods.len());
+        for method in &methods {
+            let mut resolved_method: Option<UserAbilityMethodProof> = None;
+            let mut saw_bad_sig = false;
+            'modules: for &cand_mod in &search_mods {
+                let Some(sym_idx) = self
+                    .interfaces
+                    .scope(cand_mod)
+                    .find_symbol_index(method.name.as_bytes())
+                else {
+                    continue;
+                };
+                let count = self
+                    .interfaces
+                    .scope(cand_mod)
+                    .symbol(sym_idx)
+                    .overload_count;
+                for k in 0..count {
+                    let cand_sym = SymRef::new(cand_mod, SymIdx(sym_idx.0 + k));
+                    if self.interfaces.symbol(cand_sym).decl_kind != SyntaxKind::Fn {
+                        continue;
+                    }
+                    let m_res =
+                        self.match_user_method_signature(cand_sym, method, self_ty, ty_id)?;
+                    match m_res {
+                        UserMethodMatch::Matched { type_args, reqs } => {
+                            let mut parts = Vec::with_capacity(reqs.len());
+                            let mut part_parameters = Vec::with_capacity(reqs.len());
+                            for (param_id, actual_arg_ty, req_ab) in reqs {
+                                let sub_proof = match req_ab {
+                                    AbilityRef::Builtin(ab) => {
+                                        self.prove_inner(actual_arg_ty, ab, depth + 1)?
+                                    }
+                                    AbilityRef::User(sub_ab) => {
+                                        self.prove_user_inner(actual_arg_ty, sub_ab, depth + 1)?
+                                    }
+                                };
+                                parts.push(sub_proof);
+                                part_parameters.push(param_id);
+                            }
+                            resolved_method = Some(UserAbilityMethodProof {
+                                function: cand_sym,
+                                arguments: type_args,
+                                parts,
+                                part_parameters,
+                            });
+                            break 'modules;
+                        }
+                        UserMethodMatch::BadSignature => {
+                            saw_bad_sig = true;
+                        }
+                        UserMethodMatch::WrongReceiver => {}
+                    }
+                }
+            }
+            if let Some(m_proof) = resolved_method {
+                user_methods.push(m_proof);
+            } else if saw_bad_sig {
+                let message = format!(
+                    "{} doesn't have the right signature for ability {ab_name}",
+                    method.name
+                );
+                let _ = self.fail(
+                    ErrorCode::AbilityCustomizer,
+                    message,
+                    Some(
+                        "Implement each method of an ability with its exact parameter and return \
+                         types (reference 9.2).",
+                    ),
+                );
+                return None;
+            } else {
+                let _ = self.missing_user(ty_id, ability_sym);
+                return None;
+            }
+        }
+
+        self.arena.get_mut(proof_id).user_methods = user_methods;
+        Some(proof_id)
+    }
+
+    /// Proves that `ty` satisfies user-defined ability `ability_sym`.
+    #[must_use]
+    pub fn prove_user_ability(&mut self, ty: TypeId, ability_sym: SymRef) -> Option<ProofId> {
+        self.prove_user_inner(ty, ability_sym, 0)
     }
 
     fn check_constraints(&mut self, ty_id: TypeId, depth: u32) -> bool {
@@ -1420,6 +1956,33 @@ pub fn check_signature_abilities(
                 (field.ty, field.annotation_span)
             };
             if !check_type_ability_at(&mut abilities, field_ty, field_span, diags) {
+                diags.sort();
+                return false;
+            }
+        }
+    }
+
+    let ab_count = abilities.signatures.abilities.len();
+    for i in 0..ab_count {
+        abilities.work = 0;
+        let (ab_sym, method_count) = {
+            let a = &abilities.signatures.abilities[i];
+            (a.symbol, a.methods.len())
+        };
+        let ab_span = interfaces.symbol(ab_sym).name_span;
+        let _ = ab_span;
+        for m in 0..method_count {
+            let (m_span, params, ret_ty) = {
+                let method = &abilities.signatures.abilities[i].methods[m];
+                (method.span, method.params.clone(), method.ret_ty)
+            };
+            for param_ty in params {
+                if !check_type_ability_at(&mut abilities, param_ty, m_span, diags) {
+                    diags.sort();
+                    return false;
+                }
+            }
+            if !check_type_ability_at(&mut abilities, ret_ty, m_span, diags) {
                 diags.sort();
                 return false;
             }

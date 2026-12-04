@@ -52,16 +52,6 @@ struct StoredSessionRow
   expires_at: Time
 end
 
-struct RotatePlan
-  old_session_id: Text
-  new_session_id: Text
-  member_id: Text
-  token_hash: Text
-  csrf_token: Text
-  expires_at_iso: Text
-  now_iso: Text
-end
-
 ## Default session configuration (`arvo_session`, 14-day TTL).
 fn default_config(secure?: Bool) : SessionConfig
   SessionConfig(cookie_name: "arvo_session", ttl_seconds: default_ttl_seconds, secure?: secure?)
@@ -203,26 +193,6 @@ fn load(req: Api.Request, db: Sqlite.Database, clock: Clock, key: Bytes, cfg: Se
   )
 end
 
-fn run_rotate_tx(tx_db: Sqlite.Database, plan: RotatePlan) : Result(Unit, SessionError)
-  _del = try tx_db.execute(
-    "DELETE FROM arvo_sessions WHERE id = ?",
-    [Sqlite.String(plan.old_session_id)]
-  ).map_error(fn(e) Database(e) end)
-  _ins = try tx_db.execute(
-    "INSERT INTO arvo_sessions (id, member_id, token_hash, csrf_token, expires_at, last_seen_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-    [
-      Sqlite.String(plan.new_session_id),
-      Sqlite.String(plan.member_id),
-      Sqlite.String(plan.token_hash),
-      Sqlite.String(plan.csrf_token),
-      Sqlite.String(plan.expires_at_iso),
-      Sqlite.String(plan.now_iso),
-      Sqlite.String(plan.now_iso)
-    ]
-  ).map_error(fn(e) Database(e) end)
-  Ok(Unit)
-end
-
 ## Atomically revokes `old_session_id` and creates a fresh session + sealed cookie for `member_id`.
 fn rotate(
   db: Sqlite.Database,
@@ -234,16 +204,30 @@ fn rotate(
   cfg: SessionConfig
 ) : Result((Session, Text), SessionError)
   (sess, cookie_val, token_hash, now) = try prepare_material(rng, clock, key, member_id, cfg)
-  plan = RotatePlan(
-    old_session_id: old_session_id,
-    new_session_id: sess.id,
-    member_id: member_id,
-    token_hash: token_hash,
-    csrf_token: sess.csrf_token,
-    expires_at_iso: format_utc_iso(sess.expires_at),
-    now_iso: format_utc_iso(now)
+  now_iso = format_utc_iso(now)
+  _tx = try Sqlite.transaction(
+    db,
+    fn(tx_db)
+      _del = try tx_db.execute(
+        "DELETE FROM arvo_sessions WHERE id = ?",
+        [Sqlite.String(old_session_id)]
+      ).map_error(fn(e) Database(e) end)
+      _ins = try tx_db.execute(
+        "INSERT INTO arvo_sessions (id, member_id, token_hash, csrf_token, expires_at, last_seen_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [
+          Sqlite.String(sess.id),
+          Sqlite.String(sess.member_id),
+          Sqlite.String(token_hash),
+          Sqlite.String(sess.csrf_token),
+          Sqlite.String(format_utc_iso(sess.expires_at)),
+          Sqlite.String(now_iso),
+          Sqlite.String(now_iso)
+        ]
+      ).map_error(fn(e) Database(e) end)
+      Ok(Unit)
+    end,
+    fn(e) Database(e) end
   )
-  _tx = try Sqlite.transaction(db, plan, run_rotate_tx, fn(e) Database(e) end)
   Ok((sess, cookie_val))
 end
 

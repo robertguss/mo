@@ -29,7 +29,7 @@ use crate::apis::{
 use crate::context::{LowerResult, UNSET_EXPR};
 use crate::cps::{BodyLowerer, ContinuationKind};
 use crate::scalar::{lower_error_text, lower_operator, lower_to_text};
-use crate::types::{lower_ctors, lower_instance, lower_proof};
+use crate::types::{lower_ctors, lower_customizer_fn, lower_instance, lower_proof};
 
 pub(crate) fn lower_cps_kind(b: &BodyLowerer<'_, '_>, r: &CheckedExpression) -> SyntaxKind {
     if r.operation != TokenKind::Eof {
@@ -57,7 +57,10 @@ pub(crate) fn lower_cps_ability(
 ) -> LowerResult<ProofId> {
     for ab in &r.abilities {
         b.p.work(1)?;
-        if ab.operand == operand && b.p.proof(ab.implementation).ability == wanted {
+        if ab.operand == operand
+            && b.p.proof(ab.implementation).user_ability.is_none()
+            && b.p.proof(ab.implementation).ability == wanted
+        {
             return Ok(ab.implementation);
         }
     }
@@ -72,6 +75,13 @@ pub(crate) fn lower_cps_ability_native(r: &CheckedExpression) -> bool {
 }
 
 pub(crate) fn lower_cps_direct_function(b: &BodyLowerer<'_, '_>, r: &CheckedExpression) -> bool {
+    if r.user_ability.is_some() {
+        if r.operands.is_empty() {
+            return true;
+        }
+        let callee = b.row(r.operands[0]);
+        return callee.operands.is_empty() && callee.user_ability == r.user_ability;
+    }
     let Some(sym) = r.symbol else {
         return false;
     };
@@ -284,6 +294,45 @@ pub(crate) fn lower_cps_application(
     let r = b.row(row_id);
     let result = b.lower_ty(r.ty)?;
 
+    if let Some((ab_sym, method_idx)) = r.user_ability {
+        let Some(ab_use) = r
+            .abilities
+            .iter()
+            .find(|ab| b.p.proof(ab.implementation).user_ability == Some(ab_sym))
+        else {
+            return b.p.refuse(
+                ErrorCode::LowerUnfinished,
+                "user ability call missing proof",
+            );
+        };
+        let mut proof = ab_use.implementation;
+        let mut subst = b.subst;
+        lower_proof(b.p, &mut proof, &mut subst)?;
+        let Some(m_proof) =
+            b.p.proof(proof)
+                .user_methods
+                .get(method_idx as usize)
+                .cloned()
+        else {
+            return b.p.refuse(
+                ErrorCode::LowerUnfinished,
+                "user ability method missing proof",
+            );
+        };
+        let inst = lower_customizer_fn(
+            b.p,
+            m_proof.function,
+            &m_proof.arguments,
+            &m_proof.parts,
+            &m_proof.part_parameters,
+            subst,
+            b.owner,
+            b.depth,
+        )?;
+        let fn_name = b.p.instances[inst].fun.name.clone();
+        return b.p.expr_call(fn_name, args);
+    }
+
     // 1. Unary / binary operators
     if r.operation != TokenKind::Eof {
         let left = b.lower_ty(b.row(r.operands[0]).ty)?;
@@ -299,6 +348,7 @@ pub(crate) fn lower_cps_application(
             for ab in &r.abilities {
                 b.p.work(1)?;
                 if ab.operand != Some(r.operands[0])
+                    || b.p.proof(ab.implementation).user_ability.is_some()
                     || b.p.proof(ab.implementation).ability != SourceAbility::Order
                 {
                     continue;
@@ -432,6 +482,7 @@ pub(crate) fn lower_cps_application(
                                 owner: base_src.owner,
                                 arguments: vec![state_src],
                                 height: state_height.saturating_add(1),
+                                param_index: None,
                                 parameters: 0,
                             });
                             let opt_state_ty = b.lower_ty(opt_src)?;

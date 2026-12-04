@@ -119,6 +119,9 @@ pub enum SyntaxKind {
     ApiWrap,
     ApiMcp,
     ApiMcpTool,
+    Ability,
+    AbilityMethod,
+    ElseArm,
 }
 
 /// Surface token kind, independent of Bison's generated values (`enum mo_syntax_token`).

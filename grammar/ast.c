@@ -249,6 +249,8 @@ static MO_MUST_USE bool check(struct lexer *lx, const struct node *n, struct mo_
     case K_API_WRAP:
     case K_API_MCP_TOOL:
     case K_ACTOR_CALLS:
+    case K_ABILITY:
+    case K_ABILITY_METHOD:
         return true;
     case K_STRUCT:
         if (n->kids[2]->count == 0) {
@@ -312,6 +314,8 @@ static MO_MUST_USE bool check(struct lexer *lx, const struct node *n, struct mo_
             pending(stack, alternatives->kids[i - 1], true);
         return true;
     }
+    case K_ELSE_ARM:
+        return check_kids(n, 0, stack);
     case K_RECORD_UPDATE:
         for (int i = n->kids[1]->count; i > 0; i--) {
             const struct node *arg = n->kids[1]->kids[i - 1];

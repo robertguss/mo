@@ -208,6 +208,7 @@ impl<'a> TypeOverlay<'a> {
             owner: TypeOwner::None,
             arguments: args.clone(),
             height,
+            param_index: None,
             parameters,
         });
         self.builtin_cache.insert((name, args), id);

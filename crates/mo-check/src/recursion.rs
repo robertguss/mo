@@ -5,7 +5,9 @@ use std::collections::HashSet;
 
 use mo_base::{DiagBag, Diagnostic, Span};
 use mo_def::ErrorCode;
-use mo_def::limits::{MO_LIMIT_PROGRAM_CHECK_WORK, MO_LIMIT_SOURCE_ABILITY_DEPTH};
+use mo_def::limits::{
+    MO_LIMIT_PROGRAM_CHECK_WORK, MO_LIMIT_SOURCE_ABILITY_DEPTH, MO_LIMIT_TYPE_PARAMETERS,
+};
 use mo_syntax::SyntaxKind;
 
 use crate::abilities::{AbilityArena, TypeArgument};
@@ -116,22 +118,21 @@ impl<'a> RecursionCtx<'a> {
         let callee_fn = self.sig_to_fn[lo];
         let caller_sym = self.functions[caller].symbol;
         for arg in arguments {
-            let Some(target_letter) = self.signatures.types.get(arg.parameter).param_letter()
-            else {
+            let Some(target_slot) = self.signatures.types.get(arg.parameter).param_slot() else {
                 continue;
             };
             let arg_ty = self.signatures.types.get(arg.ty);
             let arg_params = arg_ty.parameters;
             let grows = arg_ty.kind != SourceTypeKind::Parameter;
-            for letter in 0..26 {
+            for slot in 0..(MO_LIMIT_TYPE_PARAMETERS as usize) {
                 if !self.work() {
                     return false;
                 }
-                if (arg_params & (1u32 << letter)) == 0 {
+                if (arg_params & (1u32 << slot)) == 0 {
                     continue;
                 }
-                let source = self.parameter_node(caller, letter);
-                let target = self.parameter_node(callee_fn, target_letter);
+                let source = self.parameter_node(caller, slot);
+                let target = self.parameter_node(callee_fn, target_slot);
                 self.edges[source].push(Edge {
                     target,
                     caller: caller_sym,
@@ -165,6 +166,11 @@ impl<'a> RecursionCtx<'a> {
         {
             return false;
         }
+        for um in &proof.user_methods {
+            if !self.add_edges(caller, Some(um.function), &um.arguments) {
+                return false;
+            }
+        }
         for &part in &proof.parts {
             if !self.walk_proof(caller, part, depth + 1) {
                 return false;
@@ -178,6 +184,13 @@ impl<'a> RecursionCtx<'a> {
         for &part in &proof.decode_parts {
             if !self.walk_proof(caller, part, depth + 1) {
                 return false;
+            }
+        }
+        for um in &proof.user_methods {
+            for &part in &um.parts {
+                if !self.walk_proof(caller, part, depth + 1) {
+                    return false;
+                }
             }
         }
         true
@@ -329,7 +342,7 @@ pub fn check_recursion(
         };
         let mask = signatures.types.get(ty_id).parameters;
         masks[i] = mask;
-        for j in 0..26 {
+        for j in 0..(MO_LIMIT_TYPE_PARAMETERS as usize) {
             if signatures.work == MO_LIMIT_PROGRAM_CHECK_WORK {
                 let diag = Diagnostic::new(
                     ErrorCode::CheckProgramWork,

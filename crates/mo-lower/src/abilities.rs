@@ -110,6 +110,7 @@ fn result_source_type(p: &mut Lowering<'_>, ok_type: TypeId) -> LowerResult<Type
         owner: TypeOwner::None,
         arguments: vec![ok_type, err_type],
         height: ok_height.saturating_add(1),
+        param_index: None,
         parameters: ok_params,
     }))
 }
@@ -638,6 +639,7 @@ fn derive_collection_text(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResu
                 owner: TypeOwner::None,
                 arguments: orig.arguments.clone(),
                 height: orig.height,
+                param_index: None,
                 parameters: orig.parameters,
             });
             p.types_overlay.alloc(SourceType {
@@ -647,6 +649,7 @@ fn derive_collection_text(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResu
                 owner: TypeOwner::None,
                 arguments: vec![pair],
                 height: orig.height.saturating_add(1),
+                param_index: None,
                 parameters: orig.parameters,
             })
         } else {
@@ -657,6 +660,7 @@ fn derive_collection_text(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResu
                 owner: TypeOwner::None,
                 arguments: orig.arguments,
                 height: orig.height,
+                param_index: None,
                 parameters: orig.parameters,
             })
         };
@@ -1458,7 +1462,7 @@ fn subst_struct_field_source(
         if st.kind == SourceTypeKind::Parameter {
             let mut mapped = orig;
             for (i, &gp) in g_args.iter().enumerate() {
-                if p.source_type(gp).name.as_bytes().first() == st.name.as_bytes().first() {
+                if p.source_type(gp).name == st.name {
                     mapped = a_args[i];
                     break;
                 }
@@ -1492,6 +1496,7 @@ fn subst_struct_field_source(
             owner: st.owner,
             arguments: new_args,
             height,
+            param_index: None,
             parameters: mask,
         });
         stack.pop();
@@ -1514,6 +1519,7 @@ fn sqlite_result_ty(
         owner: TypeOwner::None,
         arguments: vec![ok_src, err_src],
         height: p.source_type(ok_src).height.saturating_add(1),
+        param_index: None,
         parameters: ok_params,
     });
     lower_type(p, res_src, subst)

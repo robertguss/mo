@@ -216,8 +216,10 @@ impl<'a> InferState<'a> {
                         g.service = prev.service;
                         g.tool = prev.tool;
                         g.function_type = prev.function_type;
+                        g.type_parameters = prev.type_parameters;
                         g.requirements = prev.requirements;
                         g.parameters = prev.parameters;
+                        g.user_ability = prev.user_ability;
                         g.json_decode = prev.json_decode;
                     }
                 }
@@ -483,6 +485,9 @@ impl<'a> InferState<'a> {
             | SyntaxKind::Binder
             | SyntaxKind::Else
             | SyntaxKind::Arm
+            | SyntaxKind::ElseArm
+            | SyntaxKind::Ability
+            | SyntaxKind::AbilityMethod
             | SyntaxKind::NamedArg
             | SyntaxKind::Underscore
             | SyntaxKind::Rest
@@ -933,7 +938,23 @@ impl<'a> InferState<'a> {
         let name_bytes = self.node_text(name_nid);
         let ability = qualified && matches!(name_bytes, b"to_text" | b"compare" | b"to_json");
         let mut data = None;
-        if !simulation
+        let mut qual_ability_step2: Option<(crate::ids::SymRef, NodeId)> = None;
+        if qualified
+            && c1_kind == SyntaxKind::Qualified
+            && !simulation
+            && !actor_op
+            && !apitest
+            && let Some(Some(step2)) = children.get(start)
+            && self.node(*step2).kind == SyntaxKind::FieldAccess
+            && let Some((ab_sym, _)) = self.definition(name_nid, Some(c0))
+            && self.interfaces.symbol(ab_sym).decl_kind == SyntaxKind::Ability
+            && let Some(method_nid) = self.node(*step2).children.first().copied().flatten()
+        {
+            qual_ability_step2 = Some((ab_sym, method_nid));
+        }
+        if !self.failed
+            && qual_ability_step2.is_none()
+            && !simulation
             && !actor_op
             && !apitest
             && builtin.is_none()
@@ -947,7 +968,12 @@ impl<'a> InferState<'a> {
             }
             data = def.and_then(|(s, _)| self.data_type(s));
         }
-        let mut v = if simulation {
+        let mut v = if self.failed {
+            InferValue::none()
+        } else if let Some((ab_sym, method_nid)) = qual_ability_step2 {
+            start += 1;
+            self.user_ability_method_value(ab_sym, method_nid)
+        } else if simulation {
             self.simulation_call(name_nid, start_call_args)
         } else if actor_op {
             self.actor_call(name_nid, start_call_args)
@@ -1113,7 +1139,9 @@ impl<'a> InferState<'a> {
                         {
                             return InferValue::none();
                         }
-                        if self.checked && method.symbol.is_some() {
+                        if self.checked
+                            && (method.symbol.is_some() || method.user_ability.is_some())
+                        {
                             if !self.record_syntax(member_name, method.clone()) {
                                 return InferValue::none();
                             }
@@ -1201,6 +1229,9 @@ impl<'a> InferState<'a> {
                 loop_ctx: self.capture_loop,
                 path: self.capture_path,
                 depth: self.lambda_depth + 1,
+                scoped_call: None,
+                cap_captures: Vec::new(),
+                generic_captures: 0,
             });
             if let Some(gid) = emitted.graph {
                 self.emitted[gid.index()].lambda = Some(lam_id);

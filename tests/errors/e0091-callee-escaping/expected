@@ -1,0 +1,11 @@
+error E0091: an anonymous function can't capture a capability  tests/errors/e0091-callee-escaping/main.mo:8:13
+
+  8 |   keep(fn() console.print("escaped") end)
+    |             ^^^^^^^ pass capabilities as parameters instead
+
+  --> tests/errors/e0091-callee-escaping/main.mo:7:8
+  7 | fn run(console: Console) : fn()
+    |        ^^^^^^^ declared here
+
+Anonymous functions can't capture capabilities, or values holding them (reference 11.4).
+

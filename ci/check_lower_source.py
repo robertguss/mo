@@ -367,8 +367,8 @@ SPEC_CASES = {
                       "allows right: \"λ\", result: (6, \"λ\"), left: 3\n"
                       "forbids result: (2.5, false), left: 1.25, right: true\nend\n"
                       "(left + left, right)\nend\nfn main()\nend", {
-                          "Main::Main.mixed(Text, Int).promise.1.allows.1": ["returned", "0"],
-                          "Main::Main.mixed(Bool, Decimal).promise.1.forbids.1": ["returned", "2"],
+                          "Main::Main.mixed(Int, Text).promise.1.allows.1": ["returned", "0"],
+                          "Main::Main.mixed(Decimal, Bool).promise.1.forbids.1": ["returned", "2"],
                       }),
     "custom_order": ("struct Box\nvalue: Int\nend\n"
                      "fn compare(a: Box, b: Box) : Ordering\n"

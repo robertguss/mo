@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 
 use mo_base::Span;
 use mo_def::ErrorCode;
-use mo_def::limits::MO_LIMIT_SOURCE_TYPE_DEPTH;
+use mo_def::limits::{MO_LIMIT_SOURCE_TYPE_DEPTH, MO_LIMIT_TYPE_PARAMETERS};
 use mo_syntax::{NodeId, SyntaxKind};
 
 use crate::abilities::SourceAbility;
@@ -392,13 +392,14 @@ impl<'a> InferState<'a> {
         if term.shape.owner != TypeOwner::Source(owner_sym) {
             return false;
         }
-        let bytes = term.shape.name.as_bytes();
-        if bytes.len() == 1 && bytes[0].is_ascii_uppercase() {
-            let letter = (bytes[0] - b'A') as usize;
-            (self.enclosing.requirements[letter] & SourceAbility::Number.bit()) != 0
-        } else {
-            false
-        }
+        self.enclosing
+            .type_parameters
+            .iter()
+            .zip(&self.enclosing.requirements)
+            .any(|(&tp, req)| {
+                self.signatures.types.get(tp).name == term.shape.name
+                    && req.has_builtin(SourceAbility::Number)
+            })
     }
 
     pub(crate) fn unify(&mut self, a: TermId, b: TermId, depth: u32) -> bool {
@@ -558,7 +559,7 @@ impl<'a> InferState<'a> {
     pub(crate) fn annotation(
         &mut self,
         ty_id: TypeId,
-        mut parameters: Option<&mut [Option<TermId>; 26]>,
+        mut parameters: Option<&mut [Option<TermId>]>,
         depth: u32,
     ) -> Option<TermId> {
         if depth == 0 && !self.signatures.signature_type_available(Some(ty_id)) {
@@ -570,7 +571,7 @@ impl<'a> InferState<'a> {
         if !self.type_depth(depth) {
             return None;
         }
-        let (kind, name, module, owner, arity, params_mask, height) = {
+        let (kind, name, module, owner, arity, params_mask, height, param_slot) = {
             let ty = self.signatures.types.get(ty_id);
             (
                 ty.kind,
@@ -580,6 +581,7 @@ impl<'a> InferState<'a> {
                 ty.arguments.len(),
                 ty.parameters,
                 ty.height,
+                ty.param_slot(),
             )
         };
         if parameters.is_none() || params_mask == 0 {
@@ -613,14 +615,14 @@ impl<'a> InferState<'a> {
         }
         if kind == SourceTypeKind::Parameter
             && let Some(params) = parameters.as_deref_mut()
+            && let Some(slot) = param_slot
         {
-            let letter = (name.as_bytes()[0] - b'A') as usize;
-            debug_assert!(letter < 26);
-            if let Some(existing) = params[letter] {
+            debug_assert!((slot as u64) < MO_LIMIT_TYPE_PARAMETERS);
+            if let Some(existing) = params[slot] {
                 return Some(existing);
             }
             let fresh_id = self.fresh(0)?;
-            params[letter] = Some(fresh_id);
+            params[slot] = Some(fresh_id);
             return Some(fresh_id);
         }
         let id = self.make_type(TermShape {
@@ -726,22 +728,6 @@ impl<'a> InferState<'a> {
         }
         self.notes_tail = Some(nid);
         true
-    }
-
-    pub(crate) fn parameter_type(&self, ty_id: TypeId, bit: u32) -> Option<TypeId> {
-        let ty = self.signatures.types.get(ty_id);
-        if (ty.parameters & bit) == 0 {
-            return None;
-        }
-        if ty.kind == SourceTypeKind::Parameter {
-            return Some(ty_id);
-        }
-        for &arg in &ty.arguments {
-            if let Some(found) = self.parameter_type(arg, bit) {
-                return Some(found);
-            }
-        }
-        None
     }
 
     fn map_key_order(&mut self, a: &LiteralKeyEntry, b: &LiteralKeyEntry) -> Option<Ordering> {

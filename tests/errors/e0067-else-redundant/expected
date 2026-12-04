@@ -1,0 +1,9 @@
+error E0067: else arm is unreachable  tests/errors/e0067-else-redundant/main.mo:7:5
+
+  7 |     else: 2
+    |     ^^^^^^^
+  8 |   end
+    | ^^ already covered by earlier arms
+
+Earlier arms already cover every possible value, so else: can never run (reference 7.2).
+
