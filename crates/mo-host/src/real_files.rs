@@ -24,6 +24,7 @@ use rustix::fs::{
 use rustix::io::{Errno, fcntl_dupfd_cloexec, pread, pwrite, read, write};
 
 use crate::HostError;
+use crate::files_common::make_stat;
 use crate::files_common::{
     EntryKind, FileProblem, errno_to_problem, find_case_tag, make_file_error, make_file_ok,
     make_names_or_entries, normalize_path,
@@ -1398,6 +1399,9 @@ pub(crate) fn call_real_folder(
     if op == HostOpId::FilesRename {
         return real_rename(heap, types, resolver, folder, result_ty, args);
     }
+    if op == HostOpId::FilesTempFolder {
+        return real_temp_folder(heap, types, resolver, folder, result_ty, &args[1]);
+    }
     let path_res = if op == HostOpId::FilesReadOnly {
         Ok(String::new())
     } else {
@@ -1429,7 +1433,11 @@ pub(crate) fn call_real_folder(
         HostOpId::FilesExists | HostOpId::ReadfilesExists => PathMode::Exists,
         HostOpId::FilesWriteText => PathMode::Write,
         HostOpId::FilesAppendText => PathMode::Append,
-        HostOpId::FilesRemove => PathMode::Remove,
+        HostOpId::FilesRemove
+        | HostOpId::FilesStatRaw
+        | HostOpId::ReadfilesStatRaw
+        | HostOpId::FilesRemoveFolder
+        | HostOpId::FilesRemoveAll => PathMode::Remove,
         HostOpId::FilesMakeFolder => PathMode::MakeFolder,
         HostOpId::FilesList
         | HostOpId::ReadfilesList
@@ -1501,6 +1509,40 @@ pub(crate) fn call_real_folder(
             }
         }
         PathMode::Remove => {
+            if matches!(op, HostOpId::FilesStatRaw | HostOpId::ReadfilesStatRaw) {
+                return match stat_fields(&resolved.stat) {
+                    Ok((kind, size, mtime)) => make_stat(heap, types, result_ty, kind, size, mtime),
+                    Err(problem) => make_file_error(heap, types, result_ty, &args[1], problem),
+                };
+            }
+            if matches!(op, HostOpId::FilesRemoveFolder | HostOpId::FilesRemoveAll) {
+                if resolved.name == "." || resolved.name.is_empty() {
+                    return make_file_error(
+                        heap,
+                        types,
+                        result_ty,
+                        &args[1],
+                        FileProblem::not_allowed(false),
+                    );
+                }
+                let ok = make_file_ok(heap, types, result_ty, Value::Unit)?;
+                let result = if op == HostOpId::FilesRemoveFolder {
+                    unlinkat(&resolved.fd, resolved.name.as_str(), AtFlags::REMOVEDIR)
+                        .map_err(errno_to_problem)
+                } else {
+                    let name = std::ffi::CString::new(resolved.name.as_str()).map_err(|_| {
+                        HostError::Bug {
+                            reason: "normalized file path contains NUL",
+                            detail: None,
+                        }
+                    })?;
+                    remove_tree(resolved.fd.as_fd(), &name, 0, &mut 0)
+                };
+                return match result {
+                    Ok(()) => Ok(ok),
+                    Err(problem) => make_file_error(heap, types, result_ty, &args[1], problem),
+                };
+            }
             if FileType::from_raw_mode(resolved.stat.st_mode) == FileType::Directory {
                 return make_file_error(
                     heap,
@@ -1766,4 +1808,114 @@ pub fn open_confined_file(
     let mtime_nsec = res.stat.st_mtime_nsec as i64;
     let file = std::fs::File::from(res.fd);
     Some((file, size, mtime_sec, mtime_nsec))
+}
+
+fn remove_tree(
+    parent: BorrowedFd<'_>,
+    name: &std::ffi::CStr,
+    depth: u64,
+    steps: &mut u32,
+) -> Result<(), FileProblem> {
+    if depth >= MO_LIMIT_OPEN_FOLDERS {
+        return Err(FileProblem::failed(
+            "remove_all exceeds MO_LIMIT_OPEN_FOLDERS",
+        ));
+    }
+    step(steps)?;
+    let observed = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(errno_to_problem)?;
+    if FileType::from_raw_mode(observed.st_mode) != FileType::Directory {
+        return unlinkat(parent, name, AtFlags::empty()).map_err(errno_to_problem);
+    }
+    let child = openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(errno_to_problem)?;
+    let opened = fstat(&child).map_err(errno_to_problem)?;
+    if opened.st_dev != observed.st_dev || opened.st_ino != observed.st_ino {
+        return Err(FileProblem::failed("changed while being used"));
+    }
+    let mut entries = rustix::fs::Dir::read_from(&child).map_err(errno_to_problem)?;
+    while let Some(entry) = entries.read() {
+        let entry = entry.map_err(errno_to_problem)?;
+        let leaf = entry.file_name();
+        if !matches!(leaf.to_bytes(), b"." | b"..") {
+            remove_tree(child.as_fd(), leaf, depth + 1, steps)?;
+        }
+    }
+    let current = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(errno_to_problem)?;
+    if current.st_dev != opened.st_dev || current.st_ino != opened.st_ino {
+        return Err(FileProblem::failed("changed while being used"));
+    }
+    unlinkat(parent, name, AtFlags::REMOVEDIR).map_err(errno_to_problem)
+}
+
+fn stat_fields(stat: &Stat) -> Result<(&'static str, i64, i64), FileProblem> {
+    let kind = match FileType::from_raw_mode(stat.st_mode) {
+        FileType::RegularFile => "file",
+        FileType::Directory => "folder",
+        FileType::Symlink => "link",
+        _ => "other",
+    };
+    let micros = i128::from(stat.st_mtime) * 1_000_000 + i128::from(stat.st_mtime_nsec) / 1000;
+    let micros = i64::try_from(micros).map_err(|_| FileProblem::failed("mtime is outside Time"))?;
+    if !(mo_def::limits::MO_TIME_MIN_US..=mo_def::limits::MO_TIME_MAX_US).contains(&micros) {
+        return Err(FileProblem::failed("mtime is outside Time"));
+    }
+    Ok((kind, stat.st_size, micros))
+}
+
+fn temp_folder(root: BorrowedFd<'_>, prefix: &str) -> Result<String, FileProblem> {
+    if !crate::files_common::valid_temp_prefix(prefix) {
+        return Err(FileProblem::failed(
+            "temporary folder needs a single name prefix",
+        ));
+    }
+    for _ in 0..mo_def::limits::MO_LIMIT_TEMP_FOLDER_TRIES {
+        let mut entropy = [0_u8; 16];
+        getrandom::fill(&mut entropy)
+            .map_err(|_| FileProblem::failed("temporary folder randomness"))?;
+        let mut name = String::from(prefix);
+        name.push('-');
+        for byte in entropy {
+            use std::fmt::Write as _;
+            let _ = write!(name, "{byte:02x}");
+        }
+        match mkdirat(root, name.as_str(), Mode::from_raw_mode(0o700)) {
+            Ok(()) => return Ok(name),
+            Err(Errno::EXIST) => continue,
+            Err(err) => return Err(errno_to_problem(err)),
+        }
+    }
+    Err(FileProblem::failed(
+        "temporary folder name collision limit exceeded",
+    ))
+}
+
+fn real_temp_folder(
+    heap: &Heap,
+    types: &TypeTable,
+    resolver: &mut ResolverState,
+    folder: &Rc<RealFolder>,
+    result_ty: u32,
+    prefix: &Value,
+) -> Result<Value, HostError> {
+    let root = match resolve_folder_root(resolver, folder) {
+        Ok(root) => root,
+        Err(problem) => return make_file_error(heap, types, result_ty, prefix, problem),
+    };
+    let path = match temp_folder(root.as_fd(), prefix.as_text()) {
+        Ok(path) => path,
+        Err(problem) => return make_file_error(heap, types, result_ty, prefix, problem),
+    };
+    let result = heap
+        .alloc_text(path.clone())
+        .map_err(HostError::from)
+        .and_then(|value| make_file_ok(heap, types, result_ty, value));
+    if result.is_err() {
+        let _ = unlinkat(&root, path.as_str(), AtFlags::REMOVEDIR);
+    }
+    result
 }

@@ -27,6 +27,12 @@ license = "MIT OR Apache-2.0"
 version = "0.8.0"
 
 [workspace.dependencies]
+blake3 = { version = "1.8", default-features = false, features = ["pure"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+jiff-tzdb = "1.0"
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "alloc"] }
+regex-lite = "0.1"
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 # Internal workspace crates
 mo-base = { path = "crates/mo-base" }
 mo-bytecode = { path = "crates/mo-bytecode" }

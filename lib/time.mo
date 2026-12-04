@@ -3,6 +3,19 @@
 ## and the VM writes the same text forms inside other values. These tests pin what the reference
 ## says each one does.
 module Time
+expose unix_millis,
+unix_seconds,
+from_unix_millis,
+from_unix_seconds,
+from_utc,
+year,
+month,
+day,
+hour,
+minute,
+second,
+microsecond,
+day_of_week
 
 test "durations count whole microseconds made from an Int"
   assert 5.seconds == 5000.milliseconds
@@ -193,4 +206,96 @@ test "a fixed clock tells the time it was given and advances on sleep"
   Clock.sleep(clock, 30.seconds)
   assert clock.now.to_text == "2026-10-12T02:15:31.5Z"
   assert Clock.fixed(t + 1.day).now == t + 1.day
+end
+
+fn unix_millis(time: Time) : Int
+  time.unix_micros.floor_div(1000)
+end
+
+fn unix_seconds(time: Time) : Int
+  time.unix_micros.floor_div(1000000)
+end
+
+fn from_unix_millis(count: Int) : Option(Time)
+  Time.from_unix_micros(try count.checked_mul(1000))
+end
+
+fn from_unix_seconds(count: Int) : Option(Time)
+  Time.from_unix_micros(try count.checked_mul(1000000))
+end
+
+fn from_utc(year: Int, month: Int, day: Int, hour: Int, minute: Int, second: Int, micro: Int) : Option(
+  Time
+)
+  return None if year < 1 or year > 9999 or month < 1 or month > 12
+  return None if day < 1 or day > 31 or hour < 0 or hour > 23
+  return None if minute < 0 or minute > 59 or second < 0 or second > 59
+  return None if micro < 0 or micro > 999999
+  date = "#{padded(year, 4)}-#{padded(month, 2)}-#{padded(day, 2)}"
+  clock = "#{padded(hour, 2)}:#{padded(minute, 2)}:#{padded(second, 2)}"
+  Time.parse("#{date}T#{clock}.#{padded(micro, 6)}Z")
+end
+
+fn padded(n: Int, places: Int) : Text
+  n.to_text.pad_left_with(places, '0')
+end
+
+fn year(time: Time) : Int
+  utc_field(time, 0, 4)
+end
+
+fn month(time: Time) : Int
+  utc_field(time, 5, 7)
+end
+
+fn day(time: Time) : Int
+  utc_field(time, 8, 10)
+end
+
+fn hour(time: Time) : Int
+  utc_field(time, 11, 13)
+end
+
+fn minute(time: Time) : Int
+  utc_field(time, 14, 16)
+end
+
+fn second(time: Time) : Int
+  utc_field(time, 17, 19)
+end
+
+fn microsecond(time: Time) : Int
+  time.unix_micros.floor_mod(1000000)
+end
+
+fn day_of_week(time: Time) : Int
+  (time.unix_micros.floor_div(86400000000) + 3).floor_mod(7) + 1
+end
+
+fn utc_field(time: Time, start: Int, end_at: Int) : Int
+  time.to_text.slice(start, end_at).to_int or stop "UTC field in Time text"
+end
+
+test "microsecond times retain precision and use floor rounding before the epoch"
+  t = Time.from_utc(1969, 12, 31, 23, 59, 59, 999999) or stop "pre-epoch fixture"
+  assert t.unix_micros == -1
+  assert t.unix_millis == -1
+  assert t.unix_seconds == -1
+  assert t.microsecond == 999999
+  assert t.day_of_week == 3
+  assert (t.year, t.month, t.day) == (1969, 12, 31)
+  assert (t.hour, t.minute, t.second) == (23, 59, 59)
+  assert from_unix_millis(-1).map(microsecond) == Some(999000)
+  assert Time.from_unix_micros(0).map(day_of_week) == Some(4)
+  assert Time.from_utc(2025, 2, 29, 0, 0, 0, 0) == None
+  assert (-10).microseconds.in_microseconds == -10
+  assert 1.microsecond.in_microseconds == 1
+end
+
+test "a fake monotonic clock advances with sleep from a zero origin"
+  start = Time.from_unix_micros(87000000) or stop "fixture"
+  clock = Clock.fixed(start)
+  assert clock.monotonic == 0.microseconds
+  clock.sleep(345.microseconds)
+  assert clock.monotonic == 345.microseconds
 end

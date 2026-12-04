@@ -4,10 +4,13 @@
 
 mod bigint;
 mod collections;
+mod compress;
 mod crypto;
 mod json;
 mod number;
+mod regex_prim;
 mod text;
+mod tz;
 mod unicode;
 #[rustfmt::skip]
 mod unicode16_data;
@@ -80,6 +83,7 @@ pub fn call(
         | PrimId::IntToText
         | PrimId::IntSeconds
         | PrimId::IntMilliseconds
+        | PrimId::IntMicroseconds
         | PrimId::IntMinutes
         | PrimId::IntHours
         | PrimId::IntDays
@@ -128,6 +132,9 @@ pub fn call(
         | PrimId::TimeToText
         | PrimId::TimeParse
         | PrimId::DurationInMilliseconds
+        | PrimId::TimeFromUnixMicros
+        | PrimId::TimeUnixMicros
+        | PrimId::DurationInMicroseconds
         | PrimId::DurationInSeconds
         | PrimId::DurationToText => number::call(heap, types, prim, params, result_ty, args),
 
@@ -290,8 +297,27 @@ pub fn call(
         | PrimId::Unicode16Letter
         | PrimId::Unicode16Digit => unicode::call(heap, prim, args),
 
-        // Crypto (9 primitives)
+        PrimId::TzOffsetRaw | PrimId::TzResolveLocalRaw => {
+            tz::call(heap, types, prim, result_ty, args)
+        }
+        PrimId::CompressGzipRaw
+        | PrimId::CompressGunzipRaw
+        | PrimId::CompressDeflateRaw
+        | PrimId::CompressInflateRaw
+        | PrimId::CompressZstdCompressRaw
+        | PrimId::CompressZstdDecompressRaw => compress::call(heap, types, prim, result_ty, args),
+        PrimId::RegexValidateRaw
+        | PrimId::RegexCapturesRaw
+        | PrimId::RegexReplaceRaw
+        | PrimId::RegexSplitRaw => regex_prim::call(heap, types, prim, result_ty, args),
         PrimId::CryptoSha256
+        | PrimId::CryptoSha512
+        | PrimId::CryptoHmacSha512
+        | PrimId::CryptoBlake3
+        | PrimId::CryptoEd25519PublicKeyRaw
+        | PrimId::CryptoEd25519SignRaw
+        | PrimId::CryptoP256PublicKeyRaw
+        | PrimId::CryptoP256SignRaw
         | PrimId::CryptoHmacSha256
         | PrimId::CryptoConstantTimeEq
         | PrimId::CryptoSealRaw

@@ -306,4 +306,29 @@ PRIM(TEXT_TO_BIG,               "Text",      "to_big",            "fn(Text) : Op
 
 PRIM(BYTES_PUSH,               "Bytes",     "push",             "fn(Bytes, Byte) : Bytes",                   "ob",  "")
 
+
+PRIM(CRYPTO_SHA512, "Crypto", "sha512", "fn(Bytes) : Bytes", "b", "")
+PRIM(CRYPTO_HMAC_SHA512, "Crypto", "hmac_sha512", "fn(Bytes, Bytes) : Bytes", "bb", "")
+PRIM(CRYPTO_BLAKE3, "Crypto", "blake3", "fn(Bytes) : Bytes", "b", "")
+PRIM(CRYPTO_ED25519_PUBLIC_KEY_RAW, "Crypto", "ed25519_public_key_raw", "fn(Bytes) : Option(Bytes)", "b", "")
+PRIM(CRYPTO_ED25519_SIGN_RAW, "Crypto", "ed25519_sign_raw", "fn(Bytes, Bytes) : Option(Bytes)", "bb", "")
+PRIM(CRYPTO_P256_PUBLIC_KEY_RAW, "Crypto", "p256_public_key_raw", "fn(Bytes) : Option(Bytes)", "b", "")
+PRIM(CRYPTO_P256_SIGN_RAW, "Crypto", "p256_sign_raw", "fn(Bytes, Bytes) : Option(Bytes)", "bb", "")
+PRIM(REGEX_VALIDATE_RAW, "Regex", "validate_raw", "fn(Text) : Option(Text)", "b", "")
+PRIM(REGEX_CAPTURES_RAW, "Regex", "captures_raw", "fn(Text, Text, Int) : List(List(Option((Int, Int))))", "bbb", "")
+PRIM(REGEX_REPLACE_RAW, "Regex", "replace_raw", "fn(Text, Text, Text, Int) : Result(Text, Text)", "bbbb", "")
+PRIM(REGEX_SPLIT_RAW, "Regex", "split_raw", "fn(Text, Text) : List(Text)", "bb", "")
+PRIM(COMPRESS_GZIP_RAW, "Compress", "gzip_raw", "fn(Bytes) : Result(Bytes, Text)", "b", "")
+PRIM(COMPRESS_GUNZIP_RAW, "Compress", "gunzip_raw", "fn(Bytes, Int) : Result(Bytes, Text)", "bb", "")
+PRIM(COMPRESS_DEFLATE_RAW, "Compress", "deflate_raw", "fn(Bytes) : Result(Bytes, Text)", "b", "")
+PRIM(COMPRESS_INFLATE_RAW, "Compress", "inflate_raw", "fn(Bytes, Int) : Result(Bytes, Text)", "bb", "")
+PRIM(COMPRESS_ZSTD_COMPRESS_RAW, "Compress", "zstd_compress_raw", "fn(Bytes) : Result(Bytes, Text)", "b", "")
+PRIM(COMPRESS_ZSTD_DECOMPRESS_RAW, "Compress", "zstd_decompress_raw", "fn(Bytes, Int) : Result(Bytes, Text)", "bb", "")
+PRIM(TZ_OFFSET_RAW, "Tz", "offset_raw", "fn(Text, Time) : Option((Int, Bool, Text))", "bb", "")
+PRIM(TZ_RESOLVE_LOCAL_RAW, "Tz", "resolve_local_raw", "fn(Text, Time) : Option((Int, Int, Int))", "bb", "")
+PRIM(INT_MICROSECONDS, "Int", "microseconds", "fn(Int) : Duration", "b", "")
+PRIM(DURATION_IN_MICROSECONDS, "Duration", "in_microseconds", "fn(Duration) : Int", "b", "")
+PRIM(TIME_UNIX_MICROS, "Time", "unix_micros", "fn(Time) : Int", "b", "")
+PRIM(TIME_FROM_UNIX_MICROS, "Time", "from_unix_micros", "fn(Int) : Option(Time)", "b", "")
+
 #undef PRIM

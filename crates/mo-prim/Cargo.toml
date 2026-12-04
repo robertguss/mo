@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+blake3.workspace = true
+flate2.workspace = true
+jiff-tzdb.workspace = true
+p256.workspace = true
+regex-lite.workspace = true
+ruzstd.workspace = true
 aes-gcm.workspace = true
 hmac.workspace = true
 mo-bytecode.workspace = true

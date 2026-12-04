@@ -44,12 +44,13 @@ use crate::types::{capability_allowed, is_capability_name};
 
 /// Library modules loaded lazily only when a `use` line (or implicit `api`/`Sqlite`/`Network` mention)
 /// requests them (`src/check/load.c:on_use`).
-pub const ON_USE_LIBRARY_MODULES: [&str; 20] = [
+pub const ON_USE_LIBRARY_MODULES: [&str; 23] = [
     "Api",
     "BTreeMap",
     "Base64",
     "Cli",
     "Command",
+    "Compress",
     "Crypto",
     "Csv",
     "Date",
@@ -60,8 +61,10 @@ pub const ON_USE_LIBRARY_MODULES: [&str; 20] = [
     "Network",
     "Path",
     "PriorityQueue",
+    "Regex",
     "Sqlite",
     "Toml",
+    "Tz",
     "Unicode16",
     "Url",
     "Uuid",

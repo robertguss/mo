@@ -2060,8 +2060,8 @@ taking `b: Int`), all `: Int`. `checked_add`, `checked_sub` and `checked_mul`
 `(b: Int) : Option(Int)`. `bit_and`, `bit_or` and `bit_xor` take `b: Int` and give the two's-complement bitwise result `: Int`; `bit_not : Int` complements every bit. `shl(n: Int)`, `shr(n: Int)` and `ushr(n: Int) : Int` shift left, arithmetic right and unsigned right; a count outside `0` to `63` is a bug. `to_decimal : Decimal`, `to_float : Float` (rounded
 to the nearest float), `to_big : BigInt`, `to_byte : Option(Byte)`,
 `to_char : Option(Char)`, `to_text : Text`. `seconds`, `milliseconds`,
-`minutes`, `hours` and `days : Duration`, also named `second`, `millisecond`,
-`minute`, `hour` and `day` respectively (3.9).
+`microseconds`, `minutes`, `hours` and `days : Duration`, also named `second`,
+`millisecond`, `microsecond`, `minute`, `hour` and `day` respectively (3.9).
 
 **[BigInt](../../lib/big-int.mo)**: the arithmetic operators, `abs`, `min(b: BigInt)`, `max(b: BigInt)`,
 `pow(n: Int)`, `floor_div(b: BigInt)` and `floor_mod(b: BigInt)`, all
@@ -2819,6 +2819,54 @@ decoding errors.
 using millisecond timestamps and ten entropy bytes. `ulid(Clock, SecureRandom)`
 combines the same 48-bit timestamp with 80 random bits. Timestamp-based
 constructors return `None` for times before the Unix epoch.
+
+**[Regex](../../lib/regex.mo)**, after `use Regex`, compiles a pattern with `Regex.compile`. A pattern
+is limited to 65,536 bytes. The engine uses finite-automaton matching and returns
+UTF-8 byte offsets. `matches?`, `find`, `find_all`, `captures`, `replace`,
+`replace_all`, and `split` work on compiled patterns. Absent captures are `None`.
+Replacements insert literal text.
+
+**[Compress](../../lib/compress.mo)**, after `use Compress`, provides `gzip`, `deflate` (zlib framing),
+and `zstd_compress`. `gunzip`, `inflate`, and `zstd_decompress` require
+`max_bytes` between zero and 16 MiB and return `OutputLimit` before retaining
+more decompressed bytes. `tar_pack` and `tar_unpack` read and write USTAR and
+PAX archives of regular files, directories, symbolic links, and hard links.
+`tar_unpack(bytes, max_bytes)` bounds the total payload including PAX metadata.
+Tar entries describe paths and links as data.
+
+**Time and Clock** add `Int.microseconds` (also `microsecond`),
+`Duration.in_microseconds`, `Time.unix_micros`, and `Time.from_unix_micros`.
+`unix_millis` and `unix_seconds` floor before the epoch.
+`from_unix_millis`, `from_unix_seconds`, and
+`from_utc(year, month, day, hour, minute, second, micro)` return an option.
+The UTC component functions are `year`, `month`, `day`, `hour`, `minute`,
+`second`, `microsecond`, and `day_of_week` (Monday = 1).
+`Clock.monotonic` returns elapsed duration from that clock's creation.
+A fixed test clock starts at zero and advances with `sleep`.
+
+**[Tz](../../lib/tz.mo)**, after `use Tz`, loads an embedded IANA zone with `Tz.named`.
+`at(instant)` returns a `ZonedTime` with UTC and civil components, offset,
+daylight-saving status, and abbreviation. `resolve_local(civil)` returns
+`Unique`, `Ambiguous` with the earlier and later instants, or `Skipped` with
+the instants immediately before and after the gap. Use a `Time` constructed
+from the local components to pass the civil time. Zone data comes from the binary.
+
+**Crypto signatures and derivation** add `sha512`, `hmac_sha512`, and
+`blake3`. `ed25519_public_key` and `ed25519_sign` derive an Ed25519 public key
+or signature from a 32-byte seed. `p256_public_key` emits an uncompressed SEC1
+key and `p256_sign` emits the deterministic 64-byte ES256 signature.
+`ed25519_seed` and `p256_private_key` take a `SecureRandom`.
+`hkdf_sha256` and `hkdf_sha512` take input key material, salt, context bytes,
+and an output length limited to 255 digest blocks.
+
+**File metadata and directory operations** include `Files.in_memory_bytes`
+for binary fixtures and `stat` on `Files` and `ReadFiles`. Metadata contains
+kind, size, and modification time. The last path component is inspected
+without following a symbolic link. `remove_folder` removes an empty directory.
+`remove_all` removes a tree or leaf relative to the capability and removes
+symbolic links as entries. `temp_folder(prefix)` creates a mode-0700 folder
+under the capability and returns its relative name. `copy(from, to)` reads
+in bounded chunks and stages the bytes before renaming the destination.
 
 The first-party Arvo web framework is a separate package, not part of the embedded standard library:
 [Arvo.Audit](../../packages/arvo/src/audit.mo),

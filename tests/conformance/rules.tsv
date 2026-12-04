@@ -291,7 +291,13 @@ rule	accepts	refuses	stops	gap	drivers	cost	untestable
 14/54					lib/ndjson.mo:parse,lib/ndjson.mo:decode_as
 14/55					lib/toml.mo:parse,lib/toml.mo:decode
 14/56					lib/uuid.mo:v4_from_bytes,lib/uuid.mo:v7_at,lib/uuid.mo:parse_ulid
-14/57					ci/check_conformance.py:check_bidirectional_surfaces
+14/57					lib/regex.mo:compile,lib/regex.mo:find_all,lib/regex.mo:replace_all
+14/58					lib/compress.mo:gunzip,lib/compress.mo:inflate,lib/compress.mo:zstd_decompress,lib/compress.mo:tar_unpack
+14/59					lib/time.mo:from_utc,lib/time.mo:unix_millis,lib/time.mo:day_of_week
+14/60					lib/tz.mo:named,lib/tz.mo:at,lib/tz.mo:resolve_local
+14/61					lib/crypto.mo:ed25519_sign,lib/crypto.mo:p256_sign,lib/crypto.mo:hkdf_sha256
+14/62					lib/files.mo:stat,lib/read-files.mo:stat,lib/files.mo:copy,ci/cli_gates.py:file_tree_confinement
+14/63					ci/check_conformance.py:check_bidirectional_surfaces
 15/1							Roadmap only: it names later phases and changes no rule of v0.8.
 A/1		e0412			ci/check_errors.py:check_cases
 A/2		e0412			ci/check_errors.py:check_cases

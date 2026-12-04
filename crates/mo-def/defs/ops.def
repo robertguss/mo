@@ -11,7 +11,7 @@
     X(WRAPPING_MUL, "wrappingMul") X(SATURATING_ADD, "saturatingAdd") \
     X(SATURATING_SUB, "saturatingSub") X(SATURATING_MUL, "saturatingMul") X(TO_TEXT, "toText") \
     X(TO_DECIMAL, "toDecimal") X(TO_BIG, "toBig") X(TO_FLOAT, "toFloat") X(TO_CHAR, "toChar") \
-    X(TO_BYTE, "toByte") X(SECONDS, "seconds") X(MILLISECONDS, "milliseconds") \
+    X(TO_BYTE, "toByte") X(SECONDS, "seconds") X(MILLISECONDS, "milliseconds") X(MICROSECONDS, "microseconds") \
     X(MINUTES, "minutes") X(HOURS, "hours") X(DAYS, "days") \
     X(BIT_AND, "bitAnd") X(BIT_OR, "bitOr") X(BIT_XOR, "bitXor") X(BIT_NOT, "bitNot") \
     X(SHL, "shl") X(SHR, "shr") X(USHR, "ushr")
@@ -73,7 +73,29 @@
     X(SHA256, "sha256") X(HMAC_SHA256, "hmacSha256") X(CONSTANT_TIME_EQ, "constantTimeEq") \
     X(SEAL_RAW, "sealRaw") X(OPEN_RAW, "openRaw") X(HASH_PASSWORD_RAW, "hashPasswordRaw") \
     X(VERIFY_PASSWORD, "verifyPassword") X(HMAC_SHA1, "hmacSha1") \
-    X(VERIFY_SIGNATURE_RAW, "verifySignatureRaw")
+    X(VERIFY_SIGNATURE_RAW, "verifySignatureRaw") \
+    X(SHA512, "sha512") \
+    X(HMAC_SHA512, "hmacSha512") \
+    X(BLAKE3, "blake3") \
+    X(ED25519_PUBLIC_KEY_RAW, "ed25519PublicKeyRaw") \
+    X(ED25519_SIGN_RAW, "ed25519SignRaw") \
+    X(P256_PUBLIC_KEY_RAW, "p256PublicKeyRaw") \
+    X(P256_SIGN_RAW, "p256SignRaw")
+#define MO_CORE_REGEX_OPS(X) \
+    X(VALIDATE_RAW, "validateRaw") \
+    X(CAPTURES_RAW, "capturesRaw") \
+    X(REPLACE_RAW, "replaceRaw") \
+    X(SPLIT_RAW, "splitRaw")
+#define MO_CORE_COMPRESS_OPS(X) \
+    X(GZIP_RAW, "gzipRaw") \
+    X(GUNZIP_RAW, "gunzipRaw") \
+    X(DEFLATE_RAW, "deflateRaw") \
+    X(INFLATE_RAW, "inflateRaw") \
+    X(ZSTD_COMPRESS_RAW, "zstdCompressRaw") \
+    X(ZSTD_DECOMPRESS_RAW, "zstdDecompressRaw")
+#define MO_CORE_TZ_OPS(X) \
+    X(OFFSET_RAW, "offsetRaw") \
+    X(RESOLVE_LOCAL_RAW, "resolveLocalRaw")
 #define MO_CORE_JSON_OPS(X) \
     X(QUOTE_RAW, "quoteRaw") X(PARSE_RAW, "parseRaw")
 #define MO_CORE_RANGE_OPS(X) \
@@ -83,7 +105,10 @@
     X(SUB, "sub") X(ADD, "add") X(SUB_DUR, "subDur") X(CHECKED_ADD, "checkedAdd") \
     X(TO_TEXT, "toText") X(PARSE, "parse") X(DUR_ADD, "durAdd") X(DUR_SUB, "durSub") \
     X(DUR_MUL, "durMul") X(DUR_NEG, "durNeg") X(IN_MILLISECONDS, "inMilliseconds") \
-    X(IN_SECONDS, "inSeconds") X(DUR_TO_TEXT, "durToText")
+    X(IN_SECONDS, "inSeconds") X(DUR_TO_TEXT, "durToText") \
+    X(IN_MICROSECONDS, "inMicroseconds") \
+    X(UNIX_MICROS, "unixMicros") \
+    X(FROM_UNIX_MICROS, "fromUnixMicros")
 #define MO_CORE_LIST_OPS(X) \
     X(SIZE, "size") X(IS_EMPTY, "isEmpty") X(GET, "get") X(FIRST, "first") X(LAST, "last") \
     X(APPEND, "append") X(PREPEND, "prepend") X(CONCAT, "concat") X(REVERSE, "reverse") \
@@ -106,6 +131,13 @@
     X(CONSOLE_FAKE, "consoleFake") X(CONSOLE_FAKE_INPUT, "consoleFakeInput") \
     X(FILES_IN_MEMORY, "filesInMemory") X(FILES_CRASH, "filesCrash") X(CLOCK_FIXED, "clockFixed") \
     X(CLOCK_WITH_JITTER, "clockWithJitter") \
+    X(CLOCK_MONOTONIC, "clockMonotonic") \
+    X(FILES_IN_MEMORY_BYTES, "filesInMemoryBytes") \
+    X(FILES_STAT_RAW, "filesStatRaw") \
+    X(READFILES_STAT_RAW, "readFilesStatRaw") \
+    X(FILES_REMOVE_FOLDER, "filesRemoveFolder") \
+    X(FILES_REMOVE_ALL, "filesRemoveAll") \
+    X(FILES_TEMP_FOLDER, "filesTempFolder") \
     X(RANDOM_SEEDED, "randomSeeded") X(ARGS_OF, "argsOf") X(ENV_OF, "envOf") \
     X(CONNECT, "connect") X(CONNECT_SECURE, "connectSecure") X(SEND, "send") X(RECEIVE, "receive") \
     X(NETWORK_FAKE, "networkFake") X(NETWORK_WITH_CHAOS, "networkWithChaos") X(ALLOW_HOSTS, "allowHosts") \

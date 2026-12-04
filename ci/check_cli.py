@@ -11,7 +11,7 @@ import tempfile
 
 from cli_common import records, root, run, test_helper, utf8_locale
 from cli_fixtures import anchors, constants, filenames, lower_source_fixtures, source_stack
-from cli_gates import mutants
+from cli_gates import file_tree_confinement, mutants
 from cli_guide import emit_command, flags, guide_claims, install_command
 from cli_intent import (
     diff_command, fix_command, promise_selection, recovery_checks, service_promise_checks,
@@ -30,6 +30,7 @@ from cli_serve import serve_command, service_commands, service_refusals
 def check(binary):
     driver = test_helper(binary, "test-cli")
     guide_claims(binary)
+    file_tree_confinement(binary)
     service_commands(binary)
     service_refusals(binary)
     serve_command(binary)

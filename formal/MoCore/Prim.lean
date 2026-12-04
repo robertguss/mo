@@ -115,6 +115,7 @@ def evalIntOp (op : IntOp) (vs : List Value) (w : World) : Outcome :=
   | .toByte, [.int a] => .ok (optByte a) w
   | .seconds, [.int a] => okDur (a * 1000000) w
   | .milliseconds, [.int a] => okDur (a * 1000) w
+  | .microseconds, [.int a] => okDur a w
   | .minutes, [.int a] => okDur (a * 60000000) w
   | .hours, [.int a] => okDur (a * 3600000000) w
   | .days, [.int a] => okDur (a * 86400000000) w
@@ -462,6 +463,9 @@ def evalTimeOp (op : TimeOp) (vs : List Value) (w : World) : Outcome :=
   | .durMul, [.duration a, .int n] => okDur (a * n) w
   | .durNeg, [.duration a] => okDur (-a) w
   | .inMilliseconds, [.duration a] => okInt (a.tdiv 1000) w
+  | .inMicroseconds, [.duration a] => okInt a w
+  | .unixMicros, [.time a] => okInt a w
+  | .fromUnixMicros, [.int a] => .ok (optTime a) w
   | .inSeconds, [.duration a] => okDec (a * 1000000000000) w
   | .durToText, [.duration a] => .ok (.text (durationToText a)) w
   | _, _ => wrongArgs "Time primitive"
@@ -736,6 +740,10 @@ def IoOp.unmodeled? : IoOp → Option String
   | .displayFileDialogRaw | .displaySetMenuRaw | .displayLoadFontRaw
   | .displayFakeDialogsRaw =>
     some "Display is not modeled by mocore"
+  | .clockMonotonic => some "Clock monotonic time is not modeled by mocore"
+  | .filesInMemoryBytes | .filesStatRaw | .readFilesStatRaw
+  | .filesRemoveFolder | .filesRemoveAll | .filesTempFolder =>
+    some "Files binary operations are not modeled by mocore"
   | .clockWithJitter =>
     some "Clock jitter is not modeled by mocore"
   | _ => none
@@ -986,6 +994,9 @@ def Prim.eval (p : Prim) (vs : List Value) (w : World)
   | .text op, vs, w => evalTextOp op vs w
   | .bytes op, vs, w => evalBytesOp op vs w
   | .unicode16 _, _, w => outside "Unicode16 is a trusted primitive unavailable in mocore" w
+  | .regex _, _, w => outside "Regex is unavailable in mocore" w
+  | .compress _, _, w => outside "Compress is unavailable in mocore" w
+  | .tz _, _, w => outside "Tz is unavailable in mocore" w
   | .crypto _, _, w => outside "Crypto is a trusted primitive unavailable in mocore" w
   | .json _, _, w => outside "Json is a trusted primitive unavailable in mocore" w
   | .sim _, _, w => outside "Simulation is not modeled by mocore" w

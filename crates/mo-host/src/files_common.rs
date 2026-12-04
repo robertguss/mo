@@ -252,3 +252,35 @@ pub(crate) fn errno_to_problem(err: rustix::io::Errno) -> FileProblem {
         other => FileProblem::failed(other.to_string()),
     }
 }
+
+pub(crate) fn valid_temp_prefix(prefix: &str) -> bool {
+    prefix.len() as u64 <= mo_def::limits::MO_LIMIT_TEMP_FOLDER_PREFIX_BYTES
+        && plain_relative(prefix.as_bytes())
+        && !prefix.contains('/')
+}
+
+pub(crate) fn make_stat(
+    heap: &Heap,
+    types: &TypeTable,
+    result_ty: u32,
+    kind: &str,
+    size: i64,
+    mtime: i64,
+) -> Result<Value, HostError> {
+    let ok = find_case_tag(types, result_ty, "Ok");
+    let tuple_ty = types.get(result_ty).cases[ok as usize].fields[0].ty;
+    #[expect(
+        clippy::expect_used,
+        reason = "verified bytecode supplies the file stat tuple layout"
+    )]
+    let layout = types
+        .find_tuple_layout(tuple_ty)
+        .expect("file stat tuple layout");
+    let kind = heap.alloc_text(kind.into())?;
+    let stat = heap.construct(
+        types,
+        layout,
+        vec![kind, Value::Int(size), Value::Time(mtime)],
+    )?;
+    make_file_ok(heap, types, result_ty, stat)
+}

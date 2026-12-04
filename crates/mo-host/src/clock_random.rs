@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mo_bytecode::Capability;
 use mo_def::limits::{MO_LIMIT_SECURE_RANDOM_BYTES, MO_TIME_MAX_US, MO_TIME_MIN_US};
@@ -10,10 +10,14 @@ use zeroize::Zeroizing;
 use crate::HostError;
 
 enum ClockState {
-    Real,
-    Fake(Cell<i64>),
+    Real(Instant),
+    Fake {
+        cell: Cell<i64>,
+        start: i64,
+    },
     FakeJitter {
         cell: Cell<i64>,
+        start: i64,
         rng: RefCell<crate::chaos::SplitMix64>,
         max_jitter_us: i64,
     },
@@ -54,21 +58,28 @@ fn xoshiro_next(words: &mut [u64; 4]) -> u64 {
 }
 
 pub(crate) fn make_real_clock(heap: &Heap, ty: u32) -> Result<Value, HostError> {
-    Ok(heap.alloc_capability(Capability::Clock, ty, std::rc::Rc::new(ClockState::Real))?)
+    Ok(heap.alloc_capability(
+        Capability::Clock,
+        ty,
+        std::rc::Rc::new(ClockState::Real(Instant::now())),
+    )?)
 }
 
 pub(crate) fn make_fixed_clock(heap: &Heap, ty: u32, time_us: i64) -> Result<Value, HostError> {
     Ok(heap.alloc_capability(
         Capability::Clock,
         ty,
-        std::rc::Rc::new(ClockState::Fake(Cell::new(time_us))),
+        std::rc::Rc::new(ClockState::Fake {
+            cell: Cell::new(time_us),
+            start: time_us,
+        }),
     )?)
 }
 
 pub(crate) fn clock_is_fake_val(cap: &Value) -> bool {
     matches!(
         cap.as_capability().inner.downcast_ref::<ClockState>(),
-        Some(ClockState::Fake(_) | ClockState::FakeJitter { .. })
+        Some(ClockState::Fake { .. } | ClockState::FakeJitter { .. })
     )
 }
 
@@ -93,29 +104,47 @@ pub(crate) fn make_jitter_clock(
     }
     let state = crate::downcast_cap::<ClockState>(inner, "Clock capability");
     let base = match state {
-        ClockState::Fake(cell) => cell.get(),
+        ClockState::Fake { cell, .. } => cell.get(),
         ClockState::FakeJitter { cell, .. } => cell.get(),
-        ClockState::Real => 0,
+        ClockState::Real(_) => 0,
     };
     Ok(heap.alloc_capability(
         Capability::Clock,
         ty,
         std::rc::Rc::new(ClockState::FakeJitter {
             cell: Cell::new(base),
+            start: base,
             rng: RefCell::new(crate::chaos::SplitMix64::new(seed as u64)),
             max_jitter_us,
         }),
     )?)
 }
 
+pub(crate) fn clock_monotonic(cap: &Value) -> Result<Value, HostError> {
+    let state = crate::downcast_cap::<ClockState>(cap, "Clock capability");
+    let elapsed = match state {
+        ClockState::Real(start) => {
+            i64::try_from(start.elapsed().as_micros()).map_err(|_| HostError::Bug {
+                reason: "monotonic duration overflow",
+                detail: None,
+            })?
+        }
+        ClockState::Fake { cell, start } | ClockState::FakeJitter { cell, start, .. } => {
+            cell.get() - start
+        }
+    };
+    Ok(Value::Duration(elapsed))
+}
+
 pub(crate) fn clock_now(cap: &Value) -> Result<Value, HostError> {
     let state = crate::downcast_cap::<ClockState>(cap, "Clock capability");
     match state {
-        ClockState::Fake(cell) => Ok(Value::Time(cell.get())),
+        ClockState::Fake { cell, .. } => Ok(Value::Time(cell.get())),
         ClockState::FakeJitter {
             cell,
             rng,
             max_jitter_us,
+            ..
         } => {
             if *max_jitter_us == 0 {
                 return Ok(Value::Time(cell.get()));
@@ -127,7 +156,7 @@ pub(crate) fn clock_now(cap: &Value) -> Result<Value, HostError> {
             cell.set(next);
             Ok(Value::Time(next))
         }
-        ClockState::Real => {
+        ClockState::Real(_) => {
             let microseconds = realtime_microseconds()?;
             if microseconds < i128::from(MO_TIME_MIN_US)
                 || microseconds > i128::from(MO_TIME_MAX_US)
@@ -172,7 +201,7 @@ pub(crate) fn clock_sleep(cap: &Value, duration_us: i64) -> Result<Value, HostEr
     }
     let state = crate::downcast_cap::<ClockState>(cap, "Clock capability");
     match state {
-        ClockState::Fake(cell) => {
+        ClockState::Fake { cell, .. } => {
             let next = i128::from(cell.get()) + i128::from(duration_us);
             if next < i128::from(MO_TIME_MIN_US) || next > i128::from(MO_TIME_MAX_US) {
                 return Err(HostError::Bug {
@@ -194,7 +223,7 @@ pub(crate) fn clock_sleep(cap: &Value, duration_us: i64) -> Result<Value, HostEr
             cell.set(next as i64);
             Ok(Value::Unit)
         }
-        ClockState::Real => {
+        ClockState::Real(_) => {
             if duration_us > (MO_TIME_MAX_US - MO_TIME_MIN_US) {
                 return Err(HostError::Bug {
                     reason: "time outside the years 1 to 9999",

@@ -184,6 +184,15 @@ enum mo_core_unicode_op { MO_CORE_UNICODE_OPS(MO_CORE_OP) };
 #define MO_CORE_OP(tag, text) MO_CORE_CRYPTO_OP_##tag,
 enum mo_core_crypto_op { MO_CORE_CRYPTO_OPS(MO_CORE_OP) };
 #undef MO_CORE_OP
+#define MO_CORE_OP(tag, text) MO_CORE_REGEX_OP_##tag,
+enum mo_core_regex_op { MO_CORE_REGEX_OPS(MO_CORE_OP) };
+#undef MO_CORE_OP
+#define MO_CORE_OP(tag, text) MO_CORE_COMPRESS_OP_##tag,
+enum mo_core_compress_op { MO_CORE_COMPRESS_OPS(MO_CORE_OP) };
+#undef MO_CORE_OP
+#define MO_CORE_OP(tag, text) MO_CORE_TZ_OP_##tag,
+enum mo_core_tz_op { MO_CORE_TZ_OPS(MO_CORE_OP) };
+#undef MO_CORE_OP
 #define MO_CORE_OP(tag, text) MO_CORE_JSON_OP_##tag,
 enum mo_core_json_op { MO_CORE_JSON_OPS(MO_CORE_OP) };
 #undef MO_CORE_OP
@@ -248,6 +257,9 @@ enum mo_core_prim_tag {
     MO_CORE_PRIM_BYTES,
     MO_CORE_PRIM_UNICODE16,
     MO_CORE_PRIM_CRYPTO,
+    MO_CORE_PRIM_TZ,
+    MO_CORE_PRIM_COMPRESS,
+    MO_CORE_PRIM_REGEX,
     MO_CORE_PRIM_JSON,
     MO_CORE_PRIM_RANGE,
     MO_CORE_PRIM_TIME,
@@ -277,6 +289,9 @@ struct mo_core_prim {
         enum mo_core_bytes_op bytes;
         enum mo_core_unicode_op unicode16;
         enum mo_core_crypto_op crypto;
+        enum mo_core_tz_op tz;
+        enum mo_core_compress_op compress;
+        enum mo_core_regex_op regex;
         enum mo_core_json_op json;
         enum mo_core_range_op range;
         enum mo_core_time_op time;

@@ -149,3 +149,49 @@ def mutants(binary):
     assert library.returncode == 0 and killed > 0 and total["mutants"]["survived"] == 0, total
     assert not [r for r in items if r["record"] == "diagnostic"], items
     assert total["mutants"]["dropped"] == 0 and total["errors"] == 0, total
+
+
+def file_tree_confinement(binary):
+    with tempfile.TemporaryDirectory() as folder:
+        directory = pathlib.Path(folder)
+        capability = directory / "root"
+        subtree = capability / "box"
+        nested = subtree / "nested"
+        nested.mkdir(parents=True)
+        external = directory / "external"
+        external.mkdir()
+        sentinel = external / "keep"
+        sentinel.write_bytes(b"outside")
+        (nested / "link").symlink_to(external, target_is_directory=True)
+        (nested / "file").write_bytes(b"local")
+        source = directory / "main.mo"
+        source.write_text(
+            'module Main\n'
+            'fn main(files: Files, console: Console) : Result(Unit, FileError)\n'
+            '  boxed = files.within("box")\n'
+            '  info = try boxed.read_only.stat("nested/link")\n'
+            '  if info.kind != "link"\n'
+            '    stop "stat followed the link"\n'
+            '  end\n'
+            '  try boxed.remove_all("nested")\n'
+            '  if boxed.exists?("nested")\n'
+            '    stop "subtree remains"\n'
+            '  end\n'
+            '  if boxed.remove_all(".").ok?\n'
+            '    stop "could remove the capability root"\n'
+            '  end\n'
+            '  if boxed.temp_folder("../escape").ok?\n'
+            '    stop "accepted escaping prefix"\n'
+            '  end\n'
+            '  temporary = try boxed.temp_folder("test")\n'
+            '  console.print(temporary)\n'
+            '  Ok(Unit)\n'
+            'end\n',
+        )
+        result = run(binary, ["run", "--root", str(capability), str(source)], 0)
+        name = result.stdout.decode().strip()
+        assert name.startswith("test-") and "/" not in name, name
+        assert (subtree / name).stat().st_mode & 0o777 == 0o700
+        assert not (capability / name).exists()
+        assert sentinel.read_bytes() == b"outside"
+        assert not nested.exists()

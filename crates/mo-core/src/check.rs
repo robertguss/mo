@@ -6,9 +6,10 @@ use std::collections::BTreeMap;
 
 use mo_base::{DiagBag, Diagnostic, ErrorCode, Span};
 use mo_def::core_ops::{
-    CoreBase, CoreBigOp, CoreByteOp, CoreBytesOp, CoreCharOp, CoreCryptoOp, CoreDecOp, CoreFloatOp,
-    CoreIntOp, CoreIoNullaryOp, CoreJsonOp, CoreListNullaryOp, CoreMapNullaryOp, CoreRangeOp,
-    CoreSetOp, CoreTextOp, CoreTimeOp, CoreUnicodeOp,
+    CoreBase, CoreBigOp, CoreByteOp, CoreBytesOp, CoreCharOp, CoreCompressOp, CoreCryptoOp,
+    CoreDecOp, CoreFloatOp, CoreIntOp, CoreIoNullaryOp, CoreJsonOp, CoreListNullaryOp,
+    CoreMapNullaryOp, CoreRangeOp, CoreRegexOp, CoreSetOp, CoreTextOp, CoreTimeOp, CoreTzOp,
+    CoreUnicodeOp,
 };
 use mo_def::limits::{MO_LIMIT_CORE_CHECK_SCRATCH_SIZE, MO_LIMIT_CORE_DEPTH, MO_LIMIT_CORE_NODES};
 
@@ -871,6 +872,7 @@ impl<'a> Checker<'a> {
                 }
                 CoreIntOp::Seconds
                 | CoreIntOp::Milliseconds
+                | CoreIntOp::Microseconds
                 | CoreIntOp::Minutes
                 | CoreIntOp::Hours
                 | CoreIntOp::Days => self.sig1(s_dur, s_int),
@@ -1126,6 +1128,25 @@ impl<'a> Checker<'a> {
                 CoreUnicodeOp::Letter | CoreUnicodeOp::Digit => self.sig1(s_bool, s_char),
             },
             Prim::Crypto(op) => match op {
+                CoreCryptoOp::Sha512 => self.sig1(s_bytes, s_bytes),
+                CoreCryptoOp::HmacSha512 => self.sig2(s_bytes, s_bytes, s_bytes),
+                CoreCryptoOp::Blake3 => self.sig1(s_bytes, s_bytes),
+                CoreCryptoOp::Ed25519PublicKeyRaw => {
+                    let t0 = self.unary(TyTag::Option, s_bytes);
+                    self.sig1(t0, s_bytes)
+                }
+                CoreCryptoOp::Ed25519SignRaw => {
+                    let t0 = self.unary(TyTag::Option, s_bytes);
+                    self.sig2(t0, s_bytes, s_bytes)
+                }
+                CoreCryptoOp::P256PublicKeyRaw => {
+                    let t0 = self.unary(TyTag::Option, s_bytes);
+                    self.sig1(t0, s_bytes)
+                }
+                CoreCryptoOp::P256SignRaw => {
+                    let t0 = self.unary(TyTag::Option, s_bytes);
+                    self.sig2(t0, s_bytes, s_bytes)
+                }
                 CoreCryptoOp::Sha256 => self.sig1(s_bytes, s_bytes),
                 CoreCryptoOp::HmacSha256 => self.sig2(s_bytes, s_bytes, s_bytes),
                 CoreCryptoOp::ConstantTimeEq => self.sig2(s_bool, s_bytes, s_bytes),
@@ -1142,6 +1163,66 @@ impl<'a> Checker<'a> {
                 CoreCryptoOp::VerifySignatureRaw => {
                     let res = self.binary(TyTag::Result, s_bool, s_text);
                     self.sig4(res, s_text, s_bytes, s_bytes, s_bytes)
+                }
+            },
+            Prim::Regex(op) => match op {
+                CoreRegexOp::ValidateRaw => {
+                    let t0 = self.unary(TyTag::Option, s_text);
+                    self.sig1(t0, s_text)
+                }
+                CoreRegexOp::CapturesRaw => {
+                    let t0 = self.binary(TyTag::Tuple, s_int, s_int);
+                    let t1 = self.unary(TyTag::Option, t0);
+                    let t2 = self.unary(TyTag::List, t1);
+                    let t3 = self.unary(TyTag::List, t2);
+                    self.sig3(t3, s_text, s_text, s_int)
+                }
+                CoreRegexOp::ReplaceRaw => {
+                    let t0 = self.binary(TyTag::Result, s_text, s_text);
+                    self.sig4(t0, s_text, s_text, s_text, s_int)
+                }
+                CoreRegexOp::SplitRaw => {
+                    let t0 = self.unary(TyTag::List, s_text);
+                    self.sig2(t0, s_text, s_text)
+                }
+            },
+            Prim::Compress(op) => match op {
+                CoreCompressOp::GzipRaw => {
+                    let t0 = self.binary(TyTag::Result, s_bytes, s_text);
+                    self.sig1(t0, s_bytes)
+                }
+                CoreCompressOp::GunzipRaw => {
+                    let t0 = self.binary(TyTag::Result, s_bytes, s_text);
+                    self.sig2(t0, s_bytes, s_int)
+                }
+                CoreCompressOp::DeflateRaw => {
+                    let t0 = self.binary(TyTag::Result, s_bytes, s_text);
+                    self.sig1(t0, s_bytes)
+                }
+                CoreCompressOp::InflateRaw => {
+                    let t0 = self.binary(TyTag::Result, s_bytes, s_text);
+                    self.sig2(t0, s_bytes, s_int)
+                }
+                CoreCompressOp::ZstdCompressRaw => {
+                    let t0 = self.binary(TyTag::Result, s_bytes, s_text);
+                    self.sig1(t0, s_bytes)
+                }
+                CoreCompressOp::ZstdDecompressRaw => {
+                    let t0 = self.binary(TyTag::Result, s_bytes, s_text);
+                    self.sig2(t0, s_bytes, s_int)
+                }
+            },
+            Prim::Tz(op) => match op {
+                CoreTzOp::OffsetRaw => {
+                    let t0 =
+                        self.intern(TyTag::Tuple, vec![s_int, s_bool, s_text], "", Cap::Console);
+                    let t1 = self.unary(TyTag::Option, t0);
+                    self.sig2(t1, s_text, s_time)
+                }
+                CoreTzOp::ResolveLocalRaw => {
+                    let t0 = self.intern(TyTag::Tuple, vec![s_int, s_int, s_int], "", Cap::Console);
+                    let t1 = self.unary(TyTag::Option, t0);
+                    self.sig2(t1, s_text, s_time)
                 }
             },
             Prim::Json(op) => match op {
@@ -1185,6 +1266,12 @@ impl<'a> Checker<'a> {
                 CoreTimeOp::DurAdd | CoreTimeOp::DurSub => self.sig2(s_dur, s_dur, s_dur),
                 CoreTimeOp::DurMul => self.sig2(s_dur, s_dur, s_int),
                 CoreTimeOp::DurNeg => self.sig1(s_dur, s_dur),
+                CoreTimeOp::InMicroseconds => self.sig1(s_int, s_dur),
+                CoreTimeOp::UnixMicros => self.sig1(s_int, s_time),
+                CoreTimeOp::FromUnixMicros => {
+                    let t0 = self.unary(TyTag::Option, s_time);
+                    self.sig1(t0, s_int)
+                }
                 CoreTimeOp::InMilliseconds => self.sig1(s_int, s_dur),
                 CoreTimeOp::InSeconds => self.sig1(s_dec, s_dur),
                 CoreTimeOp::DurToText => self.sig1(s_text, s_dur),
@@ -1462,6 +1549,33 @@ impl<'a> Checker<'a> {
                     let c = self.cap_ty(Cap::Console);
                     let lt = self.unary(TyTag::List, s_text);
                     self.sig1(c, lt)
+                }
+                CoreIoNullaryOp::ClockMonotonic => {
+                    let clock = self.cap_ty(Cap::Clock);
+                    self.sig1(s_dur, clock)
+                }
+                CoreIoNullaryOp::FilesInMemoryBytes => {
+                    spec = true;
+                    let files = self.cap_ty(Cap::Files);
+                    let entries = self.binary(TyTag::Map, s_text, s_bytes);
+                    self.sig1(files, entries)
+                }
+                CoreIoNullaryOp::FilesStatRaw | CoreIoNullaryOp::ReadfilesStatRaw => {
+                    let folder = files_cap(self, nop == CoreIoNullaryOp::ReadfilesStatRaw);
+                    let stat =
+                        self.intern(TyTag::Tuple, vec![s_text, s_int, s_time], "", Cap::Console);
+                    let result = self.binary(TyTag::Result, stat, s_ferr);
+                    self.sig2(result, folder, s_text)
+                }
+                CoreIoNullaryOp::FilesRemoveFolder | CoreIoNullaryOp::FilesRemoveAll => {
+                    let folder = self.cap_ty(Cap::Files);
+                    let result = self.binary(TyTag::Result, s_unit, s_ferr);
+                    self.sig2(result, folder, s_text)
+                }
+                CoreIoNullaryOp::FilesTempFolder => {
+                    let folder = self.cap_ty(Cap::Files);
+                    let result = self.binary(TyTag::Result, s_text, s_ferr);
+                    self.sig2(result, folder, s_text)
                 }
                 CoreIoNullaryOp::FilesInMemory => {
                     spec = true;

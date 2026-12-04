@@ -152,6 +152,14 @@ HOSTOP(NETWORK_WITH_CHAOS,     "Network",   "with_chaos",     "fn(Network, Int, 
 HOSTOP(SQLITE_WITH_CHAOS,      "Sqlite",    "with_chaos",     "fn(Sqlite, Int, Int) : Sqlite",                        "bbb", "Sqlite.with_chaos needs a fake; fault rate outside 0 to 100", true)
 HOSTOP(NETWORK_AUTHORIZE_RELAY_RAW, "Network", "authorize_relay_raw", "fn(Network, Text) : Bool",                         "bb",  "", false)
 
+HOSTOP(CLOCK_MONOTONIC, "Clock", "monotonic", "fn(Clock) : Duration", "b", "", false)
+HOSTOP(FILES_IN_MEMORY_BYTES, "Files", "in_memory_bytes", "fn(Map(Text, Bytes)) : Files", "b", "", true)
+HOSTOP(FILES_STAT_RAW, "Files", "stat_raw", "fn(Files, Text) : Result((Text, Int, Time), FileError)", "bb", "", false)
+HOSTOP(READFILES_STAT_RAW, "ReadFiles", "stat_raw", "fn(ReadFiles, Text) : Result((Text, Int, Time), FileError)", "bb", "", false)
+HOSTOP(FILES_REMOVE_FOLDER, "Files", "remove_folder", "fn(Files, Text) : Result(Unit, FileError)", "bb", "", false)
+HOSTOP(FILES_REMOVE_ALL, "Files", "remove_all", "fn(Files, Text) : Result(Unit, FileError)", "bb", "", false)
+HOSTOP(FILES_TEMP_FOLDER, "Files", "temp_folder", "fn(Files, Text) : Result(Text, FileError)", "bb", "", false)
+
 #undef HOSTOP
 
 /* Runtime-owned store capability. No Mo type, signature or bytecode operation:
