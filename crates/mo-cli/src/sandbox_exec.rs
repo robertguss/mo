@@ -417,21 +417,34 @@ fn compile_and_run_sandboxed(
             .stack_size(MO_SOURCE_STACK_SIZE as usize);
         let handle = builder
             .spawn_scoped(scope, || -> Result<LoweredOut, CompileErr> {
-                let Some(modules) =
-                    mo_check::load_program_bytes(&mut sources, entry, &load_opts, &mut diags)
-                else {
+                let mut manifest_paths: Vec<PathBuf> = Vec::new();
+                let mut observe_manifest = |manifest_path: &Path, _: Option<&[u8]>| {
+                    manifest_paths.push(manifest_path.to_path_buf());
+                    if let Some(parent) = manifest_path.parent() {
+                        manifest_paths.push(parent.join("mo.lock"));
+                    }
+                };
+                let Some(modules) = mo_check::load::load_program_with_manifest_observer(
+                    &mut sources,
+                    entry,
+                    &load_opts,
+                    &[],
+                    &mut diags,
+                    Some(&mut observe_manifest),
+                ) else {
                     return Err(render_diag(&sources, &mut diags));
                 };
                 if diags.has_any() {
                     return Err(render_diag(&sources, &mut diags));
                 }
-                let file_paths: Vec<PathBuf> = (0..sources.len())
+                let mut file_paths: Vec<PathBuf> = (0..sources.len())
                     .filter_map(|id| {
                         sources
                             .get(id)
                             .map(|sf| bytes_to_path(sf.path_bytes()).into_owned())
                     })
                     .collect();
+                file_paths.extend(manifest_paths);
                 let entry_span = modules.modules[0].syntax.span;
                 let Some(program) = mo_check::check_program(Some(&sources), modules, &mut diags)
                 else {

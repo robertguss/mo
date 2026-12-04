@@ -30,12 +30,15 @@ fn quote(path: &Path) -> Result<String, String> {
     Ok(escaped)
 }
 
-fn path_clause(path: &Path) -> Result<String, String> {
+fn path_clause(path: &Path) -> Result<Option<String>, String> {
     quote(path)?;
-    let path = fs::canonicalize(path)
-        .map_err(|err| format!("resolve Seatbelt path {}: {err}", path.display()))?;
+    let path = match fs::canonicalize(path) {
+        Ok(resolved) => resolved,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("resolve Seatbelt path {}: {err}", path.display())),
+    };
     let filter = if path.is_dir() { "subpath" } else { "literal" };
-    Ok(format!("({filter} {})", quote(&path)?))
+    Ok(Some(format!("({filter} {})", quote(&path)?)))
 }
 
 pub(super) fn profile<'a>(
@@ -44,18 +47,67 @@ pub(super) fn profile<'a>(
     network: Network<'_>,
 ) -> Result<String, String> {
     let mut policy = String::from("(version 1)\n(deny default)\n");
-    policy.push_str("(allow process-exec process-fork)\n(allow signal (target same-sandbox))\n");
+    policy.push_str("(allow process-exec process-fork)\n(allow file-map-executable)\n");
+    policy.push_str("(allow signal (target same-sandbox))\n");
     policy.push_str("(allow process-info* (target same-sandbox))\n(allow sysctl-read)\n");
-    policy.push_str("(allow file-read-metadata)\n");
+    policy.push_str("(allow sysctl-write (sysctl-name \"kern.grade_cputype\"))\n");
+    policy.push_str("(allow iokit-open (iokit-registry-entry-class \"RootDomainUserClient\"))\n");
+    policy.push_str("(allow system-mac-syscall (mac-policy-name \"vnguard\"))\n");
+    policy.push_str(
+        "(allow system-mac-syscall (require-all (mac-policy-name \"Sandbox\") (mac-syscall-number 67)))\n",
+    );
+    policy.push_str("(allow ipc-posix-sem)\n");
+    policy.push_str(
+        "(allow ipc-posix-shm-read* (ipc-posix-name \"apple.shm.notification_center\"))\n",
+    );
+    for svc in [
+        "com.apple.system.opendirectoryd.libinfo",
+        "com.apple.system.opendirectoryd.membership",
+        "com.apple.system.DirectoryService.libinfo_v1",
+        "com.apple.system.logger",
+        "com.apple.system.notification_center",
+        "com.apple.logd",
+        "com.apple.logd.events",
+        "com.apple.secinitd",
+        "com.apple.espd",
+        "com.apple.bsd.dirhelper",
+        "com.apple.trustd",
+        "com.apple.trustd.agent",
+        "com.apple.PowerManagement.control",
+        "com.apple.analyticsd",
+        "com.apple.diagnosticd",
+        "com.apple.xpc.activity.unmanaged",
+    ] {
+        let _ = writeln!(policy, "(allow mach-lookup (global-name \"{svc}\"))");
+    }
+    policy.push_str("(allow file-read-metadata)\n(allow file-read* (literal \"/\"))\n");
     for path in [
         "/System",
+        "/Library/Apple",
+        "/Library/Preferences",
+        "/Library/Filesystems/NetFSPlugins",
         "/usr/lib",
         "/usr/bin",
-        "/bin",
+        "/usr/sbin",
+        "/usr/libexec",
         "/usr/share",
+        "/bin",
+        "/sbin",
+        "/opt/homebrew",
+        "/usr/local",
+        "/private/etc",
+        "/etc",
+        "/private/var/db",
+        "/var/db",
+        "/private/var/select",
+        "/var/select",
+        "/dev/fd",
+        "/dev/null",
+        "/dev/zero",
         "/dev/random",
         "/dev/urandom",
-        "/dev/null",
+        "/dev/autofs_nowait",
+        "/dev/dtracehelper",
     ] {
         #[cfg(target_os = "macos")]
         if !Path::new(path).exists() {
@@ -65,16 +117,22 @@ pub(super) fn profile<'a>(
         let filter = if path.is_dir() { "subpath" } else { "literal" };
         let _ = writeln!(policy, "(allow file-read* ({filter} {}))", quote(path)?);
     }
-    policy.push_str("(allow file-write-data (literal \"/dev/null\"))\n");
+    policy.push_str(
+        "(allow file-write-data (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/dtracehelper\") (subpath \"/dev/fd\"))\n",
+    );
+    policy.push_str("(allow file-ioctl (literal \"/dev/dtracehelper\"))\n");
     let mut reads = BTreeSet::new();
     for path in read {
-        reads.insert(path_clause(path)?);
+        if let Some(clause) = path_clause(path)? {
+            reads.insert(clause);
+        }
     }
     let mut writes = BTreeSet::new();
     for path in write {
-        let clause = path_clause(path)?;
-        reads.insert(clause.clone());
-        writes.insert(clause);
+        if let Some(clause) = path_clause(path)? {
+            reads.insert(clause.clone());
+            writes.insert(clause);
+        }
     }
     for clause in reads {
         let _ = writeln!(policy, "(allow file-read* {clause})");
@@ -90,6 +148,7 @@ pub(super) fn profile<'a>(
                 "com.apple.SystemConfiguration.DNSConfiguration",
                 "com.apple.SystemConfiguration.configd",
                 "com.apple.networkd",
+                "com.apple.TrustEvaluationAgent",
             ] {
                 let _ = writeln!(policy, "(allow mach-lookup (global-name \"{name}\"))");
             }
@@ -177,7 +236,7 @@ pub(super) fn wrap(executable: &Path, profile: &str) -> Result<std::process::Com
         return Err("Seatbelt executable is unavailable".into());
     }
     let mut command = std::process::Command::new(EXECUTABLE);
-    command.args(["-p", profile]).arg(executable);
+    command.args(["-p", profile, "--"]).arg(executable);
     Ok(command)
 }
 
@@ -246,6 +305,10 @@ mod tests {
         assert_eq!(quote(Path::new("/foo\"\\bar")).unwrap(), r#""/foo\"\\bar""#);
         assert!(quote(Path::new("/foo\0bar")).is_err());
         assert!(quote(Path::new("/foo\nbar")).is_err());
+        assert!(read_only.contains("(allow file-map-executable)"));
+        assert!(read_only.contains("(allow file-read* (literal \"/\"))"));
+        let virtual_lib = profile([Path::new("<lib>/big-int.mo")], [], Network::Denied).unwrap();
+        assert!(!virtual_lib.contains("big-int.mo"));
         fs::remove_file(link).unwrap();
         fs::remove_dir(root).unwrap();
     }

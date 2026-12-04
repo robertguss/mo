@@ -486,8 +486,9 @@ fn seatbelt_confines_command_and_sandbox_children() {
         &program,
         r#"module Main
 use Command
-fn main(cmd: Command) : Result(Int, Command.CommandError)
+fn main(console: Console, cmd: Command) : Result(Int, Command.CommandError)
   run = try cmd.allow_programs(["sh"]).run("sh", ["-c", "printf allowed > inside.txt && ! cat ../private.txt"], 5.seconds)
+  console.error("status=#{run.status} stderr=#{run.stderr}") if run.status != 0
   Ok(run.status)
 end
 "#,
@@ -499,7 +500,12 @@ end
         .arg(&program)
         .output()
         .unwrap();
-    assert!(command.status.success(), "{:?}", command.stderr);
+    assert!(
+        command.status.success(),
+        "code={:?} stderr={}",
+        command.status.code(),
+        String::from_utf8_lossy(&command.stderr)
+    );
     assert_eq!(fs::read(workspace.join("inside.txt")).unwrap(), b"allowed");
 
     fs::write(&program, "module Main\nfn main() : Int\n  0\nend\n").unwrap();
