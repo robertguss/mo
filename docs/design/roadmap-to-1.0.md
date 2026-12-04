@@ -113,5 +113,3 @@ Make every security, capability, and specification claim in the repo 100% true a
 | **Phase 2** | `v0.8.5` | Zero-alloc `Map`/`Set` iteration; core 1.0 stdlib modules shipped; idle-timeout streaming `Http` + `Task.all`/`Task.race` passing chaos & `.motrace` replay tests. |
 | **Phase 3** | `v0.9.0` (**Public Beta**) | `mo lsp` completion + broken-buffer hover/def live in VS Code & Zed; `mo guide` <= 2,500 tokens + `mo doc`; $O(1)$ `mo rewind` v2; all `services/` & `tools/` modernized. |
 | **Phase 4** | `v0.9.5` (**Gate 2 RC**) | Persistent shared collections, pre-decoded VM, standalone builds and coverage, Linux and macOS child confinement, compatibility fixtures, and published benchmark results. |
-
-*(Historical note: this document supersedes the earlier roadmap notes in [vision-and-roadmap.md](vision-and-roadmap.md).)*

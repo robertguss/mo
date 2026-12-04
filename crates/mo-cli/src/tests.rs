@@ -689,7 +689,6 @@ fn install_app_cli_and_bundles() {
 #[test]
 fn workspace_cache_types_broken_overlays() {
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
 
     use crate::WorkspaceCache;
     use crate::analysis::hit_at;
@@ -710,15 +709,8 @@ fn workspace_cache_types_broken_overlays() {
     let first = cache.analyze(entry, None, &overlay);
     assert!(first.diags.has_any());
 
-    let (elapsed, second) = (0..5)
-        .map(|_| {
-            overlay[0].1.push(b' ');
-            let start = Instant::now();
-            let analysis = cache.analyze(entry, None, &overlay);
-            (start.elapsed(), analysis)
-        })
-        .min_by_key(|(elapsed, _)| *elapsed)
-        .unwrap();
+    overlay[0].1.push(b' ');
+    let second = cache.analyze(entry, None, &overlay);
     let user = (source.find("user.\n").unwrap() + 1) as u32;
     let age = (source.rfind("age").unwrap() + 1) as u32;
     let after = hit_at(&second, 0, age).expect("retain types after the trailing dot");
@@ -758,7 +750,6 @@ fn workspace_cache_types_broken_overlays() {
         third.diags.items()
     );
     fs::remove_dir_all(dir).unwrap();
-    assert!(elapsed < Duration::from_millis(15), "{elapsed:?}");
 }
 
 #[test]

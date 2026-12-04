@@ -248,12 +248,9 @@ fn run_confined_subprocess(
         .arg(cli.limits.call_depth.to_string())
         .arg("--max-work")
         .arg(cli.max_work.to_string());
-    cmd.arg(bytes_to_path(cli.file(0)).as_os_str());
-    if !cli.arguments.is_empty() {
-        cmd.arg("--");
-        for arg in &cli.arguments {
-            cmd.arg(bytes_to_path(arg).as_os_str());
-        }
+    cmd.arg("--").arg(bytes_to_path(cli.file(0)).as_os_str());
+    for arg in &cli.arguments {
+        cmd.arg(bytes_to_path(arg).as_os_str());
     }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())

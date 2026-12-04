@@ -57,9 +57,9 @@ fn round_quotient(
     debug_assert!(remainder < denominator && denominator < (1u128 << 127));
     let twice = remainder * 2;
     if twice > denominator || (twice == denominator && (quotient.words[0] & 1) != 0) {
-        for i in 0..4 {
-            quotient.words[i] = quotient.words[i].wrapping_add(1);
-            if quotient.words[i] != 0 {
+        for (i, word) in quotient.words.iter_mut().enumerate() {
+            *word = word.wrapping_add(1);
+            if *word != 0 {
                 break;
             }
             if i == 3 {

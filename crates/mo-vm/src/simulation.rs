@@ -640,8 +640,8 @@ impl ServiceLoop {
                             defect: None,
                         });
                     }
-                    let expected_count = if hdr.timer {
-                        0
+                    let expected_arg_types = if hdr.timer {
+                        &[][..]
                     } else {
                         let tool = &service.tools[hdr.handler as usize];
                         if tool.read_only {
@@ -652,9 +652,9 @@ impl ServiceLoop {
                                 defect: None,
                             });
                         }
-                        tool.argument_types.len()
+                        &tool.argument_types[..]
                     };
-                    if hdr.count as usize != expected_count {
+                    if hdr.count as usize != expected_arg_types.len() {
                         return Err(FailureInfo {
                             status: ServiceStatus::SavedInvalid,
                             now: time.now,
@@ -662,8 +662,8 @@ impl ServiceLoop {
                             defect: None,
                         });
                     }
-                    let mut decoded_args = Vec::with_capacity(expected_count);
-                    for i in 0..expected_count {
+                    let mut decoded_args = Vec::with_capacity(expected_arg_types.len());
+                    for &arg_ty in expected_arg_types {
                         if pos + LOG_RECORD_LENGTH_BYTES > rec.bytes.len() {
                             return Err(FailureInfo {
                                 status: ServiceStatus::SavedInvalid,
@@ -687,7 +687,6 @@ impl ServiceLoop {
                                 defect: None,
                             });
                         }
-                        let arg_ty = service.tools[hdr.handler as usize].argument_types[i];
                         let Ok(v) = decode_value(
                             &heap,
                             &prog.file.types,

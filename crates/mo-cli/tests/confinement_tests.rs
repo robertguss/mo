@@ -512,3 +512,35 @@ end
     assert!(sandbox.status.success(), "{:?}", sandbox.stderr);
     fs::remove_dir_all(folder).unwrap();
 }
+
+#[cfg(all(unix, test))]
+#[test]
+fn sandbox_subprocess_forwards_program_args_verbatim() {
+    use std::fs;
+    use std::process::Command;
+
+    let folder = std::env::temp_dir().join(format!("mo-sandbox-args-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    let program = folder.join("main.mo");
+    fs::write(
+        &program,
+        "module Main\n\nfn main(args: Args, console: Console)\n  console.print(args.list.join(\"|\"))\nend\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_mo"))
+        .args(["run", "--sandbox", "--read-only", "--root"])
+        .arg(&folder)
+        .arg(&program)
+        .args(["Ada", "--flag"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"Ada|--flag\n");
+    fs::remove_dir_all(&folder).unwrap();
+}

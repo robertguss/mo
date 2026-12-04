@@ -38,6 +38,10 @@ jobs:
             }
           fi
           ./target/release/mo test examples/expenses.mo
+          ./target/release/mo build examples/greet.mo -o ./greet-smoke
+          test "$(./greet-smoke Ada)" = "Hello, Ada!"
+          test "$(./target/release/mo run --sandbox --read-only examples/greet.mo Ada)" = "Hello, Ada!"
+          rm -f ./greet-smoke
 
       - name: Package release archive
         env:
@@ -69,6 +73,11 @@ jobs:
           cargo build --release --bin mo
           ./target/release/mo --version
           ./target/release/mo test examples/expenses.mo
+          cargo test -p mo-cli --test confinement_tests
+          ./target/release/mo build examples/greet.mo -o ./greet-smoke
+          test "$(./greet-smoke Ada)" = "Hello, Ada!"
+          test "$(./target/release/mo run --sandbox --read-only examples/greet.mo Ada)" = "Hello, Ada!"
+          rm -f ./greet-smoke
 
       - name: Package release archive
         env:

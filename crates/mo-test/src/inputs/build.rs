@@ -77,14 +77,14 @@ fn special_field(
     mut index: u32,
 ) -> Result<(), InputResult> {
     let info = &builder.inputs.info[frame.request.ty as usize];
-    for i in 0..info.children.len() {
+    for (i, &child_ty) in info.children.iter().enumerate() {
         if !builder.budget.work(1) {
             return Err(InputResult::Limit);
         }
         let count = variants(builder.inputs, frame.request.ty, i as u32);
         if index < count {
             frame.special = i as u32;
-            frame.variant = index + skip_base(builder.inputs, info.children[i]);
+            frame.variant = index + skip_base(builder.inputs, child_ty);
             return Ok(());
         }
         index -= count;

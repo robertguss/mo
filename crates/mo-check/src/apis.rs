@@ -3005,10 +3005,10 @@ pub(crate) fn check_apis(
     };
 
     let mut any_api = false;
-    for m in 0..modules.len() {
-        let tree = &modules.modules[m].syntax.tree;
+    for module in &modules.modules {
+        let tree = &module.syntax.tree;
         if let Some(items_nid) = tree
-            .node(modules.modules[m].syntax.root)
+            .node(module.syntax.root)
             .children
             .get(1)
             .copied()
@@ -3041,11 +3041,11 @@ pub(crate) fn check_apis(
     }
 
     let mut apis: Vec<CheckedApi> = Vec::new();
-    for m in 0..modules.len() {
+    for (m, module) in modules.modules.iter().enumerate() {
         let mid = ModuleId(m as u32);
-        let tree = &modules.modules[m].syntax.tree;
+        let tree = &module.syntax.tree;
         let Some(items_nid) = tree
-            .node(modules.modules[m].syntax.root)
+            .node(module.syntax.root)
             .children
             .get(1)
             .copied()

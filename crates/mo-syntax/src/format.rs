@@ -1298,8 +1298,8 @@ impl<'a> Printer<'a> {
                 let base = child(0);
                 self.node_opt(base);
                 self.op(DocKind::Nest);
-                for i in 1..n.children.len() {
-                    let Some(step_id) = n.children[i] else {
+                for (i, child_slot) in n.children.iter().enumerate().skip(1) {
+                    let Some(step_id) = *child_slot else {
                         self.doc.ok = false;
                         break;
                     };

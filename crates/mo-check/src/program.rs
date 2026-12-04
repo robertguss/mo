@@ -999,13 +999,13 @@ fn check_program_inner(
     }
 
     // Count specs and validate sources presence + spec work budget.
-    for m in 0..modules.len() {
-        if options.ide_mode && modules.modules[m].library {
+    for module in &modules.modules {
+        if options.ide_mode && module.library {
             continue;
         }
-        let tree = &modules.modules[m].syntax.tree;
+        let tree = &module.syntax.tree;
         let Some(items_nid) = tree
-            .node(modules.modules[m].syntax.root)
+            .node(module.syntax.root)
             .children
             .get(1)
             .copied()

@@ -60,8 +60,8 @@ impl<'a> InferState<'a> {
             && let Some(fname) = node.children.first().copied().flatten()
         {
             let text = self.node_text(fname);
-            for i in 0..(data.count as usize) {
-                if data.fields[i].is_some_and(|f| f.as_bytes() == text) {
+            for (i, field) in data.fields.iter().take(data.count as usize).enumerate() {
+                if field.is_some_and(|f| f.as_bytes() == text) {
                     return Some(i as u32);
                 }
             }
