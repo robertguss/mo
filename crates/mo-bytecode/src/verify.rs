@@ -320,8 +320,7 @@ impl<'a> SigMatcher<'a> {
                 return false;
             }
             let start_case = usize::from(is_option);
-            for i in start_case..2 {
-                let c = &t.cases[i];
+            for (i, c) in t.cases.iter().enumerate().take(2).skip(start_case) {
                 if c.fields.len() != 1
                     || !c.unnamed
                     || (i == 1 && !is_option && !self.take_byte(b','))

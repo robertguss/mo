@@ -633,11 +633,11 @@ pub(crate) fn prepare_services(
     };
 
     let mut services: Vec<CheckedService> = Vec::new();
-    for m in 0..modules.len() {
+    for (m, module) in modules.modules.iter().enumerate() {
         let mid = ModuleId(m as u32);
-        let tree = &modules.modules[m].syntax.tree;
+        let tree = &module.syntax.tree;
         let Some(items_nid) = tree
-            .node(modules.modules[m].syntax.root)
+            .node(module.syntax.root)
             .children
             .get(1)
             .copied()

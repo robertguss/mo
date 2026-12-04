@@ -205,8 +205,8 @@ fn node_text_eq(
 fn body_start(tree: &SyntaxTree, fn_node: NodeId) -> u32 {
     let node = tree.node(fn_node);
     let mut at = node.span.start;
-    for i in 0..5.min(node.children.len()) {
-        let Some(part_id) = node.children[i] else {
+    for (i, part_slot) in node.children.iter().take(5).enumerate() {
+        let Some(part_id) = *part_slot else {
             continue;
         };
         let part = tree.node(part_id);

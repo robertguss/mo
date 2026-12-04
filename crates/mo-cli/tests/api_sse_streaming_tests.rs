@@ -484,12 +484,16 @@ end
         let up_port = upstream.local_addr()?.port();
         let stop_up = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_up_bg = std::sync::Arc::clone(&stop_up);
+        let finish_gate =
+            std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let finish_gate_bg = std::sync::Arc::clone(&finish_gate);
         upstream.set_nonblocking(true)?;
         let up_thread = std::thread::spawn(move || {
             let mut workers = Vec::new();
             while !stop_up_bg.load(Ordering::Relaxed) {
                 match upstream.accept() {
                     Ok((mut sock, _)) => {
+                        let gate = std::sync::Arc::clone(&finish_gate_bg);
                         workers.push(std::thread::spawn(move || {
                             let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));
                             let mut buf = Vec::new();
@@ -520,8 +524,7 @@ end
                                     }
                                     let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
                                     let _ = sock.flush();
-                                    for tok in ["Rotate ", "gateway ", "keys."] {
-                                        std::thread::sleep(Duration::from_millis(120));
+                                    for tok in ["Rotate ", "gateway "] {
                                         let sse = format!(
                                             "data: {{\"choices\":[{{\"delta\":{{\"content\":\"{tok}\"}}}}]}}\n\n"
                                         );
@@ -529,6 +532,21 @@ end
                                         let _ = sock.write_all(chunk.as_bytes());
                                         let _ = sock.flush();
                                     }
+                                    {
+                                        let (lock, cvar) = &*gate;
+                                        let guard = lock.lock().unwrap();
+                                        let _ = cvar.wait_timeout_while(
+                                            guard,
+                                            Duration::from_secs(4),
+                                            |released| !*released,
+                                        );
+                                    }
+                                    let tail_sse =
+                                        "data: {\"choices\":[{\"delta\":{\"content\":\"keys.\"}}]}\n\n";
+                                    let tail_chunk =
+                                        format!("{:x}\r\n{tail_sse}\r\n", tail_sse.len());
+                                    let _ = sock.write_all(tail_chunk.as_bytes());
+                                    let _ = sock.flush();
                                     let done = b"data: [DONE]\n\n";
                                     let _ = sock.write_all(
                                         format!("{:x}\r\n", done.len()).as_bytes(),
@@ -686,8 +704,6 @@ end
         let mut guard = ServeGuard { child };
         let port = wait_ready_port(&ready_file, &mut guard.child)?;
 
-        // 1. Open 3 concurrent slow OpenAI relay streams (> --workers 2) while pinging /ping.
-        let t_start = Instant::now();
         let mut r1 = open_post_sse_stream(port, "/ask-openai", "{}")?;
         let mut r2 = open_post_sse_stream(port, "/ask-openai", "{}")?;
         let mut r3 = open_post_sse_stream(port, "/ask-openai", "{}")?;
@@ -695,23 +711,24 @@ end
         assert!(lower_h.starts_with("http/1.1 200 ok"));
         assert!(!lower_h.contains("x-mo-sse-relay"));
         assert!(!lower_h.contains("upstream-secret-xyz"));
-        r1.read_until_contains("event: ai.citation\ndata: {\"page\":\"p1\"}\n\n")?;
-        let t_cit = t_start.elapsed();
-        assert!(
-            t_cit < Duration::from_millis(250),
-            "initial citation delayed: {t_cit:?}"
-        );
+        let partial1 = r1.read_until_contains("data: {\"delta\":\"gateway \"}")?;
+        assert!(partial1.contains("event: ai.citation\ndata: {\"page\":\"p1\"}\n\n"));
+        assert!(partial1.contains("data: {\"delta\":\"Rotate \"}"));
+        assert!(!partial1.contains("keys."));
+        assert!(!partial1.contains("event: ai.done"));
 
         let (pst, _, pbdy) = http_request(port, "GET", "/ping", None)?;
         assert_eq!(pst, 200);
         assert_eq!(pbdy, "\"pong\"");
 
+        {
+            let (lock, cvar) = &*finish_gate;
+            let mut released = lock.lock().unwrap();
+            *released = true;
+            cvar.notify_all();
+        }
+
         let full1 = r1.read_until_contains("event: ai.done\ndata: {\"model\":\"gpt-4o\"}\n\n")?;
-        let t_done = t_start.elapsed();
-        assert!(
-            t_done.saturating_sub(t_cit) >= Duration::from_millis(200),
-            "tokens were buffered instead of streamed: t_cit={t_cit:?}, t_done={t_done:?}"
-        );
         assert!(full1.contains("data: {\"delta\":\"Rotate \"}"));
         assert!(full1.contains("data: {\"delta\":\"gateway \"}"));
         assert!(full1.contains("data: {\"delta\":\"keys.\"}"));

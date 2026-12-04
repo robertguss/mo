@@ -1657,9 +1657,11 @@ impl ProtocolServer {
         let first = (offset.max(0) as usize).min(timer_count);
         let last = timer_count.min(first + MO_LIMIT_MCP_VIEW_TIMERS as usize);
         let mut timer_vals = VecDeque::with_capacity(last - first);
-        for i in first..last {
-            let slot = self.service.timers()[i];
-            let tname = bounded_view_name(svc_file.function_name(svc_def.timers[i].function));
+        for (slot, def) in self.service.timers()[first..last]
+            .iter()
+            .zip(&svc_def.timers[first..last])
+        {
+            let tname = bounded_view_name(svc_file.function_name(def.function));
             let tv = h
                 .make_case(
                     ptypes,

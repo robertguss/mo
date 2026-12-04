@@ -6,8 +6,8 @@ Guidance for coding agents (Claude Code, Codex, Cursor and others) working in th
 ## What this is
 
 Mo is a pre-release language and runtime for "living software", designed for agents first. The
-toolchain is one pure-Rust program, `mo` (`check`, `run`, `test`, `format`, `fix`, `emit`,
-`serve`, `fetch`, `push`, `replay`, `rewind`, `query`, `rehearse`, `history`, `diff`, `install`, `mcp`, `lsp`, `deps`, `guide`),
+toolchain is one pure-Rust program, `mo` (`check`, `run`, `test`, `format`, `fix`, `emit`, `build`,
+`serve`, `fetch`, `push`, `replay`, `rewind`, `query`, `rehearse`, `history`, `diff`, `install`, `mcp`, `lsp`, `deps`, `guide`, `doc`),
 built from an 18-crate Cargo workspace (`#![forbid(unsafe_code)]`, zero OpenSSL, zero system
 `libsqlite3`) that compiles a whole program from source to bytecode and runs it on its own VM.
 Commit and PR titles say what the change does. Older commits and documents cite decisions as `D2xx`

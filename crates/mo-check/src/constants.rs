@@ -85,11 +85,10 @@ pub(crate) fn check_constants(
     for i in 0..interfaces.len() {
         let mid = ModuleId(i as u32);
         let scope = interfaces.scope(mid);
-        for j in 0..scope.symbols.len() {
+        for (j, sym) in scope.symbols.iter().enumerate() {
             if !work(signatures, diags, span) {
                 return None;
             }
-            let sym = &scope.symbols[j];
             if sym.decl_kind == SyntaxKind::Const {
                 span = sym.declaration_span;
                 symbols.push(SymRef::new(mid, SymIdx(j as u32)));

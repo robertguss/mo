@@ -246,11 +246,11 @@ fn format_type(prog: &CheckedProgram, ty: TypeId, out: &mut String) {
         SourceTypeKind::Function => {
             out.push_str("fn(");
             let params = t.arguments.len().saturating_sub(1);
-            for i in 0..params {
+            for (i, &arg) in t.arguments.iter().take(params).enumerate() {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                format_type(prog, t.arguments[i], out);
+                format_type(prog, arg, out);
             }
             out.push_str(") : ");
             if let Some(&ret) = t.arguments.last() {
@@ -270,11 +270,11 @@ fn format_function_sig(prog: &CheckedProgram, sig: &FunctionSignature, out: &mut
     let ft = prog.signatures.types.get(ty_id);
     out.push('(');
     let params = ft.arguments.len().saturating_sub(1);
-    for i in 0..params {
+    for (i, &arg) in ft.arguments.iter().take(params).enumerate() {
         if i > 0 {
             out.push_str(", ");
         }
-        format_type(prog, ft.arguments[i], out);
+        format_type(prog, arg, out);
     }
     out.push_str(") : ");
     if let Some(&ret) = ft.arguments.last() {

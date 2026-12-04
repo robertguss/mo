@@ -153,13 +153,19 @@ end
 | **Built-in abilities & exact math** | Compiler-derived `Equal`, `Order`, `Hash`, `Text`, and `Json` (lenient external `Json.decode[T]`, strict `api` input validation); 128-bit `Decimal`, checked 64-bit `Int`, `BigInt`, and `Date`. | Removes JSON/serialization boilerplate and prevents silent floating-point currency or integer-overflow bugs. |
 | **Web APIs, Actors & Arvo** | Multi-worker `api ... end` servers with automatic OpenAPI 3.1 + `/docs`, type-driven `auth`, exhaustive `status`, static mounts, background `job`s, composable `actor`s, and the pure-Mo **[Arvo](docs/arvo.md)** web framework (Inertia v2, sessions, CSRF, migrations, jobs). | One standalone binary replaces an HTTP server, OpenAPI generator, job runner, and in-memory state store—zero Node or Redis in production. |
 | **Durable services & live ops** | `durable actor Name ... end` bound to an `api` over MCP/HTTP, with SQLite snapshot and log persistence, Unix-socket `--admin-socket` operator views, immutable `mo fetch`, offline `mo replay` & `mo query`, and typed live upgrades (`mo push`, `mo rehearse`). | Separates runtime self-healing from code deployment—agents diagnose failures offline and humans review diffs before live upgrades. |
-| **Pure safe Rust & verified bytecode** | 18-crate `#![forbid(unsafe_code)]` Cargo workspace, zero OpenSSL, zero system `libsqlite3`, verified `MOBC` v0.4 bytecode, embedded `lib/` and docs, `mo emit` and `mo install`. | Memory-safe runtime by construction, portable standalone binaries, and bytecode verified before execution. |
+| **Pure safe Rust & verified bytecode** | 18-crate `#![forbid(unsafe_code)]` Cargo workspace, zero OpenSSL, zero system `libsqlite3`, verified `MOBC` v0.4 bytecode, embedded `lib/` and docs, `mo build`, `mo emit`, and `mo install`. | Memory-safe runtime by construction, portable standalone binaries, and bytecode verified before execution. |
 
 ---
 
 ## Quick start
 
-Building requires a Rust toolchain (`cargo`, edition 2024):
+Install prebuilt binaries on Apple Silicon macOS or `x86_64` Linux via Homebrew:
+
+```sh
+brew install robertguss/tap/mo
+```
+
+Or build from source with a Rust toolchain (`cargo`, edition 2024):
 
 ```sh
 git clone https://github.com/robertguss/mo
@@ -185,6 +191,13 @@ Try it out:
 ./target/release/mo test examples/arvo-starter/main.mo
 ```
 
+Build a standalone native executable with `mo build`:
+
+```sh
+./target/release/mo build examples/greet.mo -o greet
+./greet Ada
+```
+
 Package any Mo CLI tool onto `$PATH` as pre-verified bytecode with `mo install`:
 
 ```sh
@@ -203,12 +216,13 @@ start `mo lsp` with the installed binary. Setup and formatter settings are in th
 
 | Command | What it does |
 | --- | --- |
-| `mo check FILE` | Whole-program type, ability, capability, and exhaustiveness check (`--json`, `--emit=core`, `--emit=bytecode`, `--emit=symbols`). |
+| `mo check FILE` | Whole-program type, ability, capability, reuse, and exhaustiveness check (`--json`, `--reuse`, `--emit=core`, `--emit=bytecode`, `--emit=symbols`). |
 | `mo run FILE [ARGS...]` | Run source (`.mo`) or bytecode (`.bc`) with `--root` and `--state-dir`. Use `mo run --sandbox FILE.mo` for source-only sandboxed runs (`--read-only`, `--allow-hosts`, `--timeout`, `--max-work`, `--json`). |
-| `mo test FILE` | Run examples, promises, tests, and actor recovery checks. Add `--record DIR` to save private traces of failures and shrunk promise counterexamples. |
+| `mo test FILE` | Run examples, promises, tests, and actor recovery checks. Add `--coverage` (`--lcov PATH`) for line/branch/promise coverage or `--record DIR` to save private failure traces. |
 | `mo format FILE...` | Canonical 100-column formatter (`--stdin` for editor integration). |
 | `mo fix FILE...` | Apply unambiguous compiler suggestions. Use `--dry-run --json` to inspect the proposed edits. |
 | `mo emit FILE -o OUT.bc` | Compile and write portable, verified `MOBC` v0.4 bytecode. Re-emit older bytecode from source. |
+| `mo build FILE -o OUT` | Package verified bytecode and trimmed stdlib into a standalone native executable (`--asset-dir DIR`, `--root DIR`, `--state-dir DIR`). |
 | `mo install FILE` | Compile a `.mo` entry point to verified `.bc` and install an executable launcher onto `~/.local/bin` (`--app` requires `--features experimental-gui`). |
 | `mo serve FILE` | Serve HTTP and MCP endpoints declared in an `api`. Use `--data DIR` for durable actor state and `--admin-socket PATH` for local operator access. |
 | `mo diff [OLD] NEW` | Report capability authority, public/wire API, saved-state schema, and behavioral contract deltas against Git `HEAD` or `OLD`. |
