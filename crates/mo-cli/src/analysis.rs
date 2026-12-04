@@ -1,7 +1,9 @@
 use mo_base::{DiagBag, SourceMap, Span};
+use mo_check::load::{SyntaxCache, load_program_for_ide};
 use mo_check::{
-    CheckedBindingId, CheckedBody, CheckedProgram, LibraryMode, LoadOptions, ModuleId, SymRef,
-    check_program, default_embedded_library, load_program_overlay,
+    CheckOptions, CheckedBindingId, CheckedBody, CheckedProgram, LibraryMode, LoadOptions,
+    ModuleId, SymRef, check_program, check_program_with_options, default_embedded_library,
+    load_program_overlay,
 };
 use mo_core::check_program_services;
 use mo_def::limits::MO_CLI_CHECK_SIZE;
@@ -12,7 +14,7 @@ use crate::fs_util::bytes_to_path;
 use crate::identity::default_library_root;
 use crate::index::format_source_type;
 
-pub(crate) struct Analysis {
+pub struct Analysis {
     pub sources: SourceMap,
     pub diags: DiagBag,
     pub program: Option<CheckedProgram>,
@@ -25,17 +27,7 @@ pub(crate) fn analyze(
 ) -> Analysis {
     let mut sources = SourceMap::new();
     let mut diags = DiagBag::new();
-    let options = LoadOptions {
-        library: match library {
-            Some(dir) => LibraryMode::Directory(bytes_to_path(dir).into_owned()),
-            None => LibraryMode::Embedded {
-                library: default_embedded_library(),
-                entry_root: default_library_root(),
-            },
-        },
-        upgrade: false,
-        syntax_arena_limit: MO_CLI_CHECK_SIZE as usize,
-    };
+    let options = load_options(library);
     let program = run_on_source_stack(|| {
         let modules = load_program_overlay(&mut sources, entry, &options, overlay, &mut diags)?;
         if diags.has_any() {
@@ -60,6 +52,62 @@ pub(crate) fn analyze(
         sources,
         diags,
         program,
+    }
+}
+
+fn load_options(library: Option<&[u8]>) -> LoadOptions {
+    LoadOptions {
+        library: match library {
+            Some(dir) => LibraryMode::Directory(bytes_to_path(dir).into_owned()),
+            None => LibraryMode::Embedded {
+                library: default_embedded_library(),
+                entry_root: default_library_root(),
+            },
+        },
+        upgrade: false,
+        syntax_arena_limit: MO_CLI_CHECK_SIZE as usize,
+    }
+}
+
+#[derive(Default)]
+pub struct WorkspaceCache {
+    syntax: SyntaxCache,
+}
+
+impl WorkspaceCache {
+    #[must_use]
+    pub fn analyze(
+        &mut self,
+        entry: &[u8],
+        library: Option<&[u8]>,
+        overlay: &[(Vec<u8>, Vec<u8>)],
+    ) -> Analysis {
+        let mut sources = SourceMap::new();
+        let mut diags = DiagBag::new();
+        let options = load_options(library);
+        let program = run_on_source_stack(|| {
+            let modules = load_program_for_ide(
+                &mut sources,
+                entry,
+                &options,
+                overlay,
+                &mut diags,
+                &mut self.syntax,
+            )?;
+            check_program_with_options(
+                Some(&sources),
+                modules,
+                &mut diags,
+                CheckOptions { ide_mode: true },
+            )
+        })
+        .ok()
+        .flatten();
+        Analysis {
+            sources,
+            diags,
+            program,
+        }
     }
 }
 

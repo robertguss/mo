@@ -31,6 +31,7 @@ pub mod test_cmd;
 #[cfg(test)]
 mod tests;
 
+pub use analysis::{Analysis, WorkspaceCache};
 pub use cli::{
     Cli, CliParseError, Command, EmitKind, format_help, parse_cli, parse_cli_os, valid_install_name,
 };

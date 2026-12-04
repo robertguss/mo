@@ -2455,6 +2455,7 @@ impl<'a> InferState<'a> {
             return InferValue::none();
         }
         let mut never = false;
+        let mut incomplete = false;
         for (i, ch) in children.iter().enumerate() {
             let Some(stmt_nid) = *ch else {
                 return InferValue::none();
@@ -2466,7 +2467,18 @@ impl<'a> InferState<'a> {
             };
             last = self.infer_as(stmt_nid, step_expected, self.node_expectation);
             if last.ty.is_none() {
-                return InferValue::none();
+                if !self.signatures.ide_mode
+                    || self.fatal
+                    || self
+                        .constants
+                        .as_ref()
+                        .is_some_and(|ctx| ctx.pending.is_some())
+                {
+                    return InferValue::none();
+                }
+                self.failed = false;
+                incomplete = true;
+                continue;
             }
             if let Some(gid) = emitted.graph {
                 self.emitted[gid.index()].operands[i] = last.note;
@@ -2477,6 +2489,9 @@ impl<'a> InferState<'a> {
             {
                 self.notes[tail.index()].discarded = !last.never;
             }
+        }
+        if incomplete {
+            return InferValue::none();
         }
         last.never = never;
         last.graph = emitted.graph;

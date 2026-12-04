@@ -807,12 +807,71 @@ fn infer_body_core(
             let _ = p.finish_captures();
         }
     }
+    if p.signatures.ide_mode
+        && !p.fatal
+        && let Some(out) = checked_out
+    {
+        out.body = partial_body(&mut p);
+    }
     let err_code_num = p.error.as_ref().map_or(0, |e| e.code.number());
     p.emit_problem();
     *halt = err_code_num >= 1000
         || (p.diags.dropped() != 0 && (p.diags.len() as u64) < MO_LIMIT_DIAGNOSTICS);
     p.diags.sort();
     None
+}
+
+fn partial_body(state: &mut InferState<'_>) -> CheckedBody {
+    let notes: Vec<_> = state.iter_notes().collect();
+    let mut body = CheckedBody::default();
+    for &id in &notes {
+        let note = &state.notes[id.index()];
+        if let (Some(syntax), Some(ty)) = (note.syntax, note.resolved_type)
+            && note.binding == Some(id)
+        {
+            let index = body.bindings.len() as u32;
+            body.bindings.push(CheckedBinding {
+                syntax: Some(syntax),
+                name: String::from_utf8_lossy(state.node_text(syntax)).into_owned(),
+                span: state.node(syntax).span,
+                ty,
+                variable: note.variable,
+            });
+            state.notes[id.index()].binding_index = Some(index);
+        }
+    }
+    for id in notes {
+        let note = &state.notes[id.index()];
+        if let (Some(syntax), Some(ty)) = (note.syntax, note.resolved_type) {
+            body.items.push(CheckedExpression {
+                syntax,
+                ty,
+                operands: Vec::new(),
+                operation: TokenKind::Eof,
+                binding: note
+                    .binding
+                    .and_then(|b| state.notes[b.index()].binding_index)
+                    .map(CheckedBindingId),
+                symbol: note.symbol,
+                native: None,
+                service: None,
+                tool: None,
+                field: None,
+                receiver: None,
+                user_ability: None,
+                arguments: Vec::new(),
+                abilities: Vec::new(),
+                or_kind: crate::CheckedOr::Absent,
+                try_info: None,
+                pattern: None,
+                match_info: None,
+                lambda: None,
+                assignment: false,
+                never: note.never,
+            });
+        }
+    }
+    body
 }
 
 fn fn_enclosing_context(

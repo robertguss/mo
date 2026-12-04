@@ -367,6 +367,7 @@ impl<'a> InferState<'a> {
                 }
             }
             if self.partial
+                && !self.signatures.ide_mode
                 && let Some(ref err) = self.error
                 && span.start >= err.primary.span.start
             {

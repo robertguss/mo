@@ -25,7 +25,7 @@ use crate::modules::{ModuleInterfaces, resolve_modules};
 use crate::recursion::check_recursion;
 use crate::service_promises::check_service_promises;
 use crate::services::{check_services, prepare_services};
-use crate::signatures::{Signatures, prepare_available_signatures};
+use crate::signatures::{Signatures, prepare_signatures_with_mode};
 use crate::types::{CAPABILITY_NAMES, SourceTypeKind, TypeOwner};
 
 fn report(
@@ -848,8 +848,26 @@ pub fn check_program(
     modules: ModuleSet,
     diags: &mut DiagBag,
 ) -> Option<CheckedProgram> {
-    let out = check_program_inner(sources, modules, diags);
-    if let Some(program) = &out {
+    check_program_with_options(sources, modules, diags, CheckOptions::default())
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CheckOptions {
+    pub ide_mode: bool,
+}
+
+#[must_use]
+pub fn check_program_with_options(
+    sources: Option<&SourceMap>,
+    modules: ModuleSet,
+    diags: &mut DiagBag,
+    options: CheckOptions,
+) -> Option<CheckedProgram> {
+    let out = check_program_inner(sources, modules, diags, options);
+
+    if !options.ide_mode
+        && let Some(program) = &out
+    {
         crate::ceilings::check_capability_ceilings(program, diags);
     }
     diags.sort();
@@ -860,14 +878,20 @@ fn check_program_inner(
     sources: Option<&SourceMap>,
     modules: ModuleSet,
     diags: &mut DiagBag,
+    options: CheckOptions,
 ) -> Option<CheckedProgram> {
     debug_assert!(!modules.modules.is_empty());
-    if diags.has_any() {
+    if (diags.has_any() && !options.ide_mode) || resource_failed(diags) {
         return None;
     }
     let mut arena_remaining = modules.arena_remaining;
-    let interfaces = resolve_modules(&modules, diags)?;
-    let mut signatures = prepare_available_signatures(&modules, &interfaces, diags)?;
+    let interfaces = if options.ide_mode {
+        crate::modules::resolve_modules_for_ide(&modules, diags)?
+    } else {
+        resolve_modules(&modules, diags)?
+    };
+    let mut signatures =
+        prepare_signatures_with_mode(&modules, &interfaces, diags, options.ide_mode)?;
     // Account for C's `mo_resolve_modules` + `mo_prepare_signatures` allocations from the shared
     // checking arena (`MO_CLI_CHECK_SIZE`).
     let mut pre_check_bytes = 0usize;
@@ -976,6 +1000,9 @@ fn check_program_inner(
 
     // Count specs and validate sources presence + spec work budget.
     for m in 0..modules.len() {
+        if options.ide_mode && modules.modules[m].library {
+            continue;
+        }
         let tree = &modules.modules[m].syntax.tree;
         let Some(items_nid) = tree
             .node(modules.modules[m].syntax.root)
@@ -1081,7 +1108,7 @@ fn check_program_inner(
     let mut services = Vec::new();
     let mut apis = Vec::new();
     let mut has_service_program = false;
-    if !signatures.recovering {
+    if !signatures.recovering && !options.ide_mode {
         services = prepare_services(
             &modules,
             &interfaces,
@@ -1121,6 +1148,10 @@ fn check_program_inner(
         }
         let fn_sym = signatures.functions[sig_id.index()].function;
         let sym = interfaces.symbol(fn_sym);
+        let module = modules.module(sym.module);
+        if options.ide_mode && (module.library || module.is_dependency()) {
+            continue;
+        }
         if sym.module == ModuleId(0) && sym.name == "main" {
             main_idx = Some(i);
         }
@@ -1148,6 +1179,24 @@ fn check_program_inner(
         }
     }
     diags.sort();
+    if options.ide_mode {
+        let raw_constants = crate::infer::bodies::collect_checked_constants(
+            &constants,
+            &(0..constants.items.len()).collect::<Vec<_>>(),
+        );
+        return Some(CheckedProgram {
+            modules,
+            interfaces,
+            signatures,
+            abilities: abilities_arena,
+            functions,
+            constants: raw_constants,
+            specs: Vec::new(),
+            services,
+            apis,
+            entry: CheckedEntry::default(),
+        });
+    }
     if diags.has_any() {
         return None;
     }

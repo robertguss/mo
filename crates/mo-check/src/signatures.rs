@@ -194,6 +194,7 @@ pub struct Signatures {
     pub work: u64,
     /// True when one or more declarations failed and checking is in diagnostic recovery mode.
     pub recovering: bool,
+    pub(crate) ide_mode: bool,
 }
 
 impl Signatures {
@@ -2118,15 +2119,7 @@ impl<'a, 'd> Preparation<'a, 'd> {
         })
     }
 
-    fn native_signature(
-        &mut self,
-        native_id: NativeSigId,
-        module_name: &str,
-        name: &str,
-        qualified: &str,
-        type_text: &str,
-        spec_only: bool,
-    ) -> Option<NativeSignature> {
+    fn parse_native_signature(type_text: &str, qualified: &str) -> Option<mo_syntax::ModuleSyntax> {
         let mut source = String::from("module Native\nfn interface(");
         let bytes = type_text.as_bytes();
         let is_function = bytes.starts_with(b"fn(");
@@ -2172,30 +2165,51 @@ impl<'a, 'd> Preparation<'a, 'd> {
         source.push_str("\nend\n");
 
         let mut tmp_sources = SourceMap::new();
-        let Ok(file) = tmp_sources.add_bytes("native.mo", source.as_bytes()) else {
-            let _ = self.problem(
-                ErrorCode::CheckNoMemory,
-                self.span,
-                "the checking arena has no room",
-                None,
-            );
-            return None;
-        };
+        let file = tmp_sources.add_bytes("native.mo", source.as_bytes()).ok()?;
         let mut tmp_diags = DiagBag::new();
-        let Some(parsed) = parse_module(&tmp_sources, file, &mut tmp_diags) else {
-            let _ = self.problem(
-                ErrorCode::CheckNoMemory,
-                self.span,
-                "the checking arena has no room",
-                None,
-            );
-            return None;
-        };
+        let parsed = parse_module(&tmp_sources, file, &mut tmp_diags)?;
         debug_assert!(
             !tmp_diags.has_any(),
             "native signature parse error for {qualified}: {type_text}"
         );
+        Some(parsed)
+    }
 
+    fn native_signature(
+        &mut self,
+        native_id: NativeSigId,
+        module_name: &str,
+        name: &str,
+        qualified: &str,
+        type_text: &str,
+        spec_only: bool,
+    ) -> Option<NativeSignature> {
+        static SYNTAX: std::sync::OnceLock<
+            Vec<std::sync::OnceLock<Option<mo_syntax::ModuleSyntax>>>,
+        > = std::sync::OnceLock::new();
+        let owned;
+        let parsed = if self.signatures.ide_mode {
+            let cache = SYNTAX.get_or_init(|| {
+                std::iter::repeat_with(std::sync::OnceLock::new)
+                    .take(PRIMS.len() + HOSTOPS.len() + 1 + DURATION_UNITS.len())
+                    .collect()
+            });
+            cache[native_id.index()]
+                .get_or_init(|| Self::parse_native_signature(type_text, qualified))
+                .as_ref()
+        } else {
+            owned = Self::parse_native_signature(type_text, qualified);
+            owned.as_ref()
+        };
+        let Some(parsed) = parsed else {
+            let _ = self.problem(
+                ErrorCode::CheckNoMemory,
+                self.span,
+                "the checking arena has no room",
+                None,
+            );
+            return None;
+        };
         let tree = &parsed.tree;
         let items_nid = tree.node(parsed.root).children.get(1).copied().flatten()?;
         let fn_nid = tree.node(items_nid).children.first().copied().flatten()?;
@@ -2222,7 +2236,11 @@ impl<'a, 'd> Preparation<'a, 'd> {
             TypeOwner::None,
             arguments.clone(),
         );
-        let final_ty = if is_function { fn_ty } else { arguments[0] };
+        let final_ty = if type_text.starts_with("fn(") {
+            fn_ty
+        } else {
+            arguments[0]
+        };
         let type_parameters: Vec<TypeId> = self.parameters.iter().map(|(_, ty)| *ty).collect();
         let reqs = self.requirements(tree, fn_nid, final_ty)?;
         Some(NativeSignature {
@@ -2570,6 +2588,15 @@ pub fn prepare_available_signatures(
     interfaces: &ModuleInterfaces,
     diags: &mut DiagBag,
 ) -> Option<Signatures> {
+    prepare_signatures_with_mode(set, interfaces, diags, false)
+}
+
+pub(crate) fn prepare_signatures_with_mode(
+    set: &ModuleSet,
+    interfaces: &ModuleInterfaces,
+    diags: &mut DiagBag,
+    ide_mode: bool,
+) -> Option<Signatures> {
     debug_assert_eq!(interfaces.len(), set.len());
     let mut out = Signatures {
         types: TypeArena::new(),
@@ -2582,6 +2609,7 @@ pub fn prepare_available_signatures(
         imports: Vec::new(),
         work: 0,
         recovering: false,
+        ide_mode,
     };
 
     let mut p = Preparation {

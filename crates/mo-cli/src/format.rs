@@ -44,6 +44,7 @@ fn run_parse_and_format(
         let handle = builder.spawn_scoped(scope, || {
             let parse_opts = ParseOptions {
                 arena_limit: MO_CLI_CHECK_SIZE as usize,
+                ..ParseOptions::default()
             };
             let module = parse_module_with_options(sources, 0, diags, parse_opts)?;
             if diags.has_any() {

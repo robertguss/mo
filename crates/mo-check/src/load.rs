@@ -16,6 +16,7 @@ use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use mo_base::{
     DiagBag, Diagnostic, Label, SourceError, SourceMap, Span, module_path, utf8::is_valid_utf8,
@@ -182,7 +183,7 @@ pub struct LoadedModule {
     pub package: Option<usize>,
     /// Target module index for each `use` line in header order.
     pub uses: Vec<ModuleId>,
-    pub syntax: ModuleSyntax,
+    pub syntax: Arc<ModuleSyntax>,
 }
 
 impl LoadedModule {
@@ -298,6 +299,24 @@ struct PendingModule {
     state: u8, // 0 = unvisited, 1 = visiting, 2 = visited
 }
 
+#[derive(Default)]
+pub struct SyntaxCache {
+    files: HashMap<Vec<u8>, CachedSyntax>,
+}
+
+struct CachedSyntax {
+    file: u32,
+    hash: [u8; 32],
+    syntax: Arc<ModuleSyntax>,
+}
+
+#[derive(Default)]
+struct StdlibCache {
+    files: Mutex<HashMap<Vec<u8>, CachedSyntax>>,
+}
+
+static STDLIB_CACHE: OnceLock<StdlibCache> = OnceLock::new();
+
 struct Loader<'s, 'd> {
     sources: &'s mut SourceMap,
     diags: &'d mut DiagBag,
@@ -334,6 +353,7 @@ struct Loader<'s, 'd> {
     upgrade: bool,
     arena_remaining: usize,
     overlay: &'s [(Vec<u8>, Vec<u8>)],
+    syntax_cache: Option<&'s mut SyntaxCache>,
     #[cfg(test)]
     library_entries_limit: u64,
 }
@@ -383,6 +403,7 @@ impl<'s, 'd> Loader<'s, 'd> {
             upgrade,
             arena_remaining: arena_limit,
             overlay: &[],
+            syntax_cache: None,
             #[cfg(test)]
             library_entries_limit: MO_LIMIT_LIBRARY_ENTRIES,
         }
@@ -645,6 +666,7 @@ impl<'s, 'd> Loader<'s, 'd> {
         let before = self.diags.len();
         let opts = ParseOptions {
             arena_limit: self.arena_remaining,
+            ..ParseOptions::default()
         };
         let parsed = read_header_with_options(self.sources, file, self.diags, opts)?;
         self.arena_remaining = self
@@ -2778,6 +2800,7 @@ impl<'s, 'd> Loader<'s, 'd> {
             &mut tmp_diags,
             ParseOptions {
                 arena_limit: MO_CLI_CHECK_SIZE as usize,
+                ..ParseOptions::default()
             },
         ) else {
             return false;
@@ -3166,23 +3189,85 @@ impl<'s, 'd> Loader<'s, 'd> {
         }
     }
 
+    fn parse_cached_module(&mut self, index: usize) -> Option<Arc<ModuleSyntax>> {
+        let item = &self.items[index];
+        let file = item.file;
+        let options = ParseOptions {
+            arena_limit: self.arena_remaining,
+            tolerant: self.syntax_cache.is_some() && !item.library,
+        };
+        let before = self.diags.len();
+        let source = self.sources.get(file)?;
+        let mut embedded;
+        let cache = if self.syntax_cache.is_some()
+            && self.embedded.is_some_and(|library| {
+                std::ptr::eq(library.files, default_embedded_library().files)
+            })
+            && source.path_bytes().starts_with(b"<lib>/")
+        {
+            embedded = STDLIB_CACHE
+                .get_or_init(StdlibCache::default)
+                .files
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Some(&mut *embedded)
+        } else {
+            self.syntax_cache.as_mut().map(|cache| &mut cache.files)
+        };
+        let syntax = if let Some(cache) = cache {
+            let hash = Sha256::digest(source.bytes()).into();
+            let path = source.path_bytes();
+            if let Some(hit) = cache.get(path)
+                && hit.file == file
+                && hit.hash == hash
+                && hit.syntax.tree.used_bytes() <= options.arena_limit
+            {
+                Arc::clone(&hit.syntax)
+            } else {
+                let syntax = Arc::new(parse_module_with_options(
+                    self.sources,
+                    file,
+                    self.diags,
+                    options,
+                )?);
+                if self.diags.len() == before {
+                    cache.insert(
+                        path.to_vec(),
+                        CachedSyntax {
+                            file,
+                            hash,
+                            syntax: Arc::clone(&syntax),
+                        },
+                    );
+                } else {
+                    cache.remove(path);
+                }
+                syntax
+            }
+        } else {
+            Arc::new(parse_module_with_options(
+                self.sources,
+                file,
+                self.diags,
+                options,
+            )?)
+        };
+        self.arena_remaining = self
+            .arena_remaining
+            .saturating_sub(syntax.tree.used_bytes());
+        Some(syntax)
+    }
+
     fn parse_modules(mut self) -> Option<ModuleSet> {
         let mut order = self.graph()?;
         let before = self.diags.len();
         let mut has_api = false;
         let mut has_sqlite = false;
         let mut has_network = false;
-        let mut parsed_syntax: Vec<ModuleSyntax> = Vec::with_capacity(self.items.len());
+        let mut parsed_syntax = Vec::with_capacity(self.items.len());
 
         for i in 0..self.items.len() {
-            let file = self.items[i].file;
-            let opts = ParseOptions {
-                arena_limit: self.arena_remaining,
-            };
-            let module = parse_module_with_options(self.sources, file, self.diags, opts)?;
-            self.arena_remaining = self
-                .arena_remaining
-                .saturating_sub(module.tree.used_bytes());
+            let module = self.parse_cached_module(i)?;
             if let Some(Some(items_nid)) = module.tree.node(module.root).children.get(1) {
                 for child in &module.tree.node(*items_nid).children {
                     if let Some(cid) = *child
@@ -3250,22 +3335,29 @@ impl<'s, 'd> Loader<'s, 'd> {
                 }
                 order = self.graph()?;
                 for i in prev_count..self.items.len() {
-                    let file = self.items[i].file;
-                    let opts = ParseOptions {
-                        arena_limit: self.arena_remaining,
-                    };
-                    let module = parse_module_with_options(self.sources, file, self.diags, opts)?;
-                    self.arena_remaining = self
-                        .arena_remaining
-                        .saturating_sub(module.tree.used_bytes());
-                    parsed_syntax.push(module);
+                    parsed_syntax.push(self.parse_cached_module(i)?);
                 }
             }
         }
 
         self.diags.sort();
-        if self.diags.len() != before || self.diags.dropped() != 0 {
+        if (self.syntax_cache.is_none() && self.diags.len() != before) || self.diags.dropped() != 0
+        {
             return None;
+        }
+        if let Some(cache) = self.syntax_cache.as_mut() {
+            let paths: HashSet<_> = self
+                .items
+                .iter()
+                .filter_map(|item| {
+                    self.sources
+                        .get(item.file)
+                        .map(mo_base::SourceFile::path_bytes)
+                })
+                .collect();
+            cache
+                .files
+                .retain(|path, _| paths.contains(path.as_slice()));
         }
 
         self.assign_canonical_names();
@@ -3385,6 +3477,30 @@ pub fn load_program_with_manifest_observer<'a>(
     diags: &mut DiagBag,
     observer: Option<&'a mut ManifestObserver<'a>>,
 ) -> Option<ModuleSet> {
+    load_program_inner(sources, entry, options, overlay, diags, observer, None)
+}
+
+#[must_use]
+pub fn load_program_for_ide(
+    sources: &mut SourceMap,
+    entry: &[u8],
+    options: &LoadOptions,
+    overlay: &[(Vec<u8>, Vec<u8>)],
+    diags: &mut DiagBag,
+    cache: &mut SyntaxCache,
+) -> Option<ModuleSet> {
+    load_program_inner(sources, entry, options, overlay, diags, None, Some(cache))
+}
+
+fn load_program_inner<'a>(
+    sources: &'a mut SourceMap,
+    entry: &[u8],
+    options: &LoadOptions,
+    overlay: &'a [(Vec<u8>, Vec<u8>)],
+    diags: &mut DiagBag,
+    observer: Option<&'a mut ManifestObserver<'a>>,
+    cache: Option<&'a mut SyntaxCache>,
+) -> Option<ModuleSet> {
     let embedded = match &options.library {
         LibraryMode::Embedded { library, .. } => Some(*library),
         LibraryMode::None | LibraryMode::Directory(_) => None,
@@ -3399,6 +3515,7 @@ pub fn load_program_with_manifest_observer<'a>(
     );
     loader.overlay = overlay;
     loader.observe_manifest = observer;
+    loader.syntax_cache = cache;
     let result = load_entry(&mut loader, entry, options);
     let set = match result {
         true => loader.parse_modules(),

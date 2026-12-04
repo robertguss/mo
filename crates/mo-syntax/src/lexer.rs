@@ -215,6 +215,7 @@ fn starts_type_after_bracket(bytes: &[u8], mut pos: usize) -> bool {
 
 /// Lexer state (`struct mo_lex`).
 pub(crate) struct Lexer<'a> {
+    pub(crate) tolerant: bool,
     pub source: &'a SourceFile,
     pub file: u32,
     pub pos: u32,
@@ -244,6 +245,7 @@ impl<'a> Lexer<'a> {
     #[must_use]
     pub fn new(source: &'a SourceFile, file: u32) -> Self {
         Self {
+            tolerant: false,
             source,
             file,
             pos: 0,
@@ -271,6 +273,11 @@ impl<'a> Lexer<'a> {
     }
 
     #[must_use]
+    pub(crate) fn with_tolerant(mut self, tolerant: bool) -> Self {
+        self.tolerant = tolerant;
+        self
+    }
+
     pub fn interpolation_depth(&self) -> usize {
         self.interpolations.len()
     }
@@ -1209,6 +1216,20 @@ impl<'a> Lexer<'a> {
         kind
     }
 
+    fn starts_statement_after_dot(&self, token: Token) -> bool {
+        match token.kind {
+            TokenKind::CapName | TokenKind::Int => false,
+            TokenKind::Name => {
+                let rest = &self.source.bytes()[token.span.end as usize..];
+                let tail = rest.trim_ascii_start();
+                (tail.starts_with(b"=") && !tail.starts_with(b"=="))
+                    || tail.starts_with(b"+=")
+                    || tail.starts_with(b"-=")
+            }
+            _ => true,
+        }
+    }
+
     pub fn next_token(&mut self, tree: &mut SyntaxTree, diags: &mut DiagBag) -> Token {
         let mut token = Token {
             kind: TokenKind::Eof,
@@ -1432,7 +1453,11 @@ impl<'a> Lexer<'a> {
         let split = self.last != TokenKind::Eof
             && self.last != TokenKind::Nl
             && (token.kind == TokenKind::Eof
-                || (newline && !continues(self.last, false) && !continues(token.kind, true)));
+                || (newline
+                    && ((self.tolerant
+                        && self.last == TokenKind::Dot
+                        && self.starts_statement_after_dot(token))
+                        || (!continues(self.last, false) && !continues(token.kind, true)))));
         if split || self.last == TokenKind::Eof || self.last == TokenKind::Nl {
             self.line_opens = 0;
             self.line_assign = false;

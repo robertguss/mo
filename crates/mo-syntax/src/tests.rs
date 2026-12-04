@@ -740,8 +740,16 @@ fn source_limits_and_arena_budgets() {
         .unwrap();
     let mut diags = DiagBag::new();
     assert!(
-        parse_module_with_options(&sources, file, &mut diags, ParseOptions { arena_limit: 0 })
-            .is_none()
+        parse_module_with_options(
+            &sources,
+            file,
+            &mut diags,
+            ParseOptions {
+                arena_limit: 0,
+                ..ParseOptions::default()
+            }
+        )
+        .is_none()
     );
     assert_eq!(diags.len(), 1);
     assert_eq!(diags.items()[0].code, ErrorCode::SyntaxNoMemory);
@@ -749,8 +757,16 @@ fn source_limits_and_arena_budgets() {
     // Header read with tiny budget also fails cleanly with E1054.
     let mut hdiags = DiagBag::new();
     assert!(
-        read_header_with_options(&sources, file, &mut hdiags, ParseOptions { arena_limit: 0 })
-            .is_none()
+        read_header_with_options(
+            &sources,
+            file,
+            &mut hdiags,
+            ParseOptions {
+                arena_limit: 0,
+                ..ParseOptions::default()
+            }
+        )
+        .is_none()
     );
     assert_eq!(hdiags.items()[0].code, ErrorCode::SyntaxNoMemory);
 
@@ -1339,4 +1355,71 @@ fn scientific_floats_and_byte_literals_parse_and_format() {
 fn dynamic_stop_parses_and_formats() {
     let source = "module Main\n\nfn check(opt: Option(Int), msg: Text) : Int\n  _ = stop \"id=#{msg}\"\n  _ = opt or stop msg\n  _ = stop try Ok(msg)\n  if false\n    stop \"never\"\n  end\n  opt or stop \"bad #{msg}\"\nend\n";
     check_format_source(source, Some(source));
+}
+
+#[test]
+fn tolerant_parser_retains_unfinished_expressions_and_next_statement() {
+    let mut sources = SourceMap::new();
+    let file = sources
+        .add_bytes(
+            b"main.mo".to_vec(),
+            b"module Main\nfn main()\n  user.\n  x = 1\n  call(x,\n".to_vec(),
+        )
+        .unwrap();
+    let mut diags = DiagBag::new();
+    let parsed = parse_module_with_options(
+        &sources,
+        file,
+        &mut diags,
+        ParseOptions {
+            tolerant: true,
+            ..ParseOptions::default()
+        },
+    )
+    .unwrap();
+    let tree = &parsed.tree;
+    let items = tree.node(parsed.root).children[1].unwrap();
+    let function = tree.node(items).children[0].unwrap();
+    let body = tree.node(function).children[5].unwrap();
+    let children = &tree.node(body).children;
+    assert_eq!(children.len(), 3);
+    let dot = tree.node(tree.node(children[0].unwrap()).children[0].unwrap());
+    assert_eq!(dot.kind, SyntaxKind::FieldAccess);
+    assert!(dot.incomplete);
+    assert_eq!(dot.children[1], None);
+    assert_eq!(tree.node(children[1].unwrap()).kind, SyntaxKind::Bind);
+    let call = tree.node(tree.node(children[2].unwrap()).children[0].unwrap());
+    assert_eq!(call.kind, SyntaxKind::Call);
+    assert!(diags.len() >= 2);
+}
+
+#[test]
+fn tolerant_parser_retains_unclosed_collection_literals() {
+    for (expr, kind) in [("[1,", SyntaxKind::List), ("{1: 2,", SyntaxKind::Map)] {
+        let mut sources = SourceMap::new();
+        let file = sources
+            .add_bytes(
+                b"main.mo".to_vec(),
+                format!("module Main\nx = {expr}").into_bytes(),
+            )
+            .unwrap();
+        let mut diags = DiagBag::new();
+        let parsed = parse_module_with_options(
+            &sources,
+            file,
+            &mut diags,
+            ParseOptions {
+                tolerant: true,
+                ..ParseOptions::default()
+            },
+        )
+        .unwrap();
+        let tree = &parsed.tree;
+        let items = tree.node(parsed.root).children[1].unwrap();
+        let constant = tree.node(items).children[0].unwrap();
+        let value = tree.node(tree.node(constant).children[1].unwrap());
+        assert_eq!(value.kind, kind);
+        assert!(value.incomplete);
+        assert!(diags.has_any());
+    }
 }

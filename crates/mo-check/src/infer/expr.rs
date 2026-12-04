@@ -58,6 +58,10 @@ impl<'a> InferState<'a> {
                     return InferValue::none();
                 };
                 let Some(rhs) = self.node(node).children.get(1).copied().flatten() else {
+                    if self.signatures.ide_mode && self.node(lhs).kind != SyntaxKind::CapName {
+                        let receiver = self.infer_expression(lhs, None);
+                        let _ = self.record_syntax(node, receiver);
+                    }
                     return InferValue::none();
                 };
                 if self.node(lhs).kind == SyntaxKind::CapName
@@ -1078,6 +1082,9 @@ impl<'a> InferState<'a> {
                 SyntaxKind::FieldAccess => {
                     let Some(member_name) = self.node(step).children.first().copied().flatten()
                     else {
+                        if self.signatures.ide_mode {
+                            let _ = self.record_syntax(step, v);
+                        }
                         return InferValue::none();
                     };
                     let next_is_targs = children
@@ -1732,7 +1739,7 @@ impl<'a> InferState<'a> {
             return InferValue::none();
         }
         let n = self.node(node);
-        debug_assert!(!n.incomplete);
+        debug_assert!(self.signatures.ide_mode || !n.incomplete);
         let kind = n.kind;
         let span = n.span;
         let tok = n.token;
