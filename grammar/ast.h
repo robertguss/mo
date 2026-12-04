@@ -91,7 +91,9 @@ enum node_kind {
     K_POSITION,     // `pair.0`
     K_INT,
     K_DECIMAL,
+    K_FLOAT,
     K_CHAR,
+    K_BYTE,
     K_TEXT,
     K_TEXT_INTERPOLATED,
     K_TRUE,

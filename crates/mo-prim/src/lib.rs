@@ -121,6 +121,9 @@ pub fn call(
         | PrimId::FloatLn
         | PrimId::FloatLog10
         | PrimId::FloatPow
+        | PrimId::FloatMin
+        | PrimId::FloatMax
+        | PrimId::FloatToInt
         | PrimId::TimeCheckedAdd
         | PrimId::TimeToText
         | PrimId::TimeParse
@@ -156,6 +159,7 @@ pub fn call(
         | PrimId::TextToInt
         | PrimId::TextToDecimal
         | PrimId::TextToFloat
+        | PrimId::TextToBig
         | PrimId::TextFromChars
         | PrimId::TextQuoted
         | PrimId::TextFind

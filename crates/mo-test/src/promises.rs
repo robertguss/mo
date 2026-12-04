@@ -589,7 +589,7 @@ fn constant_bool_expr(
         let b_node = tree.node(b.syntax);
         if matches!(
             a_node.kind,
-            SyntaxKind::Int | SyntaxKind::Char | SyntaxKind::Text
+            SyntaxKind::Int | SyntaxKind::Char | SyntaxKind::Byte | SyntaxKind::Text
         ) && a_node.kind == b_node.kind
             && a.operands.is_empty()
             && b.operands.is_empty()

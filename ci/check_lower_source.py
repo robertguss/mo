@@ -268,6 +268,8 @@ CASES = {
                           "show = fn() count end\ntotal += show()\nend\ntotal\nend", 6),
     "capture_capability_parameter": ("fn make() : fn(Console)\nfn(console) console.print(\"ok\") end\nend\n"
                                     "fn main(console: Console)\nmake()(console)\nend", 0),
+    "deferred_alias": ("answer = handler()\nhandler = first\nbase = 13\n"
+                       "fn first() : Int\nbase\nend\nfn main() : Int\nanswer + 24\nend", 37),
 }
 
 SPEC_CASES = {
@@ -480,8 +482,6 @@ REFUSALS = {
     "deferred_lambda": "fn read_b() : Int\nb\nend\n"
                        "a = fn() read_b() end\nb = a()\n"
                        "fn main() : Int\na() + b\nend",
-    "deferred_alias": "answer = handler()\nhandler = first\nbase = 13\n"
-                      "fn first() : Int\nbase\nend\nfn main() : Int\nanswer + 24\nend",
     "deferred_self_alias": "handler = first\nfn first() : Int\nhandler()\nend\nfn main() : Int\n17\nend",
 }
 

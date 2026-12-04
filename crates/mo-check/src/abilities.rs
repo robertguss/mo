@@ -920,8 +920,7 @@ impl<'a> AbilityContext<'a> {
                         || ty.is_builtin_named("Map")
                         || ty.is_builtin_named("Set")))
                 || (ability == SourceAbility::Json
-                    && (ty.is_builtin_named("Bytes")
-                        || ty.is_builtin_named("Range")
+                    && (ty.is_builtin_named("Range")
                         || ty.is_builtin_named("Duration")
                         || (ty.is_builtin_named("Map")
                             && !self

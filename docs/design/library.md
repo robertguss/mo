@@ -173,6 +173,7 @@ two rows in a section.
 | `floor_mod(b)` | primitive | `BIGINT_FLOOR_MOD` | |
 | `to_int` | primitive | `BIGINT_TO_INT` | |
 | `to_text` | primitive | `BIGINT_TO_TEXT` | |
+| `BigInt.parse(text)` | Mo | `lib/big-int.mo` | |
 
 ## Byte
 
@@ -233,6 +234,14 @@ two rows in a section.
 | `ln` | primitive | `FLOAT_LN` | |
 | `log10` | primitive | `FLOAT_LOG10` | |
 | `pow(n)` | primitive | `FLOAT_POW` | |
+| `min(b)` | primitive | `FLOAT_MIN` | IEEE-754 minimum (`-0.0 < +0.0`, NaN propagates) |
+| `max(b)` | primitive | `FLOAT_MAX` | IEEE-754 maximum (`-0.0 < +0.0`, NaN propagates) |
+| `to_int` | primitive | `FLOAT_TO_INT` | finite exact whole numbers in `Int` range |
+| `Float.pi` | Mo | `lib/float.mo` | |
+| `Float.infinity` | Mo | `lib/float.mo` | |
+| `Float.nan` | Mo | `lib/float.mo` | |
+| `finite?` | Mo | `lib/float.mo` | |
+| `Float.parse(text)` | Mo | `lib/float.mo` | |
 
 ## Text
 
@@ -268,6 +277,7 @@ no functions, only tests that pin what reference section 14 says they do.
 | `ascii_lowercase` | primitive | `TEXT_ASCII_LOWERCASE` | |
 | `ascii_uppercase` | primitive | `TEXT_ASCII_UPPERCASE` | |
 | `to_int` | primitive | `TEXT_TO_INT` | |
+| `to_big` | primitive | `TEXT_TO_BIG` | |
 | `to_decimal` | primitive | `TEXT_TO_DECIMAL` | |
 | `to_float` | primitive | `TEXT_TO_FLOAT` | |
 | `Text.from_chars(chars)` | primitive | `TEXT_FROM_CHARS` | |

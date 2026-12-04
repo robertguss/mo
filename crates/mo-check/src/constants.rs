@@ -420,6 +420,85 @@ impl<'a> Dependencies<'a> {
         true
     }
 
+    fn collect_proof_functions(
+        &mut self,
+        proof: ProofId,
+        span: Span,
+        depth: u32,
+        fn_targets: &mut BTreeSet<usize>,
+    ) -> bool {
+        if !work(self.signatures, self.diags, span) {
+            return false;
+        }
+        if u64::from(depth) > MO_LIMIT_SOURCE_ABILITY_DEPTH {
+            return report(
+                self.diags,
+                ErrorCode::CheckAbilityDepth,
+                span,
+                "the ability dependency path is too deep",
+                None,
+            );
+        }
+        if self.seen_proofs.contains(&proof) {
+            return true;
+        }
+        if !charge_arena(self.arena_remaining, self.diags, span, 1, 16) {
+            return false;
+        }
+        self.seen_proofs.push(proof);
+        let count = self.constants.items.len();
+        let imp = self.abilities.get(proof);
+        if imp.kind == AbilityImplementationKind::Function
+            && let Some(fn_sym) = imp.function
+            && let Some(vertex) = self.function_vertex(fn_sym)
+            && vertex >= count
+        {
+            fn_targets.insert(vertex - count);
+        }
+        if let Some(enc_fn) = imp.encode_function
+            && let Some(vertex) = self.function_vertex(enc_fn)
+            && vertex >= count
+        {
+            fn_targets.insert(vertex - count);
+        }
+        if let Some(dec_fn) = imp.decode_function
+            && let Some(vertex) = self.function_vertex(dec_fn)
+            && vertex >= count
+        {
+            fn_targets.insert(vertex - count);
+        }
+        for um in &imp.user_methods {
+            if let Some(vertex) = self.function_vertex(um.function)
+                && vertex >= count
+            {
+                fn_targets.insert(vertex - count);
+            }
+        }
+        for &part in &imp.parts {
+            if !self.collect_proof_functions(part, span, depth + 1, fn_targets) {
+                return false;
+            }
+        }
+        for &part in &imp.encode_parts {
+            if !self.collect_proof_functions(part, span, depth + 1, fn_targets) {
+                return false;
+            }
+        }
+        for &part in &imp.decode_parts {
+            if !self.collect_proof_functions(part, span, depth + 1, fn_targets) {
+                return false;
+            }
+        }
+        for um in &imp.user_methods {
+            for &part in &um.parts {
+                if !self.collect_proof_functions(part, span, depth + 1, fn_targets) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     fn body_edges(&mut self, from: usize, body: &CheckedBody, module: ModuleId) -> bool {
         let Some(root_id) = body.root else {
             return true;
@@ -623,13 +702,44 @@ impl<'a> Dependencies<'a> {
                 let Some((target, _)) = self.callee(body, module, row.operands[0], false) else {
                     return false;
                 };
-                if let CalleeTarget::Known(vertex) = target {
-                    let count = self.constants.items.len();
-                    if vertex < count {
-                        const_targets.insert(vertex);
-                    } else {
-                        fn_targets.insert(vertex - count);
+                match target {
+                    CalleeTarget::Known(vertex) => {
+                        let count = self.constants.items.len();
+                        if vertex < count {
+                            const_targets.insert(vertex);
+                        } else {
+                            fn_targets.insert(vertex - count);
+                        }
                     }
+                    CalleeTarget::Unknown => {
+                        for abil in &row.abilities {
+                            if !self.collect_proof_functions(
+                                abil.implementation,
+                                span,
+                                0,
+                                fn_targets,
+                            ) {
+                                return false;
+                            }
+                        }
+                    }
+                    CalleeTarget::Native => {}
+                }
+            }
+            if row.native.is_none()
+                && is_fn
+                && row.operands.is_empty()
+                && let Some(sym_ref) = row.symbol
+                && let Some(vertex) = self.function_vertex(sym_ref)
+            {
+                let count = self.constants.items.len();
+                if vertex >= count {
+                    fn_targets.insert(vertex - count);
+                }
+            }
+            for abil in &row.abilities {
+                if !self.collect_proof_functions(abil.implementation, span, 0, fn_targets) {
+                    return false;
                 }
             }
             for &op_id in &row.operands {
@@ -687,6 +797,7 @@ impl<'a> Dependencies<'a> {
         seen[root.index()] = true;
         let mut const_targets = BTreeSet::new();
         let mut fn_targets = BTreeSet::new();
+        self.seen_proofs.clear();
 
         while let Some(expr_id) = stack.pop() {
             let row = body.expr(expr_id);
@@ -707,6 +818,22 @@ impl<'a> Dependencies<'a> {
                     return None;
                 }
                 continue;
+            }
+            if row.native.is_none()
+                && row.operands.is_empty()
+                && let Some(sym_ref) = row.symbol
+                && self.interfaces.symbol(sym_ref).decl_kind == SyntaxKind::Fn
+                && let Some(vertex) = self.function_vertex(sym_ref)
+            {
+                let count = constants.items.len();
+                if vertex >= count {
+                    fn_targets.insert(vertex - count);
+                }
+            }
+            for abil in &row.abilities {
+                if !self.collect_proof_functions(abil.implementation, span, 0, &mut fn_targets) {
+                    return None;
+                }
             }
             for &op_id in &row.operands {
                 if seen[op_id.index()] {

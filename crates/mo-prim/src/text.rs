@@ -5,9 +5,10 @@ use std::fmt::Write as _;
 use mo_bytecode::types::TypeTable;
 use mo_def::PrimId;
 use mo_def::limits::{MO_LIMIT_FILE_IO_BYTES, MO_LIMIT_VALUE_BYTES};
+use mo_heap::bigint::{BigInt, BigIntError};
 use mo_heap::decimal::DECIMAL_MAX;
 use mo_heap::print::value_print;
-use mo_heap::{Heap, InlinePayload, Value};
+use mo_heap::{Heap, InlinePayload, ScratchGuard, Value};
 
 use crate::{PrimError, check_value_bytes_fit};
 
@@ -77,6 +78,67 @@ fn quote_prim(s: &str, delimiter: u8) -> Result<String, PrimError> {
     }
     out.push(delim_char);
     Ok(out)
+}
+
+fn map_bigint_err(err: BigIntError) -> PrimError {
+    match err {
+        BigIntError::ExceedsValueBytes => {
+            PrimError::OutOfMemory(Some("BigInt exceeds MO_LIMIT_VALUE_BYTES"))
+        }
+        _ => PrimError::OutOfMemory(None),
+    }
+}
+
+fn parse_bigint_text(heap: &Heap, s: &[u8]) -> Result<Option<Value>, PrimError> {
+    let negative = s.first() == Some(&b'-');
+    let digits = if negative { &s[1..] } else { s };
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return Ok(None);
+    }
+    let mut acc_guard = ScratchGuard::new(heap.budget());
+    if digits.len() <= 18 {
+        let mut n: i64 = 0;
+        for &d in digits {
+            n = n * 10 + i64::from(d - b'0');
+        }
+        let big = BigInt::from_i64(if negative { -n } else { n });
+        let (sign, mag) = big
+            .to_canonical_bytes(&mut acc_guard)
+            .map_err(map_bigint_err)?;
+        return Ok(Some(heap.alloc_bigint(sign, mag)?));
+    }
+    let base = BigInt::from_i64(1_000_000_000_000_000_000);
+    let mut acc = BigInt::zero();
+    for chunk in digits.chunks(18) {
+        let mut chunk_val: i64 = 0;
+        let mut pow10: i64 = 1;
+        for &d in chunk {
+            chunk_val = chunk_val * 10 + i64::from(d - b'0');
+            pow10 *= 10;
+        }
+        let mul_base = if chunk.len() == 18 {
+            &base
+        } else {
+            &BigInt::from_i64(pow10)
+        };
+        let mut step_guard = ScratchGuard::new(heap.budget());
+        let scaled = acc.mul(mul_base, &mut step_guard).map_err(map_bigint_err)?;
+        let next = scaled
+            .add(&BigInt::from_i64(chunk_val), &mut step_guard)
+            .map_err(map_bigint_err)?;
+        let next_bytes = next.limb_bytes();
+        acc_guard.release(acc_guard.charged());
+        drop(step_guard);
+        acc_guard.charge(next_bytes)?;
+        acc = next;
+    }
+    if negative && !acc.is_zero() {
+        acc = acc.neg(&mut acc_guard).map_err(map_bigint_err)?;
+    }
+    let (sign, mag) = acc
+        .to_canonical_bytes(&mut acc_guard)
+        .map_err(map_bigint_err)?;
+    Ok(Some(heap.alloc_bigint(sign, mag)?))
 }
 
 fn parse_int_or_decimal(s: &[u8], maximum: u128, fractional: bool) -> Option<i128> {
@@ -510,6 +572,10 @@ pub fn call(
         }
         PrimId::TextToFloat => {
             let opt = parse_float(args[0].as_text()).map(Value::Float);
+            Ok(heap.make_option(types, result_ty, opt)?)
+        }
+        PrimId::TextToBig => {
+            let opt = parse_bigint_text(heap, args[0].as_text().as_bytes())?;
             Ok(heap.make_option(types, result_ty, opt)?)
         }
         PrimId::TextFromChars => {

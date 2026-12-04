@@ -256,6 +256,12 @@ theorem eval_safe (hP : WellTyped P) (hprims : PrimsSafe P) : ∀ n, EvSafe P (e
       simp only [evalWithGlobals]
       exact evalArgs_safe ih hρ hg hargs fun vs w' hvs => (hprims _ vs w' hvs).weaken
     | stop => trivial
+    | stopExpr hr =>
+      simp only [evalWithGlobals]
+      refine (ih _ _ _ _ _ _ _ _ w hr hρ hg).bind fun v w' hv => ?_
+      cases hv with
+      | text => trivial
+      | con hcs => simp [ctorsOf] at hcs
     | fail _ hd =>
       simp only [evalWithGlobals]
       refine (ih _ _ _ _ _ _ _ _ w hd hρ hg).bind fun v w' hv => ?_

@@ -418,7 +418,10 @@ impl<'a> InferState<'a> {
                         .is_some_and(|syn| {
                             matches!(
                                 self.node(syn).kind,
-                                SyntaxKind::Return | SyntaxKind::Break | SyntaxKind::Continue
+                                SyntaxKind::Return
+                                    | SyntaxKind::Break
+                                    | SyntaxKind::Continue
+                                    | SyntaxKind::Stop
                             )
                         })
                 });
@@ -448,9 +451,11 @@ impl<'a> InferState<'a> {
                 };
                 b
             };
+            let fb_root = self.root(fallback);
+            let fb_var = self.terms[fb_root.index()].variable;
             if (!option && !self.unify_as(r, expected_val, Some(ErrorCode::ConditionType)))
                 || !self.unify(value_ty, expected_val, 0)
-                || (!never_flag && !self.unify(fallback, expected_val, 0))
+                || ((!never_flag || fb_var) && !self.unify(fallback, expected_val, 0))
             {
                 return false;
             }

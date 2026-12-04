@@ -77,7 +77,15 @@ impl<'a> InferState<'a> {
                 Some(t) => InferValue::with_type(t),
                 None => InferValue::none(),
             },
+            SyntaxKind::Float => match self.native("Float", 0) {
+                Some(t) => InferValue::with_type(t),
+                None => InferValue::none(),
+            },
             SyntaxKind::Char => match self.native("Char", 0) {
+                Some(t) => InferValue::with_type(t),
+                None => InferValue::none(),
+            },
+            SyntaxKind::Byte => match self.native("Byte", 0) {
                 Some(t) => InferValue::with_type(t),
                 None => InferValue::none(),
             },
@@ -334,7 +342,11 @@ impl<'a> InferState<'a> {
                     return InferValue::none();
                 };
                 let reason = self.infer_expression(reason_nid, Some(text_ty));
-                if reason.ty.is_none() {
+                let Some(reason_ty) = reason.ty else {
+                    return InferValue::none();
+                };
+                self.span = self.node(reason_nid).span;
+                if !self.unify_as(reason_ty, text_ty, None) {
                     return InferValue::none();
                 }
                 let res_ty = match expected {

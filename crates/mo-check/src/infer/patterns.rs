@@ -664,6 +664,7 @@ impl<'a> InferState<'a> {
                 | SyntaxKind::Decimal
                 | SyntaxKind::Text
                 | SyntaxKind::Char
+                | SyntaxKind::Byte
                 | SyntaxKind::True
                 | SyntaxKind::False
         ) || (kind == SyntaxKind::Negate

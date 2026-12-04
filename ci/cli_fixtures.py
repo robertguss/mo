@@ -364,6 +364,11 @@ def constants(binary):
             ('base = 13\nhandler = first\nanswer = handler()\n'
              'reader = fn() Some(try Some(1)) end\nfn first() : Int\nbase\nend\n'
              'fn main() : Int\nanswer + (reader() or 9)\nend\n', 14),
+            ('answer = handler()\nhandler = first\nbase = 13\n'
+             'fn first() : Int\nbase\nend\nfn main() : Int\nanswer + 24\nend\n', 37),
+            ('handlers = [("ping", handle_ping)]\nfooter = 13\n'
+             'fn handle_ping(x: Int) : Int\nx + footer\nend\n'
+             'fn main() : Int\nhandlers.first.map(fn(p) p.1(24) end) or 0\nend\n', 37),
             ('base = 13\nhandler = fn() base end\n'
              'fn main() : Int\nhandler() + 24\nend\n', 37),
             ('handler = fn() base end\nbase = 13\n'
@@ -412,12 +417,8 @@ def constants(binary):
 
         # A lazy body is not an initialization dependency. When the reads form
         # no cycle, the initializers are reordered instead, as the valid cases
-        # above show. A named adapter whose call reads an uninitialized constant,
-        # and a self-alias cycle, still may not access beyond the prefix.
+        # above show. A self-alias cycle still may not access beyond the prefix.
         for body, reason in (
-            ('answer = handler()\nhandler = first\nbase = 13\n'
-             'fn first() : Int\nbase\nend\nfn main() : Int\nanswer + 24\nend\n',
-             "deferred function"),
             ('handler = first\nfn first() : Int\nhandler()\nend\n'
              'fn main() : Int\n17\nend\n', "deferred function"),
         ):

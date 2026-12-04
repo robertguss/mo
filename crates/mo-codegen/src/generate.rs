@@ -801,7 +801,7 @@ impl<'a> Compiler<'a> {
                 self.bodies[func_idx].joins[join_idx].reachable = true;
                 false
             }
-            Expr::Fail(_) | Expr::Stop(_) => {
+            Expr::Fail(_) | Expr::Stop(_) | Expr::StopExpr(_) => {
                 for &child in &children {
                     if !self.reachable_walk(func_idx, child, depth + 1) {
                         return false;
@@ -1623,6 +1623,20 @@ impl<'a> Compiler<'a> {
                 let c0_reg = self.node(child0).reg;
                 if self
                     .emit(func_idx, span, Opcode::Fail, &[c0_reg], &[])
+                    .is_none()
+                {
+                    return false;
+                }
+                *live = false;
+            }
+            Expr::StopExpr(_) => {
+                let child0 = self.node(node_id).children[0];
+                if !self.generate(func_idx, child0, false, depth + 1, live) || !*live {
+                    return self.error.is_none();
+                }
+                let c0_reg = self.node(child0).reg;
+                if self
+                    .emit(func_idx, span, Opcode::Stop, &[c0_reg], &[])
                     .is_none()
                 {
                     return false;

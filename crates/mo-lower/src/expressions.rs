@@ -1944,6 +1944,15 @@ fn finish_task(b: &mut BodyLowerer<'_, '_>, mut t: Task) -> LowerResult<()> {
                 }
             }
         }
+        ContinuationKind::Stop => {
+            if let Some(row_id) = k.row {
+                b.p.span = b.syntax_span(b.row(row_id).syntax);
+            }
+            let val = t.value.unwrap_or(UNSET_EXPR);
+            let stop_e = b.p.expr_stop_expr(val)?;
+            b.write_slot(t.out, stop_e);
+            Ok(())
+        }
     }
 }
 
@@ -2405,7 +2414,7 @@ fn row_task(b: &mut BodyLowerer<'_, '_>, t: Task) -> LowerResult<()> {
     }
 
     if tag == SyntaxKind::Stop {
-        let Some(msg_nid) =
+        let Some(reason_nid) =
             b.p.syntax_node(b.syntax_module, r.syntax)
                 .children
                 .first()
@@ -2416,23 +2425,30 @@ fn row_task(b: &mut BodyLowerer<'_, '_>, t: Task) -> LowerResult<()> {
                 .p
                 .refuse(ErrorCode::LowerUnfinished, "stop missing message literal");
         };
-        let text_src = b.p.types_overlay.builtin("Text");
-        let text_ty = b.lower_ty(text_src)?;
-        let lit = lower_literal(b.p, b.syntax_module, msg_nid, text_ty, false)?;
-        let msg = match b.p.arena.expr(lit) {
-            Expr::Lit(Lit::Text(s)) => s.clone(),
-            _ => String::new(),
-        };
-        let stop_e = b.p.expr_stop(&msg)?;
-        b.write_slot(t.out, stop_e);
-        return Ok(());
+        if b.p.syntax_node(b.syntax_module, reason_nid).kind == SyntaxKind::Text {
+            let text_src = b.p.types_overlay.builtin("Text");
+            let text_ty = b.lower_ty(text_src)?;
+            let lit = lower_literal(b.p, b.syntax_module, reason_nid, text_ty, false)?;
+            let msg = match b.p.arena.expr(lit) {
+                Expr::Lit(Lit::Text(s)) => s.clone(),
+                _ => String::new(),
+            };
+            let stop_e = b.p.expr_stop(&msg)?;
+            b.write_slot(t.out, stop_e);
+            return Ok(());
+        }
+        let k = b.alloc_cont(ContinuationKind::Stop)?;
+        b.cont_mut(k).row = Some(t.row);
+        return b.emit(r.operands[0], t.state, k, t.out);
     }
 
     if matches!(
         tag,
         SyntaxKind::Int
             | SyntaxKind::Decimal
+            | SyntaxKind::Float
             | SyntaxKind::Char
+            | SyntaxKind::Byte
             | SyntaxKind::Text
             | SyntaxKind::True
             | SyntaxKind::False
@@ -2446,7 +2462,10 @@ fn row_task(b: &mut BodyLowerer<'_, '_>, t: Task) -> LowerResult<()> {
     if r.operation == TokenKind::Minus && r.operands.len() == 1 {
         let op0 = b.row(r.operands[0]);
         let op0_kind = lower_cps_kind(b, op0);
-        if matches!(op0_kind, SyntaxKind::Int | SyntaxKind::Decimal) {
+        if matches!(
+            op0_kind,
+            SyntaxKind::Int | SyntaxKind::Decimal | SyntaxKind::Float
+        ) {
             let op0_syn = op0.syntax;
             let rty = b.lower_ty(r.ty)?;
             let lit = lower_literal(b.p, b.syntax_module, op0_syn, rty, true)?;

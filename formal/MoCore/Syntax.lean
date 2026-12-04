@@ -270,6 +270,7 @@ inductive FloatOp where
   | add | sub | mul | div | rem | neg | abs | sqrt | floor | ceil | round
   | isNan | isInfinite | toDecimal | toText
   | sin | cos | tan | asin | acos | atan2 | exp | ln | log10 | pow
+  | min | max | toInt
   deriving DecidableEq, Repr, Inhabited
 
 /-- The types whose order is built in. -/
@@ -302,7 +303,7 @@ inductive TextOp where
   /-- `text.bytes`: the text's UTF-8 encoding. -/
   | bytes
   | quoted
-  | find | rfind | splitOnce | rsplitOnce | slice
+  | find | rfind | splitOnce | rsplitOnce | slice | toBig
   deriving DecidableEq, Repr, Inhabited
 
 /-- Operations on `Bytes`. `decodeUtf8` gives `None` for bytes that aren't
@@ -486,11 +487,12 @@ def DecOp.sig : DecOp → List Ty × Ty
   | .toFloat => ([.decimal], .float)
 
 def FloatOp.sig : FloatOp → List Ty × Ty
-  | .add | .sub | .mul | .div | .rem | .atan2 | .pow => ([.float, .float], .float)
+  | .add | .sub | .mul | .div | .rem | .atan2 | .pow | .min | .max => ([.float, .float], .float)
   | .neg | .abs | .sqrt | .floor | .ceil | .round
   | .sin | .cos | .tan | .asin | .acos | .exp | .ln | .log10 => ([.float], .float)
   | .isNan | .isInfinite => ([.float], .bool)
   | .toDecimal => ([.float], .option .decimal)
+  | .toInt => ([.float], .option .int)
   | .toText => ([.float], .text)
 
 def CharOp.sig : CharOp → List Ty × Ty
@@ -513,6 +515,7 @@ def TextOp.sig : TextOp → List Ty × Ty
   | .replace => ([.text, .text, .text], .text)
   | .repeat | .padLeft | .padRight => ([.text, .int], .text)
   | .toInt => ([.text], .option .int)
+  | .toBig => ([.text], .option .bigInt)
   | .toDecimal => ([.text], .option .decimal)
   | .toFloat => ([.text], .option .float)
   | .join => ([.list .text, .text], .text)
@@ -799,6 +802,8 @@ inductive Expr where
   | prim (p : Prim) (args : List Expr)
   /-- `stop "reason"`: a bug, reported with its reason. -/
   | stop (reason : String)
+  /-- `stop expr`: a bug with a computed `Text` reason. -/
+  | stopExpr (reason : Expr)
   /-- An assertion or example failed, with a computed text detail. -/
   | fail (detail : Expr)
   | join (j : String) (params : List (String × Ty)) (body : Expr) (rest : Expr)

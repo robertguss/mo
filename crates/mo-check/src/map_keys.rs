@@ -363,6 +363,21 @@ pub fn canonicalize_map_literal_key(
             let text = tree.node_text(node_id)?;
             canonicalize_decoded(budget, text, node.kind == SyntaxKind::Char)
         }
+        SyntaxKind::Byte => {
+            let text = tree.node_text(node_id)?;
+            let Some(byte) = mo_syntax::decode_byte_literal(text) else {
+                return Some(MapLiteralKey::none());
+            };
+            let digits = byte.to_string().into_bytes();
+            if !charge_alloc(budget, digits.len()) {
+                return None;
+            }
+            Some(MapLiteralKey {
+                bytes: digits,
+                category: MapKeyCategory::Number,
+                negative: false,
+            })
+        }
         SyntaxKind::True => Some(MapLiteralKey {
             bytes: vec![b'1'],
             category: MapKeyCategory::Bool,

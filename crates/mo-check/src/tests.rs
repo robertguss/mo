@@ -2550,12 +2550,57 @@ end
             "module Main\nfn keep(f: fn()) : fn()\n  f\nend\nfn run(c: Console) : fn()\n  keep(fn() c.print(\"x\") end)\nend\nfn main()\nend\n",
             ErrorCode::CapabilityCapture,
         ),
+        (
+            "module Main\nstruct S\n  kind: Text as \"\"\nend\nfn main()\nend\n",
+            ErrorCode::SourceStruct,
+        ),
+        (
+            "module Main\nenum E\n  A as \"\"\nend\nfn main()\nend\n",
+            ErrorCode::SourceEnum,
+        ),
+        (
+            "module Main\nstruct S\n  a: Text as \"same\"\n  b: Int as \"same\"\nend\nfn main()\nend\n",
+            ErrorCode::FieldRepeated,
+        ),
+        (
+            "module Main\nstruct S\n  kind: Text\n  other: Int as \"kind\"\nend\nfn main()\nend\n",
+            ErrorCode::FieldRepeated,
+        ),
+        (
+            "module Main\nenum E\n  Item(a: Int as \"dup\", dup: Text)\nend\nfn main()\nend\n",
+            ErrorCode::FieldRepeated,
+        ),
+        (
+            "module Main\nenum E\n  Alpha as \"same\"\n  Beta as \"same\"\nend\nfn main()\nend\n",
+            ErrorCode::CaseClash,
+        ),
+        (
+            "module Main\nenum E\n  Alpha\n  Beta as \"Alpha\"\nend\nfn main()\nend\n",
+            ErrorCode::CaseClash,
+        ),
+        (
+            "module Main\nfn main()\n  _ = 1e400\nend\n",
+            ErrorCode::LiteralRange,
+        ),
+        (
+            "module Main\nfn f(x: Float) : Int\n  case x\n    1e-6: 1\n    _: 2\n  end\nend\n",
+            ErrorCode::SourcePattern,
+        ),
+        (
+            "module Main\nfn main()\n  _ = {b'a': 1, 97: 2}\nend\n",
+            ErrorCode::MapKeyRepeated,
+        ),
+        (
+            "module Main\nfn main()\n  stop 42\nend\n",
+            ErrorCode::TypeMismatch,
+        ),
     ] {
         let mut sm = SourceMap::new();
         let mut db = DiagBag::new();
         sm.add_bytes("main.mo", src.as_bytes()).expect("add");
-        let ms = load_program_sources(&mut sm, None, &mut db).expect("load");
-        assert!(check_program(Some(&sm), ms, &mut db).is_none());
+        if let Some(ms) = load_program_sources(&mut sm, None, &mut db) {
+            assert!(check_program(Some(&sm), ms, &mut db).is_none());
+        }
         assert!(
             db.items().iter().any(|d| d.code == expected_code),
             "expected {expected_code:?}, got {:?} for:\n{src}",

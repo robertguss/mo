@@ -23,6 +23,7 @@ partial def exprOut : Expr → Sexp
   | .if_ c t f => tag "if_" [exprOut c, exprOut t, exprOut f]
   | .prim p xs => tag "prim" [primOut p, seq (xs.map exprOut)]
   | .stop s => tag "stop" [.str s]
+  | .stopExpr e => tag "stopExpr" [exprOut e]
   | .fail e => tag "fail" [exprOut e]
   | .join n ps b r => tag "join" [.str n, paramsOut ps, exprOut b, exprOut r]
   | .jump n xs => tag "jump" [.str n, seq (xs.map exprOut)]
@@ -42,6 +43,7 @@ partial def exprIn : Sexp → Parse Expr
   | .node [.atom "if_", c, t, f] => return .if_ (← exprIn c) (← exprIn t) (← exprIn f)
   | .node [.atom "prim", p, xs] => return .prim (← primIn p) (← asList exprIn xs)
   | .node [.atom "stop", s] => return .stop (← asString s)
+  | .node [.atom "stopExpr", e] => return .stopExpr (← exprIn e)
   | .node [.atom "fail", e] => return .fail (← exprIn e)
   | .node [.atom "join", n, ps, b, r] => return .join (← asString n) (← paramsIn ps) (← exprIn b) (← exprIn r)
   | .node [.atom "jump", n, xs] => return .jump (← asString n) (← asList exprIn xs)

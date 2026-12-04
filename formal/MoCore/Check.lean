@@ -173,6 +173,13 @@ def tc (scope : Nat) (spec : Bool) : Nat → Program → Ctx → JCtx → Expr �
       match exp with
       | some τ => .ok τ
       | none => .error "can't infer the type of a stop"
+    | .stopExpr reason =>
+      match tc scope spec n P Γ [] reason (some .text) with
+      | .ok _ =>
+        match exp with
+        | some τ => .ok τ
+        | none => .error "can't infer the type of a stop"
+      | .error m => .error s!"in a stop reason: {m}"
     | .fail detail =>
       if spec = true then
         match tc scope spec n P Γ [] detail (some .text) with
@@ -479,6 +486,18 @@ theorem tc_sound {P : Program} : ∀ n, TcSound P (tc scope spec n P) scope spec
       · simp only [Except.ok.injEq] at h
         subst h
         exact ⟨.stop, by simp_all⟩
+      · cases h
+    | stopExpr reason =>
+      simp only [tc] at h
+      split at h
+      · rename_i hr
+        split at h
+        · simp only [Except.ok.injEq] at h
+          subst h
+          obtain ⟨hrt, hre⟩ := ih _ _ _ _ _ hr
+          obtain rfl := hre .text rfl
+          exact ⟨.stopExpr hrt, by simp_all⟩
+        · cases h
       · cases h
     | fail detail =>
       simp only [tc] at h

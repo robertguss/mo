@@ -258,10 +258,11 @@ impl<'a> Compiler<'a> {
             | Expr::Global(_)
             | Expr::Case { .. }
             | Expr::Stop(_)
+            | Expr::StopExpr(_)
             | Expr::Fail(_) => {}
         }
 
-        if tail && !matches!(self.arena.expr(core_id), Expr::Stop(_)) {
+        if tail && !matches!(self.arena.expr(core_id), Expr::Stop(_) | Expr::StopExpr(_)) {
             self.seed(own);
         }
         true
@@ -676,8 +677,10 @@ impl<'a> Compiler<'a> {
             if !self.live_copy(func_idx, live, &target_live) {
                 return false;
             }
-        } else if matches!(self.arena.expr(core_id), Expr::Stop(_) | Expr::Fail(_))
-            && !self.live_clear(func_idx, live)
+        } else if matches!(
+            self.arena.expr(core_id),
+            Expr::Stop(_) | Expr::StopExpr(_) | Expr::Fail(_)
+        ) && !self.live_clear(func_idx, live)
         {
             return false;
         }

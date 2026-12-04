@@ -1266,6 +1266,9 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Float.ln" => Some(Prim::Float(CoreFloatOp::Ln)),
         "Float.log10" => Some(Prim::Float(CoreFloatOp::Log10)),
         "Float.pow" => Some(Prim::Float(CoreFloatOp::Pow)),
+        "Float.min" => Some(Prim::Float(CoreFloatOp::Min)),
+        "Float.max" => Some(Prim::Float(CoreFloatOp::Max)),
+        "Float.to_int" => Some(Prim::Float(CoreFloatOp::ToInt)),
         // Byte
         "Byte.to_int" => Some(Prim::Byte(CoreByteOp::ToInt)),
         // Bytes
@@ -1379,6 +1382,7 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Text.ascii_lowercase" => Some(Prim::Text(CoreTextOp::Lower)),
         "Text.ascii_uppercase" => Some(Prim::Text(CoreTextOp::Upper)),
         "Text.to_int" => Some(Prim::Text(CoreTextOp::ToInt)),
+        "Text.to_big" => Some(Prim::Text(CoreTextOp::ToBig)),
         "Text.to_decimal" => Some(Prim::Text(CoreTextOp::ToDecimal)),
         "Text.to_float" => Some(Prim::Text(CoreTextOp::ToFloat)),
         "Text.find" => Some(Prim::Text(CoreTextOp::Find)),

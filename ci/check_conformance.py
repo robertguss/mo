@@ -181,7 +181,7 @@ def check_bidirectional_surfaces(root, rules):
         keywords = {
             word for line in token_lines
             for token, word in re.findall(r'([A-Z_]+)\s+"([a-z]+)"', line)
-            if token not in {"NAME", "CHAR", "TEXT"}
+            if token not in {"NAME", "BYTE", "CHAR", "TEXT"}
         }
         documented = set(re.findall(r'"([a-z]+)"', b2))
         check_inventory(keywords, documented, "grammar keywords", "Reference Appendix B")

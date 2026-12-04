@@ -4,7 +4,7 @@ This is a map with a coverage guard, not conformance. It does not complete the
 Phase 2 conformance item. Entries describe evidence and remaining gaps, not a
 count of rules the implementation satisfies.
 
-`rules.tsv` maps the Language Reference v0.1 to existing executable programs.
+`rules.tsv` maps the Language Reference v0.8 to existing executable programs.
 `reference.tsv` holds the corresponding reference text. Both files use the same
 key, `SECTION/BLOCK`, in reference order. For example, `5.6/3` is the third
 prose block under "5.6 Functions as values". Appendices use `A`, `B`, and `C`.
