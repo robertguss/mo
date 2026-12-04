@@ -11,9 +11,11 @@ use mo_def::limits::{
     MO_LIMIT_VALUE_BYTES,
 };
 use mo_heap::{Heap, ScratchGuard, Value};
+use p256::ecdsa::{Signature, SigningKey, signature::Signer as _};
 use ring::hmac as ring_hmac;
 use ring::signature as ring_sig;
-use sha2::{Digest, Sha256};
+use ring::signature::KeyPair as _;
+use sha2::{Digest, Sha256, Sha512};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
@@ -502,6 +504,24 @@ fn crypto_verify_password(password: &[u8], encoded: &[u8]) -> Value {
     Value::Bool(matched)
 }
 
+fn optional_bytes(
+    heap: &Heap,
+    types: &TypeTable,
+    result_ty: u32,
+    data: Option<Vec<u8>>,
+) -> Result<Value, PrimError> {
+    let data = data.map(|bytes| heap.alloc_bytes(bytes)).transpose()?;
+    Ok(heap.make_option(types, result_ty, data)?)
+}
+
+fn crypto_hmac_sha512(heap: &Heap, key: &[u8], data: &[u8]) -> Result<Value, PrimError> {
+    #[expect(clippy::expect_used, reason = "HMAC accepts any key length")]
+    let mut mac = Hmac::<Sha512>::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(data);
+    let tag: Zeroizing<[u8; 64]> = Zeroizing::new(mac.finalize().into_bytes().into());
+    Ok(heap.alloc_bytes(tag.as_slice().to_vec())?)
+}
+
 pub fn call(
     heap: &Heap,
     types: &TypeTable,
@@ -510,6 +530,44 @@ pub fn call(
     args: &[Value],
 ) -> Result<Value, PrimError> {
     match prim {
+        PrimId::CryptoSha512 => Ok(heap.alloc_bytes(Sha512::digest(args[0].as_bytes()).to_vec())?),
+        PrimId::CryptoHmacSha512 => {
+            crypto_hmac_sha512(heap, args[0].as_bytes(), args[1].as_bytes())
+        }
+        PrimId::CryptoBlake3 => {
+            let digest = blake3::hash(args[0].as_bytes());
+            Ok(heap.alloc_bytes(digest.as_bytes().to_vec())?)
+        }
+        PrimId::CryptoEd25519PublicKeyRaw | PrimId::CryptoEd25519SignRaw => {
+            let data = ring_sig::Ed25519KeyPair::from_seed_unchecked(args[0].as_bytes())
+                .ok()
+                .map(|key| {
+                    if prim == PrimId::CryptoEd25519PublicKeyRaw {
+                        key.public_key().as_ref().to_vec()
+                    } else {
+                        key.sign(args[1].as_bytes()).as_ref().to_vec()
+                    }
+                });
+            optional_bytes(heap, types, result_ty, data)
+        }
+        PrimId::CryptoP256PublicKeyRaw | PrimId::CryptoP256SignRaw => {
+            let data = SigningKey::from_slice(args[0].as_bytes())
+                .ok()
+                .and_then(|key| {
+                    if prim == PrimId::CryptoP256PublicKeyRaw {
+                        Some(
+                            key.verifying_key()
+                                .to_encoded_point(false)
+                                .as_bytes()
+                                .to_vec(),
+                        )
+                    } else {
+                        let signature: Signature = key.try_sign(args[1].as_bytes()).ok()?;
+                        Some(signature.to_bytes().to_vec())
+                    }
+                });
+            optional_bytes(heap, types, result_ty, data)
+        }
         PrimId::CryptoSha256 => crypto_sha256(heap, args[0].as_bytes()),
         PrimId::CryptoHmacSha256 => {
             crypto_hmac_sha256(heap, args[0].as_bytes(), args[1].as_bytes())

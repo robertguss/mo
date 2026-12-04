@@ -149,7 +149,7 @@ fn parse_digits(s: &[u8], start: usize, count: usize) -> Option<i64> {
     Some(n)
 }
 
-fn days_from_civil(mut year: i64, month: i64, day: i64) -> i64 {
+pub(crate) fn days_from_civil(mut year: i64, month: i64, day: i64) -> i64 {
     if month <= 2 {
         year -= 1;
     }
@@ -385,12 +385,14 @@ pub fn call(
         }
         PrimId::IntSeconds
         | PrimId::IntMilliseconds
+        | PrimId::IntMicroseconds
         | PrimId::IntMinutes
         | PrimId::IntHours
         | PrimId::IntDays => {
             let scale: i128 = match prim {
                 PrimId::IntSeconds => 1_000_000,
                 PrimId::IntMilliseconds => 1_000,
+                PrimId::IntMicroseconds => 1,
                 PrimId::IntMinutes => 60_000_000,
                 PrimId::IntHours => 3_600_000_000,
                 PrimId::IntDays => 86_400_000_000,
@@ -564,6 +566,15 @@ pub fn call(
                 None
             };
             Ok(heap.make_option(types, result_ty, opt)?)
+        }
+        PrimId::DurationInMicroseconds => Ok(Value::Int(args[0].as_duration())),
+        PrimId::TimeUnixMicros => Ok(Value::Int(args[0].as_time())),
+        PrimId::TimeFromUnixMicros => {
+            let micros = args[0].as_int();
+            let value = (MO_TIME_MIN_US..=MO_TIME_MAX_US)
+                .contains(&micros)
+                .then_some(Value::Time(micros));
+            Ok(heap.make_option(types, result_ty, value)?)
         }
         PrimId::TimeParse => {
             let opt = parse_time(args[0].as_text().as_bytes()).map(Value::Time);

@@ -183,7 +183,7 @@ mod tests {
 
     #[test]
     fn pin_prim_counts_and_boundaries() {
-        assert_eq!(PRIM_COUNT, 235);
+        assert_eq!(PRIM_COUNT, 258);
         assert_eq!(PrimId::IntAbs as u32, 0);
         assert_eq!(PrimId::FloatToText as u32, 61);
         assert_eq!(PrimId::BytesDecodeUtf8 as u32, 103);
@@ -201,7 +201,9 @@ mod tests {
         assert_eq!(PrimId::FloatMax as u32, 232);
         assert_eq!(PrimId::TextToBig as u32, 233);
         assert_eq!(PrimId::from_u32(234), Some(PrimId::BytesPush));
-        assert_eq!(PrimId::from_u32(235), None);
+        assert_eq!(PrimId::from_u32(235), Some(PrimId::CryptoSha512));
+        assert_eq!(PrimId::from_u32(257), Some(PrimId::TimeFromUnixMicros));
+        assert_eq!(PrimId::from_u32(258), None);
 
         let first = PrimId::IntAbs.info();
         assert_eq!(first.module, "Int");
@@ -216,7 +218,7 @@ mod tests {
 
     #[test]
     fn pin_hostop_and_simop_counts_and_boundaries() {
-        assert_eq!(HOSTOP_COUNT, 97);
+        assert_eq!(HOSTOP_COUNT, 104);
         assert_eq!(HostOpId::ArgsList as u32, 0);
         assert_eq!(HostOpId::ConsoleFakeInput as u32, 10);
         assert_eq!(HostOpId::FilesSync as u32, 58);
@@ -243,7 +245,9 @@ mod tests {
         assert_eq!(HostOpId::NetworkWithChaos as u32, 94);
         assert_eq!(HostOpId::SqliteWithChaos as u32, 95);
         assert_eq!(HostOpId::NetworkAuthorizeRelayRaw as u32, 96);
-        assert_eq!(HostOpId::from_u32(97), None);
+        assert_eq!(HostOpId::from_u32(97), Some(HostOpId::ClockMonotonic));
+        assert_eq!(HostOpId::from_u32(103), Some(HostOpId::FilesTempFolder));
+        assert_eq!(HostOpId::from_u32(104), None);
 
         let args_list = HostOpId::ArgsList.info();
         assert_eq!(args_list.module, "Args");
@@ -366,7 +370,7 @@ mod tests {
         assert_eq!(CoreTypedOp::Eq.wire_name(), "eq");
         assert_eq!(CoreTypedOp::Structural.wire_name(), "structural");
 
-        assert_eq!(CoreIntOp::ALL.len(), 39);
+        assert_eq!(CoreIntOp::ALL.len(), 40);
         assert_eq!(CoreIntOp::Add.wire_name(), "add");
         assert_eq!(CoreIntOp::Days.wire_name(), "days");
 
@@ -380,14 +384,14 @@ mod tests {
         assert_eq!(CoreTextOp::ALL.len(), 35);
         assert_eq!(CoreBytesOp::ALL.len(), 38);
         assert_eq!(CoreUnicodeOp::ALL.len(), 7);
-        assert_eq!(CoreCryptoOp::ALL.len(), 9);
+        assert_eq!(CoreCryptoOp::ALL.len(), 16);
         assert_eq!(CoreJsonOp::ALL.len(), 2);
         assert_eq!(CoreRangeOp::ALL.len(), 6);
-        assert_eq!(CoreTimeOp::ALL.len(), 13);
+        assert_eq!(CoreTimeOp::ALL.len(), 16);
         assert_eq!(CoreListNullaryOp::ALL.len(), 17);
         assert_eq!(CoreMapNullaryOp::ALL.len(), 12);
         assert_eq!(CoreSetOp::ALL.len(), 11);
-        assert_eq!(CoreIoNullaryOp::ALL.len(), 85);
+        assert_eq!(CoreIoNullaryOp::ALL.len(), 92);
 
         // Verify round-trip wire_name <-> from_wire_name on every family.
         for &op in CoreTypedOp::ALL {

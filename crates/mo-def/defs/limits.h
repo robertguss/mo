@@ -354,6 +354,10 @@
  * usually gets, leaving room for the files the program reads and writes. */
 #define MO_LIMIT_OPEN_FOLDERS 256
 #define MO_LIMIT_OPEN_FILES 64
+#define MO_LIMIT_REGEX_PATTERN_BYTES 65536
+#define MO_LIMIT_REGEX_CACHE 64
+#define MO_LIMIT_TEMP_FOLDER_PREFIX_BYTES 128
+#define MO_LIMIT_TEMP_FOLDER_TRIES 64
 #define MO_LIMIT_FILE_IO_BYTES (16 * 1024 * 1024)
 #define MO_LIMIT_OPEN_DATABASES 16
 #define MO_LIMIT_SQL_BYTES (1024 * 1024)

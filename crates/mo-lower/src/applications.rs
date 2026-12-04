@@ -12,9 +12,10 @@ use mo_core::{
 };
 use mo_def::ErrorCode;
 use mo_def::core_ops::{
-    CoreBase, CoreBigOp, CoreByteOp, CoreBytesOp, CoreCharOp, CoreCmpOp, CoreCryptoOp, CoreDecOp,
-    CoreFloatOp, CoreIntOp, CoreIoNullaryOp, CoreJsonOp, CoreListNullaryOp, CoreMapNullaryOp,
-    CoreRangeOp, CoreSetOp, CoreTextOp, CoreTimeOp, CoreUnicodeOp,
+    CoreBase, CoreBigOp, CoreByteOp, CoreBytesOp, CoreCharOp, CoreCmpOp, CoreCompressOp,
+    CoreCryptoOp, CoreDecOp, CoreFloatOp, CoreIntOp, CoreIoNullaryOp, CoreJsonOp,
+    CoreListNullaryOp, CoreMapNullaryOp, CoreRangeOp, CoreRegexOp, CoreSetOp, CoreTextOp,
+    CoreTimeOp, CoreTzOp, CoreUnicodeOp,
 };
 use mo_syntax::{SyntaxKind, TokenKind};
 
@@ -1228,6 +1229,7 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Int.to_byte" => Some(Prim::Int(CoreIntOp::ToByte)),
         "Int.to_char" => Some(Prim::Int(CoreIntOp::ToChar)),
         "Int.seconds" => Some(Prim::Int(CoreIntOp::Seconds)),
+        "Int.microseconds" => Some(Prim::Int(CoreIntOp::Microseconds)),
         "Int.milliseconds" => Some(Prim::Int(CoreIntOp::Milliseconds)),
         "Int.minutes" => Some(Prim::Int(CoreIntOp::Minutes)),
         "Int.hours" => Some(Prim::Int(CoreIntOp::Hours)),
@@ -1326,6 +1328,9 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         // Time / Duration
         "Time.checked_add" => Some(Prim::Time(CoreTimeOp::CheckedAdd)),
         "Time.parse" => Some(Prim::Time(CoreTimeOp::Parse)),
+        "Duration.in_microseconds" => Some(Prim::Time(CoreTimeOp::InMicroseconds)),
+        "Time.unix_micros" => Some(Prim::Time(CoreTimeOp::UnixMicros)),
+        "Time.from_unix_micros" => Some(Prim::Time(CoreTimeOp::FromUnixMicros)),
         "Duration.in_milliseconds" => Some(Prim::Time(CoreTimeOp::InMilliseconds)),
         "Duration.in_seconds" => Some(Prim::Time(CoreTimeOp::InSeconds)),
         // Unicode16
@@ -1337,6 +1342,25 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Unicode16.letter?" => Some(Prim::Unicode16(CoreUnicodeOp::Letter)),
         "Unicode16.digit?" => Some(Prim::Unicode16(CoreUnicodeOp::Digit)),
         // Crypto
+        "Crypto.sha512" => Some(Prim::Crypto(CoreCryptoOp::Sha512)),
+        "Crypto.hmac_sha512" => Some(Prim::Crypto(CoreCryptoOp::HmacSha512)),
+        "Crypto.blake3" => Some(Prim::Crypto(CoreCryptoOp::Blake3)),
+        "Crypto.ed25519_public_key_raw" => Some(Prim::Crypto(CoreCryptoOp::Ed25519PublicKeyRaw)),
+        "Crypto.ed25519_sign_raw" => Some(Prim::Crypto(CoreCryptoOp::Ed25519SignRaw)),
+        "Crypto.p256_public_key_raw" => Some(Prim::Crypto(CoreCryptoOp::P256PublicKeyRaw)),
+        "Crypto.p256_sign_raw" => Some(Prim::Crypto(CoreCryptoOp::P256SignRaw)),
+        "Regex.validate_raw" => Some(Prim::Regex(CoreRegexOp::ValidateRaw)),
+        "Regex.captures_raw" => Some(Prim::Regex(CoreRegexOp::CapturesRaw)),
+        "Regex.replace_raw" => Some(Prim::Regex(CoreRegexOp::ReplaceRaw)),
+        "Regex.split_raw" => Some(Prim::Regex(CoreRegexOp::SplitRaw)),
+        "Compress.gzip_raw" => Some(Prim::Compress(CoreCompressOp::GzipRaw)),
+        "Compress.gunzip_raw" => Some(Prim::Compress(CoreCompressOp::GunzipRaw)),
+        "Compress.deflate_raw" => Some(Prim::Compress(CoreCompressOp::DeflateRaw)),
+        "Compress.inflate_raw" => Some(Prim::Compress(CoreCompressOp::InflateRaw)),
+        "Compress.zstd_compress_raw" => Some(Prim::Compress(CoreCompressOp::ZstdCompressRaw)),
+        "Compress.zstd_decompress_raw" => Some(Prim::Compress(CoreCompressOp::ZstdDecompressRaw)),
+        "Tz.offset_raw" => Some(Prim::Tz(CoreTzOp::OffsetRaw)),
+        "Tz.resolve_local_raw" => Some(Prim::Tz(CoreTzOp::ResolveLocalRaw)),
         "Crypto.sha256" => Some(Prim::Crypto(CoreCryptoOp::Sha256)),
         "Crypto.hmac_sha256" => Some(Prim::Crypto(CoreCryptoOp::HmacSha256)),
         "Crypto.constant_time_eq?" => Some(Prim::Crypto(CoreCryptoOp::ConstantTimeEq)),
@@ -1403,6 +1427,15 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Console.fake_input" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ConsoleFakeInput))),
         "Console.printed" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::Printed))),
         "Console.printed_errors" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::PrintedErrors))),
+        "Clock.monotonic" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ClockMonotonic))),
+        "Files.in_memory_bytes" => {
+            Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FilesInMemoryBytes)))
+        }
+        "Files.stat_raw" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FilesStatRaw))),
+        "ReadFiles.stat_raw" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ReadfilesStatRaw))),
+        "Files.remove_folder" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FilesRemoveFolder))),
+        "Files.remove_all" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FilesRemoveAll))),
+        "Files.temp_folder" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FilesTempFolder))),
         "Files.in_memory" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FilesInMemory))),
         "Files.crash" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FilesCrash))),
         "Files.read_only" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ReadOnly))),

@@ -7,7 +7,7 @@ static const struct schema s_ty_list, s_integer_list, s_expr_list, s_string_list
 static const struct schema s_param, s_arm, s_ctor, s_ctors, s_data, s_data_list, s_fun, s_funs;
 static const struct schema s_const, s_consts, s_program, s_kind, s_prim;
 static const struct schema s_int_op, s_big_op, s_byte_op, s_dec_op, s_float_op, s_base, s_cmp_op;
-static const struct schema s_char_op, s_text_op, s_bytes_op, s_unicode_op, s_crypto_op, s_range_op,
+static const struct schema s_char_op, s_text_op, s_bytes_op, s_unicode_op, s_crypto_op, s_tz_op, s_compress_op, s_regex_op, s_range_op,
     s_time_op;
 static const struct schema s_list_op, s_map_op, s_set_op, s_io_op, s_sim_op;
 static const struct schema s_values, s_value_pair, s_value_pairs, s_binding, s_env, s_root;
@@ -157,6 +157,15 @@ ENUM(unicode_op, enum mo_core_unicode_op, MO_CORE_UNICODE_OPS(OP));
 #define OP(tag, wire) V(enum mo_core_crypto_op, MO_CORE_CRYPTO_OP_##tag, wire, END),
 ENUM(crypto_op, enum mo_core_crypto_op, MO_CORE_CRYPTO_OPS(OP));
 #undef OP
+#define OP(tag, wire) V(enum mo_core_regex_op, MO_CORE_REGEX_OP_##tag, wire, END),
+ENUM(regex_op, enum mo_core_regex_op, MO_CORE_REGEX_OPS(OP));
+#undef OP
+#define OP(tag, wire) V(enum mo_core_compress_op, MO_CORE_COMPRESS_OP_##tag, wire, END),
+ENUM(compress_op, enum mo_core_compress_op, MO_CORE_COMPRESS_OPS(OP));
+#undef OP
+#define OP(tag, wire) V(enum mo_core_tz_op, MO_CORE_TZ_OP_##tag, wire, END),
+ENUM(tz_op, enum mo_core_tz_op, MO_CORE_TZ_OPS(OP));
+#undef OP
 #define OP(tag, wire) V(enum mo_core_json_op, MO_CORE_JSON_OP_##tag, wire, END),
 ENUM(json_op, enum mo_core_json_op, MO_CORE_JSON_OPS(OP));
 #undef OP
@@ -211,6 +220,9 @@ NODE(prim, struct mo_core_prim, enum mo_core_prim_tag, P(INT, "int", PF(int_, in
      P(BYTES, "bytes", PF(bytes, bytes_op), END), P(RANGE, "range", PF(range, range_op), END),
      P(UNICODE16, "unicode16", PF(unicode16, unicode_op), END),
      P(CRYPTO, "crypto", PF(crypto, crypto_op), END),
+     P(TZ, "tz", PF(tz, tz_op), END),
+     P(COMPRESS, "compress", PF(compress, compress_op), END),
+     P(REGEX, "regex", PF(regex, regex_op), END),
      P(JSON, "json", PF(json, json_op), END), P(SIM, "sim", PF(sim, sim_op), END),
      P(TIME, "time", PF(time, time_op), END),
      P(LIST, "list", PF(list.t, ty), PF(list.op, list_op), END),

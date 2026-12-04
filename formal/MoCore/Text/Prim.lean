@@ -11,7 +11,7 @@ def intOps : List (String × IntOp) :=
    ("wrappingSub", .wrappingSub), ("wrappingMul", .wrappingMul), ("saturatingAdd", .saturatingAdd),
    ("saturatingSub", .saturatingSub), ("saturatingMul", .saturatingMul), ("toText", .toText),
    ("toDecimal", .toDecimal), ("toBig", .toBig), ("toFloat", .toFloat), ("toChar", .toChar),
-   ("toByte", .toByte), ("seconds", .seconds), ("milliseconds", .milliseconds),
+   ("toByte", .toByte), ("seconds", .seconds), ("milliseconds", .milliseconds), ("microseconds", .microseconds),
    ("minutes", .minutes), ("hours", .hours), ("days", .days),
    ("bitAnd", .bitAnd), ("bitOr", .bitOr), ("bitXor", .bitXor), ("bitNot", .bitNot),
    ("shl", .shl), ("shr", .shr), ("ushr", .ushr)]
@@ -70,7 +70,13 @@ def cryptoOps : List (String × CryptoOp) :=
   [("sha256", .sha256), ("hmacSha256", .hmacSha256), ("constantTimeEq", .constantTimeEq),
    ("sealRaw", .sealRaw), ("openRaw", .openRaw), ("hashPasswordRaw", .hashPasswordRaw),
    ("verifyPassword", .verifyPassword), ("hmacSha1", .hmacSha1),
-   ("verifySignatureRaw", .verifySignatureRaw)]
+   ("verifySignatureRaw", .verifySignatureRaw), ("sha512", .sha512), ("hmacSha512", .hmacSha512), ("blake3", .blake3), ("ed25519PublicKeyRaw", .ed25519PublicKeyRaw), ("ed25519SignRaw", .ed25519SignRaw), ("p256PublicKeyRaw", .p256PublicKeyRaw), ("p256SignRaw", .p256SignRaw)]
+def regexOps : List (String × RegexOp) :=
+  [("validateRaw", .validateRaw), ("capturesRaw", .capturesRaw), ("replaceRaw", .replaceRaw), ("splitRaw", .splitRaw)]
+def compressOps : List (String × CompressOp) :=
+  [("gzipRaw", .gzipRaw), ("gunzipRaw", .gunzipRaw), ("deflateRaw", .deflateRaw), ("inflateRaw", .inflateRaw), ("zstdCompressRaw", .zstdCompressRaw), ("zstdDecompressRaw", .zstdDecompressRaw)]
+def tzOps : List (String × TzOp) :=
+  [("offsetRaw", .offsetRaw), ("resolveLocalRaw", .resolveLocalRaw)]
 def jsonOps : List (String × JsonOp) :=
   [("quoteRaw", .quoteRaw), ("parseRaw", .parseRaw)]
 def rangeOps : List (String × RangeOp) :=
@@ -80,6 +86,7 @@ def timeOps : List (String × TimeOp) :=
   [("sub", .sub), ("add", .add), ("subDur", .subDur), ("checkedAdd", .checkedAdd),
    ("toText", .toText), ("parse", .parse), ("durAdd", .durAdd), ("durSub", .durSub),
    ("durMul", .durMul), ("durNeg", .durNeg), ("inMilliseconds", .inMilliseconds),
+   ("inMicroseconds", .inMicroseconds), ("unixMicros", .unixMicros), ("fromUnixMicros", .fromUnixMicros),
    ("inSeconds", .inSeconds), ("durToText", .durToText)]
 def setOps : List (String × SetOp) :=
   [("empty", .empty), ("size", .size), ("isEmpty", .isEmpty), ("has", .has), ("add", .add),
@@ -127,6 +134,13 @@ def ioOps : List (String × IoOp) :=
    ("consoleFake", .consoleFake), ("consoleFakeInput", .consoleFakeInput),
    ("filesInMemory", .filesInMemory), ("filesCrash", .filesCrash), ("clockFixed", .clockFixed),
    ("clockWithJitter", .clockWithJitter),
+   ("clockMonotonic", .clockMonotonic),
+   ("filesInMemoryBytes", .filesInMemoryBytes),
+   ("filesStatRaw", .filesStatRaw),
+   ("readFilesStatRaw", .readFilesStatRaw),
+   ("filesRemoveFolder", .filesRemoveFolder),
+   ("filesRemoveAll", .filesRemoveAll),
+   ("filesTempFolder", .filesTempFolder),
    ("randomSeeded", .randomSeeded), ("argsOf", .argsOf), ("envOf", .envOf),
    ("connect", .connect), ("connectSecure", .connectSecure), ("send", .send), ("receive", .receive),
    ("networkFake", .networkFake), ("networkWithChaos", .networkWithChaos), ("allowHosts", .allowHosts),
@@ -202,6 +216,9 @@ def primOut : Prim → Sexp
   | .bytes o => tag "bytes" [enumOut bytesOps o]
   | .unicode16 o => tag "unicode16" [enumOut unicodeOps o]
   | .crypto o => tag "crypto" [enumOut cryptoOps o]
+  | .tz o => tag "tz" [enumOut tzOps o]
+  | .compress o => tag "compress" [enumOut compressOps o]
+  | .regex o => tag "regex" [enumOut regexOps o]
   | .json o => tag "json" [enumOut jsonOps o]
   | .sim o => tag "sim" [simOut o]
   | .range o => tag "range" [enumOut rangeOps o]
@@ -225,6 +242,9 @@ def primIn : Sexp → Parse Prim
   | .node [.atom "bytes", o] => return .bytes (← enumIn bytesOps o)
   | .node [.atom "unicode16", o] => return .unicode16 (← enumIn unicodeOps o)
   | .node [.atom "crypto", o] => return .crypto (← enumIn cryptoOps o)
+  | .node [.atom "tz", o] => return .tz (← enumIn tzOps o)
+  | .node [.atom "compress", o] => return .compress (← enumIn compressOps o)
+  | .node [.atom "regex", o] => return .regex (← enumIn regexOps o)
   | .node [.atom "json", o] => return .json (← enumIn jsonOps o)
   | .node [.atom "sim", o] => return .sim (← simIn o)
   | .node [.atom "range", o] => return .range (← enumIn rangeOps o)

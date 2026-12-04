@@ -4,7 +4,14 @@
 use mo_base::Span;
 
 /// Supported duration unit spellings (`src/syntax/format.c:mo_duration_units`).
-pub const DURATION_UNITS: [&str; 5] = ["seconds", "milliseconds", "minutes", "hours", "days"];
+pub const DURATION_UNITS: [&str; 6] = [
+    "seconds",
+    "milliseconds",
+    "microseconds",
+    "minutes",
+    "hours",
+    "days",
+];
 
 /// Resolves a singular or plural duration unit name to its canonical plural spelling.
 #[must_use]
@@ -769,8 +776,14 @@ fn serialize_tree(tree: &SyntaxTree, root: NodeId, opts: TreeCompareOptions) -> 
                     && visit.duration_name
                     && n.kind == SyntaxKind::Name
                 {
-                    const SINGULAR: [&[u8]; 5] =
-                        [b"millisecond", b"second", b"minute", b"hour", b"day"];
+                    const SINGULAR: [&[u8]; 6] = [
+                        b"microsecond",
+                        b"millisecond",
+                        b"second",
+                        b"minute",
+                        b"hour",
+                        b"day",
+                    ];
                     for s in SINGULAR {
                         if bytes.len() == s.len() + 1
                             && bytes.starts_with(s)

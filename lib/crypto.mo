@@ -2,7 +2,20 @@
 ## SHA-256, HMAC-SHA1/256, constant-time byte comparison, AES-256-GCM AEAD, scrypt passwords,
 ## and Ed25519 / P-256 ECDSA / RSA PKCS#1 v1.5 signature verification.
 module Crypto
-expose CryptoError(..), SignatureAlg(..), seal, open, hash_password, verify_signature
+expose CryptoError(..),
+SignatureAlg(..),
+seal,
+open,
+hash_password,
+verify_signature,
+ed25519_public_key,
+ed25519_sign,
+ed25519_seed,
+p256_public_key,
+p256_sign,
+p256_private_key,
+hkdf_sha256,
+hkdf_sha512
 
 enum CryptoError
   InvalidKeyLength(expected: Int, got: Int)
@@ -320,4 +333,105 @@ test "RFC 2202 HMAC-SHA1 and verify_signature (Ed25519, ES256, RS256)"
   assert verify_signature(Rs256, rsa_pub, "tampered".bytes, rsa_sig) == Ok(false)
   assert Crypto.verify_signature_raw("bogus", ed_pub, "x".bytes, ed_sig) ==
     Error("unsupported_algorithm:bogus")
+end
+
+fn ed25519_public_key(seed: Bytes) : Option(Bytes)
+  Crypto.ed25519_public_key_raw(seed)
+end
+
+fn ed25519_sign(seed: Bytes, message: Bytes) : Option(Bytes)
+  Crypto.ed25519_sign_raw(seed, message)
+end
+
+fn ed25519_seed(rng: SecureRandom) : Bytes
+  rng.bytes(32)
+end
+
+fn p256_public_key(secret: Bytes) : Option(Bytes)
+  Crypto.p256_public_key_raw(secret)
+end
+
+fn p256_sign(secret: Bytes, message: Bytes) : Option(Bytes)
+  Crypto.p256_sign_raw(secret, message)
+end
+
+fn p256_private_key(rng: SecureRandom) : Option(Bytes)
+  for _ in 0..128
+    candidate = rng.bytes(32)
+    return Some(candidate) if p256_public_key(candidate).some?
+  end
+  None
+end
+
+fn hkdf_sha256(ikm: Bytes, salt: Bytes, info: Bytes, count: Int) : Option(Bytes)
+  hkdf(ikm, salt, info, count, 32, Crypto.hmac_sha256)
+end
+
+fn hkdf_sha512(ikm: Bytes, salt: Bytes, info: Bytes, count: Int) : Option(Bytes)
+  hkdf(ikm, salt, info, count, 64, Crypto.hmac_sha512)
+end
+
+fn hkdf(
+  ikm: Bytes,
+  salt: Bytes,
+  info: Bytes,
+  count: Int,
+  hash_size: Int,
+  mac: fn(Bytes, Bytes) : Bytes
+) : Option(Bytes)
+  return None if count < 0 or count > 255 * hash_size
+  extract_salt = if salt.empty?: Bytes.zeroed(hash_size) else: salt
+  key = mac(extract_salt, ikm)
+  blocks = (count + hash_size - 1) / hash_size
+  var output = "".bytes
+  var previous = "".bytes
+  for index in 1..(blocks + 1)
+    counter = try index.to_byte
+    previous = mac(key, previous.concat(info).push(counter))
+    output = output.concat(previous)
+  end
+  Some(output.slice(0, count))
+end
+
+test "RFC 5869 HKDF-SHA256 extract and expand test case 1"
+  ikm = must_hex("0b".repeat(22))
+  salt = must_hex("000102030405060708090a0b0c")
+  info = must_hex("f0f1f2f3f4f5f6f7f8f9")
+  expected = must_hex(
+    "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+  )
+  assert hkdf_sha256(ikm, salt, info, 42) == Some(expected)
+  assert hkdf_sha256(ikm, salt, info, 0) == Some("".bytes)
+  assert hkdf_sha256(ikm, salt, info, 8161) == None
+  assert hkdf_sha512(ikm, salt, info, -1) == None
+  assert hkdf_sha512(ikm, salt, info, 42).map(fn(bytes) bytes.size end) == Some(42)
+end
+
+test "RFC 8032 Ed25519 key and signature test case 1"
+  seed = must_hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+  key = must_hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+  signature = must_hex(
+    "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+  )
+  assert ed25519_public_key(seed) == Some(key)
+  assert ed25519_sign(seed, "".bytes) == Some(signature)
+  assert ed25519_sign(seed.slice(0, 31), "".bytes) == None
+end
+
+test "RFC 6979 P-256 SHA-256 sample has a fixed-width deterministic signature"
+  secret = must_hex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721")
+  expected = must_hex(
+    "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"
+  )
+  assert p256_public_key(secret) is Some(key)
+  assert p256_sign(secret, "sample".bytes) == Some(expected)
+  assert verify_signature(Es256Fixed, key, "sample".bytes, expected) == Ok(true)
+  assert p256_public_key(Bytes.zeroed(32)) == None
+end
+
+test "SHA-512 and BLAKE3 digest vectors"
+  assert Crypto.sha512("abc".bytes).to_hex ==
+    "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+  assert Crypto.blake3("abc".bytes).to_hex ==
+    "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
 end

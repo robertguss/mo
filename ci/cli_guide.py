@@ -408,8 +408,7 @@ def guide_claims(binary):
     says("`lib/text.mo` provides `pad_left_with` and `pad_right_with`.",
          "`lib/bytes.mo` provides byte searches.",
          "`Map.contains?` and `Set.contains?` are aliases of `has?`.")
-    says("`lib/time.mo` has no functions, only tests of `Time`'s, `Duration`'s and "
-         "`Clock.fixed`'s operations, run by `mo test lib/time.mo`.")
+    says("`lib/time.mo` has UTC date and time helpers, with tests run by `mo test lib/time.mo`.")
     says("`lib/unicode16.mo` is the `Unicode16` module.",
          "After `use Unicode16`, its built-in `graphemes`, `display_width`, `normalize_nfc`, "
          "`lowercase` and `uppercase` operations follow Unicode 16.0.",

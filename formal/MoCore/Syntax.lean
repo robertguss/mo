@@ -243,6 +243,7 @@ inductive IntOp where
   | saturatingAdd | saturatingSub | saturatingMul
   | toText | toDecimal | toBig | toFloat | toChar | toByte
   | seconds | milliseconds | minutes | hours | days
+  | microseconds
   | bitAnd | bitOr | bitXor | bitNot | shl | shr | ushr
   deriving DecidableEq, Repr, Inhabited
 
@@ -327,9 +328,22 @@ inductive UnicodeOp where
 inductive CryptoOp where
   | sha256 | hmacSha256 | constantTimeEq | sealRaw | openRaw | hashPasswordRaw | verifyPassword
   | hmacSha1 | verifySignatureRaw
+  | sha512 | hmacSha512 | blake3 | ed25519PublicKeyRaw | ed25519SignRaw | p256PublicKeyRaw | p256SignRaw
   deriving DecidableEq, Repr, Inhabited
 
 /-- Native RFC 8259 JSON primitives; Core specifies their interface, not the runtime codec. -/
+inductive RegexOp where
+  | validateRaw | capturesRaw | replaceRaw | splitRaw
+  deriving DecidableEq, Repr, Inhabited
+
+inductive CompressOp where
+  | gzipRaw | gunzipRaw | deflateRaw | inflateRaw | zstdCompressRaw | zstdDecompressRaw
+  deriving DecidableEq, Repr, Inhabited
+
+inductive TzOp where
+  | offsetRaw | resolveLocalRaw
+  deriving DecidableEq, Repr, Inhabited
+
 inductive JsonOp where
   | quoteRaw | parseRaw
   deriving DecidableEq, Repr, Inhabited
@@ -348,6 +362,7 @@ gives `None` there instead. -/
 inductive TimeOp where
   | sub | add | subDur | checkedAdd | toText | parse
   | durAdd | durSub | durMul | durNeg | inMilliseconds | inSeconds | durToText
+  | inMicroseconds | unixMicros | fromUnixMicros
   deriving DecidableEq, Repr, Inhabited
 
 /-- Operations on `List(T)`, at one element type. `lit n` builds a list from
@@ -406,6 +421,8 @@ inductive IoOp where
   | displayFileDialogRaw | displaySetMenuRaw | displayLoadFontRaw
   /-- Fake constructors: only spec code may allocate these handles. -/
   | consoleFake | consoleFakeInput | filesInMemory | clockFixed | randomSeeded | argsOf | envOf
+  | clockMonotonic | filesInMemoryBytes | filesStatRaw | readFilesStatRaw
+  | filesRemoveFolder | filesRemoveAll | filesTempFolder
   | networkFake | networkFakeScripted | networkRecordedCalls
   | sqliteFake | commandFake | secureRandomSeeded | displayFakeRaw | displayFakeDialogsRaw
   | filesCrash | networkWithChaos | sqliteWithChaos | clockWithJitter
@@ -432,6 +449,9 @@ inductive Prim where
   | bytes (op : BytesOp)
   | unicode16 (op : UnicodeOp)
   | crypto (op : CryptoOp)
+  | tz (op : TzOp)
+  | compress (op : CompressOp)
+  | regex (op : RegexOp)
   | json (op : JsonOp)
   | sim (op : SimOp)
   | range (op : RangeOp)
@@ -465,6 +485,7 @@ def IntOp.sig : IntOp → List Ty × Ty
   | .toChar => ([.int], .option .char)
   | .toByte => ([.int], .option .byte)
   | .seconds | .milliseconds | .minutes | .hours | .days => ([.int], .duration)
+  | .microseconds => ([.int], .duration)
 
 def BigOp.sig : BigOp → List Ty × Ty
   | .add | .sub | .mul | .div | .rem | .min | .max | .floorDiv | .floorMod => ([.bigInt, .bigInt], .bigInt)
@@ -570,6 +591,9 @@ def TimeOp.sig : TimeOp → List Ty × Ty
   | .inMilliseconds => ([.duration], .int)
   | .inSeconds => ([.duration], .decimal)
   | .durToText => ([.duration], .text)
+  | .inMicroseconds => ([.duration], .int)
+  | .unixMicros => ([.time], .int)
+  | .fromUnixMicros => ([.int], .option .time)
 
 def ListOp.sig (t : Ty) : ListOp → List Ty × Ty
   | .lit n => (List.replicate n t, .list t)
@@ -634,6 +658,31 @@ def CryptoOp.sig : CryptoOp → List Ty × Ty
   | .verifyPassword => ([.text, .text], .bool)
   | .hmacSha1 => ([.bytes, .bytes], .bytes)
   | .verifySignatureRaw => ([.text, .bytes, .bytes, .bytes], .result .bool .text)
+  | .sha512 => ([.bytes], .bytes)
+  | .hmacSha512 => ([.bytes, .bytes], .bytes)
+  | .blake3 => ([.bytes], .bytes)
+  | .ed25519PublicKeyRaw => ([.bytes], .option .bytes)
+  | .ed25519SignRaw => ([.bytes, .bytes], .option .bytes)
+  | .p256PublicKeyRaw => ([.bytes], .option .bytes)
+  | .p256SignRaw => ([.bytes, .bytes], .option .bytes)
+
+def RegexOp.sig : RegexOp → List Ty × Ty
+  | .validateRaw => ([.text], .option .text)
+  | .capturesRaw => ([.text, .text, .int], .list (.list (.option (.tuple [.int, .int]))))
+  | .replaceRaw => ([.text, .text, .text, .int], .result .text .text)
+  | .splitRaw => ([.text, .text], .list .text)
+
+def CompressOp.sig : CompressOp → List Ty × Ty
+  | .gzipRaw => ([.bytes], .result .bytes .text)
+  | .gunzipRaw => ([.bytes, .int], .result .bytes .text)
+  | .deflateRaw => ([.bytes], .result .bytes .text)
+  | .inflateRaw => ([.bytes, .int], .result .bytes .text)
+  | .zstdCompressRaw => ([.bytes], .result .bytes .text)
+  | .zstdDecompressRaw => ([.bytes, .int], .result .bytes .text)
+
+def TzOp.sig : TzOp → List Ty × Ty
+  | .offsetRaw => ([.text, .time], .option (.tuple [.int, .bool, .text]))
+  | .resolveLocalRaw => ([.text, .time], .option (.tuple [.int, .int, .int]))
 
 def JsonOp.sig : JsonOp → List Ty × Ty
   | .quoteRaw => ([.text], .text)
@@ -666,6 +715,13 @@ def IoOp.sig : IoOp → List Ty × Ty
   | .receive => ([.cap .connection, .int], .result .bytes .networkError)
   | .consoleFake => ([], .cap .console)
   | .consoleFakeInput => ([.list .text], .cap .console)
+  | .clockMonotonic => ([.cap .clock], .duration)
+  | .filesInMemoryBytes => ([.map .text .bytes], .cap .files)
+  | .filesStatRaw => ([.cap .files, .text], .result (.tuple [.text, .int, .time]) .fileError)
+  | .readFilesStatRaw => ([.cap .readFiles, .text], .result (.tuple [.text, .int, .time]) .fileError)
+  | .filesRemoveFolder => ([.cap .files, .text], .result .unit .fileError)
+  | .filesRemoveAll => ([.cap .files, .text], .result .unit .fileError)
+  | .filesTempFolder => ([.cap .files, .text], .result .text .fileError)
   | .filesInMemory => ([.map .text .text], .cap .files)
   | .filesCrash => ([.cap .files, .int], .cap .files)
   | .clockFixed => ([.time], .cap .clock)
@@ -758,6 +814,9 @@ def Prim.sig : Prim → List Ty × Ty
   | .bytes op => op.sig
   | .unicode16 op => op.sig
   | .crypto op => op.sig
+  | .tz op => op.sig
+  | .compress op => op.sig
+  | .regex op => op.sig
   | .json op => op.sig
   | .sim op => op.sig
   | .range op => op.sig
@@ -937,7 +996,7 @@ def constCtx (P : Program) (n : Nat) : List (String × Ty) :=
 def Prim.specOnly : Prim → Bool
   | .sim (.start _) => true
   | .io .printed | .io .printedErrors => true
-  | .io .consoleFake | .io .consoleFakeInput | .io .filesInMemory | .io .clockFixed
+  | .io .consoleFake | .io .consoleFakeInput | .io .filesInMemory | .io .filesInMemoryBytes | .io .clockFixed
   | .io .randomSeeded | .io .argsOf | .io .envOf
   | .io .networkFake | .io .networkFakeScripted | .io .networkRecordedCalls
   | .io .sqliteFake | .io .commandFake | .io .secureRandomSeeded | .io .displayFakeRaw

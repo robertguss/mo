@@ -841,6 +841,7 @@ impl HostContext {
             HostOpId::ClockFixed => {
                 clock_random::make_fixed_clock(heap, result_ty, args[0].as_time())
             }
+            HostOpId::ClockMonotonic => clock_random::clock_monotonic(&args[0]),
             HostOpId::ClockNow => clock_random::clock_now(&args[0]),
             HostOpId::ClockSleep => clock_random::clock_sleep(&args[0], args[1].as_duration()),
 
@@ -858,10 +859,13 @@ impl HostContext {
                 clock_random::secure_random_bytes(heap, &args[0], args[1].as_int())
             }
 
-            // Files, ReadFiles, Files.File (30 ops)
-            HostOpId::FilesInMemory => {
-                fake_files::files_in_memory(heap, types, result_ty, &args[0])
-            }
+            HostOpId::FilesInMemory | HostOpId::FilesInMemoryBytes => fake_files::files_in_memory(
+                heap,
+                types,
+                result_ty,
+                &args[0],
+                op == HostOpId::FilesInMemoryBytes,
+            ),
             HostOpId::FilesCrash => {
                 let folder = downcast_cap::<FolderCap>(&args[0], "Files capability");
                 match folder {
@@ -929,6 +933,11 @@ impl HostContext {
                 args[2].as_duration(),
             ),
             HostOpId::FilesReadText
+            | HostOpId::FilesStatRaw
+            | HostOpId::ReadfilesStatRaw
+            | HostOpId::FilesRemoveFolder
+            | HostOpId::FilesRemoveAll
+            | HostOpId::FilesTempFolder
             | HostOpId::FilesReadBytes
             | HostOpId::FilesWriteText
             | HostOpId::FilesAppendText

@@ -1,5 +1,6 @@
 module ReadFiles
-expose walk
+expose walk, stat
+use Files as FileLibrary
 
 ## Every entry below folder, each named by its path from folder: a folder's entries in list's
 ## order, each folder followed by what's inside it. It doesn't enter links, and stops at the
@@ -48,4 +49,8 @@ fn below(folder: Text, name: Text) : Text
   else
     "#{folder}/#{name}"
   end
+end
+
+fn stat(files: ReadFiles, path: Text) : Result(FileLibrary.FileStat, FileError)
+  files.stat_raw(path).map(fn(raw) FileLibrary.FileStat(kind: raw.0, size: raw.1, mtime: raw.2) end)
 end

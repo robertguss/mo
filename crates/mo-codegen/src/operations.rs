@@ -3,9 +3,10 @@
 
 use mo_core::{IoOp, ListOp, MapOp, Prim};
 use mo_def::core_ops::{
-    CoreBase, CoreBigOp, CoreByteOp, CoreBytesOp, CoreCharOp, CoreCmpOp, CoreCryptoOp, CoreDecOp,
-    CoreFloatOp, CoreIntOp, CoreIoNullaryOp, CoreJsonOp, CoreListNullaryOp, CoreMapNullaryOp,
-    CoreRangeOp, CoreSetOp, CoreTextOp, CoreTimeOp, CoreUnicodeOp,
+    CoreBase, CoreBigOp, CoreByteOp, CoreBytesOp, CoreCharOp, CoreCmpOp, CoreCompressOp,
+    CoreCryptoOp, CoreDecOp, CoreFloatOp, CoreIntOp, CoreIoNullaryOp, CoreJsonOp,
+    CoreListNullaryOp, CoreMapNullaryOp, CoreRangeOp, CoreRegexOp, CoreSetOp, CoreTextOp,
+    CoreTimeOp, CoreTzOp, CoreUnicodeOp,
 };
 use mo_def::{HostOpId, Opcode, PrimId};
 
@@ -227,6 +228,7 @@ pub fn resolve_operation(prim: &Prim) -> Option<Operation> {
             CoreIntOp::ToByte => PrimId::IntToByte,
             CoreIntOp::Seconds => PrimId::IntSeconds,
             CoreIntOp::Milliseconds => PrimId::IntMilliseconds,
+            CoreIntOp::Microseconds => PrimId::IntMicroseconds,
             CoreIntOp::Minutes => PrimId::IntMinutes,
             CoreIntOp::Hours => PrimId::IntHours,
             CoreIntOp::Days => PrimId::IntDays,
@@ -447,6 +449,13 @@ pub fn resolve_operation(prim: &Prim) -> Option<Operation> {
             CoreUnicodeOp::Digit => PrimId::Unicode16Digit,
         },
         Prim::Crypto(op) => match op {
+            CoreCryptoOp::Sha512 => PrimId::CryptoSha512,
+            CoreCryptoOp::HmacSha512 => PrimId::CryptoHmacSha512,
+            CoreCryptoOp::Blake3 => PrimId::CryptoBlake3,
+            CoreCryptoOp::Ed25519PublicKeyRaw => PrimId::CryptoEd25519PublicKeyRaw,
+            CoreCryptoOp::Ed25519SignRaw => PrimId::CryptoEd25519SignRaw,
+            CoreCryptoOp::P256PublicKeyRaw => PrimId::CryptoP256PublicKeyRaw,
+            CoreCryptoOp::P256SignRaw => PrimId::CryptoP256SignRaw,
             CoreCryptoOp::Sha256 => PrimId::CryptoSha256,
             CoreCryptoOp::HmacSha256 => PrimId::CryptoHmacSha256,
             CoreCryptoOp::ConstantTimeEq => PrimId::CryptoConstantTimeEq,
@@ -456,6 +465,24 @@ pub fn resolve_operation(prim: &Prim) -> Option<Operation> {
             CoreCryptoOp::VerifyPassword => PrimId::CryptoVerifyPassword,
             CoreCryptoOp::HmacSha1 => PrimId::CryptoHmacSha1,
             CoreCryptoOp::VerifySignatureRaw => PrimId::CryptoVerifySignatureRaw,
+        },
+        Prim::Regex(op) => match op {
+            CoreRegexOp::ValidateRaw => PrimId::RegexValidateRaw,
+            CoreRegexOp::CapturesRaw => PrimId::RegexCapturesRaw,
+            CoreRegexOp::ReplaceRaw => PrimId::RegexReplaceRaw,
+            CoreRegexOp::SplitRaw => PrimId::RegexSplitRaw,
+        },
+        Prim::Compress(op) => match op {
+            CoreCompressOp::GzipRaw => PrimId::CompressGzipRaw,
+            CoreCompressOp::GunzipRaw => PrimId::CompressGunzipRaw,
+            CoreCompressOp::DeflateRaw => PrimId::CompressDeflateRaw,
+            CoreCompressOp::InflateRaw => PrimId::CompressInflateRaw,
+            CoreCompressOp::ZstdCompressRaw => PrimId::CompressZstdCompressRaw,
+            CoreCompressOp::ZstdDecompressRaw => PrimId::CompressZstdDecompressRaw,
+        },
+        Prim::Tz(op) => match op {
+            CoreTzOp::OffsetRaw => PrimId::TzOffsetRaw,
+            CoreTzOp::ResolveLocalRaw => PrimId::TzResolveLocalRaw,
         },
         Prim::Json(op) => match op {
             CoreJsonOp::QuoteRaw => PrimId::JsonQuoteRaw,
@@ -520,6 +547,9 @@ pub fn resolve_operation(prim: &Prim) -> Option<Operation> {
             CoreTimeOp::ToText => PrimId::TimeToText,
             CoreTimeOp::Parse => PrimId::TimeParse,
             CoreTimeOp::InMilliseconds => PrimId::DurationInMilliseconds,
+            CoreTimeOp::FromUnixMicros => PrimId::TimeFromUnixMicros,
+            CoreTimeOp::UnixMicros => PrimId::TimeUnixMicros,
+            CoreTimeOp::InMicroseconds => PrimId::DurationInMicroseconds,
             CoreTimeOp::InSeconds => PrimId::DurationInSeconds,
             CoreTimeOp::DurToText => PrimId::DurationToText,
         },
@@ -617,6 +647,13 @@ pub fn resolve_operation(prim: &Prim) -> Option<Operation> {
                     CoreIoNullaryOp::RandomInt => HostOpId::RandomInt,
                     CoreIoNullaryOp::ConsoleFake => HostOpId::ConsoleFake,
                     CoreIoNullaryOp::ConsoleFakeInput => HostOpId::ConsoleFakeInput,
+                    CoreIoNullaryOp::ClockMonotonic => HostOpId::ClockMonotonic,
+                    CoreIoNullaryOp::FilesInMemoryBytes => HostOpId::FilesInMemoryBytes,
+                    CoreIoNullaryOp::FilesStatRaw => HostOpId::FilesStatRaw,
+                    CoreIoNullaryOp::ReadfilesStatRaw => HostOpId::ReadfilesStatRaw,
+                    CoreIoNullaryOp::FilesRemoveFolder => HostOpId::FilesRemoveFolder,
+                    CoreIoNullaryOp::FilesRemoveAll => HostOpId::FilesRemoveAll,
+                    CoreIoNullaryOp::FilesTempFolder => HostOpId::FilesTempFolder,
                     CoreIoNullaryOp::FilesInMemory => HostOpId::FilesInMemory,
                     CoreIoNullaryOp::FilesCrash => HostOpId::FilesCrash,
                     CoreIoNullaryOp::ClockFixed => HostOpId::ClockFixed,

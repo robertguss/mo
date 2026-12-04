@@ -13,6 +13,7 @@ use crate::files_common::{
     EntryKind, FileProblem, find_case_tag, join_path, make_file_error, make_file_ok,
     make_names_or_entries, normalize_path, plain_relative,
 };
+use crate::files_common::{make_stat, valid_temp_prefix};
 
 const META_ENTRY_OVERHEAD: usize = 48;
 
@@ -30,6 +31,7 @@ pub(crate) struct FakeFsState {
     dirty_files: HashSet<String>,
     locks: HashMap<String, FakeFileLock>,
     next_handle_id: u64,
+    next_temp_id: u64,
     budget: HeapBudget,
     charged_meta: usize,
 }
@@ -44,6 +46,7 @@ impl FakeFsState {
             dirty_files: HashSet::new(),
             locks: HashMap::new(),
             next_handle_id: 1,
+            next_temp_id: 1,
             budget,
             charged_meta: 0,
         }
@@ -270,6 +273,7 @@ pub(crate) fn files_in_memory(
     types: &TypeTable,
     result_ty: u32,
     map_val: &Value,
+    bytes_map: bool,
 ) -> Result<Value, HostError> {
     let map = map_val.as_map();
 
@@ -311,7 +315,11 @@ pub(crate) fn files_in_memory(
     }
     for (k, v) in map.iter() {
         let key = k.as_text().to_string();
-        let raw_bytes = heap.alloc_bytes(v.as_text().as_bytes().to_vec())?;
+        let raw_bytes = if bytes_map {
+            v.clone()
+        } else {
+            heap.alloc_bytes(v.as_text().as_bytes().to_vec())?
+        };
         fs.charge_meta(META_ENTRY_OVERHEAD + key.len())?;
         fs.files.insert(key.clone(), raw_bytes.clone());
         fs.durable_files.insert(key, raw_bytes);
@@ -347,6 +355,9 @@ pub(crate) fn call_fake_folder(
         return fake_rename(heap, types, folder, result_ty, args);
     }
 
+    if op == HostOpId::FilesTempFolder {
+        return fake_temp_folder(heap, types, folder, result_ty, &args[1]);
+    }
     let raw_arg = args[1].as_text().as_bytes();
     let normalized = match (&folder.prefix, normalize_path(raw_arg)) {
         (Some(root_prefix), Ok(norm)) => {
@@ -422,6 +433,35 @@ pub(crate) fn call_fake_folder(
     }
     if !root_folder {
         return make_file_error(heap, types, result_ty, &args[1], FileProblem::not_found());
+    }
+    if matches!(op, HostOpId::FilesStatRaw | HostOpId::ReadfilesStatRaw) {
+        if let Some(value) = existing_val {
+            return make_stat(
+                heap,
+                types,
+                result_ty,
+                "file",
+                value.as_bytes().len() as i64,
+                0,
+            );
+        }
+        return if is_folder {
+            make_stat(heap, types, result_ty, "folder", 0, 0)
+        } else {
+            make_file_error(heap, types, result_ty, &args[1], FileProblem::not_found())
+        };
+    }
+    if matches!(op, HostOpId::FilesRemoveFolder | HostOpId::FilesRemoveAll) {
+        return fake_remove_tree(
+            heap,
+            types,
+            folder,
+            result_ty,
+            &args[1],
+            root_prefix,
+            &full_path,
+            op,
+        );
     }
     if !is_directory_op && is_folder {
         return make_file_error(
@@ -1114,4 +1154,108 @@ pub(crate) fn files_crash(
         prefix: folder.prefix.clone(),
     });
     Ok(heap.alloc_capability(Capability::Files, result_ty, Rc::new(cap))?)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fake folder removal returns the shared FileError layout"
+)]
+fn fake_remove_tree(
+    heap: &Heap,
+    types: &TypeTable,
+    folder: &FakeFolderCap,
+    result_ty: u32,
+    path_value: &Value,
+    root: &str,
+    path: &str,
+    op: HostOpId,
+) -> Result<Value, HostError> {
+    if path == root {
+        return make_file_error(
+            heap,
+            types,
+            result_ty,
+            path_value,
+            FileProblem::not_allowed(false),
+        );
+    }
+    let mut fs = folder.fs.borrow_mut();
+    let prefix = format!("{path}/");
+    let paths = |item: &&String| item.as_str() == path || item.starts_with(&prefix);
+    let files: Vec<_> = fs.files.keys().filter(paths).cloned().collect();
+    let directories: Vec<_> = fs.folders.iter().filter(paths).cloned().collect();
+    if files.is_empty() && directories.is_empty() {
+        return make_file_error(heap, types, result_ty, path_value, FileProblem::not_found());
+    }
+    if op == HostOpId::FilesRemoveFolder && (directories.len() != 1 || !files.is_empty()) {
+        return make_file_error(
+            heap,
+            types,
+            result_ty,
+            path_value,
+            FileProblem::failed("expected an empty folder"),
+        );
+    }
+    let result = make_file_ok(heap, types, result_ty, Value::Unit)?;
+    for file in files {
+        fs.files.remove(&file);
+        fs.release_meta(META_ENTRY_OVERHEAD + file.len());
+        fs.mark_dirty(&file);
+    }
+    for dir in directories {
+        fs.folders.remove(&dir);
+        fs.release_meta(META_ENTRY_OVERHEAD + dir.len());
+    }
+    Ok(result)
+}
+
+fn fake_temp_folder(
+    heap: &Heap,
+    types: &TypeTable,
+    folder: &FakeFolderCap,
+    result_ty: u32,
+    prefix: &Value,
+) -> Result<Value, HostError> {
+    let Some(root) = &folder.prefix else {
+        return make_file_error(
+            heap,
+            types,
+            result_ty,
+            prefix,
+            FileProblem::not_allowed(false),
+        );
+    };
+    if !valid_temp_prefix(prefix.as_text()) {
+        return make_file_error(
+            heap,
+            types,
+            result_ty,
+            prefix,
+            FileProblem::failed("temporary folder needs a single name prefix"),
+        );
+    }
+    let mut fs = folder.fs.borrow_mut();
+    if !fs.folder_exists(root) {
+        return make_file_error(heap, types, result_ty, prefix, FileProblem::not_found());
+    }
+    for _ in 0..mo_def::limits::MO_LIMIT_TEMP_FOLDER_TRIES {
+        let name = format!("{}-{:032x}", prefix.as_text(), fs.next_temp_id);
+        fs.next_temp_id = fs.next_temp_id.wrapping_add(1);
+        let path = join_path(root, &name);
+        if fs.files.contains_key(&path) || fs.folders.contains(&path) {
+            continue;
+        }
+        let payload = heap.alloc_text(name)?;
+        let result = make_file_ok(heap, types, result_ty, payload)?;
+        fs.charge_meta(META_ENTRY_OVERHEAD + path.len())?;
+        fs.folders.insert(path);
+        return Ok(result);
+    }
+    make_file_error(
+        heap,
+        types,
+        result_ty,
+        prefix,
+        FileProblem::failed("temporary folder name collision limit exceeded"),
+    )
 }

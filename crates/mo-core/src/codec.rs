@@ -6,9 +6,10 @@
 use mo_base::{DiagBag, Diagnostic, ErrorCode, Span};
 use mo_def::MO_CORE_TEXT_VERSION;
 use mo_def::core_ops::{
-    CoreBase, CoreBigOp, CoreByteOp, CoreBytesOp, CoreCharOp, CoreCmpOp, CoreCryptoOp, CoreDecOp,
-    CoreFloatOp, CoreIntOp, CoreIoNullaryOp, CoreJsonOp, CoreListNullaryOp, CoreMapNullaryOp,
-    CoreRangeOp, CoreSetOp, CoreTextOp, CoreTimeOp, CoreUnicodeOp,
+    CoreBase, CoreBigOp, CoreByteOp, CoreBytesOp, CoreCharOp, CoreCmpOp, CoreCompressOp,
+    CoreCryptoOp, CoreDecOp, CoreFloatOp, CoreIntOp, CoreIoNullaryOp, CoreJsonOp,
+    CoreListNullaryOp, CoreMapNullaryOp, CoreRangeOp, CoreRegexOp, CoreSetOp, CoreTextOp,
+    CoreTimeOp, CoreTzOp, CoreUnicodeOp,
 };
 use mo_def::limits::{
     MO_LIMIT_CORE_DEPTH, MO_LIMIT_CORE_NODES, MO_LIMIT_CORE_SCRATCH_SIZE, MO_LIMIT_CORE_TEXT_SIZE,
@@ -1056,6 +1057,30 @@ impl<'a> Decoder<'a> {
                     args[0],
                     child_depth,
                     CoreCryptoOp::from_wire_name,
+                )?))
+            }
+            "regex" => {
+                self.expect_arity(id, args, 1)?;
+                Ok(Prim::Regex(self.decode_nullary_op(
+                    args[0],
+                    child_depth,
+                    CoreRegexOp::from_wire_name,
+                )?))
+            }
+            "compress" => {
+                self.expect_arity(id, args, 1)?;
+                Ok(Prim::Compress(self.decode_nullary_op(
+                    args[0],
+                    child_depth,
+                    CoreCompressOp::from_wire_name,
+                )?))
+            }
+            "tz" => {
+                self.expect_arity(id, args, 1)?;
+                Ok(Prim::Tz(self.decode_nullary_op(
+                    args[0],
+                    child_depth,
+                    CoreTzOp::from_wire_name,
                 )?))
             }
             "json" => {
@@ -3049,6 +3074,21 @@ impl<'a> Printer<'a> {
                 self.push_byte(b' ')?;
                 self.write_nullary(op.wire_name(), cd)?;
             }
+            Prim::Regex(op) => {
+                self.begin_tagged("regex", depth)?;
+                self.push_byte(b' ')?;
+                self.write_nullary(op.wire_name(), cd)?;
+            }
+            Prim::Compress(op) => {
+                self.begin_tagged("compress", depth)?;
+                self.push_byte(b' ')?;
+                self.write_nullary(op.wire_name(), cd)?;
+            }
+            Prim::Tz(op) => {
+                self.begin_tagged("tz", depth)?;
+                self.push_byte(b' ')?;
+                self.write_nullary(op.wire_name(), cd)?;
+            }
             Prim::Json(op) => {
                 self.begin_tagged("json", depth)?;
                 self.push_byte(b' ')?;
@@ -4539,8 +4579,8 @@ pub fn detect_kind(bytes: &[u8]) -> Option<CoreTextKind> {
         "overflow" | "divByZero" | "outside" | "repeatedKey" | "fileFolderConflict"
         | "filePathInvalid" => Some(CoreTextKind::Bug),
         "entry" | "test" => Some(CoreTextKind::Selection),
-        "io" | "unicode16" | "crypto" | "sim" | "big" | "dec" | "not" | "cmp" | "eq"
-        | "structural" => Some(CoreTextKind::Primitive),
+        "io" | "unicode16" | "regex" | "compress" | "tz" | "crypto" | "sim" | "big" | "dec"
+        | "not" | "cmp" | "eq" | "structural" => Some(CoreTextKind::Primitive),
         "lit" | "var" | "global" | "let_" | "lam" | "app" | "call" | "proj" | "case_" | "if_"
         | "prim" | "stopExpr" | "fail" | "join" | "jump" => Some(CoreTextKind::Expr),
         "console" | "files" | "readFiles" | "clock" | "random" | "args" | "env" | "network"

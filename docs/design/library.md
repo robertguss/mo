@@ -152,6 +152,7 @@ two rows in a section.
 | `shl(n)` | primitive | `INT_SHL` | |
 | `shr(n)` | primitive | `INT_SHR` | |
 | `ushr(n)` | primitive | `INT_USHR` | |
+| `microseconds` | primitive | `INT_MICROSECONDS` | |
 
 ## BigInt
 
@@ -496,6 +497,8 @@ tests that pin what reference sections 3.9 and 14 say they do, with `Clock.fixed
 | `checked_add(d)` | primitive | `TIME_CHECKED_ADD` | |
 | `to_text` | primitive | `TIME_TO_TEXT` | |
 | `Time.parse(text)` | primitive | `TIME_PARSE` | |
+| `unix_micros` | primitive | `TIME_UNIX_MICROS` | |
+| `from_unix_micros` | primitive | `TIME_FROM_UNIX_MICROS` | |
 
 ## Duration
 
@@ -509,6 +512,7 @@ tests that pin what reference sections 3.9 and 14 say they do, with `Clock.fixed
 | `in_milliseconds` | primitive | `DURATION_IN_MILLISECONDS` | |
 | `in_seconds` | primitive | `DURATION_IN_SECONDS` | |
 | `to_text` | primitive | `DURATION_TO_TEXT` | |
+| `in_microseconds` | primitive | `DURATION_IN_MICROSECONDS` | |
 
 ## Records and choice types
 
@@ -601,6 +605,11 @@ spec code (reference 12.4).
 | `unlock` | host | `FILES_UNLOCK` | releases any BSD `flock` lock held by the `Files.File` handle (succeeds on unlocked handles; dropping the handle also releases locks automatically) |
 | `Files.in_memory(files)` | host | `FILES_IN_MEMORY` | a fake, for spec code only (reference 12.4); stores raw bytes so binary and `Files.File` ops match real files |
 | `Files.crash(files, seed)` | host | `FILES_CRASH` | spec-only deterministic power-loss crash of an in-memory fake: synced bytes survive, unsynced writes drop or tear per 512-byte sector by `seed` |
+| `in_memory_bytes` | host | `FILES_IN_MEMORY_BYTES` | |
+| `stat_raw` | host | `FILES_STAT_RAW` | |
+| `remove_folder` | host | `FILES_REMOVE_FOLDER` | |
+| `remove_all` | host | `FILES_REMOVE_ALL` | |
+| `temp_folder` | host | `FILES_TEMP_FOLDER` | |
 
 ## ReadFiles
 
@@ -618,6 +627,7 @@ the same code as `Files`'s, on a handle marked read-only (`bytecode.md` 7).
 | `walk(folder)` | Mo | `lib/read-files.mo` | written over `entries` one folder at a time, entering folders by path rather than with `within`, so it holds no folder open (D232) |
 | `exists?(path)` | host | `READFILES_EXISTS` | |
 | `within(folder)` | host | `READFILES_WITHIN` | |
+| `stat_raw` | host | `READFILES_STAT_RAW` | |
 
 ## FileError
 
@@ -850,6 +860,33 @@ typed `Json`, `JsonNumber`, `JsonError` and `JsonProblem` wrappers in `lib/json.
 | --- | --- | --- | --- |
 | `Uuid` | Mo | `lib/uuid.mo` | UUIDv4, UUIDv7, and ULIDs with explicit clock and randomness |
 
+## Regex
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `validate_raw` | primitive | `REGEX_VALIDATE_RAW` | |
+| `captures_raw` | primitive | `REGEX_CAPTURES_RAW` | |
+| `replace_raw` | primitive | `REGEX_REPLACE_RAW` | |
+| `split_raw` | primitive | `REGEX_SPLIT_RAW` | |
+
+## Compress
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `gzip_raw` | primitive | `COMPRESS_GZIP_RAW` | |
+| `gunzip_raw` | primitive | `COMPRESS_GUNZIP_RAW` | |
+| `deflate_raw` | primitive | `COMPRESS_DEFLATE_RAW` | |
+| `inflate_raw` | primitive | `COMPRESS_INFLATE_RAW` | |
+| `zstd_compress_raw` | primitive | `COMPRESS_ZSTD_COMPRESS_RAW` | |
+| `zstd_decompress_raw` | primitive | `COMPRESS_ZSTD_DECOMPRESS_RAW` | |
+
+## Tz
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `offset_raw` | primitive | `TZ_OFFSET_RAW` | |
+| `resolve_local_raw` | primitive | `TZ_RESOLVE_LOCAL_RAW` | |
+
 ## Http
 
 `Http` is a module of the library, written in Mo on `Url`, `Bytes`, and the `Network` capability. The VM
@@ -907,6 +944,7 @@ by `ServiceStore` and `ServiceLoop` across both tests and `mo serve`.
 | `sleep(duration)` | host | `CLOCK_SLEEP` | `nanosleep` on a real clock, instant advance on `Clock.fixed` |
 | `Clock.fixed(time)` | host | `CLOCK_FIXED` | a fake, for spec code only (reference 12.4) |
 | `Clock.with_jitter(clock, seed, max_skew)` | host | `CLOCK_WITH_JITTER` | spec-only deterministic clock jitter over a fake clock |
+| `monotonic` | host | `CLOCK_MONOTONIC` | |
 
 ## Random
 
@@ -947,6 +985,13 @@ SHA-256 counter stream for tests, examples, and promises.
 | `Crypto.open(key, nonce, ciphertext, aad)` | Mo | `lib/crypto.mo` | wraps `open_raw` into `Result(Bytes, CryptoError)` |
 | `Crypto.hash_password(password, salt)` | Mo | `lib/crypto.mo` | wraps `hash_password_raw` into `Result(Text, CryptoError)` |
 | `Crypto.verify_signature(alg, public_key, message, signature)` | Mo | `lib/crypto.mo` | typed `SignatureAlg` wrapper over `verify_signature_raw` |
+| `sha512` | primitive | `CRYPTO_SHA512` | |
+| `hmac_sha512` | primitive | `CRYPTO_HMAC_SHA512` | |
+| `blake3` | primitive | `CRYPTO_BLAKE3` | |
+| `ed25519_public_key_raw` | primitive | `CRYPTO_ED25519_PUBLIC_KEY_RAW` | |
+| `ed25519_sign_raw` | primitive | `CRYPTO_ED25519_SIGN_RAW` | |
+| `p256_public_key_raw` | primitive | `CRYPTO_P256_PUBLIC_KEY_RAW` | |
+| `p256_sign_raw` | primitive | `CRYPTO_P256_SIGN_RAW` | |
 
 ## Date
 
