@@ -558,9 +558,9 @@ A query's rows are Mo values, so the program's heap limit bounds a result.
 
 ## Confinement of the children
 
-Upgrade compiler children and `Command` children apply resource limits and Linux Landlock + seccomp confinement in `crates/mo-service/` and `crates/mo-host/src/command.rs`.
+Upgrade compiler children and `Command` children apply resource limits and use Linux Landlock with seccomp or macOS Seatbelt. See the [child confinement matrix](sandbox-properties.md#child-confinement-by-platform) for the boundaries on each platform.
 
-**The mechanism is Landlock and a seccomp filter together.** The probe shows that the pair
+**On Linux the mechanism is Landlock and a seccomp filter together.** The probe shows that the pair
 refuses every attempt on the development host and on a GitHub-hosted `ubuntu-24.04` runner,
 with no privilege and no setup. Landlock alone leaves UDP and Unix sockets with a path. A
 seccomp filter alone leaves every file. Namespaces cannot be set up on the runner.
@@ -596,8 +596,7 @@ taken over through a VM defect could replace both and pass the door. With a fold
 child, no child can change what another wrote. No child reads another's output today: the
 listing and the checks read the pushed bundle, as the compile does.
 
-**On a host that cannot confine, `mo serve` refuses to accept an upgrade.** macOS has neither
-mechanism, and neither do old kernels and some containers. The server says so when it starts,
+**On a host that cannot confine, `mo serve` refuses to accept an upgrade.** Old Linux kernels and some containers lack the necessary facility. The server says so when it starts,
 and an upgrade gets a diagnostic. One flag, `--unconfined`, lets a development host accept
 upgrades. The server then says at start, and in the result of every upgrade, that the children
 are not confined.
@@ -611,7 +610,7 @@ queued signal and the parent's inputs among them.
 What confinement does not do:
 
 - A child can still forge its own output. A check child taken over can report a pass.
-- It does not confine `mo serve` itself, or a program under `mo run` or `mo test`.
+- The serving process, ordinary `mo run`, and `mo test` use the language's capability boundary. `mo run --sandbox` also uses the OS child boundary.
 - It does not protect against a defect in the kernel.
 
 ### As built
@@ -781,7 +780,7 @@ See [`sandbox-properties.md`](sandbox-properties.md) for the current pure-Rust t
 model and guarantees covering `Network`, `Sqlite`, `Command`, and confined child processes:
 
 - **Confinement:** Upgrade compiler children and `Command` subprocesses run under resource
-  limits and Linux Landlock + seccomp confinement where supported.
+  limits and Linux Landlock with seccomp or macOS Seatbelt where supported.
 - **The network capability:** A program reaches the network only through a `Network`
   capability explicitly passed to it (optionally narrowed with `allow_hosts`).
 - **The SQLite capability:** A program opens a database only through a `Sqlite`

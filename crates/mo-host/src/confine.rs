@@ -116,24 +116,21 @@ pub fn kill_child_tree(pid: u32) {
     }
 }
 
-/// Applies `RLIMIT_CORE = 0`, `RLIMIT_CPU = cpu_seconds`, and `RLIMIT_AS = memory_bytes`.
-///
-/// Each target is clamped to the process's existing hard limit so containers with tighter
-/// pre-existing hard limits do not fail with `EPERM`.
-pub fn apply_child_rlimits(memory_bytes: u64, cpu_seconds: u64) -> Result<(), &'static str> {
-    apply_limits(Some(memory_bytes), cpu_seconds)
-}
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod seatbelt;
 
-/// macOS does not support lowering RLIMIT_AS. Only the explicitly unconfined
-/// sandbox may use VM heap limits without a kernel address-space limit.
-pub fn apply_unconfined_sandbox_rlimits(
-    memory_bytes: u64,
-    cpu_seconds: u64,
-) -> Result<(), &'static str> {
+pub fn apply_child_rlimits(memory_bytes: u64, cpu_seconds: u64) -> Result<(), &'static str> {
     apply_limits(
         (!cfg!(target_os = "macos")).then_some(memory_bytes),
         cpu_seconds,
     )
+}
+
+pub fn apply_unconfined_sandbox_rlimits(
+    memory_bytes: u64,
+    cpu_seconds: u64,
+) -> Result<(), &'static str> {
+    apply_child_rlimits(memory_bytes, cpu_seconds)
 }
 
 fn apply_limits(memory_bytes: Option<u64>, cpu_seconds: u64) -> Result<(), &'static str> {
@@ -172,8 +169,6 @@ fn apply_limits(memory_bytes: Option<u64>, cpu_seconds: u64) -> Result<(), &'sta
     }
 }
 
-/// Returns `true` if the running kernel supports both Linux Landlock ABI >= 3 and Seccomp
-/// `SECCOMP_RET_KILL_PROCESS` on a supported little-endian architecture (`x86_64` or `aarch64`).
 #[must_use]
 pub fn can_confine() -> bool {
     #[cfg(all(
@@ -184,18 +179,23 @@ pub fn can_confine() -> bool {
     {
         linux::can_confine_linux()
     }
-    #[cfg(not(all(
-        target_os = "linux",
-        target_endian = "little",
-        any(target_arch = "x86_64", target_arch = "aarch64")
+    #[cfg(target_os = "macos")]
+    {
+        seatbelt::available()
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            target_endian = "little",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
     )))]
     {
         false
     }
 }
 
-/// Applies fail-closed Landlock (ABI V3–V6) + Seccomp-BPF confinement to a compile or door-check
-/// child process (`mo emit --bundle` / `mo test --bundle`).
 pub fn confine_compile_child(
     executable: &Path,
     work_dir: &Path,
@@ -210,10 +210,22 @@ pub fn confine_compile_child(
     {
         linux::confine_compile_child_linux(executable, work_dir, library, read_files)
     }
-    #[cfg(not(all(
-        target_os = "linux",
-        target_endian = "little",
-        any(target_arch = "x86_64", target_arch = "aarch64")
+    #[cfg(target_os = "macos")]
+    {
+        let read = [executable]
+            .into_iter()
+            .chain(library)
+            .chain(read_files.iter().copied());
+        let profile = seatbelt::profile(read, [work_dir], seatbelt::Network::Denied)?;
+        seatbelt::reexec(executable, &profile)
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            target_endian = "little",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
     )))]
     {
         let _ = (executable, work_dir, library, read_files);
@@ -221,7 +233,6 @@ pub fn confine_compile_child(
     }
 }
 
-/// Applies Landlock + Seccomp-BPF confinement inside a `mo run --sandbox` process.
 pub fn confine_sandbox_child(
     executable: &Path,
     root_dir: Option<&Path>,
@@ -245,10 +256,29 @@ pub fn confine_sandbox_child(
             read_files,
         )
     }
-    #[cfg(not(all(
-        target_os = "linux",
-        target_endian = "little",
-        any(target_arch = "x86_64", target_arch = "aarch64")
+    #[cfg(target_os = "macos")]
+    {
+        let network = if allow_network {
+            seatbelt::Network::Outbound
+        } else {
+            seatbelt::Network::Denied
+        };
+        let read = [executable]
+            .into_iter()
+            .chain(root_dir)
+            .chain(library)
+            .chain(read_files.iter().copied());
+        let write = root_dir.filter(|_| !read_only);
+        let profile = seatbelt::profile(read, write, network)?;
+        seatbelt::reexec(executable, &profile)
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        all(
+            target_os = "linux",
+            target_endian = "little",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )
     )))]
     {
         let _ = (
@@ -274,6 +304,7 @@ pub(crate) struct CommandPath {
 
 /// Applies fail-closed Landlock (ABI V3–V6) + Seccomp-BPF confinement to a `Command.run_raw`
 /// or `Command.spawn_raw` child process.
+#[cfg(not(target_os = "macos"))]
 fn confine_command_child(
     executable: &Path,
     work_dir: &Path,
@@ -515,6 +546,7 @@ fn run_trampoline_inner(args: Vec<OsString>) -> u8 {
         return fail(step);
     }
 
+    #[cfg(not(target_os = "macos"))]
     if confine
         && let Err(step) = confine_command_child(
             &exe,
@@ -529,7 +561,48 @@ fn run_trampoline_inner(args: Vec<OsString>) -> u8 {
         return fail(&step);
     }
 
+    #[cfg(not(target_os = "macos"))]
     let mut target = Command::new(&exe);
+    #[cfg(target_os = "macos")]
+    let mut target = if confine {
+        let _ = (wd, ppid);
+        use std::os::unix::fs::MetadataExt;
+        for grant in &paths {
+            let valid = std::fs::metadata(&grant.path).is_ok_and(|meta| {
+                i128::from(meta.dev()) == grant.device && i128::from(meta.ino()) == grant.inode
+            });
+            if !valid {
+                return fail("Seatbelt path grant changed");
+            }
+        }
+        let read = [&*exe]
+            .into_iter()
+            .chain(paths.iter().map(|grant| grant.path.as_path()));
+        let write = [Path::new("."), &td].into_iter().chain(
+            paths
+                .iter()
+                .filter(|grant| grant.writable)
+                .map(|grant| grant.path.as_path()),
+        );
+        let ports;
+        let network = if allow_loopback {
+            ports = match seatbelt::loopback_ports(loopback_ports_filter.as_deref()) {
+                Ok(ports) => ports,
+                Err(step) => return fail(&step),
+            };
+            seatbelt::Network::Loopback(&ports)
+        } else {
+            seatbelt::Network::Denied
+        };
+        match seatbelt::profile(read, write, network)
+            .and_then(|profile| seatbelt::wrap(&exe, &profile))
+        {
+            Ok(command) => command,
+            Err(step) => return fail(&step),
+        }
+    } else {
+        Command::new(&exe)
+    };
     target.args(&cmd_args).env_remove(EXEC_STATUS_PATH);
     if deadline.is_some_and(|deadline| deadline.remaining().is_none()) {
         return fail("exec deadline expired");
