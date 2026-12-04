@@ -260,7 +260,7 @@ fn execute_pipeline(
     let checking = matches!(cli.command, Command::Check | Command::Fix);
     let emitting = cli.command == Command::Emit;
     let installing = cli.command == Command::Install;
-    if checking && cli.emit == EmitKind::None && !anchors {
+    if checking && cli.emit == EmitKind::None && !cli.reuse && !anchors {
         return out;
     }
 
@@ -268,6 +268,7 @@ fn execute_pipeline(
     if anchors
         || cli.command == Command::Run
         || cli.emit == EmitKind::Bytecode
+        || cli.reuse
         || emitting
         || installing
     {
@@ -296,7 +297,25 @@ fn execute_pipeline(
     }
 
     let mut printed: Option<Vec<u8>> = None;
-    if cli.emit == EmitKind::Symbols {
+    if cli.reuse {
+        match mo_bytecode::load(&wire) {
+            Ok(file) => match crate::reuse::render(&file, cli.json) {
+                Ok(report) => printed = Some(report),
+                Err(_) => tool_error(
+                    diags,
+                    ErrorCode::ToolPipeline,
+                    "reuse report exceeds its output budget",
+                    None,
+                ),
+            },
+            Err(err) => tool_error(
+                diags,
+                ErrorCode::ToolPipeline,
+                "compiled bytecode could not be verified",
+                Some(err.reason),
+            ),
+        }
+    } else if cli.emit == EmitKind::Symbols {
         printed = Some(render_program_index(&program, sources).into_bytes());
     } else if cli.emit == EmitKind::Core {
         match print_program(&lowered.arena, &lowered.program) {

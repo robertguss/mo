@@ -760,3 +760,110 @@ fn workspace_cache_types_broken_overlays() {
     fs::remove_dir_all(dir).unwrap();
     assert!(elapsed < Duration::from_millis(15), "{elapsed:?}");
 }
+
+#[test]
+fn reuse_reports_if_case_and_deep_field_updates() {
+    let dir = temp_dir("reuse");
+    let source = dir.join("main.mo");
+    let program = r#"module Main
+
+enum Chain
+  Empty
+  CellLink(number: Int, next: Chain)
+end
+
+enum Toggle
+  On
+  Off
+end
+
+struct Inner
+  count: Int
+  marker: Int
+end
+
+struct Middle
+  inner: Inner
+end
+
+struct Outer
+  middle: Middle
+end
+
+fn with_if(s: Chain, increase: Bool) : Chain
+  case s
+    Empty: Empty
+    CellLink(number: n, next: next):
+      if increase
+        CellLink(number: n + 1, next: next)
+      else
+        CellLink(number: n - 1, next: next)
+      end
+  end
+end
+
+fn with_case(s: Chain, toggle: Toggle) : Chain
+  case s
+    Empty: Empty
+    CellLink(number: n, next: next):
+      case toggle
+        On: CellLink(number: n + 1, next: next)
+        Off: CellLink(number: n - 1, next: next)
+      end
+  end
+end
+
+fn deeply(input: Outer) : Outer
+  var value = input
+  value.middle.inner.count = 7
+  value
+end
+
+fn main() : Int
+  chain = CellLink(number: 5, next: Empty)
+  changed = with_if(chain, true)
+  other = with_case(chain, Off)
+  initial = Outer(middle: Middle(inner: Inner(count: 2, marker: 41)))
+  adjusted = deeply(initial)
+  if changed == CellLink(number: 6, next: Empty) and other == CellLink(number: 4, next: Empty) and chain == CellLink(number: 5, next: Empty) and adjusted.middle.inner.count == 7 and adjusted.middle.inner.marker == 41 and initial.middle.inner.count == 2: 0 else: 1
+end
+"#;
+    fs::write(&source, program).unwrap();
+    let path = source.to_str().unwrap();
+    let cli = parse_cli(&argv(&["mo", "check", "--reuse", "--json", path])).unwrap();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(
+        execute_cli(&cli, &mut out, &mut err),
+        0,
+        "{}",
+        String::from_utf8_lossy(&out)
+    );
+    let report = String::from_utf8(out).unwrap();
+    for (name, resets, reuses) in [("with_if", 1, 2), ("with_case", 1, 2), ("deeply", 3, 3)] {
+        let line = report
+            .lines()
+            .find(|line| line.contains(&format!("\"function\":\"Main.{name}\"")))
+            .unwrap();
+        assert!(line.contains("\"parameters\":[\"owned\""), "{line}");
+        assert_eq!(
+            line.matches("\"opcode\":\"RESET\"").count(),
+            resets,
+            "{line}"
+        );
+        assert_eq!(
+            line.matches("\"opcode\":\"REUSE\"").count(),
+            reuses,
+            "{line}"
+        );
+        assert_eq!(line.matches("\"span\":").count(), resets + reuses, "{line}");
+        assert!(line.contains("\"allocations\":0"), "{line}");
+    }
+    let cli = parse_cli(&argv(&["mo", "run", path])).unwrap();
+    assert_eq!(
+        execute_cli(&cli, &mut Vec::new(), &mut err),
+        0,
+        "{}",
+        String::from_utf8_lossy(&err)
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -640,7 +640,8 @@ fn decode_inner(d: &mut Decoder<'_>, ty: u32, depth: u32) -> Result<Value, Saved
             let mut set = MoSet::new(elem_ty);
             for _ in 0..count {
                 let item = decode_inner(d, elem_ty, depth + 1)?;
-                set.add(d.types, d.heap.hash_key(), item);
+                set.add(d.types, d.heap, item)
+                    .map_err(|_| SavedError::Memory)?;
             }
             if set.len() as u64 != count {
                 return Err(SavedError::Invalid);
@@ -661,7 +662,8 @@ fn decode_inner(d: &mut Decoder<'_>, ty: u32, depth: u32) -> Result<Value, Saved
             for _ in 0..count {
                 let k = decode_inner(d, key_ty, depth + 1)?;
                 let v = decode_inner(d, val_ty, depth + 1)?;
-                map.set(d.types, d.heap.hash_key(), k, v);
+                map.set(d.types, d.heap, k, v)
+                    .map_err(|_| SavedError::Memory)?;
             }
             if map.len() as u64 != count {
                 return Err(SavedError::Invalid);
@@ -931,16 +933,18 @@ mod tests {
         let mut m = MoMap::new(10, 3);
         m.set(
             &types,
-            heap.hash_key(),
+            &heap,
             heap.alloc_text("a".into()).unwrap(),
             Value::Int(1),
-        );
+        )
+        .unwrap();
         m.set(
             &types,
-            heap.hash_key(),
+            &heap,
             heap.alloc_text("b".into()).unwrap(),
             Value::Int(2),
-        );
+        )
+        .unwrap();
         let mv = heap.alloc_map(m).unwrap();
         let ov = heap
             .make_option(&types, 15, Some(heap.alloc_text("hi".into()).unwrap()))

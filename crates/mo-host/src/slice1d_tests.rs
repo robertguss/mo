@@ -668,21 +668,25 @@ fn network_real_tcp_allowlist_limits_and_fake_parity() {
 
     // 5. Fake network + mismatch description + send-after-receive Closed.
     let mut replies = MoMap::new(fx.bytes, fx.bytes);
-    replies.set(
-        &fx.types,
-        heap.hash_key(),
-        heap.alloc_bytes(b"GET / HTTP/1.1\r\nHost: right\r\n\r\n".to_vec())
-            .unwrap(),
-        heap.alloc_bytes(b"HTTP/1.1 200 OK\r\n\r\nok".to_vec())
-            .unwrap(),
-    );
+    replies
+        .set(
+            &fx.types,
+            &heap,
+            heap.alloc_bytes(b"GET / HTTP/1.1\r\nHost: right\r\n\r\n".to_vec())
+                .unwrap(),
+            heap.alloc_bytes(b"HTTP/1.1 200 OK\r\n\r\nok".to_vec())
+                .unwrap(),
+        )
+        .unwrap();
     let mut peers = MoMap::new(fx.text, fx.map_bb);
-    peers.set(
-        &fx.types,
-        heap.hash_key(),
-        heap.alloc_text("api.test:80".into()).unwrap(),
-        heap.alloc_map(replies).unwrap(),
-    );
+    peers
+        .set(
+            &fx.types,
+            &heap,
+            heap.alloc_text("api.test:80".into()).unwrap(),
+            heap.alloc_map(replies).unwrap(),
+        )
+        .unwrap();
     let fake_net = ctx
         .call(
             &heap,
@@ -1316,13 +1320,15 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
 
     // 6. Fake Command exact key/value round-trip.
     let mut replies = MoMap::new(fx.bytes, fx.bytes);
-    replies.set(
-        &fx.types,
-        heap.hash_key(),
-        heap.alloc_bytes(b"3:sub\n4:echo\n1\n2:hi\n".to_vec())
-            .unwrap(),
-        heap.alloc_bytes(b"0:3:2\nhi\nno".to_vec()).unwrap(),
-    );
+    replies
+        .set(
+            &fx.types,
+            &heap,
+            heap.alloc_bytes(b"3:sub\n4:echo\n1\n2:hi\n".to_vec())
+                .unwrap(),
+            heap.alloc_bytes(b"0:3:2\nhi\nno".to_vec()).unwrap(),
+        )
+        .unwrap();
     let fcmd = ctx
         .call(
             &heap,

@@ -131,6 +131,7 @@ pub struct Cli {
     pub json: bool,
     pub list: bool,
     pub dry_run: bool,
+    pub reuse: bool,
     pub reference: bool,
     pub emit: EmitKind,
     pub limits: Limits,
@@ -215,6 +216,7 @@ impl Default for Cli {
             json: false,
             list: false,
             dry_run: false,
+            reuse: false,
             reference: false,
             emit: EmitKind::None,
             limits: Limits::default(),
@@ -582,6 +584,7 @@ enum FlagId {
     Data,
     AllowHost,
     Emit,
+    Reuse,
     Failure,
     Export,
     Fix,
@@ -934,6 +937,15 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Serve]),
+    },
+    FlagSpec {
+        id: FlagId::Reuse,
+        name: b"--reuse",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Check]),
     },
     FlagSpec {
         id: FlagId::Emit,
@@ -1451,6 +1463,7 @@ fn set_flag(
         FlagId::List => out.list = true,
         FlagId::DryRun => out.dry_run = true,
         FlagId::Reference => out.reference = true,
+        FlagId::Reuse => out.reuse = true,
         FlagId::Only => {
             if let Some(op) = op_bytes() {
                 out.only.push(op);
@@ -2130,6 +2143,13 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             None,
         ));
     }
+    if out.reuse && out.emit != EmitKind::None {
+        return Err(refuse(
+            "--reuse and --emit cannot be combined",
+            Some(b"--reuse"),
+            Some(b"--emit"),
+        ));
+    }
     if out.emit == EmitKind::Symbols && out.upgrade_from.is_some() {
         return Err(refuse(
             "--upgrade-from and --emit=symbols cannot be combined",
@@ -2167,6 +2187,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
 fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
     match id {
         FlagId::Json => ("", "emit newline-delimited JSON output"),
+        FlagId::Reuse => ("", "report constructor reuse and parameter ownership"),
         FlagId::DryRun => ("", "Show proposed fixes without rewriting files"),
         FlagId::List => (
             "",

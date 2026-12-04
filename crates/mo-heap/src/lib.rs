@@ -7,6 +7,7 @@ pub mod bigint;
 pub mod decimal;
 pub mod equal;
 pub mod float;
+mod hamt;
 pub mod hash;
 pub mod print;
 pub mod rrb;
@@ -947,16 +948,14 @@ impl Heap {
         if map.len() as u64 > MO_LIMIT_COLLECTION_SIZE {
             return Err(HeapError::OutOfMemory);
         }
-        let bytes = map.len().saturating_mul(CELL_SIZE * 2);
-        Ok(Value::Ref(self.alloc_node(bytes, HeapObj::Map(map))?))
+        Ok(Value::Ref(self.alloc_node(0, HeapObj::Map(map))?))
     }
 
     pub fn alloc_set(&self, set: MoSet) -> Result<Value, HeapError> {
         if set.len() as u64 > MO_LIMIT_COLLECTION_SIZE {
             return Err(HeapError::OutOfMemory);
         }
-        let bytes = set.len().saturating_mul(CELL_SIZE);
-        Ok(Value::Ref(self.alloc_node(bytes, HeapObj::Set(set))?))
+        Ok(Value::Ref(self.alloc_node(0, HeapObj::Set(set))?))
     }
 
     pub fn can_alloc_fields(&self, field_count: usize) -> bool {
@@ -1556,33 +1555,18 @@ impl Heap {
         key: &mut Value,
         val: &mut Value,
     ) -> Result<Value, HeapError> {
-        let hash_key = self.hash_key;
-        let cur_len = map.as_map().len();
-        let already_present = map.as_map().contains_key(types, hash_key, key);
-        let new_len = if already_present {
-            cur_len
+        let out = if let Value::Ref(reference) = map
+            && let Some(HeapObj::Map(entries)) = reference.get_mut_unique()
+        {
+            entries.set(types, self, key.clone(), val.clone())?;
+            std::mem::replace(map, Value::Unit)
         } else {
-            cur_len + 1
+            let mut copy = map.as_map().clone();
+            copy.set(types, self, key.clone(), val.clone())?;
+            let out = self.alloc_map(copy)?;
+            *map = Value::Unit;
+            out
         };
-        if (new_len as u64) > MO_LIMIT_COLLECTION_SIZE {
-            return Err(HeapError::OutOfMemory);
-        }
-        let Value::Ref(ref mut r) = *map else {
-            panic!("expected Map");
-        };
-        if r.can_mutate_in_place() {
-            r.update_charge(OBJECT_OVERHEAD + new_len * (CELL_SIZE * 2))?;
-            let moved_key = std::mem::replace(key, Value::Unit);
-            let moved_val = std::mem::replace(val, Value::Unit);
-            if let Some(HeapObj::Map(m)) = r.get_mut_unique() {
-                m.set(types, hash_key, moved_key, moved_val);
-            }
-            return Ok(std::mem::replace(map, Value::Unit));
-        }
-        let mut copy = map.as_map().clone();
-        copy.set(types, hash_key, key.clone(), val.clone());
-        let out = self.alloc_map(copy)?;
-        *map = Value::Unit;
         *key = Value::Unit;
         *val = Value::Unit;
         Ok(out)
@@ -1594,25 +1578,7 @@ impl Heap {
         map: &mut Value,
         key: &Value,
     ) -> Result<Value, HeapError> {
-        let hash_key = self.hash_key;
-        let Value::Ref(ref mut r) = *map else {
-            panic!("expected Map");
-        };
-        if r.can_mutate_in_place() {
-            let new_len = if let Some(HeapObj::Map(m)) = r.get_mut_unique() {
-                m.remove(types, hash_key, key);
-                m.len()
-            } else {
-                panic!("expected Map");
-            };
-            r.update_charge(OBJECT_OVERHEAD + new_len * (CELL_SIZE * 2))?;
-            return Ok(std::mem::replace(map, Value::Unit));
-        }
-        let mut copy = map.as_map().clone();
-        copy.remove(types, hash_key, key);
-        let out = self.alloc_map(copy)?;
-        *map = Value::Unit;
-        Ok(out)
+        self.map_take(types, map, key).map(|(_, map)| map)
     }
 
     pub fn map_take(
@@ -1621,23 +1587,14 @@ impl Heap {
         map: &mut Value,
         key: &Value,
     ) -> Result<(Option<Value>, Value), HeapError> {
-        let hash_key = self.hash_key;
-        let Value::Ref(ref mut r) = *map else {
-            panic!("expected Map");
-        };
-        if r.can_mutate_in_place() {
-            let (removed, new_len) = if let Some(HeapObj::Map(m)) = r.get_mut_unique() {
-                let removed = m.remove_value(types, hash_key, key);
-                (removed, m.len())
-            } else {
-                panic!("expected Map");
-            };
-            r.update_charge(OBJECT_OVERHEAD + new_len * (CELL_SIZE * 2))?;
-            let out = std::mem::replace(map, Value::Unit);
-            return Ok((removed, out));
+        if let Value::Ref(reference) = map
+            && let Some(HeapObj::Map(entries)) = reference.get_mut_unique()
+        {
+            let removed = entries.remove_value(types, self, key)?;
+            return Ok((removed, std::mem::replace(map, Value::Unit)));
         }
         let mut copy = map.as_map().clone();
-        let removed = copy.remove_value(types, hash_key, key);
+        let removed = copy.remove_value(types, self, key)?;
         let out = self.alloc_map(copy)?;
         *map = Value::Unit;
         Ok((removed, out))
@@ -1649,32 +1606,18 @@ impl Heap {
         set: &mut Value,
         elem: &mut Value,
     ) -> Result<Value, HeapError> {
-        let hash_key = self.hash_key;
-        let cur_len = set.as_set().len();
-        let already_present = set.as_set().contains(types, hash_key, elem);
-        let new_len = if already_present {
-            cur_len
+        let out = if let Value::Ref(reference) = set
+            && let Some(HeapObj::Set(entries)) = reference.get_mut_unique()
+        {
+            entries.add(types, self, elem.clone())?;
+            std::mem::replace(set, Value::Unit)
         } else {
-            cur_len + 1
+            let mut copy = set.as_set().clone();
+            copy.add(types, self, elem.clone())?;
+            let out = self.alloc_set(copy)?;
+            *set = Value::Unit;
+            out
         };
-        if (new_len as u64) > MO_LIMIT_COLLECTION_SIZE {
-            return Err(HeapError::OutOfMemory);
-        }
-        let Value::Ref(ref mut r) = *set else {
-            panic!("expected Set");
-        };
-        if r.can_mutate_in_place() {
-            r.update_charge(OBJECT_OVERHEAD + new_len * CELL_SIZE)?;
-            let moved_elem = std::mem::replace(elem, Value::Unit);
-            if let Some(HeapObj::Set(s)) = r.get_mut_unique() {
-                s.add(types, hash_key, moved_elem);
-            }
-            return Ok(std::mem::replace(set, Value::Unit));
-        }
-        let mut copy = set.as_set().clone();
-        copy.add(types, hash_key, elem.clone());
-        let out = self.alloc_set(copy)?;
-        *set = Value::Unit;
         *elem = Value::Unit;
         Ok(out)
     }
@@ -1685,22 +1628,14 @@ impl Heap {
         set: &mut Value,
         elem: &Value,
     ) -> Result<Value, HeapError> {
-        let hash_key = self.hash_key;
-        let Value::Ref(ref mut r) = *set else {
-            panic!("expected Set");
-        };
-        if r.can_mutate_in_place() {
-            let new_len = if let Some(HeapObj::Set(s)) = r.get_mut_unique() {
-                s.remove(types, hash_key, elem);
-                s.len()
-            } else {
-                panic!("expected Set");
-            };
-            r.update_charge(OBJECT_OVERHEAD + new_len * CELL_SIZE)?;
+        if let Value::Ref(reference) = set
+            && let Some(HeapObj::Set(entries)) = reference.get_mut_unique()
+        {
+            entries.remove(types, self, elem)?;
             return Ok(std::mem::replace(set, Value::Unit));
         }
         let mut copy = set.as_set().clone();
-        copy.remove(types, hash_key, elem);
+        copy.remove(types, self, elem)?;
         let out = self.alloc_set(copy)?;
         *set = Value::Unit;
         Ok(out)
@@ -1712,36 +1647,17 @@ impl Heap {
         left: &mut Value,
         right: &Value,
     ) -> Result<Value, HeapError> {
-        let hash_key = self.hash_key;
-        let rhs = right.as_set();
-        if rhs.is_empty() {
-            return Ok(std::mem::replace(left, Value::Unit));
-        }
-        let cur_len = left.as_set().len();
-        let added = rhs
-            .iter()
-            .filter(|item| !left.as_set().contains(types, hash_key, item))
-            .count();
-        let new_len = cur_len.saturating_add(added);
-        if (new_len as u64) > MO_LIMIT_COLLECTION_SIZE {
-            return Err(HeapError::OutOfMemory);
-        }
-        let Value::Ref(ref mut r) = *left else {
-            panic!("expected Set");
-        };
-        if r.can_mutate_in_place() {
-            r.update_charge(OBJECT_OVERHEAD + new_len * CELL_SIZE)?;
-            let rhs_items: Vec<Value> = rhs.iter().cloned().collect();
-            if let Some(HeapObj::Set(s)) = r.get_mut_unique() {
-                for item in rhs_items {
-                    s.add(types, hash_key, item);
-                }
-            }
-            return Ok(std::mem::replace(left, Value::Unit));
-        }
         let mut copy = left.as_set().clone();
-        for item in rhs.iter() {
-            copy.add(types, hash_key, item.clone());
+        for item in right.as_set().iter() {
+            if !copy.contains(types, self.hash_key, item) {
+                copy.add(types, self, item.clone())?;
+            }
+        }
+        if let Value::Ref(reference) = left
+            && let Some(HeapObj::Set(entries)) = reference.get_mut_unique()
+        {
+            *entries = copy;
+            return Ok(std::mem::replace(left, Value::Unit));
         }
         let out = self.alloc_set(copy)?;
         *left = Value::Unit;
@@ -2021,7 +1937,7 @@ mod tests {
         )
         .unwrap();
 
-        let heap = Heap::new(1024 * 1024);
+        let heap = Heap::new_with_hash_key(1024 * 1024, [0, 0]);
 
         // SET_FIELD unique mutates in place & clears cached hash; shared copies on write.
         let rec = heap.construct(&types, 0, vec![Value::Int(1)]).unwrap();
@@ -2073,17 +1989,19 @@ mod tests {
         let mut map = heap.alloc_map(MoMap::new(0, 0)).unwrap();
         let map_addr = format!("{:p}", map.as_heap_ref().obj());
         let base_used = heap.budget().used();
+        let entry_bytes = size_of::<Option<(u64, Value, Value)>>();
+        let first_entry_charge = 2 * OBJECT_OVERHEAD + entry_bytes + size_of::<usize>();
         let mut k1 = Value::Int(1);
         let mut v1 = Value::Int(10);
         map = heap.map_set(&types, &mut map, &mut k1, &mut v1).unwrap();
         assert_eq!(format!("{:p}", map.as_heap_ref().obj()), map_addr);
-        assert_eq!(heap.budget().used(), base_used + CELL_SIZE * 2);
+        assert_eq!(heap.budget().used(), base_used + first_entry_charge);
         // Updating existing key keeps budget unchanged.
         let mut k1b = Value::Int(1);
         let mut v1b = Value::Int(11);
         map = heap.map_set(&types, &mut map, &mut k1b, &mut v1b).unwrap();
         assert_eq!(format!("{:p}", map.as_heap_ref().obj()), map_addr);
-        assert_eq!(heap.budget().used(), base_used + CELL_SIZE * 2);
+        assert_eq!(heap.budget().used(), base_used + first_entry_charge);
         // Removing decrements budget.
         map = heap.map_remove(&types, &mut map, &Value::Int(1)).unwrap();
         assert_eq!(format!("{:p}", map.as_heap_ref().obj()), map_addr);
@@ -2104,12 +2022,12 @@ mod tests {
         let mut s1 = Value::Int(4);
         set = heap.set_add(&types, &mut set, &mut s1).unwrap();
         assert_eq!(format!("{:p}", set.as_heap_ref().obj()), set_addr);
-        assert_eq!(heap.budget().used(), set_base + CELL_SIZE);
+        assert_eq!(heap.budget().used(), set_base + first_entry_charge);
         let rhs_set = heap
             .alloc_set({
                 let mut m = MoSet::new(0);
-                m.add(&types, heap.hash_key(), Value::Int(4));
-                m.add(&types, heap.hash_key(), Value::Int(5));
+                m.add(&types, &heap, Value::Int(4)).unwrap();
+                m.add(&types, &heap, Value::Int(5)).unwrap();
                 m
             })
             .unwrap();
@@ -2117,7 +2035,16 @@ mod tests {
         set = heap.set_union(&types, &mut set, &rhs_set).unwrap();
         assert_eq!(format!("{:p}", set.as_heap_ref().obj()), set_addr);
         assert_eq!(set.as_set().len(), 2);
-        assert_eq!(heap.budget().used(), used_with_rhs + CELL_SIZE);
+        let hash = |n| crate::hash::value_hash(&types, heap.hash_key(), 0, &Value::Int(n)).unwrap();
+        let branches = 1 + (hash(4) ^ hash(5)).trailing_zeros() as usize / 5;
+        let new_nodes = OBJECT_OVERHEAD
+            + size_of::<usize>()
+            + branches * (OBJECT_OVERHEAD + size_of::<usize>())
+            + size_of::<usize>();
+        assert_eq!(
+            heap.budget().used(),
+            used_with_rhs + entry_bytes + new_nodes
+        );
         set = heap.set_remove(&types, &mut set, &Value::Int(4)).unwrap();
         assert_eq!(format!("{:p}", set.as_heap_ref().obj()), set_addr);
         assert_eq!(set.as_set().len(), 1);

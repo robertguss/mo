@@ -16,13 +16,13 @@ pub struct MoList<T> {
     root: Option<Link<T>>,
 }
 
-struct Charge {
+pub(crate) struct Charge {
     budget: Rc<LocalBudget>,
     bytes: Cell<usize>,
 }
 
 impl Charge {
-    fn new(budget: &Rc<LocalBudget>, bytes: usize) -> Result<Self, HeapError> {
+    pub(crate) fn new(budget: &Rc<LocalBudget>, bytes: usize) -> Result<Self, HeapError> {
         budget.charge(bytes)?;
         Ok(Self {
             budget: Rc::clone(budget),
@@ -30,7 +30,19 @@ impl Charge {
         })
     }
 
-    fn shrink(&self, released: usize) {
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes.get()
+    }
+
+    pub(crate) fn reserve(&self, bytes: usize) -> Result<Self, HeapError> {
+        Self::new(&self.budget, bytes)
+    }
+
+    pub(crate) fn merge(&self, other: Self) {
+        self.bytes.set(self.bytes.get() + other.bytes.replace(0));
+    }
+
+    pub(crate) fn shrink(&self, released: usize) {
         self.bytes.set(self.bytes.get() - released);
         self.budget.release(released);
     }
@@ -149,6 +161,14 @@ impl<T> MoList<T> {
                 }
             }
         }
+    }
+
+    pub(crate) fn find_from(
+        &self,
+        start: usize,
+        mut predicate: impl FnMut(&T) -> bool,
+    ) -> Option<usize> {
+        find_from(self.root.as_deref()?, start, &mut predicate)
     }
 
     pub fn iter(&self) -> Iter<'_, T> {
@@ -315,6 +335,32 @@ impl<T: Clone> MoList<T> {
     }
 }
 
+fn find_from<T>(
+    node: &Node<T>,
+    start: usize,
+    predicate: &mut impl FnMut(&T) -> bool,
+) -> Option<usize> {
+    match &node.items {
+        Items::Leaf(items) => items
+            .iter()
+            .skip(start)
+            .position(predicate)
+            .map(|index| start + index),
+        Items::Branch(children) => {
+            let first = children.partition_point(|child| child.end <= start);
+            let mut before = first.checked_sub(1).map_or(0, |prev| children[prev].end);
+            for child in &children[first..] {
+                if let Some(index) = find_from(&child.node, start.saturating_sub(before), predicate)
+                {
+                    return Some(before + index);
+                }
+                before = child.end;
+            }
+            None
+        }
+    }
+}
+
 fn collapse_root<T>(root: &mut Link<T>) {
     while let Items::Branch(children) = &root.items {
         if children.len() != 1 {
@@ -441,11 +487,9 @@ fn edit_node<T: Clone>(
         if extra == 0 {
             return edit(node);
         }
-        let extra = Charge::new(&node.charge.budget, extra)?;
+        let extra = node.charge.reserve(extra)?;
         edit(node)?;
-        node.charge
-            .bytes
-            .set(node.charge.bytes.get() + extra.bytes.replace(0));
+        node.charge.merge(extra);
         return Ok(());
     }
     let charge = Charge::new(budget, link.charge.bytes.get() + extra)?;

@@ -354,7 +354,8 @@ fn finish<'f>(
             let keys: Vec<Value> = iter.by_ref().take(half).collect();
             let vals: Vec<Value> = iter.collect();
             for (k, v) in keys.into_iter().zip(vals) {
-                map.set(types, heap.hash_key(), k, v);
+                map.set(types, heap, k, v)
+                    .map_err(|_| InputResult::NoMemory)?;
             }
             heap.alloc_map(map).map_err(|_| InputResult::NoMemory)
         }
@@ -366,7 +367,8 @@ fn finish<'f>(
             }
             let mut set = MoSet::new(type_def.parameters[0]);
             for elem in cells {
-                set.add(types, heap.hash_key(), elem);
+                set.add(types, heap, elem)
+                    .map_err(|_| InputResult::NoMemory)?;
             }
             heap.alloc_set(set).map_err(|_| InputResult::NoMemory)
         }

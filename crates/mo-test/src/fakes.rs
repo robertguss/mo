@@ -363,7 +363,8 @@ impl FakeFactory<'_> {
                     let vv = heap
                         .alloc_text((*v).to_string())
                         .map_err(|_| InputResult::NoMemory)?;
-                    map.set(self.types, heap.hash_key(), kv, vv);
+                    map.set(self.types, heap, kv, vv)
+                        .map_err(|_| InputResult::NoMemory)?;
                 }
                 let mv = heap.alloc_map(map).map_err(|_| InputResult::NoMemory)?;
                 FakeCapInit::Env(mv)
