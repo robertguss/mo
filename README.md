@@ -4,7 +4,7 @@
 
 Mo is designed for a world where AI agents write a growing share of code, humans read and verify the logic, and services are inspected, diagnosed, and evolved while they run.
 
-> **Status: v0.8.5 (pre-release).** Mo is implemented in 100% pure safe Rust (`#![forbid(unsafe_code)]`, zero OpenSSL, zero system `libsqlite3`; desktop OS windowing and `mo install --app` are opt-in behind `--features experimental-gui`). The language, compiler, verifier, VM, testing engine, web framework, flight recorder, and live-upgrade runtime work end to end — see full documentation at [mo.robertguss.com](https://mo.robertguss.com). Contributions are not open yet—star or watch the repository to follow along.
+> **Mo v0.9.0 is a public beta.** The safe Rust toolchain targets Linux and Apple Silicon macOS. The standard library and documentation are embedded in the binary. Desktop windowing and `mo install --app` are available in builds with `experimental-gui`. Read the docs at [mo.robertguss.com](https://mo.robertguss.com) and send beta feedback through [GitHub Issues](https://github.com/robertguss/mo/issues).
 
 ---
 
@@ -17,7 +17,7 @@ I built Mo to bring four ideas together in one cohesive tool:
 - **Written by agents, verified by humans.** Inspired by Matz's philosophy of developer happiness, `.mo` files stay calm, concise, and unambiguous—a joy for humans to review and straightforward for agents to generate and fix.
 - **Rust's guarantees without Rust's friction.** Algebraic types, exhaustive pattern matching, explicit `Option`/`Result`, exact 128-bit `Decimal` arithmetic, and Perceus in-place memory reuse—with **no borrow checker** and **no GC pauses**.
 - **Security by construction.** Zero ambient authority. `main` declares every capability it needs, capabilities can only be narrowed (`within`, `read_only`, `allow_hosts`, `allow_programs`), and every capability has a deterministic in-memory fake for zero-I/O testing.
-- **A runtime built for operations.** Isolated per-request heaps, composable in-process `actor`s, durable MCP `service`s, live Unix-socket operator views, offline failure replay, structural & behavioral diffing (`mo diff`), and typed live upgrades.
+- **A runtime built for operations.** Isolated per-request heaps, composable in-process `actor`s, `durable actor`s served over MCP, live Unix-socket operator views, offline failure replay, structural & behavioral diffing (`mo diff`), and typed live upgrades.
 
 Read the full rationale and design decisions in **[Why Mo](docs/why-mo.md)**.
 
@@ -152,7 +152,7 @@ end
 | **Perceus memory reuse** | Pure value semantics compiled with whole-program borrow inference, precise reference counting, and in-place reuse (`RESET`/`REUSE`/`SET_FIELD`). | Fast, predictable performance with zero GC pauses and zero borrow-checker annotations. |
 | **Built-in abilities & exact math** | Compiler-derived `Equal`, `Order`, `Hash`, `Text`, and `Json` (lenient external `Json.decode[T]`, strict `api` input validation); 128-bit `Decimal`, checked 64-bit `Int`, `BigInt`, and `Date`. | Removes JSON/serialization boilerplate and prevents silent floating-point currency or integer-overflow bugs. |
 | **Web APIs, Actors & Arvo** | Multi-worker `api ... end` servers with automatic OpenAPI 3.1 + `/docs`, type-driven `auth`, exhaustive `status`, static mounts, background `job`s, composable `actor`s, and the pure-Mo **[Arvo](docs/arvo.md)** web framework (Inertia v2, sessions, CSRF, migrations, jobs). | One standalone binary replaces an HTTP server, OpenAPI generator, job runner, and in-memory state store—zero Node or Redis in production. |
-| **Durable services & live ops** | `service ... end` over MCP/HTTP with SQLite snapshot/log persistence, Unix-socket `--admin-socket` operator views, immutable `mo fetch`, offline `mo replay` & `mo query`, and typed live upgrades (`mo push`, `mo rehearse`). | Separates runtime self-healing from code deployment—agents diagnose failures offline and humans review diffs before live upgrades. |
+| **Durable services & live ops** | `durable actor Name ... end` bound to an `api` over MCP/HTTP, with SQLite snapshot and log persistence, Unix-socket `--admin-socket` operator views, immutable `mo fetch`, offline `mo replay` & `mo query`, and typed live upgrades (`mo push`, `mo rehearse`). | Separates runtime self-healing from code deployment—agents diagnose failures offline and humans review diffs before live upgrades. |
 | **Pure safe Rust & verified bytecode** | 18-crate `#![forbid(unsafe_code)]` Cargo workspace, zero OpenSSL, zero system `libsqlite3`, verified `MOBC` v0.4 bytecode, embedded `lib/` and docs, `mo emit` and `mo install`. | Memory-safe runtime by construction, portable standalone binaries, and bytecode verified before execution. |
 
 ---
@@ -177,8 +177,9 @@ Try it out:
 
 ```sh
 ./target/release/mo --version
-./target/release/mo guide                     # embedded build guide
-./target/release/mo guide --reference         # embedded Language Reference
+./target/release/mo guide
+./target/release/mo doc List.map
+./target/release/mo guide --reference
 ./target/release/mo run examples/greet.mo Ada
 ./target/release/mo test examples/account.mo
 ./target/release/mo test examples/arvo-starter/main.mo
@@ -191,7 +192,10 @@ Package any Mo CLI tool onto `$PATH` as pre-verified bytecode with `mo install`:
 moloc --help
 ```
 
-Set up syntax highlighting and format-on-save for **Zed** or **Cursor / VS Code** via [`editors/README.md`](editors/README.md).
+For VS Code or Cursor, run `sh editors/vscode/install.sh` and reload the editor.
+In Zed, open **Install Dev Extension** and select `editors/zed`. Both extensions
+start `mo lsp` with the installed binary. Setup and formatter settings are in the
+[editor guide](editors/README.md).
 
 ---
 
@@ -201,24 +205,25 @@ Set up syntax highlighting and format-on-save for **Zed** or **Cursor / VS Code*
 | --- | --- |
 | `mo check FILE` | Whole-program type, ability, capability, and exhaustiveness check (`--json`, `--emit=core`, `--emit=bytecode`, `--emit=symbols`). |
 | `mo run FILE [ARGS...]` | Run source (`.mo`) or bytecode (`.bc`) with `--root` and `--state-dir`. Use `mo run --sandbox FILE.mo` for source-only sandboxed runs (`--read-only`, `--allow-hosts`, `--timeout`, `--max-work`, `--json`). |
-| `mo test FILE` | Run `examples`, `promise`s (with non-vacuity checks and shrinking), `test`s, and automatic `service`/`actor` recovery checks (`--mutants`, `--only`, `--in`, `--list`, `--json`). |
+| `mo test FILE` | Run examples, promises, tests, and actor recovery checks. Add `--record DIR` to save private traces of failures and shrunk promise counterexamples. |
 | `mo format FILE...` | Canonical 100-column formatter (`--stdin` for editor integration). |
-| `mo fix FILE...` | Apply unambiguous single-fix compiler suggestions automatically. |
+| `mo fix FILE...` | Apply unambiguous compiler suggestions. Use `--dry-run --json` to inspect the proposed edits. |
 | `mo emit FILE -o OUT.bc` | Compile and write portable, verified `MOBC` v0.4 bytecode. Re-emit older bytecode from source. |
 | `mo install FILE` | Compile a `.mo` entry point to verified `.bc` and install an executable launcher onto `~/.local/bin` (`--app` requires `--features experimental-gui`). |
-| `mo serve FILE` | Serve a declarative `api` server (`--bind`, `--port`, `--workers`, `--watch`, `--data`, `--inspector`) or durable MCP `service` (`--port`, `--data`, `--admin-socket`). |
+| `mo serve FILE` | Serve HTTP and MCP endpoints declared in an `api`. Use `--data DIR` for durable actor state and `--admin-socket PATH` for local operator access. |
 | `mo diff [OLD] NEW` | Report capability authority, public/wire API, saved-state schema, and behavioral contract deltas against Git `HEAD` or `OLD`. |
 | `mo fetch` | Fetch a verified, mode-`0600` state or failure export (`.moex`) over `--admin-socket`. |
-| `mo push FILE` | Push a typed live upgrade (with optional migration) to a running `service` over `--admin-socket`. |
+| `mo push FILE` | Push a typed live upgrade (with optional migration) to a running durable actor over `--admin-socket`. |
 | `mo rehearse` | Rehearse a candidate upgrade and migration offline against an exported state snapshot. |
 | `mo history DIR` | Inspect a stopped service data directory (snapshots, log tail, retained failures). |
-| `mo replay FILE` | Replay a captured failure or `.motrace` offline with the exact inputs and budgets, and verify a candidate `--fix`. |
-| `mo rewind FILE.motrace` | Step deterministically through a recorded flight trace (`--step`, `--back`, `--watch-var`, `--inspect`, `--mcp`). |
+| `mo replay FILE` | Replay a retained actor failure or a flight recording offline. Verify a revision to a retained actor failure with `--fix`. Generate a redacted regression test from a flight recording with `--to-test`. |
+| `mo rewind FILE.motrace` | Seek through recorded VM instructions, inspect locals, and trace variable changes. Recordings made from source carry workspace modules for offline rewind. |
 | `mo query FILE FN` | Run a pure Mo query function against live service state, an exported `.moex` artifact, or a captured failure. |
 | `mo deps [--update]` | Fetch and lock git dependencies declared in `mo.toml` into `.mo/deps/` and `mo.lock`. |
-| `mo mcp` | Serve compiler intelligence (`mo_check`, `mo_symbols`, `mo_type_at`, `mo_references`, ...) over MCP stdio. |
-| `mo lsp` | Serve diagnostics, hover, definitions, references, formatting, and quick fixes over LSP stdio. |
-| `mo guide` | Print the embedded build guide, or the full Language Reference with `--reference`. |
+| `mo mcp` | Serve diagnostics, symbols, type queries, rename edits, and `mo_doc` over MCP stdio. |
+| `mo lsp` | Check open buffers over LSP stdio, including incomplete edits. Offer completion, signature help, symbols, rename, formatting, and quick fixes. |
+| `mo guide` | Print the quickstart. Use `mo guide operations` for the operator guide or `mo guide --reference` for the full reference. |
+| `mo doc [QUERY]` | Look up embedded library signatures and reference entries. Use `--list` to browse topics. |
 
 ---
 
@@ -229,8 +234,8 @@ Set up syntax highlighting and format-on-save for **Zed** or **Cursor / VS Code*
 - **[`packages/`](packages/arvo/README.md)** — First-party `mo.toml` packages, including the 12-module **[Arvo](docs/arvo.md)** web framework (`packages/arvo/`).
 - **[`examples/`](examples/README.md)** — Thirteen core sample programs plus the full-stack **[Arvo + Inertia v2 starter](examples/arvo-starter/README.md)**.
 - **[`tools/`](tools/README.md)** — Ten real CLI programs written in Mo, including `mox` (HTTP client), `moloc` (polyglot line counter), `moq` (JSON/CSV/SQLite slicer), `gh-sync`, `dev-pulse`, `work-etl`, `mo-harness` (confined coding-agent harness), `linkcheck`, `notioncopy`, and `tally`.
-- **[`services/`](services/README.md)** — Six services written in Mo: `mo-gateway` (LLM proxy & token budgeter), `mo-pocket` (backend-in-a-box), `mo-pulse` (error tracker & uptime monitor), `mo-pipe` (scheduled ETL daemon), `mo-vcr` (recording HTTPS chaos proxy), and `task-queue` (durable MCP service).
-- **[`editors/`](editors/README.md)** — Syntax highlighting, queries, and format-on-save extensions for **Zed** (Tree-sitter) and **Cursor / VS Code** (TextMate).
+- **[`services/`](services/README.md)** — Six services written in Mo: `mo-gateway` (LLM proxy & token budgeter), `mo-pocket` (backend-in-a-box), `mo-pulse` (error tracker & uptime monitor), `mo-pipe` (scheduled ETL daemon), `mo-vcr` (recording HTTPS chaos proxy), and `task-queue` (durable actor with an MCP API).
+- **[`editors/`](editors/README.md)** — Language server, syntax highlighting, and format-on-save extensions for **Zed** (Tree-sitter) and **Cursor / VS Code** (TextMate).
 - **[`formal/`](formal/README.md)** — Mo Core formalized in Lean 4 with mechanized type-safety, saved-state, and replay-verdict proofs, plus the `mocore` differential-testing oracle.
 - **[`grammar/`](grammar/README.md)** — Executable Bison LR(1) grammar verifying syntax unambiguity across the reference, standard library, examples, tools, and services.
 - **[`models/`](models/README.md)** — TLA+ models of immutable state export, failure capture, and atomic live upgrade swaps.

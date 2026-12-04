@@ -33,17 +33,31 @@ mkdir -p /tmp/mo-pocket-data
 mo serve services/mo-pocket/main.mo --port 8080 --data /tmp/mo-pocket-data
 ```
 
-Start the durable MCP `task-queue` service with a token and optional Unix admin socket:
+The task queue binds a `durable actor` to an `api` that serves MCP at `/mcp`.
+Set `QUEUE_TOKEN` before starting it. MCP requests use that value in the
+`Authorization: Bearer …` header. The optional Unix admin socket exposes local
+operator commands through filesystem permissions.
 
-The old `service` version's SQLite store cannot be opened by the new durable actor.
-Keep the original data directory and export its state with the previous Mo version
-before migrating. A new data directory starts an empty queue, not an imported one.
+Keep the original SQLite data directory and export its state with the Mo version
+that recorded it before migrating from the old `service` syntax. A new data directory
+starts an empty queue.
 
 ```sh
 mkdir -p /tmp/task-queue-data
-QUEUE_TOKEN="change-me" \
-  mo serve services/task-queue/main.mo \
-    --port 8000 \
-    --data /tmp/task-queue-data \
-    --admin-socket /tmp/task-queue-admin.sock
+export QUEUE_TOKEN="replace-with-your-token"
+mo serve services/task-queue/main.mo \
+  --port 8000 \
+  --data /tmp/task-queue-data \
+  --admin-socket /tmp/task-queue-admin.sock
+```
+
+List the queue tools from another shell with the same `QUEUE_TOKEN` value.
+
+```sh
+curl http://127.0.0.1:8000/mcp \
+  -H "Authorization: Bearer $QUEUE_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -H 'MCP-Protocol-Version: 2025-06-18' \
+  --data '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
 ```

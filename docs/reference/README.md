@@ -1,4 +1,4 @@
-# Mo Language Reference, v0.8.5
+# Mo Language Reference, v0.9.0
 
 **Version 0.1, approved on 12 October 2026.** This is core Mo, the language that later
 versions build services, live upgrades and approved intent on. It is written to
@@ -1931,8 +1931,9 @@ and `Sqlite`, unless `--state-dir` names another folder for `Sqlite`.
 fail-closed capability and OS limits. It does not take `--record`,
 `--state-dir` or `--inspect-socket`.
 `mo test FILE` checks its examples,
-promises and tests. `mo diff [OLD] NEW` compares `NEW` against `OLD`, or against
-Git `HEAD` when `OLD` is omitted: it reports authority changes (capability
+promises and tests. `mo test --record DIR FILE` writes a private `.motrace`
+for each failing test and shrunk promise counterexample. `mo diff [OLD] NEW`
+compares `NEW` against `OLD`, or against Git `HEAD` when `OLD` is omitted. It reports authority changes (capability
 parameters and literal `within`, `read_only`, `allow_hosts` and `allow_programs` narrowings),
 exposed signature, `api` route, `mcp` endpoint and `cors`, and actor call changes, state schema changes, and runs
 `OLD`'s promises, actor promises and examples against `NEW`, exiting 1 when
@@ -1964,8 +1965,8 @@ run on the same host, saves an export of the state or of one retained failure
 over the admin socket to a new private file. `mo format` and `mo fix` rewrite the files they are given, and `mo format --stdin` formats standard input to standard output. `mo deps [--update]` fetches and locks git dependencies (including SemVer MVS `version` requirements and `subdir` monorepo subpackages) into `.mo/deps` and `mo.lock` (section 10.3), `mo mcp` runs the stdio MCP tool server for coding agents, and `mo lsp` runs the stdio Language Server Protocol server for editors.
 `mo guide` needs no file. It prints a short guide for agents writing Mo,
 matched to the installed version: how to work with the `mo` command, a small
-complete program with its tests, and when a task is done. `mo guide
---reference` prints this reference.
+complete program with its tests, and when a task is done. `mo guide operations`
+prints the operational guide. `mo guide --reference` prints this reference.
 `mo` exits with status 0 when everything passed, 1 when the program has errors
 or an example, promise, test or recovery check fails, and 2 for a mistake in
 the command itself. Once the program runs, `mo run` exits with the program's own status
@@ -2022,8 +2023,12 @@ failure, and the `mo` that replays it the one that recorded it. `--fix
 REVISED` then runs the handler of the same name in the program `REVISED` on
 the same inputs, and its verdict is `verified` only when the original failure
 reproduced and the revision succeeded. `mo replay FILE.motrace [--fix REVISED] [--to-test]`
-replays any recorded flight trace with zero I/O or synthesizes a redacted zero-I/O
-regression test, `mo rewind FILE.motrace [--step N] [--back N] [--watch-var VAR] [--inspect PATH] [--mcp]` steps deterministically through a `.motrace` flight trace, and `mo rehearse --artifact ARTIFACT --old-bundle OLD --candidate CANDIDATE [--actor NAME]` validates a candidate upgrade offline against an exported state artifact. `mo query FILE FUNCTION` runs a
+replays a recorded main call, API request, or test failure offline or synthesizes a redacted
+regression test. `mo rewind FILE.motrace [--step N] [--back N] [--watch-var VAR] [--inspect PATH] [--mcp]`
+steps through a flight trace. Version 2 recordings made from Mo source include the loaded
+workspace modules. Version 1 recordings use the source files at their recorded paths.
+`mo rehearse --artifact ARTIFACT --old-bundle OLD --candidate CANDIDATE [--actor NAME]`
+validates a candidate upgrade offline against an exported state artifact. `mo query FILE FUNCTION` runs a
 function of the program over an exported or live state (`--export ARTIFACT` or
 `--admin-socket PATH`, with `--actor NAME` when multiple durable actors exist) or over a retained failure's inputs (`--failure ID` with
 `--data DIR`, `--export ARTIFACT` or `--admin-socket PATH`). The function takes

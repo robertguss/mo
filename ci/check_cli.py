@@ -273,7 +273,7 @@ def check(binary):
                              capture_output=True, timeout=30)
     assert fmt_bad.returncode == 1 and not fmt_bad.stdout and b"<stdin>" in fmt_bad.stderr, fmt_bad
     for version in ("--version", "-V"):
-        assert run(binary, [version], 0).stdout == b"mo 0.8.5\n"
+        assert run(binary, [version], 0).stdout == b"mo 0.9.0\n"
     for help_flag in ("--help", "-h"):
         top_help = run(binary, [help_flag], 0)
         assert not top_help.stderr and b"usage: mo <command>" in top_help.stdout, top_help
