@@ -2,7 +2,11 @@
 
 Thanks for your interest in Mo.
 
-Mo is currently at **v0.3.0** (pre-release) and is not yet accepting external pull requests while the language and runtime stabilize through daily use. Watch or star the repository—or open an issue to report a bug or share feedback—to follow along.
+Mo v0.9.0 is a public beta. Use [GitHub Issues](https://github.com/robertguss/mo/issues)
+for bugs and feedback. Include the output of `mo --version`, your operating system,
+and a small program or command that reproduces the behavior.
+
+External pull requests are paused while the language and runtime stabilize.
 
 If you are building locally to explore the toolchain:
 

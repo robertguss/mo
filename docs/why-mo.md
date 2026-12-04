@@ -31,7 +31,7 @@ Mo doesn't try to be novel for novelty's sake. It combines proven ideas from fiv
 
 | Influence | What Mo takes from it | How Mo adapts it |
 | --- | --- | --- |
-| **Elixir & the BEAM** | Share-nothing per-process heaps, supervision, fault containment ("let it crash"), actors, live introspection, and hot code loading. | Mo pairs concurrent HTTP `api` servers with stateful in-process `actor`s and durable MCP `service`s inside one standalone binary—with static typing, deterministic instruction/memory budgets, and verified bytecode. |
+| **Elixir & the BEAM** | Share-nothing per-process heaps, supervision, fault containment ("let it crash"), actors, live introspection, and hot code loading. | Mo pairs concurrent HTTP `api` servers with stateful in-process `actor`s and `durable actor`s exposed through authenticated MCP endpoints inside one standalone binary—with static typing, deterministic instruction/memory budgets, and verified bytecode. |
 | **Rust** | Algebraic data types (`struct`, `enum`), exhaustive matching, `Option`/`Result` error handling, explicitness, single-binary tooling, and memory safety. | Mo gives user code those guarantees without lifetimes or a borrow checker, while the toolchain itself is written in `#![forbid(unsafe_code)]` Rust. |
 | **Koka & Perceus** | Pure value semantics compiled with whole-program borrow inference, precise reference counting, and opportunistic in-place memory reuse. | Writing clean value updates (`after.balance -= amount`, `items = items.append(x)`) reuses uniquely owned memory in place (`RESET`/`REUSE`/`SET_FIELD`) with zero GC pauses. |
 | **Elm** | Helpful, single-cause compiler diagnostics written in plain language, and a small, disciplined language surface. | Every Mo error has a stable `E####` code, exact source span, rule citation, and structured `--json` output; single-fix diagnostics can be applied automatically with `mo fix`. |
@@ -58,17 +58,17 @@ On top of those five influences, Mo's internal core language (**Mo Core**) is fo
 ### 2. Compiler diagnostics built for fast repair loops
 
 - **Stable `E####` codes and `--json` output.** Every diagnostic identifies its exact byte/line/column span, cites the Language Reference rule, reports errors in source order without cascading noise, and includes machine-applicable text edits when there is a single unambiguous fix (`mo fix`).
-- **Sub-100ms whole-program checks.** Fast feedback loops matter enormously for both humans and agents; `mo check` checks a full program in milliseconds.
-- **Self-documenting binary (`mo guide`).** The Language Reference (`mo guide --reference`) and operational guide (`mo guide`) are embedded directly inside the `mo` binary, so any agent or developer with the binary has the exact specification for that build offline.
+- **Editor feedback on incomplete code.** `mo lsp` and `mo mcp` reuse workspace analysis across edits. Editors can offer completion and signature help while a buffer has errors. MCP clients can request symbols and rename edits. See the [VS Code and Zed setup](../editors/README.md).
+- **Embedded help.** `mo guide` is a short introduction for the installed build. `mo doc Task.all` looks up a signature and reference text on demand. The same binary serves `mo_doc` over MCP and carries the longer `mo guide operations` and `mo guide --reference` documents.
 
 ### 3. Specifications live inside the language
 
-Tests hidden in separate directories drift from the code they describe. Mo puts executable intent right at the top of a function, `actor`, or `service`:
+Tests hidden in separate directories drift from the code they describe. Mo puts executable intent right at the top of a function or actor.
 
 - **`examples`** check concrete input/output cases right next to the signature.
-- **`promise`** blocks state universal invariants (including `implies`) over inputs and `result` (or `before`/`after` state and `now` on `actor`s and `service`s). `mo test` generates deterministic typed inputs, shrinks failing counterexamples (including builder-sequence shrinking for opaque types), and **automatically rejects vacuous promises** (tautologies or `a implies b` rules whose antecedent is never true).
+- **`promise`** blocks state universal invariants (including `implies`) over inputs and `result` (or `before`/`after` state and `now` on actors). `mo test` generates deterministic typed inputs, shrinks failing counterexamples (including builder-sequence shrinking for opaque types), and **automatically rejects vacuous promises** (tautologies or `a implies b` rules whose antecedent is never true).
 - **`test`** blocks exercise multi-step workflows, capability interactions, HTTP routes, and service simulations.
-- **Automatic crash-recovery checks.** For every `service` and `actor`, `mo test` automatically synthesizes sequences of calls, clock advances, crashes, and restarts—verifying that persisted state recovers identically without the author writing a single recovery test.
+- **Automatic crash-recovery checks.** For every actor, `mo test` automatically synthesizes sequences of calls, clock advances, crashes, and restarts—verifying that persisted state recovers identically without the author writing a single recovery test.
 - **Opt-in mutation auditing (`mo test --mutants`).** Plain `mo test` runs checks fast with zero ceremony. When auditing test thoroughness, `--mutants` mutates comparisons, booleans, arithmetic, and constants to reveal untested branches (`E1439`).
 - **Structural and behavioral diffs (`mo diff`).** Comparing a candidate program against Git `HEAD` (or an older file), `mo diff` reports four architectural deltas: capability authority changes (including narrowings), exposed/wire API changes, persistent state schema changes, and a **behavioral contract check** that runs the *old* program's compiled `promise`s and `examples` directly against the *new* implementation—catching silent semantic regressions even when private helpers are refactored.
 
@@ -109,24 +109,29 @@ Real-world backend and data-wrangling code suffers constantly from floating-poin
 - **Compiler-derived abilities** (`Equal`, `Order`, `Hash`, `Text`, `Json`) work automatically on `struct`s and `enum`s with no derive-macro ceremony.
 - **Pragmatic `Json` decoding:** `Json.decode[T]` ignores unknown extra object fields by default—making it effortless to decode wide third-party REST payloads into small Mo structs—while incoming `api` request bodies use `Json.decode_strict[T]` to reject typos with structured `422` errors. Types can override `to_json`/`from_json` when custom wire formats are needed.
 
-### 7. Separate constructs for separate physics: `api`, `actor`, and `service`
+### 7. HTTP APIs, actors, and durable state
 
-Rather than forcing every workload through one abstraction, Mo gives three distinct runtime shapes their own first-class syntax:
+Mo programs compose HTTP APIs and actors in one runtime.
 
 - **`api ... end`** — Concurrent, multi-worker HTTP/1.1 REST and full-stack web servers. Each HTTP request runs in its own isolated VM process and heap. Route parameters, query strings, strict JSON bodies, `scope` prefixes, confined `static` asset mounts (`ETag`/`304`), type-driven `auth` principals (`Principal` vs. `Option(Principal)`), background `job`s, and exhaustive `status` error mappings are all checked statically at `mo check` time—and `/openapi.json` plus interactive `/docs` are generated automatically. `ApiTest.send` tests routes end-to-end in memory with zero sockets.
 - **`actor Name ... end`** — Composable, in-process BEAM-style state machines with private state, serialized message handlers, periodic `every` timers, and machine-checked `promise` invariants. An `api` server can hold `actor` capabilities (such as rate limiters, SSE hubs, token budgeters, or batch writers) inside the same binary—eliminating external Redis/Celery infrastructure for many workloads.
-- **`service ... end`** — Durable, single-writer stateful services exposed over authenticated MCP/HTTP with SQLite snapshot + recovery-log persistence, crash supervision, live operator introspection, failure capture, offline replay, and typed live upgrades.
+- **`durable actor Name ... end`.** Persist a single writer’s state in SQLite snapshots and recovery logs. Bind the actor to an `api` to expose its calls over HTTP or MCP, with crash supervision, failure capture, and live upgrades.
 
 On top of `api` + `Sqlite` + `Crypto` + `actor`, the pure-Mo **[Arvo](arvo.md)** web framework (`packages/arvo/`) provides sessions, CSRF, flash messages, form/multipart parsing, changesets, SQLite migrations, audit logs, durable background jobs, and Inertia v2 integration—all compiled into one standalone binary.
 
 ### 8. Operating living software safely
+
+`mo test --record DIR` saves failing tests and shrunk promise counterexamples in private flight
+recordings. `mo rewind` can inspect the call stack and local values from the recording.
+For a recording made from Mo source, the loaded workspace sources are available after the
+original files move. `mo replay --to-test` can generate a regression test.
 
 Mo draws a hard security line between **runtime self-healing** and **code changes**:
 
 - **Self-healing happens at the process boundary.** A crashing handler or runaway request hits its instruction or memory budget, aborts its isolated process, rolls back uncommitted state, captures a bounded failure record, and leaves the server running.
 - **No unattended LLM live deploys.** Mo deliberately avoids wiring untrusted crash payloads directly to autonomous production deployment (preventing crash → prompt-injection → RCE chains). Instead, an agent diagnoses and verifies a fix offline via `mo replay --failure ID --fix` and `mo diff`, and a human approves deployment.
 - **Control-plane isolation.** Public HTTP listeners serve only application routes. Operator inspection (`mo-overview`, `mo-state`, `mo-mailbox`, `mo-timers`, `mo-memory`, `mo-supervisor`, `mo-log`, `mo-export`, `mo-failures`), `mo fetch`, `mo query`, and `mo push` live upgrades run over an opt-in local Unix domain socket (`--admin-socket`, mode `0600`) protected by OS filesystem permissions.
-- **Typed live upgrades (`mo push` & `mo rehearse`).** Upgrading a running `service` verifies state schema compatibility, runs typed pure migrations in a confined compiler child, rehearses offline against exported state snapshots (`mo rehearse`), and swaps atomically at a message boundary with full crash recovery.
+- **Typed live upgrades (`mo push` & `mo rehearse`).** Upgrading a running durable actor verifies state schema compatibility, runs typed pure migrations in a confined compiler child, rehearses offline against exported state snapshots (`mo rehearse`), and swaps atomically at a message boundary with full crash recovery.
 
 ### 9. Pure safe Rust, verified bytecode, and formal core
 

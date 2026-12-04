@@ -1366,7 +1366,7 @@ dependencies = [
 
 [[package]]
 name = "mo-base"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "mo-def",
  "mo-prim",
@@ -1375,14 +1375,14 @@ dependencies = [
 
 [[package]]
 name = "mo-bytecode"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "mo-def",
 ]
 
 [[package]]
 name = "mo-check"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "mo-base",
  "mo-def",
@@ -1394,7 +1394,7 @@ dependencies = [
 
 [[package]]
 name = "mo-cli"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "mo-base",
  "mo-bytecode",
@@ -1420,7 +1420,7 @@ dependencies = [
 
 [[package]]
 name = "mo-codegen"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "mo-base",
  "mo-bytecode",
@@ -1433,7 +1433,7 @@ dependencies = [
 
 [[package]]
 name = "mo-core"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "mo-base",
  "mo-def",
@@ -1442,11 +1442,11 @@ dependencies = [
 
 [[package]]
 name = "mo-def"
-version = "0.8.5"
+version = "0.9.0"
 
 [[package]]
 name = "mo-fe"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "mo-base",
  "mo-bytecode",
@@ -1464,7 +1464,7 @@ dependencies = [
 
 [[package]]
 name = "mo-gui"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "arboard",
  "cosmic-text",
@@ -1476,7 +1476,7 @@ dependencies = [
 
 [[package]]
 name = "mo-heap"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "getrandom 0.4.3",
  "mo-bytecode",
@@ -1485,7 +1485,7 @@ dependencies = [
 
 [[package]]
 name = "mo-host"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "getrandom 0.4.3",
  "landlock",
@@ -1510,7 +1510,7 @@ dependencies = [
 
 [[package]]
 name = "mo-lower"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "mo-base",
  "mo-bytecode",
@@ -1526,7 +1526,7 @@ dependencies = [
 
 [[package]]
 name = "mo-prim"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "aes-gcm",
  "blake3",
@@ -1548,7 +1548,7 @@ dependencies = [
 
 [[package]]
 name = "mo-service"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "getrandom 0.4.3",
  "mo-base",
@@ -1577,7 +1577,7 @@ dependencies = [
 
 [[package]]
 name = "mo-syntax"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "mo-base",
  "mo-def",
@@ -1587,7 +1587,7 @@ dependencies = [
 
 [[package]]
 name = "mo-test"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "mo-base",
  "mo-bytecode",
@@ -1606,7 +1606,7 @@ dependencies = [
 
 [[package]]
 name = "mo-upgrade"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "getrandom 0.4.3",
  "mo-base",
@@ -1628,7 +1628,7 @@ dependencies = [
 
 [[package]]
 name = "mo-vm"
-version = "0.8.5"
+version = "0.9.0"
 dependencies = [
  "mo-bytecode",
  "mo-def",
