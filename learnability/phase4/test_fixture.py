@@ -69,11 +69,11 @@ class Rendering(unittest.TestCase):
                 f'  assert page.jobs.get({i}).map(fn(job) job.payload.char_count end) == '
                 f'Some({len(text)})' for i, text in enumerate(expected))
             (copy / 'escapes.mo').write_text(
-                'module Escapes\nuse Main{JobFilter}\nuse FixtureSteps\n\n'
+                'module Escapes\nuse Main{TaskQueue, JobFilter}\nuse FixtureSteps\n\n'
                 't0 = Time.parse("2026-01-01T00:00:00Z") or stop "time"\n\n'
                 'test "payloads are sent as written"\n'
-                '  sim = Simulation.start(Main, t0)\n  FixtureSteps.replay(sim)\n'
-                '  assert Simulation.send(sim, Main.list, AllJobs, 0, 10) is Ok(Ok(page))\n'
+                '  sim = Actor.start_at(TaskQueue, t0)\n  FixtureSteps.replay(sim, fn(_) Unit end)\n'
+                '  assert sim.list(AllJobs, 0, 10) is Ok(page)\n'
                 f'{checks}\n'
                 '  assert page.jobs.first.map(fn(job) job.payload.contains?("\\#{not code}") '
                 'end) == Some(true)\nend\n')

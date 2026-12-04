@@ -5,6 +5,7 @@
 ##   mo run tools/moq/main.mo sql QUERY [--table NAME] [--csv] [--format table|json|csv] [--file PATH]
 module Main
 use Json
+use Ndjson
 
 enum InputFormat
   AutoJson
@@ -158,16 +159,14 @@ fn parse_json_or_ndjson(raw: Text) : Result(List(Json), MoqError)
   return Ok([]) if trimmed.empty?
   case Json.parse(trimmed)
     Ok(doc): Ok([doc])
-    Error(_):
-      var docs = []
-      for (idx, line) in trimmed.lines.enumerate
-        continue if line.trim.empty?
-        doc = try Json.parse(line).map_error(
-          fn(e) ParseFailed(message: "line #{idx + 1}: #{e.line}:#{e.column} #{e.problem}") end
+    Error(_): Ndjson.parse(trimmed).map_error(fn(problem)
+      case problem
+        Ndjson.Syntax(line: line, error: e): ParseFailed(
+          message: "line #{line}: #{e.line}:#{e.column} #{e.problem}"
         )
-        docs = docs.append(doc)
+        Ndjson.Decode(line: line, error: e): ParseFailed(message: "line #{line}: #{e}")
       end
-      Ok(docs)
+    end)
   end
 end
 

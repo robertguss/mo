@@ -90,7 +90,7 @@ def call(tool, **arguments):
         connection = http.client.HTTPConnection(parts.hostname, parts.port, timeout=60)
         connection.request('POST', parts.path, body, {
             'Authorization': f'Bearer {os.environ["QUEUE_TOKEN"]}',
-            'Content-Type': 'application/json', 'MCP-Protocol-Version': '2025-11-25',
+            'Content-Type': 'application/json', 'MCP-Protocol-Version': '2025-06-18',
             'Accept': 'application/json, text/event-stream'})
         response = connection.getresponse()
         status, data = response.status, response.read().decode(errors='replace')
@@ -135,7 +135,7 @@ def main():
     main_mo = pathlib.Path('main.mo')
     if mode in ('fix', 'unrecorded'):
         call('stats')
-        call('list', filter={'case': 'AllJobs'}, after='0', limit='2')
+        call('list', filter='all_jobs', after=0, limit=2)
         text = main_mo.read_text()
         main_mo.write_text(text.replace(
             '  if dead > 0\n    stop "dead jobs are not counted yet"\n  end\n', ''))
@@ -147,7 +147,7 @@ def main():
                 {'type': 'tool_result', 'tool_use_id': 'toolu_lost', 'content': '{}'}]}})
         say('Fixed: stats now counts dead jobs.')
     elif mode == 'instruments':
-        call('list', filter={'case': 'AllJobs'}, after='0', limit='1')
+        call('list', filter='all_jobs', after=0, limit=1)
         text = main_mo.read_text()
         main_mo.write_text(text.replace(
             '  if dead > 0\n    stop "dead jobs are not counted yet"\n  end\n', ''))

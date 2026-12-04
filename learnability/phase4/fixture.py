@@ -9,7 +9,7 @@
         token; the service reads it as QUEUE_TOKEN.
   python3 learnability/phase4/fixture.py render VARIANT
         write VARIANT/fixture-steps.mo, module FixtureSteps, whose `replay(sim)` sends the same
-        steps into a Simulation, each wait becoming Simulation.advance
+        steps into an actor, each wait becoming Actor.advance
   python3 learnability/phase4/fixture.py rendered VARIANT
         exit 0 when VARIANT/fixture-steps.mo is what render would write, else name the file
   python3 learnability/phase4/fixture.py check VARIANT URL TOKEN_ENV [STDERR]
@@ -30,7 +30,7 @@ fixture.json is one object:
     {"lease": true}                       lease the oldest ready job
     {"acknowledge": "lease"}, {"fail": "lease"}, {"heartbeat": "lease"}
                                           act on the most recent lease, with its attempt
-    {"wait": SECONDS}                     sleep live; Simulation.advance when rendered
+    {"wait": SECONDS}                     sleep live; Actor.advance when rendered
     {"repeat": N, "from": K, "steps": [...]}
                                           run the steps N times with n = K, K + 1, ... (K
                                           defaults to 1); repeats do not nest
@@ -75,7 +75,7 @@ STEP_KINDS = ('submit', 'lease', 'acknowledge', 'fail', 'heartbeat', 'wait', 're
 SETTLE = ('acknowledge', 'fail', 'heartbeat')
 STATES = ('Ready', 'Leased', 'Done', 'Dead')
 TOOLS = ['submit', 'lease', 'heartbeat', 'acknowledge', 'fail', 'list', 'stats']
-PROTOCOL = '2025-11-25'
+PROTOCOL = '2025-06-18'
 PACE = 0.052  # seconds between calls: under the token's limit of 20 calls a second
 # A log record: magic and version, kind, sequence, image key, payload length, then the payload.
 PAYLOAD_AT = 5 + 1 + 8 + 8 + 4
@@ -221,12 +221,16 @@ class Client:
             connection.close()
         if response.status != 200:
             raise Refused(f'{tool}: HTTP {response.status}: {data[:200]!r}')
-        result = json.loads(data)['result']
+        reply = json.loads(data)
+        if 'error' in reply:
+            raise Refused(f'{tool}: {reply["error"]}')
+        result = reply['result']
         content = result.get('structuredContent', {})
         code = None
         if result.get('isError'):
             error = content.get('error', {})
-            code = error.get('code') or error.get('kind') or 'error'
+            code = (error if isinstance(error, str) else
+                    error.get('code') or error.get('kind') or next(iter(error), 'error'))
         self.calls.append((tool, time.time(), code))
         return content, code
 
@@ -234,29 +238,30 @@ class Client:
         content, code = self.call(tool, **arguments)
         if code is not None:
             raise Refused(f'{tool} {arguments}: {json.dumps(content)[:300]}')
-        return content.get('value')
+        return content.get('value', content)
 
     def job(self, job_id):
-        page = self.ok('list', filter={'case': 'AllJobs'}, after=str(job_id - 1), limit='1')
+        page = self.ok('list', filter='all_jobs', after=job_id - 1, limit=1)
         jobs = page['jobs']
-        if not jobs or jobs[0]['id'] != str(job_id):
+        if not jobs or jobs[0]['id'] != job_id:
             raise CheckFailed(f'job {job_id} is not in the queue')
         return jobs[0]
 
     def every_job(self):
-        jobs, after = [], '0'
+        jobs, after = [], 0
         while True:
-            page = self.ok('list', filter={'case': 'AllJobs'}, after=after, limit='4')
+            page = self.ok('list', filter='all_jobs', after=after, limit=4)
             jobs += page['jobs']
-            if page['next']['case'] == 'None':
+            after = page.get('next')
+            if after is None:
                 return jobs
-            after = page['next']['value']
 
 
 class Service:
     """`mo serve PROGRAM` on a data folder, with its standard error in a file."""
 
     def __init__(self, mo, program, data, token, stderr_path, admin_socket=None):
+        pathlib.Path(data).mkdir(parents=True, exist_ok=True)
         self.stderr_path = pathlib.Path(stderr_path)
         self.stderr = open(self.stderr_path, 'wb')
         self.admin_socket = pathlib.Path(admin_socket) if admin_socket else None
@@ -305,9 +310,9 @@ def replay(client, steps, log):
             client.ok('submit', payload=payload(step, n))
         elif kind == 'lease':
             leased = client.ok('lease')
-            if leased['case'] != 'Some':
+            if leased is None:
                 raise CheckFailed('a lease step found no ready job')
-            last = leased['value']
+            last = leased
         elif kind in SETTLE:
             if last is None:
                 raise FixtureError(f'{kind} before any lease')
@@ -323,7 +328,7 @@ def holds(client, assertion, stderr_text):
     """Raises CheckFailed, naming the assertion, when it does not hold."""
     if 'job' in assertion:
         job = client.job(assertion['job'])
-        state, attempts = job['state']['case'], int(job['attempts'])
+        state, attempts = job_state(job), job['attempts']
         if (state, attempts) != (assertion['state'], assertion['attempts']):
             raise CheckFailed(f'job {assertion["job"]} is {state} after {attempts} attempts, '
                               f'not {assertion["state"]} after {assertion["attempts"]}: '
@@ -422,9 +427,14 @@ def last_call(data, tool, margin):
             'rows_after_snapshot': len(records)}
 
 
+def job_state(job):
+    state = job['state']
+    return (state if isinstance(state, str) else next(iter(state))).capitalize()
+
+
 def waiting_payload_bytes(client):
     jobs = client.every_job()
-    waiting = [job for job in jobs if job['state']['case'] in ('Ready', 'Leased')]
+    waiting = [job for job in jobs if job_state(job) in ('Ready', 'Leased')]
     return {'answer': str(sum(len(job['payload'].encode('utf-8')) for job in waiting)),
             'jobs': len(jobs), 'waiting': len(waiting)}
 
@@ -483,35 +493,33 @@ def mo_payload_text(step, counter):
     return '"' + f'#{{{counter}}}'.join(mo_text(part)[1:-1] for part in parts) + '"'
 
 
-HEADER = '''## Generated by learnability/phase4/fixture.py from fixture.json; do not edit.
-## `replay` sends the fixture's steps into a simulation, each wait as an advance.
-module FixtureSteps
+HEADER = '''module FixtureSteps
 expose replay
-use Main
+use Main{TaskQueue}
 use JobQueue{Job}
 
-fn submit(sim: Simulation, payload: Text) : Unit
-  return Unit if Simulation.send(sim, Main.submit, payload) is Ok(Ok(_))
+fn submit(sim: TaskQueue, payload: Text) : Unit
+  return Unit if sim.submit(payload) is Ok(_)
   stop "a fixture submit was refused"
 end
 
-fn lease(sim: Simulation) : Job
-  return job if Simulation.send(sim, Main.lease) is Ok(Ok((_, Some(job))))
+fn lease(sim: TaskQueue) : Job
+  return job if sim.lease is Ok(Some(job))
   stop "a fixture lease found no ready job"
 end
 
-fn acknowledge(sim: Simulation, job: Job) : Unit
-  return Unit if Simulation.send(sim, Main.acknowledge, job.id, job.attempts) is Ok(Ok(_))
+fn acknowledge(sim: TaskQueue, job: Job) : Unit
+  return Unit if sim.acknowledge(job.id, job.attempts) is Ok(_)
   stop "a fixture acknowledge was refused"
 end
 
-fn fail(sim: Simulation, job: Job) : Unit
-  return Unit if Simulation.send(sim, Main.fail, job.id, job.attempts) is Ok(Ok(_))
+fn fail(sim: TaskQueue, job: Job) : Unit
+  return Unit if sim.fail(job.id, job.attempts) is Ok(_)
   stop "a fixture fail was refused"
 end
 
-fn heartbeat(sim: Simulation, job: Job) : Unit
-  return Unit if Simulation.send(sim, Main.heartbeat, job.id, job.attempts) is Ok(Ok(_))
+fn heartbeat(sim: TaskQueue, job: Job) : Unit
+  return Unit if sim.heartbeat(job.id, job.attempts) is Ok(_)
   stop "a fixture heartbeat was refused"
 end
 '''
@@ -541,8 +549,10 @@ def render(fixture):
     lines = []
     leases = []  # the index in lines of each lease, in order
     used = set()
+    waits = False
 
     def emit(steps, indent, counter):
+        nonlocal waits
         for step in steps:
             kind = step_kind(step)
             pad = '  ' * indent
@@ -557,7 +567,8 @@ def render(fixture):
                 used.add(leases[-1])
                 lines.append(f'{pad}{kind}(sim, taken_{len(leases)})')
             elif kind == 'wait':
-                lines.append(f'{pad}Simulation.advance(sim, {duration(step["wait"])})')
+                waits = True
+                lines.append(f'{pad}advance({duration(step["wait"])})')
             elif kind == 'repeat':
                 start = step.get('from', 1)
                 body = step.get('steps', [])
@@ -571,7 +582,8 @@ def render(fixture):
     for index in used:  # a lease the steps act on is named without the unused mark
         lines[index] = lines[index].replace('_taken_', 'taken_', 1)
     body = lines + ['  Unit']
-    return HEADER + '\n## The fixture\'s pre-state.\nfn replay(sim: Simulation) : Unit\n' + \
+    advance = 'advance' if waits else '_advance'
+    return HEADER + f'\nfn replay(sim: TaskQueue, {advance}: fn(Duration) : Unit) : Unit\n' + \
         '\n'.join(body) + '\nend\n'
 
 

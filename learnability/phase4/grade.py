@@ -140,14 +140,13 @@ def kept(variant_text, session_text):
     return at == len(want)
 
 
-def service_block(text):
-    """main.mo's service declaration, from its `service` line to the `end` that closes it."""
+def interface_blocks(text):
     lines = [line.rstrip() for line in text.splitlines()]
-    if 'service' not in lines:
-        return None
-    start = lines.index('service')
-    end = lines.index('end', start) if 'end' in lines[start:] else len(lines)
-    return lines[start:end + 1]
+    starts = (n for n, line in enumerate(lines)
+              if line == 'api'
+              or line.startswith(('actor ', 'durable actor ')))
+    return [lines[start:lines.index('end', start) + 1] if 'end' in lines[start:]
+            else lines[start:] for start in starts]
 
 
 def prepared(variant, folder, work):
@@ -171,9 +170,9 @@ def prepared(variant, folder, work):
     session_main = work / 'main.mo'
     if not session_main.is_file():
         problems.append('main.mo is missing')
-    elif service_block(session_main.read_text(errors='replace')) != \
-            service_block((variant / 'main.mo').read_text()):
-        problems.append("main.mo's service declaration differs from the variant's")
+    elif interface_blocks(session_main.read_text(errors='replace')) != \
+            interface_blocks((variant / 'main.mo').read_text()):
+        problems.append("main.mo's actor or API declaration differs from the variant's")
     return notes, problems
 
 

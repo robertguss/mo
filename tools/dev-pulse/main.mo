@@ -5,8 +5,12 @@
 ##   mo run tools/dev-pulse/main.mo fetch [--db PATH]
 ##   mo run tools/dev-pulse/main.mo top [--db PATH] [--query WORD] [--limit N]
 module Main
+use Cli
+use Csv
 use Http
 use Json
+use Path
+use Task
 
 default_db = "dev-pulse.sqlite"
 hn_url = "https://hn.algolia.com/api/v1/search?tags=front_page"
@@ -79,6 +83,7 @@ struct TrendRow
 end
 
 enum PulseCommand
+  Help(message: Text)
   Fetch(db_path: Text)
   Top(db_path: Text, query: Option(Text), limit: Int)
 end
@@ -166,32 +171,45 @@ fn trend_score(points: Int, comments: Int, source_count: Int) : Int
   p.saturating_add(c.saturating_mul(2)).saturating_add(bonus)
 end
 
-fn parse_top_flags(rest: List(Text), db_path: Text, query: Option(Text), limit: Int) : Result(
-  PulseCommand,
-  PulseError
-)
-  case rest
-    []: Ok(Top(db_path: db_path, query: query, limit: limit))
-    ["--db", p, ..tail] if not p.empty?: parse_top_flags(tail, p, query, limit)
-    ["--query", q, ..tail] if not q.empty?: parse_top_flags(tail, db_path, Some(q), limit)
-    ["--limit", raw, ..tail]:
-      n = try raw.to_int.or_fail(Usage(message: "--limit expects an integer"))
-      return Error(Usage(message: "--limit must be between 1 and 100")) if n < 1 or n > 100
-      parse_top_flags(tail, db_path, query, n)
-    _: Error(Usage(message: "usage: dev-pulse top [--db PATH] [--query WORD] [--limit N]"))
-  end
-end
-
 fn parse_cli(args: List(Text)) : Result(PulseCommand, PulseError)
-  case args
-    ["fetch"]: Ok(Fetch(db_path: default_db))
-    ["fetch", "--db", p] if not p.empty?: Ok(Fetch(db_path: p))
-    ["top", ..rest]: parse_top_flags(rest, default_db, None, 10)
-    _: Error(
-      Usage(
-        message: "usage: dev-pulse fetch [--db PATH] | top [--db PATH] [--query WORD] [--limit N]"
+  fetch = Cli.option(
+    Cli.spec("fetch", "Fetch development feeds."),
+    "db",
+    None,
+    "PATH",
+    "SQLite file"
+  )
+  top = Cli.option(
+    Cli.option(Cli.spec("top", "Rank stored stories."), "query", None, "WORD", "Filter stories"),
+    "limit",
+    None,
+    "N",
+    "Maximum rows"
+  )
+  spec = Cli.subcommand(
+    Cli.subcommand(Cli.spec("dev-pulse", "Track development stories across feeds."), fetch),
+    Cli.option(top, "db", None, "PATH", "SQLite file")
+  )
+  usage = Usage(message: Cli.help(spec))
+  parsed = case Cli.parse(spec, args)
+    Ok(Cli.Arguments(parsed)): parsed
+    Ok(Cli.Help(message)): return Ok(Help(message: message))
+    Error(_): return Error(usage)
+  end
+  return Error(usage) if not parsed.positionals.empty?
+  db_path = Cli.value(parsed, "db") or default_db
+  return Error(usage) if db_path.empty?
+  case parsed.command
+    ["fetch"]: Ok(Fetch(db_path: Path.normalize(db_path)))
+    ["top"]:
+      query = Cli.value(parsed, "query")
+      return Error(usage) if query == Some("")
+      limit = try (Cli.value(parsed, "limit") or "10").to_int.or_fail(
+        Usage(message: "--limit expects an integer")
       )
-    )
+      return Error(Usage(message: "--limit must be between 1 and 100")) if limit < 1 or limit > 100
+      Ok(Top(db_path: Path.normalize(db_path), query: query, limit: limit))
+    _: Error(usage)
   end
 end
 
@@ -255,17 +273,22 @@ fn fetch_all(net: Network, db: Sqlite.Database) : Result(Int, PulseError)
   try init_schema(db)
   scoped = net.allow_hosts(["hn.algolia.com:443", "lobste.rs:443", "api.github.com:443"])
 
-  hn_body = try get_feed_text(scoped, "hn", hn_url)
+  feeds = Task.all([
+    fn() get_feed_text(scoped, "hn", hn_url) end,
+    fn() get_feed_text(scoped, "lobsters", lobsters_url) end,
+    fn() get_feed_text(scoped, "github", github_url) end
+  ])
+  hn_body = try (feeds.get(0) or stop "missing HN result")
   hn_feed = try Json.decode[HnFeed](hn_body).map_error(
     fn(e) DecodeFailed(source: "hn", message: "#{e}") end
   )
 
-  lob_body = try get_feed_text(scoped, "lobsters", lobsters_url)
+  lob_body = try (feeds.get(1) or stop "missing Lobsters result")
   lob_items = try Json.decode[List(LobstersStory)](lob_body).map_error(
     fn(e) DecodeFailed(source: "lobsters", message: "#{e}") end
   )
 
-  gh_body = try get_feed_text(scoped, "github", github_url)
+  gh_body = try (feeds.get(2) or stop "missing GitHub result")
   gh_feed = try Json.decode[GhSearchFeed](gh_body).map_error(
     fn(e) DecodeFailed(source: "github", message: "#{e}") end
   )
@@ -297,7 +320,7 @@ fn fetch_all(net: Network, db: Sqlite.Database) : Result(Int, PulseError)
         source: "lobsters",
         points: s.score,
         comments: s.comment_count,
-        tags: s.tags.join(",")
+        tags: Csv.encode([s.tags]).drop_suffix("\r\n") or ""
       )
     )
     count += 1
@@ -387,6 +410,9 @@ fn run_cli(args: Args, net: Network, sqlite: Sqlite, io: Console) : Int
       return 2
   end
   case cmd
+    Help(message: message):
+      io.print(message)
+      0
     Fetch(db_path: db_path):
       db = case sqlite.open(db_path)
         Ok(d): d

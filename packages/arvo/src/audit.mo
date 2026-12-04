@@ -12,6 +12,7 @@ list_recent,
 get_by_id,
 ensure_updated
 use Json
+use Uuid
 
 ## One immutable event row decoded from `arvo_events` (`actor` aliased as `actor_name` because `actor` is a Mo keyword).
 struct AuditEntry
@@ -54,51 +55,17 @@ fn init_schema(db: Sqlite.Database) : Result(Unit, SqliteError)
   db.run(time_idx_ddl, [])
 end
 
-fn crockford_char(idx: Int) : Char
-  alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-  alphabet.chars.get(idx.floor_mod(32)) or '0'
-end
-
-fn encode_time_48(ms: Int) : List(Char)
-  clamped = if ms < 0: 0 else: ms
-  var v = clamped
-  var rev = []
-  var i = 0
-  while i < 10
-    rev = rev.append(crockford_char(v.floor_mod(32)))
-    v = v.floor_div(32)
-    i += 1
-  end
-  rev.reverse
-end
-
-fn encode_5bytes_base32(bs: Bytes, offset: Int) : List(Char)
-  b0 = (bs.get(offset) or 0).to_int
-  b1 = (bs.get(offset + 1) or 0).to_int
-  b2 = (bs.get(offset + 2) or 0).to_int
-  b3 = (bs.get(offset + 3) or 0).to_int
-  b4 = (bs.get(offset + 4) or 0).to_int
-  n40 = (((b0 * 256 + b1) * 256 + b2) * 256 + b3) * 256 + b4
-  var v = n40
-  var rev = []
-  var i = 0
-  while i < 8
-    rev = rev.append(crockford_char(v.floor_mod(32)))
-    v = v.floor_div(32)
-    i += 1
-  end
-  rev.reverse
-end
-
-## Generates a 26-character Crockford Base32 ULID combining `clock.now` (ms) and 80 random bits.
 fn generate_id(rng: SecureRandom, clock: Clock) : Text
-  epoch = Time.parse("1970-01-01T00:00:00Z") or clock.now
-  ms = (clock.now - epoch).in_milliseconds
-  rand10 = rng.bytes(10)
-  t_chars = encode_time_48(ms)
-  r_hi = encode_5bytes_base32(rand10, 0)
-  r_lo = encode_5bytes_base32(rand10, 5)
-  Text.from_chars(t_chars.concat(r_hi).concat(r_lo))
+  id = case Uuid.ulid(clock, rng)
+    Some(current): current
+    None:
+      entropy = rng.bytes(10).to_hex
+      Uuid.parse(
+        "00000000-0000-#{entropy.slice(0, 4)}-#{entropy.slice(4, 8)}-#{entropy.slice(8, 20)}"
+      ) or
+        stop "invalid ULID entropy"
+  end
+  Uuid.to_ulid(id)
 end
 
 fn json_sql_val(opt: Option(Json)) : Sqlite.Value
@@ -290,9 +257,24 @@ test "list_recent orders mixed timestamp formats by microsecond then descending 
   db = must_ok_audit(Sqlite.in_memory().open("mixed.db"))
   _init = must_ok_audit(init_schema(db))
   seed = "INSERT INTO arvo_events (id, actor, action, entity_table, entity_id, created_at) VALUES (?, 'a', 'insert', 't', '1', ?)"
-  for (id, stamp) in [("e", "2026-11-21T10:00:00Z"), ("d", "2026-11-21T10:00:00.000000Z"), ("b", "2026-11-21T10:00:00.1Z"), ("c", "2026-11-21T10:00:00.100000Z"), ("a", "2026-11-21T10:00:00.100001Z")]
+  for (id, stamp) in [
+    ("e", "2026-11-21T10:00:00Z"),
+    ("d", "2026-11-21T10:00:00.000000Z"),
+    ("b", "2026-11-21T10:00:00.1Z"),
+    ("c", "2026-11-21T10:00:00.100000Z"),
+    ("a", "2026-11-21T10:00:00.100001Z")
+  ]
     _row = must_ok_audit(db.execute(seed, [Sqlite.String(id), Sqlite.String(stamp)]))
   end
   recent = must_ok_audit(list_recent(db, 5))
   assert recent.map(fn(entry) entry.id end) == ["a", "c", "b", "e", "d"]
+end
+
+test "audit IDs use epoch entropy before the Unix epoch"
+  before = Time.parse("1969-12-31T23:59:59Z") or stop "date"
+  epoch = Time.parse("1970-01-01T00:00:00Z") or stop "epoch"
+  early = generate_id(SecureRandom.seeded(17), Clock.fixed(before))
+  at_epoch = generate_id(SecureRandom.seeded(17), Clock.fixed(epoch))
+  assert early == at_epoch
+  assert early.starts_with?("0000000000")
 end
