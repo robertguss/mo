@@ -1432,10 +1432,10 @@ pub fn extract_choice_field(
     match types.case_shape(ty, tag) {
         mo_bytecode::CaseShape::Empty => None,
         mo_bytecode::CaseShape::Inline => match val {
-            Value::ChoiceInline { payload, .. } if field == 0 => {
+            Value::ChoiceInline { tag: choice, bits } if field == 0 => {
                 let fty = case.fields.first()?.ty;
                 Some(mo_heap::hash::inline_payload_to_value(
-                    *payload,
+                    choice.payload(*bits),
                     types.get(fty).kind,
                 ))
             }

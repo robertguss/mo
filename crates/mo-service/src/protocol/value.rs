@@ -79,10 +79,10 @@ fn case_field(types: &TypeTable, ty: u32, val: &Value, field: usize) -> Option<V
     match types.case_shape(ty, tag) {
         CaseShape::Empty => None,
         CaseShape::Inline => match val {
-            Value::ChoiceInline { payload, .. } if field == 0 => {
+            Value::ChoiceInline { tag: choice, bits } if field == 0 => {
                 let fty = case.fields.first()?.ty;
                 Some(mo_heap::hash::inline_payload_to_value(
-                    *payload,
+                    choice.payload(*bits),
                     types.get(fty).kind,
                 ))
             }
@@ -446,7 +446,9 @@ fn copy_leaf(
         TypeKind::Float => Ok(Value::Float(val.as_float())),
         TypeKind::Char => Ok(Value::Char(val.as_char())),
         TypeKind::Time => Ok(Value::Time(val.as_time())),
-        TypeKind::Decimal => Ok(Value::Decimal(val.as_decimal())),
+        TypeKind::Decimal => to
+            .decimal(val.as_decimal())
+            .map_err(|_| ValueBridgeStatus::Memory),
         TypeKind::Text => {
             let s = val.as_text();
             if s.len() > byte_limit {
@@ -519,7 +521,7 @@ fn unpack_scalar(
             let e = case_field(protocol, scalar_ty, val, 1)
                 .ok_or(ValueBridgeStatus::Invalid)?
                 .as_int();
-            Ok(Value::Range(s, e))
+            to.range(s, e).map_err(|_| ValueBridgeStatus::Memory)
         }
         TypeKind::Duration => {
             let d = case_field(protocol, scalar_ty, val, 0)

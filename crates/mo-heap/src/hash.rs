@@ -79,8 +79,11 @@ fn atomic_hash(key: [u64; 2], ty: u32, kind: TypeKind, value: &Value) -> u64 {
         Value::Byte(b) => mix(key, h0, u64::from(*b)),
         Value::Int(n) | Value::Time(n) | Value::Duration(n) => mix(key, h0, *n as u64),
         Value::Char(c) => mix(key, h0, u64::from(*c as u32)),
-        Value::Decimal(d) => mix(key, h0, siphash13(key, &d.to_le_bytes())),
-        Value::Range(s, e) => {
+        Value::DecimalSmall(_) | Value::DecimalWide(_) => {
+            mix(key, h0, siphash13(key, &value.as_decimal().to_le_bytes()))
+        }
+        Value::RangeSmall(..) | Value::RangeWide(_) => {
+            let (s, e) = value.as_range();
             let mut buf = [0u8; 16];
             buf[..8].copy_from_slice(&s.to_le_bytes());
             buf[8..].copy_from_slice(&e.to_le_bytes());
@@ -174,7 +177,8 @@ pub fn value_hash(types: &TypeTable, key: [u64; 2], ty: u32, value: &Value) -> O
             }
             f.cache_node = cache_ref;
             let tag = match &f.value {
-                Value::ChoiceInline { tag, .. } | Value::ChoiceRef { tag, .. } => u64::from(*tag),
+                Value::ChoiceInline { tag: choice, .. } => u64::from(choice.tag()),
+                Value::ChoiceRef { tag, .. } => u64::from(*tag),
                 _ => 0,
             };
             f.hash = mix(key, u64::from(f.ty), tag);
@@ -265,10 +269,7 @@ pub fn inline_payload_to_value(payload: InlinePayload, ty_kind: TypeKind) -> Val
         InlinePayload::Duration(d) => Value::Duration(d),
         InlinePayload::Tag(t) => {
             debug_assert_eq!(ty_kind, TypeKind::Choice);
-            Value::ChoiceInline {
-                tag: t,
-                payload: InlinePayload::Empty,
-            }
+            Value::inline_choice(t, InlinePayload::Empty)
         }
     }
 }
@@ -283,11 +284,15 @@ fn collect_children(
     let t = types.get(ty);
     match t.kind {
         TypeKind::Choice => match value {
-            Value::ChoiceInline { tag, payload } => {
-                let c = &t.cases[*tag as usize];
+            Value::ChoiceInline { tag: choice, bits } => {
+                let tag = choice.tag();
+                let c = &t.cases[tag as usize];
                 if c.fields.len() == 1 {
                     let fty = c.fields[0].ty;
-                    out.push((fty, inline_payload_to_value(*payload, types.get(fty).kind)));
+                    out.push((
+                        fty,
+                        inline_payload_to_value(choice.payload(*bits), types.get(fty).kind),
+                    ));
                 }
                 *active_count = c.fields.len();
             }

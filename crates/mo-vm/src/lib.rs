@@ -324,7 +324,14 @@ impl Image {
                     TypeKind::Duration => Value::Duration(i64::from_le_bytes(*bytes)),
                     _ => unreachable!("unexpected Immediate64 kind {kind:?}"),
                 },
-                ConstantValue::Decimal128(bytes) => Value::Decimal(i128::from_le_bytes(*bytes)),
+                ConstantValue::Decimal128(bytes) => {
+                    match image_heap.decimal(i128::from_le_bytes(*bytes)) {
+                        Ok(value) => value,
+                        Err(_) => {
+                            return Err(Box::new((file, false, oom_defect(limits.heap_size))));
+                        }
+                    }
+                }
                 ConstantValue::Text(str_idx) => {
                     match image_heap.alloc_text(file.string(*str_idx).to_string()) {
                         Ok(v) => v,
@@ -1711,11 +1718,14 @@ impl ExecCtx<'_, '_, '_> {
                     let res = {
                         let left = self.read_reg(r1);
                         let right = r2.map(|idx| self.read_reg(idx));
-                        number::eval_number(op, left, right)
+                        number::eval_number(self.heap, op, left, right)
                     };
                     match res {
                         Ok(val) => self.write_value_reg(a[0] as usize, val),
-                        Err(reason) => return self.stop(reason, None, 0, None),
+                        Err(number::NumberError::Invalid(reason)) => {
+                            return self.stop(reason, None, 0, None);
+                        }
+                        Err(number::NumberError::OutOfMemory) => return self.oom(),
                     }
                 }
                 Opcode::Move => {
@@ -2142,7 +2152,7 @@ impl ExecCtx<'_, '_, '_> {
                     let val = self.consume_reg(a[1] as usize);
                     let token = self.heap.reset(val);
                     let idx = base + a[0] as usize;
-                    self.stack.regs[idx] = Some(Value::Token(token));
+                    self.stack.regs[idx] = Some(Value::from_token(token));
                     self.stack.states[idx] = RegState::Token;
                 }
                 Opcode::Reuse => {
@@ -2151,7 +2161,10 @@ impl ExecCtx<'_, '_, '_> {
                     let layout_idx = a[2];
                     let field_regs = &a[3..3 + var_count];
                     let can_fit = match self.stack.regs[tok_idx].as_ref() {
-                        Some(Value::Token(t)) => self.heap.can_reuse(t, var_count),
+                        Some(Value::TokenSlot { slot, .. }) => {
+                            self.heap.can_reuse(Some(slot), var_count)
+                        }
+                        Some(Value::TokenEmpty(_)) => self.heap.can_reuse(None, var_count),
                         _ => unreachable!("expected ReuseToken"),
                     };
                     if !can_fit {
@@ -2162,8 +2175,8 @@ impl ExecCtx<'_, '_, '_> {
                         fields.push(self.consume_reg(reg as usize));
                     }
                     self.stack.states[tok_idx] = RegState::Moved;
-                    let token = match self.stack.regs[tok_idx].take() {
-                        Some(Value::Token(t)) => t,
+                    let token = match self.stack.regs[tok_idx].take().and_then(Value::into_token) {
+                        Some(t) => t,
                         _ => unreachable!("expected ReuseToken"),
                     };
                     match self
@@ -2177,7 +2190,7 @@ impl ExecCtx<'_, '_, '_> {
                 Opcode::FreeToken => {
                     let idx = base + a[0] as usize;
                     self.stack.states[idx] = RegState::Moved;
-                    if let Some(Value::Token(t)) = self.stack.regs[idx].take() {
+                    if let Some(t) = self.stack.regs[idx].take().and_then(Value::into_token) {
                         self.heap.free_token(t);
                     }
                 }

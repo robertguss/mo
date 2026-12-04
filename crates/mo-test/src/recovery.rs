@@ -1221,11 +1221,14 @@ fn collect_leaves(
                     match types.case_shape(ty, tag) {
                         CaseShape::Empty => {}
                         CaseShape::Inline => {
-                            if let Value::ChoiceInline { payload, .. } = &val {
+                            if let Value::ChoiceInline { tag: choice, bits } = &val {
                                 let fty = case.fields[0].ty;
                                 children.push((
                                     fty,
-                                    inline_payload_to_value(*payload, types.get(fty).kind),
+                                    inline_payload_to_value(
+                                        choice.payload(*bits),
+                                        types.get(fty).kind,
+                                    ),
                                 ));
                             }
                         }

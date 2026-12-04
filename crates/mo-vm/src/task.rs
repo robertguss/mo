@@ -26,7 +26,7 @@ impl Permits {
     fn reserve(wanted: usize) -> Self {
         let maximum = MO_LIMIT_TASK_WORKERS as usize;
         let previous = WORKERS
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 Some(used + wanted.min(maximum - used))
             })
             .unwrap_or(maximum);
@@ -452,7 +452,7 @@ fn run_worker(worker: WorkerRun<'_>) -> WorkerResult {
     let mut running = || {
         !cancel.load(Ordering::Relaxed)
             && work.is_none_or(|work| {
-                work.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                work.try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
                     left.checked_sub(1)
                 })
                 .is_ok()

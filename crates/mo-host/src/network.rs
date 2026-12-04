@@ -2291,10 +2291,8 @@ pub(crate) fn call_network(
                     0,
                 );
             };
-            let total = if let Value::ChoiceInline {
-                payload: mo_heap::InlinePayload::Duration(micros),
-                ..
-            } = args[2]
+            let total = if let Value::ChoiceInline { tag: choice, bits } = args[2]
+                && let mo_heap::InlinePayload::Duration(micros) = choice.payload(bits)
             {
                 let Ok(total) = u64::try_from(micros) else {
                     return make_network_error(

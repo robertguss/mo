@@ -272,10 +272,10 @@ pub fn choice_field(file: &BytecodeFile, ty: u32, val: &Value, field: usize) -> 
     match file.types.case_shape(ty, tag) {
         CaseShape::Empty => None,
         CaseShape::Inline => match val {
-            Value::ChoiceInline { payload, .. } if field == 0 => {
+            Value::ChoiceInline { tag: choice, bits } if field == 0 => {
                 let fty = case.fields.first()?.ty;
                 Some(mo_heap::hash::inline_payload_to_value(
-                    *payload,
+                    choice.payload(*bits),
                     file.types.get(fty).kind,
                 ))
             }

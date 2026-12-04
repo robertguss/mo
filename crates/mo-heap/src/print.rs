@@ -288,16 +288,16 @@ fn scalar_text_bounded(
             }
         }
         TypeKind::Decimal => {
-            if let Value::Decimal(d) = value {
+            if let Some(d) = value.try_decimal() {
                 let mut tmp = String::new();
-                format_decimal(&mut tmp, *d);
+                format_decimal(&mut tmp, d);
                 push_str_bounded(out, &tmp, limit)
             } else {
                 true
             }
         }
         TypeKind::Range => {
-            if let Value::Range(s, e) = value {
+            if let Some((s, e)) = value.try_range() {
                 push_str_bounded(out, &s.to_string(), limit)
                     && push_str_bounded(out, "..", limit)
                     && push_str_bounded(out, &e.to_string(), limit)
@@ -422,7 +422,8 @@ fn print_impl(
                 TypeKind::Record => t.name.as_deref(),
                 TypeKind::Choice => {
                     let tag = match &f.value {
-                        Value::ChoiceInline { tag, .. } | Value::ChoiceRef { tag, .. } => *tag,
+                        Value::ChoiceInline { tag: choice, .. } => choice.tag(),
+                        Value::ChoiceRef { tag, .. } => *tag,
                         _ => unreachable!(),
                     };
                     Some(t.cases[tag as usize].name.as_str())
@@ -505,14 +506,15 @@ fn collect_print_children(
     let t = types.get(ty);
     match t.kind {
         TypeKind::Choice => match value {
-            Value::ChoiceInline { tag, payload } => {
-                let c = &t.cases[*tag as usize];
+            Value::ChoiceInline { tag: choice, bits } => {
+                let tag = choice.tag();
+                let c = &t.cases[tag as usize];
                 if c.fields.len() == 1 {
                     let f = &c.fields[0];
                     out.push((
                         f.name.clone(),
                         f.ty,
-                        inline_payload_to_value(*payload, types.get(f.ty).kind),
+                        inline_payload_to_value(choice.payload(*bits), types.get(f.ty).kind),
                     ));
                 }
             }

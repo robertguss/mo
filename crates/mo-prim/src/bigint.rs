@@ -1,7 +1,7 @@
 //! All 15 `BIGINT_*` standard library primitives (`src/prim/bigint.c` parity).
 
+use mo_heap::rrb::MoList;
 use std::cmp::Ordering;
-use std::collections::VecDeque;
 
 use mo_bytecode::BigIntSign;
 use mo_bytecode::types::TypeTable;
@@ -11,7 +11,7 @@ use mo_heap::{Heap, InlinePayload, ScratchGuard, Value};
 
 use crate::{PrimError, check_value_bytes_fit};
 
-pub(crate) fn sum_list(heap: &Heap, list: &VecDeque<Value>) -> Result<Value, PrimError> {
+pub(crate) fn sum_list(heap: &Heap, list: &MoList<Value>) -> Result<Value, PrimError> {
     if list.is_empty() {
         return Ok(heap.alloc_bigint(BigIntSign::Zero, Vec::new())?);
     }
@@ -103,10 +103,7 @@ pub fn call(
                 Ordering::Equal => 1,
                 Ordering::Greater => 2,
             };
-            Ok(Value::ChoiceInline {
-                tag,
-                payload: InlinePayload::Empty,
-            })
+            Ok(Value::inline_choice(tag, InlinePayload::Empty))
         }
         PrimId::BigintMin => {
             let ord = compare_canonical(args[0].as_bigint(), args[1].as_bigint());

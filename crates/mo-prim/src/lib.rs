@@ -409,7 +409,7 @@ mod tests {
             PrimError::DivByZero("dividing by zero")
         );
 
-        let mut range_args = vec![Value::Range(3, 6)];
+        let mut range_args = vec![Value::RangeSmall(3, 6)];
         let list = call(&heap, &types, PrimId::RangeToList, sig, &mut range_args).unwrap();
         let vals: Vec<i64> = list.as_list().iter().map(Value::as_int).collect();
         assert_eq!(vals, vec![3, 4, 5]);

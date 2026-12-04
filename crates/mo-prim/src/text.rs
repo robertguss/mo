@@ -22,10 +22,7 @@ fn ordering_value(ord: Ordering) -> Value {
         Ordering::Equal => 1,
         Ordering::Greater => 2,
     };
-    Value::ChoiceInline {
-        tag,
-        payload: InlinePayload::Empty,
-    }
+    Value::inline_choice(tag, InlinePayload::Empty)
 }
 
 fn hex_digit_count(mut n: u32) -> usize {
@@ -567,7 +564,8 @@ pub fn call(
         }
         PrimId::TextToDecimal => {
             let opt = parse_int_or_decimal(args[0].as_text().as_bytes(), DECIMAL_MAX as u128, true)
-                .map(Value::Decimal);
+                .map(|value| heap.decimal(value))
+                .transpose()?;
             Ok(heap.make_option(types, result_ty, opt)?)
         }
         PrimId::TextToFloat => {

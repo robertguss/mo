@@ -1128,10 +1128,10 @@ fn synthesize_scalar_arg(kind: TypeKind, rng: &mut SplitMix64) -> Option<Value> 
         TypeKind::Char => Some(Value::Char('a')),
         TypeKind::Time => Some(Value::Time(0)),
         TypeKind::Duration => Some(Value::Duration(edge_ints[rng.next_usize(edge_ints.len())])),
-        TypeKind::Decimal => Some(Value::Decimal(i128::from(
+        TypeKind::Decimal => Some(Value::DecimalSmall(
             edge_ints[rng.next_usize(edge_ints.len())],
-        ))),
-        TypeKind::Range => Some(Value::Range(0, 5)),
+        )),
+        TypeKind::Range => Some(Value::RangeSmall(0, 5)),
         _ => None,
     }
 }
