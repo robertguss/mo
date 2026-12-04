@@ -22,7 +22,7 @@ def has_test(path, name):
         return re.search(rf"^[A-Za-z_][\w *]*\b{name}\(", text, re.M) is not None
     if path.suffix == ".mo":
         # A library function in lib/, whose examples the drivers group runs with mo test.
-        return path.parent.name == "lib" and re.search(rf"^fn {name}\(", text, re.M) is not None
+        return path.parent.name == "lib" and re.search(rf"^fn {re.escape(name)}(?:\[[^\]\n]+\])?\(", text, re.M)
     if path.suffix == ".py":
         defined = re.search(rf"^\s*def {name}\(", text, re.M) is not None
         if path.parent.name == "ci" and path.name.startswith("cli_"):

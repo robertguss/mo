@@ -383,8 +383,8 @@ def guide_claims(binary):
     says("The `lib/` folder holds library modules written in Mo, embedded into the `mo` binary so "
          "a single `mo` executable runs anywhere without an external `lib/` directory "
          "(`--lib DIR` overrides the embedded library with a folder on disk).",
-         "Every `mo` command loads them with your program, `Command`, `Crypto`, `Date`, `Http`, `Json` and `Unicode16` only "
-         "when a `use` line names them.",
+         "Core modules such as `List` and `Text` load with your program.",
+         "`use BTreeMap` loads a key-ordered map, and `use PriorityQueue` loads a min-heap.",
          "`mo check lib/list.mo` and `mo test lib/list.mo` check and test one of them on its own.")
     for library_file in sorted((root / "lib").rglob("*.mo")):
         run(binary, ["check", str(library_file)], 0)
@@ -405,8 +405,9 @@ def guide_claims(binary):
                  "Option.or_fail", "Option.map", "Result.map", "Result.map_error",
                  "FileError.to_text", "Json.parse", "pretty"):
         says(f"`{name}`")
-    says("`lib/text.mo` has no functions, only tests of `Text`'s operations")
-    says("`lib/set.mo` likewise tests `Set`'s operations, `List.to_set` and Set text forms")
+    says("`lib/text.mo` provides `pad_left_with` and `pad_right_with`.",
+         "`lib/bytes.mo` provides byte searches.",
+         "`Map.contains?` and `Set.contains?` are aliases of `has?`.")
     says("`lib/time.mo` has no functions, only tests of `Time`'s, `Duration`'s and "
          "`Clock.fixed`'s operations, run by `mo test lib/time.mo`.")
     says("`lib/unicode16.mo` is the `Unicode16` module.",

@@ -8,8 +8,16 @@ SseEvent(..),
 Stream,
 get,
 post,
+put,
+patch,
+delete,
 request,
 header,
+add_header,
+with_header,
+bearer,
+bytes,
+decode_json,
 headers_named,
 query,
 form,
@@ -19,6 +27,8 @@ within,
 max_body,
 send,
 open_stream,
+status,
+headers,
 stream_status,
 stream_headers,
 stream_header,
@@ -151,6 +161,18 @@ fn post(url: Text) : Request
   request("POST", url)
 end
 
+fn put(url: Text) : Request
+  request("PUT", url)
+end
+
+fn patch(url: Text) : Request
+  request("PATCH", url)
+end
+
+fn delete(url: Text) : Request
+  request("DELETE", url)
+end
+
 ## A request with any method, written as the server expects it, such as `DELETE`.
 fn request(method: Text, url: Text) : Request
   examples
@@ -180,9 +202,28 @@ fn header(request: Request, name: Text, value: Text) : Request
     ]
   end
 
+  add_header(request, name, value)
+end
+
+fn add_header(request: Request, name: Text, value: Text) : Request
   var changed = request
   changed.headers = request.headers.append((name, value))
   changed
+end
+
+fn with_header(request: Request, name: Text, value: Text) : Request
+  lowered = name.ascii_lowercase
+  var changed = request
+  changed.headers = request.headers.filter(fn(h) h.0.ascii_lowercase != lowered end)
+  add_header(changed, name, value)
+end
+
+fn bearer(request: Request, token: Text) : Request
+  with_header(request, "Authorization", "Bearer #{token}")
+end
+
+fn bytes(request: Request, content_type: Text, body: Bytes) : Request
+  with_body(request, content_type, body)
 end
 
 ## The request with one more query parameter on its URL, percent-encoded.
@@ -242,13 +283,13 @@ fn form(request: Request, pairs: List((Text, Text))) : Request
 end
 
 ## The request with `value` as its body, written as JSON, and the content type that says so.
-fn json(request: Request, value: Json) : Request
+fn json(request: Request, value: T) : Request where T: Json
   examples
     post("http://example.org/").json(Json.Object({"n": Json.int(1)})).body == "{\"n\":1}".bytes
     post("http://example.org/").json(Json.Null).headers == [("Content-Type", "application/json")]
   end
 
-  with_body(request, "application/json", value.to_text.bytes)
+  with_body(request, "application/json", Json.encode(value).bytes)
 end
 
 ## The request with `text` as its body, and the content type that says it is UTF-8 text.
@@ -265,9 +306,7 @@ fn text(request: Request, text: Text) : Request
 end
 
 fn with_body(request: Request, kind: Text, body: Bytes) : Request
-  kept = request.headers.filter(fn(h) h.0.ascii_lowercase != "content-type" end)
-  var changed = request
-  changed.headers = kept.append(("Content-Type", kind))
+  var changed = with_header(request, "Content-Type", kind)
   changed.body = body
   changed
 end
@@ -469,19 +508,31 @@ fn open_stream(request: Request, network: Network) : Result(Stream, HttpError)
   )
 end
 
+fn status(stream: Stream) : Int
+  stream.status
+end
+
+fn headers(stream: Stream) : List((Text, Text))
+  stream.headers
+end
+
+fn header(stream: Stream, name: Text) : Option(Text)
+  named(stream.headers, name.ascii_lowercase)
+end
+
 ## The HTTP status code of an open streaming response.
 fn stream_status(stream: Stream) : Int
-  stream.status
+  status(stream)
 end
 
 ## All response headers of an open streaming response.
 fn stream_headers(stream: Stream) : List((Text, Text))
-  stream.headers
+  headers(stream)
 end
 
 ## The first header value matching `name` (ASCII case-insensitive) on an open streaming response.
 fn stream_header(stream: Stream, name: Text) : Option(Text)
-  named(stream.headers, name.ascii_lowercase)
+  header(stream, name)
 end
 
 ## Reads the next decoded body chunk from `stream` (or `None` at clean end-of-body), returning
@@ -795,6 +846,10 @@ fn json(response: Response) : Result(Json, HttpError)
 
   decoded = try response.body.decode_utf8.or_fail(BadResponse(reason: "the body is not UTF-8 text"))
   Ok(try Json.parse(decoded))
+end
+
+fn decode_json[T](response: Response) : Result(T, Json.JsonDecodeError) where T: Json
+  Json.decode[T](response.body)
 end
 
 ## The body as text, or `None` when it isn't UTF-8.
@@ -1688,6 +1743,9 @@ test "open_stream, next_chunk, collect, and next_sse_event work over Network.fak
   assert chunked_req.open_stream(net) is Ok(st0)
   assert st0.stream_status == 200
   assert st0.stream_header("x-stream") == Some("yes")
+  assert Http.status(st0) == st0.stream_status
+  assert Http.headers(st0) == st0.stream_headers
+  assert st0.header("X-Stream") == Some("yes")
   assert st0.next_chunk is Ok((Some(c1), st1))
   assert c1 == "hello".bytes
   assert st1.next_chunk is Ok((Some(c2), st2))
@@ -1707,4 +1765,21 @@ test "open_stream, next_chunk, collect, and next_sse_event work over Network.fak
   assert sse_st1.next_sse_event is Ok((Some(ev2), sse_st2))
   assert ev2 == SseEvent(id: None, event: None, data: "line1\nline2")
   assert sse_st2.next_sse_event is Ok((None, _sse_st3))
+end
+
+struct TestPayload
+  value: Int
+end
+
+test "HTTP builders support typed JSON and case-insensitive header replacement"
+  payload = TestPayload(value: 7)
+  request = put("http://example.org/").add_header("authorization", "old").bearer("secret")
+  assert request.method == "PUT"
+  assert patch(request.url).method == "PATCH"
+  assert delete(request.url).method == "DELETE"
+  assert request.headers == [("Authorization", "Bearer secret")]
+  assert request.add_header("Authorization", "next").headers.size == 2
+  assert request.bytes("a/b", "é".bytes).body == "é".bytes
+  assert request.json(payload).body == "{\"value\":7}".bytes
+  assert decode_json[TestPayload](reply(200, "{\"value\":7}")) == Ok(payload)
 end

@@ -1,6 +1,7 @@
 ## Text's operations of reference section 14. Each is a primitive written in C; these tests pin
 ## what the reference says they do.
 module Text
+expose pad_left_with, pad_right_with
 
 test "byte_count counts UTF-8 bytes and char_count counts characters"
   assert "".byte_count == 0
@@ -263,4 +264,20 @@ test "slice leaves shared text intact and can consume uniquely owned text"
   unique = "  abcdef  ".trim
   assert unique.slice(2, 5) == "cde"
   assert unique.slice(5, 2) == ""
+end
+
+test "custom padding counts unicode scalar values"
+  assert "é".pad_left_with(3, '☃') == "☃☃é"
+  assert "é".pad_right_with(3, '☃') == "é☃☃"
+  assert "é".pad_left_with(-1, '_') == "é"
+end
+
+fn pad_left_with(text: Text, width: Int, fill: Char) : Text
+  count = text.char_count
+  if width <= count: text else: "#{fill.to_text.repeat(width - count)}#{text}"
+end
+
+fn pad_right_with(text: Text, width: Int, fill: Char) : Text
+  count = text.char_count
+  if width <= count: text else: "#{text}#{fill.to_text.repeat(width - count)}"
 end

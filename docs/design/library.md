@@ -289,6 +289,7 @@ no functions, only tests that pin what reference section 14 says they do.
 | `split_once(separator)` | primitive | `TEXT_SPLIT_ONCE` | |
 | `rsplit_once(separator)` | primitive | `TEXT_RSPLIT_ONCE` | |
 | `slice(from, to)` | primitive | `TEXT_SLICE` | |
+| `Text.pad_left_with`, `pad_right_with` | Mo | `lib/text.mo` | counts scalar values and repeats a supplied character |
 
 ## Char
 
@@ -351,6 +352,7 @@ no functions, only tests that pin what reference section 14 says they do.
 | `f32_le_at(index)` | primitive | `BYTES_F32_LE_AT` | |
 | `f64_be_at(index)` | primitive | `BYTES_F64_BE_AT` | |
 | `f64_le_at(index)` | primitive | `BYTES_F64_LE_AT` | |
+| `Bytes.contains?`, `starts_with?`, `ends_with?` | Mo | `lib/bytes.mo` | search and compare raw bytes |
 
 ## BytesBuilder
 
@@ -421,6 +423,7 @@ no functions, only tests that pin what reference section 14 says they do.
 | `sum` | primitive | `LIST_SUM` | Mo can't write the zero of a type parameter, since a literal's type is a concrete type (reference 3.3); the VM has the addition of all four `Number` types |
 | `join(separator)` | primitive | `LIST_JOIN` | a text operation |
 | `to_map` | primitive | `LIST_TO_MAP` | a later value wins, so it is not the map literal's primitive (architecture 4.3) |
+| `List.try_map`, `partition`, `find_index`, `find_map`, `take_while`, `drop_while`, `slice`, `chunks`, `windows`, `pop_first`, `pop_last` | Mo | `lib/list.mo` | end removals use `List.take` and `List.drop` on the underlying deque |
 
 ## Map(K, V)
 
@@ -443,6 +446,7 @@ no functions, only tests that pin what reference section 14 says they do.
 | `values` | primitive | `MAP_VALUES` | |
 | `entries` | primitive | `MAP_ENTRIES` | |
 | `take(key)` | primitive | `MAP_TAKE` | |
+| `Map.contains?`, `merge`, `merge_with`, `map_values`, `filter`, `filter_map`, `any?`, `all?` | Mo | `lib/map.mo` | direct map iteration |
 
 ## Set(T)
 
@@ -464,6 +468,7 @@ against reference sections 3.8, 9.2 and 14. It has no functions; the operations 
 | `intersection(other)` | primitive | `SET_INTERSECTION` | as for `union` |
 | `difference(other)` | primitive | `SET_DIFFERENCE` | as for `union` |
 | `to_list` | primitive | `SET_TO_LIST` | |
+| `Set.contains?`, `subset?`, `disjoint?`, `symmetric_difference`, `filter`, `map`, `any?`, `all?` | Mo | `lib/set.mo` | direct set iteration |
 
 ## Range
 
@@ -526,6 +531,7 @@ and `FileError`, whose cases are always in scope (reference 10.5).
 | `try x` | lowering | a `case` that returns `None` from the function | |
 | `or_fail(e)` | Mo | `lib/option.mo` | Mo expresses it as one `case` |
 | `map(f)` | Mo | `lib/option.mo` | takes a function |
+| `Option.and_then`, `or_else`, `filter`, `some?`, `none?`, `flatten`, `zip`, `to_result` | Mo | `lib/option.mo` | dispatch on the option case |
 
 ## Result(T, E)
 
@@ -534,6 +540,7 @@ and `FileError`, whose cases are always in scope (reference 10.5).
 | `try x` | lowering | a `case` that returns the `Error` from the function, wrapped in its failure type where reference 8.3 says (architecture 4.3) | |
 | `map(f)` | Mo | `lib/result.mo` | takes a function |
 | `map_error(f)` | Mo | `lib/result.mo` | takes a function |
+| `Result.and_then`, `or_else`, `unwrap_or`, `ok?`, `error?`, `ok`, `error` | Mo | `lib/result.mo` | dispatch on the result case |
 
 ## Args
 
@@ -782,6 +789,19 @@ typed `Json`, `JsonNumber`, `JsonError` and `JsonProblem` wrappers in `lib/json.
 | `Json.from_json[T](json)`, `Json.from_json_strict[T](json)` | lowering | `crates/mo-lower/src/abilities.rs` | derived field and case decoding, or the declaring module's `from_json` |
 | `Json.schema[T]()` | lowering | `crates/mo-lower/src/abilities.rs` | structural JSON Schema object for `T`, with `$ref` on recursive nominal types |
 
+## BTreeMap
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `BTreeMap` | Mo | `lib/b-tree-map.mo` | AA tree with ordered traversal and logarithmic updates |
+
+
+## PriorityQueue
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `PriorityQueue` | Mo | `lib/priority-queue.mo` | binary min-heap using indexed list updates |
+
 ## Http
 
 `Http` is a module of the library, written in Mo on `Bytes` and the `Network` capability. The VM
@@ -790,11 +810,11 @@ them and reads none.
 
 | Function | Where | Implemented by | Why |
 | --- | --- | --- | --- |
-| `Http.get(url)`, `Http.post(url)`, `Http.request(method, url)` | Mo | `lib/http.mo` | |
-| `header`, `query`, `form`, `json`, `text`, `within` and `max_body` on a `Request` | Mo | `lib/http.mo` | each gives a changed copy and checks nothing; `send` reports a bad URL, method or header |
+| `Http.get(url)`, `Http.post(url)`, `Http.put(url)`, `Http.patch(url)`, `Http.delete(url)`, `Http.request(method, url)` | Mo | `lib/http.mo` | |
+| `header`, `with_header`, `add_header`, `bearer`, `query`, `form`, `json`, `text`, `bytes`, `within`, and `max_body` on a `Request` | Mo | `lib/http.mo` | each gives a changed copy and checks nothing; `send` reports a bad URL, method or header |
 | `request.send(network)` | Mo | `lib/http.mo` | one `connect` or `connect_secure`, one `send`, then `receive` of up to 1 MiB at a time until the response is whole; after each receive the reader reads the headers again and reads a chunked body on from the chunk it stopped at; headers are capped at 64 KiB and the body at `request.body_limit` (16 MiB by default) |
-| `Http.open_stream(request, network)`, `stream_status`, `stream_headers`, `stream_header`, `next_chunk`, `next_sse_event`, `collect` | Mo | `lib/http.mo` | streaming response handle (`Stream`) yielding decoded HTTP chunks and parsed WHATWG `SseEvent` frames incrementally without buffering the whole body first |
-| `ok?`, `header(name)`, `headers_named(name)`, `text` and `json` on a `Response` | Mo | `lib/http.mo` | `json` is `Json.parse` on the body |
+| `Http.open_stream(request, network)`, `status`, `headers`, `header`, `stream_status`, `stream_headers`, `stream_header`, `next_chunk`, `next_sse_event`, `collect` | Mo | `lib/http.mo` | streaming response handle (`Stream`) yielding decoded HTTP chunks and parsed WHATWG `SseEvent` frames incrementally without buffering the whole body first |
+| `ok?`, `header(name)`, `headers_named(name)`, `text`, `json`, and `decode_json[T]` on a `Response` | Mo | `lib/http.mo` | `json` is `Json.parse` on the body |
 | `Http.reply(status, body)`, `Http.replies(exchanges)` | Mo | `lib/http.mo` | for tests: `replies` writes each request with the writer `send` uses, under its host and port |
 
 ## Api
