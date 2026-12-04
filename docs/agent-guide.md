@@ -76,7 +76,7 @@ For `v0.8` JSON interop and language ergonomics: `struct` fields and `enum` case
 
 Under `packages/arvo/` (a first-party `mo.toml` package imported via `[dependencies]` `arvo = { path = "..." }` and `use Arvo.*`), the pure-Mo Arvo web framework provides `Arvo.Cookie`, `Arvo.Session` (AES-256-GCM cookies backed by revocable SQLite `arvo_sessions` rows), `Arvo.Csrf` (`XSRF-TOKEN` / `X-XSRF-TOKEN`), `Arvo.Flash` (sealed one-hop flash notices and validation error bags), `Arvo.Form` (`application/x-www-form-urlencoded` and bounded `multipart/form-data`), `Arvo.Inertia` (Inertia v2 server protocol with Vite dev HMR and production `manifest.json`), `Arvo.Changeset`, `Arvo.Migrations`, `Arvo.Audit`, `Arvo.Auth`, and `Arvo.WebTest` (stateful cookie/CSRF/Inertia client for `ApiTest.send`). `Arvo.Jobs` (`use Arvo.Jobs`) provides the durable SQLite `arvo_jobs` queue (`init_schema`, transactional `enqueue` / `enqueue_at`, atomic `claim_next`, application-invoked `drain_once` (not drained automatically by `mo serve`), `complete`, `fail_or_retry` with exponential `backoff_seconds`, `requeue_stale_running` and `list_recent`).
 
-After `use Http`, a program calls an API over a `Network` (reference section 14). `Http.get(url)`, `Http.post(url)`, `Http.put(url)`, `Http.patch(url)`, `Http.delete(url)`, and `Http.request(method, url)` start a request (`http://` or `https://`), `.add_header(name, value)` (also `.header(name, value)`), `.with_header(name, value)`, `.bearer(token)`, `.query(name, value)`, `.form(pairs)`, `.json(value)` for any value with `Json`, `.text(text)`, `.bytes(content_type, body)`, `.within(timeout)` and `.max_body(bytes)` change it, and `.send(network)` gives `Result(Response, Http.HttpError)`. A response has `status`, `headers` and `body`, with `response.ok?`, `response.header(name)`, `response.headers_named(name)`, `response.text`, `response.json` and `Http.decode_json[T](response)`. A status such as 404 is a response and not an error. `send` follows no redirect and retries nothing. In a test, `Network.fake(Http.replies([(request, Http.reply(200, body))]))` answers exactly that request, so the test builds the request the program builds. The order of `header` calls with different names does not matter.
+After `use Http`, a program calls an API over a `Network` (reference section 14). `Http.get(url)`, `Http.post(url)`, `Http.put(url)`, `Http.patch(url)`, `Http.delete(url)`, and `Http.request(method, url)` start a request (`http://` or `https://`), `.add_header(name, value)` (also `.header(name, value)`), `.with_header(name, value)`, `.bearer(token)`, `.query(name, value)`, `.form(pairs)`, `.json(value)` for any value with `Json`, `.text(text)`, `.bytes(content_type, body)`, `.within(timeout)` and `.max_body(bytes)` change it, and `.send(network)` gives `Result(Response, Http.HttpError)`. A response has `status`, `headers` and `body`, with `response.ok?`, `response.header(name)`, `response.headers_named(name)`, `response.text`, `response.json` and `Http.decode_json[T](response)`. A status such as 404 is a response. Redirects and reuse are opt-in through `follow_redirects(max_hops)` and `keep_alive`; `send` issues no automatic retries. In a test, `Network.fake(Http.replies([(request, Http.reply(200, body))]))` answers exactly that request, so the test builds the request the program builds. The order of `header` calls with different names does not matter.
 
 ```mo
 module Issues
@@ -129,6 +129,21 @@ decompression and USTAR/PAX archives, and `Tz` for embedded time zones.
 Use `Clock.monotonic` for elapsed time. `Files.temp_folder` creates scratch
 space under the supplied capability, and `Files.copy` stages the destination
 while it copies in chunks. Reference section 14 defines the API and bounds.
+
+`Http.open_stream` uses a 30-second idle timeout and an optional total deadline.
+Set these with `idle_timeout` and `total_timeout`. `send` and `collect` decode
+gzip and deflate within the response budget. Use `multipart` for form file
+uploads. After `use Websocket`, `Websocket.connect(net, url, within)` opens a
+`ws://` or `wss://` peer, and `next` returns text, binary, or closed messages.
+On Linux, `net.connect_unix(files, path, within)` opens a socket inside `files`.
+
+For binary stdio, use `console.read_line` and `console.read_bytes(count)` on
+the same input, and `console.write_bytes(bytes)` to write raw output. Private
+environment names in `env.to_map` are redacted in recordings and generated tests.
+`Command.spec(program, args).with_stdin(bytes)` supplies input to `run_spec` or
+`spawn_spec`. A spawned process accepts `write_stdin(bytes, within)` and
+`close_stdin`. `with_env`, `allow_workspace_paths`, and `allow_read_path`
+make custom subprocess grants explicit.
 
 ## Write this program
 

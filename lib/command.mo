@@ -6,6 +6,14 @@ Chunk(..),
 Spec(..),
 CommandError(..),
 spec,
+with_stdin,
+run_spec,
+spawn_spec,
+with_env,
+allow_workspace_paths,
+allow_read_path,
+write_stdin,
+close_stdin,
 in_folder,
 output,
 ok_output,
@@ -34,6 +42,7 @@ struct Spec
   cwd: Text
   program: Text
   args: List(Text)
+  stdin: Option(Bytes)
 end
 
 enum CommandError
@@ -47,10 +56,11 @@ end
 ## A command specification at the root folder (`""`) for `Command.replies`.
 fn spec(program: Text, args: List(Text)) : Spec
   examples
-    spec("mo", ["test", "main.mo"]) == Spec(cwd: "", program: "mo", args: ["test", "main.mo"])
+    spec("mo", ["test", "main.mo"]) ==
+      Spec(cwd: "", program: "mo", args: ["test", "main.mo"], stdin: None)
   end
 
-  Spec(cwd: "", program: program, args: args)
+  Spec(cwd: "", program: program, args: args, stdin: None)
 end
 
 fn normalize_cwd(folder: Text) : Text
@@ -61,9 +71,10 @@ end
 ## Narrows a `Spec` to run inside a relative subfolder (matching `cmd.within(folder)`).
 fn in_folder(s: Spec, folder: Text) : Spec
   examples
-    spec("git", ["status"]).in_folder("repo") == Spec(cwd: "repo", program: "git", args: ["status"])
+    spec("git", ["status"]).in_folder("repo") ==
+      Spec(cwd: "repo", program: "git", args: ["status"], stdin: None)
     spec("mo", ["check", "main.mo"]).in_folder(".") ==
-      Spec(cwd: "", program: "mo", args: ["check", "main.mo"])
+      Spec(cwd: "", program: "mo", args: ["check", "main.mo"], stdin: None)
   end
 
   rel = normalize_cwd(folder)
@@ -74,7 +85,7 @@ fn in_folder(s: Spec, folder: Text) : Spec
   else
     "#{s.cwd}/#{rel}"
   end
-  Spec(cwd: next_cwd, program: s.program, args: s.args)
+  Spec(cwd: next_cwd, program: s.program, args: s.args, stdin: s.stdin)
 end
 
 ## Builds an `Output` with exit status, stdout, and stderr.
@@ -113,6 +124,9 @@ fn encode_spec(s: Spec) : Bytes
   ]
   for arg in s.args
     parts = parts.append("#{arg.byte_count}:#{arg}\n".bytes)
+  end
+  if s.stdin is Some(bytes)
+    parts = parts.append("#{bytes.size}:".bytes).append(bytes)
   end
   Bytes.join(parts)
 end
@@ -153,6 +167,50 @@ fn parse_error(raw: Text) : CommandError
   end
 end
 
+fn with_stdin(spec: Spec, bytes: Bytes) : Spec
+  var configured = spec
+  configured.stdin = Some(bytes)
+  configured
+end
+
+fn with_env(command: Command, variables: Map(Text, Text)) : Result(Command, CommandError)
+  command.with_env_raw(variables).map_error(fn(reason) parse_error(reason) end)
+end
+
+fn allow_workspace_paths(command: Command, paths: List(Text)) : Result(Command, CommandError)
+  command.allow_workspace_paths_raw(paths).map_error(fn(reason) parse_error(reason) end)
+end
+
+fn allow_read_path(command: Command, files: ReadFiles, path: Text) : Result(Command, CommandError)
+  command.allow_read_path_raw(files, path).map_error(fn(reason) parse_error(reason) end)
+end
+
+fn run_spec(spec: Spec, command: Command, within: Duration) : Result(Output, CommandError)
+  working = if spec.cwd.empty?: command else: command.within(spec.cwd)
+  case spec.stdin
+    None: run(working, spec.program, spec.args, within)
+    Some(bytes): decode_output(working.run_stdin_raw(spec.program, spec.args, bytes, within))
+  end
+end
+
+fn spawn_spec(spec: Spec, command: Command) : Result(Command.Process, CommandError)
+  working = if spec.cwd.empty?: command else: command.within(spec.cwd)
+  case spec.stdin
+    None: spawn(working, spec.program, spec.args)
+    Some(bytes): working.spawn_stdin_raw(spec.program, spec.args, bytes).map_error(fn(reason)
+      parse_error(reason)
+    end)
+  end
+end
+
+fn write_stdin(proc: Command.Process, bytes: Bytes, within: Duration) : Result(Int, CommandError)
+  proc.write_stdin_raw(bytes, within).map_error(fn(reason) parse_error(reason) end)
+end
+
+fn close_stdin(proc: Command.Process) : Result(Unit, CommandError)
+  proc.close_stdin_raw.map_error(fn(reason) parse_error(reason) end)
+end
+
 ## Runs `program` with `args` inside `command`'s confined folder, returning `Output` or a
 ## structured `CommandError` if containment, program allowlist, UTF-8, output limit, or `within`
 ## deadline refuses it.
@@ -169,7 +227,11 @@ fn run(command: Command, program: Text, args: List(Text), within: Duration) : Re
       Ok(Output(status: 0, stdout: "1 passed\n", stderr: ""))
   end
 
-  case command.run_raw(program, args, within)
+  decode_output(command.run_raw(program, args, within))
+end
+
+fn decode_output(result: Result((Int, Bytes, Bytes), Text)) : Result(Output, CommandError)
+  case result
     Error(raw): Error(parse_error(raw))
     Ok((status, out_b, err_b)):
       case (out_b.decode_utf8, err_b.decode_utf8)
@@ -275,32 +337,28 @@ end
 
 test "fake Command.Process.poll_output streams chunks incrementally to eof"
   cmd = Command.fake(
-    replies([
-      (spec("mo", ["stream"]).in_folder("app"), output(0, "hello world", "err!"))
-    ])
+    replies([(spec("mo", ["stream"]).in_folder("app"), output(0, "hello world", "err!"))])
   )
   scoped = cmd.within("app").allow_programs(["mo"])
   case scoped.spawn("mo", ["stream"])
     Error(_): assert false
     Ok(proc):
-      assert proc.poll_output(5) == Ok(
-        Chunk(
-          stdout: "hello".bytes,
-          stderr: "err!".bytes,
-          eof: false,
-          status: None
-        )
-      )
+      assert proc.poll_output(5) ==
+        Ok(Chunk(stdout: "hello".bytes, stderr: "err!".bytes, eof: false, status: None))
       assert proc.alive?
-      assert proc.poll_output(10) == Ok(
-        Chunk(
-          stdout: " world".bytes,
-          stderr: Bytes.empty,
-          eof: true,
-          status: Some(0)
-        )
-      )
+      assert proc.poll_output(10) ==
+        Ok(Chunk(stdout: " world".bytes, stderr: Bytes.empty, eof: true, status: Some(0)))
       assert not proc.alive?
       assert proc.wait(1.second) == Ok(Output(status: 0, stdout: "", stderr: ""))
   end
+end
+
+test "spec supplies binary input to fake subprocess"
+  request = spec("example-tool", []).with_stdin("input".bytes)
+  fake = Command.fake(replies([(request, ok_output("reply"))]))
+  assert request.run_spec(fake, 1.second) == Ok(ok_output("reply"))
+  assert request.spawn_spec(fake) is Ok(proc)
+  assert proc.write_stdin("rest".bytes, 1.second) == Ok(4)
+  assert proc.close_stdin == Ok(Unit)
+  assert proc.write_stdin("too late".bytes, 1.second).error?
 end

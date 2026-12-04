@@ -421,6 +421,28 @@ inductive IoOp where
   | displayFileDialogRaw | displaySetMenuRaw | displayLoadFontRaw
   /-- Fake constructors: only spec code may allocate these handles. -/
   | consoleFake | consoleFakeInput | filesInMemory | clockFixed | randomSeeded | argsOf | envOf
+  | envToMap
+  | consoleWrite
+  | consoleWriteError
+  | consoleFlush
+  | consoleReadBytes
+  | consoleWriteBytes
+  | consoleIsatty
+  | consoleFakeBytes
+  | consoleWrittenBytes
+  | connectionSetTimeouts
+  | connectionRecycle
+  | networkConnectUnix
+  | connectionWebsocketKeyRaw
+  | connectionWebsocketFrameRaw
+  | connectionWebsocketStepRaw
+  | commandWithEnv
+  | commandAllowWorkspacePathsRaw
+  | commandAllowReadPathRaw
+  | commandRunStdinRaw
+  | commandSpawnStdinRaw
+  | commandProcessWriteStdinRaw
+  | commandProcessCloseStdinRaw
   | clockMonotonic | filesInMemoryBytes | filesStatRaw | readFilesStatRaw
   | filesRemoveFolder | filesRemoveAll | filesTempFolder
   | networkFake | networkFakeScripted | networkRecordedCalls
@@ -715,6 +737,28 @@ def IoOp.sig : IoOp → List Ty × Ty
   | .receive => ([.cap .connection, .int], .result .bytes .networkError)
   | .consoleFake => ([], .cap .console)
   | .consoleFakeInput => ([.list .text], .cap .console)
+  | .envToMap => ([.cap .env], .map .text .text)
+  | .consoleWrite => ([.cap .console, .text], .unit)
+  | .consoleWriteError => ([.cap .console, .text], .unit)
+  | .consoleFlush => ([.cap .console], .unit)
+  | .consoleReadBytes => ([.cap .console, .int], .bytes)
+  | .consoleWriteBytes => ([.cap .console, .bytes], .unit)
+  | .consoleIsatty => ([.cap .console], .bool)
+  | .consoleFakeBytes => ([.bytes], .cap .console)
+  | .consoleWrittenBytes => ([.cap .console], .bytes)
+  | .connectionSetTimeouts => ([.cap .connection, .duration, .option .duration], .result .unit .networkError)
+  | .connectionRecycle => ([.cap .connection], .unit)
+  | .networkConnectUnix => ([.cap .network, .cap .files, .text, .duration], .result (.cap .connection) .networkError)
+  | .connectionWebsocketKeyRaw => ([.cap .connection], .tuple [.text, .text])
+  | .connectionWebsocketFrameRaw => ([.cap .connection, .int, .bytes], .option .bytes)
+  | .connectionWebsocketStepRaw => ([.cap .connection, .bytes], .option (.tuple [.int, .bytes]))
+  | .commandWithEnv => ([.cap .command, .map .text .text], .result (.cap .command) .text)
+  | .commandAllowWorkspacePathsRaw => ([.cap .command, .list .text], .result (.cap .command) .text)
+  | .commandAllowReadPathRaw => ([.cap .command, .cap .readFiles, .text], .result (.cap .command) .text)
+  | .commandRunStdinRaw => ([.cap .command, .text, .list .text, .bytes, .duration], .result (.tuple [.int, .bytes, .bytes]) .text)
+  | .commandSpawnStdinRaw => ([.cap .command, .text, .list .text, .bytes], .result (.cap .process) .text)
+  | .commandProcessWriteStdinRaw => ([.cap .process, .bytes, .duration], .result .int .text)
+  | .commandProcessCloseStdinRaw => ([.cap .process], .result .unit .text)
   | .clockMonotonic => ([.cap .clock], .duration)
   | .filesInMemoryBytes => ([.map .text .bytes], .cap .files)
   | .filesStatRaw => ([.cap .files, .text], .result (.tuple [.text, .int, .time]) .fileError)
@@ -996,6 +1040,7 @@ def constCtx (P : Program) (n : Nat) : List (String × Ty) :=
 def Prim.specOnly : Prim → Bool
   | .sim (.start _) => true
   | .io .printed | .io .printedErrors => true
+  | .io .consoleFakeBytes | .io .consoleWrittenBytes
   | .io .consoleFake | .io .consoleFakeInput | .io .filesInMemory | .io .filesInMemoryBytes | .io .clockFixed
   | .io .randomSeeded | .io .argsOf | .io .envOf
   | .io .networkFake | .io .networkFakeScripted | .io .networkRecordedCalls

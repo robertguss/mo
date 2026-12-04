@@ -2500,7 +2500,7 @@ a `:` or a control character, whose value holds a control character, or whose
 name is `Host`, `Connection`, `Content-Length` or `Transfer-Encoding` in any
 case, with the header's name. After any of these errors nothing was sent, so
 nothing a program passes can add a line to a request. The client writes its own
-headers first: `Host`, then `Connection: close`, then `Content-Length` when the
+headers first: `Host`, then `Connection: close` or `Connection: keep-alive` when enabled, then `Content-Length` when the
 body isn't empty or the method is neither `GET` nor `HEAD`. The program's
 headers follow, sorted by name without regard to case, and headers with the
 same name keep the order they were added in.
@@ -2513,9 +2513,10 @@ header lines or in a comma-separated list. Empty list members are ignored, but
 if length headers supply no length or give invalid or conflicting values, the
 result is `Error(BadResponse(reason))`. The response to a `HEAD` request and one
 with status 204 or 304 have an empty body. Any status is a response: 404 and 500 are not
-errors, and a status from 100 to 199 is read like any other. `send` follows no
-redirect, retries nothing, keeps no cookie, uses no proxy, reuses no connection
-and asks for no compression. Headers longer than 65,536 bytes, a status line or
+errors, and a status from 100 to 199 is read like any other. Redirects
+and connection pooling are opt-in. The client sends no automatic retries,
+cookies, proxy requests, or compression negotiation. Headers longer than
+65,536 bytes, a status line or
 header line that is malformed, a line that doesn't end with a carriage return
 and a line feed or that holds a control character other than a tab, another
 transfer encoding or more than one, and a connection closed before the response
@@ -2867,6 +2868,42 @@ without following a symbolic link. `remove_folder` removes an empty directory.
 symbolic links as entries. `temp_folder(prefix)` creates a mode-0700 folder
 under the capability and returns its relative name. `copy(from, to)` reads
 in bounded chunks and stages the bytes before renaming the destination.
+
+**Streaming HTTP** gives `open_stream` a 30-second idle timeout and an optional
+total deadline. `idle_timeout` and `total_timeout` set the two limits, and
+`within` sets both. `keep_alive` enables reuse after a complete HTTP/1.1 response
+with a known framing boundary. The pool shares the 64-connection limit.
+`follow_redirects` permits up to 64 hops, checks the network capability for
+every host, strips credential headers on an origin change, and refuses HTTPS
+downgrades. `multipart` builds deterministic SHA-256-derived form boundaries.
+`send` and `collect` decode gzip and zlib-encoded deflate inside the response
+budget. `next_chunk` yields transfer-decoded bytes.
+
+**Outbound sockets** include `Network.connect_unix(network, files, path, within)`
+on Linux. It takes an unrestricted Network and resolves the named socket
+beneath Files using the open inode. `Connection.set_timeouts` sets a per-operation
+idle timeout and optional total deadline. `Connection.recycle` returns a clean
+HTTP connection to its pool at a framing boundary. After `use Websocket` ([Websocket](../../lib/websocket.mo)),
+`connect` and `with_headers` open a `ws://` or `wss://` connection and check the
+upgrade. `send_text`, `send_bytes`, `ping`, `next`, and `close` handle bounded
+messages. Client frames use fresh masks on a real connection and deterministic
+masks with a fake peer.
+
+**Binary console and environment** add `write`, `write_error`, `write_bytes`,
+`flush`, and `isatty?` on Console. `read_bytes(count)` uses the same buffered
+input as `read_line` and returns up to the given count, with empty Bytes at EOF.
+`Console.fake_bytes` and `written_bytes` are available in spec code.
+`Env.to_map` returns every variable in the capability. Trace recording and
+`--to-test` replace values with sensitive names in the map.
+
+**Confined subprocess input** uses `Command.spec(...).with_stdin(bytes)` with
+`run_spec` or `spawn_spec`. Spawned processes support bounded writes with
+`write_stdin(bytes, within)` and EOF with `close_stdin`. The runtime can
+write stdin while draining both output pipes. `with_env` sets explicit
+variables and rejects loader-sensitive names, PATH, and TMPDIR.
+`allow_workspace_paths` grants paths resolved within the command folder.
+`allow_read_path` grants read access to a path resolved through ReadFiles.
+Commands take up to 512 arguments and 1 MiB of argument bytes.
 
 The first-party Arvo web framework is a separate package, not part of the embedded standard library:
 [Arvo.Audit](../../packages/arvo/src/audit.mo),

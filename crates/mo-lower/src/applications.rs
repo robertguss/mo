@@ -1427,6 +1427,52 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Console.fake_input" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ConsoleFakeInput))),
         "Console.printed" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::Printed))),
         "Console.printed_errors" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::PrintedErrors))),
+        "Env.to_map" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::EnvToMap))),
+        "Console.write" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ConsoleWrite))),
+        "Console.write_error" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ConsoleWriteError))),
+        "Console.flush" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ConsoleFlush))),
+        "Console.read_bytes" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ConsoleReadBytes))),
+        "Console.write_bytes" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ConsoleWriteBytes))),
+        "Console.isatty?" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ConsoleIsatty))),
+        "Console.fake_bytes" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ConsoleFakeBytes))),
+        "Console.written_bytes" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::ConsoleWrittenBytes,
+        ))),
+        "Connection.set_timeouts" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::ConnectionSetTimeouts,
+        ))),
+        "Connection.recycle" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ConnectionRecycle))),
+        "Network.connect_unix" => {
+            Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::NetworkConnectUnix)))
+        }
+        "Connection.websocket_key_raw" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::ConnectionWebsocketKeyRaw,
+        ))),
+        "Connection.websocket_frame_raw" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::ConnectionWebsocketFrameRaw,
+        ))),
+        "Connection.websocket_step_raw" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::ConnectionWebsocketStepRaw,
+        ))),
+        "Command.with_env_raw" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::CommandWithEnv))),
+        "Command.allow_workspace_paths_raw" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::CommandAllowWorkspacePathsRaw,
+        ))),
+        "Command.allow_read_path_raw" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::CommandAllowReadPathRaw,
+        ))),
+        "Command.run_stdin_raw" => {
+            Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::CommandRunStdinRaw)))
+        }
+        "Command.spawn_stdin_raw" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::CommandSpawnStdinRaw,
+        ))),
+        "Command.write_stdin_raw" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::CommandProcessWriteStdinRaw,
+        ))),
+        "Command.close_stdin_raw" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::CommandProcessCloseStdinRaw,
+        ))),
         "Clock.monotonic" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ClockMonotonic))),
         "Files.in_memory_bytes" => {
             Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FilesInMemoryBytes)))

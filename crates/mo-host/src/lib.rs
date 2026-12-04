@@ -22,6 +22,7 @@ mod slice1d_tests;
 mod sqlite;
 pub mod trace;
 pub mod trace_file;
+pub mod websocket;
 
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
@@ -104,10 +105,59 @@ struct EnvState {
 }
 
 struct FakeConsoleState {
-    input: Vec<String>,
-    cursor: usize,
+    input: io::Cursor<Vec<u8>>,
+    line_ends: Option<VecDeque<u64>>,
+    written: Option<Vec<u8>>,
     printed: Vec<String>,
     printed_errors: Vec<String>,
+}
+
+impl FakeConsoleState {
+    fn from_lines(lines: Vec<String>) -> Self {
+        let mut bytes = Vec::new();
+        let mut ends = VecDeque::with_capacity(lines.len());
+        for line in lines {
+            bytes.extend_from_slice(line.as_bytes());
+            bytes.push(b'\n');
+            ends.push_back(bytes.len() as u64);
+        }
+        Self {
+            line_ends: Some(ends),
+            ..Self::from_bytes(bytes)
+        }
+    }
+
+    fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self {
+            input: io::Cursor::new(bytes),
+            line_ends: None,
+            written: Some(Vec::new()),
+            printed: Vec::new(),
+            printed_errors: Vec::new(),
+        }
+    }
+
+    fn read_line(
+        &mut self,
+        heap: &Heap,
+        types: &TypeTable,
+        result_ty: u32,
+    ) -> Result<Value, HostError> {
+        let Some(ends) = &mut self.line_ends else {
+            return read_console_line(&mut self.input, heap, types, result_ty);
+        };
+        let position = self.input.position();
+        while ends.front().is_some_and(|&end| end <= position) {
+            ends.pop_front();
+        }
+        let Some(end) = ends.pop_front() else {
+            return Ok(heap.make_option(types, result_ty, None)?);
+        };
+        let bytes = &self.input.get_ref()[position as usize..end as usize - 1];
+        let line = heap.alloc_text(String::from_utf8_lossy(bytes).into_owned())?;
+        self.input.set_position(end);
+        Ok(heap.make_option(types, result_ty, Some(line))?)
+    }
 }
 
 enum ConsoleState {
@@ -168,6 +218,7 @@ pub struct HostContext {
     input: Box<dyn BufRead>,
     output: Box<dyn Write>,
     errors: Box<dyn Write>,
+    terminal_input: bool,
     #[cfg(unix)]
     root_fd: Option<OwnedFd>,
     #[cfg(unix)]
@@ -199,6 +250,7 @@ impl HostContext {
             input: Box::new(BufReader::new(io::stdin())),
             output: Box::new(io::stdout()),
             errors: Box::new(io::stderr()),
+            terminal_input: io::IsTerminal::is_terminal(&io::stdin()),
             #[cfg(unix)]
             root_fd: None,
             #[cfg(unix)]
@@ -275,6 +327,7 @@ impl HostContext {
             input: Box::new(BufReader::new(input)),
             output: Box::new(output),
             errors: Box::new(errors),
+            terminal_input: false,
             #[cfg(unix)]
             root_fd: None,
             #[cfg(unix)]
@@ -535,12 +588,7 @@ impl HostContext {
                 Ok(heap.alloc_capability(Capability::Env, ty, Rc::new(EnvState { map }))?)
             }
             FakeCapInit::Console { input } => {
-                let state = ConsoleState::Fake(RefCell::new(FakeConsoleState {
-                    input,
-                    cursor: 0,
-                    printed: Vec::new(),
-                    printed_errors: Vec::new(),
-                }));
+                let state = ConsoleState::Fake(RefCell::new(FakeConsoleState::from_lines(input)));
                 Ok(heap.alloc_capability(Capability::Console, ty, Rc::new(state))?)
             }
             FakeCapInit::Files { files, folders } => fake_files::files_in_memory_with_folders(
@@ -737,58 +785,121 @@ impl HostContext {
                     .cloned();
                 Ok(heap.make_option(types, result_ty, found)?)
             }
+            HostOpId::EnvToMap => {
+                let state = downcast_cap::<EnvState>(&args[0], "Env capability");
+                Ok(state.map.clone())
+            }
             HostOpId::EnvOf => {
                 let state = EnvState {
                     map: args[0].clone(),
                 };
                 Ok(heap.alloc_capability(Capability::Env, result_ty, Rc::new(state))?)
             }
-            HostOpId::ConsolePrint | HostOpId::ConsoleError => {
-                let is_err = op == HostOpId::ConsoleError;
+            HostOpId::ConsolePrint
+            | HostOpId::ConsoleError
+            | HostOpId::ConsoleWrite
+            | HostOpId::ConsoleWriteError
+            | HostOpId::ConsoleWriteBytes => {
                 let state = downcast_cap::<ConsoleState>(&args[0], "Console capability");
-                let text = args[1].as_text();
+                let is_error = matches!(op, HostOpId::ConsoleError | HostOpId::ConsoleWriteError);
+                let line = matches!(op, HostOpId::ConsolePrint | HostOpId::ConsoleError);
+                let bytes = if op == HostOpId::ConsoleWriteBytes {
+                    args[1].as_bytes()
+                } else {
+                    args[1].as_text().as_bytes()
+                };
                 match state {
                     ConsoleState::Fake(fake) => {
-                        let mut f = fake.borrow_mut();
-                        if is_err {
-                            f.printed_errors.push(text.to_string());
-                        } else {
-                            f.printed.push(text.to_string());
+                        let mut fake = fake.borrow_mut();
+                        if line && is_error {
+                            fake.printed_errors.push(args[1].as_text().to_string());
+                        } else if line {
+                            fake.printed.push(args[1].as_text().to_string());
+                        }
+                        if !is_error && let Some(written) = &mut fake.written {
+                            let new_len = written
+                                .len()
+                                .saturating_add(bytes.len() + usize::from(line));
+                            if new_len as u64 <= MO_LIMIT_VALUE_BYTES {
+                                written.extend_from_slice(bytes);
+                                if line {
+                                    written.push(b'\n');
+                                }
+                            } else {
+                                fake.written = None;
+                            }
                         }
                     }
                     ConsoleState::Real => {
-                        let writer: &mut dyn Write = if is_err {
-                            self.errors.as_mut()
+                        let writer = if is_error {
+                            &mut self.errors
                         } else {
-                            self.output.as_mut()
+                            &mut self.output
                         };
-                        let write_ok = write_line_atomic(writer, text.as_bytes());
-                        if write_ok.is_err() {
-                            return Err(HostError::Bug {
-                                reason: "printing to an output that is gone",
-                                detail: None,
-                            });
-                        }
+                        let result = if line {
+                            write_line_atomic(writer, bytes)
+                        } else {
+                            writer.write_all(bytes).and_then(|()| writer.flush())
+                        };
+                        result.map_err(console_output_error)?;
                     }
                 }
                 Ok(Value::Unit)
             }
+            HostOpId::ConsoleFlush => {
+                let state = downcast_cap::<ConsoleState>(&args[0], "Console capability");
+                if matches!(state, ConsoleState::Real) {
+                    self.output
+                        .flush()
+                        .and_then(|()| self.errors.flush())
+                        .map_err(console_output_error)?;
+                }
+                Ok(Value::Unit)
+            }
+            HostOpId::ConsoleIsatty => {
+                let state = downcast_cap::<ConsoleState>(&args[0], "Console capability");
+                Ok(Value::Bool(
+                    matches!(state, ConsoleState::Real) && self.terminal_input,
+                ))
+            }
             HostOpId::ConsoleReadLine => {
                 let state = downcast_cap::<ConsoleState>(&args[0], "Console capability");
                 match state {
-                    ConsoleState::Fake(fake) => {
-                        let mut f = fake.borrow_mut();
-                        if f.cursor < f.input.len() {
-                            let line = f.input[f.cursor].clone();
-                            f.cursor += 1;
-                            let v = heap.alloc_text(line)?;
-                            Ok(heap.make_option(types, result_ty, Some(v))?)
-                        } else {
-                            Ok(heap.make_option(types, result_ty, None)?)
-                        }
+                    ConsoleState::Fake(fake) => fake.borrow_mut().read_line(heap, types, result_ty),
+                    ConsoleState::Real => {
+                        read_console_line(&mut self.input, heap, types, result_ty)
                     }
-                    ConsoleState::Real => self.read_real_line(heap, types, result_ty),
                 }
+            }
+            HostOpId::ConsoleReadBytes => {
+                let state = downcast_cap::<ConsoleState>(&args[0], "Console capability");
+                let count = args[1].as_int();
+                if count < 0 || count as u64 > mo_def::limits::MO_LIMIT_FILE_IO_BYTES {
+                    return Err(HostError::Bug {
+                        reason: "byte count outside the console read limit",
+                        detail: None,
+                    });
+                }
+                match state {
+                    ConsoleState::Fake(fake) => {
+                        read_console_bytes(&mut fake.borrow_mut().input, heap, count as usize)
+                    }
+                    ConsoleState::Real => read_console_bytes(&mut self.input, heap, count as usize),
+                }
+            }
+            HostOpId::ConsoleWrittenBytes => {
+                let state = downcast_cap::<ConsoleState>(&args[0], "Console capability");
+                let ConsoleState::Fake(fake) = state else {
+                    return Err(HostError::Bug {
+                        reason: "console observation needs a fake",
+                        detail: None,
+                    });
+                };
+                let written = fake.borrow();
+                let bytes = written.written.as_ref().ok_or(HostError::OutOfMemory {
+                    value_bytes_limit: true,
+                })?;
+                Ok(heap.alloc_bytes(bytes.clone())?)
             }
             HostOpId::ConsolePrinted | HostOpId::ConsolePrintedErrors => {
                 let is_err = op == HostOpId::ConsolePrintedErrors;
@@ -813,27 +924,22 @@ impl HostContext {
                     }
                 }
             }
-            HostOpId::ConsoleFake => {
-                let state = ConsoleState::Fake(RefCell::new(FakeConsoleState {
-                    input: Vec::new(),
-                    cursor: 0,
-                    printed: Vec::new(),
-                    printed_errors: Vec::new(),
-                }));
-                Ok(heap.alloc_capability(Capability::Console, result_ty, Rc::new(state))?)
-            }
-            HostOpId::ConsoleFakeInput => {
-                let input: Vec<String> = args[0]
-                    .as_list()
-                    .iter()
-                    .map(|v| v.as_text().to_string())
-                    .collect();
-                let state = ConsoleState::Fake(RefCell::new(FakeConsoleState {
-                    input,
-                    cursor: 0,
-                    printed: Vec::new(),
-                    printed_errors: Vec::new(),
-                }));
+            HostOpId::ConsoleFake | HostOpId::ConsoleFakeInput | HostOpId::ConsoleFakeBytes => {
+                let fake = match op {
+                    HostOpId::ConsoleFake => FakeConsoleState::from_bytes(Vec::new()),
+                    HostOpId::ConsoleFakeInput => FakeConsoleState::from_lines(
+                        args[0]
+                            .as_list()
+                            .iter()
+                            .map(|value| value.as_text().to_string())
+                            .collect(),
+                    ),
+                    HostOpId::ConsoleFakeBytes => {
+                        FakeConsoleState::from_bytes(args[0].as_bytes().to_vec())
+                    }
+                    _ => unreachable!("unexpected Console constructor"),
+                };
+                let state = ConsoleState::Fake(RefCell::new(fake));
                 Ok(heap.alloc_capability(Capability::Console, result_ty, Rc::new(state))?)
             }
 
@@ -1024,10 +1130,18 @@ impl HostContext {
                     Ok(Value::Bool(false))
                 }
             }
+            HostOpId::NetworkConnectUnix => {
+                network::connect_unix(self, heap, types, result_ty, args)
+            }
             HostOpId::NetworkConnect
             | HostOpId::NetworkConnectSecure
             | HostOpId::NetworkAllowHosts
             | HostOpId::NetworkRecordedCalls
+            | HostOpId::ConnectionSetTimeouts
+            | HostOpId::ConnectionRecycle
+            | HostOpId::ConnectionWebsocketKeyRaw
+            | HostOpId::ConnectionWebsocketFrameRaw
+            | HostOpId::ConnectionWebsocketStepRaw
             | HostOpId::ConnectionSend
             | HostOpId::ConnectionReceive => {
                 network::call_network(heap, types, &self.open_connections, op, result_ty, args)
@@ -1060,6 +1174,13 @@ impl HostContext {
             | HostOpId::CommandWithin
             | HostOpId::CommandAllowPrograms
             | HostOpId::CommandAllowLoopback
+            | HostOpId::CommandWithEnv
+            | HostOpId::CommandAllowWorkspacePathsRaw
+            | HostOpId::CommandAllowReadPathRaw
+            | HostOpId::CommandRunStdinRaw
+            | HostOpId::CommandSpawnStdinRaw
+            | HostOpId::CommandProcessWriteStdinRaw
+            | HostOpId::CommandProcessCloseStdinRaw
             | HostOpId::CommandSpawnRaw
             | HostOpId::CommandProcessPid
             | HostOpId::CommandProcessAlive
@@ -1107,52 +1228,73 @@ impl HostContext {
             ),
         }
     }
+}
 
-    fn read_real_line(
-        &mut self,
-        heap: &Heap,
-        types: &TypeTable,
-        result_ty: u32,
-    ) -> Result<Value, HostError> {
-        let mut raw = Vec::new();
-        let n = match self.input.read_until(b'\n', &mut raw) {
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => loop {
-                match self.input.read_until(b'\n', &mut raw) {
-                    Ok(n) => break n,
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => {
-                        return Err(HostError::Internal {
-                            reason: "internal error: console input unavailable",
-                        });
-                    }
-                }
-            },
-            Err(_) => {
-                return Err(HostError::Internal {
-                    reason: "internal error: console input unavailable",
-                });
-            }
-        };
-        if n == 0 {
-            return Ok(heap.make_option(types, result_ty, None)?);
-        }
-        let had_newline = raw.last() == Some(&b'\n');
-        if had_newline {
-            raw.pop();
-            if raw.last() == Some(&b'\r') {
-                raw.pop();
-            }
-        }
-        let decoded = String::from_utf8_lossy(&raw).into_owned();
-        if (decoded.len() as u64) > MO_LIMIT_VALUE_BYTES {
-            return Err(HostError::OutOfMemory {
-                value_bytes_limit: true,
-            });
-        }
-        let text = heap.alloc_text(decoded)?;
-        Ok(heap.make_option(types, result_ty, Some(text))?)
+fn console_input_error(_: io::Error) -> HostError {
+    HostError::Internal {
+        reason: "internal error: console input unavailable",
     }
+}
+
+fn console_output_error(_: io::Error) -> HostError {
+    HostError::Bug {
+        reason: "printing to an output that is gone",
+        detail: None,
+    }
+}
+
+fn read_console_line(
+    input: &mut dyn BufRead,
+    heap: &Heap,
+    types: &TypeTable,
+    result_ty: u32,
+) -> Result<Value, HostError> {
+    let mut raw = Vec::new();
+    input
+        .take(MO_LIMIT_VALUE_BYTES + 2)
+        .read_until(b'\n', &mut raw)
+        .map_err(console_input_error)?;
+    if raw.is_empty() {
+        return Ok(heap.make_option(types, result_ty, None)?);
+    }
+    if raw.last() == Some(&b'\n') {
+        raw.pop();
+        if raw.last() == Some(&b'\r') {
+            raw.pop();
+        }
+    }
+    let decoded = String::from_utf8_lossy(&raw).into_owned();
+    if decoded.len() as u64 > MO_LIMIT_VALUE_BYTES {
+        return Err(HostError::OutOfMemory {
+            value_bytes_limit: true,
+        });
+    }
+    let text = heap.alloc_text(decoded)?;
+    Ok(heap.make_option(types, result_ty, Some(text))?)
+}
+
+fn read_console_bytes(
+    input: &mut dyn BufRead,
+    heap: &Heap,
+    count: usize,
+) -> Result<Value, HostError> {
+    let mut scratch = mo_heap::ScratchGuard::new(heap.budget());
+    scratch.charge(count)?;
+    let mut bytes = vec![0; count];
+    if count > 0 {
+        loop {
+            match input.read(&mut bytes) {
+                Ok(read) => {
+                    bytes.truncate(read);
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(console_input_error(error)),
+            }
+        }
+    }
+    drop(scratch);
+    Ok(heap.alloc_bytes(bytes)?)
 }
 
 fn write_line_atomic(writer: &mut dyn Write, bytes: &[u8]) -> io::Result<()> {

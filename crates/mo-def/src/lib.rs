@@ -218,7 +218,7 @@ mod tests {
 
     #[test]
     fn pin_hostop_and_simop_counts_and_boundaries() {
-        assert_eq!(HOSTOP_COUNT, 104);
+        assert_eq!(HOSTOP_COUNT, 126);
         assert_eq!(HostOpId::ArgsList as u32, 0);
         assert_eq!(HostOpId::ConsoleFakeInput as u32, 10);
         assert_eq!(HostOpId::FilesSync as u32, 58);
@@ -247,7 +247,12 @@ mod tests {
         assert_eq!(HostOpId::NetworkAuthorizeRelayRaw as u32, 96);
         assert_eq!(HostOpId::from_u32(97), Some(HostOpId::ClockMonotonic));
         assert_eq!(HostOpId::from_u32(103), Some(HostOpId::FilesTempFolder));
-        assert_eq!(HostOpId::from_u32(104), None);
+        assert_eq!(HostOpId::from_u32(104), Some(HostOpId::EnvToMap));
+        assert_eq!(
+            HostOpId::from_u32(125),
+            Some(HostOpId::CommandProcessCloseStdinRaw)
+        );
+        assert_eq!(HostOpId::from_u32(126), None);
 
         let args_list = HostOpId::ArgsList.info();
         assert_eq!(args_list.module, "Args");
@@ -391,7 +396,7 @@ mod tests {
         assert_eq!(CoreListNullaryOp::ALL.len(), 17);
         assert_eq!(CoreMapNullaryOp::ALL.len(), 12);
         assert_eq!(CoreSetOp::ALL.len(), 11);
-        assert_eq!(CoreIoNullaryOp::ALL.len(), 92);
+        assert_eq!(CoreIoNullaryOp::ALL.len(), 114);
 
         // Verify round-trip wire_name <-> from_wire_name on every family.
         for &op in CoreTypedOp::ALL {

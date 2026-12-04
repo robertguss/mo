@@ -694,6 +694,23 @@ fn display_value(types: &TypeTable, ty: u32, value: &Value) -> String {
     value_print_bounded(types, ty, value, true, 1024).unwrap_or_else(|| "<unprintable>".to_string())
 }
 
+fn redacted_env_map(types: &TypeTable, ty: u32, value: &Value) -> Option<Value> {
+    const REDACTED: &str = "<REDACTED>";
+    let ty = types.get(ty);
+    let heap = Heap::new(MO_LIMIT_TRACE_BYTES as usize);
+    let hidden = heap.alloc_text(REDACTED.to_owned()).ok()?;
+    let mut map = mo_heap::table::MoMap::new(ty.parameters[0], ty.parameters[1]);
+    for (key, value) in value.as_map().iter() {
+        let value = if is_sensitive_env_name(key.as_text()) {
+            &hidden
+        } else {
+            value
+        };
+        map.set(types, heap.hash_key(), key.clone(), value.clone());
+    }
+    heap.alloc_map(map).ok()
+}
+
 struct TraceRecorderInner {
     kind: TraceKind,
     entry_source: String,
@@ -839,11 +856,34 @@ impl TraceRecorder {
         args: &[Value],
         res: &Result<Value, HostError>,
     ) {
-        // The directive includes upstream headers and body. Replay needs only
-        // the authorization result, not another copy of those credentials.
         let private_arg = (op == HostOpId::NetworkAuthorizeRelayRaw).then_some(1);
-        let (args_saved, args_display, cap_id) =
+        let (mut args_saved, mut args_display, cap_id) =
             self.encode_args(types, arg_types, args, private_arg);
+        let env_argument = match op {
+            HostOpId::EnvOf => Some(0),
+            HostOpId::CommandWithEnv => Some(1),
+            _ => None,
+        };
+        if let Some(index) = env_argument
+            && let Some(&arg_ty) = arg_types.get(index)
+        {
+            let mut bytes = Vec::new();
+            let display = redacted_env_map(types, arg_ty, &args[index])
+                .filter(|map| encode_value(types, arg_ty, map, &mut bytes).is_ok())
+                .map_or_else(
+                    || "<REDACTED>".to_string(),
+                    |map| display_value(types, arg_ty, &map),
+                );
+            args_saved[index] = bytes;
+            args_display[index] = display;
+        }
+        let safe_result = if op == HostOpId::EnvToMap {
+            res.as_ref()
+                .ok()
+                .and_then(|value| redacted_env_map(types, result_ty, value))
+        } else {
+            None
+        };
         let result = match res {
             Ok(v) => {
                 let ty_kind = types
@@ -880,7 +920,14 @@ impl TraceRecorder {
                     }
                 } else {
                     let mut buf = Vec::new();
-                    if encode_value(types, result_ty, v, &mut buf).is_err() {
+                    let saved = if op == HostOpId::EnvToMap {
+                        safe_result.as_ref()
+                    } else {
+                        Some(v)
+                    };
+                    if !saved.is_some_and(|value| {
+                        encode_value(types, result_ty, value, &mut buf).is_ok()
+                    }) {
                         buf = Vec::new();
                     }
                     TraceEventResult::Saved(buf)
@@ -892,7 +939,14 @@ impl TraceRecorder {
             },
             Err(_) => TraceEventResult::Saved(Vec::new()),
         };
-        let result_display = Self::result_display_of(types, result_ty, res);
+        let result_display = if op == HostOpId::EnvToMap {
+            safe_result.as_ref().map_or_else(
+                || "<REDACTED>".to_string(),
+                |map| display_value(types, result_ty, map),
+            )
+        } else {
+            Self::result_display_of(types, result_ty, res)
+        };
         let mut inner = self.lock();
         if inner.events.len() >= MO_LIMIT_TRACE_EVENTS as usize {
             inner.overflowed = true;
@@ -1111,7 +1165,7 @@ impl TracePlayer {
         match event {
             TraceEventResult::Saved(bytes) => {
                 if bytes.is_empty() {
-                    if matches!(op, HostOpId::ConsolePrint | HostOpId::ConsoleError) {
+                    if types.get(result_ty).kind == TypeKind::Unit {
                         return Ok(Value::Unit);
                     }
                     return Err(Self::diverged(format!(

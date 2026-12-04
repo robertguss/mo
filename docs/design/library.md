@@ -561,6 +561,7 @@ spec code (reference 12.4).
 
 | Function | Where | Implemented by | Why |
 | --- | --- | --- | --- |
+| `to_map` | host | `ENV_TO_MAP` | returns the capability map with sensitive names masked in recorded results |
 | `get(name)` | host | `ENV_GET` | |
 | `Env.of(map)` | host | `ENV_OF` | a fake, for spec code only (reference 12.4) |
 
@@ -568,6 +569,14 @@ spec code (reference 12.4).
 
 | Function | Where | Implemented by | Why |
 | --- | --- | --- | --- |
+| `write(text)` | host | `CONSOLE_WRITE` | writes text directly to stdout |
+| `write_error(text)` | host | `CONSOLE_WRITE_ERROR` | writes text directly to stderr |
+| `flush` | host | `CONSOLE_FLUSH` | flushes both output streams |
+| `read_bytes(count)` | host | `CONSOLE_READ_BYTES` | reads up to count bytes from the same buffered input as read_line |
+| `write_bytes(bytes)` | host | `CONSOLE_WRITE_BYTES` | writes bytes directly to stdout |
+| `isatty?` | host | `CONSOLE_ISATTY` | reports whether stdin is a terminal |
+| `Console.fake_bytes(input)` | host | `CONSOLE_FAKE_BYTES` | spec-only byte input |
+| `written_bytes` | host | `CONSOLE_WRITTEN_BYTES` | spec-only observation of stdout bytes |
 | `print(text)` | host | `CONSOLE_PRINT` | |
 | `error(text)` | host | `CONSOLE_ERROR` | |
 | `read_line` | host | `CONSOLE_READ_LINE` | |
@@ -650,6 +659,7 @@ Both real and fake network capabilities live in `crates/mo-host/` (with TLS 1.2+
 
 | Function | Where | Implemented by | Why |
 | --- | --- | --- | --- |
+| `connect_unix(files, path, within)` | host | `NETWORK_CONNECT_UNIX` | Linux socket path confined inside the Files capability |
 | `connect(host, port, within)` | host | `NETWORK_CONNECT` | |
 | `connect_secure(host, port, within)` | host | `NETWORK_CONNECT_SECURE` | |
 | `allow_hosts(hosts)` | host | `NETWORK_ALLOW_HOSTS` | |
@@ -665,6 +675,11 @@ Both real and fake network capabilities live in `crates/mo-host/` (with TLS 1.2+
 
 | Function | Where | Implemented by | Why |
 | --- | --- | --- | --- |
+| `set_timeouts(idle, total)` | host | `CONNECTION_SET_TIMEOUTS` | sets an idle timeout and an optional total deadline |
+| `recycle` | host | `CONNECTION_RECYCLE` | returns a clean connection to its capability pool |
+| `websocket_key_raw` | host | `CONNECTION_WEBSOCKET_KEY_RAW` | handshake key and expected accept value |
+| `websocket_frame_raw(opcode, payload)` | host | `CONNECTION_WEBSOCKET_FRAME_RAW` | client frame with a fresh mask |
+| `websocket_step_raw(bytes)` | host | `CONNECTION_WEBSOCKET_STEP_RAW` | decodes the next complete client-side message or control event |
 | `send(bytes)` | host | `CONNECTION_SEND` | |
 | `receive(most)` | host | `CONNECTION_RECEIVE` | |
 
@@ -713,6 +728,13 @@ results in `lib/command.mo`.
 
 | Function | Where | Implemented by | Why |
 | --- | --- | --- | --- |
+| `with_env_raw(variables)` | host | `COMMAND_WITH_ENV` | sets an explicit filtered environment |
+| `allow_workspace_paths_raw(paths)` | host | `COMMAND_ALLOW_WORKSPACE_PATHS_RAW` | adds confined workspace path grants |
+| `allow_read_path_raw(files, path)` | host | `COMMAND_ALLOW_READ_PATH_RAW` | adds a read-only grant from ReadFiles |
+| `run_stdin_raw(program, args, bytes, within)` | host | `COMMAND_RUN_STDIN_RAW` | supervises binary stdin and both output streams together |
+| `spawn_stdin_raw(program, args, bytes)` | host | `COMMAND_SPAWN_STDIN_RAW` | starts a supervised process with open stdin |
+| `write_stdin_raw(bytes, within)` | host | `COMMAND_PROCESS_WRITE_STDIN_RAW` | returns the number of bytes delivered during the deadline |
+| `close_stdin_raw` | host | `COMMAND_PROCESS_CLOSE_STDIN_RAW` | closes a process stdin pipe |
 | `run_raw(program, args, within)` | host | `COMMAND_RUN_RAW` | spawns `program` inside the capability's folder with monotonic deadline and 4 MiB pipe cap, or looks up a `Command.fake` exchange |
 | `within(folder)` | host | `COMMAND_WITHIN` | narrows the working folder with `mo_host_resolve` (`RESOLVE_BENEATH`), poisoning escapes |
 | `allow_programs(programs)` | host | `COMMAND_ALLOW_PROGRAMS` | intersects allowed program basenames so authority only narrows |
@@ -731,6 +753,8 @@ results in `lib/command.mo`.
 | `poll_output(max_bytes)` | Mo | `lib/command.mo` | reads the next unread stdout/stderr `Chunk` and `eof`/`status` from a `Command.Process` without blocking on exit |
 | `Command.spec(program, args)` | Mo | `lib/command.mo` | starts a `Spec` at the capability's root folder |
 | `in_folder(folder)` | Mo | `lib/command.mo` | narrows a `Spec` to a relative subfolder |
+| `with_stdin`, `run_spec`, `spawn_spec` | Mo | `lib/command.mo` | supplies binary input to a command specification |
+| `with_env`, `allow_workspace_paths`, `allow_read_path`, `write_stdin`, `close_stdin` | Mo | `lib/command.mo` | converts native errors into CommandError |
 | `Command.output(status, stdout, stderr)` | Mo | `lib/command.mo` | builds an `Output` |
 | `Command.ok_output(stdout)` | Mo | `lib/command.mo` | builds a zero-exit `Output` with empty `stderr` |
 | `ok?` | Mo | `lib/command.mo` | whether `status == 0` |
@@ -889,18 +913,29 @@ typed `Json`, `JsonNumber`, `JsonError` and `JsonProblem` wrappers in `lib/json.
 
 ## Http
 
-`Http` is a module of the library, written in Mo on `Url`, `Bytes`, and the `Network` capability. The VM
-needs nothing new for it. The only host code that touches a response's bytes is `receive`, which copies
-them and reads none.
+`Http` is written in Mo on `Url`, `Bytes`, `Compress`, and the `Network` capability.
+It reads headers and frames response bodies in bounded chunks. Reuse is
+opt-in and happens after parsing a complete response.
 
 | Function | Where | Implemented by | Why |
 | --- | --- | --- | --- |
 | `Http.get(url)`, `Http.post(url)`, `Http.put(url)`, `Http.patch(url)`, `Http.delete(url)`, `Http.request(method, url)` | Mo | `lib/http.mo` | |
 | `header`, `with_header`, `add_header`, `bearer`, `query`, `form`, `json`, `text`, `bytes`, `within`, and `max_body` on a `Request` | Mo | `lib/http.mo` | each gives a changed copy and checks nothing; `send` reports a bad URL, method or header |
-| `request.send(network)` | Mo | `lib/http.mo` | one `connect` or `connect_secure`, one `send`, then `receive` of up to 1 MiB at a time until the response is whole; after each receive the reader reads the headers again and reads a chunked body on from the chunk it stopped at; headers are capped at 64 KiB and the body at `request.body_limit` (16 MiB by default) |
+| `request.send(network)` | Mo | `lib/http.mo` | reads a full response and decodes gzip or deflate within the body budget |
+| `follow_redirects`, `keep_alive`, `idle_timeout`, `total_timeout`, and `multipart` on a `Request` | Mo | `lib/http.mo` | opt into bounded redirects, reuse and deterministic multipart framing |
 | `Http.open_stream(request, network)`, `status`, `headers`, `header`, `stream_status`, `stream_headers`, `stream_header`, `next_chunk`, `next_sse_event`, `collect` | Mo | `lib/http.mo` | streaming response handle (`Stream`) yielding decoded HTTP chunks and parsed WHATWG `SseEvent` frames incrementally without buffering the whole body first |
 | `ok?`, `header(name)`, `headers_named(name)`, `text`, `json`, and `decode_json[T]` on a `Response` | Mo | `lib/http.mo` | `json` is `Json.parse` on the body |
 | `Http.reply(status, body)`, `Http.replies(exchanges)` | Mo | `lib/http.mo` | for tests: `replies` writes each request with the writer `send` uses, under its host and port |
+
+## Websocket
+
+The WebSocket client uses the framing code shared with the server in
+`crates/mo-host/src/websocket.rs`.
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `connect`, `with_headers` | Mo | `lib/websocket.mo` | opens the connection and checks the upgrade handshake |
+| `send_text`, `send_bytes`, `ping`, `next`, `close` | Mo | `lib/websocket.mo` | manages masked client messages, ping replies, and closes |
 
 ## Api
 

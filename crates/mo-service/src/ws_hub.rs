@@ -29,7 +29,7 @@ use rustix::io::Errno;
 use crate::client_stream::ClientStream;
 use crate::sse_broker::{SsePublishSpec, drain_wake_pipe, make_wake_pipe};
 use crate::websocket::{
-    BINARY, MAX_MESSAGE, PING, Step, TEXT, WebSocketFramer, close_frame, frame,
+    BINARY, MAX_MESSAGE, PING, PONG, Step, TEXT, WebSocketFramer, close_frame, frame,
 };
 
 const MAX_WS_WRITE_BUF_BYTES: usize = (MO_LIMIT_API_WS_MESSAGE_BYTES as usize) * 8;
@@ -493,11 +493,12 @@ fn step_inbound_frames(
         };
         active.last_rx = Instant::now();
         match step {
-            Step::Nothing => {}
-            Step::Send(pong) => pongs_to_send.push(pong),
+            Step::Nothing | Step::Pong => {}
+            Step::Ping(payload) => pongs_to_send.push(frame(PONG, &payload)),
             Step::Close {
                 reply_code,
                 hook_code,
+                ..
             } => {
                 pongs_to_send.push(close_frame(reply_code));
                 active.closing = true;

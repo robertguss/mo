@@ -23,6 +23,7 @@ use rustls::{AlertDescription, CertificateError, ClientConfig, ClientConnection,
 
 use crate::HostError;
 use crate::files_common::find_case_tag;
+use crate::websocket::{self, ClientFrames};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TargetRule {
@@ -66,6 +67,7 @@ struct FakeScriptedState {
 enum NetworkCap {
     Real {
         allowed: Option<Vec<TargetRule>>,
+        pool: Rc<RefCell<ConnectionPool>>,
     },
     Fake {
         peers: Value, // Map(Text, Map(Bytes, Bytes))
@@ -92,21 +94,109 @@ impl Drop for RealTls {
 
 enum RealTransport {
     Plain(TcpStream),
+    #[cfg(target_os = "linux")]
+    Unix(std::os::unix::net::UnixStream),
     Tls(Box<RealTls>),
 }
 
-struct RealConnection {
+struct SocketLease {
     transport: RealTransport,
-    deadline: Instant,
     open_connections: Rc<Cell<u32>>,
 }
 
-impl Drop for RealConnection {
+impl Drop for SocketLease {
     fn drop(&mut self) {
-        let cur = self.open_connections.get();
-        debug_assert!(cur != 0);
-        self.open_connections.set(cur.saturating_sub(1));
+        let count = self.open_connections.get();
+        debug_assert!(count > 0);
+        self.open_connections.set(count.saturating_sub(1));
     }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Peer {
+    host: String,
+    port: u16,
+    secure: bool,
+}
+
+#[derive(Default)]
+struct ConnectionPool {
+    idle: VecDeque<(Peer, Instant, SocketLease)>,
+}
+
+impl ConnectionPool {
+    fn take(&mut self, peer: &Peer) -> Option<SocketLease> {
+        while let Some(index) = self
+            .idle
+            .iter()
+            .rposition(|(candidate, _, _)| candidate == peer)
+        {
+            let (_, reused_at, mut socket) = self.idle.remove(index)?;
+            if reused_at.elapsed().as_secs() < mo_def::limits::MO_LIMIT_POOLED_CONNECTION_SECONDS
+                && available_for_reuse(&mut socket.transport)
+            {
+                return Some(socket);
+            }
+        }
+        None
+    }
+}
+
+struct RealConnection {
+    socket: Option<SocketLease>,
+    started: Instant,
+    idle_timeout: Duration,
+    total_deadline: Option<Instant>,
+    return_to: Option<(Rc<RefCell<ConnectionPool>>, Peer)>,
+    websocket: ClientFrames,
+}
+
+impl RealConnection {
+    fn op_deadline(&self) -> Instant {
+        let idle_deadline = saturating_deadline(self.idle_timeout);
+        self.total_deadline
+            .map_or(idle_deadline, |total| total.min(idle_deadline))
+    }
+
+    fn recycle(&mut self) {
+        if let Some(mut socket) = self.socket.take()
+            && let Some((pool, key)) = &self.return_to
+            && available_for_reuse(&mut socket.transport)
+        {
+            pool.borrow_mut()
+                .idle
+                .push_back((key.clone(), Instant::now(), socket));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn available_for_reuse(transport: &mut RealTransport) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+
+    let stream = match transport {
+        RealTransport::Plain(stream) => stream,
+        #[cfg(target_os = "linux")]
+        RealTransport::Unix(_) => return false,
+        RealTransport::Tls(tls) => {
+            if !matches!(tls.conn.reader().into_first_chunk(), Err(error) if error.kind() == ErrorKind::WouldBlock)
+            {
+                return false;
+            }
+            &mut tls.stream
+        }
+    };
+    let mut descriptors = [PollFd::new(stream, PollFlags::IN | PollFlags::HUP)];
+    let now = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    matches!(poll(&mut descriptors, Some(&now)), Ok(0))
+}
+
+#[cfg(not(unix))]
+fn available_for_reuse(_transport: &mut RealTransport) -> bool {
+    false
 }
 
 struct FakeConnection {
@@ -118,6 +208,7 @@ struct FakeConnection {
     recorded_yet: bool,
     sent: Vec<u8>,
     position: i64, // -1 before first receive
+    websocket: ClientFrames,
 }
 
 enum ActiveScriptedReply {
@@ -140,6 +231,7 @@ struct ScriptedConnection {
     port: u16,
     sent: Vec<u8>,
     active: ActiveScriptedReply,
+    websocket: ClientFrames,
 }
 
 enum ConnectionCap {
@@ -520,7 +612,7 @@ pub(crate) fn authorize_relay_directive(cap_val: &Value, directive: &str) -> boo
     };
     let net = crate::downcast_cap::<NetworkCap>(cap_val, "Network capability");
     let allowed = match net {
-        NetworkCap::Real { allowed }
+        NetworkCap::Real { allowed, .. }
         | NetworkCap::Fake { allowed, .. }
         | NetworkCap::FakeScripted { allowed, .. } => allowed,
     };
@@ -541,7 +633,7 @@ pub(crate) enum LoopbackAccess {
 pub(crate) fn network_loopback_access(cap_val: &Value, require_real: bool) -> LoopbackAccess {
     let net = crate::downcast_cap::<NetworkCap>(cap_val, "Network capability");
     let allowed = match net {
-        NetworkCap::Real { allowed } => allowed,
+        NetworkCap::Real { allowed, .. } => allowed,
         NetworkCap::Fake { allowed, .. } | NetworkCap::FakeScripted { allowed, .. } => {
             if require_real {
                 return LoopbackAccess::Denied;
@@ -951,7 +1043,36 @@ fn tls_handshake_with_store(
 }
 
 fn real_send_all(conn: &mut RealConnection, bytes: &[u8]) -> Result<(), NetErr> {
-    transport_send_all(&mut conn.transport, bytes, conn.deadline, None)
+    let deadline = conn.op_deadline();
+    let socket = conn.socket.as_mut().ok_or(NetErr::Closed)?;
+    transport_send_all(&mut socket.transport, bytes, deadline, None)
+}
+
+#[cfg(unix)]
+fn send_plain(
+    socket: std::os::fd::BorrowedFd<'_>,
+    mut bytes: &[u8],
+    deadline: Instant,
+    stopping: Option<&AtomicBool>,
+) -> Result<(), NetErr> {
+    use rustix::event::PollFlags;
+    use rustix::io::Errno;
+    use rustix::net::{SendFlags, send};
+    #[cfg(target_os = "linux")]
+    let flags = SendFlags::NOSIGNAL;
+    #[cfg(not(target_os = "linux"))]
+    let flags = SendFlags::empty();
+    while !bytes.is_empty() {
+        wait_fd_interruptible(socket, PollFlags::OUT, deadline, stopping)?;
+        match send(socket, bytes, flags) {
+            Ok(0) | Err(Errno::PIPE | Errno::CONNRESET) => return Err(NetErr::Closed),
+            Ok(sent) => bytes = &bytes[sent..],
+            Err(Errno::INTR) => {}
+            Err(error) if error == Errno::AGAIN || error == Errno::WOULDBLOCK => {}
+            Err(error) => return Err(NetErr::Broken(error.to_string())),
+        }
+    }
+    Ok(())
 }
 
 fn transport_send_all(
@@ -970,56 +1091,14 @@ fn transport_send_all(
         return Ok(());
     }
     match transport {
-        RealTransport::Plain(stream) => {
-            let mut sent = 0usize;
-            while sent < bytes.len() {
-                #[cfg(unix)]
-                wait_fd_interruptible(
-                    stream.as_fd(),
-                    rustix::event::PollFlags::OUT,
-                    deadline,
-                    stopping,
-                )?;
-                #[cfg(unix)]
-                {
-                    use rustix::io::Errno;
-                    use rustix::net::{SendFlags, send};
-                    #[cfg(target_os = "linux")]
-                    let flags = SendFlags::NOSIGNAL;
-                    #[cfg(not(target_os = "linux"))]
-                    let flags = SendFlags::empty();
-                    match send(stream.as_fd(), &bytes[sent..], flags) {
-                        Ok(n) => sent += n,
-                        Err(Errno::PIPE | Errno::CONNRESET) => return Err(NetErr::Closed),
-                        #[expect(
-                            unreachable_patterns,
-                            reason = "EAGAIN and EWOULDBLOCK are identical on Linux but distinct on some Unix targets"
-                        )]
-                        Err(Errno::INTR | Errno::AGAIN | Errno::WOULDBLOCK) => continue,
-                        Err(e) => return Err(NetErr::Broken(e.to_string())),
-                    }
-                }
-                #[cfg(not(unix))]
-                match stream.write(&bytes[sent..]) {
-                    Ok(n) => sent += n,
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
-                        ) =>
-                    {
-                        return Err(NetErr::Closed);
-                    }
-                    Err(e)
-                        if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) =>
-                    {
-                        continue;
-                    }
-                    Err(e) => return Err(NetErr::Broken(e.to_string())),
-                }
-            }
-            Ok(())
-        }
+        #[cfg(unix)]
+        RealTransport::Plain(stream) => send_plain(stream.as_fd(), bytes, deadline, stopping),
+        #[cfg(not(unix))]
+        RealTransport::Plain(stream) => stream
+            .write_all(bytes)
+            .map_err(|error| NetErr::Broken(error.to_string())),
+        #[cfg(target_os = "linux")]
+        RealTransport::Unix(stream) => send_plain(stream.as_fd(), bytes, deadline, stopping),
         RealTransport::Tls(tls) => {
             let mut written = 0usize;
             while written < bytes.len() {
@@ -1037,7 +1116,33 @@ fn transport_send_all(
 }
 
 fn real_receive_some(conn: &mut RealConnection, buf: &mut [u8]) -> Result<usize, NetErr> {
-    transport_receive_some(&mut conn.transport, buf, conn.deadline, None)
+    let deadline = conn.op_deadline();
+    let socket = conn.socket.as_mut().ok_or(NetErr::Closed)?;
+    transport_receive_some(&mut socket.transport, buf, deadline, None)
+}
+
+#[cfg(unix)]
+fn receive_plain(
+    stream: &mut (impl Read + AsFd),
+    buf: &mut [u8],
+    deadline: Instant,
+    stopping: Option<&AtomicBool>,
+) -> Result<usize, NetErr> {
+    loop {
+        wait_fd_interruptible(
+            stream.as_fd(),
+            rustix::event::PollFlags::IN,
+            deadline,
+            stopping,
+        )?;
+        match stream.read(buf) {
+            Ok(count) => return Ok(count),
+            Err(error) if error.kind() == ErrorKind::ConnectionReset => return Err(NetErr::Closed),
+            Err(error)
+                if matches!(error.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {}
+            Err(error) => return Err(NetErr::Broken(error.to_string())),
+        }
+    }
 }
 
 fn transport_receive_some(
@@ -1053,23 +1158,14 @@ fn transport_receive_some(
         return Err(NetErr::TimedOut);
     }
     match transport {
-        RealTransport::Plain(stream) => loop {
-            #[cfg(unix)]
-            wait_fd_interruptible(
-                stream.as_fd(),
-                rustix::event::PollFlags::IN,
-                deadline,
-                stopping,
-            )?;
-            match stream.read(buf) {
-                Ok(n) => return Ok(n),
-                Err(e) if e.kind() == ErrorKind::ConnectionReset => return Err(NetErr::Closed),
-                Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) => {
-                    continue;
-                }
-                Err(e) => return Err(NetErr::Broken(e.to_string())),
-            }
-        },
+        #[cfg(unix)]
+        RealTransport::Plain(stream) => receive_plain(stream, buf, deadline, stopping),
+        #[cfg(not(unix))]
+        RealTransport::Plain(stream) => stream
+            .read(buf)
+            .map_err(|error| NetErr::Broken(error.to_string())),
+        #[cfg(target_os = "linux")]
+        RealTransport::Unix(stream) => receive_plain(stream, buf, deadline, stopping),
         RealTransport::Tls(tls) => loop {
             if stopping.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                 return Err(NetErr::Closed);
@@ -1232,6 +1328,26 @@ fn describe_fake_mismatch(replies: &Value, sent: &[u8]) -> String {
 // Result value builders
 // ---------------------------------------------------------------------------
 
+fn client_frames(conn: &ConnectionCap) -> std::cell::RefMut<'_, ClientFrames> {
+    match conn {
+        ConnectionCap::Real(state) => {
+            std::cell::RefMut::map(state.borrow_mut(), |conn| &mut conn.websocket)
+        }
+        ConnectionCap::Fake(state) => {
+            std::cell::RefMut::map(state.borrow_mut(), |conn| &mut conn.websocket)
+        }
+        ConnectionCap::Scripted(state) => {
+            std::cell::RefMut::map(state.borrow_mut(), |conn| &mut conn.websocket)
+        }
+    }
+}
+
+fn websocket_entropy_failed(_: getrandom::Error) -> HostError {
+    HostError::Internal {
+        reason: "internal error: WebSocket randomness unavailable",
+    }
+}
+
 fn make_network_ok(
     heap: &Heap,
     types: &TypeTable,
@@ -1367,7 +1483,10 @@ pub(crate) fn make_real_network_restricted(
     Ok(heap.alloc_capability(
         Capability::Network,
         ty,
-        Rc::new(NetworkCap::Real { allowed }),
+        Rc::new(NetworkCap::Real {
+            allowed,
+            pool: Rc::new(RefCell::new(ConnectionPool::default())),
+        }),
     )?)
 }
 
@@ -1601,6 +1720,107 @@ pub(crate) fn chaos_net_error(
     make_network_error(heap, types, result_ty, err, &Value::Unit, 0)
 }
 
+pub(crate) fn connect_unix(
+    host: &mut crate::HostContext,
+    heap: &Heap,
+    types: &TypeTable,
+    result_ty: u32,
+    args: &[Value],
+) -> Result<Value, HostError> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::io::Errno;
+        use rustix::net::{
+            AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with, sockopt,
+        };
+        let cap = crate::downcast_cap::<NetworkCap>(&args[0], "Network capability");
+        let folder = crate::downcast_cap::<crate::FolderCap>(&args[1], "Files capability");
+        if u64::from(host.open_connections.get()) >= MO_LIMIT_OPEN_CONNECTIONS {
+            return Err(HostError::Bug {
+                reason: "too many connections open at once",
+                detail: None,
+            });
+        }
+        let opened = (|| {
+            let NetworkCap::Real { allowed: None, .. } = cap else {
+                return Err(NetErr::Refused);
+            };
+            let crate::FolderCap::Real(folder) = folder else {
+                return Err(NetErr::Refused);
+            };
+            let within = u64::try_from(args[3].as_duration()).unwrap_or_default();
+            if within == 0 {
+                return Err(NetErr::TimedOut);
+            }
+            let timeout = Duration::from_micros(within);
+            let started = Instant::now();
+            let deadline = saturating_deadline(timeout);
+            let inode =
+                crate::real_files::confined_socket(&mut host.resolver, folder, args[2].as_text())
+                    .map_err(|_| NetErr::Refused)?;
+            use std::os::fd::AsRawFd;
+            let address = SocketAddrUnix::new(format!("/proc/self/fd/{}", inode.as_raw_fd()))
+                .map_err(|_| NetErr::Refused)?;
+            let fd = socket_with(
+                AddressFamily::UNIX,
+                SocketType::STREAM,
+                SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+                None,
+            )
+            .map_err(|error| NetErr::Broken(error.to_string()))?;
+            match connect(&fd, &address) {
+                Ok(()) => {}
+                Err(Errno::INPROGRESS | Errno::INTR) => {
+                    wait_fd(fd.as_fd(), rustix::event::PollFlags::OUT, deadline)?;
+                    sockopt::socket_error(&fd)
+                        .and_then(|result| result)
+                        .map_err(|_| NetErr::Refused)?;
+                }
+                Err(Errno::CONNREFUSED | Errno::NOENT | Errno::ACCESS) => {
+                    return Err(NetErr::Refused);
+                }
+                Err(Errno::AGAIN) => return Err(NetErr::TimedOut),
+                Err(error) => return Err(NetErr::Broken(error.to_string())),
+            }
+            Ok((
+                std::os::unix::net::UnixStream::from(fd),
+                started,
+                timeout,
+                deadline,
+            ))
+        })();
+        let (stream, started, idle_timeout, deadline) = match opened {
+            Ok(connection) => connection,
+            Err(error) => return make_network_error(heap, types, result_ty, error, &args[2], 0),
+        };
+        host.open_connections.set(host.open_connections.get() + 1);
+        let conn = RealConnection {
+            socket: Some(SocketLease {
+                transport: RealTransport::Unix(stream),
+                open_connections: Rc::clone(&host.open_connections),
+            }),
+            started,
+            idle_timeout,
+            total_deadline: Some(deadline),
+            return_to: None,
+            websocket: ClientFrames::new(),
+        };
+        let ok = find_case_tag(types, result_ty, "Ok");
+        let conn_ty = types.get(result_ty).cases[ok as usize].fields[0].ty;
+        let conn = heap.alloc_capability(
+            Capability::Connection,
+            conn_ty,
+            Rc::new(ConnectionCap::Real(RefCell::new(conn))),
+        )?;
+        make_network_ok(heap, types, result_ty, conn)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = host;
+        make_network_error(heap, types, result_ty, NetErr::Refused, &args[2], 0)
+    }
+}
+
 pub(crate) fn call_network(
     heap: &Heap,
     types: &TypeTable,
@@ -1660,7 +1880,7 @@ pub(crate) fn call_network(
         HostOpId::NetworkAllowHosts => {
             let net = crate::downcast_cap::<NetworkCap>(&args[0], "Network capability");
             let existing = match net {
-                NetworkCap::Real { allowed }
+                NetworkCap::Real { allowed, .. }
                 | NetworkCap::Fake { allowed, .. }
                 | NetworkCap::FakeScripted { allowed, .. } => allowed,
             };
@@ -1689,8 +1909,9 @@ pub(crate) fn call_network(
                 }
             }
             let new_cap = match net {
-                NetworkCap::Real { .. } => NetworkCap::Real {
+                NetworkCap::Real { pool, .. } => NetworkCap::Real {
                     allowed: Some(next_rules),
+                    pool: Rc::clone(pool),
                 },
                 NetworkCap::Fake {
                     peers, recorded, ..
@@ -1720,7 +1941,7 @@ pub(crate) fn call_network(
             }
             let port_u16 = port as u16;
             let allowed = match net {
-                NetworkCap::Real { allowed }
+                NetworkCap::Real { allowed, .. }
                 | NetworkCap::Fake { allowed, .. }
                 | NetworkCap::FakeScripted { allowed, .. } => allowed,
             };
@@ -1770,6 +1991,7 @@ pub(crate) fn call_network(
                         recorded_yet: false,
                         sent: Vec::new(),
                         position: -1,
+                        websocket: ClientFrames::new(),
                     }));
                     let val =
                         heap.alloc_capability(Capability::Connection, conn_ty, Rc::new(conn_cap))?;
@@ -1794,18 +2016,13 @@ pub(crate) fn call_network(
                         port: port_u16,
                         sent: Vec::new(),
                         active: ActiveScriptedReply::Pending,
+                        websocket: ClientFrames::new(),
                     }));
                     let val =
                         heap.alloc_capability(Capability::Connection, conn_ty, Rc::new(conn_cap))?;
                     make_network_ok(heap, types, result_ty, val)
                 }
-                NetworkCap::Real { .. } => {
-                    if u64::from(open_connections.get()) >= MO_LIMIT_OPEN_CONNECTIONS {
-                        return Err(HostError::Bug {
-                            reason: "too many connections open at once",
-                            detail: None,
-                        });
-                    }
+                NetworkCap::Real { pool, .. } => {
                     if !host_named(host_str.as_bytes()) {
                         return make_network_error(
                             heap,
@@ -1829,48 +2046,180 @@ pub(crate) fn call_network(
                     }
                     let now = Instant::now();
                     let dur = Duration::from_micros(within_us as u64);
-                    // Saturate far future durations cleanly without panicking.
-                    let deadline = now
-                        .checked_add(dur)
-                        .unwrap_or_else(|| now + Duration::from_secs(365 * 24 * 3600 * 100));
+                    let deadline = saturating_deadline(dur);
 
-                    let addrs = match resolve_host_with_deadline(host_str, port_u16, deadline) {
-                        Ok(a) => a,
-                        Err(err) => {
-                            return make_network_error(heap, types, result_ty, err, &args[1], port);
-                        }
+                    let peer = Peer {
+                        host: host_str.to_ascii_lowercase(),
+                        port: port_u16,
+                        secure,
                     };
-                    let stream = match open_tcp_socket(&addrs, deadline) {
-                        Ok(s) => s,
-                        Err(err) => {
-                            return make_network_error(heap, types, result_ty, err, &args[1], port);
+                    let reused = pool.borrow_mut().take(&peer);
+                    let socket = if let Some(socket) = reused {
+                        socket
+                    } else {
+                        if u64::from(open_connections.get()) >= MO_LIMIT_OPEN_CONNECTIONS {
+                            pool.borrow_mut().idle.pop_front();
                         }
-                    };
-                    let transport = if secure {
-                        match tls_handshake(stream, host_str, deadline) {
-                            Ok(tls) => RealTransport::Tls(Box::new(tls)),
-                            Err(err) => {
+                        if u64::from(open_connections.get()) >= MO_LIMIT_OPEN_CONNECTIONS {
+                            return Err(HostError::Bug {
+                                reason: "too many connections open at once",
+                                detail: None,
+                            });
+                        }
+                        let opened = (|| {
+                            let addresses =
+                                resolve_host_with_deadline(host_str, port_u16, deadline)?;
+                            let stream = open_tcp_socket(&addresses, deadline)?;
+                            if secure {
+                                tls_handshake(stream, host_str, deadline)
+                                    .map(|tls| RealTransport::Tls(Box::new(tls)))
+                            } else {
+                                Ok(RealTransport::Plain(stream))
+                            }
+                        })();
+                        let transport = match opened {
+                            Ok(transport) => transport,
+                            Err(error) => {
                                 return make_network_error(
-                                    heap, types, result_ty, err, &args[1], port,
+                                    heap, types, result_ty, error, &args[1], port,
                                 );
                             }
+                        };
+                        open_connections.set(open_connections.get() + 1);
+                        SocketLease {
+                            transport,
+                            open_connections: Rc::clone(open_connections),
                         }
-                    } else {
-                        RealTransport::Plain(stream)
                     };
-
                     let real_conn = RealConnection {
-                        transport,
-                        deadline,
-                        open_connections: Rc::clone(open_connections),
+                        socket: Some(socket),
+                        started: now,
+                        idle_timeout: dur,
+                        total_deadline: Some(deadline),
+                        return_to: Some((Rc::clone(pool), peer)),
+                        websocket: ClientFrames::new(),
                     };
-                    open_connections.set(open_connections.get() + 1);
                     let conn_cap = ConnectionCap::Real(RefCell::new(real_conn));
                     let val =
                         heap.alloc_capability(Capability::Connection, conn_ty, Rc::new(conn_cap))?;
                     make_network_ok(heap, types, result_ty, val)
                 }
             }
+        }
+
+        HostOpId::ConnectionWebsocketKeyRaw => {
+            let connection =
+                crate::downcast_cap::<ConnectionCap>(&args[0], "Connection capability");
+            let mut nonce = *b"the sample nonce";
+            if matches!(connection, ConnectionCap::Real(_)) {
+                getrandom::fill(&mut nonce).map_err(websocket_entropy_failed)?;
+            }
+            client_frames(connection).start();
+            let key = websocket::encode_base64(&nonce);
+            let expected = websocket::expected_accept(&key);
+            let layout = types
+                .find_tuple_layout(result_ty)
+                .ok_or(HostError::Internal {
+                    reason: "internal error: WebSocket handshake tuple layout",
+                })?;
+            let fields = vec![heap.alloc_text(key)?, heap.alloc_text(expected)?];
+            Ok(heap.construct(types, layout, fields)?)
+        }
+        HostOpId::ConnectionWebsocketFrameRaw => {
+            let connection =
+                crate::downcast_cap::<ConnectionCap>(&args[0], "Connection capability");
+            let payload = args[2].as_bytes();
+            let opcode = args[1].as_int();
+            if !matches!(opcode, 1 | 2 | 8 | 9 | 10)
+                || payload.len() > websocket::MAX_MESSAGE
+                || (opcode >= 8 && payload.len() > 125)
+            {
+                return Ok(heap.make_option(types, result_ty, None)?);
+            }
+            let mut key = client_frames(connection).next_fake_mask();
+            if matches!(connection, ConnectionCap::Real(_)) {
+                getrandom::fill(&mut key).map_err(websocket_entropy_failed)?;
+            }
+            let bytes = heap.alloc_bytes(websocket::masked_frame(opcode as u8, payload, key))?;
+            Ok(heap.make_option(types, result_ty, Some(bytes))?)
+        }
+        HostOpId::ConnectionWebsocketStepRaw => {
+            let connection =
+                crate::downcast_cap::<ConnectionCap>(&args[0], "Connection capability");
+            let event = client_frames(connection).step(args[1].as_bytes());
+            let Some((code, payload)) = event else {
+                return Ok(heap.make_option(types, result_ty, None)?);
+            };
+            let tuple_ty = types.get(result_ty).cases[1].fields[0].ty;
+            let layout = types
+                .find_tuple_layout(tuple_ty)
+                .ok_or(HostError::Internal {
+                    reason: "internal error: WebSocket message tuple layout",
+                })?;
+            let fields = vec![Value::Int(code), heap.alloc_bytes(payload)?];
+            let value = heap.construct(types, layout, fields)?;
+            Ok(heap.make_option(types, result_ty, Some(value))?)
+        }
+
+        HostOpId::ConnectionRecycle => {
+            let conn = crate::downcast_cap::<ConnectionCap>(&args[0], "Connection capability");
+            if let ConnectionCap::Real(conn) = conn {
+                conn.borrow_mut().recycle();
+            }
+            Ok(Value::Unit)
+        }
+
+        HostOpId::ConnectionSetTimeouts => {
+            let conn = crate::downcast_cap::<ConnectionCap>(&args[0], "Connection capability");
+            let Ok(idle) = u64::try_from(args[1].as_duration()) else {
+                return make_network_error(
+                    heap,
+                    types,
+                    result_ty,
+                    NetErr::TimedOut,
+                    &Value::Unit,
+                    0,
+                );
+            };
+            let total = if let Value::ChoiceInline {
+                payload: mo_heap::InlinePayload::Duration(micros),
+                ..
+            } = args[2]
+            {
+                let Ok(total) = u64::try_from(micros) else {
+                    return make_network_error(
+                        heap,
+                        types,
+                        result_ty,
+                        NetErr::TimedOut,
+                        &Value::Unit,
+                        0,
+                    );
+                };
+                Some(Duration::from_micros(total))
+            } else {
+                None
+            };
+            if idle == 0 || total.is_some_and(|limit| limit.is_zero()) {
+                return make_network_error(
+                    heap,
+                    types,
+                    result_ty,
+                    NetErr::TimedOut,
+                    &Value::Unit,
+                    0,
+                );
+            }
+            if let ConnectionCap::Real(conn) = conn {
+                let mut conn = conn.borrow_mut();
+                conn.idle_timeout = Duration::from_micros(idle);
+                conn.total_deadline = total.map(|limit| {
+                    conn.started
+                        .checked_add(limit)
+                        .unwrap_or_else(|| saturating_deadline(limit))
+                });
+            }
+            make_network_ok(heap, types, result_ty, Value::Unit)
         }
 
         HostOpId::ConnectionSend => {
@@ -1880,6 +2229,9 @@ pub(crate) fn call_network(
                 ConnectionCap::Fake(cell) => {
                     let mut fake = cell.borrow_mut();
                     if fake.position >= 0 {
+                        if fake.websocket.started() {
+                            return make_network_ok(heap, types, result_ty, Value::Unit);
+                        }
                         return make_network_error(
                             heap,
                             types,
@@ -1905,6 +2257,9 @@ pub(crate) fn call_network(
                 ConnectionCap::Scripted(cell) => {
                     let mut scripted = cell.borrow_mut();
                     if !matches!(scripted.active, ActiveScriptedReply::Pending) {
+                        if scripted.websocket.started() {
+                            return make_network_ok(heap, types, result_ty, Value::Unit);
+                        }
                         return make_network_error(
                             heap,
                             types,
@@ -2144,9 +2499,15 @@ mod tests {
             .expect("trusted IP SAN handshake");
         let open_conns = Rc::new(Cell::new(1));
         let mut rconn = RealConnection {
-            transport: RealTransport::Tls(Box::new(tls)),
-            deadline,
-            open_connections: Rc::clone(&open_conns),
+            socket: Some(SocketLease {
+                transport: RealTransport::Tls(Box::new(tls)),
+                open_connections: Rc::clone(&open_conns),
+            }),
+            started: Instant::now(),
+            idle_timeout: Duration::from_secs(5),
+            total_deadline: Some(deadline),
+            return_to: None,
+            websocket: ClientFrames::new(),
         };
         real_send_all(&mut rconn, b"ping-tls").unwrap();
         let mut buf = [0u8; 64];
@@ -2162,9 +2523,15 @@ mod tests {
         let tls = tls_handshake_with_store(tcp, "localhost", deadline, Arc::clone(&trusted_store))
             .expect("trusted DNS SAN handshake");
         let mut rconn = RealConnection {
-            transport: RealTransport::Tls(Box::new(tls)),
-            deadline,
-            open_connections: Rc::new(Cell::new(1)),
+            socket: Some(SocketLease {
+                transport: RealTransport::Tls(Box::new(tls)),
+                open_connections: Rc::new(Cell::new(1)),
+            }),
+            started: Instant::now(),
+            idle_timeout: Duration::from_secs(5),
+            total_deadline: Some(deadline),
+            return_to: None,
+            websocket: ClientFrames::new(),
         };
         real_send_all(&mut rconn, b"sni").unwrap();
         let n = real_receive_some(&mut rconn, &mut buf).unwrap();

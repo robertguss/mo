@@ -3,6 +3,7 @@
 module Http
 expose Request(..),
 Response(..),
+MultipartPart(..),
 HttpError(..),
 SseEvent(..),
 Stream,
@@ -24,6 +25,11 @@ form,
 json,
 text,
 within,
+idle_timeout,
+total_timeout,
+follow_redirects,
+keep_alive,
+multipart,
 max_body,
 send,
 open_stream,
@@ -38,6 +44,9 @@ collect,
 ok?,
 reply,
 replies
+use BytesBuilder
+use Compress
+use Crypto
 use Json
 use Url
 
@@ -47,7 +56,18 @@ struct Request
   headers: List((Text, Text))
   body: Bytes
   timeout: Duration
+  idle: Duration
+  total: Option(Duration)
+  redirects: Int
+  keep_alive?: Bool
   body_limit: Int
+end
+
+struct MultipartPart
+  name: Text
+  filename: Option(Text)
+  content_type: Option(Text)
+  body: Bytes
 end
 
 struct Response
@@ -75,6 +95,7 @@ struct HeadRead
   headers: List((Text, Text))
   mode: BodyMode
   rest: Bytes
+  reusable?: Bool
 end
 
 ## An open streaming HTTP/1.1 response handle backed by an active `Connection`.
@@ -87,6 +108,7 @@ struct Stream
   received: Int
   body_limit: Int
   done?: Bool
+  reusable?: Bool
   sse_buf: Bytes
 end
 
@@ -146,6 +168,10 @@ fn get(url: Text) : Request
         headers: [],
         body: "".bytes,
         timeout: 30.seconds,
+        idle: 30.seconds,
+        total: None,
+        redirects: 0,
+        keep_alive?: false,
         body_limit: 16777216
       )
   end
@@ -189,6 +215,10 @@ fn request(method: Text, url: Text) : Request
     headers: [],
     body: "".bytes,
     timeout: 30.seconds,
+    idle: 30.seconds,
+    total: None,
+    redirects: 0,
+    keep_alive?: false,
     body_limit: 16777216
   )
 end
@@ -296,7 +326,69 @@ fn within(request: Request, timeout: Duration) : Request
 
   var changed = request
   changed.timeout = timeout
+  changed.idle = timeout
+  changed.total = Some(timeout)
   changed
+end
+
+fn idle_timeout(request: Request, timeout: Duration) : Request
+  var changed = request
+  changed.idle = timeout
+  changed
+end
+
+fn total_timeout(request: Request, timeout: Option(Duration)) : Request
+  var changed = request
+  changed.total = timeout
+  changed
+end
+
+fn follow_redirects(request: Request, max_hops: Int) : Request
+  var changed = request
+  changed.redirects = max_hops.max(0).min(64)
+  changed
+end
+
+fn keep_alive(request: Request) : Request
+  var changed = request
+  changed.keep_alive? = true
+  changed
+end
+
+fn multipart(request: Request, parts: List(MultipartPart)) : Result(Request, HttpError)
+  var bodies = []
+  for part in parts
+    return Error(BadHeader(name: "Content-Disposition")) if not plain?(part.name, 32)
+    var disposition = "Content-Disposition: form-data; name=\"#{quoted_field(part.name)}\""
+    if part.filename is Some(name)
+      return Error(BadHeader(name: "Content-Disposition")) if not plain?(name, 32)
+      disposition = "#{disposition}; filename=\"#{quoted_field(name)}\""
+    end
+    var header = "#{disposition}\r\n"
+    if part.content_type is Some(kind)
+      return Error(BadHeader(name: "Content-Type")) if not plain?(kind, 32)
+      header = "#{header}Content-Type: #{kind}\r\n"
+    end
+    bodies = bodies.append(Bytes.join(["#{header}\r\n".bytes, part.body, "\r\n".bytes]))
+  end
+  digest = Crypto.sha256(Bytes.join(bodies))
+  var boundary = "mo-#{digest.to_hex}"
+  while true
+    candidate = "--#{boundary}".bytes
+    break if not bodies.any?(fn(body) body.contains?(candidate) end)
+    boundary = "mo-#{Crypto.sha256(boundary.bytes).to_hex}"
+  end
+  marker = "--#{boundary}\r\n".bytes
+  var wire = BytesBuilder.new()
+  for body in bodies
+    wire = wire.push_bytes(marker).push_bytes(body)
+  end
+  wire = wire.push_bytes("--#{boundary}--\r\n".bytes)
+  Ok(with_body(request, "multipart/form-data; boundary=#{boundary}", wire.build))
+end
+
+fn quoted_field(text: Text) : Text
+  text.replace("\\", "\\\\").replace("\"", "\\\"")
 end
 
 ## The request with `bytes` as the largest response body `send` accepts, in place of 16 MiB.
@@ -327,68 +419,26 @@ fn send(request: Request, network: Network) : Result(Response, HttpError)
     get("example.org/a").send(Network.fake({})) == Error(BadUrl(url: "example.org/a"))
   end
 
-  written = try wire(request)
-  connection = if written.target.secure
-    try network.connect_secure(written.target.host, written.target.port, request.timeout)
+  collect(try open_following(request, network, true))
+end
+
+fn decoded_response(response: Response, limit: Int) : Result(Response, HttpError)
+  coding = (response.header("Content-Encoding") or "").trim.ascii_lowercase
+  return Ok(response) if response.body.empty? or not ["gzip", "deflate"].contains?(coding)
+  max_bytes = limit.min(16777216)
+  decoded = if coding == "gzip"
+    Compress.gunzip(response.body, max_bytes)
   else
-    try network.connect(written.target.host, written.target.port, request.timeout)
+    Compress.inflate(response.body, max_bytes)
   end
-  try connection.send(written.bytes)
-  bound = Limits(headers: 65536, body: request.body_limit)
-  head = try read_head(request.method, connection, bound)
-  case head.mode
-    EmptyBody: Ok(Response(status: head.status, headers: head.headers, body: "".bytes))
-    ChunkedBody:
-      var unread = head.rest
-      var walk = start()
-      var closed = false
-      while true
-        case chunks(unread, bound, walk)
-          Ok(body): return Ok(Response(status: head.status, headers: head.headers, body: body))
-          Error(Bad(refusal)): return Error(refusal)
-          Error(More(next)):
-            if closed
-              return Error(
-                BadResponse(reason: "the connection closed before the response was whole")
-              )
-            end
-            unread = unread.slice(next.at, unread.size)
-            walk = Walk(at: 0, parts: next.parts, total: next.total)
-            part = try connection.receive(1048576)
-            if part.size == 0
-              closed = true
-            else
-              unread = if unread.size == 0: part else: Bytes.join([unread, part])
-            end
-        end
-      end
-      Error(BadResponse(reason: "the response was never whole"))
-    SizedBody(remaining: length):
-      var parts = if head.rest.size == 0: [] else: [head.rest]
-      var received_size = head.rest.size
-      while received_size < length
-        part = try connection.receive(1048576)
-        if part.size == 0
-          return Error(BadResponse(reason: "the connection closed before the response was whole"))
-        end
-        parts = parts.append(part)
-        received_size += part.size
-      end
-      body = Bytes.join(parts)
-      Ok(Response(status: head.status, headers: head.headers, body: body.slice(0, length)))
-    CloseBody:
-      var parts = if head.rest.size == 0: [] else: [head.rest]
-      var received_size = head.rest.size
-      while true
-        part = try connection.receive(1048576)
-        if part.size == 0
-          return Ok(Response(status: head.status, headers: head.headers, body: Bytes.join(parts)))
-        end
-        received_size += part.size
-        return Error(TooLarge(limit: bound.body)) if received_size > bound.body
-        parts = parts.append(part)
-      end
-      Error(BadResponse(reason: "the response was never whole"))
+  case decoded
+    Ok(body):
+      headers = response.headers.filter(fn(h)
+        not ["content-encoding", "content-length"].contains?(h.0.ascii_lowercase)
+      end)
+      Ok(Response(status: response.status, headers: headers, body: body))
+    Error(Compress.OutputLimit(limit: _)): Error(TooLarge(limit: max_bytes))
+    Error(_): Error(BadResponse(reason: "invalid compressed response"))
   end
 end
 
@@ -428,17 +478,39 @@ fn read_head(method: Text, connection: Connection, bound: Limits) : Result(HeadR
   status = try code(lines.first or "").or_fail(BadResponse(reason: "the status line is malformed"))
   headers = lines.drop(1).filter_map(fn(line) field(line) end)
   return Error(BadResponse(reason: "a header line is malformed")) if headers.size != lines.size - 1
-  if method == "HEAD" or status == 204 or status == 304
-    return Ok(HeadRead(status: status, headers: headers, mode: EmptyBody, rest: "".bytes))
-  end
   first_rest = head_bytes.slice(cut + 4, head_bytes.size)
+  reusable = (lines.first or "").starts_with?("HTTP/1.1 ") and
+    status >= 200 and
+    not headers.any?(fn(h)
+      h.0.ascii_lowercase == "connection" and
+        h.1.ascii_lowercase.split(",").any?(fn(word) word.trim == "close" end)
+    end)
+  if method == "HEAD" or status == 204 or status == 304
+    return Ok(
+      HeadRead(
+        status: status,
+        headers: headers,
+        mode: EmptyBody,
+        rest: first_rest,
+        reusable?: reusable
+      )
+    )
+  end
   codings = headers.filter(fn(h) h.0.ascii_lowercase == "transfer-encoding" end)
   if not codings.empty?
     coding = codings.map(fn(h) h.1 end).join(", ")
     if coding.ascii_lowercase != "chunked"
       return Error(BadResponse(reason: "the transfer encoding #{coding} is not supported"))
     end
-    return Ok(HeadRead(status: status, headers: headers, mode: ChunkedBody, rest: first_rest))
+    return Ok(
+      HeadRead(
+        status: status,
+        headers: headers,
+        mode: ChunkedBody,
+        rest: first_rest,
+        reusable?: reusable
+      )
+    )
   end
   if try content_length(headers) is Some(length)
     return Error(TooLarge(limit: bound.body)) if length > bound.body
@@ -447,28 +519,94 @@ fn read_head(method: Text, connection: Connection, bound: Limits) : Result(HeadR
         status: status,
         headers: headers,
         mode: SizedBody(remaining: length),
-        rest: first_rest
+        rest: first_rest,
+        reusable?: reusable
       )
     )
   end
   return Error(TooLarge(limit: bound.body)) if first_rest.size > bound.body
-  Ok(HeadRead(status: status, headers: headers, mode: CloseBody, rest: first_rest))
+  Ok(
+    HeadRead(status: status, headers: headers, mode: CloseBody, rest: first_rest, reusable?: false)
+  )
 end
 
 ## Sends `request` and returns an open streaming response once headers arrive.
 fn open_stream(request: Request, network: Network) : Result(Stream, HttpError)
+  open_following(request, network, false)
+end
+
+fn open_following(request: Request, network: Network, buffered: Bool) : Result(Stream, HttpError)
+  var current = request
+  var remaining = request.redirects
+  while true
+    response = try open_one(current, network, buffered)
+    return Ok(response) if request.redirects == 0
+    return Ok(response) if not [301, 302, 303, 307, 308].contains?(response.status)
+    location = try response.header("Location").or_fail(
+      BadResponse(reason: "redirect has no location")
+    )
+    return Error(BadResponse(reason: "redirect limit exceeded")) if remaining == 0
+    remaining -= 1
+    current = try redirect_request(current, response.status, location)
+  end
+  Error(BadResponse(reason: "the redirect was never resolved"))
+end
+
+fn redirect_request(request: Request, status: Int, location: Text) : Result(Request, HttpError)
+  base = try Url.parse(request.url).or_fail(BadUrl(url: request.url))
+  target_text = (location.split_once("#").map(fn(pair) pair.0 end) or location)
+  next_url = try Url.resolve(base, target_text).map(fn(uri) Url.to_text(uri) end).or_fail(
+    BadUrl(url: location)
+  )
+  current = try parsed(request.url).or_fail(BadUrl(url: request.url))
+  target = try parsed(next_url).or_fail(BadUrl(url: next_url))
+  return Error(BadResponse(reason: "redirect would downgrade HTTPS")) if current.secure and
+    not target.secure
+  var redirected = request
+  redirected.url = next_url
+  if current.host.ascii_lowercase != target.host.ascii_lowercase or
+    current.port != target.port or
+    current.secure != target.secure
+    redirected.headers = request.headers.filter(fn(h)
+      not [
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "x-csrf-token"
+      ].contains?(h.0.ascii_lowercase)
+    end)
+  end
+  if (status == 303 and request.method != "HEAD") or (
+    [301, 302].contains?(status) and request.method == "POST"
+  )
+    redirected.method = "GET"
+    redirected.body = "".bytes
+    redirected.headers = redirected.headers.filter(fn(h) h.0.ascii_lowercase != "content-type" end)
+  end
+  Ok(redirected)
+end
+
+fn open_one(request: Request, network: Network, buffered: Bool) : Result(Stream, HttpError)
   written = try wire(request)
   connection = if written.target.secure
     try network.connect_secure(written.target.host, written.target.port, request.timeout)
   else
     try network.connect(written.target.host, written.target.port, request.timeout)
   end
+  limit = if buffered and request.total is None: Some(request.timeout) else: request.total
+  try connection.set_timeouts(request.idle, limit)
   try connection.send(written.bytes)
   bound = Limits(headers: 65536, body: request.body_limit)
   head = try read_head(request.method, connection, bound)
   done_now = case head.mode
     EmptyBody: true
     ChunkedBody | SizedBody(remaining: _) | CloseBody: false
+  end
+  reusable = request.keep_alive? and head.reusable?
+  if done_now and reusable and head.rest.empty?
+    connection.recycle
   end
   Ok(
     Stream(
@@ -480,6 +618,7 @@ fn open_stream(request: Request, network: Network) : Result(Stream, HttpError)
       received: 0,
       body_limit: bound.body,
       done?: done_now,
+      reusable?: reusable,
       sse_buf: "".bytes
     )
   )
@@ -523,6 +662,9 @@ fn next_chunk(stream: Stream) : Result((Option(Bytes), Stream), HttpError)
       Ok((None, next))
     SizedBody(remaining: rem):
       if rem <= 0
+        if next.reusable? and next.unread.empty?
+          next.connection.recycle
+        end
         next.done? = true
         return Ok((None, next))
       end
@@ -536,10 +678,13 @@ fn next_chunk(stream: Stream) : Result((Option(Bytes), Stream), HttpError)
       take = if next.unread.size < rem: next.unread.size else: rem
       piece = next.unread.slice(0, take)
       left_rem = rem - take
-      next.unread = if left_rem == 0: "".bytes else: next.unread.slice(take, next.unread.size)
+      next.unread = next.unread.slice(take, next.unread.size)
       next.mode = SizedBody(remaining: left_rem)
       next.received += take
       if left_rem == 0
+        if next.reusable? and next.unread.empty?
+          next.connection.recycle
+        end
         next.done? = true
       end
       Ok((Some(piece), next))
@@ -583,7 +728,11 @@ fn next_chunk(stream: Stream) : Result((Option(Bytes), Stream), HttpError)
         var trailer_done = false
         while not trailer_done
           case mark_at(next.unread, "\r\n\r\n".bytes, 0, 65536, "the trailers are")
-            Ok(_t_end): trailer_done = true
+            Ok(t_end):
+              if next.reusable? and t_end + 4 == next.unread.size
+                next.connection.recycle
+              end
+              trailer_done = true
             Error(Bad(refusal)): return Error(refusal)
             Error(More(_)):
               part = try next.connection.receive(1048576)
@@ -754,7 +903,10 @@ fn collect(stream: Stream) : Result(Response, HttpError)
       None: done = true
     end
   end
-  Ok(Response(status: cur.status, headers: cur.headers, body: Bytes.join(parts)))
+  decoded_response(
+    Response(status: cur.status, headers: cur.headers, body: Bytes.join(parts)),
+    cur.body_limit
+  )
 end
 
 ## The limits `send` reads within: 64 KiB of headers and 16 MiB of body.
@@ -1318,7 +1470,8 @@ fn wire(request: Request) : Result(Wire, HttpError)
   end
   length = if sized?(request): [("Content-Length", "#{request.body.size}")] else: []
   sorted = request.headers.sort_by(fn(h) h.0.ascii_lowercase end)
-  headers = [("Host", target.authority), ("Connection", "close")].concat(length).concat(sorted)
+  persistence = if request.keep_alive?: "keep-alive" else: "close"
+  headers = [("Host", target.authority), ("Connection", persistence)].concat(length).concat(sorted)
   first = "#{request.method} #{target.path} HTTP/1.1"
   Ok(Wire(target: target, bytes: message(first, headers, request.body)))
 end
@@ -1758,4 +1911,43 @@ test "an IPv6 HTTP request dials the bare address and sends the bracketed author
   response = reply(200, "ready")
   network = Network.fake(replies([(request, response)]))
   assert request.send(network) == Ok(response)
+end
+
+test "redirects respect scope and strip credentials"
+  original = Http.post("http://example.org/start").bearer("secret").text("request")
+  redirected = Http.get("http://other.example/final")
+  response = Response(
+    status: 303,
+    headers: [("Location", redirected.url), ("Content-Length", "0")],
+    body: "".bytes
+  )
+  network = Network.fake(replies([(original, response), (redirected, reply(200, "ok"))]))
+  assert original.send(network) == Ok(response)
+  assert original.follow_redirects(2).send(network) == Ok(reply(200, "ok"))
+  assert original.follow_redirects(2).send(network.allow_hosts(["example.org"])).error?
+  assert redirect_request(Http.get("https://example.org/"), 302, "http://example.org/").error?
+end
+
+test "buffers bound decompression"
+  assert Compress.gzip(Bytes.zeroed(4096)) is Ok(zipped)
+  response = Response(status: 200, headers: [("Content-Encoding", "gzip")], body: zipped)
+  assert decoded_response(response, 4096).map(fn(item) item.body end) == Ok(Bytes.zeroed(4096))
+  assert decoded_response(response, 4095) == Error(TooLarge(limit: 4095))
+end
+
+test "multipart bodies have deterministic framing"
+  parts = [
+    MultipartPart(
+      name: "part",
+      filename: Some("file.txt"),
+      content_type: Some("text/plain"),
+      body: "data".bytes
+    )
+  ]
+  assert Http.post("https://example.org/").multipart(parts) is Ok(request)
+  assert request.body.contains?(
+    "Content-Disposition: form-data; name=\"part\"; filename=\"file.txt\"".bytes
+  )
+  assert request.body.contains?("\r\ndata\r\n".bytes)
+  assert Http.post("https://example.org/").multipart(parts) == Ok(request)
 end
