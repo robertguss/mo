@@ -15,9 +15,9 @@ from cli_gates import (
     binary_console_and_env_trace, command_binary_stdin, file_tree_confinement, mutants,
     outbound_stream_confinement, outbound_websocket, structured_tasks,
 )
-from cli_guide import emit_command, flags, guide_claims, install_command
+from cli_guide import doc_commands, emit_command, flags, guide_claims, install_command
 from cli_intent import (
-    diff_command, fix_command, promise_selection, recovery_checks, service_promise_checks,
+    diff_command, fix_bridges, fix_command, promise_selection, recovery_checks, service_promise_checks,
     strength_checks,
 )
 from cli_programs import captures, generic_imports, imported_constants, imports, observations
@@ -33,6 +33,8 @@ from cli_serve import serve_command, service_commands, service_refusals
 def check(binary):
     driver = test_helper(binary, "test-cli")
     guide_claims(binary)
+    doc_commands(binary)
+    fix_bridges(binary)
     file_tree_confinement(binary)
     binary_console_and_env_trace(binary)
     command_binary_stdin(binary)
@@ -185,8 +187,8 @@ def check(binary):
     mistake(["serve", good, "--port", "0", "--data", "state", "--allow-host", "a.example",
              "--allow-host", "b.example"],
             'flag may be given only once (except --only): "--allow-host"')
-    mistake(["bad\n\t\xff"], 'unknown command (expected check, run, test, format, fix, guide, emit, serve, fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp or deps): "bad\\x0a\\x09\\xc3\\xbf"')
-    mistake([], 'expected a command: check, run, test, format, fix, guide, emit, serve, fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp or deps')
+    mistake(["bad\n\t\xff"], 'unknown command (expected check, run, test, format, fix, guide, doc, emit, serve, fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp or deps): "bad\\x0a\\x09\\xc3\\xbf"')
+    mistake([], 'expected a command: check, run, test, format, fix, guide, doc, emit, serve, fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp or deps')
     mistake(["push", "main.mo"], 'usage: mo push FILE --admin-socket PATH [--base DIGEST] [--migrate Module.function] [--json]: "push"')
     mistake(["diff"], 'command needs a file: "diff"')
     mistake(["diff", good, good, good], f'diff takes one or two files: "{good}"')

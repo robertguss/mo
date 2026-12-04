@@ -1,7 +1,7 @@
 //! Recursive-descent parser with exact line recovery, fragment mode, and header-only mode
 //! (`src/syntax/parser.c` parity).
 
-use mo_base::{DiagBag, SourceFile, SourceMap, Span};
+use mo_base::{DiagBag, Edit, Fix, SourceFile, SourceMap, Span};
 use mo_def::ErrorCode;
 use mo_def::limits::{
     MO_CLI_CHECK_SIZE, MO_LIMIT_CHOICE_CASES, MO_LIMIT_FIELDS, MO_LIMIT_MODULE_NAMES,
@@ -274,12 +274,55 @@ impl<'a, 'd> Parser<'a, 'd> {
                 self.recover_missing(code, self.current.span, &message, Some(&reason))?;
                 return Ok(());
             }
+            if matches!(token, TokenKind::Nl | TokenKind::Assign)
+                && let Some(fix) = self.binding_keyword_fix(previous)
+            {
+                self.lx.syntax_error(
+                    self.diags,
+                    code,
+                    self.current.span,
+                    &message,
+                    Some(&reason),
+                    Some(fix),
+                );
+                return Err(ParseAbort);
+            }
             return self.err(code, self.current.span, &message, Some(&reason));
         }
         if token == TokenKind::Nl {
             self.previous = previous;
         }
         Ok(())
+    }
+
+    fn binding_keyword_fix(&self, keyword: Span) -> Option<Fix> {
+        let name = self.current;
+        if name.kind != TokenKind::Name {
+            return None;
+        }
+        let bytes = self.lx.source.bytes();
+        let line = self.lx.source.line_starts()[(name.line - 1) as usize] as usize;
+        let from = keyword.start as usize;
+        if !matches!(bytes.get(from..keyword.end as usize)?, b"let" | b"const")
+            || !bytes
+                .get(line..from)?
+                .iter()
+                .all(|b| matches!(b, b' ' | b'\t'))
+        {
+            return None;
+        }
+        let tail = bytes[name.span.end as usize..]
+            .split(|&b| b == b'\n')
+            .next()?
+            .trim_ascii_start();
+        if !tail.starts_with(b"=") || tail.starts_with(b"==") {
+            return None;
+        }
+        let span = Span::new(keyword.file, keyword.start, name.span.start);
+        Some(Fix::new(
+            Some("remove the binding keyword".into()),
+            vec![Edit::new(span, "")],
+        ))
     }
 
     fn recover_missing(

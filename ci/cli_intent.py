@@ -525,3 +525,54 @@ def fix_command(binary):
         assert result.stderr.count(b'E1407') == 2 and result.stderr.count(b'error ') == 2
         assert link.is_symlink() and '_value' in fixable.read_text()
         assert not list(folder.glob('.mo-write-*'))
+
+
+def fix_bridges(binary):
+    positives = [
+        ('test "comparisons"\n  assert 1 === 1\n  assert 1 !== 2\nend\n',
+         ['1 == 1', '1 != 2']),
+        ('test "booleans"\n  assert True and not False\nend\n',
+         ['true and not false']),
+        ('fn value(x: Int) -> Int\n  x\nend\n', ['fn value(x: Int) : Int']),
+        ('use Json\nfn value() : Json\n  Json::int(1)\nend\n', ['Json.int(1)']),
+        ('test "assignment"\n  score = 1\n  score += 1\n  score -= 1\n  assert score == 1\nend\n',
+         ['var score = 1']),
+        ('struct Rect\n  width: Int\n  height: Int\nend\nfn accepts(value: Rect) : Bool\n  value is Rect(_)\nend\n',
+         ['Rect(..)']),
+        ('fn value() : Int\n  1;\nend\n', ['  1\n']),
+        ('test "bindings"\n  let score = 1\n  const expected = 2\n  score += 1\n  assert score == expected\nend\n',
+         ['var score = 1', 'expected = 2']),
+        ('fn count(items: List(Int)) : Int\n  items.len()\nend\n', ['items.size']),
+        ('fn count(items: Map(Text, Int)) : Int\n  items.length\nend\n', ['items.size']),
+        ('fn count(items: Set(Int)) : Int\n  items.len()\nend\n', ['items.size']),
+        ('fn count(items: Bytes) : Int\n  items.length\nend\n', ['items.size']),
+    ]
+    negatives = [
+        'fn count(items: Text) : Int\n  items.length\nend\n',
+        'fn count(items: Text) : Int\n  items.len()\nend\n',
+        'fn calculate() : fn(Int) : Int\n  fn (x) -> x\nend\n',
+        'fn value(x: Int) : Int\n  x::field\nend\n',
+        'fn value() : Int\n  part = 1; part\nend\n',
+        'fn value(x: Int) : Int\n  x += 1\n  x\nend\n',
+        'struct Rect\n  width: Int\n  height: Int\nend\nfn accepts(value: Rect) : Bool\n  value is Rect(field)\nend\n',
+    ]
+    with tempfile.TemporaryDirectory(prefix="mo-fix-bridges-") as directory:
+        path = pathlib.Path(directory) / "main.mo"
+        for source, expected in positives:
+            original = "module Main\n" + source
+            path.write_text(original, encoding="utf-8")
+            preview = records(run(binary, ["fix", "--dry-run", "--json", str(path)], 1), "fix")
+            assert path.read_text(encoding="utf-8") == original
+            assert any(item.get("fixes") for item in preview), preview
+            run(binary, ["fix", str(path)], 0)
+            edited = path.read_text(encoding="utf-8")
+            assert all(piece in edited for piece in expected), edited
+            run(binary, ["check", str(path)], 0)
+        for source in negatives:
+            original = "module Main\n" + source
+            path.write_text(original, encoding="utf-8")
+            run(binary, ["fix", str(path)], 1)
+            assert path.read_text(encoding="utf-8") == original
+        path.write_text("module Main\nfn value() : Int\n  Missing\nend\n", encoding="utf-8")
+        diags = records(run(binary, ["check", "--json", str(path)], 1), "check")
+        assert [item["code"] for item in diags if item["record"] == "diagnostic"] == ["E0050"]

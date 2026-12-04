@@ -465,6 +465,9 @@ fn check_program_cmd(
 fn fix_files(cli: &Cli, output: &mut (dyn Write + Send), errors: &mut (dyn Write + Send)) -> i32 {
     let mut status = 0i32;
     for i in 0..cli.files.len() {
+        if cli.dry_run {
+            break;
+        }
         let mut result = CHECK_AGAIN;
         for _ in 0..MO_LIMIT_FIX_ROUNDS {
             if result != CHECK_AGAIN {
@@ -501,6 +504,26 @@ fn fix_files(cli: &Cli, output: &mut (dyn Write + Send), errors: &mut (dyn Write
         }
     }
     status
+}
+
+fn write_doc(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
+    let query = cli.files.first().map(|text| std::str::from_utf8(text));
+    let doc = match query {
+        Some(Err(_)) => None,
+        _ if cli.reference => None,
+        _ => crate::doc::lookup(query.and_then(Result::ok), cli.list, cli.json),
+    };
+    let Some(doc) = doc else {
+        let _ = writeln!(errors, "mo: unknown documentation query");
+        let _ = errors.flush();
+        return 2;
+    };
+    i32::from(
+        output
+            .write_all(doc.as_bytes())
+            .and_then(|()| output.flush())
+            .is_err(),
+    )
 }
 
 #[cfg(not(unix))]
@@ -1109,8 +1132,18 @@ pub fn execute_cli(
             return 0;
         }
         Command::Help => return 0,
+        Command::Doc => return write_doc(cli, output, errors),
         Command::Guide => {
-            let data = if cli.reference {
+            let data = if cli
+                .files
+                .first()
+                .is_some_and(|query| query == b"operations")
+                && !cli.reference
+            {
+                crate::doc::OPERATIONS.as_bytes()
+            } else if !cli.files.is_empty() {
+                return write_doc(cli, output, errors);
+            } else if cli.reference {
                 MO_EMBEDDED_REFERENCE.as_bytes()
             } else {
                 if MO_EMBEDDED_GUIDE.is_empty() {

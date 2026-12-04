@@ -1076,6 +1076,54 @@ impl<'a> Lexer<'a> {
             return TokenKind::Error;
         }
         let rest = &self.source.bytes()[self.pos as usize..];
+        if (rest.starts_with(b"===") || rest.starts_with(b"!==")) && self.peek(3) != Some(b'=') {
+            let span = Span::new(self.file, self.pos, self.pos + 3);
+            let replacement = if rest.starts_with(b"===") { "==" } else { "!=" };
+            self.syntax_error(
+                diags,
+                ErrorCode::SourceOperator,
+                span,
+                "use == or != for equality",
+                Some("Equality operators are == and != (reference 3.2)."),
+                Some(Fix::new(
+                    Some("use Mo equality".into()),
+                    vec![Edit::new(span, replacement)],
+                )),
+            );
+            return TokenKind::Error;
+        }
+        if rest.starts_with(b"::")
+            && self.last == TokenKind::CapName
+            && self.preceding_line == self.line
+            && rest.get(2).is_some_and(|&b| is_lower(b) || is_upper(b))
+        {
+            let span = Span::new(self.file, self.pos, self.pos + 2);
+            self.syntax_error(
+                diags,
+                ErrorCode::SourceQualification,
+                Span::new(span.file, span.start, span.start + 1),
+                "Mo separates a module from a name with ., not ::",
+                Some("Module-qualified names use . (reference 10.1)."),
+                Some(Fix::new(
+                    Some("use module qualification".into()),
+                    vec![Edit::new(span, ".")],
+                )),
+            );
+            return TokenKind::Error;
+        }
+        if rest.starts_with(b"->") && self.last == TokenKind::RParen && !self.lambda_close {
+            let start = self.source.line_starts()[(self.line - 1) as usize] as usize;
+            let header = &self.source.bytes()[start..self.pos as usize];
+            if header.trim_ascii_start().starts_with(b"fn ") {
+                let span = Span::new(self.file, self.pos, self.pos + 2);
+                self.syntax_error(
+                    diags, ErrorCode::SourceFunction, span, "a function's result type follows :, not ->",
+                    Some("A function signature uses fn and : before its result type (reference 5.1)."),
+                    Some(Fix::new(Some("use a return type colon".into()), vec![Edit::new(span, ":")])),
+                );
+                return TokenKind::Error;
+            }
+        }
         for &(pat, msg, code) in BAD {
             if rest.starts_with(pat) {
                 self.lex_error(diags, code, msg);
@@ -1193,13 +1241,22 @@ impl<'a> Lexer<'a> {
                     "A line break ends a statement; use Mo's tokens (reference 2.4).",
                 ),
             };
-            self.error(
-                diags,
-                code,
-                Span::new(self.file, start, self.pos),
-                message,
-                Some(reason),
-            );
+            let span = Span::new(self.file, start, self.pos);
+            let tail = self.source.bytes()[self.pos as usize..]
+                .split(|&b| b == b'\n')
+                .next()
+                .unwrap_or_default()
+                .trim_ascii_start();
+            let fix = (c == Some(b';')
+                && self.line_opens == 0
+                && (tail.is_empty() || tail.starts_with(b"#")))
+            .then(|| {
+                Fix::new(
+                    Some("remove the trailing semicolon".into()),
+                    vec![Edit::new(span, "")],
+                )
+            });
+            self.syntax_error(diags, code, span, message, Some(reason), fix);
             return TokenKind::Error;
         }
 

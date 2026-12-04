@@ -41,6 +41,7 @@ pub enum Command {
     Mcp = 19,
     Lsp = 20,
     Deps = 21,
+    Doc = 22,
 }
 
 impl Command {
@@ -53,6 +54,7 @@ impl Command {
     pub const fn json_name(self) -> Option<&'static str> {
         match self {
             Self::Check => Some("check"),
+            Self::Fix => Some("fix"),
             Self::Test => Some("test"),
             Self::Replay => Some("replay"),
             Self::Rehearse => Some("rehearse"),
@@ -63,7 +65,7 @@ impl Command {
             Self::Push => Some("push"),
             Self::Run
             | Self::Format
-            | Self::Fix
+            | Self::Doc
             | Self::Guide
             | Self::Emit
             | Self::Serve
@@ -87,6 +89,7 @@ impl Command {
             Self::Format => "format",
             Self::Fix => "fix",
             Self::Guide => "guide",
+            Self::Doc => "doc",
             Self::Emit => "emit",
             Self::Serve => "serve",
             Self::Fetch => "fetch",
@@ -127,6 +130,7 @@ pub struct Cli {
     pub help: bool,
     pub json: bool,
     pub list: bool,
+    pub dry_run: bool,
     pub reference: bool,
     pub emit: EmitKind,
     pub limits: Limits,
@@ -210,6 +214,7 @@ impl Default for Cli {
             help: false,
             json: false,
             list: false,
+            dry_run: false,
             reference: false,
             emit: EmitKind::None,
             limits: Limits::default(),
@@ -633,6 +638,7 @@ enum FlagId {
     Inspector,
     InspectSocket,
     Actor,
+    DryRun,
 }
 
 impl FlagId {
@@ -682,6 +688,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         maximum: 0,
         commands: cmd_mask(&[
             Command::Check,
+            Command::Doc,
+            Command::Fix,
             Command::Run,
             Command::Test,
             Command::Replay,
@@ -694,13 +702,22 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         ]),
     },
     FlagSpec {
+        id: FlagId::DryRun,
+        name: b"--dry-run",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Fix]),
+    },
+    FlagSpec {
         id: FlagId::List,
         name: b"--list",
         prefix: false,
         repeated: false,
         value: FlagValue::None,
         maximum: 0,
-        commands: cmd_mask(&[Command::Test]),
+        commands: cmd_mask(&[Command::Test, Command::Doc]),
     },
     FlagSpec {
         id: FlagId::Reference,
@@ -1432,6 +1449,7 @@ fn set_flag(
         FlagId::RlimitChild => out.rlimit_child = true,
         FlagId::Json => out.json = true,
         FlagId::List => out.list = true,
+        FlagId::DryRun => out.dry_run = true,
         FlagId::Reference => out.reference = true,
         FlagId::Only => {
             if let Some(op) = op_bytes() {
@@ -1545,7 +1563,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     let mut out = Cli::default();
     if argv.len() < 2 {
         return Err(refuse(
-            "expected a command: check, run, test, format, fix, guide, emit, serve, \
+            "expected a command: check, run, test, format, fix, guide, doc, emit, serve, \
              fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp or deps",
             None,
             None,
@@ -1656,6 +1674,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
         (b"format", Command::Format),
         (b"fix", Command::Fix),
         (b"guide", Command::Guide),
+        (b"doc", Command::Doc),
         (b"emit", Command::Emit),
         (b"serve", Command::Serve),
         (b"replay", Command::Replay),
@@ -1673,7 +1692,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
 
     let Some((_, cmd)) = COMMAND_NAMES.iter().find(|(name, _)| *name == command) else {
         return Err(refuse(
-            "unknown command (expected check, run, test, format, fix, guide, emit, serve, \
+            "unknown command (expected check, run, test, format, fix, guide, doc, emit, serve, \
              fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp or deps)",
             Some(command),
             None,
@@ -1762,11 +1781,15 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
         if arg.is_empty() {
             return Err(refuse("file name must not be empty", Some(arg), None));
         }
-        if matches!(
-            out.command,
-            Command::Guide | Command::Mcp | Command::Lsp | Command::Deps
-        ) {
+        if matches!(out.command, Command::Mcp | Command::Lsp | Command::Deps) {
             return Err(refuse("this command takes no files", Some(arg), None));
+        }
+        if matches!(out.command, Command::Guide | Command::Doc) && !out.files.is_empty() {
+            return Err(refuse(
+                "give at most one documentation query",
+                Some(arg),
+                None,
+            ));
         }
         if !out.files.is_empty()
             && matches!(
@@ -1820,6 +1843,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     if !matches!(
         out.command,
         Command::Guide
+            | Command::Doc
             | Command::Serve
             | Command::Rehearse
             | Command::Mcp
@@ -2143,6 +2167,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
 fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
     match id {
         FlagId::Json => ("", "emit newline-delimited JSON output"),
+        FlagId::DryRun => ("", "Show proposed fixes without rewriting files"),
         FlagId::List => (
             "",
             "list selected tests, promises, and examples without running them",
@@ -2314,8 +2339,12 @@ fn command_help_summary(command: Command) -> (&'static str, &'static str) {
             "Apply unambiguous compiler fixes to Mo source files.",
         ),
         Command::Guide => (
-            "usage: mo guide [--reference]",
+            "usage: mo guide [--reference | QUERY]",
             "Print the embedded Mo agent guide or Language Reference.",
+        ),
+        Command::Doc => (
+            "usage: mo doc [--list] [--json] [QUERY]",
+            "Look up embedded library signatures and CLI topics.",
         ),
         Command::Emit => (
             "usage: mo emit [FLAGS] FILE -o FILE",
@@ -2400,6 +2429,7 @@ pub fn format_help(command: Option<Command>) -> String {
                 Command::Format,
                 Command::Fix,
                 Command::Guide,
+                Command::Doc,
                 Command::Emit,
                 Command::Serve,
                 Command::Fetch,

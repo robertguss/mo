@@ -1201,7 +1201,9 @@ GUIDE = [
 
 
 def guide(binary):
-    text = " ".join(mo(binary, ["guide"], 0).stdout.decode().split())
+    quickstart = mo(binary, ["guide"], 0).stdout.decode()
+    operations = mo(binary, ["guide", "operations"], 0).stdout.decode()
+    text = " ".join((quickstart + "\n" + operations).split())
     for sentence in GUIDE:
         assert sentence in text, f"docs/agent-guide.md no longer says: {sentence}"
     # The digest search must find an executable under a deployed /opt/mo/<sha>/ checkout.
