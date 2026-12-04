@@ -352,6 +352,7 @@ struct Branch {
 
 struct WorkerRun<'a> {
     file: &'a BytecodeFile,
+    decoded: &'a [crate::decode::DecodedFunction],
     image: &'a WorkerImageSeed,
     job: &'a WorkerJob,
     budget: HeapBudget,
@@ -365,6 +366,7 @@ struct WorkerRun<'a> {
 fn run_worker(worker: WorkerRun<'_>) -> WorkerResult {
     let WorkerRun {
         file,
+        decoded,
         image,
         job,
         budget,
@@ -447,7 +449,7 @@ fn run_worker(worker: WorkerRun<'_>) -> WorkerResult {
     }
     let mut stack = VmStack::with_initial_frame(file, function, args, stack_bytes);
     let environment = definition.parameters.len();
-    stack.regs[environment] = Some(closure);
+    stack.regs[environment] = closure;
     stack.states[environment] = RegState::Owned;
     let mut running = || {
         !cancel.load(Ordering::Relaxed)
@@ -460,6 +462,7 @@ fn run_worker(worker: WorkerRun<'_>) -> WorkerResult {
     };
     let mut ctx = ExecCtx {
         file,
+        decoded,
         constants: &constants,
         captureless: &captureless,
         globals: Globals::ReadOnly(&globals),
@@ -524,11 +527,12 @@ fn run_inline(ctx: &mut ExecCtx<'_, '_, '_>, job: Job) -> ControlledOutcome {
     }
     let mut stack = VmStack::with_initial_frame(ctx.file, function, job.args, frame_bytes);
     let environment = definition.parameters.len();
-    stack.regs[environment] = Some(job.closure);
+    stack.regs[environment] = job.closure;
     stack.states[environment] = RegState::Owned;
     let restore_inline = ctx.host.set_inline_tasks(true);
     let mut inline = ExecCtx {
         file: ctx.file,
+        decoded: ctx.decoded,
         constants: ctx.constants,
         captureless: ctx.captureless,
         globals: Globals::ReadOnly(ctx.globals.as_slice()),
@@ -718,6 +722,7 @@ fn execute_parallel(
         ..ctx.limits
     };
     let file = ctx.file;
+    let decoded = ctx.decoded;
     let budget = ctx.heap.budget();
     let work = ctx.work_remaining.map(AtomicU64::new);
     let mut values = Vec::with_capacity(jobs.len());
@@ -746,6 +751,7 @@ fn execute_parallel(
                         .spawn_scoped(scope, move || {
                             let outcome = run_worker(WorkerRun {
                                 file,
+                                decoded,
                                 image,
                                 job,
                                 budget: budget.clone(),
