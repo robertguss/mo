@@ -157,8 +157,9 @@ pub fn call(
             let b = args[1].as_list();
             let len = a.len().min(b.len());
             let mut out = VecDeque::with_capacity(len);
-            for i in 0..len {
-                let pair = heap.construct(types, tuple_layout, vec![a[i].clone(), b[i].clone()])?;
+            for (left, right) in a.iter().zip(b) {
+                let pair =
+                    heap.construct(types, tuple_layout, vec![left.clone(), right.clone()])?;
                 out.push_back(pair);
             }
             Ok(heap.alloc_list(out)?)
@@ -220,7 +221,7 @@ pub fn call(
                         acc = decimal_add(acc, item.as_decimal())
                             .ok_or(PrimError::Overflow("Decimal"))?;
                     }
-                    Ok(Value::Decimal(acc))
+                    Ok(heap.decimal(acc)?)
                 }
                 TypeKind::Float => {
                     let mut acc: f64 = 0.0;

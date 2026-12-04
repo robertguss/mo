@@ -46,10 +46,7 @@ fn scalar_compare(kind: TypeKind, a: &Value, b: &Value, order: bool) -> Option<O
             (Value::Char(x), Value::Char(y)) => Some(x.cmp(y)),
             _ => None,
         },
-        TypeKind::Decimal => match (a, b) {
-            (Value::Decimal(x), Value::Decimal(y)) => Some(x.cmp(y)),
-            _ => None,
-        },
+        TypeKind::Decimal => Some(a.try_decimal()?.cmp(&b.try_decimal()?)),
         TypeKind::Float => match (a, b) {
             (Value::Float(x), Value::Float(y)) => {
                 if x.is_nan() || y.is_nan() {
@@ -78,14 +75,11 @@ fn scalar_compare(kind: TypeKind, a: &Value, b: &Value, order: bool) -> Option<O
             if order {
                 return None;
             }
-            match (a, b) {
-                (Value::Range(s1, e1), Value::Range(s2, e2)) => Some(if s1 == s2 && e1 == e2 {
-                    Ordering::Equal
-                } else {
-                    Ordering::Greater
-                }),
-                _ => None,
-            }
+            Some(if a.try_range()? == b.try_range()? {
+                Ordering::Equal
+            } else {
+                Ordering::Greater
+            })
         }
         TypeKind::Text => match (a, b) {
             (Value::Ref(rx), Value::Ref(ry)) => match (rx.obj(), ry.obj()) {
@@ -142,22 +136,19 @@ fn scalar_compare(kind: TypeKind, a: &Value, b: &Value, order: bool) -> Option<O
     }
 }
 
-fn choice_tag(v: &Value) -> u32 {
-    match v {
-        Value::ChoiceInline { tag, .. } | Value::ChoiceRef { tag, .. } => *tag,
-        _ => unreachable!("expected choice value"),
-    }
-}
-
 fn extract_seq_children(types: &TypeTable, ty: u32, v: &Value) -> Vec<(u32, Value)> {
     let t = types.get(ty);
     match t.kind {
         TypeKind::Choice => match v {
-            Value::ChoiceInline { tag, payload } => {
-                let c = &t.cases[*tag as usize];
+            Value::ChoiceInline { tag: choice, bits } => {
+                let tag = choice.tag();
+                let c = &t.cases[tag as usize];
                 if c.fields.len() == 1 {
                     let fty = c.fields[0].ty;
-                    vec![(fty, inline_payload_to_value(*payload, types.get(fty).kind))]
+                    vec![(
+                        fty,
+                        inline_payload_to_value(choice.payload(*bits), types.get(fty).kind),
+                    )]
                 } else {
                     Vec::new()
                 }
@@ -269,8 +260,8 @@ fn compare_values(
         }
         match kind {
             TypeKind::Choice => {
-                let ta = choice_tag(&a);
-                let tb = choice_tag(&b);
+                let ta = a.as_tag();
+                let tb = b.as_tag();
                 if ta != tb {
                     return Some(ta.cmp(&tb));
                 }

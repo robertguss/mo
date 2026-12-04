@@ -5,7 +5,7 @@ use mo_bytecode::TypeKind;
 use mo_bytecode::types::TypeTable;
 use mo_heap::hash::inline_payload_to_value;
 use mo_heap::print::value_print_bounded;
-use mo_heap::{HeapObj, ReuseToken, Value};
+use mo_heap::{HeapObj, Value};
 
 use crate::{Defect, ExecCtx, Outcome, RegState, VmStack};
 
@@ -26,10 +26,7 @@ impl VmCheckpoint {
                 .regs
                 .iter()
                 .map(|register| match register {
-                    Some(Value::Token(token)) => Some(Value::Token(ReuseToken {
-                        layout: token.layout,
-                        slot: None,
-                    })),
+                    Some(Value::TokenSlot { layout, .. }) => Some(Value::TokenEmpty(*layout)),
                     other => other.clone(),
                 })
                 .collect(),
@@ -346,7 +343,8 @@ fn summarize(
         }
         TypeKind::Choice => {
             let tag = match val {
-                Value::ChoiceInline { tag, .. } | Value::ChoiceRef { tag, .. } => Some(*tag),
+                Value::ChoiceInline { tag: choice, .. } => Some(choice.tag()),
+                Value::ChoiceRef { tag, .. } => Some(*tag),
                 _ => None,
             };
             if let Some(tag) = tag
@@ -384,10 +382,13 @@ fn case_values(types: &TypeTable, ty: u32, val: &Value, tag: u32) -> Result<Vec<
     match types.case_shape(ty, tag) {
         mo_bytecode::CaseShape::Empty => Ok(Vec::new()),
         mo_bytecode::CaseShape::Inline => match val {
-            Value::ChoiceInline { payload, .. } => {
+            Value::ChoiceInline { tag: choice, bits } => {
                 if case.fields.len() == 1 {
                     let fty = case.fields[0].ty;
-                    Ok(vec![inline_payload_to_value(*payload, types.get(fty).kind)])
+                    Ok(vec![inline_payload_to_value(
+                        choice.payload(*bits),
+                        types.get(fty).kind,
+                    )])
                 } else {
                     Ok(Vec::new())
                 }
@@ -503,7 +504,8 @@ pub fn inspect_value_path(
                 }
                 TypeKind::Choice => {
                     let tag = match &cur_val {
-                        Value::ChoiceInline { tag, .. } | Value::ChoiceRef { tag, .. } => *tag,
+                        Value::ChoiceInline { tag: choice, .. } => choice.tag(),
+                        Value::ChoiceRef { tag, .. } => *tag,
                         _ => return Err("choice value unavailable".to_string()),
                     };
                     if segment == "tag" {
@@ -578,30 +580,24 @@ mod tests {
     {
         let heap = Heap::new(1024);
         let value = heap.alloc_text("checkpoint".into())?;
-        let token = ReuseToken {
+        let token = Value::TokenSlot {
             layout: 42,
-            slot: Some(value.as_heap_ref().clone()),
+            slot: value.as_heap_ref().clone(),
         };
         let stack = VmStack {
             frames: Vec::new(),
-            regs: vec![Some(Value::Token(token))],
+            regs: vec![Some(token)],
             states: vec![RegState::Token],
             scratch_args: Vec::new(),
         };
         let clone = VmCheckpoint::clone_stack(&stack);
         assert!(matches!(
             clone.regs.as_slice(),
-            [Some(Value::Token(ReuseToken {
-                layout: 42,
-                slot: None
-            }))]
+            [Some(Value::TokenEmpty(42))]
         ));
         assert!(matches!(
             stack.regs.as_slice(),
-            [Some(Value::Token(ReuseToken {
-                layout: 42,
-                slot: Some(_)
-            }))]
+            [Some(Value::TokenSlot { layout: 42, .. })]
         ));
         Ok(())
     }

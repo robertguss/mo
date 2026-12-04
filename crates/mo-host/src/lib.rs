@@ -111,7 +111,7 @@ impl HandleCounter {
     fn reserve(&self, limit: u64, reason: &'static str) -> Result<(), HostError> {
         use std::sync::atomic::Ordering;
         self.0
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 (u64::from(count) < limit).then(|| count + 1)
             })
             .map(|_| ())

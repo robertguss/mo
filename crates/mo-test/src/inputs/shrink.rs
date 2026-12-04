@@ -75,9 +75,12 @@ pub(crate) fn walk_frame_init(
             match inputs.types.case_shape(ty, tag) {
                 CaseShape::Empty => {}
                 CaseShape::Inline => {
-                    if let Value::ChoiceInline { payload, .. } = value {
+                    if let Value::ChoiceInline { tag: choice, bits } = value {
                         let fty = case.fields[0].ty;
-                        let val = inline_payload_to_value(*payload, inputs.types.get(fty).kind);
+                        let val = inline_payload_to_value(
+                            choice.payload(*bits),
+                            inputs.types.get(fty).kind,
+                        );
                         frame.items.push((fty, val));
                     }
                 }
@@ -260,6 +263,7 @@ fn erase(length: u32, mut variant: u32, edit: &mut InputEdit) -> bool {
 }
 
 fn candidate(
+    heap: &Heap,
     walk: &mut InputWalk<'_>,
     ty: u32,
     value: &Value,
@@ -381,7 +385,7 @@ fn candidate(
             source: value.clone(),
             edit: Some(*edit),
         };
-        match immediate_build(&mut builder, &req) {
+        match immediate_build(heap, &mut builder, &req) {
             Ok(_) => return Ok(()),
             Err(InputResult::Done) => edit.variant += 1,
             Err(err) => return Err(err),
@@ -467,7 +471,7 @@ impl InputShrinker {
                     start: 0,
                     count: 0,
                 };
-                match candidate(&mut walk, ty, &val, cursor.variant, &mut edit) {
+                match candidate(destination, &mut walk, ty, &val, cursor.variant, &mut edit) {
                     Ok(()) => {}
                     Err(InputResult::Done) => {
                         cursor.node += 1;

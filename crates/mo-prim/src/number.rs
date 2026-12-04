@@ -335,7 +335,7 @@ pub fn call(
                 .map(Value::Int);
             Ok(heap.make_option(types, result_ty, v)?)
         }
-        PrimId::IntToDecimal => Ok(Value::Decimal(i128::from(args[0].as_int()) * DECIMAL_SCALE)),
+        PrimId::IntToDecimal => Ok(heap.decimal(i128::from(args[0].as_int()) * DECIMAL_SCALE)?),
         PrimId::IntToFloat => {
             let a = args[0].as_int();
             Ok(Value::Float(ratio_float(
@@ -405,13 +405,9 @@ pub fn call(
 
         PrimId::ByteToInt => Ok(Value::Int(i64::from(args[0].as_byte()))),
 
-        PrimId::DecimalAbs => Ok(Value::Decimal(args[0].as_decimal().abs())),
-        PrimId::DecimalMin => Ok(Value::Decimal(
-            args[0].as_decimal().min(args[1].as_decimal()),
-        )),
-        PrimId::DecimalMax => Ok(Value::Decimal(
-            args[0].as_decimal().max(args[1].as_decimal()),
-        )),
+        PrimId::DecimalAbs => Ok(heap.decimal(args[0].as_decimal().abs())?),
+        PrimId::DecimalMin => Ok(heap.decimal(args[0].as_decimal().min(args[1].as_decimal()))?),
+        PrimId::DecimalMax => Ok(heap.decimal(args[0].as_decimal().max(args[1].as_decimal()))?),
         PrimId::DecimalToInt => {
             let a = args[0].as_decimal();
             let opt = if a % DECIMAL_SCALE == 0 {
@@ -451,7 +447,7 @@ pub fn call(
                 return Err(PrimError::Overflow("Decimal"));
             }
             let v = rounded as i128;
-            Ok(Value::Decimal(if a < 0 { -v } else { v }))
+            Ok(heap.decimal(if a < 0 { -v } else { v })?)
         }
         PrimId::DecimalFloor | PrimId::DecimalCeil => {
             let a = args[0].as_decimal();
@@ -468,7 +464,7 @@ pub fn call(
                 return Err(PrimError::Overflow("Decimal"));
             }
             let v = rounded as i128;
-            Ok(Value::Decimal(if a < 0 { -v } else { v }))
+            Ok(heap.decimal(if a < 0 { -v } else { v })?)
         }
 
         PrimId::FloatAbs
@@ -522,7 +518,9 @@ pub fn call(
         PrimId::FloatIsNan => Ok(Value::Bool(args[0].as_float().is_nan())),
         PrimId::FloatIsInfinite => Ok(Value::Bool(args[0].as_float().is_infinite())),
         PrimId::FloatToDecimal => {
-            let opt = float_to_decimal(args[0].as_float()).map(Value::Decimal);
+            let opt = float_to_decimal(args[0].as_float())
+                .map(|value| heap.decimal(value))
+                .transpose()?;
             Ok(heap.make_option(types, result_ty, opt)?)
         }
         PrimId::FloatToInt => {
@@ -581,9 +579,9 @@ pub fn call(
             Ok(heap.make_option(types, result_ty, opt)?)
         }
         PrimId::DurationInMilliseconds => Ok(Value::Int(args[0].as_duration() / 1000)),
-        PrimId::DurationInSeconds => Ok(Value::Decimal(
-            i128::from(args[0].as_duration()) * 1_000_000_000_000,
-        )),
+        PrimId::DurationInSeconds => {
+            Ok(heap.decimal(i128::from(args[0].as_duration()) * 1_000_000_000_000)?)
+        }
 
         _ => unreachable!("unexpected numeric primitive {prim:?}"),
     }

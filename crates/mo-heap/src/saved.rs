@@ -354,10 +354,12 @@ fn encode_inner(
             match types.case_shape(ty, tag) {
                 CaseShape::Empty => Ok(()),
                 CaseShape::Inline => match val {
-                    Value::ChoiceInline { payload, .. } => {
+                    Value::ChoiceInline { tag: choice, bits } => {
                         let fty = case.fields[0].ty;
-                        let child =
-                            crate::hash::inline_payload_to_value(*payload, types.get(fty).kind);
+                        let child = crate::hash::inline_payload_to_value(
+                            choice.payload(*bits),
+                            types.get(fty).kind,
+                        );
                         encode_inner(types, fty, &child, w, depth + 1, nodes, node_limit)
                     }
                     _ => Err(SavedError::Invalid),
@@ -570,12 +572,12 @@ fn decode_inner(d: &mut Decoder<'_>, ty: u32, depth: u32) -> Result<Value, Saved
             if bits == (1u128 << 127) {
                 return Err(SavedError::Invalid);
             }
-            Ok(Value::Decimal(bits as i128))
+            d.heap.decimal(bits as i128).map_err(|_| SavedError::Memory)
         }
         TypeKind::Range => {
             let start = d.read_u64()? as i64;
             let end = d.read_u64()? as i64;
-            Ok(Value::Range(start, end))
+            d.heap.range(start, end).map_err(|_| SavedError::Memory)
         }
         TypeKind::Text => {
             let len = d.read_u32()? as usize;
@@ -814,6 +816,40 @@ mod tests {
     }
 
     #[test]
+    fn compact_and_spilled_scalars_keep_the_saved_wire_bytes() {
+        let types = TypeTable::finish(
+            vec![base_type(TypeKind::Decimal), base_type(TypeKind::Range)],
+            Vec::new(),
+        )
+        .unwrap();
+        let heap = Heap::new(4096);
+        for decimal in [i128::from(i64::MIN) - 1, -1, 0, i128::from(i64::MAX) + 1] {
+            let mut saved = Vec::new();
+            encode_value(&types, 0, &heap.decimal(decimal).unwrap(), &mut saved).unwrap();
+            assert_eq!(&saved[..5], b"MOSV\x01");
+            assert!(saved.ends_with(&decimal.to_le_bytes()));
+            assert_eq!(
+                decode_value(&heap, &types, 0, &saved).unwrap().as_decimal(),
+                decimal
+            );
+        }
+        for (start, end) in [(-1i64, 23i64), (i64::MIN, i64::MAX)] {
+            let mut saved = Vec::new();
+            encode_value(&types, 1, &heap.range(start, end).unwrap(), &mut saved).unwrap();
+            assert_eq!(&saved[..5], b"MOSV\x01");
+            assert_eq!(
+                &saved[saved.len() - 16..saved.len() - 8],
+                &start.to_le_bytes()
+            );
+            assert!(saved.ends_with(&end.to_le_bytes()));
+            assert_eq!(
+                decode_value(&heap, &types, 1, &saved).unwrap().as_range(),
+                (start, end)
+            );
+        }
+    }
+
+    #[test]
     fn saved_codec_round_trips_scalars_collections_records_and_choices() {
         let mut items = vec![
             base_type(TypeKind::Unit),     // 0
@@ -999,7 +1035,7 @@ mod tests {
 
         // Invalid Decimal (i128::MIN) rejected on decode.
         let mut dec_bytes = Vec::new();
-        encode_value(&types, 1, &Value::Decimal(0), &mut dec_bytes).unwrap();
+        encode_value(&types, 1, &Value::DecimalSmall(0), &mut dec_bytes).unwrap();
         let len = dec_bytes.len();
         dec_bytes[len - 16..].copy_from_slice(&(1u128 << 127).to_le_bytes());
         assert_eq!(

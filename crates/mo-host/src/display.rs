@@ -109,7 +109,7 @@ pub(crate) fn display_fake_dialogs(
     let mut dialog_responses = Vec::with_capacity(dialog_items.len());
     for item in dialog_items.iter() {
         let opt = match item {
-            Value::ChoiceInline { tag: 0, .. } => None,
+            Value::ChoiceInline { tag: choice, .. } if choice.tag() == 0 => None,
             Value::ChoiceRef { tag: 1, payload } => match payload.obj() {
                 HeapObj::Text(s) => Some(s.clone()),
                 HeapObj::CaseBlock { fields, .. } => Some(fields[0].as_text().to_string()),

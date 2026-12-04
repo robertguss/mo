@@ -9,6 +9,7 @@ pub mod equal;
 pub mod float;
 pub mod hash;
 pub mod print;
+pub mod rrb;
 pub mod saved;
 pub mod table;
 
@@ -16,14 +17,15 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use mo_bytecode::types::TypeTable;
 use mo_bytecode::{BigIntSign, Capability, CaseShape, LayoutKind, NO_INDEX};
 use mo_def::limits::{MO_LIMIT_COLLECTION_SIZE, MO_LIMIT_VALUE_BYTES};
 
 use crate::hash::inline_payload_to_value;
+use crate::rrb::{End, MoList};
 use crate::table::{MoMap, MoSet};
 
 /// Approximate overhead charged per heap allocation, matching C's 64-byte header + prefix.
@@ -38,6 +40,8 @@ pub enum HeapError {
 #[derive(Debug, Default)]
 struct BudgetInner {
     used: AtomicUsize,
+    reserved: AtomicUsize,
+    credits: Mutex<Vec<Weak<AtomicIsize>>>,
     peak: AtomicUsize,
     limit: AtomicUsize,
     scratch_used: AtomicUsize,
@@ -71,8 +75,13 @@ impl HeapBudget {
         self.inner.limit.load(Ordering::Relaxed)
     }
 
-    /// Updates the heap byte limit in place (used to temporarily scope decode/request budgets).
     pub fn set_limit(&self, limit: usize) {
+        let mut credits = self
+            .inner
+            .credits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.reclaim(&mut credits);
         self.inner.limit.store(limit, Ordering::Relaxed);
     }
 
@@ -86,45 +95,70 @@ impl HeapBudget {
         self.inner.scratch_peak.load(Ordering::Relaxed)
     }
 
-    pub fn charge(&self, bytes: usize) -> Result<(), HeapError> {
-        let limit = self.inner.limit.load(Ordering::Relaxed);
-        let mut cur = self.inner.used.load(Ordering::Relaxed);
+    fn reserve(&self, bytes: usize, quantum: usize) -> Result<usize, HeapError> {
+        let mut current = self.inner.reserved.load(Ordering::Relaxed);
         loop {
-            let next = cur.checked_add(bytes).ok_or(HeapError::OutOfMemory)?;
-            if next > limit {
+            let available = self.limit().saturating_sub(current);
+            if bytes > available {
                 return Err(HeapError::OutOfMemory);
             }
-            match self.inner.used.compare_exchange_weak(
-                cur,
-                next,
+            let grant = available.min(quantum.max(bytes));
+            match self.inner.reserved.compare_exchange_weak(
+                current,
+                current + grant,
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => {
-                    self.inner.peak.fetch_max(next, Ordering::Relaxed);
-                    return Ok(());
-                }
-                Err(observed) => cur = observed,
+                Ok(_) => return Ok(grant),
+                Err(observed) => current = observed,
             }
         }
     }
 
-    pub fn release(&self, bytes: usize) {
-        if bytes == 0 {
-            return;
-        }
-        let mut cur = self.inner.used.load(Ordering::Relaxed);
-        loop {
-            let next = cur.saturating_sub(bytes);
-            match self.inner.used.compare_exchange_weak(
-                cur,
-                next,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return,
-                Err(observed) => cur = observed,
+    fn reclaim(&self, credits: &mut Vec<Weak<AtomicIsize>>) {
+        credits.retain(|weak| {
+            let Some(credit) = weak.upgrade() else {
+                return false;
+            };
+            if let Ok(unused) = credit.try_update(Ordering::Relaxed, Ordering::Relaxed, |unused| {
+                (unused > 0).then_some(0)
+            }) {
+                self.inner
+                    .reserved
+                    .fetch_sub(unused as usize, Ordering::Relaxed);
             }
+            true
+        });
+    }
+
+    fn record_charge(&self, bytes: usize) {
+        let next = self.inner.used.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        if next > self.peak() {
+            self.inner.peak.fetch_max(next, Ordering::Relaxed);
+        }
+    }
+
+    pub fn charge(&self, bytes: usize) -> Result<(), HeapError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if self.reserve(bytes, bytes).is_err() {
+            let mut credits = self
+                .inner
+                .credits
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            self.reclaim(&mut credits);
+            self.reserve(bytes, bytes)?;
+        }
+        self.record_charge(bytes);
+        Ok(())
+    }
+
+    pub fn release(&self, bytes: usize) {
+        if bytes != 0 {
+            self.inner.used.fetch_sub(bytes, Ordering::Relaxed);
+            self.inner.reserved.fetch_sub(bytes, Ordering::Relaxed);
         }
     }
 
@@ -132,6 +166,88 @@ impl HeapBudget {
         let used = self.inner.used.load(Ordering::Relaxed);
         let limit = self.inner.limit.load(Ordering::Relaxed);
         used.checked_add(bytes).is_some_and(|next| next <= limit)
+    }
+}
+
+const LOCAL_QUANTUM: usize = 64 * 1024;
+
+pub(crate) struct LocalBudget {
+    shared: HeapBudget,
+    unused: Arc<AtomicIsize>,
+    registered: Cell<bool>,
+}
+
+impl LocalBudget {
+    fn new(shared: HeapBudget) -> Self {
+        Self {
+            shared,
+            unused: Arc::new(AtomicIsize::new(0)),
+            registered: Cell::new(false),
+        }
+    }
+
+    pub(crate) fn charge(&self, bytes: usize) -> Result<(), HeapError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        if bytes <= LOCAL_QUANTUM && self.unused.load(Ordering::Relaxed) >= bytes as isize {
+            let prior = self.unused.fetch_sub(bytes as isize, Ordering::Relaxed);
+            if prior >= bytes as isize {
+                self.shared.record_charge(bytes);
+                return Ok(());
+            }
+            self.unused.fetch_add(bytes as isize, Ordering::Relaxed);
+        }
+
+        let mut credits = self
+            .shared
+            .inner
+            .credits
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let remainder = self.unused.swap(0, Ordering::Relaxed);
+        self.shared
+            .inner
+            .reserved
+            .fetch_sub(remainder as usize, Ordering::Relaxed);
+        let grant = match self.shared.reserve(bytes, LOCAL_QUANTUM) {
+            Ok(grant) => grant,
+            Err(_) => {
+                self.shared.reclaim(&mut credits);
+                self.shared.reserve(bytes, LOCAL_QUANTUM)?
+            }
+        };
+        if grant > bytes && !self.registered.replace(true) {
+            credits.retain(|credit| credit.strong_count() != 0);
+            credits.push(Arc::downgrade(&self.unused));
+        }
+        self.unused
+            .store((grant - bytes) as isize, Ordering::Relaxed);
+        self.shared.record_charge(bytes);
+        Ok(())
+    }
+
+    pub(crate) fn release(&self, bytes: usize) {
+        self.shared.release(bytes);
+    }
+
+    fn can_charge(&self, bytes: usize) -> bool {
+        self.shared.can_charge(bytes)
+    }
+}
+
+impl Drop for LocalBudget {
+    fn drop(&mut self) {
+        let unused = self.unused.swap(0, Ordering::Relaxed);
+        self.shared
+            .inner
+            .reserved
+            .fetch_sub(unused as usize, Ordering::Relaxed);
+        if self.registered.get()
+            && let Ok(mut credits) = self.shared.inner.credits.try_lock()
+        {
+            credits.retain(|credit| credit.as_ptr() != Arc::as_ptr(&self.unused));
+        }
     }
 }
 
@@ -228,7 +344,7 @@ impl ChargedBytes {
             .ok_or(HeapError::OutOfMemory)?;
         self.budget.charge(OBJECT_OVERHEAD)?;
         let obj = HeapObj::Bytes(std::mem::take(&mut self.bytes));
-        let rc_budget = Rc::new(self.budget.clone());
+        let rc_budget = Rc::new(LocalBudget::new(self.budget.clone()));
         Ok(Value::Ref(heap_node(&rc_budget, total, obj)))
     }
 }
@@ -273,7 +389,9 @@ pub enum HeapObj {
         function: u32,
         captures: Vec<Value>,
     },
-    List(VecDeque<Value>),
+    Decimal(i128),
+    Range(i64, i64),
+    List(MoList<Value>),
     Map(MoMap),
     Set(MoSet),
     Capability(CapabilityObj),
@@ -283,11 +401,11 @@ pub struct HeapNode {
     immortal: Cell<bool>,
     hash_cache: Cell<Option<u64>>,
     charged_bytes: Cell<usize>,
-    budget: Rc<HeapBudget>,
+    budget: Rc<LocalBudget>,
     obj: HeapObj,
 }
 
-fn heap_node(budget: &Rc<HeapBudget>, total: usize, obj: HeapObj) -> HeapRef {
+fn heap_node(budget: &Rc<LocalBudget>, total: usize, obj: HeapObj) -> HeapRef {
     HeapRef(Rc::new(HeapNode {
         immortal: Cell::new(false),
         hash_cache: Cell::new(None),
@@ -319,7 +437,7 @@ impl Drop for HeapNode {
                 children.append(captures);
             }
             HeapObj::List(items) => {
-                children.extend(items.drain(..));
+                items.drain_unique(|value| children.push(value));
             }
             HeapObj::Map(map) => {
                 map.drain_values(&mut children);
@@ -330,6 +448,8 @@ impl Drop for HeapNode {
             HeapObj::Text(_)
             | HeapObj::Bytes(_)
             | HeapObj::BigInt { .. }
+            | HeapObj::Decimal(_)
+            | HeapObj::Range(..)
             | HeapObj::Capability(_) => return,
         }
         if children.is_empty() {
@@ -446,6 +566,37 @@ pub enum InlinePayload {
     Tag(u32),
 }
 
+#[derive(Clone, Copy)]
+pub struct InlineChoiceTag(u32);
+
+impl InlineChoiceTag {
+    pub fn tag(self) -> u32 {
+        self.0 & 0xffff
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "inline Char bits originate from a Rust char"
+    )]
+    pub fn payload(self, bits: u64) -> InlinePayload {
+        match self.0 >> 16 {
+            0 => InlinePayload::Empty,
+            1 => InlinePayload::Unit,
+            2 => InlinePayload::Bool(bits != 0),
+            3 => InlinePayload::Byte(bits as u8),
+            4 => InlinePayload::Int(bits as i64),
+            5 => InlinePayload::Float(f64::from_bits(bits)),
+            6 => InlinePayload::Char(char::from_u32(bits as u32).expect("valid char")),
+            7 => InlinePayload::Time(bits as i64),
+            8 => InlinePayload::Duration(bits as i64),
+            9 => InlinePayload::Tag(bits as u32),
+            _ => unreachable!("inline choice payload kind originates from InlinePayload"),
+        }
+    }
+}
+
+const _: () = assert!(mo_def::limits::MO_LIMIT_CHOICE_CASES <= u16::MAX as u64);
+
 #[derive(Clone)]
 pub struct ReuseToken {
     pub layout: u32,
@@ -462,13 +613,18 @@ pub enum Value {
     Char(char),
     Time(i64),
     Duration(i64),
-    Decimal(i128),
-    Range(i64, i64),
-    ChoiceInline { tag: u32, payload: InlinePayload },
+    DecimalSmall(i64),
+    DecimalWide(HeapRef),
+    RangeSmall(i32, i32),
+    RangeWide(HeapRef),
+    ChoiceInline { tag: InlineChoiceTag, bits: u64 },
     ChoiceRef { tag: u32, payload: HeapRef },
     Ref(HeapRef),
-    Token(ReuseToken),
+    TokenEmpty(u32),
+    TokenSlot { layout: u32, slot: HeapRef },
 }
+
+const _: () = assert!(std::mem::size_of::<Value>() == 16);
 
 #[expect(
     clippy::panic,
@@ -525,22 +681,34 @@ impl Value {
     }
 
     pub fn as_decimal(&self) -> i128 {
+        self.try_decimal()
+            .unwrap_or_else(|| panic!("expected Decimal"))
+    }
+
+    pub fn try_decimal(&self) -> Option<i128> {
         match self {
-            Value::Decimal(d) => *d,
-            _ => panic!("expected Decimal"),
+            Value::DecimalSmall(d) => Some(i128::from(*d)),
+            Value::DecimalWide(r) if let HeapObj::Decimal(d) = r.obj() => Some(*d),
+            _ => None,
         }
     }
 
     pub fn as_range(&self) -> (i64, i64) {
+        self.try_range().unwrap_or_else(|| panic!("expected Range"))
+    }
+
+    pub fn try_range(&self) -> Option<(i64, i64)> {
         match self {
-            Value::Range(s, e) => (*s, *e),
-            _ => panic!("expected Range"),
+            Value::RangeSmall(start, end) => Some((i64::from(*start), i64::from(*end))),
+            Value::RangeWide(r) if let HeapObj::Range(start, end) = r.obj() => Some((*start, *end)),
+            _ => None,
         }
     }
 
     pub fn as_tag(&self) -> u32 {
         match self {
-            Value::ChoiceInline { tag, .. } | Value::ChoiceRef { tag, .. } => *tag,
+            Value::ChoiceInline { tag: choice, .. } => choice.tag(),
+            Value::ChoiceRef { tag, .. } => *tag,
             _ => panic!("expected Choice"),
         }
     }
@@ -573,7 +741,7 @@ impl Value {
         }
     }
 
-    pub fn as_list(&self) -> &VecDeque<Value> {
+    pub fn as_list(&self) -> &MoList<Value> {
         match self.as_heap_ref().obj() {
             HeapObj::List(l) => l,
             _ => panic!("expected List"),
@@ -601,7 +769,48 @@ impl Value {
         }
     }
 
-    pub fn to_inline_payload(&self) -> InlinePayload {
+    pub fn inline_choice(tag: u32, payload: InlinePayload) -> Self {
+        assert!(u16::try_from(tag).is_ok(), "verified choice tag fits u16");
+        let (kind, bits) = match payload {
+            InlinePayload::Empty => (0, 0),
+            InlinePayload::Unit => (1, 0),
+            InlinePayload::Bool(b) => (2, u64::from(b)),
+            InlinePayload::Byte(b) => (3, u64::from(b)),
+            InlinePayload::Int(n) => (4, n as u64),
+            InlinePayload::Float(x) => (5, x.to_bits()),
+            InlinePayload::Char(c) => (6, u64::from(u32::from(c))),
+            InlinePayload::Time(t) => (7, t as u64),
+            InlinePayload::Duration(d) => (8, d as u64),
+            InlinePayload::Tag(t) => (9, u64::from(t)),
+        };
+        Self::ChoiceInline {
+            tag: InlineChoiceTag(tag | (kind << 16)),
+            bits,
+        }
+    }
+
+    pub fn from_token(token: ReuseToken) -> Self {
+        match token.slot {
+            Some(slot) => Self::TokenSlot {
+                layout: token.layout,
+                slot,
+            },
+            None => Self::TokenEmpty(token.layout),
+        }
+    }
+
+    pub fn into_token(self) -> Option<ReuseToken> {
+        match self {
+            Self::TokenSlot { layout, slot } => Some(ReuseToken {
+                layout,
+                slot: Some(slot),
+            }),
+            Self::TokenEmpty(layout) => Some(ReuseToken { layout, slot: None }),
+            _ => None,
+        }
+    }
+
+    fn to_inline_payload(&self) -> InlinePayload {
         match self {
             Value::Unit => InlinePayload::Unit,
             Value::Bool(b) => InlinePayload::Bool(*b),
@@ -611,7 +820,7 @@ impl Value {
             Value::Char(c) => InlinePayload::Char(*c),
             Value::Time(t) => InlinePayload::Time(*t),
             Value::Duration(d) => InlinePayload::Duration(*d),
-            Value::ChoiceInline { tag, .. } => InlinePayload::Tag(*tag),
+            Value::ChoiceInline { tag: choice, .. } => InlinePayload::Tag(choice.tag()),
             _ => panic!("value cannot be stored as inline choice payload"),
         }
     }
@@ -636,7 +845,7 @@ fn process_hash_key() -> [u64; 2] {
 }
 
 pub struct Heap {
-    budget: Rc<HeapBudget>,
+    budget: Rc<LocalBudget>,
     hash_key: [u64; 2],
 }
 
@@ -660,13 +869,13 @@ impl Heap {
 
     pub fn with_budget_and_hash_key(budget: HeapBudget, hash_key: [u64; 2]) -> Self {
         Self {
-            budget: Rc::new(budget),
+            budget: Rc::new(LocalBudget::new(budget)),
             hash_key,
         }
     }
 
     pub fn budget(&self) -> &HeapBudget {
-        &self.budget
+        &self.budget.shared
     }
 
     pub fn hash_key(&self) -> [u64; 2] {
@@ -679,6 +888,24 @@ impl Heap {
             .ok_or(HeapError::OutOfMemory)?;
         self.budget.charge(total)?;
         Ok(heap_node(&self.budget, total, obj))
+    }
+
+    pub fn decimal(&self, value: i128) -> Result<Value, HeapError> {
+        match i64::try_from(value) {
+            Ok(small) => Ok(Value::DecimalSmall(small)),
+            Err(_) => Ok(Value::DecimalWide(
+                self.alloc_node(16, HeapObj::Decimal(value))?,
+            )),
+        }
+    }
+
+    pub fn range(&self, start: i64, end: i64) -> Result<Value, HeapError> {
+        match (i32::try_from(start), i32::try_from(end)) {
+            (Ok(start), Ok(end)) => Ok(Value::RangeSmall(start, end)),
+            _ => Ok(Value::RangeWide(
+                self.alloc_node(16, HeapObj::Range(start, end))?,
+            )),
+        }
     }
 
     pub fn alloc_text(&self, s: String) -> Result<Value, HeapError> {
@@ -709,8 +936,11 @@ impl Heap {
         if items.len() as u64 > MO_LIMIT_COLLECTION_SIZE {
             return Err(HeapError::OutOfMemory);
         }
-        let bytes = items.len().saturating_mul(CELL_SIZE);
-        Ok(Value::Ref(self.alloc_node(bytes, HeapObj::List(items))?))
+        self.alloc_list_root(MoList::from_items(&self.budget, items)?)
+    }
+
+    fn alloc_list_root(&self, items: MoList<Value>) -> Result<Value, HeapError> {
+        Ok(Value::Ref(self.alloc_node(0, HeapObj::List(items))?))
     }
 
     pub fn alloc_map(&self, map: MoMap) -> Result<Value, HeapError> {
@@ -736,14 +966,14 @@ impl Heap {
             .is_some_and(|total| self.budget.can_charge(total))
     }
 
-    pub fn can_reuse(&self, token: &ReuseToken, field_count: usize) -> bool {
+    pub fn can_reuse(&self, slot: Option<&HeapRef>, field_count: usize) -> bool {
         let Some(new_bytes) = field_count
             .checked_mul(CELL_SIZE)
             .and_then(|bytes| OBJECT_OVERHEAD.checked_add(bytes))
         else {
             return false;
         };
-        if let Some(slot) = &token.slot {
+        if let Some(slot) = slot {
             let old = slot.0.charged_bytes.get();
             if new_bytes <= old {
                 true
@@ -838,16 +1068,10 @@ impl Heap {
         mut fields: Vec<Value>,
     ) -> Result<Value, HeapError> {
         match types.case_shape(ty, tag) {
-            CaseShape::Empty => Ok(Value::ChoiceInline {
-                tag,
-                payload: InlinePayload::Empty,
-            }),
+            CaseShape::Empty => Ok(Value::inline_choice(tag, InlinePayload::Empty)),
             CaseShape::Inline => {
                 let v = fields.pop().expect("inline case has 1 field");
-                Ok(Value::ChoiceInline {
-                    tag,
-                    payload: v.to_inline_payload(),
-                })
+                Ok(Value::inline_choice(tag, v.to_inline_payload()))
             }
             CaseShape::Ref => {
                 let v = fields.pop().expect("ref case has 1 field");
@@ -912,10 +1136,11 @@ impl Heap {
         match types.case_shape(ty, case_idx) {
             CaseShape::Empty => panic!("CASE_FIELD on empty case"),
             CaseShape::Inline => match object {
-                Value::ChoiceInline { tag, payload } => {
-                    debug_assert_eq!(*tag, case_idx);
+                Value::ChoiceInline { tag: choice, bits } => {
+                    let tag = choice.tag();
+                    debug_assert_eq!(tag, case_idx);
                     let fty = types.get(ty).cases[case_idx as usize].fields[0].ty;
-                    inline_payload_to_value(*payload, types.get(fty).kind)
+                    inline_payload_to_value(choice.payload(*bits), types.get(fty).kind)
                 }
                 _ => panic!("expected ChoiceInline"),
             },
@@ -1105,6 +1330,8 @@ impl Heap {
                 HeapObj::Text(_)
                 | HeapObj::Bytes(_)
                 | HeapObj::BigInt { .. }
+                | HeapObj::Decimal(_)
+                | HeapObj::Range(..)
                 | HeapObj::Capability(_) => {}
             }
         }
@@ -1245,80 +1472,50 @@ impl Heap {
         Ok(out)
     }
 
-    pub fn list_append(&self, list: &mut Value, elem: &mut Value) -> Result<Value, HeapError> {
-        let len = list.as_list().len();
-        if (len as u64) >= MO_LIMIT_COLLECTION_SIZE {
-            return Err(HeapError::OutOfMemory);
-        }
-        let Value::Ref(ref mut r) = *list else {
-            panic!("expected List");
-        };
-        if r.can_mutate_in_place() {
-            r.update_charge(OBJECT_OVERHEAD + (len + 1) * CELL_SIZE)?;
-            let moved_elem = std::mem::replace(elem, Value::Unit);
-            if let Some(HeapObj::List(items)) = r.get_mut_unique() {
-                items.push_back(moved_elem);
-            }
+    fn edit_list(
+        &self,
+        list: &mut Value,
+        edit: impl FnOnce(&mut MoList<Value>) -> Result<(), HeapError>,
+    ) -> Result<Value, HeapError> {
+        if let Value::Ref(r) = list
+            && let Some(HeapObj::List(items)) = r.get_mut_unique()
+        {
+            edit(items)?;
             return Ok(std::mem::replace(list, Value::Unit));
         }
         let mut items = list.as_list().clone();
-        items.push_back(elem.clone());
-        let out = self.alloc_list(items)?;
+        edit(&mut items)?;
+        let out = self.alloc_list_root(items)?;
         *list = Value::Unit;
+        Ok(out)
+    }
+
+    fn list_push(&self, list: &mut Value, elem: &mut Value, end: End) -> Result<Value, HeapError> {
+        if list.as_list().len() as u64 >= MO_LIMIT_COLLECTION_SIZE {
+            return Err(HeapError::OutOfMemory);
+        }
+        let out = self.edit_list(list, |items| items.push(&self.budget, end, elem.clone()))?;
         *elem = Value::Unit;
         Ok(out)
+    }
+
+    pub fn list_append(&self, list: &mut Value, elem: &mut Value) -> Result<Value, HeapError> {
+        self.list_push(list, elem, End::Back)
     }
 
     pub fn list_prepend(&self, list: &mut Value, elem: &mut Value) -> Result<Value, HeapError> {
-        let len = list.as_list().len();
-        if (len as u64) >= MO_LIMIT_COLLECTION_SIZE {
-            return Err(HeapError::OutOfMemory);
-        }
-        let Value::Ref(ref mut r) = *list else {
-            panic!("expected List");
-        };
-        if r.can_mutate_in_place() {
-            r.update_charge(OBJECT_OVERHEAD + (len + 1) * CELL_SIZE)?;
-            let moved_elem = std::mem::replace(elem, Value::Unit);
-            if let Some(HeapObj::List(items)) = r.get_mut_unique() {
-                items.push_front(moved_elem);
-            }
-            return Ok(std::mem::replace(list, Value::Unit));
-        }
-        let mut items = list.as_list().clone();
-        items.push_front(elem.clone());
-        let out = self.alloc_list(items)?;
-        *list = Value::Unit;
-        *elem = Value::Unit;
-        Ok(out)
+        self.list_push(list, elem, End::Front)
     }
 
     pub fn list_concat(&self, list: &mut Value, right: &Value) -> Result<Value, HeapError> {
-        let rhs = right.as_list();
-        if rhs.is_empty() {
-            return Ok(std::mem::replace(list, Value::Unit));
-        }
-        let new_len = list.as_list().len().saturating_add(rhs.len());
-        if (new_len as u64) > MO_LIMIT_COLLECTION_SIZE {
+        let right = right.as_list();
+        if (list.as_list().len().saturating_add(right.len()) as u64) > MO_LIMIT_COLLECTION_SIZE {
             return Err(HeapError::OutOfMemory);
         }
-        let Value::Ref(ref mut r) = *list else {
-            panic!("expected List");
-        };
-        if r.can_mutate_in_place() {
-            r.update_charge(OBJECT_OVERHEAD + new_len * CELL_SIZE)?;
-            let rhs_items: Vec<Value> = rhs.iter().cloned().collect();
-            if let Some(HeapObj::List(items)) = r.get_mut_unique() {
-                items.extend(rhs_items);
-            }
-            return Ok(std::mem::replace(list, Value::Unit));
-        }
-        let mut items = VecDeque::with_capacity(new_len);
-        items.extend(list.as_list().iter().cloned());
-        items.extend(rhs.iter().cloned());
-        let out = self.alloc_list(items)?;
-        *list = Value::Unit;
-        Ok(out)
+        self.edit_list(list, |items| {
+            *items = items.concat(&self.budget, right)?;
+            Ok(())
+        })
     }
 
     pub fn list_slice(
@@ -1327,48 +1524,14 @@ impl Heap {
         start: usize,
         count: usize,
     ) -> Result<Value, HeapError> {
-        let old_len = list.as_list().len();
-        if start == 0 && count == old_len {
-            return Ok(std::mem::replace(list, Value::Unit));
-        }
-        let Value::Ref(ref mut r) = *list else {
-            panic!("expected List");
-        };
-        if r.can_mutate_in_place() {
-            if let Some(HeapObj::List(items)) = r.get_mut_unique() {
-                items.truncate(start + count);
-                if start != 0 {
-                    items.drain(..start);
-                }
-            }
-            r.update_charge(OBJECT_OVERHEAD + count * CELL_SIZE)?;
-            return Ok(std::mem::replace(list, Value::Unit));
-        }
-        let items: VecDeque<Value> = list
-            .as_list()
-            .iter()
-            .skip(start)
-            .take(count)
-            .cloned()
-            .collect();
-        let out = self.alloc_list(items)?;
-        *list = Value::Unit;
-        Ok(out)
+        self.edit_list(list, |items| {
+            let start = start.min(items.len());
+            items.retain_range(&self.budget, start, count.min(items.len() - start))
+        })
     }
 
     pub fn list_reverse(&self, list: &mut Value) -> Result<Value, HeapError> {
-        let Value::Ref(ref mut r) = *list else {
-            panic!("expected List");
-        };
-        if let Some(HeapObj::List(items)) = r.get_mut_unique() {
-            let slice = items.make_contiguous();
-            slice.reverse();
-            return Ok(std::mem::replace(list, Value::Unit));
-        }
-        let items: VecDeque<Value> = list.as_list().iter().rev().cloned().collect();
-        let out = self.alloc_list(items)?;
-        *list = Value::Unit;
-        Ok(out)
+        self.edit_list(list, |items| items.reverse(&self.budget))
     }
 
     pub fn list_set(
@@ -1377,38 +1540,13 @@ impl Heap {
         index: usize,
         elem: &mut Value,
     ) -> Result<Value, HeapError> {
-        let Value::Ref(ref mut r) = *list else {
-            panic!("expected List");
-        };
-        if let Some(HeapObj::List(items)) = r.get_mut_unique() {
-            items[index] = std::mem::replace(elem, Value::Unit);
-            return Ok(std::mem::replace(list, Value::Unit));
-        }
-        let mut items = list.as_list().clone();
-        items[index] = elem.clone();
-        let out = self.alloc_list(items)?;
-        *list = Value::Unit;
+        let out = self.edit_list(list, |items| items.set(&self.budget, index, elem.clone()))?;
         *elem = Value::Unit;
         Ok(out)
     }
 
     pub fn list_remove_at(&self, list: &mut Value, index: usize) -> Result<Value, HeapError> {
-        let old_len = list.as_list().len();
-        let Value::Ref(ref mut r) = *list else {
-            panic!("expected List");
-        };
-        if r.can_mutate_in_place() {
-            if let Some(HeapObj::List(items)) = r.get_mut_unique() {
-                items.remove(index);
-            }
-            r.update_charge(OBJECT_OVERHEAD + (old_len - 1) * CELL_SIZE)?;
-            return Ok(std::mem::replace(list, Value::Unit));
-        }
-        let mut items = list.as_list().clone();
-        items.remove(index);
-        let out = self.alloc_list(items)?;
-        *list = Value::Unit;
-        Ok(out)
+        self.edit_list(list, |items| items.remove(&self.budget, index))
     }
 
     pub fn map_set(
@@ -1613,7 +1751,7 @@ impl Heap {
 
 fn push_if_ref(value: &Value, stack: &mut Vec<HeapRef>) {
     match value {
-        Value::Ref(r) => stack.push(r.clone()),
+        Value::Ref(r) | Value::DecimalWide(r) | Value::RangeWide(r) => stack.push(r.clone()),
         Value::ChoiceRef { payload, .. } => stack.push(payload.clone()),
         _ => {}
     }
@@ -1625,6 +1763,72 @@ mod tests {
     use crate::decimal::{DECIMAL_SCALE, decimal_div, decimal_mul};
     use crate::float::format_float;
     use crate::print::{format_decimal, format_duration, format_time};
+
+    #[test]
+    fn unique_list_reverse_and_trim_need_no_extra_heap_space() {
+        let heap = Heap::new(1024 * 1024);
+        let mut list = heap.alloc_list((0..256).map(Value::Int).collect()).unwrap();
+        heap.budget().set_limit(heap.budget().used());
+        let mut reversed = heap.list_reverse(&mut list).unwrap();
+        let trimmed = heap.list_slice(&mut reversed, 45, 123).unwrap();
+        assert!(
+            trimmed
+                .as_list()
+                .iter()
+                .map(Value::as_int)
+                .eq((88..=210).rev())
+        );
+    }
+
+    #[test]
+    fn shared_budget_reclaims_idle_worker_credit_at_exact_limit() {
+        const LIMIT: usize = 2 * LOCAL_QUANTUM;
+        let shared = HeapBudget::new(LIMIT);
+        let ready = std::sync::Barrier::new(2);
+        let done = std::sync::Barrier::new(2);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                let heap = Heap::with_budget(shared.clone());
+                let held = heap.alloc_bytes(vec![0; 1024 - OBJECT_OVERHEAD]);
+                ready.wait();
+                done.wait();
+                assert!(held.is_ok());
+            });
+            let heap = Heap::with_budget(shared.clone());
+            ready.wait();
+            let exact = heap.alloc_bytes(vec![0; LIMIT - 1024 - OBJECT_OVERHEAD]);
+            let overflow = heap.alloc_bytes(Vec::new());
+            done.wait();
+            assert!(exact.is_ok());
+            assert_eq!(overflow.err(), Some(HeapError::OutOfMemory));
+        });
+        assert_eq!(shared.peak(), LIMIT);
+        assert_eq!(shared.used(), 0);
+    }
+
+    #[test]
+    fn shared_list_update_copies_only_a_path_and_oom_preserves_inputs() {
+        let heap = Heap::new(4 * 1024 * 1024);
+        let initial = heap
+            .alloc_list((0..100_000).map(Value::Int).collect())
+            .unwrap();
+        let mut list = initial.clone();
+        let mut replacement = Value::Int(-1);
+        let before = heap.budget().used();
+        heap.budget().set_limit(before);
+        assert_eq!(
+            heap.list_set(&mut list, 44_000, &mut replacement).err(),
+            Some(HeapError::OutOfMemory)
+        );
+        assert_eq!(list.as_list()[44_000].as_int(), 44_000);
+        assert_eq!(replacement.as_int(), -1);
+        assert_eq!(heap.budget().used(), before);
+        heap.budget().set_limit(before + 4096);
+        let edited = heap.list_set(&mut list, 44_000, &mut replacement).unwrap();
+        assert_eq!(edited.as_list()[44_000].as_int(), -1);
+        assert_eq!(initial.as_list()[44_000].as_int(), 44_000);
+        assert!(heap.budget().used() - before <= 4096);
+    }
 
     #[test]
     fn budget_enforces_limit_and_reclaims_on_drop() {

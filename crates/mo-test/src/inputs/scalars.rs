@@ -92,13 +92,14 @@ fn immediate_equal(a: &Value, b: &Value) -> bool {
         (Value::Char(x), Value::Char(y)) => x == y,
         (Value::Time(x), Value::Time(y)) => x == y,
         (Value::Duration(x), Value::Duration(y)) => x == y,
-        (Value::Decimal(x), Value::Decimal(y)) => x == y,
-        (Value::Range(s1, e1), Value::Range(s2, e2)) => s1 == s2 && e1 == e2,
+        (Value::DecimalSmall(_) | Value::DecimalWide(_), _) => a.try_decimal() == b.try_decimal(),
+        (Value::RangeSmall(..) | Value::RangeWide(_), _) => a.try_range() == b.try_range(),
         _ => false,
     }
 }
 
 pub(crate) fn immediate_build(
+    heap: &Heap,
     builder: &mut Builder<'_>,
     request: &ValueRequest,
 ) -> Result<Value, InputResult> {
@@ -257,7 +258,7 @@ pub(crate) fn immediate_build(
             } else {
                 DECIMALS[index]
             };
-            Value::Decimal(value)
+            heap.decimal(value).map_err(|_| InputResult::NoMemory)?
         }
         TypeKind::Range => {
             let (start, end) = if copy {
@@ -273,7 +274,7 @@ pub(crate) fn immediate_build(
             } else {
                 RANGES[index]
             };
-            Value::Range(start, end)
+            heap.range(start, end).map_err(|_| InputResult::NoMemory)?
         }
         _ => return Err(InputResult::Unsupported),
     };
@@ -592,6 +593,6 @@ pub(crate) fn scalar_build<'f>(
     if matches!(kind, TypeKind::Text | TypeKind::Bytes | TypeKind::BigInt) {
         blob_build(builder, heap, request)
     } else {
-        immediate_build(builder, request)
+        immediate_build(heap, builder, request)
     }
 }
