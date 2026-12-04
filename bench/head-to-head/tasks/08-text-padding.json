@@ -1,0 +1,5 @@
+{
+  "area": "cli",
+  "brief": "Apply Unicode-aware trimming and padding to the supplied text.",
+  "golden": "txt-trim-pad"
+}

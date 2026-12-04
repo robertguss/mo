@@ -1,0 +1,5 @@
+{
+  "area": "data",
+  "brief": "Report a missing JSON path as specified.",
+  "golden": "sample-json-query-missing"
+}

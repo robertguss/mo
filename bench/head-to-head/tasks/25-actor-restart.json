@@ -1,0 +1,5 @@
+{
+  "area": "services",
+  "brief": "Detect the state loss demonstrated by the recovery fixture.",
+  "golden": "service-promise-restart"
+}

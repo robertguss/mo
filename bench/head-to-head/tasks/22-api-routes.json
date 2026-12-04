@@ -1,0 +1,5 @@
+{
+  "area": "services",
+  "brief": "Implement and inspect the fixture API routes.",
+  "golden": "api-server"
+}

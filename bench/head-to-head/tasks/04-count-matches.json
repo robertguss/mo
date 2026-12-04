@@ -1,0 +1,5 @@
+{
+  "area": "cli",
+  "brief": "Print the number of matching lines per input file.",
+  "golden": "sample-find-count"
+}

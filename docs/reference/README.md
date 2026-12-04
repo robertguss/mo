@@ -1,4 +1,4 @@
-# Mo Language Reference, v0.9.0
+# Mo Language Reference, v0.9.5
 
 **Version 0.1, approved on 12 October 2026.** This is core Mo, the language that later
 versions build services, live upgrades and approved intent on. It is written to
@@ -1893,21 +1893,21 @@ caught.
 
 ### 13.3 Costs
 
-Mo promises what operations cost, not how values are stored:
+Collection costs below count the nodes visited or copied. They exclude the cost of hashing or comparing a key.
 
 | Operation | Cost |
 | --- | --- |
-| `get`, `size`, `first` and `last` on a list | constant |
-| `append` on a list, and assigning a `var`'s field | constant when the value has one holder; a copy when it's shared |
-| `get` on a map, and `has?` on a map or a set | constant on average |
-| `set` and `remove` on a map, and `add` and `remove` on a set | constant on average when the value has one holder; a copy when it's shared |
+| `get`, `size`, `first` and `last` on a list | `size` is constant. The others descend a 32-way tree. |
+| `append` on a list, and assigning a `var`'s field | `append` visits a path in the list tree. Field assignment reuses an unshared record or copies the record's fields. |
+| `get` on a map, and `has?` on a map or a set | Traverse a bitmap trie and look up the entry in the insertion-order tree. Keys with identical hashes share a bucket and are compared for equality. |
+| `set` and `remove` on a map, and `add` and `remove` on a set | Visit the trie and the insertion-order tree. Removing entries can compact the insertion log. A numeric iteration cursor seeks in that tree to the next live entry. |
 | `byte_count` | constant |
 | `char_count`, `split`, `lines`, `contains?` | proportional to the text's length |
 | `sort`, `sort_by` and `sort_by_desc` | n log n, and stable: equal keys keep their order |
 
-A value is shared when two names, fields or collections hold it. Changing a
-value with one holder reuses its memory; changing a shared value copies it
-first, and its other holders keep the old value.
+A value is shared when two names, fields or collections hold it. Collection
+updates reuse unshared nodes and copy shared nodes along the paths they change.
+Other holders keep the old value.
 
 ### 13.4 The `mo` command
 
@@ -1917,7 +1917,9 @@ reports the program's errors or emits lowered Mo Core, disassembled bytecode, or
 a compiler-exact symbol/call/test JSON index after those checks pass. With
 `--emit=symbols --json`, success still writes one index object; a check failure
 writes the usual diagnostic record stream. `--emit=symbols` cannot be combined
-with `--upgrade-from`.
+with `--upgrade-from`. `mo check --reuse [--json] FILE` reports the compiled
+functions' parameter ownership, constructor allocations, and reuse instructions.
+JSON reports include the instruction positions and their source byte spans when available.
 Use `mo fix --dry-run` to inspect proposed fixes without changing a file. `--json`
 writes the same diagnostics and edits as structured records.
 Use `mo doc` with a library or topic name to look up its embedded signature

@@ -1,0 +1,5 @@
+{
+  "area": "cli",
+  "brief": "Read and write the fixture's binary data without a text conversion.",
+  "golden": "cap-files-binary"
+}

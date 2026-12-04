@@ -1,0 +1,5 @@
+{
+  "area": "cli",
+  "brief": "Count and print text word frequencies.",
+  "golden": "txt-word-frequency"
+}

@@ -151,10 +151,8 @@ pub(super) fn loopback_ports(allowed: Option<&[u16]>) -> Result<Vec<u16>, String
     let read = child
         .stdout
         .take()
-        .expect("netstat stdout is piped")
-        .take(limit + 1)
-        .read_to_end(&mut table);
-    if read.is_err() || table.len() as u64 > limit {
+        .map(|output| output.take(limit + 1).read_to_end(&mut table));
+    if !matches!(read, Some(Ok(_))) || table.len() as u64 > limit {
         let _ = child.kill();
         let _ = child.wait();
         return Err("could not read loopback listeners within the output limit".into());

@@ -1,0 +1,5 @@
+{
+  "area": "cli",
+  "brief": "Print matching lines with their line numbers.",
+  "golden": "sample-find"
+}

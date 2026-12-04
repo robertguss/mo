@@ -1,0 +1,5 @@
+{
+  "area": "services",
+  "brief": "Serve the fixture responses and check them with fake HTTP requests.",
+  "golden": "http-fake"
+}

@@ -1,0 +1,5 @@
+{
+  "area": "data",
+  "brief": "Reject the fixture's malformed expense rows.",
+  "golden": "sample-expenses-malformed"
+}

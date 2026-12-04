@@ -32,6 +32,8 @@ BENCHMARKS = {
     "list-building": b"100000 4999950000\n",
     "map-updates": b"1000 100000 100\n",
     "text-processing": b"30000 130000\n",
+    "shared-list-snapshots": b"100000 1999000\n",
+    "shared-map-actors": b"20000 1999000 400\n",
 }
 
 
@@ -111,9 +113,19 @@ def main():
         for name, expected in BENCHMARKS.items():
             program = str((HERE / f"{name}.mo").relative_to(ROOT))
             jobs.append((program, "run", [program], ROOT, b"", expected))
+        executable = pathlib.Path(isolated) / "greet"
+        subprocess.run([str(binary), "build", "examples/greet.mo", "-o", str(executable)],
+                       cwd=ROOT, check=True)
+        jobs.append(("examples/greet.mo", "build-launch", [], ROOT, b"", b"Hello, world!\n"))
+
+        def invocation(command, arguments):
+            if command == "build-launch":
+                return [str(executable), *arguments]
+            return [str(binary), command, *arguments]
+
         measurements = []
         for program, command, arguments, cwd, stdin, expected in jobs:
-            argv = [str(binary), command, *arguments]
+            argv = invocation(command, arguments)
             measure(argv, cwd, stdin, expected)
             measurements.append({
                 "program": program, "command": command, "arguments": arguments[1:],
@@ -126,7 +138,7 @@ def main():
             for index in order:
                 program, command, arguments, cwd, stdin, expected = jobs[index]
                 measurements[index]["runs"].append(
-                    measure([str(binary), command, *arguments], cwd, stdin, expected))
+                    measure(invocation(command, arguments), cwd, stdin, expected))
         load_after = os.getloadavg()
     for row in measurements:
         walls = [run["wall_s"] for run in row["runs"]]

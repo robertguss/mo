@@ -1,0 +1,5 @@
+{
+  "area": "cli",
+  "brief": "Implement the lossless run-length archive codec under bench/v0/01-rle.",
+  "v0": "01-rle"
+}

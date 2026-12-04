@@ -1,0 +1,5 @@
+{
+  "area": "data",
+  "brief": "Store a value in SQLite and return the specified result.",
+  "golden": "sample-kv"
+}

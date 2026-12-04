@@ -1,0 +1,5 @@
+{
+  "area": "data",
+  "brief": "Print the selected structured JSON with indentation.",
+  "golden": "sample-json-query-pretty"
+}

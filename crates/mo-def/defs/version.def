@@ -1,4 +1,4 @@
 /* Canonical Mo toolchain version string. */
 #ifndef MO_VERSION
-#define MO_VERSION "0.9.0"
+#define MO_VERSION "0.9.5"
 #endif

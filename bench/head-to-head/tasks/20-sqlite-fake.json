@@ -1,0 +1,5 @@
+{
+  "area": "data",
+  "brief": "Test the SQLite interaction with a deterministic fake.",
+  "golden": "cap-sqlite-fake"
+}

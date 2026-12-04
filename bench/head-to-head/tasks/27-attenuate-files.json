@@ -1,0 +1,5 @@
+{
+  "area": "services",
+  "brief": "Enforce the authorized directory scope for file operations.",
+  "golden": "cap-files-within-escape"
+}
