@@ -261,7 +261,7 @@ fn durable_actor_admin_socket_inspector_moldable_and_mo_push() -> Result<(), Box
         let (st, trace_raw) = unix_get(&sock1, "/traces/1")?;
         assert_eq!(st, 200);
         assert!(
-            trace_raw.starts_with(b"MOTR\x01"),
+            trace_raw.starts_with(b"MOTR\x02"),
             "trace magic over admin socket"
         );
         assert!(
@@ -291,7 +291,7 @@ fn durable_actor_admin_socket_inspector_moldable_and_mo_push() -> Result<(), Box
 
         let (st, mo_trace) = http_get(port, "GET", "/__mo/traces/1.motrace")?;
         assert_eq!(st, 200);
-        assert!(mo_trace.starts_with(b"MOTR\x01"));
+        assert!(mo_trace.starts_with(b"MOTR\x02"));
         assert!(
             !mo_trace
                 .windows(b"ctrl-secret-token-777".len())

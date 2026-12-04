@@ -16,6 +16,7 @@ pub mod gates;
 pub mod inputs;
 pub mod mutants;
 pub mod promises;
+mod recording;
 pub mod recovery;
 pub mod render;
 pub mod runner;
@@ -28,6 +29,7 @@ mod tests;
 pub use anchors::{check_anchors, program_has_anchors, service_function};
 pub use deadline::{ClockMode, Deadline, DeadlineState, set_thread_clock_mode};
 pub use gates::{gate_limit, gate_start_failed, list_gates, render_gates_summary, run_gates};
+pub use recording::TestRecording;
 pub use render::{
     GATE_KILL_KINDS, GATE_KILL_NAMES, MutantTotals, Observation, ObservationKind,
     PromiseResultReport, RecoveryReport, TestOutcome, TestResult, TestTotals, UNICODE16_METRICS,

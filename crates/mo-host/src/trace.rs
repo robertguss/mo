@@ -19,7 +19,8 @@ use mo_heap::{Heap, Value};
 
 use crate::HostError;
 
-pub const TRACE_MAGIC: &[u8; 5] = b"MOTR\x01";
+pub const TRACE_MAGIC: &[u8; 5] = b"MOTR\x02";
+const TRACE_MAGIC_V1: &[u8; 5] = b"MOTR\x01";
 
 /// Returns whether an HTTP header name typically carries credentials or session material.
 #[must_use]
@@ -175,6 +176,8 @@ pub struct TraceFile {
     pub events: Vec<TraceBoundaryEvent>,
     pub outcome: TraceOutcome,
     pub total_steps: u64,
+    pub source_bundle: Vec<u8>,
+    pub initial_args: Vec<Vec<u8>>,
 }
 
 fn put_u16(out: &mut Vec<u8>, v: u16) {
@@ -393,6 +396,15 @@ pub fn encode_trace(trace: &TraceFile) -> Result<Vec<u8>, String> {
             }
         }
     }
+    put_bytes(&mut out, &trace.source_bundle)?;
+    put_u32(
+        &mut out,
+        u32::try_from(trace.initial_args.len())
+            .map_err(|_| "too many initial trace arguments".to_string())?,
+    );
+    for arg in &trace.initial_args {
+        put_bytes(&mut out, arg)?;
+    }
     if out.len() as u64 > MO_LIMIT_TRACE_BYTES {
         return Err("trace exceeds MO_LIMIT_TRACE_BYTES".to_string());
     }
@@ -510,7 +522,8 @@ pub fn decode_trace(bytes: &[u8]) -> Result<TraceFile, String> {
     if bytes.len() as u64 > MO_LIMIT_TRACE_BYTES {
         return Err("trace exceeds MO_LIMIT_TRACE_BYTES".to_string());
     }
-    if bytes.len() < TRACE_MAGIC.len() || &bytes[..TRACE_MAGIC.len()] != TRACE_MAGIC {
+    let legacy = bytes.starts_with(TRACE_MAGIC_V1);
+    if !legacy && !bytes.starts_with(TRACE_MAGIC) {
         return Err("not a .motrace file".to_string());
     }
     let mut r = Reader {
@@ -659,6 +672,17 @@ pub fn decode_trace(bytes: &[u8]) -> Result<TraceFile, String> {
             _ => return Err("trace file is corrupt".to_string()),
         }
     }
+    let (source_bundle, initial_args) = if legacy {
+        (Vec::new(), Vec::new())
+    } else {
+        let source_bundle = r.len_bytes()?.to_vec();
+        let count = r.count(mo_def::limits::MO_LIMIT_BYTECODE_PARAMETERS)?;
+        let mut arguments = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            arguments.push(r.len_bytes()?.to_vec());
+        }
+        (source_bundle, arguments)
+    };
     if r.pos != bytes.len() {
         return Err("trace file has trailing bytes".to_string());
     }
@@ -673,11 +697,11 @@ pub fn decode_trace(bytes: &[u8]) -> Result<TraceFile, String> {
         events,
         outcome,
         total_steps,
+        source_bundle,
+        initial_args,
     })
 }
 
-/// Returns whether `path` names a `.motrace` file by suffix or `MOTR\x01` magic.
-/// Never blocks on FIFOs or device nodes.
 #[must_use]
 pub fn is_trace_file(path: &Path) -> bool {
     if path.extension().is_some_and(|ext| ext == "motrace") {
@@ -710,7 +734,7 @@ pub fn is_trace_file(path: &Path) -> bool {
     }
     let mut magic = [0u8; 5];
     let mut reader = file;
-    reader.read_exact(&mut magic).is_ok() && &magic == TRACE_MAGIC
+    reader.read_exact(&mut magic).is_ok() && (&magic == TRACE_MAGIC || &magic == TRACE_MAGIC_V1)
 }
 
 fn cap_handle_id(cap: &mo_heap::CapabilityObj) -> usize {
@@ -1124,6 +1148,8 @@ impl TraceRecorder {
             events: inner.events.clone(),
             outcome,
             total_steps,
+            source_bundle: Vec::new(),
+            initial_args: Vec::new(),
         }
     }
 }
@@ -1160,7 +1186,7 @@ pub enum TraceMode {
 }
 
 struct TracePlayerInner {
-    events: Vec<TraceBoundaryEvent>,
+    events: Arc<[TraceBoundaryEvent]>,
     cursor: usize,
 }
 
@@ -1174,8 +1200,31 @@ impl TracePlayer {
     #[must_use]
     pub fn new(events: Vec<TraceBoundaryEvent>) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(TracePlayerInner { events, cursor: 0 })),
+            inner: Arc::new(Mutex::new(TracePlayerInner {
+                events: events.into(),
+                cursor: 0,
+            })),
         }
+    }
+
+    #[must_use]
+    pub fn fork_at(&self, cursor: usize) -> Option<Self> {
+        let events = Arc::clone(&self.lock().events);
+        if cursor > events.len() {
+            return None;
+        }
+        Some(Self {
+            inner: Arc::new(Mutex::new(TracePlayerInner { events, cursor })),
+        })
+    }
+
+    pub fn seek(&self, cursor: usize) -> bool {
+        let mut inner = self.lock();
+        if cursor > inner.events.len() {
+            return false;
+        }
+        inner.cursor = cursor;
+        true
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, TracePlayerInner> {
@@ -1688,6 +1737,14 @@ pub fn redact_trace_for_export(mut trace: TraceFile) -> Option<RedactedTrace> {
         for (saved, display) in args.iter_mut().zip(displays) {
             secrets.pair(saved, display)?;
         }
+    }
+    if secrets.matches_bytes(&trace.source_bundle)
+        || trace
+            .initial_args
+            .iter()
+            .any(|arg| secrets.matches_bytes(arg))
+    {
+        return None;
     }
     Some(RedactedTrace { trace, secrets })
 }

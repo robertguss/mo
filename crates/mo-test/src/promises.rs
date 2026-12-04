@@ -641,6 +641,7 @@ struct Trial<'a> {
     seen_mask: u64,
     has_input: bool,
     returned: bool,
+    recording: Option<(mo_host::TraceRecorder, u64, u32)>,
 }
 
 impl<'a> Default for Trial<'a> {
@@ -656,6 +657,7 @@ impl<'a> Default for Trial<'a> {
             seen_mask: 0,
             has_input: false,
             returned: false,
+            recording: None,
         }
     }
 }
@@ -665,6 +667,7 @@ fn evaluate(
     file: &BytecodeFile,
     promise_fn: u32,
     deadline: &Rc<RefCell<Deadline>>,
+    recording: Option<&crate::TestRecording>,
 ) -> bool {
     let subject_fn = file.debug[promise_fn as usize].subject;
     let Some(process) = trial.process.as_mut() else {
@@ -672,14 +675,21 @@ fn evaluate(
     };
     let subject_args = trial.input.clone();
     let mut keep = || deadline.borrow_mut().running();
-    let outcome = process.call_controlled(subject_fn, subject_args, Some(&mut keep), None);
+    let subject_recorder = recording.map(|config| config.start(subject_fn, process.host_mut()));
+    let (outcome, steps) =
+        process.call_controlled_counted(subject_fn, subject_args, Some(&mut keep));
+    trial.recording = subject_recorder.map(|recorder| (recorder, steps, subject_fn));
     let outcome = match outcome {
         ControlledOutcome::Returned(val) => {
             let mut promise_args = trial.input.clone();
             promise_args.push(val.clone());
             trial.value = Some(val);
             let mut keep2 = || deadline.borrow_mut().running();
-            match process.call_controlled(promise_fn, promise_args, Some(&mut keep2), None) {
+            let recorder = recording.map(|config| config.start(promise_fn, process.host_mut()));
+            let (outcome, steps) =
+                process.call_controlled_counted(promise_fn, promise_args, Some(&mut keep2));
+            trial.recording = recorder.map(|recorder| (recorder, steps, promise_fn));
+            match outcome {
                 ControlledOutcome::Returned(ans) => {
                     let cond = ans.as_int();
                     trial.returned = true;
@@ -1121,7 +1131,13 @@ pub fn run_promise_test(
             break;
         }
         calls += 1;
-        let resolved = evaluate(&mut candidate, file, function, &deadline);
+        let resolved = evaluate(
+            &mut candidate,
+            file,
+            function,
+            &deadline,
+            config.recording.as_ref(),
+        );
         if !resolved {
             interrupted(diags, observation, &deadline.borrow());
             known = false;
@@ -1208,7 +1224,13 @@ pub fn run_promise_test(
             }
             shrinking += 1;
             calls += 1;
-            if !evaluate(&mut candidate, file, function, &deadline) {
+            if !evaluate(
+                &mut candidate,
+                file,
+                function,
+                &deadline,
+                config.recording.as_ref(),
+            ) {
                 break;
             }
             let fails = candidate.outcome != TestOutcome::Passed;
@@ -1261,6 +1283,30 @@ pub fn run_promise_test(
         }
     }
 
+    if known
+        && let (Some(config), Some((recorder, steps, entry))) =
+            (&config.recording, best.recording.take())
+    {
+        let mut args = best.input.clone();
+        if entry == function {
+            args.extend(best.value.clone());
+        }
+        let outcome = best.defect.as_ref().map_or_else(
+            || mo_host::trace::TraceOutcome::Failed {
+                reason: format!("promise condition {}", best.condition),
+                detail: None,
+                frames: Vec::new(),
+            },
+            |defect| crate::recording::defect_outcome(defect, best.outcome),
+        );
+        config.write(
+            recorder.finish(outcome, steps),
+            file,
+            &args,
+            observation,
+            diags,
+        );
+    }
     if known {
         write_result(
             config,

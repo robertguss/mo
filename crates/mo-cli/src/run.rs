@@ -282,6 +282,7 @@ fn run_loaded_main(
     image: &Image,
     main_fn: u32,
     wire: &[u8],
+    source_bundle: Vec<u8>,
     root_dir: Option<&PathBuf>,
     state_dir: Option<&PathBuf>,
     output: &mut dyn Write,
@@ -428,7 +429,8 @@ fn run_loaded_main(
                 frames: trace_frames(file, &defect.frames),
             },
         };
-        let trace = rec.finish(trace_outcome, steps);
+        let mut trace = rec.finish(trace_outcome, steps);
+        trace.source_bundle = source_bundle;
         match encode_trace(&trace) {
             Ok(bytes) => write_trace_recording(dest, &trace.entry_source, &bytes, errors),
             Err(msg) => {
@@ -642,6 +644,7 @@ pub fn run_bytecode(
         &image,
         main_fn,
         &wire,
+        Vec::new(),
         root_dir.as_ref(),
         state_dir.as_ref(),
         output,
@@ -769,11 +772,26 @@ pub fn run_program(
         return 1;
     };
 
+    let source_bundle = if cli.record.is_some() {
+        let Some((bundle, _)) = mo_service::upgrade::bundle::bundle_from_loaded_program(
+            &program.modules,
+            sources,
+            false,
+            false,
+            diags,
+        ) else {
+            return 1;
+        };
+        bundle
+    } else {
+        Vec::new()
+    };
     run_loaded_main(
         cli,
         &image,
         main_fn,
         wire,
+        source_bundle,
         root_dir.as_ref(),
         state_dir.as_ref(),
         output,

@@ -76,6 +76,16 @@ pub(crate) fn compile_entry(
     library: Option<&Path>,
     errors: &mut dyn Write,
 ) -> Result<(Image, Vec<u8>), String> {
+    compile_trace_source(entry_path, &[], library, false, errors)
+}
+
+pub(crate) fn compile_trace_source(
+    entry_path: &[u8],
+    source_bundle: &[u8],
+    library: Option<&Path>,
+    test: bool,
+    errors: &mut dyn Write,
+) -> Result<(Image, Vec<u8>), String> {
     let mut sources = SourceMap::new();
     let mut diags = DiagBag::new();
     let opts = LoadOptions {
@@ -84,7 +94,21 @@ pub(crate) fn compile_entry(
         syntax_arena_limit: MO_CLI_CHECK_SIZE as usize,
     };
     let compiled = (|| -> Option<Vec<u8>> {
-        let set = load_program_bytes(&mut sources, entry_path, &opts, &mut diags)?;
+        let set = if source_bundle.is_empty() {
+            load_program_bytes(&mut sources, entry_path, &opts, &mut diags)?
+        } else {
+            let bundle = mo_service::binary::bundle::read_bundle(source_bundle)?;
+            let entry = bundle.files.iter().find(|file| file.path == bundle.entry)?;
+            sources
+                .add_bytes(entry.path.as_bytes(), entry.content.as_slice())
+                .ok()?;
+            for file in bundle.files.iter().filter(|file| file.path != bundle.entry) {
+                sources
+                    .add_bytes(file.path.as_bytes(), file.content.as_slice())
+                    .ok()?;
+            }
+            mo_check::load_bundle_with_library(&mut sources, &opts, &mut diags)?
+        };
         if diags.has_any() {
             return None;
         }
@@ -92,7 +116,11 @@ pub(crate) fn compile_entry(
         if diags.has_any() {
             return None;
         }
-        let lowered = lower_services(&prog, Some(&sources), &mut diags)?;
+        let lowered = if test {
+            mo_lower::lower_test_services(&prog, Some(&sources), &mut diags)?
+        } else {
+            lower_services(&prog, Some(&sources), &mut diags)?
+        };
         if diags.has_any() {
             return None;
         }
@@ -112,6 +140,35 @@ pub(crate) fn compile_entry(
     let image = Image::init(bc, Limits::default())
         .map_err(|boxed| format!("compiled program could not start: {}", boxed.1.reason))?;
     Ok((image, wire))
+}
+
+pub(crate) fn test_args(
+    proc: &mut Process<'_>,
+    image: &Image,
+    trace: &TraceFile,
+) -> Result<Vec<mo_heap::Value>, String> {
+    let file = image.file();
+    let function = file
+        .functions
+        .get(trace.entry_fn as usize)
+        .ok_or_else(|| "recorded test function is missing".to_string())?;
+    if function.parameters.len() != trace.initial_args.len() {
+        return Err("recorded test arguments do not match the entry function".to_string());
+    }
+    function
+        .parameters
+        .iter()
+        .zip(&trace.initial_args)
+        .map(|(param, bytes)| {
+            if bytes.is_empty() && file.types.get(param.ty).kind == TypeKind::Capability {
+                return proc
+                    .make_real_capability(param.ty)
+                    .map_err(|_| "could not prepare replay capability".to_string());
+            }
+            mo_heap::saved::decode_value(proc.heap(), &file.types, param.ty, bytes)
+                .map_err(|e| format!("invalid recorded test input: {e:?}"))
+        })
+        .collect()
 }
 
 pub(crate) fn find_main_entry(image: &Image) -> Option<u32> {
@@ -185,6 +242,30 @@ fn render_value(image: &Image, ty: u32, val: &mo_heap::Value) -> String {
 pub(crate) struct ReplayRun {
     pub(crate) class: TraceOutcomeClass,
     pub(crate) events_consumed: usize,
+}
+
+fn replay_test(image: &Image, player: TracePlayer, trace: &TraceFile) -> Result<ReplayRun, String> {
+    let mut host = HostContext::stdio(Vec::new(), Vec::new());
+    host.set_trace_player(player.clone());
+    let mut proc = Process::new(image, Limits::default(), host);
+    let args = test_args(&mut proc, image, trace)?;
+    let function = &image.file().functions[trace.entry_fn as usize];
+    let class = match proc.call(trace.entry_fn, args) {
+        Outcome::Returned(value)
+            if function.kind == FunctionKind::Promise && value.as_int() > 0 =>
+        {
+            TraceOutcomeClass::FailedLike(format!("promise condition {}", value.as_int()))
+        }
+        Outcome::Returned(value) => {
+            TraceOutcomeClass::Returned(render_value(image, function.result_type, &value))
+        }
+        Outcome::Failed(defect) => TraceOutcomeClass::FailedLike(defect.reason),
+        Outcome::Stopped(defect) => TraceOutcomeClass::StoppedLike(defect.reason),
+    };
+    Ok(ReplayRun {
+        class,
+        events_consumed: player.events_consumed(),
+    })
 }
 
 pub(crate) fn replay_main(image: &Image, player: TracePlayer) -> Result<ReplayRun, String> {
@@ -642,13 +723,115 @@ fn generate_api_test(
     Ok(out)
 }
 
+fn generate_recorded_test(trace: &TraceFile, image: &Image) -> Result<String, String> {
+    let file = image.file();
+    let function = file
+        .functions
+        .get(trace.entry_fn as usize)
+        .ok_or_else(|| "recorded test function is missing".to_string())?;
+    let debug = &file.debug[trace.entry_fn as usize];
+    let name = file.string(function.name);
+    let header = format!("test {}\n", mo_text_literal(&format!("replay {name}")));
+    if function.kind == FunctionKind::Test {
+        let source = read_source_text(trace, None)
+            .ok_or_else(|| "recorded test source is unavailable".to_string())?;
+        let body = source
+            .get(debug.start as usize..debug.end as usize)
+            .and_then(|text| text.split_once('\n').map(|(_, body)| body))
+            .ok_or_else(|| "recorded test body is unavailable".to_string())?;
+        return Ok(format!("{header}{body}\n"));
+    }
+
+    let mut host = HostContext::stdio(Vec::new(), Vec::new());
+    host.set_trace_player(TracePlayer::new(trace.events.clone()));
+    let mut process = Process::new(image, Limits::default(), host);
+    let arguments = test_args(&mut process, image, trace)?;
+    let is_promise = function.kind == FunctionKind::Promise;
+    let subject = if is_promise {
+        debug.subject
+    } else {
+        trace.entry_fn
+    };
+    let subject_function = file
+        .functions
+        .get(subject as usize)
+        .ok_or_else(|| "recorded promise subject is missing".to_string())?;
+    let subject_name = file.string(subject_function.name);
+    let module = file.string(file.modules[subject_function.module as usize].name);
+    let subject_name = subject_name
+        .strip_prefix(module)
+        .and_then(|name| name.strip_prefix('.'))
+        .unwrap_or(subject_name);
+    let subject_name = subject_name.split('@').next().unwrap_or(subject_name);
+    let script = analyze_events(trace);
+    let mut out = header;
+    let mut rendered = Vec::new();
+    for (idx, (param, value)) in subject_function
+        .parameters
+        .iter()
+        .zip(&arguments)
+        .enumerate()
+    {
+        let ty = file.types.get(param.ty);
+        let expr = if let Some(cap) = ty.capability {
+            cap_expr(cap, trace, &script)
+        } else {
+            mo_heap::print::value_print_bounded(&file.types, param.ty, value, true, 4096)
+        }
+        .ok_or_else(|| "cannot render recorded test input as Mo source".to_string())?;
+        if is_promise {
+            let binding = debug
+                .names
+                .iter()
+                .find(|name| name.reg as usize == idx && name.code_start == 0)
+                .map(|name| file.string(name.name));
+            if let Some(binding) = binding {
+                out.push_str(&format!("  {binding} = {expr}\n"));
+                rendered.push(binding.to_string());
+                continue;
+            }
+        }
+        rendered.push(expr);
+    }
+    let call = format!("{subject_name}({})", rendered.join(", "));
+    if is_promise {
+        out.push_str(&format!("  result = {call}\n"));
+        for line in &debug.lines {
+            out.push_str(&format!("  assert {}\n", file.string(line.text)));
+        }
+    } else {
+        out.push_str(&format!("  _ = {call}\n"));
+    }
+    out.push_str("end\n");
+    Ok(out)
+}
+
+fn embedded_entry_text(trace: &TraceFile) -> Option<String> {
+    let bundle = mo_service::binary::bundle::read_bundle(&trace.source_bundle)?;
+    let entry = bundle
+        .files
+        .into_iter()
+        .find(|file| file.path == bundle.entry)?;
+    String::from_utf8(entry.content).ok()
+}
+
 fn read_source_text(trace: &TraceFile, revised: Option<&[u8]>) -> Option<String> {
+    if revised.is_none() && trace.kind == TraceKind::TestFailure {
+        return embedded_entry_text(trace);
+    }
     let path_bytes: Vec<u8> = match revised {
         Some(r) => r.to_vec(),
         None => trace.entry_source.as_bytes().to_vec(),
     };
-    let bytes = std::fs::read(os_path(&path_bytes)).ok()?;
-    String::from_utf8(bytes).ok()
+    std::fs::read(os_path(&path_bytes))
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .or_else(|| {
+            revised
+                .is_none()
+                .then(|| embedded_entry_text(trace))
+                .flatten()
+        })
 }
 
 #[must_use]
@@ -694,7 +877,19 @@ pub fn run_trace_replay(
         return run_to_test(opts, &trace, &entry_bytes, output, errors);
     }
 
-    let (image, _wire) = match compile_entry(&entry_bytes, opts.library, errors) {
+    let source =
+        if fixing || (trace.kind != TraceKind::TestFailure && os_path(&entry_bytes).is_file()) {
+            &[][..]
+        } else {
+            &trace.source_bundle
+        };
+    let (image, _wire) = match compile_trace_source(
+        &entry_bytes,
+        source,
+        opts.library,
+        trace.kind == TraceKind::TestFailure,
+        errors,
+    ) {
         Ok(pair) => pair,
         Err(msg) => {
             let _ = writeln!(errors, "mo replay: {msg}");
@@ -704,6 +899,7 @@ pub fn run_trace_replay(
 
     let player = TracePlayer::new(trace.events.clone());
     let run = match trace.kind {
+        TraceKind::TestFailure => replay_test(&image, player, &trace),
         TraceKind::Main => replay_main(&image, player),
         TraceKind::ApiRequest => {
             let Some(req) = trace.http_request.clone() else {
@@ -809,15 +1005,29 @@ fn run_to_test(
     output: &mut dyn Write,
     errors: &mut dyn Write,
 ) -> i32 {
-    let (image, _wire) = match compile_entry(entry_bytes, opts.library, errors) {
+    let trace = &export.trace;
+    let source = if opts.revised_file.is_none()
+        && (trace.kind == TraceKind::TestFailure || !os_path(entry_bytes).is_file())
+    {
+        &trace.source_bundle[..]
+    } else {
+        &[]
+    };
+    let (image, _wire) = match compile_trace_source(
+        entry_bytes,
+        source,
+        opts.library,
+        trace.kind == TraceKind::TestFailure,
+        errors,
+    ) {
         Ok(pair) => pair,
         Err(msg) => {
             let _ = writeln!(errors, "mo replay: {msg}");
             return 1;
         }
     };
-    let trace = &export.trace;
     let block = match trace.kind {
+        TraceKind::TestFailure => generate_recorded_test(trace, &image),
         TraceKind::Main => {
             let Some(main_fn) = find_main_entry(&image) else {
                 let _ = writeln!(errors, "mo replay: the entry module has no main function");

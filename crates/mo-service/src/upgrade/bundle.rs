@@ -75,7 +75,7 @@ pub fn bundle_from_path_opts(
 }
 
 /// Serializes the files already read by the loader, without rereading their contents.
-pub(crate) fn bundle_from_loaded_program(
+pub fn bundle_from_loaded_program(
     set: &mo_check::load::ModuleSet,
     sources: &SourceMap,
     allow_upgrade_old: bool,
