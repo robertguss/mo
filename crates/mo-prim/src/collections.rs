@@ -179,7 +179,7 @@ pub fn call(
             let mut out = VecDeque::new();
             for item in args[0].as_list() {
                 if !seen.contains(types, heap.hash_key(), item) {
-                    seen.add(types, heap.hash_key(), item.clone());
+                    seen.add(types, heap, item.clone())?;
                     out.push_back(item.clone());
                 }
             }
@@ -189,7 +189,7 @@ pub fn call(
             let elem_ty = types.get(result_ty).parameters[0];
             let mut set = MoSet::new(elem_ty);
             for item in args[0].as_list() {
-                set.add(types, heap.hash_key(), item.clone());
+                set.add(types, heap, item.clone())?;
             }
             Ok(heap.alloc_set(set)?)
         }
@@ -199,7 +199,7 @@ pub fn call(
             for pair in args[0].as_list() {
                 let k = heap.extract_field(pair, 0);
                 let v = heap.extract_field(pair, 1);
-                map.set(types, heap.hash_key(), k, v);
+                map.set(types, heap, k, v)?;
             }
             Ok(heap.alloc_map(map)?)
         }
@@ -371,7 +371,7 @@ pub fn call(
             let rhs = args[1].as_set();
             for item in args[0].as_set().iter() {
                 if rhs.contains(types, heap.hash_key(), item) {
-                    out.add(types, heap.hash_key(), item.clone());
+                    out.add(types, heap, item.clone())?;
                 }
             }
             Ok(heap.alloc_set(out)?)
@@ -382,7 +382,7 @@ pub fn call(
             let rhs = args[1].as_set();
             for item in args[0].as_set().iter() {
                 if !rhs.contains(types, heap.hash_key(), item) {
-                    out.add(types, heap.hash_key(), item.clone());
+                    out.add(types, heap, item.clone())?;
                 }
             }
             Ok(heap.alloc_set(out)?)

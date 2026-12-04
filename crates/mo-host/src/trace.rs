@@ -757,7 +757,7 @@ fn redacted_env_map(types: &TypeTable, ty: u32, value: &Value) -> Option<Value> 
         } else {
             value
         };
-        map.set(types, heap.hash_key(), key.clone(), value.clone());
+        map.set(types, &heap, key.clone(), value.clone()).ok()?;
     }
     heap.alloc_map(map).ok()
 }

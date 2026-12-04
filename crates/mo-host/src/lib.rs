@@ -655,7 +655,7 @@ impl HostContext {
                 for (k, v) in &self.env {
                     let kv = heap.alloc_text(k.clone())?;
                     let vv = heap.alloc_text(v.clone())?;
-                    map.set(types, heap.hash_key(), kv, vv);
+                    map.set(types, heap, kv, vv)?;
                 }
                 let map_val = heap.alloc_map(map)?;
                 Ok(heap.alloc_capability(cap, ty, Rc::new(EnvState { map: map_val }))?)
@@ -2198,10 +2198,11 @@ mod tests {
             let mut m = MoMap::new(fx.text, fx.text);
             m.set(
                 &fx.types,
-                heap.hash_key(),
+                &heap,
                 heap.alloc_text(bad.into()).unwrap(),
                 heap.alloc_text("x".into()).unwrap(),
-            );
+            )
+            .unwrap();
             let mv = heap.alloc_map(m).unwrap();
             assert_eq!(
                 ctx.call(
@@ -2223,16 +2224,18 @@ mod tests {
         let mut m = MoMap::new(fx.text, fx.text);
         m.set(
             &fx.types,
-            heap.hash_key(),
+            &heap,
             heap.alloc_text("a".into()).unwrap(),
             heap.alloc_text("x".into()).unwrap(),
-        );
+        )
+        .unwrap();
         m.set(
             &fx.types,
-            heap.hash_key(),
+            &heap,
             heap.alloc_text("a/b".into()).unwrap(),
             heap.alloc_text("y".into()).unwrap(),
-        );
+        )
+        .unwrap();
         let mv = heap.alloc_map(m).unwrap();
         assert_eq!(
             ctx.call(
@@ -2593,12 +2596,14 @@ mod tests {
         let mut ctx = HostContext::with_io(Vec::new(), Vec::new(), &[][..], Vec::new(), Vec::new());
 
         let mut init_map = MoMap::new(fx.text, fx.text);
-        init_map.set(
-            &fx.types,
-            heap.hash_key(),
-            heap.alloc_text("sub/data.bin".into()).unwrap(),
-            heap.alloc_text("abcdef".into()).unwrap(),
-        );
+        init_map
+            .set(
+                &fx.types,
+                &heap,
+                heap.alloc_text("sub/data.bin".into()).unwrap(),
+                heap.alloc_text("abcdef".into()).unwrap(),
+            )
+            .unwrap();
         let mv = heap.alloc_map(init_map).unwrap();
         let files = ctx
             .call(
@@ -3505,10 +3510,11 @@ mod tests {
         let mut map = MoMap::new(fx.text, fx.text);
         map.set(
             &fx.types,
-            heap.hash_key(),
+            &heap,
             nul_path,
             heap.alloc_text("x".into()).unwrap(),
-        );
+        )
+        .unwrap();
         let map_val = heap.alloc_map(map).unwrap();
         let init_res = fake_ctx.call(
             &heap,

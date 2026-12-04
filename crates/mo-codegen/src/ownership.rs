@@ -129,9 +129,12 @@ impl<'a> Compiler<'a> {
                     && (self.types.items[ty as usize].kind == TypeKind::Record
                         || n.index == case_id)
             }
-            Expr::If { .. } | Expr::Case { .. } => {
-                self.reuses_ctor(ty, case_id, n.children[0], depth + 1)
-            }
+            Expr::If { .. } => n.children[1..]
+                .iter()
+                .any(|&child| self.reuses_ctor(ty, case_id, child, depth + 1)),
+            Expr::Case { .. } => n.children[1..]
+                .iter()
+                .any(|&arm| self.reuses_ctor(ty, case_id, self.node(arm).children[0], depth + 1)),
             Expr::Join { .. } | Expr::Jump { .. } | Expr::Lam { .. } => false,
             _ => n
                 .children

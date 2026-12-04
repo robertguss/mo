@@ -1,26 +1,21 @@
-//! Insertion-ordered `MoMap` and `MoSet` matching `src/heap/table.c` semantics.
-//!
-//! - Preserves insertion order on iteration, `keys`, `values`, `entries`, `to_list`, and printing.
-//! - Updating an existing key preserves its original insertion position.
-//! - Removing a key preserves surviving order, using tombstones and compacting when sparse.
-
 use mo_bytecode::types::TypeTable;
+use mo_def::limits::MO_LIMIT_COLLECTION_SIZE;
 
-use crate::Value;
 use crate::equal::value_equal;
+use crate::hamt::Hamt;
 use crate::hash::value_hash;
+use crate::rrb::{End, MoList};
+use crate::{Heap, HeapError, Value};
 
-const EMPTY_SLOT: u32 = 0;
-const TOMBSTONE_SLOT: u32 = u32::MAX;
+type Entry = (u64, Value, Value);
 
 #[derive(Clone)]
 pub struct MoMap {
     pub key_type: u32,
     pub val_type: u32,
-    entries: Vec<Option<(u64, Value, Value)>>,
-    slots: Vec<u32>,
+    entries: MoList<Option<Entry>>,
+    index: Hamt,
     active: usize,
-    tombstones: usize,
 }
 
 impl MoMap {
@@ -28,10 +23,9 @@ impl MoMap {
         Self {
             key_type,
             val_type,
-            entries: Vec::new(),
-            slots: Vec::new(),
+            entries: MoList::default(),
+            index: Hamt::default(),
             active: 0,
-            tombstones: 0,
         }
     }
 
@@ -50,8 +44,7 @@ impl MoMap {
     }
 
     pub fn next_entry(&self, from: usize) -> Option<usize> {
-        let offset = self.entries.get(from..)?.iter().position(Option::is_some)?;
-        Some(from + offset)
+        self.entries.find_from(from, Option::is_some)
     }
 
     pub fn entry_at(&self, slot: usize) -> Option<(&Value, &Value)> {
@@ -61,134 +54,134 @@ impl MoMap {
             .map(|(_, key, value)| (key, value))
     }
 
-    fn find_slot(
+    fn find_entry(
         &self,
         types: &TypeTable,
         hash_key: [u64; 2],
         hash: u64,
         key: &Value,
-    ) -> (Option<usize>, usize) {
-        if self.slots.is_empty() {
-            return (None, 0);
-        }
-        let mask = self.slots.len() - 1;
-        let mut idx = (hash as usize) & mask;
-        let mut first_tombstone = None;
-        for _ in 0..self.slots.len() {
-            let slot = self.slots[idx];
-            if slot == EMPTY_SLOT {
-                return (None, first_tombstone.unwrap_or(idx));
-            }
-            if slot == TOMBSTONE_SLOT {
-                if first_tombstone.is_none() {
-                    first_tombstone = Some(idx);
-                }
-            } else {
-                let entry_idx = (slot - 1) as usize;
-                if let Some((eh, ek, _)) = &self.entries[entry_idx]
-                    && *eh == hash
-                    && value_equal(types, hash_key, self.key_type, ek, key)
-                {
-                    return (Some(entry_idx), idx);
-                }
-            }
-            idx = (idx + 1) & mask;
-        }
-        (None, first_tombstone.unwrap_or(0))
-    }
-
-    fn reindex(&mut self, compact: bool, new_slot_count: usize) {
-        if compact {
-            self.entries.retain(Option::is_some);
-        }
-        let slot_count = new_slot_count.max(8).next_power_of_two();
-        self.slots = vec![EMPTY_SLOT; slot_count];
-        self.tombstones = 0;
-        let mask = slot_count - 1;
-        for (i, entry) in self.entries.iter().enumerate() {
-            let Some((h, _, _)) = entry else { continue };
-            let mut idx = (*h as usize) & mask;
-            while self.slots[idx] != EMPTY_SLOT {
-                idx = (idx + 1) & mask;
-            }
-            self.slots[idx] = (i as u32) + 1;
-        }
+    ) -> Option<usize> {
+        self.index.get(hash).iter().copied().find(|&slot| {
+            self.entry_at(slot)
+                .is_some_and(|(stored, _)| value_equal(types, hash_key, self.key_type, stored, key))
+        })
     }
 
     pub fn get(&self, types: &TypeTable, hash_key: [u64; 2], key: &Value) -> Option<&Value> {
-        if self.active == 0 {
+        if self.is_empty() {
             return None;
         }
         let hash = value_hash(types, hash_key, self.key_type, key)?;
-        let (found, _) = self.find_slot(types, hash_key, hash, key);
-        found.and_then(|i| self.entries[i].as_ref().map(|(_, _, v)| v))
+        let slot = self.find_entry(types, hash_key, hash, key)?;
+        self.entry_at(slot).map(|(_, v)| v)
     }
 
     pub fn contains_key(&self, types: &TypeTable, hash_key: [u64; 2], key: &Value) -> bool {
         self.get(types, hash_key, key).is_some()
     }
 
+    fn insert_entry(
+        &mut self,
+        heap: &Heap,
+        hash: u64,
+        key: Value,
+        val: Value,
+    ) -> Result<(), HeapError> {
+        let budget = &heap.budget;
+        let slot = self.entries.len();
+        self.index.insert(budget, hash, slot, || {
+            self.entries.push(budget, End::Back, Some((hash, key, val)))
+        })?;
+        self.active += 1;
+        Ok(())
+    }
+
     #[expect(
         clippy::expect_used,
-        reason = "verified bytecode guarantees Map keys implement the Hash ability"
+        reason = "verified bytecode guarantees Map keys implement Hash and indexed slots have entries"
     )]
-    pub fn set(&mut self, types: &TypeTable, hash_key: [u64; 2], key: Value, val: Value) {
+    pub fn set(
+        &mut self,
+        types: &TypeTable,
+        heap: &Heap,
+        key: Value,
+        val: Value,
+    ) -> Result<(), HeapError> {
+        let hash_key = heap.hash_key();
         let hash = value_hash(types, hash_key, self.key_type, &key).expect("hashable map key");
-        if self.slots.is_empty() || (self.active + self.tombstones + 1) * 2 > self.slots.len() {
-            let want = ((self.active + 1) * 2).max(8);
-            self.reindex(self.entries.len() > self.active * 2, want);
-        }
-        let (found, slot_idx) = self.find_slot(types, hash_key, hash, &key);
-        if let Some(entry_idx) = found {
-            if let Some(entry) = &mut self.entries[entry_idx] {
-                entry.2 = val;
+        if let Some(slot) = self.find_entry(types, hash_key, hash, &key) {
+            let (stored, current) = self.entry_at(slot).expect("live slot");
+            if matches!((current, &val), (Value::Unit, Value::Unit)) {
+                return Ok(());
             }
-        } else {
-            if self.slots[slot_idx] == TOMBSTONE_SLOT {
-                self.tombstones -= 1;
-            }
-            let entry_idx = self.entries.len();
-            self.entries.push(Some((hash, key, val)));
-            self.slots[slot_idx] = (entry_idx as u32) + 1;
-            self.active += 1;
+            return self
+                .entries
+                .set(&heap.budget, slot, Some((hash, stored.clone(), val)));
         }
+        if self.active as u64 == MO_LIMIT_COLLECTION_SIZE {
+            return Err(HeapError::OutOfMemory);
+        }
+        self.insert_entry(heap, hash, key, val)
     }
 
     pub fn remove_value(
         &mut self,
         types: &TypeTable,
-        hash_key: [u64; 2],
+        heap: &Heap,
         key: &Value,
-    ) -> Option<Value> {
-        if self.active == 0 {
-            return None;
-        }
-        let hash = value_hash(types, hash_key, self.key_type, key)?;
-        let (found, slot_idx) = self.find_slot(types, hash_key, hash, key);
-        let entry_idx = found?;
-        let removed = self.entries[entry_idx].take().map(|(_, _, value)| value);
-        self.slots[slot_idx] = TOMBSTONE_SLOT;
+    ) -> Result<Option<Value>, HeapError> {
+        let hash_key = heap.hash_key();
+        let Some(hash) = value_hash(types, hash_key, self.key_type, key) else {
+            return Ok(None);
+        };
+        let Some(slot) = self.find_entry(types, hash_key, hash, key) else {
+            return Ok(None);
+        };
+        let value = self.entry_at(slot).map(|(_, value)| value.clone());
+        let budget = &heap.budget;
+        self.index
+            .remove(budget, hash, slot, || self.entries.set(budget, slot, None))?;
         self.active -= 1;
-        self.tombstones += 1;
-        if self.entries.len() > 16 && self.active * 2 < self.entries.len() {
-            let want = (self.active * 2).max(8);
-            self.reindex(true, want);
+        if self.active == 0 {
+            self.entries = MoList::default();
+        } else if self.entries.len() > 16 && self.active * 2 < self.entries.len() {
+            self.compact(heap);
         }
-        removed
+        Ok(value)
     }
 
-    pub fn remove(&mut self, types: &TypeTable, hash_key: [u64; 2], key: &Value) -> bool {
-        self.remove_value(types, hash_key, key).is_some()
+    fn compact(&mut self, heap: &Heap) {
+        let mut compact = Self::new(self.key_type, self.val_type);
+        for (hash, key, value) in self.entries.iter().flatten() {
+            if compact
+                .insert_entry(heap, *hash, key.clone(), value.clone())
+                .is_err()
+            {
+                return;
+            }
+        }
+        *self = compact;
+    }
+
+    pub fn remove(
+        &mut self,
+        types: &TypeTable,
+        heap: &Heap,
+        key: &Value,
+    ) -> Result<bool, HeapError> {
+        self.remove_value(types, heap, key)
+            .map(|removed| removed.is_some())
     }
 
     pub fn drain_values(&mut self, out: &mut Vec<Value>) {
-        for (_, k, v) in self.entries.drain(..).flatten() {
-            out.push(k);
-            out.push(v);
-        }
-        self.slots.clear();
+        self.entries.drain_unique(|entry| {
+            if let Some((_, key, val)) = entry {
+                out.push(key);
+                out.push(val);
+            }
+        });
+        self.index = Hamt::default();
         self.active = 0;
-        self.tombstones = 0;
     }
 }
 
@@ -230,15 +223,101 @@ impl MoSet {
         self.inner.contains_key(types, hash_key, elem)
     }
 
-    pub fn add(&mut self, types: &TypeTable, hash_key: [u64; 2], elem: Value) {
-        self.inner.set(types, hash_key, elem, Value::Unit);
+    pub fn add(&mut self, types: &TypeTable, heap: &Heap, elem: Value) -> Result<(), HeapError> {
+        self.inner.set(types, heap, elem, Value::Unit)
     }
 
-    pub fn remove(&mut self, types: &TypeTable, hash_key: [u64; 2], elem: &Value) -> bool {
-        self.inner.remove(types, hash_key, elem)
+    pub fn remove(
+        &mut self,
+        types: &TypeTable,
+        heap: &Heap,
+        elem: &Value,
+    ) -> Result<bool, HeapError> {
+        self.inner.remove(types, heap, elem)
     }
 
     pub fn drain_values(&mut self, out: &mut Vec<Value>) {
         self.inner.drain_values(out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mo_bytecode::{NO_INDEX, TypeDef, TypeKind};
+
+    #[test]
+    fn shared_collision_buckets_and_order_survive_edits_and_compaction() -> Result<(), HeapError> {
+        let types = TypeTable::finish(
+            vec![TypeDef {
+                kind: TypeKind::Int,
+                parameters: Vec::new(),
+                result: NO_INDEX,
+                function: NO_INDEX,
+                capability: None,
+                name_idx: None,
+                name: None,
+                fields: Vec::new(),
+                cases: Vec::new(),
+                is_reference: false,
+                has_fields: false,
+            }],
+            Vec::new(),
+        )
+        .unwrap();
+        let heap = Heap::new_with_hash_key(16 * 1024 * 1024, [0, 0]);
+        let mut map = MoMap::new(0, 0);
+        for key in 0..2048 {
+            map.set(&types, &heap, Value::Int(key), Value::Int(key * 2))?;
+        }
+        let saved = map.clone();
+        for key in (0..1536).rev() {
+            assert_eq!(
+                map.remove_value(&types, &heap, &Value::Int(key))?
+                    .unwrap()
+                    .as_int(),
+                key * 2
+            );
+        }
+        for key in 1536..2048 {
+            map.set(&types, &heap, Value::Int(key), Value::Int(-key))?;
+        }
+        map.set(&types, &heap, Value::Int(1), Value::Int(-1))?;
+        let mut decoded = Vec::new();
+        let mut from = 0;
+        while let Some(slot) = map.next_entry(from) {
+            let (key, val) = map.entry_at(slot).unwrap();
+            decoded.push((key.as_int(), val.as_int()));
+            from = slot + 1;
+        }
+        assert!(
+            decoded
+                .into_iter()
+                .eq((1536..2048).map(|value| (value, -value)).chain([(1, -1)]))
+        );
+        assert!(
+            saved
+                .iter()
+                .map(|(k, v)| (k.as_int(), v.as_int()))
+                .eq((0..2048).map(|key| (key, key * 2)))
+        );
+        assert_eq!(from, 1024);
+
+        let mut collisions = MoMap::new(0, 0);
+        for key in 0..32 {
+            collisions.insert_entry(&heap, 1, Value::Int(key), Value::Int(key))?;
+        }
+        collisions.insert_entry(&heap, 1 | (1 << 63), Value::Int(99), Value::Int(99))?;
+        assert_eq!(collisions.index.get(1).len(), 32);
+        assert_eq!(collisions.index.get(1 | (1 << 63)), [32]);
+        assert_eq!(
+            collisions.find_entry(&types, heap.hash_key(), 1, &Value::Int(17)),
+            Some(17)
+        );
+        assert_eq!(
+            collisions.find_entry(&types, heap.hash_key(), 1, &Value::Int(99)),
+            None
+        );
+        Ok(())
     }
 }

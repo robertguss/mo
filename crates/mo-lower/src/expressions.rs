@@ -1,6 +1,8 @@
 //! Iterative CPS body lowering, pattern decision trees, loops, field-split optimization,
 //! and spec/promise/anchor bodies (`src/lower/expressions.c` parity).
 
+use std::collections::BTreeMap;
+
 use mo_check::{
     CheckedAbilityUse, CheckedBindingId, CheckedBody, CheckedExprId, CheckedExpression, CheckedOr,
     CheckedPatternId, CheckedPatternKind, CheckedSpecKind, ConstructorRef, ModuleId, SourceAbility,
@@ -111,11 +113,12 @@ fn field_update(
     };
     let mut old = b.p.expr_var(b.binding_name(bind_id))?;
 
-    // Build nested case/rebuild from outermost step down to innermost, linking through inner arg slot.
     let mut outer_case: Option<ExprId> = None;
     let mut prev_con: Option<(ExprId, usize)> = None;
 
-    for &step_id in path.iter().rev() {
+    let mut steps = path.iter().rev().peekable();
+    while let Some(&step_id) = steps.next() {
+        let nested = steps.peek().is_some();
         let step = b.row(step_id);
         let base = b.lower_ty(b.row(step.operands[0]).ty)?;
         let ctors = lower_ctors(b.p, base)?;
@@ -124,10 +127,15 @@ fn field_update(
         let fcount = ctors[0].fields.len();
         let mut names = Vec::with_capacity(fcount);
         let mut con_args = Vec::with_capacity(fcount);
-        for _ in 0..fcount {
-            let vn = b.p.fresh()?;
-            con_args.push(b.p.expr_var(vn.clone())?);
-            names.push(vn);
+        for index in 0..fcount {
+            let name = b.p.fresh()?;
+            let arg = if index == field_idx && !nested {
+                value
+            } else {
+                b.p.expr_var(name.clone())?
+            };
+            con_args.push(arg);
+            names.push(name);
         }
         let rebuilt = b.p.expr_con(base, ctors[0].name.clone(), con_args)?;
         let case_e = b.p.alloc_expr(Expr::Case {
@@ -145,14 +153,10 @@ fn field_update(
         } else {
             outer_case = Some(case_e);
         }
-        prev_con = Some((rebuilt, field_idx));
-        old = b.p.expr_var(names[field_idx].clone())?;
-    }
-
-    if let Some((pcon, pslot)) = prev_con
-        && let Expr::Con { args, .. } = b.p.arena.expr_mut(pcon)
-    {
-        args[pslot] = value;
+        if nested {
+            prev_con = Some((rebuilt, field_idx));
+            old = b.p.expr_var(names[field_idx].clone())?;
+        }
     }
     outer_case.ok_or_else(|| {
         let _ =
@@ -756,6 +760,111 @@ fn arm_task(b: &mut BodyLowerer<'_, '_>, t: Task) -> LowerResult<()> {
     Ok(())
 }
 
+fn flat_choice_match(
+    b: &mut BodyLowerer<'_, '_>,
+    match_id: mo_check::CheckedMatchId,
+    scrut_name: &str,
+    out: ExprSlot,
+    state: State,
+    done: ContId,
+) -> LowerResult<bool> {
+    let matched = b.source.match_info(match_id);
+    let first = matched.arms.first().and_then(|arm| arm.patterns.first());
+    let Some(&first) = first else {
+        return Ok(false);
+    };
+    if b.pattern(first).kind != CheckedPatternKind::Constructor {
+        return Ok(false);
+    }
+    let count = matched.arms.len();
+    let ty = b.lower_ty(b.pattern(first).ty)?;
+    if matches!(b.p.core_ty(ty), Ty::Unit) {
+        return Ok(false);
+    }
+    let ctors = lower_ctors(b.p, ty)?;
+    if ctors.len() != count {
+        return Ok(false);
+    }
+    let by_name: BTreeMap<_, _> = ctors
+        .iter()
+        .enumerate()
+        .map(|(i, ctor)| (ctor.name.as_str(), i))
+        .collect();
+    let mut selected = vec![None; count];
+    for index in 0..count {
+        b.p.work(1)?;
+        let arm = b.arm(match_id, index);
+        let [pattern] = arm.patterns.as_slice() else {
+            return Ok(false);
+        };
+        let pattern = b.pattern(*pattern);
+        let name = match pattern.constructor {
+            Some(ConstructorRef::Source(symbol)) => &b.p.program.interfaces.symbol(symbol).name,
+            Some(ConstructorRef::Builtin(name)) => name,
+            None => return Ok(false),
+        };
+        let Some(&ctor) = by_name.get(name) else {
+            return Ok(false);
+        };
+        if arm.guard.is_some()
+            || selected[ctor].is_some()
+            || pattern.parts.iter().any(|part| {
+                !matches!(
+                    b.pattern(part.pattern).kind,
+                    CheckedPatternKind::Bind | CheckedPatternKind::Any
+                )
+            })
+        {
+            return Ok(false);
+        }
+        selected[ctor] = Some(index);
+    }
+
+    let mut arms = Vec::with_capacity(count);
+    for ctor in ctors {
+        let mut names = Vec::with_capacity(ctor.fields.len());
+        for _ in &ctor.fields {
+            names.push(b.p.fresh()?);
+        }
+        arms.push(Arm {
+            ctor: ctor.name,
+            names,
+            body: UNSET_EXPR,
+        });
+    }
+    let expr = b.p.expr_var(scrut_name.to_owned())?;
+    let case = b.p.alloc_expr(Expr::Case { expr, arms })?;
+    b.write_slot(out, case);
+    for (ctor, index) in selected.into_iter().enumerate() {
+        let Some(index) = index else {
+            return b.p.refuse(
+                ErrorCode::LowerUnfinished,
+                "exhaustive choice omitted a constructor",
+            );
+        };
+        let arm = b.arm(match_id, index).clone();
+        let parts = b.pattern(arm.patterns[0]).parts.clone();
+        let mut slot = ExprSlot::CaseArmBody(case, ctor);
+        b.p.span = b.syntax_span(arm.syntax);
+        for part in parts {
+            let Some(binding) = b.pattern(part.pattern).binding else {
+                continue;
+            };
+            let Expr::Case { arms, .. } = b.p.arena.expr(case) else {
+                unreachable!("choice case allocated above")
+            };
+            let name = arms[ctor].names[part.index as usize].clone();
+            let field = b.p.expr_var(name)?;
+            let bind = b.cps_let(b.binding_name(binding), field)?;
+            b.set_binder(bind, 0, binding)?;
+            b.write_slot(slot, bind);
+            slot = ExprSlot::LetBody(bind);
+        }
+        b.emit(arm.body, state, done, slot)?;
+    }
+    Ok(true)
+}
+
 fn match_expr(b: &mut BodyLowerer<'_, '_>, t: Task, k: ContId) -> LowerResult<()> {
     let (Some(row_id), Some(k_next), Some(scrut_val)) = (b.cont(k).row, b.cont(k).next, t.value)
     else {
@@ -780,6 +889,12 @@ fn match_expr(b: &mut BodyLowerer<'_, '_>, t: Task, k: ContId) -> LowerResult<()
     branch.continuation = Some(k_next);
     let res_ty = b.lower_ty(row_ty)?;
     let (done_k, out) = branch_join(b, branch, res_ty)?;
+
+    if b.cont(done_k).kind == ContinuationKind::End
+        && flat_choice_match(b, match_id, &scrut_name, out, t.state, done_k)?
+    {
+        return Ok(());
+    }
 
     let mut failure = b.p.expr_stop("unreachable pattern failure")?;
     let arm_count = b.source.match_info(match_id).arms.len();

@@ -409,7 +409,8 @@ impl ValueBridge<'_> {
             TypeKind::Set => {
                 let mut set = MoSet::new(t.parameters[0]);
                 for item in built {
-                    set.add(self.service, to.hash_key(), item);
+                    set.add(self.service, to, item)
+                        .map_err(|_| ValueBridgeStatus::Memory)?;
                 }
                 if set.len() != count {
                     return Err(ValueBridgeStatus::Invalid);
@@ -420,7 +421,8 @@ impl ValueBridge<'_> {
                 let mut map = MoMap::new(t.parameters[0], t.parameters[1]);
                 let mut iter = built.into_iter();
                 while let (Some(k), Some(v)) = (iter.next(), iter.next()) {
-                    map.set(self.service, to.hash_key(), k, v);
+                    map.set(self.service, to, k, v)
+                        .map_err(|_| ValueBridgeStatus::Memory)?;
                 }
                 if map.len() != count / 2 {
                     return Err(ValueBridgeStatus::Invalid);

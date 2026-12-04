@@ -25,6 +25,7 @@ mod jsonrpc;
 pub mod lsp_cmd;
 pub mod mcp_cmd;
 pub mod render;
+mod reuse;
 pub mod rewind_cmd;
 pub mod run;
 pub mod sandbox_exec;

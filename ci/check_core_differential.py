@@ -43,7 +43,7 @@ FUEL = 10000
 BUDGET = "budget"
 # Seeds whose program repeated a text Int-max times before gen_core capped repeat counts: Lean timed
 # out or ran out of memory (an empty text, then two non-empty ones), as the first 100,000-program run found.
-REGRESSION_SEEDS = (2074420190, 2074424572, 2074400432)
+REGRESSION_SEEDS = (2074420190, 2074424572, 2074400432, 38, 411, 698, 797)
 
 
 def split(seed):

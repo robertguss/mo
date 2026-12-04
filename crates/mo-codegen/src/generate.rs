@@ -317,6 +317,55 @@ impl<'a> Compiler<'a> {
         true
     }
 
+    fn may_consume_token(&self, nodes: &[NodeId], layout: u32, depth: u32) -> bool {
+        if u64::from(depth) >= MO_LIMIT_CORE_DEPTH {
+            return true;
+        }
+        let layout_def = &self.types.layouts[layout as usize];
+        nodes.iter().any(|&id| {
+            let node = self.node(id);
+            match self.arena.expr(node.core) {
+                Expr::Lam { .. } => false,
+                expr => {
+                    (matches!(expr, Expr::Con { .. })
+                        && node.ty == layout_def.ty
+                        && (self.types.items[node.ty as usize].kind == TypeKind::Record
+                            || node.index == layout_def.case_index))
+                        || self.may_consume_token(&node.children, layout, depth + 1)
+                }
+            }
+        })
+    }
+
+    fn active_tokens(&self, func_idx: usize, nodes: &[NodeId]) -> Vec<u32> {
+        let body = &self.bodies[func_idx];
+        let mut tokens = Vec::new();
+        let mut reg = body.owned;
+        while reg != NO_INDEX {
+            let info = &body.regs[reg as usize];
+            if info.state == RefState::Token && self.may_consume_token(nodes, info.token_layout, 0)
+            {
+                tokens.push(reg);
+            }
+            reg = info.next;
+        }
+        tokens
+    }
+
+    fn clear_tokens(&mut self, func_idx: usize, tokens: &[u32], span: Option<Span>) -> bool {
+        for &reg in tokens {
+            if self.bodies[func_idx].regs[reg as usize].state != RefState::Undefined
+                && (!self.drop_reg(func_idx, reg, span)
+                    || self
+                        .emit(func_idx, span, Opcode::Clear, &[reg], &[])
+                        .is_none())
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     fn restore(&mut self, func_idx: usize, checkpoint: usize) {
         debug_assert!(checkpoint <= self.bodies[func_idx].changes.len());
         while self.bodies[func_idx].changes.len() != checkpoint {
@@ -417,6 +466,7 @@ impl<'a> Compiler<'a> {
             if id == keep
                 || r.protected
                 || r.state == r.goal
+                || (r.goal == RefState::Token && live.is_some())
                 || live.is_some_and(|l| id < live_count && !l.has(id))
             {
                 continue;
@@ -842,7 +892,7 @@ impl<'a> Compiler<'a> {
             let reg = &f.regs[r as usize];
             if reg.state == RefState::Token
                 && reg.token_layout == layout
-                && reg.token_depth == f.branch_depth
+                && reg.token_depth <= f.branch_depth
                 && !reg.protected
             {
                 return r;
@@ -1275,6 +1325,7 @@ impl<'a> Compiler<'a> {
                 };
 
                 let checkpoint = self.bodies[func_idx].changes.len();
+                let inherited_tokens = self.active_tokens(func_idx, &children[1..]);
                 let mut any = false;
                 let cases = self.node(node_id).cases.clone();
                 let last = self.node(node_id).last.clone();
@@ -1369,6 +1420,7 @@ impl<'a> Compiler<'a> {
                             && self.ownership[self.flow_id(func_idx, reg) as usize].owned;
                         let body_reg = self.node(body_id).reg;
                         if !self.copy_reg(func_idx, reg, body_reg, owned, span, last[i + 1])
+                            || !self.clear_tokens(func_idx, &inherited_tokens, span)
                             || !self.normalize(func_idx, checkpoint, reg, span, Some(&after))
                         {
                             return false;
@@ -1389,6 +1441,12 @@ impl<'a> Compiler<'a> {
                     }
                 }
                 self.restore(func_idx, checkpoint);
+                for token in inherited_tokens {
+                    self.owner_remove(func_idx, token);
+                    if !self.set_ref_state(func_idx, token, RefState::Undefined) {
+                        return false;
+                    }
+                }
                 if any
                     && (!self.forget_dead(func_idx, &after, reg, span, false)
                         || !self.merged(func_idx, reg))
@@ -1664,6 +1722,10 @@ impl<'a> Compiler<'a> {
                 *live = false;
             }
             Expr::Join { .. } => {
+                let tokens = self.active_tokens(func_idx, &self.node(node_id).children);
+                if !self.clear_tokens(func_idx, &tokens, span) {
+                    return false;
+                }
                 let Some(skip) = self.emit(func_idx, span, Opcode::Jump, &[0], &[]) else {
                     return false;
                 };

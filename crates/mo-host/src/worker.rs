@@ -242,10 +242,10 @@ impl WorkerCapability {
                 for (key, value) in entries {
                     map.set(
                         types,
-                        heap.hash_key(),
+                        heap,
                         heap.alloc_text(key.clone())?,
                         heap.alloc_text(value.clone())?,
-                    );
+                    )?;
                 }
                 let map = heap.alloc_map(map)?;
                 Ok(heap.alloc_capability(Capability::Env, self.ty, Rc::new(EnvState { map }))?)
