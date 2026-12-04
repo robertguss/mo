@@ -102,6 +102,7 @@ pub(crate) fn lower_api_app_parts(p: &mut Lowering<'_>) -> LowerResult<[TyId; 4]
             owner: mo_check::TypeOwner::None,
             arguments: args,
             height: h,
+            param_index: None,
             parameters: 0,
         })
     };
@@ -294,6 +295,7 @@ fn make_type(p: &mut Lowering<'_>, source_id: TypeId, args: &[TyId]) -> LowerRes
             owner: source.owner,
             arguments: closed_args,
             height: closed_height,
+            param_index: None,
             parameters: 0,
         };
         Some(p.types_overlay.alloc(closed_ty))
@@ -518,14 +520,14 @@ pub(crate) fn lower_proof(
             );
         }
         depth += 1;
-        let want_ability = p.proof(*proof).ability;
+        let want_ability = p.proof(*proof).ability_ref();
         let want_ty = p.proof(*proof).ty;
         let mut found: Option<AbilityBinding> = None;
         if let Some(sid) = *subst {
             let abilities = p.subst(sid).abilities.clone();
             for cand in abilities {
                 p.work(1)?;
-                if p.proof(cand.proof).ability == want_ability
+                if p.proof(cand.proof).ability_ref() == want_ability
                     && same_parameter(p, cand.parameter, want_ty)
                 {
                     found = Some(cand);

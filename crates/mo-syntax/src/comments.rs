@@ -62,6 +62,7 @@ const fn is_block_scope(kind: SyntaxKind) -> bool {
             | SyntaxKind::Fn
             | SyntaxKind::Struct
             | SyntaxKind::Enum
+            | SyntaxKind::Ability
             | SyntaxKind::Test
             | SyntaxKind::Service
             | SyntaxKind::Actor
@@ -77,6 +78,7 @@ const fn is_block_scope(kind: SyntaxKind) -> bool {
             | SyntaxKind::Promise
             | SyntaxKind::Examples
             | SyntaxKind::Arm
+            | SyntaxKind::ElseArm
             | SyntaxKind::IfPart
             | SyntaxKind::List
             | SyntaxKind::Map
@@ -85,6 +87,20 @@ const fn is_block_scope(kind: SyntaxKind) -> bool {
             | SyntaxKind::Call
             | SyntaxKind::TypeArgs
     )
+}
+
+const fn uses_sorted_child_search(kind: SyntaxKind, len: usize) -> bool {
+    len > 6
+        && matches!(
+            kind,
+            SyntaxKind::Sequence
+                | SyntaxKind::List
+                | SyntaxKind::Map
+                | SyntaxKind::Tuple
+                | SyntaxKind::Postfix
+                | SyntaxKind::BinaryChain
+                | SyntaxKind::Expose
+        )
 }
 
 fn find_owner(
@@ -110,7 +126,7 @@ fn find_owner(
             *end = parts.span.start;
         }
     }
-    if n.children.len() <= 6 {
+    if !uses_sorted_child_search(n.kind, n.children.len()) {
         for child in &n.children {
             if let Some(cid) = *child {
                 let c = tree.node(cid);
@@ -149,12 +165,14 @@ fn find_token_owner(tree: &SyntaxTree, nid: NodeId, token: Token, mut found: Nod
     if n.kind != SyntaxKind::ExprStmt
         && n.kind != SyntaxKind::Binder
         && n.kind != SyntaxKind::Sequence
-        && !((n.kind == SyntaxKind::Else || n.kind == SyntaxKind::IfPart)
+        && !((n.kind == SyntaxKind::Else
+            || n.kind == SyntaxKind::IfPart
+            || n.kind == SyntaxKind::ElseArm)
             && token.kind == TokenKind::End)
     {
         found = nid;
     }
-    if n.children.len() <= 6 {
+    if !uses_sorted_child_search(n.kind, n.children.len()) {
         for child in &n.children {
             if let Some(cid) = *child {
                 found = find_token_owner(tree, cid, token, found);
@@ -187,7 +205,7 @@ struct ItemList {
     closer: TokenKind,
 }
 
-fn bracket_items(tree: &SyntaxTree, nid: NodeId) -> Option<ItemList> {
+fn bracket_items(tree: &SyntaxTree, nid: NodeId, next: TokenKind) -> Option<ItemList> {
     let n = tree.node(nid);
     let mut closer = TokenKind::RParen;
     let seq = match n.kind {
@@ -200,7 +218,14 @@ fn bracket_items(tree: &SyntaxTree, nid: NodeId) -> Option<ItemList> {
             Some(nid)
         }
         SyntaxKind::Tuple => Some(nid),
-        SyntaxKind::Fn => n.children.get(1).copied().flatten(),
+        SyntaxKind::Fn | SyntaxKind::AbilityMethod => {
+            if n.kind == SyntaxKind::Fn && next == TokenKind::RBrack {
+                closer = TokenKind::RBrack;
+                n.children.get(6).copied().flatten()
+            } else {
+                n.children.get(1).copied().flatten()
+            }
+        }
         SyntaxKind::Call | SyntaxKind::RecordUpdate => n.children.last().copied().flatten(),
         SyntaxKind::TypeArgs => {
             closer = TokenKind::RBrack;
@@ -223,6 +248,7 @@ fn bracket_items(tree: &SyntaxTree, nid: NodeId) -> Option<ItemList> {
         | SyntaxKind::Struct
         | SyntaxKind::Field
         | SyntaxKind::Enum
+        | SyntaxKind::Ability
         | SyntaxKind::Test
         | SyntaxKind::Const
         | SyntaxKind::Service
@@ -267,6 +293,7 @@ fn bracket_items(tree: &SyntaxTree, nid: NodeId) -> Option<ItemList> {
         | SyntaxKind::LineIf
         | SyntaxKind::Case
         | SyntaxKind::Arm
+        | SyntaxKind::ElseArm
         | SyntaxKind::Lambda
         | SyntaxKind::Binary
         | SyntaxKind::Negate
@@ -311,7 +338,7 @@ fn find_item_owner(
     if preceding.span.start < n.span.start || preceding.span.end > n.span.end {
         return None;
     }
-    if n.children.len() <= 6 {
+    if !uses_sorted_child_search(n.kind, n.children.len()) {
         for child in &n.children {
             if let Some(cid) = *child
                 && let Some(found) = find_item_owner(tree, cid, preceding, next)
@@ -339,7 +366,7 @@ fn find_item_owner(
             return Some(found);
         }
     }
-    let list = bracket_items(tree, nid)?;
+    let list = bracket_items(tree, nid, next)?;
     let items = &tree.node(list.owner).children;
     if items.is_empty() || next != list.closer {
         return None;
@@ -484,7 +511,7 @@ fn content_end(tree: &SyntaxTree, nid: NodeId) -> u32 {
     let n = tree.node(nid);
     if matches!(
         n.kind,
-        SyntaxKind::Arm | SyntaxKind::IfPart | SyntaxKind::Else
+        SyntaxKind::Arm | SyntaxKind::ElseArm | SyntaxKind::IfPart | SyntaxKind::Else
     ) {
         let body_idx = match n.kind {
             SyntaxKind::Arm => 2,
@@ -497,7 +524,7 @@ fn content_end(tree: &SyntaxTree, nid: NodeId) -> u32 {
                 if let Some(last_id) = body.children.last().copied().flatten() {
                     return tree.node(last_id).span.end;
                 }
-                if n.kind != SyntaxKind::Else
+                if !matches!(n.kind, SyntaxKind::Else | SyntaxKind::ElseArm)
                     && let Some(first_id) = n.children.first().copied().flatten()
                 {
                     return tree.node(first_id).span.end;
@@ -586,6 +613,7 @@ fn blank_trivia(source: &SourceFile, tree: &mut SyntaxTree, root: NodeId) {
                 }
             }
             SyntaxKind::Test
+            | SyntaxKind::Ability
             | SyntaxKind::Actor
             | SyntaxKind::ApiScope
             | SyntaxKind::ApiMcp
@@ -600,7 +628,11 @@ fn blank_trivia(source: &SourceFile, tree: &mut SyntaxTree, root: NodeId) {
                     statement_blanks(source, tree, body_id, None);
                 }
             }
-            SyntaxKind::Else | SyntaxKind::Examples | SyntaxKind::Service | SyntaxKind::Api => {
+            SyntaxKind::Else
+            | SyntaxKind::ElseArm
+            | SyntaxKind::Examples
+            | SyntaxKind::Service
+            | SyntaxKind::Api => {
                 if let Some(body_id) = child(tree, 0)
                     && tree.node(body_id).kind == SyntaxKind::Sequence
                 {
@@ -608,6 +640,7 @@ fn blank_trivia(source: &SourceFile, tree: &mut SyntaxTree, root: NodeId) {
                 }
             }
             SyntaxKind::Module
+            | SyntaxKind::AbilityMethod
             | SyntaxKind::Expose
             | SyntaxKind::ExposeAll
             | SyntaxKind::Use
@@ -768,7 +801,7 @@ pub(crate) fn attach_trivia(
             let at_branch_boundary = next.start == end
                 && matches!(
                     next.kind,
-                    SyntaxKind::Else | SyntaxKind::IfPart | SyntaxKind::Arm
+                    SyntaxKind::Else | SyntaxKind::IfPart | SyntaxKind::Arm | SyntaxKind::ElseArm
                 );
             if at_branch_boundary
                 && leading_branch != Some(next.node)

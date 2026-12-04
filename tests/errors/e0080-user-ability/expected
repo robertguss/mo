@@ -1,0 +1,7 @@
+error E0080: type Item doesn't have Summary  tests/errors/e0080-user-ability/main.mo:16:7
+
+  16 |   _ = show(Item(x: 1))
+     |       ^^^^ type Item doesn't have Summary
+
+Implement every method of the ability in the type's module or the ability's module (reference 9.2).
+

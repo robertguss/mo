@@ -94,6 +94,7 @@ fn builtin_ty(p: &mut Lowering<'_>, name: &str) -> LowerResult<TyId> {
         owner: TypeOwner::None,
         arguments: Vec::new(),
         height: 0,
+        param_index: None,
         parameters: 0,
     });
     lower_type(p, src, None)
@@ -1739,6 +1740,7 @@ fn builtin_openapi_fallback(
         owner: TypeOwner::None,
         arguments: vec![text_src, text_src],
         height: 1,
+        param_index: None,
         parameters: 0,
     });
     let hdr_pair_ty = lower_type(p, pair_src, None)?;
@@ -2077,6 +2079,7 @@ fn emit_wire_fn(p: &mut Lowering<'_>, api: &CheckedApi, disp_fn_name: &str) -> L
         owner: TypeOwner::None,
         arguments: vec![text_src, text_src],
         height: 1,
+        param_index: None,
         parameters: 0,
     });
     let hdrs_src = p.types_overlay.builtin_applied("List", vec![pair_src]);
@@ -2089,6 +2092,7 @@ fn emit_wire_fn(p: &mut Lowering<'_>, api: &CheckedApi, disp_fn_name: &str) -> L
         owner: TypeOwner::None,
         arguments: vec![int_src, hdrs_src, bytes_src, effs_src],
         height: 3,
+        param_index: None,
         parameters: 0,
     });
     let hdrs_ty = lower_type(p, hdrs_src, None)?;

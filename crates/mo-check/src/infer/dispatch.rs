@@ -157,7 +157,7 @@ impl<'a> InferState<'a> {
         {
             self.notes[nid.index()].syntax = Some(call_node);
         }
-        let has_callee = !method || selected.symbol.is_some();
+        let has_callee = !method || selected.symbol.is_some() || selected.user_ability.is_some();
         let function_note = if has_callee {
             let Some(cn) = self.dispatch_callee(did, selected.clone(), method) else {
                 return false;
@@ -196,8 +196,10 @@ impl<'a> InferState<'a> {
                 new_emitted.service = se.service;
                 new_emitted.tool = se.tool;
                 new_emitted.function_type = se.function_type;
+                new_emitted.type_parameters = se.type_parameters;
                 new_emitted.requirements = se.requirements;
                 new_emitted.parameters = se.parameters;
+                new_emitted.user_ability = se.user_ability;
                 new_emitted.json_decode = se.json_decode;
             }
             self.emitted[dg.index()] = new_emitted;

@@ -540,7 +540,7 @@ def guide_claims(binary):
          "`database.execute(statement, values)` returns `Sqlite.ExecResult(changes, last_insert_rowid)`",
          "`database.query(statement, values)` returns `Sqlite.Rows(columns, rows)`.",
          "`Sqlite.decode[T](rows)`, `Sqlite.decode_one[T](rows)` and `Sqlite.decode_optional[T](rows)` decode rows by column name into a struct `T`",
-         "`Sqlite.transaction(db, ctx, work, on_sql)` runs `BEGIN IMMEDIATE ... COMMIT` with automatic `ROLLBACK` on `Error`.",
+         "`Sqlite.transaction(db, work, on_sql)` runs `BEGIN IMMEDIATE ... COMMIT` with automatic `ROLLBACK` on `Error`",
          "`SqliteError` cases (`OutsideFolder`, `NotPermitted`, `SqlFailed`) and `Sqlite.Value` cases are written with `Sqlite.` in front.",
          "`Sqlite.fake()` keeps databases in memory so two opens of one path on one fake share tables and rows.")
     says("This build checks, formats, fixes, tests and serves declarative `api ... end` HTTP/REST "

@@ -63,11 +63,11 @@ rule	accepts	refuses	stops	gap	drivers	cost	untestable
 5.4/1	lang-dot-calls,lang-dot-calls-cases,ref-abilities,ref-case-receivers	e0095,e0095-deferred
 5.4/2	lang-dot-calls,ref-functions,mod-hidden-customized
 5.4/3	ref-qualified-abilities,ref-unit-qualified	e0077-module-ability
-5.5/1	lang-generic-functions	e0081
+5.5/1	lang-generic-functions,lang-generics-multichar	e0048-explicit-generic-scope,e0081
 5.5/2	lang-enum-tree	e0083
-5.5/3	json-ability				crates/mo-syntax/src/tests.rs:ast_shapes
+5.5/3	json-ability,lang-generics-multichar				crates/mo-syntax/src/tests.rs:ast_shapes
 5.6/1	lang-closures,lang-generic-functions
-5.6/2	lang-closures,ref-functions,dx-bytes-lambda-discard	e0090,e0091
+5.6/2	lang-closures,ref-functions,dx-bytes-lambda-discard,cap-closure-scoped	e0090,e0091,e0091-nested-escaping,e0091-callee-escaping
 5.6/3	ref-functions	e0092
 5.6/4	ref-functions
 5.6/5	ref-functions
@@ -80,7 +80,7 @@ rule	accepts	refuses	stops	gap	drivers	cost	untestable
 7.1/1	lang-is-and-if	e0022
 7.1/2	lang-is-and-if	e0022
 7.2/1	lang-case-guards,lang-patterns-tuples	e0016
-7.2/2	lang-case-guards	e0068,e0069,e0070
+7.2/2	lang-case-guards,lang-case-else	e0067-else-nonlast,e0067-else-redundant,e0068,e0069,e0070
 7.3/1	lang-patterns-text	e0068
 7.3/2	lang-patterns-tuples	e0068
 7.3/3	lang-patterns-text,ref-operators
@@ -100,7 +100,7 @@ rule	accepts	refuses	stops	gap	drivers	cost	untestable
 8.3/2	fail-try-wrap	e0087,e0087-ambiguous,e0412
 8.4/1	fail-option-basics	e0050-unwrap	fail-bug-stop
 8.4/2	ref-functions	e0007-stop	fail-bug-stop,lang-stop
-9.1/1	lang-generic-types	e0049,e0066
+9.1/1	lang-generic-types,lang-generics-multichar	e0049,e0066
 9.1/2	lang-enum-tree	e0084
 9.2/1	lang-abilities-order,lang-abilities-custom-text,lang-abilities-hash	e0075,e0080
 9.2/2	lang-records,col-map-equality
@@ -126,7 +126,7 @@ rule	accepts	refuses	stops	gap	drivers	cost	untestable
 9.2/22	lang-abilities-text-forms,num-float-arithmetic,ref-time,ref-abilities
 9.2/23	lang-abilities-order,lang-abilities-custom-order,lang-dot-calls-cases,ref-abilities,ref-case-receivers
 9.2/24	lang-abilities-custom-order,lang-abilities-custom-text,mod-hidden-customized	e0082
-9.2/25	lang-generic-functions	e0081
+9.2/25	lang-generic-functions,lang-ability-user	e0080-user-ability,e0081,e0082-user-ability
 9.2/26	json-ability				crates/mo-lower/src/tests.rs:lowers_json_ability_and_schema
 9.2/27	json-ability				lib/json.mo:encode,lib/json.mo:encode_pretty
 10.1/1	mod-brace-import,mod-qualified	e0008,e0027,e0039
@@ -154,10 +154,10 @@ rule	accepts	refuses	stops	gap	drivers	cost	untestable
 11.1/14	lib-crypto-date				crates/mo-host/src/lib.rs:clock_random_and_secure_random_parity
 11.1/15	cap-files-binary				crates/mo-host/src/lib.rs:fake_files_and_file_handles_parity,crates/mo-host/src/lib.rs:real_files_confinement_symlinks_and_limits
 11.2/1	cap-files-read,cap-args-list,cap-network-error	e0079			crates/mo-check/src/tests.rs:corpus_diagnostics_byte_for_byte
-11.2/2	ref-shout	fail-main-exit-status,fail-main-result-error	fail-bug-exit-range
+11.2/2	ref-shout	fail-main-exit-status,fail-main-result-error,fail-main-result-status-ok,fail-main-result-status-err	fail-bug-exit-range
 11.3/1	cap-files-fake,cap-files-within-escape
 11.4/1	cap-record-of-capabilities
-11.4/2	ref-functions	e0091
+11.4/2	ref-functions,cap-closure-scoped	e0091,e0091-nested-escaping,e0091-callee-escaping
 11.4/3	tst-fakes	e0098,e0098-constant
 11.4/4	cap-record-of-capabilities	e0080-capability
 11.4/5	ref-shout	e0007-log

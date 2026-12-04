@@ -1,0 +1,9 @@
+error E0067: an arm follows else in case  tests/errors/e0067-else-nonlast/main.mo:5:5
+
+  5 |     else: 0
+    |     ^^^^^^^
+  6 |     1: 1
+    | ^^^^ else: must be the last arm
+
+else: matches every remaining case, so it must be the last arm of case (reference 7.2).
+

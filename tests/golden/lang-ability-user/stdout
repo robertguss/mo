@@ -1,0 +1,4 @@
+label(urgent) => 5 / 6
+metric:latency => 15 / 16
+box[top=label(urgent)] => 8 / 10
+["label(a)", "label(b)"]

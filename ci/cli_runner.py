@@ -172,7 +172,12 @@ def runner(binary):
 
         for body, status, expected_stdout, expected_stderr in (
             ("fn main() : Result(Unit, FileError)\nOk(Unit)\nend", 0, b"", b""),
+            ("fn main() : Result(Int, FileError)\nOk(0)\nend", 0, b"", b""),
+            ("fn main() : Result(Int, FileError)\nOk(2)\nend", 2, b"", b""),
+            ("fn main() : Result(Int, FileError)\nOk(255)\nend", 255, b"", b""),
             ('fn main() : Result(Unit, FileError)\nError(NotFound(path: "notes.txt"))\nend',
+             1, b"", b"notes.txt: no such file\n"),
+            ('fn main() : Result(Int, FileError)\nError(NotFound(path: "notes.txt"))\nend',
              1, b"", b"notes.txt: no such file\n"),
             ('enum Problem\nBadInput(Text)\nend\n'
              'fn to_text(p: Problem) : Text\ncase p\nBadInput(msg): "bad: #{msg}"\nend\nend\n'
@@ -185,9 +190,16 @@ def runner(binary):
             assert not checked.stdout and not checked.stderr
             result = run(binary, ["run", str(path)], status)
             assert result.stdout == expected_stdout and result.stderr == expected_stderr
+        for body in (
+            "fn main() : Result(Int, FileError)\nOk(-1)\nend",
+            "fn main() : Result(Int, FileError)\nOk(256)\nend",
+        ):
+            path.write_text("module Main\n" + body + "\n")
+            result = run(binary, ["run", str(path)], 70)
+            assert not result.stdout and b"exit status outside 0 to 255" in result.stderr
         for body, code in (
             ("fn main() : Result(Unit, Bytes)\nOk(Unit)\nend", "E0080"),
-            ("fn main() : Result(Int, FileError)\nOk(0)\nend", "E0079"),
+            ('fn main() : Result(Text, FileError)\nOk("bad")\nend', "E0079"),
         ):
             path.write_text("module Main\n" + body + "\n")
             items = records(run(binary, ["check", "--json", str(path)], 1), "check")

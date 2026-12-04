@@ -1,0 +1,13 @@
+map 1
+map 2
+[10, 20]
+key ccc
+key a
+key bb
+["a", "bb", "ccc"]
+nested 10
+nested 20
+nested 30
+[[11, 21], [31]]
+pair alpha
+pair beta

@@ -850,6 +850,20 @@ fn formatter_rules_and_fixed_points() {
              \x20 end\nend\n",
         ),
     );
+    // Slice 1.4: multi-char fn generics, + constraints, else: arms, and ability declarations.
+    check_format_source(
+        "module Main\nexpose Summary, index_by\nability Summary\nfn summarize(value: Self) : Text\nend\nfn index_by[Key, Val](xs: List(Val), k: fn(Val) : Key) : Map(Key, Val) where Key: Equal + Hash\n  ability = 1\n  case xs.first\n    Some(v): {k(v): v}\n    else:\n      {}\n  end\nend\n",
+        Some(
+            "module Main\nexpose Summary, index_by\nability Summary\n  fn summarize(value: Self) : Text\nend\nfn index_by[Key, Val](xs: List(Val), k: fn(Val) : Key) : Map(Key, Val) where Key: Equal + Hash\n  ability = 1\n  case xs.first\n    Some(v): {k(v): v}\n    else: {}\n  end\nend\n",
+        ),
+    );
+    // Multi-line else: arm and comment inside fn type parameters stay anchored cleanly.
+    check_format_source(
+        "fn pair[First, # first\nSecond](a: First, b: Second) : (First, Second)\n  case a\n    0:\n      x = 1\n      (x, b)\n    else:\n      y = 2\n      (y, b)\n  end\nend\n",
+        Some(
+            "fn pair[\n  First,  # first\n  Second\n](a: First, b: Second) : (First, Second)\n  case a\n    0:\n      x = 1\n      (x, b)\n    else:\n      y = 2\n      (y, b)\n  end\nend\n",
+        ),
+    );
 }
 
 #[test]
@@ -877,7 +891,7 @@ fn grammar_corpus_and_reference_blocks() {
         assert!(check_format_bytes(&bytes, None, 100));
         good_count += 1;
     }
-    assert_eq!(good_count, 14);
+    assert_eq!(good_count, 15);
 
     let mut bad_count = 0usize;
     for entry in std::fs::read_dir(&bad_dir).unwrap() {

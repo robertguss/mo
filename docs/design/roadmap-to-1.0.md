@@ -57,7 +57,7 @@ Make every security, capability, and specification claim in the repo 100% true a
 ### Phase 1: Runtime Unification, Package Namespaces & Core Language Freeze (`v0.7.0` → `v0.8.0`)
 
 - **1.1 Unify `service`, `actor`, `durable actor` & Clean Up `mo-service` Networking:**
-  - Unified durable actor persistence engine ([services.rs](../../crates/mo-check/src/services.rs), [actor_store.rs](../../crates/mo-service/src/actor_store.rs), [api_server.rs](../../crates/mo-service/src/api_server.rs)): back `durable actor` with SQLite snapshot + replay logs, failure capture, `UpgradeOld` migrations, `--admin-socket`, `mo history`, `mo fetch`, `mo query`, `mo rehearse`, and `mo push --migrate`.
+  - Unified durable actor persistence engine ([services.rs](../../crates/mo-check/src/services.rs), [durable_actors.rs](../../crates/mo-service/src/durable_actors.rs), [api_server.rs](../../crates/mo-service/src/api_server.rs)): back `durable actor` with SQLite snapshot + replay logs, failure capture, `UpgradeOld` migrations, `--admin-socket`, `mo history`, `mo fetch`, `mo query`, `mo rehearse`, and `mo push --migrate`.
   - Fix reload actor-snapshot race in [api_server.rs](../../crates/mo-service/src/api_server.rs); expose typed `mcp` clauses inside `api ... end` and retire standalone `service ... end`.
   - Replace `X-Mo-*` header smuggling with typed `Api.Effect` values; replace TLS loopback proxy threads with native [`rustls` streams](../../crates/mo-service/src/client_stream.rs); separate HTTP keep-alive from [websocket.rs](../../crates/mo-service/src/websocket.rs)/SSE connection pools; decouple `mo-service` jobs from hardcoded `arvo_jobs` SQL.
 - **1.2 Package-Scoped Module Namespaces, MVS & `arvo` Extraction:**

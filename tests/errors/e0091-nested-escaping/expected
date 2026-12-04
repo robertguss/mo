@@ -1,0 +1,11 @@
+error E0091: an anonymous function can't capture a capability  tests/errors/e0091-nested-escaping/main.mo:4:25
+
+  4 |   [1, 2].map(fn(x) fn() console.print("#{x}") end end)
+    |                         ^^^^^^^ pass capabilities as parameters instead
+
+  --> tests/errors/e0091-nested-escaping/main.mo:3:8
+  3 | fn run(console: Console) : List(fn())
+    |        ^^^^^^^ declared here
+
+Anonymous functions can't capture capabilities, or values holding them (reference 11.4).
+

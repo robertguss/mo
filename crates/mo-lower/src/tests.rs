@@ -428,3 +428,52 @@ fn deterministic_fuzz_smoke_never_panics() {
         );
     }
 }
+
+#[test]
+fn lowers_slice_1_4_generics_else_user_ability_and_result_status_main() {
+    let src = "\
+module Main
+
+ability Measure
+  fn points(self: Self, bonus: Int) : Int
+end
+
+struct Leaf
+  n: Int
+end
+
+struct Box(Val)
+  val: Val
+end
+
+fn points(leaf: Leaf, bonus: Int) : Int
+  leaf.n + bonus
+end
+
+fn points[Val](b: Box(Val), bonus: Int) : Int where Val: Measure
+  b.val.points(bonus) * 2
+end
+
+fn score[Item](item: Item, extra: Int) : Int where Item: Measure
+  item.points(extra) + Measure.points(item, 1)
+end
+
+fn pick_order(b: B, a: A) : (A, B)
+  (a, b)
+end
+
+fn main() : Result(Int, Text)
+  pair = pick_order[Text, Int](\"ok\", 4)
+  adj = case pair.0
+    0: 99
+    else: pair.0
+  end
+  total = score(Box(val: Leaf(n: 5)), 2) + adj
+  Ok(total)
+end
+";
+    let (core, diags) = check_and_lower(src, false, false);
+    assert!(core.is_some() && !diags.has_any(), "{:?}", diags.items());
+    let exit_code = check_lower_compile_and_run(src);
+    assert_eq!(exit_code, 30);
+}
