@@ -505,6 +505,9 @@ fn run_lowering(
         None => None,
     };
     for f in &program.functions {
+        if options.reachable_library && program.modules.module(f.symbol.module).library {
+            continue;
+        }
         let sig_ty = program.signatures.functions[f.signature.index()].ty;
         if let Some(tid) = sig_ty
             && p.source_type(tid).parameters == 0

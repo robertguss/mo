@@ -2,6 +2,7 @@
 
 //! Safe Rust Mo bytecode interpreter, image initialization, call frames, and defect reporting.
 
+mod coverage;
 mod decode;
 #[cfg(test)]
 mod fuzz_tests;
@@ -14,6 +15,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+pub use coverage::{CoverageCollector, FunctionCoverage};
 pub use simulation::{
     ActorBackend, ActorCallReply, ActorInspectInfo, ExportedActorState, SharedActorRuntime,
     inspect_actor_state,
@@ -96,6 +98,7 @@ pub enum ControlledOutcome {
 #[derive(Debug, Clone)]
 pub struct VmTrace {
     pub entered: Option<Vec<bool>>,
+    pub coverage: Option<CoverageCollector>,
     pub steps: u64,
     pub limit: u64,
 }
@@ -266,6 +269,18 @@ impl Image {
                 entered.fill(false);
             }
         }
+    }
+
+    pub fn enable_coverage(&mut self, collector: CoverageCollector) {
+        let trace = self.trace.get_or_insert_with(|| {
+            RefCell::new(VmTrace {
+                entered: None,
+                coverage: None,
+                steps: 0,
+                limit: u64::MAX,
+            })
+        });
+        trace.get_mut().coverage = Some(collector);
     }
 
     /// Returns the number of VM steps recorded in the image trace, or 0 if untraced.
@@ -1522,6 +1537,12 @@ impl ExecCtx<'_, '_, '_> {
                     let mut tr = cell.borrow_mut();
                     let prev = tr.steps;
                     tr.steps = tr.steps.saturating_add(1);
+                    if prev < tr.limit
+                        && let Some(coverage) = &tr.coverage
+                    {
+                        let frame = self.cur_frame();
+                        coverage.instruction(frame.function, frame.pc);
+                    }
                     prev >= tr.limit
                 };
                 if exceeded {
@@ -1834,11 +1855,23 @@ impl ExecCtx<'_, '_, '_> {
                 }
                 Opcode::Branch => {
                     let cond = self.read_reg(a[0] as usize).as_bool();
+                    if !FAST
+                        && let Some(trace) = self.trace
+                        && let Some(coverage) = &trace.borrow().coverage
+                    {
+                        coverage.branch(fn_idx, pc, usize::from(!cond), 2);
+                    }
                     self.cur_frame_mut().pc = if cond { a[1] } else { a[2] };
                     continue;
                 }
                 Opcode::Switch => {
                     let tag = self.read_reg(a[0] as usize).as_tag() as usize;
+                    if !FAST
+                        && let Some(trace) = self.trace
+                        && let Some(coverage) = &trace.borrow().coverage
+                    {
+                        coverage.branch(fn_idx, pc, tag, var_count);
+                    }
                     self.cur_frame_mut().pc = a[1 + tag];
                     continue;
                 }

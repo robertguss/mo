@@ -16,6 +16,9 @@ fn main() -> ExitCode {
     #[cfg(unix)]
     mo_host::confine::register_self_as_trampoline();
 
+    if let Some(status) = mo_cli::build_cmd::maybe_run_bundled_app() {
+        return ExitCode::from(u8::try_from(status).unwrap_or(1));
+    }
     let mut stdout = io::stdout();
     let mut stderr = io::stderr();
     let cli = match parse_cli_os(env::args_os()) {

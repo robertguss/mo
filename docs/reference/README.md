@@ -1939,7 +1939,12 @@ exposed signature, `api` route, `mcp` endpoint and `cors`, and actor call change
 `OLD`'s promises, actor promises and examples against `NEW`, exiting 1 when
 authority expands or a contract fails or stops. `mo emit FILE -o OUT` checks the program as `mo check` does
 and writes its bytecode to `OUT`; `-o` is required, and a library module has no
-main to emit (E0079). `mo install FILE [--name NAME] [--bin-dir DIR] [--root DIR] [--state-dir DIR]` compiles a main program to verified bytecode and installs an executable launcher in `DIR` (`~/.local/bin` by default). `mo serve [FILE] --port N --data DIR [--actor NAME] [--bind HOST] [--workers N] [--watch] [--allow-host NAME] [--admin-socket PATH] [--ready-file PATH] [--upgrade [--migrate Module.fn] | --adopt]` runs a `durable actor` program, with or without an `api` block (sections 11.5, 11.6 and 11.7; omit `FILE` to restart recorded state; `--actor NAME` selects a durable actor store when more than one exists, storing one durable actor at `<data>/service.sqlite` and multiple at `<data>/actors/<Name>.sqlite`)
+main to emit (E0079). `mo build [--root DIR] [--state-dir DIR] [--asset-dir DIR]
+[--json] FILE -o OUT` packages a program with `main` as an executable for the host
+OS and architecture. It checks the bundled payload's SHA-256 before loading its
+bytecode. The program takes the usual arguments. If given, the asset directory
+supplies the embedded files seen by its `ReadFiles` capability. The root and state
+directory options set the corresponding defaults for run time. `mo install FILE [--name NAME] [--bin-dir DIR] [--root DIR] [--state-dir DIR]` compiles a main program to verified bytecode and installs an executable launcher in `DIR` (`~/.local/bin` by default). `mo serve [FILE] --port N --data DIR [--actor NAME] [--bind HOST] [--workers N] [--watch] [--allow-host NAME] [--admin-socket PATH] [--ready-file PATH] [--upgrade [--migrate Module.fn] | --adopt]` runs a `durable actor` program, with or without an `api` block (sections 11.5, 11.6 and 11.7; omit `FILE` to restart recorded state; `--actor NAME` selects a durable actor store when more than one exists, storing one durable actor at `<data>/service.sqlite` and multiple at `<data>/actors/<Name>.sqlite`)
 on 127.0.0.1, with its saved state in the folder `DIR`, which must exist;
 `--allow-host` also accepts requests that give `NAME` as their host, as a proxy
 in front of it does, and `mo serve FILE [--port N] [--bind HOST] [--workers N]
@@ -1987,7 +1992,10 @@ than once; `--in MODULE` runs one module's, still checking the whole program;
 and `--list` prints the full names without running anything. `--strength DIR`
 measures how many of the wrong versions in `DIR` the program's promises and
 examples kill, and how many any of its checks kills; it takes no `--only`, `--in`, `--list` or `--calls`. `--jobs N` (`1` to `256`, by default the host's available cores; `--jobs 1` runs serially) parallelizes `--mutants` and `--strength` across worker threads while preserving deterministic output order. A selection that
-matches nothing is a mistake in the command.
+matches nothing is a mistake in the command. `mo test --coverage
+[--lcov PATH] [--json] FILE` reports executed lines, branch arms, and functions
+with an executed promise in the user's modules. It uses the selected observations.
+`--lcov` writes the line and branch results to PATH.
 
 Each promise runs up to `--calls` generated inputs, 200 by default, and stops
 after `--seconds`, 2 by default, passing on the inputs it reached; each actor

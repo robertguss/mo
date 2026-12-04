@@ -1339,6 +1339,8 @@ fn try_run_contracts(
         chaos_seed: 1,
         chaos_runs: 16,
         recording: None,
+        coverage: false,
+        lcov: None,
     };
     let Some(mut sel) = select_tests(&prog, &cfg, &mut synth_diags) else {
         return false;

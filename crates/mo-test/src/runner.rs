@@ -19,7 +19,10 @@ use mo_def::limits::{
 use mo_host::HostContext;
 use mo_lower::{LoweredPromise, lower_test_services};
 use mo_syntax::SyntaxKind;
-use mo_vm::{ControlledOutcome, Image, Limits, Outcome, Process, VmTrace, render_defect_raw};
+use mo_vm::{
+    ControlledOutcome, CoverageCollector, Image, Limits, Outcome, Process, VmTrace,
+    render_defect_raw,
+};
 
 use crate::anchors::{check_anchors, program_has_anchors};
 use crate::chaos;
@@ -52,6 +55,8 @@ pub struct TestConfig {
     pub chaos_seed: u64,
     pub chaos_runs: usize,
     pub recording: Option<TestRecording>,
+    pub coverage: bool,
+    pub lcov: Option<std::path::PathBuf>,
 }
 
 impl Default for TestConfig {
@@ -72,6 +77,8 @@ impl Default for TestConfig {
             chaos_seed: 1,
             chaos_runs: 16,
             recording: None,
+            coverage: false,
+            lcov: None,
         }
     }
 }
@@ -977,6 +984,7 @@ fn test_program(
             steps: 0,
             limit: run.start_limit,
             entered,
+            coverage: None,
         });
     }
 
@@ -989,7 +997,7 @@ fn test_program(
         Image::init(bc_file, config.limits)
     };
 
-    let image = match init_res {
+    let mut image = match init_res {
         Ok(img) => img,
         Err(boxed) => {
             let (bc_err_file, defect) = *boxed;
@@ -1033,6 +1041,13 @@ fn test_program(
     }
     if !started {
         return;
+    }
+
+    let coverage = config
+        .coverage
+        .then(|| CoverageCollector::new(image.file()));
+    if let Some(coverage) = &coverage {
+        image.enable_coverage(coverage.clone());
     }
 
     if let Some(run) = gated {
@@ -1110,10 +1125,33 @@ fn test_program(
             }
         } else {
             run_groups_parallel(
-                config, program, &image, wire, sources, selection, &functions, &groups, workers,
-                anchors, output, diags, totals,
+                config,
+                program,
+                &image,
+                wire,
+                sources,
+                selection,
+                &functions,
+                &groups,
+                workers,
+                anchors,
+                coverage.as_ref(),
+                output,
+                diags,
+                totals,
             );
         }
+    }
+    if let Some(coverage) = &coverage {
+        crate::coverage::write_report(
+            image.file(),
+            sources,
+            &coverage.snapshot(),
+            program,
+            config,
+            output,
+            diags,
+        );
     }
 }
 
@@ -1159,6 +1197,7 @@ fn run_groups_parallel(
     groups: &[(usize, usize)],
     workers: usize,
     anchors: bool,
+    coverage: Option<&CoverageCollector>,
     output: &mut dyn Write,
     diags: &mut DiagBag,
     totals: &mut TestTotals,
@@ -1214,9 +1253,12 @@ fn run_groups_parallel(
                     } else {
                         Image::init(bc_file, config.limits)
                     };
-                    let Ok(worker_image) = init else {
+                    let Ok(mut worker_image) = init else {
                         return;
                     };
+                    if let Some(coverage) = coverage {
+                        worker_image.enable_coverage(coverage.clone());
+                    }
                     work_loop(&worker_image);
                 });
         }

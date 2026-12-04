@@ -42,6 +42,7 @@ pub enum Command {
     Lsp = 20,
     Deps = 21,
     Doc = 22,
+    Build = 23,
 }
 
 impl Command {
@@ -54,6 +55,7 @@ impl Command {
     pub const fn json_name(self) -> Option<&'static str> {
         match self {
             Self::Check => Some("check"),
+            Self::Build => Some("build"),
             Self::Fix => Some("fix"),
             Self::Test => Some("test"),
             Self::Replay => Some("replay"),
@@ -91,6 +93,7 @@ impl Command {
             Self::Guide => "guide",
             Self::Doc => "doc",
             Self::Emit => "emit",
+            Self::Build => "build",
             Self::Serve => "serve",
             Self::Fetch => "fetch",
             Self::Push => "push",
@@ -132,6 +135,8 @@ pub struct Cli {
     pub list: bool,
     pub dry_run: bool,
     pub reuse: bool,
+    pub coverage: bool,
+    pub lcov: Option<Vec<u8>>,
     pub reference: bool,
     pub emit: EmitKind,
     pub limits: Limits,
@@ -153,6 +158,8 @@ pub struct Cli {
     pub tls_key: Option<Vec<u8>>,
     pub push_base: Option<Vec<u8>>,
     pub output: Option<Vec<u8>>,
+    pub asset_dir: Option<Vec<u8>>,
+    pub(crate) bundled_assets: Option<std::path::PathBuf>,
     pub failure: u64,
     pub fetch_failure: u64,
     pub actor: Option<Vec<u8>>,
@@ -217,6 +224,8 @@ impl Default for Cli {
             list: false,
             dry_run: false,
             reuse: false,
+            coverage: false,
+            lcov: None,
             reference: false,
             emit: EmitKind::None,
             limits: Limits::default(),
@@ -238,6 +247,8 @@ impl Default for Cli {
             tls_key: None,
             push_base: None,
             output: None,
+            asset_dir: None,
+            bundled_assets: None,
             failure: 0,
             fetch_failure: 0,
             actor: None,
@@ -580,11 +591,14 @@ enum FlagId {
     Calls,
     Seconds,
     Output,
+    AssetDir,
     Port,
     Data,
     AllowHost,
     Emit,
     Reuse,
+    Coverage,
+    Lcov,
     Failure,
     Export,
     Fix,
@@ -691,6 +705,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         maximum: 0,
         commands: cmd_mask(&[
             Command::Check,
+            Command::Build,
             Command::Doc,
             Command::Fix,
             Command::Run,
@@ -822,13 +837,22 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         commands: cmd_mask(&[Command::Test]),
     },
     FlagSpec {
+        id: FlagId::AssetDir,
+        name: b"--asset-dir",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Text,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Build]),
+    },
+    FlagSpec {
         id: FlagId::Output,
         name: b"-o",
         prefix: false,
         repeated: false,
         value: FlagValue::Text,
         maximum: 0,
-        commands: cmd_mask(&[Command::Emit, Command::Replay]),
+        commands: cmd_mask(&[Command::Emit, Command::Build, Command::Replay]),
     },
     FlagSpec {
         id: FlagId::Record,
@@ -937,6 +961,24 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Serve]),
+    },
+    FlagSpec {
+        id: FlagId::Coverage,
+        name: b"--coverage",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Test]),
+    },
+    FlagSpec {
+        id: FlagId::Lcov,
+        name: b"--lcov",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Text,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Test]),
     },
     FlagSpec {
         id: FlagId::Reuse,
@@ -1191,7 +1233,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         repeated: false,
         value: FlagValue::Text,
         maximum: 0,
-        commands: cmd_mask(&[Command::Run, Command::Install]),
+        commands: cmd_mask(&[Command::Run, Command::Build, Command::Install]),
     },
     FlagSpec {
         id: FlagId::StateDir,
@@ -1200,7 +1242,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         repeated: false,
         value: FlagValue::Text,
         maximum: 0,
-        commands: cmd_mask(&[Command::Run, Command::Install]),
+        commands: cmd_mask(&[Command::Run, Command::Build, Command::Install]),
     },
     FlagSpec {
         id: FlagId::Name,
@@ -1464,6 +1506,8 @@ fn set_flag(
         FlagId::DryRun => out.dry_run = true,
         FlagId::Reference => out.reference = true,
         FlagId::Reuse => out.reuse = true,
+        FlagId::Coverage => out.coverage = true,
+        FlagId::Lcov => out.lcov = op_bytes(),
         FlagId::Only => {
             if let Some(op) = op_bytes() {
                 out.only.push(op);
@@ -1514,6 +1558,7 @@ fn set_flag(
         FlagId::WatchVar => out.watch_var = op_bytes(),
         FlagId::Inspect => out.inspect_expr = op_bytes(),
         FlagId::Output => out.output = op_bytes(),
+        FlagId::AssetDir => out.asset_dir = op_bytes(),
         FlagId::Port => {
             let Some(port) = parse_port(op_slice) else {
                 return Err(refuse(
@@ -1576,7 +1621,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     let mut out = Cli::default();
     if argv.len() < 2 {
         return Err(refuse(
-            "expected a command: check, run, test, format, fix, guide, doc, emit, serve, \
+            "expected a command: check, run, test, format, fix, guide, doc, emit, build, serve, \
              fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp or deps",
             None,
             None,
@@ -1689,6 +1734,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
         (b"guide", Command::Guide),
         (b"doc", Command::Doc),
         (b"emit", Command::Emit),
+        (b"build", Command::Build),
         (b"serve", Command::Serve),
         (b"replay", Command::Replay),
         (b"rewind", Command::Rewind),
@@ -1705,7 +1751,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
 
     let Some((_, cmd)) = COMMAND_NAMES.iter().find(|(name, _)| *name == command) else {
         return Err(refuse(
-            "unknown command (expected check, run, test, format, fix, guide, doc, emit, serve, \
+            "unknown command (expected check, run, test, format, fix, guide, doc, emit, build, serve, \
              fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp or deps)",
             Some(command),
             None,
@@ -1938,6 +1984,13 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             None,
         ));
     }
+    if out.command == Command::Build && (out.files.len() != 1 || out.output.is_none()) {
+        return Err(refuse(
+            "build needs one source file and -o FILE",
+            Some(command),
+            None,
+        ));
+    }
     if out.command == Command::Emit && out.output.is_none() {
         return Err(refuse("emit needs -o FILE", Some(command), None));
     }
@@ -2143,6 +2196,16 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             None,
         ));
     }
+    if out.lcov.is_some() && !out.coverage {
+        return Err(refuse("--lcov requires --coverage", Some(b"--lcov"), None));
+    }
+    if out.coverage && (out.list || out.mutants || out.strength.is_some() || out.source_bundle) {
+        return Err(refuse(
+            "--coverage requires running ordinary test observations",
+            Some(b"--coverage"),
+            None,
+        ));
+    }
     if out.reuse && out.emit != EmitKind::None {
         return Err(refuse(
             "--reuse and --emit cannot be combined",
@@ -2188,6 +2251,8 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
     match id {
         FlagId::Json => ("", "emit newline-delimited JSON output"),
         FlagId::Reuse => ("", "report constructor reuse and parameter ownership"),
+        FlagId::Coverage => ("", "report line, branch, and promise coverage"),
+        FlagId::Lcov => ("FILE", "write coverage in LCOV format"),
         FlagId::DryRun => ("", "Show proposed fixes without rewriting files"),
         FlagId::List => (
             "",
@@ -2214,6 +2279,7 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
         FlagId::Seed => ("N", "chaos base seed (default 1)"),
         FlagId::ChaosRuns => ("N", "chaos runs per check (default 16)"),
         FlagId::Output => ("FILE", "output file path"),
+        FlagId::AssetDir => ("DIR", "embed assets for ReadFiles"),
         FlagId::Record => (
             "PATH",
             "record a .motrace flight trace (directory for serve or test)",
@@ -2367,6 +2433,10 @@ fn command_help_summary(command: Command) -> (&'static str, &'static str) {
             "usage: mo doc [--list] [--json] [QUERY]",
             "Look up embedded library signatures and CLI topics.",
         ),
+        Command::Build => (
+            "usage: mo build [FLAGS] FILE -o FILE",
+            "Package a Mo program as a standalone executable.",
+        ),
         Command::Emit => (
             "usage: mo emit [FLAGS] FILE -o FILE",
             "Compile a Mo program to verified bytecode.",
@@ -2452,6 +2522,7 @@ pub fn format_help(command: Option<Command>) -> String {
                 Command::Guide,
                 Command::Doc,
                 Command::Emit,
+                Command::Build,
                 Command::Serve,
                 Command::Fetch,
                 Command::Push,
