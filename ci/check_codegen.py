@@ -47,7 +47,7 @@ def expansion_program(i):
     ) () "start" (noSource))'''
 
 
-def bigint_oracle(driver, directory, version):
+def bigint_oracle(driver, directory, version, rust=False):
     # Expected signs and little-endian magnitudes come from Python, never the converter.
     sys.set_int_max_str_digits(0)
     rng = random.Random(1202)
@@ -67,12 +67,16 @@ def bigint_oracle(driver, directory, version):
         paths.append(path)
         magnitude = abs(number).to_bytes((abs(number).bit_length() + 7) // 8, 'little')
         expected.append(f'{0 if number == 0 else 1 if number > 0 else 2}:{magnitude.hex()}')
-    result = subprocess.run([driver, '--bigints', *map(str, paths)], text=True,
+    command = [driver, 'codegen-core-batch'] if rust else [driver]
+    result = subprocess.run([*command, '--bigints', *map(str, paths)], text=True,
                             capture_output=True, timeout=60)
     assert result.returncode == 0, result.stderr
     actual = result.stdout.splitlines()
-    assert actual[:-2] == expected, f'{driver}: compiled BigInt magnitudes differ from Python'
-    assert f'{len(paths)} compiled deterministically; 0 explicitly unsupported;' in actual[-2]
+    if rust:
+        assert actual == ['0 ' + value for value in expected], f'{driver}: compiled BigInts differ from Python'
+    else:
+        assert actual[:-2] == expected, f'{driver}: compiled BigInt magnitudes differ from Python'
+        assert f'{len(paths)} compiled deterministically; 0 explicitly unsupported;' in actual[-2]
     print(f'codegen: {driver}: {len(paths)} BigInt signs/magnitudes match Python')
 
 
@@ -264,9 +268,24 @@ def run(driver, paths):
     return tuple(map(int, counts.groups()))
 
 
+def check_rust_batch(driver, paths, prefix):
+    assert paths, "empty code generation corpus"
+    result = subprocess.run([driver, "codegen-core-batch", *map(str, paths)], text=True,
+                            capture_output=True, timeout=90)
+    assert result.returncode == 0 and not result.stderr, result
+    verdicts = result.stdout.splitlines()
+    assert len(verdicts) == len(paths), (len(paths), len(verdicts))
+    for path, line in zip(paths, verdicts):
+        assert line.startswith(prefix), f"{path}: expected {prefix!r}, got {line!r}"
+        if prefix == "0 ":
+            assert int(line[2:]) > 0, (path, line)
+
+
 def main():
     started = time.monotonic()
-    assert sys.argv[1:], "a built test_codegen driver is required"
+    rust = sys.argv[1:2] == ["--mo-fe"]
+    drivers = sys.argv[2 if rust else 1:]
+    assert drivers, "a built test_codegen driver or --mo-fe executable is required"
     version = re.search(r'#define MO_CORE_TEXT_VERSION "([^"]+)"', pathlib.Path("crates/mo-def/defs/core.h").read_text())[1]
     paths = []
     for root in [pathlib.Path("tests/core"), *[pathlib.Path(base) / name
@@ -330,11 +349,17 @@ def main():
                 excluded.append(path)
             else:
                 generated.append(path)
-        for driver in sys.argv[1:]:
+        supported = sorted(pathlib.Path("tests/core").glob('*.core'))
+        assert len(supported) == 15, "fixture coverage changed; review the compiler contract"
+        for driver in drivers:
+            if rust:
+                check_rust_batch(driver, supported + generated, "0 ")
+                check_rust_batch(driver, excluded, "5 E1201 ")
+                bigint_oracle(driver, directory, version, rust=True)
+                print(f"codegen: {len(supported + generated)} compiled and verified; {len(excluded)} refused with E1201")
+                continue
             print(f"codegen: {driver}: {len(paths)} fixture/corpus inputs")
             run(driver, paths)
-            supported = sorted(pathlib.Path("tests/core").glob('*.core'))
-            assert len(supported) == 15, "fixture coverage changed; review the compiler contract"
             assert run(driver, supported) == (len(supported), 0, 0, 0, 0, 0), "a supported fixture was not compiled"
             assert run(driver, generated) == (len(generated), 0, 0, 0, 0, 0), "a supported generated program was not compiled"
             assert run(driver, excluded) == (0, 0, len(excluded), 0, 0, 0), "a lowering-impossible operation needs E1201"

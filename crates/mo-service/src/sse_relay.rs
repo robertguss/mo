@@ -1391,6 +1391,115 @@ mod tests {
     }
 
     #[test]
+    fn chunked_event_stream_preserves_event_data_across_every_wire_split()
+    -> Result<(), &'static str> {
+        let events = [
+            "\u{feff}: connected\r\nid: page-7\r\nevent: update\r\ndata: café",
+            "\r\ndata: continuation\r\n\r\n: keepalive\r\n\r\n",
+            "event: final\ndata: done\n\n",
+        ];
+        let mut wire = Vec::new();
+        for event in events {
+            wire.extend_from_slice(format!("{:X};part=event\r\n", event.len()).as_bytes());
+            wire.extend_from_slice(event.as_bytes());
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"0\r\nContent-Language: en\r\n\r\n");
+        let expected = [
+            RawSseFrame {
+                event: Some("update".into()),
+                id: Some("page-7".into()),
+                data: "café\ncontinuation".into(),
+            },
+            RawSseFrame {
+                event: Some("final".into()),
+                id: None,
+                data: "done".into(),
+            },
+        ];
+        for split in 0..wire.len() {
+            let mut decoder = ChunkedBodyDecoder::new();
+            let mut parser = SseLineParser::new();
+            let mut frames = Vec::new();
+            assert!(!decoder.feed(&wire[..split], &mut parser, &mut frames)?);
+            assert!(decoder.feed(&wire[split..], &mut parser, &mut frames)?);
+            parser.finish(&mut frames)?;
+            assert_eq!(frames, expected, "wire split at byte {split}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn raw_relay_finishes_fixed_length_close_delimited_and_no_content_responses()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let event = "id: page-7\nevent: update\ndata: résumé\n\n";
+        let cases = [
+            (
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{event}",
+                    event.len()
+                ),
+                true,
+            ),
+            (
+                format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{event}"),
+                true,
+            ),
+            ("HTTP/1.1 204 No Content\r\n\r\n".to_string(), false),
+        ];
+        let clients = TcpListener::bind("127.0.0.1:0")?;
+        let client_addr = clients.local_addr()?;
+        let pool = SseRelayPool::with_limits(3, Duration::from_secs(5));
+        for (response, carries_event) in cases {
+            let upstream = TcpListener::bind("127.0.0.1:0")?;
+            let port = upstream.local_addr()?.port();
+            let peer = std::thread::spawn(move || -> std::io::Result<()> {
+                use std::io::BufRead as _;
+
+                let (mut stream, _) = upstream.accept()?;
+                stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                let mut request = String::new();
+                std::io::BufReader::new(&mut stream).read_line(&mut request)?;
+                assert_eq!(request, "GET /updates HTTP/1.1\r\n");
+                stream.write_all(response.as_bytes())?;
+                Ok(())
+            });
+            let mut client = TcpStream::connect(client_addr)?;
+            client.set_read_timeout(Some(Duration::from_secs(7)))?;
+            let (service, _) = clients.accept()?;
+            let target = parse_outbound_url(&format!("http://127.0.0.1:{port}/updates"))
+                .ok_or("invalid fixture URL")?;
+            let spec = SseRelaySpec {
+                method: "GET".into(),
+                target,
+                headers: Vec::new(),
+                body: String::new(),
+                mode: SseRelayMode::Raw,
+                idle_timeout: Duration::from_secs(2),
+                token_event: "token".into(),
+                done_event: Some("complete".into()),
+                done_data: Some("finished".into()),
+                error_event: "error".into(),
+            };
+            let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            pool.spawn(ClientStream::Plain(service), head, spec, None)
+                .map_err(|_| "relay did not start")?;
+            let mut received = String::new();
+            client.read_to_string(&mut received)?;
+            peer.join().map_err(|_| "upstream fixture failed")??;
+            assert_eq!(received.contains(event), carries_event, "{received:?}");
+            assert!(
+                received.contains("event: complete\ndata: finished\n\n"),
+                "{received:?}"
+            );
+            assert!(!received.contains("event: error"), "{received:?}");
+            assert!(received.ends_with("0\r\n\r\n"), "{received:?}");
+        }
+        pool.shutdown();
+        Ok(())
+    }
+
+    #[test]
     fn relay_streams_chunked_openai_sse_and_emits_timeout_error_cleanly()
     -> Result<(), Box<dyn std::error::Error>> {
         let upstream = TcpListener::bind("127.0.0.1:0")?;

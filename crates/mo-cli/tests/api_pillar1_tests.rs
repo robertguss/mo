@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
+mod support;
+
 #[cfg(all(unix, test))]
 mod unix_tests {
     use std::error::Error;
@@ -33,10 +36,7 @@ mod unix_tests {
 
     impl Drop for ServeGuard {
         fn drop(&mut self) {
-            if let Ok(None) = self.child.try_wait() {
-                let _ = self.child.kill();
-            }
-            let _ = self.child.wait();
+            let _ = super::support::stop_server(&mut self.child);
             let _ = fs::remove_dir_all(&self.dir);
         }
     }
@@ -436,6 +436,142 @@ end
             "aborted inserts must have rolled back cleanly"
         );
 
+        Ok(())
+    }
+
+    #[test]
+    fn static_files_keep_their_media_types_cache_rules_and_head_metadata()
+    -> Result<(), Box<dyn Error>> {
+        let source = r#"module Main
+api
+  cors "https://app.test"
+  static "/assets" from "public"
+end
+"#;
+        let (port, guard) = start_api_server("static-cache", source, 2)?;
+        let public = guard.dir.join("public");
+        fs::create_dir(&public)?;
+        let payload = "contents\n";
+        let cases = [
+            (
+                "manifest.webmanifest",
+                "manifest.webmanifest",
+                "application/manifest+json",
+            ),
+            (
+                "entry-DE42CA98.mjs",
+                "entry-DE42CA98.mjs",
+                "text/javascript; charset=utf-8",
+            ),
+            (
+                "page.a7890F12.css",
+                "page.a7890F12.css",
+                "text/css; charset=utf-8",
+            ),
+            ("index.html", "index.html", "text/html; charset=utf-8"),
+            ("entry.js.map", "entry.js.map", "application/json"),
+            ("logo.svg", "logo.svg", "image/svg+xml"),
+            ("image.PNG", "image.PNG", "image/png"),
+            ("photo.JPEG", "photo.JPEG", "image/jpeg"),
+            ("cover.webp", "cover.webp", "image/webp"),
+            ("favicon.ico", "favicon.ico", "image/x-icon"),
+            ("modern.woff2", "modern.woff2", "font/woff2"),
+            ("legacy.woff", "legacy.woff", "font/woff"),
+            (
+                "release notes.txt",
+                "release%20notes.txt",
+                "text/plain; charset=utf-8",
+            ),
+            ("opaque.bin", "opaque.bin", "application/octet-stream"),
+        ];
+        let exchange = |method: &str, path: &str, extra: &str| -> Result<String, Box<dyn Error>> {
+            let mut socket = TcpStream::connect(("127.0.0.1", port))?;
+            socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+            socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+            write!(
+                socket,
+                "{method} /assets/{path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n{extra}\r\n"
+            )?;
+            let mut response = String::new();
+            socket.read_to_string(&mut response)?;
+            Ok(response)
+        };
+        for (filename, url, kind) in cases {
+            fs::write(public.join(filename), payload)?;
+            let response = exchange("GET", url, "")?;
+            let (headers, body) = response.split_once("\r\n\r\n").ok_or("HTTP response")?;
+            assert!(headers.starts_with("HTTP/1.1 200 "), "{response}");
+            assert!(
+                headers.contains(&format!("Content-Type: {kind}\r\n")),
+                "{response}"
+            );
+            assert!(
+                headers.contains("Access-Control-Allow-Origin: https://app.test"),
+                "{response}"
+            );
+            assert!(
+                headers.contains("X-Content-Type-Options: nosniff"),
+                "{response}"
+            );
+            let cache = if url.contains("DE42CA98") || url.contains("a7890F12") {
+                "public, max-age=31536000, immutable"
+            } else {
+                "public, max-age=0, must-revalidate"
+            };
+            assert!(headers.contains(cache), "{response}");
+            assert_eq!(body, payload);
+
+            if url == "release%20notes.txt" {
+                let etag = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("ETag: "))
+                    .ok_or("ETag")?;
+                let head = exchange("HEAD", url, "")?;
+                assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
+                assert!(
+                    head.contains(&format!("Content-Length: {}\r\n", payload.len())),
+                    "{head}"
+                );
+                assert!(head.ends_with("\r\n\r\n"), "{head}");
+                for validator in [format!("\"old\", W/{etag}"), "*".to_string()] {
+                    let cached = exchange("GET", url, &format!("If-None-Match: {validator}\r\n"))?;
+                    assert!(cached.starts_with("HTTP/1.1 304 "), "{cached}");
+                    assert!(cached.ends_with("\r\n\r\n"), "{cached}");
+                }
+            }
+        }
+        assert!(exchange("GET", "absent.txt", "")?.starts_with("HTTP/1.1 404 "));
+        assert!(
+            exchange("POST", "index.html", "Content-Length: 0\r\n")?.starts_with("HTTP/1.1 405 ")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_chunked_post_delivers_the_complete_body_to_the_handler() -> Result<(), Box<dyn Error>> {
+        let source = r#"module Main
+use Api
+
+api
+  post "/octets" body_size
+end
+
+fn body_size(request: Api.Request) : Int
+  request.body.size
+end
+"#;
+        let (port, _guard) = start_api_server("chunked-body", source, 1)?;
+        let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+        stream.write_all(b"POST /octets HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n")?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response)?;
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+        assert_eq!(
+            response.split_once("\r\n\r\n").ok_or("HTTP response")?.1,
+            "11"
+        );
         Ok(())
     }
 }

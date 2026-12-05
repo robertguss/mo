@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod support;
+
 use std::error::Error;
 use std::fs;
 use std::io::{Read, Write};
@@ -401,42 +403,11 @@ fn handle_boom(files: Files) : Result(Api.Response, ApiError)
 end
 "#;
 
-const API_FIXED_SOURCE: &str = r#"module Main
-use Api
-
-enum ApiError
-  Broken
-end
-
-api
-  port 8080
-  get "/ok" handle_ok
-  get "/boom" handle_boom
-  status Broken = 500
-end
-
-fn handle_ok(env: Env) : Result(Api.Response, ApiError)
-  mode = env.get("MODE") or "none"
-  Ok(Api.text_response(200, mode))
-end
-
-fn handle_boom(files: Files) : Result(Api.Response, ApiError)
-  content = files.read_text("data.txt")
-  case content
-    Ok(c):
-      Ok(Api.text_response(200, c))
-    Error(_e):
-      Ok(Api.text_response(200, "recovered"))
-  end
-end
-"#;
-
 struct RunningServer(Child);
 
 impl Drop for RunningServer {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = support::stop_server(&mut self.0);
     }
 }
 
@@ -457,6 +428,15 @@ fn response_status(response: &str) -> Option<u16> {
 
 #[test]
 fn serve_api_records_5xx_and_defect_motrace_and_replays_to_test() -> Result<(), Box<dyn Error>> {
+    record_and_replay_api(false)
+}
+
+#[test]
+fn api_replay_uses_the_recorded_actor_reply() -> Result<(), Box<dyn Error>> {
+    record_and_replay_api(true)
+}
+
+fn record_and_replay_api(with_actor: bool) -> Result<(), Box<dyn Error>> {
     let dir = temp_dir("api")?;
     let app = dir.join("app");
     let fixed = dir.join("fixed");
@@ -466,8 +446,30 @@ fn serve_api_records_5xx_and_defect_motrace_and_replays_to_test() -> Result<(), 
     fs::create_dir_all(&fixed)?;
     fs::create_dir_all(&data)?;
     fs::create_dir_all(&recdir)?;
-    fs::write(app.join("main.mo"), API_DEFECT_SOURCE)?;
-    fs::write(fixed.join("main.mo"), API_FIXED_SOURCE)?;
+    let refusal = r#"stop "data file vanished""#;
+    let recovery = r#"Ok(Api.text_response(200, "recovered"))"#;
+    let source = if with_actor {
+        API_DEFECT_SOURCE
+            .replace(
+                "enum ApiError",
+                "actor Counter\n  state Int = 0\n  calls bump\nend\n\nfn bump(value: Int, _at: Time) : (Int, Int)\n  (value + 1, value + 1)\nend\n\nenum ApiError",
+            )
+            .replace("  port 8080\n", "  port 8080\n  actor counter: Counter\n")
+            .replace("handle_boom(files: Files)", "handle_boom(counter: Counter, files: Files)")
+            .replace(refusal, r#"stop "data file vanished at #{counter.bump}""#)
+    } else {
+        API_DEFECT_SOURCE.to_string()
+    };
+    let fixed_source = if with_actor {
+        source.replace(
+            r#"stop "data file vanished at #{counter.bump}""#,
+            r#"Ok(Api.text_response(200, "recovered at #{counter.bump}"))"#,
+        )
+    } else {
+        source.replace(refusal, recovery)
+    };
+    fs::write(app.join("main.mo"), source)?;
+    fs::write(fixed.join("main.mo"), &fixed_source)?;
     fs::write(data.join("data.txt"), "filecontent")?;
 
     let ready = dir.join("ready.json");
@@ -530,6 +532,16 @@ fn serve_api_records_5xx_and_defect_motrace_and_replays_to_test() -> Result<(), 
 
     let bytes = fs::read(&trace_path)?;
     assert!(bytes.starts_with(b"MOTR\x02"), "trace magic");
+    let trace = mo_host::trace::decode_trace(&bytes)?;
+    assert_eq!(
+        trace.events.iter().any(|event| matches!(
+            event,
+            mo_host::trace::TraceBoundaryEvent::ActorCall {
+                status: 0, reply_saved: Some(reply), ..
+            } if !reply.is_empty()
+        )),
+        with_actor
+    );
 
     let replay = Command::new(mo_bin())
         .args(["replay", "--json"])
@@ -554,10 +566,14 @@ fn serve_api_records_5xx_and_defect_motrace_and_replays_to_test() -> Result<(), 
     let stdout = String::from_utf8(fix.stdout)?;
     assert_eq!(verdict_of(&stdout), Some("fixed"), "stdout:\n{stdout}");
     assert_eq!(fix.status.code(), Some(0));
+    if with_actor {
+        fs::remove_dir_all(dir)?;
+        return Ok(());
+    }
 
     let repro = dir.join("repro");
     fs::create_dir_all(&repro)?;
-    fs::write(repro.join("main.mo"), API_FIXED_SOURCE)?;
+    fs::write(repro.join("main.mo"), fixed_source)?;
     let gen_out = Command::new(mo_bin())
         .args([
             "replay",

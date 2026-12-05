@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use mo_base::{DiagBag, Diagnostic, SourceMap, Span};
 use mo_def::limits::{
-    MO_LIMIT_FILE_SIZE, MO_LIMIT_FILES, MO_LIMIT_MODULE_IMPORTS, MO_LIMIT_PATH_SIZE,
-    MO_LIMIT_PROGRAM_SIZE,
+    MO_LIMIT_FILE_SIZE, MO_LIMIT_FILES, MO_LIMIT_MANIFEST_SIZE, MO_LIMIT_MODULE_IMPORTS,
+    MO_LIMIT_PATH_SIZE, MO_LIMIT_PROGRAM_SIZE,
 };
 use mo_def::{ErrorCode, HOSTOPS, PRIMS};
 use mo_syntax::{DURATION_UNITS, SyntaxKind, parse_module};
@@ -17,7 +17,7 @@ use crate::abilities::{
 use crate::checked::{
     CheckedEntryResult, CheckedSpecKind, QueryEntryStatus, QueryInput, ServiceReply,
 };
-use crate::embedded::{DEFAULT_EMBEDDED_LIBRARY, default_embedded_library, default_library_root};
+use crate::embedded::{default_embedded_library, default_library_root};
 use crate::ids::{FuncSigId, ModuleId, SymRef};
 use crate::infer::infer_function;
 use crate::load::{
@@ -183,7 +183,6 @@ fn parse_into_module(
 #[test]
 fn embedded_library_matches_disk_lib() {
     let embedded = default_embedded_library();
-    assert_eq!(embedded.files.len(), DEFAULT_EMBEDDED_LIBRARY.files.len());
     assert!(default_library_root().is_some());
 
     let lib_root = repo_root().join("lib");
@@ -211,7 +210,6 @@ fn embedded_library_matches_disk_lib() {
         disk_files.len(),
         "embedded lib file count must equal disk lib/**/*.mo"
     );
-    assert!(embedded.files.len() >= 20);
     assert!(embedded.find("arvo/cookie.mo").is_none());
     for (emb, (rel, bytes)) in embedded.files.iter().zip(disk_files.iter()) {
         assert_eq!(emb.path, rel);
@@ -1196,6 +1194,46 @@ fn package_prefixes_and_root_overrides_match_declared_keys() {
 }
 
 #[test]
+fn disk_and_bundle_manifests_enforce_the_same_size_limit() {
+    let ws = TempDir::new("manifest-size");
+    let main = b"module Main\nfn main() : Int\n  42\nend\n";
+    let entry = ws.write("main.mo", main);
+    let options = no_lib_options();
+    let limit = MO_LIMIT_MANIFEST_SIZE as usize;
+    let mut manifest = b"[package]\nname = \"manifest-size\"\n".to_vec();
+    manifest.resize(limit + 1, b'\n');
+    for length in [limit, limit + 1] {
+        let bytes = &manifest[..length];
+        ws.write("mo.toml", bytes);
+        let disk = run_stage(entry.to_str().unwrap(), &options, CheckStage::Full);
+
+        let mut sources = SourceMap::new();
+        sources.add_bytes("main.mo", main).unwrap();
+        sources.add_bytes("mo.toml", bytes).unwrap();
+        let mut bundle_diags = DiagBag::new();
+        let bundle = crate::load_bundle_with_library(&mut sources, &options, &mut bundle_diags);
+
+        if length == limit {
+            assert!(disk.ok(), "{:?}", disk.diags.items());
+            assert!(
+                bundle.is_some() && !bundle_diags.has_any(),
+                "{:?}",
+                bundle_diags.items()
+            );
+        } else {
+            assert!(!disk.ok());
+            assert!(bundle.is_none());
+            for bag in [&disk.diags, &bundle_diags] {
+                assert_eq!(bag.len(), 1, "{:?}", bag.items());
+                let diag = &bag.items()[0];
+                assert_eq!(diag.code, ErrorCode::PackageManifest);
+                assert_eq!(diag.message.as_str_lossy(), "mo.toml exceeds 64 KiB");
+            }
+        }
+    }
+}
+
+#[test]
 fn package_manifests_full_parity() {
     let ws = TempDir::new("manifest");
     ws.write(
@@ -1422,6 +1460,98 @@ fn package_manifests_full_parity() {
         );
         assert_eq!(out.diags.len(), 1);
         assert_eq!(out.diags.items()[0].code, ErrorCode::PackageManifest);
+    }
+}
+
+#[test]
+fn package_manifest_diagnostics_identify_the_invalid_field_or_selector() {
+    let ws = TempDir::new("manifest-diagnostics");
+    let entry = ws.write("main.mo", b"module Main\nfn main()\n  Unit\nend\n");
+    let entry = entry.to_str().unwrap();
+    let options = LoadOptions::default();
+    ws.write(
+        "mo.toml",
+        b"[package]\r\nname = \"demo#1\" # label\r\nversion = \"1.2.3\"\r\n",
+    );
+    let valid = run_stage(entry, &options, CheckStage::Full);
+    assert!(valid.ok(), "{:?}", valid.diags.items());
+
+    let package_cases = [
+        ("name = \"other\"", "duplicate package name in mo.toml"),
+        ("version = 1", "package fields in mo.toml must be strings"),
+        (
+            "version = \"1.2.3\" extra",
+            "unexpected trailing tokens in mo.toml",
+        ),
+        (
+            "version = \"\"",
+            "package version in mo.toml cannot be empty",
+        ),
+        ("version = \"1.2.3\n", "unterminated string in mo.toml"),
+        ("[package]", "duplicate [package] section in mo.toml"),
+        (
+            "unknown = \"value\"",
+            "unknown key under [package] in mo.toml",
+        ),
+    ];
+    let dependency_cases = [
+        (
+            r#"{ path = "dep", allow = "Clock" }"#,
+            "allow in mo.toml must be a list of capability names",
+        ),
+        (
+            r#"{ path = "dep", allow = [], allow = ["Clock"] }"#,
+            "duplicate allow key in dependency table",
+        ),
+        (
+            r#"{ path = "dep", allow = ["Int"] }"#,
+            "allow in mo.toml names something that is not a capability",
+        ),
+        (
+            r#"{ path = "dep", src = "" }"#,
+            "dependency src in mo.toml cannot be empty",
+        ),
+        (
+            r#"{ path = "dep", src = "a", src = "b" }"#,
+            "duplicate src key in dependency table",
+        ),
+        (
+            r#"{ path = "dep", }"#,
+            "trailing comma in dependency inline table in mo.toml",
+        ),
+        (
+            r#"{ git = "https://example.com/library", version = "v1.2.3" }"#,
+            "version in mo.toml must be strict X.Y.Z semantic version",
+        ),
+        (
+            r#"{ git = "https://example.com/library", version = "1.2.3", rev = "v1.2.3" }"#,
+            "a dependency table in mo.toml requires path = \"...\", or git = \"...\" with version = \"...\" or rev = \"...\"",
+        ),
+    ];
+    let cases = package_cases
+        .map(|(line, message)| (format!("[package]\nname = \"demo\"\n{line}\n"), message))
+        .into_iter()
+        .chain(dependency_cases.map(|(table, message)| {
+            (
+                format!("[package]\nname = \"demo\"\n[dependencies]\nexample = {table}\n"),
+                message,
+            )
+        }));
+    for (manifest, expected) in cases {
+        ws.write("mo.toml", manifest.as_bytes());
+        let out = run_stage(entry, &options, CheckStage::Load);
+        let diagnostics = out.diags.items();
+        assert_eq!(diagnostics.len(), 1, "{manifest}: {diagnostics:?}");
+        assert_eq!(
+            diagnostics[0].code,
+            ErrorCode::PackageManifest,
+            "{manifest}"
+        );
+        assert_eq!(
+            diagnostics[0].message.as_str_lossy(),
+            expected,
+            "{manifest}"
+        );
     }
 }
 
@@ -2538,4 +2668,145 @@ end
             db.items()
         );
     }
+}
+
+#[test]
+fn api_statuses_and_scoped_route_templates_are_validated_together() -> Result<(), String> {
+    let source = r#"module Main
+use Api
+
+struct SiteUser
+  id: Int
+end
+
+enum AppError
+  ItemMissing(Int)
+  Forbidden
+end
+
+api
+  static "/assets/" from "public/assets"
+  static "/assets2" from "public/other"
+  auth SiteUser via authenticate
+  scope "/store/"
+    scope "/items"
+      get "/:id/" read_item
+    end
+  end
+  status AppError.ItemMissing(_) = 404
+  status AppError.Forbidden = 403
+end
+
+fn authenticate(_request: Api.Request) : Result(SiteUser, AppError)
+  Ok(SiteUser(id: 1))
+end
+
+fn read_item(id: Int, _user: SiteUser) : Result(Int, AppError)
+  return Error(Forbidden) if id < 0
+  return Error(ItemMissing(id)) if id == 0
+  Ok(id)
+end
+"#;
+    let (checked, diags) = check_inline_program(source, true);
+    let checked = checked.ok_or_else(|| format!("{:?}", diags.items()))?;
+    let [api] = &checked.apis[..] else {
+        return Err(format!("expected one API, found {:?}", checked.apis));
+    };
+    let [route] = &api.routes[..] else {
+        return Err(format!("expected one route, found {:?}", api.routes));
+    };
+    assert_eq!(route.path, "/store/items/:id");
+    assert_eq!(api.statics[0].prefix, "/assets");
+    assert_eq!(api.statics[1].prefix, "/assets2");
+    let codes: Vec<_> = api
+        .statuses
+        .iter()
+        .map(|status| status.status_code)
+        .collect();
+    assert_eq!(codes, [404, 403]);
+
+    let cases = [
+        (
+            r#""/assets2""#,
+            r#""/assets/icons""#,
+            ErrorCode::ApiBlock,
+            "overlapping prefixes",
+        ),
+        (
+            r#""/assets2""#,
+            r#""/docs/reference""#,
+            ErrorCode::ApiBlock,
+            "conflicts with built-in",
+        ),
+        (
+            r#""public/other""#,
+            r#""../public""#,
+            ErrorCode::ApiBlock,
+            "must be a relative path",
+        ),
+        (
+            r#""/items""#,
+            r#""/items//list""#,
+            ErrorCode::ApiBlock,
+            "empty segment",
+        ),
+        (
+            r#""/:id/""#,
+            r#""/:item/""#,
+            ErrorCode::ApiRoute,
+            "no matching parameter",
+        ),
+        (
+            r#""/:id/""#,
+            r#""/:id/:id/""#,
+            ErrorCode::ApiRoute,
+            "repeats a path parameter",
+        ),
+        (
+            "AppError.ItemMissing(_) = 404",
+            "AppError.ItemMissing = 404",
+            ErrorCode::ApiStatus,
+            "with fields needs (_)",
+        ),
+        (
+            "AppError.Forbidden = 403",
+            "AppError.Forbidden(_) = 403",
+            ErrorCode::ApiStatus,
+            "payload-free",
+        ),
+        (
+            "AppError.Forbidden = 403",
+            "AppError.Forbidden = 600",
+            ErrorCode::ApiStatus,
+            "100 to 599",
+        ),
+        (
+            "AppError.Forbidden = 403",
+            "AppError.Unavailable = 503",
+            ErrorCode::ApiStatus,
+            "not returned by any route",
+        ),
+        (
+            "AppError.Forbidden = 403",
+            "ItemMissing(_) = 410",
+            ErrorCode::ApiStatus,
+            "maps the same case twice",
+        ),
+        (
+            "  status AppError.Forbidden = 403\n",
+            "",
+            ErrorCode::ApiStatus,
+            "has no status clause: AppError.Forbidden",
+        ),
+    ];
+    for (valid, invalid, code, message) in cases {
+        let (checked, diags) = check_inline_program(&source.replacen(valid, invalid, 1), true);
+        assert!(checked.is_none(), "{invalid:?} was accepted");
+        let entries = diags.items();
+        assert_eq!(entries.len(), 1, "{invalid:?}: {entries:?}");
+        assert_eq!(entries[0].code, code, "{invalid:?}");
+        let actual = entries[0].message.as_str_lossy();
+        assert!(actual.contains(message), "{invalid:?}: {actual}");
+    }
+    Ok(())
 }

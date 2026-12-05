@@ -405,6 +405,34 @@ fn failed_update_keeps_the_working_lock_and_cache() -> Result<(), Box<dyn Error>
         (Some(0), "original\n"),
         "{stderr}"
     );
+
+    git(&aux, &["tag", "v1.2.0"])?;
+    let extra = publish(&base.join("extra"), &[("inner.mo", INNER)])?;
+    let manifest_path = app.join("mo.toml");
+    let manifest = fs::read_to_string(&manifest_path)?;
+    fs::write(
+        &manifest_path,
+        format!("{manifest}extra = {{ git = \"{extra}\", rev = \"v1\" }}\n"),
+    )?;
+    let lock_path = app.join("mo.lock");
+    fs::remove_file(&lock_path)?;
+    fs::create_dir(&lock_path)?;
+    let (status, stdout, stderr) = mo(&app, &["deps", "--update"])?;
+    assert_eq!(status, Some(1), "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("committing dependencies"), "{stderr}");
+    assert!(!app.join(".mo/deps-stage").exists());
+    assert_eq!(fs::read_dir(app.join(".mo/deps"))?.count(), 2);
+
+    fs::remove_dir(&lock_path)?;
+    fs::write(&lock_path, lock)?;
+    fs::write(manifest_path, manifest)?;
+    let (status, stdout, stderr) = mo(&app, &["run", "main.mo"])?;
+    assert_eq!(
+        (status, stdout.as_str()),
+        (Some(0), "original\n"),
+        "{stderr}"
+    );
     Ok(())
 }
 

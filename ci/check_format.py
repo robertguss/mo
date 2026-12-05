@@ -8,12 +8,12 @@ and preserve execution results. Runs use empty stdin and arguments in separate
 capability roots seeded with golden data. Golden cases also use recorded inputs.
 """
 
+import argparse
 import json
 import pathlib
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 from collections import Counter
 
@@ -70,8 +70,10 @@ def execute(binary, folder, path, command="run", arguments=(), stdin=b""):
     return result.returncode, output, errors, written
 
 
-def audit(binary, tracked):
-    programs = [p for p in tracked if p.suffix == ".mo"]
+def audit(binary, tracked, fixture_corpus=False):
+    programs = [p for p in tracked if p.suffix == ".mo" and (not fixture_corpus or
+                p.parts[:2] in {("tests", "golden"), ("grammar", "tests")} or
+                p.parts[0] == "examples")]
     counts = Counter()
     failures = []
     with tempfile.TemporaryDirectory(prefix="mo-format-corpus-") as work:
@@ -142,13 +144,17 @@ def audit(binary, tracked):
 
 
 def main():
-    assert len(sys.argv) > 1, "usage: check_format.py MO..."
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("executables", nargs="+")
+    parser.add_argument("--fixture-corpus", action="store_true",
+                        help="Format the golden, grammar, and example fixtures")
+    args = parser.parse_args()
     deleted = set(subprocess.check_output(
         ["git", "ls-files", "-z", "--deleted"], cwd=ROOT).split(b"\0"))
     tracked = [pathlib.Path(p.decode()) for p in subprocess.check_output(
         ["git", "ls-files", "-z"], cwd=ROOT).split(b"\0") if p and p not in deleted]
-    for binary in sys.argv[1:]:
-        audit(pathlib.Path(binary).resolve(), tracked)
+    for binary in args.executables:
+        audit(pathlib.Path(binary).resolve(), tracked, args.fixture_corpus)
 
 
 if __name__ == "__main__":

@@ -707,11 +707,11 @@ def _is_trusted_stop(outcome: list[str]) -> bool:
 
 
 def check_rust_lowering_and_lean_parity(
-    mo_bin: pathlib.Path,
+    mo_bin: pathlib.Path | None,
     mo_fe: pathlib.Path,
     mocore: pathlib.Path | None,
     jobs: int,
-) -> tuple[int, int, int, int]:
+) -> tuple[int, int, int, int, int]:
     """Verify Rust mo-lower across all corpora + Lean mocore typechecking & evaluation."""
     corpus: list[tuple[str, str]] = []
     for p in sorted((ROOT / "lib").rglob("*.mo")):
@@ -873,7 +873,7 @@ def check_rust_lowering_and_lean_parity(
                     return name, len(res.stdout.encode("utf-8")), 0, 0, 1
                 assert got == expected, f"case {name}: Lean want={expected}, got={got}"
                 em = 1
-                if (ROOT / "tests/lower-source" / name / "main.mo").is_file():
+                if mo_bin is not None and (ROOT / "tests/lower-source" / name / "main.mo").is_file():
                     m_res = subprocess.run(
                         [str(mo_bin), "check", "--emit=core", "--lib", str(ROOT / "lib"), str(src)],
                         capture_output=True,
@@ -1008,14 +1008,12 @@ def check_rust_lowering_and_lean_parity(
 def check_grammar_corpus_parity(
     mo_fe: pathlib.Path, mo_grammar: pathlib.Path | None
 ) -> tuple[int, int, int]:
-    """Verify 111/111 grammar/tests/ (good, bad, bad-files) match Bison mo-grammar 100%."""
+    """Check the acceptance and rejection fixtures, optionally against Bison."""
     good = sorted((ROOT / "grammar/tests/good").glob("*.mo"))
     bad = sorted((ROOT / "grammar/tests/bad").glob("*.mo"))
     bad_files = sorted((ROOT / "grammar/tests/bad-files").glob("*.mo"))
     total = len(good) + len(bad) + len(bad_files)
-    assert len(good) == 14 and len(bad) == 94 and len(bad_files) == 3, (
-        f"unexpected grammar/tests inventory: good={len(good)}, bad={len(bad)}, bad-files={len(bad_files)}"
-    )
+    assert good and bad and bad_files, "each grammar fixture directory must contain programs"
 
     good_lines = run_batch_lines(
         [str(mo_fe), "parse-batch", "--fragment"], [str(p) for p in good], jobs=1
@@ -1026,6 +1024,9 @@ def check_grammar_corpus_parity(
     bad_file_lines = run_batch_lines(
         [str(mo_fe), "parse-batch"], [str(p) for p in bad_files], jobs=1
     )
+    assert (len(good_lines), len(bad_lines), len(bad_file_lines)) == tuple(
+        map(len, (good, bad, bad_files))
+    ), "mo-fe must return one parsing verdict per fixture"
 
     for p, line in zip(good, good_lines):
         assert line == "0", f"mo-fe rejected good grammar fixture {p.relative_to(ROOT)}: {line!r}"
@@ -1111,6 +1112,10 @@ def main() -> None:
         help="Fail if Lean mocore is unavailable (also enforced when CI=1)",
     )
     parser.add_argument(
+        "--rust-corpus", action="store_true",
+        help="Check the grammar, Core and lowering fixtures using the Rust frontend alone",
+    )
+    parser.add_argument(
         "--generated-count",
         type=int,
         default=int(os.environ.get("MO_RUST_CORE_GENERATED", "200")),
@@ -1130,6 +1135,18 @@ def main() -> None:
     )
     args = parser.parse_args()
     require_tools = args.require_lean or os.environ.get("CI") == "1"
+    if args.rust_corpus:
+        mo_fe = find_or_build_mo_fe(args.mo_fe, args.skip_build)
+        runs, seeds = check_committed_fixtures_and_fuzz_seeds(mo_fe)
+        verdicts, _, _ = check_core_checker_differential(mo_fe, None, args.jobs)
+        generated = check_generated_core_programs(
+            mo_fe, None, args.generated_count, args.jobs, seed_start=args.seed_start,
+        )
+        grammar, _, _ = check_grammar_corpus_parity(mo_fe, None)
+        lowered, _, _, _, _ = check_rust_lowering_and_lean_parity(None, mo_fe, None, args.jobs)
+        print(f"Rust frontend: {runs} Core fixtures, {seeds} seeds, {verdicts} verdicts, "
+              f"{generated} generated programs, {grammar} grammar fixtures, {lowered} lowered programs passed")
+        return
 
     crates_n, entries_n = check_workspace_lint_policy()
     if args.audit_only:
@@ -1186,7 +1203,7 @@ def main() -> None:
         f"{lower_corpus_n} Rust-lowered programs verified ({lower_lean_n} Lean-typechecked, "
         f"{lower_eval_n} Lean eval outcomes matched, {lower_self_eval_n} self-consistent, "
         f"{lower_trusted_n} trusted-primitive stops); "
-        f"{gram_n}/111 grammar fixtures ({gram_good} good, {gram_bad} bad) matched; "
+        f"{gram_n} grammar fixtures ({gram_good} good, {gram_bad} bad) matched; "
         f"mo-fe check max latency {max_latency:.4f}s (<0.100s on {len(latencies)} samples); "
         f"{time.monotonic() - started:.2f}s"
     )

@@ -4,7 +4,7 @@ use mo_def::limits::{
 };
 
 use crate::binary::compile_context::CompileFile;
-use crate::binary::read_u32_le;
+use crate::binary::{hex_encode, read_u32_le};
 
 #[derive(Debug, Clone)]
 struct SchemaField {
@@ -160,6 +160,15 @@ fn push_module_text(out: &mut String, name: &str, root: &str) {
     }
 }
 
+fn push_import_alias(out: &mut String, name: &str, root: &str) {
+    if same_owner(name, root) {
+        out.push_str("UpgradeOld");
+    } else {
+        out.push_str("SavedModule");
+        out.push_str(&hex_encode(&name.as_bytes()[..owner_length(name)]));
+    }
+}
+
 fn push_generated_name(out: &mut String, name: &str) {
     let owner = owner_length(name);
     let short_name = &name[owner + 1..];
@@ -167,12 +176,8 @@ fn push_generated_name(out: &mut String, name: &str) {
         out.push_str(short_name);
         return;
     }
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push_str("Saved_");
-    for &c in name.as_bytes() {
-        out.push(HEX[(c >> 4) as usize] as char);
-        out.push(HEX[(c & 15) as usize] as char);
-    }
+    out.push_str(&hex_encode(name.as_bytes()));
 }
 
 fn push_nominal_text(out: &mut String, name: &str, root: &str, module: &str) {
@@ -198,17 +203,11 @@ fn push_nominal_text(out: &mut String, name: &str, root: &str, module: &str) {
             Some(d) => {
                 let owner = d - start;
                 let mod_owner = owner_length(module);
-                let root_owner = owner_length(root);
                 let local = owner == mod_owner
                     && name.as_bytes()[start..d] == module.as_bytes()[..mod_owner];
-                let is_main = owner == root_owner
-                    && name.as_bytes()[start..d] == root.as_bytes()[..root_owner];
                 if !local {
-                    out.push_str("UpgradeOld.");
-                    if !is_main {
-                        out.push_str(&name[start..d]);
-                        out.push('.');
-                    }
+                    push_import_alias(out, &name[start..at], root);
+                    out.push('.');
                 }
                 out.push_str(&name[d + 1..at]);
             }
@@ -264,7 +263,7 @@ fn push_node_text(
         };
         if owner_length(name) != 0 {
             if !same_owner(name, module) {
-                push_module_text(out, name, root);
+                push_import_alias(out, name, root);
                 out.push('.');
             }
             push_generated_name(out, name);
@@ -426,6 +425,10 @@ pub fn synthesize_schema_sources(saved: &[u8]) -> Option<Vec<CompileFile>> {
             if needed {
                 out.push_str("use ");
                 push_module_text(&mut out, name, &root_name);
+                if !same_owner(name, &root_name) {
+                    out.push_str(" as ");
+                    push_import_alias(&mut out, name, &root_name);
+                }
                 out.push('\n');
             }
         }
@@ -447,6 +450,13 @@ pub fn synthesize_schema_sources(saved: &[u8]) -> Option<Vec<CompileFile>> {
             push_generated_name(&mut out, name);
             out.push('\n');
             for group in &node.cases {
+                let positional = !record
+                    && (group.unnamed
+                        || group
+                            .fields
+                            .iter()
+                            .enumerate()
+                            .all(|(index, field)| field.name.parse::<usize>() == Ok(index)));
                 if !record {
                     out.push_str(&group.name);
                     if !group.fields.is_empty() {
@@ -457,7 +467,7 @@ pub fn synthesize_schema_sources(saved: &[u8]) -> Option<Vec<CompileFile>> {
                     if !record && f_idx != 0 {
                         out.push_str(", ");
                     }
-                    if !group.unnamed {
+                    if !positional {
                         out.push_str(&field.name);
                         out.push_str(": ");
                     }

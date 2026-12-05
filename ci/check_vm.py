@@ -564,7 +564,7 @@ def structural_text(drivers, root, world):
     print(f"vm structural text: {len(cases)} cases per driver match mocore; all value kinds, D236 Float and borrowing")
 
 
-def decimals(drivers):
+def decimal_cases():
     maximum, scale = 2**127 - 1, 10**18
     edges = [-maximum, -maximum + 1, -2 * scale - 1, -scale, -3, -1, 0,
              1, 3, scale // 2, scale, scale + 1, maximum - 1, maximum]
@@ -573,12 +573,10 @@ def decimals(drivers):
     pairs += [(rng.randrange(-maximum, maximum), rng.choice([
         rng.randrange(-maximum, maximum), rng.randrange(-2 * scale, 2 * scale),
         rng.randrange(-10, 10)])) for _ in range(250)]
-    inputs, expected = [], []
     for a, b in pairs:
         for family in range(5):
-            inputs.append(f"{family} {a} {b}\n")
             if family >= 3 and b == 0:
-                expected.append("stopped")
+                yield family, a, b, "dividing by zero"
                 continue
             if family == 0: value = a + b
             elif family == 1: value = a - b
@@ -587,7 +585,14 @@ def decimals(drivers):
             else:
                 quotient = abs(a) // abs(b) * (-1 if (a < 0) != (b < 0) else 1)
                 value = a - quotient * b
-            expected.append("stopped" if abs(value) > maximum else f"{value % 2**128:032x}")
+            yield family, a, b, "overflow: Decimal" if abs(value) > maximum else value
+
+
+def decimals(drivers):
+    cases = list(decimal_cases())
+    inputs = [f"{family} {a} {b}\n" for family, a, b, _ in cases]
+    expected = [f"{value % 2**128:032x}" if isinstance(value, int) else "stopped"
+                for _, _, _, value in cases]
     for driver in drivers:
         result = subprocess.run([driver, "--decimal"], input="".join(inputs),
                                 text=True, capture_output=True, timeout=60)
@@ -599,8 +604,35 @@ def decimals(drivers):
         print(f"vm Decimal: {driver}: {len(expected)} results match exact Python rational arithmetic")
 
 
+def rust_decimals(driver):
+    operations = ["add", "sub", "mul", "div", "rem"]
+    cases = list(decimal_cases())
+    with tempfile.TemporaryDirectory(prefix="mo-decimal-reference-") as directory:
+        folder = pathlib.Path(directory)
+
+        def check(item):
+            index, (family, a, b, want) = item
+            op = operations[family]
+            expr = f"(prim (dec ({op})) ((lit (decimal {a})) (lit (decimal {b}))))"
+            path = folder / f"decimal-{index}.core"
+            path.write_text(f"(core {VERSION} {program(expr, '(decimal)')})\n")
+            outcome = run(driver, path)
+            if isinstance(want, int):
+                assert outcome and outcome[0] == "returned", (op, a, b, outcome)
+                assert Fraction(outcome[1]) * 10**18 == want, (op, a, b, want, outcome)
+            else:
+                assert outcome == ["stopped", want], (op, a, b, want, outcome)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(check, enumerate(cases)))
+    print(f"vm Decimal: {len(cases)} Rust VM outcomes match exact Python rational arithmetic")
+
+
 def main():
     drivers = sys.argv[1:]
+    if len(drivers) == 2 and drivers[0] == "--mo-fe-decimals":
+        rust_decimals(drivers[1])
+        return
     assert drivers, "built test_vm drivers are required"
     # A report quotes already-quoted structural text; retain literal escapes.
     assert parse(wire(['"\0"', r'"\u{0}"'])) == ['"\0"', r'"\u{0}"']

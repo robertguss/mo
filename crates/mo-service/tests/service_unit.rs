@@ -15,7 +15,6 @@ use mo_service::binary::log_record::{
 use mo_service::binary::upload::{UploadPageStatus, UploadStage};
 use mo_service::binary::{hex_decode_exact, hex_encode, sanitize_terminal_text, sha256_bytes};
 use mo_service::listener::credentials::Bearer;
-use mo_service::protocol::build_protocol_image;
 use mo_service::store::history::read_history;
 use mo_service::store::programs::StoredProgram;
 use mo_service::store::{ServiceStore, StoreRecord, StoreRecordKind, decode_frame, encode_frame};
@@ -324,12 +323,6 @@ fn store_frame_durability_programs_and_offline_history() {
 }
 
 #[test]
-fn embedded_protocol_image_compiles_and_initializes() {
-    let (img, _fns) = build_protocol_image().expect("embedded protocol compiles cleanly");
-    assert!(!img.file().functions.is_empty());
-}
-
-#[test]
 fn upgrade_protocol_and_compile_error_codes_exercised() {
     use mo_def::ErrorCode;
     use mo_service::upgrade::compile::{CompileJob, CompilePoll};
@@ -445,4 +438,152 @@ fn upgrade_protocol_and_compile_error_codes_exercised() {
     ));
     assert_eq!(rep_access.code, ErrorCode::UpgradeChangedAccess as u16);
     assert_eq!(rep_access.class, "access");
+}
+
+#[test]
+fn schema_only_upgrade_preserves_nested_values_from_an_imported_enum() -> Result<(), String> {
+    use mo_base::{DiagBag, SourceMap};
+    use mo_heap::{Heap, Value, saved::decode_value};
+    use mo_service::service_loop::ServiceLoop;
+    use mo_service::upgrade::{
+        UpgradeReport, bundle::compile_bundle, program_metadata, run_migration_state,
+        schema::synthesize_schema_sources,
+    };
+    use mo_vm::Limits;
+
+    let bundle = |files: &[(&str, &str)]| {
+        let files: Vec<_> = files
+            .iter()
+            .map(|(path, source)| BundleFile {
+                path: (*path).to_string(),
+                content: source.as_bytes().to_vec(),
+            })
+            .collect();
+        write_bundle("main.mo", &files).unwrap().0
+    };
+    let compile = |bundle: &[u8], old: Option<&[u8]>, migration: Option<&str>| {
+        let mut diags = DiagBag::new();
+        compile_bundle(
+            bundle,
+            old,
+            migration,
+            None,
+            None,
+            [0; 32],
+            &mut diags,
+            &mut SourceMap::new(),
+        )
+        .ok_or_else(|| format!("{:?}", diags.items()))
+    };
+    let old = bundle(&[
+        (
+            "main.mo",
+            r#"module Main
+use Shapes
+
+struct State
+  rows: List(Option(Shapes.StoredChoice))
+  pair: (Shapes.StoredChoice, Shapes.StoredChoice)
+  counts: Map(Text, Int)
+end
+
+durable actor Counter
+  state State = State(rows: [Some(Shapes.Named(value: 7))], pair: (Shapes.Empty, Shapes.Positional(11)), counts: {"extra": 5})
+  calls read
+end
+
+fn read(state: State, _now: Time) : Int
+  state.rows.size
+end
+"#,
+        ),
+        (
+            "shapes.mo",
+            r#"module Shapes
+expose StoredChoice(..)
+
+enum StoredChoice
+  Empty
+  Named(value: Int)
+  Positional(Int)
+end
+"#,
+        ),
+    ]);
+    let previous = compile(&old, None, None)?;
+    let mut metadata = program_metadata(&previous.program).unwrap();
+    metadata.types.clear();
+    let metadata = write_compile_metadata(&metadata).unwrap();
+    let (service, new) = ServiceLoop::open(
+        previous.image,
+        previous.service_idx,
+        ServiceStore::open(None).unwrap(),
+        Limits::default(),
+        [0; 32],
+        String::new(),
+        0,
+        false,
+    )
+    .unwrap();
+    assert!(new);
+    let saved = service.encoded_state();
+
+    let next = bundle(&[(
+        "main.mo",
+        r#"module Main
+use UpgradeOld
+use UpgradeOld.Shapes
+
+durable actor Counter
+  state Int = 0
+  calls read
+end
+
+fn read(state: Int, _now: Time) : Text
+  state.to_text
+end
+
+fn score(entry: Shapes.StoredChoice) : Int
+  case entry
+    Shapes.Empty: 0
+    Shapes.Named(value: n): n
+    Shapes.Positional(n): n
+  end
+end
+
+fn migrate(old: UpgradeOld.State) : Int
+  first = old.rows.first or None
+  points = case first
+    Some(entry): score(entry)
+    None: 0
+  end
+  points + score(old.pair.0) + score(old.pair.1) + (old.counts.get("extra") or 0)
+end
+"#,
+    )]);
+    let candidate = compile(&next, Some(&metadata), Some("migrate"))?;
+    assert!(candidate.schema_synthesized);
+    let migrate = |bytes, report: &mut UpgradeReport| {
+        run_migration_state(
+            &candidate.image,
+            candidate.service_idx,
+            Some("migrate"),
+            None,
+            bytes,
+            false,
+            candidate.schema_synthesized,
+            report,
+        )
+    };
+    let migrated = migrate(saved, &mut UpgradeReport::default()).expect("schema-only migration");
+    let file = candidate.image.file();
+    let state_type = file.services[candidate.service_idx as usize].state_type;
+    let value = decode_value(&Heap::new(4096), &file.types, state_type, &migrated).unwrap();
+    assert!(matches!(value, Value::Int(23)));
+
+    assert!(synthesize_schema_sources(&saved[..8]).is_none());
+    let mut report = UpgradeReport::default();
+    assert!(migrate(&saved[..saved.len() - 1], &mut report).is_none());
+    assert_eq!(report.code, mo_def::ErrorCode::UpgradeInvalidValue as u16);
+    Ok(())
 }

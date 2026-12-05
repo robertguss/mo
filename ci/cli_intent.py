@@ -2,7 +2,7 @@ import pathlib
 import shutil
 import tempfile
 
-from cli_common import records, root, run
+from cli_common import SERVE_COUNTER, records, root, run
 
 
 def promise_selection(binary):
@@ -438,6 +438,138 @@ def diff_command(binary):
         new.write_text(new.read_text().replace("NewBounds.cap(n)\n", "NewBounds.cap(n) + 1\n"))
         broken_alias = records(run(binary, ["diff", "--json", str(old), str(new)], 1), "diff")
         assert next(r for r in broken_alias if r["record"] == "diff")["contracts"]["failed"] == 1, broken_alias
+
+        old_actor = old_dir / "counter.mo"
+        new_actor = new_dir / "counter.mo"
+        old_actor.write_text(SERVE_COUNTER)
+        unchanged = SERVE_COUNTER.replace("(state + amount, state + amount)",
+                                          "updated = state + amount\n  (updated, updated)")
+        changed = unchanged.replace("amount", "delta")
+        removed = changed.replace("calls add, read", "calls add").replace(
+            "  promise on read\n    reply == before.to_text\n  end\n", "")
+        for candidate, expected in (
+            (unchanged, (2, 0, 0)),
+            (changed, (1, 1, 0)),
+            (removed, (0, 1, 1)),
+        ):
+            new_actor.write_text(candidate)
+            items = records(run(binary, ["diff", "--json", str(old_actor), str(new_actor)], 0), "diff")
+            contracts = next(r for r in items if r["record"] == "diff")["contracts"]
+            actual = tuple(contracts[key] for key in ("passed", "signature_changed", "removed"))
+            assert actual == expected and contracts["failed"] == 0, contracts
+
+
+def diff_public_surface(binary):
+    source = '''module Main
+expose Reading(..), Status(..), same, initial, Worker
+use Api
+
+struct Reading
+  pair: (Int, Text)
+end
+
+enum Status
+  Waiting
+  Ready(value: Int, label: Text)
+end
+
+initial = 7
+
+fn same(a: T, b: T, label: fn(T) : Text) : (Bool, Text) where T: Equal
+  (a == b, label(a))
+end
+
+actor Worker
+  state Unit = Unit
+  calls show
+end
+
+fn show(_state: Unit, _now: Time) : Text
+  "reading"
+end
+
+struct User
+  label: Text
+end
+
+enum AccessError
+  Denied
+end
+
+api
+  cors "*"
+  actor worker: Worker
+  static "/assets" from "public"
+  auth User via identify
+  status Denied = 401
+  get "/read" read
+  post "/publish" publish
+  job "refresh" refresh every 1.minute
+end
+
+fn identify(_request: Api.Request) : Result(User, AccessError)
+  Ok(User(label: "guest"))
+end
+
+fn read(user: Option(User), worker: Worker) : Text
+  case user
+    Some(member): "#{member.label} #{worker.show}"
+    None: worker.show
+  end
+end
+
+fn publish(user: User) : Text
+  user.label
+end
+
+fn refresh(_payload: Bytes) : Unit
+  Unit
+end
+
+fn main(console: Console) : Unit
+  console.print("ready")
+end
+'''
+    replacements = {
+        'Reading(..)': 'Reading',
+        'Ready(value: Int, label: Text)': 'Ready(value: Int, label: Text, ready?: Bool)',
+        'initial = 7': 'initial = "seven"',
+        '  cors "*"\n': '',
+        'from "public"': 'from "dist"',
+        'get "/read" read': 'put "/read" read',
+        'post "/publish" publish': 'patch "/publish" publish',
+        'every 1.minute': 'every 2.minutes',
+        'main(console: Console)': 'main(console: Console, _clock: Clock)',
+    }
+    with tempfile.TemporaryDirectory(prefix="mo-diff-surface-") as folder:
+        old, new = (pathlib.Path(folder) / side / "main.mo" for side in ("old", "new"))
+        old.parent.mkdir()
+        new.parent.mkdir()
+        old.write_text(source)
+        for before, after in replacements.items():
+            assert source.count(before) == 1, before
+            source = source.replace(before, after, 1)
+        new.write_text(source)
+        args = [str(old), str(new)]
+        report = next(row for row in records(run(binary, ["diff", "--json", *args], 0), "diff")
+                      if row["record"] == "diff")
+        assert report["authority"]["capabilities"]["added"] == ["Clock"], report
+        public = report["public"]
+        expected = {
+            "added": {"api.route.PATCH /publish", "api.route.PUT /read"},
+            "removed": {"api.cors", "api.route.GET /read", "api.route.POST /publish"},
+            "changed": {"Main.Reading", "Main.Status", "Main.initial", "api.job.refresh", "api.static./assets"},
+        }
+        assert {kind: {row["name"] for row in public[kind]} for kind in expected} == expected, public
+        changed = {row["name"]: (row["before"], row["after"]) for row in public["changed"]}
+        assert changed["Main.Reading"] == ("open struct Reading(pair: (Int, Text))", "opaque struct")
+        assert changed["api.job.refresh"] == ("[every 1.minute] (Bytes) : Unit", "[every 2.minutes] (Bytes) : Unit")
+        assert changed["api.static./assets"] == ("public", "dist")
+        signatures = {row["name"]: row["signature"] for row in public["added"]}
+        assert signatures["api.route.PATCH /publish"].startswith("[auth] "), signatures
+        assert signatures["api.route.PUT /read"].startswith("[auth?] "), signatures
+        summary = run(binary, ["diff", *args], 0).stdout.decode()
+        assert "+ capability Clock" in summary and "api.route.GET /read" in summary, summary
 
 
 def fix_command(binary):

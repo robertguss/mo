@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+mod support;
+
 use std::error::Error;
 use std::fs;
 use std::io::{Read, Write};
@@ -31,8 +33,7 @@ struct ChildGuard(Child);
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = support::stop_server(&mut self.0);
     }
 }
 
@@ -329,6 +330,22 @@ end
         assert_eq!(fs::metadata(&alpha_db)?.permissions().mode() & 0o777, 0o600);
         assert_eq!(fs::metadata(&beta_db)?.permissions().mode() & 0o777, 0o600);
 
+        let overview = r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"mo-overview","arguments":{}}}"#;
+        let (status, response) = unix_post_mcp(&sock1, "/mcp", &[], overview)?;
+        assert_eq!(status, 400);
+        let message = String::from_utf8(response)?;
+        assert!(
+            message.contains("multiple durable actors exist"),
+            "{message}"
+        );
+        assert!(
+            message.contains("Alpha") && message.contains("Beta"),
+            "{message}"
+        );
+        let (status, response) = unix_post_mcp(&sock1, "/mcp?actor=Missing", &[], overview)?;
+        assert_eq!(status, 404);
+        assert!(String::from_utf8(response)?.contains("durable actor not found"));
+
         let (st, _, peek_body) = http_raw(
             port,
             "POST",
@@ -350,12 +367,7 @@ end
             peek_str.contains("\"structuredContent\":{\"value\":10}"),
             "{peek_str}"
         );
-        let (ov_st, ov_before) = unix_post_mcp(
-            &sock1,
-            "/mcp?actor=Alpha",
-            &[],
-            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"mo-overview","arguments":{}}}"#,
-        )?;
+        let (ov_st, ov_before) = unix_post_mcp(&sock1, "/mcp?actor=Alpha", &[], overview)?;
         assert_eq!(ov_st, 200);
         let ov_before_str = String::from_utf8(ov_before)?;
         assert!(
@@ -835,6 +847,8 @@ end
         let mut server = ChildGuard(upgrade().arg("--ready-file").arg(&ready).spawn()?);
         let port = wait_ready_port(&mut server.0, &ready)?;
         assert!(String::from_utf8_lossy(&read(port)?).contains("\"value\":17"));
+        server.0.kill()?;
+        server.0.wait()?;
     }
     assert_eq!(get_active()?.ordinal, 1);
     {
@@ -943,6 +957,8 @@ end
             "expected exit 75 store busy, stderr={}",
             String::from_utf8_lossy(&busy.stderr)
         );
+        guard.0.kill()?;
+        guard.0.wait()?;
     }
 
     let ready2 = dir.join("ready2.json");

@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
+mod support;
+
 use std::error::Error;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -27,8 +29,7 @@ struct ServerGuard {
 
 impl Drop for ServerGuard {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = support::stop_server(&mut self.child);
         let _ = fs::remove_dir_all(&self.dir);
     }
 }

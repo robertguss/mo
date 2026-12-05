@@ -4,10 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::cli::{Command, EmitKind, parse_cli, valid_install_name};
 use crate::execute::execute_cli;
-use crate::identity::{
-    MO_EMBEDDED_GUIDE, MO_EMBEDDED_REFERENCE, MO_VERSION, MO_VERSION_LINE, runtime_identity_hex,
-    version, version_line,
-};
+use crate::identity::runtime_identity_hex;
 use crate::install::{build_launcher_script, derive_tool_name};
 
 fn argv(words: &[&str]) -> Vec<Vec<u8>> {
@@ -24,15 +21,143 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 #[test]
-fn version_and_embedded_docs_nonempty() {
-    assert_eq!(version(), MO_VERSION);
-    assert_eq!(version_line(), MO_VERSION_LINE);
-    assert_eq!(version_line(), "mo 0.9.5");
-    assert!(!MO_EMBEDDED_GUIDE.is_empty());
-    assert!(!MO_EMBEDDED_REFERENCE.is_empty());
+fn runtime_identity_is_the_executable_sha256() {
+    use sha2::{Digest, Sha256};
+
+    let executable = std::env::current_exe().unwrap();
+    let bytes = fs::read(executable).unwrap();
+    let expected: [u8; 32] = Sha256::digest(bytes).into();
     let hex = runtime_identity_hex().expect("runtime digest");
-    assert_eq!(hex.len(), 64);
-    assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(mo_service::binary::hex_decode_exact(&hex), Some(expected));
+    assert_eq!(hex, hex.to_ascii_lowercase());
+}
+
+#[test]
+fn doc_lists_exports_and_reports_their_signatures_and_reference() {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["mo", "doc", "--json", "Text.split"],
+            concat!(
+                r#"{"query":"Text.split","entries":["Text.split","fn(Text, Text) : List(Text)","`split(separator: Text) : List(Text)`: the separator isn't empty, and empty pieces are kept, so `\"\".split(\",\")` is `[\"\"]`."]}"#,
+                "\n",
+            ),
+        ),
+        (
+            &["mo", "doc", "--list", "Unicode16"],
+            "Unicode16.digit?\nUnicode16.display_width\nUnicode16.graphemes\nUnicode16.letter?\nUnicode16.lowercase\nUnicode16.normalize_nfc\nUnicode16.uppercase\n",
+        ),
+        (
+            &["mo", "doc", "operations"],
+            "Run mo guide operations for the embedded operations guide.\n",
+        ),
+    ];
+    for &(args, expected) in cases {
+        let cli = parse_cli(&argv(args)).unwrap();
+        assert_eq!(execute_cli(&cli, &mut out, &mut err), 0, "{args:?}");
+        assert_eq!(out, expected.as_bytes(), "{args:?}");
+        assert!(err.is_empty(), "{args:?}: {err:?}");
+        out.clear();
+    }
+
+    let cli = parse_cli(&argv(&["mo", "doc", "--list", "Text.ThisDoesNotExist"])).unwrap();
+    assert_eq!(execute_cli(&cli, &mut out, &mut err), 2);
+    assert!(out.is_empty());
+    assert_eq!(err, b"mo: unknown documentation query\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn build_refusals_preserve_the_existing_binary_and_imported_source() {
+    let dir = temp_dir("build-refusal");
+    let main = dir.join("main.mo");
+    let helper = dir.join("helper.mo");
+    let output = dir.join("main");
+    let assets = dir.join("assets");
+    let helper_source = b"module Helper\nexpose value\nfn value() : Int\n  42\nend\n";
+    fs::write(&helper, helper_source).unwrap();
+    fs::write(
+        &main,
+        b"module Main\nuse Helper\nfn main() : Int\n  Helper.value()\nend\n",
+    )
+    .unwrap();
+    fs::write(&output, b"previous build").unwrap();
+    fs::create_dir(&assets).unwrap();
+    std::os::unix::fs::symlink(&helper, assets.join("link")).unwrap();
+
+    let main = main.to_str().unwrap();
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &[
+                "mo",
+                "build",
+                main,
+                "-o",
+                output.to_str().unwrap(),
+                "--asset-dir",
+                assets.to_str().unwrap(),
+            ],
+            "assets must be regular files and directories",
+        ),
+        (
+            &["mo", "build", main, "-o", helper.to_str().unwrap()],
+            "standalone executable cannot replace a source file",
+        ),
+    ];
+    for &(args, reason) in cases {
+        let cli = parse_cli(&argv(args)).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(execute_cli(&cli, &mut out, &mut err), 1, "{args:?}");
+        assert!(out.is_empty());
+        let stderr = String::from_utf8(err).unwrap();
+        assert!(
+            stderr.contains("E1404") && stderr.contains(reason),
+            "{stderr}"
+        );
+    }
+    assert_eq!(fs::read(output).unwrap(), b"previous build");
+    assert_eq!(fs::read(helper).unwrap(), helper_source);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn task_workers_restore_values_in_input_order_and_race_returns_a_member() {
+    let dir = temp_dir("task-workers");
+    let path = dir.join("main.mo");
+    fs::write(
+        &path,
+        r##"module Main
+use Task
+
+fn main() : Int
+  prefix = "worker"
+  ordered = Task.map_bounded([3, 1, 2], 2, fn(n) "#{prefix}:#{n * n}" end)
+  assert ordered == ["worker:9", "worker:1", "worker:4"]
+  pair = Task.both(fn() [1, 2] end, fn() "right" end)
+  assert pair == ([1, 2], "right")
+  results = Task.all([fn() 10 end, fn() 20 end, fn() 30 end])
+  assert results == [10, 20, 30]
+  winner = Task.race([fn() "first" end, fn() "second" end])
+  assert winner == Some("first") or winner == Some("second")
+  assert Task.race[Int]([]) == None
+  0
+end
+"##,
+    )
+    .unwrap();
+    let cli = parse_cli(&argv(&["mo", "run", path.to_str().unwrap()])).unwrap();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    assert_eq!(
+        execute_cli(&cli, &mut out, &mut err),
+        0,
+        "{}",
+        String::from_utf8_lossy(&err)
+    );
+    assert!(out.is_empty() && err.is_empty());
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

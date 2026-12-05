@@ -1447,7 +1447,7 @@ fn encode_inspect_view_value(
                 }
                 let pair_fields = match entry {
                     Value::Ref(h) => match h.obj() {
-                        HeapObj::Record { fields, .. } => fields.as_slice(),
+                        HeapObj::Tuple { fields, .. } => fields.as_slice(),
                         _ => &[],
                     },
                     _ => &[],

@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
+mod support;
+
 #[cfg(all(unix, test))]
 mod unix_tests {
     use std::error::Error;
@@ -31,10 +34,7 @@ mod unix_tests {
 
     impl Drop for ServeGuard {
         fn drop(&mut self) {
-            if let Ok(None) = self.child.try_wait() {
-                let _ = self.child.kill();
-            }
-            let _ = self.child.wait();
+            let _ = super::support::stop_server(&mut self.child);
         }
     }
 

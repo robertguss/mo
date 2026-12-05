@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
+mod support;
+
 #[cfg(all(unix, test))]
 mod unix_tests {
     use std::error::Error;
@@ -58,8 +61,7 @@ end
 
     impl Drop for RunningServer {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            let _ = super::support::stop_server(&mut self.0);
         }
     }
 
@@ -571,10 +573,16 @@ end
         assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp:\n{resp}");
         assert!(resp.ends_with("\"ready-ok\""), "resp:\n{resp}");
 
-        let _ = Command::new("/bin/kill")
-            .args(["-TERM", &child.id().to_string()])
-            .status();
-        let status = child.wait()?;
+        rustix::process::kill_process(
+            rustix::process::Pid::from_child(&child),
+            rustix::process::Signal::TERM,
+        )?;
+        let Some(status) = super::support::wait_for_exit(&mut child, Duration::from_secs(5))?
+        else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("mo serve did not exit after SIGTERM".into());
+        };
         assert_eq!(status.code(), Some(0), "expected clean exit 0 on SIGTERM");
         assert!(
             !ready2.exists(),

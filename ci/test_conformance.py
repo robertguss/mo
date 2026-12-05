@@ -132,6 +132,16 @@ class ConformanceCheck(unittest.TestCase):
                                                "  n\nend\n")
         self.rejected("14/1: no test to_decimal in lib/json.mo")
 
+    def test_registered_cli_driver_counts_and_an_unused_import_does_not(self):
+        (self.root / "ci/cli_cases.py").write_text("def example(binary):\n    pass\n")
+        check_cli = self.root / "ci/check_cli.py"
+        imported = "from cli_cases import example\n"
+        self.index.write_text(HEADER + "3/1\t\t\t\t\tci/cli_cases.py:example\n")
+        check_cli.write_text(imported + "CHECKS = {fn.__name__: fn for fn in (example,)}\n")
+        self.assertEqual(self.command().returncode, 0)
+        check_cli.write_text(imported)
+        self.rejected("3/1: no test example in ci/cli_cases.py")
+
     def test_section_report_includes_subsections_and_exact_diagnostics(self):
         self.reference.write_text("## 3. Values\n\nValues never change.\n\n"
                                   "### 3.1 Numbers\n\nNumbers add.\n\n"

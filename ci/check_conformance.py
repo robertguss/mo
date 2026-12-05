@@ -2,6 +2,7 @@
 """Check the reference-rule inventory and its links to executable conformance fixtures."""
 
 import argparse
+import ast
 import csv
 import pathlib
 import re
@@ -9,6 +10,19 @@ import re
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIELDS = ["rule", "accepts", "refuses", "stops", "gap", "drivers", "cost", "untestable"]
 EVIDENCE = ("accepts", "gap", "drivers", "cost", "untestable")
+
+
+def registered_cli_cases(source):
+    for statement in ast.parse(source).body:
+        if not isinstance(statement, ast.Assign):
+            continue
+        if not any(isinstance(target, ast.Name) and target.id == "CHECKS" for target in statement.targets):
+            continue
+        if isinstance(statement.value, ast.DictComp):
+            cases = statement.value.generators[0].iter
+            if isinstance(cases, ast.Tuple):
+                return {case.id for case in cases.elts if isinstance(case, ast.Name)}
+    return set()
 
 
 def has_test(path, name):
@@ -27,7 +41,8 @@ def has_test(path, name):
         defined = re.search(rf"^\s*def {name}\(", text, re.M) is not None
         if path.parent.name == "ci" and path.name.startswith("cli_"):
             caller = path.with_name("check_cli.py").read_text()
-            return defined and re.search(rf"\b{name}\(", caller) is not None
+            return defined and (re.search(rf"\b{name}\(", caller) is not None or
+                                name in registered_cli_cases(caller))
         return defined and len(re.findall(rf"\b{name}\(", text)) > 1
     return False
 

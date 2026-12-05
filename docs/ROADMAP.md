@@ -14,14 +14,14 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 
 ## Current Position
 
-- **Active Phase:** Phase 1 — Clean House
-- **Active Milestone:** `1.4` Test Suite Audit & Coverage Baseline
-- **Next Required Action:** Audit the Rust tests and verify the workspace coverage gate.
+- **Active Phase:** Phase 2 — BEAM Process Runtime & VOPR Simulator
+- **Active Milestone:** `2.1` Process Surface & Capability Confinement `[GATE]`
+- **Next Required Action:** Draft Phase 2 Design Memo `[GATE]`.
 
 | Phase | Focus | Progress | Status |
 | --- | --- | --- | --- |
-| **Phase 1** | Clean House (subtract dead weight, stale docs & comments) | 3 / 4 | In Progress |
-| **Phase 2** | BEAM Process Runtime & VOPR Simulator | 0 / 3 | Pending |
+| **Phase 1** | Clean House (subtract dead weight, stale docs & comments) | 4 / 4 | Done |
+| **Phase 2** | BEAM Process Runtime & VOPR Simulator | 0 / 3 | In Progress |
 | **Phase 3** | Thin `HttpServer` Brick & Pure-Mo Web / Arvo | 0 / 3 | Pending |
 | **Phase 4** | Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain | 0 / 2 | Pending |
 | **Phase 5** | Deterministic Verification Suite (`pstack` in Mo) | 0 / 4 | Pending |
@@ -62,7 +62,7 @@ foundations.
   - **Exit Gate:** `mo run tools/linkcheck.mo`, `bash ci/check.sh rust drivers static`, and comment
     hygiene check pass.
 
-- [ ] **1.4 Test Suite Audit & Coverage Baseline**
+- [x] **1.4 Test Suite Audit & Coverage Baseline**
   - **Change:** Measure workspace Rust test coverage, audit existing tests to delete redundant or
     implementation-coupled tests, and establish a `>= 85%` coverage baseline.
   - **Exit Gate:** Reproducible coverage measurement `>= 85%`; `bash ci/check.sh rust` passes.
