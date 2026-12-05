@@ -318,7 +318,7 @@ no functions, only tests that pin what reference section 14 says they do.
 | `get(i)` | primitive | `BYTES_GET` | |
 | `decode_utf8` | primitive | `BYTES_DECODE_UTF8` | |
 | `slice(from, to)` | primitive | `BYTES_SLICE` | a copy: `Bytes` has no window onto another value's bytes, and the HTTP client's reader cuts at most a few times for each receive |
-| `Bytes.join(parts)` | primitive | `BYTES_JOIN` | joining through a list of single bytes took 6.7 to 7.9 times the instructions in the HTTP prototype (`learnability/phase7/preflight/http-in-mo/`) |
+| `Bytes.join(parts)` | primitive | `BYTES_JOIN` | concatenates byte sequences in input order |
 | `to_hex` | primitive | `BYTES_TO_HEX` | lowercase RFC 4648 base16 encoding without per-byte allocation |
 | `Bytes.from_hex(text)` | primitive | `BYTES_FROM_HEX` | accepts ASCII hex (upper or lower), rejects odd length or non-hex |
 | `to_base64url` | primitive | `BYTES_TO_BASE64URL` | RFC 4648 §5 unpadded URL-safe base64 encoding |

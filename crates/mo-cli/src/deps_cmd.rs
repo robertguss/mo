@@ -396,8 +396,6 @@ fn resolve(
                 target.subdir.as_deref(),
                 &target.selector,
             );
-            // Restore recorded selections before descending into their manifests.
-            // Only lower a selection after the current graph is fully available.
             let selector = match previous {
                 Some(row) if !complete => row.selector.clone(),
                 _ => target.selector.clone(),

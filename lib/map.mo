@@ -1,7 +1,6 @@
 module Map
 expose update, contains?, merge, merge_with, map_values, filter, filter_map, any?, all?
 
-## Sets the key to f of its value, or of default when it has none.
 fn update(entries: Map(K, V), key: K, default: V, f: fn(V) : V) : Map(K, V)
   examples
     {"a": 1}.update("a", 0, fn(n) n + 1 end) == {"a": 2}

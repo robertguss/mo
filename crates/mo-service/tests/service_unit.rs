@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Unit tests for `mo-service` binary codecs, credentials, SQLite durable store,
-//! offline history reader, and embedded protocol compilation.
-
 use mo_service::binary::bundle::{BundleFile, read_bundle, valid_bundle_path, write_bundle};
 use mo_service::binary::compile_context::{
     CompileFile, CompileMetadata, CompileTimerEntry, CompileToolEntry, read_compile_context,
@@ -48,7 +45,6 @@ fn bundle_codec_roundtrip_and_rejections() {
     assert_eq!(parsed.digest, digest);
     assert_eq!(parsed.files.len(), 2);
 
-    // Corrupting one byte breaks checksum / structure validation.
     let mut bad = wire.clone();
     bad[0] ^= 0xff;
     assert!(read_bundle(&bad).is_none());
@@ -110,7 +106,6 @@ fn compile_metadata_and_context_roundtrip() {
     assert_eq!(decoded_ctx.files, meta.types);
     assert_eq!(decoded_ctx.metadata.as_deref(), Some(meta_wire.as_slice()));
 
-    // Non-positive timer interval is refused.
     let mut bad_meta = meta;
     bad_meta.timers[0].interval = 0;
     assert!(write_compile_metadata(&bad_meta).is_none());
@@ -341,7 +336,6 @@ fn upgrade_protocol_and_compile_error_codes_exercised() {
     use mo_service::upgrade::{BaseCheck, UpgradeChildren, UpgradeReport};
     use std::time::{Duration, Instant};
 
-    // 1. E1416 (UpgradeStaleBase): stale base refused naming the active digest.
     let active = [0x11u8; 32];
     let wrong_base = [0x22u8; 32];
     let cand = [0x33u8; 32];
@@ -359,7 +353,6 @@ fn upgrade_protocol_and_compile_error_codes_exercised() {
         "expected active digest in {stale_json}"
     );
 
-    // Retry of already-active candidate returns already_active (not E1416).
     let mut rep_active = UpgradeReport::default();
     assert_eq!(
         rep_active.check_base(&active, &wrong_base, &active),
@@ -367,7 +360,6 @@ fn upgrade_protocol_and_compile_error_codes_exercised() {
     );
     assert!(rep_active.already_active);
 
-    // 2. E1438 (UpgradeUnconfined): Refused children mode rejects with confinement diagnostic.
     let mut rep_unconf = UpgradeReport::default();
     assert!(!rep_unconf.check_children(UpgradeChildren::Refused));
     assert_eq!(rep_unconf.code, ErrorCode::UpgradeUnconfined as u16);
@@ -376,7 +368,6 @@ fn upgrade_protocol_and_compile_error_codes_exercised() {
     assert!(unconf_json.contains("\"code\":\"E1438\""), "{unconf_json}");
     assert!(unconf_json.contains("--unconfined"), "{unconf_json}");
 
-    // 3. E1420 (UpgradeCompileBudget): real CompileJob wall-clock budget exhaustion.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -414,7 +405,6 @@ fn upgrade_protocol_and_compile_error_codes_exercised() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // 4. E1426 (UpgradeChangedAccess): historical token mismatch in metadata is refused.
     let (bundle, source_digest) = write_bundle(
         "main.mo",
         &[BundleFile {

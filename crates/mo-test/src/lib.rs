@@ -1,12 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Pure-Rust `mo test` engine (`src/tools/{deadline,inputs*,fakes,builders,promises,recovery,service-tests,mutants,gates,strength,tests}.c`).
-//!
-//! Provides observation selection, deterministic type-directed property input generation and
-//! shrinking, fake capability synthesis, hidden-type builder discovery & replay, service recovery
-//! and service promise simulation, mutation testing gates (`--mutants`), and curated wrong-version
-//! strength measurement (`--strength`).
-
 pub mod anchors;
 pub mod builders;
 pub(crate) mod chaos;

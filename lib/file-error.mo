@@ -1,7 +1,6 @@
 module FileError
 expose to_text
 
-## The error as a person reads it: the path, then what went wrong.
 fn to_text(error: FileError) : Text
   examples
     NotFound(path: "notes/a.md").to_text == "notes/a.md: no such file"

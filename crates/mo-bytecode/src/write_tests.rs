@@ -99,19 +99,19 @@ fn empty_file_encodes_60_bytes_and_disassembles() {
 fn rich_module_round_trips_byte_for_byte_and_disassembles() {
     let mut f = empty_file();
     f.strings = vec![
-        "Main".to_string(),               // s0
-        "Main.main".to_string(),          // s1
-        "Main.closure".to_string(),       // s2
-        "Main.g".to_string(),             // s3
-        "Main.g.init".to_string(),        // s4
-        "Pair".to_string(),               // s5
-        "first".to_string(),              // s6
-        "second".to_string(),             // s7
-        "Choice".to_string(),             // s8
-        "None".to_string(),               // s9
-        "Some".to_string(),               // s10
-        "hi \"\\ \n\u{00e9}".to_string(), // s11 (exercises quote/backslash/ctrl/UTF-8 escaping)
-        "Pair".to_string(), // s12 (duplicate of s5 — writer must pick lowest index s5)
+        "Main".to_string(),
+        "Main.main".to_string(),
+        "Main.closure".to_string(),
+        "Main.g".to_string(),
+        "Main.g.init".to_string(),
+        "Pair".to_string(),
+        "first".to_string(),
+        "second".to_string(),
+        "Choice".to_string(),
+        "None".to_string(),
+        "Some".to_string(),
+        "hi \"\\ \n\u{00e9}".to_string(),
+        "Pair".to_string(),
     ];
 
     let mut rec = bare_type(TypeKind::Record);
@@ -120,12 +120,12 @@ fn rich_module_round_trips_byte_for_byte_and_disassembles() {
         TypeField {
             name_idx: None,
             name: Some("first".to_string()),
-            ty: 3, // int
+            ty: 3,
         },
         TypeField {
             name_idx: None,
             name: Some("second".to_string()),
-            ty: 10, // text
+            ty: 10,
         },
     ];
 
@@ -144,7 +144,7 @@ fn rich_module_round_trips_byte_for_byte_and_disassembles() {
             fields: vec![TypeField {
                 name_idx: None,
                 name: None,
-                ty: 8, // decimal -> Boxed case
+                ty: 8,
             }],
             unnamed: true,
         },
@@ -167,25 +167,25 @@ fn rich_module_round_trips_byte_for_byte_and_disassembles() {
     map_ty.parameters = vec![10, 3];
 
     let types = vec![
-        bare_type(TypeKind::Unit),     // t0
-        bare_type(TypeKind::Bool),     // t1
-        bare_type(TypeKind::Byte),     // t2
-        bare_type(TypeKind::Int),      // t3
-        bare_type(TypeKind::Float),    // t4
-        bare_type(TypeKind::Char),     // t5
-        bare_type(TypeKind::Time),     // t6
-        bare_type(TypeKind::Duration), // t7
-        bare_type(TypeKind::Decimal),  // t8
-        bare_type(TypeKind::Bytes),    // t9
-        bare_type(TypeKind::Text),     // t10
-        bare_type(TypeKind::BigInt),   // t11
-        rec,                           // t12
-        choice,                        // t13
-        fn_ty,                         // t14
-        env_ty,                        // t15
-        cap_ty,                        // t16
-        list_ty,                       // t17
-        map_ty,                        // t18
+        bare_type(TypeKind::Unit),
+        bare_type(TypeKind::Bool),
+        bare_type(TypeKind::Byte),
+        bare_type(TypeKind::Int),
+        bare_type(TypeKind::Float),
+        bare_type(TypeKind::Char),
+        bare_type(TypeKind::Time),
+        bare_type(TypeKind::Duration),
+        bare_type(TypeKind::Decimal),
+        bare_type(TypeKind::Bytes),
+        bare_type(TypeKind::Text),
+        bare_type(TypeKind::BigInt),
+        rec,
+        choice,
+        fn_ty,
+        env_ty,
+        cap_ty,
+        list_ty,
+        map_ty,
     ];
 
     let layouts = vec![
@@ -296,7 +296,6 @@ fn rich_module_round_trips_byte_for_byte_and_disassembles() {
     }];
     f.init = vec![1];
 
-    // f0: Main.main() -> Unit
     let f0 = FunctionDef {
         name: 1,
         module: 0,
@@ -309,7 +308,6 @@ fn rich_module_round_trips_byte_for_byte_and_disassembles() {
         code: vec![op_head(Opcode::Const, 0), 0, 0, op_head(Opcode::Ret, 0), 0],
     };
 
-    // f1: Main.g.init() -> Unit
     let f1 = FunctionDef {
         name: 4,
         module: 0,
@@ -334,7 +332,6 @@ fn rich_module_round_trips_byte_for_byte_and_disassembles() {
         ],
     };
 
-    // f2: Main.closure(x: Int) -> Int
     let f2 = FunctionDef {
         name: 2,
         module: 0,
@@ -426,7 +423,6 @@ fn rich_module_round_trips_byte_for_byte_and_disassembles() {
 
 #[test]
 fn services_section_and_verifier_function_site() {
-    // 1. Verify WriteError reports function site when verification fails inside f0.
     let mut bad = empty_file();
     bad.strings = vec!["Main".to_string(), "Main.bad".to_string()];
     bad.types = TypeTable::from_raw(vec![bare_type(TypeKind::Unit)], Vec::new());
@@ -439,7 +435,6 @@ fn services_section_and_verifier_function_site() {
         result_type: 0,
         capture_types: Vec::new(),
         register_types: vec![0],
-        // Returns uninitialized register r0 — passes encode, fails verify in f0!
         code: vec![op_head(Opcode::Ret, 0), 0],
     }];
     bad.modules = vec![ModuleDef {
@@ -458,20 +453,19 @@ fn services_section_and_verifier_function_site() {
     assert_eq!(err.kind, ErrorKind::Invalid);
     assert_eq!(err.function, Some(0));
 
-    // 2. Verify services section round-trips and disassembles.
     let mut svc = empty_file();
     svc.strings = vec![
-        "Svc".to_string(),       // s0
-        "Svc.start".to_string(), // s1
-        "Svc.ping".to_string(),  // s2
-        "Svc.tick".to_string(),  // s3
-        "Svc.every".to_string(), // s4
-        "SVC_TOKEN".to_string(), // s5
-        "ping".to_string(),      // s6
-        "Ping tool".to_string(), // s7
-        "State".to_string(),     // s8
-        "State".to_string(),     // s9 (duplicate -> canonical s8)
-        "count".to_string(),     // s10
+        "Svc".to_string(),
+        "Svc.start".to_string(),
+        "Svc.ping".to_string(),
+        "Svc.tick".to_string(),
+        "Svc.every".to_string(),
+        "SVC_TOKEN".to_string(),
+        "ping".to_string(),
+        "Ping tool".to_string(),
+        "State".to_string(),
+        "State".to_string(),
+        "count".to_string(),
     ];
     let mut state_choice = bare_type(TypeKind::Choice);
     state_choice.name = Some("State".to_string());
@@ -481,16 +475,16 @@ fn services_section_and_verifier_function_site() {
         fields: vec![TypeField {
             name_idx: Some(10),
             name: Some("count".to_string()),
-            ty: 0, // Int
+            ty: 0,
         }],
         unnamed: false,
     }];
     svc.types = TypeTable::from_raw(
         vec![
-            bare_type(TypeKind::Int),      // t0
-            bare_type(TypeKind::Time),     // t1
-            bare_type(TypeKind::Duration), // t2
-            state_choice,                  // t3
+            bare_type(TypeKind::Int),
+            bare_type(TypeKind::Time),
+            bare_type(TypeKind::Duration),
+            state_choice,
         ],
         Vec::new(),
     );
@@ -504,7 +498,6 @@ fn services_section_and_verifier_function_site() {
             value: ConstantValue::Immediate64(1_000_000i64.to_le_bytes()),
         },
     ];
-    // f0: start() -> State
     let f_start = FunctionDef {
         name: 1,
         module: 0,
@@ -527,7 +520,6 @@ fn services_section_and_verifier_function_site() {
             1,
         ],
     };
-    // f1: ping(s: State, now: Time) -> Int (read-only)
     let f_ping = FunctionDef {
         name: 2,
         module: 0,
@@ -548,7 +540,6 @@ fn services_section_and_verifier_function_site() {
         register_types: vec![3, 1, 0],
         code: vec![op_head(Opcode::Const, 0), 2, 0, op_head(Opcode::Ret, 0), 2],
     };
-    // f2: tick(s: State, now: Time) -> State
     let f_tick = FunctionDef {
         name: 3,
         module: 0,
@@ -569,7 +560,6 @@ fn services_section_and_verifier_function_site() {
         register_types: vec![3, 1],
         code: vec![op_head(Opcode::Ret, 0), 0],
     };
-    // f3: every() -> Duration
     let f_every = FunctionDef {
         name: 4,
         module: 0,
@@ -607,7 +597,7 @@ fn services_section_and_verifier_function_site() {
             function: 2,
             interval: 3,
         }],
-        shapes: Vec::new(), // tool args/result are empty -> Int (no nominal reachable)
+        shapes: Vec::new(),
     }];
 
     let bytes = write(&svc).expect("service bytecode writes and verifies");
@@ -621,7 +611,6 @@ fn services_section_and_verifier_function_site() {
         ),
         "got:\n{text}"
     );
-    // Unused SpecLine/ServiceShape exercise
     let _ = SpecLine {
         file: NO_INDEX,
         start: 0,

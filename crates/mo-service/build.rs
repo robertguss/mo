@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Build script embedding the 18 protocol `.mo` sources (exact parity with `ci/embed_protocol.py`
-//! and `Makefile`'s `PROTOCOL_SOURCES`) and generating `MO_BUILD_LABEL`.
-
 use std::env;
 use std::fs;
 use std::path::PathBuf;

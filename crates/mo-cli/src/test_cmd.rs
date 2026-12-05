@@ -1,5 +1,3 @@
-//! Thin `mo-cli` adapter over the pure-Rust `mo-test` engine (`crates/mo-test`).
-
 use std::fs;
 use std::io::Write;
 
@@ -17,7 +15,6 @@ use crate::cli::Cli;
 use crate::fs_util::bytes_to_path;
 use crate::identity::MO_VERSION;
 
-/// Builds a [`TestConfig`] from parsed CLI options.
 #[must_use]
 pub fn test_config_from_cli(cli: &Cli) -> TestConfig {
     let jobs = if cli.jobs == 0 {
@@ -54,7 +51,6 @@ pub fn test_config_from_cli(cli: &Cli) -> TestConfig {
     }
 }
 
-/// Selects tests/examples/promises/recovery observations according to `--only` and `--in`.
 #[must_use]
 pub fn select_tests(
     program: &CheckedProgram,
@@ -65,7 +61,6 @@ pub fn select_tests(
     mo_test::select_tests(program, &cfg, diags)
 }
 
-/// Runs all selected `mo test` observations (plain tests, examples, promises, recovery, service promises).
 pub fn run_tests(
     cli: &Cli,
     program: &CheckedProgram,
@@ -108,7 +103,6 @@ pub fn run_tests(
     mo_test::run_tests(&cfg, program, sources, selection, output, diags, totals);
 }
 
-/// Runs `mo test --mutants` (baseline traced run + mutation testing gates).
 pub fn run_gates(
     cli: &Cli,
     program: &CheckedProgram,
@@ -122,7 +116,6 @@ pub fn run_gates(
     mo_test::run_gates(&cfg, program, sources, selection, output, diags, totals);
 }
 
-/// Lists candidate mutants and per-function counts for `mo test --mutants --list`.
 pub fn list_gates(
     program: &CheckedProgram,
     sources: &SourceMap,
@@ -133,7 +126,6 @@ pub fn list_gates(
     mo_test::list_gates(program, sources, json, output, diags);
 }
 
-/// Runs `mo test --strength FOLDER` against curated wrong versions.
 #[expect(
     clippy::too_many_arguments,
     reason = "forwards CLI strength execution state cleanly to mo_test::run_strength"
@@ -289,8 +281,6 @@ fn parse_and_add_bundle(bytes: &[u8], sources: &mut SourceMap) -> bool {
     true
 }
 
-/// Runs door-plan checks over a `MOSB\1` source bundle (`mo test --bundle FILE`,
-/// `src/tools/upgrade-bundle.c:compile_bundle` + `run_checks`).
 pub fn run_bundle_test(
     cli: &Cli,
     library: &LibraryMode,

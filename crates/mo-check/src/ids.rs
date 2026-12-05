@@ -1,6 +1,3 @@
-//! Typed arena indices for modules, symbols, types, signatures, and ability proofs.
-
-/// Index of a loaded module inside a [`crate::ModuleSet`] and [`crate::ModuleInterfaces`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ModuleId(pub u32);
 
@@ -11,7 +8,6 @@ impl ModuleId {
     }
 }
 
-/// Index of a [`crate::Symbol`] inside its declaring [`crate::ModuleScope`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SymIdx(pub u32);
 
@@ -22,7 +18,6 @@ impl SymIdx {
     }
 }
 
-/// Globally unique reference to a declared symbol `(module, symbol)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SymRef {
     pub module: ModuleId,
@@ -36,7 +31,6 @@ impl SymRef {
     }
 }
 
-/// Index of an interned [`crate::SourceType`] inside a [`crate::TypeArena`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TypeId(pub u32);
 
@@ -47,7 +41,6 @@ impl TypeId {
     }
 }
 
-/// Index of a [`crate::FunctionSignature`] inside [`crate::Signatures`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FuncSigId(pub u32);
 
@@ -58,7 +51,6 @@ impl FuncSigId {
     }
 }
 
-/// Index of a [`crate::DataSignature`] inside [`crate::Signatures`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DataSigId(pub u32);
 
@@ -69,7 +61,6 @@ impl DataSigId {
     }
 }
 
-/// Index of a [`crate::NominalSignature`] inside [`crate::Signatures`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NominalId(pub u32);
 
@@ -80,7 +71,6 @@ impl NominalId {
     }
 }
 
-/// Index of a [`crate::NativeSignature`] inside [`crate::Signatures`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NativeSigId(pub u32);
 
@@ -91,7 +81,6 @@ impl NativeSigId {
     }
 }
 
-/// Index of an [`crate::AbilityImplementation`] inside an [`crate::AbilityArena`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ProofId(pub u32);
 
@@ -102,7 +91,6 @@ impl ProofId {
     }
 }
 
-/// Index of a [`crate::checked::CheckedExpression`] inside a [`crate::checked::CheckedBody`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CheckedExprId(pub u32);
 
@@ -113,7 +101,6 @@ impl CheckedExprId {
     }
 }
 
-/// Index of a [`crate::checked::CheckedBinding`] inside a [`crate::checked::CheckedBody`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CheckedBindingId(pub u32);
 
@@ -124,7 +111,6 @@ impl CheckedBindingId {
     }
 }
 
-/// Index of a [`crate::checked::CheckedPattern`] inside a [`crate::checked::CheckedBody`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CheckedPatternId(pub u32);
 
@@ -135,7 +121,6 @@ impl CheckedPatternId {
     }
 }
 
-/// Index of a [`crate::checked::CheckedLambda`] inside a [`crate::checked::CheckedBody`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CheckedLambdaId(pub u32);
 
@@ -146,7 +131,6 @@ impl CheckedLambdaId {
     }
 }
 
-/// Index of a [`crate::checked::CheckedMatch`] inside a [`crate::checked::CheckedBody`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CheckedMatchId(pub u32);
 
@@ -157,7 +141,6 @@ impl CheckedMatchId {
     }
 }
 
-/// Index of a [`crate::checked::CheckedFunction`] inside [`crate::checked::CheckedProgram::functions`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CheckedFuncId(pub u32);
 
@@ -168,7 +151,6 @@ impl CheckedFuncId {
     }
 }
 
-/// Index of a [`crate::checked::CheckedConstant`] inside [`crate::checked::CheckedProgram::constants`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CheckedConstId(pub u32);
 
@@ -179,7 +161,6 @@ impl CheckedConstId {
     }
 }
 
-/// Index of a [`crate::checked::CheckedSpec`] inside [`crate::checked::CheckedProgram::specs`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CheckedSpecId(pub u32);
 
@@ -190,7 +171,6 @@ impl CheckedSpecId {
     }
 }
 
-/// Index of a [`crate::checked::CheckedService`] inside [`crate::checked::CheckedProgram::services`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CheckedServiceId(pub u32);
 
@@ -201,7 +181,6 @@ impl CheckedServiceId {
     }
 }
 
-/// Index of a [`crate::checked::CheckedApi`] inside [`crate::checked::CheckedProgram::apis`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CheckedApiId(pub u32);
 

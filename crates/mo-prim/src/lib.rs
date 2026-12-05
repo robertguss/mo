@@ -1,7 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Mo standard-library primitive dispatch over `mo_def::PrimId`.
-
 mod bigint;
 mod collections;
 mod compress;
@@ -59,7 +57,6 @@ pub fn call(
     let result_ty = sig.result;
 
     match prim {
-        // Int, Byte, Decimal, Float, Time, Duration
         PrimId::IntAbs
         | PrimId::IntMin
         | PrimId::IntMax
@@ -138,7 +135,6 @@ pub fn call(
         | PrimId::DurationInSeconds
         | PrimId::DurationToText => number::call(heap, types, prim, params, result_ty, args),
 
-        // Text, Char, Bytes
         PrimId::TextConcat
         | PrimId::TextCompare
         | PrimId::TextByteCount
@@ -223,7 +219,6 @@ pub fn call(
         | PrimId::BytesF64BeAt
         | PrimId::BytesF64LeAt => text::call(heap, types, prim, params, result_ty, args),
 
-        // List, Map, Set, Range
         PrimId::ListEmpty
         | PrimId::ListSize
         | PrimId::ListIsEmpty
@@ -271,7 +266,6 @@ pub fn call(
         | PrimId::RangeToList
         | PrimId::RangeContains => collections::call(heap, types, prim, params, result_ty, args),
 
-        // BigInt (15 primitives)
         PrimId::BigintAdd
         | PrimId::BigintSub
         | PrimId::BigintMul
@@ -288,7 +282,6 @@ pub fn call(
         | PrimId::BigintToInt
         | PrimId::BigintToText => bigint::call(heap, types, prim, result_ty, args),
 
-        // Unicode16 (7 primitives)
         PrimId::Unicode16Graphemes
         | PrimId::Unicode16DisplayWidth
         | PrimId::Unicode16NormalizeNfc
@@ -327,7 +320,6 @@ pub fn call(
         | PrimId::CryptoHmacSha1
         | PrimId::CryptoVerifySignatureRaw => crypto::call(heap, types, prim, result_ty, args),
 
-        // Json (2 primitives)
         PrimId::JsonQuoteRaw | PrimId::JsonParseRaw => {
             json::call(heap, types, prim, result_ty, args)
         }
@@ -438,7 +430,6 @@ mod tests {
                 .unwrap(),
             PrimError::Outside("Text.repeat with a negative count")
         );
-        // Owned arg must remain untouched on precondition error so VM defects show it.
         assert_eq!(bad_repeat[0].as_text(), "a");
 
         let mut bytes_arg = vec![heap.alloc_bytes(vec![0xde, 0xad, 0xbe, 0xef]).unwrap()];
@@ -460,9 +451,9 @@ mod tests {
         use std::collections::VecDeque;
 
         let heap = Heap::new(4 * 1024 * 1024);
-        let int_ty = prim_ty(TypeKind::Int); // 0
-        let big_ty = prim_ty(TypeKind::BigInt); // 1
-        let text_ty = prim_ty(TypeKind::Text); // 2
+        let int_ty = prim_ty(TypeKind::Int);
+        let big_ty = prim_ty(TypeKind::BigInt);
+        let text_ty = prim_ty(TypeKind::Text);
         let opt_int_ty = TypeDef {
             kind: TypeKind::Choice,
             parameters: Vec::new(),
@@ -492,8 +483,8 @@ mod tests {
             ],
             is_reference: false,
             has_fields: false,
-        }; // 3
-        let mut list_big_ty = prim_ty(TypeKind::List); // 4
+        };
+        let mut list_big_ty = prim_ty(TypeKind::List);
         list_big_ty.parameters = vec![1];
 
         let mut items = vec![int_ty, big_ty, text_ty, opt_int_ty, list_big_ty];
@@ -720,7 +711,6 @@ mod tests {
             "3"
         );
 
-        // Pow + negative exponent error + to_int boundary checks (i64::MIN / i64::MAX / overflow).
         let two = mk(2);
         let big63 = call(
             &heap,
@@ -742,7 +732,6 @@ mod tests {
             .err(),
             Some(PrimError::Outside("BigInt.pow with a negative exponent"))
         );
-        // +2^63 does not fit in i64 -> None (tag 0), -2^63 fits -> Some(i64::MIN) (tag 1).
         let opt_overflow = call(
             &heap,
             &types,
@@ -774,7 +763,6 @@ mod tests {
             i64::MIN
         );
 
-        // List.sum on BigInt (empty -> 0, non-empty -> exact sum).
         let empty = heap.alloc_list(VecDeque::new()).unwrap();
         assert_eq!(
             to_text(&call(&heap, &types, PrimId::ListSum, sig_list_sum, &mut [empty]).unwrap()),

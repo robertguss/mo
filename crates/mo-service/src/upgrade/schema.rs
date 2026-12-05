@@ -1,7 +1,3 @@
-//! Synthesizes `UpgradeOld*.mo` source modules directly from a binary `MOSV\x01` schema
-//! (`src/tools/upgrade-schema.c` parity) for empty-tail fallback upgrades when recorded source
-//! cannot be compiled on the current build.
-
 use mo_def::limits::{
     MO_LIMIT_FIELDS, MO_LIMIT_SAVED_BYTES, MO_LIMIT_SAVED_DEPTH, MO_LIMIT_STRING_SIZE,
     MO_LIMIT_TYPES,
@@ -73,8 +69,6 @@ impl<'a> SchemaReader<'a> {
             let idx = self.read_u32()? as usize;
             return (idx < self.nodes.len()).then_some(idx);
         }
-        // Source structs use choice layout (tag 18). Legacy record layout (17) cannot be
-        // reproduced by a source declaration without changing its saved shape.
         if tag > 18 || tag == 17 || self.nodes.len() >= self.capacity {
             return None;
         }
@@ -313,8 +307,6 @@ fn push_node_text(
     true
 }
 
-/// Extracts the root nominal state type name from a `MOSV\x01` schema prefix (used when
-/// compiling a migration without an old bytecode image).
 #[must_use]
 pub fn schema_root_name(saved: &[u8]) -> Option<String> {
     if saved.len() < 9 || saved.len() as u64 > MO_LIMIT_SAVED_BYTES || &saved[..5] != b"MOSV\x01" {
@@ -335,8 +327,6 @@ pub fn schema_root_name(saved: &[u8]) -> Option<String> {
     reader.read_text()
 }
 
-/// Synthesizes `UpgradeOld*.mo` [`CompileFile`]s directly from a `MOSV\x01` binary schema
-/// (`src/tools/upgrade-schema.c:mo_upgrade_schema_sources`).
 #[must_use]
 pub fn synthesize_schema_sources(saved: &[u8]) -> Option<Vec<CompileFile>> {
     if saved.len() < 9 || saved.len() as u64 > MO_LIMIT_SAVED_BYTES || &saved[..5] != b"MOSV\x01" {

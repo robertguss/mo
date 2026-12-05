@@ -16,15 +16,15 @@ Every tool passes `mo test` in CI (`ci/check_programs.py` and `ci/check_tools.py
 | **`work-etl`** | [`work-etl/main.mo`](work-etl/main.mo) | Cursor-paginated API ETL CLI ingesting JSON invoices into SQLite and emitting exact-`Decimal` revenue reports in Markdown, CSV, or JSON. |
 | **`mo-harness`** | [`mo-harness/README.md`](mo-harness/README.md) | Confined autonomous coding-agent harness combining `Files.within`, Landlock/seccomp-confined `Command`, host-allowlisted `Http`, a `TaskCoordinator` `actor`, and replayable SQLite trajectories. |
 
-## Repository & learnability tools
+## Repository and session-log tools
 
-`linkcheck`, `notioncopy`, and `tally` were originally written in Mo by fresh agent sessions during the learnability rounds and are maintained as live repository tools checked by `ci/check_tools.py` (the `bench` group of `ci/check.sh`):
+`linkcheck`, `notioncopy`, and `tally` are written in Mo and checked by `ci/check_tools.py` (the `bench` group of `ci/check.sh`):
 
 | Tool | Entry | What it does |
 | --- | --- | --- |
 | **`linkcheck`** | [`linkcheck.mo`](linkcheck.mo) | Verifies every relative Markdown link and heading anchor across all tracked files in the repository. |
 | **`notioncopy`** | [`notioncopy.mo`](notioncopy.mo) | Splits Markdown documents (such as `docs/reference/README.md`) into byte-limited pieces with Adler-32 checksums. |
-| **`tally`** | [`tally.mo`](tally.mo) | Reports first-retry compile-error repair rates from recorded learnability session logs (`learnability/README.md`). |
+| **`tally`** | [`tally.mo`](tally.mo) | Reports first-retry compile-error repair rates from recorded session logs. |
 
 ## Running and installing
 

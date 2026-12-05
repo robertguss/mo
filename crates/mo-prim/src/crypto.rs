@@ -239,8 +239,6 @@ fn crypto_open_raw(
     };
 
     let mut buf = Zeroizing::new(ciphertext.to_vec());
-    // `decrypt_in_place` verifies the 16-byte GCM tag before succeeding; on error
-    // `Zeroizing` wipes `buf` on drop without releasing any plaintext byte.
     let decrypted = cipher.decrypt_in_place(&nonce, aad, &mut *buf);
     let res = match decrypted {
         Ok(()) => {
@@ -254,7 +252,6 @@ fn crypto_open_raw(
     res
 }
 
-/// Standard unpadded Base64 (PHC string format B64: `[A-Za-z0-9+/]`, no `'='` padding).
 fn phc_b64_encode(input: &[u8], out: &mut String) {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let full = input.len() / 3;
@@ -470,7 +467,7 @@ fn crypto_verify_password(password: &[u8], encoded: &[u8]) -> Value {
         return Value::Bool(false);
     }
     let salt_b64 = &encoded[salt_start..pos];
-    pos += 1; // skip '$'
+    pos += 1;
     let hash_b64 = &encoded[pos..];
     if hash_b64.is_empty() {
         return Value::Bool(false);
@@ -655,8 +652,8 @@ mod tests {
             is_reference: false,
             has_fields: false,
         };
-        let bytes_ty = base(TypeKind::Bytes); // 0
-        let text_ty = base(TypeKind::Text); // 1
+        let bytes_ty = base(TypeKind::Bytes);
+        let text_ty = base(TypeKind::Text);
         let make_res = |ok_ty: u32| TypeDef {
             kind: TypeKind::Choice,
             parameters: Vec::new(),
@@ -691,8 +688,8 @@ mod tests {
             is_reference: false,
             has_fields: false,
         };
-        let res_bytes = make_res(0); // 2
-        let res_text = make_res(1); // 3
+        let res_bytes = make_res(0);
+        let res_text = make_res(1);
         let types =
             TypeTable::finish(vec![bytes_ty, text_ty, res_bytes, res_text], Vec::new()).unwrap();
         (types, 2, 3)
@@ -750,7 +747,6 @@ mod tests {
             ),
             "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
         );
-        // Empty key and empty data.
         let empty_mac = crypto_hmac_sha256(&heap, b"", b"").unwrap();
         assert_eq!(
             hex_encode(empty_mac.as_bytes()),
@@ -814,7 +810,6 @@ mod tests {
             );
         }
 
-        // Exact error text format checks.
         let bad_key =
             crypto_seal_raw(&heap, &types, res_bytes, &[0u8; 5], &[0u8; 12], b"", b"").unwrap();
         assert_eq!(bad_key.as_tag(), 1);
@@ -886,7 +881,6 @@ mod tests {
             );
         }
 
-        // Salt & password limit checks.
         let bad_salt =
             crypto_hash_password_raw(&heap, &types, res_text, b"secret", &[1u8; 15]).unwrap();
         assert_eq!(bad_salt.as_tag(), 1);
@@ -905,7 +899,6 @@ mod tests {
             "encoding_failed:password exceeds 4096 bytes"
         );
 
-        // Full round-trip with default ln=15, r=8, p=1.
         let salt: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         let hashed =
             crypto_hash_password_raw(&heap, &types, res_text, b"arvo-secret", &salt).unwrap();
@@ -915,7 +908,6 @@ mod tests {
         assert!(crypto_verify_password(b"arvo-secret", phc.as_text().as_bytes()).as_bool());
         assert!(!crypto_verify_password(b"wrong", phc.as_text().as_bytes()).as_bool());
 
-        // Constant-time equality.
         assert!(crypto_constant_time_eq(b"", b"").as_bool());
         assert!(crypto_constant_time_eq(b"abc", b"abc").as_bool());
         assert!(!crypto_constant_time_eq(b"abc", b"abd").as_bool());
@@ -927,7 +919,6 @@ mod tests {
         let heap = Heap::new(4 * 1024 * 1024);
         let (_, _, _) = crypto_types();
 
-        // Build TypeTable including Result(Bool, Text) at index 4.
         let base = |kind: TypeKind| TypeDef {
             kind,
             parameters: Vec::new(),
@@ -977,17 +968,16 @@ mod tests {
         };
         let sig_types = TypeTable::finish(
             vec![
-                base(TypeKind::Bytes), // 0
-                base(TypeKind::Text),  // 1
-                base(TypeKind::Bool),  // 2
-                res_bool_def,          // 3
+                base(TypeKind::Bytes),
+                base(TypeKind::Text),
+                base(TypeKind::Bool),
+                res_bool_def,
             ],
             Vec::new(),
         )
         .unwrap();
         let res_bool = 3u32;
 
-        // RFC 2202 HMAC-SHA1 test vectors.
         assert_eq!(
             hex_encode(
                 crypto_hmac_sha1(&heap, &[0x0bu8; 20], b"Hi There")
@@ -1037,7 +1027,6 @@ mod tests {
                 .as_bool()
         };
 
-        // Ed25519
         let ed_pub = hex_decode("f347ead52316f7f85f4b0448db694606dfcc1aeb420e13cfdb04933c73be350f");
         let ed_sig = hex_decode(
             "8a3fc479c36a70d56bb04dc4330886926451a1682f2b236f96c4f725acc98994b437e39ebe9bbf08722d6f0969c7ecc33d8cfe51b1405020052df63374e98a0d",
@@ -1058,7 +1047,6 @@ mod tests {
         ));
         assert!(!check_verify("ed25519", &ed_pub, b"tampered", &ed_sig));
 
-        // ES256 ASN.1 DER and fixed R||S
         let ec_pub = hex_decode(
             "04fb4ddba3d0e5b6d1c65eaacd8bf5e13d0e5ab7011cb6591834939df20555dbf8b4a1f9a8726cd2ceff0a1b1cb88b22e637e4c67149b03b0892b7d6c80dfff4ea",
         );
@@ -1090,7 +1078,6 @@ mod tests {
             &bad_ec
         ));
 
-        // RS256 PKCS#1 DER public key
         let rsa_pub = hex_decode(
             "3082010a0282010100ba7e0e9316a26bf1eba56b750ab96da09a40f275ca1b8c0d971b5bde63c844033fd43bf1f799a57607702c1edc1d9c9c12249f91004be6ee9abd02a8821fd650a2efe27d5f4729b4b341289a6f02075e96c194fbb58bc173cb087fcb5fc4b4aa3e3b0a405843b2acf6ff7797a8f28c9ce64b073c2f3a1216e8b014adbefd98cb1a34d2e02d18efd672c8fc33707abddeb1873ca97d85ceed61bb42acc2447d4e18f3b92d9e9015afc8ce7e2d311d2b3ddaab7597073116e61c176f1fa625a408d44cdcd5d0df7c976ef3f47606997dc4e8dfed3ac675a937dcaee4e717650c6633335a6404d0efeb6c341e7faf09b29c07cb16f5e281b8645f328f7c1f329ba70203010001",
         );
@@ -1106,7 +1093,6 @@ mod tests {
             &rsa_sig
         ));
 
-        // Unsupported algorithm returns Error(text)
         let bad_alg = crypto_verify_signature_raw(
             &heap, &sig_types, res_bool, "hs256", &ed_pub, b"msg", &ed_sig,
         )

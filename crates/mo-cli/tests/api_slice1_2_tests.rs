@@ -451,7 +451,6 @@ end
     let main_path = v1_dir.join("main.mo");
     fs::write(&main_path, main_v1)?;
 
-    // Part A: `--watch` automatic quiescent hot-reload under concurrent actor-write load.
     let watch_data = dir.join("watch-data");
     let watch_src = dir.join("watch-src");
     fs::create_dir_all(&watch_data)?;
@@ -539,7 +538,6 @@ end
     );
     drop(watch_guard);
 
-    // Part B: `--admin-socket` explicit `POST /reload` + failed `every start` rollback + live `mo push --migrate`
     let ready_file = dir.join("ready.json");
     let admin_sock = dir.join("admin.sock");
     let serve_err_log = dir.join("serve-stderr.log");
@@ -590,10 +588,8 @@ end
         }));
     }
 
-    // Let concurrent load establish active writes before Phase B hot-reload.
     wait_for_writes(&mut guard.child, &committed, &worker_err, 25)?;
 
-    // 1. Explicit --admin-socket POST /reload (with `every start` job + direct actor adoption)
     let tmp_main = v1_dir.join("main.mo.tmp");
     let main_v2 = main_v1
         .replace(
@@ -617,7 +613,6 @@ end
     assert_eq!(v_st, 200);
     assert_eq!(String::from_utf8(v_body)?, "\"v2\"");
 
-    // 2. Failing `every start` hook rolls back cleanly to v2 without losing writes
     let main_bad = main_v2.replace(
         "  mem.set_note(\"booted-v2\")\n  Ok(Unit)",
         "  mem.set_note(\"should-rollback\")\n  Error(\"bad start hook\")",
@@ -637,7 +632,6 @@ end
     let counts = String::from_utf8(counts)?;
     assert!(counts.ends_with(":booted-v2\""), "{counts}");
 
-    // 3. Live `mo push --migrate` changing `DiskState` schema (`UpgradeOld`) under concurrent load.
     let disk_v3 = r##"module DiskMod
 expose DiskCounter, DiskState(..), inc_disk, peek_disk, migrate_disk
 use UpgradeOld
@@ -812,7 +806,6 @@ end
     };
     let port = wait_ready_port(&ready_file, &mut guard.child)?;
 
-    // Open one real SSE subscriber on "room"
     let mut sse_sock = TcpStream::connect(("127.0.0.1", port))?;
     sse_sock.set_read_timeout(Some(Duration::from_millis(250)))?;
     write!(
@@ -828,13 +821,11 @@ end
         assert!(reader.read_line(&mut line)? > 0);
         initial.push_str(&line);
     }
-    // Drain empty SSE event terminator line + HTTP chunk CRLF (`\n\r\n`)
     line.clear();
     let _ = reader.read_line(&mut line)?;
     line.clear();
     let _ = reader.read_line(&mut line)?;
 
-    // 1. Forged X-Mo-Sse-Publish / X-Mo-Job response & client request headers
     let (st1, h1, b1) = http_raw(
         port,
         "POST",
@@ -852,7 +843,6 @@ end
     );
     assert_eq!(b1, b"pub-ignored");
 
-    // 2. Forged X-Mo-Sse-Subscribe never upgrades to SSE
     let (st2, h2, b2) = http_raw(port, "GET", "/forged-sub", &[], None)?;
     assert_eq!(st2, 200);
     assert!(
@@ -862,7 +852,6 @@ end
     );
     assert_eq!(b2, b"sub-ignored");
 
-    // 3. Forged 101 + X-Mo-Websocket never registers in ws_sessions and never fires ws_target
     let (st3, h3, _) = http_raw(
         port,
         "GET",
@@ -881,7 +870,6 @@ end
         "{h3}"
     );
 
-    // Ensure no SSE event leaked onto "room"
     let mut probe = [0u8; 64];
     assert!(
         reader.read(&mut probe).is_err(),
@@ -969,7 +957,6 @@ end
     let port = wait_ready_port(&ready_file, &mut guard.child)?;
     let host = format!("127.0.0.1:{port}");
 
-    // 1. Fill ws_sessions to 256/256; verify 257th gets 503 Service Unavailable
     let mut ws_sockets = Vec::with_capacity(256);
     for idx in 0..256 {
         let mut s = TcpStream::connect(("127.0.0.1", port))?;
@@ -990,8 +977,6 @@ end
     );
     drop(overflow_ws);
 
-    // 2. While 256 WebSockets stay open, open 270 HTTP keep-alive connections (exceeding 256
-    // keep-alive pool cap) and confirm zero WS evictions and zero worker starvation.
     let mut parked_http = Vec::new();
     for i in 0..270 {
         let mut s = TcpStream::connect(("127.0.0.1", port))?;
@@ -1003,7 +988,6 @@ end
         assert_eq!(body, b"\"ok\"");
         parked_http.push(s);
     }
-    // Verify a parked keep-alive socket still accepts a second HTTP request!
     write!(
         parked_http[269],
         "GET /ping HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
@@ -1021,7 +1005,6 @@ end
         "{status_json}"
     );
 
-    // Confirm first and last WebSocket are still live after HTTP keep-alive bursts
     ws_send_frame(&mut ws_sockets[0], 0x81, b"first")?;
     ws_send_frame(&mut ws_sockets[255], 0x81, b"last")?;
     assert_eq!(
@@ -1033,10 +1016,8 @@ end
         (0x81, b"pong:last".to_vec())
     );
 
-    // Free WS pool so client process can open 256 SSE sockets cleanly within ulimit
     drop(ws_sockets);
 
-    // Wait briefly for server WS driver to observe EOF on dropped sockets
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let (_, st_raw) = admin_request(&admin_sock, "GET", "/status", None)?;
@@ -1050,7 +1031,6 @@ end
         std::thread::sleep(Duration::from_millis(20));
     }
 
-    // 3. Fill sse_clients to 256/256 and verify 257th gets 503 while HTTP /ping keeps working
     let mut sse_sockets = Vec::with_capacity(256);
     for idx in 0..256 {
         let mut s = TcpStream::connect(("127.0.0.1", port))?;
@@ -1211,7 +1191,6 @@ end
     let port = wait_ready_port(&ready_file, &mut guard.child)?;
     let host = format!("localhost:{port}");
 
-    // 1. Real peer IP preserved natively over in-worker rustls (forged X-Mo-Peer-Ip stripped)
     let mut tls1 = tls_connect(port, ca.der())?;
     write!(
         tls1,
@@ -1223,14 +1202,12 @@ end
     assert_eq!(p_body, b"\"127.0.0.1\"");
     drop(tls1);
 
-    // 2. Full-duplex WSS over TLS: on_connect welcome + fragmented OP_BINARY + OP_TEXT + on_close
     let mut wss = tls_connect(port, ca.der())?;
     let ws_head = ws_handshake(&mut wss, &host, "/ws?id=7", "")?;
     assert!(ws_head.starts_with("HTTP/1.1 101 "), "{ws_head}");
 
     assert_eq!(ws_read_frame(&mut wss)?, (0x81, b"connected:7".to_vec()));
 
-    // Fragmented OP_BINARY (`0x02` followed by `0x80` continuation)
     ws_send_frame(&mut wss, 0x02, &[0xCA, 0xFE])?;
     ws_send_frame(&mut wss, 0x80, &[0xBA, 0xBE, 0x00, 0xFF])?;
     assert_eq!(
@@ -1238,12 +1215,10 @@ end
         (0x82, vec![0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0xFF])
     );
 
-    // Text frame receives broadcast + reply cleanly over TLS
     ws_send_frame(&mut wss, 0x81, b"hi")?;
     assert_eq!(ws_read_frame(&mut wss)?, (0x81, b"msg:7:hi".to_vec()));
     assert_eq!(ws_read_frame(&mut wss)?, (0x81, b"echo:hi".to_vec()));
 
-    // Close with 1001 and verify on_close receives {"code":1001}
     ws_send_frame(&mut wss, 0x88, &1001u16.to_be_bytes())?;
     assert_eq!(
         ws_read_frame(&mut wss)?,

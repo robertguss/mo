@@ -1,5 +1,3 @@
-//! Offline `mo history` command (`src/tools/history.c` and `src/tools/offline-output.c` parity).
-
 use std::fmt::Write as _;
 use std::io::Write;
 use std::path::Path;
@@ -21,23 +19,15 @@ const PRE_CAPTURE_NOTE: &str =
     "this store predates failure capture, so it holds no failure records";
 const STATE_CHECK_NOTE: &str = "the record's pre-call state failed its check";
 
-/// Options for `mo history DIR [--actor NAME] [--recover] [--json]`.
 pub struct HistoryOptions<'a> {
-    /// Data folder path.
     pub folder: &'a str,
-    /// Optional durable actor selector (`--actor NAME`).
     pub actor: Option<&'a str>,
-    /// Whether `--recover` was passed.
     pub recover: bool,
-    /// Whether `--json` was passed.
     pub json: bool,
-    /// CLI version string for the NDJSON `version` record (e.g. `"0.1.0"`).
     pub version: &'a str,
-    /// 32-byte build runtime identity digest for replayability checks.
     pub build_digest: [u8; 32],
 }
 
-/// Executes `mo history` (`src/tools/history.c:mo_history`).
 pub fn run_history(
     opts: &HistoryOptions<'_>,
     output: &mut dyn Write,
@@ -139,7 +129,6 @@ pub fn run_history(
     }
 }
 
-/// Renders `MOSV\x01` saved value bytes using embedded `McpViews.offline_value` (`mo_offline_render`).
 #[must_use]
 pub fn render_offline_value(saved_bytes: &[u8]) -> Option<String> {
     let (proto, fns) = build_protocol_image().ok()?;
@@ -161,7 +150,6 @@ pub fn render_offline_value(saved_bytes: &[u8]) -> Option<String> {
     }
 }
 
-/// Returns the JSON folder status code (`mo_offline_folder_code`).
 #[must_use]
 pub fn folder_status_code(status: FolderStatus) -> &'static str {
     match status {
@@ -177,7 +165,6 @@ pub fn folder_status_code(status: FolderStatus) -> &'static str {
     }
 }
 
-/// Formats the canonical offline folder error message (`src/tools/offline-output.c:mo_offline_folder_message`).
 #[must_use]
 pub fn folder_error_message(folder: &str, status: FolderStatus, damaged_seq: u64) -> String {
     let safe = sanitize_terminal_text(folder);
@@ -204,8 +191,6 @@ pub fn folder_error_message(folder: &str, status: FolderStatus, damaged_seq: u64
     }
 }
 
-/// Returns the build replayability refusal reason, or `None` if this build matches
-/// (`src/tools/offline-output.c:mo_offline_build_refusal`).
 #[must_use]
 pub fn build_refusal(
     record_build: &[u8; 32],
@@ -221,30 +206,19 @@ pub fn build_refusal(
     }
 }
 
-/// Canonical failure signature fields shared across `mo history`, `mo replay`, and `mo query`
-/// (`struct mo_signature`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailureSignature {
-    /// Class code: `0` = defect, `1` = work, `2` = memory, `3` = state_size.
     pub class: u8,
-    /// Human-readable reason (e.g. `"stop"`, `"out of work"`).
     pub reason: String,
-    /// Limit name (e.g. `"MO_LIMIT_SERVICE_WORK"`, or empty).
     pub limit: String,
-    /// Numeric limit value (`0` if none).
     pub limit_value: u64,
-    /// Bytecode function index.
     pub function: u32,
-    /// Source file index.
     pub file: u32,
-    /// Source span start byte offset.
     pub start: u32,
-    /// Source span end byte offset.
     pub end: u32,
 }
 
 impl FailureSignature {
-    /// Returns the JSON class name (`mo_signature_class_name`).
     #[must_use]
     pub fn class_name(&self) -> &'static str {
         match self.class {
@@ -255,7 +229,6 @@ impl FailureSignature {
         }
     }
 
-    /// Appends the canonical JSON object (`src/tools/offline-output.c:mo_offline_signature_json`).
     pub fn push_json(&self, out: &mut String, version: u32) {
         let _ = write!(
             out,
@@ -272,7 +245,6 @@ impl FailureSignature {
         );
     }
 
-    /// Formats the canonical terminal description (`src/tools/offline-output.c:mo_offline_signature_text`).
     #[must_use]
     pub fn to_text(&self) -> String {
         let mut out = String::new();

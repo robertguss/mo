@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Grades a session's folder for one of benchmark v0's tasks, as learnability/protocol.md
-section 3 says.
+"""Grades a session's folder for one of benchmark v0's frozen tasks.
 
 Run from anywhere:
   python3 bench/v0/grade.py TASK FOLDER [--mo MO] [--grammar MO_GRAMMAR]

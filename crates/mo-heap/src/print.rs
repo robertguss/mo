@@ -1,5 +1,3 @@
-//! Iterative structural printing (`src/heap/print.c` parity).
-
 use mo_bytecode::types::TypeTable;
 use mo_bytecode::{BigIntSign, CaseShape, TypeKind};
 
@@ -155,8 +153,6 @@ fn push_char_bounded(out: &mut String, ch: char, limit: Option<usize>) -> bool {
     true
 }
 
-/// Quotes UTF-8 bytes as valid Mo source literals (reference 2.1 and 9.2),
-/// escaping C0/C1 controls, invisible/bidi scalars, delimiter, backslash, and `#{`.
 pub fn quote_structural(out: &mut String, s: &str, delimiter: Option<char>) {
     let _ = quote_structural_bounded(out, s, delimiter, None);
 }
@@ -603,7 +599,6 @@ pub fn value_print_literal(types: &TypeTable, ty: u32, value: &Value) -> String 
     out
 }
 
-/// Renders `value` up to `limit` bytes, returning `None` if formatting exceeds `limit`.
 #[must_use]
 pub fn value_print_bounded(
     types: &TypeTable,

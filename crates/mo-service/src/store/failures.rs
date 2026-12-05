@@ -1,6 +1,3 @@
-//! Failure capture, bounded retention/eviction, catalog, and export queries
-//! (`src/host/store-failures.c` parity).
-
 use mo_def::limits::{
     MO_LIMIT_FAILURE_KIND_BYTES, MO_LIMIT_FAILURE_MESSAGE_BYTES, MO_LIMIT_FAILURE_RECORDS,
     MO_LIMIT_FAILURE_STORE_BYTES, MO_LIMIT_FAILURE_VIEW_RECORDS,
@@ -14,33 +11,21 @@ use super::{
     encode_frame, map_sqlite_error,
 };
 
-/// Outcome of capturing a diagnostic failure pair (`enum mo_store_capture_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureStatus {
-    /// Captured and committed; returned id is valid.
     Ok(u64),
-    /// Refused safely (rolled back and recovery head verified).
     Refused,
-    /// Refused because existing diagnostic rows failed validation.
     Damaged,
-    /// Write failed with uncertain commit outcome; store must be closed.
     Unsafe,
 }
 
-/// One stored failure entry (`struct mo_store_failure`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredFailure {
-    /// Store-assigned failure id (`>= 1`).
     pub id: u64,
-    /// Failure kind label.
     pub kind: String,
-    /// `true` if this was the first failure of its kind.
     pub first: bool,
-    /// State record (`bytes` is empty when returned from catalog metadata queries).
     pub state: StoreRecord,
-    /// State frame byte length (always populated, even in catalog queries).
     pub state_bytes: usize,
-    /// Failure message record.
     pub message: StoreRecord,
 }
 
@@ -140,8 +125,6 @@ impl ServiceStore {
         Ok((out, total))
     }
 
-    /// Captures a failure state + message pair under bounded retention/eviction
-    /// (`mo_store_capture`).
     pub fn capture_failure(
         &mut self,
         kind: &str,
@@ -206,8 +189,6 @@ impl ServiceStore {
         };
         let need_bytes = state_frame.len() + msg_frame.len();
 
-        // Retention policy (exact port of src/host/store-failures.c:capture):
-        // Keep the first and latest record of each kind when possible.
         let mut same_count = 0usize;
         let mut has_first_same = false;
         for r in &rows {
@@ -222,7 +203,6 @@ impl ServiceStore {
         let mut drop_ids: Vec<u64> = Vec::new();
         let mut evicted_kinds_delta = 0u64;
 
-        // If the same kind already has >= 2 rows (first + previous latest), drop its non-first row(s).
         if same_count >= 2 {
             let mut i = 0usize;
             while i < rows.len() {
@@ -236,8 +216,6 @@ impl ServiceStore {
             }
         }
 
-        // Evict oldest records until both count and byte budgets fit.
-        // Pass 1: evict non-first duplicates of other kinds; Pass 2: evict oldest remaining kinds.
         while (rows.len() as u64) >= MO_LIMIT_FAILURE_RECORDS
             || total + need_bytes > MO_LIMIT_FAILURE_STORE_BYTES as usize
         {
@@ -325,8 +303,6 @@ impl ServiceStore {
         fallback
     }
 
-    /// Reads failure catalog metadata entries after cursor `after` without loading state blobs
-    /// (`mo_store_failure_catalog`). Returns `(entries, omitted_count)`.
     pub fn failure_catalog(&self, after: u64) -> Result<(Vec<StoredFailure>, u32), StoreStatus> {
         if self.is_unsafe {
             return Err(StoreStatus::Io);
@@ -390,7 +366,6 @@ impl ServiceStore {
         Ok((out, omitted))
     }
 
-    /// Reads and validates one stored failure pair by `id` (`mo_store_failure_get`).
     pub fn failure_get(&self, id: u64) -> Result<Option<StoredFailure>, StoreStatus> {
         if self.is_unsafe {
             return Err(StoreStatus::Io);
@@ -441,7 +416,6 @@ impl ServiceStore {
         }))
     }
 
-    /// Returns `(retained_count, evicted_kinds)` (`mo_store_failure_stats`).
     pub fn failure_stats(&self) -> Result<(u32, u64), StoreStatus> {
         if self.is_unsafe {
             return Err(StoreStatus::Io);

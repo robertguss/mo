@@ -263,7 +263,6 @@ pub fn decode(bytes: &[u8]) -> Result<BytecodeFile, LoadError> {
 
     let mut r = Reader::new(bytes);
 
-    // Section 0: STRINGS
     let string_count = r.count(MO_LIMIT_STRINGS, 4)?;
     let mut strings = Vec::with_capacity(string_count);
     for _ in 0..string_count {
@@ -271,7 +270,6 @@ pub fn decode(bytes: &[u8]) -> Result<BytecodeFile, LoadError> {
     }
     let canonical_names = build_canonical_names(&strings);
 
-    // Section 1: TYPES
     let type_count = r.count(MO_LIMIT_TYPES, 4)?;
     let mut types = Vec::with_capacity(type_count);
     for _ in 0..type_count {
@@ -379,7 +377,6 @@ pub fn decode(bytes: &[u8]) -> Result<BytecodeFile, LoadError> {
         types.push(td);
     }
 
-    // Section 2: LAYOUTS
     let layout_count = r.count(MO_LIMIT_LAYOUTS, 12)?;
     let mut layouts = Vec::with_capacity(layout_count);
     for _ in 0..layout_count {
@@ -407,7 +404,6 @@ pub fn decode(bytes: &[u8]) -> Result<BytecodeFile, LoadError> {
         });
     }
 
-    // Section 3: CONSTANTS
     let constant_count = r.count(MO_LIMIT_CONSTANTS, 8)?;
     let mut constants = Vec::with_capacity(constant_count);
     for _ in 0..constant_count {
@@ -450,7 +446,6 @@ pub fn decode(bytes: &[u8]) -> Result<BytecodeFile, LoadError> {
         constants.push(ConstantDef { ty, value });
     }
 
-    // Section 4: GLOBALS
     let global_count = r.count(MO_LIMIT_GLOBALS, 12)?;
     let mut globals = Vec::with_capacity(global_count);
     for _ in 0..global_count {
@@ -460,10 +455,8 @@ pub fn decode(bytes: &[u8]) -> Result<BytecodeFile, LoadError> {
         globals.push(GlobalDef { ty, name, module });
     }
 
-    // Section 5: INIT
     let init = r.indices(MO_LIMIT_INITS)?;
 
-    // Section 6: FUNCTIONS
     let function_count = r.count(MO_LIMIT_FUNCTIONS, 36)?;
     let mut functions = Vec::with_capacity(function_count);
     let mut code_positions = Vec::with_capacity(function_count);
@@ -501,7 +494,6 @@ pub fn decode(bytes: &[u8]) -> Result<BytecodeFile, LoadError> {
         });
     }
 
-    // Section 7: MODULES
     let module_count = r.count(MO_LIMIT_MODULES, 16)?;
     let mut modules = Vec::with_capacity(module_count);
     for _ in 0..module_count {
@@ -526,7 +518,6 @@ pub fn decode(bytes: &[u8]) -> Result<BytecodeFile, LoadError> {
         });
     }
 
-    // Section 8: FILES
     let files_start = r.offset;
     let file_count = r.count(MO_LIMIT_FILES, 5)?;
     let mut files = Vec::with_capacity(file_count);
@@ -542,7 +533,6 @@ pub fn decode(bytes: &[u8]) -> Result<BytecodeFile, LoadError> {
     }
     let files_end = r.offset;
 
-    // Section 9: DEBUG
     let debug_count = r.count(MO_LIMIT_FUNCTIONS, 36)?;
     let mut debug = Vec::with_capacity(debug_count);
     let mut debug_positions = Vec::with_capacity(debug_count);
@@ -620,7 +610,6 @@ pub fn decode(bytes: &[u8]) -> Result<BytecodeFile, LoadError> {
         });
     }
 
-    // Section 10: SERVICES (optional, present iff flags == 1)
     let mut services = Vec::new();
     if flags == BYTECODE_FLAGS_SERVICES {
         let service_count = r.count(MO_LIMIT_SERVICES, 28)?;

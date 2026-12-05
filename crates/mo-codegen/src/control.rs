@@ -1,5 +1,3 @@
-//! Reachability pruning and jump-target relocation matching `src/codegen/control.c`.
-
 use mo_bytecode::{
     CodeSpan, DebugEntry, FunctionDef, OPCODE_MASK, OPCODE_VARIABLE_SHIFT, RegisterName,
 };
@@ -16,8 +14,6 @@ fn instruction_width(code: &[u32], pc: usize) -> usize {
     n
 }
 
-/// Removes instructions unreachable from PC 0, relocates all jump targets, and projects
-/// debug spans and register-name ranges onto the compacted instruction stream.
 pub fn prune(function: &mut FunctionDef, debug: &mut DebugEntry) {
     let count = function.code.len();
     debug_assert!(count != 0);
@@ -84,7 +80,6 @@ pub fn prune(function: &mut FunctionDef, debug: &mut DebugEntry) {
     offsets[count] = new_code.len() as u32;
     debug_assert_eq!(new_code.len(), visited);
 
-    // Relocate all target operands.
     let mut out_pc = 0usize;
     while out_pc < new_code.len() {
         let head = new_code[out_pc];
@@ -108,7 +103,6 @@ pub fn prune(function: &mut FunctionDef, debug: &mut DebugEntry) {
         out_pc += 1 + fixed + var;
     }
 
-    // Project debug spans.
     let mut new_spans: Vec<CodeSpan> = Vec::with_capacity(debug.spans.len());
     if !debug.spans.is_empty() {
         let mut source = 0usize;
@@ -133,7 +127,6 @@ pub fn prune(function: &mut FunctionDef, debug: &mut DebugEntry) {
         }
     }
 
-    // Project debug register-name ranges.
     let mut new_names: Vec<RegisterName> = Vec::with_capacity(debug.names.len());
     for &(mut n) in &debug.names {
         n.code_start = offsets[n.code_start as usize];

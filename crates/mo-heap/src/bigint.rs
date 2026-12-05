@@ -1,14 +1,3 @@
-//! Pure-Rust, `#![forbid(unsafe_code)]`, zero-dependency arbitrary-precision `BigInt`
-//! matching `src/heap/bigint.c` and `src/prim/bigint.c`.
-//!
-//! - Internal arithmetic uses little-endian base-`2^32` limbs (`Vec<u32>`).
-//! - Heap/wire canonical form uses `(BigIntSign, Vec<u8>)` little-endian magnitude bytes
-//!   with no trailing zero bytes (empty iff `BigIntSign::Zero`).
-//! - Large multiplication uses iterative Karatsuba (explicit stack, no recursion).
-//! - Large binary-to-decimal conversion uses balanced radix conversion + iterative Karatsuba.
-//! - Multi-limb division uses Knuth Algorithm D normalized long division.
-//! - Temporary buffers are charged against `HeapBudget` via `ScratchGuard`.
-
 use std::cmp::Ordering;
 
 use mo_bytecode::BigIntSign;
@@ -35,7 +24,6 @@ impl From<HeapError> for BigIntError {
     }
 }
 
-/// Validates canonical `(BigIntSign, &[u8])` representation (`src/heap/value.c:mo_value_bigint`).
 pub fn is_canonical(sign: BigIntSign, magnitude: &[u8]) -> bool {
     if (magnitude.len() as u64) > MO_LIMIT_VALUE_BYTES {
         return false;
@@ -283,7 +271,6 @@ impl BigInt {
         Ok(res)
     }
 
-    /// Truncated division toward zero (`BigInt.%div` and `BigInt.%rem`).
     pub fn div_rem_trunc(
         &self,
         other: &Self,
@@ -298,7 +285,6 @@ impl BigInt {
         Ok((q, r))
     }
 
-    /// Floor division toward negative infinity (`BigInt.floor_div` and `BigInt.floor_mod`).
     pub fn div_rem_floor(
         &self,
         other: &Self,
@@ -317,7 +303,6 @@ impl BigInt {
         Ok((q, r))
     }
 
-    /// Integer exponentiation (`BigInt.pow`).
     pub fn pow(
         &self,
         mut exponent: i64,
@@ -448,8 +433,6 @@ struct KaratsubaFrame {
     stage: u8,
 }
 
-/// Iterative Karatsuba over `i128` arrays (`src/prim/bigint.c` & `src/heap/bigint.c` parity).
-/// `mem[scratch .. scratch + 4*count]` must be disjoint from `a`, `b`, and `out`.
 fn karatsuba_i128(mem: &mut [i128], a: usize, b: usize, out: usize, scratch: usize, count: usize) {
     let mut stack = [KaratsubaFrame {
         a: 0,
@@ -542,7 +525,6 @@ fn karatsuba_i128(mem: &mut [i128], a: usize, b: usize, out: usize, scratch: usi
     }
 }
 
-/// Unsigned magnitude division (`a = q * b + r`, `0 <= r < b`, Knuth Algorithm D).
 fn div_mod_mag(
     a: &[u32],
     b: &[u32],
@@ -667,9 +649,6 @@ fn normalize_decimal(digits: &mut [i128]) {
     debug_assert_eq!(carry, 0);
 }
 
-/// Formats canonical `(sign, magnitude)` into decimal text using balanced radix conversion
-/// and iterative Karatsuba for large magnitudes (`src/heap/bigint.c` parity), charging
-/// temporary scratch against `budget` when provided.
 pub fn format_bigint_checked(
     out: &mut String,
     sign: BigIntSign,
@@ -683,7 +662,6 @@ pub fn format_bigint_checked(
 
     let limb_count = magnitude.len().div_ceil(4);
     if limb_count <= 16 {
-        // Fast path for small/medium BigInts (<= 512 bits): avoids Karatsuba overhead.
         let mut limbs = [0u32; 16];
         for (idx, chunk) in magnitude.chunks(4).enumerate() {
             let mut buf = [0u8; 4];
@@ -718,7 +696,6 @@ pub fn format_bigint_checked(
         return Ok(());
     }
 
-    // Balanced radix conversion + iterative Karatsuba (`src/heap/bigint.c`).
     let chunks = limb_count.next_power_of_two();
     let total_cells = chunks.checked_mul(12).ok_or(HeapError::OutOfMemory)?;
     let mem_bytes = total_cells
@@ -807,7 +784,6 @@ pub fn format_bigint_checked(
     Ok(())
 }
 
-/// Infallible convenience wrapper used by structural printing (no budget limit).
 pub fn format_bigint(out: &mut String, sign: BigIntSign, magnitude: &[u8]) {
     let _ = format_bigint_checked(out, sign, magnitude, None);
 }
@@ -881,7 +857,6 @@ mod tests {
         let heap = Heap::new(1024 * 1024);
         let mut s = ScratchGuard::new(heap.budget());
         let cases = [
-            // (a, b, trunc_q, trunc_r, floor_q, floor_r)
             (7i64, 3i64, 2i64, 1i64, 2i64, 1i64),
             (-7, 3, -2, -1, -3, 2),
             (7, -3, -2, 1, -3, -2),
@@ -908,7 +883,6 @@ mod tests {
             assert_eq!(r2.to_i64_exact(), Some(fr), "floor mod {a} % {b}");
         }
 
-        // Division by zero
         let zero = BigInt::zero();
         let seven = BigInt::from_i64(7);
         assert_eq!(
@@ -926,7 +900,6 @@ mod tests {
         let heap = Heap::new(16 * 1024 * 1024);
         let mut s = ScratchGuard::new(heap.budget());
 
-        // 2^64 and 2^128
         let two = BigInt::from_i64(2);
         let two64 = two.pow(64, &mut s).unwrap();
         assert_eq!(big_to_str(&two64, heap.budget()), "18446744073709551616");
@@ -936,13 +909,11 @@ mod tests {
             "340282366920938463463374607431768211456"
         );
 
-        // Multi-limb carry/borrow across limb boundaries (2^128 - 1 + 1 == 2^128)
         let one = BigInt::from_i64(1);
         let all_ones = two128.sub(&one, &mut s).unwrap();
         assert_eq!(all_ones.limbs, vec![u32::MAX, u32::MAX, u32::MAX, u32::MAX]);
         assert_eq!(all_ones.add(&one, &mut s).unwrap(), two128);
 
-        // Exercise Karatsuba multiplication (> 32 limbs -> > 1024 bits) AND balanced decimal format (> 16 limbs)
         let big_a = BigInt::from_i64(3).pow(900, &mut s).unwrap();
         let big_b = BigInt::from_i64(7).pow(600, &mut s).unwrap();
         assert!(big_a.limbs.len() > 32 && big_b.limbs.len() > 32);
@@ -951,8 +922,6 @@ mod tests {
         assert_eq!(q, big_b);
         assert!(r.is_zero());
 
-        // Verify Knuth Algorithm D with high-bit divisor and quotient estimate adjustment / borrow-back
-        // Classic Knuth D edge case: divisor with [0, 0x8000_0000] and dividend with max limbs.
         let divisor = BigInt {
             negative: false,
             limbs: vec![u32::MAX, u32::MAX, 0x8000_0000],
@@ -966,14 +935,12 @@ mod tests {
         assert_eq!(recomposed, dividend);
         assert!(dr < divisor);
 
-        // Verify balanced radix decimal formatting matches naive powers of 10
         let ten_1000 = BigInt::from_i64(10).pow(1000, &mut s).unwrap();
         let ten_1000_str = big_to_str(&ten_1000, heap.budget());
         assert_eq!(ten_1000_str.len(), 1001);
         assert!(ten_1000_str.starts_with('1'));
         assert!(ten_1000_str[1..].bytes().all(|b| b == b'0'));
 
-        // Fast-path pow for -1, 0, 1 even with huge exponents, and negative exponent error
         assert_eq!(
             BigInt::from_i64(-1)
                 .pow(i64::MAX, &mut s)
@@ -1005,11 +972,9 @@ mod tests {
         {
             let mut scratch = ScratchGuard::new(heap.budget());
             let two = BigInt::from_i64(2);
-            // 2^100000 needs ~12.5 KiB per value, far past 2048 B budget.
             let res = two.pow(100_000, &mut scratch);
             assert_eq!(res, Err(BigIntError::OutOfMemory));
         }
-        // ScratchGuard must release every temporary byte on Drop!
         assert_eq!(heap.budget().used(), 0);
     }
 }

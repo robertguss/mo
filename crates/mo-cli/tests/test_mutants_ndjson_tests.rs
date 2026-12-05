@@ -1,9 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Integration tests for `mo test --jobs N`, structured NDJSON events under
-//! `mo test --json --mutants` (`mutant_killed`, `mutant_survived`, `mutant_summary`), and
-//! structured NDJSON events under `mo test --json --strength` (`strength_case`, `strength_summary`).
-
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -176,7 +172,6 @@ end
     assert!(s4.contains("\"survived\":0"));
     assert!(s4.contains("\"kill_rate\":1.0000"));
 
-    // Human-readable text output without --json is byte-for-byte identical across --jobs 1 and --jobs 4.
     let txt_default = Command::new(mo_bin())
         .args(["test", "--mutants"])
         .arg(&main_mo)
@@ -194,7 +189,6 @@ end
     assert_eq!(txt_j1.stdout, txt_j4.stdout);
     assert!(!String::from_utf8_lossy(&txt_j4.stdout).contains("\"record\":"));
 
-    // Reject invalid --jobs values with CLI exit code 2.
     for bad in ["0", "-1", "257", "abc"] {
         let bad_out = Command::new(mo_bin())
             .args(["test", "--jobs", bad, "--mutants"])

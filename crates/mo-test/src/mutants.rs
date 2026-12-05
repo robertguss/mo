@@ -1,5 +1,3 @@
-//! Mutation operator enumeration and source splicing (`src/tools/mutants.{h,c}`).
-
 use mo_base::{LineCol, SourceMap, Span};
 use mo_check::{CheckedProgram, ModuleId};
 use mo_def::limits::MO_LIMIT_MUTANTS;
@@ -147,7 +145,6 @@ fn operator_spelling(token: TokenKind) -> Option<&'static str> {
     }
 }
 
-/// One candidate source mutation (`struct mo_mutant`).
 #[derive(Debug, Clone)]
 pub struct Mutant {
     pub function: usize,
@@ -347,8 +344,6 @@ impl Walker<'_> {
     }
 }
 
-/// Whether `module` is tested (entry module 0, or neither library nor path dependency)
-/// (`src/tools/mutants.c:mo_module_tested`).
 #[must_use]
 pub fn module_tested(program: &CheckedProgram, module: ModuleId) -> bool {
     let idx = module.index();
@@ -356,7 +351,6 @@ pub fn module_tested(program: &CheckedProgram, module: ModuleId) -> bool {
         || (!program.modules.modules[idx].library && !program.modules.modules[idx].is_dependency())
 }
 
-/// Lists all candidate mutants across tested functions in module+source order (`mo_list_mutants`).
 pub fn list_mutants(
     program: &CheckedProgram,
     sources: &SourceMap,
@@ -405,7 +399,6 @@ pub fn list_mutants(
     Ok(all)
 }
 
-/// Builds a mutated [`SourceMap`] containing all modules with `mutant` spliced in (`mo_mutant_sources`).
 pub fn mutant_sources(
     program: &CheckedProgram,
     sources: &SourceMap,

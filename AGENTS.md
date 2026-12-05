@@ -78,7 +78,7 @@ ci/wait-for-results FILE [TIMEOUT]             # wait for a detached ci/check.sh
   (`ci/check_cli.py` and its `ci/cli_*.py` topic modules for CLI text/JSON goldens,
   `ci/check_golden.py`, `ci/check_errors.py`, `ci/check_format.py`, …); the `lean` group builds
   Mo Core in Lean and compares the pure-Rust toolchain with it; the `bench` group runs benchmark v0,
-  the three Mo-written tools and the learnability calculators. CLI behaviour changes usually need an
+  the head-to-head tasks and the three Mo-written tools. CLI behaviour changes usually need an
   edit to the `ci/cli_*.py` module for that topic, to `check()` in `ci/check_cli.py`, or to the
   goldens under `tests/cli/`.
 

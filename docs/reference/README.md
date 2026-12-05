@@ -1935,10 +1935,11 @@ exposed signature, `api` route, `mcp` endpoint and `cors`, and actor call change
 authority expands or a contract fails or stops. `mo emit FILE -o OUT` checks the program as `mo check` does
 and writes its bytecode to `OUT`; `-o` is required, and a library module has no
 main to emit (E0079). `mo build [--root DIR] [--state-dir DIR] [--asset-dir DIR]
-[--json] FILE -o OUT` packages a program with `main` as an executable for the host
-OS and architecture. It checks the bundled payload's SHA-256 before loading its
-bytecode. The program takes the usual arguments. If given, the asset directory
-supplies the embedded files seen by its `ReadFiles` capability. The root and state
+[--json] FILE -o OUT` packages a program's verified bytecode with the Mo VM in a
+single executable for the host OS and architecture. The program needs a `main`.
+The executable checks the bundled payload's SHA-256 before loading the bytecode.
+The program takes the usual arguments. If given, the asset directory supplies the
+embedded files seen by its `ReadFiles` capability. The root and state
 directory options set the corresponding defaults for run time. `mo install FILE [--name NAME] [--bin-dir DIR] [--root DIR] [--state-dir DIR]` compiles a main program to verified bytecode and installs an executable launcher in `DIR` (`~/.local/bin` by default). `mo serve [FILE] --port N --data DIR [--actor NAME] [--bind HOST] [--workers N] [--watch] [--allow-host NAME] [--admin-socket PATH] [--ready-file PATH] [--upgrade [--migrate Module.fn] | --adopt]` runs a `durable actor` program, with or without an `api` block (sections 11.5, 11.6 and 11.7; omit `FILE` to restart recorded state; `--actor NAME` selects a durable actor store when more than one exists, storing one durable actor at `<data>/service.sqlite` and multiple at `<data>/actors/<Name>.sqlite`)
 on 127.0.0.1, with its saved state in the folder `DIR`, which must exist;
 `--allow-host` also accepts requests that give `NAME` as their host, as a proxy

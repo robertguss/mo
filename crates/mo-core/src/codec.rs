@@ -1,8 +1,3 @@
-//! Lossless `.core` v0.13 S-expression parser and canonical printer for all 16
-//! Core document categories, matching `src/core/text.c`, `src/core/text_schema.def`,
-//! and `formal/TEXT.md` byte-for-byte with explicit heap stacks (O(1) call stack
-//! up to `MO_LIMIT_CORE_DEPTH = 4096`).
-
 use mo_base::{DiagBag, Diagnostic, ErrorCode, Span};
 use mo_def::MO_CORE_TEXT_VERSION;
 use mo_def::core_ops::{
@@ -25,7 +20,6 @@ use crate::ir::{
 };
 use crate::metadata::metadata_valid;
 
-/// Errors returned when canonical printing refuses a Core document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum CorePrintError {
     #[error("canonical Core text exceeds node, nesting, or byte limit")]
@@ -37,10 +31,6 @@ pub enum CorePrintError {
     #[error("invalid Core arena reference")]
     InvalidArenaRef,
 }
-
-// ---------------------------------------------------------------------------
-// S-expression pool & iterative lexer (`src/core/text.c:lex`)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 enum SexpKind {
@@ -177,7 +167,6 @@ fn read_string(input: &str, pos: &mut usize) -> PResult<String> {
             ));
         }
         if b != b'\\' {
-            // Valid UTF-8 was already verified on the full input; copy raw UTF-8 run directly.
             let run_start = *pos;
             while *pos < bytes.len() {
                 let c = bytes[*pos];
@@ -402,10 +391,6 @@ fn lex<'a>(input: &'a str) -> PResult<(SexpPool<'a>, u32)> {
     };
     Ok((SexpPool { input, nodes }, root_id))
 }
-
-// ---------------------------------------------------------------------------
-// Decoder helpers
-// ---------------------------------------------------------------------------
 
 struct Decoder<'a> {
     pool: &'a SexpPool<'a>,
@@ -670,7 +655,6 @@ impl<'a> Decoder<'a> {
         Ok(cap)
     }
 
-    /// Iterative type decoder (O(1) Rust call stack up to `MO_LIMIT_CORE_DEPTH`).
     fn decode_ty(&mut self, root_id: u32, root_depth: usize) -> PResult<TyId> {
         enum TyTask {
             Enter { id: u32, depth: usize },
@@ -1262,7 +1246,6 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    /// Iterative expression decoder (O(1) Rust call stack up to `MO_LIMIT_CORE_DEPTH`).
     fn decode_expr(&mut self, root_id: u32, root_depth: usize) -> PResult<ExprId> {
         enum ExprTask {
             Enter { id: u32, depth: usize },
@@ -1898,7 +1881,6 @@ impl<'a> Decoder<'a> {
         })
     }
 
-    /// Iterative Value decoder (O(1) Rust call stack up to `MO_LIMIT_CORE_DEPTH`).
     fn decode_value(&mut self, root_id: u32, root_depth: usize) -> PResult<ValueId> {
         enum ValTask {
             Enter {
@@ -2478,10 +2460,6 @@ fn pop_item<T>(vec: &mut Vec<T>, err_node: u32) -> PResult<T> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Canonical printer (`src/core/text.c:mo_core_text_print`)
-// ---------------------------------------------------------------------------
-
 struct Printer<'a> {
     arena: &'a CoreArena,
     out: Vec<u8>,
@@ -2496,7 +2474,7 @@ impl<'a> Printer<'a> {
         Self {
             arena,
             out: Vec::new(),
-            nodes: 3, // outer list, core, version
+            nodes: 3,
             limit_bytes: MO_LIMIT_CORE_TEXT_SIZE as usize,
         }
     }
@@ -2718,7 +2696,6 @@ impl<'a> Printer<'a> {
         self.push_byte(b')')
     }
 
-    /// Iterative Type printer (O(1) Rust call stack up to `MO_LIMIT_CORE_DEPTH`).
     fn write_ty(&mut self, root: TyId, root_depth: usize) -> PrintRes {
         enum Task {
             Ty(TyId, usize),
@@ -3233,7 +3210,6 @@ impl<'a> Printer<'a> {
         self.push_byte(b')')
     }
 
-    /// Iterative Expr printer (O(1) Rust call stack up to `MO_LIMIT_CORE_DEPTH`).
     fn write_expr(&mut self, root: ExprId, root_depth: usize) -> PrintRes {
         enum Task<'a> {
             Expr(ExprId, usize),
@@ -3762,7 +3738,6 @@ impl<'a> Printer<'a> {
         self.push_byte(b')')
     }
 
-    /// Iterative Value printer (O(1) Rust call stack up to `MO_LIMIT_CORE_DEPTH`).
     fn write_value(&mut self, root: ValueId, root_depth: usize) -> PrintRes {
         enum Task<'a> {
             Val(ValueId, usize),
@@ -4301,19 +4276,11 @@ impl<'a> Printer<'a> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------------
-
 fn record_error(diags: &mut DiagBag, err: ParseErr) {
     let diag = Diagnostic::new(err.code, Span::new(0, err.start, err.end), err.message);
     let _ = diags.push(diag);
 }
 
-/// Parses a `.core` document of explicit category `kind`, recording at most one
-/// diagnostic into `diags` on failure (exact `src/core/text.c:mo_core_text_parse` parity).
-/// Parses any of the 16 Core document kinds from UTF-8 bytes, recording at most one
-/// diagnostic into `diags` on failure (exact `src/core/text.c:mo_core_text_parse` parity).
 pub fn parse_document(
     kind: CoreTextKind,
     bytes: &[u8],
@@ -4322,7 +4289,6 @@ pub fn parse_document(
     parse_document_with_scratch_limit(kind, bytes, MO_LIMIT_CORE_SCRATCH_SIZE, diags)
 }
 
-/// Parses a Core document while enforcing an explicit scratch byte ceiling (`E1017`).
 pub fn parse_document_with_scratch_limit(
     kind: CoreTextKind,
     bytes: &[u8],
@@ -4472,7 +4438,6 @@ pub fn parse_document_with_scratch_limit(
     })
 }
 
-/// Parses a `Program` document.
 pub fn parse_program(bytes: &[u8], diags: &mut DiagBag) -> Option<ParsedCore<Program>> {
     let parsed = parse_document(CoreTextKind::Program, bytes, diags)?;
     match parsed.value {
@@ -4484,7 +4449,6 @@ pub fn parse_program(bytes: &[u8], diags: &mut DiagBag) -> Option<ParsedCore<Pro
     }
 }
 
-/// Parses a `Run` document.
 pub fn parse_run(bytes: &[u8], diags: &mut DiagBag) -> Option<ParsedCore<Run>> {
     let parsed = parse_document(CoreTextKind::Run, bytes, diags)?;
     match parsed.value {
@@ -4496,14 +4460,12 @@ pub fn parse_run(bytes: &[u8], diags: &mut DiagBag) -> Option<ParsedCore<Run>> {
     }
 }
 
-/// Canonically prints any of the 16 Core document kinds to UTF-8 bytes including trailing `\n`.
 pub fn print_document(arena: &CoreArena, doc: &CoreDocument) -> Result<String, CorePrintError> {
     let mut printer = Printer::new(arena);
     printer.write_document(doc)?;
     String::from_utf8(printer.out).map_err(|_| CorePrintError::LimitExceeded)
 }
 
-/// Canonically prints a `Program` document.
 pub fn print_program(arena: &CoreArena, program: &Program) -> Result<String, CorePrintError> {
     let mut printer = Printer::new(arena);
     printer.push_str("(core ")?;
@@ -4517,7 +4479,6 @@ pub fn print_program(arena: &CoreArena, program: &Program) -> Result<String, Cor
     String::from_utf8(printer.out).map_err(|_| CorePrintError::LimitExceeded)
 }
 
-/// Canonically prints a `Run` document.
 pub fn print_run(arena: &CoreArena, run: &Run) -> Result<String, CorePrintError> {
     let mut printer = Printer::new(arena);
     printer.push_str("(core ")?;
@@ -4531,9 +4492,6 @@ pub fn print_run(arena: &CoreArena, run: &Run) -> Result<String, CorePrintError>
     String::from_utf8(printer.out).map_err(|_| CorePrintError::LimitExceeded)
 }
 
-/// Best-effort CLI helper for `--kind auto` that inspects the top-level payload
-/// constructor of a `.core` document. Never replaces explicit category parsing
-/// in library code.
 #[must_use]
 pub fn detect_kind(bytes: &[u8]) -> Option<CoreTextKind> {
     if (bytes.len() as u64) > MO_LIMIT_CORE_TEXT_SIZE {
@@ -4565,7 +4523,6 @@ pub fn detect_kind(bytes: &[u8]) -> Option<CoreTextKind> {
         }
         "ok" | "jumped" => Some(CoreTextKind::Outcome),
         "stopped" | "failed" => {
-            // Disambiguate Outcome (second arg is World) vs Report (second arg is effects).
             let second = payload_cs.get(2)?;
             if let SexpKind::Node(sc) = &pool.get(*second).kind
                 && let Some(&sh) = sc.first()
@@ -4591,8 +4548,6 @@ pub fn detect_kind(bytes: &[u8]) -> Option<CoreTextKind> {
         | "networkError" | "sqliteValue" | "sqliteRows" | "sqliteError" | "data" | "option"
         | "result" | "fn" => Some(CoreTextKind::Type),
         "list" | "map" | "set" => {
-            // Primitive has 2 (list/set) or 3 (map) args; Type has 1 (list/set) or 2 (map) args
-            // with Ty children; Value has 1 arg (list of Values or Value pairs).
             if (head == "list" && arity == 2)
                 || (head == "set" && arity == 2)
                 || (head == "map" && arity == 3)
@@ -4613,7 +4568,6 @@ pub fn detect_kind(bytes: &[u8]) -> Option<CoreTextKind> {
             }
         }
         "tuple" => {
-            // Type: (tuple (<ty>...)), Value: (tuple (<val>...)), Expr: (tuple (<expr>...)).
             let mut d = DiagBag::new();
             if parse_document(CoreTextKind::Type, bytes, &mut d).is_some() {
                 Some(CoreTextKind::Type)

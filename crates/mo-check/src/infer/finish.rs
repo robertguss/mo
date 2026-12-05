@@ -1,8 +1,3 @@
-//! Type finalization, exact numeric literal range validation, captures & capability check,
-//! Maranget pattern exhaustiveness & Byte-256 normalization, ability proving, `Sqlite.decode`
-//! column validation, `try` error-wrapper resolution, and normalized `CheckedPattern` building
-//! (`src/check/infer-finish.c` parity).
-
 use std::collections::HashMap;
 
 use mo_base::Label;
@@ -29,7 +24,6 @@ use super::{
     TermId, TermShape,
 };
 
-/// Exact nearest-even overflow boundary for IEEE 754 binary64: `2^1024 - 2^970`.
 const FLOAT_DECIMAL_BOUNDARY: &[u8] = b"\
 179769313486231580793728971405303415079934132710037826936173778980444968292764750946649\
 017977587207096330286416692887910946555547851940402630657488671505820681908902000708383\
@@ -784,7 +778,6 @@ impl<'a> InferState<'a> {
     }
 
     pub(crate) fn finish_patterns(&mut self) -> bool {
-        // Normalize Byte literals to 256..=511 finite domain.
         for i in 0..self.typed_patterns.len() {
             let tp = self.typed_patterns[i].clone();
             let span = self.node(tp.syntax).span;
@@ -840,7 +833,6 @@ impl<'a> InferState<'a> {
             mp.name = value.to_string();
         }
 
-        // Check matches in reverse push order (matching C linked list head-prepend).
         for i in (0..self.match_checks.len()).rev() {
             let check = self.match_checks[i].clone();
             if self

@@ -1,6 +1,3 @@
-//! Unit and deterministic fuzz smoke tests for `mo-lower` (`tests/test_lower.c` &
-//! `ci/check_lower_source.py` coverage).
-
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -280,7 +277,6 @@ end
     assert!(core.contains("Main.double.promise.1.forbids.1"));
     assert!(core.contains("Main.test.1"));
 
-    // Verify `lower_for_tests` collects concrete promise parameter source types.
     let mut sources = SourceMap::new();
     let mut diags2 = DiagBag::new();
     let _ = sources

@@ -5,7 +5,7 @@ exports and imports in `expose` and `use` lines before other declarations.
 
 - Use `mo check FILE` as you edit. `mo check FILE --json` returns diagnostic records with spans and fixes.
 - Use `mo check --reuse FILE` to see parameter ownership, constructor allocations, and reuse instructions. Add `--json` for records with source byte spans.
-- Use `mo build FILE -o OUT` to package a standalone executable for the current platform. Use `mo test --coverage` to see lines, branches, and functions exercised by promises. Add `--lcov PATH` to export line and branch data.
+- Use `mo build FILE -o OUT` to package verified bytecode with the Mo VM in a single executable for the current platform. Use `mo test --coverage` to see lines, branches, and functions exercised by promises. Add `--lcov PATH` to export line and branch data.
 - Run `mo test FILE` to check examples, promises, and tests. Use `--only` to select a specific observation.
 - Use `mo format FILE` before review. `mo fix FILE` applies fixes offered by compiler diagnostics.
 - Start `mo lsp` for an editor or `mo mcp` for an agent. Both support type and definition lookup on incomplete code.

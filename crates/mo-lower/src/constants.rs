@@ -1,5 +1,3 @@
-//! Constant lowering and reachable constant-prefix tightening (`src/lower/constants.c` parity).
-
 use std::collections::{HashMap, VecDeque};
 
 use mo_check::SymRef;
@@ -11,7 +9,6 @@ use crate::context::{ConstRecord, LowerResult, Lowering};
 use crate::expressions::lower_constant_body;
 use crate::types::lower_type;
 
-/// Canonical Core name `<Module>.<name>` for a top-level constant or non-overloaded symbol.
 pub(crate) fn lower_global_name(p: &mut Lowering<'_>, symbol: SymRef) -> LowerResult<String> {
     let sym = p.program.interfaces.symbol(symbol);
     let mod_name = p.module_name(sym.module).to_string();
@@ -19,7 +16,6 @@ pub(crate) fn lower_global_name(p: &mut Lowering<'_>, symbol: SymRef) -> LowerRe
     p.concat_text(&mod_name, ".", &sym_name)
 }
 
-/// Lowers every top-level constant initializer in checked dependency order.
 pub(crate) fn lower_constants(p: &mut Lowering<'_>) -> LowerResult<()> {
     let count = p.program.constants.len();
     p.charge_alloc(count, 64, 8)?;
@@ -150,9 +146,6 @@ fn restrict_calls(
     Ok(())
 }
 
-/// Computes the exact `const_count` prefix for every lowered function via BFS propagation
-/// from all constant initializers, rejecting `E1150` if a constant's deferred function reads
-/// a global not yet initialized at that point.
 pub(crate) fn lower_constant_prefixes(p: &mut Lowering<'_>) -> LowerResult<()> {
     let count = p.consts.len() as u32;
     if count == 0 {

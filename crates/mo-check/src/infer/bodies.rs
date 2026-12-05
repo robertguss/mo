@@ -1,5 +1,3 @@
-//! Top-level body inference & checked-body builder (`src/check/bodies.c` parity).
-
 use std::collections::HashMap;
 
 use mo_base::{DiagBag, Diagnostic, Span};
@@ -29,17 +27,12 @@ use super::{
     SIZEOF_CHECKED_EXPR, SIZEOF_PTR,
 };
 
-/// Shared constant checking context passed through body inference (`struct mo_constant_context`).
 #[derive(Debug, Clone, Default)]
 pub struct ConstantContext {
-    /// `(symbol, resolved_type)` in `(module, decl_span.start)` source order.
     pub items: Vec<(SymRef, Option<TypeId>)>,
-    /// Checked initializers parallel to `items`.
     pub initializers: Vec<CheckedBody>,
-    /// Indices into `items`, sorted by `SymRef` for O(log N) lookup.
     pub by_symbol: Vec<usize>,
     pub done: Vec<bool>,
-    /// `(item_index, reference_span)` when a constant pauses for an unresolved dependency.
     pub pending: Option<(usize, Span)>,
 }
 
@@ -61,8 +54,6 @@ impl ConstantContext {
     }
 }
 
-/// Immutable read-only view of prepared services, actors, and APIs during body checking
-/// (`signatures->service_program` in C).
 #[derive(Clone, Copy)]
 pub struct ProgramServicesView<'a> {
     pub services: &'a [CheckedService],
@@ -409,7 +400,6 @@ fn infer_body_core(
             return Some((inferred_body, None));
         }
 
-        // Build CheckedBody
         let note_list: Vec<NoteId> = p.iter_notes().collect();
         let total_notes = note_list.len();
         if !p.charge_arena(total_notes, SIZEOF_CHECKED_EXPR)
@@ -909,9 +899,6 @@ fn fn_enclosing_context(
     })
 }
 
-/// Infers a single function body without emitting checked IR (`mo_infer_function`).
-///
-/// Used by the staged body-inference tests (`tests/check/diagnostics/*.diag` BODIES phase).
 #[must_use]
 pub fn infer_function(
     modules: &ModuleSet,
@@ -941,7 +928,6 @@ pub fn infer_function(
     )
 }
 
-/// Checks a top-level function body and builds its [`CheckedFunction`] (`mo_check_function`).
 #[expect(
     clippy::too_many_arguments,
     reason = "body inference entry points mirror C infer.h and thread shared checker arenas"
@@ -981,7 +967,6 @@ pub fn check_function(
     .is_some()
 }
 
-/// Checks a `test`, `example`, `promise`, or `anchor` spec body (`mo_check_spec_body`).
 #[expect(
     clippy::too_many_arguments,
     reason = "body inference entry points mirror C infer.h and thread shared checker arenas"
@@ -1031,7 +1016,6 @@ pub(crate) fn check_spec_body(
     true
 }
 
-/// Checks a module constant initializer and infers its type (`mo_check_constant`).
 #[expect(
     clippy::too_many_arguments,
     reason = "body inference entry points mirror C infer.h and thread shared checker arenas"
@@ -1127,7 +1111,6 @@ pub fn check_constant(
     true
 }
 
-/// Checks a `service` / `actor` initial `state` value or `every` duration (`mo_check_service_value`).
 #[expect(
     clippy::too_many_arguments,
     reason = "body inference entry points mirror C infer.h and thread shared checker arenas"
@@ -1200,7 +1183,6 @@ pub fn check_service_value(
     true
 }
 
-/// Converts a finalized `ConstantContext` into owned `Vec<CheckedConstant>` in `order`.
 pub(crate) fn collect_checked_constants(
     constants: &ConstantContext,
     order: &[usize],

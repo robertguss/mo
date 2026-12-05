@@ -1,6 +1,3 @@
-//! Block-local exact-type register recycling and prologue deduplication matching
-//! `src/codegen/registers.c`.
-
 use mo_bytecode::{
     CodeSpan, DebugEntry, FunctionDef, FunctionKind, NO_INDEX, OPCODE_MASK, OPCODE_VARIABLE_SHIFT,
     ParamOwnership, RegisterName, TypeDef,
@@ -217,7 +214,6 @@ impl<'a> Allocation<'a> {
                 block += 1;
             }
             self.charge(2 * u64::from(n))?;
-            // Reads precede writes, even when the same register occurs on both sides.
             for writing in [false, true] {
                 for i in 0..(n - 1) {
                     let operand = if i < u32::from(info.fixed_count) {
@@ -414,7 +410,6 @@ impl<'a> Allocation<'a> {
             return Ok(());
         }
 
-        // Deduplicate prologue initializers per physical immediate slot, walking backwards.
         let mut count = 0usize;
         let mut p = 0u32;
         while p < prologue {
@@ -531,7 +526,6 @@ impl<'a> Allocation<'a> {
     }
 }
 
-/// Runs block-local register recycling on `function` and updates `debug` spans and names.
 pub fn allocate_registers(
     types: &[TypeDef],
     param_ownership: &[Vec<ParamOwnership>],
@@ -672,7 +666,6 @@ fn allocate_registers_inner(
         out_pc += 1 + total;
     }
 
-    // Project debug spans.
     let mut new_spans: Vec<CodeSpan> = Vec::with_capacity(debug.spans.len());
     if !debug.spans.is_empty() {
         let mut source = 0usize;
@@ -696,7 +689,6 @@ fn allocate_registers_inner(
         }
     }
 
-    // Project debug register names.
     let mut new_names: Vec<RegisterName> = Vec::with_capacity(debug.names.len());
     for &(mut name) in &debug.names {
         let v = &a.intervals[name.reg as usize];

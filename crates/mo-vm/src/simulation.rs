@@ -1,7 +1,3 @@
-//! Service simulation engine (`Opcode::Sim` + `SimOpId`) and live actors,
-//! matching `src/vm/simulation.c`, `src/vm/service.c`, `src/host/store.c`,
-//! and `src/base/log-record.c`.
-
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
@@ -29,10 +25,6 @@ use mo_host::HostContext;
 use crate::{
     ControlledOutcome, Defect, ExecCtx, Globals, Image, Limits, VmStack, frame_size_bytes,
 };
-
-// ---------------------------------------------------------------------------
-// Per-thread open store counter (MO_LIMIT_STORES = 8)
-// ---------------------------------------------------------------------------
 
 thread_local! {
     static OPEN_STORES: Cell<u32> = const { Cell::new(0) };
@@ -129,10 +121,6 @@ impl Drop for SimStore {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Service status & limits (exact strings from src/vm/service.c & store.c)
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceStatus {
     Ok,
@@ -178,10 +166,6 @@ fn service_limits() -> Limits {
 fn image_key(file: &BytecodeFile, descriptor: u32) -> u64 {
     file.program_checksum ^ (u64::from(descriptor) << 32)
 }
-
-// ---------------------------------------------------------------------------
-// Log record binary codec (25-byte header + length-prefixed args)
-// ---------------------------------------------------------------------------
 
 const LOG_RECORD_HEADER_BYTES: usize = 25;
 const LOG_RECORD_LENGTH_BYTES: usize = 4;
@@ -229,10 +213,6 @@ fn read_log_record_header(bytes: &[u8]) -> Option<(LogRecordHeader, usize)> {
         LOG_RECORD_HEADER_BYTES,
     ))
 }
-
-// ---------------------------------------------------------------------------
-// Shared program view (for executing service handlers inside ExecCtx)
-// ---------------------------------------------------------------------------
 
 pub(crate) struct ProgramView<'a> {
     pub file: &'a BytecodeFile,
@@ -319,10 +299,6 @@ fn invoke_service_fn(
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Service loop (exact port of src/vm/service.c)
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
 struct ServiceTime {
@@ -529,7 +505,6 @@ impl ServiceLoop {
         let heap = Heap::new(limits.heap_size);
         let ikey = image_key(prog.file, descriptor);
 
-        // 1. Evaluate every timer interval function.
         let mut timers = Vec::with_capacity(service.timers.len());
         for t in &service.timers {
             let (status, val, defect) = invoke_service_fn(prog, &heap, t.interval, Vec::new());
@@ -572,7 +547,6 @@ impl ServiceLoop {
         let mut snapshot_due = false;
         let mut state_opt: Option<Value> = None;
 
-        // 2. Recover from store if present.
         if let Some(ref st) = store {
             let records = st.load_records();
             for rec in records {
@@ -767,7 +741,6 @@ impl ServiceLoop {
             }
         }
 
-        // 3. If not recovered from store, run start function.
         let mut initial_encoded = Vec::new();
         let state = if let Some(s) = state_opt {
             s
@@ -815,7 +788,6 @@ impl ServiceLoop {
             }
         };
 
-        // 4. Write initial or due snapshot.
         if let Some(st) = store
             && snapshot_due
         {
@@ -1079,7 +1051,6 @@ impl ServiceLoop {
 
         if call.returned {
             if status != ServiceStatus::Ok {
-                // state encode failed -> Memory
             } else if updated {
                 if let Some(st) = store {
                     if !self.persist(prog.file, st, &msg, &encoded) {
@@ -1130,10 +1101,6 @@ impl ServiceLoop {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Simulation & LiveActor capability objects
-// ---------------------------------------------------------------------------
-
 struct SimulationInner {
     descriptor: u32,
     store: SimStore,
@@ -1173,43 +1140,25 @@ pub(crate) fn is_in_memory_simulation(value: &Value) -> bool {
     }
 }
 
-/// Outcome of dispatching an encoded call to an actor runtime or external host.
 pub enum ActorCallReply {
-    /// Call completed with encoded reply value (`MOSV\x01` payload) and reply type ID.
     Ok {
-        /// Saved-format encoded reply bytes.
         bytes: Vec<u8>,
-        /// Bytecode type ID of the reply value.
         result_type: u32,
     },
-    /// Target actor or service loop is stopped (`SimulationError.Down`).
     Down,
-    /// Actor tool trapped (`SimulationError.Failed`).
     Failed,
-    /// Mailbox or actor heap memory limit exceeded.
     MemoryExceeded,
-    /// Argument encoding/copy-in into actor failed.
     CopyInFailed {
-        /// Zero-based argument index that failed copy-in.
         arg_idx: usize,
-        /// Stable refusal description.
         refusal: &'static str,
     },
-    /// Reply encoding/copy-out out of actor failed.
     CopyOutFailed(&'static str),
-    /// Internal infrastructure error.
     Other(String),
 }
 
-/// Transport-only backend for an external actor host (such as a durable `ServiceLoop`).
-///
-/// `mo-vm` holds no SQLite or store knowledge; durable state lives in `mo-service`
-/// behind this trait.
 pub trait ActorBackend: Send + Sync + 'static {
-    /// Dispatches an encoded actor tool call (`tool` index, saved-format argument blobs).
     fn call(&self, tool: u32, encoded_args: Vec<Vec<u8>>) -> ActorCallReply;
 
-    /// Reports whether the external actor is still running.
     fn is_running(&self) -> bool {
         true
     }
@@ -1248,15 +1197,12 @@ enum ActorRuntimeMsg {
     },
 }
 
-/// Shared multi-worker live actor runtime hosting one dedicated OS thread per generation
-/// for ephemeral in-memory `actor` capabilities in `mo serve`.
 pub struct SharedActorRuntime {
     tx: Mutex<Option<Sender<ActorRuntimeMsg>>>,
     handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl SharedActorRuntime {
-    /// Starts a dedicated actor thread hosting ephemeral `actor_services` from compiled bytecode `wire`.
     pub fn start(
         wire: Arc<Vec<u8>>,
         limits: Limits,
@@ -1265,7 +1211,6 @@ impl SharedActorRuntime {
         Self::start_with_states(wire, limits, actor_services, Vec::new())
     }
 
-    /// Starts a dedicated ephemeral actor thread with optional hot-reload in-memory state transfer.
     pub fn start_with_states(
         wire: Arc<Vec<u8>>,
         limits: Limits,
@@ -1329,7 +1274,6 @@ impl SharedActorRuntime {
         reply_rx.recv().unwrap_or(ActorCallReply::Down)
     }
 
-    /// Returns read-only live inspection snapshots (including Moldable `inspect_view` projections) for all actors.
     #[must_use]
     pub fn inspect_actors(&self) -> Vec<ActorInspectInfo> {
         let sender = {
@@ -1349,7 +1293,6 @@ impl SharedActorRuntime {
         reply_rx.recv().unwrap_or_default()
     }
 
-    /// Exports current encoded states and schemas for live hot-reload transfer.
     #[must_use]
     pub fn export_states(&self) -> Vec<ExportedActorState> {
         let sender = {
@@ -1599,8 +1542,6 @@ fn eval_actor_moldable_state(
     encode_inspect_view_value(&file.types, res_ty, &val, &mut out).then_some(out)
 }
 
-/// Decodes `encoded_state` for `service_idx` and computes `(state_summary, moldable_json)` for
-/// operator inspection endpoints (`/actors`).
 #[must_use]
 pub fn inspect_actor_state(
     image: &Image,
@@ -2019,11 +1960,6 @@ impl SimulationInner {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Public Simulation API (`src/vm/vm.h:mo_simulation_*` / `src/vm/simulation.c`)
-// ---------------------------------------------------------------------------
-
-/// Outcome of a simulation lifecycle operation (`enum mo_simulation_outcome`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SimulationOutcome {
     Ok,
@@ -2034,7 +1970,6 @@ pub enum SimulationOutcome {
     Stopped,
 }
 
-/// Outcome of sending a tool call into a simulation (`enum mo_simulation_sent`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SimulationSent {
     Replied,
@@ -2049,7 +1984,6 @@ pub enum SimulationSent {
     Stopped,
 }
 
-/// Failure notification delivered to simulation hooks (`struct mo_simulation_failure`).
 #[derive(Debug, Clone)]
 pub struct SimulationFailure {
     pub status: ServiceStatus,
@@ -2058,7 +1992,6 @@ pub struct SimulationFailure {
     pub defect: Option<Defect>,
 }
 
-/// Reply payload from [`Simulation::send`] (`struct mo_simulation_reply`).
 #[derive(Clone)]
 pub struct SimulationReply {
     pub status: ServiceStatus,
@@ -2084,7 +2017,6 @@ impl Default for SimulationReply {
     }
 }
 
-/// Deterministic in-memory service simulation harness (`struct mo_simulation`).
 pub struct Simulation<'a> {
     image: &'a Image,
     descriptor: u32,
@@ -2095,7 +2027,6 @@ pub struct Simulation<'a> {
 }
 
 impl<'a> Simulation<'a> {
-    /// Creates a new stopped simulation for service `descriptor` at `now` microseconds.
     #[must_use]
     pub fn new(image: &'a Image, descriptor: u32, now: i64) -> Option<Self> {
         let store = SimStore::open().ok()?;
@@ -2109,25 +2040,21 @@ impl<'a> Simulation<'a> {
         })
     }
 
-    /// Returns whether the service loop is currently running.
     #[must_use]
     pub fn running(&self) -> bool {
         self.loop_state.as_ref().is_some_and(|l| l.running)
     }
 
-    /// Returns the current simulated wall-clock timestamp in microseconds.
     #[must_use]
     pub fn now(&self) -> i64 {
         self.time.now
     }
 
-    /// Returns the total number of supervisor restarts (including a restart that stops the service).
     #[must_use]
     pub fn restarts(&self) -> u64 {
         self.restarts
     }
 
-    /// Encodes the live service state into `out` (`mo_simulation_encode`).
     pub fn encode(&self, out: &mut Vec<u8>) -> bool {
         let Some(ref lp) = self.loop_state else {
             return false;
@@ -2136,7 +2063,6 @@ impl<'a> Simulation<'a> {
         encode_value(&self.image.file.types, state_ty, &lp.state, out).is_ok()
     }
 
-    /// Opens (starts or recovers) the service from its in-memory store (`mo_simulation_open`).
     pub fn open(
         &mut self,
         on_failure: &mut dyn FnMut(&SimulationFailure) -> bool,
@@ -2258,7 +2184,6 @@ impl<'a> Simulation<'a> {
         (outcome, replied, refused)
     }
 
-    /// Drains any pending mailbox/timer work (`mo_simulation_drain`).
     pub fn drain(
         &mut self,
         on_failure: &mut dyn FnMut(&SimulationFailure) -> bool,
@@ -2269,7 +2194,6 @@ impl<'a> Simulation<'a> {
         self.drain_internal(on_failure, None, None).0
     }
 
-    /// Sends a tool call into the simulation and drains until it replies (`mo_simulation_send`).
     pub fn send(
         &mut self,
         on_failure: &mut dyn FnMut(&SimulationFailure) -> bool,
@@ -2353,7 +2277,6 @@ impl<'a> Simulation<'a> {
         (sent, out)
     }
 
-    /// Counts how many timer firings advancing by `by` microseconds would trigger (`mo_simulation_firings`).
     #[must_use]
     pub fn firings(&self, by: i64) -> Option<u64> {
         if by < 0 || i128::from(self.time.now) + i128::from(by) > i128::from(MO_TIME_MAX_US) {
@@ -2369,7 +2292,6 @@ impl<'a> Simulation<'a> {
         Some(count)
     }
 
-    /// Advances simulated time by `by` microseconds, firing due timers (`mo_simulation_advance`).
     pub fn advance(
         &mut self,
         on_failure: &mut dyn FnMut(&SimulationFailure) -> bool,
@@ -2412,15 +2334,10 @@ impl<'a> Simulation<'a> {
         (SimulationOutcome::Ok, firings)
     }
 
-    /// Crashes the running service loop without touching its durable store (`mo_simulation_crash`).
     pub fn crash(&mut self) {
         self.loop_state = None;
     }
 }
-
-// ---------------------------------------------------------------------------
-// LiveActor support (matches src/tools/run.c & src/vm/simulation.c)
-// ---------------------------------------------------------------------------
 
 pub(crate) fn find_actor_service_for_param(
     file: &BytecodeFile,
@@ -2682,10 +2599,6 @@ fn call_remote_actor(
         ActorCallReply::Other(msg) => Err(msg),
     }
 }
-
-// ---------------------------------------------------------------------------
-// Opcode::Sim execution entry point
-// ---------------------------------------------------------------------------
 
 fn make_sim_send_error(
     heap: &Heap,
@@ -3111,24 +3024,7 @@ mod tests {
         }
     }
 
-    /// Builds a synthetic service with:
-    /// - state: Int (starts at 10)
-    /// - tool 0 `add(delta: Int) -> (Int, Int)` (updating)
-    /// - tool 1 `get() -> Int` (read-only)
-    /// - tool 2 `boom() -> (Int, Int)` (stops with defect — tests supervisor)
-    /// - timer 0 `tick` every 1_000_000 us (adds 1 to state)
     fn make_service_image() -> Image {
-        // Types:
-        // 0: Int
-        // 1: Time
-        // 2: Duration
-        // 3: Unit
-        // 4: Text
-        // 5: Tuple(Int, Int) (layout 0)
-        // 6: SimulationError (Choice: ServiceDown, ToolFailed)
-        // 7: Result((Int, Int), SimulationError)
-        // 8: Result(Int, SimulationError)
-        // 9: Capability(Simulation)
         let mut tup = base_type(TypeKind::Tuple);
         tup.parameters = vec![0, 0];
 
@@ -3183,16 +3079,16 @@ mod tests {
 
         let types = TypeTable::finish(
             vec![
-                base_type(TypeKind::Int),      // 0
-                base_type(TypeKind::Time),     // 1
-                base_type(TypeKind::Duration), // 2
-                base_type(TypeKind::Unit),     // 3
-                base_type(TypeKind::Text),     // 4
-                tup,                           // 5
-                sim_err,                       // 6
-                make_res(5),                   // 7
-                make_res(0),                   // 8
-                sim_cap,                       // 9
+                base_type(TypeKind::Int),
+                base_type(TypeKind::Time),
+                base_type(TypeKind::Duration),
+                base_type(TypeKind::Unit),
+                base_type(TypeKind::Text),
+                tup,
+                sim_err,
+                make_res(5),
+                make_res(0),
+                sim_cap,
             ],
             vec![LayoutDef {
                 kind: LayoutKind::Tuple,
@@ -3204,7 +3100,6 @@ mod tests {
         )
         .unwrap();
 
-        // Constants: 0=Int(10), 1=Int(1), 2=Duration(1_000_000), 3=Text("kaboom")
         let constants = vec![
             ConstantDef {
                 ty: 0,
@@ -3224,7 +3119,6 @@ mod tests {
             },
         ];
 
-        // fn 0: start() -> Int = 10
         let mut c0 = Vec::new();
         c0.extend(insn(Opcode::Const, 0, &[0, 0]));
         c0.extend(insn(Opcode::Ret, 0, &[0]));
@@ -3240,7 +3134,6 @@ mod tests {
             code: c0,
         };
 
-        // fn 1: add(state: Int, now: Time, delta: Int) -> (Int, Int)
         let mut c1 = Vec::new();
         c1.extend(insn(Opcode::AddInt, 0, &[3, 0, 2]));
         c1.extend(insn(Opcode::Construct, 2, &[4, 0, 3, 3]));
@@ -3270,7 +3163,6 @@ mod tests {
             code: c1,
         };
 
-        // fn 2: get(state: Int, now: Time) -> Int
         let mut c2 = Vec::new();
         c2.extend(insn(Opcode::Ret, 0, &[0]));
         let f_get = FunctionDef {
@@ -3294,7 +3186,6 @@ mod tests {
             code: c2,
         };
 
-        // fn 3: boom(state: Int, now: Time) -> (Int, Int) => stop "kaboom"
         let mut c3 = Vec::new();
         c3.extend(insn(Opcode::Const, 0, &[2, 3]));
         c3.extend(insn(Opcode::Stop, 0, &[2]));
@@ -3319,7 +3210,6 @@ mod tests {
             code: c3,
         };
 
-        // fn 4: tick_interval() -> Duration = 1s
         let mut c4 = Vec::new();
         c4.extend(insn(Opcode::Const, 0, &[0, 2]));
         c4.extend(insn(Opcode::Ret, 0, &[0]));
@@ -3335,7 +3225,6 @@ mod tests {
             code: c4,
         };
 
-        // fn 5: tick(state: Int, now: Time) -> Int = state + 1
         let mut c5 = Vec::new();
         c5.extend(insn(Opcode::Const, 0, &[2, 1]));
         c5.extend(insn(Opcode::AddInt, 0, &[3, 0, 2]));
@@ -3428,15 +3317,15 @@ mod tests {
             },
             program_checksum: 0x1234_5678,
             strings: vec![
-                "Counter".into(), // 0
-                "start".into(),   // 1
-                "add".into(),     // 2
-                "get".into(),     // 3
-                "boom".into(),    // 4
-                "tick".into(),    // 5
-                "kaboom".into(),  // 6
-                "".into(),        // 7
-                "delta".into(),   // 8
+                "Counter".into(),
+                "start".into(),
+                "add".into(),
+                "get".into(),
+                "boom".into(),
+                "tick".into(),
+                "kaboom".into(),
+                "".into(),
+                "delta".into(),
             ],
             types,
             constants,
@@ -3463,7 +3352,6 @@ mod tests {
         let prog = ProgramView::from_image(&image);
         let heap = Heap::new(16 << 20);
 
-        // 1. Start at t = 0: initial state 10 + startup timer tick -> 11.
         let sim = exec_sim(&prog, &heap, SimOpId::Start, 0, 0, 9, &[Value::Time(0)]).unwrap();
         let g0 = exec_sim(
             &prog,
@@ -3481,7 +3369,6 @@ mod tests {
             11
         );
 
-        // 2. Updating tool add(5) -> state becomes 16.
         let a1 = exec_sim(
             &prog,
             &heap,
@@ -3495,7 +3382,6 @@ mod tests {
         let tup = heap.extract_case_field(&image.file.types, 7, &a1, 0, 0);
         assert_eq!(heap.extract_field(&tup, 0).as_int(), 16);
 
-        // 3. Advance by 3 seconds -> 3 timer firings -> state becomes 19.
         exec_sim(
             &prog,
             &heap,
@@ -3522,7 +3408,6 @@ mod tests {
             19
         );
 
-        // Negative advance duration rejected; restart while running rejected.
         assert!(
             exec_sim(
                 &prog,
@@ -3550,7 +3435,6 @@ mod tests {
             Some("Simulation.restart needs a crashed or stopped service")
         );
 
-        // 4. Crash -> Send returns Error(ServiceDown) (tag 0).
         exec_sim(
             &prog,
             &heap,
@@ -3573,9 +3457,8 @@ mod tests {
         .unwrap();
         assert_eq!(down.as_tag(), 1);
         let err_val = heap.extract_case_field(&image.file.types, 8, &down, 1, 0);
-        assert_eq!(err_val.as_tag(), 0); // ServiceDown
+        assert_eq!(err_val.as_tag(), 0);
 
-        // 5. Restart replays snapshot + log (19) and runs startup timer tick (+1 -> 20)!
         exec_sim(
             &prog,
             &heap,
@@ -3602,7 +3485,6 @@ mod tests {
             20
         );
 
-        // 6. Supervisor: 5 failures in 60s -> restart (runs startup tick +1), 3 restarts in 600s -> stop!
         for _ in 0..15 {
             let r = exec_sim(
                 &prog,
@@ -3616,9 +3498,8 @@ mod tests {
             .unwrap();
             assert_eq!(r.as_tag(), 1);
             let e = heap.extract_case_field(&image.file.types, 7, &r, 1, 0);
-            assert_eq!(e.as_tag(), 1); // ToolFailed
+            assert_eq!(e.as_tag(), 1);
         }
-        // After 15 failures (3 restarts), service is now stopped -> ServiceDown.
         let stopped = exec_sim(
             &prog,
             &heap,
@@ -3637,7 +3518,6 @@ mod tests {
         );
         drop(sim);
 
-        // 7. MO_LIMIT_STORES (8) limit + reclaim on drop.
         let mut sims = Vec::new();
         for _ in 0..MO_LIMIT_STORES {
             sims.push(exec_sim(&prog, &heap, SimOpId::Start, 0, 0, 9, &[Value::Time(0)]).unwrap());
@@ -3649,7 +3529,6 @@ mod tests {
             Some("Simulation.start: MO_LIMIT_STORES (8) or store memory limit")
         );
         sims.clear();
-        // Store slots reclaimed after drop.
         let _reopened = exec_sim(&prog, &heap, SimOpId::Start, 0, 0, 9, &[Value::Time(0)]).unwrap();
     }
 }

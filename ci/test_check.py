@@ -19,7 +19,7 @@ import sys
 import time
 
 name = pathlib.Path(sys.argv[0]).name
-if name in ("cargo", "sudo"):
+if name == "cargo":
     sys.exit(0)
 if name == "getconf":
     print(4)
@@ -56,7 +56,6 @@ class Scheduling(unittest.TestCase):
             for path in [
                 commands / "cargo",
                 commands / "getconf",
-                commands / "sudo",
                 commands / "python3",
                 root / "target/release/mo",
             ]:
@@ -157,7 +156,7 @@ class Scheduling(unittest.TestCase):
 
 
 class RustGroup(unittest.TestCase):
-    def test_rust_runs_fmt_clippy_tests_doc_build_and_audit(self):
+    def test_rust_runs_hygiene_fmt_clippy_tests_doc_build_and_audit(self):
         with tempfile.TemporaryDirectory(prefix="mo-check-rust-") as temporary:
             root = pathlib.Path(temporary)
             (root / "ci").mkdir()
@@ -189,6 +188,7 @@ class RustGroup(unittest.TestCase):
             self.assertEqual(
                 calls.read_text().splitlines(),
                 [
+                    "python3 ci/check_no_comments.py",
                     "cargo fmt --all -- --check",
                     "cargo clippy --workspace --all-targets --all-features -- -D warnings",
                     "cargo test --workspace --all-targets",

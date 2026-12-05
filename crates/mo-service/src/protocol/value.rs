@@ -1,6 +1,3 @@
-//! Bidirectional bridge between service heap `Value`s and protocol `McpValue.Value` / `McpScalar.Scalar`
-//! (`src/tools/protocol-scalar.c` and `src/tools/protocol-value.c` parity).
-
 use std::collections::VecDeque;
 
 use mo_bytecode::types::TypeTable;
@@ -9,32 +6,20 @@ use mo_def::limits::MO_LIMIT_MCP_VALUE_DEPTH;
 use mo_heap::table::{MoMap, MoSet};
 use mo_heap::{Heap, HeapObj, Value};
 
-/// Conversion status (`enum mo_protocol_value_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueBridgeStatus {
-    /// Conversion succeeded.
     Ok,
-    /// Input value shape or scalar did not match the target type.
     Invalid,
-    /// Target heap budget exceeded.
     Memory,
-    /// Depth, node, byte, or work budget exceeded.
     Limit,
 }
 
-/// Shared type context for packing/unpacking values across protocol and service heaps.
 pub struct ValueBridge<'a> {
-    /// Protocol image's type table.
     pub protocol: &'a TypeTable,
-    /// Service image's type table.
     pub service: &'a TypeTable,
-    /// Service descriptor (for `shapes` struct-vs-choice classification).
     pub descriptor: &'a ServiceDef,
-    /// Protocol type index of `McpValue.Value`.
     pub value_ty: u32,
-    /// Optional remaining work budget.
     pub work: Option<&'a mut u64>,
-    /// Optional node limit (`0` means unlimited).
     pub node_limit: usize,
 }
 
@@ -159,7 +144,6 @@ impl ValueBridge<'_> {
         self.charge(extra)
     }
 
-    /// Packs a service heap `Value` into a protocol `McpValue.Value` (`mo_protocol_value_pack`).
     pub fn pack(
         &mut self,
         to: &Heap,
@@ -291,7 +275,6 @@ impl ValueBridge<'_> {
         }
     }
 
-    /// Unpacks a protocol `McpValue.Value` into a service heap `Value` (`mo_protocol_value_unpack`).
     pub fn unpack(
         &mut self,
         to: &Heap,

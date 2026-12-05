@@ -1,5 +1,3 @@
-//! Service promise and recovery combined execution (`src/tools/service-tests.{h,c}`).
-
 use std::io::Write;
 use std::time::Instant;
 
@@ -33,7 +31,6 @@ struct Judge {
     active: bool,
 }
 
-/// Finds a compiled service promise or anchor function by naming convention (`mo_service_function`).
 #[must_use]
 pub fn service_function(
     file: &BytecodeFile,
@@ -452,7 +449,6 @@ fn harvest_tool_examples(
     }
 }
 
-/// Runs recovery and service promise checks for one service (`src/tools/service-tests.c:mo_test_service`).
 #[expect(
     clippy::too_many_arguments,
     reason = "matches C mo_test_service signature directly"
@@ -599,15 +595,10 @@ pub fn run_service_tests(
             let mut dummy_replies: Vec<Option<(u32, Value)>> = Vec::new();
             let (found, search_problem) = {
                 let rec_heap_ptr: *const mo_heap::Heap = recovery.heap();
-                // Recovery::heap() lives inside Recovery::process whose address stays stable;
-                // use a separate Process heap for judge execution and pass replies cleanly.
                 let _ = rec_heap_ptr;
                 if judges.is_empty() {
                     (recovery.search(first, sequences, None), None)
                 } else {
-                    // Build a temporary JudgeContext referencing a fresh heap copy of the recovery heap?
-                    // Wait: we cannot borrow recovery.heap() while borrowing recovery mutably!
-                    // Instead, extract replies using a temporary heap when copying into JudgeContext.
                     let scratch_heap = mo_heap::Heap::new(limits.heap_size);
                     let mut jctx = JudgeContext {
                         image,

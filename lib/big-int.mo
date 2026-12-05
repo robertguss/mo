@@ -1,8 +1,6 @@
-## Arbitrary-precision integer helpers and tests of reference section 14.
 module BigInt
 expose parse
 
-## Parses a whole BigInt from text (`-` optional, ASCII digits only).
 fn parse(text: Text) : Option(BigInt)
   examples
     BigInt.parse("1267650600228229401496703205376") == Some(2.to_big.pow(100))

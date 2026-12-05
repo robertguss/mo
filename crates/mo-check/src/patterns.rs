@@ -1,9 +1,3 @@
-//! Iterative Maranget pattern exhaustiveness checking and bounded missing-case witness
-//! rendering (`src/check/patterns.c` parity).
-//!
-//! Uses an explicit heap frame stack (zero recursion) and charges both visited matrix cells
-//! and retained matrix byte costs against the shared work & arena budgets.
-
 use std::fmt::Write as _;
 
 use mo_base::{DiagBag, Diagnostic, Span};
@@ -16,7 +10,6 @@ use crate::modules::ModuleInterfaces;
 use crate::signatures::Signatures;
 use crate::types::{SourceTypeKind, builtin_case_by_key};
 
-/// Arena index for a [`MatchPattern`] node inside a [`MatchPatternArena`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MatchPatternId(pub u32);
 
@@ -27,15 +20,6 @@ impl MatchPatternId {
     }
 }
 
-/// Key namespaces matching `src/check/patterns.c` / `src/check/infer-patterns.c`.
-///
-/// - `1`, `2`: `true`, `false`
-/// - `3`, `4`: `[]`, `[h, ..t]`
-/// - `5`: tuple
-/// - `6..=40`: built-in constructors (`BUILTIN_CASES`)
-/// - `256..=511`: `Byte` literal values `0..=255`
-/// - `>= KEY_SYMBOL_BASE`: source nominal constructors (`SymRef`)
-/// - `>= KEY_LITERAL_BASE`: non-byte scalar literals
 pub const KEY_TRUE: u64 = 1;
 pub const KEY_FALSE: u64 = 2;
 pub const KEY_LIST_EMPTY: u64 = 3;
@@ -55,9 +39,6 @@ pub const fn literal_pattern_key(index: u64) -> u64 {
     KEY_LITERAL_BASE + index
 }
 
-/// One constructor/literal pattern node in the Maranget pattern matrix (`struct mo_match_pattern`).
-///
-/// Wildcards are represented as `None` (`Option<MatchPatternId>`).
 #[derive(Debug, Clone)]
 pub struct MatchPattern {
     pub name: String,
@@ -68,7 +49,6 @@ pub struct MatchPattern {
     pub choice: Option<SymRef>,
 }
 
-/// Arena owning [`MatchPattern`] nodes during one `case` exhaustiveness check.
 #[derive(Debug, Clone, Default)]
 pub struct MatchPatternArena {
     items: Vec<MatchPattern>,
@@ -111,7 +91,6 @@ impl MatchPatternArena {
     }
 }
 
-/// Arena-allocated singly-linked cell (`struct cell`), mirroring C's sharing across matrix rows.
 #[derive(Debug, Clone, Copy)]
 struct Cell {
     pattern: Option<MatchPatternId>,
@@ -141,7 +120,6 @@ struct Frame {
     complete: bool,
 }
 
-/// C-equivalent struct byte sizes on 64-bit Linux for `MO_LIMIT_SOURCE_CHECK_WORK` parity.
 const SIZEOF_CELL: usize = 16;
 const SIZEOF_ROW: usize = 16;
 const SIZEOF_HEAD: usize = 16;
@@ -312,7 +290,6 @@ impl<'a> Coverage<'a> {
                     } else {
                         append_bounded(&mut text, sym_name);
                     }
-                    // Check if the enum case has payload (children[1] is present).
                     let has_payload = self
                         .signatures
                         .data_signature_by_symbol(sym_ref)
@@ -670,18 +647,13 @@ fn qualify(text: &mut String, builtin: Option<&'static crate::types::BuiltinCase
     }
 }
 
-/// Outcome of [`patterns_cover`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoverageOutcome {
-    /// Patterns exhaustively cover the subject type.
     Exhaustive,
-    /// Patterns miss at least one case, described by the bounded witness preview.
     Missing(String),
-    /// A work or arena limit was exceeded (already reported to `diags`).
     LimitFailed,
 }
 
-/// Checks whether `patterns` exhaustively cover `subject_ty` (`mo_patterns_cover`).
 #[must_use]
 #[expect(
     clippy::too_many_arguments,

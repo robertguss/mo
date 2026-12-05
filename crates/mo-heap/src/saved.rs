@@ -1,5 +1,3 @@
-//! Saved-value binary codec (`MOSV\x01`), exact port of `src/heap/saved.c`.
-
 use std::collections::{HashSet, VecDeque};
 
 use mo_bytecode::types::TypeTable;
@@ -191,8 +189,6 @@ fn write_schema_inner(
     Ok(())
 }
 
-/// Writes the canonical binary schema for `ty` with optional per-type name overrides
-/// (used when decoding persisted state into synthesized `UpgradeOld` types).
 pub fn write_schema_with_overrides(
     types: &TypeTable,
     ty: u32,
@@ -390,7 +386,6 @@ fn encode_inner(
     }
 }
 
-/// Encodes `val` with explicit `byte_limit` and `node_limit`, returning the node count visited.
 pub fn encode_value_budget(
     types: &TypeTable,
     ty: u32,
@@ -491,10 +486,6 @@ pub fn encode_value(
     )?;
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Decoder
-// ---------------------------------------------------------------------------
 
 struct Decoder<'a> {
     heap: &'a Heap,
@@ -726,8 +717,6 @@ fn decode_inner(d: &mut Decoder<'_>, ty: u32, depth: u32) -> Result<Value, Saved
     }
 }
 
-/// Decodes a saved value with explicit byte/node budgets and optional type-name overrides,
-/// returning `(decoded_value, nodes_visited)`.
 pub fn decode_value_budget(
     heap: &Heap,
     types: &TypeTable,
@@ -780,8 +769,6 @@ pub fn decode_value(
     Ok(val)
 }
 
-/// Copies a value between heaps through the saved codec, matching `mo_value_copy_saved`.
-/// Returns `(decoded_value, encoded_byte_length)`.
 pub fn copy_saved(
     types: &TypeTable,
     to_heap: &Heap,
@@ -854,27 +841,27 @@ mod tests {
     #[test]
     fn saved_codec_round_trips_scalars_collections_records_and_choices() {
         let mut items = vec![
-            base_type(TypeKind::Unit),     // 0
-            base_type(TypeKind::Bool),     // 1
-            base_type(TypeKind::Byte),     // 2
-            base_type(TypeKind::Int),      // 3
-            base_type(TypeKind::Float),    // 4
-            base_type(TypeKind::Char),     // 5
-            base_type(TypeKind::Time),     // 6
-            base_type(TypeKind::Duration), // 7
-            base_type(TypeKind::Decimal),  // 8
-            base_type(TypeKind::Range),    // 9
-            base_type(TypeKind::Text),     // 10
-            base_type(TypeKind::Bytes),    // 11
-            base_type(TypeKind::BigInt),   // 12
+            base_type(TypeKind::Unit),
+            base_type(TypeKind::Bool),
+            base_type(TypeKind::Byte),
+            base_type(TypeKind::Int),
+            base_type(TypeKind::Float),
+            base_type(TypeKind::Char),
+            base_type(TypeKind::Time),
+            base_type(TypeKind::Duration),
+            base_type(TypeKind::Decimal),
+            base_type(TypeKind::Range),
+            base_type(TypeKind::Text),
+            base_type(TypeKind::Bytes),
+            base_type(TypeKind::BigInt),
         ];
         let mut list_int = base_type(TypeKind::List);
         list_int.parameters = vec![3];
-        items.push(list_int); // 13
+        items.push(list_int);
 
         let mut map_ti = base_type(TypeKind::Map);
         map_ti.parameters = vec![10, 3];
-        items.push(map_ti); // 14
+        items.push(map_ti);
 
         let mut opt_text = base_type(TypeKind::Choice);
         opt_text.name = Some("Option".into());
@@ -897,7 +884,7 @@ mod tests {
                 unnamed: true,
             },
         ];
-        items.push(opt_text); // 15
+        items.push(opt_text);
 
         let mut rec = base_type(TypeKind::Record);
         rec.name = Some("State".into());
@@ -918,7 +905,7 @@ mod tests {
                 ty: 15,
             },
         ];
-        items.push(rec); // 16
+        items.push(rec);
 
         let layouts = vec![LayoutDef {
             kind: LayoutKind::Record,
@@ -962,7 +949,6 @@ mod tests {
         let decoded = decode_value(&heap2, &types, 16, &encoded).unwrap();
         assert!(value_equal(&types, heap2.hash_key(), 16, &state, &decoded));
 
-        // Corrupt trailing byte rejected.
         let mut bad = encoded.clone();
         bad.push(0);
         assert_eq!(
@@ -970,7 +956,6 @@ mod tests {
             Some(SavedError::Invalid)
         );
 
-        // Shared DAG node detected as !unshared.
         let s = heap.alloc_text("shared".into()).unwrap();
         let mut pair_list_ty = vec![base_type(TypeKind::Text)];
         let mut lt = base_type(TypeKind::List);
@@ -1017,7 +1002,6 @@ mod tests {
         let types = TypeTable::finish(items, layouts).unwrap();
         let heap = Heap::new(16 << 20);
 
-        // Depth 128 rejected.
         let mut cur = heap.make_case(&types, 2, 0, vec![]).unwrap();
         for _ in 0..128 {
             cur = heap.make_case(&types, 2, 1, vec![cur]).unwrap();
@@ -1028,7 +1012,6 @@ mod tests {
             Err(SavedError::Depth)
         );
 
-        // Invalid Bool byte (2) rejected on decode.
         let mut bool_bytes = Vec::new();
         encode_value(&types, 0, &Value::Bool(true), &mut bool_bytes).unwrap();
         *bool_bytes.last_mut().unwrap() = 2;
@@ -1037,7 +1020,6 @@ mod tests {
             Some(SavedError::Invalid)
         );
 
-        // Invalid Decimal (i128::MIN) rejected on decode.
         let mut dec_bytes = Vec::new();
         encode_value(&types, 1, &Value::DecimalSmall(0), &mut dec_bytes).unwrap();
         let len = dec_bytes.len();

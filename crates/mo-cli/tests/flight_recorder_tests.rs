@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! End-to-end integration tests for the universal capability flight recorder:
-//! `mo run --record`, `mo serve --record`, and `mo replay FILE.motrace [--fix] [--to-test]`.
-
 use std::error::Error;
 use std::fs;
 use std::io::{Read, Write};
@@ -130,8 +127,6 @@ end
     assert_eq!(args_display[0], "\"<REDACTED>\"");
     assert_eq!(args_display[0], reply_display);
     assert_eq!(Some(&args_saved[0]), reply_saved.as_ref());
-    // Remove the synthetic actor event: the remaining real events must replay, not
-    // merely decode as a trace container. In particular Env.get still returns Some/None.
     fs::write(&exported, encode_trace(&clean)?)?;
     let replay = Command::new(mo_bin())
         .arg("replay")
@@ -158,7 +153,6 @@ end
     assert!(block.contains("\"TEST_TOKEN\": \"<REDACTED>\""), "{block}");
     assert!(!block.contains("UNSET_SECRET"));
 
-    // With -o the original module is part of the export, too.
     let dest = dir.join("generated.mo");
     let original = fs::read_to_string(&source)?;
     fs::write(&source, format!("{original}\n## fixture: {xsrf}\n"))?;
@@ -177,7 +171,6 @@ end
         .extend((0..70).map(|i| (format!("KEY_{i}"), format!("value_{i}"))));
     assert!(redact_http_trace_bytes(&encode_trace(&large)?).is_none());
 
-    // A copied opaque choice cannot be rewritten as if it were a Text leaf.
     let some = trace
         .events
         .iter()
@@ -636,7 +629,6 @@ end
 "#,
     )?;
 
-    // 1. Main trace: mode 0600 and no unaccessed OS env leaks.
     let main_trace = dir.join("main.motrace");
     let cli_dir = dir.join("cli_app");
     fs::create_dir_all(&cli_dir)?;
@@ -662,7 +654,6 @@ end
         ".motrace must never snapshot process OS env"
     );
 
-    // 2. Serve trace: mode 0600, no unrelated env canary, and --to-test redacts secret header & env key.
     let rec_dir = dir.join("rec");
     fs::create_dir_all(&rec_dir)?;
     let ready = dir.join("ready.json");

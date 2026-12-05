@@ -1,7 +1,6 @@
 module Option
 expose or_fail, map, and_then, or_else, filter, some?, none?, flatten, zip, to_result
 
-## Some(v) becomes Ok(v), and None becomes Error(e). The error is computed either way.
 fn or_fail(value: Option(T), e: E) : Result(T, E)
   examples
     Some(1).or_fail("none") == Ok(1)
@@ -14,7 +13,6 @@ fn or_fail(value: Option(T), e: E) : Result(T, E)
   end
 end
 
-## Some(f(v)) for Some(v), and None for None; f runs only on a value.
 fn map(value: Option(T), f: fn(T) : U) : Option(U)
   examples
     Some(2).map(fn(n) n * 10 end) == Some(20)

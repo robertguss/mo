@@ -1,5 +1,3 @@
-//! Unit tests for `crates/mo-test` (`deadline`, `inputs`, `mutants`, `gates`).
-
 use mo_base::{DiagBag, Diagnostic, Span};
 use mo_bytecode::types::TypeTable;
 use mo_bytecode::{TypeDef, TypeKind};

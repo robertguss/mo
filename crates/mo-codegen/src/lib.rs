@@ -1,9 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Pure-Rust Mo Core → `.bc` v0.3 bytecode compiler with whole-program borrow inference,
-//! Perceus reference counting & in-place reuse (`RESET`/`REUSE`/`FREE_TOKEN`/`SET_FIELD`),
-//! reachability pruning, and block-local exact-type register recycling.
-
 mod bigint;
 mod compiler;
 mod control;
@@ -25,14 +21,10 @@ use mo_def::ErrorCode;
 pub use crate::bigint::{BigIntWorkLimit, convert_bigint};
 pub use crate::compiler::CodegenError;
 
-/// Compiles a Mo Core [`Program`] to verified `.bc` v0.3 bytes without services,
-/// recording any Core checker or codegen diagnostic into `diags`.
 pub fn compile(arena: &CoreArena, core: &Program, diags: &mut DiagBag) -> Option<Vec<u8>> {
     compile_services(arena, core, None, diags)
 }
 
-/// Compiles a Mo Core [`Program`] (with optional service descriptors) to verified `.bc` v0.3 bytes,
-/// matching `mo_compile_services` (`src/codegen/compile.c`).
 pub fn compile_services(
     arena: &CoreArena,
     core: &Program,
@@ -58,8 +50,6 @@ pub fn compile_services(
     }
 }
 
-/// Compiles an already Core-checked program to `.bc` v0.3 bytes, returning a typed [`CodegenError`]
-/// on refusal.
 pub fn compile_checked(
     arena: &CoreArena,
     core: &Program,

@@ -1,6 +1,3 @@
-//! Compiler metadata side-table validator matching `src/core/metadata.c`
-//! using an explicit heap stack so 4096-deep expressions never overflow.
-
 use std::collections::BTreeSet;
 
 use mo_base::Span;
@@ -19,8 +16,6 @@ fn span_valid(span: Option<Span>, files: usize) -> bool {
     }
 }
 
-/// Validates preorder body metadata (`spans`, `params`, `bindings`, `closures`)
-/// iteratively to match `src/core/metadata.c:body_valid`.
 fn body_valid(
     arena: &CoreArena,
     meta: &BodyMeta,
@@ -107,7 +102,6 @@ fn body_valid(
         }
 
         let next_depth = depth + 1;
-        // Push children in reverse so popping visits them in exact preorder.
         match expr {
             Expr::Lit(_) | Expr::Var(_) | Expr::Global(_) | Expr::Stop(_) => {}
             Expr::Let { bound, body, .. } => {
@@ -231,7 +225,6 @@ fn modules_valid(program: &Program, meta: &SourceMetadata) -> bool {
         && seen_consts.iter().all(|&b| b != 0)
 }
 
-/// Validates a Core program's metadata side tables, matching `src/core/metadata.c:mo_core_metadata_valid`.
 #[must_use]
 pub fn metadata_valid(arena: &CoreArena, program: &Program) -> bool {
     let Metadata::Source(meta) = &program.metadata else {

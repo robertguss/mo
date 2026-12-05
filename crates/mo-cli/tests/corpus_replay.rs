@@ -1,9 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Automated deterministic replay of all 48 `fuzz/corpus/*` seed directories (377+ files)
-//! against the pure-Rust Mo compiler, bytecode verifier, binary codecs, CLI parser, and
-//! embedded protocol VM. Asserts zero panics, zero hangs, and 100% directory coverage.
-
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -122,7 +118,6 @@ fn replay_core_doc(bytes: &[u8], run_codegen: bool) {
             }
         }
     }
-    // Also exercise explicit kinds on small inputs to cover malformed documents cleanly.
     if bytes.len() <= 64 * 1024 {
         let mut d_lit = DiagBag::new();
         let _ = parse_document(CoreTextKind::Program, bytes, &mut d_lit);

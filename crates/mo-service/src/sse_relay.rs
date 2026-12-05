@@ -1,17 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Bounded outbound HTTP/HTTPS-to-SSE streaming relay for `mo serve` (`api` blocks).
-//!
-//! Design invariants:
-//! - Route handlers stay bounded and deterministic inside `MO_LIMIT_API_REQUEST_WORK`: they
-//!   build an `Api.Effect.SseRelay(spec)` value and return initial SSE frames (such as citations).
-//! - `mo serve` reads `Effect.SseRelay` directly from `%api.wire`, checks
-//!   `HostContext::is_sse_relay_authorized`, flushes initial SSE chunks to the client immediately,
-//!   and hands off upstream streaming to a bounded `mo-api-sse-relay` worker off
-//!   `MO_LIMIT_API_WORKERS` using [`mo_host::OutboundStream`] with per-chunk idle timeouts.
-//! - Supports `raw`, `openai_sse`, and `anthropic_sse` upstream SSE transforms, enforcing header,
-//!   line, and body size caps without leaking credentials on the wire.
-
 use std::io::Write as _;
 use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,7 +28,6 @@ const MAX_ERROR_DETAIL_BYTES: usize = 256;
 const MIN_IDLE_TIMEOUT_MS: u64 = 100;
 const CHUNK_SIZE_LINE_LIMIT: usize = 1024;
 
-/// Supported upstream-to-downstream SSE transform modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SseRelayMode {
     Raw,
@@ -48,7 +35,6 @@ pub(crate) enum SseRelayMode {
     AnthropicSse,
 }
 
-/// Validated `Api.Effect.SseRelayEffect` directive extracted from an `api` route handler response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SseRelaySpec {
     pub method: String,
@@ -63,7 +49,6 @@ pub(crate) struct SseRelaySpec {
     pub error_event: String,
 }
 
-/// Bounded coordinator tracking in-flight outbound SSE relay threads for graceful shutdown.
 pub(crate) struct SseRelayPool {
     stopping: Arc<AtomicBool>,
     state: Arc<(Mutex<usize>, Condvar)>,
@@ -72,7 +57,6 @@ pub(crate) struct SseRelayPool {
 }
 
 impl SseRelayPool {
-    /// Creates a relay pool configured with `limits.h` defaults.
     pub(crate) fn default_pool() -> Self {
         Self::with_limits(
             MO_LIMIT_API_SSE_RELAYS as usize,
@@ -89,8 +73,6 @@ impl SseRelayPool {
         }
     }
 
-    /// Spawns a dedicated relay thread for `client` if capacity allows, flushing `initial_wire`
-    /// first and closing gracefully on upstream completion, error, client disconnect, or shutdown.
     pub(crate) fn spawn(
         &self,
         client: ClientStream,
@@ -156,7 +138,6 @@ impl SseRelayPool {
         Ok(())
     }
 
-    /// Signals all relays to stop and waits until active relay threads finish exiting.
     pub(crate) fn shutdown(&self) {
         self.stopping.store(true, Ordering::Relaxed);
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -214,7 +195,6 @@ fn clean_optional_event_name(raw_opt: Option<&str>) -> Option<Option<String>> {
     }
 }
 
-/// Raw decoded `Api.SseRelay` fields extracted directly from `Api.Effect.SseRelay`.
 pub(crate) struct RawSseRelayInput {
     pub method: String,
     pub url: String,
@@ -229,7 +209,6 @@ pub(crate) struct RawSseRelayInput {
 }
 
 impl RawSseRelayInput {
-    /// Same key order and JSON encoding as `Api.with_sse_relay`, before normalization.
     pub(crate) fn authorization_directive(&self) -> String {
         let mut out = String::new();
         out.push_str("{\"method\":");
@@ -273,7 +252,6 @@ impl RawSseRelayInput {
     }
 }
 
-/// Validates and normalizes `Api.Effect.SseRelay` fields into a runtime [`SseRelaySpec`].
 pub(crate) fn validate_relay_spec(raw: RawSseRelayInput) -> Option<SseRelaySpec> {
     let method = raw.method.trim().to_string();
     if method.is_empty()
@@ -969,7 +947,6 @@ fn run_relay(
     let _ = client.set_nodelay(true);
     let _ = client.set_write_timeout(Some(Duration::from_micros(MO_LIMIT_API_WRITE_US)));
 
-    // 1. Flush HTTP 200 headers and initial chunks (e.g. ai.citation) to the browser immediately.
     if client.write_all(&initial_wire).is_err() || client.flush().is_err() {
         return;
     }
@@ -981,7 +958,6 @@ fn run_relay(
         return;
     }
 
-    // 2. Connect upstream with per-chunk idle timeout and bounded total lifetime.
     let connect_timeout = Duration::from_micros(MO_LIMIT_API_SSE_RELAY_CONNECT_US);
     let mut upstream = match OutboundStream::connect(
         &spec.target.host,
@@ -1004,7 +980,6 @@ fn run_relay(
         }
     };
 
-    // 3. Send signed HTTP request upstream.
     let req_wire = build_outbound_request(&spec);
     if let Err(err) = upstream.send_all(&req_wire, &stopping) {
         emit_relay_error(
@@ -1017,7 +992,6 @@ fn run_relay(
         return;
     }
 
-    // 4. Read and validate upstream response head.
     let ResponseHead {
         status,
         headers,
@@ -1423,7 +1397,6 @@ mod tests {
         let up_addr = upstream.local_addr()?;
 
         let up_handle = std::thread::spawn(move || {
-            // Connection 1: healthy chunked OpenAI SSE response split across packets
             let (mut s1, _) = upstream.accept().unwrap();
             let mut req_buf = [0u8; 512];
             let _ = s1.read(&mut req_buf);
@@ -1446,7 +1419,6 @@ mod tests {
             s1.write_all(b"\r\n0\r\n\r\n").unwrap();
             s1.flush().unwrap();
 
-            // Connection 2: stalls after initial header -> triggers idle timeout
             let (mut s2, _) = upstream.accept().unwrap();
             let _ = s2.read(&mut req_buf);
             s2.write_all(
@@ -1459,7 +1431,6 @@ mod tests {
 
         let pool = SseRelayPool::with_limits(4, Duration::from_secs(10));
 
-        // Test 1: Healthy relay
         let client_listener = TcpListener::bind("127.0.0.1:0")?;
         let cl_addr = client_listener.local_addr()?;
         let mut client_rx = TcpStream::connect(cl_addr)?;
@@ -1488,7 +1459,6 @@ mod tests {
         assert!(out1.contains("event: ai.done\ndata: {\"model\":\"m\"}"));
         assert!(!out1.contains("super-secret-key"));
 
-        // Test 2: Stalled upstream triggers idle timeout ai.error
         let mut client_rx2 = TcpStream::connect(cl_addr)?;
         let (srv_stream2, _) = client_listener.accept()?;
         let spec_timeout = SseRelaySpec {

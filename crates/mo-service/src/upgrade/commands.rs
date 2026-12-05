@@ -1,6 +1,3 @@
-//! CLI upgrade commands: `mo check --upgrade-from` and `mo push`
-//! (`src/tools/upgrade-commands.c` and `src/tools/push.c` parity).
-
 use std::io::Write;
 use std::path::Path;
 use std::time::Duration;
@@ -24,25 +21,16 @@ use crate::store::history::{FolderStatus, read_program_from_file};
 use super::bundle::{bundle_from_path, bundle_from_path_opts};
 use super::{UpgradeReport, compare_programs, program_metadata};
 
-/// Options for `mo check CANDIDATE --upgrade-from OLD [--migrate M] [--actor NAME] [--json]`.
 pub struct UpgradeCheckOptions<'a> {
-    /// Candidate entry `.mo` file path.
     pub candidate_path: &'a [u8],
-    /// Old entry `.mo` file path or data folder containing durable actor store(s).
     pub old_path: &'a Path,
-    /// Optional durable actor selector (`--actor NAME`).
     pub actor: Option<&'a str>,
-    /// Optional migration function name.
     pub migration: Option<&'a str>,
-    /// Optional explicit library directory.
     pub library: Option<&'a Path>,
-    /// Emit JSON report on stdout.
     pub json: bool,
-    /// 32-byte build runtime identity digest.
     pub build_digest: [u8; 32],
 }
 
-/// Executes `mo check CANDIDATE --upgrade-from OLD [--migrate M] [--actor NAME] [--json]`.
 pub fn run_upgrade_check(
     opts: &UpgradeCheckOptions<'_>,
     output: &mut dyn Write,
@@ -50,7 +38,6 @@ pub fn run_upgrade_check(
 ) -> i32 {
     let mut report = UpgradeReport::default();
 
-    // Distinguish data folder vs `.mo` source path using `is_dir()` (`src/tools/upgrade-commands.c:82`).
     let is_folder = std::fs::metadata(opts.old_path).is_ok_and(|m| m.is_dir());
     let (old_bundle, old_ctx) = if is_folder {
         let old_sqlite =
@@ -125,9 +112,6 @@ pub fn run_upgrade_check(
         return emit_report(opts.json, opts.migration, &report, output, errors);
     };
 
-    // Pass `&old_bundle` unless `folder && migration.is_none()` (`src/tools/upgrade-commands.c:105`)
-    // so `use UpgradeOld` in candidate compiles cleanly and `compare_programs` emits `E1421` when
-    // `--migrate` was omitted.
     let next_old = if is_folder && opts.migration.is_none() {
         None
     } else {
@@ -197,21 +181,13 @@ fn emit_report(
     if report.code == 0 { 0 } else { 1 }
 }
 
-/// Options for `mo push FILE --admin-socket PATH [--actor NAME] [--base DIGEST] [--migrate M] [--json]`.
 pub struct PushOptions<'a> {
-    /// Candidate entry `.mo` file path.
     pub candidate_path: &'a [u8],
-    /// Admin Unix domain socket path.
     pub admin_socket: &'a Path,
-    /// Optional durable actor selector (`--actor NAME`).
     pub actor: Option<&'a str>,
-    /// Optional expected base 64-hex source digest.
     pub base_hex: Option<&'a str>,
-    /// Optional migration function name.
     pub migration: Option<&'a str>,
-    /// Optional explicit library directory.
     pub library: Option<&'a Path>,
-    /// Emit JSON report on stdout.
     pub json: bool,
 }
 
@@ -314,7 +290,6 @@ fn parse_overview_source(
     Err("invalid overview program_source".to_string())
 }
 
-/// Executes `mo push` against a running service's admin socket (`src/tools/push.c:mo_push`).
 #[cfg(unix)]
 pub fn run_push(opts: &PushOptions<'_>, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
     let _ = install_signal_handlers();
@@ -387,7 +362,6 @@ pub fn run_push(opts: &PushOptions<'_>, output: &mut dyn Write, errors: &mut dyn
     const AFTER_COMMIT: &str =
         "the service did not answer after the commit request; check mo-overview before retrying";
 
-    // Resolve base digest from --base or by querying mo-overview.
     let base_hex = match opts.base_hex {
         Some(b) => b.to_string(),
         None => loop {
@@ -438,12 +412,10 @@ pub fn run_push(opts: &PushOptions<'_>, output: &mut dyn Write, errors: &mut dyn
         return emit_push_reply(opts.json, &open_reply, output, errors);
     }
     if open_reply.slot.is_empty() {
-        // Already active!
         return emit_push_reply(opts.json, &open_reply, output, errors);
     }
     let slot = open_reply.slot;
 
-    // Upload pages (base64 encoded, matching src/tools/push.c:mo_upload_text).
     let page_sz = MO_LIMIT_UPGRADE_PAGE_BYTES as usize;
     let total_len = bundle.len();
     for (idx, chunk) in bundle.chunks(page_sz).enumerate() {
@@ -462,7 +434,6 @@ pub fn run_push(opts: &PushOptions<'_>, output: &mut dyn Write, errors: &mut dyn
         }
     }
 
-    // Commit!
     let commit_args = format!("{{\"slot\":\"{slot}\",\"base\":\"{base_hex}\"}}");
     let commit_reply =
         match call_upgrade_tool(&mut client, &proto, &fns, "mo-upgrade-commit", &commit_args) {

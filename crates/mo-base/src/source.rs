@@ -1,6 +1,3 @@
-//! Source file table, byte spans, and UTF-8 scalar line/column lookup
-//! (`src/base/diag.c` parity).
-
 use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::Read;
@@ -13,10 +10,8 @@ use thiserror::Error;
 
 use crate::utf8::decode_scalar;
 
-/// Sentinel file index indicating no source file is attached.
 pub const NO_FILE: u32 = u32::MAX;
 
-/// Half-open byte range `[start, end)` in source file `file`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Span {
     pub file: u32,
@@ -52,14 +47,12 @@ impl Span {
     }
 }
 
-/// 1-based line and UTF-8 scalar column in a source file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LineCol {
     pub line: u32,
     pub column: u32,
 }
 
-/// Errors returned when adding files to a [`SourceMap`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum SourceError {
     #[error("too many source files (limit: {MO_LIMIT_FILES})")]
@@ -74,7 +67,6 @@ pub enum SourceError {
     Unreadable(String),
 }
 
-/// One loaded source file with precomputed 0-based byte offsets of each line start.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceFile {
     path: Vec<u8>,
@@ -119,7 +111,6 @@ impl SourceFile {
     }
 }
 
-/// Collection of source files indexed by `u32` file IDs.
 #[derive(Debug, Default, Clone)]
 pub struct SourceMap {
     files: Vec<SourceFile>,
@@ -165,7 +156,6 @@ impl SourceMap {
         Ok(())
     }
 
-    /// Registers an in-memory source file with arbitrary path bytes.
     pub fn add_bytes(
         &mut self,
         path: impl Into<Vec<u8>>,
@@ -193,13 +183,10 @@ impl SourceMap {
         Ok(id)
     }
 
-    /// Reads a regular file from disk (refusing directories, FIFOs, devices, and
-    /// symlinks to special files without blocking) and registers it.
     pub fn add_file(&mut self, path: &Path) -> Result<u32, SourceError> {
         let path_bytes = path_to_bytes(path);
         self.check_room(&path_bytes)?;
 
-        // Check metadata before opening so FIFOs/pipes cannot block `File::open`.
         let pre_meta = fs::metadata(path).map_err(|e| SourceError::Unreadable(e.to_string()))?;
         if !pre_meta.is_file() {
             return Err(SourceError::Unreadable("not a regular file".to_string()));
@@ -225,7 +212,6 @@ impl SourceMap {
         self.add_bytes(path_bytes, buf)
     }
 
-    /// Returns whether `span` points to a valid in-bounds range in this source map.
     #[must_use]
     pub fn is_available(&self, span: Span) -> bool {
         let Some(source) = self.get(span.file) else {
@@ -234,13 +220,6 @@ impl SourceMap {
         span.start <= span.end && span.end <= source.len()
     }
 
-    /// Converts byte offset `offset` in `file` to 1-based `(line, column)`.
-    ///
-    /// Matches `src/base/diag.c:mo_sources_position` exactly:
-    /// - `\n` starts a new line.
-    /// - The `\r` in `\r\n` does not advance the column (shares the `\n` column).
-    /// - Valid UTF-8 scalars count as 1 column; offsets inside a scalar take that scalar's column.
-    /// - Invalid UTF-8 bytes count as 1 column each.
     #[must_use]
     pub fn position(&self, file: u32, offset: u32) -> Option<LineCol> {
         let source = self.get(file)?;
@@ -269,10 +248,6 @@ impl SourceMap {
         })
     }
 
-    /// Returns the byte span of 1-based `line` in `file`, excluding its trailing
-    /// `\n` or `\r\n` (a trailing bare `\r` on the final line is preserved).
-    ///
-    /// Matches `src/base/diag.c:mo_sources_line` exactly.
     #[must_use]
     pub fn line_span(&self, file: u32, line: u32) -> Option<Span> {
         let source = self.get(file)?;

@@ -1,12 +1,3 @@
-//! Deterministic `mo-bytecode` + `mo-vm` execution fuzz & tight-limits stress tests.
-//!
-//! Mutates real corpus `.bc` files and synthetic `.bc` programs covering arithmetic,
-//! Perceus reuse, closures, collections, fake capabilities, simulation, infinite loops,
-//! deep recursion, and defect rendering. Every buffer that passes `mo_bytecode::load`
-//! is initialized and executed under tight `Limits` (`heap_size`, `stack_size`,
-//! `call_depth`) and bounded instruction budgets — asserting zero panics, zero hangs,
-//! and zero stack overflows.
-
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -23,10 +14,6 @@ use mo_heap::Value;
 use mo_host::HostContext;
 
 use crate::{Image, Limits, Outcome, Process, render_defect};
-
-// ============================================================================
-// Deterministic PRNG (SplitMix64)
-// ============================================================================
 
 struct SplitMix64(u64);
 
@@ -58,10 +45,6 @@ fn emit(code: &mut Vec<u32>, op: Opcode, var_count: u32, operands: &[u32]) -> u3
     pc
 }
 
-// ============================================================================
-// Minimal `.bc` v0.3 wire builder for synthetic VM fuzz/stress seeds
-// ============================================================================
-
 #[derive(Default)]
 struct BcBuilder {
     strings: Vec<String>,
@@ -81,7 +64,7 @@ type CaseSpec<'a> = (&'a str, Vec<(Option<&'a str>, u32)>);
 impl BcBuilder {
     fn new() -> Self {
         let mut b = Self::default();
-        b.add_string("Main"); // 0
+        b.add_string("Main");
         b.modules.push(ModuleDef {
             name: 0,
             types: Vec::new(),
@@ -522,13 +505,9 @@ impl BcBuilder {
     }
 }
 
-/// Builds verified synthetic `.bc` `BcBuilder` seeds covering numeric bugs, Perceus reuse,
-/// closures, heap growth / OOM, stack / depth exhaustion, infinite loops, fake caps,
-/// large defect variable truncation, and anchors.
 fn build_vm_fuzz_builders() -> Vec<BcBuilder> {
     let mut builders = Vec::new();
 
-    // Seed 1: Arithmetic edge cases, BigInt global init, large-Text stop truncation, anchors.
     {
         let mut b = BcBuilder::new();
         let t_int = b.add_prim(TypeKind::Int);
@@ -577,7 +556,6 @@ fn build_vm_fuzz_builders() -> Vec<BcBuilder> {
         );
         b.init = vec![f_init];
 
-        // fn arith(a: Int, b: Int) -> Int: exercises checked add/div/rem and decimal/float ops.
         let mut arith = Vec::new();
         emit(&mut arith, Opcode::AddInt, 0, &[2, 0, 1]);
         emit(&mut arith, Opcode::DivInt, 0, &[3, 2, 1]);
@@ -605,7 +583,6 @@ fn build_vm_fuzz_builders() -> Vec<BcBuilder> {
             arith,
         );
 
-        // fn stop_with_large_text() -> Int: allocates 5000-byte Text then stops (hits truncation).
         let mut stop_large = Vec::new();
         emit(&mut stop_large, Opcode::Const, 0, &[0, c_x]);
         emit(&mut stop_large, Opcode::Dup, 0, &[4, 0]);
@@ -636,7 +613,6 @@ fn build_vm_fuzz_builders() -> Vec<BcBuilder> {
             code_end: stop_end,
         });
 
-        // Promise + Allows/Forbids anchor functions.
         let mut prom_code = Vec::new();
         emit(&mut prom_code, Opcode::Const, 0, &[3, c_zero]);
         emit(&mut prom_code, Opcode::Ret, 0, &[3]);
@@ -700,7 +676,6 @@ fn build_vm_fuzz_builders() -> Vec<BcBuilder> {
         builders.push(b);
     }
 
-    // Seed 2: Choices, RESET/REUSE, closures, non-tail recursion, infinite loop, fake Console.
     {
         let mut b = BcBuilder::new();
         let t_int = b.add_prim(TypeKind::Int);
@@ -726,7 +701,6 @@ fn build_vm_fuzz_builders() -> Vec<BcBuilder> {
         let s_hi = b.add_string("hi");
         let c_hi = b.add_const(t_text, ConstantValue::Text(s_hi));
 
-        // fn 0: closure(x: Int, env: Env) -> Int
         let mut clos = Vec::new();
         emit(&mut clos, Opcode::Field, 0, &[2, 1, 0]);
         emit(&mut clos, Opcode::Drop, 0, &[1]);
@@ -744,7 +718,6 @@ fn build_vm_fuzz_builders() -> Vec<BcBuilder> {
         );
         b.add_layout(LayoutKind::Closure, t_fn, NO_INDEX, f_clos, vec![t_int]);
 
-        // fn 1: infinite_loop() -> Int (hits instruction budget cleanly)
         let mut inf = Vec::new();
         emit(&mut inf, Opcode::Const, 0, &[0, c_zero]);
         let p_loop = emit(&mut inf, Opcode::Const, 0, &[1, c_one]);
@@ -761,7 +734,6 @@ fn build_vm_fuzz_builders() -> Vec<BcBuilder> {
             inf,
         );
 
-        // fn 2: deep_recurse(n: Int) -> Int (hits --max-depth / --max-stack cleanly)
         let mut rec = Vec::new();
         emit(&mut rec, Opcode::Const, 0, &[1, c_zero]);
         emit(&mut rec, Opcode::EqInt, 0, &[2, 0, 1]);
@@ -785,7 +757,6 @@ fn build_vm_fuzz_builders() -> Vec<BcBuilder> {
             rec,
         );
 
-        // fn 3: reuse_and_console() -> Unit (MakeCase + Switch + Reset + Reuse + Closure + Console.fake)
         let mut rc = Vec::new();
         emit(&mut rc, Opcode::Const, 0, &[0, c_one]);
         emit(&mut rc, Opcode::Const, 0, &[1, c_hi]);
@@ -793,7 +764,7 @@ fn build_vm_fuzz_builders() -> Vec<BcBuilder> {
         emit(&mut rc, Opcode::MakeCase, 2, &[3, t_choice, 1, 0, 2]);
         let p_sw = emit(&mut rc, Opcode::Switch, 2, &[3, 0, 0]);
         let p_leaf = emit(&mut rc, Opcode::Drop, 0, &[3]);
-        emit(&mut rc, Opcode::Jump, 0, &[0]); // patched below
+        emit(&mut rc, Opcode::Jump, 0, &[0]);
         let p_pair = emit(&mut rc, Opcode::CaseField, 0, &[4, 3, 1, 0]);
         emit(&mut rc, Opcode::CaseField, 0, &[5, 3, 1, 1]);
         emit(&mut rc, Opcode::Reset, 0, &[6, 3]);
@@ -858,7 +829,6 @@ fn build_vm_fuzz_builders() -> Vec<BcBuilder> {
         builders.push(b);
     }
 
-    // Seed 3: Infinite loop inside `Init` function (verifies `Image::init_bounded` never hangs).
     {
         let mut b = BcBuilder::new();
         let t_int = b.add_prim(TypeKind::Int);
@@ -921,9 +891,6 @@ fn clone_builder(b: &BcBuilder) -> BcBuilder {
     }
 }
 
-/// Structure-aware mutation of constants, arithmetic/comparison opcodes, and branch targets
-/// before wire encoding + full `mo_bytecode::load` verification, ensuring hundreds of distinct
-/// mutated programs pass the verifier and execute deep inside `mo-vm`.
 fn mutate_builder(b: &mut BcBuilder, rng: &mut SplitMix64) {
     let edge_ints = [
         0i64,
@@ -976,7 +943,6 @@ fn mutate_builder(b: &mut BcBuilder, rng: &mut SplitMix64) {
     let edits = 1 + rng.next_usize(3);
     for _ in 0..edits {
         match rng.next_usize(4) {
-            // Mutate a constant payload to boundary values (Int, Float, Bool, Decimal, BigInt).
             0 if !b.constants.is_empty() => {
                 let idx = rng.next_usize(b.constants.len());
                 let kind = b.types[b.constants[idx].ty as usize].kind;
@@ -1018,7 +984,6 @@ fn mutate_builder(b: &mut BcBuilder, rng: &mut SplitMix64) {
                     _ => {}
                 }
             }
-            // Swap compatible instruction opcodes inside function bodies (preserving exact operand layout).
             1 if !b.functions.is_empty() => {
                 let fidx = rng.next_usize(b.functions.len());
                 let code = &mut b.functions[fidx].code;
@@ -1061,7 +1026,6 @@ fn mutate_builder(b: &mut BcBuilder, rng: &mut SplitMix64) {
                     pc = pc.saturating_add(step);
                 }
             }
-            // Mutate register operand in a random code word (may be rejected or accepted by verifier).
             2 if !b.functions.is_empty() => {
                 let fidx = rng.next_usize(b.functions.len());
                 let rcount = b.functions[fidx].register_types.len();
@@ -1071,7 +1035,6 @@ fn mutate_builder(b: &mut BcBuilder, rng: &mut SplitMix64) {
                     code[pos] = rng.next_usize(rcount) as u32;
                 }
             }
-            // Mutate string contents (valid UTF-8) to exercise text/defect/formatting edge cases.
             _ => {
                 if b.strings.len() > 1 {
                     let idx = 1 + rng.next_usize(b.strings.len() - 1);
@@ -1200,7 +1163,6 @@ fn execute_verified_image(
         }
     };
 
-    // Exercise safe `main` entry if present.
     if let Some(main_fn) = image.find_main_entry()
         && is_safe_fuzz_main(&image, main_fn)
     {
@@ -1218,7 +1180,6 @@ fn execute_verified_image(
         }
     }
 
-    // Exercise callable functions whose arguments can be synthesized purely from scalars.
     let fcount = image.file().functions.len().min(16);
     for fn_idx in 0..fcount {
         let f = &image.file().functions[fn_idx];
@@ -1308,7 +1269,6 @@ fn vm_stress_tight_limits_and_bounded_work_never_panic() {
         "expected infinite loops to trigger instruction budget"
     );
 
-    // Confirm Seed 1's anchors and truncated large-Text defect variable.
     let file1 = load(&seeds[0]).expect("seed 1 loads");
     let img1 = Image::init_bounded(file1, Limits::default(), 100_000).expect("seed 1 inits");
     let anchors = img1.anchor_functions();
@@ -1334,7 +1294,6 @@ fn vm_stress_tight_limits_and_bounded_work_never_panic() {
 fn vm_fuzz_mutated_verified_bytecode_never_panics() {
     let builders = build_vm_fuzz_builders();
     let mut seeds = load_all_seeds();
-    // Cap oversized corpus entries so 2,500 mutations stay fast while preserving header/section diversity.
     for seed in &mut seeds {
         if seed.len() > 8192 {
             let truncated = seed[..4096].to_vec();
@@ -1365,14 +1324,10 @@ fn vm_fuzz_mutated_verified_bytecode_never_panics() {
     let iterations = 2_500usize;
     for iter in 0..iterations {
         let mut buf = if iter % 3 == 0 {
-            // Structure-aware mutations yield a high rate of verifier-accepted mutant programs
-            // that execute deeply inside `mo-vm` with mutated constants, opcodes, and branches.
             let mut mutated = clone_builder(&builders[rng.next_usize(builders.len())]);
             mutate_builder(&mut mutated, &mut rng);
             mutated.encode()
         } else {
-            // Raw wire-level mutations stress header/section decoding, structural validation,
-            // ownership verification, and execution of any surviving mutated image.
             let mut raw = seeds[rng.next_usize(seeds.len())].clone();
             let mutations = 1 + rng.next_usize(3);
             for _ in 0..mutations {
@@ -1427,7 +1382,6 @@ fn vm_fuzz_mutated_verified_bytecode_never_panics() {
             raw
         };
 
-        // Occasionally flip a header byte even on structure-aware runs.
         if iter % 47 == 0 && buf.len() >= 12 {
             buf[0] ^= 1;
         }

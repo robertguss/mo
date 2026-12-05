@@ -1,5 +1,3 @@
-//! Compiler-only source metadata assembly (`src/lower/metadata.c` parity).
-
 use mo_base::SourceMap;
 use mo_core::{
     BindingMeta, BodyMeta, ClosureMeta, ConstMeta, ExposedType, Expr, ExprId, Metadata, ModuleMeta,
@@ -94,8 +92,6 @@ fn collect_body_meta(p: &mut Lowering<'_>, root: ExprId, meta: &mut BodyMeta) ->
     Ok(())
 }
 
-/// Populates [`Program::metadata`] with `files`, per-function/per-constant preorder body
-/// side tables, and source-order sorted module ownership & export lists.
 pub(crate) fn lower_metadata(
     p: &mut Lowering<'_>,
     sources: Option<&SourceMap>,
@@ -114,7 +110,6 @@ pub(crate) fn lower_metadata(
         }
         (out, raw_out)
     } else {
-        // Fallback when called without SourceMap: reconstruct paths from module table.
         let max_file = p
             .program
             .modules
@@ -181,7 +176,6 @@ pub(crate) fn lower_metadata(
         });
     }
 
-    // Sort function instances per module in exact C `function_order`.
     let mut fn_order: Vec<usize> = (0..fn_count).collect();
     fn_order.sort_by(|&a, &b| {
         let x = &p.instances[a];
@@ -237,7 +231,6 @@ pub(crate) fn lower_metadata(
         }
     }
 
-    // Sort data instances per module in exact C `data_order`.
     let data_count = p.data_instances.len();
     let mut data_order: Vec<usize> = (0..data_count).collect();
     data_order.sort_by(|&a, &b| {
@@ -278,7 +271,6 @@ pub(crate) fn lower_metadata(
         }
     }
 
-    // Sort constants per module in exact C `constant_order`.
     let mut const_order: Vec<usize> = (0..const_count).collect();
     const_order.sort_by(|&a, &b| {
         let sa = p.program.interfaces.symbol(p.program.constants[a].symbol);

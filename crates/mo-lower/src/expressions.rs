@@ -1,6 +1,3 @@
-//! Iterative CPS body lowering, pattern decision trees, loops, field-split optimization,
-//! and spec/promise/anchor bodies (`src/lower/expressions.c` parity).
-
 use std::collections::BTreeMap;
 
 use mo_check::{
@@ -165,8 +162,6 @@ fn field_update(
     })
 }
 
-/// Schedules sub-pattern matching tasks and returns the slot index for the terminal `yes`
-/// expression (`base + part_count`).
 fn pattern_parts(
     b: &mut BodyLowerer<'_, '_>,
     pattern_id: CheckedPatternId,
@@ -192,8 +187,6 @@ fn pattern_parts(
         match_arm: None,
         diagnostic: false,
     })?;
-    // LIFO: pushed 0..part_count so part_count-1 executes first (right-to-left dependencies,
-    // left-to-right runtime evaluation).
     for (i, part) in parts.iter().enumerate() {
         let idx = part.index as usize;
         debug_assert!(idx < values.len());
@@ -2910,7 +2903,6 @@ fn run_cps_loop(b: &mut BodyLowerer<'_, '_>) -> LowerResult<()> {
     Ok(())
 }
 
-/// Lowers one function, spec, or service body where `source` borrows from `p.program` (`'b`).
 pub(crate) fn lower_body_ref<'b>(
     p: &mut Lowering<'b>,
     inst_idx: usize,
@@ -3091,7 +3083,6 @@ pub(crate) fn lower_body_ref<'b>(
     Ok(())
 }
 
-/// Lowers one constant initializer body and returns its root Core [`ExprId`].
 pub(crate) fn lower_constant_body<'b>(
     p: &mut Lowering<'b>,
     const_idx: usize,
@@ -3162,7 +3153,6 @@ pub(crate) fn lower_constant_body<'b>(
     Ok(b.roots[0].unwrap_or(UNSET_EXPR))
 }
 
-/// Lowers one source function instance and reserves any attached promises.
 pub(crate) fn lower_function(p: &mut Lowering<'_>, inst_idx: usize) -> LowerResult<()> {
     let Some(func_id) = p.instances[inst_idx].source else {
         return Ok(());

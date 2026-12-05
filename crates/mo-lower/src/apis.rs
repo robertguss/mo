@@ -1,7 +1,3 @@
-//! HTTP `api` block lowering (OpenAPI 3.1.0, per-route handlers, dispatch, CORS, static file
-//! test dispatch, wire adapter, background jobs) and `ApiTest.send` / `ApiTest.run_job`
-//! (`src/lower/apis.c` parity).
-
 use mo_check::{
     ApiAuthMode, ApiJobReplyKind, ApiMethod, ApiParamKind, ApiReplyKind, CheckedApi, CheckedApiJob,
     CheckedApiMcp, CheckedApiMcpTool, CheckedApiMcpToolKind, CheckedApiParam, CheckedApiRoute,
@@ -690,7 +686,6 @@ fn invoke_route_handler(
     }
 }
 
-/// Iteratively binds route parameters from innermost handler call outward (zero recursion).
 fn bind_route_params(
     p: &mut Lowering<'_>,
     api: &CheckedApi,
@@ -1697,7 +1692,6 @@ fn builtin_openapi_fallback(
     let m404 = api_call(p, "not_found_response", Vec::new())?;
     let not_found_or_405 = p.expr_if(pmv, m405, m404)?;
 
-    // GET /docs
     let rm1 = p.expr_var(env.req_method.clone())?;
     let get1 = p.expr_text("GET")?;
     let docs_cond = text_eq(p, env.text_ty, rm1, get1)?;
@@ -1729,7 +1723,6 @@ fn builtin_openapi_fallback(
         ],
     })?;
 
-    // GET /openapi.json
     let call_oa = p.expr_call(env.openapi_fn_name.clone(), Vec::new())?;
     let oa_bytes = p.expr_prim(Prim::Text(CoreTextOp::Bytes), vec![call_oa])?;
     let text_src = p.types_overlay.builtin("Text");
@@ -1789,7 +1782,6 @@ fn dispatch_mcp_paths(
     for (mcp_idx, mcp) in api.mcps.iter().enumerate().rev() {
         let mcp_pat = p.expr_text(&mcp.path)?;
         let rp_m = p.expr_var(env.req_path.clone())?;
-        // Match the same literal path as the native transport's admission policy.
         let m_match = text_eq(p, env.text_ty, mcp_pat, rp_m)?;
         let mut margs = Vec::with_capacity(2 + env.cap_vars.len() + env.actor_vars.len());
         margs.push(p.expr_var(env.req_var.clone())?);
@@ -1876,8 +1868,6 @@ fn make_jump1(p: &mut Lowering<'_>, label: String, arg: ExprId) -> LowerResult<E
     })
 }
 
-/// Iteratively constructs the route-matching join chain for `route_range` (zero recursion),
-/// tail-calling `next_chunk_fn_name` when falling through or `builtin_openapi_fallback` at the end.
 fn build_route_chunk_chain(
     p: &mut Lowering<'_>,
     api: &CheckedApi,
@@ -2660,7 +2650,6 @@ fn emit_routes_fn(p: &mut Lowering<'_>, api: &CheckedApi) -> LowerResult<usize> 
     Ok(fn_idx)
 }
 
-/// Lowers every HTTP `api` block in the checked program.
 pub(crate) fn lower_apis(p: &mut Lowering<'_>) -> LowerResult<()> {
     let apis = p.program.apis.clone();
     for api in &apis {
@@ -3144,7 +3133,6 @@ pub(crate) fn lower_apitest_start(
     let json_ty = lower_type(p, json_src, None)?;
     let text_ty = builtin_ty(p, "Text")?;
 
-    // 0: send(req) -> Response
     let req_var = p.fresh()?;
     let req_param = p.make_param(req_var.clone(), req_ty)?;
     let dispatch_suffix = if has_static {
@@ -3174,7 +3162,6 @@ pub(crate) fn lower_apitest_start(
     }
     let send_lam = alloc_named_closure(p, caller_name, vec![req_param], send_body)?;
 
-    // 1: run_job(name, payload) -> Result(Unit, Text)
     let jname_var = p.fresh()?;
     let jpayload_var = p.fresh()?;
     let jname_param = p.make_param(jname_var.clone(), text_ty)?;
@@ -3194,12 +3181,10 @@ pub(crate) fn lower_apitest_start(
     let job_body = p.expr_call(job_callee, job_args)?;
     let job_lam = alloc_named_closure(p, caller_name, vec![jname_param, jpayload_param], job_body)?;
 
-    // 2: routes() -> List(RouteSpec)
     let routes_callee = p.concat_text(&mod_name, ".%api.routes", "")?;
     let routes_body = p.expr_call(routes_callee, Vec::new())?;
     let routes_lam = alloc_named_closure(p, caller_name, Vec::new(), routes_body)?;
 
-    // 3: openapi_json() -> Text
     let openapi_callee = p.concat_text(&mod_name, ".%api.openapi", "")?;
     let openapi_body = p.expr_call(openapi_callee, Vec::new())?;
     let openapi_lam = alloc_named_closure(p, caller_name, Vec::new(), openapi_body)?;

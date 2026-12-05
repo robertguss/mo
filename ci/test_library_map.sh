@@ -235,7 +235,9 @@ expect_refusal "$tree/$prims:5:" 'INT_ABS has no Core operation'
 good_tree
 sed 's/X(REM, "rem")//g' "$tree/crates/mo-def/defs/ops.def" >"$tree/replaced"
 mv "$tree/replaced" "$tree/crates/mo-def/defs/ops.def"
-expect_refusal "$tree/crates/mo-def/defs/opcodes.def:40:" 'REM_FLOAT has no Core operation'
+opcodes=crates/mo-def/defs/opcodes.def
+rem_float_line=$(awk '/^OPCODE\(REM_FLOAT,/ { print NR }' "$tree/$opcodes")
+expect_refusal "$tree/$opcodes:$rem_float_line:" 'REM_FLOAT has no Core operation'
 
 good_tree
 rm "$tree/$hostops"

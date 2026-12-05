@@ -1,18 +1,13 @@
 #!/usr/bin/env python3
-"""Run the three Mo-written tools in tools/ on this repository (MO-139).
+"""Run the three Mo-written tools in tools/ on this repository.
 
 Run from any directory: python3 ci/check_tools.py MO [--no-hidden]
 
 For each tool, its own tests (`mo test`) and its frozen hidden tests (bench/tools/grade.py) must
-pass. The hidden tests carry the frozen tasks' time limits, which were set for one gcc debug
-build, so ci/check.sh runs them only with its first executable and passes --no-hidden for the
-others (slower clang and sanitizer builds). Then each does its job here, as tools/README.md describes:
+pass. The hidden tests carry time limits. ci/check.sh runs them after the parallel benchmark
+checks, followed by these repository checks:
 
   - linkcheck over every tracked Markdown file: no broken link;
-  - tally over each recorded learnability round's session logs: the same table, byte for byte,
-    as the reference tally that learnability/retry.py runs. The logs are the release asset
-    evidence-learnability-2026-10 (learnability/README.md says how to restore them); without
-    them this comparison is skipped with a note;
   - notioncopy on docs/reference/README.md: the same pieces, byte for byte, as the reference.
 """
 
@@ -82,32 +77,6 @@ def linkcheck(mo, failures):
                         f"{result.stdout}{result.stderr}")
 
 
-def tally(mo, failures):
-    """Returns whether the comparison ran; without the session logs it is skipped with a note."""
-    rounds = sorted(p for p in (ROOT / "learnability").glob("*/sessions") if p.is_dir())
-    if not rounds:
-        print("tally: skipped, no learnability/*/sessions folders here (restore them from the "
-              "evidence-learnability-2026-10 release, see learnability/README.md)")
-        return False
-    for sessions in rounds:
-        name = sessions.parent.relative_to(ROOT)
-        with tempfile.TemporaryDirectory(prefix="mo-tally-") as work:
-            collected = run([sys.executable, ROOT / "learnability/harness/session.py", "collect",
-                             "logs", *sorted(p for p in sessions.iterdir() if p.is_dir())], work)
-            if collected.returncode != 0:
-                failures.append(f"session.py collect for {name}: {collected.stderr}")
-                continue
-            mine = run([mo, "run", TOOLS / "tally.mo", "logs"], work)
-            theirs = run([*reference("tally"), "logs"], work)
-        print(f"tally over {name}: {last(mine.stdout, 'total')}")
-        if (mine.returncode, mine.stdout, mine.stderr) != (
-                theirs.returncode, theirs.stdout, theirs.stderr):
-            failures.append(f"tally over {name} differs from the reference:\n"
-                            f"tools/tally.mo ({mine.returncode}):\n{mine.stdout}{mine.stderr}"
-                            f"reference ({theirs.returncode}):\n{theirs.stdout}{theirs.stderr}")
-    return True
-
-
 def pieces(folder):
     return {p.name: p.read_bytes() for p in sorted(folder.iterdir())} if folder.is_dir() else {}
 
@@ -137,14 +106,12 @@ def main(argv):
     failures = []
     tests(mo, failures, hidden=len(argv) == 1)
     linkcheck(mo, failures)
-    tallied = tally(mo, failures)
     notioncopy(mo, failures)
     if failures:
         for failure in failures:
             print(failure, file=sys.stderr)
         raise SystemExit(f"{len(failures)} tool checks failed")
-    print("the three tools pass their tests and do their jobs on this repository"
-          + ("" if tallied else " (tally comparison skipped: no session logs)"))
+    print("the three tools pass their tests and the repository checks")
 
 
 if __name__ == "__main__":

@@ -1,13 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Unified pure-Rust `mo` CLI library and binary (`crates/mo-cli`).
-//!
-//! Connects the Phase 2 pure-Rust front end (`mo-base`, `mo-syntax`, `mo-check`,
-//! `mo-lower`, `mo-core`), Slice 3A pure-Rust codegen (`mo-codegen`, `mo-bytecode`),
-//! and Phase 1 pure-Rust runtime (`mo-def`, `mo-heap`, `mo-prim`, `mo-host`, `mo-vm`)
-//! into a standalone `mo` executable while exposing a clean library surface for
-//! Slices 3C (`mo-test`), 3D (`mo-service`), and 3E (`mo-upgrade`).
-
 mod analysis;
 pub mod anchors;
 pub mod build_cmd;

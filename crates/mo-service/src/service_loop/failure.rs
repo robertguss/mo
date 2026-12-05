@@ -1,5 +1,3 @@
-//! Failure context formatting and failure record construction (`src/vm/service-failure.c` parity).
-
 use std::fmt::Write as _;
 
 use mo_bytecode::{BytecodeFile, NO_INDEX};
@@ -11,8 +9,6 @@ use mo_vm::{Defect, Limits};
 
 use crate::binary::failure::{FailureContextStatus, FailureRecord, write_failure_record};
 
-/// Formats defect stack frames and local variables into a bounded UTF-8 context string
-/// (`src/vm/service-failure.c:mo_service_context`).
 #[must_use]
 pub fn format_failure_context(
     _file: &BytecodeFile,
@@ -71,8 +67,6 @@ pub fn format_failure_context(
     (status, out)
 }
 
-/// Builds the canonical failure kind key string used for deduplication and retention
-/// (`src/vm/service-failure.c:227-238` parity, bounded to `MO_LIMIT_FAILURE_KIND_BYTES`).
 #[must_use]
 #[expect(
     clippy::too_many_arguments,
@@ -104,41 +98,24 @@ pub fn build_failure_kind(
     raw[..cut].to_string()
 }
 
-/// Parameters needed to construct a binary v1 failure message payload.
 pub struct FailureBuildParams<'a> {
-    /// Service sequence number at which the failure occurred.
     pub sequence: u64,
-    /// Arrival timestamp in microseconds since epoch.
     pub arrival: i64,
-    /// `true` for a timer tick, `false` for a tool call.
     pub timer: bool,
-    /// Tool or timer index.
     pub handler: u32,
-    /// Tool or timer name.
     pub name: &'a str,
-    /// Whether the tool is read-only.
     pub read_only: bool,
-    /// Encoded `MOSV\x01` arguments (empty for timers).
     pub arguments: Vec<Vec<u8>>,
-    /// Failure class (`0` = defect, `1` = limit, `2` = bug, `3` = save).
     pub class: u8,
-    /// Failure defect details.
     pub defect: &'a Defect,
-    /// Service image key (`program_checksum ^ ((service as u64) << 32)`).
     pub image_key: u64,
-    /// Configured VM limits.
     pub limits: Limits,
-    /// 32-byte runtime identity digest.
     pub build_digest: [u8; 32],
-    /// Build label string.
     pub build_label: &'a str,
-    /// 32-byte state schema SHA-256 digest.
     pub schema_digest: [u8; 32],
-    /// Bytecode file for stack frame symbolication.
     pub file: &'a BytecodeFile,
 }
 
-/// Builds `(kind_string, encoded_v1_payload_bytes)` ready to pass to `ServiceStore::capture_failure`.
 #[must_use]
 pub fn build_failure_payload(params: FailureBuildParams<'_>) -> Option<(String, Vec<u8>)> {
     let (reason, limit, limit_value) = if params.class == 1 {
@@ -179,7 +156,7 @@ pub fn build_failure_payload(params: FailureBuildParams<'_>) -> Option<(String, 
     let (context_status, context) = format_failure_context(params.file, params.defect);
 
     let rec = FailureRecord {
-        id: 0, // Store assigns id and patches FAILURE_ID_OFFSET atomically.
+        id: 0,
         sequence: params.sequence,
         arrival: params.arrival,
         timer: params.timer,

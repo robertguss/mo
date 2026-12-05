@@ -9,7 +9,6 @@ use mo_def::limits::{
 };
 use sha2::{Digest, Sha256};
 
-/// Strict `MAJOR.MINOR.PATCH` semantic version used by MVS resolution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SemVer {
     pub major: u64,
@@ -18,7 +17,6 @@ pub struct SemVer {
 }
 
 impl SemVer {
-    /// Parses a strict `X.Y.Z` semantic version without leading `v` or pre-release tags.
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         let mut parts = raw.split('.');
@@ -35,7 +33,6 @@ impl SemVer {
         })
     }
 
-    /// Compatibility stream key: `(0, Some(minor))` pre-1.0 and `(major, None)` for `>= 1.0`.
     #[must_use]
     pub const fn stream_key(self) -> (u64, Option<u64>) {
         if self.major == 0 {
@@ -45,7 +42,6 @@ impl SemVer {
         }
     }
 
-    /// Returns whether two versions belong to the same SemVer compatibility stream.
     #[must_use]
     pub fn compatible_with(self, other: Self) -> bool {
         self.stream_key() == other.stream_key()
@@ -68,7 +64,6 @@ fn parse_semver_part(part: &str) -> Option<u64> {
     part.parse().ok()
 }
 
-/// How a git dependency in `mo.toml` selects its source revision.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum GitSelector {
     Rev(String),
@@ -106,7 +101,6 @@ pub struct LockEntry {
 pub const VENDOR_FOLDER: &str = ".mo/deps";
 pub const LOCK_FILE: &str = "mo.lock";
 
-/// Finds the lock row that satisfies a manifest's selector.
 pub fn select_lock<'a>(
     lock: &'a [LockEntry],
     git: &str,
@@ -140,14 +134,11 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Normalizes a `mo.toml` dependency key to canonical lowercase kebab-case (`lib_pkg` -> `lib-pkg`).
 #[must_use]
 pub fn normalize_dep_key(key: &str) -> String {
     key.replace('_', "-").to_ascii_lowercase()
 }
 
-/// Converts a kebab-case / snake_case package or dependency name into a valid `CapCase` prefix
-/// (`arvo` -> `Arvo`, `pkg-a` -> `PkgA`, `lib_pkg` -> `LibPkg`).
 #[must_use]
 pub fn kebab_to_cap_case(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -189,7 +180,6 @@ pub fn git_rev_allowed(rev: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
 }
 
-/// Validates an optional `subdir` relative path within a git repository.
 #[must_use]
 pub fn git_subdir_allowed(subdir: &str) -> bool {
     !subdir.is_empty()
@@ -208,7 +198,6 @@ pub fn git_subdir_allowed(subdir: &str) -> bool {
         })
 }
 
-/// Returns candidate git tag names in resolution priority order for `(subdir, ver)`.
 #[must_use]
 pub fn subdir_rel_tags(subdir: Option<&str>, ver: SemVer) -> Vec<String> {
     let mut tags = Vec::with_capacity(4);
@@ -377,7 +366,6 @@ fn parse_lock_table(table: &str) -> Option<Vec<(String, String)>> {
     }
 }
 
-/// Parses `mo.lock` content from a UTF-8 string.
 #[must_use]
 pub fn read_lock_str(text: &str) -> Option<Vec<LockEntry>> {
     if text.len() as u64 > MO_LIMIT_LOCK_SIZE {

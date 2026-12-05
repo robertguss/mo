@@ -1,6 +1,3 @@
-//! Terminal-safe and NDJSON renderers for diagnostics, runtime defects, and test
-//! inventory/results (`src/tools/render.c` parity).
-
 use std::io::Write;
 
 use mo_base::{
@@ -25,7 +22,6 @@ fn write_all_and_flush(stream: &mut dyn Write, data: &[u8]) -> bool {
     stream.write_all(data).is_ok() && stream.flush().is_ok()
 }
 
-/// Writes the leading NDJSON version record (`src/tools/render.c:mo_write_version`).
 #[must_use]
 pub fn write_version(output: &mut dyn Write, command: Command) -> bool {
     let Some(name) = command.json_name() else {
@@ -35,8 +31,6 @@ pub fn write_version(output: &mut dyn Write, command: Command) -> bool {
     write_all_and_flush(output, &bytes)
 }
 
-/// Writes a standalone `mo run` runtime defect report to `errors`
-/// (`src/tools/render.c:mo_write_defect`).
 #[must_use]
 pub fn write_defect(errors: &mut dyn Write, file: Option<&BytecodeFile>, defect: &Defect) -> bool {
     let encoding = detect_terminal_encoding();
@@ -72,8 +66,6 @@ pub fn write_defect(errors: &mut dyn Write, file: Option<&BytecodeFile>, defect:
     }
 }
 
-/// Sorts and writes diagnostics (and optional `mo test` totals) in text or NDJSON format,
-/// returning the process exit status (`src/tools/render.c:mo_write_diagnostics`).
 #[must_use]
 pub fn write_diagnostics(
     output: &mut dyn Write,

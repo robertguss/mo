@@ -1,10 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Pillar 1 integration tests for `mo serve` (`api` blocks):
-//! 1. Shared persistent multi-worker live `actor`s + actor access inside scheduled `job`s.
-//! 2. OS-polled low-latency accept loop & non-starving HTTP/1.1 keep-alive parking.
-//! 3. Per-worker SQLite connection pooling with automatic uncommitted-transaction rollback.
-
 #[cfg(all(unix, test))]
 mod unix_tests {
     use std::error::Error;
@@ -234,7 +229,6 @@ end
 
         let (port, _guard) = start_api_server("actors", src, 4)?;
 
-        // Sequential HTTP requests across workers must preserve and increment actor state.
         let (st1, b1) = http_request(port, "POST", "/inc", Some("{}"))?;
         let (st2, b2) = http_request(port, "POST", "/inc", Some("{}"))?;
         let (st3, b3) = http_request(port, "POST", "/inc", Some("{}"))?;
@@ -242,7 +236,6 @@ end
         assert_eq!((st2, b2.as_str()), (200, "\"2\""));
         assert_eq!((st3, b3.as_str()), (200, "\"3\""));
 
-        // Concurrent requests across 4 worker threads must not lose increments.
         let mut threads = Vec::new();
         for _ in 0..4 {
             threads.push(std::thread::spawn(move || -> Result<(), String> {
@@ -260,7 +253,6 @@ end
             th.join().map_err(|_| "worker test thread panicked")??;
         }
 
-        // Scheduled background job (`every 1.second`) must also update the shared actor cleanly.
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut saw_job = false;
         while Instant::now() < deadline {
@@ -305,7 +297,6 @@ fn main() : Int
 end
 "##;
 
-        // Only 2 workers, yet we park 6 simultaneous idle keep-alive sockets (`3x` worker count).
         let (port, _guard) = start_api_server("keepalive", src, 2)?;
 
         let mut parked = Vec::new();
@@ -326,8 +317,6 @@ end
             parked.push(reader);
         }
 
-        // Fresh connections must not block behind the 6 idle keep-alive tabs, and must not pay
-        // a 20ms accept sleep floor per connection.
         let t0 = Instant::now();
         for _ in 0..10 {
             let (st, body) = http_request(port, "GET", "/ping", None)?;
@@ -339,7 +328,6 @@ end
             "10 fresh requests with 6 parked keep-alives took too long: {elapsed:?}"
         );
 
-        // Sending a second request over one of the parked idle keep-alive sockets wakes immediately.
         let r0 = &mut parked[0];
         r0.get_mut().write_all(
             format!("GET /ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")
@@ -423,13 +411,11 @@ fn main() : Int
 end
 "##;
 
-        // 1 worker guarantees every request hits the exact same SqlitePool connection.
         let (port, _guard) = start_api_server("sqlite_pool", src, 1)?;
 
         let (st_init, b_init) = http_request(port, "POST", "/init", Some("{}"))?;
         assert_eq!((st_init, b_init.as_str()), (200, "\"ok\""));
 
-        // Abort mid-transaction twice, interleaving with normal commits.
         let (st_abort1, _) = http_request(port, "POST", "/abort", Some("{}"))?;
         assert_eq!(st_abort1, 500);
 

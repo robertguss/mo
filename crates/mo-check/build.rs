@@ -36,8 +36,6 @@ fn run() -> BuildResult<()> {
         println!("cargo:rerun-if-changed={}", dir.display());
     }
 
-    // Sort by relative path bytes to match `Makefile`'s `$(sort $(wildcard lib/*.mo lib/*/*.mo))`
-    // and `ci/embed_library.py` exactly.
     files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     for (_, abs) in &files {
         println!("cargo:rerun-if-changed={}", abs.display());

@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Durable Mo service runtime, SQLite store, MCP/HTTP protocol server, operator views,
-//! immutable export/fetch, offline history, live upgrades, and multi-worker `api` server.
-
 #[cfg(unix)]
 pub(crate) mod api_admin;
 pub mod api_server;
@@ -48,7 +45,6 @@ fn format_utc_rfc3339_now() -> String {
     let hour = rem / 3600;
     let min = (rem % 3600) / 60;
     let sec = rem % 60;
-    // Howard Hinnant civil-from-days (1970-01-01 = day 0).
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -64,9 +60,6 @@ fn format_utc_rfc3339_now() -> String {
     format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
-/// Atomically writes a server readiness JSON file (`url`, `port`, `pid`, `data_dir`, `started_at`)
-/// via a sibling exclusive temporary file (`create_new`, refusing symlinks) + `sync_all` + `rename`
-/// after the HTTP listener is bound.
 pub fn write_ready_file(
     ready_path: &Path,
     url: &str,
@@ -118,12 +111,10 @@ fn publish_ready_file(ready_path: &Path, tmp_path: &Path, json: &[u8]) -> Result
     Ok(())
 }
 
-/// Removes a stale readiness file after server bind if present, ignoring `NotFound`.
 pub fn clear_ready_file(ready_path: &Path) {
     let _ = fs::remove_file(ready_path);
 }
 
-/// RAII guard removing a readiness file on clean server exit.
 pub struct ReadyFileGuard<'a>(pub Option<&'a Path>);
 
 impl Drop for ReadyFileGuard<'_> {
@@ -156,7 +147,6 @@ mod ready_file_tests {
     }
 }
 
-/// Extracts a concise human-readable message from a caught panic payload.
 pub(crate) fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_string()
@@ -167,8 +157,6 @@ pub(crate) fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {
     }
 }
 
-/// Runs `proc.call_with_budget` inside `catch_unwind` so an unexpected panic in a handler
-/// cannot bring down the worker thread or `mo serve` process.
 pub(crate) fn call_with_budget_isolated(
     proc: &mut Process<'_>,
     fn_idx: u32,

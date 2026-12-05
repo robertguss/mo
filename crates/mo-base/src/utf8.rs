@@ -1,12 +1,3 @@
-//! Strict UTF-8 scalar decoding matching `src/base/utf8.h`, `src/base/diag.c`,
-//! and `src/tools/render.c`.
-
-/// Decodes one UTF-8 scalar at the start of `bytes`.
-///
-/// A valid scalar returns `(Some(ch), 1..=4)`.
-/// An invalid leading or continuation byte sequence consumes exactly 1 byte
-/// and returns `(None, 1)`.
-/// An empty slice returns `(None, 0)`.
 #[must_use]
 pub fn decode_scalar(bytes: &[u8]) -> (Option<char>, usize) {
     let Some(&first) = bytes.first() else {
@@ -42,7 +33,6 @@ pub fn decode_scalar(bytes: &[u8]) -> (Option<char>, usize) {
     }
 }
 
-/// Returns whether `bytes` is strictly valid UTF-8.
 #[must_use]
 pub fn is_valid_utf8(bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes).is_ok()

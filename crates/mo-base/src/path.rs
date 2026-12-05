@@ -1,12 +1,9 @@
-//! CapCase module name to kebab-case file path conversion (`src/base/path.c` parity).
-
 use std::fmt;
 use std::path::Path;
 
 use mo_def::limits::MO_LIMIT_PATH_SIZE;
 use thiserror::Error;
 
-/// Validated relative `.mo` file path derived from a Mo module name.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ModulePath(String);
 
@@ -40,7 +37,6 @@ impl fmt::Display for ModulePath {
     }
 }
 
-/// Errors produced when converting a module name to a file path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum ModulePathError {
     #[error("module name is empty")]
@@ -51,10 +47,6 @@ pub enum ModulePathError {
     TooLong,
 }
 
-/// Converts a dotted CapCase Mo module name (e.g. `HttpServer.UTF8`) to its
-/// relative kebab-case file path (e.g. `http-server/utf8.mo`).
-///
-/// Matches `src/base/path.c:mo_module_path` and `tests/module_paths.tsv` exactly.
 pub fn module_path(name: &[u8]) -> Result<ModulePath, ModulePathError> {
     let limit = MO_LIMIT_PATH_SIZE as usize;
     if name.is_empty() {

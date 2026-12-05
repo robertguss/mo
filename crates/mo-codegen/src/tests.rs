@@ -129,7 +129,6 @@ fn all_core_fixtures_compile_deterministically_and_verify() {
 
 #[test]
 fn borrow_inference_and_perceus_reuse_verify_and_execute() {
-    // Recursive binary tree/list mapping exercises Perceus RESET + REUSE + borrow inference.
     let src = r#"(core 0.13
   (Program
     ((DataDecl "Node"
@@ -174,17 +173,14 @@ fn borrow_inference_and_perceus_reuse_verify_and_execute() {
     assert_eq!(val.as_int(), 43);
 
     let file = load_bytecode(&bc).expect("load");
-    // `head_or` only reads `xs` without tail-passing owned fields -> Borrowed!
     assert_eq!(
         file.functions[0].parameters[0].ownership,
         ParamOwnership::Borrowed
     );
-    // `sum` tail-calls itself with owned `CASE_FIELD` `t` -> reverse tail-call dependency makes `xs` Owned!
     assert_eq!(
         file.functions[1].parameters[0].ownership,
         ParamOwnership::Owned
     );
-    // `inc` consumes and reconstructs `Cons` -> Owned + RESET + REUSE!
     let inc_fn = &file.functions[2];
     assert_eq!(inc_fn.parameters[0].ownership, ParamOwnership::Owned);
     let mut has_reset = false;
@@ -243,7 +239,6 @@ fn bigint_karatsuba_matches_known_values() {
     assert_eq!(sign, BigIntSign::Zero);
     assert!(mag.is_empty());
 
-    // 2^128 = 340282366920938463463374607431768211456 -> 16 zero bytes + 0x01
     let two_128 = CoreInteger::parse_decimal("340282366920938463463374607431768211456").unwrap();
     let (sign, mag) = convert_bigint(&two_128, &mut work).unwrap();
     assert_eq!(sign, BigIntSign::Positive);
@@ -251,7 +246,6 @@ fn bigint_karatsuba_matches_known_values() {
     expected.push(1);
     assert_eq!(mag, expected);
 
-    // Negative large value: -10^40
     let mut s = String::from("-1");
     for _ in 0..40 {
         s.push('0');
@@ -259,7 +253,6 @@ fn bigint_karatsuba_matches_known_values() {
     let neg = CoreInteger::parse_decimal(&s).unwrap();
     let (sign, mag) = convert_bigint(&neg, &mut work).unwrap();
     assert_eq!(sign, BigIntSign::Negative);
-    // Verify magnitude mod 2^64 via exact big math check (10^40 = 2^40 * 5^40 -> lowest 5 bytes zero!)
     assert_eq!(&mag[0..5], &[0, 0, 0, 0, 0]);
     assert_ne!(mag[5], 0);
 }
@@ -435,17 +428,11 @@ fn service_descriptor_and_shapes_compile_and_verify() {
 
 #[test]
 fn register_limit_reports_e1013() {
-    // 65,540 list literal elements evaluated before a branch in the last element keep
-    // > 65,535 registers live across a basic-block boundary -> E1013.
     let mut arena2 = CoreArena::new();
     let ti = arena2.alloc_ty(Ty::Int);
     let l1 = arena2.alloc_expr(Expr::Lit(Lit::Int(CoreInteger::from_i64(1))));
     let lb = arena2.alloc_expr(Expr::Lit(Lit::Bool(true)));
     let l0 = arena2.alloc_expr(Expr::Lit(Lit::Int(CoreInteger::zero())));
-    // Construct a balanced tree of depth 16 of Int additions with a branch in the middle?
-    // Even simpler: 320 `Let`s of `(Int, Int, ...)` where each tuple has 210 elements? No, each tuple is 1 register!
-    // Use a flat `Prim::List { op: ListOp::Lit(65540) }` — every element is evaluated before the list is constructed,
-    // and insert an `If` in the final element so all 65,539 preceding element registers cross a basic block boundary!
     let mut elems = Vec::with_capacity(65_540);
     for _ in 0..65_539 {
         elems.push(l1);
@@ -502,8 +489,6 @@ fn register_limit_reports_e1013() {
 
 #[test]
 fn deterministic_fuzz_core_to_vm_never_panics_or_fails_verify() {
-    // Deterministic PRNG generating 64 varied Core programs with branches, lets, tuples,
-    // choices, lists, closures, and joins — every one must compile, verify, round-trip, and run!
     let mut seed: u64 = 0x517c_c1b7_2722_0a95;
     let mut next_u64 = || {
         seed ^= seed << 13;
@@ -683,7 +668,6 @@ fn codegen_internal_error_codes_and_entry_refusal() {
         MO_LIMIT_STRING_SIZE,
     };
 
-    // E1200 (CodegenEntry): two distinct Core functions whose runtime names collide.
     let src = r#"(core 0.13 (Program () ((FunDecl "a.b" () (int) (lit (int 1)) "M" (function) 0) (FunDecl "b" () (int) (lit (int 2)) "M.a" (function) 0)) () "a.b" (noSource)))"#;
     let mut diags = DiagBag::new();
     let parsed = parse_program(src.as_bytes(), &mut diags).expect("core parses");
@@ -701,7 +685,6 @@ fn codegen_internal_error_codes_and_entry_refusal() {
     let mut simple_diags = DiagBag::new();
     let simple = parse_program(simple_src.as_bytes(), &mut simple_diags).expect("simple parses");
 
-    // E1014 (FunctionTooLong): instruction count hits MO_LIMIT_FUNCTION_INSTRUCTIONS.
     {
         let mut c = crate::compiler::Compiler::new(&simple.arena, &simple.value, None);
         assert!(c.declarations());
@@ -710,7 +693,6 @@ fn codegen_internal_error_codes_and_entry_refusal() {
         assert_eq!(c.error.map(|e| e.0), Some(ErrorCode::FunctionTooLong));
     }
 
-    // E1015 (BytecodeTooBig): string exceeding MO_LIMIT_STRING_SIZE.
     {
         let mut c = crate::compiler::Compiler::new(&simple.arena, &simple.value, None);
         let huge = "a".repeat(MO_LIMIT_STRING_SIZE as usize + 1);
@@ -718,7 +700,6 @@ fn codegen_internal_error_codes_and_entry_refusal() {
         assert_eq!(c.error.map(|e| e.0), Some(ErrorCode::BytecodeTooBig));
     }
 
-    // E1055 (CodegenUnsupported): staged unsupported refusal through Compiler::fail_unsupported.
     {
         let mut c = crate::compiler::Compiler::new(&simple.arena, &simple.value, None);
         assert!(!c.fail_unsupported("unsupported Core primitive"));
@@ -728,7 +709,6 @@ fn codegen_internal_error_codes_and_entry_refusal() {
         );
     }
 
-    // E1056 (CodegenMemory): ownership slot limit exhausted during real body preparation.
     {
         let mut c = crate::compiler::Compiler::new(&simple.arena, &simple.value, None);
         c.ownership_slot_limit = 0;
@@ -738,7 +718,6 @@ fn codegen_internal_error_codes_and_entry_refusal() {
         assert_eq!(c.error.map(|e| e.0), Some(ErrorCode::CodegenMemory));
     }
 
-    // E1057 (CodegenInvalid): invalid service descriptor (start index out of range).
     {
         let bad_services = Services {
             items: vec![Service {
@@ -769,7 +748,6 @@ fn codegen_internal_error_codes_and_entry_refusal() {
         );
     }
 
-    // E1201 (CodegenRepresentation): Map with non-Eq/Hash function key violates representation contract.
     {
         let bad_map = r#"(core 0.13 (Program () ((FunDecl "entry" (("f" (fn () (int)))) (map (fn () (int)) (int)) (prim (map (fn () (int)) (int) (lit 0)) ()) "M" (function) 0)) () "entry" (noSource)))"#;
         let mut m_diags = DiagBag::new();
@@ -786,7 +764,6 @@ fn codegen_internal_error_codes_and_entry_refusal() {
         );
     }
 
-    // E1202 (CodegenBigintWork): BigInt conversion hits MO_LIMIT_CODEGEN_BIGINT_WORK.
     {
         let mut c = crate::compiler::Compiler::new(&simple.arena, &simple.value, None);
         c.bigint_work = MO_LIMIT_CODEGEN_BIGINT_WORK as usize;
@@ -798,7 +775,6 @@ fn codegen_internal_error_codes_and_entry_refusal() {
         assert_eq!(c.error.map(|e| e.0), Some(ErrorCode::CodegenBigintWork));
     }
 
-    // E1203 (CodegenLiveWork): backward liveness work exceeds MO_LIMIT_CODEGEN_LIVE_WORK.
     {
         let mut c = crate::compiler::Compiler::new(&simple.arena, &simple.value, None);
         assert!(c.declarations());
@@ -806,7 +782,6 @@ fn codegen_internal_error_codes_and_entry_refusal() {
         assert_eq!(c.error.map(|e| e.0), Some(ErrorCode::CodegenLiveWork));
     }
 
-    // E1204 (CodegenRegisterWork): register allocator work exceeds its budget on real bytecode.
     {
         let mut c_diags = DiagBag::new();
         let wire = compile(&simple.arena, &simple.value, &mut c_diags).expect("simple compiles");

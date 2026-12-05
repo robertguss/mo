@@ -1,5 +1,3 @@
-## Confined subprocess execution (`Command`): explicit working-folder and program-basename
-## attenuation, bounded output and deadlines, and deterministic `Command.fake` exchanges for tests.
 module Command
 expose Output(..),
 Chunk(..),
@@ -53,7 +51,6 @@ enum CommandError
   SpawnFailed(reason: Text)
 end
 
-## A command specification at the root folder (`""`) for `Command.replies`.
 fn spec(program: Text, args: List(Text)) : Spec
   examples
     spec("mo", ["test", "main.mo"]) ==
@@ -68,7 +65,6 @@ fn normalize_cwd(folder: Text) : Text
   if trimmed == ".": "" else: trimmed
 end
 
-## Narrows a `Spec` to run inside a relative subfolder (matching `cmd.within(folder)`).
 fn in_folder(s: Spec, folder: Text) : Spec
   examples
     spec("git", ["status"]).in_folder("repo") ==
@@ -88,7 +84,6 @@ fn in_folder(s: Spec, folder: Text) : Spec
   Spec(cwd: next_cwd, program: s.program, args: s.args, stdin: s.stdin)
 end
 
-## Builds an `Output` with exit status, stdout, and stderr.
 fn output(status: Int, stdout: Text, stderr: Text) : Output
   examples
     output(1, "", "error\n").status == 1
@@ -97,7 +92,6 @@ fn output(status: Int, stdout: Text, stderr: Text) : Output
   Output(status: status, stdout: stdout, stderr: stderr)
 end
 
-## Builds a zero-exit `Output` with `stdout` and empty `stderr`.
 fn ok_output(stdout: Text) : Output
   examples
     ok_output("ok\n") == Output(status: 0, stdout: "ok\n", stderr: "")
@@ -106,7 +100,6 @@ fn ok_output(stdout: Text) : Output
   Output(status: 0, stdout: stdout, stderr: "")
 end
 
-## True when the command exited with status 0.
 fn ok?(out: Output) : Bool
   examples
     ok_output("pass").ok?
@@ -137,8 +130,6 @@ fn encode_output(out: Output) : Bytes
   Bytes.join(["#{out.status}:#{out_b.size}:#{err_b.size}\n".bytes, out_b, err_b])
 end
 
-## Encodes expected `(Spec, Output)` exchanges into the `Map(Bytes, Bytes)` table `Command.fake`
-## reads in tests, examples, and promises.
 fn replies(exchanges: List((Spec, Output))) : Map(Bytes, Bytes)
   examples
     replies([(spec("mo", ["check", "main.mo"]), ok_output(""))]).size == 1
@@ -211,9 +202,6 @@ fn close_stdin(proc: Command.Process) : Result(Unit, CommandError)
   proc.close_stdin_raw.map_error(fn(reason) parse_error(reason) end)
 end
 
-## Runs `program` with `args` inside `command`'s confined folder, returning `Output` or a
-## structured `CommandError` if containment, program allowlist, UTF-8, output limit, or `within`
-## deadline refuses it.
 fn run(command: Command, program: Text, args: List(Text), within: Duration) : Result(
   Output,
   CommandError
@@ -241,8 +229,6 @@ fn decode_output(result: Result((Int, Bytes, Bytes), Text)) : Result(Output, Com
   end
 end
 
-## Spawns `program` with `args` inside `command`'s confined folder as a supervised background
-## `Command.Process` handle. Dropping a live handle kills and reaps the child automatically.
 fn spawn(command: Command, program: Text, args: List(Text)) : Result(Command.Process, CommandError)
   case command.spawn_raw(program, args)
     Error(raw): Error(parse_error(raw))
@@ -250,7 +236,6 @@ fn spawn(command: Command, program: Text, args: List(Text)) : Result(Command.Pro
   end
 end
 
-## Terminates `proc`'s process group and reaps the child process.
 fn kill(proc: Command.Process) : Result(Unit, CommandError)
   case proc.kill_raw
     Error(raw): Error(parse_error(raw))
@@ -258,8 +243,6 @@ fn kill(proc: Command.Process) : Result(Unit, CommandError)
   end
 end
 
-## Waits up to `within` for `proc` to exit and returns its decoded `Output` (or `TimedOut` after
-## killing and reaping the child if `within` expires first).
 fn wait(proc: Command.Process, within: Duration) : Result(Output, CommandError)
   case proc.wait_raw(within)
     Error(raw): Error(parse_error(raw))

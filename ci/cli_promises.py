@@ -731,7 +731,7 @@ def hidden_promises(binary):
     with tempfile.TemporaryDirectory(prefix='mo-hidden-chain-') as directory:
         answer = pathlib.Path(directory) / 'answers/job-queue.mo'
         answer.parent.mkdir()
-        answer.write_bytes((root / 'learnability/final/gpt-6.1-sol/job-queue.mo').read_bytes())
+        answer.write_bytes((root / 'tests/fixtures/job-queue.mo').read_bytes())
         for only in ([], ['--only', 'Answers.JobQueue.acknowledge.promise.1'],
                      ['--only', 'Answers.JobQueue.fail.promise.1']):
             items = records(run(binary, ['test', '--json', *only, str(answer)], 0), 'test')

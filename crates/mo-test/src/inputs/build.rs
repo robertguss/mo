@@ -1,5 +1,3 @@
-//! Iterative value tree builder, copier, and editor (`src/tools/inputs-build.c`).
-
 use std::collections::VecDeque;
 
 use mo_bytecode::{NO_INDEX, TypeKind};

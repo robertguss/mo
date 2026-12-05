@@ -30,8 +30,6 @@ use crate::files_common::{FileProblem, FileStatus, find_case_tag, normalize_path
 #[cfg(unix)]
 use crate::real_files::{PathMode, ResolverState, dir_fd_path, resolve};
 
-/// Serializes real-file open + initial WAL-index recovery and final close so concurrent
-/// threads never race WAL header initialization (matching `src/host/sqlite.c:sqlite_open_mutex`).
 static SQLITE_OPEN_MUTEX: Mutex<()> = Mutex::new(());
 
 #[cfg(unix)]
@@ -129,21 +127,17 @@ impl Drop for SqlitePoolInner {
     }
 }
 
-/// Per-worker reusable SQLite connection pool bounded by `MO_LIMIT_OPEN_DATABASES`.
-/// Rolled-back cleanly on request end if a handler drops a handle mid-transaction.
 #[cfg(unix)]
 #[derive(Clone, Default)]
 pub struct SqlitePool(Rc<RefCell<SqlitePoolInner>>);
 
 #[cfg(unix)]
 impl SqlitePool {
-    /// Creates an empty per-worker SQLite connection pool.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Closes all cached connections cleanly under `SQLITE_OPEN_MUTEX`.
     pub fn clear(&self) {
         let mut inner = self.0.borrow_mut();
         if !inner.entries.is_empty() {
@@ -282,10 +276,6 @@ impl DatabaseCap {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Error & Result helpers
-// ---------------------------------------------------------------------------
-
 fn find_record_field(types: &TypeTable, record_ty: u32, name: &str) -> usize {
     let t = types.get(record_ty);
     debug_assert_eq!(t.kind, TypeKind::Record);
@@ -415,14 +405,7 @@ fn sqlite_err_message(err: &rusqlite::Error) -> String {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Connection configuration, WAL initialization, path confinement
-// ---------------------------------------------------------------------------
-
 fn configure_connection(conn: &Connection) -> Result<(), rusqlite::Error> {
-    // Defense-in-depth SQLite connection limits (`src/host/sqlite.c`).
-    // Bundled rusqlite compiles without the `load_extension` feature (SQLITE_OMIT_LOAD_EXTENSION)
-    // and `eval_authorizer` also explicitly denies `load_extension(...)` and user `ATTACH`.
     let _ = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, true);
     let _ = conn.set_limit(
         Limit::SQLITE_LIMIT_SQL_LENGTH,
@@ -436,7 +419,6 @@ fn configure_connection(conn: &Connection) -> Result<(), rusqlite::Error> {
         Limit::SQLITE_LIMIT_LENGTH,
         i32::try_from(MO_LIMIT_VALUE_BYTES).unwrap_or(i32::MAX),
     );
-    // Allow 1 internal attach slot for `VACUUM` while `eval_authorizer` blocks all user `ATTACH`.
     let _ = conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 1);
     conn.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA foreign_keys = ON;")
 }
@@ -539,10 +521,6 @@ fn paths_overlap(a: &str, b: &str) -> bool {
     }
 }
 
-// ---------------------------------------------------------------------------
-// SQL lexical helpers & authorizer (exact port of src/host/sqlite.c)
-// ---------------------------------------------------------------------------
-
 fn skip_sql_ws_comments(bytes: &[u8]) -> &[u8] {
     let mut i = 0usize;
     let len = bytes.len();
@@ -619,8 +597,6 @@ fn sql_is_vacuum_into(sql: &str) -> bool {
     false
 }
 
-/// Checks if a SQL string contains anything after the first top-level semicolon
-/// besides whitespace and comments (catching `SELECT 1;;` as well as `SELECT 1; SELECT 2`).
 fn has_trailing_tokens_after_first_stmt(sql: &str) -> bool {
     let b = sql.as_bytes();
     let mut i = 0usize;
@@ -665,10 +641,6 @@ fn has_trailing_tokens_after_first_stmt(sql: &str) -> bool {
                 }
             }
             b';' => {
-                // Note: CREATE TRIGGER ... BEGIN ...; END; has embedded semicolons;
-                // only treat a semicolon as statement terminator when not inside BEGIN..END.
-                // However, let's defer trigger multi-semicolon handling to rusqlite::prepare
-                // if `BEGIN` appeared before this semicolon.
                 let prefix = &b[..i];
                 if contains_trigger_keyword(prefix) {
                     i += 1;
@@ -816,10 +788,6 @@ impl Drop for ClearAuthorizerGuard<'_> {
             .authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
     }
 }
-
-// ---------------------------------------------------------------------------
-// Capability construction & open
-// ---------------------------------------------------------------------------
 
 #[cfg(unix)]
 pub(crate) fn make_real_sqlite(
@@ -1266,10 +1234,6 @@ fn open_real(
     wrap_database(heap, types, open_databases, result_ty, handle)
 }
 
-// ---------------------------------------------------------------------------
-// SQL execution (run, execute_raw, query)
-// ---------------------------------------------------------------------------
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SqlExecMode {
     Run,
@@ -1515,7 +1479,6 @@ fn exec_sql(
             return make_sqlite_ok(heap, types, result_ty, Value::Unit);
         }
 
-        // Query mode
         let ok_tag = find_case_tag(types, result_ty, "Ok");
         let rows_ty = types.get(result_ty).cases[ok_tag as usize].fields[0].ty;
         let col_field = find_record_field(types, rows_ty, "columns");
@@ -1676,10 +1639,6 @@ fn exec_batch(
         make_sqlite_ok(heap, types, result_ty, Value::Unit)
     })
 }
-
-// ---------------------------------------------------------------------------
-// Public dispatch
-// ---------------------------------------------------------------------------
 
 #[expect(
     clippy::too_many_arguments,

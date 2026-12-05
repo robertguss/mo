@@ -1,9 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Thin Phase 2 front-end CLI driver (`mo-fe`) for Mo Core checking/printing,
-//! surface parsing/formatting, and fast batch differential verification against
-//! C `mo`, Bison `mo-grammar`, and Lean `mocore`.
-
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
@@ -263,7 +259,6 @@ fn push_format_problem(diags: &mut DiagBag, file: u32, code: ErrorCode, path: &s
     message.push_str(detail);
     message.push_str(": ");
     if path.len() > limit {
-        // Truncate safely on byte boundary matching C `snprintf("%.*s...")`.
         let mut cut = limit;
         while cut > 0 && !path.is_char_boundary(cut) {
             cut -= 1;
@@ -2707,7 +2702,6 @@ mod tests {
         let err_text = String::from_utf8(err).unwrap();
         assert!(err_text.contains("\"code\":\"E1021\""), "got: {err_text}");
 
-        // Batch mode rejects version 0.8 with status 4 and E1021.
         let mut batch_out = Vec::new();
         let mut batch_err = Vec::new();
         let code = dispatch(
@@ -2767,7 +2761,6 @@ mod tests {
         );
         assert_eq!(code, 0);
 
-        // Missing file under `format` emits exact E1402 diagnostic.
         let missing = "tests/errors/e1402/nowhere.mo".to_string();
         let expected_e1402 =
             std::fs::read(repo_root().join("tests/errors/e1402/expected")).unwrap();
@@ -2805,7 +2798,6 @@ mod tests {
             assert!(out.is_empty() && err.is_empty());
         }
 
-        // Batch mode on examples/greet.mo + tests/errors/e0084/main.mo.
         let e0084 = repo_root().join("tests/errors/e0084/main.mo");
         let e0084_str = e0084.to_str().unwrap().to_string();
         out.clear();
@@ -2824,7 +2816,6 @@ mod tests {
         let lines: Vec<&str> = std::str::from_utf8(&out).unwrap().lines().collect();
         assert_eq!(lines, vec!["0", "1 1 E0084"]);
 
-        // Single-file JSON mode on E0084 emits version, diagnostic, and totals on stdout.
         out.clear();
         err.clear();
         let code = dispatch(
@@ -2862,7 +2853,6 @@ mod tests {
         let mut out = Vec::new();
         let mut err = Vec::new();
 
-        // `mo-fe check --emit=core` emits valid canonical Core text.
         let code = dispatch(
             &[
                 "check".to_string(),
@@ -2878,7 +2868,6 @@ mod tests {
         assert!(emitted.contains("(core 0.13 (Program "));
         assert!(emitted.contains("Greet.main"));
 
-        // `mo-fe lower --tests` emits specs/examples/tests in Core text.
         out.clear();
         err.clear();
         let code = dispatch(
@@ -2895,14 +2884,12 @@ mod tests {
         assert!(test_core.contains("Greet.greeting.example."));
         assert!(test_core.contains("Greet.test."));
 
-        // `mo-fe lower-batch` frames valid Core output with `R <len>\n`.
         out.clear();
         err.clear();
         let code = dispatch(&["lower-batch".to_string(), greet_str], &mut out, &mut err);
         assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
         assert!(out.starts_with(b"R "));
 
-        // `mo-fe check` surfaces lowering error E1150.
         let e1150 = repo_root().join("tests/errors/e1150/main.mo");
         let e1150_str = e1150.to_str().unwrap().to_string();
         out.clear();
@@ -2920,7 +2907,6 @@ mod tests {
         let mut out = Vec::new();
         let mut err = Vec::new();
 
-        // 1. `mo-fe check --emit=bytecode` prints canonical indexed bytecode disassembly.
         let code = dispatch(
             &[
                 "check".to_string(),
@@ -2936,7 +2922,6 @@ mod tests {
         assert!(dis.starts_with("bytecode 0.4 indexed\n"), "got: {dis}");
         assert!(dis.contains("Greet.main.entry"), "got: {dis}");
 
-        // 2. `mo-fe emit FILE.mo -o -` produces verified MOBC v0.4 bytecode runnable on mo-vm.
         out.clear();
         err.clear();
         let code = dispatch(
@@ -2956,7 +2941,6 @@ mod tests {
         let rewritten = write_bytecode(&decoded).expect("roundtrip write");
         assert_eq!(out, rewritten);
 
-        // 3. `e1405` and `e1405-forbids` match C `mo check` expectations byte-for-byte.
         let root_prefix = format!("{}/", repo_root().display());
         for case in ["e1405", "e1405-forbids"] {
             let abs_path = repo_root()
@@ -2989,7 +2973,6 @@ mod tests {
         assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
         assert_eq!(String::from_utf8(out).unwrap(), "returned\n1\n");
 
-        // Verify IEEE 754 negative-zero hex bit printing and fail/stop outcomes.
         let tmp = std::env::temp_dir().join(format!("mo-fe-core-exec-{}.core", std::process::id()));
         std::fs::write(
             &tmp,

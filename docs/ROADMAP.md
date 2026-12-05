@@ -15,12 +15,12 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 ## Current Position
 
 - **Active Phase:** Phase 1 — Clean House
-- **Active Milestone:** `1.3` Prune Archived Experiments, Stale Docs, and Code Comments
-- **Next Required Action:** Implement the approved 1.3 cleanup and verify its exit gate.
+- **Active Milestone:** `1.4` Test Suite Audit & Coverage Baseline
+- **Next Required Action:** Audit the Rust tests and verify the workspace coverage gate.
 
 | Phase | Focus | Progress | Status |
 | --- | --- | --- | --- |
-| **Phase 1** | Clean House (subtract dead weight, stale docs & comments) | 2 / 4 | In Progress |
+| **Phase 1** | Clean House (subtract dead weight, stale docs & comments) | 3 / 4 | In Progress |
 | **Phase 2** | BEAM Process Runtime & VOPR Simulator | 0 / 3 | Pending |
 | **Phase 3** | Thin `HttpServer` Brick & Pure-Mo Web / Arvo | 0 / 3 | Pending |
 | **Phase 4** | Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain | 0 / 2 | Pending |
@@ -52,13 +52,13 @@ foundations.
     `durable actor`.
   - **Exit Gate:** `make -C grammar grammar` and `bash ci/check.sh rust drivers` pass.
 
-- [ ] **1.3 Prune `learnability/`, Stale Docs, and Code Comments**
+- [x] **1.3 Prune Archived Experiments, Stale Docs, and Code Comments**
   - **Change:** Decouple `ci/check.sh`, `ci/check_offline.py`, and `ci/cli_promises.py` from
-    `learnability/` (moving any still-needed regression `.mo` fixtures into `tests/`), sync
+    the archived experiments (moving the active regression fixtures into `ci/` and `tests/`), sync
     remaining active specs (`docs/design/architecture.md`, `docs/design/saved-state.md`,
     `docs/reference/README.md` `mo build` wording), strip inline code comments across `crates/` and
     `lib/`, and add a CI check blocking new inline comments.
-  - **Delete:** `learnability/` and the pre-cleanup `v0.9.5` snapshot `docs/feature-map-and-audit.md`.
+  - **Delete:** The archived experiments and the pre-cleanup `v0.9.5` feature audit.
   - **Exit Gate:** `mo run tools/linkcheck.mo`, `bash ci/check.sh rust drivers static`, and comment
     hygiene check pass.
 

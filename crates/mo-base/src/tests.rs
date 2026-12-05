@@ -33,10 +33,6 @@ fn plain_diag(code: ErrorCode, span: Span, msg: &str) -> Diagnostic {
         .with_reason("Mo never drops a failure silently (reference 8.3).")
 }
 
-// ---------------------------------------------------------------------------
-// Module paths (100% of tests/module_paths.tsv + tests/test_path.c)
-// ---------------------------------------------------------------------------
-
 #[test]
 fn module_paths_match_tsv_and_edge_cases() {
     let tsv = fs::read_to_string(repo_root().join("tests/module_paths.tsv")).unwrap();
@@ -66,10 +62,6 @@ fn module_paths_match_tsv_and_edge_cases() {
     let over = vec![b'A'; limit - 2];
     assert_eq!(module_path(&over), Err(ModulePathError::TooLong));
 }
-
-// ---------------------------------------------------------------------------
-// SourceMap positions, lines, and file reading (tests/test_sources.c)
-// ---------------------------------------------------------------------------
 
 fn check_positions(bytes: &[u8], expected: &[(u32, u32)]) {
     assert_eq!(bytes.len() + 1, expected.len());
@@ -117,7 +109,6 @@ fn sources_positions_and_line_endings() {
         &[(1, 1), (1, 2), (1, 3), (1, 4), (1, 5), (1, 6)],
     );
 
-    // Valid UTF-8 multi-byte scalars.
     check_positions(
         b"\xc3\xa9\xe4\xb8\xad\xf0\x9f\x98\x80x",
         &[
@@ -134,7 +125,6 @@ fn sources_positions_and_line_endings() {
             (1, 5),
         ],
     );
-    // Invalid UTF-8 bytes count as 1 column each.
     check_positions(b"\xff\x80a", &[(1, 1), (1, 2), (1, 3), (1, 4)]);
     check_positions(b"\xc0\x80", &[(1, 1), (1, 2), (1, 3)]);
     check_positions(b"\xed\xa0\x80", &[(1, 1), (1, 2), (1, 3), (1, 4)]);
@@ -177,7 +167,6 @@ fn sources_line_spans_and_special_file_refusal() {
     assert_eq!(line_str(&sources, f, 4), b"");
     assert_eq!(line_str(&sources, f, 5), b"\rsixth\r");
 
-    // Refuses /dev/null and directories without blocking.
     assert!(matches!(
         sources.add_file(Path::new("/dev/null")),
         Err(SourceError::Unreadable(_))
@@ -187,7 +176,6 @@ fn sources_line_spans_and_special_file_refusal() {
         Err(SourceError::Unreadable(_))
     ));
 
-    // Refuses files larger than MO_LIMIT_FILE_SIZE.
     let over = vec![b'x'; (MO_LIMIT_FILE_SIZE as usize) + 1];
     assert_eq!(
         sources.add_bytes(b"big.mo".to_vec(), over),
@@ -195,16 +183,11 @@ fn sources_line_spans_and_special_file_refusal() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// DiagBag validation, sorting, limits (tests/test_diag.c)
-// ---------------------------------------------------------------------------
-
 #[test]
 fn diag_bag_validation_sorting_and_limits() {
     let mut bag = DiagBag::new();
     assert!(!bag.has_any());
 
-    // Touching edits and insertions at replacement boundaries do not overlap.
     let e_ins_l = Edit::new(Span::new(0, 10, 10), "(");
     let e_rep = Edit::new(Span::new(0, 10, 20), "x");
     let e_ins_r = Edit::new(Span::new(0, 20, 20), ")");
@@ -212,7 +195,6 @@ fn diag_bag_validation_sorting_and_limits() {
     assert!(!edits_overlap(&e_rep, &e_ins_r));
     assert!(!edits_overlap(&e_ins_l, &e_ins_r));
 
-    // Same-point insertions and overlapping replacements do overlap.
     assert!(edits_overlap(
         &Edit::new(Span::new(0, 7, 7), "a"),
         &Edit::new(Span::new(0, 7, 7), "b")
@@ -226,7 +208,6 @@ fn diag_bag_validation_sorting_and_limits() {
         &Edit::new(Span::new(0, 15, 25), "b")
     ));
 
-    // Invalid diagnostics rejected cleanly.
     let mut bad_reason = Diagnostic::new(ErrorCode::FailureIgnored, Span::new(0, 1, 2), "x");
     assert_eq!(
         bag.push(bad_reason.clone()),
@@ -255,7 +236,6 @@ fn diag_bag_validation_sorting_and_limits() {
         Err(DiagValidationError::TooManyFixEdits)
     );
 
-    // Stable sorting by (file, start).
     let added = [
         (1, 50, "f1 50"),
         (0, 90, "f0 90"),
@@ -292,7 +272,6 @@ fn diag_bag_validation_sorting_and_limits() {
         ]
     );
 
-    // Count limit enforcement.
     let mut full = DiagBag::new();
     for i in 0..(MO_LIMIT_DIAGNOSTICS as u32) {
         assert!(
@@ -316,7 +295,6 @@ fn diag_bag_validation_sorting_and_limits() {
     assert_eq!(full.len(), MO_LIMIT_DIAGNOSTICS as usize);
     assert_eq!(full.dropped(), 1);
 
-    // Memory limit enforcement: oversized diagnostic drops cleanly and consumes no budget.
     let mut mem_bag = DiagBag::new();
     let used_before = mem_bag.used_bytes();
     let huge = Diagnostic::new(
@@ -330,10 +308,6 @@ fn diag_bag_validation_sorting_and_limits() {
     assert_eq!(mem_bag.used_bytes(), used_before);
     assert!(mem_bag.has_any());
 }
-
-// ---------------------------------------------------------------------------
-// Golden text & JSON rendering (tests/cli/render-{text,json}.golden + test_cli.c)
-// ---------------------------------------------------------------------------
 
 fn build_golden_fixture() -> (SourceMap, Diagnostic) {
     let mut sources = SourceMap::new();
@@ -415,7 +389,6 @@ fn render_matches_text_and_json_goldens_byte_for_byte() {
 
 #[test]
 fn render_covers_long_lines_utf8_ascii_controls_split_crlf_and_limits() {
-    // 1. Long line + multi-line elision (test_cli.c:long_line)
     let mut sources = SourceMap::new();
     let mut long_src = vec![b'a'; 600];
     long_src[500] = b'Z';
@@ -464,7 +437,6 @@ fn render_covers_long_lines_utf8_ascii_controls_split_crlf_and_limits() {
         out.contains("  9 | X\n    | ^\n     | ...\n  14 | X\n     | ^\n  15 | X\n     | ^ here\n")
     );
 
-    // 2. UTF-8 display width & grapheme clusters (test_cli.c:utf8_display)
     let f_utf8 = sources
         .add_bytes(
             "café/main.mo".as_bytes().to_vec(),
@@ -500,7 +472,6 @@ fn render_covers_long_lines_utf8_ascii_controls_split_crlf_and_limits() {
     assert!(out.contains("    |           ^^ skin tone\n"));
     assert!(out.contains("    |             ^^ keycap\n"));
 
-    // 3. ASCII terminal encoding vs UTF-8 JSON (test_cli.c:ascii_locale)
     let f_ascii = sources
         .add_bytes("café.mo".as_bytes().to_vec(), "a\téÛ\n".as_bytes().to_vec())
         .unwrap();
@@ -539,7 +510,6 @@ fn render_covers_long_lines_utf8_ascii_controls_split_crlf_and_limits() {
     .unwrap();
     assert!(out_json.contains("\"headline\":\"José\""));
 
-    // 4. Control & bidi escaping in text & JSON (test_cli.c:control_display)
     let controls: &[u8] = b"\x01\t\r\n\x7f\xff\xc2\x85\xc2\xad\xd8\x9c\xe1\xa0\x8e\
 \xe2\x80\x8b\xe2\x80\xa8\xe2\x81\xa0\xe2\x81\xa6\
 \xef\xbb\xbf\xef\xbf\xb9\xf3\xa0\x80\x81\xf3\xa0\x80\xa0";
@@ -579,7 +549,6 @@ fn render_covers_long_lines_utf8_ascii_controls_split_crlf_and_limits() {
 \\u180e\\u200b\\u2028\\u2060\\u2066\\ufeff\\ufff9\\udb40\\udc01\\udb40\\udc20"
     ));
 
-    // 5. Split CRLF fix (test_cli.c:split_crlf_fix)
     let f_crlf = sources
         .add_bytes(b"split.mo".to_vec(), b"Z\r\n\r\n".to_vec())
         .unwrap();
@@ -608,7 +577,6 @@ fn render_covers_long_lines_utf8_ascii_controls_split_crlf_and_limits() {
         "error E1400: split CRLF  split.mo:1:1\n\n  1 | Z\n    | ^\n\nFix: replace\n  split.mo:1:1\n  1 | A\n\n"
     );
 
-    // 6. Byte limit refusal (test_cli.c:omission)
     let small = Diagnostic::new(ErrorCode::ToolUnavailable, Span::NONE, "cannot run yet");
     assert_eq!(
         render_diagnostic(

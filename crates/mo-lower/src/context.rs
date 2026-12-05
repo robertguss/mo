@@ -1,6 +1,3 @@
-//! Shared lowering state, arena/work budgets, canonical tables, expression slots, and helpers
-//! (`src/lower/internal.h` + `src/lower/lower.c` primitives).
-
 use std::collections::HashMap;
 
 use mo_base::{DiagBag, Diagnostic, NO_FILE, Span};
@@ -17,31 +14,21 @@ use mo_def::ErrorCode;
 use mo_def::limits::{MO_LIMIT_CORE_NODES, MO_LIMIT_LOWER_WORK};
 use mo_syntax::{NodeId, SyntaxNode, SyntaxTree};
 
-/// Zero-size abort marker propagated with `?` after [`Lowering::refuse`] has recorded a
-/// diagnostic in [`DiagBag`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LowerAbort;
 
 pub(crate) type LowerResult<T> = Result<T, LowerAbort>;
 
-/// Sentinel [`ExprId`] written into parent expressions before a CPS slot fills them.
 pub(crate) const UNSET_EXPR: ExprId = ExprId(u32::MAX);
 
-/// Public options controlling [`crate::lower_with_options`].
 #[derive(Debug, Clone)]
 pub struct LowerOptions {
-    /// Emit promise vacuity wrappers (`mo_lower_test_services` / `mo test` mode).
     pub promise_vacuity: bool,
-    /// Populate [`crate::LoweredProgram::promises`] with closed source parameter types.
     pub collect_promises: bool,
-    /// Include service descriptors and data shapes (`mo_lower_services` mode).
     pub include_services: bool,
     pub reachable_library: bool,
-    /// Optional zero-generic query function to reserve and report its Core function index.
     pub query: Option<CheckedFuncId>,
-    /// Maximum lowering work units (`MO_LIMIT_LOWER_WORK`).
     pub work_limit: u64,
-    /// Maximum simulated C arena bytes (`MO_LIMIT_LOWER_WORK`).
     pub arena_limit: usize,
 }
 
@@ -59,7 +46,6 @@ impl Default for LowerOptions {
     }
 }
 
-/// Exact model of `src/base/arena.c` chunked bump allocation for deterministic `E1151` parity.
 #[derive(Debug, Clone)]
 pub(crate) struct ArenaBudget {
     limit: usize,
@@ -84,8 +70,6 @@ impl ArenaBudget {
         }
     }
 
-    /// Charges an allocation of `count` elements of `size` bytes with `align` alignment.
-    /// Returns `false` if the arena budget is exhausted.
     pub(crate) fn alloc(&mut self, count: usize, size: usize, align: usize) -> bool {
         let Some(raw) = count.checked_mul(size) else {
             return false;
@@ -128,8 +112,6 @@ impl ArenaBudget {
     }
 }
 
-/// Per-expression provenance side table paralleling `CoreArena`'s expression table
-/// (`struct lower_node` in `src/lower/internal.h`).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct NodeProvenance {
     pub(crate) span: Option<Span>,
@@ -137,8 +119,6 @@ pub(crate) struct NodeProvenance {
     pub(crate) closure: Option<String>,
 }
 
-/// Safe write-once slot targeting either a scratch slot or a child field of an already-allocated
-/// [`Expr`] inside [`CoreArena`]. Replaces raw `mo_core_expr *out` pointers in C CPS lowering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExprSlot {
     Root(usize),
@@ -151,8 +131,6 @@ pub(crate) enum ExprSlot {
     CaseArmBody(ExprId, usize),
 }
 
-/// Overlay on `&TypeArena` allowing lowering to synthesize temporary closed/built-in
-/// [`SourceType`] nodes without mutating or cloning [`CheckedProgram`].
 #[derive(Debug)]
 pub(crate) struct TypeOverlay<'a> {
     base: &'a TypeArena,
@@ -218,7 +196,6 @@ impl<'a> TypeOverlay<'a> {
     }
 }
 
-/// Arena index for a [`Substitution`] stored in [`Lowering::substitutions`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct SubstId(pub(crate) u32);
 
@@ -228,7 +205,6 @@ impl SubstId {
     }
 }
 
-/// One concrete ability binding carried inside a [`Substitution`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AbilityBinding {
     pub(crate) parameter: TypeId,
@@ -236,8 +212,6 @@ pub(crate) struct AbilityBinding {
     pub(crate) substitution: Option<SubstId>,
 }
 
-/// Monomorphization substitution environment mapping type parameters to concrete Core types
-/// and scoped ability requirements to resolved proofs.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Substitution {
     pub(crate) parameters: Vec<TypeId>,
@@ -245,7 +219,6 @@ pub(crate) struct Substitution {
     pub(crate) abilities: Vec<AbilityBinding>,
 }
 
-/// Canonical Core type table entry (`struct canonical_type` in `src/lower/types.c`).
 #[derive(Debug, Clone)]
 pub(crate) struct CoreTypeEntry {
     pub(crate) name: String,
@@ -253,7 +226,6 @@ pub(crate) struct CoreTypeEntry {
     pub(crate) closed_source: Option<TypeId>,
 }
 
-/// One monomorphized nominal `struct`/`enum` declaration (`struct data_instance`).
 #[derive(Debug, Clone)]
 pub(crate) struct DataInstance {
     pub(crate) source_ty: TypeId,
@@ -264,7 +236,6 @@ pub(crate) struct DataInstance {
     pub(crate) shape: ServiceShape,
 }
 
-/// Reference to a source spec item (either program-level or attached to a service/actor).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SpecRef {
     Program(CheckedSpecId),
@@ -279,12 +250,10 @@ pub(crate) enum SpecRef {
     },
 }
 
-/// One lowered or pending top-level Core function instance (`struct instance`).
 #[derive(Debug, Clone)]
 pub(crate) struct Instance {
     pub(crate) source: Option<CheckedFuncId>,
     pub(crate) spec: Option<SpecRef>,
-    /// For a promise: concrete subject function instance; for an anchor: concrete promise instance.
     pub(crate) subject: Option<usize>,
     pub(crate) subst: Option<SubstId>,
     pub(crate) owner: ModuleId,
@@ -296,7 +265,6 @@ pub(crate) struct Instance {
     pub(crate) meta: FnMeta,
 }
 
-/// Which derived helper function a [`DerivedEntry`] represents (`enum derived_kind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum DerivedKind {
     Text,
@@ -306,7 +274,6 @@ pub(crate) enum DerivedKind {
     JsonSchema,
 }
 
-/// Memoized derived ability function (`struct derived` in `src/lower/abilities.c`).
 #[derive(Debug, Clone)]
 pub(crate) struct DerivedEntry {
     pub(crate) kind: DerivedKind,
@@ -319,7 +286,6 @@ pub(crate) struct DerivedEntry {
     pub(crate) instance: usize,
 }
 
-/// One lowered top-level constant and its metadata (`p->constants` + `p->constant_bodies`).
 #[derive(Debug, Clone)]
 pub(crate) struct ConstRecord {
     pub(crate) decl: ConstDecl,
@@ -327,7 +293,6 @@ pub(crate) struct ConstRecord {
     pub(crate) meta_span: Option<Span>,
 }
 
-/// Complete mutable state of one `mo_lower` pass (`struct lowering`).
 pub(crate) struct Lowering<'a> {
     pub(crate) program: &'a CheckedProgram,
     pub(crate) diags: &'a mut DiagBag,
@@ -342,13 +307,11 @@ pub(crate) struct Lowering<'a> {
     pub(crate) span: Span,
     pub(crate) substitutions: Vec<Substitution>,
 
-    // Canonical Core types (indexed parallel to `arena.tys`)
     pub(crate) core_types: Vec<CoreTypeEntry>,
     pub(crate) core_types_by_name: HashMap<String, TyId>,
     pub(crate) type_cache: HashMap<(TypeId, Option<SubstId>), TyId>,
     pub(crate) cache_count: u32,
 
-    // Monomorphized data & function instances
     pub(crate) data_instances: Vec<DataInstance>,
     pub(crate) data_by_ty: HashMap<TyId, usize>,
     pub(crate) instances: Vec<Instance>,
@@ -356,19 +319,14 @@ pub(crate) struct Lowering<'a> {
     pub(crate) func_by_sym: HashMap<SymRef, CheckedFuncId>,
     pub(crate) const_by_sym: HashMap<SymRef, CheckedConstId>,
 
-    // Derived ability helpers
     pub(crate) derived: Vec<DerivedEntry>,
     pub(crate) derived_index: HashMap<(DerivedKind, TyId, ModuleId), usize>,
     pub(crate) derived_pending_head: usize,
 
-    // Constants and spec indices
     pub(crate) consts: Vec<ConstRecord>,
-    /// Maps program `CheckedSpecId` index to its lowered instance index (for tests/examples/non-generic).
     pub(crate) spec_instances: Vec<Option<usize>>,
-    /// Per-function linked list of generic/monomorphized subject instances for promise expansion.
     pub(crate) promise_heads: Vec<Option<usize>>,
     pub(crate) promise_next: Vec<Option<usize>>,
-    /// Per-actor base tool counts and lazily synthesized `%actor.state` tools.
     pub(crate) actor_base_tool_counts: Vec<usize>,
     pub(crate) actor_state_tools: Vec<Option<(usize, TyId)>>,
     pub(crate) extra_service_tools: Vec<(usize, ServiceTool)>,
@@ -441,7 +399,6 @@ impl<'a> Lowering<'a> {
         Ok(())
     }
 
-    /// Charges both `work` (`count * size`) and the simulated C arena budget (`E1151`).
     pub(crate) fn charge_alloc(
         &mut self,
         count: usize,
@@ -586,14 +543,11 @@ impl<'a> Lowering<'a> {
         )
     }
 
-    /// Allocates a Core [`Expr`] together with its provenance slot and charges C-equivalent
-    /// `struct lower_node` (160 bytes) + node limit (`MO_LIMIT_CORE_NODES`).
     pub(crate) fn alloc_expr(&mut self, expr: Expr) -> LowerResult<ExprId> {
         if self.nodes as u64 == MO_LIMIT_CORE_NODES {
             return self.refuse(ErrorCode::LowerWork, "lowering exceeds its Core node limit");
         }
         self.nodes += 1;
-        // C `struct lower_node` is 160 bytes on 64-bit platforms (`mo_core_expr` + span + binders + closure).
         self.charge_alloc(1, 160, 8)?;
         let id = self.arena.alloc_expr(expr);
         self.provenance.push(NodeProvenance {
@@ -709,7 +663,6 @@ impl<'a> Lowering<'a> {
         self.alloc_expr(Expr::Fail(inner))
     }
 
-    /// Writes `value` into `slot` (either into `roots` or directly into an [`Expr`] in `arena`).
     pub(crate) fn write_slot(
         &mut self,
         roots: &mut [Option<ExprId>],
@@ -756,7 +709,6 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    /// Returns the `at`-th child of `expr` in canonical Core preorder (`lower_child`).
     pub(crate) fn expr_child(&self, expr: ExprId, at: usize) -> Option<ExprId> {
         match self.arena.expr(expr) {
             Expr::Lit(_) | Expr::Var(_) | Expr::Global(_) | Expr::Stop(_) => None,
@@ -802,7 +754,6 @@ impl<'a> Lowering<'a> {
         }
     }
 
-    /// Allocates a new top-level [`Instance`] slot in `self.instances`, enforcing `MO_LIMIT_CORE_NODES`.
     pub(crate) fn push_instance(
         &mut self,
         owner: ModuleId,
@@ -854,18 +805,15 @@ impl<'a> Lowering<'a> {
         Ok(index as usize)
     }
 
-    /// Convenience helper to create a Core [`Param`] and charge its allocation.
     pub(crate) fn make_param(&mut self, name: String, ty: TyId) -> LowerResult<Param> {
         self.charge_alloc(1, 24, 8)?;
         Ok(Param { name, ty })
     }
 
-    /// Returns the Core [`Ty`] corresponding to `ty_id`.
     pub(crate) fn core_ty(&self, ty_id: TyId) -> &Ty {
         self.arena.ty(ty_id)
     }
 
-    /// Returns the declaring [`ModuleId`] for a [`SpecRef`].
     pub(crate) fn spec_module(&self, spec_ref: SpecRef) -> ModuleId {
         self.spec_ref(spec_ref).module
     }

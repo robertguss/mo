@@ -1,5 +1,3 @@
-//! Type-directed property input generation and shrinking (`src/tools/inputs*.c`).
-
 mod build;
 mod prepare;
 mod scalars;
@@ -15,10 +13,8 @@ use mo_heap::{Heap, Value};
 
 pub use shrink::{InputExtreme, InputExtremeEnd, InputShrinker};
 
-/// Fixed public SipHash-1-3 key for deterministic promise input seeding (`src/tools/inputs.c:8`).
 const INPUT_KEY: [u64; 2] = [0x6d6f_2d70_726f_6d69, 0x7365_2d69_6e70_7574];
 
-/// SplitMix64 generator matching `src/tools/inputs.c:mo_input_random`.
 #[must_use]
 pub fn input_random(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -35,7 +31,6 @@ fn input_stream(seed: u64, ordinal: u64) -> u64 {
     siphash13(INPUT_KEY, &bytes)
 }
 
-/// Outcome of input preparation, generation, copying, or shrinking (`enum mo_input_result`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputResult {
     Ok,
@@ -46,14 +41,12 @@ pub enum InputResult {
     NoMemory,
 }
 
-/// Kind of generated trial (`enum mo_input_kind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputKind {
     Boundary,
     Random,
 }
 
-/// Resource limits for input generation (`struct mo_input_limits`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InputLimits {
     pub combinations: u32,
@@ -81,7 +74,6 @@ impl Default for InputLimits {
     }
 }
 
-/// Request handed to a custom leaf [`InputFactory`] (`struct mo_input_request`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InputLeafRequest {
     pub kind: InputKind,
@@ -90,29 +82,22 @@ pub struct InputLeafRequest {
     pub seed: u64,
 }
 
-/// Custom leaf generator for capabilities or hidden built types (`struct mo_input_factory`).
 pub trait InputFactory {
-    /// Bytecode type index this factory handles.
     fn ty(&self) -> u32;
-    /// Number of boundary values (> 0).
     fn boundaries(&self) -> u32;
-    /// Whether generated values are hashable (usable as Map/Set keys).
     fn hashable(&self) -> bool;
-    /// Generates a new value.
     fn build(
         &mut self,
         heap: &Heap,
         request: &InputLeafRequest,
         remaining: &mut InputLimits,
     ) -> Result<Value, InputResult>;
-    /// Copies an existing value into `heap`.
     fn copy(
         &mut self,
         heap: &Heap,
         source: &Value,
         remaining: &mut InputLimits,
     ) -> Result<Value, InputResult>;
-    /// Produces the `variant`-th shrink candidate, or `Err(InputResult::Done)` if none.
     fn shrink(
         &mut self,
         _heap: &Heap,
@@ -213,7 +198,6 @@ pub(crate) enum BuildMode {
     Copy,
 }
 
-/// Prepared deterministic input generator (`struct mo_inputs`).
 pub struct Inputs<'a> {
     pub(crate) types: &'a TypeTable,
     pub(crate) limits: InputLimits,
@@ -227,7 +211,6 @@ pub struct Inputs<'a> {
 }
 
 impl<'a> Inputs<'a> {
-    /// Prepares a generator for `parameters` seeded by `promise_name` (`mo_inputs_init`).
     pub fn init(
         types: &'a TypeTable,
         parameters: &[u32],
@@ -279,7 +262,6 @@ impl<'a> Inputs<'a> {
         Ok(inputs)
     }
 
-    /// Generates the next tuple of argument values (`mo_inputs_next`).
     pub fn next<'f>(
         &mut self,
         destination: &Heap,
@@ -322,31 +304,26 @@ impl<'a> Inputs<'a> {
         Ok((values, kind))
     }
 
-    /// Advances the ordinal by one without building values (`mo_inputs_skip`).
     pub fn skip(&mut self) {
         debug_assert!(self.ordinal != u64::MAX);
         self.ordinal += 1;
     }
 
-    /// Sets the generator ordinal directly (`mo_inputs_seek`).
     pub fn seek(&mut self, ordinal: u64) {
         debug_assert!(ordinal != u64::MAX);
         self.ordinal = ordinal;
     }
 
-    /// Returns the current generator ordinal.
     #[must_use]
     pub const fn ordinal(&self) -> u64 {
         self.ordinal
     }
 
-    /// Returns the number of boundary trials (`mo_inputs_boundaries`).
     #[must_use]
     pub fn boundaries(&self) -> u64 {
         u64::from(self.boundaries)
     }
 
-    /// Copies a full argument tuple into `destination` within `remaining` (`mo_inputs_copy`).
     pub fn copy<'f>(
         &self,
         destination: &Heap,
@@ -377,26 +354,22 @@ impl<'a> Inputs<'a> {
         result
     }
 
-    /// Returns whether `ty` was found reachable and hashable during preparation (`mo_inputs_hashable`).
     #[must_use]
     pub fn hashable(&self, ty: u32) -> bool {
         let info = &self.info[ty as usize];
         info.reachable && info.hashable
     }
 
-    /// Returns the number of parameters.
     #[must_use]
     pub fn parameter_count(&self) -> usize {
         self.parameters.len()
     }
 
-    /// Returns the parameter type indices.
     #[must_use]
     pub fn parameters(&self) -> &[u32] {
         &self.parameters
     }
 
-    /// Checks whether `values[parameter]` contains an extreme scalar boundary (`mo_inputs_extreme`).
     pub fn extreme(&self, values: &[Value], parameter: usize) -> Result<InputExtreme, InputResult> {
         shrink::find_extreme(self, values, parameter)
     }

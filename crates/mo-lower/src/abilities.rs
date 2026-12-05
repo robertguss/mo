@@ -1,6 +1,3 @@
-//! Derived `Text`, `Order`, `Json` (`to_json` / `from_json` / `schema`) ability synthesis
-//! and `Sqlite.decode*` lowering (`src/lower/abilities.c` parity).
-
 use mo_check::{
     AbilityImplementationKind, CheckedAbilityUse, ModuleId, ProofId, SourceAbility, SourceType,
     SourceTypeKind, SymRef, TypeArgument, TypeId, TypeOwner,
@@ -408,18 +405,15 @@ fn derive_list_order(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<Ex
     let p0 = params[0].name.clone();
     let p1 = params[1].name.clone();
 
-    // Build inner branches
     let a_var = p.fresh()?;
     let b_var_empty = p.fresh()?;
     let b_var_cons = p.fresh()?;
 
-    // Case left == None:
     let none_eq = ordering_con(p, "Equal")?;
     let none_less = ordering_con(p, "Less")?;
     let p1_v0 = p.expr_var(p1.clone())?;
     let left_none_body = list_case(p, elem_ty, p1_v0, none_eq, b_var_empty, none_less)?;
 
-    // Case left == Some(a):
     let a_head_src = p.expr_var(a_var.clone())?;
     let a_head = p.expr_proj(a_head_src, 0)?;
     let b_head_src = p.expr_var(b_var_cons.clone())?;
@@ -686,7 +680,6 @@ fn derive_collection_text(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResu
         p.make_param(acc_name.clone(), list_text_ty)?,
     ];
 
-    // Initial jump
     let mut init_list = p.expr_var(param0_name.clone())?;
     if let Ty::Set(elem) = *p.core_ty(ty) {
         init_list = p.expr_prim(
@@ -712,7 +705,6 @@ fn derive_collection_text(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResu
         args: vec![init_list, empty_acc],
     })?;
 
-    // None arm: open + join(reverse(acc), ", ") + close
     let acc_v = p.expr_var(acc_name.clone())?;
     let rev = p.expr_prim(
         Prim::List {
@@ -734,7 +726,6 @@ fn derive_collection_text(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResu
     let tail_cat = concat(p, joined, close)?;
     let none_body = concat(p, open, tail_cat)?;
 
-    // Some(pair) arm
     let pair_name = p.fresh()?;
     let conv_name = p.fresh()?;
     let pair_v0 = p.expr_var(pair_name.clone())?;
@@ -897,10 +888,6 @@ fn derive_text(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<()> {
     p.instances[inst_idx].body_set = true;
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Json & Sqlite helpers
-// ---------------------------------------------------------------------------
 
 fn find_type_parameter_iter(p: &Lowering<'_>, root: TypeId) -> Option<TypeId> {
     let mut stack = vec![root];
@@ -1429,10 +1416,6 @@ pub(crate) fn lower_json_schema(
     p.expr_let(tmp, seen, res)
 }
 
-// ---------------------------------------------------------------------------
-// Sqlite.decode / decode_one / decode_optional
-// ---------------------------------------------------------------------------
-
 fn sqlite_call(p: &mut Lowering<'_>, name: &str, args: Vec<ExprId>) -> LowerResult<ExprId> {
     let sym = lib_fn_symbol(p, "Sqlite", name, "Sqlite decode needs the library")?;
     let inst = lower_instance(p, sym, &[], None, &[], sym.module, 0)?;
@@ -1496,7 +1479,6 @@ fn subst_struct_field_source(
         return Ok(t);
     }
     let a_args = p.source_type(actual).arguments.clone();
-    // Explicit stack substitution (no recursion).
     struct Frame {
         orig: TypeId,
         args: Vec<TypeId>,
@@ -1661,7 +1643,6 @@ pub(crate) fn lower_sqlite_decode_call(
         field_vars.push(p.fresh()?);
     }
 
-    // Build nested decode chain from inside out (or record slots). Building inside-out is clean!
     let mut con_args = Vec::with_capacity(fcount);
     for fv in &field_vars {
         con_args.push(p.expr_var(fv.clone())?);
@@ -1842,10 +1823,6 @@ pub(crate) fn lower_sqlite_decode_call(
     )
 }
 
-// ---------------------------------------------------------------------------
-// Derived to_json / from_json / json_schema bodies
-// ---------------------------------------------------------------------------
-
 fn part_to_json(
     p: &mut Lowering<'_>,
     derived_idx: usize,
@@ -1965,8 +1942,6 @@ fn json_object_from_pairs(
     p.expr_con(json_ty, ctor, vec![map_lit])
 }
 
-/// Emits a JSON object for `struct` or named-field `enum` case fields, omitting `None` values
-/// on `Option(T)` fields while preserving source field declaration order.
 fn json_fields_object(
     p: &mut Lowering<'_>,
     derived_idx: usize,
@@ -2239,7 +2214,6 @@ fn decode_fields_object(
         present_vars.push(p.fresh()?);
     }
 
-    // Innermost: strict check gate
     let mut built_fields = Vec::with_capacity(count);
     let mut known_items = Vec::with_capacity(count);
     for j in 0..count {
@@ -2283,7 +2257,6 @@ fn decode_fields_object(
     let sv_cond = p.expr_var(strict_var.to_string())?;
     let mut inner = p.expr_if(sv_cond, strict_case, ok_else)?;
 
-    // Wrap each field join from count-1 down to 0
     for j in (0..count).rev() {
         p.work(1)?;
         let field_ty = ctor.fields[j].ty;
@@ -2944,7 +2917,6 @@ fn derive_json_schema(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<(
     Ok(())
 }
 
-/// Drains all pending derived ability helper functions into Core function bodies.
 pub(crate) fn lower_derived_functions(p: &mut Lowering<'_>) -> LowerResult<()> {
     while p.derived_pending_head < p.derived.len() {
         p.work(1)?;

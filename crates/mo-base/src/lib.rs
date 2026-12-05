@@ -1,9 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Foundation types for the pure-Rust Mo front-end:
-//! source map and spans, diagnostics and text/JSON renderers, CapCase-to-kebab
-//! module paths, work budgets, and strict UTF-8 scalar decoding.
-
 pub mod budget;
 pub mod diag;
 pub mod path;

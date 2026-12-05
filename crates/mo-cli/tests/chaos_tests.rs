@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! End-to-end integration tests for deterministic chaos: `Files.crash`, the explicit
-//! chaos combinators, and `mo test --chaos` with minimal fault shrinking.
-
 use std::error::Error;
 use std::fs;
 use std::path::PathBuf;

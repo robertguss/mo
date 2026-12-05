@@ -1,29 +1,16 @@
-//! Monotonic wall-clock deadlines for `mo test` (`src/tools/deadline.{h,c}`).
-
 use std::cell::RefCell;
 use std::time::Instant;
 
-/// How many VM instructions between monotonic clock polls (`MO_DEADLINE_POLL_STEPS`).
 pub const DEADLINE_POLL_STEPS: u32 = 4096;
 
-/// Clock mode used by [`Deadline`].
-///
-/// [`ClockMode::System`] uses [`std::time::Instant`]. The other variants mirror
-/// `tests/test_deadline.c` so black-box deadline CLI fixtures run without `unsafe`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ClockMode {
-    /// Real system monotonic clock.
     #[default]
     System,
-    /// Fixed at `17.000_000_000` seconds (0 ns step per read).
     Fixed,
-    /// Starts at `17.0s` and advances by `+1_000_000 ns` (1 ms) on each read.
     Expiry,
-    /// Starts at `17.0s`, advances by `+1_000_000 ns`, and fails with EIO once `sec >= 18`.
     Failure,
-    /// Fails immediately with EIO on every read.
     StartFailure,
-    /// Starts at `17.0s` and advances by `jump_secs` whole seconds per read (unit test mode).
     JumpSeconds(u64),
 }
 
@@ -118,7 +105,7 @@ impl ClockState {
             return Ok(anchor.elapsed().as_nanos());
         }
         if self.unavailable || self.fail_at_sec.is_some_and(|at| self.sec >= at) {
-            return Err(5); // EIO
+            return Err(5);
         }
         let now = u128::from(self.sec) * 1_000_000_000 + u128::from(self.nsec);
         self.sec = self.sec.saturating_add(self.jump_secs);
@@ -135,14 +122,12 @@ thread_local! {
     static ACTIVE_CLOCK: RefCell<ClockState> = RefCell::new(ClockState::new(ClockMode::System));
 }
 
-/// Installs a deterministic or real clock mode for the current thread (used by `test_deadline`).
 pub fn set_thread_clock_mode(mode: ClockMode) {
     ACTIVE_CLOCK.with(|cell| {
         *cell.borrow_mut() = ClockState::new(mode);
     });
 }
 
-/// Returns the active clock mode for the current thread so spawned worker threads can inherit it.
 #[must_use]
 pub fn thread_clock_mode() -> ClockMode {
     ACTIVE_CLOCK.with(|cell| cell.borrow().mode)
@@ -152,7 +137,6 @@ fn read_monotonic_ns() -> Result<u128, i32> {
     ACTIVE_CLOCK.with(|cell| cell.borrow_mut().read_ns())
 }
 
-/// Monotonic wall-clock deadline (`struct mo_deadline`).
 #[derive(Debug, Clone)]
 pub struct Deadline {
     start_ns: u128,
@@ -165,7 +149,6 @@ pub struct Deadline {
 }
 
 impl Deadline {
-    /// Creates a non-expiring running deadline (`mo_deadline_none`).
     #[must_use]
     pub const fn none() -> Self {
         Self {
@@ -179,7 +162,6 @@ impl Deadline {
         }
     }
 
-    /// Creates a deadline already in the [`DeadlineState::Error`] state with `errno`.
     #[must_use]
     pub const fn with_error(error: i32) -> Self {
         Self {
@@ -193,7 +175,6 @@ impl Deadline {
         }
     }
 
-    /// Starts a deadline for `seconds` seconds (0 means no expiration limit, only elapsed timing).
     pub fn start(seconds: u32) -> Result<Self, i32> {
         let now = read_monotonic_ns()?;
         Ok(Self {
@@ -207,7 +188,6 @@ impl Deadline {
         })
     }
 
-    /// Starts a deadline with an explicit `microseconds` limit.
     pub fn start_microseconds(microseconds: u64) -> Result<Self, i32> {
         let now = read_monotonic_ns()?;
         Ok(Self {
@@ -221,7 +201,6 @@ impl Deadline {
         })
     }
 
-    /// Reads the monotonic clock and updates `state` (`mo_deadline_running`).
     pub fn running(&mut self) -> bool {
         if self.none {
             return true;
@@ -248,7 +227,6 @@ impl Deadline {
         true
     }
 
-    /// Periodic VM callback matching `mo_deadline_keep_running` (checks every 4096 instructions).
     pub fn keep_running(&mut self) -> bool {
         if self.state != DeadlineState::Running {
             return false;
@@ -260,14 +238,12 @@ impl Deadline {
         self.running()
     }
 
-    /// Elapsed microseconds as of the last clock read (`mo_deadline_microseconds`).
     #[must_use]
     pub fn microseconds(&self) -> u64 {
         let elapsed_ns = self.last_ns.saturating_sub(self.start_ns);
         u64::try_from(elapsed_ns / 1_000).unwrap_or(u64::MAX)
     }
 
-    /// Samples the clock once (if still running) and returns elapsed microseconds.
     pub fn elapsed_microseconds(&mut self) -> u64 {
         let _ = self.running();
         self.microseconds()

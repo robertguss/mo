@@ -1,5 +1,3 @@
-//! Promise anchor checking (`src/tools/run.c:mo_program_has_anchors` & `mo_check_anchors` parity).
-
 use mo_base::{DiagBag, Diagnostic, Label, SourceMap, Span};
 use mo_bytecode::{AnchorExpectation, BytecodeFile, FunctionKind, NO_INDEX};
 use mo_check::{CheckedProgram, CheckedSpec, CheckedSpecKind, ModuleId};
@@ -14,8 +12,6 @@ fn in_library(program: &CheckedProgram, module: ModuleId) -> bool {
     module.0 != 0 && program.modules.module(module).library
 }
 
-/// Returns whether the checked program has any non-library function or service promise anchors
-/// (`src/tools/run.c:mo_program_has_anchors`).
 #[must_use]
 pub fn program_has_anchors(program: &CheckedProgram) -> bool {
     for spec in &program.specs {
@@ -36,8 +32,6 @@ pub fn program_has_anchors(program: &CheckedProgram) -> bool {
     false
 }
 
-/// Finds a compiled service promise or service anchor function by its lowered name
-/// (`src/tools/run.c:mo_service_function`).
 #[must_use]
 pub fn service_function(
     file: &BytecodeFile,
@@ -187,8 +181,6 @@ fn check_single_anchor(
     }
 }
 
-/// Checks every function and service promise anchor in `image`, recording `E1405`
-/// diagnostics into `diags` (`src/tools/run.c:mo_check_anchors`).
 #[must_use]
 pub fn check_anchors(
     image: &Image,

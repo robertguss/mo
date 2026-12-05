@@ -1,25 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Pure-Rust Mo front-end typechecker (`src/check/` full parity).
-//!
-//! Covers the entire front-end checking pipeline:
-//! - Whole-program module loader (`load`) including embedded `lib/`, lazy `on_use`, `mo.toml`
-//!   path dependencies, and root confinement.
-//! - Module interfaces, overloads, exposure, and imports (`modules`).
-//! - Shared interned type DAG (`types`), signature preparation & nonregular generic data
-//!   detection, and native signature table from `mo-def` (`signatures`).
-//! - Built-in ability proofs & customizers (`abilities`).
-//! - Bidirectional local body inference (`infer`), iterative Maranget pattern exhaustiveness
-//!   (`patterns`), map-literal key canonicalization (`map_keys`).
-//! - Constant dependency & cycle checking (`constants`), polymorphic recursion (`recursion`),
-//!   generic capability-capture flow & service purity (`captures`).
-//! - `service`/`actor` blocks (`services`), bare-`State` rewrite fixes (`service_fixes`),
-//!   service promises & anchors (`service_promises`), HTTP `api` blocks (`apis`),
-//!   `test`/`example`/`promise`/`anchor` specs, `main` entry contract, and unused imports
-//!   (`program`).
-//!
-//! Depends only on `mo-def`, `mo-base`, and `mo-syntax`.
-
 pub mod abilities;
 pub mod apis;
 pub mod captures;
@@ -111,17 +91,11 @@ pub use types::{
     builtin_case_by_type, builtin_type_arity, capability_allowed, is_capability_name,
 };
 
-/// Front-end checking stage selectable via `mo-fe check --stage=...`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CheckStage {
-    /// Whole-program module loader (`load.rs`).
     Load,
-    /// Loader + module interfaces, overloads, exposure, and imports (`modules.rs`).
     Modules,
-    /// Loader + module interfaces + signatures, nonregular generic data, native table, and
-    /// signature-level ability checks (`signatures.rs` + `abilities.rs`).
     Signatures,
-    /// Complete front-end typechecker (`program.rs` -> `CheckedProgram`).
     Full,
 }
 
@@ -148,7 +122,6 @@ impl CheckStage {
     }
 }
 
-/// Structured result of running [`run_stage`].
 #[derive(Debug)]
 pub struct StageOutput {
     pub sources: SourceMap,
@@ -166,8 +139,6 @@ impl StageOutput {
     }
 }
 
-/// Runs the front-end pipeline up through `stage` on `entry`, collecting all diagnostics and
-/// preserving partial stage products when available.
 #[must_use]
 pub fn run_stage(entry: &str, options: &LoadOptions, stage: CheckStage) -> StageOutput {
     let mut sources = SourceMap::new();

@@ -1,5 +1,3 @@
-//! Mutation testing gate runner (`src/tools/gates.{h,c}`).
-
 use std::io::Write;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -42,8 +40,6 @@ impl Verdict {
     }
 }
 
-/// Computes the per-check step budget for a mutant from its baseline step count
-/// (`src/tools/gates.c:mo_gate_limit`).
 #[must_use]
 pub const fn gate_limit(steps: u64) -> u64 {
     let scaled = if steps > u64::MAX / MO_LIMIT_GATE_STEP_MULTIPLE {
@@ -58,8 +54,6 @@ pub const fn gate_limit(steps: u64) -> u64 {
     }
 }
 
-/// Returns whether every diagnostic in `diags` is a startup failure (anchor or test init)
-/// with zero dropped diagnostics (`src/tools/gates.c:mo_gate_start_failed`).
 #[must_use]
 pub fn gate_start_failed(diags: &DiagBag) -> bool {
     if diags.is_empty() || diags.dropped() != 0 {
@@ -575,8 +569,6 @@ fn apply_mutant_trial(
     true
 }
 
-/// Runs all selected checks with tracing and then tries every source mutant
-/// (`src/tools/gates.c:mo_gates`).
 pub fn run_gates(
     config: &TestConfig,
     program: &CheckedProgram,
@@ -715,8 +707,6 @@ pub fn run_gates(
     }
 }
 
-/// Lists every candidate mutant and per-function mutant count (`mo test --mutants --list`,
-/// `src/tools/gates.c:mo_gates_list`).
 pub fn list_gates(
     program: &CheckedProgram,
     sources: &SourceMap,
@@ -793,8 +783,6 @@ pub fn list_gates(
     }
 }
 
-/// Renders the mutant gate summary fragment for `totals` (both JSON and text),
-/// matching `src/tools/gates.c:mo_render_gates`.
 pub fn render_gates_summary(w: &mut RenderWriter, mutants: &MutantTotals, json: bool) {
     let killed: u64 = mutants.killed.iter().map(|&k| u64::from(k)).sum();
     if !mutants.ran {

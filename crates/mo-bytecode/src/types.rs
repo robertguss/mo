@@ -20,10 +20,6 @@ pub struct TypeTable {
 }
 
 impl TypeTable {
-    /// Constructs an unindexed type table directly from raw type and layout vectors.
-    ///
-    /// Intended for serialization via [`crate::write::encode`] / [`crate::write::write()`],
-    /// which re-decodes and validates the encoded bytes rather than trusting cached tables.
     #[must_use]
     pub fn from_raw(items: Vec<TypeDef>, layouts: Vec<LayoutDef>) -> Self {
         Self {
@@ -39,7 +35,6 @@ impl TypeTable {
     }
 
     pub fn finish(mut items: Vec<TypeDef>, layouts: Vec<LayoutDef>) -> Result<Self, LoadError> {
-        // Compute reference classification for every type (matches src/heap/types.c).
         let shapes_ref: Vec<bool> = (0..items.len())
             .map(|i| {
                 let t = &items[i];
@@ -139,8 +134,6 @@ impl TypeTable {
         self.record_layouts.get(&ty).copied()
     }
 
-    /// Binary search matching `mo_verify_layout_lookup` (`src/bytecode/verify.c`).
-    /// `tag` is `case_index` for `Case`, `function` for `Closure`, and `NO_INDEX` for `Record`/`Tuple`.
     pub fn find_layout(&self, ty: u32, tag: u32) -> Option<u32> {
         let pos = self
             .layout_keys
@@ -152,7 +145,6 @@ impl TypeTable {
     }
 }
 
-/// Exact port of `mo_case_shape` (`src/heap/types.c`).
 pub fn compute_case_shape(items: &[TypeDef], ty: usize, case_idx: usize) -> CaseShape {
     let type_case = &items[ty].cases[case_idx];
     if type_case.fields.is_empty() {
@@ -188,7 +180,6 @@ fn initial_abilities(kind: TypeKind) -> u8 {
     }
 }
 
-/// Exact port of `mo_heap_abilities` (`src/heap/abilities.c`).
 pub fn compute_abilities(items: &[TypeDef]) -> Result<Vec<u8>, LoadError> {
     let n = items.len();
     let mut work: u64 = n as u64;

@@ -1,4 +1,3 @@
-## Fault-injecting scripted fake networks and recorded-call inspection for tests.
 module Network
 expose FakeReply(..), RecordedCall(..), fake_scripted, recorded_calls
 use Http
@@ -39,7 +38,6 @@ fn decode_recorded_calls(raw: List((Text, Text, List((Text, Text)), Bytes))) : L
   raw.map(fn(r) RecordedCall(method: r.0, url: r.1, headers: r.2, body: r.3) end)
 end
 
-## Builds a fake `Network` with ordered response or fault queues matched by `(method, url_prefix)`.
 fn fake_scripted(scripts: List((Text, Text, List(FakeReply)))) : Network
   if scripts.empty?
     stop "compiler-lowered Network.fake_scripted"
@@ -48,7 +46,6 @@ fn fake_scripted(scripts: List((Text, Text, List(FakeReply)))) : Network
   end
 end
 
-## Returns every HTTP call sent over a fake `Network` in the order it was sent.
 fn recorded_calls(net: Network) : List(RecordedCall)
   _ = net
   stop "compiler-lowered Network.recorded_calls"

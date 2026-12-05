@@ -1,7 +1,3 @@
-//! Full Mo Bytecode v0.4 ownership, borrow, token, known-case, and type verifier
-//! (`docs/design/bytecode.md` §9, matching `src/bytecode/verify.c`,
-//! `verify-instruction.c`, `verify-program.c`, and `signature.c`).
-
 use mo_def::limits::{
     MO_LIMIT_DEF_SIGNATURE_DEPTH, MO_LIMIT_FUNCTION_REGISTER_BLOCKS, MO_LIMIT_VERIFY_WORK_PER_WORD,
 };
@@ -137,15 +133,11 @@ fn is_ordering_type(t: &TypeDef) -> bool {
     cases_match_names(t, &["Less", "Equal", "Greater"]) && !t.has_fields
 }
 
-// ============================================================================
-// Signature matching (`src/bytecode/signature.c` parity)
-// ============================================================================
-
 struct SigMatcher<'a> {
     file: &'a BytecodeFile,
     cursor: &'a [u8],
     pos: usize,
-    variables: [u32; 4], // T, U, K, V
+    variables: [u32; 4],
 }
 
 impl<'a> SigMatcher<'a> {
@@ -556,10 +548,6 @@ fn match_signature(
         Err(default_reason)
     }
 }
-
-// ============================================================================
-// Local instruction type checking (`src/bytecode/verify-instruction.c` parity)
-// ============================================================================
 
 fn field_type(file: &BytecodeFile, ty: u32, idx: u32) -> Option<u32> {
     let t = file.types.get(ty);
@@ -1100,10 +1088,6 @@ fn verify_instruction(
     Ok(())
 }
 
-// ============================================================================
-// Whole-program initializer dependency summaries (`src/bytecode/verify-program.c`)
-// ============================================================================
-
 struct CallGraph {
     from: Vec<u32>,
     to: Vec<u32>,
@@ -1136,7 +1120,6 @@ impl CallGraph {
     }
 }
 
-/// Iterative Kosaraju SCC condensation (`src/bytecode/verify-program.c:summaries`).
 fn compute_required_summaries(g: &mut CallGraph, nodes: usize, required: &mut [u32]) {
     let mut stack = vec![0u32; nodes];
     let mut cursor = vec![0u32; nodes];
@@ -1310,11 +1293,6 @@ fn verify_program_init(file: &BytecodeFile) -> Result<ProgramInit, LoadError> {
     })
 }
 
-// ============================================================================
-// Per-function CFG, known-case, and linear ownership/borrow/token flow
-// (`src/bytecode/verify.c` parity)
-// ============================================================================
-
 struct Flow<'a> {
     file: &'a BytecodeFile,
     fn_def: &'a FunctionDef,
@@ -1465,7 +1443,6 @@ impl<'a> Flow<'a> {
             return Err(self.refuse(0, "function has no entry instruction"));
         }
 
-        // First mark exact instruction starts so synthetic BytecodeFiles cannot jump mid-instruction.
         let mut starts = vec![false; code_len + 1];
         {
             let mut pc = 0u32;
@@ -1573,7 +1550,6 @@ impl<'a> Flow<'a> {
             }
         }
 
-        // Reachability BFS from block 0.
         let mut seen = vec![false; block_count as usize];
         let mut queue = Vec::with_capacity(block_count as usize);
         queue.push(0u32);
@@ -2191,18 +2167,11 @@ impl<'a> Flow<'a> {
     }
 }
 
-// ============================================================================
-// Public entry points
-// ============================================================================
-
-/// Runs full section-9 verification over an already structurally decoded `BytecodeFile`.
 pub fn verify_module(file: &BytecodeFile) -> Result<(), LoadError> {
     verify_module_with_site(file).map_err(|(err, _)| err)
 }
 
-/// Runs full section-9 verification and also reports the failing function index when applicable.
 pub(crate) fn verify_module_with_site(file: &BytecodeFile) -> Result<(), (LoadError, Option<u32>)> {
-    // 1. Map keys and Set elements must have Hash ability.
     for t in &file.types.items {
         if matches!(t.kind, TypeKind::Set | TypeKind::Map)
             && (file.types.abilities(t.parameters[0]) & ABILITY_HASH) == 0
@@ -2214,7 +2183,6 @@ pub(crate) fn verify_module_with_site(file: &BytecodeFile) -> Result<(), (LoadEr
         }
     }
 
-    // 2. Linked promise parameters must match subject parameters + result.
     for (i, fn_def) in file.functions.iter().enumerate() {
         if fn_def.kind != FunctionKind::Promise || file.debug[i].subject == NO_INDEX {
             continue;
@@ -2235,7 +2203,6 @@ pub(crate) fn verify_module_with_site(file: &BytecodeFile) -> Result<(), (LoadEr
         }
     }
 
-    // 3. Every closure constant must have its closure layout.
     for c in &file.constants {
         if file.types.get(c.ty).kind == TypeKind::Function
             && let ConstantValue::Closure(fn_idx) = c.value
@@ -2248,18 +2215,14 @@ pub(crate) fn verify_module_with_site(file: &BytecodeFile) -> Result<(), (LoadEr
         }
     }
 
-    // 4. Whole-program global initializer summaries.
     let program = verify_program_init(file).map_err(|e| (e, None))?;
 
-    // 5. Per-function CFG, instruction types, known-case, and linear ownership/borrow/token flow.
     for i in 0..file.functions.len() as u32 {
         let mut flow = Flow::new(file, i, Some(&program), None, false);
         flow.run::<fn(u32, &[bool]) -> bool>(None)
             .map_err(|e| (e, Some(i)))?;
     }
 
-    // 6. Reject `Sqlite.stats_raw` / `Sqlite.reset_stats_raw` transitively reachable from
-    // non-spec entry functions (`init`, services, or module-0 `main`).
     verify_sqlite_stats_not_in_prod(file)?;
 
     Ok(())
@@ -2366,9 +2329,6 @@ fn verify_sqlite_stats_not_in_prod(file: &BytecodeFile) -> Result<(), (LoadError
     Ok(())
 }
 
-/// Replays dataflow verification over a single function and returns the pre-instruction
-/// readability mask for every register at instruction boundary `pc`
-/// (matches `mo_image_registers_readable` in `src/bytecode/image.c`).
 pub fn registers_readable(
     file: &BytecodeFile,
     function_idx: u32,
@@ -2377,7 +2337,6 @@ pub fn registers_readable(
     registers_readable_with_work(file, function_idx, pc).map(|(mask, _)| mask)
 }
 
-/// Like [`registers_readable`], also returning the verifier step count (for bounded-work tests).
 pub fn registers_readable_with_work(
     file: &BytecodeFile,
     function_idx: u32,
@@ -2404,8 +2363,6 @@ pub fn registers_readable_with_work(
     Ok((flow.readable, flow.work))
 }
 
-/// Streaming readability replay visiting every instruction boundary once in DFS order
-/// (matches `mo_image_visit_readable` in `src/bytecode/verify.c`).
 pub fn visit_readable<F>(file: &BytecodeFile, function_idx: u32, visit: F) -> Result<(), LoadError>
 where
     F: FnMut(u32, &[bool]) -> bool,

@@ -1,4 +1,3 @@
-## Typed row decoding, write metadata and transaction helpers for Sqlite.
 module Sqlite
 expose ExecResult(..),
 QueryStats(..),
@@ -15,20 +14,17 @@ to_text
 use Date
 use Json
 
-## Write metadata returned by `db.execute`.
 struct ExecResult
   changes: Int
   last_insert_rowid: Int
 end
 
-## SQL statement counts and parameterized SQL templates recorded on a fake test database.
 struct QueryStats
   query_count: Int
   exec_count: Int
   statements: List(Text)
 end
 
-## Why decoding `Sqlite.Rows` into a typed struct failed.
 enum SqliteDecodeError
   MissingColumn(name: Text)
   TypeMismatch(column: Text, expected: Text, got: Text)
@@ -36,7 +32,6 @@ enum SqliteDecodeError
   ExpectedOneRow(got: Int)
 end
 
-## The decode error as a readable message.
 fn to_text(error: SqliteDecodeError) : Text
   examples
     MissingColumn(name: "email").to_text == "missing SQL column 'email'"
@@ -51,7 +46,6 @@ fn to_text(error: SqliteDecodeError) : Text
   end
 end
 
-## Runs a write statement and returns affected row count and `last_insert_rowid`.
 fn execute(db: Sqlite.Database, statement: Text, values: List(Sqlite.Value)) : Result(
   ExecResult,
   SqliteError
@@ -62,18 +56,15 @@ fn execute(db: Sqlite.Database, statement: Text, values: List(Sqlite.Value)) : R
   end
 end
 
-## Returns parameterized SQL counts and templates recorded on a fake or in-memory test database.
 fn stats(db: Sqlite.Database) : QueryStats
   (query_count, exec_count, statements) = db.stats_raw
   QueryStats(query_count: query_count, exec_count: exec_count, statements: statements)
 end
 
-## Clears the SQL counts and statement log recorded on a fake or in-memory test database.
 fn reset_stats(db: Sqlite.Database) : Unit
   db.reset_stats_raw
 end
 
-## Runs `work` inside a `BEGIN IMMEDIATE` transaction, committing on `Ok` and rolling back on `Error`.
 fn transaction(
   db: Sqlite.Database,
   work: fn(Sqlite.Database) : Result(T, E),
@@ -97,7 +88,6 @@ fn transaction(
   end
 end
 
-## Runs `work(tx, ctx)` inside a `BEGIN IMMEDIATE` transaction, committing on `Ok` and rolling back on `Error`.
 fn transaction_with(
   db: Sqlite.Database,
   ctx: C,
@@ -107,7 +97,6 @@ fn transaction_with(
   transaction(db, fn(tx) work(tx, ctx) end, on_sql)
 end
 
-## Decodes every row in `rows` into a struct `T` by matching SQL column names to field names.
 fn decode(rows: Sqlite.Rows) : Result(List(T), SqliteDecodeError)
   if rows.columns.empty?
     stop "compiler-lowered Sqlite.decode"
@@ -116,7 +105,6 @@ fn decode(rows: Sqlite.Rows) : Result(List(T), SqliteDecodeError)
   end
 end
 
-## Decodes the single row in `rows` into a struct `T`, or returns `ExpectedOneRow`.
 fn decode_one(rows: Sqlite.Rows) : Result(T, SqliteDecodeError)
   if rows.columns.empty?
     stop "compiler-lowered Sqlite.decode_one"
@@ -125,7 +113,6 @@ fn decode_one(rows: Sqlite.Rows) : Result(T, SqliteDecodeError)
   end
 end
 
-## Decodes zero or one row in `rows` into `Option(T)`, or returns `ExpectedOneRow` when more than one.
 fn decode_optional(rows: Sqlite.Rows) : Result(Option(T), SqliteDecodeError)
   if rows.columns.empty?
     stop "compiler-lowered Sqlite.decode_optional"

@@ -1,15 +1,11 @@
-//! Deterministic work budget accounting for compiler passes.
-
 use thiserror::Error;
 
-/// Returned when a compiler pass exhausts its work budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[error("work budget exhausted (limit: {limit})")]
 pub struct BudgetExceeded {
     pub limit: u64,
 }
 
-/// Counts bounded work units and refuses once `limit` would be exceeded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkBudget {
     limit: u64,
@@ -37,8 +33,6 @@ impl WorkBudget {
         self.limit.saturating_sub(self.used)
     }
 
-    /// Charges `units` against the budget, failing without partial charge if
-    /// doing so would exceed `self.limit`.
     pub fn charge(&mut self, units: u64) -> Result<(), BudgetExceeded> {
         let Some(next) = self.used.checked_add(units) else {
             return Err(BudgetExceeded { limit: self.limit });
@@ -50,7 +44,6 @@ impl WorkBudget {
         Ok(())
     }
 
-    /// Charges one work unit.
     pub fn step(&mut self) -> Result<(), BudgetExceeded> {
         self.charge(1)
     }

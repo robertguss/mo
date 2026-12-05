@@ -1,5 +1,3 @@
-//! Type graph analysis, productivity ranks, and boundary counts (`src/tools/inputs-prepare.c`).
-
 use mo_bytecode::{CaseShape, LayoutKind, NO_INDEX, TypeKind};
 use mo_def::limits::MO_LIMIT_INPUT_DEPTH;
 

@@ -1,5 +1,3 @@
-//! All 15 `BIGINT_*` standard library primitives (`src/prim/bigint.c` parity).
-
 use mo_heap::rrb::MoList;
 use std::cmp::Ordering;
 

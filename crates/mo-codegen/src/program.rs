@@ -1,6 +1,3 @@
-//! Whole-program declaration lowering, global initializer synthesis, service descriptor
-//! emission, and final bytecode assembly matching `src/codegen/program.c` and `src/codegen/compile.c`.
-
 use std::collections::HashSet;
 
 use mo_bytecode::types::TypeTable;
@@ -176,7 +173,6 @@ impl<'a> Compiler<'a> {
             }
         }
 
-        // Pass 1: declare all nominal Core data types.
         for (i, d) in p.data.iter().enumerate() {
             let Some(name) = self.intern_name(&d.name) else {
                 return false;
@@ -197,7 +193,6 @@ impl<'a> Compiler<'a> {
             }
         }
 
-        // Pass 2: define cases and fields for all Core data types.
         for (i, d) in p.data.iter().enumerate() {
             if d.ctors.is_empty() {
                 return self.fail(
@@ -272,7 +267,6 @@ impl<'a> Compiler<'a> {
             }
         }
 
-        // Modules from source metadata or synthetic `%Core`.
         match &p.metadata {
             Metadata::Source(meta) => {
                 for m in &meta.modules {
@@ -319,7 +313,6 @@ impl<'a> Compiler<'a> {
             }
         }
 
-        // Declare Core functions.
         for (i, fun) in p.funs.iter().enumerate() {
             self.current_name = Some(fun.name.clone());
             let fmeta = match &p.metadata {
@@ -859,7 +852,6 @@ impl<'a> Compiler<'a> {
         self.declaration = None;
         self.span = None;
 
-        // Populate reachable shapes via mo_bytecode::validate::service_reach (Tarjan SCC).
         let mut by_type: Vec<Option<usize>> = vec![None; self.types.items.len()];
         for (idx, sh) in self.shapes.iter().enumerate() {
             debug_assert!((sh.ty as usize) < by_type.len() && by_type[sh.ty as usize].is_none());
@@ -881,7 +873,6 @@ impl<'a> Compiler<'a> {
 
     pub fn emit_all(&mut self) -> Option<Vec<u8>> {
         let count = self.function_count as usize;
-        // Snapshot finalized parameter ownership for register allocation.
         let param_ownership: Vec<Vec<ParamOwnership>> = self.funs[..count]
             .iter()
             .map(|f| f.parameters.iter().map(|p| p.ownership).collect())

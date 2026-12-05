@@ -1,7 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Live multi-worker HTTP/1.1 streaming SSE tests (`mo serve` + `SseBroker` + `Api.sse_*`).
-
 #[cfg(all(unix, test))]
 mod unix_tests {
     use std::error::Error;
@@ -254,7 +252,6 @@ end
         let mut guard = ServeGuard { child };
         let port = wait_ready_port(&ready_file, &mut guard.child)?;
 
-        // 1. Open SSE streams on room:a and room:b; verify chunked framing & no leaked internal headers.
         let mut sub_a = open_sse_stream(port, "/events?topic=room:a", None)?;
         assert!(
             sub_a.headers.starts_with("HTTP/1.1 200 OK"),
@@ -270,7 +267,6 @@ end
         let mut sub_b = open_sse_stream(port, "/events?topic=room:b", None)?;
         sub_b.read_until_contains("event: ready\ndata: {\"topic\":\"room:b\"}\n\n")?;
 
-        // 2. Open 4 more SSE subscribers (6 total > --workers 4) and prove HTTP requests never starve.
         let mut extras = Vec::new();
         for _ in 0..4 {
             let mut s = open_sse_stream(port, "/events?topic=room:extra", None)?;
@@ -283,7 +279,6 @@ end
             assert_eq!(bdy, "\"pong\"");
         }
 
-        // 3. Emit to room:a -> delivered to sub_a with id: 1; verify directive stripped from /emit response.
         let (emit_st, emit_hdrs, emit_bdy) = http_request(
             port,
             "POST",
@@ -295,7 +290,6 @@ end
         let received_a = sub_a.read_until_contains("id: 1\nevent: msg\n")?;
         assert!(received_a.contains("\"msg\":\"hello\""));
 
-        // Emit to room:b (id: 2) -> verify sub_b receives id: 2 and sub_a stays isolated (never sees room:b msg).
         let (emit_b_st, _, _) = http_request(
             port,
             "POST",
@@ -305,7 +299,6 @@ end
         assert_eq!(emit_b_st, 200);
         sub_b.read_until_contains("beta-only")?;
 
-        // 4. Close sub_a, emit id: 3 while disconnected, reconnect with Last-Event-ID: 1 -> replays id: 3, not id: 2!
         drop(sub_a);
         let (emit_3_st, _, _) = http_request(
             port,
@@ -321,11 +314,9 @@ end
         assert!(!replayed.contains("beta-only"));
         assert!(!replayed.contains("resync_required"));
 
-        // 5. Cursor ahead of server seq (simulating server restart) emits resync_required.
         let mut stale_cursor = open_sse_stream(port, "/events?topic=room:a", Some("9999"))?;
         stale_cursor.read_until_contains("event: resync_required")?;
 
-        // 6. Clean SIGTERM shutdown while SSE streams remain open.
         if let Some(pid) = rustix::process::Pid::from_raw(guard.child.id() as i32) {
             rustix::process::kill_process(pid, rustix::process::Signal::TERM)?;
         }
@@ -738,7 +729,6 @@ end
         r2.read_until_contains("event: ai.done")?;
         r3.read_until_contains("event: ai.done")?;
 
-        // 2. Anthropic SSE transform
         let mut ant = open_post_sse_stream(port, "/ask-anthropic", "{}")?;
         let ant_body =
             ant.read_until_contains("event: ai.done\ndata: {\"model\":\"claude\"}\n\n")?;
@@ -746,7 +736,6 @@ end
         assert!(ant_body.contains("data: {\"delta\":\"stream.\"}"));
         assert!(!ant_body.contains("ant-secret"));
 
-        // 3. Idle timeout emits sanitized ai.error without ai.done
         let mut to_stream = open_post_sse_stream(port, "/ask-timeout", "{}")?;
         let to_body = to_stream.read_until_contains("event: ai.error")?;
         assert!(to_body.contains("\"upstream_timeout\""));
@@ -754,7 +743,6 @@ end
         assert!(!to_body.contains("upstream-secret-xyz"));
         assert_eq!(to_stream.read_next_chunk_text()?, "");
 
-        // 4. Non-2xx upstream status emits upstream_http_status without leaking upstream headers/secrets
         let mut err_stream = open_post_sse_stream(port, "/ask-429", "{}")?;
         let err_body = err_stream.read_until_contains("event: ai.error")?;
         assert!(err_body.contains("\"upstream_http_status\""));
@@ -992,7 +980,6 @@ end
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicUsize};
 
-        // 1. Package with allow = [] cannot call Api.sse_relay_stream (E1111).
         let pkg_dir = temp_dir("relay-ceiling")?;
         let dep_dir = pkg_dir.join("untrusted");
         fs::create_dir_all(&dep_dir)?;
@@ -1044,7 +1031,6 @@ end
         );
         let _ = fs::remove_dir_all(&pkg_dir);
 
-        // 2. Runtime allow_hosts narrowing and forged X-Mo-Sse-Relay headers never open sockets.
         let up_listener = TcpListener::bind("127.0.0.1:0")?;
         up_listener.set_nonblocking(true)?;
         let up_port = up_listener.local_addr()?.port();

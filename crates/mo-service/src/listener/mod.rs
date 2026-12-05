@@ -1,6 +1,3 @@
-//! Nonblocking TCP and Unix domain socket listeners with dual-listener `poll` multiplexing
-//! (`src/host/listener.c` parity).
-
 pub mod credentials;
 pub mod signals;
 
@@ -21,33 +18,21 @@ use mo_def::limits::{MO_LIMIT_MCP_CONNECTIONS, MO_LIMIT_MCP_TOKEN_BYTES};
 
 use credentials::Bearer;
 
-/// Listener operation status (`enum mo_listener_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListenerStatus {
-    /// Operation succeeded.
     Ok,
-    /// Nonblocking operation would block; try again after `poll`.
     Again,
-    /// Peer closed its write end cleanly.
     Eof,
-    /// Socket/filesystem I/O error.
     Io,
-    /// Memory allocation refused.
     Memory,
-    /// Connection table is full (`MO_LIMIT_MCP_CONNECTIONS`).
     Full,
-    /// Connection key no longer refers to a live slot.
     Stale,
-    /// Invalid listener configuration (non-loopback without `--expose`, invalid address, etc.).
     Config,
-    /// Missing or invalid bearer token environment variable.
     Credential,
-    /// Bind address/port is already in use.
     AddressInUse,
 }
 
 impl ListenerStatus {
-    /// Canonical human-readable status message (`mo_listener_status_text`).
     #[must_use]
     pub const fn text(self) -> Option<&'static str> {
         match self {
@@ -65,70 +50,46 @@ impl ListenerStatus {
     }
 }
 
-/// Bitflags for `poll` readiness (`enum mo_listener_event`).
 pub const EVENT_READABLE: u32 = 1;
-/// Connection socket is writable.
 pub const EVENT_WRITABLE: u32 = 2;
-/// Connection socket encountered hangup/error.
 pub const EVENT_ERROR: u32 = 4;
 
-/// Configuration for opening a TCP listener (`struct mo_listener_config`).
 #[derive(Debug, Clone)]
 pub struct ListenerConfig {
-    /// IP address string (defaults to `"127.0.0.1"` when `None`).
     pub address: Option<String>,
-    /// TCP port (`0` selects an ephemeral port).
     pub port: u16,
-    /// Whether non-loopback addresses are allowed.
     pub expose: bool,
 }
 
-/// Stable connection handle (`struct mo_listener_key`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConnectionKey {
-    /// Slot index in the listener's connection table.
     pub slot: usize,
-    /// Monotonic generation counter preventing ABA reuse.
     pub generation: u64,
 }
 
-/// Monotonic and wall-clock timestamps in microseconds (`struct mo_listener_time`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ListenerTime {
-    /// Microseconds since listener epoch.
     pub monotonic_us: u64,
-    /// Microseconds since Unix epoch.
     pub wall_us: i64,
 }
 
-/// Readiness interest specification for one connection.
 #[derive(Debug, Clone, Copy)]
 pub struct Interest {
-    /// Target connection handle.
     pub key: ConnectionKey,
-    /// Requested event bitmask (`EVENT_READABLE | EVENT_WRITABLE`).
     pub events: u32,
 }
 
-/// Input to `wait` / `wait_pair`.
 #[derive(Debug, Clone)]
 pub struct WaitRequest {
-    /// Monotonic deadline in microseconds (`u64::MAX` for no deadline).
     pub until_us: u64,
-    /// Whether to poll the listening socket for incoming connections.
     pub accept: bool,
-    /// Connection interests to poll.
     pub interests: Vec<Interest>,
 }
 
-/// Readiness result returned from `wait` / `wait_pair`.
 #[derive(Debug, Clone)]
 pub struct WaitReady {
-    /// Timestamp sampled immediately after `poll`.
     pub now: ListenerTime,
-    /// Whether the listening socket has a pending connection.
     pub accept: bool,
-    /// Event bitmask corresponding 1-to-1 with `WaitRequest::interests`.
     pub events: Vec<u32>,
 }
 
@@ -183,7 +144,6 @@ struct Slot {
     generation: u64,
 }
 
-/// Cross-thread handle to inject accepted Unix domain connections and/or wake a headless [`Listener`].
 #[cfg(unix)]
 #[derive(Clone)]
 pub struct ListenerInjectHandle {
@@ -193,14 +153,12 @@ pub struct ListenerInjectHandle {
 
 #[cfg(unix)]
 impl ListenerInjectHandle {
-    /// Queues an already-accepted/paired [`UnixStream`] for pickup in [`Listener::accept`] and wakes polling.
     pub fn inject(&self, stream: UnixStream) {
         let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         guard.push_back(stream);
         let _ = (&*self.wake_tx).write(b"w");
     }
 
-    /// Wakes `poll`/`wait_pair` immediately without enqueuing a stream.
     pub fn wake(&self) {
         let _guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         let _ = (&*self.wake_tx).write(b"w");
@@ -221,8 +179,6 @@ fn drain_nonblocking_unix(rx: &mut UnixStream) {
     }
 }
 
-/// Binds a `0600` Unix domain socket cleanly, refusing symlinks or non-sockets and probing/replacing
-/// dead sockets left after abrupt termination (`SIGKILL`).
 #[cfg(unix)]
 pub fn bind_unix_socket(path: &Path) -> Result<UnixListener, ListenerStatus> {
     #[cfg(target_os = "linux")]
@@ -238,7 +194,6 @@ pub fn bind_unix_socket(path: &Path) -> Result<UnixListener, ListenerStatus> {
         if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
             return Err(ListenerStatus::Io);
         }
-        // Probe whether a live server is still listening on this socket.
         match UnixStream::connect(path) {
             Ok(_) => return Err(ListenerStatus::Io),
             Err(e)
@@ -257,13 +212,11 @@ pub fn bind_unix_socket(path: &Path) -> Result<UnixListener, ListenerStatus> {
     let bind_res = UnixListener::bind(path);
     let _ = rustix::process::umask(prev_mask);
     let unix = bind_res.map_err(|_| ListenerStatus::Io)?;
-    // Enforce 0600 permissions explicitly regardless of prior umask.
     let _ = rustix::fs::chmod(path, rustix::fs::Mode::from_bits_truncate(0o600));
     unix.set_nonblocking(true).map_err(|_| ListenerStatus::Io)?;
     Ok(unix)
 }
 
-/// Nonblocking TCP or Unix domain socket listener with bounded connection table.
 pub struct Listener {
     socket: Option<ListenerSocket>,
     #[cfg(unix)]
@@ -290,13 +243,11 @@ impl Drop for Listener {
     }
 }
 
-/// Checks if an IP address is loopback (`127.0.0.0/8` or `::1`).
 #[must_use]
 pub fn is_loopback_ip(ip: IpAddr) -> bool {
     ip.is_loopback()
 }
 
-/// Validates and parses a bind address string, enforcing `--expose` for non-loopback addresses.
 pub fn parse_bind_ip(address: Option<&str>, expose: bool) -> Result<IpAddr, ListenerStatus> {
     let text = address.unwrap_or("127.0.0.1");
     let ip: IpAddr = text.parse().map_err(|_| ListenerStatus::Config)?;
@@ -318,7 +269,6 @@ impl Listener {
         slots
     }
 
-    /// Opens a TCP listener with bearer authentication from `token_env` (`mo_listener_open`).
     pub fn open_tcp(
         config: &ListenerConfig,
         token_env: Option<&str>,
@@ -355,8 +305,6 @@ impl Listener {
         })
     }
 
-    /// Creates a headless listener with an internal wake pipe + Unix-stream injection queue
-    /// for driving `ProtocolServer` from background workers or `--admin-socket`.
     #[cfg(unix)]
     pub fn open_headless_with_wake(is_admin: bool) -> io::Result<(Self, ListenerInjectHandle)> {
         let (wake_rx, wake_tx) = UnixStream::pair()?;
@@ -384,10 +332,6 @@ impl Listener {
         ))
     }
 
-    /// Opens a `0600` Unix domain socket admin listener (`mo_listener_open_unix`).
-    ///
-    /// Probes an existing socket path to distinguish an active listener (refused with `Io`)
-    /// from a stale socket file left after `SIGKILL` (unlinked and replaced).
     #[cfg(unix)]
     pub fn open_unix(path: &Path) -> Result<Self, ListenerStatus> {
         let unix = bind_unix_socket(path)?;
@@ -405,19 +349,16 @@ impl Listener {
         })
     }
 
-    /// Returns the bound TCP port (`0` for Unix domain listeners).
     #[must_use]
     pub fn port(&self) -> u16 {
         self.port
     }
 
-    /// Returns `true` if this is an admin Unix socket listener.
     #[must_use]
     pub fn is_admin(&self) -> bool {
         self.is_admin
     }
 
-    /// Returns current monotonic and wall-clock timestamps in microseconds.
     #[must_use]
     pub fn now(&self) -> ListenerTime {
         let monotonic_us = self.epoch.elapsed().as_micros() as u64;
@@ -430,8 +371,6 @@ impl Listener {
         }
     }
 
-    /// Stops accepting new connections by closing the listening socket while keeping
-    /// active connections open to drain (`mo_listener_stop_accepting`).
     pub fn stop_accepting(&mut self) {
         self.socket = None;
         #[cfg(unix)]
@@ -444,7 +383,6 @@ impl Listener {
         }
     }
 
-    /// Authenticates a bearer token slice (`Authorization: Bearer <token>` slice).
     #[must_use]
     pub fn authenticate(&self, token_bytes: &[u8]) -> bool {
         if self.is_admin {
@@ -459,7 +397,6 @@ impl Listener {
         bearer.check(token_bytes)
     }
 
-    /// Accepts one pending connection if a slot is available.
     pub fn accept(&mut self) -> Result<ConnectionKey, ListenerStatus> {
         let Some(slot_idx) = self.slots.iter().position(|s| s.stream.is_none()) else {
             return Err(ListenerStatus::Full);
@@ -532,7 +469,6 @@ impl Listener {
         slot.stream.as_mut().ok_or(ListenerStatus::Stale)
     }
 
-    /// Nonblocking read from a connection.
     pub fn read(&mut self, key: ConnectionKey, buf: &mut [u8]) -> Result<usize, ListenerStatus> {
         let stream = self.slot_mut(key)?;
         match stream.read(buf) {
@@ -544,7 +480,6 @@ impl Listener {
         }
     }
 
-    /// Nonblocking write to a connection.
     pub fn write(&mut self, key: ConnectionKey, buf: &[u8]) -> Result<usize, ListenerStatus> {
         let stream = self.slot_mut(key)?;
         match stream.write(buf) {
@@ -556,14 +491,12 @@ impl Listener {
         }
     }
 
-    /// Half-closes the write side of a connection (`shutdown(SHUT_WR)`).
     pub fn half_close(&mut self, key: ConnectionKey) -> Result<(), ListenerStatus> {
         let stream = self.slot_mut(key)?;
         let _ = stream.shutdown_write();
         Ok(())
     }
 
-    /// Closes a connection and frees its slot.
     pub fn close_connection(&mut self, key: ConnectionKey) {
         if let Some(slot) = self.slots.get_mut(key.slot)
             && slot.generation == key.generation
@@ -572,7 +505,6 @@ impl Listener {
         }
     }
 
-    /// Returns the number of currently active connections.
     #[must_use]
     pub fn active_connections(&self) -> usize {
         self.slots.iter().filter(|s| s.stream.is_some()).count()
@@ -597,8 +529,6 @@ impl Listener {
     }
 }
 
-/// Polls a primary listener and an optional admin listener simultaneously
-/// (`mo_listener_wait_pair`).
 #[cfg(unix)]
 pub fn wait_pair(
     primary: &Listener,
@@ -669,7 +599,7 @@ pub fn wait_pair(
     }
 
     let wait_us = if deadline == u64::MAX {
-        50_000u64 // Cap poll sleep at 50ms so signal checks stay responsive.
+        50_000u64
     } else {
         deadline.saturating_sub(now.monotonic_us).min(50_000)
     };

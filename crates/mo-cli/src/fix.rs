@@ -1,5 +1,3 @@
-//! `mo fix` implementation (`src/tools/fix.c` & `src/tools/execute.c:fix_files` parity).
-
 use std::io::Write;
 
 use mo_base::{DiagBag, Diagnostic, Edit, Fix, SourceMap, Span, edits_overlap};
@@ -11,7 +9,6 @@ use crate::cli::{Cli, Command};
 use crate::fs_util::{FileIdentity, replace_file, stat_identity};
 use crate::render::write_diagnostics;
 
-/// Error returned when applying fixes produces a file exceeding `MO_LIMIT_FILE_SIZE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[error("the fixed file exceeds this build's file size limit")]
 pub struct FixSizeLimitError;
@@ -33,11 +30,6 @@ fn fix_fits(fix: &Fix, file: u32, length: u32, taken: &[&Edit]) -> bool {
     true
 }
 
-/// Applies every non-overlapping single-fix diagnostic targeting `file` into a fresh byte buffer,
-/// matching `src/tools/fix.c:mo_fix_source`.
-///
-/// Returns `Ok((fixed_bytes, applied_fix_count))`, or `Err(FixSizeLimitError)` if the
-/// resulting buffer would exceed `MO_LIMIT_FILE_SIZE`.
 pub fn fix_source(
     sources: &SourceMap,
     file: u32,
@@ -94,10 +86,6 @@ pub fn fix_source(
     Ok((out, applied))
 }
 
-/// Applies fixes for source 0 and atomically replaces `path`.
-///
-/// Returns `Ok(true)` if rewritten, `Ok(false)` if no fix applied, or `Err(problem)`
-/// describing why rewriting failed.
 pub fn apply_fixes(
     path: &[u8],
     original: &FileIdentity,
@@ -117,8 +105,6 @@ pub fn apply_fixes(
     }
 }
 
-/// Reports `E1407` alone for a file that `mo fix` cannot read or replace
-/// (`src/tools/execute.c:refuse_fix`).
 #[must_use]
 pub fn refuse_fix(
     path: &[u8],
@@ -149,9 +135,6 @@ pub fn refuse_fix(
     )
 }
 
-/// Filters out diagnostics whose primary file is another file passed on the `mo fix` command line
-/// (matched by `(dev, ino)` so different paths to the same file deduplicate),
-/// matching `src/tools/execute.c:leave_given`.
 pub fn leave_given(
     cli: &Cli,
     file_index: usize,

@@ -1,6 +1,3 @@
-//! Arena-indexed CPS state, continuations, work tasks, and helper builders
-//! (`src/lower/cps.h` parity, zero raw pointers / zero `Rc<RefCell<_>>`).
-
 use mo_check::{
     CheckedArm, CheckedBinding, CheckedBindingId, CheckedBody, CheckedExprId, CheckedExpression,
     CheckedPattern, CheckedPatternId, ModuleId, TypeId,
@@ -124,10 +121,8 @@ pub(crate) struct Task {
     pub(crate) diagnostic: bool,
 }
 
-/// Arena-backed CPS body lowerer (`struct body` in `src/lower/cps.h`).
 pub(crate) struct BodyLowerer<'a, 'b> {
     pub(crate) p: &'a mut Lowering<'b>,
-    /// Index into `p.instances` when lowering a function/spec, or `None` when lowering a constant.
     pub(crate) instance_idx: Option<usize>,
     pub(crate) owner: ModuleId,
     pub(crate) syntax_module: ModuleId,

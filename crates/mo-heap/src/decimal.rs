@@ -1,9 +1,3 @@
-//! Exact 128-bit fixed-point Decimal arithmetic (`src/base/decimal.c` parity).
-//!
-//! A Mo `Decimal` stores `value * 10^-18` in `i128`, bounded to `-(2^127 - 1) .. +(2^127 - 1)`
-//! (rejecting `i128::MIN`). Multiplication and division use 256-bit intermediates with
-//! round-to-nearest, ties-to-even.
-
 pub const DECIMAL_SCALE: i128 = 1_000_000_000_000_000_000;
 pub const DECIMAL_SCALE_U128: u128 = 1_000_000_000_000_000_000;
 pub const DECIMAL_MAX: i128 = i128::MAX;

@@ -1,47 +1,8 @@
-/* Mo's capability operations: everything a program can do to the world outside it
- * (docs/design/bytecode.md, section 7).
- *
- * The checker, the code generator, the verifier, the VM and the host all read this table, and
- * none of them keeps its own copy. docs/design/library.md has a row for every line, which make
- * library-map checks, and tests/test_tables.c checks the lines themselves. Define HOSTOP before
- * including the file, which undefines it at its end:
- *
- *     #define HOSTOP(id, module, name, signature, params, bugs, spec_only, wire_id) ...
- *     #include "base/hostops.def"
- *
- * The first six columns are those of base/prims.def, and its header says what they hold. An
- * operation takes its capability as its first parameter, which is borrowed: the host
- * instruction reads it and calls the operation in its table, real or fake (bytecode.md 4.6 and
- * 7). ReadFiles is a capability type of its own (bytecode.md 2.1), so its operations have lines
- * of their own, which the host runs with the same code as Files's, on a handle marked
- * read-only. print and error return Unit, so their signatures have no result type, as a Mo
- * function type that returns Unit has none (reference 5.6).
- *
- * The fake constructors take no capability, so host calls them by their id alone. A
- * constructor consumes the contents it makes the fake from, which become the fake's state, as
- * Files.in_memory consumes its map (bytecode.md 7). Every other argument is borrowed, and a fake
- * that keeps one, as a fake console keeps the lines it prints, keeps a duplicate.
- *
- * "too many open handles" is the bug of bytecode.md 7: the number of open handles on real
- * folders has a named limit. within and read_only each make a handle, which holds its own
- * descriptor until it is dropped. now stops when the real clock reads a time outside the years
- * 1 to 9999, which no Time can hold (bytecode.md 2.2).
- *
- * spec_only: a bool, true for the operations only spec code may use, which the verifier
- * refuses anywhere else (bytecode.md 9, item 6): the fake constructors, and Console's printed
- * and printed_errors (reference 12.4).
- *
- * SIMOP is a separate VM-handled family. Its rows have no fixed Mo signature:
- * direct service/tool selectors supply argument and result types. Ordinary
- * HOSTOP readers, including host, ignore it, just as they ignore STOREOP.
- *
- * The lines follow docs/design/library.md, capability by capability. */
 
 #ifndef HOSTOP
 #error "Define HOSTOP(id, module, name, signature, params, bugs, spec_only, wire_id) before including base/hostops.def."
 #endif
 
-/*     id                      module       name              Mo signature                                           params bugs                                  spec only */
 HOSTOP(ARGS_LIST,              "Args",      "list",           "fn(Args) : List(Text)",                               "b",   "",                                   false, 0)
 HOSTOP(ARGS_OF,                "Args",      "of",             "fn(List(Text)) : Args",                               "o",   "",                                   true, 1)
 
@@ -168,9 +129,6 @@ HOSTOP(COMMAND_PROCESS_CLOSE_STDIN_RAW, "Command", "close_stdin_raw", "fn(Comman
 
 #undef HOSTOP
 
-/* Runtime-owned store capability. No Mo type, signature or bytecode operation:
- * handlers cannot obtain this capability. Both disk and memory stores execute
- * these operations through mo_store_call. Ordinary HOSTOP readers ignore them. */
 #ifndef STOREOP
 #define STOREOP(id)
 #endif
@@ -179,9 +137,6 @@ STOREOP(APPEND)
 STOREOP(SNAPSHOT)
 #undef STOREOP
 
-/* Separate typed runtime-only diagnostic capability operations. They never
- * advance head, touch snapshot/log or change user_version. The pair-writing
- * API has a three-way committed/refused/unsafe result, unlike recovery writes. */
 #ifndef FAILUREOP
 #define FAILUREOP(id, function)
 #endif

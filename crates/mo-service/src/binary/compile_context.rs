@@ -1,6 +1,3 @@
-//! Compile context (`MOCC\x01`) and compile metadata (`MOCS\x01`) binary codecs,
-//! exact ports of `src/base/compile-context.c` and `src/base/compile-metadata.c`.
-
 use mo_base::utf8::is_valid_utf8;
 use mo_def::limits::{
     MO_LIMIT_BUNDLE_BYTES, MO_LIMIT_BUNDLE_FILES, MO_LIMIT_BUNDLE_PATH_BYTES,
@@ -9,64 +6,42 @@ use mo_def::limits::{
 
 use super::{read_u32_le, read_u64_le, sha256_bytes};
 
-/// Binary magic for compile contexts (`MOCC\x01`).
 pub const COMPILE_CONTEXT_MAGIC: &[u8; 5] = b"MOCC\x01";
 
-/// Binary magic for compile metadata (`MOCS\x01`).
 pub const COMPILE_METADATA_MAGIC: &[u8; 5] = b"MOCS\x01";
 
-/// One synthesized `UpgradeOld.<Name>.mo` file stored inside `MOCC\x01` or `MOCS\x01`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompileFile {
-    /// Path of the form `UpgradeOld.<Ident>.mo`.
     pub path: String,
-    /// Valid UTF-8 source text (no NUL bytes).
     pub source: Vec<u8>,
 }
 
-/// One tool handler signature entry inside `MOCS\x01`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompileToolEntry {
-    /// Tool name.
     pub name: String,
-    /// 32-byte SHA-256 signature digest.
     pub digest: [u8; 32],
 }
 
-/// One timer handler entry inside `MOCS\x01`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompileTimerEntry {
-    /// Timer name (`"every <interval>"` or handler name).
     pub name: String,
-    /// Interval in microseconds (`1..=i64::MAX`).
     pub interval: u64,
 }
 
-/// Decoded `MOCS\x01` compile metadata (`src/base/compile-metadata.h:mo_compile_metadata`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompileMetadata {
-    /// Service bearer token environment variable name.
     pub token: String,
-    /// Raw canonical `MOSV\x01` state schema bytes.
     pub schema: Vec<u8>,
-    /// Synthesized `UpgradeOld.*.mo` type files (sorted by path).
     pub types: Vec<CompileFile>,
-    /// Tool signature descriptors (sorted by name).
     pub tools: Vec<CompileToolEntry>,
-    /// Timer descriptors (sorted by name).
     pub timers: Vec<CompileTimerEntry>,
 }
 
-/// Decoded `MOCC\x01` compile context (`src/base/compile-context.h:mo_compile_context`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompileContext {
-    /// Migration function name (empty if none).
     pub migration: String,
-    /// Synthesized `UpgradeOld.*.mo` files (sorted by path).
     pub files: Vec<CompileFile>,
-    /// Optional embedded `MOCS\x01` metadata bytes.
     pub metadata: Option<Vec<u8>>,
-    /// SHA-256 digest of the serialized `MOCC\x01` bytes.
     pub digest: [u8; 32],
 }
 
@@ -140,7 +115,6 @@ fn write_text(out: &mut Vec<u8>, bytes: &[u8]) -> Option<()> {
     Some(())
 }
 
-/// Encodes `MOCS\x01` compile metadata.
 #[must_use]
 pub fn write_compile_metadata(meta: &CompileMetadata) -> Option<Vec<u8>> {
     if meta.token.is_empty()
@@ -212,7 +186,6 @@ pub fn write_compile_metadata(meta: &CompileMetadata) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Decodes and validates `MOCS\x01` compile metadata.
 #[must_use]
 pub fn read_compile_metadata(bytes: &[u8]) -> Option<CompileMetadata> {
     if bytes.len() < 25 || bytes.len() as u64 > MO_LIMIT_BUNDLE_BYTES {
@@ -299,7 +272,6 @@ pub fn read_compile_metadata(bytes: &[u8]) -> Option<CompileMetadata> {
     })
 }
 
-/// Encodes a `MOCC\x01` compile context, returning `(bytes, sha256_digest)`.
 #[must_use]
 pub fn write_compile_context(
     migration: &str,
@@ -346,7 +318,6 @@ pub fn write_compile_context(
     Some((out, digest))
 }
 
-/// Validates and decodes a `MOCC\x01` compile context.
 #[must_use]
 pub fn read_compile_context(bytes: &[u8]) -> Option<CompileContext> {
     if bytes.len() < 13 || bytes.len() as u64 > MO_LIMIT_BUNDLE_BYTES {

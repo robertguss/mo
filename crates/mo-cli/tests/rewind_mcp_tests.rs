@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! End-to-end integration tests for `mo rewind FILE.motrace` (time-travel debugging)
-//! and its 6-tool stdio JSON-RPC 2.0 MCP server mode (`--mcp`).
-
 use std::error::Error;
 use std::fs;
 use std::io::Write;

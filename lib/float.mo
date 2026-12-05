@@ -1,17 +1,12 @@
-## Floating-point constants, helpers, and tests of reference section 14.
 module Float
 expose pi, infinity, nan, finite?, parse
 
-## Closest Float to pi.
 pi = 3.141592653589793e0
 
-## Positive IEEE-754 infinity.
 infinity = 1e0 / 0e0
 
-## Quiet IEEE-754 not-a-number value.
 nan = 0e0 / 0e0
 
-## True when x is finite (neither NaN nor infinite).
 fn finite?(x: Float) : Bool
   examples
     1.5e0.finite? == true
@@ -22,7 +17,6 @@ fn finite?(x: Float) : Bool
   not x.nan? and not x.infinite?
 end
 
-## Parses a Float from text using `Text.to_float`.
 fn parse(text: Text) : Option(Float)
   examples
     Float.parse("1e-6") == Some(1e-6)

@@ -1,9 +1,6 @@
 module Files
 expose walk, FileStat(..), stat, copy
 
-## Every entry below folder, each named by its path from folder: a folder's entries in list's
-## order, each folder followed by what's inside it. It doesn't enter links, and stops at the
-## first folder it can't read. It is ReadFiles.walk, on this capability read-only.
 fn walk(files: Files, folder: Text) : Result(List(Entry), FileError)
   examples
     Files.in_memory({"b.txt": "", "a/c.txt": "", "a/d/e.txt": ""}).walk(".") ==

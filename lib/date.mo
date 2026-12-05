@@ -1,5 +1,3 @@
-## Validated Gregorian calendar dates (years 1..9999) with exact integer calendar arithmetic,
-## ISO-8601 `"YYYY-MM-DD"` formatting and parsing, and custom `Text` / `Json` abilities.
 module Date
 expose Date,
 Weekday(..),
@@ -24,7 +22,6 @@ end_of_month,
 short_label
 use Json
 
-## Opaque validated Gregorian date in years 1..9999. Field order matches chronological order.
 struct Date
   year: Int
   month: Int
@@ -48,7 +45,6 @@ fn leap_year?(y: Int) : Bool
   (y.floor_mod(4) == 0 and y.floor_mod(100) != 0) or y.floor_mod(400) == 0
 end
 
-## Number of days in Gregorian `month` (1..12) of `year` (1..9999), or `0` if out of range.
 fn days_in_month(y: Int, m: Int) : Int
   examples
     days_in_month(2026, 1) == 31
@@ -73,7 +69,6 @@ fn days_in_month(y: Int, m: Int) : Int
   end
 end
 
-## Constructs a validated Gregorian `Date`, returning `None` for out-of-range dates.
 fn from_ymd(y: Int, m: Int, d: Int) : Option(Date)
   examples
     from_ymd(2026, 11, 21) != None
@@ -107,7 +102,6 @@ fn is_hyphen?(bs: Bytes, idx: Int) : Bool
   end
 end
 
-## Parses a strict ISO-8601 calendar date `"YYYY-MM-DD"`.
 fn parse_iso(text: Text) : Option(Date)
   examples
     parse_iso("2026-11-21") == from_ymd(2026, 11, 21)
@@ -131,7 +125,6 @@ fn parse_iso(text: Text) : Option(Date)
   from_ymd(y0 * 1000 + y1 * 100 + y2 * 10 + y3, m0 * 10 + m1, d0 * 10 + d1)
 end
 
-## Extracts the UTC calendar `Date` of a `Time` instant.
 fn from_time_utc(t: Time) : Date
   examples
     case Time.parse("2026-11-21T23:59:59Z")
@@ -160,7 +153,6 @@ fn pad4(n: Int) : Text
   end
 end
 
-## Formats `d` as ISO-8601 `"YYYY-MM-DD"`.
 fn to_iso(d: Date) : Text
   examples
     (from_ymd(2026, 3, 5) or Date(year: 1970, month: 1, day: 1)).to_iso == "2026-03-05"
@@ -174,17 +166,14 @@ fn to_iso(d: Date) : Text
   "#{pad4(d.year)}-#{pad2(d.month)}-#{pad2(d.day)}"
 end
 
-## Custom `Text` ability: renders `Date` as `"YYYY-MM-DD"`.
 fn to_text(d: Date) : Text
   to_iso(d)
 end
 
-## Custom `Json` encoding: serializes `Date` as JSON string `"YYYY-MM-DD"`.
 fn to_json(d: Date) : Json
   Json.String(to_iso(d))
 end
 
-## Custom `Json` decoding: decodes JSON string `"YYYY-MM-DD"` into a validated `Date`.
 fn from_json(j: Json) : Result(Date, Text)
   case j
     Json.String(s):
@@ -198,22 +187,18 @@ fn from_json(j: Json) : Result(Date, Text)
   end
 end
 
-## Calendar year (1..9999).
 fn year(d: Date) : Int
   d.year
 end
 
-## Calendar month (1..12).
 fn month(d: Date) : Int
   d.month
 end
 
-## Day of month (1..31).
 fn day(d: Date) : Int
   d.day
 end
 
-## Formats `d` as `"YYYY-MM"`.
 fn year_month(d: Date) : Text
   examples
     (from_ymd(2026, 11, 21) or Date(year: 1970, month: 1, day: 1)).year_month == "2026-11"
@@ -247,7 +232,6 @@ fn from_epoch_days(z: Int) : Option(Date)
   from_ymd(yr, m, d)
 end
 
-## Day of the week for `d` (Monday through Sunday).
 fn weekday(d: Date) : Weekday
   examples
     (from_ymd(1970, 1, 1) or Date(year: 1970, month: 1, day: 1)).weekday == Thursday
@@ -273,7 +257,6 @@ fn weekday(d: Date) : Weekday
   end
 end
 
-## Adds `days` (positive, zero, or negative) to `d`, returning `None` outside years 1..9999.
 fn add_days(d: Date, days: Int) : Option(Date)
   examples
     (from_ymd(2024, 2, 28) or Date(year: 1970, month: 1, day: 1)).add_days(1) ==
@@ -290,8 +273,6 @@ fn add_days(d: Date, days: Int) : Option(Date)
   end
 end
 
-## Adds `months` (positive, zero, or negative) to `d`, clamping month-end days safely
-## (e.g. `2026-01-31` + 1 month = `2026-02-28`) and returning `None` outside years 1..9999.
 fn add_months(d: Date, months: Int) : Option(Date)
   examples
     (from_ymd(2026, 1, 31) or Date(year: 1970, month: 1, day: 1)).add_months(1) ==
@@ -320,7 +301,6 @@ fn add_months(d: Date, months: Int) : Option(Date)
   end
 end
 
-## Signed number of calendar days from `a` to `b` (`b - a`).
 fn days_between(a: Date, b: Date) : Int
   examples
     days_between(
@@ -342,7 +322,6 @@ fn days_between(a: Date, b: Date) : Int
   to_epoch_days(b) - to_epoch_days(a)
 end
 
-## First day of `d`'s calendar month.
 fn first_of_month(d: Date) : Date
   examples
     (from_ymd(2026, 11, 21) or Date(year: 1970, month: 1, day: 1)).first_of_month == (
@@ -357,7 +336,6 @@ fn first_of_month(d: Date) : Date
   Date(year: d.year, month: d.month, day: 1)
 end
 
-## Last day of `d`'s calendar month.
 fn end_of_month(d: Date) : Date
   examples
     (from_ymd(2026, 2, 10) or Date(year: 1970, month: 1, day: 1)).end_of_month == (
@@ -406,7 +384,6 @@ fn month_abbrev(m: Int) : Text
   end
 end
 
-## Short human-readable label such as `"Nov 21, 2026"`.
 fn short_label(d: Date) : Text
   examples
     (from_ymd(2026, 11, 21) or Date(year: 1970, month: 1, day: 1)).short_label == "Nov 21, 2026"

@@ -20,7 +20,6 @@ pub fn call(
     args: &mut [Value],
 ) -> Result<Value, PrimError> {
     match prim {
-        // Range primitives
         PrimId::RangeContains => {
             let (start, end) = args[0].as_range();
             let n = args[1].as_int();
@@ -45,7 +44,6 @@ pub fn call(
             Ok(heap.alloc_list(items)?)
         }
 
-        // List primitives
         PrimId::ListEmpty => Ok(heap.alloc_list(VecDeque::new())?),
         PrimId::ListSize => Ok(Value::Int(args[0].as_list().len() as i64)),
         PrimId::ListIsEmpty => Ok(Value::Bool(args[0].as_list().is_empty())),
@@ -258,7 +256,6 @@ pub fn call(
             Ok(heap.alloc_text(out)?)
         }
 
-        // Map primitives
         PrimId::MapEmpty => {
             let t = types.get(result_ty);
             Ok(heap.alloc_map(MoMap::new(t.parameters[0], t.parameters[1]))?)
@@ -335,7 +332,6 @@ pub fn call(
             Ok(heap.alloc_list(items)?)
         }
 
-        // Set primitives
         PrimId::SetEmpty => {
             let t = types.get(result_ty);
             Ok(heap.alloc_set(MoSet::new(t.parameters[0]))?)

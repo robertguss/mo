@@ -1,5 +1,3 @@
-//! `mo format` implementation (`src/tools/format.c` parity).
-
 use std::io::{self, Read, Write};
 use std::thread;
 
@@ -125,7 +123,6 @@ fn format_one_file(
         );
         return;
     }
-    // Check via lstat before opening: a FIFO or device must never block the command.
     let Some(original) = lstat_regular(path) else {
         format_problem(
             diags,
@@ -323,8 +320,6 @@ fn format_stdin(options: FormatOptions, output: &mut dyn Write, errors: &mut dyn
     if failed || dropped != 0 { 1 } else { 0 }
 }
 
-/// Runs `mo format` on stdin or on each independent file in `cli.files`
-/// (`src/tools/format.c:mo_format_files`).
 #[must_use]
 pub fn format_files(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
     let options = FormatOptions::new(100, display_width_bytes);

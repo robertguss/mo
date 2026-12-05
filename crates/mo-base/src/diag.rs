@@ -1,6 +1,3 @@
-//! Compiler diagnostics, fixes, edit-overlap validation, and bounded collection
-//! (`src/base/diag.c` parity).
-
 use std::borrow::Cow;
 use std::fmt;
 
@@ -10,11 +7,6 @@ use thiserror::Error;
 
 use crate::source::Span;
 
-/// Owned text payload inside a diagnostic.
-///
-/// Stores raw bytes (not requiring UTF-8) so diagnostics can faithfully carry
-/// arbitrary byte paths or headlines, matching `src/base/diag.c` and
-/// `tests/cli/render-{text,json}.golden`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DiagText(Vec<u8>);
 
@@ -70,7 +62,6 @@ impl fmt::Display for DiagText {
     }
 }
 
-/// Primary or secondary source annotation on a diagnostic.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Label {
     pub span: Span,
@@ -97,7 +88,6 @@ impl Label {
     }
 }
 
-/// Single replacement or insertion edit belonging to a [`Fix`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Edit {
     pub span: Span,
@@ -114,7 +104,6 @@ impl Edit {
     }
 }
 
-/// Machine-applicable suggested fix consisting of non-overlapping edits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fix {
     pub title: Option<DiagText>,
@@ -128,7 +117,6 @@ impl Fix {
     }
 }
 
-/// Complete compiler diagnostic matching `struct mo_diag`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
     pub code: ErrorCode,
@@ -179,10 +167,6 @@ impl Diagnostic {
     }
 }
 
-/// Returns whether two edits overlap in the same file, matching `src/base/diag.c:mo_edits_overlap`.
-///
-/// Two insertions at the exact same offset overlap; an insertion at the start or end
-/// boundary of a non-empty replacement does not overlap.
 #[must_use]
 pub const fn edits_overlap(a: &Edit, b: &Edit) -> bool {
     if a.span.file != b.span.file {
@@ -196,7 +180,6 @@ pub const fn edits_overlap(a: &Edit, b: &Edit) -> bool {
     a.span.start < b.span.end && b.span.start < a.span.end
 }
 
-/// Structural invariant errors in a diagnostic passed to [`DiagBag::push`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum DiagValidationError {
     #[error("span end precedes span start")]
@@ -252,7 +235,6 @@ fn validate_diag(diag: &Diagnostic) -> Result<(), DiagValidationError> {
     Ok(())
 }
 
-/// Estimates the diagnostic payload byte footprint matching `src/base/diag.c:count_diag`.
 fn diag_byte_cost(diag: &Diagnostic) -> Option<usize> {
     const LABEL_BYTES: usize = 24;
     const FIX_BYTES: usize = 24;
@@ -283,8 +265,6 @@ fn diag_byte_cost(diag: &Diagnostic) -> Option<usize> {
     Some(size)
 }
 
-/// Bounded collection of diagnostics enforcing `MO_LIMIT_DIAGNOSTICS` and
-/// `MO_LIMIT_DIAGNOSTICS_SIZE`, matching `struct mo_diags`.
 #[derive(Debug, Clone)]
 pub struct DiagBag {
     items: Vec<Diagnostic>,
@@ -292,8 +272,6 @@ pub struct DiagBag {
     used_bytes: usize,
 }
 
-/// Baseline array reservation matching `mo_diags_init` reserving
-/// `MO_LIMIT_DIAGNOSTICS * sizeof(struct mo_diag)` from the 64 MiB diagnostics budget.
 const DIAG_TABLE_OVERHEAD: usize = (MO_LIMIT_DIAGNOSTICS as usize) * 80;
 
 impl Default for DiagBag {
@@ -337,18 +315,11 @@ impl DiagBag {
         self.used_bytes
     }
 
-    /// Returns whether any diagnostic was recorded or dropped.
     #[must_use]
     pub fn has_any(&self) -> bool {
         !self.items.is_empty() || self.dropped > 0
     }
 
-    /// Validates and records `diag`, normalizing `diag.section = diag.code.section()`.
-    ///
-    /// Returns:
-    /// - `Ok(true)` if kept.
-    /// - `Ok(false)` if dropped due to count or memory limits (`dropped` is incremented).
-    /// - `Err(err)` if `diag` violates structural diagnostic invariants.
     pub fn push(&mut self, mut diag: Diagnostic) -> Result<bool, DiagValidationError> {
         validate_diag(&diag)?;
         diag.section = diag.code.section();
@@ -372,14 +343,11 @@ impl DiagBag {
         Ok(true)
     }
 
-    /// Stably sorts diagnostics by `(primary.span.file, primary.span.start)`,
-    /// matching `src/base/diag.c:mo_diags_sort`.
     pub fn sort(&mut self) {
         self.items
             .sort_by_key(|d| (d.primary.span.file, d.primary.span.start));
     }
 
-    /// Retains only diagnostics satisfying `predicate`, preserving `dropped`.
     pub fn retain(&mut self, predicate: impl FnMut(&Diagnostic) -> bool) {
         self.items.retain(predicate);
     }

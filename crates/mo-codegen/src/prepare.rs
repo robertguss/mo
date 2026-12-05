@@ -1,6 +1,3 @@
-//! Core expression preparation, closure lifting, capture resolution, and missing-context
-//! back-propagation matching `src/codegen/prepare.c`.
-
 use mo_bytecode::{
     ConstantDef, ConstantValue, FunctionDef, FunctionKind, NO_INDEX, ParamOwnership, ParameterDef,
     TypeKind,
@@ -569,7 +566,6 @@ impl<'a> Compiler<'a> {
                     let body_id = body_opt?;
                     let body_clone = self.node(body_id).clone();
                     let body_ty = body_clone.ty;
-                    // Arm wrapper holds pattern registers independently of its body's binders.
                     let wrapper_id = self.alloc_node(Node {
                         children: vec![body_id],
                         binds: regs,

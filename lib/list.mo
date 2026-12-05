@@ -26,7 +26,6 @@ windows,
 pop_first,
 pop_last
 
-## The results of f on each element, in order.
 fn map(items: List(T), f: fn(T) : U) : List(U)
   examples
     [1, 2, 3].map(fn(n) n * 2 end) == [2, 4, 6]
@@ -41,7 +40,6 @@ fn map(items: List(T), f: fn(T) : U) : List(U)
   mapped
 end
 
-## The elements for which pred is true, in order.
 fn filter(items: List(T), pred: fn(T) : Bool) : List(T)
   examples
     [1, 2, 3, 4].filter(fn(n) n % 2 == 0 end) == [2, 4]
@@ -57,7 +55,6 @@ fn filter(items: List(T), pred: fn(T) : Bool) : List(T)
   kept
 end
 
-## The values in the Some results of f, in order.
 fn filter_map(items: List(T), f: fn(T) : Option(U)) : List(U)
   examples
     ["1", "x", "3"].filter_map(fn(t) t.to_int end) == [1, 3]
@@ -73,7 +70,6 @@ fn filter_map(items: List(T), f: fn(T) : Option(U)) : List(U)
   kept
 end
 
-## The elements of every list f gives, joined in order.
 fn flat_map(items: List(T), f: fn(T) : List(U)) : List(U)
   examples
     [1, 2].flat_map(fn(n) [n, n * 10] end) == [1, 10, 2, 20]
@@ -86,7 +82,6 @@ fn flat_map(items: List(T), f: fn(T) : List(U)) : List(U)
   joined
 end
 
-## Folds the list from the left, starting from start.
 fn reduce(items: List(T), start: A, f: fn(A, T) : A) : A
   examples
     [1, 2, 3].reduce(0, fn(sum, n) sum + n end) == 6
@@ -100,7 +95,6 @@ fn reduce(items: List(T), start: A, f: fn(A, T) : A) : A
   total
 end
 
-## Whether pred is true for at least one element; it stops at the first.
 fn any?(items: List(T), pred: fn(T) : Bool) : Bool
   examples
     [1, 2, 3].any?(fn(n) n > 2 end)
@@ -114,7 +108,6 @@ fn any?(items: List(T), pred: fn(T) : Bool) : Bool
   false
 end
 
-## The elements ordered by key, smallest first; equal keys keep their order.
 fn sort_by(items: List(T), key: fn(T) : K) : List(T) where K: Order
   examples
     ["ccc", "a", "bb"].sort_by(fn(t) t.byte_count end) == ["a", "bb", "ccc"]
@@ -126,7 +119,6 @@ fn sort_by(items: List(T), key: fn(T) : K) : List(T) where K: Order
   sorted.map(fn(pair) pair.1 end)
 end
 
-## The elements in order, smallest first; equal elements keep their order.
 fn sort(items: List(T)) : List(T) where T: Order
   examples
     [3, 1, 2].sort == [1, 2, 3]
@@ -140,7 +132,6 @@ fn sort(items: List(T)) : List(T) where T: Order
   sorted.map(fn(pair) pair.1 end)
 end
 
-## Merge sort on the first part of each pair. It is stable: on equal keys the left list goes first.
 fn sort_keyed(pairs: List((K, T))) : List((K, T)) where K: Order
   size = pairs.size
   if size < 2
@@ -171,7 +162,6 @@ fn merge_keyed(left: List((K, T)), right: List((K, T))) : List((K, T)) where K: 
   merged.concat(left.drop(i)).concat(right.drop(j))
 end
 
-## The smallest element, or the first of several equal ones; None for an empty list.
 fn min(items: List(T)) : Option(T) where T: Order
   examples
     [3, 1, 2].min == Some(1)
@@ -192,7 +182,6 @@ fn min(items: List(T)) : Option(T) where T: Order
   best
 end
 
-## The elements by the key f gives, each key's elements in order, keys in the order they first appear.
 fn group_by(items: List(T), key: fn(T) : K) : Map(K, List(T))
   examples
     [1, 2, 3, 4].group_by(fn(n) n % 2 end) == {1: [1, 3], 0: [2, 4]}
@@ -212,7 +201,6 @@ fn group_by(items: List(T), key: fn(T) : K) : Map(K, List(T))
   groups
 end
 
-## The first element for which pred is true, or None; it stops there.
 fn find(items: List(T), pred: fn(T) : Bool) : Option(T)
   examples
     [1, 2, 3].find(fn(n) n > 1 end) == Some(2)
@@ -225,7 +213,6 @@ fn find(items: List(T), pred: fn(T) : Bool) : Option(T)
   None
 end
 
-## Whether pred is true for every element; it stops at the first that isn't.
 fn all?(items: List(T), pred: fn(T) : Bool) : Bool
   examples
     [2, 4].all?(fn(n) n % 2 == 0 end)
@@ -239,7 +226,6 @@ fn all?(items: List(T), pred: fn(T) : Bool) : Bool
   true
 end
 
-## How many elements pred is true for.
 fn count(items: List(T), pred: fn(T) : Bool) : Int
   examples
     [1, 2, 3, 4].count(fn(n) n % 2 == 0 end) == 2
@@ -255,7 +241,6 @@ fn count(items: List(T), pred: fn(T) : Bool) : Int
   total
 end
 
-## The elements ordered by key, largest first; equal keys keep their order.
 fn sort_by_desc(items: List(T), key: fn(T) : K) : List(T) where K: Order
   examples
     ["a", "ccc", "bb"].sort_by_desc(fn(t) t.byte_count end) == ["ccc", "bb", "a"]
@@ -268,7 +253,6 @@ fn sort_by_desc(items: List(T), key: fn(T) : K) : List(T) where K: Order
   sorted.map(fn(pair) pair.1 end)
 end
 
-## Merge sort on the first part of each pair, largest first. On equal keys the left list goes first.
 fn sort_keyed_desc(pairs: List((K, T))) : List((K, T)) where K: Order
   size = pairs.size
   if size < 2
@@ -299,7 +283,6 @@ fn merge_keyed_desc(left: List((K, T)), right: List((K, T))) : List((K, T)) wher
   merged.concat(left.drop(i)).concat(right.drop(j))
 end
 
-## The largest element, or the first of several equal ones; None for an empty list.
 fn max(items: List(T)) : Option(T) where T: Order
   examples
     [3, 1, 2].max == Some(3)

@@ -1,9 +1,3 @@
-//! Live durable service runtime (`src/vm/service.c` parity).
-//!
-//! Manages authoritative service state, write-ahead log persistence, periodic snapshotting,
-//! crash recovery replay, timer scheduling, failure capture, supervisor restarts/stops,
-//! and live image swapping.
-
 pub mod failure;
 pub mod swap;
 
@@ -27,164 +21,98 @@ use crate::store::{ServiceStore, StoreRecord, StoreRecordKind, StoreStatus};
 
 use failure::{FailureBuildParams, build_failure_payload};
 
-/// Status of a service lifecycle or handler operation (`enum mo_service_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceStatus {
-    /// Operation succeeded.
     Ok,
-    /// Handler failed with a defect, limit, or save refusal (service stayed alive or restarted).
     Failed,
-    /// Service supervisor stopped the service after repeated restarts.
     Stopped,
-    /// Backing store I/O failure or unsafe store.
     StoreIo,
-    /// Backing store data is damaged or incompatible with this image.
     Corrupt,
-    /// Out of memory or value limit refused.
     Memory,
-    /// Mailbox is full.
     Full,
-    /// Invalid tool index or argument count.
     Invalid,
 }
 
-/// Summary of one recently applied message kept in memory for `mo-log`.
 #[derive(Debug, Clone)]
 pub struct RecentLogEntry {
-    /// Sequence number.
     pub sequence: u64,
-    /// Arrival wall-clock timestamp in microseconds since epoch.
     pub arrival: i64,
-    /// Tool or timer index.
     pub handler: u32,
-    /// `true` if timer tick.
     pub timer: bool,
-    /// Handler display name.
     pub name: String,
-    /// Whether this was a read-only call (not persisted to WAL).
     pub read_only: bool,
-    /// Encoded argument byte sizes.
     pub argument_bytes: Vec<u32>,
 }
 
-/// Timer scheduling slot.
 #[derive(Debug, Clone, Copy)]
 pub struct TimerSlot {
-    /// Interval in microseconds.
     pub interval_us: u64,
-    /// Next due monotonic timestamp in microseconds.
     pub next_due_us: u64,
 }
 
-/// Supervisor health tracking (`mo-supervisor`).
 #[derive(Debug, Clone, Default)]
 pub struct SupervisorState {
-    /// Monotonic timestamps of recent failures within `MO_LIMIT_SERVICE_FAILURE_WINDOW_US`.
     pub failures: VecDeque<u64>,
-    /// Monotonic timestamps of recent restarts within `MO_LIMIT_SERVICE_RESTART_WINDOW_US`.
     pub restarts: VecDeque<u64>,
-    /// Total failures observed since start.
     pub total_failures: u64,
-    /// Total restarts performed since start.
     pub total_restarts: u64,
-    /// Whether the supervisor has permanently stopped the service.
     pub stopped: bool,
-    /// Last stop/failure reason.
     pub last_reason: Option<String>,
-    /// Last captured failure id (if any).
     pub last_failure_id: Option<u64>,
 }
 
-/// Live service event emitted to stdout/stderr observers (`struct mo_service_event`).
 #[derive(Debug, Clone)]
 pub enum ServiceEvent {
-    /// Failure captured into the store.
     FailureCaptured {
-        /// Failure record id (`0` if capture was refused).
         id: u64,
-        /// Handler name.
         handler: String,
-        /// Canonical one-line status reason (`service handler failed`, etc.).
         reason: String,
-        /// Sanitized defect report text (never allows forged `mo serve: ` lines).
         defect_text: String,
     },
-    /// Service restarted after hitting the failure window threshold.
     Restarted {
-        /// Total restart count (`1..=3`).
         restarts: u64,
-        /// Reason text.
         reason: String,
     },
-    /// Service permanently stopped after hitting the restart window threshold.
     Stopped {
-        /// Reason text.
         reason: String,
     },
 }
 
-/// Retained event summary for `mo-supervisor` and `mo-overview` (`struct mo_service_event_summary`).
 #[derive(Debug, Clone)]
 pub struct ServiceEventSummary {
-    /// Monotonic event sequence number.
     pub number: u64,
-    /// Kind string: `"failure"`, `"restart"`, `"stop"`, or `"upgrade"`.
     pub kind: &'static str,
-    /// Reason string.
     pub reason: String,
-    /// Handler function name (empty if none).
     pub handler_name: String,
-    /// Wall clock timestamp in microseconds.
     pub wall_us: i64,
-    /// Monotonic elapsed microseconds since start.
     pub elapsed_us: u64,
-    /// Captured failure record id (`0` if none).
     pub record_id: u64,
-    /// Reason why failure record was unavailable (empty if available).
     pub record_unavailable: String,
 }
 
-/// Runtime metrics exposed via `mo-memory` and `mo-overview`.
 #[derive(Debug, Clone, Default)]
 pub struct ServiceMetrics {
-    /// Cumulative VM instructions executed by handlers and timers.
     pub handler_work: u64,
-    /// Peak handler heap usage in bytes.
     pub handler_heap_peak: usize,
-    /// Peak diagnostic scratch usage in bytes (`diagnostic_scratch_peak`).
     pub diagnostic_scratch_peak: usize,
-    /// Total mutating calls applied.
     pub mutations: u64,
-    /// Total read-only calls served.
     pub reads: u64,
-    /// Total timer ticks applied.
     pub timer_ticks: u64,
-    /// Total snapshots written.
     pub snapshots: u64,
 }
 
-/// Result of invoking a service tool handler.
 #[derive(Debug)]
 pub struct ToolCallResult {
-    /// Outcome status.
     pub status: ServiceStatus,
-    /// Encoded `MOSV\x01` raw return value of `tool.result_type` (`Ok` status only).
     pub reply_encoded: Option<Vec<u8>>,
-    /// Whether service state was updated and persisted by this call.
     pub updated: bool,
-    /// Sequence number after the call.
     pub sequence: u64,
-    /// Failure reason message when `status != ServiceStatus::Ok`.
     pub error_message: Option<String>,
-    /// Captured failure id if a failure record was persisted.
     pub failure_id: Option<u64>,
-    /// VM instructions consumed.
     pub work: u64,
-    /// Events produced during the call.
     pub events: Vec<ServiceEvent>,
 }
 
-/// Durable live service execution loop (`struct mo_service`).
 pub struct ServiceLoop {
     pub(crate) image: Image,
     pub(crate) service_idx: u32,
@@ -210,11 +138,6 @@ pub struct ServiceLoop {
 }
 
 impl ServiceLoop {
-    /// Opens or recovers a durable service against `store` (`mo_service_start`).
-    ///
-    /// If `store` is empty, runs the service's `start` initializer and persists the initial
-    /// snapshot at sequence 0 (unless `defer_initial_snapshot` is true, in which case the
-    /// caller records the initial snapshot atomically with the `program` row!).
     #[expect(
         clippy::too_many_arguments,
         reason = "service initialization needs explicit image, store, limits, identity, and timestamps"
@@ -228,7 +151,7 @@ impl ServiceLoop {
         build_label: String,
         now_mono_us: u64,
         defer_initial_snapshot: bool,
-    ) -> Result<(Self, bool /* was_empty */), ServiceStatus> {
+    ) -> Result<(Self, bool), ServiceStatus> {
         let (svc, was_empty, _replayed) = Self::open_with_expected_image(
             image,
             service_idx,
@@ -243,9 +166,6 @@ impl ServiceLoop {
         Ok((svc, was_empty))
     }
 
-    /// Opens or recovers a durable service, verifying snapshot and log frames against
-    /// `expected_image_key` when provided (used for verified adoption when `head.image`
-    /// differs from the newly compiled image key). Returns `(service, was_empty, replayed_count)`.
     #[expect(
         clippy::too_many_arguments,
         reason = "service recovery needs explicit image, store, limits, identity, timestamps, and optional expected image key"
@@ -260,7 +180,7 @@ impl ServiceLoop {
         now_mono_us: u64,
         defer_initial_snapshot: bool,
         expected_image_key: Option<u64>,
-    ) -> Result<(Self, bool /* was_empty */, u64 /* replayed */), ServiceStatus> {
+    ) -> Result<(Self, bool, u64), ServiceStatus> {
         let svc = image
             .file()
             .services
@@ -422,8 +342,6 @@ impl ServiceLoop {
         ))
     }
 
-    /// Constructs a [`ServiceLoop`] directly from already-activated state bytes at `sequence`
-    /// without running recovery replay (used after empty-tail fallback startup upgrade).
     #[expect(
         clippy::too_many_arguments,
         reason = "direct service loop construction needs image, store, limits, identity, sequence, state bytes, and timestamp"
@@ -485,126 +403,105 @@ impl ServiceLoop {
         })
     }
 
-    /// Returns the active [`BytecodeFile`].
     #[must_use]
     pub fn file(&self) -> &BytecodeFile {
         self.image.file()
     }
 
-    /// Returns the active [`Image`].
     #[must_use]
     pub fn image(&self) -> &Image {
         &self.image
     }
 
-    /// Returns the active [`ServiceDef`].
     #[must_use]
     pub fn service_def(&self) -> &ServiceDef {
         &self.image.file().services[self.service_idx as usize]
     }
 
-    /// Returns the active service index.
     #[must_use]
     pub fn service_index(&self) -> u32 {
         self.service_idx
     }
 
-    /// Returns the service image key (`program_checksum ^ ((service_idx as u64) << 32)`).
     #[must_use]
     pub fn image_key(&self) -> u64 {
         self.image_key
     }
 
-    /// Returns the 32-byte build runtime identity digest.
     #[must_use]
     pub fn build_digest(&self) -> [u8; 32] {
         self.build_digest
     }
 
-    /// Returns the build label string.
     #[must_use]
     pub fn build_label(&self) -> &str {
         &self.build_label
     }
 
-    /// Returns the 32-byte state schema SHA-256 digest.
     #[must_use]
     pub fn schema_digest(&self) -> [u8; 32] {
         self.schema_digest
     }
 
-    /// Returns the current committed logical sequence number.
     #[must_use]
     pub fn sequence(&self) -> u64 {
         self.sequence
     }
 
-    /// Returns the sequence number of the last compacted snapshot.
     #[must_use]
     pub fn snapshot_sequence(&self) -> u64 {
         self.snapshot_sequence
     }
 
-    /// Returns the sequence number at which `encoded_state` was produced.
     #[must_use]
     pub fn encoded_sequence(&self) -> u64 {
         self.encoded_sequence
     }
 
-    /// Returns the current authoritative `MOSV\x01`-encoded state bytes.
     #[must_use]
     pub fn encoded_state(&self) -> &[u8] {
         &self.encoded_state
     }
 
-    /// Returns the live state value and its owning heap.
     #[must_use]
     pub fn state_value(&self) -> (&Heap, &Value) {
         (&self.state_heap, &self.state)
     }
 
-    /// Returns the configured VM [`Limits`].
     #[must_use]
     pub fn limits(&self) -> Limits {
         self.limits
     }
 
-    /// Returns a reference to the backing [`ServiceStore`].
     #[must_use]
     pub fn store(&self) -> &ServiceStore {
         &self.store
     }
 
-    /// Returns a mutable reference to the backing [`ServiceStore`].
     pub fn store_mut(&mut self) -> &mut ServiceStore {
         &mut self.store
     }
 
-    /// Returns the timer schedule slots.
     #[must_use]
     pub fn timers(&self) -> &[TimerSlot] {
         &self.timers
     }
 
-    /// Returns supervisor health state.
     #[must_use]
     pub fn supervisor(&self) -> &SupervisorState {
         &self.supervisor
     }
 
-    /// Returns recent applied log summaries.
     #[must_use]
     pub fn recent_log(&self) -> &VecDeque<RecentLogEntry> {
         &self.recent_log
     }
 
-    /// Returns retained supervisor/upgrade event summaries.
     #[must_use]
     pub fn event_log(&self) -> &VecDeque<ServiceEventSummary> {
         &self.event_log
     }
 
-    /// Records a service event summary (bounded to 64 entries).
     pub fn push_event_summary(&mut self, mut entry: ServiceEventSummary) {
         entry.number = self.next_event_number;
         self.next_event_number = self.next_event_number.saturating_add(1);
@@ -614,26 +511,22 @@ impl ServiceLoop {
         self.event_log.push_back(entry);
     }
 
-    /// Returns accumulated runtime metrics.
     #[must_use]
     pub fn metrics(&self) -> &ServiceMetrics {
         &self.metrics
     }
 
-    /// Returns `true` if the supervisor has permanently stopped the service.
     #[must_use]
     pub fn is_stopped(&self) -> bool {
         self.supervisor.stopped
     }
 
-    /// Records a diagnostic scratch peak observation (from operator view/export encoding).
     pub fn observe_diagnostic_scratch(&mut self, bytes: usize) {
         if bytes > self.metrics.diagnostic_scratch_peak {
             self.metrics.diagnostic_scratch_peak = bytes;
         }
     }
 
-    /// Returns the earliest due monotonic timestamp among all timers, if any.
     #[must_use]
     pub fn next_timer_deadline_us(&self) -> Option<u64> {
         if self.supervisor.stopped {
@@ -642,7 +535,6 @@ impl ServiceLoop {
         self.timers.iter().map(|t| t.next_due_us).min()
     }
 
-    /// Invokes tool `tool_idx` with `MOSV\x01`-encoded arguments (`mo_service_call`).
     pub fn call_tool(
         &mut self,
         tool_idx: u32,
@@ -1037,7 +929,6 @@ impl ServiceLoop {
         }
     }
 
-    /// Fires all due timers at `now_mono_us` / `wall_us`, returning any supervisor events.
     pub fn tick_timers(
         &mut self,
         now_mono_us: u64,
@@ -1309,7 +1200,6 @@ impl ServiceLoop {
             },
         });
 
-        // Update supervisor failure/restart windows.
         self.supervisor.total_failures += 1;
         self.supervisor.last_reason = Some(status_reason.to_string());
         let fwin = MO_LIMIT_SERVICE_FAILURE_WINDOW_US;
@@ -1336,7 +1226,6 @@ impl ServiceLoop {
             self.supervisor.total_restarts += 1;
             let restart_count = self.supervisor.restarts.len() as u64;
 
-            // Always emit restart event (including "3 of 3") before stopping!
             self.push_event_summary(ServiceEventSummary {
                 number: 0,
                 kind: "restart",
@@ -1393,33 +1282,28 @@ impl ServiceLoop {
         }
     }
 
-    /// Maximum mailbox capacity constant (`MO_LIMIT_SERVICE_MAILBOX`).
     #[must_use]
     pub const fn mailbox_capacity(&self) -> u64 {
         MO_LIMIT_SERVICE_MAILBOX
     }
 
-    /// Monotonic timestamp when this service started.
     #[must_use]
     pub fn started_mono_us(&self) -> u64 {
         self.started_mono_us
     }
 }
 
-/// Classifies a VM [`Defect`] into the canonical failure signature class (`0` = defect,
-/// `1` = work, `2` = memory).
 #[must_use]
 pub fn classify_defect(defect: &Defect) -> u8 {
     if defect.reason.contains("instruction budget") {
-        1 // work
+        1
     } else if defect.limit_name.is_some() || defect.reason.contains("out of memory") {
-        2 // memory
+        2
     } else {
-        0 // defect
+        0
     }
 }
 
-/// Extracts payload field `field` from a `Choice` value (`Result`/`Option`/enum).
 #[must_use]
 pub fn extract_choice_field(
     types: &mo_bytecode::types::TypeTable,
@@ -1455,8 +1339,6 @@ pub fn extract_choice_field(
     }
 }
 
-/// Sanitizes rendered defect lines so embedded newlines inside user strings can never
-/// start a forged `mo serve: ` event line at column 0 (`SERVE_FORGING`).
 fn sanitize_defect_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 16);
     for (idx, line) in raw.split('\n').enumerate() {
@@ -1471,8 +1353,6 @@ fn sanitize_defect_text(raw: &str) -> String {
     out
 }
 
-/// Extracts the short user-visible handler name from a compiled bytecode function name
-/// (e.g. `"Overloaded.tick@Count"` -> `"tick"`).
 #[must_use]
 pub fn short_handler_name(full: &str) -> &str {
     let before_at = full.split('@').next().unwrap_or(full);
@@ -1534,7 +1414,6 @@ fn replay_handler_label(
     }
 }
 
-/// Human-readable description for [`ServiceStatus`] (`mo_service_status_text`).
 #[must_use]
 pub fn service_status_text(st: ServiceStatus) -> &'static str {
     match st {
@@ -1615,7 +1494,6 @@ fn replay_one_message(
         (tool.function, file.string(tool.name).to_string(), v)
     };
 
-    // Sanity check parameter ownership count matches.
     let _ = ParamOwnership::Owned;
     let (outcome, _) = proc.call_with_budget(fn_idx, call_args, MO_LIMIT_SERVICE_WORK);
     let out_val = match outcome {

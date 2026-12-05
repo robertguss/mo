@@ -1,5 +1,3 @@
-## An HTTP/1.1 client: a request built a step at a time and sent over a `Network`, the response
-## that comes back, and a fake network's replies for a test.
 module Http
 expose Request(..),
 Response(..),
@@ -76,7 +74,6 @@ struct Response
   body: Bytes
 end
 
-## One Server-Sent Event frame decoded incrementally from a streaming HTTP response.
 struct SseEvent
   id: Option(Text)
   event: Option(Text)
@@ -98,7 +95,6 @@ struct HeadRead
   reusable?: Bool
 end
 
-## An open streaming HTTP/1.1 response handle backed by an active `Connection`.
 struct Stream
   status: Int
   headers: List((Text, Text))
@@ -121,7 +117,6 @@ enum HttpError
   TooLarge(limit: Int)
 end
 
-## Where a URL leads, and the path and query its request line asks for.
 struct Target
   secure: Bool
   authority: Text
@@ -130,35 +125,27 @@ struct Target
   path: Text
 end
 
-## A request as the bytes a connection sends, and where to send them.
 struct Wire
   target: Target
   bytes: Bytes
 end
 
-## The most the client reads of a response's headers and of its body, in bytes.
 struct Limits
   headers: Int
   body: Int
 end
 
-## How far a chunked body has been read: where the next chunk starts in what follows the
-## headers, the data of the chunks before it, and how many bytes that data is.
 struct Walk
   at: Int
   parts: List(Bytes)
   total: Int
 end
 
-## Why reading stopped short of a whole response: more bytes must come, and the walk says where
-## a chunked body is read on from, or it can never be one.
 enum Halt
   More(Walk)
   Bad(HttpError)
 end
 
-## A GET request for a URL, with no headers, no body, 30 seconds to finish in and a 16 MiB body
-## limit.
 fn get(url: Text) : Request
   examples
     get("http://example.org/a") ==
@@ -179,7 +166,6 @@ fn get(url: Text) : Request
   request("GET", url)
 end
 
-## A POST request for a URL.
 fn post(url: Text) : Request
   examples
     post("http://example.org/a") == request("POST", "http://example.org/a")
@@ -200,7 +186,6 @@ fn delete(url: Text) : Request
   request("DELETE", url)
 end
 
-## A request with any method, written as the server expects it, such as `DELETE`.
 fn request(method: Text, url: Text) : Request
   examples
     request("DELETE", "http://example.org/a").method == "DELETE"
@@ -223,8 +208,6 @@ fn request(method: Text, url: Text) : Request
   )
 end
 
-## The request with one more header. Headers are sent sorted by name, so the order of calls
-## with different names changes nothing.
 fn header(request: Request, name: Text, value: Text) : Request
   examples
     get("http://example.org/").header("Accept", "text/plain").header("Accept", "text/html").headers == [
@@ -257,7 +240,6 @@ fn bytes(request: Request, content_type: Text, body: Bytes) : Request
   with_body(request, content_type, body)
 end
 
-## The request with one more query parameter on its URL, percent-encoded.
 fn query(request: Request, name: Text, value: Text) : Request
   examples
     get("http://example.org/a").query("state", "open").url == "http://example.org/a?state=open"
@@ -289,7 +271,6 @@ fn form(request: Request, pairs: List((Text, Text))) : Request
   with_body(request, "application/x-www-form-urlencoded", encoded_body.bytes)
 end
 
-## The request with `value` as its body, written as JSON, and the content type that says so.
 fn json(request: Request, value: T) : Request where T: Json
   examples
     post("http://example.org/").json(Json.Object({"n": Json.int(1)})).body == "{\"n\":1}".bytes
@@ -299,7 +280,6 @@ fn json(request: Request, value: T) : Request where T: Json
   with_body(request, "application/json", Json.encode(value).bytes)
 end
 
-## The request with `text` as its body, and the content type that says it is UTF-8 text.
 fn text(request: Request, text: Text) : Request
   examples
     post("http://example.org/").text("héllo").body == "héllo".bytes
@@ -318,7 +298,6 @@ fn with_body(request: Request, kind: Text, body: Bytes) : Request
   changed
 end
 
-## The request with `timeout` for its whole exchange, in place of the 30 seconds it starts with.
 fn within(request: Request, timeout: Duration) : Request
   examples
     get("http://example.org/").within(2.seconds).timeout == 2.seconds
@@ -391,7 +370,6 @@ fn quoted_field(text: Text) : Text
   text.replace("\\", "\\\\").replace("\"", "\\\"")
 end
 
-## The request with `bytes` as the largest response body `send` accepts, in place of 16 MiB.
 fn max_body(request: Request, bytes: Int) : Request
   examples
     get("http://example.org/").max_body(67108864).body_limit == 67108864
@@ -402,8 +380,6 @@ fn max_body(request: Request, bytes: Int) : Request
   changed
 end
 
-## Makes the request over a new connection and gives the response, whatever its status. The
-## request's timeout covers the whole exchange.
 fn send(request: Request, network: Network) : Result(Response, HttpError)
   examples
     get("http://example.org/a").send(
@@ -530,7 +506,6 @@ fn read_head(method: Text, connection: Connection, bound: Limits) : Result(HeadR
   )
 end
 
-## Sends `request` and returns an open streaming response once headers arrive.
 fn open_stream(request: Request, network: Network) : Result(Stream, HttpError)
   open_following(request, network, false)
 end
@@ -636,23 +611,18 @@ fn header(stream: Stream, name: Text) : Option(Text)
   named(stream.headers, name.ascii_lowercase)
 end
 
-## The HTTP status code of an open streaming response.
 fn stream_status(stream: Stream) : Int
   status(stream)
 end
 
-## All response headers of an open streaming response.
 fn stream_headers(stream: Stream) : List((Text, Text))
   headers(stream)
 end
 
-## The first header value matching `name` (ASCII case-insensitive) on an open streaming response.
 fn stream_header(stream: Stream, name: Text) : Option(Text)
   header(stream, name)
 end
 
-## Reads the next decoded body chunk from `stream` (or `None` at clean end-of-body), returning
-## the updated `Stream` state.
 fn next_chunk(stream: Stream) : Result((Option(Bytes), Stream), HttpError)
   var next = stream
   return Ok((None, next)) if next.done?
@@ -844,8 +814,6 @@ fn parse_sse_frame(raw_frame: Text) : Option(SseEvent)
   Some(SseEvent(id: id_opt, event: ev_opt, data: parsed_data))
 end
 
-## Reads the next complete Server-Sent Event from `stream`, skipping comment keepalives, or
-## returns `None` at end-of-stream.
 fn next_sse_event(stream: Stream) : Result((Option(SseEvent), Stream), HttpError)
   var cur = stream
   while true
@@ -887,7 +855,6 @@ fn next_sse_event(stream: Stream) : Result((Option(SseEvent), Stream), HttpError
   Ok((None, cur))
 end
 
-## Drains all remaining chunks from `stream` into a standard buffered `Response`.
 fn collect(stream: Stream) : Result(Response, HttpError)
   var cur = stream
   var parts = []
@@ -909,12 +876,10 @@ fn collect(stream: Stream) : Result(Response, HttpError)
   )
 end
 
-## The limits `send` reads within: 64 KiB of headers and 16 MiB of body.
 fn limits() : Limits
   Limits(headers: 65536, body: 16777216)
 end
 
-## Whether the status says the request succeeded: 200 to 299.
 fn ok?(response: Response) : Bool
   examples
     reply(200, "").ok?
@@ -927,7 +892,6 @@ fn ok?(response: Response) : Bool
   response.status >= 200 and response.status < 300
 end
 
-## The value of the first header with this name, matched without regard to case.
 fn header(response: Response, name: Text) : Option(Text)
   examples
     reply(200, "four").header("content-LENGTH") == Some("4")
@@ -937,7 +901,6 @@ fn header(response: Response, name: Text) : Option(Text)
   named(response.headers, name.ascii_lowercase)
 end
 
-## Every header value with this name in response order, matched without regard to case.
 fn headers_named(response: Response, name: Text) : List(Text)
   examples
     Response(
@@ -963,7 +926,6 @@ fn named(headers: List((Text, Text)), name: Text) : Option(Text)
   headers.find(fn(h) h.0.ascii_lowercase == name end).map(fn(h) h.1 end)
 end
 
-## The body parsed as JSON.
 fn json(response: Response) : Result(Json, HttpError)
   examples
     reply(200, "[1]").json == Ok(Json.Array([Json.int(1)]))
@@ -981,7 +943,6 @@ fn decode_json[T](response: Response) : Result(T, Json.JsonDecodeError) where T:
   Json.decode[T](response.body)
 end
 
-## The body as text, or `None` when it isn't UTF-8.
 fn text(response: Response) : Option(Text)
   examples
     reply(200, "héllo").text == Some("héllo")
@@ -991,9 +952,6 @@ fn text(response: Response) : Option(Text)
   response.body.decode_utf8
 end
 
-## What the bytes received so far hold: a whole response, or `More` while more must come, with
-## the walk to pass as `from` next time. `finished` says the other side has sent all it will,
-## so a response still short is an error.
 fn read(method: Text, received: Bytes, finished: Bool, limits: Limits, from: Walk) : Result(
   Response,
   Halt
@@ -1132,7 +1090,6 @@ fn read(method: Text, received: Bytes, finished: Bool, limits: Limits, from: Wal
   end
 end
 
-## The walk of a chunked body none of which has been read.
 fn start() : Walk
   Walk(at: 0, parts: [], total: 0)
 end
@@ -1162,8 +1119,6 @@ fn whole(method: Text, received: Bytes, finished: Bool, limits: Limits, from: Wa
   Ok(Response(status: status, headers: headers, body: body))
 end
 
-## Where `mark` first starts at or after `from`, when it ends within `most` bytes of `from`.
-## `what` starts the reason when it doesn't, as in "the headers are".
 fn mark_at(received: Bytes, mark: Bytes, from: Int, most: Int, what: Text) : Result(Int, Halt)
   examples
     mark_at("ab\r\n".bytes, "\r\n".bytes, 0, 4, "a line is") == Ok(2)
@@ -1186,7 +1141,6 @@ fn mark_at(received: Bytes, mark: Bytes, from: Int, most: Int, what: Text) : Res
   Error(More(start()))
 end
 
-## The status in a status line such as `HTTP/1.1 200 OK`: three digits after the version.
 fn code(line: Text) : Option(Int)
   examples
     code("HTTP/1.1 200 OK") == Some(200)
@@ -1206,8 +1160,6 @@ fn code(line: Text) : Option(Int)
   number(digits)
 end
 
-## A header line as its name and its value, or `None` for a line with no colon or with a name
-## that is empty or holds white space.
 fn field(line: Text) : Option((Text, Text))
   examples
     field("Date: 12:30") == Some(("Date", "12:30"))
@@ -1224,8 +1176,6 @@ fn field(line: Text) : Option((Text, Text))
   Some((name, parts.drop(1).join(":").trim))
 end
 
-## The body in what followed the headers, by the framing the headers name: chunks, a length,
-## or everything until the other side has finished.
 fn content(headers: List((Text, Text)), rest: Bytes, finished: Bool, limits: Limits, from: Walk) : Result(
   Bytes,
   Halt
@@ -1248,8 +1198,6 @@ fn content(headers: List((Text, Text)), rest: Bytes, finished: Bool, limits: Lim
   Ok(rest)
 end
 
-## The non-negative Content-Length agreed on by all values, whether on separate lines or
-## comma-separated (RFC 9112 section 6.3). Empty list members do not supply a length.
 fn content_length(headers: List((Text, Text))) : Result(Option(Int), HttpError)
   examples
     content_length([]) == Ok(None)
@@ -1281,8 +1229,6 @@ fn content_length(headers: List((Text, Text))) : Result(Option(Int), HttpError)
   Ok(Some(agreed))
 end
 
-## The data of a chunked body, once its last chunk and the line that ends its trailers are in.
-## It reads on from the walk an earlier call stopped with, so no chunk is read twice.
 fn chunks(rest: Bytes, limits: Limits, from: Walk) : Result(Bytes, Halt)
   examples
     chunks("3\r\nabc\r\n0\r\n\r\n".bytes, Limits(headers: 8, body: 3), start()) == Ok("abc".bytes)
@@ -1349,7 +1295,6 @@ fn chunks(rest: Bytes, limits: Limits, from: Walk) : Result(Bytes, Halt)
   Ok(Bytes.join(parts))
 end
 
-## `found`, with the walk so far in place of an empty one when more bytes must come.
 fn held(found: Result(Int, Halt), at: Int, parts: List(Bytes), total: Int) : Result(Int, Halt)
   examples
     held(Ok(4), 8, [], 3) == Ok(4)
@@ -1365,7 +1310,6 @@ fn held(found: Result(Int, Halt), at: Int, parts: List(Bytes), total: Int) : Res
   end
 end
 
-## The size a chunk's first line gives, in hexadecimal, before any `;` and extension.
 fn chunk_size(line: Bytes) : Option(Int)
   examples
     chunk_size("1a".bytes) == Some(26)
@@ -1379,7 +1323,6 @@ fn chunk_size(line: Bytes) : Option(Int)
   hex((written.split(";").first or "").trim_end)
 end
 
-## The number written in 1 to 8 hexadecimal digits, with no sign.
 fn hex(text: Text) : Option(Int)
   examples
     hex("0") == Some(0)
@@ -1406,7 +1349,6 @@ fn hex_digit(c: Char) : Option(Int)
   None
 end
 
-## A response for a test: a status, and a body with its length as the one header.
 fn reply(status: Int, body: Text) : Response
   examples
     reply(404, "gone") ==
@@ -1417,8 +1359,6 @@ fn reply(status: Int, body: Text) : Response
   Response(status: status, headers: [("Content-Length", "#{body.byte_count}")], body: body.bytes)
 end
 
-## What `Network.fake` takes, for a test: each request as the client writes it, with the response
-## it gets. A request the client would refuse to send is a bug.
 fn replies(exchanges: List((Request, Response))) : Map(Text, Map(Bytes, Bytes))
   examples
     replies([]) == {}
@@ -1443,7 +1383,6 @@ fn replies(exchanges: List((Request, Response))) : Map(Text, Map(Bytes, Bytes))
   peers
 end
 
-## A response as the bytes a server sends: its headers and body as they are.
 fn answered(response: Response) : Bytes
   message("HTTP/1.1 #{response.status} ", response.headers, response.body)
 end
@@ -1453,8 +1392,6 @@ fn message(first: Text, headers: List((Text, Text)), body: Bytes) : Bytes
   Bytes.join(["#{first}\r\n#{lines.join("")}\r\n".bytes, body])
 end
 
-## The request as bytes: the client's own headers first, then the program's sorted by name
-## without regard to case. Nothing the program passes can add a line.
 fn wire(request: Request) : Result(Wire, HttpError)
   examples
     wire(get("ftp://example.org/")) == Error(BadUrl(url: "ftp://example.org/"))
@@ -1476,12 +1413,10 @@ fn wire(request: Request) : Result(Wire, HttpError)
   Ok(Wire(target: target, bytes: message(first, headers, request.body)))
 end
 
-## Whether the request says how long its body is: always, but for a GET or a HEAD with none.
 fn sized?(request: Request) : Bool
   request.body.size > 0 or not ["GET", "HEAD"].contains?(request.method)
 end
 
-## Whether the text is ASCII letters and nothing else, as a method is.
 fn word?(text: Text) : Bool
   examples
     word?("PATCH")
@@ -1492,8 +1427,6 @@ fn word?(text: Text) : Bool
   not text.empty? and text.chars.all?(fn(c) c.ascii_letter? end)
 end
 
-## Whether the client sends this header: a name with no space, colon or control character, a
-## value with no control character, and not one of the four headers the client writes itself.
 fn sendable?(name: Text, value: Text) : Bool
   examples
     sendable?("X-Token!", "Bearer t0ken")
@@ -1517,14 +1450,10 @@ fn sendable?(name: Text, value: Text) : Bool
     )
 end
 
-## Whether every character is at or above `lowest` and isn't the control character DEL.
 fn plain?(text: Text, lowest: Int) : Bool
   text.chars.all?(fn(c) c.code >= lowest and c.code != 127 end)
 end
 
-## Where a URL leads: `http://` or `https://`, a host, then an optional port, path and query.
-## `None` for anything else, a space or a control character anywhere, or a port outside 1 to
-## 65,535.
 fn parsed(url: Text) : Option(Target)
   examples
     parsed("http://example.org") ==
@@ -1587,7 +1516,6 @@ fn parsed(url: Text) : Option(Target)
   )
 end
 
-## The number written in ASCII digits alone. A sign is not a digit.
 fn number(text: Text) : Option(Int)
   examples
     number("80") == Some(80)

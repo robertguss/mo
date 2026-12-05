@@ -1,3 +1,0 @@
-passed Main.service.recovery  promised/main.mo:15:1
-1 passed, 0 failed, 0 stopped
-exit 0

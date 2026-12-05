@@ -17,12 +17,11 @@ import tempfile
 import threading
 import time
 
+import offline_fixture
 from cli_common import Served, records
 from check_operator import TOKEN, client
 
 root = pathlib.Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(root / "learnability" / "phase4"))
-import fixture  # noqa: E402  the independent reader of a stopped store's log
 
 FAILING = '''module Main
 struct Box
@@ -919,9 +918,9 @@ def serve_under_reader(binary, folder, data):
 
 
 def gauge_history(binary, copy, live):
-    """History of the stopped folder, checked against fixture.py's independent reader of the
+    """History of the stopped folder, checked against offline_fixture.py's independent reader of the
     store and against what mo-failures listed while the service ran."""
-    snapshot, rows = fixture.log_records(copy)
+    snapshot, rows = offline_fixture.log_records(copy)
     digest = hashlib.sha256(binary.read_bytes()).hexdigest()
     items = records(mo(binary, ["history", "--json", str(copy)], 0), "history")
     h = items[1]
@@ -931,7 +930,7 @@ def gauge_history(binary, copy, live):
     assert h["snapshot"]["state"] == {"value": {"type": "Main.Gauge", "fields": {
         "armed": False, "count": "0"}}, "complete": True}, h["snapshot"]
     expected = [{"sequence": str(seq), "timer": tool == "expire",
-                 "handler_index": 0 if tool == "expire" else fixture.TOOLS.index(tool),
+                 "handler_index": 0 if tool == "expire" else offline_fixture.TOOLS.index(tool),
                  "arrival_us": str(arrival), "argument_sizes": [str(len(a)) for a in arguments],
                  "argument_bytes": str(sum(map(len, arguments)))}
                 for seq, tool, arrival, arguments in rows]
@@ -946,7 +945,7 @@ def gauge_history(binary, copy, live):
     text = mo(binary, ["history", str(copy)], 0).stdout.decode()
     assert f"snapshot: as of sequence {snapshot}, {len(rows)} later messages not applied" in text
     for seq, tool, arrival, arguments in rows:
-        kind = "timer 0" if tool == "expire" else f"tool {fixture.TOOLS.index(tool)}"
+        kind = "timer 0" if tool == "expire" else f"tool {offline_fixture.TOOLS.index(tool)}"
         sizes = "0 arguments" if not arguments else f"1 argument ({len(arguments[0])} bytes)"
         assert f"  {seq}: {kind} (name not recorded in the log), arrival {arrival} us, " \
                f"{sizes}\n" in text, (seq, text)

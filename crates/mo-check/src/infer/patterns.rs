@@ -1,6 +1,3 @@
-//! Pattern inference, binder checking, `case` matches, `if`/`else` conditionals, and tuple
-//! `.0`/`.1` position projection (`src/check/infer-patterns.c` parity).
-
 use mo_base::{Edit, Fix, Span};
 use mo_def::ErrorCode;
 use mo_def::limits::{

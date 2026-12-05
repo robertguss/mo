@@ -1,17 +1,3 @@
-/* Every opcode of bytecode.md 4.3 to 4.7. Numbers are stable, starting at 1; new opcodes
- * append without renumbering. Zero is invalid, so zero-filled code cannot decode as valid.
- *
- * Define OPCODE(id, number, name, count, limit, tail, a, b, c, d) before including this file.
- * It undefines OPCODE afterward. count is the fixed operand count; a through d describe those
- * operands, with NONE padding. limit is the most variable operands (zero for fixed code).
- * tail describes every variable operand. W/R/C mean write/read/consume a register, M means
- * move's conditional consume, TW/TC write/consume a token, and CALL/PRIM/HOST get parameter
- * ownership from their signature. Other descriptors are indices or word-offset TARGETs.
- *
- * For host, the tail is ALL hostops.def parameters: the first is the borrowed capability for
- * an operation, but fake constructors have none. This makes zero-argument fakes unambiguous
- * without a sentinel register or a second opcode. The high head bits count this whole tail.
- * stop and fail read their reason; process teardown reclaims any remaining owned registers. */
 #ifndef OPCODE
 #error "Define OPCODE(id, number, name, count, limit, tail, a, b, c, d) before including bytecode/opcodes.def."
 #endif
@@ -85,7 +71,6 @@ OPCODE(JUMP, 64, "jump", 1, 0, NONE, TARGET, NONE, NONE, NONE)
 OPCODE(BRANCH, 65, "branch", 3, 0, NONE, R, TARGET, TARGET, NONE)
 OPCODE(SWITCH, 66, "switch", 1, MO_LIMIT_CHOICE_CASES, TARGET, R, NONE, NONE, NONE)
 OPCODE(CALL, 67, "call", 2, MO_LIMIT_BYTECODE_PARAMETERS, CALL, W, FUNCTION, NONE, NONE)
-/* Closure tails omit env, which uses the last bytecode parameter slot. */
 OPCODE(CALL_CLOSURE, 68, "call_closure", 2, MO_LIMIT_BYTECODE_PARAMETERS - 1, C, W, C, NONE, NONE)
 OPCODE(TAIL_CALL, 69, "tail_call", 1, MO_LIMIT_BYTECODE_PARAMETERS, CALL, FUNCTION, NONE, NONE, NONE)
 OPCODE(TAIL_CALL_CLOSURE, 70, "tail_call_closure", 1, MO_LIMIT_BYTECODE_PARAMETERS - 1, C, C, NONE, NONE, NONE)

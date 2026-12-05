@@ -1,5 +1,3 @@
-//! Canonical indexed bytecode text disassembler matching `src/bytecode/disassemble.c`.
-
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
@@ -165,7 +163,6 @@ impl<'a> Printer<'a> {
                 continue;
             }
             if i > start {
-                // Safe: every byte in start..i is printable ASCII.
                 let chunk = &s[start..i];
                 self.text(chunk)?;
             }
@@ -695,14 +692,11 @@ impl<'a> Printer<'a> {
     }
 }
 
-/// Verifies `bytes` with [`crate::load`] and renders its canonical `bytecode 0.4 indexed`
-/// disassembly (matching `mo_bytecode_disassemble` in `src/bytecode/disassemble.c`).
 pub fn disassemble(bytes: &[u8]) -> Result<String, LoadError> {
     let file = crate::load(bytes)?;
     disassemble_file(&file)
 }
 
-/// Renders the canonical `bytecode 0.4 indexed` disassembly of an already verified [`BytecodeFile`].
 pub fn disassemble_file(file: &BytecodeFile) -> Result<String, LoadError> {
     let mut printer = Printer::new(file);
     printer.print_file(file)?;

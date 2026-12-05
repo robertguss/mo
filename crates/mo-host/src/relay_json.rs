@@ -1,5 +1,3 @@
-//! Bounded JSON parser shared by relay authorization and SSE handling.
-
 const MAX_JSON_DEPTH: usize = 16;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -182,7 +180,7 @@ impl JsonParser<'_> {
     }
 
     fn parse_array(&mut self, depth: usize) -> Option<JsonValue> {
-        self.pos += 1; // '['
+        self.pos += 1;
         self.skip_ws();
         let mut items = Vec::new();
         if self.peek() == Some(b']') {
@@ -206,7 +204,7 @@ impl JsonParser<'_> {
     }
 
     fn parse_object(&mut self, depth: usize) -> Option<JsonValue> {
-        self.pos += 1; // '{'
+        self.pos += 1;
         self.skip_ws();
         let mut entries = Vec::new();
         if self.peek() == Some(b'}') {
