@@ -1,6 +1,6 @@
 # Outside-world feasibility preflight
 
-The evidence behind [Mo talks to the outside world](../../../docs/design/outside-world.md). Each
+The evidence behind the archived `docs/design/outside-world.md` proposal. Each
 prototype is throwaway. None changes a file under `src/` in the repository, and each `run.sh`
 builds what it needs from a clean export of a named commit or from its own folder.
 

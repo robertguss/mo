@@ -2,7 +2,7 @@
 
 Thanks for your interest in Mo.
 
-Mo v0.9.5 is the Gate 2 release candidate. Use [GitHub Issues](https://github.com/robertguss/mo/issues)
+Mo is pre-release and under active architectural evolution (see [docs/CONSTITUTION.md](docs/CONSTITUTION.md) and [docs/ROADMAP.md](docs/ROADMAP.md)). Use [GitHub Issues](https://github.com/robertguss/mo/issues)
 for bugs and feedback. Include the output of `mo --version`, your operating system,
 and a small program or command that reproduces the behavior.
 

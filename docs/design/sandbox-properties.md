@@ -2,7 +2,7 @@
 
 What the Mo toolchain guarantees about a program it loads and runs, where each guarantee is enforced, what evidence backs it, and what is explicitly outside scope. Following Wasmtime's security documentation style, every claim is stated as a numbered property with concrete enforcement points, evidence, and gaps.
 
-This document summarizes facts defined by [`bytecode.md`](bytecode.md) (verification rules), [`architecture.md`](architecture.md) (capabilities, execution, and testing), and [`outside-world.md`](outside-world.md) (network, SQLite, and child confinement). Where they disagree, those specifications win.
+This document summarizes facts defined by [`bytecode.md`](bytecode.md) (verification rules), [`architecture.md`](architecture.md) (capabilities, execution, and testing), and the Rust host/confinement implementation (`crates/mo-host/`, `crates/mo-cli/src/sandbox_exec.rs`). Where prose and code disagree, the code wins.
 
 ---
 

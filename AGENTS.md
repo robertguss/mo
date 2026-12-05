@@ -19,6 +19,9 @@ The documents that define correct behaviour, in order of authority:
 - `docs/CONSTITUTION.md`: the Mo Constitution — target workloads, explicit non-goals, the six
   locked architectural decisions, verification architecture, and phased roadmap. Highest authority
   for what Mo is and is not.
+- `docs/ROADMAP.md`: the single authoritative Master Roadmap — active phase, active milestone,
+  deliverables, deletions, and exit gates. Always check the active milestone before starting work
+  and update checkboxes as slices land.
 - `docs/reference/README.md`: the Mo Language Reference v0.1. It is embedded into the binary
   (`mo guide --reference`) by `crates/mo-cli/build.rs`, as is `docs/agent-guide.md`.
 - `docs/design/architecture.md`: how the pure-Rust toolchain is built (crate boundaries and
@@ -43,8 +46,11 @@ Additional governance rules:
 - Stress-test apps never dictate ad-hoc compiler DSLs or `*_raw` shortcuts.
 - Never add new `*_raw` primitives or hostops; new stdlib surfaces use typed `enum` errors.
 - Never push to `main` or merge a PR without Robert's explicit sign-off (ordinary Markdown docs
-  outside `docs/CONSTITUTION.md`, `AGENTS.md`, `docs/agent-guide.md`, `docs/reference/README.md`,
-  and `docs/design/library.md` are the only exception when explicitly delegated).
+  outside `docs/CONSTITUTION.md`, `docs/ROADMAP.md`, `AGENTS.md`, `docs/agent-guide.md`,
+  `docs/reference/README.md`, and `docs/design/library.md` are the only exception when explicitly
+  delegated).
+- The code is always the source of truth. Keep repository prose minimal, never write speculative
+  design journals, and delete obsolete docs and code comments rather than letting them rot.
 
 ## Commands
 
@@ -97,8 +103,8 @@ A red nightly is the next PR, before any feature.
 
 `main` requires no status check (only force-pushes are blocked). A PR gets one review and merges
 when Robert says so; he lets agents merge routine Markdown-only doc PRs (never
-`docs/CONSTITUTION.md`, `AGENTS.md`, `docs/agent-guide.md`, `docs/reference/README.md`, or
-`docs/design/library.md`) only when explicitly delegated. PRs are squash-merged. Every guarantee
+`docs/CONSTITUTION.md`, `docs/ROADMAP.md`, `AGENTS.md`, `docs/agent-guide.md`,
+`docs/reference/README.md`, or `docs/design/library.md`) only when explicitly delegated. PRs are squash-merged. Every guarantee
 or performance claim requires concrete, reproducible command evidence before landing.
 
 ### Waiting on checks

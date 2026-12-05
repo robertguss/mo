@@ -1,6 +1,6 @@
 # The proposed surface, type-checked
 
-The two programs in [the design](../../../../docs/design/outside-world.md) were first written
+The two programs in the archived `docs/design/outside-world.md` design were first written
 here, against stand-in modules, so that the forms Robert read were Mo the checker accepted.
 
 This folder is a record. When it was written, `mo check look.mo` and `mo check issues.mo` both

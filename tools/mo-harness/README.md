@@ -1,7 +1,7 @@
 # mo-harness: Confined Autonomous Coding Agent in Mo
 
 `mo-harness` is a self-contained coding-agent runtime written in Mo that exercises the full
-capability and actor stack ([why-mo.md](../../docs/why-mo.md)):
+capability and actor stack ([CONSTITUTION.md](../../docs/CONSTITUTION.md)):
 
 - **Workspace confinement by construction ([main.mo](main.mo)):** `confine_workspace` narrows the
   host `Files`, `Command`, and `Network` capabilities to a single target directory

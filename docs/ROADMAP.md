@@ -1,28 +1,227 @@
-# Roadmap
+# Mo Master Roadmap
 
-Mo evolves through concrete engineering milestones backed by real programs and verification, not calendar dates.
+Single authoritative execution map for Mo, governed by [CONSTITUTION.md](CONSTITUTION.md) and
+enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 
-For the canonical multi-phase engineering roadmap toward Mo 1.0 (Phases 0–4, architectural convergence decisions, Public Beta Gate 1, and Mo 1.0 Gate 2), see [Master Roadmap to Mo 1.0](design/roadmap-to-1.0.md).
+**Operating rules for every session and agent:**
+1. Work strictly in order. Do not start a later phase before the active milestone's exit gate passes.
+2. Any milestone marked `[GATE]` requires an approved plain-English design memo from Robert before
+   writing code.
+3. The code is always the source of truth. Update checkboxes here as each slice lands; keep prose
+   minimal and delete stale docs and code comments rather than letting them rot.
 
-## Shipped (`v0.9.5`, pure safe Rust)
+---
 
-Everything below is implemented and tested on `main`:
+## Current Position
 
-- **Core language & front end:** Unambiguous Bison-verified grammar (`grammar/mo.y`), recursive-descent parser with single-cause error recovery, 100-column comment-preserving formatter (`mo format`, `--stdin`), whole-program type/ability/capability/exhaustiveness checker (`mo check`, `mo fix`), monomorphizing lowering to Mo Core, `mo mcp`, `mo lsp`, `mo doc`, and `mo.toml` + `mo.lock` path and Git dependency management (`mo deps`).
-- **Formal core & verification:** Mo Core formalized and proven type-safe in Lean 4 (`formal/`), differential tests comparing the pure-Rust compiler and VM against Lean, and TLA+ protocol models (`models/`).
-- **Perceus codegen, verified bytecode & pure-Rust VM:** 16-byte values, persistent RRB lists and insertion-ordered HAMT maps/sets, whole-program borrow inference, reference counting, opportunistic in-place reuse (`RESET`/`REUSE`/`SET_FIELD`, `mo check --reuse`), pre-decoded superinstruction VM, `MOBC` v0.4 binary format and load-time verifier, standalone native executables (`mo build`), portable `.bc` execution (`mo emit`, `mo run FILE.bc`), `mo install` launcher packaging, deterministic flight recording & checkpointed $O(1)$ time-travel debugging (`.motrace`, `mo replay`, `mo rewind`), and an 18-crate `#![forbid(unsafe_code)]` Rust workspace with zero OpenSSL and zero system `libsqlite3` dynamic linkage.
-- **Executable specifications & diffs:** Code-first `promise` blocks with automatic non-vacuity checking, `examples`, `test`, deterministic input generation and shrinking, automatic `actor` crash-recovery testing, chaos simulation (`--chaos`), line/branch/promise coverage (`mo test --coverage`, `--lcov`), opt-in mutation auditing (`mo test --mutants`), and structural/behavioral diffing (`mo diff`).
-- **Outside-world capabilities & standard library:** Directory-confined `Files`/`ReadFiles`/`Files.File` (random-access binary I/O), `Network` (TCP + TLS 1.2+ via `rustls`, `allow_hosts`), streaming `Http`/`WebSocket` clients, `Task.all`/`Task.race`, `Sqlite` (WAL mode, authorizer guards, typed `Sqlite.decode[T]`, `Sqlite.transaction`), `Command` (shell-free, program/folder allowlists, Linux Landlock + seccomp and macOS Seatbelt confinement), `SecureRandom`, pure-Rust `Crypto`, `Url`, `Path`, `Regex`, `Cli`, `Base64`, `Csv`, `Toml`, `Ndjson`, `Uuid`, `Compress`, `Tz`, `Date`, `Unicode16`, and compiler-derived `Json` ability.
-- **Concurrent `api` servers, `actor`s & Arvo web framework:** Multi-worker HTTP/1.1 & HTTPS `api ... end` servers (`scope`, `wrap` middleware, confined `static` mounts with `ETag`/`304`, type-driven `auth`, exhaustive `status`, WebSockets & SSE, automatic OpenAPI 3.1 + `/docs`, background `job`s, `--watch` reload, zero-socket `ApiTest.send`), composable in-process `actor` / `durable actor` capabilities, and the 12-module pure-Mo [Arvo](arvo.md) web framework (`packages/arvo/`) with [`examples/arvo-starter/`](../examples/arvo-starter/README.md).
-- **Durable actors, introspection & live upgrades:** SQLite snapshot + recovery-log persistence, crash supervision, mode-`0600` `--admin-socket` operator views, immutable `mo fetch` exports, offline `mo history`/`mo replay`/`mo query`, offline `mo rehearse`, and atomic typed live upgrades via `mo push`.
-- **Real programs & editor support:** Thirteen sample programs (`examples/`), ten CLI tools (`tools/`, including `mox`, `moloc`, `moq`, and `mo-harness`), six services (`services/`), and Zed + Cursor/VS Code editor extensions (`editors/`).
+- **Active Phase:** Phase 1 — Clean House
+- **Active Milestone:** `1.1` Evict Desktop GUI (`Display` / `crates/mo-gui`)
+- **Next Required Action:** Draft and approve the Phase 1 Design Memo (`[GATE]`)
 
-## Roadmap to 1.0
+| Phase | Focus | Progress | Status |
+| --- | --- | --- | --- |
+| **Phase 1** | Clean House (subtract dead weight, stale docs & comments) | 0 / 4 | In Progress |
+| **Phase 2** | BEAM Process Runtime & VOPR Simulator | 0 / 3 | Pending |
+| **Phase 3** | Thin `HttpServer` Brick & Pure-Mo Web / Arvo | 0 / 3 | Pending |
+| **Phase 4** | Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain | 0 / 2 | Pending |
+| **Phase 5** | Deterministic Verification Suite (`pstack` in Mo) | 0 / 4 | Pending |
+| **Phase 6** | Performance, Hot Code Swap, Cranelift & Pressure Testing | 0 / 4 | Pending |
 
-See [Master Roadmap to Mo 1.0](design/roadmap-to-1.0.md) for full details and per-phase exit gates:
+---
 
-- **Phase 0 (`v0.7.0` — Shipped):** Closed remaining capability/inspector security gaps, removed specialized quantized dot primitives, feature-gated desktop OS windowing behind `experimental-gui`, consolidated CLI surface (`22` → `20` commands), repaired performance benchmarks, and enforced bidirectional reference conformance.
-- **Phase 1 (`v0.8.0` — Shipped):** Unified `service`, `actor`, and `durable actor` on one durable store, moved MCP into `api`, added package-scoped module namespaces + MVS, extracted `arvo` into a first-party `mo.toml` package, and froze the `v0.8` surface syntax (`as "wire_name"`, omit-`None` `Json`, scientific floats, byte literals, dynamic `stop expr`, user abilities, multi-char generics, fallible `main`, scoped capability closures).
-- **Phase 2 (`v0.8.5` — Shipped):** Zero-allocation `Map`/`Set` cursors, core 1.0 stdlib modules (`Url`, `Path`, `Regex`, `Cli`, `Base64`, `Csv`, `Toml`, `Ndjson`, `Uuid`, `Compress`, `Tz`), per-read `idle_timeout` streaming `Http` & `WebSocket` client, and deterministic `Task.all`/`Task.race`.
-- **Phase 3 (`v0.9.0` — Shipped):** Content-addressed incremental compiler, full `mo lsp` in VS Code & Zed, slimmed Quickstart `mo guide` + `mo doc`, checkpointed $O(1)$ `mo rewind` v2, and Public Beta launch.
-- **Phase 4 (`v0.9.5` — Shipped):** Compact values, persistent lists, ordered maps and sets, and a pre-decoded VM. Package standalone executables with `mo build`, report constructor reuse and test coverage, confine children with Linux Landlock and seccomp or macOS Seatbelt, and verify baseline wire fixtures and the head-to-head suite.
+## Phase 1 — Clean House
+
+Remove dead weight, vestigial syntax, misleading docs, and comment clutter before building new
+foundations.
+
+- [ ] **1.1 Evict Desktop GUI (`Display` / `crates/mo-gui`) `[GATE]`**
+  - **Delete:** `crates/mo-gui`, `lib/display.mo`, all 17 `DISPLAY_*` hostops in
+    `crates/mo-def/defs/hostops.def`, `Display` capability/types across `mo-check`/`mo-host`/`mo-bytecode`/`mo-vm`,
+    `mo install --app`, `--inspect-socket`, `experimental-gui` Cargo feature and GUI deps
+    (`winit`, `softbuffer`, `arboard`, `tiny-skia`, `cosmic-text`), `examples/desktop-counter.mo`,
+    and all `Display` entries in `docs/reference/README.md`, `docs/design/library.md`,
+    `docs/agent-guide.md`, `docs/design/sandbox-properties.md`, and `docs/design/architecture.md`.
+  - **Keep:** Binary `Files.File` handles and endian `Bytes` primitives.
+  - **Exit Gate:** `rg -i "mo-gui|mo_gui|DISPLAY_|experimental-gui|desktop-counter" crates/ lib/ Cargo.toml`
+    returns 0 matches; `sh ci/library_map.sh` and `bash ci/check.sh rust drivers static` pass.
+
+- [ ] **1.2 Remove Vestigial `Simulation` and `service` Remnants `[GATE]`**
+  - **Delete:** Obsolete `Simulation` entries in `CAPABILITY_NAMES` and `BUILTIN_TYPES`
+    (`crates/mo-check/src/types.rs`) and any dead `service ... end` remnants not required by
+    `durable actor`.
+  - **Exit Gate:** `make -C grammar grammar` and `bash ci/check.sh rust drivers` pass.
+
+- [ ] **1.3 Prune `learnability/`, Stale Docs, and Code Comments**
+  - **Change:** Decouple `ci/check.sh`, `ci/check_offline.py`, and `ci/cli_promises.py` from
+    `learnability/` (moving any still-needed regression `.mo` fixtures into `tests/`), sync
+    remaining active specs (`docs/design/architecture.md`, `docs/design/saved-state.md`,
+    `docs/reference/README.md` `mo build` wording), strip inline code comments across `crates/` and
+    `lib/`, and add a CI check blocking new inline comments.
+  - **Delete:** `learnability/` and the pre-cleanup `v0.9.5` snapshot `docs/feature-map-and-audit.md`.
+  - **Exit Gate:** `mo run tools/linkcheck.mo`, `bash ci/check.sh rust drivers static`, and comment
+    hygiene check pass.
+
+- [ ] **1.4 Test Suite Audit & Coverage Baseline**
+  - **Change:** Measure workspace Rust test coverage, audit existing tests to delete redundant or
+    implementation-coupled tests, and establish a `>= 85%` coverage baseline.
+  - **Exit Gate:** Reproducible coverage measurement `>= 85%`; `bash ci/check.sh rust` passes.
+
+---
+
+## Phase 2 — BEAM Process Runtime & VOPR Simulator
+
+Build Mo's core two-role concurrency architecture (`process` alongside `durable actor`) with fault
+isolation, capability confinement, and deterministic simulation.
+
+- [ ] **2.1 Process Surface & Capability Confinement `[GATE]`**
+  - **Build:** `process` syntax and types (`Process`, `Pid`, `Mailbox`, `MonitorRef`), dynamic
+    `spawn` accepting only explicitly passed/attenuated capabilities, mandatory bounded mailbox
+    limits in `crates/mo-def/defs/limits.h`, mandatory deadlines on blocking receive/call, Bison
+    LR(1) grammar updates, and Lean Core updates.
+  - **Exit Gate:** `make -C grammar grammar`, `bash ci/check.sh rust lean`, and negative checker
+    tests proving ungranted capabilities cannot cross `spawn`.
+
+- [ ] **2.2 Isolated-Heap Preemptive VM Scheduler, Links, Monitors & Supervisors `[GATE]`**
+  - **Build:** Per-process isolated heaps with deep-copy/immutable-share messaging (zero shared
+    mutable state), reduction-budget preemptive scheduler in `crates/mo-vm`, direct-style I/O inside
+    processes (zero `async`/`await` coloring), links, monitors, trap-exits, and OTP-style
+    supervisors (`one_for_one`, `one_for_all`, `rest_for_one`, restart budgets) in
+    `lib/supervisor.mo`.
+  - **Delete:** `Task`'s VM magic-string hook in `crates/mo-vm/src/task.rs`; reimplement
+    `lib/task.mo` (`Task.all`, `Task.race`, `Task.map_bounded`) in pure Mo on `process`.
+  - **Exit Gate:** Fault-isolation tests proving crashing/OOM processes never corrupt siblings;
+    supervisor restart-intensity tests; `rg "task\.mo" crates/mo-vm/` returns 0 matches.
+
+- [ ] **2.3 Deterministic Seeded Scheduler & Mo VOPR (`mo test --sim` / `--chaos`)**
+  - **Build:** Single-seed deterministic scheduler in `crates/mo-vm` and `crates/mo-test` driving
+    processes and fake capabilities, injecting crashes at message boundaries, duplicate deliveries
+    (idempotency checks), out-of-order messages, and timer storms, shrinking failures to minimal
+    reproducible traces (`--seed`). Sync `models/` TLA+ specs with the scheduler and durable-actor
+    upgrade protocol and add a Rust-level VOPR scheduler simulator.
+  - **Exit Gate:** Identical `--seed` produces byte-identical traces; VOPR catches planted
+    race/idempotency defects and shrinks them; TLC passes on `models/`.
+
+---
+
+## Phase 3 — Thin `HttpServer` Brick & Pure-Mo Web / Arvo
+
+Move web routing, OpenAPI, hubs, jobs, and Arvo out of the Rust compiler and into pure Mo on top of
+Phase 2 processes.
+
+- [ ] **3.1 Thin Capability-Confined `HttpServer` Transport Brick `[GATE]`**
+  - **Build:** `HttpServer` capability in `crates/mo-def/defs/hostops.def`, `crates/mo-host`, and
+    `lib/http-server.mo`: HTTP/1.1, TLS (`rustls`), streaming bodies, RFC 6455 WebSocket framing,
+    SSE framing, named pool/timeout limits in `limits.h`, and a zero-socket in-memory
+    `HttpServer.fake()` for `mo test`.
+  - **Exit Gate:** Transport + `HttpServer.fake()` tests, `sh ci/library_map.sh`, and
+    `bash ci/check.sh rust drivers` pass.
+
+- [ ] **3.2 `Json.schema[T]()` & Pure-Mo Web / OpenAPI / Jobs / MCP Core `[GATE]`**
+  - **Build:** Compiler-derived `Json.schema[T]()` (JSON Schema / OpenAPI 3.1 from Mo structs and
+    enums), pure-Mo router, middleware, exhaustive `case` error-to-status mapping, process-backed
+    WebSocket/SSE hubs, background job workers, and MCP-over-HTTP handlers.
+  - **Exit Gate:** Pure-Mo web app serves HTTP, WebSockets, SSE, OpenAPI 3.1 `/docs`, jobs, and MCP
+    tools, verified via zero-socket `mo test` and live loopback tests.
+
+- [ ] **3.3 Delete `api ... end` Compiler DSL & Rust `mo-service` Web Sprawl `[GATE]`**
+  - **Delete:** `api ... end` syntax/checker/lowering (`crates/mo-check/src/apis.rs`,
+    `crates/mo-lower/src/apis.rs`), hardcoded Rust HTTP/WS/SSE/job code in `crates/mo-service`
+    (`api_server.rs`, `ws_hub`, `sse_broker`, `sse_relay`, `SpawnJob`), `lib/api.mo`, and `ApiTest`.
+    Scope `crates/mo-service` strictly to durable-actor storage, `--admin-socket`, and live upgrade
+    support.
+  - **Migrate:** Port `packages/arvo/`, `examples/arvo-starter/`, and `services/*` onto
+    `HttpServer` and Phase 2 processes in the same wave (no compatibility shims).
+  - **Exit Gate:** `apis.rs` removed from `mo-check` and `mo-lower`; all `packages/arvo/`,
+    `examples/`, and `services/` pass `mo test`; `bash ci/check.sh rust drivers static` passes.
+
+---
+
+## Phase 4 — Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain
+
+Harden the standard library to Tiger Style standards and build Mo's four-layer supply-chain defense.
+
+- [ ] **4.1 Audit All `lib/` Bricks & Eliminate All `*_raw` Seams `[GATE]`**
+  - **Change:** Audit every `lib/*.mo` module and replace every remaining `*_raw` primitive and
+    hostop with typed `enum` error returns. Add round-trip `promise`s + negative-space fuzzing to
+    every codec/parser Brick and reference-model differential tests to every stateful collection
+    Brick.
+  - **Exit Gate:** `rg "_raw" crates/mo-def/defs/{prims,hostops}.def` returns 0 matches;
+    `sh ci/library_map.sh`, `cargo test --workspace`, and `mo test` across all stdlib suites pass.
+
+- [ ] **4.2 Owned Kits, Spec Recipes & Capability-Jailed `mo.toml` `[GATE]`**
+  - **Build:**
+    - Owned Kit scaffolds (`mo kit`) for copy-into-repo app infrastructure (auth, sessions, admin,
+      Arvo starters).
+    - Spec Recipes (`mo check --recipe`) verifying locally generated implementations against shared
+      signatures, capability ceilings, `examples`, `promise`s, and `test`s.
+    - Enforced per-dependency `allow = [...]` ceilings in `mo.toml`, compiler, bytecode verifier,
+      and `mo diff`.
+    - Enforced Layer 0 invariant: zero build-time code execution, zero macros, zero install scripts.
+  - **Exit Gate:** Negative tests prove jailed dependencies fail when exceeding `allow = [...]`;
+    recipe conformance tests pass; `mo diff` alarms on widened dependency capabilities.
+
+---
+
+## Phase 5 — Deterministic Verification Suite (`pstack` in Mo)
+
+Compile high-signal verification practices into deterministic `mo` compiler and CLI commands.
+
+- [ ] **5.1 `mo statechart` on Real Mo Actors `[GATE]`**
+  - **Build:** Bounded state-space explorer over compiled Mo `actor` / `durable actor` bytecode
+    emitting a plain-English Mermaid statechart, flagging any `promise` violation with its shortest
+    real-code counterexample, and exporting regression tests via `--to-test`.
+  - **Exit Gate:** Verified on `job-queue`, `task-queue`, and intentionally broken actors with zero
+    model-vs-code drift.
+
+- [ ] **5.2 `mo diff` Spec-Weakening Alarm & `mo test --receipt`**
+  - **Build:** Upgrade `mo diff` to alarm loudly on deleted/relaxed `promise`s, `forbids` anchors,
+    `examples`, `test`s, wire/JSON schema breaks, and widened capabilities, and auto-run
+    `mo rehearse` on durable state schema changes. Add machine-generated `mo test --receipt`.
+  - **Exit Gate:** Integration tests prove every spec-weakening edit triggers a loud `mo diff`
+    alarm and `mo test --receipt` reports exact verifiable run counts.
+
+- [ ] **5.3 Anti-Lying `mo bench`**
+  - **Build:** Release-only `mo bench` enforcing alternating `A/B` runs (`>= 5` per side), median +
+    range overlap checks, black-box anti-DCE sink, output-equality and zero-error assertions, and
+    deterministic VM instruction / allocation / RC-reuse limiter counters.
+  - **Exit Gate:** Tests prove noisy, erroring, or dead-code-eliminated benchmarks fail or report
+    inconclusive.
+
+- [ ] **5.4 Black-Box Boundary Tests & Diff-Scoped `--mutants`**
+  - **Build:** Public-surface tests (`*_test.mo` / `test public`) restricted to `expose`d APIs and
+    fake capabilities, plus `mo test --mutants --changed` scoping mutation checks to functions
+    modified since `HEAD`.
+  - **Exit Gate:** Negative tests confirm black-box tests cannot reach private helpers;
+    `--mutants --changed` kills unasserted mutations in seconds.
+
+---
+
+## Phase 6 — Performance, Hot Code Swap, Cranelift & Pressure Testing
+
+Make Mo fast, live-upgradable across processes, and battle-tested before any `1.0` claim.
+
+- [ ] **6.1 VM & Collection Hot-Path Optimization**
+  - **Build:** Optimize VM dispatch and persistent `List` / `Map` / `Set` / `Text` hot paths using
+    `mo bench` until Mo comfortably beats CPython across `cold-start`, `text-processing`,
+    `list-building`, and `map-updates`.
+  - **Exit Gate:** Alternating `mo bench` + `bench/performance/` results prove wins over Python
+    with named limiters and zero Lean Core behavioral divergence.
+
+- [ ] **6.2 Two-Version Bytecode Hot Code Swap for `process`es `[GATE]`**
+  - **Build:** BEAM-style current/old module version retention so live processes transition cleanly
+    across reloads at receive/qualified-call boundaries without dropping active connections.
+  - **Exit Gate:** Live reload stress tests and VOPR simulations prove zero dropped requests across
+    hot swaps.
+
+- [ ] **6.3 Pure-Rust Cranelift Load-Time JIT/AOT Backend `[GATE]`**
+  - **Build:** `BeamAsm`-style pure-Rust Cranelift lowering from verified `MOBC` bytecode while
+    keeping the bytecode VM as canonical oracle, preserving Perceus RC/reuse, work budgets,
+    deterministic scheduling, and rewind semantics.
+  - **Exit Gate:** 1,000-seed VM-vs-Cranelift differential suite passes with 0 divergences and
+    verified `mo bench` speedups.
+
+- [ ] **6.4 Real-World Pressure Testing & `1.0` Evaluation `[GATE]`**
+  - **Verify:** Build and run real applications across all three target domains (full-stack Arvo
+    web app, daily-driver CLI, long-running living stateful service), run cross-model `interrogate`
+    audits across compiler/VM/stdlib, and pass `CI=1 bash ci/check.sh` across all groups.
+  - **Exit Gate:** Explicit sign-off from Robert before any `1.0` tag or readiness claim.

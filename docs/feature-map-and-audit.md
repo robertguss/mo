@@ -242,7 +242,7 @@ These are the reasons Mo is genuinely original and worth existing:
 4. **Compute Performance & Honest Positioning of `mo build`:**
    - Decide whether 3x–5.5x slower than Python on tight `List`/`Map` loops is acceptable for v1 (it *is* fine for I/O-bound web/CLIs, *not* fine if you want Mo to replace Go/Rust for CPU-heavy tools like `moloc` or parsers). Either fix VM/RRB/HAMT hot-path overhead or plan a real JIT/AOT backend—and stop calling `mo build` "native executables" in docs until it actually compiles to native code.
 5. **Doc-vs-Code Truth Sync:**
-   - [`docs/ROADMAP.md`](ROADMAP.md), [`README.md`](../README.md), and [`docs/design/roadmap-to-1.0.md`](design/roadmap-to-1.0.md) currently claim `Display` is quarantined (false in `Cargo.toml`), `mo build` produces native executables (misleading), and TLA+ `models/` cover current durable actors (stale since Nov 15).
+   - [`docs/ROADMAP.md`](ROADMAP.md), [`README.md`](../README.md), and the superseded `docs/design/roadmap-to-1.0.md` claimed `Display` is quarantined (false in `Cargo.toml`), `mo build` produces native executables (misleading), and TLA+ `models/` cover current durable actors (stale since Nov 15).
 
 ### Tier 3 — Premature Detours & Dead Weight (Cut / Evict Completely)
 

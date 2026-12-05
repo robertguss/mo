@@ -233,8 +233,7 @@ checksum-repaired frames, full service recovery and typed value payloads.
 
 ## Retained diagnostics
 
-The `failure` and `failure_state` strict tables specified in
-[introspection](introspection.md#6-failure-records) are created in the same open
+The `failure` and `failure_state` strict tables (`crates/mo-service/`, `crates/mo-upgrade/`) are created in the same open
 transaction as the recovery tables. Recovery schemas and `user_version` are unchanged.
 Kinds 3 and 4 use the existing MOST envelope and bind pre-state and message bytes
 atomically to a retained id. The message has its own versioned, bounded payload reader.
@@ -246,8 +245,7 @@ Record ids are published only after successful commit. Snapshots never prune dia
 
 ## Whole-program upgrades and local administration
 
-Whole-program upgrades are implemented as [the upgrade design](upgrades.md)
-describes. Activation atomically records the source bundle, migrated snapshot, and
+Whole-program upgrades are implemented in `crates/mo-upgrade/` and `crates/mo-service/`. Activation atomically records the source bundle, migrated snapshot, and
 program identities in a version-2 data folder that older readers refuse. Live
 upgrades and operator views run over an opt-in mode-`0600` local Unix domain socket
 (`--admin-socket PATH`), with candidate compilation in a confined child process.

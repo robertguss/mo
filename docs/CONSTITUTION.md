@@ -176,7 +176,8 @@ against a simple reference model.
 ## 3. Ordered Execution Roadmap
 
 Work executes in order, one verified slice at a time, with a design memo approved by Robert before
-each phase begins:
+each phase begins. Concrete milestones, deliverables, deletions, and exit gates are tracked in
+[ROADMAP.md](ROADMAP.md):
 
 1. **Phase 1 — Clean House:** Evict Desktop GUI (`crates/mo-gui`, `lib/display.mo`, 17 `DISPLAY_*`
    hostops, `mo install --app`, `--inspect-socket`), remove vestigial `Simulation`/`service`

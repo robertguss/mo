@@ -4,7 +4,7 @@
 
 Mo is designed for a world where AI agents write a growing share of code, humans read and verify the logic, and services are inspected, diagnosed, and evolved while they run.
 
-> **Mo v0.9.5 is the Gate 2 release candidate.** The safe Rust toolchain targets Linux and Apple Silicon macOS. The standard library and documentation are embedded in the binary. Desktop windowing and `mo install --app` are available in builds with `experimental-gui`. Read the docs at [mo.robertguss.com](https://mo.robertguss.com) and send beta feedback through [GitHub Issues](https://github.com/robertguss/mo/issues).
+> **Mo is pre-release and under active architectural evolution.** There is no race to `1.0`. Read the [Mo Constitution](docs/CONSTITUTION.md) and [Master Roadmap](docs/ROADMAP.md) for current scope, non-goals, and active milestones. The pure safe Rust toolchain targets Linux and Apple Silicon macOS. Send feedback through [GitHub Issues](https://github.com/robertguss/mo/issues).
 
 ---
 
@@ -19,7 +19,7 @@ I built Mo to bring four ideas together in one cohesive tool:
 - **Security by construction.** Zero ambient authority. `main` declares every capability it needs, capabilities can only be narrowed (`within`, `read_only`, `allow_hosts`, `allow_programs`), and every capability has a deterministic in-memory fake for zero-I/O testing.
 - **A runtime built for operations.** Isolated per-request heaps, composable in-process `actor`s, `durable actor`s served over MCP, live Unix-socket operator views, offline failure replay, structural & behavioral diffing (`mo diff`), and typed live upgrades.
 
-Read the full rationale and design decisions in **[Why Mo](docs/why-mo.md)**.
+Read the governing charter and locked architectural decisions in the **[Mo Constitution](docs/CONSTITUTION.md)**.
 
 ---
 
@@ -151,7 +151,7 @@ end
 | **Object capabilities** | Explicit `Args`, `Env`, `Console`, `Files`, `ReadFiles`, `Clock`, `Random`, `SecureRandom`, `Network` (TCP + TLS 1.2+), `Sqlite`, and `Command` capabilities with monotonic narrowing and in-memory fakes. | Least privilege is visible in function signatures, enforced at runtime, and 100% deterministic to test without mocks or containers. |
 | **Perceus memory reuse** | Pure value semantics compiled with whole-program borrow inference, precise reference counting, and in-place reuse (`RESET`/`REUSE`/`SET_FIELD`). | Fast, predictable performance with zero GC pauses and zero borrow-checker annotations. |
 | **Built-in abilities & exact math** | Compiler-derived `Equal`, `Order`, `Hash`, `Text`, and `Json` (lenient external `Json.decode[T]`, strict `api` input validation); 128-bit `Decimal`, checked 64-bit `Int`, `BigInt`, and `Date`. | Removes JSON/serialization boilerplate and prevents silent floating-point currency or integer-overflow bugs. |
-| **Web APIs, Actors & Arvo** | Multi-worker `api ... end` servers with automatic OpenAPI 3.1 + `/docs`, type-driven `auth`, exhaustive `status`, static mounts, background `job`s, composable `actor`s, and the pure-Mo **[Arvo](docs/arvo.md)** web framework (Inertia v2, sessions, CSRF, migrations, jobs). | One standalone binary replaces an HTTP server, OpenAPI generator, job runner, and in-memory state store—zero Node or Redis in production. |
+| **Web APIs, Actors & Arvo** | Multi-worker `api ... end` servers with automatic OpenAPI 3.1 + `/docs`, type-driven `auth`, exhaustive `status`, static mounts, background `job`s, composable `actor`s, and the pure-Mo **[Arvo](packages/arvo/README.md)** web framework (Inertia v2, sessions, CSRF, migrations, jobs). | One standalone binary replaces an HTTP server, OpenAPI generator, job runner, and in-memory state store—zero Node or Redis in production. |
 | **Durable services & live ops** | `durable actor Name ... end` bound to an `api` over MCP/HTTP, with SQLite snapshot and log persistence, Unix-socket `--admin-socket` operator views, immutable `mo fetch`, offline `mo replay` & `mo query`, and typed live upgrades (`mo push`, `mo rehearse`). | Separates runtime self-healing from code deployment—agents diagnose failures offline and humans review diffs before live upgrades. |
 | **Pure safe Rust & verified bytecode** | 18-crate `#![forbid(unsafe_code)]` Cargo workspace, zero OpenSSL, zero system `libsqlite3`, verified `MOBC` v0.4 bytecode, embedded `lib/` and docs, `mo build`, `mo emit`, and `mo install`. | Memory-safe runtime by construction, portable standalone binaries, and bytecode verified before execution. |
 
@@ -191,7 +191,7 @@ Try it out:
 ./target/release/mo test examples/arvo-starter/main.mo
 ```
 
-Build a standalone native executable with `mo build`:
+Package a standalone single-binary bytecode bundle with `mo build`:
 
 ```sh
 ./target/release/mo build examples/greet.mo -o greet
@@ -222,8 +222,8 @@ start `mo lsp` with the installed binary. Setup and formatter settings are in th
 | `mo format FILE...` | Canonical 100-column formatter (`--stdin` for editor integration). |
 | `mo fix FILE...` | Apply unambiguous compiler suggestions. Use `--dry-run --json` to inspect the proposed edits. |
 | `mo emit FILE -o OUT.bc` | Compile and write portable, verified `MOBC` v0.4 bytecode. Re-emit older bytecode from source. |
-| `mo build FILE -o OUT` | Package verified bytecode and trimmed stdlib into a standalone native executable (`--asset-dir DIR`, `--root DIR`, `--state-dir DIR`). |
-| `mo install FILE` | Compile a `.mo` entry point to verified `.bc` and install an executable launcher onto `~/.local/bin` (`--app` requires `--features experimental-gui`). |
+| `mo build FILE -o OUT` | Package verified bytecode and trimmed stdlib into a standalone single-binary bundle (`--asset-dir DIR`, `--root DIR`, `--state-dir DIR`). |
+| `mo install FILE` | Compile a `.mo` entry point to verified `.bc` and install an executable launcher onto `~/.local/bin`. |
 | `mo serve FILE` | Serve HTTP and MCP endpoints declared in an `api`. Use `--data DIR` for durable actor state and `--admin-socket PATH` for local operator access. |
 | `mo diff [OLD] NEW` | Report capability authority, public/wire API, saved-state schema, and behavioral contract deltas against Git `HEAD` or `OLD`. |
 | `mo fetch` | Fetch a verified, mode-`0600` state or failure export (`.moex`) over `--admin-socket`. |
@@ -245,7 +245,7 @@ start `mo lsp` with the installed binary. Setup and formatter settings are in th
 
 - **[`crates/`](Cargo.toml)** — 18 pure safe Rust crates (`mo-def`, `mo-base`, `mo-syntax`, `mo-check`, `mo-lower`, `mo-core`, `mo-codegen`, `mo-bytecode`, `mo-heap`, `mo-prim`, `mo-host`, `mo-gui`, `mo-vm`, `mo-test`, `mo-service`, `mo-upgrade`, `mo-cli`, `mo-fe`).
 - **[`lib/`](docs/design/library.md)** — Standard library written in Mo (embedded in the `mo` binary), including `Http`, `Json`, `Sqlite`, `Command`, `Crypto`, `Date`, `Unicode16`, and `Api`.
-- **[`packages/`](packages/arvo/README.md)** — First-party `mo.toml` packages, including the 12-module **[Arvo](docs/arvo.md)** web framework (`packages/arvo/`).
+- **[`packages/`](packages/arvo/README.md)** — First-party `mo.toml` packages, including the 12-module **Arvo** web framework (`packages/arvo/`).
 - **[`examples/`](examples/README.md)** — Thirteen core sample programs plus the full-stack **[Arvo + Inertia v2 starter](examples/arvo-starter/README.md)**.
 - **[`tools/`](tools/README.md)** — Ten real CLI programs written in Mo, including `mox` (HTTP client), `moloc` (polyglot line counter), `moq` (JSON/CSV/SQLite slicer), `gh-sync`, `dev-pulse`, `work-etl`, `mo-harness` (confined coding-agent harness), `linkcheck`, `notioncopy`, and `tally`.
 - **[`services/`](services/README.md)** — Six services written in Mo: `mo-gateway` (LLM proxy & token budgeter), `mo-pocket` (backend-in-a-box), `mo-pulse` (error tracker & uptime monitor), `mo-pipe` (scheduled ETL daemon), `mo-vcr` (recording HTTPS chaos proxy), and `task-queue` (durable actor with an MCP API).
@@ -261,17 +261,15 @@ start `mo lsp` with the installed binary. Setup and formatter settings are in th
 
 | Document | Audience | What's inside |
 | --- | --- | --- |
-| **[Why Mo](docs/why-mo.md)** | Everyone | Motivation, language influences, and the reasoning behind every feature. |
+| **[Mo Constitution](docs/CONSTITUTION.md)** | Everyone | Highest-authority charter: target workloads, non-goals, the six locked architectural decisions, and verification architecture. |
+| **[Master Roadmap](docs/ROADMAP.md)** | Everyone | Single authoritative execution map of all phases, milestones, deletions, and exit gates. |
 | **[Mo Language Reference](docs/reference/README.md)** | Humans & agents | Complete, self-contained specification of Mo syntax, types, capabilities, specs, and core library (`mo guide --reference`). |
 | **[Agent & Build Guide](docs/agent-guide.md)** | Agents & CLI users | Practical workflow for writing, testing, serving, diffing, replaying, and upgrading Mo programs (`mo guide`). |
-| **[Arvo Web Framework](docs/arvo.md)** | Web developers | Building full-stack single-binary web apps with Mo, `api`, SQLite, and Inertia v2. |
-| **[Architecture](docs/design/architecture.md)** | Contributors & systems readers | Compiler pipeline, 18-crate boundaries, Perceus memory model, VM, and test strategy. |
+| **[Architecture](docs/design/architecture.md)** | Contributors & systems readers | Compiler pipeline, crate boundaries, Perceus memory model, VM, and test strategy. |
 | **[Sandbox Properties](docs/design/sandbox-properties.md)** | Security readers | Threat model, numbered guarantees (P1–P11), enforcement points, verification evidence, and gaps. |
 | **[Bytecode Specification](docs/design/bytecode.md)** | VM readers | `MOBC` v0.4 binary format, instruction set, ownership verifier, and text format. |
+| **[Saved State Format](docs/design/saved-state.md)** | Runtime readers | On-disk `MOSV` binary format and SQLite recovery log layout. |
 | **[Library Map](docs/design/library.md)** | Systems readers | Exact mapping of every core function and operator across instructions, primitives, host ops, lowering, and `lib/*.mo`. |
-| **[Roadmap](docs/ROADMAP.md)** | Everyone | What has shipped and where Mo is heading next. |
-
-Additional technical design notes live in [`docs/design/`](docs/design/architecture.md): [services](docs/design/services.md), [saved state](docs/design/saved-state.md), [introspection & replay](docs/design/introspection.md), [live upgrades](docs/design/upgrades.md), and [outside-world capabilities](docs/design/outside-world.md).
 
 ---
 
