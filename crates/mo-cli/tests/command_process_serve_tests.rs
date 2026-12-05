@@ -203,8 +203,25 @@ end
 
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let loop_port = listener.local_addr()?.port();
+        let server_thread = std::thread::spawn(move || -> std::io::Result<()> {
+            let (mut stream, _) = listener.accept()?;
+            let mut buf = [0u8; 64];
+            let n = stream.read(&mut buf)?;
+            stream.write_all(&buf[..n])?;
+            stream.flush()?;
+            Ok(())
+        });
         let wildcard_listener = TcpListener::bind("0.0.0.0:0")?;
         let wildcard_port = wildcard_listener.local_addr()?.port();
+        let linux_checks = if cfg!(target_os = "linux") {
+            r#"
+  linux_probe = "import socket\ntry:\n socket.create_connection(('1.1.1.1', 80), timeout=1.0)\n print('EXT_OPEN')\nexcept OSError:\n print('EXT_BLOCKED')\ntry:\n socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n print('UNIX_OPEN')\nexcept OSError:\n print('UNIX_BLOCKED')\na, b = socket.socketpair()\na.sendall(b'ok')\nprint('STREAM_PAIR:' + b.recv(2).decode())\ntry:\n socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)\n print('DATAGRAM_PAIR_OPEN')\nexcept OSError:\n print('DATAGRAM_PAIR_BLOCKED')\n"
+  assert py_loop.run("python3", ["-c", linux_probe], 5.seconds) is Ok(linux_res)
+  assert linux_res.stdout.trim == "EXT_BLOCKED\nUNIX_BLOCKED\nSTREAM_PAIR:ok\nDATAGRAM_PAIR_BLOCKED"
+"#
+        } else {
+            ""
+        };
 
         let main_mo = dir.join("main.mo");
         let src = format!(
@@ -216,24 +233,25 @@ fn main(console: Console, cmd: Command, net: Network) : Unit
   py_loop = py_default.allow_loopback(net)
   py_disallowed = py_default.allow_loopback(net.allow_hosts(["example.com"]))
 
-  probe = "import socket, sys\ntry:\n with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=2): pass\n print('OPEN')\nexcept PermissionError:\n print('BLOCKED')\n"
+  probe = "import socket, sys\ntry:\n with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=2) as s:\n  if len(sys.argv) > 2:\n   s.sendall(b'ping-loopback')\n   print('OPEN:' + s.recv(64).decode())\n  else:\n   print('OPEN')\nexcept PermissionError:\n print('BLOCKED')\n"
   assert py_default.run("python3", ["-c", probe, "{loop_port}"], 5.seconds) is Ok(default)
   assert default.stdout.trim == "BLOCKED"
   assert py_disallowed.run("python3", ["-c", probe, "{loop_port}"], 5.seconds) is Ok(disallowed)
   assert disallowed.stdout.trim == "BLOCKED"
-  assert py_loop.run("python3", ["-c", probe, "{loop_port}"], 5.seconds) is Ok(loopback)
-  assert loopback.stdout.trim == "OPEN"
+  assert py_loop.run("python3", ["-c", probe, "{loop_port}", "echo"], 5.seconds) is Ok(loopback)
+  assert loopback.stdout.trim == "OPEN:ping-loopback"
   assert py_loop.run("python3", ["-c", probe, "{wildcard_port}"], 5.seconds) is Ok(wildcard)
   assert wildcard.stdout.trim == "BLOCKED"
 
   udp = "import socket\ntry:\n with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:\n  s.connect(('127.0.0.1', {loop_port}))\n  s.send(b'probe')\n print('OPEN')\nexcept PermissionError:\n print('BLOCKED')\n"
   assert py_loop.run("python3", ["-c", udp], 5.seconds) is Ok(datagram)
-  assert datagram.stdout.trim == "BLOCKED"
+  assert datagram.stdout.trim == "BLOCKED"{linux_checks}
   console.print("LOOPBACK_OK")
 end
 "##,
             loop_port = loop_port,
             wildcard_port = wildcard_port,
+            linux_checks = linux_checks,
         );
         fs::write(&main_mo, src)?;
 
@@ -250,8 +268,9 @@ end
             "mo run failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
         assert!(stdout.contains("LOOPBACK_OK"), "{stdout}");
-        listener.set_nonblocking(true)?;
-        let _ = listener.accept()?;
+        server_thread
+            .join()
+            .map_err(|_| "loopback echo thread panicked")??;
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

@@ -23,6 +23,7 @@ fn check_driver(name: &str, args: &[&str]) -> io::Result<()> {
 }
 
 #[test]
+#[ignore = "python driver corpus; run via ci/check.sh drivers or -- --include-ignored"]
 fn programs_obey_the_golden_corpus() -> io::Result<()> {
     for name in ["check_golden", "check_reference_examples", "check_programs"] {
         check_driver(name, &[])?;
@@ -31,7 +32,8 @@ fn programs_obey_the_golden_corpus() -> io::Result<()> {
 }
 
 #[test]
-fn durable_state_can_be_inspected_recovered_and_upgraded() -> io::Result<()> {
+#[ignore = "python driver corpus; run via ci/check.sh drivers or -- --include-ignored"]
+fn durable_state_can_be_inspected_and_upgraded() -> io::Result<()> {
     for name in [
         "check_offline",
         "check_operator",
@@ -39,9 +41,16 @@ fn durable_state_can_be_inspected_recovered_and_upgraded() -> io::Result<()> {
         "check_upgrade_fallback",
         "check_upgrade_context",
         "check_upgrade_adoption",
-        "check_simulation",
-        "check_task_queue",
     ] {
+        check_driver(name, &[])?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "python driver corpus; run via ci/check.sh drivers or -- --include-ignored"]
+fn durable_services_handle_simulation_task_queue_and_cli_controls() -> io::Result<()> {
+    for name in ["check_simulation", "check_task_queue"] {
         check_driver(name, &[])?;
     }
     for case in ["service_commands", "service_refusals", "serve_command"] {
@@ -51,11 +60,13 @@ fn durable_state_can_be_inspected_recovered_and_upgraded() -> io::Result<()> {
 }
 
 #[test]
+#[ignore = "python driver corpus; run via ci/check.sh drivers or -- --include-ignored"]
 fn codecs_match_the_independent_reference() -> io::Result<()> {
     check_driver("check_crypto", &[])
 }
 
 #[test]
+#[ignore = "python driver corpus; run via ci/check.sh drivers or -- --include-ignored"]
 fn live_services_preserve_state_across_transport_and_upgrade_boundaries() -> io::Result<()> {
     for name in [
         "check_fetch",
@@ -70,12 +81,14 @@ fn live_services_preserve_state_across_transport_and_upgrade_boundaries() -> io:
 }
 
 #[test]
+#[ignore = "python driver corpus; run via ci/check.sh drivers or -- --include-ignored"]
 fn invalid_programs_report_the_documented_diagnostics() -> io::Result<()> {
     check_driver("check_errors", &[])?;
     check_driver("check_cli", &["--case", "diagnostic_goldens_and_arguments"])
 }
 
 #[test]
+#[ignore = "python driver corpus; run via ci/check.sh drivers or -- --include-ignored"]
 fn declared_capabilities_constrain_files_processes_and_network_streams() -> io::Result<()> {
     for case in [
         "file_tree_confinement",
@@ -91,6 +104,7 @@ fn declared_capabilities_constrain_files_processes_and_network_streams() -> io::
 }
 
 #[test]
+#[ignore = "python driver corpus; run via ci/check.sh drivers or -- --include-ignored"]
 fn promises_generate_and_shrink_generic_and_related_inputs() -> io::Result<()> {
     for case in [
         "scalar_promises",
@@ -113,6 +127,7 @@ fn promises_generate_and_shrink_generic_and_related_inputs() -> io::Result<()> {
 }
 
 #[test]
+#[ignore = "python driver corpus; run via ci/check.sh drivers or -- --include-ignored"]
 fn source_commands_preserve_identity_and_behavior_across_modules() -> io::Result<()> {
     for case in [
         "diff_command",
@@ -133,6 +148,7 @@ fn source_commands_preserve_identity_and_behavior_across_modules() -> io::Result
 }
 
 #[test]
+#[ignore = "python driver corpus; run via ci/check.sh drivers or -- --include-ignored"]
 fn runner_and_bundle_report_selection_and_source_coverage() -> io::Result<()> {
     for case in [
         "runner",
@@ -146,16 +162,19 @@ fn runner_and_bundle_report_selection_and_source_coverage() -> io::Result<()> {
 }
 
 #[test]
+#[ignore = "python driver corpus; run via ci/check.sh drivers or -- --include-ignored"]
 fn standard_library_and_packages_pass_their_contracts() -> io::Result<()> {
     check_driver("check_lib", &["--seconds", "12"])
 }
 
 #[test]
+#[ignore = "python driver corpus; run via ci/check.sh drivers or -- --include-ignored"]
 fn formatting_preserves_diagnostics_and_execution_of_the_fixture_corpus() -> io::Result<()> {
     check_driver("check_format", &["--fixture-corpus"])
 }
 
 #[test]
+#[ignore = "python driver corpus; run via ci/check.sh drivers or -- --include-ignored"]
 fn unicode_operations_match_the_pinned_reference_tables() -> io::Result<()> {
     check_driver("check_unicode16", &["--mo-cli"])
 }

@@ -23,6 +23,7 @@ fn check_driver(driver: &str, args: &[&str]) -> io::Result<()> {
 }
 
 #[test]
+#[ignore = "python driver corpus; run via ci/check.sh drivers or -- --include-ignored"]
 fn grammar_and_core_corpora_keep_their_expected_verdicts() -> io::Result<()> {
     check_driver(
         "ci/check_rust_frontend.py",
@@ -31,16 +32,19 @@ fn grammar_and_core_corpora_keep_their_expected_verdicts() -> io::Result<()> {
 }
 
 #[test]
+#[ignore = "python driver corpus; run via ci/check.sh drivers or -- --include-ignored"]
 fn core_compiles_deterministically_and_preserves_big_integer_constants() -> io::Result<()> {
     check_driver("ci/check_codegen.py", &["--mo-fe"])
 }
 
 #[test]
+#[ignore = "python driver corpus; run via ci/check.sh drivers or -- --include-ignored"]
 fn compiled_core_matches_lean_reference_outcomes() -> io::Result<()> {
     check_driver("ci/check_core_differential.py", &["--goldens"])
 }
 
 #[test]
+#[ignore = "python driver corpus; run via ci/check.sh drivers or -- --include-ignored"]
 fn decimal_arithmetic_matches_exact_rational_arithmetic() -> io::Result<()> {
     check_driver("ci/check_vm.py", &["--mo-fe-decimals"])
 }

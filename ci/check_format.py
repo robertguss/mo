@@ -9,7 +9,9 @@ capability roots seeded with golden data. Golden cases also use recorded inputs.
 """
 
 import argparse
+import concurrent.futures
 import json
+import os
 import pathlib
 import re
 import shutil
@@ -82,60 +84,93 @@ def audit(binary, tracked, fixture_corpus=False):
             destination = folder / path
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / path, destination, follow_symlinks=False)
-        before = {}
-        runs = {}
-        for path in programs:
-            before[path] = check(binary, folder, path)
-            if before[path][0] == 0:
-                runs[path] = execute(binary, folder, path)
-        golden = []
-        for case in sorted((folder / "tests/golden").iterdir()):
-            if not case.is_dir():
-                continue
-            def read(name, default=b""):
-                file = case / name
-                return file.read_bytes() if file.exists() else default
-            path = pathlib.Path(read("entry").decode().strip()) if (case / "entry").exists() \
-                else case.relative_to(folder) / "main.mo"
-            command = read("command", b"run").decode().strip()
-            arguments = read("args").decode().splitlines()
-            stdin = read("stdin")
-            expected = execute(binary, folder, path, command, arguments, stdin)
-            stdout = test_output(read("stdout"), folder) if command == "test" else read("stdout")
-            assert expected is not None and expected[:2] == \
-                (int(read("status", b"0")), stdout), \
-                f"golden {case.name}: baseline did not match recorded status/stdout: {expected!r}"
-            golden.append((case.name, path, command, arguments, stdin, expected))
-        for path in programs:
-            source = (folder / path).read_bytes()
-            first = invoke(binary, folder, "format", path)
-            once = (folder / path).read_bytes()
-            second = invoke(binary, folder, "format", path)
-            if (first.returncode, first.stdout, first.stderr) != \
-                    (second.returncode, second.stdout, second.stderr) or \
-                    once != (folder / path).read_bytes():
-                failures.append(f"{path}: format is not idempotent")
-            if first.returncode:
-                counts["refused"] += 1
-                if once != source:
-                    failures.append(f"{path}: refused format changed the file")
-                if before[path][0] == 0:
-                    failures.append(f"{path}: format refused a checked program\n{first.stderr!r}")
-            else:
-                counts["formatted"] += 1
-        for path in programs:
-            after = check(binary, folder, path)
-            if before[path] != after:
-                failures.append(f"{path}: check changed\n{before[path]!r}\n{after!r}")
-            if path in runs:
-                result = execute(binary, folder, path)
-                counts["no main" if runs[path] is None else "runs"] += 1
-                if runs[path] != result:
-                    failures.append(f"{path}: run changed\n{runs[path]!r}\n{result!r}")
-        for name, path, command, arguments, stdin, expected in golden:
-            result = execute(binary, folder, path, command, arguments, stdin)
-            if expected != result:
-                failures.append(f"golden {name}: {command} changed\n{expected!r}\n{result!r}")
+        workers = min(8, os.cpu_count() or 4)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            def check_before(path):
+                verdict = check(binary, folder, path)
+                run_result = execute(binary, folder, path) if verdict[0] == 0 else None
+                return path, verdict, run_result
+
+            before = {}
+            runs = {}
+            for path, verdict, run_result in pool.map(check_before, programs):
+                before[path] = verdict
+                if verdict[0] == 0:
+                    runs[path] = run_result
+
+            golden_cases = [case for case in sorted((folder / "tests/golden").iterdir()) if case.is_dir()]
+
+            def run_golden_baseline(case):
+                def read(name, default=b""):
+                    file = case / name
+                    return file.read_bytes() if file.exists() else default
+                path = pathlib.Path(read("entry").decode().strip()) if (case / "entry").exists() \
+                    else case.relative_to(folder) / "main.mo"
+                command = read("command", b"run").decode().strip()
+                arguments = read("args").decode().splitlines()
+                stdin = read("stdin")
+                expected = execute(binary, folder, path, command, arguments, stdin)
+                stdout = test_output(read("stdout"), folder) if command == "test" else read("stdout")
+                assert expected is not None and expected[:2] == \
+                    (int(read("status", b"0")), stdout), \
+                    f"golden {case.name}: baseline did not match recorded status/stdout: {expected!r}"
+                return (case.name, path, command, arguments, stdin, expected)
+
+            golden = list(pool.map(run_golden_baseline, golden_cases))
+
+            def format_one(path):
+                local_failures = []
+                source = (folder / path).read_bytes()
+                first = invoke(binary, folder, "format", path)
+                once = (folder / path).read_bytes()
+                second = invoke(binary, folder, "format", path)
+                if (first.returncode, first.stdout, first.stderr) != \
+                        (second.returncode, second.stdout, second.stderr) or \
+                        once != (folder / path).read_bytes():
+                    local_failures.append(f"{path}: format is not idempotent")
+                if first.returncode:
+                    kind = "refused"
+                    if once != source:
+                        local_failures.append(f"{path}: refused format changed the file")
+                    if before[path][0] == 0:
+                        local_failures.append(f"{path}: format refused a checked program\n{first.stderr!r}")
+                else:
+                    kind = "formatted"
+                return kind, local_failures
+
+            for kind, local_failures in pool.map(format_one, programs):
+                counts[kind] += 1
+                failures.extend(local_failures)
+
+            def check_after(path):
+                local_failures = []
+                after = check(binary, folder, path)
+                if before[path] != after:
+                    local_failures.append(f"{path}: check changed\n{before[path]!r}\n{after!r}")
+                run_kind = None
+                if path in runs:
+                    result = execute(binary, folder, path)
+                    run_kind = "no main" if runs[path] is None else "runs"
+                    if runs[path] != result:
+                        local_failures.append(f"{path}: run changed\n{runs[path]!r}\n{result!r}")
+                return run_kind, local_failures
+
+            for run_kind, local_failures in pool.map(check_after, programs):
+                if run_kind is not None:
+                    counts[run_kind] += 1
+                failures.extend(local_failures)
+
+            def verify_golden(item):
+                name, path, command, arguments, stdin, expected = item
+                result = execute(binary, folder, path, command, arguments, stdin)
+                if expected != result:
+                    return f"golden {name}: {command} changed\n{expected!r}\n{result!r}"
+                return None
+
+            for failure in pool.map(verify_golden, golden):
+                if failure is not None:
+                    failures.append(failure)
+
         assert not failures, "\n\n".join(failures)
     print(f"{binary}: {len(programs)} tracked .mo files, {counts['formatted']} formatted, "
           f"{counts['refused']} unchanged refusals, {counts['runs']} run comparisons, "

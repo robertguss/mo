@@ -16,7 +16,7 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 
 - **Active Phase:** Phase 2 — BEAM Process Runtime & VOPR Simulator
 - **Active Milestone:** `2.1` Process Surface & Capability Confinement `[GATE]`
-- **Next Required Action:** Draft Phase 2 Design Memo `[GATE]`.
+- **Next Required Action:** Implement Milestone `2.1` per the ratified [Phase 2 Design Memo](plans/phase-2-design-memo.md) (Phase 2–6 Governance Gate memos are ratified under `docs/plans/`).
 
 | Phase | Focus | Progress | Status |
 | --- | --- | --- | --- |
