@@ -937,7 +937,7 @@ impl<'a> InferState<'a> {
                 if !self.work() {
                     return InferValue::none();
                 }
-                if svc.is_actor && svc.actor_symbol == Some(owner_sym) {
+                if svc.actor_symbol == owner_sym {
                     found_svc = Some(i);
                     break;
                 }
@@ -1116,12 +1116,7 @@ impl<'a> InferState<'a> {
 
         let Some(owner_sym) = owner_sym_opt else {
             let mut habit = self.length_habit(name);
-            if self.named(ty, "Simulation") {
-                habit = Some(
-                    "Simulation operations are called through the module, as in \
-                     Simulation.crash(sim), not as dot calls (reference 12.4).",
-                );
-            } else if self.named(ty, "ApiTest.App") {
+            if self.named(ty, "ApiTest.App") {
                 habit = Some(
                     "ApiTest.App's operations are app.send(req), app.run_job(name, payload), \
                      app.mcp_call(path, tool, args_json), app.routes() and app.openapi_json().",
@@ -1387,21 +1382,6 @@ impl<'a> InferState<'a> {
         self.infer_call(resolved, args, Some(&receiver))
     }
 
-    pub(crate) fn simulation_call(&mut self, name: NodeId, _args: Option<NodeId>) -> InferValue {
-        let span = self.node(name).span;
-        let _ = self.problem(
-            ErrorCode::ServiceBlock,
-            span,
-            "Simulation has been retired",
-            Some(
-                "Use Actor.start, Actor.send, Actor.state, Actor.advance, Actor.crash and \
-                 Actor.restart with actor declarations instead (reference 11.7, 12.4).",
-            ),
-            None,
-        );
-        InferValue::none()
-    }
-
     fn resolve_actor_type_arg(&mut self, arg: NodeId) -> Option<SymRef> {
         let n = self.node(arg);
         if n.kind == SyntaxKind::CapName {
@@ -1513,7 +1493,7 @@ impl<'a> InferState<'a> {
                     if !self.work() {
                         return InferValue::none();
                     }
-                    if svc.is_actor && svc.actor_symbol == Some(asym) {
+                    if svc.actor_symbol == asym {
                         service_index = Some(i);
                         break;
                     }
@@ -1615,7 +1595,7 @@ impl<'a> InferState<'a> {
                 if !self.work() {
                     return InferValue::none();
                 }
-                if svc.is_actor && svc.actor_symbol == Some(hos) {
+                if svc.actor_symbol == hos {
                     service_index = Some(i);
                     break;
                 }
@@ -1761,8 +1741,7 @@ impl<'a> InferState<'a> {
                                     && hn.children[0].is_some_and(|c0| self.node_text(c0) == pbytes)
                             }));
                 let same_actor_name = svc_mod == own_mod
-                    && actor_sym
-                        .is_some_and(|asym| self.interfaces.symbol(asym).name.as_bytes() == pbytes);
+                    && self.interfaces.symbol(actor_sym).name.as_bytes() == pbytes;
                 if current_mod || same_actor_name {
                     prefix_matches = true;
                 } else {
@@ -1777,7 +1756,7 @@ impl<'a> InferState<'a> {
                         if self.failed {
                             return InferValue::none();
                         }
-                        if def.map(|(s, _)| s) == actor_sym {
+                        if def.map(|(s, _)| s) == Some(actor_sym) {
                             prefix_matches = true;
                         }
                     }
@@ -1794,7 +1773,7 @@ impl<'a> InferState<'a> {
                 if self.failed {
                     return InferValue::none();
                 }
-                if sym == actor_sym {
+                if sym == Some(actor_sym) {
                     prefix_matches = true;
                 }
             }

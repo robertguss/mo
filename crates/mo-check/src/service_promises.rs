@@ -1,5 +1,3 @@
-//! Service & actor promise and anchor checking (`src/check/service-promises.c` parity).
-
 use mo_base::{DiagBag, Diagnostic, SourceMap, Span};
 use mo_def::ErrorCode;
 use mo_syntax::{NodeId, SyntaxKind, TokenKind};
@@ -358,8 +356,6 @@ fn check_one_promise(
     })
 }
 
-/// Checks every `promise` (and its `allows`/`forbids` anchors) declared inside every `service`
-/// and `actor` (`mo_check_service_promises`).
 #[expect(
     clippy::too_many_arguments,
     reason = "service promise checking mirrors C mo_check_service_promises and threads shared checker state"
@@ -380,10 +376,9 @@ pub(crate) fn check_service_promises(
 ) -> bool {
     let service_count = services.len();
     for i in 0..service_count {
-        let (module, syntax, is_actor) =
-            (services[i].module, services[i].syntax, services[i].is_actor);
+        let (module, syntax) = (services[i].module, services[i].syntax);
         let tree = &modules.module(module).syntax.tree;
-        let clauses_nid = tree.node(syntax).children[usize::from(is_actor)];
+        let clauses_nid = tree.node(syntax).children[1];
         let Some(cnid) = clauses_nid else {
             continue;
         };

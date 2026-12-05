@@ -1,6 +1,3 @@
-//! Generic & scoped capability-capture checking (`E0091`) and service/query/migration purity
-//! checks (`E0102`, `E1411`, `E1420`) (`src/check/captures.c` parity).
-
 use std::collections::{HashMap, HashSet};
 
 use mo_base::{DiagBag, Diagnostic, Label, Span};
@@ -614,7 +611,6 @@ pub(crate) fn task_accepts_capture(ty: &crate::types::SourceType) -> bool {
                 | "SecureRandom"
                 | "Console"
                 | "Actor"
-                | "Simulation"
         )
 }
 
@@ -666,9 +662,6 @@ fn check_body_scoped_captures(
     escaping_generic
 }
 
-/// Rejects generic function instantiations whose anonymous functions capture a type parameter
-/// instantiated with a capability or capability-holding value, and validates deferred
-/// scoped-capability closure captures (`mo_check_capture_arguments`).
 #[must_use]
 #[expect(
     clippy::too_many_arguments,
@@ -809,7 +802,6 @@ pub fn check_capture_arguments(
     ctx.sweep()
 }
 
-/// Verifies that a closed type holds no capability or function value (`mo_check_service_purity`).
 #[must_use]
 #[expect(
     clippy::too_many_arguments,

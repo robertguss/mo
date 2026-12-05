@@ -1,7 +1,3 @@
-//! Unit, corpus, limit, recovery, formatter contract, and deterministic fuzz/mutation tests
-//! for `mo-syntax` (porting `tests/test_syntax.c`, `tests/test_syntax_corpus.c`, and
-//! `tests/test_format.c`).
-
 use std::path::{Path, PathBuf};
 
 use mo_base::{DiagBag, SourceMap};
@@ -181,7 +177,6 @@ fn check_format_bytes(source: &[u8], expected: Option<&str>, width: u32) -> bool
     if diags.has_any() {
         return false;
     }
-    // Tree must not borrow sources.
     drop(sources);
     let output = format_module(&module, format_opts(width)).expect("format_module succeeded");
     if let Some(exp) = expected {
@@ -376,15 +371,6 @@ fn services_and_headers() {
         check_spans(&f, f.module.as_ref().unwrap().root);
     }
 
-    // Standalone `service ... end` emits E0099 and recovers cleanly past nested blocks.
-    let retired = "module Legacy\nservice\nstate Int = 0\nend\nfn after() : Int\n1\nend\n";
-    for fragment in [false, true] {
-        let rf = Fixture::from_str(retired, fragment);
-        assert_eq!(rf.diags.len(), 1, "{:?}", rf.diags.items());
-        assert_eq!(rf.diags.items()[0].code, ErrorCode::ServiceBlock);
-    }
-
-    // Header-only read skips broken body bytes.
     let mut sources = SourceMap::new();
     let file = sources
         .add_bytes(
@@ -397,7 +383,6 @@ fn services_and_headers() {
     assert!(!diags.has_any());
     assert_eq!(parsed.tree.node(parsed.header.uses).children.len(), 1);
 
-    // Header-only failure returns None and records E0008.
     let bad = sources
         .add_bytes(b"bad.mo".to_vec(), b"not a header\n".to_vec())
         .unwrap();
@@ -489,7 +474,6 @@ fn syntax_diagnostics_and_recovery() {
         assert!(d.primary.span.end as usize <= text.len());
     }
 
-    // Recovery inside a function retains surrounding items and next declaration.
     let mistakes: &[&[u8]] = &[
         b"bad = (1 + )\n",
         b"bad = None()\n",
@@ -585,7 +569,6 @@ fn comment_anchors_and_optional_separators() {
         assert_eq!(c.token_index, idx, "{comment}");
     }
 
-    // Optional trailing comma produces identical ASTs with ITEM boundary anchor.
     let pairs = [
         ("[1, # final\n]\n", "[1 # final\n]\n"),
         ("f(1, # final\n)\n", "f(1 # final\n)\n"),
@@ -733,7 +716,6 @@ fn source_limits_and_arena_budgets() {
         );
     }
 
-    // Zero arena budget yields None + E1054.
     let mut sources = SourceMap::new();
     let file = sources
         .add_bytes(b"m.mo".to_vec(), b"module M\n".to_vec())
@@ -754,7 +736,6 @@ fn source_limits_and_arena_budgets() {
     assert_eq!(diags.len(), 1);
     assert_eq!(diags.items()[0].code, ErrorCode::SyntaxNoMemory);
 
-    // Header read with tiny budget also fails cleanly with E1054.
     let mut hdiags = DiagBag::new();
     assert!(
         read_header_with_options(
@@ -770,7 +751,6 @@ fn source_limits_and_arena_budgets() {
     );
     assert_eq!(hdiags.items()[0].code, ErrorCode::SyntaxNoMemory);
 
-    // Exhausted diagnostics bag turns syntax error into None + dropped == 1.
     let mut full_diags = DiagBag::new();
     let filler = mo_base::Diagnostic::new(
         ErrorCode::SourceSyntax,
@@ -790,7 +770,6 @@ fn source_limits_and_arena_budgets() {
 
 #[test]
 fn formatter_rules_and_fixed_points() {
-    // Duration units singular/plural normalization.
     check_format_source(
         "1.seconds\n1.milliseconds\n1.minutes\n1.hours\n1.days\n\
          0.second\n2.millisecond\n2.minute\n2.hour\n2.day\n",
@@ -799,7 +778,6 @@ fn formatter_rules_and_fixed_points() {
              0.seconds\n2.milliseconds\n2.minutes\n2.hours\n2.days\n",
         ),
     );
-    // += rewrite and comment deferral.
     check_format_source(
         "module Main\nfn f()\nvar x=1\nx=x+2\nx\nend\n",
         Some("module Main\nfn f()\n  var x = 1\n  x += 2\n  x\nend\n"),
@@ -808,17 +786,14 @@ fn formatter_rules_and_fixed_points() {
         "module Main\nfn f()\n  var x = 1\n  x = x + # keep\n    2\nend\n",
         Some("module Main\nfn f()\n  var x = 1\n  x = x +  # keep\n    2\nend\n"),
     );
-    // Inline comment alignment with CJK display width.
     check_format_source(
         "a=\"界\" # wide\nb=\"xx\" # ascii\nc=0 # short\n",
         Some("a = \"界\"  # wide\nb = \"xx\"  # ascii\nc = 0     # short\n"),
     );
-    // 100-column boundary with 77 display columns / 101 UTF-8 bytes.
     check_format_source(
         "x=f(\"界界界界界界界界界界界界界界界界界界界界界界界界\",\"abcdefghijklmnop\")\n",
         Some("x = f(\"界界界界界界界界界界界界界界界界界界界界界界界界\", \"abcdefghijklmnop\")\n"),
     );
-    // Exact 87 vs 88 column dot break boundary.
     for length in 87..=88 {
         let lit = "x".repeat(length);
         let src = format!("x=\"{lit}\".length\n");
@@ -829,17 +804,14 @@ fn formatter_rules_and_fixed_points() {
         };
         check_format_source(&src, Some(&exp));
     }
-    // Reference 12 blank line after spec block.
     check_format_source(
         "fn f(x: Int) : Int\n  examples\n    f(1) == 2\n  end\n  x + 1\nend\n",
         Some("fn f(x: Int) : Int\n  examples\n    f(1) == 2\n  end\n\n  x + 1\nend\n"),
     );
-    // Lambda-list & type args.
     check_format_source(
         "f = fn(x) [x, x] end\nx = Json.decode[User](raw)\n",
         Some("f = fn(x) [x, x] end\nx = Json.decode[User](raw)\n"),
     );
-    // API clauses.
     check_format_source(
         "module Main\nuse PkgA.Utils as UtilsA  # keep alias\nuse PkgB.Utils as UtilsB { val, Box }\nas = 1\n",
         Some(
@@ -866,14 +838,12 @@ fn formatter_rules_and_fixed_points() {
              \x20 end\nend\n",
         ),
     );
-    // Slice 1.4: multi-char fn generics, + constraints, else: arms, and ability declarations.
     check_format_source(
         "module Main\nexpose Summary, index_by\nability Summary\nfn summarize(value: Self) : Text\nend\nfn index_by[Key, Val](xs: List(Val), k: fn(Val) : Key) : Map(Key, Val) where Key: Equal + Hash\n  ability = 1\n  case xs.first\n    Some(v): {k(v): v}\n    else:\n      {}\n  end\nend\n",
         Some(
             "module Main\nexpose Summary, index_by\nability Summary\n  fn summarize(value: Self) : Text\nend\nfn index_by[Key, Val](xs: List(Val), k: fn(Val) : Key) : Map(Key, Val) where Key: Equal + Hash\n  ability = 1\n  case xs.first\n    Some(v): {k(v): v}\n    else: {}\n  end\nend\n",
         ),
     );
-    // Multi-line else: arm and comment inside fn type parameters stay anchored cleanly.
     check_format_source(
         "fn pair[First, # first\nSecond](a: First, b: Second) : (First, Second)\n  case a\n    0:\n      x = 1\n      (x, b)\n    else:\n      y = 2\n      (y, b)\n  end\nend\n",
         Some(
@@ -926,7 +896,7 @@ fn grammar_corpus_and_reference_blocks() {
         );
         bad_count += 1;
     }
-    assert_eq!(bad_count, 98);
+    assert_eq!(bad_count, 97);
 
     let mut bad_file_count = 0usize;
     for entry in std::fs::read_dir(&bad_files_dir).unwrap() {
@@ -947,7 +917,6 @@ fn grammar_corpus_and_reference_blocks() {
     }
     assert_eq!(bad_file_count, 3);
 
-    // Every ```mo block in docs/reference/README.md parses and satisfies format contract.
     let ref_bytes = std::fs::read(root.join("docs/reference/README.md")).unwrap();
     let mut pos = 0usize;
     let mut inside = false;
@@ -1081,24 +1050,20 @@ fn deterministic_lexer_parser_formatter_fuzz_smoke() {
         for _ in 0..edits {
             match rng.range(6) {
                 0 if !buf.is_empty() => {
-                    // Flip byte.
                     let i = rng.range(buf.len());
                     buf[i] ^= 1u8 << (rng.next() % 8);
                 }
                 1 if !buf.is_empty() => {
-                    // Delete slice.
                     let a = rng.range(buf.len());
                     let b = a + 1 + rng.range((buf.len() - a).min(16));
                     buf.drain(a..b.min(buf.len()));
                 }
                 2 => {
-                    // Insert token.
                     let tok = TOKENS[rng.range(TOKENS.len())];
                     let pos = rng.range(buf.len() + 1);
                     buf.splice(pos..pos, tok.iter().copied());
                 }
                 3 if !buf.is_empty() => {
-                    // Duplicate a short slice.
                     let a = rng.range(buf.len());
                     let len = 1 + rng.range((buf.len() - a).min(24));
                     let slice = buf[a..a + len].to_vec();
@@ -1106,7 +1071,6 @@ fn deterministic_lexer_parser_formatter_fuzz_smoke() {
                     buf.splice(pos..pos, slice);
                 }
                 4 if !buf.is_empty() => {
-                    // Insert whitespace or line comment at a newline boundary (keeps valid syntax valid).
                     let pos = rng.range(buf.len());
                     if let Some(nl) = buf[pos..].iter().position(|&b| b == b'\n') {
                         let at = pos + nl;
@@ -1119,7 +1083,6 @@ fn deterministic_lexer_parser_formatter_fuzz_smoke() {
                     }
                 }
                 _ => {
-                    // Splice from another seed.
                     let other = &seeds[rng.range(seeds.len())];
                     if !other.is_empty() {
                         let a = rng.range(other.len());
@@ -1193,8 +1156,6 @@ fn deterministic_lexer_parser_formatter_fuzz_smoke() {
 
 #[test]
 fn reserved_keyword_field_and_param_recovery() {
-    // 1. Struct field named `actor: Text` -> single E0013 diagnostic mentioning reserved keyword,
-    //    no E0007 cascade, subsequent fields and functions parse cleanly.
     let f_struct = Fixture::from_str(
         "module Main\n\n\
          struct AuditEvent\n\
@@ -1221,8 +1182,6 @@ fn reserved_keyword_field_and_param_recovery() {
         "unexpected message: {m1}"
     );
 
-    // 2. Single-line and multi-line function parameters named `actor: Text` ->
-    //    single E0017 diagnostic per misuse, zero E0007 actor-clause cascade.
     let f_fn = Fixture::from_str(
         "module Main\n\n\
          fn log_event(\n\
@@ -1261,7 +1220,6 @@ fn reserved_keyword_field_and_param_recovery() {
         f_fn.diags.items()
     );
 
-    // 3. `service` and `api` parameters and enum named fields also recover cleanly.
     let f_enum = Fixture::from_str(
         "module Main\n\n\
          enum Audit\n\
@@ -1274,13 +1232,12 @@ fn reserved_keyword_field_and_param_recovery() {
     );
     assert_eq!(
         f_enum.diags.len(),
-        3,
-        "expected 3 crisp diagnostics, got: {:?}",
+        2,
+        "expected 2 crisp diagnostics, got: {:?}",
         f_enum.diags.items()
     );
     assert_eq!(f_enum.diags.items()[0].code, ErrorCode::SourceEnum);
     assert_eq!(f_enum.diags.items()[1].code, ErrorCode::SourceFunction);
-    assert_eq!(f_enum.diags.items()[2].code, ErrorCode::SourceFunction);
     for item in f_enum.diags.items() {
         let msg = item.message.as_str_lossy();
         assert!(
@@ -1292,23 +1249,17 @@ fn reserved_keyword_field_and_param_recovery() {
 
 #[test]
 fn misaligned_own_line_comments_preserve_position_and_equivalence() {
-    // 1. Over-indented comment before `x = 1` must stay above `x = 1`, never teleporting into
-    //    the inner `if` block that happens to share column 4.
     let over_indented = "module Main\n\nfn f(flag: Bool) : Int\n    # before x\n  x = 1\n  if flag\n    x + 2\n  else\n    x + 3\n  end\nend\n";
     let over_indented_expected = "module Main\n\nfn f(flag: Bool) : Int\n  # before x\n  x = 1\n  if flag\n    x + 2\n  else\n    x + 3\n  end\nend\n";
     check_format_source(over_indented, Some(over_indented_expected));
 
-    // 2. Column-0 comment before the first `case` arm stays above the first arm, never
-    //    teleporting after the last arm.
     let case_comment = "module Main\n\nfn f(x: Int) : Int\n  case x\n# before first arm\n    1: 10\n    _: 20\n  end\nend\n";
     let case_comment_expected = "module Main\n\nfn f(x: Int) : Int\n  case x\n    # before first arm\n    1: 10\n    _: 20\n  end\nend\n";
     check_format_source(case_comment, Some(case_comment_expected));
 
-    // 3. Branch-boundary comments preserve whether they end the previous branch or lead the next.
     let branch_comments = "module Main\n\nfn f(a: Bool, b: Bool) : Int\n  if a\n    x = 1\n    # end of then\n  # before else if\n  else if b\n    y = 2\n    # end of else if\n  # before else\n  else\n    z = 3\n    # end of else\n  end\n  0\nend\n";
     check_format_source(branch_comments, Some(branch_comments));
 
-    // 4. Case-arm boundary comments preserve ending-arm vs leading-next-arm placement.
     let arm_comments = "module Main\n\nfn f(x: Int) : Int\n  case x\n    1:\n      a = 1\n      a + 1\n      # end of arm 1\n    # before arm 2\n    _: 2\n  end\nend\n";
     check_format_source(arm_comments, Some(arm_comments));
     let single_stmt_arm = "module Main\n\nfn f(x: Int) : Int\n  case x\n    1: a = 1\n      # end of arm 1\n    # before arm 2\n    _: 2\n  end\nend\n";

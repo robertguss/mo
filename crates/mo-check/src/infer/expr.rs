@@ -1,5 +1,3 @@
-//! Expression tree walker (`src/check/infer.c` parity).
-
 use mo_base::{DiagBag, Edit, Fix, Span};
 use mo_def::ErrorCode;
 use mo_def::limits::MO_LIMIT_SOURCE_INFERENCE_DEPTH;
@@ -473,11 +471,8 @@ impl<'a> InferState<'a> {
             | SyntaxKind::CaseDecl
             | SyntaxKind::Test
             | SyntaxKind::Const
-            | SyntaxKind::Service
             | SyntaxKind::ServiceState
-            | SyntaxKind::ServiceTools
             | SyntaxKind::ServiceEvery
-            | SyntaxKind::ServiceToken
             | SyntaxKind::Actor
             | SyntaxKind::ActorCalls
             | SyntaxKind::Api
@@ -929,7 +924,6 @@ impl<'a> InferState<'a> {
             return InferValue::none();
         };
         let c0_bytes = self.node_text(c0);
-        let simulation = qualified && c0_bytes == b"Simulation";
         let actor_op = qualified && c0_bytes == b"Actor";
         let apitest =
             qualified && c0_bytes == b"ApiTest" && self.node_text(name_nid) != b"RouteSpec";
@@ -957,7 +951,6 @@ impl<'a> InferState<'a> {
         let mut qual_ability_step2: Option<(crate::ids::SymRef, NodeId)> = None;
         if qualified
             && c1_kind == SyntaxKind::Qualified
-            && !simulation
             && !actor_op
             && !apitest
             && let Some(Some(step2)) = children.get(start)
@@ -970,7 +963,6 @@ impl<'a> InferState<'a> {
         }
         if !self.failed
             && qual_ability_step2.is_none()
-            && !simulation
             && !actor_op
             && !apitest
             && builtin.is_none()
@@ -989,8 +981,6 @@ impl<'a> InferState<'a> {
         } else if let Some((ab_sym, method_nid)) = qual_ability_step2 {
             start += 1;
             self.user_ability_method_value(ab_sym, method_nid)
-        } else if simulation {
-            self.simulation_call(name_nid, start_call_args)
         } else if actor_op {
             self.actor_call(name_nid, start_call_args)
         } else if apitest {
@@ -1017,7 +1007,7 @@ impl<'a> InferState<'a> {
         } else {
             self.infer_expression(c0, None)
         };
-        if simulation || actor_op || apitest || data.is_some() || builtin.is_some() {
+        if actor_op || apitest || data.is_some() || builtin.is_some() {
             start += 1;
         }
         let standalone_type_args = start + 1 == children.len()

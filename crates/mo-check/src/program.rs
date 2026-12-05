@@ -1217,8 +1217,7 @@ fn check_program_inner(
             for (j, &cap_name) in CAPABILITY_NAMES.iter().enumerate() {
                 if !matches!(
                     cap_name,
-                    "Simulation"
-                        | "Connection"
+                    "Connection"
                         | "Sqlite.Database"
                         | "Files.File"
                         | "Command.Process"

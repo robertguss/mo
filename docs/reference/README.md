@@ -81,16 +81,15 @@ reserved:
 
 ```text
 actor allows and api assert break case continue else end enum examples expose
-false fn for forbids if implies in is module not or promise return service
+false fn for forbids if implies in is module not or promise return
 stop struct test true try use var where while with
 ```
 
-`actor`, `api` and `service` are reserved (`service` is reserved for its
-retirement error, E0099). The actor and API clause words `durable`, `state`,
+The actor and API clause words `durable`, `state`,
 `calls`, `every`, `mcp`, `tool`, `port`, `cors`, `sqlite`, `static`, `auth`,
 `via`, `job`, `wrap`, `scope`, `status`, `get`, `post`, `put`, `patch`,
 `delete`, `from` and `on` remain ordinary identifiers outside their clause
-positions (sections 11.5, 11.6 and 11.7).
+positions (sections 11.5, 11.6 and 11.7). `service` is an ordinary identifier.
 
 ### 2.4 Lines
 
@@ -1058,9 +1057,7 @@ qualified form, and so is a cycle of modules that use each other. The
 library's `Command`, `Crypto`, `Date`, `Http`, `Json` and `Unicode16` modules are used the same way. Every
 library module reserves its name, so a program can't declare a module named
 `Command`, `Crypto`, `Date`, `FileError`, `Files`, `Http`, `Json`, `List`, `Map`, `Option`, `ReadFiles`,
-`Result`, `Set`, `Text`, `Time` or `Unicode16`. The built-in `Actor`, `Sqlite` and
-`Simulation` modules also reserve their names (with `Simulation` reserved only
-to report its retirement, E0099). When a `mo.toml` manifest sits in
+`Result`, `Set`, `Text`, `Time` or `Unicode16`. The built-in `Actor` and `Sqlite` modules also reserve their names. When a `mo.toml` manifest sits in
 the entry module's folder or an ancestor folder (with `[package]` `name = "..."`
 and optional `[dependencies]` entries `pkg = { path = "../dir" }` with optional
 `src = "..."`), module names are scoped per package (`(PackageId, LocalName)`):
@@ -1236,9 +1233,8 @@ summary = try summarize(files.within("reports").read_only)
 
 ### 11.5 Actor handlers and persistence rules
 
-Standalone `service ... end` blocks are retired and refused with E0099,
-directing programs to `durable actor Name ... end` (section 11.7) and
-`api ... mcp "/mcp" ... end` (section 11.6). `mo run` of a durable-actor or
+A `durable actor Name ... end` declaration (section 11.7) can expose calls
+through `api ... mcp "/mcp" ... end` (section 11.6). `mo run` of a durable-actor or
 `api`-only entry module reports E1408; see sections 11.6 and 11.7.
 
 An `actor` or `durable actor` block (section 11.7) names the private `state`
@@ -1724,8 +1720,7 @@ SimulationError)` reads the actor's current `State` without logging a write
 selectors listed in `calls` are allowed. An application `Error(e)` is returned
 as `Ok(Error(e))`; it does not count toward the failure limit. `ServiceDown`
 means nothing was queued, and `ToolFailed` means a handler defect or work/memory
-limit, with no update committed. A state-changing `Ok(r)` means committed. The
-older `Simulation` module has been retired (`E0099`/`E0038`).
+limit, with no update committed. A state-changing `Ok(r)` means committed.
 
 Each `ToolFailed` counts toward the actor's failure limit: 5 within 60 seconds
 of simulated time restart the actor from its last saved state, and 3 such

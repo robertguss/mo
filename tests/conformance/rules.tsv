@@ -12,7 +12,7 @@ rule	accepts	refuses	stops	gap	drivers	cost	untestable
 2.3/5	ref-source	e0052
 2.3/6	ref-source	e0003
 2.3/7	ref-source	e0017-reserved
-2.3/8	service-read-only				crates/mo-syntax/src/tests.rs:services_and_headers,grammar/Makefile:grammar
+2.3/8	service-read-only,mod-simulation				crates/mo-syntax/src/tests.rs:services_and_headers,grammar/Makefile:grammar
 2.4/1	ref-source	e0006
 2.4/2					crates/mo-syntax/src/tests.rs:formatter_rules_and_fixed_points,ci/check_cli.py:check,ci/check_format.py:audit
 3/1	ref-evaluation
@@ -132,7 +132,7 @@ rule	accepts	refuses	stops	gap	drivers	cost	untestable
 10.1/1	mod-brace-import,mod-qualified	e0008,e0027,e0039
 10.1/2	tst-private-names	e0041
 10.2/1	mod-hidden-type	e0040,e0047,e0064
-10.3/1	mod-qualified,mod-brace-import,mod-choice-cases,mod-type-named-like-module	e0035,e0036,e0037,e0037-http,e0038,e0038-import-repeat,e0038-module-case,e0038-module-imported-case,e0044,e0046,e0048,e1110			crates/mo-check/src/tests.rs:package_manifests_full_parity,crates/mo-cli/tests/package_ceiling_tests.rs:two_dependencies_with_same_module_name_coexist_with_aliases
+10.3/1	mod-simulation,mod-qualified,mod-brace-import,mod-choice-cases,mod-type-named-like-module	e0035,e0036,e0037,e0037-http,e0038,e0038-import-repeat,e0038-module-case,e0038-module-imported-case,e0044,e0046,e0048,e1110			crates/mo-check/src/tests.rs:package_manifests_full_parity,crates/mo-cli/tests/package_ceiling_tests.rs:two_dependencies_with_same_module_name_coexist_with_aliases
 10.3/2		e1111			crates/mo-cli/tests/package_ceiling_tests.rs:a_listed_capability_covers_the_handles_only_it_can_open,crates/mo-cli/tests/package_ceiling_tests.rs:a_dependency_cannot_grant_its_own_dependency_more_than_it_has,crates/mo-cli/tests/package_ceiling_tests.rs:a_value_that_holds_a_capability_counts_as_that_capability,crates/mo-cli/tests/package_ceiling_tests.rs:no_other_package_widens_or_shadows_what_the_entry_program_declares,crates/mo-cli/tests/package_ceiling_tests.rs:the_entry_programs_allow_holds_however_another_package_names_that_folder,crates/mo-cli/tests/package_git_tests.rs:the_entry_programs_allow_follows_the_same_files_under_another_rev
 10.3/3		e1110			crates/mo-cli/tests/package_git_tests.rs:mo_deps_fetches_locks_and_refuses_what_changed,crates/mo-cli/tests/package_git_tests.rs:a_fetched_package_stays_in_its_folder_and_git_runs_no_helper,crates/mo-cli/tests/package_git_tests.rs:mvs_diamond_selects_min_maximum_never_floats_and_unifies_types,crates/mo-cli/tests/package_git_tests.rs:mvs_major_conflict_fails_unless_aliased_in_root,crates/mo-cli/tests/package_git_tests.rs:subdir_monorepo_extracts_only_subpkg_ignores_outside_files_and_refuses_symlinks,crates/mo-cli/tests/package_git_tests.rs:root_overrides_transitive_allow_intersection_prune_and_multi_pkg_bundle
 10.4/1	lang-constants,mod-constants,constant-dispatch-table				crates/mo-lower/src/tests.rs:runs_constant_dispatch_table_above_referenced_constant_and_customizer
@@ -163,12 +163,12 @@ rule	accepts	refuses	stops	gap	drivers	cost	untestable
 11.4/5	ref-shout	e0007-log
 11.5/1	service-read-only	e1408			ci/cli_serve.py:service_commands
 11.5/2	service-read-only				crates/mo-syntax/src/tests.rs:services_and_headers,crates/mo-check/src/tests.rs:services_fixes_promises_queries_migrations_and_apis
-11.5/3	service-read-only	e0099,e0099-duplicate-handler,e0107			ci/cli_serve.py:service_refusals,crates/mo-check/src/tests.rs:services_fixes_promises_queries_migrations_and_apis,grammar/Makefile:grammar
+11.5/3	service-read-only	e0099-duplicate-handler,e0107			ci/cli_serve.py:service_refusals,crates/mo-check/src/tests.rs:services_fixes_promises_queries_migrations_and_apis,grammar/Makefile:grammar
 11.5/4	service-read-only	e0100,e0100-generic,e0100-import,e0100-state,e0103,e0104,e0104-function		mo run of a durable actor or api-only entry is E1408	ci/cli_serve.py:service_refusals,crates/mo-check/src/tests.rs:services_fixes_promises_queries_migrations_and_apis
 11.5/5	service-read-only	e0105,e0105-nested,e0105-update,e0105-result-update,e0106,e0101-predicate			ci/check_errors.py:check_cases
 11.5/6	service-read-only	e0101,e0101-predicate,e0101-result,service-bare-state,service-result-state			ci/cli_serve.py:service_commands,crates/mo-check/src/tests.rs:services_fixes_promises_queries_migrations_and_apis,crates/mo-service/tests/service_unit.rs:store_frame_durability_programs_and_offline_history
 11.5/7	service-read-only	e0103-interval			ci/cli_serve.py:service_refusals,crates/mo-check/src/tests.rs:services_fixes_promises_queries_migrations_and_apis,crates/mo-vm/src/simulation.rs:simulation_lifecycle_timers_durability_crash_restart_and_supervisor
-11.5/8	service-read-only	e1408			ci/cli_serve.py:service_commands,ci/cli_serve.py:service_refusals,ci/cli_guide.py:guide_claims,crates/mo-cli/tests/durable_mcp_slice1_tests.rs:actor_state_e0098_e0099_and_e1408_enforced
+11.5/8	service-read-only	e1408			ci/cli_serve.py:service_commands,ci/cli_serve.py:service_refusals,ci/cli_guide.py:guide_claims,crates/mo-cli/tests/durable_mcp_slice1_tests.rs:actor_diagnostics_and_retired_names
 11.5/9					crates/mo-service/tests/service_unit.rs:embedded_protocol_image_compiles_and_initializes,crates/mo-service/tests/service_unit.rs:store_frame_durability_programs_and_offline_history,crates/mo-service/tests/service_unit.rs:bearer_validation_and_redacted_debug,crates/mo-cli/tests/durable_mcp_slice1_tests.rs:multi_durable_actor_store_layout_permissions_read_only_no_log_and_offline_actor_cli,crates/mo-cli/tests/durable_mcp_slice1_tests.rs:single_durable_actor_service_sqlite_restart_busy_75_and_stopped_69
 11.6/1	api-server,actors	e0108			crates/mo-check/src/tests.rs:services_fixes_promises_queries_migrations_and_apis
 11.6/2	api-server,actors	e0109			crates/mo-check/src/tests.rs:services_fixes_promises_queries_migrations_and_apis,lib/api.mo:match_path,crates/mo-cli/tests/api_slice1_2_tests.rs:spawn_job_executes_bytes_json_and_typed_jobs_and_apitest_inspects
@@ -178,7 +178,7 @@ rule	accepts	refuses	stops	gap	drivers	cost	untestable
 11.6/6					crates/mo-cli/tests/api_websocket_tests.rs:a_websocket_answers_each_message_and_hears_what_is_published,crates/mo-host/src/websocket.rs:a_frame_that_breaks_the_protocol_closes_with_its_code
 11.6/7	api-server,actors	e0109			crates/mo-check/src/tests.rs:services_fixes_promises_queries_migrations_and_apis,crates/mo-cli/tests/durable_mcp_slice1_tests.rs:public_mcp_schemas_di_wrap_auth_session_lifecycle_body_cap_and_apitest
 11.7/1	actors,actor-run	e0111			crates/mo-check/src/tests.rs:services_fixes_promises_queries_migrations_and_apis,crates/mo-upgrade/tests/upgrade_unit.rs:diff_reports_added_and_changed_public_functions
-11.7/2	actors,actor-run	e0111			crates/mo-check/src/tests.rs:services_fixes_promises_queries_migrations_and_apis,crates/mo-upgrade/tests/upgrade_unit.rs:diff_reports_added_and_changed_public_functions,crates/mo-cli/tests/durable_mcp_slice1_tests.rs:actor_state_e0098_e0099_and_e1408_enforced
+11.7/2	actors,actor-run	e0111			crates/mo-check/src/tests.rs:services_fixes_promises_queries_migrations_and_apis,crates/mo-upgrade/tests/upgrade_unit.rs:diff_reports_added_and_changed_public_functions,crates/mo-cli/tests/durable_mcp_slice1_tests.rs:actor_diagnostics_and_retired_names
 11.7/3	actors,actor-run				crates/mo-check/src/tests.rs:services_fixes_promises_queries_migrations_and_apis,crates/mo-cli/tests/durable_mcp_slice1_tests.rs:single_durable_actor_service_sqlite_restart_busy_75_and_stopped_69
 12/1	lang-test-passing,col-test-passing	e0015-after-code,e0018-after-code			crates/mo-syntax/src/tests.rs:formatter_rules_and_fixed_points,ci/check_cli.py:check
 12.1/1	col-test-passing	tst-failing-example
@@ -195,7 +195,7 @@ rule	accepts	refuses	stops	gap	drivers	cost	untestable
 12.2/11	mod-hidden-type,fail-result-declared	e0007-requires
 12.3/1	tst-passing,tst-private-names,sample-job-queue-tests	tst-failing-assert
 12.4/1	tst-fakes,cap-files-fake,cap-clock-fixed,ref-capability-fakes,cap-network-fake,cap-command-fake,api-server	e0098,e0098-constant,e0098-printed,e0098-simulation,e0098-network,e0098-command			ci/check_simulation.py:main,crates/mo-check/src/tests.rs:services_fixes_promises_queries_migrations_and_apis,crates/mo-cli/tests/apitest_app_tests.rs:apitest_app_shares_fakes_across_copies_helpers_clock_sleep_and_multiple_apis
-12.4/2		e0050-simulation-dot,e0050-simulation-operation,e0055-simulation-value,e0055-simulation-start,e0055-simulation-send,e0055-simulation-advance,e0055-simulation-crash,e0055-simulation-restart,e0111-actor-start,e0111-actor-send			ci/check_simulation.py:main,crates/mo-vm/src/simulation.rs:simulation_lifecycle_timers_durability_crash_restart_and_supervisor,crates/mo-cli/tests/durable_mcp_slice1_tests.rs:actor_state_e0098_e0099_and_e1408_enforced
+12.4/2		e0050-simulation-dot,e0050-simulation-operation,e0055-simulation-value,e0055-simulation-start,e0055-simulation-send,e0055-simulation-advance,e0055-simulation-crash,e0055-simulation-restart,e0111-actor-start,e0111-actor-send			ci/check_simulation.py:main,crates/mo-vm/src/simulation.rs:simulation_lifecycle_timers_durability_crash_restart_and_supervisor,crates/mo-cli/tests/durable_mcp_slice1_tests.rs:actor_diagnostics_and_retired_names
 12.4/3					ci/check_simulation.py:main,crates/mo-vm/src/simulation.rs:simulation_lifecycle_timers_durability_crash_restart_and_supervisor
 12.4/4					ci/check_simulation.py:main,crates/mo-vm/src/simulation.rs:simulation_lifecycle_timers_durability_crash_restart_and_supervisor
 12.4/5		tst-simulation-admission,e1400-simulation			ci/check_simulation.py:main,crates/mo-vm/src/simulation.rs:simulation_lifecycle_timers_durability_crash_restart_and_supervisor

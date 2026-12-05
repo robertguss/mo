@@ -1,6 +1,3 @@
-//! HTTP `api` block checking: ports, CORS, SQLite bindings, actors, static mounts, routes,
-//! scopes, auth, jobs, status mappings, and capability remapping (`src/check/apis.c` parity).
-
 use mo_base::{DiagBag, Diagnostic, Span};
 use mo_def::ErrorCode;
 use mo_def::limits::{
@@ -2970,7 +2967,6 @@ fn find_library_data_type(
     None
 }
 
-/// Checks every `api` block in the program (`mo_check_apis`).
 #[expect(
     clippy::too_many_arguments,
     reason = "API checking mirrors C mo_check_apis and threads shared checker state"
@@ -3054,7 +3050,6 @@ pub(crate) fn check_apis(
             continue;
         };
         let mut syntax: Option<NodeId> = None;
-        let mut has_service = false;
         for &ch in &tree.node(items_nid).children {
             if !p.api_work(1) {
                 return None;
@@ -3063,9 +3058,6 @@ pub(crate) fn check_apis(
                 continue;
             };
             let kind = tree.node(item).kind;
-            if kind == SyntaxKind::Service {
-                has_service = true;
-            }
             if kind != SyntaxKind::Api {
                 continue;
             }
@@ -3084,15 +3076,6 @@ pub(crate) fn check_apis(
             continue;
         };
         p.span = tree.node(api_syntax).span;
-        if has_service {
-            let _ = p.api_report(
-                ErrorCode::ApiBlock,
-                "a module cannot declare both service and api",
-                Some("Put stateful actors/services in their own module and import them."),
-            );
-            return None;
-        }
-
         p.cap_used = [false; API_CAP_ORDER.len()];
         let mut api = CheckedApi {
             syntax: api_syntax,
@@ -3411,7 +3394,7 @@ pub(crate) fn check_apis(
             let svc_idx = p
                 .services
                 .iter()
-                .position(|s| s.is_actor && s.actor_symbol == a_owner)?;
+                .position(|s| Some(s.actor_symbol) == a_owner)?;
             api.actors.push(CheckedApiActor {
                 syntax: c,
                 name: aname,

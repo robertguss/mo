@@ -486,20 +486,17 @@ pub(crate) fn render_program_index(prog: &CheckedProgram, sources: &SourceMap) -
             first_svc = false;
             let span = m.syntax.tree.node(svc.syntax).span;
             let (line, end_line) = span_lines(sources, span);
-            let svc_name = svc.actor_symbol.map_or_else(
-                || "service".to_string(),
-                |s| prog.interfaces.symbol(s).name.clone(),
-            );
+            let svc_name = &prog.interfaces.symbol(svc.actor_symbol).name;
             let mut state_ty = String::new();
             format_source_type(prog, svc.state, &mut state_ty);
             out.push_str("{\"name\":");
-            push_json_str(&mut out, &svc_name);
+            push_json_str(&mut out, svc_name);
             out.push_str(",\"state_type\":");
             push_json_str(&mut out, &state_ty);
             let _ = write!(
                 out,
-                ",\"is_actor\":{},\"line\":{},\"end_line\":{}",
-                svc.is_actor, line, end_line
+                ",\"is_actor\":true,\"line\":{},\"end_line\":{}",
+                line, end_line
             );
             out.push_str(",\"tools\":[");
             for (ti, tool) in svc.tools.iter().enumerate() {

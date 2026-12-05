@@ -1,11 +1,3 @@
-//! Multi-worker HTTP/1.1 server for `api` blocks (`src/tools/api-server.c` parity).
-//!
-//! Handles `mo serve FILE` when the entry module declares an `api` block:
-//! - HTTP/1.1 keep-alive, `Content-Length` & `Transfer-Encoding: chunked` body parsing
-//! - Confined static asset mounts (`ETag`, `If-None-Match` 304, `Cache-Control`, MIME types)
-//! - CORS headers, worker pool, request/job logging, background scheduled jobs, `--watch` reload
-//! - Safe per-worker `mo_vm::Image` execution paired with a shared multi-worker live actor runtime
-
 use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener};
@@ -87,54 +79,30 @@ const UNICODE_METRICS: DisplayMetrics = DisplayMetrics {
     display_width: mo_prim::unicode16::display_width_bytes,
 };
 
-/// Options for running `mo serve` on an `api` block.
 pub struct ApiServeOptions<'a> {
-    /// Entry `.mo` file path as raw OS bytes (`None` restarts from recorded `program.bundle`).
     pub entry_file: Option<&'a [u8]>,
-    /// Optional durable actor selector when restarting without an entry file on a multi-actor folder.
     pub actor: Option<&'a str>,
-    /// Optional data / root folder (`--data`, defaults to `.`).
     pub data_dir: Option<&'a Path>,
-    /// Optional explicit port (`--port`).
     pub port: Option<u16>,
-    /// Optional bind IPv4 address (`--bind`, defaults to `127.0.0.1`).
     pub bind_host: Option<&'a str>,
-    /// Optional `--allow-host` authority forwarded to durable actor MCP hosts.
     pub allow_host: Option<&'a str>,
-    /// Optional worker count (`--workers`, defaults to `MO_LIMIT_API_WORKERS`).
     pub workers: Option<u32>,
-    /// Whether `--watch` hot-reload is enabled.
     pub watch: bool,
-    /// Optional explicit library directory (`--lib`).
     pub library: Option<&'a Path>,
-    /// Optional path where readiness JSON is written atomically once listening (`--ready-file`).
     pub ready_file: Option<&'a Path>,
-    /// Optional directory where `.motrace` flight recordings of failed requests are written (`--record`).
     pub record_dir: Option<&'a Path>,
-    /// Optional mode-`0600` Unix domain socket for live control plane (`--admin-socket`).
     pub admin_socket: Option<&'a Path>,
-    /// Whether the opt-in `/__mo` developer inspector routes are enabled (`--inspector`).
     pub inspector: bool,
-    /// Optional PEM certificate chain and private key (`--tls-cert`, `--tls-key`).
     pub tls: Option<(&'a Path, &'a Path)>,
-    /// Whether `--upgrade` was passed for durable actor startup upgrades.
     pub upgrade: bool,
-    /// Whether `--adopt` was passed for legacy durable actor store adoption.
     pub adopt: bool,
-    /// Optional migration function name (`--migrate`) for durable actor upgrades.
     pub migration: Option<&'a str>,
-    /// Whether `--unconfined` was passed for upgrade compile children.
     pub unconfined: bool,
-    /// VM limits.
     pub limits: Limits,
-    /// Running executable path for confined upgrade compile/check children.
     pub executable: PathBuf,
-    /// 32-byte build runtime identity digest.
     pub build_digest: [u8; 32],
 }
 
-/// Checks whether the entry module at `entry_path` declares a top-level `api` block
-/// (`src/tools/api-server.c:probe_entry_api`).
 #[must_use]
 pub fn probe_entry_api(entry_path: &[u8]) -> bool {
     let path_str = String::from_utf8_lossy(entry_path).into_owned();
@@ -158,7 +126,6 @@ pub fn probe_entry_api(entry_path: &[u8]) -> bool {
         .any(|&child| parsed.tree.node(child).kind == SyntaxKind::Api)
 }
 
-/// Checks whether a data directory's recorded program declares a top-level `api` block.
 pub fn probe_data_dir_api(data_dir: &Path, actor: Option<&str>) -> Result<bool, String> {
     crate::store_path::refuse_legacy_actor_store(data_dir)?;
     let db_path = resolve_offline_actor_store(data_dir, actor)?;
@@ -363,9 +330,6 @@ struct ApiCompileSpec {
     collect_watch: bool,
 }
 
-/// Phase A lock-free compilation of an API generation artifact: validates syntax, types,
-/// lowering, Core, bytecode, routes, middleware, MCP endpoints, and `UpgradeOld` context
-/// without opening any SQLite store or starting/mutating live actors.
 fn compile_api_artifact(spec: ApiCompileSpec) -> ApiCompileResult {
     let builder = std::thread::Builder::new()
         .name("mo-api-compile".to_string())
@@ -573,7 +537,6 @@ fn compile_api_inner(spec: ApiCompileSpec) -> ApiCompileResult {
         }
     };
 
-    // Validate Image::init before accepting the generation.
     let img = match Image::init(file, limits) {
         Ok(i) => i,
         Err(boxed) => {
@@ -613,10 +576,7 @@ fn compile_api_inner(spec: ApiCompileSpec) -> ApiCompileResult {
         if mo_vm::is_durable_actor_service(img.file(), svc_idx as usize) {
             let svc = &program.services[svc_idx as usize];
             let module_name = program.modules.module(svc.module).name.clone();
-            let actor_name = svc
-                .actor_symbol
-                .map(|sym| program.interfaces.symbol(sym).name.clone())
-                .unwrap_or_else(|| module_name.clone());
+            let actor_name = program.interfaces.symbol(svc.actor_symbol).name.clone();
             #[cfg(unix)]
             let call_abi = actor_call_abi(img.file(), svc_idx).ok_or_else(|| {
                 (
@@ -929,7 +889,6 @@ fn read_http_request(
         pos = eol + 2;
     }
 
-    // Consume header block + CRLFCRLF.
     buf.drain(..header_end + 4);
 
     let mut body = Vec::new();
@@ -980,7 +939,6 @@ fn read_http_request(
             let chunk_sz = usize::from_str_radix(hex_str, 16).map_err(|_| 400)?;
             buf.drain(..line_end + 2);
             if chunk_sz == 0 {
-                // Consume trailer lines up to empty CRLF.
                 let mut trailer_bytes = 0usize;
                 loop {
                     let teol = loop {
@@ -1397,7 +1355,6 @@ fn format_utc_now() -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    // Civil date conversion (Howard Hinnant's algorithm).
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
     let hour = rem / 3600;
@@ -1431,7 +1388,6 @@ fn wake_poller(wake_write: &OwnedFd) {
 }
 
 #[cfg(unix)]
-/// One recent failed-request `.motrace` recording retained in memory.
 pub struct RecentTraceEntry {
     pub id: u64,
     pub timestamp_us: u64,
@@ -1631,7 +1587,6 @@ impl crate::protocol::server::UpgradeSync for PoolUpgradeSync {
             .reserve_reload()
             .ok_or("another API reload is in progress")?;
         pool.stage_bundle(bundle, (!context.is_empty()).then_some(context), actor)?;
-        // The actor thread now owns the staged generation through commit or abort.
         std::mem::forget(permit);
         Ok(())
     }
@@ -1912,8 +1867,6 @@ impl WorkerPool {
         map
     }
 
-    /// Phase A for `mo push`: compiles the candidate bundle into a pure [`CompiledApiArtifact`]
-    /// without mutating or snapshotting live actor runtimes or opening SQLite stores.
     pub(crate) fn stage_bundle(
         &self,
         bundle_bytes: &[u8],
@@ -1935,7 +1888,6 @@ impl WorkerPool {
         self.dispatch_gate.try_stage(artifact)
     }
 
-    /// Complete fallible runtime setup after requests drain and before the store can commit.
     fn prepare_staged_bundle(&self) -> Result<(), String> {
         let Some(StagedApi::Compiled(artifact)) = self.dispatch_gate.take_staged() else {
             return Err("no compiled API candidate is staged".into());
@@ -1974,7 +1926,6 @@ impl WorkerPool {
         Ok(())
     }
 
-    /// The actor store has committed; only the infallible descriptor and generation swap remains.
     fn commit_staged_bundle(&self) {
         let _permit = ReloadPermit(&self.reload_pending);
         let Some(StagedApi::Ready(next)) = self.dispatch_gate.take_staged() else {
@@ -2106,7 +2057,6 @@ impl WorkerPool {
         library: Option<&Path>,
         collect_watch: bool,
     ) -> SpecReloadResult {
-        // Phase A: compile artifact completely lock-free while prev keeps serving traffic.
         let next_id = self.gen_counter.fetch_add(1, Ordering::Relaxed) + 1;
         let (artifact, watched) = compile_api_artifact(ApiCompileSpec {
             entry_file: Some(entry_file.to_vec()),
@@ -2119,8 +2069,6 @@ impl WorkerPool {
         })
         .map_err(|(_, diag, wf)| (diag, wf))?;
 
-        // Phase B: serialize reloads, drain in_flight == 0, quiesce prev actors/stores, adopt or
-        // migrate, run `every start`, and swap atomically (rolling back cleanly on any failure).
         let _permit = self.reserve_reload().ok_or_else(|| {
             (
                 b"mo serve: another API reload is in progress\n".to_vec(),
@@ -2163,7 +2111,6 @@ impl WorkerPool {
                     watched,
                 ));
             };
-            // Close prev ServiceLoop & ServiceStore handles completely before snapshotting/opening next stores.
             for host in prev.durable_actors.values() {
                 host.shutdown();
             }
@@ -3678,7 +3625,6 @@ fn serve_connection(pool: &WorkerPool, cache: &mut Option<WorkerCache>, mut conn
             };
             match read_http_request(stream, &mut buf, deadline, &mcp_paths) {
                 Ok(mut r) => {
-                    // Strip any client-supplied X-Mo-Peer-Ip so proxy/rate-limit logic sees only the socket peer.
                     r.headers
                         .retain(|(k, _)| !k.eq_ignore_ascii_case("x-mo-peer-ip"));
                     if let Some(ip) = &peer_ip {
@@ -3783,8 +3729,6 @@ fn serve_connection(pool: &WorkerPool, cache: &mut Option<WorkerCache>, mut conn
         if !cont {
             break;
         }
-        // Only loop inline when pipelined request bytes are already buffered; otherwise park the
-        // idle keep-alive socket back on the OS poller so idle tabs never pin worker threads.
         if buf.is_empty() && !stream_opt.as_mut().is_some_and(ClientStream::has_plaintext) {
             if let Some(stream) = stream_opt.take()
                 && req_idx + 1 < MO_LIMIT_API_KEEPALIVE_REQUESTS
@@ -4171,9 +4115,6 @@ fn start_durable_hosts(
     })
 }
 
-/// Runs an HTTP/1.1 `api` server (`src/tools/api-server.c:mo_serve_maybe_api`), backing any
-/// declared `durable actor` with [`crate::store::ServiceStore`] + [`crate::service_loop::ServiceLoop`]
-/// + [`crate::protocol::server::ProtocolServer`].
 #[cfg(unix)]
 pub fn run_serve_api(
     opts: &ApiServeOptions<'_>,
@@ -4311,7 +4252,6 @@ pub fn run_serve_api(
             (None, None)
         };
 
-    // Phase A: lock-free compilation before opening any socket, SQLite store, or live actor.
     let (artifact, mut watched) = match compile_api_artifact(ApiCompileSpec {
         entry_file: opts.entry_file.map(<[u8]>::to_vec),
         bundle_bytes: recorded_bundle,
@@ -4463,8 +4403,6 @@ pub fn run_serve_api(
         } else {
             None
         };
-        // Start and validate the other actors against their recorded programs before
-        // the selected actor is allowed to commit its upgrade.
         if startup_change {
             store_layout.sort_by_key(|(idx, _, _)| Some(*idx) == selected);
         }

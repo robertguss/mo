@@ -1,5 +1,3 @@
-//! Comment/trivia attachment and `blank_before` computation (`src/syntax/comments.c` parity).
-
 use std::cmp::Reverse;
 use std::collections::HashMap;
 
@@ -64,7 +62,6 @@ const fn is_block_scope(kind: SyntaxKind) -> bool {
             | SyntaxKind::Enum
             | SyntaxKind::Ability
             | SyntaxKind::Test
-            | SyntaxKind::Service
             | SyntaxKind::Actor
             | SyntaxKind::Api
             | SyntaxKind::ApiScope
@@ -251,11 +248,8 @@ fn bracket_items(tree: &SyntaxTree, nid: NodeId, next: TokenKind) -> Option<Item
         | SyntaxKind::Ability
         | SyntaxKind::Test
         | SyntaxKind::Const
-        | SyntaxKind::Service
         | SyntaxKind::ServiceState
-        | SyntaxKind::ServiceTools
         | SyntaxKind::ServiceEvery
-        | SyntaxKind::ServiceToken
         | SyntaxKind::Actor
         | SyntaxKind::ActorCalls
         | SyntaxKind::Api
@@ -561,7 +555,6 @@ fn statement_blanks(
 }
 
 fn blank_trivia(source: &SourceFile, tree: &mut SyntaxTree, root: NodeId) {
-    // Iterative post-order walk so arbitrarily wide/nested sequences never overflow stack.
     let mut stack: Vec<(NodeId, bool)> = vec![(root, false)];
     while let Some((nid, expanded)) = stack.pop() {
         if !expanded {
@@ -630,11 +623,7 @@ fn blank_trivia(source: &SourceFile, tree: &mut SyntaxTree, root: NodeId) {
                     statement_blanks(source, tree, body_id, None);
                 }
             }
-            SyntaxKind::Else
-            | SyntaxKind::ElseArm
-            | SyntaxKind::Examples
-            | SyntaxKind::Service
-            | SyntaxKind::Api => {
+            SyntaxKind::Else | SyntaxKind::ElseArm | SyntaxKind::Examples | SyntaxKind::Api => {
                 if let Some(body_id) = child(tree, 0)
                     && tree.node(body_id).kind == SyntaxKind::Sequence
                 {
@@ -652,9 +641,7 @@ fn blank_trivia(source: &SourceFile, tree: &mut SyntaxTree, root: NodeId) {
             | SyntaxKind::CaseDecl
             | SyntaxKind::Const
             | SyntaxKind::ServiceState
-            | SyntaxKind::ServiceTools
             | SyntaxKind::ServiceEvery
-            | SyntaxKind::ServiceToken
             | SyntaxKind::ActorCalls
             | SyntaxKind::ApiPort
             | SyntaxKind::ApiCors
@@ -779,11 +766,6 @@ pub(crate) fn attach_trivia(
         cand.indentation = column;
     }
 
-    // Attach in source order: an own-line comment attaches to the immediately following AST node
-    // inside `enclosing`, rather than skipping ahead to an indentation-matched descendant or
-    // falling to `enclosing.ending`. Only at a branch boundary (`Else`/`IfPart`/`Arm` starting at
-    // `end`) does deeper indentation keep the comment inside the closing branch's `ending`,
-    // until a leading comment starts the next branch's group.
     let mut leading_branch = None;
     for raw in raw_comments {
         let anchor = raw.comment.anchor;

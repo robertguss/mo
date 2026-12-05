@@ -1128,9 +1128,6 @@ impl<'a> InferState<'a> {
         }
         if let Some(pref) = prefix {
             let pref_bytes = self.node_text(pref);
-            if pref_bytes == b"Simulation" {
-                return self.simulation_call(node, None);
-            }
             if pref_bytes == b"Actor" {
                 return self.actor_call(node, None);
             }

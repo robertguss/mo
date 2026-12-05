@@ -178,8 +178,8 @@ def guide_claims(binary):
          "compile, use that instead.",
          "Deleting a required spec, promise or capability to silence a diagnostic leaves the "
          "task undone.")
-    says("Standalone `service ... end` blocks and `Simulation` have been retired (E0099, reference 11.5); "
-         "use `durable actor Name ... end` (reference 11.7) exposed through `api` `mcp \"/mcp\"` (reference 11.6).",
+    says("A `durable actor Name ... end` declaration (reference 11.7) can expose its calls through "
+         "an `api` `mcp \"/mcp\"` clause (reference 11.6).",
          "`mo check --emit=bytecode FILE` prints the program's bytecode as indexed text, with a "
          "`services` section holding one descriptor for each module that declares an actor, "
          "including imported modules.",

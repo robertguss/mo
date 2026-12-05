@@ -1,17 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! End-to-end integration tests for Slice 1.1:
-//! - Unified `durable actor` persistence on `ServiceStore` + `ServiceLoop` (`<data>/service.sqlite`
-//!   for 1 actor, `<data>/actors/<ActorName>.sqlite` mode 0700/0600 for >1 actors, read-only calls
-//!   never writing WAL log rows, `entry_file = None` restart from `program.bundle`)
-//! - Exit statuses `MO_EXIT_STORE_BUSY = 75` and `MO_EXIT_SERVICE_STOPPED = 69`
-//! - `--actor NAME` across `history`, `fetch`, `query`, `replay`, `rehearse`, `push`, and unified
-//!   `--admin-socket` `/mcp` dispatch
-//! - `mcp "/path"` inside `api`/`scope` (`ActorType.call`, `readOnlyHint`, doc descriptions, DI,
-//!   `wrap`, `auth`, `Mcp-Session-Id` lifecycle + `404` on closed session, `10 MiB` -> `413`,
-//!   `ApiTest.mcp_call` / `app.mcp_call`)
-//! - `Actor.state`, `E0098`, `E0099`, and `E1408`.
-
 use std::error::Error;
 use std::fs;
 use std::io::{Read, Write};
@@ -362,7 +350,6 @@ end
             peek_str.contains("\"structuredContent\":{\"value\":10}"),
             "{peek_str}"
         );
-        // Read-only actor call must not advance head_sequence or append call_log rows.
         let (ov_st, ov_before) = unix_post_mcp(
             &sock1,
             "/mcp?actor=Alpha",
@@ -411,7 +398,6 @@ end
             String::from_utf8_lossy(&boom_body)
         );
 
-        // Unified --admin-socket `/mcp` routes to selected durable actor via `?actor=` or `X-Mo-Actor`.
         let (adm_st, adm_alpha) = unix_post_mcp(
             &sock1,
             "/mcp?actor=Alpha",
@@ -438,7 +424,6 @@ end
             "{adm_beta_str}"
         );
 
-        // `mo fetch` requires `--actor` when >1 durable actors exist, and exports both state & failure.
         let fetch_ambig = Command::new(mo_bin())
             .args([
                 "fetch",
@@ -507,7 +492,6 @@ end
                 .output()
         };
 
-        // A failing candidate start job must not publish the new API or migrate Alpha.
         fs::write(
             v2_dir.join("main.mo"),
             format!(
@@ -529,7 +513,6 @@ end
         assert_eq!(health, br#""ok""#);
 
         fs::write(v2_dir.join("main.mo"), main_v2)?;
-        // Reordering Beta's calls cannot be published by an upgrade targeting Alpha.
         fs::write(
             v2_dir.join("beta-mod.mo"),
             beta_mo.replace("calls set_note, boom", "calls boom, set_note"),
@@ -542,7 +525,6 @@ end
             "{report}"
         );
 
-        // Live `mo push` targeting `--actor Alpha` with `--migrate`.
         fs::write(v2_dir.join("beta-mod.mo"), beta_mo)?;
         let push = push_alpha()?;
         let push_out = String::from_utf8(push.stdout)?;
@@ -569,7 +551,6 @@ end
         );
     }
 
-    // Stopped offline tools: `mo history`, `mo query`, `mo replay`, `mo rehearse` with `--actor`.
     let hist_ambig = Command::new(mo_bin())
         .args(["history"])
         .arg(&data)
@@ -946,7 +927,6 @@ end
         let inc_str = String::from_utf8_lossy(&inc_body);
         assert!(inc_str.contains("42"), "{inc_str}");
 
-        // Second `mo serve` against the same `--data` while locked exits with 75 (MO_EXIT_STORE_BUSY).
         let busy = Command::new(mo_bin())
             .args([
                 "serve",
@@ -965,7 +945,6 @@ end
         );
     }
 
-    // Restart with `entry_file = None` using recorded `program.bundle` in `<data>/service.sqlite`.
     let ready2 = dir.join("ready2.json");
     let mut server2 = Command::new(mo_bin())
         .args([
@@ -995,7 +974,6 @@ end
         String::from_utf8_lossy(&read_body)
     );
 
-    // Exhaust the 3x5 supervisor restart window (15 defects) -> `mo serve` exits 69 (MO_EXIT_SERVICE_STOPPED).
     for i in 1..=15 {
         let _ = http_raw(
             port2,
@@ -1267,7 +1245,6 @@ end
         )?;
         assert_eq!(st, 404, "closed Mcp-Session-Id must return 404");
 
-        // > 10 MiB payload must return 413 cleanly.
         let mut oversized_stream = TcpStream::connect(("127.0.0.1", port))?;
         oversized_stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         let big_len = 10 * 1024 * 1024 + 64;
@@ -1290,7 +1267,7 @@ end
 }
 
 #[test]
-fn actor_state_e0098_e0099_and_e1408_enforced() -> Result<(), Box<dyn Error>> {
+fn actor_diagnostics_and_retired_names() -> Result<(), Box<dyn Error>> {
     let dir = temp_dir("diags")?;
 
     let write_case = |tag: &str, src: &str| -> Result<PathBuf, Box<dyn Error>> {
@@ -1301,7 +1278,6 @@ fn actor_state_e0098_e0099_and_e1408_enforced() -> Result<(), Box<dyn Error>> {
         Ok(p)
     };
 
-    // 1. Actor.state works in test and returns ServiceDown after crash.
     let state_ok = write_case(
         "state_ok",
         r#"module Main
@@ -1330,7 +1306,6 @@ end
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // 2. Actor.state rejected outside test/promise with E0098.
     let state_bad = write_case(
         "state_bad",
         r#"module Main
@@ -1353,28 +1328,28 @@ end
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("E0098"));
 
-    // 3. Retired `service` and `Simulation.start` produce E0099.
-    for (tag, src) in [
+    for (tag, src, code) in [
         (
             "svc",
             "module Main\nservice\n  state Int = 0\n  tools f\n  token from env \"TOK\"\nend\nfn f(s: Int, _t: Time) : Text\n  \"#{s}\"\nend\n",
+            "E0031",
         ),
         (
             "sim",
             "module Main\nfn f() : Int\n  _s = Simulation.start(Main)\n  0\nend\n",
+            "E0046",
         ),
     ] {
         let p = write_case(tag, src)?;
         let out = Command::new(mo_bin()).arg("check").arg(&p).output()?;
         assert_eq!(out.status.code(), Some(1));
         assert!(
-            String::from_utf8_lossy(&out.stderr).contains("E0099"),
+            String::from_utf8_lossy(&out.stderr).contains(code),
             "{tag}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
     }
 
-    // 4. `mo run` rejects api-only and durable-actor-only source and emitted bytecode with E1408.
     for (tag, src) in [
         (
             "api_only",

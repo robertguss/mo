@@ -15,12 +15,12 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 ## Current Position
 
 - **Active Phase:** Phase 1 — Clean House
-- **Active Milestone:** `1.2` Remove Vestigial `Simulation` and `service` Remnants
-- **Next Required Action:** Implement the approved 1.2 cleanup and verify its exit gate.
+- **Active Milestone:** `1.3` Prune Archived Experiments, Stale Docs, and Code Comments
+- **Next Required Action:** Implement the approved 1.3 cleanup and verify its exit gate.
 
 | Phase | Focus | Progress | Status |
 | --- | --- | --- | --- |
-| **Phase 1** | Clean House (subtract dead weight, stale docs & comments) | 1 / 4 | In Progress |
+| **Phase 1** | Clean House (subtract dead weight, stale docs & comments) | 2 / 4 | In Progress |
 | **Phase 2** | BEAM Process Runtime & VOPR Simulator | 0 / 3 | Pending |
 | **Phase 3** | Thin `HttpServer` Brick & Pure-Mo Web / Arvo | 0 / 3 | Pending |
 | **Phase 4** | Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain | 0 / 2 | Pending |
@@ -46,7 +46,7 @@ foundations.
     returns 0 GUI matches after excluding terminal width and diagnostic formatting;
     `sh ci/library_map.sh` and the `rust`, `drivers`, and `static` checks pass.
 
-- [ ] **1.2 Remove Vestigial `Simulation` and `service` Remnants `[GATE]`**
+- [x] **1.2 Remove Vestigial `Simulation` and `service` Remnants `[GATE]`**
   - **Delete:** Obsolete `Simulation` entries in `CAPABILITY_NAMES` and `BUILTIN_TYPES`
     (`crates/mo-check/src/types.rs`) and any dead `service ... end` remnants not required by
     `durable actor`.

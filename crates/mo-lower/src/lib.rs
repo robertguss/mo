@@ -1,13 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Pure-Rust Mo lowering pass (`src/lower/` full parity).
-//!
-//! Translates a certified [`mo_check::CheckedProgram`] into a monomorphized, CPS-normalized
-//! [`mo_core::Program`] with compiler-only [`mo_core::SourceMetadata`], [`mo_core::Services`]
-//! descriptors, and optional [`LoweredPromise`] parameter-type summaries.
-//!
-//! Depends only on `mo-def`, `mo-base`, `mo-syntax`, `mo-check`, and `mo-core`.
-
 mod abilities;
 mod apis;
 mod applications;
@@ -29,8 +21,8 @@ use mo_check::{
     ModuleId, ServiceReply, SourceType, TypeId,
 };
 use mo_core::{
-    Arm, Cap, CoreArena, CoreNatural, DataDecl, Expr, ExprId, FnKind, IoOp, Lit, Prim, Program,
-    Service, ServiceShape, ServiceTimer, ServiceTool, Services, Ty,
+    Arm, Cap, CoreArena, CoreNatural, DataDecl, Expr, ExprId, FnKind, IoOp, Prim, Program, Service,
+    ServiceShape, ServiceTimer, ServiceTool, Services, Ty,
 };
 use mo_def::ErrorCode;
 use mo_def::core_ops::{CoreBase, CoreCmpOp, CoreIoNullaryOp};
@@ -44,30 +36,24 @@ use crate::constants::{lower_constant_prefixes, lower_constants};
 use crate::context::{LowerResult, Lowering, SpecRef};
 use crate::expressions::{lower_body_ref, lower_function};
 use crate::metadata::lower_metadata;
-use crate::scalar::{lower_literal, lower_to_text};
+use crate::scalar::lower_to_text;
 use crate::specs::lower_specs;
 use crate::types::{lower_data, lower_indices, lower_instance, lower_source_type, lower_type};
 
-/// One monomorphized function promise and its closed concrete source parameter types
-/// (`struct mo_lowered_promise` in `src/lower/lower.h`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoweredPromise {
     pub spec: CheckedSpecId,
     pub name: String,
     pub parameters: Vec<SourceType>,
-    /// Closed source type IDs resolved against `CheckedProgram::signatures.types` +
-    /// [`LoweredProgram::extra_types`].
     pub parameter_ids: Vec<TypeId>,
 }
 
-/// Output of lowering a [`CheckedProgram`] into Mo Core.
 #[derive(Debug, Clone)]
 pub struct LoweredProgram {
     pub arena: CoreArena,
     pub program: Program,
     pub services: Services,
     pub promises: Vec<LoweredPromise>,
-    /// Synthesized closed [`SourceType`] nodes appended past `CheckedProgram::signatures.types.len()`.
     pub extra_types: Vec<SourceType>,
     pub query_index: Option<u32>,
 }
@@ -344,19 +330,15 @@ fn lower_services_block<'b>(p: &mut Lowering<'b>) -> LowerResult<Services> {
     p.actor_state_tools = vec![None; count];
     let mut items = Vec::with_capacity(count);
     let duration_src = p.types_overlay.builtin("Duration");
-    let text_src = p.types_overlay.builtin("Text");
-    let text_ty = lower_type(p, text_src, None)?;
 
     for i in 0..count {
-        let (module, syn, state, is_actor, is_durable, token_source, tool_count, timer_count) = {
+        let (module, syn, state, is_durable, tool_count, timer_count) = {
             let s = &p.program.services[i];
             (
                 s.module,
                 s.syntax,
                 s.state,
-                s.is_actor,
                 s.is_durable,
-                s.token_source,
                 s.tools.len(),
                 s.timers.len(),
             )
@@ -364,21 +346,11 @@ fn lower_services_block<'b>(p: &mut Lowering<'b>) -> LowerResult<Services> {
         p.span = p.syntax_node(module, syn).span;
         let init_body = &p.program.services[i].initializer;
         let start = service_value(p, module, ".%service.start", 0, state, init_body)?;
-        let token_env = if is_actor {
-            p.copy_text(if is_durable {
-                "_MO_DURABLE_ACTOR"
-            } else {
-                "_MO_ACTOR"
-            })?
-        } else if let Some(ts) = token_source {
-            let lit = lower_literal(p, module, ts, text_ty, false)?;
-            match p.arena.expr(lit) {
-                Expr::Lit(Lit::Text(s)) => s.clone(),
-                _ => String::new(),
-            }
+        let token_env = p.copy_text(if is_durable {
+            "_MO_DURABLE_ACTOR"
         } else {
-            String::new()
-        };
+            "_MO_ACTOR"
+        })?;
 
         p.actor_base_tool_counts.push(tool_count);
         let mut tools = Vec::with_capacity(tool_count);
@@ -432,22 +404,20 @@ fn lower_services_block<'b>(p: &mut Lowering<'b>) -> LowerResult<Services> {
             });
         }
 
-        if is_actor {
-            let inspect_fn = p.program.functions.iter().enumerate().find_map(|(idx, f)| {
-                let sym = p.program.interfaces.symbol(f.symbol);
-                if sym.module == module
-                    && (sym.name == "inspect_view" || sym.name == "inspect")
-                    && f.parameters.len() == 1
-                    && f.body.binding(f.parameters[0]).ty == state
-                {
-                    Some(CheckedFuncId(idx as u32))
-                } else {
-                    None
-                }
-            });
-            if let Some(fid) = inspect_fn {
-                let _ = core_function(p, fid)?;
+        let inspect_fn = p.program.functions.iter().enumerate().find_map(|(idx, f)| {
+            let sym = p.program.interfaces.symbol(f.symbol);
+            if sym.module == module
+                && (sym.name == "inspect_view" || sym.name == "inspect")
+                && f.parameters.len() == 1
+                && f.body.binding(f.parameters[0]).ty == state
+            {
+                Some(CheckedFuncId(idx as u32))
+            } else {
+                None
             }
+        });
+        if let Some(fid) = inspect_fn {
+            let _ = core_function(p, fid)?;
         }
 
         items.push(Service {
@@ -488,7 +458,6 @@ fn run_lowering(
 
     lower_indices(&mut p)?;
 
-    // 1. Pre-lower all non-generic nominal data declarations.
     let data_sig_tys: Vec<TypeId> = program.signatures.data.iter().map(|d| d.ty).collect();
     for ty_id in data_sig_tys {
         if p.source_type(ty_id).parameters == 0 {
@@ -496,7 +465,6 @@ fn run_lowering(
         }
     }
 
-    // 2. Reserve `main` (owner 0) if present, plus all non-generic top-level functions.
     let main_inst = match program.entry.function {
         Some(fid) => {
             let sym = program.function(fid).symbol;
@@ -517,13 +485,11 @@ fn run_lowering(
         }
     }
 
-    // 3. Reserve optional query function.
     let query_index = match options.query {
         Some(q) => Some(core_function(&mut p, q)?),
         None => None,
     };
 
-    // 4. Lower all currently queued (and newly discovered) ordinary functions.
     let mut idx = 0usize;
     while idx < p.instances.len() {
         if p.instances[idx].source.is_some() && !p.instances[idx].body_set {
@@ -532,14 +498,12 @@ fn run_lowering(
         idx += 1;
     }
 
-    // 5. Constants, specs, services, APIs, %entry.
     lower_constants(&mut p)?;
     lower_specs(&mut p)?;
     let mut service_data = lower_services_block(&mut p)?;
     lower_apis(&mut p)?;
     emit_entry(&mut p, main_inst)?;
 
-    // 6. Fixed-point drain of derived ability functions and newly discovered source/spec instances.
     let mut pending_instance_head = 0usize;
     loop {
         lower_derived_functions(&mut p)?;
@@ -579,16 +543,13 @@ fn run_lowering(
         }
     }
 
-    // 7. Constant prefix tightening & E1150 check.
     lower_constant_prefixes(&mut p)?;
 
-    // 8. Finalize all monomorphized nominal data constructors & service shapes.
     let data_count = p.data_instances.len();
     for i in 0..data_count {
         lower_data(&mut p, i)?;
     }
 
-    // 9. Assemble Core Program + Services + Metadata + LoweredPromises.
     let mut data_decls = Vec::with_capacity(data_count);
     let mut shapes: Vec<ServiceShape> = if !service_data.items.is_empty() {
         Vec::with_capacity(data_count)
@@ -676,7 +637,6 @@ fn run_lowering(
     })
 }
 
-/// Lowers a checked program with explicit [`LowerOptions`].
 #[must_use]
 pub fn lower_with_options(
     program: &CheckedProgram,
@@ -687,7 +647,6 @@ pub fn lower_with_options(
     run_lowering(program, sources, options, diags).ok()
 }
 
-/// Lowers a checked program (`mo_lower` equivalent).
 #[must_use]
 pub fn lower_program(
     program: &CheckedProgram,
@@ -697,8 +656,6 @@ pub fn lower_program(
     lower_with_options(program, sources, &LowerOptions::default(), diags)
 }
 
-/// Lowers a checked program and retains closed source parameter types for promises
-/// (`mo_lower_for_tests` equivalent).
 #[must_use]
 pub fn lower_for_tests(
     program: &CheckedProgram,
@@ -712,8 +669,6 @@ pub fn lower_for_tests(
     lower_with_options(program, sources, &opts, diags)
 }
 
-/// Lowers a checked program with service descriptors and optional promise metadata
-/// (`mo_lower_services` equivalent).
 #[must_use]
 pub fn lower_services(
     program: &CheckedProgram,
@@ -727,8 +682,6 @@ pub fn lower_services(
     lower_with_options(program, sources, &opts, diags)
 }
 
-/// Lowers a checked program in `mo test` mode with promise vacuity tracking, promise metadata,
-/// and service descriptors (`mo_lower_test_services` equivalent).
 #[must_use]
 pub fn lower_test_services(
     program: &CheckedProgram,
@@ -744,8 +697,6 @@ pub fn lower_test_services(
     lower_with_options(program, sources, &opts, diags)
 }
 
-/// Lowers a checked program targeting a specific zero-generic query function
-/// (`mo_lower_query` equivalent).
 #[must_use]
 pub fn lower_query(
     program: &CheckedProgram,

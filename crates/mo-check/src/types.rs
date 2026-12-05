@@ -4,7 +4,7 @@ use mo_def::limits::MO_LIMIT_TYPE_PARAMETERS;
 
 use crate::ids::{ModuleId, NativeSigId, SymRef, TypeId};
 
-pub const CAPABILITY_NAMES: [&str; 17] = [
+pub const CAPABILITY_NAMES: [&str; 16] = [
     "Args",
     "Env",
     "Console",
@@ -12,7 +12,6 @@ pub const CAPABILITY_NAMES: [&str; 17] = [
     "ReadFiles",
     "Clock",
     "Random",
-    "Simulation",
     "Network",
     "Connection",
     "Sqlite",
@@ -41,7 +40,7 @@ pub fn capability_allowed<S: AsRef<str>>(allowed: &[S], capability: &str) -> boo
         .any(|name| name.as_ref() == capability || name.as_ref() == opener)
 }
 
-pub const BUILTIN_TYPES: [(&str, u32); 37] = [
+pub const BUILTIN_TYPES: [(&str, u32); 36] = [
     ("Bool", 0),
     ("Int", 0),
     ("BigInt", 0),
@@ -72,7 +71,6 @@ pub const BUILTIN_TYPES: [(&str, u32); 37] = [
     ("FileError", 0),
     ("Entry", 0),
     ("EntryKind", 0),
-    ("Simulation", 0),
     ("SimulationError", 0),
     ("Network", 0),
     ("Connection", 0),
