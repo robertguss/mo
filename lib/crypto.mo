@@ -1,6 +1,3 @@
-## Cryptographic primitives wrapping pure-Rust `sha2`, `hmac`, `aes-gcm`, `scrypt`, and `ring`:
-## SHA-256, HMAC-SHA1/256, constant-time byte comparison, AES-256-GCM AEAD, scrypt passwords,
-## and Ed25519 / P-256 ECDSA / RSA PKCS#1 v1.5 signature verification.
 module Crypto
 expose CryptoError(..),
 SignatureAlg(..),
@@ -26,7 +23,6 @@ enum CryptoError
   UnsupportedAlgorithm(alg: Text)
 end
 
-## Supported asymmetric signature verification algorithms for WebAuthn Passkeys and OIDC JWKS.
 enum SignatureAlg
   Ed25519
   Es256Asn1
@@ -55,8 +51,6 @@ fn parse_error(raw: Text) : CryptoError
   end
 end
 
-## Encrypts and authenticates `plaintext` with AES-256-GCM using a 32-byte `key`, a 12-byte
-## `nonce`, and associated data `aad`. Returns `ciphertext || 16-byte tag`.
 fn seal(key: Bytes, nonce: Bytes, plaintext: Bytes, aad: Bytes) : Result(Bytes, CryptoError)
   examples
     seal("short".bytes, "0123456789ab".bytes, "hi".bytes, "".bytes) ==
@@ -73,9 +67,6 @@ fn seal(key: Bytes, nonce: Bytes, plaintext: Bytes, aad: Bytes) : Result(Bytes, 
   end
 end
 
-## Verifies the 16-byte AES-256-GCM authentication tag and decrypts `ciphertext` under `key`,
-## `nonce`, and `aad`. Returns `Error(DecryptionFailed)` on any tag mismatch or truncation without
-## releasing plaintext.
 fn open(key: Bytes, nonce: Bytes, ciphertext: Bytes, aad: Bytes) : Result(Bytes, CryptoError)
   examples
     open("short".bytes, "0123456789ab".bytes, "".bytes, "".bytes) ==
@@ -92,8 +83,6 @@ fn open(key: Bytes, nonce: Bytes, ciphertext: Bytes, aad: Bytes) : Result(Bytes,
   end
 end
 
-## Hashes `password` with scrypt (`N=2^15, r=8, p=1`) using an explicit `salt` (16 to 128 bytes)
-## and returns a self-describing PHC string `$scrypt$ln=15,r=8,p=1$<salt>$<hash>`.
 fn hash_password(password: Text, salt: Bytes) : Result(Text, CryptoError)
   examples
     hash_password("secret", "short".bytes) == Error(InvalidSaltLength(got: 5))
@@ -115,8 +104,6 @@ fn signature_alg_tag(alg: SignatureAlg) : Text
   end
 end
 
-## Verifies a detached digital signature over `message` using `public_key` and `alg`
-## (`Ed25519`, P-256 `Es256Asn1`/`Es256Fixed`, or RSA PKCS#1 v1.5 `Rs256`).
 fn verify_signature(alg: SignatureAlg, public_key: Bytes, message: Bytes, signature: Bytes) : Result(
   Bool,
   CryptoError

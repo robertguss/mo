@@ -1,6 +1,3 @@
-//! Instruction emission, Perceus reference-counting / reuse placement, and CFG generation
-//! matching `src/codegen/generate.c`.
-
 use mo_base::Span;
 use mo_bytecode::{
     CaseShape, CodeSpan, ConstantDef, ConstantValue, NO_INDEX, OPCODE_VARIABLE_SHIFT,
@@ -1235,7 +1232,6 @@ impl<'a> Compiler<'a> {
                                 return false;
                             }
                             self.owner_add(func_idx, reg);
-                            // Fall through to tail return handling below.
                             return self.finish_tail(func_idx, node_id, tail, live);
                         }
                     }

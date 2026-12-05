@@ -70,8 +70,6 @@ impl EntryKind {
     }
 }
 
-/// Normalizes a relative capability path, rejecting empty paths, NUL bytes, leading/trailing/
-/// doubled slashes, and `..` escapes above the capability root.
 pub(crate) fn normalize_path(bytes: &[u8]) -> Result<String, FileProblem> {
     if bytes.is_empty() || bytes.contains(&0) {
         return Err(FileProblem::not_allowed(true));
@@ -115,7 +113,6 @@ pub(crate) fn normalize_path(bytes: &[u8]) -> Result<String, FileProblem> {
     Ok(String::from_utf8(out).expect("normalized slice of valid UTF-8 is valid UTF-8"))
 }
 
-/// Returns whether `bytes` is a plain relative path (no NUL bytes, empty/`.`/`..` segments).
 pub(crate) fn plain_relative(bytes: &[u8]) -> bool {
     if bytes.contains(&0) {
         return false;
@@ -135,7 +132,6 @@ pub(crate) fn plain_relative(bytes: &[u8]) -> bool {
     true
 }
 
-/// Exact port of `src/host/files.c:mo_host_join`.
 pub(crate) fn join_path(prefix: &str, path: &str) -> String {
     if prefix.is_empty() {
         path.to_string()

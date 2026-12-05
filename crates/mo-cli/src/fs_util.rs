@@ -1,8 +1,3 @@
-//! Safe OS filesystem utilities: raw OS byte paths, nonblocking regular-file
-//! checks, atomic sibling replacement (`src/tools/fix.c:mo_replace_file`),
-//! atomic install writes (`src/tools/install.c:write_atomic_file`), and
-//! bytecode output writes (`src/tools/execute.c:write_bytecode`).
-
 use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -21,7 +16,6 @@ use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 
-/// Converts raw OS path bytes into a [`Path`] without lossy UTF-8 replacement on Unix.
 #[must_use]
 pub fn bytes_to_path(bytes: &[u8]) -> Cow<'_, Path> {
     #[cfg(unix)]
@@ -34,13 +28,11 @@ pub fn bytes_to_path(bytes: &[u8]) -> Cow<'_, Path> {
     }
 }
 
-/// Extracts raw OS path bytes from a [`Path`].
 #[must_use]
 pub fn path_to_bytes(path: &Path) -> Vec<u8> {
     os_str_to_bytes(path.as_os_str())
 }
 
-/// Extracts raw OS bytes from an [`OsStr`].
 #[must_use]
 pub fn os_str_to_bytes(s: &OsStr) -> Vec<u8> {
     #[cfg(unix)]
@@ -53,7 +45,6 @@ pub fn os_str_to_bytes(s: &OsStr) -> Vec<u8> {
     }
 }
 
-/// Formats an OS error without Rust's trailing `" (os error N)"`, matching `strerror(errno)`.
 #[must_use]
 pub fn io_error_message(err: &io::Error) -> String {
     let text = err.to_string();
@@ -65,14 +56,12 @@ pub fn io_error_message(err: &io::Error) -> String {
     text
 }
 
-/// Formats a `rustix::io::Errno` matching `strerror(errno)`.
 #[cfg(unix)]
 #[must_use]
 pub fn errno_message(errno: rustix::io::Errno) -> String {
     io_error_message(&io::Error::from(errno))
 }
 
-/// Device, inode, and permission bits captured from `lstat` before modifying a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileIdentity {
     pub dev: u64,
@@ -80,8 +69,6 @@ pub struct FileIdentity {
     pub mode: u32,
 }
 
-/// Checks via `lstat` (never opening or blocking on a FIFO/device) that `path` is a
-/// regular file (not a symlink or special file) and fits within `MO_LIMIT_PATH_SIZE`.
 #[must_use]
 pub fn lstat_regular(path: &[u8]) -> Option<FileIdentity> {
     if (path.len() as u64) > MO_LIMIT_PATH_SIZE {
@@ -109,7 +96,6 @@ pub fn lstat_regular(path: &[u8]) -> Option<FileIdentity> {
     }
 }
 
-/// Returns `(dev, ino)` for an existing file following symlinks (`stat`).
 #[must_use]
 pub fn stat_identity(path: &[u8]) -> Option<(u64, u64)> {
     let meta = fs::metadata(bytes_to_path(path)).ok()?;
@@ -124,7 +110,6 @@ pub fn stat_identity(path: &[u8]) -> Option<(u64, u64)> {
     }
 }
 
-/// Returns whether `path` refers to the same file (by `dev`/`ino`) as any source in `sources`.
 #[must_use]
 pub fn names_a_source(path: &[u8], sources: &SourceMap) -> bool {
     let Some((out_dev, out_ino)) = stat_identity(path) else {
@@ -170,9 +155,6 @@ fn mode_from_unix_bits(bits: u32) -> rustix::fs::Mode {
     out
 }
 
-/// Atomically replaces `path` with `contents` via a sibling `.mo-write-XXXXXX` file,
-/// preserving permission bits and refusing replacement if `path`'s `dev`/`ino` changed
-/// (`src/tools/fix.c:mo_replace_file`).
 #[cfg(unix)]
 pub fn replace_file(path: &[u8], contents: &[u8], original: &FileIdentity) -> Result<(), String> {
     use rustix::fs::{Mode, OFlags, fchmod, fsync, open};
@@ -243,8 +225,6 @@ pub fn replace_file(path: &[u8], contents: &[u8], _original: &FileIdentity) -> R
     fs::write(bytes_to_path(path), contents).map_err(|e| io_error_message(&e))
 }
 
-/// Atomically writes `bytes` to `dest_path` inside `dir` with permissions `mode`,
-/// refusing non-regular existing targets (`src/tools/install.c:write_atomic_file`).
 #[cfg(unix)]
 pub fn write_atomic_file(
     dir: &[u8],
@@ -254,22 +234,6 @@ pub fn write_atomic_file(
     mode: u32,
 ) -> Result<(), String> {
     write_atomic_with(dir, name, dest_path, mode, |file| file.write_all(bytes))
-}
-
-/// Atomically streams `src_path` to `dest_path` inside `dir` with permissions `mode`,
-/// refusing non-regular existing targets.
-#[cfg(unix)]
-pub fn copy_atomic_file(
-    dir: &[u8],
-    name: &str,
-    src_path: &[u8],
-    dest_path: &[u8],
-    mode: u32,
-) -> Result<(), String> {
-    let mut src = File::open(bytes_to_path(src_path).as_ref()).map_err(|e| io_error_message(&e))?;
-    write_atomic_with(dir, name, dest_path, mode, |dest| {
-        io::copy(&mut src, dest).map(|_| ())
-    })
 }
 
 #[cfg(unix)]
@@ -351,22 +315,6 @@ pub fn write_atomic_file(
     fs::write(bytes_to_path(dest_path), bytes).map_err(|e| io_error_message(&e))
 }
 
-#[cfg(not(unix))]
-pub fn copy_atomic_file(
-    _dir: &[u8],
-    _name: &str,
-    src_path: &[u8],
-    dest_path: &[u8],
-    _mode: u32,
-) -> Result<(), String> {
-    fs::copy(bytes_to_path(src_path), bytes_to_path(dest_path))
-        .map(|_| ())
-        .map_err(|e| io_error_message(&e))
-}
-
-/// Writes compiled `.bc` bytes to `path`, refusing to overwrite any source file
-/// and removing a partial regular file on write error while never deleting devices
-/// such as `/dev/full` (`src/tools/execute.c:write_bytecode`).
 pub fn write_bytecode_file(path: &[u8], sources: &SourceMap, wire: &[u8], diags: &mut DiagBag) {
     if names_a_source(path, sources) {
         let _ = diags.push(

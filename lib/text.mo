@@ -1,5 +1,3 @@
-## Text's operations of reference section 14. Each is a primitive written in C; these tests pin
-## what the reference says they do.
 module Text
 expose pad_left_with, pad_right_with
 
@@ -29,7 +27,6 @@ test "chars gives every character in order, and from_chars puts them back"
   assert Text.from_chars("any text, é".chars) == "any text, é"
 end
 
-## Bytes' own operations don't lower yet (E1150), so this compares whole values only.
 test "bytes differ when the UTF-8 differs"
   assert "é".bytes != "e".bytes
   assert "é".bytes != "é ".bytes

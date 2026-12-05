@@ -1,9 +1,3 @@
-//! Durable SQLite `ServiceStore` (`src/host/store*.c` parity).
-//!
-//! Uses bundled `rusqlite` with `PRAGMA journal_mode=DELETE`, `PRAGMA synchronous=EXTRA`,
-//! `PRAGMA locking_mode=EXCLUSIVE`, `MOST\x01` checksummed frames, failure capture/retention,
-//! offline history streaming, and transactional program/upgrade recording.
-
 pub mod failures;
 pub mod history;
 pub mod programs;
@@ -24,13 +18,10 @@ use rusqlite::{Connection, ErrorCode as SqliteCode, OpenFlags, OptionalExtension
 
 use crate::binary::{read_u32_le, read_u64_le};
 
-/// Overhead bytes of a `MOST\x01` frame (`5 + 1 + 8 + 8 + 4 + 8 = 34`).
 pub const STORE_FRAME_BYTES: usize = 34;
 
-/// Fixed header bytes of a `MOST\x01` frame (`5 + 1 + 8 + 8 + 4 = 26`).
 pub const FRAME_HEADER_BYTES: usize = 26;
 
-/// Trailing checksum bytes of a `MOST\x01` frame (`8`).
 pub const FRAME_CHECKSUM_BYTES: usize = 8;
 
 pub(crate) const CORE_TABLES: &[(&str, &str)] = &[
@@ -76,29 +67,19 @@ pub(crate) fn release_store_slot() {
     *guard = guard.saturating_sub(1);
 }
 
-/// Store operation status (`enum mo_store_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreStatus {
-    /// Operation succeeded.
     Ok,
-    /// Transient or filesystem I/O failure.
     Io,
-    /// Stored bytes failed format/schema/checksum validation.
     Corrupt,
-    /// Memory allocation or limit refusal.
     Memory,
-    /// Empty path was supplied.
     EmptyPath,
-    /// `:memory:` path was supplied where a file path is required.
     MemoryPath,
-    /// More than `MO_LIMIT_STORES` stores open simultaneously.
     Handles,
-    /// Another connection holds the exclusive store lock.
     Busy,
 }
 
 impl StoreStatus {
-    /// Returns the canonical human-readable diagnostic text (`mo_store_status_text`).
     #[must_use]
     pub const fn text(self) -> Option<&'static str> {
         match self {
@@ -120,34 +101,23 @@ impl StoreStatus {
     }
 }
 
-/// Record kind stored in a `MOST\x01` frame (`enum mo_store_record_kind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum StoreRecordKind {
-    /// Write-ahead log entry.
     Log = 1,
-    /// Authoritative state snapshot.
     State = 2,
-    /// Failure pre-call state snapshot.
     FailureState = 3,
-    /// Failure message payload.
     FailureMessage = 4,
 }
 
-/// Decoded `MOST\x01` store record (owned payload).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreRecord {
-    /// Record kind tag.
     pub kind: StoreRecordKind,
-    /// Logical sequence number (`<= i64::MAX`).
     pub sequence: u64,
-    /// Service image key (`program_checksum ^ ((service as u64) << 32)`).
     pub image: u64,
-    /// Payload bytes inside the `MOST\x01` frame.
     pub bytes: Vec<u8>,
 }
 
-/// Encodes a [`StoreRecord`] into a `MOST\x01` checksummed frame (`store_frame`).
 #[must_use]
 pub fn encode_frame(
     kind: StoreRecordKind,
@@ -171,7 +141,6 @@ pub fn encode_frame(
     Some(out)
 }
 
-/// Validates and decodes a `MOST\x01` frame (`mo_store_record_read`).
 #[must_use]
 pub fn decode_frame(kind: StoreRecordKind, bytes: &[u8]) -> Option<StoreRecord> {
     if bytes.len() < STORE_FRAME_BYTES
@@ -304,8 +273,6 @@ pub(crate) fn read_actor_owner_conn(conn: &Connection) -> Result<Option<String>,
     }
 }
 
-// Allow aliases of the operator's data directory, but leave the managed actor
-// subdirectory and database basename for SQLite's no-follow check.
 pub(crate) fn canonical_store_path(path: &Path) -> std::io::Result<PathBuf> {
     let parent = path
         .parent()
@@ -352,7 +319,6 @@ pub(crate) fn read_user_version(conn: &Connection) -> Result<i32, StoreStatus> {
         .map_err(|e| map_sqlite_error(&e))
 }
 
-/// Exclusive handle to a durable SQLite service store (`struct mo_store`).
 pub struct ServiceStore {
     pub(crate) conn: Connection,
     pub(crate) is_unsafe: bool,
@@ -369,7 +335,6 @@ impl Drop for ServiceStore {
     }
 }
 
-/// Snapshot and head metadata loaded from a store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SavedHead {
     pub(crate) head: u64,
@@ -379,14 +344,10 @@ pub(crate) struct SavedHead {
 }
 
 impl ServiceStore {
-    /// Opens an in-memory store (for tests and simulations) or an on-disk SQLite store
-    /// without waiting for an existing lock (`mo_store_open`).
     pub fn open(path: Option<&Path>) -> Result<Self, StoreStatus> {
         Self::open_inner(path, false)
     }
 
-    /// Opens an on-disk SQLite store, waiting up to `MO_LIMIT_SERVE_STORE_WAIT_US` for an
-    /// exclusive lock (`mo_store_open_wait`).
     pub fn open_wait(path: &Path) -> Result<Self, StoreStatus> {
         Self::open_inner(Some(path), true)
     }
@@ -545,18 +506,15 @@ impl ServiceStore {
         Ok(())
     }
 
-    /// Marks the store unsafe after an uncertain write failure.
     pub(crate) fn mark_unsafe(&mut self) {
         self.is_unsafe = true;
     }
 
-    /// Returns `true` if a prior write failed with an uncertain commit outcome.
     #[must_use]
     pub fn is_unsafe(&self) -> bool {
         self.is_unsafe
     }
 
-    /// Reads the current committed head sequence (`store_current_head`).
     pub(crate) fn current_head(&self) -> Result<Option<u64>, StoreStatus> {
         let mut stmt = self
             .conn
@@ -643,8 +601,6 @@ impl ServiceStore {
         Ok((sh, Some(rec)))
     }
 
-    /// Loads the snapshot and every consecutive log record in one read transaction
-    /// (`MO_STORE_LOAD`). Returns an empty `Vec` for a fresh store.
     pub fn load(&mut self) -> Result<Vec<StoreRecord>, StoreStatus> {
         if self.is_unsafe {
             return Err(StoreStatus::Io);
@@ -692,7 +648,6 @@ impl ServiceStore {
         Ok(out)
     }
 
-    /// Appends one log record at `sequence == head + 1` (`MO_STORE_APPEND`).
     pub fn append(&mut self, record: &StoreRecord) -> Result<(), StoreStatus> {
         if self.is_unsafe || record.kind != StoreRecordKind::Log {
             return Err(StoreStatus::Io);
@@ -738,8 +693,6 @@ impl ServiceStore {
         Ok(())
     }
 
-    /// Writes an authoritative state snapshot at `sequence` (0 on initial start, or `== head`)
-    /// and prunes covered log rows atomically (`MO_STORE_SNAPSHOT`).
     pub fn snapshot(&mut self, record: &StoreRecord) -> Result<(), StoreStatus> {
         if self.is_unsafe || record.kind != StoreRecordKind::State {
             return Err(StoreStatus::Io);

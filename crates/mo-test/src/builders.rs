@@ -1,6 +1,3 @@
-//! Hidden-type builder discovery, companion pairing (D284), recording, replay, and shrinking
-//! (`src/tools/builders.{h,c}`).
-
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -28,9 +25,8 @@ const UNLEVELLED: u32 = u32::MAX;
 
 #[derive(Clone)]
 struct BuilderMeta {
-    function: u32, // NO_INDEX for constant
+    function: u32,
     global: u32,
-    /// `(case_tag_or_NO_INDEX_for_tuple, field)` pairs from result to hidden value.
     path: Vec<(u32, u32)>,
     chained: bool,
     companion_field: u32,
@@ -67,7 +63,6 @@ struct CompanionBinding {
     ty: u32,
 }
 
-/// Recorded hidden-type builder tree for one promise trial (`struct mo_build_trace`).
 #[derive(Clone, Default)]
 pub struct BuildTrace {
     ordinal: u64,
@@ -279,14 +274,12 @@ fn exposed_constant(program: &CheckedProgram, file: &BytecodeFile, global: u32) 
     false
 }
 
-/// Manages all hidden-type builders and companion pairing for one promise (`struct mo_builders`).
 pub struct Builders<'a> {
     inner: Rc<RefCell<BuildersInner<'a>>>,
     slot_types: Vec<(usize, u32, bool)>,
 }
 
 impl<'a> Builders<'a> {
-    /// Discovers hidden-type builders and levels for `image` (`mo_builders_init`).
     pub fn new(
         program: &CheckedProgram,
         image: &'a Image,
@@ -345,7 +338,6 @@ impl<'a> Builders<'a> {
             });
         }
 
-        // Collect candidate builders per hidden slot.
         let mut visited = vec![false; type_count];
         for slot_idx in 0..hidden.len() {
             if !copyable[slot_idx] {
@@ -415,7 +407,6 @@ impl<'a> Builders<'a> {
                 if !usable {
                     continue;
                 }
-                // Validate that argument generator can be prepared with stub factories.
                 let generated = !parameter_types.is_empty();
                 if generated {
                     let mut stub_specs: Vec<(u32, u32, bool)> = Vec::new();
@@ -468,7 +459,6 @@ impl<'a> Builders<'a> {
             hidden[slot_idx].builders = found;
         }
 
-        // Level assignment up to MO_CLI_BUILDER_LEVELS.
         for round in 0..MO_CLI_BUILDER_LEVELS as u32 {
             let levels: Vec<u32> = hidden.iter().map(|h| h.level).collect();
             for slot in &mut hidden {
@@ -520,7 +510,6 @@ impl<'a> Builders<'a> {
         Ok(Self { inner, slot_types })
     }
 
-    /// Creates one [`BuilderFactory`] per hidden type slot.
     #[must_use]
     pub fn factories(&self) -> Vec<BuilderFactory<'a>> {
         self.slot_types
@@ -534,7 +523,6 @@ impl<'a> Builders<'a> {
             .collect()
     }
 
-    /// Begins recording a promise trial (`mo_builders_begin`).
     pub fn begin(&self, ordinal: u64) {
         let mut inner = self.inner.borrow_mut();
         inner.in_trial = true;
@@ -550,7 +538,6 @@ impl<'a> Builders<'a> {
         inner.record_stack.push(Vec::new());
     }
 
-    /// Applies D284 companion pairing and finalizes the recorded [`BuildTrace`] (`mo_builders_relate`).
     pub fn relate(&self, inputs: &mut [Value], types: &[u32], swap: bool) -> BuildTrace {
         let mut inner = self.inner.borrow_mut();
         let mut trace = inner.recording.take().unwrap_or_default();
@@ -685,7 +672,6 @@ impl InputFactory for ChainFactory<'_> {
     }
 }
 
-/// Per-hidden-type [`InputFactory`] implementation.
 pub struct BuilderFactory<'a> {
     inner: Rc<RefCell<BuildersInner<'a>>>,
     slot: usize,
@@ -859,7 +845,6 @@ fn run_builder_call<'a>(
         )
     };
 
-    // Push a child scope for recording nested hidden builds.
     {
         let mut inner = inner_rc.borrow_mut();
         if inner.recording.is_some() {
@@ -916,7 +901,6 @@ fn run_builder_call<'a>(
                             &mut limits,
                             &mut fac_refs,
                         );
-                        // Pop the child replay scope because frozen arguments bypassed child recipes.
                         let mut inner = inner_rc.borrow_mut();
                         if let Some(ref mut replay) = inner.replay
                             && let Some((recipes, idx)) = replay.scope_stack.last_mut()
@@ -1488,7 +1472,6 @@ fn find_recipe(recipes: &[BuildRecipe], id: u32) -> Option<&BuildRecipe> {
     None
 }
 
-/// Deterministic shrinker for hidden-type builder traces (`struct mo_builder_shrinker`).
 pub struct BuilderShrinker<'a> {
     builders: &'a Builders<'a>,
     attempts: u32,
@@ -1647,7 +1630,6 @@ impl<'a> BuilderShrinker<'a> {
         Err(InputResult::Done)
     }
 
-    /// Produces the next shrunk input tuple and its recorded [`BuildTrace`] (`mo_builder_shrink_next`).
     pub fn next<'f>(
         &mut self,
         inputs: &mut Inputs<'_>,
@@ -1780,7 +1762,6 @@ impl<'a> BuilderShrinker<'a> {
         Ok((made, pending))
     }
 
-    /// Reports whether the last shrunk builder candidate still failed (`mo_builder_shrink_feedback`).
     pub fn feedback(&mut self, still_fails: bool) {
         debug_assert!(self.awaiting);
         self.awaiting = false;

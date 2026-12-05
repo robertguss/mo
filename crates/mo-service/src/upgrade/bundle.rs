@@ -1,6 +1,3 @@
-//! Canonical source bundling from disk (`src/tools/upgrade-bundle.c` parity) and
-//! in-process bundle compilation (for both `mo emit --bundle` children and `mo check --upgrade-from`).
-
 use std::path::{Path, PathBuf};
 
 use mo_base::{DiagBag, Diagnostic, SourceMap, Span};
@@ -28,10 +25,6 @@ use crate::store::programs::StoredProgram;
 
 use super::types::{MetadataError, build_compile_metadata_for, generate_upgrade_old_sources_for};
 
-/// Builds a canonical `MOSB\x01` bundle from an entry `.mo` file on disk
-/// (`mo_upgrade_bundle_with_library`), requiring a service declaration in the entry module.
-///
-/// Returns `(bundle_bytes, sha256_digest)` on success.
 pub fn bundle_from_path(
     entry_path: &[u8],
     library: Option<&Path>,
@@ -42,10 +35,6 @@ pub fn bundle_from_path(
     bundle_from_path_opts(entry_path, library, allow_upgrade_old, true, diags, sources)
 }
 
-/// Builds a canonical `MOSB\x01` bundle from an entry `.mo` file on disk
-/// (`mo_upgrade_bundle_with_library`). When `require_service` is `false`, skips the upfront
-/// entry-service syntax check (matching `serving = false` in C `mo check --upgrade-from` and
-/// `mo replay`).
 pub fn bundle_from_path_opts(
     entry_path: &[u8],
     library: Option<&Path>,
@@ -74,7 +63,6 @@ pub fn bundle_from_path_opts(
     bundle_from_loaded_program(&set, sources, allow_upgrade_old, require_service, diags)
 }
 
-/// Serializes the files already read by the loader, without rereading their contents.
 pub fn bundle_from_loaded_program(
     set: &mo_check::load::ModuleSet,
     sources: &SourceMap,
@@ -82,8 +70,6 @@ pub fn bundle_from_loaded_program(
     require_service: bool,
     diags: &mut DiagBag,
 ) -> Option<(Vec<u8>, [u8; 32])> {
-    // Collect non-library, non-UpgradeOld source files and compute normalized paths relative
-    // to the common root directory of the entry file.
     let entry_file_idx = set.modules[0].file;
     let entry_str = sources.get(entry_file_idx)?.path_lossy().into_owned();
     let entry_dir = Path::new(&entry_str)
@@ -123,7 +109,6 @@ pub fn bundle_from_loaded_program(
         }
     }
 
-    // Reject reserved UpgradeOld declarations in candidate modules (`src/tools/upgrade-bundle.c:106`).
     for (idx, m) in set.modules.iter().enumerate() {
         if m.library {
             continue;
@@ -218,8 +203,6 @@ pub fn bundle_from_loaded_program(
         }
 
         let source_packages = used_packages.clone();
-        // A reachable source package may get an import or grant through a
-        // manifest-only package. Retain those edges even without a source file.
         loop {
             let mut changed = false;
             for (p, pkg) in set.packages.iter().enumerate() {
@@ -357,7 +340,6 @@ fn relative_bundle_path(base: &Path, path: &Path) -> Option<String> {
             return Some(s.replace('\\', "/"));
         }
     }
-    // Fallback to canonicalized paths if one was relative and one absolute.
     if let (Ok(cb), Ok(cp)) = (std::fs::canonicalize(base), std::fs::canonicalize(path))
         && let Ok(rel) = cp.strip_prefix(&cb)
     {
@@ -371,40 +353,23 @@ fn relative_bundle_path(base: &Path, path: &Path) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Output of compiling a `MOSB\x01` bundle in-process.
 pub struct CompiledBundle {
-    /// Compiled `.bc` wire bytes.
     pub wire: Vec<u8>,
-    /// Initialized [`Image`].
     pub image: Image,
-    /// Primary service index.
     pub service_idx: u32,
-    /// Canonical [`StoredProgram`] (ordinal set to `0` by caller if needed).
     pub program: StoredProgram,
-    /// `true` when `UpgradeOld` types were synthesized from binary schema fallback.
     pub schema_synthesized: bool,
 }
 
-/// Result of loading and type-checking a `MOSB\x01` bundle via [`check_bundle_program`].
 pub struct CheckedBundleProgram {
-    /// Type-checked Mo program.
     pub program: CheckedProgram,
-    /// SHA-256 digest of the canonical `MOSB\x01` bundle.
     pub bundle_digest: [u8; 32],
-    /// Synthesized or retained `UpgradeOld` compile context files.
     pub old_files: Vec<CompileFile>,
-    /// Selected or retained migration function name.
     pub selected_migration: Option<String>,
-    /// `true` when `selected_migration` was inherited from an existing compile context.
     pub is_retained: bool,
-    /// `true` when `UpgradeOld` was synthesized from a recorded schema fallback.
     pub schema_synthesized: bool,
 }
 
-/// Loads and type-checks a `MOSB\x01` bundle (plus optional `old_bundle_or_meta` and
-/// `existing_context`) into a [`CheckedBundleProgram`] (`src/tools/upgrade-bundle.c:335-407`).
-///
-/// Shared by both `compile_bundle` and `mo test --bundle` door checks.
 pub fn check_bundle_program(
     bundle_bytes: &[u8],
     old_bundle_or_meta: Option<&[u8]>,
@@ -426,7 +391,6 @@ pub fn check_bundle_program(
     )
 }
 
-/// Loads and type-checks a `MOSB\x01` bundle targeting `actor` (or the sole durable actor).
 #[expect(
     clippy::too_many_arguments,
     reason = "bundle check takes bundle, optional old bundle, migration, context, library, actor, and diagnostics"
@@ -479,7 +443,6 @@ pub fn check_bundle_program_for(
                 old_files = meta.types;
             }
         } else {
-            // Compile old bundle (with optional existing_context!) to extract its UpgradeOld sources.
             let old_parsed = read_bundle(old_raw)?;
             let mut old_sources = SourceMap::new();
             let mut old_diags = DiagBag::new();
@@ -582,9 +545,6 @@ pub fn check_bundle_program_for(
     })
 }
 
-/// Compiles a `MOSB\x01` bundle (optionally against an `old_bundle_or_metadata` and `migration`,
-/// or a pre-recorded `compile_context`) into bytecode, initialized [`Image`], and canonical
-/// `MOCC\x01` context with embedded `MOCS\x01` metadata.
 #[expect(
     clippy::too_many_arguments,
     reason = "bundle compilation takes bundle, optional old bundle, migration, context, library, identity, and diagnostics"
@@ -612,7 +572,6 @@ pub fn compile_bundle(
     )
 }
 
-/// Compiles a `MOSB\x01` bundle targeting `actor` (or the sole durable actor).
 #[expect(
     clippy::too_many_arguments,
     reason = "bundle compilation takes bundle, optional old bundle, migration, context, library, identity, actor, and diagnostics"
@@ -646,8 +605,6 @@ pub fn compile_bundle_for(
         sources,
     )?;
 
-    // For a retained migration inherited from `existing_context`, only check it if a function
-    // of that name is still present in the candidate (`src/tools/upgrade-bundle.c:408-422`).
     if is_retained && let Some(ref sel) = selected_migration {
         let present = program.functions.iter().any(|f| {
             let sym = program.interfaces.symbol(f.symbol);
@@ -664,7 +621,6 @@ pub fn compile_bundle_for(
 
     let mut migration_fn_id = None;
     if let Some(ref mig_name) = selected_migration {
-        // Extract old_state TypeId from synthesized UpgradeOld.upgrade_input(value: OldState) : OldState.
         let old_state = program
             .modules
             .modules
@@ -804,8 +760,6 @@ pub fn compile_bundle_for(
     let parsed_meta = read_compile_metadata(&meta_bytes)?;
     let schema_digest = sha256_bytes(&parsed_meta.schema);
 
-    // Save all `UpgradeOld*.mo` files that were injected into `sources`, plus `selected_migration`
-    // (matching `src/tools/upgrade-bundle.c:save_context`).
     let mig_str = selected_migration.as_deref().unwrap_or("");
     let (ctx_bytes, ctx_digest) = write_compile_context(mig_str, &old_files, Some(&meta_bytes))?;
 

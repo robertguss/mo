@@ -18,7 +18,7 @@
 # every check:
 #   rust        pure-Rust workspace: fmt, clippy, unit/doc tests, rustdoc, safety/linkage audit, release build
 #   drivers     black-box drivers of the built pure-Rust mo executable
-#   bench       benchmark v0, the three Mo-written tools and the learnability protocol's calculators
+#   bench       frozen benchmarks and the three Mo-written tools
 #   lean        Mo Core in Lean, and the pure-Rust <-> Lean differential checks
 #   static      executable Bison grammar, library map, editor grammars and reference conformance
 #   models      finite TLA+ export, capture and swap models (TLC)
@@ -147,6 +147,8 @@ if ! have cargo; then
 elif ! have python3; then
 	missing "python3 is not installed"
 else
+	step "Code comment hygiene (crates/ and lib/)"
+	python3 ci/check_no_comments.py
 	step "Rust formatting (cargo fmt --all -- --check)"
 	cargo fmt --all -- --check
 	step "Rust lints (cargo clippy --workspace --all-targets --all-features -- -D warnings)"
@@ -237,44 +239,15 @@ fi
 fi
 
 if enter bench; then
-step "Benchmark v0, the three Mo-written tools and the learnability protocol"
+step "Frozen benchmarks and the three Mo-written tools"
 if have python3; then
 	if ensure_rust_binaries && [[ -x "$mo_bin" ]]; then
-		later "The session-recording harness: a recorded session's log reads to tally's example table" \
-			env PYTHONDONTWRITEBYTECODE=1 python3 learnability/harness/test_session.py "$mo_bin"
 		later "Benchmark v0: tasks frozen, references pass, broken solutions and start folders fail ($mo_bin)" \
 			python3 bench/v0/grade.py --check --mo "$mo_bin"
 		later "Head-to-head tasks: pinned inputs and reference solutions ($mo_bin)" \
 			python3 bench/head-to-head/grade_head_to_head.py --mo "$mo_bin"
-		later "The learnability protocol's Wilson and kappa calculator" \
-			env PYTHONDONTWRITEBYTECODE=1 python3 learnability/test_wilson.py
-		later "The round report's first-retry numbers, from the reference tally" \
-			env PYTHONDONTWRITEBYTECODE=1 python3 learnability/test_retry.py
-		later "The Phase 4 evaluation's between-round comparison and its power" \
-			env PYTHONDONTWRITEBYTECODE=1 python3 learnability/phase4/test_compare.py
-		later "Phase 4 scenario fixtures: a step list builds, renders, checks and keys" \
-			env PYTHONDONTWRITEBYTECODE=1 python3 learnability/phase4/test_fixture.py "$mo_bin"
-		later "Phase 4 grading: hidden tests, answers and each variant's controls" \
-			env PYTHONDONTWRITEBYTECODE=1 python3 learnability/phase4/test_grade.py "$mo_bin"
-		later "Phase 4 fix check against the grader: a fix the grader passes is never not_fixed" \
-			env PYTHONDONTWRITEBYTECODE=1 python3 learnability/phase4/test_offline.py "$mo_bin"
-		later "Phase 4 recording proxy: bodies, statuses, no token, and the record match" \
-			env PYTHONDONTWRITEBYTECODE=1 python3 learnability/phase4/test_proxy.py "$mo_bin"
-		later "Phase 4 publication scanner: a token in any transport encoding is refused" \
-			env PYTHONDONTWRITEBYTECODE=1 python3 learnability/phase4/test_scan.py
-		later "Phase 4 published grades: the hidden tests' names and details are left out" \
-			env PYTHONDONTWRITEBYTECODE=1 python3 learnability/phase4/test_publish.py
 		report_status=0
 		report || report_status=$?
-		# The session harness's tests time a killed session, so they too run alone. They run
-		# stub sessions as a user of their own, which needs passwordless sudo.
-		harness_status=0
-		if sudo -n true 2>/dev/null; then
-			step "Phase 4 session harness: stub sessions as their own user, killed, recorded and graded ($mo_bin)"
-			PYTHONDONTWRITEBYTECODE=1 python3 learnability/phase4/test_harness.py "$mo_bin" || harness_status=$?
-		else
-			missing "passwordless sudo is not available, so the Phase 4 session harness is not tested"
-		fi
 		# The frozen tasks' hidden tests have time limits, so they run alone, after the checks
 		# that ran side by side, and even when one of those failed.
 		step "The three tools' frozen tasks: hashes match and each reference passes its hidden tests"
@@ -283,7 +256,7 @@ if have python3; then
 		step "The three tools: tests, frozen tasks and repository checks ($mo_bin)"
 		tools_status=0
 		PYTHONDONTWRITEBYTECODE=1 python3 ci/check_tools.py "$mo_bin" || tools_status=$?
-		if ((report_status != 0 || harness_status != 0 || frozen_status != 0 || tools_status != 0)); then exit 1; fi
+		if ((report_status != 0 || frozen_status != 0 || tools_status != 0)); then exit 1; fi
 	else
 		missing "no mo executable is built"
 	fi

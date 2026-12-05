@@ -1,5 +1,3 @@
-//! Scalar generation, shrinking, and BigInt reduction (`src/tools/inputs-scalars.c`).
-
 use mo_bytecode::{BigIntSign, TypeKind};
 use mo_def::limits::{MO_TIME_MAX_US, MO_TIME_MIN_US};
 use mo_heap::{Heap, HeapObj, Value};
@@ -284,7 +282,6 @@ pub(crate) fn immediate_build(
     Ok(result)
 }
 
-/// Checks or applies a BigInt shrink step (`src/tools/inputs-scalars.c:mo_input_bigint_smaller`).
 pub(crate) fn bigint_smaller(source: &[u8], variant: u32, mut out: Option<&mut [u8]>) -> bool {
     let length = source.len();
     if length == 0 {

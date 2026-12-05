@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Black-box CLI contracts and goldens, with Python's real JSON parser."""
+import argparse
 import errno
 import json
 import os
 import pathlib
 import stat
 import subprocess
-import sys
 import tempfile
 
 from cli_common import records, root, run, test_helper, utf8_locale
@@ -18,7 +18,7 @@ from cli_gates import (
 from cli_bundle import build_and_coverage
 from cli_guide import doc_commands, emit_command, flags, guide_claims, install_command
 from cli_intent import (
-    diff_command, fix_bridges, fix_command, promise_selection, recovery_checks, service_promise_checks,
+    diff_command, diff_public_surface, fix_bridges, fix_command, promise_selection, recovery_checks, service_promise_checks,
     strength_checks,
 )
 from cli_programs import captures, generic_imports, imported_constants, imports, observations
@@ -31,51 +31,56 @@ from cli_runner import runner
 from cli_serve import serve_command, service_commands, service_refusals
 
 
-def check(binary):
+CHECKS = {fn.__name__: fn for fn in (
+    guide_claims,
+    doc_commands,
+    fix_bridges,
+    file_tree_confinement,
+    binary_console_and_env_trace,
+    command_binary_stdin,
+    outbound_stream_confinement,
+    outbound_websocket,
+    structured_tasks,
+    service_commands,
+    service_refusals,
+    serve_command,
+    emit_command,
+    build_and_coverage,
+    install_command,
+    runner,
+    lower_source_fixtures,
+    anchors,
+    constants,
+    filenames,
+    observations,
+    captures,
+    imports,
+    generic_imports,
+    scalar_promises,
+    vacuous_promises,
+    promise_boundaries,
+    promise_deadlines,
+    promise_shrinking,
+    generic_promises,
+    fake_capability_promises,
+    hidden_promises,
+    composite_promises,
+    collection_promises,
+    composite_deadlines,
+    promise_selection,
+    recovery_checks,
+    service_promise_checks,
+    strength_checks,
+    mutants,
+    diff_command,
+    diff_public_surface,
+    imported_constants,
+    fix_command,
+)}
+
+
+def diagnostic_goldens_and_arguments(binary):
     driver = test_helper(binary, "test-cli")
-    guide_claims(binary)
-    doc_commands(binary)
-    fix_bridges(binary)
-    file_tree_confinement(binary)
-    binary_console_and_env_trace(binary)
-    command_binary_stdin(binary)
-    outbound_stream_confinement(binary)
-    outbound_websocket(binary)
-    structured_tasks(binary)
-    service_commands(binary)
-    service_refusals(binary)
-    serve_command(binary)
-    emit_command(binary)
-    build_and_coverage(binary)
-    install_command(binary)
-    runner(binary)
-    lower_source_fixtures(binary)
-    anchors(binary)
-    constants(binary)
-    filenames(binary)
-    observations(binary)
-    captures(binary)
-    imports(binary)
-    generic_imports(binary)
-    scalar_promises(binary)
-    vacuous_promises(binary)
-    promise_boundaries(binary)
-    promise_deadlines(binary)
-    promise_shrinking(binary)
-    generic_promises(binary)
-    fake_capability_promises(binary)
-    hidden_promises(binary)
-    composite_promises(binary)
-    collection_promises(binary)
-    composite_deadlines(binary)
-    promise_selection(binary)
-    recovery_checks(binary)
-    service_promise_checks(binary)
-    strength_checks(binary)
-    mutants(binary)
-    diff_command(binary)
-    imported_constants(binary)
-    fix_command(binary)
     items = records(run(driver, ["--fault-stack", "--json"], 1), "check")
     assert items[1]["code"] == "E1401" and items[-1]["dropped"] == 0
     assert items[1]["primary"]["file"] is None and items[1]["primary"]["file_bytes"] is None
@@ -169,7 +174,7 @@ def check(binary):
             '--upgrade-from and --emit=symbols cannot be combined: "--upgrade-from" "--emit=symbols"')
     mistake(["run", "--sandbox", "--json", "missing.bc"],
             'mo run --sandbox requires a source file, not .bc bytecode: "missing.bc"')
-    for flag in ("--state-dir", "--record", "--inspect-socket"):
+    for flag in ("--state-dir", "--record"):
         mistake(["run", "--sandbox", flag, "unused", good],
                 f'{flag} and --sandbox cannot be combined: "{flag}" "--sandbox"')
     mistake(["serve", good, "--port", "65536", "--data", "state"],
@@ -485,6 +490,24 @@ def check(binary):
     print(f"{binary}: CLI goldens, argument matrix and JSON validity passed")
 
 
+CHECKS["diagnostic_goldens_and_arguments"] = diagnostic_goldens_and_arguments
+
+
+def check(binary):
+    for step in CHECKS.values():
+        step(binary)
+
+
 if __name__ == "__main__":
-    for executable in sys.argv[1:]:
-        check(pathlib.Path(executable).resolve())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("executables", nargs="+")
+    parser.add_argument("--case", action="append", choices=tuple(CHECKS), default=[])
+    args = parser.parse_args()
+    for executable in args.executables:
+        binary = pathlib.Path(executable).resolve()
+        if args.case:
+            for name in args.case:
+                CHECKS[name](binary)
+                print(f"{binary}: {name} passed", flush=True)
+        else:
+            check(binary)

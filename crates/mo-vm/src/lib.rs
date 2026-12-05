@@ -1,7 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Safe Rust Mo bytecode interpreter, image initialization, call frames, and defect reporting.
-
 mod coverage;
 mod decode;
 #[cfg(test)]
@@ -35,7 +33,6 @@ use mo_heap::{Heap, HeapObj, Value};
 use mo_host::{HostContext, HostError};
 use mo_prim::PrimError;
 
-/// Matches C's `sizeof(struct mo_vm_frame)` on 64-bit platforms for `--max-stack` accounting.
 const FRAME_HEADER_BYTES: usize = 80;
 const CELL_AND_STATE_BYTES: usize = 17;
 
@@ -94,7 +91,6 @@ pub enum ControlledOutcome {
     Cancelled,
 }
 
-/// Execution trace counters and entered-function flags (`src/vm/vm.h:mo_vm_trace`).
 #[derive(Debug, Clone)]
 pub struct VmTrace {
     pub entered: Option<Vec<bool>>,
@@ -103,19 +99,15 @@ pub struct VmTrace {
     pub limit: u64,
 }
 
-/// Maximum completed calls recorded by a [`CallObserver`] (`MO_VM_OBSERVED_CALLS`).
 pub const VM_OBSERVED_CALLS: usize = 64;
-/// Maximum nested pending calls tracked by a [`CallObserver`] (`MO_VM_OBSERVED_PENDING`).
 pub const VM_OBSERVED_PENDING: usize = 16;
 
-/// One observed call's arguments and return value (`src/vm/vm.h:mo_observed_call`).
 #[derive(Clone)]
 pub struct ObservedCall {
     pub arguments: Vec<Value>,
     pub result: Value,
 }
 
-/// Records completed nested calls to `target` (`src/vm/vm.h:mo_call_observer`).
 pub struct CallObserver {
     pub target: u32,
     pub calls: Vec<ObservedCall>,
@@ -123,7 +115,6 @@ pub struct CallObserver {
 }
 
 impl CallObserver {
-    /// Creates an empty observer watching calls to `target`.
     #[must_use]
     pub fn new(target: u32) -> Self {
         Self {
@@ -133,7 +124,6 @@ impl CallObserver {
         }
     }
 
-    /// Clears all pending and recorded calls.
     pub fn clear(&mut self) {
         self.pending.clear();
         self.calls.clear();
@@ -227,7 +217,6 @@ impl Image {
             .map_err(|boxed| Box::new((boxed.0, boxed.2)))
     }
 
-    /// Initializes the image while capping total init instructions to `max_steps`.
     pub fn init_bounded(
         file: BytecodeFile,
         limits: Limits,
@@ -237,9 +226,6 @@ impl Image {
             .map_err(|boxed| Box::new((boxed.0, boxed.2)))
     }
 
-    /// Initializes the image while capping total init instructions to `max_steps`,
-    /// preserving whether an initialization error was `Outcome::Failed` (`true`) or
-    /// `Outcome::Stopped` (`false`).
     pub fn init_bounded_detailed(
         file: BytecodeFile,
         limits: Limits,
@@ -248,8 +234,6 @@ impl Image {
         Self::init_with_budget(file, limits, Some(max_steps), None)
     }
 
-    /// Initializes the image with an attached [`VmTrace`] shared by all processes and simulations
-    /// run against this image (`src/vm/image.c:mo_image_init_traced`).
     pub fn init_traced(
         file: BytecodeFile,
         limits: Limits,
@@ -259,7 +243,6 @@ impl Image {
             .map_err(|boxed| Box::new((boxed.0, boxed.2)))
     }
 
-    /// Configures the attached image trace before running a gated check.
     pub fn set_trace_check(&self, limit: u64, clear_entered: bool) {
         if let Some(ref cell) = self.trace {
             let mut tr = cell.borrow_mut();
@@ -283,13 +266,11 @@ impl Image {
         trace.get_mut().coverage = Some(collector);
     }
 
-    /// Returns the number of VM steps recorded in the image trace, or 0 if untraced.
     #[must_use]
     pub fn trace_steps(&self) -> u64 {
         self.trace.as_ref().map_or(0, |c| c.borrow().steps)
     }
 
-    /// Clones the entered-function flags recorded in the image trace, if enabled.
     #[must_use]
     pub fn trace_entered(&self) -> Option<Vec<bool>> {
         self.trace.as_ref().and_then(|c| c.borrow().entered.clone())
@@ -303,7 +284,6 @@ impl Image {
     ) -> Result<Self, Box<(BytecodeFile, bool, Defect)>> {
         let image_heap = Heap::new(limits.heap_size);
 
-        // Pre-allocate immortal captureless closures for every 0-capture closure layout.
         let mut captureless_closures = HashMap::new();
         for (idx, layout) in file.types.layouts.iter().enumerate() {
             if layout.kind == LayoutKind::Closure && layout.fields.is_empty() {
@@ -319,7 +299,6 @@ impl Image {
             }
         }
 
-        // Materialize and immortalize all constants.
         let mut constants = Vec::with_capacity(file.constants.len());
         for c in &file.constants {
             let kind = file.types.get(c.ty).kind;
@@ -407,7 +386,6 @@ impl Image {
             trace: trace.map(RefCell::new),
         };
 
-        // Run init functions in order using the image's own heap.
         let init_fns: Vec<u32> = image.file.init.clone();
         for fn_idx in init_fns {
             let outcome = run_init_function(&mut image, limits, fn_idx, &mut budget);
@@ -425,13 +403,11 @@ impl Image {
         &self.file
     }
 
-    /// Returns the initialized global constant value at `idx`, if set (`src/vm/vm.h:mo_image_global`).
     #[must_use]
     pub fn global(&self, idx: u32) -> Option<Value> {
         self.globals.get(idx as usize).and_then(Option::clone)
     }
 
-    /// Finds `<module0>.main.entry`, matching `src/tools/run.c`.
     pub fn find_main_entry(&self) -> Option<u32> {
         if self.file.modules.is_empty() {
             return None;
@@ -447,7 +423,6 @@ impl Image {
         None
     }
 
-    /// Returns all `MO_FUNCTION_TEST` and `MO_FUNCTION_EXAMPLE` functions in declaration order.
     pub fn test_and_example_functions(&self) -> Vec<u32> {
         self.file
             .functions
@@ -459,14 +434,10 @@ impl Image {
             .collect()
     }
 
-    /// Returns all promise anchor functions (`allows`/`forbids`), covering both function-level
-    /// `FunctionKind::Anchor` entries and service-level `.service.promise.<N>.<allows|forbids>.<M>`
-    /// functions, matching `src/tools/run.c:mo_check_anchors`.
     pub fn anchor_functions(&self) -> Vec<(u32, AnchorExpectation)> {
         Self::anchor_functions_in_file(&self.file)
     }
 
-    /// Inspects a loaded `BytecodeFile` for promise anchor functions without running global init.
     pub fn anchor_functions_in_file(file: &BytecodeFile) -> Vec<(u32, AnchorExpectation)> {
         let mut out = Vec::new();
         for (i, f) in file.functions.iter().enumerate() {
@@ -602,48 +573,40 @@ impl<'a> Process<'a> {
         }
     }
 
-    /// Returns the process heap for constructing argument values.
     #[must_use]
     pub fn heap(&self) -> &Heap {
         &self.heap
     }
 
-    /// Returns the immutable host context for capability authorization checks.
     #[must_use]
     pub fn host(&self) -> &HostContext {
         &self.host
     }
 
-    /// Returns the mutable host context for constructing fake capabilities.
     pub fn host_mut(&mut self) -> &mut HostContext {
         &mut self.host
     }
 
-    /// Returns the initialized bytecode image bound to this process.
     #[must_use]
     pub fn image(&self) -> &'a Image {
         self.image
     }
 
-    /// Returns the configured execution limits for this process.
     #[must_use]
     pub fn limits(&self) -> Limits {
         self.limits
     }
 
-    /// Returns currently allocated heap bytes for this process.
     #[must_use]
     pub fn memory_used(&self) -> usize {
         self.heap.budget().used()
     }
 
-    /// Returns peak allocated heap bytes for this process.
     #[must_use]
     pub fn memory_peak(&self) -> usize {
         self.heap.budget().peak()
     }
 
-    /// Executes `fn_idx` with at most `max_steps` instructions and returns `(outcome, steps_used)`.
     pub fn call_with_budget(
         &mut self,
         fn_idx: u32,
@@ -661,12 +624,10 @@ impl<'a> Process<'a> {
         self.call_main_inner(main_fn, Some(max_steps))
     }
 
-    /// Creates a live actor capability value on this process's heap for `service_idx`.
     pub fn make_live_actor(&self, ty: u32, service_idx: u32) -> Result<Value, String> {
         simulation::make_live_actor_capability(self.image, &self.heap, ty, service_idx)
     }
 
-    /// Creates a shared multi-worker live actor capability handle backed by `runtime`.
     pub fn make_shared_live_actor(
         &self,
         ty: u32,
@@ -676,7 +637,6 @@ impl<'a> Process<'a> {
         simulation::make_shared_live_actor_capability(&self.heap, ty, service_idx, runtime)
     }
 
-    /// Creates an external live actor capability handle backed by `backend` (such as `ServiceLoop`).
     pub fn make_external_actor(
         &self,
         ty: u32,
@@ -686,7 +646,6 @@ impl<'a> Process<'a> {
         simulation::make_external_actor_capability(&self.heap, ty, service_idx, backend)
     }
 
-    /// Creates a real host capability value on this process's heap for type `ty`.
     pub fn make_real_capability(&mut self, ty: u32) -> Result<Value, mo_host::HostError> {
         self.host
             .make_real_capability(&self.heap, &self.image.file.types, ty)
@@ -778,7 +737,6 @@ impl<'a> Process<'a> {
         }
     }
 
-    /// Executes `main` and reports the number of VM instructions used.
     pub fn call_main_counted(&mut self, main_fn: u32, max_steps: Option<u64>) -> (Outcome, u64) {
         match self.main_entry_args(main_fn) {
             Ok(args) => self.call_inner_counted(main_fn, args, max_steps),
@@ -790,12 +748,10 @@ impl<'a> Process<'a> {
         self.call_inner(fn_idx, args, None)
     }
 
-    /// Executes `fn_idx` with at most `max_steps` VM instructions.
     pub fn call_bounded(&mut self, fn_idx: u32, args: Vec<Value>, max_steps: u64) -> Outcome {
         self.call_inner(fn_idx, args, Some(max_steps))
     }
 
-    /// Executes `fn_idx` with optional cooperative cancellation and call observation.
     pub fn call_controlled(
         &mut self,
         fn_idx: u32,
@@ -948,11 +904,6 @@ impl<'a> Process<'a> {
         (outcome, if work_remaining.is_some() { steps } else { 0 })
     }
 
-    /// Executes `fn_idx`, pausing before the instruction at `pause_at` when given.
-    ///
-    /// Returns the outcome, instructions executed, the mid-execution snapshot captured at
-    /// the pause point (or the finished-state snapshot when execution ended first), and the
-    /// structured inspection of `inspect_target` when requested.
     pub fn call_to_step(
         &mut self,
         fn_idx: u32,
@@ -1893,7 +1844,6 @@ impl ExecCtx<'_, '_, '_> {
                     let callee_regs = callee.register_types.len();
                     let new_frame_bytes = frame_size_bytes(callee_regs);
 
-                    // Check --max-depth and --max-stack before transferring ownership.
                     let depth = self.stack.frames.len();
                     let new_depth = if tail { depth } else { depth + 1 };
                     if (new_depth as u32) > self.limits.call_depth {
@@ -1918,8 +1868,6 @@ impl ExecCtx<'_, '_, '_> {
                         );
                     }
 
-                    // Read all arguments before consuming any owned register so a register
-                    // passed both borrowed and owned in the same call remains readable.
                     let arg_regs =
                         &a[if tail { 1 } else { 2 }..if tail { 1 } else { 2 } + var_count];
                     self.stack.scratch_args.clear();
@@ -2191,8 +2139,6 @@ impl ExecCtx<'_, '_, '_> {
                     self.write_reg(a[0] as usize, val, false);
                 }
                 Opcode::SetField => {
-                    // Check COW heap headroom before consuming operands so OOM preserves
-                    // pre-instruction register state for defect reporting.
                     let needs_copy = {
                         let r = self.read_reg(a[1] as usize).as_heap_ref();
                         if r.can_mutate_in_place() {
@@ -2283,9 +2229,6 @@ impl ExecCtx<'_, '_, '_> {
                     let sig_ty = a[2];
                     let modes = prim.info().params.as_bytes();
                     let arg_regs = &a[3..3 + var_count];
-                    // Read borrowed arguments first, then temporarily take owned register
-                    // values without changing register states until the call succeeds so
-                    // failing primitives still expose their owned variables in defects.
                     self.stack.scratch_args.clear();
                     self.stack.scratch_args.resize(var_count, Value::Unit);
                     let types = &self.file.types;
@@ -2533,7 +2476,6 @@ impl ExecCtx<'_, '_, '_> {
     }
 }
 
-/// Returns whether service descriptor `svc_idx` is a live actor (`_MO_ACTOR` or `_MO_DURABLE_ACTOR`).
 #[must_use]
 pub fn is_actor_service(file: &BytecodeFile, svc_idx: usize) -> bool {
     file.services.get(svc_idx).is_some_and(|svc| {
@@ -2544,7 +2486,6 @@ pub fn is_actor_service(file: &BytecodeFile, svc_idx: usize) -> bool {
     })
 }
 
-/// Returns whether service descriptor `svc_idx` is a durable live actor (`_MO_DURABLE_ACTOR`).
 #[must_use]
 pub fn is_durable_actor_service(file: &BytecodeFile, svc_idx: usize) -> bool {
     file.services
@@ -2552,7 +2493,6 @@ pub fn is_durable_actor_service(file: &BytecodeFile, svc_idx: usize) -> bool {
         .is_some_and(|svc| file.string(svc.token_env) == "_MO_DURABLE_ACTOR")
 }
 
-/// Resolves an actor parameter of `main` (`%actor.<Module>`) to its actor service index.
 #[must_use]
 pub fn find_actor_service_for_param(
     file: &BytecodeFile,
@@ -2562,8 +2502,6 @@ pub fn find_actor_service_for_param(
     simulation::find_actor_service_for_param(file, main_fn, param_idx)
 }
 
-/// Formats a runtime defect report without the leading `"bug: "` prefix, matching
-/// `src/vm/defect.c:mo_render_defect`.
 #[must_use]
 pub fn render_defect_raw(file: &BytecodeFile, defect: &Defect) -> String {
     let mut out = String::new();
@@ -2608,7 +2546,6 @@ pub fn render_defect_raw(file: &BytecodeFile, defect: &Defect) -> String {
     out
 }
 
-/// Formats a runtime defect report matching `src/vm/defect.c` + `src/tools/render.c:mo_write_defect`.
 #[must_use]
 pub fn render_defect(file: &BytecodeFile, defect: &Defect) -> String {
     let mut out = String::from("bug: ");
@@ -2796,9 +2733,9 @@ mod tests {
     fn synthetic_file(functions: Vec<FunctionDef>, constants: Vec<ConstantDef>) -> BytecodeFile {
         let types = TypeTable::finish(
             vec![
-                base_type(TypeKind::Int),  // 0
-                base_type(TypeKind::Bool), // 1
-                base_type(TypeKind::Text), // 2
+                base_type(TypeKind::Int),
+                base_type(TypeKind::Bool),
+                base_type(TypeKind::Text),
             ],
             Vec::new(),
         )
@@ -2926,24 +2863,14 @@ mod tests {
 
     #[test]
     fn tail_recursion_runs_in_constant_stack_depth() {
-        // fn countdown(n: Int, acc: Int) -> Int:
-        //   if n == 0 { acc } else { tail_call countdown(n - 1, acc + 1) }
         let mut code = Vec::new();
-        // pc=0: const r2 = 0 (const 0)
         code.extend(insn(Opcode::Const, 0, &[2, 0]));
-        // pc=3: eq_int r3 = r0 == r2
         code.extend(insn(Opcode::EqInt, 0, &[3, 0, 2]));
-        // pc=7: branch r3 ? 11 : 13
         code.extend(insn(Opcode::Branch, 0, &[3, 11, 13]));
-        // pc=11: ret r1
         code.extend(insn(Opcode::Ret, 0, &[1]));
-        // pc=13: const r4 = 1 (const 1)
         code.extend(insn(Opcode::Const, 0, &[4, 1]));
-        // pc=16: sub_int r5 = r0 - r4
         code.extend(insn(Opcode::SubInt, 0, &[5, 0, 4]));
-        // pc=20: add_int r6 = r1 + r4
         code.extend(insn(Opcode::AddInt, 0, &[6, 1, 4]));
-        // pc=24: tail_call fn0(r5, r6)
         code.extend(insn(Opcode::TailCall, 2, &[0, 5, 6]));
 
         let func = FunctionDef {
@@ -2992,7 +2919,6 @@ mod tests {
 
     #[test]
     fn non_tail_recursion_hits_max_depth_limit() {
-        // fn recurse(n: Int) -> Int: call recurse(n)
         let mut code = Vec::new();
         code.extend(insn(Opcode::Call, 1, &[1, 0, 0]));
         code.extend(insn(Opcode::Ret, 0, &[1]));
@@ -3033,7 +2959,6 @@ mod tests {
     fn vm_reset_reuse_and_set_field_unique_vs_shared() {
         use mo_bytecode::{LayoutDef, TypeField};
 
-        // Types: 0=Int, 1=Record Pair(a: Int, b: Int) with layout 0.
         let types = TypeTable::finish(
             vec![
                 base_type(TypeKind::Int),
@@ -3072,11 +2997,6 @@ mod tests {
         )
         .unwrap();
 
-        // fn reuse_pair(r0: Pair owned, r1: Int) -> Pair
-        //   r2 = reset r0
-        //   r3 = reuse r2, layout 0, (r1, r1)
-        //   r4 = set_field r3, field 1, r1
-        //   ret r4
         let mut code = Vec::new();
         code.extend(insn(Opcode::Reset, 0, &[2, 0]));
         code.extend(insn(Opcode::Reuse, 2, &[3, 2, 0, 1, 1]));
@@ -3144,7 +3064,6 @@ mod tests {
         let image = Image::init(file, limits).unwrap();
         let mut proc = Process::new(&image, limits, HostContext::stdio(Vec::new(), Vec::new()));
 
-        // Unique input: RESET+REUSE+SET_FIELD reuses the exact same heap node in place.
         let p_unique = proc
             .heap
             .construct(&image.file().types, 0, vec![Value::Int(1), Value::Int(2)])
@@ -3160,7 +3079,6 @@ mod tests {
         assert_eq!(proc.heap.extract_field(&out_unique, 0).as_int(), 99);
         assert_eq!(proc.heap.extract_field(&out_unique, 1).as_int(), 99);
 
-        // Shared input: RESET gets empty token, REUSE allocates a new Pair, original untouched.
         let p_shared = proc
             .heap
             .construct(&image.file().types, 0, vec![Value::Int(7), Value::Int(8)])
@@ -3181,18 +3099,12 @@ mod tests {
     fn defect_report_uses_registers_readable_and_omits_moved_or_dropped_regs() {
         use mo_bytecode::RegisterName;
 
-        // fn stop_test(r0: Text owned, r1: Int) -> Int
-        //   r2 = move r0          // r0 is now Moved (unreadable), r2 is Owned (readable)
-        //   r3 = const 0 ("boom") // r3 is Borrowed (readable)
-        //   r4 = move r2          // r2 is now Moved, r4 is Owned
-        //   drop r4               // r4 is now Dropped (unreadable)
-        //   stop r3               // only r1 (Int) and r3 ("boom") are readable!
         let mut code = Vec::new();
-        code.extend(insn(Opcode::Move, 0, &[2, 0])); // pc=0..3
-        code.extend(insn(Opcode::Const, 0, &[3, 0])); // pc=3..6
-        code.extend(insn(Opcode::Move, 0, &[4, 2])); // pc=6..9
-        code.extend(insn(Opcode::Drop, 0, &[4])); // pc=9..11
-        code.extend(insn(Opcode::Stop, 0, &[3])); // pc=11..13
+        code.extend(insn(Opcode::Move, 0, &[2, 0]));
+        code.extend(insn(Opcode::Const, 0, &[3, 0]));
+        code.extend(insn(Opcode::Move, 0, &[4, 2]));
+        code.extend(insn(Opcode::Drop, 0, &[4]));
+        code.extend(insn(Opcode::Stop, 0, &[3]));
 
         let code_end = code.len() as u32;
         let func = FunctionDef {
@@ -3229,31 +3141,30 @@ mod tests {
         file.debug[0].names = vec![
             RegisterName {
                 reg: 0,
-                name: 3, // moved_in
+                name: 3,
                 code_start: 0,
                 code_end,
             },
             RegisterName {
                 reg: 1,
-                name: 4, // live_int
+                name: 4,
                 code_start: 0,
                 code_end,
             },
             RegisterName {
                 reg: 4,
-                name: 5, // dropped_tmp
+                name: 5,
                 code_start: 0,
                 code_end,
             },
             RegisterName {
                 reg: 3,
-                name: 6, // msg
+                name: 6,
                 code_start: 0,
                 code_end,
             },
         ];
 
-        // Confirm direct registers_readable replay agrees with defect reporting.
         let readable = file.registers_readable(0, 11).unwrap();
         assert_eq!(readable, vec![false, true, false, true, false]);
 

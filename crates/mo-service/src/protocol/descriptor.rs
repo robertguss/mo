@@ -1,6 +1,3 @@
-//! Builds the `McpType.Service` descriptor value inside the protocol heap from a compiled
-//! service's bytecode metadata (`src/tools/protocol-descriptor.c` parity).
-
 use std::collections::VecDeque;
 
 use mo_bytecode::types::TypeTable;
@@ -11,11 +8,8 @@ use mo_heap::{Heap, Value};
 
 use super::{Pf, ProtocolFunctions};
 
-/// Constructed `McpType.Service` descriptor value and its protocol type index.
 pub struct ProtocolDescriptor {
-    /// Protocol type index for `McpType.Service`.
     pub ty: u32,
-    /// Constructed value living on the protocol heap.
     pub value: Value,
 }
 
@@ -255,8 +249,6 @@ impl<'a> Builder<'a> {
     }
 }
 
-/// Builds a `McpType.Service` descriptor on `heap` for `service_idx` of `source`
-/// (`mo_protocol_descriptor`).
 #[must_use]
 pub fn build_descriptor(
     protocol_file: &BytecodeFile,

@@ -1,6 +1,3 @@
-//! Function promise eligibility preflight, vacuity analysis, randomized+boundary testing,
-//! example harvesting, and shrinking (`src/tools/promises.{h,c}`).
-
 use std::cell::RefCell;
 use std::io::Write;
 use std::rc::Rc;
@@ -93,7 +90,6 @@ impl<'a> Eligibility<'a> {
     }
 
     fn push_fields(&mut self, program: &CheckedProgram, sym: SymRef) -> bool {
-        // Match C's work accounting on data lookup, then push all field types.
         if !self.work() {
             return false;
         }
@@ -280,7 +276,6 @@ fn input_supported(
                     "Text",
                     "Bytes",
                     "BigInt",
-                    // Capabilities, as generated fakes.
                     "Console",
                     "Files",
                     "ReadFiles",
@@ -347,8 +342,6 @@ fn input_supported(
     true
 }
 
-/// Verifies every selected concrete function promise has supported input types
-/// (`src/tools/promises.c:mo_promises_supported`).
 #[must_use]
 pub fn promises_supported(
     program: &CheckedProgram,
@@ -436,7 +429,6 @@ pub fn promises_supported(
     true
 }
 
-/// Static vacuity analysis plan for a function or service promise (`struct mo_promise_vacuity`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PromiseVacuity {
     pub tautology_line: u32,
@@ -601,8 +593,6 @@ fn constant_bool_expr(
     None
 }
 
-/// Computes static tautology and `implies` vacuity requirements for a promise spec
-/// (`src/tools/promises.c:mo_promise_vacuity_plan`).
 #[must_use]
 pub fn promise_vacuity_plan(program: &CheckedProgram, spec: &CheckedSpec) -> PromiseVacuity {
     let mut plan = PromiseVacuity::default();
@@ -621,8 +611,6 @@ pub fn promise_vacuity_plan(program: &CheckedProgram, spec: &CheckedSpec) -> Pro
     plan
 }
 
-/// Returns the 1-based condition index of the first `implies` premise never exercised
-/// (`src/tools/promises.c:mo_vacuity_missing_line`).
 #[must_use]
 pub fn vacuity_missing_line(required: u64, seen: u64) -> u32 {
     let missing = required & !seen;
@@ -962,7 +950,6 @@ fn write_result(
     false
 }
 
-/// Runs one function promise observation (`src/tools/promises.c:mo_test_promise`).
 #[must_use]
 #[expect(
     clippy::too_many_arguments,

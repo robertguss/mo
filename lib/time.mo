@@ -1,7 +1,3 @@
-## Time and Duration of reference sections 3.9 and 14, and Clock's fixed fake. Every operation is
-## an instruction or a C primitive: Mo code can neither build a Time from its parts nor read them,
-## and the VM writes the same text forms inside other values. These tests pin what the reference
-## says each one does.
 module Time
 expose unix_millis,
 unix_seconds,

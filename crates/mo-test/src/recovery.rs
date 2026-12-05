@@ -1,5 +1,3 @@
-//! Service recovery sequence search, replay, and shrinking (`src/tools/recovery.{h,c}`).
-
 use mo_bytecode::types::TypeTable;
 use mo_bytecode::{BytecodeFile, CaseShape, NO_INDEX, ServiceTool, TypeKind};
 use mo_def::limits::{
@@ -17,17 +15,13 @@ use mo_vm::{Image, Limits, Outcome, Process};
 
 use crate::inputs::{InputLimits, InputResult, InputShrinker, Inputs, input_random};
 
-/// Every recovery sequence starts at `2026-01-01T00:00:00Z`.
 pub const RECOVERY_EPOCH: i64 = 1_767_225_600_000_000;
-/// Suffix appended to module names for recovery observations.
 pub const RECOVERY_SUFFIX: &str = ".service.recovery";
-/// Public fixed SipHash-1-3 key for deterministic recovery sequence seeding.
 const RECOVERY_KEY: [u64; 2] = [0x6d6f_2d72_6563_6f76, 0x6572_792d_6368_6563];
 const RANDOM_INPUTS: u64 = 256;
 const ARGUMENT_TRIES: u32 = 16;
 const SECOND_US: i64 = 1_000_000;
 
-/// Kind of step in a recovery sequence (`enum mo_recovery_step_kind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryStepKind {
     Send,
@@ -36,7 +30,6 @@ pub enum RecoveryStepKind {
     Restart,
 }
 
-/// Supervisor intervention observed on a `Send` step (`enum mo_recovery_supervisor`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoverySupervisor {
     None,
@@ -44,7 +37,6 @@ pub enum RecoverySupervisor {
     Stopped,
 }
 
-/// One step in a recovery sequence (`struct mo_recovery_step`).
 #[derive(Clone)]
 pub struct RecoveryStep {
     pub kind: RecoveryStepKind,
@@ -80,13 +72,11 @@ impl RecoveryStep {
     }
 }
 
-/// A sequence of recovery steps (`struct mo_recovery_sequence`).
 #[derive(Clone, Default)]
 pub struct RecoverySequence {
     pub steps: Vec<RecoveryStep>,
 }
 
-/// Outcome of a recovery search or replay (`enum mo_recovery_outcome`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryOutcome {
     Passed,
@@ -97,7 +87,6 @@ pub enum RecoveryOutcome {
     Unavailable,
 }
 
-/// Comparison result after restart (`enum mo_recovery_compared`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryCompared {
     Equal,
@@ -105,7 +94,6 @@ pub enum RecoveryCompared {
     Unreadable,
 }
 
-/// Service failure details captured during simulation (`struct mo_recovery_failure`).
 #[derive(Debug, Clone)]
 pub struct RecoveryFailure {
     pub status: ServiceStatus,
@@ -129,7 +117,6 @@ impl Default for RecoveryFailure {
     }
 }
 
-/// Counters accumulated across recovery sequences (`struct mo_recovery_counts`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RecoveryCounts {
     pub sequences: u64,
@@ -139,7 +126,6 @@ pub struct RecoveryCounts {
     pub snapshots: u64,
 }
 
-/// Service promise judge verdict (`struct mo_recovery_verdict`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecoveryVerdict {
     pub check: u32,
@@ -155,7 +141,6 @@ impl Default for RecoveryVerdict {
     }
 }
 
-/// Result of one recovery search or replay (`struct mo_recovery_result`).
 #[derive(Clone)]
 pub struct RecoveryResult {
     pub outcome: RecoveryOutcome,
@@ -189,7 +174,6 @@ impl Default for RecoveryResult {
     }
 }
 
-/// Observation handed to recovery hooks after each step (`struct mo_recovery_observation`).
 pub struct RecoveryObservation<'a> {
     pub ordinal: u64,
     pub index: u32,
@@ -200,7 +184,6 @@ pub struct RecoveryObservation<'a> {
     pub after: Option<&'a [u8]>,
 }
 
-/// Hooks called during recovery search/replay (`struct mo_recovery_hooks`).
 pub trait RecoveryHooks {
     fn observe(&mut self, _obs: &RecoveryObservation<'_>) {}
     fn check(&mut self, _obs: &RecoveryObservation<'_>) -> RecoveryVerdict {
@@ -218,7 +201,6 @@ struct PoolEntry {
     value: Value,
 }
 
-/// Deterministic service recovery checker (`struct mo_recovery`).
 pub struct Recovery<'a> {
     image: &'a Image,
     index: u32,
@@ -235,7 +217,6 @@ pub struct Recovery<'a> {
 }
 
 impl<'a> Recovery<'a> {
-    /// Creates a new recovery checker for service `index` (`mo_recovery_new`).
     pub fn new(image: &'a Image, index: u32, limits: Limits) -> Result<Self, InputResult> {
         let file = image.file();
         let service = &file.services[index as usize];
@@ -329,7 +310,6 @@ impl<'a> Recovery<'a> {
         &self.image.file().types
     }
 
-    /// Extracts the visible reply value and its type from a `SimulationReply` (`mo_recovery_reply`).
     #[must_use]
     pub fn extract_reply(
         &self,
@@ -518,7 +498,6 @@ impl<'a> Recovery<'a> {
         by
     }
 
-    /// Searches up to `sequences` random sequences starting from `first` (`mo_recovery_search`).
     pub fn search<'h>(
         &mut self,
         first: u64,
@@ -551,7 +530,6 @@ impl<'a> Recovery<'a> {
         out
     }
 
-    /// Replays a fixed sequence against a fresh simulation (`mo_recovery_replay`).
     pub fn replay<'h>(
         &mut self,
         sequence: &mut RecoverySequence,
@@ -594,7 +572,6 @@ impl<'a> Recovery<'a> {
         out
     }
 
-    /// Shrinks a failing sequence in place (`mo_recovery_shrink`).
     pub fn shrink<'h>(
         &mut self,
         sequence: &mut RecoverySequence,

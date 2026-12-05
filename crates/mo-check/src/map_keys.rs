@@ -1,13 +1,5 @@
-//! Literal map-key canonicalization (`src/check/map_keys.c` parity).
-//!
-//! Normalizes numeric literals (decimal, hex, binary, with underscores, arbitrary `BigInt`
-//! magnitudes, unary `-`, and fractional zeroes), text/triple-text literals (escapes and
-//! closing-quote indentation stripping), char literals, and bool literals into canonical
-//! byte strings for duplicate literal map-key detection (`E0098`).
-
 use mo_syntax::{NodeId, SyntaxKind, SyntaxTree, TokenKind};
 
-/// Category of a normalized literal map key (`enum mo_map_key_category`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MapKeyCategory {
     None = 0,
@@ -17,7 +9,6 @@ pub enum MapKeyCategory {
     Bool = 4,
 }
 
-/// Canonicalized literal map key (`struct mo_map_literal_key`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MapLiteralKey {
     pub bytes: Vec<u8>,
@@ -40,7 +31,6 @@ impl MapLiteralKey {
         !matches!(self.category, MapKeyCategory::None)
     }
 
-    /// Canonical comparison order matching `infer-terms.c:compare_map_keys`.
     #[must_use]
     pub fn cmp_canonical(&self, other: &Self) -> std::cmp::Ordering {
         self.category
@@ -51,11 +41,8 @@ impl MapLiteralKey {
     }
 }
 
-/// Budget callbacks used by [`canonicalize_map_literal_key`].
 pub trait MapKeyBudget {
-    /// Charges `amount` work units; returns `false` if work budget is exhausted.
     fn charge_work(&mut self, amount: usize) -> bool;
-    /// Charges `bytes` arena allocation; returns `false` if arena budget is exhausted.
     fn charge_bytes(&mut self, bytes: usize) -> bool;
 }
 
@@ -299,10 +286,6 @@ fn canonicalize_decoded(
     })
 }
 
-/// Canonicalizes `node` if it is a compile-time literal map key (`mo_map_literal_key`).
-///
-/// Returns `None` if `budget` is exhausted; returns `Some(MapLiteralKey::none())` when `node`
-/// is not a literal key.
 #[must_use]
 pub fn canonicalize_map_literal_key(
     budget: &mut impl MapKeyBudget,

@@ -1,5 +1,3 @@
-//! Surface lexer matching `src/syntax/lexer.c` byte-for-byte.
-
 use mo_base::utf8::decode_scalar;
 use mo_base::{DiagBag, Diagnostic, Edit, Fix, SourceFile, Span};
 use mo_def::ErrorCode;
@@ -7,7 +5,6 @@ use mo_def::limits::{MO_LIMIT_INTERPOLATION_DEPTH, MO_LIMIT_LINE_LENGTH};
 
 use crate::ast::{COMMENT_ARENA_COST, CommentAnchor, NodeId, SyntaxComment, SyntaxTree, TokenKind};
 
-/// One lexed token with half-open byte span and 1-based starting line/column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Token {
     pub kind: TokenKind,
@@ -28,7 +25,6 @@ impl Token {
     }
 }
 
-/// Comment recorded during lexing prior to AST attachment (`struct mo_comment_storage`).
 #[derive(Debug, Clone)]
 pub(crate) struct RawComment {
     pub comment: SyntaxComment,
@@ -80,12 +76,10 @@ const KEYWORDS: &[(&str, TokenKind)] = &[
     ("where", TokenKind::Where),
     ("with", TokenKind::With),
     ("end", TokenKind::End),
-    ("service", TokenKind::Service),
     ("api", TokenKind::Api),
     ("actor", TokenKind::Actor),
 ];
 
-/// Decodes one valid UTF-8 scalar at the start of `bytes`, matching `mo_syntax_decode`.
 #[must_use]
 pub(crate) fn decode_utf8(bytes: &[u8]) -> Option<(u32, u32)> {
     let (ch, width) = decode_scalar(bytes);
@@ -180,7 +174,6 @@ const fn continues(token: TokenKind, before: bool) -> bool {
         | TokenKind::Test
         | TokenKind::Assert
         | TokenKind::End
-        | TokenKind::Service
         | TokenKind::Api
         | TokenKind::Actor
         | TokenKind::Colon => false,
@@ -213,7 +206,6 @@ fn starts_type_after_bracket(bytes: &[u8], mut pos: usize) -> bool {
     false
 }
 
-/// Lexer state (`struct mo_lex`).
 pub(crate) struct Lexer<'a> {
     pub(crate) tolerant: bool,
     pub source: &'a SourceFile,
@@ -1496,7 +1488,6 @@ impl<'a> Lexer<'a> {
             };
         }
 
-        // Lambda parameters cannot nest: only names, _ and commas are allowed.
         self.lambda_close = token.kind == TokenKind::RParen && self.lambda_parameters;
         self.lambda_parameters = (token.kind == TokenKind::LParen && self.last == TokenKind::Fn)
             || (self.lambda_parameters

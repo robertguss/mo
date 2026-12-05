@@ -1,5 +1,3 @@
-//! SipHash-1-3 and iterative structural value hashing (`src/heap/generic.c` parity).
-
 use mo_bytecode::types::TypeTable;
 use mo_bytecode::{ABILITY_HASH, CaseShape, TypeKind};
 
@@ -157,7 +155,6 @@ pub fn value_hash(types: &TypeTable, key: [u64; 2], ty: u32, value: &Value) -> O
             ) {
                 return None;
             }
-            // Check hash cache for heap-backed compound objects.
             let cache_ref = match (&f.value, kind) {
                 (Value::Ref(r), _) => Some(r.clone()),
                 (Value::ChoiceRef { tag, payload }, TypeKind::Choice)

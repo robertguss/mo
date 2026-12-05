@@ -339,12 +339,9 @@ static MO_MUST_USE bool check(struct lexer *lx, const struct node *n, struct mo_
     case K_FILE:
     case K_MODULE:
     case K_CASE_DECL:
-    case K_SERVICE:
     case K_ACTOR:
     case K_SERVICE_STATE:
-    case K_SERVICE_TOOLS:
     case K_SERVICE_EVERY:
-    case K_SERVICE_TOKEN:
     case K_API:
     case K_API_JOB:
     case K_API_SCOPE:

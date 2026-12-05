@@ -1,7 +1,3 @@
-//! Offline failure replay (`mo replay`) and pure state/failure queries (`mo query`)
-//! (`src/tools/offline.c`, `src/tools/upgrade-bundle.c:mo_upgrade_replay_set`, and
-//! `src/vm/offline.c` parity).
-
 use std::fmt::Write as _;
 use std::io::Write;
 use std::path::Path;
@@ -58,65 +54,37 @@ const UNICODE_METRICS: DisplayMetrics = DisplayMetrics {
 
 const MEMORY_NOTE: &str = "live heap occupants, such as arguments queued in the mailbox, are not reconstructed offline, so a memory failure that depended on them does not recur";
 
-/// Options for `mo replay`.
 pub struct ReplayOptions<'a> {
-    /// Optional source file path (`None` looks up retained program in `--data`).
     pub file: Option<&'a [u8]>,
-    /// Required failure id (`--failure`).
     pub failure_id: u64,
-    /// Optional data directory (`--data`).
     pub data_dir: Option<&'a Path>,
-    /// Optional durable actor selector (`--actor`).
     pub actor: Option<&'a str>,
-    /// Optional export artifact path (`--export`).
     pub artifact: Option<&'a Path>,
-    /// Optional revised source file path (`--fix`).
     pub revised: Option<&'a [u8]>,
-    /// Whether `--recover` was passed.
     pub recover: bool,
-    /// Whether `--json` was passed.
     pub json: bool,
-    /// Optional library directory (`--lib`).
     pub library: Option<&'a Path>,
-    /// CLI version string for NDJSON `version` record.
     pub version: &'a str,
-    /// 32-byte build runtime identity digest.
     pub build_digest: [u8; 32],
 }
 
-/// Options for `mo query`.
 pub struct QueryOptions<'a> {
-    /// Entry source file path (`FILE`).
     pub file: &'a [u8],
-    /// Query function name (`FUNCTION`, optionally module-qualified).
     pub function: &'a str,
-    /// Optional failure id (`--failure`, non-zero for failure query).
     pub failure_id: u64,
-    /// Optional data directory (`--data`).
     pub data_dir: Option<&'a Path>,
-    /// Optional durable actor selector (`--actor`).
     pub actor: Option<&'a str>,
-    /// Optional export artifact path (`--export`).
     pub artifact: Option<&'a Path>,
-    /// Optional live admin Unix socket (`--admin-socket`).
     pub admin_socket: Option<&'a Path>,
-    /// Whether `--recover` was passed.
     pub recover: bool,
-    /// Whether `--json` was passed.
     pub json: bool,
-    /// Optional library directory (`--lib`).
     pub library: Option<&'a Path>,
-    /// VM memory/stack/depth limits (`--max-heap`, `--max-stack`, `--max-depth`).
     pub limits: Limits,
-    /// Maximum VM instruction budget (`--max-work`).
     pub max_work: u64,
-    /// CLI version string for NDJSON `version` record.
     pub version: &'a str,
-    /// 32-byte build runtime identity digest.
     pub build_digest: [u8; 32],
 }
 
-/// Decoded offline input: either a failure record + pre-call state or a state export.
 struct OfflineInput {
     state: Vec<u8>,
     schema: [u8; 32],
@@ -128,7 +96,6 @@ struct OfflineInput {
     record: Option<FailureRecord>,
 }
 
-/// Executes a service handler offline exactly as `ServiceLoop` executes it (`src/vm/offline.c`).
 #[must_use]
 pub fn offline_call(
     image: &Image,
@@ -143,7 +110,6 @@ pub fn offline_call(
     let limits = Limits::default();
     let mut proc = Process::new(image, limits, HostContext::stdio(Vec::new(), Vec::new()));
 
-    // Validate arrival timestamp and decode pre-call state and arguments.
     if record.arrival < MO_TIME_MIN_US || record.arrival > MO_TIME_MAX_US {
         return refused_run("the recorded inputs could not be decoded");
     }
@@ -223,7 +189,6 @@ pub fn offline_call(
                 };
             }
 
-            // Updating tool returned Ok((next_state, reply)) or (next_state, reply).
             let rdef = file.types.get(reply_ty);
             let is_result = rdef.kind == TypeKind::Choice
                 && rdef
@@ -457,7 +422,6 @@ fn emit_diags_and_finish(
     1
 }
 
-/// Reads an export artifact file (`read_artifact` in `src/tools/offline.c`).
 fn read_artifact_input(path: &Path, wanted_failure: u64) -> Result<OfflineInput, OfflineRefusal> {
     let Some(bytes) = read_bounded_regular_file(path, MO_LIMIT_EXPORT_BYTES) else {
         let reason = match std::fs::metadata(path) {
@@ -527,7 +491,6 @@ fn read_artifact_input(path: &Path, wanted_failure: u64) -> Result<OfflineInput,
     })
 }
 
-/// Reads a failure pair from a stopped data folder (`read_folder` in `src/tools/offline.c`).
 fn read_folder_input(
     folder: &Path,
     actor: Option<&str>,
@@ -620,7 +583,6 @@ fn read_folder_input(
     })
 }
 
-/// Fetches a live state export from `--admin-socket` (`read_live` in `src/tools/offline.c`).
 #[cfg(unix)]
 fn read_live_input(
     socket: &Path,
@@ -897,8 +859,6 @@ fn load_replay_sources(
 ) -> Option<mo_check::ModuleSet> {
     let lib_mode = lib_mode_for(opts.library);
     if let Some(file_bytes) = opts.file {
-        // Compile via canonical bundle (matching `mo_upgrade_source_set`) so imported modules
-        // produce the exact same bytecode checksum as live `mo serve`!
         let mut tmp_sources = SourceMap::new();
         let (bundle_bytes, _) = bundle_from_path_opts(
             file_bytes,
@@ -925,8 +885,6 @@ fn load_replay_sources(
         return load_bundle_with_library(sources, &load_opts, diags);
     }
 
-    // No FILE: load retained program matching `(image, build, schema)` from `--data DIR`
-    // (`src/tools/upgrade-bundle.c:mo_upgrade_replay_set`).
     let folder = opts.data_dir?;
     let folder_str = folder.to_string_lossy();
     if folder_str.len() as u64 > MO_LIMIT_PATH_SIZE {
@@ -1215,7 +1173,6 @@ fn render_saved_json(saved: &[u8]) -> String {
     render_offline_value(saved).unwrap_or_else(|| "{\"value\":null,\"complete\":false}".to_string())
 }
 
-/// Executes `mo replay` (`src/tools/offline.c:replay` + `mo_offline_program`).
 pub fn run_replay(opts: &ReplayOptions<'_>, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
     let mut sources = SourceMap::new();
     let mut diags = DiagBag::new();
@@ -1647,7 +1604,6 @@ fn emit_query_stop(
     70
 }
 
-/// Executes `mo query` (`src/tools/offline.c:query` + `mo_offline_program`).
 pub fn run_query(opts: &QueryOptions<'_>, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
     let mut sources = SourceMap::new();
     let mut diags = DiagBag::new();
@@ -1692,8 +1648,6 @@ pub fn run_query(opts: &QueryOptions<'_>, output: &mut dyn Write, errors: &mut d
         QueryInput::Failure
     };
 
-    // A failure query reads its input & checks build & handler BEFORE `check_query_entry`;
-    // a state query runs `check_query_entry` BEFORE reading its input (`src/tools/offline.c:1130`).
     let mut prefetched_input: Option<OfflineInput> = None;
     let mut handler_fn_id: Option<CheckedFuncId> = None;
     if query_kind == QueryInput::Failure {

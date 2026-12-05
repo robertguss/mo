@@ -1,7 +1,3 @@
-//! `service` and `actor` block checking, handler & timer validation, bare-`State` rewrite
-//! fixes (`E0103`), hidden-type checks (`E0106`), and query/migration entry helpers
-//! (`src/check/services.c` parity).
-
 use mo_base::{DiagBag, Diagnostic, SourceMap, Span};
 use mo_def::ErrorCode;
 use mo_def::limits::{
@@ -20,7 +16,6 @@ use crate::checked::{
 use crate::ids::{CheckedFuncId, FuncSigId, ModuleId, SymIdx, SymRef, TypeId};
 use crate::infer::{ConstantContext, ProgramServicesView, check_service_value};
 use crate::load::ModuleSet;
-use crate::map_keys::{MapKeyBudget, MapKeyCategory, canonicalize_map_literal_key};
 use crate::modules::ModuleInterfaces;
 use crate::service_fixes::report_service_state_error;
 use crate::signatures::{Signatures, resolve_service_type};
@@ -49,20 +44,6 @@ struct ServiceCheck<'a> {
     visible: Vec<TypeId>,
     named: Vec<bool>,
     failed: bool,
-}
-
-struct ServiceMapBudget<'a, 'b> {
-    state: &'a mut ServiceCheck<'b>,
-}
-
-impl MapKeyBudget for ServiceMapBudget<'_, '_> {
-    fn charge_work(&mut self, amount: usize) -> bool {
-        self.state.work(amount)
-    }
-
-    fn charge_bytes(&mut self, bytes: usize) -> bool {
-        self.state.allocate(bytes, 1)
-    }
 }
 
 impl<'a> ServiceCheck<'a> {
@@ -406,37 +387,6 @@ impl<'a> ServiceCheck<'a> {
         Some((fn_id, reply))
     }
 
-    fn token_source(&mut self, module: ModuleId, token: NodeId) -> Option<NodeId> {
-        let tree = &self.modules.module(module).syntax.tree;
-        self.span = tree.node(token).span;
-        let lit = tree.node(token).children.first().copied().flatten()?;
-        let value = {
-            let mut budget = ServiceMapBudget { state: self };
-            canonicalize_map_literal_key(&mut budget, tree, lit)?
-        };
-        debug_assert_eq!(value.category, MapKeyCategory::Text);
-        let mut valid = !value.bytes.is_empty();
-        for (i, &c) in value.bytes.iter().enumerate() {
-            if !self.work(1) {
-                return None;
-            }
-            valid =
-                valid && (c.is_ascii_uppercase() || c == b'_' || (i != 0 && c.is_ascii_digit()));
-        }
-        if !valid {
-            let _ = self.report(
-                ErrorCode::ServiceToken,
-                "the token source is not an environment variable name",
-                Some(
-                    "Use capital letters, digits and underscores, without a leading digit \
-                     (reference 11.5).",
-                ),
-            );
-            return None;
-        }
-        Some(lit)
-    }
-
     fn interval(&mut self, module: ModuleId, value: NodeId) -> bool {
         let tree = &self.modules.module(module).syntax.tree;
         let vnode = tree.node(value);
@@ -481,7 +431,6 @@ impl<'a> ServiceCheck<'a> {
         service: &mut CheckedService,
         state_clause: NodeId,
         tools_clause: NodeId,
-        token_clause: Option<NodeId>,
     ) -> bool {
         let module = service.module;
         let tree = &self.modules.module(module).syntax.tree;
@@ -530,16 +479,6 @@ impl<'a> ServiceCheck<'a> {
         ) {
             return false;
         }
-        if !service.is_actor {
-            let Some(tok_clause) = token_clause else {
-                return false;
-            };
-            let Some(tok_lit) = self.token_source(module, tok_clause) else {
-                return false;
-            };
-            service.token_source = Some(tok_lit);
-        }
-
         let Some(tool_list_nid) = tree.node(tools_clause).children.first().copied().flatten()
         else {
             return false;
@@ -561,13 +500,7 @@ impl<'a> ServiceCheck<'a> {
         }
         service.tools = checked_tools;
 
-        let Some(clauses_nid) = tree
-            .node(service.syntax)
-            .children
-            .get(usize::from(service.is_actor))
-            .copied()
-            .flatten()
-        else {
+        let Some(clauses_nid) = tree.node(service.syntax).children.get(1).copied().flatten() else {
             return false;
         };
         let clauses = tree.node(clauses_nid).children.clone();
@@ -605,8 +538,6 @@ impl<'a> ServiceCheck<'a> {
     }
 }
 
-/// Validates every `service` and `actor` block's clause structure, state type, token source,
-/// tools/calls, and timers (`mo_prepare_services`).
 #[must_use]
 pub(crate) fn prepare_services(
     modules: &ModuleSet,
@@ -654,29 +585,15 @@ pub(crate) fn prepare_services(
                 continue;
             };
             let k = tree.node(item).kind;
-            if k != SyntaxKind::Service && k != SyntaxKind::Actor {
+            if k != SyntaxKind::Actor {
                 continue;
             }
             p.span = tree.node(item).span;
-            if let Some(prev) = syntax {
-                let actor_err = k == SyntaxKind::Actor || tree.node(prev).kind == SyntaxKind::Actor;
+            if syntax.is_some() {
                 let _ = p.report(
-                    if actor_err {
-                        ErrorCode::ActorBlock
-                    } else {
-                        ErrorCode::ServiceBlock
-                    },
-                    if actor_err {
-                        "a module declares more than one actor or service"
-                    } else {
-                        "a module declares two services"
-                    },
-                    Some(if actor_err {
-                        "A module declares at most one actor or service; put additional actors in \
-                         their own modules and import them (reference 11.7)."
-                    } else {
-                        "A module has at most one service block (reference 11.5)."
-                    }),
+                    ErrorCode::ActorBlock,
+                    "a module declares more than one actor",
+                    Some("Put additional actors in their own modules and import them (reference 11.7)."),
                 );
                 return None;
             }
@@ -685,189 +602,107 @@ pub(crate) fn prepare_services(
         let Some(svc_syntax) = syntax else {
             continue;
         };
-        let is_actor = tree.node(svc_syntax).kind == SyntaxKind::Actor;
-        let is_durable = is_actor
-            && tree
-                .node(svc_syntax)
-                .children
-                .get(2)
-                .copied()
-                .flatten()
-                .is_some();
-        let actor_symbol = if is_actor {
-            let aname = tree.node(svc_syntax).children.first().copied().flatten()?;
-            let abytes = tree.node_text(aname)?;
-            let idx = interfaces.scope(mid).find_symbol_index(abytes)?;
-            Some(SymRef::new(mid, idx))
-        } else {
-            None
-        };
+        let is_durable = tree
+            .node(svc_syntax)
+            .children
+            .get(2)
+            .copied()
+            .flatten()
+            .is_some();
+        let aname = tree.node(svc_syntax).children.first().copied().flatten()?;
+        let abytes = tree.node_text(aname)?;
+        let idx = interfaces.scope(mid).find_symbol_index(abytes)?;
+        let actor_symbol = SymRef::new(mid, idx);
 
         let mut svc = CheckedService {
             syntax: svc_syntax,
             module: mid,
-            is_actor,
             is_durable,
             actor_symbol,
             state: TypeId(0),
             initializer: CheckedBody::default(),
             tools: Vec::new(),
             timers: Vec::new(),
-            token_source: None,
             promises: Vec::new(),
         };
 
         p.span = tree.node(svc_syntax).span;
-        let clauses_nid = tree
-            .node(svc_syntax)
-            .children
-            .get(usize::from(is_actor))
-            .copied()
-            .flatten()?;
+        let clauses_nid = tree.node(svc_syntax).children.get(1).copied().flatten()?;
         let clauses = tree.node(clauses_nid).children.clone();
         let mut stage = 0u32;
         let mut state_clause: Option<NodeId> = None;
         let mut tools_clause: Option<NodeId> = None;
-        let mut token_clause: Option<NodeId> = None;
         let mut tool_count = 0usize;
         let mut promise_count = 0u64;
 
-        if is_actor {
-            for ch in clauses {
-                let Some(clause) = ch else {
-                    continue;
-                };
-                p.span = tree.node(clause).span;
-                if !p.work(1) {
-                    return None;
+        for ch in clauses {
+            let Some(clause) = ch else {
+                continue;
+            };
+            p.span = tree.node(clause).span;
+            if !p.work(1) {
+                return None;
+            }
+            match (stage, tree.node(clause).kind) {
+                (0, SyntaxKind::ServiceState) => {
+                    state_clause = Some(clause);
+                    stage = 1;
                 }
-                match (stage, tree.node(clause).kind) {
-                    (0, SyntaxKind::ServiceState) => {
-                        state_clause = Some(clause);
-                        stage = 1;
-                    }
-                    (1, SyntaxKind::ActorCalls) => {
-                        tools_clause = Some(clause);
-                        tool_count = tree
-                            .node(clause)
-                            .children
-                            .first()
-                            .copied()
-                            .flatten()
-                            .map_or(0, |c| tree.node(c).children.len());
-                        stage = 2;
-                    }
-                    (2, SyntaxKind::ServiceEvery) => {}
-                    (2 | 3, SyntaxKind::Promise) => {
-                        stage = 3;
-                        promise_count += 1;
-                        if promise_count > MO_LIMIT_SERVICE_PROMISES {
-                            let _ = p.report(
-                                ErrorCode::TooManyServicePromises,
-                                "an actor has too many promises",
-                                Some("An actor has at most 64 promises."),
-                            );
-                            return None;
-                        }
-                    }
-                    _ => {
+                (1, SyntaxKind::ActorCalls) => {
+                    tools_clause = Some(clause);
+                    tool_count = tree
+                        .node(clause)
+                        .children
+                        .first()
+                        .copied()
+                        .flatten()
+                        .map_or(0, |c| tree.node(c).children.len());
+                    stage = 2;
+                }
+                (2, SyntaxKind::ServiceEvery) => {}
+                (2 | 3, SyntaxKind::Promise) => {
+                    stage = 3;
+                    promise_count += 1;
+                    if promise_count > MO_LIMIT_SERVICE_PROMISES {
                         let _ = p.report(
-                            ErrorCode::ActorBlock,
-                            "an actor clause is repeated or out of order",
-                            Some(
-                                "Write state, calls, zero or more every clauses, then any \
-                                 promises, in that order (reference 11.7).",
-                            ),
+                            ErrorCode::TooManyServicePromises,
+                            "an actor has too many promises",
+                            Some("An actor has at most 64 promises."),
                         );
                         return None;
                     }
                 }
-            }
-            if stage < 2 || tool_count == 0 {
-                p.span = tree.node(svc_syntax).span;
-                let _ = p.report(
-                    ErrorCode::ActorBlock,
-                    "an actor is missing a required clause",
-                    Some(
-                        "An actor needs one state clause and one nonempty calls clause, in that \
-                         order (reference 11.7).",
-                    ),
-                );
-                return None;
-            }
-        } else {
-            for ch in clauses {
-                let Some(clause) = ch else {
-                    continue;
-                };
-                p.span = tree.node(clause).span;
-                if !p.work(1) {
+                _ => {
+                    let _ = p.report(
+                        ErrorCode::ActorBlock,
+                        "an actor clause is repeated or out of order",
+                        Some(
+                            "Write state, calls, zero or more every clauses, then any \
+                             promises, in that order (reference 11.7).",
+                        ),
+                    );
                     return None;
                 }
-                match (stage, tree.node(clause).kind) {
-                    (0, SyntaxKind::ServiceState) => {
-                        state_clause = Some(clause);
-                        stage = 1;
-                    }
-                    (1, SyntaxKind::ServiceTools) => {
-                        tools_clause = Some(clause);
-                        tool_count = tree
-                            .node(clause)
-                            .children
-                            .first()
-                            .copied()
-                            .flatten()
-                            .map_or(0, |c| tree.node(c).children.len());
-                        stage = 2;
-                    }
-                    (2, SyntaxKind::ServiceEvery) => {}
-                    (2, SyntaxKind::ServiceToken) => {
-                        token_clause = Some(clause);
-                        stage = 3;
-                    }
-                    (3, SyntaxKind::Promise) => {
-                        promise_count += 1;
-                        if promise_count > MO_LIMIT_SERVICE_PROMISES {
-                            let _ = p.report(
-                                ErrorCode::TooManyServicePromises,
-                                "a service has too many service promises",
-                                Some("A service has at most 64 service promises."),
-                            );
-                            return None;
-                        }
-                    }
-                    _ => {
-                        let _ = p.report(
-                            ErrorCode::ServiceBlock,
-                            "a service clause is repeated or out of order",
-                            Some(
-                                "Write state, tools, zero or more every clauses, token, then any \
-                                 service promises, in that order (reference 11.5).",
-                            ),
-                        );
-                        return None;
-                    }
-                }
             }
-            if stage != 3 || tool_count == 0 {
-                let _ = p.report(
-                    ErrorCode::ServiceBlock,
-                    "a service is missing a required clause",
-                    Some(
-                        "A service needs one state, one nonempty tools clause and one token \
-                         clause, in that order, with timers between tools and token \
-                         (reference 11.5).",
-                    ),
-                );
-                return None;
-            }
+        }
+        if stage < 2 || tool_count == 0 {
+            p.span = tree.node(svc_syntax).span;
+            let _ = p.report(
+                ErrorCode::ActorBlock,
+                "an actor is missing a required clause",
+                Some(
+                    "An actor needs one state clause and one nonempty calls clause, in that \
+                     order (reference 11.7).",
+                ),
+            );
+            return None;
         }
 
         let sym_count = interfaces.scope(mid).symbols.len();
         p.named = vec![false; sym_count];
         let state_c = state_clause?;
         let tools_c = tools_clause?;
-        if !p.check_service_decl(&mut svc, state_c, tools_c, token_clause) {
+        if !p.check_service_decl(&mut svc, state_c, tools_c) {
             return None;
         }
         services.push(svc);
@@ -875,9 +710,6 @@ pub(crate) fn prepare_services(
     Some(services)
 }
 
-/// Checks service/actor state initializers, rejects bare-`State` tool returns (`E0103` with
-/// rewrite fixes), checks timer duration expressions, rejects `?` tool names (`E0105`), and
-/// rejects hidden types in tool signatures (`E0106`) (`mo_check_services`).
 #[expect(
     clippy::too_many_arguments,
     reason = "service checking mirrors C mo_check_services and threads shared checker state"
@@ -903,17 +735,13 @@ pub(crate) fn check_services(
     let svc_count = services.len();
 
     for i in 0..svc_count {
-        let (module, syntax, is_actor, state_ty) = (
-            services[i].module,
-            services[i].syntax,
-            services[i].is_actor,
-            services[i].state,
-        );
+        let (module, syntax, state_ty) =
+            (services[i].module, services[i].syntax, services[i].state);
         let tree = &modules.module(module).syntax.tree;
         let state_clause = tree
             .node(syntax)
             .children
-            .get(usize::from(is_actor))
+            .get(1)
             .copied()
             .flatten()
             .and_then(|cl| tree.node(cl).children.first().copied().flatten());
@@ -1129,13 +957,7 @@ fn find_durable_actor_parts(
     actor: Option<&[u8]>,
 ) -> Result<usize, (&'static str, &'static str)> {
     let actor_matches = |s: &CheckedService, target: &[u8]| -> bool {
-        if !s.is_actor {
-            return false;
-        }
-        let Some(sym) = s.actor_symbol else {
-            return false;
-        };
-        let aname = interfaces.symbol(sym).name.as_bytes();
+        let aname = interfaces.symbol(s.actor_symbol).name.as_bytes();
         if aname == target {
             return true;
         }
@@ -1161,7 +983,7 @@ fn find_durable_actor_parts(
         }
         if matched.is_none() {
             for (i, s) in services.iter().enumerate() {
-                if s.is_actor && modules.module(s.module).name.as_bytes() == target {
+                if modules.module(s.module).name.as_bytes() == target {
                     if matched.is_some() {
                         matched = None;
                         break;
@@ -1200,7 +1022,7 @@ fn find_durable_actor_parts(
     if let Some(idx) = durable_idx {
         return Ok(idx);
     }
-    if services.iter().any(|s| s.is_actor) {
+    if !services.is_empty() {
         return Err((
             "the program has no durable actor",
             "Only durable actor declarations persist state; change actor Name to durable actor Name.",
@@ -1212,7 +1034,6 @@ fn find_durable_actor_parts(
     ))
 }
 
-/// Resolves the target durable actor index in `program` (`--actor NAME`, or the sole durable actor).
 pub fn find_durable_actor(
     program: &CheckedProgram,
     actor: Option<&[u8]>,
@@ -1225,7 +1046,6 @@ pub fn find_durable_actor(
     )
 }
 
-/// Validates a `mo query` entry function against the sole durable actor (`mo_check_query_entry`).
 #[must_use]
 pub fn check_query_entry(
     program: &mut CheckedProgram,
@@ -1237,7 +1057,6 @@ pub fn check_query_entry(
     check_query_entry_for_actor(program, name, input, handler, None, diags)
 }
 
-/// Validates a `mo query` entry function against `actor` (or the sole durable actor when `None`).
 #[must_use]
 pub fn check_query_entry_for_actor(
     program: &mut CheckedProgram,
@@ -1444,8 +1263,6 @@ pub fn check_query_entry_for_actor(
     }
 }
 
-/// Validates a `--migrate` upgrade function against `old_state` and the sole durable actor's
-/// new state (`mo_check_migration_entry`).
 #[must_use]
 pub fn check_migration_entry(
     program: &mut CheckedProgram,
@@ -1456,7 +1273,6 @@ pub fn check_migration_entry(
     check_migration_entry_for_actor(program, name, old_state, None, diags)
 }
 
-/// Validates a `--migrate` upgrade function against `old_state` and `actor` (or sole durable actor).
 #[must_use]
 pub fn check_migration_entry_for_actor(
     program: &mut CheckedProgram,

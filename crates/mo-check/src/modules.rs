@@ -1,6 +1,3 @@
-//! Module interfaces, declarations, overload ownership, exposure, and explicit imports
-//! (`src/check/modules.c` parity).
-
 use mo_base::{DiagBag, Diagnostic, Edit, Fix, Label, Span};
 use mo_def::ErrorCode;
 use mo_def::limits::{MO_LIMIT_MODULE_IMPORTS, MO_LIMIT_PROGRAM_IMPORTS};
@@ -9,9 +6,7 @@ use mo_syntax::{NodeId, SyntaxKind, SyntaxTree, TokenKind};
 use crate::ids::{ModuleId, SymIdx, SymRef};
 use crate::load::ModuleSet;
 
-/// Names always in scope (reference 10.5), including native choice cases
-/// (`src/check/modules.c:mo_source_builtin`).
-pub const SOURCE_BUILTINS: [&str; 55] = [
+pub const SOURCE_BUILTINS: [&str; 54] = [
     "Bool",
     "Int",
     "BigInt",
@@ -57,7 +52,6 @@ pub const SOURCE_BUILTINS: [&str; 55] = [
     "Folder",
     "Link",
     "Other",
-    "Simulation",
     "SimulationError",
     "ServiceDown",
     "ToolFailed",
@@ -69,13 +63,11 @@ pub const SOURCE_BUILTINS: [&str; 55] = [
     "Actor",
 ];
 
-/// Returns whether `name` is one of the 55 names always in scope (reference 10.5).
 #[must_use]
 pub fn is_source_builtin(name: &[u8]) -> bool {
     SOURCE_BUILTINS.iter().any(|&b| b.as_bytes() == name)
 }
 
-/// One top-level declaration or choice case in a module (`struct mo_symbol`).
 #[derive(Debug, Clone)]
 pub struct Symbol {
     pub name: String,
@@ -84,57 +76,42 @@ pub struct Symbol {
     pub name_node: NodeId,
     pub name_span: Span,
     pub decl_kind: SyntaxKind,
-    /// Owning choice type's symbol index in the same module, or `None`.
     pub owner: Option<SymIdx>,
-    /// First parameter's local nominal type symbol index (or `from_json` Ok type), or `None`.
     pub receiver: Option<SymIdx>,
-    /// Name-group size on its first overload member; 1 on later members.
     pub overload_count: u32,
-    /// Choice's case symbol indices in source declaration order.
     pub cases: Vec<SymIdx>,
     pub module: ModuleId,
     pub exported: bool,
-    /// Whether type fields/cases are exposed via `(..)`.
     pub insides: bool,
 }
 
-/// One explicitly imported name (or expanded exposed choice case) (`struct mo_imported_name`).
 #[derive(Debug, Clone)]
 pub struct ImportedName {
     pub name: String,
-    /// First symbol of the imported overload group (all overloads are adjacent in `target_module`).
     pub symbol: SymRef,
     pub count: u32,
-    /// Syntax node of the written name in the importing module's `use` list.
     pub origin: NodeId,
     pub origin_span: Span,
 }
 
-/// One imported module prefix (`struct mo_module_alias`).
 #[derive(Debug, Clone)]
 pub struct ModuleAlias {
     pub name: String,
     pub module: ModuleId,
-    /// Syntax node of the `use` line in the importing module.
     pub origin: NodeId,
     pub origin_span: Span,
 }
 
-/// Symbol, import, and alias tables for one module (`struct mo_module_scope`).
 #[derive(Debug, Clone)]
 pub struct ModuleScope {
     pub name: Option<String>,
     pub library: bool,
-    /// Sorted by `(name, declaration_span.start)`.
     pub symbols: Vec<Symbol>,
-    /// Sorted by `(name, origin_span.start)`.
     pub imported: Vec<ImportedName>,
-    /// Sorted by `(name, origin_span.start)`.
     pub aliases: Vec<ModuleAlias>,
 }
 
 impl ModuleScope {
-    /// Binary search for the first symbol with `name` (`mo_find_symbol`).
     #[must_use]
     pub fn find_symbol_index(&self, name: &[u8]) -> Option<SymIdx> {
         let mut lo = 0usize;
@@ -165,7 +142,6 @@ impl ModuleScope {
         &self.symbols[idx.index()]
     }
 
-    /// Binary search for an imported module alias (`alias`).
     #[must_use]
     pub fn find_alias(&self, name: &[u8]) -> Option<&ModuleAlias> {
         let mut lo = 0usize;
@@ -185,7 +161,6 @@ impl ModuleScope {
         }
     }
 
-    /// Binary search for an explicitly imported name.
     #[must_use]
     pub fn find_imported(&self, name: &[u8]) -> Option<&ImportedName> {
         let mut lo = 0usize;
@@ -206,7 +181,6 @@ impl ModuleScope {
     }
 }
 
-/// Resolved module interfaces across the entire loaded program (`struct mo_module_interfaces`).
 #[derive(Debug, Clone)]
 pub struct ModuleInterfaces {
     pub scopes: Vec<ModuleScope>,
@@ -236,9 +210,7 @@ impl ModuleInterfaces {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Requested {
-    /// `requesting_module + 1`, or `0` if unused.
     module: u32,
-    /// Explicitly listed by `requesting_module + 1`, including later `use` lines.
     listed: u32,
     origin: Option<(NodeId, Span)>,
 }
@@ -303,18 +275,13 @@ impl<'a, 'd> Resolver<'a, 'd> {
         };
         let items = &tree.node(*items_nid).children;
 
-        // Track original insertion index in a parallel vector for remapping owners and
-        // preserving source declaration order of enum cases.
         let mut raw_symbols: Vec<(Symbol, usize, Option<usize>)> = Vec::new();
         for child in items {
             let Some(nid) = *child else {
                 continue;
             };
             let node = tree.node(nid);
-            if matches!(
-                node.kind,
-                SyntaxKind::Test | SyntaxKind::Service | SyntaxKind::Api
-            ) {
+            if matches!(node.kind, SyntaxKind::Test | SyntaxKind::Api) {
                 continue;
             }
             let owner_orig = raw_symbols.len();
@@ -357,7 +324,6 @@ impl<'a, 'd> Resolver<'a, 'd> {
             })
             .collect();
 
-        // Populate each enum's `cases` in original source declaration order.
         for &sorted_idx in &remap {
             if let Some(owner_idx) = symbols[sorted_idx].owner {
                 symbols[owner_idx.index()]
@@ -366,7 +332,6 @@ impl<'a, 'd> Resolver<'a, 'd> {
             }
         }
 
-        // Compute receiver nominal type for every function declaration.
         for i in 0..count {
             if symbols[i].decl_kind != SyntaxKind::Fn {
                 continue;
@@ -429,7 +394,6 @@ impl<'a, 'd> Resolver<'a, 'd> {
             }
         }
 
-        // Check name clashes, always-in-scope clashes, and overload receiver ownership.
         let mut seen = vec![0usize; count];
         let mut i = 0usize;
         while i < count {
@@ -768,7 +732,6 @@ impl<'a, 'd> Resolver<'a, 'd> {
         let uses_children = &tree.node(uses_nid).children;
         let mod_marker = (mod_idx as u32) + 1;
 
-        // First pass: mark all explicitly listed target symbols for case-import fix decisions.
         for (i, use_opt) in uses_children.iter().enumerate() {
             let Some(use_nid) = *use_opt else {
                 continue;
@@ -790,7 +753,6 @@ impl<'a, 'd> Resolver<'a, 'd> {
             }
         }
 
-        // Second pass: validate aliases and explicit import items.
         let mut aliases: Vec<ModuleAlias> = Vec::with_capacity(uses_children.len());
         let mut import_count: u64 = 0;
 
@@ -978,7 +940,6 @@ impl<'a, 'd> Resolver<'a, 'd> {
             }
         }
 
-        // Third pass: materialize imported names and expanded exposed choice cases.
         let mut imported: Vec<ImportedName> = Vec::with_capacity(import_count as usize);
         for (i, use_opt) in uses_children.iter().enumerate() {
             let Some(use_nid) = *use_opt else {
@@ -1088,8 +1049,6 @@ impl<'a, 'd> Resolver<'a, 'd> {
     }
 }
 
-/// Resolves declarations, overloads, exposure, and explicit imports for every module in `set`
-/// (`src/check/modules.c:mo_resolve_modules`).
 #[must_use]
 pub fn resolve_modules(set: &ModuleSet, diags: &mut DiagBag) -> Option<ModuleInterfaces> {
     resolve_modules_inner(

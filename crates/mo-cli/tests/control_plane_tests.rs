@@ -1,9 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! End-to-end tests for the Phase 2 Unit 4 unified living control plane:
-//! `durable actor` SQLite persistence across restarts, `api` `--admin-socket`,
-//! `/__mo` inspector, Moldable `InspectView`, `mo push` hot-reload with actor
-//! state preservation, and `DisplayInspectServer` draw-tree/hit-test queries.
+mod support;
 
 use std::error::Error;
 use std::fs;
@@ -100,7 +97,9 @@ fn unix_get(socket: &Path, path: &str) -> Result<(u16, Vec<u8>), Box<dyn Error>>
     let mut stream = UnixStream::connect(socket)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes())?;
+    stream.write_all(&req.as_bytes()[..1])?;
+    std::thread::sleep(Duration::from_millis(75));
+    stream.write_all(&req.as_bytes()[1..])?;
     stream.flush()?;
     let mut resp = Vec::new();
     stream.read_to_end(&mut resp)?;
@@ -121,8 +120,7 @@ struct ChildGuard(Child);
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = support::stop_server(&mut self.0);
     }
 }
 
@@ -282,6 +280,35 @@ fn durable_actor_admin_socket_inspector_moldable_and_mo_push() -> Result<(), Box
         assert!(html_str.contains("Mo Living Inspector"));
         assert!(html_str.contains("const esc ="));
 
+        let (st, head, payload) = http_get_with_headers(
+            port,
+            "GET",
+            "/__mo/status.json",
+            &format!("localhost:{port}"),
+            &[],
+        )?;
+        assert_eq!(st, 200);
+        assert!(head.contains("Cache-Control: no-store"), "{head}");
+        let inspector_status = String::from_utf8(payload)?;
+        for expected in [
+            "\"mode\":\"api\"",
+            "\"total_errors\":1",
+            "POST /bump",
+            "GET /boom",
+        ] {
+            assert!(inspector_status.contains(expected), "{inspector_status}");
+        }
+        let (st, actors) = http_get(port, "GET", "/__mo/actors.json")?;
+        assert_eq!(st, 200);
+        assert!(String::from_utf8(actors)?.contains("\"title\":\"Counter\""));
+        let (st, traces) = http_get(port, "GET", "/__mo/traces.json")?;
+        assert_eq!(st, 200);
+        assert!(String::from_utf8(traces)?.contains("\"path\":\"/boom\""));
+        let (st, _) = http_get(port, "POST", "/__mo/status.json")?;
+        assert_eq!(st, 405);
+        let (st, _) = http_get(port, "GET", "/__mo/traces/999.motrace")?;
+        assert_eq!(st, 404);
+
         let (bad_host_st, _, _) =
             http_get_with_headers(port, "GET", "/__mo", "evil.example.com", &[])?;
         assert_eq!(
@@ -323,6 +350,8 @@ fn durable_actor_admin_socket_inspector_moldable_and_mo_push() -> Result<(), Box
         let (st, count_after_push) = http_get(port, "GET", "/count")?;
         assert_eq!(st, 200);
         assert_eq!(String::from_utf8_lossy(&count_after_push), "\"2\"");
+        guard.0.kill()?;
+        guard.0.wait()?;
     }
 
     let ready2 = dir.join("ready2.json");
@@ -355,6 +384,79 @@ fn durable_actor_admin_socket_inspector_moldable_and_mo_push() -> Result<(), Box
     assert_eq!(String::from_utf8_lossy(&b3), "\"3\"");
 
     let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn api_admin_inspects_nested_views_of_live_in_memory_actor_state() -> Result<(), Box<dyn Error>> {
+    let dir = temp_dir("memory-inspector")?;
+    let source = dir.join("main.mo");
+    let ready = dir.join("ready.json");
+    let socket = dir.join("admin.sock");
+    fs::write(
+        &source,
+        r##"module Main
+use Inspect
+
+actor Counter
+  state Int = 0
+  calls bump
+end
+
+fn bump(value: Int, _now: Time) : (Int, Int)
+  (value + 1, value + 1)
+end
+
+fn inspect_view(value: Int) : Inspect.InspectView
+  Inspect.tree("Counter", [
+    Inspect.summary("count: \"#{value}\"\nnext"),
+    Inspect.table("Records", ["key", "count"], [["first", "#{value}"], ["other", "0"]]),
+    Inspect.key_values("Details", [("unicode", "café"), ("tab", "a\tb")]),
+    Inspect.diff("initial", "#{value}")
+  ])
+end
+
+api
+  actor counter: Counter
+  post "/bump" increase
+end
+
+fn increase(counter: Counter) : Int
+  counter.bump
+end
+"##,
+    )?;
+    let child = Command::new(mo_bin())
+        .args(["serve", "--port", "0", "--unconfined", "--data"])
+        .arg(&dir)
+        .arg("--ready-file")
+        .arg(&ready)
+        .arg("--admin-socket")
+        .arg(&socket)
+        .arg(&source)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut guard = ChildGuard(child);
+    let port = wait_ready_port(&mut guard.0, &ready)?;
+    assert_eq!(http_get(port, "POST", "/bump")?, (200, b"1".to_vec()));
+    let (status, payload) = unix_get(&socket, "/actors")?;
+    assert_eq!(status, 200);
+    let body = String::from_utf8(payload)?;
+    for expected in [
+        r#""durable":false"#,
+        r#""call_count":1"#,
+        r#""kind":"tree","label":"Counter""#,
+        r#""kind":"summary","text":"count: \"1\"\nnext""#,
+        r#""columns":["key","count"],"rows":[["first","1"],["other","0"]]"#,
+        r#""entries":[["unicode","café"],["tab","a\tb"]]"#,
+        r#""kind":"diff","before":"initial","after":"1""#,
+    ] {
+        assert!(body.contains(expected), "missing {expected:?} in {body}");
+    }
+    drop(guard);
+    fs::remove_dir_all(dir)?;
     Ok(())
 }
 

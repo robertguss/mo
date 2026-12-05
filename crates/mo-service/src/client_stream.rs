@@ -1,11 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Native TLS and plaintext socket stream wrapper (`ClientStream`).
-//!
-//! Accepts raw TCP connections on the listener thread preserving true peer IP, runs
-//! nonblocking `rustls` handshakes before dispatch to workers,
-//! and provides safe non-blocking read/write helpers for poll-based HTTP, SSE, and WebSocket pools.
-
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
@@ -19,14 +13,12 @@ use rustls::{ServerConfig, ServerConnection, StreamOwned};
 const TLS_RECORD_BUF_LIMIT: usize = 64 << 10;
 const TLS_WRITE_CHUNK_BYTES: usize = 16 << 10;
 
-/// Loaded TLS server certificate chain and private key shared across workers.
 #[derive(Clone)]
 pub(crate) struct TlsServerConfig {
     config: Arc<ServerConfig>,
 }
 
 impl TlsServerConfig {
-    /// Loads a PEM certificate chain and PKCS#8/PKCS#1/SEC1 private key from disk.
     pub(crate) fn load(cert: &Path, key: &Path) -> Result<Self, String> {
         let read =
             |path: &Path| std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()));
@@ -48,7 +40,6 @@ impl TlsServerConfig {
         })
     }
 
-    /// Wraps an accepted TCP connection for nonblocking handshake on the listener thread.
     pub(crate) fn wrap_stream(&self, sock: TcpStream) -> Option<ClientStream> {
         let mut conn = ServerConnection::new(Arc::clone(&self.config)).ok()?;
         conn.set_buffer_limit(Some(TLS_RECORD_BUF_LIMIT));
@@ -56,7 +47,6 @@ impl TlsServerConfig {
     }
 }
 
-/// Client socket stream supporting both plaintext TCP and native in-process `rustls` TLS.
 pub(crate) enum ClientStream {
     Plain(TcpStream),
     Tls(Box<StreamOwned<ServerConnection, TcpStream>>),
@@ -126,7 +116,6 @@ impl ClientStream {
         Ok(!self.needs_handshake())
     }
 
-    /// `poll` sees ciphertext at the socket, not plaintext already buffered by rustls.
     pub(crate) fn has_plaintext(&mut self) -> bool {
         match self {
             Self::Plain(_) => false,
@@ -138,7 +127,6 @@ impl ClientStream {
         }
     }
 
-    /// Whether TLS has encrypted wire bytes waiting to be written to the OS socket.
     pub(crate) fn wants_write(&self) -> bool {
         match self {
             Self::Plain(_) => false,
@@ -146,8 +134,6 @@ impl ClientStream {
         }
     }
 
-    /// Flushes any buffered TLS wire records on a non-blocking socket.
-    /// Returns `Ok(true)` when empty, `Ok(false)` on `WouldBlock`.
     pub(crate) fn flush_nonblocking(&mut self) -> io::Result<bool> {
         let Self::Tls(t) = self else {
             return Ok(true);
@@ -155,7 +141,6 @@ impl ClientStream {
         flush_tls_nonblocking(t)
     }
 
-    /// Non-blocking write that never duplicates plaintext across TLS `WouldBlock` retries.
     pub(crate) fn write_nonblocking(&mut self, data: &[u8]) -> io::Result<usize> {
         match self {
             Self::Plain(s) => s.write(data),
@@ -177,8 +162,6 @@ impl ClientStream {
         }
     }
 
-    /// Drains currently readable plaintext bytes on a non-blocking stream up to `max_bytes`.
-    /// Returns `(bytes_appended, saw_eof)` on success or a fatal I/O error.
     pub(crate) fn read_nonblocking_drain(
         &mut self,
         out: &mut Vec<u8>,

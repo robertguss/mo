@@ -1,6 +1,3 @@
-//! Bidirectional local type inference, constraint solving, pattern normalization, and
-//! checked-body construction (`src/check/{infer*.c,bodies.c}` parity).
-
 pub mod bodies;
 mod calls;
 mod dispatch;
@@ -36,7 +33,6 @@ pub use bodies::{
     infer_function,
 };
 
-/// Numeric literal candidate bitmask (`enum numeric`).
 pub(crate) const NUM_INT: u8 = 1;
 pub(crate) const NUM_BIG: u8 = 2;
 pub(crate) const NUM_BYTE: u8 = 4;
@@ -45,7 +41,6 @@ pub(crate) const NUM_FLOAT: u8 = 16;
 pub(crate) const NUM_ARITH: u8 = NUM_INT | NUM_BIG | NUM_DECIMAL | NUM_FLOAT;
 pub(crate) const NUM_ALL: u8 = NUM_INT | NUM_BIG | NUM_BYTE | NUM_DECIMAL | NUM_FLOAT;
 
-/// C-equivalent struct byte sizes on 64-bit Linux for `MO_CLI_CHECK_SIZE` (`E1058`) parity.
 pub(crate) const SIZEOF_TERM: usize = 104;
 pub(crate) const SIZEOF_NOTE: usize = 112;
 pub(crate) const SIZEOF_EMITTED: usize = 256;
@@ -63,7 +58,6 @@ pub(crate) const SIZEOF_PTR: usize = 8;
 
 pub(crate) const UNKNOWN_MEMBER_MSG: &str = "the module or type has no function with this name";
 
-/// Arena index into [`InferState::terms`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct TermId(pub u32);
 
@@ -74,7 +68,6 @@ impl TermId {
     }
 }
 
-/// Arena index into [`InferState::locals`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct LocalId(pub u32);
 
@@ -85,7 +78,6 @@ impl LocalId {
     }
 }
 
-/// Arena index into [`InferState::notes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct NoteId(pub u32);
 
@@ -96,7 +88,6 @@ impl NoteId {
     }
 }
 
-/// Arena index into [`InferState::emitted`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct EmittedId(pub u32);
 
@@ -107,7 +98,6 @@ impl EmittedId {
     }
 }
 
-/// Arena index into [`InferState::lambdas`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct EmittedLambdaId(pub u32);
 
@@ -118,7 +108,6 @@ impl EmittedLambdaId {
     }
 }
 
-/// Arena index into [`InferState::matches_emitted`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct EmittedMatchId(pub u32);
 
@@ -129,7 +118,6 @@ impl EmittedMatchId {
     }
 }
 
-/// Arena index into [`InferState::dispatches`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct DispatchId(pub u32);
 
@@ -140,7 +128,6 @@ impl DispatchId {
     }
 }
 
-/// Arena index into [`InferState::failures`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct FailureId(pub u32);
 
@@ -151,7 +138,6 @@ impl FailureId {
     }
 }
 
-/// Arena index into [`InferState::capture_loops`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct CaptureLoopId(pub u32);
 
@@ -162,7 +148,6 @@ impl CaptureLoopId {
     }
 }
 
-/// Arena index into [`InferState::capture_paths`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct CapturePathId(pub u32);
 
@@ -173,7 +158,6 @@ impl CapturePathId {
     }
 }
 
-/// Arena index into [`InferState::capture_writes`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct CaptureWriteId(pub u32);
 
@@ -184,8 +168,6 @@ impl CaptureWriteId {
     }
 }
 
-/// Either a real syntax node name or a synthetic promise parameter (`result`, `before`, `after`,
-/// `now`, `reply`) so we never mutate or fabricate [`SyntaxTree`] nodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum NameRef {
     Syntax(NodeId),
@@ -226,7 +208,6 @@ impl NameRef {
     }
 }
 
-/// Shape of an inference term before resolution (`struct mo_source_type` fields inside `struct term`).
 #[derive(Debug, Clone)]
 pub(crate) struct TermShape {
     pub kind: SourceTypeKind,
@@ -248,11 +229,9 @@ impl Default for TermShape {
     }
 }
 
-/// One node in the union-find inference term DAG (`struct term`).
 #[derive(Debug, Clone)]
 pub(crate) struct Term {
     pub shape: TermShape,
-    /// `None` for lazy frozen annotations backed by `resolved`.
     pub arguments: Option<Vec<TermId>>,
     pub parent: Option<TermId>,
     pub resolved: Option<TypeId>,
@@ -265,7 +244,6 @@ pub(crate) struct Term {
     pub deferred: bool,
 }
 
-/// Per-name slot in the lexical scope index (`struct name_slot`).
 #[derive(Debug, Clone)]
 pub(crate) struct NameSlot {
     pub module_use: Option<Span>,
@@ -274,7 +252,6 @@ pub(crate) struct NameSlot {
     pub expired: Option<LocalId>,
 }
 
-/// One local variable or parameter binding (`struct local`).
 #[derive(Debug, Clone)]
 pub(crate) struct Local {
     pub name_key: Vec<u8>,
@@ -408,7 +385,6 @@ impl Default for Emitted {
     }
 }
 
-/// One note recorded for an expression, pattern, or binding (`struct note`).
 #[derive(Debug, Clone)]
 pub(crate) struct Note {
     pub syntax: Option<NodeId>,
@@ -438,7 +414,6 @@ pub(crate) struct NoteRange {
     pub last: Option<NoteId>,
 }
 
-/// Transient value returned during expression inference (`struct value`).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct InferValue {
     pub ty: Option<TermId>,
@@ -525,7 +500,6 @@ pub(crate) struct MatchCheck {
     pub else_arm: Option<NodeId>,
 }
 
-/// Synthetic or source enclosing-function metadata passed into inference.
 #[derive(Debug, Clone)]
 pub(crate) struct EnclosingContext {
     pub module: ModuleId,
@@ -536,11 +510,9 @@ pub(crate) struct EnclosingContext {
     pub fn_type: TypeId,
     pub type_parameters: Vec<TypeId>,
     pub requirements: Vec<ParamConstraints>,
-    /// Parameter name refs when checking a normal function, function promise, or service promise.
     pub param_names: Vec<NameRef>,
 }
 
-/// Enclosing state for one body inference/checking run (`struct inference`).
 pub(crate) struct InferState<'a> {
     pub modules: &'a ModuleSet,
     pub interfaces: &'a ModuleInterfaces,

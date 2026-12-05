@@ -1,6 +1,3 @@
-//! Union-find inference terms, unification, numeric masks, type previews, and map-key
-//! duplicate checking (`src/check/infer-terms.c` parity).
-
 use std::cmp::Ordering;
 
 use mo_base::Span;
@@ -71,7 +68,7 @@ impl MapKeyBudget for InferMapBudget<'_, '_> {
 
 #[derive(Debug, Clone)]
 struct LiteralKeyEntry {
-    category: u8, // 0..4 matching MapKeyCategory, 5 = Name
+    category: u8,
     bytes: Vec<u8>,
     negative: bool,
     span: Span,

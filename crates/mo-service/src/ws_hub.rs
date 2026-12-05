@@ -1,17 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Bounded full-duplex WebSocket session pool (`ws_sessions`) for `mo serve`.
-//!
-//! Design invariants:
-//! - Strictly separated from HTTP keep-alive (`keepalive_conns`) and SSE (`sse_clients`),
-//!   bounded by `MO_LIMIT_API_WS_CLIENTS` (returning HTTP `503` when full).
-//! - Stores each upgraded stream in `Arc<Mutex<ClientStream>>` registered via `AsFd`/`AsRawFd`
-//!   in `rustix::event::poll` so TLS (`wss://`) and plaintext (`ws://`) WebSockets run
-//!   full-duplex without `TcpStream::try_clone()`.
-//! - Enforces 15s keepalive `PING` frames and 45s (`MO_LIMIT_API_WS_IDLE_US`) `PING`/`PONG`
-//!   liveness eviction, supports RFC 6455 text/binary/fragmented frames, and serializes
-//!   per-socket `on_connect` -> message -> `on_close` dispatches across the worker pool.
-
 use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -34,7 +22,6 @@ use crate::websocket::{
 
 const MAX_WS_WRITE_BUF_BYTES: usize = (MO_LIMIT_API_WS_MESSAGE_BYTES as usize) * 8;
 
-/// Work item emitted by [`WsHub`] for execution on [`crate::api_server::WorkerPool`].
 pub(crate) enum WsWorkerTask {
     Message {
         ws_id: u64,
@@ -51,10 +38,8 @@ pub(crate) enum WsWorkerTask {
     },
 }
 
-/// Callback invoked by [`WsHub`] to hand a task to the HTTP worker pool without blocking `poll()`.
 pub(crate) type WsTaskSink = Arc<dyn Fn(WsWorkerTask) + Send + Sync>;
 
-/// RAII capacity reservation held across `101 Switching Protocols` handshake flush.
 pub(crate) struct WsReservation {
     state: Arc<Mutex<WsHubState>>,
     committed: bool,
@@ -113,8 +98,6 @@ impl WsHubState {
         }
     }
 
-    // A slot stays reserved until its last message and close hook have both finished.
-    // Thus at most one task per reserved slot can be handed to the worker queue.
     fn next_dispatch(&mut self, ws_id: u64) -> Option<WsWorkerTask> {
         let mb = self.mailboxes.get_mut(&ws_id)?;
         if let Some((payload, is_binary)) = mb.pending_msgs.pop_front() {
@@ -156,7 +139,6 @@ impl WsHubState {
     }
 }
 
-/// Dedicated bounded manager for all active WebSocket connections (`ws_sessions`).
 pub(crate) struct WsHub {
     state: Arc<Mutex<WsHubState>>,
     wake_write: OwnedFd,
@@ -205,7 +187,6 @@ impl WsHub {
         let _ = rustix::io::write(&self.wake_write, &[1u8]);
     }
 
-    /// Reserves one slot in `ws_sessions`, returning `None` if at capacity or shutting down.
     pub(crate) fn try_reserve(&self) -> Option<WsReservation> {
         let mut st = self
             .state
@@ -221,7 +202,6 @@ impl WsHub {
         })
     }
 
-    /// Activates an upgraded WebSocket session after the HTTP `101` handshake was sent.
     #[expect(
         clippy::too_many_arguments,
         reason = "registers all validated WebSocket upgrade metadata atomically"
@@ -279,8 +259,6 @@ impl WsHub {
         Some(ws_id)
     }
 
-    /// Completes `on_connect` (or an inbound message) on `ws_id`, queuing an optional reply
-    /// frame and returning the next queued inbound message on this socket (if any).
     pub(crate) fn finish_dispatch(
         &self,
         ws_id: u64,
@@ -321,7 +299,6 @@ impl WsHub {
             .remove(&ws_id);
     }
 
-    /// Broadcasts `events` as `OP_TEXT` WebSocket frames to all matching `ws_sessions`.
     pub(crate) fn publish(&self, events: &[SsePublishSpec]) {
         if events.is_empty() {
             return;
@@ -357,7 +334,6 @@ impl WsHub {
         }
     }
 
-    /// Returns the count of active WebSocket sessions in `ws_sessions`.
     pub(crate) fn active_client_count(&self) -> usize {
         self.state
             .lock()
@@ -366,7 +342,6 @@ impl WsHub {
             .len()
     }
 
-    /// Gracefully shuts down all open WebSocket sessions and joins `mo-api-ws`.
     pub(crate) fn shutdown(&self) {
         {
             let mut st = self
@@ -393,8 +368,6 @@ impl Drop for WsHub {
     }
 }
 
-/// Encodes a WebSocket response body as either `OP_BINARY` (`application/octet-stream`) or
-/// `OP_TEXT`, returning `None` if `body` is empty and `Err(1011)` if larger than `MAX_MESSAGE`.
 pub(crate) fn encode_reply_frame(
     content_type: Option<&str>,
     body: &[u8],
@@ -979,7 +952,6 @@ mod tests {
         );
         assert_eq!(hub.active_client_count(), 1);
 
-        // Client ignores pings -> receives PING (0x89, 0) and then Close(1001) after idle_timeout.
         let mut received = Vec::new();
         c1.read_to_end(&mut received)?;
         assert!(

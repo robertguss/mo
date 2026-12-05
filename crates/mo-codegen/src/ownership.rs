@@ -1,6 +1,3 @@
-//! Ability verification, whole-program borrow inference, and backward reference liveness
-//! matching `src/codegen/ownership.c`.
-
 use mo_bytecode::{
     ABILITY_EQUAL, ABILITY_HASH, CaseShape, FunctionKind, NO_INDEX, ParamOwnership, TypeKind,
     types::compute_abilities,
@@ -650,7 +647,6 @@ impl<'a> Compiler<'a> {
                     && self.live_walk(func_idx, children[0], live, depth + 1);
             }
 
-            // Join node
             let join_idx = self.node(node_id).index as usize;
             let binds = self.node(node_id).binds.clone();
             let child0 = self.node(node_id).children[0];

@@ -1,9 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Pure-Rust CLI test helper binary (`mo-test-cli`) providing codec round-trip,
-//! diagnostic rendering golden fixtures, `E1401` stack-fault rendering, and
-//! module-path conversion for `ci/check_cli.py`, `ci/cli_*.py`, and `ci/library_map.sh`.
-
 use std::env;
 use std::fs;
 use std::io::{self, Write};

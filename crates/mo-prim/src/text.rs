@@ -34,8 +34,6 @@ fn hex_digit_count(mut n: u32) -> usize {
     digits
 }
 
-/// Quotes and escapes `s` as a valid Mo string/char literal (reference 2.1 and 9.2),
-/// escaping C0/C1 controls, invisible/bidi scalars, delimiter, backslash, and `#{`.
 fn quote_prim(s: &str, delimiter: u8) -> Result<String, PrimError> {
     let bytes = s.as_bytes();
     let delim_char = char::from(delimiter);
@@ -659,7 +657,6 @@ pub fn call(
             Ok(heap.text_slice(&mut args[0], start, end - start)?)
         }
 
-        // Char primitives
         PrimId::CharCode => Ok(Value::Int(i64::from(args[0].as_char() as u32))),
         PrimId::CharIsAsciiDigit => Ok(Value::Bool(args[0].as_char().is_ascii_digit())),
         PrimId::CharIsAsciiLetter => Ok(Value::Bool(args[0].as_char().is_ascii_alphabetic())),
@@ -678,7 +675,6 @@ pub fn call(
             Ok(heap.alloc_text(q)?)
         }
 
-        // Bytes primitives
         PrimId::BytesCompare => Ok(ordering_value(args[0].as_bytes().cmp(args[1].as_bytes()))),
         PrimId::BytesSize => Ok(Value::Int(args[0].as_bytes().len() as i64)),
         PrimId::BytesIsEmpty => Ok(Value::Bool(args[0].as_bytes().is_empty())),

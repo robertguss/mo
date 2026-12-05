@@ -1,5 +1,3 @@
-## Unicode 16.0 operations of reference section 14. The C primitives own the algorithms;
-## these tests pin their results through the Mo module.
 module Unicode16
 
 test "letter follows Unicode general category L, not Alphabetic"

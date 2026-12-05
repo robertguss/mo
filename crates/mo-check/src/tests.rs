@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use mo_base::{DiagBag, Diagnostic, SourceMap, Span};
 use mo_def::limits::{
-    MO_LIMIT_FILE_SIZE, MO_LIMIT_FILES, MO_LIMIT_MODULE_IMPORTS, MO_LIMIT_PATH_SIZE,
-    MO_LIMIT_PROGRAM_SIZE,
+    MO_LIMIT_FILE_SIZE, MO_LIMIT_FILES, MO_LIMIT_MANIFEST_SIZE, MO_LIMIT_MODULE_IMPORTS,
+    MO_LIMIT_PATH_SIZE, MO_LIMIT_PROGRAM_SIZE,
 };
 use mo_def::{ErrorCode, HOSTOPS, PRIMS};
 use mo_syntax::{DURATION_UNITS, SyntaxKind, parse_module};
@@ -17,7 +17,7 @@ use crate::abilities::{
 use crate::checked::{
     CheckedEntryResult, CheckedSpecKind, QueryEntryStatus, QueryInput, ServiceReply,
 };
-use crate::embedded::{DEFAULT_EMBEDDED_LIBRARY, default_embedded_library, default_library_root};
+use crate::embedded::{default_embedded_library, default_library_root};
 use crate::ids::{FuncSigId, ModuleId, SymRef};
 use crate::infer::infer_function;
 use crate::load::{
@@ -183,7 +183,6 @@ fn parse_into_module(
 #[test]
 fn embedded_library_matches_disk_lib() {
     let embedded = default_embedded_library();
-    assert_eq!(embedded.files.len(), DEFAULT_EMBEDDED_LIBRARY.files.len());
     assert!(default_library_root().is_some());
 
     let lib_root = repo_root().join("lib");
@@ -211,7 +210,6 @@ fn embedded_library_matches_disk_lib() {
         disk_files.len(),
         "embedded lib file count must equal disk lib/**/*.mo"
     );
-    assert!(embedded.files.len() >= 20);
     assert!(embedded.find("arvo/cookie.mo").is_none());
     for (emb, (rel, bytes)) in embedded.files.iter().zip(disk_files.iter()) {
         assert_eq!(emb.path, rel);
@@ -585,7 +583,6 @@ fn corpus_diagnostics_byte_for_byte() {
                             continue;
                         };
                         if prepare_signatures(&set, &names, &mut diags).is_none() {
-                            // ok
                         } else {
                             failures.push(format!("{input}: expected signature failure"));
                             continue;
@@ -646,7 +643,6 @@ fn corpus_diagnostics_byte_for_byte() {
         }
     }
 
-    // Exhaustive check: every *.diag file on disk must be covered.
     let mut disk_diags: Vec<String> = fs::read_dir(root.join("tests/check/diagnostics"))
         .unwrap()
         .filter_map(|e| {
@@ -732,7 +728,6 @@ fn confined_files_and_nonblocking_fifo() {
         assert_eq!(diags.items()[0].code, ErrorCode::ModuleOutsideRoot);
         assert_eq!(sources.len(), 1);
 
-        // Symlink to /dev/null is outside root as well.
         fs::remove_file(&linked).unwrap();
         std::os::unix::fs::symlink("/dev/null", &linked).unwrap();
         let mut sources = SourceMap::new();
@@ -749,7 +744,6 @@ fn confined_files_and_nonblocking_fifo() {
         assert_eq!(diags.len(), 1);
         assert_eq!(diags.items()[0].code, ErrorCode::ModuleOutsideRoot);
 
-        // Named pipe (FIFO) under root must fail nonblockingly as unreadable (E0034).
         fs::remove_file(&linked).unwrap();
         let status = std::process::Command::new("mkfifo")
             .arg(&linked)
@@ -770,7 +764,6 @@ fn confined_files_and_nonblocking_fifo() {
         assert_eq!(diags.len(), 1);
         assert_eq!(diags.items()[0].code, ErrorCode::ModuleMissing);
 
-        // Regular file with `//.//` normalized path succeeds.
         fs::remove_file(&linked).unwrap();
         fs::write(&linked, b"module Other\n").unwrap();
         let normalized = format!("{}//.//main.mo", ws.join("root").to_string_lossy());
@@ -783,7 +776,6 @@ fn confined_files_and_nonblocking_fifo() {
             entry.to_string_lossy()
         );
 
-        // Entry itself being a symlink outside root is allowed.
         fs::remove_file(&entry).unwrap();
         let target = ws.write("outside/main.mo", b"module Main\nuse Other\n");
         std::os::unix::fs::symlink(&target, &entry).unwrap();
@@ -806,7 +798,6 @@ fn library_roots_and_reserved_collisions() {
     let helper = ws.write("helper.mo", b"module Helper\nanswer = 1\n");
     let library = ws.join("lib");
 
-    // Nonexistent library directory -> E1102.
     let mut sources = SourceMap::new();
     let mut diags = DiagBag::new();
     assert!(
@@ -821,7 +812,6 @@ fn library_roots_and_reserved_collisions() {
     assert_eq!(diags.len(), 1);
     assert_eq!(diags.items()[0].code, ErrorCode::LibraryUnreadable);
 
-    // Library module referencing missing library helper -> E0034 under canonical library root.
     let support = ws.write("lib/support.mo", b"module Support\nuse Helper\n");
     let mut sources = SourceMap::new();
     let mut diags = DiagBag::new();
@@ -838,7 +828,6 @@ fn library_roots_and_reserved_collisions() {
     assert_eq!(diags.items()[0].code, ErrorCode::ModuleMissing);
     assert_eq!(diags.items()[0].primary.span.file, 1);
 
-    // Adding lib/helper.mo makes both Main and Support resolve to library Helper.
     let lib_helper = ws.write("lib/helper.mo", b"module Helper\nanswer = 2\n");
     let mut sources = SourceMap::new();
     let mut diags = DiagBag::new();
@@ -854,7 +843,6 @@ fn library_roots_and_reserved_collisions() {
     assert!(set.module(main_target).library);
     assert_eq!(set.modules[2].uses[0], main_target);
 
-    // Library entry file is marked as library module 0 and not loaded twice.
     let mut sources = SourceMap::new();
     let mut diags = DiagBag::new();
     let set = load_program(
@@ -869,7 +857,6 @@ fn library_roots_and_reserved_collisions() {
     assert_eq!(set.modules[0].name, "Support");
     assert_eq!(set.modules[1].name, "Helper");
 
-    // Program file with same module name as library file -> E0037.
     let mut sources = SourceMap::new();
     let mut diags = DiagBag::new();
     assert!(
@@ -884,7 +871,6 @@ fn library_roots_and_reserved_collisions() {
     assert_eq!(diags.len(), 1);
     assert_eq!(diags.items()[0].code, ErrorCode::ModuleReserved);
 
-    // Wrong module name inside library -> E0035.
     fs::write(&lib_helper, b"module Wrong\n").unwrap();
     let mut sources = SourceMap::new();
     let mut diags = DiagBag::new();
@@ -937,7 +923,6 @@ fn loading_labels_cycles_mismatch_and_long_path() {
         "Third"
     );
 
-    // Module name mismatch with secondary label.
     fs::write(&entry, b"module Main\nuse XmlReader\n").unwrap();
     let xml = ws.write("xml-reader.mo", b"module XMLReader\n");
     let mut sources = SourceMap::new();
@@ -957,7 +942,6 @@ fn loading_labels_cycles_mismatch_and_long_path() {
     assert_eq!(diags.items()[0].secondary[0].span.file, 1);
     assert_eq!(diags.items()[0].secondary[0].span.start, 7);
 
-    // Path conversion overflow -> E1004.
     fs::remove_file(&xml).unwrap();
     let mut long_use = String::from("module Main\nuse ");
     for _ in 0..(MO_LIMIT_PATH_SIZE - 2) {
@@ -1026,7 +1010,6 @@ fn independent_errors_and_name_rules_with_fixes() {
     assert_eq!(diags.items()[2].code, ErrorCode::ExposeName);
     assert_eq!(diags.items()[2].primary.span.file, 1);
 
-    // Direct case import fix (E0042) produces valid source across all three list positions.
     let money = "module Money\nexpose Choice(..), Money\nenum Choice\n Ready\n Done\nend\nstruct Money\n value: Int\nend\n";
     for imports in ["Ready", "Ready, Choice", "Choice, Ready"] {
         let input = format!("module Main\nuse Money{{{imports}}}\n");
@@ -1138,7 +1121,6 @@ fn function_signatures_and_native_table_parity() {
     assert_eq!(sigs.types.get(cb_ty.arguments[1]).name, "Unit");
     assert_eq!(cb_ty.arguments[1], visit_ty.arguments[1]);
 
-    // Verify full native table loaded cleanly from mo-def PRIMS + HOSTOPS + Sqlite.in_memory + 5 duration units.
     assert_eq!(
         sigs.native.len(),
         PRIMS.len() + HOSTOPS.len() + 1 + DURATION_UNITS.len()
@@ -1152,7 +1134,6 @@ fn function_signatures_and_native_table_parity() {
         assert_eq!(dur.qualified, format!("Int.{unit}"));
         assert!(!dur.spec_only);
     }
-    // Verify non-fn native constants (e.g. Set.empty, Bytes.empty) are not wrapped as Function types.
     let (_, set_empty) = sigs.find_native("Set", "empty").unwrap();
     assert_eq!(sigs.types.get(set_empty.ty).kind, SourceTypeKind::Named);
     assert_eq!(sigs.types.get(set_empty.ty).name, "Set");
@@ -1210,6 +1191,46 @@ fn package_prefixes_and_root_overrides_match_declared_keys() {
         CheckStage::Full,
     );
     assert!(out.ok(), "{:?}", out.diags.items());
+}
+
+#[test]
+fn disk_and_bundle_manifests_enforce_the_same_size_limit() {
+    let ws = TempDir::new("manifest-size");
+    let main = b"module Main\nfn main() : Int\n  42\nend\n";
+    let entry = ws.write("main.mo", main);
+    let options = no_lib_options();
+    let limit = MO_LIMIT_MANIFEST_SIZE as usize;
+    let mut manifest = b"[package]\nname = \"manifest-size\"\n".to_vec();
+    manifest.resize(limit + 1, b'\n');
+    for length in [limit, limit + 1] {
+        let bytes = &manifest[..length];
+        ws.write("mo.toml", bytes);
+        let disk = run_stage(entry.to_str().unwrap(), &options, CheckStage::Full);
+
+        let mut sources = SourceMap::new();
+        sources.add_bytes("main.mo", main).unwrap();
+        sources.add_bytes("mo.toml", bytes).unwrap();
+        let mut bundle_diags = DiagBag::new();
+        let bundle = crate::load_bundle_with_library(&mut sources, &options, &mut bundle_diags);
+
+        if length == limit {
+            assert!(disk.ok(), "{:?}", disk.diags.items());
+            assert!(
+                bundle.is_some() && !bundle_diags.has_any(),
+                "{:?}",
+                bundle_diags.items()
+            );
+        } else {
+            assert!(!disk.ok());
+            assert!(bundle.is_none());
+            for bag in [&disk.diags, &bundle_diags] {
+                assert_eq!(bag.len(), 1, "{:?}", bag.items());
+                let diag = &bag.items()[0];
+                assert_eq!(diag.code, ErrorCode::PackageManifest);
+                assert_eq!(diag.message.as_str_lossy(), "mo.toml exceeds 64 KiB");
+            }
+        }
+    }
 }
 
 #[test]
@@ -1281,8 +1302,6 @@ fn package_manifests_full_parity() {
             .all(|m| !(m.name == "Main" && m.is_dependency()))
     );
 
-    // Local shadow, package-qualified namespace resolution (`use PkgA.Utils as UtilsA`),
-    // two deps defining the same `module Utils`, and `use ... as` checks.
     ws.write(
         "dep_acme/src/acme/cookie.mo",
         b"module Acme.Cookie\nexpose external_acme\nfn external_acme() : Int\n  99\nend\n",
@@ -1328,7 +1347,6 @@ fn package_manifests_full_parity() {
         out.diags.items()
     );
 
-    // Using the named import does not count as using the alias.
     fs::write(
         &entry,
         b"module Main\nuse PkgA.Utils as UnusedA{val}\nfn main() : Int\n  val()\nend\n",
@@ -1349,7 +1367,6 @@ fn package_manifests_full_parity() {
     );
     assert_eq!(out.diags.len(), 1, "{:?}", out.diags.items());
 
-    // Undeclared transitive dependency import triggers E1110.
     fs::write(
         &manifest,
         b"[package]\nname = \"trans-app\"\n[dependencies]\nalpha = { path = \"../dep_src\" }\n",
@@ -1378,7 +1395,6 @@ fn package_manifests_full_parity() {
     );
     fs::remove_file(&local_alpha).unwrap();
 
-    // Ambiguous dependency module -> E1110.
     ws.write(
         "dep_dup1/shared.mo",
         b"module Shared\nexpose v\nfn v() : Int\n  1\nend\n",
@@ -1405,7 +1421,6 @@ fn package_manifests_full_parity() {
     assert_eq!(out.diags.len(), 1);
     assert_eq!(out.diags.items()[0].code, ErrorCode::PackageManifest);
 
-    // Circular mo.toml dependency -> E1110.
     ws.write(
         "cyc_a/mo.toml",
         b"[package]\nname = \"a\"\n[dependencies]\nb = { path = \"../cyc_b\" }\n",
@@ -1423,7 +1438,6 @@ fn package_manifests_full_parity() {
     assert_eq!(out.diags.len(), 1);
     assert_eq!(out.diags.items()[0].code, ErrorCode::PackageManifest);
 
-    // Malformed manifests + NUL byte -> E1110.
     let bad_manifests: [&[u8]; 10] = [
         b"[broken\n",
         b"[workspace]\nname = \"x\"\n",
@@ -1450,13 +1464,103 @@ fn package_manifests_full_parity() {
 }
 
 #[test]
+fn package_manifest_diagnostics_identify_the_invalid_field_or_selector() {
+    let ws = TempDir::new("manifest-diagnostics");
+    let entry = ws.write("main.mo", b"module Main\nfn main()\n  Unit\nend\n");
+    let entry = entry.to_str().unwrap();
+    let options = LoadOptions::default();
+    ws.write(
+        "mo.toml",
+        b"[package]\r\nname = \"demo#1\" # label\r\nversion = \"1.2.3\"\r\n",
+    );
+    let valid = run_stage(entry, &options, CheckStage::Full);
+    assert!(valid.ok(), "{:?}", valid.diags.items());
+
+    let package_cases = [
+        ("name = \"other\"", "duplicate package name in mo.toml"),
+        ("version = 1", "package fields in mo.toml must be strings"),
+        (
+            "version = \"1.2.3\" extra",
+            "unexpected trailing tokens in mo.toml",
+        ),
+        (
+            "version = \"\"",
+            "package version in mo.toml cannot be empty",
+        ),
+        ("version = \"1.2.3\n", "unterminated string in mo.toml"),
+        ("[package]", "duplicate [package] section in mo.toml"),
+        (
+            "unknown = \"value\"",
+            "unknown key under [package] in mo.toml",
+        ),
+    ];
+    let dependency_cases = [
+        (
+            r#"{ path = "dep", allow = "Clock" }"#,
+            "allow in mo.toml must be a list of capability names",
+        ),
+        (
+            r#"{ path = "dep", allow = [], allow = ["Clock"] }"#,
+            "duplicate allow key in dependency table",
+        ),
+        (
+            r#"{ path = "dep", allow = ["Int"] }"#,
+            "allow in mo.toml names something that is not a capability",
+        ),
+        (
+            r#"{ path = "dep", src = "" }"#,
+            "dependency src in mo.toml cannot be empty",
+        ),
+        (
+            r#"{ path = "dep", src = "a", src = "b" }"#,
+            "duplicate src key in dependency table",
+        ),
+        (
+            r#"{ path = "dep", }"#,
+            "trailing comma in dependency inline table in mo.toml",
+        ),
+        (
+            r#"{ git = "https://example.com/library", version = "v1.2.3" }"#,
+            "version in mo.toml must be strict X.Y.Z semantic version",
+        ),
+        (
+            r#"{ git = "https://example.com/library", version = "1.2.3", rev = "v1.2.3" }"#,
+            "a dependency table in mo.toml requires path = \"...\", or git = \"...\" with version = \"...\" or rev = \"...\"",
+        ),
+    ];
+    let cases = package_cases
+        .map(|(line, message)| (format!("[package]\nname = \"demo\"\n{line}\n"), message))
+        .into_iter()
+        .chain(dependency_cases.map(|(table, message)| {
+            (
+                format!("[package]\nname = \"demo\"\n[dependencies]\nexample = {table}\n"),
+                message,
+            )
+        }));
+    for (manifest, expected) in cases {
+        ws.write("mo.toml", manifest.as_bytes());
+        let out = run_stage(entry, &options, CheckStage::Load);
+        let diagnostics = out.diags.items();
+        assert_eq!(diagnostics.len(), 1, "{manifest}: {diagnostics:?}");
+        assert_eq!(
+            diagnostics[0].code,
+            ErrorCode::PackageManifest,
+            "{manifest}"
+        );
+        assert_eq!(
+            diagnostics[0].message.as_str_lossy(),
+            expected,
+            "{manifest}"
+        );
+    }
+}
+
+#[test]
 fn abilities_customizers_cycles_and_depth_limit() {
     assert_eq!(snake_case_name("FooBar"), "foo_bar");
     assert_eq!(snake_case_name("HTTPServer"), "http_server");
     assert_eq!(snake_case_name("FOOBar"), "foo_bar");
 
-    // 1. Recursive nominal type, customizers (compare/to_text/to_json/from_json), Json enum
-    //    snake_case collision, capabilities, actors, functions, Map/Set key Hash.
     let ws = TempDir::new("abilities");
     let entry = ws.write(
         "main.mo",
@@ -1489,7 +1593,6 @@ fn abilities_customizers_cycles_and_depth_limit() {
     let interfaces = out.interfaces.unwrap();
     let mut sigs = out.signatures.unwrap();
 
-    // Check Json.Json and Json.JsonNumber native lookup + Json.schema phantom T parameter mask.
     let json_ty = json_type(&interfaces, &sigs, "Json").unwrap();
     let json_num_ty = json_type(&interfaces, &sigs, "JsonNumber").unwrap();
     let use_sym = SymRef::new(
@@ -1511,7 +1614,6 @@ fn abilities_customizers_cycles_and_depth_limit() {
 
     let mut ctx = AbilityContext::new(&interfaces, &mut sigs);
 
-    // Custom(Int): Text, Order, Json should bind Function customizers; Equal/Hash derived.
     let p_text = ctx.prove_ability(custom_int, SourceAbility::Text).unwrap();
     assert_eq!(
         ctx.arena.get(p_text).kind,
@@ -1534,7 +1636,6 @@ fn abilities_customizers_cycles_and_depth_limit() {
     assert!(ctx.arena.get(p_json).encode_function.is_some());
     assert!(ctx.arena.get(p_json).decode_function.is_some());
 
-    // Recursive Tree(Int): Equal, Hash, Order, Text, Json all succeed via cyclic graph!
     for ab in [
         SourceAbility::Equal,
         SourceAbility::Hash,
@@ -1546,13 +1647,11 @@ fn abilities_customizers_cycles_and_depth_limit() {
         assert_eq!(ctx.arena.get(p).kind, AbilityImplementationKind::Derived);
     }
 
-    // Json.Json & Json.JsonNumber have native Json.
     let p_j = ctx.prove_ability(json_ty, SourceAbility::Json).unwrap();
     assert_eq!(ctx.arena.get(p_j).kind, AbilityImplementationKind::Native);
     let p_jn = ctx.prove_ability(json_num_ty, SourceAbility::Json).unwrap();
     assert_eq!(ctx.arena.get(p_jn).kind, AbilityImplementationKind::Native);
 
-    // ClashJson has Equal, but fails Json due to snake_case tag collision ("foo_bar").
     assert!(
         ctx.prove_ability(clash_json, SourceAbility::Equal)
             .is_some()
@@ -1561,7 +1660,6 @@ fn abilities_customizers_cycles_and_depth_limit() {
     assert_eq!(ctx.error.as_ref().unwrap().code, ErrorCode::AbilityMissing);
     ctx.reset_cache();
 
-    // Map(Text, Int) has Json, Map(Int, Text) lacks Json.
     assert!(
         ctx.prove_ability(map_txt_int, SourceAbility::Json)
             .is_some()
@@ -1573,7 +1671,6 @@ fn abilities_customizers_cycles_and_depth_limit() {
     assert_eq!(ctx.error.as_ref().unwrap().code, ErrorCode::AbilityMissing);
     ctx.reset_cache();
 
-    // Actors, functions, and all 15 capabilities lack every ability.
     for denied_ty in [worker_ty, fn_ty] {
         assert!(ctx.prove_ability(denied_ty, SourceAbility::Equal).is_none());
         assert_eq!(ctx.error.as_ref().unwrap().code, ErrorCode::AbilityMissing);
@@ -1586,7 +1683,6 @@ fn abilities_customizers_cycles_and_depth_limit() {
         ctx.reset_cache();
     }
 
-    // Sqlite.Value has Text (Blob uses standalone native proof), while Bytes lacks Text.
     let sqlite_val = ctx.signatures.types.intern_builtin("Sqlite.Value");
     let bytes_ty = ctx.signatures.types.intern_builtin("Bytes");
     assert!(ctx.prove_ability(sqlite_val, SourceAbility::Text).is_some());
@@ -1594,7 +1690,6 @@ fn abilities_customizers_cycles_and_depth_limit() {
     assert_eq!(ctx.error.as_ref().unwrap().code, ErrorCode::AbilityMissing);
     ctx.reset_cache();
 
-    // 2. Ability dependency depth limit (E1108): 2048 nested structs in Set(Option(R0)).
     let mut deep_src = String::from("module Main\n");
     for i in 0..2048 {
         if i + 1 < 2048 {
@@ -1617,7 +1712,6 @@ fn abilities_customizers_cycles_and_depth_limit() {
 #[test]
 fn nonregular_mutual_data_recursion_and_service_expr_type_resolvers() {
     let ws = TempDir::new("recursion");
-    // Mutual nonregular generic data cycle: A(T) -> B(List(T)) -> A(T) -> E0084.
     let mut_entry = ws.write(
         "mutual/main.mo",
         b"module Main\nstruct A(T)\n  b: B(List(T))\nend\nstruct B(U)\n  a: A(U)\nend\n",
@@ -1636,7 +1730,6 @@ fn nonregular_mutual_data_recursion_and_service_expr_type_resolvers() {
             .contains("A holds B")
     );
 
-    // Implicit loading of Api/Json/Date/Sqlite when source mentions `api` and `Sqlite`.
     let api_entry = ws.write(
         "implicit/main.mo",
         b"module Main\n\
@@ -1661,7 +1754,6 @@ fn nonregular_mutual_data_recursion_and_service_expr_type_resolvers() {
     assert!(set.modules.iter().any(|m| m.name == "Json"));
     assert!(set.modules.iter().any(|m| m.name == "Date"));
 
-    // Test resolve_service_type and resolve_expression_type.
     let svc_entry = ws.write(
         "svc/main.mo",
         b"module Main\nstruct State\n  n: Int\nend\n\
@@ -1696,7 +1788,6 @@ fn nonregular_mutual_data_recursion_and_service_expr_type_resolvers() {
     assert_eq!(svc_sigs.types.get(state_ty).name, "State");
     assert!(!d.has_any());
 
-    // Expression type resolution inside `fn id(x: T) : T` resolves `T` to `id`'s parameter.
     let fn_sym = SymRef::new(
         ModuleId(0),
         svc_ifaces
@@ -1734,7 +1825,6 @@ fn source_size_and_path_limits() {
     assert_eq!(out.diags.len(), 1);
     assert_eq!(out.diags.items()[0].code, ErrorCode::PathTooLong);
 
-    // Program size limit (9 * 8 MiB > 64 MiB).
     let mut main_src = String::from("module Main\n");
     for i in 0..9 {
         main_src.push_str(&format!("use M{i}\n"));
@@ -1875,7 +1965,6 @@ fn check_inline_program(
 
 #[test]
 fn body_inference_literals_map_keys_and_nesting_depth() {
-    // 1. Exact Int / Byte / Decimal / Float literal boundaries (incl. 2^1024 - 2^970 binary/decimal).
     let bin_ok = format!("0b{}{}", "1".repeat(53), "0".repeat(971));
     let bin_over = format!("0b{}1{}", "1".repeat(53), "0".repeat(970));
     let hex_over = format!("0x{}", "f".repeat(257));
@@ -1910,7 +1999,6 @@ fn body_inference_literals_map_keys_and_nesting_depth() {
         }
     }
 
-    // 2. Number parameter range fits narrowest Number (Int).
     let (prog, diags) = check_inline_program(
         "module Main\nfn f(x: T) : T where T: Number\n  x + 9223372036854775808\nend\nfn main() : Int\n  f(1)\nend\n",
         false,
@@ -1918,7 +2006,6 @@ fn body_inference_literals_map_keys_and_nesting_depth() {
     assert!(prog.is_none());
     assert_eq!(diags.items()[0].code, ErrorCode::LiteralRange);
 
-    // 3. Canonical map literal key duplicate detection (0x1 == 1, 1.00 == 1, -0 == 0, \u{61} == 'a').
     for (ty, keys, dup) in [
         ("Int", "1: 3, 0x1: 5", true),
         ("Int", "-0: 3, 0: 5", true),
@@ -1936,7 +2023,6 @@ fn body_inference_literals_map_keys_and_nesting_depth() {
         }
     }
 
-    // 4. 255-level expression nesting passes on MO_SOURCE_STACK_SIZE (matching C test_check_bodies.c).
     let depth = (mo_def::limits::MO_LIMIT_NESTING_DEPTH as usize) - 1;
     let mut deep = String::from(
         "module Main\nfn run(a: Bool, b: Bool, c: Bool, d: Range, e: Int, f: Int, g: Int, h: fn(Bool) : Int) : Bool\n",
@@ -1963,7 +2049,6 @@ fn body_inference_literals_map_keys_and_nesting_depth() {
         .join()
         .unwrap();
 
-    // 5. Tailored E0074 on Result `or`.
     let (prog, diags) = check_inline_program(
         "module Main\nfn run(r: Result(Int, Text)) : Int\n  r or 0\nend\nfn main()\nend\n",
         false,
@@ -1980,7 +2065,6 @@ fn body_inference_literals_map_keys_and_nesting_depth() {
 
 #[test]
 fn maranget_pattern_exhaustiveness_byte_domain_and_work_budget() {
-    // 1. Byte 255 vs 256 complete coverage.
     for count in [255u32, 256u32] {
         let mut src = String::from("module Main\nfn run(value: Byte) : Int\n  case value\n");
         for i in 0..count {
@@ -2004,7 +2088,6 @@ fn maranget_pattern_exhaustiveness_byte_domain_and_work_budget() {
         }
     }
 
-    // 2. Diagonal 20-column Bool matrix hits per-function work budget cleanly (E1104).
     let mut diag_src = String::from("module Main\nfn run(value: (Bool");
     for _ in 1..20 {
         diag_src.push_str(", Bool");
@@ -2031,7 +2114,6 @@ fn maranget_pattern_exhaustiveness_byte_domain_and_work_budget() {
     assert!(prog.is_none());
     assert_eq!(diags.items()[0].code, ErrorCode::CheckWork);
 
-    // 3. Catch-all on choice type refused (E0078) and named-pattern fix (E0065) repairs source.
     let (prog, diags) = check_inline_program(
         "module Main\nfn run(opt: Option(Int)) : Int\n  case opt\n    _: 0\n  end\nend\nfn main()\nend\n",
         false,
@@ -2058,8 +2140,6 @@ fn maranget_pattern_exhaustiveness_byte_domain_and_work_budget() {
 
 #[test]
 fn captures_polymorphic_recursion_and_constant_dag_ordering() {
-    // 1. Lambda cannot write captured outer `var` (E0090), nor pass capability-capturing lambda to
-    //    generic function that stores it (E0055/E0056/E0057).
     let (prog, diags) = check_inline_program(
         "module Main\nfn main()\n  var x = 0\n  f = fn()\n    x = 1\n  end\n  f()\n  assert x == 1\nend\n",
         false,
@@ -2075,7 +2155,6 @@ fn captures_polymorphic_recursion_and_constant_dag_ordering() {
     assert!(prog.is_none());
     assert_eq!(diags.items()[0].code, ErrorCode::CapabilityCapture);
 
-    // 2. Mutual polymorphic recursion cycle detected (E0083).
     let (prog, diags) = check_inline_program(
         "module Main\nfn a(x: T) : Int\n  b([x])\nend\nfn b(y: U) : Int\n  a(y)\nend\nfn main()\nend\n",
         false,
@@ -2083,7 +2162,6 @@ fn captures_polymorphic_recursion_and_constant_dag_ordering() {
     assert!(prog.is_none());
     assert_eq!(diags.items()[0].code, ErrorCode::PolymorphicRecursion);
 
-    // 3. 5,000-node deep constant dependency chain orders topologically without stack overflow.
     let mut chain = String::from("module Main\n");
     for i in 0..5000 {
         if i + 1 < 5000 {
@@ -2107,7 +2185,6 @@ fn captures_polymorphic_recursion_and_constant_dag_ordering() {
     );
     assert_eq!(prog.entry.result, CheckedEntryResult::Status);
 
-    // 4. Constant cycle through library HOF (`List.map`) detected (E0089), and `?`-name Bool check (E0088).
     let (prog, diags) = check_inline_program(
         "module Main\nvalue = [1].map(reader).size\nfn reader(_n: Int) : Int\n  value\nend\nfn main()\nend\n",
         true,
@@ -2122,7 +2199,6 @@ fn captures_polymorphic_recursion_and_constant_dag_ordering() {
 
 #[test]
 fn services_fixes_promises_queries_migrations_and_apis() {
-    // 1. Durable actor handlers reply classification, promises/anchors, and query/migration entry helpers.
     let svc_src = "module Main\n\
                    struct State\n  value: Int\nend\n\
                    struct OldState\n  value: Int\nend\n\
@@ -2150,7 +2226,6 @@ fn services_fixes_promises_queries_migrations_and_apis() {
     );
     let mut prog = prog.unwrap();
     assert_eq!(prog.services.len(), 1);
-    assert!(prog.services[0].is_actor);
     assert!(prog.services[0].is_durable);
     assert_eq!(prog.services[0].tools.len(), 3);
     assert_eq!(prog.services[0].tools[0].reply, ServiceReply::ReadOnly);
@@ -2187,7 +2262,6 @@ fn services_fixes_promises_queries_migrations_and_apis() {
     let mres = check_migration_entry(&mut prog, b"migrate", old_ty, &mut mdiags);
     assert!(matches!(mres, QueryEntryStatus::Accepted(_)) && !mdiags.has_any());
 
-    // 2. Bare `State` return in actor call produces E0103 with an auto-fix that compiles cleanly.
     let bare_state = "module Main\n\
                       durable actor Counter\n  state Int = 0\n  calls bump\nend\n\
                       fn bump(state: Int, _now: Time) : Int\n  state + 1\nend\n";
@@ -2213,7 +2287,6 @@ fn services_fixes_promises_queries_migrations_and_apis() {
         );
     }
 
-    // 3. HTTP `api` block with actor, route, `mcp "/mcp"`, `Actor.state`, `ApiTest.mcp_call`, `main` actor capability.
     let api_src = "module Main\n\
                    use Api\n\
                    use Json\n\
@@ -2247,7 +2320,6 @@ fn services_fixes_promises_queries_migrations_and_apis() {
     );
     let prog = prog.unwrap();
     assert_eq!(prog.services.len(), 1);
-    assert!(prog.services[0].is_actor);
     assert!(prog.services[0].is_durable);
     assert_eq!(prog.apis.len(), 1);
     assert_eq!(prog.apis[0].routes.len(), 1);
@@ -2275,7 +2347,6 @@ fn services_fixes_promises_queries_migrations_and_apis() {
     assert_eq!(prog.apis[0].actors.len(), 1);
     assert_eq!(prog.entry.capabilities.len(), 2);
 
-    // 4. Ephemeral actor refused for query; Actor.state outside spec emits E0098; Simulation.* emits E0099.
     let eph_src = "module Main\nstruct EState\n  v: Int\nend\nactor E\n  state EState = EState(v: 0)\n  calls peek\nend\nfn peek(s: EState, _t: Time) : Int\n  s.v\nend\nfn inspect(s: EState) : Int\n  s.v\nend\nfn main()\nend\n";
     let (mut eprog, ediags) = check_inline_program(eph_src, false);
     assert!(!ediags.has_any(), "{:?}", ediags.items());
@@ -2298,14 +2369,13 @@ fn services_fixes_promises_queries_migrations_and_apis() {
     let sim_bad = "module Main\nfn main()\nend\ntest \"old sim\"\n  _ = Simulation.start(Main, Time.parse(\"2026-01-01T00:00:00Z\") or stop \"t\")\nend\n";
     let (p_sim, d_sim) = check_inline_program(sim_bad, true);
     assert!(p_sim.is_none());
-    assert_eq!(d_sim.items()[0].code, ErrorCode::ServiceBlock);
+    assert_eq!(d_sim.items()[0].code, ErrorCode::ImportMissing);
 }
 
 #[test]
 fn check_internal_limit_error_codes_exercised() {
     use mo_def::limits::MO_LIMIT_PROGRAM_CHECK_WORK;
 
-    // 1. E1059 (LibraryTooBig): real library folder walk exceeding entry limit.
     let lib_dir = std::env::temp_dir().join(format!("mo-check-lib-limit-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&lib_dir);
     std::fs::create_dir_all(&lib_dir).unwrap();
@@ -2338,7 +2408,6 @@ fn check_internal_limit_error_codes_exercised() {
     );
     let _ = std::fs::remove_dir_all(&lib_dir);
 
-    // 2. E1060 (TooManyImports) & E1100 (TooManyProgramImports): real import expansion.
     let mut sources = SourceMap::new();
     sources
         .add_bytes(
@@ -2396,7 +2465,6 @@ fn check_internal_limit_error_codes_exercised() {
         d_prog.items()
     );
 
-    // 3. E1107 (CheckProgramWork): real check_imports guard when work reaches budget.
     let mut full_diags = DiagBag::new();
     let interfaces = resolve_modules(&set, &mut full_diags).expect("resolve modules");
     let mut signatures = crate::prepare_available_signatures(&set, &interfaces, &mut full_diags)
@@ -2423,8 +2491,6 @@ fn check_internal_limit_error_codes_exercised() {
 fn cross_module_named_pattern_defaults_do_not_overflow_caller_syntax_tree() {
     use std::fmt::Write as _;
 
-    // Give `Lib` many more AST nodes than `Main` so any `NodeId` from `Lib`'s
-    // declaration (`field.name_node`) would index out of bounds in `Main`'s tree.
     let mut lib_src = String::from("module Lib\nexpose Action(..)\n\n");
     for i in 0..80 {
         let _ = writeln!(lib_src, "fn helper_{i}(x: Int) : Int\n  x + {i}\nend\n");
@@ -2463,7 +2529,6 @@ fn cross_module_named_pattern_defaults_do_not_overflow_caller_syntax_tree() {
 
 #[test]
 fn slice_1_4_generics_else_user_ability_and_scoped_captures() {
-    // 1. Scoped `List.sort_by` + `List.map` + user HOF forwarding (`cap-closure-scoped`).
     let mut sources = SourceMap::new();
     let mut diags = DiagBag::new();
     let opts = LoadOptions {
@@ -2482,7 +2547,6 @@ fn slice_1_4_generics_else_user_ability_and_scoped_captures() {
         diags.items()
     );
 
-    // 2. Declaration-order implicit generic parameters (`B` before `A`) and explicit `[Key, Val]`.
     let gen_src = "\
 module Main
 struct User
@@ -2522,9 +2586,6 @@ end
         .collect();
     assert_eq!(param_names, vec!["B", "A"]);
 
-    // 3. Explicit `[User]` stops implicit quantification on typos (`E0048`), `else:` rejects
-    // non-last / redundant (`E0067`), user ability rejects missing (`E0080`) / bad sig (`E0082`),
-    // and escaping capability captures reject with `E0091`.
     for (src, expected_code) in [
         (
             "module Main\nstruct User\n  id: Int\nend\nfn f[User](u: Usre) : User\n  u\nend\nfn main()\nend\n",
@@ -2607,4 +2668,145 @@ end
             db.items()
         );
     }
+}
+
+#[test]
+fn api_statuses_and_scoped_route_templates_are_validated_together() -> Result<(), String> {
+    let source = r#"module Main
+use Api
+
+struct SiteUser
+  id: Int
+end
+
+enum AppError
+  ItemMissing(Int)
+  Forbidden
+end
+
+api
+  static "/assets/" from "public/assets"
+  static "/assets2" from "public/other"
+  auth SiteUser via authenticate
+  scope "/store/"
+    scope "/items"
+      get "/:id/" read_item
+    end
+  end
+  status AppError.ItemMissing(_) = 404
+  status AppError.Forbidden = 403
+end
+
+fn authenticate(_request: Api.Request) : Result(SiteUser, AppError)
+  Ok(SiteUser(id: 1))
+end
+
+fn read_item(id: Int, _user: SiteUser) : Result(Int, AppError)
+  return Error(Forbidden) if id < 0
+  return Error(ItemMissing(id)) if id == 0
+  Ok(id)
+end
+"#;
+    let (checked, diags) = check_inline_program(source, true);
+    let checked = checked.ok_or_else(|| format!("{:?}", diags.items()))?;
+    let [api] = &checked.apis[..] else {
+        return Err(format!("expected one API, found {:?}", checked.apis));
+    };
+    let [route] = &api.routes[..] else {
+        return Err(format!("expected one route, found {:?}", api.routes));
+    };
+    assert_eq!(route.path, "/store/items/:id");
+    assert_eq!(api.statics[0].prefix, "/assets");
+    assert_eq!(api.statics[1].prefix, "/assets2");
+    let codes: Vec<_> = api
+        .statuses
+        .iter()
+        .map(|status| status.status_code)
+        .collect();
+    assert_eq!(codes, [404, 403]);
+
+    let cases = [
+        (
+            r#""/assets2""#,
+            r#""/assets/icons""#,
+            ErrorCode::ApiBlock,
+            "overlapping prefixes",
+        ),
+        (
+            r#""/assets2""#,
+            r#""/docs/reference""#,
+            ErrorCode::ApiBlock,
+            "conflicts with built-in",
+        ),
+        (
+            r#""public/other""#,
+            r#""../public""#,
+            ErrorCode::ApiBlock,
+            "must be a relative path",
+        ),
+        (
+            r#""/items""#,
+            r#""/items//list""#,
+            ErrorCode::ApiBlock,
+            "empty segment",
+        ),
+        (
+            r#""/:id/""#,
+            r#""/:item/""#,
+            ErrorCode::ApiRoute,
+            "no matching parameter",
+        ),
+        (
+            r#""/:id/""#,
+            r#""/:id/:id/""#,
+            ErrorCode::ApiRoute,
+            "repeats a path parameter",
+        ),
+        (
+            "AppError.ItemMissing(_) = 404",
+            "AppError.ItemMissing = 404",
+            ErrorCode::ApiStatus,
+            "with fields needs (_)",
+        ),
+        (
+            "AppError.Forbidden = 403",
+            "AppError.Forbidden(_) = 403",
+            ErrorCode::ApiStatus,
+            "payload-free",
+        ),
+        (
+            "AppError.Forbidden = 403",
+            "AppError.Forbidden = 600",
+            ErrorCode::ApiStatus,
+            "100 to 599",
+        ),
+        (
+            "AppError.Forbidden = 403",
+            "AppError.Unavailable = 503",
+            ErrorCode::ApiStatus,
+            "not returned by any route",
+        ),
+        (
+            "AppError.Forbidden = 403",
+            "ItemMissing(_) = 410",
+            ErrorCode::ApiStatus,
+            "maps the same case twice",
+        ),
+        (
+            "  status AppError.Forbidden = 403\n",
+            "",
+            ErrorCode::ApiStatus,
+            "has no status clause: AppError.Forbidden",
+        ),
+    ];
+    for (valid, invalid, code, message) in cases {
+        let (checked, diags) = check_inline_program(&source.replacen(valid, invalid, 1), true);
+        assert!(checked.is_none(), "{invalid:?} was accepted");
+        let entries = diags.items();
+        assert_eq!(entries.len(), 1, "{invalid:?}: {entries:?}");
+        assert_eq!(entries[0].code, code, "{invalid:?}");
+        let actual = entries[0].message.as_str_lossy();
+        assert!(actual.contains(message), "{invalid:?}: {actual}");
+    }
+    Ok(())
 }

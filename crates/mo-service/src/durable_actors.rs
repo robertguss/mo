@@ -1,6 +1,3 @@
-//! Dedicated durable actor runtime hosts (`ServiceStore` + `ServiceLoop` + `ProtocolServer`)
-//! backing `durable actor Name` declarations in `mo serve`.
-
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -137,29 +134,18 @@ fn drain_actor_messages(
     false
 }
 
-/// Configuration for spawning one [`DurableActorHost`].
 pub struct DurableActorStartConfig {
-    /// Store/upgrade spec opened directly on the dedicated host thread.
     pub bundle_spec: OwnedDurableBundleSpec,
-    /// Declared durable actor type name (`durable actor <Name>`).
     pub actor_name: String,
-    /// Declaring module name.
     pub module_name: String,
-    /// Optional explicit actor selector for upgrade compile jobs when multiple actors exist.
     pub upgrade_actor_selector: Option<String>,
-    /// Current `BytecodeFile` service descriptor index in the active generation.
     pub descriptor: u32,
     pub(crate) api_call_abi: ActorCallAbi,
-    /// Allowed `Host` authorities for MCP protocol requests.
     pub authorities: Vec<String>,
-    /// Optional synchronization bridge with an embedding API host during live upgrade commit.
     pub upgrade_sync: Option<Arc<dyn UpgradeSync>>,
-    /// Optional callback invoked when this durable actor exits cleanly or stops permanently.
     pub on_stop_wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
-/// Running host thread for one `durable actor` backed by `ServiceStore`, `ServiceLoop`, and
-/// `ProtocolServer`.
 pub struct DurableActorHost {
     actor_name: String,
     module_name: String,
@@ -176,7 +162,6 @@ pub struct DurableActorHost {
 }
 
 impl DurableActorHost {
-    /// Starts a dedicated OS thread driving `ServiceLoop` + `ProtocolServer` for one durable actor.
     pub fn start(
         cfg: DurableActorStartConfig,
         output: &mut dyn Write,
@@ -409,36 +394,30 @@ impl DurableActorHost {
         }
     }
 
-    /// Declared `durable actor Name` identifier.
     #[must_use]
     pub fn actor_name(&self) -> &str {
         &self.actor_name
     }
 
-    /// Declaring module name.
     #[must_use]
     pub fn module_name(&self) -> &str {
         &self.module_name
     }
 
-    /// Current generation's `BytecodeFile` service descriptor index.
     #[must_use]
     pub fn descriptor(&self) -> u32 {
         self.descriptor.load(Ordering::Relaxed)
     }
 
-    /// Updates descriptor index when a new `ApiGeneration` attaches to this running durable actor.
     pub fn set_descriptor(&self, idx: u32) {
         self.descriptor.store(idx, Ordering::Relaxed);
     }
 
-    /// Resolved SQLite store path.
     #[must_use]
     pub fn db_path(&self) -> &PathBuf {
         &self.db_path
     }
 
-    /// Returns `true` if `selector` matches this actor's type name, `Module.Actor`, or module name.
     #[must_use]
     pub fn matches_selector(&self, selector: &str) -> bool {
         self.actor_name == selector
@@ -446,7 +425,6 @@ impl DurableActorHost {
             || format!("{}.{}", self.module_name, self.actor_name) == selector
     }
 
-    /// Nonzero exit status requested if the durable supervisor stopped (`69`) or store went unsafe (`70`).
     #[must_use]
     pub fn exit_code(&self) -> Option<i32> {
         if !self.stopped.load(Ordering::Relaxed) {
@@ -456,7 +434,6 @@ impl DurableActorHost {
         (code != 0).then_some(code)
     }
 
-    /// Queries live inspection metadata + state summary + optional Moldable view.
     #[must_use]
     pub fn inspect(&self) -> ActorInspectInfo {
         let sender = {
@@ -486,8 +463,6 @@ impl DurableActorHost {
         }
     }
 
-    /// Opens a bidirectional bridged socket into this durable actor's `ProtocolServer` admin MCP
-    /// listener, writes `req_wire`, and returns the client half to read/stream the HTTP response.
     pub fn forward_mcp_http(&self, req_wire: &[u8]) -> Result<UnixStream, String> {
         if self.stopped.load(Ordering::Relaxed) {
             return Err("durable actor has stopped".to_string());
@@ -507,7 +482,6 @@ impl DurableActorHost {
         Ok(client_end)
     }
 
-    /// Requests graceful shutdown and joins the durable actor thread.
     pub fn shutdown(&self) {
         if let Some(tx) = self
             .tx

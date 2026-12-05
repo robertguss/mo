@@ -1,6 +1,3 @@
-//! Specification lowering: `test`, `example`, `promise`, `allows`/`forbids` anchors,
-//! and service/actor promises & anchors (`src/lower/specs.c` parity).
-
 use mo_check::{CheckedSpec, CheckedSpecId, CheckedSpecKind};
 use mo_core::{FnKind, SpecLine};
 use mo_def::ErrorCode;
@@ -9,8 +6,6 @@ use mo_def::limits::MO_LIMIT_CORE_NODES;
 use crate::context::{LowerResult, Lowering, SpecRef};
 use crate::types::{lower_function_name, lower_instance, lower_type};
 
-/// A library or path-dependency module's specs run only when `mo test` is given its own file
-/// (making it module 0).
 fn is_library_spec(p: &Lowering<'_>, spec: &CheckedSpec) -> bool {
     let m = spec.module;
     if m.0 == 0 {
@@ -29,8 +24,6 @@ fn reserve_spec(
     let span = p.syntax_node(spec.module, spec.syntax).span;
     p.span = span;
 
-    // Check if this (spec_idx, subject) pair was already reserved (specs linked list in C).
-    // For generic promises, multiple concrete subject instances can share one CheckedSpecId.
     let mut cur = p.spec_instances[spec_idx];
     while let Some(inst_idx) = cur {
         p.work(1)?;
@@ -38,7 +31,6 @@ fn reserve_spec(
             return Ok(inst_idx);
         }
         cur = None;
-        // Scan existing instances with the same spec_idx if more than one subject exists.
         for (k, inst) in p.instances.iter().enumerate() {
             if inst.spec == Some(SpecRef::Program(CheckedSpecId(spec_idx as u32)))
                 && inst.subject == subject
@@ -164,8 +156,6 @@ fn reserve_spec(
     Ok(inst_idx)
 }
 
-/// Reserves all promises attached to `subject_idx` whenever a concrete function instance is
-/// lowered after spec tables have been initialized.
 pub(crate) fn lower_subject_specs(p: &mut Lowering<'_>, subject_idx: usize) -> LowerResult<()> {
     if p.promise_heads.is_empty() {
         return Ok(());
@@ -261,8 +251,6 @@ fn lower_service_promises(p: &mut Lowering<'_>) -> LowerResult<()> {
     Ok(())
 }
 
-/// Reserves all program-level specs (tests, examples, anchors, promises on all discovered
-/// instances) and service/actor promises & anchors.
 pub(crate) fn lower_specs(p: &mut Lowering<'_>) -> LowerResult<()> {
     let spec_count = p.program.specs.len();
     let fn_count = p.program.functions.len();
@@ -329,8 +317,6 @@ pub(crate) fn lower_specs(p: &mut Lowering<'_>) -> LowerResult<()> {
         }
     }
 
-    // Snapshot current instance count: `lower_subject_specs` appends new spec instances to
-    // `p.instances`, which do not have `source.is_some()`.
     let initial_len = p.instances.len();
     for idx in 0..initial_len {
         if p.instances[idx].source.is_some() {

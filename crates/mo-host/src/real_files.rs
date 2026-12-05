@@ -1791,8 +1791,6 @@ pub(crate) fn call_real_file(
     }
 }
 
-/// Opens a regular file strictly confined inside `root_dir / mount_dir / subpath`
-/// (`src/host/files.c:mo_host_open_confined_file` parity).
 pub fn open_confined_file(
     root_dir: &Path,
     mount_dir: &str,

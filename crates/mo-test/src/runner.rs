@@ -1,6 +1,3 @@
-//! Test selection, generic promise instantiation, bytecode binding, plain/example/promise/service
-//! execution, and gated traced execution (`src/tools/tests.{h,c}`).
-
 use std::io::Write;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -37,7 +34,6 @@ use crate::service_tests::run_service_tests;
 
 const RECOVERY_SUFFIX: &str = ".service.recovery";
 
-/// Configuration for `mo test` execution (`struct mo_cli` fields relevant to `mo-test`).
 #[derive(Debug, Clone)]
 pub struct TestConfig {
     pub json: bool,
@@ -83,15 +79,12 @@ impl Default for TestConfig {
     }
 }
 
-/// Result of [`select_tests`] matching `struct mo_test_selection`.
 #[derive(Debug, Clone)]
 pub struct TestSelection {
     pub items: Vec<Observation>,
-    /// Usage mistake message (exit status `2`), e.g. unknown `--only` or empty match.
     pub mistake: Option<&'static str>,
 }
 
-/// Outcome of one check inside a gated/traced run (`enum mo_check_outcome`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckOutcome {
     Passed,
@@ -100,7 +93,6 @@ pub enum CheckOutcome {
     OutOfSteps,
 }
 
-/// One planned or recorded check in a [`GatedRun`] (`struct mo_gated_check`).
 #[derive(Debug, Clone)]
 pub struct GatedCheck {
     pub name: String,
@@ -111,11 +103,9 @@ pub struct GatedCheck {
     pub entered: Vec<bool>,
 }
 
-/// Input and output state for [`run_gated`] (`struct mo_gated_run`).
 #[derive(Debug, Clone)]
 pub struct GatedRun {
     pub checks: Vec<GatedCheck>,
-    /// When `false`, populate `checks` from `selection` in order; when `true`, follow `checks`.
     pub use_planned_checks: bool,
     pub record: bool,
     pub shrink: bool,
@@ -128,8 +118,6 @@ pub struct GatedRun {
     pub ran: usize,
 }
 
-/// Appends the canonical qualified function name (including `@Receiver` when overloaded)
-/// matching `src/tools/tests.c:mo_append_function_name`.
 pub fn append_function_name(out: &mut String, program: &CheckedProgram, func_id: CheckedFuncId) {
     let func = program.function(func_id);
     let sym = program.interfaces.symbol(func.symbol);
@@ -147,7 +135,6 @@ pub fn append_function_name(out: &mut String, program: &CheckedProgram, func_id:
     }
 }
 
-/// Records an `E1404` tool pipeline diagnostic (`src/tools/tests.c:mo_test_report_error`).
 pub fn test_report_error(diags: &mut DiagBag, message: &str, span: Span, detail: Option<&str>) {
     let mut diag = Diagnostic::new(ErrorCode::ToolPipeline, span, message);
     if let Some(d) = detail {
@@ -236,8 +223,6 @@ fn is_selected(
     Some(true)
 }
 
-/// Builds the ordered observation inventory and applies `--in` / `--only` filters
-/// (`src/tools/tests.c:mo_select_tests`).
 #[must_use]
 pub fn select_tests(
     program: &CheckedProgram,
@@ -365,8 +350,6 @@ pub fn select_tests(
     Some(TestSelection { items, mistake })
 }
 
-/// Expands selected generic function promises into their lowered concrete instantiations
-/// (`src/tools/tests.c:mo_instantiate_tests`).
 #[must_use]
 pub fn instantiate_tests(
     selection: &TestSelection,
@@ -1155,7 +1138,6 @@ fn test_program(
     }
 }
 
-/// Result of one observation group executed in isolation (`struct mo_test_group_result`).
 struct GroupResult {
     output_buf: Vec<u8>,
     diags: DiagBag,
@@ -1180,8 +1162,6 @@ fn merge_group_totals(totals: &mut TestTotals, group: &TestTotals) {
     totals.mutants.dropped += group.mutants.dropped;
 }
 
-/// Executes observation groups across worker threads, each with its own initialized image
-/// (`src/tools/tests.c` parallel worker pool over `mo_run_one` groups).
 #[expect(
     clippy::too_many_arguments,
     reason = "worker pool needs the full test_program execution context"
@@ -1353,7 +1333,6 @@ fn run_tests_inner(
     );
 }
 
-/// Runs all selected `mo test` observations (`src/tools/tests.c:mo_run_tests`).
 pub fn run_tests(
     config: &TestConfig,
     program: &CheckedProgram,
@@ -1368,7 +1347,6 @@ pub fn run_tests(
     );
 }
 
-/// Runs selected `mo test` observations under VM step/coverage tracing (`src/tools/tests.c:mo_run_gated`).
 #[expect(
     clippy::too_many_arguments,
     reason = "matches C mo_run_gated signature directly"

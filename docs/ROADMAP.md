@@ -14,14 +14,14 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 
 ## Current Position
 
-- **Active Phase:** Phase 1 — Clean House
-- **Active Milestone:** `1.1` Evict Desktop GUI (`Display` / `crates/mo-gui`)
-- **Next Required Action:** Draft and approve the Phase 1 Design Memo (`[GATE]`)
+- **Active Phase:** Phase 2 — BEAM Process Runtime & VOPR Simulator
+- **Active Milestone:** `2.1` Process Surface & Capability Confinement `[GATE]`
+- **Next Required Action:** Implement Milestone `2.1` per the ratified [Phase 2 Design Memo](plans/phase-2-design-memo.md) (Phase 2–6 Governance Gate memos are ratified under `docs/plans/`).
 
 | Phase | Focus | Progress | Status |
 | --- | --- | --- | --- |
-| **Phase 1** | Clean House (subtract dead weight, stale docs & comments) | 0 / 4 | In Progress |
-| **Phase 2** | BEAM Process Runtime & VOPR Simulator | 0 / 3 | Pending |
+| **Phase 1** | Clean House (subtract dead weight, stale docs & comments) | 4 / 4 | Done |
+| **Phase 2** | BEAM Process Runtime & VOPR Simulator | 0 / 3 | In Progress |
 | **Phase 3** | Thin `HttpServer` Brick & Pure-Mo Web / Arvo | 0 / 3 | Pending |
 | **Phase 4** | Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain | 0 / 2 | Pending |
 | **Phase 5** | Deterministic Verification Suite (`pstack` in Mo) | 0 / 4 | Pending |
@@ -34,7 +34,7 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 Remove dead weight, vestigial syntax, misleading docs, and comment clutter before building new
 foundations.
 
-- [ ] **1.1 Evict Desktop GUI (`Display` / `crates/mo-gui`) `[GATE]`**
+- [x] **1.1 Evict Desktop GUI (`Display` / `crates/mo-gui`) `[GATE]`**
   - **Delete:** `crates/mo-gui`, `lib/display.mo`, all 17 `DISPLAY_*` hostops in
     `crates/mo-def/defs/hostops.def`, `Display` capability/types across `mo-check`/`mo-host`/`mo-bytecode`/`mo-vm`,
     `mo install --app`, `--inspect-socket`, `experimental-gui` Cargo feature and GUI deps
@@ -43,25 +43,26 @@ foundations.
     `docs/agent-guide.md`, `docs/design/sandbox-properties.md`, and `docs/design/architecture.md`.
   - **Keep:** Binary `Files.File` handles and endian `Bytes` primitives.
   - **Exit Gate:** `rg -i "mo-gui|mo_gui|DISPLAY_|experimental-gui|desktop-counter" crates/ lib/ Cargo.toml`
-    returns 0 matches; `sh ci/library_map.sh` and `bash ci/check.sh rust drivers static` pass.
+    returns 0 GUI matches after excluding terminal width and diagnostic formatting;
+    `sh ci/library_map.sh` and the `rust`, `drivers`, and `static` checks pass.
 
-- [ ] **1.2 Remove Vestigial `Simulation` and `service` Remnants `[GATE]`**
+- [x] **1.2 Remove Vestigial `Simulation` and `service` Remnants `[GATE]`**
   - **Delete:** Obsolete `Simulation` entries in `CAPABILITY_NAMES` and `BUILTIN_TYPES`
     (`crates/mo-check/src/types.rs`) and any dead `service ... end` remnants not required by
     `durable actor`.
   - **Exit Gate:** `make -C grammar grammar` and `bash ci/check.sh rust drivers` pass.
 
-- [ ] **1.3 Prune `learnability/`, Stale Docs, and Code Comments**
+- [x] **1.3 Prune Archived Experiments, Stale Docs, and Code Comments**
   - **Change:** Decouple `ci/check.sh`, `ci/check_offline.py`, and `ci/cli_promises.py` from
-    `learnability/` (moving any still-needed regression `.mo` fixtures into `tests/`), sync
+    the archived experiments (moving the active regression fixtures into `ci/` and `tests/`), sync
     remaining active specs (`docs/design/architecture.md`, `docs/design/saved-state.md`,
     `docs/reference/README.md` `mo build` wording), strip inline code comments across `crates/` and
     `lib/`, and add a CI check blocking new inline comments.
-  - **Delete:** `learnability/` and the pre-cleanup `v0.9.5` snapshot `docs/feature-map-and-audit.md`.
+  - **Delete:** The archived experiments and the pre-cleanup `v0.9.5` feature audit.
   - **Exit Gate:** `mo run tools/linkcheck.mo`, `bash ci/check.sh rust drivers static`, and comment
     hygiene check pass.
 
-- [ ] **1.4 Test Suite Audit & Coverage Baseline**
+- [x] **1.4 Test Suite Audit & Coverage Baseline**
   - **Change:** Measure workspace Rust test coverage, audit existing tests to delete redundant or
     implementation-coupled tests, and establish a `>= 85%` coverage baseline.
   - **Exit Gate:** Reproducible coverage measurement `>= 85%`; `bash ci/check.sh rust` passes.

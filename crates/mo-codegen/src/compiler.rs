@@ -1,6 +1,3 @@
-//! Core compiler state, index-based node arena, and shared helpers matching
-//! `src/codegen/internal.h` and `src/codegen/compile.c`.
-
 use std::collections::HashMap;
 use std::fmt;
 
@@ -19,8 +16,6 @@ use mo_def::limits::{
 
 use crate::operations::Operation;
 
-/// Typed compilation error produced by `mo-codegen`, carrying the exact `ErrorCode`,
-/// diagnostic headline, technical reason, optional failing function name, and source span.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodegenError {
     pub code: ErrorCode,
@@ -56,11 +51,9 @@ impl fmt::Display for CodegenError {
 
 impl std::error::Error for CodegenError {}
 
-/// Arena index for a lowered codegen IR [`Node`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NodeId(pub u32);
 
-/// Reference ownership state of a virtual register during code emission (`enum ref_state`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefState {
     Undefined,
@@ -70,7 +63,6 @@ pub enum RefState {
     Moved,
 }
 
-/// Per-virtual-register metadata inside one function (`struct reg`).
 #[derive(Debug, Clone, Copy)]
 pub struct RegInfo {
     pub ty: u32,
@@ -87,14 +79,12 @@ pub struct RegInfo {
     pub protected: bool,
 }
 
-/// Undo-log entry for a single register reference-state transition (`struct change`).
 #[derive(Debug, Clone, Copy)]
 pub struct Change {
     pub reg: u32,
     pub previous: RefState,
 }
 
-/// Ownership flow graph node (`struct ownership`).
 #[derive(Debug, Clone, Copy)]
 pub struct OwnershipSlot {
     pub ty: u32,
@@ -102,7 +92,6 @@ pub struct OwnershipSlot {
     pub owned: bool,
 }
 
-/// Adjacency list edge in the ownership graph (`struct edge`).
 #[derive(Debug, Clone, Copy)]
 pub struct Edge {
     pub projection: bool,
@@ -110,14 +99,12 @@ pub struct Edge {
     pub next: u32,
 }
 
-/// Captured variable mapping from enclosing function register to closure register (`struct capture`).
 #[derive(Debug, Clone, Copy)]
 pub struct Capture {
     pub source: u32,
     pub reg: u32,
 }
 
-/// Deferred ability check collected during signature instantiation (`struct constraint`).
 #[derive(Debug, Clone)]
 pub struct Constraint {
     pub ty: u32,
@@ -127,7 +114,6 @@ pub struct Constraint {
     pub declaration: Option<Span>,
 }
 
-/// Sorted set of live reference virtual registers (`struct live_set`).
 #[derive(Debug, Clone, Default)]
 pub struct LiveSet {
     pub items: Vec<u32>,
@@ -147,7 +133,6 @@ impl LiveSet {
     }
 }
 
-/// Prepared expression node in the codegen arena (`struct node`).
 #[derive(Debug, Clone)]
 pub struct Node {
     pub core: ExprId,
@@ -167,7 +152,6 @@ pub struct Node {
     pub scrutinee_dead: bool,
 }
 
-/// Lexical `join` point state within one function (`struct join`).
 #[derive(Debug, Clone)]
 pub struct JoinState {
     pub node: NodeId,
@@ -178,14 +162,12 @@ pub struct JoinState {
     pub reachable: bool,
 }
 
-/// Synthetic metadata/source reference for a function or constant helper.
 #[derive(Debug, Clone)]
 pub enum SourceKind {
     CoreFun(usize),
     CoreConst(usize),
 }
 
-/// Per-function compilation state (`struct function`).
 #[derive(Debug, Clone)]
 pub struct FunctionState {
     pub regs: Vec<RegInfo>,
@@ -256,7 +238,6 @@ impl FunctionState {
     }
 }
 
-/// Structural type key for `TypeBuilder::intern` deduplication.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct StructuralKey {
     kind: TypeKind,
@@ -266,7 +247,6 @@ struct StructuralKey {
     parameters: Vec<u32>,
 }
 
-/// Incremental bytecode type & layout builder mirroring `struct mo_types` (`src/heap/types.c`).
 #[derive(Debug, Default)]
 pub struct TypeBuilder {
     pub items: Vec<TypeDef>,
@@ -423,7 +403,6 @@ impl TypeBuilder {
     }
 }
 
-/// Hash key for constant deduplication matching `codegen_constant` in `src/codegen/types.c`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ConstantKey {
     Immediate64(u32, [u8; 8]),
@@ -450,7 +429,6 @@ impl ConstantKey {
     }
 }
 
-/// Whole-program compiler context (`struct compiler`).
 pub struct Compiler<'a> {
     pub arena: &'a CoreArena,
     pub core: &'a Program,

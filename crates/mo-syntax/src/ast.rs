@@ -1,9 +1,5 @@
-//! Arena-indexed surface syntax tree, token kinds, comment anchors, duration units,
-//! and iterative structural tree comparison (`src/syntax/syntax.h` & `tests/format-contract.h`).
-
 use mo_base::Span;
 
-/// Supported duration unit spellings (`src/syntax/format.c:mo_duration_units`).
 pub const DURATION_UNITS: [&str; 6] = [
     "seconds",
     "milliseconds",
@@ -13,7 +9,6 @@ pub const DURATION_UNITS: [&str; 6] = [
     "days",
 ];
 
-/// Resolves a singular or plural duration unit name to its canonical plural spelling.
 #[must_use]
 pub fn duration_unit(text: &[u8]) -> Option<&'static str> {
     for unit in DURATION_UNITS {
@@ -25,11 +20,6 @@ pub fn duration_unit(text: &[u8]) -> Option<&'static str> {
     None
 }
 
-/// Surface AST node kind.
-///
-/// Discriminant order MUST match `enum mo_syntax_kind` in `src/syntax/syntax.h` because
-/// own-line comment attachment breaks ties by ascending `SyntaxKind` when two nodes share
-/// both start and end byte offsets.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SyntaxKind {
@@ -47,11 +37,8 @@ pub enum SyntaxKind {
     CaseDecl,
     Test,
     Const,
-    Service,
     ServiceState,
-    ServiceTools,
     ServiceEvery,
-    ServiceToken,
     Actor,
     ActorCalls,
     Api,
@@ -133,7 +120,6 @@ pub enum SyntaxKind {
     ElseArm,
 }
 
-/// Surface token kind, independent of Bison's generated values (`enum mo_syntax_token`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TokenKind {
@@ -185,7 +171,6 @@ pub enum TokenKind {
     Assert,
     Where,
     End,
-    Service,
     Api,
     Actor,
     LParen,
@@ -217,17 +202,13 @@ pub enum TokenKind {
 }
 
 impl TokenKind {
-    /// Total number of `TokenKind` variants (`MO_T_PERCENT + 1`).
     pub const COUNT: usize = (Self::With as usize) + 1;
 
-    /// Zero-based discriminant index in `0..Self::COUNT`.
     #[must_use]
     pub const fn as_index(self) -> usize {
         self as usize
     }
 
-    /// Human-readable token spelling used in parser `expected X, found Y` diagnostics
-    /// (`src/syntax/parser.c:spelling`).
     #[must_use]
     pub const fn diagnostic_name(self) -> &'static str {
         match self {
@@ -278,7 +259,6 @@ impl TokenKind {
             Self::Assert => "assert",
             Self::Where => "where",
             Self::End => "end",
-            Self::Service => "service",
             Self::Api => "api",
             Self::Actor => "actor",
             Self::LParen => "(",
@@ -310,7 +290,6 @@ impl TokenKind {
         }
     }
 
-    /// Whether this token is a reserved language keyword.
     #[must_use]
     pub const fn is_keyword(self) -> bool {
         matches!(
@@ -348,13 +327,11 @@ impl TokenKind {
                 | Self::Assert
                 | Self::Where
                 | Self::End
-                | Self::Service
                 | Self::Api
                 | Self::Actor
         )
     }
 
-    /// Fixed surface spelling for keywords and punctuation (`src/syntax/format.c:spellings`).
     #[must_use]
     pub const fn fixed_spelling(self) -> Option<&'static str> {
         match self {
@@ -392,7 +369,6 @@ impl TokenKind {
             Self::Assert => Some("assert"),
             Self::Where => Some("where"),
             Self::End => Some("end"),
-            Self::Service => Some("service"),
             Self::Actor => Some("actor"),
             Self::Api => Some("api"),
             Self::LParen => Some("("),
@@ -439,7 +415,6 @@ impl TokenKind {
     }
 }
 
-/// How a comment attaches to its owning syntax node (`enum mo_syntax_comment_anchor`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CommentAnchor {
@@ -448,15 +423,12 @@ pub enum CommentAnchor {
     Item = 2,
 }
 
-/// Arena index for a [`SyntaxNode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct NodeId(pub u32);
 
-/// Arena index for a [`SyntaxComment`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CommentId(pub u32);
 
-/// Byte range inside a [`SyntaxTree`]'s owned text pool.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TextSlice {
     start: u32,
@@ -480,7 +452,6 @@ impl TextSlice {
     }
 }
 
-/// One comment attached to a syntax node (`struct mo_syntax_comment`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyntaxComment {
     pub span: Span,
@@ -492,7 +463,6 @@ pub struct SyntaxComment {
     pub token_index: u32,
 }
 
-/// One node in the surface syntax tree (`struct mo_syntax`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyntaxNode {
     pub kind: SyntaxKind,
@@ -507,16 +477,10 @@ pub struct SyntaxNode {
     pub blank_before: bool,
 }
 
-/// C-equivalent byte costs used to enforce `SyntaxTree`'s memory budget parity with
-/// `src/syntax/{lexer,parser,comments}.c` (`E1054`).
 pub(crate) const NODE_ARENA_COST: usize = 96;
 pub(crate) const COMMENT_ARENA_COST: usize = 96;
 pub(crate) const CHILD_PTR_COST: usize = 8;
 
-/// Arena owning all [`SyntaxNode`]s, [`SyntaxComment`]s, and copied raw token/comment bytes.
-///
-/// The tree borrows nothing from source storage; callers may drop the [`mo_base::SourceMap`]
-/// immediately after parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyntaxTree {
     nodes: Vec<SyntaxNode>,
@@ -539,7 +503,6 @@ impl SyntaxTree {
     }
 
     pub(crate) fn try_charge(&mut self, bytes: usize) -> bool {
-        // `src/syntax/parser.c:allocate` aligns every allocation to `MO_ARENA_ALIGNMENT` (16).
         let aligned = bytes.checked_add(15).map(|n| n & !15usize);
         let Some(cost) = aligned else {
             return false;
@@ -647,7 +610,6 @@ impl SyntaxTree {
     }
 }
 
-/// Parsed module header handles (`struct mo_header`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {
     pub span: Span,
@@ -656,14 +618,12 @@ pub struct Header {
     pub uses: NodeId,
 }
 
-/// Result of [`crate::read_header`], pairing the arena with the header handles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedHeader {
     pub tree: SyntaxTree,
     pub header: Header,
 }
 
-/// Complete or recovered surface module tree (`struct mo_module_syntax`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModuleSyntax {
     pub span: Span,
@@ -672,30 +632,20 @@ pub struct ModuleSyntax {
     pub root: NodeId,
 }
 
-/// Equivalence options for [`trees_equal`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TreeCompareOptions {
-    /// Treat `x += y` as structurally equivalent to `x = x + y` (omitting comments on the
-    /// synthesized repeated target), matching `tests/format-contract.h:format_tree`.
     pub normalize_add_assign: bool,
-    /// Normalize singular/plural duration units (`1.second` vs `1.seconds`) after an integer
-    /// literal receiver, matching `tests/format-contract.h:format_tree`.
     pub normalize_duration_aliases: bool,
-    /// Treat the first body statement after a non-empty function specification as always
-    /// preceded by a blank line (reference 12).
     pub normalize_spec_blank: bool,
 }
 
 impl TreeCompareOptions {
-    /// Exact structural equality including comment anchors and `blank_before`
-    /// (`tests/test_syntax.c:same_tree`).
     pub const EXACT: Self = Self {
         normalize_add_assign: false,
         normalize_duration_aliases: false,
         normalize_spec_blank: false,
     };
 
-    /// Formatter round-trip contract equality (`tests/format-contract.h:format_tree(..., true)`).
     pub const FORMAT_EQUIVALENCE: Self = Self {
         normalize_add_assign: true,
         normalize_duration_aliases: true,
@@ -845,7 +795,6 @@ fn serialize_tree(tree: &SyntaxTree, root: NodeId, opts: TreeCompareOptions) -> 
     out
 }
 
-/// Compares two surface syntax trees structurally, ignoring source byte spans.
 #[must_use]
 pub fn trees_equal(
     a: &SyntaxTree,
@@ -857,7 +806,6 @@ pub fn trees_equal(
     serialize_tree(a, a_root, opts) == serialize_tree(b, b_root, opts)
 }
 
-/// Decodes a validated `b'...'` byte literal token into its single `u8` value.
 #[must_use]
 pub fn decode_byte_literal(bytes: &[u8]) -> Option<u8> {
     if bytes.len() < 4 || !bytes.starts_with(b"b'") || !bytes.ends_with(b"'") {

@@ -275,7 +275,6 @@ pub(crate) fn files_in_memory(
 ) -> Result<Value, HostError> {
     let map = map_val.as_map();
 
-    // Pass 1: validate every key is a plain relative path.
     for (k, _) in map.iter() {
         let key = k.as_text();
         if !plain_relative(key.as_bytes()) {
@@ -286,7 +285,6 @@ pub(crate) fn files_in_memory(
         }
     }
 
-    // Collect implied folders and verify no file is also a folder.
     let mut folders = HashSet::new();
     let mut prefixes = Vec::new();
     for (k, _) in map.iter() {
@@ -492,7 +490,6 @@ pub(crate) fn call_fake_folder(
                 }
             }
             let extra_meta: usize = to_add.iter().map(|p| META_ENTRY_OVERHEAD + p.len()).sum();
-            // Allocate Ok(Unit) and charge all folder metadata BEFORE mutating state.
             let ok_val = make_file_ok(heap, types, result_ty, Value::Unit)?;
             {
                 let mut fs = folder.fs.borrow_mut();
@@ -532,7 +529,6 @@ pub(crate) fn call_fake_folder(
                 read_only: false,
                 open_files: std::sync::Arc::clone(open_files),
             });
-            // Increment open_files before constructing capability so its Drop always balances it.
             open_files.reserve(
                 mo_def::limits::MO_LIMIT_OPEN_FILES,
                 "too many files open at once",
@@ -570,7 +566,6 @@ pub(crate) fn call_fake_folder(
                 read_only: true,
                 open_files: std::sync::Arc::clone(open_files),
             });
-            // Increment open_files before constructing capability so its Drop always balances it.
             open_files.reserve(
                 mo_def::limits::MO_LIMIT_OPEN_FILES,
                 "too many files open at once",

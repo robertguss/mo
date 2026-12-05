@@ -1,5 +1,3 @@
-//! Numeric, comparison, logical, and range VM opcodes (`src/vm/number.c` parity).
-
 use mo_def::Opcode;
 use mo_def::limits::{MO_TIME_MAX_US, MO_TIME_MIN_US};
 use mo_heap::decimal::{decimal_add, decimal_div, decimal_mul, decimal_rem, decimal_sub};

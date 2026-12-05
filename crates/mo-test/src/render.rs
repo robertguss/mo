@@ -1,5 +1,3 @@
-//! Terminal-safe and NDJSON renderers for `mo test` results (`src/tools/render.c` parity).
-
 use std::env;
 use std::io::Write;
 
@@ -22,20 +20,16 @@ use crate::recovery::{
     RecoveryStep, RecoveryStepKind, RecoverySupervisor,
 };
 
-/// Unicode 16.0.0 grapheme/display-width metrics matching `src/tools/render.c`.
 pub const UNICODE16_METRICS: DisplayMetrics = DisplayMetrics {
     next_grapheme: next_grapheme_bytes,
     display_width: display_width_bytes,
 };
 
-/// Number of kill-kind buckets in [`MutantTotals`] (`promise`, `example`, `test`, `recovery`, `start`).
 pub const GATE_KILL_KINDS: usize = 5;
 
-/// Labels for the 5 mutant kill-kind buckets.
 pub const GATE_KILL_NAMES: [&str; GATE_KILL_KINDS] =
     ["promise", "example", "test", "recovery", "start"];
 
-/// Mutant gate totals (`struct mo_mutant_totals`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MutantTotals {
     pub asked: bool,
@@ -46,7 +40,6 @@ pub struct MutantTotals {
     pub dropped: u32,
 }
 
-/// Summary counters accumulated while running `mo test` (`struct mo_test_totals`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TestTotals {
     pub passed: u64,
@@ -59,7 +52,6 @@ pub struct TestTotals {
     pub mutants: MutantTotals,
 }
 
-/// Kind of observation reported by `mo test --list` and `mo test`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObservationKind {
     Test,
@@ -80,25 +72,18 @@ impl ObservationKind {
     }
 }
 
-/// One selected test/example/promise/recovery item (`struct mo_observation`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Observation {
     pub name: String,
     pub kind: ObservationKind,
     pub span: Span,
-    /// Index into `CheckedProgram::specs` for `test`/`example`/function `promise`.
     pub spec_index: Option<usize>,
-    /// Index into `CheckedProgram::services` for service promise / recovery checks.
     pub service_index: Option<usize>,
-    /// Index into `CheckedService::promises` for a service promise.
     pub service_promise_index: Option<usize>,
-    /// Concrete instantiated promise name when monomorphizing a generic function's promise.
     pub instance_name: Option<String>,
-    /// Index into `LoweredProgram::promises` when instantiated for a generic function.
     pub instance_index: Option<usize>,
 }
 
-/// Execution outcome for one test observation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TestOutcome {
     Passed,
@@ -117,7 +102,6 @@ impl TestOutcome {
     }
 }
 
-/// Promise vacuity failure classification (`enum mo_vacuity_kind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VacuityKind {
     #[default]
@@ -126,7 +110,6 @@ pub enum VacuityKind {
     UnreachedImplies,
 }
 
-/// Details attached to a function-promise result (`struct mo_promise_result`).
 pub struct PromiseResultReport<'a> {
     pub subject: u32,
     pub parameter_names: &'a [String],
@@ -136,7 +119,6 @@ pub struct PromiseResultReport<'a> {
     pub extreme: Option<InputExtreme>,
 }
 
-/// Details attached to a service recovery / service promise result (`struct mo_recovery_report`).
 pub struct RecoveryReport<'a> {
     pub heap: &'a Heap,
     pub service: u32,
@@ -146,7 +128,6 @@ pub struct RecoveryReport<'a> {
     pub replies: &'a [Option<(u32, Value)>],
 }
 
-/// Input to [`render_test_result`] (`struct mo_test_result`).
 pub struct TestResult<'a> {
     pub observation: &'a Observation,
     pub file: &'a BytecodeFile,
@@ -159,7 +140,6 @@ pub struct TestResult<'a> {
     pub recovery: Option<&'a RecoveryReport<'a>>,
 }
 
-/// Detects whether the active POSIX locale uses UTF-8 (`LC_ALL` > `LC_CTYPE` > `LANG`).
 #[must_use]
 pub fn detect_terminal_encoding() -> TerminalEncoding {
     let raw = env::var_os("LC_ALL")
@@ -182,7 +162,6 @@ pub fn detect_terminal_encoding() -> TerminalEncoding {
     TerminalEncoding::Ascii
 }
 
-/// Maps a bytecode `(file_idx, start, end)` location back into a [`SourceMap`] [`Span`].
 #[must_use]
 pub fn runtime_span(
     file: &BytecodeFile,
@@ -205,7 +184,6 @@ pub fn runtime_span(
     Span::new(u32::MAX, start, end)
 }
 
-/// Formats `Module.fn` or `Module.fn@Receiver` matching `src/tools/tests.c:mo_append_function_name`.
 #[must_use]
 pub fn format_function_name(program: &CheckedProgram, func_idx: usize) -> String {
     let func = &program.functions[func_idx];
@@ -223,7 +201,6 @@ pub fn format_function_name(program: &CheckedProgram, func_idx: usize) -> String
     out
 }
 
-/// Renders mutant gate summary into `w` (`src/tools/gates.c:mo_render_gates`).
 pub fn render_gates_summary(w: &mut RenderWriter, mutants: &MutantTotals, json: bool) {
     let killed: u32 = mutants.killed.iter().sum();
     if !mutants.ran {
@@ -275,7 +252,6 @@ fn write_all_and_flush(stream: &mut dyn Write, data: &[u8]) -> bool {
     stream.write_all(data).is_ok() && stream.flush().is_ok()
 }
 
-/// Writes one `mo test --list` entry in text or NDJSON (`src/tools/render.c:mo_write_test`).
 #[must_use]
 pub fn write_test_item(
     output: &mut dyn Write,
@@ -1076,8 +1052,6 @@ fn write_recovery_result(
     write_recovery_failed(w, sources, result, report, sequence, json);
 }
 
-/// Renders one `mo test` result record within `MO_CLI_DIAGNOSTIC_SIZE`
-/// (`src/tools/render.c:mo_render_test_result`).
 pub fn render_test_result(
     sources: &SourceMap,
     result: &TestResult<'_>,
@@ -1166,7 +1140,6 @@ pub fn render_test_result(
     w.finish()
 }
 
-/// Renders and writes one `mo test` result record to `output`.
 #[must_use]
 pub fn write_test_result(
     output: &mut dyn Write,
@@ -1185,7 +1158,6 @@ pub fn write_test_result(
     }
 }
 
-/// Helper to convert [`CheckedSpecKind`] to [`ObservationKind`].
 #[must_use]
 pub fn spec_observation_kind(kind: CheckedSpecKind) -> ObservationKind {
     match kind {

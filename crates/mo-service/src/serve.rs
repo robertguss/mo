@@ -1,5 +1,3 @@
-//! Durable `mo serve` runner (`src/tools/serve.c` and `src/tools/upgrade-commands.c:mo_upgrade_serve` parity).
-
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -11,9 +9,7 @@ use mo_def::ErrorCode;
 use mo_def::limits::MO_CLI_SERVE_TICK_US;
 use mo_vm::Limits;
 
-/// Exit status when the service supervisor permanently stops the service (`D308`).
 pub const MO_EXIT_SERVICE_STOPPED: i32 = 69;
-/// Exit status when another process holds `service.sqlite` for the entire open wait.
 pub const MO_EXIT_STORE_BUSY: i32 = 75;
 
 const UNICODE_METRICS: DisplayMetrics = DisplayMetrics {
@@ -74,101 +70,56 @@ use crate::upgrade::{
     run_migration_state,
 };
 
-/// Options for starting a durable `mo serve` instance.
 pub struct ServeOptions<'a> {
-    /// Optional entry `.mo` file path (`None` restarts from recorded `program.bundle`).
     pub entry_file: Option<&'a [u8]>,
-    /// Optional selector for the durable actor that owns the store.
     pub actor: Option<&'a str>,
-    /// Required data folder path (`--data`).
     pub data_dir: &'a Path,
-    /// TCP port (`0` selects an ephemeral port).
     pub port: u16,
-    /// Optional explicit bind address (defaults to `127.0.0.1`).
     pub bind: Option<&'a str>,
-    /// Optional `--allow-host` authority.
     pub allow_host: Option<&'a str>,
-    /// Optional operator Unix domain socket (`--admin-socket`).
     pub admin_socket: Option<&'a Path>,
-    /// Optional path where readiness JSON is written atomically once listening (`--ready-file`).
     pub ready_file: Option<&'a Path>,
-    /// Optional explicit library directory (`--lib`).
     pub library: Option<&'a Path>,
-    /// Whether `--upgrade` was passed (allows changing recorded program on startup).
     pub upgrade: bool,
-    /// Whether `--adopt` was passed.
     pub adopt: bool,
-    /// Optional migration function name (`--migrate`).
     pub migration: Option<&'a str>,
-    /// Whether `--unconfined` was passed.
     pub unconfined: bool,
-    /// VM limits (`--max-heap`, `--max-stack`, `--max-depth`).
     pub limits: Limits,
-    /// Running executable path (for spawning compile children).
     pub executable: PathBuf,
-    /// 32-byte build runtime identity digest.
     pub build_digest: [u8; 32],
 }
 
-/// Candidate source bundle or pre-recorded fallback inputs for [`open_or_upgrade_durable_service`].
 pub struct DurableBundleInput<'a> {
-    /// Compiled `MOSB\x01` bundle + SHA-256 digest when source was provided; `None` restarts from recorded store bundle.
     pub candidate: Option<(Vec<u8>, [u8; 32])>,
-    /// Target durable actor selector (`None` when sole durable actor or standalone store).
     pub actor: Option<&'a str>,
-    /// Store SQLite file path.
     pub db_path: &'a Path,
-    /// Optional explicit library directory (`--lib`).
     pub library: Option<&'a Path>,
-    /// Whether `--upgrade` was passed.
     pub upgrade: bool,
-    /// Whether `--adopt` was passed.
     pub adopt: bool,
-    /// Optional migration function name (`--migrate`).
     pub migration: Option<&'a str>,
-    /// Whether `--unconfined` was passed.
     pub unconfined: bool,
-    /// VM execution limits.
     pub limits: Limits,
-    /// Running executable path for confined upgrade compile/check children.
     pub executable: &'a Path,
-    /// 32-byte build runtime identity digest.
     pub build_digest: [u8; 32],
-    /// Monotonic start timestamp in microseconds.
     pub now_monotonic_us: u64,
 }
 
-/// Owned, `Send` equivalent of [`DurableBundleInput`] so a dedicated host thread can open
-/// its [`ServiceLoop`] locally without sending non-`Send` VM heaps across threads.
 pub struct OwnedDurableBundleSpec {
-    /// Compiled `MOSB\x01` bundle + SHA-256 digest when source was provided; `None` restarts from recorded store bundle.
     pub candidate: Option<(Vec<u8>, [u8; 32])>,
-    /// Target durable actor selector (`None` when sole durable actor or standalone store).
     pub actor: Option<String>,
-    /// Store SQLite file path.
     pub db_path: PathBuf,
-    /// Optional explicit library directory (`--lib`).
     pub library: Option<PathBuf>,
-    /// Whether `--upgrade` was passed.
     pub upgrade: bool,
-    /// Whether `--adopt` was passed.
     pub adopt: bool,
-    /// Optional migration function name (`--migrate`).
     pub migration: Option<String>,
-    /// Whether `--unconfined` was passed.
     pub unconfined: bool,
-    /// VM execution limits.
     pub limits: Limits,
-    /// Running executable path for confined upgrade compile/check children.
     pub executable: PathBuf,
-    /// 32-byte build runtime identity digest.
     pub build_digest: [u8; 32],
-    /// Monotonic start timestamp in microseconds.
     pub now_monotonic_us: u64,
 }
 
 impl OwnedDurableBundleSpec {
-    /// Borrows this specification as a [`DurableBundleInput`].
     #[must_use]
     pub fn as_input(&self) -> DurableBundleInput<'_> {
         DurableBundleInput {
@@ -188,23 +139,15 @@ impl OwnedDurableBundleSpec {
     }
 }
 
-/// Active recovered or newly upgraded durable [`ServiceLoop`] returned by [`open_or_upgrade_durable_service`].
 pub struct OpenedDurableService {
-    /// Active service loop owning the exclusive [`ServiceStore`].
     pub service_loop: ServiceLoop,
-    /// Recorded or upgraded program metadata.
     pub program: StoredProgram,
-    /// Detected confinement status for live upgrade compile children.
     pub children: UpgradeChildren,
 }
 
-/// Pre-activation hook called after checking upgrade compatibility and before mutating the store.
 pub type PreActivateHook<'a> =
     &'a mut dyn FnMut(&UpgradeImage, UpgradeChildren, &mut dyn Write) -> Result<(), i32>;
 
-/// Opens a durable SQLite store (`MO_EXIT_STORE_BUSY = 75` on busy lock), validates or runs
-/// startup `--upgrade`/`--adopt`/`--migrate`, executes `pre_activate` before mutating the store,
-/// and recovers/constructs the live [`ServiceLoop`].
 pub fn open_or_upgrade_durable_service(
     spec: &DurableBundleInput<'_>,
     pre_activate: PreActivateHook<'_>,
@@ -258,7 +201,6 @@ pub fn open_or_upgrade_durable_service(
         return Err(1);
     }
 
-    // Inspect store head & snapshot without replaying yet (`src/tools/upgrade-commands.c:280`).
     let restart_records = match store.load() {
         Ok(recs) => recs,
         Err(_) => {
@@ -282,7 +224,6 @@ pub fn open_or_upgrade_durable_service(
         Some((snap, last_image, last_seq, log_records))
     };
 
-    // Determine which bundle to compile and whether this is a source change.
     let (bundle_bytes, cand_digest) = match &spec.candidate {
         Some((b, d)) => (b.clone(), *d),
         None => match &recorded {
@@ -373,8 +314,6 @@ pub fn open_or_upgrade_durable_service(
         return Err(1);
     }
 
-    // If source changed, compile the old recorded program first; if it fails to compile and the
-    // log tail is empty, fall back to its recorded `MOCS\x01` metadata (and schema-only fallback).
     let mut old_compiled: Option<UpgradeImage> = None;
     let mut fallback_meta: Option<Vec<u8>> = None;
     let mut fallback_state = false;
@@ -453,7 +392,6 @@ pub fn open_or_upgrade_durable_service(
     );
     let mut schema_synthesized = cand_img.as_ref().is_some_and(|c| c.schema_synthesized);
 
-    // Retry with schema-only synthesized UpgradeOld when metadata-types fallback failed.
     if cand_img.is_none()
         && fallback_state
         && requested_migration.is_some()
@@ -479,8 +417,6 @@ pub fn open_or_upgrade_durable_service(
         }
     }
 
-    // For a changed startup upgrade, also run the door checks child (`mo test --bundle`) matching
-    // `src/tools/upgrade-commands.c:362` (`check = changed`).
     if changed
         && cand_img.is_some()
         && let Err((code, class, msg)) = run_startup_check_child(
@@ -562,7 +498,6 @@ pub fn open_or_upgrade_durable_service(
 
     pre_activate(&cand_img, children, errors)?;
 
-    // Refuse implicit legacy adoption if image differs without `--adopt` (`upgrade-commands.c:436`).
     if recorded.is_none()
         && let Some((_, head_img, _, _)) = &head_info
         && *head_img != cand_img.program.image
@@ -940,7 +875,6 @@ pub fn open_or_upgrade_durable_service(
     })
 }
 
-/// Runs a durable service via `mo serve` (`mo_upgrade_serve` + `mo_serve_image`).
 #[cfg(unix)]
 pub fn run_serve_service(
     opts: &ServeOptions<'_>,
@@ -962,7 +896,6 @@ pub fn run_serve_service(
         return 1;
     }
 
-    // Validate data folder exists and is a directory BEFORE opening SQLite.
     match std::fs::metadata(opts.data_dir) {
         Ok(m) if m.is_dir() => {}
         Ok(_) => {
@@ -990,7 +923,6 @@ pub fn run_serve_service(
         }
     }
 
-    // Bundle entry file (if provided) before touching the database.
     let mut candidate_bundle: Option<(Vec<u8>, [u8; 32])> = None;
     if let Some(entry_raw) = opts.entry_file {
         let mut sources = SourceMap::new();
@@ -1197,7 +1129,6 @@ pub fn run_serve_service(
         return 1;
     }
 
-    // Main poll loop.
     loop {
         if is_signalled() || server.service_stopped() || server.store_unsafe() {
             server.stop_accepting();

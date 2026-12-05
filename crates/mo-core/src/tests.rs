@@ -1098,7 +1098,6 @@ fn test_typed_fields() {
 #[test]
 fn test_limits_and_cyclic_print() {
     let depth = MO_LIMIT_CORE_DEPTH as usize;
-    // Deep let chain at exact permitted depth (MO_LIMIT_CORE_DEPTH - 3 nested lets + 2 wrapper lists + leaf).
     let mut text = format!("(core {MO_CORE_TEXT_VERSION} ");
     for _ in 0..(depth - 3) {
         text.push_str("(let_ \"x\" (lit (int 0)) ");
@@ -1110,7 +1109,6 @@ fn test_limits_and_cyclic_print() {
     text.push('\n');
     round_trip_bytes(CoreTextKind::Expr, text.as_bytes(), text.as_bytes());
 
-    // Deep prim chain.
     let mut text = format!("(core {MO_CORE_TEXT_VERSION} (let_ \"x\" (lit (int 0)) ");
     for _ in 0..((depth - 4) / 2) {
         text.push_str("(prim (int (neg)) (");
@@ -1122,7 +1120,6 @@ fn test_limits_and_cyclic_print() {
     text.push_str("))\n");
     round_trip_bytes(CoreTextKind::Expr, text.as_bytes(), text.as_bytes());
 
-    // Deep type chain.
     let mut text = format!("(core {MO_CORE_TEXT_VERSION} ");
     for _ in 0..(depth - 2) {
         text.push_str("(list ");
@@ -1134,11 +1131,9 @@ fn test_limits_and_cyclic_print() {
     text.push('\n');
     round_trip_bytes(CoreTextKind::Type, text.as_bytes(), text.as_bytes());
 
-    // Depth overflow.
     let too_deep = vec![b'('; depth + 1];
     malformed(CoreTextKind::Type, &too_deep, ErrorCode::NestedTooDeeply);
 
-    // Node limit overflow.
     let mut too_many = String::with_capacity((MO_LIMIT_CORE_NODES as usize) * 2 + 1);
     too_many.push('(');
     for _ in 0..(MO_LIMIT_CORE_NODES as usize) {
@@ -1150,7 +1145,6 @@ fn test_limits_and_cyclic_print() {
         ErrorCode::CoreTextLimit,
     );
 
-    // Embedded NUL in string round-trips.
     let nul_prog = b"(core 0.13 (Program () () () \"a\\u{0}b\" (noSource)))";
     let mut diags = DiagBag::new();
     let parsed = parse_program(nul_prog, &mut diags).unwrap();
@@ -1161,7 +1155,6 @@ fn test_limits_and_cyclic_print() {
         "(core 0.13 (Program () () () \"a\\u{0}b\" (noSource)))\n"
     );
 
-    // Cyclic type in arena is refused by printer.
     let mut arena = CoreArena::new();
     let id = arena.alloc_ty(Ty::Int);
     *arena.ty_mut(id) = Ty::List(id);
@@ -1593,25 +1586,21 @@ fn test_limits_and_metadata_in_checker() {
     );
     assert!(!d.items()[0].message.as_str_lossy().contains("bug in Mo"));
 
-    // At the permitted boundary (`nodes[depth - 2]`).
     p.funs[0].body = nodes[depth - 2];
     assert!(check_program(&arena, &p, &mut d));
     assert_eq!(d.len(), 1);
 
-    // Invalid empty source metadata is rejected with E1051.
     p.metadata = Metadata::Source(Box::default());
     assert!(!check_program(&arena, &p, &mut d));
     assert_eq!(d.len(), 2);
     assert_eq!(d.items()[1].code, ErrorCode::CoreCheckMetadata);
 
-    // A name's bytes are not nodes.
     let big_ty = arena.alloc_ty(Ty::Data("x".repeat((MO_LIMIT_CORE_NODES as usize) + 1)));
     p.funs[0].ret = big_ty;
     p.metadata = Metadata::NoSource;
     assert!(check_program(&arena, &p, &mut d));
     assert_eq!(d.len(), 2);
 
-    // Metadata depth & duplicate module checks.
     p.funs[0].ret = ty_int;
     p.funs[0].module = "Main".to_string();
     p.metadata = Metadata::Source(Box::new(SourceMetadata {
@@ -1755,7 +1744,6 @@ fn test_source_span_and_nested_spans() {
             .contains("absent")
     );
 
-    // Nested spans for lam, join, case, and const.
     let mut arena = CoreArena::new();
     let integer = arena.alloc_ty(Ty::Int);
     let callable = arena.alloc_ty(Ty::Fn {
@@ -1909,7 +1897,6 @@ fn test_source_span_and_nested_spans() {
 
 #[test]
 fn test_large_programs_and_parser_node_limit() {
-    // 1. Parser node limit: exact boundary (MO_LIMIT_CORE_NODES - 26) vs +1.
     for extra in 0..2usize {
         let mut s = format!(
             "(core {MO_CORE_TEXT_VERSION} (Program () ((FunDecl \"main\" () (bytes) (lit (bytes ("
@@ -1933,7 +1920,6 @@ fn test_large_programs_and_parser_node_limit() {
         }
     }
 
-    // 2. Large nominal name (2MB) + 160k `case_` nodes must typecheck quickly (O(n log n)).
     let name = "d".repeat(2_000_000);
     let count = 160_000usize;
     let mut s = String::with_capacity(MO_LIMIT_CORE_TEXT_SIZE as usize);
@@ -2139,7 +2125,6 @@ fn test_deterministic_fuzz_smoke_codec_and_checker() {
 fn test_core_memory_error_codes_exercised() {
     let bytes = std::fs::read(repo_root().join("tests/core/Greet.core")).unwrap();
 
-    // 1. E1017 (CoreNoMemory): real parser refuses when scratch budget is exhausted.
     let mut parse_diags = DiagBag::new();
     assert!(
         crate::parse_document_with_scratch_limit(CoreTextKind::Run, &bytes, 64, &mut parse_diags)
@@ -2154,7 +2139,6 @@ fn test_core_memory_error_codes_exercised() {
         parse_diags.items()
     );
 
-    // 2. E1053 (CoreCheckMemory): real Core typechecker refuses when scratch budget is exhausted.
     let mut ok_diags = DiagBag::new();
     let parsed = parse_run(&bytes, &mut ok_diags).expect("Greet.core parses");
     let mut chk_diags = DiagBag::new();

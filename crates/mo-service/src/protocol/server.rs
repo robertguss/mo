@@ -1,7 +1,3 @@
-//! Dual-listener HTTP/1.1 + MCP + SSE + operator views + live upgrade server
-//! (`src/tools/protocol-server.c`, `protocol-request.c`, `protocol-call.c`,
-//! `protocol-views.c`, `protocol-export.c`, `protocol-upgrade.c` parity).
-
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -53,38 +49,21 @@ use super::{Pf, ProtocolFunctions, body_marks, build_protocol_image, choice_fiel
 
 const PROTOCOL_VERSION_TEXT: &str = "0.1.0";
 
-/// Synchronization bridge between a durable actor's `ProtocolServer` and an external HTTP/API host.
-///
-/// Compiles/stages the replacement API generation before activation, quiesces in-flight API
-/// dispatches while draining pending actor calls, and swaps descriptors + `active_gen` atomically.
 pub trait UpgradeSync: Send + Sync {
-    /// Compiles and stages the new `MOSB\x01` bundle and `MOCC\x01` compile context before swap.
     fn prepare(&self, bundle: &[u8], context: &[u8], actor: Option<&str>) -> Result<(), String>;
-    /// Blocks new API dispatches from starting until `commit` or `abort` completes.
     fn begin_quiesce(&self);
-    /// Returns the number of API dispatches currently in flight.
     fn in_flight(&self) -> usize;
-    /// Builds and validates the candidate API runtime while dispatch is quiesced.
     fn prepare_activation(&self) -> Result<(), String>;
-    /// Atomically activates the staged generation and unblocks waiting dispatches.
     fn commit(&self);
-    /// Discards any staged generation and unblocks waiting dispatches without swapping.
     fn abort(&self);
 }
 
-/// Optional admin listener & upgrade compiler attachment.
 pub struct AdminConfig {
-    /// Unix domain socket listener for operator views, exports, and live upgrades.
     pub listener: Listener,
-    /// Executable path to spawn for confined child compilation.
     pub executable: PathBuf,
-    /// Optional explicit library directory.
     pub library: Option<PathBuf>,
-    /// Confinement policy for compile children.
     pub children: UpgradeChildren,
-    /// Optional durable actor selector when running inside a multi-actor `api` host.
     pub actor: Option<String>,
-    /// Optional synchronization bridge with an embedding API host during live upgrade commit.
     pub upgrade_sync: Option<Arc<dyn UpgradeSync>>,
 }
 
@@ -143,8 +122,6 @@ struct UpgradeState {
     upgrade_sync: Option<Arc<dyn UpgradeSync>>,
 }
 
-/// Complete live protocol server driving a [`ServiceLoop`] over primary TCP and optional admin
-/// Unix domain socket listeners.
 pub struct ProtocolServer {
     protocol: Rc<Image>,
     fns: ProtocolFunctions,
@@ -173,8 +150,6 @@ pub struct ProtocolServer {
 }
 
 impl ProtocolServer {
-    /// Creates a new [`ProtocolServer`] bound to `service`, primary `listener`, and allowed
-    /// `Host` authorities (`mo_protocol_server_new`).
     pub fn new(
         service: ServiceLoop,
         listener: Listener,
@@ -277,14 +252,12 @@ impl ProtocolServer {
         })
     }
 
-    /// Stops accepting new connections while allowing active requests to drain.
     pub fn stop_accepting(&mut self) {
         self.closing = true;
         self.listener.stop_accepting();
         if let Some(ref mut adm) = self.admin_listener {
             adm.stop_accepting();
         }
-        // Close idle SSE streams so graceful shutdown finishes promptly.
         for slot in &mut self.connections {
             if let Some(c) = slot
                 && c.phase == ConnPhase::Stream
@@ -304,32 +277,26 @@ impl ProtocolServer {
         }
     }
 
-    /// Returns `true` if any active connection remains open.
     #[must_use]
     pub fn has_connections(&self) -> bool {
         self.connections.iter().any(Option::is_some)
     }
 
-    /// Returns `true` if the underlying service supervisor permanently stopped the service.
     #[must_use]
     pub fn service_stopped(&self) -> bool {
         self.service.is_stopped()
     }
 
-    /// Returns `true` if the backing store entered an unsafe state.
     #[must_use]
     pub fn store_unsafe(&self) -> bool {
         self.service.store().is_unsafe()
     }
 
-    /// Returns a read-only reference to the underlying [`ServiceLoop`].
     #[must_use]
     pub fn service(&self) -> &ServiceLoop {
         &self.service
     }
 
-    /// Executes an external call (such as an `api` route call) against the wrapped [`ServiceLoop`],
-    /// forwarding all [`ServiceEvent`] items to the configured event sink.
     pub fn dispatch_external_call(
         &mut self,
         tool: u32,
@@ -348,20 +315,16 @@ impl ProtocolServer {
         res
     }
 
-    /// Returns the current monotonic timestamp in microseconds from the server's clock.
     #[must_use]
     pub fn now_monotonic_us(&self) -> u64 {
         self.listener.now().monotonic_us
     }
 
-    /// Runs one poll iteration up to `until_us` (`mo_protocol_server_poll`).
     #[cfg(unix)]
     pub fn poll_once(&mut self, until_us: u64) -> Result<(), String> {
         self.poll_once_with_quiesce(until_us, &mut |_| {})
     }
 
-    /// Runs one poll iteration up to `until_us`, invoking `drain_external` while quiescing an
-    /// external API host during a coordinated live upgrade swap.
     #[cfg(unix)]
     pub fn poll_once_with_quiesce(
         &mut self,
@@ -370,7 +333,6 @@ impl ProtocolServer {
     ) -> Result<(), String> {
         self.now = self.listener.now();
 
-        // Advance timers before sleeping.
         if let Ok(events) = self
             .service
             .tick_timers(self.now.monotonic_us, self.now.wall_us)
@@ -380,10 +342,8 @@ impl ProtocolServer {
             }
         }
 
-        // Advance any active live upgrade compilation / slot expiry.
         self.poll_upgrade(drain_external);
 
-        // Expire idle export pins.
         if let Some(ref pin) = self.state_export
             && pin.is_expired(self.now.monotonic_us)
         {
@@ -395,7 +355,6 @@ impl ProtocolServer {
             self.failure_export = None;
         }
 
-        // Compute wakeup deadline.
         let mut wake = until_us;
         if let Some(t) = self.service.next_timer_deadline_us() {
             wake = wake.min(t);
@@ -489,7 +448,6 @@ impl ProtocolServer {
             }
         }
 
-        // Expire timed-out connections.
         let now_us = self.now.monotonic_us;
         for idx in 0..self.connections.len() {
             let expired = self.connections[idx]
@@ -595,7 +553,6 @@ impl ProtocolServer {
             ConnPhase::Write => self.write_response(idx),
             ConnPhase::Stream => self.drive_stream(idx, ev),
             ConnPhase::UpgradeWait => {
-                // Check for peer hangup while waiting for compile child.
                 if ev & EVENT_READABLE != 0 {
                     let mut probe = [0u8; 1];
                     let res = self.conn_read(idx, &mut probe);
@@ -680,7 +637,6 @@ impl ProtocolServer {
         let head_bytes = c.input[..header_len].to_vec();
         let leftover = c.input[header_len..].to_vec();
 
-        // Run HttpServer.parse_headers + HttpPolicy.inspect inside protocol VM.
         let mut proc = Process::new(
             &self.protocol,
             Limits {
@@ -739,7 +695,6 @@ impl ProtocolServer {
             }
         };
 
-        // HttpPolicy.inspect(bytes, head, authorities)
         let allowed = if admin {
             &self.admin_authorities
         } else {
@@ -782,7 +737,6 @@ impl ProtocolServer {
         let is_stream = choice_field(self.protocol.file(), access_ty, &access_val, 2)
             .is_some_and(|v| v.as_bool());
 
-        // Authenticate bearer token (admin Unix socket is implicitly authenticated).
         let bearer_ty = ptypes.get(access_ty).cases[0].fields[0].ty;
         let bearer_slice: &[u8] = match bearer_opt {
             Some(ref opt) if opt.as_tag() == 1 => {
@@ -800,7 +754,6 @@ impl ProtocolServer {
             return;
         }
 
-        // Check optional MCP-Session-Id header.
         let session_ty = ptypes.get(access_ty).cases[0].fields[1].ty;
         let mut session_idx = None;
         if let Some(ref opt) = session_opt
@@ -829,7 +782,6 @@ impl ProtocolServer {
         }
 
         if is_stream {
-            // GET /mcp SSE stream
             let (sp_out, _) = proc.call_with_budget(
                 self.fns.get(Pf::StreamPlan),
                 vec![byte_list, head_val],
@@ -851,7 +803,6 @@ impl ProtocolServer {
             return;
         }
 
-        // POST body plan: HttpPolicy.body_plan(bytes, head, MO_LIMIT_MCP_BODY_BYTES)
         let plan_fn = &self.protocol.file().functions[self.fns.get(Pf::Plan) as usize];
         let (plan_out, _) = proc.call_with_budget(
             self.fns.get(Pf::Plan),
@@ -1117,7 +1068,6 @@ impl ProtocolServer {
         let action_ty = recv_fn.result_type;
         match action.as_tag() {
             0 => {
-                // Action.Reply(status, body)
                 let status = choice_field(self.protocol.file(), action_ty, &action, 0)
                     .map_or(200, |v| v.as_int() as i32);
                 let body = choice_field(self.protocol.file(), action_ty, &action, 1)
@@ -1125,7 +1075,6 @@ impl ProtocolServer {
                 self.respond_http_text(idx, &mut proc, status, &body);
             }
             3 => {
-                // Action.Session(body)
                 let body = choice_field(self.protocol.file(), action_ty, &action, 0)
                     .map_or_else(String::new, |v| v.as_text().to_string());
                 let Some(sess_id) = self.open_session(admin) else {
@@ -1150,7 +1099,6 @@ impl ProtocolServer {
                 }
             }
             1 => {
-                // Action.Call(request, tool, arguments)
                 let Some(request) = choice_field(self.protocol.file(), action_ty, &action, 0)
                 else {
                     self.fail_http(idx, 500);
@@ -1181,7 +1129,6 @@ impl ProtocolServer {
                 self.dispatch_service_tool(idx, &mut proc, id_val, tool_idx, args_json);
             }
             2 => {
-                // Action.Operator(request, view, arguments, offset)
                 let Some(request) = choice_field(self.protocol.file(), action_ty, &action, 0)
                 else {
                     self.fail_http(idx, 500);
@@ -1212,7 +1159,6 @@ impl ProtocolServer {
                     return;
                 };
 
-                // Check if this is an upgrade tool (mo-upgrade-open/page/commit).
                 let (uk_out, _) = proc.call_with_budget(
                     self.fns.get(Pf::UpgradeKind),
                     vec![Value::Int(view_id)],
@@ -1299,7 +1245,6 @@ impl ProtocolServer {
         let list_ty = pfile.types.get(arg_fn.result_type).cases[0].fields[0].ty;
         let value_ty = pfile.types.get(list_ty).parameters[0];
 
-        // Unpack each protocol Value into service heap and encode to MOSV\x01.
         let svc_file = self.service.file();
         let svc_def = self.service.service_def();
         let Some(tool_def) = svc_def.tools.get(tool_idx as usize) else {
@@ -1351,7 +1296,6 @@ impl ProtocolServer {
             }
         }
 
-        // Invoke service tool synchronously at the service boundary.
         let res = self.service.call_tool(
             tool_idx,
             encoded_args,
@@ -1386,7 +1330,6 @@ impl ProtocolServer {
             return;
         };
 
-        // Decode reply into temp heap, unwrap Result / (State, Reply), pack to protocol Value, encode JSON!
         let svc_file = self.service.file();
         let svc_def = self.service.service_def();
         let tool_def = &svc_def.tools[tool_idx as usize];
@@ -1649,10 +1592,8 @@ impl ProtocolServer {
             )
             .ok()?;
 
-        // Mailbox (always empty at boundary since we execute synchronously).
         let mailbox_val = h.alloc_list(VecDeque::new()).ok()?;
 
-        // Timers page.
         let timer_count = self.service.timers().len();
         let first = (offset.max(0) as usize).min(timer_count);
         let last = timer_count.min(first + MO_LIMIT_MCP_VIEW_TIMERS as usize);
@@ -1679,7 +1620,6 @@ impl ProtocolServer {
         }
         let timers_val = h.alloc_list(timer_vals).ok()?;
 
-        // Events.
         let mut ev_vals = VecDeque::with_capacity(self.service.event_log().len());
         for ev in self.service.event_log() {
             let ev_val = h
@@ -1703,7 +1643,6 @@ impl ProtocolServer {
         }
         let events_val = h.alloc_list(ev_vals).ok()?;
 
-        // Recent log.
         let mut log_vals = VecDeque::with_capacity(self.service.recent_log().len());
         for entry in self.service.recent_log() {
             let arg_total: usize = entry.argument_bytes.iter().map(|&n| n as usize).sum();
@@ -2032,7 +1971,6 @@ impl ProtocolServer {
         kind: u32,
         args_json: Value,
     ) {
-        // Parse 8 normalized fields via McpViews.upgrade_arguments(args_json).
         let (ua_out, _) = proc.call_with_budget(
             self.fns.get(Pf::UpgradeArguments),
             vec![args_json],
@@ -2079,7 +2017,6 @@ impl ProtocolServer {
 
         match kind {
             1 => {
-                // mo-upgrade-open
                 if !report.check_children(up.children) {
                     self.send_upgrade_report(idx, proc, id_val, &report, None, true);
                     return;
@@ -2125,8 +2062,6 @@ impl ProtocolServer {
                     self.send_upgrade_report(idx, proc, id_val, &report, None, true);
                     return;
                 };
-                // Check `already_active` BEFORE stale-base so retrying an already-landed push
-                // with its original `--base` returns `already_active` (`check_upgrade_live.py:456`).
                 match report.check_base(&active.source, &base, &cand) {
                     crate::upgrade::BaseCheck::AlreadyActive => {
                         self.send_upgrade_report(idx, proc, id_val, &report, None, false);
@@ -2168,7 +2103,6 @@ impl ProtocolServer {
                 self.send_upgrade_raw(idx, proc, id_val, &json, &text, false);
             }
             2 => {
-                // mo-upgrade-page
                 if up.slot.as_deref() != Some(slot_s.as_str()) {
                     report.refuse(
                         ErrorCode::UpgradeInvalidValue as u16,
@@ -2246,7 +2180,6 @@ impl ProtocolServer {
                 }
             }
             3 => {
-                // mo-upgrade-commit
                 if up.slot.as_deref() != Some(slot_s.as_str()) {
                     report.refuse(
                         ErrorCode::UpgradeInvalidValue as u16,
@@ -2327,7 +2260,6 @@ impl ProtocolServer {
                     return;
                 }
 
-                // Start compile job if not already started on last page (or consume ready result).
                 if up.job.is_none() && up.compiled_result.is_none() {
                     let old_bundle = up.migration.as_ref().map(|_| active.bundle.as_slice());
                     let confine = up.children == UpgradeChildren::Confined;
@@ -2405,7 +2337,6 @@ impl ProtocolServer {
                     }
                 }
             }
-            // Wait until `mo-upgrade-commit` has attached a waiting connection before activating!
             if up.waiting_conn.is_none() {
                 return;
             }
@@ -2415,7 +2346,6 @@ impl ProtocolServer {
             Box::new(res)
         };
 
-        // Take ownership of the finished job and waiting connection.
         let (
             wait_conn,
             req_id_str,
@@ -2626,10 +2556,8 @@ impl ProtocolServer {
                                         match self.service.store_mut().activate(&activation) {
                                             ActivationStatus::Activated => {
                                                 self.service.finish_swap(prepared);
-                                                // Clear pinned exports across image swap (`protocol-upgrade.c:584`).
                                                 self.state_export = None;
                                                 self.failure_export = None;
-                                                // Rebuild cached MCP catalogs for the new program!
                                                 if let Ok((ch, dty, dval, cp, ca)) =
                                                     prepare_catalogs(
                                                         &self.protocol,
@@ -3124,7 +3052,6 @@ fn prepare_catalogs(
     proc.heap().make_immortal(&primary_cat);
     proc.heap().make_immortal(&admin_cat);
 
-    // Keep heap alive via a fresh handle (immortal nodes stay alive as long as Value clones live).
     Ok((Heap::new(64), desc.ty, desc.value, primary_cat, admin_cat))
 }
 
@@ -3240,7 +3167,6 @@ fn decode_chunked_incremental(buf: &mut Vec<u8>, out: &mut Vec<u8>) -> Result<bo
         let data_start = pos + rel_crlf + 2;
 
         if chunk_sz == 0 {
-            // Check for trailer end (`\r\n` immediately or `\r\n\r\n`).
             let tail = &buf[data_start..];
             if tail.starts_with(b"\r\n") {
                 buf.clear();

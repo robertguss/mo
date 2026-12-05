@@ -1,18 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Bounded in-process Server-Sent Events (SSE) broker for multi-worker `mo serve` (`api` blocks).
-//!
-//! Design invariants:
-//! - Runs all open SSE TCP streams on a single dedicated `rustix::event::poll` background thread
-//!   (`mo-api-sse`) with non-blocking sockets so open SSE tabs never starve the bounded HTTP
-//!   worker pool (`MO_LIMIT_API_WORKERS`).
-//! - Any HTTP worker (or background job) can call [`SseBroker::publish`] across workers; events
-//!   receive a monotonic sequence `id` (`1..`) and are buffered per topic up to
-//!   [`MO_LIMIT_API_SSE_HISTORY`] so reconnecting `EventSource` clients sending `Last-Event-ID`
-//!   catch up cleanly or receive `event: resync_required` if history was evicted or restarted.
-//! - Idle connections emit `: ping\n\n` chunked keepalives at `keepalive_interval`
-//!   ([`MO_LIMIT_API_SSE_KEEPALIVE_US`] in production).
-
 pub use mo_host::relay_json::{JsonValue, find_json_field, parse_json};
 
 use std::collections::{HashMap, VecDeque};
@@ -69,14 +56,12 @@ const MAX_TOPIC_BYTES: usize = 256;
 const MAX_EVENT_NAME_BYTES: usize = 256;
 const MAX_CLIENT_WRITE_BUF_BYTES: usize = (MO_LIMIT_API_SSE_EVENT_BYTES as usize) * 8;
 
-/// Validated `Api.Effect.SseSubscribe` directive extracted from `%api.wire`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SseSubscribeSpec {
     pub topics: Vec<String>,
     pub last_event_id: Option<String>,
 }
 
-/// Validated `Api.Effect.SsePublish` directive extracted from `%api.wire`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SsePublishSpec {
     pub topic: String,
@@ -90,7 +75,6 @@ pub(crate) fn sanitize_single_line(raw: &str) -> String {
         .collect()
 }
 
-/// Validates and deduplicates topic strings for SSE/WebSocket subscriptions.
 pub(crate) fn normalize_topics<'a>(raw_topics: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut topics = Vec::new();
     for t in raw_topics {
@@ -111,7 +95,6 @@ pub(crate) fn normalize_topics<'a>(raw_topics: impl IntoIterator<Item = &'a str>
     topics
 }
 
-/// Validates and normalizes decoded `Api.Effect.SseSubscribe` fields.
 pub(crate) fn validate_subscribe_spec(
     raw_topics: Vec<String>,
     last_event_id: Option<String>,
@@ -130,7 +113,6 @@ pub(crate) fn validate_subscribe_spec(
     })
 }
 
-/// Validates and normalizes decoded `Api.Effect.SsePublish` fields.
 pub(crate) fn validate_publish_spec(
     topic_raw: String,
     event_raw: Option<String>,
@@ -154,7 +136,6 @@ pub(crate) fn validate_publish_spec(
     Some(SsePublishSpec { topic, event, data })
 }
 
-/// Encodes `payload` as a single HTTP/1.1 `Transfer-Encoding: chunked` frame.
 #[must_use]
 pub(crate) fn encode_http_chunk(payload: &[u8]) -> Vec<u8> {
     if payload.is_empty() {
@@ -168,7 +149,6 @@ pub(crate) fn encode_http_chunk(payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Formats one WHATWG Server-Sent Event frame with optional numeric `id:` and `event:`.
 pub(crate) fn format_sse_event(seq: Option<u64>, event: Option<&str>, data: &str) -> Vec<u8> {
     use std::fmt::Write as _;
 
@@ -322,7 +302,6 @@ impl BrokerState {
 #[cfg(unix)]
 pub(crate) type StreamCommit = Box<dyn FnOnce() + Send>;
 
-/// Multi-worker Server-Sent Events pub/sub broker backed by a single non-blocking poll thread.
 #[cfg(unix)]
 pub(crate) struct SseBroker {
     state: Arc<Mutex<BrokerState>>,
@@ -332,7 +311,6 @@ pub(crate) struct SseBroker {
 
 #[cfg(unix)]
 impl SseBroker {
-    /// Creates an [`SseBroker`] using `mo_def::limits` bounds and keepalive interval.
     pub(crate) fn default_broker() -> std::io::Result<Self> {
         Self::with_limits(
             Duration::from_micros(MO_LIMIT_API_SSE_KEEPALIVE_US),
@@ -342,7 +320,6 @@ impl SseBroker {
         )
     }
 
-    /// Creates an [`SseBroker`] with explicit keepalive and buffer bounds (used in tests).
     pub(crate) fn with_limits(
         keepalive_interval: Duration,
         topic_capacity: usize,
@@ -371,8 +348,6 @@ impl SseBroker {
         let _ = rustix::io::write(&self.wake_write, &[1u8]);
     }
 
-    /// Registers an upgraded SSE client stream with initial HTTP response wire bytes and catchup
-    /// replay based on `spec.last_event_id`. Returns `Err(stream)` if shutting down or at capacity.
     pub(crate) fn register_client(
         &self,
         stream: ClientStream,
@@ -414,8 +389,6 @@ impl SseBroker {
         Ok(())
     }
 
-    /// Broadcasts `events` atomically into per-topic history ring buffers and active subscriber
-    /// queues, waking the SSE poll thread once if any subscriber matched.
     pub(crate) fn publish(&self, events: &[SsePublishSpec]) {
         if events.is_empty() {
             return;
@@ -460,7 +433,6 @@ impl SseBroker {
                         if sub.queue.len() < MO_LIMIT_API_SSE_CLIENT_QUEUE as usize {
                             sub.queue.push_back(chunk.clone());
                         } else {
-                            // Evict stalled slow consumer without blocking workers or fast tabs.
                             sub.closed = true;
                         }
                         woke_any = true;
@@ -473,7 +445,6 @@ impl SseBroker {
         }
     }
 
-    /// Returns the number of currently registered live SSE subscribers.
     pub(crate) fn active_client_count(&self) -> usize {
         self.state
             .lock()
@@ -482,7 +453,6 @@ impl SseBroker {
             .len()
     }
 
-    /// Signals the background SSE poll thread to close all connections and joins it cleanly.
     pub(crate) fn shutdown(&self) {
         {
             let mut st = self
@@ -642,8 +612,6 @@ fn sse_driver_loop(
                         a.dead = true;
                         continue;
                     }
-                    // A streaming response commits on its initial bytes, not on unrelated
-                    // catchup or events queued while the initial write was blocked.
                     if a.on_commit.is_none() && !sub.queue.is_empty() {
                         if a.write_offset >= a.write_buf.len() {
                             a.write_buf.clear();
@@ -858,7 +826,6 @@ mod tests {
     fn catchup_replays_newer_events_and_flags_eviction_or_cursor_ahead() {
         let mut st = BrokerState::new(8, 2, 16);
         st.next_seq = 1;
-        // Simulate 3 events on "claims" with history_capacity=2 => seq 1 evicted.
         st.histories.insert(
             "claims".to_string(),
             TopicHistory {
@@ -892,7 +859,6 @@ mod tests {
         );
         st.next_seq = 5;
 
-        // Cursor within retained history across multiple topics preserves global seq order.
         let clean_replay =
             st.collect_catchup_chunks(&["claims".into(), "page:a".into()], Some("2"));
         let joined = String::from_utf8(clean_replay.concat()).unwrap_or_default();
@@ -900,21 +866,18 @@ mod tests {
         assert!(joined.contains("id: 4\nevent: claim.released\ndata: {\"seq\":4}\n\n"));
         assert!(!joined.contains("resync_required"));
 
-        // Cursor equal to evicted_through means the evicted event was already seen: no gap!
         let boundary_replay = st.collect_catchup_chunks(&["claims".into()], Some("1"));
         let boundary_joined = String::from_utf8(boundary_replay.concat()).unwrap_or_default();
         assert!(!boundary_joined.contains("resync_required"));
         assert!(boundary_joined.contains("id: 2"));
         assert!(boundary_joined.contains("id: 4"));
 
-        // Cursor strictly below evicted_through missed events -> emits resync_required before retained chunks.
         let evicted_replay = st.collect_catchup_chunks(&["claims".into()], Some("0"));
         let evicted_joined = String::from_utf8(evicted_replay.concat()).unwrap_or_default();
         assert!(evicted_joined.contains("event: resync_required"));
         assert!(evicted_joined.contains("history_evicted"));
         assert!(evicted_joined.contains("id: 2"));
 
-        // Cursor ahead of next_seq (server restart) emits resync_required.
         let ahead_replay = st.collect_catchup_chunks(&["claims".into()], Some("99"));
         let ahead_joined = String::from_utf8(ahead_replay.concat()).unwrap_or_default();
         assert!(ahead_joined.contains("event: resync_required"));
@@ -945,7 +908,6 @@ mod tests {
             )
             .map_err(|_| "unexpected capacity rejection for c1")?;
 
-        // Publish on page:alpha and verify prompt chunk delivery.
         broker.publish(&[SsePublishSpec {
             topic: "page:alpha".to_string(),
             event: Some("page.updated".to_string()),
@@ -973,7 +935,6 @@ mod tests {
         );
         assert!(txt.contains(": ping\n\n"), "expected keepalive in {txt}");
 
-        // Capacity cap (client_capacity = 2): second succeeds, third is rejected.
         let _c2 = TcpStream::connect(addr)?;
         let (s2, _) = listener.accept()?;
         broker
@@ -1001,7 +962,6 @@ mod tests {
         );
         assert!(cap_res.is_err(), "third client should exceed capacity=2");
 
-        // Closing c1 is detected cleanly and decrements subscriber count.
         drop(c1);
         let cleanup_deadline = Instant::now() + Duration::from_secs(2);
         while broker.active_client_count() > 1 && Instant::now() < cleanup_deadline {

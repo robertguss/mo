@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! End-to-end positive and negative ("able to fail") tests for `ApiTest.start`,
-//! `ApiTest.App`, and `ApiTest.RouteSpec`.
-
 use std::error::Error;
 use std::fs;
 use std::io;
@@ -47,7 +44,6 @@ end
 "#,
     )?;
 
-    // Helper module that mentions ONLY `ApiTest.App` and `ApiTest.RouteSpec` without `use Api` or `use Json`.
     fs::write(
         dir.join("helpers.mo"),
         r##"module Helpers
@@ -303,7 +299,6 @@ end
         );
     }
 
-    // Promise generated parameter of type ApiTest.App must be rejected with E1400 in `mo test`.
     let dir = unique_temp_dir("promise-input")?;
     fs::write(
         dir.join("main.mo"),

@@ -1,17 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Bounded outbound HTTP/HTTPS-to-SSE streaming relay for `mo serve` (`api` blocks).
-//!
-//! Design invariants:
-//! - Route handlers stay bounded and deterministic inside `MO_LIMIT_API_REQUEST_WORK`: they
-//!   build an `Api.Effect.SseRelay(spec)` value and return initial SSE frames (such as citations).
-//! - `mo serve` reads `Effect.SseRelay` directly from `%api.wire`, checks
-//!   `HostContext::is_sse_relay_authorized`, flushes initial SSE chunks to the client immediately,
-//!   and hands off upstream streaming to a bounded `mo-api-sse-relay` worker off
-//!   `MO_LIMIT_API_WORKERS` using [`mo_host::OutboundStream`] with per-chunk idle timeouts.
-//! - Supports `raw`, `openai_sse`, and `anthropic_sse` upstream SSE transforms, enforcing header,
-//!   line, and body size caps without leaking credentials on the wire.
-
 use std::io::Write as _;
 use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,7 +28,6 @@ const MAX_ERROR_DETAIL_BYTES: usize = 256;
 const MIN_IDLE_TIMEOUT_MS: u64 = 100;
 const CHUNK_SIZE_LINE_LIMIT: usize = 1024;
 
-/// Supported upstream-to-downstream SSE transform modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SseRelayMode {
     Raw,
@@ -48,7 +35,6 @@ pub(crate) enum SseRelayMode {
     AnthropicSse,
 }
 
-/// Validated `Api.Effect.SseRelayEffect` directive extracted from an `api` route handler response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SseRelaySpec {
     pub method: String,
@@ -63,7 +49,6 @@ pub(crate) struct SseRelaySpec {
     pub error_event: String,
 }
 
-/// Bounded coordinator tracking in-flight outbound SSE relay threads for graceful shutdown.
 pub(crate) struct SseRelayPool {
     stopping: Arc<AtomicBool>,
     state: Arc<(Mutex<usize>, Condvar)>,
@@ -72,7 +57,6 @@ pub(crate) struct SseRelayPool {
 }
 
 impl SseRelayPool {
-    /// Creates a relay pool configured with `limits.h` defaults.
     pub(crate) fn default_pool() -> Self {
         Self::with_limits(
             MO_LIMIT_API_SSE_RELAYS as usize,
@@ -89,8 +73,6 @@ impl SseRelayPool {
         }
     }
 
-    /// Spawns a dedicated relay thread for `client` if capacity allows, flushing `initial_wire`
-    /// first and closing gracefully on upstream completion, error, client disconnect, or shutdown.
     pub(crate) fn spawn(
         &self,
         client: ClientStream,
@@ -156,7 +138,6 @@ impl SseRelayPool {
         Ok(())
     }
 
-    /// Signals all relays to stop and waits until active relay threads finish exiting.
     pub(crate) fn shutdown(&self) {
         self.stopping.store(true, Ordering::Relaxed);
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -214,7 +195,6 @@ fn clean_optional_event_name(raw_opt: Option<&str>) -> Option<Option<String>> {
     }
 }
 
-/// Raw decoded `Api.SseRelay` fields extracted directly from `Api.Effect.SseRelay`.
 pub(crate) struct RawSseRelayInput {
     pub method: String,
     pub url: String,
@@ -229,7 +209,6 @@ pub(crate) struct RawSseRelayInput {
 }
 
 impl RawSseRelayInput {
-    /// Same key order and JSON encoding as `Api.with_sse_relay`, before normalization.
     pub(crate) fn authorization_directive(&self) -> String {
         let mut out = String::new();
         out.push_str("{\"method\":");
@@ -273,7 +252,6 @@ impl RawSseRelayInput {
     }
 }
 
-/// Validates and normalizes `Api.Effect.SseRelay` fields into a runtime [`SseRelaySpec`].
 pub(crate) fn validate_relay_spec(raw: RawSseRelayInput) -> Option<SseRelaySpec> {
     let method = raw.method.trim().to_string();
     if method.is_empty()
@@ -969,7 +947,6 @@ fn run_relay(
     let _ = client.set_nodelay(true);
     let _ = client.set_write_timeout(Some(Duration::from_micros(MO_LIMIT_API_WRITE_US)));
 
-    // 1. Flush HTTP 200 headers and initial chunks (e.g. ai.citation) to the browser immediately.
     if client.write_all(&initial_wire).is_err() || client.flush().is_err() {
         return;
     }
@@ -981,7 +958,6 @@ fn run_relay(
         return;
     }
 
-    // 2. Connect upstream with per-chunk idle timeout and bounded total lifetime.
     let connect_timeout = Duration::from_micros(MO_LIMIT_API_SSE_RELAY_CONNECT_US);
     let mut upstream = match OutboundStream::connect(
         &spec.target.host,
@@ -1004,7 +980,6 @@ fn run_relay(
         }
     };
 
-    // 3. Send signed HTTP request upstream.
     let req_wire = build_outbound_request(&spec);
     if let Err(err) = upstream.send_all(&req_wire, &stopping) {
         emit_relay_error(
@@ -1017,7 +992,6 @@ fn run_relay(
         return;
     }
 
-    // 4. Read and validate upstream response head.
     let ResponseHead {
         status,
         headers,
@@ -1417,13 +1391,121 @@ mod tests {
     }
 
     #[test]
+    fn chunked_event_stream_preserves_event_data_across_every_wire_split()
+    -> Result<(), &'static str> {
+        let events = [
+            "\u{feff}: connected\r\nid: page-7\r\nevent: update\r\ndata: café",
+            "\r\ndata: continuation\r\n\r\n: keepalive\r\n\r\n",
+            "event: final\ndata: done\n\n",
+        ];
+        let mut wire = Vec::new();
+        for event in events {
+            wire.extend_from_slice(format!("{:X};part=event\r\n", event.len()).as_bytes());
+            wire.extend_from_slice(event.as_bytes());
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"0\r\nContent-Language: en\r\n\r\n");
+        let expected = [
+            RawSseFrame {
+                event: Some("update".into()),
+                id: Some("page-7".into()),
+                data: "café\ncontinuation".into(),
+            },
+            RawSseFrame {
+                event: Some("final".into()),
+                id: None,
+                data: "done".into(),
+            },
+        ];
+        for split in 0..wire.len() {
+            let mut decoder = ChunkedBodyDecoder::new();
+            let mut parser = SseLineParser::new();
+            let mut frames = Vec::new();
+            assert!(!decoder.feed(&wire[..split], &mut parser, &mut frames)?);
+            assert!(decoder.feed(&wire[split..], &mut parser, &mut frames)?);
+            parser.finish(&mut frames)?;
+            assert_eq!(frames, expected, "wire split at byte {split}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn raw_relay_finishes_fixed_length_close_delimited_and_no_content_responses()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let event = "id: page-7\nevent: update\ndata: résumé\n\n";
+        let cases = [
+            (
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{event}",
+                    event.len()
+                ),
+                true,
+            ),
+            (
+                format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{event}"),
+                true,
+            ),
+            ("HTTP/1.1 204 No Content\r\n\r\n".to_string(), false),
+        ];
+        let clients = TcpListener::bind("127.0.0.1:0")?;
+        let client_addr = clients.local_addr()?;
+        let pool = SseRelayPool::with_limits(3, Duration::from_secs(5));
+        for (response, carries_event) in cases {
+            let upstream = TcpListener::bind("127.0.0.1:0")?;
+            let port = upstream.local_addr()?.port();
+            let peer = std::thread::spawn(move || -> std::io::Result<()> {
+                use std::io::BufRead as _;
+
+                let (mut stream, _) = upstream.accept()?;
+                stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                let mut request = String::new();
+                std::io::BufReader::new(&mut stream).read_line(&mut request)?;
+                assert_eq!(request, "GET /updates HTTP/1.1\r\n");
+                stream.write_all(response.as_bytes())?;
+                Ok(())
+            });
+            let mut client = TcpStream::connect(client_addr)?;
+            client.set_read_timeout(Some(Duration::from_secs(7)))?;
+            let (service, _) = clients.accept()?;
+            let target = parse_outbound_url(&format!("http://127.0.0.1:{port}/updates"))
+                .ok_or("invalid fixture URL")?;
+            let spec = SseRelaySpec {
+                method: "GET".into(),
+                target,
+                headers: Vec::new(),
+                body: String::new(),
+                mode: SseRelayMode::Raw,
+                idle_timeout: Duration::from_secs(2),
+                token_event: "token".into(),
+                done_event: Some("complete".into()),
+                done_data: Some("finished".into()),
+                error_event: "error".into(),
+            };
+            let head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            pool.spawn(ClientStream::Plain(service), head, spec, None)
+                .map_err(|_| "relay did not start")?;
+            let mut received = String::new();
+            client.read_to_string(&mut received)?;
+            peer.join().map_err(|_| "upstream fixture failed")??;
+            assert_eq!(received.contains(event), carries_event, "{received:?}");
+            assert!(
+                received.contains("event: complete\ndata: finished\n\n"),
+                "{received:?}"
+            );
+            assert!(!received.contains("event: error"), "{received:?}");
+            assert!(received.ends_with("0\r\n\r\n"), "{received:?}");
+        }
+        pool.shutdown();
+        Ok(())
+    }
+
+    #[test]
     fn relay_streams_chunked_openai_sse_and_emits_timeout_error_cleanly()
     -> Result<(), Box<dyn std::error::Error>> {
         let upstream = TcpListener::bind("127.0.0.1:0")?;
         let up_addr = upstream.local_addr()?;
 
         let up_handle = std::thread::spawn(move || {
-            // Connection 1: healthy chunked OpenAI SSE response split across packets
             let (mut s1, _) = upstream.accept().unwrap();
             let mut req_buf = [0u8; 512];
             let _ = s1.read(&mut req_buf);
@@ -1446,7 +1528,6 @@ mod tests {
             s1.write_all(b"\r\n0\r\n\r\n").unwrap();
             s1.flush().unwrap();
 
-            // Connection 2: stalls after initial header -> triggers idle timeout
             let (mut s2, _) = upstream.accept().unwrap();
             let _ = s2.read(&mut req_buf);
             s2.write_all(
@@ -1459,7 +1540,6 @@ mod tests {
 
         let pool = SseRelayPool::with_limits(4, Duration::from_secs(10));
 
-        // Test 1: Healthy relay
         let client_listener = TcpListener::bind("127.0.0.1:0")?;
         let cl_addr = client_listener.local_addr()?;
         let mut client_rx = TcpStream::connect(cl_addr)?;
@@ -1488,7 +1568,6 @@ mod tests {
         assert!(out1.contains("event: ai.done\ndata: {\"model\":\"m\"}"));
         assert!(!out1.contains("super-secret-key"));
 
-        // Test 2: Stalled upstream triggers idle timeout ai.error
         let mut client_rx2 = TcpStream::connect(cl_addr)?;
         let (srv_stream2, _) = client_listener.accept()?;
         let spec_timeout = SseRelaySpec {

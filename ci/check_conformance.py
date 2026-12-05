@@ -2,6 +2,7 @@
 """Check the reference-rule inventory and its links to executable conformance fixtures."""
 
 import argparse
+import ast
 import csv
 import pathlib
 import re
@@ -9,6 +10,19 @@ import re
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIELDS = ["rule", "accepts", "refuses", "stops", "gap", "drivers", "cost", "untestable"]
 EVIDENCE = ("accepts", "gap", "drivers", "cost", "untestable")
+
+
+def registered_cli_cases(source):
+    for statement in ast.parse(source).body:
+        if not isinstance(statement, ast.Assign):
+            continue
+        if not any(isinstance(target, ast.Name) and target.id == "CHECKS" for target in statement.targets):
+            continue
+        if isinstance(statement.value, ast.DictComp):
+            cases = statement.value.generators[0].iter
+            if isinstance(cases, ast.Tuple):
+                return {case.id for case in cases.elts if isinstance(case, ast.Name)}
+    return set()
 
 
 def has_test(path, name):
@@ -27,7 +41,8 @@ def has_test(path, name):
         defined = re.search(rf"^\s*def {name}\(", text, re.M) is not None
         if path.parent.name == "ci" and path.name.startswith("cli_"):
             caller = path.with_name("check_cli.py").read_text()
-            return defined and re.search(rf"\b{name}\(", caller) is not None
+            return defined and (re.search(rf"\b{name}\(", caller) is not None or
+                                name in registered_cli_cases(caller))
         return defined and len(re.findall(rf"\b{name}\(", text)) > 1
     return False
 
@@ -147,9 +162,6 @@ def validate(root, rows, rules):
     check_bidirectional_surfaces(root, rules)
 
 
-EXPERIMENTAL_MODULES = {"Display"}
-
-
 def check_inventory(shipped, documented, surface, section):
     missing = sorted(shipped - documented)
     stale = sorted(documented - shipped)
@@ -193,8 +205,7 @@ def check_bidirectional_surfaces(root, rules):
         for path in sorted(lib_dir.rglob("*.mo")):
             module = re.search(rf"^module\s+({module_name})\s*$", path.read_text(encoding="utf-8"), re.M)
             assert module is not None, f"missing module declaration in {path.relative_to(root)}"
-            if module[1] not in EXPERIMENTAL_MODULES:
-                shipped.add((module[1], path.relative_to(root).as_posix()))
+            shipped.add((module[1], path.relative_to(root).as_posix()))
         section = " ".join(v for k, v in rules.items() if k.startswith("14/"))
         documented = set(re.findall(rf"\[({module_name})\]\(\.\./\.\./(lib/[\w./-]+\.mo)\)", section))
         check_inventory(shipped, documented, "library modules (name, source)", "Reference §14")

@@ -25,6 +25,7 @@ is disposable.
 
 import collections
 import concurrent.futures
+import json
 import os
 import pathlib
 import subprocess
@@ -91,9 +92,32 @@ def lean_run(oracle, path, world):
         return f"unreadable mocore report ({error!r}): {result.stdout.strip()[:300]}"
 
 
+def check_golden_outcomes(driver):
+    root = pathlib.Path(__file__).resolve().parent.parent
+    expected = json.loads((root / "tests/differential/lean-outcomes.json").read_text())
+    assert expected, "no reference outcomes"
+    with tempfile.TemporaryDirectory(prefix="mo-core-outcomes-") as tmp:
+        folder = pathlib.Path(tmp)
+
+        def check(row):
+            seed, want = row
+            assert want[0] in ("returned", "stopped", "failed"), (seed, want)
+            path = folder / f"{seed}.core"
+            path.write_text(split(seed)[0])
+            got = vm_run(driver, path)
+            assert got == want, f"Core seed {seed}: want {want!r}, got {got!r}"
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            list(pool.map(check, expected))
+    print(f"Core interpreter matches {len(expected)} Lean reference outcomes")
+
+
 def main():
     started = time.monotonic()
     drivers = sys.argv[1:]
+    if len(drivers) == 2 and drivers[0] == "--goldens":
+        check_golden_outcomes(drivers[1])
+        return
     if not drivers:
         raise AssertionError("at least one built Core VM driver (e.g. target/release/mo-fe) is required")
     count = int(os.environ.get("MO_CORE_DIFF", "1000"))

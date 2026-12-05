@@ -4,8 +4,6 @@ This document is the highest-authority product, architecture, and governance cha
 When code, older roadmaps, or agent proposals conflict with this document, this Constitution wins
 unless Robert explicitly approves an amendment.
 
-Snapshot baseline at ratification: [v0.9.5 Feature Map & Audit](feature-map-and-audit.md).
-
 ---
 
 ## 1. Mission, Target Workloads, and Non-Goals

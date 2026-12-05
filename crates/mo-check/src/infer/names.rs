@@ -1,6 +1,3 @@
-//! Lexical scopes, bindings, captures, symbol/overload/module resolution, and identifier
-//! inference (`src/check/infer-names.c` parity).
-
 use mo_base::{Edit, Fix, Span};
 use mo_def::ErrorCode;
 use mo_def::limits::{MO_LIMIT_FIELDS, MO_LIMIT_TYPE_PARAMETERS};
@@ -884,23 +881,6 @@ impl<'a> InferState<'a> {
         }
         if !self.spec
             && fn_scope.library
-            && fn_scope.name.as_deref() == Some("Display")
-            && (sym.name == "fake" || sym.name == "fake_with_dialogs")
-        {
-            let _ = self.problem(
-                ErrorCode::FakeOutsideSpec,
-                self.span,
-                "a fake capability is made only in a test, example or promise",
-                Some(
-                    "Fakes are made only in tests, examples and promises, never in a \
-                     module's constants or its functions (reference 12.4).",
-                ),
-                None,
-            );
-            return InferValue::none();
-        }
-        if !self.spec
-            && fn_scope.library
             && fn_scope.name.as_deref() == Some("Sqlite")
             && (sym.name == "stats" || sym.name == "reset_stats")
             && self.forbids_sqlite_test_stats()
@@ -1045,8 +1025,6 @@ impl<'a> InferState<'a> {
             "Sqlite".to_string()
         } else if term.shape.name.starts_with("Command.") {
             "Command".to_string()
-        } else if term.shape.name.starts_with("Display.") {
-            "Display".to_string()
         } else {
             term.shape.name.clone()
         };
@@ -1150,9 +1128,6 @@ impl<'a> InferState<'a> {
         }
         if let Some(pref) = prefix {
             let pref_bytes = self.node_text(pref);
-            if pref_bytes == b"Simulation" {
-                return self.simulation_call(node, None);
-            }
             if pref_bytes == b"Actor" {
                 return self.actor_call(node, None);
             }

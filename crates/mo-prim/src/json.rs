@@ -1,5 +1,3 @@
-//! Native RFC 8259 JSON string escaping (`Json.quote_raw`) and iterative parser (`Json.parse_raw`).
-
 use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 
@@ -10,17 +8,8 @@ use mo_heap::{Heap, Value};
 
 use crate::{PrimError, check_value_bytes_fit};
 
-/// Maximum array/object nesting depth permitted by Mo Reference §14 (`lib/json.mo`).
 const MAX_JSON_DEPTH: usize = 128;
 
-/// Token tags shared with `lib/json.mo` (`Json.parse`):
-/// - `0`: `Null`
-/// - `1`: `Boolean(false)`
-/// - `2`: `Boolean(true)`
-/// - `3`: `Number(JsonNumber)` (consumes 1 text from `texts`)
-/// - `4`: `String(Text)` (consumes 1 text from `texts`)
-/// - `10 + 2 * count`: `Array` of `count` elements
-/// - `11 + 2 * count`: `Object` of `count` `(key, value)` entries (each key consumed from `texts`)
 const TAG_NULL: i64 = 0;
 const TAG_FALSE: i64 = 1;
 const TAG_TRUE: i64 = 2;
@@ -29,7 +18,6 @@ const TAG_STRING: i64 = 4;
 const TAG_ARRAY_BASE: i64 = 10;
 const TAG_OBJECT_BASE: i64 = 11;
 
-/// Error kind codes shared with `lib/json.mo` (`JsonProblem`):
 const ERR_UNEXPECTED_END: i64 = 0;
 const ERR_UNEXPECTED: i64 = 1;
 const ERR_BAD_NUMBER: i64 = 2;
@@ -37,7 +25,6 @@ const ERR_BAD_ESCAPE: i64 = 3;
 const ERR_DUPLICATE_KEY: i64 = 4;
 const ERR_TOO_DEEP: i64 = 5;
 
-/// Small-object linear key set that promotes to a `HashSet` only above 16 keys.
 enum KeySet<'a> {
     Small(Vec<Cow<'a, str>>),
     Large(HashSet<Cow<'a, str>>),
@@ -48,7 +35,6 @@ impl<'a> KeySet<'a> {
         Self::Small(Vec::new())
     }
 
-    /// Inserts `key` and returns `true` iff it was not already present.
     fn insert(&mut self, key: Cow<'a, str>) -> bool {
         match self {
             Self::Small(items) => {
@@ -138,7 +124,6 @@ impl ParseErr {
     }
 }
 
-/// Quotes and RFC 8259-escapes `s` into a JSON string literal (`"..."`).
 pub(crate) fn quote_json_string(s: &str) -> Result<String, PrimError> {
     let bytes = s.as_bytes();
     let first_special = bytes
@@ -160,7 +145,6 @@ pub(crate) fn quote_json_string(s: &str) -> Result<String, PrimError> {
         return Ok(out);
     };
 
-    // Exact output length pass so we allocate once and uphold MO_LIMIT_VALUE_BYTES up front.
     let mut total: usize = 2 + first;
     for &b in &bytes[first..] {
         let extra = match b {
@@ -297,7 +281,6 @@ fn parse_string(s: &str, quote_pos: usize) -> Result<(Cow<'_, str>, usize), Pars
         return Err(ParseErr::UnexpectedEnd(bytes.len()));
     }
 
-    // Slow path: string contains at least one escape sequence.
     let mut out = String::with_capacity(i - start + 16);
     out.push_str(&s[start..i]);
     let mut chunk_start = i;
@@ -553,7 +536,6 @@ fn parse_document_tokens(s: &str, heap: &Heap) -> Result<(Vec<Value>, Vec<Value>
             _ => return Err(ParseErr::Unexpected(pos, first_char_at(s, pos)).into()),
         }
 
-        // Complete pending containers until we either reach the next sibling or finish the root.
         loop {
             let Some(frame) = stack.last_mut() else {
                 let end = skip_ws(bytes, pos);

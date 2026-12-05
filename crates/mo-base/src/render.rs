@@ -1,5 +1,3 @@
-//! Diagnostic text and JSON renderers matching `src/tools/render.c` byte-for-byte.
-
 use mo_def::ErrorCode;
 use mo_def::limits::{MO_CLI_DIAGNOSTIC_SIZE, MO_LIMIT_FIX_EDITS};
 use thiserror::Error;
@@ -8,25 +6,18 @@ use crate::diag::{DiagText, Diagnostic, Edit, Fix, Label};
 use crate::source::{SourceMap, Span};
 use crate::utf8::decode_scalar;
 
-/// Output format for [`render_diagnostic`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenderFormat {
     Text,
     Json,
 }
 
-/// Terminal encoding mode for text rendering (JSON is always UTF-8).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalEncoding {
     Utf8,
     Ascii,
 }
 
-/// Grapheme-cluster and display-width callbacks used by text diagnostic rendering.
-///
-/// Supplying `mo_prim::unicode16::{next_grapheme_bytes, display_width_bytes}` gives
-/// exact Unicode 16.0.0 parity with `src/tools/render.c` without coupling `mo-base`
-/// directly to `mo-prim`.
 #[derive(Debug, Clone, Copy)]
 pub struct DisplayMetrics {
     pub next_grapheme: fn(&[u8]) -> Option<usize>,
@@ -34,7 +25,6 @@ pub struct DisplayMetrics {
 }
 
 impl DisplayMetrics {
-    /// Minimal scalar-level fallback when Unicode 16 tables are not supplied.
     pub const BASIC: Self = Self {
         next_grapheme: basic_next_grapheme,
         display_width: basic_display_width,
@@ -61,14 +51,12 @@ fn basic_display_width(bytes: &[u8]) -> Option<u64> {
     Some(width)
 }
 
-/// Returned when a rendered diagnostic exceeds its configured byte cap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[error("rendered diagnostic exceeds byte limit ({limit})")]
 pub struct RenderLimitError {
     pub limit: usize,
 }
 
-/// Bounded output writer shared by diagnostic, test-result, and defect renderers.
 pub struct RenderWriter {
     out: Vec<u8>,
     limit: usize,
@@ -159,7 +147,6 @@ impl RenderWriter {
         safe_bytes(self, s.as_bytes());
     }
 
-    /// Writes terminal-safe text while preserving `\n` line breaks (`src/tools/render.c:mo_render_terminal_text`).
     pub fn terminal_bytes(&mut self, data: &[u8]) {
         let mut c = DisplayCursor {
             bytes: data,
@@ -219,7 +206,6 @@ impl RenderWriter {
 
 type BoundedWriter = RenderWriter;
 
-/// Reference 2.1 refused characters plus line/terminal controls (`src/tools/render.c:escaped`).
 const fn is_escaped_cp(c: u32) -> bool {
     c < 32 || c == u32::MAX || mo_def::is_invisible_scalar(c)
 }
@@ -816,9 +802,6 @@ fn text_fix(w: &mut BoundedWriter, sources: &SourceMap, fix: &Fix) {
     }
 }
 
-/// Renders one diagnostic in text or JSON format, enforcing `limit` bytes.
-///
-/// Exact port of `src/tools/render.c:mo_render_diagnostic`.
 pub fn render_diagnostic(
     sources: &SourceMap,
     diag: &Diagnostic,
@@ -871,7 +854,6 @@ pub fn render_diagnostic(
     }
 }
 
-/// Convenience wrapper using `MO_CLI_DIAGNOSTIC_SIZE` as the byte limit.
 pub fn render_diagnostic_default(
     sources: &SourceMap,
     diag: &Diagnostic,
@@ -889,7 +871,6 @@ pub fn render_diagnostic_default(
     )
 }
 
-/// Renders the leading NDJSON version record matching `src/tools/render.c:mo_write_version`.
 #[must_use]
 pub fn render_version_json(command: &str, version: &str) -> Vec<u8> {
     let mut w = RenderWriter::new(
@@ -905,7 +886,6 @@ pub fn render_version_json(command: &str, version: &str) -> Vec<u8> {
     w.out
 }
 
-/// Renders the trailing NDJSON totals record matching `src/tools/render.c:mo_write_diagnostics`.
 #[must_use]
 pub fn render_totals_json(errors: u64, dropped: u64, status: i32) -> Vec<u8> {
     let mut w = RenderWriter::new(

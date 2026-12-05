@@ -1,10 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Oracle driver compatible with `ci/check_unicode16.py` for verifying the
-//! pure-Rust `mo-prim` Unicode 16.0.0 implementation against all pinned UCD
-//! 16.0.0 conformance files (`GraphemeBreakTest.txt`, `NormalizationTest.txt`,
-//! `SpecialCasing.txt`, `EastAsianWidth.txt`, `UnicodeData.txt`, etc.).
-
 use std::env;
 use std::error::Error;
 use std::io::{self, BufRead, BufWriter, Write};

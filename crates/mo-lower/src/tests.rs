@@ -1,6 +1,3 @@
-//! Unit and deterministic fuzz smoke tests for `mo-lower` (`tests/test_lower.c` &
-//! `ci/check_lower_source.py` coverage).
-
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -141,16 +138,6 @@ fn check_lower_compile_and_run(source: &str) -> i64 {
 }
 
 #[test]
-fn lowers_simple_main_and_validates_in_mo_core() {
-    let src = "module Main\n\nfn main() : Int\n  40 + 2\nend\n";
-    let (core, diags) = check_and_lower(src, false, false);
-    assert!(!diags.has_any(), "unexpected diags: {:?}", diags.items());
-    let core = core.expect("core text");
-    assert!(core.contains("Main.main"));
-    assert!(core.contains("%entry"));
-}
-
-#[test]
 fn lowers_generics_patterns_loops_and_derived_abilities() {
     let src = r#"module Main
 
@@ -200,6 +187,8 @@ end
     let (core, diags) = check_and_lower(src, false, false);
     assert!(!diags.has_any(), "unexpected diags: {:?}", diags.items());
     let core = core.expect("core text");
+    assert!(core.contains("Main.main"));
+    assert!(core.contains("%entry"));
     assert!(core.contains("Main::Main.swap("));
     assert!(core.contains(".%to_text("));
     assert!(core.contains(".%compare("));
@@ -280,7 +269,6 @@ end
     assert!(core.contains("Main.double.promise.1.forbids.1"));
     assert!(core.contains("Main.test.1"));
 
-    // Verify `lower_for_tests` collects concrete promise parameter source types.
     let mut sources = SourceMap::new();
     let mut diags2 = DiagBag::new();
     let _ = sources

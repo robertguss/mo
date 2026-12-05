@@ -321,7 +321,6 @@ fn mvs_diamond_selects_min_maximum_never_floats_and_unifies_types() -> Result<()
     let (status, stdout, stderr) = mo(&app, &["run", "main.mo"])?;
     assert_eq!((status, stdout.as_str()), (Some(0), "1.2.0\n"), "{stderr}");
 
-    // Losing the cache must not lose the lock for the version selected through Mid.
     let lock_bytes = fs::read(&lock_path)?;
     fs::remove_dir_all(app.join(".mo/deps"))?;
     git(&shared_dir, &["tag", "-f", "v1.2.0", "v1.5.0"])?;
@@ -333,7 +332,6 @@ fn mvs_diamond_selects_min_maximum_never_floats_and_unifies_types() -> Result<()
     );
     assert_eq!(fs::read(&lock_path)?, lock_bytes);
 
-    // Dropping Mid drops its 1.2.0 requirement, even with the old lock present.
     git(&shared_dir, &["tag", "-f", "v1.2.0", "v1.5.0^"])?;
     let (status, _, stderr) = mo(&app, &["deps"])?;
     assert_eq!(status, Some(0), "{stderr}");
@@ -401,6 +399,34 @@ fn failed_update_keeps_the_working_lock_and_cache() -> Result<(), Box<dyn Error>
         "{stderr}"
     );
     assert_eq!(fs::read(app.join("mo.lock"))?, lock);
+    let (status, stdout, stderr) = mo(&app, &["run", "main.mo"])?;
+    assert_eq!(
+        (status, stdout.as_str()),
+        (Some(0), "original\n"),
+        "{stderr}"
+    );
+
+    git(&aux, &["tag", "v1.2.0"])?;
+    let extra = publish(&base.join("extra"), &[("inner.mo", INNER)])?;
+    let manifest_path = app.join("mo.toml");
+    let manifest = fs::read_to_string(&manifest_path)?;
+    fs::write(
+        &manifest_path,
+        format!("{manifest}extra = {{ git = \"{extra}\", rev = \"v1\" }}\n"),
+    )?;
+    let lock_path = app.join("mo.lock");
+    fs::remove_file(&lock_path)?;
+    fs::create_dir(&lock_path)?;
+    let (status, stdout, stderr) = mo(&app, &["deps", "--update"])?;
+    assert_eq!(status, Some(1), "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("committing dependencies"), "{stderr}");
+    assert!(!app.join(".mo/deps-stage").exists());
+    assert_eq!(fs::read_dir(app.join(".mo/deps"))?.count(), 2);
+
+    fs::remove_dir(&lock_path)?;
+    fs::write(&lock_path, lock)?;
+    fs::write(manifest_path, manifest)?;
     let (status, stdout, stderr) = mo(&app, &["run", "main.mo"])?;
     assert_eq!(
         (status, stdout.as_str()),
@@ -483,7 +509,6 @@ fn mvs_major_conflict_fails_unless_aliased_in_root() -> Result<(), Box<dyn Error
         "{stderr}"
     );
 
-    // Explicit root aliases permit side-by-side incompatible major streams with disambiguated canonical names.
     fs::write(
         app.join("mo.toml"),
         format!(
@@ -520,8 +545,6 @@ fn subdir_monorepo_extracts_only_subpkg_ignores_outside_files_and_refuses_symlin
             "module Foo\nexpose greet\n\nfn greet() : Text\n  \"from-subdir\"\nend\n".to_string(),
         ),
     ];
-    // Add >4096 files (4105) outside `packages/foo` to prove MO_LIMIT_PACKAGE_FILES is enforced
-    // only on `<checkout>/<subdir>`.
     for i in 0..4105 {
         mono_files.push((format!("unrelated/f_{i}.txt"), "junk".to_string()));
     }
@@ -578,7 +601,6 @@ fn subdir_monorepo_extracts_only_subpkg_ignores_outside_files_and_refuses_symlin
         "{stderr}"
     );
 
-    // A tag moved by an unrelated monorepo commit still changes its locked identity.
     publish_tag(
         &mono,
         "packages/foo/v1.0.0",
@@ -595,7 +617,6 @@ fn subdir_monorepo_extracts_only_subpkg_ignores_outside_files_and_refuses_symlin
     let (status, _, stderr) = mo(&app, &["deps", "--update"])?;
     assert_eq!(status, Some(0), "{stderr}");
 
-    // Refusing symlink traversal on `subdir` inside cloned repo.
     #[cfg(unix)]
     {
         let sym_repo = base.join("sym-mono");
@@ -667,7 +688,6 @@ fn root_overrides_transitive_allow_intersection_prune_and_multi_pkg_bundle()
         ],
     )?;
 
-    // 1. Transitive allow = ["Clock"] restricts leaf even when root did not restrict mid.
     let app = base.join("app");
     write(
         &app,
@@ -693,7 +713,6 @@ fn root_overrides_transitive_allow_intersection_prune_and_multi_pkg_bundle()
         "{stderr}"
     );
 
-    // 2. Root path override replaces transitive git `leaf` and stale `.mo/deps` entry is pruned!
     write(
         &base.join("local-leaf"),
         &[
@@ -731,8 +750,6 @@ fn root_overrides_transitive_allow_intersection_prune_and_multi_pkg_bundle()
         "stale .mo/deps folder must be pruned cleanly"
     );
 
-    // 3. Build canonical multi-package MOSB\x01 bundle and verify standalone `mo test --bundle`
-    // and `mo emit --bundle` after deleting original workspace.
     let bundle_path = base.join("standalone/app.mosb");
     fs::create_dir_all(bundle_path.parent().ok_or("parent")?)?;
     let mut b_diags = mo_base::DiagBag::new();
@@ -748,7 +765,6 @@ fn root_overrides_transitive_allow_intersection_prune_and_multi_pkg_bundle()
     .ok_or_else(|| format!("bundle_from_path failed: {:?}", b_diags.items()))?;
     fs::write(&bundle_path, &bundle_bytes)?;
 
-    // Delete original workspace completely before running bundle test/emit standalone.
     fs::remove_dir_all(&app)?;
     fs::remove_dir_all(base.join("local-leaf"))?;
     let standalone_dir = base.join("standalone");

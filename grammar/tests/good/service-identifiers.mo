@@ -65,6 +65,9 @@ fn from()
 end
 fn env()
 end
+fn service(service: Int) : Int
+  service
+end
 fn service?(state?: Int) : Int
   state?
 end

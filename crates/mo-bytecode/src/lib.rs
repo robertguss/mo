@@ -1,7 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Mo Bytecode v0.4 (`MOBC`) binary reader, writer, disassembler, structural validator, and verifier.
-
 pub mod disassemble;
 pub mod read;
 pub mod types;
@@ -158,12 +156,10 @@ pub enum Capability {
     SecureRandom = 13,
     File = 14,
     Process = 15,
-    Display = 16,
-    Window = 17,
 }
 
 impl Capability {
-    pub const COUNT: usize = 18;
+    pub const COUNT: usize = 16;
 
     pub const fn from_u32(v: u32) -> Option<Self> {
         match v {
@@ -183,8 +179,6 @@ impl Capability {
             13 => Some(Self::SecureRandom),
             14 => Some(Self::File),
             15 => Some(Self::Process),
-            16 => Some(Self::Display),
-            17 => Some(Self::Window),
             _ => None,
         }
     }
@@ -207,8 +201,6 @@ impl Capability {
             Self::SecureRandom => "SecureRandom",
             Self::File => "Files.File",
             Self::Process => "Command.Process",
-            Self::Display => "Display",
-            Self::Window => "Display.Window",
         }
     }
 }
@@ -555,7 +547,6 @@ impl BytecodeFile {
     }
 }
 
-/// Decode, structurally validate, and verify a `.bc` v0.4 binary image.
 pub fn load(bytes: &[u8]) -> Result<BytecodeFile, LoadError> {
     let file = read::decode(bytes)?;
     verify::verify_module(&file)?;
@@ -583,7 +574,6 @@ mod tests {
     }
 
     fn build_minimal_bc() -> Vec<u8> {
-        // 10 empty required sections (STRINGS .. DEBUG), each with a 0u32 entry count.
         let body = vec![0u8; 10 * 4];
         let checksum = fnv1a(FNV_OFFSET, &body);
         let mut out = Vec::with_capacity(BYTECODE_HEADER_SIZE + body.len());
@@ -610,31 +600,25 @@ mod tests {
     fn header_and_checksum_errors_rejected() {
         let valid = build_minimal_bc();
 
-        // Truncated header
         assert!(load(&valid[..10]).is_err());
 
-        // Bad magic
         let mut bad_magic = valid.clone();
         bad_magic[0] = b'X';
         assert!(load(&bad_magic).is_err());
 
-        // Unsupported version
         let mut bad_ver = valid.clone();
         bad_ver[6] = 255;
         assert!(load(&bad_ver).is_err());
 
-        // Unknown header flags
         let mut bad_flags = valid.clone();
         bad_flags[8] = 0x80;
         assert!(load(&bad_flags).is_err());
 
-        // Checksum mismatch
         let mut bad_sum = valid.clone();
         let last = bad_sum.len() - 1;
         bad_sum[last] ^= 0xff;
         assert!(load(&bad_sum).is_err());
 
-        // Trailing bytes after sections
         let mut trailing = valid.clone();
         trailing.push(0);
         let sum = fnv1a(FNV_OFFSET, &trailing[BYTECODE_HEADER_SIZE..]);
@@ -656,10 +640,10 @@ mod tests {
 
     #[test]
     fn case_shapes_cover_empty_inline_ref_and_boxed() {
-        let int_ty = empty_type(TypeKind::Int); // 0
-        let text_ty = empty_type(TypeKind::Text); // 1
-        let dec_ty = empty_type(TypeKind::Decimal); // 2 (wide 128-bit -> boxed)
-        let mut choice = empty_type(TypeKind::Choice); // 3
+        let int_ty = empty_type(TypeKind::Int);
+        let text_ty = empty_type(TypeKind::Text);
+        let dec_ty = empty_type(TypeKind::Decimal);
+        let mut choice = empty_type(TypeKind::Choice);
         choice.name = Some("Sample".to_string());
         choice.cases = vec![
             TypeCase {

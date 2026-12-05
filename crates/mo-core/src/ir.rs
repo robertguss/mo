@@ -1,6 +1,3 @@
-//! Mo Core IR types mirroring `formal/MoCore/Syntax.lean`, `src/core/core.h`,
-//! `src/core/text_schema.def`, and `src/base/service.h`.
-
 use std::collections::HashMap;
 
 use mo_base::Span;
@@ -12,15 +9,12 @@ use mo_def::core_ops::{
     CoreTimeOp, CoreTzOp, CoreUnicodeOp,
 };
 
-/// Arena index for a [`Ty`] node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TyId(pub u32);
 
-/// Arena index for an [`Expr`] node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ExprId(pub u32);
 
-/// Arena index for a [`Value`] node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ValueId(pub u32);
 
@@ -37,7 +31,6 @@ pub enum CodegenHint {
     },
 }
 
-/// Arena owning recursive Core [`Ty`], [`Expr`], and [`Value`] nodes.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CoreArena {
     tys: Vec<Ty>,
@@ -144,8 +137,6 @@ impl CoreArena {
     }
 }
 
-/// Arbitrary-precision signed integer stored in canonical decimal form:
-/// non-empty ASCII digits, no leading zeros except `"0"`, and `negative == false` for zero.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CoreInteger {
     pub digits: String,
@@ -176,7 +167,6 @@ impl CoreInteger {
         }
     }
 
-    /// Parses and normalizes an ASCII decimal integer (allowing leading zeros and `-0`).
     #[must_use]
     pub fn parse_decimal(raw: &str) -> Option<Self> {
         if raw.is_empty() {
@@ -202,14 +192,12 @@ impl CoreInteger {
         })
     }
 
-    /// Returns whether `|self| <= bound` where `bound` is a canonical decimal digit string.
     #[must_use]
     pub fn magnitude_le(&self, bound: &str) -> bool {
         self.digits.len() < bound.len()
             || (self.digits.len() == bound.len() && self.digits.as_bytes() <= bound.as_bytes())
     }
 
-    /// Validates canonical decimal digits and normalizes into `(negative, digits_slice)`.
     #[must_use]
     pub fn canonical_parts(&self) -> Option<(bool, &str)> {
         if self.digits.is_empty() || !self.digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -224,7 +212,6 @@ impl CoreInteger {
     }
 }
 
-/// Arbitrary-precision non-negative integer in canonical decimal form.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CoreNatural {
     pub digits: String,
@@ -245,7 +232,6 @@ impl CoreNatural {
         }
     }
 
-    /// Parses and normalizes a non-negative decimal integer (`-000` normalizes to `0`).
     #[must_use]
     pub fn parse_decimal(raw: &str) -> Option<Self> {
         let int = CoreInteger::parse_decimal(raw)?;
@@ -255,7 +241,6 @@ impl CoreNatural {
         Some(Self { digits: int.digits })
     }
 
-    /// Returns the numeric value if it is `<= limit`.
     #[must_use]
     pub fn to_usize_bounded(&self, limit: usize) -> Option<usize> {
         let mut value = 0usize;
@@ -272,7 +257,6 @@ impl CoreNatural {
         Some(value)
     }
 
-    /// Validates decimal digits and returns canonical slice without leading zeros.
     #[must_use]
     pub fn canonical_digits(&self) -> Option<&str> {
         if self.digits.is_empty() || !self.digits.bytes().all(|b| b.is_ascii_digit()) {
@@ -283,7 +267,6 @@ impl CoreNatural {
     }
 }
 
-/// Capability kinds in Lean order (`enum mo_core_cap_tag`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Cap {
     Console,
@@ -301,8 +284,6 @@ pub enum Cap {
     SecureRandom,
     File,
     Process,
-    Display,
-    Window,
 }
 
 impl Cap {
@@ -324,8 +305,6 @@ impl Cap {
             Self::SecureRandom => "secureRandom",
             Self::File => "file",
             Self::Process => "process",
-            Self::Display => "display",
-            Self::Window => "window",
         }
     }
 
@@ -347,13 +326,10 @@ impl Cap {
             "secureRandom" => Some(Self::SecureRandom),
             "file" => Some(Self::File),
             "process" => Some(Self::Process),
-            "display" => Some(Self::Display),
-            "window" => Some(Self::Window),
             _ => None,
         }
     }
 
-    /// Surface name used in Core checker diagnostic type labels (`src/core/check.c:1693`).
     #[must_use]
     pub const fn display_name(self) -> &'static str {
         match self {
@@ -372,13 +348,10 @@ impl Cap {
             Self::SecureRandom => "SecureRandom",
             Self::File => "Files.File",
             Self::Process => "Command.Process",
-            Self::Display => "Display",
-            Self::Window => "Display.Window",
         }
     }
 }
 
-/// Core types (`struct mo_core_ty`, all 32 variants).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ty {
     Int,
@@ -415,7 +388,6 @@ pub enum Ty {
     Cap(Cap),
 }
 
-/// Core literals (`struct mo_core_lit`, all 12 variants).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Lit {
     Int(CoreInteger),
@@ -432,7 +404,6 @@ pub enum Lit {
     Duration(CoreInteger),
 }
 
-/// List primitive operation (`struct mo_core_list_op`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListOp {
     Lit(CoreNatural),
@@ -440,14 +411,12 @@ pub enum ListOp {
     Zip(TyId),
 }
 
-/// Map primitive operation (`struct mo_core_map_op`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MapOp {
     Nullary(CoreMapNullaryOp),
     Lit(CoreNatural),
 }
 
-/// IO primitive operation (`struct mo_core_io_op`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IoOp {
     Nullary(CoreIoNullaryOp),
@@ -459,7 +428,6 @@ pub enum IoOp {
     Within { ro: bool },
 }
 
-/// Simulation primitive operation (`struct mo_core_sim_op`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SimOp {
     Start {
@@ -476,7 +444,6 @@ pub enum SimOp {
     Restart,
 }
 
-/// Core primitive operations (`struct mo_core_prim`, all 21 families).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Prim {
     Int(CoreIntOp),
@@ -506,14 +473,12 @@ pub enum Prim {
     Io(IoOp),
 }
 
-/// Named typed parameter or field (`struct mo_core_param`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Param {
     pub name: String,
     pub ty: TyId,
 }
 
-/// Pattern-matching arm in a `case_` expression (`struct mo_core_arm`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Arm {
     pub ctor: String,
@@ -521,7 +486,6 @@ pub struct Arm {
     pub body: ExprId,
 }
 
-/// Core expression (`struct mo_core_expr`, all 18 variants).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expr {
     Lit(Lit),
@@ -582,21 +546,18 @@ pub enum Expr {
     },
 }
 
-/// Constructor declaration in a [`DataDecl`] (`struct mo_core_ctor`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CtorDecl {
     pub name: String,
     pub fields: Vec<Param>,
 }
 
-/// Nominal algebraic data declaration (`struct mo_core_data`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataDecl {
     pub name: String,
     pub ctors: Vec<CtorDecl>,
 }
 
-/// Function kind (`enum mo_core_fun_kind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FnKind {
     Function,
@@ -631,7 +592,6 @@ impl FnKind {
     }
 }
 
-/// Top-level function declaration (`struct mo_core_fun`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FnDecl {
     pub name: String,
@@ -643,17 +603,12 @@ pub struct FnDecl {
     pub const_count: CoreNatural,
 }
 
-/// Top-level constant declaration (`struct mo_core_const`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConstDecl {
     pub name: String,
     pub ty: TyId,
     pub body: ExprId,
 }
-
-// ---------------------------------------------------------------------------
-// Compiler-only metadata side tables
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BindingMeta {
@@ -719,15 +674,12 @@ pub struct ModuleMeta {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SourceMetadata {
     pub files: Vec<String>,
-    /// Optional raw OS path bytes corresponding 1-to-1 with [`Self::files`] when lowered
-    /// from a [`mo_base::SourceMap`]. Empty when parsed from UTF-8 Core text.
     pub file_bytes: Vec<Vec<u8>>,
     pub modules: Vec<ModuleMeta>,
     pub funs: Vec<FnMeta>,
     pub consts: Vec<ConstMeta>,
 }
 
-/// Explicit source metadata envelope (`noSource` vs `Metadata`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Metadata {
     #[default]
@@ -735,7 +687,6 @@ pub enum Metadata {
     Source(Box<SourceMetadata>),
 }
 
-/// Complete Core program (`struct mo_core`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Program {
     pub data: Vec<DataDecl>,
@@ -744,10 +695,6 @@ pub struct Program {
     pub entry: String,
     pub metadata: Metadata,
 }
-
-// ---------------------------------------------------------------------------
-// Compiler service descriptors (`src/base/service.h`)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceTool {
@@ -783,10 +730,6 @@ pub struct Services {
     pub items: Vec<Service>,
     pub data_shapes: Vec<ServiceShape>,
 }
-
-// ---------------------------------------------------------------------------
-// Lossless evaluation / transport documents (Value, World, Run, Report, ...)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binding {
@@ -938,7 +881,6 @@ pub struct Run {
     pub fuel: CoreNatural,
 }
 
-/// All 16 wire document categories (`enum mo_core_text_kind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CoreTextKind {
     Type,
@@ -1006,7 +948,6 @@ impl CoreTextKind {
     }
 }
 
-/// Tagged union of any of the 16 `.core` document payloads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreDocument {
     Type(TyId),
@@ -1051,7 +992,6 @@ impl CoreDocument {
     }
 }
 
-/// Owned parsed Core document paired with its [`CoreArena`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedCore<T> {
     pub arena: CoreArena,

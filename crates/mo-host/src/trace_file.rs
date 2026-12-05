@@ -1,10 +1,7 @@
-//! Private, atomic publication of completed flight recordings.
-
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 
-/// Replace the destination only after the new recording is ready.
 pub fn write_recording(path: &Path, bytes: &[u8]) -> io::Result<()> {
     publish(path, |file| file.write_all(bytes))
 }

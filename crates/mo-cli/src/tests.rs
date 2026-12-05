@@ -1,16 +1,10 @@
-//! Unit tests for `crates/mo-cli`: CLI flag matrix, embedded docs, identity digest,
-//! launcher script generation, formatting, fixing, emitting, running, and testing.
-
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::cli::{Command, EmitKind, parse_cli, valid_install_name};
 use crate::execute::execute_cli;
-use crate::identity::{
-    MO_EMBEDDED_GUIDE, MO_EMBEDDED_REFERENCE, MO_VERSION, MO_VERSION_LINE, runtime_identity_hex,
-    version, version_line,
-};
+use crate::identity::runtime_identity_hex;
 use crate::install::{build_launcher_script, derive_tool_name};
 
 fn argv(words: &[&str]) -> Vec<Vec<u8>> {
@@ -27,15 +21,143 @@ fn temp_dir(tag: &str) -> PathBuf {
 }
 
 #[test]
-fn version_and_embedded_docs_nonempty() {
-    assert_eq!(version(), MO_VERSION);
-    assert_eq!(version_line(), MO_VERSION_LINE);
-    assert_eq!(version_line(), "mo 0.9.5");
-    assert!(!MO_EMBEDDED_GUIDE.is_empty());
-    assert!(!MO_EMBEDDED_REFERENCE.is_empty());
+fn runtime_identity_is_the_executable_sha256() {
+    use sha2::{Digest, Sha256};
+
+    let executable = std::env::current_exe().unwrap();
+    let bytes = fs::read(executable).unwrap();
+    let expected: [u8; 32] = Sha256::digest(bytes).into();
     let hex = runtime_identity_hex().expect("runtime digest");
-    assert_eq!(hex.len(), 64);
-    assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(mo_service::binary::hex_decode_exact(&hex), Some(expected));
+    assert_eq!(hex, hex.to_ascii_lowercase());
+}
+
+#[test]
+fn doc_lists_exports_and_reports_their_signatures_and_reference() {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &["mo", "doc", "--json", "Text.split"],
+            concat!(
+                r#"{"query":"Text.split","entries":["Text.split","fn(Text, Text) : List(Text)","`split(separator: Text) : List(Text)`: the separator isn't empty, and empty pieces are kept, so `\"\".split(\",\")` is `[\"\"]`."]}"#,
+                "\n",
+            ),
+        ),
+        (
+            &["mo", "doc", "--list", "Unicode16"],
+            "Unicode16.digit?\nUnicode16.display_width\nUnicode16.graphemes\nUnicode16.letter?\nUnicode16.lowercase\nUnicode16.normalize_nfc\nUnicode16.uppercase\n",
+        ),
+        (
+            &["mo", "doc", "operations"],
+            "Run mo guide operations for the embedded operations guide.\n",
+        ),
+    ];
+    for &(args, expected) in cases {
+        let cli = parse_cli(&argv(args)).unwrap();
+        assert_eq!(execute_cli(&cli, &mut out, &mut err), 0, "{args:?}");
+        assert_eq!(out, expected.as_bytes(), "{args:?}");
+        assert!(err.is_empty(), "{args:?}: {err:?}");
+        out.clear();
+    }
+
+    let cli = parse_cli(&argv(&["mo", "doc", "--list", "Text.ThisDoesNotExist"])).unwrap();
+    assert_eq!(execute_cli(&cli, &mut out, &mut err), 2);
+    assert!(out.is_empty());
+    assert_eq!(err, b"mo: unknown documentation query\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn build_refusals_preserve_the_existing_binary_and_imported_source() {
+    let dir = temp_dir("build-refusal");
+    let main = dir.join("main.mo");
+    let helper = dir.join("helper.mo");
+    let output = dir.join("main");
+    let assets = dir.join("assets");
+    let helper_source = b"module Helper\nexpose value\nfn value() : Int\n  42\nend\n";
+    fs::write(&helper, helper_source).unwrap();
+    fs::write(
+        &main,
+        b"module Main\nuse Helper\nfn main() : Int\n  Helper.value()\nend\n",
+    )
+    .unwrap();
+    fs::write(&output, b"previous build").unwrap();
+    fs::create_dir(&assets).unwrap();
+    std::os::unix::fs::symlink(&helper, assets.join("link")).unwrap();
+
+    let main = main.to_str().unwrap();
+    let cases: &[(&[&str], &str)] = &[
+        (
+            &[
+                "mo",
+                "build",
+                main,
+                "-o",
+                output.to_str().unwrap(),
+                "--asset-dir",
+                assets.to_str().unwrap(),
+            ],
+            "assets must be regular files and directories",
+        ),
+        (
+            &["mo", "build", main, "-o", helper.to_str().unwrap()],
+            "standalone executable cannot replace a source file",
+        ),
+    ];
+    for &(args, reason) in cases {
+        let cli = parse_cli(&argv(args)).unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(execute_cli(&cli, &mut out, &mut err), 1, "{args:?}");
+        assert!(out.is_empty());
+        let stderr = String::from_utf8(err).unwrap();
+        assert!(
+            stderr.contains("E1404") && stderr.contains(reason),
+            "{stderr}"
+        );
+    }
+    assert_eq!(fs::read(output).unwrap(), b"previous build");
+    assert_eq!(fs::read(helper).unwrap(), helper_source);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn task_workers_restore_values_in_input_order_and_race_returns_a_member() {
+    let dir = temp_dir("task-workers");
+    let path = dir.join("main.mo");
+    fs::write(
+        &path,
+        r##"module Main
+use Task
+
+fn main() : Int
+  prefix = "worker"
+  ordered = Task.map_bounded([3, 1, 2], 2, fn(n) "#{prefix}:#{n * n}" end)
+  assert ordered == ["worker:9", "worker:1", "worker:4"]
+  pair = Task.both(fn() [1, 2] end, fn() "right" end)
+  assert pair == ([1, 2], "right")
+  results = Task.all([fn() 10 end, fn() 20 end, fn() 30 end])
+  assert results == [10, 20, 30]
+  winner = Task.race([fn() "first" end, fn() "second" end])
+  assert winner == Some("first") or winner == Some("second")
+  assert Task.race[Int]([]) == None
+  0
+end
+"##,
+    )
+    .unwrap();
+    let cli = parse_cli(&argv(&["mo", "run", path.to_str().unwrap()])).unwrap();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    assert_eq!(
+        execute_cli(&cli, &mut out, &mut err),
+        0,
+        "{}",
+        String::from_utf8_lossy(&err)
+    );
+    assert!(out.is_empty() && err.is_empty());
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -74,17 +196,14 @@ fn cli_parser_commands_flags_and_errors() {
     assert_eq!(r.limits.call_depth, 128);
     assert_eq!(r.arguments, argv(&["--not-a-mo-flag", "arg2"]));
 
-    // Non-UTF-8 unknown command escapes as \xNN on one line.
     let bad = vec![b"mo".to_vec(), vec![0xff, b'\n', b'"']];
     let err = parse_cli(&bad).expect_err("unknown non-utf8 command");
     assert!(err.message.contains("\\xff\\x0a\\x22"), "{}", err.message);
 
-    // Format --stdin vs files.
     let fmt = parse_cli(&argv(&["mo", "format", "--stdin"])).expect("format stdin");
     assert!(fmt.stdin_mode);
     assert!(parse_cli(&argv(&["mo", "format", "--stdin", "a.mo"])).is_err());
 
-    // Fetch exact syntax.
     let f = parse_cli(&argv(&[
         "mo",
         "fetch",
@@ -100,7 +219,6 @@ fn cli_parser_commands_flags_and_errors() {
     assert_eq!(f.command, Command::Fetch);
     assert_eq!(f.fetch_failure, 42);
 
-    // Install tool name validation.
     assert!(valid_install_name(b"my_tool-1.2"));
     assert!(!valid_install_name(b"-bad"));
     assert!(!valid_install_name(b".bad"));
@@ -150,7 +268,6 @@ end
     fs::write(&main_mo, src).expect("write main.mo");
     let main_str = main_mo.to_str().expect("utf8 path");
 
-    // 1. mo --version
     let mut out = Vec::new();
     let mut err = Vec::new();
     let cli = parse_cli(&argv(&["mo", "--version"])).expect("parse");
@@ -158,7 +275,6 @@ end
     assert_eq!(out, b"mo 0.9.5\n");
     assert!(err.is_empty());
 
-    // 2. mo check
     out.clear();
     err.clear();
     let cli = parse_cli(&argv(&["mo", "check", main_str])).expect("parse");
@@ -170,13 +286,11 @@ end
     );
     assert!(out.is_empty() && err.is_empty());
 
-    // 3. mo run (source)
     out.clear();
     err.clear();
     let cli = parse_cli(&argv(&["mo", "run", main_str])).expect("parse");
     assert_eq!(execute_cli(&cli, &mut out, &mut err), 42);
 
-    // 4. mo emit + mo run (bytecode)
     let bc_path = dir.join("out.bc");
     let bc_str = bc_path.to_str().expect("utf8 path");
     out.clear();
@@ -190,7 +304,6 @@ end
     let cli = parse_cli(&argv(&["mo", "run", bc_str])).expect("parse");
     assert_eq!(execute_cli(&cli, &mut out, &mut err), 42);
 
-    // 5. mo test --list --json
     out.clear();
     err.clear();
     let cli = parse_cli(&argv(&["mo", "test", "--list", "--json", main_str])).expect("parse");
@@ -200,7 +313,6 @@ end
     assert!(listed.contains("Main.double.example.1"));
     assert!(listed.contains("Main.test.1"));
 
-    // 6. mo test
     out.clear();
     err.clear();
     let cli = parse_cli(&argv(&["mo", "test", main_str])).expect("parse");
@@ -219,7 +331,6 @@ end
         "{tested}"
     );
 
-    // 7. mo install
     let bin_dir = dir.join("bin");
     let bin_str = bin_dir.to_str().expect("utf8 path");
     out.clear();
@@ -248,7 +359,6 @@ end
 
 #[test]
 fn cli_help_flags_and_serve_root_hint() {
-    // Top-level --help and -h exit 0 and print usage + subcommands.
     for flag in ["--help", "-h"] {
         let cli = parse_cli(&argv(&["mo", flag])).expect("top-level help");
         assert!(cli.help);
@@ -262,7 +372,6 @@ fn cli_help_flags_and_serve_root_hint() {
         assert!(text.contains("install"), "{text}");
     }
 
-    // Every subcommand supports --help and -h and exits 0 with accepted flags derived from FLAGS_TABLE.
     let subcommands = [
         ("check", "--emit=core|bytecode|symbols"),
         ("run", "--sandbox"),
@@ -298,12 +407,10 @@ fn cli_help_flags_and_serve_root_hint() {
         }
     }
 
-    // `mo run app.mo --help` still forwards --help to the program's Args capability.
     let run_cli = parse_cli(&argv(&["mo", "run", "app.mo", "--help"])).expect("run with arg");
     assert!(!run_cli.help);
     assert_eq!(run_cli.arguments, argv(&["--help"]));
 
-    // `mo serve --root` and `mo serve --state-dir` include a concise one-line hint pointing to `--data DIR`.
     for wrong in ["--root", "--state-dir"] {
         let err = parse_cli(&argv(&["mo", "serve", wrong, "/tmp/data", "app.mo"]))
             .expect_err("serve rejects --root/--state-dir");
@@ -368,7 +475,6 @@ fn mo_sandbox_run_enforces_manifest_readonly_and_max_work() {
     fs::create_dir_all(&data_dir).expect("create work dir");
     fs::write(data_dir.join("note.txt"), "hello sandbox").expect("write note.txt");
 
-    // 1. ReadFiles + Console succeeds in --read-only --json.
     let ok_path = dir.join("sandbox-ok.mo");
     fs::write(
         &ok_path,
@@ -421,7 +527,6 @@ fn mo_sandbox_run_enforces_manifest_readonly_and_max_work() {
         "{out_str}"
     );
 
-    // 2. Files refused under --read-only.
     let files_path = dir.join("sandbox-files.mo");
     fs::write(
         &files_path,
@@ -458,7 +563,6 @@ fn mo_sandbox_run_enforces_manifest_readonly_and_max_work() {
         "{out_str}"
     );
 
-    // 3. Command always refused.
     let cmd_path = dir.join("sandbox-cmd.mo");
     fs::write(
         &cmd_path,
@@ -494,7 +598,6 @@ fn mo_sandbox_run_enforces_manifest_readonly_and_max_work() {
         "{out_str}"
     );
 
-    // 4. Network refused without --allow-hosts.
     let net_path = dir.join("sandbox-net.mo");
     fs::write(
         &net_path,
@@ -528,7 +631,6 @@ fn mo_sandbox_run_enforces_manifest_readonly_and_max_work() {
         "{out_str}"
     );
 
-    // 5. --max-work stops infinite loops cleanly.
     let loop_path = dir.join("sandbox-loop.mo");
     fs::write(
         &loop_path,
@@ -558,130 +660,6 @@ fn mo_sandbox_run_enforces_manifest_readonly_and_max_work() {
     let out_str = String::from_utf8(out).expect("utf8");
     assert!(out_str.contains("\"ok\":false"), "{out_str}");
     assert!(out_str.contains("\"exit_code\":70"), "{out_str}");
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
-#[cfg(not(feature = "experimental-gui"))]
-#[test]
-fn install_app_refused_without_experimental_gui_feature() {
-    assert!(
-        parse_cli(&argv(&["mo", "install", "--standalone", "a.mo"]))
-            .expect_err("standalone without --app")
-            .message
-            .contains("--standalone requires --app")
-    );
-    assert!(
-        parse_cli(&argv(&["mo", "install", "--icon", "i.png", "a.mo"]))
-            .expect_err("icon without --app")
-            .message
-            .contains("--icon requires --app")
-    );
-    let err = parse_cli(&argv(&["mo", "install", "--app", "a.mo"]))
-        .expect_err("--app requires experimental-gui feature");
-    assert!(
-        err.message.contains("--features experimental-gui"),
-        "{}",
-        err.message
-    );
-}
-
-#[cfg(feature = "experimental-gui")]
-#[test]
-fn install_app_cli_and_bundles() {
-    use mo_base::{DiagBag, SourceMap};
-
-    use crate::install::{AppBundleParams, install_macos_app_bundle};
-
-    assert!(parse_cli(&argv(&["mo", "install", "--standalone", "a.mo"])).is_err());
-    assert!(parse_cli(&argv(&["mo", "install", "--icon", "i.png", "a.mo"])).is_err());
-
-    let dir = temp_dir("app_install");
-    let src_path = dir.join("my-app.mo");
-    fs::write(&src_path, "module MyApp\n\nfn main() : Int\n  0\nend\n").expect("write app");
-
-    let icon_path = dir.join("app_icon.png");
-    fs::write(
-        &icon_path,
-        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x01\x00\x00\x00\x01\x00",
-    )
-    .expect("write png header");
-
-    let fake_self = dir.join("fake_mo");
-    fs::write(&fake_self, b"#!/bin/sh\necho fake-mo\n").expect("write fake mo");
-
-    // 1. Direct test of macOS `.app` bundle layout (`--standalone` + `--icon` wrapped as `.icns`).
-    let mac_dest = dir.join("mac_apps");
-    fs::create_dir_all(&mac_dest).expect("mkdir mac_apps");
-    let sources = SourceMap::new();
-    let mut diags = DiagBag::new();
-    let params = AppBundleParams {
-        tool_name: "my-app",
-        dest_dir: mac_dest.to_str().expect("utf8").as_bytes(),
-        self_mo: fake_self.to_str().expect("utf8").as_bytes(),
-        baked_root: None,
-        baked_state: None,
-        standalone: true,
-        icon_src: Some(icon_path.to_str().expect("utf8").as_bytes()),
-    };
-    let app_bundle =
-        install_macos_app_bundle(&params, &sources, b"MOBC\x00", &mut diags).expect("macos bundle");
-    assert!(diags.items().is_empty(), "{:?}", diags.items());
-    let bundle_path = mac_dest.join("my-app.app");
-    assert_eq!(app_bundle, bundle_path.to_str().expect("utf8").as_bytes());
-    assert!(bundle_path.join("Contents/MacOS/my-app").is_file());
-    assert!(bundle_path.join("Contents/MacOS/mo").is_file());
-    assert!(bundle_path.join("Contents/Resources/my-app.bc").is_file());
-    let icns_bytes =
-        fs::read(bundle_path.join("Contents/Resources/my-app.icns")).expect("read icns");
-    assert!(icns_bytes.starts_with(b"icns"));
-    assert_eq!(&icns_bytes[8..12], b"ic08");
-    let plist =
-        fs::read_to_string(bundle_path.join("Contents/Info.plist")).expect("read Info.plist");
-    assert!(
-        plist.contains("<string>dev.mo.app.my-app</string>"),
-        "{plist}"
-    );
-    assert!(plist.contains("<key>CFBundleIconFile</key>"), "{plist}");
-    assert!(plist.contains("<string>my-app.icns</string>"), "{plist}");
-
-    // 2. End-to-end `mo install --app --standalone --icon ... --bin-dir ...`.
-    let out_dir = dir.join("linux_app_dest");
-    let cli = parse_cli(&argv(&[
-        "mo",
-        "install",
-        "--app",
-        "--standalone",
-        "--icon",
-        icon_path.to_str().expect("utf8"),
-        "--bin-dir",
-        out_dir.to_str().expect("utf8"),
-        src_path.to_str().expect("utf8"),
-    ]))
-    .expect("parse install --app");
-    let mut out = Vec::new();
-    let mut err = Vec::new();
-    assert_eq!(
-        execute_cli(&cli, &mut out, &mut err),
-        0,
-        "{}",
-        String::from_utf8_lossy(&err)
-    );
-    let out_text = String::from_utf8(out).expect("utf8");
-    if cfg!(target_os = "macos") {
-        assert!(out_text.contains(".app"), "{out_text}");
-    } else {
-        let desktop_file = out_dir.join("applications/my-app.desktop");
-        assert!(desktop_file.is_file(), "{desktop_file:?}");
-        assert!(out_dir.join("my-app").is_file());
-        assert!(out_dir.join(".mo-libexec/my-app.bc").is_file());
-        assert!(out_dir.join(".mo-libexec/mo").is_file());
-        assert!(out_dir.join("icons/my-app.png").is_file());
-        let desktop_txt = fs::read_to_string(&desktop_file).expect("read desktop file");
-        assert!(desktop_txt.contains("Type=Application"), "{desktop_txt}");
-        assert!(desktop_txt.contains("Icon="), "{desktop_txt}");
-        assert!(out_text.contains(".desktop"), "{out_text}");
-    }
 
     let _ = fs::remove_dir_all(&dir);
 }

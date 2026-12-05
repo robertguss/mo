@@ -1,5 +1,3 @@
-//! Shared outbound target of a serialized SSE relay directive.
-
 use mo_def::limits::{MO_LIMIT_API_SSE_RELAY_BODY_BYTES, MO_LIMIT_HOST_NAME};
 
 use crate::relay_json::{JsonValue, find_json_field, parse_json};
@@ -25,7 +23,6 @@ fn parse_port_str(raw: &str) -> Option<u16> {
     }
 }
 
-/// Validates and decomposes an `http://` or `https://` URL without fragment/control chars.
 pub fn parse_outbound_url(raw: &str) -> Option<ParsedUrl> {
     if !raw.bytes().all(|b| b >= 33 && b != 0x7f) || raw.contains('#') {
         return None;
@@ -97,7 +94,6 @@ pub fn parse_outbound_url(raw: &str) -> Option<ParsedUrl> {
 
 pub type RelayFields = Vec<(String, JsonValue)>;
 
-/// Reads the target and fields together so capability checks and execution agree.
 pub fn parse_relay_target(raw: &str) -> Option<(RelayFields, ParsedUrl)> {
     let max_raw = (MO_LIMIT_API_SSE_RELAY_BODY_BYTES as usize).saturating_add(65536);
     if raw.len() > max_raw {

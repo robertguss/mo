@@ -118,7 +118,6 @@ impl Slice1dFixture {
         map_t_map_bb_def.parameters = vec![text, map_bb];
         let map_t_map_bb = push(map_t_map_bb_def);
 
-        // Network types
         let net_cap = push(cap_type(Capability::Network));
         let conn_cap = push(cap_type(Capability::Connection));
 
@@ -208,7 +207,6 @@ impl Slice1dFixture {
             });
         }
 
-        // Sqlite types
         let sqlite_cap = push(cap_type(Capability::Sqlite));
         let db_cap = push(cap_type(Capability::Database));
 
@@ -358,7 +356,6 @@ impl Slice1dFixture {
             });
         }
 
-        // Command types
         let cmd_cap = push(cap_type(Capability::Command));
         let mut cmd_tup_def = base_type(TypeKind::Tuple);
         cmd_tup_def.parameters = vec![int, bytes, bytes];
@@ -423,7 +420,6 @@ fn network_real_tcp_allowlist_limits_and_fake_parity() {
         .make_real_capability(&heap, &fx.types, fx.net_cap)
         .unwrap();
 
-    // 1. Bug checks: port out of bounds.
     let h_local = heap.alloc_text("127.0.0.1".into()).unwrap();
     for bad_port in [0i64, -1, 65536] {
         assert_eq!(
@@ -447,7 +443,6 @@ fn network_real_tcp_allowlist_limits_and_fake_parity() {
         );
     }
 
-    // 2. Real loopback echo server + chunked receive + EOF + receive bounds.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = i64::from(listener.local_addr().unwrap().port());
     let srv = std::thread::spawn(move || {
@@ -476,7 +471,6 @@ fn network_real_tcp_allowlist_limits_and_fake_parity() {
     assert_eq!(ctx.open_connections(), 1);
     let conn = heap.extract_case_field(&fx.types, fx.res_conn, &connected, 0, 0);
 
-    // Receive bug bounds.
     for bad_most in [0i64, -5, (MO_LIMIT_RECEIVE_BYTES as i64) + 1] {
         assert_eq!(
             ctx.call(
@@ -553,7 +547,6 @@ fn network_real_tcp_allowlist_limits_and_fake_parity() {
     assert_eq!(ctx.open_connections(), 0);
     srv.join().unwrap();
 
-    // 3. Monotonic allow_hosts intersection.
     let net_a = ctx
         .call(
             &heap,
@@ -578,7 +571,6 @@ fn network_real_tcp_allowlist_limits_and_fake_parity() {
             ],
         )
         .unwrap();
-    // 127.0.0.1 was already pinned to port 443 -> port 80 must be Refused.
     let ref1 = ctx
         .call(
             &heap,
@@ -597,7 +589,6 @@ fn network_real_tcp_allowlist_limits_and_fake_parity() {
         value_print(&fx.types, fx.res_conn, &ref1),
         "Error(Refused(host: \"127.0.0.1\", port: 80))"
     );
-    // other.test was not in net_a -> Refused.
     let h_other = heap.alloc_text("other.test".into()).unwrap();
     let ref2 = ctx
         .call(
@@ -613,7 +604,6 @@ fn network_real_tcp_allowlist_limits_and_fake_parity() {
         "Error(Refused(host: \"other.test\", port: 443))"
     );
 
-    // 4. Open connections limit (64).
     let lim_listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let lim_port = i64::from(lim_listener.local_addr().unwrap().port());
     let lim_srv = std::thread::spawn(move || {
@@ -666,7 +656,6 @@ fn network_real_tcp_allowlist_limits_and_fake_parity() {
     assert_eq!(ctx.open_connections(), 0);
     drop(lim_srv.join().unwrap());
 
-    // 5. Fake network + mismatch description + send-after-receive Closed.
     let mut replies = MoMap::new(fx.bytes, fx.bytes);
     replies
         .set(
@@ -737,7 +726,6 @@ fn network_real_tcp_allowlist_limits_and_fake_parity() {
         value_print(&fx.types, fx.res_net_bytes, &mismatch),
         "Error(Broken(reason: \"no reply for \\\"GET / HTTP/1.1\\\": sent \\\"Host: wrong\\\\r\\\\n\\\", expected \\\"Host: right\\\\r\\\\n\\\"\"))"
     );
-    // Send after receive returns Closed.
     let closed = ctx
         .call(
             &heap,
@@ -785,7 +773,6 @@ fn sqlite_real_confinement_authorizer_limits_and_fake_parity() {
     };
     let empty_params = heap.alloc_list(VecDeque::new()).unwrap();
 
-    // 1. Confinement & invalid path checks.
     assert_eq!(
         value_print(
             &fx.types,
@@ -835,7 +822,6 @@ fn sqlite_real_confinement_authorizer_limits_and_fake_parity() {
         "Error(SqlFailed(reason: \"file is not a database\"))"
     );
 
-    // 2. Real WAL database CRUD + all 5 Sqlite.Value variants + execute_raw + authorizer.
     let opened = open(&mut ctx, &sql_cap, "app.db").unwrap();
     assert_eq!(opened.as_tag(), 0);
     let db = heap.extract_case_field(&fx.types, fx.res_db, &opened, 0, 0);
@@ -875,7 +861,6 @@ fn sqlite_real_confinement_authorizer_limits_and_fake_parity() {
         "Ok(Unit)"
     );
 
-    // Bind all 5 Sqlite.Value cases in execute_raw.
     let params = heap
         .alloc_list(VecDeque::from([
             heap.make_case(&fx.types, fx.sqlite_val, 1, vec![Value::Int(7)])
@@ -918,7 +903,6 @@ fn sqlite_real_confinement_authorizer_limits_and_fake_parity() {
         "Ok((1, 7))"
     );
 
-    // Check WAL + foreign keys + query rows.
     let jm = query(&mut ctx, &db, "PRAGMA journal_mode", empty_params.clone());
     assert!(value_print(&fx.types, fx.res_sql_rows, &jm).contains("String(\"wal\")"));
     let fk = query(&mut ctx, &db, "PRAGMA foreign_keys", empty_params.clone());
@@ -933,7 +917,6 @@ fn sqlite_real_confinement_authorizer_limits_and_fake_parity() {
     assert!(value_print(&fx.types, fx.res_sql_rows, &rows).contains("String(\"hi\")"));
     assert!(value_print(&fx.types, fx.res_sql_rows, &rows).contains("Null"));
 
-    // Invalid UTF-8 text column rejected.
     let bad_utf8 = query(
         &mut ctx,
         &db,
@@ -945,7 +928,6 @@ fn sqlite_real_confinement_authorizer_limits_and_fake_parity() {
         "Error(SqlFailed(reason: \"result text is not valid UTF-8\"))"
     );
 
-    // Empty / multi-statement / param mismatch rejected.
     assert_eq!(
         value_print(
             &fx.types,
@@ -979,7 +961,6 @@ fn sqlite_real_confinement_authorizer_limits_and_fake_parity() {
         "Error(SqlFailed(reason: \"SQL parameter count mismatch\"))"
     );
 
-    // Authorizer denials vs plain VACUUM.
     assert_eq!(
         value_print(
             &fx.types,
@@ -1026,7 +1007,6 @@ fn sqlite_real_confinement_authorizer_limits_and_fake_parity() {
     drop(opened);
     assert_eq!(ctx.open_databases(), 0);
 
-    // 3. MO_LIMIT_OPEN_DATABASES (16) limit + reclaim on drop.
     let mut dbs = Vec::new();
     for _ in 0..MO_LIMIT_OPEN_DATABASES {
         dbs.push(open(&mut ctx, &sql_cap, ":memory:").unwrap());
@@ -1042,7 +1022,6 @@ fn sqlite_real_confinement_authorizer_limits_and_fake_parity() {
     dbs.clear();
     assert_eq!(ctx.open_databases(), 0);
 
-    // 4. Fake Sqlite shares state across normalized paths within one hub.
     let fake_sql = ctx
         .call(&heap, &fx.types, HostOpId::SqliteFake, fx.sqlite_cap, &[])
         .unwrap();
@@ -1103,7 +1082,6 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
         .make_real_capability(&heap, &fx.types, fx.cmd_cap)
         .unwrap();
 
-    // 1. Bug checks: timeout out of [1ms, 1h], > 64 args.
     let prog_echo = heap.alloc_text("echo".into()).unwrap();
     let empty_args = text_list(&heap, &[]);
     for bad_dur in [999i64, 0, -1, MO_LIMIT_COMMAND_DURATION_US + 1] {
@@ -1148,7 +1126,6 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
         })
     );
 
-    // 2. Real echo + within (existing + deferred + poisoned escape).
     let res = ctx
         .call(
             &heap,
@@ -1237,7 +1214,6 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
         "Error(\"outside_folder:../escape\")"
     );
 
-    // 3. Monotonic allow_programs intersection.
     let c1 = ctx
         .call(
             &heap,
@@ -1275,7 +1251,6 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
         "Error(\"not_permitted:pwd\")"
     );
 
-    // 4. Real timeout -> "timed_out".
     let to_res = ctx
         .call(
             &heap,
@@ -1295,7 +1270,6 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
         "Error(\"timed_out\")"
     );
 
-    // 5. Real output cap (> 4 MiB) -> "output_too_large".
     let big_res = ctx
         .call(
             &heap,
@@ -1318,7 +1292,6 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
         "Error(\"output_too_large\")"
     );
 
-    // 6. Fake Command exact key/value round-trip.
     let mut replies = MoMap::new(fx.bytes, fx.bytes);
     replies
         .set(

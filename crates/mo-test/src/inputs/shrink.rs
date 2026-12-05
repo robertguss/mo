@@ -1,5 +1,3 @@
-//! Deterministic counterexample shrinking and extreme-boundary detection (`src/tools/inputs-shrink.c`).
-
 use mo_bytecode::{CaseShape, TypeKind};
 use mo_def::limits::{MO_TIME_MAX_US, MO_TIME_MIN_US};
 use mo_heap::hash::inline_payload_to_value;
@@ -9,14 +7,12 @@ use super::build::{Builder, ValueRequest, build_inputs};
 use super::scalars::{bigint_smaller, immediate_build};
 use super::{BuildMode, EditKind, InputBudget, InputEdit, InputFactory, InputResult, Inputs};
 
-/// Which end of a scalar domain an extreme boundary hit (`enum mo_input_end`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputExtremeEnd {
     Smallest,
     Largest,
 }
 
-/// Extreme scalar boundary detected inside a counterexample (`struct mo_input_extreme`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InputExtreme {
     pub parameter: usize,
@@ -394,7 +390,6 @@ fn candidate(
     Err(InputResult::Done)
 }
 
-/// Stateful deterministic shrinker (`struct mo_input_shrinker`).
 #[derive(Debug, Clone)]
 pub struct InputShrinker {
     budget: u32,
@@ -407,7 +402,6 @@ pub struct InputShrinker {
 }
 
 impl InputShrinker {
-    /// Creates a shrinker bounded by `budget` candidate evaluations (`mo_input_shrink_init`).
     #[must_use]
     pub fn new(budget: u32) -> Self {
         Self {
@@ -421,7 +415,6 @@ impl InputShrinker {
         }
     }
 
-    /// Returns the next smaller candidate derived from `best` (`mo_input_shrink_next`).
     pub fn next<'f>(
         &mut self,
         inputs: &Inputs<'_>,
@@ -518,7 +511,6 @@ impl InputShrinker {
         }
     }
 
-    /// Reports whether the last candidate still reproduced the failure (`mo_input_shrink_feedback`).
     pub fn feedback(&mut self, still_fails: bool) {
         debug_assert!(self.awaiting);
         self.awaiting = false;

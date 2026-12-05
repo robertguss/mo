@@ -17,7 +17,7 @@ namespace MoCore
 
 /-- The capability types of reference section 11.1. -/
 inductive Cap where
-  | console | files | readFiles | clock | random | args | env | network | connection | sqlite | database | command | secureRandom | file | process | display | window
+  | console | files | readFiles | clock | random | args | env | network | connection | sqlite | database | command | secureRandom | file | process
   deriving DecidableEq, Repr, Inhabited
 
 /-- Core types.
@@ -166,7 +166,6 @@ def Cap.name : Cap → String
   | .network => "Network" | .connection => "Connection"
   | .sqlite => "Sqlite" | .database => "Sqlite.Database" | .command => "Command"
   | .secureRandom => "SecureRandom" | .file => "Files.File" | .process => "Command.Process"
-  | .display => "Display" | .window => "Display.Window"
 
 mutual
 /-- A type written as Mo writes it, used to name instantiated functions such
@@ -415,10 +414,6 @@ inductive IoOp where
   | secureRandomBytes
   | writeBytes | rename | fileOpen | fileReadAt | fileWriteAt | fileSize | fileTruncate | fileSync
   | fileLockShared | fileLockExclusive | fileUnlock | readFileOpen
-  | displayOpenRaw | displayPresentRaw | displayPollEventsRaw | displaySize | displayScaleFactor
-  | displaySetTitle | displaySetCursorRaw | displayMeasureTextRaw | displayClipboardGetRaw
-  | displayClipboardSetRaw | displayClose | displayRenderPngRaw
-  | displayFileDialogRaw | displaySetMenuRaw | displayLoadFontRaw
   /-- Fake constructors: only spec code may allocate these handles. -/
   | consoleFake | consoleFakeInput | filesInMemory | clockFixed | randomSeeded | argsOf | envOf
   | envToMap
@@ -446,7 +441,7 @@ inductive IoOp where
   | clockMonotonic | filesInMemoryBytes | filesStatRaw | readFilesStatRaw
   | filesRemoveFolder | filesRemoveAll | filesTempFolder
   | networkFake | networkFakeScripted | networkRecordedCalls
-  | sqliteFake | commandFake | secureRandomSeeded | displayFakeRaw | displayFakeDialogsRaw
+  | sqliteFake | commandFake | secureRandomSeeded
   | filesCrash | networkWithChaos | sqliteWithChaos | clockWithJitter
   deriving DecidableEq, Repr, Inhabited
 
@@ -818,25 +813,6 @@ def IoOp.sig : IoOp → List Ty × Ty
   | .fileLockExclusive => ([.cap .file], .result .unit .fileError)
   | .fileUnlock => ([.cap .file], .result .unit .fileError)
   | .readFileOpen => ([.cap .readFiles, .text], .result (.cap .file) .fileError)
-  | .displayOpenRaw =>
-    ([.cap .display, .text, .int, .int, .int, .int, .bool], .result (.cap .window) .text)
-  | .displayPresentRaw => ([.cap .window, .bytes], .result .unit .text)
-  | .displayPollEventsRaw => ([.cap .window, .duration], .result (.list .bytes) .text)
-  | .displaySize => ([.cap .window], .tuple [.int, .int])
-  | .displayScaleFactor => ([.cap .window], .float)
-  | .displaySetTitle => ([.cap .window, .text], .result .unit .text)
-  | .displaySetCursorRaw => ([.cap .window, .int], .result .unit .text)
-  | .displayMeasureTextRaw =>
-    ([.cap .window, .text, .float, .bool, .bool, .bool], .tuple [.float, .float])
-  | .displayClipboardGetRaw => ([.cap .window], .result .text .text)
-  | .displayClipboardSetRaw => ([.cap .window, .text], .result .unit .text)
-  | .displayClose => ([.cap .window], .unit)
-  | .displayRenderPngRaw => ([.cap .window], .result .bytes .text)
-  | .displayFakeRaw => ([.list .bytes], .cap .display)
-  | .displayFileDialogRaw => ([.cap .window, .int, .text, .text, .text], .result (.option .text) .text)
-  | .displaySetMenuRaw => ([.cap .window, .bytes], .result .unit .text)
-  | .displayLoadFontRaw => ([.cap .window, .bytes], .result .int .text)
-  | .displayFakeDialogsRaw => ([.list .bytes, .list (.option .text)], .cap .display)
 
 def SimOp.sig : SimOp → List Ty × Ty
   | .start _ => ([.time], .simulation)
@@ -1044,8 +1020,7 @@ def Prim.specOnly : Prim → Bool
   | .io .consoleFake | .io .consoleFakeInput | .io .filesInMemory | .io .filesInMemoryBytes | .io .clockFixed
   | .io .randomSeeded | .io .argsOf | .io .envOf
   | .io .networkFake | .io .networkFakeScripted | .io .networkRecordedCalls
-  | .io .sqliteFake | .io .commandFake | .io .secureRandomSeeded | .io .displayFakeRaw
-  | .io .displayFakeDialogsRaw
+  | .io .sqliteFake | .io .commandFake | .io .secureRandomSeeded
   | .io .filesCrash | .io .networkWithChaos | .io .sqliteWithChaos | .io .clockWithJitter => true
   | _ => false
 

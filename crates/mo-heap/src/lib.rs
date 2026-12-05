@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Safe Rust Perceus reference-counted heap, `Value` representation, `HeapBudget`,
-//! insertion-ordered collections, exact Decimal/Float formatting, structural equality/hashing/printing.
-
 pub mod bigint;
 pub mod decimal;
 pub mod equal;
@@ -29,7 +26,6 @@ use crate::hash::inline_payload_to_value;
 use crate::rrb::{End, MoList};
 use crate::table::{MoMap, MoSet};
 
-/// Approximate overhead charged per heap allocation, matching C's 64-byte header + prefix.
 const OBJECT_OVERHEAD: usize = 64;
 const CELL_SIZE: usize = 16;
 
@@ -86,12 +82,10 @@ impl HeapBudget {
         self.inner.limit.store(limit, Ordering::Relaxed);
     }
 
-    /// Returns currently charged temporary scratch bytes.
     pub fn scratch_used(&self) -> usize {
         self.inner.scratch_used.load(Ordering::Relaxed)
     }
 
-    /// Returns peak temporary scratch bytes charged against this budget.
     pub fn scratch_peak(&self) -> usize {
         self.inner.scratch_peak.load(Ordering::Relaxed)
     }
@@ -252,8 +246,6 @@ impl Drop for LocalBudget {
     }
 }
 
-/// RAII guard charging temporary scratch buffers (such as BigInt intermediate limbs)
-/// against a process `HeapBudget`, automatically releasing on drop.
 pub struct ScratchGuard<'a> {
     budget: &'a HeapBudget,
     charged: usize,
@@ -315,7 +307,6 @@ impl Drop for ScratchGuard<'_> {
     }
 }
 
-/// Bytes charged as they arrive, transferable to a heap value without copying or double charging.
 pub struct ChargedBytes {
     budget: HeapBudget,
     bytes: Vec<u8>,
@@ -416,7 +407,6 @@ fn heap_node(budget: &Rc<LocalBudget>, total: usize, obj: HeapObj) -> HeapRef {
     }))
 }
 
-// Iterative drop guard prevents stack overflow when dropping deeply nested linked lists/trees.
 thread_local! {
     static DROP_QUEUE: RefCell<Option<Vec<Value>>> = const { RefCell::new(None) };
 }
@@ -457,7 +447,6 @@ impl Drop for HeapNode {
             return;
         }
 
-        // If a drop loop is already active on this thread, append to it instead of recursing.
         let queued = DROP_QUEUE.with(|q| {
             let mut borrow = q.borrow_mut();
             if let Some(vec) = borrow.as_mut() {
@@ -1183,7 +1172,6 @@ impl Heap {
                 _ => panic!("SET_FIELD on non-Record/Tuple"),
             }
         }
-        // Shared or immortal: allocate a fresh copy with the updated field.
         let (is_record, layout, mut fields) = match r.obj() {
             HeapObj::Record { layout, fields } => (true, *layout, fields.clone()),
             HeapObj::Tuple { layout, fields } => (false, *layout, fields.clone()),
@@ -1238,7 +1226,6 @@ impl Heap {
             let new_bytes = OBJECT_OVERHEAD + fields.len().saturating_mul(CELL_SIZE);
             slot.update_charge(new_bytes)?;
             let obj = slot.get_mut_unique().expect("token slot must be unique");
-            // Reuse the cleared field Vec capacity retained by `reset` when it already fits.
             let mut reused = match obj {
                 HeapObj::Record { fields: old, .. }
                 | HeapObj::Tuple { fields: old, .. }
@@ -1288,7 +1275,6 @@ impl Heap {
         token.layout = NO_INDEX;
     }
 
-    /// Recursively marks a value and every heap object reachable from it as immortal.
     pub fn make_immortal(&self, value: &Value) {
         let mut stack: Vec<HeapRef> = Vec::new();
         push_if_ref(value, &mut stack);
@@ -1828,19 +1814,15 @@ mod tests {
 
         let heap = Heap::new(1024 * 1024);
 
-        // Unique object: RESET captures the slot, REUSE reuses the exact same Rc allocation.
         let r1 = heap
             .construct(&types, 0, vec![Value::Int(1), Value::Int(2)])
             .unwrap();
         let before_used = heap.budget().used();
         let before_peak = heap.budget().peak();
-        // Keep raw identity via Weak/ptr check? We can check Rc::strong_count == 1 before reset
-        // and verify budget stays flat with zero peak increase across reset + reuse!
         assert!(r1.as_heap_ref().can_mutate_in_place());
         let token = heap.reset(r1);
         assert!(token.slot.is_some());
         let slot_ref = token.slot.as_ref().unwrap().clone();
-        // Drop temporary clone before reuse so strong_count returns to 1.
         let slot_ptr_snapshot = format!("{:p}", slot_ref.obj());
         drop(slot_ref);
         let r2 = heap
@@ -1852,13 +1834,11 @@ mod tests {
         assert_eq!(heap.extract_field(&r2, 0).as_int(), 10);
         assert_eq!(heap.extract_field(&r2, 1).as_int(), 20);
 
-        // FREE_TOKEN reclaims the unique slot back to the heap budget.
         let tok_free = heap.reset(r2);
         assert!(tok_free.slot.is_some());
         heap.free_token(tok_free);
         assert_eq!(heap.budget().used(), 0);
 
-        // Shared object: RESET returns an empty token (slot = None) and leaves the other ref intact.
         let shared = heap
             .construct(&types, 0, vec![Value::Int(3), Value::Int(4)])
             .unwrap();
@@ -1875,7 +1855,6 @@ mod tests {
         assert_eq!(heap.extract_field(&rebuilt, 0).as_int(), 30);
         assert_eq!(heap.extract_field(&rebuilt, 1).as_int(), 40);
 
-        // Immortal object: RESET returns empty token and never mutates the immortal object.
         let imm = heap
             .construct(&types, 0, vec![Value::Int(5), Value::Int(6)])
             .unwrap();
@@ -1939,7 +1918,6 @@ mod tests {
 
         let heap = Heap::new_with_hash_key(1024 * 1024, [0, 0]);
 
-        // SET_FIELD unique mutates in place & clears cached hash; shared copies on write.
         let rec = heap.construct(&types, 0, vec![Value::Int(1)]).unwrap();
         let rec_addr = format!("{:p}", rec.as_heap_ref().obj());
         rec.as_heap_ref().set_cached_hash(Some(0x1234));
@@ -1954,7 +1932,6 @@ mod tests {
         assert_eq!(heap.extract_field(&rec_keep, 0).as_int(), 9);
         assert_eq!(heap.extract_field(&rec3, 0).as_int(), 99);
 
-        // List unique in-place ops preserve allocation address and track HeapBudget accurately.
         let mut list = heap
             .alloc_list(VecDeque::from([Value::Int(1), Value::Int(2)]))
             .unwrap();
@@ -1977,7 +1954,6 @@ mod tests {
         let vals: Vec<i64> = list.as_list().iter().map(Value::as_int).collect();
         assert_eq!(vals, vec![20, 1]);
 
-        // Shared list COW preserves original.
         let list_keep = list.clone();
         let mut extra = Value::Int(77);
         let list_cow = heap.list_append(&mut list, &mut extra).unwrap();
@@ -1985,7 +1961,6 @@ mod tests {
         assert_eq!(list_keep.as_list().len(), 2);
         assert_eq!(list_cow.as_list().len(), 3);
 
-        // Map unique in-place set/remove updates budget and preserves address; shared does COW.
         let mut map = heap.alloc_map(MoMap::new(0, 0)).unwrap();
         let map_addr = format!("{:p}", map.as_heap_ref().obj());
         let base_used = heap.budget().used();
@@ -1996,13 +1971,11 @@ mod tests {
         map = heap.map_set(&types, &mut map, &mut k1, &mut v1).unwrap();
         assert_eq!(format!("{:p}", map.as_heap_ref().obj()), map_addr);
         assert_eq!(heap.budget().used(), base_used + first_entry_charge);
-        // Updating existing key keeps budget unchanged.
         let mut k1b = Value::Int(1);
         let mut v1b = Value::Int(11);
         map = heap.map_set(&types, &mut map, &mut k1b, &mut v1b).unwrap();
         assert_eq!(format!("{:p}", map.as_heap_ref().obj()), map_addr);
         assert_eq!(heap.budget().used(), base_used + first_entry_charge);
-        // Removing decrements budget.
         map = heap.map_remove(&types, &mut map, &Value::Int(1)).unwrap();
         assert_eq!(format!("{:p}", map.as_heap_ref().obj()), map_addr);
         assert_eq!(heap.budget().used(), base_used);
@@ -2015,7 +1988,6 @@ mod tests {
         assert_eq!(map_keep.as_map().len(), 0);
         assert_eq!(map_cow.as_map().len(), 1);
 
-        // Set unique in-place add/remove/union updates budget and preserves address; shared does COW.
         let mut set = heap.alloc_set(MoSet::new(0)).unwrap();
         let set_addr = format!("{:p}", set.as_heap_ref().obj());
         let set_base = heap.budget().used();
@@ -2056,7 +2028,6 @@ mod tests {
         assert_eq!(set_keep.as_set().len(), 1);
         assert_eq!(set_cow.as_set().len(), 2);
 
-        // Text unique in-place concat, slice, and ASCII case folding preserve allocation address.
         let mut txt = heap.alloc_text("  HeLLo ".into()).unwrap();
         let txt_addr = format!("{:p}", txt.as_heap_ref().obj());
         let rhs = heap.alloc_text("Mo  ".into()).unwrap();
@@ -2068,7 +2039,6 @@ mod tests {
         assert_eq!(format!("{:p}", txt.as_heap_ref().obj()), txt_addr);
         assert_eq!(txt.as_text(), "hello mo");
 
-        // OOM during in-place growth leaves original operand intact (not replaced with Unit).
         let tight = Heap::new(OBJECT_OVERHEAD + 6);
         let mut a = tight.alloc_text("hello".into()).unwrap();
         let b = heap.alloc_text(" world!".into()).unwrap();

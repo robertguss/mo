@@ -2,6 +2,7 @@ import base64
 import concurrent.futures
 import hashlib
 import json
+import os
 import pathlib
 import socket
 import struct
@@ -221,12 +222,15 @@ def binary_console_and_env_trace(binary):
             '  if values.get("MO_EXAMPLE_MODE") == Some("demo") and not console.isatty?: 0 else: 1\n'
             'end\n',
         )
+        env = {"MO_EXAMPLE_MODE": "demo", "MO_TEST_SECRET": "private-canary-7298"}
+        if "LLVM_PROFILE_FILE" in os.environ:
+            env["LLVM_PROFILE_FILE"] = os.environ["LLVM_PROFILE_FILE"]
         record = subprocess.run(
             [str(binary), "run", "--record", str(trace), str(source)],
             input=b"header\r\n\x00\x80\xff\n",
             capture_output=True,
             timeout=5,
-            env={"MO_EXAMPLE_MODE": "demo", "MO_TEST_SECRET": "private-canary-7298"},
+            env=env,
         )
         assert (record.returncode, record.stdout, record.stderr) == (0, b"header\x00\x80\xff\n", b"err"), record
         raw = trace.read_bytes()
@@ -496,9 +500,9 @@ def structured_tasks(binary):
 
         invalid = two / "main.mo"
         for capability in ("Connection", "Sqlite.Database", "Files.File", "Command.Process",
-                           "Random", "Display", "Display.Window"):
+                           "Random"):
             addon = capability.split(".")[0]
-            imports = f"use {addon}\n" if addon in ("Command", "Display") else ""
+            imports = f"use {addon}\n" if addon == "Command" else ""
             invalid.write_text(
                 'module Main\n'
                 'use Task\n'

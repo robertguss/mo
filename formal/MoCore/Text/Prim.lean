@@ -182,16 +182,7 @@ def ioOps : List (String × IoOp) :=
    ("commandAllowLoopback", .commandAllowLoopback), ("commandSpawnRaw", .commandSpawnRaw),
    ("commandProcessPid", .commandProcessPid), ("commandProcessAlive", .commandProcessAlive),
    ("commandProcessKillRaw", .commandProcessKillRaw), ("commandProcessWaitRaw", .commandProcessWaitRaw),
-   ("commandProcessPollRaw", .commandProcessPollRaw),
-   ("displayOpenRaw", .displayOpenRaw), ("displayPresentRaw", .displayPresentRaw),
-   ("displayPollEventsRaw", .displayPollEventsRaw), ("displaySize", .displaySize),
-   ("displayScaleFactor", .displayScaleFactor), ("displaySetTitle", .displaySetTitle),
-   ("displaySetCursorRaw", .displaySetCursorRaw), ("displayMeasureTextRaw", .displayMeasureTextRaw),
-   ("displayClipboardGetRaw", .displayClipboardGetRaw),
-   ("displayClipboardSetRaw", .displayClipboardSetRaw), ("displayClose", .displayClose),
-   ("displayRenderPngRaw", .displayRenderPngRaw), ("displayFakeRaw", .displayFakeRaw),
-   ("displayFileDialogRaw", .displayFileDialogRaw), ("displaySetMenuRaw", .displaySetMenuRaw),
-   ("displayLoadFontRaw", .displayLoadFontRaw), ("displayFakeDialogsRaw", .displayFakeDialogsRaw)]
+   ("commandProcessPollRaw", .commandProcessPollRaw)]
 def ioOut : IoOp → Sexp
   | .readText ro => tag "readText" [boolean ro]
   | .readBytes ro => tag "readBytes" [boolean ro]

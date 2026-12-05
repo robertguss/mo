@@ -1,5 +1,3 @@
-//! `.motrace` flight recording replay (`mo replay FILE.motrace [--fix] [--to-test]`).
-
 use std::io::Write;
 use std::path::Path;
 
@@ -288,8 +286,6 @@ pub(crate) fn replay_main(image: &Image, player: TracePlayer) -> Result<ReplayRu
     })
 }
 
-/// Builds the wire-function arguments for a recorded api request: method, target,
-/// headers, body, and replay capabilities for the remaining parameters.
 pub(crate) fn build_api_args(
     proc: &mut Process,
     image: &Image,
@@ -586,7 +582,6 @@ fn cap_expr(kind: Capability, trace: &TraceFile, script: &CapScript) -> Option<S
         Capability::Network => Some("Network.fake({})".to_string()),
         Capability::Sqlite => Some("Sqlite.fake()".to_string()),
         Capability::Command => Some("Command.fake({})".to_string()),
-        Capability::Display => Some("Display.fake([])".to_string()),
         _ => None,
     }
 }
@@ -908,13 +903,6 @@ pub fn run_trace_replay(
             };
             replay_api(&image, player, &req)
         }
-        other => {
-            let _ = writeln!(
-                errors,
-                "mo replay: trace kind {other:?} is not supported yet"
-            );
-            return 1;
-        }
     };
     let run = match run {
         Ok(r) => r,
@@ -946,7 +934,6 @@ pub fn run_trace_replay(
     let kind_name = match trace.kind {
         TraceKind::Main => "main",
         TraceKind::ApiRequest => "api-request",
-        TraceKind::DisplaySession => "display-session",
         TraceKind::TestFailure => "test-failure",
     };
 
@@ -1045,13 +1032,6 @@ fn run_to_test(
                 return 1;
             };
             generate_api_test(trace, &image, wire_fn, &req)
-        }
-        other => {
-            let _ = writeln!(
-                errors,
-                "mo replay: trace kind {other:?} is not supported yet"
-            );
-            return 1;
         }
     };
     let block = match block {

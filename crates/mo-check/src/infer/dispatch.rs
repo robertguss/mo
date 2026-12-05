@@ -1,6 +1,3 @@
-//! Deferred dot-dispatch, overload selection, tuple-position projection, `or`/`try`/arithmetic
-//! deferred constraint solving, and anchor input matching (`src/check/infer-dispatch.c` parity).
-
 use mo_def::ErrorCode;
 use mo_syntax::{NodeId, SyntaxKind, TokenKind};
 

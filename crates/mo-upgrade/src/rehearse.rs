@@ -1,9 +1,3 @@
-//! Offline upgrade rehearsal (`mo rehearse`, `src/tools/upgrade-commands.c:mo_upgrade_rehearse`).
-//!
-//! Validates a state export artifact (`MOEX\x01`), compiles the old bundle and candidate bundle
-//! with optional `--migrate` and `--context`, checks descriptor compatibility, and executes the
-//! migration under the live upgrade work/heap budget without mutating any store.
-
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -17,29 +11,18 @@ use mo_service::history::build_refusal;
 use mo_service::upgrade::compile::compile_image_sync_for;
 use mo_service::upgrade::{UpgradeReport, compare_programs, program_metadata, run_migration_state};
 
-/// Options for `mo rehearse --artifact ARTIFACT --old-bundle BUNDLE --candidate FILE ...`.
 pub struct RehearseOptions<'a> {
-    /// Exported state artifact (`MOEX\x01`, kind == 1).
     pub artifact: &'a Path,
-    /// Previous program bundle (`MOSB\x01`).
     pub old_bundle: &'a Path,
-    /// Candidate program bundle (`MOSB\x01`).
     pub candidate: &'a Path,
-    /// Optional durable actor selector (`--actor NAME`).
     pub actor: Option<&'a str>,
-    /// Optional migration function name (`--migrate`).
     pub migration: Option<&'a str>,
-    /// Optional recorded compile context file (`MOCC\x01`, `--context`).
     pub compile_context: Option<&'a Path>,
-    /// Optional explicit library directory (`--lib`).
     pub library: Option<&'a Path>,
-    /// Emit JSON report on stdout.
     pub json: bool,
-    /// 32-byte build runtime identity digest.
     pub build_digest: [u8; 32],
 }
 
-/// Reads a bounded regular file without blocking on FIFOs/devices (`rehearsal_bytes` parity).
 #[cfg(unix)]
 pub(crate) fn read_bounded_regular_file(path: &Path, limit: u64) -> Option<Vec<u8>> {
     use std::os::unix::fs::OpenOptionsExt;
@@ -81,7 +64,6 @@ pub(crate) fn read_bounded_regular_file(path: &Path, limit: u64) -> Option<Vec<u
     (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
-/// Executes `mo rehearse` (`src/tools/upgrade-commands.c:mo_upgrade_rehearse`).
 pub fn run_rehearse(
     opts: &RehearseOptions<'_>,
     output: &mut dyn Write,

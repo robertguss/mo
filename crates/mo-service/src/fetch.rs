@@ -1,11 +1,3 @@
-//! Offline `mo fetch` client (`src/tools/fetch.c` parity).
-//!
-//! Connects directly to an operator Unix domain socket (never honoring `HTTP_PROXY`),
-//! calls `mo-export` via MCP JSON-RPC, parses replies through embedded `McpFetch.read`,
-//! verifies pages and final `MOEX\x01` artifact via `ExportConsumer`, and writes the
-//! output atomically with mode `0600` (`O_CREAT | O_EXCL | O_NOFOLLOW` + `sync_all` +
-//! `hard_link` + `remove_file`).
-
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 #[cfg(unix)]
@@ -27,7 +19,6 @@ use crate::binary::{hex_decode_exact, push_json_string};
 use crate::listener::signals::{install_signal_handlers, is_signalled};
 use crate::protocol::{Pf, ProtocolFunctions, build_protocol_image};
 
-/// Shared Unix-socket admin RPC helper used by both `mo fetch` and `mo push`.
 pub struct AdminRpcClient {
     socket_path: PathBuf,
     deadline: Instant,
@@ -36,7 +27,6 @@ pub struct AdminRpcClient {
 }
 
 impl AdminRpcClient {
-    /// Creates a new client targeting `socket_path` with a total wall-clock budget.
     pub fn new(socket_path: &Path, total_timeout: Duration) -> Result<Self, String> {
         #[cfg(target_os = "linux")]
         const UNIX_PATH_LIMIT: usize = 108;
@@ -54,20 +44,17 @@ impl AdminRpcClient {
         })
     }
 
-    /// Targets a specific durable actor when communicating with a multi-actor `--admin-socket`.
     #[must_use]
     pub fn with_actor(mut self, actor: Option<&str>) -> Self {
         self.actor = actor.map(str::to_string);
         self
     }
 
-    /// Returns `true` if deadline has expired or a stop signal arrived.
     #[must_use]
     pub fn expired_or_cancelled(&self) -> bool {
         is_signalled() || Instant::now() >= self.deadline
     }
 
-    /// Sends one MCP `tools/call` over the Unix socket and returns the raw HTTP response bytes.
     #[cfg(unix)]
     pub fn call_tool(&mut self, tool: &str, arguments_json: &str) -> Result<Vec<u8>, String> {
         let min_interval = Duration::from_micros(1_000_000 / MO_LIMIT_MCP_RATE + 5_000);
@@ -148,7 +135,6 @@ impl AdminRpcClient {
     }
 }
 
-/// Calls `McpFetch.read(wire)` in the embedded protocol VM to parse one `mo-export` HTTP response.
 enum FetchPageReply {
     RateLimited,
     Page(ExportPage),
@@ -195,10 +181,6 @@ fn parse_fetch_page(
     if items.len() < 10 {
         return Err("incomplete export page fields".to_string());
     }
-    // Exact 10 fields returned by runtime/mcp-fetch.mo:read:
-    // [0]=export(32hex), [1]=sequence, [2]=encoded_sequence, [3]=offset,
-    // [4]=length, [5]=total, [6]=pages, [7]=checksum(16hex BE),
-    // [8]=digest(64hex or ""), [9]=base64
     let id = hex_decode_exact::<16>(&items[0]).ok_or_else(|| "invalid export id".to_string())?;
     let sequence: u64 = items[1]
         .parse()
@@ -279,28 +261,19 @@ fn b64_val(c: u8) -> Option<u8> {
     }
 }
 
-/// Configuration for `mo fetch`.
 pub struct FetchOptions<'a> {
-    /// Admin Unix domain socket path.
     pub admin_socket: &'a Path,
-    /// Optional durable actor selector (`--actor NAME`).
     pub actor: Option<&'a str>,
-    /// Output `.moex` file path (must not already exist).
     pub output_path: &'a Path,
-    /// Optional failure record id (`None` or `0` fetches current live state).
     pub failure_id: Option<u64>,
-    /// Whether to emit JSON output on stdout.
     pub json: bool,
 }
 
-/// Fetches a live state or failure `MOEX\x01` export artifact into memory from an admin Unix domain
-/// socket (`src/tools/fetch.c:mo_fetch_live_export` parity, used by `mo query --admin-socket`).
 #[cfg(unix)]
 pub fn fetch_live_export(admin_socket: &Path, failure_id: Option<u64>) -> Result<Vec<u8>, String> {
     fetch_live_export_for(admin_socket, failure_id, None)
 }
 
-/// Fetches a live state or failure `MOEX\x01` export artifact for `actor` (or the sole durable actor).
 #[cfg(unix)]
 pub fn fetch_live_export_for(
     admin_socket: &Path,
@@ -365,12 +338,10 @@ pub fn fetch_live_export_for(
     Ok(consumer.bytes)
 }
 
-/// Executes `mo fetch` (`src/tools/fetch.c:mo_fetch`).
 #[cfg(unix)]
 pub fn run_fetch(opts: &FetchOptions<'_>, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
     let _ = install_signal_handlers();
 
-    // Verify output path does not already exist (refuse overwrite).
     if fs::symlink_metadata(opts.output_path).is_ok() {
         let _ = writeln!(
             errors,
@@ -536,7 +507,6 @@ fn write_export_atomic_0600(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     }
     drop(file);
 
-    // Atomic non-overwriting publish via hard_link + unlink.
     let link_res = fs::hard_link(&tmp_path, dest);
     let _ = fs::remove_file(&tmp_path);
     link_res.map_err(|e| format!("could not publish export file: {e}"))?;

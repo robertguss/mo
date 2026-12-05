@@ -1,7 +1,3 @@
-//! Bidirectional, memoized Mo Core typechecker matching `formal/MoCore/Typecheck.lean`
-//! and `src/core/check.c` with explicit heap stacks (O(1) Rust call stack up to
-//! `MO_LIMIT_CORE_DEPTH = 4096`) and worst-case O(log n) `BTreeMap` lookups.
-
 use std::collections::BTreeMap;
 
 use mo_base::{DiagBag, Diagnostic, ErrorCode, Span};
@@ -18,10 +14,6 @@ use crate::ir::{
     Services, SimOp, Ty, TyId,
 };
 use crate::metadata::metadata_valid;
-
-// ---------------------------------------------------------------------------
-// Interned types (1-based ID; 0 = unconstrained expected type in memo keys)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct InternTyId(u32);
@@ -111,7 +103,7 @@ struct InternType<'a> {
     parts: Vec<InternTyId>,
     name: &'a str,
     cap: Cap,
-    resolved: Option<Option<usize>>, // cached index into Checker.data_infos
+    resolved: Option<Option<usize>>,
 }
 
 struct CtorInfo<'a> {
@@ -183,7 +175,7 @@ struct Answer {
     ty: Option<InternTyId>,
     expected: Option<InternTyId>,
     code: Option<ErrorCode>,
-    at: Option<usize>, // index into prep_exprs
+    at: Option<usize>,
 }
 
 impl Answer {
@@ -355,7 +347,6 @@ impl<'a> Checker<'a> {
         self.intern(TyTag::Cap, Vec::new(), "", cap)
     }
 
-    /// Iterative type interning with exact depth and node-limit checks (`check.c:237`).
     fn annotation(&mut self, root_ty: TyId) -> Option<InternTyId> {
         enum Task {
             Enter(TyId, usize),
@@ -1437,7 +1428,6 @@ impl<'a> Checker<'a> {
 
     fn io_sig(&mut self, op: IoOp) -> Signature {
         let s_int = self.scalar(TyTag::Int);
-        let s_float = self.scalar(TyTag::Float);
         let s_bool = self.scalar(TyTag::Bool);
         let s_text = self.scalar(TyTag::Text);
         let s_bytes = self.scalar(TyTag::Bytes);
@@ -1992,113 +1982,6 @@ impl<'a> Checker<'a> {
                     let res = self.binary(TyTag::Result, fh, s_ferr);
                     self.sig2(res, rf, s_text)
                 }
-                CoreIoNullaryOp::DisplayOpenRaw => {
-                    let disp = self.cap_ty(Cap::Display);
-                    let win = self.cap_ty(Cap::Window);
-                    let res = self.binary(TyTag::Result, win, s_text);
-                    Signature {
-                        ret: res,
-                        args: SigArgs::Selected(vec![
-                            disp, s_text, s_int, s_int, s_int, s_int, s_bool,
-                        ]),
-                        count: 7,
-                        spec: false,
-                    }
-                }
-                CoreIoNullaryOp::DisplayPresentRaw => {
-                    let win = self.cap_ty(Cap::Window);
-                    let res = self.binary(TyTag::Result, s_unit, s_text);
-                    self.sig2(res, win, s_bytes)
-                }
-                CoreIoNullaryOp::DisplayPollEventsRaw => {
-                    let win = self.cap_ty(Cap::Window);
-                    let lb = self.unary(TyTag::List, s_bytes);
-                    let res = self.binary(TyTag::Result, lb, s_text);
-                    self.sig2(res, win, s_dur)
-                }
-                CoreIoNullaryOp::DisplaySize => {
-                    let win = self.cap_ty(Cap::Window);
-                    let tup = self.binary(TyTag::Tuple, s_int, s_int);
-                    self.sig1(tup, win)
-                }
-                CoreIoNullaryOp::DisplayScaleFactor => {
-                    let win = self.cap_ty(Cap::Window);
-                    self.sig1(s_float, win)
-                }
-                CoreIoNullaryOp::DisplaySetTitle => {
-                    let win = self.cap_ty(Cap::Window);
-                    let res = self.binary(TyTag::Result, s_unit, s_text);
-                    self.sig2(res, win, s_text)
-                }
-                CoreIoNullaryOp::DisplaySetCursorRaw => {
-                    let win = self.cap_ty(Cap::Window);
-                    let res = self.binary(TyTag::Result, s_unit, s_text);
-                    self.sig2(res, win, s_int)
-                }
-                CoreIoNullaryOp::DisplayMeasureTextRaw => {
-                    let win = self.cap_ty(Cap::Window);
-                    let tup = self.binary(TyTag::Tuple, s_float, s_float);
-                    Signature {
-                        ret: tup,
-                        args: SigArgs::Selected(vec![win, s_text, s_float, s_bool, s_bool, s_bool]),
-                        count: 6,
-                        spec: false,
-                    }
-                }
-                CoreIoNullaryOp::DisplayClipboardGetRaw => {
-                    let win = self.cap_ty(Cap::Window);
-                    let res = self.binary(TyTag::Result, s_text, s_text);
-                    self.sig1(res, win)
-                }
-                CoreIoNullaryOp::DisplayClipboardSetRaw => {
-                    let win = self.cap_ty(Cap::Window);
-                    let res = self.binary(TyTag::Result, s_unit, s_text);
-                    self.sig2(res, win, s_text)
-                }
-                CoreIoNullaryOp::DisplayClose => {
-                    let win = self.cap_ty(Cap::Window);
-                    self.sig1(s_unit, win)
-                }
-                CoreIoNullaryOp::DisplayRenderPngRaw => {
-                    let win = self.cap_ty(Cap::Window);
-                    let res = self.binary(TyTag::Result, s_bytes, s_text);
-                    self.sig1(res, win)
-                }
-                CoreIoNullaryOp::DisplayFakeRaw => {
-                    spec = true;
-                    let disp = self.cap_ty(Cap::Display);
-                    let lb = self.unary(TyTag::List, s_bytes);
-                    self.sig1(disp, lb)
-                }
-                CoreIoNullaryOp::DisplayFileDialogRaw => {
-                    let win = self.cap_ty(Cap::Window);
-                    let opt = self.unary(TyTag::Option, s_text);
-                    let res = self.binary(TyTag::Result, opt, s_text);
-                    Signature {
-                        ret: res,
-                        args: SigArgs::Selected(vec![win, s_int, s_text, s_text, s_text]),
-                        count: 5,
-                        spec: false,
-                    }
-                }
-                CoreIoNullaryOp::DisplaySetMenuRaw => {
-                    let win = self.cap_ty(Cap::Window);
-                    let res = self.binary(TyTag::Result, s_unit, s_text);
-                    self.sig2(res, win, s_bytes)
-                }
-                CoreIoNullaryOp::DisplayLoadFontRaw => {
-                    let win = self.cap_ty(Cap::Window);
-                    let res = self.binary(TyTag::Result, s_int, s_text);
-                    self.sig2(res, win, s_bytes)
-                }
-                CoreIoNullaryOp::DisplayFakeDialogsRaw => {
-                    spec = true;
-                    let disp = self.cap_ty(Cap::Display);
-                    let lb = self.unary(TyTag::List, s_bytes);
-                    let opt = self.unary(TyTag::Option, s_text);
-                    let lo = self.unary(TyTag::List, opt);
-                    self.sig2(disp, lb, lo)
-                }
             },
         };
         s.spec = spec;
@@ -2312,7 +2195,6 @@ impl<'a> Checker<'a> {
         resolved
     }
 
-    /// Iterative expression preparation with exact preorder node numbering and depth checks.
     fn prepare(&mut self, root_expr: ExprId) -> Option<Vec<PrepExpr<'a>>> {
         let max_depth = MO_LIMIT_CORE_DEPTH as usize;
         let max_nodes = MO_LIMIT_CORE_NODES as usize;
@@ -2439,7 +2321,6 @@ impl<'a> Checker<'a> {
                 memo: Vec::new(),
             });
 
-            // Push children in reverse so preorder numbering matches recursive traversal.
             for (slot, cid) in child_exprs.into_iter().enumerate().rev() {
                 stack.push(PrepTask {
                     expr_id: cid,
@@ -2512,10 +2393,6 @@ impl<'a> Checker<'a> {
         Some(fun_infos)
     }
 }
-
-// ---------------------------------------------------------------------------
-// Iterative bidirectional memoized typechecker (`src/core/check.c:tc`)
-// ---------------------------------------------------------------------------
 
 enum VarScope<'a> {
     Root(BTreeMap<&'a str, InternTyId>),
@@ -3360,7 +3237,6 @@ fn check_body<'a>(
                     continue;
                 }
                 if let Some(arm_exp) = frame.exp {
-                    // Check arm 0 against arm_exp.
                     let ctor = &c.data_infos[data_id].ctors[0];
                     if arms[0].ctor != ctor.name || arms[0].names.len() != ctor.fields.len() {
                         finish_frame!(frame, Answer::bad(Some(e_idx), ErrorCode::CoreCheckArm));
@@ -3388,7 +3264,6 @@ fn check_body<'a>(
                     stack.push(frame);
                     push_child!(body_idx, local_ctx, joins, Some(arm_exp));
                 } else {
-                    // Infer arm 0.
                     let ctor = &c.data_infos[data_id].ctors[0];
                     if arms[0].ctor != ctor.name || arms[0].names.len() != ctor.fields.len() {
                         finish_frame!(frame, Answer::bad(Some(e_idx), ErrorCode::CoreCheckArm));
@@ -3427,7 +3302,6 @@ fn check_body<'a>(
                 if ans.is_ok()
                     && let Some(inferred) = ans.ty
                 {
-                    // Now check all arms 0..ctor_count against `inferred`.
                     let ctor = &c.data_infos[data_id].ctors[0];
                     if arms[0].ctor != ctor.name || arms[0].names.len() != ctor.fields.len() {
                         finish_frame!(frame, Answer::bad(Some(e_idx), ErrorCode::CoreCheckArm));
@@ -3726,10 +3600,6 @@ fn check_body<'a>(
     (final_ans, preps)
 }
 
-// ---------------------------------------------------------------------------
-// Diagnostic formatting (`src/core/check.c:reason`, `label`, `report`)
-// ---------------------------------------------------------------------------
-
 const fn reason_text(code: ErrorCode) -> &'static str {
     match code {
         ErrorCode::CoreCheckMetadata => "Compiler metadata has an invalid shape.",
@@ -3843,7 +3713,6 @@ fn format_label_type(c: &Checker<'_>, out: &mut String, root: InternTyId, remain
                     if remaining_siblings {
                         out.push_str(", ...");
                     }
-                    // Skip remaining sibling items up to closing ')'.
                     while let Some(next) = stack.pop() {
                         if matches!(next, Piece::Str(")")) {
                             out.push(')');
@@ -3954,14 +3823,6 @@ fn report(
     false
 }
 
-// ---------------------------------------------------------------------------
-// Public entry points
-// ---------------------------------------------------------------------------
-
-/// Typechecks a Core program with optional compiler service descriptors,
-/// recording at most one diagnostic in `diags` on failure.
-///
-/// Matches `src/core/check.c:mo_core_check_services`.
 pub fn check_program_services(
     arena: &CoreArena,
     program: &Program,
@@ -3977,7 +3838,6 @@ pub fn check_program_services(
     )
 }
 
-/// Typechecks a Core program while enforcing an explicit scratch byte ceiling (`E1053`).
 pub fn check_program_with_scratch_limit(
     arena: &CoreArena,
     program: &Program,
@@ -4119,7 +3979,6 @@ pub fn check_program_with_scratch_limit(
     true
 }
 
-/// Typechecks a Core program without service descriptors (`src/core/check.c:mo_core_check`).
 pub fn check_program(arena: &CoreArena, program: &Program, diags: &mut DiagBag) -> bool {
     check_program_services(arena, program, None, diags)
 }

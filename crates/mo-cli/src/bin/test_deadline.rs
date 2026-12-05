@@ -1,9 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Pure-Rust black-box deadline test driver matching `tests/test_deadline.c` CLI modes
-//! (`fixed`, `expiry`, `failure`, `start-failure`) so unmodified upstream `ci/cli_promises.py`
-//! runs directly against the pure-Rust `mo` engine.
-
 use std::env;
 use std::ffi::OsString;
 use std::io::{self, Write};

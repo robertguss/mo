@@ -1,8 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! End-to-end confinement & resource-limit verification tests for `Command.run_raw`,
-//! `mo emit --bundle --confine-child --rlimit-child`, and `mo test --bundle --confine-child --rlimit-child`.
-
 #[cfg(all(target_os = "linux", test))]
 mod unix_confinement {
     use std::fs;
@@ -51,7 +48,6 @@ mod unix_confinement {
         let outside_write = outside_dir.join("escape.txt");
         let pid_file = dir.join("grandchild.pid");
 
-        // 1. Allowed workdir read/write, rlimits, env scrub, and confinement probes.
         let probe_src = format!(
             r#"module Main
 use Command
@@ -112,7 +108,6 @@ end
             "ok"
         );
 
-        // Verify env canary scrubbed and core=0, cpu=6 (5s + 1), as <= 2097152 KiB (2 GiB).
         let r2_line = stdout
             .lines()
             .find(|l| l.starts_with("r2:"))
@@ -127,7 +122,6 @@ end
             "RLIMIT_AS unexpected: {as_kib} KiB"
         );
 
-        // On Linux with confinement available, /etc/passwd read and outside write MUST fail.
         if mo_host::confine::can_confine() {
             assert!(
                 !stdout.contains("r3:0\n"),
@@ -138,7 +132,6 @@ end
                 "confined command wrote outside workdir!\nstdout:\n{stdout}"
             );
 
-            // Also verify seccomp blocks TCP socket creation in confined commands (using python3 if present).
             if Path::new("/usr/bin/python3").exists() {
                 let net_src = r#"module Main
 use Command
@@ -162,7 +155,6 @@ end
             }
         }
 
-        // Verify timeout killed the background grandchild `sleep 30` via process group!
         assert!(stdout.contains("r5:timed_out"), "stdout:\n{stdout}");
         if let Ok(pid_txt) = fs::read_to_string(&pid_file)
             && let Ok(gpid) = pid_txt.trim().parse::<i32>()
@@ -370,7 +362,6 @@ end
         )
         .expect("start confined compile + door-check job");
 
-        // Verify diagnostics file has strict 0600 permissions.
         let mode = fs::metadata(job.diag_file_path())
             .expect("diag metadata")
             .permissions()
@@ -391,7 +382,6 @@ end
         let img = result.expect("confined Stage 1 emit + Stage 2 test must succeed");
         assert_eq!(img.program.source, digest);
 
-        // Verify wall-clock budget exhaustion returns E1420 (UpgradeCompileBudget) and kills child.
         let hang_dir = unique_temp_dir("hang").expect("hang dir");
         let hang_script = hang_dir.join("hang.sh");
         fs::write(

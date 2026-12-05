@@ -1,53 +1,32 @@
-//! Service write-ahead log record payload codec (`src/base/log-record.c` parity).
-//!
-//! Layout inside its `MOST\x01` frame:
-//! `timer (1)` | `handler (4)` | `arrival (8)` | `count (4)` | `state_checksum (8)` |
-//! `count * (len (4) | arg_bytes)`.
-
 use mo_def::limits::{MO_LIMIT_BYTECODE_PARAMETERS, MO_LIMIT_SAVED_BYTES};
 
 use super::{read_i64_le, read_u32_le, read_u64_le};
 
-/// Fixed byte length of a log record header (`1 + 4 + 8 + 4 + 8 = 25`).
 pub const LOG_RECORD_HEADER_BYTES: usize = 25;
 
-/// Maximum arguments per tool call in a log record (`MO_LIMIT_BYTECODE_PARAMETERS - 2`).
 pub const LOG_RECORD_MAX_ARGUMENTS: usize = (MO_LIMIT_BYTECODE_PARAMETERS - 2) as usize;
 
-/// Parsed log record header (`src/base/log-record.h:mo_log_record_header`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogRecordHeader {
-    /// FNV-1a checksum of the saved state produced by this message.
     pub state_checksum: u64,
-    /// Arrival timestamp in microseconds since Unix epoch.
     pub arrival: i64,
-    /// Tool or timer index.
     pub handler: u32,
-    /// Number of encoded arguments following the header.
     pub count: u32,
-    /// `true` for a timer tick, `false` for a tool call.
     pub timer: bool,
 }
 
-/// Decoded log record payload (borrowing argument byte slices).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogRecord<'a> {
-    /// Header fields.
     pub header: LogRecordHeader,
-    /// Saved (`MOSV\x01`) encoded argument slices.
     pub arguments: Vec<&'a [u8]>,
 }
 
-/// Log record metadata without retaining argument bytes (`mo_log_record_metadata`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogRecordMetadata {
-    /// Header fields.
     pub header: LogRecordHeader,
-    /// Byte length of each argument slice.
     pub argument_bytes: Vec<u32>,
 }
 
-/// Encodes a log record header and argument slices.
 #[must_use]
 pub fn write_log_record(header: &LogRecordHeader, arguments: &[&[u8]]) -> Option<Vec<u8>> {
     if arguments.len() != header.count as usize || arguments.len() > LOG_RECORD_MAX_ARGUMENTS {
@@ -74,7 +53,6 @@ pub fn write_log_record(header: &LogRecordHeader, arguments: &[&[u8]]) -> Option
     Some(out)
 }
 
-/// Reads a [`LogRecordHeader`] from `bytes` starting at `*pos`.
 #[must_use]
 pub fn read_log_record_header(bytes: &[u8], pos: &mut usize) -> Option<LogRecordHeader> {
     let start = *pos;
@@ -108,7 +86,6 @@ pub fn read_log_record_header(bytes: &[u8], pos: &mut usize) -> Option<LogRecord
     })
 }
 
-/// Decodes a complete log record payload from `bytes`.
 #[must_use]
 pub fn read_log_record(bytes: &[u8]) -> Option<LogRecord<'_>> {
     if bytes.len() < LOG_RECORD_HEADER_BYTES || bytes.len() as u64 > MO_LIMIT_SAVED_BYTES {
@@ -132,8 +109,6 @@ pub fn read_log_record(bytes: &[u8]) -> Option<LogRecord<'_>> {
     Some(LogRecord { header, arguments })
 }
 
-/// Walks a log record payload of `length` bytes using a streaming `read_at(offset, buf)` callback
-/// without buffering argument bytes (`src/base/log-record.c:mo_log_record_walk`).
 #[must_use]
 pub fn walk_log_record<F>(length: usize, mut read_at: F) -> Option<LogRecordMetadata>
 where

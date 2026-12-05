@@ -17,7 +17,6 @@ fn bit_len(n: u128) -> u32 {
     128 - n.leading_zeros()
 }
 
-/// Exact port of `mo_prim_ratio_float` (`src/prim/number.c`).
 fn ratio_float(negative: bool, n: u128, d: u128) -> f64 {
     let mut raw: u64 = if negative { 1u64 << 63 } else { 0 };
     if n != 0 {

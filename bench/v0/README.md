@@ -1,11 +1,8 @@
 # Agent benchmark v0
 
-Phase 2's baseline of how well fresh agent sessions write Mo (MO-62): twenty tasks of the four
-kinds `learnability/protocol.md` names, five of each, with four held out. Each task's text,
-starting files and hidden tests are frozen here before any session sees them, as
-`bench/tools/` freezes the three tools' tasks. A round is run, graded and reported as the
-protocol says, with one session per task per family (D255), and only once Robert has said to
-start it; its `freeze.md` (the `mo` commit, the prompt, the models, the seeds) is written then.
+This benchmark has twenty frozen tasks, five of each kind, with four held out. Each task
+has fixed instructions, starting files, and hidden tests. `grade.py` verifies the frozen
+inputs and grades answers.
 
 | Task | Kind | Held out | Hidden tests |
 | --- | --- | --- | --- |

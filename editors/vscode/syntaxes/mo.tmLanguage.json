@@ -64,8 +64,8 @@
           }
         },
         {
-          "name": "keyword.declaration.service.mo",
-          "match": "^\\s*\\b(service|api)\\b(?=\\s*(?:#.*)?$)"
+          "name": "keyword.declaration.api.mo",
+          "match": "^\\s*\\bapi\\b(?=\\s*(?:#.*)?$)"
         },
         {
           "name": "keyword.control.spec.mo",
@@ -75,14 +75,6 @@
     },
     "clauses": {
       "patterns": [
-        {
-          "match": "^\\s*(token)\\s+(from)\\s+(env)\\b",
-          "captures": {
-            "1": { "name": "keyword.other.clause.mo" },
-            "2": { "name": "keyword.other.clause.mo" },
-            "3": { "name": "keyword.other.clause.mo" }
-          }
-        },
         {
           "match": "^\\s*(sqlite)\\s+([a-z][a-z0-9_]*|_[a-z0-9_]+)\\s+(from)\\b",
           "captures": {
@@ -107,7 +99,7 @@
           }
         },
         {
-          "match": "^\\s*(state|tools|calls|every|port|cors|status|actor|static|scope|job|wrap)\\b",
+          "match": "^\\s*(state|calls|every|port|cors|status|actor|static|scope|job|wrap)\\b",
           "captures": {
             "1": { "name": "keyword.other.clause.mo" }
           }
@@ -263,7 +255,7 @@
         },
         {
           "name": "support.type.builtin.mo",
-          "match": "\\b(Bool|Int|BigInt|Byte|Decimal|Float|Text|Char|Bytes|List|Map|Set|Range|Time|Duration|Option|Result|Ordering|Args|Env|Console|Files|ReadFiles|FileError|Entry|EntryKind|Simulation|SimulationError|Clock|Random|SecureRandom|Crypto|Date|Display|Network|Connection|NetworkError|Sqlite|SqliteError|Command|Actor|Order|Json|Http|Api|ApiTest|Unicode16|BytesBuilder|Inspect|InspectView)\\b"
+          "match": "\\b(Bool|Int|BigInt|Byte|Decimal|Float|Text|Char|Bytes|List|Map|Set|Range|Time|Duration|Option|Result|Ordering|Args|Env|Console|Files|ReadFiles|FileError|Entry|EntryKind|SimulationError|Clock|Random|SecureRandom|Crypto|Date|Network|Connection|NetworkError|Sqlite|SqliteError|Command|Actor|Order|Json|Http|Api|ApiTest|Unicode16|BytesBuilder|Inspect|InspectView)\\b"
         },
         {
           "name": "entity.name.type.mo",

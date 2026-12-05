@@ -1,5 +1,3 @@
-//! 100-column Wadler source formatter (`src/syntax/format.h` & `src/syntax/format.c` parity).
-
 use mo_def::limits::{MO_LIMIT_LINE_LENGTH, MO_LIMIT_SOURCE_INFERENCE_DEPTH};
 use thiserror::Error;
 
@@ -9,12 +7,8 @@ use crate::ast::{
 };
 use crate::format_doc::{DocKind, Document};
 
-/// Display columns in a valid UTF-8 segment without line breaks.
-///
-/// Matches `mo_prim::unicode16::display_width_bytes` so `mo-syntax` never depends on `mo-prim`.
 pub type DisplayWidthFn = fn(&[u8]) -> Option<u64>;
 
-/// Configuration for [`format_module`].
 #[derive(Debug, Clone, Copy)]
 pub struct FormatOptions {
     pub width: u32,
@@ -22,7 +16,6 @@ pub struct FormatOptions {
 }
 
 impl FormatOptions {
-    /// Default 100-column layout using the supplied Unicode display-width callback.
     #[must_use]
     pub const fn new(width: u32, display_width: DisplayWidthFn) -> Self {
         Self {
@@ -32,7 +25,6 @@ impl FormatOptions {
     }
 }
 
-/// Errors returned when [`format_module`] refuses to print a module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum FormatError {
     #[error("formatter width must be within 1..={MO_LIMIT_LINE_LENGTH}")]
@@ -99,7 +91,6 @@ const FIXED_TOKENS: &[(TokenKind, &str)] = &[
     (TokenKind::Where, "where"),
     (TokenKind::With, "with"),
     (TokenKind::End, "end"),
-    (TokenKind::Service, "service"),
     (TokenKind::Actor, "actor"),
     (TokenKind::Api, "api"),
     (TokenKind::LParen, "("),
@@ -508,9 +499,6 @@ impl<'a> Printer<'a> {
             return;
         }
         let field_opt = step.children.last().copied().flatten();
-        // A decimal integer directly followed by `.digits` would re-lex as a
-        // Decimal literal instead of Position(Int, Int), so keep a separating
-        // space when flat (or newline when broken).
         let needs_space = step.kind == SyntaxKind::Position
             && receiver_opt.is_some_and(|r| {
                 self.tree.node(r).kind == SyntaxKind::Int
@@ -612,7 +600,6 @@ impl<'a> Printer<'a> {
                 | SyntaxKind::If
                 | SyntaxKind::Case
                 | SyntaxKind::Lambda
-                | SyntaxKind::Service
                 | SyntaxKind::Actor
                 | SyntaxKind::Api
                 | SyntaxKind::ApiScope
@@ -847,11 +834,6 @@ impl<'a> Printer<'a> {
                 self.block_body(child(1), nid);
                 self.text("end");
             }
-            SyntaxKind::Service => {
-                self.text("service");
-                self.block_body(child(0), nid);
-                self.text("end");
-            }
             SyntaxKind::Actor => {
                 if child(2).is_some() {
                     self.clause_word("durable");
@@ -867,12 +849,8 @@ impl<'a> Printer<'a> {
                 self.text(" = ");
                 self.node_opt(child(1));
             }
-            SyntaxKind::ServiceTools | SyntaxKind::ActorCalls => {
-                self.clause_word(if n.kind == SyntaxKind::ActorCalls {
-                    "calls"
-                } else {
-                    "tools"
-                });
+            SyntaxKind::ActorCalls => {
+                self.clause_word("calls");
                 if let Some(names) = child(0) {
                     for (i, &c) in self.tree.node(names).children.iter().enumerate() {
                         if i != 0 {
@@ -890,12 +868,6 @@ impl<'a> Printer<'a> {
                 self.node_opt(child(0));
                 self.text(" ");
                 self.node_opt(child(1));
-            }
-            SyntaxKind::ServiceToken => {
-                self.clause_word("token");
-                self.clause_word("from");
-                self.clause_word("env");
-                self.node_opt(child(0));
             }
             SyntaxKind::Api => {
                 self.text("api");
@@ -1368,9 +1340,6 @@ impl<'a> Printer<'a> {
     }
 }
 
-/// Formats a complete, successfully parsed [`ModuleSyntax`] into canonical Mo source bytes.
-///
-/// Mirrors `src/syntax/format.c:mo_format` byte-for-byte.
 pub fn format_module(
     module: &ModuleSyntax,
     options: FormatOptions,

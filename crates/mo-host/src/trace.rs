@@ -1,5 +1,3 @@
-//! Universal capability flight recorder: canonical `.motrace` codec, recorder and player.
-
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
@@ -22,7 +20,6 @@ use crate::HostError;
 pub const TRACE_MAGIC: &[u8; 5] = b"MOTR\x02";
 const TRACE_MAGIC_V1: &[u8; 5] = b"MOTR\x01";
 
-/// Returns whether an HTTP header name typically carries credentials or session material.
 #[must_use]
 pub fn is_sensitive_header_name(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
@@ -38,7 +35,6 @@ pub fn is_sensitive_header_name(name: &str) -> bool {
     )
 }
 
-/// Returns whether an environment variable name suggests a secret, key, or credential.
 #[must_use]
 pub fn is_sensitive_env_name(name: &str) -> bool {
     let upper = name.trim().to_ascii_uppercase();
@@ -55,7 +51,6 @@ pub fn is_sensitive_env_name(name: &str) -> bool {
 pub enum TraceKind {
     Main = 1,
     ApiRequest = 2,
-    DisplaySession = 3,
     TestFailure = 4,
 }
 
@@ -64,7 +59,6 @@ impl TraceKind {
         match v {
             1 => Some(Self::Main),
             2 => Some(Self::ApiRequest),
-            3 => Some(Self::DisplaySession),
             4 => Some(Self::TestFailure),
             _ => None,
         }
@@ -777,7 +771,6 @@ struct TraceRecorderInner {
     overflowed: bool,
 }
 
-/// Records host boundary crossings into an in-memory `.motrace` under construction.
 #[derive(Clone)]
 pub struct TraceRecorder {
     inner: Arc<Mutex<TraceRecorderInner>>,
@@ -897,7 +890,6 @@ impl TraceRecorder {
         id
     }
 
-    /// Logical id for a capability value, or 0 when `value` is not a capability.
     #[must_use]
     pub fn cap_id_of(&self, value: &Value) -> u64 {
         if let Value::Ref(r) = value
@@ -953,7 +945,7 @@ impl TraceRecorder {
         (saved, display, cap_id)
     }
 
-    fn result_display_of(
+    fn display_value_for_result(
         types: &TypeTable,
         result_ty: u32,
         res: &Result<Value, HostError>,
@@ -965,7 +957,6 @@ impl TraceRecorder {
         }
     }
 
-    /// Records one host operation call and its result.
     pub fn record_host_op(
         &self,
         types: &TypeTable,
@@ -1064,7 +1055,7 @@ impl TraceRecorder {
                 |map| display_value(types, result_ty, map),
             )
         } else {
-            Self::result_display_of(types, result_ty, res)
+            Self::display_value_for_result(types, result_ty, res)
         };
         let mut inner = self.lock();
         if inner.events.len() >= MO_LIMIT_TRACE_EVENTS as usize {
@@ -1085,7 +1076,6 @@ impl TraceRecorder {
         });
     }
 
-    /// Records one live actor tool call and its reply.
     #[expect(
         clippy::too_many_arguments,
         reason = "recording needs every hostop argument plus result metadata"
@@ -1133,7 +1123,6 @@ impl TraceRecorder {
         });
     }
 
-    /// Finalizes the recording into a `.motrace` model.
     #[must_use]
     pub fn finish(&self, outcome: TraceOutcome, total_steps: u64) -> TraceFile {
         let inner = self.lock();
@@ -1173,12 +1162,10 @@ fn choice_capability_payload(types: &TypeTable, result_ty: u32, v: &Value) -> Op
     }
 }
 
-/// Dummy capability state replayed in place of real OS handles.
 pub struct ReplayHandleCap {
     pub id: u64,
 }
 
-/// Flight recording or replay mode attached to a host context.
 #[derive(Clone)]
 pub enum TraceMode {
     Record(TraceRecorder),
@@ -1190,7 +1177,6 @@ struct TracePlayerInner {
     cursor: usize,
 }
 
-/// Serves recorded host boundary replies bit-exactly, with zero real I/O.
 #[derive(Clone)]
 pub struct TracePlayer {
     inner: Arc<Mutex<TracePlayerInner>>,
@@ -1283,7 +1269,6 @@ impl TracePlayer {
         Ok(heap.alloc_capability(cap, ty, Rc::new(ReplayHandleCap { id: handle_id }))?)
     }
 
-    /// Serves the next recorded host operation result for `op`.
     pub fn replay_host_call(
         &self,
         heap: &Heap,
@@ -1381,7 +1366,6 @@ impl TracePlayer {
         }
     }
 
-    /// Serves the next recorded actor tool call reply for `descriptor`/`tool`.
     pub fn replay_actor_call(
         &self,
         heap: &Heap,
@@ -1438,8 +1422,6 @@ impl TracePlayer {
     }
 }
 
-// MOSV values carry their schema before the payload. Only rewrite the leaf encodings
-// we know here; an opaque value that contains a credential must not be exported.
 const REDACTED: &str = "<REDACTED>";
 const QUOTED_REDACTED: &str = "\"<REDACTED>\"";
 
@@ -1471,8 +1453,6 @@ struct Secrets(Vec<String>);
 
 impl Secrets {
     fn add(&mut self, value: &str) -> Option<()> {
-        // Bound both the number of substring searches per byte and the memory used
-        // to construct escaped spellings. Refuse the export rather than skip a value.
         if value.is_empty() || value == REDACTED || self.0.iter().any(|v| v == value) {
             return Some(());
         }
@@ -1517,7 +1497,6 @@ impl Secrets {
     }
 
     fn matches_bytes(&self, bytes: &[u8]) -> bool {
-        // A valid UTF-8 credential cannot span an invalid UTF-8 sequence.
         !self.0.is_empty()
             && bytes
                 .utf8_chunks()
@@ -1553,29 +1532,24 @@ impl Secrets {
             };
             redact_leaf(saved, payload.len())?;
         } else if self.matches(display) {
-            // Display-only data has no trustworthy shape for a replacement literal.
             return None;
         }
         Some(())
     }
 }
 
-/// Exportable trace and the checks for its final rendered representation.
 pub struct RedactedTrace {
     pub trace: TraceFile,
     secrets: Secrets,
 }
 
 impl RedactedTrace {
-    /// Also check source text included by `--to-test -o` before writing any bytes.
     #[must_use]
     pub fn permits_text(&self, output: &str) -> bool {
         !self.secrets.matches(output)
     }
 }
 
-/// Removes credential sources first, then handles copies (including copies in earlier
-/// events). Returns `None` when a safe, type-preserving export cannot be made.
 #[must_use]
 pub fn redact_trace_for_export(mut trace: TraceFile) -> Option<RedactedTrace> {
     let mut secrets = Secrets::default();
@@ -1606,7 +1580,6 @@ pub fn redact_trace_for_export(mut trace: TraceFile) -> Option<RedactedTrace> {
         if *op != HostOpId::EnvGet as u32 {
             continue;
         }
-        // Displays can be unprintable or truncated; use the canonical Text argument.
         let (schema, key) = saved_parts(args_saved.get(1)?)?;
         if schema.first() != Some(&10) {
             return None;
@@ -1621,7 +1594,6 @@ pub fn redact_trace_for_export(mut trace: TraceFile) -> Option<RedactedTrace> {
         if schema.first() != Some(&18) {
             return None;
         }
-        // Option.Text stores its case tag, field count, then (for Some) a Text leaf.
         let tag = payload.get(..4)?;
         let fields = payload.get(4..8)?;
         let leaf = payload.get(8..)?;
@@ -1749,7 +1721,6 @@ pub fn redact_trace_for_export(mut trace: TraceFile) -> Option<RedactedTrace> {
     Some(RedactedTrace { trace, secrets })
 }
 
-/// Applies the same export policy as `mo replay --to-test` to an inspector download.
 #[must_use]
 pub fn redact_http_trace_bytes(raw: &[u8]) -> Option<Vec<u8>> {
     let trace = redact_trace_for_export(decode_trace(raw).ok()?)?;

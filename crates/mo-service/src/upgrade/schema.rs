@@ -1,14 +1,10 @@
-//! Synthesizes `UpgradeOld*.mo` source modules directly from a binary `MOSV\x01` schema
-//! (`src/tools/upgrade-schema.c` parity) for empty-tail fallback upgrades when recorded source
-//! cannot be compiled on the current build.
-
 use mo_def::limits::{
     MO_LIMIT_FIELDS, MO_LIMIT_SAVED_BYTES, MO_LIMIT_SAVED_DEPTH, MO_LIMIT_STRING_SIZE,
     MO_LIMIT_TYPES,
 };
 
 use crate::binary::compile_context::CompileFile;
-use crate::binary::read_u32_le;
+use crate::binary::{hex_encode, read_u32_le};
 
 #[derive(Debug, Clone)]
 struct SchemaField {
@@ -73,8 +69,6 @@ impl<'a> SchemaReader<'a> {
             let idx = self.read_u32()? as usize;
             return (idx < self.nodes.len()).then_some(idx);
         }
-        // Source structs use choice layout (tag 18). Legacy record layout (17) cannot be
-        // reproduced by a source declaration without changing its saved shape.
         if tag > 18 || tag == 17 || self.nodes.len() >= self.capacity {
             return None;
         }
@@ -166,6 +160,15 @@ fn push_module_text(out: &mut String, name: &str, root: &str) {
     }
 }
 
+fn push_import_alias(out: &mut String, name: &str, root: &str) {
+    if same_owner(name, root) {
+        out.push_str("UpgradeOld");
+    } else {
+        out.push_str("SavedModule");
+        out.push_str(&hex_encode(&name.as_bytes()[..owner_length(name)]));
+    }
+}
+
 fn push_generated_name(out: &mut String, name: &str) {
     let owner = owner_length(name);
     let short_name = &name[owner + 1..];
@@ -173,12 +176,8 @@ fn push_generated_name(out: &mut String, name: &str) {
         out.push_str(short_name);
         return;
     }
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push_str("Saved_");
-    for &c in name.as_bytes() {
-        out.push(HEX[(c >> 4) as usize] as char);
-        out.push(HEX[(c & 15) as usize] as char);
-    }
+    out.push_str(&hex_encode(name.as_bytes()));
 }
 
 fn push_nominal_text(out: &mut String, name: &str, root: &str, module: &str) {
@@ -204,17 +203,11 @@ fn push_nominal_text(out: &mut String, name: &str, root: &str, module: &str) {
             Some(d) => {
                 let owner = d - start;
                 let mod_owner = owner_length(module);
-                let root_owner = owner_length(root);
                 let local = owner == mod_owner
                     && name.as_bytes()[start..d] == module.as_bytes()[..mod_owner];
-                let is_main = owner == root_owner
-                    && name.as_bytes()[start..d] == root.as_bytes()[..root_owner];
                 if !local {
-                    out.push_str("UpgradeOld.");
-                    if !is_main {
-                        out.push_str(&name[start..d]);
-                        out.push('.');
-                    }
+                    push_import_alias(out, &name[start..at], root);
+                    out.push('.');
                 }
                 out.push_str(&name[d + 1..at]);
             }
@@ -270,7 +263,7 @@ fn push_node_text(
         };
         if owner_length(name) != 0 {
             if !same_owner(name, module) {
-                push_module_text(out, name, root);
+                push_import_alias(out, name, root);
                 out.push('.');
             }
             push_generated_name(out, name);
@@ -313,8 +306,6 @@ fn push_node_text(
     true
 }
 
-/// Extracts the root nominal state type name from a `MOSV\x01` schema prefix (used when
-/// compiling a migration without an old bytecode image).
 #[must_use]
 pub fn schema_root_name(saved: &[u8]) -> Option<String> {
     if saved.len() < 9 || saved.len() as u64 > MO_LIMIT_SAVED_BYTES || &saved[..5] != b"MOSV\x01" {
@@ -335,8 +326,6 @@ pub fn schema_root_name(saved: &[u8]) -> Option<String> {
     reader.read_text()
 }
 
-/// Synthesizes `UpgradeOld*.mo` [`CompileFile`]s directly from a `MOSV\x01` binary schema
-/// (`src/tools/upgrade-schema.c:mo_upgrade_schema_sources`).
 #[must_use]
 pub fn synthesize_schema_sources(saved: &[u8]) -> Option<Vec<CompileFile>> {
     if saved.len() < 9 || saved.len() as u64 > MO_LIMIT_SAVED_BYTES || &saved[..5] != b"MOSV\x01" {
@@ -436,6 +425,10 @@ pub fn synthesize_schema_sources(saved: &[u8]) -> Option<Vec<CompileFile>> {
             if needed {
                 out.push_str("use ");
                 push_module_text(&mut out, name, &root_name);
+                if !same_owner(name, &root_name) {
+                    out.push_str(" as ");
+                    push_import_alias(&mut out, name, &root_name);
+                }
                 out.push('\n');
             }
         }
@@ -457,6 +450,13 @@ pub fn synthesize_schema_sources(saved: &[u8]) -> Option<Vec<CompileFile>> {
             push_generated_name(&mut out, name);
             out.push('\n');
             for group in &node.cases {
+                let positional = !record
+                    && (group.unnamed
+                        || group
+                            .fields
+                            .iter()
+                            .enumerate()
+                            .all(|(index, field)| field.name.parse::<usize>() == Ok(index)));
                 if !record {
                     out.push_str(&group.name);
                     if !group.fields.is_empty() {
@@ -467,7 +467,7 @@ pub fn synthesize_schema_sources(saved: &[u8]) -> Option<Vec<CompileFile>> {
                     if !record && f_idx != 0 {
                         out.push_str(", ");
                     }
-                    if !group.unnamed {
+                    if !positional {
                         out.push_str(&field.name);
                         out.push_str(": ");
                     }

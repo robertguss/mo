@@ -1,5 +1,3 @@
-## Set's operations of reference sections 3.8, 9.2 and 14. The operations are C primitives;
-## lowering derives the text form, including each member's own text form.
 module Set
 expose contains?, subset?, disjoint?, symmetric_difference, filter, map, any?, all?
 

@@ -1,6 +1,3 @@
-//! Mapping from Mo Core primitives (`mo_core::Prim`) to bytecode opcodes,
-//! `PrimId`, `HostOpId`, and inline expansions matching `src/codegen/operations.c`.
-
 use mo_core::{IoOp, ListOp, MapOp, Prim};
 use mo_def::core_ops::{
     CoreBase, CoreBigOp, CoreByteOp, CoreBytesOp, CoreCharOp, CoreCmpOp, CoreCompressOp,
@@ -192,8 +189,6 @@ fn comparison(base: CoreBase, cmp_op: CoreCmpOp) -> Operation {
     out
 }
 
-/// Resolves a non-simulation Core [`Prim`] to its bytecode [`Operation`].
-/// Returns `None` for `Prim::Sim`, which is handled directly in `prepare.rs` and `generate.rs`.
 #[must_use]
 pub fn resolve_operation(prim: &Prim) -> Option<Operation> {
     let id = match prim {
@@ -739,23 +734,6 @@ pub fn resolve_operation(prim: &Prim) -> Option<Operation> {
                     CoreIoNullaryOp::CommandProcessKillRaw => HostOpId::CommandProcessKillRaw,
                     CoreIoNullaryOp::CommandProcessWaitRaw => HostOpId::CommandProcessWaitRaw,
                     CoreIoNullaryOp::CommandProcessPollRaw => HostOpId::CommandProcessPollRaw,
-                    CoreIoNullaryOp::DisplayOpenRaw => HostOpId::DisplayOpenRaw,
-                    CoreIoNullaryOp::DisplayPresentRaw => HostOpId::DisplayPresentRaw,
-                    CoreIoNullaryOp::DisplayPollEventsRaw => HostOpId::DisplayPollEventsRaw,
-                    CoreIoNullaryOp::DisplaySize => HostOpId::DisplaySize,
-                    CoreIoNullaryOp::DisplayScaleFactor => HostOpId::DisplayScaleFactor,
-                    CoreIoNullaryOp::DisplaySetTitle => HostOpId::DisplaySetTitle,
-                    CoreIoNullaryOp::DisplaySetCursorRaw => HostOpId::DisplaySetCursorRaw,
-                    CoreIoNullaryOp::DisplayMeasureTextRaw => HostOpId::DisplayMeasureTextRaw,
-                    CoreIoNullaryOp::DisplayClipboardGetRaw => HostOpId::DisplayClipboardGetRaw,
-                    CoreIoNullaryOp::DisplayClipboardSetRaw => HostOpId::DisplayClipboardSetRaw,
-                    CoreIoNullaryOp::DisplayClose => HostOpId::DisplayClose,
-                    CoreIoNullaryOp::DisplayRenderPngRaw => HostOpId::DisplayRenderPngRaw,
-                    CoreIoNullaryOp::DisplayFakeRaw => HostOpId::DisplayFakeRaw,
-                    CoreIoNullaryOp::DisplayFileDialogRaw => HostOpId::DisplayFileDialogRaw,
-                    CoreIoNullaryOp::DisplaySetMenuRaw => HostOpId::DisplaySetMenuRaw,
-                    CoreIoNullaryOp::DisplayLoadFontRaw => HostOpId::DisplayLoadFontRaw,
-                    CoreIoNullaryOp::DisplayFakeDialogsRaw => HostOpId::DisplayFakeDialogsRaw,
                 },
                 IoOp::ReadText { ro: false } => HostOpId::FilesReadText,
                 IoOp::ReadText { ro: true } => HostOpId::ReadfilesReadText,

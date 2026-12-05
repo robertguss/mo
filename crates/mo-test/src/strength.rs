@@ -1,6 +1,3 @@
-//! Promise/example strength measurement against curated wrong-version sets
-//! (`src/tools/strength.{h,c}`).
-
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -83,7 +80,6 @@ struct VersionSet {
 }
 
 fn truncate_reason(text: &str) -> String {
-    // C uses `char reason[160]` (159 bytes + NUL).
     if text.len() <= 159 {
         return text.to_string();
     }
@@ -118,7 +114,6 @@ fn read_counted(set: &mut VersionSet, folder: &str) -> Option<&'static str> {
         let Some(rel_nl) = bytes[start..].iter().position(|&b| b == b'\n') else {
             return Some("a line of the counted file is too long or does not end");
         };
-        // Match C's `char line[NAME_MAX + 2]` (255 + '\n' + '\0').
         if rel_nl > 255 {
             return Some("a line of the counted file is too long or does not end");
         }
@@ -756,7 +751,6 @@ fn spec_digests(program: &CheckedProgram, sources: &SourceMap) -> Vec<[u8; 32]> 
             }
 
             let mut h = Sha256::new();
-            // Match C's `enum mo_checked_spec_kind`: EXAMPLE=0, TEST=1, PROMISE=2, ANCHOR=3; service=3.
             let kind_tag: u8 = if is_service_group {
                 3
             } else {
@@ -1215,7 +1209,6 @@ fn emit_unfinished(diags: &mut DiagBag, detail: &str) {
     );
 }
 
-/// Runs `mo test --strength FOLDER` (`src/tools/strength.c:mo_strength`).
 #[expect(
     clippy::too_many_arguments,
     reason = "matches C mo_strength run context fields"

@@ -1,7 +1,3 @@
-//! Durable actor SQLite store layout resolution (`<data>/service.sqlite` vs
-//! `<data>/actors/<ActorName>.sqlite`), directory hardening (`0700` dir, `0600` file,
-//! symlink rejection), and offline `--actor NAME` discovery.
-
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -15,7 +11,6 @@ use crate::store::history::read_store_identity;
 
 pub(crate) const RETIRED_STORE_MESSAGE: &str = "saved state uses the retired `service` format; keep this data folder and export its state with the previous Mo version before migrating";
 
-/// Validates an actor selector passed via `--actor` or `?actor=` to prevent path traversal.
 pub fn validate_actor_name(name: &str) -> Result<(), String> {
     if name.is_empty()
         || name == "."
@@ -29,7 +24,6 @@ pub fn validate_actor_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Ensures `dir` exists as a non-symlink directory with private mode `0o700` on Unix.
 pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     if let Ok(meta) = std::fs::symlink_metadata(dir) {
         if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -161,8 +155,6 @@ fn inspect_actor_syntax(
     api
 }
 
-/// Extracts the declared `durable actor Name` names (and whether the entry module declares an
-/// `api`) from a canonical `MOSB\x01` source bundle without running SQLite or writing disk state.
 #[must_use]
 pub fn inspect_bundle_actors(bundle_bytes: &[u8]) -> Option<(bool, Vec<String>)> {
     let (entry_has_api, pairs) = inspect_bundle_actor_records(bundle_bytes)?;
@@ -172,7 +164,6 @@ pub fn inspect_bundle_actors(bundle_bytes: &[u8]) -> Option<(bool, Vec<String>)>
     ))
 }
 
-/// Resolves an actor selector (`Name` or `Module.Name`) in a bundle to its declaring module name.
 #[must_use]
 pub fn resolve_durable_actor_module(bundle_bytes: &[u8], actor: &str) -> Option<String> {
     resolve_actor_identity(bundle_bytes, Some(actor)).map(|(module, _)| module)
@@ -275,15 +266,6 @@ fn reject_if_symlink(path: &Path) -> Result<bool, String> {
     }
 }
 
-/// Resolves per-actor SQLite store paths for online `mo serve`.
-///
-/// Rule:
-/// - 0 durable actors -> empty vector (no SQLite store created).
-/// - 1 durable actor -> `<data>/service.sqlite` (unless `<data>/actors/<Name>.sqlite` already
-///   exists without `<data>/service.sqlite`).
-/// - Multiple durable actors -> `<data>/actors/<ActorName>.sqlite` (`0700` dir, `0600` file,
-///   `O_NOFOLLOW`), preserving `<data>/service.sqlite` for the actor that already owns it if
-///   `<data>/service.sqlite` already exists on disk.
 pub fn resolve_durable_actor_stores(
     data_dir: &Path,
     durable_actors: &[(u32, String)],
@@ -389,7 +371,6 @@ fn list_actor_store_files(data_dir: &Path) -> Result<Vec<(String, PathBuf)>, Str
     Ok(out)
 }
 
-/// Discovers durable actor stores present under `data_dir` (`(actor_name_opt, store_path)`).
 pub fn discover_durable_actor_stores(
     data_dir: &Path,
 ) -> Result<Vec<(Option<String>, PathBuf)>, String> {
@@ -409,10 +390,6 @@ pub fn discover_durable_actor_stores(
     Ok(out)
 }
 
-/// Resolves the target SQLite store path under `data_dir` for offline CLI commands
-/// (`mo history`, `mo query`, `mo replay`, `mo check --upgrade-from`, `mo serve` without entry file).
-///
-/// `--actor NAME` is optional when <=1 store exists and required when >1 exist.
 pub fn resolve_offline_actor_store(
     data_dir: &Path,
     actor: Option<&str>,

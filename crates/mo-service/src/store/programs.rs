@@ -1,5 +1,3 @@
-//! Transactional program, activation, and adoption storage (`src/host/store-programs.c` parity).
-
 use mo_def::limits::{
     MO_LIMIT_FAILURE_RECORDS, MO_LIMIT_UPGRADE_MIGRATION_NAME, MO_LIMIT_UPGRADE_PREVIOUS,
     MO_LIMIT_UPGRADE_REPORT_JSON_BYTES, MO_LIMIT_UPGRADE_RETAINED_BYTES,
@@ -36,52 +34,32 @@ pub(crate) const UPGRADE_TABLES: &[(&str, &str)] = &[
     ),
 ];
 
-/// Canonical recorded service program row (`struct mo_store_program`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredProgram {
-    /// SHA-256 of `bundle`.
     pub source: [u8; 32],
-    /// Build runtime identity digest (32 bytes).
     pub build: [u8; 32],
-    /// State schema SHA-256 digest (32 bytes).
     pub schema: [u8; 32],
-    /// SHA-256 of `context`.
     pub context_digest: [u8; 32],
-    /// Service image key (`program_checksum ^ ((service as u64) << 32)`).
     pub image: u64,
-    /// Monotonic program ordinal (`0` on initial recording, incremented on upgrades).
     pub ordinal: u64,
-    /// Raw `MOSB\x01` bundle bytes.
     pub bundle: Vec<u8>,
-    /// Raw `MOCC\x01` compile context bytes.
     pub context: Vec<u8>,
 }
 
-/// Atomic upgrade activation/adoption parameters (`struct mo_store_activation`).
 #[derive(Debug, Clone)]
 pub struct StoreActivation {
-    /// Active program before the upgrade (ignored when `legacy` is true).
     pub previous: StoredProgram,
-    /// Candidate program to activate.
     pub candidate: StoredProgram,
-    /// Authoritative snapshot of the previous state.
     pub previous_state: StoreRecord,
-    /// Authoritative snapshot of the candidate state.
     pub candidate_state: StoreRecord,
-    /// Optional migration function name (empty string if none).
     pub migration: String,
-    /// JSON upgrade report string.
     pub report_json: String,
 }
 
-/// Outcome of `activate` / `adopt` (`enum mo_store_activation_status`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivationStatus {
-    /// Committed atomically.
     Activated,
-    /// Refused cleanly without modifying the store.
     Refused,
-    /// Commit failed with uncertain outcome; store must be closed.
     Unsafe,
 }
 
@@ -196,8 +174,6 @@ fn ensure_upgrade_tables(conn: &Connection) -> Result<(), StoreStatus> {
 }
 
 impl ServiceStore {
-    /// Reads the current head sequence and authoritative snapshot frame without replaying log
-    /// entries (`src/tools/upgrade-commands.c:read_restart_head` helper).
     pub fn read_head_snapshot(&self) -> Result<Option<(u64, StoreRecord)>, StoreStatus> {
         if self.is_unsafe {
             return Err(StoreStatus::Io);
@@ -220,7 +196,6 @@ impl ServiceStore {
         Ok(Some((head, snap)))
     }
 
-    /// Reads the active recorded program from the open store (`mo_store_program_read`).
     pub fn read_program(&self) -> Result<Option<StoredProgram>, StoreStatus> {
         if self.is_unsafe {
             return Err(StoreStatus::Io);
@@ -228,7 +203,6 @@ impl ServiceStore {
         read_active_program_conn(&self.conn)
     }
 
-    /// Atomically records the initial program and authoritative snapshot (`mo_store_program_record`).
     pub fn record_program(
         &mut self,
         program: &StoredProgram,
@@ -365,12 +339,10 @@ impl ServiceStore {
         Ok(())
     }
 
-    /// Atomically activates a candidate upgrade (`mo_store_activate`).
     pub fn activate(&mut self, act: &StoreActivation) -> ActivationStatus {
         self.apply_activation(act, false, false)
     }
 
-    /// Atomically adopts a new program on startup (`mo_store_adopt`).
     pub fn adopt(&mut self, act: &StoreActivation, legacy: bool) -> ActivationStatus {
         self.apply_activation(act, true, legacy)
     }
@@ -479,7 +451,6 @@ impl ServiceStore {
                     return Err(());
                 }
 
-                // Store previous program under `candidate.ordinal` (`src/host/store-programs.c:482`).
                 self.conn
                     .execute(
                         "INSERT INTO previous_programs(ordinal,source,image,build,schema,bundle,context_digest,context) \
@@ -498,7 +469,6 @@ impl ServiceStore {
                     .map_err(|_| ())?;
             }
 
-            // Store previous snapshot under `candidate.ordinal` (`src/host/store-programs.c:485`).
             self.conn
                 .execute(
                     "INSERT INTO previous_snapshots(ordinal,record) VALUES(?1,?2)",
@@ -616,10 +586,7 @@ impl ServiceStore {
     }
 }
 
-/// Enforces `MO_LIMIT_UPGRADE_PREVIOUS` retention while keeping any older previous program
-/// pinned by a retained failure record (`src/host/store-programs.c:retain_programs`).
 fn retain_programs(conn: &Connection, ordinal: u64) -> Result<(), ()> {
-    // Load all retained failure identities once if the failure table exists.
     let mut failure_pins: Vec<(u64, [u8; 32], [u8; 32])> = Vec::new();
     if table_state(conn, CORE_TABLES[3].0, CORE_TABLES[3].1).0 == TableState::Same {
         let mut fstmt = conn

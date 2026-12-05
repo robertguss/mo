@@ -1,6 +1,3 @@
-//! Exact scalar literal decoding, text escape & triple-quote indentation handling,
-//! unary/binary operator primitives, and `Text` ability calls (`src/lower/scalar.c` parity).
-
 use mo_check::{AbilityImplementationKind, ModuleId, ProofId, SourceAbility};
 use mo_core::{CoreInteger, Expr, ExprId, Lit, Prim, Ty, TyId};
 use mo_def::ErrorCode;
@@ -24,9 +21,6 @@ const fn digit_value(c: u8) -> u32 {
     }
 }
 
-/// Exact base-2 / base-10 / base-16 integer and fixed-scale 18-digit decimal parser.
-/// Preserves the exact `lower_work(p, used)` charging loop from `src/lower/scalar.c:number`
-/// so huge BigInt literals hit `E1152` identically to C.
 fn decode_number(
     p: &mut Lowering<'_>,
     bytes: &[u8],
@@ -201,7 +195,6 @@ pub(crate) fn decode_quoted_text(p: &mut Lowering<'_>, bytes: &[u8]) -> LowerRes
     decoded_slice(p, bytes, begin, end, indent, quote == 3, quote == 3)
 }
 
-/// Lowers one even-indexed literal segment of an interpolated text expression.
 pub(crate) fn lower_text_part(
     p: &mut Lowering<'_>,
     module: ModuleId,
@@ -269,7 +262,6 @@ pub(crate) fn lower_text_part(
     p.alloc_expr(Expr::Lit(Lit::Text(decoded)))
 }
 
-/// Lowers any literal syntax node (with optional folded unary `-`) to a Core `Lit` expression.
 pub(crate) fn lower_literal(
     p: &mut Lowering<'_>,
     module: ModuleId,
@@ -309,8 +301,6 @@ pub(crate) fn lower_literal(
                 text.push('-');
             }
             if bytes.len() > 2 && (bytes[1] == b'b' || bytes[1] == b'x') {
-                // Binary or hex integer literal typed as Float: convert exact integer to decimal
-                // first so Rust's IEEE-754 nearest-even decimal parser matches C `strtod_l`.
                 let n = decode_number(p, &bytes, false, false)?;
                 text.push_str(&n.digits);
             } else {
@@ -370,7 +360,6 @@ pub(crate) fn lower_literal(
     p.alloc_expr(Expr::Lit(lit))
 }
 
-/// Lowers a native unary/binary operator token to a Core [`Prim`].
 pub(crate) fn lower_operator(
     p: &mut Lowering<'_>,
     operation: TokenKind,
@@ -538,7 +527,6 @@ pub(crate) fn lower_operator(
     }
 }
 
-/// Lowers native `Text` conversion (`lower_error_text` in `src/lower/scalar.c`).
 pub(crate) fn lower_error_text(
     p: &mut Lowering<'_>,
     ty: TyId,
@@ -588,7 +576,6 @@ pub(crate) fn lower_error_text(
     }
 }
 
-/// Lowers any `Text` ability proof (`Native`, `Derived`, `Function`, or `Parameter`).
 pub(crate) fn lower_to_text(
     p: &mut Lowering<'_>,
     mut proof: ProofId,

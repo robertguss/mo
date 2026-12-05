@@ -1,6 +1,3 @@
-//! Recursive-descent parser with exact line recovery, fragment mode, and header-only mode
-//! (`src/syntax/parser.c` parity).
-
 use mo_base::{DiagBag, Edit, Fix, SourceFile, SourceMap, Span};
 use mo_def::ErrorCode;
 use mo_def::limits::{
@@ -15,10 +12,8 @@ use crate::ast::{
 use crate::comments::attach_trivia;
 use crate::lexer::{Lexer, Token};
 
-/// Configuration options for parsing Mo source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParseOptions {
-    /// Maximum byte budget for the syntax arena plus comment attachment scratch (`E1054`).
     pub arena_limit: usize,
     pub tolerant: bool,
 }
@@ -32,7 +27,6 @@ impl Default for ParseOptions {
     }
 }
 
-/// Internal abort signal replacing `setjmp`/`longjmp` across recovery boundaries.
 #[derive(Debug, Clone, Copy)]
 struct ParseAbort;
 
@@ -402,7 +396,6 @@ impl<'a, 'd> Parser<'a, 'd> {
             };
             if self.current.kind == TokenKind::Fn && self.expect_code == Some(ErrorCode::SourceType)
             {
-                // A function type closes with ), not a block's end.
                 self.depth_opener = TokenKind::LParen;
                 self.next_tok();
             }
@@ -546,7 +539,6 @@ impl<'a, 'd> Parser<'a, 'd> {
             | TokenKind::Assert
             | TokenKind::Where
             | TokenKind::End
-            | TokenKind::Service
             | TokenKind::Api
             | TokenKind::Actor
             | TokenKind::LParen
@@ -1557,7 +1549,6 @@ impl<'a, 'd> Parser<'a, 'd> {
             | TokenKind::Assert
             | TokenKind::Where
             | TokenKind::End
-            | TokenKind::Service
             | TokenKind::Api
             | TokenKind::Actor
             | TokenKind::LParen
@@ -1934,10 +1925,8 @@ impl<'a, 'd> Parser<'a, 'd> {
                         TokenKind::Colon | TokenKind::Comma | TokenKind::RParen
                     )
                 {
-                    let note_reserved = matches!(
-                        self.current.kind,
-                        TokenKind::Actor | TokenKind::Service | TokenKind::Api
-                    );
+                    let note_reserved =
+                        matches!(self.current.kind, TokenKind::Actor | TokenKind::Api);
                     self.report_reserved_name(ErrorCode::SourceFunction, note_reserved)?;
                     self.tree.node_mut(params).incomplete = true;
                     self.next_tok();
@@ -2608,7 +2597,6 @@ impl<'a, 'd> Parser<'a, 'd> {
                     | TokenKind::Struct
                     | TokenKind::Enum
                     | TokenKind::Test
-                    | TokenKind::Service
                     | TokenKind::Actor
                     | TokenKind::Api
             );
@@ -2616,17 +2604,7 @@ impl<'a, 'd> Parser<'a, 'd> {
             self.enter()?;
         }
         let mut valid = true;
-        let n = if token == TokenKind::Service {
-            self.depth_opener = TokenKind::Service;
-            return self.err(
-                ErrorCode::ServiceBlock,
-                start,
-                "standalone service blocks have been retired",
-                Some(
-                    "Declare a durable actor Name ... end and expose it through an api block with mcp \"/mcp\" (reference 11.6, 11.7).",
-                ),
-            );
-        } else if token == TokenKind::Api {
+        let n = if token == TokenKind::Api {
             self.next_tok();
             self.expect(TokenKind::Nl)?;
             let clauses = self.sequence()?;
@@ -3324,7 +3302,6 @@ impl<'a, 'd> Parser<'a, 'd> {
                 | TokenKind::Struct
                 | TokenKind::Enum
                 | TokenKind::Test
-                | TokenKind::Service
                 | TokenKind::Actor
                 | TokenKind::Api
                 | TokenKind::Var
@@ -3391,9 +3368,6 @@ impl<'a, 'd> Parser<'a, 'd> {
                 } else {
                     if close == TokenKind::End {
                         if (token == TokenKind::If && previous != TokenKind::Else)
-                            || (open == TokenKind::Service
-                                && previous == TokenKind::Nl
-                                && (self.is_current_word("state") || self.is_current_word("every")))
                             || (previous == TokenKind::Nl
                                 && self.is_current_word("ability")
                                 && self.peek_next() == TokenKind::CapName)
@@ -3403,7 +3377,6 @@ impl<'a, 'd> Parser<'a, 'd> {
                                     | TokenKind::For
                                     | TokenKind::While
                                     | TokenKind::Case
-                                    | TokenKind::Service
                                     | TokenKind::Actor
                                     | TokenKind::Api
                             )
@@ -3445,8 +3418,6 @@ impl<'a, 'd> Parser<'a, 'd> {
             && self.current.kind != TokenKind::Eof
             && self.current.line > first_line
         {
-            // A missing opening-line delimiter may already have consumed the next
-            // line's first token. Read that physical line again, not just its tail.
             let line_idx = (self.current.line - 1) as usize;
             self.lx.pos = self.lx.source.line_starts()[line_idx];
             self.lx.line = self.current.line;
@@ -3846,16 +3817,11 @@ fn parse_internal(
     })
 }
 
-/// Parses a full Mo module file with default options (`src/syntax/parser.c:mo_parse`).
-///
-/// Syntax errors return a recovered partial tree alongside diagnostics. Returns `None` only
-/// when the arena budget is exhausted (`E1054`) or diagnostics can no longer be recorded.
 #[must_use]
 pub fn parse_module(sources: &SourceMap, file: u32, diags: &mut DiagBag) -> Option<ModuleSyntax> {
     parse_internal(sources, file, diags, false, ParseOptions::default())
 }
 
-/// Parses a full Mo module file with explicit [`ParseOptions`].
 #[must_use]
 pub fn parse_module_with_options(
     sources: &SourceMap,
@@ -3866,14 +3832,11 @@ pub fn parse_module_with_options(
     parse_internal(sources, file, diags, false, options)
 }
 
-/// Parses a Mo fragment (statements and declarations in any order, optional module header),
-/// matching `src/syntax/parser.c:mo_parse_fragment`.
 #[must_use]
 pub fn parse_fragment(sources: &SourceMap, file: u32, diags: &mut DiagBag) -> Option<ModuleSyntax> {
     parse_internal(sources, file, diags, true, ParseOptions::default())
 }
 
-/// Parses a Mo fragment with explicit [`ParseOptions`].
 #[must_use]
 pub fn parse_fragment_with_options(
     sources: &SourceMap,
@@ -3884,14 +3847,11 @@ pub fn parse_fragment_with_options(
     parse_internal(sources, file, diags, true, options)
 }
 
-/// Reads only a module's header (`module`, optional `expose`, `use` lines) without lexing or
-/// parsing the module body (`src/syntax/parser.c:mo_read_header`).
 #[must_use]
 pub fn read_header(sources: &SourceMap, file: u32, diags: &mut DiagBag) -> Option<ParsedHeader> {
     read_header_with_options(sources, file, diags, ParseOptions::default())
 }
 
-/// Reads only a module's header with explicit [`ParseOptions`].
 #[must_use]
 pub fn read_header_with_options(
     sources: &SourceMap,

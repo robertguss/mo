@@ -1,6 +1,3 @@
-//! Rewrite-fix generation for `E0103` (a service tool returning bare `State` or `Result(State, E)`)
-//! (`src/check/service-fixes.c` parity).
-
 use std::fmt::Write as _;
 
 use mo_base::{DiagBag, Diagnostic, Edit, Fix, SourceFile, SourceMap, Span};
@@ -322,8 +319,6 @@ fn reserve_suffix(used: &mut [bool], count: usize, name: &[u8], prefix: &[u8]) {
     used[suffix] = true;
 }
 
-/// Emits `E0103` for a service tool returning bare `State` or `Result(State, E)`, attaching
-/// the two full-file rewrite fixes when eligible (`mo_service_state_error`).
 #[expect(
     clippy::too_many_arguments,
     reason = "service fix synthesis mirrors the C entry point and threads shared checker state"

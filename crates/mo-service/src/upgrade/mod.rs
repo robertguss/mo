@@ -1,7 +1,3 @@
-//! Service program bundling, `UpgradeOld` type synthesis, child compilation, program
-//! comparison, migration execution, and `mo push` / `mo check --upgrade-from` commands
-//! (`src/tools/upgrade*.c` parity).
-
 pub mod bundle;
 pub mod commands;
 pub mod compile;
@@ -30,30 +26,21 @@ use crate::binary::{
 };
 use crate::store::programs::StoredProgram;
 
-/// Result of validating an upgrade's base and candidate digests against the active program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BaseCheck {
-    /// Base matches active and candidate differs; the upload may proceed.
     Proceed,
-    /// Candidate is already the active program; the report was marked `already_active`.
     AlreadyActive,
-    /// Base does not match active; the report was refused with `E1416` (`UpgradeStaleBase`).
     StaleBase,
 }
 
-/// Confinement mode for upgrade compile children (`enum mo_upgrade_children`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpgradeChildren {
-    /// Host supports Landlock confinement; compile children run confined.
     Confined,
-    /// Host cannot confine, and `--unconfined` was explicitly passed.
     Unconfined,
-    /// Host cannot confine and `--unconfined` was not passed; refuse upgrades.
     Refused,
 }
 
 impl UpgradeChildren {
-    /// Determines child confinement mode based on host capability and `--unconfined`.
     #[must_use]
     pub fn detect(unconfined: bool) -> Self {
         if compile::can_confine() {
@@ -66,64 +53,36 @@ impl UpgradeChildren {
     }
 }
 
-/// Compiled service image paired with its canonical `StoredProgram` metadata (`struct upgrade_image`).
 pub struct UpgradeImage {
-    /// Initialized VM image.
     pub image: Image,
-    /// Index of the primary non-actor service in module 0.
     pub service: u32,
-    /// Canonical program row metadata (source/build/schema/bundle/context).
     pub program: StoredProgram,
-    /// Whether `UpgradeOld` types were synthesized from binary schema fallback.
     pub schema_synthesized: bool,
 }
 
-/// Structured upgrade acceptance/refusal report (`struct upgrade_report`).
 #[derive(Debug, Clone)]
 pub struct UpgradeReport {
-    /// Error code (`0` = accepted, non-zero = refused `E<code>`).
     pub code: u16,
-    /// Short classification string (`"accepted"`, `"source"`, `"compile"`, `"migration"`, etc.).
     pub class: String,
-    /// Human-readable message.
     pub message: String,
-    /// Optional detailed diagnostic output (e.g. compiler diagnostics).
     pub detail: String,
-    /// Base program source digest.
     pub base: Option<[u8; 32]>,
-    /// Candidate program source digest.
     pub candidate: Option<[u8; 32]>,
-    /// Whether candidate was activated.
     pub activated: bool,
-    /// Whether candidate was already active (`base == candidate`).
     pub already_active: bool,
-    /// Active ordinal after upgrade.
     pub ordinal: u64,
-    /// Service head sequence at upgrade.
     pub head: u64,
-    /// VM instructions spent in migration.
     pub vm_work: u64,
-    /// Native work units spent in decode/encode.
     pub native_work: u64,
-    /// Peak heap usage in migration.
     pub heap_peak: usize,
-    /// Encoded migrated state byte length.
     pub encoded_bytes: usize,
-    /// Whether old and new descriptors were compared.
     pub compared: bool,
-    /// Old state schema SHA-256 digest.
     pub old_schema: [u8; 32],
-    /// New state schema SHA-256 digest.
     pub new_schema: [u8; 32],
-    /// Whether implementation bytecode changed.
     pub implementation_changed: bool,
-    /// JSON array of descriptor differences (`"[]"` when identical).
     pub differences_json: String,
-    /// Whether this was a rehearsal.
     pub rehearsal: bool,
-    /// Whether state validated during rehearsal.
     pub state_valid: bool,
-    /// Whether compile children ran unconfined.
     pub unconfined: bool,
 }
 
@@ -157,7 +116,6 @@ impl Default for UpgradeReport {
 }
 
 impl UpgradeReport {
-    /// Marks this report as refused with `code`, `class`, and `message`.
     pub fn refuse(&mut self, code: u16, class: &str, message: impl Into<String>) {
         self.code = code;
         self.class = class.to_string();
@@ -172,7 +130,6 @@ impl UpgradeReport {
         self.message = msg;
     }
 
-    /// Checks whether `children` confinement mode permits upgrades.
     pub fn check_children(&mut self, children: UpgradeChildren) -> bool {
         self.unconfined = children == UpgradeChildren::Unconfined;
         if children == UpgradeChildren::Refused {
@@ -186,7 +143,6 @@ impl UpgradeReport {
         true
     }
 
-    /// Outcome of validating an upgrade's base and candidate digests against the active program.
     pub fn check_base(
         &mut self,
         active: &[u8; 32],
@@ -211,7 +167,6 @@ impl UpgradeReport {
         BaseCheck::Proceed
     }
 
-    /// Serializes this report to exact `mo_upgrade_report_json` format.
     #[must_use]
     pub fn to_json(&self, migration: Option<&str>) -> String {
         let mut out = String::with_capacity(512);
@@ -289,7 +244,6 @@ impl UpgradeReport {
         out
     }
 
-    /// Renders this report to human-readable terminal text (`mo_upgrade_report_text`).
     #[must_use]
     pub fn to_text(&self) -> String {
         let mut out = String::new();
@@ -335,7 +289,6 @@ fn append_digest_json(out: &mut String, digest: Option<[u8; 32]>) {
     }
 }
 
-/// Extracts `MOCS\x01` compile metadata embedded in a [`StoredProgram`]'s compile context.
 #[must_use]
 pub fn program_metadata(program: &StoredProgram) -> Option<CompileMetadata> {
     let ctx = read_compile_context(&program.context)?;
@@ -343,10 +296,6 @@ pub fn program_metadata(program: &StoredProgram) -> Option<CompileMetadata> {
     read_compile_metadata(raw)
 }
 
-/// Finds the target durable actor service index in `file`.
-///
-/// When `actor` is `None`, succeeds when exactly one durable actor exists; when `Some(name)`,
-/// matches the durable actor's module name (or qualified name).
 #[must_use]
 pub fn find_durable_service(file: &BytecodeFile, actor: Option<&str>) -> Option<u32> {
     let mut found = None;
@@ -372,19 +321,11 @@ pub fn find_durable_service(file: &BytecodeFile, actor: Option<&str>) -> Option<
     found
 }
 
-/// Finds the sole durable actor service in `file` (compatibility alias for `find_durable_service(file, None)`).
 #[must_use]
 pub fn find_entry_service(file: &BytecodeFile) -> Option<u32> {
     find_durable_service(file, None)
 }
 
-/// Compares old and candidate programs for upgrade compatibility (`mo_upgrade_compare_programs`).
-///
-/// Enforces:
-/// - token env variable matches (`E1426` if changed),
-/// - state schema matches unless a migration function is given (`E1420` if schema changed without
-///   migration; `E1421` if migration given when schema unchanged — wait: check C rule!),
-/// - records descriptor differences JSON array.
 pub fn compare_programs(
     old: &StoredProgram,
     old_meta: Option<&CompileMetadata>,
@@ -417,8 +358,6 @@ pub fn compare_programs(
         return false;
     };
 
-    // Emit descriptor differences in sorted merge order matching `src/tools/upgrade.c:378-433`:
-    // tools first, then timers. Token and state schema changes are NOT placed in `differences`.
     let mut diffs: Vec<String> = Vec::new();
     let mut old_tools: Vec<_> = om.tools.iter().collect();
     let mut new_tools: Vec<_> = nm.tools.iter().collect();
@@ -532,12 +471,6 @@ fn json_quoted(s: &str) -> String {
     out
 }
 
-/// Runs a candidate migration function (or verifies state compatibility when `migration` is `None`)
-/// against saved state bytes (`src/tools/upgrade.c:mo_upgrade_migration_state`).
-///
-/// `live_or_rehearsal` selects the tighter live/rehearsal budget (`MO_LIMIT_UPGRADE_LIVE_HEAP` /
-/// `MO_LIMIT_UPGRADE_LIVE_WORK`) vs checked restart budget (`MO_LIMIT_UPGRADE_RESTART_HEAP` /
-/// `MO_LIMIT_UPGRADE_RESTART_WORK`).
 #[expect(
     clippy::too_many_arguments,
     reason = "migration execution needs candidate image, service, migration name, old state metadata, live flag, and report"
@@ -570,7 +503,6 @@ pub fn run_migration_state(
     let mut remaining = work_budget;
 
     let Some(mig_name) = migration.filter(|m| !m.is_empty()) else {
-        // No migration: decode directly under candidate state type and check timer intervals.
         let heap = Heap::new(heap_limit);
         let max_nodes = remaining.min(MO_LIMIT_SAVED_NODES) as u32;
         match decode_value_budget(
@@ -622,8 +554,6 @@ pub fn run_migration_state(
         head.rfind('.').map(|idx| &head[..idx])
     });
 
-    // Rewrite `UpgradeOld.` nominal type names back to the original persisted `MOSV\x01` schema
-    // names (exact parity with `src/tools/upgrade.c:550-595`, including `Saved_<hex>` un-hexing).
     let stripped_names: Vec<Option<String>> = file
         .types
         .items
@@ -647,7 +577,6 @@ pub fn run_migration_state(
         HostContext::stdio(Vec::new(), Vec::new()),
     );
 
-    // Locate the matching 1-argument migration function (`src/tools/upgrade.c:599-622`).
     let qualified = mig_name.contains('.');
     let mut found_sig = false;
     let mut selected: Option<(u32, mo_heap::Value, u32)> = None;
@@ -768,7 +697,6 @@ pub fn run_migration_state(
         }
     }
 
-    // Validate the encoded migrated state round-trips cleanly within the remaining work budget.
     let val_heap = Heap::new(heap_limit);
     let max_val_nodes = remaining.min(MO_LIMIT_SAVED_NODES) as u32;
     match decode_value_budget(
@@ -869,12 +797,6 @@ fn validate_timer_intervals(
     true
 }
 
-/// Rewrites `UpgradeOld.` module prefixes in synthesized nominal type names back to the
-/// original persisted `MOSV\x01` schema names (`src/tools/upgrade.c:556-588`).
-///
-/// - `UpgradeOld.State` (no dot after `UpgradeOld.`) -> `<owner_prefix>.State`
-/// - `UpgradeOld.Sub.Item` (has dot after `UpgradeOld.`) -> `Sub.Item`
-/// - When `schema_synthesized` is true, `Saved_<hex>` tokens are decoded back to UTF-8.
 fn rewrite_upgrade_old_name(
     name: &str,
     owner_prefix: Option<&str>,
@@ -934,9 +856,6 @@ fn decode_hex_utf8(hex: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-/// Loads bytecode bytes and initializes an [`Image`] bounded by restart budgets for `actor`
-/// (or the sole durable actor when `None`), using optional resolved module/schema hints when
-/// an actor type name differs from its declaring module name.
 pub fn load_service_image_with_hint(
     wire: &[u8],
     limits: Limits,
@@ -976,8 +895,6 @@ pub fn load_service_image_with_hint(
     Ok((image, service))
 }
 
-/// Loads bytecode bytes and initializes an [`Image`] bounded by restart budgets for `actor`
-/// (or the sole durable actor when `None`).
 pub fn load_service_image_for(
     wire: &[u8],
     limits: Limits,
@@ -986,12 +903,10 @@ pub fn load_service_image_for(
     load_service_image_with_hint(wire, limits, actor, None, None)
 }
 
-/// Loads bytecode bytes and initializes an [`Image`] bounded by restart budgets.
 pub fn load_service_image(wire: &[u8], limits: Limits) -> Result<(Image, u32), String> {
     load_service_image_for(wire, limits, None)
 }
 
-/// Computes the 32-byte SHA-256 digest of `data` (convenience wrapper).
 #[must_use]
 pub fn digest_bytes(data: &[u8]) -> [u8; 32] {
     sha256_bytes(data)

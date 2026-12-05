@@ -1,16 +1,3 @@
-//! Integration tests for `Sqlite.QueryStats`, `db.stats()`, and `db.reset_stats()`.
-//!
-//! Verifies:
-//! 1. Positive: `db.stats()` and `db.reset_stats()` track `query_count`, `exec_count`, and
-//!    parameterized SQL templates across direct queries, helper functions, and `ApiTest.start`
-//!    route dispatch without ever recording bound parameter values/secrets.
-//! 2. Able-to-fail N+1 budget assertion: a naive N+1 route fails an `expect_max_queries` budget,
-//!    while a batched `JOIN` / `IN` route passes the same budget.
-//! 3. Negative (compile-time): `db.stats()` / `db.reset_stats()` directly inside `fn main(...)`
-//!    is rejected with `E0098`.
-//! 4. Negative (runtime): calling a helper that invokes `db.stats()` or `db.reset_stats()` on a
-//!    real production `Sqlite.Database` in `mo run` stops with exit code 70.
-
 use std::error::Error;
 use std::fs;
 use std::path::PathBuf;
@@ -139,7 +126,6 @@ fn sqlite_stats_rejected_in_main_and_on_real_database_at_runtime() -> Result<(),
     let mo = env!("CARGO_BIN_EXE_mo");
     let dir = temp_dir("reject")?;
 
-    // 1. Direct use in `fn main` is rejected at compile time with E0098.
     let direct_main = dir.join("direct.mo");
     fs::write(
         &direct_main,
@@ -163,8 +149,6 @@ end
         "expected E0098 when calling db.stats() in main, got:\n{stderr}"
     );
 
-    // 2. Calling a helper that invokes `db.stats()` or `db.reset_stats()` transitively from `main`
-    //    or an `api` handler is rejected at compile time (`E0098`).
     let indirect_main_dir = temp_dir("indirect-main-reject")?;
     let indirect_main = indirect_main_dir.join("main.mo");
     fs::write(
@@ -198,7 +182,6 @@ end
         String::from_utf8_lossy(&check_indirect.stderr)
     );
 
-    // 3. Passing `db.reset_stats()` indirectly from an `api` route handler is also rejected with E0098.
     let api_dir = temp_dir("indirect-api-reject")?;
     let api_main = api_dir.join("main.mo");
     fs::write(

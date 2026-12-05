@@ -1,5 +1,3 @@
-//! Canonical source bundle codec (`MOSB\x01`), exact port of `src/base/bundle.c`.
-
 use mo_base::utf8::is_valid_utf8;
 use mo_def::limits::{
     MO_LIMIT_BUNDLE_BYTES, MO_LIMIT_BUNDLE_FILES, MO_LIMIT_BUNDLE_PATH_BYTES, MO_LIMIT_DEPENDENCIES,
@@ -7,7 +5,6 @@ use mo_def::limits::{
 
 use super::{read_u32_le, sha256_bytes};
 
-/// Binary magic header for canonical source bundles.
 pub const BUNDLE_MAGIC: &[u8; 5] = b"MOSB\x01";
 
 const MAX_MANIFESTS: u64 = MO_LIMIT_DEPENDENCIES + 1;
@@ -20,28 +17,19 @@ fn file_counts_fit(files: u64, manifests: u64) -> bool {
     manifests <= MAX_MANIFESTS && files - manifests <= MO_LIMIT_BUNDLE_FILES
 }
 
-/// One entry in a canonical source bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BundleFile {
-    /// Normalized relative POSIX path (e.g. `main.mo`, `sub/helper.mo`).
     pub path: String,
-    /// Valid UTF-8 file contents.
     pub content: Vec<u8>,
 }
 
-/// Decoded canonical source bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceBundle {
-    /// Entry module path (must match one of `files`).
     pub entry: String,
-    /// Sorted unique bundle files.
     pub files: Vec<BundleFile>,
-    /// Canonical SHA-256 digest of the serialized bundle bytes.
     pub digest: [u8; 32],
 }
 
-/// Checks whether `path` is a valid normalized relative bundle path
-/// (matching `src/base/bundle.c:bundle_path`).
 #[must_use]
 pub fn valid_bundle_path(path: &str) -> bool {
     let bytes = path.as_bytes();
@@ -68,9 +56,6 @@ pub fn valid_bundle_path(path: &str) -> bool {
     true
 }
 
-/// Canonicalizes (sorts by raw path bytes), validates, and encodes a `MOSB\x01` bundle.
-///
-/// Returns `(encoded_bytes, sha256_digest)` on success, or `None` if limits or invariants fail.
 #[must_use]
 pub fn write_bundle(entry: &str, files: &[BundleFile]) -> Option<(Vec<u8>, [u8; 32])> {
     if !valid_bundle_path(entry)
@@ -134,7 +119,6 @@ pub fn write_bundle(entry: &str, files: &[BundleFile]) -> Option<(Vec<u8>, [u8; 
     Some((out, digest))
 }
 
-/// Validates and decodes a `MOSB\x01` bundle from raw bytes.
 #[must_use]
 pub fn read_bundle(bytes: &[u8]) -> Option<SourceBundle> {
     if bytes.len() < 13 || bytes.len() as u64 > MO_LIMIT_BUNDLE_BYTES {
@@ -211,7 +195,6 @@ pub fn read_bundle(bytes: &[u8]) -> Option<SourceBundle> {
     })
 }
 
-/// Validates a `MOSB\x01` bundle and returns its SHA-256 digest without retaining copies.
 #[must_use]
 pub fn validate_bundle(bytes: &[u8]) -> Option<[u8; 32]> {
     read_bundle(bytes).map(|b| b.digest)

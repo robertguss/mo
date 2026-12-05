@@ -527,9 +527,11 @@ def serve_command(binary):
             served.close()
             outputs.append(served.line + served.errors())
 
-        with open("/dev/full", "wb") as full:
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        with os.fdopen(write_end, "wb") as broken_output:
             result = subprocess.run([str(binary), "serve", counter, "--port", "0", "--data",
-                                     str(fresh)], env=env, stdout=full, stderr=subprocess.PIPE,
+                                     str(fresh)], env=env, stdout=broken_output, stderr=subprocess.PIPE,
                                     cwd=folder, timeout=30)
         assert result.returncode == 1 and b"E1409" in result.stderr, result
         assert b"could not write its listening line" in result.stderr, result

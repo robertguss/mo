@@ -2,7 +2,6 @@ module Inspect
 expose InspectView(..), summary, table, tree, key_values, diff, to_json, render_json
 use Json
 
-## Structured custom inspector projections rendered by `--admin-socket`, `/__mo`, and `mo rewind`.
 enum InspectView
   Summary(text: Text)
   Table(title: Text, columns: List(Text), rows: List(List(Text)))
@@ -11,32 +10,26 @@ enum InspectView
   Diff(before: Text, after: Text)
 end
 
-## A single-line summary projection.
 fn summary(text: Text) : InspectView
   Summary(text: text)
 end
 
-## A tabular projection with named columns and text rows.
 fn table(title: Text, columns: List(Text), rows: List(List(Text))) : InspectView
   Table(title: title, columns: columns, rows: rows)
 end
 
-## A hierarchical tree projection.
 fn tree(label: Text, children: List(InspectView)) : InspectView
   Tree(label: label, children: children)
 end
 
-## A key-value property list projection.
 fn key_values(title: Text, entries: List((Text, Text))) : InspectView
   KeyValues(title: title, entries: entries)
 end
 
-## A before-and-after diff projection.
 fn diff(before: Text, after: Text) : InspectView
   Diff(before: before, after: after)
 end
 
-## Encodes an InspectView as a Json value.
 fn to_json(view: InspectView) : Json
   case view
     Summary(text: text): Json.Object({"kind": Json.String("summary"), "text": Json.String(text)})
@@ -87,7 +80,6 @@ fn to_json(view: InspectView) : Json
   end
 end
 
-## Renders an InspectView as canonical JSON text for live control-plane and rewind tools.
 fn render_json(view: InspectView) : Text
   examples
     Inspect.render_json(Inspect.summary("ok")) == "{\"kind\":\"summary\",\"text\":\"ok\"}"

@@ -1,13 +1,3 @@
-//! Structural diffing (`mo diff [--json] [--lib DIR] FILE [FILE2]`, `src/tools/diff.c` parity).
-//!
-//! Compares two versions of a Mo program (or Git `HEAD` vs working tree in single-argument mode)
-//! across four axes:
-//! 1. Authority (capabilities and attenuations),
-//! 2. Public & wire surface (types, actors, functions, constants, service tools/timers, API routes),
-//! 3. Durable service state schema (`migration_required`),
-//! 4. Behavioral contracts (splicing OLD promises/examples/service promises plus any private
-//!    helpers they call into NEW and executing them via `mo-test`).
-
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
@@ -44,17 +34,11 @@ const UNICODE_METRICS: DisplayMetrics = DisplayMetrics {
     display_width: mo_prim::unicode16::display_width_bytes,
 };
 
-/// Options for `mo diff [--json] [--lib DIR] FILE [FILE2]`.
 pub struct DiffOptions<'a> {
-    /// Old file path (`None` triggers single-argument Git `HEAD` mode).
     pub old_file: Option<&'a [u8]>,
-    /// New file path.
     pub new_file: &'a [u8],
-    /// Emit NDJSON output.
     pub json: bool,
-    /// Optional library directory (`--lib`).
     pub library: Option<&'a Path>,
-    /// CLI version string for NDJSON `version` record.
     pub version: &'a str,
 }
 
@@ -464,7 +448,7 @@ fn collect_public_surface(side: &Side, prog: &CheckedProgram) -> Vec<PubItem> {
                 let name = format!("{}.{}", m.name, sym.name);
                 let mut sig = String::from("actor");
                 for asvc in &prog.services {
-                    if !asvc.is_actor || asvc.actor_symbol != Some(sym_ref) {
+                    if asvc.actor_symbol != sym_ref {
                         continue;
                     }
                     sig.push_str(" calls(");
@@ -567,16 +551,6 @@ fn collect_public_surface(side: &Side, prog: &CheckedProgram) -> Vec<PubItem> {
     if let Some(svc_idx) = side.entry_service {
         let svc = &prog.services[svc_idx];
         let m = prog.modules.module(svc.module);
-        if let Some(tok_node) = svc.token_source
-            && let Some(tok_text) =
-                slice_source_span(&side.sources, m.syntax.tree.node(tok_node).span)
-        {
-            items.push(PubItem {
-                kind: "service_token",
-                name: "service.token".to_string(),
-                sig: tok_text.to_string(),
-            });
-        }
         for tl in &svc.tools {
             let fn_def = prog.function(tl.function);
             let tsym = prog.interfaces.symbol(fn_def.symbol);
@@ -1187,7 +1161,6 @@ fn try_run_contracts(
             }
         }
 
-        // Append needed OLD helpers belonging to the matching OLD module.
         if let Some(old_m_idx) = old_p
             .modules
             .modules
@@ -1614,7 +1587,6 @@ fn evaluate_contracts(
     if active.iter().any(|&a| a)
         && !try_run_contracts(opts, old_s, old_p, new_s, new_p, &mut items, &active)
     {
-        // Batch synthesis failed: run each active contract individually (`src/tools/diff.c:1453`).
         for k in 0..items.len() {
             if !active[k] {
                 continue;
@@ -1696,7 +1668,6 @@ fn write_diags_diff(
     1
 }
 
-/// Executes `mo diff [--json] [--lib DIR] FILE [FILE2]` (`src/tools/diff.c:mo_diff`).
 pub fn run_diff(opts: &DiffOptions<'_>, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
     let _git_guard: Option<TempDirGuard>;
     let git_old_bytes: Vec<u8>;
@@ -1764,7 +1735,6 @@ pub fn run_diff(opts: &DiffOptions<'_>, output: &mut dyn Write, errors: &mut dyn
         return 1;
     };
 
-    // 1. Authority delta
     let old_caps = collect_program_caps(old_p);
     let new_caps = collect_program_caps(new_p);
     let added_caps: Vec<String> = new_caps
@@ -1791,7 +1761,6 @@ pub fn run_diff(opts: &DiffOptions<'_>, output: &mut dyn Write, errors: &mut dyn
         .cloned()
         .collect();
 
-    // 2. Public & wire surface delta
     let old_pub = collect_public_surface(&old_s, old_p);
     let new_pub = collect_public_surface(&new_s, new_p);
     let mut old_matched = vec![false; old_pub.len()];
@@ -1820,7 +1789,6 @@ pub fn run_diff(opts: &DiffOptions<'_>, output: &mut dyn Write, errors: &mut dyn
         }
     }
 
-    // 3. State delta
     let has_service = old_s.entry_service.is_some() || new_s.entry_service.is_some();
     let migration_required = old_s.entry_service.is_some()
         && new_s.entry_service.is_some()
@@ -1836,7 +1804,6 @@ pub fn run_diff(opts: &DiffOptions<'_>, output: &mut dyn Write, errors: &mut dyn
         format_type(new_p, new_p.services[es].state, &mut new_state_type);
     }
 
-    // 4. Behavioral contracts
     let contracts = evaluate_contracts(opts, &old_s, old_p, &new_s, new_p);
     let passed_n = contracts
         .iter()
@@ -2144,7 +2111,6 @@ mod tests {
         run_git(&repo, &["add", "."]);
         run_git(&repo, &["commit", "-m", "init"]);
 
-        // Modify working tree main.mo to add an exported helper while keeping OLD's contract passing.
         fs::write(
             &main_mo,
             "module Main\nexpose run_it, ping\nuse Helper\nfn run_it() : Text\n  promise \"nonempty\"\n    result.byte_count > 0\n  allows result: \"ok\"\n  forbids result: \"\"\n  end\n  Helper.greet()\nend\nfn ping() : Text\n  \"pong\"\nend\n",

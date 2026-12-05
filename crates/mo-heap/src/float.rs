@@ -1,8 +1,3 @@
-//! Exact shortest binary64 decimal formatting (`src/heap/float.c` parity).
-//!
-//! All arithmetic fits in 1,536 bits (48 x u32 words); no locale, floating arithmetic,
-//! or libc conversion.
-
 use std::cmp::Ordering;
 
 const FLOAT_WORDS: usize = 48;

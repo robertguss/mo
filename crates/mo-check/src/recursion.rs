@@ -1,6 +1,3 @@
-//! Polymorphic recursion check (`E0084` / `E0059`) via explicit-stack Tarjan SCC over
-//! generic function parameters (`src/check/recursion.c::mo_check_recursion` parity).
-
 use std::collections::HashSet;
 
 use mo_base::{DiagBag, Diagnostic, Span};
@@ -317,8 +314,6 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-/// Checks for growing polymorphic recursion cycles across generic function bodies,
-/// function promises, and ability proof customizer callbacks (`mo_check_recursion`).
 #[must_use]
 pub fn check_recursion(
     modules: &ModuleSet,

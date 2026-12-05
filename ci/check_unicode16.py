@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the trusted Unicode primitives against the pinned UCD 16.0 files."""
+"""Check Unicode primitives against the pinned UCD 16.0 files. Use MO --mo-cli for the Rust CLI."""
 import concurrent.futures
 import pathlib
 import random
@@ -7,6 +7,7 @@ import re
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 from generate_unicode16 import read_sources
@@ -259,16 +260,69 @@ def corpus(sources, directory):
         save(f"time-parse-{i}", "TIME_PARSE", text)
 
 
+def check_rust_cli(driver, cases, expected_categories):
+    source = '''module Main
+use Unicode16
+
+fn main(console: Console) : Unit
+  while true
+    case console.read_line
+      None: break
+      Some(line):
+        op = line.bytes.slice(0, 1).decode_utf8 or stop "invalid fixture operation"
+        hex = line.bytes.slice(2, line.byte_count).decode_utf8 or stop "invalid fixture encoding"
+        data = Bytes.from_hex(hex) or stop "invalid fixture bytes"
+        value = data.decode_utf8 or stop "invalid fixture text"
+        answer = case op
+          "g": Unicode16.graphemes(value).map(fn(cluster) cluster.bytes.to_hex end).join(":")
+          "w": Unicode16.display_width(value).to_text
+          "n": Unicode16.normalize_nfc(value).bytes.to_hex
+          "l": Unicode16.lowercase(value).bytes.to_hex
+          "u": Unicode16.uppercase(value).bytes.to_hex
+          "c": Bytes.from_list(value.chars.map(fn(c)
+            if Unicode16.letter?(c): 1 else if Unicode16.digit?(c): 2 else: 0
+          end)).to_hex
+          _: stop "unknown fixture operation"
+        end
+        console.print(answer)
+    end
+  end
+end
+'''
+    scalars = "".join(chr(cp) for cp in range(0x110000) if not 0xD800 <= cp <= 0xDFFF)
+    for start in range(0, len(scalars), 1024):
+        text = scalars[start:start + 1024]
+        want = expected_categories[start:start + 1024].hex()
+        cases.append((f"category batch {start}", f"c {hex_text(text)}\n", want))
+    with tempfile.TemporaryDirectory(prefix="mo-unicode-reference-") as folder:
+        path = pathlib.Path(folder) / "main.mo"
+        path.write_text(source, encoding="utf-8")
+        for start in range(0, len(cases), 8192):
+            batch = cases[start:start + 8192]
+            encoded = "".join(raw for _, raw, _ in batch)
+            result = subprocess.run([driver, "run", str(path)], input=encoded, text=True,
+                                    capture_output=True, timeout=90)
+            assert result.returncode == 0 and not result.stderr, result.stderr
+            values = result.stdout.splitlines()
+            assert len(values) == len(batch), (start, len(values), len(batch))
+            for (label, _, want), got in zip(batch, values):
+                assert want == got, f"{label}: expected {want!r}, got {got!r}"
+    print(f"Unicode 16: {len(cases)} CLI comparisons pass, including all {len(scalars)} scalars")
+
+
 def main():
     if not sys.argv[1:]:
-        raise AssertionError("at least one C driver is required")
+        raise AssertionError("at least one driver or MO --mo-cli is required")
     sources = read_sources()
     if len(sys.argv) == 3 and sys.argv[1] == "--corpus":
         corpus(sources, pathlib.Path(sys.argv[2]))
         return
     cases, description = fixtures(sources)
-    data = "".join(raw for _, raw, _ in cases)
     expected_categories = categories(sources)
+    if len(sys.argv) == 3 and sys.argv[2] == "--mo-cli":
+        check_rust_cli(sys.argv[1], cases, expected_categories)
+        return
+    data = "".join(raw for _, raw, _ in cases)
 
     def check(driver):
         classified = subprocess.run([driver, "--categories"], capture_output=True, timeout=180)

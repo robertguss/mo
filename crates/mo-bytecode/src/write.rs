@@ -1,5 +1,3 @@
-//! Exact `.bc` v0.4 (`MOBC`) binary encoder and verified writer.
-
 use std::collections::HashMap;
 use std::fmt;
 
@@ -18,7 +16,6 @@ use crate::{
     NO_INDEX, TypeField, TypeKind, fnv1a, read, verify,
 };
 
-/// Error returned by [`encode`] and [`write()`], matching `struct mo_write_error`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteError {
     pub reason: &'static str,
@@ -278,7 +275,6 @@ impl<'a> Writer<'a> {
     fn write_sections(&mut self) -> Result<(), WriteError> {
         let f = self.file;
 
-        // Section 0: STRINGS
         self.count(f.strings.len(), MO_LIMIT_STRINGS)?;
         for s in &f.strings {
             let bytes = s.as_bytes();
@@ -286,10 +282,8 @@ impl<'a> Writer<'a> {
             self.raw(bytes)?;
         }
 
-        // Section 1: TYPES
         self.write_types()?;
 
-        // Section 2: LAYOUTS
         let layouts = &f.types.layouts;
         self.count(layouts.len(), MO_LIMIT_LAYOUTS)?;
         for layout in layouts {
@@ -303,10 +297,8 @@ impl<'a> Writer<'a> {
             self.indices(&layout.fields, MO_LIMIT_FIELDS)?;
         }
 
-        // Section 3: CONSTANTS
         self.write_constants()?;
 
-        // Section 4: GLOBALS
         self.count(f.globals.len(), MO_LIMIT_GLOBALS)?;
         for g in &f.globals {
             self.word(g.ty)?;
@@ -314,10 +306,8 @@ impl<'a> Writer<'a> {
             self.word(g.module)?;
         }
 
-        // Section 5: INIT
         self.indices(&f.init, MO_LIMIT_INITS)?;
 
-        // Section 6: FUNCTIONS
         self.count(f.functions.len(), MO_LIMIT_FUNCTIONS)?;
         for (i, func) in f.functions.iter().enumerate() {
             self.function = Some(i as u32);
@@ -337,7 +327,6 @@ impl<'a> Writer<'a> {
         }
         self.function = None;
 
-        // Section 7: MODULES
         self.count(f.modules.len(), MO_LIMIT_MODULES)?;
         for m in &f.modules {
             self.word(m.name)?;
@@ -350,14 +339,12 @@ impl<'a> Writer<'a> {
             self.indices(&m.globals, MO_LIMIT_MODULE_NAMES)?;
         }
 
-        // Section 8: FILES
         self.count(f.files.len(), MO_LIMIT_FILES)?;
         for path in &f.files {
             self.count(path.len(), MO_LIMIT_STRING_SIZE)?;
             self.raw(path)?;
         }
 
-        // Section 9: DEBUG
         self.count(f.debug.len(), MO_LIMIT_FUNCTIONS)?;
         for (i, d) in f.debug.iter().enumerate() {
             self.function = if i < f.functions.len() {
@@ -395,7 +382,6 @@ impl<'a> Writer<'a> {
         }
         self.function = None;
 
-        // Section 10: SERVICES (present iff non-empty)
         if !f.services.is_empty() {
             self.count(f.services.len(), MO_LIMIT_SERVICES)?;
             for s in &f.services {
@@ -453,8 +439,6 @@ impl<'a> Writer<'a> {
     }
 }
 
-/// Encodes `file` to `.bc` v0.4 bytes and structurally validates the encoded bytes
-/// via [`read::decode`] (matching `mo_bytecode_encode` in `src/bytecode/write.c`).
 pub fn encode(file: &BytecodeFile) -> Result<Vec<u8>, WriteError> {
     let bytes = Writer::new(file).finish()?;
     if let Err(err) = read::decode(&bytes) {
@@ -467,8 +451,6 @@ pub fn encode(file: &BytecodeFile) -> Result<Vec<u8>, WriteError> {
     Ok(bytes)
 }
 
-/// Encodes `file` to `.bc` v0.4 bytes and runs full section-9 verification
-/// (matching `mo_bytecode_write` in `src/bytecode/write.c`).
 pub fn write(file: &BytecodeFile) -> Result<Vec<u8>, WriteError> {
     let bytes = Writer::new(file).finish()?;
     let decoded = read::decode(&bytes).map_err(|err| WriteError {

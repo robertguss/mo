@@ -1,12 +1,3 @@
-//! Whole-program module loader (`src/check/load.c` parity).
-//!
-//! Derives the module root from the entry path and its `module` header, discovers
-//! standard-library modules (from disk or the compiled-in embedded library) honoring the
-//! lazy `on_use` table, parses upward `mo.toml` manifests and path dependencies, enforces
-//! symlink-under-root confinement and nonblocking regular-file reads, walks the module graph
-//! with an explicit stack (refusing cycles with every edge labeled), and parses full module
-//! syntax trees only after the complete graph succeeds.
-
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
@@ -43,9 +34,7 @@ use crate::packages::{
 };
 use crate::types::{capability_allowed, is_capability_name};
 
-/// Library modules loaded lazily only when a `use` line (or implicit `api`/`Sqlite`/`Network` mention)
-/// requests them (`src/check/load.c:on_use`).
-pub const ON_USE_LIBRARY_MODULES: [&str; 25] = [
+pub const ON_USE_LIBRARY_MODULES: [&str; 24] = [
     "Api",
     "BTreeMap",
     "Base64",
@@ -55,7 +44,6 @@ pub const ON_USE_LIBRARY_MODULES: [&str; 25] = [
     "Crypto",
     "Csv",
     "Date",
-    "Display",
     "Http",
     "Json",
     "Ndjson",
@@ -94,15 +82,10 @@ fn file_loaded_on_use(relative: &str) -> bool {
     false
 }
 
-/// How the loader locates standard-library modules.
 #[derive(Debug, Clone)]
 pub enum LibraryMode {
-    /// Library-free mode (equivalent to C `library = NULL, embedded = NULL`).
     None,
-    /// Load standard-library modules from a directory on disk (`--library DIR`).
     Directory(PathBuf),
-    /// Load standard-library modules from an embedded table, optionally recognizing
-    /// entry files inside `entry_root` as library module 0.
     Embedded {
         library: &'static EmbeddedLibrary,
         entry_root: Option<PathBuf>,
@@ -110,7 +93,6 @@ pub enum LibraryMode {
 }
 
 impl LibraryMode {
-    /// Default CLI mode: embedded standard library plus on-disk `lib/` recognition when present.
     #[must_use]
     pub fn default_embedded() -> Self {
         Self::Embedded {
@@ -120,13 +102,10 @@ impl LibraryMode {
     }
 }
 
-/// Options controlling [`load_program`].
 #[derive(Debug, Clone)]
 pub struct LoadOptions {
     pub library: LibraryMode,
-    /// When `true`, synthesize empty `UpgradeOld` / `UpgradeOld.*` modules during bundle discovery.
     pub upgrade: bool,
-    /// Shared syntax arena byte budget across all headers and parsed modules (`E1054`).
     pub syntax_arena_limit: usize,
 }
 
@@ -140,7 +119,6 @@ impl Default for LoadOptions {
     }
 }
 
-/// Declared dependency edge stored on [`LoadedPackage`] for source-bundle reconstruction.
 #[derive(Debug, Clone)]
 pub struct LoadedPackageDep {
     pub key: String,
@@ -148,7 +126,6 @@ pub struct LoadedPackageDep {
     pub allow: Option<Vec<String>>,
 }
 
-/// Resolved package metadata stored on [`ModuleSet`] (`0` = root package, `1..` = dependencies).
 #[derive(Debug, Clone)]
 pub struct LoadedPackage {
     pub name: Option<String>,
@@ -160,28 +137,21 @@ pub struct LoadedPackage {
     pub deps: Vec<LoadedPackageDep>,
 }
 
-/// Snapshot returned by [`collect_mvs_snapshot`] for `mo deps` resolution.
 #[derive(Debug, Clone)]
 pub struct MvsSnapshot {
     pub lock_root: Option<PathBuf>,
     pub requirements: Vec<GitDependency>,
-    /// Incompatible streams seen in this snapshot, which may include superseded manifests.
     pub incompatible_git: Option<String>,
 }
 
-/// One loaded module inside a [`ModuleSet`].
 #[derive(Debug, Clone)]
 pub struct LoadedModule {
     pub id: ModuleId,
-    /// Canonical program-wide `CapCase` dotted module name (`"Main"`, `"PkgA.Utils"`, `"Arvo.Session"`).
     pub name: String,
-    /// Unprefixed module header name inside its owning package (`"Utils"`, `"Session"`).
     pub local_name: String,
     pub file: u32,
     pub library: bool,
-    /// Owning package index (`None` for stdlib, `Some(0)` for entry project, `Some(1..)` for deps).
     pub package: Option<usize>,
-    /// Target module index for each `use` line in header order.
     pub uses: Vec<ModuleId>,
     pub syntax: Arc<ModuleSyntax>,
 }
@@ -193,22 +163,14 @@ impl LoadedModule {
     }
 }
 
-/// Complete, cycle-free, fully parsed module graph (`struct mo_module_set`).
 #[derive(Debug, Clone)]
 pub struct ModuleSet {
-    /// Derived module root prefix (empty `""` or ending with `'/'`), UTF-8 lossy view.
     pub root: String,
-    /// Exact OS byte representation of the derived module root prefix.
     pub root_bytes: Vec<u8>,
-    /// Entry module at index 0, followed by library modules and discovered uses.
     pub modules: Vec<LoadedModule>,
-    /// Dependency-first topological ordering (dependencies before their users).
     pub order: Vec<ModuleId>,
-    /// Manifest (`mo.toml`) paths loaded during discovery.
     pub manifests: Vec<String>,
-    /// Resolved package graph (`0` = root package, `1..` = dependencies).
     pub packages: Vec<LoadedPackage>,
-    /// Remaining shared checking arena byte budget after syntax loading (`MO_CLI_CHECK_SIZE`).
     pub arena_remaining: usize,
 }
 
@@ -294,9 +256,9 @@ struct PendingModule {
     header: ParsedHeader,
     file: u32,
     library: bool,
-    pkg: Option<usize>, // None = library, Some(0) = entry project, Some(1..) = dep index + 1
+    pkg: Option<usize>,
     uses: Vec<ModuleId>,
-    state: u8, // 0 = unvisited, 1 = visiting, 2 = visited
+    state: u8,
 }
 
 #[derive(Default)]
@@ -352,7 +314,7 @@ struct Loader<'s, 'd> {
     precomputed_ceilings: Option<Vec<Option<Vec<String>>>>,
     upgrade: bool,
     arena_remaining: usize,
-    overlay: &'s [(Vec<u8>, Vec<u8>)],
+    overlay: Vec<(Vec<u8>, &'s [u8])>,
     syntax_cache: Option<&'s mut SyntaxCache>,
     #[cfg(test)]
     library_entries_limit: u64,
@@ -402,7 +364,7 @@ impl<'s, 'd> Loader<'s, 'd> {
             precomputed_ceilings: None,
             upgrade,
             arena_remaining: arena_limit,
-            overlay: &[],
+            overlay: Vec::new(),
             syntax_cache: None,
             #[cfg(test)]
             library_entries_limit: MO_LIMIT_LIBRARY_ENTRIES,
@@ -818,12 +780,15 @@ impl<'s, 'd> Loader<'s, 'd> {
                 return None;
             }
         }
-        let unsaved = canonicalize_path(&bytes_to_path(file_path)).and_then(|real| {
-            self.overlay
-                .iter()
-                .find(|(path, _)| *path == real)
-                .map(|(_, text)| text.clone())
-        });
+        let unsaved = (!self.overlay.is_empty())
+            .then(|| canonicalize_path(&bytes_to_path(file_path)))
+            .flatten()
+            .and_then(|real| {
+                self.overlay
+                    .iter()
+                    .find(|(path, _)| *path == real)
+                    .map(|(_, text)| text.to_vec())
+            });
         let read = match unsaved {
             Some(text) => self.sources.add_bytes(file_path.to_vec(), text),
             None => read_regular_file_into_sources(self.sources, file_path),
@@ -2194,7 +2159,6 @@ impl<'s, 'd> Loader<'s, 'd> {
 
         let mut resolved_slots: Vec<Option<usize>> = vec![None; parsed.deps.len()];
         if declarer == 0 {
-            // Load root path package identities before descending into any of their dependencies.
             self.deferring_root_paths = true;
             for (slot, dep) in parsed.deps.iter().enumerate() {
                 if !matches!(dep.source, DepSource::Path(_)) {
@@ -2441,7 +2405,6 @@ impl<'s, 'd> Loader<'s, 'd> {
             return None;
         }
 
-        // 1. Hot-upgrade synthetic `UpgradeOld.*` modules in root package.
         if self.upgrade && name.starts_with("UpgradeOld.") {
             if let Some(t) = self.find_in_pkg(Some(mod_pkg), name) {
                 return Some(t);
@@ -2460,7 +2423,6 @@ impl<'s, 'd> Loader<'s, 'd> {
             return self.index_module_pkg(file, Some(name), use_path_span, false, Some(0));
         }
 
-        // 2. Embedded / disk standard library.
         if let Some(t) = self.find_stdlib(name) {
             return Some(t);
         }
@@ -2487,7 +2449,6 @@ impl<'s, 'd> Loader<'s, 'd> {
             return None;
         };
 
-        // 3. Intra-package lookup (`mod_pkg`).
         if let Some(t) = self.find_in_pkg(Some(mod_pkg), name) {
             return Some(t);
         }
@@ -2504,7 +2465,6 @@ impl<'s, 'd> Loader<'s, 'd> {
             );
         }
 
-        // 4. Direct declared `[dependencies]` of `mod_pkg`.
         let (seg1, rest_opt) = match name.split_once('.') {
             Some((a, b)) => (a, Some(b)),
             None => (name, None),
@@ -2654,7 +2614,6 @@ impl<'s, 'd> Loader<'s, 'd> {
             }
         }
 
-        // 5. Diagnose undeclared transitive imports before falling through to a missing file.
         for p in 1..=self.deps.len() {
             if direct.contains(&p) || p == mod_pkg {
                 continue;
@@ -2713,7 +2672,6 @@ impl<'s, 'd> Loader<'s, 'd> {
             }
         }
 
-        // 6. Closed in-memory `SourceMap` without disk/virtual files.
         if self.memory_only && !self.virtual_bundle {
             self.source_error(
                 SourceError::Unreadable("missing in-memory module".to_string()),
@@ -2723,7 +2681,6 @@ impl<'s, 'd> Loader<'s, 'd> {
             return None;
         }
 
-        // 7. Standard missing-module diagnostic under the importing module's root.
         let (miss_slash, miss_real) = if mod_pkg == 0 {
             (self.root.clone(), self.real_root.clone())
         } else {
@@ -3096,8 +3053,6 @@ impl<'s, 'd> Loader<'s, 'd> {
 
     fn assign_canonical_names(&mut self) {
         if self.precomputed_ceilings.is_none() {
-            // Use a shortest, lexicographically first path of dependency keys
-            // from the root. Source edits and lock refreshes do not rename it.
             let mut identities = vec![[0u8; 32]; self.deps.len() + 1];
             let mut seen = vec![false; identities.len()];
             seen[0] = true;
@@ -3417,11 +3372,6 @@ impl<'s, 'd> Loader<'s, 'd> {
     }
 }
 
-/// Loads the entry module and all transitive dependencies according to `options`
-/// (`src/check/load.c:mo_load_program_with_library`).
-///
-/// `sources` should be empty when calling this function. On failure returns `None`
-/// while retaining sorted diagnostics in `diags` and any loaded files in `sources`.
 #[must_use]
 pub fn load_program(
     sources: &mut SourceMap,
@@ -3432,7 +3382,6 @@ pub fn load_program(
     load_program_bytes(sources, entry.as_bytes(), options, diags)
 }
 
-/// Loads the entry module from an OS [`Path`], preserving arbitrary non-UTF-8 path bytes on Unix.
 #[must_use]
 pub fn load_program_path(
     sources: &mut SourceMap,
@@ -3444,7 +3393,6 @@ pub fn load_program_path(
     load_program_bytes(sources, &bytes, options, diags)
 }
 
-/// Loads the entry module from raw OS path bytes, preserving non-UTF-8 path bytes on Unix.
 #[must_use]
 pub fn load_program_bytes(
     sources: &mut SourceMap,
@@ -3466,8 +3414,6 @@ pub fn load_program_overlay(
     load_program_with_manifest_observer(sources, entry, options, overlay, diags, None)
 }
 
-/// Observes each disk manifest before reading it and again with the bytes the loader used.
-/// Failed loads still notify the observer for the manifests attempted.
 #[must_use]
 pub fn load_program_with_manifest_observer<'a>(
     sources: &'a mut SourceMap,
@@ -3513,7 +3459,12 @@ fn load_program_inner<'a>(
         options.upgrade,
         options.syntax_arena_limit,
     );
-    loader.overlay = overlay;
+    loader.overlay = overlay
+        .iter()
+        .filter_map(|(path, text)| {
+            canonicalize_path(&bytes_to_path(path)).map(|path| (path, text.as_slice()))
+        })
+        .collect();
     loader.observe_manifest = observer;
     loader.syntax_cache = cache;
     let result = load_entry(&mut loader, entry, options);
@@ -3729,8 +3680,6 @@ pub(crate) fn load_bundle_with_library_entry_limit(
     set
 }
 
-/// Loads an in-memory set of non-library modules already added to `sources`,
-/// then attaches the standard library from `options.library` (`src/check/load.c:mo_load_bundle_with_library`).
 #[must_use]
 pub fn load_bundle_with_library(
     sources: &mut SourceMap,
@@ -3740,8 +3689,6 @@ pub fn load_bundle_with_library(
     load_bundle_with_template(sources, None, options, diags)
 }
 
-/// Loads an in-memory bundle, preserving multi-package manifests (`virtual_bundle`) when `mo.toml`
-/// is present in `sources`, or cloning package boundaries from `template` when mutating/rechecking.
 #[must_use]
 pub fn load_bundle_with_template(
     sources: &mut SourceMap,
@@ -3958,8 +3905,6 @@ pub fn load_bundle_with_template(
     set
 }
 
-/// Loads a closed in-memory set of sources already added to `sources`
-/// (`src/check/load.c:mo_load_program_sources`).
 #[must_use]
 pub fn load_program_sources(
     sources: &mut SourceMap,
@@ -3969,7 +3914,6 @@ pub fn load_program_sources(
     load_program_sources_impl(sources, None, library_flags, diags)
 }
 
-/// Loads a closed in-memory set of sources preserving package namespaces and ceilings from `template`.
 #[must_use]
 pub fn load_program_sources_preserving_packages(
     sources: &mut SourceMap,

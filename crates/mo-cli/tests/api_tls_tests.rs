@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 #![cfg(unix)]
 
+mod support;
+
 use std::error::Error;
 use std::fs;
 use std::io::{Read, Write};
@@ -40,8 +42,7 @@ struct Server(Child);
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = support::stop_server(&mut self.0);
     }
 }
 

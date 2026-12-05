@@ -1,7 +1,0 @@
-error E0099: standalone service blocks have been retired  tests/errors/e0099/main.mo:2:1
-
-  2 | service
-    | ^^^^^^^
-
-Declare a durable actor Name ... end and expose it through an api block with mcp "/mcp" (reference 11.6, 11.7).
-

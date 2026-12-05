@@ -1,7 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Unit tests for `mo-upgrade`: offline verdict classification, rehearsal refusals, and structural diffing.
-
 use std::path::Path;
 
 use mo_service::history::FailureSignature;
@@ -94,7 +92,6 @@ fn replay_and_fix_verdict_classification() {
         Verdict::Refused
     );
 
-    // Work signatures compare solely by limit_value (matching `src/base/verdict.c`).
     let work_a = FailureSignature {
         class: 1,
         reason: "work limit".to_string(),
@@ -203,7 +200,6 @@ fn ambiguous_retained_program_returns_e1431() {
     std::fs::create_dir_all(&tmp).expect("create temp dir");
     let db_path = tmp.join("service.sqlite");
 
-    // Two distinct source bundles sharing the same `(image, build, schema)` key.
     let (bundle1, source1) = write_bundle(
         "main.mo",
         &[BundleFile {

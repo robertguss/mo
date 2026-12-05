@@ -4,6 +4,7 @@
 Run from any directory: python3 ci/check_lib.py MO
 """
 
+import argparse
 import pathlib
 import subprocess
 import sys
@@ -12,9 +13,12 @@ root = pathlib.Path(__file__).resolve().parent.parent
 
 
 def main(argv):
-    if len(argv) != 1:
-        raise SystemExit("usage: check_lib.py MO")
-    binary = str(pathlib.Path(argv[0]).resolve())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("executable")
+    parser.add_argument("--seconds", type=int)
+    args = parser.parse_args(argv)
+    binary = str(pathlib.Path(args.executable).resolve())
+    budget = [] if args.seconds is None else ["--seconds", str(args.seconds)]
     sources = sorted((root / "lib").rglob("*.mo")) + sorted(
         path for src in (root / "packages").glob("*/src") for path in src.rglob("*.mo")
     )
@@ -25,7 +29,7 @@ def main(argv):
         path = str(source.relative_to(root))
         print(f"==> mo test {path}", flush=True)
         try:
-            result = subprocess.run([binary, "test", path], cwd=root, timeout=240)
+            result = subprocess.run([binary, "test", path, *budget], cwd=root, timeout=240)
         except subprocess.TimeoutExpired:
             print(f"{path}: mo test timed out after 240 s", file=sys.stderr)
             failed.append(path)

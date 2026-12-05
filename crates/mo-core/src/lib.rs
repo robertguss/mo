@@ -1,9 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Mo Core intermediate representation, lossless `.core` v0.13 S-expression
-//! codec (all 16 document kinds), compiler metadata validator, and bidirectional
-//! Core typechecker matching `formal/MoCore` and `src/core/{text,metadata,check}.c`.
-
 pub mod check;
 pub mod codec;
 pub mod ir;

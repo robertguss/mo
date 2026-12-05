@@ -447,3 +447,70 @@ fn tuple(
         .expect("time zone tuple layout");
     heap.construct(types, layout, fields)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Posix, Rule, Zone};
+
+    #[test]
+    fn posix_rules_apply_leap_days_and_the_declared_time_basis() -> Result<(), &'static str> {
+        let cases = [
+            ("59/0w", 1_709_157_600),
+            ("J60/0s", 1_709_247_600),
+            ("M3.5.0/1u", 1_711_846_800),
+            ("M3.5.0/1g", 1_711_846_800),
+            ("M3.5.0/1z", 1_711_846_800),
+        ];
+        for (source, utc) in cases {
+            let rule = Rule::parse(source).ok_or("valid POSIX transition rule was refused")?;
+            assert_eq!(rule.instant(2024, 3600, 7200), utc, "{source}");
+        }
+        for invalid in [
+            "M13.1.0",
+            "M3.0.0",
+            "M3.5.7",
+            "J0",
+            "J366",
+            "366",
+            "M3.5.0/1x",
+        ] {
+            assert!(Rule::parse(invalid).is_none(), "{invalid}");
+        }
+        let fixed = Posix::parse("<+0545>-5:45").ok_or("fixed fractional offset was refused")?;
+        let offset = fixed.at(4_102_444_800).ok_or("fixed offset unavailable")?;
+        assert_eq!(
+            (offset.seconds, offset.dst, offset.abbreviation),
+            (20_700, false, "+0545")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn lord_howe_resolves_future_half_hour_gaps_and_folds() -> Result<(), &'static str> {
+        let (_, data) = jiff_tzdb::get("Australia/Lord_Howe").ok_or("zone unavailable")?;
+        let zone = Zone::parse(data).ok_or("zone data was refused")?;
+        let january = zone.at(4_102_444_800).ok_or("January offset unavailable")?;
+        let july = zone.at(4_118_083_200).ok_or("July offset unavailable")?;
+        assert_eq!(
+            (january.seconds, january.dst, january.abbreviation),
+            (39_600, true, "+11")
+        );
+        assert_eq!(
+            (july.seconds, july.dst, july.abbreviation),
+            (37_800, false, "+1030")
+        );
+
+        let autumn_fold_us = 4_110_486_300_000_000;
+        assert_eq!(
+            zone.resolve(autumn_fold_us),
+            Some((1, 4_110_446_700_000_000, 4_110_448_500_000_000))
+        );
+        let spring_gap_us = 4_126_212_900_000_000;
+        let transition_us = 4_126_174_200_000_000;
+        assert_eq!(
+            zone.resolve(spring_gap_us),
+            Some((2, transition_us - 1, transition_us))
+        );
+        Ok(())
+    }
+}

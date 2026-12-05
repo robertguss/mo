@@ -1,5 +1,3 @@
-//! Time-travel debugging sessions over `.motrace` flight recordings (`mo rewind`).
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -73,7 +71,6 @@ fn kind_text(kind: TraceKind) -> &'static str {
     match kind {
         TraceKind::Main => "main",
         TraceKind::ApiRequest => "api-request",
-        TraceKind::DisplaySession => "display-session",
         TraceKind::TestFailure => "test-failure",
     }
 }
@@ -222,9 +219,6 @@ impl RewindSession {
                     let args =
                         crate::trace_replay::test_args(&mut process, &self.image, &self.trace)?;
                     RewindEntry::Call(self.trace.entry_fn, args)
-                }
-                TraceKind::DisplaySession => {
-                    return Err("display session rewind is unavailable".to_string());
                 }
             }
         };

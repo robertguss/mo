@@ -1,8 +1,3 @@
-//! Built-in ability proofs (`Equal`, `Hash`, `Order`, `Text`, `Number`, `Json`),
-//! customizer binding (`compare`, `to_text`, `to_json`, `from_json`), collection key
-//! constraints, and signature-level ability checks
-//! (`src/check/abilities.c` + `src/check/program.c:360-402` parity).
-
 use std::collections::HashMap;
 
 use mo_base::{DiagBag, Diagnostic, Span};
@@ -21,7 +16,6 @@ use crate::types::{
     SourceTypeKind, TypeOwner, builtin_case_by_key, builtin_case_by_type, is_capability_name,
 };
 
-/// The six built-in surface abilities (`enum mo_source_ability`).
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SourceAbility {
@@ -79,14 +73,12 @@ impl SourceAbility {
     }
 }
 
-/// Reference to either a built-in or user-defined ability in a `where` constraint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AbilityRef {
     Builtin(SourceAbility),
     User(SymRef),
 }
 
-/// Ability requirements collected for one type-parameter declaration slot.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct ParamConstraints {
     pub builtins: u8,
@@ -131,7 +123,6 @@ impl ParamConstraints {
     }
 }
 
-/// How an ability proof is realized (`enum mo_ability_implementation_kind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AbilityImplementationKind {
     Native,
@@ -140,14 +131,12 @@ pub enum AbilityImplementationKind {
     Parameter,
 }
 
-/// Binding of one generic type parameter to its concrete type argument (`struct mo_type_argument`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TypeArgument {
     pub parameter: TypeId,
     pub ty: TypeId,
 }
 
-/// Conformance proof for one method of a static user-defined ability.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UserAbilityMethodProof {
     pub function: SymRef,
@@ -156,9 +145,6 @@ pub struct UserAbilityMethodProof {
     pub part_parameters: Vec<TypeId>,
 }
 
-/// One arena-allocated ability proof node (`struct mo_ability_implementation`).
-///
-/// Recursive nominal proofs form a shared cyclic graph addressed by [`ProofId`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AbilityImplementation {
     pub ability: SourceAbility,
@@ -190,7 +176,6 @@ impl AbilityImplementation {
     }
 }
 
-/// Arena storing [`AbilityImplementation`] proof graph nodes.
 #[derive(Debug, Clone, Default)]
 pub struct AbilityArena {
     proofs: Vec<AbilityImplementation>,
@@ -270,7 +255,6 @@ impl AbilityArena {
     }
 }
 
-/// Diagnostic payload produced when an ability proof or constraint check fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AbilityFailure {
     pub code: ErrorCode,
@@ -284,7 +268,6 @@ struct CacheEntry {
     constraints: bool,
 }
 
-/// Reusable ability-proof cache shared across calls using the same [`AbilityArena`].
 #[derive(Debug, Clone, Default)]
 pub struct AbilityCache {
     entries: HashMap<TypeId, CacheEntry>,
@@ -380,10 +363,6 @@ enum ProveFrame {
     },
 }
 
-/// Stateful ability prover and constraint checker (`struct mo_ability_context`).
-///
-/// Emits no diagnostics directly; failures are recorded in [`Self::error`] so the caller
-/// controls source spans and diagnostic ordering.
 pub struct AbilityContext<'a> {
     pub arena: AbilityArena,
     pub interfaces: &'a ModuleInterfaces,
@@ -427,13 +406,11 @@ impl<'a> AbilityContext<'a> {
         }
     }
 
-    /// Extracts the arena, cache, work counter, and any failure from this context.
     #[must_use]
     pub fn into_parts(self) -> (AbilityArena, AbilityCache, u32, Option<AbilityFailure>) {
         (self.arena, self.cache, self.work, self.error)
     }
 
-    /// Formats `ty_id` into a bounded preview string (`<= 512` bytes), respecting depth/work limits.
     #[must_use]
     pub fn preview_type_string(&mut self, ty_id: TypeId) -> Option<String> {
         let mut preview = TypePreview::new();
@@ -443,8 +420,6 @@ impl<'a> AbilityContext<'a> {
         Some(preview.text)
     }
 
-    /// Discards cached proofs and any recorded error so provisional cyclic edges from a failed
-    /// proof cannot leak into later declarations (`program.c:99-104`).
     pub fn reset_cache(&mut self) {
         self.cache.clear();
         self.error = None;
@@ -934,10 +909,8 @@ impl<'a> AbilityContext<'a> {
             return None;
         }
 
-        // Publish before descending: recursive nominal proofs form a shared graph.
         self.cache.entries.entry(ty_id).or_default().proofs[ability.index()] = Some(proof_id);
 
-        // Json.Json and Json.JsonNumber have native Json ability.
         if ability == SourceAbility::Json {
             let ty = self.signatures.types.get(ty_id);
             if ty.owner.as_source().is_some()
@@ -1193,8 +1166,6 @@ impl<'a> AbilityContext<'a> {
                                 let before_len = stack.len();
                                 let sub_id =
                                     self.start_prove(sub_ty, sub_ab, sub_depth, &mut stack)?;
-                                // Reorder: push Collect underneath newly pushed child work so
-                                // child work completes before the next sibling is started.
                                 let child_frames: Vec<ProveFrame> =
                                     stack.drain(before_len..).collect();
                                 match &mut target {
@@ -1278,7 +1249,6 @@ impl<'a> AbilityContext<'a> {
         Some(root_proof)
     }
 
-    /// Proves that `ty` satisfies builtin `ability` (`mo_prove_ability`).
     #[must_use]
     pub fn prove_ability(&mut self, ty: TypeId, ability: SourceAbility) -> Option<ProofId> {
         self.prove_inner(ty, ability, 0)
@@ -1701,7 +1671,6 @@ impl<'a> AbilityContext<'a> {
         Some(proof_id)
     }
 
-    /// Proves that `ty` satisfies user-defined ability `ability_sym`.
     #[must_use]
     pub fn prove_user_ability(&mut self, ty: TypeId, ability_sym: SymRef) -> Option<ProofId> {
         self.prove_user_inner(ty, ability_sym, 0)
@@ -1775,8 +1744,6 @@ impl<'a> AbilityContext<'a> {
         true
     }
 
-    /// Checks all collection-key (`Map`/`Set` `Hash`) and nominal key-parameter constraints
-    /// reachable from `ty` (`mo_check_type_abilities`).
     #[must_use]
     pub fn check_type_abilities(&mut self, ty: TypeId) -> bool {
         self.check_constraints(ty, 0)
@@ -1817,8 +1784,6 @@ impl TypePreview {
     }
 }
 
-/// Converts a PascalCase enum case name to its `snake_case` JSON tag
-/// (`src/check/abilities.c:snake_case_name`).
 #[must_use]
 pub fn snake_case_name(name: &str) -> String {
     let bytes = name.as_bytes();
@@ -1870,10 +1835,6 @@ fn check_type_ability_at(
     kept && !resource_failed(diags)
 }
 
-/// Runs signature-level ability checks over every function signature and data/field signature
-/// (`src/check/program.c:360-402`), updating invalid functions and customizers in place.
-///
-/// Returns `false` if a resource limit or diagnostic cap stopped checking early.
 #[must_use]
 pub fn check_signature_abilities(
     set: &ModuleSet,
@@ -1927,7 +1888,6 @@ pub fn check_signature_abilities(
         }
     }
 
-    // Filter customizers whose function signatures failed signature-level ability checks.
     let kept_customizers: Vec<FuncSigId> = abilities
         .signatures
         .customizers

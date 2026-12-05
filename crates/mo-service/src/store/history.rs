@@ -1,5 +1,3 @@
-//! Offline stopped-folder history reader and journal recovery (`src/host/store-history.c` parity).
-
 use std::path::Path;
 
 use mo_bytecode::{FNV_OFFSET, fnv1a};
@@ -22,112 +20,65 @@ use super::{
     map_sqlite_error, read_actor_owner_conn, read_user_version, release_store_slot, table_state,
 };
 
-/// Offline folder inspection status (`enum mo_store_folder`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FolderStatus {
-    /// Folder was read cleanly.
     Ok,
-    /// `service.sqlite` does not exist.
     Missing,
-    /// Another process (e.g. live `mo serve`) holds the database lock.
     Owned,
-    /// An unfinished write left a hot rollback journal; `--recover` is required.
     Recovery,
-    /// File permissions forbid reading.
     Unreadable,
-    /// File is not a valid service store or failed integrity checks.
     Damaged,
-    /// Transient filesystem/SQLite I/O error.
     Io,
-    /// Memory budget refused.
     Memory,
-    /// Too many open stores.
     Handles,
 }
 
-/// One log record's metadata in [`StoreHistory`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryEntry {
-    /// Sequence number.
     pub sequence: u64,
-    /// Arrival timestamp in microseconds since epoch.
     pub arrival: i64,
-    /// Handler or timer index.
     pub handler: u32,
-    /// `true` for timer ticks.
     pub timer: bool,
-    /// Encoded argument byte lengths.
     pub argument_bytes: Vec<u32>,
 }
 
-/// One failure record summary in [`StoreHistory`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryFailure {
-    /// Failure id.
     pub id: u64,
-    /// Failure kind label.
     pub kind: String,
-    /// Whether this was the first failure of its kind.
     pub first: bool,
-    /// Whether the failure's state frame header & checksum validated.
     pub state_valid: bool,
-    /// State payload byte length.
     pub state_bytes: usize,
-    /// Decoded failure message record.
     pub message: StoreRecord,
 }
 
-/// One upgrade history row in [`StoreHistory`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryUpgrade {
-    /// Upgrade ordinal.
     pub ordinal: u64,
-    /// Service head sequence when upgraded.
     pub head: u64,
-    /// Previous source digest (all-zero for legacy adoption).
     pub old_source: [u8; 32],
-    /// New source digest.
     pub new_source: [u8; 32],
-    /// Whether the previous program is retained in `previous_programs`.
     pub program_retained: bool,
 }
 
-/// Complete offline snapshot of a stopped service store (`struct mo_store_history`).
 #[derive(Debug, Clone)]
 pub struct StoreHistory {
-    /// Active recorded program, if present.
     pub program: Option<StoredProgram>,
-    /// Retained previous program identities (bundle/context empty).
     pub previous_programs: Vec<StoredProgram>,
-    /// Recorded upgrades in ascending ordinal order.
     pub upgrades: Vec<HistoryUpgrade>,
-    /// Total upgrade count.
     pub upgrade_count: u64,
-    /// Whether the upgrade list was truncated.
     pub upgrades_truncated: bool,
-    /// `true` when `--recover` rolled back a hot journal.
     pub recovered: bool,
-    /// `true` if `failure` and `failure_state` tables exist.
     pub failure_tables: bool,
-    /// Authoritative state snapshot (`bytes` may be empty if omitted due to `MO_LIMIT_HISTORY_BYTES`).
     pub snapshot: Option<StoreRecord>,
-    /// Whether the snapshot bytes were copied (vs. omitted for budget).
     pub snapshot_copied: bool,
-    /// Last committed head sequence.
     pub head: u64,
-    /// First damaged log sequence, if any (`0` otherwise).
     pub damaged_sequence: u64,
-    /// Retained log entry metadata.
     pub entries: Vec<HistoryEntry>,
-    /// Total log row count.
     pub log_count: u32,
-    /// Retained failure summaries.
     pub failures: Vec<HistoryFailure>,
-    /// Total failure row count.
     pub failure_total: u32,
-    /// Bytes retained within `MO_LIMIT_HISTORY_BYTES`.
     pub retained_bytes: u64,
-    /// Bytes not retained due to `MO_LIMIT_HISTORY_BYTES`.
     pub left_bytes: u64,
 }
 
@@ -204,7 +155,6 @@ fn open_offline(path: &Path, recover: bool) -> Result<(Connection, bool), Folder
              PRAGMA cache_size=-{MO_LIMIT_STORE_CACHE_KIB}; BEGIN"
         ))
         .map_err(|e| classify_sqlite_folder(&e, path))?;
-        // Trigger schema read to detect hot rollback journals or exclusive locks.
         match conn.query_row("SELECT count(*) FROM sqlite_schema", [], |r| {
             r.get::<_, i64>(0)
         }) {
@@ -212,8 +162,6 @@ fn open_offline(path: &Path, recover: bool) -> Result<(Connection, bool), Folder
             Err(e) => {
                 let _ = conn.execute_batch("ROLLBACK");
                 if let rusqlite::Error::SqliteFailure(ffi, _) = &e {
-                    // SQLite returns SQLITE_READONLY (8) or SQLITE_READONLY_RECOVERY (264)
-                    // when a hot rollback journal prevents a read-only open.
                     if ffi.code == SqliteCode::ReadOnly {
                         return Err(FolderStatus::Recovery);
                     }
@@ -256,7 +204,6 @@ fn open_offline(path: &Path, recover: bool) -> Result<(Connection, bool), Folder
                 release_store_slot();
                 return Err(classify_sqlite_folder(&e, path));
             }
-            // Rolling back a hot journal happens on the first read/write transaction.
             if let Err(e) = conn.execute_batch("COMMIT; BEGIN") {
                 let _ = conn.execute_batch("ROLLBACK");
                 release_store_slot();
@@ -295,14 +242,10 @@ impl Drop for OfflineGuard {
     }
 }
 
-/// Reads only the active recorded program from a stopped store file without modifying it
-/// (`mo_store_program_read_file`).
 pub fn read_program_from_file(path: &Path) -> Result<Option<StoredProgram>, FolderStatus> {
     read_program_from_file_impl(path, false)
 }
 
-/// Reads the active recorded program from a store file, recovering a hot SQLite rollback journal
-/// first when a prior process exited mid-transaction (`mo serve` restart without an entry file).
 pub fn read_program_from_file_recovering(
     path: &Path,
 ) -> Result<Option<StoredProgram>, FolderStatus> {
@@ -329,20 +272,13 @@ pub(crate) fn read_store_identity(
     Ok((owner, program))
 }
 
-/// Result of looking up a retained program by `(image, build, schema)` in a stopped store
-/// (`mo_store_retained_program_read_file`).
 #[derive(Debug, Clone)]
 pub struct RetainedProgramMatch {
-    /// Matching program (if `matches > 0`).
     pub program: Option<StoredProgram>,
-    /// Number of matching rows across `program` and `previous_programs`.
     pub matches: u32,
-    /// `true` if matching rows had differing `source` or `context_digest`.
     pub distinct: bool,
 }
 
-/// Searches `program` and `previous_programs` in a stopped store for rows matching
-/// `(image, build, schema)` without modifying the database (`mo_store_retained_program_read_file`).
 pub fn read_retained_program_from_file(
     path: &Path,
     image: u64,
@@ -403,36 +339,23 @@ pub fn read_retained_program_from_file(
     Ok(result)
 }
 
-/// Offline failure record pair read from a stopped service store (`struct mo_store_history_pair`).
 #[derive(Debug, Clone)]
 pub struct HistoryPair {
-    /// Requested failure id.
     pub id: u64,
-    /// `true` if a hot rollback journal was rolled back via `--recover`.
     pub recovered: bool,
-    /// `true` if `failure` and `failure_state` tables exist in the store.
     pub failure_tables: bool,
-    /// `true` if failure `id` was found.
     pub found: bool,
-    /// Failure kind label (when `found`).
     pub kind: String,
-    /// Whether this was the first failure of its kind (when `found`).
     pub first: bool,
-    /// Pre-call state record (when `found`).
     pub state: Option<StoreRecord>,
-    /// Failure message record (when `found`).
     pub message: Option<StoreRecord>,
-    /// Retained failure ids in ascending order (populated when `!found && failure_tables`).
     pub retained: Vec<u64>,
 }
 
-/// Reads a single failure pair `(state, message)` by `id` from a stopped service store
-/// (`mo_store_history_pair`).
 pub fn read_history_pair(path: &Path, recover: bool, id: u64) -> Result<HistoryPair, FolderStatus> {
     let (conn, recovered) = open_offline(path, recover)?;
     let guard = OfflineGuard { conn };
 
-    // Verify core tables: head, snapshot, log must exist with exact DDL.
     for &(name, ddl) in &CORE_TABLES[..3] {
         match table_state(&guard.conn, name, ddl) {
             (TableState::Same, _) => {}
@@ -500,7 +423,6 @@ pub fn read_history_pair(path: &Path, recover: bool, id: u64) -> Result<HistoryP
         }
     }
 
-    // Not found: collect retained failure ids for diagnostics.
     let limit_sql = format!(
         "SELECT id FROM failure ORDER BY id LIMIT {}",
         MO_LIMIT_FAILURE_RECORDS + 1
@@ -525,8 +447,6 @@ pub fn read_history_pair(path: &Path, recover: bool, id: u64) -> Result<HistoryP
     Ok(out)
 }
 
-/// Streams and validates a `MOST\x01` frame via SQLite incremental blob I/O without loading
-/// the full blob into RAM, returning `(sequence, image, payload_len)` on success.
 fn verify_most_blob_streaming(
     conn: &Connection,
     table: &str,
@@ -574,14 +494,10 @@ fn verify_most_blob_streaming(
     Some((sequence, image, payload_len))
 }
 
-/// Reads a stopped service's full history (`mo_store_history_read`).
-///
-/// On error, returns `(status, recovered, damaged_sequence)`.
 pub fn read_history(path: &Path, recover: bool) -> Result<StoreHistory, (FolderStatus, bool, u64)> {
     let (conn, recovered) = open_offline(path, recover).map_err(|st| (st, false, 0))?;
     let guard = OfflineGuard { conn };
 
-    // Verify core tables: head, snapshot, log must exist with exact DDL.
     for &(name, ddl) in &CORE_TABLES[..3] {
         match table_state(&guard.conn, name, ddl) {
             (TableState::Same, _) => {}
@@ -589,7 +505,6 @@ pub fn read_history(path: &Path, recover: bool) -> Result<StoreHistory, (FolderS
             _ => return Err((FolderStatus::Damaged, recovered, 0)),
         }
     }
-    // Failure tables: both present or both absent.
     let f0 = table_state(&guard.conn, CORE_TABLES[3].0, CORE_TABLES[3].1);
     let f1 = table_state(&guard.conn, CORE_TABLES[4].0, CORE_TABLES[4].1);
     let failure_tables = match (f0.0, f1.0) {
@@ -603,7 +518,6 @@ pub fn read_history(path: &Path, recover: bool) -> Result<StoreHistory, (FolderS
     let version =
         read_user_version(&guard.conn).map_err(|st| (store_to_folder(st), recovered, 0))?;
 
-    // Read head & snapshot.
     let head_row: Option<(i64, i64)> = guard
         .conn
         .query_row("SELECT id, seq FROM head", [], |r| {
@@ -672,7 +586,6 @@ pub fn read_history(path: &Path, recover: bool) -> Result<StoreHistory, (FolderS
         }
     };
 
-    // Walk every log row via streaming blob I/O.
     let mut entries = Vec::new();
     let mut log_count = 0u32;
     if has_snapshot {
@@ -744,7 +657,6 @@ pub fn read_history(path: &Path, recover: bool) -> Result<StoreHistory, (FolderS
         }
     }
 
-    // Read failures if failure tables exist.
     let mut failures = Vec::new();
     let mut failure_total = 0u32;
     if failure_tables {
@@ -830,7 +742,6 @@ pub fn read_history(path: &Path, recover: bool) -> Result<StoreHistory, (FolderS
         }
     }
 
-    // Read program / previous_programs / upgrades if present.
     let program =
         read_active_program_conn(&guard.conn).map_err(|st| (store_to_folder(st), recovered, 0))?;
     let mut previous_programs = Vec::new();

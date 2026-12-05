@@ -1,5 +1,3 @@
-//! `mo rewind FILE.motrace` — time-travel debugging CLI and stdio JSON-RPC 2.0 MCP server.
-
 use std::io::Write;
 
 use mo_service::JsonValue;

@@ -209,7 +209,6 @@ static const struct {
     {"while", WHILE},
     {"api", API},
     {"actor", ACTOR},
-    {"service", SERVICE},
     {"state", SOFT_STATE},
     {"calls", SOFT_CALLS},
     {"every", SOFT_EVERY},

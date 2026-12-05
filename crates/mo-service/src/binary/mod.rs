@@ -1,6 +1,3 @@
-//! Binary codecs and formatting helpers shared across durable storage, exports,
-//! failure diagnostics, source bundles, compile contexts, and upload staging.
-
 pub mod bundle;
 pub mod compile_context;
 pub mod export;
@@ -12,7 +9,6 @@ use std::fmt::Write as _;
 
 use sha2::{Digest, Sha256};
 
-/// Computes the lowercase 64-character hex string of `bytes`.
 #[must_use]
 pub fn hex_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -22,7 +18,6 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// Decodes a lowercase/uppercase hex string of exact byte length `N`.
 #[must_use]
 pub fn hex_decode_exact<const N: usize>(hex: &str) -> Option<[u8; N]> {
     if hex.len() != N * 2 {
@@ -47,7 +42,6 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-/// Computes SHA-256 over a single byte slice.
 #[must_use]
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -58,7 +52,6 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Computes SHA-256 over a sequence of chunks.
 #[must_use]
 pub fn sha256_chunks(chunks: &[&[u8]]) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -71,7 +64,6 @@ pub fn sha256_chunks(chunks: &[&[u8]]) -> [u8; 32] {
     out
 }
 
-/// Appends a JSON-escaped string (with enclosing quotes) to `out`.
 pub fn push_json_string(out: &mut String, s: &str) {
     out.push('"');
     for ch in s.chars() {
@@ -92,7 +84,6 @@ pub fn push_json_string(out: &mut String, s: &str) {
     out.push('"');
 }
 
-/// Sanitizes untrusted text for terminal output, matching `src/tools/render.c:mo_render_terminal_text`.
 #[must_use]
 pub fn sanitize_terminal_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -121,7 +112,6 @@ pub fn sanitize_terminal_text(s: &str) -> String {
     out
 }
 
-/// Reads a little-endian `u32` at `*pos` and advances `*pos` by 4.
 pub fn read_u32_le(bytes: &[u8], pos: &mut usize) -> Option<u32> {
     let end = pos.checked_add(4)?;
     let s = bytes.get(*pos..end)?;
@@ -129,7 +119,6 @@ pub fn read_u32_le(bytes: &[u8], pos: &mut usize) -> Option<u32> {
     Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
-/// Reads a little-endian `u64` at `*pos` and advances `*pos` by 8.
 pub fn read_u64_le(bytes: &[u8], pos: &mut usize) -> Option<u64> {
     let end = pos.checked_add(8)?;
     let s = bytes.get(*pos..end)?;
@@ -139,12 +128,10 @@ pub fn read_u64_le(bytes: &[u8], pos: &mut usize) -> Option<u64> {
     ]))
 }
 
-/// Reads a little-endian `i64` at `*pos` and advances `*pos` by 8.
 pub fn read_i64_le(bytes: &[u8], pos: &mut usize) -> Option<i64> {
     read_u64_le(bytes, pos).map(|v| v as i64)
 }
 
-/// Reads a little-endian `u16` at `*pos` and advances `*pos` by 2.
 pub fn read_u16_le(bytes: &[u8], pos: &mut usize) -> Option<u16> {
     let end = pos.checked_add(2)?;
     let s = bytes.get(*pos..end)?;

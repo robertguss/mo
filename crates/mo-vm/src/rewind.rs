@@ -1,6 +1,3 @@
-//! Time-travel debugging support: step-pause snapshots and structured value inspection
-//! for `mo rewind FILE.motrace`.
-
 use mo_bytecode::TypeKind;
 use mo_bytecode::types::TypeTable;
 use mo_heap::hash::inline_payload_to_value;
@@ -239,7 +236,6 @@ impl ExecCtx<'_, '_, '_> {
     }
 }
 
-/// Builds a finished-state snapshot from a defect (frames and variables it already carries).
 pub fn snapshot_from_defect(
     file: &mo_bytecode::BytecodeFile,
     step: u64,
@@ -415,7 +411,6 @@ fn case_values(types: &TypeTable, ty: u32, val: &Value, tag: u32) -> Result<Vec<
     }
 }
 
-/// Resolves a dotted/indexed path (`a.b.c`, `items.0`, `map.key`) into a structured inspection.
 pub fn inspect_value_path(
     types: &TypeTable,
     ty: u32,

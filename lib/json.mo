@@ -1,4 +1,3 @@
-## JSON as RFC 8259 defines it: reading it into a Json value, and writing one back.
 module Json
 expose Json(..),
 JsonNumber,
@@ -38,12 +37,10 @@ enum Json
   Object(Map(Text, Json))
 end
 
-## A number as it was written. Two are equal when they're written the same.
 struct JsonNumber
   text: Text
 end
 
-## Where reading stopped, counting lines and columns from 1, and why.
 struct JsonError
   line: Int
   column: Int
@@ -59,14 +56,12 @@ enum JsonProblem
   TooDeep
 end
 
-## Why decoding JSON into a typed Mo value stopped.
 enum JsonDecodeError
   NotUtf8
   Syntax(JsonError)
   Mismatch(path: Text, message: Text)
 end
 
-## The decode error as a readable message.
 fn to_text(error: JsonDecodeError) : Text
   case error
     NotUtf8: "JSON input isn't valid UTF-8"
@@ -75,17 +70,14 @@ fn to_text(error: JsonDecodeError) : Text
   end
 end
 
-## The value encoded as compact JSON text.
 fn encode(value: T) : Text where T: Json
   value.to_json.to_text
 end
 
-## The value encoded as JSON indented by two spaces at each level.
 fn encode_pretty(value: T) : Text where T: Json
   value.to_json.pretty
 end
 
-## Decodes a parsed Json value into T, ignoring unknown object fields.
 fn from_json(value: Json) : Result(T, JsonDecodeError) where T: Json
   if value == Null
     stop "compiler-lowered Json.from_json"
@@ -94,7 +86,6 @@ fn from_json(value: Json) : Result(T, JsonDecodeError) where T: Json
   end
 end
 
-## Decodes a parsed Json value into T, rejecting unknown object fields.
 fn from_json_strict(value: Json) : Result(T, JsonDecodeError) where T: Json
   if value == Null
     stop "compiler-lowered Json.from_json_strict"
@@ -103,7 +94,6 @@ fn from_json_strict(value: Json) : Result(T, JsonDecodeError) where T: Json
   end
 end
 
-## Decodes UTF-8 JSON text or bytes into T, ignoring unknown object fields.
 fn decode(input: Text) : Result(T, JsonDecodeError) where T: Json
   if input == ""
     stop "compiler-lowered Json.decode"
@@ -112,7 +102,6 @@ fn decode(input: Text) : Result(T, JsonDecodeError) where T: Json
   end
 end
 
-## Decodes UTF-8 JSON text or bytes into T, rejecting unknown object fields.
 fn decode_strict(input: Text) : Result(T, JsonDecodeError) where T: Json
   if input == ""
     stop "compiler-lowered Json.decode_strict"
@@ -121,7 +110,6 @@ fn decode_strict(input: Text) : Result(T, JsonDecodeError) where T: Json
   end
 end
 
-## The JSON Schema object describing values of type T.
 fn schema() : Json where T: Json
   Object({})
 end
@@ -512,7 +500,6 @@ fn schema_tagged_case(tag: Text, payload: Json) : Json
   })
 end
 
-## The JSON value the text holds, with nothing but white space around it.
 fn parse(text: Text) : Result(Json, JsonError)
   examples
     parse(" [1, true, null] ") == Ok(Array([int(1), Boolean(true), Null]))
@@ -597,7 +584,6 @@ fn materialize_value(tags: List(Int), texts: List(Text), tag_pos: Int, text_pos:
   end
 end
 
-## The number n.
 fn int(n: Int) : Json
   examples
     int(-12).to_text == "-12"
@@ -606,7 +592,6 @@ fn int(n: Int) : Json
   Number(JsonNumber(text: n.to_text))
 end
 
-## The number d, written exactly.
 fn decimal(d: Decimal) : Json
   examples
     decimal(1.50).to_text == "1.5"
@@ -615,7 +600,6 @@ fn decimal(d: Decimal) : Json
   Number(JsonNumber(text: d.to_text))
 end
 
-## The number f, or None for not-a-number and the infinities, which JSON can't write.
 fn float(f: Float) : Option(Json)
   examples
     float(0.5).map(fn(json) json.to_text end) == Some("0.5")
@@ -627,7 +611,6 @@ fn float(f: Float) : Option(Json)
   Some(Number(JsonNumber(text: text)))
 end
 
-## The number as an Int, or None when it isn't a whole number that fits one.
 fn to_int(number: JsonNumber) : Option(Int)
   examples
     JsonNumber(text: "-12").to_int == Some(-12)
@@ -645,8 +628,6 @@ fn to_int(number: JsonNumber) : Option(Int)
   "#{if negative: "-" else: ""}#{Text.from_chars(whole)}".to_int
 end
 
-## The number as a Decimal, or None when it doesn't fit one: when it needs more than 18 decimal
-## places, or is beyond the Decimal range.
 fn to_decimal(number: JsonNumber) : Option(Decimal)
   examples
     JsonNumber(text: "0.1").to_decimal == Some(0.1)
@@ -664,9 +645,6 @@ fn to_decimal(number: JsonNumber) : Option(Decimal)
   "#{sign}#{Text.from_chars(whole)}.#{Text.from_chars(fraction)}".to_decimal
 end
 
-## The number written without an exponent: whether it is below zero, its whole digits without
-## leading zeros (at least one), and its fraction digits without trailing zeros. None when it
-## is too far from 1 to fit an Int or a Decimal.
 fn plain(number: JsonNumber) : Option((Bool, List(Char), List(Char)))
   examples
     plain(JsonNumber(text: "-001.2300")) == Some((true, ['1'], ['2', '3']))
@@ -699,7 +677,6 @@ fn plain(number: JsonNumber) : Option((Bool, List(Char), List(Char)))
     end
   end
   return Some((negative, ['0'], [])) if digits.all?(fn(d) d == '0' end)
-  # Each loop finds a position and the list is cut once, since every drop and take copies it.
   var lead = 0
   while digits.get(lead) == Some('0')
     lead += 1
@@ -708,7 +685,6 @@ fn plain(number: JsonNumber) : Option((Bool, List(Char), List(Char)))
   point -= lead
   unsigned = exponent_text.drop_prefix("+") or exponent_text
   exponent = if exponent_text.empty?: 0 else: try unsigned.to_int
-  # No Int or Decimal has a digit 60 places either side of the point.
   return None if exponent > 60 - point or exponent < -60 - point
   point += exponent
   padded = zeros(0 - point).concat(digits).concat(zeros(point))
@@ -731,7 +707,6 @@ fn zeros(count: Int) : List(Char)
   made
 end
 
-## The nearest Float, or None when the number is too large for one.
 fn to_float(number: JsonNumber) : Option(Float)
   examples
     JsonNumber(text: "2.5e3").to_float == Some(2500.0)
@@ -741,12 +716,10 @@ fn to_float(number: JsonNumber) : Option(Float)
   number.text.to_float
 end
 
-## The number as it was written.
 fn to_text(number: JsonNumber) : Text
   number.text
 end
 
-## The value as compact JSON, keeping each object's order and each number's text.
 fn to_text(value: Json) : Text
   examples
     Object({"a": Array([int(1), Null]), "b": String("x\"y")}).to_text ==
@@ -794,7 +767,6 @@ fn write_compact(value: Json, parts: List(Text)) : List(Text)
   end
 end
 
-## The value as JSON indented by two spaces at each level.
 fn pretty(value: Json) : Text
   examples
     Array([]).pretty == "[]"
@@ -834,7 +806,6 @@ fn write_pretty(value: Json, indent: Text, parts: List(Text)) : List(Text)
   end
 end
 
-## The text as a JSON string.
 fn quoted(text: Text) : Text
   examples
     quoted("say \"hi\"\n") == "\"say \\\"hi\\\"\\n\""
@@ -846,7 +817,6 @@ fn quoted(text: Text) : Text
   Json.quote_raw(text)
 end
 
-## The field of an object with this key, or None when the value isn't an object that has it.
 fn get(value: Json, key: Text) : Option(Json)
   examples
     Object({"a": Null}).get("a") == Some(Null)
@@ -860,8 +830,6 @@ fn get(value: Json, key: Text) : Option(Json)
   end
 end
 
-## The item of an array at this index, counted from 0, or None when the value isn't an array
-## that long.
 fn at(value: Json, index: Int) : Option(Json)
   examples
     Array([Null, int(7)]).at(0) == Some(Null)
@@ -877,8 +845,6 @@ fn at(value: Json, index: Int) : Option(Json)
   end
 end
 
-## The value at a path of steps separated by `.`, such as `items.0.user.login`. A step is a key
-## in an object and an index, counted from 0, in an array. The empty path is the value itself.
 fn path(value: Json, steps: Text) : Option(Json)
   examples
     Object({"items": Array([Object({"user": Object({"login": String("mo")})})])}).path(
@@ -911,7 +877,6 @@ fn walked(value: Json, steps: List(Text)) : Option(Json)
   end
 end
 
-## A step as an index: ASCII digits and nothing else.
 fn index(step: Text) : Option(Int)
   examples
     index("10") == Some(10)
@@ -926,7 +891,6 @@ fn index(step: Text) : Option(Int)
   end
 end
 
-## The string at a path, or None when the path is absent or holds another kind of value.
 fn text_at(value: Json, steps: Text) : Option(Text)
   examples
     Object({"name": String("pen")}).text_at("name") == Some("pen")
@@ -941,8 +905,6 @@ fn text_at(value: Json, steps: Text) : Option(Text)
   end
 end
 
-## The whole number at a path, or None when the path is absent, holds another kind of value, or
-## holds a number that isn't a whole number that fits an Int.
 fn int_at(value: Json, steps: Text) : Option(Int)
   examples
     Array([int(7)]).int_at("0") == Some(7)
@@ -957,7 +919,6 @@ fn int_at(value: Json, steps: Text) : Option(Int)
   end
 end
 
-## The true or false at a path, or None when the path is absent or holds another kind of value.
 fn bool_at(value: Json, steps: Text) : Option(Bool)
   examples
     Object({"open": Boolean(false)}).bool_at("open") == Some(false)
@@ -971,8 +932,6 @@ fn bool_at(value: Json, steps: Text) : Option(Bool)
   end
 end
 
-## The items of the array at a path, or None when the path is absent or holds another kind of
-## value.
 fn list_at(value: Json, steps: Text) : Option(List(Json))
   examples
     Array([Null]).list_at("") == Some([Null])

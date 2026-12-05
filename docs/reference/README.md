@@ -81,16 +81,15 @@ reserved:
 
 ```text
 actor allows and api assert break case continue else end enum examples expose
-false fn for forbids if implies in is module not or promise return service
+false fn for forbids if implies in is module not or promise return
 stop struct test true try use var where while with
 ```
 
-`actor`, `api` and `service` are reserved (`service` is reserved for its
-retirement error, E0099). The actor and API clause words `durable`, `state`,
+The actor and API clause words `durable`, `state`,
 `calls`, `every`, `mcp`, `tool`, `port`, `cors`, `sqlite`, `static`, `auth`,
 `via`, `job`, `wrap`, `scope`, `status`, `get`, `post`, `put`, `patch`,
 `delete`, `from` and `on` remain ordinary identifiers outside their clause
-positions (sections 11.5, 11.6 and 11.7).
+positions (sections 11.5, 11.6 and 11.7). `service` is an ordinary identifier.
 
 ### 2.4 Lines
 
@@ -1058,9 +1057,7 @@ qualified form, and so is a cycle of modules that use each other. The
 library's `Command`, `Crypto`, `Date`, `Http`, `Json` and `Unicode16` modules are used the same way. Every
 library module reserves its name, so a program can't declare a module named
 `Command`, `Crypto`, `Date`, `FileError`, `Files`, `Http`, `Json`, `List`, `Map`, `Option`, `ReadFiles`,
-`Result`, `Set`, `Text`, `Time` or `Unicode16`. The built-in `Actor`, `Sqlite` and
-`Simulation` modules also reserve their names (with `Simulation` reserved only
-to report its retirement, E0099). When a `mo.toml` manifest sits in
+`Result`, `Set`, `Text`, `Time` or `Unicode16`. The built-in `Actor` and `Sqlite` modules also reserve their names. When a `mo.toml` manifest sits in
 the entry module's folder or an ancestor folder (with `[package]` `name = "..."`
 and optional `[dependencies]` entries `pkg = { path = "../dir" }` with optional
 `src = "..."`), module names are scoped per package (`(PackageId, LocalName)`):
@@ -1081,8 +1078,7 @@ ceiling on that package's own code. No binding or expression in the package's fu
 constants or actors may have a type that is a capability outside the list, or that holds one
 in a field at any depth (E1111). So with `allow = []` the package's code cannot name, receive,
 store or call a capability. `Files` covers `ReadFiles` and `Files.File`, `Network` covers
-`Connection`, and `Sqlite`, `Command` and `Display` cover `Sqlite.Database`, `Command.Process`
-and `Display.Window`; `ReadFiles` alone does not cover `Files.File`. A package's examples and
+`Connection`, and `Sqlite` and `Command` cover `Sqlite.Database` and `Command.Process`; `ReadFiles` alone does not cover `Files.File`. A package's examples and
 tests are not held to the list. An entry without `allow` sets no ceiling. The entry program's
 own `allow` for a package is final: no other package's `mo.toml` widens it, and two entries for
 one package in the entry program's `mo.toml` allow only what both list. It holds for every file
@@ -1237,9 +1233,8 @@ summary = try summarize(files.within("reports").read_only)
 
 ### 11.5 Actor handlers and persistence rules
 
-Standalone `service ... end` blocks are retired and refused with E0099,
-directing programs to `durable actor Name ... end` (section 11.7) and
-`api ... mcp "/mcp" ... end` (section 11.6). `mo run` of a durable-actor or
+A `durable actor Name ... end` declaration (section 11.7) can expose calls
+through `api ... mcp "/mcp" ... end` (section 11.6). `mo run` of a durable-actor or
 `api`-only entry module reports E1408; see sections 11.6 and 11.7.
 
 An `actor` or `durable actor` block (section 11.7) names the private `state`
@@ -1725,8 +1720,7 @@ SimulationError)` reads the actor's current `State` without logging a write
 selectors listed in `calls` are allowed. An application `Error(e)` is returned
 as `Ok(Error(e))`; it does not count toward the failure limit. `ServiceDown`
 means nothing was queued, and `ToolFailed` means a handler defect or work/memory
-limit, with no update committed. A state-changing `Ok(r)` means committed. The
-older `Simulation` module has been retired (`E0099`/`E0038`).
+limit, with no update committed. A state-changing `Ok(r)` means committed.
 
 Each `ToolFailed` counts toward the actor's failure limit: 5 within 60 seconds
 of simulated time restart the actor from its last saved state, and 3 such
@@ -1930,8 +1924,7 @@ and reference prose. `--list` lists names and `--json` returns structured entrie
 and `Sqlite`, unless `--state-dir` names another folder for `Sqlite`.
 `mo run --sandbox [--root DIR] [--read-only] [--allow-hosts HOSTS]
 [--timeout SECONDS] [--max-work N] [--json] FILE.mo [ARGS...]` runs source under
-fail-closed capability and OS limits. It does not take `--record`,
-`--state-dir` or `--inspect-socket`.
+fail-closed capability and OS limits. It does not take `--record` or `--state-dir`.
 `mo test FILE` checks its examples,
 promises and tests. `mo test --record DIR FILE` writes a private `.motrace`
 for each failing test and shrunk promise counterexample. `mo diff [OLD] NEW`
@@ -1942,10 +1935,11 @@ exposed signature, `api` route, `mcp` endpoint and `cors`, and actor call change
 authority expands or a contract fails or stops. `mo emit FILE -o OUT` checks the program as `mo check` does
 and writes its bytecode to `OUT`; `-o` is required, and a library module has no
 main to emit (E0079). `mo build [--root DIR] [--state-dir DIR] [--asset-dir DIR]
-[--json] FILE -o OUT` packages a program with `main` as an executable for the host
-OS and architecture. It checks the bundled payload's SHA-256 before loading its
-bytecode. The program takes the usual arguments. If given, the asset directory
-supplies the embedded files seen by its `ReadFiles` capability. The root and state
+[--json] FILE -o OUT` packages a program's verified bytecode with the Mo VM in a
+single executable for the host OS and architecture. The program needs a `main`.
+The executable checks the bundled payload's SHA-256 before loading the bytecode.
+The program takes the usual arguments. If given, the asset directory supplies the
+embedded files seen by its `ReadFiles` capability. The root and state
 directory options set the corresponding defaults for run time. `mo install FILE [--name NAME] [--bin-dir DIR] [--root DIR] [--state-dir DIR]` compiles a main program to verified bytecode and installs an executable launcher in `DIR` (`~/.local/bin` by default). `mo serve [FILE] --port N --data DIR [--actor NAME] [--bind HOST] [--workers N] [--watch] [--allow-host NAME] [--admin-socket PATH] [--ready-file PATH] [--upgrade [--migrate Module.fn] | --adopt]` runs a `durable actor` program, with or without an `api` block (sections 11.5, 11.6 and 11.7; omit `FILE` to restart recorded state; `--actor NAME` selects a durable actor store when more than one exists, storing one durable actor at `<data>/service.sqlite` and multiple at `<data>/actors/<Name>.sqlite`)
 on 127.0.0.1, with its saved state in the folder `DIR`, which must exist;
 `--allow-host` also accepts requests that give `NAME` as their host, as a proxy

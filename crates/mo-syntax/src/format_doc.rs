@@ -1,14 +1,9 @@
-//! Arena-owned Wadler document IR with cached flat widths and consecutive inline-comment
-//! alignment (`src/syntax/format-doc.h` & `src/syntax/format-doc.c` parity).
-
 use mo_def::limits::{
     MO_FORMAT_DOCUMENT_DEPTH, MO_FORMAT_DOCUMENT_SIZE, MO_LIMIT_FILE_SIZE, MO_LIMIT_LINE_LENGTH,
 };
 
 use crate::format::{DisplayWidthFn, FormatOptions};
 
-/// C `sizeof(struct mo_doc)` on 64-bit platforms so `MO_FORMAT_DOCUMENT_SIZE` (128 MiB)
-/// matches `tests/errors/e1403` (`generate_format_limit`) identically.
 const C_MO_DOC_SIZE: usize = 88;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -186,8 +181,6 @@ impl<'a> Document<'a> {
         self.nodes.push(node);
 
         if let Some(enclosing_idx) = self.group {
-            // A line-ending comment at the end of a group doesn't break its
-            // preceding code. More code after it makes a flat group impossible.
             let enc = &mut self.nodes[enclosing_idx];
             if enc.ends_line && d_flat != 0 {
                 enc.flat_width = u32::MAX;

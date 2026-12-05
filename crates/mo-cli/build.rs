@@ -1,9 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Embeds `docs/reference/README.md` and `docs/agent-guide.md` (with the 4 MiB
-//! cap matching `ci/embed_docs.py`) and records the repository `lib/` path for
-//! default library root detection.
-
 use std::env;
 use std::fs;
 use std::io::Write;

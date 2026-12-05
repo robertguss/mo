@@ -1,5 +1,3 @@
-//! Iterative structural equality and ordering (`src/heap/generic.c` parity).
-
 use std::cmp::Ordering;
 
 use mo_bytecode::types::TypeTable;
@@ -58,7 +56,6 @@ fn scalar_compare(kind: TypeKind, a: &Value, b: &Value, order: bool) -> Option<O
                             (false, false) => unreachable!(),
                         })
                     } else {
-                        // NaN != NaN for structural equality!
                         Some(Ordering::Greater)
                     }
                 } else if x < y {
@@ -246,7 +243,6 @@ fn compare_values(
         return None;
     }
 
-    // Explicit work stack avoids recursion overflow on deep values.
     let mut stack: Vec<(u32, Value, Value)> = vec![(ty, left.clone(), right.clone())];
 
     while let Some((cur_ty, a, b)) = stack.pop() {
@@ -279,10 +275,7 @@ fn compare_values(
                 }
                 let len_cmp = ca.len().cmp(&cb.len());
                 let min_len = ca.len().min(cb.len());
-                // Push length comparison as sentinel only if prefixes tie (for order mode).
                 if order && len_cmp != Ordering::Equal {
-                    // Compare common prefix first; if all equal, return len_cmp.
-                    // We compare element-by-element via recursive/iterative sub-call on prefix.
                     for i in 0..min_len {
                         let ord =
                             compare_values(types, hash_key, ca[i].0, &ca[i].1, &cb[i].1, true)?;

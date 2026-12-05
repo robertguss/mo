@@ -20,12 +20,10 @@ push_f32_le,
 push_f64_be,
 push_f64_le
 
-## A binary buffer append operations build one byte at a time conceptually, while the runtime reuses it in place when uniquely owned.
 struct BytesBuilder
   bytes: Bytes
 end
 
-## An empty builder.
 fn new() : BytesBuilder
   examples
     BytesBuilder.new().size == 0
@@ -34,7 +32,6 @@ fn new() : BytesBuilder
   BytesBuilder(bytes: Bytes.empty)
 end
 
-## A builder that starts with existing bytes.
 fn from_bytes(bytes: Bytes) : BytesBuilder
   examples
     BytesBuilder.from_bytes(Bytes.from_list([1, 2])).size == 2
@@ -43,22 +40,18 @@ fn from_bytes(bytes: Bytes) : BytesBuilder
   BytesBuilder(bytes: bytes)
 end
 
-## How many bytes the builder holds.
 fn size(builder: BytesBuilder) : Int
   builder.bytes.size
 end
 
-## Whether the builder holds no bytes.
 fn empty?(builder: BytesBuilder) : Bool
   builder.bytes.empty?
 end
 
-## The bytes built so far.
 fn build(builder: BytesBuilder) : Bytes
   builder.bytes
 end
 
-## Appends one byte.
 fn push_byte(builder: BytesBuilder, byte: Byte) : BytesBuilder
   examples
     BytesBuilder.new().push_byte(65).build == Bytes.from_list([65])
@@ -67,7 +60,6 @@ fn push_byte(builder: BytesBuilder, byte: Byte) : BytesBuilder
   BytesBuilder(bytes: builder.bytes.push(byte))
 end
 
-## Appends bytes.
 fn push_bytes(builder: BytesBuilder, bytes: Bytes) : BytesBuilder
   examples
     BytesBuilder.new().push_bytes(Bytes.from_list([1, 2])).build == Bytes.from_list([1, 2])
@@ -76,7 +68,6 @@ fn push_bytes(builder: BytesBuilder, bytes: Bytes) : BytesBuilder
   BytesBuilder(bytes: builder.bytes.concat(bytes))
 end
 
-## Appends text encoded as UTF-8.
 fn push_text(builder: BytesBuilder, text: Text) : BytesBuilder
   examples
     BytesBuilder.new().push_text("é").build == "é".bytes
@@ -85,7 +76,6 @@ fn push_text(builder: BytesBuilder, text: Text) : BytesBuilder
   builder.push_bytes(text.bytes)
 end
 
-## Appends count zero bytes.
 fn push_zeroes(builder: BytesBuilder, count: Int) : BytesBuilder
   examples
     BytesBuilder.new().push_zeroes(2).build == Bytes.from_list([0, 0])

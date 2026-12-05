@@ -1,39 +1,31 @@
 # Saved service state, version 1
 
-MO-158 implements D262, D263 and the MO-151 validation boundary. This is an
-internal disk format, not a Mo API. Phase 3 requires the same compiled program
-for recovery. Phase 5 must explicitly migrate between schemas and images.
+This internal disk format binds records to a compiled program. Whole-program
+upgrades explicitly adopt or migrate the saved state, as described below.
 
 ## Ownership and transactions
 
-`heap/saved.c` owns bounded encoding, decoding and validation against trusted
-runtime type descriptors. `host/store.c` owns SQLite connections, transactions
-and record envelopes. `vm/service.c` owns handler selection and replay. Neither
-host nor heap calls a Mo handler. Core, Lean and the bytecode instruction set
-are unchanged.
+`crates/mo-heap/src/saved.rs` owns bounded encoding, decoding and validation against
+trusted runtime type descriptors. `crates/mo-service/src/store/mod.rs` owns SQLite
+connections, transactions and record envelopes. `crates/mo-service/src/binary/log_record.rs`
+defines the log payload, and `crates/mo-service/src/service_loop/mod.rs` owns disk-backed
+replay and handler selection. `crates/mo-vm/src/simulation.rs` runs the in-process simulation.
 
 The embedding owns one store per service and keeps it alive across service
 restarts. The runtime alone receives the store capability. Its `LOAD`, `APPEND`
 and `SNAPSHOT` operations are declared as `STOREOP` entries in `hostops.def`.
 They have no Mo signature or bytecode opcode. Ordinary `HOSTOP` readers ignore
-them. A NULL path selects an in-memory SQLite database for tests, using the
-same transactions and record format. Other paths must name disk files. Empty
-paths, `:memory:`, and existing zero-byte files are refused.
-
-Under D320, empty paths return `MO_STORE_EMPTY_PATH`, literal `:memory:` returns
-`MO_STORE_MEMORY_PATH`, and zero-byte files remain `MO_STORE_CORRUPT`. Store
-metadata allocation failure returns `MO_STORE_MEMORY`. `mo_store_status_text`
-returns fixed, path-free error text, or NULL for `MO_STORE_OK`. The service's
-existing store and damaged-state messages are unchanged. MO-161 adds CLI use
-of these messages; this API does not print them.
+them. `ServiceStore::open(None)` selects an in-memory SQLite database using the
+same transactions and record format. A supplied path must name a disk file.
+Empty paths return `StoreStatus::EmptyPath`, the literal `:memory:` returns
+`StoreStatus::MemoryPath`, and existing zero-byte files return `StoreStatus::Corrupt`.
+`StoreStatus::text()` supplies fixed, path-free error text and returns `None` for `Ok`.
 
 SQLite is bundled statically via `rusqlite` (zero system `libsqlite3` dynamic linkage),
 with per-connection page-cache bounds (`MO_LIMIT_STORE_CACHE_KIB`, 256 KiB), row-size
 ceilings (`MO_LIMIT_STORE_ROW`), and at most `MO_LIMIT_STORES` (8) stores open at once.
-The service store budget is separate from the VM process heap. The in-memory fake keeps
-its database in memory under the same framing and validation rules.
-budget, so it suits tests and simulations with small states; a fake write that
-does not fit fails like a disk write.
+The service store budget is separate from the VM process heap. The simulation's
+in-memory store uses the same saved-value and log formats.
 
 Disk stores use rollback journals (`journal_mode=DELETE`) and
 `synchronous=EXTRA`, including SQLite's directory synchronization after journal
@@ -60,8 +52,8 @@ bytes). Every record payload, whether a snapshot's encoded state or a log
 message, is at most `MO_LIMIT_SAVED_BYTES` (16 MiB). Its frame adds 34 bytes,
 and SQLite's row limit (`MO_LIMIT_STORE_ROW`) leaves room for that frame and
 SQLite's own record header, so the store accepts every payload the runtime can
-produce. The runtime refuses a state-changing message with `MO_SERVICE_MEMORY`
-before queueing it when its log payload would exceed the limit.
+produce. A state-changing message whose log payload would exceed the limit
+receives a memory refusal.
 
 The initial snapshot is sequence zero. Its transaction sets `user_version=1`.
 An initialized store missing its head or snapshot row is corrupt, not empty.
@@ -74,13 +66,12 @@ that append and the corresponding snapshot commit. An open that recovers to a
 due sequence whose snapshot is missing takes it then; an open whose snapshot
 already covers the head writes nothing.
 
-For each successful state-changing handler, the runtime encodes the message,
-commits it, and takes a snapshot when due before publishing state or replying.
-Read-only successful replies and application `Error` replies write nothing. Failed handlers may write a separate diagnostic pair, including read-only failures; they never advance the recovery head or write the recovery log. A write failure stops the service with `MO_SERVICE_STORE`; it does
-not increment D308's handler-failure counter. The commit outcome can be
-uncertain. Reopening recovers any committed message, so callers cannot assume
-that retrying the same request is idempotent. Request deduplication is not
-part of this format.
+For each successful state-changing handler, the runtime encodes and commits the
+message and takes any due snapshot before replying. Read-only successful replies
+and application `Error` replies write nothing. Failed handlers can write a diagnostic
+pair independently of the recovery head and log. A store marked unsafe after a write
+failure stops the server. Reopening recovers any committed message, so retrying a
+request after an uncertain commit can apply it twice.
 
 `LOAD` reads a consistent snapshot and consecutive log records. Recovery stages
 state privately and publishes nothing until the entire transaction succeeds.
@@ -89,10 +80,9 @@ arity and typed arguments before calling the handler. Replay has the same
 work and heap limits as live calls, checks the resulting-state checksum and
 emits no replies. Timers restart with one fresh tick each; elapsed downtime
 does not generate historical ticks. Committed ticks in the tail are replayed
-with their original arrival times. A replayed handler that exceeds its heap
-or work budget reports `MO_SERVICE_MEMORY` or `MO_SERVICE_WORK`, not invalid
-data. A heap exhaustion inside the value decoder is not distinguishable from a
-malformed value and reports invalid data.
+with their original arrival times. Disk-backed recovery refuses a record when its
+handler fails or the value decoder cannot reconstruct its state. The in-process
+simulation can report a handler budget refusal as `Memory` or `Work`.
 
 SQLite creates the database file empty and fills it in the first commit. A
 crash during the very first open therefore leaves a zero-byte file, which a
@@ -124,8 +114,7 @@ without the `files` section (`bytecode.md` section 3). The data folder names the
 store, and the image key only guards that the same compiled program wrote it.
 So the spelling of `FILE`, the folder a program lives in and the folder holding
 `lib/` do not reach it, and everything else after the file's header does,
-including debug spans. MO-182 replaced the whole-file checksum here. Nothing was deployed, so no
-store needs migrating.
+including debug spans.
 
 A snapshot payload is one encoded value of the service's state type.
 A message payload has these fields, in order:
@@ -200,36 +189,20 @@ value it came from. A store-backed service therefore passes the initial state,
 each state-changing tool's arguments and each new state through encode and
 decode in its own heap before accepting them. The live service then holds the
 same unshared values that recovery will build. A value that cannot be copied
-this way is refused with `MO_SERVICE_MEMORY` before anything is committed, so
-an acknowledged update cannot be too large to recover. A supervisor restart
-keeps the in-memory state and does not reread the store, so restart never
-needs two copies of the state.
+this way receives a memory refusal, so an acknowledged update cannot be too large
+to recover. A supervisor restart keeps the in-memory state without rereading the store.
 
 ## Refusal and verification
 
-`MO_SERVICE_SAVED_INVALID` identifies invalid or incompatible saved input:
-content checks, SQLite's own corruption codes, and a stored value longer than
-the runtime ever writes (`SQLITE_TOOBIG`), including data written by a
-different compiled program. Any other SQLite failure
-while loading, such as an I/O error or an exhausted store budget, is
-`MO_SERVICE_STORE`, because a retry may succeed and the data may be intact.
-`mo_service_status_text` describes it as `saved service data is damaged or
-was written by a different program; recovery refused`. A store operation
-failure is `MO_SERVICE_STORE`, described as `service store failed; reopen it
-to see whether the last change was saved`. Robert approved these embedding
-descriptions. No CLI command,
-reference wording, network endpoint or public simulation API changes here.
+Disk-backed recovery reports `ServiceStatus::Corrupt` for damaged or incompatible
+saved data, `ServiceStatus::Memory` for a store memory refusal, and
+`ServiceStatus::StoreIo` for store I/O, lock, or handle failures. The simulation
+reports malformed or incompatible saved values as `SavedInvalid`.
 
-`tests/test_saved_state.c` covers the scalar and compound encoding contracts,
-exact Int bytes, every truncated prefix, trailing bytes, depth bounds and
-cleanup. `tests/test_service_store.c` covers disk and fake-store replay,
-snapshot pruning, read-only and Error exclusion, saved arrival times, timer
-replay, hostile database schemas and triggers, malformed typed payloads with
-valid record checksums, process exits before append, after commit but before
-reply, and during an uncommitted snapshot, a rolled-back append, a failed due
-snapshot, payloads at the size limit, shared values that would expand past the
-heap on recovery, and Map and Set recovery through a freshly loaded image. Fuzz targets cover raw and
-checksum-repaired frames, full service recovery and typed value payloads.
+`crates/mo-heap/src/saved.rs` tests scalar and compound encodings and rejects malformed
+values. `crates/mo-service/tests/service_unit.rs` checks on-disk framing, snapshot and log
+persistence, and offline history. `ci/check_offline.py` checks recovery and replay against
+live and stopped service data, and `ci/check_kill_loop.py` checks recovery after process kills.
 
 ## Retained diagnostics
 
@@ -239,7 +212,7 @@ Kinds 3 and 4 use the existing MOST envelope and bind pre-state and message byte
 atomically to a retained id. The message has its own versioned, bounded payload reader.
 A clean resource refusal rolls back and verifies the connection can read `head`.
 Damaged diagnostic rows also produce a clean refusal. They never stop the service,
-and reading them reports `MO_STORE_CORRUPT`. A failed rollback or commit error poisons
+and reading them reports `StoreStatus::Corrupt`. A failed rollback or commit error poisons
 the handle and requires close/recovery.
 Record ids are published only after successful commit. Snapshots never prune diagnostics.
 

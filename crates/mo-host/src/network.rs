@@ -28,7 +28,7 @@ use crate::websocket::{self, ClientFrames};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TargetRule {
     host: String,
-    port: u16, // 0 = any port 1..=65535
+    port: u16,
 }
 
 struct RecordedCallEntry {
@@ -70,7 +70,7 @@ enum NetworkCap {
         pool: Rc<RefCell<ConnectionPool>>,
     },
     Fake {
-        peers: Value, // Map(Text, Map(Bytes, Bytes))
+        peers: Value,
         recorded: Rc<RefCell<Vec<RecordedCall>>>,
         allowed: Option<Vec<TargetRule>>,
     },
@@ -198,14 +198,14 @@ fn available_for_reuse(_transport: &mut RealTransport) -> bool {
 }
 
 struct FakeConnection {
-    replies: Value, // Map(Bytes, Bytes)
+    replies: Value,
     recorded: Rc<RefCell<Vec<RecordedCall>>>,
     secure: bool,
     host: String,
     port: u16,
     recorded_yet: bool,
     sent: Vec<u8>,
-    position: i64, // -1 before first receive
+    position: i64,
     websocket: ClientFrames,
 }
 
@@ -248,7 +248,6 @@ enum NetErr {
     Certificate(String),
 }
 
-/// Errors from [`OutboundStream`] host TCP/TLS streaming outside the Mo VM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OutboundError {
     TimedOut,
@@ -272,7 +271,6 @@ impl From<NetErr> for OutboundError {
     }
 }
 
-/// Pure-safe-Rust streaming TCP/TLS client with per-operation idle timeout reset and overall ceiling.
 pub struct OutboundStream {
     transport: RealTransport,
     idle_timeout: Duration,
@@ -286,8 +284,6 @@ fn saturating_deadline(timeout: Duration) -> Instant {
 }
 
 impl OutboundStream {
-    /// Connects to `host:port` (with TLS via `rustls` when `secure` is true) within
-    /// `connect_timeout` and `total_timeout`, then applies `idle_timeout` on each send/recv call.
     pub fn connect(
         host: &str,
         port: u16,
@@ -327,14 +323,12 @@ impl OutboundStream {
         saturating_deadline(self.idle_timeout).min(self.total_deadline)
     }
 
-    /// Writes all of `bytes`, bounded by `idle_timeout` and `total_deadline`, aborting early if `stopping` turns true.
     pub fn send_all(&mut self, bytes: &[u8], stopping: &AtomicBool) -> Result<(), OutboundError> {
         let deadline = self.op_deadline();
         transport_send_all(&mut self.transport, bytes, deadline, Some(stopping))
             .map_err(OutboundError::from)
     }
 
-    /// Reads up to `buf.len()` bytes with a fresh per-chunk `idle_timeout` bounded by `total_deadline`.
     pub fn recv_some(
         &mut self,
         buf: &mut [u8],
@@ -345,10 +339,6 @@ impl OutboundStream {
             .map_err(OutboundError::from)
     }
 }
-
-// ---------------------------------------------------------------------------
-// Bounded DNS lookup worker pool (MO_LIMIT_LOOKUPS = 8)
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LookupState {
@@ -520,10 +510,6 @@ fn resolve_host_with_deadline(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Hostname & allowlist rules (exact port of src/host/network.c)
-// ---------------------------------------------------------------------------
-
 fn host_named(bytes: &[u8]) -> bool {
     !bytes.is_empty() && bytes.len() <= MO_LIMIT_HOST_NAME as usize && !bytes.contains(&0)
 }
@@ -672,10 +658,6 @@ pub(crate) fn network_loopback_access(cap_val: &Value, require_real: bool) -> Lo
     ports.dedup();
     LoopbackAccess::Ports(ports)
 }
-
-// ---------------------------------------------------------------------------
-// Real non-blocking socket + pure-Rust rustls TLS helpers
-// ---------------------------------------------------------------------------
 
 #[cfg(unix)]
 fn wait_fd_interruptible(
@@ -1310,10 +1292,6 @@ fn transport_receive_some(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Fake network mismatch description (exact port of src/host/fake-network.c)
-// ---------------------------------------------------------------------------
-
 fn quote_line(out: &mut String, line: Option<&[u8]>) {
     let Some(bytes) = line else {
         out.push_str("nothing more");
@@ -1404,10 +1382,6 @@ fn describe_fake_mismatch(replies: &Value, sent: &[u8]) -> String {
     quote_line(&mut out, wanted);
     out
 }
-
-// ---------------------------------------------------------------------------
-// Result value builders
-// ---------------------------------------------------------------------------
 
 fn client_frames(conn: &ConnectionCap) -> std::cell::RefMut<'_, ClientFrames> {
     match conn {
@@ -1523,7 +1497,6 @@ fn parse_sent_http_request(
             headers.push((name.to_string(), trimmed));
         }
     }
-    // Always record the connected authority rather than a spoofable client `Host` header.
     let authority = default_auth;
     let path = if raw_target.starts_with('/') {
         raw_target.to_string()
@@ -1541,10 +1514,6 @@ fn parse_sent_http_request(
         path,
     )
 }
-
-// ---------------------------------------------------------------------------
-// Public entry points for crates/mo-host
-// ---------------------------------------------------------------------------
 
 pub(crate) fn parse_allowed_hosts(hosts: &[String]) -> Result<Vec<TargetRule>, String> {
     let mut rules = Vec::new();
@@ -2598,7 +2567,6 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(5);
 
-        // 1. Trusted CA + matching IP SAN succeeds and echoes data + clean close_notify EOF.
         let mut trusted_store = RootCertStore::empty();
         trusted_store.add(ca_der.clone()).unwrap();
         let trusted_store = Arc::new(trusted_store);
@@ -2627,7 +2595,6 @@ mod tests {
         drop(rconn);
         assert_eq!(open_conns.get(), 0);
 
-        // 2. Trusted CA + matching DNS SAN + SNI ("localhost") succeeds.
         let tcp = open_tcp_socket(&[addr], deadline).unwrap();
         let tls =
             tls_handshake_with_store(tcp, "localhost", deadline, Arc::clone(&trusted_store), None)
@@ -2648,7 +2615,6 @@ mod tests {
         assert_eq!(&buf[..n], b"sni");
         drop(rconn);
 
-        // 3. Untrusted CA -> Certificate error.
         let (other_ca, _, _) = make_ca_and_leaf(vec!["other.example".to_string()]);
         let mut wrong_store = RootCertStore::empty();
         wrong_store.add(other_ca).unwrap();
@@ -2658,7 +2624,6 @@ mod tests {
             .expect("untrusted cert must fail");
         assert!(matches!(err, NetErr::Certificate(_)), "got {err:?}");
 
-        // 4. Trusted CA + wrong hostname -> Certificate error.
         let tcp = open_tcp_socket(&[addr], deadline).unwrap();
         let err = tls_handshake_with_store(
             tcp,
@@ -2673,7 +2638,6 @@ mod tests {
 
         handle.join().unwrap();
 
-        // 5. Plain HTTP server -> Broken; immediate TCP close -> Closed.
         let plain_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let plain_addr = plain_listener.local_addr().unwrap();
         let plain_thread = std::thread::spawn(move || {
@@ -2697,7 +2661,6 @@ mod tests {
         assert!(matches!(err, NetErr::Closed), "got {err:?}");
         plain_thread.join().unwrap();
 
-        // 6. Default root store caches cleanly across calls (returns the same Arc pointer).
         let s1 = load_root_store().expect("default root store");
         let s2 = load_root_store().expect("cached default root store");
         assert!(Arc::ptr_eq(&s1, &s2));
@@ -2705,7 +2668,6 @@ mod tests {
 
     #[test]
     fn outbound_stream_resets_idle_timeout_per_chunk_and_aborts_on_stall_or_stop() {
-        // 1. Active slow peer sending 7 chunks every 60ms (~420ms total) succeeds with 200ms idle timeout.
         let slow_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let slow_addr = slow_listener.local_addr().unwrap();
         let slow_thread = std::thread::spawn(move || {
@@ -2742,7 +2704,6 @@ mod tests {
         assert_eq!(received, b"c0;c1;c2;c3;c4;c5;c6;");
         slow_thread.join().unwrap();
 
-        // 2. Silent peer hits idle timeout promptly.
         let silent_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let silent_addr = silent_listener.local_addr().unwrap();
         let (_hold_tx, hold_rx) = std::sync::mpsc::channel::<()>();
@@ -2764,7 +2725,6 @@ mod tests {
         drop(_hold_tx);
         silent_thread.join().unwrap();
 
-        // 3. Setting stopping flag interrupts blocked recv_some promptly.
         let stop_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let stop_addr = stop_listener.local_addr().unwrap();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();

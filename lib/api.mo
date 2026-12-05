@@ -1,4 +1,3 @@
-## Declarative HTTP/REST API request, response, routing and validation helpers.
 module Api
 expose Request(..),
 Response(..),
@@ -110,7 +109,6 @@ struct Response
   effects: List(Effect)
 end
 
-## Metadata describing one declared route on an `api` block.
 struct RouteSpec
   method: Text
   path_template: Text
@@ -119,14 +117,12 @@ struct RouteSpec
   job_names: List(Text)
 end
 
-## A server-side Server-Sent Events publish directive attached to an HTTP response.
 struct SsePublish
   topic: Text
   event: Option(Text)
   data: Text
 end
 
-## Server-side outbound HTTP-to-SSE streaming relay directive attached to an HTTP response.
 struct SseRelay
   method: Text
   url: Text
@@ -140,7 +136,6 @@ struct SseRelay
   error_event: Option(Text)
 end
 
-## Typed server runtime effect attached to an `Api.Response`.
 enum Effect
   SseSubscribe(topics: List(Text), last_event_id: Option(Text))
   SsePublishEffect(topic: Text, event: Option(Text), data: Text)
@@ -156,7 +151,6 @@ fn hex_nibble(b: Int) : Option(Int)
   None
 end
 
-## Decodes a percent-encoded UTF-8 string (`%XX`), optionally turning `+` into `' '`.
 fn percent_decode(raw: Text, plus_space?: Bool) : Option(Text)
   examples
     percent_decode("hello%20world", false) == Some("hello world")
@@ -227,7 +221,6 @@ fn percent_decode(raw: Text, plus_space?: Bool) : Option(Text)
   Some(Text.from_chars(chars))
 end
 
-## Parses a raw query string (`a=1&b=two%20words`) into decoded `(key, value)` pairs.
 fn parse_query_string(raw: Text) : List((Text, Text))
   examples
     parse_query_string("") == []
@@ -256,7 +249,6 @@ fn split_target(target: Text) : (Text, List((Text, Text)))
   (norm_path, q)
 end
 
-## Builds an incoming API request with method and path (splitting any `?query` suffix).
 fn request(method: Text, target: Text) : Request
   examples
     request("GET", "/users?limit=5").path == "/users"
@@ -292,43 +284,36 @@ fn replace_ci_header(headers: List((Text, Text)), name: Text, value: Text) : Lis
   headers.filter(fn(h) h.0.ascii_lowercase != low end).append((name, value))
 end
 
-## Adds or replaces a header on a request.
 fn with_header(req: Request, name: Text, value: Text) : Request
   var next = req
   next.headers = replace_ci_header(req.headers, name, value)
   next
 end
 
-## Appends a header on a request without replacing existing headers of the same name.
 fn add_header(req: Request, name: Text, value: Text) : Request
   var next = req
   next.headers = req.headers.append((name, value))
   next
 end
 
-## Sets `Authorization: Bearer <token>` on a request.
 fn with_bearer(req: Request, token: Text) : Request
   with_header(req, "Authorization", "Bearer #{token}")
 end
 
-## Appends a query parameter to a request.
 fn with_query(req: Request, name: Text, value: Text) : Request
   var next = req
   next.query = req.query.append((name, value))
   next
 end
 
-## Sets a JSON-encoded request body using the `Json` ability and `Content-Type: application/json`.
 fn with_json(req: Request, value: T) : Request where T: Json
   with_bytes(req, Json.encode(value).bytes, "application/json")
 end
 
-## Sets a UTF-8 text request body and `Content-Type: text/plain; charset=utf-8`.
 fn with_text(req: Request, body: Text) : Request
   with_bytes(req, body.bytes, "text/plain; charset=utf-8")
 end
 
-## Sets a raw `Bytes` request body and `Content-Type`.
 fn with_bytes(req: Request, body: Bytes, content_type: Text) : Request
   var next = req
   next.headers = replace_ci_header(req.headers, "Content-Type", content_type)
@@ -336,19 +321,16 @@ fn with_bytes(req: Request, body: Bytes, content_type: Text) : Request
   next
 end
 
-## Reads a header from a request, ignoring ASCII case.
 fn header(req: Request, name: Text) : Option(Text)
   low = name.ascii_lowercase
   req.headers.find(fn(h) h.0.ascii_lowercase == low end).map(fn(h) h.1 end)
 end
 
-## Reads all header values matching `name` from a request, ignoring ASCII case.
 fn headers_named(req: Request, name: Text) : List(Text)
   low = name.ascii_lowercase
   req.headers.filter(fn(h) h.0.ascii_lowercase == low end).map(fn(h) h.1 end)
 end
 
-## Extracts a bearer token from `Authorization: Bearer <token>`.
 fn bearer_token(req: Request) : Option(Text)
   examples
     get("/me").with_bearer("s3cr3t").bearer_token == Some("s3cr3t")
@@ -372,27 +354,22 @@ fn bearer_token(req: Request) : Option(Text)
   end
 end
 
-## Reads a query parameter by exact name.
 fn query_param(req: Request, name: Text) : Option(Text)
   req.query.find(fn(p) p.0 == name end).map(fn(p) p.1 end)
 end
 
-## Decodes the request body as UTF-8 text.
 fn text(req: Request) : Option(Text)
   req.body.decode_utf8
 end
 
-## Builds a custom HTTP response.
 fn response(status: Int, headers: List((Text, Text)), body: Bytes) : Response
   Response(status: status, headers: headers, body: body, effects: [])
 end
 
-## Builds a JSON response from any value whose type has `Json`.
 fn json_response(status: Int, value: T) : Response where T: Json
   encoded_json_response(status, value.to_json)
 end
 
-## Builds a plain-text UTF-8 response.
 fn text_response(status: Int, body: Text) : Response
   Response(
     status: status,
@@ -402,7 +379,6 @@ fn text_response(status: Int, body: Text) : Response
   )
 end
 
-## Builds an HTML UTF-8 response.
 fn html_response(status: Int, html: Text) : Response
   Response(
     status: status,
@@ -412,22 +388,18 @@ fn html_response(status: Int, html: Text) : Response
   )
 end
 
-## Builds a `204 No Content` response.
 fn no_content() : Response
   Response(status: 204, headers: [], body: "".bytes, effects: [])
 end
 
-## Builds a `302 Found` redirect response.
 fn redirect(location: Text) : Response
   Response(status: 302, headers: [("Location", location)], body: "".bytes, effects: [])
 end
 
-## Builds a `303 See Other` redirect response.
 fn redirect_see_other(location: Text) : Response
   Response(status: 303, headers: [("Location", location)], body: "".bytes, effects: [])
 end
 
-## Builds an HTTP redirect response with an explicit 3xx redirect status (`301`, `302`, `303`, `307`, or `308`).
 fn redirect_with(status: Int, location: Text) : Response
   if status != 301 and status != 302 and status != 303 and status != 307 and status != 308
     stop "Api.redirect_with requires status 301, 302, 303, 307 or 308"
@@ -467,7 +439,6 @@ fn format_sse_frame(event: (Option(Text), Text)) : Text
   "#{head}#{body}\n"
 end
 
-## Builds a `200 OK` Server-Sent Events (`text/event-stream`) response.
 fn sse_response(events: List((Option(Text), Text))) : Response
   payload = events.map(format_sse_frame).join("")
   Response(
@@ -478,32 +449,27 @@ fn sse_response(events: List((Option(Text), Text))) : Response
   )
 end
 
-## Adds or replaces a header on a response.
 fn with_header(res: Response, name: Text, value: Text) : Response
   var next = res
   next.headers = replace_ci_header(res.headers, name, value)
   next
 end
 
-## Appends a header on a response without overwriting existing headers of the same name.
 fn add_header(res: Response, name: Text, value: Text) : Response
   var next = res
   next.headers = res.headers.append((name, value))
   next
 end
 
-## Whether a response has a 2xx status code.
 fn ok?(res: Response) : Bool
   200 <= res.status and res.status < 300
 end
 
-## Reads a header from a response, ignoring ASCII case.
 fn header(res: Response, name: Text) : Option(Text)
   low = name.ascii_lowercase
   res.headers.find(fn(h) h.0.ascii_lowercase == low end).map(fn(h) h.1 end)
 end
 
-## Reads all header values matching `name` from a response, ignoring ASCII case.
 fn headers_named(res: Response, name: Text) : List(Text)
   low = name.ascii_lowercase
   res.headers.filter(fn(h) h.0.ascii_lowercase == low end).map(fn(h) h.1 end)
@@ -560,8 +526,6 @@ fn without_sse_relay(effects: List(Effect)) : List(Effect)
   end)
 end
 
-## Upgrades a `Response` into a persistent chunked SSE subscription in `mo serve`
-## for all non-empty deduplicated `topics`, optionally replaying missed events since `last_event_id`.
 fn with_sse_subscribe(res: Response, topics: List(Text), last_event_id: Option(Text)) : Response
   clean_topics = normalize_sse_topics(topics)
   return res if clean_topics.empty?
@@ -577,8 +541,6 @@ fn with_sse_subscribe(res: Response, topics: List(Text), last_event_id: Option(T
   ensure_sse_headers(next)
 end
 
-## Accepts a WebSocket from a `get` route in `mo serve`, optionally calling `on_connect`
-## (empty body) and `on_close` (`{"code": <code>}`) `post` routes on connect and disconnect.
 fn websocket_with(topics: List(Text), to: Text, on_connect: Option(Text), on_close: Option(Text)) : Response
   clean_topics = normalize_sse_topics(topics)
   clean_to = sanitize_sse_line(to).trim
@@ -597,15 +559,10 @@ fn websocket_with(topics: List(Text), to: Text, on_connect: Option(Text), on_clo
   )
 end
 
-## Accepts a WebSocket from a `get` route in `mo serve`. The socket hears the data of every event
-## published to `topics`, and each frame it sends runs the `post` route at `to` with the message
-## body (`text/plain; charset=utf-8` for text, `application/octet-stream` for binary); non-empty
-## responses return as WebSocket frames (`OP_BINARY` for `application/octet-stream`, `OP_TEXT` otherwise).
 fn websocket(topics: List(Text), to: Text) : Response
   websocket_with(topics, to, None, None)
 end
 
-## Attaches a `post` lifecycle hook route path invoked when an upgraded WebSocket connects.
 fn with_ws_connect(res: Response, path: Text) : Response
   clean_path = sanitize_opt_target(Some(path))
   updated = res.effects.map(fn(eff)
@@ -624,7 +581,6 @@ fn with_ws_connect(res: Response, path: Text) : Response
   Response(status: res.status, headers: res.headers, body: res.body, effects: updated)
 end
 
-## Attaches a `post` lifecycle hook route path invoked (`{"code": <code>}`) when a WebSocket closes.
 fn with_ws_close(res: Response, path: Text) : Response
   clean_path = sanitize_opt_target(Some(path))
   updated = res.effects.map(fn(eff)
@@ -643,8 +599,6 @@ fn with_ws_close(res: Response, path: Text) : Response
   Response(status: res.status, headers: res.headers, body: res.body, effects: updated)
 end
 
-## Builds a persistent streaming `200 OK` Server-Sent Events response subscribed to `topics`,
-## optionally setting browser `retry:` interval, `Last-Event-ID` catchup cursor, and initial events.
 fn sse_stream_with(
   topics: List(Text),
   last_event_id: Option(Text),
@@ -669,7 +623,6 @@ fn sse_stream_with(
   with_sse_subscribe(base, topics, last_event_id)
 end
 
-## Builds a persistent streaming `200 OK` Server-Sent Events response subscribed to `topics`.
 fn sse_stream(topics: List(Text), initial_events: List((Option(Text), Text))) : Response
   sse_stream_with(topics, None, None, initial_events)
 end
@@ -686,11 +639,6 @@ fn optional_json_text(value: Option(Text)) : Json
   end
 end
 
-## Upgrades a `Response` into a live server-relayed Server-Sent Events stream in `mo serve`.
-## Requires a `Network` capability whose allowlist permits `relay.url`. When allowed, `mo serve`
-## flushes `res.body` first, opens the upstream HTTP/HTTPS request with per-chunk idle timeout,
-## and streams SSE frames/deltas until completion or error. When disallowed, emits the sanitized
-## error SSE event and leaves no relay effect attached.
 fn with_sse_relay(res: Response, net: Network, relay: SseRelay) : Response
   fields = [
     relay_auth_field("method", Json.String(relay.method)),
@@ -728,8 +676,6 @@ fn with_sse_relay(res: Response, net: Network, relay: SseRelay) : Response
   ensure_sse_headers(next)
 end
 
-## Builds a `200 OK` Server-Sent Events response that immediately emits `initial_events` and then
-## streams live upstream deltas/events according to `relay`, authorized by `net`.
 fn sse_relay_stream(net: Network, initial_events: List((Option(Text), Text)), relay: SseRelay) : Response
   payload = initial_events.map(format_sse_frame).join("")
   base = Response(
@@ -745,8 +691,6 @@ fn sse_relay_stream(net: Network, initial_events: List((Option(Text), Text)), re
   with_sse_relay(base, net, relay)
 end
 
-## Attaches a server-side SSE publish effect for `topic` onto any HTTP response.
-## `mo serve` broadcasts attached events to matching SSE and WebSocket subscribers on 2xx responses.
 fn with_sse_publish(res: Response, topic: Text, event: Option(Text), data: Text) : Response
   clean_topic = sanitize_sse_line(topic).trim
   return res if clean_topic.empty?
@@ -761,13 +705,10 @@ fn with_sse_publish(res: Response, topic: Text, event: Option(Text), data: Text)
   )
 end
 
-## Attaches a JSON-encoded server-side SSE publish effect onto an HTTP response.
 fn with_sse_publish_json(res: Response, topic: Text, event: Text, payload: Json) : Response
   with_sse_publish(res, topic, Some(event), payload.to_text)
 end
 
-## Enqueues a named background `job "name" handler` after a 2xx/3xx response flushes
-## or a WebSocket upgrade succeeds.
 fn with_job(res: Response, name: Text, payload: Bytes) : Response
   clean_name = sanitize_sse_line(name).trim
   return res if clean_name.empty?
@@ -779,12 +720,10 @@ fn with_job(res: Response, name: Text, payload: Bytes) : Response
   )
 end
 
-## Enqueues a named background `job "name" handler` execution with a JSON-encoded payload.
 fn with_job_json(res: Response, name: Text, payload: T) : Response where T: Json
   with_job(res, name, payload.to_json.to_text.bytes)
 end
 
-## Returns the subscribed SSE or WebSocket topics requested by an `Api.Response` (for `ApiTest.send`).
 fn sse_subscribe_topics(res: Response) : List(Text)
   var out = []
   for eff in res.effects
@@ -806,7 +745,6 @@ fn sse_subscribe_topics(res: Response) : List(Text)
   out
 end
 
-## Returns all SSE publish effects attached to an `Api.Response` (for `ApiTest.send`).
 fn sse_published_events(res: Response) : List(SsePublish)
   var out = []
   for eff in res.effects
@@ -825,7 +763,6 @@ fn sse_published_events(res: Response) : List(SsePublish)
   out
 end
 
-## Returns the outbound SSE relay effect attached to an `Api.Response` (for `ApiTest.send`).
 fn sse_relay_spec(res: Response) : Option(SseRelay)
   var found = None
   for eff in res.effects
@@ -845,7 +782,6 @@ fn sse_relay_spec(res: Response) : Option(SseRelay)
   found
 end
 
-## Returns all background `SpawnJob` directives attached to an `Api.Response` (for `ApiTest.send`).
 fn spawned_jobs(res: Response) : List((Text, Bytes))
   var out = []
   for eff in res.effects
@@ -861,12 +797,10 @@ fn spawned_jobs(res: Response) : List((Text, Bytes))
   out
 end
 
-## Decodes a response's body as UTF-8 text (or empty string if non-UTF-8).
 fn text(res: Response) : Text
   res.body.decode_utf8 or ""
 end
 
-## Parses a response's body as dynamic `Json`.
 fn json(res: Response) : Result(Json, Json.JsonError)
   Json.parse(res.body.decode_utf8 or "")
 end
@@ -882,7 +816,6 @@ fn path_segments(p: Text) : List(Text)
   rest.split("/")
 end
 
-## Matches a route template (`/users/:id`) against a request path, returning decoded `:param` values.
 fn match_path(pattern: Text, actual_path: Text) : Option(List(Text))
   examples
     match_path("/health", "/health") == Some([])
@@ -914,12 +847,10 @@ fn match_path(pattern: Text, actual_path: Text) : Option(List(Text))
   Some(captured)
 end
 
-## Renders a `Json` value to compact UTF-8 text.
 fn render_json(body_json: Json) : Text
   body_json.to_text
 end
 
-## Builds a JSON response from an already-constructed `Json` value.
 fn encoded_json_response(status: Int, body_json: Json) : Response
   Response(
     status: status,
@@ -1144,7 +1075,6 @@ fn optional_query_text(req: Request, name: Text) : Result(Option(Text), Response
   Ok(query_param(req, name))
 end
 
-## Formats a `Json.JsonDecodeError` on an incoming request body as a `422` validation response.
 fn body_decode_error(err: Json.JsonDecodeError) : Response
   case err
     Json.NotUtf8: validation_failure("/body", "request body is not valid UTF-8")
@@ -1155,7 +1085,6 @@ fn body_decode_error(err: Json.JsonDecodeError) : Response
   end
 end
 
-## Formats a domain error variant's `Json` encoding with its mapped HTTP status code.
 fn domain_error_response(status: Int, err_json: Json) : Response
   case err_json
     Json.String(code): encoded_json_response(status, Json.Object({"error": Json.String(code)}))
@@ -1206,7 +1135,6 @@ fn apply_cors(res: Response, origin: Text) : Response
   with_header(res, "Access-Control-Allow-Origin", origin)
 end
 
-## Interactive HTML OpenAPI explorer served at `GET /docs`.
 fn openapi_docs_html(title: Text) : Response
   page = """
     <!doctype html>
@@ -1320,7 +1248,6 @@ fn valid_static_subpath?(sub: Text) : Bool
   true
 end
 
-## Serves a static asset from `ReadFiles` for `ApiTest.send`, returning `None` when `req.path` is outside `prefix`.
 fn serve_static_fake(req: Request, prefix: Text, rel_dir: Text, files: ReadFiles) : Option(Response)
   matched_sub = if req.path == prefix
     Some("")
@@ -1381,17 +1308,14 @@ fn serve_static_fake(req: Request, prefix: Text, rel_dir: Text, files: ReadFiles
   )
 end
 
-## Encodes a JSON job payload for `ApiTest.run_job`.
 fn encode_job_payload(payload: Json) : Text
   payload.to_text
 end
 
-## Encodes a JSON job payload as UTF-8 bytes for `%api.job`.
 fn encode_job_payload_bytes(payload: Json) : Bytes
   payload.to_text.bytes
 end
 
-## Parses a JSON job payload, defaulting `""` to `Json.Null`.
 fn parse_job_payload(raw: Text) : Result(Json, Text)
   return Ok(Json.Null) if raw.empty?
   case Json.parse(raw)
@@ -1400,7 +1324,6 @@ fn parse_job_payload(raw: Text) : Result(Json, Text)
   end
 end
 
-## Parses a UTF-8 JSON job payload from raw bytes, defaulting empty bytes to `Json.Null`.
 fn parse_job_payload_bytes(raw: Bytes) : Result(Json, Text)
   return Ok(Json.Null) if raw.size == 0
   txt = case raw.decode_utf8
@@ -1410,7 +1333,6 @@ fn parse_job_payload_bytes(raw: Bytes) : Result(Json, Text)
   parse_job_payload(txt)
 end
 
-## Formats a `Json.JsonDecodeError` on a typed job payload as `Error(reason)`.
 fn job_decode_error(err: Json.JsonDecodeError) : Result(Unit, Text)
   case err
     Json.NotUtf8: Error("job payload is not valid UTF-8")
@@ -1421,22 +1343,18 @@ fn job_decode_error(err: Json.JsonDecodeError) : Result(Unit, Text)
   end
 end
 
-## Formats an unknown background job error for `%api.job`.
 fn unknown_job_error(name: Text) : Result(Unit, Text)
   Error("unknown job: #{name}")
 end
 
-## Names the job that failed at start for `ApiTest`.
 fn start_error(name: Text, reason: Text) : Result(Unit, Text)
   Error("job #{name} failed at start: #{reason}")
 end
 
-## Answers every `ApiTest` request once a job has failed at start.
 fn start_failed(reason: Text) : Response
   text_response(500, reason)
 end
 
-## Formats a SQLite open failure during `%api.job` execution.
 fn sqlite_job_error(err: SqliteError) : Result(Unit, Text)
   Error("sqlite open failed: #{err}")
 end

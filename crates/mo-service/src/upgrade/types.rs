@@ -1,6 +1,3 @@
-//! `UpgradeOld` source synthesis and `MOCS\x01` compile metadata builder
-//! (`src/tools/upgrade-types.c` and `src/tools/upgrade-metadata.c` parity).
-
 use std::fmt::Write as _;
 
 use mo_bytecode::types::TypeTable;
@@ -24,8 +21,6 @@ use crate::binary::compile_context::{
 
 use super::find_entry_service;
 
-/// Synthesizes `UpgradeOld*.mo` source modules exposing `svc_idx`'s `State` type and
-/// all reachable user-defined nominal types (`src/tools/upgrade-types.c:mo_upgrade_old_sources`).
 #[must_use]
 pub fn generate_upgrade_old_sources_for(
     program: &CheckedProgram,
@@ -150,13 +145,6 @@ pub fn generate_upgrade_old_sources_for(
             src.push_str("\nvalue\nend\n");
         }
 
-        // Only modules prefixed with UpgradeOld. (i.e. UpgradeOld.mo -> stored as UpgradeOld.State or UpgradeOld.<Name>.mo)
-        // Wait: match C's exact path: `module_name(&path) + ".mo"`!
-        // Note: in `mo_compile_files_read`, paths must start with `"UpgradeOld."` and end with `".mo"`.
-        // Wait: for `owner` module, C emits `UpgradeOld.mo` in `upgrade-types.c`, OR does `compile_files_read` allow `UpgradeOld.mo`?
-        // Look at `compile-metadata.c` line 25: `f->path.length < 13 || memcmp(f->path.bytes, "UpgradeOld.", 11) != 0`!
-        // WAIT: `UpgradeOld.mo` has length 13 and starts with `"UpgradeOld."` (`U-p-g-r-a-d-e-O-l-d-.-m-o` = 13 chars!!)!
-        // Let's verify: `"UpgradeOld.mo".len() == 13` and starts with `"UpgradeOld."` and ends with `".mo"`! YES!!
         let path = format!("{mod_name}.mo");
         out.push(CompileFile {
             path,
@@ -168,7 +156,6 @@ pub fn generate_upgrade_old_sources_for(
     Some(out)
 }
 
-/// Synthesizes `UpgradeOld*.mo` source modules for the sole durable actor in `program`.
 #[must_use]
 pub fn generate_upgrade_old_sources(program: &CheckedProgram) -> Option<Vec<CompileFile>> {
     let idx = find_durable_actor(program, None).ok()?;
@@ -309,22 +296,12 @@ fn format_fields(
     Some(())
 }
 
-/// Failure kind from building `MOCS\x01` compile metadata (`enum mo_upgrade_metadata_status`).
 #[derive(Debug, Clone)]
 pub enum MetadataError {
-    /// Timer interval expression trapped or returned a non-positive duration.
-    Timer {
-        /// Timer handler name.
-        name: String,
-        /// Rendered defect text (or reason).
-        defect: String,
-    },
-    /// Any other error building or encoding metadata.
+    Timer { name: String, defect: String },
     Other,
 }
 
-/// Computes canonical `MOCS\x01` compile metadata for durable actor `svc_idx`
-/// (`src/tools/upgrade-metadata.c:mo_upgrade_metadata`).
 pub fn build_compile_metadata_for(
     program: &CheckedProgram,
     image: &Image,
@@ -420,7 +397,6 @@ pub fn build_compile_metadata_for(
     write_compile_metadata(&meta).ok_or(MetadataError::Other)
 }
 
-/// Computes canonical `MOCS\x01` compile metadata for the sole durable actor in `program`.
 pub fn build_compile_metadata(
     program: &CheckedProgram,
     image: &Image,

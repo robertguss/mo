@@ -1,9 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Build-time generated contract tables parsed directly from `crates/mo-def/defs/`:
-//! `opcodes.def`, `prims.def`, `hostops.def`, `limits.h`, `codes.h`, `core.h`,
-//! `ops.def`, and `version.def`.
-
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -119,9 +115,6 @@ impl Opcode {
     }
 }
 
-/// Returns whether a Unicode scalar value is banned verbatim in Mo source (reference 2.1):
-/// C0 controls other than tab and line breaks, DEL, C1 controls, zero-width characters,
-/// direction overrides, and invisible formatting scalars.
 #[must_use]
 pub const fn is_invisible_scalar(c: u32) -> bool {
     (c < 32 && c != 9 && c != 10 && c != 13)
@@ -218,7 +211,7 @@ mod tests {
 
     #[test]
     fn pin_hostop_and_simop_counts_and_boundaries() {
-        assert_eq!(HOSTOP_COUNT, 126);
+        assert_eq!(HOSTOP_COUNT, 109);
         assert_eq!(HostOpId::ArgsList as u32, 0);
         assert_eq!(HostOpId::ConsoleFakeInput as u32, 10);
         assert_eq!(HostOpId::FilesSync as u32, 58);
@@ -233,12 +226,6 @@ mod tests {
         assert_eq!(HostOpId::CommandAllowLoopback as u32, 67);
         assert_eq!(HostOpId::CommandProcessWaitRaw as u32, 72);
         assert_eq!(HostOpId::CommandProcessPollRaw as u32, 73);
-        assert_eq!(HostOpId::DisplayOpenRaw as u32, 74);
-        assert_eq!(HostOpId::DisplayFakeRaw as u32, 86);
-        assert_eq!(HostOpId::DisplayFileDialogRaw as u32, 87);
-        assert_eq!(HostOpId::DisplaySetMenuRaw as u32, 88);
-        assert_eq!(HostOpId::DisplayLoadFontRaw as u32, 89);
-        assert_eq!(HostOpId::DisplayFakeDialogsRaw as u32, 90);
         assert_eq!(HostOpId::SqliteExecBatch as u32, 91);
         assert_eq!(HostOpId::FilesCrash as u32, 92);
         assert_eq!(HostOpId::ClockWithJitter as u32, 93);
@@ -253,6 +240,14 @@ mod tests {
             Some(HostOpId::CommandProcessCloseStdinRaw)
         );
         assert_eq!(HostOpId::from_u32(126), None);
+
+        for retired in 74..91 {
+            assert_eq!(HostOpId::from_u32(retired), None);
+        }
+        for entry in &HOSTOPS {
+            assert_eq!(HostOpId::from_u32(entry.op as u32), Some(entry.op));
+            assert_eq!(entry.op.info().id, entry.id);
+        }
 
         let args_list = HostOpId::ArgsList.info();
         assert_eq!(args_list.module, "Args");
@@ -307,7 +302,6 @@ mod tests {
         assert_eq!(limits::MO_LIMIT_OPEN_FOLDERS, 256);
         assert_eq!(limits::MO_LIMIT_OPEN_FILES, 64);
 
-        // Front-end & Core limits
         assert_eq!(limits::MO_LIMIT_FILE_SIZE, 8 << 20);
         assert_eq!(limits::MO_LIMIT_PROGRAM_SIZE, 64 << 20);
         assert_eq!(limits::MO_LIMIT_FILES, 4096);
@@ -396,9 +390,8 @@ mod tests {
         assert_eq!(CoreListNullaryOp::ALL.len(), 17);
         assert_eq!(CoreMapNullaryOp::ALL.len(), 12);
         assert_eq!(CoreSetOp::ALL.len(), 11);
-        assert_eq!(CoreIoNullaryOp::ALL.len(), 114);
+        assert_eq!(CoreIoNullaryOp::ALL.len(), 97);
 
-        // Verify round-trip wire_name <-> from_wire_name on every family.
         for &op in CoreTypedOp::ALL {
             assert_eq!(CoreTypedOp::from_wire_name(op.wire_name()), Some(op));
         }

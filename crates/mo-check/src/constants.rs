@@ -1,6 +1,3 @@
-//! Module constant inference, cycle detection, and dependency-based topological ordering
-//! (`src/check/constants.c` parity).
-
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap};
 
@@ -69,8 +66,6 @@ fn charge_arena(
     true
 }
 
-/// Resolves and typechecks every module constant in dependency order, detecting type cycles
-/// (`E0089`) (`mo_check_constants`).
 #[must_use]
 pub(crate) fn check_constants(
     modules: &ModuleSet,
@@ -879,8 +874,6 @@ enum CalleeTarget {
     Unknown,
 }
 
-/// Computes initialization order for all module constants, reporting `E0089` on cycles or
-/// `E1103` on unresolved higher-order calls (`mo_order_constants`).
 #[expect(
     clippy::too_many_arguments,
     reason = "constant dependency ordering threads shared checker arenas and program state"

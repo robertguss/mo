@@ -8,7 +8,7 @@ Guidance for coding agents (Claude Code, Codex, Cursor and others) working in th
 Mo is a pre-release language and runtime for "living software", designed for agents first. The
 toolchain is one pure-Rust program, `mo` (`check`, `run`, `test`, `format`, `fix`, `emit`, `build`,
 `serve`, `fetch`, `push`, `replay`, `rewind`, `query`, `rehearse`, `history`, `diff`, `install`, `mcp`, `lsp`, `deps`, `guide`, `doc`),
-built from an 18-crate Cargo workspace (`#![forbid(unsafe_code)]`, zero OpenSSL, zero system
+built from a 17-crate Cargo workspace (`#![forbid(unsafe_code)]`, zero OpenSSL, zero system
 `libsqlite3`) that compiles a whole program from source to bytecode and runs it on its own VM.
 Commit and PR titles say what the change does. Older commits and documents cite decisions as `D2xx`
 and tasks as `MO-NN`; neither numbering continues, and a decision is written as the rule itself in
@@ -78,7 +78,7 @@ ci/wait-for-results FILE [TIMEOUT]             # wait for a detached ci/check.sh
   (`ci/check_cli.py` and its `ci/cli_*.py` topic modules for CLI text/JSON goldens,
   `ci/check_golden.py`, `ci/check_errors.py`, `ci/check_format.py`, …); the `lean` group builds
   Mo Core in Lean and compares the pure-Rust toolchain with it; the `bench` group runs benchmark v0,
-  the three Mo-written tools and the learnability calculators. CLI behaviour changes usually need an
+  the head-to-head tasks and the three Mo-written tools. CLI behaviour changes usually need an
   edit to the `ci/cli_*.py` module for that topic, to `check()` in `ci/check_cli.py`, or to the
   goldens under `tests/cli/`.
 
@@ -149,7 +149,7 @@ loader and verifier (`crates/mo-bytecode`) → VM (`crates/mo-vm`). The VM never
 trees or Core.
 
 The workspace crates live under `crates/` (`mo-def`, `mo-base`, `mo-core`, `mo-syntax`, `mo-check`,
-`mo-lower`, `mo-codegen`, `mo-fe`, `mo-bytecode`, `mo-heap`, `mo-prim`, `mo-host`, `mo-gui`,
+`mo-lower`, `mo-codegen`, `mo-fe`, `mo-bytecode`, `mo-heap`, `mo-prim`, `mo-host`,
 `mo-vm`, `mo-test`, `mo-service`, `mo-upgrade`, `mo-cli`).
 
 Four shared contracts live in `crates/mo-def/defs/` (and are parsed at build time by `crates/mo-def/build.rs`); changing one means changing every side that reads it:

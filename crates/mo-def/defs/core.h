@@ -1,5 +1,3 @@
-/* Mo Core mirrors formal/MoCore/Syntax.lean, not the surface language or the VM's cells.
- * All pointers and lists belong to the caller's arena. Text may contain NUL. */
 #ifndef MO_CORE_H
 #define MO_CORE_H
 
@@ -18,8 +16,6 @@ typedef struct {
     size_t length;
 } mo_core_string;
 
-/* Arbitrary precision, including unchecked Int and Byte literals. Digits are ASCII, shortest
- * decimal, and never empty; zero is not negative. A natural uses the same representation. */
 typedef struct {
     mo_core_string digits;
     bool negative;
@@ -56,9 +52,7 @@ enum mo_core_cap_tag {
     MO_CORE_CAP_COMMAND,
     MO_CORE_CAP_SECURE_RANDOM,
     MO_CORE_CAP_FILE,
-    MO_CORE_CAP_PROCESS,
-    MO_CORE_CAP_DISPLAY,
-    MO_CORE_CAP_WINDOW
+    MO_CORE_CAP_PROCESS
 };
 struct mo_core_cap {
     enum mo_core_cap_tag tag;
@@ -146,7 +140,6 @@ struct mo_core_lit {
     } as;
 };
 
-/* Each operation family is distinct; equal spellings in two families are not interchangeable. */
 #include "core/ops.def"
 #define MO_CORE_OP(tag, text) MO_CORE_INT_OP_##tag,
 enum mo_core_int_op { MO_CORE_INT_OPS(MO_CORE_OP) };
@@ -461,8 +454,6 @@ typedef struct {
     size_t count;
 } mo_core_consts;
 
-/* Compiler-only side tables; see formal/TEXT.md for preorder and binder slot rules.
- * Everything is arena-owned, including filenames in mo_sources index order. */
 struct mo_core_span {
     bool some;
     struct mo_span value;
@@ -562,14 +553,12 @@ typedef struct {
     size_t count;
 } mo_core_module_metas;
 struct mo_core_metadata {
-    bool source; /* false is the explicit noSource form, never fabricated source information */
+    bool source;
     mo_core_string_list files;
     mo_core_module_metas modules;
     mo_core_fun_metas funs;
     mo_core_const_metas consts;
 };
-/* Program in Lean. Constants are in dependency order; entry is a resolved lookup key.
- * Metadata has no part in evaluation, typing or safety proofs. */
 struct mo_core {
     mo_core_data_list data;
     mo_core_funs funs;
@@ -578,7 +567,6 @@ struct mo_core {
     struct mo_core_metadata metadata;
 };
 
-/* Lossless transport is separate from VM values and structural observations. */
 typedef struct mo_core_value *mo_core_value;
 typedef struct {
     mo_core_value *items;
@@ -603,7 +591,6 @@ struct mo_core_root {
     bool some;
     mo_core_string text;
 };
-/* Independent of the folder root: none is real, some selects World.fakes. */
 struct mo_core_fake {
     bool some;
     mo_core_natural index;
@@ -668,11 +655,9 @@ typedef struct {
     struct mo_core_string_pair *items;
     size_t count;
 } mo_core_string_pairs;
-/* xoshiro256** words in reference s[0..3] order, not a seed or byte array. */
 struct mo_core_random_state {
     mo_core_bits s0, s1, s2, s3;
 };
-/* A fake state has no kind or nested store. List and pair order is retained. */
 struct mo_core_cap_state {
     mo_core_string_list args;
     mo_core_string_pairs env;
@@ -790,10 +775,6 @@ struct mo_core_run {
     mo_core_natural fuel;
 };
 
-/* A document's category is supplied by the caller, never guessed from its tag. Parse copies all
- * input into arena, returns NULL on error and adds one diagnostic (or increments dropped). Its
- * diagnostic spans use file 0 and byte offsets in text. Failure may leave allocations in arena.
- * Print appends a complete document including LF; on failure it restores out's length. */
 enum mo_core_text_kind {
     MO_CORE_TEXT_TYPE,
     MO_CORE_TEXT_CAP,
@@ -813,25 +794,12 @@ enum mo_core_text_kind {
     MO_CORE_TEXT_RANDOM_STATE
 };
 #define MO_CORE_TEXT_VERSION "0.13"
-/* Core parsing, printing, metadata validation and checking use bounded recursion.
- * Callers must run Core work on MO_SOURCE_STACK_SIZE via mo_with_stack (base/stack.h),
- * rather than relying on platform thread-stack defaults; see architecture section 12. */
 MO_MUST_USE void *mo_core_text_parse(struct mo_arena *arena, enum mo_core_text_kind kind,
                                      const char *text, size_t length, struct mo_diags *diags);
 MO_MUST_USE bool mo_core_text_print(enum mo_core_text_kind kind, const void *value,
                                     struct mo_buffer *out);
 
-/* The program-only interfaces used by lowering and code generation (architecture 12).
- * Parsing deliberately does not type-check. */
-/* Shape only, not source truth or Core typing; false also on scratch allocation failure.
- * Inputs must be complete arena trees with readable arrays, as for printing. */
 MO_MUST_USE bool mo_core_metadata_valid(const struct mo_core *core);
-/* The executable Lean checker's verdict, plus metadata shape and base/limits.h bounds.
- * Inputs are complete parsed or arena-built trees with valid tags and readable arrays.
- * Does not mutate Core. On refusal, appends the first implementation diagnostic;
- * the owned label names the declaration and relevant expression/type context.
- * Uses expression spans, then declaration spans; without either, file UINT32_MAX,
- * start/end zero. E1052/E1053 report resource limits, not typing bugs. */
 MO_MUST_USE bool mo_core_check(const struct mo_core *core, struct mo_diags *diags);
 MO_MUST_USE bool mo_core_check_services(const struct mo_core *core,
                                         const struct mo_services *services, struct mo_diags *diags);

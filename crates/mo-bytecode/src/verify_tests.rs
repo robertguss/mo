@@ -12,10 +12,6 @@ use crate::{
     TypeKind, fnv1a, load, verify::visit_readable,
 };
 
-// ============================================================================
-// Wire-format `.bc` v0.3 test builder
-// ============================================================================
-
 #[derive(Default)]
 struct BcBuilder {
     strings: Vec<String>,
@@ -35,7 +31,7 @@ type CaseSpec<'a> = (&'a str, Vec<(Option<&'a str>, u32)>);
 impl BcBuilder {
     fn new() -> Self {
         let mut b = Self::default();
-        b.add_string("Main"); // 0
+        b.add_string("Main");
         b.modules.push(ModuleDef {
             name: 0,
             types: Vec::new(),
@@ -356,14 +352,12 @@ impl BcBuilder {
         let mut body = Vec::new();
         let w = |buf: &mut Vec<u8>, v: u32| buf.extend_from_slice(&v.to_le_bytes());
 
-        // 0: STRINGS
         w(&mut body, self.strings.len() as u32);
         for s in &self.strings {
             w(&mut body, s.len() as u32);
             body.extend_from_slice(s.as_bytes());
         }
 
-        // 1: TYPES
         w(&mut body, self.types.len() as u32);
         for t in &self.types {
             w(&mut body, t.kind as u32);
@@ -423,7 +417,6 @@ impl BcBuilder {
             }
         }
 
-        // 2: LAYOUTS
         w(&mut body, self.layouts.len() as u32);
         for l in &self.layouts {
             w(&mut body, l.kind as u32);
@@ -440,7 +433,6 @@ impl BcBuilder {
             }
         }
 
-        // 3: CONSTANTS
         w(&mut body, self.constants.len() as u32);
         for c in &self.constants {
             w(&mut body, c.ty);
@@ -461,7 +453,6 @@ impl BcBuilder {
             }
         }
 
-        // 4: GLOBALS
         w(&mut body, self.globals.len() as u32);
         for g in &self.globals {
             w(&mut body, g.ty);
@@ -469,13 +460,11 @@ impl BcBuilder {
             w(&mut body, g.module);
         }
 
-        // 5: INIT
         w(&mut body, self.init.len() as u32);
         for &i in &self.init {
             w(&mut body, i);
         }
 
-        // 6: FUNCTIONS
         w(&mut body, self.functions.len() as u32);
         for f in &self.functions {
             w(&mut body, f.name);
@@ -502,7 +491,6 @@ impl BcBuilder {
             }
         }
 
-        // 7: MODULES
         w(&mut body, self.modules.len() as u32);
         for m in &self.modules {
             w(&mut body, m.name);
@@ -521,14 +509,12 @@ impl BcBuilder {
             }
         }
 
-        // 8: FILES
         w(&mut body, self.files.len() as u32);
         for f in &self.files {
             w(&mut body, f.len() as u32);
             body.extend_from_slice(f);
         }
 
-        // 9: DEBUG
         w(&mut body, self.debug.len() as u32);
         for d in &self.debug {
             w(&mut body, d.spans.len() as u32);
@@ -593,10 +579,6 @@ fn assert_reject(b: &BcBuilder, needle: &str) {
     );
 }
 
-// ============================================================================
-// Positive verifier tests
-// ============================================================================
-
 #[test]
 fn valid_control_flow_clear_loop_and_readable_replay() {
     let mut b = BcBuilder::new();
@@ -608,9 +590,6 @@ fn valid_control_flow_clear_loop_and_readable_replay() {
     let s_hi = b.add_string("hi");
     let c_hi = b.add_const(t_text, ConstantValue::Text(s_hi));
 
-    // Loop that initializes r1..r4 inside the loop body, uses them,
-    // and clears r1..r4 before jumping back to loop header so register states agree!
-    // r0: Int (param), r1: Bool, r2: Text, r3: Int, r4: Text (owned dup)
     let mut code = Vec::new();
     let p_hdr = emit(&mut code, Opcode::Const, 0, &[3, c_zero]);
     emit(&mut code, Opcode::EqInt, 0, &[1, 0, 3]);
@@ -641,7 +620,6 @@ fn valid_control_flow_clear_loop_and_readable_replay() {
     );
 
     let file = b.load_checked().expect("loop with CLEAR must verify");
-    // Check `registers_readable` at p_drop (r0, r1, r2, r3, r4 all readable) vs p_hdr (only r0).
     assert_eq!(
         file.registers_readable(0, p_hdr).unwrap(),
         vec![true, false, false, false, false]
@@ -651,7 +629,6 @@ fn valid_control_flow_clear_loop_and_readable_replay() {
         vec![true, true, true, true, true]
     );
 
-    // Check `visit_readable` matches `registers_readable` at every visited PC.
     let mut visited = Vec::new();
     visit_readable(&file, 0, |pc, mask| {
         visited.push((pc, mask.to_vec()));
@@ -677,15 +654,6 @@ fn valid_switch_case_field_reset_reuse_and_free_token() {
     );
     let l_pair = b.add_layout(LayoutKind::Case, t_pair, 1, NO_INDEX, vec![t_int, t_int]);
 
-    // fn bump(r0: Node owned) -> Node
-    //   switch r0 -> [empty_arm, pair_arm]
-    //   empty_arm: ret r0
-    //   pair_arm:
-    //     r1 = case_field r0, case 1, field 0
-    //     r2 = case_field r0, case 1, field 1
-    //     r3 = reset r0
-    //     r4 = reuse r3, l_pair, (r2, r1)
-    //     ret r4
     let mut code = Vec::new();
     let p_sw = emit(&mut code, Opcode::Switch, 2, &[0, 0, 0]);
     let p_empty = emit(&mut code, Opcode::Ret, 0, &[0]);
@@ -708,7 +676,6 @@ fn valid_switch_case_field_reset_reuse_and_free_token() {
         code,
     );
 
-    // Also test FREE_TOKEN path.
     let mut code2 = Vec::new();
     let p_sw2 = emit(&mut code2, Opcode::Switch, 2, &[0, 0, 0]);
     let p_e2 = emit(&mut code2, Opcode::Drop, 0, &[0]);
@@ -745,14 +712,13 @@ fn valid_closures_tail_calls_globals_and_spec_hostops() {
     let t_text = b.add_prim(TypeKind::Text);
     let t_console = b.add_cap(Capability::Console);
     let t_fn_int = b.add_fn_type(vec![t_int], t_int);
-    let t_env_clos = b.add_env_type(0); // closure will be fn 0
+    let t_env_clos = b.add_env_type(0);
 
     let c_one = b.add_const(t_int, ConstantValue::Immediate64(1i64.to_le_bytes()));
     let c_two = b.add_const(t_int, ConstantValue::Immediate64(2i64.to_le_bytes()));
     let s_hello = b.add_string("hello");
     let c_hello = b.add_const(t_text, ConstantValue::Text(s_hello));
 
-    // fn 0: closure(r0: Int, r1: env(fn0) owned) -> Int { r2 = field r1, 0; drop r1; r3 = r0 + r2; ret r3 }
     let mut clos_code = Vec::new();
     emit(&mut clos_code, Opcode::Field, 0, &[2, 1, 0]);
     emit(&mut clos_code, Opcode::Drop, 0, &[1]);
@@ -776,11 +742,9 @@ fn valid_closures_tail_calls_globals_and_spec_hostops() {
         vec![t_int],
     );
 
-    // Globals g0, g1 with init_g0 and init_g1 (init_g1 reads g0 via helper).
     let g0 = b.add_global(t_int, "G0");
     let g1 = b.add_global(t_int, "G1");
 
-    // fn 1: helper reads g0
     let mut help_code = Vec::new();
     emit(&mut help_code, Opcode::Global, 0, &[0, g0]);
     emit(&mut help_code, Opcode::Ret, 0, &[0]);
@@ -795,7 +759,6 @@ fn valid_closures_tail_calls_globals_and_spec_hostops() {
         help_code,
     );
 
-    // fn 2: init_g0 sets g0 = 1
     let mut i0_code = Vec::new();
     emit(&mut i0_code, Opcode::Const, 0, &[0, c_one]);
     emit(&mut i0_code, Opcode::SetGlobal, 0, &[g0, 0]);
@@ -813,7 +776,6 @@ fn valid_closures_tail_calls_globals_and_spec_hostops() {
         i0_code,
     );
 
-    // fn 3: init_g1 calls helper, makes closure capturing g0, tail-calls? no, calls closure, sets g1
     let mut i1_code = Vec::new();
     emit(&mut i1_code, Opcode::Call, 0, &[0, fn_help]);
     emit(&mut i1_code, Opcode::MakeClosure, 1, &[1, fn_clos, 0]);
@@ -834,7 +796,6 @@ fn valid_closures_tail_calls_globals_and_spec_hostops() {
     );
     b.init = vec![fn_i0, fn_i1];
 
-    // fn 4: spec Test using `spec_only` hostop `Console.fake_input` + `Console.print`
     let t_list_text = b.add_list(t_text);
     let t_list_empty_sig = b.add_fn_type(vec![], t_list_text);
     let mut test_code = Vec::new();
@@ -897,13 +858,8 @@ fn older_fuzz_corpus_seeds_rejected_cleanly_for_version() {
     }
 }
 
-// ============================================================================
-// Negative verifier tests: CFG, ownership/borrow, tokens, types, spec, limits
-// ============================================================================
-
 #[test]
 fn reject_cfg_structural_errors() {
-    // 1. Empty function
     {
         let mut b = BcBuilder::new();
         let t_int = b.add_prim(TypeKind::Int);
@@ -920,7 +876,6 @@ fn reject_cfg_structural_errors() {
         assert_reject(&b, "no entry instruction");
     }
 
-    // 2. Fallthrough past code end
     {
         let mut b = BcBuilder::new();
         let t_int = b.add_prim(TypeKind::Int);
@@ -940,15 +895,14 @@ fn reject_cfg_structural_errors() {
         assert_reject(&b, "falls off code");
     }
 
-    // 3. Mid-instruction jump target
     {
         let mut b = BcBuilder::new();
         let t_int = b.add_prim(TypeKind::Int);
         let c0 = b.add_const(t_int, ConstantValue::Immediate64(0i64.to_le_bytes()));
         let mut code = Vec::new();
-        emit(&mut code, Opcode::Jump, 0, &[3]); // pc=0..2; next insn is at pc=2 (len 3), so pc=3 is mid-insn!
-        emit(&mut code, Opcode::Const, 0, &[0, c0]); // pc=2..5
-        emit(&mut code, Opcode::Ret, 0, &[0]); // pc=5..7
+        emit(&mut code, Opcode::Jump, 0, &[3]);
+        emit(&mut code, Opcode::Const, 0, &[0, c0]);
+        emit(&mut code, Opcode::Ret, 0, &[0]);
         b.add_fn(
             "mid_jump",
             FunctionKind::Function,
@@ -962,7 +916,6 @@ fn reject_cfg_structural_errors() {
         assert_reject(&b, "target not a boundary");
     }
 
-    // 4. Unreachable instruction
     {
         let mut b = BcBuilder::new();
         let t_int = b.add_prim(TypeKind::Int);
@@ -985,7 +938,6 @@ fn reject_cfg_structural_errors() {
 
 #[test]
 fn reject_ownership_borrow_and_linear_errors() {
-    // 1. Uninitialized register read
     {
         let mut b = BcBuilder::new();
         let t_int = b.add_prim(TypeKind::Int);
@@ -1004,13 +956,12 @@ fn reject_ownership_borrow_and_linear_errors() {
         assert_reject(&b, "not readable");
     }
 
-    // 2. Use-after-move on owned reference
     {
         let mut b = BcBuilder::new();
         let t_text = b.add_prim(TypeKind::Text);
         let mut code = Vec::new();
         emit(&mut code, Opcode::Move, 0, &[1, 0]);
-        emit(&mut code, Opcode::Move, 0, &[2, 0]); // r0 already moved!
+        emit(&mut code, Opcode::Move, 0, &[2, 0]);
         emit(&mut code, Opcode::Drop, 0, &[2]);
         emit(&mut code, Opcode::Ret, 0, &[1]);
         b.add_fn(
@@ -1026,7 +977,6 @@ fn reject_ownership_borrow_and_linear_errors() {
         assert_reject(&b, "not readable");
     }
 
-    // 3. Double drop
     {
         let mut b = BcBuilder::new();
         let t_text = b.add_prim(TypeKind::Text);
@@ -1051,14 +1001,13 @@ fn reject_ownership_borrow_and_linear_errors() {
         assert_reject(&b, "not readable");
     }
 
-    // 4. Overwriting owned reference without dropping
     {
         let mut b = BcBuilder::new();
         let t_text = b.add_prim(TypeKind::Text);
         let s = b.add_string("x");
         let c = b.add_const(t_text, ConstantValue::Text(s));
         let mut code = Vec::new();
-        emit(&mut code, Opcode::Const, 0, &[0, c]); // overwrites owned r0!
+        emit(&mut code, Opcode::Const, 0, &[0, c]);
         emit(&mut code, Opcode::Dup, 0, &[1, 0]);
         emit(&mut code, Opcode::Ret, 0, &[1]);
         b.add_fn(
@@ -1074,13 +1023,12 @@ fn reject_ownership_borrow_and_linear_errors() {
         assert_reject(&b, "overwrites ownership");
     }
 
-    // 5. Leaked owned reference on RET
     {
         let mut b = BcBuilder::new();
         let t_text = b.add_prim(TypeKind::Text);
         let t_int = b.add_prim(TypeKind::Int);
         let mut code = Vec::new();
-        emit(&mut code, Opcode::Ret, 0, &[1]); // r0 (owned Text) leaked!
+        emit(&mut code, Opcode::Ret, 0, &[1]);
         b.add_fn(
             "leak_ret",
             FunctionKind::Function,
@@ -1097,13 +1045,12 @@ fn reject_ownership_borrow_and_linear_errors() {
         assert_reject(&b, "return leaves ownership");
     }
 
-    // 6. Consuming a borrowed parameter (`DROP` on borrowed param)
     {
         let mut b = BcBuilder::new();
         let t_text = b.add_prim(TypeKind::Text);
         let t_int = b.add_prim(TypeKind::Int);
         let mut code = Vec::new();
-        emit(&mut code, Opcode::Drop, 0, &[0]); // r0 is Borrowed!
+        emit(&mut code, Opcode::Drop, 0, &[0]);
         emit(&mut code, Opcode::Ret, 0, &[1]);
         b.add_fn(
             "consume_borrowed",
@@ -1121,7 +1068,6 @@ fn reject_ownership_borrow_and_linear_errors() {
         assert_reject(&b, "consume needs an owned reference");
     }
 
-    // 7. Returning a borrowed constant directly (consumes borrowed ref)
     {
         let mut b = BcBuilder::new();
         let t_text = b.add_prim(TypeKind::Text);
@@ -1143,7 +1089,6 @@ fn reject_ownership_borrow_and_linear_errors() {
         assert_reject(&b, "consume needs an owned reference");
     }
 
-    // 8. Tail-call passing owned ref to borrowed parameter
     {
         let mut b = BcBuilder::new();
         let t_text = b.add_prim(TypeKind::Text);
@@ -1177,7 +1122,6 @@ fn reject_ownership_borrow_and_linear_errors() {
         assert_reject(&b, "tail borrow needs a borrowed reference");
     }
 
-    // 9. Repeated consumed register in one instruction
     {
         let mut b = BcBuilder::new();
         let t_text = b.add_prim(TypeKind::Text);
@@ -1190,7 +1134,7 @@ fn reject_ownership_borrow_and_linear_errors() {
             vec![t_text, t_text],
         );
         let mut code = Vec::new();
-        emit(&mut code, Opcode::Construct, 2, &[1, l_tup, 0, 0]); // r0 consumed twice!
+        emit(&mut code, Opcode::Construct, 2, &[1, l_tup, 0, 0]);
         emit(&mut code, Opcode::Ret, 0, &[1]);
         b.add_fn(
             "repeat_consume",
@@ -1208,7 +1152,6 @@ fn reject_ownership_borrow_and_linear_errors() {
 
 #[test]
 fn reject_cfg_join_mismatches() {
-    // 1. Branch join with ownership mismatch (one branch drops r1, other doesn't)
     {
         let mut b = BcBuilder::new();
         let t_bool = b.add_prim(TypeKind::Bool);
@@ -1243,7 +1186,6 @@ fn reject_cfg_join_mismatches() {
         assert_reject(&b, "register states disagree at join");
     }
 
-    // 2. Loop backedge without CLEAR (register uninit on entry, value on backedge)
     {
         let mut b = BcBuilder::new();
         let t_bool = b.add_prim(TypeKind::Bool);
@@ -1274,7 +1216,6 @@ fn reject_cfg_join_mismatches() {
 
 #[test]
 fn reject_token_and_case_field_errors() {
-    // 1. CASE_FIELD without dominating SWITCH
     {
         let mut b = BcBuilder::new();
         let t_int = b.add_prim(TypeKind::Int);
@@ -1295,7 +1236,6 @@ fn reject_token_and_case_field_errors() {
         assert_reject(&b, "case is not known");
     }
 
-    // 2. REUSE with mismatched layout vs RESET token
     {
         let mut b = BcBuilder::new();
         let t_int = b.add_prim(TypeKind::Int);
@@ -1328,14 +1268,13 @@ fn reject_token_and_case_field_errors() {
         assert_reject(&b, "reuse layout differs from token");
     }
 
-    // 3. FREE_TOKEN on a non-token register
     {
         let mut b = BcBuilder::new();
         let t_int = b.add_prim(TypeKind::Int);
         let t_r1 = b.add_record("R1", &[("a", t_int)]);
         let _l1 = b.add_layout(LayoutKind::Record, t_r1, NO_INDEX, NO_INDEX, vec![t_int]);
         let mut code = Vec::new();
-        emit(&mut code, Opcode::FreeToken, 0, &[0]); // r0 is Owned, not Token!
+        emit(&mut code, Opcode::FreeToken, 0, &[0]);
         emit(&mut code, Opcode::Ret, 0, &[1]);
         b.add_fn(
             "bad_free",
@@ -1353,7 +1292,6 @@ fn reject_token_and_case_field_errors() {
         assert_reject(&b, "not a token");
     }
 
-    // 4. Leaked reuse token on RET
     {
         let mut b = BcBuilder::new();
         let t_int = b.add_prim(TypeKind::Int);
@@ -1361,7 +1299,7 @@ fn reject_token_and_case_field_errors() {
         let _l1 = b.add_layout(LayoutKind::Record, t_r1, NO_INDEX, NO_INDEX, vec![t_int]);
         let mut code = Vec::new();
         emit(&mut code, Opcode::Reset, 0, &[2, 0]);
-        emit(&mut code, Opcode::Ret, 0, &[1]); // token in r2 leaked!
+        emit(&mut code, Opcode::Ret, 0, &[1]);
         b.add_fn(
             "leak_tok",
             FunctionKind::Function,
@@ -1378,7 +1316,6 @@ fn reject_token_and_case_field_errors() {
         assert_reject(&b, "return leaves ownership or token");
     }
 
-    // 5. RESET on a non-boxed choice case
     {
         let mut b = BcBuilder::new();
         let t_int = b.add_prim(TypeKind::Int);
@@ -1386,7 +1323,7 @@ fn reject_token_and_case_field_errors() {
         let mut code = Vec::new();
         let p_sw = emit(&mut code, Opcode::Switch, 2, &[0, 0, 0]);
         let p_none = emit(&mut code, Opcode::Ret, 0, &[0]);
-        let p_some = emit(&mut code, Opcode::Reset, 0, &[1, 0]); // Some(Int) is Inline, not Boxed!
+        let p_some = emit(&mut code, Opcode::Reset, 0, &[1, 0]);
         emit(&mut code, Opcode::FreeToken, 0, &[1]);
         emit(&mut code, Opcode::Ret, 0, &[0]);
         code[p_sw as usize + 2] = p_none;
@@ -1407,7 +1344,6 @@ fn reject_token_and_case_field_errors() {
 
 #[test]
 fn reject_type_ability_spec_and_global_init_errors() {
-    // 1. `spec_only` hostop (`Console.fake_input`) in non-spec function
     {
         let mut b = BcBuilder::new();
         let t_text = b.add_prim(TypeKind::Text);
@@ -1431,7 +1367,7 @@ fn reject_type_ability_spec_and_global_init_errors() {
         b.add_fn(
             "bad_spec_host",
             FunctionKind::Function,
-            false, // NOT spec_code!
+            false,
             vec![],
             t_console,
             vec![],
@@ -1441,7 +1377,6 @@ fn reject_type_ability_spec_and_global_init_errors() {
         assert_reject(&b, "spec host in non-spec code");
     }
 
-    // 2. `FAIL` outside spec_code
     {
         let mut b = BcBuilder::new();
         let t_text = b.add_prim(TypeKind::Text);
@@ -1464,7 +1399,6 @@ fn reject_type_ability_spec_and_global_init_errors() {
         assert_reject(&b, "fail outside spec code");
     }
 
-    // 3. `SIM` START outside spec_code
     {
         let mut b = BcBuilder::new();
         let t_sim = b.add_cap(Capability::Simulation);
@@ -1492,7 +1426,6 @@ fn reject_type_ability_spec_and_global_init_errors() {
         assert_reject(&b, "simulation start in non-spec code");
     }
 
-    // 4. `EQUAL` on a type without Equal ability (Function)
     {
         let mut b = BcBuilder::new();
         let t_int = b.add_prim(TypeKind::Int);
@@ -1517,7 +1450,6 @@ fn reject_type_ability_spec_and_global_init_errors() {
         assert_reject(&b, "equal lacks Equal");
     }
 
-    // 5. `Map` key lacking `Hash` ability (Float)
     {
         let mut b = BcBuilder::new();
         let t_float = b.add_prim(TypeKind::Float);
@@ -1526,7 +1458,6 @@ fn reject_type_ability_spec_and_global_init_errors() {
         assert_reject(&b, "lacks Hash");
     }
 
-    // 6. `Set` element lacking `Hash` ability (Function)
     {
         let mut b = BcBuilder::new();
         let t_int = b.add_prim(TypeKind::Int);
@@ -1535,7 +1466,6 @@ fn reject_type_ability_spec_and_global_init_errors() {
         assert_reject(&b, "lacks Hash");
     }
 
-    // 7. `PRIM` signature mismatch (`Int.abs` with Text)
     {
         let mut b = BcBuilder::new();
         let t_text = b.add_prim(TypeKind::Text);
@@ -1561,7 +1491,6 @@ fn reject_type_ability_spec_and_global_init_errors() {
         assert_reject(&b, "primitive signature or constraint");
     }
 
-    // 8. `SET_GLOBAL` outside init function
     {
         let mut b = BcBuilder::new();
         let t_int = b.add_prim(TypeKind::Int);
@@ -1601,7 +1530,6 @@ fn reject_type_ability_spec_and_global_init_errors() {
         assert_reject(&b, "global store outside init");
     }
 
-    // 9. Init reads an unset global (global 1 before global 1 is initialized)
     {
         let mut b = BcBuilder::new();
         let t_int = b.add_prim(TypeKind::Int);
@@ -1612,7 +1540,7 @@ fn reject_type_ability_spec_and_global_init_errors() {
         let c_one = b.add_const(t_int, ConstantValue::Immediate64(1i64.to_le_bytes()));
 
         let mut i0_code = Vec::new();
-        emit(&mut i0_code, Opcode::Global, 0, &[0, g1]); // g1 not set yet!
+        emit(&mut i0_code, Opcode::Global, 0, &[0, g1]);
         emit(&mut i0_code, Opcode::SetGlobal, 0, &[g0, 0]);
         emit(&mut i0_code, Opcode::Const, 0, &[1, c_unit]);
         emit(&mut i0_code, Opcode::Ret, 0, &[1]);
@@ -1646,7 +1574,6 @@ fn reject_type_ability_spec_and_global_init_errors() {
         assert_reject(&b, "init reads an unset global");
     }
 
-    // 10. Init function returns without setting its global
     {
         let mut b = BcBuilder::new();
         let t_int = b.add_prim(TypeKind::Int);
@@ -1673,8 +1600,6 @@ fn reject_type_ability_spec_and_global_init_errors() {
 
 #[test]
 fn reject_verifier_limits_register_blocks_and_work_budget() {
-    // 1. MO_LIMIT_FUNCTION_REGISTER_BLOCKS:
-    // Exact boundary passes; +1 block fails with ErrorKind::Limit.
     for extra in [0usize, 1usize] {
         let mut b = BcBuilder::new();
         let t_int = b.add_prim(TypeKind::Int);
@@ -1709,9 +1634,6 @@ fn reject_verifier_limits_register_blocks_and_work_budget() {
         }
     }
 
-    // 2. MO_LIMIT_VERIFY_WORK_PER_WORD:
-    // Many branches into one join block stay below MO_LIMIT_FUNCTION_REGISTER_BLOCKS
-    // while exhausting the wire-proportional work budget.
     {
         let mut b = BcBuilder::new();
         let t_bool = b.add_prim(TypeKind::Bool);
@@ -1758,10 +1680,6 @@ fn reject_verifier_limits_register_blocks_and_work_budget() {
     }
 }
 
-// ============================================================================
-// Deterministic `.bc` loader & verifier mutation fuzz test (>= 5,000 iters)
-// ============================================================================
-
 struct SplitMix64(u64);
 
 impl SplitMix64 {
@@ -1788,7 +1706,6 @@ fn recompute_checksum(buf: &mut [u8]) {
 fn synthetic_fuzz_seeds() -> Vec<Vec<u8>> {
     let mut seeds = Vec::new();
 
-    // Seed A: BigInt + Text + Bytes + closure + switch + reset/reuse + global/init.
     let mut b = BcBuilder::new();
     let t_int = b.add_prim(TypeKind::Int);
     let t_big = b.add_prim(TypeKind::BigInt);
@@ -1858,7 +1775,6 @@ fn synthetic_fuzz_seeds() -> Vec<Vec<u8>> {
     assert!(load(&raw).is_ok(), "synthetic fuzz seed A must be valid");
     seeds.push(raw);
 
-    // Seed B: closures, Map/Set/List, primitives, spec Test + Console.fake_input + loop/CLEAR.
     let mut b2 = BcBuilder::new();
     let t_int = b2.add_prim(TypeKind::Int);
     let t_bool = b2.add_prim(TypeKind::Bool);
@@ -1978,8 +1894,6 @@ fn fuzz_bc_mutations_never_panic() {
         let data = fs::read(corpus_dir.join(entry)).expect("read corpus seed");
         seeds.push(data);
     }
-    // Also include a truncated slice of `simulation.bc` (full file is 150 KB; slicing keeps
-    // 6,000 mutations fast while still exercising the simulation/service wire layout).
     if let Ok(sim) = fs::read(corpus_dir.join("simulation.bc")) {
         seeds.push(sim[..sim.len().min(4096)].to_vec());
     }
@@ -2011,37 +1925,31 @@ fn fuzz_bc_mutations_never_panic() {
         let mutations = 1 + rng.next_usize(4);
         for _ in 0..mutations {
             match rng.next_usize(8) {
-                // Bit flip
                 0 if !buf.is_empty() => {
                     let pos = rng.next_usize(buf.len());
                     let bit = 1u8 << rng.next_usize(8);
                     buf[pos] ^= bit;
                 }
-                // Random byte overwrite
                 1 if !buf.is_empty() => {
                     let pos = rng.next_usize(buf.len());
                     buf[pos] = (rng.next_u64() & 0xff) as u8;
                 }
-                // Word-aligned interesting boundary value (targets counts, opcodes, indices, offsets)
                 2 if buf.len() >= BYTECODE_HEADER_SIZE + 4 => {
                     let word_count = (buf.len() - BYTECODE_HEADER_SIZE) / 4;
                     let off = BYTECODE_HEADER_SIZE + rng.next_usize(word_count) * 4;
                     let val = interesting_words[rng.next_usize(interesting_words.len())];
                     buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
                 }
-                // Truncation
                 3 if !buf.is_empty() => {
                     let new_len = rng.next_usize(buf.len());
                     buf.truncate(new_len);
                 }
-                // Append trailing junk
                 4 => {
                     let extra = 1 + rng.next_usize(16);
                     for _ in 0..extra {
                         buf.push((rng.next_u64() & 0xff) as u8);
                     }
                 }
-                // Splice prefix of this seed with suffix of another seed
                 5 if !buf.is_empty() => {
                     let other = &seeds[rng.next_usize(seeds.len())];
                     if !other.is_empty() {
@@ -2051,14 +1959,12 @@ fn fuzz_bc_mutations_never_panic() {
                         buf.extend_from_slice(&other[cut_b..]);
                     }
                 }
-                // Small byte deletion inside payload
                 6 if buf.len() > BYTECODE_HEADER_SIZE + 4 => {
                     let start =
                         BYTECODE_HEADER_SIZE + rng.next_usize(buf.len() - BYTECODE_HEADER_SIZE);
                     let del = (1 + rng.next_usize(8)).min(buf.len() - start);
                     buf.drain(start..start + del);
                 }
-                // Header mutation (magic/version/flags)
                 _ => {
                     if buf.len() >= 12 {
                         let pos = rng.next_usize(12);
@@ -2068,8 +1974,6 @@ fn fuzz_bc_mutations_never_panic() {
             }
         }
 
-        // 85% of iterations repair the checksum so mutations penetrate past header validation
-        // directly into section decoding, structural validation, and dataflow verification.
         if iter % 7 != 0 {
             recompute_checksum(&mut buf);
         }
@@ -2077,7 +1981,6 @@ fn fuzz_bc_mutations_never_panic() {
         match load(&buf) {
             Ok(file) => {
                 accepted += 1;
-                // Every accepted mutated file must also replay `registers_readable` cleanly.
                 for (fi, f) in file.functions.iter().enumerate().take(8) {
                     if !f.code.is_empty() {
                         let mask = file

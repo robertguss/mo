@@ -1,5 +1,3 @@
-//! Balanced Karatsuba decimal-to-binary conversion matching `src/codegen/bigint.c`.
-
 use mo_bytecode::BigIntSign;
 use mo_core::CoreInteger;
 use mo_def::limits::{MO_LIMIT_CODEGEN_BIGINT_WORK, MO_LIMIT_CORE_TEXT_SIZE};
@@ -7,7 +5,6 @@ use mo_def::limits::{MO_LIMIT_CODEGEN_BIGINT_WORK, MO_LIMIT_CORE_TEXT_SIZE};
 const DECIMAL_BASE: i128 = 1_000_000_000;
 const MULTIPLY_LEAF: usize = 16;
 
-/// Error returned when decimal BigInt conversion exceeds its work budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BigIntWorkLimit;
 
@@ -20,13 +17,12 @@ fn charge(work: &mut usize, amount: usize) -> Result<(), BigIntWorkLimit> {
     Ok(())
 }
 
-/// Predicts coefficient work before allocating scratch (matches `fits_work` in `bigint.c`).
 fn fits_work(chunks: usize, mut work: usize) -> bool {
     let limit = MO_LIMIT_CODEGEN_BIGINT_WORK as usize;
     if charge(&mut work, 2 * chunks).is_err() {
         return false;
     }
-    let mut multiplication: usize = 3; // M(1)
+    let mut multiplication: usize = 3;
     let mut stride: usize = 1;
     while stride < chunks {
         let groups = chunks / (2 * stride);
@@ -57,8 +53,6 @@ struct Frame {
     stage: u8,
 }
 
-/// Iterative Karatsuba multiplication over offsets inside `storage` (zero raw pointers,
-/// zero recursion, exact work accounting matching `multiply` in `src/codegen/bigint.c`).
 fn multiply(
     storage: &mut [i128],
     a_off: usize,
@@ -164,8 +158,6 @@ fn normalize(
     Ok(())
 }
 
-/// Converts a canonical decimal [`CoreInteger`] into `(BigIntSign, Vec<u8>)` little-endian
-/// canonical magnitude bytes, enforcing `MO_LIMIT_CODEGEN_BIGINT_WORK`.
 pub fn convert_bigint(
     integer: &CoreInteger,
     work: &mut usize,

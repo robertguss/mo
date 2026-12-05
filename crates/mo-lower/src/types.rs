@@ -1,6 +1,3 @@
-//! Canonical Core type interning, monomorphized function & nominal data instance tables,
-//! ability proof substitution, and built-in/user constructor descriptors (`src/lower/types.c` parity).
-
 use mo_check::{
     AbilityImplementationKind, CheckedAbilityUse, CheckedFuncId, DataSignature, ModuleId, ProofId,
     SourceType, SourceTypeKind, SymRef, TypeArgument, TypeId,
@@ -213,8 +210,6 @@ fn make_type(p: &mut Lowering<'_>, source_id: TypeId, args: &[TyId]) -> LowerRes
                     "SecureRandom" => Ty::Cap(Cap::SecureRandom),
                     "Files.File" => Ty::Cap(Cap::File),
                     "Command.Process" => Ty::Cap(Cap::Process),
-                    "Display" => Ty::Cap(Cap::Display),
-                    "Display.Window" => Ty::Cap(Cap::Window),
                     _ => {
                         return p.refuse(
                             ErrorCode::LowerUnfinished,
@@ -362,7 +357,6 @@ struct TypeFrame {
     at: usize,
 }
 
-/// Iteratively lowers a surface [`TypeId`] under optional [`SubstId`] to a canonical Core [`TyId`].
 pub(crate) fn lower_type(
     p: &mut Lowering<'_>,
     ty: TypeId,
@@ -487,7 +481,6 @@ fn remember_type(
     Ok(())
 }
 
-/// Builds fast lookup tables for checked functions and constants (`lower_indices`).
 pub(crate) fn lower_indices(p: &mut Lowering<'_>) -> LowerResult<()> {
     let count = p.program.functions.len();
     p.charge_alloc(count, 8, 8)?;
@@ -503,8 +496,6 @@ pub(crate) fn lower_indices(p: &mut Lowering<'_>) -> LowerResult<()> {
     Ok(())
 }
 
-/// Unwraps `Parameter` ability proofs through the substitution chain until a concrete proof
-/// (`Native`, `Derived`, or `Function`) is reached.
 pub(crate) fn lower_proof(
     p: &mut Lowering<'_>,
     proof: &mut ProofId,
@@ -616,7 +607,6 @@ pub(crate) fn lower_function_name(p: &mut Lowering<'_>, symbol: SymRef) -> Lower
     Ok(name)
 }
 
-/// Reserves (or retrieves memoized) Core function instance for `symbol` with concrete `arguments`.
 pub(crate) fn lower_instance(
     p: &mut Lowering<'_>,
     symbol: SymRef,
@@ -711,7 +701,6 @@ pub(crate) fn lower_instance(
     Ok(idx)
 }
 
-/// Populates Core constructor fields and [`ServiceShape`] for one monomorphized `DataInstance`.
 pub(crate) fn lower_data(p: &mut Lowering<'_>, data_idx: usize) -> LowerResult<()> {
     if !p.data_instances[data_idx].ctors.is_empty() {
         return Ok(());
@@ -783,7 +772,6 @@ pub(crate) fn lower_data(p: &mut Lowering<'_>, data_idx: usize) -> LowerResult<(
     Ok(())
 }
 
-/// Returns constructor descriptors for any algebraic Core type (nominal `Data` or built-in choice/record).
 pub(crate) fn lower_ctors(p: &mut Lowering<'_>, ty: TyId) -> LowerResult<Vec<CtorDecl>> {
     if matches!(p.core_ty(ty), Ty::Data(_)) {
         let Some(&idx) = p.data_by_ty.get(&ty) else {

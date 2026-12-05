@@ -1,7 +1,3 @@
-//! Whole-program typechecking orchestration, `test`/`example`/`promise`/`anchor` spec checking,
-//! `main` entry contract (`E0079`/`E0080`), and unused-import audit (`E0093`)
-//! (`src/check/program.c` parity).
-
 use std::collections::HashMap;
 
 use mo_base::{DiagBag, Diagnostic, SourceMap, Span};
@@ -297,7 +293,6 @@ fn check_type_abilities_decl(
     kept && !resource_failed(diags)
 }
 
-/// Copies the exact source bytes covered by `span` (`mo_spec_copy_text`).
 #[must_use]
 pub(crate) fn spec_copy_text(sources: &SourceMap, span: Span) -> Option<SpecText> {
     let file = sources.get(span.file)?;
@@ -320,8 +315,6 @@ fn hex_digit(c: u8) -> u32 {
     }
 }
 
-/// Unescapes a string or triple-quoted block literal for `test`/`promise` wording
-/// (`mo_spec_wording`).
 #[must_use]
 pub(crate) fn spec_wording(tree: &SyntaxTree, text_node: NodeId) -> Vec<u8> {
     let bytes = tree.node_text(text_node).unwrap_or(&[]);
@@ -801,7 +794,6 @@ fn check_specs(
         return None;
     }
 
-    // Sort specs in source order `(module, syntax_span.start)` and remap anchor `promise` IDs.
     let mut order: Vec<usize> = (0..specs.len()).collect();
     order.sort_by(|&a, &b| {
         let sa = &specs[a];
@@ -838,10 +830,6 @@ fn check_specs(
     Some(ordered)
 }
 
-/// Runs the complete Mo typechecker over a loaded [`ModuleSet`] (`mo_check` / `check_program`).
-///
-/// Always sorts diagnostics before returning. Returns `Some(CheckedProgram)` iff checking
-/// succeeded with zero diagnostics.
 #[must_use]
 pub fn check_program(
     sources: Option<&SourceMap>,
@@ -892,8 +880,6 @@ fn check_program_inner(
     };
     let mut signatures =
         prepare_signatures_with_mode(&modules, &interfaces, diags, options.ide_mode)?;
-    // Account for C's `mo_resolve_modules` + `mo_prepare_signatures` allocations from the shared
-    // checking arena (`MO_CLI_CHECK_SIZE`).
     let mut pre_check_bytes = 0usize;
     for scope in &interfaces.scopes {
         pre_check_bytes = pre_check_bytes
@@ -910,7 +896,6 @@ fn check_program_inner(
     arena_remaining = arena_remaining.saturating_sub(pre_check_bytes);
     let mut abilities_arena = AbilityArena::new();
 
-    // Signature-level ability checks (functions + data fields).
     for i in 0..signatures.functions.len() {
         let (fn_sym, fn_ty_opt) = {
             let f = &signatures.functions[i];
@@ -998,7 +983,6 @@ fn check_program_inner(
         }
     }
 
-    // Count specs and validate sources presence + spec work budget.
     for module in &modules.modules {
         if options.ide_mode && module.library {
             continue;
@@ -1079,7 +1063,6 @@ fn check_program_inner(
         }
     }
 
-    // Order functions by `(module, decl_span.start)`.
     let fn_count = signatures.functions.len();
     let mut order: Vec<FuncSigId> = (0..fn_count).map(|i| FuncSigId(i as u32)).collect();
     order.sort_by(|&a, &b| {
@@ -1094,7 +1077,6 @@ fn check_program_inner(
         sig_to_func[sig_id.index()] = CheckedFuncId(func_idx as u32);
     }
 
-    // Constants
     let mut constants = check_constants(
         &modules,
         &interfaces,
@@ -1104,7 +1086,6 @@ fn check_program_inner(
         &mut arena_remaining,
     )?;
 
-    // Services, actors, APIs (only when signatures are clean, matching C `!signatures->recovering`).
     let mut services = Vec::new();
     let mut apis = Vec::new();
     let mut has_service_program = false;
@@ -1131,7 +1112,6 @@ fn check_program_inner(
         has_service_program = true;
     }
 
-    // Check every top-level function body.
     let mut functions: Vec<CheckedFunction> = order
         .iter()
         .map(|&sig_id| CheckedFunction {
@@ -1201,7 +1181,6 @@ fn check_program_inner(
         return None;
     }
 
-    // Check `main` entry contract (`E0079` / `E0080`).
     let mut checked_entry = CheckedEntry::default();
     if let Some(m_idx) = main_idx {
         let entry = &functions[m_idx];
@@ -1238,12 +1217,10 @@ fn check_program_inner(
             for (j, &cap_name) in CAPABILITY_NAMES.iter().enumerate() {
                 if !matches!(
                     cap_name,
-                    "Simulation"
-                        | "Connection"
+                    "Connection"
                         | "Sqlite.Database"
                         | "Files.File"
                         | "Command.Process"
-                        | "Display.Window"
                         | "ApiTest.App"
                 ) && pt.is_builtin_named(cap_name)
                 {
@@ -1339,7 +1316,6 @@ fn check_program_inner(
         };
     }
 
-    // Specs (`test`, `example`, `promise`, `anchor`).
     let specs = if let Some(src) = sources {
         let view = ProgramServicesView {
             services: &services,
@@ -1362,7 +1338,6 @@ fn check_program_inner(
         Vec::new()
     };
 
-    // Services initializers, bare-State `E0103` rewrite fixes, timer intervals, visibility.
     let raw_constants = crate::infer::bodies::collect_checked_constants(
         &constants,
         &(0..constants.items.len()).collect::<Vec<_>>(),
@@ -1386,7 +1361,6 @@ fn check_program_inner(
         return None;
     }
 
-    // Service & actor promises.
     if let Some(src) = sources
         && !check_service_promises(
             src,
@@ -1405,7 +1379,6 @@ fn check_program_inner(
         return None;
     }
 
-    // Polymorphic recursion check (`E0084` / `E0059`).
     if !check_recursion(
         &modules,
         &interfaces,
@@ -1418,7 +1391,6 @@ fn check_program_inner(
         return None;
     }
 
-    // Generic & scoped capability-capture flow (`E0091`).
     if !check_capture_arguments(
         &modules,
         &interfaces,
@@ -1433,12 +1405,10 @@ fn check_program_inner(
         return None;
     }
 
-    // Unused imports audit (`E0093`).
     if !check_imports(&modules, &mut signatures, diags) {
         return None;
     }
 
-    // Reject `Sqlite.stats` / `Sqlite.reset_stats` transitively reachable from production roots.
     if !check_sqlite_stats_reachability(
         &modules,
         &interfaces,
@@ -1452,7 +1422,6 @@ fn check_program_inner(
         return None;
     }
 
-    // Constant dependency topological sort (`E0089` / `E1103`).
     let ordered_constants = order_constants(
         &modules,
         &interfaces,

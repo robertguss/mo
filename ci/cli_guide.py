@@ -27,9 +27,6 @@ flags = {
     "--state-dir": (["."], {"run", "install"}),
     "--name": (["tool"], {"install"}),
     "--bin-dir": (["bin"], {"install"}),
-    "--app": ([], {"install"}),
-    "--standalone": ([], {"install"}),
-    "--icon": (["icon.png"], {"install"}),
     "--port": (["0"], {"serve"}),
     "--bind": (["127.0.0.1"], {"serve"}),
     "--workers": (["4"], {"serve"}),
@@ -181,8 +178,8 @@ def guide_claims(binary):
          "compile, use that instead.",
          "Deleting a required spec, promise or capability to silence a diagnostic leaves the "
          "task undone.")
-    says("Standalone `service ... end` blocks and `Simulation` have been retired (E0099, reference 11.5); "
-         "use `durable actor Name ... end` (reference 11.7) exposed through `api` `mcp \"/mcp\"` (reference 11.6).",
+    says("A `durable actor Name ... end` declaration (reference 11.7) can expose its calls through "
+         "an `api` `mcp \"/mcp\"` clause (reference 11.6).",
          "`mo check --emit=bytecode FILE` prints the program's bytecode as indexed text, with a "
          "`services` section holding one descriptor for each module that declares an actor, "
          "including imported modules.",
@@ -1027,17 +1024,3 @@ def install_command(binary):
         assert b"E1404" in run(binary, ["install", "examples/greet.mo", "--bin-dir", str(bin_dir),
                                         "--name", "symtool"], 1).stderr
         assert run(binary, ["install", "examples/greet.mo", "--name", "../bad"], 2).returncode == 2
-
-        # 4. Desktop --app packaging is gated behind opt-in `--features experimental-gui`.
-        app_dest = folder / "desktop-app"
-        bad_icon = folder / "not-a-png.txt"
-        bad_icon.write_text("not png bytes")
-        assert b"--standalone requires --app" in run(
-            binary, ["install", "examples/greet.mo", "--standalone"], 2
-        ).stderr
-        assert b"--icon requires --app" in run(
-            binary, ["install", "examples/greet.mo", "--icon", str(bad_icon)], 2
-        ).stderr
-        assert b"--features experimental-gui" in run(
-            binary, ["install", "examples/greet.mo", "--app", "--bin-dir", str(app_dest)], 2
-        ).stderr

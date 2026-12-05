@@ -1,6 +1,3 @@
-//! Safe Landlock confinement check + child process compilation for live upgrades
-//! (`src/host/confine.c`, `src/host/compile.c`, and `mo emit --bundle` parity).
-
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 #[cfg(unix)]
@@ -51,8 +48,6 @@ use crate::store::programs::StoredProgram;
 use super::bundle::compile_bundle_for;
 use super::{UpgradeImage, UpgradeReport, load_service_image_with_hint};
 
-/// Returns `true` if the running kernel supports Linux Landlock ABI >= 3 and Seccomp
-/// `SECCOMP_RET_KILL_PROCESS` on a supported architecture.
 #[must_use]
 pub fn can_confine() -> bool {
     mo_host::confine::can_confine()
@@ -90,8 +85,6 @@ fn create_private_diag_file(path: &Path) -> Result<fs::File, String> {
         .map_err(|e| format!("create diag file {}: {e}", path.display()))
 }
 
-/// Nonblocking background compilation (+ optional door-check) job spawned by live upgrade
-/// (`struct compile_job`).
 pub struct CompileJob {
     work_dir: PathBuf,
     executable: PathBuf,
@@ -114,19 +107,12 @@ pub struct CompileJob {
     actor: Option<String>,
 }
 
-/// Poll state of a running [`CompileJob`].
 pub enum CompilePoll {
-    /// Still compiling or running door checks.
     Running,
-    /// Finished with either a compiled [`UpgradeImage`] or `(code, class, message)`.
     Finished(Box<Result<UpgradeImage, (u16, &'static str, String)>>),
 }
 
 impl CompileJob {
-    /// Starts an asynchronous child compile (`<exe> emit --bundle ...`) in a private `0700` temp
-    /// dir with cleared environment, followed by `<exe> test --bundle ...` when `run_checks` is
-    /// `true`. When `confine` is `true`, both child stages enforce Landlock + Seccomp-BPF +
-    /// `RLIMIT_AS`/`RLIMIT_CPU`/`RLIMIT_CORE` fail-closed.
     #[expect(
         clippy::too_many_arguments,
         reason = "spawning a compile child requires executable, library, bundle, old/migration/context inputs, check/confine flags, and identity"
@@ -158,7 +144,6 @@ impl CompileJob {
         )
     }
 
-    /// Starts an asynchronous child compile (`<exe> emit --bundle ...`) for `actor` (or sole durable actor).
     #[expect(
         clippy::too_many_arguments,
         reason = "spawning a compile child requires executable, library, bundle, old/migration/context inputs, check/confine flags, identity, and actor selector"
@@ -256,12 +241,10 @@ impl CompileJob {
         })
     }
 
-    /// Overrides the active stage wall-clock deadline (used by compile-budget tests).
     pub fn set_deadline_for_test(&mut self, deadline: Instant) {
         self.deadline = deadline;
     }
 
-    /// Returns the diagnostics log file path of the first compile stage.
     #[must_use]
     pub fn diag_file_path(&self) -> &Path {
         &self.diag_file
@@ -272,8 +255,6 @@ impl CompileJob {
         cmd.arg("test")
             .arg(&self.source_path)
             .arg("--bundle")
-            // Each worker has its own image and source stack. Keep both inside
-            // the child's fixed address-space limit regardless of host CPU count.
             .args(["--jobs", "1"])
             .arg("--rlimit-child");
         if self.confine {
@@ -304,7 +285,6 @@ impl CompileJob {
         Ok(())
     }
 
-    /// Nonblocking poll of the child compiler/check process.
     pub fn poll(&mut self) -> CompilePoll {
         match self.child.try_wait() {
             Ok(None) => {
@@ -389,7 +369,6 @@ impl CompileJob {
                     return CompilePoll::Finished(Box::new(Err((code, "compile", msg))));
                 }
 
-                // Stage 1 succeeded; launch Stage 2 (`mo test --bundle`) if requested!
                 if self.run_checks && !self.checking {
                     if let Err(msg) = self.start_check_stage() {
                         return CompilePoll::Finished(Box::new(Err((
@@ -483,7 +462,6 @@ impl CompileJob {
         }
     }
 
-    /// Kills and reaps the child (and its process group) if still running.
     pub fn cancel(&mut self) {
         mo_host::confine::kill_child_tree(self.child.id());
         let _ = self.child.kill();
@@ -498,8 +476,6 @@ impl Drop for CompileJob {
     }
 }
 
-/// Handles `mo emit FILE --bundle -o OUT [--old-bundle OLD] [--migrate M] [--context CTX] [--context-out OUT]`
-/// (used both by live upgrade compile children and directly by `tests/errors/e1418`).
 #[expect(
     clippy::too_many_arguments,
     reason = "CLI emit --bundle entrypoint forwards all optional bundle compilation flags"
@@ -533,7 +509,6 @@ pub fn execute_emit_bundle(
     )
 }
 
-/// Handles `mo emit FILE --bundle` targeting `actor` (or the sole durable actor).
 #[expect(
     clippy::too_many_arguments,
     reason = "CLI emit --bundle entrypoint forwards all optional bundle compilation flags"
@@ -683,12 +658,6 @@ pub fn execute_emit_bundle_for(
     0
 }
 
-/// Synchronously compiles a bundle in-process into an [`UpgradeImage`] (used by `mo serve`
-/// startup, `mo check --upgrade-from`, and `mo rehearse`).
-///
-/// Maps compiler diagnostic errors to `E1419` (`UpgradeCompileDiagnostic`), preserving
-/// `E1422` (`UpgradeMigrationSignature`), `E1427` (`UpgradeTimerInterval`), and `E1429`
-/// (`UpgradeRecordedCompile` for initializer failure) matching `src/tools/upgrade.c:243-261`.
 #[expect(
     clippy::too_many_arguments,
     reason = "synchronous bundle compile forwards all inputs and populates UpgradeReport"
@@ -716,7 +685,6 @@ pub fn compile_image_sync(
     )
 }
 
-/// Synchronously compiles a bundle in-process into an [`UpgradeImage`] for `actor` (or sole durable actor).
 #[expect(
     clippy::too_many_arguments,
     reason = "synchronous bundle compile forwards all inputs and populates UpgradeReport"

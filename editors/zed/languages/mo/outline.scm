@@ -14,9 +14,6 @@
   "actor" @context
   name: (type_identifier) @name) @item
 
-(service_declaration
-  "service" @name) @item
-
 (api_declaration
   "api" @name) @item
 

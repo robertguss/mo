@@ -1,6 +1,3 @@
-//! Top-level command dispatcher and source-stack pipeline orchestration
-//! (`src/tools/execute.c` parity).
-
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::thread;
@@ -469,7 +466,6 @@ fn check_program_cmd(
         let _ = errors.flush();
         2
     } else if cli.emit == EmitKind::Symbols && !diags.has_any() && work.status == 0 {
-        // The index itself is the complete success response, even with --json.
         0
     } else if cli.json && !work.version && work.status != 0 && cli.command == Command::Test {
         let _ = errors.write_all(b"mo: could not write version record\n");
@@ -583,8 +579,6 @@ fn parse_actor_flag<'a>(cli: &'a Cli, errors: &mut dyn Write) -> Result<Option<&
     }
 }
 
-/// Executes a parsed [`Cli`] command, writing to `output` and `errors` and returning the
-/// POSIX process exit code (`src/tools/execute.c:mo_cli_execute`).
 #[must_use]
 pub fn execute_cli(
     cli: &Cli,
@@ -1216,7 +1210,6 @@ pub fn execute_cli(
         | Command::Install => {}
     }
 
-    // Tests defer the version record until selection; symbols need it only on failure.
     let version = cli.json
         && cli.command != Command::Test
         && cli.command != Command::Query
@@ -1229,8 +1222,6 @@ pub fn execute_cli(
     check_program_cmd(cli, 0, output, errors, version, None, None)
 }
 
-/// Resolves the library directory mode that `execute_cli` uses for a given `Cli`
-/// (reusable helper for Slices 3C–3E).
 #[must_use]
 pub fn resolve_library_dir(cli: &Cli) -> Option<PathBuf> {
     cli.library

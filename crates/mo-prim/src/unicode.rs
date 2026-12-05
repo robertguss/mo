@@ -63,7 +63,6 @@ struct Boundary {
 }
 
 impl Boundary {
-    /// UAX #29 revision 45, in rule order — exact port of `src/prim/unicode.c:boundary`.
     fn next(&mut self, p: u32) -> bool {
         let a = self.previous & 15;
         let b = p & 15;
@@ -496,12 +495,9 @@ fn decode_utf8_scalar(bytes: &[u8]) -> Option<(u32, usize)> {
     None
 }
 
-/// Public Unicode 16.0.0 grapheme-boundary and display-width helpers shared with
-/// diagnostic renderers (`mo-base`, `mo-fe`).
 pub mod unicode16 {
     use super::{Boundary, decode_utf8_scalar, display_width_str, properties};
 
-    /// Byte length of the next grapheme cluster in `s` (0 if `s` is empty).
     #[must_use]
     pub fn next_grapheme(s: &str) -> usize {
         if s.is_empty() {
@@ -516,9 +512,6 @@ pub mod unicode16 {
         s.len()
     }
 
-    /// Byte length of the next grapheme cluster in `bytes`, or `None` if `bytes`
-    /// is empty or invalid UTF-8 is encountered before the cluster ends.
-    /// Matches `src/prim/unicode.c:mo_unicode16_next_grapheme`.
     #[must_use]
     pub fn next_grapheme_bytes(bytes: &[u8]) -> Option<usize> {
         if bytes.is_empty() {
@@ -537,14 +530,11 @@ pub mod unicode16 {
         Some(bytes.len())
     }
 
-    /// Terminal display column width of `s` under Unicode 16.0.0.
     #[must_use]
     pub fn display_width(s: &str) -> u64 {
         display_width_str(s)
     }
 
-    /// Terminal display column width of `bytes`, or `None` if `bytes` is not valid UTF-8.
-    /// Matches `src/prim/unicode.c:mo_unicode16_display_width`.
     #[must_use]
     pub fn display_width_bytes(bytes: &[u8]) -> Option<u64> {
         let s = std::str::from_utf8(bytes).ok()?;
@@ -588,7 +578,6 @@ mod tests {
     fn unicode16_basics_and_edge_cases() {
         let heap = Heap::new(4 * 1024 * 1024);
 
-        // Lowercase / Uppercase including German ß and Greek Final Sigma.
         assert_eq!(casing_str("Ça", true).unwrap(), "ça");
         assert_eq!(casing_str("Straße", false).unwrap(), "STRASSE");
         assert_eq!(casing_str("ΟΣ", true).unwrap(), "ος");
@@ -599,7 +588,6 @@ mod tests {
         assert_eq!(casing_str("AΣ\u{0345}", true).unwrap(), "aς\u{0345}");
         assert_eq!(casing_str("AΣ\u{0345}A", true).unwrap(), "aσ\u{0345}a");
 
-        // Graphemes & display width (flags, keycaps, controls, combining marks).
         assert_eq!(graphemes_slices("e\u{0301}🇨🇦"), vec!["e\u{0301}", "🇨🇦"]);
         assert_eq!(display_width_str("e\u{0301}🇨🇦"), 3);
         assert_eq!(display_width_str("\x00\t\n\r\n\x1f\x7f\u{80}\u{9f}"), 0);
@@ -612,21 +600,18 @@ mod tests {
         assert_eq!(display_width_str("1\u{fe0e}\u{20e3}"), 1);
         assert_eq!(display_width_str("\u{20e3}"), 0);
 
-        // NFC normalization including Hangul & adversarial long combining mark run (>32 marks).
         let nfc = normalize_nfc(&heap, "e\u{0301}").unwrap();
         assert_eq!(nfc.as_text(), "\u{00e9}");
 
         let hangul = normalize_nfc(&heap, "\u{1100}\u{1161}\u{11a8}").unwrap();
         assert_eq!(hangul.as_text(), "\u{ac01}");
 
-        // 40 combining marks in descending CCC order exercises the counting-sort path.
         let mut marks = String::from("a");
         for _ in 0..20 {
-            marks.push('\u{0301}'); // ccc 230
-            marks.push('\u{0323}'); // ccc 220
+            marks.push('\u{0301}');
+            marks.push('\u{0323}');
         }
         let sorted = normalize_nfc(&heap, &marks).unwrap();
-        // NFC should compose a + first \u{0323} -> \u{1ea1}, followed by remaining 19 \u{0323} then 20 \u{0301}.
         let mut expected = String::from("\u{1ea1}");
         for _ in 0..19 {
             expected.push('\u{0323}');
@@ -636,7 +621,6 @@ mod tests {
         }
         assert_eq!(sorted.as_text(), expected);
 
-        // letter? and digit?
         assert!(is_letter('é'));
         assert!(is_letter('ǅ'));
         assert!(is_letter('ʰ'));

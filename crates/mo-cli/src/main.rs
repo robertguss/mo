@@ -1,7 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Pure-Rust `mo` CLI entry point (`src/tools/main.c` parity).
-
 use std::env;
 use std::io::{self, Write};
 use std::process::ExitCode;

@@ -1,7 +1,6 @@
 module Result
 expose map, map_error, and_then, or_else, unwrap_or, ok?, error?, ok, error
 
-## Ok(f(v)) for Ok(v); an Error stays as it is, and f doesn't run.
 fn map(result: Result(T, E), f: fn(T) : U) : Result(U, E)
   examples
     Some(2).or_fail("none").map(fn(n) n * 10 end) == Ok(20)
@@ -14,7 +13,6 @@ fn map(result: Result(T, E), f: fn(T) : U) : Result(U, E)
   end
 end
 
-## Error(f(e)) for Error(e); an Ok stays as it is, and f doesn't run.
 fn map_error(result: Result(T, E), f: fn(E) : F) : Result(T, F)
   examples
     [1].get(5).or_fail("gone").map_error(fn(t) t.byte_count end) == Error(4)

@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! End-to-end integration tests for the universal capability flight recorder:
-//! `mo run --record`, `mo serve --record`, and `mo replay FILE.motrace [--fix] [--to-test]`.
+mod support;
 
 use std::error::Error;
 use std::fs;
@@ -130,8 +129,6 @@ end
     assert_eq!(args_display[0], "\"<REDACTED>\"");
     assert_eq!(args_display[0], reply_display);
     assert_eq!(Some(&args_saved[0]), reply_saved.as_ref());
-    // Remove the synthetic actor event: the remaining real events must replay, not
-    // merely decode as a trace container. In particular Env.get still returns Some/None.
     fs::write(&exported, encode_trace(&clean)?)?;
     let replay = Command::new(mo_bin())
         .arg("replay")
@@ -158,7 +155,6 @@ end
     assert!(block.contains("\"TEST_TOKEN\": \"<REDACTED>\""), "{block}");
     assert!(!block.contains("UNSET_SECRET"));
 
-    // With -o the original module is part of the export, too.
     let dest = dir.join("generated.mo");
     let original = fs::read_to_string(&source)?;
     fs::write(&source, format!("{original}\n## fixture: {xsrf}\n"))?;
@@ -177,7 +173,6 @@ end
         .extend((0..70).map(|i| (format!("KEY_{i}"), format!("value_{i}"))));
     assert!(redact_http_trace_bytes(&encode_trace(&large)?).is_none());
 
-    // A copied opaque choice cannot be rewritten as if it were a Text leaf.
     let some = trace
         .events
         .iter()
@@ -408,42 +403,11 @@ fn handle_boom(files: Files) : Result(Api.Response, ApiError)
 end
 "#;
 
-const API_FIXED_SOURCE: &str = r#"module Main
-use Api
-
-enum ApiError
-  Broken
-end
-
-api
-  port 8080
-  get "/ok" handle_ok
-  get "/boom" handle_boom
-  status Broken = 500
-end
-
-fn handle_ok(env: Env) : Result(Api.Response, ApiError)
-  mode = env.get("MODE") or "none"
-  Ok(Api.text_response(200, mode))
-end
-
-fn handle_boom(files: Files) : Result(Api.Response, ApiError)
-  content = files.read_text("data.txt")
-  case content
-    Ok(c):
-      Ok(Api.text_response(200, c))
-    Error(_e):
-      Ok(Api.text_response(200, "recovered"))
-  end
-end
-"#;
-
 struct RunningServer(Child);
 
 impl Drop for RunningServer {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = support::stop_server(&mut self.0);
     }
 }
 
@@ -464,6 +428,15 @@ fn response_status(response: &str) -> Option<u16> {
 
 #[test]
 fn serve_api_records_5xx_and_defect_motrace_and_replays_to_test() -> Result<(), Box<dyn Error>> {
+    record_and_replay_api(false)
+}
+
+#[test]
+fn api_replay_uses_the_recorded_actor_reply() -> Result<(), Box<dyn Error>> {
+    record_and_replay_api(true)
+}
+
+fn record_and_replay_api(with_actor: bool) -> Result<(), Box<dyn Error>> {
     let dir = temp_dir("api")?;
     let app = dir.join("app");
     let fixed = dir.join("fixed");
@@ -473,8 +446,30 @@ fn serve_api_records_5xx_and_defect_motrace_and_replays_to_test() -> Result<(), 
     fs::create_dir_all(&fixed)?;
     fs::create_dir_all(&data)?;
     fs::create_dir_all(&recdir)?;
-    fs::write(app.join("main.mo"), API_DEFECT_SOURCE)?;
-    fs::write(fixed.join("main.mo"), API_FIXED_SOURCE)?;
+    let refusal = r#"stop "data file vanished""#;
+    let recovery = r#"Ok(Api.text_response(200, "recovered"))"#;
+    let source = if with_actor {
+        API_DEFECT_SOURCE
+            .replace(
+                "enum ApiError",
+                "actor Counter\n  state Int = 0\n  calls bump\nend\n\nfn bump(value: Int, _at: Time) : (Int, Int)\n  (value + 1, value + 1)\nend\n\nenum ApiError",
+            )
+            .replace("  port 8080\n", "  port 8080\n  actor counter: Counter\n")
+            .replace("handle_boom(files: Files)", "handle_boom(counter: Counter, files: Files)")
+            .replace(refusal, r#"stop "data file vanished at #{counter.bump}""#)
+    } else {
+        API_DEFECT_SOURCE.to_string()
+    };
+    let fixed_source = if with_actor {
+        source.replace(
+            r#"stop "data file vanished at #{counter.bump}""#,
+            r#"Ok(Api.text_response(200, "recovered at #{counter.bump}"))"#,
+        )
+    } else {
+        source.replace(refusal, recovery)
+    };
+    fs::write(app.join("main.mo"), source)?;
+    fs::write(fixed.join("main.mo"), &fixed_source)?;
     fs::write(data.join("data.txt"), "filecontent")?;
 
     let ready = dir.join("ready.json");
@@ -537,6 +532,16 @@ fn serve_api_records_5xx_and_defect_motrace_and_replays_to_test() -> Result<(), 
 
     let bytes = fs::read(&trace_path)?;
     assert!(bytes.starts_with(b"MOTR\x02"), "trace magic");
+    let trace = mo_host::trace::decode_trace(&bytes)?;
+    assert_eq!(
+        trace.events.iter().any(|event| matches!(
+            event,
+            mo_host::trace::TraceBoundaryEvent::ActorCall {
+                status: 0, reply_saved: Some(reply), ..
+            } if !reply.is_empty()
+        )),
+        with_actor
+    );
 
     let replay = Command::new(mo_bin())
         .args(["replay", "--json"])
@@ -561,10 +566,14 @@ fn serve_api_records_5xx_and_defect_motrace_and_replays_to_test() -> Result<(), 
     let stdout = String::from_utf8(fix.stdout)?;
     assert_eq!(verdict_of(&stdout), Some("fixed"), "stdout:\n{stdout}");
     assert_eq!(fix.status.code(), Some(0));
+    if with_actor {
+        fs::remove_dir_all(dir)?;
+        return Ok(());
+    }
 
     let repro = dir.join("repro");
     fs::create_dir_all(&repro)?;
-    fs::write(repro.join("main.mo"), API_FIXED_SOURCE)?;
+    fs::write(repro.join("main.mo"), fixed_source)?;
     let gen_out = Command::new(mo_bin())
         .args([
             "replay",
@@ -636,7 +645,6 @@ end
 "#,
     )?;
 
-    // 1. Main trace: mode 0600 and no unaccessed OS env leaks.
     let main_trace = dir.join("main.motrace");
     let cli_dir = dir.join("cli_app");
     fs::create_dir_all(&cli_dir)?;
@@ -662,7 +670,6 @@ end
         ".motrace must never snapshot process OS env"
     );
 
-    // 2. Serve trace: mode 0600, no unrelated env canary, and --to-test redacts secret header & env key.
     let rec_dir = dir.join("rec");
     fs::create_dir_all(&rec_dir)?;
     let ready = dir.join("ready.json");

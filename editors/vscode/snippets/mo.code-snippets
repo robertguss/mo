@@ -61,7 +61,7 @@
       "  ${2:result == result}",
       "end"
     ],
-    "description": "Declare a function or service promise"
+    "description": "Declare a function or actor promise"
   },
   "Examples block": {
     "prefix": "examples",

@@ -153,7 +153,7 @@ end
 | **Built-in abilities & exact math** | Compiler-derived `Equal`, `Order`, `Hash`, `Text`, and `Json` (lenient external `Json.decode[T]`, strict `api` input validation); 128-bit `Decimal`, checked 64-bit `Int`, `BigInt`, and `Date`. | Removes JSON/serialization boilerplate and prevents silent floating-point currency or integer-overflow bugs. |
 | **Web APIs, Actors & Arvo** | Multi-worker `api ... end` servers with automatic OpenAPI 3.1 + `/docs`, type-driven `auth`, exhaustive `status`, static mounts, background `job`s, composable `actor`s, and the pure-Mo **[Arvo](packages/arvo/README.md)** web framework (Inertia v2, sessions, CSRF, migrations, jobs). | One standalone binary replaces an HTTP server, OpenAPI generator, job runner, and in-memory state store—zero Node or Redis in production. |
 | **Durable services & live ops** | `durable actor Name ... end` bound to an `api` over MCP/HTTP, with SQLite snapshot and log persistence, Unix-socket `--admin-socket` operator views, immutable `mo fetch`, offline `mo replay` & `mo query`, and typed live upgrades (`mo push`, `mo rehearse`). | Separates runtime self-healing from code deployment—agents diagnose failures offline and humans review diffs before live upgrades. |
-| **Pure safe Rust & verified bytecode** | 18-crate `#![forbid(unsafe_code)]` Cargo workspace, zero OpenSSL, zero system `libsqlite3`, verified `MOBC` v0.4 bytecode, embedded `lib/` and docs, `mo build`, `mo emit`, and `mo install`. | Memory-safe runtime by construction, portable standalone binaries, and bytecode verified before execution. |
+| **Pure safe Rust & verified bytecode** | 17-crate `#![forbid(unsafe_code)]` Cargo workspace, zero OpenSSL, zero system `libsqlite3`, verified `MOBC` v0.4 bytecode, embedded `lib/` and docs, `mo build`, `mo emit`, and `mo install`. | Memory-safe runtime by construction, portable standalone binaries, and bytecode verified before execution. |
 
 ---
 
@@ -243,7 +243,7 @@ start `mo lsp` with the installed binary. Setup and formatter settings are in th
 
 ## What's in this repository
 
-- **[`crates/`](Cargo.toml)** — 18 pure safe Rust crates (`mo-def`, `mo-base`, `mo-syntax`, `mo-check`, `mo-lower`, `mo-core`, `mo-codegen`, `mo-bytecode`, `mo-heap`, `mo-prim`, `mo-host`, `mo-gui`, `mo-vm`, `mo-test`, `mo-service`, `mo-upgrade`, `mo-cli`, `mo-fe`).
+- **[`crates/`](Cargo.toml)** — 17 pure safe Rust crates (`mo-def`, `mo-base`, `mo-syntax`, `mo-check`, `mo-lower`, `mo-core`, `mo-codegen`, `mo-bytecode`, `mo-heap`, `mo-prim`, `mo-host`, `mo-vm`, `mo-test`, `mo-service`, `mo-upgrade`, `mo-cli`, `mo-fe`).
 - **[`lib/`](docs/design/library.md)** — Standard library written in Mo (embedded in the `mo` binary), including `Http`, `Json`, `Sqlite`, `Command`, `Crypto`, `Date`, `Unicode16`, and `Api`.
 - **[`packages/`](packages/arvo/README.md)** — First-party `mo.toml` packages, including the 12-module **Arvo** web framework (`packages/arvo/`).
 - **[`examples/`](examples/README.md)** — Thirteen core sample programs plus the full-stack **[Arvo + Inertia v2 starter](examples/arvo-starter/README.md)**.
@@ -253,7 +253,6 @@ start `mo lsp` with the installed binary. Setup and formatter settings are in th
 - **[`formal/`](formal/README.md)** — Mo Core formalized in Lean 4 with mechanized type-safety, saved-state, and replay-verdict proofs, plus the `mocore` differential-testing oracle.
 - **[`grammar/`](grammar/README.md)** — Executable Bison LR(1) grammar verifying syntax unambiguity across the reference, standard library, examples, tools, and services.
 - **[`models/`](models/README.md)** — TLA+ models of immutable state export, failure capture, and atomic live upgrade swaps.
-- **[`learnability/`](learnability/README.md)** — Archived empirical evaluations measuring how well fresh AI models write and operate Mo from the reference alone.
 
 ---
 

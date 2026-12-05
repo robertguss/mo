@@ -339,27 +339,6 @@ def signatures():
     add("io", "commandProcessPollRaw", C("process") + "|" + I,
         f"(result (tuple ((bytes) (bytes) (bool) {I})) {T})")
     add("io", "commandFake", "(map (bytes) (bytes))", C("command"), True)
-    add("io", "displayOpenRaw",
-        C("display") + "|" + T + "|" + I + "|" + I + "|" + I + "|" + I + "|(bool)",
-        f"(result {C('window')} {T})")
-    add("io", "displayPresentRaw", C("window") + "|(bytes)", f"(result {U} {T})")
-    add("io", "displayPollEventsRaw", C("window") + "|(duration)", f"(result {L('(bytes)')} {T})")
-    add("io", "displaySize", C("window"), f"(tuple ({I} {I}))")
-    add("io", "displayScaleFactor", C("window"), "(float)")
-    add("io", "displaySetTitle", C("window") + "|" + T, f"(result {U} {T})")
-    add("io", "displaySetCursorRaw", C("window") + "|" + I, f"(result {U} {T})")
-    add("io", "displayMeasureTextRaw",
-        C("window") + "|" + T + "|(float)|(bool)|(bool)|(bool)",
-        "(tuple ((float) (float)))")
-    add("io", "displayClipboardGetRaw", C("window"), f"(result {T} {T})")
-    add("io", "displayClipboardSetRaw", C("window") + "|" + T, f"(result {U} {T})")
-    add("io", "displayClose", C("window"), U)
-    add("io", "displayRenderPngRaw", C("window"), f"(result (bytes) {T})")
-    add("io", "displayFakeRaw", L("(bytes)"), C("display"), True)
-    add("io", "displayFileDialogRaw", f"{C('window')}|{I}|{T}|{T}|{T}", f"(result (option {T}) {T})")
-    add("io", "displaySetMenuRaw", C("window") + "|(bytes)", f"(result {U} {T})")
-    add("io", "displayLoadFontRaw", C("window") + "|(bytes)", f"(result {I} {T})")
-    add("io", "displayFakeDialogsRaw", L("(bytes)") + "|" + L(f"(option {T})"), C("display"), True)
     return table
 
 

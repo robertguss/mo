@@ -23,12 +23,9 @@ function commaSep(rule) {
 
 const SOFT_KEYWORDS = [
   'state',
-  'tools',
   'calls',
   'every',
-  'token',
   'from',
-  'env',
   'on',
   'port',
   'cors',
@@ -139,7 +136,6 @@ module.exports = grammar({
       $.function_declaration,
       $.struct_declaration,
       $.enum_declaration,
-      $.service_declaration,
       $.actor_declaration,
       $.api_declaration,
       $.test_declaration,
@@ -303,22 +299,6 @@ module.exports = grammar({
       optional($._newline),
     ),
 
-    service_declaration: $ => seq(
-      'service',
-      $._newline,
-      repeat($._service_clause),
-      'end',
-      optional($._newline),
-    ),
-
-    _service_clause: $ => choice(
-      $.state_clause,
-      $.tools_clause,
-      $.every_clause,
-      $.token_clause,
-      $.promise_block,
-    ),
-
     actor_declaration: $ => seq(
       optional('durable'),
       'actor',
@@ -344,12 +324,6 @@ module.exports = grammar({
       $._newline,
     ),
 
-    tools_clause: $ => seq(
-      'tools',
-      commaSep1($._identifier),
-      $._newline,
-    ),
-
     calls_clause: $ => seq(
       'calls',
       commaSep1($._identifier),
@@ -360,14 +334,6 @@ module.exports = grammar({
       'every',
       field('interval', $._expr),
       field('handler', $._identifier),
-      $._newline,
-    ),
-
-    token_clause: $ => seq(
-      'token',
-      'from',
-      'env',
-      field('variable', $.string),
       $._newline,
     ),
 

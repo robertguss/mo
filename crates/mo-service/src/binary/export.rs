@@ -1,5 +1,3 @@
-//! Immutable export artifact codec (`MOEX\x01`), exact port of `src/base/export.c`.
-
 use mo_base::utf8::is_valid_utf8;
 use mo_bytecode::{FNV_OFFSET, fnv1a};
 use mo_def::limits::{
@@ -11,127 +9,77 @@ use mo_def::limits::{
 use super::failure::{FailureRecord, read_failure_record};
 use super::{read_u32_le, read_u64_le, sha256_bytes};
 
-/// Binary magic header for export artifacts.
 pub const EXPORT_MAGIC: &[u8; 5] = b"MOEX\x01";
 
-/// Maximum bytes in a single export artifact (`MO_LIMIT_EXPORT_BYTES / MO_LIMIT_EXPORT_PINS`).
 pub const MAX_SINGLE_EXPORT_BYTES: usize = (MO_LIMIT_EXPORT_BYTES / MO_LIMIT_EXPORT_PINS) as usize;
 
-/// Export identity header (`src/base/export.h:mo_export_identity`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportIdentity {
-    /// Export kind (`1` = live state snapshot, `2` = captured failure pair).
     pub kind: u8,
-    /// Random 16-byte export identifier.
     pub id: [u8; 16],
-    /// 32-byte build runtime identity digest.
     pub build: [u8; 32],
-    /// Build label string.
     pub label: String,
-    /// Service index within the bytecode file.
     pub service: u32,
-    /// Service program checksum (`BytecodeFile::program_checksum`).
     pub program: u64,
-    /// Logical service sequence number.
     pub sequence: u64,
-    /// Sequence number at which state was encoded.
     pub encoded_sequence: u64,
-    /// Captured failure record id (`0` for state exports).
     pub failure_id: u64,
-    /// Wall clock creation timestamp in microseconds since epoch.
     pub created: i64,
 }
 
-/// One pinned export artifact held in memory for paged download (`mo_export_pin`).
 #[derive(Debug, Clone)]
 pub struct ExportPin {
-    /// Serialized `MOEX\x01` artifact bytes.
     pub bytes: Vec<u8>,
-    /// 16-byte export identifier.
     pub id: [u8; 16],
-    /// Trailing 32-byte SHA-256 digest of `bytes[..len-32]`.
     pub digest: [u8; 32],
-    /// Sequence number.
     pub sequence: u64,
-    /// Encoded sequence number.
     pub encoded_sequence: u64,
-    /// Last monotonic access timestamp in microseconds.
     pub touched: u64,
-    /// Failure record id (`0` for state exports).
     pub failure_id: u64,
 }
 
 impl ExportPin {
-    /// Returns `true` if this pin has been idle for at least `MO_LIMIT_EXPORT_IDLE_US`.
     #[must_use]
     pub fn is_expired(&self, now_us: u64) -> bool {
         now_us >= self.touched && now_us - self.touched >= MO_LIMIT_EXPORT_IDLE_US
     }
 }
 
-/// Decoded `MOEX\x01` export artifact (`src/base/export.h:mo_export_artifact`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportArtifact<'a> {
-    /// Identity header.
     pub identity: ExportIdentity,
-    /// 32-byte state schema SHA-256 digest.
     pub schema: [u8; 32],
-    /// Saved (`MOSV\x01`) state bytes.
     pub state: &'a [u8],
-    /// Failure message payload bytes (empty for kind 1).
     pub message: &'a [u8],
-    /// Decoded failure record (`Some` for kind 2, `None` for kind 1).
     pub failure: Option<FailureRecord>,
 }
 
-/// One paged export chunk (`src/base/export.h:mo_export_page`).
 #[derive(Debug, Clone)]
 pub struct ExportPage {
-    /// 16-byte export identifier.
     pub id: [u8; 16],
-    /// Final 32-byte SHA-256 digest (checked when `is_final` is true).
     pub digest: [u8; 32],
-    /// Sequence number.
     pub sequence: u64,
-    /// Encoded sequence number.
     pub encoded_sequence: u64,
-    /// FNV-1a checksum of `bytes`.
     pub checksum: u64,
-    /// Byte offset in the full artifact.
     pub offset: usize,
-    /// Total artifact byte length.
     pub total: usize,
-    /// Total page count.
     pub count: usize,
-    /// Whether this is the final page.
     pub is_final: bool,
-    /// Page payload bytes.
     pub bytes: Vec<u8>,
 }
 
-/// Incremental reassembler and verifier for paged `MOEX\x01` downloads (`mo_export_consumer`).
 #[derive(Debug, Default)]
 pub struct ExportConsumer {
-    /// Reassembled bytes once started.
     pub bytes: Vec<u8>,
-    /// Export identifier.
     pub id: [u8; 16],
-    /// Sequence number.
     pub sequence: u64,
-    /// Encoded sequence number.
     pub encoded_sequence: u64,
-    /// Failure record id (`0` for kind 1).
     pub failure_id: u64,
-    /// Artifact kind (`1` or `2`).
     pub kind: u8,
-    /// Expected total byte length.
     pub total: usize,
-    /// `true` once all pages have arrived and the full artifact verified.
     pub complete: bool,
 }
 
-/// Validates `MOSV\x01` framing and returns the SHA-256 digest of its schema bytes
-/// (`src/base/export.c:mo_export_schema`).
 #[must_use]
 pub fn export_schema_digest(saved: &[u8]) -> Option<[u8; 32]> {
     if saved.len() < 9 || saved.len() as u64 > MO_LIMIT_SAVED_BYTES || &saved[..5] != b"MOSV\x01" {
@@ -146,7 +94,6 @@ pub fn export_schema_digest(saved: &[u8]) -> Option<[u8; 32]> {
     Some(sha256_bytes(schema))
 }
 
-/// Computes `(page_length, total_page_count)` for an export of `total` bytes at `offset`.
 #[must_use]
 pub fn export_page_bounds(total: usize, offset: usize) -> Option<(usize, usize)> {
     let page_sz = MO_LIMIT_EXPORT_PAGE_BYTES as usize;
@@ -289,14 +236,11 @@ fn build_pin(
     })
 }
 
-/// Creates a kind-1 (state) or pre-framed kind-2 export pin (`mo_export_create`).
 #[must_use]
 pub fn create_export_pin(id: &ExportIdentity, saved: &[u8], now_us: u64) -> Option<ExportPin> {
     build_pin(id, saved, None, now_us)
 }
 
-/// Creates a kind-2 (failure pair) export pin from state and failure message payloads
-/// (`mo_export_create_failure`).
 #[must_use]
 pub fn create_failure_export_pin(
     id: &ExportIdentity,
@@ -314,7 +258,6 @@ pub fn create_failure_export_pin(
     Some(pin)
 }
 
-/// Decodes and fully verifies a `MOEX\x01` export artifact (`mo_export_read`).
 #[must_use]
 pub fn read_export(bytes: &[u8]) -> Option<ExportArtifact<'_>> {
     if bytes.len() < MO_EXPORT_FIXED_BYTES as usize
@@ -412,7 +355,6 @@ pub fn read_export(bytes: &[u8]) -> Option<ExportArtifact<'_>> {
 }
 
 impl ExportConsumer {
-    /// Accepts and verifies one sequential export page (`mo_export_accept`).
     #[must_use]
     pub fn accept(&mut self, page: &ExportPage) -> bool {
         let Some((expected_len, expected_count)) = export_page_bounds(page.total, page.offset)
