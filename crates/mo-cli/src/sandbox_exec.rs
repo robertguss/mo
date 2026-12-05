@@ -1,5 +1,3 @@
-//! `mo sandbox-run`: capability-confined, bounded Mo script runner for Mosh sub-tools and RLM probes.
-
 use std::cell::RefCell;
 use std::io::{self, Write};
 #[cfg(unix)]
@@ -101,14 +99,6 @@ fn check_sandbox_manifest(
         match cap {
             Capability::Command => {
                 return Err("Command capability is forbidden in mo run --sandbox".to_string());
-            }
-            Capability::Display => {
-                return Err("Display capability is forbidden in mo run --sandbox".to_string());
-            }
-            Capability::Window => {
-                return Err(
-                    "Display.Window capability is forbidden in mo run --sandbox".to_string()
-                );
             }
             Capability::Env => {
                 return Err("Env capability is forbidden in mo run --sandbox".to_string());
@@ -672,8 +662,6 @@ fn compile_and_run_sandboxed(
     code
 }
 
-/// Runs `mo sandbox-run` with fail-closed capability manifest checks, Landlock/rlimit
-/// confinement (when executed via the `mo` CLI binary), `--timeout`, and `--max-work` bounds.
 #[must_use]
 pub fn run_sandbox_run(
     cli: &Cli,

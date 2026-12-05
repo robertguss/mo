@@ -1,5 +1,3 @@
-//! Fake capability generator for property-based promises (`src/tools/fakes.{h,c}`).
-
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -174,14 +172,12 @@ struct FakesShared {
     kept: Vec<FakeRecipe>,
 }
 
-/// Manages fake capability recipes across trials and shrinking (`struct mo_fakes`).
 pub struct Fakes {
     cap_types: Vec<u32>,
     shared: Rc<RefCell<FakesShared>>,
 }
 
 impl Fakes {
-    /// Discovers all fakeable capability types present in `types` (`mo_fakes_init`).
     #[must_use]
     pub fn new(types: &TypeTable) -> Self {
         let mut cap_types = Vec::new();
@@ -199,7 +195,6 @@ impl Fakes {
                     | Capability::Database
                     | Capability::File
                     | Capability::Process
-                    | Capability::Window
             ) {
                 continue;
             }
@@ -211,24 +206,20 @@ impl Fakes {
         }
     }
 
-    /// Returns the list of fakeable capability type indices.
     #[must_use]
     pub fn types(&self) -> &[u32] {
         &self.cap_types
     }
 
-    /// Clears pending recipes before starting a new trial (`mo_fakes_bind`).
     pub fn reset_pending(&self) {
         self.shared.borrow_mut().pending.clear();
     }
 
-    /// Promotes pending recipes to kept recipes for subsequent shrinking copies (`mo_fakes_keep`).
     pub fn keep(&self) {
         let mut shared = self.shared.borrow_mut();
         shared.kept = shared.pending.clone();
     }
 
-    /// Creates one [`FakeFactory`] per fakeable capability type bound to `types` and `host`.
     #[must_use]
     pub fn factories<'a>(&self, types: &'a TypeTable) -> Vec<FakeFactory<'a>> {
         self.cap_types
@@ -243,7 +234,6 @@ impl Fakes {
     }
 }
 
-/// Per-type [`InputFactory`] producing fake capabilities (`struct mo_fake_context`).
 pub struct FakeFactory<'a> {
     types: &'a TypeTable,
     ty: u32,
@@ -268,12 +258,8 @@ impl FakeFactory<'_> {
             | Capability::Connection
             | Capability::Database
             | Capability::File
-            | Capability::Process
-            | Capability::Window => return Err(InputResult::Unsupported),
-            Capability::Sqlite
-            | Capability::Network
-            | Capability::Command
-            | Capability::Display => {}
+            | Capability::Process => return Err(InputResult::Unsupported),
+            Capability::Sqlite | Capability::Network | Capability::Command => {}
             Capability::Args => contents = list_contents(ARGUMENTS, request),
             Capability::Env => contents = env_contents(request),
             Capability::Console => contents = list_contents(LINES, request),
@@ -336,12 +322,6 @@ impl FakeFactory<'_> {
                     .alloc_map(MoMap::new(bytes_ty, bytes_ty))
                     .map_err(|_| InputResult::NoMemory)?;
                 FakeCapInit::Command(empty)
-            }
-            Capability::Display => {
-                let empty = heap
-                    .alloc_list(VecDeque::new())
-                    .map_err(|_| InputResult::NoMemory)?;
-                FakeCapInit::Display(empty)
             }
             Capability::Args => {
                 let mut items = VecDeque::with_capacity(contents.values.len());

@@ -1,6 +1,3 @@
-//! Unified `api` control plane: live telemetry, mode-`0600` `--admin-socket`,
-//! opt-in `/__mo` developer inspector, and `mo push` hot-reload with actor state preservation.
-
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 #[cfg(unix)]
@@ -430,6 +427,7 @@ type AdminRequest = (String, String, Vec<(String, String)>, Vec<u8>);
 
 #[cfg(unix)]
 fn read_admin_request(stream: &mut UnixStream) -> Option<AdminRequest> {
+    stream.set_nonblocking(false).ok()?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let mut raw = Vec::new();
@@ -815,8 +813,6 @@ impl BoundApiAdmin {
                     let Some(req) = read_admin_request(&mut stream) else {
                         continue;
                     };
-                    // An SSE subscription must not hold the sole operator request worker.
-                    // Keep the mutating requests on that worker, in arrival order.
                     if req.0 == "GET" && req.1.split('?').next() == Some("/mcp") {
                         if streams.len() >= MO_LIMIT_MCP_CONNECTIONS as usize {
                             let _ = write_http_response(
@@ -900,8 +896,6 @@ pub(crate) fn try_push_api(
     if !is_api {
         return None;
     }
-    // Route any api server with durable actor(s) through full mo-upgrade (`MOSB\x01`,
-    // `--migrate`, schema adoption, live swap). Keep `/reload` fast-path only when 0 durable actors exist.
     let has_durable = matches!(
         find_json_field(&fields, "durable_actors"),
         Some(JsonValue::Number(n)) if n != "0"

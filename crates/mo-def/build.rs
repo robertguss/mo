@@ -155,7 +155,6 @@ fn parse_limits(src: &str) -> BuildResult<Vec<LimitEntry>> {
     let cleaned = strip_c_comments(src);
     let lines = join_continuations(&cleaned);
 
-    // Track conditional blocks: only enter #ifndef (not #if defined(__SANITIZE_ADDRESS__) / #elif).
     let mut active_stack: Vec<bool> = Vec::new();
     let mut raw_defs: Vec<(String, String)> = Vec::new();
 
@@ -168,7 +167,6 @@ fn parse_limits(src: &str) -> BuildResult<Vec<LimitEntry>> {
         }
         if t.starts_with("#ifndef") {
             let parent = active_stack.last().copied().unwrap_or(true);
-            // Enter #ifndef MO_LIMITS_H and #ifndef MO_LIMIT_* default definitions.
             active_stack.push(parent);
             continue;
         }
@@ -352,7 +350,6 @@ impl<'a> ExprParser<'a> {
                 Some(-self.parse_unary()?)
             }
             b'(' => {
-                // Could be a C cast like (size_t)256 or a parenthesized expression.
                 let saved = self.pos;
                 self.pos += 1;
                 self.skip_ws();
@@ -696,6 +693,7 @@ fn parse_prims(src: &str) -> BuildResult<Vec<PrimEntry>> {
 }
 
 struct HostOpEntry {
+    wire_id: u32,
     id: String,
     variant: String,
     module: String,
@@ -718,8 +716,8 @@ fn parse_hostops(src: &str) -> BuildResult<(Vec<HostOpEntry>, Vec<SimOpEntry>)> 
     let hostops = extract_macro_calls(src, "HOSTOP")?
         .into_iter()
         .map(|args| {
-            if args.len() != 7 {
-                return Err(format!("HOSTOP expects 7 args: {args:?}"));
+            if args.len() != 8 {
+                return Err(format!("HOSTOP expects 8 args: {args:?}"));
             }
             let id = args[0].clone();
             let variant = to_pascal_case(&id);
@@ -729,6 +727,9 @@ fn parse_hostops(src: &str) -> BuildResult<(Vec<HostOpEntry>, Vec<SimOpEntry>)> 
                 other => return Err(format!("invalid spec_only bool: {other}")),
             };
             Ok(HostOpEntry {
+                wire_id: args[7]
+                    .parse()
+                    .map_err(|_| format!("invalid host operation ID: {}", args[7]))?,
                 id,
                 variant,
                 module: unquote_c_string(&args[1])?,
@@ -775,7 +776,6 @@ struct ErrorCodeEntry {
 }
 
 fn find_define_body(src: &str, prefix: &str) -> BuildResult<String> {
-    // C translation phase 2 splices `\<newline>` BEFORE phase 3 strips comments.
     for line in join_continuations(src) {
         let cleaned = strip_c_comments(&line);
         let trimmed = cleaned.trim();
@@ -1054,23 +1054,32 @@ fn emit_hostops(out: &mut String, hostops: &[HostOpEntry]) -> BuildResult<()> {
         "#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]\n#[repr(u32)]\npub enum HostOpId {{"
     )
     .map_err(fmt_err)?;
-    for (idx, h) in hostops.iter().enumerate() {
-        writeln!(out, "    {} = {idx},", h.variant).map_err(fmt_err)?;
+    for h in hostops {
+        writeln!(out, "    {} = {},", h.variant, h.wire_id).map_err(fmt_err)?;
     }
     writeln!(out, "}}\n").map_err(fmt_err)?;
 
     writeln!(out, "impl HostOpId {{").map_err(fmt_err)?;
     writeln!(out, "    pub const fn from_u32(n: u32) -> Option<Self> {{").map_err(fmt_err)?;
     writeln!(out, "        match n {{").map_err(fmt_err)?;
-    for (idx, h) in hostops.iter().enumerate() {
-        writeln!(out, "            {idx} => Some(Self::{}),", h.variant).map_err(fmt_err)?;
+    for h in hostops {
+        writeln!(
+            out,
+            "            {} => Some(Self::{}),",
+            h.wire_id, h.variant
+        )
+        .map_err(fmt_err)?;
     }
     writeln!(out, "            _ => None,").map_err(fmt_err)?;
     writeln!(out, "        }}").map_err(fmt_err)?;
     writeln!(out, "    }}\n").map_err(fmt_err)?;
 
     writeln!(out, "    pub const fn info(self) -> &'static HostOpInfo {{").map_err(fmt_err)?;
-    writeln!(out, "        &HOSTOPS[self as usize]").map_err(fmt_err)?;
+    writeln!(out, "        match self {{").map_err(fmt_err)?;
+    for (idx, h) in hostops.iter().enumerate() {
+        writeln!(out, "            Self::{} => &HOSTOPS[{idx}],", h.variant).map_err(fmt_err)?;
+    }
+    writeln!(out, "        }}").map_err(fmt_err)?;
     writeln!(out, "    }}").map_err(fmt_err)?;
     writeln!(out, "}}\n").map_err(fmt_err)?;
 

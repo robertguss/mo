@@ -732,10 +732,6 @@ static inline struct mo_limits mo_limits_default(void) {
 #define MO_LIMIT_COMMAND_DURATION_US (INT64_C(3600) * 1000000)
 #define MO_LIMIT_COMMAND_MEMORY (UINT64_C(2) * 1024 * 1024 * 1024)
 #define MO_LIMIT_OPEN_PROCESSES 32
-#define MO_LIMIT_OPEN_WINDOWS 8
-#define MO_LIMIT_WINDOW_DIM 8192
-#define MO_LIMIT_DRAW_STREAM_BYTES (16u << 20)
-#define MO_LIMIT_WINDOW_EVENTS_BATCH 256
 
 /* Cryptographic randomness and password hashing bounds (reference 11.1, 14). */
 #define MO_LIMIT_SECURE_RANDOM_BYTES 65536

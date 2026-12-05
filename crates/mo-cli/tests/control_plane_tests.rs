@@ -1,10 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! End-to-end tests for the Phase 2 Unit 4 unified living control plane:
-//! `durable actor` SQLite persistence across restarts, `api` `--admin-socket`,
-//! `/__mo` inspector, Moldable `InspectView`, `mo push` hot-reload with actor
-//! state preservation, and `DisplayInspectServer` draw-tree/hit-test queries.
-
 use std::error::Error;
 use std::fs;
 use std::io::{Read, Write};
@@ -100,7 +95,9 @@ fn unix_get(socket: &Path, path: &str) -> Result<(u16, Vec<u8>), Box<dyn Error>>
     let mut stream = UnixStream::connect(socket)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    stream.write_all(req.as_bytes())?;
+    stream.write_all(&req.as_bytes()[..1])?;
+    std::thread::sleep(Duration::from_millis(75));
+    stream.write_all(&req.as_bytes()[1..])?;
     stream.flush()?;
     let mut resp = Vec::new();
     stream.read_to_end(&mut resp)?;

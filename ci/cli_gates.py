@@ -496,9 +496,9 @@ def structured_tasks(binary):
 
         invalid = two / "main.mo"
         for capability in ("Connection", "Sqlite.Database", "Files.File", "Command.Process",
-                           "Random", "Display", "Display.Window"):
+                           "Random"):
             addon = capability.split(".")[0]
-            imports = f"use {addon}\n" if addon in ("Command", "Display") else ""
+            imports = f"use {addon}\n" if addon == "Command" else ""
             invalid.write_text(
                 'module Main\n'
                 'use Task\n'

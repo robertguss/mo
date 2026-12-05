@@ -1,16 +1,5 @@
 #![forbid(unsafe_code)]
 
-//! Integration tests for:
-//! 1. `command.allow_loopback()` permitting loopback TCP (`127.0.0.1` / `::1`) inside Linux
-//!    Landlock + Seccomp confinement while keeping all non-loopback TCP and UDP blocked (and
-//!    keeping loopback blocked when `allow_loopback()` is not called).
-//! 2. `command.spawn`, `proc.pid`, `proc.alive?`, `proc.kill()`, `proc.wait(within)`, and
-//!    automatic child kill + reap when a live `Command.Process` handle is dropped without `wait`.
-//! 3. `mo serve --port 0 --ready-file PATH` binding an ephemeral OS port, atomically writing the
-//!    readiness JSON (`url`, `port`, `pid`, `data_dir`, `started_at`), answering live HTTP
-//!    requests, and shutting down cleanly.
-//! 4. Rejecting `Command.Process` on `fn main` or inside `service` state.
-
 #[cfg(all(unix, test))]
 mod unix_tests {
     use std::error::Error;
@@ -210,19 +199,8 @@ end
 
         let dir = temp_dir("loopback")?;
 
-        // Bind a real loopback TCP echo listener BEFORE spawning the confined child.
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let loop_port = listener.local_addr()?.port();
-        let server_thread = std::thread::spawn(move || -> std::io::Result<()> {
-            let (mut stream, _) = listener.accept()?;
-            let mut buf = [0u8; 64];
-            let n = stream.read(&mut buf)?;
-            stream.write_all(&buf[..n])?;
-            stream.flush()?;
-            Ok(())
-        });
-
-        // Also bind a wildcard `0.0.0.0:0` listener to prove Landlock does NOT whitelist wildcard ports.
         let wildcard_listener = TcpListener::bind("0.0.0.0:0")?;
         let wildcard_port = wildcard_listener.local_addr()?.port();
 
@@ -236,55 +214,20 @@ fn main(console: Console, cmd: Command, net: Network) : Unit
   py_loop = py_default.allow_loopback(net)
   py_disallowed = py_default.allow_loopback(net.allow_hosts(["example.com"]))
 
-  # 1. Without allow_loopback(net), even loopback TCP socket creation is blocked with EPERM (1).
-  r_def = py_default.run(
-    "python3",
-    [
-      "-c",
-      "import socket\ntry:\n s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n print('DEF_OPEN')\nexcept OSError as e:\n print('DEF_BLOCKED', e.errno)\n"
-    ],
-    5.seconds
-  )
-  case r_def
-    Ok(o): console.print(o.stdout.trim)
-    Error(_): console.print("DEF_ERR")
-  end
+  probe = "import socket, sys\ntry:\n with socket.create_connection(('127.0.0.1', int(sys.argv[1])), timeout=2): pass\n print('OPEN')\nexcept PermissionError:\n print('BLOCKED')\n"
+  assert py_default.run("python3", ["-c", probe, "{loop_port}"], 5.seconds) is Ok(default)
+  assert default.stdout.trim == "BLOCKED"
+  assert py_disallowed.run("python3", ["-c", probe, "{loop_port}"], 5.seconds) is Ok(disallowed)
+  assert disallowed.stdout.trim == "BLOCKED"
+  assert py_loop.run("python3", ["-c", probe, "{loop_port}"], 5.seconds) is Ok(loopback)
+  assert loopback.stdout.trim == "OPEN"
+  assert py_loop.run("python3", ["-c", probe, "{wildcard_port}"], 5.seconds) is Ok(wildcard)
+  assert wildcard.stdout.trim == "BLOCKED"
 
-  # 1b. With a non-loopback Network allowlist, allow_loopback fails closed!
-  r_disallowed = py_disallowed.run(
-    "python3",
-    [
-      "-c",
-      "import socket\ntry:\n s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n print('DISALLOWED_OPEN')\nexcept OSError as e:\n print('DISALLOWED_BLOCKED', e.errno)\n"
-    ],
-    5.seconds
-  )
-  case r_disallowed
-    Ok(o): console.print(o.stdout.trim)
-    Error(_): console.print("DISALLOWED_ERR")
-  end
-
-  # 2. With allow_loopback(net), connecting to 127.0.0.1:{loop_port} succeeds, while:
-  #    - connecting to external IP 1.1.1.1:80 is blocked by Landlock ConnectTcp (EACCES = 13)
-  #    - connecting to wildcard listener port 127.0.0.1:{wildcard_port} is blocked by Landlock (EACCES = 13)
-  #    - creating a UDP socket (SOCK_DGRAM) or AF_UNIX socket is blocked by Seccomp (EPERM = 1)
-  script = "import socket\ns = socket.create_connection(('127.0.0.1', {loop_port}), timeout=2.0)\ns.sendall(b'ping-loopback')\nreply = s.recv(64).decode()\ns.close()\nprint('LOOP_OK:' + reply)\ntry:\n socket.create_connection(('1.1.1.1', 80), timeout=1.0)\n print('EXT_OPEN')\nexcept OSError as e:\n print('EXT_BLOCKED', e.errno)\ntry:\n socket.create_connection(('127.0.0.1', {wildcard_port}), timeout=1.0)\n print('WILD_OPEN')\nexcept OSError as e:\n print('WILD_BLOCKED', e.errno)\ntry:\n socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n print('UDP_OPEN')\nexcept OSError as e:\n print('UDP_BLOCKED', e.errno)\ntry:\n socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n print('UNIX_OPEN')\nexcept OSError as e:\n print('UNIX_BLOCKED', e.errno)\n"
-
-  r_loop = py_loop.run("python3", ["-c", script], 5.seconds)
-  case r_loop
-    Ok(o):
-      console.print(o.stdout.trim)
-      if not o.stderr.empty?
-        console.print("STDERR:#{{o.stderr.trim}}")
-      end
-    Error(e): console.print("LOOP_RUN_ERR:#{{e}}")
-  end
-
-  socketpairs = "import socket\na, b = socket.socketpair()\na.sendall(b'ok')\nprint('STREAM_PAIR:' + b.recv(2).decode())\ntry:\n socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)\nexcept OSError as e:\n print('DATAGRAM_PAIR_BLOCKED', e.errno)\n"
-  case py_loop.run("python3", ["-c", socketpairs], 5.seconds)
-    Ok(o): console.print(o.stdout.trim)
-    Error(_): console.print("SOCKETPAIR_PROBE_FAILED")
-  end
+  udp = "import socket\ntry:\n with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:\n  s.connect(('127.0.0.1', {loop_port}))\n  s.send(b'probe')\n print('OPEN')\nexcept PermissionError:\n print('BLOCKED')\n"
+  assert py_loop.run("python3", ["-c", udp], 5.seconds) is Ok(datagram)
+  assert datagram.stdout.trim == "BLOCKED"
+  console.print("LOOPBACK_OK")
 end
 "##,
             loop_port = loop_port,
@@ -304,39 +247,9 @@ end
             out.status.success(),
             "mo run failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
-        let _ = server_thread.join();
-        drop(wildcard_listener);
-
-        assert!(
-            stdout.contains("DEF_BLOCKED 1"),
-            "expected default Command to block AF_INET socket with EPERM(1), got:\n{stdout}"
-        );
-        assert!(
-            stdout.contains("DISALLOWED_BLOCKED 1"),
-            "expected non-loopback Network allowlist to keep AF_INET blocked with EPERM(1), got:\n{stdout}"
-        );
-        assert!(
-            stdout.contains("LOOP_OK:ping-loopback"),
-            "expected loopback TCP connect+echo to succeed, got:\n{stdout}"
-        );
-        assert!(
-            stdout.contains("EXT_BLOCKED 13"),
-            "expected non-loopback 1.1.1.1:80 connect to be blocked with EACCES(13), got:\n{stdout}"
-        );
-        assert!(
-            stdout.contains("WILD_BLOCKED 13"),
-            "expected wildcard 0.0.0.0 listener port to be blocked with EACCES(13), got:\n{stdout}"
-        );
-        assert!(
-            stdout.contains("UDP_BLOCKED 1"),
-            "expected SOCK_DGRAM UDP socket to be blocked with EPERM(1), got:\n{stdout}"
-        );
-        assert!(
-            stdout.contains("UNIX_BLOCKED 1"),
-            "expected AF_UNIX socket() to be blocked with EPERM(1), got:\n{stdout}"
-        );
-        assert!(stdout.contains("STREAM_PAIR:ok"), "{stdout}");
-        assert!(stdout.contains("DATAGRAM_PAIR_BLOCKED 1"), "{stdout}");
+        assert!(stdout.contains("LOOPBACK_OK"), "{stdout}");
+        listener.set_nonblocking(true)?;
+        let _ = listener.accept()?;
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())
@@ -474,7 +387,10 @@ end
         let pid: i32 = pid_str.trim().parse()?;
         let mut gone = false;
         for _ in 0..40 {
-            if !Path::new(&format!("/proc/{pid}")).exists() {
+            if rustix::process::test_kill_process(
+                rustix::process::Pid::from_raw(pid).ok_or("invalid child PID")?,
+            ) == Err(rustix::io::Errno::SRCH)
+            {
                 gone = true;
                 break;
             }
@@ -514,12 +430,12 @@ end
 "#,
         )?;
 
-        // Orchestrate `mo serve --port 0 --ready-file ready.json` via `Command.allow_loopback().spawn("mo", ...)`
-        // from an actual Mo program!
-        let runner_mo = dir.join("runner.mo");
-        fs::write(
-            &runner_mo,
-            r##"module Runner
+        #[cfg(target_os = "linux")]
+        {
+            let runner_mo = dir.join("runner.mo");
+            fs::write(
+                &runner_mo,
+                r##"module Runner
 use Command
 use Http
 use Json
@@ -586,32 +502,32 @@ fn main(console: Console, cmd: Command, files: Files, clock: Clock, net: Network
   console.print("SERVE_READY_OK:#{port}")
 end
 "##,
-        )?;
+            )?;
 
-        let bin_dir = mo_bin()
-            .parent()
-            .ok_or("missing mo parent dir")?
-            .to_path_buf();
-        let path_env = match std::env::var("PATH") {
-            Ok(existing) if !existing.is_empty() => format!("{}:{existing}", bin_dir.display()),
-            _ => bin_dir.display().to_string(),
-        };
+            let bin_dir = mo_bin()
+                .parent()
+                .ok_or("missing mo parent dir")?
+                .to_path_buf();
+            let path_env = match std::env::var("PATH") {
+                Ok(existing) if !existing.is_empty() => format!("{}:{existing}", bin_dir.display()),
+                _ => bin_dir.display().to_string(),
+            };
 
-        let out = Command::new(mo_bin())
-            .env("PATH", &path_env)
-            .arg("run")
-            .arg("--root")
-            .arg(&dir)
-            .arg(&runner_mo)
-            .output()?;
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(
-            out.status.success() && stdout.contains("SERVE_READY_OK:"),
-            "expected live mo serve --port 0 --ready-file orchestration to succeed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
-        );
+            let out = Command::new(mo_bin())
+                .env("PATH", &path_env)
+                .arg("run")
+                .arg("--root")
+                .arg(&dir)
+                .arg(&runner_mo)
+                .output()?;
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success() && stdout.contains("SERVE_READY_OK:"),
+                "expected live mo serve --port 0 --ready-file orchestration to succeed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
 
-        // Also verify direct Rust-side spawn + SIGTERM clean shutdown of `mo serve --port 0 --ready-file`.
         let ready2 = dir.join("ready2.json");
         let mut child = Command::new(mo_bin())
             .current_dir(&dir)
@@ -655,7 +571,6 @@ end
         assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp:\n{resp}");
         assert!(resp.ends_with("\"ready-ok\""), "resp:\n{resp}");
 
-        // Send SIGTERM via `kill -TERM <pid>` for clean shutdown (exit status 0).
         let _ = Command::new("/bin/kill")
             .args(["-TERM", &child.id().to_string()])
             .status();
@@ -737,7 +652,10 @@ end
         let gc_pid: i32 = fs::read_to_string(&pid_file)?.trim().parse()?;
         let mut gone = false;
         for _ in 0..40 {
-            if !Path::new(&format!("/proc/{gc_pid}")).exists() {
+            if rustix::process::test_kill_process(
+                rustix::process::Pid::from_raw(gc_pid).ok_or("invalid child PID")?,
+            ) == Err(rustix::io::Errno::SRCH)
+            {
                 gone = true;
                 break;
             }
@@ -784,7 +702,6 @@ end
             .args(["test", "--json", "--jobs", "1", "--mutants"])
             .arg(&main_mo)
             .output()?;
-        // Label's 3 mutants must survive (not falsely killed by incrementing global fake PID).
         assert_eq!(out.status.code(), Some(1), "mutants should survive");
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(

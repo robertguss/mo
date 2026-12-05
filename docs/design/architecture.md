@@ -1,6 +1,6 @@
 # Mo Architecture
 
-This document describes the pure-Rust `mo` toolchain: its compiler pipeline, 18-crate workspace boundaries, shared contracts, Perceus memory model, bytecode verifier, virtual machine, service/API runtime, and testing strategy.
+This document describes the pure-Rust `mo` toolchain: its compiler pipeline, 17-crate workspace boundaries, shared contracts, Perceus memory model, bytecode verifier, virtual machine, service/API runtime, and testing strategy.
 
 The [Mo Language Reference](../reference/README.md) defines correct language behavior and wins wherever any two documents disagree. The bytecode format and load-time verification rules live in [`bytecode.md`](bytecode.md), the capability and sandbox threat model in [`sandbox-properties.md`](sandbox-properties.md), the core library map in [`library.md`](library.md), and the formal Core specification in [`formal/README.md`](../../formal/README.md).
 
@@ -45,7 +45,7 @@ Two additional definition files in `crates/mo-def/defs/` pin shared constants: `
 
 ## 2. Crate layout and dependency boundaries
 
-Mo is organized as an **18-crate Cargo workspace** (Rust edition 2024). Every crate and binary enforces `#![forbid(unsafe_code)]`, `[lints] workspace = true` (denying `unwrap_used`, `todo`, `unimplemented`, `dbg_macro`, `await_holding_lock`, and warnings), **zero OpenSSL** (`libssl`/`libcrypto`), and **zero system `libsqlite3`** dynamic linkage.
+Mo is organized as a **17-crate Cargo workspace** (Rust edition 2024). Every crate and binary enforces `#![forbid(unsafe_code)]`, `[lints] workspace = true` (denying `unwrap_used`, `todo`, `unimplemented`, `dbg_macro`, `await_holding_lock`, and warnings), **zero OpenSSL** (`libssl`/`libcrypto`), and **zero system `libsqlite3`** dynamic linkage.
 
 ```text
 crates/
@@ -59,8 +59,7 @@ crates/
   mo-bytecode/  MOBC v0.4 binary reader, writer, disassembler, structural validator, type/ownership/spec verifier
   mo-heap/      Perceus reference-counted heap, Value/Cell representation, HeapBudget, insertion-ordered collections, Decimal/BigInt/Float, saved-state codec
   mo-prim/      Pure primitives: checked/wrapping/saturating math, text/bytes, Unicode 16.0, pure-Rust Crypto (sha2/hmac/aes-gcm/scrypt/subtle)
-  mo-host/      Capability traits + real & fake implementations (Args, Env, Console, Files, Clock, Random, SecureRandom, Network/rustls, Sqlite/bundled rusqlite, Command/Landlock, Display)
-  mo-gui/       Headless canvas/text rendering (`tiny-skia` + `cosmic-text`) and opt-in `windowing` desktop backend
+  mo-host/      Capability traits + real & fake implementations (Args, Env, Console, Files, Clock, Random, SecureRandom, Network/rustls, Sqlite/bundled rusqlite, Command/Landlock)
   mo-vm/        Bytecode interpreter, image initialization, call frames, defect reporting, deterministic Simulation/Actor runtime
   mo-test/      mo test engine: property input generation, shrinking, fake synthesis, recovery/promise simulation, --mutants, --strength
   mo-service/   Durable MCP service loop, SQLite snapshot/log store, operator views, immutable export/fetch, live upgrades, multi-worker api server

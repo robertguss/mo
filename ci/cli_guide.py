@@ -27,9 +27,6 @@ flags = {
     "--state-dir": (["."], {"run", "install"}),
     "--name": (["tool"], {"install"}),
     "--bin-dir": (["bin"], {"install"}),
-    "--app": ([], {"install"}),
-    "--standalone": ([], {"install"}),
-    "--icon": (["icon.png"], {"install"}),
     "--port": (["0"], {"serve"}),
     "--bind": (["127.0.0.1"], {"serve"}),
     "--workers": (["4"], {"serve"}),
@@ -1027,17 +1024,3 @@ def install_command(binary):
         assert b"E1404" in run(binary, ["install", "examples/greet.mo", "--bin-dir", str(bin_dir),
                                         "--name", "symtool"], 1).stderr
         assert run(binary, ["install", "examples/greet.mo", "--name", "../bad"], 2).returncode == 2
-
-        # 4. Desktop --app packaging is gated behind opt-in `--features experimental-gui`.
-        app_dest = folder / "desktop-app"
-        bad_icon = folder / "not-a-png.txt"
-        bad_icon.write_text("not png bytes")
-        assert b"--standalone requires --app" in run(
-            binary, ["install", "examples/greet.mo", "--standalone"], 2
-        ).stderr
-        assert b"--icon requires --app" in run(
-            binary, ["install", "examples/greet.mo", "--icon", str(bad_icon)], 2
-        ).stderr
-        assert b"--features experimental-gui" in run(
-            binary, ["install", "examples/greet.mo", "--app", "--bin-dir", str(app_dest)], 2
-        ).stderr

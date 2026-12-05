@@ -1,6 +1,3 @@
-//! `mo run` execution for both compiled `.bc` files and lowered source programs
-//! (`src/tools/run.c` parity).
-
 use std::env;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -39,8 +36,6 @@ fn bytecode_error(diags: &mut DiagBag, code: ErrorCode, message: &str, detail: O
     let _ = diags.push(diag);
 }
 
-/// Returns whether `path` is a `.bc` file by suffix or by `MOBC` 4-byte magic on a regular file
-/// (`src/tools/run.c:mo_is_bytecode_path`). Never blocks on FIFOs or device nodes.
 #[must_use]
 pub fn is_bytecode_path(path: &[u8]) -> bool {
     if path.ends_with(b".bc") {
@@ -77,8 +72,6 @@ pub fn is_bytecode_path(path: &[u8]) -> bool {
     reader.read_exact(&mut magic).is_ok() && &magic == b"MOBC"
 }
 
-/// Validates that `main_fn` satisfies `main`'s capability entry contract
-/// (`src/tools/run.c:valid_bytecode_entry`).
 #[must_use]
 pub fn valid_bytecode_entry(file: &BytecodeFile, main_fn: u32) -> bool {
     let Some(func) = file.functions.get(main_fn as usize) else {
@@ -384,23 +377,6 @@ fn run_loaded_main(
     if let Some(rec) = &recorder {
         host.set_trace_recorder(rec.clone());
     }
-    #[cfg(unix)]
-    let _display_inspector = if let Some(sock_bytes) = &cli.inspect_socket {
-        let sock_path = bytes_to_path(sock_bytes);
-        match mo_host::DisplayInspectServer::start(sock_path.as_ref()) {
-            Ok(srv) => {
-                host.set_display_inspector(srv.registry());
-                Some(srv)
-            }
-            Err(err) => {
-                let _ = writeln!(errors, "mo: {err}");
-                let _ = errors.flush();
-                return 1;
-            }
-        }
-    } else {
-        None
-    };
     let mut process = Process::new(image, cli.limits, host);
     let (outcome, steps) = process.call_main_counted(main_fn, Some(u64::MAX));
     let status = match &outcome {
@@ -450,7 +426,6 @@ fn run_loaded_main(
     status
 }
 
-/// Loads and runs a precompiled `.bc` bytecode file (`src/tools/run.c:mo_run_bytecode`).
 #[must_use]
 pub fn run_bytecode(
     cli: &Cli,
@@ -686,8 +661,6 @@ pub(crate) fn find_core_entry(core: &CoreProgram, file: &BytecodeFile) -> Option
     None
 }
 
-/// Loads compiled bytecode from a source compilation, runs global init and anchors, and
-/// (when `cli.command == Command::Run`) runs `main` (`src/tools/run.c:mo_run_program`).
 #[must_use]
 #[expect(
     clippy::too_many_arguments,

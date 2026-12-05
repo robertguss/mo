@@ -30,7 +30,7 @@ use mo_heap::{Heap, ScratchGuard, Value};
 use rustix::fs::{Access, AtFlags, CWD, FileType, OFlags, access, fcntl_setfl, fstat, statat};
 #[cfg(unix)]
 use rustix::io::fcntl_dupfd_cloexec;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
 
 use crate::HostError;
@@ -61,7 +61,7 @@ impl Drop for RealCommandCap {
 
 #[derive(Clone)]
 struct FakeCommandCap {
-    replies: Value, // Map(Bytes, Bytes)
+    replies: Value,
     prefix: Option<String>,
     forbidden: bool,
     allowed: Option<Vec<String>>,
@@ -143,7 +143,7 @@ struct RealProcessCap {
     open_processes: std::sync::Arc<crate::HandleCounter>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn child_exited_nowait(child: &Child) -> bool {
     if let Ok(raw) = i32::try_from(child.id())
         && let Some(pid) = Pid::from_raw(raw)
@@ -159,7 +159,7 @@ fn child_exited_nowait(child: &Child) -> bool {
     false
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn child_exited_nowait(_child: &Child) -> bool {
     false
 }
@@ -292,10 +292,6 @@ enum ProcessCap {
     Fake(FakeProcessCap),
 }
 
-// ---------------------------------------------------------------------------
-// Validation & result builders (exact port of src/host/command.c)
-// ---------------------------------------------------------------------------
-
 fn valid_program_name(bytes: &[u8]) -> bool {
     if bytes.is_empty() || bytes.len() > 255 {
         return false;
@@ -408,10 +404,6 @@ fn command_ok_poll_tuple(
     )?;
     Ok(heap.make_case(types, result_ty, ok_tag, vec![tup])?)
 }
-
-// ---------------------------------------------------------------------------
-// Fake reply parser
-// ---------------------------------------------------------------------------
 
 fn parse_u64_until(bytes: &[u8], pos: &mut usize, sep: u8) -> Option<u64> {
     let start = *pos;
@@ -559,10 +551,6 @@ fn lookup_fake_reply(
     let err_slice = val[pos + out_len as usize..].to_vec();
     Ok(FakeLookup::Ok(status, out_slice, err_slice))
 }
-
-// ---------------------------------------------------------------------------
-// Real executable resolution, temp dir, and execution
-// ---------------------------------------------------------------------------
 
 #[cfg(unix)]
 fn valid_local_bin_dir() -> Option<String> {
@@ -824,8 +812,20 @@ fn spawn_confined_child(
         let path = tmp_guard.0.join(".mo-exec-status");
         let listener = UnixListener::bind(&path)
             .map_err(|error| ("spawn_failed:exec status socket: ", error.to_string()))?;
-        exec_status = Some((listener, path));
         let mut c = Command::new(trampoline);
+        #[cfg(target_os = "macos")]
+        if can_confine {
+            c = crate::confine::seatbelt_command(
+                trampoline,
+                Path::new(&exe_path),
+                [Path::new(&workdir_path), &tmp_guard.0],
+                &path,
+                &root.loopback,
+                &root.profile.paths,
+            )
+            .map_err(|error| ("spawn_failed:", error))?;
+        }
+        exec_status = Some((listener, path));
         c.arg(crate::confine::INTERNAL_COMMAND_TRAMPOLINE_ARG)
             .arg("--dev")
             .arg(workdir_stat.st_dev.to_string())
@@ -1023,10 +1023,6 @@ fn confirm_command_exec(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Capability construction
-// ---------------------------------------------------------------------------
-
 #[cfg(unix)]
 pub(crate) fn make_real_command(
     heap: &Heap,
@@ -1128,10 +1124,6 @@ pub(crate) fn command_fake(
     });
     Ok(heap.alloc_capability(Capability::Command, result_ty, Rc::new(cap))?)
 }
-
-// ---------------------------------------------------------------------------
-// Operation implementations
-// ---------------------------------------------------------------------------
 
 fn command_allow_loopback(
     heap: &Heap,
@@ -1761,11 +1753,11 @@ fn command_run_real(
         }
 
         if !leader_exited {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 leader_exited = child_exited_nowait(&child);
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             {
                 exit_status = child.try_wait().ok().flatten();
                 leader_exited = exit_status.is_some();
@@ -2001,10 +1993,6 @@ fn process_poll_real(
 
     command_ok_poll_tuple(heap, types, result_ty, out_bytes, err_bytes, false, -1)
 }
-
-// ---------------------------------------------------------------------------
-// Public dispatch
-// ---------------------------------------------------------------------------
 
 #[cfg(unix)]
 fn write_child_stdin(

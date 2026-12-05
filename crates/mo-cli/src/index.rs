@@ -1,5 +1,3 @@
-//! Deterministic JSON symbol, call-graph, and spec exporter for checked programs.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -170,8 +168,6 @@ fn is_capability_name(name: &str) -> bool {
             | "Command.Process"
             | "Files.File"
             | "Sqlite.Database"
-            | "Display"
-            | "Display.Window"
     )
 }
 
@@ -187,13 +183,6 @@ fn collect_caps_in_type(prog: &CheckedProgram, ty: TypeId, caps: &mut BTreeSet<S
         && t.name == "Database"
     {
         caps.insert("Sqlite.Database".to_string());
-    }
-    if t.kind == SourceTypeKind::Named
-        && t.module
-            .is_some_and(|m| prog.modules.module(m).name == "Display")
-        && t.name == "Window"
-    {
-        caps.insert("Display.Window".to_string());
     }
     for &arg in &t.arguments {
         collect_caps_in_type(prog, arg, caps);
@@ -244,7 +233,6 @@ pub(crate) fn render_program_index(prog: &CheckedProgram, sources: &SourceMap) -
     let entry_name = prog.modules.modules.first().map_or("", |m| m.name.as_str());
     push_json_str(&mut out, entry_name);
 
-    // Pre-index function promises & examples per CheckedFuncId index.
     let mut fn_promises: BTreeMap<usize, Vec<String>> = BTreeMap::new();
     let mut fn_examples: BTreeMap<usize, u32> = BTreeMap::new();
     for spec in &prog.specs {
@@ -269,7 +257,6 @@ pub(crate) fn render_program_index(prog: &CheckedProgram, sources: &SourceMap) -
         }
     }
 
-    // Build lookup from SymRef to DataSignature.
     let data_by_sym: BTreeMap<SymRef, usize> = prog
         .signatures
         .data
@@ -278,7 +265,6 @@ pub(crate) fn render_program_index(prog: &CheckedProgram, sources: &SourceMap) -
         .map(|(i, d)| (d.symbol, i))
         .collect();
 
-    // Modules list (entry module + all non-library project/dependency modules).
     out.push_str(",\"modules\":[");
     let mut first_mod = true;
     for m in &prog.modules.modules {
@@ -327,7 +313,6 @@ pub(crate) fn render_program_index(prog: &CheckedProgram, sources: &SourceMap) -
         out.push_str(",\"exports\":");
         push_str_array(&mut out, &exports);
 
-        // Structs
         out.push_str(",\"structs\":[");
         let mut first_struct = true;
         for (sym_i, sym) in scope.symbols.iter().enumerate() {
@@ -368,7 +353,6 @@ pub(crate) fn render_program_index(prog: &CheckedProgram, sources: &SourceMap) -
         }
         out.push(']');
 
-        // Enums
         out.push_str(",\"enums\":[");
         let mut first_enum = true;
         for sym in &scope.symbols {
@@ -419,7 +403,6 @@ pub(crate) fn render_program_index(prog: &CheckedProgram, sources: &SourceMap) -
         }
         out.push(']');
 
-        // Constants
         out.push_str(",\"constants\":[");
         let mut first_const = true;
         for c in &prog.constants {
@@ -446,7 +429,6 @@ pub(crate) fn render_program_index(prog: &CheckedProgram, sources: &SourceMap) -
         }
         out.push(']');
 
-        // Functions
         out.push_str(",\"functions\":[");
         let mut first_fn = true;
         for (fn_i, f) in prog.functions.iter().enumerate() {
@@ -492,7 +474,6 @@ pub(crate) fn render_program_index(prog: &CheckedProgram, sources: &SourceMap) -
         }
         out.push(']');
 
-        // Services & Actors
         out.push_str(",\"services\":[");
         let mut first_svc = true;
         for svc in &prog.services {
@@ -535,7 +516,6 @@ pub(crate) fn render_program_index(prog: &CheckedProgram, sources: &SourceMap) -
         }
         out.push(']');
 
-        // API blocks
         out.push_str(",\"apis\":[");
         let mut first_api = true;
         for api in &prog.apis {
@@ -582,7 +562,6 @@ pub(crate) fn render_program_index(prog: &CheckedProgram, sources: &SourceMap) -
         }
         out.push(']');
 
-        // Tests / Specs
         out.push_str(",\"specs\":[");
         let mut first_spec = true;
         for spec in &prog.specs {

@@ -1,6 +1,3 @@
-//! Calls, dot-calls, constructors, explicit type applications, operators, `Simulation`/`Actor`/`ApiTest`
-//! special forms, and `try` propagation (`src/check/infer-calls.c` parity).
-
 use mo_base::{DiagBag, Edit, Fix};
 use mo_def::ErrorCode;
 use mo_def::limits::MO_LIMIT_TYPE_PARAMETERS;
@@ -921,8 +918,6 @@ impl<'a> InferState<'a> {
                 "Files"
             } else if ty_name == "Command.Process" {
                 "Command"
-            } else if ty_name == "Display.Window" {
-                "Display"
             } else {
                 ty_name.as_str()
             };
@@ -1237,14 +1232,6 @@ impl<'a> InferState<'a> {
                     (Some("Network"), "recorded_calls")
                         | (Some("Sqlite"), "stats" | "reset_stats")
                         | (Some("Command"), "kill")
-                        | (
-                            Some("Display"),
-                            "close"
-                                | "clipboard_get"
-                                | "clipboard_get_raw"
-                                | "render_png"
-                                | "render_png_raw"
-                        )
                 )
             {
                 return true;
@@ -1477,7 +1464,6 @@ impl<'a> InferState<'a> {
             );
             return InferValue::none();
         };
-        // op == 2 is Actor.send
         if op != 2 && !self.spec {
             let span = self.node(name).span;
             let _ = self.problem(
@@ -1495,7 +1481,6 @@ impl<'a> InferState<'a> {
         let arg_children = self.node(args_nid).children.clone();
         let arg_count = arg_children.len();
 
-        // start (0) / start_at (1)
         if op == 0 || op == 1 {
             let expected_argc = if op == 0 { 1 } else { 2 };
             if arg_count != expected_argc {
@@ -1586,7 +1571,6 @@ impl<'a> InferState<'a> {
             return out;
         }
 
-        // send (2), advance (3), crash (4), restart (5), state (6)
         if (op == 2 && arg_count < 2)
             || (op == 3 && arg_count != 2)
             || ((op == 4 || op == 5 || op == 6) && arg_count != 1)
@@ -1725,7 +1709,6 @@ impl<'a> InferState<'a> {
             return out;
         }
 
-        // Actor.send(handle, Prefix.call_name, ...args)
         let Some(sel) = arg_children[1] else {
             return InferValue::none();
         };

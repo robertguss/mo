@@ -263,7 +263,7 @@
         },
         {
           "name": "support.type.builtin.mo",
-          "match": "\\b(Bool|Int|BigInt|Byte|Decimal|Float|Text|Char|Bytes|List|Map|Set|Range|Time|Duration|Option|Result|Ordering|Args|Env|Console|Files|ReadFiles|FileError|Entry|EntryKind|Simulation|SimulationError|Clock|Random|SecureRandom|Crypto|Date|Display|Network|Connection|NetworkError|Sqlite|SqliteError|Command|Actor|Order|Json|Http|Api|ApiTest|Unicode16|BytesBuilder|Inspect|InspectView)\\b"
+          "match": "\\b(Bool|Int|BigInt|Byte|Decimal|Float|Text|Char|Bytes|List|Map|Set|Range|Time|Duration|Option|Result|Ordering|Args|Env|Console|Files|ReadFiles|FileError|Entry|EntryKind|Simulation|SimulationError|Clock|Random|SecureRandom|Crypto|Date|Network|Connection|NetworkError|Sqlite|SqliteError|Command|Actor|Order|Json|Http|Api|ApiTest|Unicode16|BytesBuilder|Inspect|InspectView)\\b"
         },
         {
           "name": "entity.name.type.mo",

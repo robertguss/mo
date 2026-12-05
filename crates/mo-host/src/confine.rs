@@ -1,10 +1,3 @@
-//! Process confinement and resource limits for child processes (`Command.run_raw`,
-//! `mo emit --bundle`, and `mo test --bundle`).
-//!
-//! Pure safe Rust (`#![forbid(unsafe_code)]`) using `rustix` for `setpgid`/`setrlimit`/
-//! `kill_process_group`/`no_new_privs`, `landlock` (ABI V3–V6: filesystem, TCP net, scopes),
-//! and `seccompiler` (Linux Seccomp-BPF).
-
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -15,7 +8,6 @@ use std::time::Duration;
 #[cfg(unix)]
 use rustix::time::{ClockId, Timespec, clock_gettime};
 
-/// Hidden `argv[1]` sentinel triggering the safe self-exec confinement trampoline for `Command`.
 pub const INTERNAL_COMMAND_TRAMPOLINE_ARG: &str = "--mo-internal-confine-command";
 #[cfg(unix)]
 pub(crate) const EXEC_STATUS_PATH: &str = "MO_EXEC_STATUS_PATH";
@@ -54,9 +46,6 @@ impl ExecDeadline {
 
 static TRAMPOLINE_EXE: OnceLock<PathBuf> = OnceLock::new();
 
-/// Registers the currently running binary as the `Command.run_raw` confinement trampoline.
-///
-/// Must be called from `main()` of `mo` (after [`maybe_run_command_trampoline`]).
 pub fn register_self_as_trampoline() {
     if let Ok(exe) = std::env::current_exe() {
         let resolved = std::fs::canonicalize(&exe).unwrap_or(exe);
@@ -64,18 +53,15 @@ pub fn register_self_as_trampoline() {
     }
 }
 
-/// Explicitly registers a trampoline binary path (useful in integration tests).
 pub fn register_trampoline_exe(path: PathBuf) {
     let _ = TRAMPOLINE_EXE.set(path);
 }
 
-/// Returns the registered confinement trampoline executable, if any.
 #[must_use]
 pub fn trampoline_exe() -> Option<&'static Path> {
     TRAMPOLINE_EXE.get().map(PathBuf::as_path)
 }
 
-/// Places the current process in its own process group (`setpgid(0, 0)`).
 pub fn enter_own_process_group() {
     #[cfg(unix)]
     {
@@ -83,7 +69,6 @@ pub fn enter_own_process_group() {
     }
 }
 
-/// Best-effort parent-side `setpgid(pid, pid)` to close the fork/exec process-group race.
 pub fn set_child_process_group(pid: u32) {
     #[cfg(unix)]
     {
@@ -99,7 +84,6 @@ pub fn set_child_process_group(pid: u32) {
     }
 }
 
-/// Sends `SIGKILL` to the child's entire process group and to the direct child PID.
 pub fn kill_child_tree(pid: u32) {
     #[cfg(unix)]
     {
@@ -118,6 +102,42 @@ pub fn kill_child_tree(pid: u32) {
 
 #[cfg(any(target_os = "macos", all(test, unix)))]
 mod seatbelt;
+
+#[cfg(target_os = "macos")]
+pub(crate) fn seatbelt_command(
+    trampoline: &Path,
+    executable: &Path,
+    dirs: [&Path; 2],
+    status: &Path,
+    loopback: &crate::network::LoopbackAccess,
+    paths: &[CommandPath],
+) -> Result<std::process::Command, String> {
+    use crate::network::LoopbackAccess;
+
+    let read = [trampoline, executable]
+        .into_iter()
+        .chain(paths.iter().map(|grant| grant.path.as_path()));
+    let write = dirs.into_iter().chain(
+        paths
+            .iter()
+            .filter(|grant| grant.writable)
+            .map(|grant| grant.path.as_path()),
+    );
+    let ports;
+    let network = match loopback {
+        LoopbackAccess::Denied => seatbelt::Network::Denied,
+        access => {
+            ports = seatbelt::loopback_ports(match access {
+                LoopbackAccess::Ports(ports) => Some(ports),
+                _ => None,
+            })?;
+            seatbelt::Network::Loopback(&ports)
+        }
+    };
+    let mut profile = seatbelt::profile(read, write, network)?;
+    seatbelt::permit_status_socket(&mut profile, status)?;
+    seatbelt::wrap(trampoline, &profile)
+}
 
 pub fn apply_child_rlimits(memory_bytes: u64, cpu_seconds: u64) -> Result<(), &'static str> {
     apply_limits(
@@ -302,8 +322,6 @@ pub(crate) struct CommandPath {
     pub(crate) writable: bool,
 }
 
-/// Applies fail-closed Landlock (ABI V3–V6) + Seccomp-BPF confinement to a `Command.run_raw`
-/// or `Command.spawn_raw` child process.
 #[cfg(not(target_os = "macos"))]
 fn confine_command_child(
     executable: &Path,
@@ -349,12 +367,6 @@ fn confine_command_child(
     }
 }
 
-/// Safe self-exec trampoline for `Command.run_raw`.
-///
-/// Intercepts `argv[1] == "--mo-internal-confine-command"` at the start of `main()`, applies
-/// `setpgid(0, 0)`, verifies the working directory identity (`dev`, `ino`), enforces
-/// `RLIMIT_CORE`/`RLIMIT_CPU`/`RLIMIT_AS`, optionally installs Landlock + Seccomp-BPF, and
-/// `exec`s the target executable via safe `CommandExt::exec`.
 #[cfg(unix)]
 pub fn maybe_run_command_trampoline(args: impl IntoIterator<Item = OsString>) -> Option<ExitCode> {
     let mut iter = args.into_iter();
@@ -536,7 +548,6 @@ fn run_trampoline_inner(args: Vec<OsString>) -> u8 {
 
     enter_own_process_group();
 
-    // Verify cwd identity matches the capability-resolved directory fd (eliminates TOCTOU).
     match rustix::fs::statat(rustix::fs::CWD, ".", rustix::fs::AtFlags::empty()) {
         Ok(st) if st.st_dev.to_string() == dev && st.st_ino.to_string() == ino => {}
         _ => return fail("working directory changed"),
@@ -561,11 +572,9 @@ fn run_trampoline_inner(args: Vec<OsString>) -> u8 {
         return fail(&step);
     }
 
-    #[cfg(not(target_os = "macos"))]
-    let mut target = Command::new(&exe);
     #[cfg(target_os = "macos")]
-    let mut target = if confine {
-        let _ = (wd, ppid);
+    if confine {
+        let _ = (wd, td, ppid, allow_loopback, loopback_ports_filter);
         use std::os::unix::fs::MetadataExt;
         for grant in &paths {
             let valid = std::fs::metadata(&grant.path).is_ok_and(|meta| {
@@ -575,34 +584,9 @@ fn run_trampoline_inner(args: Vec<OsString>) -> u8 {
                 return fail("Seatbelt path grant changed");
             }
         }
-        let read = [&*exe]
-            .into_iter()
-            .chain(paths.iter().map(|grant| grant.path.as_path()));
-        let write = [Path::new("."), &td].into_iter().chain(
-            paths
-                .iter()
-                .filter(|grant| grant.writable)
-                .map(|grant| grant.path.as_path()),
-        );
-        let ports;
-        let network = if allow_loopback {
-            ports = match seatbelt::loopback_ports(loopback_ports_filter.as_deref()) {
-                Ok(ports) => ports,
-                Err(step) => return fail(&step),
-            };
-            seatbelt::Network::Loopback(&ports)
-        } else {
-            seatbelt::Network::Denied
-        };
-        match seatbelt::profile(read, write, network)
-            .and_then(|profile| seatbelt::wrap(&exe, &profile))
-        {
-            Ok(command) => command,
-            Err(step) => return fail(&step),
-        }
-    } else {
-        Command::new(&exe)
-    };
+    }
+
+    let mut target = Command::new(&exe);
     target.args(&cmd_args).env_remove(EXEC_STATUS_PATH);
     if deadline.is_some_and(|deadline| deadline.remaining().is_none()) {
         return fail("exec deadline expired");
@@ -659,8 +643,6 @@ mod linux {
         libc::CLONE_NEWNET as u64,
     ];
 
-    /// Syscalls unconditionally denied with `EPERM` in compile/check children (exact parity with
-    /// C `src/host/confine.c:refused[]`).
     const REFUSED_SYSCALLS: &[i64] = &[
         libc::SYS_socket,
         libc::SYS_socketpair,
@@ -740,7 +722,6 @@ mod linux {
     }
 
     fn create_ruleset_v3_to_v6(require_net_v4: bool) -> Result<RulesetCreated, String> {
-        // First confirm Landlock ABI >= 3 is supported.
         Ruleset::default()
             .set_compatibility(CompatLevel::HardRequirement)
             .handle_access(AccessFs::from_all(ABI::V3))
@@ -756,8 +737,6 @@ mod linux {
                 .map_err(|e| format!("landlock_create_ruleset(v4 net probe): {e}"))?;
         }
 
-        // Build best-effort ABI V6 ruleset (FS + TCP net + signal/abstract-unix scopes);
-        // `restrict_self` verifies enforcement is not NotEnforced.
         Ruleset::default()
             .handle_access(AccessFs::from_all(ABI::V6))
             .map_err(|e| format!("landlock handle_access(fs): {e}"))?
@@ -769,10 +748,6 @@ mod linux {
             .map_err(|e| format!("landlock_create_ruleset: {e}"))
     }
 
-    /// Reads `/proc/net/tcp` and `/proc/net/tcp6` before Landlock restricts filesystem access,
-    /// returning all TCP ports currently listening strictly on loopback (`127.0.0.0/8`, `::1`, or
-    /// `::ffff:127.0.0.0/104`). Listeners on `0.0.0.0`, `::`, or external NICs are excluded so
-    /// Landlock `AccessNet::ConnectTcp` blocks every non-loopback destination port with `EACCES`.
     fn collect_loopback_listen_ports() -> Vec<u16> {
         let mut ports = Vec::new();
         if let Ok(tcp4) = std::fs::read_to_string("/proc/net/tcp") {
@@ -895,7 +870,6 @@ mod linux {
     fn apply_x32_kill_filter() -> Result<(), String> {
         use seccompiler::sock_filter;
 
-        // Reject x32 ABI syscalls (nr >= 0x4000_0000) with KILL_PROCESS (matching C confine.c).
         const BPF_LD: u16 = 0x00;
         const BPF_W: u16 = 0x00;
         const BPF_ABS: u16 = 0x20;
@@ -906,14 +880,12 @@ mod linux {
         const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
         let prog: BpfProgram = vec![
-            // Load `seccomp_data.nr` (offset 0).
             sock_filter {
                 code: BPF_LD | BPF_W | BPF_ABS,
                 jt: 0,
                 jf: 0,
                 k: 0,
             },
-            // If nr >= 0x4000_0000, jump to KILL, else jump to ALLOW.
             sock_filter {
                 code: BPF_JMP | BPF_JGE | BPF_K,
                 jt: 0,
@@ -955,7 +927,6 @@ mod linux {
     fn add_common_conditional_rules(
         rules: &mut BTreeMap<i64, Vec<SeccompRule>>,
     ) -> Result<(), String> {
-        // Block any namespace creation flags in `clone(flags, ...)`.
         let mut clone_rules = Vec::with_capacity(NAMESPACE_FLAGS.len());
         for flag in NAMESPACE_FLAGS {
             clone_rules.push(rule(vec![cond(
@@ -967,7 +938,6 @@ mod linux {
         }
         rules.insert(libc::SYS_clone, clone_rules);
 
-        // Block async I/O signal ownership via `fcntl` and `ioctl`.
         rules.insert(
             libc::SYS_fcntl,
             vec![
@@ -1015,7 +985,6 @@ mod linux {
         }
         add_common_conditional_rules(&mut rules)?;
 
-        // Compile/check child may only signal itself (`kill`/`tgkill` with arg0 == self_pid).
         let non_self = vec![rule(vec![cond(
             0,
             SeccompCmpArgLen::Dword,
@@ -1025,7 +994,6 @@ mod linux {
         rules.insert(libc::SYS_kill, non_self.clone());
         rules.insert(libc::SYS_tgkill, non_self);
 
-        // `prlimit64` only permitted for self (arg0 == 0 or arg0 == self_pid).
         rules.insert(
             libc::SYS_prlimit64,
             vec![rule(vec![
@@ -1071,12 +1039,6 @@ mod linux {
         }
 
         if allow_loopback {
-            // Permit strictly `socket(AF_INET | AF_INET6, SOCK_STREAM [| flags], ...)`.
-            // `AF_UNIX` `socket()` is denied with `EPERM` (preventing connections to Docker/D-Bus
-            // filesystem sockets), while `socketpair(AF_UNIX, ...)` remains permitted below.
-            // Among 4-bit socket base types `0..=15`, `SOCK_STREAM == 1` is the unique value with
-            // `(type & 1) == 1 && (type & 2) == 0 && (type & 4) == 0 && (type & 8) == 0`
-            // (`SOCK_NONBLOCK = 0x800` and `SOCK_CLOEXEC = 0x80000` do not touch bits `0..=3`).
             let mut socket_deny = vec![rule(vec![
                 cond(
                     0,
@@ -1099,8 +1061,6 @@ mod linux {
                     bad_val,
                 )?])?);
             }
-            // Also restrict protocol (arg2) to 0 (default TCP) or IPPROTO_TCP so non-TCP
-            // stream protocols (e.g. SCTP 132, MPTCP 262) cannot slip past Landlock TCP rules.
             socket_deny.push(rule(vec![
                 cond(2, SeccompCmpArgLen::Dword, SeccompCmpOp::Ne, 0)?,
                 cond(
@@ -1113,7 +1073,6 @@ mod linux {
             rules.insert(libc::SYS_socket, socket_deny);
         }
 
-        // Datagram socketpairs can change their peer when connect is permitted.
         let mut socketpair_deny = vec![rule(vec![cond(
             0,
             SeccompCmpArgLen::Dword,
@@ -1141,7 +1100,6 @@ mod linux {
 
         add_common_conditional_rules(&mut rules)?;
 
-        // Deny signaling PID 1, parent_pid, or negative/broadcast PIDs (arg0 >= 0x8000_0000).
         let bad_signal_targets = vec![
             rule(vec![cond(0, SeccompCmpArgLen::Dword, SeccompCmpOp::Eq, 1)?])?,
             rule(vec![cond(
@@ -1160,7 +1118,6 @@ mod linux {
         rules.insert(libc::SYS_kill, bad_signal_targets.clone());
         rules.insert(libc::SYS_tgkill, bad_signal_targets);
 
-        // `prlimit64` only permitted for self (arg0 == 0).
         rules.insert(
             libc::SYS_prlimit64,
             vec![rule(vec![cond(

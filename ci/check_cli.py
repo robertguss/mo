@@ -169,7 +169,7 @@ def check(binary):
             '--upgrade-from and --emit=symbols cannot be combined: "--upgrade-from" "--emit=symbols"')
     mistake(["run", "--sandbox", "--json", "missing.bc"],
             'mo run --sandbox requires a source file, not .bc bytecode: "missing.bc"')
-    for flag in ("--state-dir", "--record", "--inspect-socket"):
+    for flag in ("--state-dir", "--record"):
         mistake(["run", "--sandbox", flag, "unused", good],
                 f'{flag} and --sandbox cannot be combined: "{flag}" "--sandbox"')
     mistake(["serve", good, "--port", "65536", "--data", "state"],

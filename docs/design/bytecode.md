@@ -58,7 +58,7 @@ monomorphization, each once. A type is one of:
 | `choice` | name; cases, each with a name and its fields' names and types, and whether its one field is unnamed | see 2.3 |
 | `function` | parameter types, result type | reference to a closure |
 | `env` | the closure code's function index | the closure seen from inside (section 5.3) |
-| `capability` | which: `Args`, `Env`, `Console`, `Files`, `ReadFiles`, `Clock`, `Random`, `Simulation`, `Network`, `Connection`, `Sqlite`, `Sqlite.Database`, `Command`, `SecureRandom`, `Files.File`, `Command.Process`, `Display` or `Display.Window` | reference |
+| `capability` | which: `Args`, `Env`, `Console`, `Files`, `ReadFiles`, `Clock`, `Random`, `Simulation`, `Network`, `Connection`, `Sqlite`, `Sqlite.Database`, `Command`, `SecureRandom`, `Files.File` or `Command.Process` | reference |
 
 Structural types (tuples, lists, sets, maps and functions) are interned, so
 two types are equal exactly when their indices are. Records and choice types
@@ -1058,8 +1058,8 @@ A capability is a heap object that carries its own operations. It has:
 `host r_d, h, r_c, …` calls operation `h` of `r_c`'s table. A fake
 constructor makes a capability rather than using one, so `host` calls it by
 `h` alone.
-`crates/mo-def/defs/hostops.def` lists the operations, with the same columns as
-`prims.def`:
+`crates/mo-def/defs/hostops.def` lists the operations. Its last column is the
+wire ID. IDs 74–90 are reserved and rejected.
 
 - `Console`: `print`, `error`, `read_line`, `printed` and `printed_errors`;
 - `Files`: `read_text`, `read_bytes`, `write_text`, `append_text`, `remove`,
@@ -1447,8 +1447,8 @@ EXPECTATION = "none" | "allows" | "forbids"
 `CAP` is one of its ten capability names. `KIND` is one of section 3.3's
 seven function kinds; `OWNERSHIP` is `owned` or `borrowed`; `BOOL` is `0` or
 `1`; `SIGN` is `zero`, `positive` or `negative`. These names encode the enum
-values in the headers, not extra strings. `P` and `H` are `p` and `h` followed
-by the row index in `prims.def` and `hostops.def`. Each opcode's operand
+values in the headers, not extra strings. `P` is `p` followed by the row index
+in `prims.def`. `H` is `h` followed by the wire ID in `hostops.def`. Each opcode's operand
 kinds and counts are those in `opcodes.def`; field and case operands use `U`.
 Jump targets use numeric word offsets. The assembler derives instruction
 heads, including variable operand counts, without changing the code words.

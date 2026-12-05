@@ -19,7 +19,7 @@ import sys
 import time
 
 name = pathlib.Path(sys.argv[0]).name
-if name == "cargo":
+if name in ("cargo", "sudo"):
     sys.exit(0)
 if name == "getconf":
     print(4)
@@ -56,6 +56,7 @@ class Scheduling(unittest.TestCase):
             for path in [
                 commands / "cargo",
                 commands / "getconf",
+                commands / "sudo",
                 commands / "python3",
                 root / "target/release/mo",
             ]:

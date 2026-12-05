@@ -1,7 +1,3 @@
-//! Expression application lowering: operators, native primitives, capability/IO operations,
-//! Simulation/Actor operations, ApiTest calls, Json/Sqlite builtins, direct/indirect calls,
-//! tuples/lists/maps/constructors (`src/lower/applications.c` parity).
-
 use mo_check::{
     AbilityImplementationKind, CheckedExprId, CheckedExpression, ProofId, ServiceReply,
     SourceAbility,
@@ -286,7 +282,6 @@ fn receiver_ty_for_collection(
     Ok(recv)
 }
 
-/// Lowers an evaluated expression application row (`lower_cps_application`).
 pub(crate) fn lower_cps_application(
     b: &mut BodyLowerer<'_, '_>,
     row_id: CheckedExprId,
@@ -334,7 +329,6 @@ pub(crate) fn lower_cps_application(
         return b.p.expr_call(fn_name, args);
     }
 
-    // 1. Unary / binary operators
     if r.operation != TokenKind::Eof {
         let left = b.lower_ty(b.row(r.operands[0]).ty)?;
         let right = if args.len() == 2 {
@@ -395,9 +389,7 @@ pub(crate) fn lower_cps_application(
         return Ok(e);
     }
 
-    // 2. Native / built-in operations
     if let Some(native) = r.native.as_deref() {
-        // ApiTest.start / ApiTest.send / ApiTest.run_job / ApiTest.App.*
         if native == "ApiTest.start" || native == "ApiTest.send" || native == "ApiTest.run_job" {
             let arg_types: Vec<mo_check::TypeId> =
                 r.operands.iter().map(|&op| b.row(op).ty).collect();
@@ -435,7 +427,6 @@ pub(crate) fn lower_cps_application(
             });
         }
 
-        // Actor.*
         if let Some(member) = native.strip_prefix("Actor.") {
             match member {
                 "start" | "start_at" => {
@@ -676,7 +667,6 @@ pub(crate) fn lower_cps_application(
             }
         }
 
-        // Direct primitive tables
         if let Some(prim) = match_static_prim(native) {
             return b.p.expr_prim(prim, args);
         }
@@ -853,7 +843,6 @@ pub(crate) fn lower_cps_application(
         }
     }
 
-    // 3. Tuples, field reads, lists, maps
     let kind = lower_cps_kind(b, r);
     if matches!(kind, SyntaxKind::Tuple | SyntaxKind::MapEntry) {
         return b.p.expr_tuple(args);
@@ -888,7 +877,6 @@ pub(crate) fn lower_cps_application(
         return b.p.expr_lit_map(k, v, args);
     }
 
-    // 4. Direct function calls (including Json.* and Sqlite.decode* compiler hooks)
     if lower_cps_direct_function(b, r) {
         let Some(sym) = r.symbol else {
             return b
@@ -1025,92 +1013,6 @@ pub(crate) fn lower_cps_application(
                 b.p.expr_call(helper_fn, vec![raw])
             };
         }
-        if is_lib && mod_name.as_deref() == Some("Display") && fn_name == "fake" {
-            let Some(helper_idx) = b.p.program.interfaces.scopes[sym.module.index()]
-                .find_symbol_index(b"encode_events")
-            else {
-                return b
-                    .p
-                    .refuse(ErrorCode::LowerUnfinished, "missing Display helper symbol");
-            };
-            let helper_sym = mo_check::SymRef::new(sym.module, helper_idx);
-            let helper_inst = lower_instance(b.p, helper_sym, &[], None, &[], b.owner, b.depth)?;
-            let helper_fn = b.p.instances[helper_inst].fun.name.clone();
-            let io_prim = Prim::Io(IoOp::Nullary(CoreIoNullaryOp::DisplayFakeRaw));
-            if r.operands.is_empty() {
-                let param_ty = match b.p.core_ty(result) {
-                    Ty::Fn { params, .. } if params.len() == 1 => params[0],
-                    _ => {
-                        return b.p.refuse(
-                            ErrorCode::LowerUnfinished,
-                            "expected unary function type for Display.fake",
-                        );
-                    }
-                };
-                let p_name = b.p.fresh()?;
-                let pv = b.p.expr_var(p_name.clone())?;
-                let encoded = b.p.expr_call(helper_fn, vec![pv])?;
-                let body = b.p.expr_prim(io_prim, vec![encoded])?;
-                return b.p.alloc_expr(Expr::Lam {
-                    params: vec![mo_core::Param {
-                        name: p_name,
-                        ty: param_ty,
-                    }],
-                    body,
-                });
-            }
-            let arg_expr = args[args.len() - 1];
-            let encoded = b.p.expr_call(helper_fn, vec![arg_expr])?;
-            return b.p.expr_prim(io_prim, vec![encoded]);
-        }
-        if is_lib && mod_name.as_deref() == Some("Display") && fn_name == "fake_with_dialogs" {
-            let Some(helper_idx) = b.p.program.interfaces.scopes[sym.module.index()]
-                .find_symbol_index(b"encode_events")
-            else {
-                return b
-                    .p
-                    .refuse(ErrorCode::LowerUnfinished, "missing Display helper symbol");
-            };
-            let helper_sym = mo_check::SymRef::new(sym.module, helper_idx);
-            let helper_inst = lower_instance(b.p, helper_sym, &[], None, &[], b.owner, b.depth)?;
-            let helper_fn = b.p.instances[helper_inst].fun.name.clone();
-            let io_prim = Prim::Io(IoOp::Nullary(CoreIoNullaryOp::DisplayFakeDialogsRaw));
-            if r.operands.is_empty() {
-                let (p0_ty, p1_ty) = match b.p.core_ty(result) {
-                    Ty::Fn { params, .. } if params.len() == 2 => (params[0], params[1]),
-                    _ => {
-                        return b.p.refuse(
-                            ErrorCode::LowerUnfinished,
-                            "expected binary function type for Display.fake_with_dialogs",
-                        );
-                    }
-                };
-                let p0 = b.p.fresh()?;
-                let p1 = b.p.fresh()?;
-                let pv0 = b.p.expr_var(p0.clone())?;
-                let pv1 = b.p.expr_var(p1.clone())?;
-                let encoded = b.p.expr_call(helper_fn, vec![pv0])?;
-                let body = b.p.expr_prim(io_prim, vec![encoded, pv1])?;
-                return b.p.alloc_expr(Expr::Lam {
-                    params: vec![
-                        mo_core::Param {
-                            name: p0,
-                            ty: p0_ty,
-                        },
-                        mo_core::Param {
-                            name: p1,
-                            ty: p1_ty,
-                        },
-                    ],
-                    body,
-                });
-            }
-            let events_expr = args[args.len() - 2];
-            let dialogs_expr = args[args.len() - 1];
-            let encoded = b.p.expr_call(helper_fn, vec![events_expr])?;
-            return b.p.expr_prim(io_prim, vec![encoded, dialogs_expr]);
-        }
-
         let next_depth = b.depth + u32::from(!r.arguments.is_empty());
         let inst = lower_instance(
             b.p,
@@ -1164,7 +1066,6 @@ pub(crate) fn lower_cps_application(
         });
     }
 
-    // 5. Constructors (user struct/enum case or built-in constructor)
     let is_user_ctor = r.symbol.is_some_and(|s| {
         let dk = b.p.program.interfaces.symbol(s).decl_kind;
         dk != SyntaxKind::Const && dk != SyntaxKind::Fn
@@ -1188,7 +1089,6 @@ pub(crate) fn lower_cps_application(
         return b.p.expr_con(result, ctor_name, ordered);
     }
 
-    // 6. Indirect call (closure application)
     if kind == SyntaxKind::Call {
         let func = args[0];
         let call_args = args[1..].to_vec();
@@ -1207,7 +1107,6 @@ pub(crate) fn lower_cps_application(
 
 fn match_static_prim(native: &str) -> Option<Prim> {
     match native {
-        // Int
         "Int.abs" => Some(Prim::Int(CoreIntOp::Abs)),
         "Int.min" => Some(Prim::Int(CoreIntOp::Min)),
         "Int.max" => Some(Prim::Int(CoreIntOp::Max)),
@@ -1241,7 +1140,6 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Int.shl" => Some(Prim::Int(CoreIntOp::Shl)),
         "Int.shr" => Some(Prim::Int(CoreIntOp::Shr)),
         "Int.ushr" => Some(Prim::Int(CoreIntOp::Ushr)),
-        // BigInt
         "BigInt.abs" => Some(Prim::Big(CoreBigOp::Abs)),
         "BigInt.min" => Some(Prim::Big(CoreBigOp::Min)),
         "BigInt.max" => Some(Prim::Big(CoreBigOp::Max)),
@@ -1249,7 +1147,6 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "BigInt.floor_div" => Some(Prim::Big(CoreBigOp::FloorDiv)),
         "BigInt.floor_mod" => Some(Prim::Big(CoreBigOp::FloorMod)),
         "BigInt.to_int" => Some(Prim::Big(CoreBigOp::ToInt)),
-        // Float
         "Float.abs" => Some(Prim::Float(CoreFloatOp::Abs)),
         "Float.floor" => Some(Prim::Float(CoreFloatOp::Floor)),
         "Float.ceil" => Some(Prim::Float(CoreFloatOp::Ceil)),
@@ -1271,9 +1168,7 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Float.min" => Some(Prim::Float(CoreFloatOp::Min)),
         "Float.max" => Some(Prim::Float(CoreFloatOp::Max)),
         "Float.to_int" => Some(Prim::Float(CoreFloatOp::ToInt)),
-        // Byte
         "Byte.to_int" => Some(Prim::Byte(CoreByteOp::ToInt)),
-        // Bytes
         "Bytes.size" => Some(Prim::Bytes(CoreBytesOp::Size)),
         "Bytes.get" => Some(Prim::Bytes(CoreBytesOp::Get)),
         "Bytes.decode_utf8" => Some(Prim::Bytes(CoreBytesOp::DecodeUtf8)),
@@ -1312,10 +1207,8 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Bytes.f32_le_at" => Some(Prim::Bytes(CoreBytesOp::F32LeAt)),
         "Bytes.f64_be_at" => Some(Prim::Bytes(CoreBytesOp::F64BeAt)),
         "Bytes.f64_le_at" => Some(Prim::Bytes(CoreBytesOp::F64LeAt)),
-        // Range
         "Range.to_list" => Some(Prim::Range(CoreRangeOp::ToList)),
         "Range.contains?" => Some(Prim::Range(CoreRangeOp::Contains)),
-        // Decimal
         "Decimal.abs" => Some(Prim::Dec(CoreDecOp::Abs)),
         "Decimal.min" => Some(Prim::Dec(CoreDecOp::Min)),
         "Decimal.max" => Some(Prim::Dec(CoreDecOp::Max)),
@@ -1325,7 +1218,6 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Decimal.to_int" => Some(Prim::Dec(CoreDecOp::ToInt)),
         "Decimal.to_fixed" => Some(Prim::Dec(CoreDecOp::ToFixed)),
         "Decimal.to_float" => Some(Prim::Dec(CoreDecOp::ToFloat)),
-        // Time / Duration
         "Time.checked_add" => Some(Prim::Time(CoreTimeOp::CheckedAdd)),
         "Time.parse" => Some(Prim::Time(CoreTimeOp::Parse)),
         "Duration.in_microseconds" => Some(Prim::Time(CoreTimeOp::InMicroseconds)),
@@ -1333,7 +1225,6 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Time.from_unix_micros" => Some(Prim::Time(CoreTimeOp::FromUnixMicros)),
         "Duration.in_milliseconds" => Some(Prim::Time(CoreTimeOp::InMilliseconds)),
         "Duration.in_seconds" => Some(Prim::Time(CoreTimeOp::InSeconds)),
-        // Unicode16
         "Unicode16.graphemes" => Some(Prim::Unicode16(CoreUnicodeOp::Graphemes)),
         "Unicode16.display_width" => Some(Prim::Unicode16(CoreUnicodeOp::DisplayWidth)),
         "Unicode16.normalize_nfc" => Some(Prim::Unicode16(CoreUnicodeOp::NormalizeNfc)),
@@ -1341,7 +1232,6 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Unicode16.uppercase" => Some(Prim::Unicode16(CoreUnicodeOp::Uppercase)),
         "Unicode16.letter?" => Some(Prim::Unicode16(CoreUnicodeOp::Letter)),
         "Unicode16.digit?" => Some(Prim::Unicode16(CoreUnicodeOp::Digit)),
-        // Crypto
         "Crypto.sha512" => Some(Prim::Crypto(CoreCryptoOp::Sha512)),
         "Crypto.hmac_sha512" => Some(Prim::Crypto(CoreCryptoOp::HmacSha512)),
         "Crypto.blake3" => Some(Prim::Crypto(CoreCryptoOp::Blake3)),
@@ -1370,10 +1260,8 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Crypto.verify_password" => Some(Prim::Crypto(CoreCryptoOp::VerifyPassword)),
         "Crypto.hmac_sha1" => Some(Prim::Crypto(CoreCryptoOp::HmacSha1)),
         "Crypto.verify_signature_raw" => Some(Prim::Crypto(CoreCryptoOp::VerifySignatureRaw)),
-        // Json
         "Json.quote_raw" => Some(Prim::Json(CoreJsonOp::QuoteRaw)),
         "Json.parse_raw" => Some(Prim::Json(CoreJsonOp::ParseRaw)),
-        // Char
         "Char.code" => Some(Prim::Char(CoreCharOp::Code)),
         "Char.ascii_digit?" => Some(Prim::Char(CoreCharOp::IsDigit)),
         "Char.ascii_letter?" => Some(Prim::Char(CoreCharOp::IsLetter)),
@@ -1381,7 +1269,6 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Char.ascii_lowercase" => Some(Prim::Char(CoreCharOp::Lower)),
         "Char.ascii_uppercase" => Some(Prim::Char(CoreCharOp::Upper)),
         "Char.to_text" => Some(Prim::Char(CoreCharOp::ToText)),
-        // Text + List.join
         "List.join" => Some(Prim::Text(CoreTextOp::Join)),
         "Text.bytes" => Some(Prim::Text(CoreTextOp::Bytes)),
         "Text.byte_count" => Some(Prim::Text(CoreTextOp::ByteCount)),
@@ -1415,7 +1302,6 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Text.split_once" => Some(Prim::Text(CoreTextOp::SplitOnce)),
         "Text.rsplit_once" => Some(Prim::Text(CoreTextOp::RsplitOnce)),
         "Text.slice" => Some(Prim::Text(CoreTextOp::Slice)),
-        // IO capability operations
         "Console.print" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::Print))),
         "Console.error" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::PrintError))),
         "Console.read_line" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ReadLine))),
@@ -1571,43 +1457,6 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Files.lock_exclusive" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FileLockExclusive))),
         "Files.unlock" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FileUnlock))),
         "ReadFiles.open" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ReadFileOpen))),
-        "Display.open_raw" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::DisplayOpenRaw))),
-        "Display.present_raw" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::DisplayPresentRaw))),
-        "Display.poll_events_raw" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::DisplayPollEventsRaw,
-        ))),
-        "Display.size" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::DisplaySize))),
-        "Display.scale_factor" => {
-            Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::DisplayScaleFactor)))
-        }
-        "Display.set_title" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::DisplaySetTitle))),
-        "Display.set_cursor_raw" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::DisplaySetCursorRaw,
-        ))),
-        "Display.measure_text_raw" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::DisplayMeasureTextRaw,
-        ))),
-        "Display.clipboard_get_raw" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::DisplayClipboardGetRaw,
-        ))),
-        "Display.clipboard_set_raw" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::DisplayClipboardSetRaw,
-        ))),
-        "Display.close" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::DisplayClose))),
-        "Display.render_png_raw" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::DisplayRenderPngRaw,
-        ))),
-        "Display.fake_raw" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::DisplayFakeRaw))),
-        "Display.file_dialog_raw" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::DisplayFileDialogRaw,
-        ))),
-        "Display.set_menu_raw" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::DisplaySetMenuRaw))),
-        "Display.load_font_raw" => {
-            Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::DisplayLoadFontRaw)))
-        }
-        "Display.fake_dialogs_raw" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::DisplayFakeDialogsRaw,
-        ))),
         _ => None,
     }
 }

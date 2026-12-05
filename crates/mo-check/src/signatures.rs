@@ -1,7 +1,3 @@
-//! Signature preparation, shared type DAG resolution, nonregular generic data detection
-//! (`E0084`), native signature loading from `mo-def`, and parameter-dependency masks
-//! (`src/check/signatures.c` + `src/check/recursion.c::mo_check_data_recursion` parity).
-
 use std::collections::VecDeque;
 
 use mo_base::{DiagBag, Diagnostic, Label, SourceMap, Span};
@@ -20,53 +16,41 @@ use crate::types::{
     SourceType, SourceTypeKind, TypeArena, TypeOwner, builtin_type_arity, is_capability_name,
 };
 
-/// Usage tracking entry for one `use` line or explicitly listed imported name
-/// (`struct mo_import_usage`).
 #[derive(Debug, Clone)]
 pub struct ImportUsage {
     pub origin: NodeId,
     pub origin_span: Span,
     pub module: ModuleId,
-    /// Index of the owning `use` line entry inside [`Signatures::imports`].
     pub parent: usize,
     pub used: bool,
 }
 
-/// Prepared field signature of a `struct` or `enum` case (`struct mo_field_signature`).
 #[derive(Debug, Clone)]
 pub struct FieldSignature {
-    /// Field name, or `None` for an unnamed single-payload choice case.
     pub name: Option<String>,
     pub name_node: Option<NodeId>,
     pub name_span: Option<Span>,
-    /// Optional explicit wire name declared with `as "..."`.
     pub wire_name: Option<String>,
     pub annotation: NodeId,
     pub annotation_span: Span,
     pub ty: TypeId,
-    /// Zero-based declaration order index.
     pub index: u32,
 }
 
 impl FieldSignature {
-    /// Returns the explicit wire name if set, otherwise the source field name.
     #[must_use]
     pub fn wire_key(&self) -> Option<&str> {
         self.wire_name.as_deref().or(self.name.as_deref())
     }
 }
 
-/// Prepared signature of one `struct` or `enum` case (`struct mo_data_signature`).
 #[derive(Debug, Clone)]
 pub struct DataSignature {
     pub symbol: SymRef,
     pub ty: TypeId,
     pub parameters: Option<NodeId>,
-    /// Optional explicit wire name declared on an enum case with `as "..."`.
     pub wire_name: Option<String>,
-    /// Fields sorted by `(name, index)` for binary search (or single unnamed payload).
     pub fields: Vec<FieldSignature>,
-    /// Maps declaration index `0..fields.len()` to the sorted position inside `fields`.
     pub by_index: Vec<usize>,
     pub hash_parameters: u32,
     pub key_parameters: u32,
@@ -74,7 +58,6 @@ pub struct DataSignature {
 }
 
 impl DataSignature {
-    /// Returns the explicit wire name for this case if set, otherwise `case_name`.
     #[must_use]
     pub fn effective_case_wire<'a>(&'a self, case_name: &'a str) -> &'a str {
         self.wire_name.as_deref().unwrap_or(case_name)
@@ -111,8 +94,6 @@ impl DataSignature {
     }
 }
 
-/// Prepared aggregate metadata for one nominal type (`struct`, `enum`, or `actor`)
-/// (`struct mo_nominal_signature`).
 #[derive(Debug, Clone)]
 pub struct NominalSignature {
     pub symbol: SymRef,
@@ -120,7 +101,6 @@ pub struct NominalSignature {
     pub field_count: u32,
     pub hash_parameters: u32,
     pub key_parameters: u32,
-    /// Parameters stored in values, excluding phantom and function types.
     pub capture_parameters: u32,
     pub case_count: u32,
     pub holds_capability: bool,
@@ -128,20 +108,14 @@ pub struct NominalSignature {
     pub invalid: bool,
 }
 
-/// Prepared signature of one top-level source function (`struct mo_function_signature`).
 #[derive(Debug, Clone)]
 pub struct FunctionSignature {
     pub function: SymRef,
-    /// Function type (`SourceTypeKind::Function`), or `None` when recovery discarded an invalid signature.
     pub ty: Option<TypeId>,
-    /// Type parameters in declaration (or left-to-right first-mention) slot order `0..32`.
     pub type_parameters: Vec<TypeId>,
-    /// Per-parameter slot required ability constraints.
     pub requirements: Vec<ParamConstraints>,
 }
 
-/// Prepared signature of one native primitive or host capability operation
-/// (`struct mo_native_signature`).
 #[derive(Debug, Clone)]
 pub struct NativeSignature {
     pub module: String,
@@ -154,7 +128,6 @@ pub struct NativeSignature {
     pub spec_only: bool,
 }
 
-/// Prepared signature of one method declared inside an `ability ... end` block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AbilityMethodSignature {
     pub name: String,
@@ -164,7 +137,6 @@ pub struct AbilityMethodSignature {
     pub ret_ty: TypeId,
 }
 
-/// Prepared signature of a static user-defined `ability` (`SymRef`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AbilitySignature {
     pub symbol: SymRef,
@@ -172,33 +144,22 @@ pub struct AbilitySignature {
     pub methods: Vec<AbilityMethodSignature>,
 }
 
-/// All prepared signatures and interned types for a program (`struct mo_signatures`).
 #[derive(Debug, Clone)]
 pub struct Signatures {
     pub types: TypeArena,
-    /// Sorted by `function` (`SymRef`).
     pub functions: Vec<FunctionSignature>,
-    /// Sorted by `symbol` (`SymRef`).
     pub data: Vec<DataSignature>,
-    /// Sorted by `symbol` (`SymRef`).
     pub nominals: Vec<NominalSignature>,
-    /// Sorted by `symbol` (`SymRef`).
     pub abilities: Vec<AbilitySignature>,
-    /// Sorted by `(customizer_target_owner, function_name)`.
     pub customizers: Vec<FuncSigId>,
-    /// All native signatures (`PRIMS`, `HOSTOPS`, `Sqlite.in_memory`, singular duration aliases).
     pub native: Vec<NativeSignature>,
-    /// Sorted by `(module, origin_span.start)`.
     pub imports: Vec<ImportUsage>,
-    /// Shared program-wide check work counter (`MO_LIMIT_PROGRAM_CHECK_WORK`).
     pub work: u64,
-    /// True when one or more declarations failed and checking is in diagnostic recovery mode.
     pub recovering: bool,
     pub(crate) ide_mode: bool,
 }
 
 impl Signatures {
-    /// Binary search for an ability signature by its declaring `SymRef`.
     #[must_use]
     pub fn ability_signature_by_symbol(
         &self,
@@ -210,8 +171,6 @@ impl Signatures {
             .map(|idx| (idx, &self.abilities[idx]))
     }
 
-    /// Credits the import route selected by name/type lookup (`mo_use_import`).
-    /// Returns `false` when the shared program work budget is exhausted.
     #[must_use]
     pub fn use_import(&mut self, module: ModuleId, origin: NodeId, origin_span: Span) -> bool {
         let mut lo = 0usize;
@@ -301,8 +260,6 @@ impl Signatures {
         }
     }
 
-    /// Returns whether `ty` is present and references no invalid nominal types
-    /// (`mo_signature_type_available`).
     #[must_use]
     pub fn signature_type_available(&mut self, ty: Option<TypeId>) -> bool {
         let Some(ty) = ty else {
@@ -338,7 +295,6 @@ impl Signatures {
         true
     }
 
-    /// Returns the nominal target type of a validated customizer function (`customizer_target`).
     #[must_use]
     pub fn customizer_target(
         &self,
@@ -368,8 +324,6 @@ impl Signatures {
             .map_or(TypeOwner::None, |id| self.types.get(id).owner)
     }
 
-    /// Binary search for a customizer function by receiver type and customizer name
-    /// (`mo_customizer_signature_by_name`).
     #[must_use]
     pub fn customizer_signature_by_name(
         &self,
@@ -411,7 +365,6 @@ impl Signatures {
         }
     }
 
-    /// Binary search for a `to_text` or `compare` customizer (`mo_customizer_signature`).
     #[must_use]
     pub fn customizer_signature(
         &self,
@@ -427,7 +380,6 @@ impl Signatures {
         self.customizer_signature_by_name(interfaces, ty, name)
     }
 
-    /// Looks up a native signature by `(module, name)`.
     #[must_use]
     pub fn find_native(&self, module: &str, name: &str) -> Option<(NativeSigId, &NativeSignature)> {
         self.native
@@ -438,7 +390,6 @@ impl Signatures {
     }
 }
 
-/// Looks up a nominal type declared in the standard-library `Json` module (`mo_json_type`).
 #[must_use]
 pub fn json_type(
     interfaces: &ModuleInterfaces,
@@ -759,11 +710,6 @@ impl<'a, 'd> Preparation<'a, 'd> {
                 let target = self.interfaces.scope(cmd_alias.module);
                 target.library && target.name.as_deref() == Some("Command")
             })
-        } else if name_node.kind == SyntaxKind::CapName && name_text == b"Display" {
-            scope.find_alias(b"Display").is_some_and(|disp_alias| {
-                let target = self.interfaces.scope(disp_alias.module);
-                target.library && target.name.as_deref() == Some("Display")
-            })
         } else {
             false
         };
@@ -903,12 +849,8 @@ impl<'a, 'd> Preparation<'a, 'd> {
                 ty_name = Some(builtin_name.to_owned());
                 arity = builtin_arity;
             }
-            if ty_name.is_none() && (name_text == b"Command" || name_text == b"Display") {
-                let lib_name = if name_text == b"Command" {
-                    "Command"
-                } else {
-                    "Display"
-                };
+            if ty_name.is_none() && name_text == b"Command" {
+                let lib_name = "Command";
                 match self.owner.module() {
                     None => {
                         ty_name = Some(lib_name.to_owned());
@@ -984,37 +926,6 @@ impl<'a, 'd> Preparation<'a, 'd> {
                         } else if let Some(used) = scope.find_alias(lhs) {
                             let target = self.interfaces.scope(used.module);
                             if target.library && target.name.as_deref() == Some("Command") {
-                                let orig = used.origin;
-                                let orig_span = used.origin_span;
-                                if !self.use_origin(name_node.span, orig, orig_span) {
-                                    return None;
-                                }
-                                ty_name = Some(resolved_name.to_owned());
-                            }
-                        }
-                    }
-                }
-            } else if rhs == b"Display" || rhs == b"Window" {
-                let resolved_name = if rhs == b"Window" {
-                    "Display.Window"
-                } else {
-                    "Display"
-                };
-                match self.owner.module() {
-                    None if lhs == b"Display" => {
-                        ty_name = Some(resolved_name.to_owned());
-                    }
-                    None => {}
-                    Some(mod_id) => {
-                        let scope = self.interfaces.scope(mod_id);
-                        if scope.library
-                            && scope.name.as_deref() == Some("Display")
-                            && lhs == b"Display"
-                        {
-                            ty_name = Some(resolved_name.to_owned());
-                        } else if let Some(used) = scope.find_alias(lhs) {
-                            let target = self.interfaces.scope(used.module);
-                            if target.library && target.name.as_deref() == Some("Display") {
                                 let orig = used.origin;
                                 let orig_span = used.origin_span;
                                 if !self.use_origin(name_node.span, orig, orig_span) {
@@ -2256,8 +2167,6 @@ impl<'a, 'd> Preparation<'a, 'd> {
     }
 }
 
-/// Checks for nonregular generic data type-parameter cycles (`E0084`, `mo_check_data_recursion`
-/// in `src/check/recursion.c:303-381`).
 pub fn check_data_recursion(
     interfaces: &ModuleInterfaces,
     signatures: &mut Signatures,
@@ -2580,8 +2489,6 @@ fn is_fatal_signature_failure(diags: &DiagBag) -> bool {
         .is_none_or(|last| last.code.number() >= 1000)
 }
 
-/// Prepares all data, nominal, function, customizer, and native signatures, allowing
-/// per-declaration diagnostic recovery (`mo_prepare_available_signatures`).
 #[must_use]
 pub fn prepare_available_signatures(
     set: &ModuleSet,
@@ -2630,7 +2537,6 @@ pub(crate) fn prepare_signatures_with_mode(
         native: false,
     };
 
-    // Build import usage table in exact (module, origin.start) order.
     for (mod_idx, module) in set.modules.iter().enumerate() {
         let tree = &module.syntax.tree;
         let Some(uses_nid) = module.syntax.header.as_ref().map(|h| h.uses) else {
@@ -2679,7 +2585,6 @@ pub(crate) fn prepare_signatures_with_mode(
         }
     }
 
-    // 1. Prepare all struct and enum-case data signatures.
     for (m, scope) in interfaces.scopes.iter().enumerate() {
         for (j, sym) in scope.symbols.iter().enumerate() {
             if !matches!(sym.decl_kind, SyntaxKind::Struct | SyntaxKind::CaseDecl) {
@@ -2699,7 +2604,6 @@ pub(crate) fn prepare_signatures_with_mode(
         }
     }
 
-    // Check that cases within each enum map to distinct effective wire names.
     for (m, scope) in interfaces.scopes.iter().enumerate() {
         let tree = &set.module(ModuleId(m as u32)).syntax.tree;
         for sym in &scope.symbols {
@@ -2752,14 +2656,12 @@ pub(crate) fn prepare_signatures_with_mode(
         }
     }
 
-    // 2. Build nominal index and compute fixed-point dependency masks.
     p.nominal_index();
     if !p.data_dependencies() {
         p.diags.sort();
         return None;
     }
 
-    // 3. Check nonregular generic data recursion (E0084) with recovery.
     let before = p.diags.len();
     if !check_data_recursion(interfaces, p.signatures, p.diags) {
         let Some(error_span) = p
@@ -2802,7 +2704,6 @@ pub(crate) fn prepare_signatures_with_mode(
         }
     }
 
-    // 3b. Prepare all user-defined ability signatures (before functions so `where` resolves them).
     for (m, scope) in interfaces.scopes.iter().enumerate() {
         for (j, sym) in scope.symbols.iter().enumerate() {
             if sym.decl_kind != SyntaxKind::Ability {
@@ -2822,7 +2723,6 @@ pub(crate) fn prepare_signatures_with_mode(
         }
     }
 
-    // 4. Prepare all top-level function signatures.
     p.parameters.clear();
     p.explicit_fn_params = false;
     for (m, scope) in interfaces.scopes.iter().enumerate() {
@@ -2927,7 +2827,6 @@ pub(crate) fn prepare_signatures_with_mode(
         }
     }
 
-    // 5. Index valid customizers sorted by (target_owner, function_name).
     let mut customizers: Vec<FuncSigId> = Vec::new();
     for (i, sig) in p.signatures.functions.iter().enumerate() {
         if sig.ty.is_none() {
@@ -2959,7 +2858,6 @@ pub(crate) fn prepare_signatures_with_mode(
     });
     p.signatures.customizers = customizers;
 
-    // 6. Prepare all native signatures from mo-def PRIMS + HOSTOPS + Sqlite.in_memory + duration units.
     p.native = true;
     p.native_span = set.modules[0].syntax.span;
     let total_native = PRIMS.len() + HOSTOPS.len() + 1 + DURATION_UNITS.len();
@@ -3030,7 +2928,6 @@ pub(crate) fn prepare_signatures_with_mode(
     Some(out)
 }
 
-/// Prepares signatures, returning `None` if any diagnostic was recorded (`mo_prepare_signatures`).
 #[must_use]
 pub fn prepare_signatures(
     set: &ModuleSet,
@@ -3041,7 +2938,6 @@ pub fn prepare_signatures(
     if diags.has_any() { None } else { Some(out) }
 }
 
-/// Resolves a `service` state / `api` auth / `api` actor type clause (`mo_resolve_service_type`).
 #[must_use]
 pub fn resolve_service_type(
     set: &ModuleSet,
@@ -3080,9 +2976,6 @@ pub fn resolve_service_type(
     p.resolve(tree, target)
 }
 
-/// Resolves an explicit type annotation inside a function body (`mo_resolve_expression_type`).
-///
-/// Unknown single capital letters report `E0048` rather than inventing fresh function parameters.
 #[must_use]
 pub fn resolve_expression_type(
     set: &ModuleSet,
@@ -3104,8 +2997,6 @@ pub fn resolve_expression_type(
     )
 }
 
-/// Resolves an explicit type annotation inside any module body (function, test, constant, spec,
-/// or service initializer).
 #[must_use]
 pub fn resolve_expression_type_in(
     set: &ModuleSet,

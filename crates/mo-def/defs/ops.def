@@ -180,14 +180,6 @@
     X(COMMAND_PROCESS_PID, "commandProcessPid") X(COMMAND_PROCESS_ALIVE, "commandProcessAlive") \
     X(COMMAND_PROCESS_KILL_RAW, "commandProcessKillRaw") X(COMMAND_PROCESS_WAIT_RAW, "commandProcessWaitRaw") \
     X(COMMAND_PROCESS_POLL_RAW, "commandProcessPollRaw") \
-    X(DISPLAY_OPEN_RAW, "displayOpenRaw") X(DISPLAY_PRESENT_RAW, "displayPresentRaw") \
-    X(DISPLAY_POLL_EVENTS_RAW, "displayPollEventsRaw") X(DISPLAY_SIZE, "displaySize") \
-    X(DISPLAY_SCALE_FACTOR, "displayScaleFactor") X(DISPLAY_SET_TITLE, "displaySetTitle") \
-    X(DISPLAY_SET_CURSOR_RAW, "displaySetCursorRaw") X(DISPLAY_MEASURE_TEXT_RAW, "displayMeasureTextRaw") \
-    X(DISPLAY_CLIPBOARD_GET_RAW, "displayClipboardGetRaw") X(DISPLAY_CLIPBOARD_SET_RAW, "displayClipboardSetRaw") \
-    X(DISPLAY_CLOSE, "displayClose") X(DISPLAY_RENDER_PNG_RAW, "displayRenderPngRaw") \
-    X(DISPLAY_FAKE_RAW, "displayFakeRaw") X(DISPLAY_FILE_DIALOG_RAW, "displayFileDialogRaw") \
-    X(DISPLAY_SET_MENU_RAW, "displaySetMenuRaw") X(DISPLAY_LOAD_FONT_RAW, "displayLoadFontRaw") \
-    X(DISPLAY_FAKE_DIALOGS_RAW, "displayFakeDialogsRaw") X(SQLITE_EXEC_BATCH, "sqliteExecBatch") \
+    X(SQLITE_EXEC_BATCH, "sqliteExecBatch") \
     X(NETWORK_AUTHORIZE_RELAY_RAW, "networkAuthorizeRelayRaw")
 // clang-format on

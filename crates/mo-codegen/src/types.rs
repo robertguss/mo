@@ -1,6 +1,3 @@
-//! Type translation, `.def` signature instantiation, constant interning, and literal
-//! encoding matching `src/codegen/types.c`.
-
 use std::collections::HashMap;
 
 use mo_bytecode::{
@@ -64,8 +61,6 @@ fn core_cap_to_bytecode(cap: Cap) -> Capability {
         Cap::SecureRandom => Capability::SecureRandom,
         Cap::File => Capability::File,
         Cap::Process => Capability::Process,
-        Cap::Display => Capability::Display,
-        Cap::Window => Capability::Window,
     }
 }
 
@@ -172,8 +167,6 @@ fn parse_sig_type(cursor: &mut &str, vars: &[Option<u32>; 4], depth: u32) -> Opt
         "SecureRandom" => return Some(SigTy::Cap(Cap::SecureRandom)),
         "Files.File" => return Some(SigTy::Cap(Cap::File)),
         "Command.Process" => return Some(SigTy::Cap(Cap::Process)),
-        "Display" => return Some(SigTy::Cap(Cap::Display)),
-        "Display.Window" => return Some(SigTy::Cap(Cap::Window)),
         "List" | "Set" | "Map" | "Option" | "Result" => {}
         _ => return None,
     }

@@ -1,15 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Capability abstraction and real/fake implementations (`Args`, `Env`, `Console`,
-//! `Files`, `ReadFiles`, `Files.File`, `Clock`, `Random`, `SecureRandom`,
-//! `Network`, `Connection`, `Sqlite`, `Sqlite.Database`, `Command`, `Display`,
-//! `Display.Window`).
-
 pub mod chaos;
 mod clock_random;
 mod command;
 pub mod confine;
-mod display;
 mod fake_files;
 mod files_common;
 mod network;
@@ -46,9 +40,6 @@ use fake_files::{FakeFolderCap, FakeOpenFileCap};
 #[cfg(unix)]
 use real_files::{RealFolder, RealOpenFile, ResolverState};
 
-pub use mo_gui::DisplayInspectRegistry;
-#[cfg(unix)]
-pub use mo_gui::DisplayInspectServer;
 pub use network::{OutboundError, OutboundStream};
 #[cfg(unix)]
 pub use real_files::open_confined_file;
@@ -240,41 +231,34 @@ pub(crate) enum OpenFileCap {
     Fake(FakeOpenFileCap),
 }
 
-/// Initial state for constructing a fake capability (`src/host/host.c:mo_host_fake_restore`).
 pub enum FakeCapInit {
-    /// `Args` capability backed by a `List Text` value.
     Args(Value),
-    /// `Env` capability backed by a `Map Text Text` value.
     Env(Value),
-    /// `Console` capability with pre-seeded input lines.
-    Console { input: Vec<String> },
-    /// `Files` capability backed by an in-memory file and folder tree.
+    Console {
+        input: Vec<String>,
+    },
     Files {
         files: Vec<(String, Vec<u8>)>,
         folders: Vec<String>,
     },
-    /// `ReadFiles` capability backed by an in-memory file and folder tree.
     ReadFiles {
         files: Vec<(String, Vec<u8>)>,
         folders: Vec<String>,
     },
-    /// `Clock` capability fixed at `time_us` microseconds since epoch.
-    Clock { time_us: i64 },
-    /// `Random` capability seeded from `seed`.
-    Random { seed: i64 },
-    /// `SecureRandom` capability seeded from `seed`.
-    SecureRandom { seed: i64 },
-    /// `Network` capability backed by a `Map Text (Map Bytes Bytes)` value.
+    Clock {
+        time_us: i64,
+    },
+    Random {
+        seed: i64,
+    },
+    SecureRandom {
+        seed: i64,
+    },
     Network(Value),
-    /// `Sqlite` capability backed by an optional `Map Text Bytes` value.
     Sqlite(Option<Value>),
-    /// `Command` capability backed by a `Map Bytes Bytes` value.
     Command(Value),
-    /// `Display` capability backed by a `List Bytes` scripted event value.
-    Display(Value),
 }
 
-/// Real I/O handles and OS context for a process.
 pub struct HostContext {
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
@@ -297,8 +281,6 @@ pub struct HostContext {
     open_connections: std::sync::Arc<crate::HandleCounter>,
     open_databases: std::sync::Arc<crate::HandleCounter>,
     open_processes: std::sync::Arc<crate::HandleCounter>,
-    open_windows: std::sync::Arc<crate::HandleCounter>,
-    display_manager: Rc<RefCell<mo_gui::DisplayManager>>,
     allowed_hosts: Option<Vec<network::TargetRule>>,
     authorized_sse_relays: HashSet<[u8; 32]>,
     read_only_sandbox: bool,
@@ -335,8 +317,6 @@ impl HostContext {
             open_connections: std::sync::Arc::new(crate::HandleCounter::new(0)),
             open_databases: std::sync::Arc::new(crate::HandleCounter::new(0)),
             open_processes: std::sync::Arc::new(crate::HandleCounter::new(0)),
-            open_windows: std::sync::Arc::new(crate::HandleCounter::new(0)),
-            display_manager: Rc::new(RefCell::new(mo_gui::DisplayManager::new())),
             allowed_hosts: None,
             authorized_sse_relays: HashSet::new(),
             read_only_sandbox: false,
@@ -369,8 +349,6 @@ impl HostContext {
         self.task_parallel && self.trace_player().is_none()
     }
 
-    /// Creates a stdio host context rooted at `root_dir` for real `Files` / `ReadFiles` /
-    /// `Command` / `Sqlite`.
     #[cfg(unix)]
     pub fn stdio_with_root(
         args: Vec<String>,
@@ -380,7 +358,6 @@ impl HostContext {
         Self::stdio_with_roots(args, env, root_dir, None)
     }
 
-    /// Creates a stdio host context with optional `--root` and `--state-dir` folders.
     #[cfg(unix)]
     pub fn stdio_with_roots(
         args: Vec<String>,
@@ -443,8 +420,6 @@ impl HostContext {
             open_connections: std::sync::Arc::new(crate::HandleCounter::new(0)),
             open_databases: std::sync::Arc::new(crate::HandleCounter::new(0)),
             open_processes: std::sync::Arc::new(crate::HandleCounter::new(0)),
-            open_windows: std::sync::Arc::new(crate::HandleCounter::new(0)),
-            display_manager: Rc::new(RefCell::new(mo_gui::DisplayManager::new())),
             allowed_hosts: None,
             authorized_sse_relays: HashSet::new(),
             read_only_sandbox: false,
@@ -458,30 +433,25 @@ impl HostContext {
         }
     }
 
-    /// Restricts `Network` capabilities allocated by this host context to `hosts`.
     pub fn set_allowed_hosts(&mut self, hosts: &[String]) -> Result<(), String> {
         self.allowed_hosts = Some(network::parse_allowed_hosts(hosts)?);
         Ok(())
     }
 
-    /// Reports whether this exact serialized directive was authorized in this host context.
     #[must_use]
     pub fn is_sse_relay_authorized(&self, directive: &str) -> bool {
         let digest: [u8; 32] = Sha256::digest(directive.as_bytes()).into();
         self.authorized_sse_relays.contains(&digest)
     }
 
-    /// Refuses writable (`Files`, `Sqlite`, `Command`) capability creation in read-only sandboxes.
     pub fn set_read_only_sandbox(&mut self, read_only: bool) {
         self.read_only_sandbox = read_only;
     }
 
-    /// Attaches a flight recorder to this host context.
     pub fn set_trace_recorder(&mut self, recorder: TraceRecorder) {
         self.trace_mode = Some(TraceMode::Record(recorder));
     }
 
-    /// Attaches a flight replay player to this host context.
     pub fn set_trace_player(&mut self, player: TracePlayer) {
         self.trace_mode = Some(TraceMode::Replay(player));
     }
@@ -535,17 +505,9 @@ impl HostContext {
         self.resolver.force_fallback = force;
     }
 
-    /// Attaches a per-worker reusable SQLite connection pool to this host context.
     #[cfg(unix)]
     pub fn set_sqlite_pool(&mut self, pool: SqlitePool) {
         self.sqlite_pool = Some(pool);
-    }
-
-    pub fn set_display_inspector(
-        &mut self,
-        registry: std::sync::Arc<std::sync::Mutex<mo_gui::DisplayInspectRegistry>>,
-    ) {
-        self.display_manager.borrow_mut().set_inspector(registry);
     }
 
     pub fn open_folders(&self) -> u32 {
@@ -562,10 +524,6 @@ impl HostContext {
 
     pub fn open_databases(&self) -> u32 {
         self.open_databases.get()
-    }
-
-    pub fn open_windows(&self) -> u32 {
-        self.open_windows.get()
     }
 
     fn ensure_started(&mut self) {
@@ -643,11 +601,7 @@ impl HostContext {
         if self.read_only_sandbox
             && matches!(
                 cap,
-                Capability::Files
-                    | Capability::Sqlite
-                    | Capability::Command
-                    | Capability::Display
-                    | Capability::Window
+                Capability::Files | Capability::Sqlite | Capability::Command
             )
         {
             return Err(HostError::UnimplementedCapability(cap));
@@ -705,14 +659,10 @@ impl HostContext {
                 let root_fd = self.ensure_root_fd()?;
                 command::make_real_command(heap, &open_folders, root_fd.as_fd(), ty)
             }
-            Capability::Display => {
-                display::make_real_display(heap, ty, Rc::clone(&self.display_manager))
-            }
             other => Err(HostError::UnimplementedCapability(other)),
         }
     }
 
-    /// Restores a fake capability value from `init` (`src/host/host.c:mo_host_fake_restore`).
     pub fn restore_fake_capability(
         &mut self,
         heap: &Heap,
@@ -752,9 +702,6 @@ impl HostContext {
             FakeCapInit::Network(peers) => network::network_fake(heap, ty, peers),
             FakeCapInit::Sqlite(map) => sqlite::sqlite_fake(heap, ty, map.as_ref()),
             FakeCapInit::Command(replies) => command::command_fake(heap, ty, replies),
-            FakeCapInit::Display(events) => {
-                display::display_fake(heap, ty, &events, Rc::clone(&self.display_manager))
-            }
         }
     }
 
@@ -769,7 +716,6 @@ impl HostContext {
         self.call_typed(heap, types, op, result_ty, args, &[])
     }
 
-    /// Host operation dispatch with static argument types for flight recording and replay.
     pub fn call_typed(
         &mut self,
         heap: &Heap,
@@ -1083,7 +1029,6 @@ impl HostContext {
                 Ok(heap.alloc_capability(Capability::Console, result_ty, Rc::new(state))?)
             }
 
-            // Clock (3 ops)
             HostOpId::ClockFixed => {
                 clock_random::make_fixed_clock(heap, result_ty, args[0].as_time())
             }
@@ -1095,7 +1040,6 @@ impl HostContext {
                 self.task_cancel.as_deref(),
             ),
 
-            // Random & SecureRandom (4 ops)
             HostOpId::RandomSeeded => {
                 clock_random::make_seeded_random(heap, result_ty, args[0].as_int())
             }
@@ -1253,7 +1197,6 @@ impl HostContext {
                 }
             }
 
-            // Network & Connection (9 ops)
             HostOpId::NetworkFake => network::network_fake(heap, result_ty, args[0].clone()),
             HostOpId::NetworkFakeScripted => {
                 network::network_fake_scripted(heap, result_ty, &args[0])
@@ -1261,7 +1204,6 @@ impl HostContext {
             HostOpId::NetworkAuthorizeRelayRaw => {
                 let directive = args[1].as_text();
                 if network::authorize_relay_directive(&args[0], directive) {
-                    // Avoid retaining a second copy of potentially sensitive headers.
                     let digest: [u8; 32] = Sha256::digest(directive.as_bytes()).into();
                     if self.authorized_sse_relays.len()
                         >= mo_def::limits::MO_LIMIT_API_SSE_RELAY_APPROVALS as usize
@@ -1297,7 +1239,6 @@ impl HostContext {
                 self.task_cancel.as_deref(),
             ),
 
-            // Sqlite & Sqlite.Database (8 ops)
             HostOpId::SqliteFake => sqlite::sqlite_fake(heap, result_ty, args.first()),
             HostOpId::SqliteOpen
             | HostOpId::SqliteRun
@@ -1318,7 +1259,6 @@ impl HostContext {
                 args,
             ),
 
-            // Command & Command.Process (11 ops)
             HostOpId::CommandFake => command::command_fake(heap, result_ty, args[0].clone()),
             HostOpId::CommandRunRaw
             | HostOpId::CommandWithin
@@ -1346,33 +1286,6 @@ impl HostContext {
                     open_folders: &self.open_folders,
                     open_processes: &self.open_processes,
                 },
-                op,
-                result_ty,
-                args,
-            ),
-
-            // Display & Display.Window (13 ops)
-            HostOpId::DisplayOpenRaw
-            | HostOpId::DisplayPresentRaw
-            | HostOpId::DisplayPollEventsRaw
-            | HostOpId::DisplaySize
-            | HostOpId::DisplayScaleFactor
-            | HostOpId::DisplaySetTitle
-            | HostOpId::DisplaySetCursorRaw
-            | HostOpId::DisplayMeasureTextRaw
-            | HostOpId::DisplayClipboardGetRaw
-            | HostOpId::DisplayClipboardSetRaw
-            | HostOpId::DisplayClose
-            | HostOpId::DisplayRenderPngRaw
-            | HostOpId::DisplayFakeRaw
-            | HostOpId::DisplayFileDialogRaw
-            | HostOpId::DisplaySetMenuRaw
-            | HostOpId::DisplayLoadFontRaw
-            | HostOpId::DisplayFakeDialogsRaw => display::call_display(
-                heap,
-                types,
-                &self.display_manager,
-                &self.open_windows,
                 op,
                 result_ty,
                 args,
@@ -1931,7 +1844,6 @@ mod tests {
             .unwrap();
         assert_eq!(eof.as_tag(), 0);
 
-        // Verify real Sqlite capability can be constructed under default cwd root.
         let real_sqlite = ctx
             .make_real_capability(&heap, &fx.types, fx.sqlite_cap)
             .expect("real Sqlite capability");
@@ -1944,7 +1856,6 @@ mod tests {
         let heap = Heap::new(4 * 1024 * 1024);
         let mut ctx = HostContext::stdio(Vec::new(), Vec::new());
 
-        // Fake Clock.fixed + alias advance + bounds.
         let fixed = ctx
             .call(
                 &heap,
@@ -2009,7 +1920,6 @@ mod tests {
                 detail: None
             })
         );
-        // Failed sleep must not mutate clock.
         assert_eq!(
             ctx.call(&heap, &fx.types, HostOpId::ClockNow, 0, &[fixed])
                 .unwrap()
@@ -2017,7 +1927,6 @@ mod tests {
             2_499_999
         );
 
-        // Real Clock.
         let real_clock = ctx
             .make_real_capability(&heap, &fx.types, fx.clock_cap)
             .unwrap();
@@ -2058,7 +1967,6 @@ mod tests {
             })
         );
 
-        // Random.seeded(0).int(0, 100) == 60 (pinned by C test_host.c:920).
         let rng = ctx
             .call(
                 &heap,
@@ -2095,7 +2003,6 @@ mod tests {
             })
         );
 
-        // Real Random full range.
         let real_rng = ctx
             .make_real_capability(&heap, &fx.types, fx.random_cap)
             .unwrap();
@@ -2113,7 +2020,6 @@ mod tests {
             assert!(v < i64::MAX);
         }
 
-        // SecureRandom seeded determinism + bounds + real OS entropy.
         let sr1 = ctx
             .call(
                 &heap,
@@ -2211,7 +2117,6 @@ mod tests {
         let heap = Heap::new(16 * 1024 * 1024);
         let mut ctx = HostContext::stdio(Vec::new(), Vec::new());
 
-        // Invalid keys rejected with exact bug reason and detail.
         for bad in ["/a", "", ".", "..", "./a", "../a", "a/", "a//b"] {
             let mut m = MoMap::new(fx.text, fx.text);
             m.set(
@@ -2238,7 +2143,6 @@ mod tests {
             );
         }
 
-        // File-and-folder collision.
         let mut m = MoMap::new(fx.text, fx.text);
         m.set(
             &fx.types,
@@ -2270,7 +2174,6 @@ mod tests {
             })
         );
 
-        // Full fake binary file lifecycle + open file cap (64).
         let empty_map = heap.alloc_map(MoMap::new(fx.text, fx.text)).unwrap();
         let files = ctx
             .call(
@@ -2340,7 +2243,6 @@ mod tests {
         drop(res);
         assert_eq!(ctx.open_files(), 0);
 
-        // Enforce 64 open file handle limit on fake files too.
         let mut handles = Vec::new();
         for i in 0..MO_LIMIT_OPEN_FILES {
             let name = heap.alloc_text(format!("f{i}.bin")).unwrap();
@@ -2469,7 +2371,6 @@ mod tests {
                 call_str(&mut ctx, HostOpId::FilesReadText, fx.res_text, "l0"),
                 "Error(Failed(path: \"l0\", reason: \"too many links\"))"
             );
-            // Strict no-symlink check on Files.open (even for internal symlinks).
             assert_eq!(
                 call_str(&mut ctx, HostOpId::FilesOpen, fx.res_file, "link_inside"),
                 "Error(NotAllowed(path: \"link_inside\"))"
@@ -2479,7 +2380,6 @@ mod tests {
                 "Error(NotAllowed(path: \"escape_rel\"))"
             );
 
-            // Open folder limit (256).
             let mut ro_handles = Vec::new();
             for _ in 0..(MO_LIMIT_OPEN_FOLDERS - 1) {
                 let h = ctx
@@ -2511,7 +2411,6 @@ mod tests {
             ro_handles.clear();
             assert_eq!(ctx.open_folders(), 1);
 
-            // Binary file handle write_at / read_at / size / truncate / sync / rename.
             let p_db = heap.alloc_text("test.modb".into()).unwrap();
             let opened = ctx
                 .call(
@@ -2642,7 +2541,6 @@ mod tests {
             )
             .unwrap();
 
-        // ReadFiles.open error cases: missing (never creates), escape, folder.
         let p_missing = heap.alloc_text("missing.bin".into()).unwrap();
         let r_missing = ctx
             .call(
@@ -2662,7 +2560,7 @@ mod tests {
                 &heap,
                 &fx.types,
                 HostOpId::ReadfilesExists,
-                fx.text, // ignored for Bool
+                fx.text,
                 &[ro.clone(), p_missing],
             )
             .unwrap();
@@ -2698,7 +2596,6 @@ mod tests {
             "Error(Failed(path: \"sub\", reason: \"is a folder\"))"
         );
 
-        // Open one read-only handle and two writable handles to the same file.
         let p_data = heap.alloc_text("sub/data.bin".into()).unwrap();
         let ro_open = ctx
             .call(
@@ -2712,7 +2609,6 @@ mod tests {
         assert_eq!(ro_open.as_tag(), 0);
         let ro_fh = heap.extract_case_field(&fx.types, fx.res_file, &ro_open, 0, 0);
 
-        // Read-only handle allows read_at, size, lock_shared, unlock; refuses mutations & lock_exclusive.
         let sz = ctx
             .call(
                 &heap,
@@ -2755,7 +2651,6 @@ mod tests {
             );
         }
 
-        // Unlocking an unlocked handle succeeds.
         let un_idle = ctx
             .call(
                 &heap,
@@ -2767,7 +2662,6 @@ mod tests {
             .unwrap();
         assert_eq!(value_print(&fx.types, fx.res_unit, &un_idle), "Ok(Unit)");
 
-        // Shared concurrency + exclusive conflict + upgrade + downgrade + drop auto-unlock.
         let rw1_open = ctx
             .call(
                 &heap,
@@ -2789,7 +2683,6 @@ mod tests {
             .unwrap();
         let rw2 = heap.extract_case_field(&fx.types, fx.res_file, &rw2_open, 0, 0);
 
-        // Two handles can hold lock_shared concurrently.
         assert_eq!(
             value_print(
                 &fx.types,
@@ -2820,7 +2713,6 @@ mod tests {
             ),
             "Ok(Unit)"
         );
-        // Exclusive fails while another handle holds shared.
         assert_eq!(
             value_print(
                 &fx.types,
@@ -2836,7 +2728,6 @@ mod tests {
             ),
             "Error(Failed(path: \"sub/data.bin\", reason: \"file is locked\"))"
         );
-        // Dropping ro_fh releases its shared lock so rw1 can upgrade to exclusive!
         drop(ro_fh);
         drop(ro_open);
         assert_eq!(
@@ -2854,7 +2745,6 @@ mod tests {
             ),
             "Ok(Unit)"
         );
-        // Re-locking exclusive on same handle is idempotent.
         assert_eq!(
             value_print(
                 &fx.types,
@@ -2870,7 +2760,6 @@ mod tests {
             ),
             "Ok(Unit)"
         );
-        // Another handle cannot acquire shared or exclusive while rw1 holds exclusive.
         assert_eq!(
             value_print(
                 &fx.types,
@@ -2901,7 +2790,6 @@ mod tests {
             ),
             "Error(Failed(path: \"sub/data.bin\", reason: \"file is locked\"))"
         );
-        // Downgrade rw1 exclusive -> shared lets rw2 also acquire shared.
         assert_eq!(
             value_print(
                 &fx.types,
@@ -2932,7 +2820,6 @@ mod tests {
             ),
             "Ok(Unit)"
         );
-        // Unlock rw2, re-lock rw1 exclusive, then drop rw1 without unlock -> rw2 can lock exclusive.
         assert_eq!(
             value_print(
                 &fx.types,
@@ -2984,7 +2871,6 @@ mod tests {
         drop(rw2_open);
         assert_eq!(ctx.open_files(), 0);
 
-        // Enforce MO_LIMIT_OPEN_FILES on ReadFiles.open too.
         let mut ro_handles = Vec::new();
         for _ in 0..MO_LIMIT_OPEN_FILES {
             let r = ctx
@@ -3098,7 +2984,6 @@ mod tests {
             let fh = heap.extract_case_field(&fx.types, fx.res_file, &opened, 0, 0);
             assert_eq!(ctx.open_files(), 1);
 
-            // Allowed operations: size, read_at, lock_shared, unlock.
             let sz = ctx
                 .call(
                     &heap,
@@ -3153,7 +3038,6 @@ mod tests {
                 ),
                 "Ok(Unit)"
             );
-            // Unlocking an already-unlocked handle succeeds.
             assert_eq!(
                 value_print(
                     &fx.types,
@@ -3170,7 +3054,6 @@ mod tests {
                 "Ok(Unit)"
             );
 
-            // Refused operations: write_at, truncate, sync, lock_exclusive.
             let bytes = heap.alloc_bytes(b"XXXX".to_vec()).unwrap();
             for (op, args) in [
                 (
@@ -3193,7 +3076,6 @@ mod tests {
             drop(opened);
             assert_eq!(ctx.open_files(), 0);
 
-            // Open file handle limit enforced.
             let mut handles = Vec::new();
             for _ in 0..MO_LIMIT_OPEN_FILES {
                 let r = ctx
@@ -3251,7 +3133,6 @@ mod tests {
         const THREADS: usize = 8;
         const ITERS: usize = 25;
 
-        // 1. 8-thread exclusive lock contention: strict mutual exclusion + lost-update-free RMW.
         let start_barrier = Arc::new(Barrier::new(THREADS));
         let active_writers = Arc::new(AtomicUsize::new(0));
         let max_writers = Arc::new(AtomicUsize::new(0));
@@ -3343,8 +3224,6 @@ mod tests {
         let final_count = u64::from_be_bytes(final_bytes.as_slice().try_into().unwrap());
         assert_eq!(final_count, (THREADS * ITERS) as u64);
 
-        // 2. 8-thread concurrent lock_shared readers via ReadFiles.open:
-        //    All 8 threads hold lock_shared simultaneously and meet at a barrier before unlocking.
         let shared_barrier = Arc::new(Barrier::new(THREADS));
         let mut reader_handles = Vec::with_capacity(THREADS);
         for _ in 0..THREADS {
@@ -3380,7 +3259,6 @@ mod tests {
                     )
                     .unwrap();
                 assert_eq!(lk.as_tag(), 0);
-                // If lock_shared were exclusive, this barrier would deadlock.
                 barrier.wait();
                 let rd = ctx
                     .call(
@@ -3412,7 +3290,6 @@ mod tests {
             h.join().unwrap();
         }
 
-        // 3. Automatic lock release when RealOpenFile drops without explicit unlock.
         let fx = HostFixture::new();
         let heap = Heap::new(8 * 1024 * 1024);
         let mut ctx = HostContext::stdio_with_root(Vec::new(), Vec::new(), Some(&base)).unwrap();
@@ -3441,7 +3318,6 @@ mod tests {
             .unwrap();
         assert_eq!(lk.as_tag(), 0);
 
-        // Verify another open file description cannot acquire a non-blocking flock while fh lives.
         let probe = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -3451,7 +3327,6 @@ mod tests {
             rustix::fs::flock(&probe, rustix::fs::FlockOperation::NonBlockingLockExclusive),
             Err(rustix::io::Errno::WOULDBLOCK)
         );
-        // Drop fh without calling unlock -> OwnedFd closes -> flock releases immediately.
         drop(fh);
         drop(opened);
         assert_eq!(ctx.open_files(), 0);
@@ -3494,7 +3369,6 @@ mod tests {
             .make_real_capability(&heap, &fx.types, fx.files_cap)
             .unwrap();
 
-        // 1. Embedded NUL byte in path must return Error(NotAllowed) on both FakeFiles and RealFiles.
         let nul_path = heap.alloc_text("a\0b".into()).unwrap();
         let hello = heap.alloc_text("hello".into()).unwrap();
         let fake_write = fake_ctx
@@ -3524,7 +3398,6 @@ mod tests {
             "Error(NotAllowed(path: \"a\\u{0}b\"))"
         );
 
-        // Files.in_memory must reject NUL bytes in initial keys as a bug.
         let mut map = MoMap::new(fx.text, fx.text);
         map.set(
             &fx.types,
@@ -3611,7 +3484,6 @@ mod tests {
             }
         }
 
-        // 2. rename("missing", ".") must return Error(NotFound(path: "missing")) on both backends.
         let missing = heap.alloc_text("missing".into()).unwrap();
         let dot = heap.alloc_text(".".into()).unwrap();
         let fake_ren = fake_ctx

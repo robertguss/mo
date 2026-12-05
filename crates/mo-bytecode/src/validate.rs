@@ -4,7 +4,7 @@ use mo_def::limits::{
     MO_LIMIT_BYTECODE_PARAMETERS, MO_LIMIT_CHOICE_CASES, MO_LIMIT_FIELDS, MO_LIMIT_FILE_SIZE,
     MO_LIMIT_FUNCTION_INSTRUCTIONS, MO_LIMIT_SERVICE_HANDLERS, MO_TIME_MAX_US, MO_TIME_MIN_US,
 };
-use mo_def::{HOSTOP_COUNT, Opcode, OperandKind, PRIM_COUNT};
+use mo_def::{HostOpId, Opcode, OperandKind, PRIM_COUNT};
 
 use crate::read::DecodedRaw;
 use crate::types::compute_case_shape;
@@ -240,7 +240,6 @@ fn validate_types(raw: &DecodedRaw) -> Result<(), LoadError> {
         }
     }
 
-    // Check structural cycles with explicit stack.
     let mut stack: Vec<(usize, usize)> = Vec::new();
     for root in 0..type_count {
         if state[root] == 2 {
@@ -272,7 +271,6 @@ fn validate_types(raw: &DecodedRaw) -> Result<(), LoadError> {
         }
     }
 
-    // Check duplicate interned structural types.
     structural.sort_by(|&a, &b| type_key(&raw.types[a]).cmp(&type_key(&raw.types[b])));
     for pair in structural.windows(2) {
         if type_key(&raw.types[pair[0]]) == type_key(&raw.types[pair[1]]) {
@@ -422,7 +420,7 @@ fn validate_operand(
         OperandKind::Global => (val as usize) < raw.globals.len(),
         OperandKind::Function => (val as usize) < raw.functions.len(),
         OperandKind::Primitive => (val as usize) < PRIM_COUNT,
-        OperandKind::Host => (val as usize) < HOSTOP_COUNT,
+        OperandKind::Host => HostOpId::from_u32(val).is_some(),
         OperandKind::Target => (val as usize) < f.code.len() && starts[val as usize],
         OperandKind::Field => u64::from(val) < MO_LIMIT_FIELDS,
         OperandKind::Case => u64::from(val) < MO_LIMIT_CHOICE_CASES,
@@ -491,7 +489,6 @@ fn validate_code_and_debug(raw: &DecodedRaw, index: usize) -> Result<(), LoadErr
     }
     starts[f.code.len()] = true;
 
-    // Second pass: validate all operand indices and jump targets.
     pc = 0;
     while pc < f.code.len() {
         let head = f.code[pc];
@@ -519,7 +516,6 @@ fn validate_code_and_debug(raw: &DecodedRaw, index: usize) -> Result<(), LoadErr
         pc += 1 + total;
     }
 
-    // Debug spans
     for (j, s) in d.spans.iter().enumerate() {
         if (s.code_offset as usize) >= f.code.len()
             || !starts[s.code_offset as usize]
@@ -533,7 +529,6 @@ fn validate_code_and_debug(raw: &DecodedRaw, index: usize) -> Result<(), LoadErr
         }
     }
 
-    // Debug register name ranges
     let mut ranges: Vec<(u32, u32, u32, usize)> = Vec::with_capacity(d.names.len());
     for (j, rn) in d.names.iter().enumerate() {
         if (rn.reg as usize) >= f.register_types.len()
@@ -876,11 +871,6 @@ fn validate_service_shapes(
     Ok(())
 }
 
-/// Exact port of `mo_bytecode_service_reach` (`src/bytecode/service-reach.c`):
-/// Tarjan SCC + 64-wide bitmask propagation across services.
-///
-/// For each service, returns all nominal (`Record`/`Choice`) type indices reachable from
-/// its tool argument and result types, in ascending type-index order.
 #[must_use]
 pub fn service_reach(types: &[TypeDef], services: &[ServiceDef]) -> Vec<Vec<u32>> {
     let count = types.len();
@@ -899,7 +889,6 @@ pub fn service_reach(types: &[TypeDef], services: &[ServiceDef]) -> Vec<Vec<u32>
         adj.push(edges);
     }
 
-    // Iterative Tarjan SCC
     let mut index = vec![0u32; count];
     let mut low = vec![0u32; count];
     let mut comp = vec![NO_INDEX; count];

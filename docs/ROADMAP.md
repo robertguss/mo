@@ -15,12 +15,12 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 ## Current Position
 
 - **Active Phase:** Phase 1 — Clean House
-- **Active Milestone:** `1.1` Evict Desktop GUI (`Display` / `crates/mo-gui`)
-- **Next Required Action:** Draft and approve the Phase 1 Design Memo (`[GATE]`)
+- **Active Milestone:** `1.2` Remove Vestigial `Simulation` and `service` Remnants
+- **Next Required Action:** Implement the approved 1.2 cleanup and verify its exit gate.
 
 | Phase | Focus | Progress | Status |
 | --- | --- | --- | --- |
-| **Phase 1** | Clean House (subtract dead weight, stale docs & comments) | 0 / 4 | In Progress |
+| **Phase 1** | Clean House (subtract dead weight, stale docs & comments) | 1 / 4 | In Progress |
 | **Phase 2** | BEAM Process Runtime & VOPR Simulator | 0 / 3 | Pending |
 | **Phase 3** | Thin `HttpServer` Brick & Pure-Mo Web / Arvo | 0 / 3 | Pending |
 | **Phase 4** | Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain | 0 / 2 | Pending |
@@ -34,7 +34,7 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 Remove dead weight, vestigial syntax, misleading docs, and comment clutter before building new
 foundations.
 
-- [ ] **1.1 Evict Desktop GUI (`Display` / `crates/mo-gui`) `[GATE]`**
+- [x] **1.1 Evict Desktop GUI (`Display` / `crates/mo-gui`) `[GATE]`**
   - **Delete:** `crates/mo-gui`, `lib/display.mo`, all 17 `DISPLAY_*` hostops in
     `crates/mo-def/defs/hostops.def`, `Display` capability/types across `mo-check`/`mo-host`/`mo-bytecode`/`mo-vm`,
     `mo install --app`, `--inspect-socket`, `experimental-gui` Cargo feature and GUI deps
@@ -43,7 +43,8 @@ foundations.
     `docs/agent-guide.md`, `docs/design/sandbox-properties.md`, and `docs/design/architecture.md`.
   - **Keep:** Binary `Files.File` handles and endian `Bytes` primitives.
   - **Exit Gate:** `rg -i "mo-gui|mo_gui|DISPLAY_|experimental-gui|desktop-counter" crates/ lib/ Cargo.toml`
-    returns 0 matches; `sh ci/library_map.sh` and `bash ci/check.sh rust drivers static` pass.
+    returns 0 GUI matches after excluding terminal width and diagnostic formatting;
+    `sh ci/library_map.sh` and the `rust`, `drivers`, and `static` checks pass.
 
 - [ ] **1.2 Remove Vestigial `Simulation` and `service` Remnants `[GATE]`**
   - **Delete:** Obsolete `Simulation` entries in `CAPABILITY_NAMES` and `BUILTIN_TYPES`

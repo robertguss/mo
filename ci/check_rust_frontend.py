@@ -13,7 +13,7 @@ What this checks:
        - Root `clippy.toml` configures test exemptions without weakening library lints.
        - Root `Cargo.toml` enforces hardened `writing-good-rust` `[workspace.lints]`
          including `unsafe_code = "forbid"` and `unwrap_used = "deny"`.
-       - Every crate under `crates/` (18 crates) opts into `[lints] workspace = true` and puts
+       - Every crate under `crates/` (17 crates) opts into `[lints] workspace = true` and puts
          `#![forbid(unsafe_code)]` in the first 5 lines of every entry point (`lib.rs`,
          `main.rs`, `build.rs`, `src/bin/*.rs`).
        - `ldd target/release/mo` links zero `libssl`, zero `libcrypto`, and zero `libsqlite3`.
@@ -114,7 +114,7 @@ def check_workspace_lint_policy() -> tuple[int, int]:
         assert rule in cargo_text, f"Cargo.toml missing required workspace lint: {rule}"
 
     crate_dirs = sorted(p for p in (ROOT / "crates").iterdir() if p.is_dir())
-    assert len(crate_dirs) == 18, f"expected 18 workspace crates, found {len(crate_dirs)}"
+    assert len(crate_dirs) == 17, f"expected 17 workspace crates, found {len(crate_dirs)}"
     entry_points_checked = 0
     for crate in crate_dirs:
         crate_toml = (crate / "Cargo.toml").read_text(encoding="utf-8")

@@ -733,13 +733,6 @@ def IoOp.unmodeled? : IoOp → Option String
   | .fileSize | .fileTruncate | .fileSync
   | .fileLockShared | .fileLockExclusive | .fileUnlock | .readFileOpen | .filesCrash =>
     some "Files binary handles are not modeled by mocore"
-  | .displayOpenRaw | .displayPresentRaw | .displayPollEventsRaw | .displaySize
-  | .displayScaleFactor | .displaySetTitle | .displaySetCursorRaw
-  | .displayMeasureTextRaw | .displayClipboardGetRaw | .displayClipboardSetRaw
-  | .displayClose | .displayRenderPngRaw | .displayFakeRaw
-  | .displayFileDialogRaw | .displaySetMenuRaw | .displayLoadFontRaw
-  | .displayFakeDialogsRaw =>
-    some "Display is not modeled by mocore"
   | .envToMap => some "Env operation is not modeled by mocore"
   | .consoleWrite => some "Console operation is not modeled by mocore"
   | .consoleWriteError => some "Console operation is not modeled by mocore"

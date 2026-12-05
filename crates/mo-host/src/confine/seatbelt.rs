@@ -161,7 +161,7 @@ pub(super) fn profile<'a>(
                 }
                 let _ = writeln!(
                     policy,
-                    "(allow network-outbound (remote ip \"localhost:{port}\"))"
+                    "(allow network-outbound (remote tcp \"localhost:{port}\"))"
                 );
             }
         }
@@ -173,17 +173,8 @@ fn listening_loopback_ports(table: &str, allowed: Option<&[u16]>) -> Vec<u16> {
     table
         .lines()
         .filter_map(|line| {
-            let mut columns = line.split_whitespace();
-            let protocol = columns.next()?;
-            let local = columns.nth(2)?;
-            let peer = columns.next()?;
-            let state = columns.next()?;
-            if !matches!(protocol, "tcp4" | "tcp6" | "tcp46") || peer != "*.*" || state != "LISTEN"
-            {
-                return None;
-            }
-            let (address, port) = local.rsplit_once('.')?;
-            let ip: std::net::IpAddr = address.parse().ok()?;
+            let (address, port) = line.strip_prefix('n')?.rsplit_once(':')?;
+            let ip: std::net::IpAddr = address.trim_matches(['[', ']']).parse().ok()?;
             let port = port.parse().ok()?;
             (ip.to_canonical().is_loopback()
                 && port != 0
@@ -199,8 +190,8 @@ pub(super) fn loopback_ports(allowed: Option<&[u16]>) -> Result<Vec<u16>, String
     use std::process::{Command, Stdio};
 
     let limit = mo_def::limits::MO_LIMIT_COMMAND_OUTPUT_BYTES;
-    let mut child = Command::new("/usr/sbin/netstat")
-        .args(["-an", "-p", "tcp"])
+    let mut child = Command::new("/usr/sbin/lsof")
+        .args(["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-Fn"])
         .env_clear()
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -216,7 +207,8 @@ pub(super) fn loopback_ports(allowed: Option<&[u16]>) -> Result<Vec<u16>, String
         let _ = child.wait();
         return Err("could not read loopback listeners within the output limit".into());
     }
-    if !child.wait().map_err(|err| err.to_string())?.success() {
+    let status = child.wait().map_err(|err| err.to_string())?;
+    if !status.success() && !(status.code() == Some(1) && table.is_empty()) {
         return Err("could not list listening TCP sockets".into());
     }
     let data = std::str::from_utf8(&table).map_err(|err| err.to_string())?;
@@ -228,6 +220,16 @@ pub(super) fn available() -> bool {
     use std::os::unix::fs::PermissionsExt;
     fs::metadata(EXECUTABLE)
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn permit_status_socket(profile: &mut String, path: &Path) -> Result<(), String> {
+    let path = quote(&fs::canonicalize(path).map_err(|error| error.to_string())?)?;
+    let _ = writeln!(
+        profile,
+        "(allow network-outbound (remote unix-socket (path {path})))"
+    );
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -260,11 +262,8 @@ mod tests {
 
     #[test]
     fn listener_table_requires_bound_loopback_tcp_and_respects_the_filter() {
-        let table = "tcp4 0 0 127.0.0.1.8000 *.* LISTEN\n\
-            tcp6 0 0 ::1.9000 *.* LISTEN\n\
-            tcp4 0 0 *.7000 *.* LISTEN\n\
-            tcp4 0 0 192.0.2.1.6000 *.* LISTEN\n\
-            tcp4 0 0 127.0.0.1.5000 127.0.0.1.5001 ESTABLISHED";
+        let table = "p123\nfcwd\nn/var/tmp\nf3\nn127.0.0.1:8000\n\
+            n[::1]:9000\nn*:7000\nn192.0.2.1:6000";
         assert_eq!(listening_loopback_ports(table, None), [8000, 9000]);
         assert_eq!(listening_loopback_ports(table, Some(&[9000, 7000])), [9000]);
     }

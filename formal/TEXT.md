@@ -61,23 +61,6 @@ effects. `sqliteFake` is spec-only.
 | `commandProcessWaitRaw` | Command.Process, Duration | Result((Int, Bytes, Bytes), Text) |
 | `commandProcessPollRaw` | Command.Process, Int | Result((Bytes, Bytes, Bool, Int), Text) |
 | `commandFake` | Map(Bytes, Bytes) | Command |
-| `displayOpenRaw` | Display, Text, Int, Int, Int, Int, Bool | Result(Display.Window, Text) |
-| `displayPresentRaw` | Display.Window, Bytes | Result(Unit, Text) |
-| `displayPollEventsRaw` | Display.Window, Duration | Result(List(Bytes), Text) |
-| `displaySize` | Display.Window | (Int, Int) |
-| `displayScaleFactor` | Display.Window | Float |
-| `displaySetTitle` | Display.Window, Text | Result(Unit, Text) |
-| `displaySetCursorRaw` | Display.Window, Int | Result(Unit, Text) |
-| `displayMeasureTextRaw` | Display.Window, Text, Float, Bool, Bool, Bool | (Float, Float) |
-| `displayClipboardGetRaw` | Display.Window | Result(Text, Text) |
-| `displayClipboardSetRaw` | Display.Window, Text | Result(Unit, Text) |
-| `displayClose` | Display.Window | Unit |
-| `displayRenderPngRaw` | Display.Window | Result(Bytes, Text) |
-| `displayFakeRaw` | List(Bytes) | Display |
-| `displayFileDialogRaw` | Display.Window, Int, Text, Text, Text | Result(Option(Text), Text) |
-| `displaySetMenuRaw` | Display.Window, Bytes | Result(Unit, Text) |
-| `displayLoadFontRaw` | Display.Window, Bytes | Result(Int, Text) |
-| `displayFakeDialogsRaw` | List(Bytes), List(Option(Text)) | Display |
 | `secureRandomBytes` | SecureRandom, Int | Bytes |
 | `secureRandomSeeded` | Int | SecureRandom |
 | `writeBytes` | Files, Text, Bytes | Result(Unit, FileError) |

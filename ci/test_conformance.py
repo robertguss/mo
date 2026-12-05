@@ -240,7 +240,6 @@ class ConformanceCheck(unittest.TestCase):
         (lib_dir / "arvo").mkdir(parents=True)
         (lib_dir / "json.mo").write_text("module Json\n")
         (lib_dir / "arvo/tools.mo").write_text("module Arvo.Tools\n")
-        (lib_dir / "display.mo").write_text("module Display\n")
         result = self.command()
         self.assertEqual(result.returncode, 0, result.stderr)
 
@@ -262,8 +261,8 @@ class ConformanceCheck(unittest.TestCase):
         self.rejected("missing [('Arvo.Tools', 'lib/arvo/tools.mo')]; "
                       "not shipped [('Arvo.Invented', 'lib/arvo/tools.mo')]")
         write_reference(reference.replace("provides tools.", "provides tools. "
-                                          "[Display](../../lib/display.mo)."))
-        self.rejected("not shipped [('Display', 'lib/display.mo')]")
+                                          "[Zeta](../../lib/zeta.mo)."))
+        self.rejected("not shipped [('Zeta', 'lib/zeta.mo')]")
 
 
 if __name__ == "__main__":

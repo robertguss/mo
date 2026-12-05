@@ -1,15 +1,10 @@
-//! Shared interned surface type DAG, built-in type/case tables, and capability names
-//! (`src/check/check.h`, `src/check/data.h`, `src/check/signatures.c`, `src/base/capabilities.c`).
-
 use std::collections::HashMap;
 
 use mo_def::limits::MO_LIMIT_TYPE_PARAMETERS;
 
 use crate::ids::{ModuleId, NativeSigId, SymRef, TypeId};
 
-/// Built-in capability type names in `MO_CAP_*` order (`src/base/capabilities.c`),
-/// followed by compiler-synthesized test capability handles.
-pub const CAPABILITY_NAMES: [&str; 19] = [
+pub const CAPABILITY_NAMES: [&str; 17] = [
     "Args",
     "Env",
     "Console",
@@ -26,12 +21,9 @@ pub const CAPABILITY_NAMES: [&str; 19] = [
     "SecureRandom",
     "Files.File",
     "Command.Process",
-    "Display",
-    "Display.Window",
     "ApiTest.App",
 ];
 
-/// Returns whether `name` is one of Mo's built-in capability type names.
 #[must_use]
 pub fn is_capability_name(name: &str) -> bool {
     CAPABILITY_NAMES.contains(&name)
@@ -49,7 +41,6 @@ pub fn capability_allowed<S: AsRef<str>>(allowed: &[S], capability: &str) -> boo
         .any(|name| name.as_ref() == capability || name.as_ref() == opener)
 }
 
-/// Built-in types always in scope and their generic arity (`src/check/signatures.c:mo_builtin_type`).
 pub const BUILTIN_TYPES: [(&str, u32); 37] = [
     ("Bool", 0),
     ("Int", 0),
@@ -90,7 +81,6 @@ pub const BUILTIN_TYPES: [(&str, u32); 37] = [
     ("SqliteError", 0),
 ];
 
-/// Looks up a built-in type name always in scope and returns its canonical spelling and arity.
 #[must_use]
 pub fn builtin_type_arity(name: &[u8]) -> Option<(&'static str, u32)> {
     for &(ty_name, arity) in &BUILTIN_TYPES {
@@ -101,7 +91,6 @@ pub fn builtin_type_arity(name: &[u8]) -> Option<(&'static str, u32)> {
     None
 }
 
-/// Built-in choice/record constructor metadata (`struct mo_builtin_case` in `src/check/data.h`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BuiltinCase {
     pub name: &'static str,
@@ -116,7 +105,6 @@ pub struct BuiltinCase {
     pub module: Option<&'static str>,
 }
 
-/// All built-in constructors in key order (`src/check/signatures.c:builtin_cases`).
 pub const BUILTIN_CASES: [BuiltinCase; 34] = [
     BuiltinCase {
         name: "Unit",
@@ -555,7 +543,6 @@ pub fn builtin_case_by_type(ty: &str) -> Option<&'static BuiltinCase> {
     BUILTIN_CASES.iter().find(|case| case.ty == ty)
 }
 
-/// Structural kind of a [`SourceType`] (`enum mo_source_type_kind`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SourceTypeKind {
     Named,
@@ -564,18 +551,12 @@ pub enum SourceTypeKind {
     Tuple,
 }
 
-/// Canonical owner of a nominal type or scoped rigid type parameter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum TypeOwner {
-    /// Built-in type, tuple, or function type (`declaration == NULL`).
     None,
-    /// Declared source symbol `(module, symbol)`.
     Source(SymRef),
-    /// Native signature from `prims.def` / `hostops.def`.
     Native(NativeSigId),
-    /// Built-in `Option(T)` template parameter owner.
     BuiltinOption,
-    /// Built-in `Result(T, E)` template parameter owner.
     BuiltinResult,
 }
 
@@ -597,22 +578,15 @@ impl TypeOwner {
     }
 }
 
-/// One node in the shared interned type DAG (`struct mo_source_type`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceType {
     pub kind: SourceTypeKind,
     pub name: String,
-    /// Declaring module, or `None` for built-in/native types (`UINT32_MAX` in C).
     pub module: Option<ModuleId>,
-    /// Nominal declaration or scoped parameter owner.
     pub owner: TypeOwner,
-    /// Type arguments; for `Function`, the last slot is the result type.
     pub arguments: Vec<TypeId>,
-    /// Longest path to a leaf; a leaf has height 0.
     pub height: u32,
-    /// Declaration-order type parameter slot `0..MO_LIMIT_TYPE_PARAMETERS` for `Parameter` types.
     pub param_index: Option<u8>,
-    /// Bitmask of abstract type parameters (`bits 0..MO_LIMIT_TYPE_PARAMETERS`).
     pub parameters: u32,
 }
 
@@ -622,7 +596,6 @@ impl SourceType {
         self.kind == SourceTypeKind::Named && self.module.is_none() && self.name == target
     }
 
-    /// Returns the `0..MO_LIMIT_TYPE_PARAMETERS` declaration-order slot if this is a `Parameter` type.
     #[must_use]
     pub fn param_slot(&self) -> Option<usize> {
         if self.kind != SourceTypeKind::Parameter {
@@ -644,7 +617,6 @@ struct InternKey {
     arguments: Vec<TypeId>,
 }
 
-/// Arena storing canonical interned [`SourceType`] nodes (`struct mo_source_type` DAG).
 #[derive(Debug, Clone, Default)]
 pub struct TypeArena {
     types: Vec<SourceType>,
@@ -672,7 +644,6 @@ impl TypeArena {
         &self.types[id.index()]
     }
 
-    /// Interns a non-parameter type node, computing its `height` and `parameters` mask from children.
     pub fn intern(
         &mut self,
         kind: SourceTypeKind,
@@ -684,7 +655,6 @@ impl TypeArena {
         self.intern_with_slot(kind, name, module, owner, None, arguments)
     }
 
-    /// Interns a `Parameter` type node at declaration-order `slot`.
     pub fn intern_param(
         &mut self,
         name: impl Into<String>,
@@ -759,15 +729,12 @@ impl TypeArena {
         id
     }
 
-    /// Allocates a distinct non-interned type node (used only for `Json.schema`'s phantom `T`
-    /// parameter mask override, matching `src/check/signatures.c:1486-1496`).
     pub fn alloc_override(&mut self, ty: SourceType) -> TypeId {
         let id = TypeId(self.types.len() as u32);
         self.types.push(ty);
         id
     }
 
-    /// Interns a built-in zero-arity named type (e.g. `"Unit"`, `"Int"`, `"Text"`).
     pub fn intern_builtin(&mut self, name: &str) -> TypeId {
         self.intern(
             SourceTypeKind::Named,
@@ -778,7 +745,6 @@ impl TypeArena {
         )
     }
 
-    /// Interns a built-in parameterized named type (e.g. `"List"`, `"Map"`, `"Option"`).
     pub fn intern_builtin_applied(&mut self, name: &str, arguments: Vec<TypeId>) -> TypeId {
         self.intern(
             SourceTypeKind::Named,
@@ -789,20 +755,17 @@ impl TypeArena {
         )
     }
 
-    /// Interns the canonical `Option(T)` template type (`mo_builtin_template`).
     pub fn intern_option_template(&mut self) -> TypeId {
         let param_t = self.intern_param("T", None, TypeOwner::BuiltinOption, 0);
         self.intern_builtin_applied("Option", vec![param_t])
     }
 
-    /// Interns the canonical `Result(T, E)` template type (`mo_builtin_template`).
     pub fn intern_result_template(&mut self) -> TypeId {
         let param_t = self.intern_param("T", None, TypeOwner::BuiltinResult, 0);
         let param_e = self.intern_param("E", None, TypeOwner::BuiltinResult, 1);
         self.intern_builtin_applied("Result", vec![param_t, param_e])
     }
 
-    /// Returns whether two [`TypeId`]s denote structurally equal types.
     #[must_use]
     pub fn structurally_equal(&self, a: TypeId, b: TypeId) -> bool {
         if a == b {

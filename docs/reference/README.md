@@ -1081,8 +1081,7 @@ ceiling on that package's own code. No binding or expression in the package's fu
 constants or actors may have a type that is a capability outside the list, or that holds one
 in a field at any depth (E1111). So with `allow = []` the package's code cannot name, receive,
 store or call a capability. `Files` covers `ReadFiles` and `Files.File`, `Network` covers
-`Connection`, and `Sqlite`, `Command` and `Display` cover `Sqlite.Database`, `Command.Process`
-and `Display.Window`; `ReadFiles` alone does not cover `Files.File`. A package's examples and
+`Connection`, and `Sqlite` and `Command` cover `Sqlite.Database` and `Command.Process`; `ReadFiles` alone does not cover `Files.File`. A package's examples and
 tests are not held to the list. An entry without `allow` sets no ceiling. The entry program's
 own `allow` for a package is final: no other package's `mo.toml` widens it, and two entries for
 one package in the entry program's `mo.toml` allow only what both list. It holds for every file
@@ -1930,8 +1929,7 @@ and reference prose. `--list` lists names and `--json` returns structured entrie
 and `Sqlite`, unless `--state-dir` names another folder for `Sqlite`.
 `mo run --sandbox [--root DIR] [--read-only] [--allow-hosts HOSTS]
 [--timeout SECONDS] [--max-work N] [--json] FILE.mo [ARGS...]` runs source under
-fail-closed capability and OS limits. It does not take `--record`,
-`--state-dir` or `--inspect-socket`.
+fail-closed capability and OS limits. It does not take `--record` or `--state-dir`.
 `mo test FILE` checks its examples,
 promises and tests. `mo test --record DIR FILE` writes a private `.motrace`
 for each failing test and shrunk promise counterexample. `mo diff [OLD] NEW`

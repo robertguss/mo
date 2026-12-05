@@ -243,7 +243,7 @@ start `mo lsp` with the installed binary. Setup and formatter settings are in th
 
 ## What's in this repository
 
-- **[`crates/`](Cargo.toml)** — 18 pure safe Rust crates (`mo-def`, `mo-base`, `mo-syntax`, `mo-check`, `mo-lower`, `mo-core`, `mo-codegen`, `mo-bytecode`, `mo-heap`, `mo-prim`, `mo-host`, `mo-gui`, `mo-vm`, `mo-test`, `mo-service`, `mo-upgrade`, `mo-cli`, `mo-fe`).
+- **[`crates/`](Cargo.toml)** — 17 pure safe Rust crates (`mo-def`, `mo-base`, `mo-syntax`, `mo-check`, `mo-lower`, `mo-core`, `mo-codegen`, `mo-bytecode`, `mo-heap`, `mo-prim`, `mo-host`, `mo-vm`, `mo-test`, `mo-service`, `mo-upgrade`, `mo-cli`, `mo-fe`).
 - **[`lib/`](docs/design/library.md)** — Standard library written in Mo (embedded in the `mo` binary), including `Http`, `Json`, `Sqlite`, `Command`, `Crypto`, `Date`, `Unicode16`, and `Api`.
 - **[`packages/`](packages/arvo/README.md)** — First-party `mo.toml` packages, including the 12-module **Arvo** web framework (`packages/arvo/`).
 - **[`examples/`](examples/README.md)** — Thirteen core sample programs plus the full-stack **[Arvo + Inertia v2 starter](examples/arvo-starter/README.md)**.

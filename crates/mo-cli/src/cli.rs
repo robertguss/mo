@@ -1,6 +1,3 @@
-//! Pure-Rust CLI parser across all `mo` commands, flags, option budgets, value parsers,
-//! and cross-flag rules.
-
 use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::path::Path;
@@ -15,7 +12,6 @@ use thiserror::Error;
 
 use crate::fs_util::{bytes_to_path, os_str_to_bytes};
 
-/// All top-level `mo` commands and `--version` / `--help` dispatch variants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum Command {
@@ -50,7 +46,6 @@ impl Command {
         1u32 << (self as u8)
     }
 
-    /// Canonical lowercase name used in JSON version records (`src/tools/render.c:command_name`).
     #[must_use]
     pub const fn json_name(self) -> Option<&'static str> {
         match self {
@@ -81,7 +76,6 @@ impl Command {
         }
     }
 
-    /// Human-readable command name.
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -113,7 +107,6 @@ impl Command {
     }
 }
 
-/// Output mode selected by `--emit=...` on `mo check`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EmitKind {
     #[default]
@@ -123,10 +116,6 @@ pub enum EmitKind {
     Symbols,
 }
 
-/// Parsed command-line invocation (`struct mo_cli` in `src/tools/tools.h`).
-///
-/// Stores raw OS byte vectors for paths and forwarded arguments so non-UTF-8
-/// filenames on Unix never panic or lose fidelity.
 #[derive(Debug, Clone)]
 pub struct Cli {
     pub command: Command,
@@ -186,9 +175,6 @@ pub struct Cli {
     pub state_dir: Option<Vec<u8>>,
     pub install_name: Option<Vec<u8>>,
     pub bin_dir: Option<Vec<u8>>,
-    pub install_app: bool,
-    pub install_standalone: bool,
-    pub install_icon: Option<Vec<u8>>,
     pub stdin_mode: bool,
     pub update: bool,
     pub emit_tests: bool,
@@ -212,7 +198,6 @@ pub struct Cli {
     pub seed: Option<u64>,
     pub chaos_runs: Option<u32>,
     pub inspector: bool,
-    pub inspect_socket: Option<Vec<u8>>,
 }
 
 impl Default for Cli {
@@ -275,9 +260,6 @@ impl Default for Cli {
             state_dir: None,
             install_name: None,
             bin_dir: None,
-            install_app: false,
-            install_standalone: false,
-            install_icon: None,
             stdin_mode: false,
             update: false,
             emit_tests: false,
@@ -301,26 +283,22 @@ impl Default for Cli {
             seed: None,
             chaos_runs: None,
             inspector: false,
-            inspect_socket: None,
         }
     }
 }
 
 impl Cli {
-    /// Returns the `index`-th positional file argument as raw OS bytes.
     #[must_use]
     pub fn file(&self, index: usize) -> &[u8] {
         &self.files[index]
     }
 
-    /// Returns the `index`-th positional file argument as an OS [`Path`].
     #[must_use]
     pub fn file_path(&self, index: usize) -> Cow<'_, Path> {
         bytes_to_path(&self.files[index])
     }
 }
 
-/// Error returned when CLI parsing rejects an invocation (exit status `2`).
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("{message}")]
 pub struct CliParseError {
@@ -345,8 +323,6 @@ fn push_bounded(out: &mut String, text: &str) {
     }
 }
 
-/// Quotes a bounded identifying prefix of arbitrary argv bytes onto one line
-/// (`src/tools/cli.c:error_argument`).
 fn push_error_argument(out: &mut String, arg: &[u8]) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     push_bounded(out, " \"");
@@ -433,7 +409,6 @@ fn check_option_budget(
     Ok(())
 }
 
-/// Positive decimal integer parser matching `src/tools/cli.c:number`.
 fn parse_number(text: &[u8], bytes: bool, maximum: u64) -> Option<u64> {
     let mut value = 0u64;
     let mut i = 0usize;
@@ -468,7 +443,6 @@ fn parse_number(text: &[u8], bytes: bool, maximum: u64) -> Option<u64> {
     Some(value * scale)
 }
 
-/// Non-negative decimal integer parser (allows zero, unlike [`parse_number`]).
 fn parse_nonnegative(text: &[u8]) -> Option<u64> {
     if text.is_empty() || !text.iter().all(|b| b.is_ascii_digit()) {
         return None;
@@ -561,7 +535,6 @@ fn parse_failure_id(text: &[u8]) -> Option<u64> {
     if id == 0 { None } else { Some(id) }
 }
 
-/// Validates an installed tool name (`src/tools/cli.c:mo_valid_install_name`).
 #[must_use]
 pub fn valid_install_name(name: &[u8]) -> bool {
     if name.is_empty() || (name.len() as u64) > MO_LIMIT_INSTALL_NAME {
@@ -639,9 +612,6 @@ enum FlagId {
     ReadOnly,
     AllowHosts,
     Timeout,
-    App,
-    Standalone,
-    Icon,
     Record,
     ToTest,
     Mcp,
@@ -653,7 +623,6 @@ enum FlagId {
     Seed,
     ChaosRuns,
     Inspector,
-    InspectSocket,
     Actor,
     DryRun,
 }
@@ -925,15 +894,6 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Serve]),
-    },
-    FlagSpec {
-        id: FlagId::InspectSocket,
-        name: b"--inspect-socket",
-        prefix: false,
-        repeated: false,
-        value: FlagValue::Text,
-        maximum: 0,
-        commands: cmd_mask(&[Command::Run]),
     },
     FlagSpec {
         id: FlagId::Port,
@@ -1263,33 +1223,6 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         commands: cmd_mask(&[Command::Install]),
     },
     FlagSpec {
-        id: FlagId::App,
-        name: b"--app",
-        prefix: false,
-        repeated: false,
-        value: FlagValue::None,
-        maximum: 0,
-        commands: cmd_mask(&[Command::Install]),
-    },
-    FlagSpec {
-        id: FlagId::Standalone,
-        name: b"--standalone",
-        prefix: false,
-        repeated: false,
-        value: FlagValue::None,
-        maximum: 0,
-        commands: cmd_mask(&[Command::Install]),
-    },
-    FlagSpec {
-        id: FlagId::Icon,
-        name: b"--icon",
-        prefix: false,
-        repeated: false,
-        value: FlagValue::Text,
-        maximum: 0,
-        commands: cmd_mask(&[Command::Install]),
-    },
-    FlagSpec {
         id: FlagId::Stdin,
         name: b"--stdin",
         prefix: false,
@@ -1457,9 +1390,6 @@ fn set_flag(
             out.install_name = op_bytes();
         }
         FlagId::BinDir => out.bin_dir = op_bytes(),
-        FlagId::App => out.install_app = true,
-        FlagId::Standalone => out.install_standalone = true,
-        FlagId::Icon => out.install_icon = op_bytes(),
         FlagId::Stdin => out.stdin_mode = true,
         FlagId::Update => out.update = true,
         FlagId::Bind => {
@@ -1485,7 +1415,6 @@ fn set_flag(
         }
         FlagId::Watch => out.watch = true,
         FlagId::Inspector => out.inspector = true,
-        FlagId::InspectSocket => out.inspect_socket = op_bytes(),
         FlagId::ReadyFile => out.ready_file = op_bytes(),
         FlagId::TlsCert => out.tls_cert = op_bytes(),
         FlagId::TlsKey => out.tls_key = op_bytes(),
@@ -1603,7 +1532,6 @@ fn set_flag(
     Ok(())
 }
 
-/// Parses an iterator of OS arguments (including `argv[0]`) into a [`Cli`].
 pub fn parse_cli_os<I, S>(args: I) -> Result<Cli, CliParseError>
 where
     I: IntoIterator<Item = S>,
@@ -1616,7 +1544,6 @@ where
     parse_cli(&raw)
 }
 
-/// Parses raw OS byte argv (including `argv[0]`) into a [`Cli`], matching `src/tools/cli.c:mo_cli_parse`.
 pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     let mut out = Cli::default();
     if argv.len() < 2 {
@@ -1631,7 +1558,6 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     let mut count = 0u32;
     let mut total = 0usize;
     check_option_budget(command, &mut count, &mut total)?;
-    // The command is length-bounded, but isn't an option word.
     count = 0;
     total = 0;
 
@@ -2092,24 +2018,6 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             None,
         ));
     }
-    if out.install_standalone && !out.install_app {
-        return Err(refuse(
-            "--standalone requires --app",
-            Some(b"--standalone"),
-            None,
-        ));
-    }
-    if out.install_icon.is_some() && !out.install_app {
-        return Err(refuse("--icon requires --app", Some(b"--icon"), None));
-    }
-    #[cfg(not(feature = "experimental-gui"))]
-    if out.install_app {
-        return Err(refuse(
-            "--app requires mo built with --features experimental-gui",
-            Some(b"--app"),
-            None,
-        ));
-    }
     if out.command == Command::Run && !out.sandbox {
         if out.json {
             return Err(refuse(
@@ -2172,13 +2080,6 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
         return Err(refuse(
             "--record and --sandbox cannot be combined",
             Some(b"--record"),
-            Some(b"--sandbox"),
-        ));
-    }
-    if out.sandbox && out.inspect_socket.is_some() {
-        return Err(refuse(
-            "--inspect-socket and --sandbox cannot be combined",
-            Some(b"--inspect-socket"),
             Some(b"--sandbox"),
         ));
     }
@@ -2294,7 +2195,6 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
             "",
             "serve opt-in /__mo living inspector dashboard on api servers",
         ),
-        FlagId::InspectSocket => ("PATH", "expose live Display draw-tree/hit-test Unix socket"),
         FlagId::Port => ("N", "TCP port to listen on (0..65535)"),
         FlagId::Data => (
             "DIR",
@@ -2390,15 +2290,6 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
             "SECONDS",
             "wall-clock timeout in seconds for run --sandbox (1..3600)",
         ),
-        FlagId::App => (
-            "",
-            "package as a native desktop app bundle (.app on macOS, .desktop on Linux)",
-        ),
-        FlagId::Standalone => (
-            "",
-            "bundle the mo runtime inside the --app package for standalone launch",
-        ),
-        FlagId::Icon => ("PATH", "PNG icon file path for --app bundle packaging"),
         FlagId::Actor => ("NAME", "select a durable actor by name when multiple exist"),
     }
 }
@@ -2500,8 +2391,6 @@ fn command_help_summary(command: Command) -> (&'static str, &'static str) {
     }
 }
 
-/// Renders concise `--help` / `-h` usage text for top-level `mo` (`None`) or a subcommand (`Some`),
-/// deriving accepted flags directly from `FLAGS_TABLE`.
 #[must_use]
 pub fn format_help(command: Option<Command>) -> String {
     use std::fmt::Write as _;

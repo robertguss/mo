@@ -17,8 +17,9 @@ import tempfile
 from check_core_check import VERSION, WORLD, parse, wire
 
 
-ROWS = re.findall(r'^HOSTOP\((\w+),', pathlib.Path("crates/mo-def/defs/hostops.def").read_text(), re.M)
-IDS = {name: i for i, name in enumerate(ROWS)}
+TABLE = pathlib.Path("crates/mo-def/defs/hostops.def").read_text()
+IDS = {name: int(wire_id) for name, wire_id in re.findall(
+    r"^HOSTOP\((\w+),.*?, (\d+)\)$", TABLE, re.M)}
 OPS = {
     "ARGS_LIST": ("argsList", "(list (text))"),
     "ENV_GET": ("envGet", "(option (text))"),
@@ -76,6 +77,10 @@ OUTSIDE_MODEL = {
     "COMMAND_PROCESS_CLOSE_STDIN_RAW",
     "CLOCK_MONOTONIC",
     "FILES_IN_MEMORY_BYTES",
+    "FILES_CRASH",
+    "CLOCK_WITH_JITTER",
+    "NETWORK_WITH_CHAOS",
+    "SQLITE_WITH_CHAOS",
     "FILES_STAT_RAW",
     "READFILES_STAT_RAW",
     "FILES_REMOVE_FOLDER",
@@ -123,25 +128,8 @@ OUTSIDE_MODEL = {
     "FILES_LOCK_EXCLUSIVE",
     "FILES_UNLOCK",
     "READFILES_OPEN",
-    "DISPLAY_OPEN_RAW",
-    "DISPLAY_PRESENT_RAW",
-    "DISPLAY_POLL_EVENTS_RAW",
-    "DISPLAY_SIZE",
-    "DISPLAY_SCALE_FACTOR",
-    "DISPLAY_SET_TITLE",
-    "DISPLAY_SET_CURSOR_RAW",
-    "DISPLAY_MEASURE_TEXT_RAW",
-    "DISPLAY_CLIPBOARD_GET_RAW",
-    "DISPLAY_CLIPBOARD_SET_RAW",
-    "DISPLAY_CLOSE",
-    "DISPLAY_RENDER_PNG_RAW",
-    "DISPLAY_FAKE_RAW",
-    "DISPLAY_FILE_DIALOG_RAW",
-    "DISPLAY_SET_MENU_RAW",
-    "DISPLAY_LOAD_FONT_RAW",
-    "DISPLAY_FAKE_DIALOGS_RAW",
 }
-assert set(ROWS) == set(OPS) | set(CONSTRUCTORS) | set(OBSERVATIONS) | OUTSIDE_MODEL
+assert set(IDS) == set(OPS) | set(CONSTRUCTORS) | set(OBSERVATIONS) | OUTSIDE_MODEL
 
 
 def text(s):
@@ -293,7 +281,7 @@ def cases():
                         "FILES_LIST", "FILES_ENTRIES", "FILES_REMOVE", "FILES_READ_TEXT"]),
             path=rng.choice(["a", "nest/a", "new/deep", ".", "./new", "new/../a"]),
             value=str(rng.randrange(-1000, 1000)))
-    assert {c[0] for c in commands} == set(ROWS) - OUTSIDE_MODEL
+    assert {c[0] for c in commands} == set(IDS) - OUTSIDE_MODEL
     return commands
 
 
@@ -311,7 +299,7 @@ def main():
             assert len(got) == len(want), (driver, len(got), len(want))
             for command, actual, expected_value in zip(commands, got, want):
                 assert actual == expected_value, (driver, command, actual, expected_value)
-            print(f"host differential: {driver}: {len(want)} persistent fake outcomes match mocore; {len(ROWS) - len(OUTSIDE_MODEL)} operations, {len(OUTSIDE_MODEL)} outside the model")
+            print(f"host differential: {driver}: {len(want)} persistent fake outcomes match mocore; {len(IDS) - len(OUTSIDE_MODEL)} operations, {len(OUTSIDE_MODEL)} outside the model")
 
 
 if __name__ == "__main__":

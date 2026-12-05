@@ -147,9 +147,6 @@ def validate(root, rows, rules):
     check_bidirectional_surfaces(root, rules)
 
 
-EXPERIMENTAL_MODULES = {"Display"}
-
-
 def check_inventory(shipped, documented, surface, section):
     missing = sorted(shipped - documented)
     stale = sorted(documented - shipped)
@@ -193,8 +190,7 @@ def check_bidirectional_surfaces(root, rules):
         for path in sorted(lib_dir.rglob("*.mo")):
             module = re.search(rf"^module\s+({module_name})\s*$", path.read_text(encoding="utf-8"), re.M)
             assert module is not None, f"missing module declaration in {path.relative_to(root)}"
-            if module[1] not in EXPERIMENTAL_MODULES:
-                shipped.add((module[1], path.relative_to(root).as_posix()))
+            shipped.add((module[1], path.relative_to(root).as_posix()))
         section = " ".join(v for k, v in rules.items() if k.startswith("14/"))
         documented = set(re.findall(rf"\[({module_name})\]\(\.\./\.\./(lib/[\w./-]+\.mo)\)", section))
         check_inventory(shipped, documented, "library modules (name, source)", "Reference §14")
