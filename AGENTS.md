@@ -16,12 +16,35 @@ the document it belongs to.
 
 The documents that define correct behaviour, in order of authority:
 
+- `docs/CONSTITUTION.md`: the Mo Constitution — target workloads, explicit non-goals, the six
+  locked architectural decisions, verification architecture, and phased roadmap. Highest authority
+  for what Mo is and is not.
 - `docs/reference/README.md`: the Mo Language Reference v0.1. It is embedded into the binary
   (`mo guide --reference`) by `crates/mo-cli/build.rs`, as is `docs/agent-guide.md`.
 - `docs/design/architecture.md`: how the pure-Rust toolchain is built (crate boundaries and
   testing strategy). `docs/design/bytecode.md` is the bytecode spec.
 - `docs/design/library.md`: where each library function is implemented.
 - `docs/design/sandbox-properties.md`: runtime security properties, threat model, and gaps.
+
+## Governance Gate (Non-Negotiable)
+
+Before writing code for any change in the list below, stop and present a concise plain-English
+design memo to Robert (what problem it solves, what changes, what gets deleted, tradeoffs and
+alternatives, and how it will be verified) and wait for his explicit approval:
+
+1. Adding, removing, or changing language syntax, keywords, semantics, or `grammar/mo.y`.
+2. Modifying any contract under `crates/mo-def/defs/` (`opcodes.def`, `ops.def`, `prims.def`,
+   `hostops.def`, `core.h`, `limits.h`, `codes.h`, `version.def`).
+3. Adding, removing, or reshaping modules in `lib/` or the capability surface.
+4. Adding or removing workspace crates, bumping versions, or making `1.0` readiness claims.
+5. Editing `docs/CONSTITUTION.md` or this Governance Gate.
+
+Additional governance rules:
+- Stress-test apps never dictate ad-hoc compiler DSLs or `*_raw` shortcuts.
+- Never add new `*_raw` primitives or hostops; new stdlib surfaces use typed `enum` errors.
+- Never push to `main` or merge a PR without Robert's explicit sign-off (ordinary Markdown docs
+  outside `docs/CONSTITUTION.md`, `AGENTS.md`, `docs/agent-guide.md`, `docs/reference/README.md`,
+  and `docs/design/library.md` are the only exception when explicitly delegated).
 
 ## Commands
 
@@ -73,10 +96,10 @@ check (`ci/check_core_differential.py target/release/mo-fe`) and Core typechecke
 A red nightly is the next PR, before any feature.
 
 `main` requires no status check (only force-pushes are blocked). A PR gets one review and merges
-when Robert says so; he lets agents merge docs-only PRs (Markdown only, other than the three
-files above) without review. PRs are squash-merged. Claims about what Mo guarantees get the
-Working Agreement's full treatment (predictions written first, an independent check, failures
-kept); ordinary building gets this section and nothing more.
+when Robert says so; he lets agents merge routine Markdown-only doc PRs (never
+`docs/CONSTITUTION.md`, `AGENTS.md`, `docs/agent-guide.md`, `docs/reference/README.md`, or
+`docs/design/library.md`) only when explicitly delegated. PRs are squash-merged. Every guarantee
+or performance claim requires concrete, reproducible command evidence before landing.
 
 ### Waiting on checks
 
@@ -133,12 +156,22 @@ Four shared contracts live in `crates/mo-def/defs/` (and are parsed at build tim
 - **Capability operations**: `crates/mo-def/defs/hostops.def` and `crates/mo-host`. All
   outside-world effects go through capabilities, which have real and fake implementations.
 
-## Rust rules
+## Rust rules (Adapted Tiger Style)
 
 - `#![forbid(unsafe_code)]` and `[lints] workspace = true` in every crate and binary entry point.
 - Zero OpenSSL (`libssl`/`libcrypto`) and zero system `libsqlite3` dynamic linkage.
-- Every input has a named limit in `crates/mo-def/defs/limits.h`. Compiler-input limits are
-  diagnostics; runtime limits (stack, call depth, heap) are bug reports.
+- Every input, buffer, queue, and mailbox has a named limit in `crates/mo-def/defs/limits.h`.
+  Compiler-input limits are diagnostics; runtime limits (stack, call depth, heap) are bug reports.
+- Zero tech debt: fix root causes rather than papering over symptoms, and migrate callers then
+  delete legacy code in the same wave with no vestigial compatibility shims.
+- Prefer explicit sized integers (`u32`/`u64`) and compile-time size assertions on layout-sensitive
+  VM and heap structs.
+- Pair assertions across boundaries and test both positive space (valid inputs) and negative space
+  (boundary/malformed inputs).
+- Keep functions tight (~70 lines guideline) and push `if`s up, `for`s down.
+- Use big-endian, units-last naming (`timeout_ms`, `size_bytes`, `max_retries`).
+- Never add code comments in Rust or Mo source; delete comments when modifying code. Capture "why"
+  in design memos, `promise`s, `assert`s, and commit messages.
 - Keep `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`,
   `cargo test --workspace --all-targets`, `cargo test --workspace --doc`, and
   `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` clean.
@@ -165,5 +198,14 @@ Four shared contracts live in `crates/mo-def/defs/` (and are parsed at build tim
 
 ## Workflow
 
-The PR template asks what changes, which tests prove it, and what `bash ci/check.sh rust` said.
-A one-line fix keeps each to a sentence; it still gets a test.
+- Follow the phased roadmap in `docs/CONSTITUTION.md` and satisfy the Governance Gate before
+  implementing structural changes.
+- Every test must assert observable behavior and provide real value; audit and delete redundant or
+  low-value tests as you work (target >= 85% coverage).
+- Every stdlib codec/parser Brick requires round-trip `promise`s plus negative-space fuzzing; every
+  stateful collection Brick requires differential testing against a simple reference model.
+- For milestone or high-risk changes, run cross-model adversarial review (`interrogate` — only
+  run-proven findings survive) and keep an append-only decision trail (`show-me-your-work`) for
+  multi-phase work.
+- The PR template asks what changes, which tests prove it, and what `bash ci/check.sh rust` said.
+  A one-line fix keeps each to a sentence; it still gets a test.
