@@ -3100,4 +3100,16 @@ end
             }
         }
     }
+
+    let (_, missing_use_ty) = check_inline_program(
+        "module Main\nfn f(_h: HttpServer.HttpServer) : Int\n  1\nend\n",
+        true,
+    );
+    assert_eq!(missing_use_ty.items()[0].code, ErrorCode::TypeName);
+
+    let (_, missing_use_ctor) = check_inline_program(
+        "module Main\nfn f() : Int\n  case HttpServer.WsText(\"hi\")\n    HttpServer.WsText(s): s.byte_count\n    else: 0\n  end\nend\n",
+        true,
+    );
+    assert_eq!(missing_use_ctor.items()[0].code, ErrorCode::ImportMissing);
 }

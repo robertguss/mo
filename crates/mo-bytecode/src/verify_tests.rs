@@ -2319,3 +2319,124 @@ fn http_server_fake_is_refused_in_production_bytecode() {
     );
     assert_reject(&b, "spec host in non-spec code");
 }
+
+#[test]
+fn spawn_rejects_unsafe_capture_projected_from_outer_closure_env() {
+    let mut b = BcBuilder::new();
+    let int = b.add_prim(TypeKind::Int);
+    let unit = b.add_prim(TypeKind::Unit);
+    let processes = b.add_cap(Capability::Processes);
+    let listener = b.add_cap(Capability::HttpListener);
+    let mailbox = b.add_cap(Capability::Mailbox);
+    b.types[mailbox as usize].parameters.push(int);
+    let pid = b.add_cap(Capability::Pid);
+    b.types[pid as usize].parameters.push(int);
+    let worker_ty = b.add_fn_type(vec![mailbox], unit);
+    let wrap_ty = b.add_fn_type(vec![], unit);
+    let opts = b.add_record(
+        "SpawnOptions",
+        &[("mailbox_capacity", int), ("max_heap_bytes", int)],
+    );
+    b.add_layout(LayoutKind::Record, opts, NO_INDEX, NO_INDEX, vec![int, int]);
+    let error = b.add_choice(
+        "SpawnError",
+        &[
+            ("TooManyChildren", vec![]),
+            ("TooManyMailboxes", vec![]),
+            ("InvalidOptions", vec![]),
+            ("Shutdown", vec![]),
+        ],
+    );
+    let result = b.add_choice(
+        "Result",
+        &[("Ok", vec![(None, pid)]), ("Error", vec![(None, error)])],
+    );
+    let unit_val = b.add_const(unit, ConstantValue::Immediate64([0; 8]));
+
+    let bad_env = b.add_env_type(0);
+    let mut bad_body = Vec::new();
+    emit(&mut bad_body, Opcode::Drop, 0, &[0]);
+    emit(&mut bad_body, Opcode::Drop, 0, &[1]);
+    emit(&mut bad_body, Opcode::Const, 0, &[2, unit_val]);
+    emit(&mut bad_body, Opcode::Ret, 0, &[2]);
+    let bad_fn = b.add_fn(
+        "bad_worker",
+        FunctionKind::Closure,
+        false,
+        vec![(mailbox, ParamOwnership::Owned)],
+        unit,
+        vec![listener],
+        vec![mailbox, bad_env, unit],
+        bad_body,
+    );
+    b.add_layout(
+        LayoutKind::Closure,
+        worker_ty,
+        NO_INDEX,
+        bad_fn,
+        vec![listener],
+    );
+
+    let wrap_env = b.add_env_type(1);
+    let mut wrap_body = Vec::new();
+    emit(&mut wrap_body, Opcode::Field, 0, &[1, 0, 0]);
+    emit(&mut wrap_body, Opcode::Field, 0, &[2, 0, 1]);
+    emit(&mut wrap_body, Opcode::Field, 0, &[3, 0, 2]);
+    emit(&mut wrap_body, Opcode::Drop, 0, &[0]);
+    emit(
+        &mut wrap_body,
+        Opcode::Host,
+        3,
+        &[4, HostOpId::ProcessesSpawn as u32, 2, 3, 1],
+    );
+    emit(&mut wrap_body, Opcode::Drop, 0, &[1]);
+    emit(&mut wrap_body, Opcode::Drop, 0, &[2]);
+    emit(&mut wrap_body, Opcode::Drop, 0, &[3]);
+    emit(&mut wrap_body, Opcode::Drop, 0, &[4]);
+    emit(&mut wrap_body, Opcode::Const, 0, &[5, unit_val]);
+    emit(&mut wrap_body, Opcode::Ret, 0, &[5]);
+    let wrap_fn = b.add_fn(
+        "wrap_spawn",
+        FunctionKind::Closure,
+        false,
+        vec![],
+        unit,
+        vec![worker_ty, processes, opts],
+        vec![wrap_env, worker_ty, processes, opts, result, unit],
+        wrap_body,
+    );
+    b.add_layout(
+        LayoutKind::Closure,
+        wrap_ty,
+        NO_INDEX,
+        wrap_fn,
+        vec![worker_ty, processes, opts],
+    );
+
+    let mut caller_body = Vec::new();
+    emit(&mut caller_body, Opcode::MakeClosure, 1, &[3, bad_fn, 0]);
+    emit(
+        &mut caller_body,
+        Opcode::MakeClosure,
+        3,
+        &[4, wrap_fn, 3, 1, 2],
+    );
+    emit(&mut caller_body, Opcode::CallClosure, 0, &[5, 4]);
+    emit(&mut caller_body, Opcode::Ret, 0, &[5]);
+    b.add_fn(
+        "caller",
+        FunctionKind::Function,
+        false,
+        vec![
+            (listener, ParamOwnership::Owned),
+            (processes, ParamOwnership::Owned),
+            (opts, ParamOwnership::Owned),
+        ],
+        unit,
+        vec![],
+        vec![listener, processes, opts, worker_ty, wrap_ty, unit],
+        caller_body,
+    );
+
+    assert_reject(&b, "unsafe process capture");
+}

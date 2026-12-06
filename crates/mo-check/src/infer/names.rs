@@ -375,8 +375,16 @@ impl<'a> InferState<'a> {
                 return None;
             }
             Some(target.name.as_deref()?.as_bytes())
+        } else if let Some(p) = prefix {
+            let p_bytes = self.node_text(p);
+            if p_bytes == b"HttpServer"
+                && !(scope.library && scope.name.as_deref() == Some("HttpServer"))
+            {
+                return None;
+            }
+            Some(p_bytes)
         } else {
-            prefix.map(|p| self.node_text(p))
+            None
         };
         let case = builtin_case_by_name(self.node_text(name), module)?;
         self.use_alias(alias, name).then_some(case)

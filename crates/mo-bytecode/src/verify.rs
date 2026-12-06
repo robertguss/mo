@@ -2475,10 +2475,7 @@ fn externally_callable_functions(file: &BytecodeFile) -> Result<Vec<bool>, LoadE
             ext[i] = true;
         }
         let name = file.function_name(i as u32);
-        if (f.module == 0 && name == "main")
-            || name.ends_with(".%api.wire")
-            || name.ends_with(".%api.job")
-        {
+        if f.module == 0 && name == "main" {
             ext[i] = true;
         }
         let mut pc = 0;
@@ -2643,6 +2640,8 @@ fn worker_capture_types(
 ) -> Result<Vec<u32>, LoadError> {
     use std::collections::{HashMap, HashSet};
     let mut incoming = HashMap::<(usize, u32), Vec<RegisterUse>>::new();
+    let mut closure_incoming = HashMap::<(usize, u32), Vec<RegisterUse>>::new();
+    let mut all_closure_captures = HashMap::<u32, Vec<u32>>::new();
     let mut predecessors = HashMap::<(usize, u32), Vec<u32>>::new();
     let mut budget = 0usize;
     for (i, f) in file.functions.iter().enumerate() {
@@ -2660,6 +2659,23 @@ fn worker_capture_types(
                     if file.types.get(f.register_types[r as usize]).kind == TypeKind::Function {
                         incoming
                             .entry((a[pos] as usize, slot as u32))
+                            .or_default()
+                            .push((i, pc, r));
+                    }
+                }
+            } else if op == Opcode::MakeClosure {
+                let callee = a[1] as usize;
+                if let Some(cf) = file.functions.get(callee) {
+                    let fn_ty = f.register_types[a[0] as usize];
+                    all_closure_captures
+                        .entry(fn_ty)
+                        .or_default()
+                        .extend(&cf.capture_types);
+                }
+                for (slot, &r) in a[2..].iter().enumerate() {
+                    if file.types.get(f.register_types[r as usize]).kind == TypeKind::Function {
+                        closure_incoming
+                            .entry((callee, slot as u32))
                             .or_default()
                             .push((i, pc, r));
                     }
@@ -2733,6 +2749,22 @@ fn worker_capture_types(
                         } else {
                             stored.push(ty);
                         }
+                    }
+                }
+                Opcode::Field
+                    if file.types.get(f.register_types[a[1] as usize]).kind == TypeKind::Env =>
+                {
+                    let target_fn =
+                        file.types.get(f.register_types[a[1] as usize]).function as usize;
+                    let slot = a[2];
+                    if let Some(sites) = closure_incoming.get(&(target_fn, slot)) {
+                        pending.extend(sites);
+                    } else {
+                        let fn_ty = f.register_types[r as usize];
+                        if let Some(caps) = all_closure_captures.get(&fn_ty) {
+                            stored.extend(caps);
+                        }
+                        stored.push(fn_ty);
                     }
                 }
                 _ => stored.push(f.register_types[r as usize]),
@@ -2884,16 +2916,15 @@ fn verify_cross_function_rules(file: &BytecodeFile) -> Result<(), (LoadError, Op
         }
     }
     for (i, fn_def) in file.functions.iter().enumerate() {
-        if !fn_def.spec_code && reaches[i] {
-            let name = file.function_name(i as u32);
-            let reason = if fn_def.module == 0 && name == "main" {
-                "Sqlite.stats reachable from main"
-            } else if name.ends_with(".%api.wire") || name.ends_with(".%api.job") {
-                "Sqlite.stats reachable from api dispatcher"
-            } else {
-                continue;
-            };
-            return Err((LoadError::invalid(PAYLOAD_OFFSET, reason), Some(i as u32)));
+        if !fn_def.spec_code
+            && reaches[i]
+            && fn_def.module == 0
+            && file.function_name(i as u32) == "main"
+        {
+            return Err((
+                LoadError::invalid(PAYLOAD_OFFSET, "Sqlite.stats reachable from main"),
+                Some(i as u32),
+            ));
         }
     }
     Ok(())

@@ -10,13 +10,6 @@ transport (`Outcome`, including closures), and observable reports (`Report`,
 the protocol `mocore` writes). The latter uses reference 9.2's structural
 value spelling inside a string. C differential tests compare **reports**.
 
-## Private API test handles
-
-Lowering represents `ApiTest.App` as the private nominal data type `%ApiTest.App`.
-Its sole constructor `App` holds the send, run_job, routes and openapi_json
-callbacks in that order. The existing data and case forms carry the identity
-through Core. Bytecode verification confines method references to local calls.
-
 ## Process types and operations
 
 The cap table includes `processes`, `monitorRef` and `processId`. The types

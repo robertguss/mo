@@ -1039,7 +1039,15 @@ impl<'a, 'd> Preparation<'a, 'd> {
                         }
                         _ => None,
                     }
-                } else if eff_lhs == b"HttpServer" {
+                } else if eff_lhs == b"HttpServer"
+                    && (aliased_lib.is_some()
+                        || self.owner.module().is_none_or(|mod_id| {
+                            let scope = self.interfaces.scope(mod_id);
+                            scope.library
+                                && scope.name.as_deref() == Some("HttpServer")
+                                && lhs == b"HttpServer"
+                        }))
+                {
                     match rhs {
                         b"HttpServer" => Some("HttpServer".to_owned()),
                         b"Listener" | b"Exchange" | b"BodyReader" | b"BodyWriter"

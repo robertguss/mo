@@ -1132,7 +1132,13 @@ fn ctor_labels(
             false,
         ));
     }
-    if matches!(p.core_ty(ty), Ty::Result { .. }) {
+    if matches!(
+        (p.core_ty(ty), ctor_idx),
+        (Ty::Result { .. }, _)
+            | (Ty::HttpWsMessage, 0 | 1)
+            | (Ty::SqliteValue, 1..=4)
+            | (Ty::InboxItem(_), 0)
+    ) {
         return Ok((Vec::new(), true));
     }
     let mut out = Vec::with_capacity(count);

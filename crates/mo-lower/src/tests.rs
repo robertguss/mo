@@ -910,3 +910,21 @@ end
     assert_eq!(value.as_bytes(), vec![b'a'; count as usize]);
     assert_eq!(process.memory_peak(), overhead + count as usize);
 }
+
+#[test]
+fn ws_message_unnamed_cases_follow_reference_json_format() {
+    let source = r##"module Main
+use HttpServer
+use Json
+
+fn main() : Int
+  msg = HttpServer.WsText("hello")
+  enc = Json.encode(msg)
+  dec = Json.decode[HttpServer.WsMessage](enc)
+  sch = Json.schema[HttpServer.WsMessage]().to_text
+  return 1 if enc == "{\"ws_text\":\"hello\"}" and dec == Ok(msg) and not sch.contains?("\"value\"")
+  0
+end
+"##;
+    assert_eq!(check_lower_compile_and_run_with_lib(source, true), 1);
+}
