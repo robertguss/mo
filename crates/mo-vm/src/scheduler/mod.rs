@@ -529,6 +529,7 @@ impl Scheduler<'_, '_, '_> {
                 return true;
             }
         }
+        self.poll_fake_http_waiters();
         if !self.procs.contains_key(&0) {
             return true;
         }
@@ -555,6 +556,7 @@ impl Scheduler<'_, '_, '_> {
         }
         self.run_process_slice(pid);
         self.drain_dropped_mailboxes();
+        self.poll_fake_http_waiters();
         true
     }
 
@@ -727,6 +729,8 @@ impl Scheduler<'_, '_, '_> {
                 dest_reg,
                 result_ty,
                 next_pc,
+                arg_types,
+                recorded_args,
                 ..
             }) = std::mem::replace(&mut proc.state, ProcState::Runnable)
             else {
@@ -740,6 +744,8 @@ impl Scheduler<'_, '_, '_> {
                 dest_reg,
                 result_ty,
                 next_pc,
+                &arg_types,
+                &recorded_args,
                 completion.done,
             );
             return;
@@ -1249,7 +1255,7 @@ impl Scheduler<'_, '_, '_> {
                     slot.send_waiters.retain(|w| w.waiter_id != waiter_id);
                 }
             }
-            WaitState::Sleep { timer_id } => {
+            WaitState::Sleep { timer_id } | WaitState::HttpBackoff { timer_id } => {
                 self.cancel_timer(timer_id);
             }
             WaitState::Stopping {
@@ -1463,6 +1469,35 @@ impl Scheduler<'_, '_, '_> {
                     result_ty,
                     next_pc,
                     &mo_host::http_server::HttpServerErr::TimedOut,
+                );
+            }
+            TimerEvent::HttpCapacityBackoff {
+                pid,
+                dest_reg,
+                result_ty,
+                next_pc,
+                arg_types,
+                recorded_args,
+            } => {
+                let still_waiting = self.procs.get(&pid).is_some_and(|p| {
+                    matches!(
+                        p.state,
+                        ProcState::Waiting(WaitState::HttpBackoff { timer_id: tid }) if tid == timer_id
+                    )
+                });
+                if !still_waiting {
+                    return;
+                }
+                if let Some(proc) = self.procs.get_mut(&pid) {
+                    proc.state = ProcState::Runnable;
+                }
+                self.finish_http_err_recorded(
+                    pid,
+                    dest_reg,
+                    result_ty,
+                    next_pc,
+                    &mo_host::http_server::HttpServerErr::TooManyConnections,
+                    Some((&arg_types, &recorded_args)),
                 );
             }
         }

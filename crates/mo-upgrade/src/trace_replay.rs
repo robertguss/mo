@@ -10,9 +10,7 @@ use mo_codegen::compile_services;
 use mo_core::check_program_services;
 use mo_def::limits::{MO_CLI_CHECK_SIZE, MO_LIMIT_TRACE_BYTES};
 use mo_host::HostContext;
-use mo_host::trace::{
-    RecordedHttpRequest, TraceFile, TraceKind, TraceOutcome, TracePlayer, decode_trace,
-};
+use mo_host::trace::{TraceFile, TraceKind, TraceOutcome, TracePlayer, decode_trace};
 use mo_lower::lower_services;
 use mo_service::binary::push_json_string;
 use mo_vm::{Image, Limits, Outcome, Process};
@@ -182,19 +180,6 @@ pub(crate) fn find_main_entry(image: &Image) -> Option<u32> {
     })
 }
 
-pub(crate) fn find_wire_entry(image: &Image) -> Option<u32> {
-    let file = image.file();
-    if file.modules.is_empty() {
-        return None;
-    }
-    let mod0 = file.string(file.modules[0].name);
-    let want = format!("{mod0}.%api.wire");
-    file.functions
-        .iter()
-        .enumerate()
-        .find_map(|(i, f)| (file.string(f.name) == want).then_some(i as u32))
-}
-
 #[derive(Debug)]
 pub(crate) enum TraceOutcomeClass {
     Returned(String),
@@ -242,7 +227,11 @@ pub(crate) struct ReplayRun {
     pub(crate) events_consumed: usize,
 }
 
-fn replay_test(image: &Image, player: TracePlayer, trace: &TraceFile) -> Result<ReplayRun, String> {
+pub(crate) fn replay_test(
+    image: &Image,
+    player: TracePlayer,
+    trace: &TraceFile,
+) -> Result<ReplayRun, String> {
     let mut host = HostContext::stdio(Vec::new(), Vec::new());
     host.set_trace_player(player.clone());
     let mut proc = Process::new(image, Limits::default(), host);
@@ -277,90 +266,6 @@ pub(crate) fn replay_main(image: &Image, player: TracePlayer) -> Result<ReplayRu
     let result_ty = image.file().functions[main_fn as usize].result_type;
     let class = match &outcome {
         Outcome::Returned(val) => TraceOutcomeClass::Returned(render_value(image, result_ty, val)),
-        Outcome::Failed(d) => TraceOutcomeClass::FailedLike(d.reason.clone()),
-        Outcome::Stopped(d) => TraceOutcomeClass::StoppedLike(d.reason.clone()),
-    };
-    Ok(ReplayRun {
-        class,
-        events_consumed: player.events_consumed(),
-    })
-}
-
-pub(crate) fn build_api_args(
-    proc: &mut Process,
-    image: &Image,
-    wire_fn: u32,
-    req: &RecordedHttpRequest,
-) -> Result<Vec<mo_heap::Value>, String> {
-    let file = image.file();
-    let fn_def = &file.functions[wire_fn as usize];
-    let pcount = fn_def.parameters.len();
-
-    let mut args = Vec::with_capacity(pcount);
-    let heap = proc.heap();
-    let m_val = heap
-        .alloc_text(req.method.clone())
-        .map_err(|_| "out of memory".to_string())?;
-    args.push(m_val);
-    let t_val = heap
-        .alloc_text(req.target.clone())
-        .map_err(|_| "out of memory".to_string())?;
-    args.push(t_val);
-
-    let list_ty = fn_def.parameters[2].ty;
-    let pair_ty = file.types.get(list_ty).parameters[0];
-    let Some(pair_layout) = file.types.find_tuple_layout(pair_ty) else {
-        return Err("compiled api bytecode is malformed".to_string());
-    };
-    let mut hdr_items = std::collections::VecDeque::with_capacity(req.headers.len());
-    for (k, v) in &req.headers {
-        let kv = heap
-            .alloc_text(k.clone())
-            .map_err(|_| "out of memory".to_string())?;
-        let vv = heap
-            .alloc_text(v.clone())
-            .map_err(|_| "out of memory".to_string())?;
-        let pair = heap
-            .construct(&file.types, pair_layout, vec![kv, vv])
-            .map_err(|_| "out of memory".to_string())?;
-        hdr_items.push_back(pair);
-    }
-    let hdr_list = heap
-        .alloc_list(hdr_items)
-        .map_err(|_| "out of memory".to_string())?;
-    args.push(hdr_list);
-    let body_val = heap
-        .alloc_bytes(req.body.clone())
-        .map_err(|_| "out of memory".to_string())?;
-    args.push(body_val);
-
-    for p in fn_def.parameters.iter().skip(4) {
-        let cap_val = proc
-            .make_real_capability(p.ty)
-            .map_err(|_| "could not prepare replay capability".to_string())?;
-        args.push(cap_val);
-    }
-    Ok(args)
-}
-
-pub(crate) fn replay_api(
-    image: &Image,
-    player: TracePlayer,
-    req: &RecordedHttpRequest,
-) -> Result<ReplayRun, String> {
-    let Some(wire_fn) = find_wire_entry(image) else {
-        return Err("the entry module declares no api block".to_string());
-    };
-    let mut host = HostContext::stdio(Vec::new(), Vec::new());
-    host.set_trace_player(player.clone());
-    let mut proc = Process::new(image, Limits::default(), host);
-    let args = build_api_args(&mut proc, image, wire_fn, req)?;
-    let outcome = proc.call(wire_fn, args);
-    let class = match &outcome {
-        Outcome::Returned(val) => {
-            let status = proc.heap().extract_field(val, 0).as_int();
-            TraceOutcomeClass::HttpStatus(status)
-        }
         Outcome::Failed(d) => TraceOutcomeClass::FailedLike(d.reason.clone()),
         Outcome::Stopped(d) => TraceOutcomeClass::StoppedLike(d.reason.clone()),
     };
@@ -815,13 +720,9 @@ pub fn run_trace_replay(
     let run = match trace.kind {
         TraceKind::TestFailure => replay_test(&image, player, &trace),
         TraceKind::Main => replay_main(&image, player),
-        TraceKind::ApiRequest => {
-            let Some(req) = trace.http_request.clone() else {
-                let _ = writeln!(errors, "mo replay: api trace holds no request");
-                return 1;
-            };
-            replay_api(&image, player, &req)
-        }
+        TraceKind::ApiRequest => Err(
+            "legacy api request traces are no longer supported after api DSL removal".to_string(),
+        ),
     };
     let run = match run {
         Ok(r) => r,

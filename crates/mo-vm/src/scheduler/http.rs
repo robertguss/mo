@@ -18,12 +18,12 @@ use mo_host::{BlockingIoWork, HostError};
 use crate::spawn_seed::{SpawnSeedError, WorkerClosureSeed};
 use crate::{Limits, RegState, VmStack, frame_size_bytes};
 
+use super::Scheduler;
 use super::sim::SchedulerDriver;
 use super::types::{
     ChildBudget, ExitReason, FakeHttpOp, ProcHeap, ProcState, ProcessOpRequest, ProcessVm,
     TimerEvent, WaitState,
 };
-use super::{Scheduler, complete_host_op};
 
 impl Scheduler<'_, '_, '_> {
     pub(super) fn handle_http_scheduler_op(&mut self, pid: u64, req: ProcessOpRequest) {
@@ -37,6 +37,50 @@ impl Scheduler<'_, '_, '_> {
         }
     }
 
+    pub(super) fn finish_http_err_recorded(
+        &mut self,
+        pid: u64,
+        dest_reg: u32,
+        result_ty: u32,
+        next_pc: u32,
+        err: &HttpServerErr,
+        trace_args: Option<(&[u32], &[mo_heap::Value])>,
+    ) {
+        let val = {
+            let Some(proc) = self.procs.get(&pid) else {
+                return;
+            };
+            make_http_err(proc.heap.as_heap(), &self.image.file.types, result_ty, err)
+        };
+        if let Some((arg_types, recorded_args)) = trace_args
+            && let Some(recorder) = self.host.trace_recorder()
+        {
+            let rec_res = val.as_ref().cloned().map_err(|e| match e {
+                HostError::Bug { reason, detail } => HostError::Bug {
+                    reason,
+                    detail: detail.clone(),
+                },
+                HostError::OutOfMemory { value_bytes_limit } => HostError::OutOfMemory {
+                    value_bytes_limit: *value_bytes_limit,
+                },
+                HostError::UnimplementedCapability(c) => HostError::UnimplementedCapability(*c),
+                HostError::Internal { reason } => HostError::Internal { reason },
+            });
+            recorder.record_host_op(
+                &self.image.file.types,
+                HostOpId::HttpListenerAcceptSpawn,
+                result_ty,
+                arg_types,
+                recorded_args,
+                &rec_res,
+            );
+        }
+        match val {
+            Ok(v) => self.finish_op_ok(pid, dest_reg, next_pc, v),
+            Err(e) => self.handle_host_error(pid, e),
+        }
+    }
+
     pub(super) fn finish_http_err(
         &mut self,
         pid: u64,
@@ -45,16 +89,7 @@ impl Scheduler<'_, '_, '_> {
         next_pc: u32,
         err: &HttpServerErr,
     ) {
-        let val = {
-            let Some(proc) = self.procs.get(&pid) else {
-                return;
-            };
-            make_http_err(proc.heap.as_heap(), &self.image.file.types, result_ty, err)
-        };
-        match val {
-            Ok(v) => self.finish_op_ok(pid, dest_reg, next_pc, v),
-            Err(e) => self.handle_host_error(pid, e),
-        }
+        self.finish_http_err_recorded(pid, dest_reg, result_ty, next_pc, err, None);
     }
 
     fn op_http_accept_spawn(&mut self, pid: u64, req: ProcessOpRequest) {
@@ -79,17 +114,7 @@ impl Scheduler<'_, '_, '_> {
             );
             return;
         };
-        if self.live_children >= MO_LIMIT_PROCESS_MAX_CHILDREN as usize || !cap.budget.can_reserve()
-        {
-            self.finish_http_err(
-                pid,
-                req.dest_reg,
-                req.result_ty,
-                req.next_pc,
-                &HttpServerErr::TooManyConnections,
-            );
-            return;
-        }
+        let is_fake = is_fake_listener(&req.args[0]);
         let child_heap_limit = self.root_limits.heap_size;
         let seed_res = {
             let Some(proc) = self.procs.get(&pid) else {
@@ -124,7 +149,78 @@ impl Scheduler<'_, '_, '_> {
             }
         };
 
-        if is_fake_listener(&req.args[0]) {
+        if !is_fake && let Some(player) = self.host.trace_player() {
+            let replayed = {
+                let Some(proc) = self.procs.get(&pid) else {
+                    return;
+                };
+                player.replay_host_call(
+                    proc.heap.as_heap(),
+                    &self.image.file.types,
+                    HostOpId::HttpListenerAcceptSpawn,
+                    req.result_ty,
+                )
+            };
+            match replayed {
+                Ok(val) => {
+                    if val.as_tag() == 0 {
+                        self.spawn_http_exchange_child(
+                            pid,
+                            Rc::clone(&cap.budget),
+                            seed_opt,
+                            child_heap_limit,
+                            AcceptedExchange::replay(),
+                            req.dest_reg,
+                            req.result_ty,
+                            req.next_pc,
+                            None,
+                        );
+                    } else {
+                        self.finish_op_ok(pid, req.dest_reg, req.next_pc, val);
+                    }
+                }
+                Err(err) => self.handle_host_error(pid, err),
+            }
+            return;
+        }
+
+        let rec_arg_types: Vec<u32> = req.arg_types.iter().take(3).copied().collect();
+        let rec_args: Vec<mo_heap::Value> = req.args.iter().take(3).cloned().collect();
+
+        if self.live_children >= MO_LIMIT_PROCESS_MAX_CHILDREN as usize || !cap.budget.can_reserve()
+        {
+            if !is_fake && !self.driver.is_simulated() && timeout_us > 0 {
+                let backoff_us = (timeout_us as u64).min(5_000);
+                let deadline = self.driver.now_us().saturating_add(backoff_us);
+                let timer_id = self.schedule_timer(
+                    deadline,
+                    TimerEvent::HttpCapacityBackoff {
+                        pid,
+                        dest_reg: req.dest_reg,
+                        result_ty: req.result_ty,
+                        next_pc: req.next_pc,
+                        arg_types: rec_arg_types,
+                        recorded_args: rec_args,
+                    },
+                );
+                if let Some(proc) = self.procs.get_mut(&pid) {
+                    proc.state = ProcState::Waiting(WaitState::HttpBackoff { timer_id });
+                }
+                return;
+            }
+            let trace_pair = (!is_fake).then_some((rec_arg_types.as_slice(), rec_args.as_slice()));
+            self.finish_http_err_recorded(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                &HttpServerErr::TooManyConnections,
+                trace_pair,
+            );
+            return;
+        }
+
+        if is_fake {
             match try_fake_accept(&req.args[0]) {
                 FakePoll::Ready(Ok(accepted)) => {
                     self.spawn_http_exchange_child(
@@ -136,6 +232,7 @@ impl Scheduler<'_, '_, '_> {
                         req.dest_reg,
                         req.result_ty,
                         req.next_pc,
+                        None,
                     );
                 }
                 FakePoll::Ready(Err(err)) => {
@@ -177,12 +274,13 @@ impl Scheduler<'_, '_, '_> {
             Duration::from_micros(timeout_us as u64),
             Arc::clone(&cancel),
         ) else {
-            self.finish_http_err(
+            self.finish_http_err_recorded(
                 pid,
                 req.dest_reg,
                 req.result_ty,
                 req.next_pc,
                 &HttpServerErr::ConnectionClosed,
+                Some((&rec_arg_types, &rec_args)),
             );
             return;
         };
@@ -198,6 +296,8 @@ impl Scheduler<'_, '_, '_> {
                 dest_reg: req.dest_reg,
                 result_ty: req.result_ty,
                 next_pc: req.next_pc,
+                arg_types: rec_arg_types,
+                recorded_args: rec_args,
             });
         }
         self.driver
@@ -218,14 +318,16 @@ impl Scheduler<'_, '_, '_> {
         dest_reg: u32,
         result_ty: u32,
         next_pc: u32,
+        trace_args: Option<(&[u32], &[mo_heap::Value])>,
     ) {
         if self.live_children >= MO_LIMIT_PROCESS_MAX_CHILDREN as usize || !budget.can_reserve() {
-            self.finish_http_err(
+            self.finish_http_err_recorded(
                 pid,
                 dest_reg,
                 result_ty,
                 next_pc,
                 &HttpServerErr::TooManyConnections,
+                trace_args,
             );
             return;
         }
@@ -248,6 +350,18 @@ impl Scheduler<'_, '_, '_> {
                 return;
             }
         };
+        if let Some((arg_types, recorded_args)) = trace_args
+            && let Some(recorder) = self.host.trace_recorder()
+        {
+            recorder.record_host_op(
+                &self.image.file.types,
+                HostOpId::HttpListenerAcceptSpawn,
+                result_ty,
+                arg_types,
+                recorded_args,
+                &Ok(parent_val.clone()),
+            );
+        }
 
         budget.reserve();
         self.live_children += 1;
@@ -700,6 +814,7 @@ impl Scheduler<'_, '_, '_> {
                             dest_reg,
                             result_ty,
                             next_pc,
+                            None,
                         );
                     }
                     FakePoll::Ready(Err(err)) => {
@@ -864,6 +979,8 @@ impl Scheduler<'_, '_, '_> {
         dest_reg: u32,
         result_ty: u32,
         next_pc: u32,
+        arg_types: &[u32],
+        recorded_args: &[mo_heap::Value],
         done: mo_host::BlockingIoDone,
     ) {
         match done.into_http_accept() {
@@ -877,24 +994,18 @@ impl Scheduler<'_, '_, '_> {
                     dest_reg,
                     result_ty,
                     next_pc,
+                    Some((arg_types, recorded_args)),
                 );
             }
             Ok(Err(err)) => {
-                let val = {
-                    let Some(proc) = self.procs.get(&pid) else {
-                        return;
-                    };
-                    make_http_err(proc.heap.as_heap(), &self.image.file.types, result_ty, &err)
-                };
-                match val {
-                    Ok(v) => {
-                        if let Some(proc) = self.procs.get_mut(&pid) {
-                            complete_host_op(&self.image.file, proc, dest_reg, next_pc, v);
-                            self.ready_queue.push_back(pid);
-                        }
-                    }
-                    Err(e) => self.handle_host_error(pid, e),
-                }
+                self.finish_http_err_recorded(
+                    pid,
+                    dest_reg,
+                    result_ty,
+                    next_pc,
+                    &err,
+                    Some((arg_types, recorded_args)),
+                );
             }
             Err(err) => self.handle_host_error(pid, err),
         }

@@ -27,7 +27,7 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
-pub struct IoPool {
+struct PoolInner {
     sender: Option<mpsc::Sender<Job>>,
     rx: Arc<Mutex<mpsc::Receiver<Job>>>,
     workers: Vec<thread::JoinHandle<()>>,
@@ -35,27 +35,8 @@ pub struct IoPool {
     in_flight: Arc<AtomicUsize>,
 }
 
-impl Default for IoPool {
-    fn default() -> Self {
-        Self::new(MO_LIMIT_PROCESS_IO_WORKERS as usize)
-    }
-}
-
-impl IoPool {
-    #[must_use]
-    pub fn new(max_workers: usize) -> Self {
-        let cap = max_workers.clamp(1, MO_LIMIT_PROCESS_IO_WORKERS as usize);
-        let (tx, rx) = mpsc::channel::<Job>();
-        Self {
-            sender: Some(tx),
-            rx: Arc::new(Mutex::new(rx)),
-            workers: Vec::new(),
-            max_workers: cap,
-            in_flight: Arc::new(AtomicUsize::new(0)),
-        }
-    }
-
-    pub fn submit<F>(&mut self, job: F) -> Result<(), F>
+impl PoolInner {
+    fn submit_job<F>(&mut self, job: F) -> Result<(), F>
     where
         F: FnOnce() + Send + 'static,
     {
@@ -119,10 +100,114 @@ impl IoPool {
     }
 }
 
+pub struct IoPool {
+    inner: Arc<Mutex<PoolInner>>,
+    #[cfg(unix)]
+    http_poller: Option<crate::http_server::poller::HttpPoller>,
+}
+
+impl Default for IoPool {
+    fn default() -> Self {
+        Self::new(MO_LIMIT_PROCESS_IO_WORKERS as usize)
+    }
+}
+
+impl IoPool {
+    #[must_use]
+    pub fn new(max_workers: usize) -> Self {
+        let cap = max_workers.clamp(1, MO_LIMIT_PROCESS_IO_WORKERS as usize);
+        let (tx, rx) = mpsc::channel::<Job>();
+        Self {
+            inner: Arc::new(Mutex::new(PoolInner {
+                sender: Some(tx),
+                rx: Arc::new(Mutex::new(rx)),
+                workers: Vec::new(),
+                max_workers: cap,
+                in_flight: Arc::new(AtomicUsize::new(0)),
+            })),
+            #[cfg(unix)]
+            http_poller: None,
+        }
+    }
+
+    pub fn submit<F>(&mut self, job: F) -> Result<(), F>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .submit_job(job)
+    }
+
+    pub fn submit_blocking<F>(&mut self, work: BlockingIoWork, on_done: F)
+    where
+        F: FnOnce(BlockingIoDone) + Send + 'static,
+    {
+        #[cfg(unix)]
+        if let BlockingIoWorkInner::HttpServer(ref http_work) = work.0 {
+            if self.http_poller.is_none() {
+                self.http_poller = crate::http_server::poller::HttpPoller::new();
+            }
+            if let Some(ref poller) = self.http_poller {
+                let waker = poller.waker();
+                if let Some(spec) = http_work.poll_wait_spec(&waker) {
+                    let pool = Arc::clone(&self.inner);
+                    let holder = Arc::new(Mutex::new(Some((work, on_done))));
+                    let inner_holder = Arc::clone(&holder);
+                    let parked = poller.park(spec, move || {
+                        if let Some((w, cb)) = inner_holder
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take()
+                        {
+                            let run_it = move || cb(w.execute());
+                            let res = pool
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .submit_job(run_it);
+                            if let Err(fallback) = res {
+                                fallback();
+                            }
+                        }
+                    });
+                    if parked.is_ok() {
+                        return;
+                    }
+                    let recovered = holder
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    if let Some((w, cb)) = recovered
+                        && let Err(fallback) = self.submit(move || cb(w.execute()))
+                    {
+                        fallback();
+                    }
+                    return;
+                }
+            }
+        }
+        if let Err(fallback) = self.submit(move || on_done(work.execute())) {
+            fallback();
+        }
+    }
+}
+
 impl Drop for IoPool {
     fn drop(&mut self) {
-        self.sender.take();
-        for handle in self.workers.drain(..) {
+        #[cfg(unix)]
+        {
+            self.http_poller.take();
+        }
+        let handles = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.sender.take();
+            std::mem::take(&mut guard.workers)
+        };
+        for handle in handles {
             let _ = handle.join();
         }
     }

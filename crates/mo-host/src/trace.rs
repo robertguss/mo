@@ -954,9 +954,22 @@ impl TraceRecorder {
                     } else {
                         Some(v)
                     };
-                    if !saved.is_some_and(|value| {
-                        encode_value(types, result_ty, value, &mut buf).is_ok()
-                    }) {
+                    let ok = saved.is_some_and(|value| {
+                        if encode_value(types, result_ty, value, &mut buf).is_ok() {
+                            return true;
+                        }
+                        buf.clear();
+                        if let Some((err_tag, err_ty)) =
+                            cap_result_err_payload_ty(types, result_ty, value)
+                        {
+                            let scratch = Heap::new(4096);
+                            let err_val =
+                                scratch.extract_case_field(types, result_ty, value, err_tag, 0);
+                            return encode_value(types, err_ty, &err_val, &mut buf).is_ok();
+                        }
+                        false
+                    });
+                    if !ok {
                         buf = Vec::new();
                     }
                     TraceEventResult::Saved(buf)
@@ -1073,6 +1086,29 @@ impl TraceRecorder {
             initial_args: Vec::new(),
         }
     }
+}
+
+fn cap_result_err_ty(types: &TypeTable, result_ty: u32) -> Option<(u32, u32)> {
+    let ty = types.items.get(result_ty as usize)?;
+    if ty.kind != TypeKind::Choice || ty.cases.len() != 2 {
+        return None;
+    }
+    let ok_case = &ty.cases[0];
+    let err_case = &ty.cases[1];
+    if ok_case.fields.len() != 1 || err_case.fields.len() != 1 {
+        return None;
+    }
+    let ok_ty = ok_case.fields[0].ty;
+    let err_ty = err_case.fields[0].ty;
+    (types.items.get(ok_ty as usize)?.kind == TypeKind::Capability).then_some((1, err_ty))
+}
+
+fn cap_result_err_payload_ty(types: &TypeTable, result_ty: u32, v: &Value) -> Option<(u32, u32)> {
+    if !matches!(v, Value::ChoiceRef { .. } | Value::ChoiceInline { .. }) {
+        return None;
+    }
+    let (err_tag, err_ty) = cap_result_err_ty(types, result_ty)?;
+    (v.as_tag() == err_tag).then_some((err_tag, err_ty))
 }
 
 fn choice_capability_payload(types: &TypeTable, result_ty: u32, v: &Value) -> Option<(u32, u32)> {
@@ -1280,12 +1316,18 @@ impl TracePlayer {
                         op.info().name
                     )));
                 }
-                decode_value(heap, types, result_ty, &bytes).map_err(|_| {
-                    Self::diverged(format!(
-                        "recorded result for {} does not decode",
-                        op.info().name
-                    ))
-                })
+                if let Ok(val) = decode_value(heap, types, result_ty, &bytes) {
+                    return Ok(val);
+                }
+                if let Some((err_tag, err_ty)) = cap_result_err_ty(types, result_ty)
+                    && let Ok(err_val) = decode_value(heap, types, err_ty, &bytes)
+                {
+                    return Ok(heap.make_case(types, result_ty, err_tag, vec![err_val])?);
+                }
+                Err(Self::diverged(format!(
+                    "recorded result for {} does not decode",
+                    op.info().name
+                )))
             }
             TraceEventResult::Capability {
                 cap_kind,

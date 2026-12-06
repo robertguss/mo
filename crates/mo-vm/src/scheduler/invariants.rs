@@ -296,7 +296,7 @@ impl Scheduler<'_, '_, '_> {
                         ));
                     }
                 }
-                WaitState::Sleep { timer_id } => {
+                WaitState::Sleep { timer_id } | WaitState::HttpBackoff { timer_id } => {
                     if !self.timer_deadlines.contains_key(timer_id) {
                         return Err(format!("p{pid} sleeping on missing timer {timer_id}"));
                     }

@@ -224,6 +224,16 @@ fn main(console: Console, http: HttpServer, procs: Processes)
     Error(HttpServer.BindDenied(host: _, port: _)): Unit
     else: stop "expected BindDenied"
   end
+  case HttpServer.listen(restricted, HttpServer.config("127.0.0.1", 18080))
+    Error(HttpServer.BindDenied(host: _, port: _)): Unit
+    else: stop "expected BindDenied on fixed port when only port 0 is allowed"
+  end
+
+  l1 = HttpServer.listen(http, HttpServer.config("127.0.0.1", 0)) or stop "listen l1"
+  rebind_port = l1.port
+  l1.close
+  l2 = HttpServer.listen(http, HttpServer.config("127.0.0.1", rebind_port)) or stop "rebind after close failed"
+  l2.close
 
   (done_pid, done_box) = Processes.open_mailbox[Unit](procs, 1) or stop "open"
   cfg = HttpServer.with_max_body(HttpServer.config("127.0.0.1", 0), 64)
@@ -245,6 +255,9 @@ fn main(console: Console, http: HttpServer, procs: Processes)
                 Error(_): return Unit
                 Ok(reader):
                   case HttpServer.read_all_chunks(reader, 5.seconds)
+                    Error(HttpServer.BodyTooLarge(limit: lim)):
+                      ignore_res(HttpServer.respond(ex, HttpServer.text(413, "stream-limit=#{lim}")))
+                      return Unit
                     Error(_): return Unit
                     Ok(raw):
                       s = raw.decode_utf8 or ""
@@ -266,7 +279,7 @@ fn main(console: Console, http: HttpServer, procs: Processes)
                   ignore_res(HttpServer.send(sse, HttpServer.SseEvent(
                     event: Some("tick\r\nbad"),
                     id: Some("7"),
-                    data: "a\nb"
+                    data: "a\nb\rc"
                   )))
                   ignore_res(sse.ping)
                   sse.close
@@ -380,7 +393,7 @@ end
         );
         assert_eq!(
             String::from_utf8(body)?,
-            "event: tickbad\nid: 7\ndata: a\ndata: b\n\n: ping\n\n"
+            "event: tickbad\nid: 7\ndata: a\ndata: b\ndata: c\n\n: ping\n\n"
         );
     }
 
@@ -451,6 +464,59 @@ end
     }
 
     {
+        let mut idle_conns = Vec::with_capacity(40);
+        for _ in 0..40 {
+            let mut s = TcpStream::connect(("127.0.0.1", port))?;
+            s.set_read_timeout(Some(Duration::from_secs(5)))?;
+            s.write_all(b"GET /echo?name=idle HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?;
+            let (st, _, _) = read_http_response(&mut s)?;
+            assert_eq!(st, 200);
+            idle_conns.push(s);
+        }
+        let mut probe = TcpStream::connect(("127.0.0.1", port))?;
+        probe.set_read_timeout(Some(Duration::from_secs(2)))?;
+        probe.write_all(
+            b"GET /echo?name=fortyfirst HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )?;
+        let (st, _, body) = read_http_response(&mut probe)?;
+        assert_eq!(st, 200);
+        assert_eq!(String::from_utf8(body)?, "GET|fortyfirst|");
+        drop(idle_conns);
+    }
+
+    {
+        let mut sock = TcpStream::connect(("127.0.0.1", port))?;
+        sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+        sock.write_all(
+            b"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: gzip\r\nContent-Length: 4\r\n\r\nABCDGET /quit HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+        )?;
+        let (st, _, _) = read_http_response(&mut sock)?;
+        assert_eq!(st, 400);
+        let mut trailing = Vec::new();
+        sock.read_to_end(&mut trailing)?;
+        assert!(trailing.is_empty());
+    }
+
+    {
+        let mut sock = TcpStream::connect(("127.0.0.1", port))?;
+        sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+        sock.write_all(b"GET /echo HTTP/1.1\r\n\r\n")?;
+        let (st, _, _) = read_http_response(&mut sock)?;
+        assert_eq!(st, 400);
+    }
+
+    {
+        let mut sock = TcpStream::connect(("127.0.0.1", port))?;
+        sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+        sock.write_all(
+            b"POST /upload-stream HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n28\r\n0123456789012345678901234567890123456789\r\n28\r\n0123456789012345678901234567890123456789\r\n0\r\n\r\n",
+        )?;
+        let (st, _, body) = read_http_response(&mut sock)?;
+        assert_eq!(st, 413);
+        assert_eq!(String::from_utf8(body)?, "limit=64");
+    }
+
+    {
         let mut sock = TcpStream::connect(("127.0.0.1", port))?;
         sock.set_read_timeout(Some(Duration::from_secs(5)))?;
         sock.write_all(b"GET /quit HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
@@ -471,6 +537,201 @@ end
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn sandbox_refuses_http_server_and_flight_recorder_replays_fake_and_real_http()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = temp_dir("sandbox_and_replay")?;
+
+    let sandbox_mo = dir.join("sandbox.mo");
+    std::fs::write(
+        &sandbox_mo,
+        "module Sandbox\nuse HttpServer\nfn main(http: HttpServer)\n  _ = http\nend\n",
+    )?;
+    let sb = Command::new(mo_bin())
+        .current_dir(&dir)
+        .args(["run", "--sandbox", "sandbox.mo"])
+        .output()?;
+    assert!(!sb.status.success());
+    let sb_err = String::from_utf8_lossy(&sb.stderr);
+    assert!(
+        sb_err.contains("HttpServer"),
+        "expected sandbox stderr to mention HttpServer, got: {sb_err}"
+    );
+
+    let fake_test_mo = dir.join("fake-test.mo");
+    std::fs::write(
+        &fake_test_mo,
+        r##"module FakeTest
+use HttpServer
+
+test "fake http record and replay"
+  procs = Processes.simulated(7)
+  http = HttpServer.fake()
+  (port, srv) = HttpServer.start(http, procs, HttpServer.with_max_body(HttpServer.config("127.0.0.1", 0), 8), fn(ex)
+    case ex.body_reader
+      Error(HttpServer.BodyTooLarge(limit: lim)):
+        HttpServer.respond(ex, HttpServer.text(413, "reader-limit=#{lim}")) or return Unit
+      Error(_): return Unit
+      Ok(reader):
+        case HttpServer.read_all_chunks(reader, 2.seconds)
+          Error(HttpServer.BodyTooLarge(limit: lim)):
+            HttpServer.respond(ex, HttpServer.text(413, "reader-limit=#{lim}")) or return Unit
+          Error(_): return Unit
+          Ok(_):
+            req = HttpServer.request(ex) or return Unit
+            HttpServer.respond(ex, HttpServer.text(200, "hi:#{req.path}")) or return Unit
+        end
+    end
+  end) or stop "start"
+  (status, _, reader) = http.open_fake(port, "GET", "/replay-me", [], [], "".bytes, 2.seconds) or stop "open_fake"
+  assert status == 200
+  body = HttpServer.read_all_chunks(reader, 2.seconds) or stop "read"
+  assert body.decode_utf8 == Some("hi:/replay-me")
+  (status_big, _, reader_big) = http.open_fake(port, "POST", "/too-big", [], [], "0123456789".bytes, 2.seconds) or stop "open_fake_big"
+  assert status_big == 413
+  body_big = HttpServer.read_all_chunks(reader_big, 2.seconds) or stop "read_big"
+  assert body_big.decode_utf8 == Some("reader-limit=8")
+  assert HttpServer.shutdown(procs, srv, 2.seconds)
+  assert status == 999
+end
+"##,
+    )?;
+    let trace_dir = dir.join("fake-traces");
+    let rec_test = Command::new(mo_bin())
+        .current_dir(&dir)
+        .args(["test", "--record"])
+        .arg(&trace_dir)
+        .arg("fake-test.mo")
+        .output()?;
+    assert_eq!(
+        rec_test.status.code(),
+        Some(1),
+        "mo test --record unexpected exit: {}",
+        String::from_utf8_lossy(&rec_test.stderr)
+    );
+    let fake_trace = std::fs::read_dir(&trace_dir)?
+        .next()
+        .ok_or("missing fake trace file")??
+        .path();
+    let rep_fake = Command::new(mo_bin())
+        .current_dir(&dir)
+        .args(["replay", "--json"])
+        .arg(&fake_trace)
+        .output()?;
+    assert!(
+        rep_fake.status.success(),
+        "mo replay fake failed: {}",
+        String::from_utf8_lossy(&rep_fake.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&rep_fake.stdout).contains("\"verdict\": \"reproduced\"")
+            || String::from_utf8_lossy(&rep_fake.stdout).contains("\"verdict\":\"reproduced\"")
+    );
+    let rew_fake = Command::new(mo_bin())
+        .current_dir(&dir)
+        .arg("rewind")
+        .arg(&fake_trace)
+        .arg("--json")
+        .output()?;
+    assert!(
+        rew_fake.status.success(),
+        "mo rewind fake failed: {}",
+        String::from_utf8_lossy(&rew_fake.stderr)
+    );
+    assert!(String::from_utf8_lossy(&rew_fake.stdout).contains("\"kind\":\"test-failure\""));
+
+    let real_mo = dir.join("real-rec.mo");
+    std::fs::write(
+        &real_mo,
+        r##"module RealRec
+use HttpServer
+
+fn handle_one(ex: HttpServer.Exchange) : Unit
+  reader = ex.body_reader or return Unit
+  case HttpServer.read_all_chunks(reader, 2.seconds)
+    Error(HttpServer.BodyTooLarge(limit: lim)):
+      HttpServer.respond(ex, HttpServer.text(413, "real-limit=#{lim}")) or return Unit
+    Error(_): return Unit
+    Ok(_):
+      req = HttpServer.request(ex) or return Unit
+      HttpServer.respond(ex, HttpServer.text(200, "real:#{req.path}")) or return Unit
+  end
+end
+
+fn main(console: Console, clock: Clock, http: HttpServer, procs: Processes)
+  cfg = HttpServer.with_max_body(HttpServer.config("127.0.0.1", 0), 16)
+  listener = HttpServer.listen(http, cfg) or stop "listen"
+  port = listener.port
+  console.print("PORT=#{port}")
+  console.flush
+  case listener.accept_spawn(procs, 20.milliseconds, fn(_ex)
+    Unit
+  end)
+    Error(HttpServer.TimedOut): Unit
+    else: stop "expected TimedOut"
+  end
+  c1 = listener.accept_spawn(procs, 5.seconds, handle_one) or stop "accept1"
+  while procs.alive?(c1)
+    clock.sleep(5.milliseconds)
+  end
+  c2 = listener.accept_spawn(procs, 5.seconds, handle_one) or stop "accept2"
+  while procs.alive?(c2)
+    clock.sleep(5.milliseconds)
+  end
+  listener.close
+end
+"##,
+    )?;
+    let mut rec_real = Command::new(mo_bin())
+        .current_dir(&dir)
+        .args(["run", "--record", "real.motrace", "real-rec.mo"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut rec_stdout = BufReader::new(rec_real.stdout.take().ok_or("stdout")?);
+    let real_port = wait_for_port(&mut rec_real, &mut rec_stdout)?;
+    std::thread::sleep(Duration::from_millis(50));
+    {
+        let mut sock = TcpStream::connect(("127.0.0.1", real_port))?;
+        sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+        sock.write_all(
+            b"POST /big-stream HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n14\r\n01234567890123456789\r\n0\r\n\r\n",
+        )?;
+        let (st, _, body) = read_http_response(&mut sock)?;
+        assert_eq!(st, 413);
+        assert_eq!(String::from_utf8(body)?, "real-limit=16");
+    }
+    {
+        let mut sock = TcpStream::connect(("127.0.0.1", real_port))?;
+        sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+        sock.write_all(
+            b"GET /live-trace HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )?;
+        let (st, _, body) = read_http_response(&mut sock)?;
+        assert_eq!(st, 200);
+        assert_eq!(String::from_utf8(body)?, "real:/live-trace");
+    }
+    let rec_status = rec_real.wait()?;
+    assert!(rec_status.success());
+
+    let rep_real = Command::new(mo_bin())
+        .current_dir(&dir)
+        .args(["replay", "--json", "real.motrace"])
+        .output()?;
+    assert!(
+        rep_real.status.success(),
+        "mo replay real failed: {}",
+        String::from_utf8_lossy(&rep_real.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&rep_real.stdout).contains("\"verdict\": \"reproduced\"")
+            || String::from_utf8_lossy(&rep_real.stdout).contains("\"verdict\":\"reproduced\"")
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
@@ -531,6 +792,14 @@ end
 
     let mut child_stdout = BufReader::new(child.stdout.take().ok_or("stdout")?);
     let port = wait_for_port(&mut child, &mut child_stdout)?;
+
+    {
+        let eof_probe = TcpStream::connect(("127.0.0.1", port))?;
+        drop(eof_probe);
+        let mut plain_probe = TcpStream::connect(("127.0.0.1", port))?;
+        let _ = plain_probe.write_all(b"GET /plain HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        drop(plain_probe);
+    }
 
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let client_cfg = ClientConfig::builder_with_provider(provider)

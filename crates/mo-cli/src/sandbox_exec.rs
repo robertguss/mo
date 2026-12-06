@@ -103,6 +103,9 @@ fn check_sandbox_manifest(
             Capability::Env => {
                 return Err("Env capability is forbidden in mo run --sandbox".to_string());
             }
+            Capability::HttpServer => {
+                return Err("HttpServer capability is forbidden in mo run --sandbox".to_string());
+            }
             Capability::Files if read_only => {
                 return Err(
                     "Files capability is forbidden in --read-only mode; use ReadFiles".to_string(),

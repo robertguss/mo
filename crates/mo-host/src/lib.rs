@@ -297,6 +297,7 @@ pub struct HostContext {
     trace_mode: Option<TraceMode>,
     task_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     on_http_bind: Option<http_server::HttpBindHook>,
+    http_allowed_binds: Option<Vec<http_server::BindRule>>,
     http_listener_pool: Option<std::sync::Arc<http_server::HttpListenerPool>>,
     http_drain: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     chaos: Option<chaos::ChaosController>,
@@ -336,6 +337,7 @@ impl HostContext {
             chaos: None,
             task_cancel: None,
             on_http_bind: None,
+            http_allowed_binds: None,
             http_listener_pool: None,
             http_drain: None,
             fake_clocks: Vec::new(),
@@ -422,6 +424,7 @@ impl HostContext {
             chaos: None,
             task_cancel: None,
             on_http_bind: None,
+            http_allowed_binds: None,
             http_listener_pool: None,
             http_drain: None,
             fake_clocks: Vec::new(),
@@ -528,6 +531,10 @@ impl HostContext {
         Ok(())
     }
 
+    pub fn set_http_allowed_binds(&mut self, rules: Vec<http_server::BindRule>) {
+        self.http_allowed_binds = Some(rules);
+    }
+
     #[cfg(unix)]
     pub fn set_state_dir(&mut self, state_dir: &Path) -> Result<(), String> {
         self.state_fd = Some(real_files::open_root_dir(state_dir)?);
@@ -612,7 +619,10 @@ impl HostContext {
         if self.read_only_sandbox
             && matches!(
                 cap,
-                Capability::Files | Capability::Sqlite | Capability::Command
+                Capability::Files
+                    | Capability::Sqlite
+                    | Capability::Command
+                    | Capability::HttpServer
             )
         {
             return Err(HostError::UnimplementedCapability(cap));
@@ -673,11 +683,14 @@ impl HostContext {
             Capability::HttpServer => http_server::make_real_http_server(
                 heap,
                 ty,
-                &self.open_http_listeners,
-                &self.open_http_connections,
-                self.on_http_bind.clone(),
-                self.http_listener_pool.clone(),
-                self.http_drain.clone(),
+                http_server::RealHttpServerInit {
+                    allowed_binds: self.http_allowed_binds.clone(),
+                    listeners: &self.open_http_listeners,
+                    connections: &self.open_http_connections,
+                    on_bind: self.on_http_bind.clone(),
+                    listener_pool: self.http_listener_pool.clone(),
+                    drain: self.http_drain.clone(),
+                },
             ),
             other => Err(HostError::UnimplementedCapability(other)),
         }
@@ -751,6 +764,9 @@ impl HostContext {
         args: &[Value],
         arg_types: &[u32],
     ) -> Result<Value, HostError> {
+        if http_server::is_fake_http_host_op(op, args) {
+            return self.dispatch(heap, types, op, result_ty, args);
+        }
         let mode = self.trace_mode.clone();
         if let Some(TraceMode::Replay(player)) = &mode {
             return player.replay_host_call(heap, types, op, result_ty);

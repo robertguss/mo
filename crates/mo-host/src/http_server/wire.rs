@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -16,6 +18,9 @@ use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use crate::HandleCounter;
 use crate::websocket::{self, BINARY, PING, PONG, Step, TEXT, WebSocketFramer};
 
+use super::poller::ActivePollCounter;
+#[cfg(unix)]
+use super::poller::HttpPollSpec;
 use super::{HttpServerErr, ParsedRequest, WsMsg};
 
 const TLS_RECORD_BUF_LIMIT: usize = 64 << 10;
@@ -73,10 +78,39 @@ pub(crate) fn parse_tls_config(
     Ok(Arc::new(config))
 }
 
+fn split_sse_lines(data: &str) -> Vec<&str> {
+    let bytes = data.as_bytes();
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            lines.push(&data[start..i]);
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            start = i;
+        } else if bytes[i] == b'\n' {
+            lines.push(&data[start..i]);
+            i += 1;
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    lines.push(&data[start..]);
+    lines
+}
+
 pub(crate) fn format_sse_event(event: Option<&str>, id: Option<&str>, data: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() + 32);
     if let Some(ev) = event {
-        let clean: String = ev.chars().filter(|&c| c != '\r' && c != '\n').collect();
+        let clean: String = ev
+            .chars()
+            .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+            .collect();
         if !clean.is_empty() {
             out.extend_from_slice(b"event: ");
             out.extend_from_slice(clean.as_bytes());
@@ -97,15 +131,39 @@ pub(crate) fn format_sse_event(event: Option<&str>, id: Option<&str>, data: &str
     if data.is_empty() {
         out.extend_from_slice(b"data:\n");
     } else {
-        for line in data.split('\n') {
-            let trimmed = line.strip_suffix('\r').unwrap_or(line);
+        for line in split_sse_lines(data) {
             out.extend_from_slice(b"data: ");
-            out.extend_from_slice(trimmed.as_bytes());
+            out.extend_from_slice(line.as_bytes());
             out.push(b'\n');
         }
     }
     out.push(b'\n');
     out
+}
+
+pub(crate) fn is_valid_tchar(b: u8) -> bool {
+    matches!(
+        b,
+        b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_'
+            | b'`' | b'|' | b'~' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z'
+    )
+}
+
+fn is_valid_header_value_byte(b: u8) -> bool {
+    b == b'\t' || (0x20..=0x7e).contains(&b) || b >= 0x80
+}
+
+fn trim_ows(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    let mut end = bytes.len();
+    while start < end && (bytes[start] == b' ' || bytes[start] == b'\t') {
+        start += 1;
+    }
+    while end > start && (bytes[end - 1] == b' ' || bytes[end - 1] == b'\t') {
+        end -= 1;
+    }
+    &s[start..end]
 }
 
 pub(crate) fn validate_outgoing_headers(headers: &[(String, String)]) -> Result<(), HttpServerErr> {
@@ -115,16 +173,12 @@ pub(crate) fn validate_outgoing_headers(headers: &[(String, String)]) -> Result<
         ));
     }
     for (name, value) in headers {
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|b| b > 0x20 && b < 0x7f && b != b':' && b != b'\r' && b != b'\n')
-        {
+        if name.is_empty() || !name.bytes().all(is_valid_tchar) {
             return Err(HttpServerErr::ProtocolError(format!(
                 "invalid response header name: {name}"
             )));
         }
-        if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        if !value.bytes().all(is_valid_header_value_byte) {
             return Err(HttpServerErr::ProtocolError(format!(
                 "invalid response header value for {name}"
             )));
@@ -134,7 +188,7 @@ pub(crate) fn validate_outgoing_headers(headers: &[(String, String)]) -> Result<
 }
 
 pub(crate) fn validate_status(status: i64) -> Result<u16, HttpServerErr> {
-    if !(100..=599).contains(&status) {
+    if !(200..=599).contains(&status) {
         return Err(HttpServerErr::ProtocolError(format!(
             "invalid HTTP status code: {status}"
         )));
@@ -144,8 +198,6 @@ pub(crate) fn validate_status(status: i64) -> Result<u16, HttpServerErr> {
 
 fn status_reason(status: u16) -> &'static str {
     match status {
-        100 => "Continue",
-        101 => "Switching Protocols",
         200 => "OK",
         201 => "Created",
         202 => "Accepted",
@@ -168,6 +220,7 @@ fn status_reason(status: u16) -> &'static str {
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
         422 => "Unprocessable Entity",
+        426 => "Upgrade Required",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
         501 => "Not Implemented",
@@ -211,7 +264,10 @@ fn hex_nibble(b: u8) -> Option<u8> {
 }
 
 fn parse_request_target(target: &str) -> Result<(String, Vec<(String, String)>), HttpServerErr> {
-    if target.is_empty() || (!target.starts_with('/') && target != "*") {
+    if target.is_empty()
+        || (!target.starts_with('/') && target != "*")
+        || !target.bytes().all(|b| (0x21..=0x7e).contains(&b))
+    {
         return Err(HttpServerErr::ProtocolError(
             "invalid request target".to_string(),
         ));
@@ -240,14 +296,29 @@ fn parse_request_target(target: &str) -> Result<(String, Vec<(String, String)>),
 
 pub(crate) enum ConnStream {
     Plain(TcpStream),
+    PendingTls {
+        stream: TcpStream,
+        cfg: Arc<ServerConfig>,
+    },
     Tls(Box<StreamOwned<ServerConnection, TcpStream>>),
 }
 
 impl ConnStream {
     fn tcp(&self) -> &TcpStream {
         match self {
-            Self::Plain(s) => s,
+            Self::Plain(s) | Self::PendingTls { stream: s, .. } => s,
             Self::Tls(t) => &t.sock,
+        }
+    }
+
+    fn is_pending_tls(&self) -> bool {
+        matches!(self, Self::PendingTls { .. })
+    }
+
+    fn has_buffered_tls_plaintext(&self) -> bool {
+        match self {
+            Self::Tls(t) => !t.conn.wants_read() || t.conn.wants_write(),
+            Self::Plain(_) | Self::PendingTls { .. } => false,
         }
     }
 
@@ -270,6 +341,7 @@ impl ConnStream {
     fn read_slice(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Plain(s) => s.read(buf),
+            Self::PendingTls { .. } => Err(io::Error::other("TLS handshake not completed")),
             Self::Tls(t) => t.read(buf),
         }
     }
@@ -277,6 +349,7 @@ impl ConnStream {
     fn write_all_stream(&mut self, bytes: &[u8]) -> io::Result<()> {
         match self {
             Self::Plain(s) => s.write_all(bytes),
+            Self::PendingTls { .. } => Err(io::Error::other("TLS handshake not completed")),
             Self::Tls(t) => t.write_all(bytes),
         }
     }
@@ -284,6 +357,7 @@ impl ConnStream {
     fn flush_stream(&mut self) -> io::Result<()> {
         match self {
             Self::Plain(s) => s.flush(),
+            Self::PendingTls { .. } => Err(io::Error::other("TLS handshake not completed")),
             Self::Tls(t) => t.flush(),
         }
     }
@@ -308,6 +382,13 @@ impl HttpListenerPool {
             .clear();
     }
 
+    pub fn retain_ports(&self, active_ports: &[u16]) {
+        self.listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(_, port), _| active_ports.contains(port));
+    }
+
     pub(crate) fn get_or_bind(
         &self,
         host: &str,
@@ -317,8 +398,9 @@ impl HttpListenerPool {
             .listeners
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let key_host = host.to_ascii_lowercase();
         if port != 0
-            && let Some(existing) = guard.get(&(host.to_owned(), port))
+            && let Some(existing) = guard.get(&(key_host.clone(), port))
             && let Ok(cloned) = existing.try_clone()
         {
             return Ok((cloned, port));
@@ -338,7 +420,7 @@ impl HttpListenerPool {
             .map_err(|e| HttpServerErr::IoError(e.to_string()))?
             .port();
         if let Ok(saved) = listener.try_clone() {
-            guard.insert((host.to_owned(), bound_port), saved);
+            guard.insert((key_host, bound_port), saved);
         }
         Ok((listener, bound_port))
     }
@@ -350,16 +432,22 @@ impl Default for HttpListenerPool {
     }
 }
 
+struct OpenListener {
+    tcp: TcpListener,
+    _guard: OwnedHandleGuard,
+}
+
 pub(crate) struct RealListenerInner {
-    listener: Mutex<TcpListener>,
+    open: Mutex<Option<OpenListener>>,
     port: u16,
     tls: Option<Arc<ServerConfig>>,
     max_body_bytes: usize,
     idle_timeout_ms: u64,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
     drain: Option<Arc<AtomicBool>>,
     connections: Arc<HandleCounter>,
-    _listener_guard: OwnedHandleGuard,
+    active_polls: ActivePollCounter,
+    poller_waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl RealListenerInner {
@@ -400,15 +488,19 @@ impl RealListenerInner {
             (listener, bound_port)
         };
         Ok(Self {
-            listener: Mutex::new(listener),
+            open: Mutex::new(Some(OpenListener {
+                tcp: listener,
+                _guard: listener_guard,
+            })),
             port: bound_port,
             tls,
             max_body_bytes,
             idle_timeout_ms,
-            closed: AtomicBool::new(false),
+            closed: Arc::new(AtomicBool::new(false)),
             drain,
             connections,
-            _listener_guard: listener_guard,
+            active_polls: ActivePollCounter::default(),
+            poller_waker: Mutex::new(None),
         })
     }
 
@@ -418,14 +510,64 @@ impl RealListenerInner {
 
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        let dropped = self
+            .open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(dropped);
+        let waker = self
+            .poller_waker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(wake) = waker {
+            wake();
+        }
+        self.active_polls.wait_zero(Duration::from_millis(50));
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn poll_wait_spec(
+        &self,
+        deadline: Instant,
+        cancel: &Arc<AtomicBool>,
+        waker: &Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<HttpPollSpec> {
+        if self.closed.load(Ordering::Acquire)
+            || cancel.load(Ordering::Acquire)
+            || self
+                .drain
+                .as_ref()
+                .is_some_and(|d| d.load(Ordering::Acquire))
+        {
+            return None;
+        }
+        let guard = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        let open = guard.as_ref()?;
+        *self
+            .poller_waker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(waker));
+        let active = self.active_polls.acquire();
+        let Ok(cloned) = open.tcp.try_clone() else {
+            return None;
+        };
+        Some(HttpPollSpec {
+            fd: OwnedFd::from(cloned),
+            deadline,
+            cancel: Arc::clone(cancel),
+            drain: self.drain.clone(),
+            closed: Some(Arc::clone(&self.closed)),
+            _active: Some(active),
+        })
     }
 
     pub(crate) fn accept_one(
         &self,
-        timeout: Duration,
+        deadline: Instant,
         cancel: &AtomicBool,
     ) -> Result<RealExchangeInner, HttpServerErr> {
-        let deadline = Instant::now() + timeout;
         loop {
             if self.closed.load(Ordering::Acquire)
                 || cancel.load(Ordering::Acquire)
@@ -437,11 +579,11 @@ impl RealListenerInner {
                 return Err(HttpServerErr::ConnectionClosed);
             }
             let accepted = {
-                let guard = self
-                    .listener
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.accept()
+                let guard = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+                let Some(open) = guard.as_ref() else {
+                    return Err(HttpServerErr::ConnectionClosed);
+                };
+                open.tcp.accept()
             };
             match accepted {
                 Ok((stream, peer)) => {
@@ -455,7 +597,10 @@ impl RealListenerInner {
                     let _ = stream.set_nonblocking(false);
                     let _ = stream.set_nodelay(true);
                     let conn_stream = match &self.tls {
-                        Some(cfg) => handshake_tls(stream, cfg, cancel)?,
+                        Some(cfg) => ConnStream::PendingTls {
+                            stream,
+                            cfg: Arc::clone(cfg),
+                        },
                         None => ConnStream::Plain(stream),
                     };
                     return Ok(RealExchangeInner::new(
@@ -484,12 +629,12 @@ impl RealListenerInner {
 fn handshake_tls(
     mut stream: TcpStream,
     cfg: &Arc<ServerConfig>,
+    deadline: Instant,
     cancel: &AtomicBool,
 ) -> Result<ConnStream, HttpServerErr> {
     let mut conn = ServerConnection::new(Arc::clone(cfg))
         .map_err(|e| HttpServerErr::InvalidTls(e.to_string()))?;
     conn.set_buffer_limit(Some(TLS_RECORD_BUF_LIMIT));
-    let deadline = Instant::now() + Duration::from_millis(MO_LIMIT_HTTP_SERVER_TLS_HANDSHAKE_MS);
     loop {
         if cancel.load(Ordering::Acquire) {
             return Err(HttpServerErr::ConnectionClosed);
@@ -513,7 +658,13 @@ fn handshake_tls(
                 }
             }
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
-            Err(e) if e.kind() == ErrorKind::UnexpectedEof => {
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
+                ) =>
+            {
                 return Err(HttpServerErr::ConnectionClosed);
             }
             Err(e) => return Err(HttpServerErr::InvalidTls(e.to_string())),
@@ -528,6 +679,7 @@ struct ParsedHead {
     path: String,
     query: Vec<(String, String)>,
     headers: Vec<(String, String)>,
+    is_http_1_1: bool,
     keep_alive: bool,
     framing: BodyFraming,
     expect_continue: bool,
@@ -544,7 +696,7 @@ enum ChunkedState {
     SizeLine,
     Data { remaining: usize },
     DataCrLf,
-    Trailers,
+    Trailers { count: u64, bytes: usize },
     Done,
 }
 
@@ -561,13 +713,16 @@ enum ExchangePhase {
         head: ParsedHead,
         head_delivered: bool,
         reader: BodyReadMode,
+        streamed_bytes: usize,
     },
     AwaitingResponse {
         head: ParsedHead,
+        head_delivered: bool,
         buffered_body: Vec<u8>,
     },
     StreamingResponse {
         keep_alive: bool,
+        suppress_body: bool,
     },
     Upgraded,
     Closed,
@@ -583,7 +738,7 @@ pub(crate) struct RealExchangeInner {
     requests_served: u32,
     phase: ExchangePhase,
     drain: Option<Arc<AtomicBool>>,
-    _conn_guard: OwnedHandleGuard,
+    conn_guard: Option<OwnedHandleGuard>,
 }
 
 impl RealExchangeInner {
@@ -605,7 +760,95 @@ impl RealExchangeInner {
             requests_served: 0,
             phase: ExchangePhase::Ready,
             drain,
-            _conn_guard: conn_guard,
+            conn_guard: Some(conn_guard),
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn poll_head_spec(
+        &self,
+        started_at: Instant,
+        cancel: &Arc<AtomicBool>,
+    ) -> Option<HttpPollSpec> {
+        if !matches!(self.phase, ExchangePhase::Ready) || self.pos < self.buf.len() {
+            return None;
+        }
+        let stream = self.stream.as_ref()?;
+        if stream.has_buffered_tls_plaintext() {
+            return None;
+        }
+        let timeout_ms = if self.requests_served > 0 {
+            self.idle_timeout_ms
+        } else if stream.is_pending_tls() {
+            MO_LIMIT_HTTP_SERVER_TLS_HANDSHAKE_MS
+        } else {
+            MO_LIMIT_HTTP_SERVER_HEADER_TIMEOUT_MS
+        };
+        let cloned = stream.tcp().try_clone().ok()?;
+        Some(HttpPollSpec {
+            fd: OwnedFd::from(cloned),
+            deadline: started_at + Duration::from_millis(timeout_ms),
+            cancel: Arc::clone(cancel),
+            drain: (self.requests_served > 0)
+                .then(|| self.drain.clone())
+                .flatten(),
+            closed: None,
+            _active: None,
+        })
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn poll_body_spec(
+        &self,
+        deadline: Instant,
+        cancel: &Arc<AtomicBool>,
+    ) -> Option<HttpPollSpec> {
+        let ExchangePhase::ReadingBody { reader, .. } = &self.phase else {
+            return None;
+        };
+        if matches!(reader, BodyReadMode::Eof | BodyReadMode::Buffered { .. })
+            || self.pos < self.buf.len()
+        {
+            return None;
+        }
+        let stream = self.stream.as_ref()?;
+        if stream.has_buffered_tls_plaintext() {
+            return None;
+        }
+        let cloned = stream.tcp().try_clone().ok()?;
+        Some(HttpPollSpec {
+            fd: OwnedFd::from(cloned),
+            deadline,
+            cancel: Arc::clone(cancel),
+            drain: None,
+            closed: None,
+            _active: None,
+        })
+    }
+
+    fn ensure_tls_ready(
+        &mut self,
+        started_at: Instant,
+        cancel: &AtomicBool,
+    ) -> Result<(), HttpServerErr> {
+        let is_pending = self.stream.as_ref().is_some_and(ConnStream::is_pending_tls);
+        if !is_pending {
+            return Ok(());
+        }
+        let Some(ConnStream::PendingTls { stream, cfg }) = self.stream.take() else {
+            self.phase = ExchangePhase::Closed;
+            return Err(HttpServerErr::ConnectionClosed);
+        };
+        let deadline = started_at + Duration::from_millis(MO_LIMIT_HTTP_SERVER_TLS_HANDSHAKE_MS);
+        match handshake_tls(stream, &cfg, deadline, cancel) {
+            Ok(tls_stream) => {
+                self.stream = Some(tls_stream);
+                Ok(())
+            }
+            Err(err) => {
+                self.phase = ExchangePhase::Closed;
+                Err(err)
+            }
         }
     }
 
@@ -618,6 +861,17 @@ impl RealExchangeInner {
             }
             self.pos = 0;
         }
+    }
+
+    fn reject_bad_request_and_close(&mut self) {
+        if let Some(stream) = self.stream.as_mut() {
+            stream.set_write_timeout(Some(Duration::from_secs(2)));
+            let _ = stream.write_all_stream(
+                b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            );
+            let _ = stream.flush_stream();
+        }
+        self.close_stream();
     }
 
     fn read_more(
@@ -678,21 +932,39 @@ impl RealExchangeInner {
         }
     }
 
-    fn parse_next_head(&mut self, cancel: &AtomicBool) -> Result<ParsedHead, HttpServerErr> {
+    fn parse_next_head(
+        &mut self,
+        started_at: Instant,
+        cancel: &AtomicBool,
+    ) -> Result<ParsedHead, HttpServerErr> {
+        self.ensure_tls_ready(started_at, cancel)?;
         self.compact_buf();
         let is_subsequent = self.requests_served > 0;
-        let idle_deadline = Instant::now() + Duration::from_millis(self.idle_timeout_ms);
-        let mut header_deadline: Option<Instant> = None;
+        let idle_deadline = started_at + Duration::from_millis(self.idle_timeout_ms);
+        let mut header_deadline: Option<Instant> = (!is_subsequent)
+            .then(|| started_at + Duration::from_millis(MO_LIMIT_HTTP_SERVER_HEADER_TIMEOUT_MS));
 
         loop {
             if let Some(end) = find_crlf_crlf(&self.buf[self.pos..]) {
+                if end > MO_LIMIT_HTTP_SERVER_HEADER_BYTES as usize {
+                    self.reject_bad_request_and_close();
+                    return Err(HttpServerErr::ProtocolError(
+                        "HTTP request headers exceed limit".to_string(),
+                    ));
+                }
                 let raw = self.buf[self.pos..self.pos + end].to_vec();
                 self.pos += end + 4;
-                return decode_head(&raw, self.requests_served);
+                match decode_head(&raw, self.requests_served) {
+                    Ok(head) => return Ok(head),
+                    Err(err) => {
+                        self.reject_bad_request_and_close();
+                        return Err(err);
+                    }
+                }
             }
             if self.buf.len().saturating_sub(self.pos) > MO_LIMIT_HTTP_SERVER_HEADER_BYTES as usize
             {
-                self.close_stream();
+                self.reject_bad_request_and_close();
                 return Err(HttpServerErr::ProtocolError(
                     "HTTP request headers exceed limit".to_string(),
                 ));
@@ -705,10 +977,16 @@ impl RealExchangeInner {
                     Instant::now() + Duration::from_millis(MO_LIMIT_HTTP_SERVER_HEADER_TIMEOUT_MS)
                 })
             };
-            let n = self.read_more(deadline, cancel, waiting_idle)?;
-            if n == 0 {
-                self.close_stream();
-                return Err(HttpServerErr::ConnectionClosed);
+            match self.read_more(deadline, cancel, waiting_idle) {
+                Ok(0) => {
+                    self.close_stream();
+                    return Err(HttpServerErr::ConnectionClosed);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    self.close_stream();
+                    return Err(err);
+                }
             }
         }
     }
@@ -726,14 +1004,23 @@ impl RealExchangeInner {
         stream
             .write_all_stream(b"HTTP/1.1 100 Continue\r\n\r\n")
             .and_then(|()| stream.flush_stream())
-            .map_err(|_| HttpServerErr::ConnectionClosed)
+            .map_err(|_| {
+                self.close_stream();
+                HttpServerErr::ConnectionClosed
+            })
     }
 
     pub(crate) fn read_request(
         &mut self,
+        started_at: Instant,
         cancel: &AtomicBool,
     ) -> Result<ParsedRequest, HttpServerErr> {
         if let ExchangePhase::ReadingBody {
+            head,
+            head_delivered,
+            ..
+        }
+        | ExchangePhase::AwaitingResponse {
             head,
             head_delivered,
             ..
@@ -757,9 +1044,7 @@ impl RealExchangeInner {
         if !matches!(self.phase, ExchangePhase::Ready) {
             return Err(HttpServerErr::ConnectionClosed);
         }
-        let head = self.parse_next_head(cancel)?;
-        self.send_continue_if_needed(&head)?;
-
+        let head = self.parse_next_head(started_at, cancel)?;
         if let BodyFraming::ContentLength(len) = head.framing
             && len > self.max_body_bytes
         {
@@ -767,10 +1052,12 @@ impl RealExchangeInner {
             non_ka.keep_alive = false;
             self.phase = ExchangePhase::AwaitingResponse {
                 head: non_ka,
+                head_delivered: true,
                 buffered_body: Vec::new(),
             };
             return Err(HttpServerErr::BodyTooLarge(self.max_body_bytes as i64));
         }
+        self.send_continue_if_needed(&head)?;
 
         let mut reader = match head.framing {
             BodyFraming::Empty => BodyReadMode::Eof,
@@ -780,7 +1067,17 @@ impl RealExchangeInner {
         let deadline = Instant::now() + Duration::from_millis(self.idle_timeout_ms.max(15_000));
         let mut body = Vec::new();
         loop {
-            let chunk = self.read_from_mode(&mut reader, 65536, deadline, cancel)?;
+            let chunk = match self.read_from_mode(&mut reader, 65536, deadline, cancel) {
+                Ok(c) => c,
+                Err(HttpServerErr::ProtocolError(reason)) => {
+                    self.reject_bad_request_and_close();
+                    return Err(HttpServerErr::ProtocolError(reason));
+                }
+                Err(err) => {
+                    self.close_stream();
+                    return Err(err);
+                }
+            };
             match chunk {
                 Some(bytes) => {
                     if body.len().saturating_add(bytes.len()) > self.max_body_bytes {
@@ -788,6 +1085,7 @@ impl RealExchangeInner {
                         non_ka.keep_alive = false;
                         self.phase = ExchangePhase::AwaitingResponse {
                             head: non_ka,
+                            head_delivered: true,
                             buffered_body: Vec::new(),
                         };
                         return Err(HttpServerErr::BodyTooLarge(self.max_body_bytes as i64));
@@ -807,15 +1105,32 @@ impl RealExchangeInner {
         };
         self.phase = ExchangePhase::AwaitingResponse {
             head,
+            head_delivered: true,
             buffered_body: body,
         };
         Ok(result)
     }
 
-    pub(crate) fn open_body_reader(&mut self, cancel: &AtomicBool) -> Result<(), HttpServerErr> {
+    pub(crate) fn open_body_reader(
+        &mut self,
+        started_at: Instant,
+        cancel: &AtomicBool,
+    ) -> Result<(), HttpServerErr> {
         match &mut self.phase {
             ExchangePhase::Ready => {
-                let head = self.parse_next_head(cancel)?;
+                let head = self.parse_next_head(started_at, cancel)?;
+                if let BodyFraming::ContentLength(len) = head.framing
+                    && len > self.max_body_bytes
+                {
+                    let mut non_ka = head;
+                    non_ka.keep_alive = false;
+                    self.phase = ExchangePhase::AwaitingResponse {
+                        head: non_ka,
+                        head_delivered: false,
+                        buffered_body: Vec::new(),
+                    };
+                    return Err(HttpServerErr::BodyTooLarge(self.max_body_bytes as i64));
+                }
                 self.send_continue_if_needed(&head)?;
                 let reader = match head.framing {
                     BodyFraming::Empty => BodyReadMode::Eof,
@@ -826,6 +1141,7 @@ impl RealExchangeInner {
                     head,
                     head_delivered: false,
                     reader,
+                    streamed_bytes: 0,
                 };
                 Ok(())
             }
@@ -833,6 +1149,7 @@ impl RealExchangeInner {
                 let old = std::mem::replace(&mut self.phase, ExchangePhase::Closed);
                 if let ExchangePhase::AwaitingResponse {
                     head,
+                    head_delivered,
                     buffered_body,
                 } = old
                 {
@@ -846,8 +1163,9 @@ impl RealExchangeInner {
                     };
                     self.phase = ExchangePhase::ReadingBody {
                         head,
-                        head_delivered: true,
+                        head_delivered,
                         reader,
+                        streamed_bytes: 0,
                     };
                 }
                 Ok(())
@@ -863,16 +1181,16 @@ impl RealExchangeInner {
     pub(crate) fn next_body_chunk(
         &mut self,
         max_bytes: usize,
-        timeout: Duration,
+        deadline: Instant,
         cancel: &AtomicBool,
     ) -> Result<Option<Vec<u8>>, HttpServerErr> {
         let limit = max_bytes.clamp(1, MO_LIMIT_HTTP_SERVER_BODY_BYTES as usize);
-        let deadline = Instant::now() + timeout;
         let old = std::mem::replace(&mut self.phase, ExchangePhase::Closed);
         let ExchangePhase::ReadingBody {
             head,
             head_delivered,
             mut reader,
+            mut streamed_bytes,
         } = old
         else {
             self.phase = old;
@@ -881,16 +1199,29 @@ impl RealExchangeInner {
         let res = self.read_from_mode(&mut reader, limit, deadline, cancel);
         match res {
             Ok(Some(bytes)) => {
+                streamed_bytes = streamed_bytes.saturating_add(bytes.len());
+                if streamed_bytes > self.max_body_bytes {
+                    let mut non_ka = head;
+                    non_ka.keep_alive = false;
+                    self.phase = ExchangePhase::AwaitingResponse {
+                        head: non_ka,
+                        head_delivered,
+                        buffered_body: Vec::new(),
+                    };
+                    return Err(HttpServerErr::BodyTooLarge(self.max_body_bytes as i64));
+                }
                 self.phase = ExchangePhase::ReadingBody {
                     head,
                     head_delivered,
                     reader,
+                    streamed_bytes,
                 };
                 Ok(Some(bytes))
             }
             Ok(None) => {
                 self.phase = ExchangePhase::AwaitingResponse {
                     head,
+                    head_delivered,
                     buffered_body: Vec::new(),
                 };
                 Ok(None)
@@ -901,6 +1232,7 @@ impl RealExchangeInner {
                         head,
                         head_delivered,
                         reader,
+                        streamed_bytes,
                     };
                 } else {
                     self.close_stream();
@@ -970,6 +1302,11 @@ impl RealExchangeInner {
     ) -> Result<Vec<u8>, HttpServerErr> {
         loop {
             if let Some(rel) = find_crlf(&self.buf[self.pos..]) {
+                if rel > MAX_CHUNK_LINE_BYTES {
+                    return Err(HttpServerErr::ProtocolError(
+                        "chunk header line too long".to_string(),
+                    ));
+                }
                 let line = self.buf[self.pos..self.pos + rel].to_vec();
                 self.pos += rel + 2;
                 return Ok(line);
@@ -999,13 +1336,21 @@ impl RealExchangeInner {
                 ChunkedState::Done => return Ok(None),
                 ChunkedState::SizeLine => {
                     let line = self.read_line_crlf(deadline, cancel)?;
+                    if line.contains(&b'\r') || line.contains(&b'\n') || line.contains(&0) {
+                        return Err(HttpServerErr::ProtocolError(
+                            "invalid chunk size line".to_string(),
+                        ));
+                    }
                     let line_str = std::str::from_utf8(&line)
                         .map_err(|_| HttpServerErr::ProtocolError("non-UTF8 chunk size".into()))?;
-                    let hex_part = line_str.split(';').next().unwrap_or("").trim();
+                    let hex_part = trim_ows(line_str.split(';').next().unwrap_or(""));
+                    if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err(HttpServerErr::ProtocolError("invalid chunk size".into()));
+                    }
                     let size = usize::from_str_radix(hex_part, 16)
                         .map_err(|_| HttpServerErr::ProtocolError("invalid chunk size".into()))?;
                     if size == 0 {
-                        *state = ChunkedState::Trailers;
+                        *state = ChunkedState::Trailers { count: 0, bytes: 0 };
                     } else {
                         *state = ChunkedState::Data { remaining: size };
                     }
@@ -1037,11 +1382,36 @@ impl RealExchangeInner {
                     }
                     *state = ChunkedState::SizeLine;
                 }
-                ChunkedState::Trailers => {
+                ChunkedState::Trailers { count, bytes } => {
                     let line = self.read_line_crlf(deadline, cancel)?;
                     if line.is_empty() {
                         *state = ChunkedState::Done;
                         return Ok(None);
+                    }
+                    *count += 1;
+                    *bytes = bytes.saturating_add(line.len() + 2);
+                    if *count > MO_LIMIT_HTTP_SERVER_HEADERS
+                        || *bytes > MO_LIMIT_HTTP_SERVER_HEADER_BYTES as usize
+                    {
+                        return Err(HttpServerErr::ProtocolError(
+                            "chunked trailers exceed limit".to_string(),
+                        ));
+                    }
+                    let line_str = std::str::from_utf8(&line).map_err(|_| {
+                        HttpServerErr::ProtocolError("non-UTF8 chunk trailer".to_string())
+                    })?;
+                    let Some((name, val)) = line_str.split_once(':') else {
+                        return Err(HttpServerErr::ProtocolError(
+                            "malformed chunk trailer".to_string(),
+                        ));
+                    };
+                    if name.is_empty()
+                        || !name.bytes().all(is_valid_tchar)
+                        || !val.bytes().all(is_valid_header_value_byte)
+                    {
+                        return Err(HttpServerErr::ProtocolError(
+                            "invalid chunk trailer".to_string(),
+                        ));
                     }
                 }
             }
@@ -1094,13 +1464,20 @@ impl RealExchangeInner {
             && !header_requests_close(headers);
 
         let no_body = code == 204 || code == 304 || head.method == "HEAD";
+        let mut explicit_cl: Option<usize> = None;
         let mut wire = Vec::with_capacity(256 + if no_body { 0 } else { body.len() });
         wire.extend_from_slice(format!("HTTP/1.1 {code} {}\r\n", status_reason(code)).as_bytes());
         for (k, v) in headers {
-            if k.eq_ignore_ascii_case("content-length")
-                || k.eq_ignore_ascii_case("transfer-encoding")
-                || k.eq_ignore_ascii_case("connection")
-            {
+            if k.eq_ignore_ascii_case("content-length") {
+                let trimmed = trim_ows(v);
+                if trimmed.bytes().all(|b| b.is_ascii_digit())
+                    && let Ok(n) = trimmed.parse::<usize>()
+                {
+                    explicit_cl = Some(n);
+                }
+                continue;
+            }
+            if k.eq_ignore_ascii_case("transfer-encoding") || k.eq_ignore_ascii_case("connection") {
                 continue;
             }
             wire.extend_from_slice(k.as_bytes());
@@ -1109,7 +1486,12 @@ impl RealExchangeInner {
             wire.extend_from_slice(b"\r\n");
         }
         if code != 204 && code != 304 {
-            wire.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+            let cl_val = if head.method == "HEAD" && body.is_empty() {
+                explicit_cl.unwrap_or(0)
+            } else {
+                body.len()
+            };
+            wire.extend_from_slice(format!("Content-Length: {cl_val}\r\n").as_bytes());
         }
         wire.extend_from_slice(if can_keep_alive {
             b"Connection: keep-alive\r\n\r\n"
@@ -1141,6 +1523,7 @@ impl RealExchangeInner {
         let can_keep_alive = head.keep_alive
             && u64::from(self.requests_served + 1) < MO_LIMIT_HTTP_SERVER_KEEPALIVE_REQUESTS
             && !header_requests_close(headers);
+        let suppress_body = code == 204 || code == 304 || head.method == "HEAD";
 
         let mut wire = Vec::with_capacity(256);
         wire.extend_from_slice(format!("HTTP/1.1 {code} {}\r\n", status_reason(code)).as_bytes());
@@ -1156,7 +1539,9 @@ impl RealExchangeInner {
             wire.extend_from_slice(v.as_bytes());
             wire.extend_from_slice(b"\r\n");
         }
-        wire.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+        if !suppress_body {
+            wire.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+        }
         wire.extend_from_slice(if can_keep_alive {
             b"Connection: keep-alive\r\n\r\n"
         } else {
@@ -1165,15 +1550,16 @@ impl RealExchangeInner {
         self.write_and_flush(&wire)?;
         self.phase = ExchangePhase::StreamingResponse {
             keep_alive: can_keep_alive,
+            suppress_body,
         };
         Ok(())
     }
 
     pub(crate) fn write_stream_chunk(&mut self, data: &[u8]) -> Result<(), HttpServerErr> {
-        if !matches!(self.phase, ExchangePhase::StreamingResponse { .. }) {
+        let ExchangePhase::StreamingResponse { suppress_body, .. } = self.phase else {
             return Err(HttpServerErr::ConnectionClosed);
-        }
-        if data.is_empty() {
+        };
+        if suppress_body || data.is_empty() {
             return Ok(());
         }
         let mut wire = Vec::with_capacity(data.len() + 24);
@@ -1184,10 +1570,16 @@ impl RealExchangeInner {
     }
 
     pub(crate) fn finish_stream(&mut self) -> Result<(), HttpServerErr> {
-        let ExchangePhase::StreamingResponse { keep_alive } = self.phase else {
+        let ExchangePhase::StreamingResponse {
+            keep_alive,
+            suppress_body,
+        } = self.phase
+        else {
             return Err(HttpServerErr::ConnectionClosed);
         };
-        self.write_and_flush(b"0\r\n\r\n")?;
+        if !suppress_body {
+            self.write_and_flush(b"0\r\n\r\n")?;
+        }
         self.requests_served += 1;
         if keep_alive {
             self.phase = ExchangePhase::Ready;
@@ -1243,9 +1635,18 @@ impl RealExchangeInner {
 
     pub(crate) fn upgrade_ws(&mut self) -> Result<RealWsInner, HttpServerErr> {
         let head = self.take_awaiting_head()?;
-        let Some(accept) = websocket::accept_key(&head.method, &head.headers) else {
+        let valid_upgrade = head.is_http_1_1
+            && matches!(head.framing, BodyFraming::Empty)
+            && self.pos == self.buf.len();
+        let accept = valid_upgrade
+            .then(|| websocket::accept_key(&head.method, &head.headers))
+            .flatten();
+        let Some(accept) = accept else {
+            let mut non_ka = head;
+            non_ka.keep_alive = false;
             self.phase = ExchangePhase::AwaitingResponse {
-                head,
+                head: non_ka,
+                head_delivered: true,
                 buffered_body: Vec::new(),
             };
             return Err(HttpServerErr::ProtocolError(
@@ -1262,10 +1663,9 @@ impl RealExchangeInner {
         let Some(stream) = self.stream.take() else {
             return Err(HttpServerErr::ConnectionClosed);
         };
-        let conn_guard = OwnedHandleGuard {
-            counter: Arc::clone(&self._conn_guard.counter),
+        let Some(conn_guard) = self.conn_guard.take() else {
+            return Err(HttpServerErr::ConnectionClosed);
         };
-        let _ = conn_guard.counter.0.fetch_add(1, Ordering::Relaxed);
         Ok(RealWsInner {
             stream: Some(stream),
             buf: leftover,
@@ -1317,15 +1717,38 @@ pub(crate) struct RealWsInner {
 }
 
 impl RealWsInner {
+    #[cfg(unix)]
+    pub(crate) fn poll_receive_spec(
+        &self,
+        deadline: Instant,
+        cancel: &Arc<AtomicBool>,
+    ) -> Option<HttpPollSpec> {
+        if self.closed || !self.buf.is_empty() {
+            return None;
+        }
+        let stream = self.stream.as_ref()?;
+        if stream.has_buffered_tls_plaintext() {
+            return None;
+        }
+        let cloned = stream.tcp().try_clone().ok()?;
+        Some(HttpPollSpec {
+            fd: OwnedFd::from(cloned),
+            deadline,
+            cancel: Arc::clone(cancel),
+            drain: None,
+            closed: None,
+            _active: None,
+        })
+    }
+
     pub(crate) fn receive(
         &mut self,
-        timeout: Duration,
+        deadline: Instant,
         cancel: &AtomicBool,
     ) -> Result<WsMsg, HttpServerErr> {
         if self.closed {
             return Err(HttpServerErr::ConnectionClosed);
         }
-        let deadline = Instant::now() + timeout;
         loop {
             if let Some(step) = self.framer.step(&mut self.buf) {
                 match step {
@@ -1477,21 +1900,32 @@ fn find_crlf(buf: &[u8]) -> Option<usize> {
 fn header_requests_close(headers: &[(String, String)]) -> bool {
     headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("connection")
-            && v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close"))
+            && v.split(',')
+                .any(|t| trim_ows(t).eq_ignore_ascii_case("close"))
     })
 }
 
 fn decode_head(raw: &[u8], requests_served: u32) -> Result<ParsedHead, HttpServerErr> {
+    if raw.contains(&0) {
+        return Err(HttpServerErr::ProtocolError(
+            "NUL byte in HTTP request head".to_string(),
+        ));
+    }
     let text = std::str::from_utf8(raw)
         .map_err(|_| HttpServerErr::ProtocolError("non-UTF8 HTTP request head".to_string()))?;
     let mut lines = text.split("\r\n");
     let request_line = lines
         .next()
         .ok_or_else(|| HttpServerErr::ProtocolError("empty HTTP request".to_string()))?;
+    if request_line.contains('\r') || request_line.contains('\n') {
+        return Err(HttpServerErr::ProtocolError(
+            "bare CR/LF in HTTP request line".to_string(),
+        ));
+    }
     let mut parts = request_line.split(' ');
     let method = parts
         .next()
-        .filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_uppercase() || b == b'-'))
+        .filter(|m| !m.is_empty() && m.bytes().all(is_valid_tchar))
         .ok_or_else(|| HttpServerErr::ProtocolError("invalid HTTP method".to_string()))?;
     let target = parts
         .next()
@@ -1518,12 +1952,18 @@ fn decode_head(raw: &[u8], requests_served: u32) -> Result<ParsedHead, HttpServe
 
     let mut headers = Vec::new();
     let mut content_length: Option<usize> = None;
-    let mut is_chunked = false;
+    let mut te_codings: Vec<String> = Vec::new();
+    let mut host_count = 0usize;
     let mut conn_close = false;
     let mut conn_keep_alive = false;
     let mut expect_continue = false;
 
     for line in lines {
+        if line.contains('\r') || line.contains('\n') {
+            return Err(HttpServerErr::ProtocolError(
+                "bare CR/LF in HTTP header".to_string(),
+            ));
+        }
         if headers.len() as u64 >= MO_LIMIT_HTTP_SERVER_HEADERS {
             return Err(HttpServerErr::ProtocolError(
                 "HTTP header count exceeds limit".to_string(),
@@ -1534,14 +1974,34 @@ fn decode_head(raw: &[u8], requests_served: u32) -> Result<ParsedHead, HttpServe
                 "malformed HTTP header line".to_string(),
             ));
         };
-        if raw_name.is_empty() || !raw_name.bytes().all(|b| b > 0x20 && b < 0x7f && b != b':') {
+        if raw_name.is_empty() || !raw_name.bytes().all(is_valid_tchar) {
             return Err(HttpServerErr::ProtocolError(
                 "invalid HTTP header name".to_string(),
             ));
         }
+        if !raw_val.bytes().all(is_valid_header_value_byte) {
+            return Err(HttpServerErr::ProtocolError(
+                "invalid HTTP header value".to_string(),
+            ));
+        }
         let name = raw_name.to_ascii_lowercase();
-        let val = raw_val.trim().to_owned();
-        if name == "content-length" {
+        let val = trim_ows(raw_val).to_owned();
+        if name == "host" {
+            host_count += 1;
+            if val
+                .bytes()
+                .any(|b| b == b' ' || b == b'\t' || b == b'/' || b == b'@')
+            {
+                return Err(HttpServerErr::ProtocolError(
+                    "invalid Host header".to_string(),
+                ));
+            }
+        } else if name == "content-length" {
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(HttpServerErr::ProtocolError(
+                    "invalid Content-Length header".to_string(),
+                ));
+            }
             let parsed = val.parse::<usize>().map_err(|_| {
                 HttpServerErr::ProtocolError("invalid Content-Length header".to_string())
             })?;
@@ -1554,34 +2014,72 @@ fn decode_head(raw: &[u8], requests_served: u32) -> Result<ParsedHead, HttpServe
             }
             content_length = Some(parsed);
         } else if name == "transfer-encoding" {
-            if val
-                .split(',')
-                .any(|t| t.trim().eq_ignore_ascii_case("chunked"))
-            {
-                is_chunked = true;
+            let mut any_tok = false;
+            for tok in val.split(',') {
+                let t = trim_ows(tok);
+                if t.is_empty() {
+                    return Err(HttpServerErr::ProtocolError(
+                        "invalid Transfer-Encoding header".to_string(),
+                    ));
+                }
+                any_tok = true;
+                te_codings.push(t.to_ascii_lowercase());
+            }
+            if !any_tok {
+                return Err(HttpServerErr::ProtocolError(
+                    "empty Transfer-Encoding header".to_string(),
+                ));
             }
         } else if name == "connection" {
             for tok in val.split(',') {
-                let t = tok.trim();
+                let t = trim_ows(tok);
                 if t.eq_ignore_ascii_case("close") {
                     conn_close = true;
                 } else if t.eq_ignore_ascii_case("keep-alive") {
                     conn_keep_alive = true;
                 }
             }
-        } else if name == "expect" && val.eq_ignore_ascii_case("100-continue") {
-            expect_continue = true;
+        } else if name == "expect" {
+            if val.eq_ignore_ascii_case("100-continue") {
+                expect_continue = true;
+            } else if is_http_1_1 {
+                return Err(HttpServerErr::ProtocolError(
+                    "unsupported Expect header".to_string(),
+                ));
+            }
         }
         headers.push((name, val));
     }
 
-    if is_chunked && content_length.is_some() {
+    if is_http_1_1 && host_count != 1 {
         return Err(HttpServerErr::ProtocolError(
-            "both Transfer-Encoding and Content-Length present".to_string(),
+            "HTTP/1.1 requires exactly one Host header".to_string(),
         ));
     }
+    if !is_http_1_1 && host_count > 1 {
+        return Err(HttpServerErr::ProtocolError(
+            "duplicate Host header".to_string(),
+        ));
+    }
+    if !te_codings.is_empty() {
+        if !is_http_1_1 {
+            return Err(HttpServerErr::ProtocolError(
+                "Transfer-Encoding not allowed in HTTP/1.0".to_string(),
+            ));
+        }
+        if content_length.is_some() {
+            return Err(HttpServerErr::ProtocolError(
+                "both Transfer-Encoding and Content-Length present".to_string(),
+            ));
+        }
+        if te_codings.len() != 1 || te_codings[0] != "chunked" {
+            return Err(HttpServerErr::ProtocolError(
+                "unsupported Transfer-Encoding".to_string(),
+            ));
+        }
+    }
 
-    let framing = if is_chunked {
+    let framing = if !te_codings.is_empty() {
         BodyFraming::Chunked
     } else if let Some(len) = content_length
         && len > 0
@@ -1604,6 +2102,7 @@ fn decode_head(raw: &[u8], requests_served: u32) -> Result<ParsedHead, HttpServe
         path,
         query,
         headers,
+        is_http_1_1,
         keep_alive,
         framing,
         expect_continue,

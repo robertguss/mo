@@ -1,11 +1,13 @@
 mod fake;
+pub(crate) mod poller;
 mod wire;
 
 use std::collections::VecDeque;
+use std::net::IpAddr;
 use std::rc::Rc;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mo_bytecode::Capability;
 use mo_bytecode::types::TypeTable;
@@ -128,6 +130,7 @@ impl Drop for HttpListenerCap {
 enum ExchangeImpl {
     Real(Arc<Mutex<RealExchangeInner>>),
     Fake(Arc<Mutex<FakeExchangeInner>>),
+    Replay,
 }
 
 pub(crate) struct HttpExchangeCap {
@@ -196,7 +199,26 @@ pub(crate) struct HttpWebSocketCap {
 }
 
 pub struct AcceptedExchange {
-    inner: ExchangeImpl,
+    inner: Option<ExchangeImpl>,
+}
+
+impl AcceptedExchange {
+    #[must_use]
+    pub fn replay() -> Self {
+        Self {
+            inner: Some(ExchangeImpl::Replay),
+        }
+    }
+}
+
+impl Drop for AcceptedExchange {
+    fn drop(&mut self) {
+        if let Some(ExchangeImpl::Fake(f)) = self.inner.take() {
+            f.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .mark_server_dropped();
+        }
+    }
 }
 
 pub struct FakeOpenWaiter {
@@ -210,15 +232,17 @@ pub struct FakeWsWaiter {
 pub(crate) enum AsyncHttpWorkInner {
     Accept {
         listener: Arc<RealListenerInner>,
-        timeout: Duration,
+        deadline: Instant,
         cancel: Arc<AtomicBool>,
     },
     ReadRequest {
         exchange: Arc<Mutex<RealExchangeInner>>,
+        started_at: Instant,
         cancel: Arc<AtomicBool>,
     },
     BodyReader {
         exchange: Arc<Mutex<RealExchangeInner>>,
+        started_at: Instant,
         cancel: Arc<AtomicBool>,
     },
     WriteResponse {
@@ -242,7 +266,7 @@ pub(crate) enum AsyncHttpWorkInner {
     BodyReaderNext {
         exchange: Arc<Mutex<RealExchangeInner>>,
         max_bytes: usize,
-        timeout: Duration,
+        deadline: Instant,
         cancel: Arc<AtomicBool>,
     },
     BodyWriterWrite {
@@ -258,7 +282,7 @@ pub(crate) enum AsyncHttpWorkInner {
     },
     WsReceive {
         ws: Arc<Mutex<RealWsInner>>,
-        timeout: Duration,
+        deadline: Instant,
         cancel: Arc<AtomicBool>,
     },
     WsSendText {
@@ -297,28 +321,81 @@ pub(crate) enum AsyncHttpDoneInner {
 pub struct AsyncHttpDone(pub(crate) AsyncHttpDoneInner);
 
 impl AsyncHttpWork {
+    #[cfg(unix)]
+    pub(crate) fn poll_wait_spec(
+        &self,
+        waker: &Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<poller::HttpPollSpec> {
+        match &self.0 {
+            AsyncHttpWorkInner::Accept {
+                listener,
+                deadline,
+                cancel,
+            } => listener.poll_wait_spec(*deadline, cancel, waker),
+            AsyncHttpWorkInner::ReadRequest {
+                exchange,
+                started_at,
+                cancel,
+            }
+            | AsyncHttpWorkInner::BodyReader {
+                exchange,
+                started_at,
+                cancel,
+            } => exchange
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .poll_head_spec(*started_at, cancel),
+            AsyncHttpWorkInner::BodyReaderNext {
+                exchange,
+                deadline,
+                cancel,
+                ..
+            } => exchange
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .poll_body_spec(*deadline, cancel),
+            AsyncHttpWorkInner::WsReceive {
+                ws,
+                deadline,
+                cancel,
+            } => ws
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .poll_receive_spec(*deadline, cancel),
+            _ => None,
+        }
+    }
+
     pub fn run(self) -> AsyncHttpDone {
         let inner = match self.0 {
             AsyncHttpWorkInner::Accept {
                 listener,
-                timeout,
+                deadline,
                 cancel,
-            } => AsyncHttpDoneInner::Accepted(listener.accept_one(timeout, &cancel).map(|ex| {
+            } => AsyncHttpDoneInner::Accepted(listener.accept_one(deadline, &cancel).map(|ex| {
                 AcceptedExchange {
-                    inner: ExchangeImpl::Real(Arc::new(Mutex::new(ex))),
+                    inner: Some(ExchangeImpl::Real(Arc::new(Mutex::new(ex)))),
                 }
             })),
-            AsyncHttpWorkInner::ReadRequest { exchange, cancel } => AsyncHttpDoneInner::Request(
+            AsyncHttpWorkInner::ReadRequest {
+                exchange,
+                started_at,
+                cancel,
+            } => AsyncHttpDoneInner::Request(
                 exchange
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .read_request(&cancel),
+                    .read_request(started_at, &cancel),
             ),
-            AsyncHttpWorkInner::BodyReader { exchange, cancel } => {
+            AsyncHttpWorkInner::BodyReader {
+                exchange,
+                started_at,
+                cancel,
+            } => {
                 let res = exchange
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .open_body_reader(&cancel);
+                    .open_body_reader(started_at, &cancel);
                 AsyncHttpDoneInner::BodyReaderOpened(res.map(|()| exchange))
             }
             AsyncHttpWorkInner::WriteResponse {
@@ -360,13 +437,13 @@ impl AsyncHttpWork {
             AsyncHttpWorkInner::BodyReaderNext {
                 exchange,
                 max_bytes,
-                timeout,
+                deadline,
                 cancel,
             } => AsyncHttpDoneInner::Chunk(
                 exchange
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .next_body_chunk(max_bytes, timeout, &cancel),
+                    .next_body_chunk(max_bytes, deadline, &cancel),
             ),
             AsyncHttpWorkInner::BodyWriterWrite { exchange, bytes } => AsyncHttpDoneInner::Unit(
                 exchange
@@ -388,12 +465,12 @@ impl AsyncHttpWork {
             ),
             AsyncHttpWorkInner::WsReceive {
                 ws,
-                timeout,
+                deadline,
                 cancel,
             } => AsyncHttpDoneInner::WsMessage(
                 ws.lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .receive(timeout, &cancel),
+                    .receive(deadline, &cancel),
             ),
             AsyncHttpWorkInner::WsSendText { ws, text } => AsyncHttpDoneInner::Unit(
                 ws.lock()
@@ -420,26 +497,31 @@ impl AsyncHttpWork {
     }
 }
 
+pub(crate) struct RealHttpServerInit<'a> {
+    pub(crate) allowed_binds: Option<Vec<BindRule>>,
+    pub(crate) listeners: &'a Arc<HandleCounter>,
+    pub(crate) connections: &'a Arc<HandleCounter>,
+    pub(crate) on_bind: Option<HttpBindHook>,
+    pub(crate) listener_pool: Option<Arc<HttpListenerPool>>,
+    pub(crate) drain: Option<Arc<AtomicBool>>,
+}
+
 pub(crate) fn make_real_http_server(
     heap: &Heap,
     ty: u32,
-    listeners: &Arc<HandleCounter>,
-    connections: &Arc<HandleCounter>,
-    on_bind: Option<HttpBindHook>,
-    listener_pool: Option<Arc<HttpListenerPool>>,
-    drain: Option<Arc<AtomicBool>>,
+    init: RealHttpServerInit<'_>,
 ) -> Result<Value, HostError> {
     Ok(heap.alloc_capability(
         Capability::HttpServer,
         ty,
         Rc::new(HttpServerCap {
-            allowed_binds: None,
-            listeners: Arc::clone(listeners),
-            connections: Arc::clone(connections),
+            allowed_binds: init.allowed_binds,
+            listeners: Arc::clone(init.listeners),
+            connections: Arc::clone(init.connections),
             fake_bus: None,
-            on_bind,
-            listener_pool,
-            drain,
+            on_bind: init.on_bind,
+            listener_pool: init.listener_pool,
+            drain: init.drain,
         }),
     )?)
 }
@@ -511,6 +593,50 @@ pub fn is_fake_listener(value: &Value) -> bool {
         .is_some_and(|l| matches!(l.inner, ListenerImpl::Fake(_)))
 }
 
+pub fn is_fake_http_host_op(op: HostOpId, args: &[Value]) -> bool {
+    if op == HostOpId::HttpServerFake {
+        return true;
+    }
+    let Some(first) = args.first() else {
+        return false;
+    };
+    match op {
+        HostOpId::HttpServerAllowBind
+        | HostOpId::HttpServerListen
+        | HostOpId::HttpServerFakeOpen
+        | HostOpId::HttpServerFakeWs => {
+            try_downcast_cap::<HttpServerCap>(first).is_some_and(|c| c.fake_bus.is_some())
+        }
+        HostOpId::HttpListenerPort
+        | HostOpId::HttpListenerAcceptSpawn
+        | HostOpId::HttpListenerClose => is_fake_listener(first),
+        HostOpId::HttpExchangeRequest
+        | HostOpId::HttpExchangeBodyReader
+        | HostOpId::HttpExchangeRespond
+        | HostOpId::HttpExchangeStartStream
+        | HostOpId::HttpExchangeStartSse
+        | HostOpId::HttpExchangeUpgradeWs => try_downcast_cap::<HttpExchangeCap>(first)
+            .is_some_and(|e| matches!(e.inner, ExchangeImpl::Fake(_))),
+        HostOpId::HttpBodyReaderNext => try_downcast_cap::<HttpBodyReaderCap>(first)
+            .is_some_and(|r| matches!(r.inner, BodyReaderImpl::Fake(_))),
+        HostOpId::HttpBodyWriterWrite | HostOpId::HttpBodyWriterFinish => {
+            try_downcast_cap::<HttpBodyWriterCap>(first)
+                .is_some_and(|w| matches!(w.inner, BodyWriterImpl::Fake(_)))
+        }
+        HostOpId::HttpSseSend | HostOpId::HttpSsePing | HostOpId::HttpSseClose => {
+            try_downcast_cap::<HttpSseStreamCap>(first)
+                .is_some_and(|s| matches!(s.inner, SseStreamImpl::Fake(_)))
+        }
+        HostOpId::HttpWsReceive
+        | HostOpId::HttpWsSendText
+        | HostOpId::HttpWsSendBytes
+        | HostOpId::HttpWsPing
+        | HostOpId::HttpWsClose => try_downcast_cap::<HttpWebSocketCap>(first)
+            .is_some_and(|w| matches!(w.inner, WebSocketImpl::Fake(_))),
+        _ => false,
+    }
+}
+
 pub fn prepare_real_accept(
     listener_val: &Value,
     timeout: Duration,
@@ -522,7 +648,7 @@ pub fn prepare_real_accept(
     };
     Some(AsyncHttpWork(AsyncHttpWorkInner::Accept {
         listener: Arc::clone(inner),
-        timeout,
+        deadline: Instant::now() + timeout,
         cancel,
     }))
 }
@@ -539,7 +665,7 @@ pub fn try_fake_accept(listener_val: &Value) -> FakePoll<Result<AcceptedExchange
     {
         FakePoll::Pending => FakePoll::Pending,
         FakePoll::Ready(Ok(ex)) => FakePoll::Ready(Ok(AcceptedExchange {
-            inner: ExchangeImpl::Fake(ex),
+            inner: Some(ExchangeImpl::Fake(ex)),
         })),
         FakePoll::Ready(Err(e)) => FakePoll::Ready(Err(e)),
     }
@@ -548,14 +674,24 @@ pub fn try_fake_accept(listener_val: &Value) -> FakePoll<Result<AcceptedExchange
 pub fn alloc_accepted_exchange(
     heap: &Heap,
     exchange_ty: u32,
-    accepted: AcceptedExchange,
+    mut accepted: AcceptedExchange,
 ) -> Result<Value, HostError> {
+    let Some(inner) = accepted.inner.take() else {
+        return Err(HostError::Internal {
+            reason: "accepted HTTP exchange already consumed",
+        });
+    };
+    if matches!(inner, ExchangeImpl::Replay) {
+        return Ok(heap.alloc_capability(
+            Capability::HttpExchange,
+            exchange_ty,
+            Rc::new(crate::trace::ReplayHandleCap { id: 0 }),
+        )?);
+    }
     Ok(heap.alloc_capability(
         Capability::HttpExchange,
         exchange_ty,
-        Rc::new(HttpExchangeCap {
-            inner: accepted.inner,
-        }),
+        Rc::new(HttpExchangeCap { inner }),
     )?)
 }
 
@@ -889,13 +1025,29 @@ fn build_open_fake_ok(
     Ok(heap.make_result(types, result_ty, Ok(tup))?)
 }
 
+fn parse_ip_host(host: &str) -> Option<IpAddr> {
+    let stripped = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    stripped.parse::<IpAddr>().ok().map(|ip| ip.to_canonical())
+}
+
+fn hosts_match(rule_host: &str, req_host: &str) -> bool {
+    match (parse_ip_host(rule_host), parse_ip_host(req_host)) {
+        (Some(a), Some(b)) => a == b,
+        (None, None) => rule_host.eq_ignore_ascii_case(req_host),
+        _ => false,
+    }
+}
+
 fn bind_allowed(allowed: &Option<Vec<BindRule>>, host: &str, port: u16) -> bool {
     let Some(rules) = allowed else {
         return true;
     };
     rules
         .iter()
-        .any(|r| r.host.eq_ignore_ascii_case(host) && (r.port == 0 || r.port == port))
+        .any(|r| hosts_match(&r.host, host) && r.port == port)
 }
 
 fn narrow_bind_rules(existing: &Option<Vec<BindRule>>, host: String, port: u16) -> Vec<BindRule> {
@@ -905,22 +1057,9 @@ fn narrow_bind_rules(existing: &Option<Vec<BindRule>>, host: String, port: u16) 
     };
     match existing {
         None => vec![candidate],
-        Some(rules) => {
+        Some(_) => {
             if bind_allowed(existing, &host, port) {
-                if port == 0 {
-                    let matching: Vec<BindRule> = rules
-                        .iter()
-                        .filter(|r| r.host.eq_ignore_ascii_case(&host))
-                        .cloned()
-                        .collect();
-                    if matching.is_empty() {
-                        Vec::new()
-                    } else {
-                        matching
-                    }
-                } else {
-                    vec![candidate]
-                }
+                vec![candidate]
             } else {
                 Vec::new()
             }
@@ -935,27 +1074,35 @@ pub(crate) fn prepare_blocking_http_io(
 ) -> Result<Option<AsyncHttpWork>, HostError> {
     let inner = match op {
         HostOpId::HttpExchangeRequest => {
-            let cap = downcast_cap::<HttpExchangeCap>(&args[0], "HttpServer.Exchange capability");
+            let Some(cap) = try_downcast_cap::<HttpExchangeCap>(&args[0]) else {
+                return Ok(None);
+            };
             let ExchangeImpl::Real(ex) = &cap.inner else {
                 return Ok(None);
             };
             AsyncHttpWorkInner::ReadRequest {
                 exchange: Arc::clone(ex),
+                started_at: Instant::now(),
                 cancel,
             }
         }
         HostOpId::HttpExchangeBodyReader => {
-            let cap = downcast_cap::<HttpExchangeCap>(&args[0], "HttpServer.Exchange capability");
+            let Some(cap) = try_downcast_cap::<HttpExchangeCap>(&args[0]) else {
+                return Ok(None);
+            };
             let ExchangeImpl::Real(ex) = &cap.inner else {
                 return Ok(None);
             };
             AsyncHttpWorkInner::BodyReader {
                 exchange: Arc::clone(ex),
+                started_at: Instant::now(),
                 cancel,
             }
         }
         HostOpId::HttpExchangeRespond => {
-            let cap = downcast_cap::<HttpExchangeCap>(&args[0], "HttpServer.Exchange capability");
+            let Some(cap) = try_downcast_cap::<HttpExchangeCap>(&args[0]) else {
+                return Ok(None);
+            };
             let ExchangeImpl::Real(ex) = &cap.inner else {
                 return Ok(None);
             };
@@ -967,7 +1114,9 @@ pub(crate) fn prepare_blocking_http_io(
             }
         }
         HostOpId::HttpExchangeStartStream => {
-            let cap = downcast_cap::<HttpExchangeCap>(&args[0], "HttpServer.Exchange capability");
+            let Some(cap) = try_downcast_cap::<HttpExchangeCap>(&args[0]) else {
+                return Ok(None);
+            };
             let ExchangeImpl::Real(ex) = &cap.inner else {
                 return Ok(None);
             };
@@ -978,7 +1127,9 @@ pub(crate) fn prepare_blocking_http_io(
             }
         }
         HostOpId::HttpExchangeStartSse => {
-            let cap = downcast_cap::<HttpExchangeCap>(&args[0], "HttpServer.Exchange capability");
+            let Some(cap) = try_downcast_cap::<HttpExchangeCap>(&args[0]) else {
+                return Ok(None);
+            };
             let ExchangeImpl::Real(ex) = &cap.inner else {
                 return Ok(None);
             };
@@ -988,7 +1139,9 @@ pub(crate) fn prepare_blocking_http_io(
             }
         }
         HostOpId::HttpExchangeUpgradeWs => {
-            let cap = downcast_cap::<HttpExchangeCap>(&args[0], "HttpServer.Exchange capability");
+            let Some(cap) = try_downcast_cap::<HttpExchangeCap>(&args[0]) else {
+                return Ok(None);
+            };
             let ExchangeImpl::Real(ex) = &cap.inner else {
                 return Ok(None);
             };
@@ -1004,8 +1157,9 @@ pub(crate) fn prepare_blocking_http_io(
                     detail: None,
                 });
             }
-            let cap =
-                downcast_cap::<HttpBodyReaderCap>(&args[0], "HttpServer.BodyReader capability");
+            let Some(cap) = try_downcast_cap::<HttpBodyReaderCap>(&args[0]) else {
+                return Ok(None);
+            };
             let BodyReaderImpl::Real(ex) = &cap.inner else {
                 return Ok(None);
             };
@@ -1013,13 +1167,14 @@ pub(crate) fn prepare_blocking_http_io(
             AsyncHttpWorkInner::BodyReaderNext {
                 exchange: Arc::clone(ex),
                 max_bytes,
-                timeout: Duration::from_micros(timeout_us as u64),
+                deadline: Instant::now() + Duration::from_micros(timeout_us as u64),
                 cancel,
             }
         }
         HostOpId::HttpBodyWriterWrite => {
-            let cap =
-                downcast_cap::<HttpBodyWriterCap>(&args[0], "HttpServer.BodyWriter capability");
+            let Some(cap) = try_downcast_cap::<HttpBodyWriterCap>(&args[0]) else {
+                return Ok(None);
+            };
             let BodyWriterImpl::Real(ex) = &cap.inner else {
                 return Ok(None);
             };
@@ -1029,8 +1184,9 @@ pub(crate) fn prepare_blocking_http_io(
             }
         }
         HostOpId::HttpBodyWriterFinish => {
-            let cap =
-                downcast_cap::<HttpBodyWriterCap>(&args[0], "HttpServer.BodyWriter capability");
+            let Some(cap) = try_downcast_cap::<HttpBodyWriterCap>(&args[0]) else {
+                return Ok(None);
+            };
             let BodyWriterImpl::Real(ex) = &cap.inner else {
                 return Ok(None);
             };
@@ -1039,7 +1195,9 @@ pub(crate) fn prepare_blocking_http_io(
             }
         }
         HostOpId::HttpSseSend => {
-            let cap = downcast_cap::<HttpSseStreamCap>(&args[0], "HttpServer.SseStream capability");
+            let Some(cap) = try_downcast_cap::<HttpSseStreamCap>(&args[0]) else {
+                return Ok(None);
+            };
             let SseStreamImpl::Real(ex) = &cap.inner else {
                 return Ok(None);
             };
@@ -1052,7 +1210,9 @@ pub(crate) fn prepare_blocking_http_io(
             }
         }
         HostOpId::HttpSsePing => {
-            let cap = downcast_cap::<HttpSseStreamCap>(&args[0], "HttpServer.SseStream capability");
+            let Some(cap) = try_downcast_cap::<HttpSseStreamCap>(&args[0]) else {
+                return Ok(None);
+            };
             let SseStreamImpl::Real(ex) = &cap.inner else {
                 return Ok(None);
             };
@@ -1069,18 +1229,22 @@ pub(crate) fn prepare_blocking_http_io(
                     detail: None,
                 });
             }
-            let cap = downcast_cap::<HttpWebSocketCap>(&args[0], "HttpServer.WebSocket capability");
+            let Some(cap) = try_downcast_cap::<HttpWebSocketCap>(&args[0]) else {
+                return Ok(None);
+            };
             let WebSocketImpl::Real(ws) = &cap.inner else {
                 return Ok(None);
             };
             AsyncHttpWorkInner::WsReceive {
                 ws: Arc::clone(ws),
-                timeout: Duration::from_micros(timeout_us as u64),
+                deadline: Instant::now() + Duration::from_micros(timeout_us as u64),
                 cancel,
             }
         }
         HostOpId::HttpWsSendText => {
-            let cap = downcast_cap::<HttpWebSocketCap>(&args[0], "HttpServer.WebSocket capability");
+            let Some(cap) = try_downcast_cap::<HttpWebSocketCap>(&args[0]) else {
+                return Ok(None);
+            };
             let WebSocketImpl::Real(ws) = &cap.inner else {
                 return Ok(None);
             };
@@ -1090,7 +1254,9 @@ pub(crate) fn prepare_blocking_http_io(
             }
         }
         HostOpId::HttpWsSendBytes => {
-            let cap = downcast_cap::<HttpWebSocketCap>(&args[0], "HttpServer.WebSocket capability");
+            let Some(cap) = try_downcast_cap::<HttpWebSocketCap>(&args[0]) else {
+                return Ok(None);
+            };
             let WebSocketImpl::Real(ws) = &cap.inner else {
                 return Ok(None);
             };
@@ -1100,7 +1266,9 @@ pub(crate) fn prepare_blocking_http_io(
             }
         }
         HostOpId::HttpWsPing => {
-            let cap = downcast_cap::<HttpWebSocketCap>(&args[0], "HttpServer.WebSocket capability");
+            let Some(cap) = try_downcast_cap::<HttpWebSocketCap>(&args[0]) else {
+                return Ok(None);
+            };
             let WebSocketImpl::Real(ws) = &cap.inner else {
                 return Ok(None);
             };
@@ -1110,7 +1278,9 @@ pub(crate) fn prepare_blocking_http_io(
             }
         }
         HostOpId::HttpWsClose => {
-            let cap = downcast_cap::<HttpWebSocketCap>(&args[0], "HttpServer.WebSocket capability");
+            let Some(cap) = try_downcast_cap::<HttpWebSocketCap>(&args[0]) else {
+                return Ok(None);
+            };
             let WebSocketImpl::Real(ws) = &cap.inner else {
                 return Ok(None);
             };

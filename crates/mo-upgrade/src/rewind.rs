@@ -10,8 +10,8 @@ use mo_vm::rewind::{
 use mo_vm::{Image, Limits, Process};
 
 use crate::trace_replay::{
-    build_api_args, class_failed_side, class_matches, compile_entry, compile_trace_source,
-    find_main_entry, find_wire_entry, recorded_class, replay_api, replay_main,
+    class_failed_side, class_matches, compile_entry, compile_trace_source, find_main_entry,
+    recorded_class, replay_main,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,17 +203,10 @@ impl RewindSession {
                         .ok_or_else(|| "the entry module has no main function".to_string())?,
                 ),
                 TraceKind::ApiRequest => {
-                    let wire = find_wire_entry(&self.image)
-                        .ok_or_else(|| "the entry module declares no api block".to_string())?;
-                    let request = self
-                        .trace
-                        .http_request
-                        .as_ref()
-                        .ok_or_else(|| "api trace holds no request".to_string())?;
-                    RewindEntry::Call(
-                        wire,
-                        build_api_args(&mut process, &self.image, wire, request)?,
-                    )
+                    return Err(
+                        "legacy api request traces are no longer supported after api DSL removal"
+                            .to_string(),
+                    );
                 }
                 TraceKind::TestFailure => {
                     let args =
@@ -460,25 +453,17 @@ impl RewindSession {
         let player = TracePlayer::new(self.trace.events.clone());
         let run = match self.trace.kind {
             TraceKind::Main => replay_main(&image, player),
-            TraceKind::ApiRequest => match self.trace.http_request.clone() {
-                Some(req) => replay_api(&image, player, &req),
-                None => {
-                    return VerifyFixResult {
-                        verdict: "compile_error".to_string(),
-                        before_outcome: before,
-                        after_outcome: String::new(),
-                        events_consumed: 0,
-                        diagnostics: vec!["api trace holds no request".to_string()],
-                    };
-                }
-            },
-            other => {
+            TraceKind::TestFailure => crate::trace_replay::replay_test(&image, player, &self.trace),
+            TraceKind::ApiRequest => {
                 return VerifyFixResult {
                     verdict: "compile_error".to_string(),
                     before_outcome: before,
                     after_outcome: String::new(),
                     events_consumed: 0,
-                    diagnostics: vec![format!("trace kind {other:?} is not supported yet")],
+                    diagnostics: vec![
+                        "legacy api request traces are no longer supported after api DSL removal"
+                            .to_string(),
+                    ],
                 };
             }
         };

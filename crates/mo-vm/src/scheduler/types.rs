@@ -375,6 +375,14 @@ pub(crate) enum TimerEvent {
         result_ty: u32,
         next_pc: u32,
     },
+    HttpCapacityBackoff {
+        pid: u64,
+        dest_reg: u32,
+        result_ty: u32,
+        next_pc: u32,
+        arg_types: Vec<u32>,
+        recorded_args: Vec<Value>,
+    },
 }
 
 pub(crate) enum FakeHttpOp {
@@ -437,6 +445,11 @@ pub(crate) enum WaitState {
         dest_reg: u32,
         result_ty: u32,
         next_pc: u32,
+        arg_types: Vec<u32>,
+        recorded_args: Vec<Value>,
+    },
+    HttpBackoff {
+        timer_id: u64,
     },
     HttpFake {
         waiter_id: u64,

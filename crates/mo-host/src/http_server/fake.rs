@@ -278,6 +278,9 @@ impl FakeExchangeInner {
         if let Some(q) = &self.body_stream {
             return Ok(Arc::clone(q));
         }
+        if self.request.body.len() > self.max_body_bytes {
+            return Err(HttpServerErr::BodyTooLarge(self.max_body_bytes as i64));
+        }
         let q = Arc::new(Mutex::new(FakeByteQueue::from_bytes(
             self.request.body.clone(),
         )));
@@ -288,7 +291,7 @@ impl FakeExchangeInner {
     pub(crate) fn write_response(
         &mut self,
         status: i64,
-        headers: Vec<(String, String)>,
+        mut headers: Vec<(String, String)>,
         body: Vec<u8>,
     ) -> Result<(), HttpServerErr> {
         let code = validate_status(status)?;
@@ -297,7 +300,28 @@ impl FakeExchangeInner {
             return Err(HttpServerErr::AlreadyResponded);
         }
         self.responded = true;
-        let q = Arc::new(Mutex::new(FakeByteQueue::from_bytes(body)));
+        let is_head = self.request.method == "HEAD";
+        let no_body = code == 204 || code == 304 || is_head;
+        let mut explicit_cl: Option<usize> = None;
+        headers.retain(|(k, v)| {
+            if k.eq_ignore_ascii_case("content-length") {
+                if let Ok(n) = v.trim().parse::<usize>() {
+                    explicit_cl = Some(n);
+                }
+                return false;
+            }
+            !k.eq_ignore_ascii_case("transfer-encoding") && !k.eq_ignore_ascii_case("connection")
+        });
+        if code != 204 && code != 304 {
+            let cl_val = if is_head && body.is_empty() {
+                explicit_cl.unwrap_or(0)
+            } else {
+                body.len()
+            };
+            headers.push(("content-length".to_string(), cl_val.to_string()));
+        }
+        let payload = if no_body { Vec::new() } else { body };
+        let q = Arc::new(Mutex::new(FakeByteQueue::from_bytes(payload)));
         self.response_head = Some(Ok(FakeResponseHead {
             status: i64::from(code),
             headers,
@@ -322,12 +346,22 @@ impl FakeExchangeInner {
             return Err(HttpServerErr::AlreadyResponded);
         }
         self.responded = true;
-        let q = Arc::new(Mutex::new(FakeByteQueue::new()));
+        let suppress = code == 204 || code == 304 || self.request.method == "HEAD";
+        let mut raw_q = FakeByteQueue::new();
+        if suppress {
+            raw_q.finish();
+        }
+        let q = Arc::new(Mutex::new(raw_q));
         self.response_head = Some(Ok(FakeResponseHead {
             status: i64::from(code),
             headers,
             body: Arc::clone(&q),
         }));
+        if self.is_ws_request {
+            self.ws_client = Some(Err(HttpServerErr::ProtocolError(
+                "server started HTTP stream instead of upgrading WebSocket".to_string(),
+            )));
+        }
         Ok(q)
     }
 
@@ -358,6 +392,11 @@ impl FakeExchangeInner {
             headers,
             body: Arc::clone(&q),
         }));
+        if self.is_ws_request {
+            self.ws_client = Some(Err(HttpServerErr::ProtocolError(
+                "server started SSE stream instead of upgrading WebSocket".to_string(),
+            )));
+        }
         Ok(q)
     }
 
@@ -365,7 +404,7 @@ impl FakeExchangeInner {
         if self.responded {
             return Err(HttpServerErr::AlreadyResponded);
         }
-        if !self.is_ws_request {
+        if !self.is_ws_request || !self.request.body.is_empty() {
             return Err(HttpServerErr::ProtocolError(
                 "invalid WebSocket upgrade request".to_string(),
             ));
