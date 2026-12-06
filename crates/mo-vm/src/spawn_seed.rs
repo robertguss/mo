@@ -552,7 +552,9 @@ impl SpawnSeed {
                 let inner: Rc<dyn std::any::Any> = cap;
                 Ok(heap.alloc_capability(Capability::Processes, ty, inner)?)
             }
-            Self::Pid { ty, pid } => Ok(heap.alloc_capability(Capability::Pid, ty, Rc::new(pid))?),
+            Self::Pid { ty, pid } => {
+                Ok(heap.alloc_capability(Capability::Pid, ty, Rc::new(pid))?)
+            }
             Self::MonitorRef { ty, id } => {
                 Ok(heap.alloc_capability(Capability::MonitorRef, ty, Rc::new(id))?)
             }

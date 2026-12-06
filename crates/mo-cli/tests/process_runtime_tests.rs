@@ -427,3 +427,189 @@ end
     );
     Ok(())
 }
+
+#[test]
+fn spawn_options_abilities_stop_ownership_demonitor_doc_and_diff() -> Result<(), Box<dyn Error>> {
+    let src = r#"module Main
+expose run_bounded
+use Json
+use Process
+
+pub_helper_unused = 0
+
+fn run_bounded(processes: Processes) : Result(Processes, Process.SpawnError)
+  processes.max_children(4)
+end
+
+fn main(processes: Processes, console: Console) : Int
+  opts = Process.default_options()
+  encoded_opts = Json.encode(opts)
+  assert encoded_opts.contains?("mailbox_capacity")
+  assert opts.to_text.contains?("256")
+  reason = Process.Stopped(reason: "boom")
+  assert Json.encode(reason).contains?("boom")
+  assert reason.to_text.contains?("boom")
+
+  assert processes.stop_process(processes.self_id, 0.seconds) == Error(Process.NotOwner)
+
+  sibling = Process.spawn[Unit](processes, fn(inbox)
+    case inbox.receive(30.seconds)
+      Ok(_): Unit
+      Error(_): Unit
+    end
+  end) or stop "spawn sibling"
+
+  (_, watch_rx) = Processes.open_mailbox[Unit](processes, 4) or stop "open watch"
+  mon = Process.monitor(processes, watch_rx, sibling) or stop "monitor sibling"
+
+  sub = processes.max_children(1) or stop "narrow"
+  (res_tx, res_rx) = Processes.open_mailbox[Result(Unit, Process.ProcessError)](processes, 2) or stop "open res"
+  _ = Process.spawn[Unit](sub, fn(_in)
+    sub.demonitor(mon)
+    r = sub.stop_process(sibling.id, 0.seconds)
+    case res_tx.send(r)
+      Ok(_): Unit
+      Error(_): Unit
+    end
+  end) or stop "spawn attacker"
+
+  assert res_rx.receive(5.seconds) == Ok(Error(Process.NotOwner))
+  res_rx.close
+
+  assert Process.stop_process(processes, sibling, 0.seconds) == Ok(Unit)
+  case watch_rx.receive_signal(5.seconds)
+    Ok(Process.Down(monitor: m, reason: Process.Killed)):
+      assert m == mon
+    else:
+      stop "foreign demonitor must not cancel owner's monitor"
+  end
+  watch_rx.close
+  _ = pub_helper_unused
+  console.print("abilities-and-ownership-ok")
+  0
+end
+"#;
+    let (dir, path) = temp_program("abilities-own", src)?;
+    let out = Command::new(mo_bin()).arg("run").arg(&path).output()?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout, b"abilities-and-ownership-ok\n");
+
+    let symbols = Command::new(mo_bin())
+        .args(["check", "--emit=symbols"])
+        .arg(&path)
+        .output()?;
+    assert_eq!(symbols.status.code(), Some(0));
+    let sym_text = String::from_utf8_lossy(&symbols.stdout);
+    assert!(
+        sym_text.contains("\"Processes\""),
+        "symbols index must report Processes capability: {sym_text}"
+    );
+
+    let next_dir = dir.join("next");
+    fs::create_dir_all(&next_dir)?;
+    let new_path = next_dir.join("main.mo");
+    let widened = src.replace("processes.max_children(4)", "processes.max_children(8)");
+    fs::write(&new_path, widened)?;
+    let diff = Command::new(mo_bin())
+        .args(["diff", "--json"])
+        .arg(&path)
+        .arg(&new_path)
+        .output()?;
+    let diff_text = String::from_utf8_lossy(&diff.stdout);
+    assert!(
+        diff_text.contains("Processes.max_children(4)")
+            && diff_text.contains("Processes.max_children(8)"),
+        "mo diff must track Processes.max_children narrowing: {diff_text}"
+    );
+
+    for query in [
+        "Processes.stop_process",
+        "Pid.send_wait",
+        "Mailbox.receive_signal",
+    ] {
+        let doc = Command::new(mo_bin()).args(["doc", query]).output()?;
+        assert_eq!(
+            doc.status.code(),
+            Some(0),
+            "mo doc {query} failed: {}",
+            String::from_utf8_lossy(&doc.stderr)
+        );
+        let card = String::from_utf8_lossy(&doc.stdout);
+        assert!(
+            card.contains(query) && card.lines().count() >= 2,
+            "unexpected doc card for {query}: {card}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn io_pool_16mib_file_read_and_api_processes_injection() -> Result<(), Box<dyn Error>> {
+    let src = r#"module Main
+use Api
+use Process
+use Task
+
+api
+  get "/pair" pair_handler
+end
+
+fn pair_handler(processes: Processes) : Map(Text, Int)
+  (a, b) = Task.both(processes, fn() 20 end, fn() 22 end)
+  {"sum": a + b}
+end
+
+fn main(processes: Processes, files: Files, console: Console) : Int
+  idle = Process.spawn[Unit](processes, fn(inbox)
+    case inbox.receive(30.seconds)
+      Ok(_): Unit
+      Error(_): Unit
+    end
+  end) or stop "spawn idle"
+  data = files.read_bytes("big.bin") or stop "read 16MiB file"
+  assert data.size == 16777216
+  Process.stop_process(processes, idle, 0.seconds) or stop "stop idle"
+  console.print("16mib-ok")
+  0
+end
+
+test "api route injects simulated Processes via ApiTest"
+  res = ApiTest.send(Main, Api.get("/pair"))
+  assert res.status == 200
+  assert res.text.contains?("42")
+end
+"#;
+    let (dir, path) = temp_program("16mib-api", src)?;
+    fs::write(dir.join("big.bin"), vec![0xABu8; 16 * 1024 * 1024])?;
+
+    let run_out = Command::new(mo_bin())
+        .args(["run", "--root"])
+        .arg(&dir)
+        .arg(&path)
+        .output()?;
+    assert_eq!(
+        run_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_out.stderr)
+    );
+    assert_eq!(run_out.stdout, b"16mib-ok\n");
+
+    let test_out = Command::new(mo_bin()).arg("test").arg(&path).output()?;
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(
+        test_out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&test_out.stdout),
+        String::from_utf8_lossy(&test_out.stderr)
+    );
+    Ok(())
+}

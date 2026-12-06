@@ -298,8 +298,19 @@ fn format_function_sig(prog: &CheckedProgram, sig: &FunctionSignature, out: &mut
 fn collect_caps_in_type(prog: &CheckedProgram, ty: TypeId, caps: &mut BTreeSet<String>) {
     let t = prog.signatures.types.get(ty);
     if t.kind == SourceTypeKind::Named && t.module.is_none() && is_capability_name(&t.name) {
-        caps.insert(t.name.clone());
+        if !matches!(t.name.as_str(), "MonitorRef" | "ProcessId") {
+            caps.insert(t.name.clone());
+        }
         return;
+    }
+    if t.kind == SourceTypeKind::Named
+        && let Some(m) = t.module
+    {
+        let qualified = format!("{}.{}", prog.modules.module(m).name, t.name);
+        if is_capability_name(&qualified) {
+            caps.insert(qualified);
+            return;
+        }
     }
     for &arg in &t.arguments {
         collect_caps_in_type(prog, arg, caps);
@@ -348,7 +359,13 @@ fn format_attenuation_arg(
 ) -> Option<String> {
     let e = body.expr(expr_idx);
     let node = tree.node(e.syntax);
-    if node.kind == SyntaxKind::Text {
+    if matches!(node.kind, SyntaxKind::Text | SyntaxKind::Int) {
+        return slice_source_span(sources, node.span).map(str::to_string);
+    }
+    if node.kind == SyntaxKind::Negate
+        && e.operands.len() == 1
+        && tree.node(body.expr(e.operands[0]).syntax).kind == SyntaxKind::Int
+    {
         return slice_source_span(sources, node.span).map(str::to_string);
     }
     if node.kind == SyntaxKind::List {
@@ -389,11 +406,12 @@ fn scan_attenuations_body(
             native.as_str(),
             "Network.allow_hosts" | "Command.allow_programs"
         );
-        if !is_within && !is_ro && !is_hosts {
+        let is_max_children = native == "Processes.max_children";
+        if !is_within && !is_ro && !is_hosts && !is_max_children {
             continue;
         }
         let mut entry = format!("{native}(");
-        if (is_within || is_hosts) && e.operands.len() >= 2 {
+        if (is_within || is_hosts || is_max_children) && e.operands.len() >= 2 {
             match format_attenuation_arg(sources, tree, body, e.operands[1]) {
                 Some(arg) => entry.push_str(&arg),
                 None => entry.push_str("<dynamic>"),

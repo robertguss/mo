@@ -556,12 +556,8 @@ impl Scheduler<'_, '_, '_> {
                 }
                 _ => ExitReason::stopped("failed to restore worker closure"),
             })?;
-        let mut stack = VmStack::with_initial_frame(
-            &self.image.file,
-            seed_fn,
-            vec![mbox_val],
-            stack_bytes,
-        );
+        let mut stack =
+            VmStack::with_initial_frame(&self.image.file, seed_fn, vec![mbox_val], stack_bytes);
         let env_slot = fn_def.parameters.len();
         if env_slot < stack.regs.len() {
             stack.regs[env_slot] = closure_val;

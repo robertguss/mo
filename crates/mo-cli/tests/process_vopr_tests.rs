@@ -378,10 +378,14 @@ end
 
 fn start_echo(procs: Processes, reg_pid: Pid(Pid(Echo))) : Result(ProcessId, Process.SpawnError)
   pid = try Process.spawn_linked[Echo](procs, fn(inbox)
+    case inbox.trap_exits(true)
+      Ok(_): Unit
+      Error(_): Unit
+    end
     var open = true
     while open
-      case inbox.receive(5.seconds)
-        Ok(Ping(n: n, reply: r)):
+      case inbox.receive_signal(5.seconds)
+        Ok(Process.Message(Ping(n: n, reply: r))):
           case r.send(n + 1)
             Ok(_): Unit
             Error(_): Unit
@@ -531,8 +535,8 @@ fn vopr_promise_with_processes_capability_runs_under_sim() -> Result<(), Box<dyn
 use Task
 
 fn parallel_nonzero(processes: Processes, items: List(Int)) : List(Bool)
-  promise "preserves list size across concurrent workers"
-    result.size == items.size
+  promise "preserves list size and matches reference task run"
+    Task.all(processes, [fn() items.size end]) == [result.size]
   end
 
   Task.map_bounded(processes, items, 4, fn(x) x != 0 end)
@@ -549,6 +553,166 @@ end
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn vopr_promise_explores_schedules_and_reproduces_failing_seed() -> Result<(), Box<dyn Error>> {
+    let src = r#"module Main
+use Process
+
+fn race_collect(processes: Processes, items: List(Int)) : List(Int)
+  promise "buggy assertion assumes cross-sender arrival matches spawn order"
+    items.size < 2 or result == items
+  end
+
+  if items.size < 2
+    return items
+  end
+  (out_tx, out_rx) = Processes.open_mailbox[Int](processes, 64) or stop "open"
+  for x in items
+    item = x
+    _ = Process.spawn[Unit](processes, fn(_in)
+      case out_tx.send(item)
+        Ok(_): Unit
+        Error(_): Unit
+      end
+    end) or stop "spawn"
+  end
+  var collected: List(Int) = []
+  var k = 0
+  while k < items.size
+    v = out_rx.receive(5.seconds) or stop "recv"
+    collected = collected.append(v)
+    k += 1
+  end
+  out_rx.close
+  collected
+end
+"#;
+    let (dir, path) = temp_program("promise-race-repro", src)?;
+    let search = Command::new(mo_bin())
+        .args(["test", "--sim", "--sim-runs", "24", "--calls", "30"])
+        .arg(&path)
+        .output()?;
+    assert!(
+        !search.status.success(),
+        "VOPR must catch cross-sender race inside promise; stdout={} stderr={}",
+        String::from_utf8_lossy(&search.stdout),
+        String::from_utf8_lossy(&search.stderr)
+    );
+    let search_out = String::from_utf8(search.stdout)?;
+    let seed = extract_repro_seed(&search_out).ok_or("missing sim seed in promise output")?;
+
+    let repro1 = Command::new(mo_bin())
+        .args([
+            "test",
+            "--sim",
+            "--seed",
+            &seed.to_string(),
+            "--calls",
+            "30",
+        ])
+        .arg(&path)
+        .output()?;
+    let repro2 = Command::new(mo_bin())
+        .args([
+            "test",
+            "--sim",
+            "--seed",
+            &seed.to_string(),
+            "--calls",
+            "30",
+        ])
+        .arg(&path)
+        .output()?;
+    assert!(
+        !repro1.status.success(),
+        "reproducer seed {seed} did not fail; stdout={} stderr={}",
+        String::from_utf8_lossy(&repro1.stdout),
+        String::from_utf8_lossy(&repro1.stderr)
+    );
+    assert_eq!(repro1.stdout, repro2.stdout);
+
+    let json_run = Command::new(mo_bin())
+        .args([
+            "test",
+            "--json",
+            "--sim",
+            "--seed",
+            &seed.to_string(),
+            "--calls",
+            "30",
+        ])
+        .arg(&path)
+        .output()?;
+    assert!(!json_run.status.success());
+    let json_text = String::from_utf8(json_run.stdout)?;
+    let lines: Vec<&str> = json_text.lines().collect();
+    assert_eq!(
+        lines.len(),
+        3,
+        "expected version, result, totals: {json_text}"
+    );
+    assert!(lines[0].contains("\"record\":\"version\""));
+    assert!(
+        lines[1].contains("\"record\":\"result\"") && lines[1].contains("\"sim\":\"sim seed "),
+        "result record must embed sim field: {}",
+        lines[1]
+    );
+    assert!(lines[2].contains("\"record\":\"totals\""));
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn vopr_cli_flag_validation_and_chaos_without_sim_crashes() -> Result<(), Box<dyn Error>> {
+    let src = r#"module Main
+use Process
+
+test "unsupervised spawn is not killed by --chaos without --sim-crashes"
+  processes = Processes.simulated(1)
+  (tx, rx) = Processes.open_mailbox[Int](processes, 4) or stop "open"
+  _ = Process.spawn_linked[Unit](processes, fn(_in)
+    case tx.send(99)
+      Ok(_): Unit
+      Error(_): Unit
+    end
+  end) or stop "spawn"
+  assert rx.receive(5.seconds) == Ok(99)
+  rx.close
+end
+"#;
+    let (dir, path) = temp_program("chaos-no-crash", src)?;
+    let ok = Command::new(mo_bin())
+        .args(["test", "--sim", "--chaos", "--sim-runs", "16"])
+        .arg(&path)
+        .output()?;
+    assert!(
+        ok.status.success(),
+        "--sim --chaos without --sim-crashes must not kill workers: stdout={} stderr={}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    for bad_args in [
+        vec!["test", "--seed", "7"],
+        vec!["test", "--chaos-runs", "4"],
+        vec!["test", "--sim", "--list"],
+        vec!["test", "--sim", "--mutants"],
+    ] {
+        let bad = Command::new(mo_bin()).args(&bad_args).arg(&path).output()?;
+        assert_eq!(
+            bad.status.code(),
+            Some(2),
+            "expected exit 2 for {bad_args:?}, got {:?}: {}",
+            bad.status.code(),
+            String::from_utf8_lossy(&bad.stderr)
+        );
+    }
+
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }

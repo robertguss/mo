@@ -1998,6 +1998,30 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             None,
         ));
     }
+    let sim_active = out.sim || out.sim_runs.is_some() || out.sim_duplicates || out.sim_crashes;
+    if out.chaos_runs.is_some() && !out.chaos {
+        return Err(refuse(
+            "--chaos-runs requires --chaos",
+            Some(b"--chaos-runs"),
+            None,
+        ));
+    }
+    if out.seed.is_some() && !sim_active && !out.chaos {
+        return Err(refuse(
+            "--seed requires --sim or --chaos",
+            Some(b"--seed"),
+            None,
+        ));
+    }
+    if (sim_active || out.chaos)
+        && (out.list || out.mutants || out.strength.is_some() || out.source_bundle)
+    {
+        return Err(refuse(
+            "--sim and --chaos cannot be combined with --list, --mutants, --strength or --bundle",
+            Some(if sim_active { b"--sim" } else { b"--chaos" }),
+            None,
+        ));
+    }
     let checks = out.command == Command::Test && out.source_bundle;
     if checks
         && (out.json || out.strength.is_some() || (seen & (planned | FlagId::Seconds.bit())) != 0)

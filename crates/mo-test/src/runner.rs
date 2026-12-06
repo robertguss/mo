@@ -596,44 +596,25 @@ pub(crate) fn build_sim_config(
     if config.sim_duplicates {
         sim.duplicate_rate_pct = 25;
     }
-    if config.sim_crashes || config.chaos {
+    if config.sim_crashes {
         sim.crash_rate_pct = 20;
     }
     sim.active_faults = active_faults;
     sim
 }
 
-pub(crate) fn format_sim_reproduce(config: &TestConfig, seed: u64) -> String {
-    let mut repro = format!("mo test --sim --seed {seed}");
-    if config.sim_duplicates {
+pub(crate) fn format_sim_reproduce(sim: &SimConfig, chaos: bool) -> String {
+    let mut repro = format!("mo test --sim --seed {}", sim.seed);
+    if sim.duplicate_rate_pct > 0 {
         repro.push_str(" --sim-duplicates");
     }
-    if config.sim_crashes {
+    if sim.crash_rate_pct > 0 {
         repro.push_str(" --sim-crashes");
     }
-    if config.chaos {
+    if chaos {
         repro.push_str(" --chaos");
     }
     repro
-}
-
-pub(crate) fn write_note_line(output: &mut dyn Write, json: bool, key: &str, note: &str) {
-    if json {
-        let mut escaped = String::new();
-        for ch in note.chars() {
-            match ch {
-                '"' => escaped.push_str("\\\""),
-                '\\' => escaped.push_str("\\\\"),
-                '\n' => escaped.push_str("\\n"),
-                '\r' => escaped.push_str("\\r"),
-                '\t' => escaped.push_str("\\t"),
-                c => escaped.push(c),
-            }
-        }
-        let _ = writeln!(output, "{{\"{key}\":\"{escaped}\"}}");
-    } else {
-        let _ = writeln!(output, "  {note}");
-    }
 }
 
 #[expect(
@@ -732,11 +713,11 @@ fn run_one(
         let mut outcome_acc = None;
         for i in 0..runs {
             let seed = config.sim_seed.wrapping_add(i as u64);
-            let chaos_opt = config
-                .chaos
-                .then(|| (seed, chaos::CHAOS_RATES[i % chaos::CHAOS_RATES.len()], None));
+            let rate = chaos::CHAOS_RATES[(seed as usize) % chaos::CHAOS_RATES.len()];
+            let chaos_opt = config.chaos.then_some((seed, rate, None));
             let sim_cfg = build_sim_config(config, seed, None);
-            let (out, _, sim_report, recording) = run_once(chaos_opt.clone(), Some(sim_cfg));
+            let (out, _, sim_report, recording) =
+                run_once(chaos_opt.clone(), Some(sim_cfg.clone()));
             let Some(out) = out else {
                 outcome_acc = None;
                 break;
@@ -745,8 +726,19 @@ fn run_one(
                 outcome_acc = Some(Some(out));
                 continue;
             }
+            if config.first_failure {
+                let total = sim_report.as_ref().map_or(0, |r| r.faults.len());
+                let trace_desc = sim_report.map_or_else(String::new, |r| r.short_trace(12));
+                let repro = format_sim_reproduce(&sim_cfg, config.chaos);
+                sim_note = Some(format!(
+                    "sim seed {seed}; minimal faults ({total} of {total}): unshrunk; trace: {trace_desc}; reproduce: {repro}"
+                ));
+                outcome_acc = Some(Some(out));
+                recorded = recording;
+                break;
+            }
             let total_initial_faults = sim_report.as_ref().map_or(0, |r| r.faults.len());
-            let mut base_sim = build_sim_config(config, seed, None);
+            let mut base_sim = sim_cfg;
             let try_disable = |candidate: &SimConfig| -> bool {
                 let (again, _, _, _) = run_once(chaos_opt.clone(), Some(candidate.clone()));
                 !matches!(again, Some(Outcome::Returned(_)) | None)
@@ -801,7 +793,8 @@ fn run_one(
             let minimal_set: BTreeSet<usize> = minimal.iter().copied().collect();
             let mut final_cfg = base_sim;
             final_cfg.active_faults = Some(minimal_set);
-            let (_, _, minimal_report, _) = run_once(chaos_opt, Some(final_cfg));
+            let (minimal_out, _, minimal_report, minimal_recording) =
+                run_once(chaos_opt, Some(final_cfg.clone()));
             let active_report = minimal_report.or(pruned_report).or(sim_report);
             let actual_faults = active_report
                 .as_ref()
@@ -816,14 +809,21 @@ fn run_one(
                     .join(", ")
             };
             let trace_desc = active_report.map_or_else(String::new, |r| r.short_trace(12));
-            let repro = format_sim_reproduce(config, seed);
+            let repro = format_sim_reproduce(&final_cfg, config.chaos);
             sim_note = Some(format!(
                 "sim seed {seed}; minimal faults ({} of {}): {fault_desc}; trace: {trace_desc}; reproduce: {repro}",
                 actual_faults.len(),
                 total_initial_faults
             ));
-            outcome_acc = Some(Some(out));
-            recorded = recording;
+            if let Some(mout) = minimal_out
+                && !matches!(mout, Outcome::Returned(_))
+            {
+                outcome_acc = Some(Some(mout));
+                recorded = minimal_recording;
+            } else {
+                outcome_acc = Some(Some(out));
+                recorded = recording;
+            }
             break;
         }
         outcome_acc.unwrap_or_default()
@@ -832,7 +832,7 @@ fn run_one(
         let mut outcome_acc = None;
         for i in 0..runs {
             let seed = config.chaos_seed.wrapping_add(i as u64);
-            let rate = chaos::CHAOS_RATES[i % chaos::CHAOS_RATES.len()];
+            let rate = chaos::CHAOS_RATES[(seed as usize) % chaos::CHAOS_RATES.len()];
             let (out, controller, _, recording) = run_once(Some((seed, rate, None)), None);
             let Some(out) = out else {
                 outcome_acc = None;
@@ -842,6 +842,15 @@ fn run_one(
                 outcome_acc = Some(Some(out));
                 continue;
             }
+            if config.first_failure {
+                let total = controller.map_or(0, |c| c.recorded_faults().len());
+                chaos_note = Some(format!(
+                    "chaos seed {seed} rate {rate}%; minimal chaos faults ({total} of {total}): unshrunk; reproduce: mo test --chaos --seed {seed}"
+                ));
+                outcome_acc = Some(Some(out));
+                recorded = recording;
+                break;
+            }
             let fired_events = controller.map_or_else(Vec::new, |c| c.recorded_faults());
             let fired: Vec<usize> = fired_events.iter().map(|e| e.index).collect();
             let mut reproduces = |subset: &BTreeSet<usize>| -> bool {
@@ -849,6 +858,9 @@ fn run_one(
                 !matches!(again, Some(Outcome::Returned(_)) | None)
             };
             let minimal = chaos::shrink_chaos_faults(&mut reproduces, &fired);
+            let minimal_set: BTreeSet<usize> = minimal.iter().copied().collect();
+            let (minimal_out, _, _, minimal_recording) =
+                run_once(Some((seed, rate, Some(minimal_set))), None);
             let fault_desc = if minimal.is_empty() {
                 "no injected fault needed".to_string()
             } else {
@@ -868,8 +880,15 @@ fn run_one(
                 minimal.len(),
                 fired.len()
             ));
-            outcome_acc = Some(Some(out));
-            recorded = recording;
+            if let Some(mout) = minimal_out
+                && !matches!(mout, Outcome::Returned(_))
+            {
+                outcome_acc = Some(Some(mout));
+                recorded = minimal_recording;
+            } else {
+                outcome_acc = Some(Some(out));
+                recorded = recording;
+            }
             break;
         }
         outcome_acc.unwrap_or_default()
@@ -941,6 +960,8 @@ fn run_one(
         microseconds: elapsed_us,
         promise: None,
         recovery: None,
+        chaos_note: chaos_note.as_deref(),
+        sim_note: sim_note.as_deref(),
     };
     let shown = write_test_result(output, config.json, sources, &result);
     if !shown {
@@ -950,12 +971,6 @@ fn run_one(
             obs.span,
             Some(&obs.name),
         );
-    }
-    if let Some(note) = chaos_note {
-        write_note_line(output, config.json, "chaos", &note);
-    }
-    if let Some(note) = sim_note {
-        write_note_line(output, config.json, "sim", &note);
     }
     shown
 }

@@ -1035,7 +1035,10 @@ impl<'a> Process<'a> {
             RewindEntry::Main(_) => return stop("invalid rewind entry function"),
         };
         if steps_done == 0
-            && (self.host.trace_player().is_some_and(|p| p.has_process_wakes())
+            && (self
+                .host
+                .trace_player()
+                .is_some_and(|p| p.has_process_wakes())
                 || scheduler::image_uses_processes(&self.image.file))
         {
             return scheduler::run_rewind(scheduler::RunRewindRequest {

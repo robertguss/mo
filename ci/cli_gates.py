@@ -446,12 +446,19 @@ def structured_tasks(binary):
             '  if (a, b, winner) == (42, 43, Some(2)): 0 else: 1\n'
             'end\n',
         )
+        trace = one / "tasks.motrace"
         started = time.monotonic()
-        result = run(binary, ["run", str(src)], 0, timeout=8)
+        result = run(binary, ["run", "--record", str(trace), str(src)], 0, timeout=8)
         elapsed = time.monotonic() - started
         assert elapsed < 2.5, elapsed
         assert result.stdout == b"42,43,2\n", result
+        replay = run(binary, ["replay", "--json", str(trace)], 0)
+        assert b'"verdict":"reproduced"' in replay.stdout, replay
+        assert run(binary, ["replay", "--json", str(trace)], 0).stdout == replay.stdout
+        rewound = run(binary, ["rewind", "--json", "--back", "5", str(trace)], 0)
+        assert run(binary, ["rewind", "--json", "--back", "5", str(trace)], 0).stdout == rewound.stdout
 
+        failed = one / "failed.motrace"
         src.write_text(
             'module Main\n'
             'use Task\n'
@@ -469,9 +476,10 @@ def structured_tasks(binary):
             'end\n',
         )
         started = time.monotonic()
-        failure = run(binary, ["run", str(src)], 70, timeout=5)
+        failure = run(binary, ["run", "--record", str(failed), str(src)], 70, timeout=5)
         assert time.monotonic() - started < 3, failure.stderr
         assert b"branch stopped" in failure.stderr, failure.stderr
+        assert b'"verdict":"reproduced"' in run(binary, ["replay", "--json", str(failed)], 0).stdout
 
         src.write_text(
             'module Main\n'

@@ -1172,14 +1172,19 @@ the same arguments, it always gives the same result.
 | `Command` | run confined external programs inside one folder (with `use Command`) |
 | `SecureRandom` | draw cryptographically secure random bytes |
 | `Files.File` | read, write, resize, sync and lock bytes at arbitrary offsets on one open file |
+| `Processes` | spawn concurrent Mo processes, open mailboxes, and monitor, link or stop child processes |
+| `Pid(T)` | send typed `T` messages to one mailbox |
+| `Mailbox(T)` | receive typed `T` messages and exit or monitor signals from one mailbox |
+| `MonitorRef` | identify one active process monitor |
+| `ProcessId` | name one Mo process across monitoring, linking and stopping |
 
 ### 11.2 main
 
 `main` lists the capabilities the program needs, in any order and at most one
 of each type. The runtime hands over exactly those, so a program's whole
 authority is on its first line. The `Files`, `ReadFiles`, `Sqlite` or `Command` it gets reach the
-folder the program was started in. `main` can't list a `Connection`, a `Sqlite.Database`
-or a `Files.File`: a program gets them only from a `Network`, a `Sqlite`, a `Files` or a `ReadFiles`.
+folder the program was started in. `main` can't list a `Connection`, a `Sqlite.Database`,
+a `Files.File`, a `Command.Process`, a `Pid`, a `Mailbox`, a `MonitorRef` or a `ProcessId`: a program gets them only from a `Network`, a `Sqlite`, a `Files`, a `ReadFiles`, a `Command` or a `Processes`.
 
 `main` returns nothing, and the program exits with status 0; or an `Int`, the
 exit status, from 0 to 255; or `Result(Unit, E)` (exit 0 on `Ok(Unit)`) or
@@ -1206,7 +1211,8 @@ reaches only that folder, `files.read_only` returns a `ReadFiles`, which can
 only read, `network.allow_hosts(["api.example.com:443"])` returns a
 `Network` that opens connections only to the listed destinations, and
 `command.within("work").allow_programs(["mo", "git"])` narrows a `Command` to
-that folder and those program basenames (section 14).
+that folder and those program basenames, and `processes.max_children(n)` returns
+`Result(Processes, Process.SpawnError)` with a capped child-process budget (section 14).
 Calling `within` with a path that would leave the folder, such as `".."`, gives
 a capability that reaches nothing (section 14). Pass each function the least it
 needs:
@@ -1246,7 +1252,7 @@ summary = try summarize(files.within("reports").read_only)
   Receive reports `Process.TimedOut` or `Process.Closed`. Ask uses
   `Process.AskTimedOut`. Constructor names remain unique within a module
   (section 4.2), including when imported under an alias.
-- Use `processes.stop_process(id, timeout)` to request shutdown. An absent
+- Use `processes.stop_process(id, timeout)` to request shutdown of a child owned by `processes`'s budget (`Process.NotOwner` otherwise). An absent
   process can yield `Process.NotAlive`. The keyword `stop` still reports a bug.
   Only spec code can construct `Processes.simulated(seed)`.
 
@@ -1378,7 +1384,7 @@ after concatenating enclosing `scope` prefixes and normalizing `:param` segments
 on `Error(_)`), `Api.Request`, `Sqlite.Database` (matching a `sqlite`
 clause by parameter name, ignoring a leading `_`), an actor handle (matching an
 `actor` clause by parameter name and type, ignoring a leading `_`), a capability (`Sqlite`,
-`Network`, `Command`, `Clock`, `Random`, `SecureRandom`, `Files`, `ReadFiles`, `Env` or `Console`), a
+`Network`, `Command`, `Clock`, `Random`, `SecureRandom`, `Files`, `ReadFiles`, `Env`, `Console` or `Processes`), a
 `:param` scalar (`Int`, `Byte`, `BigInt`, `Decimal`, `Bool` or `Text`), an
 `Option` scalar query parameter, a required scalar query parameter on `get` or
 `delete`, or at most one `Json` request body parameter on `post`, `put` or
@@ -1715,6 +1721,7 @@ the lines written to standard output and standard error;
 map of the requests it answers (section 14); `Sqlite.fake()` and
 `Sqlite.in_memory()`, an in-memory SQLite capability (section 14);
 `Command.fake(replies)`, from a map of encoded command exchanges (section 14);
+`Processes.simulated(seed)`, a deterministic process scheduler (section 14);
 `Actor.start(ActorType)` and `Actor.start_at(ActorType, at)` for an actor handle
 (with `Actor.send`, `Actor.state`, `Actor.advance`, `Actor.crash` and
 `Actor.restart`); and `ApiTest.start(Module, ...)` (returning a reusable
@@ -1944,11 +1951,11 @@ and `Sqlite`, unless `--state-dir` names another folder for `Sqlite`.
 `mo run --sandbox [--root DIR] [--read-only] [--allow-hosts HOSTS]
 [--timeout SECONDS] [--max-work N] [--json] FILE.mo [ARGS...]` runs source under
 fail-closed capability and OS limits. It does not take `--record` or `--state-dir`.
-`mo test FILE` checks its examples,
-promises and tests. `mo test --record DIR FILE` writes a private `.motrace`
+`mo test [--sim [--sim-runs N] [--sim-duplicates] [--sim-crashes]] [--chaos [--chaos-runs N]] [--seed N] FILE` checks its examples,
+promises and tests (`--sim` explores deterministic VOPR process schedules and fault shrinking across `N` seeds, `16` by default or `1` with `--seed`; `--chaos` injects host I/O faults). `mo test --record DIR FILE` writes a private `.motrace`
 for each failing test and shrunk promise counterexample. `mo diff [OLD] NEW`
 compares `NEW` against `OLD`, or against Git `HEAD` when `OLD` is omitted. It reports authority changes (capability
-parameters and literal `within`, `read_only`, `allow_hosts` and `allow_programs` narrowings),
+parameters and literal `within`, `read_only`, `allow_hosts`, `allow_programs` and `max_children` narrowings),
 exposed signature, `api` route, `mcp` endpoint and `cors`, and actor call changes, state schema changes, and runs
 `OLD`'s promises, actor promises and examples against `NEW`, exiting 1 when
 authority expands or a contract fails or stops. `mo emit FILE -o OUT` checks the program as `mo check` does
@@ -2936,6 +2943,12 @@ variables and rejects loader-sensitive names, PATH, and TMPDIR.
 `allow_workspace_paths` grants paths resolved within the command folder.
 `allow_read_path` grants read access to a path resolved through ReadFiles.
 Commands take up to 512 arguments and 1 MiB of argument bytes.
+
+**Processes**: `spawn(options, worker)` and `spawn_linked(options, worker)` start isolated processes returning `Result(Pid(T), Process.SpawnError)`. `open_mailbox(capacity)` opens `(Pid(T), Mailbox(T))`, and `max_children(limit)` narrows the child budget. `monitor(inbox, target)`, `demonitor(monitor)`, `link(target)`, `unlink(target)`, `self_id` and `alive?(target)` observe or link processes. `stop_process(target, within)` stops a child within `processes`'s budget (`Process.NotOwner` outside it), and `Processes.simulated(seed)` makes a deterministic test scheduler (section 12.4).
+
+**Pid(T)**: `send(message: T) : Result(Unit, Process.SendError)` enqueues `message` without waiting (`Full`, `Dead` or `TooLarge`), and `send_wait(message: T, within: Duration) : Result(Unit, Process.SendError)` waits up to `within` for space (`SendTimedOut`, `Dead` or `TooLarge`). `alive? : Bool` tests whether the mailbox is open, and `id : ProcessId` returns the owner's process identifier.
+
+**Mailbox(T)**: `receive(within: Duration) : Result(T, Process.ReceiveError)` waits up to `within` for a typed message (`TimedOut` or `Closed`), and `receive_signal(within: Duration) : Result(Process.InboxItem(T), Process.ReceiveError)` also yields `Down` and `Exit` signals. `trap_exits(enabled: Bool) : Result(Unit, Process.ProcessError)` routes linked exits to this mailbox, `len : Int` counts queued items, and `close` closes the mailbox.
 
 **[Process](../../lib/process.mo)** provides `default_options`, `spawn`,
 `spawn_linked`, `with_mailbox` and `ask`. Its monitor, link, unlink and

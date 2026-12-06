@@ -114,8 +114,13 @@ fn library_catalog() -> Catalog {
             .or_insert_with(|| BTreeSet::from([primitive.signature.to_string()]));
     }
     for operation in HOSTOPS {
+        let name = if operation.module == "Processes" && operation.name == "stop" {
+            "stop_process"
+        } else {
+            operation.name
+        };
         entries
-            .entry(format!("{}.{}", operation.module, operation.name))
+            .entry(format!("{}.{name}", operation.module))
             .or_insert_with(|| BTreeSet::from([operation.signature.to_string()]));
     }
     entries
@@ -142,7 +147,10 @@ fn reference_excerpt(query: &str) -> Option<String> {
         let mut from = 0;
         for (offset, code) in paragraph.split(char::from(96)).enumerate() {
             if offset % 2 == 1 {
-                let name = code.split(['(', ':', ' ', '\n']).next().unwrap_or_default();
+                let name = code
+                    .split(['(', '[', ':', ' ', '\n'])
+                    .next()
+                    .unwrap_or_default();
                 if name == query || (relevant && name == member) {
                     let sentence_end = paragraph[from..]
                         .find(". ")

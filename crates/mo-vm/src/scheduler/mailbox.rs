@@ -254,7 +254,11 @@ impl Scheduler<'_, '_, '_> {
         }
     }
 
-    pub(super) fn try_enqueue_signal(&mut self, mailbox_id: u64, signal: SignalKind) -> Result<(), u64> {
+    pub(super) fn try_enqueue_signal(
+        &mut self,
+        mailbox_id: u64,
+        signal: SignalKind,
+    ) -> Result<(), u64> {
         let Some(slot) = self.mailboxes.get_mut(&mailbox_id) else {
             return Ok(());
         };

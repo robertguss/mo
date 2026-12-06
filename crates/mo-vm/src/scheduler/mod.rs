@@ -28,11 +28,11 @@ use crate::{
 };
 
 pub use sim::{SimConfig, SimFaultEvent, SimReport, SimTraceEvent};
+pub use types::make_simulated_processes_capability;
 pub(crate) use types::{
     BlockingIoSuspend, ClockSleepRequest, ProcessOpRequest, ProcessesCap, StepOutcome,
     is_process_host_op, make_real_processes_capability,
 };
-pub use types::make_simulated_processes_capability;
 
 #[cfg(test)]
 use sim::{SchedulerDriver, SimDriver};
@@ -763,10 +763,7 @@ impl Scheduler<'_, '_, '_> {
         };
 
         let pause_at_step = self.rewind_target.as_ref().map(|r| r.step);
-        let inspect_target = self
-            .rewind_target
-            .as_ref()
-            .and_then(|r| r.inspect.clone());
+        let inspect_target = self.rewind_target.as_ref().and_then(|r| r.inspect.clone());
 
         let (step_outcome, next_total_steps, work_left, captured) = {
             let observer = if pid == 0 {
@@ -964,7 +961,10 @@ impl Scheduler<'_, '_, '_> {
 
         let validated = clock_sleep_validate(&req.clock_val, req.duration_us);
         if let Some(recorder) = self.host.trace_recorder() {
-            let rec_res = validated.as_ref().map(|_| Value::Unit).map_err(clone_host_error);
+            let rec_res = validated
+                .as_ref()
+                .map(|_| Value::Unit)
+                .map_err(clone_host_error);
             recorder.record_host_op(
                 &self.image.file.types,
                 HostOpId::ClockSleep,

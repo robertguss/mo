@@ -192,7 +192,11 @@ pub fn clock_sleep_validate(cap: &Value, duration_us: i64) -> Result<ClockSleepK
             detail: None,
         });
     }
-    if let Some(wrapped) = cap.as_capability().inner.downcast_ref::<crate::chaos::ChaosCap>() {
+    if let Some(wrapped) = cap
+        .as_capability()
+        .inner
+        .downcast_ref::<crate::chaos::ChaosCap>()
+    {
         return clock_sleep_validate(&wrapped.inner, duration_us);
     }
     let Some(state) = cap.as_capability().inner.downcast_ref::<ClockState>() else {

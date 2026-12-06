@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::rc::Rc;
 
@@ -16,9 +17,10 @@ use mo_heap::Value;
 use mo_host::HostContext;
 use mo_lower::LoweredPromise;
 use mo_syntax::{SyntaxKind, TokenKind};
-use mo_vm::{CallObserver, ControlledOutcome, Defect, Image, Process};
+use mo_vm::{CallObserver, ControlledOutcome, Defect, Image, Process, SimConfig, SimReport};
 
 use crate::builders::{BuildTrace, BuilderShrinker, Builders};
+use crate::chaos;
 use crate::deadline::{Deadline, DeadlineState};
 use crate::fakes::Fakes;
 use crate::inputs::{InputFactory, InputKind, InputLimits, InputResult, InputShrinker, Inputs};
@@ -631,6 +633,7 @@ struct Trial<'a> {
     has_input: bool,
     returned: bool,
     recording: Option<(mo_host::TraceRecorder, u64, u32)>,
+    sim_report: Option<SimReport>,
 }
 
 impl<'a> Default for Trial<'a> {
@@ -647,6 +650,7 @@ impl<'a> Default for Trial<'a> {
             has_input: false,
             returned: false,
             recording: None,
+            sim_report: None,
         }
     }
 }
@@ -667,6 +671,7 @@ fn evaluate(
     let subject_recorder = recording.map(|config| config.start(subject_fn, process.host_mut()));
     let (outcome, steps) =
         process.call_controlled_counted(subject_fn, subject_args, Some(&mut keep));
+    let subject_sim_report = process.take_sim_report();
     trial.recording = subject_recorder.map(|recorder| (recorder, steps, subject_fn));
     let outcome = match outcome {
         ControlledOutcome::Returned(val) => {
@@ -677,6 +682,8 @@ fn evaluate(
             let recorder = recording.map(|config| config.start(promise_fn, process.host_mut()));
             let (outcome, steps) =
                 process.call_controlled_counted(promise_fn, promise_args, Some(&mut keep2));
+            let promise_sim_report = process.take_sim_report();
+            trial.sim_report = subject_sim_report.or(promise_sim_report);
             trial.recording = recorder.map(|recorder| (recorder, steps, promise_fn));
             match outcome {
                 ControlledOutcome::Returned(ans) => {
@@ -699,7 +706,10 @@ fn evaluate(
                 other => other,
             }
         }
-        other => other,
+        other => {
+            trial.sim_report = subject_sim_report;
+            other
+        }
     };
     match outcome {
         ControlledOutcome::Stopped(defect) => {
@@ -841,6 +851,7 @@ fn write_result(
     vacuity_line: u32,
     calls: u64,
     deadline: &Deadline,
+    sim_note: Option<&str>,
     output: &mut dyn Write,
     diags: &mut DiagBag,
     totals: &mut TestTotals,
@@ -938,6 +949,8 @@ fn write_result(
         microseconds: deadline.microseconds(),
         promise: Some(&details),
         recovery: None,
+        chaos_note: None,
+        sim_note,
     };
     if write_test_result(output, config.json, sources, &result) {
         return true;
@@ -1005,6 +1018,7 @@ pub fn run_promise_test(
             vacuity.tautology_line,
             0,
             &deadline.borrow(),
+            None,
             output,
             diags,
             totals,
@@ -1065,9 +1079,15 @@ pub fn run_promise_test(
     let mut known = true;
     let mut exhausted_inputs = false;
 
+    let sim_runs = if config.sim && !config.first_failure {
+        config.sim_runs.max(1)
+    } else {
+        1
+    };
+
     while calls < config.calls && deadline.borrow_mut().running() {
         let host = HostContext::stdio(Vec::new(), Vec::new());
-        let trial_sim_seed = config.sim_seed.wrapping_add(calls);
+        let trial_sim_seed = config.sim_seed;
         let mut proc = Process::new(image, config.limits, host);
         if config.sim {
             proc.set_sim_config(Some(crate::runner::build_sim_config(
@@ -1140,13 +1160,67 @@ pub fn run_promise_test(
             interrupted(diags, observation, &deadline.borrow());
             known = false;
             break;
-        } else if candidate.outcome != TestOutcome::Passed {
+        }
+        if candidate.outcome != TestOutcome::Passed {
             best = candidate;
             best_sim_seed = trial_sim_seed;
             fakes.keep();
             break;
-        } else {
-            seen_mask |= candidate.seen_mask;
+        }
+        seen_mask |= candidate.seen_mask;
+        if sim_runs > 1 && candidate.sim_report.is_some() {
+            fakes.keep();
+            let saved_input = candidate.input.clone();
+            let saved_trace = candidate.trace.clone();
+            let mut failed_schedule = false;
+            for s in 1..sim_runs {
+                if !deadline.borrow_mut().running() {
+                    break;
+                }
+                let s_seed = config.sim_seed.wrapping_add(s as u64);
+                let s_host = HostContext::stdio(Vec::new(), Vec::new());
+                let mut s_proc = Process::new(image, config.limits, s_host);
+                s_proc.set_sim_config(Some(crate::runner::build_sim_config(config, s_seed, None)));
+                fakes.reset_pending();
+                let mut copy_lim = limits;
+                let mut fac_muts: Vec<&mut (dyn InputFactory + '_)> =
+                    factories.iter_mut().map(Box::as_mut).collect();
+                let Ok(copied_vals) =
+                    inputs.copy(s_proc.heap(), &saved_input, &mut copy_lim, &mut fac_muts)
+                else {
+                    break;
+                };
+                let mut next_cand = Trial {
+                    process: Some(s_proc),
+                    trace: saved_trace.clone(),
+                    input: copied_vals,
+                    has_input: true,
+                    ..Trial::default()
+                };
+                if !evaluate(
+                    &mut next_cand,
+                    file,
+                    function,
+                    &deadline,
+                    config.recording.as_ref(),
+                ) {
+                    interrupted(diags, observation, &deadline.borrow());
+                    known = false;
+                    failed_schedule = true;
+                    break;
+                }
+                if next_cand.outcome != TestOutcome::Passed {
+                    best = next_cand;
+                    best_sim_seed = s_seed;
+                    fakes.keep();
+                    failed_schedule = true;
+                    break;
+                }
+                seen_mask |= next_cand.seen_mask;
+            }
+            if failed_schedule {
+                break;
+            }
         }
     }
 
@@ -1290,6 +1364,140 @@ pub fn run_promise_test(
         }
     }
 
+    let mut sim_note: Option<String> = None;
+    if known && config.sim && best.process.is_some() && best.outcome != TestOutcome::Passed {
+        let initial_report = best.sim_report.clone();
+        let total_initial = initial_report.as_ref().map_or(0, |r| r.faults.len());
+        let base_cfg = crate::runner::build_sim_config(config, best_sim_seed, None);
+        if !config.first_failure && initial_report.is_some() && deadline.borrow_mut().running() {
+            let saved_input = best.input.clone();
+            let saved_trace = best.trace.clone();
+            let target_outcome = best.outcome;
+            let target_cond = best.condition;
+            let mut run_cfg = |cfg: &SimConfig| -> Option<Trial<'_>> {
+                if !deadline.borrow_mut().running() {
+                    return None;
+                }
+                let s_host = HostContext::stdio(Vec::new(), Vec::new());
+                let mut s_proc = Process::new(image, config.limits, s_host);
+                s_proc.set_sim_config(Some(cfg.clone()));
+                fakes.reset_pending();
+                let mut copy_lim = limits;
+                let mut fac_muts: Vec<&mut (dyn InputFactory + '_)> =
+                    factories.iter_mut().map(Box::as_mut).collect();
+                let copied = inputs
+                    .copy(s_proc.heap(), &saved_input, &mut copy_lim, &mut fac_muts)
+                    .ok()?;
+                let mut cand = Trial {
+                    process: Some(s_proc),
+                    trace: saved_trace.clone(),
+                    input: copied,
+                    has_input: true,
+                    ..Trial::default()
+                };
+                evaluate(
+                    &mut cand,
+                    file,
+                    function,
+                    &deadline,
+                    config.recording.as_ref(),
+                )
+                .then_some(cand)
+            };
+            let still_fails = |cand: &Option<Trial<'_>>| -> bool {
+                cand.as_ref().is_some_and(|c| {
+                    c.outcome == target_outcome && (target_cond == 0 || c.condition == target_cond)
+                })
+            };
+            let mut pruned_cfg = base_cfg;
+            if pruned_cfg.enable_jitter {
+                let mut c = pruned_cfg.clone();
+                c.enable_jitter = false;
+                if still_fails(&run_cfg(&c)) {
+                    pruned_cfg = c;
+                }
+            }
+            if pruned_cfg.enable_timer_storms {
+                let mut c = pruned_cfg.clone();
+                c.enable_timer_storms = false;
+                if still_fails(&run_cfg(&c)) {
+                    pruned_cfg = c;
+                }
+            }
+            if pruned_cfg.enable_reorder {
+                let mut c = pruned_cfg.clone();
+                c.enable_reorder = false;
+                if still_fails(&run_cfg(&c)) {
+                    pruned_cfg = c;
+                }
+            }
+            if pruned_cfg.duplicate_rate_pct > 0 {
+                let mut c = pruned_cfg.clone();
+                c.duplicate_rate_pct = 0;
+                if still_fails(&run_cfg(&c)) {
+                    pruned_cfg = c;
+                }
+            }
+            if pruned_cfg.crash_rate_pct > 0 {
+                let mut c = pruned_cfg.clone();
+                c.crash_rate_pct = 0;
+                if still_fails(&run_cfg(&c)) {
+                    pruned_cfg = c;
+                }
+            }
+            let pruned_trial = run_cfg(&pruned_cfg);
+            let fired_events = pruned_trial
+                .as_ref()
+                .and_then(|t| t.sim_report.as_ref())
+                .map_or_else(Vec::new, |r| r.faults.clone());
+            let fired: Vec<usize> = fired_events.iter().map(|e| e.index).collect();
+            let mut reproduces = |subset: &BTreeSet<usize>| -> bool {
+                let mut c = pruned_cfg.clone();
+                c.active_faults = Some(subset.clone());
+                still_fails(&run_cfg(&c))
+            };
+            let minimal = chaos::shrink_ddmin(&mut reproduces, &fired);
+            let mut final_cfg = pruned_cfg;
+            final_cfg.active_faults = Some(minimal.into_iter().collect());
+            let minimal_trial = run_cfg(&final_cfg);
+            if still_fails(&minimal_trial)
+                && let Some(mt) = minimal_trial
+            {
+                best = mt;
+                fakes.keep();
+            }
+            let active_report = best
+                .sim_report
+                .clone()
+                .or_else(|| pruned_trial.and_then(|t| t.sim_report))
+                .or(initial_report);
+            let actual_faults = active_report
+                .as_ref()
+                .map_or_else(Vec::new, |r| r.faults.clone());
+            let fault_desc = if actual_faults.is_empty() {
+                "no injected fault needed".to_string()
+            } else {
+                actual_faults
+                    .iter()
+                    .map(|e| format!("#{} {}", e.index, e.kind))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let trace_desc = active_report.map_or_else(String::new, |r| r.short_trace(12));
+            let repro = crate::runner::format_sim_reproduce(&final_cfg, config.chaos);
+            sim_note = Some(format!(
+                "sim seed {best_sim_seed}; minimal faults ({} of {total_initial}): {fault_desc}; trace: {trace_desc}; reproduce: {repro}",
+                actual_faults.len()
+            ));
+        } else {
+            let trace_desc = initial_report.map_or_else(String::new, |r| r.short_trace(12));
+            let repro = crate::runner::format_sim_reproduce(&base_cfg, config.chaos);
+            sim_note = Some(format!(
+                "sim seed {best_sim_seed}; minimal faults ({total_initial} of {total_initial}): no injected fault needed; trace: {trace_desc}; reproduce: {repro}"
+            ));
+        }
+    }
+
     if known
         && let (Some(config), Some((recorder, steps, entry))) =
             (&config.recording, best.recording.take())
@@ -1315,20 +1523,7 @@ pub fn run_promise_test(
         );
     }
     if known {
-        let sim_note = if config.sim && best.outcome != TestOutcome::Passed {
-            let trace = best
-                .process
-                .as_mut()
-                .and_then(Process::take_sim_report)
-                .map_or_else(String::new, |r| r.short_trace(12));
-            let repro = crate::runner::format_sim_reproduce(config, best_sim_seed);
-            Some(format!(
-                "sim seed {best_sim_seed}; trace: {trace}; reproduce: {repro}"
-            ))
-        } else {
-            None
-        };
-        let ok = write_result(
+        write_result(
             config,
             program,
             sources,
@@ -1341,14 +1536,11 @@ pub fn run_promise_test(
             vacuity_line,
             calls,
             &deadline.borrow(),
+            sim_note.as_deref(),
             output,
             diags,
             totals,
-        );
-        if let Some(note) = sim_note {
-            crate::runner::write_note_line(output, config.json, "sim", &note);
-        }
-        ok
+        )
     } else {
         true
     }
