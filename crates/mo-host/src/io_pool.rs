@@ -177,14 +177,16 @@ enum BlockingIoWorkInner {
 
 pub struct BlockingIoWork(BlockingIoWorkInner);
 
+struct PureHostOpDone {
+    loan: Option<ReturnedLoan>,
+    result: Result<PureIoPayload, HostError>,
+}
+
 enum BlockingIoDoneInner {
     NetConnect(AsyncNetConnectOutput),
     ConnSend(AsyncConnSendOutput),
     ConnRecv(AsyncConnRecvOutput),
-    PureHostOp {
-        loan: Option<ReturnedLoan>,
-        result: Result<PureIoPayload, HostError>,
-    },
+    PureHostOp(Box<PureHostOpDone>),
     Panicked,
 }
 
@@ -256,10 +258,7 @@ fn run_pure_host_io(
     let worker_limit = pure.heap_limit.max(IO_TRANSFER_BYTES);
     let heap = Heap::new(worker_limit);
     let mut returned_loan = None;
-    let serialize_db_close = match &pure.cap {
-        WorkerCapSource::Database { .. } => true,
-        _ => false,
-    };
+    let serialize_db_close = matches!(&pure.cap, WorkerCapSource::Database { .. });
     let mut cap_holder: Option<Value> = None;
 
     let result = (|| -> Result<PureIoPayload, HostError> {
@@ -339,7 +338,7 @@ impl BlockingIoWork {
             BlockingIoWorkInner::ConnRecv(req) => BlockingIoDoneInner::ConnRecv(req.run()),
             BlockingIoWorkInner::PureHostOp(pure) => {
                 let (loan, result) = run_pure_host_io(*pure);
-                BlockingIoDoneInner::PureHostOp { loan, result }
+                BlockingIoDoneInner::PureHostOp(Box::new(PureHostOpDone { loan, result }))
             }
         }));
         match res {
@@ -591,7 +590,8 @@ pub fn finish_blocking_io(
             pending.conn_cap.as_ref(),
             out,
         ),
-        BlockingIoDoneInner::PureHostOp { loan, result } => {
+        BlockingIoDoneInner::PureHostOp(done_op) => {
+            let PureHostOpDone { loan, result } = *done_op;
             if let (Some(target), Some(returned)) = (&pending.loaned_cap, loan) {
                 match returned {
                     ReturnedLoan::Database(db_loan) => {

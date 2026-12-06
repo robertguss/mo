@@ -502,15 +502,26 @@ fn build_body_parents(body: &CheckedBody) -> Vec<Option<(usize, usize)>> {
     parents
 }
 
+type BodyParents = Vec<Option<(usize, usize)>>;
+
+struct SubjectSpec {
+    spec_idx: usize,
+    parents: BodyParents,
+}
+
+struct NonEscapingEnv<'a> {
+    interfaces: &'a ModuleInterfaces,
+    signatures: &'a Signatures,
+    non_escaping: &'a [u32],
+    sym_to_func: &'a HashMap<SymRef, usize>,
+}
+
 fn binding_non_escaping_in_body(
+    env: &NonEscapingEnv<'_>,
     tree: &SyntaxTree,
-    interfaces: &ModuleInterfaces,
-    signatures: &Signatures,
     body: &CheckedBody,
     parents: &[Option<(usize, usize)>],
     bid: crate::ids::CheckedBindingId,
-    non_escaping: &[u32],
-    sym_to_func: &HashMap<SymRef, usize>,
 ) -> bool {
     for (r_idx, row) in body.items.iter().enumerate() {
         if row.binding != Some(bid) || !row.operands.is_empty() {
@@ -529,7 +540,7 @@ fn binding_non_escaping_in_body(
             if is_indirect_fn_call(p, tree) && slot == 0 {
                 break true;
             }
-            if is_direct_fn_call(p, interfaces) {
+            if is_direct_fn_call(p, env.interfaces) {
                 let param_idx = if p.receiver.is_some() && p.operands.first().copied() == p.receiver
                 {
                     Some(slot as u32)
@@ -543,9 +554,9 @@ fn binding_non_escaping_in_body(
                         p.symbol,
                         p.native.as_deref(),
                         pi,
-                        non_escaping,
-                        sym_to_func,
-                        signatures,
+                        env.non_escaping,
+                        env.sym_to_func,
+                        env.signatures,
                     );
                 }
             }
@@ -564,9 +575,9 @@ fn binding_non_escaping_in_body(
                 sc.callee_symbol,
                 sc.callee_native.as_deref(),
                 sc.param_index,
-                non_escaping,
-                sym_to_func,
-                signatures,
+                env.non_escaping,
+                env.sym_to_func,
+                env.signatures,
             )
         });
         if !lam_ok {
@@ -585,9 +596,9 @@ fn compute_non_escaping_params(
 ) -> (Vec<u32>, HashMap<SymRef, usize>) {
     let mut sym_to_func = HashMap::with_capacity(functions.len());
     let mut non_escaping = vec![0u32; functions.len()];
-    let mut fn_parents: Vec<Vec<Option<(usize, usize)>>> = Vec::with_capacity(functions.len());
-    let mut subject_specs: Vec<Vec<(usize, Vec<Option<(usize, usize)>>)>> =
-        vec![Vec::new(); functions.len()];
+    let mut fn_parents: Vec<BodyParents> = Vec::with_capacity(functions.len());
+    let mut subject_specs: Vec<Vec<SubjectSpec>> =
+        (0..functions.len()).map(|_| Vec::new()).collect();
 
     for (i, func) in functions.iter().enumerate() {
         sym_to_func.insert(func.symbol, i);
@@ -612,7 +623,10 @@ fn compute_non_escaping_params(
             && non_escaping[subj.index()] != 0
             && !spec.parameters.is_empty()
         {
-            subject_specs[subj.index()].push((s_idx, build_body_parents(&spec.body)));
+            subject_specs[subj.index()].push(SubjectSpec {
+                spec_idx: s_idx,
+                parents: build_body_parents(&spec.body),
+            });
         }
     }
 
@@ -631,30 +645,25 @@ fn compute_non_escaping_params(
                 if (mask & (1u32 << k)) == 0 {
                     continue;
                 }
-                let mut safe = binding_non_escaping_in_body(
-                    tree,
+                let env = NonEscapingEnv {
                     interfaces,
                     signatures,
-                    &func.body,
-                    &fn_parents[i],
-                    bid,
-                    &non_escaping,
-                    &sym_to_func,
-                );
+                    non_escaping: &non_escaping,
+                    sym_to_func: &sym_to_func,
+                };
+                let mut safe =
+                    binding_non_escaping_in_body(&env, tree, &func.body, &fn_parents[i], bid);
                 if safe {
-                    for &(s_idx, ref sp_parents) in &subject_specs[i] {
-                        let spec = &specs[s_idx];
+                    for sp in &subject_specs[i] {
+                        let spec = &specs[sp.spec_idx];
                         if let Some(&s_bid) = spec.parameters.get(k) {
                             let stree = &modules.module(spec.module).syntax.tree;
                             if !binding_non_escaping_in_body(
+                                &env,
                                 stree,
-                                interfaces,
-                                signatures,
                                 &spec.body,
-                                sp_parents,
+                                &sp.parents,
                                 s_bid,
-                                &non_escaping,
-                                &sym_to_func,
                             ) {
                                 safe = false;
                                 break;

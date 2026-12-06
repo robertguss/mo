@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::error::Error;
 
@@ -75,7 +76,7 @@ fn make_test_scheduler<'a>(
             stack_bytes: 0,
             state: ProcState::Runnable,
             owned_mailboxes: Vec::new(),
-            trap_exits_mailbox: None,
+            trap_exits_mailboxes: Vec::new(),
             links: BTreeSet::new(),
             outgoing_monitors: BTreeSet::new(),
             incoming_monitors: BTreeSet::new(),
@@ -97,6 +98,8 @@ fn make_test_scheduler<'a>(
         total_steps: 0,
         driver: SchedulerDriver::Simulated(SimDriver::with_config(config)),
         forced_sim: true,
+        trace_scheduling: false,
+        bound_caps: Vec::new(),
         procs,
         live_children: 0,
         ready_queue,
@@ -114,6 +117,8 @@ fn make_test_scheduler<'a>(
         next_waiter_id: 1,
         next_io_id: 1,
         root_outcome: None,
+        rewind_target: None,
+        rewind_captured: None,
     }
 }
 
@@ -144,6 +149,7 @@ fn spawn_synthetic_child(
             capacity,
             queue: VecDeque::new(),
             data_count: 0,
+            signal_count: 0,
             closed: Rc::new(Cell::new(false)),
             send_waiters: VecDeque::new(),
             recv_waiter: None,
@@ -166,7 +172,7 @@ fn spawn_synthetic_child(
             stack_bytes: 0,
             state: ProcState::Runnable,
             owned_mailboxes: vec![mbox_id],
-            trap_exits_mailbox: None,
+            trap_exits_mailboxes: Vec::new(),
             links,
             outgoing_monitors: BTreeSet::new(),
             incoming_monitors: BTreeSet::new(),
@@ -200,6 +206,7 @@ fn run_fuzz_seed(
             capacity: 32,
             queue: VecDeque::new(),
             data_count: 0,
+            signal_count: 0,
             closed: Rc::new(Cell::new(false)),
             send_waiters: VecDeque::new(),
             recv_waiter: None,
@@ -208,7 +215,7 @@ fn run_fuzz_seed(
     );
     if let Some(root) = sched.procs.get_mut(&0) {
         root.owned_mailboxes.push(root_mbox);
-        root.trap_exits_mailbox = Some(root_mbox);
+        root.trap_exits_mailboxes.push(root_mbox);
     }
     let root_budget = ChildBudget::root();
     let mut rng = TestRng(seed ^ 0x517c_c1b7_2722_0a95);
@@ -320,7 +327,8 @@ fn run_fuzz_seed(
                     let mbox_id = live_mboxes[rng.pick(live_mboxes.len())];
                     let owner = sched.mailboxes[&mbox_id].owner_pid;
                     if let Some(p) = sched.procs.get_mut(&owner) {
-                        p.trap_exits_mailbox = Some(mbox_id);
+                        p.trap_exits_mailboxes.retain(|&id| id != mbox_id);
+                        p.trap_exits_mailboxes.push(mbox_id);
                     }
                 }
                 if live_pids.len() > 1 {

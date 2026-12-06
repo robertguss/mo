@@ -17,6 +17,7 @@ pub(crate) enum SpawnSeedError {
     Nodes,
     Untransferable,
     OutOfMemory,
+    ChildOutOfMemory,
 }
 
 impl From<HeapError> for SpawnSeedError {
@@ -102,12 +103,40 @@ pub(crate) struct WorkerClosureSeed {
     pub(crate) captures: Vec<SpawnSeed>,
 }
 
+struct SnapshotBudget {
+    bytes: usize,
+    limit: usize,
+    nodes: u32,
+}
+
+impl SnapshotBudget {
+    fn charge(&mut self, add_bytes: usize) -> Result<(), SpawnSeedError> {
+        self.bytes = self.bytes.saturating_add(add_bytes);
+        if self.bytes > self.limit {
+            return Err(SpawnSeedError::ChildOutOfMemory);
+        }
+        Ok(())
+    }
+
+    fn step_node(&mut self, depth: u32) -> Result<(), SpawnSeedError> {
+        if u64::from(depth) >= MO_LIMIT_SAVED_DEPTH {
+            return Err(SpawnSeedError::Depth);
+        }
+        if u64::from(self.nodes) >= MO_LIMIT_SAVED_NODES {
+            return Err(SpawnSeedError::Nodes);
+        }
+        self.nodes += 1;
+        Ok(())
+    }
+}
+
 impl WorkerClosureSeed {
     pub(crate) fn snapshot(
         heap: &Heap,
         file: &BytecodeFile,
         host: &mut HostContext,
         closure_val: &Value,
+        byte_limit: usize,
     ) -> Result<Self, SpawnSeedError> {
         let HeapObj::Closure {
             layout,
@@ -121,11 +150,22 @@ impl WorkerClosureSeed {
         if captures.len() != capture_types.len() {
             return Err(SpawnSeedError::Untransferable);
         }
-        let mut nodes = 0u32;
+        let mut budget = SnapshotBudget {
+            bytes: 0,
+            limit: byte_limit,
+            nodes: 0,
+        };
+        budget.charge(captures.len().saturating_mul(8))?;
         let mut seeded = Vec::with_capacity(captures.len());
         for (val, &ty) in captures.iter().zip(capture_types) {
             seeded.push(SpawnSeed::snapshot_inner(
-                heap, file, host, ty, val, 0, &mut nodes,
+                heap,
+                file,
+                host,
+                ty,
+                val,
+                0,
+                &mut budget,
             )?);
         }
         Ok(Self {
@@ -136,13 +176,13 @@ impl WorkerClosureSeed {
     }
 
     pub(crate) fn restore(
-        &self,
+        self,
         heap: &Heap,
         types: &TypeTable,
         host: &mut HostContext,
     ) -> Result<Value, SpawnSeedError> {
         let mut captures = Vec::with_capacity(self.captures.len());
-        for seed in &self.captures {
+        for seed in self.captures {
             captures.push(seed.restore(heap, types, host)?);
         }
         Ok(heap.alloc_closure(self.layout, self.function, captures)?)
@@ -157,15 +197,9 @@ impl SpawnSeed {
         ty: u32,
         value: &Value,
         depth: u32,
-        nodes: &mut u32,
+        budget: &mut SnapshotBudget,
     ) -> Result<Self, SpawnSeedError> {
-        if u64::from(depth) >= MO_LIMIT_SAVED_DEPTH {
-            return Err(SpawnSeedError::Depth);
-        }
-        if u64::from(*nodes) >= MO_LIMIT_SAVED_NODES {
-            return Err(SpawnSeedError::Nodes);
-        }
-        *nodes += 1;
+        budget.step_node(depth)?;
 
         let t = file.types.get(ty);
         match t.kind {
@@ -182,16 +216,26 @@ impl SpawnSeed {
                 let (start, end) = value.as_range();
                 Ok(Self::Range(start, end))
             }
-            TypeKind::Text => Ok(Self::Text(value.as_text().to_owned())),
-            TypeKind::Bytes => Ok(Self::Bytes(value.as_bytes().to_vec())),
+            TypeKind::Text => {
+                let s = value.as_text();
+                budget.charge(16usize.saturating_add(s.len()))?;
+                Ok(Self::Text(s.to_owned()))
+            }
+            TypeKind::Bytes => {
+                let b = value.as_bytes();
+                budget.charge(16usize.saturating_add(b.len()))?;
+                Ok(Self::Bytes(b.to_vec()))
+            }
             TypeKind::BigInt => {
                 let (sign, mag) = value.as_bigint();
+                budget.charge(16usize.saturating_add(mag.len()))?;
                 Ok(Self::BigInt(sign, mag.to_vec()))
             }
             TypeKind::Tuple => {
                 let HeapObj::Tuple { layout, fields } = value.as_heap_ref().obj() else {
                     return Err(SpawnSeedError::Untransferable);
                 };
+                budget.charge(16usize.saturating_add(fields.len().saturating_mul(8)))?;
                 let mut out = Vec::with_capacity(fields.len());
                 for (val, &field_ty) in fields.iter().zip(&t.parameters) {
                     out.push(Self::snapshot_inner(
@@ -201,7 +245,7 @@ impl SpawnSeed {
                         field_ty,
                         val,
                         depth + 1,
-                        nodes,
+                        budget,
                     )?);
                 }
                 Ok(Self::Tuple {
@@ -212,6 +256,7 @@ impl SpawnSeed {
             TypeKind::List => {
                 let elem_ty = t.parameters[0];
                 let list = value.as_list();
+                budget.charge(16usize.saturating_add(list.len().saturating_mul(8)))?;
                 let mut out = Vec::with_capacity(list.len());
                 for item in list {
                     out.push(Self::snapshot_inner(
@@ -221,7 +266,7 @@ impl SpawnSeed {
                         elem_ty,
                         item,
                         depth + 1,
-                        nodes,
+                        budget,
                     )?);
                 }
                 Ok(Self::List(out))
@@ -229,6 +274,7 @@ impl SpawnSeed {
             TypeKind::Set => {
                 let elem_ty = t.parameters[0];
                 let set = value.as_set();
+                budget.charge(16usize.saturating_add(set.len().saturating_mul(8)))?;
                 let mut out = Vec::with_capacity(set.len());
                 for item in set.iter() {
                     out.push(Self::snapshot_inner(
@@ -238,7 +284,7 @@ impl SpawnSeed {
                         elem_ty,
                         item,
                         depth + 1,
-                        nodes,
+                        budget,
                     )?);
                 }
                 Ok(Self::Set {
@@ -250,10 +296,11 @@ impl SpawnSeed {
                 let key_ty = t.parameters[0];
                 let val_ty = t.parameters[1];
                 let map = value.as_map();
+                budget.charge(16usize.saturating_add(map.len().saturating_mul(16)))?;
                 let mut out = Vec::with_capacity(map.len());
                 for (k, v) in map.iter() {
-                    let ks = Self::snapshot_inner(heap, file, host, key_ty, k, depth + 1, nodes)?;
-                    let vs = Self::snapshot_inner(heap, file, host, val_ty, v, depth + 1, nodes)?;
+                    let ks = Self::snapshot_inner(heap, file, host, key_ty, k, depth + 1, budget)?;
+                    let vs = Self::snapshot_inner(heap, file, host, val_ty, v, depth + 1, budget)?;
                     out.push((ks, vs));
                 }
                 Ok(Self::Map {
@@ -266,6 +313,7 @@ impl SpawnSeed {
                 let HeapObj::Record { layout, fields } = value.as_heap_ref().obj() else {
                     return Err(SpawnSeedError::Untransferable);
                 };
+                budget.charge(16usize.saturating_add(fields.len().saturating_mul(8)))?;
                 let mut out = Vec::with_capacity(fields.len());
                 for (val, field_def) in fields.iter().zip(&t.fields) {
                     out.push(Self::snapshot_inner(
@@ -275,7 +323,7 @@ impl SpawnSeed {
                         field_def.ty,
                         val,
                         depth + 1,
-                        nodes,
+                        budget,
                     )?);
                 }
                 Ok(Self::Record {
@@ -284,12 +332,16 @@ impl SpawnSeed {
                 })
             }
             TypeKind::Choice => {
+                if t.name.as_deref() == Some(mo_def::API_TEST_APP) {
+                    return Err(SpawnSeedError::Untransferable);
+                }
                 let tag = value.as_tag();
                 let case = &t.cases[tag as usize];
                 let mut out = Vec::with_capacity(case.fields.len());
                 match file.types.case_shape(ty, tag) {
                     CaseShape::Empty => {}
                     CaseShape::Inline | CaseShape::Ref | CaseShape::Boxed => {
+                        budget.charge(case.fields.len().saturating_mul(8))?;
                         for (idx, field_def) in case.fields.iter().enumerate() {
                             let child =
                                 heap.extract_case_field(&file.types, ty, value, tag, idx as u32);
@@ -300,7 +352,7 @@ impl SpawnSeed {
                                 field_def.ty,
                                 &child,
                                 depth + 1,
-                                nodes,
+                                budget,
                             )?);
                         }
                     }
@@ -320,6 +372,7 @@ impl SpawnSeed {
                 else {
                     return Err(SpawnSeedError::Untransferable);
                 };
+                budget.charge(16usize.saturating_add(captures.len().saturating_mul(8)))?;
                 let capture_types = &file.functions[*function as usize].capture_types;
                 let mut out = Vec::with_capacity(captures.len());
                 for (val, &cap_ty) in captures.iter().zip(capture_types) {
@@ -330,7 +383,7 @@ impl SpawnSeed {
                         cap_ty,
                         val,
                         depth + 1,
-                        nodes,
+                        budget,
                     )?);
                 }
                 Ok(Self::Closure {
@@ -416,31 +469,31 @@ impl SpawnSeed {
     }
 
     fn restore(
-        &self,
+        self,
         heap: &Heap,
         types: &TypeTable,
         host: &mut HostContext,
     ) -> Result<Value, SpawnSeedError> {
         match self {
             Self::Unit => Ok(Value::Unit),
-            Self::Bool(v) => Ok(Value::Bool(*v)),
-            Self::Byte(v) => Ok(Value::Byte(*v)),
-            Self::Int(v) => Ok(Value::Int(*v)),
-            Self::Float(v) => Ok(Value::Float(*v)),
-            Self::Char(v) => Ok(Value::Char(*v)),
-            Self::Time(v) => Ok(Value::Time(*v)),
-            Self::Duration(v) => Ok(Value::Duration(*v)),
-            Self::Decimal(v) => Ok(heap.decimal(*v)?),
-            Self::Range(start, end) => Ok(heap.range(*start, *end)?),
-            Self::Text(text) => Ok(heap.alloc_text(text.clone())?),
-            Self::Bytes(bytes) => Ok(heap.alloc_bytes(bytes.clone())?),
-            Self::BigInt(sign, mag) => Ok(heap.alloc_bigint(*sign, mag.clone())?),
+            Self::Bool(v) => Ok(Value::Bool(v)),
+            Self::Byte(v) => Ok(Value::Byte(v)),
+            Self::Int(v) => Ok(Value::Int(v)),
+            Self::Float(v) => Ok(Value::Float(v)),
+            Self::Char(v) => Ok(Value::Char(v)),
+            Self::Time(v) => Ok(Value::Time(v)),
+            Self::Duration(v) => Ok(Value::Duration(v)),
+            Self::Decimal(v) => Ok(heap.decimal(v)?),
+            Self::Range(start, end) => Ok(heap.range(start, end)?),
+            Self::Text(text) => Ok(heap.alloc_text(text)?),
+            Self::Bytes(bytes) => Ok(heap.alloc_bytes(bytes)?),
+            Self::BigInt(sign, mag) => Ok(heap.alloc_bigint(sign, mag)?),
             Self::Tuple { layout, fields } => {
                 let mut out = Vec::with_capacity(fields.len());
                 for f in fields {
                     out.push(f.restore(heap, types, host)?);
                 }
-                Ok(heap.construct(types, *layout, out)?)
+                Ok(heap.construct(types, layout, out)?)
             }
             Self::List(items) => {
                 let mut out = VecDeque::with_capacity(items.len());
@@ -450,7 +503,7 @@ impl SpawnSeed {
                 Ok(heap.alloc_list(out)?)
             }
             Self::Set { elem_ty, items } => {
-                let mut set = MoSet::new(*elem_ty);
+                let mut set = MoSet::new(elem_ty);
                 for item in items {
                     let v = item.restore(heap, types, host)?;
                     set.add(types, heap, v)?;
@@ -462,7 +515,7 @@ impl SpawnSeed {
                 val_ty,
                 entries,
             } => {
-                let mut map = MoMap::new(*key_ty, *val_ty);
+                let mut map = MoMap::new(key_ty, val_ty);
                 for (k, v) in entries {
                     let kv = k.restore(heap, types, host)?;
                     let vv = v.restore(heap, types, host)?;
@@ -475,14 +528,14 @@ impl SpawnSeed {
                 for f in fields {
                     out.push(f.restore(heap, types, host)?);
                 }
-                Ok(heap.construct(types, *layout, out)?)
+                Ok(heap.construct(types, layout, out)?)
             }
             Self::Choice { ty, tag, fields } => {
                 let mut out = Vec::with_capacity(fields.len());
                 for f in fields {
                     out.push(f.restore(heap, types, host)?);
                 }
-                Ok(heap.make_case(types, *ty, *tag, out)?)
+                Ok(heap.make_case(types, ty, tag, out)?)
             }
             Self::Closure {
                 layout,
@@ -493,20 +546,18 @@ impl SpawnSeed {
                 for c in captures {
                     out.push(c.restore(heap, types, host)?);
                 }
-                Ok(heap.alloc_closure(*layout, *function, out)?)
+                Ok(heap.alloc_closure(layout, function, out)?)
             }
             Self::Processes { ty, cap } => {
-                let inner: Rc<dyn std::any::Any> = cap.clone();
-                Ok(heap.alloc_capability(Capability::Processes, *ty, inner)?)
+                let inner: Rc<dyn std::any::Any> = cap;
+                Ok(heap.alloc_capability(Capability::Processes, ty, inner)?)
             }
-            Self::Pid { ty, pid } => {
-                Ok(heap.alloc_capability(Capability::Pid, *ty, Rc::new(*pid))?)
-            }
+            Self::Pid { ty, pid } => Ok(heap.alloc_capability(Capability::Pid, ty, Rc::new(pid))?),
             Self::MonitorRef { ty, id } => {
-                Ok(heap.alloc_capability(Capability::MonitorRef, *ty, Rc::new(*id))?)
+                Ok(heap.alloc_capability(Capability::MonitorRef, ty, Rc::new(id))?)
             }
             Self::ProcessId { ty, id } => {
-                Ok(heap.alloc_capability(Capability::ProcessId, *ty, Rc::new(*id))?)
+                Ok(heap.alloc_capability(Capability::ProcessId, ty, Rc::new(id))?)
             }
             Self::Actor(actor) => Ok(actor.restore(heap)?),
             Self::HostCap(cap) => Ok(cap.restore(host, heap, types)?),

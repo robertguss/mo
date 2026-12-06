@@ -669,9 +669,7 @@ impl<'a> Process<'a> {
     }
 
     pub fn make_real_capability(&mut self, ty: u32) -> Result<Value, mo_host::HostError> {
-        if self.image.file.types.get(ty).capability == Some(Capability::Processes)
-            && self.host.trace_player().is_none()
-        {
+        if self.image.file.types.get(ty).capability == Some(Capability::Processes) {
             return scheduler::make_real_processes_capability(&self.heap, ty).map_err(|_| {
                 HostError::OutOfMemory {
                     value_bytes_limit: false,
@@ -1036,6 +1034,23 @@ impl<'a> Process<'a> {
             }
             RewindEntry::Main(_) => return stop("invalid rewind entry function"),
         };
+        if steps_done == 0
+            && (self.host.trace_player().is_some_and(|p| p.has_process_wakes())
+                || scheduler::image_uses_processes(&self.image.file))
+        {
+            return scheduler::run_rewind(scheduler::RunRewindRequest {
+                image: self.image,
+                root_heap: &self.heap,
+                host: &mut self.host,
+                limits: self.limits,
+                fn_idx,
+                stack,
+                stack_bytes,
+                target_step: target,
+                limit,
+                inspect,
+            });
+        }
         let inspect_target =
             inspect.map(|(name, path)| (name.to_string(), path.map(str::to_string)));
         let mut ctx = ExecCtx {
@@ -1421,6 +1436,7 @@ impl ExecCtx<'_, '_, '_> {
             && self.observer.is_none()
             && self.pause_at_step.is_none()
             && self.keep_running.is_none()
+            && !self.host.has_trace_mode()
         {
             self.run_loop::<true>()
         } else {
@@ -2340,28 +2356,19 @@ impl ExecCtx<'_, '_, '_> {
                             None,
                         );
                     }
-                    if self.can_suspend
-                        && host_op == HostOpId::ClockSleep
-                        && self.host.trace_recorder().is_none()
-                        && self.host.trace_player().is_none()
-                        && self.host.chaos().is_none()
-                    {
+                    if self.can_suspend && host_op == HostOpId::ClockSleep {
                         debug_assert!(modes.iter().all(|&m| m == b'b'));
                         let clock_val = self.stack.scratch_args[0].clone();
                         let duration_us = self.stack.scratch_args[1].as_duration();
                         self.stack.scratch_args.clear();
-                        match mo_host::clock_sleep_validate(&clock_val, duration_us) {
-                            Ok(kind) => {
-                                return StepOutcome::ClockSleep(ClockSleepRequest {
-                                    clock_val,
-                                    is_fake: kind == mo_host::ClockSleepKind::Fake,
-                                    duration_us,
-                                    dest_reg: a[0],
-                                    next_pc,
-                                });
-                            }
-                            Err(err) => return self.host_error_step(err),
-                        }
+                        return StepOutcome::ClockSleep(ClockSleepRequest {
+                            clock_val,
+                            duration_us,
+                            dest_reg: a[0],
+                            result_ty,
+                            arg_types,
+                            next_pc,
+                        });
                     }
                     if self.can_suspend && self.offload_blocking_io {
                         let cancel = Arc::new(AtomicBool::new(false));

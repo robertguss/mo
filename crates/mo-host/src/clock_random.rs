@@ -192,7 +192,18 @@ pub fn clock_sleep_validate(cap: &Value, duration_us: i64) -> Result<ClockSleepK
             detail: None,
         });
     }
-    let state = crate::downcast_cap::<ClockState>(cap, "Clock capability");
+    if let Some(wrapped) = cap.as_capability().inner.downcast_ref::<crate::chaos::ChaosCap>() {
+        return clock_sleep_validate(&wrapped.inner, duration_us);
+    }
+    let Some(state) = cap.as_capability().inner.downcast_ref::<ClockState>() else {
+        if duration_us > (MO_TIME_MAX_US - MO_TIME_MIN_US) {
+            return Err(HostError::Bug {
+                reason: "time outside the years 1 to 9999",
+                detail: None,
+            });
+        }
+        return Ok(ClockSleepKind::Real);
+    };
     match state {
         ClockState::Fake { cell, .. } | ClockState::FakeJitter { cell, .. } => {
             let next = i128::from(cell.get()) + i128::from(duration_us);
@@ -217,47 +228,54 @@ pub fn clock_sleep_validate(cap: &Value, duration_us: i64) -> Result<ClockSleepK
 }
 
 pub fn clock_advance_fake(cap: &Value, duration_us: i64) -> Result<(), HostError> {
-    let state = crate::downcast_cap::<ClockState>(cap, "Clock capability");
-    match state {
-        ClockState::Fake { cell, .. } | ClockState::FakeJitter { cell, .. } => {
-            let next = i128::from(cell.get()) + i128::from(duration_us);
-            if next < i128::from(MO_TIME_MIN_US) || next > i128::from(MO_TIME_MAX_US) {
-                return Err(HostError::Bug {
-                    reason: "time outside the years 1 to 9999",
-                    detail: None,
-                });
-            }
-            cell.set(next as i64);
-            Ok(())
+    if let Some(cell) = clock_fake_cell(cap) {
+        let next = i128::from(cell.get()) + i128::from(duration_us);
+        if next < i128::from(MO_TIME_MIN_US) || next > i128::from(MO_TIME_MAX_US) {
+            return Err(HostError::Bug {
+                reason: "time outside the years 1 to 9999",
+                detail: None,
+            });
         }
-        ClockState::Real(_) => Ok(()),
+        cell.set(next as i64);
     }
+    Ok(())
 }
 
-pub fn clock_fake_now(cap: &Value) -> Option<i64> {
-    match cap.as_capability().inner.downcast_ref::<ClockState>()? {
-        ClockState::Fake { cell, .. } | ClockState::FakeJitter { cell, .. } => Some(cell.get()),
+pub fn clock_fake_cell(cap: &Value) -> Option<Rc<Cell<i64>>> {
+    let Value::Ref(r) = cap else {
+        return None;
+    };
+    let mo_heap::HeapObj::Capability(c) = r.obj() else {
+        return None;
+    };
+    if let Some(wrapped) = c.inner.downcast_ref::<crate::chaos::ChaosCap>() {
+        return clock_fake_cell(&wrapped.inner);
+    }
+    match c.inner.downcast_ref::<ClockState>()? {
+        ClockState::Fake { cell, .. } | ClockState::FakeJitter { cell, .. } => {
+            Some(Rc::clone(cell))
+        }
         ClockState::Real(_) => None,
     }
 }
 
+pub fn clock_fake_now(cap: &Value) -> Option<i64> {
+    clock_fake_cell(cap).map(|c| c.get())
+}
+
 pub fn clock_advance_fake_to(cap: &Value, target_us: i64) -> Result<(), HostError> {
-    let state = crate::downcast_cap::<ClockState>(cap, "Clock capability");
-    match state {
-        ClockState::Fake { cell, .. } | ClockState::FakeJitter { cell, .. } => {
-            if target_us > cell.get() {
-                if !(MO_TIME_MIN_US..=MO_TIME_MAX_US).contains(&target_us) {
-                    return Err(HostError::Bug {
-                        reason: "time outside the years 1 to 9999",
-                        detail: None,
-                    });
-                }
-                cell.set(target_us);
-            }
-            Ok(())
+    if let Some(cell) = clock_fake_cell(cap)
+        && target_us > cell.get()
+    {
+        if !(MO_TIME_MIN_US..=MO_TIME_MAX_US).contains(&target_us) {
+            return Err(HostError::Bug {
+                reason: "time outside the years 1 to 9999",
+                detail: None,
+            });
         }
-        ClockState::Real(_) => Ok(()),
+        cell.set(target_us);
     }
+    Ok(())
 }
 
 pub(crate) fn clock_is_fake_val(cap: &Value) -> bool {

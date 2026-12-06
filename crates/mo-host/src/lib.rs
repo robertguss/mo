@@ -20,7 +20,8 @@ pub mod trace_file;
 pub mod websocket;
 mod worker;
 pub use clock_random::{
-    ClockSleepKind, clock_advance_fake, clock_advance_fake_to, clock_fake_now, clock_sleep_validate,
+    ClockSleepKind, clock_advance_fake, clock_advance_fake_to, clock_fake_cell, clock_fake_now,
+    clock_sleep_validate,
 };
 pub use io_pool::{
     BlockingIoDone, BlockingIoRequest, BlockingIoWork, IoPool, PendingBlockingIo,
@@ -296,6 +297,7 @@ pub struct HostContext {
     trace_mode: Option<TraceMode>,
     task_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     chaos: Option<chaos::ChaosController>,
+    fake_clocks: Vec<Rc<std::cell::Cell<i64>>>,
 }
 
 impl HostContext {
@@ -329,6 +331,7 @@ impl HostContext {
             trace_mode: None,
             chaos: None,
             task_cancel: None,
+            fake_clocks: Vec::new(),
         }
     }
 
@@ -410,6 +413,7 @@ impl HostContext {
             trace_mode: None,
             chaos: None,
             task_cancel: None,
+            fake_clocks: Vec::new(),
         }
     }
 
@@ -454,6 +458,33 @@ impl HostContext {
 
     pub fn set_chaos(&mut self, controller: chaos::ChaosController) {
         self.chaos = Some(controller);
+    }
+
+    pub fn register_fake_clock(&mut self, cap: &Value) {
+        if let Some(cell) = clock_random::clock_fake_cell(cap) {
+            let ptr = Rc::as_ptr(&cell);
+            if !self.fake_clocks.iter().any(|c| Rc::as_ptr(c) == ptr) {
+                self.fake_clocks.push(cell);
+            }
+        }
+    }
+
+    pub fn advance_fake_clocks(&self, delta_us: u64) {
+        if delta_us == 0 {
+            return;
+        }
+        for cell in &self.fake_clocks {
+            let next = (i128::from(cell.get()) + i128::from(delta_us)).clamp(
+                i128::from(mo_def::limits::MO_TIME_MIN_US),
+                i128::from(mo_def::limits::MO_TIME_MAX_US),
+            ) as i64;
+            cell.set(next);
+        }
+    }
+
+    #[must_use]
+    pub fn has_trace_mode(&self) -> bool {
+        self.trace_mode.is_some()
     }
 
     #[must_use]
@@ -652,7 +683,11 @@ impl HostContext {
                 &files,
                 &folders,
             ),
-            FakeCapInit::Clock { time_us } => clock_random::make_fixed_clock(heap, ty, time_us),
+            FakeCapInit::Clock { time_us } => {
+                let val = clock_random::make_fixed_clock(heap, ty, time_us)?;
+                self.register_fake_clock(&val);
+                Ok(val)
+            }
             FakeCapInit::Random { seed } => clock_random::make_seeded_random(heap, ty, seed),
             FakeCapInit::SecureRandom { seed } => {
                 clock_random::make_seeded_secure_random(heap, ty, seed)
@@ -1011,7 +1046,9 @@ impl HostContext {
             }
 
             HostOpId::ClockFixed => {
-                clock_random::make_fixed_clock(heap, result_ty, args[0].as_time())
+                let val = clock_random::make_fixed_clock(heap, result_ty, args[0].as_time())?;
+                self.register_fake_clock(&val);
+                Ok(val)
             }
             HostOpId::ClockMonotonic => clock_random::clock_monotonic(&args[0]),
             HostOpId::ClockNow => clock_random::clock_now(&args[0]),
@@ -1100,13 +1137,17 @@ impl HostContext {
                 };
                 Ok(heap.alloc_capability(Capability::Sqlite, result_ty, Rc::new(wrapped))?)
             }
-            HostOpId::ClockWithJitter => clock_random::make_jitter_clock(
-                heap,
-                result_ty,
-                &args[0],
-                args[1].as_int(),
-                args[2].as_duration(),
-            ),
+            HostOpId::ClockWithJitter => {
+                let val = clock_random::make_jitter_clock(
+                    heap,
+                    result_ty,
+                    &args[0],
+                    args[1].as_int(),
+                    args[2].as_duration(),
+                )?;
+                self.register_fake_clock(&val);
+                Ok(val)
+            }
             HostOpId::FilesReadText
             | HostOpId::FilesStatRaw
             | HostOpId::ReadfilesStatRaw

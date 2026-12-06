@@ -1,0 +1,452 @@
+use std::cell::Cell;
+use std::collections::{BTreeSet, VecDeque};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use mo_bytecode::Capability;
+use mo_def::HostOpId;
+use mo_def::limits::{MO_LIMIT_DEFECT_TEXT_SIZE, MO_LIMIT_PROCESS_MAX_CHILDREN};
+use mo_heap::{Heap, HeapError, Value};
+use mo_host::{BlockingIoDone, PendingBlockingIo};
+
+use crate::rewind::{InspectedValue, RewindValue, StepSnapshot};
+use crate::{ControlledOutcome, Limits, VmStack};
+
+static NEXT_BUDGET_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) const SIM_PREEMPT_TICK_US: u64 = 100;
+pub(crate) const SIM_JITTER_MIN_REDUCTIONS: u64 = 16;
+pub(crate) const SIM_JITTER_SPAN_REDUCTIONS: u64 = 241;
+pub(crate) const REAL_CANCEL_POLL_MS: u64 = 5;
+
+pub(crate) const SEND_ERR_FULL: u32 = 0;
+pub(crate) const SEND_ERR_DEAD: u32 = 1;
+pub(crate) const SEND_ERR_TOO_LARGE: u32 = 2;
+
+pub(crate) const RECV_ERR_TIMED_OUT: u32 = 0;
+pub(crate) const RECV_ERR_CLOSED: u32 = 1;
+
+pub(crate) const SPAWN_ERR_TOO_MANY_CHILDREN: u32 = 0;
+pub(crate) const SPAWN_ERR_TOO_MANY_MAILBOXES: u32 = 1;
+pub(crate) const SPAWN_ERR_INVALID_OPTIONS: u32 = 2;
+pub(crate) const SPAWN_ERR_SHUTDOWN: u32 = 3;
+
+pub(crate) const PROC_ERR_TOO_MANY_MONITORS: u32 = 0;
+pub(crate) const PROC_ERR_TOO_MANY_LINKS: u32 = 1;
+pub(crate) const PROC_ERR_INVALID_TIMEOUT: u32 = 2;
+pub(crate) const PROC_ERR_NOT_ALIVE: u32 = 3;
+pub(crate) const PROC_ERR_NOT_OWNER: u32 = 4;
+
+pub(crate) const EXIT_TAG_NORMAL: u32 = 0;
+pub(crate) const EXIT_TAG_STOPPED: u32 = 1;
+pub(crate) const EXIT_TAG_OOM: u32 = 2;
+pub(crate) const EXIT_TAG_WORK_LIMIT: u32 = 3;
+pub(crate) const EXIT_TAG_KILLED: u32 = 4;
+pub(crate) const EXIT_TAG_SIMULATED_CRASH: u32 = 5;
+
+pub(crate) const INBOX_TAG_MESSAGE: u32 = 0;
+pub(crate) const INBOX_TAG_DOWN: u32 = 1;
+pub(crate) const INBOX_TAG_EXIT: u32 = 2;
+
+pub(crate) struct ChildBudget {
+    pub(crate) id: u64,
+    pub(crate) limit: u32,
+    pub(crate) used: Cell<u32>,
+    parent: Option<Rc<ChildBudget>>,
+}
+
+impl ChildBudget {
+    pub(crate) fn root() -> Rc<Self> {
+        Rc::new(Self {
+            id: NEXT_BUDGET_ID.fetch_add(1, Ordering::Relaxed),
+            limit: MO_LIMIT_PROCESS_MAX_CHILDREN as u32,
+            used: Cell::new(0),
+            parent: None,
+        })
+    }
+
+    pub(crate) fn narrow(self: &Rc<Self>, limit: u32) -> Rc<Self> {
+        if limit == self.limit {
+            return Rc::clone(self);
+        }
+        Rc::new(Self {
+            id: NEXT_BUDGET_ID.fetch_add(1, Ordering::Relaxed),
+            limit,
+            used: Cell::new(0),
+            parent: Some(Rc::clone(self)),
+        })
+    }
+
+    pub(crate) fn owns(&self, target: &Self) -> bool {
+        let mut cursor = Some(target);
+        while let Some(node) = cursor {
+            if node.id == self.id {
+                return true;
+            }
+            cursor = node.parent.as_deref();
+        }
+        false
+    }
+
+    pub(crate) fn can_reserve(&self) -> bool {
+        let mut cursor = Some(self);
+        while let Some(node) = cursor {
+            if node.used.get() >= node.limit {
+                return false;
+            }
+            cursor = node.parent.as_deref();
+        }
+        true
+    }
+
+    pub(crate) fn reserve(&self) {
+        let mut cursor = Some(self);
+        while let Some(node) = cursor {
+            node.used.set(node.used.get() + 1);
+            cursor = node.parent.as_deref();
+        }
+    }
+
+    pub(crate) fn release(&self) {
+        let mut cursor = Some(self);
+        while let Some(node) = cursor {
+            node.used.set(node.used.get().saturating_sub(1));
+            cursor = node.parent.as_deref();
+        }
+    }
+}
+
+impl Drop for ChildBudget {
+    fn drop(&mut self) {
+        let mut cursor = self.parent.take();
+        while let Some(rc) = cursor {
+            match Rc::try_unwrap(rc) {
+                Ok(mut inner) => cursor = inner.parent.take(),
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+pub(crate) struct ProcessesCap {
+    pub(crate) scheduler_id: Cell<u64>,
+    pub(crate) simulated_seed: Option<u64>,
+    pub(crate) budget: Rc<ChildBudget>,
+}
+
+pub(crate) fn make_real_processes_capability(heap: &Heap, ty: u32) -> Result<Value, HeapError> {
+    heap.alloc_capability(
+        Capability::Processes,
+        ty,
+        Rc::new(ProcessesCap {
+            scheduler_id: Cell::new(0),
+            simulated_seed: None,
+            budget: ChildBudget::root(),
+        }),
+    )
+}
+
+pub fn make_simulated_processes_capability(
+    heap: &Heap,
+    ty: u32,
+    seed: u64,
+) -> Result<Value, HeapError> {
+    heap.alloc_capability(
+        Capability::Processes,
+        ty,
+        Rc::new(ProcessesCap {
+            scheduler_id: Cell::new(0),
+            simulated_seed: Some(seed),
+            budget: ChildBudget::root(),
+        }),
+    )
+}
+
+pub(crate) fn is_process_host_op(op: HostOpId) -> bool {
+    matches!(
+        op,
+        HostOpId::ProcessesSpawn
+            | HostOpId::ProcessesSpawnLinked
+            | HostOpId::ProcessesOpenMailbox
+            | HostOpId::ProcessesMaxChildren
+            | HostOpId::ProcessesMonitor
+            | HostOpId::ProcessesDemonitor
+            | HostOpId::ProcessesLink
+            | HostOpId::ProcessesUnlink
+            | HostOpId::ProcessesStop
+            | HostOpId::ProcessesSelfId
+            | HostOpId::ProcessesAlive
+            | HostOpId::ProcessesSimulated
+            | HostOpId::PidSend
+            | HostOpId::PidSendWait
+            | HostOpId::PidAlive
+            | HostOpId::PidId
+            | HostOpId::MailboxReceive
+            | HostOpId::MailboxReceiveSignal
+            | HostOpId::MailboxTrapExits
+            | HostOpId::MailboxLen
+            | HostOpId::MailboxClose
+    )
+}
+
+pub(crate) fn truncate_exit_text(mut text: String) -> String {
+    let max_bytes = MO_LIMIT_DEFECT_TEXT_SIZE as usize;
+    if text.len() > max_bytes {
+        let mut end = max_bytes;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExitReason {
+    Normal,
+    Stopped(String),
+    OutOfMemory,
+    WorkLimit,
+    Killed,
+    SimulatedCrash,
+}
+
+impl ExitReason {
+    pub(crate) fn stopped(msg: impl Into<String>) -> Self {
+        Self::Stopped(truncate_exit_text(msg.into()))
+    }
+
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            Self::Normal => "normal".to_string(),
+            Self::Stopped(msg) => format!("stopped: {msg}"),
+            Self::OutOfMemory => "out of memory".to_string(),
+            Self::WorkLimit => "work limit".to_string(),
+            Self::Killed => "killed".to_string(),
+            Self::SimulatedCrash => "simulated crash".to_string(),
+        }
+    }
+}
+
+pub(crate) struct ProcessOpRequest {
+    pub(crate) op: HostOpId,
+    pub(crate) dest_reg: u32,
+    pub(crate) result_ty: u32,
+    pub(crate) next_pc: u32,
+    pub(crate) args: Vec<Value>,
+    pub(crate) arg_types: Vec<u32>,
+}
+
+pub(crate) struct ClockSleepRequest {
+    pub(crate) clock_val: Value,
+    pub(crate) duration_us: i64,
+    pub(crate) dest_reg: u32,
+    pub(crate) result_ty: u32,
+    pub(crate) arg_types: Vec<u32>,
+    pub(crate) next_pc: u32,
+}
+
+pub(crate) struct BlockingIoSuspend {
+    pub(crate) pending: PendingBlockingIo,
+    pub(crate) cancel: Arc<AtomicBool>,
+    pub(crate) dest_reg: u32,
+    pub(crate) next_pc: u32,
+}
+
+pub(crate) enum StepOutcome {
+    Done(ControlledOutcome),
+    Yielded,
+    ProcessOp(ProcessOpRequest),
+    ClockSleep(ClockSleepRequest),
+    BlockingIo(BlockingIoSuspend),
+}
+
+pub(crate) struct IoCompletion {
+    pub(crate) pid: u64,
+    pub(crate) io_id: u64,
+    pub(crate) done: BlockingIoDone,
+}
+
+pub(crate) enum SignalKind {
+    Down {
+        monitor_id: u64,
+        target_pid: u64,
+        reason: ExitReason,
+    },
+    Exit {
+        from_pid: u64,
+        reason: ExitReason,
+    },
+}
+
+pub(crate) enum MailboxEntry {
+    Data { sender: u64, bytes: Vec<u8> },
+    Signal(SignalKind),
+}
+
+impl MailboxEntry {
+    pub(crate) fn origin_pid(&self) -> u64 {
+        match self {
+            Self::Data { sender, .. } => *sender,
+            Self::Signal(SignalKind::Down { target_pid, .. }) => *target_pid,
+            Self::Signal(SignalKind::Exit { from_pid, .. }) => *from_pid,
+        }
+    }
+}
+
+pub(crate) struct SendWaiter {
+    pub(crate) waiter_id: u64,
+    pub(crate) sender_pid: u64,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) dest_reg: u32,
+    pub(crate) result_ty: u32,
+    pub(crate) next_pc: u32,
+    pub(crate) timer_id: u64,
+}
+
+pub(crate) struct RecvWaiter {
+    pub(crate) want_signals: bool,
+    pub(crate) dest_reg: u32,
+    pub(crate) result_ty: u32,
+    pub(crate) next_pc: u32,
+    pub(crate) timer_id: u64,
+}
+
+pub(crate) struct MailboxSlot {
+    pub(crate) owner_pid: u64,
+    pub(crate) capacity: usize,
+    pub(crate) queue: VecDeque<MailboxEntry>,
+    pub(crate) data_count: usize,
+    pub(crate) signal_count: usize,
+    pub(crate) closed: Rc<Cell<bool>>,
+    pub(crate) send_waiters: VecDeque<SendWaiter>,
+    pub(crate) recv_waiter: Option<RecvWaiter>,
+    pub(crate) attached_monitors: BTreeSet<u64>,
+}
+
+pub(crate) struct MonitorEntry {
+    pub(crate) watcher_pid: u64,
+    pub(crate) dest_mailbox_id: u64,
+    pub(crate) target_pid: u64,
+}
+
+pub(crate) struct StopWaiter {
+    pub(crate) caller_pid: u64,
+    pub(crate) dest_reg: u32,
+    pub(crate) result_ty: u32,
+    pub(crate) next_pc: u32,
+    pub(crate) timer_id: u64,
+}
+
+pub(crate) enum TimerEvent {
+    ReceiveTimeout {
+        pid: u64,
+        mailbox_id: u64,
+        dest_reg: u32,
+        result_ty: u32,
+        next_pc: u32,
+    },
+    SendWaitTimeout {
+        pid: u64,
+        mailbox_id: u64,
+        waiter_id: u64,
+        dest_reg: u32,
+        result_ty: u32,
+        next_pc: u32,
+    },
+    SleepWake {
+        pid: u64,
+        clock_val: Option<Value>,
+        target_fake_time_us: Option<i64>,
+        dest_reg: u32,
+        next_pc: u32,
+    },
+    StopEscalation {
+        target_pid: u64,
+    },
+}
+
+pub(crate) enum WaitState {
+    Receive {
+        mailbox_id: u64,
+        timer_id: u64,
+    },
+    SendWait {
+        mailbox_id: u64,
+        waiter_id: u64,
+        timer_id: u64,
+    },
+    Sleep {
+        timer_id: u64,
+    },
+    Stopping {
+        target_pid: u64,
+        timer_id: u64,
+    },
+    HostIo {
+        io_id: u64,
+        pending: Box<PendingBlockingIo>,
+        cancel: Arc<AtomicBool>,
+        dest_reg: u32,
+        next_pc: u32,
+    },
+}
+
+pub(crate) enum ProcState {
+    Runnable,
+    CompletingReceive {
+        mailbox_id: u64,
+        want_signals: bool,
+        dest_reg: u32,
+        result_ty: u32,
+        next_pc: u32,
+    },
+    Waiting(WaitState),
+}
+
+pub(crate) enum ProcHeap<'a> {
+    Borrowed(&'a Heap),
+    Owned(Heap),
+}
+
+impl ProcHeap<'_> {
+    pub(crate) fn as_heap(&self) -> &Heap {
+        match self {
+            Self::Borrowed(h) => h,
+            Self::Owned(h) => h,
+        }
+    }
+}
+
+pub(crate) struct ProcessVm<'a> {
+    pub(crate) heap: ProcHeap<'a>,
+    pub(crate) limits: Limits,
+    pub(crate) stack: VmStack,
+    pub(crate) stack_bytes: usize,
+    pub(crate) state: ProcState,
+    pub(crate) owned_mailboxes: Vec<u64>,
+    pub(crate) trap_exits_mailboxes: Vec<u64>,
+    pub(crate) links: BTreeSet<u64>,
+    pub(crate) outgoing_monitors: BTreeSet<u64>,
+    pub(crate) incoming_monitors: BTreeSet<u64>,
+    pub(crate) stop_waiters: Vec<StopWaiter>,
+    pub(crate) budget: Option<Rc<ChildBudget>>,
+}
+
+impl ProcessVm<'_> {
+    pub(crate) fn active_trap_mailbox(&self) -> Option<u64> {
+        self.trap_exits_mailboxes.last().copied()
+    }
+}
+
+pub(crate) struct RewindTarget {
+    pub(crate) step: u64,
+    pub(crate) inspect: Option<(String, Option<String>)>,
+}
+
+pub(crate) struct RewindCapture {
+    pub(crate) snapshot: StepSnapshot,
+    pub(crate) inspected: Option<InspectedValue>,
+    pub(crate) value: Option<RewindValue>,
+}

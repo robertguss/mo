@@ -582,6 +582,7 @@ fn cap_expr(kind: Capability, trace: &TraceFile, script: &CapScript) -> Option<S
         Capability::Network => Some("Network.fake({})".to_string()),
         Capability::Sqlite => Some("Sqlite.fake()".to_string()),
         Capability::Command => Some("Command.fake({})".to_string()),
+        Capability::Processes => Some("Processes.simulated(0)".to_string()),
         _ => None,
     }
 }

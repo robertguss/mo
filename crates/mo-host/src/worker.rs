@@ -56,6 +56,12 @@ pub struct WorkerCapability {
 
 enum ProcessCapSeed {
     Real(WorkerCapability),
+    Replay(Capability, u64),
+    Chaos {
+        kind: Capability,
+        inner: Box<ProcessCapability>,
+        state: Rc<RefCell<super::chaos::ChaosRngState>>,
+    },
     FakeConsole(Rc<RefCell<FakeConsoleState>>),
     FakeClock(clock_random::SharedFakeClock),
     FakeSecureRandom(clock_random::SharedFakeSecureRandom),
@@ -155,6 +161,23 @@ impl HostContext {
 
     pub fn fork_process_capability(&mut self, value: &Value) -> Option<ProcessCapability> {
         let cap = value.as_capability();
+        if let Some(replay) = cap.inner.downcast_ref::<super::ReplayHandleCap>() {
+            return Some(ProcessCapability {
+                ty: cap.type_idx,
+                seed: ProcessCapSeed::Replay(cap.kind, replay.id),
+            });
+        }
+        if let Some(wrapped) = cap.inner.downcast_ref::<super::chaos::ChaosCap>() {
+            let inner = Box::new(self.fork_process_capability(&wrapped.inner)?);
+            return Some(ProcessCapability {
+                ty: cap.type_idx,
+                seed: ProcessCapSeed::Chaos {
+                    kind: cap.kind,
+                    inner,
+                    state: Rc::clone(&wrapped.state),
+                },
+            });
+        }
         if cap.kind != Capability::File
             && let Some(real) = self.fork_worker_capability(value)
         {
@@ -198,6 +221,22 @@ impl ProcessCapability {
     ) -> Result<Value, HostError> {
         match &self.seed {
             ProcessCapSeed::Real(real) => real.restore(host, heap, types),
+            ProcessCapSeed::Replay(kind, id) => Ok(heap.alloc_capability(
+                *kind,
+                self.ty,
+                Rc::new(super::ReplayHandleCap { id: *id }),
+            )?),
+            ProcessCapSeed::Chaos { kind, inner, state } => {
+                let restored = inner.restore(host, heap, types)?;
+                Ok(heap.alloc_capability(
+                    *kind,
+                    self.ty,
+                    Rc::new(super::chaos::ChaosCap {
+                        inner: restored,
+                        state: Rc::clone(state),
+                    }),
+                )?)
+            }
             ProcessCapSeed::FakeConsole(fake) => Ok(heap.alloc_capability(
                 Capability::Console,
                 self.ty,
