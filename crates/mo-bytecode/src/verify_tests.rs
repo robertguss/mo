@@ -2387,3 +2387,28 @@ fn app_make_case_outside_spec_is_rejected_and_scoped_closures_do_not_taint_spawn
     b.functions[forge_fn as usize].spec_code = true;
     b.load_checked().unwrap();
 }
+
+#[test]
+fn http_server_fake_is_refused_in_production_bytecode() {
+    let mut b = BcBuilder::new();
+    let http = b.add_cap(Capability::HttpServer);
+    let mut code = Vec::new();
+    emit(
+        &mut code,
+        Opcode::Host,
+        0,
+        &[0, HostOpId::HttpServerFake as u32],
+    );
+    emit(&mut code, Opcode::Ret, 0, &[0]);
+    b.add_fn(
+        "fake_http",
+        FunctionKind::Function,
+        false,
+        vec![],
+        http,
+        vec![],
+        vec![http],
+        code,
+    );
+    assert_reject(&b, "spec host in non-spec code");
+}

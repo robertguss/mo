@@ -1233,6 +1233,12 @@ fn check_program_inner(
                         | "Mailbox"
                         | "MonitorRef"
                         | "ProcessId"
+                        | "HttpServer.Listener"
+                        | "HttpServer.Exchange"
+                        | "HttpServer.BodyReader"
+                        | "HttpServer.BodyWriter"
+                        | "HttpServer.SseStream"
+                        | "HttpServer.WebSocket"
                 ) && pt.is_builtin_named(cap_name)
                 {
                     cap_bit = 1u32 << j;

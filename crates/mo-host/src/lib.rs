@@ -6,6 +6,7 @@ mod command;
 pub mod confine;
 mod fake_files;
 mod files_common;
+pub mod http_server;
 pub mod io_pool;
 mod network;
 #[cfg(unix)]
@@ -266,6 +267,7 @@ pub enum FakeCapInit {
     Network(Value),
     Sqlite(Option<Value>),
     Command(Value),
+    HttpServer,
 }
 
 pub struct HostContext {
@@ -290,6 +292,8 @@ pub struct HostContext {
     open_connections: std::sync::Arc<crate::HandleCounter>,
     open_databases: std::sync::Arc<crate::HandleCounter>,
     open_processes: std::sync::Arc<crate::HandleCounter>,
+    open_http_listeners: std::sync::Arc<crate::HandleCounter>,
+    open_http_connections: std::sync::Arc<crate::HandleCounter>,
     allowed_hosts: Option<Vec<network::TargetRule>>,
     authorized_sse_relays: HashSet<[u8; 32]>,
     read_only_sandbox: bool,
@@ -324,6 +328,8 @@ impl HostContext {
             open_connections: std::sync::Arc::new(crate::HandleCounter::new(0)),
             open_databases: std::sync::Arc::new(crate::HandleCounter::new(0)),
             open_processes: std::sync::Arc::new(crate::HandleCounter::new(0)),
+            open_http_listeners: std::sync::Arc::new(crate::HandleCounter::new(0)),
+            open_http_connections: std::sync::Arc::new(crate::HandleCounter::new(0)),
             allowed_hosts: None,
             authorized_sse_relays: HashSet::new(),
             read_only_sandbox: false,
@@ -406,6 +412,8 @@ impl HostContext {
             open_connections: std::sync::Arc::new(crate::HandleCounter::new(0)),
             open_databases: std::sync::Arc::new(crate::HandleCounter::new(0)),
             open_processes: std::sync::Arc::new(crate::HandleCounter::new(0)),
+            open_http_listeners: std::sync::Arc::new(crate::HandleCounter::new(0)),
+            open_http_connections: std::sync::Arc::new(crate::HandleCounter::new(0)),
             allowed_hosts: None,
             authorized_sse_relays: HashSet::new(),
             read_only_sandbox: false,
@@ -647,6 +655,12 @@ impl HostContext {
                 let root_fd = self.ensure_root_fd()?;
                 command::make_real_command(heap, &open_folders, root_fd.as_fd(), ty)
             }
+            Capability::HttpServer => http_server::make_real_http_server(
+                heap,
+                ty,
+                &self.open_http_listeners,
+                &self.open_http_connections,
+            ),
             other => Err(HostError::UnimplementedCapability(other)),
         }
     }
@@ -695,6 +709,7 @@ impl HostContext {
             FakeCapInit::Network(peers) => network::network_fake(heap, ty, peers),
             FakeCapInit::Sqlite(map) => sqlite::sqlite_fake(heap, ty, map.as_ref()),
             FakeCapInit::Command(replies) => command::command_fake(heap, ty, replies),
+            FakeCapInit::HttpServer => http_server::make_fake_http_server(heap, ty),
         }
     }
 
@@ -1312,6 +1327,36 @@ impl HostContext {
                 result_ty,
                 args,
             ),
+            HostOpId::HttpServerAllowBind
+            | HostOpId::HttpServerListen
+            | HostOpId::HttpServerFake
+            | HostOpId::HttpServerFakeOpen
+            | HostOpId::HttpServerFakeWs
+            | HostOpId::HttpListenerPort
+            | HostOpId::HttpListenerAcceptSpawn
+            | HostOpId::HttpListenerClose
+            | HostOpId::HttpExchangeRequest
+            | HostOpId::HttpExchangeBodyReader
+            | HostOpId::HttpExchangeRespond
+            | HostOpId::HttpExchangeStartStream
+            | HostOpId::HttpExchangeStartSse
+            | HostOpId::HttpExchangeUpgradeWs
+            | HostOpId::HttpBodyReaderNext
+            | HostOpId::HttpBodyWriterWrite
+            | HostOpId::HttpBodyWriterFinish
+            | HostOpId::HttpSseSend
+            | HostOpId::HttpSsePing
+            | HostOpId::HttpSseClose
+            | HostOpId::HttpWsReceive
+            | HostOpId::HttpWsSendText
+            | HostOpId::HttpWsSendBytes
+            | HostOpId::HttpWsPing
+            | HostOpId::HttpWsClose => {
+                let cancel = self.task_cancel.clone().unwrap_or_else(|| {
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
+                });
+                http_server::call_http_server_op(heap, types, op, result_ty, args, &cancel)
+            }
         }
     }
 }

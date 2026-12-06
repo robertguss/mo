@@ -266,7 +266,13 @@ impl FakeFactory<'_> {
             | Capability::Pid
             | Capability::Mailbox
             | Capability::MonitorRef
-            | Capability::ProcessId => return Err(InputResult::Unsupported),
+            | Capability::ProcessId
+            | Capability::HttpListener
+            | Capability::HttpExchange
+            | Capability::HttpBodyReader
+            | Capability::HttpBodyWriter
+            | Capability::HttpSseStream
+            | Capability::HttpWebSocket => return Err(InputResult::Unsupported),
             Capability::Processes => {
                 if !contents.charge(remaining) {
                     return Err(InputResult::Limit);
@@ -279,7 +285,10 @@ impl FakeFactory<'_> {
                 return mo_vm::make_simulated_processes_capability(heap, self.ty, seed)
                     .map_err(|_| InputResult::NoMemory);
             }
-            Capability::Sqlite | Capability::Network | Capability::Command => {}
+            Capability::Sqlite
+            | Capability::Network
+            | Capability::Command
+            | Capability::HttpServer => {}
             Capability::Args => contents = list_contents(ARGUMENTS, request),
             Capability::Env => contents = env_contents(request),
             Capability::Console => contents = list_contents(LINES, request),
@@ -343,6 +352,7 @@ impl FakeFactory<'_> {
                     .map_err(|_| InputResult::NoMemory)?;
                 FakeCapInit::Command(empty)
             }
+            Capability::HttpServer => FakeCapInit::HttpServer,
             Capability::Args => {
                 let mut items = VecDeque::with_capacity(contents.values.len());
                 for s in &contents.values {

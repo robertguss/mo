@@ -34,6 +34,8 @@ const BUILTIN_PROCESS_ERROR: u8 = 14;
 const BUILTIN_EXIT_REASON: u8 = 15;
 const BUILTIN_INBOX_ITEM: u8 = 16;
 const BUILTIN_SPAWN_OPTIONS: u8 = 17;
+const BUILTIN_HTTP_SERVER_ERROR: u8 = 18;
+const BUILTIN_HTTP_WS_MESSAGE: u8 = 19;
 
 pub(crate) fn bare_type(kind: TypeKind) -> TypeDef {
     TypeDef {
@@ -71,6 +73,13 @@ fn core_cap_to_bytecode(cap: Cap) -> Capability {
         Cap::Processes => Capability::Processes,
         Cap::MonitorRef => Capability::MonitorRef,
         Cap::ProcessId => Capability::ProcessId,
+        Cap::HttpServer => Capability::HttpServer,
+        Cap::HttpListener => Capability::HttpListener,
+        Cap::HttpExchange => Capability::HttpExchange,
+        Cap::HttpBodyReader => Capability::HttpBodyReader,
+        Cap::HttpBodyWriter => Capability::HttpBodyWriter,
+        Cap::HttpSseStream => Capability::HttpSseStream,
+        Cap::HttpWebSocket => Capability::HttpWebSocket,
     }
 }
 
@@ -184,6 +193,15 @@ fn parse_sig_type(cursor: &mut &str, vars: &[Option<u32>; 4], depth: u32) -> Opt
         "Processes" => return Some(SigTy::Cap(Cap::Processes)),
         "MonitorRef" => return Some(SigTy::Cap(Cap::MonitorRef)),
         "ProcessId" => return Some(SigTy::Cap(Cap::ProcessId)),
+        "HttpServer" => return Some(SigTy::Cap(Cap::HttpServer)),
+        "HttpServer.Listener" => return Some(SigTy::Cap(Cap::HttpListener)),
+        "HttpServer.Exchange" => return Some(SigTy::Cap(Cap::HttpExchange)),
+        "HttpServer.BodyReader" => return Some(SigTy::Cap(Cap::HttpBodyReader)),
+        "HttpServer.BodyWriter" => return Some(SigTy::Cap(Cap::HttpBodyWriter)),
+        "HttpServer.SseStream" => return Some(SigTy::Cap(Cap::HttpSseStream)),
+        "HttpServer.WebSocket" => return Some(SigTy::Cap(Cap::HttpWebSocket)),
+        "HttpServer.ServerError" => return Some(SigTy::Choice(BUILTIN_HTTP_SERVER_ERROR, None)),
+        "HttpServer.WsMessage" => return Some(SigTy::Choice(BUILTIN_HTTP_WS_MESSAGE, None)),
         "Process.SendError" => return Some(SigTy::Choice(BUILTIN_SEND_ERROR, None)),
         "Process.ReceiveError" => return Some(SigTy::Choice(BUILTIN_RECEIVE_ERROR, None)),
         "Process.SpawnError" => return Some(SigTy::Choice(BUILTIN_SPAWN_ERROR, None)),
@@ -378,6 +396,8 @@ impl<'a> Compiler<'a> {
             BUILTIN_PROCESS_ERROR => "Process.ProcessError",
             BUILTIN_EXIT_REASON => "Process.ExitReason",
             BUILTIN_INBOX_ITEM => "Process.InboxItem",
+            BUILTIN_HTTP_SERVER_ERROR => "HttpServer.ServerError",
+            BUILTIN_HTTP_WS_MESSAGE => "HttpServer.WsMessage",
             BUILTIN_OPTION => "Option",
             BUILTIN_RESULT => "Result",
             BUILTIN_ORDERING => "Ordering",
@@ -437,6 +457,19 @@ impl<'a> Compiler<'a> {
                 "SimulatedCrash",
             ],
             BUILTIN_INBOX_ITEM => &["Message", "Down", "Exit"],
+            BUILTIN_HTTP_SERVER_ERROR => &[
+                "BindDenied",
+                "AddressInUse",
+                "InvalidTls",
+                "TooManyConnections",
+                "BodyTooLarge",
+                "TimedOut",
+                "ProtocolError",
+                "AlreadyResponded",
+                "ConnectionClosed",
+                "IoError",
+            ],
+            BUILTIN_HTTP_WS_MESSAGE => &["WsText", "WsBytes", "WsClosed"],
             BUILTIN_OPTION => &["None", "Some"],
             BUILTIN_RESULT => &["Ok", "Error"],
             BUILTIN_ORDERING => &["Less", "Equal", "Greater"],
@@ -592,6 +625,49 @@ impl<'a> Compiler<'a> {
                         ty: sqlite_err_text,
                     });
                 }
+                BUILTIN_HTTP_SERVER_ERROR => {
+                    let text = self.scalar_type(TypeKind::Text)?;
+                    let int = self.scalar_type(TypeKind::Int)?;
+                    match i {
+                        0 | 1 => {
+                            fields.push(self.named_field("host", text)?);
+                            fields.push(self.named_field("port", int)?);
+                        }
+                        2 | 6 | 9 => {
+                            fields.push(self.named_field("reason", text)?);
+                        }
+                        4 => {
+                            fields.push(self.named_field("limit", int)?);
+                        }
+                        _ => {}
+                    }
+                }
+                BUILTIN_HTTP_WS_MESSAGE => match i {
+                    0 => {
+                        let text = self.scalar_type(TypeKind::Text)?;
+                        fields.push(TypeField {
+                            name_idx: None,
+                            name: None,
+                            ty: text,
+                        });
+                        unnamed = true;
+                    }
+                    1 => {
+                        let bytes = self.scalar_type(TypeKind::Bytes)?;
+                        fields.push(TypeField {
+                            name_idx: None,
+                            name: None,
+                            ty: bytes,
+                        });
+                        unnamed = true;
+                    }
+                    _ => {
+                        let int = self.scalar_type(TypeKind::Int)?;
+                        let text = self.scalar_type(TypeKind::Text)?;
+                        fields.push(self.named_field("code", int)?);
+                        fields.push(self.named_field("reason", text)?);
+                    }
+                },
                 _ => {}
             }
             unnamed_flags.push(unnamed);
@@ -849,6 +925,12 @@ impl<'a> Compiler<'a> {
             Ty::SpawnError => self.builtin_choice_type(BUILTIN_SPAWN_ERROR, NO_INDEX, NO_INDEX),
             Ty::ProcessError => self.builtin_choice_type(BUILTIN_PROCESS_ERROR, NO_INDEX, NO_INDEX),
             Ty::ExitReason => self.builtin_choice_type(BUILTIN_EXIT_REASON, NO_INDEX, NO_INDEX),
+            Ty::HttpServerError => {
+                self.builtin_choice_type(BUILTIN_HTTP_SERVER_ERROR, NO_INDEX, NO_INDEX)
+            }
+            Ty::HttpWsMessage => {
+                self.builtin_choice_type(BUILTIN_HTTP_WS_MESSAGE, NO_INDEX, NO_INDEX)
+            }
             Ty::SpawnOptions => self.spawn_options(),
             Ty::InboxItem(t) => {
                 let msg = self.codegen_type(*t, depth + 1)?;

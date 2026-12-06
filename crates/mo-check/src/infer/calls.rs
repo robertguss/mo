@@ -86,6 +86,21 @@ impl<'a> InferState<'a> {
                 0,
             );
         }
+        if data.ty == "HttpServer.ServerError" {
+            let kind = match (data.name, index) {
+                ("BindDenied" | "AddressInUse", 1) | ("BodyTooLarge", 0) => "Int",
+                _ => "Text",
+            };
+            return self.native(kind, 0);
+        }
+        if data.ty == "HttpServer.WsMessage" {
+            let kind = match (data.name, index) {
+                ("WsBytes", _) => "Bytes",
+                ("WsClosed", 0) => "Int",
+                _ => "Text",
+            };
+            return self.native(kind, 0);
+        }
         if data.ty == "Sqlite.Value" {
             let kind = match data.name {
                 "Integer" => "Int",

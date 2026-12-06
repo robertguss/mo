@@ -220,6 +220,7 @@ impl Signatures {
                     | "Command"
                     | "SecureRandom"
                     | "Processes"
+                    | "HttpServer"
                     | "Pid"
                     | "MonitorRef"
                     | "ProcessId"
@@ -791,10 +792,13 @@ impl<'a, 'd> Preparation<'a, 'd> {
             return Ok(None);
         };
         let own = self.own_type(scope, name_node.kind, name_text);
-        let cmd_clash = if name_node.kind == SyntaxKind::CapName && name_text == b"Command" {
-            scope.find_alias(b"Command").is_some_and(|cmd_alias| {
-                let target = self.interfaces.scope(cmd_alias.module);
-                target.library && target.name.as_deref() == Some("Command")
+        let cmd_clash = if name_node.kind == SyntaxKind::CapName
+            && matches!(name_text, b"Command" | b"HttpServer")
+        {
+            let expected = std::str::from_utf8(name_text).unwrap_or("");
+            scope.find_alias(name_text).is_some_and(|cap_alias| {
+                let target = self.interfaces.scope(cap_alias.module);
+                target.library && target.name.as_deref() == Some(expected)
             })
         } else {
             false
@@ -935,8 +939,12 @@ impl<'a, 'd> Preparation<'a, 'd> {
                 ty_name = Some(builtin_name.to_owned());
                 arity = builtin_arity;
             }
-            if ty_name.is_none() && name_text == b"Command" {
-                let lib_name = "Command";
+            if ty_name.is_none() && matches!(name_text, b"Command" | b"HttpServer") {
+                let lib_name = if name_text == b"Command" {
+                    "Command"
+                } else {
+                    "HttpServer"
+                };
                 match self.owner.module() {
                     None => {
                         ty_name = Some(lib_name.to_owned());
@@ -1043,6 +1051,15 @@ impl<'a, 'd> Preparation<'a, 'd> {
                         | b"ExitReason" | b"SpawnOptions" | b"InboxItem" => {
                             arity = u32::from(rhs == b"InboxItem");
                             Some(format!("Process.{}", std::str::from_utf8(rhs).ok()?))
+                        }
+                        _ => None,
+                    }
+                } else if eff_lhs == b"HttpServer" {
+                    match rhs {
+                        b"HttpServer" => Some("HttpServer".to_owned()),
+                        b"Listener" | b"Exchange" | b"BodyReader" | b"BodyWriter"
+                        | b"SseStream" | b"WebSocket" | b"ServerError" | b"WsMessage" => {
+                            Some(format!("HttpServer.{}", std::str::from_utf8(rhs).ok()?))
                         }
                         _ => None,
                     }

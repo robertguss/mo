@@ -55,7 +55,14 @@ enum mo_core_cap_tag {
     MO_CORE_CAP_PROCESS,
     MO_CORE_CAP_PROCESSES,
     MO_CORE_CAP_MONITOR_REF,
-    MO_CORE_CAP_PROCESS_ID
+    MO_CORE_CAP_PROCESS_ID,
+    MO_CORE_CAP_HTTP_SERVER,
+    MO_CORE_CAP_HTTP_LISTENER,
+    MO_CORE_CAP_HTTP_EXCHANGE,
+    MO_CORE_CAP_HTTP_BODY_READER,
+    MO_CORE_CAP_HTTP_BODY_WRITER,
+    MO_CORE_CAP_HTTP_SSE_STREAM,
+    MO_CORE_CAP_HTTP_WEBSOCKET
 };
 struct mo_core_cap {
     enum mo_core_cap_tag tag;
@@ -102,7 +109,9 @@ enum mo_core_ty_tag {
     MO_CORE_TY_SPAWN_OPTIONS,
     MO_CORE_TY_PID,
     MO_CORE_TY_MAILBOX,
-    MO_CORE_TY_INBOX_ITEM
+    MO_CORE_TY_INBOX_ITEM,
+    MO_CORE_TY_HTTP_SERVER_ERROR,
+    MO_CORE_TY_HTTP_WS_MESSAGE
 };
 struct mo_core_ty {
     enum mo_core_ty_tag tag;

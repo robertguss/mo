@@ -4,7 +4,7 @@ use mo_def::limits::MO_LIMIT_TYPE_PARAMETERS;
 
 use crate::ids::{ModuleId, NativeSigId, SymRef, TypeId};
 
-pub const CAPABILITY_NAMES: [&str; 21] = [
+pub const CAPABILITY_NAMES: [&str; 28] = [
     "Args",
     "Env",
     "Console",
@@ -26,6 +26,13 @@ pub const CAPABILITY_NAMES: [&str; 21] = [
     "Mailbox",
     "MonitorRef",
     "ProcessId",
+    "HttpServer",
+    "HttpServer.Listener",
+    "HttpServer.Exchange",
+    "HttpServer.BodyReader",
+    "HttpServer.BodyWriter",
+    "HttpServer.SseStream",
+    "HttpServer.WebSocket",
 ];
 
 #[must_use]
@@ -139,7 +146,30 @@ const fn process_case(
     }
 }
 
-pub const BUILTIN_CASES: [BuiltinCase; 58] = [
+const fn http_server_case(
+    ty: &'static str,
+    name: &'static str,
+    first_key: u32,
+    offset: u32,
+    cases: u32,
+    count: u32,
+    fields: [Option<&'static str>; 2],
+) -> BuiltinCase {
+    BuiltinCase {
+        name,
+        ty,
+        key: first_key + offset,
+        first_key,
+        cases,
+        parameters: 0,
+        count,
+        parameter: 0,
+        fields,
+        module: Some("HttpServer"),
+    }
+}
+
+pub const BUILTIN_CASES: [BuiltinCase; 71] = [
     BuiltinCase {
         name: "Unit",
         ty: "Unit",
@@ -699,6 +729,107 @@ pub const BUILTIN_CASES: [BuiltinCase; 58] = [
         1,
         2,
         [Some("mailbox_capacity"), Some("max_heap_bytes")],
+    ),
+    http_server_case(
+        "HttpServer.ServerError",
+        "BindDenied",
+        65,
+        0,
+        10,
+        2,
+        [Some("host"), Some("port")],
+    ),
+    http_server_case(
+        "HttpServer.ServerError",
+        "AddressInUse",
+        65,
+        1,
+        10,
+        2,
+        [Some("host"), Some("port")],
+    ),
+    http_server_case(
+        "HttpServer.ServerError",
+        "InvalidTls",
+        65,
+        2,
+        10,
+        1,
+        [Some("reason"), None],
+    ),
+    http_server_case(
+        "HttpServer.ServerError",
+        "TooManyConnections",
+        65,
+        3,
+        10,
+        0,
+        [None, None],
+    ),
+    http_server_case(
+        "HttpServer.ServerError",
+        "BodyTooLarge",
+        65,
+        4,
+        10,
+        1,
+        [Some("limit"), None],
+    ),
+    http_server_case(
+        "HttpServer.ServerError",
+        "TimedOut",
+        65,
+        5,
+        10,
+        0,
+        [None, None],
+    ),
+    http_server_case(
+        "HttpServer.ServerError",
+        "ProtocolError",
+        65,
+        6,
+        10,
+        1,
+        [Some("reason"), None],
+    ),
+    http_server_case(
+        "HttpServer.ServerError",
+        "AlreadyResponded",
+        65,
+        7,
+        10,
+        0,
+        [None, None],
+    ),
+    http_server_case(
+        "HttpServer.ServerError",
+        "ConnectionClosed",
+        65,
+        8,
+        10,
+        0,
+        [None, None],
+    ),
+    http_server_case(
+        "HttpServer.ServerError",
+        "IoError",
+        65,
+        9,
+        10,
+        1,
+        [Some("reason"), None],
+    ),
+    http_server_case("HttpServer.WsMessage", "WsText", 75, 0, 3, 1, [None, None]),
+    http_server_case("HttpServer.WsMessage", "WsBytes", 75, 1, 3, 1, [None, None]),
+    http_server_case(
+        "HttpServer.WsMessage",
+        "WsClosed",
+        75,
+        2,
+        3,
+        2,
+        [Some("code"), Some("reason")],
     ),
 ];
 

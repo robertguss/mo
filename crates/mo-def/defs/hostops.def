@@ -149,6 +149,32 @@ HOSTOP(MAILBOX_TRAP_EXITS, "Mailbox", "trap_exits", "fn(Mailbox(T), Bool) : Resu
 HOSTOP(MAILBOX_LEN, "Mailbox", "len", "fn(Mailbox(T)) : Int", "b", "", false, 145)
 HOSTOP(MAILBOX_CLOSE, "Mailbox", "close", "fn(Mailbox(T))", "b", "", false, 146)
 
+HOSTOP(HTTP_SERVER_ALLOW_BIND, "HttpServer", "allow_bind", "fn(HttpServer, Text, Int) : HttpServer", "bbb", "", false, 147)
+HOSTOP(HTTP_SERVER_LISTEN, "HttpServer", "bind", "fn(HttpServer, Text, Int, Option((Bytes, Bytes)), Int, Duration) : Result(HttpServer.Listener, HttpServer.ServerError)", "bbbbbb", "", false, 148)
+HOSTOP(HTTP_SERVER_FAKE, "HttpServer", "fake", "fn() : HttpServer", "", "", true, 149)
+HOSTOP(HTTP_SERVER_FAKE_OPEN, "HttpServer", "open_fake", "fn(HttpServer, Int, Text, Text, List((Text, Text)), List((Text, Text)), Bytes, Duration) : Result((Int, List((Text, Text)), HttpServer.BodyReader), HttpServer.ServerError)", "bbbbbbbb", "", true, 150)
+HOSTOP(HTTP_SERVER_FAKE_WS, "HttpServer", "open_fake_ws", "fn(HttpServer, Int, Text, Text, List((Text, Text)), List((Text, Text)), Bytes, Duration) : Result(HttpServer.WebSocket, HttpServer.ServerError)", "bbbbbbbb", "", true, 151)
+HOSTOP(HTTP_LISTENER_PORT, "HttpServer.Listener", "port", "fn(HttpServer.Listener) : Int", "b", "", false, 152)
+HOSTOP(HTTP_LISTENER_ACCEPT_SPAWN, "HttpServer.Listener", "accept_spawn", "fn(HttpServer.Listener, Processes, Duration, fn(HttpServer.Exchange) : Unit) : Result(ProcessId, HttpServer.ServerError)", "bbbb", "negative timeout duration", false, 153)
+HOSTOP(HTTP_LISTENER_CLOSE, "HttpServer.Listener", "close", "fn(HttpServer.Listener)", "b", "", false, 154)
+HOSTOP(HTTP_EXCHANGE_REQUEST, "HttpServer.Exchange", "read_request", "fn(HttpServer.Exchange) : Result((Text, Text, List((Text, Text)), List((Text, Text)), Bytes, Text), HttpServer.ServerError)", "b", "", false, 155)
+HOSTOP(HTTP_EXCHANGE_BODY_READER, "HttpServer.Exchange", "body_reader", "fn(HttpServer.Exchange) : Result(HttpServer.BodyReader, HttpServer.ServerError)", "b", "", false, 156)
+HOSTOP(HTTP_EXCHANGE_RESPOND, "HttpServer.Exchange", "write_response", "fn(HttpServer.Exchange, Int, List((Text, Text)), Bytes) : Result(Unit, HttpServer.ServerError)", "bbbb", "", false, 157)
+HOSTOP(HTTP_EXCHANGE_START_STREAM, "HttpServer.Exchange", "start_stream", "fn(HttpServer.Exchange, Int, List((Text, Text))) : Result(HttpServer.BodyWriter, HttpServer.ServerError)", "bbb", "", false, 158)
+HOSTOP(HTTP_EXCHANGE_START_SSE, "HttpServer.Exchange", "start_sse", "fn(HttpServer.Exchange, List((Text, Text))) : Result(HttpServer.SseStream, HttpServer.ServerError)", "bb", "", false, 159)
+HOSTOP(HTTP_EXCHANGE_UPGRADE_WS, "HttpServer.Exchange", "upgrade_ws", "fn(HttpServer.Exchange) : Result(HttpServer.WebSocket, HttpServer.ServerError)", "b", "", false, 160)
+HOSTOP(HTTP_BODY_READER_NEXT, "HttpServer.BodyReader", "next_chunk", "fn(HttpServer.BodyReader, Int, Duration) : Result(Option(Bytes), HttpServer.ServerError)", "bbb", "negative timeout duration", false, 161)
+HOSTOP(HTTP_BODY_WRITER_WRITE, "HttpServer.BodyWriter", "write_chunk", "fn(HttpServer.BodyWriter, Bytes) : Result(Unit, HttpServer.ServerError)", "bb", "", false, 162)
+HOSTOP(HTTP_BODY_WRITER_FINISH, "HttpServer.BodyWriter", "finish", "fn(HttpServer.BodyWriter) : Result(Unit, HttpServer.ServerError)", "b", "", false, 163)
+HOSTOP(HTTP_SSE_SEND, "HttpServer.SseStream", "write_event", "fn(HttpServer.SseStream, Option(Text), Option(Text), Text) : Result(Unit, HttpServer.ServerError)", "bbbb", "", false, 164)
+HOSTOP(HTTP_SSE_PING, "HttpServer.SseStream", "ping", "fn(HttpServer.SseStream) : Result(Unit, HttpServer.ServerError)", "b", "", false, 165)
+HOSTOP(HTTP_SSE_CLOSE, "HttpServer.SseStream", "close", "fn(HttpServer.SseStream)", "b", "", false, 166)
+HOSTOP(HTTP_WS_RECEIVE, "HttpServer.WebSocket", "receive", "fn(HttpServer.WebSocket, Duration) : Result(HttpServer.WsMessage, HttpServer.ServerError)", "bb", "negative timeout duration", false, 167)
+HOSTOP(HTTP_WS_SEND_TEXT, "HttpServer.WebSocket", "send_text", "fn(HttpServer.WebSocket, Text) : Result(Unit, HttpServer.ServerError)", "bb", "", false, 168)
+HOSTOP(HTTP_WS_SEND_BYTES, "HttpServer.WebSocket", "send_bytes", "fn(HttpServer.WebSocket, Bytes) : Result(Unit, HttpServer.ServerError)", "bb", "", false, 169)
+HOSTOP(HTTP_WS_PING, "HttpServer.WebSocket", "ping", "fn(HttpServer.WebSocket, Bytes) : Result(Unit, HttpServer.ServerError)", "bb", "", false, 170)
+HOSTOP(HTTP_WS_CLOSE, "HttpServer.WebSocket", "close", "fn(HttpServer.WebSocket, Int, Text) : Result(Unit, HttpServer.ServerError)", "bbb", "", false, 171)
+
 #undef HOSTOP
 
 #ifndef STOREOP

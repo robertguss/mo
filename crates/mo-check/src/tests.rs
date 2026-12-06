@@ -3097,3 +3097,184 @@ end
     assert!(diags2.has_any());
     assert_eq!(diags2.items()[0].code, ErrorCode::CapabilityCapture);
 }
+
+#[test]
+fn http_server_confinement_rejects_single_owner_captures_messages_and_prod_fakes() {
+    let single_owner_types = [
+        "HttpServer.Listener",
+        "HttpServer.Exchange",
+        "HttpServer.BodyReader",
+        "HttpServer.BodyWriter",
+        "HttpServer.SseStream",
+        "HttpServer.WebSocket",
+    ];
+    for ty in single_owner_types {
+        let msg_src = format!(
+            r#"module Main
+use HttpServer
+fn bad(p: Processes, x: {ty})
+  (_, mb) = Processes.open_mailbox[{ty}](p, 1) or stop "open"
+  mb.close
+  _ = x
+end
+fn main()
+end
+"#
+        );
+        let (_, diags) = check_inline_program(&msg_src, true);
+        assert!(
+            diags
+                .items()
+                .iter()
+                .any(|d| d.code == ErrorCode::CapabilityCapture),
+            "expected CapabilityCapture for Pid/Mailbox of {ty}, got {:?}",
+            diags.items()
+        );
+
+        let spawn_src = format!(
+            r#"module Main
+use HttpServer
+use Process
+fn bad(p: Processes, x: {ty})
+  _ = Process.spawn[Unit](p, fn(inbox)
+    _ = x
+    inbox.close
+  end) or stop "spawn"
+end
+fn main()
+end
+"#
+        );
+        let (_, diags2) = check_inline_program(&spawn_src, true);
+        assert!(
+            diags2
+                .items()
+                .iter()
+                .any(|d| d.code == ErrorCode::CapabilityCapture),
+            "expected CapabilityCapture for spawn capturing {ty}, got {:?}",
+            diags2.items()
+        );
+    }
+
+    let accept_spawn_capture = r#"module Main
+use HttpServer
+fn bad(listener: HttpServer.Listener, procs: Processes, db: Sqlite.Database)
+  _ = listener.accept_spawn(procs, 1.second, fn(_ex)
+    _ = db
+    Unit
+  end) or stop "accept"
+end
+fn main()
+end
+"#;
+    let (_, diags3) = check_inline_program(accept_spawn_capture, true);
+    assert!(
+        diags3
+            .items()
+            .iter()
+            .any(|d| d.code == ErrorCode::CapabilityCapture),
+        "expected CapabilityCapture for accept_spawn capturing Sqlite.Database, got {:?}",
+        diags3.items()
+    );
+
+    let start_capture = r#"module Main
+use HttpServer
+fn bad(http: HttpServer, procs: Processes, db: Sqlite.Database)
+  _ = HttpServer.start(http, procs, HttpServer.config("127.0.0.1", 0), fn(_ex)
+    _ = db
+    Unit
+  end) or stop "start"
+end
+fn main()
+end
+"#;
+    let (_, diags4) = check_inline_program(start_capture, true);
+    assert!(
+        diags4
+            .items()
+            .iter()
+            .any(|d| d.code == ErrorCode::CapabilityCapture),
+        "expected CapabilityCapture for HttpServer.start capturing Sqlite.Database, got {:?}",
+        diags4.items()
+    );
+
+    let prod_fake = r#"module Main
+use HttpServer
+fn main()
+  _ = HttpServer.fake()
+end
+"#;
+    let (_, diags5) = check_inline_program(prod_fake, true);
+    assert!(
+        diags5
+            .items()
+            .iter()
+            .any(|d| d.code == ErrorCode::FakeOutsideSpec),
+        "expected FakeOutsideSpec for HttpServer.fake() in main, got {:?}",
+        diags5.items()
+    );
+
+    let prod_open_fake = r#"module Main
+use HttpServer
+fn main(http: HttpServer)
+  _ = http.open_fake(8080, "GET", "/", [], [], Bytes.empty, 1.second) or stop "fake"
+end
+"#;
+    let (_, diags6) = check_inline_program(prod_open_fake, true);
+    assert!(
+        diags6
+            .items()
+            .iter()
+            .any(|d| d.code == ErrorCode::FakeOutsideSpec),
+        "expected FakeOutsideSpec for HttpServer.open_fake in main, got {:?}",
+        diags6.items()
+    );
+
+    let ws = TempDir::new("http_server_ceiling");
+    ws.write("dep/mo.toml", b"[package]\nname = \"dep\"\n");
+    let entry = ws.write(
+        "app/main.mo",
+        b"module Main\nuse ServerDep\nfn main() : Int\n  ServerDep.value()\nend\n",
+    );
+    for declaration in [
+        "fn bind(http: HttpServer)\n  _ = http.allow_bind(\"127.0.0.1\", 8080)\nend",
+        "struct Hidden\n  listener: HttpServer.Listener\nend",
+        "struct HiddenEx\n  ex: HttpServer.Exchange\nend",
+    ] {
+        ws.write(
+            "dep/server-dep.mo",
+            format!(
+                "module ServerDep\nexpose value\nuse HttpServer\n{declaration}\nfn value() : Int\n  1\nend\n"
+            )
+            .as_bytes(),
+        );
+        for (allow, valid) in [("[]", false), ("[\"HttpServer\"]", true)] {
+            ws.write(
+                "app/mo.toml",
+                format!(
+                    "[package]\nname = \"app\"\n[dependencies]\ndep = {{ path = \"../dep\", allow = {allow} }}\n"
+                )
+                .as_bytes(),
+            );
+            let out = run_stage(
+                entry.to_str().unwrap(),
+                &LoadOptions::default(),
+                CheckStage::Full,
+            );
+            assert_eq!(
+                out.ok(),
+                valid,
+                "{declaration} allow={allow}: {:?}",
+                out.diags.items()
+            );
+            if !valid {
+                assert_eq!(
+                    out.diags.items()[0].code,
+                    ErrorCode::CapabilityCeiling,
+                    "{:?}",
+                    out.diags.items()
+                );
+            }
+        }
+    }
+}

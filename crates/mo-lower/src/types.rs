@@ -204,6 +204,15 @@ fn make_type(p: &mut Lowering<'_>, source_id: TypeId, args: &[TyId]) -> LowerRes
                     "Processes" => Ty::Cap(Cap::Processes),
                     "MonitorRef" => Ty::Cap(Cap::MonitorRef),
                     "ProcessId" => Ty::Cap(Cap::ProcessId),
+                    "HttpServer" => Ty::Cap(Cap::HttpServer),
+                    "HttpServer.Listener" => Ty::Cap(Cap::HttpListener),
+                    "HttpServer.Exchange" => Ty::Cap(Cap::HttpExchange),
+                    "HttpServer.BodyReader" => Ty::Cap(Cap::HttpBodyReader),
+                    "HttpServer.BodyWriter" => Ty::Cap(Cap::HttpBodyWriter),
+                    "HttpServer.SseStream" => Ty::Cap(Cap::HttpSseStream),
+                    "HttpServer.WebSocket" => Ty::Cap(Cap::HttpWebSocket),
+                    "HttpServer.ServerError" => Ty::HttpServerError,
+                    "HttpServer.WsMessage" => Ty::HttpWsMessage,
                     "Sqlite.Rows" => Ty::SqliteRows,
                     "SqliteError" => Ty::SqliteError,
                     "Console" => Ty::Cap(Cap::Console),
@@ -960,6 +969,37 @@ pub(crate) fn lower_ctors(p: &mut Lowering<'_>, ty: TyId) -> LowerResult<Vec<Cto
                 },
             ],
         )],
+        Ty::HttpServerError => {
+            let text_src = p.types_overlay.builtin("Text");
+            let int_src = p.types_overlay.builtin("Int");
+            let text = lower_type(p, text_src, None)?;
+            let int = lower_type(p, int_src, None)?;
+            vec![
+                ("BindDenied", vec![text, int]),
+                ("AddressInUse", vec![text, int]),
+                ("InvalidTls", vec![text]),
+                ("TooManyConnections", vec![]),
+                ("BodyTooLarge", vec![int]),
+                ("TimedOut", vec![]),
+                ("ProtocolError", vec![text]),
+                ("AlreadyResponded", vec![]),
+                ("ConnectionClosed", vec![]),
+                ("IoError", vec![text]),
+            ]
+        }
+        Ty::HttpWsMessage => {
+            let text_src = p.types_overlay.builtin("Text");
+            let bytes_src = p.types_overlay.builtin("Bytes");
+            let int_src = p.types_overlay.builtin("Int");
+            let text = lower_type(p, text_src, None)?;
+            let bytes = lower_type(p, bytes_src, None)?;
+            let int = lower_type(p, int_src, None)?;
+            vec![
+                ("WsText", vec![text]),
+                ("WsBytes", vec![bytes]),
+                ("WsClosed", vec![int, text]),
+            ]
+        }
         Ty::Pid(_) | Ty::Mailbox(_) => vec![],
         Ty::SqliteRows => {
             let text_src = p.types_overlay.builtin("Text");

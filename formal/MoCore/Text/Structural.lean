@@ -89,11 +89,18 @@ partial def structural (p : Program) (t : Ty) (v : Value) (nested : Bool := fals
         | .processes => "<Processes>"
         | .monitorRef => "<MonitorRef>"
         | .processId => "<ProcessId>"
+        | .httpServer => "<HttpServer>"
+        | .httpListener => "<HttpServer.Listener>"
+        | .httpExchange => "<HttpServer.Exchange>"
+        | .httpBodyReader => "<HttpServer.BodyReader>"
+        | .httpBodyWriter => "<HttpServer.BodyWriter>"
+        | .httpSseStream => "<HttpServer.SseStream>"
+        | .httpWebSocket => "<HttpServer.WebSocket>"
         else (valueOut (.cap c root fake)).render)
   | _, _ => throw "value does not match result type"
 where
   tNameFields := match t with
-    | .spawnOptions | .exitReason | .inboxItem _ | .data _ | .fileError | .networkError | .sqliteRows | .sqliteError | .entry => true
+    | .spawnOptions | .exitReason | .inboxItem _ | .httpServerError | .httpWsMessage | .data _ | .fileError | .networkError | .sqliteRows | .sqliteError | .entry => true
     | _ => false
 
 end MoCore.Text

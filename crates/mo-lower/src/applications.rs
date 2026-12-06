@@ -1362,6 +1362,71 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Processes.self_id" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ProcessesSelfId))),
         "Processes.alive?" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ProcessesAlive))),
         "Processes.simulated" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ProcessesSimulated))),
+        "HttpServer.allow_bind" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::HttpServerAllowBind,
+        ))),
+        "HttpServer.bind" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::HttpServerListen))),
+        "HttpServer.fake" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::HttpServerFake))),
+        "HttpServer.open_fake" => {
+            Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::HttpServerFakeOpen)))
+        }
+        "HttpServer.open_fake_ws" => {
+            Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::HttpServerFakeWs)))
+        }
+        "HttpServer.Listener.port" => {
+            Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::HttpListenerPort)))
+        }
+        "HttpServer.Listener.accept_spawn" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::HttpListenerAcceptSpawn,
+        ))),
+        "HttpServer.Listener.close" => {
+            Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::HttpListenerClose)))
+        }
+        "HttpServer.Exchange.read_request" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::HttpExchangeRequest,
+        ))),
+        "HttpServer.Exchange.body_reader" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::HttpExchangeBodyReader,
+        ))),
+        "HttpServer.Exchange.write_response" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::HttpExchangeRespond,
+        ))),
+        "HttpServer.Exchange.start_stream" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::HttpExchangeStartStream,
+        ))),
+        "HttpServer.Exchange.start_sse" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::HttpExchangeStartSse,
+        ))),
+        "HttpServer.Exchange.upgrade_ws" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::HttpExchangeUpgradeWs,
+        ))),
+        "HttpServer.BodyReader.next_chunk" => {
+            Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::HttpBodyReaderNext)))
+        }
+        "HttpServer.BodyWriter.write_chunk" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::HttpBodyWriterWrite,
+        ))),
+        "HttpServer.BodyWriter.finish" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::HttpBodyWriterFinish,
+        ))),
+        "HttpServer.SseStream.write_event" => {
+            Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::HttpSseSend)))
+        }
+        "HttpServer.SseStream.ping" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::HttpSsePing))),
+        "HttpServer.SseStream.close" => {
+            Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::HttpSseClose)))
+        }
+        "HttpServer.WebSocket.receive" => {
+            Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::HttpWsReceive)))
+        }
+        "HttpServer.WebSocket.send_text" => {
+            Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::HttpWsSendText)))
+        }
+        "HttpServer.WebSocket.send_bytes" => {
+            Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::HttpWsSendBytes)))
+        }
+        "HttpServer.WebSocket.ping" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::HttpWsPing))),
+        "HttpServer.WebSocket.close" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::HttpWsClose))),
 
         "Console.written_bytes" => Some(Prim::Io(IoOp::Nullary(
             CoreIoNullaryOp::ConsoleWrittenBytes,

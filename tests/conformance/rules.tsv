@@ -315,7 +315,8 @@ rule	accepts	refuses	stops	gap	drivers	cost	untestable
 14/69					crates/mo-cli/tests/process_runtime_tests.rs:perceus_drop_reclaims_mailboxes_and_wakes_send_wait_with_dead,crates/mo-cli/tests/process_vopr_tests.rs:vopr_virtual_clock_and_per_sender_fifo_with_signals
 14/70					lib/process.mo:spawn,lib/process.mo:ask,lib/process.mo:with_mailbox
 14/71					lib/task.mo:all,lib/task.mo:race,lib/task.mo:map_bounded,ci/cli_gates.py:structured_tasks
-14/72					ci/check_conformance.py:check_bidirectional_surfaces
+14/72					lib/http-server.mo:listen,lib/http-server.mo:serve,lib/http-server.mo:start,crates/mo-cli/tests/http_server_tests.rs:real_loopback_http11_keepalive_chunked_streaming_sse_ws_and_limits,crates/mo-cli/tests/http_server_tests.rs:real_loopback_tls_from_pem_bytes_serves_https
+14/73					ci/check_conformance.py:check_bidirectional_surfaces
 15/1							Roadmap only: it names later phases and changes no rule of v0.8.
 A/1		e0412			ci/check_errors.py:check_cases
 A/2		e0412			ci/check_errors.py:check_cases

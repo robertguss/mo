@@ -15,14 +15,14 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 ## Current Position
 
 - **Active Phase:** Phase 3 — Thin `HttpServer` Brick & Pure-Mo Web / Arvo
-- **Active Milestone:** `3.1` Thin Capability-Confined `HttpServer` Transport Brick `[GATE]`
-- **Next Required Action:** Review and approve the Phase 3 Design Memo before implementing Milestone `3.1`.
+- **Active Milestone:** `3.2` `Json.schema[T]()` & Pure-Mo Web / OpenAPI / Jobs / MCP Core `[GATE]`
+- **Next Required Action:** Implement Milestone `3.2` per the ratified Phase 3 Design Memo.
 
 | Phase | Focus | Progress | Status |
 | --- | --- | --- | --- |
 | **Phase 1** | Clean House (subtract dead weight, stale docs & comments) | 4 / 4 | Done |
 | **Phase 2** | BEAM Process Runtime & VOPR Simulator | 3 / 3 | Done |
-| **Phase 3** | Thin `HttpServer` Brick & Pure-Mo Web / Arvo | 0 / 3 | Pending |
+| **Phase 3** | Thin `HttpServer` Brick & Pure-Mo Web / Arvo | 1 / 3 | In Progress |
 | **Phase 4** | Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain | 0 / 2 | Pending |
 | **Phase 5** | Deterministic Verification Suite (`pstack` in Mo) | 0 / 4 | Pending |
 | **Phase 6** | Performance, Hot Code Swap, Cranelift & Pressure Testing | 0 / 4 | Pending |
@@ -109,7 +109,7 @@ isolation, capability confinement, and deterministic simulation.
 Move web routing, OpenAPI, hubs, jobs, and Arvo out of the Rust compiler and into pure Mo on top of
 Phase 2 processes.
 
-- [ ] **3.1 Thin Capability-Confined `HttpServer` Transport Brick `[GATE]`**
+- [x] **3.1 Thin Capability-Confined `HttpServer` Transport Brick `[GATE]`**
   - **Build:** `HttpServer` capability in `crates/mo-def/defs/hostops.def`, `crates/mo-host`, and
     `lib/http-server.mo`: HTTP/1.1, TLS (`rustls`), streaming bodies, RFC 6455 WebSocket framing,
     SSE framing, named pool/timeout limits in `limits.h`, and a zero-socket in-memory

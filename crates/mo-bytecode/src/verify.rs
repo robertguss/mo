@@ -297,6 +297,65 @@ impl<'a> SigMatcher<'a> {
         }
     }
 
+    fn match_http_server(&mut self, word: &[u8], index: u32) -> bool {
+        let t = self.file.types.get(index);
+        let field = |f: &crate::TypeField, name: &str, kind| {
+            f.name.as_deref() == Some(name) && self.file.types.get(f.ty).kind == kind
+        };
+        match word {
+            b"HttpServer.ServerError" => {
+                cases_match_names(
+                    t,
+                    &[
+                        "BindDenied",
+                        "AddressInUse",
+                        "InvalidTls",
+                        "TooManyConnections",
+                        "BodyTooLarge",
+                        "TimedOut",
+                        "ProtocolError",
+                        "AlreadyResponded",
+                        "ConnectionClosed",
+                        "IoError",
+                    ],
+                ) && self.has_required_layouts(index)
+                    && t.cases[0].fields.len() == 2
+                    && field(&t.cases[0].fields[0], "host", TypeKind::Text)
+                    && field(&t.cases[0].fields[1], "port", TypeKind::Int)
+                    && t.cases[1].fields.len() == 2
+                    && field(&t.cases[1].fields[0], "host", TypeKind::Text)
+                    && field(&t.cases[1].fields[1], "port", TypeKind::Int)
+                    && t.cases[2].fields.len() == 1
+                    && field(&t.cases[2].fields[0], "reason", TypeKind::Text)
+                    && t.cases[3].fields.is_empty()
+                    && t.cases[4].fields.len() == 1
+                    && field(&t.cases[4].fields[0], "limit", TypeKind::Int)
+                    && t.cases[5].fields.is_empty()
+                    && t.cases[6].fields.len() == 1
+                    && field(&t.cases[6].fields[0], "reason", TypeKind::Text)
+                    && t.cases[7].fields.is_empty()
+                    && t.cases[8].fields.is_empty()
+                    && t.cases[9].fields.len() == 1
+                    && field(&t.cases[9].fields[0], "reason", TypeKind::Text)
+            }
+            b"HttpServer.WsMessage" => {
+                cases_match_names(t, &["WsText", "WsBytes", "WsClosed"])
+                    && self.has_required_layouts(index)
+                    && t.cases[0].unnamed
+                    && t.cases[0].fields.len() == 1
+                    && self.file.types.get(t.cases[0].fields[0].ty).kind == TypeKind::Text
+                    && t.cases[1].unnamed
+                    && t.cases[1].fields.len() == 1
+                    && self.file.types.get(t.cases[1].fields[0].ty).kind == TypeKind::Bytes
+                    && !t.cases[2].unnamed
+                    && t.cases[2].fields.len() == 2
+                    && field(&t.cases[2].fields[0], "code", TypeKind::Int)
+                    && field(&t.cases[2].fields[1], "reason", TypeKind::Text)
+            }
+            _ => false,
+        }
+    }
+
     fn match_type(&mut self, index: u32, depth: u64) -> bool {
         debug_assert!(depth < MO_LIMIT_DEF_SIGNATURE_DEPTH);
         let Some(t) = self.file.types.items.get(index as usize) else {
@@ -382,7 +441,7 @@ impl<'a> SigMatcher<'a> {
                 && self.match_type(t.result, depth + 1);
         }
 
-        for cap_id in 0..=Capability::ProcessId as u32 {
+        for cap_id in 0..=Capability::HttpWebSocket as u32 {
             if let Some(cap) = Capability::from_u32(cap_id)
                 && word == cap.name().as_bytes()
             {
@@ -397,6 +456,10 @@ impl<'a> SigMatcher<'a> {
 
         if word.starts_with(b"Process.") {
             return self.match_process(word, index, depth);
+        }
+
+        if word.starts_with(b"HttpServer.") {
+            return self.match_http_server(word, index);
         }
 
         if word == b"Ordering" {
@@ -2525,7 +2588,11 @@ fn scan_closure_storage_in_fn(
             Opcode::Host
                 if matches!(
                     HostOpId::from_u32(a[1]),
-                    Some(HostOpId::ProcessesSpawn | HostOpId::ProcessesSpawnLinked)
+                    Some(
+                        HostOpId::ProcessesSpawn
+                            | HostOpId::ProcessesSpawnLinked
+                            | HostOpId::HttpListenerAcceptSpawn
+                    )
                 ) => {}
             Opcode::Ret => mark_fn_regs(file, f, &a[..1], reg_stored),
             Opcode::SetGlobal => mark_fn_regs(file, f, &a[1..2], reg_stored),
@@ -2739,6 +2806,12 @@ fn verify_spawn_captures(file: &BytecodeFile, workers: Vec<RegisterUse>) -> Resu
                         | Capability::Database
                         | Capability::Process
                         | Capability::Random
+                        | Capability::HttpListener
+                        | Capability::HttpExchange
+                        | Capability::HttpBodyReader
+                        | Capability::HttpBodyWriter
+                        | Capability::HttpSseStream
+                        | Capability::HttpWebSocket
                 )
             )
         {
@@ -2775,6 +2848,8 @@ fn verify_cross_function_rules(file: &BytecodeFile) -> Result<(), (LoadError, Op
                     Some(HostOpId::ProcessesSpawn | HostOpId::ProcessesSpawnLinked)
                 ) {
                     workers.push((i, pc, a[4]));
+                } else if HostOpId::from_u32(a[1]) == Some(HostOpId::HttpListenerAcceptSpawn) {
+                    workers.push((i, pc, a[5]));
                 }
                 if let Some(host_op) = HostOpId::from_u32(a[1])
                     && matches!(

@@ -941,6 +941,67 @@ opt-in and happens after parsing a complete response.
 | --- | --- | --- | --- |
 | `all`, `both`, `race`, and `map_bounded` | Mo | `lib/task.mo` | Pure-Mo structured concurrency built on `Processes`, `open_mailbox`, `monitor`, and `stop_process` |
 
+## HttpServer
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `allow_bind` | host | `HTTP_SERVER_ALLOW_BIND` | Monotonically restrict bind `(host, port)` rules |
+| `bind` | host | `HTTP_SERVER_LISTEN` | Bind TCP/TLS or fake HTTP/1.1 listener with body and idle limits |
+| `fake` | host | `HTTP_SERVER_FAKE` | Spec-only deterministic in-memory HTTP server capability |
+| `open_fake` | host | `HTTP_SERVER_FAKE_OPEN` | Spec-only in-memory HTTP/streaming/SSE client request |
+| `open_fake_ws` | host | `HTTP_SERVER_FAKE_WS` | Spec-only in-memory WebSocket client peer |
+| `config`, `with_tls`, `with_max_body`, `with_idle_timeout`, `listen`, `request`, `respond`, `send`, `serve`, `start`, `shutdown`, `read_all_chunks`, `response`, `text`, `bytes`, `html`, `json_status`, `redirect`, `no_content`, `with_header`, `header`, `headers_named`, `query_param`, `body_text` | Mo | `lib/http-server.mo` | Pure-Mo request/response/SSE types, builders, accept loops, and graceful shutdown |
+
+## HttpServer.Listener
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `port` | host | `HTTP_LISTENER_PORT` | Query bound TCP or fake port |
+| `accept_spawn` | host | `HTTP_LISTENER_ACCEPT_SPAWN` | Accept one connection and spawn an isolated handler process |
+| `close` | host | `HTTP_LISTENER_CLOSE` | Stop accepting new connections and release the listener |
+
+## HttpServer.Exchange
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `read_request` | host | `HTTP_EXCHANGE_REQUEST` | Read next HTTP/1.1 request head and bounded body |
+| `body_reader` | host | `HTTP_EXCHANGE_BODY_READER` | Stream incoming request body chunks |
+| `write_response` | host | `HTTP_EXCHANGE_RESPOND` | Write a complete HTTP/1.1 response with keep-alive support |
+| `start_stream` | host | `HTTP_EXCHANGE_START_STREAM` | Begin a chunked streaming HTTP/1.1 response |
+| `start_sse` | host | `HTTP_EXCHANGE_START_SSE` | Begin a Server-Sent Events stream |
+| `upgrade_ws` | host | `HTTP_EXCHANGE_UPGRADE_WS` | Perform RFC 6455 WebSocket upgrade handshake |
+
+## HttpServer.BodyReader
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `next_chunk` | host | `HTTP_BODY_READER_NEXT` | Read the next bounded chunk with a deadline |
+
+## HttpServer.BodyWriter
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `write_chunk` | host | `HTTP_BODY_WRITER_WRITE` | Write one chunked-encoding body frame |
+| `finish` | host | `HTTP_BODY_WRITER_FINISH` | Terminate a chunked streaming response |
+
+## HttpServer.SseStream
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `write_event` | host | `HTTP_SSE_SEND` | Format and flush one CR/LF-sanitized SSE event |
+| `ping` | host | `HTTP_SSE_PING` | Write an SSE keep-alive comment frame |
+| `close` | host | `HTTP_SSE_CLOSE` | Close the SSE stream |
+
+## HttpServer.WebSocket
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `receive` | host | `HTTP_WS_RECEIVE` | Receive the next RFC 6455 message or close frame |
+| `send_text` | host | `HTTP_WS_SEND_TEXT` | Send an RFC 6455 UTF-8 text frame |
+| `send_bytes` | host | `HTTP_WS_SEND_BYTES` | Send an RFC 6455 binary frame |
+| `ping` | host | `HTTP_WS_PING` | Send an RFC 6455 ping control frame |
+| `close` | host | `HTTP_WS_CLOSE` | Send an RFC 6455 close frame and close the socket |
+
 ## Websocket
 
 The WebSocket client uses the framing code shared with the server in

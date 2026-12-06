@@ -2339,7 +2339,14 @@ impl ExecCtx<'_, '_, '_> {
                     for &reg in arg_regs {
                         arg_types.push(fn_def.register_types[reg as usize]);
                     }
-                    if scheduler::is_process_host_op(host_op) {
+                    let fake_http_wait = self.can_suspend
+                        && matches!(
+                            host_op,
+                            HostOpId::HttpBodyReaderNext | HostOpId::HttpWsReceive
+                        )
+                        && !self.stack.scratch_args.is_empty()
+                        && mo_host::http_server::is_fake_handle(&self.stack.scratch_args[0]);
+                    if scheduler::is_process_host_op(host_op) || fake_http_wait {
                         debug_assert!(modes.iter().all(|&m| m == b'b'));
                         let args = std::mem::take(&mut self.stack.scratch_args);
                         if self.can_suspend {

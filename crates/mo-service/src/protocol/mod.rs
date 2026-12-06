@@ -59,8 +59,8 @@ pub enum Pf {
 }
 
 const FUNCTION_NAMES: &[&str] = &[
-    "HttpServer.scan_headers",
-    "HttpServer.parse_headers",
+    "HttpWire.scan_headers",
+    "HttpWire.parse_headers",
     "HttpAuthority.check",
     "HttpPolicy.inspect",
     "HttpPolicy.body_plan",

@@ -451,7 +451,13 @@ impl SpawnSeed {
             | Capability::Connection
             | Capability::Database
             | Capability::Process
-            | Capability::Random => Err(SpawnSeedError::Untransferable),
+            | Capability::Random
+            | Capability::HttpListener
+            | Capability::HttpExchange
+            | Capability::HttpBodyReader
+            | Capability::HttpBodyWriter
+            | Capability::HttpSseStream
+            | Capability::HttpWebSocket => Err(SpawnSeedError::Untransferable),
             Capability::Args
             | Capability::Env
             | Capability::Console
@@ -461,7 +467,8 @@ impl SpawnSeed {
             | Capability::Network
             | Capability::Sqlite
             | Capability::Command
-            | Capability::SecureRandom => host
+            | Capability::SecureRandom
+            | Capability::HttpServer => host
                 .fork_process_capability(value)
                 .map(Self::HostCap)
                 .ok_or(SpawnSeedError::Untransferable),

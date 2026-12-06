@@ -30,6 +30,15 @@ a message type take that type as their sole Core annotation, for example
 `(io (processesSelfId))`. See `IoOp.sig` in [Syntax.lean](MoCore/Syntax.lean).
 Lean checks and exchanges these programs. Its evaluator does not model scheduling.
 
+## HTTP server types and operations
+
+The cap table includes `httpServer`, `httpListener`, `httpExchange`,
+`httpBodyReader`, `httpBodyWriter`, `httpSseStream` and `httpWebSocket`. The
+built-in error and frame enums are `(httpServerError)` and `(httpWsMessage)`.
+All 25 transport operations (`httpServerAllowBind` through `httpWsClose`) use
+nullary `io` forms; `httpServerFake`, `httpServerFakeOpen` and `httpServerFakeWs`
+are spec-only. Lean checks and exchanges them without modeling sockets.
+
 ## Changes from 0.10
 
 Version 0.13 removes the `dotU16BeBiased` and `dotU8Biased` Bytes operations.

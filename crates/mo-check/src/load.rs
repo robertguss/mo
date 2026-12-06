@@ -34,7 +34,7 @@ use crate::packages::{
 };
 use crate::types::{capability_allowed, is_capability_name};
 
-pub const ON_USE_LIBRARY_MODULES: [&str; 26] = [
+pub const ON_USE_LIBRARY_MODULES: [&str; 27] = [
     "Api",
     "BTreeMap",
     "Base64",
@@ -45,6 +45,7 @@ pub const ON_USE_LIBRARY_MODULES: [&str; 26] = [
     "Csv",
     "Date",
     "Http",
+    "HttpServer",
     "Json",
     "Ndjson",
     "Network",

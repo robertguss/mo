@@ -1078,7 +1078,7 @@ ceiling on that package's own code. No binding or expression in the package's fu
 constants or actors may have a type that is a capability outside the list, or that holds one
 in a field at any depth (E1111). So with `allow = []` the package's code cannot name, receive,
 store or call a capability. `Files` covers `ReadFiles` and `Files.File`, `Network` covers
-`Connection`, and `Sqlite` and `Command` cover `Sqlite.Database` and `Command.Process`; `ReadFiles` alone does not cover `Files.File`. `Processes` covers `Pid`, `Mailbox`, `MonitorRef` and `ProcessId`. A package's examples and
+`Connection`, and `Sqlite` and `Command` cover `Sqlite.Database` and `Command.Process`; `ReadFiles` alone does not cover `Files.File`. `Processes` covers `Pid`, `Mailbox`, `MonitorRef` and `ProcessId`, and `HttpServer` covers `HttpServer.Listener`, `HttpServer.Exchange`, `HttpServer.BodyReader`, `HttpServer.BodyWriter`, `HttpServer.SseStream` and `HttpServer.WebSocket`. A package's examples and
 tests are not held to the list. An entry without `allow` sets no ceiling. The entry program's
 own `allow` for a package is final: no other package's `mo.toml` widens it, and two entries for
 one package in the entry program's `mo.toml` allow only what both list. It holds for every file
@@ -1722,6 +1722,7 @@ map of the requests it answers (section 14); `Sqlite.fake()` and
 `Sqlite.in_memory()`, an in-memory SQLite capability (section 14);
 `Command.fake(replies)`, from a map of encoded command exchanges (section 14);
 `Processes.simulated(seed)`, a deterministic process scheduler (section 14);
+`HttpServer.fake()`, a deterministic in-memory HTTP/SSE/WebSocket server capability with `open_fake` and `open_fake_ws` (section 14);
 `Actor.start(ActorType)` and `Actor.start_at(ActorType, at)` for an actor handle
 (with `Actor.send`, `Actor.state`, `Actor.advance`, `Actor.crash` and
 `Actor.restart`); and `ApiTest.start(Module, ...)` (returning a reusable
@@ -2968,6 +2969,8 @@ such as Clock, Files, and Network, and reject single-owner handles such as
 Mailbox, Connection, and Command.Process. Workers run in isolated process heaps
 and finish or are stopped before their caller returns. Tests pass
 `Processes.simulated(seed)` for deterministic scheduling.
+
+**[HttpServer](../../lib/http-server.mo)**: capability-confined HTTP/1.1, TLS, streaming, SSE, and RFC 6455 WebSocket server transport. `HttpServer` is shareable across processes and narrows monotonically with `allow_bind(host, port)`. `HttpServer.listen(http, cfg)` binds a single-owner `HttpServer.Listener`; `listener.accept_spawn(processes, timeout, handler)` accepts one connection and spawns an isolated process owning `HttpServer.Exchange` (enforcing spawn-capture confinement on `handler`). `HttpServer.serve` and `HttpServer.start` / `HttpServer.shutdown` provide pure-Mo accept loops and graceful shutdown. `exchange` supports `request`, `respond`, `body_reader` (`HttpServer.BodyReader`), `start_stream` (`HttpServer.BodyWriter`), `start_sse` (`HttpServer.SseStream`), and `upgrade_ws` (`HttpServer.WebSocket`). Errors use `HttpServer.ServerError` (`BindDenied`, `AddressInUse`, `InvalidTls`, `TooManyConnections`, `BodyTooLarge`, `TimedOut`, `ProtocolError`, `AlreadyResponded`, `ConnectionClosed`, `IoError`) and WebSocket frames use `HttpServer.WsMessage` (`WsText`, `WsBytes`, `WsClosed`). In tests and promises, `HttpServer.fake()` runs the full HTTP/streaming/SSE/WebSocket lifecycle in memory via `open_fake` and `open_fake_ws` with zero sockets under both `mo test` and `mo test --sim`.
 
 The first-party Arvo web framework is a separate package, not part of the embedded standard library:
 [Arvo.Audit](../../packages/arvo/src/audit.mo),

@@ -1045,6 +1045,8 @@ impl<'a> InferState<'a> {
             "Sqlite".to_string()
         } else if term.shape.name.starts_with("Command.") {
             "Command".to_string()
+        } else if term.shape.name.starts_with("HttpServer.") {
+            "HttpServer".to_string()
         } else {
             term.shape.name.clone()
         };

@@ -1,12 +1,12 @@
 module HttpPolicy
 expose BodyPlan(..), Access(..), inspect, body_plan, stream_plan
-use HttpServer
+use HttpWire
 use HttpAuthority
 
 ## Header spans the native side checks and wipes; stream marks an MCP GET stream request.
 struct Access
-  bearer: Option(HttpServer.Span)
-  session: Option(HttpServer.Span)
+  bearer: Option(HttpWire.Span)
+  session: Option(HttpWire.Span)
   stream: Bool
 end
 
@@ -17,13 +17,13 @@ enum BodyPlan
 end
 
 struct Parameter
-  name: HttpServer.Span
-  value: HttpServer.Span
+  name: HttpWire.Span
+  value: HttpWire.Span
   quoted: Bool
 end
 
 struct Item
-  name: HttpServer.Span
+  name: HttpWire.Span
   params: List(Parameter)
 end
 
@@ -34,7 +34,7 @@ fn byte(bytes: List(Byte), at: Int) : Int
   end
 end
 
-fn equal?(bytes: List(Byte), part: HttpServer.Span, text: Text) : Bool
+fn equal?(bytes: List(Byte), part: HttpWire.Span, text: Text) : Bool
   chars = text.chars
   return false if chars.size != part.size
   for at in 0..part.size
@@ -43,11 +43,11 @@ fn equal?(bytes: List(Byte), part: HttpServer.Span, text: Text) : Bool
   true
 end
 
-fn ascii?(bytes: List(Byte), part: HttpServer.Span, text: Text) : Bool
-  HttpServer.ascii?(bytes, part, text.chars.map(fn(c) c.code end))
+fn ascii?(bytes: List(Byte), part: HttpWire.Span, text: Text) : Bool
+  HttpWire.ascii?(bytes, part, text.chars.map(fn(c) c.code end))
 end
 
-fn values(bytes: List(Byte), head: HttpServer.Head, name: Text) : List(HttpServer.Span)
+fn values(bytes: List(Byte), head: HttpWire.Head, name: Text) : List(HttpWire.Span)
   var found = []
   for field in head.fields
     if ascii?(bytes, field.name, name)
@@ -57,7 +57,7 @@ fn values(bytes: List(Byte), head: HttpServer.Head, name: Text) : List(HttpServe
   found
 end
 
-fn authority(bytes: List(Byte), part: HttpServer.Span) : Option(HttpAuthority.Authority)
+fn authority(bytes: List(Byte), part: HttpWire.Span) : Option(HttpAuthority.Authority)
   var chars = []
   for at in part.start..part.start + part.size
     c = byte(bytes, at)
@@ -68,17 +68,17 @@ fn authority(bytes: List(Byte), part: HttpServer.Span) : Option(HttpAuthority.Au
   HttpAuthority.parse(Text.from_chars(chars))
 end
 
-fn inspect(bytes: List(Byte), head: HttpServer.Head, authorities: List(Text)) : Result(Access, Int)
+fn inspect(bytes: List(Byte), head: HttpWire.Head, authorities: List(Text)) : Result(Access, Int)
   return Error(505) if not equal?(bytes, head.version, "HTTP/1.1")
   hosts = values(bytes, head, "host")
   return Error(400) if hosts.size != 1
-  host = case authority(bytes, hosts.get(0) or HttpServer.Span(start: 0, size: 0))
+  host = case authority(bytes, hosts.get(0) or HttpWire.Span(start: 0, size: 0))
     Some(value): value
     None: return Error(400)
   end
   var effective = host
   var path = head.target
-  if ascii?(bytes, HttpServer.Span(start: head.target.start, size: 7), "http://") and
+  if ascii?(bytes, HttpWire.Span(start: head.target.start, size: 7), "http://") and
     head.target.size >= 7
     var at = head.target.start + 7
     finish = head.target.start + head.target.size
@@ -86,11 +86,11 @@ fn inspect(bytes: List(Byte), head: HttpServer.Head, authorities: List(Text)) : 
     while at < finish and byte(bytes, at) != 47 and byte(bytes, at) != 63 and byte(bytes, at) != 35
       at += 1
     end
-    effective = case authority(bytes, HttpServer.Span(start: start, size: at - start))
+    effective = case authority(bytes, HttpWire.Span(start: start, size: at - start))
       Some(value): value
       None: return Error(400)
     end
-    path = HttpServer.Span(start: at, size: finish - at)
+    path = HttpWire.Span(start: at, size: finish - at)
   end
   var allowed = false
   for entry in authorities
@@ -109,7 +109,7 @@ fn inspect(bytes: List(Byte), head: HttpServer.Head, authorities: List(Text)) : 
   return Error(405) if not stream and not equal?(bytes, head.method, "POST")
   sessions = values(bytes, head, "mcp-session-id")
   return Error(400) if sessions.size > 1
-  Ok(Access(bearer: HttpServer.bearer_span(bytes, head), session: sessions.get(0), stream: stream))
+  Ok(Access(bearer: HttpWire.bearer_span(bytes, head), session: sessions.get(0), stream: stream))
 end
 
 fn space(bytes: List(Byte), start: Int, finish: Int) : Int
@@ -120,7 +120,7 @@ fn space(bytes: List(Byte), start: Int, finish: Int) : Int
   at
 end
 
-fn items(bytes: List(Byte), parts: List(HttpServer.Span)) : Option(List(Item))
+fn items(bytes: List(Byte), parts: List(HttpWire.Span)) : Option(List(Item))
   var result = []
   for part in parts
     finish = part.start + part.size
@@ -128,21 +128,21 @@ fn items(bytes: List(Byte), parts: List(HttpServer.Span)) : Option(List(Item))
     while true
       at = space(bytes, at, finish)
       start = at
-      while at < finish and (HttpServer.token?(byte(bytes, at)) or byte(bytes, at) == 47)
+      while at < finish and (HttpWire.token?(byte(bytes, at)) or byte(bytes, at) == 47)
         at += 1
       end
       return None if at == start
-      name = HttpServer.Span(start: start, size: at - start)
+      name = HttpWire.Span(start: start, size: at - start)
       var params = []
       at = space(bytes, at, finish)
       while at < finish and byte(bytes, at) == 59
         at = space(bytes, at + 1, finish)
         param_start = at
-        while at < finish and HttpServer.token?(byte(bytes, at))
+        while at < finish and HttpWire.token?(byte(bytes, at))
           at += 1
         end
         return None if at == param_start
-        param_name = HttpServer.Span(start: param_start, size: at - param_start)
+        param_name = HttpWire.Span(start: param_start, size: at - param_start)
         at = space(bytes, at, finish)
         return None if at >= finish or byte(bytes, at) != 61
         at = space(bytes, at + 1, finish)
@@ -161,7 +161,7 @@ fn items(bytes: List(Byte), parts: List(HttpServer.Span)) : Option(List(Item))
           end
           return None if at >= finish
         else
-          while at < finish and HttpServer.token?(byte(bytes, at))
+          while at < finish and HttpWire.token?(byte(bytes, at))
             at += 1
           end
           return None if at == value_start
@@ -169,7 +169,7 @@ fn items(bytes: List(Byte), parts: List(HttpServer.Span)) : Option(List(Item))
         params = params.append(
           Parameter(
             name: param_name,
-            value: HttpServer.Span(start: value_start, size: at - value_start),
+            value: HttpWire.Span(start: value_start, size: at - value_start),
             quoted: quoted
           )
         )
@@ -187,14 +187,14 @@ fn items(bytes: List(Byte), parts: List(HttpServer.Span)) : Option(List(Item))
   Some(result)
 end
 
-fn token?(bytes: List(Byte), part: HttpServer.Span) : Bool
+fn token?(bytes: List(Byte), part: HttpWire.Span) : Bool
   for at in part.start..part.start + part.size
-    return false if not HttpServer.token?(byte(bytes, at))
+    return false if not HttpWire.token?(byte(bytes, at))
   end
   part.size > 0
 end
 
-fn quality(bytes: List(Byte), part: HttpServer.Span) : Option(Int)
+fn quality(bytes: List(Byte), part: HttpWire.Span) : Option(Int)
   first = byte(bytes, part.start)
   return None if part.size < 1 or part.size > 5 or (first != 48 and first != 49)
   return Some((first - 48) * 1000) if part.size == 1
@@ -210,12 +210,12 @@ fn quality(bytes: List(Byte), part: HttpServer.Span) : Option(Int)
   Some(if first == 49: 1000 else: q)
 end
 
-fn accepts_json?(bytes: List(Byte), parts: List(HttpServer.Span)) : Bool
+fn accepts_json?(bytes: List(Byte), parts: List(HttpWire.Span)) : Bool
   return true if parts.empty?
   accepts?(bytes, parts, "application/json", "application/*")
 end
 
-fn accepts?(bytes: List(Byte), parts: List(HttpServer.Span), kind: Text, family: Text) : Bool
+fn accepts?(bytes: List(Byte), parts: List(HttpWire.Span), kind: Text, family: Text) : Bool
   parsed = case items(bytes, parts)
     Some(value): value
     None: return false
@@ -255,18 +255,18 @@ fn accepts?(bytes: List(Byte), parts: List(HttpServer.Span), kind: Text, family:
   best > 0
 end
 
-fn protocol_version(bytes: List(Byte), head: HttpServer.Head) : Option(Text)
+fn protocol_version(bytes: List(Byte), head: HttpWire.Head) : Option(Text)
   versions = values(bytes, head, "mcp-protocol-version")
   return None if versions.empty?
   if versions.size == 1 and
-    equal?(bytes, versions.get(0) or HttpServer.Span(start: 0, size: 0), "2025-11-25")
+    equal?(bytes, versions.get(0) or HttpWire.Span(start: 0, size: 0), "2025-11-25")
     Some("2025-11-25")
   else
     Some("")
   end
 end
 
-fn length(bytes: List(Byte), part: HttpServer.Span) : Option(Int)
+fn length(bytes: List(Byte), part: HttpWire.Span) : Option(Int)
   return None if part.size == 0
   var value = 0
   for at in part.start..part.start + part.size
@@ -280,7 +280,7 @@ fn length(bytes: List(Byte), part: HttpServer.Span) : Option(Int)
 end
 
 ## A GET stream carries no body; zero accepts it, otherwise the HTTP status to refuse with.
-fn stream_plan(bytes: List(Byte), head: HttpServer.Head) : Int
+fn stream_plan(bytes: List(Byte), head: HttpWire.Head) : Int
   return 400 if protocol_version(bytes, head) == Some("")
   accept = values(bytes, head, "accept")
   return 406 if accept.empty? or not accepts?(bytes, accept, "text/event-stream", "text/*")
@@ -291,7 +291,7 @@ fn stream_plan(bytes: List(Byte), head: HttpServer.Head) : Int
   0
 end
 
-fn body_plan(bytes: List(Byte), head: HttpServer.Head, body_limit: Int) : BodyPlan
+fn body_plan(bytes: List(Byte), head: HttpWire.Head, body_limit: Int) : BodyPlan
   expects = case items(bytes, values(bytes, head, "expect"))
     Some(value): value
     None: return Reject(417)

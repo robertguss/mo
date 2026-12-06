@@ -490,7 +490,9 @@ fn derive_order(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<()> {
         | Ty::ProcessError
         | Ty::ExitReason
         | Ty::SpawnOptions
-        | Ty::InboxItem(_) => {
+        | Ty::InboxItem(_)
+        | Ty::HttpServerError
+        | Ty::HttpWsMessage => {
             let ctors = lower_ctors(p, ty)?;
             let p0 = p.instances[inst_idx].fun.params[0].name.clone();
             let p1 = p.instances[inst_idx].fun.params[1].name.clone();
@@ -824,7 +826,9 @@ fn derive_text(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<()> {
         | Ty::ProcessError
         | Ty::ExitReason
         | Ty::SpawnOptions
-        | Ty::InboxItem(_) => {
+        | Ty::InboxItem(_)
+        | Ty::HttpServerError
+        | Ty::HttpWsMessage => {
             let ctors = lower_ctors(p, ty)?;
             let p0 = p.instances[inst_idx].fun.params[0].name.clone();
             let mut arms = Vec::with_capacity(ctors.len());
@@ -871,6 +875,22 @@ fn derive_text(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<()> {
                                 _ => Vec::new(),
                             };
                             Some(ls)
+                        }
+                        Ty::HttpServerError => {
+                            let ls: Vec<String> = match i {
+                                0 | 1 => vec!["host".to_string(), "port".to_string()],
+                                2 | 6 | 9 => vec!["reason".to_string()],
+                                4 => vec!["limit".to_string()],
+                                _ => Vec::new(),
+                            };
+                            Some(ls)
+                        }
+                        Ty::HttpWsMessage => {
+                            if i == 2 {
+                                Some(vec!["code".to_string(), "reason".to_string()])
+                            } else {
+                                None
+                            }
                         }
                         _ => None,
                     };
@@ -1157,6 +1177,17 @@ fn ctor_labels(
                 (0, 0) | (1, 0) => "host",
                 (1, 1) => "port",
                 _ => "reason",
+            },
+            Ty::HttpServerError => match (ctor_idx, j) {
+                (0 | 1, 0) => "host",
+                (0 | 1, 1) => "port",
+                (4, 0) => "limit",
+                _ => "reason",
+            },
+            Ty::HttpWsMessage => match (ctor_idx, j) {
+                (2, 0) => "code",
+                (2, 1) => "reason",
+                _ => "value",
             },
             _ => "value",
         };

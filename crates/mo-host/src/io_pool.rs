@@ -172,10 +172,18 @@ enum BlockingIoWorkInner {
     NetConnect(AsyncNetConnect),
     ConnSend(AsyncConnSend),
     ConnRecv(AsyncConnRecv),
+    HttpServer(crate::http_server::AsyncHttpWork),
     PureHostOp(Box<PureHostIo>),
 }
 
 pub struct BlockingIoWork(BlockingIoWorkInner);
+
+impl BlockingIoWork {
+    #[must_use]
+    pub fn from_http(work: crate::http_server::AsyncHttpWork) -> Self {
+        Self(BlockingIoWorkInner::HttpServer(work))
+    }
+}
 
 struct PureHostOpDone {
     loan: Option<ReturnedLoan>,
@@ -186,6 +194,7 @@ enum BlockingIoDoneInner {
     NetConnect(AsyncNetConnectOutput),
     ConnSend(AsyncConnSendOutput),
     ConnRecv(AsyncConnRecvOutput),
+    HttpServer(crate::http_server::AsyncHttpDone),
     PureHostOp(Box<PureHostOpDone>),
     Panicked,
 }
@@ -196,6 +205,28 @@ impl BlockingIoDone {
     #[must_use]
     pub fn panicked() -> Self {
         Self(BlockingIoDoneInner::Panicked)
+    }
+
+    pub fn into_http_accept(
+        self,
+    ) -> Result<
+        Result<crate::http_server::AcceptedExchange, crate::http_server::HttpServerErr>,
+        HostError,
+    > {
+        match self.0 {
+            BlockingIoDoneInner::HttpServer(done) => match done.0 {
+                crate::http_server::AsyncHttpDoneInner::Accepted(res) => Ok(res),
+                _ => Err(HostError::Internal {
+                    reason: "unexpected blocking IO completion for HTTP accept",
+                }),
+            },
+            BlockingIoDoneInner::Panicked => Err(HostError::Internal {
+                reason: "blocking HTTP accept worker panicked",
+            }),
+            _ => Err(HostError::Internal {
+                reason: "unexpected blocking IO completion for HTTP accept",
+            }),
+        }
     }
 }
 
@@ -336,6 +367,7 @@ impl BlockingIoWork {
             BlockingIoWorkInner::NetConnect(req) => BlockingIoDoneInner::NetConnect(req.run()),
             BlockingIoWorkInner::ConnSend(req) => BlockingIoDoneInner::ConnSend(req.run()),
             BlockingIoWorkInner::ConnRecv(req) => BlockingIoDoneInner::ConnRecv(req.run()),
+            BlockingIoWorkInner::HttpServer(req) => BlockingIoDoneInner::HttpServer(req.run()),
             BlockingIoWorkInner::PureHostOp(pure) => {
                 let (loan, result) = run_pure_host_io(*pure);
                 BlockingIoDoneInner::PureHostOp(Box::new(PureHostOpDone { loan, result }))
@@ -556,6 +588,35 @@ pub fn prepare_blocking_io(
                 loaned_cap,
             }))
         }
+        HostOpId::HttpExchangeRequest
+        | HostOpId::HttpExchangeBodyReader
+        | HostOpId::HttpExchangeRespond
+        | HostOpId::HttpExchangeStartStream
+        | HostOpId::HttpExchangeStartSse
+        | HostOpId::HttpExchangeUpgradeWs
+        | HostOpId::HttpBodyReaderNext
+        | HostOpId::HttpBodyWriterWrite
+        | HostOpId::HttpBodyWriterFinish
+        | HostOpId::HttpSseSend
+        | HostOpId::HttpSsePing
+        | HostOpId::HttpWsReceive
+        | HostOpId::HttpWsSendText
+        | HostOpId::HttpWsSendBytes
+        | HostOpId::HttpWsPing
+        | HostOpId::HttpWsClose => {
+            let Some(work) = crate::http_server::prepare_blocking_http_io(op, args, cancel)? else {
+                return Ok(None);
+            };
+            Ok(Some(PendingBlockingIo {
+                work: Some(BlockingIoWork(BlockingIoWorkInner::HttpServer(work))),
+                result_ty,
+                conn_cap: None,
+                net_cap: None,
+                host_arg: None,
+                port_arg: 0,
+                loaned_cap: None,
+            }))
+        }
         _ => Ok(None),
     }
 }
@@ -590,6 +651,9 @@ pub fn finish_blocking_io(
             pending.conn_cap.as_ref(),
             out,
         ),
+        BlockingIoDoneInner::HttpServer(out) => {
+            crate::http_server::finish_blocking_http_io(heap, types, pending.result_ty, out)
+        }
         BlockingIoDoneInner::PureHostOp(done_op) => {
             let PureHostOpDone { loan, result } = *done_op;
             if let (Some(target), Some(returned)) = (&pending.loaned_cap, loan) {

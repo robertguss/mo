@@ -359,6 +359,8 @@ pub(crate) fn lower_literal(
         | Ty::ExitReason
         | Ty::SpawnOptions
         | Ty::InboxItem(_)
+        | Ty::HttpServerError
+        | Ty::HttpWsMessage
         | Ty::Pid(_)
         | Ty::Mailbox(_)
         | Ty::Fn { .. }
@@ -429,6 +431,8 @@ pub(crate) fn lower_operator(
             | Ty::ExitReason
             | Ty::SpawnOptions
             | Ty::InboxItem(_)
+            | Ty::HttpServerError
+            | Ty::HttpWsMessage
             | Ty::Pid(_)
             | Ty::Mailbox(_)
             | Ty::Fn { .. }
@@ -544,6 +548,8 @@ pub(crate) fn lower_operator(
         | Ty::ExitReason
         | Ty::SpawnOptions
         | Ty::InboxItem(_)
+        | Ty::HttpServerError
+        | Ty::HttpWsMessage
         | Ty::Pid(_)
         | Ty::Mailbox(_)
         | Ty::Fn { .. }
@@ -604,6 +610,8 @@ pub(crate) fn lower_error_text(
         | Ty::ExitReason
         | Ty::SpawnOptions
         | Ty::InboxItem(_)
+        | Ty::HttpServerError
+        | Ty::HttpWsMessage
         | Ty::Pid(_)
         | Ty::Mailbox(_)
         | Ty::Fn { .. }
