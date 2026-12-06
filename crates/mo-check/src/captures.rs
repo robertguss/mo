@@ -625,25 +625,6 @@ fn compute_non_escaping_params(
     (non_escaping, sym_to_func)
 }
 
-pub(crate) fn task_accepts_capture(ty: &crate::types::SourceType) -> bool {
-    ty.kind == SourceTypeKind::Named
-        && ty.module.is_none()
-        && matches!(
-            ty.name.as_str(),
-            "Network"
-                | "Files"
-                | "ReadFiles"
-                | "Command"
-                | "Sqlite"
-                | "Clock"
-                | "Env"
-                | "Args"
-                | "SecureRandom"
-                | "Console"
-                | "Actor"
-        )
-}
-
 fn check_body_scoped_captures(
     body: &CheckedBody,
     non_escaping: &[u32],
@@ -733,14 +714,7 @@ pub fn check_capture_arguments(
             if let Some(call) = &lam.scoped_call
                 && call.task
             {
-                if call
-                    .callee_symbol
-                    .is_some_and(|s| interfaces.scope(s.module).name.as_deref() == Some("Task"))
-                {
-                    free[i] |= lam.generic_captures;
-                } else {
-                    spawn[i] |= lam.generic_captures;
-                }
+                spawn[i] |= lam.generic_captures;
             }
         }
         for item in &func.body.items {

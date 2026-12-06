@@ -34,7 +34,7 @@ use crate::packages::{
 };
 use crate::types::{capability_allowed, is_capability_name};
 
-pub const ON_USE_LIBRARY_MODULES: [&str; 25] = [
+pub const ON_USE_LIBRARY_MODULES: [&str; 26] = [
     "Api",
     "BTreeMap",
     "Base64",
@@ -53,6 +53,7 @@ pub const ON_USE_LIBRARY_MODULES: [&str; 25] = [
     "Process",
     "Regex",
     "Sqlite",
+    "Supervisor",
     "Task",
     "Toml",
     "Tz",

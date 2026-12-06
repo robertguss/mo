@@ -134,11 +134,12 @@ environment names in `env.to_map` are redacted in recordings and generated tests
 `close_stdin`. `with_env`, `allow_workspace_paths`, and `allow_read_path`
 make custom subprocess grants explicit.
 
-After `use Task`, use `Task.all`, `Task.both`, `Task.race`, and
-`Task.map_bounded` for bounded concurrent work. `Task.all` and
-`Task.map_bounded` return results in input order. Put root-capability
-captures in inline task functions. Keep single-stream handles local to the
-task that opens them. Tests run tasks serially, and traces retain race choices.
+After `use Task`, pass a `Processes` capability to `Task.all`, `Task.both`,
+`Task.race`, and `Task.map_bounded` for bounded concurrent work. `Task.all` and
+`Task.map_bounded` return results in input order. Inline task functions may
+capture shareable capabilities; keep single-owner handles (`Mailbox`,
+`Connection`, `Files.File`, `Sqlite.Database`, `Command.Process`, `Random`)
+local to their owning process. Use `Processes.simulated(seed)` in tests.
 
 ## Write this program
 

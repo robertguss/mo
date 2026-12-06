@@ -60,8 +60,8 @@ impl Drop for RealCommandCap {
 }
 
 #[derive(Clone)]
-struct FakeCommandCap {
-    replies: Value,
+pub(crate) struct FakeCommandCap {
+    replies: Rc<std::collections::HashMap<Vec<u8>, Vec<u8>>>,
     prefix: Option<String>,
     forbidden: bool,
     allowed: Option<Vec<String>>,
@@ -505,20 +505,14 @@ fn lookup_fake_reply(
         key_bytes.push(b':');
         key_bytes.extend_from_slice(bytes);
     }
-    let key_val = heap.alloc_bytes(key_bytes)?;
-    let Some(reply_val) = fake
-        .replies
-        .as_map()
-        .get(types, heap.hash_key(), &key_val)
-        .cloned()
-    else {
+    let _ = (heap, types);
+    let Some(val) = fake.replies.get(&key_bytes).map(Vec::as_slice) else {
         return Ok(FakeLookup::Err(
             "spawn_failed:unexpected command in fake: ",
             prog.to_string(),
         ));
     };
 
-    let val = reply_val.as_bytes();
     let mut pos = 0usize;
     let Some(status) = parse_i64_until(val, &mut pos, b':') else {
         return Ok(FakeLookup::Err(
@@ -1114,8 +1108,12 @@ pub(crate) fn command_fake(
     result_ty: u32,
     replies: Value,
 ) -> Result<Value, HostError> {
+    let mut map = std::collections::HashMap::new();
+    for (k, v) in replies.as_map().iter() {
+        map.insert(k.as_bytes().to_vec(), v.as_bytes().to_vec());
+    }
     let cap = CommandCap::Fake(FakeCommandCap {
-        replies,
+        replies: Rc::new(map),
         prefix: None,
         forbidden: false,
         allowed: None,
@@ -1123,6 +1121,26 @@ pub(crate) fn command_fake(
         next_pid: Rc::new(Cell::new(10_000)),
     });
     Ok(heap.alloc_capability(Capability::Command, result_ty, Rc::new(cap))?)
+}
+
+pub(crate) fn fork_fake_command(cap: &Value) -> Option<FakeCommandCap> {
+    match crate::downcast_cap::<CommandCap>(cap, "Command capability") {
+        CommandCap::Fake(fake) => Some(fake.clone()),
+        #[cfg(unix)]
+        CommandCap::Real(_) => None,
+    }
+}
+
+pub(crate) fn restore_fake_command(
+    heap: &Heap,
+    ty: u32,
+    fake: &FakeCommandCap,
+) -> Result<Value, HostError> {
+    Ok(heap.alloc_capability(
+        Capability::Command,
+        ty,
+        Rc::new(CommandCap::Fake(fake.clone())),
+    )?)
 }
 
 fn command_allow_loopback(

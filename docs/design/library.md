@@ -929,11 +929,17 @@ opt-in and happens after parsing a complete response.
 | `len` | host | `MAILBOX_LEN` | Count queued items |
 | `close` | host | `MAILBOX_CLOSE` | Release the mailbox and wake senders |
 
+## Supervisor
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `child`, `spec`, `start` | Mo | `lib/supervisor.mo` | Pure-Mo OTP supervision trees (`OneForOne`, `OneForAll`, `RestForOne`) with restart intensity and bounded reverse-order shutdown |
+
 ## Task
 
 | Function | Where | Implemented by | Why |
 | --- | --- | --- | --- |
-| `all`, `both`, `race`, and `map_bounded` | Mo | `lib/task.mo` | sequential definitions with bounded parallel dispatch in `crates/mo-vm/src/task.rs` |
+| `all`, `both`, `race`, and `map_bounded` | Mo | `lib/task.mo` | Pure-Mo structured concurrency built on `Processes`, `open_mailbox`, `monitor`, and `stop_process` |
 
 ## Websocket
 

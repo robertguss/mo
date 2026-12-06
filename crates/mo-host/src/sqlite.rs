@@ -49,7 +49,7 @@ impl Drop for RealSqliteRoot {
 struct FakeQueryStats {
     query_count: i64,
     exec_count: i64,
-    statements: VecDeque<Value>,
+    statements: VecDeque<String>,
 }
 
 struct FakeSqliteEntry {
@@ -59,9 +59,11 @@ struct FakeSqliteEntry {
     stats: Rc<RefCell<FakeQueryStats>>,
 }
 
-struct FakeSqliteHub {
+pub(crate) struct FakeSqliteHub {
     entries: Vec<FakeSqliteEntry>,
 }
+
+pub(crate) struct SharedFakeSqlite(Rc<RefCell<FakeSqliteHub>>);
 
 enum SqliteCap {
     #[cfg(unix)]
@@ -825,6 +827,26 @@ pub(crate) fn worker_root(cap: &Value) -> Option<OwnedFd> {
     }
 }
 
+pub(crate) fn fork_fake_sqlite(cap: &Value) -> Option<SharedFakeSqlite> {
+    match crate::downcast_cap::<SqliteCap>(cap, "Sqlite capability") {
+        SqliteCap::Fake(hub) => Some(SharedFakeSqlite(Rc::clone(hub))),
+        #[cfg(unix)]
+        SqliteCap::Real(_) => None,
+    }
+}
+
+pub(crate) fn restore_fake_sqlite(
+    heap: &Heap,
+    ty: u32,
+    shared: &SharedFakeSqlite,
+) -> Result<Value, HostError> {
+    Ok(heap.alloc_capability(
+        Capability::Sqlite,
+        ty,
+        Rc::new(SqliteCap::Fake(Rc::clone(&shared.0))),
+    )?)
+}
+
 pub(crate) fn sqlite_fake(
     heap: &Heap,
     result_ty: u32,
@@ -1416,7 +1438,7 @@ fn exec_sql(
                 st.exec_count = st.exec_count.saturating_add(1);
             }
             if st.statements.len() < MO_LIMIT_SQL_STATS_STATEMENTS as usize {
-                st.statements.push_back(args[1].clone());
+                st.statements.push_back(args[1].as_text().to_owned());
             }
         }
 
@@ -1615,7 +1637,7 @@ fn exec_batch(
             let mut st = stats.borrow_mut();
             st.exec_count = st.exec_count.saturating_add(1);
             if st.statements.len() < MO_LIMIT_SQL_STATS_STATEMENTS as usize {
-                st.statements.push_back(args[1].clone());
+                st.statements.push_back(args[1].as_text().to_owned());
             }
         }
 
@@ -1700,7 +1722,11 @@ pub(crate) fn call_sqlite(
                 });
             };
             let st = stats.borrow();
-            let stmts_val = heap.alloc_list(st.statements.clone())?;
+            let mut items = VecDeque::with_capacity(st.statements.len());
+            for stmt in &st.statements {
+                items.push_back(heap.alloc_text(stmt.clone())?);
+            }
+            let stmts_val = heap.alloc_list(items)?;
             #[expect(
                 clippy::expect_used,
                 reason = "verified bytecode guarantees tuple layout for Sqlite.stats_raw"

@@ -3024,3 +3024,22 @@ end
         }
     }
 }
+
+#[test]
+fn type_error_inside_lambda_in_loop_restores_loop_depth_without_panicking() {
+    let source = r#"module Main
+use Process
+fn broken(processes: Processes)
+  for _ in 0..2
+    _ = Process.spawn[Unit](processes, fn(_in)
+      processes.stop_process(processes.self_id, 0.seconds) or Unit
+    end) or stop "spawn"
+  end
+end
+fn main()
+end
+"#;
+    let (_, diags) = check_inline_program(source, true);
+    assert!(diags.has_any());
+    assert_eq!(diags.items()[0].code, ErrorCode::ConditionType);
+}

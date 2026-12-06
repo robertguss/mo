@@ -24,9 +24,9 @@ struct FakeFileLock {
 }
 
 pub(crate) struct FakeFsState {
-    files: HashMap<String, Value>,
+    files: HashMap<String, Rc<Vec<u8>>>,
     folders: HashSet<String>,
-    durable_files: HashMap<String, Value>,
+    durable_files: HashMap<String, Rc<Vec<u8>>>,
     durable_folders: HashSet<String>,
     dirty_files: HashSet<String>,
     locks: HashMap<String, FakeFileLock>,
@@ -127,6 +127,31 @@ impl FakeFsState {
         self.charged_meta -= n;
     }
 
+    fn set_file(&mut self, key: String, data: Rc<Vec<u8>>) -> Result<(), HostError> {
+        let new_bytes = data.len();
+        if let Some(prev) = self.files.get(&key) {
+            let old_bytes = prev.len();
+            if new_bytes > old_bytes {
+                self.charge_meta(new_bytes - old_bytes)?;
+            } else {
+                self.release_meta(old_bytes - new_bytes);
+            }
+        } else {
+            self.charge_meta(META_ENTRY_OVERHEAD + key.len() + new_bytes)?;
+        }
+        self.files.insert(key, data);
+        Ok(())
+    }
+
+    fn remove_file(&mut self, key: &str) -> bool {
+        if let Some(prev) = self.files.remove(key) {
+            self.release_meta(META_ENTRY_OVERHEAD + key.len() + prev.len());
+            true
+        } else {
+            false
+        }
+    }
+
     fn mark_dirty(&mut self, path: &str) {
         self.dirty_files.insert(path.to_string());
     }
@@ -186,6 +211,35 @@ impl Drop for FakeFsState {
 pub(crate) struct FakeFolderCap {
     pub(crate) fs: Rc<RefCell<FakeFsState>>,
     pub(crate) prefix: Option<String>,
+}
+
+#[derive(Clone)]
+pub(crate) struct SharedFakeFolder {
+    pub(crate) kind: Capability,
+    pub(crate) folder: FakeFolderCap,
+}
+
+pub(crate) fn fork_fake_folder(cap: &Value) -> Option<SharedFakeFolder> {
+    let cap_obj = cap.as_capability();
+    let crate::FolderCap::Fake(folder) = cap_obj.inner.downcast_ref::<crate::FolderCap>()? else {
+        return None;
+    };
+    Some(SharedFakeFolder {
+        kind: cap_obj.kind,
+        folder: folder.clone(),
+    })
+}
+
+pub(crate) fn restore_fake_folder(
+    heap: &Heap,
+    ty: u32,
+    shared: &SharedFakeFolder,
+) -> Result<Value, HostError> {
+    Ok(heap.alloc_capability(
+        shared.kind,
+        ty,
+        Rc::new(crate::FolderCap::Fake(shared.folder.clone())),
+    )?)
 }
 
 pub(crate) struct FakeOpenFileCap {
@@ -252,10 +306,8 @@ pub(crate) fn files_in_memory_with_folders(
                 state.charge_meta(META_ENTRY_OVERHEAD + p.len())?;
             }
         }
-        let val = heap.alloc_bytes(bytes.clone())?;
-        if state.files.insert(path.clone(), val.clone()).is_none() {
-            state.charge_meta(META_ENTRY_OVERHEAD + path.len())?;
-        }
+        let val = Rc::new(bytes.clone());
+        state.set_file(path.clone(), Rc::clone(&val))?;
         state.durable_files.insert(path.clone(), val);
     }
     state.durable_folders = state.folders.iter().cloned().collect();
@@ -311,13 +363,12 @@ pub(crate) fn files_in_memory(
     }
     for (k, v) in map.iter() {
         let key = k.as_text().to_string();
-        let raw_bytes = if bytes_map {
-            v.clone()
+        let raw_bytes = Rc::new(if bytes_map {
+            v.as_bytes().to_vec()
         } else {
-            heap.alloc_bytes(v.as_text().as_bytes().to_vec())?
-        };
-        fs.charge_meta(META_ENTRY_OVERHEAD + key.len())?;
-        fs.files.insert(key.clone(), raw_bytes.clone());
+            v.as_text().as_bytes().to_vec()
+        });
+        fs.set_file(key.clone(), Rc::clone(&raw_bytes))?;
         fs.durable_files.insert(key, raw_bytes);
     }
     fs.durable_folders = fs.folders.iter().cloned().collect();
@@ -432,14 +483,7 @@ pub(crate) fn call_fake_folder(
     }
     if matches!(op, HostOpId::FilesStatRaw | HostOpId::ReadfilesStatRaw) {
         if let Some(value) = existing_val {
-            return make_stat(
-                heap,
-                types,
-                result_ty,
-                "file",
-                value.as_bytes().len() as i64,
-                0,
-            );
+            return make_stat(heap, types, result_ty, "file", value.len() as i64, 0);
         }
         return if is_folder {
             make_stat(heap, types, result_ty, "folder", 0, 0)
@@ -513,11 +557,7 @@ pub(crate) fn call_fake_folder(
                     detail: None,
                 });
             }
-            let empty_val = if !is_file {
-                Some(heap.alloc_bytes(Vec::new())?)
-            } else {
-                None
-            };
+            let create_empty = !is_file;
             let ok_tag = find_case_tag(types, result_ty, "Ok");
             let file_ty = types.get(result_ty).cases[ok_tag as usize].fields[0].ty;
             let handle_id = folder.fs.borrow_mut().alloc_handle_id();
@@ -535,12 +575,11 @@ pub(crate) fn call_fake_folder(
             )?;
             let cap_val = heap.alloc_capability(Capability::File, file_ty, Rc::new(handle))?;
             let result = make_file_ok(heap, types, result_ty, cap_val)?;
-            if let Some(empty) = empty_val {
+            if create_empty {
                 let mut fs = folder.fs.borrow_mut();
                 if !fs.files.contains_key(&full_path) {
-                    fs.charge_meta(META_ENTRY_OVERHEAD + full_path.len())?;
+                    fs.set_file(full_path.clone(), Rc::new(Vec::new()))?;
                     fs.mark_dirty(&full_path);
-                    fs.files.insert(full_path, empty);
                 }
             }
             Ok(result)
@@ -579,12 +618,10 @@ pub(crate) fn call_fake_folder(
                 return make_file_error(heap, types, result_ty, &args[1], FileProblem::not_found());
             }
             let stored = match op {
-                HostOpId::FilesWriteBytes => args[2].clone(),
-                HostOpId::FilesWriteText => {
-                    heap.alloc_bytes(args[2].as_text().as_bytes().to_vec())?
-                }
+                HostOpId::FilesWriteBytes => Rc::new(args[2].as_bytes().to_vec()),
+                HostOpId::FilesWriteText => Rc::new(args[2].as_text().as_bytes().to_vec()),
                 HostOpId::FilesAppendText => {
-                    let prev = existing_val.as_ref().map_or(&[][..], |v| v.as_bytes());
+                    let prev = existing_val.as_deref().map_or(&[][..], Vec::as_slice);
                     let add = args[2].as_text().as_bytes();
                     let total =
                         prev.len()
@@ -603,18 +640,15 @@ pub(crate) fn call_fake_folder(
                     combined.extend_from_slice(prev);
                     combined.extend_from_slice(add);
                     drop(scratch);
-                    heap.alloc_bytes(combined)?
+                    Rc::new(combined)
                 }
                 _ => unreachable!(),
             };
             let ok_val = make_file_ok(heap, types, result_ty, Value::Unit)?;
             {
                 let mut fs = folder.fs.borrow_mut();
-                if !fs.files.contains_key(&full_path) {
-                    fs.charge_meta(META_ENTRY_OVERHEAD + full_path.len())?;
-                }
+                fs.set_file(full_path.clone(), stored)?;
                 fs.mark_dirty(&full_path);
-                fs.files.insert(full_path, stored);
             }
             Ok(ok_val)
         }
@@ -625,20 +659,22 @@ pub(crate) fn call_fake_folder(
             let ok_val = make_file_ok(heap, types, result_ty, Value::Unit)?;
             {
                 let mut fs = folder.fs.borrow_mut();
-                if fs.files.remove(&full_path).is_some() {
-                    fs.release_meta(META_ENTRY_OVERHEAD + full_path.len());
+                if fs.remove_file(&full_path) {
                     fs.mark_dirty(&full_path);
                 }
             }
             Ok(ok_val)
         }
         HostOpId::FilesReadBytes | HostOpId::ReadfilesReadBytes => match existing_val {
-            Some(val) => make_file_ok(heap, types, result_ty, val),
+            Some(val) => {
+                let bytes_val = heap.alloc_bytes(val.as_ref().clone())?;
+                make_file_ok(heap, types, result_ty, bytes_val)
+            }
             None => make_file_error(heap, types, result_ty, &args[1], FileProblem::not_found()),
         },
         HostOpId::FilesReadText | HostOpId::ReadfilesReadText => match existing_val {
             None => make_file_error(heap, types, result_ty, &args[1], FileProblem::not_found()),
-            Some(val) => match std::str::from_utf8(val.as_bytes()) {
+            Some(val) => match std::str::from_utf8(val.as_slice()) {
                 Ok(s) => {
                     let text_val = heap.alloc_text(s.to_string())?;
                     make_file_ok(heap, types, result_ty, text_val)
@@ -788,19 +824,10 @@ fn fake_rename(
     let ok_val = make_file_ok(heap, types, result_ty, Value::Unit)?;
     {
         let mut fs = folder.fs.borrow_mut();
-        let replacing = fs.files.contains_key(&to_path);
-        if !replacing && to_path.len() > from_path.len() {
-            fs.charge_meta(to_path.len() - from_path.len())?;
-        }
-        fs.files.remove(&from_path);
-        fs.files.insert(to_path.clone(), kept_val);
+        fs.set_file(to_path.clone(), kept_val)?;
+        fs.remove_file(&from_path);
         fs.mark_dirty(&from_path);
         fs.mark_dirty(&to_path);
-        if replacing {
-            fs.release_meta(META_ENTRY_OVERHEAD + from_path.len());
-        } else if from_path.len() > to_path.len() {
-            fs.release_meta(from_path.len() - to_path.len());
-        }
     }
     Ok(ok_val)
 }
@@ -882,7 +909,7 @@ pub(crate) fn call_fake_file(
                     FileProblem::not_found(),
                 );
             };
-            let bytes = val.as_bytes();
+            let bytes = val.as_slice();
             let slice = if count > 0 && (offset as u64) < (bytes.len() as u64) {
                 let start = offset as usize;
                 let avail = bytes.len() - start;
@@ -895,12 +922,7 @@ pub(crate) fn call_fake_file(
             make_file_ok(heap, types, result_ty, out)
         }
         HostOpId::FilesSize => {
-            let len = file
-                .fs
-                .borrow()
-                .files
-                .get(&file.key)
-                .map(|v| v.as_bytes().len());
+            let len = file.fs.borrow().files.get(&file.key).map(|v| v.len());
             let Some(len) = len else {
                 return make_file_error(
                     heap,
@@ -951,7 +973,7 @@ pub(crate) fn call_fake_file(
                 });
             }
             let off = offset as usize;
-            let cur = val.as_bytes();
+            let cur = val.as_slice();
             let new_len = (off + src.len()).max(cur.len());
             let mut scratch = ScratchGuard::new(heap.budget());
             scratch.charge(new_len)?;
@@ -959,12 +981,12 @@ pub(crate) fn call_fake_file(
             buf[..cur.len()].copy_from_slice(cur);
             buf[off..off + src.len()].copy_from_slice(src);
             drop(scratch);
-            let updated = heap.alloc_bytes(buf)?;
+            let updated = Rc::new(buf);
             let ok_val = make_file_ok(heap, types, result_ty, Value::Unit)?;
             {
                 let mut fs = file.fs.borrow_mut();
+                fs.set_file(file.key.clone(), updated)?;
                 fs.mark_dirty(&file.key);
-                fs.files.insert(file.key.clone(), updated);
             }
             Ok(ok_val)
         }
@@ -1001,22 +1023,22 @@ pub(crate) fn call_fake_file(
                 });
             }
             let target = size as usize;
-            let cur = val.as_bytes();
+            let cur = val.as_slice();
             let updated = if target <= cur.len() {
-                heap.alloc_bytes(cur[..target].to_vec())?
+                Rc::new(cur[..target].to_vec())
             } else {
                 let mut scratch = ScratchGuard::new(heap.budget());
                 scratch.charge(target)?;
                 let mut buf = vec![0u8; target];
                 buf[..cur.len()].copy_from_slice(cur);
                 drop(scratch);
-                heap.alloc_bytes(buf)?
+                Rc::new(buf)
             };
             let ok_val = make_file_ok(heap, types, result_ty, Value::Unit)?;
             {
                 let mut fs = file.fs.borrow_mut();
+                fs.set_file(file.key.clone(), updated)?;
                 fs.mark_dirty(&file.key);
-                fs.files.insert(file.key.clone(), updated);
             }
             Ok(ok_val)
         }
@@ -1062,14 +1084,14 @@ pub(crate) fn files_crash(
 
     let mut out_files: HashMap<String, Vec<u8>> = HashMap::new();
     for (key, val) in &durable_files {
-        out_files.insert(key.clone(), val.as_bytes().to_vec());
+        out_files.insert(key.clone(), val.as_ref().clone());
     }
 
     for path in &candidates {
         let live = live_files.get(path);
         let durable = durable_files.get(path);
-        let live_bytes: &[u8] = live.map_or(&[], |v| v.as_bytes());
-        let durable_bytes: &[u8] = durable.map_or(&[], |v| v.as_bytes());
+        let live_bytes: &[u8] = live.map_or(&[], |v| v.as_slice());
+        let durable_bytes: &[u8] = durable.map_or(&[], |v| v.as_slice());
         if live_bytes == durable_bytes {
             continue;
         }
@@ -1142,10 +1164,8 @@ pub(crate) fn files_crash(
     }
     state.durable_folders = state.folders.iter().cloned().collect();
     for (key, bytes) in out_files {
-        let val = heap.alloc_bytes(bytes)?;
-        if state.files.insert(key.clone(), val.clone()).is_none() {
-            state.charge_meta(META_ENTRY_OVERHEAD + key.len())?;
-        }
+        let val = Rc::new(bytes);
+        state.set_file(key.clone(), Rc::clone(&val))?;
         state.durable_files.insert(key, val);
     }
     let cap = crate::FolderCap::Fake(FakeFolderCap {
@@ -1197,8 +1217,7 @@ fn fake_remove_tree(
     }
     let result = make_file_ok(heap, types, result_ty, Value::Unit)?;
     for file in files {
-        fs.files.remove(&file);
-        fs.release_meta(META_ENTRY_OVERHEAD + file.len());
+        fs.remove_file(&file);
         fs.mark_dirty(&file);
     }
     for dir in directories {

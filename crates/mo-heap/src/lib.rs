@@ -349,6 +349,29 @@ impl Drop for ChargedBytes {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ProcessPid {
+    pub mailbox_id: u64,
+    pub owner_pid: u64,
+    pub scheduler_id: u64,
+}
+
+pub struct MailboxHandle {
+    pub mailbox_id: u64,
+    pub owner_pid: u64,
+    pub scheduler_id: u64,
+    pub closed: Rc<Cell<bool>>,
+    pub on_drop: Rc<RefCell<Vec<u64>>>,
+}
+
+impl Drop for MailboxHandle {
+    fn drop(&mut self) {
+        if !self.closed.replace(true) {
+            self.on_drop.borrow_mut().push(self.mailbox_id);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct CapabilityObj {
     pub kind: Capability,

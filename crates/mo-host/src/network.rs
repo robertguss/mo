@@ -31,7 +31,8 @@ pub(crate) struct TargetRule {
     port: u16,
 }
 
-struct RecordedCallEntry {
+#[derive(Clone)]
+pub(crate) struct RecordedCallEntry {
     method: String,
     url: String,
     headers: Vec<(String, String)>,
@@ -39,16 +40,19 @@ struct RecordedCallEntry {
 }
 
 #[derive(Clone)]
-struct RecordedCall {
-    method: Value,
-    url: Value,
-    headers: Vec<(Value, Value)>,
-    body: Value,
+enum ScriptedNetErr {
+    UnknownHost(String),
+    Refused(String, i64),
+    TimedOut,
+    Closed,
+    Broken(String),
+    Certificate(String),
 }
 
+#[derive(Clone)]
 enum ScriptedReply {
-    Respond(Value),
-    Fail(Value),
+    Respond(Vec<u8>),
+    Fail(ScriptedNetErr),
     TruncateAfter(i64),
 }
 
@@ -59,9 +63,24 @@ struct ScriptEntry {
     cursor: usize,
 }
 
-struct FakeScriptedState {
+pub(crate) struct FakeScriptedState {
     scripts: Vec<ScriptEntry>,
-    recorded: Vec<RecordedCall>,
+    recorded: Vec<RecordedCallEntry>,
+}
+
+type FakePeerReplies = Vec<(Vec<u8>, Vec<u8>)>;
+type FakePeersMap = std::collections::HashMap<String, Rc<FakePeerReplies>>;
+
+pub(crate) enum SharedFakeNetwork {
+    Peers {
+        peers: Rc<FakePeersMap>,
+        recorded: Rc<RefCell<Vec<RecordedCallEntry>>>,
+        allowed: Option<Vec<TargetRule>>,
+    },
+    Scripted {
+        state: Rc<RefCell<FakeScriptedState>>,
+        allowed: Option<Vec<TargetRule>>,
+    },
 }
 
 enum NetworkCap {
@@ -70,8 +89,8 @@ enum NetworkCap {
         pool: Rc<RefCell<ConnectionPool>>,
     },
     Fake {
-        peers: Value,
-        recorded: Rc<RefCell<Vec<RecordedCall>>>,
+        peers: Rc<FakePeersMap>,
+        recorded: Rc<RefCell<Vec<RecordedCallEntry>>>,
         allowed: Option<Vec<TargetRule>>,
     },
     FakeScripted {
@@ -198,8 +217,8 @@ fn available_for_reuse(_transport: &mut RealTransport) -> bool {
 }
 
 struct FakeConnection {
-    replies: Value,
-    recorded: Rc<RefCell<Vec<RecordedCall>>>,
+    replies: Rc<FakePeerReplies>,
+    recorded: Rc<RefCell<Vec<RecordedCallEntry>>>,
     secure: bool,
     host: String,
     port: u16,
@@ -212,10 +231,10 @@ struct FakeConnection {
 enum ActiveScriptedReply {
     Pending,
     Refused,
-    Failed(Value),
+    Failed(ScriptedNetErr),
     Closed,
     Bytes {
-        wire: Value,
+        wire: Vec<u8>,
         pos: usize,
         fill_left: u64,
     },
@@ -224,7 +243,6 @@ enum ActiveScriptedReply {
 struct ScriptedConnection {
     state: Rc<RefCell<FakeScriptedState>>,
     secure: bool,
-    host_val: Value,
     host: String,
     port: u16,
     sent: Vec<u8>,
@@ -1335,7 +1353,7 @@ fn next_line<'a>(bytes: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
     Some(line)
 }
 
-fn describe_fake_mismatch(replies: &Value, sent: &[u8]) -> String {
+fn describe_fake_mismatch(replies: &FakePeerReplies, sent: &[u8]) -> String {
     let mut out = String::new();
     let mut at = 0usize;
     let Some(mut first) = next_line(sent, &mut at) else {
@@ -1355,8 +1373,8 @@ fn describe_fake_mismatch(replies: &Value, sent: &[u8]) -> String {
     let mut was: Option<&[u8]> = None;
     let mut wanted: Option<&[u8]> = None;
 
-    for (key, _) in replies.as_map().iter() {
-        let held = key.as_bytes();
+    for (key, _) in replies {
+        let held = key.as_slice();
         let mut mine = 0usize;
         let mut theirs = 0usize;
         let mut shared = 0u32;
@@ -1547,12 +1565,110 @@ pub(crate) fn make_real_network_restricted(
     )?)
 }
 
+pub(crate) fn fork_fake_network(cap: &Value) -> Option<SharedFakeNetwork> {
+    match crate::downcast_cap::<NetworkCap>(cap, "Network capability") {
+        NetworkCap::Fake {
+            peers,
+            recorded,
+            allowed,
+        } => Some(SharedFakeNetwork::Peers {
+            peers: Rc::clone(peers),
+            recorded: Rc::clone(recorded),
+            allowed: allowed.clone(),
+        }),
+        NetworkCap::FakeScripted { state, allowed } => Some(SharedFakeNetwork::Scripted {
+            state: Rc::clone(state),
+            allowed: allowed.clone(),
+        }),
+        NetworkCap::Real { .. } => None,
+    }
+}
+
+pub(crate) fn restore_fake_network(
+    heap: &Heap,
+    ty: u32,
+    shared: &SharedFakeNetwork,
+) -> Result<Value, HostError> {
+    let cap = match shared {
+        SharedFakeNetwork::Peers {
+            peers,
+            recorded,
+            allowed,
+        } => NetworkCap::Fake {
+            peers: Rc::clone(peers),
+            recorded: Rc::clone(recorded),
+            allowed: allowed.clone(),
+        },
+        SharedFakeNetwork::Scripted { state, allowed } => NetworkCap::FakeScripted {
+            state: Rc::clone(state),
+            allowed: allowed.clone(),
+        },
+    };
+    Ok(heap.alloc_capability(Capability::Network, ty, Rc::new(cap))?)
+}
+
+fn extract_scripted_net_error(
+    heap: &Heap,
+    types: &TypeTable,
+    err_ty: u32,
+    err_val: &Value,
+) -> ScriptedNetErr {
+    let tag = err_val.as_tag();
+    let case_name = types.get(err_ty).cases[tag as usize].name.as_str();
+    match case_name {
+        "UnknownHost" => ScriptedNetErr::UnknownHost(
+            heap.extract_case_field(types, err_ty, err_val, tag, 0)
+                .as_text()
+                .to_owned(),
+        ),
+        "Refused" => ScriptedNetErr::Refused(
+            heap.extract_case_field(types, err_ty, err_val, tag, 0)
+                .as_text()
+                .to_owned(),
+            heap.extract_case_field(types, err_ty, err_val, tag, 1)
+                .as_int(),
+        ),
+        "TimedOut" => ScriptedNetErr::TimedOut,
+        "Closed" => ScriptedNetErr::Closed,
+        "Broken" => ScriptedNetErr::Broken(
+            heap.extract_case_field(types, err_ty, err_val, tag, 0)
+                .as_text()
+                .to_owned(),
+        ),
+        _ => ScriptedNetErr::Certificate(
+            heap.extract_case_field(types, err_ty, err_val, tag, 0)
+                .as_text()
+                .to_owned(),
+        ),
+    }
+}
+
+fn find_network_error_type(types: &TypeTable) -> Option<u32> {
+    types
+        .items
+        .iter()
+        .position(|t| {
+            t.kind == mo_bytecode::TypeKind::Choice
+                && t.cases.len() == 6
+                && t.cases[0].name == "UnknownHost"
+        })
+        .map(|i| i as u32)
+}
+
 pub(crate) fn network_fake(heap: &Heap, result_ty: u32, peers: Value) -> Result<Value, HostError> {
+    let mut map = std::collections::HashMap::new();
+    for (peer_key, peer_replies) in peers.as_map().iter() {
+        let mut pairs = Vec::new();
+        for (req, resp) in peer_replies.as_map().iter() {
+            pairs.push((req.as_bytes().to_vec(), resp.as_bytes().to_vec()));
+        }
+        map.insert(peer_key.as_text().to_owned(), Rc::new(pairs));
+    }
     Ok(heap.alloc_capability(
         Capability::Network,
         result_ty,
         Rc::new(NetworkCap::Fake {
-            peers,
+            peers: Rc::new(map),
             recorded: Rc::new(RefCell::new(Vec::new())),
             allowed: None,
         }),
@@ -1561,9 +1677,11 @@ pub(crate) fn network_fake(heap: &Heap, result_ty: u32, peers: Value) -> Result<
 
 pub(crate) fn network_fake_scripted(
     heap: &Heap,
+    types: &TypeTable,
     result_ty: u32,
     scripts_val: &Value,
 ) -> Result<Value, HostError> {
+    let err_ty = find_network_error_type(types);
     let mut scripts = Vec::new();
     for script_tup in scripts_val.as_list().iter() {
         let method = heap.extract_field(script_tup, 0).as_text().to_string();
@@ -1575,8 +1693,13 @@ pub(crate) fn network_fake_scripted(
             let count = heap.extract_field(reply_tup, 1).as_int();
             let err_val = heap.extract_field(reply_tup, 3);
             let item = match kind {
-                0 => ScriptedReply::Respond(heap.extract_field(reply_tup, 2)),
-                1 => ScriptedReply::Fail(err_val),
+                0 => ScriptedReply::Respond(heap.extract_field(reply_tup, 2).as_bytes().to_vec()),
+                1 => {
+                    let err = err_ty.map_or(ScriptedNetErr::TimedOut, |ty| {
+                        extract_scripted_net_error(heap, types, ty, &err_val)
+                    });
+                    ScriptedReply::Fail(err)
+                }
                 _ => ScriptedReply::TruncateAfter(count),
             };
             replies.push(item);
@@ -1648,7 +1771,7 @@ fn scripted_request_len(sent: &[u8]) -> Option<usize> {
 }
 
 fn resolve_scripted_reply(
-    heap: &Heap,
+    _heap: &Heap,
     scripted: &mut ScriptedConnection,
     request_len: usize,
 ) -> Result<(), HostError> {
@@ -1664,7 +1787,7 @@ fn resolve_scripted_reply(
         (script.method == "*" || script.method.eq_ignore_ascii_case(&entry.method))
             && scripted_url_matches(&entry.url, &path, &script.url_prefix)
     });
-    push_recorded_call(heap, &mut state.recorded, entry)?;
+    push_recorded_call(&mut state.recorded, entry);
     let Some(sidx) = matched_idx else {
         scripted.active = ActiveScriptedReply::Refused;
         return Ok(());
@@ -1693,7 +1816,7 @@ fn resolve_scripted_reply(
             let declared_len = fill_left + 64;
             let wire = format!("HTTP/1.1 200 OK\r\nContent-Length: {declared_len}\r\n\r\n");
             scripted.active = ActiveScriptedReply::Bytes {
-                wire: heap.alloc_bytes(wire.into_bytes())?,
+                wire: wire.into_bytes(),
                 pos: 0,
                 fill_left,
             };
@@ -1702,24 +1825,10 @@ fn resolve_scripted_reply(
     Ok(())
 }
 
-fn push_recorded_call(
-    heap: &Heap,
-    recorded: &mut Vec<RecordedCall>,
-    entry: RecordedCallEntry,
-) -> Result<(), HostError> {
+fn push_recorded_call(recorded: &mut Vec<RecordedCallEntry>, entry: RecordedCallEntry) {
     if recorded.len() < MO_LIMIT_RECORDED_CALLS as usize {
-        let mut headers = Vec::with_capacity(entry.headers.len());
-        for (key, value) in entry.headers {
-            headers.push((heap.alloc_text(key)?, heap.alloc_text(value)?));
-        }
-        recorded.push(RecordedCall {
-            method: heap.alloc_text(entry.method)?,
-            url: heap.alloc_text(entry.url)?,
-            headers,
-            body: heap.alloc_bytes(entry.body)?,
-        });
+        recorded.push(entry);
     }
-    Ok(())
 }
 
 fn scripted_url_matches(entry_url: &str, entry_path: &str, url_prefix: &str) -> bool {
@@ -1931,14 +2040,16 @@ pub(crate) fn call_network(
             for entry in entries {
                 let mut hdr_items = VecDeque::with_capacity(entry.headers.len());
                 for (k, v) in entry.headers {
-                    hdr_items.push_back(heap.construct(types, pair_tup_layout, vec![k, v])?);
+                    let kv = heap.alloc_text(k)?;
+                    let vv = heap.alloc_text(v)?;
+                    hdr_items.push_back(heap.construct(types, pair_tup_layout, vec![kv, vv])?);
                 }
                 let hdrs_val = heap.alloc_list(hdr_items)?;
-                let tup = heap.construct(
-                    types,
-                    outer_tup_layout,
-                    vec![entry.method, entry.url, hdrs_val, entry.body],
-                )?;
+                let method = heap.alloc_text(entry.method)?;
+                let url = heap.alloc_text(entry.url)?;
+                let body = heap.alloc_bytes(entry.body)?;
+                let tup =
+                    heap.construct(types, outer_tup_layout, vec![method, url, hdrs_val, body])?;
                 out.push_back(tup);
             }
             Ok(heap.alloc_list(out)?)
@@ -1983,7 +2094,7 @@ pub(crate) fn call_network(
                 NetworkCap::Fake {
                     peers, recorded, ..
                 } => NetworkCap::Fake {
-                    peers: peers.clone(),
+                    peers: Rc::clone(peers),
                     recorded: Rc::clone(recorded),
                     allowed: Some(next_rules),
                 },
@@ -2034,12 +2145,7 @@ pub(crate) fn call_network(
                         );
                     }
                     let key_str = format!("{host_str}:{port_u16}");
-                    let key_val = heap.alloc_text(key_str)?;
-                    let Some(replies) = peers
-                        .as_map()
-                        .get(types, heap.hash_key(), &key_val)
-                        .cloned()
-                    else {
+                    let Some(replies) = peers.get(&key_str).cloned() else {
                         return make_network_error(
                             heap,
                             types,
@@ -2078,7 +2184,6 @@ pub(crate) fn call_network(
                     let conn_cap = ConnectionCap::Scripted(RefCell::new(ScriptedConnection {
                         state: Rc::clone(state),
                         secure,
-                        host_val: args[1].clone(),
                         host: host_str.to_string(),
                         port: port_u16,
                         sent: Vec::new(),
@@ -2392,17 +2497,15 @@ pub(crate) fn call_network(
                         fake.recorded_yet = true;
                         let (entry, _) =
                             parse_sent_http_request(&fake.sent, fake.secure, &fake.host, fake.port);
-                        push_recorded_call(heap, &mut fake.recorded.borrow_mut(), entry)?;
+                        push_recorded_call(&mut fake.recorded.borrow_mut(), entry);
                     }
                     let pos = if fake.position < 0 { 0 } else { fake.position };
-                    let sent_val = heap.alloc_bytes(fake.sent.clone())?;
                     let found = fake
                         .replies
-                        .as_map()
-                        .get(types, heap.hash_key(), &sent_val)
-                        .cloned();
-                    if let Some(reply_val) = found {
-                        let reply_bytes = reply_val.as_bytes();
+                        .iter()
+                        .find(|(req, _)| req.as_slice() == fake.sent.as_slice())
+                        .map(|(_, resp)| resp.as_slice());
+                    if let Some(reply_bytes) = found {
                         let pos_u = pos as usize;
                         let left = reply_bytes.len().saturating_sub(pos_u).min(most_usize);
                         let chunk = reply_bytes[pos_u..pos_u + left].to_vec();
@@ -2432,7 +2535,6 @@ pub(crate) fn call_network(
                             pos,
                             fill_left,
                         } => {
-                            let wire = wire.as_bytes();
                             let take = (wire.len() - *pos).min(most_usize);
                             let fill = (*fill_left).min((most_usize - take) as u64) as usize;
                             let mut chunk = Vec::with_capacity(take + fill);
@@ -2442,15 +2544,69 @@ pub(crate) fn call_network(
                             *fill_left -= fill as u64;
                             chunk
                         }
-                        ActiveScriptedReply::Failed(err_val) => {
-                            let err_val = err_val.clone();
+                        ActiveScriptedReply::Failed(err) => {
+                            let err = err.clone();
                             scripted.active = ActiveScriptedReply::Closed;
-                            let err_tag = find_case_tag(types, result_ty, "Error");
-                            return Ok(heap.make_case(types, result_ty, err_tag, vec![err_val])?);
+                            return match err {
+                                ScriptedNetErr::UnknownHost(host) => {
+                                    let host_val = heap.alloc_text(host)?;
+                                    make_network_error(
+                                        heap,
+                                        types,
+                                        result_ty,
+                                        NetErr::UnknownHost,
+                                        &host_val,
+                                        0,
+                                    )
+                                }
+                                ScriptedNetErr::Refused(host, port) => {
+                                    let host_val = heap.alloc_text(host)?;
+                                    make_network_error(
+                                        heap,
+                                        types,
+                                        result_ty,
+                                        NetErr::Refused,
+                                        &host_val,
+                                        port,
+                                    )
+                                }
+                                ScriptedNetErr::TimedOut => make_network_error(
+                                    heap,
+                                    types,
+                                    result_ty,
+                                    NetErr::TimedOut,
+                                    &Value::Unit,
+                                    0,
+                                ),
+                                ScriptedNetErr::Closed => make_network_error(
+                                    heap,
+                                    types,
+                                    result_ty,
+                                    NetErr::Closed,
+                                    &Value::Unit,
+                                    0,
+                                ),
+                                ScriptedNetErr::Broken(reason) => make_network_error(
+                                    heap,
+                                    types,
+                                    result_ty,
+                                    NetErr::Broken(reason),
+                                    &Value::Unit,
+                                    0,
+                                ),
+                                ScriptedNetErr::Certificate(reason) => make_network_error(
+                                    heap,
+                                    types,
+                                    result_ty,
+                                    NetErr::Certificate(reason),
+                                    &Value::Unit,
+                                    0,
+                                ),
+                            };
                         }
                         ActiveScriptedReply::Refused => {
                             scripted.active = ActiveScriptedReply::Closed;
-                            let host_val = scripted.host_val.clone();
+                            let host_val = heap.alloc_text(scripted.host.clone())?;
                             let port = i64::from(scripted.port);
                             return make_network_error(
                                 heap,
@@ -2498,6 +2654,304 @@ pub(crate) fn call_network(
         }
 
         _ => unreachable!("non-network hostop routed to network module"),
+    }
+}
+
+pub(crate) struct AsyncNetConnect {
+    host: String,
+    port: u16,
+    secure: bool,
+    started: Instant,
+    idle_timeout: Duration,
+    deadline: Instant,
+    peer: Peer,
+    open_connections: std::sync::Arc<crate::HandleCounter>,
+    cancel: std::sync::Arc<AtomicBool>,
+}
+
+pub(crate) struct AsyncNetConnectOutput {
+    started: Instant,
+    idle_timeout: Duration,
+    deadline: Instant,
+    peer: Peer,
+    result: Result<SocketLease, NetErr>,
+}
+
+impl AsyncNetConnect {
+    pub(crate) fn run(self) -> AsyncNetConnectOutput {
+        let cancel = Some(self.cancel.as_ref());
+        let result = (|| -> Result<SocketLease, NetErr> {
+            let reservation = crate::HandleReservation::acquire(
+                &self.open_connections,
+                MO_LIMIT_OPEN_CONNECTIONS,
+                "too many connections open at once",
+            )
+            .map_err(|_| NetErr::Broken("too many connections open at once".to_string()))?;
+            let addresses =
+                resolve_host_with_deadline(&self.host, self.port, self.deadline, cancel)?;
+            #[cfg(unix)]
+            let stream = open_tcp_interruptible(&addresses, self.deadline, self.cancel.as_ref())?;
+            #[cfg(not(unix))]
+            let stream = open_tcp_socket(&addresses, self.deadline)?;
+            let transport = if self.secure {
+                tls_handshake(stream, &self.host, self.deadline, cancel)
+                    .map(|tls| RealTransport::Tls(Box::new(tls)))?
+            } else {
+                RealTransport::Plain(stream)
+            };
+            Ok(SocketLease {
+                transport,
+                open_connections: reservation.retain(),
+            })
+        })();
+        AsyncNetConnectOutput {
+            started: self.started,
+            idle_timeout: self.idle_timeout,
+            deadline: self.deadline,
+            peer: self.peer,
+            result,
+        }
+    }
+}
+
+pub(crate) fn prepare_async_connect(
+    open_connections: &std::sync::Arc<crate::HandleCounter>,
+    secure: bool,
+    args: &[Value],
+    cancel: std::sync::Arc<AtomicBool>,
+) -> Result<Option<AsyncNetConnect>, HostError> {
+    let net = crate::downcast_cap::<NetworkCap>(&args[0], "Network capability");
+    let NetworkCap::Real { allowed, pool } = net else {
+        return Ok(None);
+    };
+    let host_str = args[1].as_text();
+    let port = args[2].as_int();
+    if !(1..=65535).contains(&port) {
+        return Ok(None);
+    }
+    let port_u16 = port as u16;
+    if !is_host_allowed(allowed, host_str, port_u16) || !host_named(host_str.as_bytes()) {
+        return Ok(None);
+    }
+    let within_us = args[3].as_duration();
+    if within_us <= 0 {
+        return Ok(None);
+    }
+    let peer = Peer {
+        host: host_str.to_ascii_lowercase(),
+        port: port_u16,
+        secure,
+    };
+    if pool.borrow().idle.iter().any(|(p, _, _)| *p == peer) {
+        return Ok(None);
+    }
+    if u64::from(open_connections.get()) >= MO_LIMIT_OPEN_CONNECTIONS {
+        pool.borrow_mut().idle.pop_front();
+    }
+    if u64::from(open_connections.get()) >= MO_LIMIT_OPEN_CONNECTIONS {
+        return Ok(None);
+    }
+    let now = Instant::now();
+    let dur = Duration::from_micros(within_us as u64);
+    let deadline = saturating_deadline(dur);
+    Ok(Some(AsyncNetConnect {
+        host: host_str.to_owned(),
+        port: port_u16,
+        secure,
+        started: now,
+        idle_timeout: dur,
+        deadline,
+        peer,
+        open_connections: std::sync::Arc::clone(open_connections),
+        cancel,
+    }))
+}
+
+pub(crate) fn finish_async_connect(
+    heap: &Heap,
+    types: &TypeTable,
+    result_ty: u32,
+    net_cap: Option<&Value>,
+    host_arg: Option<&Value>,
+    port_arg: i64,
+    out: AsyncNetConnectOutput,
+) -> Result<Value, HostError> {
+    let host_val = host_arg.unwrap_or(&Value::Unit);
+    match out.result {
+        Ok(socket) => {
+            let return_to = net_cap.and_then(|v| {
+                if let NetworkCap::Real { pool, .. } =
+                    crate::downcast_cap::<NetworkCap>(v, "Network capability")
+                {
+                    Some((Rc::clone(pool), out.peer))
+                } else {
+                    None
+                }
+            });
+            let ok_tag = find_case_tag(types, result_ty, "Ok");
+            let conn_ty = types.get(result_ty).cases[ok_tag as usize].fields[0].ty;
+            let real_conn = RealConnection {
+                socket: Some(socket),
+                started: out.started,
+                idle_timeout: out.idle_timeout,
+                total_deadline: Some(out.deadline),
+                return_to,
+                websocket: ClientFrames::new(),
+            };
+            let conn_cap = ConnectionCap::Real(RefCell::new(real_conn));
+            let val = heap.alloc_capability(Capability::Connection, conn_ty, Rc::new(conn_cap))?;
+            make_network_ok(heap, types, result_ty, val)
+        }
+        Err(err) => make_network_error(heap, types, result_ty, err, host_val, port_arg),
+    }
+}
+
+pub(crate) struct AsyncConnSend {
+    socket: SocketLease,
+    bytes: Vec<u8>,
+    deadline: Instant,
+    cancel: std::sync::Arc<AtomicBool>,
+}
+
+pub(crate) struct AsyncConnSendOutput {
+    socket: SocketLease,
+    result: Result<(), NetErr>,
+}
+
+impl AsyncConnSend {
+    pub(crate) fn run(mut self) -> AsyncConnSendOutput {
+        let result = transport_send_all(
+            &mut self.socket.transport,
+            &self.bytes,
+            self.deadline,
+            Some(self.cancel.as_ref()),
+        );
+        AsyncConnSendOutput {
+            socket: self.socket,
+            result,
+        }
+    }
+}
+
+pub(crate) fn prepare_async_send(
+    args: &[Value],
+    cancel: std::sync::Arc<AtomicBool>,
+) -> Option<AsyncConnSend> {
+    let ConnectionCap::Real(cell) =
+        crate::downcast_cap::<ConnectionCap>(&args[0], "Connection capability")
+    else {
+        return None;
+    };
+    let mut real = cell.borrow_mut();
+    let deadline = real.op_deadline();
+    let socket = real.socket.take()?;
+    Some(AsyncConnSend {
+        socket,
+        bytes: args[1].as_bytes().to_vec(),
+        deadline,
+        cancel,
+    })
+}
+
+pub(crate) fn finish_async_send(
+    heap: &Heap,
+    types: &TypeTable,
+    result_ty: u32,
+    conn_cap: Option<&Value>,
+    out: AsyncConnSendOutput,
+) -> Result<Value, HostError> {
+    if let Some(v) = conn_cap
+        && let ConnectionCap::Real(cell) =
+            crate::downcast_cap::<ConnectionCap>(v, "Connection capability")
+    {
+        cell.borrow_mut().socket = Some(out.socket);
+    }
+    match out.result {
+        Ok(()) => make_network_ok(heap, types, result_ty, Value::Unit),
+        Err(err) => make_network_error(heap, types, result_ty, err, &Value::Unit, 0),
+    }
+}
+
+pub(crate) struct AsyncConnRecv {
+    socket: SocketLease,
+    most: usize,
+    deadline: Instant,
+    cancel: std::sync::Arc<AtomicBool>,
+}
+
+pub(crate) struct AsyncConnRecvOutput {
+    socket: SocketLease,
+    result: Result<Vec<u8>, NetErr>,
+}
+
+impl AsyncConnRecv {
+    pub(crate) fn run(mut self) -> AsyncConnRecvOutput {
+        let mut buf = vec![0u8; self.most];
+        let result = transport_receive_some(
+            &mut self.socket.transport,
+            &mut buf,
+            self.deadline,
+            Some(self.cancel.as_ref()),
+        )
+        .map(|n| {
+            buf.truncate(n);
+            buf
+        });
+        AsyncConnRecvOutput {
+            socket: self.socket,
+            result,
+        }
+    }
+}
+
+pub(crate) fn prepare_async_recv(
+    args: &[Value],
+    cancel: std::sync::Arc<AtomicBool>,
+) -> Result<Option<AsyncConnRecv>, HostError> {
+    let most = args[1].as_int();
+    if most < 1 || (most as u64) > MO_LIMIT_RECEIVE_BYTES {
+        return Err(HostError::Bug {
+            reason: "most below 1 or above the receive limit",
+            detail: None,
+        });
+    }
+    let ConnectionCap::Real(cell) =
+        crate::downcast_cap::<ConnectionCap>(&args[0], "Connection capability")
+    else {
+        return Ok(None);
+    };
+    let mut real = cell.borrow_mut();
+    let deadline = real.op_deadline();
+    let Some(socket) = real.socket.take() else {
+        return Ok(None);
+    };
+    Ok(Some(AsyncConnRecv {
+        socket,
+        most: most as usize,
+        deadline,
+        cancel,
+    }))
+}
+
+pub(crate) fn finish_async_recv(
+    heap: &Heap,
+    types: &TypeTable,
+    result_ty: u32,
+    conn_cap: Option<&Value>,
+    out: AsyncConnRecvOutput,
+) -> Result<Value, HostError> {
+    if let Some(v) = conn_cap
+        && let ConnectionCap::Real(cell) =
+            crate::downcast_cap::<ConnectionCap>(v, "Connection capability")
+    {
+        cell.borrow_mut().socket = Some(out.socket);
+    }
+    match out.result {
+        Ok(bytes) => {
+            let val = heap.alloc_bytes(bytes)?;
+            make_network_ok(heap, types, result_ty, val)
+        }
+        Err(err) => make_network_error(heap, types, result_ty, err, &Value::Unit, 0),
     }
 }
 

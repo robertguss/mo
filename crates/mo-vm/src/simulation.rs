@@ -274,6 +274,9 @@ fn invoke_service_fn(
         stack: &mut stack,
         stack_bytes: &mut stack_bytes,
         work_remaining: Some(MO_LIMIT_SERVICE_WORK + 1),
+        reductions_left: None,
+        can_suspend: false,
+        offload_blocking_io: false,
         keep_running: None,
         trace: prog.trace,
         observer: None,
@@ -1519,6 +1522,9 @@ fn eval_actor_moldable_state(
         stack_bytes: &mut stack_bytes,
         host: &mut host,
         work_remaining: Some(MO_LIMIT_SERVICE_WORK / 10),
+        reductions_left: None,
+        can_suspend: false,
+        offload_blocking_io: false,
         keep_running: None,
         trace: prog.trace,
         observer: None,
@@ -2432,53 +2438,25 @@ pub(crate) fn make_live_actor_capability(
         .map_err(|_| "running out of memory".to_string())
 }
 
-pub(crate) struct WorkerActor {
+pub(crate) struct ProcessActor {
     ty: u32,
-    descriptor: u32,
-    target: WorkerActorTarget,
+    inner: Rc<dyn std::any::Any>,
 }
 
-enum WorkerActorTarget {
-    Shared(Arc<SharedActorRuntime>),
-    External(Arc<dyn ActorBackend>),
-}
-
-pub(crate) fn worker_actor(value: &Value) -> Option<WorkerActor> {
+pub(crate) fn process_actor(value: &Value) -> Option<ProcessActor> {
     let cap = value.as_capability();
-    let (descriptor, target) = match cap.inner.downcast_ref::<SimHandle>()? {
-        SimHandle::SharedActor {
-            descriptor,
-            runtime,
-        } => (*descriptor, WorkerActorTarget::Shared(Arc::clone(runtime))),
-        SimHandle::ExternalActor {
-            descriptor,
-            backend,
-        } => (
-            *descriptor,
-            WorkerActorTarget::External(Arc::clone(backend)),
-        ),
-        _ => return None,
-    };
-    Some(WorkerActor {
+    if cap.kind != Capability::Simulation || cap.inner.downcast_ref::<SimHandle>().is_none() {
+        return None;
+    }
+    Some(ProcessActor {
         ty: cap.type_idx,
-        descriptor,
-        target,
+        inner: Rc::clone(&cap.inner),
     })
 }
 
-impl WorkerActor {
-    pub(crate) fn restore(&self, heap: &Heap) -> Result<Value, String> {
-        match &self.target {
-            WorkerActorTarget::Shared(runtime) => make_shared_live_actor_capability(
-                heap,
-                self.ty,
-                self.descriptor,
-                Arc::clone(runtime),
-            ),
-            WorkerActorTarget::External(backend) => {
-                make_external_actor_capability(heap, self.ty, self.descriptor, Arc::clone(backend))
-            }
-        }
+impl ProcessActor {
+    pub(crate) fn restore(&self, heap: &Heap) -> Result<Value, mo_heap::HeapError> {
+        heap.alloc_capability(Capability::Simulation, self.ty, Rc::clone(&self.inner))
     }
 }
 

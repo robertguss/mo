@@ -687,9 +687,9 @@ impl<'a> InferState<'a> {
                             return false;
                         }
                         match self.interfaces.symbol(target).name.as_str() {
-                            "all" | "race" => in_list && param_index == 0,
-                            "both" => !in_list && param_index <= 1,
-                            "map_bounded" => !in_list && param_index == 2,
+                            "all" | "race" => in_list && param_index == 1,
+                            "both" => !in_list && (1..=2).contains(&param_index),
+                            "map_bounded" => !in_list && param_index == 3,
                             _ => false,
                         }
                     });
@@ -744,22 +744,7 @@ impl<'a> InferState<'a> {
                 if capability {
                     let prev_span = self.locals[cap.local.index()].name.span(self.tree());
                     let transfer = scoped_call.as_ref().filter(|call| call.task);
-                    let task = transfer
-                        .and_then(|call| call.callee_symbol)
-                        .is_some_and(|target| {
-                            self.interfaces.scope(target.module).name.as_deref() == Some("Task")
-                        });
-                    if task
-                        && !crate::captures::task_accepts_capture(self.signatures.types.get(ty_id))
-                    {
-                        let _ = self.problem(
-                            ErrorCode::CapabilityCapture,
-                            cap.use_span,
-                            "a task cannot capture this capability or a value holding it",
-                            Some("Keep single-stream handles in the task that opens them (reference 14)."),
-                            Some(prev_span),
-                        );
-                    } else if transfer.is_some() && self.signatures.transfer(ty_id).single_owner {
+                    if transfer.is_some() && self.signatures.transfer(ty_id).single_owner {
                         let _ = self.problem(
                             ErrorCode::CapabilityCapture,
                             cap.use_span,

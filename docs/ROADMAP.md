@@ -15,13 +15,13 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 ## Current Position
 
 - **Active Phase:** Phase 2 — BEAM Process Runtime & VOPR Simulator
-- **Active Milestone:** `2.2` Isolated-Heap Preemptive VM Scheduler, Links, Monitors & Supervisors `[GATE]`
-- **Next Required Action:** Implement Milestone `2.2` per the ratified [Phase 2 Design Memo](plans/phase-2-design-memo.md).
+- **Active Milestone:** `2.3` Deterministic Seeded Scheduler & Mo VOPR (`mo test --sim` / `--chaos`)
+- **Next Required Action:** Implement Milestone `2.3` per the ratified [Phase 2 Design Memo](plans/phase-2-design-memo.md).
 
 | Phase | Focus | Progress | Status |
 | --- | --- | --- | --- |
 | **Phase 1** | Clean House (subtract dead weight, stale docs & comments) | 4 / 4 | Done |
-| **Phase 2** | BEAM Process Runtime & VOPR Simulator | 1 / 3 | In Progress |
+| **Phase 2** | BEAM Process Runtime & VOPR Simulator | 2 / 3 | In Progress |
 | **Phase 3** | Thin `HttpServer` Brick & Pure-Mo Web / Arvo | 0 / 3 | Pending |
 | **Phase 4** | Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain | 0 / 2 | Pending |
 | **Phase 5** | Deterministic Verification Suite (`pstack` in Mo) | 0 / 4 | Pending |
@@ -82,7 +82,7 @@ isolation, capability confinement, and deterministic simulation.
   - **Exit Gate:** `make -C grammar grammar`, `bash ci/check.sh rust lean`, and negative checker
     tests proving ungranted capabilities cannot cross `spawn`.
 
-- [ ] **2.2 Isolated-Heap Preemptive VM Scheduler, Links, Monitors & Supervisors `[GATE]`**
+- [x] **2.2 Isolated-Heap Preemptive VM Scheduler, Links, Monitors & Supervisors `[GATE]`**
   - **Build:** Per-process isolated heaps with deep-copy/immutable-share messaging (zero shared
     mutable state), reduction-budget preemptive scheduler in `crates/mo-vm`, direct-style I/O inside
     processes (zero `async`/`await` coloring), links, monitors, trap-exits, and OTP-style

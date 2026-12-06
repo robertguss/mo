@@ -1,16 +1,18 @@
 use std::collections::{HashSet, VecDeque};
+use std::rc::Rc;
 
 use mo_bytecode::types::TypeTable;
-use mo_bytecode::{BigIntSign, CaseShape, TypeKind};
+use mo_bytecode::{BigIntSign, Capability, CaseShape, TypeKind};
 use mo_def::limits::{
     MO_LIMIT_COLLECTION_SIZE, MO_LIMIT_SAVED_BYTES, MO_LIMIT_SAVED_DEPTH, MO_LIMIT_SAVED_NODES,
     MO_LIMIT_VALUE_BYTES, MO_TIME_MAX_US, MO_TIME_MIN_US,
 };
 
 use crate::table::{MoMap, MoSet};
-use crate::{Heap, HeapObj, Value};
+use crate::{Heap, HeapObj, ProcessPid, Value};
 
 const SAVED_MAGIC: &[u8; 5] = b"MOSV\x01";
+const MESSAGE_MAGIC: &[u8; 4] = b"MOMS";
 const SAVED_NO_TAG: u8 = 255;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +91,7 @@ struct Writer<'a> {
     track_sharing: bool,
     shared: bool,
     visited: HashSet<usize>,
+    allow_process_handles: bool,
 }
 
 impl<'a> Writer<'a> {
@@ -99,6 +102,7 @@ impl<'a> Writer<'a> {
             track_sharing,
             shared: false,
             visited: HashSet::new(),
+            allow_process_handles: false,
         }
     }
 
@@ -382,6 +386,25 @@ fn encode_inner(
                 },
             }
         }
+        TypeKind::Capability if w.allow_process_handles => {
+            let cap = val.as_capability();
+            match t.capability {
+                Some(Capability::Pid) => {
+                    let pid = cap
+                        .inner
+                        .downcast_ref::<ProcessPid>()
+                        .ok_or(SavedError::Invalid)?;
+                    w.write_u64(pid.mailbox_id)?;
+                    w.write_u64(pid.owner_pid)?;
+                    w.write_u64(pid.scheduler_id)
+                }
+                Some(Capability::MonitorRef | Capability::ProcessId) => {
+                    let id = cap.inner.downcast_ref::<u64>().ok_or(SavedError::Invalid)?;
+                    w.write_u64(*id)
+                }
+                _ => Err(SavedError::Invalid),
+            }
+        }
         TypeKind::Function | TypeKind::Env | TypeKind::Capability => Err(SavedError::Invalid),
     }
 }
@@ -424,6 +447,7 @@ pub fn encode_value_charged(
         track_sharing: false,
         shared: false,
         visited: HashSet::new(),
+        allow_process_handles: false,
     };
     writer.append(SAVED_MAGIC)?;
     writer.write_u32(u32::try_from(shape.len()).map_err(|_| SavedError::TooLarge)?)?;
@@ -487,6 +511,36 @@ pub fn encode_value(
     Ok(())
 }
 
+pub fn encode_message(
+    types: &TypeTable,
+    ty: u32,
+    val: &Value,
+    byte_limit: usize,
+) -> Result<Vec<u8>, SavedError> {
+    let mut bytes = Vec::new();
+    let mut w = Writer {
+        out: Output::Plain(&mut bytes),
+        limit: byte_limit,
+        track_sharing: false,
+        shared: false,
+        visited: HashSet::new(),
+        allow_process_handles: true,
+    };
+    w.append(MESSAGE_MAGIC)?;
+    w.write_u32(ty)?;
+    let mut nodes = 0u32;
+    encode_inner(
+        types,
+        ty,
+        val,
+        &mut w,
+        0,
+        &mut nodes,
+        MO_LIMIT_SAVED_NODES as u32,
+    )?;
+    Ok(bytes)
+}
+
 struct Decoder<'a> {
     heap: &'a Heap,
     types: &'a TypeTable,
@@ -494,6 +548,7 @@ struct Decoder<'a> {
     pos: usize,
     nodes: u32,
     node_limit: u32,
+    allow_process_handles: bool,
 }
 
 impl<'a> Decoder<'a> {
@@ -713,8 +768,61 @@ fn decode_inner(d: &mut Decoder<'_>, ty: u32, depth: u32) -> Result<Value, Saved
                 .make_case(d.types, ty, tag, fields)
                 .map_err(|_| SavedError::Memory)
         }
+        TypeKind::Capability if d.allow_process_handles => match t.capability {
+            Some(Capability::Pid) => {
+                let mailbox_id = d.read_u64()?;
+                let owner_pid = d.read_u64()?;
+                let scheduler_id = d.read_u64()?;
+                d.heap
+                    .alloc_capability(
+                        Capability::Pid,
+                        ty,
+                        Rc::new(ProcessPid {
+                            mailbox_id,
+                            owner_pid,
+                            scheduler_id,
+                        }),
+                    )
+                    .map_err(|_| SavedError::Memory)
+            }
+            Some(kind @ (Capability::MonitorRef | Capability::ProcessId)) => {
+                let id = d.read_u64()?;
+                d.heap
+                    .alloc_capability(kind, ty, Rc::new(id))
+                    .map_err(|_| SavedError::Memory)
+            }
+            _ => Err(SavedError::Invalid),
+        },
         TypeKind::Function | TypeKind::Env | TypeKind::Capability => Err(SavedError::Invalid),
     }
+}
+
+pub fn decode_message(
+    heap: &Heap,
+    types: &TypeTable,
+    ty: u32,
+    bytes: &[u8],
+) -> Result<Value, SavedError> {
+    if bytes.len() < 8 || &bytes[..4] != MESSAGE_MAGIC {
+        return Err(SavedError::Invalid);
+    }
+    let mut d = Decoder {
+        heap,
+        types,
+        bytes,
+        pos: 4,
+        nodes: 0,
+        node_limit: MO_LIMIT_SAVED_NODES as u32,
+        allow_process_handles: true,
+    };
+    if d.read_u32()? != ty {
+        return Err(SavedError::Invalid);
+    }
+    let val = decode_inner(&mut d, ty, 0)?;
+    if d.pos != bytes.len() {
+        return Err(SavedError::Invalid);
+    }
+    Ok(val)
 }
 
 pub fn decode_value_budget(
@@ -736,6 +844,7 @@ pub fn decode_value_budget(
         pos: 5,
         nodes: 0,
         node_limit,
+        allow_process_handles: false,
     };
     let shape_len = d.read_u32()? as usize;
     let shape_bytes = d.read_slice(shape_len)?;
@@ -1027,6 +1136,105 @@ mod tests {
         assert_eq!(
             decode_value(&heap, &types, 1, &dec_bytes).err(),
             Some(SavedError::Invalid)
+        );
+    }
+
+    #[test]
+    fn process_messages_round_trip_handles_while_saved_state_refuses_them() {
+        let mut pid_ty = base_type(TypeKind::Capability);
+        pid_ty.capability = Some(Capability::Pid);
+        pid_ty.parameters = vec![0];
+        let mut mon_ty = base_type(TypeKind::Capability);
+        mon_ty.capability = Some(Capability::MonitorRef);
+        let mut id_ty = base_type(TypeKind::Capability);
+        id_ty.capability = Some(Capability::ProcessId);
+        let mut files_ty = base_type(TypeKind::Capability);
+        files_ty.capability = Some(Capability::Files);
+        let mut tuple_ty = base_type(TypeKind::Tuple);
+        tuple_ty.parameters = vec![1, 2, 3, 5];
+        let types = TypeTable::finish(
+            vec![
+                base_type(TypeKind::Int),
+                pid_ty,
+                mon_ty,
+                id_ty,
+                files_ty,
+                base_type(TypeKind::Text),
+                tuple_ty,
+            ],
+            vec![LayoutDef {
+                kind: LayoutKind::Tuple,
+                ty: 6,
+                case_index: NO_INDEX,
+                function: NO_INDEX,
+                fields: vec![1, 2, 3, 5],
+            }],
+        )
+        .unwrap();
+
+        let heap_a = Heap::new(1 << 20);
+        let heap_b = Heap::new(1 << 20);
+        let pid_val = heap_a
+            .alloc_capability(
+                Capability::Pid,
+                1,
+                Rc::new(ProcessPid {
+                    mailbox_id: 7,
+                    owner_pid: 3,
+                    scheduler_id: 11,
+                }),
+            )
+            .unwrap();
+        let mon_val = heap_a
+            .alloc_capability(Capability::MonitorRef, 2, Rc::new(99u64))
+            .unwrap();
+        let id_val = heap_a
+            .alloc_capability(Capability::ProcessId, 3, Rc::new(42u64))
+            .unwrap();
+        let text_val = heap_a.alloc_text("hello".to_string()).unwrap();
+        let tuple_val = heap_a
+            .construct(&types, 0, vec![pid_val, mon_val, id_val, text_val])
+            .unwrap();
+
+        let mut saved_out = Vec::new();
+        assert_eq!(
+            encode_value(&types, 6, &tuple_val, &mut saved_out),
+            Err(SavedError::Invalid)
+        );
+
+        let encoded = encode_message(&types, 6, &tuple_val, 4096).unwrap();
+        let decoded = decode_message(&heap_b, &types, 6, &encoded).unwrap();
+        let HeapObj::Tuple { fields, .. } = decoded.as_heap_ref().obj() else {
+            unreachable!("expected tuple");
+        };
+        assert_eq!(
+            fields[0].as_capability().inner.downcast_ref::<ProcessPid>(),
+            Some(&ProcessPid {
+                mailbox_id: 7,
+                owner_pid: 3,
+                scheduler_id: 11,
+            })
+        );
+        assert_eq!(
+            fields[1].as_capability().inner.downcast_ref::<u64>(),
+            Some(&99)
+        );
+        assert_eq!(
+            fields[2].as_capability().inner.downcast_ref::<u64>(),
+            Some(&42)
+        );
+        assert_eq!(fields[3].as_text(), "hello");
+
+        assert_eq!(
+            encode_message(&types, 6, &tuple_val, 8),
+            Err(SavedError::TooLarge)
+        );
+        let files_val = heap_a
+            .alloc_capability(Capability::Files, 4, Rc::new(0u64))
+            .unwrap();
+        assert_eq!(
+            encode_message(&types, 4, &files_val, 4096),
+            Err(SavedError::Invalid)
         );
     }
 }

@@ -2939,18 +2939,22 @@ Commands take up to 512 arguments and 1 MiB of argument bytes.
 
 **[Process](../../lib/process.mo)** provides `default_options`, `spawn`,
 `spawn_linked`, `with_mailbox` and `ask`. Its monitor, link, unlink and
-stop_process helpers accept a typed Pid. See section 11.4.
+stop_process helpers accept a typed Pid. **[Supervisor](../../lib/supervisor.mo)**,
+after `use Supervisor`, builds pure-Mo supervision trees (`OneForOne`,
+`OneForAll`, `RestForOne`) with `child`, `spec`, and `start(processes, context, spec)`.
+See section 11.4.
 
-**[Task](../../lib/task.mo)**, after `use Task`, runs tasks with a bounded lifetime.
-`Task.all` takes a list of zero-argument functions and returns results in
-input order. `Task.both` returns a pair, and `Task.race` gives the first
-completed result or `None` for an empty list. `Task.map_bounded` takes a
-list, a concurrency bound from 1 to 64, and a function to apply. Inline task
-closures may capture root capabilities such as Clock, Files, and Network.
-Single-stream handles such as Connection and Command.Process are rejected.
-Workers share the heap budget and finish before their caller returns.
-Tests run tasks serially, and chaos testing permutes their order using
-the recorded seed. Flight recordings retain a race's selected branch.
+**[Task](../../lib/task.mo)**, after `use Task`, runs structured concurrent
+tasks on a `Processes` capability with a bounded lifetime. `Task.all` takes
+`processes` and a list of zero-argument functions and returns results in input
+order. `Task.both` takes `processes` and two functions and returns a pair, and
+`Task.race` gives the first completed result or `None` for an empty list.
+`Task.map_bounded` takes `processes`, a list, a concurrency bound from 1 to 64,
+and a function to apply. Inline task closures may capture shareable capabilities
+such as Clock, Files, and Network, and reject single-owner handles such as
+Mailbox, Connection, and Command.Process. Workers run in isolated process heaps
+and finish or are stopped before their caller returns. Tests pass
+`Processes.simulated(seed)` for deterministic scheduling.
 
 The first-party Arvo web framework is a separate package, not part of the embedded standard library:
 [Arvo.Audit](../../packages/arvo/src/audit.mo),

@@ -131,17 +131,17 @@ fn task_workers_restore_values_in_input_order_and_race_returns_a_member() {
         r##"module Main
 use Task
 
-fn main() : Int
+fn main(processes: Processes) : Int
   prefix = "worker"
-  ordered = Task.map_bounded([3, 1, 2], 2, fn(n) "#{prefix}:#{n * n}" end)
+  ordered = Task.map_bounded(processes, [3, 1, 2], 2, fn(n) "#{prefix}:#{n * n}" end)
   assert ordered == ["worker:9", "worker:1", "worker:4"]
-  pair = Task.both(fn() [1, 2] end, fn() "right" end)
+  pair = Task.both(processes, fn() [1, 2] end, fn() "right" end)
   assert pair == ([1, 2], "right")
-  results = Task.all([fn() 10 end, fn() 20 end, fn() 30 end])
+  results = Task.all(processes, [fn() 10 end, fn() 20 end, fn() 30 end])
   assert results == [10, 20, 30]
-  winner = Task.race([fn() "first" end, fn() "second" end])
+  winner = Task.race(processes, [fn() "first" end, fn() "second" end])
   assert winner == Some("first") or winner == Some("second")
-  assert Task.race[Int]([]) == None
+  assert Task.race[Int](processes, []) == None
   0
 end
 "##,

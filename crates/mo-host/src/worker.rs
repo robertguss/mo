@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::io::{self, BufRead, BufReader};
 #[cfg(unix)]
 use std::os::fd::{AsFd, OwnedFd};
@@ -11,7 +12,8 @@ use mo_bytecode::types::TypeTable;
 use mo_heap::{Heap, Value};
 
 use super::{
-    ArgsState, ConsoleState, EnvState, HandleCounter, HostContext, HostError, clock_random, network,
+    ArgsState, ConsoleState, EnvState, FakeConsoleState, HandleCounter, HostContext, HostError,
+    clock_random, command, fake_files, network, sqlite,
 };
 
 pub(crate) struct WorkerInput<'a> {
@@ -107,6 +109,22 @@ pub struct WorkerCapability {
     seed: Seed,
 }
 
+enum ProcessCapSeed {
+    Real(WorkerCapability),
+    FakeConsole(Rc<RefCell<FakeConsoleState>>),
+    FakeClock(clock_random::SharedFakeClock),
+    FakeSecureRandom(clock_random::SharedFakeSecureRandom),
+    FakeFolder(fake_files::SharedFakeFolder),
+    FakeNetwork(network::SharedFakeNetwork),
+    FakeSqlite(sqlite::SharedFakeSqlite),
+    FakeCommand(command::FakeCommandCap),
+}
+
+pub struct ProcessCapability {
+    ty: u32,
+    seed: ProcessCapSeed,
+}
+
 impl HostContext {
     pub fn fork_worker_host(&self) -> Option<WorkerHost> {
         #[cfg(unix)]
@@ -186,6 +204,75 @@ impl HostContext {
             seed,
         })
     }
+
+    pub fn fork_process_capability(&mut self, value: &Value) -> Option<ProcessCapability> {
+        let cap = value.as_capability();
+        if let Some(real) = self.fork_worker_capability(value) {
+            return Some(ProcessCapability {
+                ty: cap.type_idx,
+                seed: ProcessCapSeed::Real(real),
+            });
+        }
+        let seed = match cap.kind {
+            Capability::Console => {
+                let ConsoleState::Fake(fake) = cap.inner.downcast_ref::<ConsoleState>()? else {
+                    return None;
+                };
+                ProcessCapSeed::FakeConsole(Rc::clone(fake))
+            }
+            Capability::Clock => ProcessCapSeed::FakeClock(clock_random::fork_fake_clock(value)?),
+            Capability::SecureRandom => {
+                ProcessCapSeed::FakeSecureRandom(clock_random::fork_fake_secure_random(value)?)
+            }
+            Capability::Files | Capability::ReadFiles => {
+                ProcessCapSeed::FakeFolder(fake_files::fork_fake_folder(value)?)
+            }
+            Capability::Network => ProcessCapSeed::FakeNetwork(network::fork_fake_network(value)?),
+            Capability::Sqlite => ProcessCapSeed::FakeSqlite(sqlite::fork_fake_sqlite(value)?),
+            Capability::Command => ProcessCapSeed::FakeCommand(command::fork_fake_command(value)?),
+            _ => return None,
+        };
+        Some(ProcessCapability {
+            ty: cap.type_idx,
+            seed,
+        })
+    }
+}
+
+impl ProcessCapability {
+    pub fn restore(
+        &self,
+        host: &mut HostContext,
+        heap: &Heap,
+        types: &TypeTable,
+    ) -> Result<Value, HostError> {
+        match &self.seed {
+            ProcessCapSeed::Real(real) => real.restore(host, heap, types),
+            ProcessCapSeed::FakeConsole(fake) => Ok(heap.alloc_capability(
+                Capability::Console,
+                self.ty,
+                Rc::new(ConsoleState::Fake(Rc::clone(fake))),
+            )?),
+            ProcessCapSeed::FakeClock(shared) => {
+                clock_random::restore_fake_clock(heap, self.ty, shared)
+            }
+            ProcessCapSeed::FakeSecureRandom(shared) => {
+                clock_random::restore_fake_secure_random(heap, self.ty, shared)
+            }
+            ProcessCapSeed::FakeFolder(shared) => {
+                fake_files::restore_fake_folder(heap, self.ty, shared)
+            }
+            ProcessCapSeed::FakeNetwork(shared) => {
+                network::restore_fake_network(heap, self.ty, shared)
+            }
+            ProcessCapSeed::FakeSqlite(shared) => {
+                sqlite::restore_fake_sqlite(heap, self.ty, shared)
+            }
+            ProcessCapSeed::FakeCommand(shared) => {
+                command::restore_fake_command(heap, self.ty, shared)
+            }
+        }
+    }
 }
 
 impl WorkerHost {
@@ -214,7 +301,6 @@ impl WorkerHost {
         host.open_processes = Arc::clone(&self.processes);
         host.task_input = self.input.clone();
         host.task_cancel = Some(cancel);
-        host.task_inline = true;
         Ok(host)
     }
 }

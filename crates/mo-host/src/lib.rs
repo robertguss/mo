@@ -6,6 +6,7 @@ mod command;
 pub mod confine;
 mod fake_files;
 mod files_common;
+pub mod io_pool;
 mod network;
 #[cfg(unix)]
 mod real_files;
@@ -18,7 +19,14 @@ pub mod trace;
 pub mod trace_file;
 pub mod websocket;
 mod worker;
-pub use worker::{WorkerCapability, WorkerHost};
+pub use clock_random::{
+    ClockSleepKind, clock_advance_fake, clock_advance_fake_to, clock_fake_now, clock_sleep_validate,
+};
+pub use io_pool::{
+    BlockingIoDone, BlockingIoRequest, BlockingIoWork, IoPool, PendingBlockingIo,
+    finish_blocking_io, prepare_blocking_io,
+};
+pub use worker::{ProcessCapability, WorkerCapability, WorkerHost};
 
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
@@ -158,7 +166,7 @@ struct EnvState {
     map: Value,
 }
 
-struct FakeConsoleState {
+pub(crate) struct FakeConsoleState {
     input: io::Cursor<Vec<u8>>,
     line_ends: Option<VecDeque<u64>>,
     written: Option<Vec<u8>>,
@@ -216,7 +224,7 @@ impl FakeConsoleState {
 
 enum ConsoleState {
     Real,
-    Fake(RefCell<FakeConsoleState>),
+    Fake(Rc<RefCell<FakeConsoleState>>),
 }
 
 pub(crate) enum FolderCap {
@@ -286,8 +294,6 @@ pub struct HostContext {
     read_only_sandbox: bool,
     started: bool,
     trace_mode: Option<TraceMode>,
-    task_parallel: bool,
-    task_inline: bool,
     task_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     task_input: Option<std::sync::Arc<std::sync::Mutex<BufReader<io::Stdin>>>>,
     chaos: Option<chaos::ChaosController>,
@@ -323,30 +329,9 @@ impl HostContext {
             started: false,
             trace_mode: None,
             chaos: None,
-            task_parallel: false,
-            task_inline: false,
             task_cancel: None,
             task_input: None,
         }
-    }
-
-    pub fn enable_parallel_tasks(&mut self) {
-        self.task_parallel = true;
-        self.task_input = Some(std::sync::Arc::new(std::sync::Mutex::new(BufReader::new(
-            io::stdin(),
-        ))));
-    }
-
-    pub fn set_inline_tasks(&mut self, inline: bool) -> bool {
-        std::mem::replace(&mut self.task_inline, inline)
-    }
-
-    pub fn tasks_are_inline(&self) -> bool {
-        self.task_inline
-    }
-
-    pub fn parallel_tasks_enabled(&self) -> bool {
-        self.task_parallel && self.trace_player().is_none()
     }
 
     #[cfg(unix)]
@@ -426,8 +411,6 @@ impl HostContext {
             started: false,
             trace_mode: None,
             chaos: None,
-            task_parallel: false,
-            task_inline: false,
             task_cancel: None,
             task_input: None,
         }
@@ -677,7 +660,8 @@ impl HostContext {
                 Ok(heap.alloc_capability(Capability::Env, ty, Rc::new(EnvState { map }))?)
             }
             FakeCapInit::Console { input } => {
-                let state = ConsoleState::Fake(RefCell::new(FakeConsoleState::from_lines(input)));
+                let state =
+                    ConsoleState::Fake(Rc::new(RefCell::new(FakeConsoleState::from_lines(input))));
                 Ok(heap.alloc_capability(Capability::Console, ty, Rc::new(state))?)
             }
             FakeCapInit::Files { files, folders } => fake_files::files_in_memory_with_folders(
@@ -1048,7 +1032,7 @@ impl HostContext {
                     }
                     _ => unreachable!("unexpected Console constructor"),
                 };
-                let state = ConsoleState::Fake(RefCell::new(fake));
+                let state = ConsoleState::Fake(Rc::new(RefCell::new(fake)));
                 Ok(heap.alloc_capability(Capability::Console, result_ty, Rc::new(state))?)
             }
 
@@ -1222,7 +1206,7 @@ impl HostContext {
 
             HostOpId::NetworkFake => network::network_fake(heap, result_ty, args[0].clone()),
             HostOpId::NetworkFakeScripted => {
-                network::network_fake_scripted(heap, result_ty, &args[0])
+                network::network_fake_scripted(heap, types, result_ty, &args[0])
             }
             HostOpId::NetworkAuthorizeRelayRaw => {
                 let directive = args[1].as_text();
