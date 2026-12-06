@@ -293,6 +293,7 @@ pub struct HostContext {
     open_http_connections: std::sync::Arc<crate::HandleCounter>,
     allowed_hosts: Option<Vec<network::TargetRule>>,
     read_only_sandbox: bool,
+    protect_service_stores: bool,
     started: bool,
     trace_mode: Option<TraceMode>,
     task_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -332,6 +333,7 @@ impl HostContext {
             open_http_connections: std::sync::Arc::new(crate::HandleCounter::new(0)),
             allowed_hosts: None,
             read_only_sandbox: false,
+            protect_service_stores: false,
             started: false,
             trace_mode: None,
             chaos: None,
@@ -419,6 +421,7 @@ impl HostContext {
             open_http_connections: std::sync::Arc::new(crate::HandleCounter::new(0)),
             allowed_hosts: None,
             read_only_sandbox: false,
+            protect_service_stores: false,
             started: false,
             trace_mode: None,
             chaos: None,
@@ -456,6 +459,16 @@ impl HostContext {
 
     pub fn set_read_only_sandbox(&mut self, read_only: bool) {
         self.read_only_sandbox = read_only;
+    }
+
+    pub fn set_protect_service_stores(&mut self, protect: bool) {
+        self.protect_service_stores = protect;
+    }
+
+    #[must_use]
+    pub fn open_http_connections_reader(&self) -> std::sync::Arc<dyn Fn() -> u32 + Send + Sync> {
+        let counter = std::sync::Arc::clone(&self.open_http_connections);
+        std::sync::Arc::new(move || counter.get())
     }
 
     pub fn set_trace_recorder(&mut self, recorder: TraceRecorder) {
@@ -671,8 +684,9 @@ impl HostContext {
             #[cfg(unix)]
             Capability::Sqlite => {
                 let open_folders = std::sync::Arc::clone(&self.open_folders);
+                let protect = self.protect_service_stores;
                 let sqlite_fd = self.ensure_sqlite_fd()?;
-                sqlite::make_real_sqlite(heap, &open_folders, sqlite_fd.as_fd(), ty)
+                sqlite::make_real_sqlite(heap, &open_folders, sqlite_fd.as_fd(), protect, ty)
             }
             #[cfg(unix)]
             Capability::Command => {

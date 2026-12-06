@@ -374,3 +374,367 @@ end
     );
     Ok(())
 }
+
+fn http_get_text(port: u16, path: &str) -> std::io::Result<(u16, String)> {
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))?;
+    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes())?;
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw)?;
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .ok_or_else(|| std::io::Error::other(format!("malformed HTTP response: {text}")))?;
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .ok_or_else(|| std::io::Error::other(format!("malformed status: {head}")))?;
+    Ok((status, body.to_string()))
+}
+
+fn wait_for_http_body(port: u16, path: &str, expected: &str) -> TestResult<String> {
+    let deadline = Instant::now() + TIMEOUT;
+    let mut last = String::new();
+    while Instant::now() < deadline {
+        if let Ok((st, body)) = http_get_text(port, path) {
+            if st == 200 && body == expected {
+                return Ok(body);
+            }
+            last = format!("status={st} body={body}");
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    Err(format!("timed out waiting for {expected:?} on {path}; last={last}").into())
+}
+
+#[test]
+fn multi_actor_web_start_push_adds_actor_migrates_restarts_folder_only_and_build_refuses_durable()
+-> TestResult<()> {
+    let dir = TempDir::new("hybrid-multi")?;
+    let v1_dir = dir.path().join("v1");
+    let v2_dir = dir.path().join("v2");
+    let data_dir = dir.path().join("data");
+    fs::create_dir_all(&v1_dir)?;
+    fs::create_dir_all(&v2_dir)?;
+    fs::create_dir_all(&data_dir)?;
+
+    let alpha_mo = r##"module AlphaMod
+expose Alpha
+
+durable actor Alpha
+  state Int = 0
+  calls bump_a, get_a
+end
+
+fn bump_a(s: Int, _t: Time) : (Int, Int)
+  (s + 1, s + 1)
+end
+
+fn get_a(s: Int, _t: Time) : Text
+  "#{s}"
+end
+"##;
+    let beta_v1 = r#"module BetaMod
+expose Beta, BetaState(..)
+
+struct BetaState
+  n: Int
+end
+
+durable actor Beta
+  state BetaState = BetaState(n: 10)
+  calls bump_b, get_b
+end
+
+fn bump_b(s: BetaState, _t: Time) : (BetaState, Int)
+  next = s.n + 5
+  (BetaState(n: next), next)
+end
+
+fn get_b(s: BetaState, _t: Time) : Int
+  s.n
+end
+"#;
+    let beta_v2 = r##"module BetaMod
+expose Beta, BetaNew(..), migrate_beta
+use UpgradeOld
+
+struct BetaNew
+  n: Int
+  tag: Text
+end
+
+durable actor Beta
+  state BetaNew = BetaNew(n: 10, tag: "fresh")
+  calls bump_b, get_b
+end
+
+fn migrate_beta(old: UpgradeOld.BetaState) : BetaNew
+  BetaNew(n: old.n + 100, tag: "migrated")
+end
+
+fn bump_b(s: BetaNew, _t: Time) : (BetaNew, Int)
+  next = s.n + 5
+  (BetaNew(n: next, tag: s.tag), next)
+end
+
+fn get_b(s: BetaNew, _t: Time) : Text
+  "#{s.tag}:#{s.n}"
+end
+"##;
+    let gamma_v2 = r##"module GammaMod
+expose Gamma
+
+durable actor Gamma
+  state Int = 77
+  calls bump_g, get_g
+end
+
+fn bump_g(s: Int, _t: Time) : (Int, Int)
+  (s + 1, s + 1)
+end
+
+fn get_g(s: Int, _t: Time) : Text
+  "#{s}"
+end
+"##;
+    let main_v1 = r##"module Main
+use HttpServer
+use Web
+use AlphaMod
+use BetaMod
+
+struct Ctx
+  alpha: AlphaMod.Alpha
+  beta: BetaMod.Beta
+  sql: Sqlite
+end
+
+fn main(http: HttpServer, procs: Processes, env: Env, sql: Sqlite, alpha: AlphaMod.Alpha, beta: BetaMod.Beta)
+  port = case env.get("MO_PORT")
+    Some(s): s.to_int or 0
+    None: 0
+  end
+  router = Web.new[Ctx]().get("/ver", fn(_c, _w)
+    HttpServer.text(200, "v1")
+  end).get("/bump", fn(c, _w)
+    a = c.alpha.bump_a
+    b = c.beta.bump_b
+    HttpServer.text(200, "#{a}:#{b}")
+  end).get("/protect", fn(c, _w)
+    s1 = case c.sql.open("service.sqlite")
+      Error(_): "blocked1"
+      Ok(_): "allowed1"
+    end
+    s2 = case c.sql.open("actors/Alpha.sqlite")
+      Error(_): "blocked2"
+      Ok(_): "allowed2"
+    end
+    HttpServer.text(200, "#{s1},#{s2}")
+  end)
+  ctx = Ctx(alpha: alpha, beta: beta, sql: sql)
+  (_bound_port, _srv) = Web.start(router, ctx, http, procs, HttpServer.config("127.0.0.1", port)) or stop "start"
+  (_pid, hold) = Processes.open_mailbox[Unit](procs, 1) or stop "mb"
+  while true
+    case hold.receive(60.seconds)
+      Ok(_): return Unit
+      Error(_): Unit
+    end
+  end
+end
+"##;
+    let main_v2 = r##"module Main
+use HttpServer
+use Web
+use AlphaMod
+use BetaMod
+use GammaMod
+
+struct Ctx
+  alpha: AlphaMod.Alpha
+  beta: BetaMod.Beta
+  gamma: GammaMod.Gamma
+end
+
+fn main(http: HttpServer, procs: Processes, env: Env, alpha: AlphaMod.Alpha, beta: BetaMod.Beta, gamma: GammaMod.Gamma)
+  port = case env.get("MO_PORT")
+    Some(s): s.to_int or 0
+    None: 0
+  end
+  router = Web.new[Ctx]().get("/ver", fn(_c, _w)
+    HttpServer.text(200, "v2")
+  end).get("/state", fn(c, _w)
+    a = c.alpha.get_a
+    b = c.beta.get_b
+    g = c.gamma.get_g
+    HttpServer.text(200, "a=#{a}|b=#{b}|g=#{g}")
+  end).get("/bump-g", fn(c, _w)
+    g = c.gamma.bump_g
+    HttpServer.text(200, "g=#{g}")
+  end)
+  ctx = Ctx(alpha: alpha, beta: beta, gamma: gamma)
+  (_bound_port, _srv) = Web.start(router, ctx, http, procs, HttpServer.config("127.0.0.1", port)) or stop "start"
+  (_pid, hold) = Processes.open_mailbox[Unit](procs, 1) or stop "mb"
+  while true
+    case hold.receive(60.seconds)
+      Ok(_): return Unit
+      Error(_): Unit
+    end
+  end
+end
+"##;
+
+    fs::write(v1_dir.join("alpha-mod.mo"), alpha_mo)?;
+    fs::write(v1_dir.join("beta-mod.mo"), beta_v1)?;
+    fs::write(v1_dir.join("main.mo"), main_v1)?;
+
+    fs::write(v2_dir.join("alpha-mod.mo"), alpha_mo)?;
+    fs::write(v2_dir.join("beta-mod.mo"), beta_v2)?;
+    fs::write(v2_dir.join("gamma-mod.mo"), gamma_v2)?;
+    fs::write(v2_dir.join("main.mo"), main_v2)?;
+
+    let built_bin = dir.path().join("built-hybrid");
+    let build_res = Command::new(mo_bin())
+        .args([
+            "build",
+            v1_dir.join("main.mo").to_str().ok_or("path")?,
+            "-o",
+            built_bin.to_str().ok_or("path")?,
+        ])
+        .output()?;
+    assert_eq!(build_res.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&build_res.stderr).contains("E1408"),
+        "expected E1408 from mo build on durable actor, got: {}",
+        String::from_utf8_lossy(&build_res.stderr)
+    );
+
+    let admin_socket = dir.path().join("admin.sock");
+    let ready_file = dir.path().join("ready.json");
+
+    let mut serve = ChildGuard::new(
+        Command::new(mo_bin())
+            .args([
+                "serve",
+                v1_dir.join("main.mo").to_str().ok_or("path")?,
+                "--data",
+                data_dir.to_str().ok_or("path")?,
+                "--port",
+                "0",
+                "--admin-socket",
+                admin_socket.to_str().ok_or("path")?,
+                "--ready-file",
+                ready_file.to_str().ok_or("path")?,
+                "--unconfined",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+
+    let port = wait_for_ready_port(&ready_file, &mut serve)?;
+    wait_for_http_body(port, "/ver", "v1")?;
+
+    let (pst, pbody) = http_get_text(port, "/protect")?;
+    assert_eq!(pst, 200);
+    assert_eq!(pbody, "blocked1,blocked2");
+
+    let (bst, bbody) = http_get_text(port, "/bump")?;
+    assert_eq!(bst, 200);
+    assert_eq!(bbody, "1:15");
+    assert!(!data_dir.join("service.sqlite").exists());
+
+    let push_out = Command::new(mo_bin())
+        .args([
+            "push",
+            v2_dir.join("main.mo").to_str().ok_or("path")?,
+            "--admin-socket",
+            admin_socket.to_str().ok_or("path")?,
+            "--migrate",
+            "BetaMod.migrate_beta",
+        ])
+        .output()?;
+    assert!(
+        push_out.status.success(),
+        "multi-actor mo push failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&push_out.stdout),
+        String::from_utf8_lossy(&push_out.stderr)
+    );
+
+    wait_for_http_body(port, "/ver", "v2")?;
+    let (_, sbody) = http_get_text(port, "/state")?;
+    assert_eq!(sbody, "a=1|b=migrated:115|g=77");
+
+    let (_, gbody) = http_get_text(port, "/bump-g")?;
+    assert_eq!(gbody, "g=78");
+
+    let exit1 = serve.terminate_and_wait()?;
+    assert!(exit1.success(), "expected clean stop, got {exit1}");
+
+    let ready_file_2 = dir.path().join("ready2.json");
+    let mut serve_folder = ChildGuard::new(
+        Command::new(mo_bin())
+            .args([
+                "serve",
+                "--data",
+                data_dir.to_str().ok_or("path")?,
+                "--ready-file",
+                ready_file_2.to_str().ok_or("path")?,
+                "--unconfined",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let port2 = wait_for_ready_port(&ready_file_2, &mut serve_folder)?;
+    wait_for_http_body(port2, "/state", "a=1|b=migrated:115|g=78")?;
+    assert!(!data_dir.join("service.sqlite").exists());
+
+    let exit2 = serve_folder.terminate_and_wait()?;
+    assert!(
+        exit2.success(),
+        "expected clean folder-only stop, got {exit2}"
+    );
+
+    let watch_arg_mo = dir.path().join("watch-arg.mo");
+    let watch_arg_out = dir.path().join("watch-arg.txt");
+    fs::write(
+        &watch_arg_mo,
+        r##"module WatchArg
+
+fn main(args: Args, files: Files, clock: Clock)
+  joined = args.list.join(",")
+  case files.write_text("watch-arg.txt", joined)
+    Ok(_): Unit
+    Error(e): stop "#{e}"
+  end
+  clock.sleep(10.seconds)
+end
+"##,
+    )?;
+    let mut watch_child = ChildGuard::new(
+        Command::new(mo_bin())
+            .args([
+                "run",
+                "--watch",
+                "--root",
+                dir.path().to_str().ok_or("path")?,
+                watch_arg_mo.to_str().ok_or("path")?,
+                "--watch",
+                "extra",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let recorded_args = wait_for_file_contains(&watch_arg_out, "--watch,extra", &mut watch_child)?;
+    assert_eq!(recorded_args, "--watch,extra");
+    let _ = watch_child.terminate_and_wait()?;
+
+    Ok(())
+}

@@ -105,8 +105,10 @@ fn execute_pipeline(
     for (idx, service) in program.services.iter().enumerate() {
         if service.module.0 == 0 && service.is_durable {
             entry_service = Some(idx);
-            if matches!(cli.command, Command::Run | Command::Install)
-                && program.entry.function.is_none()
+            if matches!(
+                cli.command,
+                Command::Run | Command::Install | Command::Build
+            ) && program.entry.function.is_none()
             {
                 let span = program
                     .modules
@@ -115,7 +117,11 @@ fn execute_pipeline(
                     .tree
                     .node(service.syntax)
                     .span;
-                let message = "mo run does not start durable actors; use mo serve";
+                let message = if cli.command == Command::Build {
+                    "mo build does not start durable actors; use mo serve"
+                } else {
+                    "mo run does not start durable actors; use mo serve"
+                };
                 let _ = diags.push(
                     Diagnostic::new(ErrorCode::ToolServiceUnavailable, span, message)
                         .with_primary_text(message),
@@ -125,8 +131,10 @@ fn execute_pipeline(
         }
     }
 
-    if (matches!(cli.command, Command::Run | Command::Install)
-        || (cli.command == Command::Emit && !cli.emit_tests && entry_service.is_none()))
+    if (matches!(
+        cli.command,
+        Command::Run | Command::Install | Command::Build
+    ) || (cli.command == Command::Emit && !cli.emit_tests && entry_service.is_none()))
         && program.entry.function.is_none()
     {
         let message = "the entry module has no main function";
@@ -341,6 +349,18 @@ fn execute_pipeline(
         write_bytecode_file(out_path, sources, &wire, diags);
     }
     if building && !diags.has_any() {
+        if crate::run::wire_starts_durable_actor(&wire) {
+            let message = "mo build does not start durable actors; use mo serve";
+            let _ = diags.push(
+                Diagnostic::new(
+                    ErrorCode::ToolServiceUnavailable,
+                    entry_module_span,
+                    message,
+                )
+                .with_primary_text(message),
+            );
+            return out;
+        }
         crate::build_cmd::write(cli, sources, &wire, output, diags);
     }
     if installing && !diags.has_any() {
@@ -739,7 +759,15 @@ pub fn execute_cli(
                 let is_hybrid = if cli.files.len() == 1 && actor.is_none() {
                     mo_service::hybrid_serve::probe_entry_hybrid(cli.file(0), lib_dir.as_deref())
                 } else if cli.files.is_empty() {
-                    mo_service::hybrid_serve::probe_data_dir_hybrid(data_dir.as_ref(), actor)
+                    match mo_service::hybrid_serve::probe_data_dir_hybrid(data_dir.as_ref(), actor)
+                    {
+                        Ok(v) => v,
+                        Err((rc, msg)) => {
+                            let _ = writeln!(errors, "{msg}");
+                            let _ = errors.flush();
+                            return rc;
+                        }
+                    }
                 } else {
                     false
                 };

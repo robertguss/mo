@@ -44,12 +44,18 @@ fn scan_dir(dir: &Path, depth: usize, out: &mut Vec<FileStamp>) {
         ) {
             continue;
         }
-        let Ok(meta) = entry.metadata() else {
+        let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if meta.is_dir() {
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
             scan_dir(&path, depth + 1, out);
-        } else if meta.is_file() && (name_str.ends_with(".mo") || name_str == "mo.toml") {
+        } else if ft.is_file()
+            && (name_str.ends_with(".mo") || name_str == "mo.toml")
+            && let Ok(meta) = entry.metadata()
+        {
             out.push(FileStamp {
                 path,
                 modified: meta.modified().ok(),
@@ -77,17 +83,57 @@ fn snapshot_roots(roots: &[PathBuf]) -> Vec<FileStamp> {
     out
 }
 
+fn add_manifest_path_deps(start_dir: &Path, roots: &mut Vec<PathBuf>) {
+    let mut cur = start_dir
+        .canonicalize()
+        .unwrap_or_else(|_| start_dir.to_path_buf());
+    loop {
+        let manifest = cur.join("mo.toml");
+        if let Ok(text) = fs::read_to_string(&manifest) {
+            roots.push(cur.clone());
+            for line in text.lines() {
+                let mut rest = line.trim();
+                if rest.starts_with('#') {
+                    continue;
+                }
+                while let Some(pos) = rest.find("path") {
+                    rest = &rest[pos + 4..];
+                    let trimmed = rest.trim_start();
+                    if let Some(after_eq) = trimmed.strip_prefix('=') {
+                        let after_eq = after_eq.trim_start();
+                        if let Some(after_q) = after_eq.strip_prefix('"')
+                            && let Some(end_q) = after_q.find('"')
+                        {
+                            let rel = &after_q[..end_q];
+                            if !rel.is_empty() {
+                                roots.push(cur.join(rel));
+                            }
+                            rest = &after_q[end_q + 1..];
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+}
+
 fn watch_roots(cli: &Cli) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Some(entry_raw) = cli.files.first() {
         let entry = bytes_to_path(entry_raw).into_owned();
-        if let Some(parent) = entry.parent()
+        let base = if let Some(parent) = entry.parent()
             && !parent.as_os_str().is_empty()
         {
-            roots.push(parent.to_path_buf());
+            parent.to_path_buf()
         } else {
-            roots.push(PathBuf::from("."));
-        }
+            PathBuf::from(".")
+        };
+        add_manifest_path_deps(&base, &mut roots);
+        roots.push(base);
     }
     if let Some(lib_raw) = cli.library.as_deref() {
         roots.push(bytes_to_path(lib_raw).into_owned());
@@ -95,10 +141,16 @@ fn watch_roots(cli: &Cli) -> Vec<PathBuf> {
     roots
 }
 
-fn child_args_without_watch() -> Vec<OsString> {
-    let mut args = Vec::new();
+fn child_args_without_watch(trailing_user_args: usize) -> Vec<OsString> {
+    let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let cli_boundary = raw.len().saturating_sub(trailing_user_args);
+    let mut args = Vec::with_capacity(raw.len());
     let mut after_sep = false;
-    for arg in std::env::args_os().skip(1) {
+    for (idx, arg) in raw.into_iter().enumerate() {
+        if idx >= cli_boundary {
+            args.push(arg);
+            continue;
+        }
         if !after_sep && arg == "--" {
             after_sep = true;
             args.push(arg);
@@ -117,13 +169,16 @@ fn stop_child(child: &mut Child) {
     if let Ok(pid) = i32::try_from(child.id())
         && let Some(pid) = rustix::process::Pid::from_raw(pid)
     {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::TERM);
         let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
         for _ in 0..20 {
             if matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
                 return;
             }
             thread::sleep(Duration::from_millis(25));
         }
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -146,19 +201,23 @@ pub fn run_watch(cli: &Cli, _output: &mut dyn Write, errors: &mut dyn Write) -> 
         .map(|b| bytes_to_path(&b).into_owned())
         .or_else(|| std::env::current_exe().ok())
         .unwrap_or_else(|| PathBuf::from("mo"));
-    let args = child_args_without_watch();
+    let args = child_args_without_watch(cli.arguments.len());
     let roots = watch_roots(cli);
     let poll = Duration::from_micros(MO_LIMIT_WATCH_POLL_US);
     let mut last_snap = snapshot_roots(&roots);
 
     loop {
-        let mut child = match Command::new(&exe)
-            .args(&args)
+        let mut cmd = Command::new(&exe);
+        cmd.args(&args)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .spawn()
+            .stderr(Stdio::inherit());
+        #[cfg(unix)]
         {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
                 let _ = writeln!(errors, "mo run --watch: could not start child: {e}");

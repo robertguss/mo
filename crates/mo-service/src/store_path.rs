@@ -7,7 +7,9 @@ use mo_def::ErrorCode;
 use mo_syntax::{SyntaxKind, parse_module};
 
 use crate::binary::bundle::read_bundle;
-use crate::store::history::read_store_identity;
+use crate::serve::MO_EXIT_STORE_BUSY;
+use crate::store::StoreStatus;
+use crate::store::history::{FolderStatus, read_store_identity, read_store_identity_wait};
 
 pub(crate) const RETIRED_STORE_MESSAGE: &str = "saved state uses the retired `service` format; keep this data folder and export its state with the previous Mo version before migrating";
 
@@ -222,13 +224,11 @@ pub(crate) fn refuse_legacy_actor_store(data_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn read_store_actor_name(store_path: &Path, recover: bool) -> Result<Option<String>, String> {
-    let (owner, program) = read_store_identity(store_path, recover).map_err(|e| {
-        format!(
-            "could not determine the owner of {}: {e:?}",
-            store_path.display()
-        )
-    })?;
+fn parse_store_identity_actor_name(
+    store_path: &Path,
+    owner: Option<String>,
+    program: Option<crate::store::programs::StoredProgram>,
+) -> Result<Option<String>, String> {
     if let Some(owner) = owner {
         let Some((module, name)) = owner.rsplit_once('.') else {
             return Err(format!(
@@ -256,6 +256,48 @@ fn read_store_actor_name(store_path: &Path, recover: bool) -> Result<Option<Stri
         "{} has no unambiguous recorded actor owner",
         store_path.display()
     ))
+}
+
+fn read_store_actor_name(store_path: &Path, recover: bool) -> Result<Option<String>, String> {
+    let (owner, program) = read_store_identity(store_path, recover).map_err(|e| {
+        format!(
+            "could not determine the owner of {}: {e:?}",
+            store_path.display()
+        )
+    })?;
+    parse_store_identity_actor_name(store_path, owner, program)
+}
+
+fn store_busy_error(path: &Path) -> (i32, String) {
+    (
+        MO_EXIT_STORE_BUSY,
+        format!(
+            "mo serve: could not open saved state at {}: {}; stopped waiting",
+            path.display(),
+            StoreStatus::Busy.text().unwrap_or("store busy")
+        ),
+    )
+}
+
+fn read_store_actor_name_wait(
+    store_path: &Path,
+    recover: bool,
+) -> Result<Option<String>, (i32, String)> {
+    let (owner, program) = match read_store_identity_wait(store_path, recover) {
+        Ok(v) => v,
+        Err(FolderStatus::Owned) => return Err(store_busy_error(store_path)),
+        Err(e) => {
+            return Err((
+                1,
+                format!(
+                    "error E1409: could not determine the owner of {}: {e:?}",
+                    store_path.display()
+                ),
+            ));
+        }
+    };
+    parse_store_identity_actor_name(store_path, owner, program)
+        .map_err(|msg| (1, format!("error E1409: {msg}")))
 }
 
 fn reject_if_symlink(path: &Path) -> Result<bool, String> {
@@ -393,6 +435,207 @@ pub fn discover_durable_actor_stores(
         out.push((Some(name), path));
     }
     Ok(out)
+}
+
+pub type StoreResolveErr = (i32, String);
+pub type DiscoveredActorStores = Vec<(Option<String>, PathBuf)>;
+pub type ResolvedActorStores = Vec<(u32, String, PathBuf)>;
+
+pub fn discover_durable_actor_stores_wait(
+    data_dir: &Path,
+) -> Result<DiscoveredActorStores, StoreResolveErr> {
+    let service_sqlite = data_dir.join("service.sqlite");
+    let has_service =
+        reject_if_symlink(&service_sqlite).map_err(|m| (1, format!("error E1409: {m}")))?;
+    let actor_files =
+        list_actor_store_files(data_dir).map_err(|m| (1, format!("error E1409: {m}")))?;
+    let mut out = Vec::with_capacity(usize::from(has_service) + actor_files.len());
+    if has_service {
+        out.push((
+            read_store_actor_name_wait(&service_sqlite, true)?,
+            service_sqlite,
+        ));
+    }
+    for (name, path) in actor_files {
+        out.push((Some(name), path));
+    }
+    Ok(out)
+}
+
+pub fn resolve_durable_actor_stores_wait(
+    data_dir: &Path,
+    durable_actors: &[(u32, String)],
+) -> Result<ResolvedActorStores, StoreResolveErr> {
+    if durable_actors.is_empty() {
+        return Ok(Vec::new());
+    }
+    for (_, name) in durable_actors {
+        validate_actor_name(name).map_err(|m| (1, format!("error E1409: {m}")))?;
+    }
+
+    let service_sqlite = data_dir.join("service.sqlite");
+    let actors_dir = data_dir.join("actors");
+    let has_service_sqlite =
+        reject_if_symlink(&service_sqlite).map_err(|m| (1, format!("error E1409: {m}")))?;
+
+    if durable_actors.len() == 1 {
+        let (svc_idx, name) = &durable_actors[0];
+        let per_actor = actors_dir.join(format!("{name}.sqlite"));
+        if reject_if_symlink(&per_actor).map_err(|m| (1, format!("error E1409: {m}")))? {
+            ensure_private_dir(&actors_dir).map_err(|m| (1, format!("error E1409: {m}")))?;
+            if has_service_sqlite {
+                match read_store_actor_name_wait(&service_sqlite, true)? {
+                    Some(owner) if owner != *name => {}
+                    _ => {
+                        return Err((
+                            1,
+                            format!(
+                                "error E1409: cannot choose between two stores for actor `{name}`"
+                            ),
+                        ));
+                    }
+                }
+            }
+            return Ok(vec![(*svc_idx, name.clone(), per_actor)]);
+        }
+        return Ok(vec![(*svc_idx, name.clone(), service_sqlite)]);
+    }
+
+    let owner_in_service_sqlite = if has_service_sqlite {
+        Some(
+            read_store_actor_name_wait(&service_sqlite, true)?.ok_or_else(|| {
+                (
+                    1,
+                    format!(
+                        "error E1409: {} has no recorded actor owner",
+                        service_sqlite.display()
+                    ),
+                )
+            })?,
+        )
+    } else {
+        None
+    };
+    let mut service_owner_matched = false;
+    let mut resolved = Vec::with_capacity(durable_actors.len());
+    let mut need_actors_dir = false;
+    let mut seen_names = HashSet::new();
+
+    for (svc_idx, name) in durable_actors {
+        if !seen_names.insert(name.as_str()) {
+            return Err((
+                1,
+                format!("error E1409: duplicate durable actor name `{name}`"),
+            ));
+        }
+        if !service_owner_matched && owner_in_service_sqlite.as_deref() == Some(name.as_str()) {
+            service_owner_matched = true;
+            resolved.push((*svc_idx, name.clone(), service_sqlite.clone()));
+        } else {
+            need_actors_dir = true;
+            let p = actors_dir.join(format!("{name}.sqlite"));
+            let _ = reject_if_symlink(&p).map_err(|m| (1, format!("error E1409: {m}")))?;
+            resolved.push((*svc_idx, name.clone(), p));
+        }
+    }
+
+    if need_actors_dir {
+        ensure_private_dir(&actors_dir).map_err(|m| (1, format!("error E1409: {m}")))?;
+    }
+    Ok(resolved)
+}
+
+pub fn resolve_single_serve_store_wait(
+    data_dir: &Path,
+    actor: Option<&str>,
+    candidate_bundle: Option<&[u8]>,
+) -> Result<PathBuf, (i32, String)> {
+    refuse_legacy_actor_store(data_dir).map_err(|m| (1, format!("error E1409: {m}")))?;
+    let service_sqlite = data_dir.join("service.sqlite");
+    let actors_dir = data_dir.join("actors");
+    let has_service =
+        reject_if_symlink(&service_sqlite).map_err(|m| (1, format!("error E1409: {m}")))?;
+    let actor_files =
+        list_actor_store_files(data_dir).map_err(|m| (1, format!("error E1409: {m}")))?;
+
+    if let Some(name) = actor {
+        validate_actor_name(name).map_err(|m| (1, format!("error E1409: {m}")))?;
+        if let Some((_, p)) = actor_files.iter().find(|(n, _)| n == name) {
+            return Ok(p.clone());
+        }
+        if has_service {
+            match read_store_actor_name_wait(&service_sqlite, true)? {
+                Some(ref found) if found == name => return Ok(service_sqlite),
+                Some(other) => {
+                    if candidate_bundle.is_some_and(|b| {
+                        inspect_bundle_actors(b).is_some_and(|(_, names)| {
+                            names.len() > 1 && names.iter().any(|n| n == name)
+                        })
+                    }) {
+                        ensure_private_dir(&actors_dir)
+                            .map_err(|m| (1, format!("error E1409: {m}")))?;
+                        return Ok(actors_dir.join(format!("{name}.sqlite")));
+                    }
+                    let mut avail = vec![other];
+                    avail.extend(actor_files.iter().map(|(n, _)| n.clone()));
+                    return Err((
+                        1,
+                        format!(
+                            "error E1409: durable actor `{name}` was not found in {} (available: {})",
+                            data_dir.display(),
+                            avail.join(", ")
+                        ),
+                    ));
+                }
+                None if actor_files.is_empty() => return Ok(service_sqlite),
+                None => {}
+            }
+        }
+        if candidate_bundle.is_some_and(|b| {
+            inspect_bundle_actors(b)
+                .is_some_and(|(_, names)| names.len() > 1 && names.iter().any(|n| n == name))
+        }) {
+            ensure_private_dir(&actors_dir).map_err(|m| (1, format!("error E1409: {m}")))?;
+            return Ok(actors_dir.join(format!("{name}.sqlite")));
+        }
+        if actor_files.is_empty() && !has_service {
+            return Ok(service_sqlite);
+        }
+        let avail: Vec<&str> = actor_files.iter().map(|(n, _)| n.as_str()).collect();
+        return Err((
+            1,
+            format!(
+                "error E1409: durable actor `{name}` was not found in {} (available: {})",
+                data_dir.display(),
+                avail.join(", ")
+            ),
+        ));
+    }
+
+    if actor_files.is_empty() {
+        return Ok(service_sqlite);
+    }
+    if !has_service && actor_files.len() == 1 {
+        return Ok(actor_files[0].1.clone());
+    }
+    let mut names = Vec::new();
+    if has_service {
+        names.push(
+            read_store_actor_name_wait(&service_sqlite, true)?
+                .unwrap_or_else(|| "service".to_string()),
+        );
+    }
+    for (n, _) in &actor_files {
+        names.push(n.clone());
+    }
+    Err((
+        1,
+        format!(
+            "error E1409: multiple durable actors exist in {} ({}); pass `--actor NAME` to select one",
+            data_dir.display(),
+            names.join(", ")
+        ),
+    ))
 }
 
 pub fn resolve_offline_actor_store(

@@ -47,7 +47,7 @@ enum Seed {
     #[cfg(unix)]
     OpenFile(super::real_files::WorkerOpenFile),
     #[cfg(unix)]
-    Sqlite(OwnedFd),
+    Sqlite((OwnedFd, bool)),
     #[cfg(unix)]
     Command(super::command::WorkerCommand),
 }
@@ -359,9 +359,13 @@ impl WorkerCapability {
                 super::real_files::restore_worker_open_file(heap, self.ty, open_file)
             }
             #[cfg(unix)]
-            Seed::Sqlite(fd) => {
-                super::sqlite::make_real_sqlite(heap, &host.open_folders, fd.as_fd(), self.ty)
-            }
+            Seed::Sqlite((fd, protect)) => super::sqlite::make_real_sqlite(
+                heap,
+                &host.open_folders,
+                fd.as_fd(),
+                *protect,
+                self.ty,
+            ),
             #[cfg(unix)]
             Seed::Command(seed) => {
                 super::command::restore_worker(heap, &host.open_folders, seed, self.ty)

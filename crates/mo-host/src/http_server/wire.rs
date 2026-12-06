@@ -3,7 +3,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -364,7 +364,8 @@ impl ConnStream {
 }
 
 pub struct HttpListenerPool {
-    listeners: Mutex<HashMap<(String, u16), TcpListener>>,
+    listeners: Mutex<HashMap<(String, u16), (TcpListener, u64)>>,
+    current_gen: AtomicU64,
 }
 
 impl HttpListenerPool {
@@ -372,7 +373,19 @@ impl HttpListenerPool {
     pub fn new() -> Self {
         Self {
             listeners: Mutex::new(HashMap::new()),
+            current_gen: AtomicU64::new(0),
         }
+    }
+
+    pub fn begin_generation(&self) -> u64 {
+        self.current_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn evict_older_than(&self, min_gen: u64) {
+        self.listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|_, (_, last_gen)| *last_gen >= min_gen);
     }
 
     pub fn clear(&self) {
@@ -398,11 +411,13 @@ impl HttpListenerPool {
             .listeners
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let cur_gen = self.current_gen.load(Ordering::Acquire);
         let key_host = host.to_ascii_lowercase();
         if port != 0
-            && let Some(existing) = guard.get(&(key_host.clone(), port))
+            && let Some((existing, last_gen)) = guard.get_mut(&(key_host.clone(), port))
             && let Ok(cloned) = existing.try_clone()
         {
+            *last_gen = cur_gen;
             return Ok((cloned, port));
         }
         let listener = TcpListener::bind((host, port)).map_err(|e| match e.kind() {
@@ -420,7 +435,7 @@ impl HttpListenerPool {
             .map_err(|e| HttpServerErr::IoError(e.to_string()))?
             .port();
         if let Ok(saved) = listener.try_clone() {
-            guard.insert((key_host, bound_port), saved);
+            guard.insert((key_host, bound_port), (saved, cur_gen));
         }
         Ok((listener, bound_port))
     }

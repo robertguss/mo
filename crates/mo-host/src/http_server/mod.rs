@@ -50,6 +50,7 @@ const WS_MSG_CLOSED: u32 = 2;
 pub struct BindRule {
     pub host: String,
     pub port: u16,
+    pub any_port: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1047,13 +1048,14 @@ fn bind_allowed(allowed: &Option<Vec<BindRule>>, host: &str, port: u16) -> bool 
     };
     rules
         .iter()
-        .any(|r| hosts_match(&r.host, host) && r.port == port)
+        .any(|r| hosts_match(&r.host, host) && (r.any_port || r.port == port))
 }
 
 fn narrow_bind_rules(existing: &Option<Vec<BindRule>>, host: String, port: u16) -> Vec<BindRule> {
     let candidate = BindRule {
         host: host.clone(),
         port,
+        any_port: false,
     };
     match existing {
         None => vec![candidate],

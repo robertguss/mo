@@ -4,9 +4,9 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mo_base::{
     DiagBag, DisplayMetrics, RenderFormat, SourceMap, TerminalEncoding, render_diagnostic_default,
@@ -14,21 +14,23 @@ use mo_base::{
 use mo_bytecode::{BytecodeFile, FunctionKind, load as load_bytecode};
 use mo_def::limits::{MO_LIMIT_UPGRADE_RESTART_HEAP, MO_LIMIT_UPGRADE_RESTART_WORK};
 use mo_host::HostContext;
-use mo_host::http_server::HttpListenerPool;
+use mo_host::http_server::{BindRule, HttpListenerPool};
 use mo_vm::{
     ActorBackend, ControlledOutcome, Image, Limits, Process, is_durable_actor_service,
     render_defect,
 };
 
+use crate::binary::sha256_bytes;
 use crate::durable_actors::{DurableActorHost, DurableActorStartConfig, actor_call_abi};
 use crate::listener::signals::{install_signal_handlers, is_signalled, reset_signal};
-use crate::listener::{Listener, ListenerStatus};
 use crate::protocol::server::UpgradeSync;
-use crate::serve::OwnedDurableBundleSpec;
-use crate::store::history::read_store_identity;
+use crate::serve::{MO_EXIT_STORE_BUSY, OwnedDurableBundleSpec};
+use crate::store::StoreStatus;
+use crate::store::history::{FolderStatus, read_store_identity_wait};
 use crate::store_path::{
-    discover_durable_actor_stores, inspect_bundle_actor_records, inspect_bundle_actors,
-    refuse_legacy_actor_store, resolve_durable_actor_stores,
+    discover_durable_actor_stores_wait, ensure_private_dir, inspect_bundle_actor_records,
+    inspect_bundle_actors, refuse_legacy_actor_store, resolve_durable_actor_stores_wait,
+    validate_actor_name,
 };
 use crate::upgrade::bundle::{bundle_from_path, compile_bundle_for};
 
@@ -66,22 +68,34 @@ pub fn probe_entry_hybrid(entry_path: &[u8], library: Option<&Path>) -> bool {
     inspect_bundle_actors(&bundle).is_some_and(|(has_main, actors)| has_main && !actors.is_empty())
 }
 
-#[must_use]
-pub fn probe_data_dir_hybrid(data_dir: &Path, actor: Option<&str>) -> bool {
-    if refuse_legacy_actor_store(data_dir).is_err() || actor.is_some() {
-        return false;
+pub fn probe_data_dir_hybrid(data_dir: &Path, actor: Option<&str>) -> Result<bool, (i32, String)> {
+    if actor.is_some() {
+        return Ok(false);
     }
-    let Ok(stores) = discover_durable_actor_stores(data_dir) else {
-        return false;
-    };
+    if refuse_legacy_actor_store(data_dir).is_err() {
+        return Ok(false);
+    }
+    if !std::fs::metadata(data_dir).is_ok_and(|m| m.is_dir()) {
+        return Ok(false);
+    }
+    let stores = discover_durable_actor_stores_wait(data_dir)?;
     let Some((_, first_path)) = stores.first() else {
-        return false;
+        return Ok(false);
     };
-    let Ok((_, Some(prog))) = read_store_identity(first_path, true) else {
-        return false;
-    };
-    inspect_bundle_actors(&prog.bundle)
-        .is_some_and(|(has_main, actors)| has_main && !actors.is_empty())
+    match read_store_identity_wait(first_path, true) {
+        Ok((_, Some(prog))) => Ok(inspect_bundle_actors(&prog.bundle)
+            .is_some_and(|(has_main, actors)| has_main && !actors.is_empty())),
+        Ok((_, None)) => Ok(false),
+        Err(FolderStatus::Owned) => Err((
+            MO_EXIT_STORE_BUSY,
+            format!(
+                "mo serve: could not open saved state at {}: {}; stopped waiting",
+                first_path.display(),
+                StoreStatus::Busy.text().unwrap_or("store busy")
+            ),
+        )),
+        Err(_) => Ok(false),
+    }
 }
 
 #[derive(Clone)]
@@ -89,41 +103,65 @@ struct Generation {
     wire: Vec<u8>,
     main_fn: u32,
     actors_by_name: HashMap<String, u32>,
+    actor_records: Vec<(u32, String, String)>,
+}
+
+struct PendingUpgrade {
+    generation: Generation,
+    bundle: Vec<u8>,
+    context: Vec<u8>,
+    driving_actor: Option<String>,
+    migration: Option<String>,
+    staged_peers: Vec<Arc<DurableActorHost>>,
+    new_hosts: Vec<(Arc<DurableActorHost>, PathBuf)>,
 }
 
 struct CoordinatorState {
     active: Generation,
-    pending: Option<Generation>,
+    pending: Option<PendingUpgrade>,
     quiescing: bool,
+    quiesce_started: Option<Instant>,
     main_running: bool,
 }
 
+struct HybridRuntimeEnv {
+    data_dir: PathBuf,
+    library: Option<PathBuf>,
+    unconfined: bool,
+    limits: Limits,
+    executable: PathBuf,
+    build_digest: [u8; 32],
+}
+
 struct HybridCoordinator {
+    self_ref: Mutex<Weak<Self>>,
     state: Mutex<CoordinatorState>,
     cv: Condvar,
     main_drain: Arc<AtomicBool>,
     actor_stopped: Arc<AtomicBool>,
-    library: Option<PathBuf>,
-    build_digest: [u8; 32],
+    runtime: HybridRuntimeEnv,
     actor_hosts: Mutex<Vec<Arc<DurableActorHost>>>,
 }
 
 impl HybridCoordinator {
-    fn new(initial: Generation, library: Option<PathBuf>, build_digest: [u8; 32]) -> Arc<Self> {
-        Arc::new(Self {
+    fn new(initial: Generation, runtime: HybridRuntimeEnv) -> Arc<Self> {
+        let arc = Arc::new(Self {
+            self_ref: Mutex::new(Weak::new()),
             state: Mutex::new(CoordinatorState {
                 active: initial,
                 pending: None,
                 quiescing: false,
+                quiesce_started: None,
                 main_running: false,
             }),
             cv: Condvar::new(),
             main_drain: Arc::new(AtomicBool::new(false)),
             actor_stopped: Arc::new(AtomicBool::new(false)),
-            library,
-            build_digest,
+            runtime,
             actor_hosts: Mutex::new(Vec::new()),
-        })
+        });
+        *arc.self_ref.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&arc);
+        arc
     }
 
     fn set_actor_hosts(&self, hosts: Vec<Arc<DurableActorHost>>) {
@@ -134,9 +172,29 @@ impl HybridCoordinator {
         *guard = hosts;
     }
 
+    fn actor_hosts(&self) -> Vec<Arc<DurableActorHost>> {
+        self.actor_hosts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     fn is_quiescing(&self) -> bool {
         let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         guard.quiescing || self.main_drain.load(Ordering::Acquire)
+    }
+
+    fn quiesce_elapsed(&self) -> Option<Duration> {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.quiescing || self.main_drain.load(Ordering::Acquire) {
+            Some(
+                guard
+                    .quiesce_started
+                    .map_or(Duration::ZERO, |t| t.elapsed()),
+            )
+        } else {
+            None
+        }
     }
 
     fn acquire_next_generation(&self) -> Option<Generation> {
@@ -162,10 +220,104 @@ impl HybridCoordinator {
         guard.main_running = false;
         self.cv.notify_all();
     }
+
+    fn spawn_new_actor_host(
+        &self,
+        bundle: &[u8],
+        context: &[u8],
+        bc_file: &BytecodeFile,
+        svc_idx: u32,
+        name: &str,
+        module_name: &str,
+    ) -> Result<(Arc<DurableActorHost>, PathBuf), String> {
+        validate_actor_name(name)?;
+        let actors_dir = self.runtime.data_dir.join("actors");
+        ensure_private_dir(&actors_dir)?;
+        let db_path = actors_dir.join(format!("{name}.sqlite"));
+        let call_abi = actor_call_abi(bc_file, svc_idx)
+            .ok_or_else(|| format!("could not inspect durable actor `{name}` interface"))?;
+        let sync_arc = self
+            .self_ref
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade()
+            .map(|c| c as Arc<dyn UpgradeSync>);
+        let stop_flag = Arc::clone(&self.actor_stopped);
+        let drain_flag = Arc::clone(&self.main_drain);
+        let on_stop = Arc::new(move || {
+            stop_flag.store(true, Ordering::Release);
+            drain_flag.store(true, Ordering::Release);
+        });
+        let cand_digest = sha256_bytes(bundle);
+        let new_actor_ctx = (!context.is_empty()).then(|| {
+            crate::binary::compile_context::read_compile_context(context)
+                .and_then(|c| {
+                    crate::binary::compile_context::write_compile_context("", &c.files, None)
+                        .map(|(b, _)| b)
+                })
+                .unwrap_or_else(|| context.to_vec())
+        });
+        let cfg = DurableActorStartConfig {
+            bundle_spec: OwnedDurableBundleSpec {
+                candidate: Some((bundle.to_vec(), cand_digest)),
+                initial_context: new_actor_ctx,
+                actor: Some(name.to_string()),
+                db_path: db_path.clone(),
+                library: self.runtime.library.clone(),
+                upgrade: false,
+                adopt: false,
+                migration: None,
+                unconfined: self.runtime.unconfined,
+                limits: self.runtime.limits,
+                executable: self.runtime.executable.clone(),
+                build_digest: self.runtime.build_digest,
+                now_monotonic_us: 0,
+            },
+            actor_name: name.to_string(),
+            module_name: module_name.to_string(),
+            upgrade_actor_selector: Some(name.to_string()),
+            descriptor: svc_idx,
+            actor_call_abi: call_abi,
+            authorities: Vec::new(),
+            admin_listener: None,
+            upgrade_sync: sync_arc,
+            on_stop_wake: Some(on_stop),
+        };
+        let mut out_buf = Vec::new();
+        let mut err_buf = Vec::new();
+        match DurableActorHost::start(cfg, &mut out_buf, &mut err_buf) {
+            Ok(host) => Ok((host, db_path)),
+            Err(_) => {
+                let detail = String::from_utf8_lossy(&err_buf).trim().to_string();
+                Err(if detail.is_empty() {
+                    format!("failed to start new durable actor `{name}`")
+                } else {
+                    detail
+                })
+            }
+        }
+    }
+}
+
+fn cleanup_aborted_pending(pending: PendingUpgrade) {
+    for (host, db_path) in pending.new_hosts {
+        host.shutdown();
+        let _ = std::fs::remove_file(&db_path);
+    }
+    for peer in pending.staged_peers {
+        peer.abort_staged_upgrade();
+    }
 }
 
 impl UpgradeSync for HybridCoordinator {
-    fn prepare(&self, bundle: &[u8], context: &[u8], actor: Option<&str>) -> Result<(), String> {
+    fn prepare(
+        &self,
+        bundle: &[u8],
+        old_bundle: Option<&[u8]>,
+        context: &[u8],
+        actor: Option<&str>,
+        migration: Option<&str>,
+    ) -> Result<(), String> {
         let mut sources = SourceMap::new();
         let mut diags = DiagBag::new();
         let selected_actor = actor.map(str::to_string).or_else(|| {
@@ -174,22 +326,19 @@ impl UpgradeSync for HybridCoordinator {
         let existing_ctx = (!context.is_empty()).then_some(context);
         let compiled = compile_bundle_for(
             bundle,
-            None,
-            None,
+            old_bundle,
+            migration,
             existing_ctx,
-            self.library.as_deref(),
-            self.build_digest,
+            self.runtime.library.as_deref(),
+            self.runtime.build_digest,
             selected_actor.as_deref(),
             &mut diags,
             &mut sources,
         )
         .ok_or_else(|| format_diags_to_string(&sources, &mut diags))?;
         let generation = extract_generation(bundle, compiled.wire, compiled.image.file())?;
-        let hosts = self
-            .actor_hosts
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        for host in hosts.iter() {
+        let hosts = self.actor_hosts();
+        for host in &hosts {
             if !generation.actors_by_name.contains_key(host.actor_name()) {
                 return Err(format!(
                     "candidate program removed durable actor `{}`",
@@ -197,14 +346,28 @@ impl UpgradeSync for HybridCoordinator {
                 ));
             }
         }
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.pending = Some(generation);
+        let prev = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.pending.replace(PendingUpgrade {
+                generation,
+                bundle: bundle.to_vec(),
+                context: context.to_vec(),
+                driving_actor: selected_actor,
+                migration: migration.map(str::to_string),
+                staged_peers: Vec::new(),
+                new_hosts: Vec::new(),
+            })
+        };
+        if let Some(old) = prev {
+            cleanup_aborted_pending(old);
+        }
         Ok(())
     }
 
     fn begin_quiesce(&self) {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         guard.quiescing = true;
+        guard.quiesce_started = Some(Instant::now());
         self.main_drain.store(true, Ordering::Release);
     }
 
@@ -214,39 +377,140 @@ impl UpgradeSync for HybridCoordinator {
     }
 
     fn prepare_activation(&self) -> Result<(), String> {
-        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.pending.is_some() {
-            Ok(())
-        } else {
-            Err("no staged candidate generation".to_string())
+        let (bundle, context, driving_actor, migration, generation) = {
+            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(ref p) = guard.pending else {
+                return Err("no staged candidate generation".to_string());
+            };
+            (
+                p.bundle.clone(),
+                p.context.clone(),
+                p.driving_actor.clone(),
+                p.migration.clone(),
+                p.generation.clone(),
+            )
+        };
+
+        let existing_hosts = self.actor_hosts();
+        let mut staged_peers: Vec<Arc<DurableActorHost>> = Vec::new();
+        for host in &existing_hosts {
+            let is_driver = driving_actor
+                .as_deref()
+                .is_some_and(|sel| host.matches_selector(sel));
+            if is_driver {
+                continue;
+            }
+            if let Err(err) = host.stage_peer_upgrade(
+                bundle.clone(),
+                context.clone(),
+                migration.clone(),
+                self.runtime.library.clone(),
+                self.runtime.build_digest,
+            ) {
+                for peer in staged_peers {
+                    peer.abort_staged_upgrade();
+                }
+                return Err(err);
+            }
+            staged_peers.push(Arc::clone(host));
         }
+
+        let bc_file = load_bytecode(&generation.wire)
+            .map_err(|e| format!("bytecode failed verification: {e}"))?;
+        let mut new_hosts: Vec<(Arc<DurableActorHost>, PathBuf)> = Vec::new();
+        for (svc_idx, name, module_name) in &generation.actor_records {
+            if existing_hosts.iter().any(|h| h.actor_name() == name) {
+                continue;
+            }
+            match self.spawn_new_actor_host(
+                &bundle,
+                &context,
+                &bc_file,
+                *svc_idx,
+                name,
+                module_name,
+            ) {
+                Ok(pair) => new_hosts.push(pair),
+                Err(err) => {
+                    for (h, p) in new_hosts {
+                        h.shutdown();
+                        let _ = std::fs::remove_file(&p);
+                    }
+                    for peer in staged_peers {
+                        peer.abort_staged_upgrade();
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(ref mut p) = guard.pending else {
+            for (h, p_db) in new_hosts {
+                h.shutdown();
+                let _ = std::fs::remove_file(&p_db);
+            }
+            for peer in staged_peers {
+                peer.abort_staged_upgrade();
+            }
+            return Err("staged candidate generation disappeared".to_string());
+        };
+        p.staged_peers = staged_peers;
+        p.new_hosts = new_hosts;
+        Ok(())
     }
 
     fn commit(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(next) = guard.pending.take() {
-            let hosts = self
-                .actor_hosts
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            for host in hosts.iter() {
-                if let Some(&idx) = next.actors_by_name.get(host.actor_name()) {
-                    host.set_descriptor(idx);
+        let pending = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.pending.take()
+        };
+        if let Some(next_up) = pending {
+            for peer in &next_up.staged_peers {
+                let _ = peer.commit_staged_upgrade();
+            }
+            {
+                let mut hosts = self
+                    .actor_hosts
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                for (h, _) in next_up.new_hosts {
+                    hosts.push(h);
+                }
+                for host in hosts.iter() {
+                    if let Some(&idx) = next_up.generation.actors_by_name.get(host.actor_name()) {
+                        host.set_descriptor(idx);
+                    }
                 }
             }
-            guard.active = next;
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.active = next_up.generation;
+            guard.quiescing = false;
+            guard.quiesce_started = None;
+            self.main_drain.store(false, Ordering::Release);
+            self.cv.notify_all();
+            return;
         }
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         guard.quiescing = false;
+        guard.quiesce_started = None;
         self.main_drain.store(false, Ordering::Release);
         self.cv.notify_all();
     }
 
     fn abort(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.pending = None;
-        guard.quiescing = false;
-        self.main_drain.store(false, Ordering::Release);
-        self.cv.notify_all();
+        let pending = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let p = guard.pending.take();
+            guard.quiescing = false;
+            guard.quiesce_started = None;
+            self.main_drain.store(false, Ordering::Release);
+            self.cv.notify_all();
+            p
+        };
+        if let Some(old) = pending {
+            cleanup_aborted_pending(old);
+        }
     }
 }
 
@@ -288,14 +552,16 @@ fn extract_generation(
 ) -> Result<Generation, String> {
     let main_fn =
         find_main_entry(file).ok_or_else(|| "compiled program has no main function".to_string())?;
+    let actor_records = extract_durable_actors(bundle, file);
     let mut actors_by_name = HashMap::new();
-    for (idx, name, _) in extract_durable_actors(bundle, file) {
-        actors_by_name.insert(name, idx);
+    for (idx, name, _) in &actor_records {
+        actors_by_name.insert(name.clone(), *idx);
     }
     Ok(Generation {
         wire,
         main_fn,
         actors_by_name,
+        actor_records,
     })
 }
 
@@ -357,15 +623,37 @@ fn load_initial_bundle(
         };
         let mut old_bundle = None;
         let mut context = None;
-        if let Ok(stores) = discover_durable_actor_stores(opts.data_dir)
-            && let Some((_, first_path)) = stores.first()
-            && let Ok((_, Some(prog))) = read_store_identity(first_path, true)
-        {
-            if opts.upgrade && opts.migration.is_some() {
-                old_bundle = Some(prog.bundle);
+        match discover_durable_actor_stores_wait(opts.data_dir) {
+            Ok(stores) => {
+                if let Some((_, first_path)) = stores.first() {
+                    match read_store_identity_wait(first_path, true) {
+                        Ok((_, Some(prog))) => {
+                            if opts.upgrade && opts.migration.is_some() {
+                                old_bundle = Some(prog.bundle);
+                            }
+                            if !prog.context.is_empty() {
+                                context = Some(prog.context);
+                            }
+                        }
+                        Ok((_, None)) => {}
+                        Err(FolderStatus::Owned) => {
+                            let _ = writeln!(
+                                errors,
+                                "mo serve: could not open saved state at {}: {}; stopped waiting",
+                                first_path.display(),
+                                StoreStatus::Busy.text().unwrap_or("store busy")
+                            );
+                            let _ = errors.flush();
+                            return Err(MO_EXIT_STORE_BUSY);
+                        }
+                        Err(_) => {}
+                    }
+                }
             }
-            if !prog.context.is_empty() {
-                context = Some(prog.context);
+            Err((rc, msg)) => {
+                let _ = writeln!(errors, "{msg}");
+                let _ = errors.flush();
+                return Err(rc);
             }
         }
         return Ok(InitialBundle {
@@ -375,11 +663,12 @@ fn load_initial_bundle(
             context,
         });
     }
-    let stores = match discover_durable_actor_stores(opts.data_dir) {
+    let stores = match discover_durable_actor_stores_wait(opts.data_dir) {
         Ok(s) => s,
-        Err(msg) => {
-            let _ = writeln!(errors, "mo serve: {msg}");
-            return Err(1);
+        Err((rc, msg)) => {
+            let _ = writeln!(errors, "{msg}");
+            let _ = errors.flush();
+            return Err(rc);
         }
     };
     let Some((_, first_path)) = stores.first() else {
@@ -390,7 +679,7 @@ fn load_initial_bundle(
         );
         return Err(1);
     };
-    match read_store_identity(first_path, true) {
+    match read_store_identity_wait(first_path, true) {
         Ok((_, Some(prog))) => Ok(InitialBundle {
             candidate: None,
             bundle: prog.bundle,
@@ -404,6 +693,15 @@ fn load_initial_bundle(
                 first_path.display()
             );
             Err(1)
+        }
+        Err(FolderStatus::Owned) => {
+            let _ = writeln!(
+                errors,
+                "mo serve: could not open saved state at {}: {}; stopped waiting",
+                first_path.display(),
+                StoreStatus::Busy.text().unwrap_or("store busy")
+            );
+            Err(MO_EXIT_STORE_BUSY)
         }
         Err(err) => {
             let _ = writeln!(
@@ -476,6 +774,20 @@ fn read_admin_http_request(stream: &mut UnixStream) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
+fn request_body_str(req: &[u8]) -> Option<&str> {
+    let head_end = req.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+    std::str::from_utf8(&req[head_end..]).ok()
+}
+
+fn extract_migration_module(body: &str) -> Option<&str> {
+    let key = "\"migration\":\"";
+    let start = body.find(key)? + key.len();
+    let rest = &body[start..];
+    let end = rest.find('"')?;
+    let full = &rest[..end];
+    full.rsplit_once('.').map(|(m, _)| m)
+}
+
 fn header_actor_selector(req: &[u8]) -> Option<String> {
     let head_end = req.windows(4).position(|w| w == b"\r\n\r\n")?;
     let head_str = std::str::from_utf8(&req[..head_end]).ok()?;
@@ -492,9 +804,44 @@ fn header_actor_selector(req: &[u8]) -> Option<String> {
     None
 }
 
+fn select_admin_target<'a>(
+    req: &[u8],
+    hosts: &'a [Arc<DurableActorHost>],
+    pinned_upgrade: &mut Option<String>,
+) -> Option<&'a Arc<DurableActorHost>> {
+    if let Some(sel) = header_actor_selector(req) {
+        return hosts.iter().find(|h| h.matches_selector(&sel));
+    }
+    if hosts.len() == 1 {
+        return hosts.first();
+    }
+    let body = request_body_str(req)?;
+    if body.contains("\"name\":\"mo-overview\"") {
+        return hosts.first();
+    }
+    if body.contains("\"name\":\"mo-upgrade-open\"") {
+        let chosen = extract_migration_module(body)
+            .and_then(|m| hosts.iter().find(|h| h.matches_selector(m)))
+            .or_else(|| hosts.first());
+        *pinned_upgrade = chosen.map(|h| h.actor_name().to_string());
+        return chosen;
+    }
+    if body.contains("\"name\":\"mo-upgrade-page\"")
+        || body.contains("\"name\":\"mo-upgrade-commit\"")
+    {
+        if let Some(ref pinned) = *pinned_upgrade
+            && let Some(found) = hosts.iter().find(|h| h.actor_name() == pinned)
+        {
+            return Some(found);
+        }
+        return hosts.first();
+    }
+    None
+}
+
 fn start_multi_admin_mux(
     sock_path: &Path,
-    hosts: Vec<Arc<DurableActorHost>>,
+    coord: Arc<HybridCoordinator>,
     errors: &mut dyn Write,
 ) -> Result<MultiAdminMux, i32> {
     let _ = std::fs::remove_file(sock_path);
@@ -514,6 +861,7 @@ fn start_multi_admin_mux(
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop);
     let handle = thread::spawn(move || {
+        let mut pinned_upgrade: Option<String> = None;
         while !stop_flag.load(Ordering::Acquire) {
             match listener.accept() {
                 Ok((mut client, _)) => {
@@ -521,18 +869,21 @@ fn start_multi_admin_mux(
                     let Ok(req) = read_admin_http_request(&mut client) else {
                         continue;
                     };
-                    let selector = header_actor_selector(&req);
-                    let target = match selector.as_deref() {
-                        Some(sel) => hosts.iter().find(|h| h.matches_selector(sel)),
-                        None if hosts.len() == 1 => hosts.first(),
-                        None => None,
-                    };
+                    let hosts = coord.actor_hosts();
+                    let target = select_admin_target(&req, &hosts, &mut pinned_upgrade);
                     let Some(host) = target else {
                         let names: Vec<&str> = hosts.iter().map(|h| h.actor_name()).collect();
-                        let msg = format!(
-                            "multiple durable actors exist ({}); pass --actor NAME",
-                            names.join(", ")
-                        );
+                        let msg = if let Some(sel) = header_actor_selector(&req) {
+                            format!(
+                                "durable actor `{sel}` was not found (available: {})",
+                                names.join(", ")
+                            )
+                        } else {
+                            format!(
+                                "multiple durable actors exist ({}); pass --actor NAME",
+                                names.join(", ")
+                            )
+                        };
                         let body = format!(
                             "{{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{{\"code\":-32602,\"message\":\"{msg}\"}}}}"
                         );
@@ -561,35 +912,6 @@ fn start_multi_admin_mux(
         path: sock_path.to_path_buf(),
         handle: Some(handle),
     })
-}
-
-fn open_admin_listener(
-    path: Option<&Path>,
-    errors: &mut dyn Write,
-) -> Result<Option<Listener>, i32> {
-    let Some(sock_path) = path else {
-        return Ok(None);
-    };
-    match Listener::open_unix(sock_path) {
-        Ok(l) => Ok(Some(l)),
-        Err(ListenerStatus::Config) => {
-            let _ = writeln!(
-                errors,
-                "error E1409: mo serve could not open admin socket at {}: the socket path is empty or longer than UNIX_PATH_MAX",
-                sock_path.display()
-            );
-            Err(1)
-        }
-        Err(st) => {
-            let _ = writeln!(
-                errors,
-                "error E1409: mo serve could not open admin socket at {}: {}",
-                sock_path.display(),
-                st.text().unwrap_or("open failed")
-            );
-            Err(1)
-        }
-    }
 }
 
 fn build_generation_env(
@@ -712,22 +1034,13 @@ pub fn run_serve_hybrid(
         .iter()
         .map(|(idx, name, _)| (*idx, name.clone()))
         .collect();
-    let resolved_stores = match resolve_durable_actor_stores(opts.data_dir, &store_pairs) {
+    let resolved_stores = match resolve_durable_actor_stores_wait(opts.data_dir, &store_pairs) {
         Ok(s) => s,
-        Err(msg) => {
-            let _ = writeln!(errors, "error E1409: {msg}");
-            return 1;
+        Err((rc, msg)) => {
+            let _ = writeln!(errors, "{msg}");
+            let _ = errors.flush();
+            return rc;
         }
-    };
-
-    let multi_actor = resolved_stores.len() > 1;
-    let mut single_admin_listener = if !multi_actor {
-        match open_admin_listener(opts.admin_socket, errors) {
-            Ok(l) => l,
-            Err(rc) => return rc,
-        }
-    } else {
-        None
     };
 
     let initial_gen =
@@ -740,13 +1053,19 @@ pub fn run_serve_hybrid(
         };
     let coord = HybridCoordinator::new(
         initial_gen,
-        opts.library.map(Path::to_path_buf),
-        opts.build_digest,
+        HybridRuntimeEnv {
+            data_dir: opts.data_dir.to_path_buf(),
+            library: opts.library.map(Path::to_path_buf),
+            unconfined: opts.unconfined,
+            limits: opts.limits,
+            executable: opts.executable.clone(),
+            build_digest: opts.build_digest,
+        },
     );
 
-    let mut actor_hosts = Vec::with_capacity(resolved_stores.len());
-    for (idx_pos, ((svc_idx, name, db_path), (_, _, module_name))) in
-        resolved_stores.into_iter().zip(durable_actors).enumerate()
+    let mut initial_hosts = Vec::with_capacity(resolved_stores.len());
+    for ((svc_idx, name, db_path), (_, _, module_name)) in
+        resolved_stores.into_iter().zip(durable_actors)
     {
         let Some(call_abi) = actor_call_abi(compiled.image.file(), svc_idx) else {
             let _ = writeln!(
@@ -755,23 +1074,28 @@ pub fn run_serve_hybrid(
             );
             return 1;
         };
-        let is_primary = idx_pos == 0;
         let stop_flag = Arc::clone(&coord.actor_stopped);
         let drain_flag = Arc::clone(&coord.main_drain);
         let on_stop = Arc::new(move || {
             stop_flag.store(true, Ordering::Release);
             drain_flag.store(true, Ordering::Release);
         });
-        let selector = (store_pairs.len() > 1).then(|| name.clone());
+        let selector = Some(name.clone());
+        let actor_mig = opts.migration.filter(|m| {
+            store_pairs.len() == 1
+                || m.rsplit_once('.')
+                    .is_some_and(|(mod_part, _)| mod_part == module_name || mod_part == name)
+        });
         let cfg = DurableActorStartConfig {
             bundle_spec: OwnedDurableBundleSpec {
                 candidate: candidate_bundle.clone(),
+                initial_context: initial_context.clone(),
                 actor: selector.clone(),
                 db_path,
                 library: opts.library.map(Path::to_path_buf),
                 upgrade: opts.upgrade,
                 adopt: opts.adopt,
-                migration: opts.migration.map(str::to_string),
+                migration: actor_mig.map(str::to_string),
                 unconfined: opts.unconfined,
                 limits: opts.limits,
                 executable: opts.executable.clone(),
@@ -784,30 +1108,27 @@ pub fn run_serve_hybrid(
             descriptor: svc_idx,
             actor_call_abi: call_abi,
             authorities: Vec::new(),
-            admin_listener: if !multi_actor && is_primary {
-                single_admin_listener.take()
-            } else {
-                None
-            },
+            admin_listener: None,
             upgrade_sync: Some(Arc::clone(&coord) as Arc<dyn UpgradeSync>),
             on_stop_wake: Some(on_stop),
         };
         match DurableActorHost::start(cfg, output, errors) {
-            Ok(host) => actor_hosts.push(host),
+            Ok(host) => initial_hosts.push(host),
             Err(rc) => {
-                for h in &actor_hosts {
+                for h in &initial_hosts {
                     h.shutdown();
                 }
                 return rc;
             }
         }
     }
-    coord.set_actor_hosts(actor_hosts.clone());
-    let _multi_admin_mux = if multi_actor && let Some(sock_path) = opts.admin_socket {
-        match start_multi_admin_mux(sock_path, actor_hosts.clone(), errors) {
+    coord.set_actor_hosts(initial_hosts);
+
+    let _multi_admin_mux = if let Some(sock_path) = opts.admin_socket {
+        match start_multi_admin_mux(sock_path, Arc::clone(&coord), errors) {
             Ok(m) => Some(m),
             Err(rc) => {
-                for h in &actor_hosts {
+                for h in coord.actor_hosts() {
                     h.shutdown();
                 }
                 return rc;
@@ -827,6 +1148,7 @@ pub fn run_serve_hybrid(
 
     let mut exit_code = 0i32;
     while let Some(generation) = coord.acquire_next_generation() {
+        let gen_id = listener_pool.begin_generation();
         let cur_locked = *locked_port.lock().unwrap_or_else(PoisonError::into_inner);
         let env = build_generation_env(opts.bind, opts.port, cur_locked, opts.allow_host);
         let mut host = match HostContext::stdio_with_roots(
@@ -843,7 +1165,39 @@ pub fn run_serve_hybrid(
                 break;
             }
         };
+        host.set_protect_service_stores(true);
+        if let Some(bind_host) = opts.bind {
+            let mut rules = Vec::new();
+            match cur_locked.or(opts.port) {
+                Some(0) => rules.push(BindRule {
+                    host: bind_host.to_string(),
+                    port: 0,
+                    any_port: true,
+                }),
+                Some(p) => {
+                    rules.push(BindRule {
+                        host: bind_host.to_string(),
+                        port: p,
+                        any_port: false,
+                    });
+                    if opts.port == Some(0) {
+                        rules.push(BindRule {
+                            host: bind_host.to_string(),
+                            port: 0,
+                            any_port: false,
+                        });
+                    }
+                }
+                None => rules.push(BindRule {
+                    host: bind_host.to_string(),
+                    port: 0,
+                    any_port: true,
+                }),
+            }
+            host.set_http_allowed_binds(rules);
+        }
         host.set_http_upgrade_control(Arc::clone(&listener_pool), Arc::clone(&coord.main_drain));
+        let http_conns = host.open_http_connections_reader();
         let lp = Arc::clone(&locked_port);
         let ann = Arc::clone(&announced);
         let wr = Arc::clone(&wrote_ready);
@@ -878,17 +1232,34 @@ pub fn run_serve_hybrid(
             }
         };
         let mut process = Process::new(&image, opts.limits, host);
-        for actor in &actor_hosts {
+        for actor in coord.actor_hosts() {
             if let Some(&svc_idx) = generation.actors_by_name.get(actor.actor_name()) {
-                process.set_external_actor(svc_idx, Arc::clone(actor) as Arc<dyn ActorBackend>);
+                process.set_external_actor(svc_idx, actor as Arc<dyn ActorBackend>);
             }
         }
         let stopped_ref = Arc::clone(&coord.actor_stopped);
+        let gen_started = Instant::now();
+        let mut evicted_stale = false;
         let outcome = process.call_main_controlled(
             generation.main_fn,
-            Some(&mut || !stopped_ref.load(Ordering::Acquire) && !is_signalled()),
+            Some(&mut || {
+                if stopped_ref.load(Ordering::Acquire) || is_signalled() {
+                    return false;
+                }
+                if !evicted_stale && gen_started.elapsed() >= Duration::from_millis(250) {
+                    listener_pool.evict_older_than(gen_id);
+                    evicted_stale = true;
+                }
+                if let Some(quiesce_dur) = coord.quiesce_elapsed()
+                    && (http_conns() == 0 || quiesce_dur >= Duration::from_secs(2))
+                {
+                    return false;
+                }
+                true
+            }),
         );
         drop(process);
+        listener_pool.evict_older_than(gen_id);
         coord.finish_generation();
 
         if is_signalled() || coord.actor_stopped.load(Ordering::Acquire) {
@@ -914,7 +1285,7 @@ pub fn run_serve_hybrid(
     {
         crate::clear_ready_file(ready_path);
     }
-    for actor in &actor_hosts {
+    for actor in coord.actor_hosts() {
         if exit_code == 0
             && let Some(rc) = actor.exit_code()
         {

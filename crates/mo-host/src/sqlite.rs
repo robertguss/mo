@@ -36,6 +36,7 @@ static SQLITE_OPEN_MUTEX: Mutex<()> = Mutex::new(());
 struct RealSqliteRoot {
     fd: OwnedFd,
     open_folders: std::sync::Arc<crate::HandleCounter>,
+    protect_service_stores: bool,
 }
 
 #[cfg(unix)]
@@ -791,6 +792,7 @@ pub(crate) fn make_real_sqlite(
     heap: &Heap,
     open_folders: &std::sync::Arc<crate::HandleCounter>,
     folder_fd: BorrowedFd<'_>,
+    protect_service_stores: bool,
     ty: u32,
 ) -> Result<Value, HostError> {
     if u64::from(open_folders.get()) >= MO_LIMIT_OPEN_FOLDERS {
@@ -810,14 +812,17 @@ pub(crate) fn make_real_sqlite(
     let root = RealSqliteRoot {
         fd,
         open_folders: std::sync::Arc::clone(open_folders),
+        protect_service_stores,
     };
     Ok(heap.alloc_capability(Capability::Sqlite, ty, Rc::new(SqliteCap::Real(root)))?)
 }
 
 #[cfg(unix)]
-pub(crate) fn worker_root(cap: &Value) -> Option<OwnedFd> {
+pub(crate) fn worker_root(cap: &Value) -> Option<(OwnedFd, bool)> {
     match crate::downcast_cap::<SqliteCap>(cap, "Sqlite capability") {
-        SqliteCap::Real(root) => fcntl_dupfd_cloexec(&root.fd, 0).ok(),
+        SqliteCap::Real(root) => fcntl_dupfd_cloexec(&root.fd, 0)
+            .ok()
+            .map(|fd| (fd, root.protect_service_stores)),
         SqliteCap::Fake(_) => None,
     }
 }
@@ -1084,6 +1089,14 @@ fn open_real(
     path_val: &Value,
     norm: &str,
 ) -> Result<Value, HostError> {
+    if root.protect_service_stores
+        && (norm == "service.sqlite"
+            || norm == "actors.sqlite"
+            || norm == "actors"
+            || norm.starts_with("actors/"))
+    {
+        return error_failed(heap, types, result_ty, "reserved durable actor store path");
+    }
     let (parent, leaf) = match norm.rfind('/') {
         Some(pos) => (&norm[..pos], &norm[pos + 1..]),
         None => (".", norm),

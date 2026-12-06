@@ -114,7 +114,7 @@ pub fn valid_bytecode_entry(file: &BytecodeFile, main_fn: u32) -> bool {
     true
 }
 
-fn main_starts_durable_actor(file: &BytecodeFile, main_fn: u32) -> bool {
+pub(crate) fn main_starts_durable_actor(file: &BytecodeFile, main_fn: u32) -> bool {
     file.functions[main_fn as usize]
         .parameters
         .iter()
@@ -133,6 +133,27 @@ fn refuse_durable_main(diags: &mut DiagBag) -> i32 {
         None,
     );
     1
+}
+
+pub(crate) fn wire_starts_durable_actor(wire: &[u8]) -> bool {
+    let Ok(bc_file) = load_bytecode(wire) else {
+        return false;
+    };
+    let Some(mod0) = bc_file.modules.first() else {
+        return false;
+    };
+    let want = format!("{}.main.entry", bc_file.string(mod0.name));
+    let Some(main_fn) = bc_file.functions.iter().enumerate().find_map(|(i, f)| {
+        (f.module == 0 && f.kind == FunctionKind::Function && bc_file.string(f.name) == want)
+            .then_some(i as u32)
+    }) else {
+        return bc_file
+            .services
+            .iter()
+            .enumerate()
+            .any(|(idx, svc)| svc.module == 0 && is_durable_actor_service(&bc_file, idx));
+    };
+    main_starts_durable_actor(&bc_file, main_fn)
 }
 
 #[cfg(unix)]

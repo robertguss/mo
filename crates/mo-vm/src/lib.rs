@@ -731,6 +731,8 @@ impl<'a> Process<'a> {
                             svc_idx,
                             Arc::clone(backend),
                         )
+                    } else if is_durable_actor_service(&self.image.file, svc_idx as usize) {
+                        Err("durable actor requires mo serve".to_string())
                     } else {
                         simulation::make_live_actor_capability(
                             self.image, &self.heap, p.ty, svc_idx,

@@ -1947,13 +1947,8 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     if checks {
         out.seconds = (MO_LIMIT_CHECK_WALL_US / 1_000_000) as u32;
     }
-    if out.command == Command::Serve && out.files.is_empty() {
-        if (seen & FlagId::Port.bit()) == 0 {
-            return Err(refuse("serve needs --port N", Some(command), None));
-        }
-        if (seen & FlagId::Data.bit()) == 0 {
-            return Err(refuse("serve needs --data DIR", Some(command), None));
-        }
+    if out.command == Command::Serve && out.files.is_empty() && (seen & FlagId::Data.bit()) == 0 {
+        return Err(refuse("serve needs --data DIR", Some(command), None));
     }
     if out.command == Command::Serve
         && out.files.is_empty()

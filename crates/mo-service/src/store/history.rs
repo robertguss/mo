@@ -3,7 +3,7 @@ use std::path::Path;
 use mo_bytecode::{FNV_OFFSET, fnv1a};
 use mo_def::limits::{
     MO_LIMIT_FAILURE_KIND_BYTES, MO_LIMIT_FAILURE_RECORDS, MO_LIMIT_HISTORY_BYTES,
-    MO_LIMIT_SAVED_BYTES, MO_LIMIT_STORE_CACHE_KIB,
+    MO_LIMIT_SAVED_BYTES, MO_LIMIT_SERVE_STORE_WAIT_US, MO_LIMIT_STORE_CACHE_KIB,
 };
 use rusqlite::{
     Connection, ErrorCode as SqliteCode, MAIN_DB, OpenFlags, OptionalExtension, params,
@@ -270,6 +270,25 @@ pub(crate) fn read_store_identity(
     let owner = read_actor_owner_conn(&guard.conn).map_err(store_to_folder)?;
     let program = read_active_program_conn(&guard.conn).map_err(store_to_folder)?;
     Ok((owner, program))
+}
+
+pub(crate) fn read_store_identity_wait(
+    path: &Path,
+    recover: bool,
+) -> Result<(Option<String>, Option<StoredProgram>), FolderStatus> {
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_micros(MO_LIMIT_SERVE_STORE_WAIT_US);
+    loop {
+        match read_store_identity(path, recover) {
+            Err(FolderStatus::Owned)
+                if !crate::listener::signals::is_signalled()
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            other => return other,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

@@ -25,6 +25,20 @@ enum DurableActorMsg {
     Inspect {
         reply: mpsc::SyncSender<ActorInspectInfo>,
     },
+    StageUpgrade {
+        bundle: Vec<u8>,
+        context: Vec<u8>,
+        migration: Option<String>,
+        library: Option<PathBuf>,
+        build_digest: [u8; 32],
+        reply: mpsc::SyncSender<Result<(), String>>,
+    },
+    CommitUpgrade {
+        reply: mpsc::SyncSender<Result<(), String>>,
+    },
+    AbortUpgrade {
+        reply: mpsc::SyncSender<()>,
+    },
     Stop,
 }
 
@@ -90,6 +104,32 @@ fn handle_actor_msg(
                 moldable_json,
             };
             let _ = reply.send(info);
+        }
+        DurableActorMsg::StageUpgrade {
+            bundle,
+            context,
+            migration,
+            library,
+            build_digest,
+            reply,
+        } => {
+            let res = server.stage_peer_upgrade(
+                &bundle,
+                &context,
+                actor_name,
+                migration.as_deref(),
+                library.as_deref(),
+                build_digest,
+            );
+            let _ = reply.send(res);
+        }
+        DurableActorMsg::CommitUpgrade { reply } => {
+            let res = server.commit_staged_peer_upgrade();
+            let _ = reply.send(res);
+        }
+        DurableActorMsg::AbortUpgrade { reply } => {
+            server.abort_staged_peer_upgrade();
+            let _ = reply.send(());
         }
         DurableActorMsg::Stop => {
             *stop_requested = true;
@@ -486,7 +526,79 @@ impl DurableActorHost {
         client_end
             .flush()
             .map_err(|e| format!("bridge flush failed: {e}"))?;
+        let _ = client_end;
         Ok(client_end)
+    }
+
+    pub fn stage_peer_upgrade(
+        &self,
+        bundle: Vec<u8>,
+        context: Vec<u8>,
+        migration: Option<String>,
+        library: Option<PathBuf>,
+        build_digest: [u8; 32],
+    ) -> Result<(), String> {
+        if self.stopped.load(Ordering::Relaxed) {
+            return Err(format!("durable actor `{}` has stopped", self.actor_name));
+        }
+        let sender = {
+            let guard = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.clone()
+        }
+        .ok_or_else(|| format!("durable actor `{}` channel closed", self.actor_name))?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        sender
+            .send(DurableActorMsg::StageUpgrade {
+                bundle,
+                context,
+                migration,
+                library,
+                build_digest,
+                reply: reply_tx,
+            })
+            .map_err(|_| format!("durable actor `{}` channel disconnected", self.actor_name))?;
+        self.primary_wake.wake();
+        reply_rx
+            .recv_timeout(Duration::from_micros(MO_LIMIT_UPGRADE_COMMIT_US))
+            .map_err(|_| format!("timed out staging upgrade on actor `{}`", self.actor_name))?
+    }
+
+    pub fn commit_staged_upgrade(&self) -> Result<(), String> {
+        let sender = {
+            let guard = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.clone()
+        }
+        .ok_or_else(|| format!("durable actor `{}` channel closed", self.actor_name))?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        sender
+            .send(DurableActorMsg::CommitUpgrade { reply: reply_tx })
+            .map_err(|_| format!("durable actor `{}` channel disconnected", self.actor_name))?;
+        self.primary_wake.wake();
+        reply_rx
+            .recv_timeout(Duration::from_micros(MO_LIMIT_UPGRADE_COMMIT_US))
+            .map_err(|_| {
+                format!(
+                    "timed out committing upgrade on actor `{}`",
+                    self.actor_name
+                )
+            })?
+    }
+
+    pub fn abort_staged_upgrade(&self) {
+        let sender = {
+            let guard = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.clone()
+        };
+        if let Some(tx) = sender {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            if tx
+                .send(DurableActorMsg::AbortUpgrade { reply: reply_tx })
+                .is_ok()
+            {
+                self.primary_wake.wake();
+                let _ = reply_rx.recv_timeout(Duration::from_secs(2));
+            }
+        }
     }
 
     pub fn shutdown(&self) {
