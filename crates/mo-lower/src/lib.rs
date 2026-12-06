@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
 mod abilities;
-mod apis;
 mod applications;
 mod constants;
 mod context;
@@ -31,7 +30,6 @@ use mo_syntax::{NodeId, SyntaxKind};
 pub use crate::context::LowerOptions;
 
 use crate::abilities::lower_derived_functions;
-use crate::apis::lower_apis;
 use crate::constants::{lower_constant_prefixes, lower_constants};
 use crate::context::{LowerResult, Lowering, SpecRef};
 use crate::expressions::{lower_body_ref, lower_function};
@@ -501,7 +499,6 @@ fn run_lowering(
     lower_constants(&mut p)?;
     lower_specs(&mut p)?;
     let mut service_data = lower_services_block(&mut p)?;
-    lower_apis(&mut p)?;
     emit_entry(&mut p, main_inst)?;
 
     let mut pending_instance_head = 0usize;

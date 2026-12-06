@@ -132,6 +132,14 @@ pub(crate) fn run_root(
     let mut sched = Scheduler::new(req, None);
     sched.scan_initial_caps();
     let outcome = sched.run_loop();
+    if matches!(outcome, ControlledOutcome::Returned(_))
+        && sched
+            .host
+            .http_drain_flag()
+            .is_some_and(|d| d.load(Ordering::Acquire))
+    {
+        sched.drain_children(Duration::from_secs(5));
+    }
     sched.shutdown_children();
     sched.reset_bound_caps();
     let total_steps = sched.total_steps;
@@ -550,7 +558,36 @@ impl Scheduler<'_, '_, '_> {
         true
     }
 
+    pub(super) fn drain_children(&mut self, timeout: Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        while !self.procs.is_empty() && std::time::Instant::now() < deadline {
+            self.drain_dropped_mailboxes();
+            self.drain_io_completions();
+            self.poll_fake_http_waiters();
+            self.fire_due_timers();
+            if let Some(pid) = self.pop_next_ready() {
+                if !self.procs.contains_key(&pid) {
+                    continue;
+                }
+                self.run_process_slice(pid);
+                self.drain_dropped_mailboxes();
+                continue;
+            }
+            if self.timers.is_empty() && self.driver.in_flight_io() == 0 {
+                break;
+            }
+            self.wait_real_event();
+        }
+    }
+
     pub(super) fn shutdown_children(&mut self) {
+        if let Some(root) = self.procs.get(&0)
+            && let ProcState::Waiting(
+                WaitState::HostIo { cancel, .. } | WaitState::HttpAccept { cancel, .. },
+            ) = &root.state
+        {
+            cancel.store(true, Ordering::Release);
+        }
         let mut child_pids: Vec<u64> = self.procs.keys().copied().filter(|&pid| pid != 0).collect();
         child_pids.sort_unstable();
         for &pid in &child_pids {

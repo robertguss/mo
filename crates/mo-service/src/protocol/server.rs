@@ -2450,8 +2450,8 @@ impl ProtocolServer {
                         report.activated = false;
                         report.refuse(
                             ErrorCode::UpgradeSourceMismatch as u16,
-                            "api",
-                            format!("api generation hot-swap refused upgrade: {err}"),
+                            "program",
+                            format!("program hot-swap refused upgrade: {err}"),
                         );
                     }
                     if report.code == 0 {
@@ -2471,8 +2471,8 @@ impl ProtocolServer {
                                 report.activated = false;
                                 report.refuse(
                                     ErrorCode::UpgradeSourceMismatch as u16,
-                                    "api",
-                                    "timed out waiting for in-flight api requests to quiesce",
+                                    "program",
+                                    "timed out waiting for in-flight requests to quiesce",
                                 );
                             }
                         }
@@ -2547,10 +2547,8 @@ impl ProtocolServer {
                                         report.activated = false;
                                         report.refuse(
                                             ErrorCode::UpgradeSourceMismatch as u16,
-                                            "api",
-                                            format!(
-                                                "api generation hot-swap refused upgrade: {reason}"
-                                            ),
+                                            "program",
+                                            format!("program hot-swap refused upgrade: {reason}"),
                                         );
                                     } else {
                                         match self.service.store_mut().activate(&activation) {

@@ -101,32 +101,6 @@ fn execute_pipeline(
         return out;
     }
 
-    let mut entry_api = None;
-    for (idx, api) in program.apis.iter().enumerate() {
-        if api.module.0 == 0 {
-            entry_api = Some(idx);
-            if matches!(
-                cli.command,
-                Command::Run | Command::Install | Command::Build
-            ) && program.entry.function.is_none()
-            {
-                let span = program
-                    .modules
-                    .module(api.module)
-                    .syntax
-                    .tree
-                    .node(api.syntax)
-                    .span;
-                let message = "mo run does not start api servers; use mo serve";
-                let _ = diags.push(
-                    Diagnostic::new(ErrorCode::ToolServiceUnavailable, span, message)
-                        .with_primary_text(message),
-                );
-                return out;
-            }
-        }
-    }
-
     let mut entry_service = None;
     for (idx, service) in program.services.iter().enumerate() {
         if service.module.0 == 0 && service.is_durable {
@@ -152,10 +126,7 @@ fn execute_pipeline(
     }
 
     if (matches!(cli.command, Command::Run | Command::Install)
-        || (cli.command == Command::Emit
-            && !cli.emit_tests
-            && entry_service.is_none()
-            && entry_api.is_none()))
+        || (cli.command == Command::Emit && !cli.emit_tests && entry_service.is_none()))
         && program.entry.function.is_none()
     {
         let message = "the entry module has no main function";
@@ -758,61 +729,49 @@ pub fn execute_cli(
                     Ok(a) => a,
                     Err(rc) => return rc,
                 };
-                let data_dir = cli.data.as_deref().map(bytes_to_path);
-                let is_api = if cli.files.len() == 1 {
-                    mo_service::api_server::probe_entry_api(cli.file(0))
-                } else if cli.files.is_empty()
-                    && let Some(dir) = data_dir.as_deref()
-                {
-                    match mo_service::api_server::probe_data_dir_api(dir, actor) {
-                        Ok(is_api) => is_api,
-                        Err(reason) => {
-                            let _ = writeln!(errors, "mo serve: {reason}");
-                            return 1;
-                        }
-                    }
+                let lib_dir = cli.library.as_deref().map(bytes_to_path);
+                let Some(data_raw) = cli.data.as_deref() else {
+                    let _ = writeln!(errors, "serve needs --data DIR: \"serve\"");
+                    let _ = errors.flush();
+                    return 2;
+                };
+                let data_dir = bytes_to_path(data_raw);
+                let is_hybrid = if cli.files.len() == 1 && actor.is_none() {
+                    mo_service::hybrid_serve::probe_entry_hybrid(cli.file(0), lib_dir.as_deref())
+                } else if cli.files.is_empty() {
+                    mo_service::hybrid_serve::probe_data_dir_hybrid(data_dir.as_ref(), actor)
                 } else {
                     false
                 };
-                if is_api {
-                    let bind_host = cli
-                        .bind_host
-                        .as_deref()
-                        .and_then(|b| std::str::from_utf8(b).ok());
-                    let allow_host = cli
-                        .allow_host
-                        .as_deref()
-                        .and_then(|b| std::str::from_utf8(b).ok());
-                    let lib_dir = cli.library.as_deref().map(bytes_to_path);
-                    let ready_file = cli.ready_file.as_deref().map(bytes_to_path);
-                    let record_dir = cli.record.as_deref().map(bytes_to_path);
-                    let admin_socket = cli.admin_socket.as_deref().map(bytes_to_path);
-                    let tls_cert = cli.tls_cert.as_deref().map(bytes_to_path);
-                    let tls_key = cli.tls_key.as_deref().map(bytes_to_path);
-                    let migration = cli
-                        .migration
-                        .as_deref()
-                        .and_then(|b| std::str::from_utf8(b).ok());
+                let bind_host = cli
+                    .bind_host
+                    .as_deref()
+                    .and_then(|b| std::str::from_utf8(b).ok());
+                let allow_host = cli
+                    .allow_host
+                    .as_deref()
+                    .and_then(|b| std::str::from_utf8(b).ok());
+                let admin_socket = cli.admin_socket.as_deref().map(bytes_to_path);
+                let ready_file = cli.ready_file.as_deref().map(bytes_to_path);
+                let migration = cli
+                    .migration
+                    .as_deref()
+                    .and_then(|b| std::str::from_utf8(b).ok());
+                if is_hybrid {
                     let executable = executable_path()
                         .map(|b| bytes_to_path(&b).into_owned())
                         .or_else(|| std::env::current_exe().ok())
                         .unwrap_or_else(|| PathBuf::from("mo"));
                     let build_digest = runtime_identity_digest().unwrap_or([0u8; 32]);
-                    let opts = mo_service::api_server::ApiServeOptions {
+                    let opts = mo_service::hybrid_serve::HybridServeOptions {
                         entry_file: (!cli.files.is_empty()).then(|| cli.file(0)),
-                        actor,
-                        data_dir: data_dir.as_deref(),
+                        data_dir: data_dir.as_ref(),
                         port: cli.has_port.then_some(cli.port),
-                        bind_host,
+                        bind: bind_host,
                         allow_host,
-                        workers: cli.has_workers.then_some(cli.workers),
-                        watch: cli.watch,
-                        library: lib_dir.as_deref(),
-                        ready_file: ready_file.as_deref(),
-                        record_dir: record_dir.as_deref(),
                         admin_socket: admin_socket.as_deref(),
-                        inspector: cli.inspector,
-                        tls: tls_cert.as_deref().zip(tls_key.as_deref()),
+                        ready_file: ready_file.as_deref(),
+                        library: lib_dir.as_deref(),
                         upgrade: cli.upgrade,
                         adopt: cli.adopt,
                         migration,
@@ -821,43 +780,13 @@ pub fn execute_cli(
                         executable,
                         build_digest,
                     };
-                    return mo_service::api_server::run_serve_api(&opts, output, errors);
-                }
-                if cli.bind_host.is_some()
-                    || cli.has_workers
-                    || cli.watch
-                    || cli.inspector
-                    || cli.tls_cert.is_some()
-                {
-                    let _ = writeln!(
-                        errors,
-                        "--bind, --workers, --watch and --tls-cert apply only to api servers: \"serve\""
-                    );
-                    let _ = errors.flush();
-                    return 2;
+                    return mo_service::hybrid_serve::run_serve_hybrid(&opts, output, errors);
                 }
                 if !cli.has_port {
                     let _ = writeln!(errors, "serve needs --port N: \"serve\"");
                     let _ = errors.flush();
                     return 2;
                 }
-                let Some(data_raw) = cli.data.as_deref() else {
-                    let _ = writeln!(errors, "serve needs --data DIR: \"serve\"");
-                    let _ = errors.flush();
-                    return 2;
-                };
-                let data_dir = bytes_to_path(data_raw);
-                let allow_host = cli
-                    .allow_host
-                    .as_deref()
-                    .and_then(|b| std::str::from_utf8(b).ok());
-                let admin_socket = cli.admin_socket.as_deref().map(bytes_to_path);
-                let ready_file = cli.ready_file.as_deref().map(bytes_to_path);
-                let lib_dir = cli.library.as_deref().map(bytes_to_path);
-                let migration = cli
-                    .migration
-                    .as_deref()
-                    .and_then(|b| std::str::from_utf8(b).ok());
                 let executable = executable_path()
                     .map(|b| bytes_to_path(&b).into_owned())
                     .or_else(|| std::env::current_exe().ok())
@@ -868,7 +797,7 @@ pub fn execute_cli(
                     actor,
                     data_dir: data_dir.as_ref(),
                     port: cli.port,
-                    bind: None,
+                    bind: bind_host,
                     allow_host,
                     admin_socket: admin_socket.as_deref(),
                     ready_file: ready_file.as_deref(),
@@ -1198,6 +1127,9 @@ pub fn execute_cli(
         }
         Command::Fix => {
             return fix_files(cli, output, errors);
+        }
+        Command::Run if cli.watch => {
+            return crate::watch_run::run_watch(cli, output, errors);
         }
         Command::Run if cli.sandbox => {
             return crate::sandbox_exec::run_sandbox_run(cli, output, errors);

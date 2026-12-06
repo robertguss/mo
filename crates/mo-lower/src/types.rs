@@ -69,54 +69,6 @@ fn applied_name(p: &mut Lowering<'_>, mut name: String, types: &[TyId]) -> Lower
     p.concat_text(&name, ")", "")
 }
 
-pub(crate) fn lower_api_app_parts(p: &mut Lowering<'_>) -> LowerResult<[TyId; 4]> {
-    let req_src = crate::apis::lib_data_source(p, "Api", "Request")?;
-    let res_src = crate::apis::lib_data_source(p, "Api", "Response")?;
-    let rs_src = crate::apis::lib_data_source(p, "Api", "RouteSpec")?;
-    let json_src = crate::apis::lib_data_source(p, "Json", "Json")?;
-    let rs_ty = lower_type(p, rs_src, None)?;
-    let _ = lower_ctors(p, rs_ty)?;
-
-    let text_src = p.types_overlay.builtin("Text");
-    let unit_src = p.types_overlay.builtin("Unit");
-    let res_unit_text_src = p
-        .types_overlay
-        .builtin_applied("Result", vec![unit_src, text_src]);
-    let list_rs_src = p.types_overlay.builtin_applied("List", vec![rs_src]);
-
-    let make_fn_src = |p: &mut Lowering<'_>, args: Vec<TypeId>| -> TypeId {
-        let mut h = 0u32;
-        for &a in &args {
-            let ah = p.source_type(a).height;
-            if h <= ah {
-                h = ah + 1;
-            }
-        }
-        p.types_overlay.alloc(SourceType {
-            kind: SourceTypeKind::Function,
-            name: "fn".to_string(),
-            module: None,
-            owner: mo_check::TypeOwner::None,
-            arguments: args,
-            height: h,
-            param_index: None,
-            parameters: 0,
-        })
-    };
-
-    let send_src = make_fn_src(p, vec![req_src, res_src]);
-    let job_src = make_fn_src(p, vec![text_src, json_src, res_unit_text_src]);
-    let routes_src = make_fn_src(p, vec![list_rs_src]);
-    let openapi_src = make_fn_src(p, vec![text_src]);
-
-    Ok([
-        lower_type(p, send_src, None)?,
-        lower_type(p, job_src, None)?,
-        lower_type(p, routes_src, None)?,
-        lower_type(p, openapi_src, None)?,
-    ])
-}
-
 fn make_type(p: &mut Lowering<'_>, source_id: TypeId, args: &[TyId]) -> LowerResult<TyId> {
     p.charge_alloc(1, 96, 8)?;
     let source = p.source_type(source_id).clone();
@@ -153,9 +105,6 @@ fn make_type(p: &mut Lowering<'_>, source_id: TypeId, args: &[TyId]) -> LowerRes
                 let qual = p.concat_text(&mod_name, ".", &source.name)?;
                 let full = applied_name(p, qual, args)?;
                 (Ty::Data(full.clone()), full)
-            } else if source.name == "ApiTest.App" {
-                let name = p.copy_text(mo_def::API_TEST_APP)?;
-                (Ty::Data(name.clone()), name)
             } else {
                 let base_name = p.copy_text(&source.name)?;
                 let full = applied_name(p, base_name, args)?;
@@ -326,30 +275,7 @@ fn make_type(p: &mut Lowering<'_>, source_id: TypeId, args: &[TyId]) -> LowerRes
     });
     p.core_types_by_name.insert(name.clone(), ty_id);
 
-    if name == mo_def::API_TEST_APP {
-        let mut fields = Vec::new();
-        for (method, ty) in mo_def::API_TEST_METHODS
-            .into_iter()
-            .zip(lower_api_app_parts(p)?)
-        {
-            fields.push(p.make_param(method.to_owned(), ty)?);
-        }
-        p.data_by_ty.insert(ty_id, p.data_instances.len());
-        p.data_instances.push(DataInstance {
-            source_ty: source_id,
-            owner: ModuleId(0),
-            subst: None,
-            name,
-            ctors: vec![CtorDecl {
-                name: "App".to_owned(),
-                fields,
-            }],
-            shape: ServiceShape {
-                is_struct: false,
-                unnamed: vec![false],
-            },
-        });
-    } else if is_data {
+    if is_data {
         let Some(owner) = source.module else {
             return p.refuse(ErrorCode::LowerUnfinished, "nominal data missing module");
         };

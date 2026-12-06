@@ -38,6 +38,13 @@ def invoke(binary, folder, *args, stdin=b""):
     return result
 
 
+def default_command(folder, path):
+    text = (folder / path).read_text(encoding="utf-8", errors="ignore")
+    if re.search(r"\bfn\s+main\s*\([^)]*:\s*HttpServer\b", text):
+        return "test"
+    return "run"
+
+
 def check(binary, folder, path):
     result = invoke(binary, folder, "check", "--json", path)
     records = [diagnostic(json.loads(line)) for line in result.stdout.splitlines()]
@@ -88,7 +95,8 @@ def audit(binary, tracked, fixture_corpus=False):
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
             def check_before(path):
                 verdict = check(binary, folder, path)
-                run_result = execute(binary, folder, path) if verdict[0] == 0 else None
+                cmd = default_command(folder, path)
+                run_result = execute(binary, folder, path, cmd) if verdict[0] == 0 else None
                 return path, verdict, run_result
 
             before = {}
@@ -149,7 +157,7 @@ def audit(binary, tracked, fixture_corpus=False):
                     local_failures.append(f"{path}: check changed\n{before[path]!r}\n{after!r}")
                 run_kind = None
                 if path in runs:
-                    result = execute(binary, folder, path)
+                    result = execute(binary, folder, path, default_command(folder, path))
                     run_kind = "no main" if runs[path] is None else "runs"
                     if runs[path] != result:
                         local_failures.append(f"{path}: run changed\n{runs[path]!r}\n{result!r}")

@@ -498,52 +498,6 @@ pub(crate) fn render_program_index(prog: &CheckedProgram, sources: &SourceMap) -
         }
         out.push(']');
 
-        out.push_str(",\"apis\":[");
-        let mut first_api = true;
-        for api in &prog.apis {
-            if api.module != m.id {
-                continue;
-            }
-            if !first_api {
-                out.push(',');
-            }
-            first_api = false;
-            let span = m.syntax.tree.node(api.syntax).span;
-            let (line, end_line) = span_lines(sources, span);
-            let _ = write!(out, "{{\"line\":{line},\"end_line\":{end_line}");
-            out.push_str(",\"capabilities\":");
-            push_str_array(&mut out, &api.capabilities);
-            out.push_str(",\"routes\":[");
-            for (ri, r) in api.routes.iter().enumerate() {
-                if ri > 0 {
-                    out.push(',');
-                }
-                let fn_name = prog.interfaces.symbol(prog.function(r.function).symbol);
-                out.push_str("{\"method\":");
-                push_json_str(&mut out, &format!("{:?}", r.method));
-                out.push_str(",\"path\":");
-                push_json_str(&mut out, &r.path);
-                out.push_str(",\"function\":");
-                push_json_str(&mut out, &fn_name.name);
-                out.push('}');
-            }
-            out.push(']');
-            out.push_str(",\"jobs\":[");
-            for (ji, j) in api.jobs.iter().enumerate() {
-                if ji > 0 {
-                    out.push(',');
-                }
-                let fn_name = prog.interfaces.symbol(prog.function(j.function).symbol);
-                out.push_str("{\"name\":");
-                push_json_str(&mut out, &j.name);
-                out.push_str(",\"function\":");
-                push_json_str(&mut out, &fn_name.name);
-                out.push('}');
-            }
-            out.push_str("]}");
-        }
-        out.push(']');
-
         out.push_str(",\"specs\":[");
         let mut first_spec = true;
         for spec in &prog.specs {

@@ -23,6 +23,7 @@ use fake::{
     FakeBodyWriter, FakeBusInner, FakeByteQueue, FakeExchangeInner, FakeListenerInner,
     FakeResponseHead, FakeSseWriter, FakeWsSide,
 };
+pub use wire::HttpListenerPool;
 use wire::{
     OwnedHandleGuard, RealExchangeInner, RealListenerInner, RealWsInner, format_sse_event,
     parse_tls_config,
@@ -80,11 +81,16 @@ pub enum WsMsg {
     Closed(i64, String),
 }
 
+pub type HttpBindHook = Arc<dyn Fn(&str, u16, bool) + Send + Sync>;
+
 pub(crate) struct HttpServerCap {
     pub(crate) allowed_binds: Option<Vec<BindRule>>,
     pub(crate) listeners: Arc<HandleCounter>,
     pub(crate) connections: Arc<HandleCounter>,
     pub(crate) fake_bus: Option<Arc<Mutex<FakeBusInner>>>,
+    pub(crate) on_bind: Option<HttpBindHook>,
+    pub(crate) listener_pool: Option<Arc<HttpListenerPool>>,
+    pub(crate) drain: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Clone)]
@@ -93,6 +99,9 @@ pub(crate) struct WorkerHttpServer {
     listeners: Arc<HandleCounter>,
     connections: Arc<HandleCounter>,
     fake_bus: Option<Arc<Mutex<FakeBusInner>>>,
+    on_bind: Option<HttpBindHook>,
+    listener_pool: Option<Arc<HttpListenerPool>>,
+    drain: Option<Arc<AtomicBool>>,
 }
 
 enum ListenerImpl {
@@ -416,6 +425,9 @@ pub(crate) fn make_real_http_server(
     ty: u32,
     listeners: &Arc<HandleCounter>,
     connections: &Arc<HandleCounter>,
+    on_bind: Option<HttpBindHook>,
+    listener_pool: Option<Arc<HttpListenerPool>>,
+    drain: Option<Arc<AtomicBool>>,
 ) -> Result<Value, HostError> {
     Ok(heap.alloc_capability(
         Capability::HttpServer,
@@ -425,6 +437,9 @@ pub(crate) fn make_real_http_server(
             listeners: Arc::clone(listeners),
             connections: Arc::clone(connections),
             fake_bus: None,
+            on_bind,
+            listener_pool,
+            drain,
         }),
     )?)
 }
@@ -438,6 +453,9 @@ pub fn make_fake_http_server(heap: &Heap, ty: u32) -> Result<Value, HostError> {
             listeners: Arc::new(HandleCounter::new(0)),
             connections: Arc::new(HandleCounter::new(0)),
             fake_bus: Some(FakeBusInner::new()),
+            on_bind: None,
+            listener_pool: None,
+            drain: None,
         }),
     )?)
 }
@@ -449,6 +467,9 @@ pub(crate) fn fork_worker_http_server(value: &Value) -> Option<WorkerHttpServer>
         listeners: Arc::clone(&cap.listeners),
         connections: Arc::clone(&cap.connections),
         fake_bus: cap.fake_bus.clone(),
+        on_bind: cap.on_bind.clone(),
+        listener_pool: cap.listener_pool.clone(),
+        drain: cap.drain.clone(),
     })
 }
 
@@ -465,6 +486,9 @@ pub(crate) fn restore_worker_http_server(
             listeners: Arc::clone(&seed.listeners),
             connections: Arc::clone(&seed.connections),
             fake_bus: seed.fake_bus.clone(),
+            on_bind: seed.on_bind.clone(),
+            listener_pool: seed.listener_pool.clone(),
+            drain: seed.drain.clone(),
         }),
     )?)
 }
@@ -1228,6 +1252,9 @@ pub(crate) fn call_http_server_op(
                     listeners: Arc::clone(&cap.listeners),
                     connections: Arc::clone(&cap.connections),
                     fake_bus: cap.fake_bus.clone(),
+                    on_bind: cap.on_bind.clone(),
+                    listener_pool: cap.listener_pool.clone(),
+                    drain: cap.drain.clone(),
                 }),
             )?)
         }
@@ -1647,6 +1674,7 @@ fn op_listen(
         );
     };
 
+    let is_tls = tls_cfg.is_some();
     let listener = match RealListenerInner::bind(
         &host,
         port,
@@ -1655,10 +1683,15 @@ fn op_listen(
         idle_timeout_ms,
         listener_guard,
         Arc::clone(&cap.connections),
+        cap.listener_pool.as_ref(),
+        cap.drain.clone(),
     ) {
         Ok(l) => Arc::new(l),
         Err(err) => return make_http_err(heap, types, result_ty, &err),
     };
+    if let Some(hook) = &cap.on_bind {
+        hook(&host, listener.port(), is_tls);
+    }
     let val = heap.alloc_capability(
         Capability::HttpListener,
         ok_ty,

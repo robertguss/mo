@@ -190,15 +190,15 @@ def serve_guide():
     guide = (root / "docs/agent-guide.md").read_text(encoding="utf-8")
     guide += "\n" + (root / "docs/agent-operations.md").read_text(encoding="utf-8")
     for sentence in (
-            "`mo serve FILE --port N --data DIR [--allow-host NAME]` runs the `api` server or "
-            "`durable actor` that the program in `FILE` declares.",
+            "`mo serve FILE --port N --data DIR [--allow-host NAME]` runs the `durable actor` "
+            "(and paired `main` server if declared) that the program in `FILE` declares.",
             "`--allow-host NAME` also accepts requests whose `Host` is `NAME`",
             "A `NAME` without a port means port 80.",
             "The flag never changes which saved data the program recovers.",
             "`DIR` exists. `mo serve` never creates it",
             "In a fresh folder, one durable actor uses `DIR/service.sqlite`; multiple actors use "
             "`DIR/actors/<Name>.sqlite`",
-            "Existing stores stay with their owners when an API adds actors",
+            "Existing stores stay with their owners when a program adds durable actors",
             "Folders with legacy `actors.sqlite` snapshots or a recorded `service` program are refused",
             "Only one `mo serve` can use a `DIR` at a time.",
             "`mo serve` listens on 127.0.0.1 by default.",

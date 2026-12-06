@@ -180,7 +180,7 @@ def ioOps : List (String × IoOp) :=
    ("randomSeeded", .randomSeeded), ("argsOf", .argsOf), ("envOf", .envOf),
    ("connect", .connect), ("connectSecure", .connectSecure), ("send", .send), ("receive", .receive),
    ("networkFake", .networkFake), ("networkWithChaos", .networkWithChaos), ("allowHosts", .allowHosts),
-   ("networkAuthorizeRelayRaw", .networkAuthorizeRelayRaw), ("sqliteOpen", .sqliteOpen),
+   ("sqliteOpen", .sqliteOpen),
    ("sqliteFake", .sqliteFake), ("sqliteWithChaos", .sqliteWithChaos), ("sqliteRun", .sqliteRun), ("sqliteQuery", .sqliteQuery),
    ("sqliteExecuteRaw", .sqliteExecuteRaw), ("sqliteExecBatch", .sqliteExecBatch),
    ("commandRunRaw", .commandRunRaw), ("commandWithin", .commandWithin),

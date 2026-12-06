@@ -1,6 +1,7 @@
 module Main
-use Api
+use HttpServer
 use Json
+use Web
 
 struct Principal
   login: Text
@@ -22,17 +23,17 @@ enum ApiError
   DbFailed(message: Text)
 end
 
-api
-  port 8080
-  cors "*"
-  sqlite db from "tasks.db"
-  auth Principal via authenticate
-  post "/tasks" create_task
-  get "/tasks/:id" get_task
-  get "/tasks" list_tasks
-  status Unauthorized = 401
-  status TaskMissing(_) = 404
-  status DbFailed(_) = 500
+struct App
+  db: Sqlite.Database
+  env: Env
+end
+
+fn api_error_response(err: ApiError) : HttpServer.Response
+  case err
+    Unauthorized: Web.domain_error(401, err)
+    TaskMissing(id: _): Web.domain_error(404, err)
+    DbFailed(message: _): Web.domain_error(500, err)
+  end
 end
 
 fn map_sql(res: Result(T, SqliteError)) : Result(T, ApiError)
@@ -48,7 +49,7 @@ fn init_schema(db: Sqlite.Database) : Result(Unit, ApiError)
   )
 end
 
-fn authenticate(req: Api.Request, env: Env) : Result(Principal, ApiError)
+fn authenticate(req: HttpServer.Request, env: Env) : Result(Principal, ApiError)
   secret = env.get("API_SECRET") or "dev-secret"
   token = req.bearer_token or ""
   return Error(Unauthorized) if token != secret
@@ -105,34 +106,72 @@ fn list_tasks(db: Sqlite.Database, limit: Option(Int)) : Result(List(TaskRow), A
   Ok(out)
 end
 
-test "sqlite-backed api server end to end via ApiTest.send"
-  sqlite = Sqlite.in_memory()
-  env = Env.of({"API_SECRET": "k1"})
+fn build_router() : Web.Router(App)
+  Web.new[App]().wrap(Web.cors[App]("*")).post_json[App, CreateTask, TaskRow, ApiError](
+    "/tasks",
+    "create_task",
+    fn(app, wctx, body)
+      user = try authenticate(wctx.request, app.env)
+      create_task(user, app.db, body)
+    end,
+    api_error_response
+  ).get_json[App, TaskRow, ApiError](
+    "/tasks/:id",
+    "get_task",
+    fn(app, wctx)
+      case wctx.path_int("id")
+        Ok(id): get_task(app.db, id)
+        Error(_): Error(TaskMissing(id: -1))
+      end
+    end,
+    api_error_response
+  ).get_json[App, List(TaskRow), ApiError](
+    "/tasks",
+    "list_tasks",
+    fn(app, wctx)
+      case wctx.request.query_param("limit")
+        None: list_tasks(app.db, None)
+        Some(_):
+          case wctx.query_int("limit")
+            Ok(limit): list_tasks(app.db, Some(limit))
+            Error(_): Error(DbFailed(message: "invalid limit"))
+          end
+      end
+    end,
+    api_error_response
+  ).with_openapi("Tasks API", "1.0.0")
+end
 
-  created = ApiTest.send(
-    Main,
-    Api.post("/tasks").with_bearer("k1").with_json(CreateTask(title: "write docs")),
-    sqlite,
-    env
+test "sqlite-backed web server end to end via Web.handle"
+  sqlite = Sqlite.in_memory()
+  db = sqlite.open("tasks.db") or stop "open failed"
+  env = Env.of({"API_SECRET": "k1"})
+  app = App(db: db, env: env)
+  router = build_router()
+
+  created = Web.handle(
+    router,
+    app,
+    HttpServer.post("/tasks").with_bearer("k1").with_json(CreateTask(title: "write docs"))
   )
   assert created.status == 200
-  assert Json.decode_strict[TaskRow](created.text) ==
+  assert Json.decode_strict[TaskRow](created.body_text or "") ==
     Ok(TaskRow(id: 1, title: "write docs", owner: "grace"))
 
-  fetched = ApiTest.send(Main, Api.get("/tasks/1"), sqlite, env)
+  fetched = Web.handle(router, app, HttpServer.get("/tasks/1"))
   assert fetched.status == 200
-  assert Json.decode_strict[TaskRow](fetched.text) ==
+  assert Json.decode_strict[TaskRow](fetched.body_text or "") ==
     Ok(TaskRow(id: 1, title: "write docs", owner: "grace"))
 
-  missing = ApiTest.send(Main, Api.get("/tasks/99"), sqlite, env)
+  missing = Web.handle(router, app, HttpServer.get("/tasks/99"))
   assert missing.status == 404
 
-  listed = ApiTest.send(Main, Api.get("/tasks?limit=5"), sqlite, env)
+  listed = Web.handle(router, app, HttpServer.get("/tasks?limit=5"))
   assert listed.status == 200
-  assert Json.decode_strict[List(TaskRow)](listed.text) ==
+  assert Json.decode_strict[List(TaskRow)](listed.body_text or "") ==
     Ok([TaskRow(id: 1, title: "write docs", owner: "grace")])
 
-  docs = ApiTest.send(Main, Api.get("/docs"), sqlite, env)
+  docs = Web.handle(router, app, HttpServer.get("/docs"))
   assert docs.status == 200
-  assert docs.text.contains?("/openapi.json")
+  assert (docs.body_text or "").contains?("/openapi.json")
 end

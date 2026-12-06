@@ -475,20 +475,6 @@ impl<'a> InferState<'a> {
             | SyntaxKind::ServiceEvery
             | SyntaxKind::Actor
             | SyntaxKind::ActorCalls
-            | SyntaxKind::Api
-            | SyntaxKind::ApiPort
-            | SyntaxKind::ApiCors
-            | SyntaxKind::ApiSqlite
-            | SyntaxKind::ApiActor
-            | SyntaxKind::ApiStatic
-            | SyntaxKind::ApiJob
-            | SyntaxKind::ApiWrap
-            | SyntaxKind::ApiScope
-            | SyntaxKind::ApiMcp
-            | SyntaxKind::ApiMcpTool
-            | SyntaxKind::ApiAuth
-            | SyntaxKind::ApiRoute
-            | SyntaxKind::ApiStatus
             | SyntaxKind::Promise
             | SyntaxKind::Anchor
             | SyntaxKind::Examples
@@ -925,8 +911,6 @@ impl<'a> InferState<'a> {
         };
         let c0_bytes = self.node_text(c0);
         let actor_op = qualified && c0_bytes == b"Actor";
-        let apitest =
-            qualified && c0_bytes == b"ApiTest" && self.node_text(name_nid) != b"RouteSpec";
         let start_call_args = children
             .get(start)
             .copied()
@@ -945,7 +929,6 @@ impl<'a> InferState<'a> {
         if qualified
             && c1_kind == SyntaxKind::Qualified
             && !actor_op
-            && !apitest
             && let Some(Some(step2)) = children.get(start)
             && self.node(*step2).kind == SyntaxKind::FieldAccess
             && let Some((ab_sym, _)) = self.definition(name_nid, Some(c0))
@@ -957,7 +940,6 @@ impl<'a> InferState<'a> {
         if !self.failed
             && qual_ability_step2.is_none()
             && !actor_op
-            && !apitest
             && builtin.is_none()
             && (self.node(name_nid).kind == SyntaxKind::CapName || qualified)
             && !ability
@@ -976,8 +958,6 @@ impl<'a> InferState<'a> {
             self.user_ability_method_value(ab_sym, method_nid)
         } else if actor_op {
             self.actor_call(name_nid, start_call_args)
-        } else if apitest {
-            self.apitest_call(name_nid, start_call_args)
         } else if let Some(b) = builtin {
             let exp = if start + 1 == children.len() {
                 expected
@@ -1000,7 +980,7 @@ impl<'a> InferState<'a> {
         } else {
             self.infer_expression(c0, None)
         };
-        if actor_op || apitest || data.is_some() || builtin.is_some() {
+        if actor_op || data.is_some() || builtin.is_some() {
             start += 1;
         }
         let standalone_type_args = start + 1 == children.len()

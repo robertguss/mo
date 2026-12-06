@@ -332,9 +332,6 @@ impl SpawnSeed {
                 })
             }
             TypeKind::Choice => {
-                if t.name.as_deref() == Some(mo_def::API_TEST_APP) {
-                    return Err(SpawnSeedError::Untransferable);
-                }
                 let tag = value.as_tag();
                 let case = &t.cases[tag as usize];
                 let mut out = Vec::with_capacity(case.fields.len());

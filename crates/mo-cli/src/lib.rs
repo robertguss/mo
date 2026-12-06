@@ -23,6 +23,7 @@ pub mod rewind_cmd;
 pub mod run;
 pub mod sandbox_exec;
 pub mod test_cmd;
+pub mod watch_run;
 
 #[cfg(test)]
 mod tests;

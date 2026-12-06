@@ -572,6 +572,7 @@ pub struct Process<'a> {
     host: HostContext,
     sim_config: Option<SimConfig>,
     last_sim_report: Option<SimReport>,
+    external_actors: HashMap<u32, Arc<dyn ActorBackend>>,
 }
 
 impl<'a> Process<'a> {
@@ -583,7 +584,12 @@ impl<'a> Process<'a> {
             host,
             sim_config: None,
             last_sim_report: None,
+            external_actors: HashMap::new(),
         }
+    }
+
+    pub fn set_external_actor(&mut self, service_idx: u32, backend: Arc<dyn ActorBackend>) {
+        self.external_actors.insert(service_idx, backend);
     }
 
     pub fn set_sim_config(&mut self, config: Option<SimConfig>) {
@@ -718,9 +724,19 @@ impl<'a> Process<'a> {
                             variables_unavailable: false,
                         })));
                     };
-                    match simulation::make_live_actor_capability(
-                        self.image, &self.heap, p.ty, svc_idx,
-                    ) {
+                    let actor_res = if let Some(backend) = self.external_actors.get(&svc_idx) {
+                        simulation::make_external_actor_capability(
+                            &self.heap,
+                            p.ty,
+                            svc_idx,
+                            Arc::clone(backend),
+                        )
+                    } else {
+                        simulation::make_live_actor_capability(
+                            self.image, &self.heap, p.ty, svc_idx,
+                        )
+                    };
+                    match actor_res {
                         Ok(v) => v,
                         Err(reason) => {
                             return Err(Box::new(Outcome::Stopped(Defect {
@@ -767,6 +783,21 @@ impl<'a> Process<'a> {
         match self.main_entry_args(main_fn) {
             Ok(args) => self.call_inner_counted(main_fn, args, max_steps),
             Err(outcome) => (*outcome, 0),
+        }
+    }
+
+    pub fn call_main_controlled(
+        &mut self,
+        main_fn: u32,
+        keep_running: Option<&mut dyn FnMut() -> bool>,
+    ) -> ControlledOutcome {
+        match self.main_entry_args(main_fn) {
+            Ok(args) => self.call_controlled(main_fn, args, keep_running, None),
+            Err(outcome) => match *outcome {
+                Outcome::Returned(v) => ControlledOutcome::Returned(v),
+                Outcome::Failed(d) => ControlledOutcome::Failed(d),
+                Outcome::Stopped(d) => ControlledOutcome::Stopped(d),
+            },
         }
     }
 

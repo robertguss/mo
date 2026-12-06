@@ -14,15 +14,15 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 
 ## Current Position
 
-- **Active Phase:** Phase 3 — Thin `HttpServer` Brick & Pure-Mo Web / Arvo
-- **Active Milestone:** `3.3` Delete `api ... end` Compiler DSL & `mo-service` Web Sprawl + One-Wave Migration `[GATE]`
-- **Next Required Action:** Implement Milestone `3.3` per the ratified Phase 3 Design Memo.
+- **Active Phase:** Phase 4 — Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain
+- **Active Milestone:** `4.1` Audit All `lib/` Bricks & Eliminate All `*_raw` Seams `[GATE]`
+- **Next Required Action:** Review and ratify Phase 4 Design Memo before starting Milestone `4.1`.
 
 | Phase | Focus | Progress | Status |
 | --- | --- | --- | --- |
 | **Phase 1** | Clean House (subtract dead weight, stale docs & comments) | 4 / 4 | Done |
 | **Phase 2** | BEAM Process Runtime & VOPR Simulator | 3 / 3 | Done |
-| **Phase 3** | Thin `HttpServer` Brick & Pure-Mo Web / Arvo | 2 / 3 | In Progress |
+| **Phase 3** | Thin `HttpServer` Brick & Pure-Mo Web / Arvo | 3 / 3 | Done |
 | **Phase 4** | Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain | 0 / 2 | Pending |
 | **Phase 5** | Deterministic Verification Suite (`pstack` in Mo) | 0 / 4 | Pending |
 | **Phase 6** | Performance, Hot Code Swap, Cranelift & Pressure Testing | 0 / 4 | Pending |
@@ -124,7 +124,7 @@ Phase 2 processes.
   - **Exit Gate:** Pure-Mo web app serves HTTP, WebSockets, SSE, OpenAPI 3.1 `/docs`, jobs, and MCP
     tools, verified via zero-socket `mo test` and live loopback tests.
 
-- [ ] **3.3 Delete `api ... end` Compiler DSL & Rust `mo-service` Web Sprawl `[GATE]`**
+- [x] **3.3 Delete `api ... end` Compiler DSL & Rust `mo-service` Web Sprawl `[GATE]`**
   - **Delete:** `api ... end` syntax/checker/lowering (`crates/mo-check/src/apis.rs`,
     `crates/mo-lower/src/apis.rs`), hardcoded Rust HTTP/WS/SSE/job code in `crates/mo-service`
     (`api_server.rs`, `ws_hub`, `sse_broker`, `sse_relay`, `SpawnJob`), `lib/api.mo`, and `ApiTest`.

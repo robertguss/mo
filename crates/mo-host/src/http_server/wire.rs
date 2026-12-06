@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use mo_def::limits::{
@@ -288,27 +289,40 @@ impl ConnStream {
     }
 }
 
-pub(crate) struct RealListenerInner {
-    listener: Mutex<TcpListener>,
-    port: u16,
-    tls: Option<Arc<ServerConfig>>,
-    max_body_bytes: usize,
-    idle_timeout_ms: u64,
-    closed: AtomicBool,
-    connections: Arc<HandleCounter>,
-    _listener_guard: OwnedHandleGuard,
+pub struct HttpListenerPool {
+    listeners: Mutex<HashMap<(String, u16), TcpListener>>,
 }
 
-impl RealListenerInner {
-    pub(crate) fn bind(
+impl HttpListenerPool {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            listeners: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn clear(&self) {
+        self.listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+    }
+
+    pub(crate) fn get_or_bind(
+        &self,
         host: &str,
         port: u16,
-        tls: Option<Arc<ServerConfig>>,
-        max_body_bytes: usize,
-        idle_timeout_ms: u64,
-        listener_guard: OwnedHandleGuard,
-        connections: Arc<HandleCounter>,
-    ) -> Result<Self, HttpServerErr> {
+    ) -> Result<(TcpListener, u16), HttpServerErr> {
+        let mut guard = self
+            .listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if port != 0
+            && let Some(existing) = guard.get(&(host.to_owned(), port))
+            && let Ok(cloned) = existing.try_clone()
+        {
+            return Ok((cloned, port));
+        }
         let listener = TcpListener::bind((host, port)).map_err(|e| match e.kind() {
             ErrorKind::AddrInUse => HttpServerErr::AddressInUse(host.to_owned(), i64::from(port)),
             ErrorKind::PermissionDenied => {
@@ -323,6 +337,68 @@ impl RealListenerInner {
             .local_addr()
             .map_err(|e| HttpServerErr::IoError(e.to_string()))?
             .port();
+        if let Ok(saved) = listener.try_clone() {
+            guard.insert((host.to_owned(), bound_port), saved);
+        }
+        Ok((listener, bound_port))
+    }
+}
+
+impl Default for HttpListenerPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub(crate) struct RealListenerInner {
+    listener: Mutex<TcpListener>,
+    port: u16,
+    tls: Option<Arc<ServerConfig>>,
+    max_body_bytes: usize,
+    idle_timeout_ms: u64,
+    closed: AtomicBool,
+    drain: Option<Arc<AtomicBool>>,
+    connections: Arc<HandleCounter>,
+    _listener_guard: OwnedHandleGuard,
+}
+
+impl RealListenerInner {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "HTTP listener binding takes explicit address, TLS, limits, accounting, pool, and drain state"
+    )]
+    pub(crate) fn bind(
+        host: &str,
+        port: u16,
+        tls: Option<Arc<ServerConfig>>,
+        max_body_bytes: usize,
+        idle_timeout_ms: u64,
+        listener_guard: OwnedHandleGuard,
+        connections: Arc<HandleCounter>,
+        listener_pool: Option<&Arc<HttpListenerPool>>,
+        drain: Option<Arc<AtomicBool>>,
+    ) -> Result<Self, HttpServerErr> {
+        let (listener, bound_port) = if let Some(pool) = listener_pool {
+            pool.get_or_bind(host, port)?
+        } else {
+            let listener = TcpListener::bind((host, port)).map_err(|e| match e.kind() {
+                ErrorKind::AddrInUse => {
+                    HttpServerErr::AddressInUse(host.to_owned(), i64::from(port))
+                }
+                ErrorKind::PermissionDenied => {
+                    HttpServerErr::BindDenied(host.to_owned(), i64::from(port))
+                }
+                _ => HttpServerErr::IoError(e.to_string()),
+            })?;
+            listener
+                .set_nonblocking(true)
+                .map_err(|e| HttpServerErr::IoError(e.to_string()))?;
+            let bound_port = listener
+                .local_addr()
+                .map_err(|e| HttpServerErr::IoError(e.to_string()))?
+                .port();
+            (listener, bound_port)
+        };
         Ok(Self {
             listener: Mutex::new(listener),
             port: bound_port,
@@ -330,6 +406,7 @@ impl RealListenerInner {
             max_body_bytes,
             idle_timeout_ms,
             closed: AtomicBool::new(false),
+            drain,
             connections,
             _listener_guard: listener_guard,
         })
@@ -350,7 +427,13 @@ impl RealListenerInner {
     ) -> Result<RealExchangeInner, HttpServerErr> {
         let deadline = Instant::now() + timeout;
         loop {
-            if self.closed.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
+            if self.closed.load(Ordering::Acquire)
+                || cancel.load(Ordering::Acquire)
+                || self
+                    .drain
+                    .as_ref()
+                    .is_some_and(|d| d.load(Ordering::Acquire))
+            {
                 return Err(HttpServerErr::ConnectionClosed);
             }
             let accepted = {
@@ -381,6 +464,7 @@ impl RealListenerInner {
                         self.max_body_bytes,
                         self.idle_timeout_ms,
                         conn_guard,
+                        self.drain.clone(),
                     ));
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -498,6 +582,7 @@ pub(crate) struct RealExchangeInner {
     idle_timeout_ms: u64,
     requests_served: u32,
     phase: ExchangePhase,
+    drain: Option<Arc<AtomicBool>>,
     _conn_guard: OwnedHandleGuard,
 }
 
@@ -508,6 +593,7 @@ impl RealExchangeInner {
         max_body_bytes: usize,
         idle_timeout_ms: u64,
         conn_guard: OwnedHandleGuard,
+        drain: Option<Arc<AtomicBool>>,
     ) -> Self {
         Self {
             stream: Some(stream),
@@ -518,6 +604,7 @@ impl RealExchangeInner {
             idle_timeout_ms,
             requests_served: 0,
             phase: ExchangePhase::Ready,
+            drain,
             _conn_guard: conn_guard,
         }
     }
@@ -544,7 +631,14 @@ impl RealExchangeInner {
         };
         let mut tmp = [0u8; 8192];
         loop {
-            if cancel.load(Ordering::Acquire) {
+            if cancel.load(Ordering::Acquire)
+                || (first_byte_idle
+                    && self.requests_served > 0
+                    && self
+                        .drain
+                        .as_ref()
+                        .is_some_and(|d| d.load(Ordering::Acquire)))
+            {
                 return Err(HttpServerErr::ConnectionClosed);
             }
             let now = Instant::now();

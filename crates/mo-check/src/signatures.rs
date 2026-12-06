@@ -661,18 +661,6 @@ impl<'a, 'd> Preparation<'a, 'd> {
         None
     }
 
-    fn api_library_symbol(&self, member: &[u8]) -> Option<SymRef> {
-        for (i, lib) in self.interfaces.scopes.iter().enumerate() {
-            if !lib.library || lib.name.as_deref() != Some("Api") {
-                continue;
-            }
-            let idx = lib.find_symbol_index(member)?;
-            let sym = lib.symbol(idx);
-            return sym.exported.then_some(SymRef::new(ModuleId(i as u32), idx));
-        }
-        None
-    }
-
     fn network_library_symbol(&self, member: &[u8]) -> Option<SymRef> {
         for (i, lib) in self.interfaces.scopes.iter().enumerate() {
             if !lib.library || lib.name.as_deref() != Some("Network") {
@@ -692,9 +680,6 @@ impl<'a, 'd> Preparation<'a, 'd> {
         prefix: &[u8],
         member: &[u8],
     ) -> Result<Option<SymRef>, ()> {
-        if prefix == b"ApiTest" && member == b"RouteSpec" {
-            return Ok(self.api_library_symbol(b"RouteSpec"));
-        }
         let Some(used) = scope.find_alias(prefix) else {
             if prefix == b"Sqlite" {
                 return Ok(self.sqlite_library_symbol(member));
@@ -1072,8 +1057,6 @@ impl<'a, 'd> Preparation<'a, 'd> {
                     }
                 } else if eff_lhs == b"Files" && rhs == b"File" {
                     Some("Files.File".to_owned())
-                } else if (eff_lhs == b"ApiTest" || eff_lhs == b"Api") && rhs == b"App" {
-                    Some("ApiTest.App".to_owned())
                 } else {
                     None
                 };
@@ -3074,15 +3057,8 @@ pub fn resolve_service_type(
 ) -> Option<TypeId> {
     let tree = &set.module(module).syntax.tree;
     let node = tree.node(clause);
-    debug_assert!(matches!(
-        node.kind,
-        SyntaxKind::ServiceState | SyntaxKind::ApiAuth | SyntaxKind::ApiActor
-    ));
-    let target = if node.kind == SyntaxKind::ApiActor {
-        node.children.get(1).copied().flatten()
-    } else {
-        node.children.first().copied().flatten()
-    };
+    debug_assert_eq!(node.kind, SyntaxKind::ServiceState);
+    let target = node.children.first().copied().flatten();
     let mut p = Preparation {
         set,
         interfaces,

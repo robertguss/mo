@@ -36,11 +36,8 @@ flags = {
     "--bin-dir": (["bin"], {"install"}),
     "--port": (["0"], {"serve"}),
     "--bind": (["127.0.0.1"], {"serve"}),
-    "--workers": (["4"], {"serve"}),
-    "--watch": ([], {"serve"}),
+    "--watch": ([], {"run"}),
     "--ready-file": (["ready.json"], {"serve"}),
-    "--tls-cert": (["cert.pem"], {"serve"}),
-    "--tls-key": (["key.pem"], {"serve"}),
     "--data": (["state"], {"serve", "replay", "query"}),
     "--allow-host": (["queue.example"], {"serve"}),
     "--admin-socket": (["admin.sock"], {"serve", "push", "query"}),
@@ -104,7 +101,7 @@ def guide_claims(binary):
     for name in SERVE_UPGRADE_NAMES:
         assert f"`{name}`" in guide
     for sentence in ("Exit 1 means a refusal or client failure; exit 2 means invalid command usage or base digest.",
-                     "Public HTTP (`--port N`) exposes the `api` block's routes, static mounts, and `mcp \"/path\"` endpoints",
+                     "Public HTTP (`--port N`) exposes the `main` server's routes when `main` is declared",
                      "Only the nine operator views are read-only; the three upgrade tools carry "
                      "`readOnlyHint: false`, and commit carries `destructiveHint: true`.",
                      "When `--base` is omitted, `mo push` reads the active program's source digest "
@@ -185,15 +182,14 @@ def guide_claims(binary):
          "compile, use that instead.",
          "Deleting a required spec, promise or capability to silence a diagnostic leaves the "
          "task undone.")
-    says("A `durable actor Name ... end` declaration (reference 11.7) can expose its calls through "
-         "an `api` `mcp \"/mcp\"` clause (reference 11.6).",
+    says("A `durable actor Name ... end` declaration (reference 11.7) can be paired with a `main` HTTP/MCP server built on `HttpServer`, `Web` and `Mcp` (reference 11.6)",
          "`mo check --emit=bytecode FILE` prints the program's bytecode as indexed text, with a "
          "`services` section holding one descriptor for each module that declares an actor, "
          "including imported modules.",
          "It works on a module without `main`.",
-         "`mo emit FILE -o OUT` writes the same descriptors and accepts a `durable actor` or `api` module without `main`.",
+         "`mo emit FILE -o OUT` writes the same descriptors and accepts a `durable actor` module without `main`.",
          "Neither command evaluates an actor's start value, and `mo run` "
-         "still refuses durable-actor and `api`-only entry modules (E1408).",
+         "still refuses durable-actor entry modules (E1408).",
          "`mo check --emit=core FILE` shows the start value and timer intervals as ordinary "
          "functions but no actor registration, so Core output alone cannot reconstruct a durable actor.",
          "`mo test` runs `Actor.start(ActorType)` and `Actor.start_at(ActorType, at)` in memory and "
@@ -205,7 +201,7 @@ def guide_claims(binary):
          "`send` returns the projected handler reply inside `Result(ProjectedReply, SimulationError)`; "
          "an application `Error` is still inside `Ok`.",
          "Helpers may receive the handle.",
-         "A promise whose inputs include an actor capability or `ApiTest.App` is E1400.",
+         "A promise whose inputs include an actor capability is E1400.",
          "Importing an actor module does not start it.",
          "`mo fix` applies neither alternative.",
          "A `Result(State, E)` callable receives no fixes.",
@@ -294,9 +290,9 @@ def guide_claims(binary):
              "`mo format` and `mo fix` rewrite the files they are given.")
         says("`mo emit FILE -o OUT` checks the program as `mo check` does, then writes its bytecode "
              "to `OUT`. `-o` is required, and `OUT` is never a source file of the program. A module "
-             "with neither `main`, an `api`, nor a `durable actor` is E0079, as for `mo run`, and a file that cannot be written is "
+             "with neither `main` nor a `durable actor` is E0079, as for `mo run`, and a file that cannot be written is "
              "E1404. `mo run OUT [ARGS...]` loads, verifies and runs an emitted bytecode file directly without "
-             "source files; an unreadable or invalid bytecode file is E1404, a durable-actor or `api`-only entry module is E1408, "
+             "source files; an unreadable or invalid bytecode file is E1404, a durable-actor entry module is E1408, "
              "and a module without `main` is E0079.")
         unused = folder / "unused.mo"
         unused.write_text("module Unused\n\nfn one(x: Int) : Int\n  1\nend\n", encoding="utf-8")
@@ -574,14 +570,12 @@ def guide_claims(binary):
          "`Sqlite.transaction(db, work, on_sql)` runs `BEGIN IMMEDIATE ... COMMIT` with automatic `ROLLBACK` on `Error`",
          "`SqliteError` cases (`OutsideFolder`, `NotPermitted`, `SqlFailed`) and `Sqlite.Value` cases are written with `Sqlite.` in front.",
          "`Sqlite.fake()` keeps databases in memory so two opens of one path on one fake share tables and rows.")
-    says("This build checks, formats, fixes, tests and serves declarative `api ... end` HTTP/REST "
-         "and MCP servers (reference 11.6) alongside `lib/api.mo` (`use Api`).",
-         "`static \"/prefix\" from \"rel/dir\"`",
-         "nested `scope \"/prefix\" ... end` blocks (up to 8 levels deep)",
-         "`mo serve FILE [--port N] [--bind HOST] [--workers N] [--watch] [--data DIR]`",
-         "In `mo test`, `ApiTest.send(Module, req, ...)` dispatches an `Api.Request` directly in "
-         "memory with zero sockets (including static mounts via `ReadFiles`, `Sqlite.in_memory()` "
-         "or `Sqlite.fake()`, `Env.of(...)`, `Actor.start(ActorType)`, etc.).")
+    says("This build checks, formats, fixes, tests and runs pure-Mo HTTP/REST, WebSocket, SSE "
+         "and MCP servers (reference 11.6) built on the `HttpServer` capability",
+         "`Web.Router(C)` provides typed route registration",
+         "Run standalone servers with `mo run [--watch] FILE`",
+         "In `mo test`, `Web.handle(router, ctx, req)` and `Mcp.handle_json(srv, ctx, raw)` "
+         "dispatch directly in memory with zero sockets")
     says("This build also checks, formats, fixes, tests and runs composable in-process "
          "`actor Name ... end` and persistent `durable actor Name ... end` capabilities (reference 11.7, E0111).",
          "`mo test` automatically runs `Module.service.recovery` and `Module.service.promise.N` "
@@ -589,7 +583,7 @@ def guide_claims(binary):
     with tempfile.TemporaryDirectory() as folder:
         source = pathlib.Path(folder) / "main.mo"
         source.write_text(
-            "module Main\nuse Api\n\n"
+            "module Main\nuse HttpServer\nuse Web\n\n"
             "struct Count\n  value: Int\nend\n\n"
             "actor Counter\n"
             "  state Count = Count(value: 0)\n"
@@ -604,10 +598,7 @@ def guide_claims(binary):
             "fn current(s: Count, _t: Time) : Int\n"
             "  s.value\n"
             "end\n\n"
-            "api\n"
-            "  actor ctr: Counter\n"
-            "  post \"/add/:n\" post_add\n"
-            "end\n\n"
+            "struct App\n  ctr: Counter\nend\n\n"
             "fn post_add(ctr: Counter, n: Int) : Int\n"
             "  ctr.add(n)\n"
             "end\n\n"
@@ -615,7 +606,14 @@ def guide_claims(binary):
             "  ctr = Actor.start(Counter)\n"
             "  assert ctr.add(4) == 4\n"
             "  assert ctr.current == 4\n"
-            "  assert ApiTest.send(Main, Api.post(\"/add/3\"), ctr).text == \"7\"\n"
+            "  router = Web.new[App]().post(\"/add/:n\", fn(app, wctx)\n"
+            "    n = case Web.path_int(wctx, \"n\")\n"
+            "      Ok(v): v\n"
+            "      Error(e): return Web.param_error_response(e)\n"
+            "    end\n"
+            "    HttpServer.json_status(200, post_add(app.ctr, n))\n"
+            "  end)\n"
+            "  assert Web.handle(router, App(ctr: ctr), HttpServer.post(\"/add/3\")).body_text == Some(\"7\")\n"
             "end\n")
         result = run(binary, ["test", str(source)], 0)
         assert b"3 passed, 0 failed, 0 stopped" in result.stdout, (result.stdout, result.stderr)
@@ -741,7 +739,6 @@ def guide_claims(binary):
          "`Arvo.Csrf`", "`Arvo.Flash`", "`Arvo.Form`", "`Arvo.Inertia`",
          "`Arvo.Changeset`, `Arvo.Migrations`, `Arvo.Audit`, `Arvo.Auth`, and `Arvo.WebTest`",
          "`Arvo.Jobs` (`use Arvo.Jobs`) provides the durable SQLite `arvo_jobs` queue",
-         "`ApiTest.run_job(Module, name, payload, ...)`",
          "Write `use Module.Path as Alias` when aliasing an imported module",
          "With `mo.toml`, `use` searches the built-in library first, then the importing package's own roots, then its direct dependencies.")
     with tempfile.TemporaryDirectory() as folder:
@@ -759,30 +756,23 @@ def guide_claims(binary):
         source = app_dir / "main.mo"
         source.write_text(
             "module Main\n"
-            "use Api\n"
-            "use Json\n"
+            "use HttpServer\n"
+            "use Web\n"
             "use Arvo.Cookie as Ck\n"
             "use Arvo.Jobs\n"
             "use Arvo.Session\n"
             "use Arvo.WebTest\n"
             "use Helper\n\n"
-            "api\n"
-            "  job \"ping\" run_ping every 5.minutes\n"
-            "  get \"/ok\" get_ok\n"
-            "end\n\n"
-            "fn run_ping(_payload: Json) : Unit\n"
-            "  Unit\n"
-            "end\n\n"
-            "fn get_ok() : Text\n"
-            "  Helper.tag()\n"
+            "fn get_ok(_app: Unit, _wctx: Web.Context) : HttpServer.Response\n"
+            "  HttpServer.text(200, Helper.tag())\n"
             "end\n\n"
             "test \"standalone binary loads packages/arvo, aliases, jobs, and mo.toml dependencies\"\n"
-            "  res = Ck.set(Api.text_response(200, Helper.tag()), \"sid\", \"abc\", Ck.default_options())\n"
+            "  router = Web.new[Unit]().get(\"/ok\", get_ok)\n"
+            "  res = Ck.set(Web.handle(router, Unit, HttpServer.get(\"/ok\")), \"sid\", \"abc\", Ck.default_options())\n"
             "  client = WebTest.absorb(WebTest.new(), res)\n"
             "  assert WebTest.cookie(client, \"sid\") == Some(\"abc\")\n"
             "  assert Session.default_config(true).cookie_name == \"arvo_session\"\n"
             "  assert Jobs.backoff_seconds(2) == 60\n"
-            "  assert ApiTest.run_job(Main, \"ping\", Json.Null) == Ok(Unit)\n"
             "end\n")
         result = subprocess.run([str(standalone), "test", str(source)],
                                 cwd=folder, check=False, capture_output=True)

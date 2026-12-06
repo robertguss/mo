@@ -662,7 +662,6 @@ Both real and fake network capabilities live in `crates/mo-host/` (with TLS 1.2+
 | `connect(host, port, within)` | host | `NETWORK_CONNECT` | |
 | `connect_secure(host, port, within)` | host | `NETWORK_CONNECT_SECURE` | |
 | `allow_hosts(hosts)` | host | `NETWORK_ALLOW_HOSTS` | |
-| `authorize_relay_raw(directive)` | host | `NETWORK_AUTHORIZE_RELAY_RAW` | approves the exact serialized SSE relay directive for this request if its URL matches the capability's host rules |
 | `Network.fake(peers)` | host | `NETWORK_FAKE` | a fake, for spec code only (reference 12.4) |
 | `Network.with_chaos(network, seed, rate_percent)` | host | `NETWORK_WITH_CHAOS` | spec-only deterministic fault injection (errors, truncated reads) over a fake network |
 | `Network.fake_scripted_raw(scripts)` | host | `NETWORK_FAKE_SCRIPTED` | builds a scripted fake `Network` with per-target `(method, url_prefix)` reply/fault queues |
@@ -1011,22 +1010,6 @@ The WebSocket client uses the framing code shared with the server in
 | --- | --- | --- | --- |
 | `connect`, `with_headers` | Mo | `lib/websocket.mo` | opens the connection and checks the upgrade handshake |
 | `send_text`, `send_bytes`, `ping`, `next`, `close` | Mo | `lib/websocket.mo` | manages masked client messages, ping replies, and closes |
-
-## Api
-
-`Api` is a module of the library, written in Mo (`lib/api.mo`), supplying the
-`Request` and `Response` types and routing, query, path, CORS, SSE and OpenAPI
-helpers that lowered `api` servers (`crates/mo-lower/src/apis.rs`) and handlers call.
-
-| Function | Where | Implemented by | Why |
-| --- | --- | --- | --- |
-| `Api.request(method, target)`, `Api.get(target)`, `Api.post(target)`, `Api.put(target)`, `Api.patch(target)`, `Api.delete(target)` | Mo | `lib/api.mo` | splits `target` at `?` into normalized path and percent-decoded query list |
-| `with_header`, `add_header`, `with_bearer`, `with_query`, `with_json`, `with_text` and `with_bytes` on an `Api.Request` | Mo | `lib/api.mo` | immutable request builders for `ApiTest.send` and middleware helpers |
-| `header`, `headers_named`, `bearer_token`, `query_param` and `text` on an `Api.Request` | Mo | `lib/api.mo` | case-insensitive single and multi-header lookup and Bearer extraction |
-| `Api.response(status, headers, body)`, `Api.json_response(status, value)`, `Api.text_response(status, body)`, `Api.html_response(status, html)`, `Api.no_content()`, `Api.redirect(location)`, `Api.redirect_see_other(location)`, `Api.redirect_with(status, location)`, `Api.sse_response(events)`, `Api.sse_stream(topics, initial)`, `Api.sse_stream_with(topics, last_id, retry_ms, initial)`, `Api.sse_relay_stream(net, initial, relay)`, `Api.websocket(topics, to)`, `Api.websocket_with(topics, to, on_connect, on_close)`, `Api.serve_static_fake(req, prefix, dir, files)` | Mo | `lib/api.mo` | response constructors, 3xx redirects, one-shot/streaming SSE, capability-gated outbound HTTP-to-SSE relay, WebSocket accept (with optional lifecycle hooks) and `ApiTest.send` static asset serving |
-| `ok?`, `with_header`, `add_header`, `with_sse_subscribe`, `with_sse_relay`, `with_sse_publish`, `with_sse_publish_json`, `with_ws_connect`, `with_ws_close`, `with_job`, `with_job_json`, `header`, `headers_named`, `sse_subscribe_topics`, `sse_relay_spec`, `sse_published_events`, `spawned_jobs`, `text` and `json` on an `Api.Response` | Mo | `lib/api.mo` | response header appending, typed `Response.effects: List(Effect)` directives (`SseSubscribe`, `SsePublishEffect`, `SseRelayEffect`, `WebSocketUpgrade`, `SpawnJob`), and `ApiTest.send` inspection |
-| `Api.encode_job_payload(payload)`, `Api.parse_job_payload(raw)`, `Api.unknown_job_error(name)`, `Api.sqlite_job_error(err)`, `Api.mcp_parse_request(request, tools)`, `Api.mcp_tool_ok(id, text, structured)`, `Api.mcp_tool_err(id, msg)` | Mo | `lib/api.mo` | JSON payload encoding/decoding for lowered `%api.job`/`ApiTest.run_job` and MCP `"2025-06-18"` JSON-RPC request/response helpers |
-| `ApiTest.send(module, request, ...)`, `ApiTest.run_job(module, name, payload, ...)`, `ApiTest.mcp_call(app, path, tool, args, ...)` | lowering | `crates/mo-lower/src/apis.rs` | spec-only direct calls to `Module.%api.dispatch` and `Module.%api.job`, plus `tools/call` dispatch over `app.send` with real or synthesized fake capabilities and actors |
 
 ## Actor
 

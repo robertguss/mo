@@ -8,9 +8,9 @@
 ## 1. Problem It Solves
 
 Today Mo's web story is split across ~18,200 lines of compiler-hardcoded DSL machinery and hardcoded Rust server sprawl:
-- `api ... end` compiler syntax, typechecking, lowering, and `ApiTest` magic ([crates/mo-check/src/apis.rs](../../crates/mo-check/src/apis.rs), [crates/mo-lower/src/apis.rs](../../crates/mo-lower/src/apis.rs), [grammar/mo.y](../../grammar/mo.y)).
+- `api ... end` compiler syntax, typechecking, lowering, and `ApiTest` magic (`crates/mo-check/src/apis.rs`, `crates/mo-lower/src/apis.rs`, [grammar/mo.y](../../grammar/mo.y)).
 - Hardcoded Rust HTTP, telemetry dashboard, WebSocket hub, SSE broker, outbound SSE relay, and job queue code in [crates/mo-service/src/](../../crates/mo-service/src/lib.rs) (`api_server.rs`, `api_admin.rs`, `ws_hub.rs`, `sse_broker.rs`, `sse_relay.rs`, `websocket.rs`, `client_stream.rs`) plus relay helpers in `crates/mo-host/src/{relay,relay_json}.rs`.
-- Effect-smuggling response wrappers in [lib/api.mo](../../lib/api.mo) (`Effect` carrying `WebSocketUpgrade`, `SseSubscribe`, `SsePublishEffect`, `SseRelayEffect`, `SpawnJob`).
+- Effect-smuggling response wrappers in `lib/api.mo` (`Effect` carrying `WebSocketUpgrade`, `SseSubscribe`, `SsePublishEffect`, `SseRelayEffect`, `SpawnJob`).
 - A recursive `$ref` bug in existing `Json.schema[T]()` ([crates/mo-lower/src/abilities.rs](../../crates/mo-lower/src/abilities.rs)), which emits `"$ref": "#/$defs/<Name>"` without ever emitting `"$defs"`.
 
 Phase 3 replaces all ~18,200 LOC of compiler/Rust web sprawl with **one thin, capability-confined `HttpServer` transport brick** plus **100% pure-Mo web libraries** (`lib/web.mo`, `lib/mcp.mo`, and migrated `packages/arvo/`) running on top of Phase 2 BEAM processes.
@@ -216,15 +216,15 @@ All 25 hostops belong to module `"HttpServer"`, return typed `Result` enums (zer
 #### Deletions (Zero Compatibility Shims, Zero Vestigial Traces)
 - **Grammar & Frontend:**
   - Remove `%token API "api"` and all `api_decl` / `api_clause` / `api_route` / `api_scope` / `api_mcp` / `api_wrap` rules from [grammar/mo.y](../../grammar/mo.y) and `crates/mo-syntax/` (`api` becomes an ordinary identifier again).
-  - Delete [crates/mo-check/src/apis.rs](../../crates/mo-check/src/apis.rs) (3,526 LOC) and all `ApiTest` / `ApiTest.App` checks in `crates/mo-check/src/infer/calls.rs`.
-  - Delete [crates/mo-lower/src/apis.rs](../../crates/mo-lower/src/apis.rs) (3,280 LOC) and `ApiTest` lowering.
+  - Delete `crates/mo-check/src/apis.rs` (3,526 LOC) and all `ApiTest` / `ApiTest.App` checks in `crates/mo-check/src/infer/calls.rs`.
+  - Delete `crates/mo-lower/src/apis.rs` (3,280 LOC) and `ApiTest` lowering.
   - Retire `E0108` (`API_BLOCK`), `E0109` (`API_ROUTE`), `E0110` (`API_STATUS`) from [crates/mo-def/defs/codes.h](../../crates/mo-def/defs/codes.h) and their `tests/errors/` & `tests/check/diagnostics/` fixtures.
 - **Runtime, Hostops & Stdlib:**
-  - Delete [lib/api.mo](../../lib/api.mo) (1,926 LOC).
+  - Delete `lib/api.mo` (1,926 LOC).
   - Delete `NETWORK_AUTHORIZE_RELAY_RAW` from [crates/mo-def/defs/hostops.def](../../crates/mo-def/defs/hostops.def), `crates/mo-def/defs/ops.def`, `crates/mo-lower/`, and `crates/mo-host/`.
   - Delete `crates/mo-host/src/relay.rs` and `crates/mo-host/src/relay_json.rs` (used solely by `sse_relay.rs` and `sse_broker.rs`).
   - Delete all legacy `MO_LIMIT_API_*` constants from [crates/mo-def/defs/limits.h](../../crates/mo-def/defs/limits.h).
-  - Delete [crates/mo-service/src/api_server.rs](../../crates/mo-service/src/api_server.rs) (4,983 LOC), [api_admin.rs](../../crates/mo-service/src/api_admin.rs) (951 LOC), [ws_hub.rs](../../crates/mo-service/src/ws_hub.rs) (1,004 LOC), [sse_broker.rs](../../crates/mo-service/src/sse_broker.rs) (1,015 LOC), [sse_relay.rs](../../crates/mo-service/src/sse_relay.rs) (1,524 LOC), [websocket.rs](../../crates/mo-service/src/websocket.rs) (63 LOC), and [client_stream.rs](../../crates/mo-service/src/client_stream.rs) (279 LOC).
+  - Delete `crates/mo-service/src/api_server.rs` (4,983 LOC), `api_admin.rs` (951 LOC), `ws_hub.rs` (1,004 LOC), `sse_broker.rs` (1,015 LOC), `sse_relay.rs` (1,524 LOC), `websocket.rs` (63 LOC), and `client_stream.rs` (279 LOC).
 - **CLI & `mo-service` Scoping:**
   - `crates/mo-service` retains **strictly** durable-actor persistence (`store/`, `store_path.rs`), durable actor runtime bridging (`durable_actors.rs`), `mo serve` durable host (`serve.rs`, `service_loop/`, `listener/`), `--admin-socket` + `mo push` live upgrades (`upgrade/`, `protocol/`), and `fetch.rs` / `history.rs`.
   - When a `durable actor` program also defines `main`, `mo serve --data DIR` boots the durable actor store, injects live durable actor handles + `HttpServer` into `main`, and gracefully drains/restarts `main` on `mo push`.

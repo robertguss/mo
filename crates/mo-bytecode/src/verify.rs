@@ -16,11 +16,10 @@ const STATE_VALUE: u32 = 1;
 const STATE_OWNED: u32 = 2;
 const STATE_BORROWED: u32 = 3;
 const STATE_MOVED: u32 = 4;
-const STATE_APP_METHOD: u32 = 5;
-const STATE_TOKEN: u32 = 6;
+const STATE_TOKEN: u32 = 5;
 
 fn owned(state: u32) -> bool {
-    matches!(state, STATE_OWNED | STATE_APP_METHOD)
+    state == STATE_OWNED
 }
 
 const CASE_UNKNOWN: u32 = u32::MAX;
@@ -1032,11 +1031,6 @@ fn verify_instruction(
         Opcode::Construct | Opcode::Reuse => {
             let layout_idx = a[if op == Opcode::Reuse { 2 } else { 1 }];
             let layout = file.types.layout(layout_idx);
-            if file.types.get(layout.ty).name.as_deref() == Some(mo_def::API_TEST_APP)
-                && !fn_def.spec_code
-            {
-                return Err(err("ApiTest.App construction outside spec code"));
-            }
             if layout.kind == LayoutKind::Closure {
                 return Err(err("construct/reuse closure layout"));
             }
@@ -1052,9 +1046,6 @@ fn verify_instruction(
         }
         Opcode::MakeCase => {
             let t = file.types.get(a[1]);
-            if t.name.as_deref() == Some(mo_def::API_TEST_APP) && !fn_def.spec_code {
-                return Err(err("ApiTest.App construction outside spec code"));
-            }
             if t.kind != TypeKind::Choice {
                 return Err(err("make_case needs choice"));
             }
@@ -2101,10 +2092,7 @@ impl<'a> Flow<'a> {
 
         if self.replay_pc == Some(pc) {
             for (slot, &st) in self.readable.iter_mut().zip(&state[..reg_count]) {
-                *slot = matches!(
-                    st,
-                    STATE_VALUE | STATE_OWNED | STATE_BORROWED | STATE_APP_METHOD
-                );
+                *slot = matches!(st, STATE_VALUE | STATE_OWNED | STATE_BORROWED);
             }
         }
         if let Some(visit) = visitor.as_mut()
@@ -2114,14 +2102,6 @@ impl<'a> Flow<'a> {
         }
 
         let mut move_state = 0u32;
-        let mut app_method = op == Opcode::CaseField
-            && self
-                .file
-                .types
-                .get(self.fn_def.register_types[a[1] as usize])
-                .name
-                .as_deref()
-                == Some(mo_def::API_TEST_APP);
         for i in 0..count {
             let mode = self.operand_access(pc, i);
             if matches!(
@@ -2132,14 +2112,6 @@ impl<'a> Flow<'a> {
             }
             let r = a[i as usize] as usize;
             let s = state[r];
-            if s == STATE_APP_METHOD {
-                match (op, i) {
-                    (Opcode::Move | Opcode::Dup, 1) => app_method = true,
-                    (Opcode::CallClosure, 1) | (Opcode::TailCallClosure, 0) | (Opcode::Drop, 0) => {
-                    }
-                    _ => return Err(self.refuse(pc, "ApiTest.App method cannot escape")),
-                }
-            }
             self.charge(pc, 1)?;
             let consumes = matches!(mode, OperandAccess::TokenConsume | OperandAccess::Consume)
                 || (mode == OperandAccess::Move && owned(s));
@@ -2148,10 +2120,7 @@ impl<'a> Flow<'a> {
                 if s < STATE_TOKEN {
                     return Err(self.refuse(pc + 1 + i, "register is not a token"));
                 }
-            } else if !matches!(
-                s,
-                STATE_VALUE | STATE_OWNED | STATE_BORROWED | STATE_APP_METHOD
-            ) {
+            } else if !matches!(s, STATE_VALUE | STATE_OWNED | STATE_BORROWED) {
                 return Err(self.refuse(pc + 1 + i, "register is not readable"));
             }
             if mode == OperandAccess::Move {
@@ -2223,8 +2192,6 @@ impl<'a> Flow<'a> {
                 STATE_TOKEN + self.reset[pc as usize]
             } else if op == Opcode::Clear {
                 STATE_UNDEFINED
-            } else if app_method {
-                STATE_APP_METHOD
             } else if op == Opcode::Move {
                 move_state
             } else if self.file.types.is_reference(self.fn_def.register_types[r]) {
@@ -2237,10 +2204,7 @@ impl<'a> Flow<'a> {
                 STATE_VALUE
             };
             if visitor.is_some() {
-                self.readable[r] = matches!(
-                    state[r],
-                    STATE_VALUE | STATE_OWNED | STATE_BORROWED | STATE_APP_METHOD
-                );
+                self.readable[r] = matches!(state[r], STATE_VALUE | STATE_OWNED | STATE_BORROWED);
             }
         }
 
@@ -2296,10 +2260,7 @@ impl<'a> Flow<'a> {
         }
         if visitor.is_some() {
             for (slot, &st) in self.readable.iter_mut().zip(&state[..reg_count]) {
-                *slot = matches!(
-                    st,
-                    STATE_VALUE | STATE_OWNED | STATE_BORROWED | STATE_APP_METHOD
-                );
+                *slot = matches!(st, STATE_VALUE | STATE_OWNED | STATE_BORROWED);
             }
         }
 
@@ -2372,10 +2333,8 @@ impl<'a> Flow<'a> {
                     let r = change.reg as usize;
                     state[r] = change.state;
                     if visitor.is_some() && r < reg_count {
-                        self.readable[r] = matches!(
-                            change.state,
-                            STATE_VALUE | STATE_OWNED | STATE_BORROWED | STATE_APP_METHOD
-                        );
+                        self.readable[r] =
+                            matches!(change.state, STATE_VALUE | STATE_OWNED | STATE_BORROWED);
                     }
                 }
             }
@@ -2795,8 +2754,7 @@ fn verify_spawn_captures(file: &BytecodeFile, workers: Vec<RegisterUse>) -> Resu
             continue;
         }
         let ty = file.types.get(id);
-        if ty.name.as_deref() == Some(mo_def::API_TEST_APP)
-            || ty.kind == TypeKind::Env
+        if ty.kind == TypeKind::Env
             || matches!(
                 ty.capability,
                 Some(

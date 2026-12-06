@@ -23,7 +23,7 @@ One pure-Rust executable, `mo`, compiles a whole Mo program from source to verif
                                          └──────────────┘                                          └──────────────┘
 ```
 
-- **Front end (`mo-syntax`, `mo-check`, `mo-lower`, `mo-core`):** Parses `.mo` files (preserving trivia for formatting), resolves modules (including embedded `lib/` and `mo.toml` path dependencies), checks types, abilities, capabilities, exhaustiveness, and `actor`/`durable actor`/`api` declarations, lowers everything to monomorphic **Mo Core**, and validates the Core IR.
+- **Front end (`mo-syntax`, `mo-check`, `mo-lower`, `mo-core`):** Parses `.mo` files (preserving trivia for formatting), resolves modules (including embedded `lib/` and `mo.toml` path dependencies), checks types, abilities, capabilities, exhaustiveness, and `actor`/`durable actor` declarations, lowers everything to monomorphic **Mo Core**, and validates the Core IR.
 - **Mo Core (`formal/` + `crates/mo-core`):** The small, strict, monomorphic functional language every Mo feature lowers to. Defined and proven type-safe in Lean 4, exchanged via a lossless S-expression text format ([`formal/TEXT.md`](../../formal/TEXT.md)) so the Rust toolchain is continuously differential-tested against the Lean evaluator.
 - **Bytecode compiler (`mo-codegen`):** Runs whole-program borrow inference, inserts precise Perceus reference counting and in-place memory reuse (`RESET`/`REUSE`/`FREE_TOKEN`/`SET_FIELD`), performs reachability pruning and register recycling, and emits `MOBC` v0.4 bytecode.
 - **Loader, verifier & VM (`mo-bytecode`, `mo-heap`, `mo-prim`, `mo-host`, `mo-vm`):** Loads `.bc` bytecode, verifies structural integrity, static types, ownership/leak freedom, and spec-code isolation before running, and executes in isolated per-process heaps. The VM never sees source code, syntax trees, or Core.
@@ -52,7 +52,7 @@ crates/
   mo-def/       Build-time generated tables from defs/: opcodes, prims, hostops, limits, codes, Core ops, version
   mo-base/      SourceMap, Spans, diagnostics, text/JSON renderers, CapCase-to-kebab module paths, budgets, UTF-8
   mo-syntax/    Lexer, recursive-descent parser with error recovery, trivia attachment, 100-column Wadler formatter
-  mo-check/     Whole-program loader (embedded lib/, lazy on_use, mo.toml), type/ability/capability/exhaustiveness/api/actor/service checker
+  mo-check/     Whole-program loader (embedded lib/, lazy on_use, mo.toml), type/ability/capability/exhaustiveness/actor/service checker
   mo-lower/     Monomorphization, derived abilities (Order/Text/Json/Sqlite.decode), CPS/join-point lowering to Mo Core
   mo-core/      Mo Core IR, lossless v0.11 S-expression codec, metadata validator, bidirectional Core typechecker
   mo-codegen/   Whole-program borrow inference, Perceus RC & reuse, register recycling, MOBC v0.4 emission
@@ -62,7 +62,7 @@ crates/
   mo-host/      Capability traits + real & fake implementations (Args, Env, Console, Files, Clock, Random, SecureRandom, Network/rustls, Sqlite/bundled rusqlite, Command/Landlock)
   mo-vm/        Bytecode interpreter, image initialization, call frames, defect reporting, deterministic Simulation/Actor runtime
   mo-test/      mo test engine: property input generation, shrinking, fake synthesis, recovery/promise simulation, --mutants, --strength
-  mo-service/   Durable MCP service loop, SQLite snapshot/log store, operator views, immutable export/fetch, live upgrades, multi-worker api server
+  mo-service/   Durable MCP service loop, SQLite snapshot/log store, operator views, immutable export/fetch, live upgrades, hybrid durable-actor + main hosting
   mo-upgrade/   mo diff (authority/wire/state/behavioral contract checks), offline mo replay, mo rewind & mo query, mo rehearse
   mo-cli/       Unified `mo` CLI (20 commands, embedded docs & lib/), plus test helper binaries
   mo-fe/        Thin differential driver (Core execution, format, and check verification against Bison and Lean)
@@ -98,9 +98,9 @@ The parser is hand-written recursive descent so diagnostics know which block is 
 
 `mo-check` loads the whole program starting from the entry file:
 
-1. **Embedded standard library (`lib/`):** Built into `mo-check` so the `mo` binary runs standalone anywhere without an external `lib/` directory (`--lib DIR` overrides for stdlib development). Core modules load automatically; optional modules (`Command`, `Crypto`, `Date`, `Http`, `Json`, `Unicode16`, `Api`) load lazily on `use`.
+1. **Embedded standard library (`lib/`):** Built into `mo-check` so the `mo` binary runs standalone anywhere without an external `lib/` directory (`--lib DIR` overrides for stdlib development). Core modules load automatically; optional modules (`Command`, `Crypto`, `Date`, `Http`, `HttpServer`, `Json`, `Mcp`, `Process`, `Supervisor`, `Task`, `Unicode16`, `Web`) load lazily on `use`.
 2. **Packages (`mo.toml`):** The loader searches the built-in library first. When a `mo.toml` sits in the entry module's directory or an ancestor, `(PackageId, LocalName)` namespaces then scope imports to each package's own files and direct `[dependencies]` (local path `<dir>/src`, `<dir>/lib`, `<dir>` or MVS-locked git packages in `.mo/deps/`). Import paths can select a dependency by its key, and `use Module.Path as Alias` assigns a local module prefix.
-3. **Checking passes:** Resolves `expose`/`use` visibility, checks types and generic constraints, verifies built-in abilities (`Equal`, `Order`, `Hash`, `Text`, `Json`), verifies capability flow and spec-only boundaries, checks exhaustive `case` patterns, validates `actor`, `durable actor`, and `api` declarations (route parameters, auth principals, exhaustive `status` mappings, wire visibility), and attaches machine-applicable edits for `mo fix`.
+3. **Checking passes:** Resolves `expose`/`use` visibility, checks types and generic constraints, verifies built-in abilities (`Equal`, `Order`, `Hash`, `Text`, `Json`), verifies capability flow and spec-only boundaries, checks exhaustive `case` patterns, validates `actor` and `durable actor` declarations, and attaches machine-applicable edits for `mo fix`.
 
 ---
 
@@ -112,7 +112,7 @@ The parser is hand-written recursive descent so diagnostics know which block is 
 - **Derived abilities:** Generates Core functions for `Order` (`compare`), `Text` (`to_text`), `Json` (`to_json`, `from_json`, `from_json_strict`, `schema`), and `Sqlite.decode[T]`/`decode_one[T]`/`decode_optional[T]`.
 - **Control flow to join points:** Loops (`for`, `while`), `break`, `continue`, `return`, and `try` lower to tail-position `join`/`jump` blocks. List, map, and set `for` loops lower to indexed/slot iteration rather than intermediate tuple allocations.
 - **String interpolation folding:** Strips empty parts and folds concatenations left-to-right to preserve uniquely owned buffers for geometric growth.
-- **Declarations for runtime metadata:** `actor`, `durable actor`, and `api` blocks lower to compiler metadata descriptors and dispatch/job functions checked by `mo-core`.
+- **Declarations for runtime metadata:** `actor` and `durable actor` blocks lower to compiler metadata descriptors checked by `mo-core`.
 
 `mo-core` validates every lowered program with its own bidirectional typechecker before codegen, and serializes/parses the lossless `.core` v0.11 S-expression format shared with Lean 4 (`formal/`).
 
@@ -150,21 +150,21 @@ The VM (`mo-vm`) interprets verified bytecode in a per-process frame stack with 
 
 All outside-world effects enter exclusively through capability objects dispatched via `host` instructions (`crates/mo-def/defs/hostops.def`):
 
-- **Zero ambient authority:** `mo-cli` constructs real capabilities solely for the parameters declared on `main` (or wired into an `api` block).
-- **Monotonic attenuation:** `Files.within`, `ReadFiles.within`, `Files.read_only`, `Network.allow_hosts`, `Command.within`, and `Command.allow_programs` only narrow an existing handle.
+- **Zero ambient authority:** `mo-cli` constructs real capabilities solely for the parameters declared on `main`.
+- **Monotonic attenuation:** `Files.within`, `ReadFiles.within`, `Files.read_only`, `Network.allow_hosts`, `HttpServer.allow_bind`, `Command.within`, and `Command.allow_programs` only narrow an existing handle.
 - **Directory containment:** `Files`, `ReadFiles`, `Files.File`, `Sqlite`, and `Command` normalize paths lexically and resolve beneath their root descriptor (`openat2` `RESOLVE_BENEATH` on Linux or component-wise `O_NOFOLLOW` traversal), rejecting `..` escapes and escaping symlinks.
-- **Pure-Rust TLS & crypto:** `Network.connect_secure` uses `rustls` (TLS 1.2+ with `ring` and native/webpki root certificates); `Crypto` primitives (`mo-prim/src/crypto.rs`) use pure-Rust `sha2`, `hmac`, `aes-gcm`, `scrypt`, `subtle`, and `zeroize`; `SecureRandom` uses `getrandom`. Zero OpenSSL linkage.
+- **Pure-Rust TLS & crypto:** `Network.connect_secure` and `HttpServer` TLS use `rustls` (TLS 1.2+ with `ring` and native/webpki root certificates); `Crypto` primitives (`mo-prim/src/crypto.rs`) use pure-Rust `sha2`, `hmac`, `aes-gcm`, `scrypt`, `subtle`, and `zeroize`; `SecureRandom` uses `getrandom`. Zero OpenSSL linkage.
 - **Bundled SQLite:** `Sqlite` and durable service stores use `rusqlite` with `bundled` SQLite, WAL mode, `PRAGMA foreign_keys = ON`, and an authorizer blocking `ATTACH`, `DETACH`, `VACUUM INTO`, extension loading, and disk temp stores.
 - **Child confinement:** `Command` subprocesses and live-upgrade compiler children run without a shell, with scrubbed environments, explicit program/directory allowlists, resource limits, and Linux Landlock + seccomp confinement where supported.
-- **Deterministic fakes:** Every capability implements a matching spec-only in-memory fake (`Console.fake`, `Files.in_memory`, `Clock.fixed`, `Random.seeded`, `SecureRandom.seeded`, `Network.fake`, `Sqlite.fake`/`in_memory`, `Command.fake`, `Simulation`, `Actor.start`, `ApiTest.send`).
+- **Deterministic fakes:** Every capability implements a matching spec-only in-memory fake (`Console.fake`, `Files.in_memory`, `Clock.fixed`, `Random.seeded`, `SecureRandom.seeded`, `Network.fake`, `HttpServer.fake`, `Sqlite.fake`/`in_memory`, `Command.fake`, `Processes.simulated`, `Actor.start`).
 
 ---
 
-## 8. Services, actors, APIs & upgrades (`mo-service`, `mo-upgrade`)
+## 8. Services, actors, web servers & upgrades (`mo-service`, `mo-upgrade`)
 
-- **Declarative `api` servers (`mo-service/src/api_server.rs`):** Multi-worker HTTP/1.1 keep-alive and native `rustls` HTTPS server (`--bind`, `--port`, `--workers`, `--watch`, `--data`, `--tls-cert`, `--tls-key`) with strictly isolated bounded pools (idle keep-alive, SSE streams, and WebSocket sessions via `WsHub`), full RFC 6455 text/binary/fragmented/lifecycle WebSockets, typed `Api.Effect` dispatch (SSE, WebSockets, bounded `Effect.SpawnJob` worker queue), and two-phase quiescent hot-reload. Each request runs in an isolated `mo-vm` process with per-worker SQLite pooling, automatic rollback on handler stops, confined static mounts (`ETag`/`304`), OpenAPI 3.1 + `/docs`, sanitized single-line request logs, and periodic/`every start`/spawned/`arvo_jobs` background job execution.
+- **Pure-Mo HTTP/Web/MCP servers (`lib/http-server.mo`, `lib/web.mo`, `lib/mcp.mo`):** Built directly in Mo on the thin `HttpServer` transport capability and Phase 2 isolated-heap processes (`HttpServer.accept_spawn`), providing HTTP/1.1 keep-alive, `rustls` TLS, streaming bodies, RFC 6455 WebSockets, SSE streams, typed routing, middleware, OpenAPI 3.1 + `/docs` from `Json.schema[T]()`, process-backed pub/sub and job pools, and Streamable HTTP MCP. Run standalone servers with `mo run [--watch]` or pair with `durable actor` state under `mo serve --data DIR`.
 - **In-process `actor`s (`mo-vm/src/simulation.rs` + `mo-service`):** Serialized state machines with private state, periodic timers, and cross-heap message copying via the saved-state codec so caller and actor heaps never share mutable state.
-- **Durable MCP actors (`mo-service`):** Single-writer state machine persisted to SQLite (`service.sqlite`) with snapshots and recovery logs (`docs/design/saved-state.md`). HTTP policy, JSON-RPC validation, wire encoding, and operator-view rendering run in embedded Mo modules (`runtime/*.mo`). Public HTTP exposes only declared actor calls; `--admin-socket PATH` (mode `0600`) exposes the nine read-only operator views (`mo-overview`, `mo-state`, `mo-mailbox`, `mo-timers`, `mo-memory`, `mo-supervisor`, `mo-log`, `mo-export`, `mo-failures`) and three upgrade tools (`mo-upgrade-open`, `mo-upgrade-page`, `mo-upgrade-commit`).
+- **Durable MCP actors & hybrid serving (`mo-service`):** Single-writer state machines persisted to SQLite (`service.sqlite` or `actors/<Name>.sqlite`) with snapshots and recovery logs (`docs/design/saved-state.md`). Programs declaring both `durable actor` and `main` run under `mo serve --data DIR` with graceful HTTP drain and same-port restart on live `mo push`. `--admin-socket PATH` (mode `0600`) exposes the nine read-only operator views (`mo-overview`, `mo-state`, `mo-mailbox`, `mo-timers`, `mo-memory`, `mo-supervisor`, `mo-log`, `mo-export`, `mo-failures`) and three upgrade tools (`mo-upgrade-open`, `mo-upgrade-page`, `mo-upgrade-commit`).
 - **Offline diagnosis & diffs (`mo-upgrade`):**
   - `mo history`, `mo replay` (with `--fix` original-first verdict checking), and `mo query` operate on stopped data folders or verified `.moex` exports (`mo fetch`).
   - `mo rehearse` tests candidate upgrades and typed migrations offline against state exports.

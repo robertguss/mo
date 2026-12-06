@@ -4,8 +4,8 @@ use std::path::Path;
 
 use mo_def::limits::{
     MO_CLI_ARGUMENT_BYTES, MO_CLI_ARGUMENT_SIZE, MO_CLI_ARGUMENTS, MO_DOOR_PLAN_INPUTS,
-    MO_DOOR_PLAN_SEQUENCES, MO_LIMIT_API_WORKERS, MO_LIMIT_API_WORKERS_MAX, MO_LIMIT_CHAOS_RUNS,
-    MO_LIMIT_CHECK_WALL_US, MO_LIMIT_INSTALL_NAME, MO_LIMIT_QUERY_WORK, MO_LIMIT_TEST_JOBS,
+    MO_DOOR_PLAN_SEQUENCES, MO_LIMIT_CHAOS_RUNS, MO_LIMIT_CHECK_WALL_US, MO_LIMIT_INSTALL_NAME,
+    MO_LIMIT_QUERY_WORK, MO_LIMIT_TEST_JOBS,
 };
 use mo_vm::Limits;
 use thiserror::Error;
@@ -135,16 +135,12 @@ pub struct Cli {
     pub jobs: u32,
     pub port: u16,
     pub has_port: bool,
-    pub workers: u32,
-    pub has_workers: bool,
     pub watch: bool,
     pub bind_host: Option<Vec<u8>>,
     pub data: Option<Vec<u8>>,
     pub ready_file: Option<Vec<u8>>,
     pub allow_host: Option<Vec<u8>>,
     pub admin_socket: Option<Vec<u8>>,
-    pub tls_cert: Option<Vec<u8>>,
-    pub tls_key: Option<Vec<u8>>,
     pub push_base: Option<Vec<u8>>,
     pub output: Option<Vec<u8>>,
     pub asset_dir: Option<Vec<u8>>,
@@ -201,7 +197,6 @@ pub struct Cli {
     pub sim_runs: Option<u32>,
     pub sim_duplicates: bool,
     pub sim_crashes: bool,
-    pub inspector: bool,
 }
 
 impl Default for Cli {
@@ -224,16 +219,12 @@ impl Default for Cli {
             jobs: 0,
             port: 0,
             has_port: false,
-            workers: MO_LIMIT_API_WORKERS as u32,
-            has_workers: false,
             watch: false,
             bind_host: None,
             data: None,
             ready_file: None,
             allow_host: None,
             admin_socket: None,
-            tls_cert: None,
-            tls_key: None,
             push_base: None,
             output: None,
             asset_dir: None,
@@ -290,7 +281,6 @@ impl Default for Cli {
             sim_runs: None,
             sim_duplicates: false,
             sim_crashes: false,
-            inspector: false,
         }
     }
 }
@@ -479,23 +469,6 @@ fn parse_port(text: &[u8]) -> Option<u16> {
     Some(value as u16)
 }
 
-fn parse_workers(text: &[u8]) -> Option<u32> {
-    if text.is_empty() {
-        return None;
-    }
-    let mut value = 0u32;
-    for &b in text {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        value = value * 10 + u32::from(b - b'0');
-        if u64::from(value) > MO_LIMIT_API_WORKERS_MAX {
-            return None;
-        }
-    }
-    if value == 0 { None } else { Some(value) }
-}
-
 fn is_valid_ipv4(text: &[u8]) -> bool {
     let mut i = 0usize;
     for part in 0..4 {
@@ -607,11 +580,8 @@ enum FlagId {
     Stdin,
     Update,
     Bind,
-    Workers,
     Watch,
     ReadyFile,
-    TlsCert,
-    TlsKey,
     Tests,
     ConfineChild,
     RlimitChild,
@@ -634,7 +604,6 @@ enum FlagId {
     SimRuns,
     SimDuplicates,
     SimCrashes,
-    Inspector,
     Actor,
     DryRun,
 }
@@ -652,7 +621,6 @@ enum FlagValue {
     Bytes,
     Count,
     Port,
-    Workers,
     Id,
 }
 
@@ -878,7 +846,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         repeated: false,
         value: FlagValue::Text,
         maximum: 0,
-        commands: cmd_mask(&[Command::Run, Command::Serve, Command::Test]),
+        commands: cmd_mask(&[Command::Run, Command::Test]),
     },
     FlagSpec {
         id: FlagId::ToTest,
@@ -933,15 +901,6 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::Text,
         maximum: 0,
         commands: cmd_mask(&[Command::Rewind]),
-    },
-    FlagSpec {
-        id: FlagId::Inspector,
-        name: b"--inspector",
-        prefix: false,
-        repeated: false,
-        value: FlagValue::None,
-        maximum: 0,
-        commands: cmd_mask(&[Command::Serve]),
     },
     FlagSpec {
         id: FlagId::Port,
@@ -1298,44 +1257,17 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         commands: cmd_mask(&[Command::Serve]),
     },
     FlagSpec {
-        id: FlagId::Workers,
-        name: b"--workers",
-        prefix: false,
-        repeated: false,
-        value: FlagValue::Workers,
-        maximum: 0,
-        commands: cmd_mask(&[Command::Serve]),
-    },
-    FlagSpec {
         id: FlagId::Watch,
         name: b"--watch",
         prefix: false,
         repeated: false,
         value: FlagValue::None,
         maximum: 0,
-        commands: cmd_mask(&[Command::Serve]),
+        commands: cmd_mask(&[Command::Run]),
     },
     FlagSpec {
         id: FlagId::ReadyFile,
         name: b"--ready-file",
-        prefix: false,
-        repeated: false,
-        value: FlagValue::Text,
-        maximum: 0,
-        commands: cmd_mask(&[Command::Serve]),
-    },
-    FlagSpec {
-        id: FlagId::TlsCert,
-        name: b"--tls-cert",
-        prefix: false,
-        repeated: false,
-        value: FlagValue::Text,
-        maximum: 0,
-        commands: cmd_mask(&[Command::Serve]),
-    },
-    FlagSpec {
-        id: FlagId::TlsKey,
-        name: b"--tls-key",
         prefix: false,
         repeated: false,
         value: FlagValue::Text,
@@ -1450,22 +1382,8 @@ fn set_flag(
             }
             out.bind_host = op_bytes();
         }
-        FlagId::Workers => {
-            let Some(workers) = parse_workers(op_slice) else {
-                return Err(refuse(
-                    "invalid worker count (expected a decimal integer from 1 to 64)",
-                    Some(arg),
-                    operand,
-                ));
-            };
-            out.workers = workers;
-            out.has_workers = true;
-        }
         FlagId::Watch => out.watch = true,
-        FlagId::Inspector => out.inspector = true,
         FlagId::ReadyFile => out.ready_file = op_bytes(),
-        FlagId::TlsCert => out.tls_cert = op_bytes(),
-        FlagId::TlsKey => out.tls_key = op_bytes(),
         FlagId::Tests => out.emit_tests = true,
         FlagId::Strength => out.strength = op_bytes(),
         FlagId::Context => out.compile_context = op_bytes(),
@@ -1948,13 +1866,6 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             None,
         ));
     }
-    if out.tls_cert.is_some() != out.tls_key.is_some() {
-        return Err(refuse(
-            "give --tls-cert and --tls-key together",
-            Some(command),
-            None,
-        ));
-    }
     if out.recover && (out.artifact.is_some() || out.admin_socket.is_some()) {
         return Err(refuse(
             "--recover reads a data folder, not --export or --admin-socket",
@@ -2166,6 +2077,13 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             Some(b"--sandbox"),
         ));
     }
+    if out.sandbox && out.watch {
+        return Err(refuse(
+            "--watch and --sandbox cannot be combined",
+            Some(b"--watch"),
+            Some(b"--sandbox"),
+        ));
+    }
     if out.sandbox && out.file(0).ends_with(b".bc") {
         return Err(refuse(
             "mo run --sandbox requires a source file, not .bc bytecode",
@@ -2272,7 +2190,7 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
         FlagId::AssetDir => ("DIR", "embed assets for ReadFiles"),
         FlagId::Record => (
             "PATH",
-            "record a .motrace flight trace (directory for serve or test)",
+            "record a .motrace flight trace (file for run, directory for test)",
         ),
         FlagId::ToTest => ("", "emit a zero-I/O regression test for the trace"),
         FlagId::Mcp => ("", "speak JSON-RPC 2.0 MCP over stdin/stdout"),
@@ -2280,10 +2198,6 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
         FlagId::Back => ("N", "move back N VM instruction steps"),
         FlagId::WatchVar => ("VAR", "find the exact step where local VAR last changed"),
         FlagId::Inspect => ("PATH", "inspect a local or nested path (var.field.0)"),
-        FlagId::Inspector => (
-            "",
-            "serve opt-in /__mo living inspector dashboard on api servers",
-        ),
         FlagId::Port => ("N", "TCP port to listen on (0..65535)"),
         FlagId::Data => (
             "DIR",
@@ -2342,24 +2256,12 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
             "",
             "fetch every git dependency again and write mo.lock anew",
         ),
-        FlagId::Bind => (
-            "HOST",
-            "IPv4 bind address for api servers (default 127.0.0.1)",
-        ),
-        FlagId::Workers => (
-            "N",
-            "worker thread count for api servers (1..64, default 8)",
-        ),
-        FlagId::Watch => ("", "reload modified .mo modules automatically"),
+        FlagId::Bind => ("HOST", "IPv4 bind address (default 127.0.0.1)"),
+        FlagId::Watch => ("", "restart automatically when modified .mo files change"),
         FlagId::ReadyFile => (
             "PATH",
             "write server readiness JSON atomically once listening",
         ),
-        FlagId::TlsCert => (
-            "FILE",
-            "serve an api over HTTPS with this PEM certificate chain",
-        ),
-        FlagId::TlsKey => ("FILE", "the PEM private key for --tls-cert"),
         FlagId::Tests => ("", "emit bytecode including test functions"),
         FlagId::ConfineChild => ("", "confine internal compile child process"),
         FlagId::RlimitChild => (
@@ -2423,7 +2325,7 @@ fn command_help_summary(command: Command) -> (&'static str, &'static str) {
         ),
         Command::Serve => (
             "usage: mo serve [FLAGS] [FILE]",
-            "Serve an api HTTP server or persistent service (use --data DIR for files/state).",
+            "Serve a durable actor program (use --data DIR for persisted state).",
         ),
         Command::Fetch => (
             "usage: mo fetch --admin-socket PATH --export state|failure ID --out FILE",

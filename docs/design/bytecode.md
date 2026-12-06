@@ -1055,13 +1055,6 @@ field names and payload types, confines `HttpServer.fake`, `open_fake` and
 process messages or spawn captures, and applies spawn-capture verification to
 the handler closure passed to `HTTP_LISTENER_ACCEPT_SPAWN`.
 
-The reserved nominal choice `%ApiTest.App` has one case, `App`, with four
-function fields named `send`, `run_job`, `routes` and `openapi_json` of arity
-1, 2, 0 and 0. Construction is spec-only. The verifier tracks projected
-methods through moves and duplicates. They may be invoked locally or dropped.
-Returning, storing, passing or capturing a projected method fails verification.
-The handle itself cannot cross spawn, even inside a composite.
-
 At spawn, the verifier traces worker registers back through assignments,
 control flow and direct calls to the captured values. For indirect values
 without a known constructor it checks all matching closure layouts. A worker's

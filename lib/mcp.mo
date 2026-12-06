@@ -34,6 +34,18 @@ fn server[C](name: Text, version: Text) : Server(C)
   Server(name: name, version: version, tools: [])
 end
 
+fn strict_object_schema(sch: Json.Json) : Json.Json
+  case sch
+    Json.Object(entries):
+      if entries.get("type") == Some(Json.String("object"))
+        Json.Object(entries.set("additionalProperties", Json.Boolean(false)))
+      else
+        sch
+      end
+    Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_): sch
+  end
+end
+
 fn tool[C, In, Out, Err](
   srv: Server(C),
   name: Text,
@@ -41,7 +53,7 @@ fn tool[C, In, Out, Err](
   handler: fn(C, In) : Result(Out, Err)
 ) : Server(C)
   where In: Json, Out: Json, Err: Json
-  in_sch = Json.schema[In]()
+  in_sch = strict_object_schema(Json.schema[In]())
   out_sch = Json.schema[Out]()
   spec = ToolSpec(
     name: name,
@@ -149,92 +161,124 @@ fn format_tool_entry(spec: ToolSpec) : Json.Json
 end
 
 fn format_call_result(payload: Json.Json, is_error?: Bool) : Json.Json
-  text_item = Json.Object({"type": Json.String("text"), "text": Json.String(payload.to_text)})
-  var out: Map(Text, Json.Json) = {
-    "content": Json.Array([text_item]),
-    "structuredContent": payload,
-    "isError": Json.Boolean(is_error?)
-  }
-  Json.Object(out)
+  if is_error?
+    text_item = Json.Object({"type": Json.String("text"), "text": Json.String(payload.to_text)})
+    return Json.Object({
+      "content": Json.Array([text_item]),
+      "structuredContent": Json.Object({"error": payload}),
+      "isError": Json.Boolean(true)
+    })
+  end
+  case payload
+    Json.Null:
+      text_item = Json.Object({"type": Json.String("text"), "text": Json.String("ok")})
+      Json.Object({"content": Json.Array([text_item]), "isError": Json.Boolean(false)})
+    Json.Object(_):
+      text_item = Json.Object({"type": Json.String("text"), "text": Json.String(payload.to_text)})
+      Json.Object({
+        "content": Json.Array([text_item]),
+        "structuredContent": payload,
+        "isError": Json.Boolean(false)
+      })
+    Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_):
+      wrapped = Json.Object({"value": payload})
+      text_item = Json.Object({"type": Json.String("text"), "text": Json.String(wrapped.to_text)})
+      Json.Object({
+        "content": Json.Array([text_item]),
+        "structuredContent": wrapped,
+        "isError": Json.Boolean(false)
+      })
+  end
 end
 
 fn find_tool[C](tools: List(ToolEntry(C)), name: Text) : Option(ToolEntry(C))
   tools.find(fn(t) t.spec.name == name end)
 end
 
-fn handle_json[C](srv: Server(C), ctx: C, body_text: Text) : (Int, Text)
+fn handle_json_with_meta[C](srv: Server(C), ctx: C, body_text: Text) : (Int, Text, Bool)
   doc = case Json.parse(body_text)
     Ok(v): v
-    Error(_): return (200, rpc_error(Json.Null, -32700, "Parse error").to_text)
+    Error(_): return (200, rpc_error(Json.Null, -32700, "Parse error").to_text, false)
   end
   obj = case doc
     Json.Object(entries): entries
     Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_): return (
       200,
-      rpc_error(Json.Null, -32600, "Invalid Request").to_text
+      rpc_error(Json.Null, -32600, "Invalid Request").to_text,
+      false
     )
   end
   version_ok = obj.get("jsonrpc") == Some(Json.String("2.0"))
   method = case obj.get("method")
     Some(Json.String(m)): m
-    None | Some(_): return (200, rpc_error(Json.Null, -32600, "Invalid Request").to_text)
+    None | Some(_): return (200, rpc_error(Json.Null, -32600, "Invalid Request").to_text, false)
   end
   if not version_ok
-    return (200, rpc_error(Json.Null, -32600, "Invalid Request").to_text)
+    return (200, rpc_error(Json.Null, -32600, "Invalid Request").to_text, false)
   end
   id_opt = obj.get("id")
   if id_opt is Some(id_val) and not valid_id?(id_val)
-    return (200, rpc_error(Json.Null, -32600, "Invalid Request").to_text)
+    return (200, rpc_error(Json.Null, -32600, "Invalid Request").to_text, false)
   end
   if id_opt == None
     if method == "notifications/initialized" or method.starts_with?("notifications/")
-      return (202, "")
+      return (202, "", false)
     end
-    return (200, rpc_error(Json.Null, -32600, "Invalid Request").to_text)
+    return (200, rpc_error(Json.Null, -32600, "Invalid Request").to_text, false)
   end
   id = id_opt or Json.Null
 
   case method
     "initialize":
       res = Json.Object({
-        "protocolVersion": Json.String("2025-03-26"),
+        "protocolVersion": Json.String("2025-06-18"),
         "capabilities": Json.Object({"tools": Json.Object({})}),
         "serverInfo": Json.Object({
           "name": Json.String(srv.name),
           "version": Json.String(srv.version)
         })
       })
-      (200, rpc_result(id, res).to_text)
-    "ping": (200, rpc_result(id, Json.Object({})).to_text)
+      (200, rpc_result(id, res).to_text, true)
+    "ping": (200, rpc_result(id, Json.Object({})).to_text, false)
     "tools/list":
       list_items = srv.tools.map(fn(t) format_tool_entry(t.spec) end)
-      (200, rpc_result(id, Json.Object({"tools": Json.Array(list_items)})).to_text)
+      (200, rpc_result(id, Json.Object({"tools": Json.Array(list_items)})).to_text, false)
     "tools/call":
       params = case obj.get("params")
         Some(Json.Object(p)): p
-        None | Some(_): return (200, rpc_error(id, -32602, "params must be an object").to_text)
+        None | Some(_): return (
+          200,
+          rpc_error(id, -32602, "params must be an object").to_text,
+          false
+        )
       end
       tool_name = case params.get("name")
         Some(Json.String(n)): n
-        None | Some(_): return (200, rpc_error(id, -32602, "missing tool name").to_text)
+        None | Some(_): return (200, rpc_error(id, -32602, "missing tool name").to_text, false)
       end
       raw_args = case params.get("arguments")
         None: Json.Object({})
         Some(v): v
       end
       case find_tool(srv.tools, tool_name)
-        None: (200, rpc_error(id, -32602, "unknown tool '#{tool_name}'").to_text)
+        None: (200, rpc_error(id, -32602, "unknown tool '#{tool_name}'").to_text, false)
         Some(entry):
           case entry.invoke(ctx, raw_args)
-            Error(msg): (200, rpc_error(id, -32602, msg).to_text)
+            Error(msg): (200, rpc_error(id, -32602, msg).to_text, false)
             Ok((payload, is_err)): (
               200,
-              rpc_result(id, format_call_result(payload, is_err)).to_text
+              rpc_result(id, format_call_result(payload, is_err)).to_text,
+              false
             )
           end
       end
-    _: (200, rpc_error(id, -32601, "Method not found").to_text)
+    _: (200, rpc_error(id, -32601, "Method not found").to_text, false)
   end
+end
+
+fn handle_json[C](srv: Server(C), ctx: C, body_text: Text) : (Int, Text)
+  (status, out_body, _is_init) = handle_json_with_meta(srv, ctx, body_text)
+  (status, out_body)
 end
 
 fn handle[C](srv: Server(C), ctx: C, req: HttpServer.Request) : HttpServer.Response
@@ -252,11 +296,12 @@ fn handle[C](srv: Server(C), ctx: C, req: HttpServer.Request) : HttpServer.Respo
       rpc_error(Json.Null, -32700, "Parse error").to_text.bytes
     )
   end
-  (status, out_body) = handle_json(srv, ctx, body_txt)
+  (status, out_body, is_init) = handle_json_with_meta(srv, ctx, body_txt)
   if status == 202
     return HttpServer.response(202, [], "".bytes)
   end
-  HttpServer.bytes(status, "application/json; charset=utf-8", out_body.bytes)
+  base = HttpServer.bytes(status, "application/json; charset=utf-8", out_body.bytes)
+  if is_init: base.with_header("Mcp-Session-Id", "mcp-session-1") else: base
 end
 
 fn http_handler[C](srv: Server(C)) : fn(C, Web.Context) : HttpServer.Response
@@ -282,7 +327,7 @@ struct CounterState
   total: Int
 end
 
-durable actor CounterActor
+actor CounterActor
   state CounterState = CounterState(total: 0)
   calls bump, read_count
 end
@@ -316,7 +361,7 @@ fn mcp_post(srv: Server(McpTestCtx), ctx: McpTestCtx, body: Text) : Json.Json
   Json.parse(res.body_text or "") or stop "invalid json response"
 end
 
-test "Mcp handles initialize, ping, tools/list, and tools/call over pure, Sqlite, and durable actor"
+test "Mcp handles initialize, ping, tools/list, and tools/call over pure, Sqlite, and actor"
   sql = Sqlite.in_memory()
   db = sql.open("mcp.sqlite") or stop "open"
   _ = db.run("CREATE TABLE notes (title TEXT NOT NULL) STRICT", []) or stop "ddl"

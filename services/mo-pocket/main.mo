@@ -1,8 +1,9 @@
 ## `mo-pocket` — Typed single-binary backend-in-a-box (`PocketBase` in Mo): SQLite user
 ## auth, collection CRUD with ownership rules, OpenAPI 3.1, and `RealtimeHub` SSE events.
 module Main
-use Api
+use HttpServer
 use Json
+use Web
 
 struct ChangeEvent
   seq: Int
@@ -118,27 +119,142 @@ fn trim_event_log(state: HubState, _now: Time) : HubState
   HubState(seq: state.seq, events: kept)
 end
 
-api
-  port 8105
-  cors "*"
-  sqlite db from "pocket.sqlite"
-  actor hub: RealtimeHub
-  auth PocketUser via verify_session
+struct App
+  sqlite: Sqlite
+  hub: RealtimeHub
+end
 
-  post "/auth/register" post_register
-  post "/auth/login" post_login
-  post "/collections/:collection/records" post_create_record
-  get "/collections/:collection/records" get_list_records
-  get "/collections/:collection/records/:id" get_single_record
-  delete "/collections/:collection/records/:id" delete_single_record
-  get "/realtime/:collection" get_realtime_sse
+fn open_db(app: App) : Result(Sqlite.Database, PocketError)
+  app.sqlite.open("pocket.sqlite").map_error(fn(e) PocketDbFailed(message: "#{e}") end)
+end
 
-  status Unauthenticated = 401
-  status ForbiddenAction = 403
-  status RecordMissing(_) = 404
-  status EmailConflict(_) = 409
-  status InvalidCollection(_) = 400
-  status PocketDbFailed(_) = 500
+fn pocket_error_status(err: PocketError) : Int
+  case err
+    Unauthenticated: 401
+    ForbiddenAction: 403
+    RecordMissing(id: _): 404
+    EmailConflict(email: _): 409
+    InvalidCollection(name: _): 400
+    PocketDbFailed(message: _): 500
+  end
+end
+
+fn pocket_error_response(err: PocketError) : HttpServer.Response
+  Web.domain_error(pocket_error_status(err), err)
+end
+
+fn build_router() : Web.Router(App)
+  Web.new[App]().wrap(Web.cors("*")).post_json[App, AuthCredentials, SessionToken, PocketError](
+    "/auth/register",
+    "Register a new user account",
+    fn(app, _wctx, creds)
+      db = try open_db(app)
+      post_register(db, creds)
+    end,
+    pocket_error_response
+  ).post_json[App, AuthCredentials, SessionToken, PocketError](
+    "/auth/login",
+    "Authenticate credentials and issue session token",
+    fn(app, _wctx, creds)
+      db = try open_db(app)
+      post_login(db, creds)
+    end,
+    pocket_error_response
+  ).post_json[App, RecordInput, StoredRecord, PocketError](
+    "/collections/:collection/records",
+    "Create a record in a collection",
+    fn(app, wctx, body)
+      db = try open_db(app)
+      user = try verify_session(wctx.request, db)
+      collection = case Web.path_param(wctx, "collection")
+        Ok(c): c
+        Error(_): ""
+      end
+      post_create_record(user, db, app.hub, collection, body)
+    end,
+    pocket_error_response
+  ).get_json[App, List(StoredRecord), PocketError](
+    "/collections/:collection/records",
+    "List records in a collection",
+    fn(app, wctx)
+      db = try open_db(app)
+      collection = case Web.path_param(wctx, "collection")
+        Ok(c): c
+        Error(_): ""
+      end
+      get_list_records(db, collection)
+    end,
+    pocket_error_response
+  ).get_json[App, StoredRecord, PocketError](
+    "/collections/:collection/records/:id",
+    "Fetch a single record by ID",
+    fn(app, wctx)
+      db = try open_db(app)
+      collection = case Web.path_param(wctx, "collection")
+        Ok(c): c
+        Error(_): ""
+      end
+      id = case Web.path_int(wctx, "id")
+        Ok(n): n
+        Error(_): return Error(RecordMissing(id: 0))
+      end
+      get_single_record(db, collection, id)
+    end,
+    pocket_error_response
+  ).delete(
+    "/collections/:collection/records/:id",
+    fn(app, wctx)
+      db = case open_db(app)
+        Ok(d): d
+        Error(e): return pocket_error_response(e)
+      end
+      user = case verify_session(wctx.request, db)
+        Ok(u): u
+        Error(e): return pocket_error_response(e)
+      end
+      collection = case Web.path_param(wctx, "collection")
+        Ok(c): c
+        Error(e): return Web.param_error_response(e)
+      end
+      id = case Web.path_int(wctx, "id")
+        Ok(n): n
+        Error(e): return Web.param_error_response(e)
+      end
+      case delete_single_record(user, db, app.hub, collection, id)
+        Ok(_): HttpServer.no_content()
+        Error(e): pocket_error_response(e)
+      end
+    end
+  ).get(
+    "/realtime/:collection",
+    fn(app, wctx)
+      collection = case Web.path_param(wctx, "collection")
+        Ok(c): c
+        Error(e): return Web.param_error_response(e)
+      end
+      since = case Web.optional_query_int(wctx, "since")
+        Ok(v): v
+        Error(e): return Web.param_error_response(e)
+      end
+      case get_realtime_sse(app.hub, collection, since)
+        Ok(resp): resp
+        Error(e): pocket_error_response(e)
+      end
+    end
+  ).with_openapi("mo-pocket", "0.1.0")
+end
+
+fn main(http: HttpServer, procs: Processes, sqlite: Sqlite, env: Env, hub: RealtimeHub)
+  host = env.get("MO_BIND") or "127.0.0.1"
+  port = (env.get("MO_PORT") or "8105").to_int or 8105
+  listener = case HttpServer.listen(http, HttpServer.config(host, port))
+    Ok(l): l
+    Error(e): stop "could not listen: #{e}"
+  end
+  case Web.serve(build_router(), App(sqlite: sqlite, hub: hub), listener, procs)
+    Ok(_): Unit
+    Error(e): stop "server error: #{e}"
+  end
 end
 
 fn init_pocket_db(db: Sqlite.Database) : Result(Unit, PocketError)
@@ -170,7 +286,7 @@ fn cell_int(row: List(Sqlite.Value), idx: Int) : Int
   if row.get(idx) is Some(Sqlite.Integer(n)): n else: 0
 end
 
-fn verify_session(req: Api.Request, db: Sqlite.Database) : Result(PocketUser, PocketError)
+fn verify_session(req: HttpServer.Request, db: Sqlite.Database) : Result(PocketUser, PocketError)
   try init_pocket_db(db)
   tok = try req.bearer_token.or_fail(Unauthenticated)
   rows = try db.query("SELECT email, is_admin FROM users WHERE token = ?", [Sqlite.String(tok)])
@@ -294,88 +410,91 @@ end
 
 ## Streams collection change events after `since` as Server-Sent Events (`text/event-stream`).
 fn get_realtime_sse(hub: RealtimeHub, collection: Text, since: Option(Int)) : Result(
-  Api.Response,
+  HttpServer.Response,
   PocketError
 )
   return Error(InvalidCollection(name: collection)) if not valid_collection?(collection)
   events = hub.events_since(collection, since or 0)
-  sse_items = events.map(fn(ev) (Some(ev.action), Json.encode(ev)) end)
-  Ok(Api.sse_response(sse_items))
+  sse_items = events.map(
+    fn(ev) HttpServer.SseEvent(event: Some(ev.action), id: Some("#{ev.seq}"), data: Json.encode(ev)) end
+  )
+  Ok(HttpServer.sse_response(sse_items))
 end
 
 test "auth, ownership ACLs, record CRUD, OpenAPI 3.1, and RealtimeHub SSE feed"
   sqlite = Sqlite.in_memory()
   hub = Actor.start(RealtimeHub)
+  router = build_router()
+  app = App(sqlite: sqlite, hub: hub)
 
-  r_admin = ApiTest.send(
-    Main,
-    Api.post("/auth/register").with_json(AuthCredentials(email: "ada@mo.dev", secret: "pw-admin")),
-    sqlite,
-    hub
+  r_admin = Web.handle(
+    router,
+    app,
+    HttpServer.post("/auth/register").with_json(
+      AuthCredentials(email: "ada@mo.dev", secret: "pw-admin")
+    )
   )
   assert r_admin.status == 200
-  assert Json.decode[SessionToken](r_admin.text) is Ok(admin_tok)
+  assert Json.decode[SessionToken](r_admin.body_text or "") is Ok(admin_tok)
 
-  r_member = ApiTest.send(
-    Main,
-    Api.post("/auth/register").with_json(AuthCredentials(email: "bob@mo.dev", secret: "pw-bob")),
-    sqlite,
-    hub
+  r_member = Web.handle(
+    router,
+    app,
+    HttpServer.post("/auth/register").with_json(
+      AuthCredentials(email: "bob@mo.dev", secret: "pw-bob")
+    )
   )
-  assert Json.decode[SessionToken](r_member.text) is Ok(bob_tok)
+  assert Json.decode[SessionToken](r_member.body_text or "") is Ok(bob_tok)
 
-  dup = ApiTest.send(
-    Main,
-    Api.post("/auth/register").with_json(AuthCredentials(email: "bob@mo.dev", secret: "pw-bob")),
-    sqlite,
-    hub
+  dup = Web.handle(
+    router,
+    app,
+    HttpServer.post("/auth/register").with_json(
+      AuthCredentials(email: "bob@mo.dev", secret: "pw-bob")
+    )
   )
   assert dup.status == 409
 
-  unauth = ApiTest.send(
-    Main,
-    Api.post("/collections/tasks/records").with_json(
+  unauth = Web.handle(
+    router,
+    app,
+    HttpServer.post("/collections/tasks/records").with_json(
       RecordInput(data: Json.Object({"title": Json.String("Ship Mo")}))
-    ),
-    sqlite,
-    hub
+    )
   )
   assert unauth.status == 401
 
-  created = ApiTest.send(
-    Main,
-    Api.post("/collections/tasks/records").with_bearer(admin_tok.token).with_json(
+  created = Web.handle(
+    router,
+    app,
+    HttpServer.post("/collections/tasks/records").with_bearer(admin_tok.token).with_json(
       RecordInput(data: Json.Object({"title": Json.String("Ship Mo")}))
-    ),
-    sqlite,
-    hub
+    )
   )
   assert created.status == 200
-  assert Json.decode[StoredRecord](created.text) is Ok(rec1)
+  assert Json.decode[StoredRecord](created.body_text or "") is Ok(rec1)
   assert rec1.id == 1 and rec1.owner == "ada@mo.dev"
 
-  forbidden_del = ApiTest.send(
-    Main,
-    Api.delete("/collections/tasks/records/1").with_bearer(bob_tok.token),
-    sqlite,
-    hub
+  forbidden_del = Web.handle(
+    router,
+    app,
+    HttpServer.delete("/collections/tasks/records/1").with_bearer(bob_tok.token)
   )
   assert forbidden_del.status == 403
 
-  ok_del = ApiTest.send(
-    Main,
-    Api.delete("/collections/tasks/records/1").with_bearer(admin_tok.token),
-    sqlite,
-    hub
+  ok_del = Web.handle(
+    router,
+    app,
+    HttpServer.delete("/collections/tasks/records/1").with_bearer(admin_tok.token)
   )
   assert ok_del.status == 204
 
-  sse = ApiTest.send(Main, Api.get("/realtime/tasks").with_query("since", "0"), sqlite, hub)
+  sse = Web.handle(router, app, HttpServer.get("/realtime/tasks").with_query("since", "0"))
   assert sse.status == 200
-  assert sse.text.contains?("event: created")
-  assert sse.text.contains?("event: deleted")
+  assert (sse.body_text or "").contains?("event: created")
+  assert (sse.body_text or "").contains?("event: deleted")
 
-  openapi = ApiTest.send(Main, Api.get("/openapi.json"), sqlite, hub)
+  openapi = Web.handle(router, app, HttpServer.get("/openapi.json"))
   assert openapi.status == 200
-  assert openapi.text.contains?("\"/collections/{collection}/records\"")
+  assert (openapi.body_text or "").contains?("\"/collections/{collection}/records\"")
 end

@@ -1,9 +1,10 @@
 ## `mo-gateway` — LLM proxy, prompt cache, SSE streaming server, and exact sub-cent
 ## 128-bit `Decimal` token budgeter powered by an in-process `Budget` `actor` and `Sqlite`.
 module Main
-use Api
 use Http
+use HttpServer
 use Json
+use Web
 
 max_budget_usd = 1000000.0
 
@@ -200,23 +201,84 @@ fn reset_rpm_windows(state: BudgetState, _now: Time) : BudgetState
   BudgetState(keys: next_keys, cache_hits: state.cache_hits)
 end
 
-api
-  port 8103
-  sqlite db from "gateway.sqlite"
-  actor budget: Budget
-  auth ApiClient via authenticate_client
+struct App
+  sqlite: Sqlite
+  budget: Budget
+  net: Network
+end
 
-  post "/admin/keys" post_admin_key
-  post "/v1/chat/completions" post_chat_completions
-  get "/v1/usage" get_client_usage
+fn open_db(app: App) : Result(Sqlite.Database, GatewayError)
+  app.sqlite.open("gateway.sqlite").map_error(fn(e) GatewayDbError(message: "#{e}") end)
+end
 
-  status MissingAuth = 401
-  status InvalidKey = 403
-  status BudgetExceeded(_) = 429
-  status RpmExceeded(_) = 429
-  status InvalidQuota(_) = 400
-  status ProviderFailed(_) = 502
-  status GatewayDbError(_) = 500
+fn gateway_error_status(err: GatewayError) : Int
+  case err
+    MissingAuth: 401
+    InvalidKey: 403
+    BudgetExceeded(remaining_usd: _): 429
+    RpmExceeded(rpm_limit: _): 429
+    InvalidQuota(reason: _): 400
+    ProviderFailed(message: _): 502
+    GatewayDbError(message: _): 500
+  end
+end
+
+fn gateway_error_response(err: GatewayError) : HttpServer.Response
+  Web.domain_error(gateway_error_status(err), err)
+end
+
+fn build_router() : Web.Router(App)
+  Web.new[App]().post_json[App, ProvisionRequest, KeyQuota, GatewayError](
+    "/admin/keys",
+    "Provision an API key with USD budget and RPM caps",
+    fn(app, _wctx, req)
+      db = try open_db(app)
+      post_admin_key(db, app.budget, req)
+    end,
+    gateway_error_response
+  ).post(
+    "/v1/chat/completions",
+    fn(app, wctx)
+      db = case open_db(app)
+        Ok(d): d
+        Error(e): return gateway_error_response(e)
+      end
+      client = case authenticate_client(wctx.request, db)
+        Ok(c): c
+        Error(e): return gateway_error_response(e)
+      end
+      body = case Web.decode_json_body[ChatRequest](wctx.request)
+        Ok(b): b
+        Error(resp): return resp
+      end
+      case post_chat_completions(client, app.budget, db, app.net, body)
+        Ok(resp): resp
+        Error(e): gateway_error_response(e)
+      end
+    end
+  ).get_json[App, GatewayUsage, GatewayError](
+    "/v1/usage",
+    "Inspect remaining USD budget, RPM usage, and cache hits",
+    fn(app, wctx)
+      db = try open_db(app)
+      client = try authenticate_client(wctx.request, db)
+      get_client_usage(client, app.budget)
+    end,
+    gateway_error_response
+  )
+end
+
+fn main(http: HttpServer, procs: Processes, sqlite: Sqlite, net: Network, env: Env, budget: Budget)
+  host = env.get("MO_BIND") or "127.0.0.1"
+  port = (env.get("MO_PORT") or "8103").to_int or 8103
+  listener = case HttpServer.listen(http, HttpServer.config(host, port))
+    Ok(l): l
+    Error(e): stop "could not listen: #{e}"
+  end
+  case Web.serve(build_router(), App(sqlite: sqlite, budget: budget, net: net), listener, procs)
+    Ok(_): Unit
+    Error(e): stop "server error: #{e}"
+  end
 end
 
 fn init_gateway_db(db: Sqlite.Database) : Result(Unit, GatewayError)
@@ -254,7 +316,10 @@ struct CachedReply
   completion_tokens: Int
 end
 
-fn authenticate_client(req: Api.Request, db: Sqlite.Database) : Result(ApiClient, GatewayError)
+fn authenticate_client(req: HttpServer.Request, db: Sqlite.Database) : Result(
+  ApiClient,
+  GatewayError
+)
   try init_gateway_db(db)
   tok = try req.bearer_token.or_fail(MissingAuth)
   rows = try db.query("SELECT key_id FROM api_keys WHERE token = ?", [Sqlite.String(tok)]).map_error(
@@ -293,7 +358,7 @@ fn post_chat_completions(
   db: Sqlite.Database,
   net: Network,
   body: ChatRequest
-) : Result(Api.Response, GatewayError)
+) : Result(HttpServer.Response, GatewayError)
   try init_gateway_db(db)
   _admitted = try budget.admit_request(client.key_id)
   ckey = prompt_cache_key(body.model, body.messages)
@@ -355,9 +420,14 @@ fn post_chat_completions(
 
   if body.stream?
     chunk = Json.encode(chat_resp)
-    Ok(Api.sse_response([(Some("chunk"), chunk), (None, "[DONE]")]))
+    Ok(
+      HttpServer.sse_response([
+        HttpServer.SseEvent(event: Some("chunk"), id: None, data: chunk),
+        HttpServer.SseEvent(event: None, id: None, data: "[DONE]")
+      ])
+    )
   else
-    Ok(Api.json_response(200, chat_resp))
+    Ok(HttpServer.json_status(200, chat_resp))
   end
 end
 
@@ -372,14 +442,15 @@ end
 test "exact sub-cent Decimal accounting, prompt caching, SSE streaming, and 429 budget caps"
   sqlite = Sqlite.in_memory()
   budget = Actor.start(Budget)
+  router = build_router()
+  app_empty = App(sqlite: sqlite, budget: budget, net: Network.fake({}))
 
-  prov = ApiTest.send(
-    Main,
-    Api.post("/admin/keys").with_json(
+  prov = Web.handle(
+    router,
+    app_empty,
+    HttpServer.post("/admin/keys").with_json(
       ProvisionRequest(key_id: "team-alpha", token: "sk-mo-1", limit_usd: 0.0005, rpm_limit: 5)
-    ),
-    sqlite,
-    budget
+    )
   )
   assert prov.status == 200
 
@@ -389,35 +460,31 @@ test "exact sub-cent Decimal accounting, prompt caching, SSE streaming, and 429 
   up_body = "{\"content\":\"Isolated heaps!\",\"prompt_tokens\":100,\"completion_tokens\":10}"
   net = Network.fake(Http.replies([(up_req, Http.reply(200, up_body))]))
 
-  miss_resp = ApiTest.send(
-    Main,
-    Api.post("/v1/chat/completions").with_bearer("sk-mo-1").with_json(
+  miss_resp = Web.handle(
+    router,
+    App(sqlite: sqlite, budget: budget, net: net),
+    HttpServer.post("/v1/chat/completions").with_bearer("sk-mo-1").with_json(
       ChatRequest(model: "claude-sonnet", messages: msgs, stream?: false)
-    ),
-    sqlite,
-    net,
-    budget
+    )
   )
   assert miss_resp.status == 200
-  assert Json.decode[ChatResponse](miss_resp.text) is Ok(first_chat)
+  assert Json.decode[ChatResponse](miss_resp.body_text or "") is Ok(first_chat)
   assert not first_chat.usage.cached? and first_chat.usage.cost_usd == 0.00045
 
-  stream_hit = ApiTest.send(
-    Main,
-    Api.post("/v1/chat/completions").with_bearer("sk-mo-1").with_json(
+  stream_hit = Web.handle(
+    router,
+    app_empty,
+    HttpServer.post("/v1/chat/completions").with_bearer("sk-mo-1").with_json(
       ChatRequest(model: "claude-sonnet", messages: msgs, stream?: true)
-    ),
-    sqlite,
-    Network.fake({}),
-    budget
+    )
   )
   assert stream_hit.status == 200
-  assert stream_hit.header("content-type") == Some("text/event-stream")
-  assert stream_hit.text.contains?("event: chunk")
-  assert stream_hit.text.contains?("data: [DONE]")
+  assert (stream_hit.header("content-type") or "").starts_with?("text/event-stream")
+  assert (stream_hit.body_text or "").contains?("event: chunk")
+  assert (stream_hit.body_text or "").contains?("data: [DONE]")
 
-  usage_resp = ApiTest.send(Main, Api.get("/v1/usage").with_bearer("sk-mo-1"), sqlite, budget)
-  assert Json.decode[GatewayUsage](usage_resp.text) ==
+  usage_resp = Web.handle(router, app_empty, HttpServer.get("/v1/usage").with_bearer("sk-mo-1"))
+  assert Json.decode[GatewayUsage](usage_resp.body_text or "") ==
     Ok(
       GatewayUsage(
         key_id: "team-alpha",

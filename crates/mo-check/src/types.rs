@@ -4,7 +4,7 @@ use mo_def::limits::MO_LIMIT_TYPE_PARAMETERS;
 
 use crate::ids::{ModuleId, NativeSigId, SymRef, TypeId};
 
-pub const CAPABILITY_NAMES: [&str; 28] = [
+pub const CAPABILITY_NAMES: [&str; 27] = [
     "Args",
     "Env",
     "Console",
@@ -20,7 +20,6 @@ pub const CAPABILITY_NAMES: [&str; 28] = [
     "SecureRandom",
     "Files.File",
     "Command.Process",
-    "ApiTest.App",
     "Processes",
     "Pid",
     "Mailbox",

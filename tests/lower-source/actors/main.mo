@@ -1,5 +1,6 @@
 module Main
-use Api
+use HttpServer
+use Web
 
 struct Quota
   used: Int
@@ -41,11 +42,27 @@ fn decay(state: Quota, _now: Time) : Quota
   if state.used > 0: Quota(used: state.used - 1) else: state
 end
 
-api
-  actor lim: Limiter
-  post "/acquire/:cost" post_acquire
-  get "/used" get_used
-  status Denied = 429
+struct App
+  lim: Limiter
+end
+
+fn quota_error_response(err: QuotaError) : HttpServer.Response
+  case err
+    Denied: Web.domain_error(429, err)
+  end
+end
+
+fn build_router() : Web.Router(App)
+  Web.new[App]().post(
+    "/acquire/:cost",
+    fn(app, wctx)
+      cost = case Web.path_int(wctx, "cost")
+        Ok(n): n
+        Error(e): return Web.param_error_response(e)
+      end
+      Web.json_result(post_acquire(app.lim, cost), 200, quota_error_response)
+    end
+  ).get("/used", fn(app, _wctx) HttpServer.json_status(200, get_used(app.lim)) end)
 end
 
 fn post_acquire(lim: Limiter, cost: Int) : Result(Int, QuotaError)
@@ -76,11 +93,13 @@ test "actor handle dot calls and timer advance"
   assert lim.used == 0
 end
 
-test "actor composition with ApiTest.send and Actor.send"
+test "actor composition with Web.handle and Actor.send"
   lim = Actor.start(Limiter)
-  assert ApiTest.send(Main, Api.post("/acquire/4"), lim).status == 200
-  assert ApiTest.send(Main, Api.post("/acquire/2"), lim).status == 429
-  assert ApiTest.send(Main, Api.get("/used"), lim).text == "4"
+  router = build_router()
+  app = App(lim: lim)
+  assert Web.handle(router, app, HttpServer.post("/acquire/4")).status == 200
+  assert Web.handle(router, app, HttpServer.post("/acquire/2")).status == 429
+  assert Web.handle(router, app, HttpServer.get("/used")).body_text == Some("4")
   Actor.crash(lim)
   assert Actor.send(lim, Limiter.used) == Error(ServiceDown)
   Actor.restart(lim)

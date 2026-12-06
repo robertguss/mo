@@ -1,10 +1,10 @@
 use mo_check::{
-    AbilityImplementationKind, CheckedExprId, CheckedExpression, ProofId, ServiceReply,
+    AbilityImplementationKind, CheckedExprId, CheckedExpression, ModuleId, ProofId, ServiceReply,
     SourceAbility,
 };
 use mo_core::{
-    Arm, CoreInteger, CoreNatural, Expr, ExprId, IoOp, ListOp, Lit, MapOp, Prim, ServiceTool,
-    SimOp, Ty, TyId,
+    Arm, CoreInteger, CoreNatural, Expr, ExprId, FnKind, IoOp, ListOp, Lit, MapOp, Param, Prim,
+    ServiceTool, SimOp, Ty, TyId,
 };
 use mo_def::ErrorCode;
 use mo_def::core_ops::{
@@ -19,14 +19,38 @@ use crate::abilities::{
     lower_compare, lower_from_json, lower_json_decode_call, lower_json_schema,
     lower_sqlite_decode_call, lower_to_json,
 };
-use crate::apis::{
-    lower_apitest_mcp_call, lower_apitest_run_job, lower_apitest_send, lower_apitest_start,
-    new_generated_fn,
-};
-use crate::context::{LowerResult, UNSET_EXPR};
+use crate::context::{LowerResult, Lowering, UNSET_EXPR};
 use crate::cps::{BodyLowerer, ContinuationKind};
 use crate::scalar::{lower_error_text, lower_operator, lower_to_text};
 use crate::types::{lower_ctors, lower_customizer_fn, lower_instance, lower_proof};
+
+fn new_generated_fn(
+    p: &mut Lowering<'_>,
+    module: ModuleId,
+    suffix: &str,
+    params: Vec<Param>,
+    ret_ty: TyId,
+) -> LowerResult<usize> {
+    let mod_name = p.module_name(module).to_string();
+    let name = p.concat_text(&mod_name, suffix, "")?;
+    let idx = p.push_instance(
+        module,
+        name.clone(),
+        FnKind::Function,
+        ret_ty,
+        name,
+        p.lower_span(p.span),
+    )?;
+    let const_count = p.program.constants.len() as u32;
+    let digits = p.number_text(u64::from(const_count))?;
+    let pcount = params.len();
+    let inst = &mut p.instances[idx];
+    inst.const_prefix = const_count;
+    inst.fun.const_count = CoreNatural { digits };
+    inst.fun.params = params;
+    inst.meta.body.params = vec![None; pcount];
+    Ok(idx)
+}
 
 pub(crate) fn lower_cps_kind(b: &BodyLowerer<'_, '_>, r: &CheckedExpression) -> SyntaxKind {
     if r.operation != TokenKind::Eof {
@@ -390,40 +414,6 @@ pub(crate) fn lower_cps_application(
     }
 
     if let Some(native) = r.native.as_deref() {
-        if native == "ApiTest.start" || native == "ApiTest.send" || native == "ApiTest.run_job" {
-            let arg_types: Vec<mo_check::TypeId> =
-                r.operands.iter().map(|&op| b.row(op).ty).collect();
-            let api_idx = r.service.map_or(0, |s| s.0 as usize);
-            return if native == "ApiTest.start" {
-                let caller_name = b.meta_name.clone();
-                lower_apitest_start(b.p, api_idx, args, &arg_types, &caller_name)
-            } else if native == "ApiTest.send" {
-                lower_apitest_send(b.p, api_idx, args, &arg_types)
-            } else {
-                lower_apitest_run_job(b.p, api_idx, args, &arg_types)
-            };
-        }
-        if let Some(app_op) = native.strip_prefix("ApiTest.App.") {
-            if app_op == "mcp_call" {
-                return lower_apitest_mcp_call(b.p, args[0], args[1], args[2], args[3]);
-            }
-            let Some(slot) = mo_def::API_TEST_METHODS
-                .iter()
-                .position(|&name| name == app_op)
-            else {
-                return b
-                    .p
-                    .refuse(ErrorCode::LowerUnfinished, "unknown ApiTest.App operation");
-            };
-            let func = crate::apis::app_method(b.p, args[0], slot)?;
-            let call_args = args[1..].to_vec();
-            b.p.charge_alloc(call_args.len(), 8, 8)?;
-            return b.p.alloc_expr(Expr::App {
-                func,
-                args: call_args,
-            });
-        }
-
         if let Some(member) = native.strip_prefix("Actor.") {
             match member {
                 "start" | "start_at" => {
@@ -1510,9 +1500,6 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         ))),
         "Network.recorded_calls_raw" => Some(Prim::Io(IoOp::Nullary(
             CoreIoNullaryOp::NetworkRecordedCalls,
-        ))),
-        "Network.authorize_relay_raw" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::NetworkAuthorizeRelayRaw,
         ))),
         "Connection.send" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::Send))),
         "Connection.receive" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::Receive))),

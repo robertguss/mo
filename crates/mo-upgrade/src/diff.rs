@@ -11,10 +11,10 @@ use mo_base::{
 };
 use mo_bytecode::load as load_bytecode;
 use mo_check::{
-    ApiAuthMode, ApiMethod, CheckedBody, CheckedFuncId, CheckedFunction, CheckedProgram,
-    CheckedSpecKind, FunctionSignature, LibraryMode, LoadOptions, ModuleId, ServiceReply,
-    SourceTypeKind, SymRef, TypeId, check_program, default_embedded_library, default_library_root,
-    find_durable_actor, is_capability_name, load_bundle_with_template, load_program_bytes,
+    CheckedBody, CheckedFuncId, CheckedFunction, CheckedProgram, CheckedSpecKind,
+    FunctionSignature, LibraryMode, LoadOptions, ModuleId, ServiceReply, SourceTypeKind, SymRef,
+    TypeId, check_program, default_embedded_library, default_library_root, find_durable_actor,
+    is_capability_name, load_bundle_with_template, load_program_bytes,
 };
 use mo_codegen::compile_services;
 use mo_core::check_program_services;
@@ -334,14 +334,6 @@ fn collect_program_caps(prog: &CheckedProgram) -> Vec<String> {
             collect_caps_in_type(prog, ty, &mut caps);
         }
     }
-    for api in &prog.apis {
-        if prog.modules.module(api.module).library {
-            continue;
-        }
-        for c in &api.capabilities {
-            caps.insert(c.clone());
-        }
-    }
     caps.into_iter().collect()
 }
 
@@ -604,88 +596,6 @@ fn collect_public_surface(side: &Side, prog: &CheckedProgram) -> Vec<PubItem> {
                 kind: "timer",
                 name: format!("service.timer.{}", tsym.name),
                 sig: format!("every {iv_text}"),
-            });
-        }
-    }
-
-    for api in &prog.apis {
-        let m = prog.modules.module(api.module);
-        if m.library {
-            continue;
-        }
-        if let Some(ref cors) = api.cors {
-            items.push(PubItem {
-                kind: "api_cors",
-                name: "api.cors".to_string(),
-                sig: cors.clone(),
-            });
-        }
-        for ac in &api.actors {
-            let mut sig = String::new();
-            format_type(prog, ac.ty, &mut sig);
-            items.push(PubItem {
-                kind: "api_actor",
-                name: format!("api.actor.{}", ac.name),
-                sig,
-            });
-        }
-        for st in &api.statics {
-            items.push(PubItem {
-                kind: "api_static",
-                name: format!("api.static.{}", st.prefix),
-                sig: st.dir.clone(),
-            });
-        }
-        for job in &api.jobs {
-            let fn_def = prog.function(job.function);
-            let mut sig = String::new();
-            if job.has_schedule {
-                let iv_text = m
-                    .syntax
-                    .tree
-                    .node(job.syntax)
-                    .children
-                    .get(2)
-                    .and_then(|c| *c)
-                    .and_then(|id| slice_source_span(&side.sources, m.syntax.tree.node(id).span))
-                    .unwrap_or("");
-                let _ = write!(sig, "[every {iv_text}] ");
-            }
-            format_function_sig(
-                prog,
-                &prog.signatures.functions[fn_def.signature.index()],
-                &mut sig,
-            );
-            items.push(PubItem {
-                kind: "api_job",
-                name: format!("api.job.{}", job.name),
-                sig,
-            });
-        }
-        for rt in &api.routes {
-            let method = match rt.method {
-                ApiMethod::Get => "GET",
-                ApiMethod::Post => "POST",
-                ApiMethod::Put => "PUT",
-                ApiMethod::Patch => "PATCH",
-                ApiMethod::Delete => "DELETE",
-            };
-            let fn_def = prog.function(rt.function);
-            let mut sig = String::new();
-            match rt.auth_mode {
-                ApiAuthMode::None => {}
-                ApiAuthMode::Required => sig.push_str("[auth] "),
-                ApiAuthMode::Optional => sig.push_str("[auth?] "),
-            }
-            format_function_sig(
-                prog,
-                &prog.signatures.functions[fn_def.signature.index()],
-                &mut sig,
-            );
-            items.push(PubItem {
-                kind: "api_route",
-                name: format!("api.route.{method} {}", rt.path),
-                sig,
             });
         }
     }

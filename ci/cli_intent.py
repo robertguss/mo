@@ -121,7 +121,7 @@ def recovery_checks(binary):
         *((f"Main.service.promise.{n}", "promise") for n in range(1, 8)),
         ("Main.service.recovery", "recovery")], items
     span = items[-2]["span"]
-    assert (span["line"], span["column"], span["end_line"]) == (16, 1, 102), span
+    assert (span["line"], span["column"], span["end_line"]) == (19, 1, 105), span
     tests = "services/task-queue/queue-tests.mo"
     listed = run(binary, ["test", "--list", "--in", "QueueTests", tests], 0).stdout.decode()
     assert "QueueTests.test.1\n" in listed and "service" not in listed, listed
@@ -462,7 +462,6 @@ def diff_command(binary):
 def diff_public_surface(binary):
     source = '''module Main
 expose Reading(..), Status(..), same, initial, Worker
-use Api
 
 struct Reading
   pair: (Int, Text)
@@ -488,44 +487,6 @@ fn show(_state: Unit, _now: Time) : Text
   "reading"
 end
 
-struct User
-  label: Text
-end
-
-enum AccessError
-  Denied
-end
-
-api
-  cors "*"
-  actor worker: Worker
-  static "/assets" from "public"
-  auth User via identify
-  status Denied = 401
-  get "/read" read
-  post "/publish" publish
-  job "refresh" refresh every 1.minute
-end
-
-fn identify(_request: Api.Request) : Result(User, AccessError)
-  Ok(User(label: "guest"))
-end
-
-fn read(user: Option(User), worker: Worker) : Text
-  case user
-    Some(member): "#{member.label} #{worker.show}"
-    None: worker.show
-  end
-end
-
-fn publish(user: User) : Text
-  user.label
-end
-
-fn refresh(_payload: Bytes) : Unit
-  Unit
-end
-
 fn main(console: Console) : Unit
   console.print("ready")
 end
@@ -534,11 +495,6 @@ end
         'Reading(..)': 'Reading',
         'Ready(value: Int, label: Text)': 'Ready(value: Int, label: Text, ready?: Bool)',
         'initial = 7': 'initial = "seven"',
-        '  cors "*"\n': '',
-        'from "public"': 'from "dist"',
-        'get "/read" read': 'put "/read" read',
-        'post "/publish" publish': 'patch "/publish" publish',
-        'every 1.minute': 'every 2.minutes',
         'main(console: Console)': 'main(console: Console, _clock: Clock)',
     }
     with tempfile.TemporaryDirectory(prefix="mo-diff-surface-") as folder:
@@ -556,20 +512,15 @@ end
         assert report["authority"]["capabilities"]["added"] == ["Clock"], report
         public = report["public"]
         expected = {
-            "added": {"api.route.PATCH /publish", "api.route.PUT /read"},
-            "removed": {"api.cors", "api.route.GET /read", "api.route.POST /publish"},
-            "changed": {"Main.Reading", "Main.Status", "Main.initial", "api.job.refresh", "api.static./assets"},
+            "added": set(),
+            "removed": set(),
+            "changed": {"Main.Reading", "Main.Status", "Main.initial"},
         }
         assert {kind: {row["name"] for row in public[kind]} for kind in expected} == expected, public
         changed = {row["name"]: (row["before"], row["after"]) for row in public["changed"]}
         assert changed["Main.Reading"] == ("open struct Reading(pair: (Int, Text))", "opaque struct")
-        assert changed["api.job.refresh"] == ("[every 1.minute] (Bytes) : Unit", "[every 2.minutes] (Bytes) : Unit")
-        assert changed["api.static./assets"] == ("public", "dist")
-        signatures = {row["name"]: row["signature"] for row in public["added"]}
-        assert signatures["api.route.PATCH /publish"].startswith("[auth] "), signatures
-        assert signatures["api.route.PUT /read"].startswith("[auth?] "), signatures
         summary = run(binary, ["diff", *args], 0).stdout.decode()
-        assert "+ capability Clock" in summary and "api.route.GET /read" in summary, summary
+        assert "+ capability Clock" in summary and "Main.Reading" in summary, summary
 
 
 def fix_command(binary):

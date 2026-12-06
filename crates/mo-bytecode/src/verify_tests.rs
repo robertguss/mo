@@ -2070,65 +2070,6 @@ fn collection_cursor_instructions_require_matching_register_types() {
     }
 }
 
-fn app_type(b: &mut BcBuilder, unit: u32) -> (u32, u32) {
-    let send = b.add_fn_type(vec![unit], unit);
-    let job = b.add_fn_type(vec![unit, unit], unit);
-    let query = b.add_fn_type(vec![], unit);
-    let app = b.add_choice(
-        mo_def::API_TEST_APP,
-        &[(
-            "App",
-            vec![
-                (Some("send"), send),
-                (Some("run_job"), job),
-                (Some("routes"), query),
-                (Some("openapi_json"), query),
-            ],
-        )],
-    );
-    b.add_layout(
-        LayoutKind::Case,
-        app,
-        0,
-        NO_INDEX,
-        vec![send, job, query, query],
-    );
-    (app, query)
-}
-
-#[test]
-fn app_methods_can_be_called_but_cannot_escape_through_copies() {
-    let mut b = BcBuilder::new();
-    let unit = b.add_prim(TypeKind::Unit);
-    let (app, query) = app_type(&mut b, unit);
-    let mut code = Vec::new();
-    emit(&mut code, Opcode::Switch, 1, &[0, 3]);
-    emit(&mut code, Opcode::CaseField, 0, &[1, 0, 0, 2]);
-    emit(&mut code, Opcode::Dup, 0, &[2, 1]);
-    emit(&mut code, Opcode::Drop, 0, &[1]);
-    let mut call = code.clone();
-    emit(&mut call, Opcode::CallClosure, 0, &[3, 2]);
-    emit(&mut call, Opcode::Ret, 0, &[3]);
-    b.add_fn(
-        "routes",
-        FunctionKind::Function,
-        false,
-        vec![(app, ParamOwnership::Borrowed)],
-        unit,
-        vec![],
-        vec![app, query, query, unit],
-        call,
-    );
-    b.load_checked().unwrap();
-    b.types[app as usize].cases[0].fields.swap(2, 3);
-    assert_reject(&b, "invalid ApiTest.App method");
-    b.types[app as usize].cases[0].fields.swap(2, 3);
-    emit(&mut code, Opcode::Ret, 0, &[2]);
-    b.functions[0].code = code;
-    b.functions[0].result_type = query;
-    assert_reject(&b, "ApiTest.App method cannot escape");
-}
-
 #[test]
 fn spawn_requires_matching_mailbox_and_pid_and_typed_errors() {
     let mut b = BcBuilder::new();
@@ -2229,10 +2170,11 @@ fn spawn_requires_matching_mailbox_and_pid_and_typed_errors() {
         invoke,
     );
     assert_reject(&b, "unsafe process capture");
-    let (app, query) = app_type(&mut b, unit);
-    let nested_app = b.add_tuple(vec![app, unit]);
+    let listener = b.add_cap(Capability::HttpListener);
+    let query = b.add_fn_type(vec![], unit);
+    let nested_listener = b.add_tuple(vec![listener, unit]);
     let ordinary = b.add_tuple(vec![query, query, query, query]);
-    for (capture, allowed) in [(nested_app, false), (ordinary, true)] {
+    for (capture, allowed) in [(nested_listener, false), (ordinary, true)] {
         b.functions[caller as usize].parameters[2].ty = capture;
         b.functions[caller as usize].register_types[2] = capture;
         b.functions[closure as usize].capture_types[0] = capture;
@@ -2351,41 +2293,6 @@ fn simulated_processes_are_refused_in_production_bytecode() {
         code,
     );
     assert_reject(&b, "spec host in non-spec code");
-}
-
-#[test]
-fn app_make_case_outside_spec_is_rejected_and_scoped_closures_do_not_taint_spawn() {
-    let mut b = BcBuilder::new();
-    let unit = b.add_prim(TypeKind::Unit);
-    let int = b.add_prim(TypeKind::Int);
-    let zero_const = b.add_const(int, ConstantValue::Immediate64([0; 8]));
-    let (app, query) = app_type(&mut b, unit);
-    let send_ty = b.types[app as usize].cases[0].fields[0].ty;
-    let job_ty = b.types[app as usize].cases[0].fields[1].ty;
-    let mut forge = Vec::new();
-    emit(&mut forge, Opcode::MakeCase, 4, &[4, app, 0, 0, 1, 2, 3]);
-    emit(&mut forge, Opcode::Drop, 0, &[4]);
-    emit(&mut forge, Opcode::Const, 0, &[5, zero_const]);
-    emit(&mut forge, Opcode::Ret, 0, &[5]);
-    let forge_fn = b.add_fn(
-        "forge",
-        FunctionKind::Function,
-        false,
-        vec![
-            (send_ty, ParamOwnership::Owned),
-            (job_ty, ParamOwnership::Owned),
-            (query, ParamOwnership::Owned),
-            (query, ParamOwnership::Owned),
-        ],
-        int,
-        vec![],
-        vec![send_ty, job_ty, query, query, app, int],
-        forge,
-    );
-    assert_reject(&b, "ApiTest.App construction outside spec code");
-    b.functions[forge_fn as usize].kind = FunctionKind::Promise;
-    b.functions[forge_fn as usize].spec_code = true;
-    b.load_checked().unwrap();
 }
 
 #[test]

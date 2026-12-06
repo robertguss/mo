@@ -192,7 +192,6 @@
     X(COMMAND_PROCESS_KILL_RAW, "commandProcessKillRaw") X(COMMAND_PROCESS_WAIT_RAW, "commandProcessWaitRaw") \
     X(COMMAND_PROCESS_POLL_RAW, "commandProcessPollRaw") \
     X(SQLITE_EXEC_BATCH, "sqliteExecBatch") \
-    X(NETWORK_AUTHORIZE_RELAY_RAW, "networkAuthorizeRelayRaw") \
     X(PROCESSES_MAX_CHILDREN, "processesMaxChildren") \
     X(PROCESSES_DEMONITOR, "processesDemonitor") \
     X(PROCESSES_LINK, "processesLink") \

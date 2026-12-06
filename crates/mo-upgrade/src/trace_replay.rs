@@ -637,88 +637,6 @@ fn generate_main_test(trace: &TraceFile, image: &Image, main_fn: u32) -> Result<
     Ok(out)
 }
 
-fn wire_cap_kinds(image: &Image, wire_fn: u32) -> Result<Vec<Capability>, String> {
-    let file = image.file();
-    let mut kinds = Vec::new();
-    for p in file.functions[wire_fn as usize].parameters.iter().skip(4) {
-        let ty = file.types.get(p.ty);
-        if ty.kind != TypeKind::Capability {
-            return Err("api wire takes a non-capability parameter".to_string());
-        }
-        let Some(cap) = ty.capability else {
-            return Err("api wire takes an unknown capability".to_string());
-        };
-        kinds.push(cap);
-    }
-    Ok(kinds)
-}
-
-fn generate_api_test(
-    trace: &TraceFile,
-    image: &Image,
-    wire_fn: u32,
-    req: &RecordedHttpRequest,
-) -> Result<String, String> {
-    let kinds = wire_cap_kinds(image, wire_fn)?;
-    let script = analyze_events(trace);
-    let mut exprs = Vec::with_capacity(kinds.len());
-    for kind in &kinds {
-        let Some(expr) = cap_expr(*kind, trace, &script) else {
-            return Err(format!(
-                "cannot synthesize a fake for capability {}",
-                kind.name()
-            ));
-        };
-        exprs.push(expr);
-    }
-    let mut req_expr = format!(
-        "Api.request({}, {})",
-        mo_text_literal(&req.method),
-        mo_text_literal(&req.target)
-    );
-    for (k, v) in &req.headers {
-        if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("content-length") {
-            continue;
-        }
-        req_expr = format!(
-            "{req_expr}.with_header({}, {})",
-            mo_text_literal(k),
-            mo_text_literal(v)
-        );
-    }
-    if !req.body.is_empty()
-        && let Ok(text) = std::str::from_utf8(&req.body)
-    {
-        req_expr = format!("{req_expr}.with_text({})", mo_text_literal(text));
-    }
-    let stem = Path::new(&trace.entry_source)
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "trace".to_string());
-    let test_name = format!("replay api {stem}");
-    let mod0 = image.file().string(image.file().modules[0].name);
-    let caps_joined = if exprs.is_empty() {
-        String::new()
-    } else {
-        format!(", {}", exprs.join(", "))
-    };
-    let mut out = String::new();
-    out.push_str(&format!("test \"{test_name}\"\n"));
-    out.push_str(&format!(
-        "  response = ApiTest.send({mod0}, {req_expr}{caps_joined})\n"
-    ));
-    match &trace.outcome {
-        TraceOutcome::HttpResponse { status, .. } => {
-            out.push_str(&format!("  assert response.status == {status}\n"));
-        }
-        _ => {
-            out.push_str("  assert response.status < 500\n");
-        }
-    }
-    out.push_str("end\n");
-    Ok(out)
-}
-
 fn generate_recorded_test(trace: &TraceFile, image: &Image) -> Result<String, String> {
     let file = image.file();
     let function = file
@@ -1023,17 +941,9 @@ fn run_to_test(
             };
             generate_main_test(trace, &image, main_fn)
         }
-        TraceKind::ApiRequest => {
-            let Some(wire_fn) = find_wire_entry(&image) else {
-                let _ = writeln!(errors, "mo replay: the entry module declares no api block");
-                return 1;
-            };
-            let Some(req) = trace.http_request.clone() else {
-                let _ = writeln!(errors, "mo replay: api trace holds no request");
-                return 1;
-            };
-            generate_api_test(trace, &image, wire_fn, &req)
-        }
+        TraceKind::ApiRequest => Err(
+            "legacy api request traces cannot synthesize tests after api DSL removal".to_string(),
+        ),
     };
     let block = match block {
         Ok(b) => b,

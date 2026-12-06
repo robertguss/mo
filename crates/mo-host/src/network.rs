@@ -622,19 +622,6 @@ fn is_host_allowed(allowed: &Option<Vec<TargetRule>>, host: &str, port: u16) -> 
         .any(|r| r.host == lower && (r.port == 0 || r.port == port))
 }
 
-pub(crate) fn authorize_relay_directive(cap_val: &Value, directive: &str) -> bool {
-    let Some((_, target)) = crate::relay::parse_relay_target(directive) else {
-        return false;
-    };
-    let net = crate::downcast_cap::<NetworkCap>(cap_val, "Network capability");
-    let allowed = match net {
-        NetworkCap::Real { allowed, .. }
-        | NetworkCap::Fake { allowed, .. }
-        | NetworkCap::FakeScripted { allowed, .. } => allowed,
-    };
-    is_host_allowed(allowed, &target.host, target.port)
-}
-
 fn is_loopback_host(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1")
 }

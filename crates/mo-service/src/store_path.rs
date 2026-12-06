@@ -78,7 +78,9 @@ fn module_name_from_syntax(p: &mo_syntax::ModuleSyntax) -> String {
     parts.join(".")
 }
 
-fn inspect_bundle_actor_records(bundle_bytes: &[u8]) -> Option<(bool, Vec<(String, String)>)> {
+pub(crate) fn inspect_bundle_actor_records(
+    bundle_bytes: &[u8],
+) -> Option<(bool, Vec<(String, String)>)> {
     let parsed = read_bundle(bundle_bytes)?;
     if parsed
         .files
@@ -102,15 +104,15 @@ fn inspect_bundle_actor_records(bundle_bytes: &[u8]) -> Option<(bool, Vec<(Strin
         };
         let set = load_bundle_with_library(&mut sources, &opts, &mut DiagBag::new())?;
         let mut actors = Vec::new();
-        let mut entry_has_api = false;
+        let mut entry_has_main = false;
         for (i, m) in set.modules.iter().enumerate().filter(|(_, m)| !m.library) {
-            let api = inspect_actor_syntax(&m.syntax, &m.name, &mut actors);
-            entry_has_api |= i == 0 && api;
+            let has_main = inspect_actor_syntax(&m.syntax, &m.name, &mut actors);
+            entry_has_main |= i == 0 && has_main;
         }
-        return Some((entry_has_api, actors));
+        return Some((entry_has_main, actors));
     }
     let mut actors = Vec::new();
-    let mut entry_has_api = false;
+    let mut entry_has_main = false;
     for f in &parsed.files {
         if f.path == "mo.lock" || f.path.ends_with("/mo.lock") {
             continue;
@@ -123,10 +125,10 @@ fn inspect_bundle_actor_records(bundle_bytes: &[u8]) -> Option<(bool, Vec<(Strin
         let Some(p) = parse_module(&sources, fid, &mut diags) else {
             continue;
         };
-        let api = inspect_actor_syntax(&p, &module_name_from_syntax(&p), &mut actors);
-        entry_has_api |= f.path == parsed.entry && api;
+        let has_main = inspect_actor_syntax(&p, &module_name_from_syntax(&p), &mut actors);
+        entry_has_main |= f.path == parsed.entry && has_main;
     }
-    Some((entry_has_api, actors))
+    Some((entry_has_main, actors))
 }
 
 fn inspect_actor_syntax(
@@ -138,11 +140,14 @@ fn inspect_actor_syntax(
     let Some(items) = root.children.get(1).copied().flatten() else {
         return false;
     };
-    let mut api = false;
+    let mut has_main = false;
     for &item in p.tree.node(items).children.iter().flatten() {
         let node = p.tree.node(item);
-        if node.kind == SyntaxKind::Api {
-            api = true;
+        if node.kind == SyntaxKind::Fn
+            && let Some(name) = node.children.first().copied().flatten()
+            && p.tree.node_text(name) == Some(b"main")
+        {
+            has_main = true;
         } else if node.kind == SyntaxKind::Actor
             && node.children.get(2).copied().flatten().is_some()
             && let Some(name) = node.children.first().copied().flatten()
@@ -152,14 +157,14 @@ fn inspect_actor_syntax(
             actors.push((module.to_string(), name.to_string()));
         }
     }
-    api
+    has_main
 }
 
 #[must_use]
 pub fn inspect_bundle_actors(bundle_bytes: &[u8]) -> Option<(bool, Vec<String>)> {
-    let (entry_has_api, pairs) = inspect_bundle_actor_records(bundle_bytes)?;
+    let (entry_has_main, pairs) = inspect_bundle_actor_records(bundle_bytes)?;
     Some((
-        entry_has_api,
+        entry_has_main,
         pairs.into_iter().map(|(_, name)| name).collect(),
     ))
 }
@@ -380,7 +385,7 @@ pub fn discover_durable_actor_stores(
     let mut out = Vec::with_capacity(usize::from(has_service) + actor_files.len());
     if has_service {
         out.push((
-            read_store_actor_name(&service_sqlite, false)?,
+            read_store_actor_name(&service_sqlite, true)?,
             service_sqlite,
         ));
     }
