@@ -32,12 +32,20 @@ pub(crate) struct FakeFsState {
     locks: HashMap<String, FakeFileLock>,
     next_handle_id: u64,
     next_temp_id: u64,
-    budget: HeapBudget,
-    charged_meta: usize,
+    allocations: Vec<(HeapBudget, usize)>,
+}
+
+fn entry_cost(live: Option<&Rc<Vec<u8>>>, durable: Option<&Rc<Vec<u8>>>, key_len: usize) -> usize {
+    match (live, durable) {
+        (None, None) => 0,
+        (Some(a), None) | (None, Some(a)) => META_ENTRY_OVERHEAD + key_len + a.len(),
+        (Some(a), Some(b)) if Rc::ptr_eq(a, b) => META_ENTRY_OVERHEAD + key_len + a.len(),
+        (Some(a), Some(b)) => 2 * META_ENTRY_OVERHEAD + key_len + a.len() + b.len(),
+    }
 }
 
 impl FakeFsState {
-    fn new(budget: HeapBudget) -> Self {
+    fn new(_budget: HeapBudget) -> Self {
         Self {
             files: HashMap::new(),
             folders: HashSet::new(),
@@ -47,8 +55,7 @@ impl FakeFsState {
             locks: HashMap::new(),
             next_handle_id: 1,
             next_temp_id: 1,
-            budget,
-            charged_meta: 0,
+            allocations: Vec::new(),
         }
     }
 
@@ -115,51 +122,135 @@ impl FakeFsState {
         }
     }
 
-    fn charge_meta(&mut self, bytes: usize) -> Result<(), HostError> {
-        self.budget.charge(bytes)?;
-        self.charged_meta = self.charged_meta.saturating_add(bytes);
+    fn charge_meta(&mut self, budget: &HeapBudget, bytes: usize) -> Result<(), HostError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        budget.charge(bytes)?;
+        if let Some((_, amount)) = self
+            .allocations
+            .iter_mut()
+            .find(|(b, _)| b.same_budget(budget))
+        {
+            *amount = amount.saturating_add(bytes);
+        } else {
+            self.allocations.push((budget.clone(), bytes));
+        }
         Ok(())
     }
 
-    fn release_meta(&mut self, bytes: usize) {
-        let n = bytes.min(self.charged_meta);
-        self.budget.release(n);
-        self.charged_meta -= n;
+    fn release_meta(&mut self, preferred: &HeapBudget, mut bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        if let Some(pos) = self
+            .allocations
+            .iter()
+            .position(|(b, _)| b.same_budget(preferred))
+        {
+            let take = bytes.min(self.allocations[pos].1);
+            if take > 0 {
+                self.allocations[pos].0.release(take);
+                self.allocations[pos].1 -= take;
+                bytes -= take;
+            }
+            if self.allocations[pos].1 == 0 {
+                self.allocations.swap_remove(pos);
+            }
+        }
+        while bytes > 0 {
+            let Some((b, held)) = self.allocations.last_mut() else {
+                break;
+            };
+            let take = bytes.min(*held);
+            b.release(take);
+            *held -= take;
+            bytes -= take;
+            if *held == 0 {
+                self.allocations.pop();
+            }
+        }
     }
 
-    fn set_file(&mut self, key: String, data: Rc<Vec<u8>>) -> Result<(), HostError> {
-        let new_bytes = data.len();
-        if let Some(prev) = self.files.get(&key) {
-            let old_bytes = prev.len();
-            if new_bytes > old_bytes {
-                self.charge_meta(new_bytes - old_bytes)?;
-            } else {
-                self.release_meta(old_bytes - new_bytes);
-            }
+    fn adjust_meta(
+        &mut self,
+        budget: &HeapBudget,
+        before: usize,
+        after: usize,
+    ) -> Result<(), HostError> {
+        if after > before {
+            self.charge_meta(budget, after - before)
         } else {
-            self.charge_meta(META_ENTRY_OVERHEAD + key.len() + new_bytes)?;
+            self.release_meta(budget, before - after);
+            Ok(())
         }
+    }
+
+    fn set_file(
+        &mut self,
+        budget: &HeapBudget,
+        key: String,
+        data: Rc<Vec<u8>>,
+    ) -> Result<(), HostError> {
+        let before = entry_cost(
+            self.files.get(&key),
+            self.durable_files.get(&key),
+            key.len(),
+        );
+        let after = entry_cost(Some(&data), self.durable_files.get(&key), key.len());
+        self.adjust_meta(budget, before, after)?;
         self.files.insert(key, data);
         Ok(())
     }
 
-    fn remove_file(&mut self, key: &str) -> bool {
-        if let Some(prev) = self.files.remove(key) {
-            self.release_meta(META_ENTRY_OVERHEAD + key.len() + prev.len());
+    fn remove_file(&mut self, budget: &HeapBudget, key: &str) -> bool {
+        if self.files.contains_key(key) {
+            let before = entry_cost(self.files.get(key), self.durable_files.get(key), key.len());
+            let after = entry_cost(None, self.durable_files.get(key), key.len());
+            self.files.remove(key);
+            let _ = self.adjust_meta(budget, before, after);
             true
         } else {
             false
         }
     }
 
+    fn rename_file(
+        &mut self,
+        budget: &HeapBudget,
+        from_key: &str,
+        to_key: String,
+        data: Rc<Vec<u8>>,
+    ) -> Result<(), HostError> {
+        let before = entry_cost(
+            self.files.get(from_key),
+            self.durable_files.get(from_key),
+            from_key.len(),
+        ) + entry_cost(
+            self.files.get(&to_key),
+            self.durable_files.get(&to_key),
+            to_key.len(),
+        );
+        let after = entry_cost(None, self.durable_files.get(from_key), from_key.len())
+            + entry_cost(Some(&data), self.durable_files.get(&to_key), to_key.len());
+        self.adjust_meta(budget, before, after)?;
+        self.files.remove(from_key);
+        self.files.insert(to_key, data);
+        Ok(())
+    }
+
     fn mark_dirty(&mut self, path: &str) {
         self.dirty_files.insert(path.to_string());
     }
 
-    fn sync_file(&mut self, path: &str) {
-        match self.files.get(path) {
+    fn sync_file(&mut self, budget: &HeapBudget, path: &str) -> Result<(), HostError> {
+        let live = self.files.get(path).cloned();
+        let before = entry_cost(live.as_ref(), self.durable_files.get(path), path.len());
+        let after = entry_cost(live.as_ref(), live.as_ref(), path.len());
+        self.adjust_meta(budget, before, after)?;
+        match live {
             Some(val) => {
-                self.durable_files.insert(path.to_string(), val.clone());
+                self.durable_files.insert(path.to_string(), val);
             }
             None => {
                 self.durable_files.remove(path);
@@ -171,6 +262,7 @@ impl FakeFsState {
             self.durable_folders.insert(p);
         }
         self.dirty_files.remove(path);
+        Ok(())
     }
 
     fn folder_exists(&self, path: &str) -> bool {
@@ -200,9 +292,10 @@ impl FakeFsState {
 
 impl Drop for FakeFsState {
     fn drop(&mut self) {
-        if self.charged_meta != 0 {
-            self.budget.release(self.charged_meta);
-            self.charged_meta = 0;
+        for (budget, amount) in self.allocations.drain(..) {
+            if amount != 0 {
+                budget.release(amount);
+            }
         }
     }
 }
@@ -294,7 +387,7 @@ pub(crate) fn files_in_memory_with_folders(
         collect_prefixes(folder, true, &mut prefixes);
         for p in prefixes {
             if state.folders.insert(p.clone()) {
-                state.charge_meta(META_ENTRY_OVERHEAD + p.len())?;
+                state.charge_meta(heap.budget(), META_ENTRY_OVERHEAD + p.len())?;
             }
         }
     }
@@ -303,11 +396,11 @@ pub(crate) fn files_in_memory_with_folders(
         collect_prefixes(path, false, &mut prefixes);
         for p in prefixes {
             if state.folders.insert(p.clone()) {
-                state.charge_meta(META_ENTRY_OVERHEAD + p.len())?;
+                state.charge_meta(heap.budget(), META_ENTRY_OVERHEAD + p.len())?;
             }
         }
         let val = Rc::new(bytes.clone());
-        state.set_file(path.clone(), Rc::clone(&val))?;
+        state.set_file(heap.budget(), path.clone(), Rc::clone(&val))?;
         state.durable_files.insert(path.clone(), val);
     }
     state.durable_folders = state.folders.iter().cloned().collect();
@@ -358,7 +451,7 @@ pub(crate) fn files_in_memory(
 
     let mut fs = FakeFsState::new(heap.budget().clone());
     for folder in folders {
-        fs.charge_meta(META_ENTRY_OVERHEAD + folder.len())?;
+        fs.charge_meta(heap.budget(), META_ENTRY_OVERHEAD + folder.len())?;
         fs.folders.insert(folder);
     }
     for (k, v) in map.iter() {
@@ -368,7 +461,7 @@ pub(crate) fn files_in_memory(
         } else {
             v.as_text().as_bytes().to_vec()
         });
-        fs.set_file(key.clone(), Rc::clone(&raw_bytes))?;
+        fs.set_file(heap.budget(), key.clone(), Rc::clone(&raw_bytes))?;
         fs.durable_files.insert(key, raw_bytes);
     }
     fs.durable_folders = fs.folders.iter().cloned().collect();
@@ -538,7 +631,7 @@ pub(crate) fn call_fake_folder(
             {
                 let mut fs = folder.fs.borrow_mut();
                 if extra_meta != 0 {
-                    fs.charge_meta(extra_meta)?;
+                    fs.charge_meta(heap.budget(), extra_meta)?;
                 }
                 for p in to_add {
                     fs.folders.insert(p);
@@ -578,7 +671,7 @@ pub(crate) fn call_fake_folder(
             if create_empty {
                 let mut fs = folder.fs.borrow_mut();
                 if !fs.files.contains_key(&full_path) {
-                    fs.set_file(full_path.clone(), Rc::new(Vec::new()))?;
+                    fs.set_file(heap.budget(), full_path.clone(), Rc::new(Vec::new()))?;
                     fs.mark_dirty(&full_path);
                 }
             }
@@ -647,7 +740,7 @@ pub(crate) fn call_fake_folder(
             let ok_val = make_file_ok(heap, types, result_ty, Value::Unit)?;
             {
                 let mut fs = folder.fs.borrow_mut();
-                fs.set_file(full_path.clone(), stored)?;
+                fs.set_file(heap.budget(), full_path.clone(), stored)?;
                 fs.mark_dirty(&full_path);
             }
             Ok(ok_val)
@@ -659,7 +752,7 @@ pub(crate) fn call_fake_folder(
             let ok_val = make_file_ok(heap, types, result_ty, Value::Unit)?;
             {
                 let mut fs = folder.fs.borrow_mut();
-                if fs.remove_file(&full_path) {
+                if fs.remove_file(heap.budget(), &full_path) {
                     fs.mark_dirty(&full_path);
                 }
             }
@@ -824,8 +917,7 @@ fn fake_rename(
     let ok_val = make_file_ok(heap, types, result_ty, Value::Unit)?;
     {
         let mut fs = folder.fs.borrow_mut();
-        fs.set_file(to_path.clone(), kept_val)?;
-        fs.remove_file(&from_path);
+        fs.rename_file(heap.budget(), &from_path, to_path.clone(), kept_val)?;
         fs.mark_dirty(&from_path);
         fs.mark_dirty(&to_path);
     }
@@ -881,7 +973,7 @@ pub(crate) fn call_fake_file(
                     FileProblem::not_allowed(false),
                 );
             }
-            file.fs.borrow_mut().sync_file(&file.key);
+            file.fs.borrow_mut().sync_file(heap.budget(), &file.key)?;
             make_file_ok(heap, types, result_ty, Value::Unit)
         }
         HostOpId::FilesReadAt => {
@@ -985,7 +1077,7 @@ pub(crate) fn call_fake_file(
             let ok_val = make_file_ok(heap, types, result_ty, Value::Unit)?;
             {
                 let mut fs = file.fs.borrow_mut();
-                fs.set_file(file.key.clone(), updated)?;
+                fs.set_file(heap.budget(), file.key.clone(), updated)?;
                 fs.mark_dirty(&file.key);
             }
             Ok(ok_val)
@@ -1037,7 +1129,7 @@ pub(crate) fn call_fake_file(
             let ok_val = make_file_ok(heap, types, result_ty, Value::Unit)?;
             {
                 let mut fs = file.fs.borrow_mut();
-                fs.set_file(file.key.clone(), updated)?;
+                fs.set_file(heap.budget(), file.key.clone(), updated)?;
                 fs.mark_dirty(&file.key);
             }
             Ok(ok_val)
@@ -1159,13 +1251,13 @@ pub(crate) fn files_crash(
     }
     for f in &folder_keys {
         if state.folders.insert(f.clone()) {
-            state.charge_meta(META_ENTRY_OVERHEAD + f.len())?;
+            state.charge_meta(heap.budget(), META_ENTRY_OVERHEAD + f.len())?;
         }
     }
     state.durable_folders = state.folders.iter().cloned().collect();
     for (key, bytes) in out_files {
         let val = Rc::new(bytes);
-        state.set_file(key.clone(), Rc::clone(&val))?;
+        state.set_file(heap.budget(), key.clone(), Rc::clone(&val))?;
         state.durable_files.insert(key, val);
     }
     let cap = crate::FolderCap::Fake(FakeFolderCap {
@@ -1217,12 +1309,12 @@ fn fake_remove_tree(
     }
     let result = make_file_ok(heap, types, result_ty, Value::Unit)?;
     for file in files {
-        fs.remove_file(&file);
+        fs.remove_file(heap.budget(), &file);
         fs.mark_dirty(&file);
     }
     for dir in directories {
         fs.folders.remove(&dir);
-        fs.release_meta(META_ENTRY_OVERHEAD + dir.len());
+        fs.release_meta(heap.budget(), META_ENTRY_OVERHEAD + dir.len());
     }
     Ok(result)
 }
@@ -1265,7 +1357,7 @@ fn fake_temp_folder(
         }
         let payload = heap.alloc_text(name)?;
         let result = make_file_ok(heap, types, result_ty, payload)?;
-        fs.charge_meta(META_ENTRY_OVERHEAD + path.len())?;
+        fs.charge_meta(heap.budget(), META_ENTRY_OVERHEAD + path.len())?;
         fs.folders.insert(path);
         return Ok(result);
     }

@@ -60,6 +60,10 @@ impl HeapBudget {
         }
     }
 
+    pub fn same_budget(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     pub fn used(&self) -> usize {
         self.inner.used.load(Ordering::Relaxed)
     }

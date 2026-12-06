@@ -1,11 +1,12 @@
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 use mo_bytecode::types::TypeTable;
 use mo_def::HostOpId;
-use mo_def::limits::MO_LIMIT_PROCESS_IO_WORKERS;
-use mo_heap::saved::{decode_value, encode_value};
+use mo_def::limits::{MO_LIMIT_PROCESS_IO_WORKERS, MO_LIMIT_SAVED_BYTES};
+use mo_heap::saved::{SavedError, decode_message, encode_message};
 use mo_heap::{Heap, Value};
 
 use crate::network::{
@@ -14,7 +15,17 @@ use crate::network::{
 };
 use crate::{HostContext, HostError, WorkerCapability, WorkerHost};
 
-type Job = Box<dyn FnOnce() + Send + 'static>;
+const IO_TRANSFER_BYTES: usize = (MO_LIMIT_SAVED_BYTES as usize) + 65536;
+
+type Job = Box<dyn FnOnce(bool) + Send + 'static>;
+
+struct InFlightGuard<'a>(&'a AtomicUsize);
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 pub struct IoPool {
     sender: Option<mpsc::Sender<Job>>,
@@ -44,7 +55,7 @@ impl IoPool {
         }
     }
 
-    pub fn submit<F>(&mut self, job: F)
+    pub fn submit<F>(&mut self, job: F) -> Result<(), F>
     where
         F: FnOnce() + Send + 'static,
     {
@@ -63,8 +74,8 @@ impl IoPool {
                         };
                         match next {
                             Ok(task) => {
-                                task();
-                                in_flight.fetch_sub(1, Ordering::AcqRel);
+                                let _guard = InFlightGuard(&in_flight);
+                                let _ = catch_unwind(AssertUnwindSafe(|| task(false)));
                             }
                             Err(_) => break,
                         }
@@ -74,11 +85,37 @@ impl IoPool {
                 self.workers.push(handle);
             }
         }
-        if let Some(tx) = &self.sender
-            && tx.send(Box::new(job)).is_err()
-        {
+        if self.workers.is_empty() {
             self.in_flight.fetch_sub(1, Ordering::AcqRel);
+            return Err(job);
         }
+        let holder = Arc::new(Mutex::new(Some(job)));
+        let worker_holder = Arc::clone(&holder);
+        let wrapped: Job = Box::new(move |_aborted| {
+            if let Some(f) = worker_holder
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                f();
+            }
+        });
+        if let Some(tx) = &self.sender
+            && tx.send(wrapped).is_ok()
+        {
+            return Ok(());
+        }
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+        #[expect(
+            clippy::expect_used,
+            reason = "job was not sent to any worker when send failed"
+        )]
+        let recovered = holder
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .expect("unsent job still present");
+        Err(recovered)
     }
 }
 
@@ -91,9 +128,37 @@ impl Drop for IoPool {
     }
 }
 
+enum WorkerCapSource {
+    Forked(WorkerCapability),
+    Database {
+        ty: u32,
+        loan: crate::sqlite::WorkerDbLoan,
+    },
+    #[cfg(unix)]
+    Process {
+        ty: u32,
+        loan: crate::command::WorkerProcessLoan,
+    },
+}
+
+enum ReturnedLoan {
+    Database(crate::sqlite::WorkerDbLoan),
+    #[cfg(unix)]
+    Process(crate::command::WorkerProcessLoan),
+}
+
+enum PureIoPayload {
+    Message(Vec<u8>),
+    #[cfg(unix)]
+    OpenedFile(crate::real_files::OpenedRealFile),
+    OpenedDatabase(crate::sqlite::OpenedRealDatabase),
+    #[cfg(unix)]
+    SpawnedProcess(crate::command::SpawnedRealProcess),
+}
+
 struct PureHostIo {
     host: WorkerHost,
-    cap: WorkerCapability,
+    cap: WorkerCapSource,
     types: TypeTable,
     op: HostOpId,
     result_ty: u32,
@@ -116,10 +181,21 @@ enum BlockingIoDoneInner {
     NetConnect(AsyncNetConnectOutput),
     ConnSend(AsyncConnSendOutput),
     ConnRecv(AsyncConnRecvOutput),
-    PureHostOp(Result<Vec<u8>, HostError>),
+    PureHostOp {
+        loan: Option<ReturnedLoan>,
+        result: Result<PureIoPayload, HostError>,
+    },
+    Panicked,
 }
 
 pub struct BlockingIoDone(BlockingIoDoneInner);
+
+impl BlockingIoDone {
+    #[must_use]
+    pub fn panicked() -> Self {
+        Self(BlockingIoDoneInner::Panicked)
+    }
+}
 
 pub struct PendingBlockingIo {
     work: Option<BlockingIoWork>,
@@ -128,6 +204,7 @@ pub struct PendingBlockingIo {
     net_cap: Option<Value>,
     host_arg: Option<Value>,
     port_arg: i64,
+    loaned_cap: Option<Value>,
 }
 
 impl PendingBlockingIo {
@@ -136,56 +213,138 @@ impl PendingBlockingIo {
     }
 }
 
+fn extract_pure_payload(
+    op: HostOpId,
+    types: &TypeTable,
+    result_ty: u32,
+    val: &Value,
+) -> Result<PureIoPayload, HostError> {
+    #[cfg(unix)]
+    if matches!(op, HostOpId::FilesOpen | HostOpId::ReadfilesOpen)
+        && let Some(opened) = crate::real_files::extract_opened_file(types, result_ty, val)
+    {
+        return Ok(PureIoPayload::OpenedFile(opened));
+    }
+    if op == HostOpId::SqliteOpen
+        && let Some(opened) = crate::sqlite::extract_opened_database(types, result_ty, val)
+    {
+        return Ok(PureIoPayload::OpenedDatabase(opened));
+    }
+    #[cfg(unix)]
+    if matches!(
+        op,
+        HostOpId::CommandSpawnRaw | HostOpId::CommandSpawnStdinRaw
+    ) && let Some(spawned) = crate::command::extract_spawned_process(types, result_ty, val)
+    {
+        return Ok(PureIoPayload::SpawnedProcess(spawned));
+    }
+    let out =
+        encode_message(types, result_ty, val, IO_TRANSFER_BYTES).map_err(|err| match err {
+            SavedError::Memory => HostError::OutOfMemory {
+                value_bytes_limit: false,
+            },
+            _ => HostError::Internal {
+                reason: "could not encode blocking host operation result",
+            },
+        })?;
+    Ok(PureIoPayload::Message(out))
+}
+
+fn run_pure_host_io(
+    mut pure: PureHostIo,
+) -> (Option<ReturnedLoan>, Result<PureIoPayload, HostError>) {
+    let worker_limit = pure.heap_limit.max(IO_TRANSFER_BYTES);
+    let heap = Heap::new(worker_limit);
+    let mut returned_loan = None;
+    let serialize_db_close = match &pure.cap {
+        WorkerCapSource::Database { .. } => true,
+        _ => false,
+    };
+    let mut cap_holder: Option<Value> = None;
+
+    let result = (|| -> Result<PureIoPayload, HostError> {
+        let mut worker_host = pure.host.start(Arc::clone(&pure.cancel))?;
+        let cap_val = match &mut pure.cap {
+            WorkerCapSource::Forked(cap) => cap.restore(&mut worker_host, &heap, &pure.types)?,
+            WorkerCapSource::Database { ty, loan } => {
+                crate::sqlite::restore_worker_loan_on_worker(&heap, *ty, loan)?
+            }
+            #[cfg(unix)]
+            WorkerCapSource::Process { ty, loan } => {
+                crate::command::restore_worker_process_on_worker(&heap, *ty, loan)?
+            }
+        };
+        cap_holder = Some(cap_val.clone());
+        let mut args = Vec::with_capacity(1 + pure.encoded_args.len());
+        args.push(cap_val);
+        for (bytes, &ty) in pure.encoded_args.iter().zip(pure.arg_types.iter().skip(1)) {
+            let v = decode_message(&heap, &pure.types, ty, bytes).map_err(|err| match err {
+                SavedError::Memory => HostError::OutOfMemory {
+                    value_bytes_limit: false,
+                },
+                _ => HostError::Internal {
+                    reason: "could not decode blocking host operation argument",
+                },
+            })?;
+            args.push(v);
+        }
+        let val = worker_host.call_typed(
+            &heap,
+            &pure.types,
+            pure.op,
+            pure.result_ty,
+            &args,
+            &pure.arg_types,
+        )?;
+        extract_pure_payload(pure.op, &pure.types, pure.result_ty, &val)
+    })();
+
+    if let Some(ref cap_val) = cap_holder {
+        match &pure.cap {
+            WorkerCapSource::Database { .. } => {
+                if let Some(loan) = crate::sqlite::reclaim_worker_loan(cap_val, serialize_db_close)
+                {
+                    returned_loan = Some(ReturnedLoan::Database(loan));
+                }
+            }
+            #[cfg(unix)]
+            WorkerCapSource::Process { .. } => {
+                if let Some(loan) = crate::command::reclaim_worker_process(cap_val) {
+                    returned_loan = Some(ReturnedLoan::Process(loan));
+                }
+            }
+            WorkerCapSource::Forked(_) => {}
+        }
+    } else {
+        match pure.cap {
+            WorkerCapSource::Database { loan, .. } => {
+                returned_loan = Some(ReturnedLoan::Database(loan));
+            }
+            #[cfg(unix)]
+            WorkerCapSource::Process { loan, .. } => {
+                returned_loan = Some(ReturnedLoan::Process(loan));
+            }
+            WorkerCapSource::Forked(_) => {}
+        }
+    }
+
+    (returned_loan, result)
+}
+
 impl BlockingIoWork {
     pub fn execute(self) -> BlockingIoDone {
-        match self.0 {
-            BlockingIoWorkInner::NetConnect(req) => {
-                BlockingIoDone(BlockingIoDoneInner::NetConnect(req.run()))
-            }
-            BlockingIoWorkInner::ConnSend(req) => {
-                BlockingIoDone(BlockingIoDoneInner::ConnSend(req.run()))
-            }
-            BlockingIoWorkInner::ConnRecv(req) => {
-                BlockingIoDone(BlockingIoDoneInner::ConnRecv(req.run()))
-            }
+        let res = catch_unwind(AssertUnwindSafe(|| match self.0 {
+            BlockingIoWorkInner::NetConnect(req) => BlockingIoDoneInner::NetConnect(req.run()),
+            BlockingIoWorkInner::ConnSend(req) => BlockingIoDoneInner::ConnSend(req.run()),
+            BlockingIoWorkInner::ConnRecv(req) => BlockingIoDoneInner::ConnRecv(req.run()),
             BlockingIoWorkInner::PureHostOp(pure) => {
-                let PureHostIo {
-                    host,
-                    cap,
-                    types,
-                    op,
-                    result_ty,
-                    arg_types,
-                    encoded_args,
-                    heap_limit,
-                    cancel,
-                } = *pure;
-                let res = (|| -> Result<Vec<u8>, HostError> {
-                    let mut worker_host = host.start(cancel)?;
-                    let heap = Heap::new(heap_limit);
-                    let cap_val = cap.restore(&mut worker_host, &heap, &types)?;
-                    let mut args = Vec::with_capacity(1 + encoded_args.len());
-                    args.push(cap_val);
-                    for (bytes, &ty) in encoded_args.iter().zip(arg_types.iter().skip(1)) {
-                        let v = decode_value(&heap, &types, ty, bytes).map_err(|_| {
-                            HostError::Internal {
-                                reason: "could not decode blocking host operation argument",
-                            }
-                        })?;
-                        args.push(v);
-                    }
-                    let val =
-                        worker_host.call_typed(&heap, &types, op, result_ty, &args, &arg_types)?;
-                    let mut out = Vec::new();
-                    encode_value(&types, result_ty, &val, &mut out).map_err(|_| {
-                        HostError::Internal {
-                            reason: "could not encode blocking host operation result",
-                        }
-                    })?;
-                    Ok(out)
-                })();
-                BlockingIoDone(BlockingIoDoneInner::PureHostOp(res))
+                let (loan, result) = run_pure_host_io(*pure);
+                BlockingIoDoneInner::PureHostOp { loan, result }
             }
+        }));
+        match res {
+            Ok(inner) => BlockingIoDone(inner),
+            Err(_) => BlockingIoDone::panicked(),
         }
     }
 }
@@ -198,6 +357,58 @@ pub struct BlockingIoRequest<'a> {
     pub arg_types: &'a [u32],
     pub heap_limit: usize,
     pub cancel: Arc<AtomicBool>,
+}
+
+fn prepare_cap_source(
+    host: &mut HostContext,
+    op: HostOpId,
+    args: &[Value],
+) -> Option<(WorkerCapSource, Option<Value>)> {
+    match op {
+        HostOpId::SqliteOpen => {
+            #[cfg(unix)]
+            if host.sqlite_pool.is_some() {
+                return None;
+            }
+            let cap = host.fork_worker_capability(&args[0])?;
+            Some((WorkerCapSource::Forked(cap), None))
+        }
+        HostOpId::SqliteRun
+        | HostOpId::SqliteQuery
+        | HostOpId::SqliteExecuteRaw
+        | HostOpId::SqliteExecBatch => {
+            let (ty, loan) = crate::sqlite::take_worker_database(&args[0])?;
+            Some((
+                WorkerCapSource::Database { ty, loan },
+                Some(args[0].clone()),
+            ))
+        }
+        #[cfg(unix)]
+        HostOpId::CommandProcessWaitRaw | HostOpId::CommandProcessWriteStdinRaw => {
+            let (ty, loan) = crate::command::take_worker_process(&args[0], op, args)?;
+            Some((WorkerCapSource::Process { ty, loan }, Some(args[0].clone())))
+        }
+        _ => {
+            let cap = host.fork_worker_capability(&args[0])?;
+            Some((WorkerCapSource::Forked(cap), None))
+        }
+    }
+}
+
+fn restore_loan_on_abort(loaned_cap: &Option<Value>, cap_src: WorkerCapSource) {
+    let Some(target) = loaned_cap else {
+        return;
+    };
+    match cap_src {
+        WorkerCapSource::Database { loan, .. } => {
+            crate::sqlite::return_worker_database(target, loan);
+        }
+        #[cfg(unix)]
+        WorkerCapSource::Process { loan, .. } => {
+            crate::command::return_worker_process(target, loan);
+        }
+        WorkerCapSource::Forked(_) => {}
+    }
 }
 
 pub fn prepare_blocking_io(
@@ -234,6 +445,7 @@ pub fn prepare_blocking_io(
                 net_cap: Some(args[0].clone()),
                 host_arg: Some(args[1].clone()),
                 port_arg: args[2].as_int(),
+                loaned_cap: None,
             }))
         }
         HostOpId::ConnectionSend => {
@@ -247,6 +459,7 @@ pub fn prepare_blocking_io(
                 net_cap: None,
                 host_arg: None,
                 port_arg: 0,
+                loaned_cap: None,
             }))
         }
         HostOpId::ConnectionReceive => {
@@ -260,10 +473,30 @@ pub fn prepare_blocking_io(
                 net_cap: None,
                 host_arg: None,
                 port_arg: 0,
+                loaned_cap: None,
             }))
         }
         HostOpId::CommandRunRaw
         | HostOpId::CommandRunStdinRaw
+        | HostOpId::CommandSpawnRaw
+        | HostOpId::CommandSpawnStdinRaw
+        | HostOpId::CommandProcessWaitRaw
+        | HostOpId::CommandProcessWriteStdinRaw
+        | HostOpId::SqliteOpen
+        | HostOpId::SqliteRun
+        | HostOpId::SqliteQuery
+        | HostOpId::SqliteExecuteRaw
+        | HostOpId::SqliteExecBatch
+        | HostOpId::FilesOpen
+        | HostOpId::ReadfilesOpen
+        | HostOpId::FilesReadAt
+        | HostOpId::FilesWriteAt
+        | HostOpId::FilesSize
+        | HostOpId::FilesTruncate
+        | HostOpId::FilesSync
+        | HostOpId::FilesLockShared
+        | HostOpId::FilesLockExclusive
+        | HostOpId::FilesUnlock
         | HostOpId::FilesReadText
         | HostOpId::FilesReadBytes
         | HostOpId::FilesWriteText
@@ -288,25 +521,25 @@ pub fn prepare_blocking_io(
             if args.is_empty() || arg_types.len() != args.len() {
                 return Ok(None);
             }
-            let Some(cap) = host.fork_worker_capability(&args[0]) else {
+            let Some(worker_host) = host.fork_worker_host() else {
                 return Ok(None);
             };
-            let Some(worker_host) = host.fork_worker_host() else {
+            let Some((cap_src, loaned_cap)) = prepare_cap_source(host, op, args) else {
                 return Ok(None);
             };
             let mut encoded_args = Vec::with_capacity(args.len().saturating_sub(1));
             for (val, &ty) in args.iter().skip(1).zip(arg_types.iter().skip(1)) {
-                let mut bytes = Vec::new();
-                if encode_value(types, ty, val, &mut bytes).is_err() {
+                let Ok(bytes) = encode_message(types, ty, val, IO_TRANSFER_BYTES) else {
+                    restore_loan_on_abort(&loaned_cap, cap_src);
                     return Ok(None);
-                }
+                };
                 encoded_args.push(bytes);
             }
             Ok(Some(PendingBlockingIo {
                 work: Some(BlockingIoWork(BlockingIoWorkInner::PureHostOp(Box::new(
                     PureHostIo {
                         host: worker_host,
-                        cap,
+                        cap: cap_src,
                         types: types.clone(),
                         op,
                         result_ty,
@@ -321,6 +554,7 @@ pub fn prepare_blocking_io(
                 net_cap: None,
                 host_arg: None,
                 port_arg: 0,
+                loaned_cap,
             }))
         }
         _ => Ok(None),
@@ -357,16 +591,46 @@ pub fn finish_blocking_io(
             pending.conn_cap.as_ref(),
             out,
         ),
-        BlockingIoDoneInner::PureHostOp(res) => {
-            let bytes = res?;
-            decode_value(heap, types, pending.result_ty, &bytes).map_err(|err| match err {
-                mo_heap::saved::SavedError::Memory => HostError::OutOfMemory {
-                    value_bytes_limit: false,
-                },
-                _ => HostError::Internal {
-                    reason: "could not decode blocking host operation result",
-                },
-            })
+        BlockingIoDoneInner::PureHostOp { loan, result } => {
+            if let (Some(target), Some(returned)) = (&pending.loaned_cap, loan) {
+                match returned {
+                    ReturnedLoan::Database(db_loan) => {
+                        crate::sqlite::return_worker_database(target, db_loan);
+                    }
+                    #[cfg(unix)]
+                    ReturnedLoan::Process(proc_loan) => {
+                        crate::command::return_worker_process(target, proc_loan);
+                    }
+                }
+            }
+            match result? {
+                PureIoPayload::Message(bytes) => {
+                    decode_message(heap, types, pending.result_ty, &bytes).map_err(
+                        |err| match err {
+                            SavedError::Memory => HostError::OutOfMemory {
+                                value_bytes_limit: false,
+                            },
+                            _ => HostError::Internal {
+                                reason: "could not decode blocking host operation result",
+                            },
+                        },
+                    )
+                }
+                #[cfg(unix)]
+                PureIoPayload::OpenedFile(opened) => {
+                    crate::real_files::wrap_opened_file(heap, types, pending.result_ty, opened)
+                }
+                PureIoPayload::OpenedDatabase(opened) => {
+                    crate::sqlite::wrap_opened_database(heap, types, pending.result_ty, opened)
+                }
+                #[cfg(unix)]
+                PureIoPayload::SpawnedProcess(spawned) => {
+                    crate::command::wrap_spawned_process(heap, types, pending.result_ty, spawned)
+                }
+            }
         }
+        BlockingIoDoneInner::Panicked => Err(HostError::Internal {
+            reason: "blocking host operation worker panicked",
+        }),
     }
 }

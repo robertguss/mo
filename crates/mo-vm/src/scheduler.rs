@@ -474,10 +474,12 @@ impl SchedulerDriver {
             return;
         };
         *in_flight += 1;
-        io_pool.submit(move || {
+        if let Err(fallback) = io_pool.submit(move || {
             let done = work.execute();
             let _ = sender.send(IoCompletion { pid, io_id, done });
-        });
+        }) {
+            fallback();
+        }
     }
 }
 

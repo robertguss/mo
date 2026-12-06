@@ -295,7 +295,6 @@ pub struct HostContext {
     started: bool,
     trace_mode: Option<TraceMode>,
     task_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    task_input: Option<std::sync::Arc<std::sync::Mutex<BufReader<io::Stdin>>>>,
     chaos: Option<chaos::ChaosController>,
 }
 
@@ -330,7 +329,6 @@ impl HostContext {
             trace_mode: None,
             chaos: None,
             task_cancel: None,
-            task_input: None,
         }
     }
 
@@ -412,7 +410,6 @@ impl HostContext {
             trace_mode: None,
             chaos: None,
             task_cancel: None,
-            task_input: None,
         }
     }
 
@@ -518,30 +515,7 @@ impl HostContext {
     }
 
     fn use_console_input<T>(&mut self, read: impl FnOnce(&mut dyn BufRead) -> T) -> T {
-        use std::sync::TryLockError;
-        let Some(shared) = &self.task_input else {
-            return read(&mut self.input);
-        };
-        if let Some(cancel) = &self.task_cancel {
-            loop {
-                match shared.try_lock() {
-                    Ok(lock) => return read(&mut worker::WorkerInput::new(lock, cancel)),
-                    Err(TryLockError::Poisoned(poisoned)) => {
-                        return read(&mut worker::WorkerInput::new(poisoned.into_inner(), cancel));
-                    }
-                    Err(TryLockError::WouldBlock) => {
-                        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                            return read(&mut io::empty());
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                }
-            }
-        }
-        let mut lock = shared
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        read(&mut *lock)
+        read(&mut self.input)
     }
 
     #[cfg(unix)]

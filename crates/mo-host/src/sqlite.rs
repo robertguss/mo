@@ -153,12 +153,12 @@ impl SqlitePool {
 
 enum DbHandle {
     Owned {
-        conn: Option<Box<RefCell<Connection>>>,
+        conn: RefCell<Option<Connection>>,
         serialize_close: bool,
     },
     #[cfg(unix)]
     Pooled {
-        conn: Option<Box<RefCell<Connection>>>,
+        conn: RefCell<Option<Connection>>,
         key: SqlitePoolKey,
         pool: Rc<RefCell<SqlitePoolInner>>,
     },
@@ -217,12 +217,11 @@ impl Drop for DatabaseCap {
                 let _guard = SQLITE_OPEN_MUTEX
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                drop(conn.take());
+                drop(conn.get_mut().take());
             }
             #[cfg(unix)]
             DbHandle::Pooled { conn, key, pool } => {
-                if let Some(boxed) = conn.take() {
-                    let conn = boxed.into_inner();
+                if let Some(conn) = conn.get_mut().take() {
                     if !conn.is_autocommit() {
                         let _ = conn.execute_batch("ROLLBACK;");
                     }
@@ -248,27 +247,23 @@ impl DatabaseCap {
     fn with_conn<R>(&self, f: impl FnOnce(&mut Connection) -> R) -> R {
         match &self.handle {
             DbHandle::Owned { conn, .. } => {
+                let mut borrow = conn.borrow_mut();
                 #[expect(
                     clippy::expect_used,
-                    reason = "owned SQLite connection option is only taken in Drop"
+                    reason = "owned SQLite connection option is only absent after drop or loan"
                 )]
-                let mut borrow = conn
-                    .as_ref()
-                    .expect("database handle alive until drop")
-                    .borrow_mut();
-                f(&mut borrow)
+                let c = borrow.as_mut().expect("database handle alive");
+                f(c)
             }
             #[cfg(unix)]
             DbHandle::Pooled { conn, .. } => {
+                let mut borrow = conn.borrow_mut();
                 #[expect(
                     clippy::expect_used,
-                    reason = "pooled SQLite connection option is only taken in Drop"
+                    reason = "pooled SQLite connection option is only absent after drop or loan"
                 )]
-                let mut borrow = conn
-                    .as_ref()
-                    .expect("pooled database handle alive until drop")
-                    .borrow_mut();
-                f(&mut borrow)
+                let c = borrow.as_mut().expect("pooled database handle alive");
+                f(c)
             }
             DbHandle::Shared { conn, .. } => {
                 let mut borrow = conn.borrow_mut();
@@ -982,7 +977,7 @@ fn open_ephemeral(
         }
     } else {
         DbHandle::Owned {
-            conn: Some(Box::new(RefCell::new(conn))),
+            conn: RefCell::new(Some(conn)),
             serialize_close: false,
         }
     };
@@ -1147,7 +1142,7 @@ fn open_real(
                 open_databases,
                 result_ty,
                 DbHandle::Pooled {
-                    conn: Some(Box::new(RefCell::new(conn))),
+                    conn: RefCell::new(Some(conn)),
                     key,
                     pool: Rc::clone(&pool.0),
                 },
@@ -1238,7 +1233,7 @@ fn open_real(
 
     let handle = if let Some(pool) = sqlite_pool {
         DbHandle::Pooled {
-            conn: Some(Box::new(RefCell::new(conn))),
+            conn: RefCell::new(Some(conn)),
             key: SqlitePoolKey {
                 dev,
                 ino,
@@ -1248,7 +1243,7 @@ fn open_real(
         }
     } else {
         DbHandle::Owned {
-            conn: Some(Box::new(RefCell::new(conn))),
+            conn: RefCell::new(Some(conn)),
             serialize_close: true,
         }
     };
@@ -1757,6 +1752,198 @@ pub(crate) fn call_sqlite(
         }
         _ => unreachable!("non-sqlite hostop routed to sqlite module"),
     }
+}
+
+pub(crate) struct WorkerDbLoan {
+    conn: Option<Connection>,
+    serialize_close: bool,
+}
+
+impl Drop for WorkerDbLoan {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            if self.serialize_close {
+                let _guard = SQLITE_OPEN_MUTEX
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                drop(conn);
+            } else {
+                drop(conn);
+            }
+        }
+    }
+}
+
+pub(crate) struct OpenedRealDatabase {
+    conn: Option<Connection>,
+    serialize_close: bool,
+    open_databases: std::sync::Arc<crate::HandleCounter>,
+}
+
+impl Drop for OpenedRealDatabase {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            if self.serialize_close {
+                let _guard = SQLITE_OPEN_MUTEX
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                drop(conn);
+            } else {
+                drop(conn);
+            }
+        }
+        self.open_databases.release();
+    }
+}
+
+pub(crate) fn take_worker_database(value: &Value) -> Option<(u32, WorkerDbLoan)> {
+    let cap_obj = value.as_capability();
+    let db = cap_obj.inner.downcast_ref::<DatabaseCap>()?;
+    match &db.handle {
+        DbHandle::Owned {
+            conn,
+            serialize_close,
+        } => {
+            let taken = conn.borrow_mut().take()?;
+            Some((
+                cap_obj.type_idx,
+                WorkerDbLoan {
+                    conn: Some(taken),
+                    serialize_close: *serialize_close,
+                },
+            ))
+        }
+        #[cfg(unix)]
+        DbHandle::Pooled { conn, .. } => {
+            let taken = conn.borrow_mut().take()?;
+            Some((
+                cap_obj.type_idx,
+                WorkerDbLoan {
+                    conn: Some(taken),
+                    serialize_close: true,
+                },
+            ))
+        }
+        DbHandle::Shared { .. } => None,
+    }
+}
+
+pub(crate) fn restore_worker_loan_on_worker(
+    heap: &Heap,
+    ty: u32,
+    loan: &mut WorkerDbLoan,
+) -> Result<Value, HostError> {
+    let Some(conn) = loan.conn.take() else {
+        return Err(HostError::Internal {
+            reason: "worker SQLite connection missing",
+        });
+    };
+    let cap = DatabaseCap {
+        handle: DbHandle::Owned {
+            conn: RefCell::new(Some(conn)),
+            serialize_close: loan.serialize_close,
+        },
+        open_databases: std::sync::Arc::new(crate::HandleCounter::new(1)),
+    };
+    Ok(heap.alloc_capability(Capability::Database, ty, Rc::new(cap))?)
+}
+
+pub(crate) fn reclaim_worker_loan(val: &Value, serialize_close: bool) -> Option<WorkerDbLoan> {
+    let db = value_database_cap(val)?;
+    if let DbHandle::Owned { conn, .. } = &db.handle {
+        let taken = conn.borrow_mut().take()?;
+        return Some(WorkerDbLoan {
+            conn: Some(taken),
+            serialize_close,
+        });
+    }
+    None
+}
+
+pub(crate) fn return_worker_database(target: &Value, mut loan: WorkerDbLoan) {
+    let Some(conn) = loan.conn.take() else {
+        return;
+    };
+    let Some(db) = value_database_cap(target) else {
+        return;
+    };
+    match &db.handle {
+        DbHandle::Owned { conn: slot, .. } => {
+            *slot.borrow_mut() = Some(conn);
+        }
+        #[cfg(unix)]
+        DbHandle::Pooled { conn: slot, .. } => {
+            *slot.borrow_mut() = Some(conn);
+        }
+        DbHandle::Shared { .. } => {}
+    }
+}
+
+fn value_database_cap(val: &Value) -> Option<&DatabaseCap> {
+    val.as_capability().inner.downcast_ref::<DatabaseCap>()
+}
+
+pub(crate) fn extract_opened_database(
+    types: &TypeTable,
+    result_ty: u32,
+    val: &Value,
+) -> Option<OpenedRealDatabase> {
+    let ok_tag = find_case_tag(types, result_ty, "Ok");
+    let Value::ChoiceRef { tag, payload } = val else {
+        return None;
+    };
+    if *tag != ok_tag {
+        return None;
+    }
+    let cap_val = Value::Ref(payload.clone());
+    let db = value_database_cap(&cap_val)?;
+    let DbHandle::Owned {
+        conn,
+        serialize_close,
+    } = &db.handle
+    else {
+        return None;
+    };
+    let taken = conn.borrow_mut().take()?;
+    let open_databases = std::sync::Arc::clone(&db.open_databases);
+    open_databases
+        .reserve(
+            MO_LIMIT_OPEN_DATABASES + 1,
+            "too many databases open at once",
+        )
+        .ok()?;
+    Some(OpenedRealDatabase {
+        conn: Some(taken),
+        serialize_close: *serialize_close,
+        open_databases,
+    })
+}
+
+pub(crate) fn wrap_opened_database(
+    heap: &Heap,
+    types: &TypeTable,
+    result_ty: u32,
+    mut opened: OpenedRealDatabase,
+) -> Result<Value, HostError> {
+    let ok_tag = find_case_tag(types, result_ty, "Ok");
+    let db_ty = types.get(result_ty).cases[ok_tag as usize].fields[0].ty;
+    let Some(conn) = opened.conn.take() else {
+        return Err(HostError::Internal {
+            reason: "opened SQLite connection missing",
+        });
+    };
+    let counter = std::sync::Arc::clone(&opened.open_databases);
+    let serialize_close = opened.serialize_close;
+    std::mem::forget(opened);
+    let cap = DatabaseCap {
+        handle: DbHandle::Owned {
+            conn: RefCell::new(Some(conn)),
+            serialize_close,
+        },
+        open_databases: counter,
+    };
+    let db_val = heap.alloc_capability(Capability::Database, db_ty, Rc::new(cap))?;
+    make_sqlite_ok(heap, types, result_ty, db_val)
 }
 
 #[cfg(test)]

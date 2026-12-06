@@ -1941,3 +1941,115 @@ fn real_temp_folder(
     }
     result
 }
+
+pub(crate) struct WorkerOpenFile {
+    pub(crate) fd: OwnedFd,
+    pub(crate) path: String,
+    pub(crate) read_only: bool,
+}
+
+pub(crate) struct OpenedRealFile {
+    fd: OwnedFd,
+    path: String,
+    read_only: bool,
+    open_files: std::sync::Arc<crate::HandleCounter>,
+}
+
+impl Drop for OpenedRealFile {
+    fn drop(&mut self) {
+        self.open_files.release();
+    }
+}
+
+pub(crate) fn fork_open_file(value: &Value) -> Option<WorkerOpenFile> {
+    let crate::OpenFileCap::Real(open_file) = value
+        .as_capability()
+        .inner
+        .downcast_ref::<crate::OpenFileCap>()?
+    else {
+        return None;
+    };
+    let fd = fcntl_dupfd_cloexec(&open_file.fd, 0).ok()?;
+    Some(WorkerOpenFile {
+        fd,
+        path: open_file.path.as_text().to_owned(),
+        read_only: open_file.read_only,
+    })
+}
+
+pub(crate) fn restore_worker_open_file(
+    heap: &Heap,
+    ty: u32,
+    seed: &WorkerOpenFile,
+) -> Result<Value, HostError> {
+    let fd = fcntl_dupfd_cloexec(&seed.fd, 0).map_err(|_| HostError::Internal {
+        reason: "could not duplicate worker file descriptor",
+    })?;
+    let path = heap.alloc_text(seed.path.clone())?;
+    let open_files = std::sync::Arc::new(crate::HandleCounter::new(1));
+    let handle = crate::OpenFileCap::Real(RealOpenFile {
+        fd,
+        path,
+        read_only: seed.read_only,
+        open_files,
+    });
+    Ok(heap.alloc_capability(Capability::File, ty, Rc::new(handle))?)
+}
+
+pub(crate) fn extract_opened_file(
+    types: &TypeTable,
+    result_ty: u32,
+    val: &Value,
+) -> Option<OpenedRealFile> {
+    let ok_tag = find_case_tag(types, result_ty, "Ok");
+    let Value::ChoiceRef { tag, payload } = val else {
+        return None;
+    };
+    if *tag != ok_tag {
+        return None;
+    }
+    let cap_val = Value::Ref(payload.clone());
+    let crate::OpenFileCap::Real(open_file) = cap_val
+        .as_capability()
+        .inner
+        .downcast_ref::<crate::OpenFileCap>()?
+    else {
+        return None;
+    };
+    let fd = fcntl_dupfd_cloexec(&open_file.fd, 0).ok()?;
+    let open_files = std::sync::Arc::clone(&open_file.open_files);
+    open_files
+        .reserve(MO_LIMIT_OPEN_FILES + 1, "too many files open at once")
+        .ok()?;
+    Some(OpenedRealFile {
+        fd,
+        path: open_file.path.as_text().to_owned(),
+        read_only: open_file.read_only,
+        open_files,
+    })
+}
+
+pub(crate) fn wrap_opened_file(
+    heap: &Heap,
+    types: &TypeTable,
+    result_ty: u32,
+    mut opened: OpenedRealFile,
+) -> Result<Value, HostError> {
+    let ok_tag = find_case_tag(types, result_ty, "Ok");
+    let file_ty = types.get(result_ty).cases[ok_tag as usize].fields[0].ty;
+    let fd = fcntl_dupfd_cloexec(&opened.fd, 0).map_err(|_| HostError::Internal {
+        reason: "could not transfer opened file descriptor",
+    })?;
+    let path = heap.alloc_text(std::mem::take(&mut opened.path))?;
+    let counter = std::sync::Arc::clone(&opened.open_files);
+    let read_only = opened.read_only;
+    std::mem::forget(opened);
+    let handle = crate::OpenFileCap::Real(RealOpenFile {
+        fd,
+        path,
+        read_only,
+        open_files: counter,
+    });
+    let cap_val = heap.alloc_capability(Capability::File, file_ty, Rc::new(handle))?;
+    make_file_ok(heap, types, result_ty, cap_val)
+}

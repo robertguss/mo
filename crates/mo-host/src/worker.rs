@@ -1,10 +1,9 @@
 use std::cell::RefCell;
-use std::io::{self, BufRead, BufReader};
 #[cfg(unix)]
 use std::os::fd::{AsFd, OwnedFd};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use mo_bytecode::Capability;
@@ -16,70 +15,14 @@ use super::{
     clock_random, command, fake_files, network, sqlite,
 };
 
-pub(crate) struct WorkerInput<'a> {
-    reader: std::sync::MutexGuard<'a, BufReader<io::Stdin>>,
-    cancel: &'a AtomicBool,
-}
-
-impl<'a> WorkerInput<'a> {
-    pub(crate) fn new(
-        reader: std::sync::MutexGuard<'a, BufReader<io::Stdin>>,
-        cancel: &'a AtomicBool,
-    ) -> Self {
-        Self { reader, cancel }
-    }
-}
-
-impl BufRead for WorkerInput<'_> {
-    fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        #[cfg(unix)]
-        if self.reader.buffer().is_empty() {
-            use rustix::event::{PollFd, PollFlags, Timespec, poll};
-            let interval = Timespec {
-                tv_sec: 0,
-                tv_nsec: 20_000_000,
-            };
-            while !self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                let mut fds = [PollFd::new(
-                    self.reader.get_ref(),
-                    PollFlags::IN | PollFlags::HUP,
-                )];
-                match poll(&mut fds, Some(&interval)) {
-                    Ok(0) | Err(rustix::io::Errno::INTR) => {}
-                    Ok(_) => return self.reader.fill_buf(),
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            return Ok(&[]);
-        }
-        if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            return Ok(&[]);
-        }
-        self.reader.fill_buf()
-    }
-
-    fn consume(&mut self, count: usize) {
-        self.reader.consume(count);
-    }
-}
-
-impl io::Read for WorkerInput<'_> {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        let buffered = self.fill_buf()?;
-        let count = bytes.len().min(buffered.len());
-        bytes[..count].copy_from_slice(&buffered[..count]);
-        self.consume(count);
-        Ok(count)
-    }
-}
-
 pub struct WorkerHost {
     #[cfg(unix)]
     root: Option<OwnedFd>,
     #[cfg(unix)]
     state: Option<OwnedFd>,
+    #[cfg(unix)]
+    force_fallback: bool,
     allowed_hosts: Option<Vec<network::TargetRule>>,
-    input: Option<Arc<Mutex<BufReader<io::Stdin>>>>,
     read_only: bool,
     terminal_input: bool,
     folders: Arc<HandleCounter>,
@@ -98,6 +41,8 @@ enum Seed {
     SecureRandom,
     #[cfg(unix)]
     Folder(Capability, OwnedFd),
+    #[cfg(unix)]
+    OpenFile(super::real_files::WorkerOpenFile),
     #[cfg(unix)]
     Sqlite(OwnedFd),
     #[cfg(unix)]
@@ -137,8 +82,9 @@ impl HostContext {
             root: duplicate(&self.root_fd)?,
             #[cfg(unix)]
             state: duplicate(&self.state_fd)?,
+            #[cfg(unix)]
+            force_fallback: self.resolver.force_fallback,
             allowed_hosts: self.allowed_hosts.clone(),
-            input: self.task_input.clone(),
             read_only: self.read_only_sandbox,
             terminal_input: self.terminal_input,
             folders: Arc::clone(&self.open_folders),
@@ -194,6 +140,8 @@ impl HostContext {
                 )
             }
             #[cfg(unix)]
+            Capability::File => Seed::OpenFile(super::real_files::fork_open_file(value)?),
+            #[cfg(unix)]
             Capability::Sqlite => Seed::Sqlite(super::sqlite::worker_root(value)?),
             #[cfg(unix)]
             Capability::Command => Seed::Command(super::command::worker_seed(value)?),
@@ -207,7 +155,9 @@ impl HostContext {
 
     pub fn fork_process_capability(&mut self, value: &Value) -> Option<ProcessCapability> {
         let cap = value.as_capability();
-        if let Some(real) = self.fork_worker_capability(value) {
+        if cap.kind != Capability::File
+            && let Some(real) = self.fork_worker_capability(value)
+        {
             return Some(ProcessCapability {
                 ty: cap.type_idx,
                 seed: ProcessCapSeed::Real(real),
@@ -290,6 +240,7 @@ impl WorkerHost {
             };
             host.root_fd = duplicate(&self.root)?;
             host.state_fd = duplicate(&self.state)?;
+            host.resolver.force_fallback = self.force_fallback;
         }
         host.allowed_hosts = self.allowed_hosts.clone();
         host.read_only_sandbox = self.read_only;
@@ -299,7 +250,6 @@ impl WorkerHost {
         host.open_connections = Arc::clone(&self.connections);
         host.open_databases = Arc::clone(&self.databases);
         host.open_processes = Arc::clone(&self.processes);
-        host.task_input = self.input.clone();
         host.task_cancel = Some(cancel);
         Ok(host)
     }
@@ -354,6 +304,10 @@ impl WorkerCapability {
                 *kind,
                 self.ty,
             ),
+            #[cfg(unix)]
+            Seed::OpenFile(open_file) => {
+                super::real_files::restore_worker_open_file(heap, self.ty, open_file)
+            }
             #[cfg(unix)]
             Seed::Sqlite(fd) => {
                 super::sqlite::make_real_sqlite(heap, &host.open_folders, fd.as_fd(), self.ty)
