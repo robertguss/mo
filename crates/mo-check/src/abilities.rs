@@ -788,8 +788,8 @@ impl<'a> AbilityContext<'a> {
         for i in 0..first.cases {
             let data = builtin_case_by_key(first.first_key + i)?;
             for j in 0..data.count {
-                if ty_name == "Sqlite.Value"
-                    && data.name == "Blob"
+                if ((ty_name == "Sqlite.Value" && data.name == "Blob")
+                    || (ty_name == "HttpServer.WsMessage" && data.name == "WsBytes"))
                     && ability == SourceAbility::Text
                 {
                     let blob_text = self.arena.alloc(SourceAbility::Text, bytes_ty);
@@ -804,6 +804,17 @@ impl<'a> AbilityContext<'a> {
                         ("Down", 0) => self.signatures.types.intern_builtin("MonitorRef"),
                         ("Exit", 0) => self.signatures.types.intern_builtin("ProcessId"),
                         _ => self.signatures.types.intern_builtin("Process.ExitReason"),
+                    }
+                } else if ty_name == "HttpServer.ServerError" {
+                    match (data.name, j) {
+                        ("BindDenied" | "AddressInUse", 1) | ("BodyTooLarge", 0) => int_ty,
+                        _ => text_ty,
+                    }
+                } else if ty_name == "HttpServer.WsMessage" {
+                    match (data.name, j) {
+                        ("WsBytes", _) => bytes_ty,
+                        ("WsClosed", 0) => int_ty,
+                        _ => text_ty,
                     }
                 } else if ty_name == "Sqlite.Value" {
                     match data.name {
@@ -1141,6 +1152,8 @@ impl<'a> AbilityContext<'a> {
                                     | "Process.ExitReason"
                                     | "Process.InboxItem"
                                     | "Process.SpawnOptions"
+                                    | "HttpServer.ServerError"
+                                    | "HttpServer.WsMessage"
                             )
                     };
                     if is_derived_native {

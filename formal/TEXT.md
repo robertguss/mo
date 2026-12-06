@@ -10,13 +10,6 @@ transport (`Outcome`, including closures), and observable reports (`Report`,
 the protocol `mocore` writes). The latter uses reference 9.2's structural
 value spelling inside a string. C differential tests compare **reports**.
 
-## Private API test handles
-
-Lowering represents `ApiTest.App` as the private nominal data type `%ApiTest.App`.
-Its sole constructor `App` holds the send, run_job, routes and openapi_json
-callbacks in that order. The existing data and case forms carry the identity
-through Core. Bytecode verification confines method references to local calls.
-
 ## Process types and operations
 
 The cap table includes `processes`, `monitorRef` and `processId`. The types
@@ -29,6 +22,15 @@ a message type take that type as their sole Core annotation, for example
 `(io (pidSend (int)))`. The others are nullary, for example
 `(io (processesSelfId))`. See `IoOp.sig` in [Syntax.lean](MoCore/Syntax.lean).
 Lean checks and exchanges these programs. Its evaluator does not model scheduling.
+
+## HTTP server types and operations
+
+The cap table includes `httpServer`, `httpListener`, `httpExchange`,
+`httpBodyReader`, `httpBodyWriter`, `httpSseStream` and `httpWebSocket`. The
+built-in error and frame enums are `(httpServerError)` and `(httpWsMessage)`.
+All 25 transport operations (`httpServerAllowBind` through `httpWsClose`) use
+nullary `io` forms; `httpServerFake`, `httpServerFakeOpen` and `httpServerFakeWs`
+are spec-only. Lean checks and exchanges them without modeling sockets.
 
 ## Changes from 0.10
 
@@ -137,7 +139,6 @@ before it. `networkFake` is a fake constructor, so only spec code may use it:
 | `connect` | Network, Text, Int, Duration | Result(Connection, NetworkError) |
 | `connectSecure` | Network, Text, Int, Duration | Result(Connection, NetworkError) |
 | `allowHosts` | Network, List(Text) | Network |
-| `networkAuthorizeRelayRaw` | Network, Text | Bool |
 | `send` | Connection, Bytes | Result(Unit, NetworkError) |
 | `receive` | Connection, Int | Result(Bytes, NetworkError) |
 | `networkFake` | Map(Text, Map(Bytes, Bytes)) | Network |
@@ -515,7 +516,7 @@ Each name in the following table means a **nullary S-expression**, e.g.
 | `ListOp` | `size isEmpty get first last append prepend concat reverse take drop set removeAt uncons enumerate contains unique` |
 | `MapOp` | `empty size isEmpty get has set remove keys values entries ofList take` |
 | `SetOp` | `empty size isEmpty has add remove union intersection difference toList ofList` |
-| `IoOp` | `argsList envGet print printError readLine printed printedErrors writeText appendText remove makeFolder readOnly now sleep randomInt consoleFake consoleFakeInput filesInMemory filesCrash clockFixed clockWithJitter randomSeeded argsOf envOf connect connectSecure allowHosts networkAuthorizeRelayRaw send receive networkFake networkWithChaos sqliteWithChaos` |
+| `IoOp` | `argsList envGet print printError readLine printed printedErrors writeText appendText remove makeFolder readOnly now sleep randomInt consoleFake consoleFakeInput filesInMemory filesCrash clockFixed clockWithJitter randomSeeded argsOf envOf connect connectSecure allowHosts send receive networkFake networkWithChaos sqliteWithChaos` |
 
 The non-nullary operation constructors are exactly:
 

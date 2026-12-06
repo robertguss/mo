@@ -16,11 +16,10 @@ const STATE_VALUE: u32 = 1;
 const STATE_OWNED: u32 = 2;
 const STATE_BORROWED: u32 = 3;
 const STATE_MOVED: u32 = 4;
-const STATE_APP_METHOD: u32 = 5;
-const STATE_TOKEN: u32 = 6;
+const STATE_TOKEN: u32 = 5;
 
 fn owned(state: u32) -> bool {
-    matches!(state, STATE_OWNED | STATE_APP_METHOD)
+    state == STATE_OWNED
 }
 
 const CASE_UNKNOWN: u32 = u32::MAX;
@@ -297,6 +296,65 @@ impl<'a> SigMatcher<'a> {
         }
     }
 
+    fn match_http_server(&mut self, word: &[u8], index: u32) -> bool {
+        let t = self.file.types.get(index);
+        let field = |f: &crate::TypeField, name: &str, kind| {
+            f.name.as_deref() == Some(name) && self.file.types.get(f.ty).kind == kind
+        };
+        match word {
+            b"HttpServer.ServerError" => {
+                cases_match_names(
+                    t,
+                    &[
+                        "BindDenied",
+                        "AddressInUse",
+                        "InvalidTls",
+                        "TooManyConnections",
+                        "BodyTooLarge",
+                        "TimedOut",
+                        "ProtocolError",
+                        "AlreadyResponded",
+                        "ConnectionClosed",
+                        "IoError",
+                    ],
+                ) && self.has_required_layouts(index)
+                    && t.cases[0].fields.len() == 2
+                    && field(&t.cases[0].fields[0], "host", TypeKind::Text)
+                    && field(&t.cases[0].fields[1], "port", TypeKind::Int)
+                    && t.cases[1].fields.len() == 2
+                    && field(&t.cases[1].fields[0], "host", TypeKind::Text)
+                    && field(&t.cases[1].fields[1], "port", TypeKind::Int)
+                    && t.cases[2].fields.len() == 1
+                    && field(&t.cases[2].fields[0], "reason", TypeKind::Text)
+                    && t.cases[3].fields.is_empty()
+                    && t.cases[4].fields.len() == 1
+                    && field(&t.cases[4].fields[0], "limit", TypeKind::Int)
+                    && t.cases[5].fields.is_empty()
+                    && t.cases[6].fields.len() == 1
+                    && field(&t.cases[6].fields[0], "reason", TypeKind::Text)
+                    && t.cases[7].fields.is_empty()
+                    && t.cases[8].fields.is_empty()
+                    && t.cases[9].fields.len() == 1
+                    && field(&t.cases[9].fields[0], "reason", TypeKind::Text)
+            }
+            b"HttpServer.WsMessage" => {
+                cases_match_names(t, &["WsText", "WsBytes", "WsClosed"])
+                    && self.has_required_layouts(index)
+                    && t.cases[0].unnamed
+                    && t.cases[0].fields.len() == 1
+                    && self.file.types.get(t.cases[0].fields[0].ty).kind == TypeKind::Text
+                    && t.cases[1].unnamed
+                    && t.cases[1].fields.len() == 1
+                    && self.file.types.get(t.cases[1].fields[0].ty).kind == TypeKind::Bytes
+                    && !t.cases[2].unnamed
+                    && t.cases[2].fields.len() == 2
+                    && field(&t.cases[2].fields[0], "code", TypeKind::Int)
+                    && field(&t.cases[2].fields[1], "reason", TypeKind::Text)
+            }
+            _ => false,
+        }
+    }
+
     fn match_type(&mut self, index: u32, depth: u64) -> bool {
         debug_assert!(depth < MO_LIMIT_DEF_SIGNATURE_DEPTH);
         let Some(t) = self.file.types.items.get(index as usize) else {
@@ -382,7 +440,7 @@ impl<'a> SigMatcher<'a> {
                 && self.match_type(t.result, depth + 1);
         }
 
-        for cap_id in 0..=Capability::ProcessId as u32 {
+        for cap_id in 0..=Capability::HttpWebSocket as u32 {
             if let Some(cap) = Capability::from_u32(cap_id)
                 && word == cap.name().as_bytes()
             {
@@ -397,6 +455,10 @@ impl<'a> SigMatcher<'a> {
 
         if word.starts_with(b"Process.") {
             return self.match_process(word, index, depth);
+        }
+
+        if word.starts_with(b"HttpServer.") {
+            return self.match_http_server(word, index);
         }
 
         if word == b"Ordering" {
@@ -969,11 +1031,6 @@ fn verify_instruction(
         Opcode::Construct | Opcode::Reuse => {
             let layout_idx = a[if op == Opcode::Reuse { 2 } else { 1 }];
             let layout = file.types.layout(layout_idx);
-            if file.types.get(layout.ty).name.as_deref() == Some(mo_def::API_TEST_APP)
-                && !fn_def.spec_code
-            {
-                return Err(err("ApiTest.App construction outside spec code"));
-            }
             if layout.kind == LayoutKind::Closure {
                 return Err(err("construct/reuse closure layout"));
             }
@@ -989,9 +1046,6 @@ fn verify_instruction(
         }
         Opcode::MakeCase => {
             let t = file.types.get(a[1]);
-            if t.name.as_deref() == Some(mo_def::API_TEST_APP) && !fn_def.spec_code {
-                return Err(err("ApiTest.App construction outside spec code"));
-            }
             if t.kind != TypeKind::Choice {
                 return Err(err("make_case needs choice"));
             }
@@ -2038,10 +2092,7 @@ impl<'a> Flow<'a> {
 
         if self.replay_pc == Some(pc) {
             for (slot, &st) in self.readable.iter_mut().zip(&state[..reg_count]) {
-                *slot = matches!(
-                    st,
-                    STATE_VALUE | STATE_OWNED | STATE_BORROWED | STATE_APP_METHOD
-                );
+                *slot = matches!(st, STATE_VALUE | STATE_OWNED | STATE_BORROWED);
             }
         }
         if let Some(visit) = visitor.as_mut()
@@ -2051,14 +2102,6 @@ impl<'a> Flow<'a> {
         }
 
         let mut move_state = 0u32;
-        let mut app_method = op == Opcode::CaseField
-            && self
-                .file
-                .types
-                .get(self.fn_def.register_types[a[1] as usize])
-                .name
-                .as_deref()
-                == Some(mo_def::API_TEST_APP);
         for i in 0..count {
             let mode = self.operand_access(pc, i);
             if matches!(
@@ -2069,14 +2112,6 @@ impl<'a> Flow<'a> {
             }
             let r = a[i as usize] as usize;
             let s = state[r];
-            if s == STATE_APP_METHOD {
-                match (op, i) {
-                    (Opcode::Move | Opcode::Dup, 1) => app_method = true,
-                    (Opcode::CallClosure, 1) | (Opcode::TailCallClosure, 0) | (Opcode::Drop, 0) => {
-                    }
-                    _ => return Err(self.refuse(pc, "ApiTest.App method cannot escape")),
-                }
-            }
             self.charge(pc, 1)?;
             let consumes = matches!(mode, OperandAccess::TokenConsume | OperandAccess::Consume)
                 || (mode == OperandAccess::Move && owned(s));
@@ -2085,10 +2120,7 @@ impl<'a> Flow<'a> {
                 if s < STATE_TOKEN {
                     return Err(self.refuse(pc + 1 + i, "register is not a token"));
                 }
-            } else if !matches!(
-                s,
-                STATE_VALUE | STATE_OWNED | STATE_BORROWED | STATE_APP_METHOD
-            ) {
+            } else if !matches!(s, STATE_VALUE | STATE_OWNED | STATE_BORROWED) {
                 return Err(self.refuse(pc + 1 + i, "register is not readable"));
             }
             if mode == OperandAccess::Move {
@@ -2160,8 +2192,6 @@ impl<'a> Flow<'a> {
                 STATE_TOKEN + self.reset[pc as usize]
             } else if op == Opcode::Clear {
                 STATE_UNDEFINED
-            } else if app_method {
-                STATE_APP_METHOD
             } else if op == Opcode::Move {
                 move_state
             } else if self.file.types.is_reference(self.fn_def.register_types[r]) {
@@ -2174,10 +2204,7 @@ impl<'a> Flow<'a> {
                 STATE_VALUE
             };
             if visitor.is_some() {
-                self.readable[r] = matches!(
-                    state[r],
-                    STATE_VALUE | STATE_OWNED | STATE_BORROWED | STATE_APP_METHOD
-                );
+                self.readable[r] = matches!(state[r], STATE_VALUE | STATE_OWNED | STATE_BORROWED);
             }
         }
 
@@ -2233,10 +2260,7 @@ impl<'a> Flow<'a> {
         }
         if visitor.is_some() {
             for (slot, &st) in self.readable.iter_mut().zip(&state[..reg_count]) {
-                *slot = matches!(
-                    st,
-                    STATE_VALUE | STATE_OWNED | STATE_BORROWED | STATE_APP_METHOD
-                );
+                *slot = matches!(st, STATE_VALUE | STATE_OWNED | STATE_BORROWED);
             }
         }
 
@@ -2309,10 +2333,8 @@ impl<'a> Flow<'a> {
                     let r = change.reg as usize;
                     state[r] = change.state;
                     if visitor.is_some() && r < reg_count {
-                        self.readable[r] = matches!(
-                            change.state,
-                            STATE_VALUE | STATE_OWNED | STATE_BORROWED | STATE_APP_METHOD
-                        );
+                        self.readable[r] =
+                            matches!(change.state, STATE_VALUE | STATE_OWNED | STATE_BORROWED);
                     }
                 }
             }
@@ -2453,10 +2475,7 @@ fn externally_callable_functions(file: &BytecodeFile) -> Result<Vec<bool>, LoadE
             ext[i] = true;
         }
         let name = file.function_name(i as u32);
-        if (f.module == 0 && name == "main")
-            || name.ends_with(".%api.wire")
-            || name.ends_with(".%api.job")
-        {
+        if f.module == 0 && name == "main" {
             ext[i] = true;
         }
         let mut pc = 0;
@@ -2525,7 +2544,11 @@ fn scan_closure_storage_in_fn(
             Opcode::Host
                 if matches!(
                     HostOpId::from_u32(a[1]),
-                    Some(HostOpId::ProcessesSpawn | HostOpId::ProcessesSpawnLinked)
+                    Some(
+                        HostOpId::ProcessesSpawn
+                            | HostOpId::ProcessesSpawnLinked
+                            | HostOpId::HttpListenerAcceptSpawn
+                    )
                 ) => {}
             Opcode::Ret => mark_fn_regs(file, f, &a[..1], reg_stored),
             Opcode::SetGlobal => mark_fn_regs(file, f, &a[1..2], reg_stored),
@@ -2617,6 +2640,8 @@ fn worker_capture_types(
 ) -> Result<Vec<u32>, LoadError> {
     use std::collections::{HashMap, HashSet};
     let mut incoming = HashMap::<(usize, u32), Vec<RegisterUse>>::new();
+    let mut closure_incoming = HashMap::<(usize, u32), Vec<RegisterUse>>::new();
+    let mut all_closure_captures = HashMap::<u32, Vec<u32>>::new();
     let mut predecessors = HashMap::<(usize, u32), Vec<u32>>::new();
     let mut budget = 0usize;
     for (i, f) in file.functions.iter().enumerate() {
@@ -2634,6 +2659,23 @@ fn worker_capture_types(
                     if file.types.get(f.register_types[r as usize]).kind == TypeKind::Function {
                         incoming
                             .entry((a[pos] as usize, slot as u32))
+                            .or_default()
+                            .push((i, pc, r));
+                    }
+                }
+            } else if op == Opcode::MakeClosure {
+                let callee = a[1] as usize;
+                if let Some(cf) = file.functions.get(callee) {
+                    let fn_ty = f.register_types[a[0] as usize];
+                    all_closure_captures
+                        .entry(fn_ty)
+                        .or_default()
+                        .extend(&cf.capture_types);
+                }
+                for (slot, &r) in a[2..].iter().enumerate() {
+                    if file.types.get(f.register_types[r as usize]).kind == TypeKind::Function {
+                        closure_incoming
+                            .entry((callee, slot as u32))
                             .or_default()
                             .push((i, pc, r));
                     }
@@ -2709,6 +2751,22 @@ fn worker_capture_types(
                         }
                     }
                 }
+                Opcode::Field
+                    if file.types.get(f.register_types[a[1] as usize]).kind == TypeKind::Env =>
+                {
+                    let target_fn =
+                        file.types.get(f.register_types[a[1] as usize]).function as usize;
+                    let slot = a[2];
+                    if let Some(sites) = closure_incoming.get(&(target_fn, slot)) {
+                        pending.extend(sites);
+                    } else {
+                        let fn_ty = f.register_types[r as usize];
+                        if let Some(caps) = all_closure_captures.get(&fn_ty) {
+                            stored.extend(caps);
+                        }
+                        stored.push(fn_ty);
+                    }
+                }
                 _ => stored.push(f.register_types[r as usize]),
             }
         }
@@ -2728,8 +2786,7 @@ fn verify_spawn_captures(file: &BytecodeFile, workers: Vec<RegisterUse>) -> Resu
             continue;
         }
         let ty = file.types.get(id);
-        if ty.name.as_deref() == Some(mo_def::API_TEST_APP)
-            || ty.kind == TypeKind::Env
+        if ty.kind == TypeKind::Env
             || matches!(
                 ty.capability,
                 Some(
@@ -2739,6 +2796,12 @@ fn verify_spawn_captures(file: &BytecodeFile, workers: Vec<RegisterUse>) -> Resu
                         | Capability::Database
                         | Capability::Process
                         | Capability::Random
+                        | Capability::HttpListener
+                        | Capability::HttpExchange
+                        | Capability::HttpBodyReader
+                        | Capability::HttpBodyWriter
+                        | Capability::HttpSseStream
+                        | Capability::HttpWebSocket
                 )
             )
         {
@@ -2775,6 +2838,8 @@ fn verify_cross_function_rules(file: &BytecodeFile) -> Result<(), (LoadError, Op
                     Some(HostOpId::ProcessesSpawn | HostOpId::ProcessesSpawnLinked)
                 ) {
                     workers.push((i, pc, a[4]));
+                } else if HostOpId::from_u32(a[1]) == Some(HostOpId::HttpListenerAcceptSpawn) {
+                    workers.push((i, pc, a[5]));
                 }
                 if let Some(host_op) = HostOpId::from_u32(a[1])
                     && matches!(
@@ -2851,16 +2916,15 @@ fn verify_cross_function_rules(file: &BytecodeFile) -> Result<(), (LoadError, Op
         }
     }
     for (i, fn_def) in file.functions.iter().enumerate() {
-        if !fn_def.spec_code && reaches[i] {
-            let name = file.function_name(i as u32);
-            let reason = if fn_def.module == 0 && name == "main" {
-                "Sqlite.stats reachable from main"
-            } else if name.ends_with(".%api.wire") || name.ends_with(".%api.job") {
-                "Sqlite.stats reachable from api dispatcher"
-            } else {
-                continue;
-            };
-            return Err((LoadError::invalid(PAYLOAD_OFFSET, reason), Some(i as u32)));
+        if !fn_def.spec_code
+            && reaches[i]
+            && fn_def.module == 0
+            && file.function_name(i as u32) == "main"
+        {
+            return Err((
+                LoadError::invalid(PAYLOAD_OFFSET, "Sqlite.stats reachable from main"),
+                Some(i as u32),
+            ));
         }
     }
     Ok(())

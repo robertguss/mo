@@ -6,11 +6,11 @@ use std::path::PathBuf;
 
 const PROTOCOL_SOURCES: &[&str] = &[
     "runtime/mcp-fetch.mo",
-    "runtime/http-server.mo",
+    "runtime/http-wire.mo",
     "runtime/http-authority.mo",
     "runtime/http-policy.mo",
     "runtime/http-body.mo",
-    "runtime/mcp.mo",
+    "runtime/mcp-proto.mo",
     "runtime/mcp-number.mo",
     "runtime/mcp-type.mo",
     "runtime/mcp-schema.mo",

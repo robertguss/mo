@@ -7,7 +7,10 @@ def capTable : List (String × Cap) :=
    ("random", .random), ("args", .args), ("env", .env), ("network", .network),
    ("connection", .connection), ("sqlite", .sqlite), ("database", .database),
    ("command", .command), ("secureRandom", .secureRandom), ("file", .file), ("process", .process),
-   ("processes", .processes), ("monitorRef", .monitorRef), ("processId", .processId)]
+   ("processes", .processes), ("monitorRef", .monitorRef), ("processId", .processId),
+   ("httpServer", .httpServer), ("httpListener", .httpListener), ("httpExchange", .httpExchange),
+   ("httpBodyReader", .httpBodyReader), ("httpBodyWriter", .httpBodyWriter),
+   ("httpSseStream", .httpSseStream), ("httpWebSocket", .httpWebSocket)]
 
 def enumOut [BEq α] (table : List (String × α)) (v : α) : Sexp :=
   tag ((table.find? (fun (_, a) => a == v)).map Prod.fst |>.getD "invalid")
@@ -26,7 +29,8 @@ def tyAtoms : List (String × Ty) :=
    ("simulation", .simulation), ("simulationError", .simulationError),
    ("networkError", .networkError), ("sqliteValue", .sqliteValue), ("sqliteRows", .sqliteRows),
    ("sqliteError", .sqliteError),
-   ("sendError", .sendError), ("receiveError", .receiveError), ("spawnError", .spawnError), ("processError", .processError), ("exitReason", .exitReason), ("spawnOptions", .spawnOptions)]
+   ("sendError", .sendError), ("receiveError", .receiveError), ("spawnError", .spawnError), ("processError", .processError), ("exitReason", .exitReason), ("spawnOptions", .spawnOptions),
+   ("httpServerError", .httpServerError), ("httpWsMessage", .httpWsMessage)]
 
 partial def tyOut : Ty → Sexp
   | .tuple ts => tag "tuple" [seq (ts.map tyOut)]

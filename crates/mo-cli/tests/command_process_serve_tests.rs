@@ -43,18 +43,6 @@ end
 fn count(state: Int, _at: Time) : Text
   "count: #{state}"
 end
-
-api
-  actor counter: Counter
-  get "/health" health
-  mcp "/mcp"
-    Counter.count
-  end
-end
-
-fn health() : Text
-  "ok"
-end
 "#;
 
     struct RunningServer(Child);
@@ -116,14 +104,14 @@ end
         let (server, json) = wait_for_ready(&mut command, &dir.join("ready.json"))?;
         let port = ready_port(&json)?;
         assert!(
-            json.contains(&format!("\"url\":\"http://127.0.0.1:{port}\"")),
+            json.contains(&format!("\"url\":\"http://127.0.0.1:{port}/mcp\"")),
             "{json}"
         );
         let mut stream = TcpStream::connect(("127.0.0.1", port))?;
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"count","arguments":{}}}"#;
         let req = format!(
-            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nMCP-Protocol-Version: 2025-11-25\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
         stream.write_all(req.as_bytes())?;
@@ -139,18 +127,41 @@ end
 
     #[test]
     fn failed_bind_does_not_remove_running_servers_ready_file() -> Result<(), Box<dyn Error>> {
-        let api_source = r#"module App
+        let hybrid_source = r#"module App
+use HttpServer
+use Web
 
-api
-  port 8080
-  get "/health" health
+durable actor Counter
+  state Int = 0
+  calls count
 end
 
-fn health() : Text
-  "ready-ok"
+fn count(state: Int, _at: Time) : Text
+  "count: #{state}"
+end
+
+struct Ctx
+  counter: Counter
+end
+
+fn health(_ctx: Ctx, _wctx: Web.Context) : HttpServer.Response
+  HttpServer.text(200, "ready-ok")
+end
+
+fn main(http: HttpServer, procs: Processes, env: Env, counter: Counter)
+  port = (env.get("MO_PORT") or "0").to_int or 0
+  router = Web.new[Ctx]().get("/health", health)
+  listener = case HttpServer.listen(http, HttpServer.config("127.0.0.1", port))
+    Ok(l): l
+    Error(e): stop "could not listen: #{e}"
+  end
+  case Web.serve(router, Ctx(counter: counter), listener, procs)
+    Ok(_): Unit
+    Error(e): stop "serve failed: #{e}"
+  end
 end
 "#;
-        for (kind, source) in [("api", api_source), ("mcp", MCP_SOURCE)] {
+        for (kind, source) in [("hybrid", hybrid_source), ("mcp", MCP_SOURCE)] {
             let dir = temp_dir(kind)?;
             fs::write(dir.join("app.mo"), source)?;
             fs::create_dir(dir.join("first"))?;
@@ -439,14 +450,37 @@ end
         fs::write(
             &app_mo,
             r#"module App
+use HttpServer
+use Web
 
-api
-  port 8080
-  get "/health" health
+durable actor Ping
+  state Int = 0
+  calls ping
 end
 
-fn health() : Text
-  "ready-ok"
+fn ping(state: Int, _at: Time) : Text
+  state.to_text
+end
+
+struct Ctx
+  p: Ping
+end
+
+fn health(_ctx: Ctx, _wctx: Web.Context) : HttpServer.Response
+  HttpServer.json_status(200, "ready-ok")
+end
+
+fn main(http: HttpServer, procs: Processes, env: Env, p: Ping)
+  port = (env.get("MO_PORT") or "0").to_int or 0
+  router = Web.new[Ctx]().get("/health", health)
+  listener = case HttpServer.listen(http, HttpServer.config("127.0.0.1", port))
+    Ok(l): l
+    Error(e): stop "could not listen: #{e}"
+  end
+  case Web.serve(router, Ctx(p: p), listener, procs)
+    Ok(_): Unit
+    Error(e): stop "serve failed: #{e}"
+  end
 end
 "#,
         )?;
@@ -832,64 +866,6 @@ end
         );
 
         let _ = fs::remove_dir_all(&dir);
-        Ok(())
-    }
-
-    #[test]
-    fn serve_injects_unspoofable_peer_ip_header() -> Result<(), Box<dyn Error>> {
-        let dir = temp_dir("peer-ip")?;
-        fs::write(
-            dir.join("app.mo"),
-            r##"module App
-use Api
-
-api
-  port 8080
-  get "/peer" show_peer
-end
-
-fn show_peer(req: Api.Request) : Api.Response
-  all = req.headers_named("X-Mo-Peer-Ip")
-  Api.text_response(200, all.join(","))
-end
-"##,
-        )?;
-        let ready = dir.join("ready.json");
-        let mut command = Command::new(mo_bin());
-        command.current_dir(&dir).args([
-            "serve",
-            "app.mo",
-            "--bind",
-            "127.0.0.1",
-            "--port",
-            "0",
-            "--data",
-            ".",
-            "--ready-file",
-            "ready.json",
-        ]);
-        let (server, json) = wait_for_ready(&mut command, &ready)?;
-        let port = ready_port(&json)?;
-
-        let mut stream = TcpStream::connect(("127.0.0.1", port))?;
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-        stream.write_all(
-            format!(
-                "GET /peer HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Mo-Peer-Ip: 8.8.8.8\r\nx-mo-peer-ip: 1.1.1.1\r\nConnection: close\r\n\r\n"
-            )
-            .as_bytes(),
-        )?;
-        stream.flush()?;
-        let mut raw = String::new();
-        stream.read_to_string(&mut raw)?;
-        let body = raw
-            .split_once("\r\n\r\n")
-            .map(|(_, b)| b)
-            .ok_or("missing HTTP response body")?;
-        assert_eq!(body, "127.0.0.1", "raw response:\n{raw}");
-
-        drop(server);
-        fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }

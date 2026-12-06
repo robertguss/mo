@@ -11,10 +11,10 @@ use mo_base::{
 };
 use mo_bytecode::load as load_bytecode;
 use mo_check::{
-    ApiAuthMode, ApiMethod, CheckedBody, CheckedFuncId, CheckedFunction, CheckedProgram,
-    CheckedSpecKind, FunctionSignature, LibraryMode, LoadOptions, ModuleId, ServiceReply,
-    SourceTypeKind, SymRef, TypeId, check_program, default_embedded_library, default_library_root,
-    find_durable_actor, is_capability_name, load_bundle_with_template, load_program_bytes,
+    CheckedBody, CheckedFuncId, CheckedFunction, CheckedProgram, CheckedSpecKind,
+    FunctionSignature, LibraryMode, LoadOptions, ModuleId, ServiceReply, SourceTypeKind, SymRef,
+    TypeId, check_program, default_embedded_library, default_library_root, find_durable_actor,
+    is_capability_name, load_bundle_with_template, load_program_bytes,
 };
 use mo_codegen::compile_services;
 use mo_core::check_program_services;
@@ -334,14 +334,6 @@ fn collect_program_caps(prog: &CheckedProgram) -> Vec<String> {
             collect_caps_in_type(prog, ty, &mut caps);
         }
     }
-    for api in &prog.apis {
-        if prog.modules.module(api.module).library {
-            continue;
-        }
-        for c in &api.capabilities {
-            caps.insert(c.clone());
-        }
-    }
     caps.into_iter().collect()
 }
 
@@ -407,11 +399,22 @@ fn scan_attenuations_body(
             "Network.allow_hosts" | "Command.allow_programs"
         );
         let is_max_children = native == "Processes.max_children";
-        if !is_within && !is_ro && !is_hosts && !is_max_children {
+        let is_allow_bind = native == "HttpServer.allow_bind";
+        if !is_within && !is_ro && !is_hosts && !is_max_children && !is_allow_bind {
             continue;
         }
         let mut entry = format!("{native}(");
-        if (is_within || is_hosts || is_max_children) && e.operands.len() >= 2 {
+        if is_allow_bind && e.operands.len() >= 3 {
+            match format_attenuation_arg(sources, tree, body, e.operands[1]) {
+                Some(arg) => entry.push_str(&arg),
+                None => entry.push_str("<dynamic>"),
+            }
+            entry.push_str(", ");
+            match format_attenuation_arg(sources, tree, body, e.operands[2]) {
+                Some(arg) => entry.push_str(&arg),
+                None => entry.push_str("<dynamic>"),
+            }
+        } else if (is_within || is_hosts || is_max_children) && e.operands.len() >= 2 {
             match format_attenuation_arg(sources, tree, body, e.operands[1]) {
                 Some(arg) => entry.push_str(&arg),
                 None => entry.push_str("<dynamic>"),
@@ -604,88 +607,6 @@ fn collect_public_surface(side: &Side, prog: &CheckedProgram) -> Vec<PubItem> {
                 kind: "timer",
                 name: format!("service.timer.{}", tsym.name),
                 sig: format!("every {iv_text}"),
-            });
-        }
-    }
-
-    for api in &prog.apis {
-        let m = prog.modules.module(api.module);
-        if m.library {
-            continue;
-        }
-        if let Some(ref cors) = api.cors {
-            items.push(PubItem {
-                kind: "api_cors",
-                name: "api.cors".to_string(),
-                sig: cors.clone(),
-            });
-        }
-        for ac in &api.actors {
-            let mut sig = String::new();
-            format_type(prog, ac.ty, &mut sig);
-            items.push(PubItem {
-                kind: "api_actor",
-                name: format!("api.actor.{}", ac.name),
-                sig,
-            });
-        }
-        for st in &api.statics {
-            items.push(PubItem {
-                kind: "api_static",
-                name: format!("api.static.{}", st.prefix),
-                sig: st.dir.clone(),
-            });
-        }
-        for job in &api.jobs {
-            let fn_def = prog.function(job.function);
-            let mut sig = String::new();
-            if job.has_schedule {
-                let iv_text = m
-                    .syntax
-                    .tree
-                    .node(job.syntax)
-                    .children
-                    .get(2)
-                    .and_then(|c| *c)
-                    .and_then(|id| slice_source_span(&side.sources, m.syntax.tree.node(id).span))
-                    .unwrap_or("");
-                let _ = write!(sig, "[every {iv_text}] ");
-            }
-            format_function_sig(
-                prog,
-                &prog.signatures.functions[fn_def.signature.index()],
-                &mut sig,
-            );
-            items.push(PubItem {
-                kind: "api_job",
-                name: format!("api.job.{}", job.name),
-                sig,
-            });
-        }
-        for rt in &api.routes {
-            let method = match rt.method {
-                ApiMethod::Get => "GET",
-                ApiMethod::Post => "POST",
-                ApiMethod::Put => "PUT",
-                ApiMethod::Patch => "PATCH",
-                ApiMethod::Delete => "DELETE",
-            };
-            let fn_def = prog.function(rt.function);
-            let mut sig = String::new();
-            match rt.auth_mode {
-                ApiAuthMode::None => {}
-                ApiAuthMode::Required => sig.push_str("[auth] "),
-                ApiAuthMode::Optional => sig.push_str("[auth?] "),
-            }
-            format_function_sig(
-                prog,
-                &prog.signatures.functions[fn_def.signature.index()],
-                &mut sig,
-            );
-            items.push(PubItem {
-                kind: "api_route",
-                name: format!("api.route.{method} {}", rt.path),
-                sig,
             });
         }
     }
@@ -2140,6 +2061,51 @@ mod tests {
         assert_eq!(code, 0, "stderr: {err_str}\nstdout: {out_str}");
         assert!(
             out_str.contains("+ function Main.ping"),
+            "unexpected diff output:\n{out_str}"
+        );
+    }
+
+    #[test]
+    fn http_server_allow_bind_removal_is_reported_in_authority_diff() {
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).expect("random test suffix");
+        let dir =
+            std::env::temp_dir().join(format!("mo-diff-allow-bind-{}", u64::from_le_bytes(rnd)));
+        fs::create_dir_all(dir.join("v1")).expect("create v1");
+        fs::create_dir_all(dir.join("v2")).expect("create v2");
+        let _guard = TempDirGuard { path: dir.clone() };
+
+        let v1 = dir.join("v1/main.mo");
+        let v2 = dir.join("v2/main.mo");
+        fs::write(
+            &v1,
+            "module Main\nuse HttpServer\nfn main(http: HttpServer)\n  narrowed = http.allow_bind(\"127.0.0.1\", 8080)\n  case narrowed.bind(\"127.0.0.1\", 8080, None, 1024, 1.second)\n    Ok(l): l.close\n    Error(_): Unit\n  end\nend\n",
+        )
+        .expect("write v1");
+        fs::write(
+            &v2,
+            "module Main\nuse HttpServer\nfn main(http: HttpServer)\n  case http.bind(\"0.0.0.0\", 9999, None, 1024, 1.second)\n    Ok(l): l.close\n    Error(_): Unit\n  end\nend\n",
+        )
+        .expect("write v2");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_diff(
+            &DiffOptions {
+                old_file: Some(v1.as_os_str().as_encoded_bytes()),
+                new_file: v2.as_os_str().as_encoded_bytes(),
+                json: false,
+                library: None,
+                version: "test",
+            },
+            &mut out,
+            &mut err,
+        );
+        let out_str = String::from_utf8_lossy(&out);
+        let err_str = String::from_utf8_lossy(&err);
+        assert_eq!(code, 0, "stderr: {err_str}\nstdout: {out_str}");
+        assert!(
+            out_str.contains("- attenuation HttpServer.allow_bind(\"127.0.0.1\", 8080)"),
             "unexpected diff output:\n{out_str}"
         );
     }

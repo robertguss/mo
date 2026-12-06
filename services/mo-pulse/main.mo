@@ -2,13 +2,15 @@
 ## inverted full-text search, and HTTPS uptime monitor composing three in-process actors
 ## (`AlertDedup`, `BatchWriter`, and `UptimePinger`).
 module Main
-use Api
 use Batch{BatchWriter, BufferedLog}
+use Crypto
 use Dedup{AlertDedup}
 use Http
+use HttpServer
 use Json
 use Pinger{UptimePinger, TargetHealth}
 use Unicode16
+use Web
 
 struct ErrorEvent
   service_name: Text
@@ -45,29 +47,145 @@ struct PulseOverview
 end
 
 enum PulseApiError
+  Unauthorized
   InvalidInput(reason: Text)
   UnknownMonitor(name: Text)
   PulseDbFailed(message: Text)
 end
 
-api
-  port 8104
-  sqlite db from "pulse.sqlite"
-  actor dedup: AlertDedup
-  actor batch: BatchWriter
-  actor pinger: UptimePinger
+struct App
+  sqlite: Sqlite
+  dedup: AlertDedup
+  batch: BatchWriter
+  pinger: UptimePinger
+  net: Network
+  admin_token: Text
+end
 
-  post "/errors" post_error
-  post "/logs" post_log
-  post "/logs/flush" post_flush_logs
-  get "/logs/search" get_search_logs
-  post "/monitors" post_monitor
-  post "/monitors/:name/check" post_check_monitor
-  get "/overview" get_overview
+fn open_db(app: App) : Result(Sqlite.Database, PulseApiError)
+  app.sqlite.open("pulse.sqlite").map_error(fn(e) PulseDbFailed(message: "#{e}") end)
+end
 
-  status InvalidInput(_) = 400
-  status UnknownMonitor(_) = 404
-  status PulseDbFailed(_) = 500
+fn pulse_error_status(err: PulseApiError) : Int
+  case err
+    Unauthorized: 401
+    InvalidInput(reason: _): 400
+    UnknownMonitor(name: _): 404
+    PulseDbFailed(message: _): 500
+  end
+end
+
+fn pulse_error_response(err: PulseApiError) : HttpServer.Response
+  Web.domain_error(pulse_error_status(err), err)
+end
+
+fn require_pulse_auth(app: App, wctx: Web.Context, next: fn(App, Web.Context) : HttpServer.Response) : HttpServer
+  .Response
+  if app.admin_token.trim.empty?
+    return pulse_error_response(Unauthorized)
+  end
+  case wctx.request.bearer_token
+    Some(tok) if Crypto.constant_time_eq?(tok.bytes, app.admin_token.bytes): next(app, wctx)
+    Some(_) | None: pulse_error_response(Unauthorized)
+  end
+end
+
+fn build_router() : Web.Router(App)
+  Web.new[App]().wrap(require_pulse_auth).post_json[App, ErrorEvent, ErrorReceipt, PulseApiError](
+    "/errors",
+    "Ingest an exception/error event with AlertDedup cooldown deduplication",
+    fn(app, _wctx, ev)
+      db = try open_db(app)
+      post_error(app.dedup, db, ev)
+    end,
+    pulse_error_response
+  ).post_json[App, BufferedLog, Int, PulseApiError](
+    "/logs",
+    "Buffer a structured log entry",
+    fn(app, _wctx, entry) post_log(app.batch, entry) end,
+    pulse_error_response
+  ).post(
+    "/logs/flush",
+    fn(app, _wctx)
+      db = case open_db(app)
+        Ok(d): d
+        Error(e): return pulse_error_response(e)
+      end
+      Web.json_result(post_flush_logs(app.batch, db), 200, pulse_error_response)
+    end
+  ).get(
+    "/logs/search",
+    fn(app, wctx)
+      q = case Web.query_text(wctx, "q")
+        Ok(v): v
+        Error(e): return Web.param_error_response(e)
+      end
+      db = case open_db(app)
+        Ok(d): d
+        Error(e): return pulse_error_response(e)
+      end
+      Web.json_result(get_search_logs(db, q), 200, pulse_error_response)
+    end
+  ).post_json[App, MonitorRegistration, TargetHealth, PulseApiError](
+    "/monitors",
+    "Register an HTTPS uptime target",
+    fn(app, _wctx, reg) post_monitor(app.pinger, reg) end,
+    pulse_error_response
+  ).post(
+    "/monitors/:name/check",
+    fn(app, wctx)
+      name = case Web.path_param(wctx, "name")
+        Ok(n): n
+        Error(e): return Web.param_error_response(e)
+      end
+      Web.json_result(post_check_monitor(app.pinger, app.net, name), 200, pulse_error_response)
+    end
+  ).get_json[App, PulseOverview, PulseApiError](
+    "/overview",
+    "Return aggregated multi-actor operational overview",
+    fn(app, _wctx) Ok(get_overview(app.dedup, app.batch, app.pinger)) end,
+    pulse_error_response
+  )
+end
+
+fn parse_allowed_hosts(raw: Text) : List(Text)
+  raw.split(",").map(fn(s) s.trim end).filter(fn(s) not s.empty? end)
+end
+
+fn main(
+  http: HttpServer,
+  procs: Processes,
+  sqlite: Sqlite,
+  net: Network,
+  env: Env,
+  dedup: AlertDedup,
+  batch: BatchWriter,
+  pinger: UptimePinger
+)
+  host = env.get("MO_BIND") or "127.0.0.1"
+  port = (env.get("MO_PORT") or "8104").to_int or 8104
+  admin_token = env.get("MO_ADMIN_TOKEN") or ""
+  restricted_net = net.allow_hosts(parse_allowed_hosts(env.get("MO_ALLOWED_HOSTS") or ""))
+  listener = case HttpServer.listen(http, HttpServer.config(host, port))
+    Ok(l): l
+    Error(e): stop "could not listen: #{e}"
+  end
+  case Web.serve(
+    build_router(),
+    App(
+      sqlite: sqlite,
+      dedup: dedup,
+      batch: batch,
+      pinger: pinger,
+      net: restricted_net,
+      admin_token: admin_token
+    ),
+    listener,
+    procs
+  )
+    Ok(_): Unit
+    Error(e): stop "server error: #{e}"
+  end
 end
 
 ## Extracts lowercase alphanumeric/Unicode search tokens for inverted full-text indexing.
@@ -259,72 +377,69 @@ test "three-actor composition: alert dedup, batched log search, and HTTPS uptime
   dedup = Actor.start(AlertDedup)
   batch = Actor.start(BatchWriter)
   pinger = Actor.start(UptimePinger)
-
-  e1 = ApiTest.send(
-    Main,
-    Api.post("/errors").with_json(
-      ErrorEvent(service_name: "billing", fingerprint: "E_STRIPE_TIMEOUT", message: "timeout 30s")
-    ),
-    sqlite,
-    dedup,
-    batch,
-    pinger
+  router = build_router()
+  tok = "pulse-admin-tok"
+  app = App(
+    sqlite: sqlite,
+    dedup: dedup,
+    batch: batch,
+    pinger: pinger,
+    net: Network.fake({}),
+    admin_token: tok
   )
-  assert Json.decode[ErrorReceipt](e1.text) ==
+
+  assert Web.handle(router, app, HttpServer.get("/overview")).status == 401
+
+  e1 = Web.handle(
+    router,
+    app,
+    HttpServer.post("/errors").with_bearer(tok).with_json(
+      ErrorEvent(service_name: "billing", fingerprint: "E_STRIPE_TIMEOUT", message: "timeout 30s")
+    )
+  )
+  assert Json.decode[ErrorReceipt](e1.body_text or "") ==
     Ok(ErrorReceipt(fingerprint: "E_STRIPE_TIMEOUT", alerted?: true, occurrences: 1))
 
-  e2 = ApiTest.send(
-    Main,
-    Api.post("/errors").with_json(
+  e2 = Web.handle(
+    router,
+    app,
+    HttpServer.post("/errors").with_bearer(tok).with_json(
       ErrorEvent(service_name: "billing", fingerprint: "E_STRIPE_TIMEOUT", message: "timeout 30s")
-    ),
-    sqlite,
-    dedup,
-    batch,
-    pinger
+    )
   )
-  assert Json.decode[ErrorReceipt](e2.text) ==
+  assert Json.decode[ErrorReceipt](e2.body_text or "") ==
     Ok(ErrorReceipt(fingerprint: "E_STRIPE_TIMEOUT", alerted?: false, occurrences: 2))
 
-  assert ApiTest.send(
-    Main,
-    Api.post("/logs").with_json(
+  assert Web.handle(
+    router,
+    app,
+    HttpServer.post("/logs").with_bearer(tok).with_json(
       BufferedLog(
         service_name: "auth",
         level: "error",
         message: "JWT signature expired for user 42"
       )
-    ),
-    sqlite,
-    dedup,
-    batch,
-    pinger
+    )
   ).status ==
     200
-  assert ApiTest.send(
-    Main,
-    Api.post("/logs").with_json(
+  assert Web.handle(
+    router,
+    app,
+    HttpServer.post("/logs").with_bearer(tok).with_json(
       BufferedLog(service_name: "worker", level: "info", message: "Snapshot checkpoint finished")
-    ),
-    sqlite,
-    dedup,
-    batch,
-    pinger
+    )
   ).status ==
     200
 
-  flush_resp = ApiTest.send(Main, Api.post("/logs/flush"), sqlite, dedup, batch, pinger)
-  assert Json.decode[FlushSummary](flush_resp.text) == Ok(FlushSummary(flushed: 2))
+  flush_resp = Web.handle(router, app, HttpServer.post("/logs/flush").with_bearer(tok))
+  assert Json.decode[FlushSummary](flush_resp.body_text or "") == Ok(FlushSummary(flushed: 2))
 
-  search_resp = ApiTest.send(
-    Main,
-    Api.get("/logs/search").with_query("q", "expired JWT"),
-    sqlite,
-    dedup,
-    batch,
-    pinger
+  search_resp = Web.handle(
+    router,
+    app,
+    HttpServer.get("/logs/search").with_bearer(tok).with_query("q", "expired JWT")
   )
-  assert Json.decode[List(LogHit)](search_resp.text) ==
+  assert Json.decode[List(LogHit)](search_resp.body_text or "") ==
     Ok([
       LogHit(
         id: 1,
@@ -334,33 +449,28 @@ test "three-actor composition: alert dedup, batched log search, and HTTPS uptime
       )
     ])
 
-  assert ApiTest.send(
-    Main,
-    Api.post("/monitors").with_json(
+  assert Web.handle(
+    router,
+    app,
+    HttpServer.post("/monitors").with_bearer(tok).with_json(
       MonitorRegistration(name: "prod-api", url: "https://api.mo.dev/health")
-    ),
-    sqlite,
-    dedup,
-    batch,
-    pinger
+    )
   ).status ==
     200
 
   probe_req = Http.get("https://api.mo.dev/health")
-  net_down = Network.fake(Http.replies([(probe_req, Http.reply(503, "unavailable"))]))
-  chk_resp = ApiTest.send(
-    Main,
-    Api.post("/monitors/prod-api/check"),
-    sqlite,
-    net_down,
-    dedup,
-    batch,
-    pinger
+  net_down = Network.fake(Http.replies([(probe_req, Http.reply(503, "unavailable"))])).allow_hosts([
+    "api.mo.dev"
+  ])
+  chk_resp = Web.handle(
+    router,
+    App(sqlite: sqlite, dedup: dedup, batch: batch, pinger: pinger, net: net_down, admin_token: tok),
+    HttpServer.post("/monitors/prod-api/check").with_bearer(tok)
   )
-  assert Json.decode[TargetHealth](chk_resp.text) is Ok(th)
+  assert Json.decode[TargetHealth](chk_resp.body_text or "") is Ok(th)
   assert not th.up? and th.consecutive_failures == 1
 
-  ov_resp = ApiTest.send(Main, Api.get("/overview"), sqlite, dedup, batch, pinger)
-  assert Json.decode[PulseOverview](ov_resp.text) is Ok(ov)
+  ov_resp = Web.handle(router, app, HttpServer.get("/overview").with_bearer(tok))
+  assert Json.decode[PulseOverview](ov_resp.body_text or "") is Ok(ov)
   assert ov.suppressed_alerts == 1 and ov.pending_logs == 0 and ov.targets.size == 1
 end

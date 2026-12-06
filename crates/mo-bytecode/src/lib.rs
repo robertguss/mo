@@ -161,10 +161,17 @@ pub enum Capability {
     Mailbox = 20,
     MonitorRef = 21,
     ProcessId = 22,
+    HttpServer = 23,
+    HttpListener = 24,
+    HttpExchange = 25,
+    HttpBodyReader = 26,
+    HttpBodyWriter = 27,
+    HttpSseStream = 28,
+    HttpWebSocket = 29,
 }
 
 impl Capability {
-    pub const COUNT: usize = 21;
+    pub const COUNT: usize = 28;
 
     pub const fn has_message(self) -> bool {
         matches!(self, Self::Pid | Self::Mailbox)
@@ -193,6 +200,13 @@ impl Capability {
             20 => Some(Self::Mailbox),
             21 => Some(Self::MonitorRef),
             22 => Some(Self::ProcessId),
+            23 => Some(Self::HttpServer),
+            24 => Some(Self::HttpListener),
+            25 => Some(Self::HttpExchange),
+            26 => Some(Self::HttpBodyReader),
+            27 => Some(Self::HttpBodyWriter),
+            28 => Some(Self::HttpSseStream),
+            29 => Some(Self::HttpWebSocket),
             _ => None,
         }
     }
@@ -220,6 +234,13 @@ impl Capability {
             Self::Mailbox => "Mailbox",
             Self::MonitorRef => "MonitorRef",
             Self::ProcessId => "ProcessId",
+            Self::HttpServer => "HttpServer",
+            Self::HttpListener => "HttpServer.Listener",
+            Self::HttpExchange => "HttpServer.Exchange",
+            Self::HttpBodyReader => "HttpServer.BodyReader",
+            Self::HttpBodyWriter => "HttpServer.BodyWriter",
+            Self::HttpSseStream => "HttpServer.SseStream",
+            Self::HttpWebSocket => "HttpServer.WebSocket",
         }
     }
 }

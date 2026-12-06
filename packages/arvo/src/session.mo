@@ -15,7 +15,7 @@ revoke_all_for_member,
 prune_expired,
 attach_cookie,
 clear_cookie
-use Api
+use HttpServer
 use Cookie
 use Crypto
 
@@ -143,7 +143,7 @@ end
 
 ## Authenticates the session cookie on `req`, verifies expiry and revocation in SQLite,
 ## updates `last_seen_at`, and fails closed (`Ok(None)`) on missing/tampered/expired/revoked cookies.
-fn load(req: Api.Request, db: Sqlite.Database, clock: Clock, key: Bytes, cfg: SessionConfig) : Result(
+fn load(req: HttpServer.Request, db: Sqlite.Database, clock: Clock, key: Bytes, cfg: SessionConfig) : Result(
   Option(Session),
   SessionError
 )
@@ -245,7 +245,6 @@ end
 
 ## Deletes sessions whose `expires_at <= clock.now`, returning the count deleted.
 fn prune_expired(db: Sqlite.Database, clock: Clock) : Result(Int, SqliteError)
-  # Older rows omit the fraction at whole seconds and trim trailing fractional zeros.
   expiry_key = "substr(expires_at, 1, 19) || '.' || substr(substr(rtrim(expires_at, 'Z'), 21) || '000000', 1, 6) || 'Z'"
   exec = try db.execute(
     "DELETE FROM arvo_sessions WHERE (#{expiry_key}) <= ?",
@@ -255,12 +254,13 @@ fn prune_expired(db: Sqlite.Database, clock: Clock) : Result(Int, SqliteError)
 end
 
 ## Attaches the `HttpOnly` session cookie to `res`.
-fn attach_cookie(res: Api.Response, cookie_val: Text, cfg: SessionConfig) : Api.Response
+fn attach_cookie(res: HttpServer.Response, cookie_val: Text, cfg: SessionConfig) : HttpServer
+  .Response
   Cookie.set(res, cfg.cookie_name, cookie_val, Cookie.session_options(cfg.secure?, cfg.ttl_seconds))
 end
 
 ## Appends a cookie-clearing `Set-Cookie` header for `cfg.cookie_name`.
-fn clear_cookie(res: Api.Response, cfg: SessionConfig) : Api.Response
+fn clear_cookie(res: HttpServer.Response, cfg: SessionConfig) : HttpServer.Response
   Cookie.clear(res, cfg.cookie_name, "/", cfg.secure?)
 end
 
@@ -284,7 +284,7 @@ test "session create, load, AAD binding, rotation, expiry, and revocation"
   cfg = SessionConfig(cookie_name: "arvo_session", ttl_seconds: 3600, secure?: true)
 
   assert create(db, rng, clock0, "short".bytes, "mem_1", cfg) == Error(InvalidKey)
-  assert load(Api.get("/"), db, clock0, "short".bytes, cfg) == Error(InvalidKey)
+  assert load(HttpServer.get("/"), db, clock0, "short".bytes, cfg) == Error(InvalidKey)
 
   (sess1, cval1) = must_ok_session(create(db, rng, clock0, key, "mem_1", cfg))
   assert sess1.member_id == "mem_1"
@@ -295,7 +295,7 @@ test "session create, load, AAD binding, rotation, expiry, and revocation"
   )
   assert raw_rows.rows.size == 1
 
-  req1 = Api.get("/").with_header("Cookie", "arvo_session=#{cval1}")
+  req1 = HttpServer.get("/").with_header("Cookie", "arvo_session=#{cval1}")
   clock_later = Clock.fixed(t0 + 10.minutes)
   assert must_ok_session(load(req1, db, clock_later, key, cfg)) == Some(sess1)
 
@@ -306,9 +306,9 @@ test "session create, load, AAD binding, rotation, expiry, and revocation"
 
   assert must_ok_session(load(req1, db, clock_later, wrong_key, cfg)) == None
   other_cfg = SessionConfig(cookie_name: "other_cookie", ttl_seconds: 3600, secure?: true)
-  other_req = Api.get("/").with_header("Cookie", "other_cookie=#{cval1}")
+  other_req = HttpServer.get("/").with_header("Cookie", "other_cookie=#{cval1}")
   assert must_ok_session(load(other_req, db, clock_later, key, other_cfg)) == None
-  tampered = Api.get("/").with_header(
+  tampered = HttpServer.get("/").with_header(
     "Cookie",
     "arvo_session=AAAA#{cval1.drop_prefix("AAAA") or cval1}"
   )
@@ -322,30 +322,30 @@ test "session create, load, AAD binding, rotation, expiry, and revocation"
   (sess3, cval3) = must_ok_session(rotate(db, rng, clock0, key, sess2.id, "mem_1", cfg))
   assert sess3.id != sess2.id
   assert must_ok_session(
-    load(Api.get("/").with_header("Cookie", "arvo_session=#{cval2}"), db, clock0, key, cfg)
+    load(HttpServer.get("/").with_header("Cookie", "arvo_session=#{cval2}"), db, clock0, key, cfg)
   ) ==
     None
   assert must_ok_session(
-    load(Api.get("/").with_header("Cookie", "arvo_session=#{cval3}"), db, clock0, key, cfg)
+    load(HttpServer.get("/").with_header("Cookie", "arvo_session=#{cval3}"), db, clock0, key, cfg)
   ) ==
     Some(sess3)
 
   _s4 = must_ok_session(create(db, rng, clock0, key, "mem_1", cfg))
   assert must_ok_session(revoke_all_for_member(db, "mem_1")) == 2
   assert must_ok_session(
-    load(Api.get("/").with_header("Cookie", "arvo_session=#{cval3}"), db, clock0, key, cfg)
+    load(HttpServer.get("/").with_header("Cookie", "arvo_session=#{cval3}"), db, clock0, key, cfg)
   ) ==
     None
 
   (sess5, cval5) = must_ok_session(create(db, rng, clock0, key, "mem_2", cfg))
-  res_attached = attach_cookie(Api.no_content(), cval5, cfg)
+  res_attached = attach_cookie(HttpServer.no_content(), cval5, cfg)
   assert (res_attached.header("Set-Cookie") or "").starts_with?("arvo_session=")
   _rev = must_ok_session(revoke(db, sess5.id))
   assert must_ok_session(
-    load(Api.get("/").with_header("Cookie", "arvo_session=#{cval5}"), db, clock0, key, cfg)
+    load(HttpServer.get("/").with_header("Cookie", "arvo_session=#{cval5}"), db, clock0, key, cfg)
   ) ==
     None
-  res_cleared = clear_cookie(Api.no_content(), cfg)
+  res_cleared = clear_cookie(HttpServer.no_content(), cfg)
   assert (res_cleared.header("Set-Cookie") or "").contains?("Max-Age=0")
 end
 
@@ -377,7 +377,12 @@ test "prune_expired handles legacy and fixed-width rows at the exact microsecond
   db = must_ok_session(Sqlite.in_memory().open("mixed.db"))
   _init = must_ok_session(init_schema(db))
   seed = "INSERT INTO arvo_sessions (id, member_id, token_hash, csrf_token, expires_at, last_seen_at, created_at) VALUES (?1, 'member', ?1, 'csrf', ?1, ?1, ?1)"
-  for stamp in ["2026-11-21T12:00:00Z", "2026-11-21T12:00:00.1Z", "2026-11-21T12:00:00.100000Z", "2026-11-21T12:00:00.100001Z"]
+  for stamp in [
+    "2026-11-21T12:00:00Z",
+    "2026-11-21T12:00:00.1Z",
+    "2026-11-21T12:00:00.100000Z",
+    "2026-11-21T12:00:00.100001Z"
+  ]
     _row = must_ok_session(db.execute(seed, [Sqlite.String(stamp)]))
   end
   whole = Time.parse("2026-11-21T12:00:00Z") or stop "whole"

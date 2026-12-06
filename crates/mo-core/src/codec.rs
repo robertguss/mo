@@ -707,6 +707,8 @@ impl<'a> Decoder<'a> {
                         "processError" => Some(Ty::ProcessError),
                         "exitReason" => Some(Ty::ExitReason),
                         "spawnOptions" => Some(Ty::SpawnOptions),
+                        "httpServerError" => Some(Ty::HttpServerError),
+                        "httpWsMessage" => Some(Ty::HttpWsMessage),
                         "sqliteError" => Some(Ty::SqliteError),
                         _ => None,
                     };
@@ -2864,6 +2866,8 @@ impl<'a> Printer<'a> {
                         Ty::ProcessError => self.write_nullary("processError", depth)?,
                         Ty::ExitReason => self.write_nullary("exitReason", depth)?,
                         Ty::SpawnOptions => self.write_nullary("spawnOptions", depth)?,
+                        Ty::HttpServerError => self.write_nullary("httpServerError", depth)?,
+                        Ty::HttpWsMessage => self.write_nullary("httpWsMessage", depth)?,
                         Ty::Pid(elem) => {
                             self.begin_tagged("pid", depth)?;
                             self.push_byte(b' ')?;

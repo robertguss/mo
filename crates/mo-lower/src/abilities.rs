@@ -177,9 +177,9 @@ fn reserve_kind(
             )
         }
         DerivedKind::JsonSchema => {
-            let j_src = json_data_source(p, "Json")?;
+            let pair_src = json_schema_pair_source(p)?;
             (
-                lower_type(p, j_src, None)?,
+                lower_type(p, pair_src, None)?,
                 vec![lower_type(p, list_text_src, None)?],
             )
         }
@@ -490,7 +490,9 @@ fn derive_order(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<()> {
         | Ty::ProcessError
         | Ty::ExitReason
         | Ty::SpawnOptions
-        | Ty::InboxItem(_) => {
+        | Ty::InboxItem(_)
+        | Ty::HttpServerError
+        | Ty::HttpWsMessage => {
             let ctors = lower_ctors(p, ty)?;
             let p0 = p.instances[inst_idx].fun.params[0].name.clone();
             let p1 = p.instances[inst_idx].fun.params[1].name.clone();
@@ -824,7 +826,9 @@ fn derive_text(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<()> {
         | Ty::ProcessError
         | Ty::ExitReason
         | Ty::SpawnOptions
-        | Ty::InboxItem(_) => {
+        | Ty::InboxItem(_)
+        | Ty::HttpServerError
+        | Ty::HttpWsMessage => {
             let ctors = lower_ctors(p, ty)?;
             let p0 = p.instances[inst_idx].fun.params[0].name.clone();
             let mut arms = Vec::with_capacity(ctors.len());
@@ -871,6 +875,22 @@ fn derive_text(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<()> {
                                 _ => Vec::new(),
                             };
                             Some(ls)
+                        }
+                        Ty::HttpServerError => {
+                            let ls: Vec<String> = match i {
+                                0 | 1 => vec!["host".to_string(), "port".to_string()],
+                                2 | 6 | 9 => vec!["reason".to_string()],
+                                4 => vec!["limit".to_string()],
+                                _ => Vec::new(),
+                            };
+                            Some(ls)
+                        }
+                        Ty::HttpWsMessage => {
+                            if i == 2 {
+                                Some(vec!["code".to_string(), "reason".to_string()])
+                            } else {
+                                None
+                            }
                         }
                         _ => None,
                     };
@@ -1112,7 +1132,13 @@ fn ctor_labels(
             false,
         ));
     }
-    if matches!(p.core_ty(ty), Ty::Result { .. }) {
+    if matches!(
+        (p.core_ty(ty), ctor_idx),
+        (Ty::Result { .. }, _)
+            | (Ty::HttpWsMessage, 0 | 1)
+            | (Ty::SqliteValue, 1..=4)
+            | (Ty::InboxItem(_), 0)
+    ) {
         return Ok((Vec::new(), true));
     }
     let mut out = Vec::with_capacity(count);
@@ -1157,6 +1183,17 @@ fn ctor_labels(
                 (0, 0) | (1, 0) => "host",
                 (1, 1) => "port",
                 _ => "reason",
+            },
+            Ty::HttpServerError => match (ctor_idx, j) {
+                (0 | 1, 0) => "host",
+                (0 | 1, 1) => "port",
+                (4, 0) => "limit",
+                _ => "reason",
+            },
+            Ty::HttpWsMessage => match (ctor_idx, j) {
+                (2, 0) => "code",
+                (2, 1) => "reason",
+                _ => "value",
             },
             _ => "value",
         };
@@ -1377,7 +1414,43 @@ pub(crate) fn lower_json_decode_call(
     })
 }
 
-pub(crate) fn lower_json_schema(
+fn json_schema_pair_source(p: &mut Lowering<'_>) -> LowerResult<TypeId> {
+    let text_src = p.types_overlay.builtin("Text");
+    let json_src = json_data_source(p, "Json")?;
+    let defs_src = p
+        .types_overlay
+        .builtin_applied("Map", vec![text_src, json_src]);
+    Ok(p.types_overlay.tuple(vec![json_src, defs_src]))
+}
+
+fn sanitize_schema_def_key(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'.' || b == b'-' {
+            out.push(char::from(b));
+        } else {
+            match b {
+                b'_' => out.push_str("__"),
+                b'(' => out.push_str("_L"),
+                b')' => out.push_str("_R"),
+                b',' => out.push_str("_C"),
+                b' ' => out.push_str("_S"),
+                b'/' => out.push_str("_D"),
+                b':' => out.push_str("_K"),
+                _ => {
+                    let hi = b"0123456789abcdef"[(b >> 4) as usize];
+                    let lo = b"0123456789abcdef"[(b & 0x0f) as usize];
+                    out.push_str("_x");
+                    out.push(char::from(hi));
+                    out.push(char::from(lo));
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn lower_json_schema_pair(
     p: &mut Lowering<'_>,
     mut proof: ProofId,
     mut subst: Option<SubstId>,
@@ -1391,7 +1464,8 @@ pub(crate) fn lower_json_schema(
     if imp.encode_function.is_some() || imp.decode_function.is_some() {
         let tmp = p.fresh()?;
         let empty = empty_json_object(p)?;
-        return p.expr_let(tmp, seen, empty);
+        let leaf = json_call(p, "schema_leaf", vec![empty])?;
+        return p.expr_let(tmp, seen, leaf);
     }
     if imp.kind == AbilityImplementationKind::Derived {
         let d_idx = reserve_kind(p, proof, subst, owner, depth, DerivedKind::JsonSchema)?;
@@ -1450,8 +1524,21 @@ pub(crate) fn lower_json_schema(
             json_call(p, "schema_type", vec![s])?
         }
     };
+    let leaf = json_call(p, "schema_leaf", vec![res])?;
     let tmp = p.fresh()?;
-    p.expr_let(tmp, seen, res)
+    p.expr_let(tmp, seen, leaf)
+}
+
+pub(crate) fn lower_json_schema(
+    p: &mut Lowering<'_>,
+    proof: ProofId,
+    subst: Option<SubstId>,
+    owner: ModuleId,
+    depth: u32,
+    seen: ExprId,
+) -> LowerResult<ExprId> {
+    let pair = lower_json_schema_pair(p, proof, subst, owner, depth, seen)?;
+    json_call(p, "schema_attach_defs", vec![pair])
 }
 
 fn sqlite_call(p: &mut Lowering<'_>, name: &str, args: Vec<ExprId>) -> LowerResult<ExprId> {
@@ -1899,7 +1986,7 @@ fn part_json_schema(
         let d = &p.derived[derived_idx];
         (p.proof(d.proof).parts[part], d.subst, d.owner, d.depth)
     };
-    lower_json_schema(p, pr, subst, owner, depth, seen)
+    lower_json_schema_pair(p, pr, subst, owner, depth, seen)
 }
 
 fn encode_lambda(
@@ -2813,20 +2900,23 @@ fn schema_fields_object(
 ) -> LowerResult<ExprId> {
     let text_src = p.types_overlay.builtin("Text");
     let text_ty = lower_type(p, text_src, None)?;
-    let json_ty = p.instances[p.derived[derived_idx].instance].fun.ret;
-    let mut flat = Vec::with_capacity(ctor.fields.len() * 2);
+    let pair_src = json_schema_pair_source(p)?;
+    let field_entry_src = p.types_overlay.tuple(vec![text_src, pair_src]);
+    let field_entry_ty = lower_type(p, field_entry_src, None)?;
+    let mut entries = Vec::with_capacity(ctor.fields.len());
     let mut req_items = Vec::new();
     for (j, f) in ctor.fields.iter().enumerate() {
-        flat.push(p.expr_text(&labels[j])?);
+        let label_expr = p.expr_text(&labels[j])?;
         let sv = p.expr_var(seen_var.to_string())?;
-        flat.push(part_json_schema(p, derived_idx, first + j, sv)?);
+        let val_pair = part_json_schema(p, derived_idx, first + j, sv)?;
+        entries.push(p.expr_tuple(vec![label_expr, val_pair])?);
         if !matches!(p.core_ty(f.ty), Ty::Option(_)) {
             req_items.push(p.expr_text(&labels[j])?);
         }
     }
-    let props_map = p.expr_lit_map(text_ty, json_ty, flat)?;
+    let fields_list = p.expr_lit_list(field_entry_ty, entries)?;
     let req_list = p.expr_lit_list(text_ty, req_items)?;
-    json_call(p, "schema_object", vec![props_map, req_list])
+    json_call(p, "schema_object_pairs", vec![fields_list, req_list])
 }
 
 fn derive_json_schema(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<()> {
@@ -2837,7 +2927,7 @@ fn derive_json_schema(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<(
     p.span = span;
     let text_src = p.types_overlay.builtin("Text");
     let text_ty = lower_type(p, text_src, None)?;
-    let json_ty = p.instances[inst_idx].fun.ret;
+    let pair_ty = p.instances[inst_idx].fun.ret;
     let orig_seen_var = p.instances[inst_idx].fun.params[0].name.clone();
     let is_data = matches!(p.core_ty(ty), Ty::Data(_));
 
@@ -2851,17 +2941,17 @@ fn derive_json_schema(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<(
         Ty::List(_) | Ty::Set(_) => {
             let sv = p.expr_var(next_seen_var.clone())?;
             let inner = part_json_schema(p, derived_idx, 0, sv)?;
-            json_call(p, "schema_array", vec![inner])?
+            json_call(p, "schema_wrap_array", vec![inner])?
         }
         Ty::Map { .. } => {
             let sv = p.expr_var(next_seen_var.clone())?;
             let inner = part_json_schema(p, derived_idx, 1, sv)?;
-            json_call(p, "schema_map", vec![inner])?
+            json_call(p, "schema_wrap_map", vec![inner])?
         }
         Ty::Option(_) => {
             let sv = p.expr_var(next_seen_var.clone())?;
             let inner = part_json_schema(p, derived_idx, 0, sv)?;
-            json_call(p, "schema_nullable", vec![inner])?
+            json_call(p, "schema_wrap_nullable", vec![inner])?
         }
         Ty::Tuple(ref parts) => {
             let mut items = Vec::with_capacity(parts.len());
@@ -2869,8 +2959,8 @@ fn derive_json_schema(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<(
                 let sv = p.expr_var(next_seen_var.clone())?;
                 items.push(part_json_schema(p, derived_idx, i, sv)?);
             }
-            let lst = p.expr_lit_list(json_ty, items)?;
-            json_call(p, "schema_tuple", vec![lst])?
+            let lst = p.expr_lit_list(pair_ty, items)?;
+            json_call(p, "schema_tuple_pairs", vec![lst])?
         }
         _ => {
             let ctors = lower_ctors(p, ty)?;
@@ -2884,7 +2974,8 @@ fn derive_json_schema(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<(
                     tags.push(p.expr_text(&t)?);
                 }
                 let tag_list = p.expr_lit_list(text_ty, tags)?;
-                json_call(p, "schema_enum_strings", vec![tag_list])?
+                let sch = json_call(p, "schema_enum_strings", vec![tag_list])?;
+                json_call(p, "schema_leaf", vec![sch])?
             } else {
                 let mut variants = Vec::with_capacity(ctors.len());
                 let mut first = 0usize;
@@ -2893,7 +2984,8 @@ fn derive_json_schema(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<(
                     let v = if ctor.fields.is_empty() {
                         let te = p.expr_text(&tag)?;
                         let one_list = p.expr_lit_list(text_ty, vec![te])?;
-                        json_call(p, "schema_enum_strings", vec![one_list])?
+                        let sch = json_call(p, "schema_enum_strings", vec![one_list])?;
+                        json_call(p, "schema_leaf", vec![sch])?
                     } else {
                         let (labels, unnamed) = ctor_labels(p, proof_id, ty, i, ctor)?;
                         let inner = if unnamed {
@@ -2910,20 +3002,20 @@ fn derive_json_schema(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<(
                             )?
                         };
                         let te = p.expr_text(&tag)?;
-                        json_call(p, "schema_tagged_case", vec![te, inner])?
+                        json_call(p, "schema_wrap_tagged", vec![te, inner])?
                     };
                     variants.push(v);
                     first += ctor.fields.len();
                 }
-                let var_list = p.expr_lit_list(json_ty, variants)?;
-                json_call(p, "schema_any_of", vec![var_list])?
+                let var_list = p.expr_lit_list(pair_ty, variants)?;
+                json_call(p, "schema_any_of_pairs", vec![var_list])?
             }
         }
     };
 
     let body = if is_data {
         let full_key = lower_type_name(p, ty)?;
-        let short_name = p.source_type(p.proof(proof_id).ty).name.clone();
+        let def_key = sanitize_schema_def_key(&full_key);
         let sv1 = p.expr_var(orig_seen_var.clone())?;
         let fk1 = p.expr_text(&full_key)?;
         let cond = p.expr_prim(
@@ -2933,8 +3025,8 @@ fn derive_json_schema(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<(
             },
             vec![sv1, fk1],
         )?;
-        let sn_e = p.expr_text(&short_name)?;
-        let then_ = json_call(p, "schema_ref", vec![sn_e])?;
+        let dk_ref = p.expr_text(&def_key)?;
+        let then_ = json_call(p, "schema_ref_pair", vec![dk_ref])?;
         let sv2 = p.expr_var(orig_seen_var)?;
         let fk2 = p.expr_text(&full_key)?;
         let pushed = p.expr_prim(
@@ -2944,7 +3036,9 @@ fn derive_json_schema(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<(
             },
             vec![sv2, fk2],
         )?;
-        let else_ = p.expr_let(next_seen_var, pushed, inner_body)?;
+        let dk_fin = p.expr_text(&def_key)?;
+        let finished = json_call(p, "schema_finish_data", vec![dk_fin, inner_body])?;
+        let else_ = p.expr_let(next_seen_var, pushed, finished)?;
         p.expr_if(cond, then_, else_)?
     } else {
         inner_body

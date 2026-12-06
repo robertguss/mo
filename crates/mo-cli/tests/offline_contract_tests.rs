@@ -17,15 +17,91 @@ type TestResult<T> = Result<T, Box<dyn Error>>;
 const MAIN: &str = r#"module Main
 use AlphaMod{Alpha}
 use BetaMod{Beta}
+use HttpServer
+use Mcp
+use Process
+use Web
 
-api
-  port 0
-  actor alpha: Alpha
-  actor beta: Beta
-  mcp "/mcp"
-    Alpha.advance_alpha
-    Alpha.fail_alpha
-    Beta.fail_beta
+struct AmountArg
+  amount: Int
+end
+
+struct IntOut
+  value: Int
+end
+
+struct TextOut
+  value: Text
+end
+
+struct Ctx
+  procs: Processes
+  alpha: Alpha
+  beta: Beta
+end
+
+fn main(http: HttpServer, procs: Processes, env: Env, alpha: Alpha, beta: Beta)
+  port = (env.get("MO_PORT") or "0").to_int or 0
+  srv = Mcp.server[Ctx]("offline-test", "0.1.0")
+    .tool[Ctx, AmountArg, IntOut, Text](
+      "advance_alpha",
+      "Advance alpha",
+      fn(c, a) Ok(IntOut(value: c.alpha.advance_alpha(a.amount))) end
+    )
+    .tool[Ctx, AmountArg, TextOut, Text](
+      "fail_alpha",
+      "Fail alpha",
+      fn(c, a)
+        case Process.spawn[Pid(Text)](c.procs, fn(inbox)
+          case inbox.receive(5.seconds)
+            Ok(reply):
+              case reply.send(c.alpha.fail_alpha(a.amount))
+                Ok(_): Unit
+                Error(_): Unit
+              end
+            Error(_): Unit
+          end
+        end)
+          Error(_): Error("spawn failed")
+          Ok(pid):
+            case Process.ask[Pid(Text), Text](c.procs, pid, 5.seconds, fn(reply) reply end)
+              Ok(v): Ok(TextOut(value: v))
+              Error(_): Error("actor call failed")
+            end
+        end
+      end
+    )
+    .tool[Ctx, AmountArg, TextOut, Text](
+      "fail_beta",
+      "Fail beta",
+      fn(c, a)
+        case Process.spawn[Pid(Text)](c.procs, fn(inbox)
+          case inbox.receive(5.seconds)
+            Ok(reply):
+              case reply.send(c.beta.fail_beta(a.amount))
+                Ok(_): Unit
+                Error(_): Unit
+              end
+            Error(_): Unit
+          end
+        end)
+          Error(_): Error("spawn failed")
+          Ok(pid):
+            case Process.ask[Pid(Text), Text](c.procs, pid, 5.seconds, fn(reply) reply end)
+              Ok(v): Ok(TextOut(value: v))
+              Error(_): Error("actor call failed")
+            end
+        end
+      end
+    )
+  router = Web.new[Ctx]().post("/mcp", Mcp.http_handler(srv))
+  listener = case HttpServer.listen(http, HttpServer.config("127.0.0.1", port))
+    Ok(l): l
+    Error(e): stop "could not listen: #{e}"
+  end
+  case Web.serve(router, Ctx(procs: procs, alpha: alpha, beta: beta), listener, procs)
+    Ok(_): Unit
+    Error(e): stop "serve failed: #{e}"
   end
 end
 

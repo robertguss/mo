@@ -51,6 +51,11 @@ impl Scheduler<'_, '_, '_> {
             HostOpId::MailboxTrapExits => self.op_mailbox_trap_exits(pid, req),
             HostOpId::MailboxLen => self.op_mailbox_len(pid, req),
             HostOpId::MailboxClose => self.op_mailbox_close(pid, req),
+            HostOpId::HttpListenerAcceptSpawn
+            | HostOpId::HttpServerFakeOpen
+            | HostOpId::HttpServerFakeWs
+            | HostOpId::HttpBodyReaderNext
+            | HostOpId::HttpWsReceive => self.handle_http_scheduler_op(pid, req),
             _ => unreachable!("non-process op dispatched to handle_process_op"),
         }
     }

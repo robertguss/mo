@@ -27,7 +27,7 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
-pub struct IoPool {
+struct PoolInner {
     sender: Option<mpsc::Sender<Job>>,
     rx: Arc<Mutex<mpsc::Receiver<Job>>>,
     workers: Vec<thread::JoinHandle<()>>,
@@ -35,27 +35,8 @@ pub struct IoPool {
     in_flight: Arc<AtomicUsize>,
 }
 
-impl Default for IoPool {
-    fn default() -> Self {
-        Self::new(MO_LIMIT_PROCESS_IO_WORKERS as usize)
-    }
-}
-
-impl IoPool {
-    #[must_use]
-    pub fn new(max_workers: usize) -> Self {
-        let cap = max_workers.clamp(1, MO_LIMIT_PROCESS_IO_WORKERS as usize);
-        let (tx, rx) = mpsc::channel::<Job>();
-        Self {
-            sender: Some(tx),
-            rx: Arc::new(Mutex::new(rx)),
-            workers: Vec::new(),
-            max_workers: cap,
-            in_flight: Arc::new(AtomicUsize::new(0)),
-        }
-    }
-
-    pub fn submit<F>(&mut self, job: F) -> Result<(), F>
+impl PoolInner {
+    fn submit_job<F>(&mut self, job: F) -> Result<(), F>
     where
         F: FnOnce() + Send + 'static,
     {
@@ -119,10 +100,114 @@ impl IoPool {
     }
 }
 
+pub struct IoPool {
+    inner: Arc<Mutex<PoolInner>>,
+    #[cfg(unix)]
+    http_poller: Option<crate::http_server::poller::HttpPoller>,
+}
+
+impl Default for IoPool {
+    fn default() -> Self {
+        Self::new(MO_LIMIT_PROCESS_IO_WORKERS as usize)
+    }
+}
+
+impl IoPool {
+    #[must_use]
+    pub fn new(max_workers: usize) -> Self {
+        let cap = max_workers.clamp(1, MO_LIMIT_PROCESS_IO_WORKERS as usize);
+        let (tx, rx) = mpsc::channel::<Job>();
+        Self {
+            inner: Arc::new(Mutex::new(PoolInner {
+                sender: Some(tx),
+                rx: Arc::new(Mutex::new(rx)),
+                workers: Vec::new(),
+                max_workers: cap,
+                in_flight: Arc::new(AtomicUsize::new(0)),
+            })),
+            #[cfg(unix)]
+            http_poller: None,
+        }
+    }
+
+    pub fn submit<F>(&mut self, job: F) -> Result<(), F>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .submit_job(job)
+    }
+
+    pub fn submit_blocking<F>(&mut self, work: BlockingIoWork, on_done: F)
+    where
+        F: FnOnce(BlockingIoDone) + Send + 'static,
+    {
+        #[cfg(unix)]
+        if let BlockingIoWorkInner::HttpServer(ref http_work) = work.0 {
+            if self.http_poller.is_none() {
+                self.http_poller = crate::http_server::poller::HttpPoller::new();
+            }
+            if let Some(ref poller) = self.http_poller {
+                let waker = poller.waker();
+                if let Some(spec) = http_work.poll_wait_spec(&waker) {
+                    let pool = Arc::clone(&self.inner);
+                    let holder = Arc::new(Mutex::new(Some((work, on_done))));
+                    let inner_holder = Arc::clone(&holder);
+                    let parked = poller.park(spec, move || {
+                        if let Some((w, cb)) = inner_holder
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take()
+                        {
+                            let run_it = move || cb(w.execute());
+                            let res = pool
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .submit_job(run_it);
+                            if let Err(fallback) = res {
+                                fallback();
+                            }
+                        }
+                    });
+                    if parked.is_ok() {
+                        return;
+                    }
+                    let recovered = holder
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    if let Some((w, cb)) = recovered
+                        && let Err(fallback) = self.submit(move || cb(w.execute()))
+                    {
+                        fallback();
+                    }
+                    return;
+                }
+            }
+        }
+        if let Err(fallback) = self.submit(move || on_done(work.execute())) {
+            fallback();
+        }
+    }
+}
+
 impl Drop for IoPool {
     fn drop(&mut self) {
-        self.sender.take();
-        for handle in self.workers.drain(..) {
+        #[cfg(unix)]
+        {
+            self.http_poller.take();
+        }
+        let handles = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.sender.take();
+            std::mem::take(&mut guard.workers)
+        };
+        for handle in handles {
             let _ = handle.join();
         }
     }
@@ -172,10 +257,18 @@ enum BlockingIoWorkInner {
     NetConnect(AsyncNetConnect),
     ConnSend(AsyncConnSend),
     ConnRecv(AsyncConnRecv),
+    HttpServer(crate::http_server::AsyncHttpWork),
     PureHostOp(Box<PureHostIo>),
 }
 
 pub struct BlockingIoWork(BlockingIoWorkInner);
+
+impl BlockingIoWork {
+    #[must_use]
+    pub fn from_http(work: crate::http_server::AsyncHttpWork) -> Self {
+        Self(BlockingIoWorkInner::HttpServer(work))
+    }
+}
 
 struct PureHostOpDone {
     loan: Option<ReturnedLoan>,
@@ -186,6 +279,7 @@ enum BlockingIoDoneInner {
     NetConnect(AsyncNetConnectOutput),
     ConnSend(AsyncConnSendOutput),
     ConnRecv(AsyncConnRecvOutput),
+    HttpServer(crate::http_server::AsyncHttpDone),
     PureHostOp(Box<PureHostOpDone>),
     Panicked,
 }
@@ -196,6 +290,28 @@ impl BlockingIoDone {
     #[must_use]
     pub fn panicked() -> Self {
         Self(BlockingIoDoneInner::Panicked)
+    }
+
+    pub fn into_http_accept(
+        self,
+    ) -> Result<
+        Result<crate::http_server::AcceptedExchange, crate::http_server::HttpServerErr>,
+        HostError,
+    > {
+        match self.0 {
+            BlockingIoDoneInner::HttpServer(done) => match done.0 {
+                crate::http_server::AsyncHttpDoneInner::Accepted(res) => Ok(res),
+                _ => Err(HostError::Internal {
+                    reason: "unexpected blocking IO completion for HTTP accept",
+                }),
+            },
+            BlockingIoDoneInner::Panicked => Err(HostError::Internal {
+                reason: "blocking HTTP accept worker panicked",
+            }),
+            _ => Err(HostError::Internal {
+                reason: "unexpected blocking IO completion for HTTP accept",
+            }),
+        }
     }
 }
 
@@ -336,6 +452,7 @@ impl BlockingIoWork {
             BlockingIoWorkInner::NetConnect(req) => BlockingIoDoneInner::NetConnect(req.run()),
             BlockingIoWorkInner::ConnSend(req) => BlockingIoDoneInner::ConnSend(req.run()),
             BlockingIoWorkInner::ConnRecv(req) => BlockingIoDoneInner::ConnRecv(req.run()),
+            BlockingIoWorkInner::HttpServer(req) => BlockingIoDoneInner::HttpServer(req.run()),
             BlockingIoWorkInner::PureHostOp(pure) => {
                 let (loan, result) = run_pure_host_io(*pure);
                 BlockingIoDoneInner::PureHostOp(Box::new(PureHostOpDone { loan, result }))
@@ -556,6 +673,35 @@ pub fn prepare_blocking_io(
                 loaned_cap,
             }))
         }
+        HostOpId::HttpExchangeRequest
+        | HostOpId::HttpExchangeBodyReader
+        | HostOpId::HttpExchangeRespond
+        | HostOpId::HttpExchangeStartStream
+        | HostOpId::HttpExchangeStartSse
+        | HostOpId::HttpExchangeUpgradeWs
+        | HostOpId::HttpBodyReaderNext
+        | HostOpId::HttpBodyWriterWrite
+        | HostOpId::HttpBodyWriterFinish
+        | HostOpId::HttpSseSend
+        | HostOpId::HttpSsePing
+        | HostOpId::HttpWsReceive
+        | HostOpId::HttpWsSendText
+        | HostOpId::HttpWsSendBytes
+        | HostOpId::HttpWsPing
+        | HostOpId::HttpWsClose => {
+            let Some(work) = crate::http_server::prepare_blocking_http_io(op, args, cancel)? else {
+                return Ok(None);
+            };
+            Ok(Some(PendingBlockingIo {
+                work: Some(BlockingIoWork(BlockingIoWorkInner::HttpServer(work))),
+                result_ty,
+                conn_cap: None,
+                net_cap: None,
+                host_arg: None,
+                port_arg: 0,
+                loaned_cap: None,
+            }))
+        }
         _ => Ok(None),
     }
 }
@@ -590,6 +736,9 @@ pub fn finish_blocking_io(
             pending.conn_cap.as_ref(),
             out,
         ),
+        BlockingIoDoneInner::HttpServer(out) => {
+            crate::http_server::finish_blocking_http_io(heap, types, pending.result_ty, out)
+        }
         BlockingIoDoneInner::PureHostOp(done_op) => {
             let PureHostOpDone { loan, result } = *done_op;
             if let (Some(target), Some(returned)) = (&pending.loaned_cap, loan) {

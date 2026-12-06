@@ -35,10 +35,11 @@ use crate::listener::{
     ConnectionKey, EVENT_ERROR, EVENT_READABLE, EVENT_WRITABLE, Interest, Listener, ListenerStatus,
     ListenerTime, WaitRequest, wait_pair,
 };
+use crate::service_loop::swap::PreparedSwap;
 use crate::service_loop::{ServiceEvent, ServiceEventSummary, ServiceLoop, ServiceStatus};
 use crate::store::programs::{ActivationStatus, StoreActivation, StoredProgram};
 use crate::store::{StoreRecord, StoreRecordKind};
-use crate::upgrade::compile::{CompileJob, CompilePoll};
+use crate::upgrade::compile::{CompileJob, CompilePoll, compile_image_sync_for};
 use crate::upgrade::{
     UpgradeChildren, UpgradeReport, compare_programs, program_metadata, run_migration_state,
 };
@@ -50,12 +51,29 @@ use super::{Pf, ProtocolFunctions, body_marks, build_protocol_image, choice_fiel
 const PROTOCOL_VERSION_TEXT: &str = "0.1.0";
 
 pub trait UpgradeSync: Send + Sync {
-    fn prepare(&self, bundle: &[u8], context: &[u8], actor: Option<&str>) -> Result<(), String>;
+    fn prepare(
+        &self,
+        bundle: &[u8],
+        old_bundle: Option<&[u8]>,
+        context: &[u8],
+        actor: Option<&str>,
+        migration: Option<&str>,
+    ) -> Result<(), String>;
     fn begin_quiesce(&self);
     fn in_flight(&self) -> usize;
     fn prepare_activation(&self) -> Result<(), String>;
     fn commit(&self);
     fn abort(&self);
+}
+
+struct StagedPeerUpgrade {
+    activation: StoreActivation,
+    prepared: PreparedSwap,
+    program: StoredProgram,
+    ordinal: u64,
+    old_source: [u8; 32],
+    candidate_digest: [u8; 32],
+    migration: Option<String>,
 }
 
 pub struct AdminConfig {
@@ -145,6 +163,7 @@ pub struct ProtocolServer {
     now: ListenerTime,
     view_scratch_peak: usize,
     upgrade: Option<UpgradeState>,
+    staged_peer_upgrade: Option<StagedPeerUpgrade>,
     closing: bool,
     event_sink: Box<dyn FnMut(&ServiceEvent)>,
 }
@@ -247,9 +266,214 @@ impl ProtocolServer {
             now,
             view_scratch_peak: 0,
             upgrade,
+            staged_peer_upgrade: None,
             closing: false,
             event_sink,
         })
+    }
+
+    pub fn stage_peer_upgrade(
+        &mut self,
+        bundle: &[u8],
+        context: &[u8],
+        actor_name: &str,
+        migration: Option<&str>,
+        library: Option<&std::path::Path>,
+        build_digest: [u8; 32],
+    ) -> Result<(), String> {
+        self.staged_peer_upgrade = None;
+        let active = self
+            .upgrade
+            .as_ref()
+            .and_then(|u| u.active_program.clone())
+            .or_else(|| self.service.store().read_program().ok().flatten())
+            .ok_or_else(|| format!("actor `{actor_name}` has no active recorded program"))?;
+        let next_ordinal = active.ordinal + 1;
+        let existing_ctx = (!context.is_empty()).then_some(context);
+        let old_meta = program_metadata(&active);
+
+        let files_only_ctx = (!context.is_empty()).then(|| {
+            crate::binary::compile_context::read_compile_context(context)
+                .and_then(|c| {
+                    crate::binary::compile_context::write_compile_context("", &c.files, None)
+                        .map(|(b, _)| b)
+                })
+                .unwrap_or_else(|| context.to_vec())
+        });
+        let try_compile = |mig: Option<&str>| -> Result<
+            (crate::upgrade::UpgradeImage, Option<String>, UpgradeReport),
+            String,
+        > {
+            let mut rep = UpgradeReport {
+                base: Some(active.source),
+                candidate: Some(sha256_bytes(bundle)),
+                ordinal: active.ordinal,
+                head: self.service.sequence(),
+                ..UpgradeReport::default()
+            };
+            let old_input = mig.map(|_| active.bundle.as_slice());
+            let ctx_input = if mig.is_some() {
+                existing_ctx
+            } else {
+                files_only_ctx.as_deref()
+            };
+            let Some(img) = compile_image_sync_for(
+                bundle,
+                old_input,
+                mig,
+                ctx_input,
+                library,
+                Some(actor_name),
+                build_digest,
+                next_ordinal,
+                &mut rep,
+            ) else {
+                return Err(rep.message);
+            };
+            let next_meta = program_metadata(&img.program);
+            if !compare_programs(
+                &active,
+                old_meta.as_ref(),
+                &img.program,
+                next_meta.as_ref(),
+                mig,
+                &mut rep,
+            ) {
+                return Err(rep.message);
+            }
+            Ok((img, mig.map(str::to_string), rep))
+        };
+
+        let (cand_img, chosen_mig, mut report) = match migration {
+            None => try_compile(None)?,
+            Some(m) => match try_compile(None) {
+                Ok(ok) => ok,
+                Err(_) => try_compile(Some(m))?,
+            },
+        };
+
+        let old_state_type_name = self
+            .service
+            .file()
+            .types
+            .get(self.service.service_def().state_type)
+            .name
+            .as_deref();
+        let Some(migrated_bytes) = run_migration_state(
+            &cand_img.image,
+            cand_img.service,
+            chosen_mig.as_deref(),
+            old_state_type_name,
+            self.service.encoded_state(),
+            true,
+            cand_img.schema_synthesized,
+            &mut report,
+        ) else {
+            return Err(report.message);
+        };
+        let head = self.service.sequence();
+        let prev_snap = StoreRecord {
+            kind: StoreRecordKind::State,
+            sequence: head,
+            image: self.service.image_key(),
+            bytes: self.service.encoded_state().to_vec(),
+        };
+        let next_snap = StoreRecord {
+            kind: StoreRecordKind::State,
+            sequence: head,
+            image: cand_img.program.image,
+            bytes: migrated_bytes.clone(),
+        };
+        report.activated = true;
+        report.ordinal = cand_img.program.ordinal;
+        report.head = head;
+        report.message = format!(
+            "activated ordinal {} at sequence {}",
+            cand_img.program.ordinal, head
+        );
+        let report_json = report.to_json(chosen_mig.as_deref());
+        let activation = StoreActivation {
+            previous: active.clone(),
+            candidate: cand_img.program.clone(),
+            previous_state: prev_snap,
+            candidate_state: next_snap,
+            migration: chosen_mig.clone().unwrap_or_default(),
+            report_json,
+        };
+        let cand_prog = cand_img.program.clone();
+        let cand_digest = sha256_bytes(bundle);
+        let prepared = self
+            .service
+            .prepare_swap(
+                cand_img.image,
+                cand_img.service,
+                migrated_bytes,
+                self.now.monotonic_us,
+            )
+            .map_err(|_| format!("failed to prepare candidate state for actor `{actor_name}`"))?;
+        self.staged_peer_upgrade = Some(StagedPeerUpgrade {
+            activation,
+            prepared,
+            program: cand_prog,
+            ordinal: next_ordinal,
+            old_source: active.source,
+            candidate_digest: cand_digest,
+            migration: chosen_mig,
+        });
+        Ok(())
+    }
+
+    pub fn commit_staged_peer_upgrade(&mut self) -> Result<(), String> {
+        let Some(staged) = self.staged_peer_upgrade.take() else {
+            return Ok(());
+        };
+        let _ = &staged.migration;
+        match self.service.store_mut().activate(&staged.activation) {
+            ActivationStatus::Activated => {
+                self.service.finish_swap(staged.prepared);
+                self.state_export = None;
+                self.failure_export = None;
+                if let Ok((ch, dty, dval, cp, ca)) = prepare_catalogs(
+                    &self.protocol,
+                    &self.fns,
+                    self.service.image(),
+                    self.service.service_index(),
+                ) {
+                    self._catalog_heap = ch;
+                    self.descriptor_ty = dty;
+                    self.descriptor_val = dval;
+                    self.catalog_json_primary = cp;
+                    self.catalog_json_admin = ca;
+                }
+                if let Some(ref mut up) = self.upgrade {
+                    up.active_program = Some(staged.program);
+                }
+                let elapsed = self.now.monotonic_us.saturating_sub(self.started_us);
+                self.service.push_event_summary(ServiceEventSummary {
+                    number: 0,
+                    kind: "upgrade",
+                    reason: format!(
+                        "accepted ordinal {} from {} to {}; answered 0; dropped 0",
+                        staged.ordinal,
+                        hex_encode(&staged.old_source),
+                        hex_encode(&staged.candidate_digest)
+                    ),
+                    handler_name: String::new(),
+                    wall_us: self.now.wall_us,
+                    elapsed_us: elapsed,
+                    record_id: 0,
+                    record_unavailable: String::new(),
+                });
+                self.broadcast_list_changed();
+                Ok(())
+            }
+            ActivationStatus::Refused => Err("peer actor store refused activation".to_string()),
+            ActivationStatus::Unsafe => Err("peer actor store activation uncertain".to_string()),
+        }
+    }
+
+    pub fn abort_staged_peer_upgrade(&mut self) {
+        self.staged_peer_upgrade = None;
     }
 
     pub fn stop_accepting(&mut self) {
@@ -2443,15 +2667,17 @@ impl ProtocolServer {
                     if let Some(ref sync) = upgrade_sync
                         && let Err(err) = sync.prepare(
                             &cand_img.program.bundle,
+                            migration.as_ref().map(|_| active.bundle.as_slice()),
                             &cand_img.program.context,
                             upgrade_actor.as_deref(),
+                            migration.as_deref(),
                         )
                     {
                         report.activated = false;
                         report.refuse(
                             ErrorCode::UpgradeSourceMismatch as u16,
-                            "api",
-                            format!("api generation hot-swap refused upgrade: {err}"),
+                            "program",
+                            format!("program hot-swap refused upgrade: {err}"),
                         );
                     }
                     if report.code == 0 {
@@ -2471,8 +2697,8 @@ impl ProtocolServer {
                                 report.activated = false;
                                 report.refuse(
                                     ErrorCode::UpgradeSourceMismatch as u16,
-                                    "api",
-                                    "timed out waiting for in-flight api requests to quiesce",
+                                    "program",
+                                    "timed out waiting for in-flight requests to quiesce",
                                 );
                             }
                         }
@@ -2547,10 +2773,8 @@ impl ProtocolServer {
                                         report.activated = false;
                                         report.refuse(
                                             ErrorCode::UpgradeSourceMismatch as u16,
-                                            "api",
-                                            format!(
-                                                "api generation hot-swap refused upgrade: {reason}"
-                                            ),
+                                            "program",
+                                            format!("program hot-swap refused upgrade: {reason}"),
                                         );
                                     } else {
                                         match self.service.store_mut().activate(&activation) {
@@ -3027,7 +3251,7 @@ fn prepare_catalogs(
             choice_field(protocol.file(), prep_fn.result_type, &v, 0)
                 .ok_or_else(|| "missing primary catalog".to_string())?
         }
-        _ => return Err("Mcp.prepare(false) failed".to_string()),
+        _ => return Err("McpProto.prepare(false) failed".to_string()),
     };
 
     let (a_out, _) = proc.call_with_budget(
@@ -3045,7 +3269,7 @@ fn prepare_catalogs(
             choice_field(protocol.file(), prep_fn.result_type, &v, 0)
                 .ok_or_else(|| "missing admin catalog".to_string())?
         }
-        _ => return Err("Mcp.prepare(true) failed".to_string()),
+        _ => return Err("McpProto.prepare(true) failed".to_string()),
     };
 
     proc.heap().make_immortal(&desc.value);

@@ -668,11 +668,13 @@ impl<'a> InferState<'a> {
                     break None;
                 };
                 let task = (!in_list
-                    && param_index == 2
-                    && matches!(
-                        pg.native.as_deref(),
-                        Some("Processes.spawn" | "Processes.spawn_linked")
-                    ))
+                    && ((param_index == 2
+                        && matches!(
+                            pg.native.as_deref(),
+                            Some("Processes.spawn" | "Processes.spawn_linked")
+                        ))
+                        || (param_index == 3
+                            && pg.native.as_deref() == Some("HttpServer.Listener.accept_spawn"))))
                     || pg.symbol.is_some_and(|target| {
                         let scope = self.interfaces.scope(target.module);
                         if scope.library && scope.name.as_deref() == Some("Process") {
@@ -682,6 +684,14 @@ impl<'a> InferState<'a> {
                                     self.interfaces.symbol(target).name.as_str(),
                                     "spawn" | "spawn_linked"
                                 );
+                        }
+                        if scope.library && scope.name.as_deref() == Some("HttpServer") {
+                            return !in_list
+                                && match self.interfaces.symbol(target).name.as_str() {
+                                    "serve" => param_index == 2,
+                                    "start" => param_index == 3,
+                                    _ => false,
+                                };
                         }
                         if !scope.library || scope.name.as_deref() != Some("Task") {
                             return false;
@@ -888,6 +898,8 @@ impl<'a> InferState<'a> {
                     "Process.ProcessError",
                     "Process.ExitReason",
                     "Process.InboxItem",
+                    "HttpServer.ServerError",
+                    "HttpServer.WsMessage",
                 ]
                 .iter()
                 .any(|name| self.named(ty_root, name));

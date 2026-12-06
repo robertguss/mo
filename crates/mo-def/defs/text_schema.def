@@ -97,6 +97,8 @@ T(EXIT_REASON, "exitReason", END),
 T(SPAWN_OPTIONS, "spawnOptions", END),T(PID, "pid", F(struct mo_core_ty, as.pid, ty), END),
 T(MAILBOX, "mailbox", F(struct mo_core_ty, as.mailbox, ty), END),
 T(INBOX_ITEM, "inboxItem", F(struct mo_core_ty, as.inboxItem, ty), END),
+     T(HTTP_SERVER_ERROR, "httpServerError", END),
+     T(HTTP_WS_MESSAGE, "httpWsMessage", END),
      T(SQLITE_ERROR, "sqliteError", END),
      T(FN, "fn", F(struct mo_core_ty, as.fn.params, ty_list), F(struct mo_core_ty, as.fn.ret, ty),
        END),
@@ -110,6 +112,13 @@ NODE(cap_object, struct mo_core_cap, enum mo_core_cap_tag, C(CONSOLE, "console")
 C(PROCESSES, "processes"),
 C(MONITOR_REF, "monitorRef"),
 C(PROCESS_ID, "processId"),
+C(HTTP_SERVER, "httpServer"),
+C(HTTP_LISTENER, "httpListener"),
+C(HTTP_EXCHANGE, "httpExchange"),
+C(HTTP_BODY_READER, "httpBodyReader"),
+C(HTTP_BODY_WRITER, "httpBodyWriter"),
+C(HTTP_SSE_STREAM, "httpSseStream"),
+C(HTTP_WEBSOCKET, "httpWebSocket"),
      C(FILE, "file"), C(PROCESS, "process"));
 #undef C
 

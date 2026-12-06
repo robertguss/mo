@@ -194,6 +194,26 @@ impl<'a> TypeOverlay<'a> {
         self.builtin_cache.insert((name, args), id);
         id
     }
+
+    pub(crate) fn tuple(&mut self, args: Vec<TypeId>) -> TypeId {
+        let mut height = 0u32;
+        let mut parameters = 0u32;
+        for &a in &args {
+            let child = self.get(a);
+            height = height.max(child.height.saturating_add(1));
+            parameters |= child.parameters;
+        }
+        self.alloc(SourceType {
+            kind: SourceTypeKind::Tuple,
+            name: String::new(),
+            module: None,
+            owner: TypeOwner::None,
+            arguments: args,
+            height,
+            param_index: None,
+            parameters,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

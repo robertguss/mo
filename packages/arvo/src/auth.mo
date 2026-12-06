@@ -8,7 +8,7 @@ verify_password,
 login_response,
 logout_response,
 require_csrf
-use Api
+use HttpServer
 use Csrf
 use Session
 use Crypto
@@ -60,23 +60,23 @@ end
 
 ## Attaches BOTH the `HttpOnly` encrypted session cookie AND the readable `XSRF-TOKEN` cookie to `res`.
 fn login_response(
-  res: Api.Response,
+  res: HttpServer.Response,
   session: Session.Session,
   cookie_val: Text,
   cfg: Session.SessionConfig
-) : Api.Response
+) : HttpServer.Response
   with_sess = Session.attach_cookie(res, cookie_val, cfg)
   Csrf.attach_cookie(with_sess, session, cfg.secure?)
 end
 
 ## Clears BOTH the session cookie and the `XSRF-TOKEN` cookie on `res`.
-fn logout_response(res: Api.Response, cfg: Session.SessionConfig) : Api.Response
+fn logout_response(res: HttpServer.Response, cfg: Session.SessionConfig) : HttpServer.Response
   cleared_sess = Session.clear_cookie(res, cfg)
   Csrf.clear_cookie(cleared_sess, cfg.secure?)
 end
 
 ## Returns `true` when `req` uses a safe read method (`GET`/`HEAD`/`OPTIONS`) or carries a valid `X-XSRF-TOKEN`.
-fn require_csrf(req: Api.Request, session: Session.Session) : Bool
+fn require_csrf(req: HttpServer.Request, session: Session.Session) : Bool
   Csrf.safe_method?(req) or Csrf.verify(req, session)
 end
 
@@ -102,7 +102,7 @@ test "allowlist, password hashing, dual Set-Cookie login/logout, and require_csr
   )
   cfg = Session.default_config(true)
 
-  login_res = login_response(Api.redirect_see_other("/"), sess, "sealed_val", cfg)
+  login_res = login_response(HttpServer.redirect_see_other("/"), sess, "sealed_val", cfg)
   assert login_res.status == 303
   set_cookies = login_res.headers_named("Set-Cookie")
   assert set_cookies.size == 2
@@ -111,13 +111,13 @@ test "allowlist, password hashing, dual Set-Cookie login/logout, and require_csr
   assert (set_cookies.get(1) or "").starts_with?("XSRF-TOKEN=csrf_tok_xyz;")
   assert not (set_cookies.get(1) or "").contains?("HttpOnly")
 
-  logout_res = logout_response(Api.redirect_see_other("/login"), cfg)
+  logout_res = logout_response(HttpServer.redirect_see_other("/login"), cfg)
   clear_cookies = logout_res.headers_named("Set-Cookie")
   assert clear_cookies.size == 2
   assert (clear_cookies.get(0) or "").contains?("arvo_session=; Path=/; Max-Age=0")
   assert (clear_cookies.get(1) or "").contains?("XSRF-TOKEN=; Path=/; Max-Age=0")
 
-  assert require_csrf(Api.get("/budget"), sess)
-  assert not require_csrf(Api.post("/budget"), sess)
-  assert require_csrf(Api.post("/budget").with_header("X-XSRF-TOKEN", "csrf_tok_xyz"), sess)
+  assert require_csrf(HttpServer.get("/budget"), sess)
+  assert not require_csrf(HttpServer.post("/budget"), sess)
+  assert require_csrf(HttpServer.post("/budget").with_header("X-XSRF-TOKEN", "csrf_tok_xyz"), sess)
 end

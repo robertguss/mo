@@ -286,7 +286,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
                 continue;
             };
             let node = tree.node(nid);
-            if matches!(node.kind, SyntaxKind::Test | SyntaxKind::Api) {
+            if node.kind == SyntaxKind::Test {
                 continue;
             }
             let owner_orig = raw_symbols.len();
@@ -785,7 +785,7 @@ impl<'a, 'd> Resolver<'a, 'd> {
                 continue;
             };
             let alias = String::from_utf8_lossy(alias_bytes).into_owned();
-            if is_source_builtin(alias.as_bytes()) || alias == "ApiTest" {
+            if is_source_builtin(alias.as_bytes()) {
                 if !self.reserved(bound_node.span, &alias) {
                     return false;
                 }

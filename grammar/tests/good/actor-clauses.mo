@@ -9,16 +9,10 @@ actor RateLimiter
   end
 end
 
-api
-  port 8080
-  actor limiter: RateLimiter
-  get "/check" check_limit
-end
-
 fn allow(s: Map(Text, Int), _now: Time, key: Text, limit: Int) : (Map(Text, Int), Bool)
-  calls = (s.get(key) or 0) + 1
-  return (s, false) if calls > limit
-  (s.set(key, calls), true)
+  api = (s.get(key) or 0) + 1
+  return (s, false) if api > limit
+  (s.set(key, api), true)
 end
 
 fn remaining(s: Map(Text, Int), _now: Time, key: Text, limit: Int) : Int

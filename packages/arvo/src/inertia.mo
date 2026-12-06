@@ -15,7 +15,7 @@ render_with_status,
 redirect,
 location,
 validation_error
-use Api
+use HttpServer
 use Flash
 use Crypto
 use Json
@@ -43,11 +43,11 @@ fn dev_config(app_title: Text, vite_dev_url: Text, entry_js: Text, head_extra: T
 end
 
 ## Whether `req` is an Inertia XHR navigation (`X-Inertia: true`).
-fn request?(req: Api.Request) : Bool
+fn request?(req: HttpServer.Request) : Bool
   examples
-    request?(Api.get("/").with_header("X-Inertia", "true"))
-    not request?(Api.get("/"))
-    not request?(Api.get("/").with_header("X-Inertia", "false"))
+    request?(HttpServer.get("/").with_header("X-Inertia", "true"))
+    not request?(HttpServer.get("/"))
+    not request?(HttpServer.get("/").with_header("X-Inertia", "false"))
   end
 
   req.header("X-Inertia") == Some("true")
@@ -135,10 +135,10 @@ fn encode_query_component(s: Text) : Text
 end
 
 ## Reconstructs the request path including any query string (`"/bills?page=2"`).
-fn page_url(req: Api.Request) : Text
+fn page_url(req: HttpServer.Request) : Text
   examples
-    page_url(Api.get("/bills")) == "/bills"
-    page_url(Api.get("/bills?page=2&q=a+b")) == "/bills?page=2&q=a%20b"
+    page_url(HttpServer.get("/bills")) == "/bills"
+    page_url(HttpServer.get("/bills?page=2&q=a+b")) == "/bills?page=2&q=a%20b"
   end
 
   return req.path if req.query.empty?
@@ -240,19 +240,19 @@ fn sanitize_header_value(raw: Text, fallback: Text) : Text
 end
 
 ## Builds a `409 Conflict` Inertia external/full-reload response with `X-Inertia-Location`.
-fn location(url: Text) : Api.Response
+fn location(url: Text) : HttpServer.Response
   safe_url = sanitize_header_value(url, "/")
-  Api.response(409, [("X-Inertia-Location", safe_url)], "".bytes)
+  HttpServer.response(409, [("X-Inertia-Location", safe_url)], "".bytes)
 end
 
 ## Builds a `303 See Other` redirect response (required by Inertia after `POST`/`PUT`/`PATCH`/`DELETE`).
-fn redirect(target: Text) : Api.Response
+fn redirect(target: Text) : HttpServer.Response
   safe_target = sanitize_header_value(target, "/")
-  Api.redirect_see_other(safe_target)
+  HttpServer.redirect_see_other(safe_target)
 end
 
 ## Whether an Inertia `GET` request carries a stale `X-Inertia-Version` header.
-fn version_mismatch?(req: Api.Request, cfg: InertiaConfig) : Bool
+fn version_mismatch?(req: HttpServer.Request, cfg: InertiaConfig) : Bool
   return false if req.method.ascii_uppercase != "GET" or not request?(req)
   case req.header("X-Inertia-Version")
     None: false
@@ -261,7 +261,7 @@ fn version_mismatch?(req: Api.Request, cfg: InertiaConfig) : Bool
 end
 
 ## Returns `Some(409 Conflict + X-Inertia-Location)` when `version_mismatch?(req, cfg)` is `true`.
-fn check_version(req: Api.Request, cfg: InertiaConfig) : Option(Api.Response)
+fn check_version(req: HttpServer.Request, cfg: InertiaConfig) : Option(HttpServer.Response)
   if version_mismatch?(req, cfg)
     Some(location(page_url(req)))
   else
@@ -273,7 +273,7 @@ fn parse_csv_set(raw: Text) : Set(Text)
   raw.split(",").map(fn(s) s.trim end).filter(fn(s) not s.empty? end).to_set
 end
 
-fn filter_partial_props(req: Api.Request, component: Text, merged: Map(Text, Json)) : Map(
+fn filter_partial_props(req: HttpServer.Request, component: Text, merged: Map(Text, Json)) : Map(
   Text,
   Json
 )
@@ -362,13 +362,13 @@ end
 
 ## Renders an Inertia v2 response with explicit HTTP `status` (JSON for `X-Inertia: true`, HTML shell otherwise).
 fn render_with_status(
-  req: Api.Request,
+  req: HttpServer.Request,
   cfg: InertiaConfig,
   status: Int,
   component: Text,
   props: Map(Text, Json),
   shared: Map(Text, Json)
-) : Api.Response
+) : HttpServer.Response
   var merged = shared
   for (k, v) in props
     merged = merged.set(k, v)
@@ -381,24 +381,24 @@ fn render_with_status(
     "version": Json.String(cfg.version)
   })
   if request?(req)
-    Api.encoded_json_response(status, page_obj).with_header(
+    HttpServer.encoded_json_response(status, page_obj).with_header(
       "Content-Type",
       "application/json; charset=utf-8"
     ).with_header("X-Inertia", "true").with_header("Vary", "X-Inertia")
   else
     html = render_html_shell(cfg, page_obj.to_text)
-    Api.html_response(status, html).with_header("Vary", "X-Inertia")
+    HttpServer.html(status, html).with_header("Vary", "X-Inertia")
   end
 end
 
 ## Renders a `200 OK` Inertia v2 page response.
 fn render(
-  req: Api.Request,
+  req: HttpServer.Request,
   cfg: InertiaConfig,
   component: Text,
   props: Map(Text, Json),
   shared: Map(Text, Json)
-) : Api.Response
+) : HttpServer.Response
   render_with_status(req, cfg, 200, component, props, shared)
 end
 
@@ -411,7 +411,7 @@ fn safe_local_path?(p: Text) : Bool
   true
 end
 
-fn extract_same_origin_referer(req: Api.Request, fallback_url: Text) : Text
+fn extract_same_origin_referer(req: HttpServer.Request, fallback_url: Text) : Text
   clean_fallback = if safe_local_path?(fallback_url): fallback_url else: "/"
   raw_ref = case req.header("Referer")
     Some(r): r.trim
@@ -458,13 +458,13 @@ end
 ## Seals validation `errors` into `arvo_flash` and returns `303 See Other` back to a verified
 ## same-origin `Referer` path (or `fallback_url`), blocking external open redirects.
 fn validation_error(
-  req: Api.Request,
+  req: HttpServer.Request,
   rng: SecureRandom,
   key: Bytes,
   fallback_url: Text,
   errors: Map(Text, List(Text)),
   secure?: Bool
-) : Api.Response
+) : HttpServer.Response
   target = extract_same_origin_referer(req, fallback_url)
   Flash.attach(redirect(target), rng, key, Flash.with_errors(errors), secure?)
 end
@@ -495,7 +495,7 @@ test "Vite manifest config, HTML shell escaping, dev HMR, partial reloads, and o
   assert cfg.version == version_from_manifest(manifest)
 
   html_res = render(
-    Api.get("/bills?filter=open"),
+    HttpServer.get("/bills?filter=open"),
     cfg,
     "Bills/Index",
     {"xss": Json.String("</script><script>alert(\"x\")</script>"), "count": Json.int(3)},
@@ -503,7 +503,7 @@ test "Vite manifest config, HTML shell escaping, dev HMR, partial reloads, and o
   )
   assert html_res.status == 200
   assert html_res.header("Vary") == Some("X-Inertia")
-  body_html = html_res.text
+  body_html = html_res.body_text or ""
   assert body_html.contains?("<title>Arvo &lt;App&gt;</title>")
   assert body_html.contains?("<link rel=\"stylesheet\" href=\"/assets/main-9f8e7d6c.css\">")
   assert body_html.contains?("<script type=\"module\" src=\"/assets/main-a1b2c3d4.js\"></script>")
@@ -511,12 +511,12 @@ test "Vite manifest config, HTML shell escaping, dev HMR, partial reloads, and o
   assert body_html.contains?("&lt;/script&gt;&lt;script&gt;alert")
 
   dev_cfg = dev_config("Dev", "http://127.0.0.1:5173/", "src/main.tsx", "")
-  dev_html = render(Api.get("/"), dev_cfg, "Home/Index", {}, {}).text
+  dev_html = render(HttpServer.get("/"), dev_cfg, "Home/Index", {}, {}).body_text or ""
   assert dev_html.contains?("http://127.0.0.1:5173/@vite/client")
   assert dev_html.contains?("http://127.0.0.1:5173/@react-refresh")
   assert dev_html.contains?("http://127.0.0.1:5173/src/main.tsx")
 
-  xhr_req = Api.get("/bills?page=2").with_header("X-Inertia", "true").with_header(
+  xhr_req = HttpServer.get("/bills?page=2").with_header("X-Inertia", "true").with_header(
     "X-Inertia-Version",
     cfg.version
   ).with_header("X-Inertia-Partial-Component", "Bills/Index").with_header(
@@ -535,7 +535,7 @@ test "Vite manifest config, HTML shell escaping, dev HMR, partial reloads, and o
   assert xhr_res.status == 200
   assert xhr_res.header("X-Inertia") == Some("true")
   assert xhr_res.header("Vary") == Some("X-Inertia")
-  case xhr_res.json
+  case Json.parse(xhr_res.body_text or "")
     Error(_): assert false
     Ok(doc):
       assert doc.text_at("component") == Some("Bills/Index")
@@ -555,12 +555,12 @@ test "Vite manifest config, HTML shell escaping, dev HMR, partial reloads, and o
     {"bills": Json.Array([])},
     {"errors": Json.Object({"name": Json.String("required")})}
   )
-  case except_res.json
+  case Json.parse(except_res.body_text or "")
     Error(_): assert false
     Ok(doc): assert doc.path("props.errors") == None
   end
 
-  stale_req = Api.get("/bills?tab=all").with_header("X-Inertia", "true").with_header(
+  stale_req = HttpServer.get("/bills?tab=all").with_header("X-Inertia", "true").with_header(
     "X-Inertia-Version",
     "stale-sha"
   )
@@ -574,7 +574,7 @@ test "Vite manifest config, HTML shell escaping, dev HMR, partial reloads, and o
 
   rng = SecureRandom.seeded(9)
   key = rng.bytes(32)
-  evil_ref = Api.post("/bills").with_header("Host", "budget.local").with_header(
+  evil_ref = HttpServer.post("/bills").with_header("Host", "budget.local").with_header(
     "Referer",
     "https://evil.example/steal"
   )
@@ -582,13 +582,13 @@ test "Vite manifest config, HTML shell escaping, dev HMR, partial reloads, and o
   assert v_evil.status == 303
   assert v_evil.header("Location") == Some("/bills/new")
 
-  proto_rel = Api.post("/bills").with_header("Referer", "//evil.example/steal")
+  proto_rel = HttpServer.post("/bills").with_header("Referer", "//evil.example/steal")
   assert validation_error(proto_rel, rng, key, "/bills/new", {"name": ["blank"]}, true).header(
     "Location"
   ) ==
     Some("/bills/new")
 
-  same_orig = Api.post("/bills").with_header("Host", "budget.local:8080").with_header(
+  same_orig = HttpServer.post("/bills").with_header("Host", "budget.local:8080").with_header(
     "Referer",
     "https://budget.local:8080/bills/edit?id=5#top"
   )

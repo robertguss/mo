@@ -1,6 +1,6 @@
 module McpTransportCheck
 use Json
-use Mcp
+use McpProto
 use McpRpc
 use McpTransport
 use McpType
@@ -30,7 +30,7 @@ end
 
 fn receive(text: Text, version: Option(Text)) : McpTransport.Action
   shape = descriptor(1)
-  catalog = Mcp.prepare(shape, "0123456789abcdef", 32768, false) or stop "catalog"
+  catalog = McpProto.prepare(shape, "0123456789abcdef", 32768, false) or stop "catalog"
   McpTransport.receive(text, version, shape, catalog, "fixture-version", false)
 end
 
@@ -170,13 +170,13 @@ fn pages()
   id = Json.int(-7)
   for count in [0, 31, 32, 33, 64]
     shape = descriptor(count)
-    catalog = Mcp.prepare(shape, key, 32768, false) or stop "page catalog"
+    catalog = McpProto.prepare(shape, key, 32768, false) or stop "page catalog"
     var fields = {"tools": Json.Array(catalog.tools.take(32))}
     if catalog.tools.size > 32
       fields = fields.set("nextCursor", Json.String("32.#{key}"))
     end
     expected = McpRpc.result(id, Json.Object(fields))
-    require(Mcp.page(catalog, 0, id) == Some(expected), "page max 32")
+    require(McpProto.page(catalog, 0, id) == Some(expected), "page max 32")
     require(
       McpTransport.receive(
         request("tools/list", Json.Object({})),
@@ -195,17 +195,17 @@ fn pages()
         remaining = remaining.set("nextCursor", Json.String("64.#{key}"))
       end
       last = McpRpc.result(id, Json.Object(remaining))
-      require(Mcp.page(catalog, 32, id) == Some(last), "last page")
+      require(McpProto.page(catalog, 32, id) == Some(last), "last page")
     end
   end
   empty = descriptor(0)
-  pub_empty = Mcp.prepare(empty, key, 32768, false) or stop "empty public catalog"
+  pub_empty = McpProto.prepare(empty, key, 32768, false) or stop "empty public catalog"
   require(pub_empty.tools.size == 0, "public HTTP exposes no operator tools")
-  require(Mcp.page(pub_empty, 1, id) == None, "invalid empty start")
-  admin_catalog = Mcp.prepare(empty, key, 32768, true) or stop "admin catalog"
+  require(McpProto.page(pub_empty, 1, id) == None, "invalid empty start")
+  admin_catalog = McpProto.prepare(empty, key, 32768, true) or stop "admin catalog"
   require(admin_catalog.tools.size == 12, "admin socket exposes 12 operator/upgrade tools")
-  require(Mcp.page(admin_catalog, 12, id) == None, "invalid admin start")
-  broken = Mcp.Catalog(tools: [], sizes: [], image_key: key, response_bytes: 0)
+  require(McpProto.page(admin_catalog, 12, id) == None, "invalid admin start")
+  broken = McpProto.Catalog(tools: [], sizes: [], image_key: key, response_bytes: 0)
   require(
     McpTransport.receive(
       request("tools/list", Json.Object({})),
@@ -274,18 +274,18 @@ fn tool_replies()
   for failed in [false, true]
     for id in [json("-0"), Json.String("é\"\\\n\u{0}")]
       for value in [Json.Null, Json.String("é😀\"\\\n\r\t\u{0}\u{1f}"), json("{\"a\":[1,true]}")]
-        result = if failed: Mcp.application_error(value) else: Mcp.success(value)
+        result = if failed: McpProto.application_error(value) else: McpProto.success(value)
         expected = McpTransport.reply(id, result)
         bound = expected.byte_count
-        require(Mcp.tool_reply(id, value, failed, bound) == Some(expected), "tool reply at bound")
-        require(Mcp.tool_reply(id, value, failed, bound - 1) == None, "tool reply exceeds bound")
+        require(McpProto.tool_reply(id, value, failed, bound) == Some(expected), "tool reply at bound")
+        require(McpProto.tool_reply(id, value, failed, bound - 1) == None, "tool reply exceeds bound")
       end
     end
     for bound in [0, -1]
-      require(Mcp.tool_reply(Json.int(1), Json.Null, failed, bound) == None, "tool reply no room")
+      require(McpProto.tool_reply(Json.int(1), Json.Null, failed, bound) == None, "tool reply no room")
     end
     require(
-      Mcp.tool_reply(Json.int(1), Json.String("\u{0}".repeat(32768)), failed, 32768) == None,
+      McpProto.tool_reply(Json.int(1), Json.String("\u{0}".repeat(32768)), failed, 32768) == None,
       "oversized NUL tool reply"
     )
   end

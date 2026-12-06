@@ -87,37 +87,17 @@
 (member_expression
   property: (identifier) @property)
 
-; Actor and API clauses
+; Actor clauses
 [
-  "api"
   "actor"
   "state"
   "calls"
   "every"
-  "from"
   "on"
-  "port"
-  "cors"
-  "sqlite"
-  "auth"
-  "via"
-  "status"
-  "static"
-  "job"
-  "wrap"
-  "scope"
 ] @keyword
-
-(http_method) @keyword
 
 (every_clause
   handler: (identifier) @function)
-
-(auth_clause
-  handler: (api_handler (identifier) @function))
-
-(job_clause
-  handler: (api_handler (identifier) @function))
 
 (static_clause
   prefix: (string) @string.special)

@@ -6,12 +6,11 @@ mod command;
 pub mod confine;
 mod fake_files;
 mod files_common;
+pub mod http_server;
 pub mod io_pool;
 mod network;
 #[cfg(unix)]
 mod real_files;
-pub mod relay;
-pub mod relay_json;
 #[cfg(test)]
 mod slice1d_tests;
 mod sqlite;
@@ -29,9 +28,8 @@ pub use io_pool::{
 };
 pub use worker::{ProcessCapability, WorkerCapability, WorkerHost};
 
-use sha2::{Digest, Sha256};
 use std::cell::RefCell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Read, Write};
 #[cfg(unix)]
 use std::os::fd::{AsFd, OwnedFd};
@@ -266,6 +264,7 @@ pub enum FakeCapInit {
     Network(Value),
     Sqlite(Option<Value>),
     Command(Value),
+    HttpServer,
 }
 
 pub struct HostContext {
@@ -290,12 +289,18 @@ pub struct HostContext {
     open_connections: std::sync::Arc<crate::HandleCounter>,
     open_databases: std::sync::Arc<crate::HandleCounter>,
     open_processes: std::sync::Arc<crate::HandleCounter>,
+    open_http_listeners: std::sync::Arc<crate::HandleCounter>,
+    open_http_connections: std::sync::Arc<crate::HandleCounter>,
     allowed_hosts: Option<Vec<network::TargetRule>>,
-    authorized_sse_relays: HashSet<[u8; 32]>,
     read_only_sandbox: bool,
+    protect_service_stores: bool,
     started: bool,
     trace_mode: Option<TraceMode>,
     task_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    on_http_bind: Option<http_server::HttpBindHook>,
+    http_allowed_binds: Option<Vec<http_server::BindRule>>,
+    http_listener_pool: Option<std::sync::Arc<http_server::HttpListenerPool>>,
+    http_drain: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     chaos: Option<chaos::ChaosController>,
     fake_clocks: Vec<Rc<std::cell::Cell<i64>>>,
 }
@@ -324,13 +329,19 @@ impl HostContext {
             open_connections: std::sync::Arc::new(crate::HandleCounter::new(0)),
             open_databases: std::sync::Arc::new(crate::HandleCounter::new(0)),
             open_processes: std::sync::Arc::new(crate::HandleCounter::new(0)),
+            open_http_listeners: std::sync::Arc::new(crate::HandleCounter::new(0)),
+            open_http_connections: std::sync::Arc::new(crate::HandleCounter::new(0)),
             allowed_hosts: None,
-            authorized_sse_relays: HashSet::new(),
             read_only_sandbox: false,
+            protect_service_stores: false,
             started: false,
             trace_mode: None,
             chaos: None,
             task_cancel: None,
+            on_http_bind: None,
+            http_allowed_binds: None,
+            http_listener_pool: None,
+            http_drain: None,
             fake_clocks: Vec::new(),
         }
     }
@@ -406,13 +417,19 @@ impl HostContext {
             open_connections: std::sync::Arc::new(crate::HandleCounter::new(0)),
             open_databases: std::sync::Arc::new(crate::HandleCounter::new(0)),
             open_processes: std::sync::Arc::new(crate::HandleCounter::new(0)),
+            open_http_listeners: std::sync::Arc::new(crate::HandleCounter::new(0)),
+            open_http_connections: std::sync::Arc::new(crate::HandleCounter::new(0)),
             allowed_hosts: None,
-            authorized_sse_relays: HashSet::new(),
             read_only_sandbox: false,
+            protect_service_stores: false,
             started: false,
             trace_mode: None,
             chaos: None,
             task_cancel: None,
+            on_http_bind: None,
+            http_allowed_binds: None,
+            http_listener_pool: None,
+            http_drain: None,
             fake_clocks: Vec::new(),
         }
     }
@@ -422,14 +439,36 @@ impl HostContext {
         Ok(())
     }
 
+    pub fn set_on_http_bind(&mut self, hook: http_server::HttpBindHook) {
+        self.on_http_bind = Some(hook);
+    }
+
+    pub fn set_http_upgrade_control(
+        &mut self,
+        pool: std::sync::Arc<http_server::HttpListenerPool>,
+        drain: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        self.http_listener_pool = Some(pool);
+        self.http_drain = Some(drain);
+    }
+
     #[must_use]
-    pub fn is_sse_relay_authorized(&self, directive: &str) -> bool {
-        let digest: [u8; 32] = Sha256::digest(directive.as_bytes()).into();
-        self.authorized_sse_relays.contains(&digest)
+    pub fn http_drain_flag(&self) -> Option<&std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        self.http_drain.as_ref()
     }
 
     pub fn set_read_only_sandbox(&mut self, read_only: bool) {
         self.read_only_sandbox = read_only;
+    }
+
+    pub fn set_protect_service_stores(&mut self, protect: bool) {
+        self.protect_service_stores = protect;
+    }
+
+    #[must_use]
+    pub fn open_http_connections_reader(&self) -> std::sync::Arc<dyn Fn() -> u32 + Send + Sync> {
+        let counter = std::sync::Arc::clone(&self.open_http_connections);
+        std::sync::Arc::new(move || counter.get())
     }
 
     pub fn set_trace_recorder(&mut self, recorder: TraceRecorder) {
@@ -503,6 +542,10 @@ impl HostContext {
     pub fn set_root_dir(&mut self, root_dir: &Path) -> Result<(), String> {
         self.root_fd = Some(real_files::open_root_dir(root_dir)?);
         Ok(())
+    }
+
+    pub fn set_http_allowed_binds(&mut self, rules: Vec<http_server::BindRule>) {
+        self.http_allowed_binds = Some(rules);
     }
 
     #[cfg(unix)]
@@ -589,7 +632,10 @@ impl HostContext {
         if self.read_only_sandbox
             && matches!(
                 cap,
-                Capability::Files | Capability::Sqlite | Capability::Command
+                Capability::Files
+                    | Capability::Sqlite
+                    | Capability::Command
+                    | Capability::HttpServer
             )
         {
             return Err(HostError::UnimplementedCapability(cap));
@@ -638,8 +684,9 @@ impl HostContext {
             #[cfg(unix)]
             Capability::Sqlite => {
                 let open_folders = std::sync::Arc::clone(&self.open_folders);
+                let protect = self.protect_service_stores;
                 let sqlite_fd = self.ensure_sqlite_fd()?;
-                sqlite::make_real_sqlite(heap, &open_folders, sqlite_fd.as_fd(), ty)
+                sqlite::make_real_sqlite(heap, &open_folders, sqlite_fd.as_fd(), protect, ty)
             }
             #[cfg(unix)]
             Capability::Command => {
@@ -647,6 +694,18 @@ impl HostContext {
                 let root_fd = self.ensure_root_fd()?;
                 command::make_real_command(heap, &open_folders, root_fd.as_fd(), ty)
             }
+            Capability::HttpServer => http_server::make_real_http_server(
+                heap,
+                ty,
+                http_server::RealHttpServerInit {
+                    allowed_binds: self.http_allowed_binds.clone(),
+                    listeners: &self.open_http_listeners,
+                    connections: &self.open_http_connections,
+                    on_bind: self.on_http_bind.clone(),
+                    listener_pool: self.http_listener_pool.clone(),
+                    drain: self.http_drain.clone(),
+                },
+            ),
             other => Err(HostError::UnimplementedCapability(other)),
         }
     }
@@ -695,6 +754,7 @@ impl HostContext {
             FakeCapInit::Network(peers) => network::network_fake(heap, ty, peers),
             FakeCapInit::Sqlite(map) => sqlite::sqlite_fake(heap, ty, map.as_ref()),
             FakeCapInit::Command(replies) => command::command_fake(heap, ty, replies),
+            FakeCapInit::HttpServer => http_server::make_fake_http_server(heap, ty),
         }
     }
 
@@ -718,6 +778,9 @@ impl HostContext {
         args: &[Value],
         arg_types: &[u32],
     ) -> Result<Value, HostError> {
+        if http_server::is_fake_http_host_op(op, args) {
+            return self.dispatch(heap, types, op, result_ty, args);
+        }
         let mode = self.trace_mode.clone();
         if let Some(TraceMode::Replay(player)) = &mode {
             return player.replay_host_call(heap, types, op, result_ty);
@@ -1223,21 +1286,6 @@ impl HostContext {
             HostOpId::NetworkFakeScripted => {
                 network::network_fake_scripted(heap, types, result_ty, &args[0])
             }
-            HostOpId::NetworkAuthorizeRelayRaw => {
-                let directive = args[1].as_text();
-                if network::authorize_relay_directive(&args[0], directive) {
-                    let digest: [u8; 32] = Sha256::digest(directive.as_bytes()).into();
-                    if self.authorized_sse_relays.len()
-                        >= mo_def::limits::MO_LIMIT_API_SSE_RELAY_APPROVALS as usize
-                    {
-                        return Ok(Value::Bool(self.authorized_sse_relays.contains(&digest)));
-                    }
-                    self.authorized_sse_relays.insert(digest);
-                    Ok(Value::Bool(true))
-                } else {
-                    Ok(Value::Bool(false))
-                }
-            }
             HostOpId::NetworkConnectUnix => {
                 network::connect_unix(self, heap, types, result_ty, args)
             }
@@ -1312,6 +1360,36 @@ impl HostContext {
                 result_ty,
                 args,
             ),
+            HostOpId::HttpServerAllowBind
+            | HostOpId::HttpServerListen
+            | HostOpId::HttpServerFake
+            | HostOpId::HttpServerFakeOpen
+            | HostOpId::HttpServerFakeWs
+            | HostOpId::HttpListenerPort
+            | HostOpId::HttpListenerAcceptSpawn
+            | HostOpId::HttpListenerClose
+            | HostOpId::HttpExchangeRequest
+            | HostOpId::HttpExchangeBodyReader
+            | HostOpId::HttpExchangeRespond
+            | HostOpId::HttpExchangeStartStream
+            | HostOpId::HttpExchangeStartSse
+            | HostOpId::HttpExchangeUpgradeWs
+            | HostOpId::HttpBodyReaderNext
+            | HostOpId::HttpBodyWriterWrite
+            | HostOpId::HttpBodyWriterFinish
+            | HostOpId::HttpSseSend
+            | HostOpId::HttpSsePing
+            | HostOpId::HttpSseClose
+            | HostOpId::HttpWsReceive
+            | HostOpId::HttpWsSendText
+            | HostOpId::HttpWsSendBytes
+            | HostOpId::HttpWsPing
+            | HostOpId::HttpWsClose => {
+                let cancel = self.task_cancel.clone().unwrap_or_else(|| {
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))
+                });
+                http_server::call_http_server_op(heap, types, op, result_ty, args, &cancel)
+            }
         }
     }
 }
@@ -1685,97 +1763,6 @@ mod tests {
                 res_file,
             }
         }
-    }
-
-    #[test]
-    fn relay_approval_is_specific_to_serialized_directive() {
-        let types = TypeTable::finish(
-            vec![
-                cap_type(Capability::Network),
-                base_type(TypeKind::Bool),
-                base_type(TypeKind::Text),
-            ],
-            Vec::new(),
-        )
-        .unwrap();
-        let heap = Heap::new(1024 * 1024);
-        let mut ctx = HostContext::stdio(Vec::new(), Vec::new());
-        let recorder = TraceRecorder::new(
-            trace::TraceKind::Main,
-            String::new(),
-            [0; 32],
-            0,
-            vec![],
-            vec![],
-            None,
-        );
-        ctx.set_trace_recorder(recorder.clone());
-        ctx.set_allowed_hosts(&["example.org:443".into()]).unwrap();
-        let net = ctx.make_real_capability(&heap, &types, 0).unwrap();
-        let directive = r#"{"method":"GET","url":"https://example.org/events","mode":"raw","headers":[["X-Test","blue"]],"body":"sample","idle_timeout_ms":2500,"token_event":"item","done_event":"end","done_data":"ok","error_event":"fail"}"#;
-        let other = directive.replace("example.org", "example.net");
-        for (raw, expected) in [(directive, true), (&other, false)] {
-            let args = [net.clone(), heap.alloc_text(raw.into()).unwrap()];
-            let result = ctx
-                .call_typed(
-                    &heap,
-                    &types,
-                    HostOpId::NetworkAuthorizeRelayRaw,
-                    1,
-                    &args,
-                    &[0, 2],
-                )
-                .unwrap();
-            assert!(matches!(result, Value::Bool(v) if v == expected));
-            assert_eq!(ctx.is_sse_relay_authorized(raw), expected);
-        }
-        for (before, after) in [
-            ("GET", "POST"),
-            ("/events", "/updates"),
-            ("raw", "openai_sse"),
-            ("blue", "green"),
-            ("sample", "message"),
-            ("2500", "3000"),
-            ("item", "token"),
-            ("end", "done"),
-            ("\"ok\"", "\"complete\""),
-            ("fail", "error"),
-        ] {
-            assert!(!ctx.is_sse_relay_authorized(&directive.replace(before, after)));
-        }
-        assert!(!ctx.is_sse_relay_authorized(&format!(" {directive}")));
-        let recording = recorder.finish(trace::TraceOutcome::Returned("0".into()), 0);
-        assert_eq!(recording.events.len(), 2);
-        for event in recording.events {
-            let trace::TraceBoundaryEvent::HostOp {
-                args_saved,
-                args_display,
-                ..
-            } = event
-            else {
-                unreachable!();
-            };
-            assert!(args_saved[1].is_empty());
-            assert_eq!(args_display[1], "<REDACTED>");
-        }
-        for i in 1..=mo_def::limits::MO_LIMIT_API_SSE_RELAY_APPROVALS {
-            let raw = directive.replace("sample", &i.to_string());
-            let args = [net.clone(), heap.alloc_text(raw.clone()).unwrap()];
-            let expected = i < mo_def::limits::MO_LIMIT_API_SSE_RELAY_APPROVALS;
-            let result = ctx
-                .call_typed(
-                    &heap,
-                    &types,
-                    HostOpId::NetworkAuthorizeRelayRaw,
-                    1,
-                    &args,
-                    &[0, 2],
-                )
-                .unwrap();
-            assert!(matches!(result, Value::Bool(v) if v == expected));
-            assert_eq!(ctx.is_sse_relay_authorized(&raw), expected);
-        }
-        assert!(ctx.is_sse_relay_authorized(directive));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-module Mcp
+module McpProto
 expose Catalog(..),
 success,
 application_error,

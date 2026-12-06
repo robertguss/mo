@@ -92,7 +92,6 @@ const FIXED_TOKENS: &[(TokenKind, &str)] = &[
     (TokenKind::With, "with"),
     (TokenKind::End, "end"),
     (TokenKind::Actor, "actor"),
-    (TokenKind::Api, "api"),
     (TokenKind::LParen, "("),
     (TokenKind::RParen, ")"),
     (TokenKind::LBrack, "["),
@@ -601,9 +600,6 @@ impl<'a> Printer<'a> {
                 | SyntaxKind::Case
                 | SyntaxKind::Lambda
                 | SyntaxKind::Actor
-                | SyntaxKind::Api
-                | SyntaxKind::ApiScope
-                | SyntaxKind::ApiMcp
         );
         if block {
             self.op(DocKind::AlignLine);
@@ -694,10 +690,10 @@ impl<'a> Printer<'a> {
                 self.text("fn ");
                 self.node_opt(child(0));
                 if let Some(tparams) = child(6) {
-                    self.sequence_brackets(None, tparams, "[", "]");
+                    self.sequence_brackets(Some(tparams), tparams, "[", "]");
                 }
                 if let Some(params) = child(1) {
-                    self.sequence_brackets(None, params, "(", ")");
+                    self.sequence_brackets(Some(params), params, "(", ")");
                 } else {
                     self.doc.ok = false;
                 }
@@ -868,99 +864,6 @@ impl<'a> Printer<'a> {
                 self.node_opt(child(0));
                 self.text(" ");
                 self.node_opt(child(1));
-            }
-            SyntaxKind::Api => {
-                self.text("api");
-                self.block_body(child(0), nid);
-                self.text("end");
-            }
-            SyntaxKind::ApiPort => {
-                self.clause_word("port");
-                self.node_opt(child(0));
-            }
-            SyntaxKind::ApiCors => {
-                self.clause_word("cors");
-                self.node_opt(child(0));
-            }
-            SyntaxKind::ApiSqlite => {
-                self.clause_word("sqlite");
-                self.node_opt(child(0));
-                self.text(" ");
-                self.clause_word("from");
-                self.node_opt(child(1));
-            }
-            SyntaxKind::ApiActor => {
-                self.text("actor ");
-                self.node_opt(child(0));
-                self.text(": ");
-                self.node_opt(child(1));
-            }
-            SyntaxKind::ApiAuth => {
-                self.clause_word("auth");
-                self.node_opt(child(0));
-                self.text(" ");
-                self.clause_word("via");
-                self.node_opt(child(1));
-            }
-            SyntaxKind::ApiRoute => {
-                self.node_opt(child(0));
-                self.text(" ");
-                self.node_opt(child(1));
-                self.text(" ");
-                self.node_opt(child(2));
-            }
-            SyntaxKind::ApiStatic => {
-                self.clause_word("static");
-                self.node_opt(child(0));
-                self.text(" ");
-                self.clause_word("from");
-                self.node_opt(child(1));
-            }
-            SyntaxKind::ApiJob => {
-                self.clause_word("job");
-                self.node_opt(child(0));
-                self.text(" ");
-                self.node_opt(child(1));
-                if let Some(interval) = child(2) {
-                    self.text(" ");
-                    self.clause_word("every");
-                    self.node(interval, None);
-                }
-            }
-            SyntaxKind::ApiWrap => {
-                self.clause_word("wrap");
-                self.node_opt(child(0));
-            }
-            SyntaxKind::ApiScope => {
-                self.clause_word("scope");
-                self.node_opt(child(0));
-                self.block_body(child(1), nid);
-                self.text("end");
-            }
-            SyntaxKind::ApiMcp => {
-                self.clause_word("mcp");
-                self.node_opt(child(0));
-                self.block_body(child(1), nid);
-                self.text("end");
-            }
-            SyntaxKind::ApiMcpTool => {
-                if child(0).is_some() {
-                    self.clause_word("tool");
-                }
-                if let Some(name_node) = child(1) {
-                    self.node(name_node, None);
-                    self.text(" ");
-                }
-                self.node_opt(child(2));
-            }
-            SyntaxKind::ApiStatus => {
-                self.clause_word("status");
-                self.node_opt(child(0));
-                if let Some(wildcards) = child(1) {
-                    self.sequence_brackets(None, wildcards, "(", ")");
-                }
-                self.text(" = ");
-                self.node_opt(child(2));
             }
             SyntaxKind::Promise | SyntaxKind::Examples => {
                 let promise = n.kind == SyntaxKind::Promise;

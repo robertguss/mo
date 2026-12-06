@@ -25,6 +25,20 @@ enum DurableActorMsg {
     Inspect {
         reply: mpsc::SyncSender<ActorInspectInfo>,
     },
+    StageUpgrade {
+        bundle: Vec<u8>,
+        context: Vec<u8>,
+        migration: Option<String>,
+        library: Option<PathBuf>,
+        build_digest: [u8; 32],
+        reply: mpsc::SyncSender<Result<(), String>>,
+    },
+    CommitUpgrade {
+        reply: mpsc::SyncSender<Result<(), String>>,
+    },
+    AbortUpgrade {
+        reply: mpsc::SyncSender<()>,
+    },
     Stop,
 }
 
@@ -91,6 +105,32 @@ fn handle_actor_msg(
             };
             let _ = reply.send(info);
         }
+        DurableActorMsg::StageUpgrade {
+            bundle,
+            context,
+            migration,
+            library,
+            build_digest,
+            reply,
+        } => {
+            let res = server.stage_peer_upgrade(
+                &bundle,
+                &context,
+                actor_name,
+                migration.as_deref(),
+                library.as_deref(),
+                build_digest,
+            );
+            let _ = reply.send(res);
+        }
+        DurableActorMsg::CommitUpgrade { reply } => {
+            let res = server.commit_staged_peer_upgrade();
+            let _ = reply.send(res);
+        }
+        DurableActorMsg::AbortUpgrade { reply } => {
+            server.abort_staged_peer_upgrade();
+            let _ = reply.send(());
+        }
         DurableActorMsg::Stop => {
             *stop_requested = true;
         }
@@ -140,8 +180,9 @@ pub struct DurableActorStartConfig {
     pub module_name: String,
     pub upgrade_actor_selector: Option<String>,
     pub descriptor: u32,
-    pub(crate) api_call_abi: ActorCallAbi,
+    pub(crate) actor_call_abi: ActorCallAbi,
     pub authorities: Vec<String>,
+    pub admin_listener: Option<Listener>,
     pub upgrade_sync: Option<Arc<dyn UpgradeSync>>,
     pub on_stop_wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -154,7 +195,7 @@ pub struct DurableActorHost {
     db_path: PathBuf,
     tx: Mutex<Option<mpsc::Sender<DurableActorMsg>>>,
     primary_wake: ListenerInjectHandle,
-    admin_inject: ListenerInjectHandle,
+    admin_inject: Option<ListenerInjectHandle>,
     call_count: Arc<AtomicU64>,
     stopped: Arc<AtomicBool>,
     exit_code: Arc<AtomicI32>,
@@ -177,15 +218,18 @@ impl DurableActorHost {
                 return Err(1);
             }
         };
-        let (admin_listener, admin_inject) = match Listener::open_headless_with_wake(true) {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = writeln!(
-                    errors,
-                    "mo serve: could not create actor admin bridge listener: {e}"
-                );
-                return Err(1);
-            }
+        let (admin_listener, admin_inject) = match cfg.admin_listener {
+            Some(l) => (Some(l), None),
+            None => match Listener::open_headless_with_wake(true) {
+                Ok((l, inj)) => (Some(l), Some(inj)),
+                Err(e) => {
+                    let _ = writeln!(
+                        errors,
+                        "mo serve: could not create actor admin bridge listener: {e}"
+                    );
+                    return Err(1);
+                }
+            },
         };
 
         let (tx, rx) = mpsc::channel::<DurableActorMsg>();
@@ -218,8 +262,8 @@ impl DurableActorHost {
                     &cfg.bundle_spec.as_input(),
                     &mut |image, _, errors| {
                         let actual = actor_call_abi(image.image.file(), image.service);
-                        if actual.as_ref() != Some(&cfg.api_call_abi) {
-                            let _ = writeln!(errors, "mo serve: actor {thread_actor_name} has a different call interface from the API generation");
+                        if actual.as_ref() != Some(&cfg.actor_call_abi) {
+                            let _ = writeln!(errors, "mo serve: actor {thread_actor_name} has a different call interface from the running program");
                             return Err(1);
                         }
                         Ok(())
@@ -233,14 +277,14 @@ impl DurableActorHost {
                         return;
                     }
                 };
-                let admin_cfg = AdminConfig {
-                    listener: admin_listener,
+                let admin_cfg = admin_listener.map(|listener| AdminConfig {
+                    listener,
                     executable: cfg.bundle_spec.executable,
                     library: cfg.bundle_spec.library,
                     children: opened.children,
                     actor: cfg.upgrade_actor_selector,
                     upgrade_sync: cfg.upgrade_sync,
-                };
+                });
                 let event_sink = Box::new(|ev: &ServiceEvent| match ev {
                     ServiceEvent::FailureCaptured {
                         id,
@@ -268,7 +312,7 @@ impl DurableActorHost {
                     opened.service_loop,
                     primary_listener,
                     cfg.authorities,
-                    Some(admin_cfg),
+                    admin_cfg,
                     event_sink,
                 ) {
                     Ok(s) => s,
@@ -463,23 +507,98 @@ impl DurableActorHost {
         }
     }
 
-    pub fn forward_mcp_http(&self, req_wire: &[u8]) -> Result<UnixStream, String> {
+    pub fn forward_admin_http(&self, req_wire: &[u8]) -> Result<UnixStream, String> {
         if self.stopped.load(Ordering::Relaxed) {
             return Err("durable actor has stopped".to_string());
         }
+        let Some(ref inj) = self.admin_inject else {
+            return Err("durable actor has no headless admin bridge".to_string());
+        };
         let (server_end, mut client_end) =
             UnixStream::pair().map_err(|e| format!("bridge socketpair failed: {e}"))?;
         let _ =
             client_end.set_read_timeout(Some(Duration::from_micros(MO_LIMIT_UPGRADE_COMMIT_US)));
         let _ = client_end.set_write_timeout(Some(Duration::from_secs(10)));
-        self.admin_inject.inject(server_end);
+        inj.inject(server_end);
         client_end
             .write_all(req_wire)
             .map_err(|e| format!("bridge write failed: {e}"))?;
         client_end
             .flush()
             .map_err(|e| format!("bridge flush failed: {e}"))?;
+        let _ = client_end;
         Ok(client_end)
+    }
+
+    pub fn stage_peer_upgrade(
+        &self,
+        bundle: Vec<u8>,
+        context: Vec<u8>,
+        migration: Option<String>,
+        library: Option<PathBuf>,
+        build_digest: [u8; 32],
+    ) -> Result<(), String> {
+        if self.stopped.load(Ordering::Relaxed) {
+            return Err(format!("durable actor `{}` has stopped", self.actor_name));
+        }
+        let sender = {
+            let guard = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.clone()
+        }
+        .ok_or_else(|| format!("durable actor `{}` channel closed", self.actor_name))?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        sender
+            .send(DurableActorMsg::StageUpgrade {
+                bundle,
+                context,
+                migration,
+                library,
+                build_digest,
+                reply: reply_tx,
+            })
+            .map_err(|_| format!("durable actor `{}` channel disconnected", self.actor_name))?;
+        self.primary_wake.wake();
+        reply_rx
+            .recv_timeout(Duration::from_micros(MO_LIMIT_UPGRADE_COMMIT_US))
+            .map_err(|_| format!("timed out staging upgrade on actor `{}`", self.actor_name))?
+    }
+
+    pub fn commit_staged_upgrade(&self) -> Result<(), String> {
+        let sender = {
+            let guard = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.clone()
+        }
+        .ok_or_else(|| format!("durable actor `{}` channel closed", self.actor_name))?;
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        sender
+            .send(DurableActorMsg::CommitUpgrade { reply: reply_tx })
+            .map_err(|_| format!("durable actor `{}` channel disconnected", self.actor_name))?;
+        self.primary_wake.wake();
+        reply_rx
+            .recv_timeout(Duration::from_micros(MO_LIMIT_UPGRADE_COMMIT_US))
+            .map_err(|_| {
+                format!(
+                    "timed out committing upgrade on actor `{}`",
+                    self.actor_name
+                )
+            })?
+    }
+
+    pub fn abort_staged_upgrade(&self) {
+        let sender = {
+            let guard = self.tx.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.clone()
+        };
+        if let Some(tx) = sender {
+            let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+            if tx
+                .send(DurableActorMsg::AbortUpgrade { reply: reply_tx })
+                .is_ok()
+            {
+                self.primary_wake.wake();
+                let _ = reply_rx.recv_timeout(Duration::from_secs(2));
+            }
+        }
     }
 
     pub fn shutdown(&self) {

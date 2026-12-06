@@ -751,7 +751,7 @@ def check_rust_lowering_and_lean_parity(
     for sample in (
         "examples/greet.mo",
         "tests/lower-source/json-ability/main.mo",
-        "tests/lower-source/api-server/main.mo",
+        "tests/lower-source/actors/main.mo",
     ):
         res = subprocess.run(
             [str(mo_fe), "check", "--emit=core", sample],

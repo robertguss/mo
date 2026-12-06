@@ -54,31 +54,6 @@ pub(crate) fn validate_raw(raw: &DecodedRaw) -> Result<(), LoadError> {
     let mut seen = vec![false; raw.types.len()];
     let mut queue = Vec::new();
     for t in &raw.types {
-        if t.name.as_deref() == Some(mo_def::API_TEST_APP) {
-            let [case] = t.cases.as_slice() else {
-                return Err(refuse("invalid ApiTest.App shape"));
-            };
-            if t.kind != TypeKind::Choice
-                || case.name != "App"
-                || case.fields.len() != mo_def::API_TEST_METHODS.len()
-            {
-                return Err(refuse("invalid ApiTest.App shape"));
-            }
-            for ((field, name), arity) in case
-                .fields
-                .iter()
-                .zip(mo_def::API_TEST_METHODS)
-                .zip([1, 2, 0, 0])
-            {
-                let method = &raw.types[field.ty as usize];
-                if field.name.as_deref() != Some(name)
-                    || method.kind != TypeKind::Function
-                    || method.parameters.len() != arity
-                {
-                    return Err(refuse("invalid ApiTest.App method"));
-                }
-            }
-        }
         if t.capability.is_some_and(crate::Capability::has_message) {
             check_transfer_type(raw, t.parameters[0], &mut seen, &mut queue, true)?;
         }

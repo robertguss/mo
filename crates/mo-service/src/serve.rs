@@ -91,6 +91,7 @@ pub struct ServeOptions<'a> {
 
 pub struct DurableBundleInput<'a> {
     pub candidate: Option<(Vec<u8>, [u8; 32])>,
+    pub initial_context: Option<&'a [u8]>,
     pub actor: Option<&'a str>,
     pub db_path: &'a Path,
     pub library: Option<&'a Path>,
@@ -106,6 +107,7 @@ pub struct DurableBundleInput<'a> {
 
 pub struct OwnedDurableBundleSpec {
     pub candidate: Option<(Vec<u8>, [u8; 32])>,
+    pub initial_context: Option<Vec<u8>>,
     pub actor: Option<String>,
     pub db_path: PathBuf,
     pub library: Option<PathBuf>,
@@ -124,6 +126,7 @@ impl OwnedDurableBundleSpec {
     pub fn as_input(&self) -> DurableBundleInput<'_> {
         DurableBundleInput {
             candidate: self.candidate.clone(),
+            initial_context: self.initial_context.as_deref(),
             actor: self.actor.as_deref(),
             db_path: &self.db_path,
             library: self.library.as_deref(),
@@ -374,7 +377,10 @@ pub fn open_or_upgrade_durable_service(
         recorded.as_ref().map(|r| r.bundle.as_slice())
     };
     let cand_ctx_input: Option<&[u8]> = if !fallback_state || requested_migration.is_none() {
-        recorded.as_ref().map(|r| r.context.as_slice())
+        recorded
+            .as_ref()
+            .map(|r| r.context.as_slice())
+            .or(spec.initial_context)
     } else {
         None
     };
@@ -944,11 +950,23 @@ pub fn run_serve_service(
         }
     }
 
-    let db_path = opts.data_dir.join("service.sqlite");
+    let db_path = match crate::store_path::resolve_single_serve_store_wait(
+        opts.data_dir,
+        opts.actor,
+        candidate_bundle.as_ref().map(|(b, _)| b.as_slice()),
+    ) {
+        Ok(p) => p,
+        Err((rc, msg)) => {
+            let _ = writeln!(errors, "{msg}");
+            let _ = errors.flush();
+            return rc;
+        }
+    };
     let mut net_handles: Option<(Listener, Option<AdminConfig>)> = None;
     let opened = match open_or_upgrade_durable_service(
         &DurableBundleInput {
             candidate: candidate_bundle,
+            initial_context: None,
             actor: opts.actor,
             db_path: &db_path,
             library: opts.library,

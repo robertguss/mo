@@ -60,6 +60,8 @@ enum TyTag {
     Pid,
     Mailbox,
     InboxItem,
+    HttpServerError,
+    HttpWsMessage,
     SqliteError,
 }
 
@@ -106,6 +108,8 @@ impl TyTag {
             Self::Pid => "Pid",
             Self::Mailbox => "Mailbox",
             Self::InboxItem => "Process.InboxItem",
+            Self::HttpServerError => "HttpServer.ServerError",
+            Self::HttpWsMessage => "HttpServer.WsMessage",
             Self::SqliteError => "SqliteError",
         }
     }
@@ -561,6 +565,16 @@ impl<'a> Checker<'a> {
                         }
                         Ty::SpawnOptions => {
                             let id = self.scalar(TyTag::SpawnOptions);
+                            self.annotation_cache[ty_id.0 as usize] = Some(id);
+                            results.push(id);
+                        }
+                        Ty::HttpServerError => {
+                            let id = self.scalar(TyTag::HttpServerError);
+                            self.annotation_cache[ty_id.0 as usize] = Some(id);
+                            results.push(id);
+                        }
+                        Ty::HttpWsMessage => {
+                            let id = self.scalar(TyTag::HttpWsMessage);
                             self.annotation_cache[ty_id.0 as usize] = Some(id);
                             results.push(id);
                         }
@@ -1642,6 +1656,185 @@ impl<'a> Checker<'a> {
                     let p = self.cap_ty(Cap::Processes);
                     self.sig1(p, s_int)
                 }
+                CoreIoNullaryOp::HttpServerAllowBind => {
+                    let s = self.cap_ty(Cap::HttpServer);
+                    self.sig3(s, s, s_text, s_int)
+                }
+                CoreIoNullaryOp::HttpServerListen => {
+                    let s = self.cap_ty(Cap::HttpServer);
+                    let lis = self.cap_ty(Cap::HttpListener);
+                    let err = self.scalar(TyTag::HttpServerError);
+                    let tls_pair =
+                        self.intern(TyTag::Tuple, vec![s_bytes, s_bytes], "", Cap::Console);
+                    let opt_tls = self.unary(TyTag::Option, tls_pair);
+                    let ret = self.binary(TyTag::Result, lis, err);
+                    Signature {
+                        ret,
+                        args: SigArgs::Selected(vec![s, s_text, s_int, opt_tls, s_int, s_dur]),
+                        count: 6,
+                        spec: false,
+                    }
+                }
+                CoreIoNullaryOp::HttpServerFake => {
+                    spec = true;
+                    let s = self.cap_ty(Cap::HttpServer);
+                    self.sig0(s)
+                }
+                CoreIoNullaryOp::HttpServerFakeOpen | CoreIoNullaryOp::HttpServerFakeWs => {
+                    spec = true;
+                    let s = self.cap_ty(Cap::HttpServer);
+                    let err = self.scalar(TyTag::HttpServerError);
+                    let kv = self.intern(TyTag::Tuple, vec![s_text, s_text], "", Cap::Console);
+                    let kvs = self.unary(TyTag::List, kv);
+                    let ok_ty = if nop == CoreIoNullaryOp::HttpServerFakeOpen {
+                        let br = self.cap_ty(Cap::HttpBodyReader);
+                        self.intern(TyTag::Tuple, vec![s_int, kvs, br], "", Cap::Console)
+                    } else {
+                        self.cap_ty(Cap::HttpWebSocket)
+                    };
+                    let ret = self.binary(TyTag::Result, ok_ty, err);
+                    Signature {
+                        ret,
+                        args: SigArgs::Selected(vec![
+                            s, s_int, s_text, s_text, kvs, kvs, s_bytes, s_dur,
+                        ]),
+                        count: 8,
+                        spec: true,
+                    }
+                }
+                CoreIoNullaryOp::HttpListenerPort => {
+                    let lis = self.cap_ty(Cap::HttpListener);
+                    self.sig1(s_int, lis)
+                }
+                CoreIoNullaryOp::HttpListenerAcceptSpawn => {
+                    let lis = self.cap_ty(Cap::HttpListener);
+                    let procs = self.cap_ty(Cap::Processes);
+                    let ex = self.cap_ty(Cap::HttpExchange);
+                    let handler = self.intern(TyTag::Fn, vec![ex, s_unit], "", Cap::Console);
+                    let pid = self.cap_ty(Cap::ProcessId);
+                    let err = self.scalar(TyTag::HttpServerError);
+                    let ret = self.binary(TyTag::Result, pid, err);
+                    self.sig4(ret, lis, procs, s_dur, handler)
+                }
+                CoreIoNullaryOp::HttpListenerClose => {
+                    let lis = self.cap_ty(Cap::HttpListener);
+                    self.sig1(s_unit, lis)
+                }
+                CoreIoNullaryOp::HttpExchangeRequest => {
+                    let ex = self.cap_ty(Cap::HttpExchange);
+                    let err = self.scalar(TyTag::HttpServerError);
+                    let kv = self.intern(TyTag::Tuple, vec![s_text, s_text], "", Cap::Console);
+                    let kvs = self.unary(TyTag::List, kv);
+                    let tup = self.intern(
+                        TyTag::Tuple,
+                        vec![s_text, s_text, kvs, kvs, s_bytes, s_text],
+                        "",
+                        Cap::Console,
+                    );
+                    let ret = self.binary(TyTag::Result, tup, err);
+                    self.sig1(ret, ex)
+                }
+                CoreIoNullaryOp::HttpExchangeBodyReader => {
+                    let ex = self.cap_ty(Cap::HttpExchange);
+                    let br = self.cap_ty(Cap::HttpBodyReader);
+                    let err = self.scalar(TyTag::HttpServerError);
+                    let ret = self.binary(TyTag::Result, br, err);
+                    self.sig1(ret, ex)
+                }
+                CoreIoNullaryOp::HttpExchangeRespond => {
+                    let ex = self.cap_ty(Cap::HttpExchange);
+                    let err = self.scalar(TyTag::HttpServerError);
+                    let kv = self.intern(TyTag::Tuple, vec![s_text, s_text], "", Cap::Console);
+                    let kvs = self.unary(TyTag::List, kv);
+                    let ret = self.binary(TyTag::Result, s_unit, err);
+                    self.sig4(ret, ex, s_int, kvs, s_bytes)
+                }
+                CoreIoNullaryOp::HttpExchangeStartStream => {
+                    let ex = self.cap_ty(Cap::HttpExchange);
+                    let bw = self.cap_ty(Cap::HttpBodyWriter);
+                    let err = self.scalar(TyTag::HttpServerError);
+                    let kv = self.intern(TyTag::Tuple, vec![s_text, s_text], "", Cap::Console);
+                    let kvs = self.unary(TyTag::List, kv);
+                    let ret = self.binary(TyTag::Result, bw, err);
+                    self.sig3(ret, ex, s_int, kvs)
+                }
+                CoreIoNullaryOp::HttpExchangeStartSse => {
+                    let ex = self.cap_ty(Cap::HttpExchange);
+                    let sse = self.cap_ty(Cap::HttpSseStream);
+                    let err = self.scalar(TyTag::HttpServerError);
+                    let kv = self.intern(TyTag::Tuple, vec![s_text, s_text], "", Cap::Console);
+                    let kvs = self.unary(TyTag::List, kv);
+                    let ret = self.binary(TyTag::Result, sse, err);
+                    self.sig2(ret, ex, kvs)
+                }
+                CoreIoNullaryOp::HttpExchangeUpgradeWs => {
+                    let ex = self.cap_ty(Cap::HttpExchange);
+                    let ws = self.cap_ty(Cap::HttpWebSocket);
+                    let err = self.scalar(TyTag::HttpServerError);
+                    let ret = self.binary(TyTag::Result, ws, err);
+                    self.sig1(ret, ex)
+                }
+                CoreIoNullaryOp::HttpBodyReaderNext => {
+                    let br = self.cap_ty(Cap::HttpBodyReader);
+                    let ob = self.unary(TyTag::Option, s_bytes);
+                    let err = self.scalar(TyTag::HttpServerError);
+                    let ret = self.binary(TyTag::Result, ob, err);
+                    self.sig3(ret, br, s_int, s_dur)
+                }
+                CoreIoNullaryOp::HttpBodyWriterWrite => {
+                    let bw = self.cap_ty(Cap::HttpBodyWriter);
+                    let err = self.scalar(TyTag::HttpServerError);
+                    let ret = self.binary(TyTag::Result, s_unit, err);
+                    self.sig2(ret, bw, s_bytes)
+                }
+                CoreIoNullaryOp::HttpBodyWriterFinish => {
+                    let bw = self.cap_ty(Cap::HttpBodyWriter);
+                    let err = self.scalar(TyTag::HttpServerError);
+                    let ret = self.binary(TyTag::Result, s_unit, err);
+                    self.sig1(ret, bw)
+                }
+                CoreIoNullaryOp::HttpSseSend => {
+                    let sse = self.cap_ty(Cap::HttpSseStream);
+                    let ot = self.unary(TyTag::Option, s_text);
+                    let err = self.scalar(TyTag::HttpServerError);
+                    let ret = self.binary(TyTag::Result, s_unit, err);
+                    self.sig4(ret, sse, ot, ot, s_text)
+                }
+                CoreIoNullaryOp::HttpSsePing => {
+                    let sse = self.cap_ty(Cap::HttpSseStream);
+                    let err = self.scalar(TyTag::HttpServerError);
+                    let ret = self.binary(TyTag::Result, s_unit, err);
+                    self.sig1(ret, sse)
+                }
+                CoreIoNullaryOp::HttpSseClose => {
+                    let sse = self.cap_ty(Cap::HttpSseStream);
+                    self.sig1(s_unit, sse)
+                }
+                CoreIoNullaryOp::HttpWsReceive => {
+                    let ws = self.cap_ty(Cap::HttpWebSocket);
+                    let msg = self.scalar(TyTag::HttpWsMessage);
+                    let err = self.scalar(TyTag::HttpServerError);
+                    let ret = self.binary(TyTag::Result, msg, err);
+                    self.sig2(ret, ws, s_dur)
+                }
+                CoreIoNullaryOp::HttpWsSendText => {
+                    let ws = self.cap_ty(Cap::HttpWebSocket);
+                    let err = self.scalar(TyTag::HttpServerError);
+                    let ret = self.binary(TyTag::Result, s_unit, err);
+                    self.sig2(ret, ws, s_text)
+                }
+                CoreIoNullaryOp::HttpWsSendBytes | CoreIoNullaryOp::HttpWsPing => {
+                    let ws = self.cap_ty(Cap::HttpWebSocket);
+                    let err = self.scalar(TyTag::HttpServerError);
+                    let ret = self.binary(TyTag::Result, s_unit, err);
+                    self.sig2(ret, ws, s_bytes)
+                }
+                CoreIoNullaryOp::HttpWsClose => {
+                    let ws = self.cap_ty(Cap::HttpWebSocket);
+                    let err = self.scalar(TyTag::HttpServerError);
+                    let ret = self.binary(TyTag::Result, s_unit, err);
+                    self.sig3(ret, ws, s_int, s_text)
+                }
                 CoreIoNullaryOp::ArgsList => {
                     let lt = self.unary(TyTag::List, s_text);
                     let c = self.cap_ty(Cap::Args);
@@ -1959,10 +2152,6 @@ impl<'a> Checker<'a> {
                     let net = self.cap_ty(Cap::Network);
                     let lt = self.unary(TyTag::List, s_text);
                     self.sig2(net, net, lt)
-                }
-                CoreIoNullaryOp::NetworkAuthorizeRelayRaw => {
-                    let net = self.cap_ty(Cap::Network);
-                    self.sig2(s_bool, net, s_text)
                 }
                 CoreIoNullaryOp::SqliteOpen => {
                     let sq = self.cap_ty(Cap::Sqlite);
@@ -2415,6 +2604,71 @@ impl<'a> Checker<'a> {
                 name: "SpawnOptions",
                 fields: vec![self.scalar(TyTag::Int), self.scalar(TyTag::Int)],
             }]),
+            TyTag::HttpServerError => {
+                let s_text = self.scalar(TyTag::Text);
+                let s_int = self.scalar(TyTag::Int);
+                Some(vec![
+                    CtorInfo {
+                        name: "BindDenied",
+                        fields: vec![s_text, s_int],
+                    },
+                    CtorInfo {
+                        name: "AddressInUse",
+                        fields: vec![s_text, s_int],
+                    },
+                    CtorInfo {
+                        name: "InvalidTls",
+                        fields: vec![s_text],
+                    },
+                    CtorInfo {
+                        name: "TooManyConnections",
+                        fields: vec![],
+                    },
+                    CtorInfo {
+                        name: "BodyTooLarge",
+                        fields: vec![s_int],
+                    },
+                    CtorInfo {
+                        name: "TimedOut",
+                        fields: vec![],
+                    },
+                    CtorInfo {
+                        name: "ProtocolError",
+                        fields: vec![s_text],
+                    },
+                    CtorInfo {
+                        name: "AlreadyResponded",
+                        fields: vec![],
+                    },
+                    CtorInfo {
+                        name: "ConnectionClosed",
+                        fields: vec![],
+                    },
+                    CtorInfo {
+                        name: "IoError",
+                        fields: vec![s_text],
+                    },
+                ])
+            }
+            TyTag::HttpWsMessage => {
+                let s_text = self.scalar(TyTag::Text);
+                let s_bytes = self.scalar(TyTag::Bytes);
+                let s_int = self.scalar(TyTag::Int);
+                Some(vec![
+                    CtorInfo {
+                        name: "WsText",
+                        fields: vec![s_text],
+                    },
+                    CtorInfo {
+                        name: "WsBytes",
+                        fields: vec![s_bytes],
+                    },
+                    CtorInfo {
+                        name: "WsClosed",
+                        fields: vec![s_int, s_text],
+                    },
+                ])
+            }
             TyTag::SqliteRows => {
                 let s_text = self.scalar(TyTag::Text);
                 let s_sval = self.scalar(TyTag::SqliteValue);

@@ -4,8 +4,8 @@ use mo_syntax::{NodeId, SyntaxKind, TokenKind};
 
 use crate::abilities::AbilityArena;
 use crate::checked::{
-    CheckedApi, CheckedBody, CheckedCondition, CheckedService, CheckedServicePromise,
-    CheckedServiceTool, CheckedSpec, CheckedSpecKind, ServiceReply,
+    CheckedBody, CheckedCondition, CheckedService, CheckedServicePromise, CheckedServiceTool,
+    CheckedSpec, CheckedSpecKind, ServiceReply,
 };
 use crate::ids::{FuncSigId, TypeId};
 use crate::infer::{
@@ -155,7 +155,6 @@ fn check_one_promise(
     abilities_arena: &mut AbilityArena,
     constants: &mut ConstantContext,
     services: &[CheckedService],
-    apis: &[CheckedApi],
     function_sigs: &[FuncSigId],
     service_idx: usize,
     item: NodeId,
@@ -265,7 +264,6 @@ fn check_one_promise(
 
     let view = ProgramServicesView {
         services,
-        apis,
         function_sigs,
     };
     if !check_spec_body(
@@ -369,7 +367,6 @@ pub(crate) fn check_service_promises(
     abilities_arena: &mut AbilityArena,
     constants: &mut ConstantContext,
     services: &mut [CheckedService],
-    apis: &[CheckedApi],
     function_sigs: &[FuncSigId],
     diags: &mut DiagBag,
     arena_remaining: &mut usize,
@@ -402,7 +399,6 @@ pub(crate) fn check_service_promises(
                 abilities_arena,
                 constants,
                 services,
-                apis,
                 function_sigs,
                 i,
                 item,

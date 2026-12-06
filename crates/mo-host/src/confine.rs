@@ -648,6 +648,9 @@ mod linux {
         libc::SYS_socketpair,
         libc::SYS_connect,
         libc::SYS_bind,
+        libc::SYS_listen,
+        libc::SYS_accept,
+        libc::SYS_accept4,
         libc::SYS_sendto,
         libc::SYS_sendmsg,
         libc::SYS_sendmmsg,
@@ -1245,6 +1248,8 @@ mod linux {
             Ruleset::default()
                 .handle_access(AccessFs::from_all(ABI::V6))
                 .map_err(|e| format!("landlock handle_access(fs): {e}"))?
+                .handle_access(BitFlags::from(AccessNet::BindTcp))
+                .map_err(|e| format!("landlock handle_access(bind_tcp): {e}"))?
                 .scope(Scope::from_all(ABI::V6))
                 .map_err(|e| format!("landlock scope(v6): {e}"))?
                 .create()

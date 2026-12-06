@@ -1,8 +1,7 @@
-## Durable SQLite-backed background job queue (`arvo_jobs`) with transactional enqueue,
-## atomic `BEGIN IMMEDIATE` claiming, exponential backoff retries, and stale-lock recovery.
 module Jobs
 expose JobRecord(..),
 JobError(..),
+WorkerConfig(..),
 schema_sql,
 init_schema,
 backoff_seconds,
@@ -13,9 +12,13 @@ complete,
 fail_or_retry,
 requeue_stale_running,
 list_recent,
-drain_once
+drain_once,
+start_worker,
+stop_worker
 use Audit
 use Json
+use Process
+use Supervisor
 
 default_queue = "default"
 default_max_attempts = 5
@@ -318,7 +321,6 @@ fn requeue_stale_running(db: Sqlite.Database, clock: Clock, stale_seconds: Int) 
   Ok(exec.changes)
 end
 
-## Lists the most recently created jobs up to `limit`.
 fn list_recent(db: Sqlite.Database, limit: Int) : Result(List(JobRecord), JobError)
   return Ok([]) if limit <= 0
   rows = try db.query(
@@ -326,6 +328,81 @@ fn list_recent(db: Sqlite.Database, limit: Int) : Result(List(JobRecord), JobErr
     [Sqlite.Integer(limit)]
   ).map_error(fn(e) Sql(e) end)
   Sqlite.decode[JobRecord](rows).map_error(fn(e) Decode(e) end)
+end
+
+struct WorkerConfig(C)
+  sql: Sqlite
+  db_path: Text
+  clock: Clock
+  poll_interval: Duration
+  stale_after_seconds: Int
+  context: C
+  handler: fn(JobRecord, C) : Result(Unit, Text)
+end
+
+fn ignore_job_res[T, E](res: Result(T, E)) : Unit
+  case res
+    Ok(_): Unit
+    Error(_): Unit
+  end
+end
+
+fn durable_worker_loop[C](cfg: WorkerConfig(C), inbox: Mailbox(Unit)) : Unit
+  db = case cfg.sql.open(cfg.db_path)
+    Ok(d): d
+    Error(_):
+      ignore_job_res(inbox.receive(cfg.poll_interval))
+      inbox.close
+      return Unit
+  end
+  ignore_job_res(requeue_stale_running(db, cfg.clock, cfg.stale_after_seconds))
+  var running = true
+  var ticks = 0
+  while running
+    ticks += 1
+    if ticks >= 16
+      ticks = 0
+      ignore_job_res(requeue_stale_running(db, cfg.clock, cfg.stale_after_seconds))
+    end
+    var batch = 0
+    while batch < 64
+      case drain_once(db, cfg.clock, cfg.context, cfg.handler)
+        Ok(true): batch += 1
+        Ok(false) | Error(_): break
+      end
+    end
+    case inbox.receive(cfg.poll_interval)
+      Ok(Unit) | Error(Process.Closed): running = false
+      Error(Process.TimedOut): Unit
+    end
+  end
+  inbox.close
+end
+
+fn start_worker[C](processes: Processes, cfg: WorkerConfig(C)) : Result(
+  Pid(Supervisor.Msg),
+  Process.SpawnError
+)
+  child_spec = Supervisor.child[WorkerConfig(C)](
+    "arvo-jobs-worker",
+    Supervisor.Permanent,
+    2.seconds,
+    fn(procs, worker_cfg)
+      pid = try Process.spawn[Unit](
+        procs,
+        fn(mb)
+          durable_worker_loop(worker_cfg, mb)
+        end
+      )
+      Ok(pid.id)
+    end
+  )
+  sup_spec = Supervisor.spec[WorkerConfig(C)](Supervisor.OneForOne, 16, 10.seconds, [child_spec])
+  Supervisor.start[WorkerConfig(C)](processes, cfg, sup_spec)
+end
+
+fn stop_worker(supervisor: Pid(Supervisor.Msg)) : Unit
+  ignore_job_res(supervisor.send(Supervisor.Shutdown))
 end
 
 test "enqueue, transactional rollback, FIFO claim_next, backoff retry, terminal failed, and stale recovery"
@@ -340,7 +417,6 @@ test "enqueue, transactional rollback, FIFO claim_next, backoff retry, terminal 
   t0 = Time.parse("2026-11-22T06:00:00Z") or stop "valid t0"
   c0 = Clock.fixed(t0)
 
-  # Transactional rollback: enqueue inside a failing transaction leaves zero jobs and zero domain rows
   tx_res = Sqlite.transaction[Unit, Text](
     db,
     fn(tx_db)
@@ -359,7 +435,6 @@ test "enqueue, transactional rollback, FIFO claim_next, backoff retry, terminal 
   assert db.query("SELECT name FROM domain_items", []) ==
     Ok(Sqlite.Rows(columns: ["name"], rows: []))
 
-  # Enqueue two due jobs + one future job + one unregistered job
   assert enqueue(db, rng, c0, "csv.import", Json.Object({"batch": Json.int(1)})) is Ok(id1)
   c1 = Clock.fixed(t0 + 500.milliseconds)
   assert enqueue(db, rng, c1, "csv.import", Json.Object({"batch": Json.int(2)})) is Ok(id2)
@@ -367,10 +442,8 @@ test "enqueue, transactional rollback, FIFO claim_next, backoff retry, terminal 
     Ok(id_future)
   assert enqueue(db, rng, c1, "other.job", Json.Null) is Ok(_id_other)
 
-  # Empty filter claims nothing
   assert claim_next(db, c1, []) == Ok(None)
 
-  # FIFO claim_next claims id1 first (including sub-second run_at ordering)
   assert claim_next(db, c1, ["csv.import", "mercury.sync"]) is Ok(Some(j1))
   assert j1.id == id1
   assert j1.state == "running"
@@ -378,16 +451,13 @@ test "enqueue, transactional rollback, FIFO claim_next, backoff retry, terminal 
   assert j1.payload_json == "{\"batch\":1}"
   assert j1.locked_at is Some(_)
 
-  # Second claim gets id2 while id1 is running and id_future is not yet due
   assert claim_next(db, c1, ["csv.import", "mercury.sync"]) is Ok(Some(j2))
   assert j2.id == id2
   assert j2.attempts == 1
   assert claim_next(db, c1, ["csv.import", "mercury.sync"]) == Ok(None)
 
-  # Complete id1
   assert complete(db, c1, id1) == Ok(Unit)
 
-  # Retry id2 on error: attempts=1 < max_attempts=5 -> pending at t1 + 15s
   assert fail_or_retry(db, c1, id2, j2.attempts, j2.max_attempts, "temporary timeout") == Ok(Unit)
   assert claim_next(db, Clock.fixed(t0 + 10.seconds), ["csv.import"]) == Ok(None)
   c_after_backoff = Clock.fixed(t0 + 16.seconds)
@@ -396,12 +466,10 @@ test "enqueue, transactional rollback, FIFO claim_next, backoff retry, terminal 
   assert j2_retry.attempts == 2
   assert j2_retry.last_error == Some("temporary timeout")
 
-  # Stale running recovery: after 6 minutes, j2_retry is requeued to pending
   c_stale = Clock.fixed(t0 + 7.minutes)
   assert requeue_stale_running(db, c_stale, 300) == Ok(1)
   assert requeue_stale_running(db, c_stale, 300) == Ok(0)
 
-  # Advance past 10m so id_future (max_attempts = 2) becomes due; fail twice -> terminal 'failed'
   c_due = Clock.fixed(t0 + 11.minutes)
   assert claim_next(db, c_due, ["mercury.sync"]) is Ok(Some(jf1))
   assert jf1.id == id_future
@@ -423,7 +491,6 @@ test "enqueue, transactional rollback, FIFO claim_next, backoff retry, terminal 
   assert failed_rec.last_error == Some("502 again")
   assert failed_rec.to_json.text_at("state") == Some("failed")
 
-  # drain_once: empty, future-scheduled, completion, backoff retry, and terminal failure
   assert sql.open("drain.db") is Ok(drain_db)
   assert init_schema(drain_db) == Ok(Unit)
   d0 = t0 + 2.hours
@@ -486,10 +553,8 @@ test "enqueue, transactional rollback, FIFO claim_next, backoff retry, terminal 
     end
   ) ==
     Ok(true)
-  # Backoff from attempt 1 = 15s, so +5s is not yet due
   assert drain_once(drain_db, Clock.fixed(d_work + 5.seconds), Unit, fn(_, _) Ok(Unit) end) ==
     Ok(false)
-  # Past 15s backoff, attempt 2 fails terminally (max_attempts = 2)
   assert drain_once(
     drain_db,
     Clock.fixed(d_work + 16.seconds),
@@ -502,7 +567,6 @@ test "enqueue, transactional rollback, FIFO claim_next, backoff retry, terminal 
   assert drain_once(drain_db, Clock.fixed(d_work + 20.seconds), Unit, fn(_, _) Ok(Unit) end) ==
     Ok(false)
 
-  # A late failure must not put a newer completed attempt back in the queue.
   assert enqueue(drain_db, rng, dc, "retry.race", Json.Null) is Ok(raced_id)
   assert drain_once(
     drain_db,
@@ -531,7 +595,6 @@ test "enqueue, transactional rollback, FIFO claim_next, backoff retry, terminal 
   assert fut_rec.state == "pending"
   assert fut_rec.attempts == 0
 
-  # Once 5m elapses, the future job becomes due and drains cleanly
   assert drain_once(
     drain_db,
     Clock.fixed(d0 + 6.minutes),
@@ -543,4 +606,44 @@ test "enqueue, transactional rollback, FIFO claim_next, backoff retry, terminal 
   ) ==
     Ok(true)
   assert drain_once(drain_db, Clock.fixed(d0 + 6.minutes), Unit, fn(_, _) Ok(Unit) end) == Ok(false)
+end
+
+test "supervised durable SQLite job worker drains jobs and recovers after worker crash"
+  procs = Processes.simulated(13)
+  sql = Sqlite.in_memory()
+  db = sql.open("sup-jobs.db") or stop "open"
+  assert init_schema(db) == Ok(Unit)
+  rng = SecureRandom.seeded(9)
+  t0 = Time.parse("2026-12-06T10:00:00Z") or stop "t0"
+  clock = Clock.fixed(t0)
+
+  assert enqueue(db, rng, clock, "crash.once", Json.Object({"n": Json.int(1)})) is Ok(crash_id)
+  assert enqueue(db, rng, clock, "ok.job", Json.Object({"n": Json.int(2)})) is Ok(ok_id)
+
+  (done_pid, done_mb) = Processes.open_mailbox[Text](procs, 8) or stop "mb"
+  cfg = WorkerConfig(
+    sql: sql,
+    db_path: "sup-jobs.db",
+    clock: clock,
+    poll_interval: 10.milliseconds,
+    stale_after_seconds: 0,
+    context: done_pid,
+    handler: fn(job, sink)
+      if job.job_name == "crash.once" and job.attempts == 1
+        stop "worker crashed mid-job"
+      end
+      ignore_job_res(sink.send(job.id))
+      Ok(Unit)
+    end
+  )
+  sup = start_worker[Pid(Text)](procs, cfg) or stop "start_worker"
+
+  first = done_mb.receive(5.seconds) or stop "first completed"
+  second = done_mb.receive(5.seconds) or stop "second completed"
+  assert [first, second].sort == [crash_id, ok_id].sort
+  stop_worker(sup)
+  done_mb.close
+
+  recs = list_recent(db, 10) or stop "list_recent"
+  assert recs.all?(fn(r) r.state == "completed" end)
 end

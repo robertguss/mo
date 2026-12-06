@@ -4,8 +4,11 @@
 ## saved data of a running queue.
 module Main
 expose TaskQueue, JobFilter(..), Page(..), PageError(..), Stats(..), SubmitError(..), TaskError(..)
-use Api
+use HttpServer
 use JobQueue{Queue, Job}
+use Json
+use Mcp
+use Web
 
 max_payload_bytes = 2048
 max_jobs = 5000
@@ -101,30 +104,92 @@ durable actor TaskQueue
   end
 end
 
-fn require_bearer(req: Api.Request, next: fn(Api.Request) : Api.Response, env: Env) : Api.Response
-  expected = env.get("QUEUE_TOKEN") or ""
-  if expected.empty? or req.bearer_token != Some(expected)
-    return Api.response(
+struct App
+  queue: TaskQueue
+  env: Env
+end
+
+struct SubmitArgs
+  payload: Text
+end
+
+struct JobLeaseArgs
+  id: Int
+  attempt: Int
+end
+
+struct ListArgs
+  filter: JobFilter
+  after: Int
+  limit: Int
+end
+
+fn require_bearer(app: App, wctx: Web.Context, next: fn(App, Web.Context) : HttpServer.Response) : HttpServer
+  .Response
+  expected = app.env.get("QUEUE_TOKEN") or ""
+  if expected.empty? or wctx.request.bearer_token != Some(expected)
+    return HttpServer.response(
       401,
       [("Content-Type", "application/json")],
       "{\"error\":\"unauthorized\"}".bytes
     )
   end
-  next(req)
+  next(app, wctx)
 end
 
-api
-  port 8080
-  actor queue: TaskQueue
-  wrap require_bearer
-  mcp "/mcp"
-    TaskQueue.submit
-    TaskQueue.lease
-    TaskQueue.heartbeat
-    TaskQueue.acknowledge
-    TaskQueue.fail
-    TaskQueue.list
-    TaskQueue.stats
+fn build_mcp_server() : Mcp.Server(App)
+  Mcp.server[App]("task-queue", "0.1.0").tool[App, SubmitArgs, Int, SubmitError](
+    "submit",
+    "Add a task and return its id",
+    fn(app, args) app.queue.submit(args.payload) end
+  ).tool_no_args[App, Json.Json, TaskError](
+    "lease",
+    "Lease the oldest ready task for 30 minutes",
+    fn(app)
+      case app.queue.lease
+        Ok(Some(job)): Ok(Json.Object({"value": job.to_json}))
+        Ok(None): Ok(Json.Object({"value": Json.Null}))
+        Error(e): Error(e)
+      end
+    end
+  ).tool[App, JobLeaseArgs, Unit, TaskError](
+    "heartbeat",
+    "Renew a leased task for 30 minutes",
+    fn(app, args) app.queue.heartbeat(args.id, args.attempt) end
+  ).tool[App, JobLeaseArgs, Unit, TaskError](
+    "acknowledge",
+    "Mark a leased task Done",
+    fn(app, args) app.queue.acknowledge(args.id, args.attempt) end
+  ).tool[App, JobLeaseArgs, Unit, TaskError](
+    "fail",
+    "Return a leased task to Ready or Dead on its third attempt",
+    fn(app, args) app.queue.fail(args.id, args.attempt) end
+  ).tool[App, ListArgs, Page, PageError](
+    "list",
+    "List jobs in id order with payloads",
+    fn(app, args) app.queue.list(args.filter, args.after, args.limit) end
+  ).tool_no_args[App, Stats, Text](
+    "stats",
+    "Count jobs in each state",
+    fn(app) Ok(app.queue.stats) end
+  )
+end
+
+fn build_router() : Web.Router(App)
+  Web.new[App]().wrap(require_bearer).post("/mcp", Mcp.http_handler(build_mcp_server()))
+end
+
+fn main(http: HttpServer, procs: Processes, env: Env, queue: TaskQueue)
+  host = env.get("MO_BIND") or "127.0.0.1"
+  port = (env.get("MO_PORT") or "8080").to_int or 8080
+  cfg = HttpServer.with_max_body(HttpServer.config(host, port), 10485760)
+  listener = case HttpServer.listen(http, cfg)
+    Ok(l): l
+    Error(e): stop "could not listen: #{e}"
+  end
+  case Web.serve(build_router(), App(queue: queue, env: env), listener, procs)
+    Ok(_): Unit
+    Error(e): stop "server error: #{e}"
   end
 end
 
@@ -207,14 +272,14 @@ fn submit(queue: Queue, _now: Time, payload: Text) : Result((Queue, Int), Submit
 end
 
 ## Leases the oldest ready task for 30 minutes and counts an attempt. Replies
-## {"case":"None"} when nothing is ready, and nothing will notify you. To look
+## {"value":null} when nothing is ready, and nothing will notify you. To look
 ## without taking anything, use `list`. Wait a minute before calling this again.
-## {"case":"Some","value":job} gives you the job. A job is {"id","payload",
-## "attempts","state"}, and `state` is {"case":"Ready"}, {"case":"Leased","fields":
-## {"until":time}}, {"case":"Done"} or {"case":"Dead"}. Pass `job.id` as `id` and
-## `job.attempts` as `attempt` to the other tools, and keep both somewhere that
-## survives losing your context: no tool tells you which job is yours. The lease ends at
-## `job.state.fields.until`. Call `heartbeat` about every 10 minutes.
+## {"value":job} gives you the job. A job is {"id","payload",
+## "attempts","state"}, and `state` is `"ready"`, `{"leased":{"until":time}}`,
+## `"done"` or `"dead"`. Pass `job.id` as `id` and `job.attempts` as `attempt`
+## to the other tools, and keep both somewhere that survives losing your
+## context: no tool tells you which job is yours. The lease ends at
+## `job.state.leased.until`. Call `heartbeat` about every 10 minutes.
 ## If `job.attempts` is above 1, an earlier attempt ran and may have left partial
 ## work, so check before starting. The third attempt that fails or expires makes
 ## the job Dead for good; a coordinator re-submits it as a new job or tells a
@@ -223,7 +288,7 @@ end
 ## lease runs out and another worker repeats the task. Acknowledge at hand-off.
 ## Not safe to retry: after a lost reply the job stays held by nobody until the
 ## lease ends, and one attempt is spent.
-## A tool's own refusal is {"error":{"kind":"application","value":{"case":...}}}.
+## A tool's own refusal is `{"error":{...}}` with `isError: true`.
 ## A runtime error is {"error":{"kind":"runtime","code":...,"message":...,
 ## "effect":...}}, where `effect` says what this call did to the queue: none,
 ## applied or unknown. It does not say whether a retry is safe.
@@ -297,15 +362,14 @@ end
 ## Reads jobs in id order with their payloads, and changes nothing. Safe to
 ## retry. It is the only way to see the queue, and nothing announces a dead job,
 ## so a coordinator should list Dead jobs at the start of each cycle.
-## All three arguments are required. `filter` is {"case":"X"}, where X is AllJobs,
-## Ready, Leased, Done or Dead. `after` is an id: jobs with larger ids are listed,
-## so start at "0". `limit` is 1 to 100.
-## The reply has `jobs`, `next` and `now`. A job is {"id","payload","attempts",
-## "state"}, and `state` is {"case":"Ready"}, {"case":"Leased","fields":
-## {"until":time}}, {"case":"Done"} or {"case":"Dead"}. `next` is {"case":"None"}
-## on the last page; otherwise pass `next.value` as `after`. `now` is the service's
-## clock, for reading each lease's `until`.
-## To read one job, use filter {"case":"AllJobs"}, `after` id - 1 and `limit` 1.
+## All three arguments are required. `filter` is `"all_jobs"`, `"ready"`,
+## `"leased"`, `"done"` or `"dead"`. `after` is an id: jobs with larger ids are
+## listed, so start at `0`. `limit` is 1 to 100.
+## The reply has `jobs`, optional `next` and `now`. A job is {"id","payload",
+## "attempts","state"}, and `state` is `"ready"`, `{"leased":{"until":time}}`,
+## `"done"` or `"dead"`. `next` is omitted on the last page; otherwise pass `next`
+## as `after`. `now` is the service's clock, for reading each lease's `until`.
+## To read one job, use filter `"all_jobs"`, `after` id - 1 and `limit` 1.
 ## To count jobs without reading payloads, use `stats`.
 ## response_limit: lower `limit` and call again. A limit of 1 always fits.
 ## BadPage: fix the arguments.
@@ -348,7 +412,7 @@ fn list(queue: Queue, now: Time, filter: JobFilter, after: Int, limit: Int) : Re
 end
 
 ## Counts the jobs in each state, and changes nothing. Safe to retry, and cheap:
-## it returns no payloads. Every Int in the reply is a JSON string.
+## it returns no payloads. Every Int in the reply is a JSON integer.
 ## `total` counts every job ever submitted, including Done and Dead, because jobs
 ## are never removed. `submit` refuses once `total` reaches `limit`, and that never
 ## changes, so tell a person when `total` gets close to `limit`.

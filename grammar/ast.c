@@ -238,16 +238,6 @@ static MO_MUST_USE bool check(struct lexer *lx, const struct node *n, struct mo_
     case K_USE:
     case K_BINDER:
     case K_TOKEN:
-    case K_API_PORT:
-    case K_API_CORS:
-    case K_API_SQLITE:
-    case K_API_ACTOR:
-    case K_API_AUTH:
-    case K_API_ROUTE:
-    case K_API_STATIC:
-    case K_API_STATUS:
-    case K_API_WRAP:
-    case K_API_MCP_TOOL:
     case K_ACTOR_CALLS:
     case K_ABILITY:
     case K_ABILITY_METHOD:
@@ -342,10 +332,6 @@ static MO_MUST_USE bool check(struct lexer *lx, const struct node *n, struct mo_
     case K_ACTOR:
     case K_SERVICE_STATE:
     case K_SERVICE_EVERY:
-    case K_API:
-    case K_API_JOB:
-    case K_API_SCOPE:
-    case K_API_MCP:
     case K_ANCHOR:
     case K_EXAMPLES:
     case K_LIST_OF:

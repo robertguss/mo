@@ -12,7 +12,7 @@ use mo_heap::{Heap, Value};
 
 use super::{
     ArgsState, ConsoleState, EnvState, FakeConsoleState, HandleCounter, HostContext, HostError,
-    clock_random, command, fake_files, network, sqlite,
+    clock_random, command, fake_files, http_server, network, sqlite,
 };
 
 pub struct WorkerHost {
@@ -30,6 +30,8 @@ pub struct WorkerHost {
     connections: Arc<HandleCounter>,
     databases: Arc<HandleCounter>,
     processes: Arc<HandleCounter>,
+    http_listeners: Arc<HandleCounter>,
+    http_connections: Arc<HandleCounter>,
 }
 
 enum Seed {
@@ -38,13 +40,14 @@ enum Seed {
     Console,
     Clock(Instant),
     Network(Option<Vec<network::TargetRule>>),
+    HttpServer(http_server::WorkerHttpServer),
     SecureRandom,
     #[cfg(unix)]
     Folder(Capability, OwnedFd),
     #[cfg(unix)]
     OpenFile(super::real_files::WorkerOpenFile),
     #[cfg(unix)]
-    Sqlite(OwnedFd),
+    Sqlite((OwnedFd, bool)),
     #[cfg(unix)]
     Command(super::command::WorkerCommand),
 }
@@ -98,6 +101,8 @@ impl HostContext {
             connections: Arc::clone(&self.open_connections),
             databases: Arc::clone(&self.open_databases),
             processes: Arc::clone(&self.open_processes),
+            http_listeners: Arc::clone(&self.open_http_listeners),
+            http_connections: Arc::clone(&self.open_http_connections),
         })
     }
 
@@ -130,6 +135,9 @@ impl HostContext {
             },
             Capability::Clock => Seed::Clock(clock_random::clock_worker_start(value)?),
             Capability::Network => Seed::Network(network::worker_allowed_hosts(value)?),
+            Capability::HttpServer => {
+                Seed::HttpServer(http_server::fork_worker_http_server(value)?)
+            }
             Capability::SecureRandom if clock_random::secure_random_worker(value) => {
                 Seed::SecureRandom
             }
@@ -289,6 +297,8 @@ impl WorkerHost {
         host.open_connections = Arc::clone(&self.connections);
         host.open_databases = Arc::clone(&self.databases);
         host.open_processes = Arc::clone(&self.processes);
+        host.open_http_listeners = Arc::clone(&self.http_listeners);
+        host.open_http_connections = Arc::clone(&self.http_connections);
         host.task_cancel = Some(cancel);
         Ok(host)
     }
@@ -334,6 +344,7 @@ impl WorkerCapability {
             Seed::Network(allowed) => {
                 network::make_real_network_restricted(heap, self.ty, allowed.clone())
             }
+            Seed::HttpServer(seed) => http_server::restore_worker_http_server(heap, self.ty, seed),
             Seed::SecureRandom => clock_random::make_real_secure_random(heap, self.ty),
             #[cfg(unix)]
             Seed::Folder(kind, fd) => super::real_files::make_real_folder_cap(
@@ -348,9 +359,13 @@ impl WorkerCapability {
                 super::real_files::restore_worker_open_file(heap, self.ty, open_file)
             }
             #[cfg(unix)]
-            Seed::Sqlite(fd) => {
-                super::sqlite::make_real_sqlite(heap, &host.open_folders, fd.as_fd(), self.ty)
-            }
+            Seed::Sqlite((fd, protect)) => super::sqlite::make_real_sqlite(
+                heap,
+                &host.open_folders,
+                fd.as_fd(),
+                *protect,
+                self.ty,
+            ),
             #[cfg(unix)]
             Seed::Command(seed) => {
                 super::command::restore_worker(heap, &host.open_folders, seed, self.ty)

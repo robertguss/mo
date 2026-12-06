@@ -72,15 +72,19 @@
     ],
     "description": "Declare function examples"
   },
-  "API block": {
-    "prefix": "api",
+  "Web server": {
+    "prefix": "web",
     "body": [
-      "api",
-      "  port ${1:8080}",
-      "  get \"/${2:health}\" ${3:health}",
+      "fn main(http: HttpServer, procs: Processes)",
+      "  router = Web.new[Unit]().get(\"/${1:health}\", fn(_app, _wctx) HttpServer.text(200, \"ok\") end)",
+      "  listener = HttpServer.listen(http, HttpServer.config(\"127.0.0.1\", ${2:8080})) or stop \"bind failed\"",
+      "  case Web.serve(router, Unit, listener, procs)",
+      "    Ok(_): Unit",
+      "    Error(e): stop \"#{e}\"",
+      "  end",
       "end"
     ],
-    "description": "Declare an HTTP API server block"
+    "description": "Declare a pure-Mo Web/HttpServer main entry point"
   },
   "Actor block": {
     "prefix": "actor",

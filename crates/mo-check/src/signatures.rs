@@ -220,6 +220,7 @@ impl Signatures {
                     | "Command"
                     | "SecureRandom"
                     | "Processes"
+                    | "HttpServer"
                     | "Pid"
                     | "MonitorRef"
                     | "ProcessId"
@@ -660,18 +661,6 @@ impl<'a, 'd> Preparation<'a, 'd> {
         None
     }
 
-    fn api_library_symbol(&self, member: &[u8]) -> Option<SymRef> {
-        for (i, lib) in self.interfaces.scopes.iter().enumerate() {
-            if !lib.library || lib.name.as_deref() != Some("Api") {
-                continue;
-            }
-            let idx = lib.find_symbol_index(member)?;
-            let sym = lib.symbol(idx);
-            return sym.exported.then_some(SymRef::new(ModuleId(i as u32), idx));
-        }
-        None
-    }
-
     fn network_library_symbol(&self, member: &[u8]) -> Option<SymRef> {
         for (i, lib) in self.interfaces.scopes.iter().enumerate() {
             if !lib.library || lib.name.as_deref() != Some("Network") {
@@ -691,9 +680,6 @@ impl<'a, 'd> Preparation<'a, 'd> {
         prefix: &[u8],
         member: &[u8],
     ) -> Result<Option<SymRef>, ()> {
-        if prefix == b"ApiTest" && member == b"RouteSpec" {
-            return Ok(self.api_library_symbol(b"RouteSpec"));
-        }
         let Some(used) = scope.find_alias(prefix) else {
             if prefix == b"Sqlite" {
                 return Ok(self.sqlite_library_symbol(member));
@@ -791,10 +777,13 @@ impl<'a, 'd> Preparation<'a, 'd> {
             return Ok(None);
         };
         let own = self.own_type(scope, name_node.kind, name_text);
-        let cmd_clash = if name_node.kind == SyntaxKind::CapName && name_text == b"Command" {
-            scope.find_alias(b"Command").is_some_and(|cmd_alias| {
-                let target = self.interfaces.scope(cmd_alias.module);
-                target.library && target.name.as_deref() == Some("Command")
+        let cmd_clash = if name_node.kind == SyntaxKind::CapName
+            && matches!(name_text, b"Command" | b"HttpServer")
+        {
+            let expected = std::str::from_utf8(name_text).unwrap_or("");
+            scope.find_alias(name_text).is_some_and(|cap_alias| {
+                let target = self.interfaces.scope(cap_alias.module);
+                target.library && target.name.as_deref() == Some(expected)
             })
         } else {
             false
@@ -935,8 +924,12 @@ impl<'a, 'd> Preparation<'a, 'd> {
                 ty_name = Some(builtin_name.to_owned());
                 arity = builtin_arity;
             }
-            if ty_name.is_none() && name_text == b"Command" {
-                let lib_name = "Command";
+            if ty_name.is_none() && matches!(name_text, b"Command" | b"HttpServer") {
+                let lib_name = if name_text == b"Command" {
+                    "Command"
+                } else {
+                    "HttpServer"
+                };
                 match self.owner.module() {
                     None => {
                         ty_name = Some(lib_name.to_owned());
@@ -1046,6 +1039,23 @@ impl<'a, 'd> Preparation<'a, 'd> {
                         }
                         _ => None,
                     }
+                } else if eff_lhs == b"HttpServer"
+                    && (aliased_lib.is_some()
+                        || self.owner.module().is_none_or(|mod_id| {
+                            let scope = self.interfaces.scope(mod_id);
+                            scope.library
+                                && scope.name.as_deref() == Some("HttpServer")
+                                && lhs == b"HttpServer"
+                        }))
+                {
+                    match rhs {
+                        b"HttpServer" => Some("HttpServer".to_owned()),
+                        b"Listener" | b"Exchange" | b"BodyReader" | b"BodyWriter"
+                        | b"SseStream" | b"WebSocket" | b"ServerError" | b"WsMessage" => {
+                            Some(format!("HttpServer.{}", std::str::from_utf8(rhs).ok()?))
+                        }
+                        _ => None,
+                    }
                 } else if eff_lhs == b"Sqlite" {
                     match rhs {
                         b"Database" => Some("Sqlite.Database".to_owned()),
@@ -1055,8 +1065,6 @@ impl<'a, 'd> Preparation<'a, 'd> {
                     }
                 } else if eff_lhs == b"Files" && rhs == b"File" {
                     Some("Files.File".to_owned())
-                } else if (eff_lhs == b"ApiTest" || eff_lhs == b"Api") && rhs == b"App" {
-                    Some("ApiTest.App".to_owned())
                 } else {
                     None
                 };
@@ -3057,15 +3065,8 @@ pub fn resolve_service_type(
 ) -> Option<TypeId> {
     let tree = &set.module(module).syntax.tree;
     let node = tree.node(clause);
-    debug_assert!(matches!(
-        node.kind,
-        SyntaxKind::ServiceState | SyntaxKind::ApiAuth | SyntaxKind::ApiActor
-    ));
-    let target = if node.kind == SyntaxKind::ApiActor {
-        node.children.get(1).copied().flatten()
-    } else {
-        node.children.first().copied().flatten()
-    };
+    debug_assert_eq!(node.kind, SyntaxKind::ServiceState);
+    let target = node.children.first().copied().flatten();
     let mut p = Preparation {
         set,
         interfaces,

@@ -1,3 +1,4 @@
+mod http;
 mod invariants;
 mod mailbox;
 mod ops;
@@ -69,6 +70,8 @@ pub(crate) fn image_uses_processes(file: &BytecodeFile) -> bool {
                     | Capability::Mailbox
                     | Capability::MonitorRef
                     | Capability::ProcessId
+                    | Capability::HttpServer
+                    | Capability::HttpListener
             )
         )
     })
@@ -96,6 +99,7 @@ pub(crate) struct Scheduler<'a, 'k, 'f> {
     pub(crate) monitors: HashMap<u64, MonitorEntry>,
     pub(crate) timers: BTreeMap<(u64, u64), TimerEvent>,
     pub(crate) timer_deadlines: HashMap<u64, u64>,
+    pub(crate) fake_http_waiters: Vec<u64>,
     pub(crate) last_exit_reasons: HashMap<u64, ExitReason>,
     pub(crate) exit_history_order: VecDeque<u64>,
     pub(crate) next_pid: u64,
@@ -128,6 +132,14 @@ pub(crate) fn run_root(
     let mut sched = Scheduler::new(req, None);
     sched.scan_initial_caps();
     let outcome = sched.run_loop();
+    if matches!(outcome, ControlledOutcome::Returned(_))
+        && sched
+            .host
+            .http_drain_flag()
+            .is_some_and(|d| d.load(Ordering::Acquire))
+    {
+        sched.drain_children(Duration::from_secs(5));
+    }
     sched.shutdown_children();
     sched.reset_bound_caps();
     let total_steps = sched.total_steps;
@@ -316,6 +328,7 @@ impl<'a, 'k, 'f> Scheduler<'a, 'k, 'f> {
             monitors: HashMap::new(),
             timers: BTreeMap::new(),
             timer_deadlines: HashMap::new(),
+            fake_http_waiters: Vec::new(),
             last_exit_reasons: HashMap::new(),
             exit_history_order: VecDeque::new(),
             next_pid: 1,
@@ -442,6 +455,7 @@ impl Scheduler<'_, '_, '_> {
             }
 
             self.drain_io_completions();
+            self.poll_fake_http_waiters();
             self.fire_due_timers();
             if let Some(outcome) = self.root_outcome.take() {
                 return outcome;
@@ -461,6 +475,7 @@ impl Scheduler<'_, '_, '_> {
                 }
                 self.run_process_slice(pid);
                 self.drain_dropped_mailboxes();
+                self.poll_fake_http_waiters();
                 self.maybe_verify_invariants();
                 continue;
             }
@@ -514,6 +529,7 @@ impl Scheduler<'_, '_, '_> {
                 return true;
             }
         }
+        self.poll_fake_http_waiters();
         if !self.procs.contains_key(&0) {
             return true;
         }
@@ -540,15 +556,47 @@ impl Scheduler<'_, '_, '_> {
         }
         self.run_process_slice(pid);
         self.drain_dropped_mailboxes();
+        self.poll_fake_http_waiters();
         true
     }
 
+    pub(super) fn drain_children(&mut self, timeout: Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        while !self.procs.is_empty() && std::time::Instant::now() < deadline {
+            self.drain_dropped_mailboxes();
+            self.drain_io_completions();
+            self.poll_fake_http_waiters();
+            self.fire_due_timers();
+            if let Some(pid) = self.pop_next_ready() {
+                if !self.procs.contains_key(&pid) {
+                    continue;
+                }
+                self.run_process_slice(pid);
+                self.drain_dropped_mailboxes();
+                continue;
+            }
+            if self.timers.is_empty() && self.driver.in_flight_io() == 0 {
+                break;
+            }
+            self.wait_real_event();
+        }
+    }
+
     pub(super) fn shutdown_children(&mut self) {
+        if let Some(root) = self.procs.get(&0)
+            && let ProcState::Waiting(
+                WaitState::HostIo { cancel, .. } | WaitState::HttpAccept { cancel, .. },
+            ) = &root.state
+        {
+            cancel.store(true, Ordering::Release);
+        }
         let mut child_pids: Vec<u64> = self.procs.keys().copied().filter(|&pid| pid != 0).collect();
         child_pids.sort_unstable();
         for &pid in &child_pids {
             if let Some(proc) = self.procs.get(&pid)
-                && let ProcState::Waiting(WaitState::HostIo { cancel, .. }) = &proc.state
+                && let ProcState::Waiting(
+                    WaitState::HostIo { cancel, .. } | WaitState::HttpAccept { cancel, .. },
+                ) = &proc.state
             {
                 cancel.store(true, Ordering::Release);
             }
@@ -669,6 +717,39 @@ impl Scheduler<'_, '_, '_> {
         let Some(proc) = self.procs.get_mut(&completion.pid) else {
             return;
         };
+        let is_http_accept = matches!(
+            &proc.state,
+            ProcState::Waiting(WaitState::HttpAccept { io_id, .. }) if *io_id == completion.io_id
+        );
+        if is_http_accept {
+            let ProcState::Waiting(WaitState::HttpAccept {
+                budget,
+                seed,
+                child_heap_limit,
+                dest_reg,
+                result_ty,
+                next_pc,
+                arg_types,
+                recorded_args,
+                ..
+            }) = std::mem::replace(&mut proc.state, ProcState::Runnable)
+            else {
+                return;
+            };
+            self.finish_real_http_accept(
+                completion.pid,
+                budget,
+                seed,
+                child_heap_limit,
+                dest_reg,
+                result_ty,
+                next_pc,
+                &arg_types,
+                &recorded_args,
+                completion.done,
+            );
+            return;
+        }
         let matches_io = matches!(
             &proc.state,
             ProcState::Waiting(WaitState::HostIo { io_id, .. }) if *io_id == completion.io_id
@@ -1174,7 +1255,7 @@ impl Scheduler<'_, '_, '_> {
                     slot.send_waiters.retain(|w| w.waiter_id != waiter_id);
                 }
             }
-            WaitState::Sleep { timer_id } => {
+            WaitState::Sleep { timer_id } | WaitState::HttpBackoff { timer_id } => {
                 self.cancel_timer(timer_id);
             }
             WaitState::Stopping {
@@ -1188,8 +1269,12 @@ impl Scheduler<'_, '_, '_> {
                         .retain(|w| !(w.caller_pid == pid && w.timer_id == timer_id));
                 }
             }
-            WaitState::HostIo { cancel, .. } => {
+            WaitState::HostIo { cancel, .. } | WaitState::HttpAccept { cancel, .. } => {
                 cancel.store(true, Ordering::Release);
+            }
+            WaitState::HttpFake { timer_id, .. } => {
+                self.cancel_timer(timer_id);
+                self.fake_http_waiters.retain(|&p| p != pid);
             }
         }
     }
@@ -1353,6 +1438,67 @@ impl Scheduler<'_, '_, '_> {
                 if self.procs.contains_key(&target_pid) {
                     self.terminate_process(target_pid, ExitReason::Killed);
                 }
+            }
+            TimerEvent::HttpWaitTimeout {
+                pid,
+                waiter_id,
+                dest_reg,
+                result_ty,
+                next_pc,
+            } => {
+                let still_waiting = self.procs.get(&pid).is_some_and(|p| {
+                    matches!(
+                        p.state,
+                        ProcState::Waiting(WaitState::HttpFake {
+                            waiter_id: wid,
+                            timer_id: tid,
+                            ..
+                        }) if wid == waiter_id && tid == timer_id
+                    )
+                });
+                if !still_waiting {
+                    return;
+                }
+                self.fake_http_waiters.retain(|&p| p != pid);
+                if let Some(proc) = self.procs.get_mut(&pid) {
+                    proc.state = ProcState::Runnable;
+                }
+                self.finish_http_err(
+                    pid,
+                    dest_reg,
+                    result_ty,
+                    next_pc,
+                    &mo_host::http_server::HttpServerErr::TimedOut,
+                );
+            }
+            TimerEvent::HttpCapacityBackoff {
+                pid,
+                dest_reg,
+                result_ty,
+                next_pc,
+                arg_types,
+                recorded_args,
+            } => {
+                let still_waiting = self.procs.get(&pid).is_some_and(|p| {
+                    matches!(
+                        p.state,
+                        ProcState::Waiting(WaitState::HttpBackoff { timer_id: tid }) if tid == timer_id
+                    )
+                });
+                if !still_waiting {
+                    return;
+                }
+                if let Some(proc) = self.procs.get_mut(&pid) {
+                    proc.state = ProcState::Runnable;
+                }
+                self.finish_http_err_recorded(
+                    pid,
+                    dest_reg,
+                    result_ty,
+                    next_pc,
+                    &mo_host::http_server::HttpServerErr::TooManyConnections,
+                    Some((&arg_types, &recorded_args)),
+                );
             }
         }
     }

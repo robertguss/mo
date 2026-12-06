@@ -256,11 +256,8 @@ impl SchedulerDriver {
             return;
         };
         *in_flight += 1;
-        if let Err(fallback) = io_pool.submit(move || {
-            let done = work.execute();
+        io_pool.submit_blocking(work, move |done| {
             let _ = sender.send(IoCompletion { pid, io_id, done });
-        }) {
-            fallback();
-        }
+        });
     }
 }

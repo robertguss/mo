@@ -1,6 +1,6 @@
 module McpRpcCheck
 use Json
-use Mcp
+use McpProto
 use McpRpc
 use McpType
 
@@ -244,8 +244,8 @@ fn pages()
   end
   descriptor = McpType.Service(types: [McpType.UnitType], tools: tools)
   key = "0123456789abcdef"
-  wide = Mcp.prepare(descriptor, key, 262144, false) or stop "wide catalog"
-  all = Mcp.page(wide, 0, Json.int(-7)) or stop "whole page"
+  wide = McpProto.prepare(descriptor, key, 262144, false) or stop "wide catalog"
+  all = McpProto.page(wide, 0, Json.int(-7)) or stop "whole page"
   require(
     all ==
       Json.Object({
@@ -264,12 +264,12 @@ fn pages()
       exact = bytes
     end
   end
-  tight = Mcp.prepare(descriptor, key, exact, false) or stop "exact catalog"
-  require(Mcp.prepare(descriptor, key, exact - 1, false) == None)
+  tight = McpProto.prepare(descriptor, key, exact, false) or stop "exact catalog"
+  require(McpProto.prepare(descriptor, key, exact - 1, false) == None)
   var cursor = 0
   var collected = []
   while cursor < wide.tools.size
-    output = Mcp.page(tight, cursor, id) or stop "bounded page"
+    output = McpProto.page(tight, cursor, id) or stop "bounded page"
     require(output.to_text.byte_count <= exact)
     var expected_items = []
     for i in cursor..wide.tools.size
@@ -304,10 +304,10 @@ fn pages()
     )
   end
   require(collected == wide.tools)
-  require(Mcp.page(tight, -1, id) == None)
-  require(Mcp.page(tight, wide.tools.size, id) == None)
+  require(McpProto.page(tight, -1, id) == None)
+  require(McpProto.page(tight, wide.tools.size, id) == None)
   for bad in ["0123456789abcdeF", "0123456789abcdeg", "0123456789abcde", "0123456789abcdef0"]
-    require(Mcp.prepare(descriptor, bad, 262144, false) == None)
+    require(McpProto.prepare(descriptor, bad, 262144, false) == None)
   end
 end
 

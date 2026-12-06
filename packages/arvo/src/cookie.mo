@@ -10,7 +10,7 @@ parse,
 get,
 set,
 clear
-use Api
+use HttpServer
 
 ## Browser `SameSite` policy for a cookie.
 enum SameSite
@@ -119,11 +119,13 @@ fn valid_path?(path: Text) : Bool
 end
 
 ## Parses all `Cookie` headers on `req` into a `Map(Text, Text)`, ignoring malformed segments.
-fn parse(req: Api.Request) : Map(Text, Text)
+fn parse(req: HttpServer.Request) : Map(Text, Text)
   examples
-    parse(Api.get("/").with_header("Cookie", "sid=abc; theme=dark")).get("sid") == Some("abc")
-    parse(Api.get("/").with_header("Cookie", "malformed; a=1=2; =empty")).get("a") == Some("1=2")
-    parse(Api.get("/")) == {}
+    parse(HttpServer.get("/").with_header("Cookie", "sid=abc; theme=dark")).get("sid") ==
+      Some("abc")
+    parse(HttpServer.get("/").with_header("Cookie", "malformed; a=1=2; =empty")).get("a") ==
+      Some("1=2")
+    parse(HttpServer.get("/")) == {}
   end
 
   var cookies = {}
@@ -136,17 +138,19 @@ fn parse(req: Api.Request) : Map(Text, Text)
       continue if not valid_name?(name)
       val = parts.drop(1).join("=").trim
       continue if not valid_value?(val)
-      cookies = cookies.set(name, val)
+      if not cookies.has?(name)
+        cookies = cookies.set(name, val)
+      end
     end
   end
   cookies
 end
 
 ## Reads a single cookie by exact `name` from `req`.
-fn get(req: Api.Request, name: Text) : Option(Text)
+fn get(req: HttpServer.Request, name: Text) : Option(Text)
   examples
-    get(Api.get("/").with_header("Cookie", "sid=xyz; mode=1"), "sid") == Some("xyz")
-    get(Api.get("/").with_header("Cookie", "sid=xyz"), "missing") == None
+    get(HttpServer.get("/").with_header("Cookie", "sid=xyz; mode=1"), "sid") == Some("xyz")
+    get(HttpServer.get("/").with_header("Cookie", "sid=xyz"), "missing") == None
   end
 
   parse(req).get(name)
@@ -166,7 +170,7 @@ end
 
 ## Appends a `Set-Cookie` header to `res` without clobbering existing `Set-Cookie` headers.
 ## Rejects CR/LF/NUL/semicolon injection in cookie names, values, or paths by leaving `res` unchanged.
-fn set(res: Api.Response, name: Text, value: Text, opts: CookieOptions) : Api.Response
+fn set(res: HttpServer.Response, name: Text, value: Text, opts: CookieOptions) : HttpServer.Response
   promise "emitted Set-Cookie headers never contain CR, LF, or NUL"
     result.headers.drop(res.headers.size).all?(fn(h) header_safe?(h.1) end)
   end
@@ -187,7 +191,7 @@ fn set(res: Api.Response, name: Text, value: Text, opts: CookieOptions) : Api.Re
 end
 
 ## Appends a cookie-clearing `Set-Cookie` header (`Max-Age=0` and Unix-epoch `Expires`).
-fn clear(res: Api.Response, name: Text, path: Text, secure?: Bool) : Api.Response
+fn clear(res: HttpServer.Response, name: Text, path: Text, secure?: Bool) : HttpServer.Response
   promise "clearing Set-Cookie headers never contain CR, LF, or NUL"
     result.headers.drop(res.headers.size).all?(fn(h) header_safe?(h.1) end)
   end
@@ -202,8 +206,10 @@ fn clear(res: Api.Response, name: Text, path: Text, secure?: Bool) : Api.Respons
 end
 
 test "parse reads multiple Cookie headers and ignores malformed segments"
-  req = Api.get("/").add_header("Cookie", "  arvo_session = tok_123 ; garbage ; =nameless ; a=b=c ")
-    .add_header("cookie", "XSRF-TOKEN=csrf_456; bad\u{0}=x")
+  req = HttpServer.get("/").add_header(
+    "Cookie",
+    "  arvo_session = tok_123 ; arvo_session = shadowed_tok ; garbage ; =nameless ; a=b=c "
+  ).add_header("cookie", "XSRF-TOKEN=csrf_456; XSRF-TOKEN=shadowed_csrf; bad\u{0}=x")
   parsed = parse(req)
   assert parsed.get("arvo_session") == Some("tok_123")
   assert parsed.get("XSRF-TOKEN") == Some("csrf_456")
@@ -214,7 +220,7 @@ test "parse reads multiple Cookie headers and ignores malformed segments"
 end
 
 test "set and clear preserve multiple Set-Cookie headers and block injection"
-  r0 = Api.text_response(200, "ok")
+  r0 = HttpServer.text(200, "ok")
   r1 = set(r0, "arvo_session", "s1", session_options(true, 3600))
   r2 = set(
     r1,

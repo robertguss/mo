@@ -290,13 +290,14 @@ fn input_supported(
                     "Command",
                     "SecureRandom",
                     "Processes",
+                    "HttpServer",
                 ];
                 let argc = st.arguments.len();
                 let mut supported = (argc == 1
                     && matches!(st.name.as_str(), "List" | "Set" | "Option"))
                     || (argc == 2 && matches!(st.name.as_str(), "Map" | "Result"));
                 let scalar_count = if walk.plain || walk.copied {
-                    SCALARS.len() - 12
+                    SCALARS.len() - 13
                 } else {
                     SCALARS.len()
                 };

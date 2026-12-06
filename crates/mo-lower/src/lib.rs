@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
 mod abilities;
-mod apis;
 mod applications;
 mod constants;
 mod context;
@@ -31,7 +30,6 @@ use mo_syntax::{NodeId, SyntaxKind};
 pub use crate::context::LowerOptions;
 
 use crate::abilities::lower_derived_functions;
-use crate::apis::lower_apis;
 use crate::constants::{lower_constant_prefixes, lower_constants};
 use crate::context::{LowerResult, Lowering, SpecRef};
 use crate::expressions::{lower_body_ref, lower_function};
@@ -501,7 +499,6 @@ fn run_lowering(
     lower_constants(&mut p)?;
     lower_specs(&mut p)?;
     let mut service_data = lower_services_block(&mut p)?;
-    lower_apis(&mut p)?;
     emit_entry(&mut p, main_inst)?;
 
     let mut pending_instance_head = 0usize;
@@ -545,10 +542,12 @@ fn run_lowering(
 
     lower_constant_prefixes(&mut p)?;
 
-    let data_count = p.data_instances.len();
-    for i in 0..data_count {
-        lower_data(&mut p, i)?;
+    let mut data_idx = 0;
+    while data_idx < p.data_instances.len() {
+        lower_data(&mut p, data_idx)?;
+        data_idx += 1;
     }
+    let data_count = p.data_instances.len();
 
     let mut data_decls = Vec::with_capacity(data_count);
     let mut shapes: Vec<ServiceShape> = if !service_data.items.is_empty() {

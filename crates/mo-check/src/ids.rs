@@ -180,13 +180,3 @@ impl CheckedServiceId {
         self.0 as usize
     }
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct CheckedApiId(pub u32);
-
-impl CheckedApiId {
-    #[must_use]
-    pub const fn index(self) -> usize {
-        self.0 as usize
-    }
-}

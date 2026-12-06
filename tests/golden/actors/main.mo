@@ -1,5 +1,6 @@
 module Main
-use Api
+use HttpServer
+use Web
 
 struct Limiter
   hits: Map(Text, Int)
@@ -48,12 +49,32 @@ fn clear_window(state: Limiter, _now: Time) : Limiter
   Limiter(hits: {}, checks: state.checks)
 end
 
-api
-  actor limiter: RateLimiter
-  post "/hit/:key" hit_key
-  get "/checks" get_checks
-  status RateLimited = 429
-  status NegativeDelta = 400
+struct App
+  limiter: RateLimiter
+end
+
+fn app_error_status(err: AppError) : Int
+  case err
+    RateLimited: 429
+    NegativeDelta: 400
+  end
+end
+
+fn app_error_response(err: AppError) : HttpServer.Response
+  Web.domain_error(app_error_status(err), err)
+end
+
+fn build_router() : Web.Router(App)
+  Web.new[App]().post(
+    "/hit/:key",
+    fn(app, wctx)
+      key = case Web.path_param(wctx, "key")
+        Ok(k): k
+        Error(e): return Web.param_error_response(e)
+      end
+      Web.json_result(hit_key(app.limiter, key), 200, app_error_response)
+    end
+  ).get("/checks", fn(app, _wctx) HttpServer.json_status(200, get_checks(app.limiter)) end)
 end
 
 fn hit_key(limiter: RateLimiter, key: Text) : Result(Int, AppError)
@@ -65,8 +86,10 @@ fn get_checks(limiter: RateLimiter) : Int
   limiter.current_checks
 end
 
-test "actor calls, timers, crash/restart and api integration"
+test "actor calls, timers, crash/restart and web integration"
   limiter = Actor.start(RateLimiter)
+  router = build_router()
+  app = App(limiter: limiter)
   assert limiter.allow("ada")
   assert limiter.allow("ada")
   assert not limiter.allow("ada")
@@ -77,11 +100,12 @@ test "actor calls, timers, crash/restart and api integration"
   Actor.advance(limiter, 1.minute)
   assert limiter.allow("ada")
 
-  assert ApiTest.send(Main, Api.post("/hit/ada"), limiter).status == 200
-  assert ApiTest.send(Main, Api.post("/hit/ada"), limiter).status == 429
-  assert ApiTest.send(Main, Api.get("/checks"), limiter).text == "10"
+  assert Web.handle(router, app, HttpServer.post("/hit/ada")).status == 200
+  assert Web.handle(router, app, HttpServer.post("/hit/ada")).status == 429
+  assert Web.handle(router, app, HttpServer.get("/checks")).body_text == Some("10")
 
-  assert ApiTest.send(Main, Api.post("/hit/ada")).status == 200
+  fresh = App(limiter: Actor.start(RateLimiter))
+  assert Web.handle(router, fresh, HttpServer.post("/hit/ada")).status == 200
 
   Actor.crash(limiter)
   assert Actor.send(limiter, RateLimiter.current_checks) == Error(ServiceDown)

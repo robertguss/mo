@@ -1,9 +1,11 @@
 ## `mo-pipe` — Single-binary scheduled API sync and ETL daemon with `PipeScheduler` `actor`,
-## SQLite watermark cursor tracking, schema-drift alerts, and status `api`.
+## SQLite watermark cursor tracking, schema-drift alerts, and status HTTP server.
 module Main
-use Api
+use Crypto
 use Http
+use HttpServer
 use Json
+use Web
 
 struct PipelineSpec
   name: Text
@@ -41,6 +43,7 @@ struct DriftAlert
 end
 
 enum PipeError
+  Unauthorized
   InvalidPipeline(reason: Text)
   UnknownPipeline(name: Text)
   UpstreamSyncFailed(message: Text)
@@ -126,20 +129,106 @@ fn mark_all_due(state: SchedulerState, _now: Time) : SchedulerState
   SchedulerState(pipelines: updated, ticks: state.ticks.saturating_add(1))
 end
 
-api
-  port 8102
-  sqlite db from "pipe.sqlite"
-  actor scheduler: PipeScheduler
+struct App
+  sqlite: Sqlite
+  scheduler: PipeScheduler
+  net: Network
+  admin_token: Text
+end
 
-  post "/pipelines" post_pipeline
-  get "/pipelines" get_pipelines
-  post "/pipelines/:name/run" post_run_pipeline
-  get "/alerts" get_alerts
+fn open_db(app: App) : Result(Sqlite.Database, PipeError)
+  app.sqlite.open("pipe.sqlite").map_error(fn(e) PipeDbError(message: "#{e}") end)
+end
 
-  status InvalidPipeline(_) = 400
-  status UnknownPipeline(_) = 404
-  status UpstreamSyncFailed(_) = 502
-  status PipeDbError(_) = 500
+fn pipe_error_status(err: PipeError) : Int
+  case err
+    Unauthorized: 401
+    InvalidPipeline(reason: _): 400
+    UnknownPipeline(name: _): 404
+    UpstreamSyncFailed(message: _): 502
+    PipeDbError(message: _): 500
+  end
+end
+
+fn pipe_error_response(err: PipeError) : HttpServer.Response
+  Web.domain_error(pipe_error_status(err), err)
+end
+
+fn require_pipe_auth(app: App, wctx: Web.Context, next: fn(App, Web.Context) : HttpServer.Response) : HttpServer
+  .Response
+  if app.admin_token.trim.empty?
+    return pipe_error_response(Unauthorized)
+  end
+  case wctx.request.bearer_token
+    Some(tok) if Crypto.constant_time_eq?(tok.bytes, app.admin_token.bytes): next(app, wctx)
+    Some(_) | None: pipe_error_response(Unauthorized)
+  end
+end
+
+fn build_router() : Web.Router(App)
+  Web.new[App]().wrap(require_pipe_auth).post_json[App, PipelineSpec, PipelineStatus, PipeError](
+    "/pipelines",
+    "Register a scheduled ETL pipeline",
+    fn(app, _wctx, spec) post_pipeline(app.scheduler, spec) end,
+    pipe_error_response
+  ).get_json[App, List(PipelineStatus), PipeError](
+    "/pipelines",
+    "List registered pipelines and health",
+    fn(app, _wctx) Ok(get_pipelines(app.scheduler)) end,
+    pipe_error_response
+  ).post(
+    "/pipelines/:name/run",
+    fn(app, wctx)
+      name = case Web.path_param(wctx, "name")
+        Ok(n): n
+        Error(e): return Web.param_error_response(e)
+      end
+      db = case open_db(app)
+        Ok(d): d
+        Error(e): return pipe_error_response(e)
+      end
+      Web.json_result(post_run_pipeline(app.scheduler, db, app.net, name), 200, pipe_error_response)
+    end
+  ).get_json[App, List(DriftAlert), PipeError](
+    "/alerts",
+    "List recorded schema-drift alerts",
+    fn(app, _wctx)
+      db = try open_db(app)
+      get_alerts(db)
+    end,
+    pipe_error_response
+  )
+end
+
+fn parse_allowed_hosts(raw: Text) : List(Text)
+  raw.split(",").map(fn(s) s.trim end).filter(fn(s) not s.empty? end)
+end
+
+fn main(
+  http: HttpServer,
+  procs: Processes,
+  sqlite: Sqlite,
+  net: Network,
+  env: Env,
+  scheduler: PipeScheduler
+)
+  host = env.get("MO_BIND") or "127.0.0.1"
+  port = (env.get("MO_PORT") or "8102").to_int or 8102
+  admin_token = env.get("MO_ADMIN_TOKEN") or ""
+  restricted_net = net.allow_hosts(parse_allowed_hosts(env.get("MO_ALLOWED_HOSTS") or ""))
+  listener = case HttpServer.listen(http, HttpServer.config(host, port))
+    Ok(l): l
+    Error(e): stop "could not listen: #{e}"
+  end
+  case Web.serve(
+    build_router(),
+    App(sqlite: sqlite, scheduler: scheduler, net: restricted_net, admin_token: admin_token),
+    listener,
+    procs
+  )
+    Ok(_): Unit
+    Error(e): stop "server error: #{e}"
+  end
 end
 
 fn init_pipe_db(db: Sqlite.Database) : Result(Unit, PipeError)
@@ -295,27 +384,32 @@ end
 test "watermark cursor progression, timer due scheduling, and schema-drift alerting"
   sqlite = Sqlite.in_memory()
   sched = Actor.start(PipeScheduler)
+  router = build_router()
+  tok = "pipe-admin-tok"
   endpoint = "https://crm.example.com/events"
-
-  reg = ApiTest.send(
-    Main,
-    Api.post("/pipelines").with_json(
-      PipelineSpec(name: "contacts", endpoint: endpoint, required_fields: ["id", "email"])
-    ),
-    sqlite,
-    sched
-  )
-  assert reg.status == 200
 
   r1 = Http.get(endpoint).header("Accept", "application/json")
   r2 = Http.get(endpoint).header("Accept", "application/json").query("since", "cur_100")
   b1 = "{\"items\":[{\"id\":\"u1\",\"email\":\"ada@mo.dev\"}],\"next_cursor\":\"cur_100\"}"
   b2 = "{\"items\":[{\"id\":\"u2\",\"email\":null}],\"next_cursor\":\"cur_101\"}"
   net = Network.fake(Http.replies([(r1, Http.reply(200, b1)), (r2, Http.reply(200, b2))]))
+    .allow_hosts(["crm.example.com"])
+  app = App(sqlite: sqlite, scheduler: sched, net: net, admin_token: tok)
 
-  run1 = ApiTest.send(Main, Api.post("/pipelines/contacts/run"), sqlite, net, sched)
+  assert Web.handle(router, app, HttpServer.get("/pipelines")).status == 401
+
+  reg = Web.handle(
+    router,
+    app,
+    HttpServer.post("/pipelines").with_bearer(tok).with_json(
+      PipelineSpec(name: "contacts", endpoint: endpoint, required_fields: ["id", "email"])
+    )
+  )
+  assert reg.status == 200
+
+  run1 = Web.handle(router, app, HttpServer.post("/pipelines/contacts/run").with_bearer(tok))
   assert run1.status == 200
-  assert Json.decode[SyncOutcome](run1.text) ==
+  assert Json.decode[SyncOutcome](run1.body_text or "") ==
     Ok(
       SyncOutcome(
         pipeline: "contacts",
@@ -327,13 +421,13 @@ test "watermark cursor progression, timer due scheduling, and schema-drift alert
     )
 
   Actor.advance(sched, 30.seconds)
-  list1 = ApiTest.send(Main, Api.get("/pipelines"), sqlite, sched)
-  assert Json.decode[List(PipelineStatus)](list1.text) is Ok([st1])
+  list1 = Web.handle(router, app, HttpServer.get("/pipelines").with_bearer(tok))
+  assert Json.decode[List(PipelineStatus)](list1.body_text or "") is Ok([st1])
   assert st1.due? and st1.runs == 1
 
-  run2 = ApiTest.send(Main, Api.post("/pipelines/contacts/run"), sqlite, net, sched)
+  run2 = Web.handle(router, app, HttpServer.post("/pipelines/contacts/run").with_bearer(tok))
   assert run2.status == 200
-  assert Json.decode[SyncOutcome](run2.text) ==
+  assert Json.decode[SyncOutcome](run2.body_text or "") ==
     Ok(
       SyncOutcome(
         pipeline: "contacts",
@@ -344,7 +438,7 @@ test "watermark cursor progression, timer due scheduling, and schema-drift alert
       )
     )
 
-  alerts_resp = ApiTest.send(Main, Api.get("/alerts"), sqlite, sched)
-  assert Json.decode[List(DriftAlert)](alerts_resp.text) ==
+  alerts_resp = Web.handle(router, app, HttpServer.get("/alerts").with_bearer(tok))
+  assert Json.decode[List(DriftAlert)](alerts_resp.body_text or "") ==
     Ok([DriftAlert(pipeline: "contacts", record_id: "u2", missing_field: "email")])
 end

@@ -347,19 +347,6 @@ fn services_and_headers() {
                   state Int = 0\n\
                   calls inc, add\n\
                   every 1.minute tick\n\
-                  end\n\
-                  api\n\
-                  actor counter: Counter\n\
-                  mcp \"/mcp\"\n\
-                  Counter.inc\n\
-                  \"add_alias\" Counter.add\n\
-                  tool \"ping\" Host.Net.ping\n\
-                  end\n\
-                  scope \"/v1\"\n\
-                  mcp \"/mcp\"\n\
-                  handle_tool\n\
-                  end\n\
-                  end\n\
                   end\n";
     for fragment in [false, true] {
         let f = Fixture::from_str(source, fragment);
@@ -389,13 +376,6 @@ fn services_and_headers() {
     assert!(read_header(&sources, bad, &mut diags).is_none());
     assert_eq!(diags.len(), 1);
     assert_eq!(diags.items()[0].code, ErrorCode::SourceHeader);
-}
-
-#[test]
-fn api_routes_reject_mcp_only_handler_references() {
-    let f = Fixture::from_str("module M\napi\nget \"/\" A.B.handler\nend\n", false);
-    assert!(f.diags.has_any());
-    assert_eq!(f.diags.items()[0].code, ErrorCode::SourceSyntax);
 }
 
 #[test]
@@ -819,26 +799,6 @@ fn formatter_rules_and_fixed_points() {
         ),
     );
     check_format_source(
-        "api\njob \"mercury.sync\" MercurySync.run every 15.minutes\n\
-         job \"tick\" tick every 1.seconds\n\
-         job \"csv.import\" CsvImport.run\n\
-         get \"/health\" health\n\
-         mcp \"/mcp\"\n\
-         Counter.inc\n\
-         tool \"ping\" Host.Net.ping\n\
-         end\nend\n",
-        Some(
-            "api\n  job \"mercury.sync\" MercurySync.run every 15.minutes\n\
-             \x20 job \"tick\" tick every 1.second\n\
-             \x20 job \"csv.import\" CsvImport.run\n\
-             \x20 get \"/health\" health\n\
-             \x20 mcp \"/mcp\"\n\
-             \x20   Counter.inc\n\
-             \x20   tool \"ping\" Host.Net.ping\n\
-             \x20 end\nend\n",
-        ),
-    );
-    check_format_source(
         "module Main\nexpose Summary, index_by\nability Summary\nfn summarize(value: Self) : Text\nend\nfn index_by[Key, Val](xs: List(Val), k: fn(Val) : Key) : Map(Key, Val) where Key: Equal + Hash\n  ability = 1\n  case xs.first\n    Some(v): {k(v): v}\n    else:\n      {}\n  end\nend\n",
         Some(
             "module Main\nexpose Summary, index_by\nability Summary\n  fn summarize(value: Self) : Text\nend\nfn index_by[Key, Val](xs: List(Val), k: fn(Val) : Key) : Map(Key, Val) where Key: Equal + Hash\n  ability = 1\n  case xs.first\n    Some(v): {k(v): v}\n    else: {}\n  end\nend\n",
@@ -877,7 +837,7 @@ fn grammar_corpus_and_reference_blocks() {
         assert!(check_format_bytes(&bytes, None, 100));
         good_count += 1;
     }
-    assert_eq!(good_count, 16);
+    assert_eq!(good_count, 14);
 
     let mut bad_count = 0usize;
     for entry in std::fs::read_dir(&bad_dir).unwrap() {
@@ -896,7 +856,7 @@ fn grammar_corpus_and_reference_blocks() {
         );
         bad_count += 1;
     }
-    assert_eq!(bad_count, 97);
+    assert_eq!(bad_count, 93);
 
     let mut bad_file_count = 0usize;
     for entry in std::fs::read_dir(&bad_files_dir).unwrap() {
@@ -1225,7 +1185,7 @@ fn reserved_keyword_field_and_param_recovery() {
          enum Audit\n\
            Recorded(actor: Text, count: Int)\n\
          end\n\n\
-         fn dispatch(service: Text, api: Text) : Int\n\
+         fn dispatch(service: Text, actor: Text) : Int\n\
            1\n\
          end\n",
         false,
@@ -1245,6 +1205,19 @@ fn reserved_keyword_field_and_param_recovery() {
             "unexpected message: {msg}"
         );
     }
+
+    let f_api_ident = Fixture::from_str(
+        "module Main\n\n\
+         fn dispatch(api: Text) : Text\n\
+           api\n\
+         end\n",
+        false,
+    );
+    assert!(
+        f_api_ident.module.is_some() && !f_api_ident.diags.has_any(),
+        "api must parse as an ordinary identifier: {:?}",
+        f_api_ident.diags.items()
+    );
 }
 
 #[test]
