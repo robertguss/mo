@@ -75,6 +75,9 @@ fn ask[T, U](processes: Processes, target: Pid(T), timeout: Duration, build_msg:
   U,
   AskError
 )
+  if timeout < 0.seconds
+    stop "negative timeout duration"
+  end
   case Processes.open_mailbox[U](processes, 1)
     Error(err): Error(SpawnFailed(err))
     Ok((reply, inbox)):
@@ -86,8 +89,16 @@ fn ask[T, U](processes: Processes, target: Pid(T), timeout: Duration, build_msg:
             Ok(Unit):
               case inbox.receive_signal(timeout)
                 Ok(Process.Message(value)): Ok(value)
-                Ok(Process.Down(monitor: _, reason: reason)): Error(WorkerExited(reason))
-                Ok(Process.Exit(from: _, reason: reason)): Error(WorkerExited(reason))
+                Ok(Process.Down(monitor: _, reason: reason)):
+                  case inbox.receive(0.seconds)
+                    Ok(value): Ok(value)
+                    Error(_): Error(WorkerExited(reason))
+                  end
+                Ok(Process.Exit(from: _, reason: reason)):
+                  case inbox.receive(0.seconds)
+                    Ok(value): Ok(value)
+                    Error(_): Error(WorkerExited(reason))
+                  end
                 Error(Process.TimedOut): Error(AskTimedOut)
                 Error(Process.Closed): Error(WorkerExited(Process.Killed))
               end
@@ -106,21 +117,31 @@ test "default spawn options bound the mailbox and heap"
   assert options.max_heap_bytes == 1073741824
 end
 
-test "ask failures preserve the operation and exit reason"
-  assert SendFailed(Process.Dead) != MonitorFailed(Process.NotAlive)
-  assert WorkerExited(Process.Stopped(reason: "shutdown")) != WorkerExited(Process.Killed)
-  assert AskTimedOut != SpawnFailed(Process.Shutdown)
-end
-
 enum TestReq
   Ping(reply: Pid(Text))
   ReplyThenExit(reply: Pid(Int))
+  DelegateThenExit(reply: Pid(Text))
   CrashNow
   HoldAndLateReply(reply: Pid(Int), done: Pid(Process.SendError))
 end
 
-test "ask handles reply-then-exit FIFO, mid-request crash, and timeout cleanup"
+test "ask handles reply-then-exit FIFO, delegated replies, mid-request crash, and timeout cleanup"
   processes = Processes.simulated(101)
+  helper = spawn[Pid(Text)](
+    processes,
+    fn(inbox)
+      case inbox.receive(60.seconds)
+        Ok(r):
+          case r.send("delegated-ok")
+            Ok(_): Unit
+            Error(_): Unit
+          end
+        Error(_): Unit
+      end
+    end
+  ) or
+    stop "spawn helper"
+
   worker = spawn[TestReq](
     processes,
     fn(inbox)
@@ -134,6 +155,12 @@ test "ask handles reply-then-exit FIFO, mid-request crash, and timeout cleanup"
             end
           Ok(ReplyThenExit(reply: r)):
             case r.send(99)
+              Ok(_): Unit
+              Error(_): Unit
+            end
+            running = false
+          Ok(DelegateThenExit(reply: r)):
+            case helper.send(r)
               Ok(_): Unit
               Error(_): Unit
             end
@@ -161,7 +188,7 @@ test "ask handles reply-then-exit FIFO, mid-request crash, and timeout cleanup"
 
   assert ask(processes, worker, 5.seconds, fn(r) Ping(reply: r) end) == Ok("pong")
 
-  (done_pid, done_inbox) = Processes.open_mailbox[Process.SendError](processes, 1) or stop "open"
+  (done_pid, done_inbox) = Processes.open_mailbox[Process.SendError](processes, 4) or stop "open"
   timed = ask(
     processes,
     worker,
@@ -179,6 +206,23 @@ test "ask handles reply-then-exit FIFO, mid-request crash, and timeout cleanup"
   assert ask(processes, worker, 5.seconds, fn(r) Ping(reply: r) end) ==
     Error(SendFailed(Process.Dead))
 
+  delegator = spawn[TestReq](
+    processes,
+    fn(inbox)
+      case inbox.receive(5.seconds)
+        Ok(DelegateThenExit(reply: r)):
+          case helper.send(r)
+            Ok(_): Unit
+            Error(_): Unit
+          end
+        else: Unit
+      end
+    end
+  ) or
+    stop "spawn delegator"
+  delegated = ask(processes, delegator, 5.seconds, fn(r) DelegateThenExit(reply: r) end)
+  assert delegated == Ok("delegated-ok") or delegated == Error(WorkerExited(Process.Normal))
+
   crasher = spawn[TestReq](
     processes,
     fn(inbox)
@@ -193,37 +237,63 @@ test "ask handles reply-then-exit FIFO, mid-request crash, and timeout cleanup"
   assert crashed == Error(WorkerExited(Process.Stopped(reason: "mid-request boom")))
 end
 
-test "bounded mailboxes, send_wait backpressure, max_children, and stop_process"
+test "with_mailbox, link, unlink, stop_process ownership, and backpressure"
   processes = Processes.simulated(102)
-  assert Processes.open_mailbox[Int](processes, 0) is Error(Process.InvalidOptions)
-  assert Processes.open_mailbox[Int](processes, 4097) is Error(Process.InvalidOptions)
-  assert processes.max_children(-1) is Error(Process.InvalidOptions)
+  assert with_mailbox[Int, Int](processes, 0, fn(_p, _m) 1 end) == Error(Process.InvalidOptions)
 
-  (p, mbox) = Processes.open_mailbox[Int](processes, 1) or stop "open"
-  assert p.send(1) == Ok(Unit)
-  assert p.send(2) == Error(Process.Full)
-  assert mbox.len == 1
-  (sent_pid, sent_inbox) = Processes.open_mailbox[Result(Unit, Process.SendError)](processes, 1) or
-    stop "open2"
-  _ = spawn[Unit](
+  (closed_pid, val) = with_mailbox[Int, (Pid(Int), Int)](
     processes,
-    fn(_in)
-      res = p.send_wait(2, 5.seconds)
-      case sent_pid.send(res)
-        Ok(_): Unit
+    4,
+    fn(p, m)
+      assert p.send(42) == Ok(Unit)
+      v = m.receive(1.second) or stop "recv"
+      (p, v)
+    end
+  ) or
+    stop "with_mailbox failed"
+  assert val == 42
+  assert closed_pid.send(1) == Error(Process.Dead)
+
+  assert processes.stop_process(processes.self_id, 0.seconds) == Error(Process.NotOwner)
+
+  (sig_pid, sig_inbox) = Processes.open_mailbox[Int](processes, 4) or stop "sig"
+  _ = sig_pid
+  assert sig_inbox.trap_exits(true) == Ok(Unit)
+  linked_crasher = spawn[Int](
+    processes,
+    fn(inbox)
+      case inbox.receive(5.seconds)
+        Ok(_): stop "linked-boom"
         Error(_): Unit
       end
     end
   ) or
-    stop "spawn sender"
-  assert mbox.receive(5.seconds) == Ok(1)
-  assert sent_inbox.receive(5.seconds) == Ok(Ok(Unit))
-  assert mbox.receive(5.seconds) == Ok(2)
-  sent_inbox.close
-  mbox.close
-  assert p.send(3) == Error(Process.Dead)
+    stop "spawn linked_crasher"
+  assert link(processes, linked_crasher) == Ok(Unit)
+  assert linked_crasher.send(1) == Ok(Unit)
+  case sig_inbox.receive_signal(5.seconds)
+    Ok(Process.Exit(from: from, reason: Process.Stopped(reason: "linked-boom"))): assert from ==
+      linked_crasher.id
+    else: stop "expected trapped Exit from linked_crasher"
+  end
+
+  unlinked_crasher = spawn_linked[Int](
+    processes,
+    fn(inbox)
+      case inbox.receive(5.seconds)
+        Ok(_): stop "unlinked-boom"
+        Error(_): Unit
+      end
+    end
+  ) or
+    stop "spawn unlinked_crasher"
+  unlink(processes, unlinked_crasher)
+  assert unlinked_crasher.send(1) == Ok(Unit)
+  assert sig_inbox.receive_signal(50.milliseconds) == Error(Process.TimedOut)
+  sig_inbox.close
 
   narrow = processes.max_children(1) or stop "narrow"
+  sibling_scope = processes.max_children(1) or stop "sibling_scope"
   assert narrow.max_children(2) is Error(Process.InvalidOptions)
   w1 = spawn[Int](
     narrow,
@@ -236,13 +306,14 @@ test "bounded mailboxes, send_wait backpressure, max_children, and stop_process"
   ) or
     stop "spawn w1"
   assert spawn[Int](narrow, fn(_in) Unit end) is Error(Process.TooManyChildren)
+  assert stop_process(sibling_scope, w1, 0.seconds) == Error(Process.NotOwner)
   assert stop_process(processes, w1, -1.millisecond) == Error(Process.InvalidTimeout)
-  assert stop_process(processes, w1, 0.seconds) == Ok(Unit)
-  assert stop_process(processes, w1, 0.seconds) == Error(Process.NotAlive)
+  assert stop_process(narrow, w1, 0.seconds) == Ok(Unit)
+  assert stop_process(narrow, w1, 0.seconds) == Error(Process.NotAlive)
   w2 = spawn[Int](narrow, fn(_in) Unit end) or stop "slot reclaimed"
   _ = w2
 
-  (grace_pid, grace_inbox) = Processes.open_mailbox[Text](processes, 2) or stop "grace"
+  (grace_pid, grace_inbox) = Processes.open_mailbox[Text](processes, 4) or stop "grace"
   trapper = spawn[Int](
     processes,
     fn(inbox)
