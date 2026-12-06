@@ -87,6 +87,7 @@ struct Slice1dFixture {
     res_sql_raw: u32,
     res_sql_rows: u32,
     cmd_cap: u32,
+    opt_bytes: u32,
     res_cmd_raw: u32,
 }
 
@@ -331,12 +332,24 @@ impl Slice1dFixture {
             fields: vec![list_text, list_list_val],
         });
 
-        let mut raw_tup_def = base_type(TypeKind::Tuple);
-        raw_tup_def.parameters = vec![int, int];
-        let raw_tup = push(raw_tup_def);
+        let mut exec_rec_def = base_type(TypeKind::Record);
+        exec_rec_def.name = Some("Sqlite.ExecResult".into());
+        exec_rec_def.fields = vec![
+            TypeField {
+                name_idx: None,
+                name: Some("changes".into()),
+                ty: int,
+            },
+            TypeField {
+                name_idx: None,
+                name: Some("last_insert_rowid".into()),
+                ty: int,
+            },
+        ];
+        let exec_rec = push(exec_rec_def);
         layouts.push(LayoutDef {
-            kind: LayoutKind::Tuple,
-            ty: raw_tup,
+            kind: LayoutKind::Record,
+            ty: exec_rec,
             case_index: 0,
             function: NO_INDEX,
             fields: vec![int, int],
@@ -344,7 +357,7 @@ impl Slice1dFixture {
 
         let res_db = push(make_result_type(db_cap, sql_err));
         let res_sql_unit = push(make_result_type(unit, sql_err));
-        let res_sql_raw = push(make_result_type(raw_tup, sql_err));
+        let res_sql_raw = push(make_result_type(exec_rec, sql_err));
         let res_sql_rows = push(make_result_type(sql_rows, sql_err));
         for rty in [res_db, res_sql_unit, res_sql_raw, res_sql_rows] {
             layouts.push(LayoutDef {
@@ -357,17 +370,113 @@ impl Slice1dFixture {
         }
 
         let cmd_cap = push(cap_type(Capability::Command));
-        let mut cmd_tup_def = base_type(TypeKind::Tuple);
-        cmd_tup_def.parameters = vec![int, bytes, bytes];
-        let cmd_tup = push(cmd_tup_def);
+        let mut opt_bytes_def = base_type(TypeKind::Choice);
+        opt_bytes_def.name = Some("Option".into());
+        opt_bytes_def.has_fields = true;
+        opt_bytes_def.cases = vec![
+            TypeCase {
+                name_idx: 0,
+                name: "None".into(),
+                fields: vec![],
+                unnamed: false,
+            },
+            TypeCase {
+                name_idx: 1,
+                name: "Some".into(),
+                fields: vec![TypeField {
+                    name_idx: None,
+                    name: None,
+                    ty: bytes,
+                }],
+                unnamed: true,
+            },
+        ];
+        let opt_bytes = push(opt_bytes_def);
+
+        let mut cmd_out_def = base_type(TypeKind::Record);
+        cmd_out_def.name = Some("Command.Output".into());
+        cmd_out_def.fields = vec![
+            TypeField {
+                name_idx: None,
+                name: Some("status".into()),
+                ty: int,
+            },
+            TypeField {
+                name_idx: None,
+                name: Some("stdout".into()),
+                ty: text,
+            },
+            TypeField {
+                name_idx: None,
+                name: Some("stderr".into()),
+                ty: text,
+            },
+        ];
+        let cmd_out = push(cmd_out_def);
         layouts.push(LayoutDef {
-            kind: LayoutKind::Tuple,
-            ty: cmd_tup,
+            kind: LayoutKind::Record,
+            ty: cmd_out,
             case_index: 0,
             function: NO_INDEX,
-            fields: vec![int, bytes, bytes],
+            fields: vec![int, text, text],
         });
-        let res_cmd_raw = push(make_result_type(cmd_tup, text));
+
+        let mut cmd_err_def = base_type(TypeKind::Choice);
+        cmd_err_def.name = Some("Command.CommandError".into());
+        cmd_err_def.has_fields = true;
+        cmd_err_def.cases = vec![
+            TypeCase {
+                name_idx: 0,
+                name: "OutsideFolder".into(),
+                fields: vec![TypeField {
+                    name_idx: None,
+                    name: Some("path".into()),
+                    ty: text,
+                }],
+                unnamed: false,
+            },
+            TypeCase {
+                name_idx: 1,
+                name: "NotPermitted".into(),
+                fields: vec![TypeField {
+                    name_idx: None,
+                    name: Some("program".into()),
+                    ty: text,
+                }],
+                unnamed: false,
+            },
+            TypeCase {
+                name_idx: 2,
+                name: "TimedOut".into(),
+                fields: vec![],
+                unnamed: false,
+            },
+            TypeCase {
+                name_idx: 3,
+                name: "OutputTooLarge".into(),
+                fields: vec![],
+                unnamed: false,
+            },
+            TypeCase {
+                name_idx: 4,
+                name: "SpawnFailed".into(),
+                fields: vec![TypeField {
+                    name_idx: None,
+                    name: Some("reason".into()),
+                    ty: text,
+                }],
+                unnamed: false,
+            },
+        ];
+        let cmd_err = push(cmd_err_def);
+        let res_cmd_raw = push(make_result_type(cmd_out, cmd_err));
+        layouts.push(LayoutDef {
+            kind: LayoutKind::Case,
+            ty: res_cmd_raw,
+            case_index: 1,
+            function: NO_INDEX,
+            fields: vec![cmd_err],
+        });
 
         let types = TypeTable::finish(items, layouts).unwrap();
         Self {
@@ -388,6 +497,7 @@ impl Slice1dFixture {
             res_sql_raw,
             res_sql_rows,
             cmd_cap,
+            opt_bytes,
             res_cmd_raw,
         }
     }
@@ -888,7 +998,7 @@ fn sqlite_real_confinement_authorizer_limits_and_fake_parity() {
         .call(
             &heap,
             &fx.types,
-            HostOpId::SqliteExecuteRaw,
+            HostOpId::SqliteExecute,
             fx.res_sql_raw,
             &[
                 db.clone(),
@@ -900,7 +1010,7 @@ fn sqlite_real_confinement_authorizer_limits_and_fake_parity() {
         .unwrap();
     assert_eq!(
         value_print(&fx.types, fx.res_sql_raw, &exec_res),
-        "Ok((1, 7))"
+        "Ok(Sqlite.ExecResult(changes: 1, last_insert_rowid: 7))"
     );
 
     let jm = query(&mut ctx, &db, "PRAGMA journal_mode", empty_params.clone());
@@ -1084,17 +1194,19 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
 
     let prog_echo = heap.alloc_text("echo".into()).unwrap();
     let empty_args = text_list(&heap, &[]);
+    let no_stdin = heap.make_option(&fx.types, fx.opt_bytes, None).unwrap();
     for bad_dur in [999i64, 0, -1, MO_LIMIT_COMMAND_DURATION_US + 1] {
         assert_eq!(
             ctx.call(
                 &heap,
                 &fx.types,
-                HostOpId::CommandRunRaw,
+                HostOpId::CommandRunExec,
                 fx.res_cmd_raw,
                 &[
                     cmd.clone(),
                     prog_echo.clone(),
                     empty_args.clone(),
+                    no_stdin.clone(),
                     Value::Duration(bad_dur)
                 ],
             )
@@ -1110,12 +1222,13 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
         ctx.call(
             &heap,
             &fx.types,
-            HostOpId::CommandRunRaw,
+            HostOpId::CommandRunExec,
             fx.res_cmd_raw,
             &[
                 cmd.clone(),
                 prog_echo.clone(),
                 text_list(&heap, &too_many_args),
+                no_stdin.clone(),
                 Value::Duration(1_000_000),
             ],
         )
@@ -1130,20 +1243,21 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
         .call(
             &heap,
             &fx.types,
-            HostOpId::CommandRunRaw,
+            HostOpId::CommandRunExec,
             fx.res_cmd_raw,
             &[
                 cmd.clone(),
                 prog_echo.clone(),
                 text_list(&heap, &["hello", "world"]),
+                no_stdin.clone(),
                 Value::Duration(5_000_000),
             ],
         )
         .unwrap();
     let tup = heap.extract_case_field(&fx.types, fx.res_cmd_raw, &res, 0, 0);
     assert_eq!(heap.extract_field(&tup, 0).as_int(), 0);
-    assert_eq!(heap.extract_field(&tup, 1).as_bytes(), b"hello world\n");
-    assert_eq!(heap.extract_field(&tup, 2).as_bytes(), b"");
+    assert_eq!(heap.extract_field(&tup, 1).as_text(), "hello world\n");
+    assert_eq!(heap.extract_field(&tup, 2).as_text(), "");
 
     let sub_cmd = ctx
         .call(
@@ -1159,20 +1273,21 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
         .call(
             &heap,
             &fx.types,
-            HostOpId::CommandRunRaw,
+            HostOpId::CommandRunExec,
             fx.res_cmd_raw,
             &[
                 sub_cmd,
                 heap.alloc_text("pwd".into()).unwrap(),
                 empty_args.clone(),
+                no_stdin.clone(),
                 Value::Duration(5_000_000),
             ],
         )
         .unwrap();
     let pwd_tup = heap.extract_case_field(&fx.types, fx.res_cmd_raw, &pwd_res, 0, 0);
     assert!(
-        std::str::from_utf8(heap.extract_field(&pwd_tup, 1).as_bytes())
-            .unwrap()
+        heap.extract_field(&pwd_tup, 1)
+            .as_text()
             .trim()
             .ends_with("/deferred")
     );
@@ -1199,19 +1314,20 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
         .call(
             &heap,
             &fx.types,
-            HostOpId::CommandRunRaw,
+            HostOpId::CommandRunExec,
             fx.res_cmd_raw,
             &[
                 esc_cmd2,
                 prog_echo.clone(),
                 empty_args.clone(),
+                no_stdin.clone(),
                 Value::Duration(5_000_000),
             ],
         )
         .unwrap();
     assert_eq!(
         value_print(&fx.types, fx.res_cmd_raw, &esc_res),
-        "Error(\"outside_folder:../escape\")"
+        "Error(OutsideFolder(path: \"../escape\"))"
     );
 
     let c1 = ctx
@@ -1236,45 +1352,47 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
         .call(
             &heap,
             &fx.types,
-            HostOpId::CommandRunRaw,
+            HostOpId::CommandRunExec,
             fx.res_cmd_raw,
             &[
                 c2.clone(),
                 heap.alloc_text("pwd".into()).unwrap(),
                 empty_args.clone(),
+                no_stdin.clone(),
                 Value::Duration(5_000_000),
             ],
         )
         .unwrap();
     assert_eq!(
         value_print(&fx.types, fx.res_cmd_raw, &blocked),
-        "Error(\"not_permitted:pwd\")"
+        "Error(NotPermitted(program: \"pwd\"))"
     );
 
     let to_res = ctx
         .call(
             &heap,
             &fx.types,
-            HostOpId::CommandRunRaw,
+            HostOpId::CommandRunExec,
             fx.res_cmd_raw,
             &[
                 cmd.clone(),
                 heap.alloc_text("sleep".into()).unwrap(),
                 text_list(&heap, &["5"]),
+                no_stdin.clone(),
                 Value::Duration(Duration::from_millis(40).as_micros() as i64),
             ],
         )
         .unwrap();
     assert_eq!(
         value_print(&fx.types, fx.res_cmd_raw, &to_res),
-        "Error(\"timed_out\")"
+        "Error(TimedOut)"
     );
 
     let big_res = ctx
         .call(
             &heap,
             &fx.types,
-            HostOpId::CommandRunRaw,
+            HostOpId::CommandRunExec,
             fx.res_cmd_raw,
             &[
                 cmd.clone(),
@@ -1283,13 +1401,14 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
                     &heap,
                     &["if=/dev/zero", "bs=1048576", "count=5", "status=none"],
                 ),
+                no_stdin.clone(),
                 Value::Duration(5_000_000),
             ],
         )
         .unwrap();
     assert_eq!(
         value_print(&fx.types, fx.res_cmd_raw, &big_res),
-        "Error(\"output_too_large\")"
+        "Error(OutputTooLarge)"
     );
 
     let mut replies = MoMap::new(fx.bytes, fx.bytes);
@@ -1324,20 +1443,21 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
         .call(
             &heap,
             &fx.types,
-            HostOpId::CommandRunRaw,
+            HostOpId::CommandRunExec,
             fx.res_cmd_raw,
             &[
                 fsub,
                 prog_echo,
                 text_list(&heap, &["hi"]),
+                no_stdin,
                 Value::Duration(1_000_000),
             ],
         )
         .unwrap();
     let ftup = heap.extract_case_field(&fx.types, fx.res_cmd_raw, &fres, 0, 0);
     assert_eq!(heap.extract_field(&ftup, 0).as_int(), 0);
-    assert_eq!(heap.extract_field(&ftup, 1).as_bytes(), b"hi\n");
-    assert_eq!(heap.extract_field(&ftup, 2).as_bytes(), b"no");
+    assert_eq!(heap.extract_field(&ftup, 1).as_text(), "hi\n");
+    assert_eq!(heap.extract_field(&ftup, 2).as_text(), "no");
 
     let _ = std::fs::remove_dir_all(&root_dir);
 }

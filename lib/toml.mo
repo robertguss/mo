@@ -45,6 +45,15 @@ struct Cursor
 end
 
 fn parse(text: Text) : Result(Toml, TomlError)
+  promise "any parsed TOML document converts to JSON that round-trips through Json.parse"
+    case result
+      Error(_): true
+      Ok(value):
+        json = to_json(value)
+        Json.parse(json.to_text) == Ok(json)
+    end
+  end
+
   chars = text.replace("\r\n", "\n").chars
   var cursor = Cursor(text: chars, at: 0)
   for char in chars
@@ -563,6 +572,17 @@ struct Config
   name: Text
   enabled: Bool
   count: Int
+end
+
+fn encode_config_round_trip(name: Text, enabled: Bool, count: Int) : Result(Config, TomlError)
+  promise "formatted TOML config decodes back to the original fields"
+    name.contains?("\u{7f}") or result == Ok(Config(name: name, enabled: enabled, count: count))
+  end
+
+  encoded_name = Json.encode(name)
+  flag = if enabled: "true" else: "false"
+  doc = "name = #{encoded_name}\nenabled = #{flag}\ncount = #{count}\n"
+  decode[Config](doc)
 end
 
 test "typed config reuses JSON field decoding"

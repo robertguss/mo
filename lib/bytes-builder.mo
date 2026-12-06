@@ -152,7 +152,9 @@ test "integer endian packing and unpacking"
   assert Bytes.from_u16_le(513) == Bytes.from_list([1, 2])
   assert Bytes.from_u32_le(67305985) == Bytes.from_list([1, 2, 3, 4])
   assert Bytes.from_i64_le(-2).to_list == [254, 255, 255, 255, 255, 255, 255, 255]
-  packed = BytesBuilder.new().push_u16_be(513).push_u16_le(513).push_u32_be(67305985).push_u32_le(67305985).push_i64_be(1).push_i64_le(1).build
+  packed = BytesBuilder.new().push_u16_be(513).push_u16_le(513).push_u32_be(67305985).push_u32_le(
+    67305985
+  ).push_i64_be(1).push_i64_le(1).build
   assert packed.u16_be_at(0) == Some(513)
   assert packed.u16_le_at(2) == Some(513)
   assert packed.u32_be_at(4) == Some(67305985)
@@ -163,7 +165,8 @@ test "integer endian packing and unpacking"
 end
 
 test "float endian packing and unpacking"
-  packed = BytesBuilder.new().push_f32_be(1.5).push_f32_le(-2.5).push_f64_be(1.5).push_f64_le(-2.5).build
+  packed = BytesBuilder.new().push_f32_be(1.5).push_f32_le(-2.5).push_f64_be(1.5).push_f64_le(-2.5)
+    .build
   assert packed.size == 24
   assert packed.f32_be_at(0) == Some(1.5)
   assert packed.f32_le_at(4) == Some(-2.5)
@@ -201,4 +204,56 @@ test "Float math operations"
   assert Float.ln(e) == 1.0.to_float
   assert Float.log10(hundred) == 2.0.to_float
   assert Float.pow(two, 3.0.to_float) == 8.0.to_float
+end
+
+test "differential check against List(Byte) model across 150 mixed pushes"
+  var builder = BytesBuilder.new()
+  var model: List(Byte) = []
+  var seed = 2026
+  for step in 0..150
+    seed = (seed * 1103515245 + 12345) % 2147483647
+    op = seed % 7
+    snapshot = builder
+    snapshot_len = model.size
+    offset = model.size
+    if op == 0
+      b = (seed % 256).to_byte or b'\0'
+      builder = builder.push_byte(b)
+      model = model.append(b)
+    else if op == 1
+      chunk = "mo-#{step % 17}-é"
+      builder = builder.push_text(chunk)
+      model = model.concat(chunk.bytes.to_list)
+    else if op == 2
+      zeros = seed % 6
+      builder = builder.push_zeroes(zeros)
+      for _ in 0..zeros
+        model = model.append(b'\0')
+      end
+    else if op == 3
+      v = seed % 65536
+      builder = builder.push_u16_be(v)
+      model = model.concat(Bytes.from_u16_be(v).to_list)
+      assert builder.build.u16_be_at(offset) == Some(v)
+    else if op == 4
+      v = seed % 65536
+      builder = builder.push_u16_le(v)
+      model = model.concat(Bytes.from_u16_le(v).to_list)
+      assert builder.build.u16_le_at(offset) == Some(v)
+    else if op == 5
+      v = seed % 4294967296
+      builder = builder.push_u32_be(v)
+      model = model.concat(Bytes.from_u32_be(v).to_list)
+      assert builder.build.u32_be_at(offset) == Some(v)
+    else
+      v = seed - 1000000000
+      builder = builder.push_i64_le(v)
+      model = model.concat(Bytes.from_i64_le(v).to_list)
+      assert builder.build.i64_le_at(offset) == Some(v)
+    end
+    assert builder.size == model.size
+    assert builder.empty? == model.empty?
+    assert builder.build.to_list == model
+    assert snapshot.size == snapshot_len
+  end
 end

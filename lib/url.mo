@@ -49,6 +49,13 @@ end
 subdelims = "!$&'()*+,;="
 
 fn parse(text: Text) : Option(Url)
+  promise "any parsed URL formats back to text that parses identically"
+    case result
+      None: true
+      Some(url): parse(url.to_text) == Some(url)
+    end
+  end
+
   ref = try reference(text)
   checked_scheme = try ref.scheme
   Some(
@@ -335,6 +342,10 @@ fn component?(text: Text, extra: Text) : Bool
 end
 
 fn percent_encode(text: Text) : Text
+  promise "percent_decode always recovers text encoded by percent_encode"
+    percent_decode(result) == Some(text)
+  end
+
   var out = BytesBuilder.new()
   data = text.bytes
   for i in 0..data.size
@@ -368,6 +379,10 @@ fn percent_decode(text: Text) : Option(Text)
 end
 
 fn encode_query(pairs: List((Text, Text))) : Text
+  promise "decode_query always recovers pairs encoded by encode_query"
+    decode_query(result) == Some(pairs)
+  end
+
   pairs.map(fn(pair) "#{percent_encode(pair.0)}=#{percent_encode(pair.1)}" end).join("&")
 end
 

@@ -339,3 +339,76 @@ test "ordered map JSON round trips independent of insertion order"
     Error(err): stop err
   end
 end
+
+fn ref_set(model: List((Int, Int)), key: Int, value: Int) : List((Int, Int))
+  var out = []
+  var inserted = false
+  for (k, v) in model
+    if k == key
+      out = out.append((key, value))
+      inserted = true
+    else if not inserted and key < k
+      out = out.append((key, value)).append((k, v))
+      inserted = true
+    else
+      out = out.append((k, v))
+    end
+  end
+  if not inserted
+    out = out.append((key, value))
+  end
+  out
+end
+
+fn ref_remove(model: List((Int, Int)), key: Int) : List((Int, Int))
+  model.filter(fn(entry) entry.0 != key end)
+end
+
+fn ref_get(model: List((Int, Int)), key: Int) : Option(Int)
+  model.find(fn(entry) entry.0 == key end).map(fn(entry) entry.1 end)
+end
+
+test "differential check against sorted-list reference model across 250 steps"
+  var map = new()
+  var model: List((Int, Int)) = []
+  var seed = 17
+  for step in 0..250
+    seed = (seed * 1103515245 + 12345) % 2147483647
+    op = seed % 5
+    key = (seed / 5) % 37
+    val = step - 100
+    snapshot = map
+    snapshot_model = model
+    if op == 0 or op == 1
+      map = map.set(key, val)
+      model = ref_set(model, key, val)
+    else if op == 2
+      map = map.remove(key)
+      model = ref_remove(model, key)
+    else if op == 3
+      (got, rest) = map.pop_first
+      (want, rest_model) = model.pop_first
+      assert got == want
+      map = rest
+      model = rest_model
+    else
+      (got, rest) = map.pop_last
+      (want, rest_model) = model.pop_last
+      assert got == want
+      map = rest
+      model = rest_model
+    end
+    assert valid?(map.root)
+    assert map.entries == model
+    assert map.keys == model.map(fn(e) e.0 end)
+    assert map.empty? == model.empty?
+    assert map.contains?(key) == ref_get(model, key).some?
+    assert map.first == model.first
+    assert map.last == model.last
+    assert map.get(key) == ref_get(model, key)
+    lo = key
+    hi = key + 9
+    assert map.range(lo, hi) == model.filter(fn(e) e.0 >= lo and e.0 < hi end)
+    assert snapshot.entries == snapshot_model
+  end
+end

@@ -101,6 +101,10 @@ fn parse_records(text: Text) : Result(List(Map(Text, Text)), CsvError)
 end
 
 fn encode(rows: List(List(Text))) : Text
+  promise "parse always recovers non-empty CSV rows emitted by encode"
+    not rows.all?(fn(row) not row.empty? end) or parse(result) == Ok(rows)
+  end
+
   case encode_with_delimiter(rows, ',')
     Ok(text): text
     Error(_): stop "valid CSV comma delimiter"

@@ -302,7 +302,7 @@ def signatures():
     add(
         "io",
         "networkFakeScripted",
-        L(f"(tuple ({T} {T} " + L(f"(tuple ({I} {I} (bytes) (networkError)))") + "))"),
+        L("(networkScriptedExchange)"),
         C("network"),
         True,
     )
@@ -310,7 +310,7 @@ def signatures():
         "io",
         "networkRecordedCalls",
         C("network"),
-        L(f"(tuple ({T} {T} " + L(f"(tuple ({T} {T}))") + " (bytes)))"),
+        L("(networkRecordedCall)"),
         True,
     )
     sqlite_err = lambda ok: f"(result {ok} (sqliteError))"
@@ -319,24 +319,24 @@ def signatures():
     add("io", "sqliteRun", C("database") + "|" + T + "|" + L("(sqliteValue)"), sqlite_err(U))
     add("io", "sqliteQuery", C("database") + "|" + T + "|" + L("(sqliteValue)"),
         sqlite_err("(sqliteRows)"))
-    add("io", "sqliteExecuteRaw", C("database") + "|" + T + "|" + L("(sqliteValue)"),
-        sqlite_err(f"(tuple ({I} {I}))"))
-    add("io", "sqliteStatsRaw", C("database"), f"(tuple ({I} {I} " + L(T) + "))")
-    add("io", "sqliteResetStatsRaw", C("database"), U)
-    add("io", "commandRunRaw", C("command") + "|" + T + "|" + L(T) + "|(duration)",
-        f"(result (tuple ({I} (bytes) (bytes))) {T})")
+    add("io", "sqliteExecute", C("database") + "|" + T + "|" + L("(sqliteValue)"),
+        sqlite_err("(sqliteExecResult)"))
+    add("io", "sqliteStats", C("database"), "(sqliteQueryStats)")
+    add("io", "sqliteResetStats", C("database"), U)
+    add("io", "commandRunExec", C("command") + "|" + T + "|" + L(T) + "|" + O("(bytes)") + "|(duration)",
+        "(result (commandOutput) (commandError))")
     add("io", "commandWithin", C("command") + "|" + T, C("command"))
     add("io", "commandAllowPrograms", C("command") + "|" + L(T), C("command"))
     add("io", "commandAllowLoopback", C("command") + "|" + C("network"), C("command"))
-    add("io", "commandSpawnRaw", C("command") + "|" + T + "|" + L(T),
-        f"(result {C('process')} {T})")
+    add("io", "commandSpawnExec", C("command") + "|" + T + "|" + L(T) + "|" + O("(bytes)"),
+        f"(result {C('process')} (commandError))")
     add("io", "commandProcessPid", C("process"), I)
     add("io", "commandProcessAlive", C("process"), "(bool)")
-    add("io", "commandProcessKillRaw", C("process"), f"(result {U} {T})")
-    add("io", "commandProcessWaitRaw", C("process") + "|(duration)",
-        f"(result (tuple ({I} (bytes) (bytes))) {T})")
-    add("io", "commandProcessPollRaw", C("process") + "|" + I,
-        f"(result (tuple ((bytes) (bytes) (bool) {I})) {T})")
+    add("io", "commandProcessKill", C("process"), f"(result {U} (commandError))")
+    add("io", "commandProcessWait", C("process") + "|(duration)",
+        "(result (commandOutput) (commandError))")
+    add("io", "commandProcessPoll", C("process") + "|" + I,
+        "(result (commandChunk) (commandError))")
     add("io", "commandFake", "(map (bytes) (bytes))", C("command"), True)
     return table
 

@@ -318,6 +318,19 @@ fn program_allowed(allowed: &Option<Vec<String>>, prog: &str) -> bool {
     }
 }
 
+const CMD_ERR_OUTSIDE_FOLDER: u32 = 0;
+const CMD_ERR_NOT_PERMITTED: u32 = 1;
+const CMD_ERR_TIMED_OUT: u32 = 2;
+const CMD_ERR_OUTPUT_TOO_LARGE: u32 = 3;
+const CMD_ERR_SPAWN_FAILED: u32 = 4;
+
+fn option_bytes(val: &Value) -> Option<Value> {
+    match val {
+        Value::ChoiceRef { tag: 1, payload } => Some(Value::Ref(payload.clone())),
+        _ => None,
+    }
+}
+
 fn command_error_tag(
     heap: &Heap,
     types: &TypeTable,
@@ -331,12 +344,27 @@ fn command_error_tag(
             value_bytes_limit: true,
         });
     }
-    let mut msg = String::with_capacity(total);
-    msg.push_str(prefix);
-    msg.push_str(detail);
-    let msg_val = heap.alloc_text(msg)?;
+    let mut raw = String::with_capacity(total);
+    raw.push_str(prefix);
+    raw.push_str(detail);
     let err_tag = find_case_tag(types, result_ty, "Error");
-    Ok(heap.make_case(types, result_ty, err_tag, vec![msg_val])?)
+    let err_ty = types.get(result_ty).cases[err_tag as usize].fields[0].ty;
+    let err_val = if let Some(path) = raw.strip_prefix("outside_folder:") {
+        let v = heap.alloc_text(path.to_owned())?;
+        heap.make_case(types, err_ty, CMD_ERR_OUTSIDE_FOLDER, vec![v])?
+    } else if let Some(prog) = raw.strip_prefix("not_permitted:") {
+        let v = heap.alloc_text(prog.to_owned())?;
+        heap.make_case(types, err_ty, CMD_ERR_NOT_PERMITTED, vec![v])?
+    } else if raw == "timed_out" {
+        heap.make_case(types, err_ty, CMD_ERR_TIMED_OUT, Vec::new())?
+    } else if raw == "output_too_large" {
+        heap.make_case(types, err_ty, CMD_ERR_OUTPUT_TOO_LARGE, Vec::new())?
+    } else {
+        let reason = raw.strip_prefix("spawn_failed:").unwrap_or(&raw);
+        let v = heap.alloc_text(reason.to_owned())?;
+        heap.make_case(types, err_ty, CMD_ERR_SPAWN_FAILED, vec![v])?
+    };
+    Ok(heap.make_case(types, result_ty, err_tag, vec![err_val])?)
 }
 
 fn command_ok_unit(heap: &Heap, types: &TypeTable, result_ty: u32) -> Result<Value, HostError> {
@@ -352,30 +380,29 @@ fn command_ok_tuple(
     stdout_bytes: Vec<u8>,
     stderr_bytes: Vec<u8>,
 ) -> Result<Value, HostError> {
-    let stdout = heap.alloc_bytes(stdout_bytes)?;
-    let stderr = heap.alloc_bytes(stderr_bytes)?;
-    command_ok_output(heap, types, result_ty, status, stdout, stderr)
-}
-
-fn command_ok_output(
-    heap: &Heap,
-    types: &TypeTable,
-    result_ty: u32,
-    status: i64,
-    stdout: Value,
-    stderr: Value,
-) -> Result<Value, HostError> {
+    let (Ok(stdout_str), Ok(stderr_str)) = (
+        String::from_utf8(stdout_bytes),
+        String::from_utf8(stderr_bytes),
+    ) else {
+        return command_error_tag(
+            heap,
+            types,
+            result_ty,
+            "spawn_failed:",
+            "command output is not valid UTF-8",
+        );
+    };
+    let stdout = heap.alloc_text(stdout_str)?;
+    let stderr = heap.alloc_text(stderr_str)?;
     let ok_tag = find_case_tag(types, result_ty, "Ok");
-    let tup_ty = types.get(result_ty).cases[ok_tag as usize].fields[0].ty;
-    #[expect(
-        clippy::expect_used,
-        reason = "verified bytecode guarantees tuple layout exists"
-    )]
+    let out_ty = types.get(result_ty).cases[ok_tag as usize].fields[0].ty;
     let layout = types
-        .find_tuple_layout(tup_ty)
-        .expect("tuple layout for Command output");
-    let tup = heap.construct(types, layout, vec![Value::Int(status), stdout, stderr])?;
-    Ok(heap.make_case(types, result_ty, ok_tag, vec![tup])?)
+        .find_record_layout(out_ty)
+        .ok_or(HostError::Internal {
+            reason: "missing record layout for Command.Output",
+        })?;
+    let rec = heap.construct(types, layout, vec![Value::Int(status), stdout, stderr])?;
+    Ok(heap.make_case(types, result_ty, ok_tag, vec![rec])?)
 }
 
 fn command_ok_poll_tuple(
@@ -390,20 +417,20 @@ fn command_ok_poll_tuple(
     let stdout = heap.alloc_bytes(stdout_bytes)?;
     let stderr = heap.alloc_bytes(stderr_bytes)?;
     let ok_tag = find_case_tag(types, result_ty, "Ok");
-    let tup_ty = types.get(result_ty).cases[ok_tag as usize].fields[0].ty;
-    #[expect(
-        clippy::expect_used,
-        reason = "verified bytecode guarantees tuple layout exists"
-    )]
+    let chunk_ty = types.get(result_ty).cases[ok_tag as usize].fields[0].ty;
+    let status_opt_ty = types.get(chunk_ty).fields[3].ty;
+    let status_val = heap.make_option(types, status_opt_ty, eof.then_some(Value::Int(status)))?;
     let layout = types
-        .find_tuple_layout(tup_ty)
-        .expect("tuple layout for Command poll output");
-    let tup = heap.construct(
+        .find_record_layout(chunk_ty)
+        .ok_or(HostError::Internal {
+            reason: "missing record layout for Command.Chunk",
+        })?;
+    let rec = heap.construct(
         types,
         layout,
-        vec![stdout, stderr, Value::Bool(eof), Value::Int(status)],
+        vec![stdout, stderr, Value::Bool(eof), status_val],
     )?;
-    Ok(heap.make_case(types, result_ty, ok_tag, vec![tup])?)
+    Ok(heap.make_case(types, result_ty, ok_tag, vec![rec])?)
 }
 
 fn parse_u64_until(bytes: &[u8], pos: &mut usize, sep: u8) -> Option<u64> {
@@ -1474,7 +1501,8 @@ fn command_spawn_real(
 ) -> Result<Value, HostError> {
     let (open_processes, cancel) = controls;
     let prog = args[1].as_text();
-    let stdin = args.get(3).map(Value::as_bytes);
+    let stdin_val = option_bytes(&args[3]);
+    let stdin = stdin_val.as_ref().map(Value::as_bytes);
     let cpu_seconds = ((MO_LIMIT_COMMAND_DURATION_US as u64) / 1_000_000).saturating_add(1);
     let reservation = crate::HandleReservation::acquire(
         open_processes,
@@ -1579,7 +1607,8 @@ fn command_run_real(
 ) -> Result<Value, HostError> {
     let (timeout_us, cancel) = deadline_input;
     let prog = args[1].as_text();
-    let stdin = args.get(4).map(|_| args[3].as_bytes());
+    let stdin_val = option_bytes(&args[3]);
+    let stdin = stdin_val.as_ref().map(Value::as_bytes);
     let deadline = ExecDeadline::after(Duration::from_micros(timeout_us as u64)).ok_or(
         HostError::Internal {
             reason: "command deadline overflowed",
@@ -1875,14 +1904,9 @@ fn process_wait_real(
     };
     if let Some(ref cached) = st.captured {
         return match cached {
-            Ok((code, out_b, err_b)) => command_ok_output(
-                heap,
-                types,
-                result_ty,
-                *code,
-                heap.alloc_bytes(out_b.clone())?,
-                heap.alloc_bytes(err_b.clone())?,
-            ),
+            Ok((code, out_b, err_b)) => {
+                command_ok_tuple(heap, types, result_ty, *code, out_b.clone(), err_b.clone())
+            }
             Err(tag) => command_error_tag(heap, types, result_ty, tag, ""),
         };
     }
@@ -1942,13 +1966,13 @@ fn process_wait_real(
     let exit_code = exit_code_from_status(es);
     let out_vec = stdout.unwrap_or_default();
     let err_vec = stderr.unwrap_or_default();
-    let value = command_ok_output(
+    let value = command_ok_tuple(
         heap,
         types,
         result_ty,
         exit_code,
-        heap.alloc_bytes(out_vec.clone())?,
-        heap.alloc_bytes(err_vec.clone())?,
+        out_vec.clone(),
+        err_vec.clone(),
     )?;
     st.captured = Some(Ok((exit_code, out_vec, err_vec)));
     Ok(value)
@@ -2190,8 +2214,8 @@ pub(crate) fn call_command(
     let open_processes = counters.open_processes;
     match op {
         HostOpId::CommandWithEnv
-        | HostOpId::CommandAllowWorkspacePathsRaw
-        | HostOpId::CommandAllowReadPathRaw => {
+        | HostOpId::CommandAllowWorkspacePaths
+        | HostOpId::CommandAllowReadPath => {
             let cap = crate::downcast_cap::<CommandCap>(&args[0], "Command capability");
             let env = if op == HostOpId::CommandWithEnv {
                 let Some(env) = collect_command_env(&args[1]) else {
@@ -2215,7 +2239,7 @@ pub(crate) fn call_command(
                     if let Some(env) = env {
                         profile.env = env;
                     } else {
-                        let paths = if op == HostOpId::CommandAllowWorkspacePathsRaw {
+                        let paths = if op == HostOpId::CommandAllowWorkspacePaths {
                             let inside = if root.pending {
                                 resolve(
                                     resolver,
@@ -2336,12 +2360,10 @@ pub(crate) fn call_command(
                 }
             }
         }
-        HostOpId::CommandRunRaw | HostOpId::CommandRunStdinRaw => {
-            let (stdin, timeout) = if op == HostOpId::CommandRunStdinRaw {
-                (Some(args[3].as_bytes()), &args[4])
-            } else {
-                (None, &args[3])
-            };
+        HostOpId::CommandRunExec => {
+            let stdin_val = option_bytes(&args[3]);
+            let stdin = stdin_val.as_ref().map(Value::as_bytes);
+            let timeout = &args[4];
             let timeout_us = timeout.as_duration();
             if !(1000..=MO_LIMIT_COMMAND_DURATION_US).contains(&timeout_us) {
                 return Err(HostError::Bug {
@@ -2373,8 +2395,9 @@ pub(crate) fn call_command(
                 ),
             }
         }
-        HostOpId::CommandSpawnRaw | HostOpId::CommandSpawnStdinRaw => {
-            let stdin = args.get(3).map(Value::as_bytes);
+        HostOpId::CommandSpawnExec => {
+            let stdin_val = option_bytes(&args[3]);
+            let stdin = stdin_val.as_ref().map(Value::as_bytes);
             if u64::from(open_processes.get()) >= MO_LIMIT_OPEN_PROCESSES {
                 return Err(HostError::Bug {
                     reason: "too many processes open at once",
@@ -2407,7 +2430,7 @@ pub(crate) fn call_command(
                 ),
             }
         }
-        HostOpId::CommandProcessWriteStdinRaw => {
+        HostOpId::CommandProcessWriteStdin => {
             let proc = crate::downcast_cap::<ProcessCap>(&args[0], "Command.Process capability");
             let bytes = args[1].as_bytes();
             let timeout = args[2].as_duration();
@@ -2466,7 +2489,7 @@ pub(crate) fn call_command(
             Ok(heap.make_result(types, result_ty, Ok(Value::Int(written as i64)))?)
         }
 
-        HostOpId::CommandProcessCloseStdinRaw => {
+        HostOpId::CommandProcessCloseStdin => {
             let proc = crate::downcast_cap::<ProcessCap>(&args[0], "Command.Process capability");
             match proc {
                 #[cfg(unix)]
@@ -2510,7 +2533,7 @@ pub(crate) fn call_command(
                 ProcessCap::Fake(f) => Ok(Value::Bool(f.alive.get())),
             }
         }
-        HostOpId::CommandProcessKillRaw => {
+        HostOpId::CommandProcessKill => {
             let proc_cap =
                 crate::downcast_cap::<ProcessCap>(&args[0], "Command.Process capability");
             match proc_cap {
@@ -2534,7 +2557,7 @@ pub(crate) fn call_command(
                 }
             }
         }
-        HostOpId::CommandProcessWaitRaw => {
+        HostOpId::CommandProcessWait => {
             let timeout_us = args[1].as_duration();
             if !(1000..=MO_LIMIT_COMMAND_DURATION_US).contains(&timeout_us) {
                 return Err(HostError::Bug {
@@ -2567,7 +2590,7 @@ pub(crate) fn call_command(
                 }
             }
         }
-        HostOpId::CommandProcessPollRaw => {
+        HostOpId::CommandProcessPoll => {
             let max_bytes = args[1].as_int();
             if !(1..=(MO_LIMIT_COMMAND_OUTPUT_BYTES as i64)).contains(&max_bytes) {
                 return Err(HostError::Bug {
@@ -2659,9 +2682,9 @@ pub(crate) fn take_worker_process(
 ) -> Option<(u32, WorkerProcessLoan)> {
     if matches!(
         op,
-        HostOpId::CommandProcessWaitRaw | HostOpId::CommandProcessWriteStdinRaw
+        HostOpId::CommandProcessWait | HostOpId::CommandProcessWriteStdin
     ) {
-        let dur_idx = if op == HostOpId::CommandProcessWaitRaw {
+        let dur_idx = if op == HostOpId::CommandProcessWait {
             1
         } else {
             2
@@ -2675,7 +2698,7 @@ pub(crate) fn take_worker_process(
     let ProcessCap::Real(real) = cap_obj.inner.downcast_ref::<ProcessCap>()? else {
         return None;
     };
-    if op == HostOpId::CommandProcessWaitRaw
+    if op == HostOpId::CommandProcessWait
         && real
             .state
             .borrow()

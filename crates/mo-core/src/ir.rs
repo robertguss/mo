@@ -8,6 +8,7 @@ use mo_def::core_ops::{
     CoreListNullaryOp, CoreMapNullaryOp, CoreRangeOp, CoreRegexOp, CoreSetOp, CoreTextOp,
     CoreTimeOp, CoreTzOp, CoreUnicodeOp,
 };
+use mo_def::stdlib_types::StdlibTypeId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TyId(pub u32);
@@ -435,6 +436,7 @@ pub enum Ty {
     HttpServerError,
     HttpWsMessage,
     SqliteError,
+    Stdlib(StdlibTypeId),
     Fn { params: Vec<TyId>, ret: TyId },
     Cap(Cap),
 }

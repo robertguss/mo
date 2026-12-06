@@ -100,3 +100,46 @@ test "priority queue preserves snapshots and drains in sorted order"
   assert original.size == values.size
   assert original.peek == sorted.first
 end
+
+fn ref_pop_min(model: List(Int)) : (Option(Int), List(Int))
+  sorted = model.sort
+  case sorted.pop_first
+    (None, _): (None, [])
+    (Some(smallest), rest): (Some(smallest), rest)
+  end
+end
+
+test "differential check against sorted-list model across interleaved push and pop"
+  var queue = new()
+  var model: List(Int) = []
+  var seed = 42
+  for step in 0..250
+    seed = (seed * 1103515245 + 12345) % 2147483647
+    op = seed % 5
+    snapshot = queue
+    snapshot_size = model.size
+    if op < 3 or step % 40 == 0
+      item = (seed / 5) % 41 - 20
+      queue = queue.push(item)
+      model = model.append(item)
+    else
+      (got, rest) = queue.pop
+      (want, rest_model) = ref_pop_min(model)
+      assert got == want
+      queue = rest
+      model = rest_model
+    end
+    assert queue.size == model.size
+    assert queue.empty? == model.empty?
+    assert queue.peek == model.sort.first
+    assert snapshot.size == snapshot_size
+  end
+  while not model.empty?
+    (got, rest) = queue.pop
+    (want, rest_model) = ref_pop_min(model)
+    assert got == want
+    queue = rest
+    model = rest_model
+  end
+  assert queue.empty?
+end

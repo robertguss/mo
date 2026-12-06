@@ -4,7 +4,7 @@ use mo_def::limits::MO_LIMIT_SOURCE_INFERENCE_DEPTH;
 use mo_syntax::{NodeId, SyntaxKind, TokenKind};
 
 use crate::signatures::resolve_expression_type_in;
-use crate::types::{SourceTypeKind, builtin_case_by_name};
+use crate::types::SourceTypeKind;
 
 use super::{
     CaptureLoop, CaptureLoopId, EmittedLambda, EmittedLambdaId, FailureCheck, FailureId,
@@ -179,10 +179,19 @@ impl<'a> InferState<'a> {
                 let Some(args) = self.node(node).children.get(1).copied().flatten() else {
                     return InferValue::none();
                 };
-                if let Some(builtin) = builtin_case_by_name(self.node_text(callee), None) {
+                let callee_kind = self.node(callee).kind;
+                if callee_kind == SyntaxKind::CapName
+                    && let Some(builtin) = self.resolve_builtin_case(callee, None)
+                {
                     return self.builtin_construct(builtin, Some(args), expected);
                 }
-                let callee_kind = self.node(callee).kind;
+                if callee_kind == SyntaxKind::Qualified
+                    && let Some(pref) = self.node(callee).children.first().copied().flatten()
+                    && let Some(rhs) = self.node(callee).children.get(1).copied().flatten()
+                    && let Some(builtin) = self.resolve_builtin_case(rhs, Some(pref))
+                {
+                    return self.builtin_construct(builtin, Some(args), expected);
+                }
                 if matches!(callee_kind, SyntaxKind::CapName | SyntaxKind::Qualified) {
                     let def = self.definition(callee, None);
                     if self.failed {

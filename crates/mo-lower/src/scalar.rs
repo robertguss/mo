@@ -361,6 +361,7 @@ pub(crate) fn lower_literal(
         | Ty::InboxItem(_)
         | Ty::HttpServerError
         | Ty::HttpWsMessage
+        | Ty::Stdlib(_)
         | Ty::Pid(_)
         | Ty::Mailbox(_)
         | Ty::Fn { .. }
@@ -433,6 +434,7 @@ pub(crate) fn lower_operator(
             | Ty::InboxItem(_)
             | Ty::HttpServerError
             | Ty::HttpWsMessage
+            | Ty::Stdlib(_)
             | Ty::Pid(_)
             | Ty::Mailbox(_)
             | Ty::Fn { .. }
@@ -550,6 +552,7 @@ pub(crate) fn lower_operator(
         | Ty::InboxItem(_)
         | Ty::HttpServerError
         | Ty::HttpWsMessage
+        | Ty::Stdlib(_)
         | Ty::Pid(_)
         | Ty::Mailbox(_)
         | Ty::Fn { .. }
@@ -612,6 +615,7 @@ pub(crate) fn lower_error_text(
         | Ty::InboxItem(_)
         | Ty::HttpServerError
         | Ty::HttpWsMessage
+        | Ty::Stdlib(_)
         | Ty::Pid(_)
         | Ty::Mailbox(_)
         | Ty::Fn { .. }

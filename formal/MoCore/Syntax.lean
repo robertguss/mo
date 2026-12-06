@@ -73,6 +73,28 @@ inductive Ty where
   | inboxItem (t : Ty)
   | httpServerError
   | httpWsMessage
+  | cryptoError
+  | signatureAlg
+  | compressError
+  | regexError
+  | regexMatch
+  | jsonProblem
+  | jsonError
+  | jsonToken
+  | tzZonedTime
+  | tzLocalResolution
+  | commandError
+  | commandOutput
+  | commandChunk
+  | sqliteExecResult
+  | sqliteQueryStats
+  | filesFileStat
+  | wsKey
+  | wsError
+  | wsFrame
+  | networkScriptedReply
+  | networkScriptedExchange
+  | networkRecordedCall
   | sqliteError
   | entry
   | entryKind
@@ -103,6 +125,16 @@ def Ty.beq : Ty → Ty → Bool
   | .spawnOptions, .spawnOptions => true
   | .httpServerError, .httpServerError => true
   | .httpWsMessage, .httpWsMessage => true
+  | .cryptoError, .cryptoError | .signatureAlg, .signatureAlg => true
+  | .compressError, .compressError | .regexError, .regexError | .regexMatch, .regexMatch => true
+  | .jsonProblem, .jsonProblem | .jsonError, .jsonError | .jsonToken, .jsonToken => true
+  | .tzZonedTime, .tzZonedTime | .tzLocalResolution, .tzLocalResolution => true
+  | .commandError, .commandError | .commandOutput, .commandOutput | .commandChunk, .commandChunk => true
+  | .sqliteExecResult, .sqliteExecResult | .sqliteQueryStats, .sqliteQueryStats => true
+  | .filesFileStat, .filesFileStat => true
+  | .wsKey, .wsKey | .wsError, .wsError | .wsFrame, .wsFrame => true
+  | .networkScriptedReply, .networkScriptedReply | .networkScriptedExchange, .networkScriptedExchange
+  | .networkRecordedCall, .networkRecordedCall => true
   | .pid a, .pid b => Ty.beq a b
   | .mailbox a, .mailbox b => Ty.beq a b
   | .inboxItem a, .inboxItem b => Ty.beq a b
@@ -137,6 +169,11 @@ theorem Ty.beq_refl : ∀ (a : Ty), Ty.beq a a = true
   | .spawnOptions => rfl
   | .httpServerError => rfl
   | .httpWsMessage => rfl
+  | .cryptoError | .signatureAlg | .compressError | .regexError | .regexMatch
+  | .jsonProblem | .jsonError | .jsonToken | .tzZonedTime | .tzLocalResolution
+  | .commandError | .commandOutput | .commandChunk | .sqliteExecResult | .sqliteQueryStats
+  | .filesFileStat | .wsKey | .wsError | .wsFrame
+  | .networkScriptedReply | .networkScriptedExchange | .networkRecordedCall => rfl
   | .pid a => by simp only [Ty.beq]; exact Ty.beq_refl a
   | .mailbox a => by simp only [Ty.beq]; exact Ty.beq_refl a
   | .inboxItem a => by simp only [Ty.beq]; exact Ty.beq_refl a
@@ -169,6 +206,12 @@ theorem Ty.eq_of_beq : ∀ (a b : Ty), Ty.beq a b = true → a = b
   | .spawnOptions, b, h
   | .httpServerError, b, h
   | .httpWsMessage, b, h
+  | .cryptoError, b, h | .signatureAlg, b, h | .compressError, b, h | .regexError, b, h
+  | .regexMatch, b, h | .jsonProblem, b, h | .jsonError, b, h | .jsonToken, b, h
+  | .tzZonedTime, b, h | .tzLocalResolution, b, h | .commandError, b, h | .commandOutput, b, h
+  | .commandChunk, b, h | .sqliteExecResult, b, h | .sqliteQueryStats, b, h | .filesFileStat, b, h
+  | .wsKey, b, h | .wsError, b, h | .wsFrame, b, h
+  | .networkScriptedReply, b, h | .networkScriptedExchange, b, h | .networkRecordedCall, b, h
   | .entry, b, h | .entryKind, b, h => by cases b <;> simp_all [Ty.beq]
   | .data s, b, h | .cap s, b, h => by cases b <;> simp_all [Ty.beq]
   | .tuple as, b, h => by
@@ -250,6 +293,28 @@ def Ty.render : Ty → String
   | .spawnOptions => "Process.SpawnOptions"
   | .httpServerError => "HttpServer.ServerError"
   | .httpWsMessage => "HttpServer.WsMessage"
+  | .cryptoError => "Crypto.CryptoError"
+  | .signatureAlg => "Crypto.SignatureAlg"
+  | .compressError => "Compress.CompressError"
+  | .regexError => "Regex.RegexError"
+  | .regexMatch => "Regex.Match"
+  | .jsonProblem => "Json.JsonProblem"
+  | .jsonError => "Json.JsonError"
+  | .jsonToken => "Json.Token"
+  | .tzZonedTime => "Tz.ZonedTime"
+  | .tzLocalResolution => "Tz.LocalResolution"
+  | .commandError => "Command.CommandError"
+  | .commandOutput => "Command.Output"
+  | .commandChunk => "Command.Chunk"
+  | .sqliteExecResult => "Sqlite.ExecResult"
+  | .sqliteQueryStats => "Sqlite.QueryStats"
+  | .filesFileStat => "Files.FileStat"
+  | .wsKey => "Connection.WsKey"
+  | .wsError => "Connection.WsError"
+  | .wsFrame => "Connection.WsFrame"
+  | .networkScriptedReply => "Network.ScriptedReply"
+  | .networkScriptedExchange => "Network.ScriptedExchange"
+  | .networkRecordedCall => "Network.RecordedCall"
   | .pid t => "Pid(" ++ Ty.render t ++ ")"
   | .mailbox t => "Mailbox(" ++ Ty.render t ++ ")"
   | .inboxItem t => "Process.InboxItem(" ++ Ty.render t ++ ")"
@@ -399,26 +464,26 @@ inductive UnicodeOp where
 
 /-- Cryptographic trusted primitives; Core specifies their interface, not OpenSSL implementations. -/
 inductive CryptoOp where
-  | sha256 | hmacSha256 | constantTimeEq | sealRaw | openRaw | hashPasswordRaw | verifyPassword
-  | hmacSha1 | verifySignatureRaw
-  | sha512 | hmacSha512 | blake3 | ed25519PublicKeyRaw | ed25519SignRaw | p256PublicKeyRaw | p256SignRaw
+  | sha256 | hmacSha256 | constantTimeEq | seal | open | hashPassword | verifyPassword
+  | hmacSha1 | verifySignature
+  | sha512 | hmacSha512 | blake3 | ed25519PublicKey | ed25519Sign | p256PublicKey | p256Sign
   deriving DecidableEq, Repr, Inhabited
 
 /-- Native RFC 8259 JSON primitives; Core specifies their interface, not the runtime codec. -/
 inductive RegexOp where
-  | validateRaw | capturesRaw | replaceRaw | splitRaw
+  | validatePattern | matchCaptures | replacePattern | splitPattern
   deriving DecidableEq, Repr, Inhabited
 
 inductive CompressOp where
-  | gzipRaw | gunzipRaw | deflateRaw | inflateRaw | zstdCompressRaw | zstdDecompressRaw
+  | gzip | gunzip | deflate | inflate | zstdCompress | zstdDecompress
   deriving DecidableEq, Repr, Inhabited
 
 inductive TzOp where
-  | offsetRaw | resolveLocalRaw
+  | atZone | resolveLocalZone
   deriving DecidableEq, Repr, Inhabited
 
 inductive JsonOp where
-  | quoteRaw | parseRaw
+  | escapeText | tokenize
   deriving DecidableEq, Repr, Inhabited
 
 /-- Operations on `Range`. `make a b` is `a..b`, the whole numbers from `a` up
@@ -527,10 +592,10 @@ inductive IoOp where
   | list (ro : Bool) | entries (ro : Bool) | «exists» (ro : Bool) | within (ro : Bool) | readOnly
   | now | sleep | randomInt
   | connect | connectSecure | allowHosts | send | receive
-  | sqliteOpen | sqliteRun | sqliteQuery | sqliteExecuteRaw | sqliteExecBatch | sqliteStatsRaw | sqliteResetStatsRaw
-  | commandRunRaw | commandWithin | commandAllowPrograms | commandAllowLoopback
-  | commandSpawnRaw | commandProcessPid | commandProcessAlive
-  | commandProcessKillRaw | commandProcessWaitRaw | commandProcessPollRaw
+  | sqliteOpen | sqliteRun | sqliteQuery | sqliteExecute | sqliteExecBatch | sqliteStats | sqliteResetStats
+  | commandRunExec | commandWithin | commandAllowPrograms | commandAllowLoopback
+  | commandSpawnExec | commandProcessPid | commandProcessAlive
+  | commandProcessKill | commandProcessWait | commandProcessPoll
   | secureRandomBytes
   | writeBytes | rename | fileOpen | fileReadAt | fileWriteAt | fileSize | fileTruncate | fileSync
   | fileLockShared | fileLockExclusive | fileUnlock | readFileOpen
@@ -548,17 +613,15 @@ inductive IoOp where
   | connectionSetTimeouts
   | connectionRecycle
   | networkConnectUnix
-  | connectionWebsocketKeyRaw
-  | connectionWebsocketFrameRaw
-  | connectionWebsocketStepRaw
+  | connectionWsHandshakeKey
+  | connectionWsEncodeFrame
+  | connectionWsDecodeFrame
   | commandWithEnv
-  | commandAllowWorkspacePathsRaw
-  | commandAllowReadPathRaw
-  | commandRunStdinRaw
-  | commandSpawnStdinRaw
-  | commandProcessWriteStdinRaw
-  | commandProcessCloseStdinRaw
-  | clockMonotonic | filesInMemoryBytes | filesStatRaw | readFilesStatRaw
+  | commandAllowWorkspacePaths
+  | commandAllowReadPath
+  | commandProcessWriteStdin
+  | commandProcessCloseStdin
+  | clockMonotonic | filesInMemoryBytes | filesStat | readFilesStat
   | filesRemoveFolder | filesRemoveAll | filesTempFolder
   | networkFake | networkFakeScripted | networkRecordedCalls
   | sqliteFake | commandFake | secureRandomSeeded
@@ -790,41 +853,40 @@ def CryptoOp.sig : CryptoOp → List Ty × Ty
   | .sha256 => ([.bytes], .bytes)
   | .hmacSha256 => ([.bytes, .bytes], .bytes)
   | .constantTimeEq => ([.bytes, .bytes], .bool)
-  | .sealRaw | .openRaw => ([.bytes, .bytes, .bytes, .bytes], .result .bytes .text)
-  | .hashPasswordRaw => ([.text, .bytes], .result .text .text)
+  | .seal | .open => ([.bytes, .bytes, .bytes, .bytes], .result .bytes .cryptoError)
+  | .hashPassword => ([.text, .bytes], .result .text .cryptoError)
   | .verifyPassword => ([.text, .text], .bool)
   | .hmacSha1 => ([.bytes, .bytes], .bytes)
-  | .verifySignatureRaw => ([.text, .bytes, .bytes, .bytes], .result .bool .text)
+  | .verifySignature => ([.signatureAlg, .bytes, .bytes, .bytes], .result .bool .cryptoError)
   | .sha512 => ([.bytes], .bytes)
   | .hmacSha512 => ([.bytes, .bytes], .bytes)
   | .blake3 => ([.bytes], .bytes)
-  | .ed25519PublicKeyRaw => ([.bytes], .option .bytes)
-  | .ed25519SignRaw => ([.bytes, .bytes], .option .bytes)
-  | .p256PublicKeyRaw => ([.bytes], .option .bytes)
-  | .p256SignRaw => ([.bytes, .bytes], .option .bytes)
+  | .ed25519PublicKey => ([.bytes], .result .bytes .cryptoError)
+  | .ed25519Sign => ([.bytes, .bytes], .result .bytes .cryptoError)
+  | .p256PublicKey => ([.bytes], .result .bytes .cryptoError)
+  | .p256Sign => ([.bytes, .bytes], .result .bytes .cryptoError)
 
 def RegexOp.sig : RegexOp → List Ty × Ty
-  | .validateRaw => ([.text], .option .text)
-  | .capturesRaw => ([.text, .text, .int], .list (.list (.option (.tuple [.int, .int]))))
-  | .replaceRaw => ([.text, .text, .text, .int], .result .text .text)
-  | .splitRaw => ([.text, .text], .list .text)
+  | .validatePattern => ([.text], .result .unit .regexError)
+  | .matchCaptures => ([.text, .text, .int], .list (.list (.option .regexMatch)))
+  | .replacePattern => ([.text, .text, .text, .int], .result .text .regexError)
+  | .splitPattern => ([.text, .text], .list .text)
 
 def CompressOp.sig : CompressOp → List Ty × Ty
-  | .gzipRaw => ([.bytes], .result .bytes .text)
-  | .gunzipRaw => ([.bytes, .int], .result .bytes .text)
-  | .deflateRaw => ([.bytes], .result .bytes .text)
-  | .inflateRaw => ([.bytes, .int], .result .bytes .text)
-  | .zstdCompressRaw => ([.bytes], .result .bytes .text)
-  | .zstdDecompressRaw => ([.bytes, .int], .result .bytes .text)
+  | .gzip => ([.bytes], .result .bytes .compressError)
+  | .gunzip => ([.bytes, .int], .result .bytes .compressError)
+  | .deflate => ([.bytes], .result .bytes .compressError)
+  | .inflate => ([.bytes, .int], .result .bytes .compressError)
+  | .zstdCompress => ([.bytes], .result .bytes .compressError)
+  | .zstdDecompress => ([.bytes, .int], .result .bytes .compressError)
 
 def TzOp.sig : TzOp → List Ty × Ty
-  | .offsetRaw => ([.text, .time], .option (.tuple [.int, .bool, .text]))
-  | .resolveLocalRaw => ([.text, .time], .option (.tuple [.int, .int, .int]))
+  | .atZone => ([.text, .time], .option .tzZonedTime)
+  | .resolveLocalZone => ([.text, .time], .option .tzLocalResolution)
 
 def JsonOp.sig : JsonOp → List Ty × Ty
-  | .quoteRaw => ([.text], .text)
-  | .parseRaw =>
-    ([.text], .result (.tuple [.list .int, .list .text]) (.tuple [.int, .int, .int, .text]))
+  | .escapeText => ([.text], .text)
+  | .tokenize => ([.text], .result (.list .jsonToken) .jsonError)
 
 def IoOp.sig : IoOp → List Ty × Ty
   | .processesSpawn t | .processesSpawnLinked t =>
@@ -922,20 +984,18 @@ def IoOp.sig : IoOp → List Ty × Ty
   | .connectionSetTimeouts => ([.cap .connection, .duration, .option .duration], .result .unit .networkError)
   | .connectionRecycle => ([.cap .connection], .unit)
   | .networkConnectUnix => ([.cap .network, .cap .files, .text, .duration], .result (.cap .connection) .networkError)
-  | .connectionWebsocketKeyRaw => ([.cap .connection], .tuple [.text, .text])
-  | .connectionWebsocketFrameRaw => ([.cap .connection, .int, .bytes], .option .bytes)
-  | .connectionWebsocketStepRaw => ([.cap .connection, .bytes], .option (.tuple [.int, .bytes]))
-  | .commandWithEnv => ([.cap .command, .map .text .text], .result (.cap .command) .text)
-  | .commandAllowWorkspacePathsRaw => ([.cap .command, .list .text], .result (.cap .command) .text)
-  | .commandAllowReadPathRaw => ([.cap .command, .cap .readFiles, .text], .result (.cap .command) .text)
-  | .commandRunStdinRaw => ([.cap .command, .text, .list .text, .bytes, .duration], .result (.tuple [.int, .bytes, .bytes]) .text)
-  | .commandSpawnStdinRaw => ([.cap .command, .text, .list .text, .bytes], .result (.cap .process) .text)
-  | .commandProcessWriteStdinRaw => ([.cap .process, .bytes, .duration], .result .int .text)
-  | .commandProcessCloseStdinRaw => ([.cap .process], .result .unit .text)
+  | .connectionWsHandshakeKey => ([.cap .connection], .wsKey)
+  | .connectionWsEncodeFrame => ([.cap .connection, .wsFrame], .result .bytes .wsError)
+  | .connectionWsDecodeFrame => ([.cap .connection, .bytes], .option .wsFrame)
+  | .commandWithEnv => ([.cap .command, .map .text .text], .result (.cap .command) .commandError)
+  | .commandAllowWorkspacePaths => ([.cap .command, .list .text], .result (.cap .command) .commandError)
+  | .commandAllowReadPath => ([.cap .command, .cap .readFiles, .text], .result (.cap .command) .commandError)
+  | .commandProcessWriteStdin => ([.cap .process, .bytes, .duration], .result .int .commandError)
+  | .commandProcessCloseStdin => ([.cap .process], .result .unit .commandError)
   | .clockMonotonic => ([.cap .clock], .duration)
   | .filesInMemoryBytes => ([.map .text .bytes], .cap .files)
-  | .filesStatRaw => ([.cap .files, .text], .result (.tuple [.text, .int, .time]) .fileError)
-  | .readFilesStatRaw => ([.cap .readFiles, .text], .result (.tuple [.text, .int, .time]) .fileError)
+  | .filesStat => ([.cap .files, .text], .result .filesFileStat .fileError)
+  | .readFilesStat => ([.cap .readFiles, .text], .result .filesFileStat .fileError)
   | .filesRemoveFolder => ([.cap .files, .text], .result .unit .fileError)
   | .filesRemoveAll => ([.cap .files, .text], .result .unit .fileError)
   | .filesTempFolder => ([.cap .files, .text], .result .text .fileError)
@@ -949,33 +1009,32 @@ def IoOp.sig : IoOp → List Ty × Ty
   | .networkFake => ([.map .text (.map .bytes .bytes)], .cap .network)
   | .networkWithChaos => ([.cap .network, .int, .int], .cap .network)
   | .networkFakeScripted =>
-    ([.list (.tuple [.text, .text, .list (.tuple [.int, .int, .bytes, .networkError])])],
-     .cap .network)
+    ([.list .networkScriptedExchange], .cap .network)
   | .networkRecordedCalls =>
-    ([.cap .network], .list (.tuple [.text, .text, .list (.tuple [.text, .text]), .bytes]))
+    ([.cap .network], .list .networkRecordedCall)
   | .sqliteOpen => ([.cap .sqlite, .text], .result (.cap .database) .sqliteError)
   | .sqliteFake => ([], .cap .sqlite)
   | .sqliteWithChaos => ([.cap .sqlite, .int, .int], .cap .sqlite)
   | .sqliteRun => ([.cap .database, .text, .list .sqliteValue], .result .unit .sqliteError)
   | .sqliteQuery => ([.cap .database, .text, .list .sqliteValue], .result .sqliteRows .sqliteError)
-  | .sqliteExecuteRaw =>
-    ([.cap .database, .text, .list .sqliteValue], .result (.tuple [.int, .int]) .sqliteError)
+  | .sqliteExecute =>
+    ([.cap .database, .text, .list .sqliteValue], .result .sqliteExecResult .sqliteError)
   | .sqliteExecBatch => ([.cap .database, .text], .result .unit .sqliteError)
-  | .sqliteStatsRaw => ([.cap .database], .tuple [.int, .int, .list .text])
-  | .sqliteResetStatsRaw => ([.cap .database], .unit)
-  | .commandRunRaw =>
-    ([.cap .command, .text, .list .text, .duration], .result (.tuple [.int, .bytes, .bytes]) .text)
+  | .sqliteStats => ([.cap .database], .sqliteQueryStats)
+  | .sqliteResetStats => ([.cap .database], .unit)
+  | .commandRunExec =>
+    ([.cap .command, .text, .list .text, .option .bytes, .duration], .result .commandOutput .commandError)
   | .commandWithin => ([.cap .command, .text], .cap .command)
   | .commandAllowPrograms => ([.cap .command, .list .text], .cap .command)
   | .commandAllowLoopback => ([.cap .command, .cap .network], .cap .command)
-  | .commandSpawnRaw => ([.cap .command, .text, .list .text], .result (.cap .process) .text)
+  | .commandSpawnExec => ([.cap .command, .text, .list .text, .option .bytes], .result (.cap .process) .commandError)
   | .commandProcessPid => ([.cap .process], .int)
   | .commandProcessAlive => ([.cap .process], .bool)
-  | .commandProcessKillRaw => ([.cap .process], .result .unit .text)
-  | .commandProcessWaitRaw =>
-    ([.cap .process, .duration], .result (.tuple [.int, .bytes, .bytes]) .text)
-  | .commandProcessPollRaw =>
-    ([.cap .process, .int], .result (.tuple [.bytes, .bytes, .bool, .int]) .text)
+  | .commandProcessKill => ([.cap .process], .result .unit .commandError)
+  | .commandProcessWait =>
+    ([.cap .process, .duration], .result .commandOutput .commandError)
+  | .commandProcessPoll =>
+    ([.cap .process, .int], .result .commandChunk .commandError)
   | .commandFake => ([.map .bytes .bytes], .cap .command)
   | .secureRandomBytes => ([.cap .secureRandom, .int], .bytes)
   | .secureRandomSeeded => ([.int], .cap .secureRandom)
@@ -1304,6 +1363,74 @@ def ctorsOf (P : Program) : Ty → Option (List Ctor)
       [⟨"WsText", [("0", .text)]⟩,
        ⟨"WsBytes", [("0", .bytes)]⟩,
        ⟨"WsClosed", [("code", .int), ("reason", .text)]⟩]
+  | .cryptoError => some
+      [⟨"InvalidKeyLength", [("expected", .int), ("got", .int)]⟩,
+       ⟨"InvalidNonceLength", [("expected", .int), ("got", .int)]⟩,
+       ⟨"InvalidSaltLength", [("got", .int)]⟩,
+       ⟨"DecryptionFailed", []⟩,
+       ⟨"EncodingFailed", [("reason", .text)]⟩,
+       ⟨"UnsupportedAlgorithm", [("alg", .text)]⟩]
+  | .signatureAlg => some
+      [⟨"Ed25519", []⟩, ⟨"Es256Asn1", []⟩, ⟨"Es256Fixed", []⟩, ⟨"Rs256", []⟩]
+  | .compressError => some
+      [⟨"InvalidLimit", [("limit", .int)]⟩,
+       ⟨"OutputLimit", [("limit", .int)]⟩,
+       ⟨"InvalidData", [("reason", .text)]⟩]
+  | .regexError => some
+      [⟨"InvalidPattern", [("reason", .text)]⟩,
+       ⟨"PatternTooLarge", [("limit", .int)]⟩,
+       ⟨"OutputTooLarge", [("limit", .int)]⟩]
+  | .regexMatch => some [⟨"Match", [("start", .int), ("end_at", .int), ("text", .text)]⟩]
+  | .jsonProblem => some
+      [⟨"UnexpectedEnd", []⟩,
+       ⟨"Unexpected", [("found", .char)]⟩,
+       ⟨"BadNumber", []⟩,
+       ⟨"BadEscape", []⟩,
+       ⟨"DuplicateKey", [("key", .text)]⟩,
+       ⟨"TooDeep", []⟩]
+  | .jsonError => some [⟨"JsonError", [("line", .int), ("column", .int), ("problem", .jsonProblem)]⟩]
+  | .jsonToken => some
+      [⟨"TokenNull", []⟩,
+       ⟨"TokenBool", [("0", .bool)]⟩,
+       ⟨"TokenNumber", [("0", .text)]⟩,
+       ⟨"TokenString", [("0", .text)]⟩,
+       ⟨"TokenArray", [("0", .int)]⟩,
+       ⟨"TokenObject", [("0", .int)]⟩]
+  | .tzZonedTime => some
+      [⟨"ZonedTime", [("utc", .time), ("civil", .time), ("offset_seconds", .int), ("daylight?", .bool), ("abbreviation", .text)]⟩]
+  | .tzLocalResolution => some
+      [⟨"Unique", [("0", .time)]⟩,
+       ⟨"Ambiguous", [("earlier", .time), ("later", .time)]⟩,
+       ⟨"Skipped", [("before", .time), ("after", .time)]⟩]
+  | .commandError => some
+      [⟨"OutsideFolder", [("path", .text)]⟩,
+       ⟨"NotPermitted", [("program", .text)]⟩,
+       ⟨"TimedOut", []⟩,
+       ⟨"OutputTooLarge", []⟩,
+       ⟨"SpawnFailed", [("reason", .text)]⟩]
+  | .commandOutput => some [⟨"Output", [("status", .int), ("stdout", .text), ("stderr", .text)]⟩]
+  | .commandChunk => some
+      [⟨"Chunk", [("stdout", .bytes), ("stderr", .bytes), ("eof", .bool), ("status", .option .int)]⟩]
+  | .sqliteExecResult => some [⟨"ExecResult", [("changes", .int), ("last_insert_rowid", .int)]⟩]
+  | .sqliteQueryStats => some [⟨"QueryStats", [("query_count", .int), ("exec_count", .int), ("statements", .list .text)]⟩]
+  | .filesFileStat => some [⟨"FileStat", [("kind", .text), ("size", .int), ("mtime", .time)]⟩]
+  | .wsKey => some [⟨"WsKey", [("key", .text), ("accept", .text)]⟩]
+  | .wsError => some [⟨"WsInvalidFrame", []⟩]
+  | .wsFrame => some
+      [⟨"WsText", [("0", .bytes)]⟩,
+       ⟨"WsBinary", [("0", .bytes)]⟩,
+       ⟨"WsPing", [("0", .bytes)]⟩,
+       ⟨"WsPong", [("0", .bytes)]⟩,
+       ⟨"WsClose", [("0", .bytes)]⟩,
+       ⟨"WsProtocolError", [("0", .bytes)]⟩]
+  | .networkScriptedReply => some
+      [⟨"ReplyBytes", [("bytes", .bytes)]⟩,
+       ⟨"ReplyFail", [("error", .networkError)]⟩,
+       ⟨"ReplyTruncateAfter", [("bytes", .int)]⟩]
+  | .networkScriptedExchange => some
+      [⟨"ScriptedExchange", [("method", .text), ("url", .text), ("replies", .list .networkScriptedReply)]⟩]
+  | .networkRecordedCall => some
+      [⟨"RecordedCall", [("method", .text), ("url", .text), ("headers", .list (.tuple [.text, .text])), ("body", .bytes)]⟩]
   | .sqliteRows => some [⟨"Rows", [("columns", .list .text), ("rows", .list (.list .sqliteValue))]⟩]
   | .sqliteError => some sqliteErrorCtors
   | .entry => some [⟨"Entry", [("name", .text), ("kind", .entryKind)]⟩]

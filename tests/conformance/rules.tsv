@@ -280,7 +280,7 @@ rule	accepts	refuses	stops	gap	drivers	cost	untestable
 14/37	cap-sqlite-fake	e0098-sqlite			crates/mo-host/src/slice1d_tests.rs:sqlite_real_confinement_authorizer_limits_and_fake_parity,crates/mo-cli/tests/sqlite_stats_tests.rs:sqlite_stats_tracks_web_route_queries_and_catches_n_plus_1,crates/mo-cli/tests/sqlite_stats_tests.rs:sqlite_stats_rejected_in_main_and_on_real_database_at_runtime
 14/38					lib/http-server.mo:listen,lib/web.mo:handle,lib/mcp.mo:server,crates/mo-cli/tests/web_mcp_tests.rs:live_loopback_web_openapi_static_pubsub_and_mcp
 14/39	cap-command-fake	e0098-command			lib/command.mo:run,lib/command.mo:replies,crates/mo-host/src/slice1d_tests.rs:command_real_confinement_allowlist_timeout_output_cap_and_fake_parity,crates/mo-cli/tests/command_process_serve_tests.rs:command_allow_loopback_permits_loopback_and_blocks_non_loopback,crates/mo-cli/tests/command_process_serve_tests.rs:command_spawn_supervises_waits_kills_and_reaps_on_drop,crates/mo-cli/tests/command_process_serve_tests.rs:command_process_rejected_on_main_and_service_state
-14/40	lib-crypto-date				lib/crypto.mo:seal,lib/crypto.mo:open,lib/crypto.mo:hash_password,crates/mo-prim/src/crypto.rs:sha256_fips_180_4_and_hmac_rfc_4231,crates/mo-prim/src/crypto.rs:aes_256_gcm_nist_vectors_and_errors,crates/mo-prim/src/crypto.rs:scrypt_rfc_7914_phc_and_constant_time_eq,ci/check_crypto.py:main
+14/40	lib-crypto-date				crates/mo-prim/src/crypto.rs:sha256_fips_180_4_and_hmac_rfc_4231,crates/mo-prim/src/crypto.rs:aes_256_gcm_nist_vectors_and_errors,crates/mo-prim/src/crypto.rs:scrypt_rfc_7914_phc_and_constant_time_eq,ci/check_crypto.py:main
 14/41	lib-crypto-date				lib/date.mo:from_ymd,lib/date.mo:parse_iso,lib/date.mo:from_time_utc,lib/date.mo:add_months,lib/date.mo:days_between,lib/date.mo:to_json,lib/date.mo:from_json
 14/42					lib/inspect.mo:to_json,lib/inspect.mo:render_json
 14/43					lib/option.mo:and_then,lib/result.mo:and_then
@@ -298,11 +298,11 @@ rule	accepts	refuses	stops	gap	drivers	cost	untestable
 14/55					lib/toml.mo:parse,lib/toml.mo:decode
 14/56					lib/uuid.mo:v4_from_bytes,lib/uuid.mo:v7_at,lib/uuid.mo:parse_ulid
 14/57					lib/regex.mo:compile,lib/regex.mo:find_all,lib/regex.mo:replace_all
-14/58					lib/compress.mo:gunzip,lib/compress.mo:inflate,lib/compress.mo:zstd_decompress,lib/compress.mo:tar_unpack
+14/58					crates/mo-prim/src/compress.rs:compress_round_trip_output_limit_and_invalid_inputs,lib/compress.mo:tar_unpack
 14/59					lib/time.mo:from_utc,lib/time.mo:unix_millis,lib/time.mo:day_of_week
 14/60					lib/tz.mo:named,lib/tz.mo:at,lib/tz.mo:resolve_local
-14/61					lib/crypto.mo:ed25519_sign,lib/crypto.mo:p256_sign,lib/crypto.mo:hkdf_sha256
-14/62					lib/files.mo:stat,lib/read-files.mo:stat,lib/files.mo:copy,ci/cli_gates.py:file_tree_confinement
+14/61					lib/crypto.mo:ed25519_seed,lib/crypto.mo:p256_private_key,lib/crypto.mo:hkdf_sha256,crates/mo-prim/src/crypto.rs:hmac_sha1_rfc_2202_and_signature_verification
+14/62					lib/files.mo:copy,lib/read-files.mo:walk,crates/mo-host/src/lib.rs:fake_files_and_file_handles_parity,crates/mo-host/src/lib.rs:real_files_confinement_symlinks_and_limits,ci/cli_gates.py:file_tree_confinement
 14/63					lib/http.mo:open_stream,lib/http.mo:multipart,lib/http.mo:decoded_response,ci/cli_gates.py:outbound_stream_confinement
 14/64					lib/websocket.mo:connect,lib/websocket.mo:next,ci/cli_gates.py:outbound_websocket,ci/cli_gates.py:outbound_stream_confinement
 14/65					ci/cli_gates.py:binary_console_and_env_trace

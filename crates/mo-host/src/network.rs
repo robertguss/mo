@@ -1662,32 +1662,53 @@ pub(crate) fn network_fake(heap: &Heap, result_ty: u32, peers: Value) -> Result<
     )?)
 }
 
+fn find_scripted_reply_type(types: &TypeTable) -> Option<u32> {
+    types
+        .items
+        .iter()
+        .position(|t| {
+            t.kind == mo_bytecode::TypeKind::Choice
+                && t.cases.len() == 3
+                && t.cases[0].name == "ReplyBytes"
+        })
+        .map(|i| i as u32)
+}
+
 pub(crate) fn network_fake_scripted(
     heap: &Heap,
     types: &TypeTable,
     result_ty: u32,
     scripts_val: &Value,
 ) -> Result<Value, HostError> {
+    let reply_ty = find_scripted_reply_type(types);
     let err_ty = find_network_error_type(types);
     let mut scripts = Vec::new();
-    for script_tup in scripts_val.as_list().iter() {
-        let method = heap.extract_field(script_tup, 0).as_text().to_string();
-        let url_prefix = heap.extract_field(script_tup, 1).as_text().to_string();
-        let replies_val = heap.extract_field(script_tup, 2);
+    for script_rec in scripts_val.as_list().iter() {
+        let method = heap.extract_field(script_rec, 0).as_text().to_string();
+        let url_prefix = heap.extract_field(script_rec, 1).as_text().to_string();
+        let replies_val = heap.extract_field(script_rec, 2);
         let mut replies = Vec::new();
-        for reply_tup in replies_val.as_list().iter() {
-            let kind = heap.extract_field(reply_tup, 0).as_int();
-            let count = heap.extract_field(reply_tup, 1).as_int();
-            let err_val = heap.extract_field(reply_tup, 3);
-            let item = match kind {
-                0 => ScriptedReply::Respond(heap.extract_field(reply_tup, 2).as_bytes().to_vec()),
-                1 => {
+        for reply_val in replies_val.as_list().iter() {
+            let tag = reply_val.as_tag();
+            let item = match (tag, reply_ty) {
+                (0, Some(rty)) => {
+                    let bytes = heap.extract_case_field(types, rty, reply_val, 0, 0);
+                    ScriptedReply::Respond(bytes.as_bytes().to_vec())
+                }
+                (1, Some(rty)) => {
+                    let err_val = heap.extract_case_field(types, rty, reply_val, 1, 0);
                     let err = err_ty.map_or(ScriptedNetErr::TimedOut, |ty| {
                         extract_scripted_net_error(heap, types, ty, &err_val)
                     });
                     ScriptedReply::Fail(err)
                 }
-                _ => ScriptedReply::TruncateAfter(count),
+                (2, Some(rty)) => {
+                    let count = heap
+                        .extract_case_field(types, rty, reply_val, 2, 0)
+                        .as_int();
+                    ScriptedReply::TruncateAfter(count)
+                }
+                _ => ScriptedReply::Fail(ScriptedNetErr::TimedOut),
             };
             replies.push(item);
         }
@@ -2005,23 +2026,20 @@ pub(crate) fn call_network(
                 NetworkCap::Fake { recorded, .. } => recorded.borrow().clone(),
                 NetworkCap::FakeScripted { state, .. } => state.borrow().recorded.clone(),
             };
-            let outer_tup_ty = types.get(result_ty).parameters[0];
-            #[expect(
-                clippy::expect_used,
-                reason = "verified bytecode guarantees tuple layout for recorded_calls_raw"
-            )]
-            let outer_tup_layout = types
-                .find_tuple_layout(outer_tup_ty)
-                .expect("outer tuple layout for recorded_calls_raw");
-            let headers_list_ty = types.get(outer_tup_ty).parameters[2];
+            let rec_ty = types.get(result_ty).parameters[0];
+            let rec_layout = types
+                .find_record_layout(rec_ty)
+                .ok_or(HostError::Internal {
+                    reason: "missing record layout for Network.RecordedCall",
+                })?;
+            let headers_list_ty = types.get(rec_ty).fields[2].ty;
             let pair_tup_ty = types.get(headers_list_ty).parameters[0];
-            #[expect(
-                clippy::expect_used,
-                reason = "verified bytecode guarantees header pair tuple layout for recorded_calls_raw"
-            )]
-            let pair_tup_layout = types
-                .find_tuple_layout(pair_tup_ty)
-                .expect("header pair tuple layout for recorded_calls_raw");
+            let pair_tup_layout =
+                types
+                    .find_tuple_layout(pair_tup_ty)
+                    .ok_or(HostError::Internal {
+                        reason: "missing tuple layout for Network.RecordedCall header",
+                    })?;
 
             let mut out = VecDeque::with_capacity(entries.len());
             for entry in entries {
@@ -2035,9 +2053,8 @@ pub(crate) fn call_network(
                 let method = heap.alloc_text(entry.method)?;
                 let url = heap.alloc_text(entry.url)?;
                 let body = heap.alloc_bytes(entry.body)?;
-                let tup =
-                    heap.construct(types, outer_tup_layout, vec![method, url, hdrs_val, body])?;
-                out.push_back(tup);
+                let rec = heap.construct(types, rec_layout, vec![method, url, hdrs_val, body])?;
+                out.push_back(rec);
             }
             Ok(heap.alloc_list(out)?)
         }
@@ -2278,7 +2295,7 @@ pub(crate) fn call_network(
             }
         }
 
-        HostOpId::ConnectionWebsocketKeyRaw => {
+        HostOpId::ConnectionWsHandshakeKey => {
             let connection =
                 crate::downcast_cap::<ConnectionCap>(&args[0], "Connection capability");
             let mut nonce = *b"the sample nonce";
@@ -2289,47 +2306,70 @@ pub(crate) fn call_network(
             let key = websocket::encode_base64(&nonce);
             let expected = websocket::expected_accept(&key);
             let layout = types
-                .find_tuple_layout(result_ty)
+                .find_record_layout(result_ty)
                 .ok_or(HostError::Internal {
-                    reason: "internal error: WebSocket handshake tuple layout",
+                    reason: "internal error: WebSocket handshake record layout",
                 })?;
             let fields = vec![heap.alloc_text(key)?, heap.alloc_text(expected)?];
             Ok(heap.construct(types, layout, fields)?)
         }
-        HostOpId::ConnectionWebsocketFrameRaw => {
+        HostOpId::ConnectionWsEncodeFrame => {
             let connection =
                 crate::downcast_cap::<ConnectionCap>(&args[0], "Connection capability");
-            let payload = args[2].as_bytes();
-            let opcode = args[1].as_int();
-            if !matches!(opcode, 1 | 2 | 8 | 9 | 10)
-                || payload.len() > websocket::MAX_MESSAGE
-                || (opcode >= 8 && payload.len() > 125)
-            {
-                return Ok(heap.make_option(types, result_ty, None)?);
+            let (tag, payload_val) = match &args[1] {
+                Value::ChoiceRef { tag, payload } => (*tag, Value::Ref(payload.clone())),
+                _ => {
+                    return Err(HostError::Internal {
+                        reason: "internal error: WebSocket frame must be ChoiceRef",
+                    });
+                }
+            };
+            let payload = payload_val.as_bytes();
+            let opcode: Option<u8> = match tag {
+                0 => Some(1),
+                1 => Some(2),
+                2 => Some(9),
+                3 => Some(10),
+                4 => Some(8),
+                _ => None,
+            };
+            let err_invalid = || -> Result<Value, HostError> {
+                let err_ty = types.get(result_ty).cases[1].fields[0].ty;
+                let err_val = heap.make_case(types, err_ty, 0, Vec::new())?;
+                Ok(heap.make_result(types, result_ty, Err(err_val))?)
+            };
+            let Some(opcode) = opcode else {
+                return err_invalid();
+            };
+            if payload.len() > websocket::MAX_MESSAGE || (opcode >= 8 && payload.len() > 125) {
+                return err_invalid();
             }
             let mut key = client_frames(connection).next_fake_mask();
             if matches!(connection, ConnectionCap::Real(_)) {
                 getrandom::fill(&mut key).map_err(websocket_entropy_failed)?;
             }
-            let bytes = heap.alloc_bytes(websocket::masked_frame(opcode as u8, payload, key))?;
-            Ok(heap.make_option(types, result_ty, Some(bytes))?)
+            let bytes = heap.alloc_bytes(websocket::masked_frame(opcode, payload, key))?;
+            Ok(heap.make_result(types, result_ty, Ok(bytes))?)
         }
-        HostOpId::ConnectionWebsocketStepRaw => {
+        HostOpId::ConnectionWsDecodeFrame => {
             let connection =
                 crate::downcast_cap::<ConnectionCap>(&args[0], "Connection capability");
             let event = client_frames(connection).step(args[1].as_bytes());
             let Some((code, payload)) = event else {
                 return Ok(heap.make_option(types, result_ty, None)?);
             };
-            let tuple_ty = types.get(result_ty).cases[1].fields[0].ty;
-            let layout = types
-                .find_tuple_layout(tuple_ty)
-                .ok_or(HostError::Internal {
-                    reason: "internal error: WebSocket message tuple layout",
-                })?;
-            let fields = vec![Value::Int(code), heap.alloc_bytes(payload)?];
-            let value = heap.construct(types, layout, fields)?;
-            Ok(heap.make_option(types, result_ty, Some(value))?)
+            let frame_ty = types.get(result_ty).cases[1].fields[0].ty;
+            let tag = match code {
+                1 => 0,
+                2 => 1,
+                9 => 2,
+                10 => 3,
+                8 => 4,
+                _ => 5,
+            };
+            let bytes = heap.alloc_bytes(payload)?;
+            let frame = heap.make_case(types, frame_ty, tag, vec![bytes])?;
+            Ok(heap.make_option(types, result_ty, Some(frame))?)
         }
 
         HostOpId::ConnectionRecycle => {

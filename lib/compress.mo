@@ -12,46 +12,6 @@ tar_pack,
 tar_unpack
 use BytesBuilder
 
-enum CompressError
-  InvalidLimit(limit: Int)
-  OutputLimit(limit: Int)
-  InvalidData(reason: Text)
-end
-
-fn gzip(bytes: Bytes) : Result(Bytes, CompressError)
-  Compress.gzip_raw(bytes).map_error(fn(reason) InvalidData(reason: reason) end)
-end
-
-fn gunzip(bytes: Bytes, max_bytes: Int) : Result(Bytes, CompressError)
-  decompress(Compress.gunzip_raw(bytes, max_bytes), max_bytes)
-end
-
-fn deflate(bytes: Bytes) : Result(Bytes, CompressError)
-  Compress.deflate_raw(bytes).map_error(fn(reason) InvalidData(reason: reason) end)
-end
-
-fn inflate(bytes: Bytes, max_bytes: Int) : Result(Bytes, CompressError)
-  decompress(Compress.inflate_raw(bytes, max_bytes), max_bytes)
-end
-
-fn zstd_compress(bytes: Bytes) : Result(Bytes, CompressError)
-  Compress.zstd_compress_raw(bytes).map_error(fn(reason) InvalidData(reason: reason) end)
-end
-
-fn zstd_decompress(bytes: Bytes, max_bytes: Int) : Result(Bytes, CompressError)
-  decompress(Compress.zstd_decompress_raw(bytes, max_bytes), max_bytes)
-end
-
-fn decompress(result: Result(Bytes, Text), limit: Int) : Result(Bytes, CompressError)
-  result.map_error(fn(error)
-    case error
-      "invalid_limit": InvalidLimit(limit: limit)
-      "output_limit": OutputLimit(limit: limit)
-      _: InvalidData(reason: error)
-    end
-  end)
-end
-
 test "all decompressors reject output at one byte past the requested budget"
   data = "a".repeat(65536).bytes
   assert gzip(data) is Ok(gz)
@@ -84,7 +44,35 @@ struct TarEntry
   mtime: Int
 end
 
+fn check_stream_codecs_round_trip(data: Bytes) : Bool
+  promise "gzip, deflate, and zstd all round-trip arbitrary bytes"
+    result
+  end
+
+  limit = data.size
+  gz_ok = case gzip(data)
+    Ok(encoded): gunzip(encoded, limit) == Ok(data)
+    Error(_): false
+  end
+  df_ok = case deflate(data)
+    Ok(encoded): inflate(encoded, limit) == Ok(data)
+    Error(_): false
+  end
+  zs_ok = case zstd_compress(data)
+    Ok(encoded): zstd_decompress(encoded, limit) == Ok(data)
+    Error(_): false
+  end
+  gz_ok and df_ok and zs_ok
+end
+
 fn tar_pack(entries: List(TarEntry)) : Result(Bytes, CompressError)
+  promise "tar_unpack recovers every archive accepted by tar_pack"
+    case result
+      Error(_): true
+      Ok(archive): tar_unpack(archive, 16777216) == Ok(entries)
+    end
+  end
+
   var archive = BytesBuilder.new()
   for entry in entries
     link = case entry.kind

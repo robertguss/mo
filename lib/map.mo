@@ -103,3 +103,75 @@ fn all?(entries: Map(K, V), pred: fn(K, V) : Bool) : Bool
   end
   true
 end
+
+fn ref_map_set(model: List((Int, Int)), key: Int, value: Int) : List((Int, Int))
+  var out = []
+  var replaced = false
+  for (k, v) in model
+    if k == key
+      out = out.append((key, value))
+      replaced = true
+    else
+      out = out.append((k, v))
+    end
+  end
+  if not replaced
+    out = out.append((key, value))
+  end
+  out
+end
+
+fn ref_map_get(model: List((Int, Int)), key: Int) : Option(Int)
+  model.find(fn(e) e.0 == key end).map(fn(e) e.1 end)
+end
+
+fn ref_map_remove(model: List((Int, Int)), key: Int) : List((Int, Int))
+  model.filter(fn(e) e.0 != key end)
+end
+
+test "differential check against association-list model across 200 map operations"
+  var entries: Map(Int, Int) = {}
+  var other: Map(Int, Int) = {}
+  var model: List((Int, Int)) = []
+  var other_model: List((Int, Int)) = []
+  var seed = 1337
+  for step in 0..200
+    seed = (seed * 1103515245 + 12345) % 2147483647
+    op = seed % 5
+    key = (seed / 5) % 29
+    val = step - 50
+    if op == 0
+      entries = entries.set(key, val)
+      model = ref_map_set(model, key, val)
+    else if op == 1
+      entries = entries.remove(key)
+      model = ref_map_remove(model, key)
+    else if op == 2
+      (got, rest) = entries.take(key)
+      assert got == ref_map_get(model, key)
+      entries = rest
+      model = ref_map_remove(model, key)
+    else if op == 3
+      entries = entries.update(key, 7, fn(v) v + 3 end)
+      prev = ref_map_get(model, key) or 7
+      model = ref_map_set(model, key, prev + 3)
+    else
+      other = other.set(key, val)
+      other_model = ref_map_set(other_model, key, val)
+      entries = entries.merge_with(other, fn(a, b) a + b end)
+      for (ok, ov) in other_model
+        merged_val = case ref_map_get(model, ok)
+          Some(existing): existing + ov
+          None: ov
+        end
+        model = ref_map_set(model, ok, merged_val)
+      end
+    end
+    assert entries.entries == model
+    assert entries.size == model.size
+    assert entries.contains?(key) == ref_map_get(model, key).some?
+    assert entries.get(key) == ref_map_get(model, key)
+    assert entries.filter(fn(_k, v) v >= 0 end).entries == model.filter(fn(e) e.1 >= 0 end)
+    assert entries.map_values(fn(v) v * 2 end).entries == model.map(fn(e) (e.0, e.1 * 2) end)
+  end
+end

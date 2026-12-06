@@ -58,8 +58,8 @@ and unknown versions are rejected.
 `SqliteError`, and omits `"0"` on `Sqlite.Value`. `Sqlite.Database` is never a
 parameter of the entry function. No World or CapState field is added.
 
-It also adds five `IoOp` operations (`sqliteOpen`, `sqliteFake`, `sqliteRun`,
-`sqliteQuery`, `sqliteExecuteRaw`, `sqliteExecBatch`), which stop with `Sqlite is not modeled by mocore`, keeping prior
+It also adds `IoOp` operations (`sqliteOpen`, `sqliteFake`, `sqliteRun`,
+`sqliteQuery`, `sqliteExecute`, `sqliteExecBatch`), which stop with `Sqlite is not modeled by mocore`, keeping prior
 effects. `sqliteFake` is spec-only.
 
 | IoOp | Argument types | Result |
@@ -68,20 +68,20 @@ effects. `sqliteFake` is spec-only.
 | `sqliteFake` | none | Sqlite |
 | `sqliteRun` | Sqlite.Database, Text, List(Sqlite.Value) | Result(Unit, SqliteError) |
 | `sqliteQuery` | Sqlite.Database, Text, List(Sqlite.Value) | Result(Sqlite.Rows, SqliteError) |
-| `sqliteExecuteRaw` | Sqlite.Database, Text, List(Sqlite.Value) | Result((Int, Int), SqliteError) |
+| `sqliteExecute` | Sqlite.Database, Text, List(Sqlite.Value) | Result(Sqlite.ExecResult, SqliteError) |
 | `sqliteExecBatch` | Sqlite.Database, Text | Result(Unit, SqliteError) |
-| `sqliteStatsRaw` | Sqlite.Database | (Int, Int, List(Text)) |
-| `sqliteResetStatsRaw` | Sqlite.Database | Unit |
-| `commandRunRaw` | Command, Text, List(Text), Duration | Result((Int, Bytes, Bytes), Text) |
+| `sqliteStats` | Sqlite.Database | Sqlite.QueryStats |
+| `sqliteResetStats` | Sqlite.Database | Unit |
+| `commandRunExec` | Command, Text, List(Text), Option(Bytes), Duration | Result(Command.Output, Command.CommandError) |
 | `commandWithin` | Command, Text | Command |
 | `commandAllowPrograms` | Command, List(Text) | Command |
 | `commandAllowLoopback` | Command, Network | Command |
-| `commandSpawnRaw` | Command, Text, List(Text) | Result(Command.Process, Text) |
+| `commandSpawnExec` | Command, Text, List(Text), Option(Bytes) | Result(Command.Process, Command.CommandError) |
 | `commandProcessPid` | Command.Process | Int |
 | `commandProcessAlive` | Command.Process | Bool |
-| `commandProcessKillRaw` | Command.Process | Result(Unit, Text) |
-| `commandProcessWaitRaw` | Command.Process, Duration | Result((Int, Bytes, Bytes), Text) |
-| `commandProcessPollRaw` | Command.Process, Int | Result((Bytes, Bytes, Bool, Int), Text) |
+| `commandProcessKill` | Command.Process | Result(Unit, Command.CommandError) |
+| `commandProcessWait` | Command.Process, Duration | Result(Command.Output, Command.CommandError) |
+| `commandProcessPoll` | Command.Process, Int | Result(Command.Chunk, Command.CommandError) |
 | `commandFake` | Map(Bytes, Bytes) | Command |
 | `secureRandomBytes` | SecureRandom, Int | Bytes |
 | `secureRandomSeeded` | Int | SecureRandom |

@@ -6,6 +6,7 @@ use mo_def::limits::{
     MO_LIMIT_PROGRAM_CHECK_WORK, MO_LIMIT_SOURCE_ABILITY_DEPTH, MO_LIMIT_SOURCE_CHECK_WORK,
     MO_LIMIT_SOURCE_TYPE_DEPTH, MO_LIMIT_TYPE_PARAMETERS,
 };
+use mo_def::stdlib_types::{StdlibFieldType, StdlibTypeId};
 use mo_syntax::SyntaxKind;
 
 use crate::ids::{FuncSigId, ProofId, SymIdx, SymRef, TypeId};
@@ -785,6 +786,15 @@ impl<'a> AbilityContext<'a> {
             .intern_builtin_applied("List", vec![list_val_ty]);
 
         let mut items = Vec::new();
+        if let Some(spec) = StdlibTypeId::by_full_name(&ty_name) {
+            for case in spec.cases {
+                for field in case.fields {
+                    let field_ty = self.stdlib_field_source_ty(field.ty);
+                    items.push(SubProofItem::Prove(field_ty, ability, depth + 1));
+                }
+            }
+            return Some(items);
+        }
         for i in 0..first.cases {
             let data = builtin_case_by_key(first.first_key + i)?;
             for j in 0..data.count {
@@ -838,6 +848,52 @@ impl<'a> AbilityContext<'a> {
             }
         }
         Some(items)
+    }
+
+    fn stdlib_field_source_ty(&mut self, ft: StdlibFieldType) -> TypeId {
+        match ft {
+            StdlibFieldType::Bool => self.signatures.types.intern_builtin("Bool"),
+            StdlibFieldType::Int => self.signatures.types.intern_builtin("Int"),
+            StdlibFieldType::Char => self.signatures.types.intern_builtin("Char"),
+            StdlibFieldType::Text => self.signatures.types.intern_builtin("Text"),
+            StdlibFieldType::Bytes => self.signatures.types.intern_builtin("Bytes"),
+            StdlibFieldType::Time => self.signatures.types.intern_builtin("Time"),
+            StdlibFieldType::NetworkError => self.signatures.types.intern_builtin("NetworkError"),
+            StdlibFieldType::OptionInt => {
+                let int_ty = self.signatures.types.intern_builtin("Int");
+                self.signatures
+                    .types
+                    .intern_builtin_applied("Option", vec![int_ty])
+            }
+            StdlibFieldType::ListText => {
+                let text_ty = self.signatures.types.intern_builtin("Text");
+                self.signatures
+                    .types
+                    .intern_builtin_applied("List", vec![text_ty])
+            }
+            StdlibFieldType::ListTextPair => {
+                let text_ty = self.signatures.types.intern_builtin("Text");
+                let pair = self.signatures.types.intern(
+                    SourceTypeKind::Tuple,
+                    "()",
+                    None,
+                    TypeOwner::None,
+                    vec![text_ty, text_ty],
+                );
+                self.signatures
+                    .types
+                    .intern_builtin_applied("List", vec![pair])
+            }
+            StdlibFieldType::Stdlib(id) => {
+                self.signatures.types.intern_builtin(id.spec().full_name)
+            }
+            StdlibFieldType::ListStdlib(id) => {
+                let elem = self.signatures.types.intern_builtin(id.spec().full_name);
+                self.signatures
+                    .types
+                    .intern_builtin_applied("List", vec![elem])
+            }
+        }
     }
 
     fn start_prove(
@@ -1134,7 +1190,7 @@ impl<'a> AbilityContext<'a> {
                         let ty = self.signatures.types.get(ty_id);
                         ty.kind == SourceTypeKind::Named
                             && ty.module.is_none()
-                            && matches!(
+                            && (matches!(
                                 ty.name.as_str(),
                                 "Entry"
                                     | "FileError"
@@ -1154,7 +1210,7 @@ impl<'a> AbilityContext<'a> {
                                     | "Process.SpawnOptions"
                                     | "HttpServer.ServerError"
                                     | "HttpServer.WsMessage"
-                            )
+                            ) || StdlibTypeId::by_full_name(ty.name.as_str()).is_some())
                     };
                     if is_derived_native {
                         self.arena.get_mut(proof_id).kind = AbilityImplementationKind::Derived;

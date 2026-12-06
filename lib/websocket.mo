@@ -61,7 +61,9 @@ fn with_headers(network: Network, url: Text, headers: List((Text, Text)), within
     network.connect(host, port, within)
   end
   conn = try opened.map_error(fn(error) Transport(error: error) end)
-  (key, accept) = conn.websocket_key_raw
+  ws_key = conn.ws_handshake_key
+  key = ws_key.key
+  accept = ws_key.accept
   path = Url.path(address)
   target = if path.empty?: "/" else: path
   query = Url.query(address).map(fn(query) "?#{query}" end) or ""
@@ -133,21 +135,21 @@ fn token?(fields: List((Text, Text)), token: Text) : Bool
   end)
 end
 
-fn send_frame(socket: Socket, opcode: Int, bytes: Bytes) : Result(Unit, WebSocketError)
-  wire = try socket.connection.websocket_frame_raw(opcode, bytes).to_result(InvalidFrame)
+fn send_frame(socket: Socket, frame: Connection.WsFrame) : Result(Unit, WebSocketError)
+  wire = try socket.connection.ws_encode_frame(frame).map_error(fn(_) InvalidFrame end)
   socket.connection.send(wire).map_error(fn(error) Transport(error: error) end)
 end
 
 fn send_text(socket: Socket, text: Text) : Result(Unit, WebSocketError)
-  send_frame(socket, 1, text.bytes)
+  send_frame(socket, Connection.WsText(text.bytes))
 end
 
 fn send_bytes(socket: Socket, bytes: Bytes) : Result(Unit, WebSocketError)
-  send_frame(socket, 2, bytes)
+  send_frame(socket, Connection.WsBinary(bytes))
 end
 
 fn ping(socket: Socket, bytes: Bytes) : Result(Unit, WebSocketError)
-  send_frame(socket, 9, bytes)
+  send_frame(socket, Connection.WsPing(bytes))
 end
 
 fn close(socket: Socket, code: Int) : Result(Unit, WebSocketError)
@@ -156,7 +158,10 @@ fn close(socket: Socket, code: Int) : Result(Unit, WebSocketError)
     [1004, 1005, 1006, 1015].contains?(code) or (code > 1014 and code < 3000)
     return Error(InvalidFrame)
   end
-  send_frame(socket, 8, Bytes.from_list([(code / 256).to_byte or 0, (code % 256).to_byte or 0]))
+  send_frame(
+    socket,
+    Connection.WsClose(Bytes.from_list([(code / 256).to_byte or 0, (code % 256).to_byte or 0]))
+  )
 end
 
 fn next(socket: Socket) : Result((Message, Socket), WebSocketError)
@@ -164,30 +169,30 @@ fn next(socket: Socket) : Result((Message, Socket), WebSocketError)
   var pending = socket.buffered
   current.buffered = "".bytes
   while true
-    case current.connection.websocket_step_raw(pending)
+    case current.connection.ws_decode_frame(pending)
       None:
         pending = try current.connection.receive(65536).map_error(
           fn(error) Transport(error: error) end
         )
         return Ok((Closed(code: 1006), current)) if pending.empty?
-      Some((opcode, payload)):
+      Some(frame):
         pending = "".bytes
-        if opcode == 1
-          text = try payload.decode_utf8.to_result(InvalidFrame)
-          return Ok((TextMessage(body: text), current))
-        else if opcode == 2
-          return Ok((BytesMessage(body: payload), current))
-        else if opcode == 9
-          try send_frame(current, 10, payload)
-        else if opcode == 8
-          try send_frame(current, 8, payload)
-          return Ok((Closed(code: (payload.u16_be_at(0) or 1000)), current))
-        else if opcode == 0
-          case send_frame(current, 8, payload)
-            Ok(_): Unit
-            Error(_): Unit
-          end
-          return Error(Protocol(code: payload.u16_be_at(0) or 1002))
+        case frame
+          Connection.WsText(payload):
+            text = try payload.decode_utf8.to_result(InvalidFrame)
+            return Ok((TextMessage(body: text), current))
+          Connection.WsBinary(payload): return Ok((BytesMessage(body: payload), current))
+          Connection.WsPing(payload): try send_frame(current, Connection.WsPong(payload))
+          Connection.WsPong(_): Unit
+          Connection.WsClose(payload):
+            try send_frame(current, Connection.WsClose(payload))
+            return Ok((Closed(code: (payload.u16_be_at(0) or 1000)), current))
+          Connection.WsProtocolError(payload):
+            case send_frame(current, Connection.WsClose(payload))
+              Ok(_): Unit
+              Error(_): Unit
+            end
+            return Error(Protocol(code: payload.u16_be_at(0) or 1002))
         end
     end
   end

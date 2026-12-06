@@ -78,22 +78,8 @@ fn check_sqlite_stats_reachability(
             let expr_span = tree.node(expr.syntax).span;
             let is_direct = matches!(
                 expr.native.as_deref(),
-                Some(
-                    "Sqlite.stats_raw"
-                        | "Sqlite.reset_stats_raw"
-                        | "Sqlite.stats"
-                        | "Sqlite.reset_stats"
-                )
-            ) || expr.symbol.is_some_and(|sr| {
-                let sc = interfaces.scope(sr.module);
-                let sym = interfaces.symbol(sr);
-                sc.library
-                    && sc.name.as_deref() == Some("Sqlite")
-                    && matches!(
-                        sym.name.as_str(),
-                        "stats" | "reset_stats" | "stats_raw" | "reset_stats_raw"
-                    )
-            });
+                Some("Sqlite.stats" | "Sqlite.reset_stats")
+            );
             if is_direct && out_direct.is_none() {
                 *out_direct = Some(expr_span);
             }

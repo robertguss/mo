@@ -41,21 +41,6 @@ struct JsonNumber
   text: Text
 end
 
-struct JsonError
-  line: Int
-  column: Int
-  problem: JsonProblem
-end
-
-enum JsonProblem
-  UnexpectedEnd
-  Unexpected(found: Char)
-  BadNumber
-  BadEscape
-  DuplicateKey(key: Text)
-  TooDeep
-end
-
 enum JsonDecodeError
   NotUtf8
   Syntax(JsonError)
@@ -601,79 +586,63 @@ fn parse(text: Text) : Result(Json, JsonError)
     parse("[".repeat(129)) == Error(JsonError(line: 1, column: 129, problem: TooDeep))
   end
 
-  case Json.parse_raw(text)
-    Ok((tags, texts)):
-      (value, _, _) = materialize_value(tags, texts, 0, 0)
-      Ok(value)
-    Error((line, column, kind, detail)): Error(
-      JsonError(line: line, column: column, problem: decode_problem(kind, detail))
-    )
+  promise "any parsed JSON value formats via to_text and pretty back to an equal value"
+    case result
+      Error(_): true
+      Ok(value): parse(value.to_text) == Ok(value) and parse(value.pretty) == Ok(value)
+    end
   end
+
+  tokens = try Json.tokenize(text)
+  (value, _) = materialize_value(tokens, 0)
+  Ok(value)
 end
 
-fn decode_problem(kind: Int, detail: Text) : JsonProblem
-  case kind
-    0: UnexpectedEnd
-    1: Unexpected(found: detail.chars.first or '\u{0}')
-    2: BadNumber
-    3: BadEscape
-    4: DuplicateKey(key: detail)
-    5: TooDeep
-    _: stop "unknown JSON parse error kind"
-  end
-end
-
-fn materialize_value(tags: List(Int), texts: List(Text), tag_pos: Int, text_pos: Int) : (
-  Json,
-  Int,
-  Int
-)
-  tag = tags.get(tag_pos) or stop "valid JSON token tag"
-  if tag == 0
-    (Null, tag_pos + 1, text_pos)
-  else if tag == 1
-    (Boolean(false), tag_pos + 1, text_pos)
-  else if tag == 2
-    (Boolean(true), tag_pos + 1, text_pos)
-  else if tag == 3
-    num = texts.get(text_pos) or stop "valid JSON number text"
-    (Number(JsonNumber(text: num)), tag_pos + 1, text_pos + 1)
-  else if tag == 4
-    s = texts.get(text_pos) or stop "valid JSON string text"
-    (String(s), tag_pos + 1, text_pos + 1)
-  else if tag >= 10 and tag % 2 == 0
-    count = (tag - 10) / 2
-    var items = []
-    var tp = tag_pos + 1
-    var sp = text_pos
-    for _i in 0..count
-      (item, next_tp, next_sp) = materialize_value(tags, texts, tp, sp)
-      items = items.append(item)
-      tp = next_tp
-      sp = next_sp
-    end
-    (Array(items), tp, sp)
-  else if tag >= 11 and tag % 2 == 1
-    count = (tag - 11) / 2
-    var fields = {}
-    var tp = tag_pos + 1
-    var sp = text_pos
-    for _i in 0..count
-      key = texts.get(sp) or stop "valid JSON object key"
-      (val, next_tp, next_sp) = materialize_value(tags, texts, tp, sp + 1)
-      fields = fields.set(key, val)
-      tp = next_tp
-      sp = next_sp
-    end
-    (Object(fields), tp, sp)
-  else
-    stop "unknown JSON token tag"
+fn materialize_value(tokens: List(Token), pos: Int) : (Json, Int)
+  tok = tokens.get(pos) or stop "valid JSON token"
+  case tok
+    TokenNull: (Null, pos + 1)
+    TokenBool(b): (Boolean(b), pos + 1)
+    TokenNumber(num): (Number(JsonNumber(text: num)), pos + 1)
+    TokenString(s): (String(s), pos + 1)
+    TokenArray(count):
+      var items = []
+      var next = pos + 1
+      for _i in 0..count
+        (item, after) = materialize_value(tokens, next)
+        items = items.append(item)
+        next = after
+      end
+      (Array(items), next)
+    TokenObject(count):
+      var fields = {}
+      var next = pos + 1
+      for _i in 0..count
+        key_tok = tokens.get(next) or stop "valid JSON object key"
+        key = case key_tok
+          TokenString(k): k
+          TokenNull | TokenBool(_) | TokenNumber(_) | TokenArray(_) | TokenObject(_): stop "valid JSON object key"
+        end
+        (val, after) = materialize_value(tokens, next + 1)
+        fields = fields.set(key, val)
+        next = after
+      end
+      (Object(fields), next)
   end
 end
 
 fn int(n: Int) : Json
   examples
     int(-12).to_text == "-12"
+  end
+
+  promise "int JSON round-trips through to_text and parse"
+    parse(result.to_text) == Ok(result) and (
+      case result
+        Number(num): num.to_int == Some(n)
+        Null | Boolean(_) | String(_) | Array(_) | Object(_): false
+      end
+    )
   end
 
   Number(JsonNumber(text: n.to_text))
@@ -684,7 +653,19 @@ fn decimal(d: Decimal) : Json
     decimal(1.50).to_text == "1.5"
   end
 
+  promise "decimal JSON round-trips through to_text and parse"
+    parse(result.to_text) == Ok(result)
+  end
+
   Number(JsonNumber(text: d.to_text))
+end
+
+fn round_trip_string(s: Text) : Text
+  promise "any Text encoded as a JSON string parses back identically"
+    parse(result) == Ok(String(s))
+  end
+
+  String(s).to_text
 end
 
 fn float(f: Float) : Option(Json)
@@ -817,7 +798,7 @@ fn to_text(value: Json) : Text
     Null: "null"
     Boolean(b): if b: "true" else: "false"
     Number(n): n.text
-    String(s): Json.quote_raw(s)
+    String(s): Json.escape_text(s)
     Array(_) | Object(_): write_compact(value, []).join("")
   end
 end
@@ -827,7 +808,7 @@ fn write_compact(value: Json, parts: List(Text)) : List(Text)
     Null: parts.append("null")
     Boolean(b): parts.append(if b: "true" else: "false")
     Number(n): parts.append(n.text)
-    String(s): parts.append(Json.quote_raw(s))
+    String(s): parts.append(Json.escape_text(s))
     Array(items):
       var out = parts.append("[")
       var first = true
@@ -847,7 +828,7 @@ fn write_compact(value: Json, parts: List(Text)) : List(Text)
           out = out.append(",")
         end
         first = false
-        out = out.append(Json.quote_raw(k)).append(":")
+        out = out.append(Json.escape_text(k)).append(":")
         out = write_compact(v, out)
       end
       out.append("}")
@@ -886,7 +867,7 @@ fn write_pretty(value: Json, indent: Text, parts: List(Text)) : List(Text)
           out = out.append(",\n")
         end
         first = false
-        out = write_pretty(v, inner, out.append(inner).append(Json.quote_raw(k)).append(": "))
+        out = write_pretty(v, inner, out.append(inner).append(Json.escape_text(k)).append(": "))
       end
       out.append("\n").append(indent).append("}")
     Null | Boolean(_) | Number(_) | String(_) | Array(_) | Object(_): write_compact(value, parts)
@@ -901,7 +882,7 @@ fn quoted(text: Text) : Text
     quoted("\u{10}") == "\"\\u0010\""
   end
 
-  Json.quote_raw(text)
+  Json.escape_text(text)
 end
 
 fn get(value: Json, key: Text) : Option(Json)

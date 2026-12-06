@@ -27,6 +27,18 @@ const GCM_TAG_BYTES: usize = 16;
 const SCRYPT_DK_BYTES: usize = 32;
 const SCRYPT_DK_MAX_BYTES: usize = 64;
 
+const ERR_INVALID_KEY_LENGTH: u32 = 0;
+const ERR_INVALID_NONCE_LENGTH: u32 = 1;
+const ERR_INVALID_SALT_LENGTH: u32 = 2;
+const ERR_DECRYPTION_FAILED: u32 = 3;
+const ERR_ENCODING_FAILED: u32 = 4;
+const ERR_UNSUPPORTED_ALGORITHM: u32 = 5;
+
+const ALG_ED25519: u32 = 0;
+const ALG_ES256_ASN1: u32 = 1;
+const ALG_ES256_FIXED: u32 = 2;
+const ALG_RS256: u32 = 3;
+
 type HmacSha256 = Hmac<Sha256>;
 
 fn ok_bytes(
@@ -58,24 +70,91 @@ fn ok_bool(
     Ok(heap.make_result(types, result_ty, Ok(Value::Bool(verified)))?)
 }
 
-fn err_text(
+fn crypto_err(
     heap: &Heap,
     types: &TypeTable,
     result_ty: u32,
-    text: String,
+    tag: u32,
+    fields: Vec<Value>,
 ) -> Result<Value, PrimError> {
-    let payload = heap.alloc_text(text)?;
-    Ok(heap.make_result(types, result_ty, Err(payload))?)
+    let err_ty = types.get(result_ty).cases[1].fields[0].ty;
+    let err_val = heap.make_case(types, err_ty, tag, fields)?;
+    Ok(heap.make_result(types, result_ty, Err(err_val))?)
 }
 
-fn err_length(
+fn err_key_length(
     heap: &Heap,
     types: &TypeTable,
     result_ty: u32,
-    prefix: &str,
+    expected: usize,
     got: usize,
 ) -> Result<Value, PrimError> {
-    err_text(heap, types, result_ty, format!("{prefix}:{got}"))
+    crypto_err(
+        heap,
+        types,
+        result_ty,
+        ERR_INVALID_KEY_LENGTH,
+        vec![Value::Int(expected as i64), Value::Int(got as i64)],
+    )
+}
+
+fn err_nonce_length(
+    heap: &Heap,
+    types: &TypeTable,
+    result_ty: u32,
+    expected: usize,
+    got: usize,
+) -> Result<Value, PrimError> {
+    crypto_err(
+        heap,
+        types,
+        result_ty,
+        ERR_INVALID_NONCE_LENGTH,
+        vec![Value::Int(expected as i64), Value::Int(got as i64)],
+    )
+}
+
+fn err_salt_length(
+    heap: &Heap,
+    types: &TypeTable,
+    result_ty: u32,
+    got: usize,
+) -> Result<Value, PrimError> {
+    crypto_err(
+        heap,
+        types,
+        result_ty,
+        ERR_INVALID_SALT_LENGTH,
+        vec![Value::Int(got as i64)],
+    )
+}
+
+fn err_decryption_failed(
+    heap: &Heap,
+    types: &TypeTable,
+    result_ty: u32,
+) -> Result<Value, PrimError> {
+    crypto_err(heap, types, result_ty, ERR_DECRYPTION_FAILED, Vec::new())
+}
+
+fn err_encoding_failed(
+    heap: &Heap,
+    types: &TypeTable,
+    result_ty: u32,
+    reason: &str,
+) -> Result<Value, PrimError> {
+    let msg = heap.alloc_text(reason.to_owned())?;
+    crypto_err(heap, types, result_ty, ERR_ENCODING_FAILED, vec![msg])
+}
+
+fn err_unsupported_alg(
+    heap: &Heap,
+    types: &TypeTable,
+    result_ty: u32,
+    alg: String,
+) -> Result<Value, PrimError> {
+    let msg = heap.alloc_text(alg)?;
+    crypto_err(heap, types, result_ty, ERR_UNSUPPORTED_ALGORITHM, vec![msg])
 }
 
 fn crypto_sha256(heap: &Heap, data: &[u8]) -> Result<Value, PrimError> {
@@ -98,27 +177,22 @@ fn crypto_hmac_sha1(heap: &Heap, key: &[u8], data: &[u8]) -> Result<Value, PrimE
     Ok(heap.alloc_bytes(tag.as_slice().to_vec())?)
 }
 
-fn crypto_verify_signature_raw(
+fn crypto_verify_signature(
     heap: &Heap,
     types: &TypeTable,
     result_ty: u32,
-    alg: &str,
+    alg_tag: u32,
     public_key: &[u8],
     message: &[u8],
     signature: &[u8],
 ) -> Result<Value, PrimError> {
-    let verifier: &'static dyn ring_sig::VerificationAlgorithm = match alg {
-        "ed25519" => &ring_sig::ED25519,
-        "es256_asn1" => &ring_sig::ECDSA_P256_SHA256_ASN1,
-        "es256_fixed" => &ring_sig::ECDSA_P256_SHA256_FIXED,
-        "rs256" => &ring_sig::RSA_PKCS1_2048_8192_SHA256,
-        _ => {
-            return err_text(
-                heap,
-                types,
-                result_ty,
-                format!("unsupported_algorithm:{alg}"),
-            );
+    let verifier: &'static dyn ring_sig::VerificationAlgorithm = match alg_tag {
+        ALG_ED25519 => &ring_sig::ED25519,
+        ALG_ES256_ASN1 => &ring_sig::ECDSA_P256_SHA256_ASN1,
+        ALG_ES256_FIXED => &ring_sig::ECDSA_P256_SHA256_FIXED,
+        ALG_RS256 => &ring_sig::RSA_PKCS1_2048_8192_SHA256,
+        other => {
+            return err_unsupported_alg(heap, types, result_ty, format!("tag:{other}"));
         }
     };
     let verified = ring_sig::UnparsedPublicKey::new(verifier, public_key)
@@ -137,7 +211,7 @@ fn crypto_constant_time_eq(a: &[u8], b: &[u8]) -> Value {
     Value::Bool(bool::from(a.ct_eq(b)))
 }
 
-fn crypto_seal_raw(
+fn crypto_seal(
     heap: &Heap,
     types: &TypeTable,
     result_ty: u32,
@@ -147,16 +221,10 @@ fn crypto_seal_raw(
     aad: &[u8],
 ) -> Result<Value, PrimError> {
     if key.len() != GCM_KEY_BYTES {
-        return err_length(heap, types, result_ty, "invalid_key_length", key.len());
+        return err_key_length(heap, types, result_ty, GCM_KEY_BYTES, key.len());
     }
     if nonce_bytes.len() != GCM_NONCE_BYTES {
-        return err_length(
-            heap,
-            types,
-            result_ty,
-            "invalid_nonce_length",
-            nonce_bytes.len(),
-        );
+        return err_nonce_length(heap, types, result_ty, GCM_NONCE_BYTES, nonce_bytes.len());
     }
     if (plaintext.len() as u64) > MO_LIMIT_VALUE_BYTES - (GCM_TAG_BYTES as u64) {
         return Err(PrimError::OutOfMemory(Some(
@@ -168,16 +236,10 @@ fn crypto_seal_raw(
     scratch.charge(total)?;
 
     let Ok(cipher) = Aes256Gcm::new_from_slice(key) else {
-        return err_length(heap, types, result_ty, "invalid_key_length", key.len());
+        return err_key_length(heap, types, result_ty, GCM_KEY_BYTES, key.len());
     };
     let Ok(nonce) = Nonce::<Aes256Gcm>::try_from(nonce_bytes) else {
-        return err_length(
-            heap,
-            types,
-            result_ty,
-            "invalid_nonce_length",
-            nonce_bytes.len(),
-        );
+        return err_nonce_length(heap, types, result_ty, GCM_NONCE_BYTES, nonce_bytes.len());
     };
 
     let mut sealed = Zeroizing::new(Vec::with_capacity(total));
@@ -185,19 +247,14 @@ fn crypto_seal_raw(
     let encrypted = cipher.encrypt_in_place(&nonce, aad, &mut *sealed);
     let res = match encrypted {
         Ok(()) => ok_bytes(heap, types, result_ty, sealed.as_slice().to_vec()),
-        Err(_) => err_text(
-            heap,
-            types,
-            result_ty,
-            "encoding_failed:aes-256-gcm failed".to_string(),
-        ),
+        Err(_) => err_encoding_failed(heap, types, result_ty, "aes-256-gcm failed"),
     };
     drop(sealed);
     drop(scratch);
     res
 }
 
-fn crypto_open_raw(
+fn crypto_open(
     heap: &Heap,
     types: &TypeTable,
     result_ty: u32,
@@ -207,35 +264,23 @@ fn crypto_open_raw(
     aad: &[u8],
 ) -> Result<Value, PrimError> {
     if key.len() != GCM_KEY_BYTES {
-        return err_length(heap, types, result_ty, "invalid_key_length", key.len());
+        return err_key_length(heap, types, result_ty, GCM_KEY_BYTES, key.len());
     }
     if nonce_bytes.len() != GCM_NONCE_BYTES {
-        return err_length(
-            heap,
-            types,
-            result_ty,
-            "invalid_nonce_length",
-            nonce_bytes.len(),
-        );
+        return err_nonce_length(heap, types, result_ty, GCM_NONCE_BYTES, nonce_bytes.len());
     }
     if ciphertext.len() < GCM_TAG_BYTES {
-        return err_text(heap, types, result_ty, "decryption_failed".to_string());
+        return err_decryption_failed(heap, types, result_ty);
     }
     let pt_len = ciphertext.len() - GCM_TAG_BYTES;
     let mut scratch = ScratchGuard::new(heap.budget());
     scratch.charge(ciphertext.len().max(1))?;
 
     let Ok(cipher) = Aes256Gcm::new_from_slice(key) else {
-        return err_length(heap, types, result_ty, "invalid_key_length", key.len());
+        return err_key_length(heap, types, result_ty, GCM_KEY_BYTES, key.len());
     };
     let Ok(nonce) = Nonce::<Aes256Gcm>::try_from(nonce_bytes) else {
-        return err_length(
-            heap,
-            types,
-            result_ty,
-            "invalid_nonce_length",
-            nonce_bytes.len(),
-        );
+        return err_nonce_length(heap, types, result_ty, GCM_NONCE_BYTES, nonce_bytes.len());
     };
 
     let mut buf = Zeroizing::new(ciphertext.to_vec());
@@ -245,7 +290,7 @@ fn crypto_open_raw(
             debug_assert_eq!(buf.len(), pt_len);
             ok_bytes(heap, types, result_ty, buf.as_slice().to_vec())
         }
-        Err(_) => err_text(heap, types, result_ty, "decryption_failed".to_string()),
+        Err(_) => err_decryption_failed(heap, types, result_ty),
     };
     drop(buf);
     drop(scratch);
@@ -364,7 +409,7 @@ fn take_literal(bytes: &[u8], pos: &mut usize, literal: &[u8]) -> bool {
     }
 }
 
-fn crypto_hash_password_raw(
+fn crypto_hash_password(
     heap: &Heap,
     types: &TypeTable,
     result_ty: u32,
@@ -374,15 +419,10 @@ fn crypto_hash_password_raw(
     if (salt.len() as u64) < MO_LIMIT_CRYPTO_SALT_MIN_BYTES
         || (salt.len() as u64) > MO_LIMIT_CRYPTO_SALT_MAX_BYTES
     {
-        return err_length(heap, types, result_ty, "invalid_salt_length", salt.len());
+        return err_salt_length(heap, types, result_ty, salt.len());
     }
     if (password.len() as u64) > MO_LIMIT_CRYPTO_PASSWORD_BYTES {
-        return err_text(
-            heap,
-            types,
-            result_ty,
-            "encoding_failed:password exceeds 4096 bytes".to_string(),
-        );
+        return err_encoding_failed(heap, types, result_ty, "password exceeds 4096 bytes");
     }
 
     let ln = MO_LIMIT_CRYPTO_SCRYPT_LN_DEFAULT as u8;
@@ -391,23 +431,13 @@ fn crypto_hash_password_raw(
     let params = match scrypt::Params::new(ln, r, p) {
         Ok(params) => params,
         Err(_) => {
-            return err_text(
-                heap,
-                types,
-                result_ty,
-                "encoding_failed:scrypt failed".to_string(),
-            );
+            return err_encoding_failed(heap, types, result_ty, "scrypt failed");
         }
     };
 
     let mut dk = Zeroizing::new([0u8; SCRYPT_DK_BYTES]);
     if scrypt::scrypt(password, salt, &params, &mut *dk).is_err() {
-        return err_text(
-            heap,
-            types,
-            result_ty,
-            "encoding_failed:scrypt failed".to_string(),
-        );
+        return err_encoding_failed(heap, types, result_ty, "scrypt failed");
     }
 
     let mut phc = Zeroizing::new(String::with_capacity(MO_LIMIT_CRYPTO_PHC_BYTES as usize));
@@ -501,14 +531,53 @@ fn crypto_verify_password(password: &[u8], encoded: &[u8]) -> Value {
     Value::Bool(matched)
 }
 
-fn optional_bytes(
+fn crypto_ed25519(
     heap: &Heap,
     types: &TypeTable,
     result_ty: u32,
-    data: Option<Vec<u8>>,
+    seed: &[u8],
+    message: Option<&[u8]>,
 ) -> Result<Value, PrimError> {
-    let data = data.map(|bytes| heap.alloc_bytes(bytes)).transpose()?;
-    Ok(heap.make_option(types, result_ty, data)?)
+    if seed.len() != GCM_KEY_BYTES {
+        return err_key_length(heap, types, result_ty, GCM_KEY_BYTES, seed.len());
+    }
+    let Ok(key) = ring_sig::Ed25519KeyPair::from_seed_unchecked(seed) else {
+        return err_encoding_failed(heap, types, result_ty, "invalid ed25519 seed");
+    };
+    let bytes = match message {
+        None => key.public_key().as_ref().to_vec(),
+        Some(msg) => key.sign(msg).as_ref().to_vec(),
+    };
+    ok_bytes(heap, types, result_ty, bytes)
+}
+
+fn crypto_p256(
+    heap: &Heap,
+    types: &TypeTable,
+    result_ty: u32,
+    secret: &[u8],
+    message: Option<&[u8]>,
+) -> Result<Value, PrimError> {
+    if secret.len() != GCM_KEY_BYTES {
+        return err_key_length(heap, types, result_ty, GCM_KEY_BYTES, secret.len());
+    }
+    let Ok(key) = SigningKey::from_slice(secret) else {
+        return err_encoding_failed(heap, types, result_ty, "invalid p256 private key");
+    };
+    let bytes = match message {
+        None => key
+            .verifying_key()
+            .to_encoded_point(false)
+            .as_bytes()
+            .to_vec(),
+        Some(msg) => {
+            let Ok(signature): Result<Signature, _> = key.try_sign(msg) else {
+                return err_encoding_failed(heap, types, result_ty, "p256 signing failed");
+            };
+            signature.to_bytes().to_vec()
+        }
+    };
+    ok_bytes(heap, types, result_ty, bytes)
 }
 
 fn crypto_hmac_sha512(heap: &Heap, key: &[u8], data: &[u8]) -> Result<Value, PrimError> {
@@ -535,36 +604,26 @@ pub fn call(
             let digest = blake3::hash(args[0].as_bytes());
             Ok(heap.alloc_bytes(digest.as_bytes().to_vec())?)
         }
-        PrimId::CryptoEd25519PublicKeyRaw | PrimId::CryptoEd25519SignRaw => {
-            let data = ring_sig::Ed25519KeyPair::from_seed_unchecked(args[0].as_bytes())
-                .ok()
-                .map(|key| {
-                    if prim == PrimId::CryptoEd25519PublicKeyRaw {
-                        key.public_key().as_ref().to_vec()
-                    } else {
-                        key.sign(args[1].as_bytes()).as_ref().to_vec()
-                    }
-                });
-            optional_bytes(heap, types, result_ty, data)
+        PrimId::CryptoEd25519PublicKey => {
+            crypto_ed25519(heap, types, result_ty, args[0].as_bytes(), None)
         }
-        PrimId::CryptoP256PublicKeyRaw | PrimId::CryptoP256SignRaw => {
-            let data = SigningKey::from_slice(args[0].as_bytes())
-                .ok()
-                .and_then(|key| {
-                    if prim == PrimId::CryptoP256PublicKeyRaw {
-                        Some(
-                            key.verifying_key()
-                                .to_encoded_point(false)
-                                .as_bytes()
-                                .to_vec(),
-                        )
-                    } else {
-                        let signature: Signature = key.try_sign(args[1].as_bytes()).ok()?;
-                        Some(signature.to_bytes().to_vec())
-                    }
-                });
-            optional_bytes(heap, types, result_ty, data)
+        PrimId::CryptoEd25519Sign => crypto_ed25519(
+            heap,
+            types,
+            result_ty,
+            args[0].as_bytes(),
+            Some(args[1].as_bytes()),
+        ),
+        PrimId::CryptoP256PublicKey => {
+            crypto_p256(heap, types, result_ty, args[0].as_bytes(), None)
         }
+        PrimId::CryptoP256Sign => crypto_p256(
+            heap,
+            types,
+            result_ty,
+            args[0].as_bytes(),
+            Some(args[1].as_bytes()),
+        ),
         PrimId::CryptoSha256 => crypto_sha256(heap, args[0].as_bytes()),
         PrimId::CryptoHmacSha256 => {
             crypto_hmac_sha256(heap, args[0].as_bytes(), args[1].as_bytes())
@@ -573,7 +632,7 @@ pub fn call(
             args[0].as_bytes(),
             args[1].as_bytes(),
         )),
-        PrimId::CryptoSealRaw => crypto_seal_raw(
+        PrimId::CryptoSeal => crypto_seal(
             heap,
             types,
             result_ty,
@@ -582,7 +641,7 @@ pub fn call(
             args[2].as_bytes(),
             args[3].as_bytes(),
         ),
-        PrimId::CryptoOpenRaw => crypto_open_raw(
+        PrimId::CryptoOpen => crypto_open(
             heap,
             types,
             result_ty,
@@ -591,7 +650,7 @@ pub fn call(
             args[2].as_bytes(),
             args[3].as_bytes(),
         ),
-        PrimId::CryptoHashPasswordRaw => crypto_hash_password_raw(
+        PrimId::CryptoHashPassword => crypto_hash_password(
             heap,
             types,
             result_ty,
@@ -603,11 +662,11 @@ pub fn call(
             args[1].as_text().as_bytes(),
         )),
         PrimId::CryptoHmacSha1 => crypto_hmac_sha1(heap, args[0].as_bytes(), args[1].as_bytes()),
-        PrimId::CryptoVerifySignatureRaw => crypto_verify_signature_raw(
+        PrimId::CryptoVerifySignature => crypto_verify_signature(
             heap,
             types,
             result_ty,
-            args[0].as_text(),
+            args[0].as_tag(),
             args[1].as_bytes(),
             args[2].as_bytes(),
             args[3].as_bytes(),
@@ -619,7 +678,7 @@ pub fn call(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mo_bytecode::{NO_INDEX, TypeCase, TypeDef, TypeField, TypeKind};
+    use mo_bytecode::{LayoutDef, LayoutKind, NO_INDEX, TypeCase, TypeDef, TypeField, TypeKind};
 
     fn hex_decode(s: &str) -> Vec<u8> {
         let b = s.as_bytes();
@@ -638,7 +697,7 @@ mod tests {
         out
     }
 
-    fn crypto_types() -> (TypeTable, u32, u32) {
+    fn crypto_types() -> (TypeTable, u32, u32, u32, u32) {
         let base = |kind: TypeKind| TypeDef {
             kind,
             parameters: Vec::new(),
@@ -654,6 +713,92 @@ mod tests {
         };
         let bytes_ty = base(TypeKind::Bytes);
         let text_ty = base(TypeKind::Text);
+        let int_ty = base(TypeKind::Int);
+        let bool_ty = base(TypeKind::Bool);
+        let crypto_err_ty = TypeDef {
+            kind: TypeKind::Choice,
+            parameters: Vec::new(),
+            result: NO_INDEX,
+            function: NO_INDEX,
+            capability: None,
+            name_idx: None,
+            name: Some("Crypto.CryptoError".into()),
+            fields: Vec::new(),
+            cases: vec![
+                TypeCase {
+                    name_idx: 0,
+                    name: "InvalidKeyLength".into(),
+                    fields: vec![
+                        TypeField {
+                            name_idx: Some(0),
+                            name: Some("expected".into()),
+                            ty: 2,
+                        },
+                        TypeField {
+                            name_idx: Some(1),
+                            name: Some("got".into()),
+                            ty: 2,
+                        },
+                    ],
+                    unnamed: false,
+                },
+                TypeCase {
+                    name_idx: 1,
+                    name: "InvalidNonceLength".into(),
+                    fields: vec![
+                        TypeField {
+                            name_idx: Some(0),
+                            name: Some("expected".into()),
+                            ty: 2,
+                        },
+                        TypeField {
+                            name_idx: Some(1),
+                            name: Some("got".into()),
+                            ty: 2,
+                        },
+                    ],
+                    unnamed: false,
+                },
+                TypeCase {
+                    name_idx: 2,
+                    name: "InvalidSaltLength".into(),
+                    fields: vec![TypeField {
+                        name_idx: Some(1),
+                        name: Some("got".into()),
+                        ty: 2,
+                    }],
+                    unnamed: false,
+                },
+                TypeCase {
+                    name_idx: 3,
+                    name: "DecryptionFailed".into(),
+                    fields: Vec::new(),
+                    unnamed: false,
+                },
+                TypeCase {
+                    name_idx: 4,
+                    name: "EncodingFailed".into(),
+                    fields: vec![TypeField {
+                        name_idx: Some(2),
+                        name: Some("reason".into()),
+                        ty: 1,
+                    }],
+                    unnamed: false,
+                },
+                TypeCase {
+                    name_idx: 5,
+                    name: "UnsupportedAlgorithm".into(),
+                    fields: vec![TypeField {
+                        name_idx: Some(3),
+                        name: Some("alg".into()),
+                        ty: 1,
+                    }],
+                    unnamed: false,
+                },
+            ],
+            is_reference: false,
+            has_fields: true,
+        };
         let make_res = |ok_ty: u32| TypeDef {
             kind: TypeKind::Choice,
             parameters: Vec::new(),
@@ -680,19 +825,46 @@ mod tests {
                     fields: vec![TypeField {
                         name_idx: None,
                         name: None,
-                        ty: 1,
+                        ty: 4,
                     }],
                     unnamed: true,
                 },
             ],
             is_reference: false,
-            has_fields: false,
+            has_fields: true,
         };
         let res_bytes = make_res(0);
         let res_text = make_res(1);
-        let types =
-            TypeTable::finish(vec![bytes_ty, text_ty, res_bytes, res_text], Vec::new()).unwrap();
-        (types, 2, 3)
+        let res_bool = make_res(3);
+        let case_layout = |ty: u32, case_index: u32, fields: Vec<u32>| LayoutDef {
+            kind: LayoutKind::Case,
+            ty,
+            case_index,
+            function: NO_INDEX,
+            fields,
+        };
+        let layouts = vec![
+            case_layout(4, 0, vec![2, 2]),
+            case_layout(4, 1, vec![2, 2]),
+            case_layout(5, 1, vec![4]),
+            case_layout(6, 1, vec![4]),
+            case_layout(7, 1, vec![4]),
+        ];
+        let types = TypeTable::finish(
+            vec![
+                bytes_ty,
+                text_ty,
+                int_ty,
+                bool_ty,
+                crypto_err_ty,
+                res_bytes,
+                res_text,
+                res_bool,
+            ],
+            layouts,
+        )
+        .unwrap();
+        (types, 4, 5, 6, 7)
     }
 
     #[test]
@@ -757,7 +929,7 @@ mod tests {
     #[test]
     fn aes_256_gcm_nist_vectors_and_errors() {
         let heap = Heap::new(4 * 1024 * 1024);
-        let (types, res_bytes, _) = crypto_types();
+        let (types, err_ty, res_bytes, _, _) = crypto_types();
 
         let vectors = [
             (
@@ -788,64 +960,66 @@ mod tests {
             let n = hex_decode(n_hex);
             let p = hex_decode(p_hex);
             let a = hex_decode(a_hex);
-            let sealed = crypto_seal_raw(&heap, &types, res_bytes, &k, &n, &p, &a).unwrap();
+            let sealed = crypto_seal(&heap, &types, res_bytes, &k, &n, &p, &a).unwrap();
             assert_eq!(sealed.as_tag(), 0);
             let ct = heap.extract_case_field(&types, res_bytes, &sealed, 0, 0);
             assert_eq!(hex_encode(ct.as_bytes()), want_hex);
 
-            let opened =
-                crypto_open_raw(&heap, &types, res_bytes, &k, &n, ct.as_bytes(), &a).unwrap();
+            let opened = crypto_open(&heap, &types, res_bytes, &k, &n, ct.as_bytes(), &a).unwrap();
             assert_eq!(opened.as_tag(), 0);
             let pt = heap.extract_case_field(&types, res_bytes, &opened, 0, 0);
             assert_eq!(pt.as_bytes(), p.as_slice());
 
             let mut tampered = ct.as_bytes().to_vec();
             tampered[0] ^= 0x01;
-            let bad = crypto_open_raw(&heap, &types, res_bytes, &k, &n, &tampered, &a).unwrap();
+            let bad = crypto_open(&heap, &types, res_bytes, &k, &n, &tampered, &a).unwrap();
             assert_eq!(bad.as_tag(), 1);
-            assert_eq!(
-                heap.extract_case_field(&types, res_bytes, &bad, 1, 0)
-                    .as_text(),
-                "decryption_failed"
-            );
+            let err_val = heap.extract_case_field(&types, res_bytes, &bad, 1, 0);
+            assert_eq!(err_val.as_tag(), ERR_DECRYPTION_FAILED);
         }
 
         let bad_key =
-            crypto_seal_raw(&heap, &types, res_bytes, &[0u8; 5], &[0u8; 12], b"", b"").unwrap();
+            crypto_seal(&heap, &types, res_bytes, &[0u8; 5], &[0u8; 12], b"", b"").unwrap();
         assert_eq!(bad_key.as_tag(), 1);
+        let err_val = heap.extract_case_field(&types, res_bytes, &bad_key, 1, 0);
+        assert_eq!(err_val.as_tag(), ERR_INVALID_KEY_LENGTH);
         assert_eq!(
-            heap.extract_case_field(&types, res_bytes, &bad_key, 1, 0)
-                .as_text(),
-            "invalid_key_length:5"
+            heap.extract_case_field(&types, err_ty, &err_val, ERR_INVALID_KEY_LENGTH, 0)
+                .as_int(),
+            32
+        );
+        assert_eq!(
+            heap.extract_case_field(&types, err_ty, &err_val, ERR_INVALID_KEY_LENGTH, 1)
+                .as_int(),
+            5
         );
 
-        let bad_nonce = crypto_open_raw(
+        let bad_nonce = crypto_open(
             &heap, &types, res_bytes, &[0u8; 32], &[0u8; 7], &[0u8; 16], b"",
         )
         .unwrap();
         assert_eq!(bad_nonce.as_tag(), 1);
+        let err_val = heap.extract_case_field(&types, res_bytes, &bad_nonce, 1, 0);
+        assert_eq!(err_val.as_tag(), ERR_INVALID_NONCE_LENGTH);
         assert_eq!(
-            heap.extract_case_field(&types, res_bytes, &bad_nonce, 1, 0)
-                .as_text(),
-            "invalid_nonce_length:7"
+            heap.extract_case_field(&types, err_ty, &err_val, ERR_INVALID_NONCE_LENGTH, 1)
+                .as_int(),
+            7
         );
 
-        let short_ct = crypto_open_raw(
+        let short_ct = crypto_open(
             &heap, &types, res_bytes, &[0u8; 32], &[0u8; 12], &[0u8; 15], b"",
         )
         .unwrap();
         assert_eq!(short_ct.as_tag(), 1);
-        assert_eq!(
-            heap.extract_case_field(&types, res_bytes, &short_ct, 1, 0)
-                .as_text(),
-            "decryption_failed"
-        );
+        let err_val = heap.extract_case_field(&types, res_bytes, &short_ct, 1, 0);
+        assert_eq!(err_val.as_tag(), ERR_DECRYPTION_FAILED);
     }
 
     #[test]
     fn scrypt_rfc_7914_phc_and_constant_time_eq() {
         let heap = Heap::new(4 * 1024 * 1024);
-        let (types, _, res_text) = crypto_types();
+        let (types, err_ty, _, res_text, _) = crypto_types();
 
         let cases = [
             (
@@ -882,26 +1056,28 @@ mod tests {
         }
 
         let bad_salt =
-            crypto_hash_password_raw(&heap, &types, res_text, b"secret", &[1u8; 15]).unwrap();
+            crypto_hash_password(&heap, &types, res_text, b"secret", &[1u8; 15]).unwrap();
         assert_eq!(bad_salt.as_tag(), 1);
+        let err_val = heap.extract_case_field(&types, res_text, &bad_salt, 1, 0);
+        assert_eq!(err_val.as_tag(), ERR_INVALID_SALT_LENGTH);
         assert_eq!(
-            heap.extract_case_field(&types, res_text, &bad_salt, 1, 0)
-                .as_text(),
-            "invalid_salt_length:15"
+            heap.extract_case_field(&types, err_ty, &err_val, ERR_INVALID_SALT_LENGTH, 0)
+                .as_int(),
+            15
         );
         let long_pw = vec![b'a'; 4097];
-        let bad_pw =
-            crypto_hash_password_raw(&heap, &types, res_text, &long_pw, &[1u8; 16]).unwrap();
+        let bad_pw = crypto_hash_password(&heap, &types, res_text, &long_pw, &[1u8; 16]).unwrap();
         assert_eq!(bad_pw.as_tag(), 1);
+        let err_val = heap.extract_case_field(&types, res_text, &bad_pw, 1, 0);
+        assert_eq!(err_val.as_tag(), ERR_ENCODING_FAILED);
         assert_eq!(
-            heap.extract_case_field(&types, res_text, &bad_pw, 1, 0)
+            heap.extract_case_field(&types, err_ty, &err_val, ERR_ENCODING_FAILED, 0)
                 .as_text(),
-            "encoding_failed:password exceeds 4096 bytes"
+            "password exceeds 4096 bytes"
         );
 
         let salt: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
-        let hashed =
-            crypto_hash_password_raw(&heap, &types, res_text, b"arvo-secret", &salt).unwrap();
+        let hashed = crypto_hash_password(&heap, &types, res_text, b"arvo-secret", &salt).unwrap();
         assert_eq!(hashed.as_tag(), 0);
         let phc = heap.extract_case_field(&types, res_text, &hashed, 0, 0);
         assert!(phc.as_text().starts_with("$scrypt$ln=15,r=8,p=1$"));
@@ -917,66 +1093,7 @@ mod tests {
     #[test]
     fn hmac_sha1_rfc_2202_and_signature_verification() {
         let heap = Heap::new(4 * 1024 * 1024);
-        let (_, _, _) = crypto_types();
-
-        let base = |kind: TypeKind| TypeDef {
-            kind,
-            parameters: Vec::new(),
-            result: NO_INDEX,
-            function: NO_INDEX,
-            capability: None,
-            name_idx: None,
-            name: None,
-            fields: Vec::new(),
-            cases: Vec::new(),
-            is_reference: false,
-            has_fields: false,
-        };
-        let res_bool_def = TypeDef {
-            kind: TypeKind::Choice,
-            parameters: Vec::new(),
-            result: NO_INDEX,
-            function: NO_INDEX,
-            capability: None,
-            name_idx: None,
-            name: Some("Result".into()),
-            fields: Vec::new(),
-            cases: vec![
-                TypeCase {
-                    name_idx: 0,
-                    name: "Ok".into(),
-                    fields: vec![TypeField {
-                        name_idx: None,
-                        name: None,
-                        ty: 2,
-                    }],
-                    unnamed: true,
-                },
-                TypeCase {
-                    name_idx: 1,
-                    name: "Error".into(),
-                    fields: vec![TypeField {
-                        name_idx: None,
-                        name: None,
-                        ty: 1,
-                    }],
-                    unnamed: true,
-                },
-            ],
-            is_reference: false,
-            has_fields: false,
-        };
-        let sig_types = TypeTable::finish(
-            vec![
-                base(TypeKind::Bytes),
-                base(TypeKind::Text),
-                base(TypeKind::Bool),
-                res_bool_def,
-            ],
-            Vec::new(),
-        )
-        .unwrap();
-        let res_bool = 3u32;
+        let (sig_types, err_ty, _, _, res_bool) = crypto_types();
 
         assert_eq!(
             hex_encode(
@@ -1019,9 +1136,9 @@ mod tests {
             "fbdb1d1b18aa6c08324b7d64b71fb76370690e1d"
         );
 
-        let check_verify = |alg: &str, pk: &[u8], msg: &[u8], sig: &[u8]| -> bool {
-            let v = crypto_verify_signature_raw(&heap, &sig_types, res_bool, alg, pk, msg, sig)
-                .unwrap();
+        let check_verify = |alg: u32, pk: &[u8], msg: &[u8], sig: &[u8]| -> bool {
+            let v =
+                crypto_verify_signature(&heap, &sig_types, res_bool, alg, pk, msg, sig).unwrap();
             assert_eq!(v.as_tag(), 0);
             heap.extract_case_field(&sig_types, res_bool, &v, 0, 0)
                 .as_bool()
@@ -1032,7 +1149,7 @@ mod tests {
             "8a3fc479c36a70d56bb04dc4330886926451a1682f2b236f96c4f725acc98994b437e39ebe9bbf08722d6f0969c7ecc33d8cfe51b1405020052df63374e98a0d",
         );
         assert!(check_verify(
-            "ed25519",
+            ALG_ED25519,
             &ed_pub,
             b"arvo-wave0-ed25519",
             &ed_sig
@@ -1040,12 +1157,12 @@ mod tests {
         let mut bad_ed = ed_sig.clone();
         bad_ed[0] ^= 0x01;
         assert!(!check_verify(
-            "ed25519",
+            ALG_ED25519,
             &ed_pub,
             b"arvo-wave0-ed25519",
             &bad_ed
         ));
-        assert!(!check_verify("ed25519", &ed_pub, b"tampered", &ed_sig));
+        assert!(!check_verify(ALG_ED25519, &ed_pub, b"tampered", &ed_sig));
 
         let ec_pub = hex_decode(
             "04fb4ddba3d0e5b6d1c65eaacd8bf5e13d0e5ab7011cb6591834939df20555dbf8b4a1f9a8726cd2ceff0a1b1cb88b22e637e4c67149b03b0892b7d6c80dfff4ea",
@@ -1057,14 +1174,19 @@ mod tests {
             "6a28481e84bc6cbfe1bc232b932f8fc125dca9f1be6e79cdd9b45acbfd08b782917dbd45a2dea75974f4aa5147e211dff3ac709da9b5fe9a54cc22ca801e57f1",
         );
         assert!(check_verify(
-            "es256_asn1",
+            ALG_ES256_ASN1,
             &ec_pub,
             b"arvo-wave0-es256",
             &ec_asn1
         ));
-        assert!(!check_verify("es256_asn1", &ec_pub, b"tampered", &ec_asn1));
+        assert!(!check_verify(
+            ALG_ES256_ASN1,
+            &ec_pub,
+            b"tampered",
+            &ec_asn1
+        ));
         assert!(check_verify(
-            "es256_fixed",
+            ALG_ES256_FIXED,
             &ec_pub,
             b"arvo-wave0-es256",
             &ec_fixed
@@ -1072,7 +1194,7 @@ mod tests {
         let mut bad_ec = ec_fixed.clone();
         bad_ec[10] ^= 0x80;
         assert!(!check_verify(
-            "es256_fixed",
+            ALG_ES256_FIXED,
             &ec_pub,
             b"arvo-wave0-es256",
             &bad_ec
@@ -1084,24 +1206,30 @@ mod tests {
         let rsa_sig = hex_decode(
             "292dd9caafabdc25759f893c69e15f1f2b5f3b9524d88f4b3e7292d58ba951e778cd5db5b796e3319f43f332697ee3cf4a2a2e41420b4e63c5d22733afe110e27b7a57c93f743825b886007a4f5fa1b8b6487b8e871d0d04d320c3cbec19c38c1196ac16355c8076ba19c874629845b2dd334e22d1ce5d496a7a29f9165a83499cb390073d8eaf3237f3c8be9e657516a6f9749c8f6d5733af37cfb5b69453fc4cf5b09513e3e0676af377cf398b1b30f934d506612af4c27ae23c0a5577466442048751544726d23e9662d5446df495b5868b61b9a1e05f70e2a52b3bdba114ca3bf6a2fc30a82eea53a7c2e16921543aef9c0ab1aff790ba58f124d27c311a",
         );
-        assert!(check_verify("rs256", &rsa_pub, b"arvo-wave0-rsa", &rsa_sig));
-        assert!(!check_verify("rs256", &rsa_pub, b"tampered", &rsa_sig));
+        assert!(check_verify(
+            ALG_RS256,
+            &rsa_pub,
+            b"arvo-wave0-rsa",
+            &rsa_sig
+        ));
+        assert!(!check_verify(ALG_RS256, &rsa_pub, b"tampered", &rsa_sig));
         assert!(!check_verify(
-            "rs256",
+            ALG_RS256,
             b"bad-der",
             b"arvo-wave0-rsa",
             &rsa_sig
         ));
 
-        let bad_alg = crypto_verify_signature_raw(
-            &heap, &sig_types, res_bool, "hs256", &ed_pub, b"msg", &ed_sig,
-        )
-        .unwrap();
+        let bad_alg =
+            crypto_verify_signature(&heap, &sig_types, res_bool, 99, &ed_pub, b"msg", &ed_sig)
+                .unwrap();
         assert_eq!(bad_alg.as_tag(), 1);
+        let err_val = heap.extract_case_field(&sig_types, res_bool, &bad_alg, 1, 0);
+        assert_eq!(err_val.as_tag(), ERR_UNSUPPORTED_ALGORITHM);
         assert_eq!(
-            heap.extract_case_field(&sig_types, res_bool, &bad_alg, 1, 0)
+            heap.extract_case_field(&sig_types, err_ty, &err_val, ERR_UNSUPPORTED_ALGORITHM, 0)
                 .as_text(),
-            "unsupported_algorithm:hs256"
+            "tag:99"
         );
     }
 }

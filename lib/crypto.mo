@@ -14,106 +14,6 @@ p256_private_key,
 hkdf_sha256,
 hkdf_sha512
 
-enum CryptoError
-  InvalidKeyLength(expected: Int, got: Int)
-  InvalidNonceLength(expected: Int, got: Int)
-  InvalidSaltLength(got: Int)
-  DecryptionFailed
-  EncodingFailed(reason: Text)
-  UnsupportedAlgorithm(alg: Text)
-end
-
-enum SignatureAlg
-  Ed25519
-  Es256Asn1
-  Es256Fixed
-  Rs256
-end
-
-fn parse_error(raw: Text) : CryptoError
-  if raw.starts_with?("invalid_key_length:")
-    got = (raw.drop_prefix("invalid_key_length:") or "").to_int or 0
-    InvalidKeyLength(expected: 32, got: got)
-  else if raw.starts_with?("invalid_nonce_length:")
-    got = (raw.drop_prefix("invalid_nonce_length:") or "").to_int or 0
-    InvalidNonceLength(expected: 12, got: got)
-  else if raw.starts_with?("invalid_salt_length:")
-    got = (raw.drop_prefix("invalid_salt_length:") or "").to_int or 0
-    InvalidSaltLength(got: got)
-  else if raw == "decryption_failed"
-    DecryptionFailed
-  else if raw.starts_with?("encoding_failed:")
-    EncodingFailed(reason: raw.drop_prefix("encoding_failed:") or raw)
-  else if raw.starts_with?("unsupported_algorithm:")
-    UnsupportedAlgorithm(alg: raw.drop_prefix("unsupported_algorithm:") or raw)
-  else
-    EncodingFailed(reason: raw)
-  end
-end
-
-fn seal(key: Bytes, nonce: Bytes, plaintext: Bytes, aad: Bytes) : Result(Bytes, CryptoError)
-  examples
-    seal("short".bytes, "0123456789ab".bytes, "hi".bytes, "".bytes) ==
-      Error(InvalidKeyLength(expected: 32, got: 5))
-  end
-
-  promise "keys not 32 bytes long return InvalidKeyLength"
-    key.size != 32 implies result == Error(InvalidKeyLength(expected: 32, got: key.size))
-  end
-
-  case Crypto.seal_raw(key, nonce, plaintext, aad)
-    Ok(ct): Ok(ct)
-    Error(raw): Error(parse_error(raw))
-  end
-end
-
-fn open(key: Bytes, nonce: Bytes, ciphertext: Bytes, aad: Bytes) : Result(Bytes, CryptoError)
-  examples
-    open("short".bytes, "0123456789ab".bytes, "".bytes, "".bytes) ==
-      Error(InvalidKeyLength(expected: 32, got: 5))
-  end
-
-  promise "keys not 32 bytes long return InvalidKeyLength"
-    key.size != 32 implies result == Error(InvalidKeyLength(expected: 32, got: key.size))
-  end
-
-  case Crypto.open_raw(key, nonce, ciphertext, aad)
-    Ok(pt): Ok(pt)
-    Error(raw): Error(parse_error(raw))
-  end
-end
-
-fn hash_password(password: Text, salt: Bytes) : Result(Text, CryptoError)
-  examples
-    hash_password("secret", "short".bytes) == Error(InvalidSaltLength(got: 5))
-    hash_password("secret", "".bytes) == Error(InvalidSaltLength(got: 0))
-  end
-
-  case Crypto.hash_password_raw(password, salt)
-    Ok(encoded): Ok(encoded)
-    Error(raw): Error(parse_error(raw))
-  end
-end
-
-fn signature_alg_tag(alg: SignatureAlg) : Text
-  case alg
-    Ed25519: "ed25519"
-    Es256Asn1: "es256_asn1"
-    Es256Fixed: "es256_fixed"
-    Rs256: "rs256"
-  end
-end
-
-fn verify_signature(alg: SignatureAlg, public_key: Bytes, message: Bytes, signature: Bytes) : Result(
-  Bool,
-  CryptoError
-)
-  case Crypto.verify_signature_raw(signature_alg_tag(alg), public_key, message, signature)
-    Ok(valid?): Ok(valid?)
-    Error(raw): Error(parse_error(raw))
-  end
-end
-
 fn must_hex(hex: Text) : Bytes
   case Bytes.from_hex(hex)
     Some(b): b
@@ -318,34 +218,16 @@ test "RFC 2202 HMAC-SHA1 and verify_signature (Ed25519, ES256, RS256)"
   )
   assert verify_signature(Rs256, rsa_pub, "arvo-wave0-rsa".bytes, rsa_sig) == Ok(true)
   assert verify_signature(Rs256, rsa_pub, "tampered".bytes, rsa_sig) == Ok(false)
-  assert Crypto.verify_signature_raw("bogus", ed_pub, "x".bytes, ed_sig) ==
-    Error("unsupported_algorithm:bogus")
-end
-
-fn ed25519_public_key(seed: Bytes) : Option(Bytes)
-  Crypto.ed25519_public_key_raw(seed)
-end
-
-fn ed25519_sign(seed: Bytes, message: Bytes) : Option(Bytes)
-  Crypto.ed25519_sign_raw(seed, message)
 end
 
 fn ed25519_seed(rng: SecureRandom) : Bytes
   rng.bytes(32)
 end
 
-fn p256_public_key(secret: Bytes) : Option(Bytes)
-  Crypto.p256_public_key_raw(secret)
-end
-
-fn p256_sign(secret: Bytes, message: Bytes) : Option(Bytes)
-  Crypto.p256_sign_raw(secret, message)
-end
-
 fn p256_private_key(rng: SecureRandom) : Option(Bytes)
   for _ in 0..128
     candidate = rng.bytes(32)
-    return Some(candidate) if p256_public_key(candidate).some?
+    return Some(candidate) if p256_public_key(candidate).ok?
   end
   None
 end
@@ -400,9 +282,9 @@ test "RFC 8032 Ed25519 key and signature test case 1"
   signature = must_hex(
     "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
   )
-  assert ed25519_public_key(seed) == Some(key)
-  assert ed25519_sign(seed, "".bytes) == Some(signature)
-  assert ed25519_sign(seed.slice(0, 31), "".bytes) == None
+  assert ed25519_public_key(seed) == Ok(key)
+  assert ed25519_sign(seed, "".bytes) == Ok(signature)
+  assert ed25519_sign(seed.slice(0, 31), "".bytes) == Error(InvalidKeyLength(expected: 32, got: 31))
 end
 
 test "RFC 6979 P-256 SHA-256 sample has a fixed-width deterministic signature"
@@ -410,10 +292,10 @@ test "RFC 6979 P-256 SHA-256 sample has a fixed-width deterministic signature"
   expected = must_hex(
     "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8"
   )
-  assert p256_public_key(secret) is Some(key)
-  assert p256_sign(secret, "sample".bytes) == Some(expected)
+  assert p256_public_key(secret) is Ok(key)
+  assert p256_sign(secret, "sample".bytes) == Ok(expected)
   assert verify_signature(Es256Fixed, key, "sample".bytes, expected) == Ok(true)
-  assert p256_public_key(Bytes.zeroed(32)) == None
+  assert p256_public_key(Bytes.zeroed(32)) is Error(EncodingFailed(reason: _))
 end
 
 test "SHA-512 and BLAKE3 digest vectors"

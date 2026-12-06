@@ -349,10 +349,8 @@ fn extract_pure_payload(
         return Ok(PureIoPayload::OpenedDatabase(opened));
     }
     #[cfg(unix)]
-    if matches!(
-        op,
-        HostOpId::CommandSpawnRaw | HostOpId::CommandSpawnStdinRaw
-    ) && let Some(spawned) = crate::command::extract_spawned_process(types, result_ty, val)
+    if op == HostOpId::CommandSpawnExec
+        && let Some(spawned) = crate::command::extract_spawned_process(types, result_ty, val)
     {
         return Ok(PureIoPayload::SpawnedProcess(spawned));
     }
@@ -491,7 +489,7 @@ fn prepare_cap_source(
         }
         HostOpId::SqliteRun
         | HostOpId::SqliteQuery
-        | HostOpId::SqliteExecuteRaw
+        | HostOpId::SqliteExecute
         | HostOpId::SqliteExecBatch => {
             let (ty, loan) = crate::sqlite::take_worker_database(&args[0])?;
             Some((
@@ -500,7 +498,7 @@ fn prepare_cap_source(
             ))
         }
         #[cfg(unix)]
-        HostOpId::CommandProcessWaitRaw | HostOpId::CommandProcessWriteStdinRaw => {
+        HostOpId::CommandProcessWait | HostOpId::CommandProcessWriteStdin => {
             let (ty, loan) = crate::command::take_worker_process(&args[0], op, args)?;
             Some((WorkerCapSource::Process { ty, loan }, Some(args[0].clone())))
         }
@@ -592,16 +590,14 @@ pub fn prepare_blocking_io(
                 loaned_cap: None,
             }))
         }
-        HostOpId::CommandRunRaw
-        | HostOpId::CommandRunStdinRaw
-        | HostOpId::CommandSpawnRaw
-        | HostOpId::CommandSpawnStdinRaw
-        | HostOpId::CommandProcessWaitRaw
-        | HostOpId::CommandProcessWriteStdinRaw
+        HostOpId::CommandRunExec
+        | HostOpId::CommandSpawnExec
+        | HostOpId::CommandProcessWait
+        | HostOpId::CommandProcessWriteStdin
         | HostOpId::SqliteOpen
         | HostOpId::SqliteRun
         | HostOpId::SqliteQuery
-        | HostOpId::SqliteExecuteRaw
+        | HostOpId::SqliteExecute
         | HostOpId::SqliteExecBatch
         | HostOpId::FilesOpen
         | HostOpId::ReadfilesOpen
@@ -626,14 +622,14 @@ pub fn prepare_blocking_io(
         | HostOpId::FilesList
         | HostOpId::FilesEntries
         | HostOpId::FilesExists
-        | HostOpId::FilesStatRaw
+        | HostOpId::FilesStat
         | HostOpId::FilesTempFolder
         | HostOpId::ReadfilesReadText
         | HostOpId::ReadfilesReadBytes
         | HostOpId::ReadfilesList
         | HostOpId::ReadfilesEntries
         | HostOpId::ReadfilesExists
-        | HostOpId::ReadfilesStatRaw => {
+        | HostOpId::ReadfilesStat => {
             if args.is_empty() || arg_types.len() != args.len() {
                 return Ok(None);
             }

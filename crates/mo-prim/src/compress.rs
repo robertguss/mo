@@ -97,6 +97,22 @@ fn deflate(data: &[u8]) -> std::io::Result<Vec<u8>> {
     encoder.finish()
 }
 
+const ERR_INVALID_LIMIT: u32 = 0;
+const ERR_OUTPUT_LIMIT: u32 = 1;
+const ERR_INVALID_DATA: u32 = 2;
+
+fn make_compress_err(
+    heap: &Heap,
+    types: &TypeTable,
+    result_ty: u32,
+    tag: u32,
+    fields: Vec<Value>,
+) -> Result<Value, PrimError> {
+    let err_ty = types.get(result_ty).cases[1].fields[0].ty;
+    let err_val = heap.make_case(types, err_ty, tag, fields)?;
+    Ok(heap.make_result(types, result_ty, Err(err_val))?)
+}
+
 pub(crate) fn call(
     heap: &Heap,
     types: &TypeTable,
@@ -106,27 +122,36 @@ pub(crate) fn call(
 ) -> Result<Value, PrimError> {
     let input = args[0].as_bytes();
     let encoded = match prim {
-        PrimId::CompressGzipRaw => gzip(input),
-        PrimId::CompressDeflateRaw => deflate(input),
-        PrimId::CompressZstdCompressRaw => Ok(compress_to_vec(input, CompressionLevel::Fastest)),
-        PrimId::CompressGunzipRaw
-        | PrimId::CompressInflateRaw
-        | PrimId::CompressZstdDecompressRaw => {
-            let Ok(limit) = usize::try_from(args[1].as_int()) else {
-                let error = heap.alloc_text("invalid_limit".into())?;
-                return Ok(heap.make_result(types, result_ty, Err(error))?);
+        PrimId::CompressGzip => gzip(input),
+        PrimId::CompressDeflate => deflate(input),
+        PrimId::CompressZstdCompress => Ok(compress_to_vec(input, CompressionLevel::Fastest)),
+        PrimId::CompressGunzip | PrimId::CompressInflate | PrimId::CompressZstdDecompress => {
+            let raw_limit = args[1].as_int();
+            let Ok(limit) = usize::try_from(raw_limit) else {
+                return make_compress_err(
+                    heap,
+                    types,
+                    result_ty,
+                    ERR_INVALID_LIMIT,
+                    vec![Value::Int(raw_limit)],
+                );
             };
             if limit > MO_LIMIT_FILE_IO_BYTES as usize {
-                let error = heap.alloc_text("invalid_limit".into())?;
-                return Ok(heap.make_result(types, result_ty, Err(error))?);
+                return make_compress_err(
+                    heap,
+                    types,
+                    result_ty,
+                    ERR_INVALID_LIMIT,
+                    vec![Value::Int(raw_limit)],
+                );
             }
             let mut output = Vec::new();
             let mut scratch = ScratchGuard::new(heap.budget());
             let decoded = match prim {
-                PrimId::CompressGunzipRaw => {
+                PrimId::CompressGunzip => {
                     read_limited(MultiGzDecoder::new(input), &mut output, limit, &mut scratch)?
                 }
-                PrimId::CompressInflateRaw => {
+                PrimId::CompressInflate => {
                     let mut reader = ZlibDecoder::new(input);
                     match read_limited(&mut reader, &mut output, limit, &mut scratch)? {
                         Ok(()) if !reader.get_ref().is_empty() => Err(DecodeError::InvalidData(
@@ -135,24 +160,220 @@ pub(crate) fn call(
                         result => result,
                     }
                 }
-                PrimId::CompressZstdDecompressRaw => {
+                PrimId::CompressZstdDecompress => {
                     read_zstd(input, &mut output, limit, &mut scratch)?
                 }
                 _ => unreachable!("compression operation was handled before reading the limit"),
             };
             drop(scratch);
-            let value = match decoded {
-                Ok(()) => Ok(heap.alloc_bytes(output)?),
-                Err(DecodeError::OutputLimit) => Err(heap.alloc_text("output_limit".into())?),
-                Err(DecodeError::InvalidData(reason)) => Err(heap.alloc_text(reason)?),
+            return match decoded {
+                Ok(()) => {
+                    let out = heap.alloc_bytes(output)?;
+                    Ok(heap.make_result(types, result_ty, Ok(out))?)
+                }
+                Err(DecodeError::OutputLimit) => make_compress_err(
+                    heap,
+                    types,
+                    result_ty,
+                    ERR_OUTPUT_LIMIT,
+                    vec![Value::Int(raw_limit)],
+                ),
+                Err(DecodeError::InvalidData(reason)) => {
+                    let text = heap.alloc_text(reason)?;
+                    make_compress_err(heap, types, result_ty, ERR_INVALID_DATA, vec![text])
+                }
             };
-            return Ok(heap.make_result(types, result_ty, value)?);
         }
         _ => unreachable!("unexpected compression primitive {prim:?}"),
     };
-    let value = match encoded {
-        Ok(bytes) => Ok(heap.alloc_bytes(bytes)?),
-        Err(error) => Err(heap.alloc_text(error.to_string())?),
-    };
-    Ok(heap.make_result(types, result_ty, value)?)
+    match encoded {
+        Ok(bytes) => {
+            let out = heap.alloc_bytes(bytes)?;
+            Ok(heap.make_result(types, result_ty, Ok(out))?)
+        }
+        Err(error) => {
+            let text = heap.alloc_text(error.to_string())?;
+            make_compress_err(heap, types, result_ty, ERR_INVALID_DATA, vec![text])
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mo_bytecode::{LayoutDef, LayoutKind, NO_INDEX, TypeCase, TypeDef, TypeField, TypeKind};
+
+    fn compress_types() -> (TypeTable, u32) {
+        let base = |kind: TypeKind| TypeDef {
+            kind,
+            parameters: Vec::new(),
+            result: NO_INDEX,
+            function: NO_INDEX,
+            capability: None,
+            name_idx: None,
+            name: None,
+            fields: Vec::new(),
+            cases: Vec::new(),
+            is_reference: false,
+            has_fields: false,
+        };
+        let bytes_ty = base(TypeKind::Bytes);
+        let text_ty = base(TypeKind::Text);
+        let int_ty = base(TypeKind::Int);
+        let err_ty = TypeDef {
+            kind: TypeKind::Choice,
+            parameters: Vec::new(),
+            result: NO_INDEX,
+            function: NO_INDEX,
+            capability: None,
+            name_idx: None,
+            name: Some("Compress.CompressError".into()),
+            fields: Vec::new(),
+            cases: vec![
+                TypeCase {
+                    name_idx: 0,
+                    name: "InvalidLimit".into(),
+                    fields: vec![TypeField {
+                        name_idx: Some(0),
+                        name: Some("requested".into()),
+                        ty: 2,
+                    }],
+                    unnamed: false,
+                },
+                TypeCase {
+                    name_idx: 1,
+                    name: "OutputLimit".into(),
+                    fields: vec![TypeField {
+                        name_idx: Some(1),
+                        name: Some("limit".into()),
+                        ty: 2,
+                    }],
+                    unnamed: false,
+                },
+                TypeCase {
+                    name_idx: 2,
+                    name: "InvalidData".into(),
+                    fields: vec![TypeField {
+                        name_idx: Some(2),
+                        name: Some("reason".into()),
+                        ty: 1,
+                    }],
+                    unnamed: false,
+                },
+            ],
+            is_reference: false,
+            has_fields: true,
+        };
+        let res_bytes = TypeDef {
+            kind: TypeKind::Choice,
+            parameters: Vec::new(),
+            result: NO_INDEX,
+            function: NO_INDEX,
+            capability: None,
+            name_idx: None,
+            name: Some("Result".into()),
+            fields: Vec::new(),
+            cases: vec![
+                TypeCase {
+                    name_idx: 0,
+                    name: "Ok".into(),
+                    fields: vec![TypeField {
+                        name_idx: None,
+                        name: None,
+                        ty: 0,
+                    }],
+                    unnamed: true,
+                },
+                TypeCase {
+                    name_idx: 1,
+                    name: "Error".into(),
+                    fields: vec![TypeField {
+                        name_idx: None,
+                        name: None,
+                        ty: 3,
+                    }],
+                    unnamed: true,
+                },
+            ],
+            is_reference: false,
+            has_fields: true,
+        };
+        let layouts = vec![LayoutDef {
+            kind: LayoutKind::Case,
+            ty: 4,
+            case_index: 1,
+            function: NO_INDEX,
+            fields: vec![3],
+        }];
+        let types = TypeTable::finish(vec![bytes_ty, text_ty, int_ty, err_ty, res_bytes], layouts)
+            .expect("type table");
+        (types, 4)
+    }
+
+    #[test]
+    fn compress_round_trip_output_limit_and_invalid_inputs() {
+        let (types, result_ty) = compress_types();
+        let heap = Heap::new(4 * 1024 * 1024);
+        let payload = b"mo compression payload ".repeat(32);
+        let input = heap.alloc_bytes(payload.clone()).expect("alloc input");
+
+        for (enc, dec) in [
+            (PrimId::CompressGzip, PrimId::CompressGunzip),
+            (PrimId::CompressDeflate, PrimId::CompressInflate),
+            (PrimId::CompressZstdCompress, PrimId::CompressZstdDecompress),
+        ] {
+            let compressed =
+                call(&heap, &types, enc, result_ty, std::slice::from_ref(&input)).expect("enc");
+            assert_eq!(compressed.as_tag(), 0);
+            let encoded_bytes = heap.extract_case_field(&types, result_ty, &compressed, 0, 0);
+
+            let decoded = call(
+                &heap,
+                &types,
+                dec,
+                result_ty,
+                &[encoded_bytes.clone(), Value::Int(payload.len() as i64)],
+            )
+            .expect("dec");
+            assert_eq!(decoded.as_tag(), 0);
+            let decoded_bytes = heap.extract_case_field(&types, result_ty, &decoded, 0, 0);
+            assert_eq!(decoded_bytes.as_bytes(), payload.as_slice());
+
+            let too_small = call(
+                &heap,
+                &types,
+                dec,
+                result_ty,
+                &[
+                    encoded_bytes.clone(),
+                    Value::Int((payload.len() - 1) as i64),
+                ],
+            )
+            .expect("limit dec");
+            assert_eq!(too_small.as_tag(), 1);
+            let err_val = heap.extract_case_field(&types, result_ty, &too_small, 1, 0);
+            assert_eq!(err_val.as_tag(), ERR_OUTPUT_LIMIT);
+
+            let bad_limit = call(
+                &heap,
+                &types,
+                dec,
+                result_ty,
+                &[encoded_bytes, Value::Int(-1)],
+            )
+            .expect("neg limit");
+            assert_eq!(bad_limit.as_tag(), 1);
+            let err_val = heap.extract_case_field(&types, result_ty, &bad_limit, 1, 0);
+            assert_eq!(err_val.as_tag(), ERR_INVALID_LIMIT);
+
+            let corrupt = heap
+                .alloc_bytes(vec![0xff, 0x00, 0xaa, 0x55])
+                .expect("corrupt");
+            let invalid = call(&heap, &types, dec, result_ty, &[corrupt, Value::Int(1024)])
+                .expect("invalid dec");
+            assert_eq!(invalid.as_tag(), 1);
+            let err_val = heap.extract_case_field(&types, result_ty, &invalid, 1, 0);
+            assert_eq!(err_val.as_tag(), ERR_INVALID_DATA);
+        }
+    }
 }

@@ -447,41 +447,41 @@ pub fn resolve_operation(prim: &Prim) -> Option<Operation> {
             CoreCryptoOp::Sha512 => PrimId::CryptoSha512,
             CoreCryptoOp::HmacSha512 => PrimId::CryptoHmacSha512,
             CoreCryptoOp::Blake3 => PrimId::CryptoBlake3,
-            CoreCryptoOp::Ed25519PublicKeyRaw => PrimId::CryptoEd25519PublicKeyRaw,
-            CoreCryptoOp::Ed25519SignRaw => PrimId::CryptoEd25519SignRaw,
-            CoreCryptoOp::P256PublicKeyRaw => PrimId::CryptoP256PublicKeyRaw,
-            CoreCryptoOp::P256SignRaw => PrimId::CryptoP256SignRaw,
+            CoreCryptoOp::Ed25519PublicKey => PrimId::CryptoEd25519PublicKey,
+            CoreCryptoOp::Ed25519Sign => PrimId::CryptoEd25519Sign,
+            CoreCryptoOp::P256PublicKey => PrimId::CryptoP256PublicKey,
+            CoreCryptoOp::P256Sign => PrimId::CryptoP256Sign,
             CoreCryptoOp::Sha256 => PrimId::CryptoSha256,
             CoreCryptoOp::HmacSha256 => PrimId::CryptoHmacSha256,
             CoreCryptoOp::ConstantTimeEq => PrimId::CryptoConstantTimeEq,
-            CoreCryptoOp::SealRaw => PrimId::CryptoSealRaw,
-            CoreCryptoOp::OpenRaw => PrimId::CryptoOpenRaw,
-            CoreCryptoOp::HashPasswordRaw => PrimId::CryptoHashPasswordRaw,
+            CoreCryptoOp::Seal => PrimId::CryptoSeal,
+            CoreCryptoOp::Open => PrimId::CryptoOpen,
+            CoreCryptoOp::HashPassword => PrimId::CryptoHashPassword,
             CoreCryptoOp::VerifyPassword => PrimId::CryptoVerifyPassword,
             CoreCryptoOp::HmacSha1 => PrimId::CryptoHmacSha1,
-            CoreCryptoOp::VerifySignatureRaw => PrimId::CryptoVerifySignatureRaw,
+            CoreCryptoOp::VerifySignature => PrimId::CryptoVerifySignature,
         },
         Prim::Regex(op) => match op {
-            CoreRegexOp::ValidateRaw => PrimId::RegexValidateRaw,
-            CoreRegexOp::CapturesRaw => PrimId::RegexCapturesRaw,
-            CoreRegexOp::ReplaceRaw => PrimId::RegexReplaceRaw,
-            CoreRegexOp::SplitRaw => PrimId::RegexSplitRaw,
+            CoreRegexOp::ValidatePattern => PrimId::RegexValidatePattern,
+            CoreRegexOp::MatchCaptures => PrimId::RegexMatchCaptures,
+            CoreRegexOp::ReplacePattern => PrimId::RegexReplacePattern,
+            CoreRegexOp::SplitPattern => PrimId::RegexSplitPattern,
         },
         Prim::Compress(op) => match op {
-            CoreCompressOp::GzipRaw => PrimId::CompressGzipRaw,
-            CoreCompressOp::GunzipRaw => PrimId::CompressGunzipRaw,
-            CoreCompressOp::DeflateRaw => PrimId::CompressDeflateRaw,
-            CoreCompressOp::InflateRaw => PrimId::CompressInflateRaw,
-            CoreCompressOp::ZstdCompressRaw => PrimId::CompressZstdCompressRaw,
-            CoreCompressOp::ZstdDecompressRaw => PrimId::CompressZstdDecompressRaw,
+            CoreCompressOp::Gzip => PrimId::CompressGzip,
+            CoreCompressOp::Gunzip => PrimId::CompressGunzip,
+            CoreCompressOp::Deflate => PrimId::CompressDeflate,
+            CoreCompressOp::Inflate => PrimId::CompressInflate,
+            CoreCompressOp::ZstdCompress => PrimId::CompressZstdCompress,
+            CoreCompressOp::ZstdDecompress => PrimId::CompressZstdDecompress,
         },
         Prim::Tz(op) => match op {
-            CoreTzOp::OffsetRaw => PrimId::TzOffsetRaw,
-            CoreTzOp::ResolveLocalRaw => PrimId::TzResolveLocalRaw,
+            CoreTzOp::AtZone => PrimId::TzAtZone,
+            CoreTzOp::ResolveLocalZone => PrimId::TzResolveLocalZone,
         },
         Prim::Json(op) => match op {
-            CoreJsonOp::QuoteRaw => PrimId::JsonQuoteRaw,
-            CoreJsonOp::ParseRaw => PrimId::JsonParseRaw,
+            CoreJsonOp::EscapeText => PrimId::JsonEscapeText,
+            CoreJsonOp::Tokenize => PrimId::JsonTokenize,
         },
         Prim::Range(op) => match op {
             CoreRangeOp::Make => {
@@ -708,32 +708,20 @@ pub fn resolve_operation(prim: &Prim) -> Option<Operation> {
                     CoreIoNullaryOp::ConnectionSetTimeouts => HostOpId::ConnectionSetTimeouts,
                     CoreIoNullaryOp::ConnectionRecycle => HostOpId::ConnectionRecycle,
                     CoreIoNullaryOp::NetworkConnectUnix => HostOpId::NetworkConnectUnix,
-                    CoreIoNullaryOp::ConnectionWebsocketKeyRaw => {
-                        HostOpId::ConnectionWebsocketKeyRaw
-                    }
-                    CoreIoNullaryOp::ConnectionWebsocketFrameRaw => {
-                        HostOpId::ConnectionWebsocketFrameRaw
-                    }
-                    CoreIoNullaryOp::ConnectionWebsocketStepRaw => {
-                        HostOpId::ConnectionWebsocketStepRaw
-                    }
+                    CoreIoNullaryOp::ConnectionWsHandshakeKey => HostOpId::ConnectionWsHandshakeKey,
+                    CoreIoNullaryOp::ConnectionWsEncodeFrame => HostOpId::ConnectionWsEncodeFrame,
+                    CoreIoNullaryOp::ConnectionWsDecodeFrame => HostOpId::ConnectionWsDecodeFrame,
                     CoreIoNullaryOp::CommandWithEnv => HostOpId::CommandWithEnv,
-                    CoreIoNullaryOp::CommandAllowWorkspacePathsRaw => {
-                        HostOpId::CommandAllowWorkspacePathsRaw
+                    CoreIoNullaryOp::CommandAllowWorkspacePaths => {
+                        HostOpId::CommandAllowWorkspacePaths
                     }
-                    CoreIoNullaryOp::CommandAllowReadPathRaw => HostOpId::CommandAllowReadPathRaw,
-                    CoreIoNullaryOp::CommandRunStdinRaw => HostOpId::CommandRunStdinRaw,
-                    CoreIoNullaryOp::CommandSpawnStdinRaw => HostOpId::CommandSpawnStdinRaw,
-                    CoreIoNullaryOp::CommandProcessWriteStdinRaw => {
-                        HostOpId::CommandProcessWriteStdinRaw
-                    }
-                    CoreIoNullaryOp::CommandProcessCloseStdinRaw => {
-                        HostOpId::CommandProcessCloseStdinRaw
-                    }
+                    CoreIoNullaryOp::CommandAllowReadPath => HostOpId::CommandAllowReadPath,
+                    CoreIoNullaryOp::CommandProcessWriteStdin => HostOpId::CommandProcessWriteStdin,
+                    CoreIoNullaryOp::CommandProcessCloseStdin => HostOpId::CommandProcessCloseStdin,
                     CoreIoNullaryOp::ClockMonotonic => HostOpId::ClockMonotonic,
                     CoreIoNullaryOp::FilesInMemoryBytes => HostOpId::FilesInMemoryBytes,
-                    CoreIoNullaryOp::FilesStatRaw => HostOpId::FilesStatRaw,
-                    CoreIoNullaryOp::ReadfilesStatRaw => HostOpId::ReadfilesStatRaw,
+                    CoreIoNullaryOp::FilesStat => HostOpId::FilesStat,
+                    CoreIoNullaryOp::ReadfilesStat => HostOpId::ReadfilesStat,
                     CoreIoNullaryOp::FilesRemoveFolder => HostOpId::FilesRemoveFolder,
                     CoreIoNullaryOp::FilesRemoveAll => HostOpId::FilesRemoveAll,
                     CoreIoNullaryOp::FilesTempFolder => HostOpId::FilesTempFolder,
@@ -756,9 +744,9 @@ pub fn resolve_operation(prim: &Prim) -> Option<Operation> {
                     CoreIoNullaryOp::SqliteWithChaos => HostOpId::SqliteWithChaos,
                     CoreIoNullaryOp::SqliteRun => HostOpId::SqliteRun,
                     CoreIoNullaryOp::SqliteQuery => HostOpId::SqliteQuery,
-                    CoreIoNullaryOp::SqliteExecuteRaw => HostOpId::SqliteExecuteRaw,
+                    CoreIoNullaryOp::SqliteExecute => HostOpId::SqliteExecute,
                     CoreIoNullaryOp::SqliteExecBatch => HostOpId::SqliteExecBatch,
-                    CoreIoNullaryOp::CommandRunRaw => HostOpId::CommandRunRaw,
+                    CoreIoNullaryOp::CommandRunExec => HostOpId::CommandRunExec,
                     CoreIoNullaryOp::CommandWithin => HostOpId::CommandWithin,
                     CoreIoNullaryOp::CommandAllowPrograms => HostOpId::CommandAllowPrograms,
                     CoreIoNullaryOp::CommandFake => HostOpId::CommandFake,
@@ -778,15 +766,15 @@ pub fn resolve_operation(prim: &Prim) -> Option<Operation> {
                     CoreIoNullaryOp::ReadFileOpen => HostOpId::ReadfilesOpen,
                     CoreIoNullaryOp::NetworkFakeScripted => HostOpId::NetworkFakeScripted,
                     CoreIoNullaryOp::NetworkRecordedCalls => HostOpId::NetworkRecordedCalls,
-                    CoreIoNullaryOp::SqliteStatsRaw => HostOpId::SqliteStatsRaw,
-                    CoreIoNullaryOp::SqliteResetStatsRaw => HostOpId::SqliteResetStatsRaw,
+                    CoreIoNullaryOp::SqliteStats => HostOpId::SqliteStats,
+                    CoreIoNullaryOp::SqliteResetStats => HostOpId::SqliteResetStats,
                     CoreIoNullaryOp::CommandAllowLoopback => HostOpId::CommandAllowLoopback,
-                    CoreIoNullaryOp::CommandSpawnRaw => HostOpId::CommandSpawnRaw,
+                    CoreIoNullaryOp::CommandSpawnExec => HostOpId::CommandSpawnExec,
                     CoreIoNullaryOp::CommandProcessPid => HostOpId::CommandProcessPid,
                     CoreIoNullaryOp::CommandProcessAlive => HostOpId::CommandProcessAlive,
-                    CoreIoNullaryOp::CommandProcessKillRaw => HostOpId::CommandProcessKillRaw,
-                    CoreIoNullaryOp::CommandProcessWaitRaw => HostOpId::CommandProcessWaitRaw,
-                    CoreIoNullaryOp::CommandProcessPollRaw => HostOpId::CommandProcessPollRaw,
+                    CoreIoNullaryOp::CommandProcessKill => HostOpId::CommandProcessKill,
+                    CoreIoNullaryOp::CommandProcessWait => HostOpId::CommandProcessWait,
+                    CoreIoNullaryOp::CommandProcessPoll => HostOpId::CommandProcessPoll,
                 },
                 IoOp::ReadText { ro: false } => HostOpId::FilesReadText,
                 IoOp::ReadText { ro: true } => HostOpId::ReadfilesReadText,

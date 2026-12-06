@@ -171,6 +171,10 @@ fn to_text(d: Date) : Text
 end
 
 fn to_json(d: Date) : Json
+  promise "from_json always parses to_json back to the original date"
+    from_json(result) == Ok(d)
+  end
+
   Json.String(to_iso(d))
 end
 

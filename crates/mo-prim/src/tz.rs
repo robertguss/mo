@@ -4,7 +4,7 @@ use mo_def::limits::{MO_TIME_MAX_US, MO_TIME_MIN_US};
 use mo_heap::print::format_time;
 use mo_heap::{Heap, Value};
 
-use crate::{PrimError, number::days_from_civil};
+use crate::{PrimError, make_record, number::days_from_civil};
 
 #[derive(Clone, Copy)]
 struct Offset<'a> {
@@ -388,6 +388,16 @@ fn year_at(seconds: i64) -> Option<i64> {
     text.get(..4)?.parse().ok()
 }
 
+const RES_UNIQUE: u32 = 0;
+const RES_AMBIGUOUS: u32 = 1;
+const RES_SKIPPED: u32 = 2;
+
+fn time_in_range(micros: i64) -> Option<i64> {
+    (MO_TIME_MIN_US..=MO_TIME_MAX_US)
+        .contains(&micros)
+        .then_some(micros)
+}
+
 pub(crate) fn call(
     heap: &Heap,
     types: &TypeTable,
@@ -398,16 +408,24 @@ pub(crate) fn call(
     let name = args[0].as_text();
     let instant = args[1].as_time();
     let zone = jiff_tzdb::get(name).and_then(|(_, data)| Zone::parse(data));
+    let target_ty = types.get(result_ty).cases[1].fields[0].ty;
     let value = match prim {
-        PrimId::TzOffsetRaw => zone
+        PrimId::TzAtZone => zone
             .and_then(|zone| zone.at(instant.div_euclid(1_000_000)))
-            .map(|offset| {
+            .and_then(|offset| {
+                let offset_us = i64::from(offset.seconds).checked_mul(1_000_000)?;
+                let civil = time_in_range(instant.checked_add(offset_us)?)?;
+                Some((offset, civil))
+            })
+            .map(|(offset, civil)| {
                 let abbreviation = heap.alloc_text(offset.abbreviation.into())?;
-                tuple(
+                make_record(
                     heap,
                     types,
-                    result_ty,
+                    target_ty,
                     vec![
+                        Value::Time(instant),
+                        Value::Time(civil),
                         Value::Int(i64::from(offset.seconds)),
                         Value::Bool(offset.dst),
                         abbreviation,
@@ -415,37 +433,31 @@ pub(crate) fn call(
                 )
             })
             .transpose()?,
-        PrimId::TzResolveLocalRaw => zone
+        PrimId::TzResolveLocalZone => zone
             .and_then(|zone| zone.resolve(instant))
-            .map(|(status, first, last)| {
-                tuple(
-                    heap,
+            .and_then(|(status, first, last)| {
+                Some((status, time_in_range(first)?, time_in_range(last)?))
+            })
+            .map(|(status, first, last)| match status {
+                0 => Ok(heap.make_case(types, target_ty, RES_UNIQUE, vec![Value::Time(first)])?),
+                1 => Ok(heap.make_case(
                     types,
-                    result_ty,
-                    vec![Value::Int(status), Value::Int(first), Value::Int(last)],
-                )
+                    target_ty,
+                    RES_AMBIGUOUS,
+                    vec![Value::Time(first), Value::Time(last)],
+                )?),
+                2 => Ok(heap.make_case(
+                    types,
+                    target_ty,
+                    RES_SKIPPED,
+                    vec![Value::Time(first), Value::Time(last)],
+                )?),
+                _ => Err(PrimError::Outside("invalid time zone resolution status")),
             })
             .transpose()?,
         _ => unreachable!("unexpected time zone primitive {prim:?}"),
     };
     Ok(heap.make_option(types, result_ty, value)?)
-}
-
-fn tuple(
-    heap: &Heap,
-    types: &TypeTable,
-    result_ty: u32,
-    fields: Vec<Value>,
-) -> Result<Value, mo_heap::HeapError> {
-    let target = types.get(result_ty).cases[1].fields[0].ty;
-    #[expect(
-        clippy::expect_used,
-        reason = "verified bytecode supplies the time zone tuple layout"
-    )]
-    let layout = types
-        .find_tuple_layout(target)
-        .expect("time zone tuple layout");
-    heap.construct(types, layout, fields)
 }
 
 #[cfg(test)]

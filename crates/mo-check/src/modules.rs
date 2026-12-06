@@ -100,6 +100,37 @@ pub struct ImportedName {
 }
 
 #[derive(Debug, Clone)]
+pub struct ImportedBuiltin {
+    pub name: &'static str,
+    pub full_name: &'static str,
+    pub module: &'static str,
+    pub origin: NodeId,
+    pub origin_span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImportedNative {
+    pub name: &'static str,
+    pub module: &'static str,
+    pub origin: NodeId,
+    pub origin_span: Span,
+}
+
+fn find_library_native(module: &[u8], name: &[u8]) -> Option<(&'static str, &'static str)> {
+    for prim in mo_def::PRIMS {
+        if prim.module.as_bytes() == module && prim.name.as_bytes() == name {
+            return Some((prim.module, prim.name));
+        }
+    }
+    for op in mo_def::HOSTOPS {
+        if op.module.as_bytes() == module && op.name.as_bytes() == name {
+            return Some((op.module, op.name));
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone)]
 pub struct ModuleAlias {
     pub name: String,
     pub module: ModuleId,
@@ -113,6 +144,8 @@ pub struct ModuleScope {
     pub library: bool,
     pub symbols: Vec<Symbol>,
     pub imported: Vec<ImportedName>,
+    pub imported_builtins: Vec<ImportedBuiltin>,
+    pub imported_natives: Vec<ImportedNative>,
     pub aliases: Vec<ModuleAlias>,
 }
 
@@ -183,6 +216,20 @@ impl ModuleScope {
         } else {
             None
         }
+    }
+
+    #[must_use]
+    pub fn find_imported_builtin(&self, name: &[u8]) -> Option<&ImportedBuiltin> {
+        self.imported_builtins
+            .iter()
+            .find(|item| item.name.as_bytes() == name)
+    }
+
+    #[must_use]
+    pub fn find_imported_native(&self, name: &[u8]) -> Option<&ImportedNative> {
+        self.imported_natives
+            .iter()
+            .find(|item| item.name.as_bytes() == name)
     }
 }
 
@@ -546,6 +593,18 @@ impl<'a, 'd> Resolver<'a, 'd> {
                 };
                 let found = self.scopes[mod_idx].find_symbol_index(name_bytes);
                 let Some(sym_idx) = found else {
+                    if self.scopes[mod_idx].library
+                        && let Some(lib_name) = self.scopes[mod_idx].name.as_deref()
+                        && (mo_def::stdlib_types::StdlibTypeId::by_module_and_short(
+                            lib_name.as_bytes(),
+                            name_bytes,
+                        )
+                        .is_some()
+                            || (!all
+                                && find_library_native(lib_name.as_bytes(), name_bytes).is_some()))
+                    {
+                        continue;
+                    }
                     let name = String::from_utf8_lossy(name_bytes).into_owned();
                     if !self.error(
                         ErrorCode::ExposeName,
@@ -825,6 +884,17 @@ impl<'a, 'd> Resolver<'a, 'd> {
                     continue;
                 }
                 let Some(sym_idx) = found else {
+                    if self.scopes[target_mod].library
+                        && let Some(target_name) = self.scopes[target_mod].name.as_deref()
+                        && (mo_def::stdlib_types::StdlibTypeId::by_module_and_short(
+                            target_name.as_bytes(),
+                            node_bytes,
+                        )
+                        .is_some()
+                            || find_library_native(target_name.as_bytes(), node_bytes).is_some())
+                    {
+                        continue;
+                    }
                     if !self.error(
                         ErrorCode::ImportMissing,
                         node_span,
@@ -946,6 +1016,8 @@ impl<'a, 'd> Resolver<'a, 'd> {
         }
 
         let mut imported: Vec<ImportedName> = Vec::with_capacity(import_count as usize);
+        let mut imported_builtins: Vec<ImportedBuiltin> = Vec::new();
+        let mut imported_natives: Vec<ImportedNative> = Vec::new();
         for (i, use_opt) in uses_children.iter().enumerate() {
             let Some(use_nid) = *use_opt else {
                 continue;
@@ -966,6 +1038,31 @@ impl<'a, 'd> Resolver<'a, 'd> {
                     continue;
                 };
                 let Some(sym_idx) = self.scopes[target_mod].find_symbol_index(node_bytes) else {
+                    if self.scopes[target_mod].library
+                        && let Some(target_name) = self.scopes[target_mod].name.as_deref()
+                    {
+                        if let Some(spec) = mo_def::stdlib_types::StdlibTypeId::by_module_and_short(
+                            target_name.as_bytes(),
+                            node_bytes,
+                        ) {
+                            imported_builtins.push(ImportedBuiltin {
+                                name: spec.short_name,
+                                full_name: spec.full_name,
+                                module: spec.module,
+                                origin: node_nid,
+                                origin_span: node_span,
+                            });
+                        } else if let Some((mod_name, fn_name)) =
+                            find_library_native(target_name.as_bytes(), node_bytes)
+                        {
+                            imported_natives.push(ImportedNative {
+                                name: fn_name,
+                                module: mod_name,
+                                origin: node_nid,
+                                origin_span: node_span,
+                            });
+                        }
+                    }
                     continue;
                 };
                 let req = self.requested[target_mod][sym_idx.index()];
@@ -1050,6 +1147,8 @@ impl<'a, 'd> Resolver<'a, 'd> {
 
         self.scopes[mod_idx].aliases = aliases;
         self.scopes[mod_idx].imported = imported;
+        self.scopes[mod_idx].imported_builtins = imported_builtins;
+        self.scopes[mod_idx].imported_natives = imported_natives;
         true
     }
 }
@@ -1117,6 +1216,8 @@ fn resolve_modules_inner(
             library: m.library,
             symbols: Vec::new(),
             imported: Vec::new(),
+            imported_builtins: Vec::new(),
+            imported_natives: Vec::new(),
             aliases: Vec::new(),
         })
         .collect();

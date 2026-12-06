@@ -22,6 +22,13 @@ fn to_text(id: Uuid) : Text
 end
 
 fn parse(text: Text) : Option(Uuid)
+  promise "every parsed UUID round-trips through to_text and to_ulid"
+    case result
+      None: true
+      Some(id): parse(id.to_text) == Some(id) and parse_ulid(id.to_ulid) == Some(id)
+    end
+  end
+
   parts = text.split("-")
   return None if parts.map(fn(part) part.byte_count end) != [8, 4, 4, 4, 12]
   data = try Bytes.from_hex(parts.join(""))
@@ -33,6 +40,15 @@ fn v4(rng: SecureRandom) : Uuid
 end
 
 fn v4_from_bytes(data: Bytes) : Option(Uuid)
+  promise "every 16-byte input builds a UUIDv4 that round-trips through text and ULID"
+    case result
+      None: data.size != 16
+      Some(id): parse(id.to_text) == Some(id) and
+        parse_ulid(id.to_ulid) == Some(id) and
+        id.to_bytes.size == 16
+    end
+  end
+
   return None if data.size != 16
   version = byte_at(data, 6).bit_and(15).bit_or(64)
   variant = byte_at(data, 8).bit_and(63).bit_or(128)
@@ -97,6 +113,13 @@ fn to_ulid(id: Uuid) : Text
 end
 
 fn parse_ulid(text: Text) : Option(Uuid)
+  promise "every parsed ULID round-trips through to_ulid and to_text"
+    case result
+      None: true
+      Some(id): parse_ulid(id.to_ulid) == Some(id) and parse(id.to_text) == Some(id)
+    end
+  end
+
   return None if text.byte_count != 26
   digits = text.ascii_uppercase.chars
   first = try digits.first

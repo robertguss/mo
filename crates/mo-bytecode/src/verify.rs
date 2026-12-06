@@ -1,6 +1,7 @@
 use mo_def::limits::{
     MO_LIMIT_DEF_SIGNATURE_DEPTH, MO_LIMIT_FUNCTION_REGISTER_BLOCKS, MO_LIMIT_VERIFY_WORK_PER_WORD,
 };
+use mo_def::stdlib_types::{StdlibFieldType, StdlibTypeId, StdlibTypeSpec};
 use mo_def::{HostOpId, Opcode, OperandAccess, PrimId, SimOpId};
 
 use crate::{
@@ -355,6 +356,106 @@ impl<'a> SigMatcher<'a> {
         }
     }
 
+    fn match_stdlib_field(&self, expected: StdlibFieldType, ty: u32) -> bool {
+        let Some(t) = self.file.types.items.get(ty as usize) else {
+            return false;
+        };
+        match expected {
+            StdlibFieldType::Bool => t.kind == TypeKind::Bool,
+            StdlibFieldType::Int => t.kind == TypeKind::Int,
+            StdlibFieldType::Char => t.kind == TypeKind::Char,
+            StdlibFieldType::Text => t.kind == TypeKind::Text,
+            StdlibFieldType::Bytes => t.kind == TypeKind::Bytes,
+            StdlibFieldType::Time => t.kind == TypeKind::Time,
+            StdlibFieldType::NetworkError => {
+                cases_match_names(
+                    t,
+                    &[
+                        "UnknownHost",
+                        "Refused",
+                        "TimedOut",
+                        "Closed",
+                        "Broken",
+                        "Certificate",
+                    ],
+                ) && self.has_required_layouts(ty)
+            }
+            StdlibFieldType::OptionInt => {
+                cases_match_names(t, &["None", "Some"])
+                    && self.has_required_layouts(ty)
+                    && t.cases[0].fields.is_empty()
+                    && t.cases[1].unnamed
+                    && t.cases[1].fields.len() == 1
+                    && self.file.types.get(t.cases[1].fields[0].ty).kind == TypeKind::Int
+            }
+            StdlibFieldType::ListText => {
+                t.kind == TypeKind::List
+                    && t.parameters.len() == 1
+                    && self.file.types.get(t.parameters[0]).kind == TypeKind::Text
+            }
+            StdlibFieldType::ListTextPair => {
+                if t.kind != TypeKind::List || t.parameters.len() != 1 {
+                    return false;
+                }
+                let pair_id = t.parameters[0];
+                let pair = self.file.types.get(pair_id);
+                pair.kind == TypeKind::Tuple
+                    && self.has_required_layouts(pair_id)
+                    && pair.parameters.len() == 2
+                    && self.file.types.get(pair.parameters[0]).kind == TypeKind::Text
+                    && self.file.types.get(pair.parameters[1]).kind == TypeKind::Text
+            }
+            StdlibFieldType::Stdlib(id) => self.match_stdlib_type(id.spec(), ty),
+            StdlibFieldType::ListStdlib(id) => {
+                t.kind == TypeKind::List
+                    && t.parameters.len() == 1
+                    && self.match_stdlib_type(id.spec(), t.parameters[0])
+            }
+        }
+    }
+
+    fn match_stdlib_type(&self, spec: &StdlibTypeSpec, index: u32) -> bool {
+        let Some(t) = self.file.types.items.get(index as usize) else {
+            return false;
+        };
+        if !self.has_required_layouts(index) {
+            return false;
+        }
+        if spec.is_struct {
+            let expected = spec.cases[0].fields;
+            if t.kind != TypeKind::Record || t.fields.len() != expected.len() {
+                return false;
+            }
+            for (actual, exp) in t.fields.iter().zip(expected.iter()) {
+                if actual.name.as_deref() != exp.name || !self.match_stdlib_field(exp.ty, actual.ty)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if t.kind != TypeKind::Choice || t.cases.len() != spec.cases.len() {
+            return false;
+        }
+        for (actual_case, exp_case) in t.cases.iter().zip(spec.cases.iter()) {
+            let exp_unnamed = !exp_case.fields.is_empty() && exp_case.fields[0].name.is_none();
+            if actual_case.name != exp_case.name
+                || actual_case.unnamed != exp_unnamed
+                || actual_case.fields.len() != exp_case.fields.len()
+            {
+                return false;
+            }
+            for (actual_f, exp_f) in actual_case.fields.iter().zip(exp_case.fields.iter()) {
+                if actual_f.name.as_deref() != exp_f.name
+                    || !self.match_stdlib_field(exp_f.ty, actual_f.ty)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     fn match_type(&mut self, index: u32, depth: u64) -> bool {
         debug_assert!(depth < MO_LIMIT_DEF_SIGNATURE_DEPTH);
         let Some(t) = self.file.types.items.get(index as usize) else {
@@ -459,6 +560,12 @@ impl<'a> SigMatcher<'a> {
 
         if word.starts_with(b"HttpServer.") {
             return self.match_http_server(word, index);
+        }
+
+        if let Ok(word_str) = std::str::from_utf8(word)
+            && let Some(spec) = StdlibTypeId::by_full_name(word_str)
+        {
+            return self.match_stdlib_type(spec, index);
         }
 
         if word == b"Ordering" {
@@ -2842,10 +2949,7 @@ fn verify_cross_function_rules(file: &BytecodeFile) -> Result<(), (LoadError, Op
                     workers.push((i, pc, a[5]));
                 }
                 if let Some(host_op) = HostOpId::from_u32(a[1])
-                    && matches!(
-                        host_op,
-                        HostOpId::SqliteStatsRaw | HostOpId::SqliteResetStatsRaw
-                    )
+                    && matches!(host_op, HostOpId::SqliteStats | HostOpId::SqliteResetStats)
                 {
                     reaches[i] = true;
                 }

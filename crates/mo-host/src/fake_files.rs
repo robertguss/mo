@@ -574,7 +574,7 @@ pub(crate) fn call_fake_folder(
     if !root_folder {
         return make_file_error(heap, types, result_ty, &args[1], FileProblem::not_found());
     }
-    if matches!(op, HostOpId::FilesStatRaw | HostOpId::ReadfilesStatRaw) {
+    if matches!(op, HostOpId::FilesStat | HostOpId::ReadfilesStat) {
         if let Some(value) = existing_val {
             return make_stat(heap, types, result_ty, "file", value.len() as i64, 0);
         }

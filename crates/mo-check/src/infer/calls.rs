@@ -6,6 +6,8 @@ use mo_syntax::{NodeId, SyntaxKind, TokenKind};
 use crate::checked::{CheckedOr, ServiceReply};
 use crate::ids::{CheckedServiceId, DataSigId, SymRef, TypeId};
 use crate::signatures::{json_type, resolve_expression_type_in};
+use mo_def::stdlib_types::{StdlibFieldType, StdlibTypeId};
+
 use crate::types::{BuiltinCase, SourceTypeKind, TypeOwner, builtin_case_by_type};
 
 use super::{
@@ -46,7 +48,7 @@ impl<'a> InferState<'a> {
 
     pub(crate) fn builtin_field(&self, data: &BuiltinCase, arg: NodeId) -> Option<u32> {
         let node = self.node(arg);
-        if data.fields[0].is_none() {
+        if data.is_unnamed() {
             return if node.kind == SyntaxKind::NamedArg {
                 None
             } else {
@@ -66,6 +68,63 @@ impl<'a> InferState<'a> {
         None
     }
 
+    fn stdlib_field_term(&mut self, ft: StdlibFieldType) -> Option<TermId> {
+        match ft {
+            StdlibFieldType::Bool => self.native("Bool", 0),
+            StdlibFieldType::Int => self.native("Int", 0),
+            StdlibFieldType::Char => self.native("Char", 0),
+            StdlibFieldType::Text => self.native("Text", 0),
+            StdlibFieldType::Bytes => self.native("Bytes", 0),
+            StdlibFieldType::Time => self.native("Time", 0),
+            StdlibFieldType::NetworkError => self.native("NetworkError", 0),
+            StdlibFieldType::OptionInt => {
+                let opt = self.native("Option", 1)?;
+                let int_t = self.native("Int", 0)?;
+                if let Some(args) = self.terms[opt.index()].arguments.as_mut() {
+                    args[0] = int_t;
+                }
+                Some(opt)
+            }
+            StdlibFieldType::ListText => {
+                let list = self.native("List", 1)?;
+                let txt = self.native("Text", 0)?;
+                if let Some(args) = self.terms[list.index()].arguments.as_mut() {
+                    args[0] = txt;
+                }
+                Some(list)
+            }
+            StdlibFieldType::ListTextPair => {
+                let txt1 = self.native("Text", 0)?;
+                let txt2 = self.native("Text", 0)?;
+                let pair = self.make_type(crate::infer::TermShape {
+                    kind: SourceTypeKind::Tuple,
+                    name: "()".to_string(),
+                    module: None,
+                    owner: TypeOwner::None,
+                    arity: 2,
+                })?;
+                if let Some(args) = self.terms[pair.index()].arguments.as_mut() {
+                    args[0] = txt1;
+                    args[1] = txt2;
+                }
+                let list = self.native("List", 1)?;
+                if let Some(args) = self.terms[list.index()].arguments.as_mut() {
+                    args[0] = pair;
+                }
+                Some(list)
+            }
+            StdlibFieldType::Stdlib(id) => self.native(id.spec().full_name, 0),
+            StdlibFieldType::ListStdlib(id) => {
+                let list = self.native("List", 1)?;
+                let elem = self.native(id.spec().full_name, 0)?;
+                if let Some(args) = self.terms[list.index()].arguments.as_mut() {
+                    args[0] = elem;
+                }
+                Some(list)
+            }
+        }
+    }
+
     pub(crate) fn builtin_part(
         &mut self,
         data: &BuiltinCase,
@@ -73,6 +132,11 @@ impl<'a> InferState<'a> {
         index: u32,
     ) -> Option<TermId> {
         debug_assert!(index < data.count);
+        if let Some(spec) = StdlibTypeId::by_full_name(data.ty) {
+            let case_idx = (data.key - data.first_key) as usize;
+            let ft = spec.cases[case_idx].fields[index as usize].ty;
+            return self.stdlib_field_term(ft);
+        }
         if data.ty == "Process.SpawnOptions" {
             return self.native("Int", 0);
         }
@@ -127,7 +191,7 @@ impl<'a> InferState<'a> {
             }
             return Some(list);
         }
-        if data.fields[0].is_none() {
+        if data.is_unnamed() {
             return self.argument(ty, data.parameter as usize);
         }
         let field_ty_name = if index == 0 {
@@ -157,7 +221,7 @@ impl<'a> InferState<'a> {
         let arg_count = arg_children.len() as u32;
         let args_span = args.map_or(self.span, |a| self.node(a).span);
         if arg_count < data.count {
-            let mut provided = [false; 2];
+            let mut provided = vec![false; data.count as usize];
             for ch in &arg_children {
                 if let Some(arg_nid) = *ch
                     && let Some(idx) = self.builtin_field(data, arg_nid)
@@ -188,7 +252,7 @@ impl<'a> InferState<'a> {
             );
             return InferValue::none();
         }
-        let mut seen = [false; 2];
+        let mut seen = vec![false; data.count as usize];
         let mut out = self.graph(
             InferValue {
                 ty: Some(ty),
@@ -761,10 +825,9 @@ impl<'a> InferState<'a> {
 
         let nbytes = self.node_text(name);
         if !ty_var && ty_kind == SourceTypeKind::Named && ty_module.is_none() {
-            if matches!(
-                ty_name.as_str(),
-                "Entry" | "Sqlite.Rows" | "Process.SpawnOptions"
-            ) && let Some(data) = builtin_case_by_type(&ty_name)
+            if let Some(data) = builtin_case_by_type(&ty_name)
+                && data.cases == 1
+                && !data.is_unnamed()
                 && let Some(index) = data
                     .fields
                     .iter()
@@ -1090,26 +1153,12 @@ impl<'a> InferState<'a> {
     }
 
     pub(crate) fn allows_empty_dot_parens(&self, resolved: &InferValue) -> bool {
-        if let Some(sym_ref) = resolved.symbol {
-            let sym = self.interfaces.symbol(sym_ref);
-            let scope = self.interfaces.scope(sym.module);
-            if scope.library
-                && matches!(
-                    (scope.name.as_deref(), sym.name.as_str()),
-                    (Some("Network"), "recorded_calls")
-                        | (Some("Sqlite"), "stats" | "reset_stats")
-                        | (Some("Command"), "kill")
-                )
-            {
-                return true;
-            }
-        }
         let Some(gid) = resolved.graph else {
             return false;
         };
         matches!(
             self.emitted[gid.index()].native.as_deref(),
-            Some("Sqlite.stats" | "Sqlite.reset_stats" | "Command.kill")
+            Some("Network.recorded_calls" | "Sqlite.stats" | "Sqlite.reset_stats" | "Command.kill")
         )
     }
 

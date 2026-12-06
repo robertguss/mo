@@ -8,6 +8,13 @@ enum NdjsonError
 end
 
 fn parse(text: Text) : Result(List(Json), NdjsonError)
+  promise "any parsed NDJSON stream encodes and parses back identically"
+    case result
+      Error(_): true
+      Ok(values): parse(encode(values)) == Ok(values)
+    end
+  end
+
   var out = []
   var line = 0
   for row in text.lines
@@ -46,6 +53,14 @@ end
 
 struct Record
   id: Int
+end
+
+fn encode_text_lines(items: List(Text)) : Text
+  promise "decode_as recovers every Text list encoded by encode_from"
+    decode_as[Text](result) == Ok(items)
+  end
+
+  encode_from(items)
 end
 
 test "each JSON error retains its 1-based input line"

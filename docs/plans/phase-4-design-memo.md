@@ -48,9 +48,9 @@ flowchart TD
 
 ### Milestone `4.1` — Audit All `lib/` Bricks & Eliminate All `*_raw` Seams `[GATE]`
 
-#### Mechanism: Module-Scoped Typed Construction Across `mo-prim` & `mo-host`
-- Extend `crates/mo-check`, `crates/mo-lower`, `crates/mo-codegen`, `crates/mo-bytecode`, `crates/mo-prim`, and `crates/mo-host` so primitives and hostops resolve and construct **module-scoped** stdlib `enum` / `struct` types via the bytecode `TypeTable` (with compile-time verification in `mo-bytecode/src/verify.rs` matching exact variant/field layout — zero silent tag mismatch possible!).
-- Zero global prelude pollution: types remain scoped to their owning module (`Crypto.CryptoError`, `Compress.CompressError`, `Command.CommandError`, `Regex.RegexError`, `Files.FileInfo`, `Sqlite.ExecuteResult`, `Sqlite.Stats`, `Tz.Offset`, `Tz.LocalResolution`, `Network.ScriptedReply`, `Network.RecordedCall`, `Connection.WsFrame`).
+#### Mechanism: Module-Scoped Built-In Types Across `mo-check`, `mo-core`, `formal/MoCore`, `mo-bytecode`, `mo-prim` & `mo-host`
+- Follow the proven Phase 2 (`Process.*`) and Phase 3 (`HttpServer.*`) module-scoped built-in type pattern across `crates/mo-check`, `crates/mo-lower`, `crates/mo-core`, `formal/MoCore`, `crates/mo-codegen`, `crates/mo-bytecode`, `crates/mo-prim`, and `crates/mo-host` so every `prims.def` and `hostops.def` signature stays closed under Lean `MoCore/Check.lean` (`Program.types = ()`), verified for exact variant/field layout by `mo-bytecode/src/verify.rs`, and constructed directly via the bytecode `TypeTable`.
+- Support both qualified access (`Crypto.CryptoError`, `Files.FileStat`) and selective imports / owning-module unqualified references (`use Crypto{CryptoError}`) in `mo-check` so existing stdlib callers remain source-compatible without global prelude pollution.
 
 #### Exact Replacement Map (44 `*_raw` -> 0 `*_raw`)
 
@@ -58,14 +58,14 @@ flowchart TD
 | --- | --- | --- | --- |
 | `prims.def` (8) | `Crypto` | `seal_raw`, `open_raw`, `hash_password_raw`, `verify_signature_raw`, `ed25519_public_key_raw`, `ed25519_sign_raw`, `p256_public_key_raw`, `p256_sign_raw` | `seal`, `open`, `hash_password`, `verify_signature`, `ed25519_public_key`, `ed25519_sign`, `p256_public_key`, `p256_sign` returning `Result(..., Crypto.CryptoError)` |
 | `prims.def` (6) | `Compress` | `gzip_raw`, `gunzip_raw`, `deflate_raw`, `inflate_raw`, `zstd_compress_raw`, `zstd_decompress_raw` | `gzip`, `gunzip`, `deflate`, `inflate`, `zstd_compress`, `zstd_decompress` returning `Result(Bytes, Compress.CompressError)` |
-| `prims.def` (4) | `Regex` | `validate_raw`, `captures_raw`, `replace_raw`, `split_raw` | `compile`, `captures`, `replace`, `split` returning typed `Regex.RegexError` & `Regex.Match` |
-| `prims.def` (2) | `Json` | `parse_raw`, `quote_raw` | `parse` returning `Result(Json, Json.JsonError)` directly; `escape_text` returning `Text` |
-| `prims.def` (2) | `Tz` | `offset_raw`, `resolve_local_raw` | `offset` (`Option(Tz.Offset)`), `resolve_local` (`Option(Tz.LocalResolution)`) |
-| `hostops.def` (12) | `Command` | `run_raw`, `run_stdin_raw`, `spawn_raw`, `spawn_stdin_raw`, `kill_raw`, `wait_raw`, `poll_output_raw`, `with_env_raw`, `allow_workspace_paths_raw`, `allow_read_path_raw`, `write_stdin_raw`, `close_stdin_raw` | Unified `run`, `spawn`, `kill`, `wait`, `poll_output`, `with_env`, `allow_workspace_paths`, `allow_read_path`, `write_stdin`, `close_stdin` returning `Result(..., Command.CommandError)` and typed `Command.Output` / `Command.PollOutput` (collapsing redundant `*_stdin` variants via `stdin: Bytes`) |
-| `hostops.def` (3) | `Sqlite` | `execute_raw`, `stats_raw`, `reset_stats_raw` | `execute` (`Result(Sqlite.ExecuteResult, SqliteError)`), `stats` (`Sqlite.Stats`), `reset_stats` |
-| `hostops.def` (3) | `Connection` | `websocket_key_raw`, `websocket_frame_raw`, `websocket_step_raw` | `ws_handshake_key` (`Connection.WsKey`), `ws_encode_frame`, `ws_decode_frame` (`Result(Option(Connection.WsFrame), Connection.WsError)`) |
-| `hostops.def` (2) | `Files` / `ReadFiles` | `Files.stat_raw`, `ReadFiles.stat_raw` | `Files.stat`, `ReadFiles.stat` returning `Result(Files.FileInfo, FileError)` |
-| `hostops.def` (2) | `Network` | `fake_scripted_raw`, `recorded_calls_raw` | `Network.fake_scripted` (`List(Network.ScriptedReply)`), `Network.recorded_calls` (`List(Network.RecordedCall)`) |
+| `prims.def` (4) | `Regex` | `validate_raw`, `captures_raw`, `replace_raw`, `split_raw` | `validate` (`Result(Unit, Regex.RegexError)`), `captures` (`List(List(Option(Regex.Match)))`), `replace` (`Result(Text, Regex.RegexError)`), `split` (`List(Text)`) with `Regex.RegexError` (`InvalidPattern`, `PatternTooLarge`, `OutputTooLarge`) and `Regex.Match` |
+| `prims.def` (2) | `Json` | `parse_raw`, `quote_raw` | `tokenize` returning `Result(List(Json.Token), Json.JsonError)` (non-colliding `TokenNull`/`TokenBool`/`TokenNumber`/`TokenString`/`TokenArray`/`TokenObject` preserving `lib/json.mo`'s `enum Json` and `abilities.rs`); `escape_text` returning `Text` |
+| `prims.def` (2) | `Tz` | `offset_raw`, `resolve_local_raw` | `at_zone` (`Option(Tz.ZonedTime)`), `resolve_local_zone` (`Option(Tz.LocalResolution)`) preserving existing `Tz.ZonedTime` and `Tz.LocalResolution` |
+| `hostops.def` (12) | `Command` | `run_raw`, `run_stdin_raw`, `spawn_raw`, `spawn_stdin_raw`, `kill_raw`, `wait_raw`, `poll_output_raw`, `with_env_raw`, `allow_workspace_paths_raw`, `allow_read_path_raw`, `write_stdin_raw`, `close_stdin_raw` | Unified `run_exec` / `spawn_exec` (taking `Option(Bytes)` stdin, collapsing `*_stdin` hostops while preserving `Command.run`/`spawn`/`run_spec`/`spawn_spec`), `kill`, `wait`, `poll_output`, `with_env`, `allow_workspace_paths`, `allow_read_path`, `write_stdin`, `close_stdin` returning `Result(..., Command.CommandError)` and existing `Command.Output` / `Command.Chunk` |
+| `hostops.def` (3) | `Sqlite` | `execute_raw`, `stats_raw`, `reset_stats_raw` | `execute` (`Result(Sqlite.ExecResult, SqliteError)`), `stats` (`Sqlite.QueryStats`), `reset_stats` |
+| `hostops.def` (3) | `Connection` | `websocket_key_raw`, `websocket_frame_raw`, `websocket_step_raw` | `ws_handshake_key` (`Connection.WsKey`), `ws_encode_frame` (`Result(Bytes, Connection.WsError)`), `ws_decode_frame` (`Option(Connection.WsFrame)`) |
+| `hostops.def` (2) | `Files` / `ReadFiles` | `Files.stat_raw`, `ReadFiles.stat_raw` | `Files.stat`, `ReadFiles.stat` returning `Result(Files.FileStat, FileError)` |
+| `hostops.def` (2) | `Network` | `fake_scripted_raw`, `recorded_calls_raw` | `Network.fake_scripted_exchanges` (`List(Network.ScriptedExchange)` with `Network.ScriptedReply`: `ReplyBytes`/`ReplyFail`/`ReplyTruncateAfter`), `Network.recorded_calls` (`List(Network.RecordedCall)`) |
 
 #### Tiger Style Brick Audit Bar Across All `lib/*.mo`
 - **Codec & parser Bricks** (`Json`, `Csv`, `Toml`, `Url`, `Base64`, `Ndjson`, `Compress`, `Uuid`, `Date`, `Time`, `Tz`, `Regex`): add round-trip `promise`s + negative-space boundary/malformed corpus seeds in `fuzz/corpus/` replayed by `crates/mo-cli/tests/corpus_replay.rs`.
@@ -120,7 +120,7 @@ flowchart TD
   - Change `LoadedPackage.allow` from `Option<Vec<String>>` (where `None` bypassed checks!) to explicit `Vec<String>` for all dependencies (`pkg_idx > 0`), defaulting to `[]` (pure computation only) whenever `allow` is omitted in `mo.toml`.
   - Compute transitive effective ceilings during graph loading: `effective(child) = effective(parent) ∩ declared(child)`. If a package is reached via multiple dependency paths, take the intersection across paths unless explicitly granted by the root `mo.toml`.
 - **Bytecode verifier defense-in-depth (`crates/mo-bytecode/src/{lib,verify}.rs`, `crates/mo-codegen/`):**
-  - Add `capability_mask: u32` to `ModuleDef` (bit per `Capability`; `u32::MAX` for root/stdlib modules; exact effective ceiling bitmask for dependency modules) and bump the bytecode format version cleanly.
+  - Add `capability_mask: u64` to `ModuleDef` (bit per `Capability`; `u64::MAX` for root/stdlib modules; exact effective ceiling bitmask for dependency modules) and bump `BYTECODE_MINOR` (`4 -> 5`).
   - `mo-bytecode/src/verify.rs` checks every function in every module: parameter types, capture types, register types, and every `HostCall` target must be permitted by `modules[fn.module].capability_mask`.
 - **`mo diff` widening alarms (`crates/mo-upgrade`):**
   - Record per-dependency effective capability ceilings in `mo diff` snapshots.

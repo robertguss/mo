@@ -20,20 +20,6 @@ fn walk(files: Files, folder: Text) : Result(List(Entry), FileError)
   files.read_only.walk(folder)
 end
 
-struct FileStat
-  kind: Text
-  size: Int
-  mtime: Time
-end
-
-fn stat(files: Files, path: Text) : Result(FileStat, FileError)
-  files.stat_raw(path).map(stat_value)
-end
-
-fn stat_value(raw: (Text, Int, Time)) : FileStat
-  FileStat(kind: raw.0, size: raw.1, mtime: raw.2)
-end
-
 fn copy(files: Files, from: Text, to: Text) : Result(Unit, FileError)
   input = try files.read_only.open(from)
   scratch = try files.temp_folder("mo-copy")

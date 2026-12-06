@@ -8,34 +8,23 @@ enum FakeReply
   TruncateAfter(bytes: Int)
 end
 
-struct RecordedCall
-  method: Text
-  url: Text
-  headers: List((Text, Text))
-  body: Bytes
-end
-
 fn format_response(response: Http.Response) : Bytes
   lines = response.headers.map(fn(h) "#{h.0}: #{h.1}\r\n" end)
   Bytes.join(["HTTP/1.1 #{response.status} \r\n#{lines.join("")}\r\n".bytes, response.body])
 end
 
-fn encode_reply(reply: FakeReply) : (Int, Int, Bytes, NetworkError)
+fn encode_reply(reply: FakeReply) : ScriptedReply
   case reply
-    Respond(response: res): (0, 0, format_response(res), Network.TimedOut)
-    Fail(error: err): (1, 0, Bytes.empty, err)
-    TruncateAfter(bytes: count): (2, count, Bytes.empty, Network.TimedOut)
+    Respond(response: res): ReplyBytes(bytes: format_response(res))
+    Fail(error: err): ReplyFail(error: err)
+    TruncateAfter(bytes: count): ReplyTruncateAfter(bytes: count)
   end
 end
 
-fn encode_scripts(scripts: List((Text, Text, List(FakeReply)))) : List(
-  (Text, Text, List((Int, Int, Bytes, NetworkError)))
-)
-  scripts.map(fn(s) (s.0, s.1, s.2.map(fn(r) encode_reply(r) end)) end)
-end
-
-fn decode_recorded_calls(raw: List((Text, Text, List((Text, Text)), Bytes))) : List(RecordedCall)
-  raw.map(fn(r) RecordedCall(method: r.0, url: r.1, headers: r.2, body: r.3) end)
+fn encode_scripts(scripts: List((Text, Text, List(FakeReply)))) : List(ScriptedExchange)
+  scripts.map(fn(s)
+    ScriptedExchange(method: s.0, url: s.1, replies: s.2.map(fn(r) encode_reply(r) end))
+  end)
 end
 
 fn fake_scripted(scripts: List((Text, Text, List(FakeReply)))) : Network
@@ -44,11 +33,6 @@ fn fake_scripted(scripts: List((Text, Text, List(FakeReply)))) : Network
   else
     stop "compiler-lowered Network.fake_scripted"
   end
-end
-
-fn recorded_calls(net: Network) : List(RecordedCall)
-  _ = net
-  stop "compiler-lowered Network.recorded_calls"
 end
 
 test "fake_scripted plays ordered replies, faults, truncations, and records calls"
