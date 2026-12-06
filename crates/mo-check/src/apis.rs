@@ -23,7 +23,7 @@ use crate::modules::ModuleInterfaces;
 use crate::signatures::{Signatures, resolve_service_type};
 use crate::types::SourceTypeKind;
 
-const API_CAP_ORDER: [&str; 10] = [
+const API_CAP_ORDER: [&str; 11] = [
     "Sqlite",
     "Network",
     "Clock",
@@ -34,6 +34,7 @@ const API_CAP_ORDER: [&str; 10] = [
     "Console",
     "Command",
     "SecureRandom",
+    "Processes",
 ];
 
 #[derive(Default)]

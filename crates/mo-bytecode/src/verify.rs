@@ -989,6 +989,9 @@ fn verify_instruction(
         }
         Opcode::MakeCase => {
             let t = file.types.get(a[1]);
+            if t.name.as_deref() == Some(mo_def::API_TEST_APP) && !fn_def.spec_code {
+                return Err(err("ApiTest.App construction outside spec code"));
+            }
             if t.kind != TypeKind::Choice {
                 return Err(err("make_case needs choice"));
             }
@@ -2396,6 +2399,218 @@ fn instruction_at(f: &FunctionDef, pc: u32) -> Result<(Opcode, &[u32], u32), Loa
     Ok((op, &f.code[pc as usize + 1..end as usize], end))
 }
 
+fn promise_subject_map(file: &BytecodeFile) -> std::collections::HashMap<usize, usize> {
+    let mut by_name = std::collections::HashMap::<(u32, &str), usize>::new();
+    for (i, f) in file.functions.iter().enumerate() {
+        if f.kind == FunctionKind::Function {
+            by_name.insert((f.module, file.function_name(i as u32)), i);
+        }
+    }
+    let mut out = std::collections::HashMap::new();
+    for (i, f) in file.functions.iter().enumerate() {
+        if f.kind == FunctionKind::Promise
+            && let Some((prefix, _)) = file.function_name(i as u32).rsplit_once(".promise.")
+            && let Some(&subj) = by_name.get(&(f.module, prefix))
+        {
+            out.insert(i, subj);
+        }
+    }
+    out
+}
+
+fn externally_callable_functions(file: &BytecodeFile) -> Result<Vec<bool>, LoadError> {
+    let n = file.functions.len();
+    let mut ext = vec![false; n];
+    for &idx in &file.init {
+        if let Some(slot) = ext.get_mut(idx as usize) {
+            *slot = true;
+        }
+    }
+    for svc in &file.services {
+        if let Some(slot) = ext.get_mut(svc.start as usize) {
+            *slot = true;
+        }
+        for tool in &svc.tools {
+            if let Some(slot) = ext.get_mut(tool.function as usize) {
+                *slot = true;
+            }
+        }
+        for timer in &svc.timers {
+            if let Some(slot) = ext.get_mut(timer.function as usize) {
+                *slot = true;
+            }
+        }
+    }
+    for c in &file.constants {
+        if let ConstantValue::Closure(callee) = c.value
+            && let Some(slot) = ext.get_mut(callee as usize)
+        {
+            *slot = true;
+        }
+    }
+    for (i, f) in file.functions.iter().enumerate() {
+        if matches!(f.kind, FunctionKind::Test | FunctionKind::Example) {
+            ext[i] = true;
+        }
+        let name = file.function_name(i as u32);
+        if (f.module == 0 && name == "main")
+            || name.ends_with(".%api.wire")
+            || name.ends_with(".%api.job")
+        {
+            ext[i] = true;
+        }
+        let mut pc = 0;
+        while (pc as usize) < f.code.len() {
+            let (op, a, end) = instruction_at(f, pc)?;
+            if op == Opcode::MakeClosure
+                && let Some(slot) = ext.get_mut(a[1] as usize)
+            {
+                *slot = true;
+            }
+            pc = end;
+        }
+    }
+    Ok(ext)
+}
+
+fn mark_fn_regs(file: &BytecodeFile, f: &FunctionDef, regs: &[u32], stored: &mut [bool]) {
+    for &r in regs {
+        if file.types.get(f.register_types[r as usize]).kind == TypeKind::Function {
+            stored[r as usize] = true;
+        }
+    }
+}
+
+fn scan_closure_storage_in_fn(
+    file: &BytecodeFile,
+    i: usize,
+    f: &FunctionDef,
+    reg_stored: &mut [bool],
+    copy_edges: &mut Vec<(usize, u32, usize, u32)>,
+    closures: &mut Vec<(usize, u32, usize)>,
+    has_make_closure: &mut [bool],
+) -> Result<(), LoadError> {
+    let is_fn = |r: u32| file.types.get(f.register_types[r as usize]).kind == TypeKind::Function;
+    let mut pc = 0;
+    while (pc as usize) < f.code.len() {
+        let (op, a, end) = instruction_at(f, pc)?;
+        match op {
+            Opcode::Move | Opcode::Dup if is_fn(a[0]) && is_fn(a[1]) => {
+                copy_edges.push((i, a[0], i, a[1]));
+            }
+            Opcode::Call | Opcode::TailCall => {
+                let pos = usize::from(op == Opcode::Call);
+                for (slot, &arg) in a[pos + 1..].iter().enumerate() {
+                    if is_fn(arg) {
+                        copy_edges.push((a[pos] as usize, slot as u32, i, arg));
+                    }
+                }
+            }
+            Opcode::MakeClosure => {
+                let callee = a[1] as usize;
+                if callee < has_make_closure.len() {
+                    has_make_closure[callee] = true;
+                    closures.push((i, a[0], callee));
+                }
+                for &cap in &a[2..] {
+                    if is_fn(cap) {
+                        copy_edges.push((i, a[0], i, cap));
+                    }
+                }
+            }
+            Opcode::CallClosure => mark_fn_regs(file, f, &a[2..], reg_stored),
+            Opcode::TailCallClosure => mark_fn_regs(file, f, &a[1..], reg_stored),
+            Opcode::Drop => {}
+            Opcode::Prim if PrimId::from_u32(a[1]) == Some(PrimId::TextStructural) => {}
+            Opcode::Host
+                if matches!(
+                    HostOpId::from_u32(a[1]),
+                    Some(HostOpId::ProcessesSpawn | HostOpId::ProcessesSpawnLinked)
+                ) => {}
+            Opcode::Ret => mark_fn_regs(file, f, &a[..1], reg_stored),
+            Opcode::SetGlobal => mark_fn_regs(file, f, &a[1..2], reg_stored),
+            Opcode::Construct => mark_fn_regs(file, f, &a[2..], reg_stored),
+            Opcode::Reuse | Opcode::MakeCase | Opcode::Prim => {
+                mark_fn_regs(file, f, &a[3..], reg_stored);
+            }
+            Opcode::SetField => mark_fn_regs(file, f, &a[3..4], reg_stored),
+            _ => {}
+        }
+        pc = end;
+    }
+    Ok(())
+}
+
+fn stored_closure_captures(
+    file: &BytecodeFile,
+) -> Result<std::collections::HashMap<u32, Vec<u32>>, LoadError> {
+    let n = file.functions.len();
+    let mut reg_stored: Vec<Vec<bool>> = file
+        .functions
+        .iter()
+        .map(|f| vec![false; f.register_types.len()])
+        .collect();
+    let mut copy_edges = Vec::new();
+    let mut closures = Vec::new();
+    let mut has_make_closure = vec![false; n];
+
+    for (i, f) in file.functions.iter().enumerate() {
+        scan_closure_storage_in_fn(
+            file,
+            i,
+            f,
+            &mut reg_stored[i],
+            &mut copy_edges,
+            &mut closures,
+            &mut has_make_closure,
+        )?;
+    }
+
+    loop {
+        let mut changed = false;
+        for &(dst_f, dst_r, src_f, src_r) in &copy_edges {
+            if reg_stored
+                .get(dst_f)
+                .and_then(|v| v.get(dst_r as usize))
+                .copied()
+                .unwrap_or(false)
+                && !reg_stored[src_f][src_r as usize]
+            {
+                reg_stored[src_f][src_r as usize] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut captures = std::collections::HashMap::<u32, Vec<u32>>::new();
+    for (i, dst, callee) in closures {
+        if reg_stored[i][dst as usize] {
+            let fn_ty = file.functions[i].register_types[dst as usize];
+            captures
+                .entry(fn_ty)
+                .or_default()
+                .extend(&file.functions[callee].capture_types);
+        }
+    }
+    for layout in &file.types.layouts {
+        if layout.kind == LayoutKind::Closure
+            && !has_make_closure
+                .get(layout.function as usize)
+                .copied()
+                .unwrap_or(false)
+        {
+            captures
+                .entry(layout.ty)
+                .or_default()
+                .extend(&layout.fields);
+        }
+    }
+    Ok(captures)
+}
+
 fn worker_capture_types(
     file: &BytecodeFile,
     mut pending: Vec<RegisterUse>,
@@ -2436,6 +2651,18 @@ fn worker_capture_types(
             pc = end;
         }
     }
+    for (promise_fn, subj_fn) in promise_subject_map(file) {
+        let subj_params = file.functions[subj_fn].parameters.len();
+        for slot in 0..subj_params as u32 {
+            if let Some(sites) = incoming.get(&(subj_fn, slot)).cloned() {
+                incoming
+                    .entry((promise_fn, slot))
+                    .or_default()
+                    .extend(sites);
+            }
+        }
+    }
+    let ext = externally_callable_functions(file)?;
     let mut seen = HashSet::new();
     let mut stored = Vec::new();
     while let Some(site @ (i, pc, r)) = pending.pop() {
@@ -2444,10 +2671,14 @@ fn worker_capture_types(
         }
         let f = &file.functions[i];
         if pc == 0 && (r as usize) < f.parameters.len() {
-            if let Some(args) = incoming.get(&(i, r)) {
-                pending.extend(args);
-            } else {
-                stored.push(f.register_types[r as usize]);
+            let args = incoming.get(&(i, r));
+            if let Some(sites) = args {
+                pending.extend(sites);
+            }
+            let param_ty = f.register_types[r as usize];
+            let is_env = file.types.get(param_ty).kind == TypeKind::Env;
+            if args.is_none() || (ext[i] && !is_env) {
+                stored.push(param_ty);
             }
         }
         for &prev in predecessors.get(&(i, pc)).into_iter().flatten() {
@@ -2490,15 +2721,7 @@ fn verify_spawn_captures(file: &BytecodeFile, workers: Vec<RegisterUse>) -> Resu
         return Ok(());
     }
     let mut pending = worker_capture_types(file, workers)?;
-    let mut captures = std::collections::HashMap::<u32, Vec<u32>>::new();
-    for layout in &file.types.layouts {
-        if layout.kind == LayoutKind::Closure {
-            captures
-                .entry(layout.ty)
-                .or_default()
-                .extend(&layout.fields);
-        }
-    }
+    let mut captures = stored_closure_captures(file)?;
     let mut seen = vec![false; file.types.items.len()];
     while let Some(id) = pending.pop() {
         if std::mem::replace(&mut seen[id as usize], true) {

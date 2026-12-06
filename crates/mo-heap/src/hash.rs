@@ -150,7 +150,9 @@ pub fn value_hash(types: &TypeTable, key: [u64; 2], ty: u32, value: &Value) -> O
     while let Some(f) = stack.last_mut() {
         let kind = types.get(f.ty).kind;
         if !f.entered {
-            if matches!(kind, TypeKind::Float | TypeKind::Function | TypeKind::Env) {
+            if (types.abilities(f.ty) & ABILITY_HASH) == 0
+                || matches!(kind, TypeKind::Float | TypeKind::Function | TypeKind::Env)
+            {
                 return None;
             }
             let cache_ref = match (&f.value, kind) {

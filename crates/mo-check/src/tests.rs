@@ -3043,3 +3043,57 @@ end
     assert!(diags.has_any());
     assert_eq!(diags.items()[0].code, ErrorCode::ConditionType);
 }
+
+#[test]
+fn generic_and_higher_order_promises_enforce_spawn_and_message_confinement() {
+    let bad_generic_spec = r#"module Main
+use Process
+fn passthrough[T](x: T) : T
+  promise "spawns T and opens Mailbox(T)"
+    (Processes.open_mailbox[T](Processes.simulated(1), 1) is Ok(_)) and
+    (Process.spawn[Unit](Processes.simulated(1), fn(inbox)
+      _ = x
+      inbox.close
+    end) is Ok(_))
+  end
+  x
+end
+test "rejects Mailbox(Int) through generic promise"
+  procs = Processes.simulated(1)
+  (_, mb) = Processes.open_mailbox[Int](procs, 1) or stop "open"
+  mb2 = passthrough(mb)
+  mb2.close
+end
+"#;
+    let (_, diags) = check_inline_program(bad_generic_spec, true);
+    assert!(diags.has_any());
+    assert!(
+        diags
+            .items()
+            .iter()
+            .any(|d| d.code == ErrorCode::CapabilityCapture)
+    );
+
+    let bad_promise_escape = r#"module Main
+use Process
+fn run_local(procs: Processes, w: fn(Mailbox(Unit)) : Unit) : Int
+  promise "spawns w"
+    Process.spawn[Unit](procs, w) is Ok(_)
+  end
+  (_, mb) = Processes.open_mailbox[Unit](procs, 1) or stop "open"
+  w(mb)
+  0
+end
+test "rejects single-owner capture when promise spawns parameter"
+  procs = Processes.simulated(1)
+  rng = Random.seeded(1)
+  _ = run_local(procs, fn(inbox)
+    _ = rng.int(1, 6)
+    inbox.close
+  end)
+end
+"#;
+    let (_, diags2) = check_inline_program(bad_promise_escape, true);
+    assert!(diags2.has_any());
+    assert_eq!(diags2.items()[0].code, ErrorCode::CapabilityCapture);
+}

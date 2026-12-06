@@ -2296,7 +2296,7 @@ impl<'a> InferState<'a> {
             o
         };
 
-        const ALLOWED_CAPS: [&str; 10] = [
+        const ALLOWED_CAPS: [&str; 11] = [
             "Sqlite",
             "Network",
             "Clock",
@@ -2307,6 +2307,7 @@ impl<'a> InferState<'a> {
             "Console",
             "Command",
             "SecureRandom",
+            "Processes",
         ];
         let mut seen_caps = 0u32;
         let mut seen_actors = 0u32;

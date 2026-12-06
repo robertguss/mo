@@ -2687,6 +2687,13 @@ fn default_fake_cap(p: &mut Lowering<'_>, cap_name: &str) -> LowerResult<ExprId>
                 vec![z],
             )
         }
+        "Processes" => {
+            let z = p.expr_int(0)?;
+            p.expr_prim(
+                Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ProcessesSimulated)),
+                vec![z],
+            )
+        }
         "Clock" => {
             p.charge_alloc(1, 40, 8)?;
             let digits = p.copy_text("1767225600000000")?;

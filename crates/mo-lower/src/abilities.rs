@@ -846,6 +846,15 @@ fn derive_text(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<()> {
                         Ty::Data(_) => Some(ctor.fields.iter().map(|f| f.name.clone()).collect()),
                         Ty::Entry => Some(vec!["name".to_string(), "kind".to_string()]),
                         Ty::SqliteRows => Some(vec!["columns".to_string(), "rows".to_string()]),
+                        Ty::SpawnOptions => Some(vec![
+                            "mailbox_capacity".to_string(),
+                            "max_heap_bytes".to_string(),
+                        ]),
+                        Ty::ExitReason => Some(if i == 1 {
+                            vec!["reason".to_string()]
+                        } else {
+                            Vec::new()
+                        }),
                         Ty::SqliteError => {
                             let label = match i {
                                 0 => "path",
@@ -1023,7 +1032,10 @@ fn is_json_struct(p: &Lowering<'_>, d: &DerivedEntry) -> bool {
             .as_source()
             .is_some_and(|s| p.program.interfaces.symbol(s).decl_kind == SyntaxKind::Struct);
     }
-    matches!(p.core_ty(d.ty), Ty::Entry | Ty::SqliteRows)
+    matches!(
+        p.core_ty(d.ty),
+        Ty::Entry | Ty::SqliteRows | Ty::SpawnOptions
+    )
 }
 
 fn data_signature_for_ctor<'a>(
@@ -1120,6 +1132,14 @@ fn ctor_labels(
                     "rows"
                 }
             }
+            Ty::SpawnOptions => {
+                if j == 0 {
+                    "mailbox_capacity"
+                } else {
+                    "max_heap_bytes"
+                }
+            }
+            Ty::ExitReason => "reason",
             Ty::SqliteError => match ctor_idx {
                 0 => "path",
                 1 => "reason",

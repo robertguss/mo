@@ -26,13 +26,13 @@ def programs : List Program :=
 #guard
   let ts : List Ty := (tyAtoms.map Prod.snd) ++ (capTable.map fun (_, c) => Ty.cap c) ++
     [.tuple [], .list .float, .map .text .byte, .set .int, .data "T", .option .char,
-     .result .unit .fileError, .fn [.bytes, .range] .duration]
+     .result .unit .fileError, .fn [.bytes, .range] .duration,
+     .pid .int, .mailbox .text, .inboxItem .int]
   ts.all fun t =>
     match parseDocument (document (tyOut t)) >>= tyIn with
     | .ok u => t == u && document (tyOut t) == document (tyOut u)
     | _ => false
 
--- Every primitive, including ones none of the samples uses.
 def primitives : List Prim :=
   (intOps.map fun (_, o) => .int o) ++ (bigOps.map fun (_, o) => .big o) ++
   (byteOps.map fun (_, o) => .byte o) ++ (decOps.map fun (_, o) => .dec o) ++
@@ -49,6 +49,10 @@ def primitives : List Prim :=
   ([ListOp.lit 3, .size, .isEmpty, .get, .first, .last, .append, .prepend, .concat, .reverse,
     .take, .drop, .set, .removeAt, .uncons, .enumerate, .contains, .unique, .zip .char].map fun o => .list .byte o) ++
   (ioOps.map fun (_, o) => .io o) ++
+  ([IoOp.processesSpawn .int, .processesSpawnLinked .text, .processesOpenMailbox .int,
+    .processesMonitor .text, .pidSend .int, .pidSendWait .int, .pidAlive .int, .pidId .int,
+    .mailboxReceive .text, .mailboxReceiveSignal .text, .mailboxTrapExits .text,
+    .mailboxLen .text, .mailboxClose .text].map Prim.io) ++
   ([false, true].flatMap fun ro => [Prim.io (.readText ro), .io (.readBytes ro), .io (.list ro),
     .io (.entries ro), .io (.«exists» ro), .io (.within ro)]) ++
   [.not, .eq (.tuple [.int, .char]), .map .int .text (.lit 2),

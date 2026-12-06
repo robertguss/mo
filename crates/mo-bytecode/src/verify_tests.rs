@@ -2352,3 +2352,38 @@ fn simulated_processes_are_refused_in_production_bytecode() {
     );
     assert_reject(&b, "spec host in non-spec code");
 }
+
+#[test]
+fn app_make_case_outside_spec_is_rejected_and_scoped_closures_do_not_taint_spawn() {
+    let mut b = BcBuilder::new();
+    let unit = b.add_prim(TypeKind::Unit);
+    let int = b.add_prim(TypeKind::Int);
+    let zero_const = b.add_const(int, ConstantValue::Immediate64([0; 8]));
+    let (app, query) = app_type(&mut b, unit);
+    let send_ty = b.types[app as usize].cases[0].fields[0].ty;
+    let job_ty = b.types[app as usize].cases[0].fields[1].ty;
+    let mut forge = Vec::new();
+    emit(&mut forge, Opcode::MakeCase, 4, &[4, app, 0, 0, 1, 2, 3]);
+    emit(&mut forge, Opcode::Drop, 0, &[4]);
+    emit(&mut forge, Opcode::Const, 0, &[5, zero_const]);
+    emit(&mut forge, Opcode::Ret, 0, &[5]);
+    let forge_fn = b.add_fn(
+        "forge",
+        FunctionKind::Function,
+        false,
+        vec![
+            (send_ty, ParamOwnership::Owned),
+            (job_ty, ParamOwnership::Owned),
+            (query, ParamOwnership::Owned),
+            (query, ParamOwnership::Owned),
+        ],
+        int,
+        vec![],
+        vec![send_ty, job_ty, query, query, app, int],
+        forge,
+    );
+    assert_reject(&b, "ApiTest.App construction outside spec code");
+    b.functions[forge_fn as usize].kind = FunctionKind::Promise;
+    b.functions[forge_fn as usize].spec_code = true;
+    b.load_checked().unwrap();
+}
