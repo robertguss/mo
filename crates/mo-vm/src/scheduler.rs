@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fmt::Write as _;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -30,7 +31,10 @@ use crate::{
 static NEXT_SCHEDULER_ID: AtomicU64 = AtomicU64::new(1);
 
 const MAX_EXIT_HISTORY: usize = 8192;
+const MAX_SIM_TRACE_EVENTS: usize = 4096;
 const SIM_PREEMPT_TICK_US: u64 = 100;
+const SIM_JITTER_MIN_REDUCTIONS: u64 = 16;
+const SIM_JITTER_SPAN_REDUCTIONS: u64 = 241;
 const REAL_CANCEL_POLL_MS: u64 = 5;
 
 const SEND_ERR_FULL: u32 = 0;
@@ -56,6 +60,7 @@ const EXIT_TAG_STOPPED: u32 = 1;
 const EXIT_TAG_OOM: u32 = 2;
 const EXIT_TAG_WORK_LIMIT: u32 = 3;
 const EXIT_TAG_KILLED: u32 = 4;
+const EXIT_TAG_SIMULATED_CRASH: u32 = 5;
 
 const INBOX_TAG_MESSAGE: u32 = 0;
 const INBOX_TAG_DOWN: u32 = 1;
@@ -180,6 +185,7 @@ pub(crate) enum ExitReason {
     OutOfMemory,
     WorkLimit,
     Killed,
+    SimulatedCrash,
 }
 
 impl ExitReason {
@@ -190,6 +196,7 @@ impl ExitReason {
             Self::OutOfMemory => "out of memory".to_string(),
             Self::WorkLimit => "work limit".to_string(),
             Self::Killed => "killed".to_string(),
+            Self::SimulatedCrash => "simulated crash".to_string(),
         }
     }
 }
@@ -232,16 +239,118 @@ struct IoCompletion {
     done: BlockingIoDone,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimConfig {
+    pub seed: u64,
+    pub enable_jitter: bool,
+    pub enable_reorder: bool,
+    pub enable_timer_storms: bool,
+    pub duplicate_rate_pct: u8,
+    pub crash_rate_pct: u8,
+    pub crash_unsupervised: bool,
+    pub active_faults: Option<BTreeSet<usize>>,
+    pub record_trace: bool,
+    pub verify_invariants: bool,
+}
+
+impl SimConfig {
+    #[must_use]
+    pub fn basic(seed: u64) -> Self {
+        Self {
+            seed,
+            enable_jitter: false,
+            enable_reorder: false,
+            enable_timer_storms: false,
+            duplicate_rate_pct: 0,
+            crash_rate_pct: 0,
+            crash_unsupervised: false,
+            active_faults: None,
+            record_trace: false,
+            verify_invariants: false,
+        }
+    }
+
+    #[must_use]
+    pub fn vopr(seed: u64) -> Self {
+        Self {
+            seed,
+            enable_jitter: true,
+            enable_reorder: true,
+            enable_timer_storms: true,
+            duplicate_rate_pct: 0,
+            crash_rate_pct: 0,
+            crash_unsupervised: false,
+            active_faults: None,
+            record_trace: true,
+            verify_invariants: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimFaultEvent {
+    pub index: usize,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimTraceEvent {
+    pub tick_us: u64,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SimReport {
+    pub seed: u64,
+    pub trace: Vec<SimTraceEvent>,
+    pub faults: Vec<SimFaultEvent>,
+}
+
+impl SimReport {
+    #[must_use]
+    pub fn render_trace(&self) -> String {
+        let mut out = String::new();
+        let _ = writeln!(&mut out, "seed={}", self.seed);
+        for ev in &self.trace {
+            let _ = writeln!(&mut out, "t={}us {}", ev.tick_us, ev.detail);
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn short_trace(&self, max_events: usize) -> String {
+        let take = self.trace.len().min(max_events);
+        let start = self.trace.len().saturating_sub(take);
+        self.trace[start..]
+            .iter()
+            .map(|ev| format!("t={}us:{}", ev.tick_us, ev.detail))
+            .collect::<Vec<_>>()
+            .join(" -> ")
+    }
+}
+
 pub(crate) struct SimDriver {
+    config: SimConfig,
     rng_state: u64,
     virtual_now_us: u64,
+    next_fault_index: usize,
+    trace: Vec<SimTraceEvent>,
+    faults: Vec<SimFaultEvent>,
 }
 
 impl SimDriver {
     pub(crate) fn new(seed: u64) -> Self {
+        Self::with_config(SimConfig::basic(seed))
+    }
+
+    pub(crate) fn with_config(config: SimConfig) -> Self {
         Self {
-            rng_state: seed,
+            rng_state: config.seed,
+            config,
             virtual_now_us: 0,
+            next_fault_index: 0,
+            trace: Vec::new(),
+            faults: Vec::new(),
         }
     }
 
@@ -258,6 +367,44 @@ impl SimDriver {
             return 0;
         }
         (self.next_u64() % (len as u64)) as usize
+    }
+
+    fn try_inject_fault(&mut self, kind: impl FnOnce() -> String) -> Option<usize> {
+        let index = self.next_fault_index;
+        self.next_fault_index += 1;
+        let enabled = self
+            .config
+            .active_faults
+            .as_ref()
+            .is_none_or(|set| set.contains(&index));
+        if enabled {
+            if self.config.record_trace {
+                self.faults.push(SimFaultEvent {
+                    index,
+                    kind: kind(),
+                });
+            }
+            Some(index)
+        } else {
+            None
+        }
+    }
+
+    fn log(&mut self, detail: String) {
+        if self.config.record_trace && self.trace.len() < MAX_SIM_TRACE_EVENTS {
+            self.trace.push(SimTraceEvent {
+                tick_us: self.virtual_now_us,
+                detail,
+            });
+        }
+    }
+
+    fn into_report(self) -> SimReport {
+        SimReport {
+            seed: self.config.seed,
+            trace: self.trace,
+            faults: self.faults,
+        }
     }
 }
 
@@ -335,13 +482,30 @@ impl SchedulerDriver {
 }
 
 enum SignalKind {
-    Down { monitor_id: u64, reason: ExitReason },
-    Exit { from_pid: u64, reason: ExitReason },
+    Down {
+        monitor_id: u64,
+        target_pid: u64,
+        reason: ExitReason,
+    },
+    Exit {
+        from_pid: u64,
+        reason: ExitReason,
+    },
 }
 
 enum MailboxEntry {
-    Data { bytes: Vec<u8> },
+    Data { sender: u64, bytes: Vec<u8> },
     Signal(SignalKind),
+}
+
+impl MailboxEntry {
+    fn origin_pid(&self) -> u64 {
+        match self {
+            Self::Data { sender, .. } => *sender,
+            Self::Signal(SignalKind::Down { target_pid, .. }) => *target_pid,
+            Self::Signal(SignalKind::Exit { from_pid, .. }) => *from_pid,
+        }
+    }
 }
 
 struct SendWaiter {
@@ -370,7 +534,7 @@ struct MailboxSlot {
     closed: Rc<Cell<bool>>,
     send_waiters: VecDeque<SendWaiter>,
     recv_waiter: Option<RecvWaiter>,
-    attached_monitors: HashSet<u64>,
+    attached_monitors: BTreeSet<u64>,
 }
 
 struct MonitorEntry {
@@ -475,9 +639,9 @@ struct ProcessVm<'a> {
     state: ProcState,
     owned_mailboxes: Vec<u64>,
     trap_exits_mailbox: Option<u64>,
-    links: HashSet<u64>,
-    outgoing_monitors: HashSet<u64>,
-    incoming_monitors: HashSet<u64>,
+    links: BTreeSet<u64>,
+    outgoing_monitors: BTreeSet<u64>,
+    incoming_monitors: BTreeSet<u64>,
     stop_waiters: Vec<StopWaiter>,
     budget: Option<Rc<ChildBudget>>,
 }
@@ -493,6 +657,7 @@ struct Scheduler<'a, 'k, 'f> {
     observer: Option<&'a mut CallObserver>,
     total_steps: u64,
     driver: SchedulerDriver,
+    forced_sim: bool,
     procs: HashMap<u64, ProcessVm<'a>>,
     live_children: usize,
     ready_queue: VecDeque<u64>,
@@ -522,9 +687,12 @@ pub(crate) struct RunRootRequest<'a, 'k, 'f> {
     pub(crate) work_remaining: Option<u64>,
     pub(crate) keep_running: Option<&'k mut (dyn FnMut() -> bool + 'f)>,
     pub(crate) observer: Option<&'a mut CallObserver>,
+    pub(crate) sim_config: Option<SimConfig>,
 }
 
-pub(crate) fn run_root(req: RunRootRequest<'_, '_, '_>) -> (ControlledOutcome, u64) {
+pub(crate) fn run_root(
+    req: RunRootRequest<'_, '_, '_>,
+) -> (ControlledOutcome, u64, Option<SimReport>) {
     let RunRootRequest {
         image,
         root_heap,
@@ -535,6 +703,7 @@ pub(crate) fn run_root(req: RunRootRequest<'_, '_, '_>) -> (ControlledOutcome, u
         work_remaining,
         keep_running,
         observer,
+        sim_config,
     } = req;
     let scheduler_id = NEXT_SCHEDULER_ID.fetch_add(1, Ordering::Relaxed);
     let root_hash_key = root_heap.hash_key();
@@ -549,15 +718,20 @@ pub(crate) fn run_root(req: RunRootRequest<'_, '_, '_>) -> (ControlledOutcome, u
             state: ProcState::Runnable,
             owned_mailboxes: Vec::new(),
             trap_exits_mailbox: None,
-            links: HashSet::new(),
-            outgoing_monitors: HashSet::new(),
-            incoming_monitors: HashSet::new(),
+            links: BTreeSet::new(),
+            outgoing_monitors: BTreeSet::new(),
+            incoming_monitors: BTreeSet::new(),
             stop_waiters: Vec::new(),
             budget: None,
         },
     );
     let mut ready_queue = VecDeque::new();
     ready_queue.push_back(0);
+    let forced_sim = sim_config.is_some();
+    let driver = match sim_config {
+        Some(cfg) => SchedulerDriver::Simulated(SimDriver::with_config(cfg)),
+        None => SchedulerDriver::new_real(),
+    };
 
     let mut sched = Scheduler {
         scheduler_id,
@@ -569,7 +743,8 @@ pub(crate) fn run_root(req: RunRootRequest<'_, '_, '_>) -> (ControlledOutcome, u
         keep_running,
         observer,
         total_steps: 0,
-        driver: SchedulerDriver::new_real(),
+        driver,
+        forced_sim,
         procs,
         live_children: 0,
         ready_queue,
@@ -591,7 +766,12 @@ pub(crate) fn run_root(req: RunRootRequest<'_, '_, '_>) -> (ControlledOutcome, u
 
     let outcome = sched.run_loop();
     sched.shutdown_children();
-    (outcome, sched.total_steps)
+    let total_steps = sched.total_steps;
+    let report = match sched.driver {
+        SchedulerDriver::Simulated(sim) if sim.config.record_trace => Some(sim.into_report()),
+        _ => None,
+    };
+    (outcome, total_steps, report)
 }
 
 impl<'a> Scheduler<'a, '_, '_> {
@@ -612,6 +792,8 @@ impl<'a> Scheduler<'a, '_, '_> {
                     continue;
                 }
                 self.run_process_slice(pid);
+                self.drain_dropped_mailboxes();
+                self.maybe_verify_invariants();
                 continue;
             }
 
@@ -647,7 +829,8 @@ impl<'a> Scheduler<'a, '_, '_> {
     }
 
     fn shutdown_children(&mut self) {
-        let child_pids: Vec<u64> = self.procs.keys().copied().filter(|&pid| pid != 0).collect();
+        let mut child_pids: Vec<u64> = self.procs.keys().copied().filter(|&pid| pid != 0).collect();
+        child_pids.sort_unstable();
         for &pid in &child_pids {
             if let Some(proc) = self.procs.get(&pid)
                 && let ProcState::Waiting(WaitState::HostIo { cancel, .. }) = &proc.state
@@ -698,7 +881,21 @@ impl<'a> Scheduler<'a, '_, '_> {
         }
         if let SchedulerDriver::Simulated(sim) = &mut self.driver {
             let idx = sim.pick_index(self.ready_queue.len());
-            self.ready_queue.remove(idx)
+            let chosen_idx = if idx != 0 {
+                let target = self.ready_queue[idx];
+                if sim
+                    .try_inject_fault(|| format!("schedule(p{target})"))
+                    .is_some()
+                {
+                    sim.log(format!("sched p{target}"));
+                    idx
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            self.ready_queue.remove(chosen_idx)
         } else {
             self.ready_queue.pop_front()
         }
@@ -824,10 +1021,28 @@ impl<'a> Scheduler<'a, '_, '_> {
         }
 
         let is_concurrent = self.live_children > 0 || self.driver.is_simulated();
-        let reductions = if is_concurrent {
-            Some(MO_LIMIT_PROCESS_REDUCTIONS)
-        } else {
+        let reductions = if !is_concurrent {
             None
+        } else if let SchedulerDriver::Simulated(sim) = &mut self.driver {
+            if sim.config.enable_jitter && self.live_children > 0 {
+                let jitter =
+                    SIM_JITTER_MIN_REDUCTIONS + (sim.next_u64() % SIM_JITTER_SPAN_REDUCTIONS);
+                if sim
+                    .try_inject_fault(|| format!("jitter(p{pid},budget={jitter})"))
+                    .is_some()
+                {
+                    sim.log(format!("run p{pid} budget={jitter}"));
+                    Some(jitter)
+                } else {
+                    sim.log(format!("run p{pid} budget={MO_LIMIT_PROCESS_REDUCTIONS}"));
+                    Some(MO_LIMIT_PROCESS_REDUCTIONS)
+                }
+            } else {
+                sim.log(format!("run p{pid} budget={MO_LIMIT_PROCESS_REDUCTIONS}"));
+                Some(MO_LIMIT_PROCESS_REDUCTIONS)
+            }
+        } else {
+            Some(MO_LIMIT_PROCESS_REDUCTIONS)
         };
         let offload_io = self.live_children > 0 && !self.driver.is_simulated();
         let Some(mut proc) = self.procs.remove(&pid) else {
@@ -1061,6 +1276,7 @@ impl<'a> Scheduler<'a, '_, '_> {
         if bound == 0 {
             inner.scheduler_id.set(self.scheduler_id);
             if let Some(seed) = inner.simulated_seed
+                && !self.forced_sim
                 && !self.driver.is_simulated()
                 && self.live_children == 0
                 && self.mailboxes.is_empty()
@@ -1077,7 +1293,7 @@ impl<'a> Scheduler<'a, '_, '_> {
 
     fn op_simulated(&mut self, pid: u64, req: ProcessOpRequest) {
         let seed = req.args[0].as_int() as u64;
-        if self.live_children == 0 && self.mailboxes.is_empty() {
+        if !self.forced_sim && self.live_children == 0 && self.mailboxes.is_empty() {
             self.driver = SchedulerDriver::Simulated(SimDriver::new(seed));
         }
         let Some(proc) = self.procs.get_mut(&pid) else {
@@ -1248,7 +1464,7 @@ impl<'a> Scheduler<'a, '_, '_> {
                         closed,
                         send_waiters: VecDeque::new(),
                         recv_waiter: None,
-                        attached_monitors: HashSet::new(),
+                        attached_monitors: BTreeSet::new(),
                     },
                 );
                 if let Some(proc) = self.procs.get_mut(&pid) {
@@ -1409,7 +1625,7 @@ impl<'a> Scheduler<'a, '_, '_> {
                 closed: Rc::clone(&closed),
                 send_waiters: VecDeque::new(),
                 recv_waiter: None,
-                attached_monitors: HashSet::new(),
+                attached_monitors: BTreeSet::new(),
             },
         );
 
@@ -1461,7 +1677,7 @@ impl<'a> Scheduler<'a, '_, '_> {
             Ok((stack, stack_bytes))
         })();
 
-        let mut links = HashSet::new();
+        let mut links = BTreeSet::new();
         if linked {
             links.insert(pid);
             if let Some(parent) = self.procs.get_mut(&pid) {
@@ -1478,6 +1694,10 @@ impl<'a> Scheduler<'a, '_, '_> {
             }
         }
 
+        if let SchedulerDriver::Simulated(sim) = &mut self.driver {
+            sim.log(format!("spawn p{child_pid} from=p{pid} linked={linked}"));
+        }
+
         match child_init {
             Ok((stack, stack_bytes)) => {
                 self.procs.insert(
@@ -1491,8 +1711,8 @@ impl<'a> Scheduler<'a, '_, '_> {
                         owned_mailboxes: vec![mailbox_id],
                         trap_exits_mailbox: None,
                         links,
-                        outgoing_monitors: HashSet::new(),
-                        incoming_monitors: HashSet::new(),
+                        outgoing_monitors: BTreeSet::new(),
+                        incoming_monitors: BTreeSet::new(),
                         stop_waiters: Vec::new(),
                         budget: Some(Rc::clone(&cap.budget)),
                     },
@@ -1518,8 +1738,8 @@ impl<'a> Scheduler<'a, '_, '_> {
                         owned_mailboxes: vec![mailbox_id],
                         trap_exits_mailbox: None,
                         links,
-                        outgoing_monitors: HashSet::new(),
-                        incoming_monitors: HashSet::new(),
+                        outgoing_monitors: BTreeSet::new(),
+                        incoming_monitors: BTreeSet::new(),
                         stop_waiters: Vec::new(),
                         budget: Some(Rc::clone(&cap.budget)),
                     },
@@ -1633,7 +1853,14 @@ impl<'a> Scheduler<'a, '_, '_> {
                 .get(&target_pid)
                 .cloned()
                 .unwrap_or(ExitReason::Killed);
-            self.enqueue_signal(mailbox_id, SignalKind::Down { monitor_id, reason });
+            self.enqueue_signal(
+                mailbox_id,
+                SignalKind::Down {
+                    monitor_id,
+                    target_pid,
+                    reason,
+                },
+            );
         }
         self.finish_op_ok(pid, req.dest_reg, req.next_pc, val);
     }
@@ -1908,7 +2135,7 @@ impl<'a> Scheduler<'a, '_, '_> {
             self.finish_send_err(pid, req.dest_reg, req.result_ty, req.next_pc, SEND_ERR_FULL);
             return;
         }
-        self.enqueue_data(target.mailbox_id, bytes);
+        self.enqueue_data(target.mailbox_id, pid, bytes);
         self.finish_ok_unit(pid, req.dest_reg, req.result_ty, req.next_pc);
     }
 
@@ -1959,7 +2186,7 @@ impl<'a> Scheduler<'a, '_, '_> {
             .get(&target.mailbox_id)
             .is_some_and(|m| m.data_count < m.capacity && m.send_waiters.is_empty());
         if has_room {
-            self.enqueue_data(target.mailbox_id, bytes);
+            self.enqueue_data(target.mailbox_id, pid, bytes);
             self.finish_ok_unit(pid, req.dest_reg, req.result_ty, req.next_pc);
             return;
         }
@@ -2163,21 +2390,282 @@ impl<'a> Scheduler<'a, '_, '_> {
 
     fn pop_mailbox_entry(&mut self, mailbox_id: u64, want_signals: bool) -> Option<MailboxEntry> {
         let slot = self.mailboxes.get_mut(&mailbox_id)?;
-        if want_signals {
-            let entry = slot.queue.pop_front()?;
-            if matches!(entry, MailboxEntry::Data { .. }) {
-                slot.data_count = slot.data_count.saturating_sub(1);
+        let can_reorder = matches!(
+            &self.driver,
+            SchedulerDriver::Simulated(sim) if sim.config.enable_reorder
+        );
+        if !can_reorder || slot.queue.len() <= 1 {
+            if want_signals {
+                let entry = slot.queue.pop_front()?;
+                if matches!(entry, MailboxEntry::Data { .. }) {
+                    slot.data_count = slot.data_count.saturating_sub(1);
+                }
+                return Some(entry);
             }
-            Some(entry)
-        } else {
             let pos = slot
                 .queue
                 .iter()
                 .position(|item| matches!(item, MailboxEntry::Data { .. }))?;
             let entry = slot.queue.remove(pos)?;
             slot.data_count = slot.data_count.saturating_sub(1);
-            Some(entry)
+            return Some(entry);
         }
+        let mut eligible = Vec::new();
+        let mut seen_origins = BTreeSet::new();
+        for (idx, item) in slot.queue.iter().enumerate() {
+            if want_signals {
+                if seen_origins.insert(item.origin_pid()) {
+                    eligible.push(idx);
+                }
+            } else if let MailboxEntry::Data { sender, .. } = item
+                && seen_origins.insert(*sender)
+            {
+                eligible.push(idx);
+            }
+        }
+        if eligible.is_empty() {
+            return None;
+        }
+        let pos = if eligible.len() > 1
+            && let SchedulerDriver::Simulated(sim) = &mut self.driver
+        {
+            let choice = sim.pick_index(eligible.len());
+            if choice != 0 {
+                let chosen = eligible[choice];
+                let origin = slot.queue[chosen].origin_pid();
+                if sim
+                    .try_inject_fault(|| format!("reorder(m{mailbox_id},sender=p{origin})"))
+                    .is_some()
+                {
+                    sim.log(format!("reorder m{mailbox_id} sender=p{origin}"));
+                    chosen
+                } else {
+                    eligible[0]
+                }
+            } else {
+                eligible[0]
+            }
+        } else {
+            eligible[0]
+        };
+        let entry = slot.queue.remove(pos)?;
+        if matches!(entry, MailboxEntry::Data { .. }) {
+            slot.data_count = slot.data_count.saturating_sub(1);
+        }
+        Some(entry)
+    }
+
+    fn is_supervised(&self, pid: u64) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        let Some(proc) = self.procs.get(&pid) else {
+            return false;
+        };
+        proc.links.iter().any(|linked_pid| {
+            self.procs
+                .get(linked_pid)
+                .is_some_and(|p| p.trap_exits_mailbox.is_some())
+        })
+    }
+
+    fn should_inject_message_crash(&mut self, pid: u64, mailbox_id: u64) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        let (rate, allow_unsupervised) = match &self.driver {
+            SchedulerDriver::Simulated(sim) if sim.config.crash_rate_pct > 0 => {
+                (sim.config.crash_rate_pct, sim.config.crash_unsupervised)
+            }
+            _ => return false,
+        };
+        if !allow_unsupervised && !self.is_supervised(pid) {
+            return false;
+        }
+        if let SchedulerDriver::Simulated(sim) = &mut self.driver {
+            let roll = (sim.next_u64() % 100) as u8;
+            if roll < rate
+                && sim
+                    .try_inject_fault(|| format!("crash(p{pid},m{mailbox_id})"))
+                    .is_some()
+            {
+                sim.log(format!("crash p{pid} m{mailbox_id}"));
+                return true;
+            }
+        }
+        false
+    }
+
+    fn maybe_verify_invariants(&mut self) {
+        let verify = matches!(
+            &self.driver,
+            SchedulerDriver::Simulated(sim) if sim.config.verify_invariants
+        );
+        if !verify || self.root_outcome.is_some() {
+            return;
+        }
+        if let Err(msg) = self.check_invariants() {
+            self.root_outcome = Some(ControlledOutcome::Stopped(Defect {
+                reason: format!("internal error: scheduler invariant violated: {msg}"),
+                limit_name: None,
+                limit: 0,
+                detail: None,
+                frames: Vec::new(),
+                variables: Vec::new(),
+                variables_unavailable: false,
+            }));
+        }
+    }
+
+    fn check_invariants(&self) -> Result<(), String> {
+        if self.mailboxes.len() > MO_LIMIT_PROCESS_MAX_MAILBOXES as usize {
+            return Err(format!(
+                "mailbox count {} exceeded limit",
+                self.mailboxes.len()
+            ));
+        }
+        if self.live_children > MO_LIMIT_PROCESS_MAX_CHILDREN as usize {
+            return Err(format!(
+                "live_children {} exceeded limit",
+                self.live_children
+            ));
+        }
+        let actual_children = self.procs.keys().filter(|&&p| p != 0).count();
+        if actual_children != self.live_children {
+            return Err(format!(
+                "live_children mismatch: tracked={}, actual={actual_children}",
+                self.live_children
+            ));
+        }
+        if self.timers.len() != self.timer_deadlines.len() {
+            return Err(format!(
+                "timer table mismatch: timers={}, deadlines={}",
+                self.timers.len(),
+                self.timer_deadlines.len()
+            ));
+        }
+        for (&mbox_id, slot) in &self.mailboxes {
+            let actual_data = slot
+                .queue
+                .iter()
+                .filter(|e| matches!(e, MailboxEntry::Data { .. }))
+                .count();
+            if actual_data != slot.data_count {
+                return Err(format!(
+                    "mailbox {mbox_id} data_count mismatch: tracked={}, actual={actual_data}",
+                    slot.data_count
+                ));
+            }
+            if slot.data_count > slot.capacity {
+                return Err(format!(
+                    "mailbox {mbox_id} overflow: data_count={} > capacity={}",
+                    slot.data_count, slot.capacity
+                ));
+            }
+            if slot.closed.get() {
+                return Err(format!("live mailbox {mbox_id} marked closed"));
+            }
+            let Some(owner) = self.procs.get(&slot.owner_pid) else {
+                return Err(format!(
+                    "mailbox {mbox_id} owner p{} missing",
+                    slot.owner_pid
+                ));
+            };
+            if slot.recv_waiter.is_some()
+                && !matches!(
+                    owner.state,
+                    ProcState::Waiting(WaitState::Receive { mailbox_id, .. })
+                        if mailbox_id == mbox_id
+                )
+            {
+                return Err(format!(
+                    "mailbox {mbox_id} recv_waiter inconsistent with owner p{} state",
+                    slot.owner_pid
+                ));
+            }
+            for &mon_id in &slot.attached_monitors {
+                if !self
+                    .monitors
+                    .get(&mon_id)
+                    .is_some_and(|m| m.dest_mailbox_id == mbox_id)
+                {
+                    return Err(format!(
+                        "mailbox {mbox_id} references missing/mismatched monitor {mon_id}"
+                    ));
+                }
+            }
+        }
+        for (&mon_id, entry) in &self.monitors {
+            if !self
+                .procs
+                .get(&entry.watcher_pid)
+                .is_some_and(|p| p.outgoing_monitors.contains(&mon_id))
+            {
+                return Err(format!(
+                    "monitor {mon_id} missing from watcher p{}",
+                    entry.watcher_pid
+                ));
+            }
+            if !self
+                .procs
+                .get(&entry.target_pid)
+                .is_some_and(|p| p.incoming_monitors.contains(&mon_id))
+            {
+                return Err(format!(
+                    "monitor {mon_id} missing from target p{}",
+                    entry.target_pid
+                ));
+            }
+            if !self
+                .mailboxes
+                .get(&entry.dest_mailbox_id)
+                .is_some_and(|m| m.attached_monitors.contains(&mon_id))
+            {
+                return Err(format!(
+                    "monitor {mon_id} missing from mailbox {}",
+                    entry.dest_mailbox_id
+                ));
+            }
+        }
+        for (&pid, proc) in &self.procs {
+            for &other in &proc.links {
+                if !self
+                    .procs
+                    .get(&other)
+                    .is_some_and(|p| p.links.contains(&pid))
+                {
+                    return Err(format!("asymmetric link p{pid} -> p{other}"));
+                }
+            }
+            for &mon_id in &proc.outgoing_monitors {
+                if !self
+                    .monitors
+                    .get(&mon_id)
+                    .is_some_and(|m| m.watcher_pid == pid)
+                {
+                    return Err(format!("stale outgoing monitor {mon_id} on p{pid}"));
+                }
+            }
+            for &mon_id in &proc.incoming_monitors {
+                if !self
+                    .monitors
+                    .get(&mon_id)
+                    .is_some_and(|m| m.target_pid == pid)
+                {
+                    return Err(format!("stale incoming monitor {mon_id} on p{pid}"));
+                }
+            }
+            for &mbox_id in &proc.owned_mailboxes {
+                if !self
+                    .mailboxes
+                    .get(&mbox_id)
+                    .is_some_and(|m| m.owner_pid == pid)
+                {
+                    return Err(format!("stale owned mailbox {mbox_id} on p{pid}"));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn complete_pending_receive(
@@ -2198,8 +2686,17 @@ impl<'a> Scheduler<'a, '_, '_> {
             self.write_recv_err_no_push(pid, dest_reg, result_ty, next_pc, err_tag);
             return self.procs.contains_key(&pid);
         };
+        if matches!(entry, MailboxEntry::Data { .. })
+            && self.should_inject_message_crash(pid, mailbox_id)
+        {
+            self.terminate_process(pid, ExitReason::SimulatedCrash);
+            return false;
+        }
         if matches!(entry, MailboxEntry::Data { .. }) {
             self.drain_send_waiters(mailbox_id);
+        }
+        if let SchedulerDriver::Simulated(sim) = &mut self.driver {
+            sim.log(format!("recv p{pid} m{mailbox_id}"));
         }
         let types = &self.image.file.types;
         let built = {
@@ -2208,7 +2705,7 @@ impl<'a> Scheduler<'a, '_, '_> {
             };
             let heap = proc.heap.as_heap();
             if !want_signals {
-                let MailboxEntry::Data { bytes } = entry else {
+                let MailboxEntry::Data { bytes, .. } = entry else {
                     unreachable!("receive only pops Data");
                 };
                 let msg_ty = types.get(result_ty).cases[0].fields[0].ty;
@@ -2222,14 +2719,16 @@ impl<'a> Scheduler<'a, '_, '_> {
                 let item_ty = types.get(result_ty).cases[0].fields[0].ty;
                 let item_def = types.get(item_ty);
                 let item = match entry {
-                    MailboxEntry::Data { bytes } => {
+                    MailboxEntry::Data { bytes, .. } => {
                         let msg_ty = item_def.cases[0].fields[0].ty;
                         decode_message(heap, types, msg_ty, &bytes).and_then(|msg| {
                             heap.make_case(types, item_ty, INBOX_TAG_MESSAGE, vec![msg])
                                 .map_err(|_| SavedError::Memory)
                         })
                     }
-                    MailboxEntry::Signal(SignalKind::Down { monitor_id, reason }) => {
+                    MailboxEntry::Signal(SignalKind::Down {
+                        monitor_id, reason, ..
+                    }) => {
                         let mon_ty = item_def.cases[1].fields[0].ty;
                         let reason_ty = item_def.cases[1].fields[1].ty;
                         (|| -> Result<Value, HeapError> {
@@ -2282,12 +2781,35 @@ impl<'a> Scheduler<'a, '_, '_> {
         }
     }
 
-    fn enqueue_data(&mut self, mailbox_id: u64, bytes: Vec<u8>) {
+    fn enqueue_data(&mut self, mailbox_id: u64, sender_pid: u64, bytes: Vec<u8>) {
         let Some(slot) = self.mailboxes.get_mut(&mailbox_id) else {
             return;
         };
-        slot.queue.push_back(MailboxEntry::Data { bytes });
+        slot.queue.push_back(MailboxEntry::Data {
+            sender: sender_pid,
+            bytes,
+        });
         slot.data_count += 1;
+        if let SchedulerDriver::Simulated(sim) = &mut self.driver {
+            sim.log(format!("send p{sender_pid}->m{mailbox_id}"));
+            if sim.config.duplicate_rate_pct > 0 && slot.data_count < slot.capacity {
+                let roll = (sim.next_u64() % 100) as u8;
+                if roll < sim.config.duplicate_rate_pct
+                    && sim
+                        .try_inject_fault(|| format!("duplicate(m{mailbox_id},from=p{sender_pid})"))
+                        .is_some()
+                    && let Some(MailboxEntry::Data { bytes: orig, .. }) = slot.queue.back()
+                {
+                    let dup_bytes = orig.clone();
+                    slot.queue.push_back(MailboxEntry::Data {
+                        sender: sender_pid,
+                        bytes: dup_bytes,
+                    });
+                    slot.data_count += 1;
+                    sim.log(format!("dup p{sender_pid}->m{mailbox_id}"));
+                }
+            }
+        }
         let owner_pid = slot.owner_pid;
         let wake = slot.recv_waiter.take();
         if let Some(waiter) = wake {
@@ -2359,7 +2881,7 @@ impl<'a> Scheduler<'a, '_, '_> {
             if let Some(proc) = self.procs.get_mut(&next_waiter.sender_pid) {
                 proc.state = ProcState::Runnable;
             }
-            self.enqueue_data(mailbox_id, next_waiter.bytes);
+            self.enqueue_data(mailbox_id, next_waiter.sender_pid, next_waiter.bytes);
             self.finish_ok_unit(
                 next_waiter.sender_pid,
                 next_waiter.dest_reg,
@@ -2387,7 +2909,7 @@ impl<'a> Scheduler<'a, '_, '_> {
                 owner.trap_exits_mailbox = None;
             }
         }
-        for mon_id in slot.attached_monitors.drain() {
+        for mon_id in std::mem::take(&mut slot.attached_monitors) {
             if let Some(entry) = self.monitors.remove(&mon_id) {
                 if let Some(w) = self.procs.get_mut(&entry.watcher_pid) {
                     w.outgoing_monitors.remove(&mon_id);
@@ -2442,6 +2964,9 @@ impl<'a> Scheduler<'a, '_, '_> {
                 continue;
             };
             self.record_exit_reason(dead_pid, reason.clone());
+            if let SchedulerDriver::Simulated(sim) = &mut self.driver {
+                sim.log(format!("exit p{dead_pid} reason={}", reason.describe()));
+            }
             if dead_pid != 0 {
                 self.live_children = self.live_children.saturating_sub(1);
                 if let Some(budget) = dead.budget.take() {
@@ -2454,7 +2979,7 @@ impl<'a> Scheduler<'a, '_, '_> {
             for mbox_id in owned_mboxes {
                 self.close_mailbox(mbox_id);
             }
-            for mon_id in dead.outgoing_monitors.drain() {
+            for mon_id in std::mem::take(&mut dead.outgoing_monitors) {
                 if let Some(entry) = self.monitors.remove(&mon_id) {
                     if let Some(target) = self.procs.get_mut(&entry.target_pid) {
                         target.incoming_monitors.remove(&mon_id);
@@ -2464,7 +2989,7 @@ impl<'a> Scheduler<'a, '_, '_> {
                     }
                 }
             }
-            for mon_id in dead.incoming_monitors.drain() {
+            for mon_id in std::mem::take(&mut dead.incoming_monitors) {
                 if let Some(entry) = self.monitors.remove(&mon_id) {
                     if let Some(watcher) = self.procs.get_mut(&entry.watcher_pid) {
                         watcher.outgoing_monitors.remove(&mon_id);
@@ -2476,6 +3001,7 @@ impl<'a> Scheduler<'a, '_, '_> {
                         entry.dest_mailbox_id,
                         SignalKind::Down {
                             monitor_id: mon_id,
+                            target_pid: dead_pid,
                             reason: reason.clone(),
                         },
                     );
@@ -2502,7 +3028,7 @@ impl<'a> Scheduler<'a, '_, '_> {
                     );
                 }
             }
-            for linked_pid in dead.links.drain() {
+            for linked_pid in std::mem::take(&mut dead.links) {
                 let trap_mbox = if let Some(linked) = self.procs.get_mut(&linked_pid) {
                     linked.links.remove(&dead_pid);
                     linked
@@ -2612,15 +3138,38 @@ impl<'a> Scheduler<'a, '_, '_> {
     fn fire_due_timers(&mut self) {
         let now = self.driver.now_us();
         loop {
-            let next_key = self
+            let due: Vec<(u64, u64)> = self
                 .timers
                 .keys()
-                .next()
+                .take_while(|&&(deadline, _)| deadline <= now)
                 .copied()
-                .filter(|&(deadline, _)| deadline <= now);
-            let Some(key @ (_, timer_id)) = next_key else {
+                .collect();
+            if due.is_empty() {
                 break;
+            }
+            let key = if due.len() > 1
+                && let SchedulerDriver::Simulated(sim) = &mut self.driver
+                && sim.config.enable_timer_storms
+            {
+                let idx = sim.pick_index(due.len());
+                if idx != 0 {
+                    let chosen = due[idx];
+                    if sim
+                        .try_inject_fault(|| format!("timer_storm(t{})", chosen.1))
+                        .is_some()
+                    {
+                        sim.log(format!("timer_storm t{}", chosen.1));
+                        chosen
+                    } else {
+                        due[0]
+                    }
+                } else {
+                    due[0]
+                }
+            } else {
+                due[0]
             };
+            let (_, timer_id) = key;
             self.timer_deadlines.remove(&timer_id);
             let Some(event) = self.timers.remove(&key) else {
                 continue;
@@ -2910,6 +3459,9 @@ fn build_exit_reason(
         ExitReason::OutOfMemory => heap.make_case(types, reason_ty, EXIT_TAG_OOM, Vec::new()),
         ExitReason::WorkLimit => heap.make_case(types, reason_ty, EXIT_TAG_WORK_LIMIT, Vec::new()),
         ExitReason::Killed => heap.make_case(types, reason_ty, EXIT_TAG_KILLED, Vec::new()),
+        ExitReason::SimulatedCrash => {
+            heap.make_case(types, reason_ty, EXIT_TAG_SIMULATED_CRASH, Vec::new())
+        }
     }
 }
 
@@ -2940,3 +3492,7 @@ fn complete_host_op(
     };
     proc.stack.frames.last_mut().expect("active call frame").pc = next_pc;
 }
+
+#[cfg(test)]
+#[path = "vopr_tests.rs"]
+mod vopr_tests;

@@ -27,7 +27,6 @@ use mo_syntax::{NodeId, SyntaxKind, SyntaxTree};
 use mo_test::{
     CheckOutcome, GatedRun, TestConfig, TestTotals, append_function_name, run_gated, select_tests,
 };
-use mo_vm::Limits;
 
 const UNICODE_METRICS: DisplayMetrics = DisplayMetrics {
     next_grapheme: mo_prim::unicode16::next_grapheme_bytes,
@@ -1297,23 +1296,11 @@ fn try_run_contracts(
     };
 
     let cfg = TestConfig {
-        json: false,
-        only: Vec::new(),
-        module: None,
         calls: 200,
         seconds: 2,
         sequences: 200,
-        jobs: 1,
-        limits: Limits::default(),
-        door_plan: false,
         gated: true,
-        first_failure: false,
-        chaos: false,
-        chaos_seed: 1,
-        chaos_runs: 16,
-        recording: None,
-        coverage: false,
-        lcov: None,
+        ..TestConfig::default()
     };
     let Some(mut sel) = select_tests(&prog, &cfg, &mut synth_diags) else {
         return false;

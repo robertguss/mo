@@ -14,14 +14,14 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 
 ## Current Position
 
-- **Active Phase:** Phase 2 — BEAM Process Runtime & VOPR Simulator
-- **Active Milestone:** `2.3` Deterministic Seeded Scheduler & Mo VOPR (`mo test --sim` / `--chaos`)
-- **Next Required Action:** Implement Milestone `2.3` per the ratified [Phase 2 Design Memo](plans/phase-2-design-memo.md).
+- **Active Phase:** Phase 3 — Thin `HttpServer` Brick & Pure-Mo Web / Arvo
+- **Active Milestone:** `3.1` Thin Capability-Confined `HttpServer` Transport Brick `[GATE]`
+- **Next Required Action:** Review and approve the Phase 3 Design Memo before implementing Milestone `3.1`.
 
 | Phase | Focus | Progress | Status |
 | --- | --- | --- | --- |
 | **Phase 1** | Clean House (subtract dead weight, stale docs & comments) | 4 / 4 | Done |
-| **Phase 2** | BEAM Process Runtime & VOPR Simulator | 2 / 3 | In Progress |
+| **Phase 2** | BEAM Process Runtime & VOPR Simulator | 3 / 3 | Done |
 | **Phase 3** | Thin `HttpServer` Brick & Pure-Mo Web / Arvo | 0 / 3 | Pending |
 | **Phase 4** | Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain | 0 / 2 | Pending |
 | **Phase 5** | Deterministic Verification Suite (`pstack` in Mo) | 0 / 4 | Pending |
@@ -93,7 +93,7 @@ isolation, capability confinement, and deterministic simulation.
   - **Exit Gate:** Fault-isolation tests proving crashing/OOM processes never corrupt siblings;
     supervisor restart-intensity tests; `rg "task\.mo" crates/mo-vm/` returns 0 matches.
 
-- [ ] **2.3 Deterministic Seeded Scheduler & Mo VOPR (`mo test --sim` / `--chaos`)**
+- [x] **2.3 Deterministic Seeded Scheduler & Mo VOPR (`mo test --sim` / `--chaos`)**
   - **Build:** Single-seed deterministic scheduler in `crates/mo-vm` and `crates/mo-test` driving
     processes and fake capabilities, injecting crashes at message boundaries, duplicate deliveries
     (idempotency checks), out-of-order messages, and timer storms, shrinking failures to minimal

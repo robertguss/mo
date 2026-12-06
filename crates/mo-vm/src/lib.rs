@@ -16,7 +16,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 pub use coverage::{CoverageCollector, FunctionCoverage};
-pub use scheduler::make_simulated_processes_capability;
+pub use scheduler::{
+    SimConfig, SimFaultEvent, SimReport, SimTraceEvent, make_simulated_processes_capability,
+};
 pub use simulation::{
     ActorBackend, ActorCallReply, ActorInspectInfo, ExportedActorState, SharedActorRuntime,
     inspect_actor_state,
@@ -568,6 +570,8 @@ pub struct Process<'a> {
     heap: Heap,
     limits: Limits,
     host: HostContext,
+    sim_config: Option<SimConfig>,
+    last_sim_report: Option<SimReport>,
 }
 
 impl<'a> Process<'a> {
@@ -577,7 +581,18 @@ impl<'a> Process<'a> {
             heap: Heap::new(limits.heap_size),
             limits,
             host,
+            sim_config: None,
+            last_sim_report: None,
         }
+    }
+
+    pub fn set_sim_config(&mut self, config: Option<SimConfig>) {
+        self.sim_config = config;
+        self.last_sim_report = None;
+    }
+
+    pub fn take_sim_report(&mut self) -> Option<SimReport> {
+        self.last_sim_report.take()
     }
 
     #[must_use]
@@ -850,7 +865,7 @@ impl<'a> Process<'a> {
         let stack = VmStack::with_initial_frame(&self.image.file, fn_idx, args, bytes);
         let stack_bytes = bytes;
 
-        let outcome = scheduler::run_root(scheduler::RunRootRequest {
+        let (outcome, steps, sim_report) = scheduler::run_root(scheduler::RunRootRequest {
             image: self.image,
             root_heap: &self.heap,
             host: &mut self.host,
@@ -860,11 +875,13 @@ impl<'a> Process<'a> {
             work_remaining,
             keep_running,
             observer: observer.as_deref_mut(),
+            sim_config: self.sim_config.clone(),
         });
+        self.last_sim_report = sim_report;
         if let Some(obs) = observer {
             obs.pending.clear();
         }
-        outcome
+        (outcome, steps)
     }
 
     fn call_inner(

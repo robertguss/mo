@@ -41,6 +41,13 @@ pub fn test_config_from_cli(cli: &Cli) -> TestConfig {
         chaos_runs: cli
             .chaos_runs
             .map_or_else(|| if cli.seed.is_some() { 1 } else { 16 }, |n| n as usize),
+        sim: cli.sim || cli.sim_runs.is_some() || cli.sim_duplicates || cli.sim_crashes,
+        sim_seed: cli.seed.unwrap_or(1),
+        sim_runs: cli
+            .sim_runs
+            .map_or_else(|| if cli.seed.is_some() { 1 } else { 16 }, |n| n as usize),
+        sim_duplicates: cli.sim_duplicates,
+        sim_crashes: cli.sim_crashes,
         recording: None,
         coverage: cli.coverage,
         lcov: cli

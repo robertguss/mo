@@ -287,13 +287,14 @@ fn input_supported(
                     "Sqlite",
                     "Command",
                     "SecureRandom",
+                    "Processes",
                 ];
                 let argc = st.arguments.len();
                 let mut supported = (argc == 1
                     && matches!(st.name.as_str(), "List" | "Set" | "Option"))
                     || (argc == 2 && matches!(st.name.as_str(), "Map" | "Result"));
                 let scalar_count = if walk.plain || walk.copied {
-                    SCALARS.len() - 11
+                    SCALARS.len() - 12
                 } else {
                     SCALARS.len()
                 };
@@ -1057,6 +1058,7 @@ pub fn run_promise_test(
     };
 
     let mut best = Trial::default();
+    let mut best_sim_seed = config.sim_seed;
     let mut calls = 0u64;
     let mut random_trials = 0u64;
     let mut seen_mask = 0u64;
@@ -1065,8 +1067,17 @@ pub fn run_promise_test(
 
     while calls < config.calls && deadline.borrow_mut().running() {
         let host = HostContext::stdio(Vec::new(), Vec::new());
+        let trial_sim_seed = config.sim_seed.wrapping_add(calls);
+        let mut proc = Process::new(image, config.limits, host);
+        if config.sim {
+            proc.set_sim_config(Some(crate::runner::build_sim_config(
+                config,
+                trial_sim_seed,
+                None,
+            )));
+        }
         let mut candidate = Trial {
-            process: Some(Process::new(image, config.limits, host)),
+            process: Some(proc),
             ..Trial::default()
         };
         let mut kind = InputKind::Boundary;
@@ -1131,6 +1142,7 @@ pub fn run_promise_test(
             break;
         } else if candidate.outcome != TestOutcome::Passed {
             best = candidate;
+            best_sim_seed = trial_sim_seed;
             fakes.keep();
             break;
         } else {
@@ -1149,8 +1161,16 @@ pub fn run_promise_test(
         let mut shrinking = 0u32;
         while shrinking < MO_CLI_PROMISE_SHRINK_CALLS as u32 && deadline.borrow_mut().running() {
             let host = HostContext::stdio(Vec::new(), Vec::new());
+            let mut proc = Process::new(image, config.limits, host);
+            if config.sim {
+                proc.set_sim_config(Some(crate::runner::build_sim_config(
+                    config,
+                    best_sim_seed,
+                    None,
+                )));
+            }
             let mut candidate = Trial {
-                process: Some(Process::new(image, config.limits, host)),
+                process: Some(proc),
                 ..Trial::default()
             };
             let generated = if let Some(proc) = candidate.process.as_mut() {
@@ -1295,7 +1315,20 @@ pub fn run_promise_test(
         );
     }
     if known {
-        write_result(
+        let sim_note = if config.sim && best.outcome != TestOutcome::Passed {
+            let trace = best
+                .process
+                .as_mut()
+                .and_then(Process::take_sim_report)
+                .map_or_else(String::new, |r| r.short_trace(12));
+            let repro = crate::runner::format_sim_reproduce(config, best_sim_seed);
+            Some(format!(
+                "sim seed {best_sim_seed}; trace: {trace}; reproduce: {repro}"
+            ))
+        } else {
+            None
+        };
+        let ok = write_result(
             config,
             program,
             sources,
@@ -1311,7 +1344,11 @@ pub fn run_promise_test(
             output,
             diags,
             totals,
-        )
+        );
+        if let Some(note) = sim_note {
+            crate::runner::write_note_line(output, config.json, "sim", &note);
+        }
+        ok
     } else {
         true
     }

@@ -242,11 +242,15 @@ test "bounded mailboxes, send_wait backpressure, max_children, and stop_process"
   w2 = spawn[Int](narrow, fn(_in) Unit end) or stop "slot reclaimed"
   _ = w2
 
-  (grace_pid, grace_inbox) = Processes.open_mailbox[Text](processes, 1) or stop "grace"
+  (grace_pid, grace_inbox) = Processes.open_mailbox[Text](processes, 2) or stop "grace"
   trapper = spawn[Int](
     processes,
     fn(inbox)
       case inbox.trap_exits(true)
+        Ok(_): Unit
+        Error(_): Unit
+      end
+      case grace_pid.send("ready")
         Ok(_): Unit
         Error(_): Unit
       end
@@ -261,6 +265,7 @@ test "bounded mailboxes, send_wait backpressure, max_children, and stop_process"
     end
   ) or
     stop "spawn trapper"
+  assert grace_inbox.receive(5.seconds) == Ok("ready")
   assert stop_process(processes, trapper, 5.seconds) == Ok(Unit)
   assert grace_inbox.receive(5.seconds) == Ok("cleaned up")
   grace_inbox.close
