@@ -8,6 +8,7 @@ tools_metadata,
 handle_json,
 handle,
 http_handler
+use Crypto
 use HttpServer
 use Json
 use Web
@@ -319,6 +320,11 @@ fn supported_protocol_version?(ver: Text) : Bool
   v.empty? or v == "2025-06-18" or v == "2025-03-26" or v == "2024-11-05" or v == "2025-11-25"
 end
 
+fn server_session_id[C](srv: Server(C)) : Text
+  digest = Crypto.sha256("#{srv.name}:#{srv.version}".bytes).to_hex
+  "mcp-#{digest.slice(0, 24)}"
+end
+
 fn handle[C](srv: Server(C), ctx: C, req: HttpServer.Request) : HttpServer.Response
   if req.method != "POST"
     return HttpServer.encoded_json_response(
@@ -340,11 +346,23 @@ fn handle[C](srv: Server(C), ctx: C, req: HttpServer.Request) : HttpServer.Respo
       rpc_error(Json.Null, -32700, "Parse error").to_text.bytes
     )
   end
-  (status, out_body, _is_init) = handle_json_with_meta(srv, ctx, body_txt)
+  expected_sid = server_session_id(srv)
+  (status, out_body, is_init) = handle_json_with_meta(srv, ctx, body_txt)
+  if not is_init and req.header("Mcp-Session-Id") is Some(got_sid)
+    trimmed_sid = got_sid.trim
+    if not trimmed_sid.empty? and
+      not Crypto.constant_time_eq?(trimmed_sid.bytes, expected_sid.bytes)
+      return HttpServer.encoded_json_response(
+        404,
+        Json.Object({"error": Json.String("unknown_session")})
+      )
+    end
+  end
   if status == 202
     return HttpServer.response(202, [], "".bytes)
   end
-  HttpServer.bytes(status, "application/json; charset=utf-8", out_body.bytes)
+  resp = HttpServer.bytes(status, "application/json; charset=utf-8", out_body.bytes)
+  if is_init: resp.with_header("Mcp-Session-Id", expected_sid) else: resp
 end
 
 fn http_handler[C](srv: Server(C)) : fn(C, Web.Context) : HttpServer.Response
@@ -563,4 +581,24 @@ test "Mcp handles initialize, ping, tools/list, and tools/call over pure, Sqlite
     "{\"jsonrpc\":\"2.0\",\"method\":\"custom/event\"}"
   )
   assert custom_notif_st == 202 and custom_notif_txt.empty?
+
+  init_http = handle(
+    map_srv,
+    Unit,
+    HttpServer.post("/mcp").with_bytes(
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}".bytes,
+      "application/json"
+    )
+  )
+  sid = init_http.header("Mcp-Session-Id") or ""
+  assert sid.starts_with?("mcp-") and sid != "mcp-session-1"
+  bad_sid_http = handle(
+    map_srv,
+    Unit,
+    HttpServer.post("/mcp").with_header("Mcp-Session-Id", "mcp-forged").with_bytes(
+      "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}".bytes,
+      "application/json"
+    )
+  )
+  assert bad_sid_http.status == 404
 end

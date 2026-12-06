@@ -441,6 +441,20 @@ pub type StoreResolveErr = (i32, String);
 pub type DiscoveredActorStores = Vec<(Option<String>, PathBuf)>;
 pub type ResolvedActorStores = Vec<(u32, String, PathBuf)>;
 
+pub fn list_probe_store_paths(data_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let service_sqlite = data_dir.join("service.sqlite");
+    let has_service = reject_if_symlink(&service_sqlite)?;
+    let actor_files = list_actor_store_files(data_dir)?;
+    let mut out = Vec::with_capacity(usize::from(has_service) + actor_files.len());
+    if has_service {
+        out.push(service_sqlite);
+    }
+    for (_, path) in actor_files {
+        out.push(path);
+    }
+    Ok(out)
+}
+
 pub fn discover_durable_actor_stores_wait(
     data_dir: &Path,
 ) -> Result<DiscoveredActorStores, StoreResolveErr> {

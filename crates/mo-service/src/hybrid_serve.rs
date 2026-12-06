@@ -29,8 +29,8 @@ use crate::store::StoreStatus;
 use crate::store::history::{FolderStatus, read_store_identity_wait};
 use crate::store_path::{
     discover_durable_actor_stores_wait, ensure_private_dir, inspect_bundle_actor_records,
-    inspect_bundle_actors, refuse_legacy_actor_store, resolve_durable_actor_stores_wait,
-    validate_actor_name,
+    inspect_bundle_actors, list_probe_store_paths, refuse_legacy_actor_store,
+    resolve_durable_actor_stores_wait, validate_actor_name,
 };
 use crate::upgrade::bundle::{bundle_from_path, compile_bundle_for};
 
@@ -78,24 +78,34 @@ pub fn probe_data_dir_hybrid(data_dir: &Path, actor: Option<&str>) -> Result<boo
     if !std::fs::metadata(data_dir).is_ok_and(|m| m.is_dir()) {
         return Ok(false);
     }
-    let stores = discover_durable_actor_stores_wait(data_dir)?;
-    let Some((_, first_path)) = stores.first() else {
+    let Ok(paths) = list_probe_store_paths(data_dir) else {
         return Ok(false);
     };
-    match read_store_identity_wait(first_path, true) {
-        Ok((_, Some(prog))) => Ok(inspect_bundle_actors(&prog.bundle)
-            .is_some_and(|(has_main, actors)| has_main && !actors.is_empty())),
-        Ok((_, None)) => Ok(false),
-        Err(FolderStatus::Owned) => Err((
-            MO_EXIT_STORE_BUSY,
-            format!(
-                "mo serve: could not open saved state at {}: {}; stopped waiting",
-                first_path.display(),
-                StoreStatus::Busy.text().unwrap_or("store busy")
-            ),
-        )),
-        Err(_) => Ok(false),
+    let mut detected_hybrid = false;
+    for path in paths {
+        match read_store_identity_wait(&path, true) {
+            Ok((_, Some(prog))) => {
+                if inspect_bundle_actors(&prog.bundle)
+                    .is_some_and(|(has_main, actors)| has_main && !actors.is_empty())
+                {
+                    detected_hybrid = true;
+                }
+            }
+            Ok((_, None)) => {}
+            Err(FolderStatus::Owned) => {
+                return Err((
+                    MO_EXIT_STORE_BUSY,
+                    format!(
+                        "mo serve: could not open saved state at {}: {}; stopped waiting",
+                        path.display(),
+                        StoreStatus::Busy.text().unwrap_or("store busy")
+                    ),
+                ));
+            }
+            Err(_) => {}
+        }
     }
+    Ok(detected_hybrid)
 }
 
 #[derive(Clone)]
