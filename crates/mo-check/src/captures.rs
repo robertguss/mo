@@ -28,6 +28,8 @@ struct CapturesCtx<'a> {
     diags: &'a mut DiagBag,
     span: Span,
     free: Vec<u32>,
+    spawn: Vec<u32>,
+    message: Vec<u32>,
     seen: HashSet<ProofId>,
     reporting: bool,
     changed: bool,
@@ -189,20 +191,48 @@ impl<'a> CapturesCtx<'a> {
         let Some(callee_idx) = callee else {
             return true;
         };
-        if self.free[callee_idx] == 0 {
+        let required = self.free[callee_idx] | self.spawn[callee_idx] | self.message[callee_idx];
+        if required == 0 {
             return true;
         }
         for arg in arguments {
             let Some(slot) = self.signatures.types.get(arg.parameter).param_slot() else {
                 continue;
             };
-            if (self.free[callee_idx] & (1u32 << slot)) == 0 {
+            let bit = 1u32 << slot;
+            if required & bit == 0 {
                 continue;
             }
             let mut parameters = 0u32;
             let mut capability = false;
             if !self.stored(arg.ty, &mut parameters, &mut capability, 0) {
                 return false;
+            }
+            let spawn = self.spawn[callee_idx] & bit != 0;
+            let message = self.message[callee_idx] & bit != 0;
+            if spawn || message {
+                let transfer = self.signatures.transfer(arg.ty);
+                if self.reporting
+                    && ((spawn && transfer.single_owner) || (message && transfer.unsafe_message))
+                {
+                    return self.report(ErrorCode::CapabilityCapture,
+                        if message && transfer.unsafe_message { "a type argument is unsafe in a process message" } else { "a type argument captures a single-owner handle across spawn" },
+                        Some("Process transfer restrictions apply through generic calls (reference 11.4)."));
+                }
+                if let Some(id) = caller {
+                    for (applies, mask) in [
+                        (spawn, &mut self.spawn[id.index()]),
+                        (message, &mut self.message[id.index()]),
+                    ] {
+                        if applies && parameters & !*mask != 0 {
+                            *mask |= parameters;
+                            self.changed = true;
+                        }
+                    }
+                }
+            }
+            if self.free[callee_idx] & bit == 0 {
+                continue;
             }
             if capability {
                 if self.reporting {
@@ -625,7 +655,6 @@ fn check_body_scoped_captures(
     let mut escaping_generic = 0u32;
     for lam in &body.lambdas {
         if lam.scoped_call.as_ref().is_some_and(|call| call.task) {
-            escaping_generic |= lam.generic_captures;
             continue;
         }
 
@@ -686,6 +715,9 @@ pub fn check_capture_arguments(
 
     let mut any_cap_error = false;
     let mut free = vec![0u32; functions.len()];
+    let mut spawn = vec![0; functions.len()];
+    let mut message = vec![0; functions.len()];
+    let mut transfers = HashMap::new();
     let mut any = 0u32;
     for (i, func) in functions.iter().enumerate() {
         let esc = check_body_scoped_captures(
@@ -697,7 +729,26 @@ pub fn check_capture_arguments(
             &mut any_cap_error,
         );
         free[i] = func.body.capture_free_parameters | esc;
-        any |= free[i];
+        for lam in &func.body.lambdas {
+            if let Some(call) = &lam.scoped_call
+                && call.task
+            {
+                if call
+                    .callee_symbol
+                    .is_some_and(|s| interfaces.scope(s.module).name.as_deref() == Some("Task"))
+                {
+                    free[i] |= lam.generic_captures;
+                } else {
+                    spawn[i] |= lam.generic_captures;
+                }
+            }
+        }
+        for item in &func.body.items {
+            message[i] |= signatures
+                .transfer_cached(item.ty, &mut transfers)
+                .payload_parameters;
+        }
+        any |= free[i] | spawn[i] | message[i];
     }
     for spec in specs {
         let esc = check_body_scoped_captures(
@@ -783,6 +834,8 @@ pub fn check_capture_arguments(
         diags,
         span: modules.module(ModuleId(0)).syntax.span,
         free,
+        spawn,
+        message,
         seen: HashSet::new(),
         reporting: false,
         changed: false,
@@ -829,6 +882,8 @@ pub fn check_service_purity(
         diags,
         span,
         free: Vec::new(),
+        spawn: Vec::new(),
+        message: Vec::new(),
         seen: HashSet::new(),
         reporting: false,
         changed: false,

@@ -87,8 +87,8 @@ pub use signatures::{
 };
 pub use types::{
     BUILTIN_CASES, BUILTIN_TYPES, BuiltinCase, CAPABILITY_NAMES, SourceType, SourceTypeKind,
-    TypeArena, TypeOwner, builtin_case_by_key, builtin_case_by_name, builtin_case_by_text,
-    builtin_case_by_type, builtin_type_arity, capability_allowed, is_capability_name,
+    TypeArena, TypeOwner, builtin_case_by_key, builtin_case_by_name, builtin_case_by_type,
+    builtin_type_arity, capability_allowed, is_capability_name,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -58,7 +58,7 @@ monomorphization, each once. A type is one of:
 | `choice` | name; cases, each with a name and its fields' names and types, and whether its one field is unnamed | see 2.3 |
 | `function` | parameter types, result type | reference to a closure |
 | `env` | the closure code's function index | the closure seen from inside (section 5.3) |
-| `capability` | which: `Args`, `Env`, `Console`, `Files`, `ReadFiles`, `Clock`, `Random`, `Simulation`, `Network`, `Connection`, `Sqlite`, `Sqlite.Database`, `Command`, `SecureRandom`, `Files.File` or `Command.Process` | reference |
+| `capability` | which: `Args`, `Env`, `Console`, `Files`, `ReadFiles`, `Clock`, `Random`, `Simulation`, `Network`, `Connection`, `Sqlite`, `Sqlite.Database`, `Command`, `SecureRandom`, `Files.File`, `Command.Process`, `Processes`, `Pid(T)`, `Mailbox(T)`, `MonitorRef` or `ProcessId` | reference |
 
 Structural types (tuples, lists, sets, maps and functions) are interned, so
 two types are equal exactly when their indices are. Records and choice types
@@ -289,7 +289,7 @@ The numbers below are the enum values in `heap/types.h`.
 | `choice` (18) | name string index, case count, that many cases |
 | `function` (19) | parameter count, that many type indices, result type index; at most `MO_LIMIT_BYTECODE_PARAMETERS`, without `env` |
 | `env` (20) | closure code's function index |
-| `capability` (21) | `mo_capability`: Args = 0, Env = 1, Console = 2, Files = 3, ReadFiles = 4, Clock = 5, Random = 6, Simulation = 7, Network = 8, Connection = 9, Sqlite = 10, Sqlite.Database = 11, Command = 12, SecureRandom = 13, Files.File = 14 |
+| `capability` (21) | `mo_capability`: Args = 0, Env = 1, Console = 2, Files = 3, ReadFiles = 4, Clock = 5, Random = 6, Simulation = 7, Network = 8, Connection = 9, Sqlite = 10, Sqlite.Database = 11, Command = 12, SecureRandom = 13, Files.File = 14, Command.Process = 15, retired = 16–17, Processes = 18, Pid = 19, Mailbox = 20, MonitorRef = 21, ProcessId = 22. Only Pid and Mailbox append one message type index word. |
 
 A **field** is its name string index, then its type index. A **case** is its
 name string index, field count, then its fields in declaration order. Only
@@ -1042,6 +1042,24 @@ through `mo-host`, committing owned register consumption only after success.
 
 ## 7. Capabilities and host operations
 
+Wire operations 126–146 implement the process surface. In source, operation
+134 is `stop_process`. The loader checks each typed result against its case
+names, order and payloads. It walks Pid and Mailbox payloads recursively,
+allowing only data, Pids and the two identifier types. MonitorRef and ProcessId
+compare and hash by identity. ProcessId also renders as text.
+
+The reserved nominal choice `%ApiTest.App` has one case, `App`, with four
+function fields named `send`, `run_job`, `routes` and `openapi_json` of arity
+1, 2, 0 and 0. Construction is spec-only. The verifier tracks projected
+methods through moves and duplicates. They may be invoked locally or dropped.
+Returning, storing, passing or capturing a projected method fails verification.
+The handle itself cannot cross spawn, even inside a composite.
+
+At spawn, the verifier traces worker registers back through assignments,
+control flow and direct calls to the captured values. For indirect values
+without a known constructor it checks all matching closure layouts. A worker's
+Mailbox parameter is local to the child and is separate from its captures.
+
 A capability is a heap object that carries its own operations. It has:
 
 - which capability it is;
@@ -1444,7 +1462,7 @@ EXPECTATION = "none" | "allows" | "forbids"
 ```
 
 `SIMPLE` is a payload-free kind from section 3 (`unit` through `bigint`).
-`CAP` is one of its ten capability names. `KIND` is one of section 3.3's
+`CAP` is a capability name followed by a type index for Pid and Mailbox only. `KIND` is one of section 3.3's
 seven function kinds; `OWNERSHIP` is `owned` or `borrowed`; `BOOL` is `0` or
 `1`; `SIGN` is `zero`, `positive` or `negative`. These names encode the enum
 values in the headers, not extra strings. `P` is `p` followed by the row index

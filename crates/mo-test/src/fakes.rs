@@ -258,7 +258,12 @@ impl FakeFactory<'_> {
             | Capability::Connection
             | Capability::Database
             | Capability::File
-            | Capability::Process => return Err(InputResult::Unsupported),
+            | Capability::Process
+            | Capability::Processes
+            | Capability::Pid
+            | Capability::Mailbox
+            | Capability::MonitorRef
+            | Capability::ProcessId => return Err(InputResult::Unsupported),
             Capability::Sqlite | Capability::Network | Capability::Command => {}
             Capability::Args => contents = list_contents(ARGUMENTS, request),
             Capability::Env => contents = env_contents(request),

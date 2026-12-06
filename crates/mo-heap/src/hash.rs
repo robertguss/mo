@@ -92,6 +92,7 @@ fn atomic_hash(key: [u64; 2], ty: u32, kind: TypeKind, value: &Value) -> u64 {
                 return cached;
             }
             let h = match r.obj() {
+                HeapObj::Capability(cap) => mix(key, h0, cap.identity()),
                 HeapObj::Text(s) => mix(key, mix(key, h0, siphash13(key, s.as_bytes())), 0),
                 HeapObj::Bytes(b) => mix(key, mix(key, h0, siphash13(key, b)), 0),
                 HeapObj::BigInt { sign, magnitude } => mix(
@@ -149,10 +150,7 @@ pub fn value_hash(types: &TypeTable, key: [u64; 2], ty: u32, value: &Value) -> O
     while let Some(f) = stack.last_mut() {
         let kind = types.get(f.ty).kind;
         if !f.entered {
-            if matches!(
-                kind,
-                TypeKind::Float | TypeKind::Function | TypeKind::Env | TypeKind::Capability
-            ) {
+            if matches!(kind, TypeKind::Float | TypeKind::Function | TypeKind::Env) {
                 return None;
             }
             let cache_ref = match (&f.value, kind) {

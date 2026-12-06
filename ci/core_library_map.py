@@ -38,6 +38,10 @@ for family, body in re.findall(
     lean_family = family.lower()
     table = re.search(rf"def {lean_family}Ops\b.*?(?=\ndef |\Z)", lean, re.S)
     spellings = set(re.findall(r'\("(\w+)",', table[0])) if table else set()
+    if family == "PROCESS":
+        encoded = set(re.findall(r' => tag "(\w+)" \[tyOut t\]', lean.split("def ioOut", 1)[1].split("def ioIn", 1)[0]))
+        decoded = set(re.findall(r'\.node \[\.atom "(\w+)", t\] => return \.\w+ \(← tyIn t\)', lean.split("def ioIn", 1)[1].split("\ndef ", 1)[0]))
+        spellings = encoded & decoded
     if family == "LIST":
         table = re.search(r"def listOut\b.*?(?=\ndef listIn)", lean, re.S)
         spellings = set(re.findall(r' => tag "(\w+)"(?: \||\n|$)', table[0])) if table else set()

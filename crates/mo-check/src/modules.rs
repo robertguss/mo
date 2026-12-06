@@ -6,7 +6,7 @@ use mo_syntax::{NodeId, SyntaxKind, SyntaxTree, TokenKind};
 use crate::ids::{ModuleId, SymIdx, SymRef};
 use crate::load::ModuleSet;
 
-pub const SOURCE_BUILTINS: [&str; 54] = [
+pub const SOURCE_BUILTINS: [&str; 59] = [
     "Bool",
     "Int",
     "BigInt",
@@ -41,6 +41,11 @@ pub const SOURCE_BUILTINS: [&str; 54] = [
     "Clock",
     "Random",
     "SecureRandom",
+    "Processes",
+    "Pid",
+    "Mailbox",
+    "MonitorRef",
+    "ProcessId",
     "FileError",
     "NotFound",
     "NotAllowed",

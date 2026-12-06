@@ -372,6 +372,9 @@ pub fn decode(bytes: &[u8]) -> Result<BytecodeFile, LoadError> {
                 let cap = Capability::from_u32(raw_cap)
                     .ok_or_else(|| LoadError::invalid(r.field, "unknown capability"))?;
                 td.capability = Some(cap);
+                if cap.has_message() {
+                    td.parameters.push(r.word()?);
+                }
             }
         }
         types.push(td);

@@ -118,6 +118,21 @@
     X(EMPTY, "empty") X(SIZE, "size") X(IS_EMPTY, "isEmpty") X(HAS, "has") X(ADD, "add") \
     X(REMOVE, "remove") X(UNION, "union") X(INTERSECTION, "intersection") \
     X(DIFFERENCE, "difference") X(TO_LIST, "toList") X(OF_LIST, "ofList")
+#define MO_CORE_PROCESS_OPS(X) \
+    X(PROCESSES_SPAWN, "processesSpawn") \
+    X(PROCESSES_SPAWN_LINKED, "processesSpawnLinked") \
+    X(PROCESSES_OPEN_MAILBOX, "processesOpenMailbox") \
+    X(PROCESSES_MONITOR, "processesMonitor") \
+    X(PID_SEND, "pidSend") \
+    X(PID_SEND_WAIT, "pidSendWait") \
+    X(PID_ALIVE, "pidAlive") \
+    X(PID_ID, "pidId") \
+    X(MAILBOX_RECEIVE, "mailboxReceive") \
+    X(MAILBOX_RECEIVE_SIGNAL, "mailboxReceiveSignal") \
+    X(MAILBOX_TRAP_EXITS, "mailboxTrapExits") \
+    X(MAILBOX_LEN, "mailboxLen") \
+    X(MAILBOX_CLOSE, "mailboxClose")
+
 #define MO_CORE_IO_OPS(X) \
     X(ARGS_LIST, "argsList") X(ENV_GET, "envGet") X(PRINT, "print") X(PRINT_ERROR, "printError") \
     X(READ_LINE, "readLine") X(PRINTED, "printed") X(PRINTED_ERRORS, "printedErrors") \
@@ -177,4 +192,12 @@
     X(COMMAND_PROCESS_KILL_RAW, "commandProcessKillRaw") X(COMMAND_PROCESS_WAIT_RAW, "commandProcessWaitRaw") \
     X(COMMAND_PROCESS_POLL_RAW, "commandProcessPollRaw") \
     X(SQLITE_EXEC_BATCH, "sqliteExecBatch") \
-    X(NETWORK_AUTHORIZE_RELAY_RAW, "networkAuthorizeRelayRaw")
+    X(NETWORK_AUTHORIZE_RELAY_RAW, "networkAuthorizeRelayRaw") \
+    X(PROCESSES_MAX_CHILDREN, "processesMaxChildren") \
+    X(PROCESSES_DEMONITOR, "processesDemonitor") \
+    X(PROCESSES_LINK, "processesLink") \
+    X(PROCESSES_UNLINK, "processesUnlink") \
+    X(PROCESSES_STOP, "processesStop") \
+    X(PROCESSES_SELF_ID, "processesSelfId") \
+    X(PROCESSES_ALIVE, "processesAlive") \
+    X(PROCESSES_SIMULATED, "processesSimulated")

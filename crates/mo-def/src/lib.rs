@@ -2,6 +2,9 @@
 
 use std::fmt;
 
+pub const API_TEST_APP: &str = "%ApiTest.App";
+pub const API_TEST_METHODS: [&str; 4] = ["send", "run_job", "routes", "openapi_json"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OperandKind {
     None,
@@ -211,7 +214,7 @@ mod tests {
 
     #[test]
     fn pin_hostop_and_simop_counts_and_boundaries() {
-        assert_eq!(HOSTOP_COUNT, 109);
+        assert_eq!(HOSTOP_COUNT, 130);
         assert_eq!(HostOpId::ArgsList as u32, 0);
         assert_eq!(HostOpId::ConsoleFakeInput as u32, 10);
         assert_eq!(HostOpId::FilesSync as u32, 58);
@@ -239,7 +242,9 @@ mod tests {
             HostOpId::from_u32(125),
             Some(HostOpId::CommandProcessCloseStdinRaw)
         );
-        assert_eq!(HostOpId::from_u32(126), None);
+        assert_eq!(HostOpId::from_u32(126), Some(HostOpId::ProcessesSpawn));
+        assert_eq!(HostOpId::from_u32(146), Some(HostOpId::MailboxClose));
+        assert_eq!(HostOpId::from_u32(147), None);
 
         for retired in 74..91 {
             assert_eq!(HostOpId::from_u32(retired), None);
@@ -390,7 +395,8 @@ mod tests {
         assert_eq!(CoreListNullaryOp::ALL.len(), 17);
         assert_eq!(CoreMapNullaryOp::ALL.len(), 12);
         assert_eq!(CoreSetOp::ALL.len(), 11);
-        assert_eq!(CoreIoNullaryOp::ALL.len(), 97);
+        assert_eq!(CoreIoNullaryOp::ALL.len(), 105);
+        assert_eq!(CoreProcessOp::ALL.len(), 13);
 
         for &op in CoreTypedOp::ALL {
             assert_eq!(CoreTypedOp::from_wire_name(op.wire_name()), Some(op));
@@ -448,6 +454,9 @@ mod tests {
         }
         for &op in CoreSetOp::ALL {
             assert_eq!(CoreSetOp::from_wire_name(op.wire_name()), Some(op));
+        }
+        for &op in CoreProcessOp::ALL {
+            assert_eq!(CoreProcessOp::from_wire_name(op.wire_name()), Some(op));
         }
         for &op in CoreIoNullaryOp::ALL {
             assert_eq!(CoreIoNullaryOp::from_wire_name(op.wire_name()), Some(op));

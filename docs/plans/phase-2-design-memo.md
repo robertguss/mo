@@ -37,37 +37,27 @@ flowchart LR
 ### Target `.mo` Ergonomics
 
 ```mo
+module Main
 use Process
-use Supervisor
 
-enum FetchMsg
-  Get(url: Text, reply: Pid(Result(Text, HttpError)))
-  Stop
+enum Request
+  Get(reply: Pid(Text))
 end
 
-fn fetcher(inbox: Mailbox(FetchMsg), net: Network) : Unit
+fn worker(inbox: Mailbox(Request)) : Unit
   case inbox.receive(30.seconds)
-    Ok(Get(url, reply)):
-      _ = reply.send(Http.get(net, url))
-      fetcher(inbox, net)
-    Ok(Stop):
-      Unit
-    Error(Timeout):
-      fetcher(inbox, net)
-    Error(Closed):
-      Unit
+    Ok(Get(reply: reply)):
+      reply.send("ready") or stop "reply failed"
+    Error(Process.TimedOut): Unit
+    Error(Process.Closed): Unit
   end
 end
 
-fn main(processes: Processes, net: Network, console: Console) : Unit
-  restricted = net.allow_hosts(["api.example.com:443"])
-  pid = processes.spawn(fn(inbox: Mailbox(FetchMsg))
-    fetcher(inbox, restricted)
-  end)
-  case Process.ask(pid, 5.seconds, fn(reply) Get(url: "https://api.example.com/v1", reply: reply) end)
-    Ok(Ok(body)): console.print(body)
-    Ok(Error(err)): console.print_error("http error: #{err}")
-    Error(err): console.print_error("worker error: #{err}")
+fn main(processes: Processes, console: Console) : Unit
+  pid = Process.spawn(processes, worker) or stop "spawn failed"
+  case Process.ask(processes, pid, 5.seconds, fn(reply) Get(reply: reply) end)
+    Ok(body): console.print(body)
+    Error(_): console.error("worker request failed")
   end
 end
 ```
@@ -78,30 +68,40 @@ end
 
 ### Milestone `2.1` — Process Surface, Capability Confinement & Shared Contracts `[GATE]`
 
-#### Surface Types & Operations (Zero New Keywords / Zero `grammar/mo.y` Risk)
-- **Built-in capability/handle types:**
-  - `Processes` (root capability, arity 0 — granted to `main`, narrowable, fakeable in specs).
-  - `Pid(T)` (arity 1 — freely copyable & message-sendable typed send handle).
-  - `Mailbox(T)` (arity 1 — single-owner receive handle; forbidden across `spawn` and inside messages).
-  - `MonitorRef` (arity 0 — opaque monitor handle).
-  - `ProcessId` (arity 0 — comparable, hashable, printable opaque process identifier for `Exit` signals and logs).
-- **`lib/process.mo` (`use Process`) typed enums & helpers:**
-  - `enum SendError`: `Full`, `Dead`, `TooLarge`
-  - `enum ReceiveError`: `Timeout`, `Closed`
-  - `enum AskError`: `SendFailed(SendError)`, `Timeout`, `WorkerExited(ExitReason)`
-  - `enum ExitReason`: `Normal`, `Stopped(reason: Text)`, `OutOfMemory`, `WorkLimit`, `Killed`, `SimulatedCrash`
-  - `enum InboxItem(Msg)`: `Message(Msg)`, `Down(monitor: MonitorRef, reason: ExitReason)`, `Exit(from: ProcessId, reason: ExitReason)`
-  - `struct SpawnOptions`: `mailbox_capacity: Int`, `max_heap_bytes: Int`
-  - Helpers: `Process.ask(pid, timeout, build_msg)`, `Process.default_options()`.
-- **Core operations (`crates/mo-def/defs/hostops.def` — zero `*_raw` shortcuts, typed enum errors!):**
-  - `PROCESSES_SPAWN`, `PROCESSES_SPAWN_LINKED`, `PROCESSES_MAX_CHILDREN`, `PROCESSES_MONITOR`, `PROCESSES_DEMONITOR`, `PROCESSES_LINK`, `PROCESSES_UNLINK`, `PROCESSES_STOP`, `PROCESSES_SELF_ID`, `PROCESSES_SIMULATED` (spec-only).
-  - `PID_SEND`, `PID_SEND_WAIT`, `PID_ALIVE`, `PID_ID`.
-  - `MAILBOX_RECEIVE`, `MAILBOX_RECEIVE_SIGNAL`, `MAILBOX_TRAP_EXITS`, `MAILBOX_LEN`.
+#### Governance Gate amendment approved by Robert
+
+This amendment governs all three milestones. Keep the existing grammar, flat per-module case namespace (§4.2, E0043) and `SimulationError`. Resolve imported module aliases before looking up built-in cases. The approved names below require no expected-type exception.
+
+- The [host operation table](../../crates/mo-def/defs/hostops.def) defines the exact signatures and borrow modes. In wire order, 126–137 are `Processes.{spawn, spawn_linked, open_mailbox, max_children, monitor, demonitor, link, unlink, stop, self_id, alive?, simulated}`, 138–141 are `Pid.{send, send_wait, alive?, id}`, and 142–146 are `Mailbox.{receive, receive_signal, trap_exits, len, close}`. Robert approved the source spelling `processes.stop_process(id, timeout)` (also `Processes.stop_process`). Wire operation 134 keeps the name `stop`. The keyword `stop` and the grammar stay unchanged. Only `simulated` is spec-only. Reserve 74–90 permanently. Use typed results throughout.
+- Keep capability tags 0–15 unchanged and 16–17 retired. Assign `Processes = 18`, `Pid(T) = 19`, `Mailbox(T) = 20`, `MonitorRef = 21` and `ProcessId = 22`. Only Pid and Mailbox consume one additional type word. Both identifiers support Equal and Hash. ProcessId also supports Text. Register all five under the Processes ceiling. Reject every capability in durable state.
+- Register the following built-ins in the checker and verify their structure in bytecode, including generic payloads. Match nested function signatures and parameterized capabilities. Enforce message safety in both the checker and bytecode validator.
+
+```text
+Process.SendError    = Full | Dead | TooLarge
+Process.ReceiveError = TimedOut | Closed
+Process.SpawnError   = TooManyChildren | TooManyMailboxes | InvalidOptions | Shutdown
+Process.ProcessError = TooManyMonitors | TooManyLinks | InvalidTimeout | NotAlive | NotOwner
+Process.ExitReason   = Normal | Stopped(reason: Text) | OutOfMemory | WorkLimit | Killed | SimulatedCrash
+Process.InboxItem(Msg) = Message(Msg) | Down(monitor: MonitorRef, reason: Process.ExitReason) | Exit(from: ProcessId, reason: Process.ExitReason)
+Process.SpawnOptions = struct { mailbox_capacity: Int, max_heap_bytes: Int }
+```
+
+Robert approved preserving the single-owner identity of `ApiTest.App` through Core and bytecode. Replace the anonymous callback tuple with a private nominal type. Check its construction and restrict extracted callbacks to local invocation. Reject the app at every spawn boundary, including nested captures. Ordinary tuples of safe closures remain transferable. Verify forged projection, transfer and ordinary API use without changing the public API or process host operations.
+
+Root main runs as ProcessId(0). The scheduler owns one bounded mailbox table. Opening a mailbox returns a sendable Pid and a receive handle owned by the caller. Explicit close and final Perceus drop perform identical idempotent teardown. Detach monitors, release queued bytes, wake blocked senders with Dead and reject late sends with Dead.
+
+Monitor registration names a caller-owned destination. For an already dead target, atomically queue Down with the last exit reason, falling back to Killed. Preserve sender FIFO across messages and Down, including a reply immediately before normal exit. Negative send_wait, receive and receive_signal durations raise the bug `negative timeout duration`. Negative stop returns Error(InvalidTimeout).
+
+Implement `default_options`, `spawn`, `spawn_linked`, `with_mailbox`, Pid helpers and `ask(processes, target, timeout, build_msg)` in `lib/process.mo`. The pure Mo AskError cases are SendFailed(Process.SendError), AskTimedOut, WorkerExited(Process.ExitReason), SpawnFailed(Process.SpawnError) and MonitorFailed(Process.ProcessError).
+
+Apply recursive capture checks to both spawn variants on Processes and Process and to Task callbacks (zero-based indices 1 for all and race, 1 and 2 for both, 3 for map_bounded). Snapshot and restore composite spawn graphs including safe closures. Keep message serialization strictly closure-free. Use open_mailbox and monitor for Task. Implement `Supervisor.start[C](processes, context, spec)` with `ChildSpec(C).start: fn(Processes, C) : Result(ProcessId, SpawnError)`. Pass capabilities in context so stored callbacks need no capability captures.
+
+Verify malformed bytecode, recursive confinement, wire compatibility, ask races and cleanup, quota exhaustion, supervision and Task alongside the milestone gates and scheduler model.
 
 #### Compile-Time Safety & Confinement (`crates/mo-check/`, `crates/mo-bytecode/`)
 1. **Message-safety rule (`Pid(T)` / `Mailbox(T)`):** `T` may contain only pure data types, `Pid(U)`, `MonitorRef`, and `ProcessId`. Capturing or sending OS capabilities (`Files`, `Network`, `Sqlite`, `Command`, `Processes`, etc.), single-owner handles (`Mailbox`, `Files.File`, `Connection`, `Sqlite.Database`, `Command.Process`), closures, or `actor` handles inside `T` is a compile-time error.
 2. **Spawn-capture confinement (`crates/mo-check/src/captures.rs`):**
-   - **Allowed across `spawn`:** Any message-safe value, shareable/attenuated capabilities (`Args`, `Env`, `Console`, `Files`, `ReadFiles`, `Clock`, `Network`, `Sqlite`, `Command`, `SecureRandom`, `Processes`), and `actor` / `durable actor` handles.
+   - **Allowed across `spawn`:** Any message-safe value, shareable/attenuated capabilities (`Args`, `Env`, `Console`, `Files`, `ReadFiles`, `Clock`, `Network`, `Sqlite`, `Command`, `SecureRandom`, `Processes`), `actor` / `durable actor` handles, recursively safe closures and composites of these values.
    - **Forbidden across `spawn` (compile-time error):** Single-owner handles (`Mailbox(U)`, `Files.File`, `Connection`, `Sqlite.Database`, `Command.Process`, `Random`, `ApiTest.App`).
 3. **Package ceiling (`crates/mo-check/src/ceilings.rs`):** `Processes` covers `Pid`, `Mailbox`, `MonitorRef`, and `ProcessId`. A package with `allow = []` cannot spawn processes or hold mailboxes.
 4. **Shared contracts & Lean Core:**
@@ -114,6 +114,7 @@ end
      - `MO_LIMIT_PROCESS_IO_WORKERS = 32`
      - `MO_LIMIT_PROCESS_MAX_MONITORS = 1024`
      - `MO_LIMIT_PROCESS_MAX_LINKS = 1024`
+   - `MO_LIMIT_PROCESS_MAX_MAILBOXES = 2048`
    - Update `crates/mo-def/defs/{hostops.def,ops.def,core.h,text_schema.def}`, `crates/mo-bytecode/src/{lib,verify}.rs`, `crates/mo-core/`, `crates/mo-lower/`, `crates/mo-codegen/`, `formal/MoCore/{Syntax,Prim,Text/*}.lean`, `formal/TEXT.md`, `docs/design/library.md`, `docs/design/bytecode.md`, and `docs/reference/README.md`.
 
 ---
@@ -126,7 +127,7 @@ end
   - Round-robin run queue with reduction preemption (`MO_LIMIT_PROCESS_REDUCTIONS = 2000`).
   - Per-process bounded mailbox (`VecDeque<EncodedMessage>`) with explicit `Full` / `Dead` / `TooLarge` results and `send_wait` waiter queues.
   - Per-sender FIFO delivery guarantee.
-  - Bidirectional links, one-way monitors, `trap_exits`, and graceful `stop(pid, timeout)` → forced kill escalation.
+  - Bidirectional links, one-way monitors, `trap_exits`, and graceful `stop_process(id, timeout)` → forced kill escalation.
   - Immediate isolated-heap teardown on process exit (crashing or OOMing one child never corrupts or leaks memory into siblings).
   - Enforced `max_children` child-quota accounting per attenuated `Processes` handle.
 - **Direct-style non-blocking I/O suspension:**

@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 
 use mo_base::{DiagBag, Diagnostic, Label, SourceMap, Span};
 use mo_def::limits::{
@@ -105,6 +105,7 @@ pub struct NominalSignature {
     pub case_count: u32,
     pub holds_capability: bool,
     pub holds_function: bool,
+    pub(crate) transfer: Transfer,
     pub invalid: bool,
 }
 
@@ -159,7 +160,92 @@ pub struct Signatures {
     pub(crate) ide_mode: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Transfer {
+    pub unsafe_message: bool,
+    pub single_owner: bool,
+    pub invalid_payload: bool,
+    pub payload_parameters: u32,
+}
+
+impl Transfer {
+    fn include(&mut self, other: Self) {
+        self.unsafe_message |= other.unsafe_message;
+        self.single_owner |= other.single_owner;
+        self.invalid_payload |= other.invalid_payload;
+        self.payload_parameters |= other.payload_parameters;
+    }
+}
+
 impl Signatures {
+    pub(crate) fn transfer(&self, id: TypeId) -> Transfer {
+        self.transfer_cached(id, &mut HashMap::new())
+    }
+
+    pub(crate) fn transfer_cached(
+        &self,
+        id: TypeId,
+        cache: &mut HashMap<TypeId, Transfer>,
+    ) -> Transfer {
+        if let Some(&result) = cache.get(&id) {
+            return result;
+        }
+        let ty = self.types.get(id);
+        if ty.kind == SourceTypeKind::Parameter {
+            return Transfer::default();
+        }
+        let nominal = ty
+            .owner
+            .as_source()
+            .and_then(|s| self.nominal_signature_by_symbol(s));
+        let mut result = nominal.map_or_else(Transfer::default, |(_, n)| n.transfer);
+        let required = result.payload_parameters;
+        result.payload_parameters = 0;
+        let mailbox = ty.is_builtin_named("Mailbox");
+        let pid = ty.is_builtin_named("Pid");
+        if ty.kind == SourceTypeKind::Function {
+            result.unsafe_message = true;
+        } else if ty.module.is_none() && is_capability_name(&ty.name) {
+            result.unsafe_message = !matches!(ty.name.as_str(), "Pid" | "MonitorRef" | "ProcessId");
+            result.single_owner = !matches!(
+                ty.name.as_str(),
+                "Args"
+                    | "Env"
+                    | "Console"
+                    | "Files"
+                    | "ReadFiles"
+                    | "Clock"
+                    | "Network"
+                    | "Sqlite"
+                    | "Command"
+                    | "SecureRandom"
+                    | "Processes"
+                    | "Pid"
+                    | "MonitorRef"
+                    | "ProcessId"
+            );
+        }
+        for (i, &arg) in ty.arguments.iter().enumerate() {
+            let child = self.transfer_cached(arg, cache);
+            let mask = nominal.map_or(0, |(_, n)| {
+                self.types.get(self.types.get(n.ty).arguments[i]).parameters
+            });
+            if mailbox || pid || required & mask != 0 {
+                result.invalid_payload |= child.unsafe_message;
+                result.payload_parameters |= self.types.get(arg).parameters;
+            }
+            result.invalid_payload |= child.invalid_payload;
+            result.payload_parameters |= child.payload_parameters;
+            if ty.kind != SourceTypeKind::Function
+                && nominal.is_none_or(|(_, n)| n.capture_parameters & mask != 0)
+            {
+                result.include(child);
+            }
+        }
+        cache.insert(id, result);
+        result
+    }
+
     #[must_use]
     pub fn ability_signature_by_symbol(
         &self,
@@ -951,7 +1037,16 @@ impl<'a, 'd> Preparation<'a, 'd> {
                     .as_ref()
                     .map(|(n, _, _)| n.as_bytes())
                     .unwrap_or_else(|| if use_binding.is_some() { b"" } else { lhs });
-                let resolved = if eff_lhs == b"Sqlite" {
+                let resolved = if eff_lhs == b"Process" {
+                    match rhs {
+                        b"SendError" | b"ReceiveError" | b"SpawnError" | b"ProcessError"
+                        | b"ExitReason" | b"SpawnOptions" | b"InboxItem" => {
+                            arity = u32::from(rhs == b"InboxItem");
+                            Some(format!("Process.{}", std::str::from_utf8(rhs).ok()?))
+                        }
+                        _ => None,
+                    }
+                } else if eff_lhs == b"Sqlite" {
                     match rhs {
                         b"Database" => Some("Sqlite.Database".to_owned()),
                         b"Value" => Some("Sqlite.Value".to_owned()),
@@ -1247,6 +1342,7 @@ impl<'a, 'd> Preparation<'a, 'd> {
                 capture_parameters: 0,
                 case_count: 1,
                 holds_capability: false,
+                transfer: Transfer::default(),
                 holds_function: false,
                 invalid: false,
             });
@@ -1273,6 +1369,10 @@ impl<'a, 'd> Preparation<'a, 'd> {
                     capture_parameters: 0,
                     case_count: 0,
                     holds_capability: true,
+                    transfer: Transfer {
+                        unsafe_message: true,
+                        ..Transfer::default()
+                    },
                     holds_function: false,
                     invalid: false,
                 });
@@ -1338,10 +1438,12 @@ impl<'a, 'd> Preparation<'a, 'd> {
             let mut captures = self.signatures.nominals[owner_index].capture_parameters;
             let mut capability = self.signatures.nominals[owner_index].holds_capability;
             let mut function = self.signatures.nominals[owner_index].holds_function;
+            let mut transfer = self.signatures.nominals[owner_index].transfer;
 
             let field_count = self.signatures.data[index].fields.len();
             for j in 0..field_count {
                 let field_ty = self.signatures.data[index].fields[j].ty;
+                transfer.include(self.signatures.transfer(field_ty));
                 if !self.signatures.signature_type_available(Some(field_ty)) {
                     self.signatures.nominals[owner_index].invalid = true;
                 }
@@ -1365,6 +1467,7 @@ impl<'a, 'd> Preparation<'a, 'd> {
                 && (keys & !owner.key_parameters) == 0
                 && captures == owner.capture_parameters
                 && capability == owner.holds_capability
+                && transfer == owner.transfer
                 && function == owner.holds_function
             {
                 continue;
@@ -1374,6 +1477,7 @@ impl<'a, 'd> Preparation<'a, 'd> {
             owner.capture_parameters = captures;
             owner.holds_capability = capability;
             owner.holds_function = function;
+            owner.transfer = transfer;
 
             for &dep_data in watchers[owner_index].iter().rev() {
                 if !self.dependency_work() {
@@ -2885,7 +2989,11 @@ pub(crate) fn prepare_signatures_with_mode(
         let Some(sig) = p.native_signature(
             id,
             op.module,
-            op.name,
+            if qualified == "Processes.stop" {
+                "stop_process"
+            } else {
+                op.name
+            },
             &qualified,
             op.signature,
             op.spec_only,

@@ -856,7 +856,14 @@ pub fn check_program_with_options(
     if !options.ide_mode
         && let Some(program) = &out
     {
+        let before = diags.len();
+        crate::ceilings::check_messages(program, diags);
+        let invalid_message = diags.len() != before;
         crate::ceilings::check_capability_ceilings(program, diags);
+        if invalid_message {
+            diags.sort();
+            return None;
+        }
     }
     diags.sort();
     out
@@ -1222,6 +1229,10 @@ fn check_program_inner(
                         | "Files.File"
                         | "Command.Process"
                         | "ApiTest.App"
+                        | "Pid"
+                        | "Mailbox"
+                        | "MonitorRef"
+                        | "ProcessId"
                 ) && pt.is_builtin_named(cap_name)
                 {
                     cap_bit = 1u32 << j;

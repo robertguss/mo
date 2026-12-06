@@ -18,6 +18,7 @@ namespace MoCore
 /-- The capability types of reference section 11.1. -/
 inductive Cap where
   | console | files | readFiles | clock | random | args | env | network | connection | sqlite | database | command | secureRandom | file | process
+  | processes | monitorRef | processId
   deriving DecidableEq, Repr, Inhabited
 
 /-- Core types.
@@ -59,7 +60,16 @@ inductive Ty where
   | networkError
   | sqliteValue
   | sqliteRows
-  | sqliteError
+
+  | sendError
+  | receiveError
+  | spawnError
+  | processError
+  | exitReason
+  | spawnOptions
+  | pid (t : Ty)
+  | mailbox (t : Ty)
+  | inboxItem (t : Ty)  | sqliteError
   | entry
   | entryKind
   | fn (params : List Ty) (ret : Ty)
@@ -81,6 +91,15 @@ def Ty.beq : Ty → Ty → Bool
   | .simulation, .simulation | .simulationError, .simulationError => true
   | .networkError, .networkError => true
   | .sqliteValue, .sqliteValue | .sqliteRows, .sqliteRows | .sqliteError, .sqliteError => true
+  | .sendError, .sendError => true
+  | .receiveError, .receiveError => true
+  | .spawnError, .spawnError => true
+  | .processError, .processError => true
+  | .exitReason, .exitReason => true
+  | .spawnOptions, .spawnOptions => true
+  | .pid a, .pid b => Ty.beq a b
+  | .mailbox a, .mailbox b => Ty.beq a b
+  | .inboxItem a, .inboxItem b => Ty.beq a b
   | .tuple as, .tuple bs => Ty.beqList as bs
   | .list a, .list b => Ty.beq a b
   | .map k v, .map k' v' => Ty.beq k k' && Ty.beq v v'
@@ -104,6 +123,15 @@ theorem Ty.beq_refl : ∀ (a : Ty), Ty.beq a a = true
   | .range | .time | .duration | .ordering | .fileError | .entry | .entryKind => rfl
   | .simulation | .simulationError | .networkError => rfl
   | .sqliteValue | .sqliteRows | .sqliteError => rfl
+  | .sendError => rfl
+  | .receiveError => rfl
+  | .spawnError => rfl
+  | .processError => rfl
+  | .exitReason => rfl
+  | .spawnOptions => rfl
+  | .pid a => by simp only [Ty.beq]; exact Ty.beq_refl a
+  | .mailbox a => by simp only [Ty.beq]; exact Ty.beq_refl a
+  | .inboxItem a => by simp only [Ty.beq]; exact Ty.beq_refl a
   | .tuple as => by simp only [Ty.beq]; exact Ty.beqList_refl as
   | .list a => by simp only [Ty.beq]; exact Ty.beq_refl a
   | .map k v => by simp only [Ty.beq, Ty.beq_refl k, Ty.beq_refl v, Bool.and_self]
@@ -125,11 +153,26 @@ theorem Ty.eq_of_beq : ∀ (a b : Ty), Ty.beq a b = true → a = b
   | .duration, b, h | .ordering, b, h | .fileError, b, h
   | .simulation, b, h | .simulationError, b, h | .networkError, b, h
   | .sqliteValue, b, h | .sqliteRows, b, h | .sqliteError, b, h
+  | .sendError, b, h
+  | .receiveError, b, h
+  | .spawnError, b, h
+  | .processError, b, h
+  | .exitReason, b, h
+  | .spawnOptions, b, h
   | .entry, b, h | .entryKind, b, h => by cases b <;> simp_all [Ty.beq]
   | .data s, b, h | .cap s, b, h => by cases b <;> simp_all [Ty.beq]
   | .tuple as, b, h => by
       cases b <;> simp only [Ty.beq, Bool.false_eq_true] at h
       rw [Ty.eq_of_beqList as _ h]
+  | .pid a, b, h => by
+      cases b <;> simp only [Ty.beq, Bool.false_eq_true] at h
+      rw [Ty.eq_of_beq a _ h]
+  | .mailbox a, b, h => by
+      cases b <;> simp only [Ty.beq, Bool.false_eq_true] at h
+      rw [Ty.eq_of_beq a _ h]
+  | .inboxItem a, b, h => by
+      cases b <;> simp only [Ty.beq, Bool.false_eq_true] at h
+      rw [Ty.eq_of_beq a _ h]
   | .list a, b, h => by
       cases b <;> simp only [Ty.beq, Bool.false_eq_true] at h
       rw [Ty.eq_of_beq a _ h]
@@ -166,6 +209,9 @@ def Cap.name : Cap → String
   | .network => "Network" | .connection => "Connection"
   | .sqlite => "Sqlite" | .database => "Sqlite.Database" | .command => "Command"
   | .secureRandom => "SecureRandom" | .file => "Files.File" | .process => "Command.Process"
+  | .processes => "Processes"
+  | .monitorRef => "MonitorRef"
+  | .processId => "ProcessId"
 
 mutual
 /-- A type written as Mo writes it, used to name instantiated functions such
@@ -179,6 +225,15 @@ def Ty.render : Ty → String
   | .networkError => "NetworkError"
   | .sqliteValue => "Sqlite.Value" | .sqliteRows => "Sqlite.Rows" | .sqliteError => "SqliteError"
   | .entry => "Entry" | .entryKind => "EntryKind"
+  | .sendError => "Process.SendError"
+  | .receiveError => "Process.ReceiveError"
+  | .spawnError => "Process.SpawnError"
+  | .processError => "Process.ProcessError"
+  | .exitReason => "Process.ExitReason"
+  | .spawnOptions => "Process.SpawnOptions"
+  | .pid t => "Pid(" ++ Ty.render t ++ ")"
+  | .mailbox t => "Mailbox(" ++ Ty.render t ++ ")"
+  | .inboxItem t => "Process.InboxItem(" ++ Ty.render t ++ ")"
   | .tuple ts => "(" ++ Ty.renderList ts ++ ")"
   | .list t => "List(" ++ Ty.render t ++ ")"
   | .map k v => "Map(" ++ Ty.render k ++ ", " ++ Ty.render v ++ ")"
@@ -394,6 +449,27 @@ inductive SetOp where
 /-- Operations on capabilities: the only way a program touches the world.
 `ro` selects `ReadFiles` (true) or `Files` (false). -/
 inductive IoOp where
+  | processesMaxChildren
+  | processesDemonitor
+  | processesLink
+  | processesUnlink
+  | processesStop
+  | processesSelfId
+  | processesAlive
+  | processesSimulated
+  | processesSpawn (t : Ty)
+  | processesSpawnLinked (t : Ty)
+  | processesOpenMailbox (t : Ty)
+  | processesMonitor (t : Ty)
+  | pidSend (t : Ty)
+  | pidSendWait (t : Ty)
+  | pidAlive (t : Ty)
+  | pidId (t : Ty)
+  | mailboxReceive (t : Ty)
+  | mailboxReceiveSignal (t : Ty)
+  | mailboxTrapExits (t : Ty)
+  | mailboxLen (t : Ty)
+  | mailboxClose (t : Ty)
   | argsList | envGet
   | print | printError | readLine
   /-- What a fake console has printed: only tests, examples and promises use
@@ -707,6 +783,27 @@ def JsonOp.sig : JsonOp → List Ty × Ty
     ([.text], .result (.tuple [.list .int, .list .text]) (.tuple [.int, .int, .int, .text]))
 
 def IoOp.sig : IoOp → List Ty × Ty
+  | .processesSpawn t | .processesSpawnLinked t =>
+    ([.cap .processes, .spawnOptions, .fn [.mailbox t] .unit], .result (.pid t) .spawnError)
+  | .processesOpenMailbox t => ([.cap .processes, .int], .result (.tuple [.pid t, .mailbox t]) .spawnError)
+  | .processesMaxChildren => ([.cap .processes, .int], .result (.cap .processes) .spawnError)
+  | .processesMonitor t => ([.cap .processes, .mailbox t, .cap .processId], .result (.cap .monitorRef) .processError)
+  | .processesDemonitor => ([.cap .processes, .cap .monitorRef], .unit)
+  | .processesLink => ([.cap .processes, .cap .processId], .result .unit .processError)
+  | .processesUnlink => ([.cap .processes, .cap .processId], .unit)
+  | .processesStop => ([.cap .processes, .cap .processId, .duration], .result .unit .processError)
+  | .processesSelfId => ([.cap .processes], .cap .processId)
+  | .processesAlive => ([.cap .processes, .cap .processId], .bool)
+  | .processesSimulated => ([.int], .cap .processes)
+  | .pidSend t => ([.pid t, t], .result .unit .sendError)
+  | .pidSendWait t => ([.pid t, t, .duration], .result .unit .sendError)
+  | .pidAlive t => ([.pid t], .bool)
+  | .pidId t => ([.pid t], .cap .processId)
+  | .mailboxReceive t => ([.mailbox t, .duration], .result t .receiveError)
+  | .mailboxReceiveSignal t => ([.mailbox t, .duration], .result (.inboxItem t) .receiveError)
+  | .mailboxTrapExits t => ([.mailbox t, .bool], .result .unit .processError)
+  | .mailboxLen t => ([.mailbox t], .int)
+  | .mailboxClose t => ([.mailbox t], .unit)
   | .argsList => ([.cap .args], .list .text)
   | .envGet => ([.cap .env, .text], .option .text)
   | .print | .printError => ([.cap .console, .text], .unit)
@@ -1020,7 +1117,7 @@ def Prim.specOnly : Prim → Bool
   | .io .consoleFake | .io .consoleFakeInput | .io .filesInMemory | .io .filesInMemoryBytes | .io .clockFixed
   | .io .randomSeeded | .io .argsOf | .io .envOf
   | .io .networkFake | .io .networkFakeScripted | .io .networkRecordedCalls
-  | .io .sqliteFake | .io .commandFake | .io .secureRandomSeeded
+  | .io .processesSimulated | .io .sqliteFake | .io .commandFake | .io .secureRandomSeeded
   | .io .filesCrash | .io .networkWithChaos | .io .sqliteWithChaos | .io .clockWithJitter => true
   | _ => false
 
@@ -1103,6 +1200,13 @@ def ctorsOf (P : Program) : Ty → Option (List Ctor)
   | .simulationError => some [⟨"ServiceDown", []⟩, ⟨"ToolFailed", []⟩]
   | .networkError => some networkErrorCtors
   | .sqliteValue => some sqliteValueCtors
+  | .sendError => some [⟨"Full", []⟩, ⟨"Dead", []⟩, ⟨"TooLarge", []⟩]
+  | .receiveError => some [⟨"TimedOut", []⟩, ⟨"Closed", []⟩]
+  | .spawnError => some [⟨"TooManyChildren", []⟩, ⟨"TooManyMailboxes", []⟩, ⟨"InvalidOptions", []⟩, ⟨"Shutdown", []⟩]
+  | .processError => some [⟨"TooManyMonitors", []⟩, ⟨"TooManyLinks", []⟩, ⟨"InvalidTimeout", []⟩, ⟨"NotAlive", []⟩, ⟨"NotOwner", []⟩]
+  | .exitReason => some [⟨"Normal", []⟩, ⟨"Stopped", [("reason", .text)]⟩, ⟨"OutOfMemory", []⟩, ⟨"WorkLimit", []⟩, ⟨"Killed", []⟩, ⟨"SimulatedCrash", []⟩]
+  | .inboxItem t => some [⟨"Message", [("0", t)]⟩, ⟨"Down", [("monitor", .cap .monitorRef), ("reason", .exitReason)]⟩, ⟨"Exit", [("from", .cap .processId), ("reason", .exitReason)]⟩]
+  | .spawnOptions => some [⟨"SpawnOptions", [("mailbox_capacity", .int), ("max_heap_bytes", .int)]⟩]
   | .sqliteRows => some [⟨"Rows", [("columns", .list .text), ("rows", .list (.list .sqliteValue))]⟩]
   | .sqliteError => some sqliteErrorCtors
   | .entry => some [⟨"Entry", [("name", .text), ("kind", .entryKind)]⟩]

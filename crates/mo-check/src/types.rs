@@ -4,7 +4,7 @@ use mo_def::limits::MO_LIMIT_TYPE_PARAMETERS;
 
 use crate::ids::{ModuleId, NativeSigId, SymRef, TypeId};
 
-pub const CAPABILITY_NAMES: [&str; 16] = [
+pub const CAPABILITY_NAMES: [&str; 21] = [
     "Args",
     "Env",
     "Console",
@@ -21,6 +21,11 @@ pub const CAPABILITY_NAMES: [&str; 16] = [
     "Files.File",
     "Command.Process",
     "ApiTest.App",
+    "Processes",
+    "Pid",
+    "Mailbox",
+    "MonitorRef",
+    "ProcessId",
 ];
 
 #[must_use]
@@ -32,6 +37,7 @@ pub fn is_capability_name(name: &str) -> bool {
 pub fn capability_allowed<S: AsRef<str>>(allowed: &[S], capability: &str) -> bool {
     let opener = match capability {
         "Connection" => "Network",
+        "Pid" | "Mailbox" | "MonitorRef" | "ProcessId" => "Processes",
         "ReadFiles" => "Files",
         other => other.split('.').next().unwrap_or(other),
     };
@@ -40,7 +46,7 @@ pub fn capability_allowed<S: AsRef<str>>(allowed: &[S], capability: &str) -> boo
         .any(|name| name.as_ref() == capability || name.as_ref() == opener)
 }
 
-pub const BUILTIN_TYPES: [(&str, u32); 36] = [
+pub const BUILTIN_TYPES: [(&str, u32); 41] = [
     ("Bool", 0),
     ("Int", 0),
     ("BigInt", 0),
@@ -77,6 +83,11 @@ pub const BUILTIN_TYPES: [(&str, u32); 36] = [
     ("NetworkError", 0),
     ("Sqlite", 0),
     ("SqliteError", 0),
+    ("Processes", 0),
+    ("Pid", 1),
+    ("Mailbox", 1),
+    ("MonitorRef", 0),
+    ("ProcessId", 0),
 ];
 
 #[must_use]
@@ -103,7 +114,32 @@ pub struct BuiltinCase {
     pub module: Option<&'static str>,
 }
 
-pub const BUILTIN_CASES: [BuiltinCase; 34] = [
+const INBOX_ITEM_KEY: u32 = 61;
+
+const fn process_case(
+    ty: &'static str,
+    name: &'static str,
+    first_key: u32,
+    offset: u32,
+    cases: u32,
+    count: u32,
+    fields: [Option<&'static str>; 2],
+) -> BuiltinCase {
+    BuiltinCase {
+        name,
+        ty,
+        key: first_key + offset,
+        first_key,
+        cases,
+        parameters: if first_key == INBOX_ITEM_KEY { 1 } else { 0 },
+        count,
+        parameter: 0,
+        fields,
+        module: Some("Process"),
+    }
+}
+
+pub const BUILTIN_CASES: [BuiltinCase; 58] = [
     BuiltinCase {
         name: "Unit",
         ty: "Unit",
@@ -512,6 +548,158 @@ pub const BUILTIN_CASES: [BuiltinCase; 34] = [
         fields: [Some("columns"), Some("rows")],
         module: Some("Sqlite"),
     },
+    process_case("Process.SendError", "Full", 41, 0, 3, 0, [None, None]),
+    process_case("Process.SendError", "Dead", 41, 1, 3, 0, [None, None]),
+    process_case("Process.SendError", "TooLarge", 41, 2, 3, 0, [None, None]),
+    process_case(
+        "Process.ReceiveError",
+        "TimedOut",
+        44,
+        0,
+        2,
+        0,
+        [None, None],
+    ),
+    process_case("Process.ReceiveError", "Closed", 44, 1, 2, 0, [None, None]),
+    process_case(
+        "Process.SpawnError",
+        "TooManyChildren",
+        46,
+        0,
+        4,
+        0,
+        [None, None],
+    ),
+    process_case(
+        "Process.SpawnError",
+        "TooManyMailboxes",
+        46,
+        1,
+        4,
+        0,
+        [None, None],
+    ),
+    process_case(
+        "Process.SpawnError",
+        "InvalidOptions",
+        46,
+        2,
+        4,
+        0,
+        [None, None],
+    ),
+    process_case("Process.SpawnError", "Shutdown", 46, 3, 4, 0, [None, None]),
+    process_case(
+        "Process.ProcessError",
+        "TooManyMonitors",
+        50,
+        0,
+        5,
+        0,
+        [None, None],
+    ),
+    process_case(
+        "Process.ProcessError",
+        "TooManyLinks",
+        50,
+        1,
+        5,
+        0,
+        [None, None],
+    ),
+    process_case(
+        "Process.ProcessError",
+        "InvalidTimeout",
+        50,
+        2,
+        5,
+        0,
+        [None, None],
+    ),
+    process_case(
+        "Process.ProcessError",
+        "NotAlive",
+        50,
+        3,
+        5,
+        0,
+        [None, None],
+    ),
+    process_case(
+        "Process.ProcessError",
+        "NotOwner",
+        50,
+        4,
+        5,
+        0,
+        [None, None],
+    ),
+    process_case("Process.ExitReason", "Normal", 55, 0, 6, 0, [None, None]),
+    process_case(
+        "Process.ExitReason",
+        "Stopped",
+        55,
+        1,
+        6,
+        1,
+        [Some("reason"), None],
+    ),
+    process_case(
+        "Process.ExitReason",
+        "OutOfMemory",
+        55,
+        2,
+        6,
+        0,
+        [None, None],
+    ),
+    process_case("Process.ExitReason", "WorkLimit", 55, 3, 6, 0, [None, None]),
+    process_case("Process.ExitReason", "Killed", 55, 4, 6, 0, [None, None]),
+    process_case(
+        "Process.ExitReason",
+        "SimulatedCrash",
+        55,
+        5,
+        6,
+        0,
+        [None, None],
+    ),
+    process_case(
+        "Process.InboxItem",
+        "Message",
+        INBOX_ITEM_KEY,
+        0,
+        3,
+        1,
+        [None, None],
+    ),
+    process_case(
+        "Process.InboxItem",
+        "Down",
+        INBOX_ITEM_KEY,
+        1,
+        3,
+        2,
+        [Some("monitor"), Some("reason")],
+    ),
+    process_case(
+        "Process.InboxItem",
+        "Exit",
+        INBOX_ITEM_KEY,
+        2,
+        3,
+        2,
+        [Some("from"), Some("reason")],
+    ),
+    process_case(
+        "Process.SpawnOptions",
+        "SpawnOptions",
+        64,
+        0,
+        1,
+        2,
+        [Some("mailbox_capacity"), Some("max_heap_bytes")],
+    ),
 ];
 
 #[must_use]
@@ -524,11 +712,6 @@ pub fn builtin_case_by_name(name: &[u8], prefix: Option<&[u8]>) -> Option<&'stat
                 (None, Some(_)) | (Some(_), None) => false,
             }
     })
-}
-
-#[must_use]
-pub fn builtin_case_by_text(name: &str) -> Option<&'static BuiltinCase> {
-    BUILTIN_CASES.iter().find(|case| case.name == name)
 }
 
 #[must_use]

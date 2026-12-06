@@ -685,7 +685,7 @@ impl<'a> InferState<'a> {
                 self.emitted[gid.index()].symbol = Some(sym);
             }
             if let Some(bc) = v.builtin_case {
-                self.emitted[gid.index()].native = Some(bc.to_string());
+                self.emitted[gid.index()].native = Some(bc.name.to_string());
             }
         }
         let Some(ty) = v.ty else {

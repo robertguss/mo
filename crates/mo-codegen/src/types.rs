@@ -27,6 +27,13 @@ const BUILTIN_SQLITE_ERROR: u8 = 7;
 const BUILTIN_ENTRY_KIND: u8 = 8;
 const BUILTIN_ENTRY: u8 = 9;
 const BUILTIN_SQLITE_ROWS: u8 = 10;
+const BUILTIN_SEND_ERROR: u8 = 11;
+const BUILTIN_RECEIVE_ERROR: u8 = 12;
+const BUILTIN_SPAWN_ERROR: u8 = 13;
+const BUILTIN_PROCESS_ERROR: u8 = 14;
+const BUILTIN_EXIT_REASON: u8 = 15;
+const BUILTIN_INBOX_ITEM: u8 = 16;
+const BUILTIN_SPAWN_OPTIONS: u8 = 17;
 
 pub(crate) fn bare_type(kind: TypeKind) -> TypeDef {
     TypeDef {
@@ -61,6 +68,9 @@ fn core_cap_to_bytecode(cap: Cap) -> Capability {
         Cap::SecureRandom => Capability::SecureRandom,
         Cap::File => Capability::File,
         Cap::Process => Capability::Process,
+        Cap::Processes => Capability::Processes,
+        Cap::MonitorRef => Capability::MonitorRef,
+        Cap::ProcessId => Capability::ProcessId,
     }
 }
 
@@ -82,6 +92,10 @@ enum SigTy {
     SqliteRows,
     SqliteError,
     Cap(Cap),
+    Choice(u8, Option<Box<SigTy>>),
+    SpawnOptions,
+    Handle(Capability, Box<SigTy>),
+    Function(Vec<SigTy>, Box<SigTy>),
 }
 
 fn take_char(cursor: &mut &str, ch: char) -> bool {
@@ -167,6 +181,16 @@ fn parse_sig_type(cursor: &mut &str, vars: &[Option<u32>; 4], depth: u32) -> Opt
         "SecureRandom" => return Some(SigTy::Cap(Cap::SecureRandom)),
         "Files.File" => return Some(SigTy::Cap(Cap::File)),
         "Command.Process" => return Some(SigTy::Cap(Cap::Process)),
+        "Processes" => return Some(SigTy::Cap(Cap::Processes)),
+        "MonitorRef" => return Some(SigTy::Cap(Cap::MonitorRef)),
+        "ProcessId" => return Some(SigTy::Cap(Cap::ProcessId)),
+        "Process.SendError" => return Some(SigTy::Choice(BUILTIN_SEND_ERROR, None)),
+        "Process.ReceiveError" => return Some(SigTy::Choice(BUILTIN_RECEIVE_ERROR, None)),
+        "Process.SpawnError" => return Some(SigTy::Choice(BUILTIN_SPAWN_ERROR, None)),
+        "Process.ProcessError" => return Some(SigTy::Choice(BUILTIN_PROCESS_ERROR, None)),
+        "Process.ExitReason" => return Some(SigTy::Choice(BUILTIN_EXIT_REASON, None)),
+        "Process.SpawnOptions" => return Some(SigTy::SpawnOptions),
+        "Pid" | "Mailbox" | "Process.InboxItem" | "fn" => {}
         "List" | "Set" | "Map" | "Option" | "Result" => {}
         _ => return None,
     }
@@ -186,6 +210,22 @@ fn parse_sig_type(cursor: &mut &str, vars: &[Option<u32>; 4], depth: u32) -> Opt
     }
 
     match name {
+        "fn" if take_char(cursor, ':') => Some(SigTy::Function(
+            args,
+            Box::new(parse_sig_type(cursor, vars, depth + 1)?),
+        )),
+        "Pid" | "Mailbox" if args.len() == 1 => Some(SigTy::Handle(
+            if name == "Pid" {
+                Capability::Pid
+            } else {
+                Capability::Mailbox
+            },
+            Box::new(args.remove(0)),
+        )),
+        "Process.InboxItem" if args.len() == 1 => Some(SigTy::Choice(
+            BUILTIN_INBOX_ITEM,
+            Some(Box::new(args.remove(0))),
+        )),
         "List" if args.len() == 1 => Some(SigTy::List(Box::new(args.remove(0)))),
         "Set" if args.len() == 1 => Some(SigTy::Set(Box::new(args.remove(0)))),
         "Option" if args.len() == 1 => Some(SigTy::Option(Box::new(args.remove(0)))),
@@ -273,6 +313,15 @@ impl<'a> Compiler<'a> {
                     .capability
                     .map_or("", Capability::name);
                 self.append_type_text(out, cap_name)
+                    && self.types.items[id as usize]
+                        .parameters
+                        .first()
+                        .copied()
+                        .is_none_or(|p| {
+                            self.append_type_text(out, "(")
+                                && self.format_type_name(p, out, depth + 1)
+                                && self.append_type_text(out, ")")
+                        })
             }
             TypeKind::Record | TypeKind::Choice | TypeKind::Env => {
                 let owned = self.types.items[id as usize]
@@ -323,6 +372,12 @@ impl<'a> Compiler<'a> {
             return Some(old);
         }
         let base = match tag {
+            BUILTIN_SEND_ERROR => "Process.SendError",
+            BUILTIN_RECEIVE_ERROR => "Process.ReceiveError",
+            BUILTIN_SPAWN_ERROR => "Process.SpawnError",
+            BUILTIN_PROCESS_ERROR => "Process.ProcessError",
+            BUILTIN_EXIT_REASON => "Process.ExitReason",
+            BUILTIN_INBOX_ITEM => "Process.InboxItem",
             BUILTIN_OPTION => "Option",
             BUILTIN_RESULT => "Result",
             BUILTIN_ORDERING => "Ordering",
@@ -358,6 +413,30 @@ impl<'a> Compiler<'a> {
         let id = self.type_result(decl)?;
 
         let case_names: &[&str] = match tag {
+            BUILTIN_SEND_ERROR => &["Full", "Dead", "TooLarge"],
+            BUILTIN_RECEIVE_ERROR => &["TimedOut", "Closed"],
+            BUILTIN_SPAWN_ERROR => &[
+                "TooManyChildren",
+                "TooManyMailboxes",
+                "InvalidOptions",
+                "Shutdown",
+            ],
+            BUILTIN_PROCESS_ERROR => &[
+                "TooManyMonitors",
+                "TooManyLinks",
+                "InvalidTimeout",
+                "NotAlive",
+                "NotOwner",
+            ],
+            BUILTIN_EXIT_REASON => &[
+                "Normal",
+                "Stopped",
+                "OutOfMemory",
+                "WorkLimit",
+                "Killed",
+                "SimulatedCrash",
+            ],
+            BUILTIN_INBOX_ITEM => &["Message", "Down", "Exit"],
             BUILTIN_OPTION => &["None", "Some"],
             BUILTIN_RESULT => &["Ok", "Error"],
             BUILTIN_ORDERING => &["Less", "Equal", "Greater"],
@@ -418,6 +497,30 @@ impl<'a> Compiler<'a> {
             let mut fields = Vec::new();
             let mut unnamed = false;
             match tag {
+                BUILTIN_EXIT_REASON if i == 1 => {
+                    let text = self.scalar_type(TypeKind::Text)?;
+                    fields.push(self.named_field("reason", text)?);
+                }
+                BUILTIN_INBOX_ITEM if i == 0 => {
+                    unnamed = true;
+                    fields.push(TypeField {
+                        name_idx: None,
+                        name: None,
+                        ty: a,
+                    });
+                }
+                BUILTIN_INBOX_ITEM => {
+                    let (name, cap) = if i == 1 {
+                        ("monitor", Capability::MonitorRef)
+                    } else {
+                        ("from", Capability::ProcessId)
+                    };
+                    let handle = self.intern_capability(cap)?;
+                    let reason =
+                        self.builtin_choice_type(BUILTIN_EXIT_REASON, NO_INDEX, NO_INDEX)?;
+                    fields.push(self.named_field(name, handle)?);
+                    fields.push(self.named_field("reason", reason)?);
+                }
                 BUILTIN_OPTION if i == 1 => {
                     fields.push(TypeField {
                         name_idx: None,
@@ -507,6 +610,44 @@ impl<'a> Compiler<'a> {
         }
         self.builtin_index.insert(key, id);
         Some(id)
+    }
+
+    fn named_field(&mut self, name: &str, ty: u32) -> Option<TypeField> {
+        self.intern_string(name)?;
+        Some(TypeField {
+            name_idx: None,
+            name: Some(name.to_owned()),
+            ty,
+        })
+    }
+
+    fn spawn_options(&mut self) -> Option<u32> {
+        let key = (BUILTIN_SPAWN_OPTIONS, NO_INDEX, NO_INDEX);
+        if let Some(&id) = self.builtin_index.get(&key) {
+            return Some(id);
+        }
+        let int = self.scalar_type(TypeKind::Int)?;
+        let name = self.intern_name("Process.SpawnOptions")?;
+        let decl = self.types.declare(TypeKind::Record, name);
+        let id = self.type_result(decl)?;
+        let fields = vec![
+            self.named_field("mailbox_capacity", int)?,
+            self.named_field("max_heap_bytes", int)?,
+        ];
+        let result = self.types.define_record(id, fields);
+        self.type_result(result)?;
+        if !self.record_service_shape(id, true, Vec::new()) {
+            return None;
+        }
+        self.builtin_index.insert(key, id);
+        Some(id)
+    }
+
+    fn message_handle(&mut self, cap: Capability, msg: u32) -> Option<u32> {
+        let mut td = bare_type(TypeKind::Capability);
+        td.capability = Some(cap);
+        td.parameters.push(msg);
+        self.intern_type(td)
     }
 
     fn builtin_entry_type(&mut self) -> Option<u32> {
@@ -703,6 +844,24 @@ impl<'a> Compiler<'a> {
             Ty::SqliteError => self.builtin_choice_type(BUILTIN_SQLITE_ERROR, NO_INDEX, NO_INDEX),
             Ty::EntryKind => self.builtin_choice_type(BUILTIN_ENTRY_KIND, NO_INDEX, NO_INDEX),
             Ty::Entry => self.builtin_entry_type(),
+            Ty::SendError => self.builtin_choice_type(BUILTIN_SEND_ERROR, NO_INDEX, NO_INDEX),
+            Ty::ReceiveError => self.builtin_choice_type(BUILTIN_RECEIVE_ERROR, NO_INDEX, NO_INDEX),
+            Ty::SpawnError => self.builtin_choice_type(BUILTIN_SPAWN_ERROR, NO_INDEX, NO_INDEX),
+            Ty::ProcessError => self.builtin_choice_type(BUILTIN_PROCESS_ERROR, NO_INDEX, NO_INDEX),
+            Ty::ExitReason => self.builtin_choice_type(BUILTIN_EXIT_REASON, NO_INDEX, NO_INDEX),
+            Ty::SpawnOptions => self.spawn_options(),
+            Ty::InboxItem(t) => {
+                let msg = self.codegen_type(*t, depth + 1)?;
+                self.builtin_choice_type(BUILTIN_INBOX_ITEM, msg, NO_INDEX)
+            }
+            Ty::Pid(t) => {
+                let msg = self.codegen_type(*t, depth + 1)?;
+                self.message_handle(Capability::Pid, msg)
+            }
+            Ty::Mailbox(t) => {
+                let msg = self.codegen_type(*t, depth + 1)?;
+                self.message_handle(Capability::Mailbox, msg)
+            }
             Ty::SqliteRows => self.builtin_sqlite_rows_type(),
             Ty::Fn { params, ret } => {
                 if (params.len() as u64) > MO_LIMIT_PARAMETERS {
@@ -752,6 +911,26 @@ impl<'a> Compiler<'a> {
 
     fn lower_sig_type(&mut self, st: &SigTy) -> Option<u32> {
         match st {
+            SigTy::Choice(tag, arg) => {
+                let msg = match arg {
+                    Some(t) => self.lower_sig_type(t)?,
+                    None => NO_INDEX,
+                };
+                self.builtin_choice_type(*tag, msg, NO_INDEX)
+            }
+            SigTy::SpawnOptions => self.spawn_options(),
+            SigTy::Handle(cap, t) => {
+                let msg = self.lower_sig_type(t)?;
+                self.message_handle(*cap, msg)
+            }
+            SigTy::Function(params, ret) => {
+                let mut td = bare_type(TypeKind::Function);
+                for p in params {
+                    td.parameters.push(self.lower_sig_type(p)?);
+                }
+                td.result = self.lower_sig_type(ret)?;
+                self.intern_type(td)
+            }
             SigTy::Resolved(id) => Some(*id),
             SigTy::Scalar(TypeKind::Range) => {
                 self.range_int = self.scalar_type(TypeKind::Int)?;
@@ -1103,7 +1282,7 @@ impl<'a> Compiler<'a> {
 
     pub fn lookup_constructor(&mut self, ty: u32, key: &str) -> Option<u32> {
         if self.types.items[ty as usize].kind == TypeKind::Record {
-            debug_assert!(key == "Entry" || key == "Rows");
+            debug_assert!(matches!(key, "Entry" | "Rows" | "SpawnOptions"));
             return Some(0);
         }
         if self.constructors.len() < self.types.items.len() {

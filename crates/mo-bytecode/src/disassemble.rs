@@ -366,6 +366,9 @@ impl<'a> Printer<'a> {
                     };
                     self.text(" ")?;
                     self.text(cap.name())?;
+                    for &p in &t.parameters {
+                        self.number(" t", p)?;
+                    }
                 }
                 TypeKind::Unit
                 | TypeKind::Bool

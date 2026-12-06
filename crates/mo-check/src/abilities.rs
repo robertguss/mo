@@ -796,7 +796,16 @@ impl<'a> AbilityContext<'a> {
                     items.push(SubProofItem::Fixed(blob_text));
                     continue;
                 }
-                let field_ty = if ty_name == "Sqlite.Value" {
+                let field_ty = if ty_name == "Process.SpawnOptions" {
+                    int_ty
+                } else if ty_name == "Process.InboxItem" {
+                    match (data.name, j) {
+                        ("Message", _) => self.signatures.types.get(ty_id).arguments[0],
+                        ("Down", 0) => self.signatures.types.intern_builtin("MonitorRef"),
+                        ("Exit", 0) => self.signatures.types.intern_builtin("ProcessId"),
+                        _ => self.signatures.types.intern_builtin("Process.ExitReason"),
+                    }
+                } else if ty_name == "Sqlite.Value" {
                     match data.name {
                         "Integer" => int_ty,
                         "Real" => float_ty,
@@ -886,7 +895,14 @@ impl<'a> AbilityContext<'a> {
                 && is_capability_name(&ty.name);
             ty.kind == SourceTypeKind::Function
                 || is_actor
-                || is_cap
+                || (is_cap
+                    && !matches!(
+                        (ty.name.as_str(), ability),
+                        (
+                            "MonitorRef" | "ProcessId",
+                            SourceAbility::Equal | SourceAbility::Hash
+                        ) | ("ProcessId", SourceAbility::Text)
+                    ))
                 || (ability == SourceAbility::Number && !numeric)
                 || (ability == SourceAbility::Hash && ty.is_builtin_named("Float"))
                 || (ability == SourceAbility::Text && ty.is_builtin_named("Bytes"))
@@ -1118,6 +1134,13 @@ impl<'a> AbilityContext<'a> {
                                     | "SqliteError"
                                     | "Sqlite.Value"
                                     | "Sqlite.Rows"
+                                    | "Process.SendError"
+                                    | "Process.ReceiveError"
+                                    | "Process.SpawnError"
+                                    | "Process.ProcessError"
+                                    | "Process.ExitReason"
+                                    | "Process.InboxItem"
+                                    | "Process.SpawnOptions"
                             )
                     };
                     if is_derived_native {

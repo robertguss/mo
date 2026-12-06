@@ -934,14 +934,7 @@ impl<'a> InferState<'a> {
             .filter(|&n| self.node(n).kind == SyntaxKind::Call)
             .and_then(|n| self.node(n).children.first().copied().flatten());
         let builtin = if start_call_args.is_some() {
-            builtin_case_by_name(
-                self.node_text(name_nid),
-                if qualified {
-                    Some(self.node_text(c0))
-                } else {
-                    None
-                },
-            )
+            self.resolve_builtin_case(name_nid, qualified.then_some(c0))
         } else {
             None
         };

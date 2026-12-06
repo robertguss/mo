@@ -407,18 +407,15 @@ pub(crate) fn lower_cps_application(
             if app_op == "mcp_call" {
                 return lower_apitest_mcp_call(b.p, args[0], args[1], args[2], args[3]);
             }
-            let slot = match app_op {
-                "send" => 0,
-                "run_job" => 1,
-                "routes" => 2,
-                "openapi_json" => 3,
-                _ => {
-                    return b
-                        .p
-                        .refuse(ErrorCode::LowerUnfinished, "unknown ApiTest.App operation");
-                }
+            let Some(slot) = mo_def::API_TEST_METHODS
+                .iter()
+                .position(|&name| name == app_op)
+            else {
+                return b
+                    .p
+                    .refuse(ErrorCode::LowerUnfinished, "unknown ApiTest.App operation");
             };
-            let func = b.p.expr_proj(args[0], slot)?;
+            let func = crate::apis::app_method(b.p, args[0], slot)?;
             let call_args = args[1..].to_vec();
             b.p.charge_alloc(call_args.len(), 8, 8)?;
             return b.p.alloc_expr(Expr::App {
@@ -667,6 +664,33 @@ pub(crate) fn lower_cps_application(
             }
         }
 
+        let process_op = match native {
+            "Processes.spawn" => Some(mo_def::core_ops::CoreProcessOp::ProcessesSpawn),
+            "Processes.spawn_linked" => Some(mo_def::core_ops::CoreProcessOp::ProcessesSpawnLinked),
+            "Processes.open_mailbox" => Some(mo_def::core_ops::CoreProcessOp::ProcessesOpenMailbox),
+
+            "Processes.monitor" => Some(mo_def::core_ops::CoreProcessOp::ProcessesMonitor),
+
+            "Pid.send" => Some(mo_def::core_ops::CoreProcessOp::PidSend),
+            "Pid.send_wait" => Some(mo_def::core_ops::CoreProcessOp::PidSendWait),
+            "Pid.alive?" => Some(mo_def::core_ops::CoreProcessOp::PidAlive),
+            "Pid.id" => Some(mo_def::core_ops::CoreProcessOp::PidId),
+            "Mailbox.receive" => Some(mo_def::core_ops::CoreProcessOp::MailboxReceive),
+            "Mailbox.receive_signal" => Some(mo_def::core_ops::CoreProcessOp::MailboxReceiveSignal),
+            "Mailbox.trap_exits" => Some(mo_def::core_ops::CoreProcessOp::MailboxTrapExits),
+            "Mailbox.len" => Some(mo_def::core_ops::CoreProcessOp::MailboxLen),
+            "Mailbox.close" => Some(mo_def::core_ops::CoreProcessOp::MailboxClose),
+            _ => None,
+        };
+        if let Some(op) = process_op {
+            let Some(arg) = r.arguments.first() else {
+                return b
+                    .p
+                    .refuse(ErrorCode::LowerUnfinished, "missing process message type");
+            };
+            let ty = b.lower_ty(arg.ty)?;
+            return b.p.expr_prim(Prim::Io(IoOp::Process(op, ty)), args);
+        }
         if let Some(prim) = match_static_prim(native) {
             return b.p.expr_prim(prim, args);
         }
@@ -829,7 +853,12 @@ pub(crate) fn lower_cps_application(
         }
         if matches!(
             native,
-            "Entry.name" | "Entry.kind" | "Sqlite.Rows.columns" | "Sqlite.Rows.rows"
+            "Entry.name"
+                | "Entry.kind"
+                | "Sqlite.Rows.columns"
+                | "Sqlite.Rows.rows"
+                | "Process.SpawnOptions.mailbox_capacity"
+                | "Process.SpawnOptions.max_heap_bytes"
         ) {
             let field = r.field.unwrap_or(0);
             let base = b.lower_ty(b.row(r.operands[0]).ty)?;
@@ -1321,6 +1350,19 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Console.write_bytes" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ConsoleWriteBytes))),
         "Console.isatty?" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ConsoleIsatty))),
         "Console.fake_bytes" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ConsoleFakeBytes))),
+
+        "Processes.max_children" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::ProcessesMaxChildren,
+        ))),
+
+        "Processes.demonitor" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ProcessesDemonitor))),
+        "Processes.link" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ProcessesLink))),
+        "Processes.unlink" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ProcessesUnlink))),
+        "Processes.stop" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ProcessesStop))),
+        "Processes.self_id" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ProcessesSelfId))),
+        "Processes.alive?" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ProcessesAlive))),
+        "Processes.simulated" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ProcessesSimulated))),
+
         "Console.written_bytes" => Some(Prim::Io(IoOp::Nullary(
             CoreIoNullaryOp::ConsoleWrittenBytes,
         ))),
@@ -1516,40 +1558,7 @@ fn match_set_op(native: &str) -> Option<CoreSetOp> {
 }
 
 fn is_builtin_ctor_native(native: &str) -> bool {
-    matches!(
-        native,
-        "None"
-            | "Some"
-            | "Ok"
-            | "Error"
-            | "Less"
-            | "Equal"
-            | "Greater"
-            | "NotFound"
-            | "NotAllowed"
-            | "NotText"
-            | "Failed"
-            | "Entry"
-            | "File"
-            | "Folder"
-            | "Link"
-            | "Other"
-            | "ServiceDown"
-            | "ToolFailed"
-            | "UnknownHost"
-            | "Refused"
-            | "TimedOut"
-            | "Closed"
-            | "Broken"
-            | "Certificate"
-            | "OutsideFolder"
-            | "NotPermitted"
-            | "SqlFailed"
-            | "Null"
-            | "Integer"
-            | "Real"
-            | "String"
-            | "Blob"
-            | "Rows"
-    )
+    mo_check::BUILTIN_CASES
+        .iter()
+        .any(|case| case.name == native)
 }

@@ -15,13 +15,13 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 ## Current Position
 
 - **Active Phase:** Phase 2 — BEAM Process Runtime & VOPR Simulator
-- **Active Milestone:** `2.1` Process Surface & Capability Confinement `[GATE]`
-- **Next Required Action:** Implement Milestone `2.1` per the ratified [Phase 2 Design Memo](plans/phase-2-design-memo.md) (Phase 2–6 Governance Gate memos are ratified under `docs/plans/`).
+- **Active Milestone:** `2.2` Isolated-Heap Preemptive VM Scheduler, Links, Monitors & Supervisors `[GATE]`
+- **Next Required Action:** Implement Milestone `2.2` per the ratified [Phase 2 Design Memo](plans/phase-2-design-memo.md).
 
 | Phase | Focus | Progress | Status |
 | --- | --- | --- | --- |
 | **Phase 1** | Clean House (subtract dead weight, stale docs & comments) | 4 / 4 | Done |
-| **Phase 2** | BEAM Process Runtime & VOPR Simulator | 0 / 3 | In Progress |
+| **Phase 2** | BEAM Process Runtime & VOPR Simulator | 1 / 3 | In Progress |
 | **Phase 3** | Thin `HttpServer` Brick & Pure-Mo Web / Arvo | 0 / 3 | Pending |
 | **Phase 4** | Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain | 0 / 2 | Pending |
 | **Phase 5** | Deterministic Verification Suite (`pstack` in Mo) | 0 / 4 | Pending |
@@ -74,7 +74,7 @@ foundations.
 Build Mo's core two-role concurrency architecture (`process` alongside `durable actor`) with fault
 isolation, capability confinement, and deterministic simulation.
 
-- [ ] **2.1 Process Surface & Capability Confinement `[GATE]`**
+- [x] **2.1 Process Surface & Capability Confinement `[GATE]`**
   - **Build:** `process` syntax and types (`Process`, `Pid`, `Mailbox`, `MonitorRef`), dynamic
     `spawn` accepting only explicitly passed/attenuated capabilities, mandatory bounded mailbox
     limits in `crates/mo-def/defs/limits.h`, mandatory deadlines on blocking receive/call, Bison

@@ -155,6 +155,7 @@ def ioOps : List (String × IoOp) :=
    ("commandRunStdinRaw", .commandRunStdinRaw),
    ("commandSpawnStdinRaw", .commandSpawnStdinRaw),
    ("commandProcessWriteStdinRaw", .commandProcessWriteStdinRaw),
+   ("processesMaxChildren", .processesMaxChildren), ("processesDemonitor", .processesDemonitor), ("processesLink", .processesLink), ("processesUnlink", .processesUnlink), ("processesStop", .processesStop), ("processesSelfId", .processesSelfId), ("processesAlive", .processesAlive), ("processesSimulated", .processesSimulated),
    ("commandProcessCloseStdinRaw", .commandProcessCloseStdinRaw),
    ("clockMonotonic", .clockMonotonic),
    ("filesInMemoryBytes", .filesInMemoryBytes),
@@ -184,6 +185,19 @@ def ioOps : List (String × IoOp) :=
    ("commandProcessKillRaw", .commandProcessKillRaw), ("commandProcessWaitRaw", .commandProcessWaitRaw),
    ("commandProcessPollRaw", .commandProcessPollRaw)]
 def ioOut : IoOp → Sexp
+  | .processesSpawn t => tag "processesSpawn" [tyOut t]
+  | .processesSpawnLinked t => tag "processesSpawnLinked" [tyOut t]
+  | .processesOpenMailbox t => tag "processesOpenMailbox" [tyOut t]
+  | .processesMonitor t => tag "processesMonitor" [tyOut t]
+  | .pidSend t => tag "pidSend" [tyOut t]
+  | .pidSendWait t => tag "pidSendWait" [tyOut t]
+  | .pidAlive t => tag "pidAlive" [tyOut t]
+  | .pidId t => tag "pidId" [tyOut t]
+  | .mailboxReceive t => tag "mailboxReceive" [tyOut t]
+  | .mailboxReceiveSignal t => tag "mailboxReceiveSignal" [tyOut t]
+  | .mailboxTrapExits t => tag "mailboxTrapExits" [tyOut t]
+  | .mailboxLen t => tag "mailboxLen" [tyOut t]
+  | .mailboxClose t => tag "mailboxClose" [tyOut t]
   | .readText ro => tag "readText" [boolean ro]
   | .readBytes ro => tag "readBytes" [boolean ro]
   | .list ro => tag "list" [boolean ro]
@@ -192,6 +206,19 @@ def ioOut : IoOp → Sexp
   | .within ro => tag "within" [boolean ro]
   | o => enumOut ioOps o
 def ioIn : Sexp → Parse IoOp
+  | .node [.atom "processesSpawn", t] => return .processesSpawn (← tyIn t)
+  | .node [.atom "processesSpawnLinked", t] => return .processesSpawnLinked (← tyIn t)
+  | .node [.atom "processesOpenMailbox", t] => return .processesOpenMailbox (← tyIn t)
+  | .node [.atom "processesMonitor", t] => return .processesMonitor (← tyIn t)
+  | .node [.atom "pidSend", t] => return .pidSend (← tyIn t)
+  | .node [.atom "pidSendWait", t] => return .pidSendWait (← tyIn t)
+  | .node [.atom "pidAlive", t] => return .pidAlive (← tyIn t)
+  | .node [.atom "pidId", t] => return .pidId (← tyIn t)
+  | .node [.atom "mailboxReceive", t] => return .mailboxReceive (← tyIn t)
+  | .node [.atom "mailboxReceiveSignal", t] => return .mailboxReceiveSignal (← tyIn t)
+  | .node [.atom "mailboxTrapExits", t] => return .mailboxTrapExits (← tyIn t)
+  | .node [.atom "mailboxLen", t] => return .mailboxLen (← tyIn t)
+  | .node [.atom "mailboxClose", t] => return .mailboxClose (← tyIn t)
   | .node [.atom "readText", ro] => return .readText (← asBool ro)
   | .node [.atom "readBytes", ro] => return .readBytes (← asBool ro)
   | .node [.atom "list", ro] => return .list (← asBool ro)

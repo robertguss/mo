@@ -624,7 +624,36 @@ pub fn resolve_operation(prim: &Prim) -> Option<Operation> {
         Prim::Structural(_) => PrimId::TextStructural,
         Prim::Io(op) => {
             let host = match op {
+                IoOp::Process(op, _) => match op {
+                    mo_def::core_ops::CoreProcessOp::ProcessesSpawn => HostOpId::ProcessesSpawn,
+                    mo_def::core_ops::CoreProcessOp::ProcessesSpawnLinked => {
+                        HostOpId::ProcessesSpawnLinked
+                    }
+                    mo_def::core_ops::CoreProcessOp::ProcessesOpenMailbox => {
+                        HostOpId::ProcessesOpenMailbox
+                    }
+                    mo_def::core_ops::CoreProcessOp::ProcessesMonitor => HostOpId::ProcessesMonitor,
+                    mo_def::core_ops::CoreProcessOp::PidSend => HostOpId::PidSend,
+                    mo_def::core_ops::CoreProcessOp::PidSendWait => HostOpId::PidSendWait,
+                    mo_def::core_ops::CoreProcessOp::PidAlive => HostOpId::PidAlive,
+                    mo_def::core_ops::CoreProcessOp::PidId => HostOpId::PidId,
+                    mo_def::core_ops::CoreProcessOp::MailboxReceive => HostOpId::MailboxReceive,
+                    mo_def::core_ops::CoreProcessOp::MailboxReceiveSignal => {
+                        HostOpId::MailboxReceiveSignal
+                    }
+                    mo_def::core_ops::CoreProcessOp::MailboxTrapExits => HostOpId::MailboxTrapExits,
+                    mo_def::core_ops::CoreProcessOp::MailboxLen => HostOpId::MailboxLen,
+                    mo_def::core_ops::CoreProcessOp::MailboxClose => HostOpId::MailboxClose,
+                },
                 IoOp::Nullary(n) => match n {
+                    CoreIoNullaryOp::ProcessesMaxChildren => HostOpId::ProcessesMaxChildren,
+                    CoreIoNullaryOp::ProcessesDemonitor => HostOpId::ProcessesDemonitor,
+                    CoreIoNullaryOp::ProcessesLink => HostOpId::ProcessesLink,
+                    CoreIoNullaryOp::ProcessesUnlink => HostOpId::ProcessesUnlink,
+                    CoreIoNullaryOp::ProcessesStop => HostOpId::ProcessesStop,
+                    CoreIoNullaryOp::ProcessesSelfId => HostOpId::ProcessesSelfId,
+                    CoreIoNullaryOp::ProcessesAlive => HostOpId::ProcessesAlive,
+                    CoreIoNullaryOp::ProcessesSimulated => HostOpId::ProcessesSimulated,
                     CoreIoNullaryOp::ArgsList => HostOpId::ArgsList,
                     CoreIoNullaryOp::EnvGet => HostOpId::EnvGet,
                     CoreIoNullaryOp::Print => HostOpId::ConsolePrint,

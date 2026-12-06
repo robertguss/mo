@@ -483,7 +483,14 @@ fn derive_order(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<()> {
         | Ty::NetworkError
         | Ty::SqliteValue
         | Ty::SqliteRows
-        | Ty::SqliteError => {
+        | Ty::SqliteError
+        | Ty::SendError
+        | Ty::ReceiveError
+        | Ty::SpawnError
+        | Ty::ProcessError
+        | Ty::ExitReason
+        | Ty::SpawnOptions
+        | Ty::InboxItem(_) => {
             let ctors = lower_ctors(p, ty)?;
             let p0 = p.instances[inst_idx].fun.params[0].name.clone();
             let p1 = p.instances[inst_idx].fun.params[1].name.clone();
@@ -556,6 +563,8 @@ fn derive_order(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<()> {
         | Ty::Set(_)
         | Ty::Simulation
         | Ty::Fn { .. }
+        | Ty::Pid(_)
+        | Ty::Mailbox(_)
         | Ty::Cap(_) => {
             return p.refuse(
                 ErrorCode::LowerUnfinished,
@@ -808,7 +817,14 @@ fn derive_text(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<()> {
         | Ty::NetworkError
         | Ty::SqliteValue
         | Ty::SqliteRows
-        | Ty::SqliteError => {
+        | Ty::SqliteError
+        | Ty::SendError
+        | Ty::ReceiveError
+        | Ty::SpawnError
+        | Ty::ProcessError
+        | Ty::ExitReason
+        | Ty::SpawnOptions
+        | Ty::InboxItem(_) => {
             let ctors = lower_ctors(p, ty)?;
             let p0 = p.instances[inst_idx].fun.params[0].name.clone();
             let mut arms = Vec::with_capacity(ctors.len());
@@ -877,6 +893,8 @@ fn derive_text(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<()> {
         | Ty::Duration
         | Ty::Simulation
         | Ty::Fn { .. }
+        | Ty::Pid(_)
+        | Ty::Mailbox(_)
         | Ty::Cap(_) => {
             return p.refuse(
                 ErrorCode::LowerUnfinished,

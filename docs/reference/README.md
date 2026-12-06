@@ -922,8 +922,8 @@ A type with `Hash` or `Order` also has `Equal`. Ability names appear only after
 `Equal`, `Hash`, `Order` and `Text` automatically whenever all their fields
 have them. Equality compares field by field; maps compare their entries, and
 sets their elements, in any order. Order compares fields in the order they are declared, and
-cases in the order they are declared. Functions and capabilities have no
-abilities. The built-in types have these:
+cases in the order they are declared. Functions have no abilities. Among capabilities, only `MonitorRef` and
+`ProcessId` have abilities (section 11.4). The built-in types have these:
 
 | Type | `Equal` | `Hash` | `Order` | `Text` | `Number` |
 | --- | --- | --- | --- | --- | --- |
@@ -1078,7 +1078,7 @@ ceiling on that package's own code. No binding or expression in the package's fu
 constants or actors may have a type that is a capability outside the list, or that holds one
 in a field at any depth (E1111). So with `allow = []` the package's code cannot name, receive,
 store or call a capability. `Files` covers `ReadFiles` and `Files.File`, `Network` covers
-`Connection`, and `Sqlite` and `Command` cover `Sqlite.Database` and `Command.Process`; `ReadFiles` alone does not cover `Files.File`. A package's examples and
+`Connection`, and `Sqlite` and `Command` cover `Sqlite.Database` and `Command.Process`; `ReadFiles` alone does not cover `Files.File`. `Processes` covers `Pid`, `Mailbox`, `MonitorRef` and `ProcessId`. A package's examples and
 tests are not held to the list. An entry without `allow` sets no ceiling. The entry program's
 own `allow` for a package is final: no other package's `mo.toml` widens it, and two entries for
 one package in the entry program's `mo.toml` allow only what both list. It holds for every file
@@ -1220,16 +1220,35 @@ summary = try summarize(files.within("reports").read_only)
 
 - Records may hold capabilities, so a function that needs several can take one
   record.
-- Anonymous functions can't capture capabilities, or values holding them, when
+- Except at the spawn boundaries below, anonymous functions can't capture capabilities, or values holding them, when
   they can escape (bound to a name, stored, or returned); an inline lambda
   passed directly to a non-escaping function parameter borrows outer
   capabilities safely for the duration of that call. Otherwise pass capabilities
   as parameters.
 - Only the runtime makes real capabilities. Tests, examples and promises use
   fakes (section 12.4).
-- Capabilities have no abilities: they can't be compared, printed or used as
-  keys.
+- `MonitorRef` and `ProcessId` support `Equal` and `Hash`. Only `ProcessId`
+  also supports `Text`. Other capabilities have no abilities.
 - There are no log statements. To report something, print it or return it.
+
+- A `Pid(T)` can be copied and sent. A `Mailbox(T)` belongs to its receiving
+  process. At any depth, messages may contain only data, typed Pids, monitor
+  references and process identifiers. Functions, actor handles and OS
+  capabilities are excluded. Durable state excludes all capabilities.
+- Workers passed to `Processes.spawn`, `Processes.spawn_linked` or their
+  `Process` wrappers may capture message values, shareable capabilities,
+  actor handles and closures whose captures obey the same rule. This applies
+  through records and collections. A mailbox, file handle, connection,
+  database handle, command process, random stream or test app cannot cross spawn.
+- Mailboxes default to 256 entries and allow at most 4096. Handle the result of
+  `pid.send(message)` (`Full`, `Dead` or `TooLarge` on failure). Supply a
+  duration to `send_wait`, `receive`, `receive_signal` and `Process.ask`.
+  Receive reports `Process.TimedOut` or `Process.Closed`. Ask uses
+  `Process.AskTimedOut`. Constructor names remain unique within a module
+  (section 4.2), including when imported under an alias.
+- Use `processes.stop_process(id, timeout)` to request shutdown. An absent
+  process can yield `Process.NotAlive`. The keyword `stop` still reports a bug.
+  Only spec code can construct `Processes.simulated(seed)`.
 
 ### 11.5 Actor handlers and persistence rules
 
@@ -2917,6 +2936,10 @@ variables and rejects loader-sensitive names, PATH, and TMPDIR.
 `allow_workspace_paths` grants paths resolved within the command folder.
 `allow_read_path` grants read access to a path resolved through ReadFiles.
 Commands take up to 512 arguments and 1 MiB of argument bytes.
+
+**[Process](../../lib/process.mo)** provides `default_options`, `spawn`,
+`spawn_linked`, `with_mailbox` and `ask`. Its monitor, link, unlink and
+stop_process helpers accept a typed Pid. See section 11.4.
 
 **[Task](../../lib/task.mo)**, after `use Task`, runs tasks with a bounded lifetime.
 `Task.all` takes a list of zero-argument functions and returns results in

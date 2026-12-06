@@ -351,6 +351,9 @@ fn scalar_text_bounded(
             if let Value::Ref(r) = value
                 && let HeapObj::Capability(cap) = r.obj()
             {
+                if cap.kind == mo_bytecode::Capability::ProcessId {
+                    return push_str_bounded(out, &format!("ProcessId({})", cap.identity()), limit);
+                }
                 push_char_bounded(out, '<', limit)
                     && push_str_bounded(out, cap.kind.name(), limit)
                     && push_char_bounded(out, '>', limit)

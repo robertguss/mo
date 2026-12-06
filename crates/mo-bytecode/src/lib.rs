@@ -156,10 +156,19 @@ pub enum Capability {
     SecureRandom = 13,
     File = 14,
     Process = 15,
+    Processes = 18,
+    Pid = 19,
+    Mailbox = 20,
+    MonitorRef = 21,
+    ProcessId = 22,
 }
 
 impl Capability {
-    pub const COUNT: usize = 16;
+    pub const COUNT: usize = 21;
+
+    pub const fn has_message(self) -> bool {
+        matches!(self, Self::Pid | Self::Mailbox)
+    }
 
     pub const fn from_u32(v: u32) -> Option<Self> {
         match v {
@@ -179,6 +188,11 @@ impl Capability {
             13 => Some(Self::SecureRandom),
             14 => Some(Self::File),
             15 => Some(Self::Process),
+            18 => Some(Self::Processes),
+            19 => Some(Self::Pid),
+            20 => Some(Self::Mailbox),
+            21 => Some(Self::MonitorRef),
+            22 => Some(Self::ProcessId),
             _ => None,
         }
     }
@@ -201,6 +215,11 @@ impl Capability {
             Self::SecureRandom => "SecureRandom",
             Self::File => "Files.File",
             Self::Process => "Command.Process",
+            Self::Processes => "Processes",
+            Self::Pid => "Pid",
+            Self::Mailbox => "Mailbox",
+            Self::MonitorRef => "MonitorRef",
+            Self::ProcessId => "ProcessId",
         }
     }
 }

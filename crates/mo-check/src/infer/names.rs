@@ -362,6 +362,26 @@ impl<'a> InferState<'a> {
         }
     }
 
+    pub(crate) fn resolve_builtin_case(
+        &mut self,
+        name: NodeId,
+        prefix: Option<NodeId>,
+    ) -> Option<&'static crate::types::BuiltinCase> {
+        let scope = self.interfaces.scope(self.enclosing.module);
+        let alias = prefix.and_then(|p| self.find_alias_idx(scope, p));
+        let module = if let Some(i) = alias {
+            let target = self.interfaces.scope(scope.aliases[i].module);
+            if !target.library {
+                return None;
+            }
+            Some(target.name.as_deref()?.as_bytes())
+        } else {
+            prefix.map(|p| self.node_text(p))
+        };
+        let case = builtin_case_by_name(self.node_text(name), module)?;
+        self.use_alias(alias, name).then_some(case)
+    }
+
     pub(crate) fn prefix_module(&mut self, prefix: NodeId) -> (Option<ModuleId>, Option<usize>) {
         let scope = self.interfaces.scope(self.enclosing.module);
         if let Some(idx) = self.find_alias_idx(scope, prefix) {
@@ -1160,11 +1180,10 @@ impl<'a> InferState<'a> {
             }
         }
 
-        let node_bytes = self.node_text(node);
-        let pref_bytes = prefix.map(|p| self.node_text(p));
-        if let Some(builtin) = builtin_case_by_name(node_bytes, pref_bytes) {
+        if let Some(builtin) = self.resolve_builtin_case(node, prefix) {
             return self.builtin_construct(builtin, None, None);
         }
+        let node_bytes = self.node_text(node);
         if let Some(pref) = prefix
             && self.node(pref).kind == SyntaxKind::CapName
         {

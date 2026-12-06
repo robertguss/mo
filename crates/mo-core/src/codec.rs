@@ -659,6 +659,7 @@ impl<'a> Decoder<'a> {
         enum TyTask {
             Enter { id: u32, depth: usize },
             BuildList,
+            BuildProcess(fn(TyId) -> Ty),
             BuildSet,
             BuildOption,
             BuildMap,
@@ -700,6 +701,12 @@ impl<'a> Decoder<'a> {
                         "networkError" => Some(Ty::NetworkError),
                         "sqliteValue" => Some(Ty::SqliteValue),
                         "sqliteRows" => Some(Ty::SqliteRows),
+                        "sendError" => Some(Ty::SendError),
+                        "receiveError" => Some(Ty::ReceiveError),
+                        "spawnError" => Some(Ty::SpawnError),
+                        "processError" => Some(Ty::ProcessError),
+                        "exitReason" => Some(Ty::ExitReason),
+                        "spawnOptions" => Some(Ty::SpawnOptions),
                         "sqliteError" => Some(Ty::SqliteError),
                         _ => None,
                     };
@@ -718,6 +725,30 @@ impl<'a> Decoder<'a> {
                             self.expect_arity(id, args, 1)?;
                             let cap = self.decode_cap(args[0], depth + 1)?;
                             results.push(self.arena.alloc_ty(Ty::Cap(cap)));
+                        }
+                        "pid" => {
+                            self.expect_arity(id, args, 1)?;
+                            tasks.push(TyTask::BuildProcess(Ty::Pid));
+                            tasks.push(TyTask::Enter {
+                                id: args[0],
+                                depth: depth + 1,
+                            });
+                        }
+                        "mailbox" => {
+                            self.expect_arity(id, args, 1)?;
+                            tasks.push(TyTask::BuildProcess(Ty::Mailbox));
+                            tasks.push(TyTask::Enter {
+                                id: args[0],
+                                depth: depth + 1,
+                            });
+                        }
+                        "inboxItem" => {
+                            self.expect_arity(id, args, 1)?;
+                            tasks.push(TyTask::BuildProcess(Ty::InboxItem));
+                            tasks.push(TyTask::Enter {
+                                id: args[0],
+                                depth: depth + 1,
+                            });
                         }
                         "list" => {
                             self.expect_arity(id, args, 1)?;
@@ -803,6 +834,10 @@ impl<'a> Decoder<'a> {
                             ));
                         }
                     }
+                }
+                TyTask::BuildProcess(build) => {
+                    let elem = pop_item(&mut results, root_id)?;
+                    results.push(self.arena.alloc_ty(build(elem)));
                 }
                 TyTask::BuildList => {
                     let elem = pop_item(&mut results, root_id)?;
@@ -1225,6 +1260,11 @@ impl<'a> Decoder<'a> {
                         }
                     }
                     other => {
+                        if let Some(op) = mo_def::core_ops::CoreProcessOp::from_wire_name(other) {
+                            self.expect_arity(args[0], iargs, 1)?;
+                            let ty = self.decode_ty(iargs[0], child_depth + 1)?;
+                            return Ok(Prim::Io(IoOp::Process(op, ty)));
+                        }
                         let Some(n) = CoreIoNullaryOp::from_wire_name(other) else {
                             return Err(self.pool.err_node(
                                 args[0],
@@ -2818,6 +2858,30 @@ impl<'a> Printer<'a> {
                             self.write_cap(*cap, cd)?;
                             self.push_byte(b')')?;
                         }
+                        Ty::SendError => self.write_nullary("sendError", depth)?,
+                        Ty::ReceiveError => self.write_nullary("receiveError", depth)?,
+                        Ty::SpawnError => self.write_nullary("spawnError", depth)?,
+                        Ty::ProcessError => self.write_nullary("processError", depth)?,
+                        Ty::ExitReason => self.write_nullary("exitReason", depth)?,
+                        Ty::SpawnOptions => self.write_nullary("spawnOptions", depth)?,
+                        Ty::Pid(elem) => {
+                            self.begin_tagged("pid", depth)?;
+                            self.push_byte(b' ')?;
+                            stack.push(Task::Close);
+                            stack.push(Task::Ty(*elem, cd));
+                        }
+                        Ty::Mailbox(elem) => {
+                            self.begin_tagged("mailbox", depth)?;
+                            self.push_byte(b' ')?;
+                            stack.push(Task::Close);
+                            stack.push(Task::Ty(*elem, cd));
+                        }
+                        Ty::InboxItem(elem) => {
+                            self.begin_tagged("inboxItem", depth)?;
+                            self.push_byte(b' ')?;
+                            stack.push(Task::Close);
+                            stack.push(Task::Ty(*elem, cd));
+                        }
                         Ty::List(elem) => {
                             self.begin_tagged("list", depth)?;
                             self.push_byte(b' ')?;
@@ -3167,6 +3231,12 @@ impl<'a> Printer<'a> {
                 self.begin_tagged("io", depth)?;
                 self.push_byte(b' ')?;
                 match op {
+                    IoOp::Process(op, ty) => {
+                        self.begin_tagged(op.wire_name(), cd)?;
+                        self.push_byte(b' ')?;
+                        self.write_ty(*ty, cd + 1)?;
+                        self.push_byte(b')')?;
+                    }
                     IoOp::Nullary(n) => self.write_nullary(n.wire_name(), cd)?,
                     IoOp::ReadText { ro } => {
                         self.begin_tagged("readText", cd)?;

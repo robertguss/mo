@@ -20,6 +20,11 @@ fn is_compound(kind: TypeKind) -> bool {
 
 fn scalar_compare(kind: TypeKind, a: &Value, b: &Value, order: bool) -> Option<Ordering> {
     match kind {
+        TypeKind::Capability => Some(
+            a.as_capability()
+                .identity()
+                .cmp(&b.as_capability().identity()),
+        ),
         TypeKind::Unit => Some(Ordering::Equal),
         TypeKind::Bool => match (a, b) {
             (Value::Bool(x), Value::Bool(y)) => Some(x.cmp(y)),

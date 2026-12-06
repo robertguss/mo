@@ -86,11 +86,14 @@ partial def structural (p : Program) (t : Ty) (v : Value) (nested : Bool := fals
         | .network => "<Network>" | .connection => "<Connection>"
         | .sqlite => "<Sqlite>" | .database => "<Sqlite.Database>" | .command => "<Command>"
         | .secureRandom => "<SecureRandom>" | .file => "<Files.File>" | .process => "<Command.Process>"
+        | .processes => "<Processes>"
+        | .monitorRef => "<MonitorRef>"
+        | .processId => "<ProcessId>"
         else (valueOut (.cap c root fake)).render)
   | _, _ => throw "value does not match result type"
 where
   tNameFields := match t with
-    | .data _ | .fileError | .networkError | .sqliteRows | .sqliteError | .entry => true
+    | .spawnOptions | .exitReason | .inboxItem _ | .data _ | .fileError | .networkError | .sqliteRows | .sqliteError | .entry => true
     | _ => false
 
 end MoCore.Text

@@ -851,6 +851,29 @@ impl HostContext {
             }
         }
         match op {
+            HostOpId::ProcessesSpawn
+            | HostOpId::ProcessesSpawnLinked
+            | HostOpId::ProcessesOpenMailbox
+            | HostOpId::ProcessesMaxChildren
+            | HostOpId::ProcessesMonitor
+            | HostOpId::ProcessesDemonitor
+            | HostOpId::ProcessesLink
+            | HostOpId::ProcessesUnlink
+            | HostOpId::ProcessesStop
+            | HostOpId::ProcessesSelfId
+            | HostOpId::ProcessesAlive
+            | HostOpId::ProcessesSimulated
+            | HostOpId::PidSend
+            | HostOpId::PidSendWait
+            | HostOpId::PidAlive
+            | HostOpId::PidId
+            | HostOpId::MailboxReceive
+            | HostOpId::MailboxReceiveSignal
+            | HostOpId::MailboxTrapExits
+            | HostOpId::MailboxLen
+            | HostOpId::MailboxClose => Err(HostError::Internal {
+                reason: "process operation requires the VM scheduler",
+            }),
             HostOpId::ArgsList => {
                 let state = downcast_cap::<ArgsState>(&args[0], "Args capability");
                 Ok(state.list.clone())

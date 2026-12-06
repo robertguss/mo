@@ -352,6 +352,15 @@ pub(crate) fn lower_literal(
         | Ty::SqliteValue
         | Ty::SqliteRows
         | Ty::SqliteError
+        | Ty::SendError
+        | Ty::ReceiveError
+        | Ty::SpawnError
+        | Ty::ProcessError
+        | Ty::ExitReason
+        | Ty::SpawnOptions
+        | Ty::InboxItem(_)
+        | Ty::Pid(_)
+        | Ty::Mailbox(_)
         | Ty::Fn { .. }
         | Ty::Cap(_) => {
             return p.refuse(ErrorCode::LowerUnfinished, "unsupported literal type");
@@ -413,6 +422,15 @@ pub(crate) fn lower_operator(
             | Ty::SqliteValue
             | Ty::SqliteRows
             | Ty::SqliteError
+            | Ty::SendError
+            | Ty::ReceiveError
+            | Ty::SpawnError
+            | Ty::ProcessError
+            | Ty::ExitReason
+            | Ty::SpawnOptions
+            | Ty::InboxItem(_)
+            | Ty::Pid(_)
+            | Ty::Mailbox(_)
             | Ty::Fn { .. }
             | Ty::Cap(_) => {
                 return p.refuse(
@@ -519,6 +537,15 @@ pub(crate) fn lower_operator(
         | Ty::SqliteValue
         | Ty::SqliteRows
         | Ty::SqliteError
+        | Ty::SendError
+        | Ty::ReceiveError
+        | Ty::SpawnError
+        | Ty::ProcessError
+        | Ty::ExitReason
+        | Ty::SpawnOptions
+        | Ty::InboxItem(_)
+        | Ty::Pid(_)
+        | Ty::Mailbox(_)
         | Ty::Fn { .. }
         | Ty::Cap(_) => p.refuse(
             ErrorCode::LowerUnfinished,
@@ -550,7 +577,9 @@ pub(crate) fn lower_error_text(
         Ty::Range => p.expr_prim(Prim::Range(CoreRangeOp::ToText), vec![value]),
         Ty::Time => p.expr_prim(Prim::Time(CoreTimeOp::ToText), vec![value]),
         Ty::Duration => p.expr_prim(Prim::Time(CoreTimeOp::DurToText), vec![value]),
-        Ty::Bytes => p.expr_prim(Prim::Structural(ty), vec![value]),
+        Ty::Bytes | Ty::Cap(mo_core::Cap::ProcessId) => {
+            p.expr_prim(Prim::Structural(ty), vec![value])
+        }
         Ty::Tuple(_)
         | Ty::List(_)
         | Ty::Map { .. }
@@ -568,6 +597,15 @@ pub(crate) fn lower_error_text(
         | Ty::SqliteValue
         | Ty::SqliteRows
         | Ty::SqliteError
+        | Ty::SendError
+        | Ty::ReceiveError
+        | Ty::SpawnError
+        | Ty::ProcessError
+        | Ty::ExitReason
+        | Ty::SpawnOptions
+        | Ty::InboxItem(_)
+        | Ty::Pid(_)
+        | Ty::Mailbox(_)
         | Ty::Fn { .. }
         | Ty::Cap(_) => p.refuse(
             ErrorCode::LowerUnfinished,

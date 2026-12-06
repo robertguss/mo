@@ -161,6 +161,10 @@ rule	accepts	refuses	stops	gap	drivers	cost	untestable
 11.4/3	tst-fakes	e0098,e0098-constant
 11.4/4	cap-record-of-capabilities	e0080-capability
 11.4/5	ref-shout	e0007-log
+11.4/6					crates/mo-check/src/tests.rs:message_types_reject_nested_authority_but_allow_reply_handles
+11.4/7					crates/mo-check/src/tests.rs:spawn_checks_nested_handles_and_simulation_is_spec_only
+11.4/8					crates/mo-check/src/tests.rs:process_cases_keep_their_module_in_expressions_and_patterns
+11.4/9					crates/mo-check/src/tests.rs:process_stop_spelling_preserves_stop_expression
 11.5/1	service-read-only	e1408			ci/cli_serve.py:service_commands
 11.5/2	service-read-only				crates/mo-syntax/src/tests.rs:services_and_headers,crates/mo-check/src/tests.rs:services_fixes_promises_queries_migrations_and_apis
 11.5/3	service-read-only	e0099-duplicate-handler,e0107			ci/cli_serve.py:service_refusals,crates/mo-check/src/tests.rs:services_fixes_promises_queries_migrations_and_apis,grammar/Makefile:grammar
@@ -301,8 +305,9 @@ rule	accepts	refuses	stops	gap	drivers	cost	untestable
 14/64					lib/websocket.mo:connect,lib/websocket.mo:next,ci/cli_gates.py:outbound_websocket,ci/cli_gates.py:outbound_stream_confinement
 14/65					ci/cli_gates.py:binary_console_and_env_trace
 14/66					lib/command.mo:with_stdin,ci/cli_gates.py:command_binary_stdin
-14/67					lib/task.mo:all,lib/task.mo:race,lib/task.mo:map_bounded,ci/cli_gates.py:structured_tasks
-14/68					ci/check_conformance.py:check_bidirectional_surfaces
+14/67					lib/process.mo:spawn,lib/process.mo:ask,lib/process.mo:with_mailbox
+14/68					lib/task.mo:all,lib/task.mo:race,lib/task.mo:map_bounded,ci/cli_gates.py:structured_tasks
+14/69					ci/check_conformance.py:check_bidirectional_surfaces
 15/1							Roadmap only: it names later phases and changes no rule of v0.8.
 A/1		e0412			ci/check_errors.py:check_cases
 A/2		e0412			ci/check_errors.py:check_cases

@@ -885,6 +885,50 @@ opt-in and happens after parsing a complete response.
 | `ok?`, `header(name)`, `headers_named(name)`, `text`, `json`, and `decode_json[T]` on a `Response` | Mo | `lib/http.mo` | `json` is `Json.parse` on the body |
 | `Http.reply(status, body)`, `Http.replies(exchanges)` | Mo | `lib/http.mo` | for tests: `replies` writes each request with the writer `send` uses, under its host and port |
 
+## Process
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `default_options`, `spawn`, `spawn_linked` | Mo | `lib/process.mo` | Supply the default mailbox and heap limits |
+| `with_mailbox`, `ask` | Mo | `lib/process.mo` | Scope a mailbox and monitor a request |
+| `monitor`, `link`, `unlink`, `stop_process` | Mo | `lib/process.mo` | Accept a typed Pid and use its owner identifier |
+
+## Processes
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `spawn` | host | `PROCESSES_SPAWN` | Start an isolated child |
+| `spawn_linked` | host | `PROCESSES_SPAWN_LINKED` | Start and link atomically |
+| `open_mailbox` | host | `PROCESSES_OPEN_MAILBOX` | Allocate a caller-owned mailbox |
+| `max_children` | host | `PROCESSES_MAX_CHILDREN` | Restrict child creation |
+| `monitor` | host | `PROCESSES_MONITOR` | Deliver Down to an owned mailbox |
+| `demonitor` | host | `PROCESSES_DEMONITOR` | Remove a monitor |
+| `link` | host | `PROCESSES_LINK` | Link process lifetimes |
+| `unlink` | host | `PROCESSES_UNLINK` | Remove a link |
+| `stop` | host | `PROCESSES_STOP` | Called as `stop_process(id, timeout)` in Mo because `stop` is a keyword |
+| `self_id` | host | `PROCESSES_SELF_ID` | Identify the caller |
+| `alive?` | host | `PROCESSES_ALIVE` | Check process liveness |
+| `simulated` | host | `PROCESSES_SIMULATED` | Select seeded scheduling in specs |
+
+## Pid(T)
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `send` | host | `PID_SEND` | Try bounded delivery |
+| `send_wait` | host | `PID_SEND_WAIT` | Wait for mailbox space until the deadline |
+| `alive?` | host | `PID_ALIVE` | Check mailbox liveness |
+| `id` | host | `PID_ID` | Identify the owner |
+
+## Mailbox(T)
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `receive` | host | `MAILBOX_RECEIVE` | Receive data with a deadline |
+| `receive_signal` | host | `MAILBOX_RECEIVE_SIGNAL` | Receive data or control signals |
+| `trap_exits` | host | `MAILBOX_TRAP_EXITS` | Route link exits to the mailbox |
+| `len` | host | `MAILBOX_LEN` | Count queued items |
+| `close` | host | `MAILBOX_CLOSE` | Release the mailbox and wake senders |
+
 ## Task
 
 | Function | Where | Implemented by | Why |

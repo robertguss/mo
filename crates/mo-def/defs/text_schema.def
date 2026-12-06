@@ -89,6 +89,14 @@ NODE(ty_object, struct mo_core_ty, enum mo_core_ty_tag, T(INT, "int", END),
      T(ENTRY_KIND, "entryKind", END), T(SIMULATION, "simulation", END),
      T(SIMULATION_ERROR, "simulationError", END), T(NETWORK_ERROR, "networkError", END),
      T(SQLITE_VALUE, "sqliteValue", END), T(SQLITE_ROWS, "sqliteRows", END),
+T(SEND_ERROR, "sendError", END),
+T(RECEIVE_ERROR, "receiveError", END),
+T(SPAWN_ERROR, "spawnError", END),
+T(PROCESS_ERROR, "processError", END),
+T(EXIT_REASON, "exitReason", END),
+T(SPAWN_OPTIONS, "spawnOptions", END),T(PID, "pid", F(struct mo_core_ty, as.pid, ty), END),
+T(MAILBOX, "mailbox", F(struct mo_core_ty, as.mailbox, ty), END),
+T(INBOX_ITEM, "inboxItem", F(struct mo_core_ty, as.inboxItem, ty), END),
      T(SQLITE_ERROR, "sqliteError", END),
      T(FN, "fn", F(struct mo_core_ty, as.fn.params, ty_list), F(struct mo_core_ty, as.fn.ret, ty),
        END),
@@ -99,6 +107,9 @@ NODE(cap_object, struct mo_core_cap, enum mo_core_cap_tag, C(CONSOLE, "console")
      C(READ_FILES, "readFiles"), C(CLOCK, "clock"), C(RANDOM, "random"), C(ARGS, "args"),
      C(ENV, "env"), C(NETWORK, "network"), C(CONNECTION, "connection"), C(SQLITE, "sqlite"),
      C(DATABASE, "database"), C(COMMAND, "command"), C(SECURE_RANDOM, "secureRandom"),
+C(PROCESSES, "processes"),
+C(MONITOR_REF, "monitorRef"),
+C(PROCESS_ID, "processId"),
      C(FILE, "file"), C(PROCESS, "process"));
 #undef C
 
@@ -190,11 +201,13 @@ ENUM(set_op, enum mo_core_set_op, MO_CORE_SET_OPS(OP));
 #define OP(tag, wire) V(enum mo_core_io_op_tag, MO_CORE_IO_OP_##tag, wire, END),
 #define RO(tag, wire)                                                                              \
     V(enum mo_core_io_op_tag, MO_CORE_IO_OP_##tag, wire, F(struct mo_core_io_op, ro, boolean), END)
+#define MESSAGE(tag, wire) V(enum mo_core_io_op_tag, MO_CORE_IO_OP_##tag, wire, F(struct mo_core_io_op, message, ty), END),
 NODE(io_op, struct mo_core_io_op, enum mo_core_io_op_tag,
-     MO_CORE_IO_OPS(OP) RO(READ_TEXT, "readText"), RO(READ_BYTES, "readBytes"), RO(LIST, "list"),
+     MO_CORE_IO_OPS(OP) MO_CORE_PROCESS_OPS(MESSAGE) RO(READ_TEXT, "readText"), RO(READ_BYTES, "readBytes"), RO(LIST, "list"),
      RO(ENTRIES, "entries"), RO(EXISTS, "exists"), RO(WITHIN, "within"));
 #undef OP
 #undef RO
+#undef MESSAGE
 
 NODE(sim_op, struct mo_core_sim_op, enum mo_sim_operation,
      V(enum mo_sim_operation, MO_SIM_START, "start", F(struct mo_core_sim_op, descriptor, natural),

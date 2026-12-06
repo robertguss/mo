@@ -1,0 +1,6 @@
+E0091 11.4
+0:38..48
+a process message contains a capability, single-owner handle, actor or function
+Messages may contain only data, Pid, MonitorRef and ProcessId (reference 11.4).
+unsafe message type
+fixes 0
