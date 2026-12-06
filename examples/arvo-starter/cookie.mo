@@ -1,4 +1,3 @@
-## RFC 6265 HTTP Cookie parsing and injection-safe `Set-Cookie` response builders.
 module Cookie
 expose SameSite(..),
 CookieOptions(..),
@@ -12,14 +11,12 @@ set,
 clear
 use HttpServer
 
-## Browser `SameSite` policy for a cookie.
 enum SameSite
   Lax
   Strict
   NoneSite
 end
 
-## Attributes controlling how a `Set-Cookie` header is emitted.
 struct CookieOptions
   path: Text
   max_age: Option(Int)
@@ -28,12 +25,10 @@ struct CookieOptions
   same_site: SameSite
 end
 
-## Default secure `HttpOnly` cookie options (`Path=/`, `SameSite=Lax`, session lifetime).
 fn default_options() : CookieOptions
   CookieOptions(path: "/", max_age: None, http_only?: true, secure?: true, same_site: Lax)
 end
 
-## Options for an `HttpOnly` session cookie with explicit `Secure` flag and `Max-Age` seconds.
 fn session_options(secure?: Bool, max_age: Int) : CookieOptions
   CookieOptions(
     path: "/",
@@ -64,7 +59,6 @@ fn token_separator?(b: Int) : Bool
     b == 125
 end
 
-## Whether `name` is a valid RFC 6265 cookie token (non-empty ASCII token without separators or CTLs).
 fn valid_name?(name: Text) : Bool
   examples
     valid_name?("arvo_session")
@@ -86,7 +80,6 @@ fn valid_name?(name: Text) : Bool
   true
 end
 
-## Whether `value` is free of control characters (`\r`, `\n`, `\0`) and `;` attribute injection.
 fn valid_value?(value: Text) : Bool
   examples
     valid_value?("Zm9vYmFy")
@@ -118,7 +111,6 @@ fn valid_path?(path: Text) : Bool
   true
 end
 
-## Parses all `Cookie` headers on `req` into a `Map(Text, Text)`, ignoring malformed segments.
 fn parse(req: HttpServer.Request) : Map(Text, Text)
   examples
     parse(HttpServer.get("/").with_header("Cookie", "sid=abc; theme=dark")).get("sid") ==
@@ -146,7 +138,6 @@ fn parse(req: HttpServer.Request) : Map(Text, Text)
   cookies
 end
 
-## Reads a single cookie by exact `name` from `req`.
 fn get(req: HttpServer.Request, name: Text) : Option(Text)
   examples
     get(HttpServer.get("/").with_header("Cookie", "sid=xyz; mode=1"), "sid") == Some("xyz")
@@ -168,8 +159,6 @@ fn header_safe?(s: Text) : Bool
   not s.contains?("\r") and not s.contains?("\n") and not s.contains?("\u{0}")
 end
 
-## Appends a `Set-Cookie` header to `res` without clobbering existing `Set-Cookie` headers.
-## Rejects CR/LF/NUL/semicolon injection in cookie names, values, or paths by leaving `res` unchanged.
 fn set(res: HttpServer.Response, name: Text, value: Text, opts: CookieOptions) : HttpServer.Response
   promise "emitted Set-Cookie headers never contain CR, LF, or NUL"
     result.headers.drop(res.headers.size).all?(fn(h) header_safe?(h.1) end)
@@ -190,7 +179,6 @@ fn set(res: HttpServer.Response, name: Text, value: Text, opts: CookieOptions) :
   res.add_header("Set-Cookie", line)
 end
 
-## Appends a cookie-clearing `Set-Cookie` header (`Max-Age=0` and Unix-epoch `Expires`).
 fn clear(res: HttpServer.Response, name: Text, path: Text, secure?: Bool) : HttpServer.Response
   promise "clearing Set-Cookie headers never contain CR, LF, or NUL"
     result.headers.drop(res.headers.size).all?(fn(h) header_safe?(h.1) end)

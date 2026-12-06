@@ -37,6 +37,7 @@ impl BcBuilder {
             types: Vec::new(),
             functions: Vec::new(),
             globals: Vec::new(),
+            capability_mask: crate::CAPABILITY_MASK_ALL,
         });
         b
     }
@@ -510,6 +511,8 @@ impl BcBuilder {
             for &g in &m.globals {
                 w(&mut body, g);
             }
+            w(&mut body, m.capability_mask as u32);
+            w(&mut body, (m.capability_mask >> 32) as u32);
         }
 
         w(&mut body, self.files.len() as u32);
@@ -2439,4 +2442,38 @@ fn spawn_rejects_unsafe_capture_projected_from_outer_closure_env() {
     );
 
     assert_reject(&b, "unsafe process capture");
+}
+
+#[test]
+fn module_capability_mask_rejects_disallowed_capability_and_host_call() {
+    let mut b = BcBuilder::new();
+    let clock = b.add_cap(Capability::Clock);
+    let time = b.add_prim(TypeKind::Time);
+    let mut body = Vec::new();
+    emit(
+        &mut body,
+        Opcode::Host,
+        1,
+        &[1, HostOpId::ClockNow as u32, 0],
+    );
+    emit(&mut body, Opcode::Ret, 0, &[1]);
+    b.add_fn(
+        "now_fn",
+        FunctionKind::Function,
+        false,
+        vec![(clock, ParamOwnership::Borrowed)],
+        time,
+        vec![],
+        vec![clock, time],
+        body,
+    );
+
+    b.modules[0].capability_mask = Capability::allow_list_to_mask(&["Clock"]);
+    b.load_checked().expect("allowed capability passes");
+
+    b.modules[0].capability_mask = 0;
+    assert_reject(&b, "module capability ceiling exceeded");
+
+    b.modules[0].capability_mask = Capability::allow_list_to_mask(&["Network"]);
+    assert_reject(&b, "module capability ceiling exceeded");
 }

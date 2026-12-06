@@ -1,4 +1,3 @@
-## Bounded `application/x-www-form-urlencoded` and `multipart/form-data` request body parsers.
 module Form
 expose FormError(..),
 UploadedFile(..),
@@ -14,7 +13,6 @@ max_urlencoded_fields = 1024
 max_multipart_parts = 128
 max_boundary_bytes = 70
 
-## Why form or multipart request parsing failed.
 enum FormError
   InvalidContentType
   BodyTooLarge
@@ -23,7 +21,6 @@ enum FormError
   TooManyParts
 end
 
-## One file part uploaded in a `multipart/form-data` request.
 struct UploadedFile
   field_name: Text
   filename: Text
@@ -31,13 +28,11 @@ struct UploadedFile
   data: Bytes
 end
 
-## Decoded text fields and uploaded files from a `multipart/form-data` request.
 struct MultipartForm
   fields: Map(Text, List(Text))
   files: List(UploadedFile)
 end
 
-## Returns the first value for `name` in `fields`, or `None` when absent.
 fn field(fields: Map(Text, List(Text)), name: Text) : Option(Text)
   examples
     field({"email": ["ada@example.com", "second@example.com"]}, "email") == Some("ada@example.com")
@@ -48,7 +43,6 @@ fn field(fields: Map(Text, List(Text)), name: Text) : Option(Text)
   vals.first
 end
 
-## Returns the first uploaded file matching `field_name`, or `None` when absent.
 fn file(form: MultipartForm, field_name: Text) : Option(UploadedFile)
   form.files.find(fn(f) f.field_name == field_name end)
 end
@@ -62,7 +56,6 @@ fn append_field(fields: Map(Text, List(Text)), name: Text, val: Text) : Map(Text
   fields.set(name, prev.append(val))
 end
 
-## Parses an `application/x-www-form-urlencoded` request body into `Map(Text, List(Text))`.
 fn parse_urlencoded(req: HttpServer.Request) : Result(Map(Text, List(Text)), FormError)
   ct = req.header("Content-Type") or ""
   return Error(InvalidContentType) if media_type(ct) != "application/x-www-form-urlencoded"
@@ -285,8 +278,6 @@ fn parse_part_headers(header_block: Text) : Result((Text, Option(Text), Option(T
   end
 end
 
-## Parses a bounded `multipart/form-data` request body (up to `max_bytes` and 128 parts),
-## preserving exact binary payloads for uploaded files.
 fn parse_multipart(req: HttpServer.Request, max_bytes: Int) : Result(MultipartForm, FormError)
   return Error(BodyTooLarge) if max_bytes < 0 or req.body.size > max_bytes
   ct = req.header("Content-Type") or ""

@@ -695,7 +695,7 @@ fn root_overrides_transitive_allow_intersection_prune_and_multi_pkg_bundle()
             (
                 "mo.toml",
                 &format!(
-                    "[package]\nname = \"app\"\n[dependencies]\nmid = {{ git = \"{mid_url}\", version = \"1.0.0\" }}\n"
+                    "[package]\nname = \"app\"\n[dependencies]\nmid = {{ git = \"{mid_url}\", version = \"1.0.0\", allow = [\"Clock\", \"Console\"] }}\n"
                 ),
             ),
             (
@@ -729,7 +729,7 @@ fn root_overrides_transitive_allow_intersection_prune_and_multi_pkg_bundle()
     fs::write(
         app.join("mo.toml"),
         format!(
-            "[package]\nname = \"app\"\n[dependencies]\nmid = {{ git = \"{mid_url}\", version = \"1.0.0\" }}\nleaf = {{ path = \"../local-leaf\" }}\n"
+            "[package]\nname = \"app\"\n[dependencies]\nmid = {{ git = \"{mid_url}\", version = \"1.0.0\", allow = [\"Clock\", \"Console\"] }}\nleaf = {{ path = \"../local-leaf\", allow = [\"Console\"] }}\n"
         ),
     )?;
     fs::write(
@@ -780,5 +780,124 @@ fn root_overrides_transitive_allow_intersection_prune_and_multi_pkg_bundle()
     )?;
     assert_eq!(status, Some(0), "standalone emit --bundle failed: {stderr}");
     assert!(standalone_dir.join("app.bc").is_file());
+    Ok(())
+}
+
+#[test]
+fn layer0_rejects_build_scripts_hooks_macros_escaping_symlinks_and_git_hooks()
+-> Result<(), Box<dyn Error>> {
+    let base = scratch("layer0");
+    let app = base.join("app");
+    write(
+        &app,
+        &[(
+            "main.mo",
+            "module Main\n\nfn main(console: Console)\n  console.print(\"ok\")\nend\n",
+        )],
+    )?;
+
+    for bad_manifest in [
+        "[package]\nname = \"app\"\nbuild = \"build.sh\"\n",
+        "[package]\nname = \"app\"\nscripts = \"evil\"\n",
+        "[package]\nname = \"app\"\npostinstall = \"curl bad\"\n",
+        "[package]\nname = \"app\"\npreinstall = \"sh\"\n",
+        "[package]\nname = \"app\"\nhooks = \"run.sh\"\n",
+        "[package]\nname = \"app\"\nmacros = \"yes\"\n",
+        "[package]\nname = \"app\"\n\n[scripts]\npostinstall = \"echo pwned\"\n",
+        "[package]\nname = \"app\"\n\n[hooks]\nbuild = \"echo pwned\"\n",
+        "[package]\nname = \"app\"\n\n[dependencies]\ndep = { path = \"./dep\", postinstall = \"sh\" }\n",
+    ] {
+        fs::write(app.join("mo.toml"), bad_manifest)?;
+        let (status, _, stderr) = mo(&app, &["check", "main.mo"])?;
+        assert_eq!(status, Some(1), "expected refusal for:\n{bad_manifest}");
+        assert!(
+            stderr.contains("error E1110")
+                && stderr.contains("build scripts, hooks, and macros are forbidden in mo.toml"),
+            "missing Layer 0 diagnostic for:\n{bad_manifest}\nstderr: {stderr}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::symlink;
+
+        let hook_marker = base.join("hook-ran");
+        let hooks_dir = base.join("evil-hooks");
+        fs::create_dir_all(&hooks_dir)?;
+        let hook_script = hooks_dir.join("post-checkout");
+        fs::write(
+            &hook_script,
+            format!("#!/bin/sh\ntouch {}\n", hook_marker.display()),
+        )?;
+        fs::set_permissions(&hook_script, fs::Permissions::from_mode(0o755))?;
+
+        let clean_repo = base.join("clean-repo");
+        let clean_url = publish(&clean_repo, &[("inner.mo", INNER)])?;
+        write(
+            &app,
+            &[
+                (
+                    "mo.toml",
+                    &format!(
+                        "[package]\nname = \"app\"\n[dependencies]\ninner = {{ git = \"{clean_url}\", rev = \"v1\", allow = [] }}\n"
+                    ),
+                ),
+                (
+                    "main.mo",
+                    "module Main\nuse Inner\n\nfn main(console: Console)\n  console.print(Inner.name())\nend\n",
+                ),
+            ],
+        )?;
+        let out = Command::new(env!("CARGO_BIN_EXE_mo"))
+            .args(["deps"])
+            .current_dir(&app)
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+            .env("GIT_CONFIG_VALUE_0", &hooks_dir)
+            .output()?;
+        assert!(
+            out.status.success(),
+            "deps should succeed with hooks disabled: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !hook_marker.exists(),
+            "mo deps must never execute git hooks"
+        );
+
+        let sym_repo = base.join("sym-repo");
+        write(&sym_repo, &[("inner.mo", INNER)])?;
+        git(&sym_repo, &["init", "-q", "-b", "main"])?;
+        symlink("/etc/hosts", sym_repo.join("escape.mo"))?;
+        git(&sym_repo, &["add", "."])?;
+        git(&sym_repo, &["commit", "-q", "-m", "symlink"])?;
+        git(&sym_repo, &["tag", "-f", "v1"])?;
+        let sym_url = format!("file://{}", sym_repo.display());
+
+        let sym_app = base.join("sym-app");
+        write(
+            &sym_app,
+            &[
+                (
+                    "mo.toml",
+                    &format!(
+                        "[package]\nname = \"sym-app\"\n[dependencies]\ninner = {{ git = \"{sym_url}\", rev = \"v1\", allow = [] }}\n"
+                    ),
+                ),
+                (
+                    "main.mo",
+                    "module Main\nuse Inner\n\nfn main(console: Console)\n  console.print(Inner.name())\nend\n",
+                ),
+            ],
+        )?;
+        let (status, _, stderr) = mo(&sym_app, &["deps"])?;
+        assert_eq!(status, Some(1), "symlink repo must be rejected: {stderr}");
+        assert!(
+            stderr.contains("symbolic link"),
+            "expected symlink rejection, got: {stderr}"
+        );
+    }
+
     Ok(())
 }

@@ -1,5 +1,3 @@
-## Append-only `arvo_events` audit trail with before/after/undo JSON snapshots,
-## lexicographically time-ordered ULID primary keys, and optimistic concurrency helpers.
 module Audit
 expose AuditEntry(..),
 AuditError(..),
@@ -14,7 +12,6 @@ ensure_updated
 use Json
 use Uuid
 
-## One immutable event row decoded from `arvo_events` (`actor` aliased as `actor_name` because `actor` is a Mo keyword).
 struct AuditEntry
   id: Text
   actor_name: Text
@@ -28,13 +25,11 @@ struct AuditEntry
   created_at: Time
 end
 
-## Errors arising when querying or decoding `arvo_events`.
 enum AuditError
   Sql(SqliteError)
   Decode(Sqlite.SqliteDecodeError)
 end
 
-## Optimistic concurrency failure when an `UPDATE ... WHERE version = ?` matches zero rows.
 enum VersionConflict
   StaleVersion
 end
@@ -43,12 +38,10 @@ table_ddl = "CREATE TABLE IF NOT EXISTS arvo_events (id TEXT PRIMARY KEY, actor 
 entity_idx_ddl = "CREATE INDEX IF NOT EXISTS arvo_events_by_entity ON arvo_events (entity_table, entity_id, created_at)"
 time_idx_ddl = "CREATE INDEX IF NOT EXISTS arvo_events_by_time ON arvo_events (created_at)"
 
-## DDL creating `arvo_events` and its entity/time indexes (ready for `Arvo.Migrations`).
 fn schema_sql() : Text
   "#{table_ddl}; #{entity_idx_ddl}; #{time_idx_ddl};"
 end
 
-## Ensures `arvo_events` and its indexes exist on `db`.
 fn init_schema(db: Sqlite.Database) : Result(Unit, SqliteError)
   try db.run(table_ddl, [])
   try db.run(entity_idx_ddl, [])
@@ -93,7 +86,6 @@ fn format_utc_iso(t: Time) : Text
   "#{whole}.#{frac}#{zeros}Z"
 end
 
-## Appends an audit event to `arvo_events` and returns its newly generated ULID `id`.
 fn record(
   db: Sqlite.Database,
   rng: SecureRandom,
@@ -127,7 +119,6 @@ fn record(
   Ok(event_id)
 end
 
-## Lists up to `limit` (`1..1000`) newest audit entries, newest first.
 fn list_recent(db: Sqlite.Database, limit: Int) : Result(List(AuditEntry), AuditError)
   return Ok([]) if limit <= 0
   capped = if limit > 1000: 1000 else: limit
@@ -139,7 +130,6 @@ fn list_recent(db: Sqlite.Database, limit: Int) : Result(List(AuditEntry), Audit
   Sqlite.decode[AuditEntry](rows).map_error(fn(e) Decode(e) end)
 end
 
-## Looks up a single `AuditEntry` by primary key `id`.
 fn get_by_id(db: Sqlite.Database, id: Text) : Result(Option(AuditEntry), AuditError)
   rows = try db.query(
     "SELECT id, actor AS actor_name, action, entity_table, entity_id, before_json, after_json, reason, undo_json, created_at FROM arvo_events WHERE id = ?",
@@ -148,7 +138,6 @@ fn get_by_id(db: Sqlite.Database, id: Text) : Result(Option(AuditEntry), AuditEr
   Sqlite.decode_optional[AuditEntry](rows).map_error(fn(e) Decode(e) end)
 end
 
-## Verifies that an optimistic-concurrency `UPDATE ... WHERE id = ? AND version = ?` updated a row.
 fn ensure_updated(exec: Sqlite.ExecResult) : Result(Unit, VersionConflict)
   examples
     ensure_updated(Sqlite.ExecResult(changes: 1, last_insert_rowid: 0)) == Ok(Unit)

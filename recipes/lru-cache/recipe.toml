@@ -1,0 +1,7 @@
+[recipe]
+name = "lru-cache"
+summary = "Pure persistent bounded LRU cache verified against a linear recency-order reference model"
+module = "LruCache"
+allow = []
+exports = ["LruCache", "new", "size", "capacity", "get", "put", "remove", "keys"]
+spec = "spec.mo"

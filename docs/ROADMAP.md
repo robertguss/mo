@@ -14,16 +14,16 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 
 ## Current Position
 
-- **Active Phase:** Phase 4 — Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain
-- **Active Milestone:** `4.1` Audit All `lib/` Bricks & Eliminate All `*_raw` Seams `[GATE]`
-- **Next Required Action:** Review and ratify Phase 4 Design Memo before starting Milestone `4.1`.
+- **Active Phase:** Phase 5 — Deterministic Verification Suite (`pstack` in Mo)
+- **Active Milestone:** `5.1` `mo statechart` on Real Mo Actors `[GATE]`
+- **Next Required Action:** Review and ratify Phase 5 Design Memo before starting Milestone `5.1`.
 
 | Phase | Focus | Progress | Status |
 | --- | --- | --- | --- |
 | **Phase 1** | Clean House (subtract dead weight, stale docs & comments) | 4 / 4 | Done |
 | **Phase 2** | BEAM Process Runtime & VOPR Simulator | 3 / 3 | Done |
 | **Phase 3** | Thin `HttpServer` Brick & Pure-Mo Web / Arvo | 3 / 3 | Done |
-| **Phase 4** | Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain | 0 / 2 | Pending |
+| **Phase 4** | Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain | 2 / 2 | Done |
 | **Phase 5** | Deterministic Verification Suite (`pstack` in Mo) | 0 / 4 | Pending |
 | **Phase 6** | Performance, Hot Code Swap, Cranelift & Pressure Testing | 0 / 4 | Pending |
 
@@ -141,7 +141,7 @@ Phase 2 processes.
 
 Harden the standard library to Tiger Style standards and build Mo's four-layer supply-chain defense.
 
-- [ ] **4.1 Audit All `lib/` Bricks & Eliminate All `*_raw` Seams `[GATE]`**
+- [x] **4.1 Audit All `lib/` Bricks & Eliminate All `*_raw` Seams `[GATE]`**
   - **Change:** Audit every `lib/*.mo` module and replace every remaining `*_raw` primitive and
     hostop with typed `enum` error returns. Add round-trip `promise`s + negative-space fuzzing to
     every codec/parser Brick and reference-model differential tests to every stateful collection
@@ -149,7 +149,7 @@ Harden the standard library to Tiger Style standards and build Mo's four-layer s
   - **Exit Gate:** `rg "_raw" crates/mo-def/defs/{prims,hostops}.def` returns 0 matches;
     `sh ci/library_map.sh`, `cargo test --workspace`, and `mo test` across all stdlib suites pass.
 
-- [ ] **4.2 Owned Kits, Spec Recipes & Capability-Jailed `mo.toml` `[GATE]`**
+- [x] **4.2 Owned Kits, Spec Recipes & Capability-Jailed `mo.toml` `[GATE]`**
   - **Build:**
     - Owned Kit scaffolds (`mo kit`) for copy-into-repo app infrastructure (auth, sessions, admin,
       Arvo starters).

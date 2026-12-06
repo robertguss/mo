@@ -1,5 +1,3 @@
-## AES-256-GCM encrypted session cookies backed by revocable `arvo_sessions` rows in SQLite.
-## Raw tokens never touch disk: SQLite stores only `Crypto.sha256(raw_token).to_hex`.
 module Session
 expose Session(..),
 SessionConfig(..),
@@ -21,7 +19,6 @@ use Crypto
 
 default_ttl_seconds = 1209600
 
-## Authenticated server-side session loaded for an incoming request.
 struct Session
   id: Text
   member_id: Text
@@ -29,14 +26,12 @@ struct Session
   expires_at: Time
 end
 
-## Cookie name, lifetime, and `Secure` policy for `Arvo.Session`.
 struct SessionConfig
   cookie_name: Text
   ttl_seconds: Int
   secure?: Bool
 end
 
-## Errors arising from session creation, loading, or rotation (distinct from unauthenticated cookies).
 enum SessionError
   InvalidKey
   Database(SqliteError)
@@ -52,7 +47,6 @@ struct StoredSessionRow
   expires_at: Time
 end
 
-## Default session configuration (`arvo_session`, 14-day TTL).
 fn default_config(secure?: Bool) : SessionConfig
   SessionConfig(cookie_name: "arvo_session", ttl_seconds: default_ttl_seconds, secure?: secure?)
 end
@@ -60,12 +54,10 @@ end
 table_ddl = "CREATE TABLE IF NOT EXISTS arvo_sessions (id TEXT PRIMARY KEY, member_id TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, csrf_token TEXT NOT NULL, expires_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, created_at TEXT NOT NULL) STRICT"
 index_ddl = "CREATE INDEX IF NOT EXISTS arvo_sessions_by_member ON arvo_sessions (member_id)"
 
-## DDL creating `arvo_sessions` and its `member_id` index (ready for `Arvo.Migrations`).
 fn schema_sql() : Text
   "#{table_ddl}; #{index_ddl};"
 end
 
-## Ensures `arvo_sessions` and its index exist on `db`.
 fn init_schema(db: Sqlite.Database) : Result(Unit, SqliteError)
   try db.run(table_ddl, [])
   db.run(index_ddl, [])
@@ -115,7 +107,6 @@ fn prepare_material(
   Ok((sess, cookie_val, token_hash, now))
 end
 
-## Issues a new session in `arvo_sessions` and returns `(Session, sealed_cookie_value)`.
 fn create(
   db: Sqlite.Database,
   rng: SecureRandom,
@@ -141,8 +132,6 @@ fn create(
   Ok((sess, cookie_val))
 end
 
-## Authenticates the session cookie on `req`, verifies expiry and revocation in SQLite,
-## updates `last_seen_at`, and fails closed (`Ok(None)`) on missing/tampered/expired/revoked cookies.
 fn load(req: HttpServer.Request, db: Sqlite.Database, clock: Clock, key: Bytes, cfg: SessionConfig) : Result(
   Option(Session),
   SessionError
@@ -193,7 +182,6 @@ fn load(req: HttpServer.Request, db: Sqlite.Database, clock: Clock, key: Bytes, 
   )
 end
 
-## Atomically revokes `old_session_id` and creates a fresh session + sealed cookie for `member_id`.
 fn rotate(
   db: Sqlite.Database,
   rng: SecureRandom,
@@ -231,19 +219,16 @@ fn rotate(
   Ok((sess, cookie_val))
 end
 
-## Revokes a single session by `session_id`.
 fn revoke(db: Sqlite.Database, session_id: Text) : Result(Unit, SqliteError)
   _exec = try db.execute("DELETE FROM arvo_sessions WHERE id = ?", [Sqlite.String(session_id)])
   Ok(Unit)
 end
 
-## Revokes every active session belonging to `member_id`, returning the count deleted.
 fn revoke_all_for_member(db: Sqlite.Database, member_id: Text) : Result(Int, SqliteError)
   exec = try db.execute("DELETE FROM arvo_sessions WHERE member_id = ?", [Sqlite.String(member_id)])
   Ok(exec.changes)
 end
 
-## Deletes sessions whose `expires_at <= clock.now`, returning the count deleted.
 fn prune_expired(db: Sqlite.Database, clock: Clock) : Result(Int, SqliteError)
   expiry_key = "substr(expires_at, 1, 19) || '.' || substr(substr(rtrim(expires_at, 'Z'), 21) || '000000', 1, 6) || 'Z'"
   exec = try db.execute(
@@ -253,13 +238,11 @@ fn prune_expired(db: Sqlite.Database, clock: Clock) : Result(Int, SqliteError)
   Ok(exec.changes)
 end
 
-## Attaches the `HttpOnly` session cookie to `res`.
 fn attach_cookie(res: HttpServer.Response, cookie_val: Text, cfg: SessionConfig) : HttpServer
   .Response
   Cookie.set(res, cfg.cookie_name, cookie_val, Cookie.session_options(cfg.secure?, cfg.ttl_seconds))
 end
 
-## Appends a cookie-clearing `Set-Cookie` header for `cfg.cookie_name`.
 fn clear_cookie(res: HttpServer.Response, cfg: SessionConfig) : HttpServer.Response
   Cookie.clear(res, cfg.cookie_name, "/", cfg.secure?)
 end

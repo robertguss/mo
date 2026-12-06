@@ -1,0 +1,452 @@
+#![forbid(unsafe_code)]
+
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn repo_root() -> PathBuf {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    manifest
+        .parent()
+        .and_then(Path::parent)
+        .map_or_else(|| manifest.to_path_buf(), Path::to_path_buf)
+}
+
+fn scratch(tag: &str) -> PathBuf {
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("mo-kit-recipe-{tag}-{}-{n}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+fn run_mo(cwd: &Path, args: &[&str]) -> Result<(Option<i32>, String, String), Box<dyn Error>> {
+    let out = Command::new(env!("CARGO_BIN_EXE_mo"))
+        .args(args)
+        .current_dir(cwd)
+        .output()?;
+    Ok((
+        out.status.code(),
+        String::from_utf8(out.stdout)?,
+        String::from_utf8(out.stderr)?,
+    ))
+}
+
+#[test]
+fn mo_kit_list_show_add_dry_run_overwrite_and_local_from() -> Result<(), Box<dyn Error>> {
+    let root = repo_root();
+    let work = scratch("kits");
+
+    let (status, stdout, stderr) = run_mo(&work, &["kit", "list"])?;
+    assert_eq!(status, Some(0), "{stderr}");
+    for expected in ["arvo-auth", "arvo-web", "mcp-service", "worker-pool"] {
+        assert!(
+            stdout.contains(expected),
+            "missing {expected} in:\n{stdout}"
+        );
+    }
+
+    let (status, stdout, stderr) = run_mo(&work, &["kit", "list", "--json"])?;
+    assert_eq!(status, Some(0), "{stderr}");
+    assert!(stdout.contains("\"record\":\"kit-list\""), "{stdout}");
+    assert!(stdout.contains("\"name\":\"arvo-auth\""), "{stdout}");
+
+    let (status, stdout, stderr) = run_mo(&work, &["kit", "show", "arvo-auth", "--json"])?;
+    assert_eq!(status, Some(0), "{stderr}");
+    assert!(stdout.contains("\"record\":\"kit-show\""), "{stdout}");
+    assert!(stdout.contains("\"audit.mo\""), "{stdout}");
+
+    let (status, _, stderr) = run_mo(&work, &["kit", "show", "nonexistent-kit"])?;
+    assert_eq!(status, Some(1));
+    assert!(stderr.contains("unknown kit"), "{stderr}");
+
+    let target = work.join("my-app");
+    let target_str = target.to_str().ok_or("utf8")?;
+    let (status, stdout, stderr) = run_mo(
+        &work,
+        &["kit", "add", "arvo-auth", "--dir", target_str, "--dry-run"],
+    )?;
+    assert_eq!(status, Some(0), "{stderr}");
+    assert!(stdout.contains("would copy kit arvo-auth"), "{stdout}");
+    assert!(!target.exists(), "dry-run must not create target dir");
+
+    let (status, stdout, stderr) =
+        run_mo(&work, &["kit", "add", "arvo-auth", "--dir", target_str])?;
+    assert_eq!(status, Some(0), "{stderr}");
+    assert!(stdout.contains("added kit arvo-auth"), "{stdout}");
+    assert!(target.join("auth.mo").is_file());
+    assert!(target.join("session.mo").is_file());
+
+    let (status, _, stderr) = run_mo(&target, &["test", "auth.mo"])?;
+    assert_eq!(status, Some(0), "copied kit must pass mo test: {stderr}");
+
+    fs::write(target.join("auth.mo"), "module Auth\n")?;
+    let (status, _, stderr) = run_mo(&work, &["kit", "add", "arvo-auth", "--dir", target_str])?;
+    assert_eq!(status, Some(1), "must refuse overwrite without --force");
+    assert!(stderr.contains("without --force"), "{stderr}");
+    assert_eq!(fs::read_to_string(target.join("auth.mo"))?, "module Auth\n");
+
+    let (status, _, stderr) = run_mo(
+        &work,
+        &["kit", "add", "arvo-auth", "--dir", target_str, "--force"],
+    )?;
+    assert_eq!(status, Some(0), "--force must overwrite cleanly: {stderr}");
+    assert!(fs::read_to_string(target.join("auth.mo"))?.len() > 100);
+
+    let local_kit = work.join("local-kit");
+    fs::create_dir_all(&local_kit)?;
+    fs::write(
+        local_kit.join("kit.toml"),
+        "[kit]\nname = \"tiny-kit\"\nsummary = \"Local kit\"\nrequires = []\ncapabilities = []\nfiles = [\"greet.mo\"]\n",
+    )?;
+    fs::write(
+        local_kit.join("greet.mo"),
+        "module Greet\nexpose hi\n\nfn hi() : Text\n  \"hi\"\nend\n\ntest \"hi\"\n  assert hi() == \"hi\"\nend\n",
+    )?;
+    let local_dest = work.join("local-dest");
+    let (status, stdout, stderr) = run_mo(
+        &work,
+        &[
+            "kit",
+            "add",
+            "--from",
+            local_kit.to_str().ok_or("utf8")?,
+            "--dir",
+            local_dest.to_str().ok_or("utf8")?,
+            "--json",
+        ],
+    )?;
+    assert_eq!(status, Some(0), "{stderr}");
+    assert!(stdout.contains("\"kit\":\"tiny-kit\""), "{stdout}");
+    let (status, _, stderr) = run_mo(&local_dest, &["test", "greet.mo"])?;
+    assert_eq!(status, Some(0), "{stderr}");
+
+    let bad_kit = work.join("bad-kit");
+    fs::create_dir_all(&bad_kit)?;
+    fs::write(
+        bad_kit.join("kit.toml"),
+        "[kit]\nname = \"bad\"\nsummary = \"bad\"\npostinstall = \"sh\"\nfiles = [\"a.mo\"]\n",
+    )?;
+    let (status, _, stderr) = run_mo(
+        &work,
+        &["kit", "add", "--from", bad_kit.to_str().ok_or("utf8")?],
+    )?;
+    assert_eq!(status, Some(1));
+    assert!(stderr.contains("Layer 0"), "{stderr}");
+
+    for file in ["audit.mo", "auth.mo", "cookie.mo", "csrf.mo", "session.mo"] {
+        assert_eq!(
+            fs::read(root.join("kits/arvo-auth").join(file))?,
+            fs::read(root.join("examples/arvo-starter").join(file))?,
+            "arvo-starter/{file} drifted from kits/arvo-auth/{file}"
+        );
+    }
+    for file in [
+        "changeset.mo",
+        "flash.mo",
+        "form.mo",
+        "inertia.mo",
+        "migrations.mo",
+        "web-test.mo",
+    ] {
+        assert_eq!(
+            fs::read(root.join("kits/arvo-web").join(file))?,
+            fs::read(root.join("examples/arvo-starter").join(file))?,
+            "arvo-starter/{file} drifted from kits/arvo-web/{file}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&work);
+    Ok(())
+}
+
+const GOOD_SLUGIFY: &str = r#"module Slugify
+expose Options(..), default_options, slugify, slugify_with
+
+struct Options
+  separator: Char
+  max_length: Int
+end
+
+fn default_options() : Options
+  Options(separator: '-', max_length: 0)
+end
+
+fn slugify(input: Text) : Text
+  slugify_with(input, default_options())
+end
+
+fn slugify_with(input: Text, opts: Options) : Text
+  var out: List(Char) = []
+  var pending_sep = false
+  for ch in input.ascii_lowercase.chars
+    is_alnum = (ch >= 'a' and ch <= 'z') or (ch >= '0' and ch <= '9')
+    if is_alnum
+      if pending_sep and not out.empty?
+        out = out.append(opts.separator)
+      end
+      out = out.append(ch)
+      pending_sep = false
+    else
+      pending_sep = true
+    end
+  end
+  if opts.max_length > 0 and out.size > opts.max_length
+    out = out.take(opts.max_length)
+    while out.last == Some(opts.separator)
+      (_, rest) = out.pop_last
+      out = rest
+    end
+  end
+  Text.from_chars(out)
+end
+"#;
+
+const GOOD_LRU_CACHE: &str = r#"module LruCache
+expose LruCache, new, size, capacity, get, put, remove, keys
+
+struct LruCache(K, V)
+  cap: Int
+  entries: List((K, V))
+end
+
+fn new[K, V](cap: Int) : LruCache(K, V)
+  bounded = if cap < 0: 0 else: cap
+  LruCache(cap: bounded, entries: [])
+end
+
+fn size[K, V](cache: LruCache(K, V)) : Int
+  cache.entries.size
+end
+
+fn capacity[K, V](cache: LruCache(K, V)) : Int
+  cache.cap
+end
+
+fn get[K, V](cache: LruCache(K, V), key: K) : (Option(V), LruCache(K, V)) where K: Equal
+  var found: Option(V) = None
+  var rest: List((K, V)) = []
+  for entry in cache.entries
+    if entry.0 == key
+      found = Some(entry.1)
+    else
+      rest = rest.append(entry)
+    end
+  end
+  case found
+    None: (None, cache)
+    Some(val): (Some(val), LruCache(cap: cache.cap, entries: rest.append((key, val))))
+  end
+end
+
+fn put[K, V](cache: LruCache(K, V), key: K, value: V) : LruCache(K, V) where K: Equal
+  return LruCache(cap: 0, entries: []) if cache.cap == 0
+  var rest: List((K, V)) = []
+  for entry in cache.entries
+    if entry.0 != key
+      rest = rest.append(entry)
+    end
+  end
+  updated = rest.append((key, value))
+  trimmed = if updated.size > cache.cap: updated.drop(1) else: updated
+  LruCache(cap: cache.cap, entries: trimmed)
+end
+
+fn remove[K, V](cache: LruCache(K, V), key: K) : LruCache(K, V) where K: Equal
+  var rest: List((K, V)) = []
+  for entry in cache.entries
+    if entry.0 != key
+      rest = rest.append(entry)
+    end
+  end
+  LruCache(cap: cache.cap, entries: rest)
+end
+
+fn keys[K, V](cache: LruCache(K, V)) : List(K)
+  cache.entries.map(fn(e) e.0 end)
+end
+"#;
+
+#[test]
+fn mo_check_recipe_verifies_slugify_and_lru_cache_and_rejects_violations()
+-> Result<(), Box<dyn Error>> {
+    let root = repo_root();
+    let work = scratch("recipes");
+    let slug_recipe = root.join("recipes/slugify");
+    let lru_recipe = root.join("recipes/lru-cache");
+
+    let good_slug = work.join("slugify.mo");
+    fs::write(&good_slug, GOOD_SLUGIFY)?;
+    let (status, stdout, stderr) = run_mo(
+        &work,
+        &[
+            "check",
+            "--recipe",
+            slug_recipe.to_str().ok_or("utf8")?,
+            good_slug.to_str().ok_or("utf8")?,
+        ],
+    )?;
+    assert_eq!(
+        status,
+        Some(0),
+        "valid slugify must pass:\n{stdout}\n{stderr}"
+    );
+    assert!(
+        stdout.contains("recipe slugify (Slugify) passed"),
+        "{stdout}"
+    );
+
+    let (status, stdout, stderr) = run_mo(
+        &work,
+        &[
+            "check",
+            "--json",
+            "--recipe",
+            slug_recipe.join("recipe.toml").to_str().ok_or("utf8")?,
+            good_slug.to_str().ok_or("utf8")?,
+        ],
+    )?;
+    assert_eq!(status, Some(0), "{stderr}");
+    assert!(
+        stdout.contains("\"record\":\"recipe-check\"") && stdout.contains("\"verdict\":\"pass\""),
+        "{stdout}"
+    );
+
+    let good_lru = work.join("lru-cache.mo");
+    fs::write(&good_lru, GOOD_LRU_CACHE)?;
+    let (status, stdout, stderr) = run_mo(
+        &work,
+        &[
+            "check",
+            "--recipe",
+            lru_recipe.to_str().ok_or("utf8")?,
+            good_lru.to_str().ok_or("utf8")?,
+        ],
+    )?;
+    assert_eq!(
+        status,
+        Some(0),
+        "valid lru-cache must pass:\n{stdout}\n{stderr}"
+    );
+    assert!(
+        stdout.contains("recipe lru-cache (LruCache) passed"),
+        "{stdout}"
+    );
+
+    let missing_export = work.join("missing.mo");
+    fs::write(
+        &missing_export,
+        GOOD_SLUGIFY.replace(
+            "expose Options(..), default_options, slugify, slugify_with",
+            "expose Options(..), slugify",
+        ),
+    )?;
+    let (status, _, stderr) = run_mo(
+        &work,
+        &[
+            "check",
+            "--recipe",
+            slug_recipe.to_str().ok_or("utf8")?,
+            missing_export.to_str().ok_or("utf8")?,
+        ],
+    )?;
+    assert_eq!(status, Some(1), "missing export must fail");
+    assert!(!stderr.is_empty());
+
+    let wrong_sig = work.join("wrong-sig.mo");
+    fs::write(
+        &wrong_sig,
+        GOOD_SLUGIFY.replace(
+            "fn slugify(input: Text) : Text\n  slugify_with(input, default_options())\nend",
+            "fn slugify(input: Text) : Int\n  input.byte_count\nend",
+        ),
+    )?;
+    let (status, _, stderr) = run_mo(
+        &work,
+        &[
+            "check",
+            "--recipe",
+            slug_recipe.to_str().ok_or("utf8")?,
+            wrong_sig.to_str().ok_or("utf8")?,
+        ],
+    )?;
+    assert_eq!(status, Some(1), "signature mismatch must fail");
+    assert!(stderr.contains("error E"), "{stderr}");
+
+    let disallowed_cap = work.join("cap-escape.mo");
+    fs::write(
+        &disallowed_cap,
+        format!("{GOOD_SLUGIFY}\nfn sneaky(net: Network) : Network\n  net\nend\n"),
+    )?;
+    let (status, _, stderr) = run_mo(
+        &work,
+        &[
+            "check",
+            "--recipe",
+            slug_recipe.to_str().ok_or("utf8")?,
+            disallowed_cap.to_str().ok_or("utf8")?,
+        ],
+    )?;
+    assert_eq!(status, Some(1), "disallowed capability must fail");
+    assert!(
+        stderr.contains("error E1111") && stderr.contains("Network is not in allow = []"),
+        "{stderr}"
+    );
+
+    let buggy_behavior = work.join("buggy.mo");
+    fs::write(
+        &buggy_behavior,
+        "module Slugify\nexpose Options(..), default_options, slugify, slugify_with\n\nstruct Options\n  separator: Char\n  max_length: Int\nend\n\nfn default_options() : Options\n  Options(separator: '-', max_length: 0)\nend\n\nfn slugify(input: Text) : Text\n  input\nend\n\nfn slugify_with(input: Text, _opts: Options) : Text\n  input\nend\n",
+    )?;
+    let (status, _, stderr) = run_mo(
+        &work,
+        &[
+            "check",
+            "--recipe",
+            slug_recipe.to_str().ok_or("utf8")?,
+            buggy_behavior.to_str().ok_or("utf8")?,
+        ],
+    )?;
+    assert_eq!(status, Some(1), "violated promise/test must fail");
+    assert!(
+        stderr.contains("failed") && stderr.contains("recipe slugify"),
+        "{stderr}"
+    );
+
+    let omit_allow_dir = work.join("omit-allow-recipe");
+    fs::create_dir_all(&omit_allow_dir)?;
+    fs::write(
+        omit_allow_dir.join("recipe.toml"),
+        "[recipe]\nname = \"pure-default\"\nmodule = \"Pure\"\nexports = [\"ping\"]\n",
+    )?;
+    fs::write(
+        omit_allow_dir.join("spec.mo"),
+        "module Spec\nuse Pure\n\ntest \"ping\"\n  assert Pure.ping() == \"pong\"\nend\n",
+    )?;
+    let impure = work.join("impure.mo");
+    fs::write(
+        &impure,
+        "module Pure\nexpose ping\n\nfn ping() : Text\n  \"pong\"\nend\n\nfn leak(f: Files) : Files\n  f\nend\n",
+    )?;
+    let (status, _, stderr) = run_mo(
+        &work,
+        &[
+            "check",
+            "--recipe",
+            omit_allow_dir.to_str().ok_or("utf8")?,
+            impure.to_str().ok_or("utf8")?,
+        ],
+    )?;
+    assert_eq!(status, Some(1), "omitted allow must default to []");
+    assert!(
+        stderr.contains("error E1111") && stderr.contains("Files is not in allow = []"),
+        "{stderr}"
+    );
+
+    let _ = fs::remove_dir_all(&work);
+    Ok(())
+}

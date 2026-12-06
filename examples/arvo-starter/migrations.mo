@@ -1,17 +1,13 @@
-## Ordered SQLite schema migration runner tracked in `_arvo_migrations` with SHA-256
-## checksum verification, transactional application, and trigger-aware SQL statement splitting.
 module Migrations
 expose Migration(..), MigrationError(..), split_statements, run, applied_versions
 use Crypto
 
-## One versioned SQL migration script (`version` must be positive and strictly ascending).
 struct Migration
   version: Int
   name: Text
   sql: Text
 end
 
-## Why running migrations failed.
 enum MigrationError
   Sql(SqliteError)
   Decode(Sqlite.SqliteDecodeError)
@@ -32,9 +28,6 @@ fn ident_word_char?(ch: Char) : Bool
   ch.ascii_letter? or ch.ascii_digit? or ch == '_'
 end
 
-## Splits a SQL migration script into individual executable statements while respecting
-## single-quoted strings (`''`), double-quoted identifiers (`""`), `--` line comments,
-## `/* ... */` block comments, and `CREATE TRIGGER ... BEGIN ... [CASE ... END] ... END` blocks.
 fn split_statements(sql: Text) : List(Text)
   chars = sql.chars
   n = chars.size
@@ -151,7 +144,6 @@ fn format_utc_iso(t: Time) : Text
   "#{whole}.#{frac}#{zeros}Z"
 end
 
-## Returns the ascending list of already-applied migration version numbers in `db`.
 fn applied_versions(db: Sqlite.Database) : Result(List(Int), MigrationError)
   try db.run(tracking_table_ddl, []).map_error(fn(e) Sql(e) end)
   rows = try db.query(
@@ -162,8 +154,6 @@ fn applied_versions(db: Sqlite.Database) : Result(List(Int), MigrationError)
   Ok(applied.map(fn(a) a.version end))
 end
 
-## Validates `migrations`, verifies SHA-256 checksums of already-applied versions,
-## applies pending migrations atomically inside transactions, and returns the count newly applied.
 fn run(db: Sqlite.Database, clock: Clock, migrations: List(Migration)) : Result(Int, MigrationError)
   var prev_v = 0
   for m in migrations

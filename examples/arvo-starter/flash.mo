@@ -1,5 +1,3 @@
-## AEAD-sealed short-lived flash cookie (`arvo_flash`) carrying one-hop notices, alerts,
-## and validation error bags across `303 See Other` redirects.
 module Flash
 expose FlashData(..),
 cookie_name,
@@ -20,19 +18,16 @@ cookie_name = "arvo_flash"
 flash_aad = "arvo:flash:arvo_flash".bytes
 flash_max_age = 120
 
-## One-hop flash payload serialized as authenticated JSON inside `arvo_flash`.
 struct FlashData
   notice: Option(Text)
   alert: Option(Text)
   errors: Map(Text, List(Text))
 end
 
-## An empty flash payload with no notice, alert, or validation errors.
 fn empty() : FlashData
   FlashData(notice: None, alert: None, errors: {})
 end
 
-## Whether `data` carries no notice, no alert, and no validation errors.
 fn empty?(data: FlashData) : Bool
   examples
     empty?(empty())
@@ -44,22 +39,18 @@ fn empty?(data: FlashData) : Bool
   data.notice == None and data.alert == None and data.errors.empty?
 end
 
-## Builds flash data carrying a success/info `notice`.
 fn with_notice(msg: Text) : FlashData
   FlashData(notice: Some(msg), alert: None, errors: {})
 end
 
-## Builds flash data carrying an error/warning `alert`.
 fn with_alert(msg: Text) : FlashData
   FlashData(notice: None, alert: Some(msg), errors: {})
 end
 
-## Builds flash data carrying field validation `errors`.
 fn with_errors(errs: Map(Text, List(Text))) : FlashData
   FlashData(notice: None, alert: None, errors: errs)
 end
 
-## Seals `data` with AES-256-GCM under `key` (32 bytes) and attaches `arvo_flash` (`Max-Age=120`).
 fn attach(res: HttpServer.Response, rng: SecureRandom, key: Bytes, data: FlashData, secure?: Bool) : HttpServer
   .Response
   nonce = rng.bytes(12)
@@ -94,8 +85,6 @@ fn open_flash_cookie(raw_cookie: Text, key: Bytes) : Option(FlashData)
   end
 end
 
-## Reads and authenticates `arvo_flash` from `req`, returning `(data, had_cookie?)`.
-## Fails closed to `(empty(), true)` if a malformed or tampered cookie was present so callers clear it.
 fn take(req: HttpServer.Request, key: Bytes) : (FlashData, Bool)
   case Cookie.get(req, cookie_name)
     None: (empty(), false)
@@ -107,7 +96,6 @@ fn take(req: HttpServer.Request, key: Bytes) : (FlashData, Bool)
   end
 end
 
-## Appends a cookie-clearing `Set-Cookie` for `arvo_flash` when `had_cookie?` is `true`.
 fn clear_if_present(res: HttpServer.Response, had_cookie?: Bool, secure?: Bool) : HttpServer
   .Response
   if had_cookie?

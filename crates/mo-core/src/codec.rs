@@ -1799,6 +1799,7 @@ impl<'a> Decoder<'a> {
                         consts,
                         exposed_types,
                         exposed_funs,
+                        allow: None,
                     });
                 }
 

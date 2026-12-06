@@ -207,7 +207,7 @@ All 25 hostops belong to module `"HttpServer"`, return typed `Result` enums (zer
    - Works identically over `durable actor` handles, `Sqlite`, or pure functions; testable with zero sockets.
 4. **Pure-Mo Background Job Workers:**
    - Ephemeral worker pools built with Phase 2 `Supervisor` + `Processes`.
-   - Durable SQLite job worker helper built on [packages/arvo/src/jobs.mo](../../packages/arvo/src/jobs.mo) (`Arvo.Jobs.drain_once` inside a supervised Phase 2 process).
+   - Durable SQLite job worker helper built on `packages/arvo/src/jobs.mo` (`Arvo.Jobs.drain_once` inside a supervised Phase 2 process; moved to [kits/worker-pool/jobs.mo](../../kits/worker-pool/jobs.mo) in Phase 4).
 
 ---
 

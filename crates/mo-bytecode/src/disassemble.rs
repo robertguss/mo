@@ -529,7 +529,7 @@ impl<'a> Printer<'a> {
             self.indices("f", &m.functions)?;
             self.text(" globals ")?;
             self.indices("g", &m.globals)?;
-            self.text("\n")?;
+            self.text(&format!(" caps 0x{:016x}\n", m.capability_mask))?;
         }
         self.text("end\n")
     }

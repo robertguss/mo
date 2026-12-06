@@ -23,7 +23,6 @@ use Supervisor
 default_queue = "default"
 default_max_attempts = 5
 
-## One durable row decoded from `arvo_jobs` (derives `Json` and `Sqlite.decode[JobRecord]`).
 struct JobRecord
   id: Text
   queue: Text
@@ -39,7 +38,6 @@ struct JobRecord
   updated_at: Text
 end
 
-## Errors arising when claiming or listing `arvo_jobs` rows.
 enum JobError
   Sql(SqliteError)
   Decode(Sqlite.SqliteDecodeError)
@@ -49,19 +47,15 @@ table_ddl = "CREATE TABLE IF NOT EXISTS arvo_jobs (id TEXT PRIMARY KEY, queue TE
 index_ddl = "CREATE INDEX IF NOT EXISTS arvo_jobs_ready ON arvo_jobs (state, run_at)"
 select_cols = "id, queue, job_name, payload_json, state, attempts, max_attempts, run_at, locked_at, last_error, created_at, updated_at"
 
-## DDL creating `arvo_jobs` and its `(state, run_at)` readiness index (ready for `Arvo.Migrations`).
 fn schema_sql() : Text
   "#{table_ddl};\n#{index_ddl};"
 end
 
-## Ensures `arvo_jobs` and `arvo_jobs_ready` exist on `db`.
 fn init_schema(db: Sqlite.Database) : Result(Unit, SqliteError)
   try db.run(table_ddl, [])
   db.run(index_ddl, [])
 end
 
-## Formats `Time` as fixed-width 27-byte UTC RFC 3339 (`YYYY-MM-DDTHH:MM:SS.ffffffZ`)
-## so SQLite `TEXT` index ordering matches exact microsecond chronological order.
 fn format_utc_iso(t: Time) : Text
   raw = t.to_text
   base = raw.drop_suffix("Z") or raw
@@ -73,7 +67,6 @@ fn format_utc_iso(t: Time) : Text
   "#{whole}.#{frac}#{zeros}Z"
 end
 
-## Computes exponential retry delay `15 * 4^(attempts - 1)` in seconds, clamped to `15..3600`.
 fn backoff_seconds(attempts: Int) : Int
   promise "backoff delay is positive and bounded between 15 and 3600 seconds"
     result >= 15 and result <= 3600
@@ -100,8 +93,6 @@ fn backoff_seconds(attempts: Int) : Int
   delay
 end
 
-## Enqueues an immediate `'pending'` job on the `'default'` queue without opening a nested transaction,
-## so callers can enqueue inside `Sqlite.transaction` alongside domain writes.
 fn enqueue(db: Sqlite.Database, rng: SecureRandom, clock: Clock, job_name: Text, payload: Json) : Result(
   Text,
   SqliteError
@@ -109,7 +100,6 @@ fn enqueue(db: Sqlite.Database, rng: SecureRandom, clock: Clock, job_name: Text,
   enqueue_at(db, rng, clock, default_queue, job_name, payload, clock.now, default_max_attempts)
 end
 
-## Enqueues a `'pending'` job scheduled for `run_at` on `queue` with `max_attempts` (clamped >= 1).
 fn enqueue_at(
   db: Sqlite.Database,
   rng: SecureRandom,
@@ -182,7 +172,6 @@ fn claim_due_in_tx(tx_db: Sqlite.Database, now_iso: Text, names_opt: Option(List
   Ok(Some(claimed))
 end
 
-## Atomically claims the oldest due `'pending'` job whose `job_name` is in `job_names` (`BEGIN IMMEDIATE`).
 fn claim_next(db: Sqlite.Database, clock: Clock, job_names: List(Text)) : Result(
   Option(JobRecord),
   JobError
@@ -219,7 +208,6 @@ fn complete_at(db: Sqlite.Database, now: Time, job_id: Text, claim: Option(Int))
   Ok(Unit)
 end
 
-## Marks `job_id` as `'completed'` and clears `locked_at`.
 fn complete(db: Sqlite.Database, clock: Clock, job_id: Text) : Result(Unit, SqliteError)
   complete_at(db, clock.now, job_id, None)
 end
@@ -250,8 +238,6 @@ fn fail_or_retry_at(
   Ok(Unit)
 end
 
-## Transitions `job_id` back to `'pending'` with exponential backoff when `attempts < max_attempts`,
-## or marks it terminal `'failed'` otherwise.
 fn fail_or_retry(
   db: Sqlite.Database,
   clock: Clock,
@@ -263,10 +249,6 @@ fn fail_or_retry(
   fail_or_retry_at(db, clock.now, job_id, attempts, max_attempts, error_msg, None)
 end
 
-## Atomically claims at most one due `'pending'` job and runs `handler(job, context)`.
-## Pass capabilities the handler needs in `context`, or pass `Unit` if it needs none.
-## Completes or schedules retry/failure only if that attempt still owns the claim.
-## Returns `Ok(true)` if a job ran, or `Ok(false)` when empty.
 fn drain_once(
   db: Sqlite.Database,
   clock: Clock,
@@ -305,7 +287,6 @@ fn drain_once(
   end
 end
 
-## Requeues orphaned `'running'` jobs whose `locked_at` is missing or at least `stale_seconds` old.
 fn requeue_stale_running(db: Sqlite.Database, clock: Clock, stale_seconds: Int) : Result(
   Int,
   SqliteError

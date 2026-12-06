@@ -1,5 +1,3 @@
-## Inertia v2 server protocol: `X-Inertia` JSON responses, XSS-hardened initial HTML shell,
-## Vite dev HMR and production `manifest.json` assets, partial reloads, and `303`/`409` redirects.
 module Inertia
 expose InertiaConfig(..),
 dev_config,
@@ -20,7 +18,6 @@ use Flash
 use Crypto
 use Json
 
-## Server configuration for rendering Inertia HTML shells and versioned responses.
 struct InertiaConfig
   app_title: Text
   version: Text
@@ -30,7 +27,6 @@ struct InertiaConfig
   head_extra: Text
 end
 
-## Builds a development `InertiaConfig` pointing at a running Vite dev server (`http://127.0.0.1:5173`).
 fn dev_config(app_title: Text, vite_dev_url: Text, entry_js: Text, head_extra: Text) : InertiaConfig
   InertiaConfig(
     app_title: app_title,
@@ -42,7 +38,6 @@ fn dev_config(app_title: Text, vite_dev_url: Text, entry_js: Text, head_extra: T
   )
 end
 
-## Whether `req` is an Inertia XHR navigation (`X-Inertia: true`).
 fn request?(req: HttpServer.Request) : Bool
   examples
     request?(HttpServer.get("/").with_header("X-Inertia", "true"))
@@ -53,7 +48,6 @@ fn request?(req: HttpServer.Request) : Bool
   req.header("X-Inertia") == Some("true")
 end
 
-## Escapes `&`, `"`, `'`, `<`, and `>` so arbitrary JSON or text is safe inside HTML attributes and elements.
 fn escape_html(raw: Text) : Text
   examples
     escape_html("a&b\"c'd<e>f") == "a&amp;b&quot;c&#39;d&lt;e&gt;f"
@@ -134,7 +128,6 @@ fn encode_query_component(s: Text) : Text
   parts.join("")
 end
 
-## Reconstructs the request path including any query string (`"/bills?page=2"`).
 fn page_url(req: HttpServer.Request) : Text
   examples
     page_url(HttpServer.get("/bills")) == "/bills"
@@ -148,7 +141,6 @@ fn page_url(req: HttpServer.Request) : Text
   "#{req.path}?#{qs}"
 end
 
-## Computes the deterministic SHA-256 hex asset version of a Vite `manifest.json`.
 fn version_from_manifest(manifest_bytes: Bytes) : Text
   Crypto.sha256(manifest_bytes).to_hex
 end
@@ -183,7 +175,6 @@ fn extract_css_list(entry_obj: Map(Text, Json)) : Result(List(Text), Text)
   end
 end
 
-## Parses a Vite production `manifest.json`, resolving hashed `file` and `css` paths for `entry_key`.
 fn config_from_manifest(app_title: Text, manifest_bytes: Bytes, entry_key: Text, head_extra: Text) : Result(
   InertiaConfig,
   Text
@@ -239,19 +230,16 @@ fn sanitize_header_value(raw: Text, fallback: Text) : Text
   end
 end
 
-## Builds a `409 Conflict` Inertia external/full-reload response with `X-Inertia-Location`.
 fn location(url: Text) : HttpServer.Response
   safe_url = sanitize_header_value(url, "/")
   HttpServer.response(409, [("X-Inertia-Location", safe_url)], "".bytes)
 end
 
-## Builds a `303 See Other` redirect response (required by Inertia after `POST`/`PUT`/`PATCH`/`DELETE`).
 fn redirect(target: Text) : HttpServer.Response
   safe_target = sanitize_header_value(target, "/")
   HttpServer.redirect_see_other(safe_target)
 end
 
-## Whether an Inertia `GET` request carries a stale `X-Inertia-Version` header.
 fn version_mismatch?(req: HttpServer.Request, cfg: InertiaConfig) : Bool
   return false if req.method.ascii_uppercase != "GET" or not request?(req)
   case req.header("X-Inertia-Version")
@@ -260,7 +248,6 @@ fn version_mismatch?(req: HttpServer.Request, cfg: InertiaConfig) : Bool
   end
 end
 
-## Returns `Some(409 Conflict + X-Inertia-Location)` when `version_mismatch?(req, cfg)` is `true`.
 fn check_version(req: HttpServer.Request, cfg: InertiaConfig) : Option(HttpServer.Response)
   if version_mismatch?(req, cfg)
     Some(location(page_url(req)))
@@ -360,7 +347,6 @@ fn render_html_shell(cfg: InertiaConfig, page_json_text: Text) : Text
   ].join("\n")
 end
 
-## Renders an Inertia v2 response with explicit HTTP `status` (JSON for `X-Inertia: true`, HTML shell otherwise).
 fn render_with_status(
   req: HttpServer.Request,
   cfg: InertiaConfig,
@@ -391,7 +377,6 @@ fn render_with_status(
   end
 end
 
-## Renders a `200 OK` Inertia v2 page response.
 fn render(
   req: HttpServer.Request,
   cfg: InertiaConfig,
@@ -455,8 +440,6 @@ fn extract_same_origin_referer(req: HttpServer.Request, fallback_url: Text) : Te
   if safe_local_path?(rel_path): rel_path else: clean_fallback
 end
 
-## Seals validation `errors` into `arvo_flash` and returns `303 See Other` back to a verified
-## same-origin `Referer` path (or `fallback_url`), blocking external open redirects.
 fn validation_error(
   req: HttpServer.Request,
   rng: SecureRandom,

@@ -723,6 +723,7 @@ pub struct ModuleMeta {
     pub consts: Vec<u32>,
     pub exposed_types: Vec<ExposedType>,
     pub exposed_funs: Vec<u32>,
+    pub allow: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

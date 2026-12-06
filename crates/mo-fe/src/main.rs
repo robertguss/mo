@@ -2918,7 +2918,7 @@ mod tests {
         assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
         assert!(err.is_empty());
         let dis = String::from_utf8(out.clone()).unwrap();
-        assert!(dis.starts_with("bytecode 0.4 indexed\n"), "got: {dis}");
+        assert!(dis.starts_with("bytecode 0.5 indexed\n"), "got: {dis}");
         assert!(dis.contains("Greet.main.entry"), "got: {dis}");
 
         out.clear();

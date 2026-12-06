@@ -1,5 +1,3 @@
-## Double-submit + session-bound CSRF protection compatible with `@inertiajs/react` and Axios
-## (`XSRF-TOKEN` readable cookie + `X-XSRF-TOKEN` request header).
 module Csrf
 expose cookie_name, header_name, safe_method?, verify, verify_token, attach_cookie, clear_cookie
 use HttpServer
@@ -10,7 +8,6 @@ use Crypto
 cookie_name = "XSRF-TOKEN"
 header_name = "X-XSRF-TOKEN"
 
-## Whether `req.method` is an HTTP safe read method (`GET`, `HEAD`, or `OPTIONS`).
 fn safe_method?(req: HttpServer.Request) : Bool
   examples
     safe_method?(HttpServer.get("/"))
@@ -24,14 +21,11 @@ fn safe_method?(req: HttpServer.Request) : Bool
   m == "GET" or m == "HEAD" or m == "OPTIONS"
 end
 
-## Constant-time verification of an explicit CSRF `token` (e.g. form `_csrf`) against `session.csrf_token`.
 fn verify_token(token: Text, session: Session.Session) : Bool
   return false if token.empty? or session.csrf_token.empty?
   Crypto.constant_time_eq?(token.bytes, session.csrf_token.bytes)
 end
 
-## Verifies `X-XSRF-TOKEN` on `req` (percent-decoding if URL-encoded) against `session.csrf_token`
-## in constant time.
 fn verify(req: HttpServer.Request, session: Session.Session) : Bool
   raw = case req.header(header_name)
     Some(v): v.trim
@@ -41,7 +35,6 @@ fn verify(req: HttpServer.Request, session: Session.Session) : Bool
   verify_token(decoded, session)
 end
 
-## Attaches the readable `XSRF-TOKEN` cookie (`HttpOnly=false`, `SameSite=Lax`, `Path=/`).
 fn attach_cookie(res: HttpServer.Response, session: Session.Session, secure?: Bool) : HttpServer
   .Response
   opts = Cookie.CookieOptions(
@@ -54,7 +47,6 @@ fn attach_cookie(res: HttpServer.Response, session: Session.Session, secure?: Bo
   Cookie.set(res, cookie_name, session.csrf_token, opts)
 end
 
-## Clears the `XSRF-TOKEN` cookie on logout.
 fn clear_cookie(res: HttpServer.Response, secure?: Bool) : HttpServer.Response
   Cookie.clear(res, cookie_name, "/", secure?)
 end

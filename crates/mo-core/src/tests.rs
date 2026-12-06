@@ -1613,6 +1613,7 @@ fn test_limits_and_metadata_in_checker() {
             consts: Vec::new(),
             exposed_types: Vec::new(),
             exposed_funs: Vec::new(),
+            allow: None,
         }],
         funs: vec![FnMeta {
             name: "Main.main".to_string(),
@@ -1649,6 +1650,7 @@ fn test_limits_and_metadata_in_checker() {
             consts: Vec::new(),
             exposed_types: Vec::new(),
             exposed_funs: Vec::new(),
+            allow: None,
         });
         sm.modules.push(ModuleMeta {
             name: "Main".to_string(),
@@ -1657,6 +1659,7 @@ fn test_limits_and_metadata_in_checker() {
             consts: Vec::new(),
             exposed_types: Vec::new(),
             exposed_funs: Vec::new(),
+            allow: None,
         });
     }
     assert!(!metadata_valid(&arena, &p));
@@ -1840,6 +1843,7 @@ fn test_source_span_and_nested_spans() {
                     consts: if is_const { vec![0] } else { Vec::new() },
                     exposed_types: Vec::new(),
                     exposed_funs: Vec::new(),
+                    allow: None,
                 }],
                 funs: vec![FnMeta {
                     name: "Main.main".to_string(),
@@ -1995,6 +1999,7 @@ fn test_core_depth_boundary() {
                     consts: Vec::new(),
                     exposed_types: Vec::new(),
                     exposed_funs: Vec::new(),
+                    allow: None,
                 }],
                 funs: vec![FnMeta {
                     name: "M.main".to_string(),

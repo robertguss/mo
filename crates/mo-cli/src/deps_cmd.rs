@@ -11,7 +11,10 @@ use mo_check::packages::{
     select_lock, subdir_rel_tags, tree_sha256, vendor_folder,
 };
 use mo_def::ErrorCode;
-use mo_def::limits::{MO_LIMIT_DEPENDENCIES, MO_LIMIT_GIT_OUTPUT, MO_LIMIT_LOCK_SIZE};
+use mo_def::limits::{
+    MO_LIMIT_DEPENDENCIES, MO_LIMIT_GIT_OUTPUT, MO_LIMIT_LOCK_SIZE, MO_LIMIT_PACKAGE_FILES,
+    MO_LIMIT_PACKAGE_SIZE,
+};
 
 use crate::cli::Cli;
 use crate::render::write_diagnostics;
@@ -25,9 +28,21 @@ fn git(folder: &Path, arguments: &[&str]) -> Result<String, String> {
             "core.autocrlf=false",
             "-c",
             "advice.detachedHead=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "submodule.recurse=false",
+            "-c",
+            "protocol.file.allow=user",
             "--literal-pathspecs",
         ])
         .args(arguments)
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_ALLOW_PROTOCOL", "https:ssh:file")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdout(Stdio::piped())
@@ -120,6 +135,60 @@ fn extract_subdir(clone_dir: &Path, subdir: &str, dest: &Path) -> Result<(), Str
     Ok(())
 }
 
+fn validate_extracted_tree(root: &Path) -> Result<(), String> {
+    fn walk(
+        dir: &Path,
+        rel: &str,
+        files_left: &mut u64,
+        bytes_left: &mut u64,
+    ) -> Result<(), String> {
+        let entries = fs::read_dir(dir)
+            .map_err(|error| format!("reading extracted package '{}': {error}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("reading package entry: {error}"))?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| "package contains a non-UTF-8 file name".to_string())?;
+            let path = entry.path();
+            let shown = format!("{rel}{name}");
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|error| format!("inspecting package entry '{shown}': {error}"))?;
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "package contains a symbolic link '{shown}', which is not permitted"
+                ));
+            }
+            if meta.is_dir() {
+                walk(&path, &format!("{shown}/"), files_left, bytes_left)?;
+            } else if meta.is_file() {
+                if *files_left == 0 {
+                    return Err(format!(
+                        "package exceeds the maximum file count ({MO_LIMIT_PACKAGE_FILES})"
+                    ));
+                }
+                let size = meta.len();
+                if size > *bytes_left {
+                    return Err(format!(
+                        "package exceeds the maximum size ({MO_LIMIT_PACKAGE_SIZE} bytes)"
+                    ));
+                }
+                *files_left -= 1;
+                *bytes_left -= size;
+            } else {
+                return Err(format!(
+                    "package contains non-regular file '{shown}', which is not permitted"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    let mut files_left = MO_LIMIT_PACKAGE_FILES;
+    let mut bytes_left = MO_LIMIT_PACKAGE_SIZE;
+    walk(root, "", &mut files_left, &mut bytes_left)
+}
+
 fn fetch(
     vendor: &Path,
     target: &AggregatedTarget,
@@ -184,6 +253,8 @@ fn fetch(
         git(work_dir, &["checkout", "-q", "FETCH_HEAD"])?;
         fs::remove_dir_all(work_dir.join(".git")).map_err(io)?;
     }
+    validate_extracted_tree(&scratch)
+        .map_err(|reason| format!("{git_url} at {fetch_ref}: {reason}"))?;
     let sha256 = tree_sha256(&scratch).ok_or_else(|| {
         format!("{git_url} at {fetch_ref} holds a symbolic link or is too large to be a package")
     })?;

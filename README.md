@@ -148,12 +148,12 @@ end
 | --- | --- | --- |
 | **Calm, unambiguous syntax** | Keyword/`end` blocks, no semicolons, one 100-column formatter (`mo format`), Bison LR(1) conflict-free grammar, no `null`, no exceptions, no warnings. | Eliminates ambiguity and style churn so humans review logic quickly and agents converge in fewer iterations. |
 | **Executable intent** | Built-in `examples`, code-first `promise` blocks with automatic non-vacuity checking, `test`, deterministic shrinking, opt-in `mo test --mutants`, and `mo diff`. | Keeps specifications next to code so tests don't drift; `mo diff` verifies old contracts against refactored code automatically. |
-| **Object capabilities** | Explicit `Args`, `Env`, `Console`, `Files`, `ReadFiles`, `Clock`, `Random`, `SecureRandom`, `Network` (TCP + TLS 1.2+), `Sqlite`, and `Command` capabilities with monotonic narrowing and in-memory fakes. | Least privilege is visible in function signatures, enforced at runtime, and 100% deterministic to test without mocks or containers. |
+| **Object capabilities & supply chain** | Explicit `Args`, `Env`, `Console`, `Files`, `ReadFiles`, `Clock`, `Random`, `SecureRandom`, `Network` (TCP + TLS 1.2+), `HttpServer`, `Processes`, `Sqlite`, and `Command` capabilities with monotonic narrowing, in-memory fakes, Layer 0 zero build-time execution, and default-deny `allow = []` dependency ceilings enforced in bytecode (`MOBC` v0.5). | Least privilege is visible in function signatures, enforced at compile time and bytecode load time, and 100% deterministic to test without mocks or containers. |
 | **Perceus memory reuse** | Pure value semantics compiled with whole-program borrow inference, precise reference counting, and in-place reuse (`RESET`/`REUSE`/`SET_FIELD`). | Fast, predictable performance with zero GC pauses and zero borrow-checker annotations. |
-| **Built-in abilities & exact math** | Compiler-derived `Equal`, `Order`, `Hash`, `Text`, and `Json` (lenient external `Json.decode[T]`, strict `api` input validation); 128-bit `Decimal`, checked 64-bit `Int`, `BigInt`, and `Date`. | Removes JSON/serialization boilerplate and prevents silent floating-point currency or integer-overflow bugs. |
-| **Web APIs, Actors & Arvo** | Multi-worker `api ... end` servers with automatic OpenAPI 3.1 + `/docs`, type-driven `auth`, exhaustive `status`, static mounts, background `job`s, composable `actor`s, and the pure-Mo **[Arvo](packages/arvo/README.md)** web framework (Inertia v2, sessions, CSRF, migrations, jobs). | One standalone binary replaces an HTTP server, OpenAPI generator, job runner, and in-memory state store—zero Node or Redis in production. |
-| **Durable services & live ops** | `durable actor Name ... end` bound to an `api` over MCP/HTTP, with SQLite snapshot and log persistence, Unix-socket `--admin-socket` operator views, immutable `mo fetch`, offline `mo replay` & `mo query`, and typed live upgrades (`mo push`, `mo rehearse`). | Separates runtime self-healing from code deployment—agents diagnose failures offline and humans review diffs before live upgrades. |
-| **Pure safe Rust & verified bytecode** | 17-crate `#![forbid(unsafe_code)]` Cargo workspace, zero OpenSSL, zero system `libsqlite3`, verified `MOBC` v0.4 bytecode, embedded `lib/` and docs, `mo build`, `mo emit`, and `mo install`. | Memory-safe runtime by construction, portable standalone binaries, and bytecode verified before execution. |
+| **Built-in abilities & exact math** | Compiler-derived `Equal`, `Order`, `Hash`, `Text`, and `Json` (including `Json.schema[T]()` and strict decoding); 128-bit `Decimal`, checked 64-bit `Int`, `BigInt`, and `Date`. | Removes JSON/serialization boilerplate and prevents silent floating-point currency or integer-overflow bugs. |
+| **Web servers, Actors & Owned Kits** | Thin `HttpServer` transport + pure-Mo `Web.Router` (OpenAPI 3.1 + `/docs`, middleware, SSE, WebSockets, static mounts) and `Mcp` on isolated-heap Phase 2 `process`es, composable `actor`s, and offline owned kits (`mo kit add` from `kits/arvo-auth`, `kits/arvo-web`, `kits/worker-pool`, `kits/mcp-service`). | One standalone binary replaces an HTTP server, OpenAPI generator, job runner, and in-memory state store—zero Node or Redis in production, and full ownership of your app's auth/web source. |
+| **Durable services & live ops** | `durable actor Name ... end` with SQLite snapshot and log persistence, Unix-socket `--admin-socket` operator views, immutable `mo fetch`, offline `mo replay` & `mo query`, and typed live upgrades (`mo push`, `mo rehearse`). | Separates runtime self-healing from code deployment—agents diagnose failures offline and humans review diffs before live upgrades. |
+| **Pure safe Rust & verified bytecode** | 17-crate `#![forbid(unsafe_code)]` Cargo workspace, zero OpenSSL, zero system `libsqlite3`, verified `MOBC` v0.5 bytecode, embedded `lib/`, `kits/`, and docs, `mo build`, `mo emit`, and `mo install`. | Memory-safe runtime by construction, portable standalone binaries, and bytecode verified before execution. |
 
 ---
 
@@ -216,16 +216,16 @@ start `mo lsp` with the installed binary. Setup and formatter settings are in th
 
 | Command | What it does |
 | --- | --- |
-| `mo check FILE` | Whole-program type, ability, capability, reuse, and exhaustiveness check (`--json`, `--reuse`, `--emit=core`, `--emit=bytecode`, `--emit=symbols`). |
+| `mo check FILE` | Whole-program type, ability, capability, reuse, and exhaustiveness check (`--json`, `--reuse`, `--recipe DIR`, `--emit=core`, `--emit=bytecode`, `--emit=symbols`). |
 | `mo run FILE [ARGS...]` | Run source (`.mo`) or bytecode (`.bc`) with `--root` and `--state-dir`. Use `mo run --sandbox FILE.mo` for source-only sandboxed runs (`--read-only`, `--allow-hosts`, `--timeout`, `--max-work`, `--json`). |
-| `mo test FILE` | Run examples, promises, tests, and actor recovery checks. Add `--coverage` (`--lcov PATH`) for line/branch/promise coverage or `--record DIR` to save private failure traces. |
+| `mo test FILE` | Run examples, promises, tests, and actor recovery checks. Add `--sim` (VOPR process scheduler), `--chaos`, `--coverage` (`--lcov PATH`), or `--record DIR` to save private failure traces. |
 | `mo format FILE...` | Canonical 100-column formatter (`--stdin` for editor integration). |
 | `mo fix FILE...` | Apply unambiguous compiler suggestions. Use `--dry-run --json` to inspect the proposed edits. |
-| `mo emit FILE -o OUT.bc` | Compile and write portable, verified `MOBC` v0.4 bytecode. Re-emit older bytecode from source. |
+| `mo emit FILE -o OUT.bc` | Compile and write portable, verified `MOBC` v0.5 bytecode. Re-emit older bytecode from source. |
 | `mo build FILE -o OUT` | Package verified bytecode and trimmed stdlib into a standalone single-binary bundle (`--asset-dir DIR`, `--root DIR`, `--state-dir DIR`). |
 | `mo install FILE` | Compile a `.mo` entry point to verified `.bc` and install an executable launcher onto `~/.local/bin`. |
-| `mo serve FILE` | Serve HTTP and MCP endpoints declared in an `api`. Use `--data DIR` for durable actor state and `--admin-socket PATH` for local operator access. |
-| `mo diff [OLD] NEW` | Report capability authority, public/wire API, saved-state schema, and behavioral contract deltas against Git `HEAD` or `OLD`. |
+| `mo serve FILE` | Serve standalone `durable actor`s or hybrid `durable actor` + `main` `HttpServer`/`Web`/`Mcp` servers. Use `--data DIR` for durable state and `--admin-socket PATH` for local operator access. |
+| `mo diff [OLD] NEW` | Report capability authority (including `capability_widened` on `mo.toml` dependencies), public/wire API, saved-state schema, and behavioral contract deltas against Git `HEAD` or `OLD`. |
 | `mo fetch` | Fetch a verified, mode-`0600` state or failure export (`.moex`) over `--admin-socket`. |
 | `mo push FILE` | Push a typed live upgrade (with optional migration) to a running durable actor over `--admin-socket`. |
 | `mo rehearse` | Rehearse a candidate upgrade and migration offline against an exported state snapshot. |
@@ -234,6 +234,7 @@ start `mo lsp` with the installed binary. Setup and formatter settings are in th
 | `mo rewind FILE.motrace` | Seek through recorded VM instructions, inspect locals, and trace variable changes. Recordings made from source carry workspace modules for offline rewind. |
 | `mo query FILE FN` | Run a pure Mo query function against live service state, an exported `.moex` artifact, or a captured failure. |
 | `mo deps [--update]` | Fetch and lock git dependencies declared in `mo.toml` into `.mo/deps/` and `mo.lock`. |
+| `mo kit list\|show\|add` | Browse and copy offline embedded (or `--from DIR`) owned kit source files directly into your project directory. |
 | `mo mcp` | Serve diagnostics, symbols, type queries, rename edits, and `mo_doc` over MCP stdio. |
 | `mo lsp` | Check open buffers over LSP stdio, including incomplete edits. Offer completion, signature help, symbols, rename, formatting, and quick fixes. |
 | `mo guide` | Print the quickstart. Use `mo guide operations` for the operator guide or `mo guide --reference` for the full reference. |
@@ -244,8 +245,8 @@ start `mo lsp` with the installed binary. Setup and formatter settings are in th
 ## What's in this repository
 
 - **[`crates/`](Cargo.toml)** — 17 pure safe Rust crates (`mo-def`, `mo-base`, `mo-syntax`, `mo-check`, `mo-lower`, `mo-core`, `mo-codegen`, `mo-bytecode`, `mo-heap`, `mo-prim`, `mo-host`, `mo-vm`, `mo-test`, `mo-service`, `mo-upgrade`, `mo-cli`, `mo-fe`).
-- **[`lib/`](docs/design/library.md)** — Standard library written in Mo (embedded in the `mo` binary), including `Http`, `Json`, `Sqlite`, `Command`, `Crypto`, `Date`, `Unicode16`, and `Api`.
-- **[`packages/`](packages/arvo/README.md)** — First-party `mo.toml` packages, including the 12-module **Arvo** web framework (`packages/arvo/`).
+- **[`lib/`](docs/design/library.md)** — Standard library written in Mo (embedded in the `mo` binary), including `Http`, `HttpServer`, `Web`, `Mcp`, `Process`, `Supervisor`, `Task`, `Json`, `Sqlite`, `Command`, `Crypto`, `Date`, and `Unicode16`.
+- **`kits/` & `recipes/`** — First-party owned kit scaffolds (`arvo-auth`, `arvo-web`, `worker-pool`, `mcp-service`, embedded into `mo` for `mo kit add`) and Spec Recipes (`slugify`, `lru-cache`, verified via `mo check --recipe`).
 - **[`examples/`](examples/README.md)** — Thirteen core sample programs plus the full-stack **[Arvo + Inertia v2 starter](examples/arvo-starter/README.md)**.
 - **[`tools/`](tools/README.md)** — Ten real CLI programs written in Mo, including `mox` (HTTP client), `moloc` (polyglot line counter), `moq` (JSON/CSV/SQLite slicer), `gh-sync`, `dev-pulse`, `work-etl`, `mo-harness` (confined coding-agent harness), `linkcheck`, `notioncopy`, and `tally`.
 - **[`services/`](services/README.md)** — Six services written in Mo: `mo-gateway` (LLM proxy & token budgeter), `mo-pocket` (backend-in-a-box), `mo-pulse` (error tracker & uptime monitor), `mo-pipe` (scheduled ETL daemon), `mo-vcr` (recording HTTPS chaos proxy), and `task-queue` (durable actor with an MCP API).

@@ -1077,15 +1077,19 @@ constants or actors may have a type that is a capability outside the list, or th
 in a field at any depth (E1111). So with `allow = []` the package's code cannot name, receive,
 store or call a capability. `Files` covers `ReadFiles` and `Files.File`, `Network` covers
 `Connection`, and `Sqlite` and `Command` cover `Sqlite.Database` and `Command.Process`; `ReadFiles` alone does not cover `Files.File`. `Processes` covers `Pid`, `Mailbox`, `MonitorRef` and `ProcessId`, and `HttpServer` covers `HttpServer.Listener`, `HttpServer.Exchange`, `HttpServer.BodyReader`, `HttpServer.BodyWriter`, `HttpServer.SseStream` and `HttpServer.WebSocket`. A package's examples and
-tests are not held to the list. An entry without `allow` sets no ceiling. The entry program's
-own `allow` for a package is final: no other package's `mo.toml` widens it, and two entries for
-one package in the entry program's `mo.toml` allow only what both list. It holds for every file
-in that package's folder, however another `mo.toml` names the folder or a folder inside it, and
-for a fetched package with the same files under another `rev` or address. It does not follow
-code that another package copies into its own folder. Otherwise a package's
-own `mo.toml` cannot give its dependencies more than the package itself was allowed, and a
-dependency that several packages declare may use what any of them grants. A name in `allow`
-that is not a capability is an E1110. The ceiling does not cover three things: a package may
+tests are not held to the list. An entry without `allow` defaults strictly to `allow = []`
+(pure only). The entry program's own `allow` for a package is final: no other package's
+`mo.toml` widens it, and two entries for one package in the entry program's `mo.toml` allow
+only what both list. It holds for every file in that package's folder, however another
+`mo.toml` names the folder or a folder inside it, and for a fetched package with the same
+files under another `rev` or address. It does not follow code that another package copies into
+its own folder. Otherwise a package's own `mo.toml` cannot give its dependencies more than the
+package itself was allowed, and a dependency reached through several transitive packages may
+use only the intersection of what every path grants unless the entry program fixes its `allow`.
+Compiled bytecode records each module's capability mask so the load-time verifier rejects any
+capability type or host operation outside that mask. A name in `allow` that is not a capability
+is an E1110, and `mo.toml` refuses `build`, `hooks`, `scripts`, `postinstall`, `preinstall`,
+and `macros` keys or sections with E1110 (zero build-time code execution). The ceiling does not cover three things: a package may
 call a function it is handed and pass it a value of a type parameter, which it cannot itself
 inspect; it may `stop` the program (8.4); and it may declare actors of its own (11.7), whose
 state the runtime saves under `--data` when an actor is durable.
@@ -1892,9 +1896,12 @@ Other holders keep the old value.
 ### 13.4 The `mo` command
 
 Each command is given the file of the program's main module; `mo check` and `mo
-test` also accept a library module. `mo check [--emit=core|bytecode|symbols] FILE`
+test` also accept a library module. `mo check [--emit=core|bytecode|symbols] [--recipe PATH] FILE`
 reports the program's errors or emits lowered Mo Core, disassembled bytecode, or
-a compiler-exact symbol/call/test JSON index after those checks pass. With
+a compiler-exact symbol/call/test JSON index after those checks pass; with `--recipe PATH`,
+it stages `FILE` as a dependency jailed to the Spec Recipe's `recipe.toml` capability ceiling
+(default `[]`), verifies its required `exports`, and executes `spec.mo`'s examples, promises,
+and tests against it. With
 `--emit=symbols --json`, success still writes one index object; a check failure
 writes the usual diagnostic record stream. `--emit=symbols` cannot be combined
 with `--upgrade-from`. `mo check --reuse [--json] FILE` reports the compiled
@@ -1915,7 +1922,7 @@ fail-closed capability and OS limits. It does not take `--record` or `--state-di
 promises and tests (`--sim` explores deterministic VOPR process schedules and fault shrinking across `N` seeds, `16` by default or `1` with `--seed`; `--chaos` injects host I/O faults). `mo test --record DIR FILE` writes a private `.motrace`
 for each failing test and shrunk promise counterexample. `mo diff [OLD] NEW`
 compares `NEW` against `OLD`, or against Git `HEAD` when `OLD` is omitted. It reports authority changes (capability
-parameters and literal `within`, `read_only`, `allow_hosts`, `allow_programs` and `max_children` narrowings),
+parameters, literal `within`, `read_only`, `allow_hosts`, `allow_programs` and `max_children` narrowings, and widened `mo.toml` dependency `allow` ceilings as `capability_widened`),
 exposed signature and actor call changes, state schema changes, and runs
 `OLD`'s promises, actor promises and examples against `NEW`, exiting 1 when
 authority expands or a contract fails or stops. `mo emit FILE -o OUT` checks the program as `mo check` does
@@ -1942,7 +1949,7 @@ upgrade (with optional `--actor NAME`, `--base DIGEST` and `--migrate Module.fn`
 to a running durable actor.
 `mo fetch --admin-socket PATH [--actor NAME] --export state|failure ID --out FILE`,
 run on the same host, saves an export of the state or of one retained failure
-over the admin socket to a new private file. `mo format` and `mo fix` rewrite the files they are given, and `mo format --stdin` formats standard input to standard output. `mo deps [--update]` fetches and locks git dependencies (including SemVer MVS `version` requirements and `subdir` monorepo subpackages) into `.mo/deps` and `mo.lock` (section 10.3), `mo mcp` runs the stdio MCP tool server for coding agents, and `mo lsp` runs the stdio Language Server Protocol server for editors.
+over the admin socket to a new private file. `mo format` and `mo fix` rewrite the files they are given, and `mo format --stdin` formats standard input to standard output. `mo deps [--update]` fetches and locks git dependencies (including SemVer MVS `version` requirements and `subdir` monorepo subpackages) into `.mo/deps` and `mo.lock` (section 10.3), `mo kit list|show|add [NAME] [--dir PATH] [--from DIR] [--dry-run] [--force] [--json]` lists, inspects, and copies offline embedded or local `--from` owned kit source files directly into a project directory without modifying `mo.toml`, `mo mcp` runs the stdio MCP tool server for coding agents, and `mo lsp` runs the stdio Language Server Protocol server for editors.
 `mo guide` needs no file. It prints a short guide for agents writing Mo,
 matched to the installed version: how to work with the `mo` command, a small
 complete program with its tests, and when a task is done. `mo guide operations`
@@ -2928,19 +2935,11 @@ and finish or are stopped before their caller returns. Tests pass
 
 **[Mcp](../../lib/mcp.mo)**, after `use Mcp`, provides pure-Mo JSON-RPC 2.0 MCP-over-HTTP (`Mcp.server`, `.tool[C, In, Out, Err]`, `.tool_no_args`, `Mcp.handle`, `Mcp.http_handler`) serving `initialize`, `ping`, `tools/list` with `Json.schema` `inputSchema`/`outputSchema`, and `tools/call` with strict `Json.from_json_strict` decoding and `structuredContent`/`isError` results over pure functions, `Sqlite`, or `durable actor` handles with zero sockets in tests.
 
-The first-party Arvo web framework is a separate package, not part of the embedded standard library:
-[Arvo.Audit](../../packages/arvo/src/audit.mo),
-[Arvo.Auth](../../packages/arvo/src/auth.mo),
-[Arvo.Changeset](../../packages/arvo/src/changeset.mo),
-[Arvo.Cookie](../../packages/arvo/src/cookie.mo),
-[Arvo.Csrf](../../packages/arvo/src/csrf.mo),
-[Arvo.Flash](../../packages/arvo/src/flash.mo),
-[Arvo.Form](../../packages/arvo/src/form.mo),
-[Arvo.Inertia](../../packages/arvo/src/inertia.mo),
-[Arvo.Jobs](../../packages/arvo/src/jobs.mo),
-[Arvo.Migrations](../../packages/arvo/src/migrations.mo),
-[Arvo.Session](../../packages/arvo/src/session.mo),
-[Arvo.WebTest](../../packages/arvo/src/web-test.mo).
+The first-party owned kits live under `kits/` (not the embedded standard library) and are copied directly into a project via `mo kit add`:
+`arvo-auth` ([Audit](../../kits/arvo-auth/audit.mo), [Auth](../../kits/arvo-auth/auth.mo), [Cookie](../../kits/arvo-auth/cookie.mo), [Csrf](../../kits/arvo-auth/csrf.mo), [Session](../../kits/arvo-auth/session.mo)),
+`arvo-web` ([Changeset](../../kits/arvo-web/changeset.mo), [Flash](../../kits/arvo-web/flash.mo), [Form](../../kits/arvo-web/form.mo), [Inertia](../../kits/arvo-web/inertia.mo), [Migrations](../../kits/arvo-web/migrations.mo), [WebTest](../../kits/arvo-web/web-test.mo)),
+`worker-pool` ([Jobs](../../kits/worker-pool/jobs.mo), [Worker](../../kits/worker-pool/worker.mo)),
+and `mcp-service` ([Main](../../kits/mcp-service/main.mo)).
 
 ## 15. What comes later
 

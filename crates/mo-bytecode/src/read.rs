@@ -497,7 +497,7 @@ pub fn decode(bytes: &[u8]) -> Result<BytecodeFile, LoadError> {
         });
     }
 
-    let module_count = r.count(MO_LIMIT_MODULES, 16)?;
+    let module_count = r.count(MO_LIMIT_MODULES, 24)?;
     let mut modules = Vec::with_capacity(module_count);
     for _ in 0..module_count {
         let name = r.word()?;
@@ -513,11 +513,15 @@ pub fn decode(bytes: &[u8]) -> Result<BytecodeFile, LoadError> {
         }
         let funcs = r.indices(MO_LIMIT_MODULE_NAMES)?;
         let globs = r.indices(MO_LIMIT_MODULE_NAMES)?;
+        let cap_lo = r.word()?;
+        let cap_hi = r.word()?;
+        let capability_mask = u64::from(cap_lo) | (u64::from(cap_hi) << 32);
         modules.push(ModuleDef {
             name,
             types: exp_types,
             functions: funcs,
             globals: globs,
+            capability_mask,
         });
     }
 

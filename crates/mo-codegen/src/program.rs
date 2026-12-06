@@ -4,10 +4,10 @@ use mo_bytecode::types::TypeTable;
 use mo_bytecode::validate::service_reach;
 use mo_bytecode::{
     AnchorExpectation, BYTECODE_FLAGS_NONE, BYTECODE_FLAGS_SERVICES, BYTECODE_MAGIC,
-    BYTECODE_MAJOR, BYTECODE_MINOR, BytecodeFile, CaseShape, ConstantDef, ConstantValue, ErrorKind,
-    FunctionDef, FunctionKind, GlobalDef, Header, LayoutDef, LayoutKind, ModuleDef, NO_INDEX,
-    ParamOwnership, ParameterDef, ServiceDef, ServiceTimer, ServiceTool, SpecLine, TypeCase,
-    TypeExport, TypeField, TypeKind, write as write_bytecode,
+    BYTECODE_MAJOR, BYTECODE_MINOR, BytecodeFile, CAPABILITY_MASK_ALL, Capability, CaseShape,
+    ConstantDef, ConstantValue, ErrorKind, FunctionDef, FunctionKind, GlobalDef, Header, LayoutDef,
+    LayoutKind, ModuleDef, NO_INDEX, ParamOwnership, ParameterDef, ServiceDef, ServiceTimer,
+    ServiceTool, SpecLine, TypeCase, TypeExport, TypeField, TypeKind, write as write_bytecode,
 };
 use mo_core::{Expr, ExprId, FnKind, Metadata};
 use mo_def::limits::{
@@ -288,11 +288,16 @@ impl<'a> Compiler<'a> {
                             contents_exposed: exp.contents_exposed,
                         })
                         .collect();
+                    let capability_mask = m
+                        .allow
+                        .as_deref()
+                        .map_or(CAPABILITY_MASK_ALL, Capability::allow_list_to_mask);
                     self.modules.push(ModuleDef {
                         name: name_id,
                         types: exports,
                         functions: m.exposed_funs.clone(),
                         globals: m.consts.clone(),
+                        capability_mask,
                     });
                     self.module_index.entry(m.name.clone()).or_insert(mod_id);
                 }
@@ -307,6 +312,7 @@ impl<'a> Compiler<'a> {
                         types: Vec::new(),
                         functions: Vec::new(),
                         globals: Vec::new(),
+                        capability_mask: CAPABILITY_MASK_ALL,
                     });
                     self.module_index.insert("%Core".to_string(), 0);
                 }
@@ -351,6 +357,7 @@ impl<'a> Compiler<'a> {
                     types: Vec::new(),
                     functions: Vec::new(),
                     globals: Vec::new(),
+                    capability_mask: CAPABILITY_MASK_ALL,
                 });
                 self.module_index.insert(fun.module.clone(), id);
                 id

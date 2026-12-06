@@ -2,8 +2,8 @@
 ## `scope`, confined `static_dir` asset mounts, optional/required `Member` auth, encrypted SQLite
 ## sessions, double-submit CSRF, flash error bags, multipart CSV uploads, and audit trails.
 module Main
-use Arvo.Inertia
-use Arvo.WebTest
+use Inertia
+use WebTest
 use HttpServer
 use Json
 use Routes

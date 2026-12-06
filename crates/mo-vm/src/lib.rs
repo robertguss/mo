@@ -2924,6 +2924,7 @@ mod tests {
                 types: Vec::new(),
                 functions: vec![0],
                 globals: Vec::new(),
+                capability_mask: mo_bytecode::CAPABILITY_MASK_ALL,
             }],
             files: Vec::new(),
             debug,
@@ -3193,6 +3194,7 @@ mod tests {
                 types: Vec::new(),
                 functions: vec![0],
                 globals: Vec::new(),
+                capability_mask: mo_bytecode::CAPABILITY_MASK_ALL,
             }],
             files: Vec::new(),
             debug: vec![DebugEntry {

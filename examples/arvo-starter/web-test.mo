@@ -1,5 +1,3 @@
-## Stateful cookie, CSRF, and Inertia v2 test client wrapping `HttpServer.Request` and `HttpServer.Response`
-## for zero-socket end-to-end tests with `Web.handle`.
 module WebTest
 expose Client(..),
 InertiaPage(..),
@@ -17,14 +15,12 @@ use HttpServer
 use Csrf
 use Json
 
-## Stateful browser-like test client holding a cookie jar, optional Inertia version, and default headers.
 struct Client
   cookies: Map(Text, Text)
   inertia_version: Option(Text)
   default_headers: List((Text, Text))
 end
 
-## Decoded Inertia v2 page object extracted from either XHR JSON or initial HTML `data-page`.
 struct InertiaPage
   component: Text
   props: Map(Text, Json)
@@ -32,12 +28,10 @@ struct InertiaPage
   version: Text
 end
 
-## Creates an empty test client in standard HTML navigation mode.
 fn new() : Client
   Client(cookies: {}, inertia_version: None, default_headers: [])
 end
 
-## Enables Inertia XHR mode (`X-Inertia: true` and `X-Inertia-Version: version`) on `client`.
 fn with_inertia(client: Client, version: Text) : Client
   Client(
     cookies: client.cookies,
@@ -46,12 +40,10 @@ fn with_inertia(client: Client, version: Text) : Client
   )
 end
 
-## Disables Inertia XHR mode on `client` (simulating a full browser document request).
 fn without_inertia(client: Client) : Client
   Client(cookies: client.cookies, inertia_version: None, default_headers: client.default_headers)
 end
 
-## Sets or replaces a default request header on `client` (case-insensitively).
 fn with_header(client: Client, name: Text, value: Text) : Client
   low = name.ascii_lowercase
   kept = client.default_headers.filter(fn(h) h.0.ascii_lowercase != low end)
@@ -98,13 +90,10 @@ fn prepare_inner(client: Client, req: HttpServer.Request, inject_csrf?: Bool) : 
   out
 end
 
-## Attaches `client`'s cookies, default headers, Inertia headers (if enabled), and automatic
-## `X-XSRF-TOKEN` (from the `XSRF-TOKEN` cookie on unsafe methods unless already set on `req`).
 fn prepare(client: Client, req: HttpServer.Request) : HttpServer.Request
   prepare_inner(client, req, true)
 end
 
-## Like `prepare`, but omits automatic `X-XSRF-TOKEN` injection to test server-side CSRF rejection.
 fn prepare_without_csrf(client: Client, req: HttpServer.Request) : HttpServer.Request
   prepare_inner(client, req, false)
 end
@@ -125,7 +114,6 @@ fn clears_cookie?(attrs: List(Text), val: Text) : Bool
   false
 end
 
-## Absorbs all `Set-Cookie` headers from `res` into `client`'s cookie jar, deleting cleared cookies.
 fn absorb(client: Client, res: HttpServer.Response) : Client
   var jar = client.cookies
   for line in res.headers_named("Set-Cookie")
@@ -149,12 +137,10 @@ fn absorb(client: Client, res: HttpServer.Response) : Client
   )
 end
 
-## Looks up a cookie currently stored in `client`'s jar.
 fn cookie(client: Client, name: Text) : Option(Text)
   client.cookies.get(name)
 end
 
-## Returns the `Location` target of a 3xx redirect response (or `None` when not a redirect).
 fn redirect_location(res: HttpServer.Response) : Option(Text)
   return None if res.status < 300 or res.status >= 400
   res.header("Location")
@@ -186,8 +172,6 @@ fn extract_data_page(html: Text) : Option(Text)
   None
 end
 
-## Decodes an `InertiaPage` from either an `X-Inertia: true` JSON response or an initial HTML
-## response's `data-page="..."` attribute.
 fn inertia_page(res: HttpServer.Response) : Result(InertiaPage, Text)
   ct = (res.header("Content-Type") or "").ascii_lowercase
   if res.header("X-Inertia") == Some("true") or ct.starts_with?("application/json")

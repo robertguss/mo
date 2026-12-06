@@ -1,0 +1,6 @@
+[kit]
+name = "arvo-web"
+summary = "Inertia v2 responses, sealed flash messages, URL/multipart forms, changesets, SQLite migrations, and WebTest harness"
+requires = ["arvo-auth"]
+capabilities = ["Sqlite", "Clock", "SecureRandom"]
+files = ["changeset.mo", "flash.mo", "form.mo", "inertia.mo", "migrations.mo", "web-test.mo"]

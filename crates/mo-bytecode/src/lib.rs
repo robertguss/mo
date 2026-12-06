@@ -17,11 +17,12 @@ pub use write::{WriteError, encode, write};
 
 pub const BYTECODE_MAGIC: [u8; 4] = *b"MOBC";
 pub const BYTECODE_MAJOR: u16 = 0;
-pub const BYTECODE_MINOR: u16 = 4;
+pub const BYTECODE_MINOR: u16 = 5;
 pub const BYTECODE_HEADER_SIZE: usize = 20;
 pub const BYTECODE_FLAGS_NONE: u32 = 0;
 pub const BYTECODE_FLAGS_SERVICES: u32 = 1;
 pub const NO_INDEX: u32 = u32::MAX;
+pub const CAPABILITY_MASK_ALL: u64 = u64::MAX;
 
 pub const FNV_OFFSET: u64 = 14_695_981_039_346_656_037;
 pub const FNV_PRIME: u64 = 1_099_511_628_211;
@@ -172,6 +173,76 @@ pub enum Capability {
 
 impl Capability {
     pub const COUNT: usize = 28;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Args,
+        Self::Env,
+        Self::Console,
+        Self::Files,
+        Self::ReadFiles,
+        Self::Clock,
+        Self::Random,
+        Self::Simulation,
+        Self::Network,
+        Self::Connection,
+        Self::Sqlite,
+        Self::Database,
+        Self::Command,
+        Self::SecureRandom,
+        Self::File,
+        Self::Process,
+        Self::Processes,
+        Self::Pid,
+        Self::Mailbox,
+        Self::MonitorRef,
+        Self::ProcessId,
+        Self::HttpServer,
+        Self::HttpListener,
+        Self::HttpExchange,
+        Self::HttpBodyReader,
+        Self::HttpBodyWriter,
+        Self::HttpSseStream,
+        Self::HttpWebSocket,
+    ];
+
+    pub const fn mask_bit(self) -> u64 {
+        1u64 << (self as u32)
+    }
+
+    pub const fn opener_name(self) -> &'static str {
+        match self {
+            Self::Connection => "Network",
+            Self::Pid | Self::Mailbox | Self::MonitorRef | Self::ProcessId => "Processes",
+            Self::ReadFiles | Self::File => "Files",
+            Self::Database => "Sqlite",
+            Self::Process => "Command",
+            Self::HttpListener
+            | Self::HttpExchange
+            | Self::HttpBodyReader
+            | Self::HttpBodyWriter
+            | Self::HttpSseStream
+            | Self::HttpWebSocket => "HttpServer",
+            _ => self.name(),
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|cap| cap.name() == name)
+    }
+
+    pub fn allow_list_to_mask<S: AsRef<str>>(allow: &[S]) -> u64 {
+        let mut mask = 0u64;
+        for cap in Self::ALL {
+            let cap_name = cap.name();
+            let opener = cap.opener_name();
+            if allow
+                .iter()
+                .any(|entry| entry.as_ref() == cap_name || entry.as_ref() == opener)
+            {
+                mask |= cap.mask_bit();
+            }
+        }
+        mask
+    }
 
     pub const fn has_message(self) -> bool {
         matches!(self, Self::Pid | Self::Mailbox)
@@ -461,6 +532,7 @@ pub struct ModuleDef {
     pub types: Vec<TypeExport>,
     pub functions: Vec<u32>,
     pub globals: Vec<u32>,
+    pub capability_mask: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

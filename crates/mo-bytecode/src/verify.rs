@@ -5,9 +5,9 @@ use mo_def::stdlib_types::{StdlibFieldType, StdlibTypeId, StdlibTypeSpec};
 use mo_def::{HostOpId, Opcode, OperandAccess, PrimId, SimOpId};
 
 use crate::{
-    ABILITY_EQUAL, ABILITY_HASH, BYTECODE_HEADER_SIZE, BytecodeFile, Capability, CaseShape,
-    ConstantValue, ErrorKind, FunctionDef, FunctionKind, LayoutKind, LoadError, NO_INDEX,
-    OPCODE_MASK, OPCODE_VARIABLE_SHIFT, ParamOwnership, TypeDef, TypeKind,
+    ABILITY_EQUAL, ABILITY_HASH, BYTECODE_HEADER_SIZE, BytecodeFile, CAPABILITY_MASK_ALL,
+    Capability, CaseShape, ConstantValue, ErrorKind, FunctionDef, FunctionKind, LayoutKind,
+    LoadError, NO_INDEX, OPCODE_MASK, OPCODE_VARIABLE_SHIFT, ParamOwnership, TypeDef, TypeKind,
 };
 
 const PAYLOAD_OFFSET: u32 = BYTECODE_HEADER_SIZE as u32;
@@ -2515,7 +2515,118 @@ pub(crate) fn verify_module_with_site(file: &BytecodeFile) -> Result<(), (LoadEr
     }
 
     verify_cross_function_rules(file)?;
+    verify_module_capabilities(file)?;
 
+    Ok(())
+}
+
+fn compute_type_capability_masks(file: &BytecodeFile) -> Vec<u64> {
+    let n = file.types.items.len();
+    let mut masks = vec![0u64; n];
+    for (i, t) in file.types.items.iter().enumerate() {
+        if t.kind == TypeKind::Capability
+            && let Some(cap) = t.capability
+        {
+            masks[i] = cap.mask_bit();
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (i, t) in file.types.items.iter().enumerate() {
+            let mut m = masks[i];
+            for &p in &t.parameters {
+                m |= masks[p as usize];
+            }
+            if t.result != NO_INDEX {
+                m |= masks[t.result as usize];
+            }
+            for f in &t.fields {
+                m |= masks[f.ty as usize];
+            }
+            for c in &t.cases {
+                for f in &c.fields {
+                    m |= masks[f.ty as usize];
+                }
+            }
+            if m != masks[i] {
+                masks[i] = m;
+                changed = true;
+            }
+        }
+    }
+    masks
+}
+
+fn verify_module_capabilities(file: &BytecodeFile) -> Result<(), (LoadError, Option<u32>)> {
+    if file
+        .modules
+        .iter()
+        .all(|m| m.capability_mask == CAPABILITY_MASK_ALL)
+    {
+        return Ok(());
+    }
+    let type_masks = compute_type_capability_masks(file);
+    for (i, fn_def) in file.functions.iter().enumerate() {
+        let mask = file.modules[fn_def.module as usize].capability_mask;
+        if mask == CAPABILITY_MASK_ALL {
+            continue;
+        }
+        let err_site = |offset: u32| {
+            (
+                LoadError::invalid(offset, "module capability ceiling exceeded"),
+                Some(i as u32),
+            )
+        };
+        for p in &fn_def.parameters {
+            if (type_masks[p.ty as usize] & !mask) != 0 {
+                return Err(err_site(PAYLOAD_OFFSET));
+            }
+        }
+        if (type_masks[fn_def.result_type as usize] & !mask) != 0 {
+            return Err(err_site(PAYLOAD_OFFSET));
+        }
+        for &cty in &fn_def.capture_types {
+            if (type_masks[cty as usize] & !mask) != 0 {
+                return Err(err_site(PAYLOAD_OFFSET));
+            }
+        }
+        for &rty in &fn_def.register_types {
+            if (type_masks[rty as usize] & !mask) != 0 {
+                return Err(err_site(PAYLOAD_OFFSET));
+            }
+        }
+        let code_offset = file.code_offsets.get(i).copied().unwrap_or(PAYLOAD_OFFSET);
+        let mut pc = 0u32;
+        while (pc as usize) < fn_def.code.len() {
+            let (op, args, next) = instruction_at(fn_def, pc).map_err(|e| (e, Some(i as u32)))?;
+            let inst_offset = code_offset.saturating_add(pc.saturating_mul(4));
+            match op {
+                Opcode::Host => {
+                    let Some(host_op) = HostOpId::from_u32(args[1]) else {
+                        return Err(err_site(inst_offset));
+                    };
+                    let mut req = type_masks[fn_def.register_types[args[0] as usize] as usize];
+                    for &r in &args[2..] {
+                        req |= type_masks[fn_def.register_types[r as usize] as usize];
+                    }
+                    if req == 0
+                        && let Some(cap) = Capability::from_name(host_op.info().module)
+                    {
+                        req = cap.mask_bit();
+                    }
+                    if (req & !mask) != 0 {
+                        return Err(err_site(inst_offset));
+                    }
+                }
+                Opcode::Sim if (Capability::Simulation.mask_bit() & !mask) != 0 => {
+                    return Err(err_site(inst_offset));
+                }
+                _ => {}
+            }
+            pc = next;
+        }
+    }
     Ok(())
 }
 

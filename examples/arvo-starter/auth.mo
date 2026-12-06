@@ -1,5 +1,3 @@
-## App-level authentication helpers: email normalization and constant-time allowlist checks,
-## scrypt password hashing/verification, dual-cookie login/logout responses, and CSRF guards.
 module Auth
 expose normalize_email,
 email_allowed?,
@@ -13,7 +11,6 @@ use Csrf
 use Session
 use Crypto
 
-## Trims leading/trailing whitespace and lowercases ASCII letters in `email`.
 fn normalize_email(email: Text) : Text
   examples
     normalize_email("  Ada.Lovelace@Example.COM ") == "ada.lovelace@example.com"
@@ -26,7 +23,6 @@ fn normalize_email(email: Text) : Text
   email.trim.ascii_lowercase
 end
 
-## Checks whether `email` matches an entry in `allowlist` (normalized, constant-time per entry).
 fn email_allowed?(email: Text, allowlist: List(Text)) : Bool
   examples
     email_allowed?("  ROBERT@example.com ", ["robert@example.com", "wife@example.com"])
@@ -47,18 +43,15 @@ fn email_allowed?(email: Text, allowlist: List(Text)) : Bool
   matched
 end
 
-## Draws a fresh 16-byte CSPRNG salt from `rng` and hashes `password` with scrypt (`Crypto.hash_password`).
 fn hash_password(rng: SecureRandom, password: Text) : Result(Text, Crypto.CryptoError)
   salt = rng.bytes(16)
   Crypto.hash_password(password, salt)
 end
 
-## Verifies `password` against a PHC `$scrypt$...` hash string in constant time.
 fn verify_password(password: Text, encoded: Text) : Bool
   Crypto.verify_password(password, encoded)
 end
 
-## Attaches BOTH the `HttpOnly` encrypted session cookie AND the readable `XSRF-TOKEN` cookie to `res`.
 fn login_response(
   res: HttpServer.Response,
   session: Session.Session,
@@ -69,13 +62,11 @@ fn login_response(
   Csrf.attach_cookie(with_sess, session, cfg.secure?)
 end
 
-## Clears BOTH the session cookie and the `XSRF-TOKEN` cookie on `res`.
 fn logout_response(res: HttpServer.Response, cfg: Session.SessionConfig) : HttpServer.Response
   cleared_sess = Session.clear_cookie(res, cfg)
   Csrf.clear_cookie(cleared_sess, cfg.secure?)
 end
 
-## Returns `true` when `req` uses a safe read method (`GET`/`HEAD`/`OPTIONS`) or carries a valid `X-XSRF-TOKEN`.
 fn require_csrf(req: HttpServer.Request, session: Session.Session) : Bool
   Csrf.safe_method?(req) or Csrf.verify(req, session)
 end

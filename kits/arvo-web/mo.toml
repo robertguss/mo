@@ -1,0 +1,6 @@
+[package]
+name = "arvo-web-kit"
+version = "0.1.0"
+
+[dependencies]
+arvo-auth = { path = "../arvo-auth", allow = ["Sqlite", "Clock", "SecureRandom"] }

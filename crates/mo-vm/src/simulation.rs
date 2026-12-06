@@ -3316,6 +3316,7 @@ mod tests {
                 types: vec![],
                 functions: vec![0, 1, 2, 3, 4, 5],
                 globals: vec![],
+                capability_mask: mo_bytecode::CAPABILITY_MASK_ALL,
             }],
             files: vec![],
             debug,
