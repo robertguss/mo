@@ -1,6 +1,7 @@
 ## `mo-vcr` — Recording HTTPS proxy, deterministic cassette replay server, chaos injection
 ## `actor`, and SQLite payload drift inspector.
 module Main
+use Crypto
 use Http
 use HttpServer
 use Json
@@ -61,6 +62,7 @@ struct DriftReport
 end
 
 enum VcrError
+  Unauthorized
   ChaosRateLimited
   CassetteMiss(url: Text)
   BadConfig(reason: Text)
@@ -147,6 +149,7 @@ struct App
   sqlite: Sqlite
   chaos: ChaosController
   net: Network
+  admin_token: Text
 end
 
 fn open_db(app: App) : Result(Sqlite.Database, VcrError)
@@ -155,6 +158,7 @@ end
 
 fn vcr_error_status(err: VcrError) : Int
   case err
+    Unauthorized: 401
     ChaosRateLimited: 429
     CassetteMiss(url: _): 404
     BadConfig(reason: _): 400
@@ -167,8 +171,23 @@ fn vcr_error_response(err: VcrError) : HttpServer.Response
   Web.domain_error(vcr_error_status(err), err)
 end
 
+fn verify_vcr_auth(req: HttpServer.Request, admin_token: Text) : Result(Unit, VcrError)
+  return Error(Unauthorized) if admin_token.trim.empty?
+  tok = try req.bearer_token.or_fail(Unauthorized)
+  return Error(Unauthorized) if not Crypto.constant_time_eq?(tok.bytes, admin_token.bytes)
+  Ok(Unit)
+end
+
+fn require_vcr_auth(app: App, wctx: Web.Context, next: fn(App, Web.Context) : HttpServer.Response) : HttpServer
+  .Response
+  case verify_vcr_auth(wctx.request, app.admin_token)
+    Ok(_): next(app, wctx)
+    Error(e): vcr_error_response(e)
+  end
+end
+
 fn build_router() : Web.Router(App)
-  Web.new[App]().post_json[App, ModeConfig, VcrStats, VcrError](
+  Web.new[App]().wrap(require_vcr_auth).post_json[App, ModeConfig, VcrStats, VcrError](
     "/vcr/mode",
     "Configure cassette name, record/replay mode, and chaos rate",
     fn(app, _wctx, cfg) post_mode(app.chaos, cfg) end,
@@ -206,6 +225,10 @@ fn build_router() : Web.Router(App)
   )
 end
 
+fn parse_allowed_hosts(raw: Text) : List(Text)
+  raw.split(",").map(fn(s) s.trim end).filter(fn(s) not s.empty? end)
+end
+
 fn main(
   http: HttpServer,
   procs: Processes,
@@ -216,11 +239,18 @@ fn main(
 )
   host = env.get("MO_BIND") or "127.0.0.1"
   port = (env.get("MO_PORT") or "8101").to_int or 8101
+  admin_token = env.get("MO_ADMIN_TOKEN") or ""
+  restricted_net = net.allow_hosts(parse_allowed_hosts(env.get("MO_ALLOWED_HOSTS") or ""))
   listener = case HttpServer.listen(http, HttpServer.config(host, port))
     Ok(l): l
     Error(e): stop "could not listen: #{e}"
   end
-  case Web.serve(build_router(), App(sqlite: sqlite, chaos: chaos, net: net), listener, procs)
+  case Web.serve(
+    build_router(),
+    App(sqlite: sqlite, chaos: chaos, net: restricted_net, admin_token: admin_token),
+    listener,
+    procs
+  )
     Ok(_): Unit
     Error(e): stop "server error: #{e}"
   end
@@ -364,27 +394,46 @@ test "record, offline cassette replay, deterministic 429 chaos, and payload drif
   sqlite = Sqlite.in_memory()
   chaos = Actor.start(ChaosController)
   router = build_router()
+  tok = "vcr-admin-tok"
   target_url = "https://api.stripe.example/v1/charges"
   up_req = Http.get(target_url)
 
   net_v1 = Network.fake(
     Http.replies([(up_req, Http.reply(200, "{\"id\":\"ch_1\",\"amount\":1000}"))])
-  )
-  app_empty = App(sqlite: sqlite, chaos: chaos, net: Network.fake({}))
+  ).allow_hosts(["api.stripe.example"])
+  app_empty = App(sqlite: sqlite, chaos: chaos, net: Network.fake({}), admin_token: tok)
 
   assert Web.handle(
     router,
     app_empty,
-    HttpServer.post("/vcr/mode").with_json(
+    HttpServer.post("/vcr/proxy").with_json(
+      ProxyRequest(method: "GET", url: target_url, body: None)
+    )
+  ).status ==
+    401
+
+  assert Web.handle(
+    router,
+    app_empty,
+    HttpServer.post("/vcr/mode").with_bearer(tok).with_json(
       ModeConfig(mode: Record, cassette: "stripe", failure_every: 0)
     )
   ).status ==
     200
 
+  ssrf = Web.handle(
+    router,
+    App(sqlite: sqlite, chaos: chaos, net: net_v1, admin_token: tok),
+    HttpServer.post("/vcr/proxy").with_bearer(tok).with_json(
+      ProxyRequest(method: "GET", url: "http://169.254.169.254/latest/meta-data", body: None)
+    )
+  )
+  assert ssrf.status == 502
+
   rec1 = Web.handle(
     router,
-    App(sqlite: sqlite, chaos: chaos, net: net_v1),
-    HttpServer.post("/vcr/proxy").with_json(
+    App(sqlite: sqlite, chaos: chaos, net: net_v1, admin_token: tok),
+    HttpServer.post("/vcr/proxy").with_bearer(tok).with_json(
       ProxyRequest(method: "GET", url: target_url, body: None)
     )
   )
@@ -395,25 +444,16 @@ test "record, offline cassette replay, deterministic 429 chaos, and payload drif
   assert Web.handle(
     router,
     app_empty,
-    HttpServer.post("/vcr/mode").with_json(
+    HttpServer.post("/vcr/mode").with_bearer(tok).with_json(
       ModeConfig(mode: Replay, cassette: "stripe", failure_every: 2)
     )
   ).status ==
     200
 
-  chaos_hit = Web.handle(
-    router,
-    app_empty,
-    HttpServer.post("/vcr/proxy").with_json(
-      ProxyRequest(method: "GET", url: target_url, body: None)
-    )
-  )
-  assert chaos_hit.status == 429
-
   replay_ok = Web.handle(
     router,
     app_empty,
-    HttpServer.post("/vcr/proxy").with_json(
+    HttpServer.post("/vcr/proxy").with_bearer(tok).with_json(
       ProxyRequest(method: "GET", url: target_url, body: None)
     )
   )
@@ -427,10 +467,19 @@ test "record, offline cassette replay, deterministic 429 chaos, and payload drif
       )
     )
 
+  chaos_hit = Web.handle(
+    router,
+    app_empty,
+    HttpServer.post("/vcr/proxy").with_bearer(tok).with_json(
+      ProxyRequest(method: "GET", url: target_url, body: None)
+    )
+  )
+  assert chaos_hit.status == 429
+
   assert Web.handle(
     router,
     app_empty,
-    HttpServer.post("/vcr/mode").with_json(
+    HttpServer.post("/vcr/mode").with_bearer(tok).with_json(
       ModeConfig(mode: Record, cassette: "stripe", failure_every: 0)
     )
   ).status ==
@@ -440,11 +489,11 @@ test "record, offline cassette replay, deterministic 429 chaos, and payload drif
     Http.replies([
       (up_req, Http.reply(200, "{\"id\":\"ch_1\",\"amount\":1250,\"currency\":\"usd\"}"))
     ])
-  )
+  ).allow_hosts(["api.stripe.example"])
   assert Web.handle(
     router,
-    App(sqlite: sqlite, chaos: chaos, net: net_v2),
-    HttpServer.post("/vcr/proxy").with_json(
+    App(sqlite: sqlite, chaos: chaos, net: net_v2, admin_token: tok),
+    HttpServer.post("/vcr/proxy").with_bearer(tok).with_json(
       ProxyRequest(method: "GET", url: target_url, body: None)
     )
   ).status ==
@@ -453,7 +502,7 @@ test "record, offline cassette replay, deterministic 429 chaos, and payload drif
   diff_resp = Web.handle(
     router,
     app_empty,
-    HttpServer.get("/vcr/diff/stripe").with_query("url", target_url)
+    HttpServer.get("/vcr/diff/stripe").with_bearer(tok).with_query("url", target_url)
   )
   assert diff_resp.status == 200
   assert Json.decode[DriftReport](diff_resp.body_text or "") is Ok(report)

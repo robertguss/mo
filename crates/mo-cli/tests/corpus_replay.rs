@@ -14,6 +14,7 @@ use mo_core::{
 };
 use mo_def::limits::{MO_LIMIT_MCP_REQUEST_WORK, MO_SOURCE_STACK_SIZE};
 use mo_host::HostContext;
+use mo_host::http_server::fuzz_parse_http_request;
 use mo_lower::lower_services;
 use mo_prim::unicode16::{display_width_bytes, next_grapheme_bytes};
 use mo_service::binary::bundle::read_bundle;
@@ -249,8 +250,10 @@ fn replay_seed(dir_name: &str, bytes: &[u8], proto: &Image, fns: &ProtocolFuncti
             let _ = read_bundle(bytes);
             replay_protocol_vm(proto, fns, bytes);
         }
-        "fuzz_api_server"
-        | "fuzz_http"
+        "fuzz_http_server" => {
+            fuzz_parse_http_request(bytes);
+        }
+        "fuzz_http"
         | "fuzz_http_client"
         | "fuzz_protocol_server"
         | "fuzz_mcp_number"

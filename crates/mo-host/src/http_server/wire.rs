@@ -2123,3 +2123,24 @@ fn decode_head(raw: &[u8], requests_served: u32) -> Result<ParsedHead, HttpServe
         expect_continue,
     })
 }
+
+pub fn fuzz_parse_http_request(bytes: &[u8]) {
+    let cancel = AtomicBool::new(false);
+    let now = Instant::now();
+    for slice in [bytes, bytes.get(1..).unwrap_or(&[])] {
+        let _ = decode_head(slice, 0);
+        let mut ex = RealExchangeInner {
+            stream: None,
+            buf: slice.to_vec(),
+            pos: 0,
+            peer_addr: "127.0.0.1:0".to_string(),
+            max_body_bytes: 65_536,
+            idle_timeout_ms: 50,
+            requests_served: 0,
+            phase: ExchangePhase::Ready,
+            drain: None,
+            conn_guard: None,
+        };
+        let _ = ex.read_request(now, &cancel);
+    }
+}

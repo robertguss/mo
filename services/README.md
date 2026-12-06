@@ -31,7 +31,7 @@ Start an HTTP service locally with `mo run`:
 
 ```sh
 mkdir -p /tmp/mo-pocket-data
-MO_PORT=8080 mo run services/mo-pocket/main.mo --allow-bind 127.0.0.1:8080 --sqlite /tmp/mo-pocket-data
+MO_PORT=8080 mo run services/mo-pocket/main.mo --state-dir /tmp/mo-pocket-data
 ```
 
 The task queue pairs a `durable actor` with a `fn main` HTTP server that exposes MCP at `/mcp` via `Mcp.server`.

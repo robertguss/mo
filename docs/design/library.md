@@ -1001,6 +1001,18 @@ opt-in and happens after parsing a complete response.
 | `ping` | host | `HTTP_WS_PING` | Send an RFC 6455 ping control frame |
 | `close` | host | `HTTP_WS_CLOSE` | Send an RFC 6455 close frame and close the socket |
 
+## Web
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `new`, `route`, `get`, `post`, `put`, `patch`, `delete`, `get_json`, `post_json`, `post_json_status`, `put_json`, `patch_json`, `delete_json`, `ws`, `sse`, `scope`, `wrap`, `cors`, `static_dir`, `static_response`, `openapi_spec`, `openapi_docs_html`, `with_openapi`, `handle`, `serve`, `start`, `domain_error`, `json_result`, `map_errors`, `pubsub_start`, `job_pool_start` | Mo | `lib/web.mo` | Pure-Mo HTTP router, middleware, OpenAPI 3.1 generator, static files, pub/sub, and bounded job pool |
+
+## Mcp
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `server`, `tool`, `tool_no_args`, `handle_json`, `http_handler` | Mo | `lib/mcp.mo` | Pure-Mo Streamable HTTP MCP (`2025-06-18`) JSON-RPC dispatcher and schema generator |
+
 ## Websocket
 
 The WebSocket client uses the framing code shared with the server in
@@ -1175,7 +1187,7 @@ Functions have no abilities (reference 9.2).
 
 ## Inspect
 
-`Inspect` (`use Inspect`) defines Moldable `InspectView` projections (`Summary`, `Table`, `Tree`, `KeyValues`, `Diff`) rendered by `--admin-socket`, `/__mo`, and `mo rewind`.
+`Inspect` (`use Inspect`) defines Moldable `InspectView` projections (`Summary`, `Table`, `Tree`, `KeyValues`, `Diff`) rendered by `--admin-socket` and `mo rewind`.
 
 | Function | Where | Implemented by | Why |
 | --- | --- | --- | --- |

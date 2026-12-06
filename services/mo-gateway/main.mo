@@ -1,6 +1,7 @@
 ## `mo-gateway` — LLM proxy, prompt cache, SSE streaming server, and exact sub-cent
 ## 128-bit `Decimal` token budgeter powered by an in-process `Budget` `actor` and `Sqlite`.
 module Main
+use Crypto
 use Http
 use HttpServer
 use Json
@@ -113,17 +114,22 @@ fn register_quota(state: BudgetState, _now: Time, key_id: Text, limit_usd: Decim
   (BudgetState, KeyQuota),
   GatewayError
 )
-  return Error(InvalidQuota(reason: "key_id cannot be empty")) if key_id.trim.empty?
+  trimmed = key_id.trim
+  return Error(InvalidQuota(reason: "key_id cannot be empty")) if trimmed.empty?
   return Error(InvalidQuota(reason: "limit_usd out of range")) if limit_usd <= 0.0 or
     limit_usd > max_budget_usd
   return Error(InvalidQuota(reason: "rpm_limit must be >= 1")) if rpm_limit < 1 or
     rpm_limit > 100000
+  (prev_spent, prev_rpm) = case state.keys.get(trimmed)
+    Some(existing): (existing.spent_usd, existing.rpm_used)
+    None: (0.0, 0)
+  end
   q = KeyQuota(
-    key_id: key_id.trim,
+    key_id: trimmed,
     limit_usd: limit_usd,
-    spent_usd: 0.0,
+    spent_usd: prev_spent,
     rpm_limit: rpm_limit,
-    rpm_used: 0
+    rpm_used: prev_rpm
   )
   Ok((BudgetState(keys: state.keys.set(q.key_id, q), cache_hits: state.cache_hits), q))
 end
@@ -205,6 +211,7 @@ struct App
   sqlite: Sqlite
   budget: Budget
   net: Network
+  admin_token: Text
 end
 
 fn open_db(app: App) : Result(Sqlite.Database, GatewayError)
@@ -227,11 +234,19 @@ fn gateway_error_response(err: GatewayError) : HttpServer.Response
   Web.domain_error(gateway_error_status(err), err)
 end
 
+fn verify_admin(req: HttpServer.Request, admin_token: Text) : Result(Unit, GatewayError)
+  return Error(MissingAuth) if admin_token.trim.empty?
+  tok = try req.bearer_token.or_fail(MissingAuth)
+  return Error(InvalidKey) if not Crypto.constant_time_eq?(tok.bytes, admin_token.bytes)
+  Ok(Unit)
+end
+
 fn build_router() : Web.Router(App)
   Web.new[App]().post_json[App, ProvisionRequest, KeyQuota, GatewayError](
     "/admin/keys",
     "Provision an API key with USD budget and RPM caps",
-    fn(app, _wctx, req)
+    fn(app, wctx, req)
+      try verify_admin(wctx.request, app.admin_token)
       db = try open_db(app)
       post_admin_key(db, app.budget, req)
     end,
@@ -268,14 +283,26 @@ fn build_router() : Web.Router(App)
   )
 end
 
+fn parse_allowed_hosts(raw: Text) : List(Text)
+  raw.split(",").map(fn(s) s.trim end).filter(fn(s) not s.empty? end)
+end
+
 fn main(http: HttpServer, procs: Processes, sqlite: Sqlite, net: Network, env: Env, budget: Budget)
   host = env.get("MO_BIND") or "127.0.0.1"
   port = (env.get("MO_PORT") or "8103").to_int or 8103
+  admin_token = env.get("MO_ADMIN_TOKEN") or ""
+  allowed = parse_allowed_hosts(env.get("MO_ALLOWED_HOSTS") or "llm.provider.example")
+  restricted_net = net.allow_hosts(allowed)
   listener = case HttpServer.listen(http, HttpServer.config(host, port))
     Ok(l): l
     Error(e): stop "could not listen: #{e}"
   end
-  case Web.serve(build_router(), App(sqlite: sqlite, budget: budget, net: net), listener, procs)
+  case Web.serve(
+    build_router(),
+    App(sqlite: sqlite, budget: budget, net: restricted_net, admin_token: admin_token),
+    listener,
+    procs
+  )
     Ok(_): Unit
     Error(e): stop "server error: #{e}"
   end
@@ -322,9 +349,10 @@ fn authenticate_client(req: HttpServer.Request, db: Sqlite.Database) : Result(
 )
   try init_gateway_db(db)
   tok = try req.bearer_token.or_fail(MissingAuth)
-  rows = try db.query("SELECT key_id FROM api_keys WHERE token = ?", [Sqlite.String(tok)]).map_error(
-    fn(e) GatewayDbError(message: "#{e}") end
-  )
+  return Error(InvalidKey) if tok.trim.empty?
+  tok_hash = Crypto.sha256(tok.bytes).to_hex
+  rows = try db.query("SELECT key_id FROM api_keys WHERE token = ?", [Sqlite.String(tok_hash)])
+    .map_error(fn(e) GatewayDbError(message: "#{e}") end)
   client = try Sqlite.decode_optional[ApiClient](rows).map_error(
     fn(e) GatewayDbError(message: "#{e}") end
   )
@@ -337,18 +365,35 @@ fn post_admin_key(db: Sqlite.Database, budget: Budget, req: ProvisionRequest) : 
   GatewayError
 )
   try init_gateway_db(db)
-  return Error(InvalidQuota(reason: "token cannot be empty")) if req.token.trim.empty?
-  quota = try budget.register_quota(req.key_id, req.limit_usd, req.rpm_limit)
+  tok = req.token.trim
+  trimmed_key = req.key_id.trim
+  return Error(InvalidQuota(reason: "token cannot be empty")) if tok.empty?
+  return Error(InvalidQuota(reason: "key_id cannot be empty")) if trimmed_key.empty?
+  tok_hash = Crypto.sha256(tok.bytes).to_hex
+  existing_rows = try db.query(
+    "SELECT key_id FROM api_keys WHERE token = ?",
+    [Sqlite.String(tok_hash)]
+  ).map_error(fn(e) GatewayDbError(message: "#{e}") end)
+  existing = try Sqlite.decode_optional[ApiClient](existing_rows).map_error(
+    fn(e) GatewayDbError(message: "#{e}") end
+  )
+  case existing
+    Some(bound) if bound.key_id != trimmed_key: return Error(
+      InvalidQuota(reason: "token already bound to another key_id")
+    )
+    Some(_) | None: Unit
+  end
+  quota = try budget.register_quota(trimmed_key, req.limit_usd, req.rpm_limit)
   try db.run(
-    "INSERT INTO api_keys (token, key_id) VALUES (?, ?) ON CONFLICT(token) DO UPDATE SET key_id = excluded.key_id",
-    [Sqlite.String(req.token.trim), Sqlite.String(quota.key_id)]
+    "INSERT INTO api_keys (token, key_id) VALUES (?, ?) ON CONFLICT(token) DO NOTHING",
+    [Sqlite.String(tok_hash), Sqlite.String(quota.key_id)]
   ).map_error(fn(e) GatewayDbError(message: "#{e}") end)
   Ok(quota)
 end
 
 fn prompt_cache_key(model: Text, messages: List(ChatMessage)) : Text
-  joined = messages.map(fn(m) "#{m.role}:#{m.content}" end).join("|")
-  "#{model}::#{joined}"
+  canonical = Json.Object({"model": Json.String(model), "messages": messages.to_json}).to_text
+  Crypto.sha256(canonical.bytes).to_hex
 end
 
 ## Proxies chat completions with SQLite prompt caching, exact Decimal accounting, and SSE streaming.
@@ -443,16 +488,50 @@ test "exact sub-cent Decimal accounting, prompt caching, SSE streaming, and 429 
   sqlite = Sqlite.in_memory()
   budget = Actor.start(Budget)
   router = build_router()
-  app_empty = App(sqlite: sqlite, budget: budget, net: Network.fake({}))
+  admin_tok = "gw-admin-secret"
+  app_empty = App(sqlite: sqlite, budget: budget, net: Network.fake({}), admin_token: admin_tok)
 
-  prov = Web.handle(
+  unauth_prov = Web.handle(
     router,
     app_empty,
     HttpServer.post("/admin/keys").with_json(
       ProvisionRequest(key_id: "team-alpha", token: "sk-mo-1", limit_usd: 0.0005, rpm_limit: 5)
     )
   )
+  assert unauth_prov.status == 401
+
+  bad_admin = Web.handle(
+    router,
+    app_empty,
+    HttpServer.post("/admin/keys").with_bearer("wrong-admin").with_json(
+      ProvisionRequest(key_id: "team-alpha", token: "sk-mo-1", limit_usd: 0.0005, rpm_limit: 5)
+    )
+  )
+  assert bad_admin.status == 403
+
+  prov = Web.handle(
+    router,
+    app_empty,
+    HttpServer.post("/admin/keys").with_bearer(admin_tok).with_json(
+      ProvisionRequest(key_id: "team-alpha", token: "sk-mo-1", limit_usd: 0.0005, rpm_limit: 5)
+    )
+  )
   assert prov.status == 200
+
+  hijack = Web.handle(
+    router,
+    app_empty,
+    HttpServer.post("/admin/keys").with_bearer(admin_tok).with_json(
+      ProvisionRequest(key_id: "team-beta", token: "sk-mo-1", limit_usd: 100.0, rpm_limit: 5)
+    )
+  )
+  assert hijack.status == 400
+
+  assert prompt_cache_key("m", [ChatMessage(role: "a", content: "b|c:d")]) !=
+    prompt_cache_key(
+      "m",
+      [ChatMessage(role: "a", content: "b"), ChatMessage(role: "c", content: "d")]
+    )
 
   msgs = [ChatMessage(role: "user", content: "Explain BEAM actors")]
   up_payload = Json.Object({"model": Json.String("claude-sonnet"), "messages": msgs.to_json})
@@ -462,7 +541,7 @@ test "exact sub-cent Decimal accounting, prompt caching, SSE streaming, and 429 
 
   miss_resp = Web.handle(
     router,
-    App(sqlite: sqlite, budget: budget, net: net),
+    App(sqlite: sqlite, budget: budget, net: net, admin_token: admin_tok),
     HttpServer.post("/v1/chat/completions").with_bearer("sk-mo-1").with_json(
       ChatRequest(model: "claude-sonnet", messages: msgs, stream?: false)
     )
@@ -470,6 +549,15 @@ test "exact sub-cent Decimal accounting, prompt caching, SSE streaming, and 429 
   assert miss_resp.status == 200
   assert Json.decode[ChatResponse](miss_resp.body_text or "") is Ok(first_chat)
   assert not first_chat.usage.cached? and first_chat.usage.cost_usd == 0.00045
+
+  reprov = Web.handle(
+    router,
+    app_empty,
+    HttpServer.post("/admin/keys").with_bearer(admin_tok).with_json(
+      ProvisionRequest(key_id: "team-alpha", token: "sk-mo-1", limit_usd: 0.001, rpm_limit: 5)
+    )
+  )
+  assert reprov.status == 200
 
   stream_hit = Web.handle(
     router,
@@ -488,9 +576,9 @@ test "exact sub-cent Decimal accounting, prompt caching, SSE streaming, and 429 
     Ok(
       GatewayUsage(
         key_id: "team-alpha",
-        limit_usd: 0.0005,
+        limit_usd: 0.001,
         spent_usd: 0.00045,
-        remaining_usd: 0.00005,
+        remaining_usd: 0.00055,
         rpm_limit: 5,
         rpm_used: 2,
         total_cache_hits: 1

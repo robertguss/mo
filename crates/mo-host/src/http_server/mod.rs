@@ -25,7 +25,7 @@ use fake::{
     FakeBodyWriter, FakeBusInner, FakeByteQueue, FakeExchangeInner, FakeListenerInner,
     FakeResponseHead, FakeSseWriter, FakeWsSide,
 };
-pub use wire::HttpListenerPool;
+pub use wire::{HttpListenerPool, fuzz_parse_http_request};
 use wire::{
     OwnedHandleGuard, RealExchangeInner, RealListenerInner, RealWsInner, format_sse_event,
     parse_tls_config,

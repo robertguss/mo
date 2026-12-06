@@ -2704,7 +2704,7 @@ in years 1 to 9999 with `Equal`, `Hash`, `Order`, `Text` (`"YYYY-MM-DD"`) and
 `first_of_month : Date`, `end_of_month : Date` and `short_label : Text`.
 
 **[Inspect](../../lib/inspect.mo)**, with `use Inspect`, builds structured inspector projections rendered
-by `--admin-socket`, `/__mo` and `mo rewind`: `InspectView` (`Summary(text: Text)`,
+by `--admin-socket` and `mo rewind`: `InspectView` (`Summary(text: Text)`,
 `Table(title: Text, columns: List(Text), rows: List(List(Text)))`,
 `Tree(label: Text, children: List(InspectView))`,
 `KeyValues(title: Text, entries: List((Text, Text)))` and

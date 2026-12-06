@@ -1,0 +1,4 @@
+GET /items HTTP/1.1
+Host: a.example
+Host: b.example
+
