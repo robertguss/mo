@@ -623,3 +623,52 @@ fn services_section_and_verifier_function_site() {
         unnamed: Vec::new(),
     };
 }
+
+#[test]
+fn process_handles_preserve_message_types_and_reject_nested_authority() {
+    let cap = |kind, parameters| TypeDef {
+        capability: Some(kind),
+        parameters,
+        ..bare_type(TypeKind::Capability)
+    };
+    let mut file = empty_file();
+    file.types = TypeTable::from_raw(
+        vec![
+            cap(Capability::ProcessId, vec![]),
+            cap(Capability::Pid, vec![0]),
+            TypeDef {
+                parameters: vec![1],
+                ..bare_type(TypeKind::List)
+            },
+            cap(Capability::Mailbox, vec![2]),
+            cap(Capability::MonitorRef, vec![]),
+        ],
+        vec![],
+    );
+    let bytes = encode(&file).unwrap();
+    let decoded = load(&bytes).unwrap();
+    assert_eq!(decoded.types.get(3).parameters, [2]);
+    assert_eq!(encode(&decoded).unwrap(), bytes);
+    for i in [0, 4] {
+        assert_eq!(
+            decoded.types.abilities[i],
+            crate::ABILITY_EQUAL | crate::ABILITY_HASH
+        );
+    }
+    for forbidden in [
+        Capability::Files,
+        Capability::Processes,
+        Capability::Random,
+        Capability::Process,
+    ] {
+        file.types.items[0] = cap(forbidden, vec![]);
+        let error = encode(&file).unwrap_err();
+        assert!(format!("{error:?}").contains("unsafe process message type"));
+    }
+    file.types.items[0] = cap(Capability::Mailbox, vec![4]);
+    assert!(encode(&file).is_err());
+    file.types.items[0] = cap(Capability::Pid, vec![]);
+    assert!(encode(&file).is_err());
+    assert_eq!(Capability::from_u32(16), None);
+    assert_eq!(Capability::from_u32(17), None);
+}

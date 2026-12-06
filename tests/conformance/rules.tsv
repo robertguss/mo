@@ -153,6 +153,11 @@ rule	accepts	refuses	stops	gap	drivers	cost	untestable
 11.1/13	cap-command-fake				crates/mo-host/src/slice1d_tests.rs:command_real_confinement_allowlist_timeout_output_cap_and_fake_parity
 11.1/14	lib-crypto-date				crates/mo-host/src/lib.rs:clock_random_and_secure_random_parity
 11.1/15	cap-files-binary				crates/mo-host/src/lib.rs:fake_files_and_file_handles_parity,crates/mo-host/src/lib.rs:real_files_confinement_symlinks_and_limits
+11.1/16					crates/mo-cli/tests/process_runtime_tests.rs:fault_isolation_crash_oom_and_infinite_loop_preemption
+11.1/17					crates/mo-cli/tests/process_runtime_tests.rs:fault_isolation_crash_oom_and_infinite_loop_preemption,crates/mo-check/src/tests.rs:message_types_reject_nested_authority_but_allow_reply_handles
+11.1/18					crates/mo-cli/tests/process_runtime_tests.rs:perceus_drop_reclaims_mailboxes_and_wakes_send_wait_with_dead,crates/mo-check/src/tests.rs:message_types_reject_nested_authority_but_allow_reply_handles
+11.1/19					crates/mo-cli/tests/process_runtime_tests.rs:fault_isolation_crash_oom_and_infinite_loop_preemption,crates/mo-check/src/tests.rs:message_types_reject_nested_authority_but_allow_reply_handles
+11.1/20					crates/mo-cli/tests/process_runtime_tests.rs:fault_isolation_crash_oom_and_infinite_loop_preemption,crates/mo-check/src/tests.rs:message_types_reject_nested_authority_but_allow_reply_handles
 11.2/1	cap-files-read,cap-args-list,cap-network-error	e0079			crates/mo-check/src/tests.rs:corpus_diagnostics_byte_for_byte
 11.2/2	ref-shout	fail-main-exit-status,fail-main-result-error,fail-main-result-status-ok,fail-main-result-status-err	fail-bug-exit-range
 11.3/1	cap-files-fake,cap-files-within-escape
@@ -161,6 +166,10 @@ rule	accepts	refuses	stops	gap	drivers	cost	untestable
 11.4/3	tst-fakes	e0098,e0098-constant
 11.4/4	cap-record-of-capabilities	e0080-capability
 11.4/5	ref-shout	e0007-log
+11.4/6					crates/mo-check/src/tests.rs:message_types_reject_nested_authority_but_allow_reply_handles
+11.4/7					crates/mo-check/src/tests.rs:spawn_checks_nested_handles_and_simulation_is_spec_only
+11.4/8					crates/mo-check/src/tests.rs:process_cases_keep_their_module_in_expressions_and_patterns
+11.4/9					crates/mo-check/src/tests.rs:process_stop_spelling_preserves_stop_expression
 11.5/1	service-read-only	e1408			ci/cli_serve.py:service_commands
 11.5/2	service-read-only				crates/mo-syntax/src/tests.rs:services_and_headers,crates/mo-check/src/tests.rs:services_fixes_promises_queries_migrations_and_apis
 11.5/3	service-read-only	e0099-duplicate-handler,e0107			ci/cli_serve.py:service_refusals,crates/mo-check/src/tests.rs:services_fixes_promises_queries_migrations_and_apis,grammar/Makefile:grammar
@@ -301,8 +310,12 @@ rule	accepts	refuses	stops	gap	drivers	cost	untestable
 14/64					lib/websocket.mo:connect,lib/websocket.mo:next,ci/cli_gates.py:outbound_websocket,ci/cli_gates.py:outbound_stream_confinement
 14/65					ci/cli_gates.py:binary_console_and_env_trace
 14/66					lib/command.mo:with_stdin,ci/cli_gates.py:command_binary_stdin
-14/67					lib/task.mo:all,lib/task.mo:race,lib/task.mo:map_bounded,ci/cli_gates.py:structured_tasks
-14/68					ci/check_conformance.py:check_bidirectional_surfaces
+14/67					crates/mo-cli/tests/process_runtime_tests.rs:fault_isolation_crash_oom_and_infinite_loop_preemption,crates/mo-cli/tests/process_vopr_tests.rs:vopr_same_seed_produces_byte_identical_output_and_trace
+14/68					crates/mo-cli/tests/process_runtime_tests.rs:perceus_drop_reclaims_mailboxes_and_wakes_send_wait_with_dead
+14/69					crates/mo-cli/tests/process_runtime_tests.rs:perceus_drop_reclaims_mailboxes_and_wakes_send_wait_with_dead,crates/mo-cli/tests/process_vopr_tests.rs:vopr_virtual_clock_and_per_sender_fifo_with_signals
+14/70					lib/process.mo:spawn,lib/process.mo:ask,lib/process.mo:with_mailbox
+14/71					lib/task.mo:all,lib/task.mo:race,lib/task.mo:map_bounded,ci/cli_gates.py:structured_tasks
+14/72					ci/check_conformance.py:check_bidirectional_surfaces
 15/1							Roadmap only: it names later phases and changes no rule of v0.8.
 A/1		e0412			ci/check_errors.py:check_cases
 A/2		e0412			ci/check_errors.py:check_cases

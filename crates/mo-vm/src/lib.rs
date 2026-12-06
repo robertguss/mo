@@ -6,20 +6,26 @@ mod decode;
 mod fuzz_tests;
 mod number;
 pub mod rewind;
+mod scheduler;
 pub mod simulation;
-mod task;
+mod spawn_seed;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 pub use coverage::{CoverageCollector, FunctionCoverage};
+pub use scheduler::{
+    SimConfig, SimFaultEvent, SimReport, SimTraceEvent, make_simulated_processes_capability,
+};
 pub use simulation::{
     ActorBackend, ActorCallReply, ActorInspectInfo, ExportedActorState, SharedActorRuntime,
     inspect_actor_state,
 };
 
 use crate::decode::{DecodedFunction, Fusion};
+use crate::scheduler::{BlockingIoSuspend, ClockSleepRequest, ProcessOpRequest, StepOutcome};
 use mo_bytecode::{
     AnchorExpectation, BytecodeFile, Capability, CaseShape, ConstantValue, FunctionKind,
     LayoutKind, ParamOwnership, TypeKind,
@@ -532,6 +538,9 @@ fn run_init_function(
         stack: &mut stack,
         stack_bytes: &mut stack_bytes,
         work_remaining: *budget,
+        reductions_left: None,
+        can_suspend: false,
+        offload_blocking_io: false,
         keep_running: None,
         trace: image.trace.as_ref(),
         observer: None,
@@ -561,6 +570,8 @@ pub struct Process<'a> {
     heap: Heap,
     limits: Limits,
     host: HostContext,
+    sim_config: Option<SimConfig>,
+    last_sim_report: Option<SimReport>,
 }
 
 impl<'a> Process<'a> {
@@ -570,7 +581,18 @@ impl<'a> Process<'a> {
             heap: Heap::new(limits.heap_size),
             limits,
             host,
+            sim_config: None,
+            last_sim_report: None,
         }
+    }
+
+    pub fn set_sim_config(&mut self, config: Option<SimConfig>) {
+        self.sim_config = config;
+        self.last_sim_report = None;
+    }
+
+    pub fn take_sim_report(&mut self) -> Option<SimReport> {
+        self.last_sim_report.take()
     }
 
     #[must_use]
@@ -647,6 +669,13 @@ impl<'a> Process<'a> {
     }
 
     pub fn make_real_capability(&mut self, ty: u32) -> Result<Value, mo_host::HostError> {
+        if self.image.file.types.get(ty).capability == Some(Capability::Processes) {
+            return scheduler::make_real_processes_capability(&self.heap, ty).map_err(|_| {
+                HostError::OutOfMemory {
+                    value_bytes_limit: false,
+                }
+            });
+        }
         self.host
             .make_real_capability(&self.heap, &self.image.file.types, ty)
     }
@@ -709,10 +738,7 @@ impl<'a> Process<'a> {
             } else if let Some(existing) = caps_by_kind.get(&p.ty) {
                 existing.clone()
             } else {
-                match self
-                    .host
-                    .make_real_capability(&self.heap, &self.image.file.types, p.ty)
-                {
+                match self.make_real_capability(p.ty) {
                     Ok(v) => {
                         caps_by_kind.insert(p.ty, v.clone());
                         v
@@ -834,48 +860,26 @@ impl<'a> Process<'a> {
             }
         }
 
-        let mut stack = VmStack::with_initial_frame(&self.image.file, fn_idx, args, bytes);
-        let mut stack_bytes = bytes;
+        let stack = VmStack::with_initial_frame(&self.image.file, fn_idx, args, bytes);
+        let stack_bytes = bytes;
 
-        let outcome = {
-            let mut ctx = ExecCtx {
-                file: &self.image.file,
-                decoded: &self.image.decoded,
-                constants: &self.image.constants,
-                captureless: &self.image.captureless_closures,
-                globals: Globals::ReadOnly(&self.image.globals),
-                heap: &self.heap,
-                host: &mut self.host,
-                limits: self.limits,
-                stack: &mut stack,
-                stack_bytes: &mut stack_bytes,
-                work_remaining,
-                keep_running,
-                trace: self.image.trace.as_ref(),
-                observer: observer.as_deref_mut(),
-                pause_at_step: None,
-                steps_done: 0,
-                captured: None,
-                inspect_target: None,
-                inspected: None,
-            };
-            let outcome = match ctx.run_controlled() {
-                ControlledOutcome::Cancelled if work_remaining.is_some() => {
-                    ControlledOutcome::Stopped(ctx.build_defect(
-                        "internal error: instruction budget exhausted".to_string(),
-                        None,
-                        0,
-                        None,
-                    ))
-                }
-                outcome => outcome,
-            };
-            (outcome, ctx.steps_done)
-        };
+        let (outcome, steps, sim_report) = scheduler::run_root(scheduler::RunRootRequest {
+            image: self.image,
+            root_heap: &self.heap,
+            host: &mut self.host,
+            limits: self.limits,
+            stack,
+            stack_bytes,
+            work_remaining,
+            keep_running,
+            observer: observer.as_deref_mut(),
+            sim_config: self.sim_config.clone(),
+        });
+        self.last_sim_report = sim_report;
         if let Some(obs) = observer {
             obs.pending.clear();
         }
-        outcome
+        (outcome, steps)
     }
 
     fn call_inner(
@@ -1030,6 +1034,26 @@ impl<'a> Process<'a> {
             }
             RewindEntry::Main(_) => return stop("invalid rewind entry function"),
         };
+        if steps_done == 0
+            && (self
+                .host
+                .trace_player()
+                .is_some_and(|p| p.has_process_wakes())
+                || scheduler::image_uses_processes(&self.image.file))
+        {
+            return scheduler::run_rewind(scheduler::RunRewindRequest {
+                image: self.image,
+                root_heap: &self.heap,
+                host: &mut self.host,
+                limits: self.limits,
+                fn_idx,
+                stack,
+                stack_bytes,
+                target_step: target,
+                limit,
+                inspect,
+            });
+        }
         let inspect_target =
             inspect.map(|(name, path)| (name.to_string(), path.map(str::to_string)));
         let mut ctx = ExecCtx {
@@ -1044,6 +1068,9 @@ impl<'a> Process<'a> {
             stack: &mut stack,
             stack_bytes: &mut stack_bytes,
             work_remaining: Some(limit.saturating_sub(steps_done)),
+            reductions_left: None,
+            can_suspend: false,
+            offload_blocking_io: false,
             keep_running: None,
             trace: None,
             observer: None,
@@ -1224,6 +1251,9 @@ pub(crate) struct ExecCtx<'a, 'k, 'f> {
     pub(crate) stack: &'a mut VmStack,
     pub(crate) stack_bytes: &'a mut usize,
     pub(crate) work_remaining: Option<u64>,
+    pub(crate) reductions_left: Option<u64>,
+    pub(crate) can_suspend: bool,
+    pub(crate) offload_blocking_io: bool,
     pub(crate) keep_running: Option<&'k mut (dyn FnMut() -> bool + 'f)>,
     pub(crate) trace: Option<&'a RefCell<VmTrace>>,
     pub(crate) observer: Option<&'a mut CallObserver>,
@@ -1242,65 +1272,7 @@ impl ExecCtx<'_, '_, '_> {
         limit: usize,
         detail: Option<String>,
     ) -> Defect {
-        let frames: Vec<DefectFrame> = self
-            .stack
-            .frames
-            .iter()
-            .rev()
-            .map(|f| DefectFrame {
-                function: f.function,
-                pc: f.pc,
-                span: self.file.find_span(f.function, f.pc),
-            })
-            .collect();
-
-        let mut variables = Vec::new();
-        let mut variables_unavailable = false;
-        if let Some(top) = self.stack.frames.last() {
-            let fn_def = &self.file.functions[top.function as usize];
-            let dbg = &self.file.debug[top.function as usize];
-            if !dbg.names.is_empty() {
-                match self.file.registers_readable(top.function, top.pc) {
-                    Err(_) => {
-                        variables_unavailable = true;
-                    }
-                    Ok(readable) => {
-                        for rn in &dbg.names {
-                            let reg = rn.reg as usize;
-                            if rn.code_start <= top.pc
-                                && top.pc < rn.code_end
-                                && readable.get(reg).copied().unwrap_or(false)
-                                && reg < top.reg_count
-                                && matches!(
-                                    self.stack.states[top.base + reg],
-                                    RegState::Value | RegState::Borrowed | RegState::Owned
-                                )
-                            {
-                                let val = &self.stack.regs[top.base + reg];
-                                let ty = fn_def.register_types[reg];
-                                let (rendered, truncated) =
-                                    format_defect_variable(&self.file.types, ty, val);
-                                variables.push(DefectVariable {
-                                    name: self.file.string(rn.name).to_string(),
-                                    value: rendered,
-                                    truncated,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        Defect {
-            reason,
-            limit_name,
-            limit,
-            detail,
-            frames,
-            variables,
-            variables_unavailable,
-        }
+        build_defect_from_stack(self.file, self.stack, reason, limit_name, limit, detail)
     }
 
     fn stop(
@@ -1309,26 +1281,50 @@ impl ExecCtx<'_, '_, '_> {
         limit_name: Option<&'static str>,
         limit: usize,
         detail: Option<String>,
-    ) -> ControlledOutcome {
-        ControlledOutcome::Stopped(self.build_defect(reason.into(), limit_name, limit, detail))
+    ) -> StepOutcome {
+        StepOutcome::Done(ControlledOutcome::Stopped(self.build_defect(
+            reason.into(),
+            limit_name,
+            limit,
+            detail,
+        )))
     }
 
-    fn fail(&self, detail: String) -> ControlledOutcome {
-        ControlledOutcome::Failed(self.build_defect(
+    fn fail(&self, detail: String) -> StepOutcome {
+        StepOutcome::Done(ControlledOutcome::Failed(self.build_defect(
             "failed assertion".to_string(),
             None,
             0,
             Some(detail),
-        ))
+        )))
     }
 
-    fn oom(&self) -> ControlledOutcome {
+    fn oom(&self) -> StepOutcome {
         self.stop(
             "running out of memory",
             Some("--max-heap"),
             self.limits.heap_size,
             None,
         )
+    }
+
+    fn host_error_step(&self, err: HostError) -> StepOutcome {
+        match err {
+            HostError::OutOfMemory {
+                value_bytes_limit: true,
+            } => self.stop("running out of memory: MO_LIMIT_VALUE_BYTES", None, 0, None),
+            HostError::OutOfMemory {
+                value_bytes_limit: false,
+            } => self.oom(),
+            HostError::Bug { reason, detail } => self.stop(reason, None, 0, detail),
+            HostError::Internal { reason } => self.stop(reason, None, 0, None),
+            HostError::UnimplementedCapability(cap) => self.stop(
+                format!("unimplemented capability: {}", cap.name()),
+                None,
+                0,
+                None,
+            ),
+        }
     }
 
     #[inline]
@@ -1438,15 +1434,31 @@ impl ExecCtx<'_, '_, '_> {
         None
     }
 
-    pub(crate) fn run_controlled(&mut self) -> ControlledOutcome {
+    pub(crate) fn run_step(&mut self) -> StepOutcome {
         if self.trace.is_none()
             && self.observer.is_none()
             && self.pause_at_step.is_none()
             && self.keep_running.is_none()
+            && !self.host.has_trace_mode()
         {
             self.run_loop::<true>()
         } else {
             self.run_loop::<false>()
+        }
+    }
+
+    pub(crate) fn run_controlled(&mut self) -> ControlledOutcome {
+        match self.run_step() {
+            StepOutcome::Done(outcome) => outcome,
+            StepOutcome::Yielded
+            | StepOutcome::ProcessOp(_)
+            | StepOutcome::ClockSleep(_)
+            | StepOutcome::BlockingIo(_) => ControlledOutcome::Stopped(self.build_defect(
+                "process operations require a running process scheduler".to_string(),
+                None,
+                0,
+                None,
+            )),
         }
     }
 
@@ -1462,25 +1474,34 @@ impl ExecCtx<'_, '_, '_> {
         self.write_reg(to as usize, val, borrowed);
     }
 
-    fn run_loop<const FAST: bool>(&mut self) -> ControlledOutcome {
+    fn run_loop<const FAST: bool>(&mut self) -> StepOutcome {
         loop {
             if !FAST
                 && let Some(ref mut keep) = self.keep_running
                 && !keep()
             {
-                return ControlledOutcome::Cancelled;
+                return StepOutcome::Done(ControlledOutcome::Cancelled);
             }
             if !FAST && self.pause_at_step == Some(self.steps_done) {
                 let snap = self.capture_snapshot(self.steps_done, false, None);
                 self.inspected = self.capture_inspect();
                 self.captured = Some(snap);
-                return ControlledOutcome::Cancelled;
+                return StepOutcome::Done(ControlledOutcome::Cancelled);
             }
             if let Some(ref mut rem) = self.work_remaining {
                 if *rem == 0 {
-                    return ControlledOutcome::Cancelled;
+                    return StepOutcome::Done(ControlledOutcome::Cancelled);
                 }
                 *rem -= 1;
+            }
+            if let Some(ref mut red) = self.reductions_left {
+                if *red == 0 {
+                    if let Some(ref mut rem) = self.work_remaining {
+                        *rem += 1;
+                    }
+                    return StepOutcome::Yielded;
+                }
+                *red -= 1;
             }
             self.steps_done += 1;
             if !FAST && let Some(cell) = self.trace {
@@ -1521,6 +1542,7 @@ impl ExecCtx<'_, '_, '_> {
             if FAST
                 && let Some(fusion) = decoded.fusion
                 && self.work_remaining.is_none_or(|remaining| remaining != 0)
+                && self.reductions_left.is_none_or(|remaining| remaining != 0)
             {
                 let following = program.instruction(next_pc);
                 let operands = following
@@ -1563,6 +1585,9 @@ impl ExecCtx<'_, '_, '_> {
                     }
                 };
                 if let Some(remaining) = &mut self.work_remaining {
+                    *remaining -= 1;
+                }
+                if let Some(remaining) = &mut self.reductions_left {
                     *remaining -= 1;
                 }
                 self.steps_done += 1;
@@ -1884,11 +1909,6 @@ impl ExecCtx<'_, '_, '_> {
                         obs.pending
                             .push((return_depth, self.stack.scratch_args.clone()));
                     }
-                    let task_target = if !is_closure {
-                        task::Task::called(self.file, callee_idx)
-                    } else {
-                        None
-                    };
                     let env_val = if is_closure {
                         Some(self.stack.regs[base + target_word as usize].clone())
                     } else {
@@ -1911,25 +1931,6 @@ impl ExecCtx<'_, '_, '_> {
                             self.stack.states[idx] = RegState::Moved;
                             self.stack.regs[idx] = Value::Unit;
                         }
-                    }
-
-                    if let Some(task) = task_target
-                        && let Some(outcome) = task::execute(task, self, callee.result_type)
-                    {
-                        self.stack.scratch_args.clear();
-                        match outcome {
-                            Err(outcome) => return *outcome,
-                            Ok(value) if tail => {
-                                if let Some(outcome) = self.finish_return(value) {
-                                    return outcome;
-                                }
-                            }
-                            Ok(value) => {
-                                self.write_reg(a[0] as usize, value, false);
-                                self.cur_frame_mut().pc = next_pc;
-                            }
-                        }
-                        continue;
                     }
 
                     if let Some(cell) = self.trace {
@@ -2014,7 +2015,7 @@ impl ExecCtx<'_, '_, '_> {
                 Opcode::Ret => {
                     let ret_val = self.consume_reg(a[0] as usize);
                     if let Some(outcome) = self.finish_return(ret_val) {
-                        return outcome;
+                        return StepOutcome::Done(outcome);
                     }
                     continue;
                 }
@@ -2338,6 +2339,72 @@ impl ExecCtx<'_, '_, '_> {
                     for &reg in arg_regs {
                         arg_types.push(fn_def.register_types[reg as usize]);
                     }
+                    if scheduler::is_process_host_op(host_op) {
+                        debug_assert!(modes.iter().all(|&m| m == b'b'));
+                        let args = std::mem::take(&mut self.stack.scratch_args);
+                        if self.can_suspend {
+                            return StepOutcome::ProcessOp(ProcessOpRequest {
+                                op: host_op,
+                                dest_reg: a[0],
+                                result_ty,
+                                next_pc,
+                                args,
+                                arg_types,
+                            });
+                        }
+                        return self.stop(
+                            "process operations require a running process scheduler",
+                            None,
+                            0,
+                            None,
+                        );
+                    }
+                    if self.can_suspend && host_op == HostOpId::ClockSleep {
+                        debug_assert!(modes.iter().all(|&m| m == b'b'));
+                        let clock_val = self.stack.scratch_args[0].clone();
+                        let duration_us = self.stack.scratch_args[1].as_duration();
+                        self.stack.scratch_args.clear();
+                        return StepOutcome::ClockSleep(ClockSleepRequest {
+                            clock_val,
+                            duration_us,
+                            dest_reg: a[0],
+                            result_ty,
+                            arg_types,
+                            next_pc,
+                        });
+                    }
+                    if self.can_suspend && self.offload_blocking_io {
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        let prep = mo_host::prepare_blocking_io(
+                            self.host,
+                            mo_host::BlockingIoRequest {
+                                types: &self.file.types,
+                                op: host_op,
+                                result_ty,
+                                args: &self.stack.scratch_args,
+                                arg_types: &arg_types,
+                                heap_limit: self.limits.heap_size,
+                                cancel: Arc::clone(&cancel),
+                            },
+                        );
+                        match prep {
+                            Ok(Some(pending)) => {
+                                debug_assert!(modes.iter().all(|&m| m == b'b'));
+                                self.stack.scratch_args.clear();
+                                return StepOutcome::BlockingIo(BlockingIoSuspend {
+                                    pending,
+                                    cancel,
+                                    dest_reg: a[0],
+                                    next_pc,
+                                });
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                self.stack.scratch_args.clear();
+                                return self.host_error_step(err);
+                            }
+                        }
+                    }
                     let res = self.host.call_typed(
                         self.heap,
                         &self.file.types,
@@ -2356,33 +2423,7 @@ impl ExecCtx<'_, '_, '_> {
                             }
                             self.write_reg(a[0] as usize, val, false);
                         }
-                        Err(HostError::OutOfMemory {
-                            value_bytes_limit: true,
-                        }) => {
-                            return self.stop(
-                                "running out of memory: MO_LIMIT_VALUE_BYTES",
-                                None,
-                                0,
-                                None,
-                            );
-                        }
-                        Err(HostError::OutOfMemory {
-                            value_bytes_limit: false,
-                        }) => return self.oom(),
-                        Err(HostError::Bug { reason, detail }) => {
-                            return self.stop(reason, None, 0, detail);
-                        }
-                        Err(HostError::Internal { reason }) => {
-                            return self.stop(reason, None, 0, None);
-                        }
-                        Err(HostError::UnimplementedCapability(cap)) => {
-                            return self.stop(
-                                format!("unimplemented capability: {}", cap.name()),
-                                None,
-                                0,
-                                None,
-                            );
-                        }
+                        Err(err) => return self.host_error_step(err),
                     }
                 }
                 Opcode::Sim => {
@@ -2473,6 +2514,74 @@ impl ExecCtx<'_, '_, '_> {
 
             self.cur_frame_mut().pc = next_pc;
         }
+    }
+}
+
+pub(crate) fn build_defect_from_stack(
+    file: &BytecodeFile,
+    stack: &VmStack,
+    reason: String,
+    limit_name: Option<&'static str>,
+    limit: usize,
+    detail: Option<String>,
+) -> Defect {
+    let frames: Vec<DefectFrame> = stack
+        .frames
+        .iter()
+        .rev()
+        .map(|f| DefectFrame {
+            function: f.function,
+            pc: f.pc,
+            span: file.find_span(f.function, f.pc),
+        })
+        .collect();
+
+    let mut variables = Vec::new();
+    let mut variables_unavailable = false;
+    if let Some(top) = stack.frames.last() {
+        let fn_def = &file.functions[top.function as usize];
+        let dbg = &file.debug[top.function as usize];
+        if !dbg.names.is_empty() {
+            match file.registers_readable(top.function, top.pc) {
+                Err(_) => {
+                    variables_unavailable = true;
+                }
+                Ok(readable) => {
+                    for rn in &dbg.names {
+                        let reg = rn.reg as usize;
+                        if rn.code_start <= top.pc
+                            && top.pc < rn.code_end
+                            && readable.get(reg).copied().unwrap_or(false)
+                            && reg < top.reg_count
+                            && matches!(
+                                stack.states[top.base + reg],
+                                RegState::Value | RegState::Borrowed | RegState::Owned
+                            )
+                        {
+                            let val = &stack.regs[top.base + reg];
+                            let ty = fn_def.register_types[reg];
+                            let (rendered, truncated) =
+                                format_defect_variable(&file.types, ty, val);
+                            variables.push(DefectVariable {
+                                name: file.string(rn.name).to_string(),
+                                value: rendered,
+                                truncated,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Defect {
+        reason,
+        limit_name,
+        limit,
+        detail,
+        frames,
+        variables,
+        variables_unavailable,
     }
 }
 

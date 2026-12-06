@@ -218,3 +218,66 @@ end
         "Command streams ok\n",
     )
 }
+
+#[test]
+fn spawn_does_not_inherit_an_unrelated_local_closure_capture() -> io::Result<()> {
+    let dir = TempDir::new()?;
+    fs::write(
+        dir.0.join("main.mo"),
+        r#"module Main
+use Process as P
+fn local(inbox: Mailbox(Int), work: fn(Mailbox(Int)) : Unit)
+  work(inbox)
+end
+fn run(p: Processes, a: Mailbox(Int), b: Mailbox(Int)) : Result(Pid(Int), P.SpawnError)
+  local(a, fn(x)
+    x.close
+    b.close
+  end)
+  P.spawn[Int](p, fn(x) x.close end)
+end
+fn main(p: Processes)
+  (_, a) = Processes.open_mailbox[Int](p, 1) or stop "a"
+  (_, b) = Processes.open_mailbox[Int](p, 1) or stop "b"
+  _ = run(p, a, b) or stop "spawn"
+end
+"#,
+    )?;
+    let output = Command::new(env!("CARGO_BIN_EXE_mo"))
+        .current_dir(&dir.0)
+        .args(["emit", "main.mo", "-o", "main.bc"])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
+}
+
+#[test]
+fn process_and_network_cases_survive_lowering_under_aliases() -> io::Result<()> {
+    TempDir::new()?.run(
+        r#"module Main
+use Process as P
+fn main()
+  a = P.Dead
+  b = P.NotAlive
+  c = P.TimedOut
+  d = P.AskTimedOut
+  assert a is P.Dead
+  assert b is P.NotAlive
+  assert d is P.AskTimedOut
+  assert (case c
+    P.TimedOut: P.Closed
+    P.Closed: P.TimedOut
+  end) is P.Closed
+  assert (case Network.Closed
+    Network.Closed: Network.TimedOut
+    else: Network.Closed
+  end) is Network.TimedOut
+end
+"#,
+        "",
+    )
+}

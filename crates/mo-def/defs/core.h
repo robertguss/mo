@@ -52,7 +52,10 @@ enum mo_core_cap_tag {
     MO_CORE_CAP_COMMAND,
     MO_CORE_CAP_SECURE_RANDOM,
     MO_CORE_CAP_FILE,
-    MO_CORE_CAP_PROCESS
+    MO_CORE_CAP_PROCESS,
+    MO_CORE_CAP_PROCESSES,
+    MO_CORE_CAP_MONITOR_REF,
+    MO_CORE_CAP_PROCESS_ID
 };
 struct mo_core_cap {
     enum mo_core_cap_tag tag;
@@ -90,12 +93,24 @@ enum mo_core_ty_tag {
     MO_CORE_TY_NETWORK_ERROR,
     MO_CORE_TY_SQLITE_VALUE,
     MO_CORE_TY_SQLITE_ROWS,
-    MO_CORE_TY_SQLITE_ERROR
+    MO_CORE_TY_SQLITE_ERROR,
+    MO_CORE_TY_SEND_ERROR,
+    MO_CORE_TY_RECEIVE_ERROR,
+    MO_CORE_TY_SPAWN_ERROR,
+    MO_CORE_TY_PROCESS_ERROR,
+    MO_CORE_TY_EXIT_REASON,
+    MO_CORE_TY_SPAWN_OPTIONS,
+    MO_CORE_TY_PID,
+    MO_CORE_TY_MAILBOX,
+    MO_CORE_TY_INBOX_ITEM
 };
 struct mo_core_ty {
     enum mo_core_ty_tag tag;
     union {
         mo_core_ty_list tuple;
+        mo_core_ty pid;
+        mo_core_ty mailbox;
+        mo_core_ty inboxItem;
         mo_core_ty list;
         struct {
             mo_core_ty k, v;
@@ -222,11 +237,13 @@ enum mo_core_io_op_tag {
     MO_CORE_IO_OP_LIST,
     MO_CORE_IO_OP_ENTRIES,
     MO_CORE_IO_OP_EXISTS,
-    MO_CORE_IO_OP_WITHIN
+    MO_CORE_IO_OP_WITHIN,
+    MO_CORE_PROCESS_OPS(MO_CORE_OP)
 };
 #undef MO_CORE_OP
 struct mo_core_io_op {
     enum mo_core_io_op_tag tag;
+    mo_core_ty message;
     bool ro;
 };
 

@@ -15,8 +15,7 @@ use crate::ids::{
 };
 use crate::patterns::{CoverageOutcome, KEY_BYTE_BASE, patterns_cover};
 use crate::types::{
-    SourceTypeKind, TypeOwner, builtin_case_by_key, builtin_case_by_text, builtin_case_by_type,
-    is_capability_name,
+    SourceTypeKind, TypeOwner, builtin_case_by_key, builtin_case_by_type, is_capability_name,
 };
 
 use super::{
@@ -668,18 +667,32 @@ impl<'a> InferState<'a> {
                 let Some(param_index) = param_index else {
                     break None;
                 };
-                let task = pg.symbol.is_some_and(|target| {
-                    let scope = self.interfaces.scope(target.module);
-                    if !scope.library || scope.name.as_deref() != Some("Task") {
-                        return false;
-                    }
-                    match self.interfaces.symbol(target).name.as_str() {
-                        "all" | "race" => in_list && param_index == 0,
-                        "both" => !in_list && param_index <= 1,
-                        "map_bounded" => !in_list && param_index == 2,
-                        _ => false,
-                    }
-                });
+                let task = (!in_list
+                    && param_index == 2
+                    && matches!(
+                        pg.native.as_deref(),
+                        Some("Processes.spawn" | "Processes.spawn_linked")
+                    ))
+                    || pg.symbol.is_some_and(|target| {
+                        let scope = self.interfaces.scope(target.module);
+                        if scope.library && scope.name.as_deref() == Some("Process") {
+                            return !in_list
+                                && param_index == 1
+                                && matches!(
+                                    self.interfaces.symbol(target).name.as_str(),
+                                    "spawn" | "spawn_linked"
+                                );
+                        }
+                        if !scope.library || scope.name.as_deref() != Some("Task") {
+                            return false;
+                        }
+                        match self.interfaces.symbol(target).name.as_str() {
+                            "all" | "race" => in_list && param_index == 1,
+                            "both" => !in_list && (1..=2).contains(&param_index),
+                            "map_bounded" => !in_list && param_index == 3,
+                            _ => false,
+                        }
+                    });
                 if in_list && !task {
                     break None;
                 }
@@ -725,16 +738,18 @@ impl<'a> InferState<'a> {
                 if !self.capture_type(ty_id, &mut capability, &mut unknown, 0) {
                     return false;
                 }
+                if scoped_call.as_ref().is_some_and(|call| call.task) {
+                    self.lambdas[lam_idx].generic_captures |= unknown;
+                }
                 if capability {
                     let prev_span = self.locals[cap.local.index()].name.span(self.tree());
-                    if scoped_call.as_ref().is_some_and(|call| call.task)
-                        && !crate::captures::task_accepts_capture(self.signatures.types.get(ty_id))
-                    {
+                    let transfer = scoped_call.as_ref().filter(|call| call.task);
+                    if transfer.is_some() && self.signatures.transfer(ty_id).single_owner {
                         let _ = self.problem(
                             ErrorCode::CapabilityCapture,
                             cap.use_span,
-                            "a task cannot capture this capability or a value holding it",
-                            Some("Keep single-stream handles in the task that opens them (reference 14)."),
+                            "a spawned worker cannot capture a single-owner handle",
+                            Some("Keep the handle in its owning process (reference 11.4)."),
                             Some(prev_span),
                         );
                     } else if self.checked && scoped_call.is_some() {
@@ -865,7 +880,17 @@ impl<'a> InferState<'a> {
                 || self.named(ty_root, "SimulationError")
                 || self.named(ty_root, "NetworkError")
                 || self.named(ty_root, "SqliteError")
-                || self.named(ty_root, "Sqlite.Value");
+                || self.named(ty_root, "Sqlite.Value")
+                || [
+                    "Process.SendError",
+                    "Process.ReceiveError",
+                    "Process.SpawnError",
+                    "Process.ProcessError",
+                    "Process.ExitReason",
+                    "Process.InboxItem",
+                ]
+                .iter()
+                .any(|name| self.named(ty_root, name));
             if let Some(catch_all_nid) = check.catch_all
                 && choice
             {
@@ -1922,8 +1947,7 @@ impl<'a> InferState<'a> {
             None
         };
 
-        if let Some(bc_name) = self.notes[note_id.index()].builtin_case {
-            let data = builtin_case_by_text(bc_name)?;
+        if let Some(data) = self.notes[note_id.index()].builtin_case {
             if !self.charge_arena(data.count as usize, 16) {
                 return None;
             }

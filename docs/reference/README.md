@@ -922,8 +922,8 @@ A type with `Hash` or `Order` also has `Equal`. Ability names appear only after
 `Equal`, `Hash`, `Order` and `Text` automatically whenever all their fields
 have them. Equality compares field by field; maps compare their entries, and
 sets their elements, in any order. Order compares fields in the order they are declared, and
-cases in the order they are declared. Functions and capabilities have no
-abilities. The built-in types have these:
+cases in the order they are declared. Functions have no abilities. Among capabilities, only `MonitorRef` and
+`ProcessId` have abilities (section 11.4). The built-in types have these:
 
 | Type | `Equal` | `Hash` | `Order` | `Text` | `Number` |
 | --- | --- | --- | --- | --- | --- |
@@ -1078,7 +1078,7 @@ ceiling on that package's own code. No binding or expression in the package's fu
 constants or actors may have a type that is a capability outside the list, or that holds one
 in a field at any depth (E1111). So with `allow = []` the package's code cannot name, receive,
 store or call a capability. `Files` covers `ReadFiles` and `Files.File`, `Network` covers
-`Connection`, and `Sqlite` and `Command` cover `Sqlite.Database` and `Command.Process`; `ReadFiles` alone does not cover `Files.File`. A package's examples and
+`Connection`, and `Sqlite` and `Command` cover `Sqlite.Database` and `Command.Process`; `ReadFiles` alone does not cover `Files.File`. `Processes` covers `Pid`, `Mailbox`, `MonitorRef` and `ProcessId`. A package's examples and
 tests are not held to the list. An entry without `allow` sets no ceiling. The entry program's
 own `allow` for a package is final: no other package's `mo.toml` widens it, and two entries for
 one package in the entry program's `mo.toml` allow only what both list. It holds for every file
@@ -1172,14 +1172,19 @@ the same arguments, it always gives the same result.
 | `Command` | run confined external programs inside one folder (with `use Command`) |
 | `SecureRandom` | draw cryptographically secure random bytes |
 | `Files.File` | read, write, resize, sync and lock bytes at arbitrary offsets on one open file |
+| `Processes` | spawn concurrent Mo processes, open mailboxes, and monitor, link or stop child processes |
+| `Pid(T)` | send typed `T` messages to one mailbox |
+| `Mailbox(T)` | receive typed `T` messages and exit or monitor signals from one mailbox |
+| `MonitorRef` | identify one active process monitor |
+| `ProcessId` | name one Mo process across monitoring, linking and stopping |
 
 ### 11.2 main
 
 `main` lists the capabilities the program needs, in any order and at most one
 of each type. The runtime hands over exactly those, so a program's whole
 authority is on its first line. The `Files`, `ReadFiles`, `Sqlite` or `Command` it gets reach the
-folder the program was started in. `main` can't list a `Connection`, a `Sqlite.Database`
-or a `Files.File`: a program gets them only from a `Network`, a `Sqlite`, a `Files` or a `ReadFiles`.
+folder the program was started in. `main` can't list a `Connection`, a `Sqlite.Database`,
+a `Files.File`, a `Command.Process`, a `Pid`, a `Mailbox`, a `MonitorRef` or a `ProcessId`: a program gets them only from a `Network`, a `Sqlite`, a `Files`, a `ReadFiles`, a `Command` or a `Processes`.
 
 `main` returns nothing, and the program exits with status 0; or an `Int`, the
 exit status, from 0 to 255; or `Result(Unit, E)` (exit 0 on `Ok(Unit)`) or
@@ -1206,7 +1211,8 @@ reaches only that folder, `files.read_only` returns a `ReadFiles`, which can
 only read, `network.allow_hosts(["api.example.com:443"])` returns a
 `Network` that opens connections only to the listed destinations, and
 `command.within("work").allow_programs(["mo", "git"])` narrows a `Command` to
-that folder and those program basenames (section 14).
+that folder and those program basenames, and `processes.max_children(n)` returns
+`Result(Processes, Process.SpawnError)` with a capped child-process budget (section 14).
 Calling `within` with a path that would leave the folder, such as `".."`, gives
 a capability that reaches nothing (section 14). Pass each function the least it
 needs:
@@ -1220,16 +1226,35 @@ summary = try summarize(files.within("reports").read_only)
 
 - Records may hold capabilities, so a function that needs several can take one
   record.
-- Anonymous functions can't capture capabilities, or values holding them, when
+- Except at the spawn boundaries below, anonymous functions can't capture capabilities, or values holding them, when
   they can escape (bound to a name, stored, or returned); an inline lambda
   passed directly to a non-escaping function parameter borrows outer
   capabilities safely for the duration of that call. Otherwise pass capabilities
   as parameters.
 - Only the runtime makes real capabilities. Tests, examples and promises use
   fakes (section 12.4).
-- Capabilities have no abilities: they can't be compared, printed or used as
-  keys.
+- `MonitorRef` and `ProcessId` support `Equal` and `Hash`. Only `ProcessId`
+  also supports `Text`. Other capabilities have no abilities.
 - There are no log statements. To report something, print it or return it.
+
+- A `Pid(T)` can be copied and sent. A `Mailbox(T)` belongs to its receiving
+  process. At any depth, messages may contain only data, typed Pids, monitor
+  references and process identifiers. Functions, actor handles and OS
+  capabilities are excluded. Durable state excludes all capabilities.
+- Workers passed to `Processes.spawn`, `Processes.spawn_linked` or their
+  `Process` wrappers may capture message values, shareable capabilities,
+  actor handles and closures whose captures obey the same rule. This applies
+  through records and collections. A mailbox, file handle, connection,
+  database handle, command process, random stream or test app cannot cross spawn.
+- Mailboxes default to 256 entries and allow at most 4096. Handle the result of
+  `pid.send(message)` (`Full`, `Dead` or `TooLarge` on failure). Supply a
+  duration to `send_wait`, `receive`, `receive_signal` and `Process.ask`.
+  Receive reports `Process.TimedOut` or `Process.Closed`. Ask uses
+  `Process.AskTimedOut`. Constructor names remain unique within a module
+  (section 4.2), including when imported under an alias.
+- Use `processes.stop_process(id, timeout)` to request shutdown of a child owned by `processes`'s budget (`Process.NotOwner` otherwise). An absent
+  process can yield `Process.NotAlive`. The keyword `stop` still reports a bug.
+  Only spec code can construct `Processes.simulated(seed)`.
 
 ### 11.5 Actor handlers and persistence rules
 
@@ -1359,7 +1384,7 @@ after concatenating enclosing `scope` prefixes and normalizing `:param` segments
 on `Error(_)`), `Api.Request`, `Sqlite.Database` (matching a `sqlite`
 clause by parameter name, ignoring a leading `_`), an actor handle (matching an
 `actor` clause by parameter name and type, ignoring a leading `_`), a capability (`Sqlite`,
-`Network`, `Command`, `Clock`, `Random`, `SecureRandom`, `Files`, `ReadFiles`, `Env` or `Console`), a
+`Network`, `Command`, `Clock`, `Random`, `SecureRandom`, `Files`, `ReadFiles`, `Env`, `Console` or `Processes`), a
 `:param` scalar (`Int`, `Byte`, `BigInt`, `Decimal`, `Bool` or `Text`), an
 `Option` scalar query parameter, a required scalar query parameter on `get` or
 `delete`, or at most one `Json` request body parameter on `post`, `put` or
@@ -1696,6 +1721,7 @@ the lines written to standard output and standard error;
 map of the requests it answers (section 14); `Sqlite.fake()` and
 `Sqlite.in_memory()`, an in-memory SQLite capability (section 14);
 `Command.fake(replies)`, from a map of encoded command exchanges (section 14);
+`Processes.simulated(seed)`, a deterministic process scheduler (section 14);
 `Actor.start(ActorType)` and `Actor.start_at(ActorType, at)` for an actor handle
 (with `Actor.send`, `Actor.state`, `Actor.advance`, `Actor.crash` and
 `Actor.restart`); and `ApiTest.start(Module, ...)` (returning a reusable
@@ -1925,11 +1951,11 @@ and `Sqlite`, unless `--state-dir` names another folder for `Sqlite`.
 `mo run --sandbox [--root DIR] [--read-only] [--allow-hosts HOSTS]
 [--timeout SECONDS] [--max-work N] [--json] FILE.mo [ARGS...]` runs source under
 fail-closed capability and OS limits. It does not take `--record` or `--state-dir`.
-`mo test FILE` checks its examples,
-promises and tests. `mo test --record DIR FILE` writes a private `.motrace`
+`mo test [--sim [--sim-runs N] [--sim-duplicates] [--sim-crashes]] [--chaos [--chaos-runs N]] [--seed N] FILE` checks its examples,
+promises and tests (`--sim` explores deterministic VOPR process schedules and fault shrinking across `N` seeds, `16` by default or `1` with `--seed`; `--chaos` injects host I/O faults). `mo test --record DIR FILE` writes a private `.motrace`
 for each failing test and shrunk promise counterexample. `mo diff [OLD] NEW`
 compares `NEW` against `OLD`, or against Git `HEAD` when `OLD` is omitted. It reports authority changes (capability
-parameters and literal `within`, `read_only`, `allow_hosts` and `allow_programs` narrowings),
+parameters and literal `within`, `read_only`, `allow_hosts`, `allow_programs` and `max_children` narrowings),
 exposed signature, `api` route, `mcp` endpoint and `cors`, and actor call changes, state schema changes, and runs
 `OLD`'s promises, actor promises and examples against `NEW`, exiting 1 when
 authority expands or a contract fails or stops. `mo emit FILE -o OUT` checks the program as `mo check` does
@@ -2918,16 +2944,30 @@ variables and rejects loader-sensitive names, PATH, and TMPDIR.
 `allow_read_path` grants read access to a path resolved through ReadFiles.
 Commands take up to 512 arguments and 1 MiB of argument bytes.
 
-**[Task](../../lib/task.mo)**, after `use Task`, runs tasks with a bounded lifetime.
-`Task.all` takes a list of zero-argument functions and returns results in
-input order. `Task.both` returns a pair, and `Task.race` gives the first
-completed result or `None` for an empty list. `Task.map_bounded` takes a
-list, a concurrency bound from 1 to 64, and a function to apply. Inline task
-closures may capture root capabilities such as Clock, Files, and Network.
-Single-stream handles such as Connection and Command.Process are rejected.
-Workers share the heap budget and finish before their caller returns.
-Tests run tasks serially, and chaos testing permutes their order using
-the recorded seed. Flight recordings retain a race's selected branch.
+**Processes**: `spawn(options, worker)` and `spawn_linked(options, worker)` start isolated processes returning `Result(Pid(T), Process.SpawnError)`. `open_mailbox(capacity)` opens `(Pid(T), Mailbox(T))`, and `max_children(limit)` narrows the child budget. `monitor(inbox, target)`, `demonitor(monitor)`, `link(target)`, `unlink(target)`, `self_id` and `alive?(target)` observe or link processes. `stop_process(target, within)` stops a child within `processes`'s budget (`Process.NotOwner` outside it), and `Processes.simulated(seed)` makes a deterministic test scheduler (section 12.4).
+
+**Pid(T)**: `send(message: T) : Result(Unit, Process.SendError)` enqueues `message` without waiting (`Full`, `Dead` or `TooLarge`), and `send_wait(message: T, within: Duration) : Result(Unit, Process.SendError)` waits up to `within` for space (`SendTimedOut`, `Dead` or `TooLarge`). `alive? : Bool` tests whether the mailbox is open, and `id : ProcessId` returns the owner's process identifier.
+
+**Mailbox(T)**: `receive(within: Duration) : Result(T, Process.ReceiveError)` waits up to `within` for a typed message (`TimedOut` or `Closed`), and `receive_signal(within: Duration) : Result(Process.InboxItem(T), Process.ReceiveError)` also yields `Down` and `Exit` signals. `trap_exits(enabled: Bool) : Result(Unit, Process.ProcessError)` routes linked exits to this mailbox, `len : Int` counts queued items, and `close` closes the mailbox.
+
+**[Process](../../lib/process.mo)** provides `default_options`, `spawn`,
+`spawn_linked`, `with_mailbox` and `ask`. Its monitor, link, unlink and
+stop_process helpers accept a typed Pid. **[Supervisor](../../lib/supervisor.mo)**,
+after `use Supervisor`, builds pure-Mo supervision trees (`OneForOne`,
+`OneForAll`, `RestForOne`) with `child`, `spec`, and `start(processes, context, spec)`.
+See section 11.4.
+
+**[Task](../../lib/task.mo)**, after `use Task`, runs structured concurrent
+tasks on a `Processes` capability with a bounded lifetime. `Task.all` takes
+`processes` and a list of zero-argument functions and returns results in input
+order. `Task.both` takes `processes` and two functions and returns a pair, and
+`Task.race` gives the first completed result or `None` for an empty list.
+`Task.map_bounded` takes `processes`, a list, a concurrency bound from 1 to 64,
+and a function to apply. Inline task closures may capture shareable capabilities
+such as Clock, Files, and Network, and reject single-owner handles such as
+Mailbox, Connection, and Command.Process. Workers run in isolated process heaps
+and finish or are stopped before their caller returns. Tests pass
+`Processes.simulated(seed)` for deterministic scheduling.
 
 The first-party Arvo web framework is a separate package, not part of the embedded standard library:
 [Arvo.Audit](../../packages/arvo/src/audit.mo),

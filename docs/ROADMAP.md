@@ -14,14 +14,14 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 
 ## Current Position
 
-- **Active Phase:** Phase 2 — BEAM Process Runtime & VOPR Simulator
-- **Active Milestone:** `2.1` Process Surface & Capability Confinement `[GATE]`
-- **Next Required Action:** Implement Milestone `2.1` per the ratified [Phase 2 Design Memo](plans/phase-2-design-memo.md) (Phase 2–6 Governance Gate memos are ratified under `docs/plans/`).
+- **Active Phase:** Phase 3 — Thin `HttpServer` Brick & Pure-Mo Web / Arvo
+- **Active Milestone:** `3.1` Thin Capability-Confined `HttpServer` Transport Brick `[GATE]`
+- **Next Required Action:** Review and approve the Phase 3 Design Memo before implementing Milestone `3.1`.
 
 | Phase | Focus | Progress | Status |
 | --- | --- | --- | --- |
 | **Phase 1** | Clean House (subtract dead weight, stale docs & comments) | 4 / 4 | Done |
-| **Phase 2** | BEAM Process Runtime & VOPR Simulator | 0 / 3 | In Progress |
+| **Phase 2** | BEAM Process Runtime & VOPR Simulator | 3 / 3 | Done |
 | **Phase 3** | Thin `HttpServer` Brick & Pure-Mo Web / Arvo | 0 / 3 | Pending |
 | **Phase 4** | Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain | 0 / 2 | Pending |
 | **Phase 5** | Deterministic Verification Suite (`pstack` in Mo) | 0 / 4 | Pending |
@@ -74,7 +74,7 @@ foundations.
 Build Mo's core two-role concurrency architecture (`process` alongside `durable actor`) with fault
 isolation, capability confinement, and deterministic simulation.
 
-- [ ] **2.1 Process Surface & Capability Confinement `[GATE]`**
+- [x] **2.1 Process Surface & Capability Confinement `[GATE]`**
   - **Build:** `process` syntax and types (`Process`, `Pid`, `Mailbox`, `MonitorRef`), dynamic
     `spawn` accepting only explicitly passed/attenuated capabilities, mandatory bounded mailbox
     limits in `crates/mo-def/defs/limits.h`, mandatory deadlines on blocking receive/call, Bison
@@ -82,7 +82,7 @@ isolation, capability confinement, and deterministic simulation.
   - **Exit Gate:** `make -C grammar grammar`, `bash ci/check.sh rust lean`, and negative checker
     tests proving ungranted capabilities cannot cross `spawn`.
 
-- [ ] **2.2 Isolated-Heap Preemptive VM Scheduler, Links, Monitors & Supervisors `[GATE]`**
+- [x] **2.2 Isolated-Heap Preemptive VM Scheduler, Links, Monitors & Supervisors `[GATE]`**
   - **Build:** Per-process isolated heaps with deep-copy/immutable-share messaging (zero shared
     mutable state), reduction-budget preemptive scheduler in `crates/mo-vm`, direct-style I/O inside
     processes (zero `async`/`await` coloring), links, monitors, trap-exits, and OTP-style
@@ -93,7 +93,7 @@ isolation, capability confinement, and deterministic simulation.
   - **Exit Gate:** Fault-isolation tests proving crashing/OOM processes never corrupt siblings;
     supervisor restart-intensity tests; `rg "task\.mo" crates/mo-vm/` returns 0 matches.
 
-- [ ] **2.3 Deterministic Seeded Scheduler & Mo VOPR (`mo test --sim` / `--chaos`)**
+- [x] **2.3 Deterministic Seeded Scheduler & Mo VOPR (`mo test --sim` / `--chaos`)**
   - **Build:** Single-seed deterministic scheduler in `crates/mo-vm` and `crates/mo-test` driving
     processes and fake capabilities, injecting crashes at message boundaries, duplicate deliveries
     (idempotency checks), out-of-order messages, and timer storms, shrinking failures to minimal

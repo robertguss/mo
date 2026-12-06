@@ -1,0 +1,324 @@
+use mo_def::limits::{
+    MO_LIMIT_PROCESS_MAILBOX_SIGNALS, MO_LIMIT_PROCESS_MAX_CHILDREN, MO_LIMIT_PROCESS_MAX_MAILBOXES,
+};
+
+use crate::ControlledOutcome;
+
+use super::Scheduler;
+use super::sim::SchedulerDriver;
+use super::types::{MailboxEntry, MailboxSlot, ProcState, ProcessVm, WaitState};
+
+impl Scheduler<'_, '_, '_> {
+    pub(super) fn maybe_verify_invariants(&mut self) {
+        let verify = matches!(
+            &self.driver,
+            SchedulerDriver::Simulated(sim) if sim.config.verify_invariants
+        );
+        if !verify || self.root_outcome.is_some() {
+            return;
+        }
+        if let Err(msg) = self.check_invariants() {
+            let defect = self.build_proc_defect(
+                0,
+                format!("internal error: scheduler invariant violated: {msg}"),
+                None,
+                0,
+                None,
+            );
+            self.root_outcome = Some(ControlledOutcome::Stopped(defect));
+        }
+    }
+
+    pub(super) fn check_invariants(&self) -> Result<(), String> {
+        if self.mailboxes.len() > MO_LIMIT_PROCESS_MAX_MAILBOXES as usize {
+            return Err(format!(
+                "mailbox count {} exceeded limit",
+                self.mailboxes.len()
+            ));
+        }
+        if self.live_children > MO_LIMIT_PROCESS_MAX_CHILDREN as usize {
+            return Err(format!(
+                "live_children {} exceeded limit",
+                self.live_children
+            ));
+        }
+        let actual_children = self.procs.keys().filter(|&&p| p != 0).count();
+        if actual_children != self.live_children {
+            return Err(format!(
+                "live_children mismatch: tracked={}, actual={actual_children}",
+                self.live_children
+            ));
+        }
+        if self.timers.len() != self.timer_deadlines.len() {
+            return Err(format!(
+                "timer table mismatch: timers={}, deadlines={}",
+                self.timers.len(),
+                self.timer_deadlines.len()
+            ));
+        }
+
+        let mut mbox_ids: Vec<u64> = self.mailboxes.keys().copied().collect();
+        mbox_ids.sort_unstable();
+        for mbox_id in mbox_ids {
+            self.check_mailbox_invariant(mbox_id, &self.mailboxes[&mbox_id])?;
+        }
+
+        let mut mon_ids: Vec<u64> = self.monitors.keys().copied().collect();
+        mon_ids.sort_unstable();
+        for mon_id in mon_ids {
+            let entry = &self.monitors[&mon_id];
+            if !self
+                .procs
+                .get(&entry.watcher_pid)
+                .is_some_and(|p| p.outgoing_monitors.contains(&mon_id))
+            {
+                return Err(format!(
+                    "monitor {mon_id} missing from watcher p{}",
+                    entry.watcher_pid
+                ));
+            }
+            if !self
+                .procs
+                .get(&entry.target_pid)
+                .is_some_and(|p| p.incoming_monitors.contains(&mon_id))
+            {
+                return Err(format!(
+                    "monitor {mon_id} missing from target p{}",
+                    entry.target_pid
+                ));
+            }
+            if !self
+                .mailboxes
+                .get(&entry.dest_mailbox_id)
+                .is_some_and(|m| m.attached_monitors.contains(&mon_id))
+            {
+                return Err(format!(
+                    "monitor {mon_id} missing from mailbox {}",
+                    entry.dest_mailbox_id
+                ));
+            }
+        }
+
+        let mut pids: Vec<u64> = self.procs.keys().copied().collect();
+        pids.sort_unstable();
+        for pid in pids {
+            self.check_proc_invariant(pid, &self.procs[&pid])?;
+        }
+        Ok(())
+    }
+
+    fn check_mailbox_invariant(&self, mbox_id: u64, slot: &MailboxSlot) -> Result<(), String> {
+        let mut actual_data = 0usize;
+        let mut actual_signals = 0usize;
+        for entry in &slot.queue {
+            match entry {
+                MailboxEntry::Data { .. } => actual_data += 1,
+                MailboxEntry::Signal(_) => actual_signals += 1,
+            }
+        }
+        if actual_data != slot.data_count {
+            return Err(format!(
+                "mailbox {mbox_id} data_count mismatch: tracked={}, actual={actual_data}",
+                slot.data_count
+            ));
+        }
+        if actual_signals != slot.signal_count {
+            return Err(format!(
+                "mailbox {mbox_id} signal_count mismatch: tracked={}, actual={actual_signals}",
+                slot.signal_count
+            ));
+        }
+        if slot.signal_count > MO_LIMIT_PROCESS_MAILBOX_SIGNALS as usize {
+            return Err(format!(
+                "mailbox {mbox_id} signal_count {} exceeded limit",
+                slot.signal_count
+            ));
+        }
+        if slot.data_count > slot.capacity {
+            return Err(format!(
+                "mailbox {mbox_id} overflow: data_count={} > capacity={}",
+                slot.data_count, slot.capacity
+            ));
+        }
+        if !slot.send_waiters.is_empty() && slot.data_count < slot.capacity {
+            return Err(format!(
+                "mailbox {mbox_id} lost wakeup: {} send_waiters parked while data_count={} < capacity={}",
+                slot.send_waiters.len(),
+                slot.data_count,
+                slot.capacity
+            ));
+        }
+        if slot.closed.get() {
+            return Err(format!("live mailbox {mbox_id} marked closed"));
+        }
+        let Some(owner) = self.procs.get(&slot.owner_pid) else {
+            return Err(format!(
+                "mailbox {mbox_id} owner p{} missing",
+                slot.owner_pid
+            ));
+        };
+        if let Some(ref waiter) = slot.recv_waiter {
+            let ok = matches!(
+                owner.state,
+                ProcState::Waiting(WaitState::Receive {
+                    mailbox_id,
+                    timer_id,
+                }) if mailbox_id == mbox_id && timer_id == waiter.timer_id
+            );
+            if !ok || !self.timer_deadlines.contains_key(&waiter.timer_id) {
+                return Err(format!(
+                    "mailbox {mbox_id} recv_waiter inconsistent with owner p{} state",
+                    slot.owner_pid
+                ));
+            }
+        }
+        for waiter in &slot.send_waiters {
+            let ok = self.procs.get(&waiter.sender_pid).is_some_and(|p| {
+                matches!(
+                    p.state,
+                    ProcState::Waiting(WaitState::SendWait {
+                        mailbox_id,
+                        waiter_id,
+                        timer_id,
+                    }) if mailbox_id == mbox_id
+                        && waiter_id == waiter.waiter_id
+                        && timer_id == waiter.timer_id
+                )
+            });
+            if !ok || !self.timer_deadlines.contains_key(&waiter.timer_id) {
+                return Err(format!(
+                    "mailbox {mbox_id} send_waiter {} inconsistent with sender p{}",
+                    waiter.waiter_id, waiter.sender_pid
+                ));
+            }
+        }
+        for &mon_id in &slot.attached_monitors {
+            if !self
+                .monitors
+                .get(&mon_id)
+                .is_some_and(|m| m.dest_mailbox_id == mbox_id)
+            {
+                return Err(format!(
+                    "mailbox {mbox_id} references missing/mismatched monitor {mon_id}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_proc_invariant(&self, pid: u64, proc: &ProcessVm<'_>) -> Result<(), String> {
+        for &other in &proc.links {
+            if !self
+                .procs
+                .get(&other)
+                .is_some_and(|p| p.links.contains(&pid))
+            {
+                return Err(format!("asymmetric link p{pid} -> p{other}"));
+            }
+        }
+        for &mon_id in &proc.outgoing_monitors {
+            if !self
+                .monitors
+                .get(&mon_id)
+                .is_some_and(|m| m.watcher_pid == pid)
+            {
+                return Err(format!("stale outgoing monitor {mon_id} on p{pid}"));
+            }
+        }
+        for &mon_id in &proc.incoming_monitors {
+            if !self
+                .monitors
+                .get(&mon_id)
+                .is_some_and(|m| m.target_pid == pid)
+            {
+                return Err(format!("stale incoming monitor {mon_id} on p{pid}"));
+            }
+        }
+        for &mbox_id in &proc.owned_mailboxes {
+            if !self
+                .mailboxes
+                .get(&mbox_id)
+                .is_some_and(|m| m.owner_pid == pid)
+            {
+                return Err(format!("stale owned mailbox {mbox_id} on p{pid}"));
+            }
+        }
+        for sw in &proc.stop_waiters {
+            let ok = self.procs.get(&sw.caller_pid).is_some_and(|caller| {
+                matches!(
+                    caller.state,
+                    ProcState::Waiting(WaitState::Stopping {
+                        target_pid,
+                        timer_id,
+                    }) if target_pid == pid && timer_id == sw.timer_id
+                )
+            });
+            if !ok || !self.timer_deadlines.contains_key(&sw.timer_id) {
+                return Err(format!(
+                    "stop_waiter on p{pid} inconsistent with caller p{}",
+                    sw.caller_pid
+                ));
+            }
+        }
+        if let ProcState::Waiting(ref wait) = proc.state {
+            match wait {
+                WaitState::Receive {
+                    mailbox_id,
+                    timer_id,
+                } => {
+                    let ok = self.mailboxes.get(mailbox_id).is_some_and(|m| {
+                        m.owner_pid == pid
+                            && m.recv_waiter
+                                .as_ref()
+                                .is_some_and(|w| w.timer_id == *timer_id)
+                    });
+                    if !ok {
+                        return Err(format!(
+                            "p{pid} waiting on receive m{mailbox_id} without matching recv_waiter"
+                        ));
+                    }
+                }
+                WaitState::SendWait {
+                    mailbox_id,
+                    waiter_id,
+                    timer_id,
+                } => {
+                    let ok = self.mailboxes.get(mailbox_id).is_some_and(|m| {
+                        m.send_waiters.iter().any(|w| {
+                            w.sender_pid == pid
+                                && w.waiter_id == *waiter_id
+                                && w.timer_id == *timer_id
+                        })
+                    });
+                    if !ok {
+                        return Err(format!(
+                            "p{pid} waiting on send_wait m{mailbox_id} without matching send_waiter"
+                        ));
+                    }
+                }
+                WaitState::Sleep { timer_id } => {
+                    if !self.timer_deadlines.contains_key(timer_id) {
+                        return Err(format!("p{pid} sleeping on missing timer {timer_id}"));
+                    }
+                }
+                WaitState::Stopping {
+                    target_pid,
+                    timer_id,
+                } => {
+                    let ok = self.procs.get(target_pid).is_some_and(|t| {
+                        t.stop_waiters
+                            .iter()
+                            .any(|w| w.caller_pid == pid && w.timer_id == *timer_id)
+                    });
+                    if !ok {
+                        return Err(format!(
+                            "p{pid} stopping p{target_pid} without matching stop_waiter"
+                        ));
+                    }
+                }
+                WaitState::HostIo { .. } => {}
+            }
+        }
+        Ok(())
+    }
+}

@@ -10,7 +10,7 @@ use crate::patterns::{
     KEY_FALSE, KEY_LIST_CONS, KEY_LIST_EMPTY, KEY_TRUE, KEY_TUPLE, MatchPattern, MatchPatternId,
     symbol_pattern_key,
 };
-use crate::types::{SourceTypeKind, builtin_case_by_name};
+use crate::types::SourceTypeKind;
 
 use super::{
     EmittedArm, EmittedMatch, EmittedMatchId, InferState, InferValue, MatchCheck, NameRef,
@@ -299,13 +299,11 @@ impl<'a> InferState<'a> {
                 let p_opt = self.node(node).children.first().copied().flatten();
                 let n_opt = self.node(node).children.get(1).copied().flatten();
                 match (p_opt, n_opt) {
-                    (Some(p), Some(n)) => {
-                        builtin_case_by_name(self.node_text(n), Some(self.node_text(p)))
-                    }
+                    (Some(p), Some(n)) => self.resolve_builtin_case(n, Some(p)),
                     _ => None,
                 }
             } else {
-                builtin_case_by_name(self.node_text(name), prefix.map(|p| self.node_text(p)))
+                self.resolve_builtin_case(name, prefix)
             };
 
             if let Some(bcase) = builtin {
@@ -425,7 +423,7 @@ impl<'a> InferState<'a> {
                     node,
                     InferValue {
                         ty: Some(ty),
-                        builtin_case: Some(bcase.name),
+                        builtin_case: Some(bcase),
                         ..InferValue::default()
                     },
                 );

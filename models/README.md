@@ -185,3 +185,42 @@ item and on a migration, two yes activations in one run, a removed-tool reply af
 stale commit on each path, a recheck, a held push replacing a pending upgrade while another
 candidate is staged, a pending upgrade surviving a crash, an edited item approved by a yes, and
 an item added on a new owner left unapproved after a yes.
+
+## Process scheduler checks
+
+`ProcessScheduler.tla` models Mo's isolated-heap process scheduler (`crates/mo-vm/src/scheduler/`)
+and pure-Mo supervision loop (`lib/supervisor.mo`). The finite instance models a `OneForAll`
+supervisor (`s`), a caller (`c`), and two supervised workers (`w1` and `w2`, with `w2` also acting
+as a second concurrent sender to `w1`) with bounded mailbox capacity `Cap = 2`, per-sender sequence
+bound `MaxSeq = 2`, and supervisor restart budget `MaxRestarts = 2`.
+
+- `MailboxBounds`: worker and caller reply mailboxes never exceed their configured data capacity,
+  and a closed caller reply mailbox holds no buffered entries.
+- `PerSenderFifo`: legal cross-sender reordering preserves strict per-sender FIFO order for data
+  messages and delivers a worker's reply before its `Down` signal on `Process.ask`.
+- `MonitorLinkDelivery`: dead workers hold no lingering links or active monitors, and every active
+  monitor on an exiting worker (or newly registered on an already-dead worker) delivers `Down`.
+- `CallerMailboxCleanup`: closing or dropping a caller's one-shot reply mailbox detaches attached
+  monitors and clears its buffer.
+- `NoLostWakeups`: no `send_wait` sender remains parked on a dead worker or on a mailbox with free
+  capacity.
+- `RestartIntensityBounded`: a live supervisor never exceeds `MaxRestarts` and terminates cleanly
+  (both on restart-intensity exhaustion and on external `SupShutdown`) with no surviving or linked
+  children (`w1`, `w2`), even when dual `Down` and `Exit` signals from simultaneous sibling crashes
+  interleave in `supQ`.
+
+Each invariant has a negative control selected by `Bug`:
+
+| Configuration | `Bug` | Mutation | Invariant violated |
+| --- | --- | --- | --- |
+| `ProcessSchedulerBadBound.cfg` | `bound` | `SendW1` enqueues past `Cap` | `MailboxBounds` |
+| `ProcessSchedulerBadFifo.cfg` | `fifo` | `RecvW1`/`RecvAsk` pop without per-origin eligibility | `PerSenderFifo` |
+| `ProcessSchedulerBadMonitor.cfg` | `monitor` | `ExitW1` clears active monitor without enqueueing `Down` | `MonitorLinkDelivery` |
+| `ProcessSchedulerBadClose.cfg` | `close` | `CloseAsk` closes reply mailbox without detaching monitor | `CallerMailboxCleanup` |
+| `ProcessSchedulerBadWakeup.cfg` | `wakeup` | `ExitW1` leaves `send_wait` senders parked on dead worker | `NoLostWakeups` |
+| `ProcessSchedulerBadRestart.cfg` | `restart` | `SupHandleSignal` restarts past `MaxRestarts` | `RestartIntensityBounded` |
+
+Development failure retained: the initial draft did not bind `askGen` to the monitored worker
+generation, allowing a freshly restarted worker to send a reply on an earlier generation's open
+reply mailbox after `Down` had already been consumed. Modeling dual `Down` plus `Exit` signals and
+retired worker generations across `w1` and `w2` exhaustively checks 204,084 distinct states.

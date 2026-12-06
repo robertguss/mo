@@ -852,7 +852,7 @@ fn parse_core_ops(src: &str) -> BuildResult<(Vec<CoreOpEntry>, Vec<CoreOpFamily>
         });
     }
 
-    let family_specs: [(&str, &'static str); 22] = [
+    let family_specs: [(&str, &'static str); 23] = [
         ("#define MO_CORE_INT_OPS(X)", "CoreIntOp"),
         ("#define MO_CORE_BIG_OPS(X)", "CoreBigOp"),
         ("#define MO_CORE_BYTE_OPS(X)", "CoreByteOp"),
@@ -874,6 +874,7 @@ fn parse_core_ops(src: &str) -> BuildResult<(Vec<CoreOpEntry>, Vec<CoreOpFamily>
         ("#define MO_CORE_LIST_OPS(X)", "CoreListNullaryOp"),
         ("#define MO_CORE_MAP_OPS(X)", "CoreMapNullaryOp"),
         ("#define MO_CORE_SET_OPS(X)", "CoreSetOp"),
+        ("#define MO_CORE_PROCESS_OPS(X)", "CoreProcessOp"),
         ("#define MO_CORE_IO_OPS(X)", "CoreIoNullaryOp"),
     ];
 

@@ -754,6 +754,27 @@ def IoOp.unmodeled? : IoOp → Option String
   | .commandRunStdinRaw => some "Command operation is not modeled by mocore"
   | .commandSpawnStdinRaw => some "Command operation is not modeled by mocore"
   | .commandProcessWriteStdinRaw => some "Command operation is not modeled by mocore"
+  | .processesMaxChildren
+  | .processesDemonitor
+  | .processesLink
+  | .processesUnlink
+  | .processesStop
+  | .processesSelfId
+  | .processesAlive
+  | .processesSimulated
+  | .processesSpawn _
+  | .processesSpawnLinked _
+  | .processesOpenMailbox _
+  | .processesMonitor _
+  | .pidSend _
+  | .pidSendWait _
+  | .pidAlive _
+  | .pidId _
+  | .mailboxReceive _
+  | .mailboxReceiveSignal _
+  | .mailboxTrapExits _
+  | .mailboxLen _
+  | .mailboxClose _ => some "Process scheduling is not modeled by mocore"
   | .commandProcessCloseStdinRaw => some "Command operation is not modeled by mocore"
   | .clockMonotonic => some "Clock monotonic time is not modeled by mocore"
   | .filesInMemoryBytes | .filesStatRaw | .readFilesStatRaw

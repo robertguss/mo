@@ -6,6 +6,7 @@ mod command;
 pub mod confine;
 mod fake_files;
 mod files_common;
+pub mod io_pool;
 mod network;
 #[cfg(unix)]
 mod real_files;
@@ -18,7 +19,15 @@ pub mod trace;
 pub mod trace_file;
 pub mod websocket;
 mod worker;
-pub use worker::{WorkerCapability, WorkerHost};
+pub use clock_random::{
+    ClockSleepKind, clock_advance_fake, clock_advance_fake_to, clock_fake_cell, clock_fake_now,
+    clock_sleep_validate,
+};
+pub use io_pool::{
+    BlockingIoDone, BlockingIoRequest, BlockingIoWork, IoPool, PendingBlockingIo,
+    finish_blocking_io, prepare_blocking_io,
+};
+pub use worker::{ProcessCapability, WorkerCapability, WorkerHost};
 
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
@@ -158,7 +167,7 @@ struct EnvState {
     map: Value,
 }
 
-struct FakeConsoleState {
+pub(crate) struct FakeConsoleState {
     input: io::Cursor<Vec<u8>>,
     line_ends: Option<VecDeque<u64>>,
     written: Option<Vec<u8>>,
@@ -216,7 +225,7 @@ impl FakeConsoleState {
 
 enum ConsoleState {
     Real,
-    Fake(RefCell<FakeConsoleState>),
+    Fake(Rc<RefCell<FakeConsoleState>>),
 }
 
 pub(crate) enum FolderCap {
@@ -286,11 +295,9 @@ pub struct HostContext {
     read_only_sandbox: bool,
     started: bool,
     trace_mode: Option<TraceMode>,
-    task_parallel: bool,
-    task_inline: bool,
     task_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
-    task_input: Option<std::sync::Arc<std::sync::Mutex<BufReader<io::Stdin>>>>,
     chaos: Option<chaos::ChaosController>,
+    fake_clocks: Vec<Rc<std::cell::Cell<i64>>>,
 }
 
 impl HostContext {
@@ -323,30 +330,9 @@ impl HostContext {
             started: false,
             trace_mode: None,
             chaos: None,
-            task_parallel: false,
-            task_inline: false,
             task_cancel: None,
-            task_input: None,
+            fake_clocks: Vec::new(),
         }
-    }
-
-    pub fn enable_parallel_tasks(&mut self) {
-        self.task_parallel = true;
-        self.task_input = Some(std::sync::Arc::new(std::sync::Mutex::new(BufReader::new(
-            io::stdin(),
-        ))));
-    }
-
-    pub fn set_inline_tasks(&mut self, inline: bool) -> bool {
-        std::mem::replace(&mut self.task_inline, inline)
-    }
-
-    pub fn tasks_are_inline(&self) -> bool {
-        self.task_inline
-    }
-
-    pub fn parallel_tasks_enabled(&self) -> bool {
-        self.task_parallel && self.trace_player().is_none()
     }
 
     #[cfg(unix)]
@@ -426,10 +412,8 @@ impl HostContext {
             started: false,
             trace_mode: None,
             chaos: None,
-            task_parallel: false,
-            task_inline: false,
             task_cancel: None,
-            task_input: None,
+            fake_clocks: Vec::new(),
         }
     }
 
@@ -474,6 +458,33 @@ impl HostContext {
 
     pub fn set_chaos(&mut self, controller: chaos::ChaosController) {
         self.chaos = Some(controller);
+    }
+
+    pub fn register_fake_clock(&mut self, cap: &Value) {
+        if let Some(cell) = clock_random::clock_fake_cell(cap) {
+            let ptr = Rc::as_ptr(&cell);
+            if !self.fake_clocks.iter().any(|c| Rc::as_ptr(c) == ptr) {
+                self.fake_clocks.push(cell);
+            }
+        }
+    }
+
+    pub fn advance_fake_clocks(&self, delta_us: u64) {
+        if delta_us == 0 {
+            return;
+        }
+        for cell in &self.fake_clocks {
+            let next = (i128::from(cell.get()) + i128::from(delta_us)).clamp(
+                i128::from(mo_def::limits::MO_TIME_MIN_US),
+                i128::from(mo_def::limits::MO_TIME_MAX_US),
+            ) as i64;
+            cell.set(next);
+        }
+    }
+
+    #[must_use]
+    pub fn has_trace_mode(&self) -> bool {
+        self.trace_mode.is_some()
     }
 
     #[must_use]
@@ -535,30 +546,7 @@ impl HostContext {
     }
 
     fn use_console_input<T>(&mut self, read: impl FnOnce(&mut dyn BufRead) -> T) -> T {
-        use std::sync::TryLockError;
-        let Some(shared) = &self.task_input else {
-            return read(&mut self.input);
-        };
-        if let Some(cancel) = &self.task_cancel {
-            loop {
-                match shared.try_lock() {
-                    Ok(lock) => return read(&mut worker::WorkerInput::new(lock, cancel)),
-                    Err(TryLockError::Poisoned(poisoned)) => {
-                        return read(&mut worker::WorkerInput::new(poisoned.into_inner(), cancel));
-                    }
-                    Err(TryLockError::WouldBlock) => {
-                        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                            return read(&mut io::empty());
-                        }
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                }
-            }
-        }
-        let mut lock = shared
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        read(&mut *lock)
+        read(&mut self.input)
     }
 
     #[cfg(unix)]
@@ -677,7 +665,8 @@ impl HostContext {
                 Ok(heap.alloc_capability(Capability::Env, ty, Rc::new(EnvState { map }))?)
             }
             FakeCapInit::Console { input } => {
-                let state = ConsoleState::Fake(RefCell::new(FakeConsoleState::from_lines(input)));
+                let state =
+                    ConsoleState::Fake(Rc::new(RefCell::new(FakeConsoleState::from_lines(input))));
                 Ok(heap.alloc_capability(Capability::Console, ty, Rc::new(state))?)
             }
             FakeCapInit::Files { files, folders } => fake_files::files_in_memory_with_folders(
@@ -694,7 +683,11 @@ impl HostContext {
                 &files,
                 &folders,
             ),
-            FakeCapInit::Clock { time_us } => clock_random::make_fixed_clock(heap, ty, time_us),
+            FakeCapInit::Clock { time_us } => {
+                let val = clock_random::make_fixed_clock(heap, ty, time_us)?;
+                self.register_fake_clock(&val);
+                Ok(val)
+            }
             FakeCapInit::Random { seed } => clock_random::make_seeded_random(heap, ty, seed),
             FakeCapInit::SecureRandom { seed } => {
                 clock_random::make_seeded_secure_random(heap, ty, seed)
@@ -851,6 +844,29 @@ impl HostContext {
             }
         }
         match op {
+            HostOpId::ProcessesSpawn
+            | HostOpId::ProcessesSpawnLinked
+            | HostOpId::ProcessesOpenMailbox
+            | HostOpId::ProcessesMaxChildren
+            | HostOpId::ProcessesMonitor
+            | HostOpId::ProcessesDemonitor
+            | HostOpId::ProcessesLink
+            | HostOpId::ProcessesUnlink
+            | HostOpId::ProcessesStop
+            | HostOpId::ProcessesSelfId
+            | HostOpId::ProcessesAlive
+            | HostOpId::ProcessesSimulated
+            | HostOpId::PidSend
+            | HostOpId::PidSendWait
+            | HostOpId::PidAlive
+            | HostOpId::PidId
+            | HostOpId::MailboxReceive
+            | HostOpId::MailboxReceiveSignal
+            | HostOpId::MailboxTrapExits
+            | HostOpId::MailboxLen
+            | HostOpId::MailboxClose => Err(HostError::Internal {
+                reason: "process operation requires the VM scheduler",
+            }),
             HostOpId::ArgsList => {
                 let state = downcast_cap::<ArgsState>(&args[0], "Args capability");
                 Ok(state.list.clone())
@@ -1025,12 +1041,14 @@ impl HostContext {
                     }
                     _ => unreachable!("unexpected Console constructor"),
                 };
-                let state = ConsoleState::Fake(RefCell::new(fake));
+                let state = ConsoleState::Fake(Rc::new(RefCell::new(fake)));
                 Ok(heap.alloc_capability(Capability::Console, result_ty, Rc::new(state))?)
             }
 
             HostOpId::ClockFixed => {
-                clock_random::make_fixed_clock(heap, result_ty, args[0].as_time())
+                let val = clock_random::make_fixed_clock(heap, result_ty, args[0].as_time())?;
+                self.register_fake_clock(&val);
+                Ok(val)
             }
             HostOpId::ClockMonotonic => clock_random::clock_monotonic(&args[0]),
             HostOpId::ClockNow => clock_random::clock_now(&args[0]),
@@ -1119,13 +1137,17 @@ impl HostContext {
                 };
                 Ok(heap.alloc_capability(Capability::Sqlite, result_ty, Rc::new(wrapped))?)
             }
-            HostOpId::ClockWithJitter => clock_random::make_jitter_clock(
-                heap,
-                result_ty,
-                &args[0],
-                args[1].as_int(),
-                args[2].as_duration(),
-            ),
+            HostOpId::ClockWithJitter => {
+                let val = clock_random::make_jitter_clock(
+                    heap,
+                    result_ty,
+                    &args[0],
+                    args[1].as_int(),
+                    args[2].as_duration(),
+                )?;
+                self.register_fake_clock(&val);
+                Ok(val)
+            }
             HostOpId::FilesReadText
             | HostOpId::FilesStatRaw
             | HostOpId::ReadfilesStatRaw
@@ -1199,7 +1221,7 @@ impl HostContext {
 
             HostOpId::NetworkFake => network::network_fake(heap, result_ty, args[0].clone()),
             HostOpId::NetworkFakeScripted => {
-                network::network_fake_scripted(heap, result_ty, &args[0])
+                network::network_fake_scripted(heap, types, result_ty, &args[0])
             }
             HostOpId::NetworkAuthorizeRelayRaw => {
                 let directive = args[1].as_text();

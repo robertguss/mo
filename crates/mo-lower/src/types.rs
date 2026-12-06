@@ -154,9 +154,8 @@ fn make_type(p: &mut Lowering<'_>, source_id: TypeId, args: &[TyId]) -> LowerRes
                 let full = applied_name(p, qual, args)?;
                 (Ty::Data(full.clone()), full)
             } else if source.name == "ApiTest.App" {
-                let parts = lower_api_app_parts(p)?.to_vec();
-                let full = applied_name(p, String::new(), &parts)?;
-                (Ty::Tuple(parts), full)
+                let name = p.copy_text(mo_def::API_TEST_APP)?;
+                (Ty::Data(name.clone()), name)
             } else {
                 let base_name = p.copy_text(&source.name)?;
                 let full = applied_name(p, base_name, args)?;
@@ -193,6 +192,18 @@ fn make_type(p: &mut Lowering<'_>, source_id: TypeId, args: &[TyId]) -> LowerRes
                     "SimulationError" => Ty::SimulationError,
                     "NetworkError" => Ty::NetworkError,
                     "Sqlite.Value" => Ty::SqliteValue,
+                    "Process.SendError" => Ty::SendError,
+                    "Process.ReceiveError" => Ty::ReceiveError,
+                    "Process.SpawnError" => Ty::SpawnError,
+                    "Process.ProcessError" => Ty::ProcessError,
+                    "Process.ExitReason" => Ty::ExitReason,
+                    "Process.SpawnOptions" => Ty::SpawnOptions,
+                    "Pid" => Ty::Pid(args[0]),
+                    "Mailbox" => Ty::Mailbox(args[0]),
+                    "Process.InboxItem" => Ty::InboxItem(args[0]),
+                    "Processes" => Ty::Cap(Cap::Processes),
+                    "MonitorRef" => Ty::Cap(Cap::MonitorRef),
+                    "ProcessId" => Ty::Cap(Cap::ProcessId),
                     "Sqlite.Rows" => Ty::SqliteRows,
                     "SqliteError" => Ty::SqliteError,
                     "Console" => Ty::Cap(Cap::Console),
@@ -306,7 +317,30 @@ fn make_type(p: &mut Lowering<'_>, source_id: TypeId, args: &[TyId]) -> LowerRes
     });
     p.core_types_by_name.insert(name.clone(), ty_id);
 
-    if is_data {
+    if name == mo_def::API_TEST_APP {
+        let mut fields = Vec::new();
+        for (method, ty) in mo_def::API_TEST_METHODS
+            .into_iter()
+            .zip(lower_api_app_parts(p)?)
+        {
+            fields.push(p.make_param(method.to_owned(), ty)?);
+        }
+        p.data_by_ty.insert(ty_id, p.data_instances.len());
+        p.data_instances.push(DataInstance {
+            source_ty: source_id,
+            owner: ModuleId(0),
+            subst: None,
+            name,
+            ctors: vec![CtorDecl {
+                name: "App".to_owned(),
+                fields,
+            }],
+            shape: ServiceShape {
+                is_struct: false,
+                unnamed: vec![false],
+            },
+        });
+    } else if is_data {
         let Some(owner) = source.module else {
             return p.refuse(ErrorCode::LowerUnfinished, "nominal data missing module");
         };
@@ -855,6 +889,78 @@ pub(crate) fn lower_ctors(p: &mut Lowering<'_>, ty: TyId) -> LowerResult<Vec<Cto
                 ("Blob", vec![bytes]),
             ]
         }
+        Ty::SendError => vec![("Full", vec![]), ("Dead", vec![]), ("TooLarge", vec![])],
+        Ty::ReceiveError => vec![("TimedOut", vec![]), ("Closed", vec![])],
+        Ty::SpawnError => vec![
+            ("TooManyChildren", vec![]),
+            ("TooManyMailboxes", vec![]),
+            ("InvalidOptions", vec![]),
+            ("Shutdown", vec![]),
+        ],
+        Ty::ProcessError => vec![
+            ("TooManyMonitors", vec![]),
+            ("TooManyLinks", vec![]),
+            ("InvalidTimeout", vec![]),
+            ("NotAlive", vec![]),
+            ("NotOwner", vec![]),
+        ],
+        Ty::ExitReason => vec![
+            ("Normal", vec![]),
+            (
+                "Stopped",
+                vec![{
+                    let src = p.types_overlay.builtin("Text");
+                    lower_type(p, src, None)?
+                }],
+            ),
+            ("OutOfMemory", vec![]),
+            ("WorkLimit", vec![]),
+            ("Killed", vec![]),
+            ("SimulatedCrash", vec![]),
+        ],
+        Ty::InboxItem(msg) => vec![
+            ("Message", vec![msg]),
+            (
+                "Down",
+                vec![
+                    {
+                        let src = p.types_overlay.builtin("MonitorRef");
+                        lower_type(p, src, None)?
+                    },
+                    {
+                        let src = p.types_overlay.builtin("Process.ExitReason");
+                        lower_type(p, src, None)?
+                    },
+                ],
+            ),
+            (
+                "Exit",
+                vec![
+                    {
+                        let src = p.types_overlay.builtin("ProcessId");
+                        lower_type(p, src, None)?
+                    },
+                    {
+                        let src = p.types_overlay.builtin("Process.ExitReason");
+                        lower_type(p, src, None)?
+                    },
+                ],
+            ),
+        ],
+        Ty::SpawnOptions => vec![(
+            "SpawnOptions",
+            vec![
+                {
+                    let src = p.types_overlay.builtin("Int");
+                    lower_type(p, src, None)?
+                },
+                {
+                    let src = p.types_overlay.builtin("Int");
+                    lower_type(p, src, None)?
+                },
+            ],
+        )],
+        Ty::Pid(_) | Ty::Mailbox(_) => vec![],
         Ty::SqliteRows => {
             let text_src = p.types_overlay.builtin("Text");
             let val_src = p.types_overlay.builtin("Sqlite.Value");

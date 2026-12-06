@@ -1,9 +1,3 @@
-## Multi-source developer feed aggregator (`dev-pulse`): fetches Hacker News, Lobsters,
-## and GitHub trending feeds over HTTPS, canonicalizes and deduplicates cross-posted URLs
-## in SQLite, and queries ranked developer trends.
-##
-##   mo run tools/dev-pulse/main.mo fetch [--db PATH]
-##   mo run tools/dev-pulse/main.mo top [--db PATH] [--query WORD] [--limit N]
 module Main
 use Cli
 use Csv
@@ -25,7 +19,6 @@ struct HnHit
   num_comments: Option(Int)
 end
 
-## Custom Json decoder for HN Algolia hits, mapping camelCase "objectID" to snake_case object_id.
 fn from_json(value: Json) : Result(HnHit, Text)
   oid = try value.text_at("objectID").or_fail("expected string field objectID")
   title = try value.text_at("title").or_fail("expected string field title")
@@ -109,8 +102,6 @@ fn tracking_param?(param: Text) : Bool
   key.starts_with?("utm_") or key == "ref" or key == "fbclid" or key == "gclid"
 end
 
-## Normalizes a story URL by lowercasing scheme/host, stripping utm_*/ref tracking params,
-## and dropping trailing slashes so cross-posted URLs deduplicate reliably.
 fn canonical_url(raw: Text) : Text
   promise
     canonical_url(result) == result
@@ -154,7 +145,6 @@ fn normalize_scheme_rest(scheme: Text, rest: Text) : Text
   end
 end
 
-## Weighted multi-source trend score with a cross-source corroboration bonus.
 fn trend_score(points: Int, comments: Int, source_count: Int) : Int
   promise
     points >= 0 and comments >= 0 and source_count >= 1 implies result >= points
@@ -269,15 +259,18 @@ fn get_feed_text(net: Network, source: Text, url: Text) : Result(Text, PulseErro
   resp.text.or_fail(DecodeFailed(source: source, message: "body is not UTF-8"))
 end
 
-fn fetch_all(net: Network, db: Sqlite.Database) : Result(Int, PulseError)
+fn fetch_all(processes: Processes, net: Network, db: Sqlite.Database) : Result(Int, PulseError)
   try init_schema(db)
   scoped = net.allow_hosts(["hn.algolia.com:443", "lobste.rs:443", "api.github.com:443"])
 
-  feeds = Task.all([
-    fn() get_feed_text(scoped, "hn", hn_url) end,
-    fn() get_feed_text(scoped, "lobsters", lobsters_url) end,
-    fn() get_feed_text(scoped, "github", github_url) end
-  ])
+  feeds = Task.all(
+    processes,
+    [
+      fn() get_feed_text(scoped, "hn", hn_url) end,
+      fn() get_feed_text(scoped, "lobsters", lobsters_url) end,
+      fn() get_feed_text(scoped, "github", github_url) end
+    ]
+  )
   hn_body = try (feeds.get(0) or stop "missing HN result")
   hn_feed = try Json.decode[HnFeed](hn_body).map_error(
     fn(e) DecodeFailed(source: "hn", message: "#{e}") end
@@ -402,7 +395,7 @@ fn query_top(db: Sqlite.Database, keyword: Option(Text), limit: Int) : Result(
   Ok(trends.sort_by_desc(fn(t) t.total_score end).take(limit))
 end
 
-fn run_cli(args: Args, net: Network, sqlite: Sqlite, io: Console) : Int
+fn run_cli(args: Args, processes: Processes, net: Network, sqlite: Sqlite, io: Console) : Int
   cmd = case parse_cli(args.list)
     Ok(c): c
     Error(e):
@@ -420,7 +413,7 @@ fn run_cli(args: Args, net: Network, sqlite: Sqlite, io: Console) : Int
           io.error("sqlite error: #{e}")
           return 1
       end
-      case fetch_all(net, db)
+      case fetch_all(processes, net, db)
         Ok(count):
           io.print("ingested #{count} feed mentions")
           0
@@ -451,8 +444,8 @@ fn run_cli(args: Args, net: Network, sqlite: Sqlite, io: Console) : Int
   end
 end
 
-fn main(args: Args, net: Network, sqlite: Sqlite, io: Console) : Int
-  run_cli(args, net, sqlite, io)
+fn main(args: Args, processes: Processes, net: Network, sqlite: Sqlite, io: Console) : Int
+  run_cli(args, processes, net, sqlite, io)
 end
 
 test "cross-source URL canonicalization, deduplication, and ranked trend search"
@@ -493,14 +486,16 @@ test "cross-source URL canonicalization, deduplication, and ranked trend search"
       (gh_req, Http.reply(200, gh_json))
     ])
   )
+  processes = Processes.simulated(1)
   sqlite = Sqlite.in_memory()
   io_fetch = Console.fake()
-  assert run_cli(Args.of(["fetch", "--db", "pulse.db"]), net, sqlite, io_fetch) == 0
+  assert run_cli(Args.of(["fetch", "--db", "pulse.db"]), processes, net, sqlite, io_fetch) == 0
   assert io_fetch.printed == ["ingested 4 feed mentions"]
 
   io_top = Console.fake()
   assert run_cli(
     Args.of(["top", "--db", "pulse.db", "--limit", "5"]),
+    processes,
     Network.fake({}),
     sqlite,
     io_top
@@ -513,6 +508,7 @@ test "cross-source URL canonicalization, deduplication, and ranked trend search"
   io_q = Console.fake()
   assert run_cli(
     Args.of(["top", "--db", "pulse.db", "--query", "wal"]),
+    processes,
     Network.fake({}),
     sqlite,
     io_q
@@ -523,5 +519,5 @@ end
 
 test "empty CLI invocation exits 2"
   io = Console.fake()
-  assert run_cli(Args.of([]), Network.fake({}), Sqlite.in_memory(), io) == 2
+  assert run_cli(Args.of([]), Processes.simulated(2), Network.fake({}), Sqlite.in_memory(), io) == 2
 end

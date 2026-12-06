@@ -427,15 +427,15 @@ def structured_tasks(binary):
             'module Main\n'
             'use Task\n'
             'seed = 40 + 2\n'
-            'fn main(clock: Clock, console: Console) : Int\n'
-            '  (a, b) = Task.both(fn()\n'
+            'fn main(processes: Processes, clock: Clock, console: Console) : Int\n'
+            '  (a, b) = Task.both(processes, fn()\n'
             '    clock.sleep(400.milliseconds)\n'
             '    seed\n'
             '  end, fn()\n'
             '    clock.sleep(400.milliseconds)\n'
             '    seed + 1\n'
             '  end)\n'
-            '  winner = Task.race([fn()\n'
+            '  winner = Task.race(processes, [fn()\n'
             '    clock.sleep(3.seconds)\n'
             '    1\n'
             '  end, fn()\n'
@@ -462,8 +462,8 @@ def structured_tasks(binary):
         src.write_text(
             'module Main\n'
             'use Task\n'
-            'fn main(clock: Clock) : Int\n'
-            '  results = Task.all([fn()\n'
+            'fn main(processes: Processes, clock: Clock) : Int\n'
+            '  results = Task.all(processes, [fn()\n'
             '    clock.sleep(10.seconds)\n'
             '    5\n'
             '  end, fn()\n'
@@ -484,8 +484,8 @@ def structured_tasks(binary):
         src.write_text(
             'module Main\n'
             'use Task\n'
-            'fn main(clock: Clock) : Int\n'
-            '  results = Task.all([fn() allocate(clock) end, fn() allocate(clock) end])\n'
+            'fn main(processes: Processes, clock: Clock) : Int\n'
+            '  results = Task.all(processes, [fn() allocate(clock) end, fn() allocate(clock) end])\n'
             '  if results == [200000, 200000]: 0 else: 1\n'
             'end\n'
             'fn allocate(clock: Clock) : Int\n'
@@ -495,7 +495,7 @@ def structured_tasks(binary):
             'end\n',
         )
         run(binary, ["run", "--max-heap", "1048576", str(src)], 0)
-        limited = run(binary, ["run", "--max-heap", "300000", str(src)], 70)
+        limited = run(binary, ["run", "--max-heap", "150000", str(src)], 70)
         assert b"--max-heap" in limited.stderr, limited.stderr
 
         invalid = two / "main.mo"
@@ -507,8 +507,8 @@ def structured_tasks(binary):
                 'module Main\n'
                 'use Task\n'
                 f'{imports}'
-                f'fn read_one(handle: {capability}) : List(Int)\n'
-                '  Task.all([fn() borrow(handle) end])\n'
+                f'fn read_one(processes: Processes, handle: {capability}) : List(Int)\n'
+                '  Task.all(processes, [fn() borrow(handle) end])\n'
                 'end\n'
                 f'fn borrow(handle: {capability}) : Int\n'
                 '  1\n'
@@ -526,8 +526,8 @@ def structured_tasks(binary):
         source.write_text(
             'module Main\n'
             'use Task\n'
-            'fn main(net: Network) : Int\n'
-            '  values = Task.both(fn() one(net) end, fn() one(net) end)\n'
+            'fn main(processes: Processes, net: Network) : Int\n'
+            '  values = Task.both(processes, fn() one(net) end, fn() one(net) end)\n'
             '  if values == (13, 13): 0 else: 1\n'
             'end\n'
             'fn one(net: Network) : Int\n'

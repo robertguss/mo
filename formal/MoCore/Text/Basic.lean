@@ -6,7 +6,8 @@ def capTable : List (String × Cap) :=
   [("console", .console), ("files", .files), ("readFiles", .readFiles), ("clock", .clock),
    ("random", .random), ("args", .args), ("env", .env), ("network", .network),
    ("connection", .connection), ("sqlite", .sqlite), ("database", .database),
-   ("command", .command), ("secureRandom", .secureRandom), ("file", .file), ("process", .process)]
+   ("command", .command), ("secureRandom", .secureRandom), ("file", .file), ("process", .process),
+   ("processes", .processes), ("monitorRef", .monitorRef), ("processId", .processId)]
 
 def enumOut [BEq α] (table : List (String × α)) (v : α) : Sexp :=
   tag ((table.find? (fun (_, a) => a == v)).map Prod.fst |>.getD "invalid")
@@ -24,10 +25,14 @@ def tyAtoms : List (String × Ty) :=
    ("ordering", .ordering), ("fileError", .fileError), ("entry", .entry), ("entryKind", .entryKind),
    ("simulation", .simulation), ("simulationError", .simulationError),
    ("networkError", .networkError), ("sqliteValue", .sqliteValue), ("sqliteRows", .sqliteRows),
-   ("sqliteError", .sqliteError)]
+   ("sqliteError", .sqliteError),
+   ("sendError", .sendError), ("receiveError", .receiveError), ("spawnError", .spawnError), ("processError", .processError), ("exitReason", .exitReason), ("spawnOptions", .spawnOptions)]
 
 partial def tyOut : Ty → Sexp
   | .tuple ts => tag "tuple" [seq (ts.map tyOut)]
+  | .pid t => tag "pid" [tyOut t]
+  | .mailbox t => tag "mailbox" [tyOut t]
+  | .inboxItem t => tag "inboxItem" [tyOut t]
   | .list t => tag "list" [tyOut t]
   | .map k v => tag "map" [tyOut k, tyOut v]
   | .set t => tag "set" [tyOut t]
@@ -40,6 +45,9 @@ partial def tyOut : Ty → Sexp
 
 partial def tyIn : Sexp → Parse Ty
   | .node [.atom "tuple", ts] => return .tuple (← asList tyIn ts)
+  | .node [.atom "pid", t] => return .pid (← tyIn t)
+  | .node [.atom "mailbox", t] => return .mailbox (← tyIn t)
+  | .node [.atom "inboxItem", t] => return .inboxItem (← tyIn t)
   | .node [.atom "list", t] => return .list (← tyIn t)
   | .node [.atom "map", k, v] => return .map (← tyIn k) (← tyIn v)
   | .node [.atom "set", t] => return .set (← tyIn t)

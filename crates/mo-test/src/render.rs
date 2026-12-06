@@ -138,6 +138,8 @@ pub struct TestResult<'a> {
     pub microseconds: u64,
     pub promise: Option<&'a PromiseResultReport<'a>>,
     pub recovery: Option<&'a RecoveryReport<'a>>,
+    pub chaos_note: Option<&'a str>,
+    pub sim_note: Option<&'a str>,
 }
 
 #[must_use]
@@ -1132,6 +1134,27 @@ pub fn render_test_result(
         }
     } else if result.outcome == TestOutcome::Stopped {
         write_stopped_result(&mut w, sources, result, json);
+    }
+
+    if let Some(note) = result.chaos_note {
+        if json {
+            w.text(",\"chaos\":");
+            w.json_str(note);
+        } else {
+            w.text("  ");
+            w.safe_str(note);
+            w.text("\n");
+        }
+    }
+    if let Some(note) = result.sim_note {
+        if json {
+            w.text(",\"sim\":");
+            w.json_str(note);
+        } else {
+            w.text("  ");
+            w.safe_str(note);
+            w.text("\n");
+        }
     }
 
     if json {

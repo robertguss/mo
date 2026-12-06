@@ -2687,6 +2687,13 @@ fn default_fake_cap(p: &mut Lowering<'_>, cap_name: &str) -> LowerResult<ExprId>
                 vec![z],
             )
         }
+        "Processes" => {
+            let z = p.expr_int(0)?;
+            p.expr_prim(
+                Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ProcessesSimulated)),
+                vec![z],
+            )
+        }
         "Clock" => {
             p.charge_alloc(1, 40, 8)?;
             let digits = p.copy_text("1767225600000000")?;
@@ -3189,7 +3196,12 @@ pub(crate) fn lower_apitest_start(
     let openapi_body = p.expr_call(openapi_callee, Vec::new())?;
     let openapi_lam = alloc_named_closure(p, caller_name, Vec::new(), openapi_body)?;
 
-    let mut out = p.expr_tuple(vec![send_lam, job_lam, routes_lam, openapi_lam])?;
+    let app_ty = builtin_ty(p, "ApiTest.App")?;
+    let mut out = p.expr_con(
+        app_ty,
+        "App".to_owned(),
+        vec![send_lam, job_lam, routes_lam, openapi_lam],
+    )?;
     if has_start {
         let vars: Vec<String> = cap_bindings
             .iter()
@@ -3214,6 +3226,21 @@ pub(crate) fn lower_apitest_start(
     Ok(out)
 }
 
+pub(crate) fn app_method(p: &mut Lowering<'_>, expr: ExprId, slot: usize) -> LowerResult<ExprId> {
+    let names = (0..mo_def::API_TEST_METHODS.len())
+        .map(|_| p.fresh())
+        .collect::<LowerResult<Vec<_>>>()?;
+    let body = p.expr_var(names[slot].clone())?;
+    p.alloc_expr(Expr::Case {
+        expr,
+        arms: vec![Arm {
+            ctor: "App".to_owned(),
+            names,
+            body,
+        }],
+    })
+}
+
 pub(crate) fn lower_apitest_mcp_call(
     p: &mut Lowering<'_>,
     app_expr: ExprId,
@@ -3229,7 +3256,7 @@ pub(crate) fn lower_apitest_mcp_call(
     let init_res_var = p.fresh()?;
 
     let av = p.expr_var(app_var.clone())?;
-    let send_fn = p.expr_proj(av, 0)?;
+    let send_fn = app_method(p, av, 0)?;
 
     let pv1 = p.expr_var(path_var.clone())?;
     let init_req = api_call(p, "make_mcp_init_request", vec![pv1])?;

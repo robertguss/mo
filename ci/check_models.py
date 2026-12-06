@@ -24,6 +24,7 @@ def main():
     shutil.copyfile(ROOT / "models/Export.tla", out / "Export.tla")
     shutil.copyfile(ROOT / "models/Capture.tla", out / "Capture.tla")
     shutil.copyfile(ROOT / "models/Swap.tla", out / "Swap.tla")
+    shutil.copyfile(ROOT / "models/ProcessScheduler.tla", out / "ProcessScheduler.tla")
     for config, violation in [("Capture", None), ("CaptureBadPublish", "PairComplete"),
                               ("CaptureBadCount", "CountedOnce"),
                               ("CaptureBadRecovery", "RecoveryUntouched"),
@@ -37,8 +38,18 @@ def main():
                               ("SwapBadConservation", "MessageConservation"),
                               ("SwapBadCrossRecord", "NoCrossUpgradeRecord"), ("SwapDoor", None),
                               ("SwapBadVersion", "NoUnreviewedIntent"),
-                              ("SwapBadReview", "YesNamesCandidate")]:
-        module = next(m for m in ("Capture", "Export", "Swap") if config.startswith(m))
+                              ("SwapBadReview", "YesNamesCandidate"),
+                              ("ProcessScheduler", None),
+                              ("ProcessSchedulerBadBound", "MailboxBounds"),
+                              ("ProcessSchedulerBadFifo", "PerSenderFifo"),
+                              ("ProcessSchedulerBadMonitor", "MonitorLinkDelivery"),
+                              ("ProcessSchedulerBadClose", "CallerMailboxCleanup"),
+                              ("ProcessSchedulerBadWakeup", "NoLostWakeups"),
+                              ("ProcessSchedulerBadRestart", "RestartIntensityBounded")]:
+        module = next(
+            m for m in ("Capture", "Export", "Swap", "ProcessScheduler")
+            if config.startswith(m)
+        )
         shutil.copyfile(ROOT / "models" / (config + ".cfg"), out / (config + ".cfg"))
         command = ["java", "-XX:+UseParallelGC", "-Xmx512m", "-cp", str(jar.resolve()),
                    "tlc2.TLC", "-workers", "1", "-seed", "1", "-metadir", str(out / config),

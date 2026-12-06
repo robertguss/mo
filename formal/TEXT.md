@@ -10,6 +10,26 @@ transport (`Outcome`, including closures), and observable reports (`Report`,
 the protocol `mocore` writes). The latter uses reference 9.2's structural
 value spelling inside a string. C differential tests compare **reports**.
 
+## Private API test handles
+
+Lowering represents `ApiTest.App` as the private nominal data type `%ApiTest.App`.
+Its sole constructor `App` holds the send, run_job, routes and openapi_json
+callbacks in that order. The existing data and case forms carry the identity
+through Core. Bytecode verification confines method references to local calls.
+
+## Process types and operations
+
+The cap table includes `processes`, `monitorRef` and `processId`. The types
+`(pid T)`, `(mailbox T)` and `(inboxItem T)` carry the message type.
+The remaining process types are `(sendError)`, `(receiveError)`, `(spawnError)`,
+`(processError)`, `(exitReason)` and `(spawnOptions)`.
+
+The process operations use the `io` form. Operations whose signature mentions
+a message type take that type as their sole Core annotation, for example
+`(io (pidSend (int)))`. The others are nullary, for example
+`(io (processesSelfId))`. See `IoOp.sig` in [Syntax.lean](MoCore/Syntax.lean).
+Lean checks and exchanges these programs. Its evaluator does not model scheduling.
+
 ## Changes from 0.10
 
 Version 0.13 removes the `dotU16BeBiased` and `dotU8Biased` Bytes operations.

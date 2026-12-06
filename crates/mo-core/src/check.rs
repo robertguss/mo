@@ -51,6 +51,15 @@ enum TyTag {
     NetworkError,
     SqliteValue,
     SqliteRows,
+    SendError,
+    ReceiveError,
+    SpawnError,
+    ProcessError,
+    ExitReason,
+    SpawnOptions,
+    Pid,
+    Mailbox,
+    InboxItem,
     SqliteError,
 }
 
@@ -88,6 +97,15 @@ impl TyTag {
             Self::NetworkError => "NetworkError",
             Self::SqliteValue => "Sqlite.Value",
             Self::SqliteRows => "Sqlite.Rows",
+            Self::SendError => "Process.SendError",
+            Self::ReceiveError => "Process.ReceiveError",
+            Self::SpawnError => "Process.SpawnError",
+            Self::ProcessError => "Process.ProcessError",
+            Self::ExitReason => "Process.ExitReason",
+            Self::SpawnOptions => "Process.SpawnOptions",
+            Self::Pid => "Pid",
+            Self::Mailbox => "Mailbox",
+            Self::InboxItem => "Process.InboxItem",
             Self::SqliteError => "SqliteError",
         }
     }
@@ -515,6 +533,48 @@ impl<'a> Checker<'a> {
                             let id = self.cap_ty(*cap);
                             self.annotation_cache[ty_id.0 as usize] = Some(id);
                             results.push(id);
+                        }
+                        Ty::SendError => {
+                            let id = self.scalar(TyTag::SendError);
+                            self.annotation_cache[ty_id.0 as usize] = Some(id);
+                            results.push(id);
+                        }
+                        Ty::ReceiveError => {
+                            let id = self.scalar(TyTag::ReceiveError);
+                            self.annotation_cache[ty_id.0 as usize] = Some(id);
+                            results.push(id);
+                        }
+                        Ty::SpawnError => {
+                            let id = self.scalar(TyTag::SpawnError);
+                            self.annotation_cache[ty_id.0 as usize] = Some(id);
+                            results.push(id);
+                        }
+                        Ty::ProcessError => {
+                            let id = self.scalar(TyTag::ProcessError);
+                            self.annotation_cache[ty_id.0 as usize] = Some(id);
+                            results.push(id);
+                        }
+                        Ty::ExitReason => {
+                            let id = self.scalar(TyTag::ExitReason);
+                            self.annotation_cache[ty_id.0 as usize] = Some(id);
+                            results.push(id);
+                        }
+                        Ty::SpawnOptions => {
+                            let id = self.scalar(TyTag::SpawnOptions);
+                            self.annotation_cache[ty_id.0 as usize] = Some(id);
+                            results.push(id);
+                        }
+                        Ty::Pid(elem) => {
+                            stack.push(Task::BuildUnary(ty_id, TyTag::Pid));
+                            stack.push(Task::Enter(*elem, depth + 1));
+                        }
+                        Ty::Mailbox(elem) => {
+                            stack.push(Task::BuildUnary(ty_id, TyTag::Mailbox));
+                            stack.push(Task::Enter(*elem, depth + 1));
+                        }
+                        Ty::InboxItem(elem) => {
+                            stack.push(Task::BuildUnary(ty_id, TyTag::InboxItem));
+                            stack.push(Task::Enter(*elem, depth + 1));
                         }
                         Ty::List(elem) => {
                             stack.push(Task::BuildUnary(ty_id, TyTag::List));
@@ -1421,12 +1481,12 @@ impl<'a> Checker<'a> {
                 let t = self.annotation(*ty)?;
                 self.sig1(s_text, t)
             }
-            Prim::Io(op) => self.io_sig(*op),
+            Prim::Io(op) => self.io_sig(*op)?,
         };
         Some(sig)
     }
 
-    fn io_sig(&mut self, op: IoOp) -> Signature {
+    fn io_sig(&mut self, op: IoOp) -> Option<Signature> {
         let s_int = self.scalar(TyTag::Int);
         let s_bool = self.scalar(TyTag::Bool);
         let s_text = self.scalar(TyTag::Text);
@@ -1446,6 +1506,66 @@ impl<'a> Checker<'a> {
 
         let mut spec = false;
         let mut s = match op {
+            IoOp::Process(op, ty) => {
+                use mo_def::core_ops::CoreProcessOp as Op;
+                let msg = self.annotation(ty)?;
+                let pid = self.unary(TyTag::Pid, msg);
+                let inbox = self.unary(TyTag::Mailbox, msg);
+                let processes = self.cap_ty(Cap::Processes);
+                match op {
+                    Op::ProcessesSpawn | Op::ProcessesSpawnLinked => {
+                        let opts = self.scalar(TyTag::SpawnOptions);
+                        let worker = self.binary(TyTag::Fn, inbox, s_unit);
+                        let err = self.scalar(TyTag::SpawnError);
+                        let ret = self.binary(TyTag::Result, pid, err);
+                        self.sig3(ret, processes, opts, worker)
+                    }
+                    Op::ProcessesOpenMailbox => {
+                        let pair = self.binary(TyTag::Tuple, pid, inbox);
+                        let err = self.scalar(TyTag::SpawnError);
+                        let ret = self.binary(TyTag::Result, pair, err);
+                        self.sig2(ret, processes, s_int)
+                    }
+                    Op::ProcessesMonitor => {
+                        let id = self.cap_ty(Cap::ProcessId);
+                        let monitor = self.cap_ty(Cap::MonitorRef);
+                        let err = self.scalar(TyTag::ProcessError);
+                        let ret = self.binary(TyTag::Result, monitor, err);
+                        self.sig3(ret, processes, inbox, id)
+                    }
+                    Op::PidSend | Op::PidSendWait => {
+                        let err = self.scalar(TyTag::SendError);
+                        let ret = self.binary(TyTag::Result, s_unit, err);
+                        if op == Op::PidSend {
+                            self.sig2(ret, pid, msg)
+                        } else {
+                            self.sig3(ret, pid, msg, s_dur)
+                        }
+                    }
+                    Op::PidAlive => self.sig1(s_bool, pid),
+                    Op::PidId => {
+                        let id = self.cap_ty(Cap::ProcessId);
+                        self.sig1(id, pid)
+                    }
+                    Op::MailboxReceive | Op::MailboxReceiveSignal => {
+                        let item = if op == Op::MailboxReceive {
+                            msg
+                        } else {
+                            self.unary(TyTag::InboxItem, msg)
+                        };
+                        let err = self.scalar(TyTag::ReceiveError);
+                        let ret = self.binary(TyTag::Result, item, err);
+                        self.sig2(ret, inbox, s_dur)
+                    }
+                    Op::MailboxTrapExits => {
+                        let err = self.scalar(TyTag::ProcessError);
+                        let ret = self.binary(TyTag::Result, s_unit, err);
+                        self.sig2(ret, inbox, s_bool)
+                    }
+                    Op::MailboxLen => self.sig1(s_int, inbox),
+                    Op::MailboxClose => self.sig1(s_unit, inbox),
+                }
+            }
             IoOp::ReadText { ro } => {
                 let fc = files_cap(self, ro);
                 let res = self.binary(TyTag::Result, s_text, s_ferr);
@@ -1477,6 +1597,51 @@ impl<'a> Checker<'a> {
                 self.sig2(fc, fc, s_text)
             }
             IoOp::Nullary(nop) => match nop {
+                CoreIoNullaryOp::ProcessesMaxChildren => {
+                    let p = self.cap_ty(Cap::Processes);
+                    let err = self.scalar(TyTag::SpawnError);
+                    let ret = self.binary(TyTag::Result, p, err);
+                    self.sig2(ret, p, s_int)
+                }
+                CoreIoNullaryOp::ProcessesDemonitor => {
+                    let p = self.cap_ty(Cap::Processes);
+                    let m = self.cap_ty(Cap::MonitorRef);
+                    self.sig2(s_unit, p, m)
+                }
+                CoreIoNullaryOp::ProcessesLink | CoreIoNullaryOp::ProcessesStop => {
+                    let p = self.cap_ty(Cap::Processes);
+                    let id = self.cap_ty(Cap::ProcessId);
+                    let err = self.scalar(TyTag::ProcessError);
+                    let ret = self.binary(TyTag::Result, s_unit, err);
+                    if nop == CoreIoNullaryOp::ProcessesLink {
+                        self.sig2(ret, p, id)
+                    } else {
+                        self.sig3(ret, p, id, s_dur)
+                    }
+                }
+                CoreIoNullaryOp::ProcessesUnlink | CoreIoNullaryOp::ProcessesAlive => {
+                    let p = self.cap_ty(Cap::Processes);
+                    let id = self.cap_ty(Cap::ProcessId);
+                    self.sig2(
+                        if nop == CoreIoNullaryOp::ProcessesAlive {
+                            s_bool
+                        } else {
+                            s_unit
+                        },
+                        p,
+                        id,
+                    )
+                }
+                CoreIoNullaryOp::ProcessesSelfId => {
+                    let p = self.cap_ty(Cap::Processes);
+                    let id = self.cap_ty(Cap::ProcessId);
+                    self.sig1(id, p)
+                }
+                CoreIoNullaryOp::ProcessesSimulated => {
+                    spec = true;
+                    let p = self.cap_ty(Cap::Processes);
+                    self.sig1(p, s_int)
+                }
                 CoreIoNullaryOp::ArgsList => {
                     let lt = self.unary(TyTag::List, s_text);
                     let c = self.cap_ty(Cap::Args);
@@ -1985,7 +2150,7 @@ impl<'a> Checker<'a> {
             },
         };
         s.spec = spec;
-        s
+        Some(s)
     }
 
     fn constructors(&mut self, ty_id: InternTyId) -> Option<usize> {
@@ -2142,6 +2307,114 @@ impl<'a> Checker<'a> {
                     },
                 ])
             }
+            TyTag::SendError => Some(vec![
+                CtorInfo {
+                    name: "Full",
+                    fields: vec![],
+                },
+                CtorInfo {
+                    name: "Dead",
+                    fields: vec![],
+                },
+                CtorInfo {
+                    name: "TooLarge",
+                    fields: vec![],
+                },
+            ]),
+            TyTag::ReceiveError => Some(vec![
+                CtorInfo {
+                    name: "TimedOut",
+                    fields: vec![],
+                },
+                CtorInfo {
+                    name: "Closed",
+                    fields: vec![],
+                },
+            ]),
+            TyTag::SpawnError => Some(vec![
+                CtorInfo {
+                    name: "TooManyChildren",
+                    fields: vec![],
+                },
+                CtorInfo {
+                    name: "TooManyMailboxes",
+                    fields: vec![],
+                },
+                CtorInfo {
+                    name: "InvalidOptions",
+                    fields: vec![],
+                },
+                CtorInfo {
+                    name: "Shutdown",
+                    fields: vec![],
+                },
+            ]),
+            TyTag::ProcessError => Some(vec![
+                CtorInfo {
+                    name: "TooManyMonitors",
+                    fields: vec![],
+                },
+                CtorInfo {
+                    name: "TooManyLinks",
+                    fields: vec![],
+                },
+                CtorInfo {
+                    name: "InvalidTimeout",
+                    fields: vec![],
+                },
+                CtorInfo {
+                    name: "NotAlive",
+                    fields: vec![],
+                },
+                CtorInfo {
+                    name: "NotOwner",
+                    fields: vec![],
+                },
+            ]),
+            TyTag::ExitReason => Some(vec![
+                CtorInfo {
+                    name: "Normal",
+                    fields: vec![],
+                },
+                CtorInfo {
+                    name: "Stopped",
+                    fields: vec![self.scalar(TyTag::Text)],
+                },
+                CtorInfo {
+                    name: "OutOfMemory",
+                    fields: vec![],
+                },
+                CtorInfo {
+                    name: "WorkLimit",
+                    fields: vec![],
+                },
+                CtorInfo {
+                    name: "Killed",
+                    fields: vec![],
+                },
+                CtorInfo {
+                    name: "SimulatedCrash",
+                    fields: vec![],
+                },
+            ]),
+            TyTag::InboxItem => Some(vec![
+                CtorInfo {
+                    name: "Message",
+                    fields: vec![parts[0]],
+                },
+                CtorInfo {
+                    name: "Down",
+                    fields: vec![self.cap_ty(Cap::MonitorRef), self.scalar(TyTag::ExitReason)],
+                },
+                CtorInfo {
+                    name: "Exit",
+                    fields: vec![self.cap_ty(Cap::ProcessId), self.scalar(TyTag::ExitReason)],
+                },
+            ]),
+            TyTag::SpawnOptions => Some(vec![CtorInfo {
+                name: "SpawnOptions",
+                fields: vec![self.scalar(TyTag::Int), self.scalar(TyTag::Int)],
+            }]),
             TyTag::SqliteRows => {
                 let s_text = self.scalar(TyTag::Text);
                 let s_sval = self.scalar(TyTag::SqliteValue);

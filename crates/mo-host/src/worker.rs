@@ -1,9 +1,9 @@
-use std::io::{self, BufRead, BufReader};
+use std::cell::RefCell;
 #[cfg(unix)]
 use std::os::fd::{AsFd, OwnedFd};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use mo_bytecode::Capability;
@@ -11,73 +11,18 @@ use mo_bytecode::types::TypeTable;
 use mo_heap::{Heap, Value};
 
 use super::{
-    ArgsState, ConsoleState, EnvState, HandleCounter, HostContext, HostError, clock_random, network,
+    ArgsState, ConsoleState, EnvState, FakeConsoleState, HandleCounter, HostContext, HostError,
+    clock_random, command, fake_files, network, sqlite,
 };
-
-pub(crate) struct WorkerInput<'a> {
-    reader: std::sync::MutexGuard<'a, BufReader<io::Stdin>>,
-    cancel: &'a AtomicBool,
-}
-
-impl<'a> WorkerInput<'a> {
-    pub(crate) fn new(
-        reader: std::sync::MutexGuard<'a, BufReader<io::Stdin>>,
-        cancel: &'a AtomicBool,
-    ) -> Self {
-        Self { reader, cancel }
-    }
-}
-
-impl BufRead for WorkerInput<'_> {
-    fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        #[cfg(unix)]
-        if self.reader.buffer().is_empty() {
-            use rustix::event::{PollFd, PollFlags, Timespec, poll};
-            let interval = Timespec {
-                tv_sec: 0,
-                tv_nsec: 20_000_000,
-            };
-            while !self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                let mut fds = [PollFd::new(
-                    self.reader.get_ref(),
-                    PollFlags::IN | PollFlags::HUP,
-                )];
-                match poll(&mut fds, Some(&interval)) {
-                    Ok(0) | Err(rustix::io::Errno::INTR) => {}
-                    Ok(_) => return self.reader.fill_buf(),
-                    Err(error) => return Err(error.into()),
-                }
-            }
-            return Ok(&[]);
-        }
-        if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            return Ok(&[]);
-        }
-        self.reader.fill_buf()
-    }
-
-    fn consume(&mut self, count: usize) {
-        self.reader.consume(count);
-    }
-}
-
-impl io::Read for WorkerInput<'_> {
-    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        let buffered = self.fill_buf()?;
-        let count = bytes.len().min(buffered.len());
-        bytes[..count].copy_from_slice(&buffered[..count]);
-        self.consume(count);
-        Ok(count)
-    }
-}
 
 pub struct WorkerHost {
     #[cfg(unix)]
     root: Option<OwnedFd>,
     #[cfg(unix)]
     state: Option<OwnedFd>,
+    #[cfg(unix)]
+    force_fallback: bool,
     allowed_hosts: Option<Vec<network::TargetRule>>,
-    input: Option<Arc<Mutex<BufReader<io::Stdin>>>>,
     read_only: bool,
     terminal_input: bool,
     folders: Arc<HandleCounter>,
@@ -97,6 +42,8 @@ enum Seed {
     #[cfg(unix)]
     Folder(Capability, OwnedFd),
     #[cfg(unix)]
+    OpenFile(super::real_files::WorkerOpenFile),
+    #[cfg(unix)]
     Sqlite(OwnedFd),
     #[cfg(unix)]
     Command(super::command::WorkerCommand),
@@ -105,6 +52,28 @@ enum Seed {
 pub struct WorkerCapability {
     ty: u32,
     seed: Seed,
+}
+
+enum ProcessCapSeed {
+    Real(WorkerCapability),
+    Replay(Capability, u64),
+    Chaos {
+        kind: Capability,
+        inner: Box<ProcessCapability>,
+        state: Rc<RefCell<super::chaos::ChaosRngState>>,
+    },
+    FakeConsole(Rc<RefCell<FakeConsoleState>>),
+    FakeClock(clock_random::SharedFakeClock),
+    FakeSecureRandom(clock_random::SharedFakeSecureRandom),
+    FakeFolder(fake_files::SharedFakeFolder),
+    FakeNetwork(network::SharedFakeNetwork),
+    FakeSqlite(sqlite::SharedFakeSqlite),
+    FakeCommand(command::FakeCommandCap),
+}
+
+pub struct ProcessCapability {
+    ty: u32,
+    seed: ProcessCapSeed,
 }
 
 impl HostContext {
@@ -119,8 +88,9 @@ impl HostContext {
             root: duplicate(&self.root_fd)?,
             #[cfg(unix)]
             state: duplicate(&self.state_fd)?,
+            #[cfg(unix)]
+            force_fallback: self.resolver.force_fallback,
             allowed_hosts: self.allowed_hosts.clone(),
-            input: self.task_input.clone(),
             read_only: self.read_only_sandbox,
             terminal_input: self.terminal_input,
             folders: Arc::clone(&self.open_folders),
@@ -176,6 +146,8 @@ impl HostContext {
                 )
             }
             #[cfg(unix)]
+            Capability::File => Seed::OpenFile(super::real_files::fork_open_file(value)?),
+            #[cfg(unix)]
             Capability::Sqlite => Seed::Sqlite(super::sqlite::worker_root(value)?),
             #[cfg(unix)]
             Capability::Command => Seed::Command(super::command::worker_seed(value)?),
@@ -185,6 +157,110 @@ impl HostContext {
             ty: cap.type_idx,
             seed,
         })
+    }
+
+    pub fn fork_process_capability(&mut self, value: &Value) -> Option<ProcessCapability> {
+        let cap = value.as_capability();
+        if let Some(replay) = cap.inner.downcast_ref::<super::ReplayHandleCap>() {
+            return Some(ProcessCapability {
+                ty: cap.type_idx,
+                seed: ProcessCapSeed::Replay(cap.kind, replay.id),
+            });
+        }
+        if let Some(wrapped) = cap.inner.downcast_ref::<super::chaos::ChaosCap>() {
+            let inner = Box::new(self.fork_process_capability(&wrapped.inner)?);
+            return Some(ProcessCapability {
+                ty: cap.type_idx,
+                seed: ProcessCapSeed::Chaos {
+                    kind: cap.kind,
+                    inner,
+                    state: Rc::clone(&wrapped.state),
+                },
+            });
+        }
+        if cap.kind != Capability::File
+            && let Some(real) = self.fork_worker_capability(value)
+        {
+            return Some(ProcessCapability {
+                ty: cap.type_idx,
+                seed: ProcessCapSeed::Real(real),
+            });
+        }
+        let seed = match cap.kind {
+            Capability::Console => {
+                let ConsoleState::Fake(fake) = cap.inner.downcast_ref::<ConsoleState>()? else {
+                    return None;
+                };
+                ProcessCapSeed::FakeConsole(Rc::clone(fake))
+            }
+            Capability::Clock => ProcessCapSeed::FakeClock(clock_random::fork_fake_clock(value)?),
+            Capability::SecureRandom => {
+                ProcessCapSeed::FakeSecureRandom(clock_random::fork_fake_secure_random(value)?)
+            }
+            Capability::Files | Capability::ReadFiles => {
+                ProcessCapSeed::FakeFolder(fake_files::fork_fake_folder(value)?)
+            }
+            Capability::Network => ProcessCapSeed::FakeNetwork(network::fork_fake_network(value)?),
+            Capability::Sqlite => ProcessCapSeed::FakeSqlite(sqlite::fork_fake_sqlite(value)?),
+            Capability::Command => ProcessCapSeed::FakeCommand(command::fork_fake_command(value)?),
+            _ => return None,
+        };
+        Some(ProcessCapability {
+            ty: cap.type_idx,
+            seed,
+        })
+    }
+}
+
+impl ProcessCapability {
+    pub fn restore(
+        &self,
+        host: &mut HostContext,
+        heap: &Heap,
+        types: &TypeTable,
+    ) -> Result<Value, HostError> {
+        match &self.seed {
+            ProcessCapSeed::Real(real) => real.restore(host, heap, types),
+            ProcessCapSeed::Replay(kind, id) => Ok(heap.alloc_capability(
+                *kind,
+                self.ty,
+                Rc::new(super::ReplayHandleCap { id: *id }),
+            )?),
+            ProcessCapSeed::Chaos { kind, inner, state } => {
+                let restored = inner.restore(host, heap, types)?;
+                Ok(heap.alloc_capability(
+                    *kind,
+                    self.ty,
+                    Rc::new(super::chaos::ChaosCap {
+                        inner: restored,
+                        state: Rc::clone(state),
+                    }),
+                )?)
+            }
+            ProcessCapSeed::FakeConsole(fake) => Ok(heap.alloc_capability(
+                Capability::Console,
+                self.ty,
+                Rc::new(ConsoleState::Fake(Rc::clone(fake))),
+            )?),
+            ProcessCapSeed::FakeClock(shared) => {
+                clock_random::restore_fake_clock(heap, self.ty, shared)
+            }
+            ProcessCapSeed::FakeSecureRandom(shared) => {
+                clock_random::restore_fake_secure_random(heap, self.ty, shared)
+            }
+            ProcessCapSeed::FakeFolder(shared) => {
+                fake_files::restore_fake_folder(heap, self.ty, shared)
+            }
+            ProcessCapSeed::FakeNetwork(shared) => {
+                network::restore_fake_network(heap, self.ty, shared)
+            }
+            ProcessCapSeed::FakeSqlite(shared) => {
+                sqlite::restore_fake_sqlite(heap, self.ty, shared)
+            }
+            ProcessCapSeed::FakeCommand(shared) => {
+                command::restore_fake_command(heap, self.ty, shared)
+            }
+        }
     }
 }
 
@@ -203,6 +279,7 @@ impl WorkerHost {
             };
             host.root_fd = duplicate(&self.root)?;
             host.state_fd = duplicate(&self.state)?;
+            host.resolver.force_fallback = self.force_fallback;
         }
         host.allowed_hosts = self.allowed_hosts.clone();
         host.read_only_sandbox = self.read_only;
@@ -212,9 +289,7 @@ impl WorkerHost {
         host.open_connections = Arc::clone(&self.connections);
         host.open_databases = Arc::clone(&self.databases);
         host.open_processes = Arc::clone(&self.processes);
-        host.task_input = self.input.clone();
         host.task_cancel = Some(cancel);
-        host.task_inline = true;
         Ok(host)
     }
 }
@@ -268,6 +343,10 @@ impl WorkerCapability {
                 *kind,
                 self.ty,
             ),
+            #[cfg(unix)]
+            Seed::OpenFile(open_file) => {
+                super::real_files::restore_worker_open_file(heap, self.ty, open_file)
+            }
             #[cfg(unix)]
             Seed::Sqlite(fd) => {
                 super::sqlite::make_real_sqlite(heap, &host.open_folders, fd.as_fd(), self.ty)

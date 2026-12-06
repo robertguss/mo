@@ -195,6 +195,10 @@ impl Fakes {
                     | Capability::Database
                     | Capability::File
                     | Capability::Process
+                    | Capability::Pid
+                    | Capability::Mailbox
+                    | Capability::MonitorRef
+                    | Capability::ProcessId
             ) {
                 continue;
             }
@@ -258,7 +262,23 @@ impl FakeFactory<'_> {
             | Capability::Connection
             | Capability::Database
             | Capability::File
-            | Capability::Process => return Err(InputResult::Unsupported),
+            | Capability::Process
+            | Capability::Pid
+            | Capability::Mailbox
+            | Capability::MonitorRef
+            | Capability::ProcessId => return Err(InputResult::Unsupported),
+            Capability::Processes => {
+                if !contents.charge(remaining) {
+                    return Err(InputResult::Limit);
+                }
+                let seed = if request.kind == InputKind::Random {
+                    request.seed
+                } else {
+                    u64::from(request.boundary)
+                };
+                return mo_vm::make_simulated_processes_capability(heap, self.ty, seed)
+                    .map_err(|_| InputResult::NoMemory);
+            }
             Capability::Sqlite | Capability::Network | Capability::Command => {}
             Capability::Args => contents = list_contents(ARGUMENTS, request),
             Capability::Env => contents = env_contents(request),

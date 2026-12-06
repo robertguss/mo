@@ -60,6 +60,10 @@ impl HeapBudget {
         }
     }
 
+    pub fn same_budget(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     pub fn used(&self) -> usize {
         self.inner.used.load(Ordering::Relaxed)
     }
@@ -349,11 +353,47 @@ impl Drop for ChargedBytes {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ProcessPid {
+    pub mailbox_id: u64,
+    pub owner_pid: u64,
+    pub scheduler_id: u64,
+}
+
+pub struct MailboxHandle {
+    pub mailbox_id: u64,
+    pub owner_pid: u64,
+    pub scheduler_id: u64,
+    pub closed: Rc<Cell<bool>>,
+    pub on_drop: Rc<RefCell<Vec<u64>>>,
+}
+
+impl Drop for MailboxHandle {
+    fn drop(&mut self) {
+        if !self.closed.replace(true) {
+            self.on_drop.borrow_mut().push(self.mailbox_id);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct CapabilityObj {
     pub kind: Capability,
     pub type_idx: u32,
     pub inner: Rc<dyn Any>,
+}
+
+impl CapabilityObj {
+    fn identity(&self) -> u64 {
+        assert!(matches!(
+            self.kind,
+            Capability::MonitorRef | Capability::ProcessId
+        ));
+        match self.inner.downcast_ref::<u64>() {
+            Some(id) => *id,
+            None => unreachable!("process identity"),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1665,6 +1705,51 @@ mod tests {
     use crate::decimal::{DECIMAL_SCALE, decimal_div, decimal_mul};
     use crate::float::format_float;
     use crate::print::{format_decimal, format_duration, format_time};
+
+    #[test]
+    fn process_identities_compare_and_hash_across_allocations() {
+        let heap = Heap::new(4096);
+        for kind in [Capability::ProcessId, Capability::MonitorRef] {
+            let types = TypeTable::finish(
+                vec![mo_bytecode::TypeDef {
+                    kind: mo_bytecode::TypeKind::Capability,
+                    parameters: vec![],
+                    result: NO_INDEX,
+                    function: NO_INDEX,
+                    capability: Some(kind),
+                    name_idx: None,
+                    name: None,
+                    fields: vec![],
+                    cases: vec![],
+                    is_reference: true,
+                    has_fields: false,
+                }],
+                vec![],
+            )
+            .unwrap();
+            let alloc = |id: u64| heap.alloc_capability(kind, 0, Rc::new(id)).unwrap();
+            let (a, b, c) = (alloc(42), alloc(42), alloc(43));
+            assert!(crate::equal::value_equal(
+                &types,
+                heap.hash_key(),
+                0,
+                &a,
+                &b
+            ));
+            assert!(!crate::equal::value_equal(
+                &types,
+                heap.hash_key(),
+                0,
+                &a,
+                &c
+            ));
+            let hash = |v| crate::hash::value_hash(&types, heap.hash_key(), 0, v).unwrap();
+            assert_eq!(hash(&a), hash(&b));
+            if kind == Capability::ProcessId {
+                assert_eq!(crate::print::value_print(&types, 0, &a), "ProcessId(42)");
+            }
+        }
+    }
 
     #[test]
     fn unique_list_reverse_and_trim_need_no_extra_heap_space() {

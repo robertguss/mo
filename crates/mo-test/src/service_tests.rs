@@ -748,6 +748,8 @@ pub fn run_service_tests(
                             microseconds: start_instant.elapsed().as_micros() as u64,
                             promise: None,
                             recovery: Some(&report),
+                            chaos_note: None,
+                            sim_note: None,
                         };
                         let fail_prob = if replay_problem.is_some() {
                             Some("service promises could not run")
@@ -831,6 +833,8 @@ pub fn run_service_tests(
                         microseconds: start_instant.elapsed().as_micros() as u64,
                         promise: None,
                         recovery: Some(&report),
+                        chaos_note: None,
+                        sim_note: None,
                     };
                     written = decide(
                         i,

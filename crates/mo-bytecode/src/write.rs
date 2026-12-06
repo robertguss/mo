@@ -202,7 +202,13 @@ impl<'a> Writer<'a> {
                     let Some(cap) = t.capability else {
                         return Err(self.err_invalid("unknown capability"));
                     };
+                    if t.parameters.len() != usize::from(cap.has_message()) {
+                        return Err(self.err_invalid("invalid capability arity"));
+                    }
                     self.word(cap as u32)?;
+                    for &parameter in &t.parameters {
+                        self.word(parameter)?;
+                    }
                 }
             }
         }

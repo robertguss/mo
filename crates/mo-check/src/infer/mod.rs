@@ -393,7 +393,7 @@ pub(crate) struct Note {
     pub binding_name: Option<NameRef>,
     pub symbol: Option<SymRef>,
     pub field_index: Option<u32>,
-    pub builtin_case: Option<&'static str>,
+    pub builtin_case: Option<&'static crate::types::BuiltinCase>,
     pub never: bool,
     pub ty: TermId,
     pub next: Option<NoteId>,
@@ -420,7 +420,7 @@ pub(crate) struct InferValue {
     pub binding: Option<NameRef>,
     pub symbol: Option<SymRef>,
     pub field_index: Option<u32>,
-    pub builtin_case: Option<&'static str>,
+    pub builtin_case: Option<&'static crate::types::BuiltinCase>,
     pub graph: Option<EmittedId>,
     pub note: Option<NoteId>,
     pub bound: Option<NoteId>,
@@ -871,7 +871,7 @@ impl<'a> InferState<'a> {
             symbol: n.symbol,
             native: n
                 .builtin_case
-                .map(str::to_string)
+                .map(|case| case.name.to_string())
                 .or_else(|| n.graph.and_then(|g| self.emitted[g.index()].native.clone())),
             field: n.field_index,
             discarded: n.discarded,

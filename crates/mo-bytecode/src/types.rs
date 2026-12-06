@@ -188,7 +188,12 @@ pub fn compute_abilities(items: &[TypeDef]) -> Result<Vec<u8>, LoadError> {
     let mut queue: Vec<u32> = Vec::new();
 
     for (i, t) in items.iter().enumerate() {
-        let ab = initial_abilities(t.kind);
+        let ab = match t.capability {
+            Some(crate::Capability::MonitorRef | crate::Capability::ProcessId) => {
+                ABILITY_EQUAL | ABILITY_HASH
+            }
+            _ => initial_abilities(t.kind),
+        };
         abilities.push(ab);
         if ab != (ABILITY_EQUAL | ABILITY_HASH | ABILITY_ORDER) {
             queue.push(i as u32);

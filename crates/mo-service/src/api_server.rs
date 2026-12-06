@@ -2852,7 +2852,6 @@ fn run_vm_wire_dispatch(
         }
     };
     host.set_sqlite_pool(worker.sqlite_pool.clone());
-    host.enable_parallel_tasks();
     let recorder = mo_host::trace::TraceRecorder::new(
         mo_host::trace::TraceKind::ApiRequest,
         generation.entry_source.clone(),
@@ -3765,7 +3764,6 @@ fn run_job_with_payload(
         let mut host =
             HostContext::stdio_with_root(Vec::new(), worker_env_vars(pool), Some(&pool.data_dir))
                 .map_err(|_| defect("the data folder can't be opened"))?;
-        host.enable_parallel_tasks();
         host.set_sqlite_pool(worker.sqlite_pool.clone());
         let mut proc = Process::new(&worker.image, pool.limits, host);
         let (Ok(job), Ok(payload_val)) = (

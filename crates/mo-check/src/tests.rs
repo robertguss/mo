@@ -479,6 +479,11 @@ fn corpus_diagnostics_byte_for_byte() {
         ("e0076.mo", "e0076.diag", Phase::Bodies),
         ("e0077.mo", "e0077.diag", Phase::Bodies),
         ("e0078.mo", "e0078.diag", Phase::Bodies),
+        (
+            "e0091-process-message.mo",
+            "e0091-process-message.diag",
+            Phase::Program,
+        ),
         ("e0079.mo", "e0079.diag", Phase::Program),
         (
             "e0079-connection.mo",
@@ -658,7 +663,7 @@ fn corpus_diagnostics_byte_for_byte() {
             ));
         }
     }
-    assert_eq!(disk_diags.len(), 85, "expected 85 .diag snapshot files");
+    assert_eq!(disk_diags.len(), 86, "expected 86 .diag snapshot files");
     assert!(
         failures.is_empty(),
         "{} diagnostic snapshot failures:\n\n{}",
@@ -1678,6 +1683,16 @@ fn abilities_customizers_cycles_and_depth_limit() {
     }
     for cap in CAPABILITY_NAMES {
         let cap_ty = ctx.signatures.types.intern_builtin(cap);
+        if matches!(cap, "ProcessId" | "MonitorRef") {
+            assert!(ctx.prove_ability(cap_ty, SourceAbility::Equal).is_some());
+            assert!(ctx.prove_ability(cap_ty, SourceAbility::Hash).is_some());
+            assert_eq!(
+                ctx.prove_ability(cap_ty, SourceAbility::Text).is_some(),
+                cap == "ProcessId"
+            );
+            ctx.reset_cache();
+            continue;
+        }
         assert!(ctx.prove_ability(cap_ty, SourceAbility::Equal).is_none());
         assert_eq!(ctx.error.as_ref().unwrap().code, ErrorCode::AbilityMissing);
         ctx.reset_cache();
@@ -2809,4 +2824,276 @@ end
         assert!(actual.contains(message), "{invalid:?}: {actual}");
     }
     Ok(())
+}
+
+#[test]
+fn message_types_reject_nested_authority_but_allow_reply_handles() {
+    for (payload, valid) in [
+        ("Pid(ProcessId)", true),
+        ("MonitorRef", true),
+        ("Mailbox(Int)", false),
+        ("Pid(Files)", false),
+        ("fn() : Int", false),
+        ("List(Network)", false),
+    ] {
+        let source = format!(
+            "module Main\nstruct Box(T)\n  item: T\nend\nfn identity(p: Pid(Box({payload}))) : Pid(Box({payload}))\n  p\nend\nfn main()\nend\n"
+        );
+        let (_, diags) = check_inline_program(&source, false);
+        assert_eq!(!diags.has_any(), valid, "{payload}: {:?}", diags.items());
+        if !valid {
+            assert_eq!(diags.items()[0].code, ErrorCode::CapabilityCapture);
+        }
+    }
+}
+
+#[test]
+fn processes_ceiling_covers_spawn_and_unused_dependency_fields() {
+    let ws = TempDir::new("process-ceiling");
+    let entry = ws.write(
+        "app/main.mo",
+        b"module Main\nuse Worker\nfn main() : Int\n  Worker.value()\nend\n",
+    );
+    for declaration in [
+        "struct Hidden\n  inbox: Mailbox(Int)\nend",
+        "fn launch(p: Processes)\n  _ = Processes.spawn[Int](p, Process.SpawnOptions(mailbox_capacity: 1, max_heap_bytes: 4096), fn(inbox) inbox.close end) or stop \"spawn\"\nend",
+    ] {
+        ws.write(
+            "dep/worker.mo",
+            format!("module Worker\nexpose value\n{declaration}\nfn value() : Int\n  1\nend\n")
+                .as_bytes(),
+        );
+        for (allow, valid) in [("[]", false), ("[\"Processes\"]", true)] {
+            ws.write("app/mo.toml",format!("[package]\nname = \"app\"\n[dependencies]\nworker = {{ path = \"../dep\", allow = {allow} }}\n").as_bytes());
+            let out = run_stage(
+                entry.to_str().unwrap(),
+                &LoadOptions::default(),
+                CheckStage::Full,
+            );
+            assert_eq!(out.ok(), valid, "{:?}", out.diags.items());
+            if !valid {
+                assert_eq!(
+                    out.diags.items()[0].code,
+                    ErrorCode::CapabilityCeiling,
+                    "{:?}",
+                    out.diags.items()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn process_cases_keep_their_module_in_expressions_and_patterns() {
+    let source = r#"module Main
+use Process as P
+fn errors() : (P.SendError, P.ProcessError, P.ReceiveError, P.AskError, NetworkError)
+  send = P.Dead
+  process = P.NotAlive
+  receive = P.TimedOut
+  ask = P.AskTimedOut
+  network = case Network.Closed
+    Network.TimedOut: Network.Closed
+    Network.Closed: Network.TimedOut
+    else: Network.UnknownHost(host: "test")
+  end
+  other = case receive
+    P.TimedOut: P.Closed
+    P.Closed: P.TimedOut
+  end
+  (send, process, other, ask, network)
+end
+fn main()
+end
+"#;
+    for input in [
+        source.to_owned(),
+        source
+            .replace("Process as P", "Process")
+            .replace("P.", "Process."),
+    ] {
+        let (program, diags) = check_inline_program(&input, true);
+        assert!(program.is_some() && !diags.has_any(), "{:?}", diags.items());
+    }
+    let (_, diags) = check_inline_program(
+        "module Main\nenum First\n  Dead\nend\nenum Second\n  Dead\nend\nfn main()\nend\n",
+        false,
+    );
+    assert_eq!(diags.items()[0].code, ErrorCode::CaseClash);
+}
+
+#[test]
+fn process_stop_spelling_preserves_stop_expression() {
+    let source = r#"module Main
+fn main(processes: Processes)
+  processes.stop_process(processes.self_id, 1.second) or stop "failed"
+  Processes.stop_process(processes, processes.self_id, 1.second) or stop "failed"
+  Unit
+end
+"#;
+    let (program, diags) = check_inline_program(source, true);
+    assert!(program.is_some() && !diags.has_any(), "{:?}", diags.items());
+    let (_, diags) = check_inline_program(&source.replace("stop_process", "stop"), true);
+    assert!(diags.has_any());
+}
+
+#[test]
+fn spawn_checks_nested_handles_and_simulation_is_spec_only() {
+    for (ty, valid) in [
+        ("Mailbox(Int)", false),
+        ("Files.File", false),
+        ("Connection", false),
+        ("Sqlite.Database", false),
+        ("Command.Process", false),
+        ("Random", false),
+        ("ApiTest.App", false),
+        ("Network", true),
+        ("Processes", true),
+        ("Pid(Int)", true),
+    ] {
+        let import = if ty == "Command.Process" {
+            "use Command\n"
+        } else {
+            ""
+        };
+        let source = format!(
+            "module Main\n{import}use Process as P\nstruct Box(T)\n  item: T\nend\nfn consume[T](item: T)\n  _ = item\nend\nfn launch(p: Processes, box: Box({ty})) : Result(Pid(Int), P.SpawnError)\n  P.spawn[Int](p, fn(inbox)\n    consume(box)\n    inbox.close\n  end)\nend\nfn main()\nend\n"
+        );
+        let (_, diags) = check_inline_program(&source, true);
+        assert_eq!(!diags.has_any(), valid, "{ty}: {:?}", diags.items());
+        if !valid {
+            assert_eq!(
+                diags.items()[0].code,
+                ErrorCode::CapabilityCapture,
+                "{ty}: {:?}",
+                diags.items()
+            );
+        }
+    }
+    let (_, diags) = check_inline_program(
+        "module Main\nfn make() : Processes\n  Processes.simulated(1)\nend\nfn main()\nend\n",
+        true,
+    );
+    assert_eq!(diags.items()[0].code, ErrorCode::FakeOutsideSpec);
+}
+
+#[test]
+fn generic_process_boundaries_propagate_through_wrappers() {
+    for (operation, ty, valid) in [
+        ("capture", "Network", true),
+        ("capture", "Mailbox(Int)", false),
+        ("message", "Pid(Int)", true),
+        ("message", "Network", false),
+    ] {
+        let source = format!(
+            r#"module Main
+use Process as P
+fn consume[T](x: T)
+  _ = x
+end
+fn capture[T](p: Processes, x: T)
+  _ = P.spawn[Int](p, fn(inbox)
+    consume(x)
+    inbox.close
+  end) or stop "spawn"
+end
+fn message[T](p: Processes, x: T)
+  (pid, inbox) = Processes.open_mailbox[T](p, 1) or stop "open"
+  pid.send(x) or stop "send"
+  inbox.close
+end
+fn forward[T](p: Processes, x: T)
+  {operation}(p, x)
+end
+fn use_value(p: Processes, x: {ty})
+  forward(p, x)
+end
+fn main()
+end
+"#
+        );
+        let (_, diags) = check_inline_program(&source, true);
+        assert_eq!(
+            !diags.has_any(),
+            valid,
+            "{operation} {ty}: {:?}",
+            diags.items()
+        );
+        if !valid {
+            assert_eq!(diags.items()[0].code, ErrorCode::CapabilityCapture);
+        }
+    }
+}
+
+#[test]
+fn type_error_inside_lambda_in_loop_restores_loop_depth_without_panicking() {
+    let source = r#"module Main
+use Process
+fn broken(processes: Processes)
+  for _ in 0..2
+    _ = Process.spawn[Unit](processes, fn(_in)
+      processes.stop_process(processes.self_id, 0.seconds) or Unit
+    end) or stop "spawn"
+  end
+end
+fn main()
+end
+"#;
+    let (_, diags) = check_inline_program(source, true);
+    assert!(diags.has_any());
+    assert_eq!(diags.items()[0].code, ErrorCode::ConditionType);
+}
+
+#[test]
+fn generic_and_higher_order_promises_enforce_spawn_and_message_confinement() {
+    let bad_generic_spec = r#"module Main
+use Process
+fn passthrough[T](x: T) : T
+  promise "spawns T and opens Mailbox(T)"
+    (Processes.open_mailbox[T](Processes.simulated(1), 1) is Ok(_)) and
+    (Process.spawn[Unit](Processes.simulated(1), fn(inbox)
+      _ = x
+      inbox.close
+    end) is Ok(_))
+  end
+  x
+end
+test "rejects Mailbox(Int) through generic promise"
+  procs = Processes.simulated(1)
+  (_, mb) = Processes.open_mailbox[Int](procs, 1) or stop "open"
+  mb2 = passthrough(mb)
+  mb2.close
+end
+"#;
+    let (_, diags) = check_inline_program(bad_generic_spec, true);
+    assert!(diags.has_any());
+    assert!(
+        diags
+            .items()
+            .iter()
+            .any(|d| d.code == ErrorCode::CapabilityCapture)
+    );
+
+    let bad_promise_escape = r#"module Main
+use Process
+fn run_local(procs: Processes, w: fn(Mailbox(Unit)) : Unit) : Int
+  promise "spawns w"
+    Process.spawn[Unit](procs, w) is Ok(_)
+  end
+  (_, mb) = Processes.open_mailbox[Unit](procs, 1) or stop "open"
+  w(mb)
+  0
+end
+test "rejects single-owner capture when promise spawns parameter"
+  procs = Processes.simulated(1)
+  rng = Random.seeded(1)
+  _ = run_local(procs, fn(inbox)
+    _ = rng.int(1, 6)
+    inbox.close
+  end)
+end
+"#;
+    let (_, diags2) = check_inline_program(bad_promise_escape, true);
+    assert!(diags2.has_any());
+    assert_eq!(diags2.items()[0].code, ErrorCode::CapabilityCapture);
 }

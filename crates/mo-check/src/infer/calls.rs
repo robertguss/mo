@@ -73,6 +73,19 @@ impl<'a> InferState<'a> {
         index: u32,
     ) -> Option<TermId> {
         debug_assert!(index < data.count);
+        if data.ty == "Process.SpawnOptions" {
+            return self.native("Int", 0);
+        }
+        if data.ty == "Process.InboxItem" && data.name != "Message" {
+            return self.native(
+                match (data.name, index) {
+                    ("Down", 0) => "MonitorRef",
+                    ("Exit", 0) => "ProcessId",
+                    _ => "Process.ExitReason",
+                },
+                0,
+            );
+        }
         if data.ty == "Sqlite.Value" {
             let kind = match data.name {
                 "Integer" => "Int",
@@ -164,7 +177,7 @@ impl<'a> InferState<'a> {
         let mut out = self.graph(
             InferValue {
                 ty: Some(ty),
-                builtin_case: Some(data.name),
+                builtin_case: Some(data),
                 ..InferValue::default()
             },
             data.count as usize,
@@ -733,61 +746,34 @@ impl<'a> InferState<'a> {
 
         let nbytes = self.node_text(name);
         if !ty_var && ty_kind == SourceTypeKind::Named && ty_module.is_none() {
-            if ty_name == "Entry" && (nbytes == b"name" || nbytes == b"kind") {
+            if matches!(
+                ty_name.as_str(),
+                "Entry" | "Sqlite.Rows" | "Process.SpawnOptions"
+            ) && let Some(data) = builtin_case_by_type(&ty_name)
+                && let Some(index) = data
+                    .fields
+                    .iter()
+                    .position(|f| f.is_some_and(|n| n.as_bytes() == nbytes))
+            {
                 *called = false;
-                let index = if nbytes == b"name" { 0u32 } else { 1u32 };
-                if let Some(data) = builtin_case_by_type("Entry")
-                    && let Some(part_ty) = self.builtin_part(data, ty, index)
-                {
-                    let out = self.graph(
-                        InferValue {
-                            ty: Some(part_ty),
-                            never: v.never,
-                            ..InferValue::default()
-                        },
-                        1,
-                    );
-                    if let Some(gid) = out.graph {
-                        let g = &mut self.emitted[gid.index()];
-                        g.field = Some(index);
-                        g.native = Some(if index == 0 {
-                            "Entry.name".to_string()
-                        } else {
-                            "Entry.kind".to_string()
-                        });
-                        g.operands[0] = v.note;
-                    }
-                    return out;
+                let Some(part_ty) = self.builtin_part(data, ty, index as u32) else {
+                    return InferValue::none();
+                };
+                let out = self.graph(
+                    InferValue {
+                        ty: Some(part_ty),
+                        never: v.never,
+                        ..InferValue::default()
+                    },
+                    1,
+                );
+                if let Some(gid) = out.graph {
+                    let g = &mut self.emitted[gid.index()];
+                    g.field = Some(index as u32);
+                    g.native = data.fields[index].map(|field| format!("{ty_name}.{field}"));
+                    g.operands[0] = v.note;
                 }
-                return InferValue::none();
-            }
-            if ty_name == "Sqlite.Rows" && (nbytes == b"columns" || nbytes == b"rows") {
-                *called = false;
-                let index = if nbytes == b"columns" { 0u32 } else { 1u32 };
-                if let Some(data) = builtin_case_by_type("Sqlite.Rows")
-                    && let Some(part_ty) = self.builtin_part(data, ty, index)
-                {
-                    let out = self.graph(
-                        InferValue {
-                            ty: Some(part_ty),
-                            never: v.never,
-                            ..InferValue::default()
-                        },
-                        1,
-                    );
-                    if let Some(gid) = out.graph {
-                        let g = &mut self.emitted[gid.index()];
-                        g.field = Some(index);
-                        g.native = Some(if index == 0 {
-                            "Sqlite.Rows.columns".to_string()
-                        } else {
-                            "Sqlite.Rows.rows".to_string()
-                        });
-                        g.operands[0] = v.note;
-                    }
-                    return out;
-                }
-                return InferValue::none();
+                return out;
             }
             if ty_name == "ApiTest.App" {
                 let op_info = match nbytes {
@@ -2310,7 +2296,7 @@ impl<'a> InferState<'a> {
             o
         };
 
-        const ALLOWED_CAPS: [&str; 10] = [
+        const ALLOWED_CAPS: [&str; 11] = [
             "Sqlite",
             "Network",
             "Clock",
@@ -2321,6 +2307,7 @@ impl<'a> InferState<'a> {
             "Console",
             "Command",
             "SecureRandom",
+            "Processes",
         ];
         let mut seen_caps = 0u32;
         let mut seen_actors = 0u32;

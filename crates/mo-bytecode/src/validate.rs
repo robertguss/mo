@@ -51,6 +51,38 @@ pub(crate) fn validate_raw(raw: &DecodedRaw) -> Result<(), LoadError> {
     validate_functions(raw)?;
     validate_modules(raw)?;
     validate_types(raw)?;
+    let mut seen = vec![false; raw.types.len()];
+    let mut queue = Vec::new();
+    for t in &raw.types {
+        if t.name.as_deref() == Some(mo_def::API_TEST_APP) {
+            let [case] = t.cases.as_slice() else {
+                return Err(refuse("invalid ApiTest.App shape"));
+            };
+            if t.kind != TypeKind::Choice
+                || case.name != "App"
+                || case.fields.len() != mo_def::API_TEST_METHODS.len()
+            {
+                return Err(refuse("invalid ApiTest.App shape"));
+            }
+            for ((field, name), arity) in case
+                .fields
+                .iter()
+                .zip(mo_def::API_TEST_METHODS)
+                .zip([1, 2, 0, 0])
+            {
+                let method = &raw.types[field.ty as usize];
+                if field.name.as_deref() != Some(name)
+                    || method.kind != TypeKind::Function
+                    || method.parameters.len() != arity
+                {
+                    return Err(refuse("invalid ApiTest.App method"));
+                }
+            }
+        }
+        if t.capability.is_some_and(crate::Capability::has_message) {
+            check_transfer_type(raw, t.parameters[0], &mut seen, &mut queue, true)?;
+        }
+    }
     validate_layouts(raw)?;
     validate_constants(raw)?;
     validate_services(raw)?;
@@ -610,11 +642,12 @@ fn validate_code_and_debug(raw: &DecodedRaw, index: usize) -> Result<(), LoadErr
     Ok(())
 }
 
-fn check_service_type(
+fn check_transfer_type(
     raw: &DecodedRaw,
     root: u32,
     seen: &mut [bool],
     queue: &mut Vec<u32>,
+    is_message: bool,
 ) -> Result<(), LoadError> {
     queue.clear();
     if !seen[root as usize] {
@@ -629,7 +662,19 @@ fn check_service_type(
             t.kind,
             TypeKind::Function | TypeKind::Capability | TypeKind::Env
         ) {
-            return Err(refuse("service type contains a capability or function"));
+            if !is_message {
+                return Err(refuse("service type contains a capability or function"));
+            }
+            if !matches!(
+                t.capability,
+                Some(
+                    crate::Capability::Pid
+                        | crate::Capability::MonitorRef
+                        | crate::Capability::ProcessId
+                )
+            ) {
+                return Err(refuse("unsafe process message type"));
+            }
         }
         for &child in &t.parameters {
             if !seen[child as usize] {
@@ -708,7 +753,7 @@ fn validate_services(raw: &DecodedRaw) -> Result<(), LoadError> {
         {
             return Err(refuse("invalid service handler count"));
         }
-        check_service_type(raw, s.state_type, &mut seen_types, &mut queue)?;
+        check_transfer_type(raw, s.state_type, &mut seen_types, &mut queue, false)?;
 
         let mut handler_seen = HashSet::with_capacity(s.tools.len() + s.timers.len());
         let mut tool_names = HashSet::with_capacity(s.tools.len());
@@ -728,9 +773,9 @@ fn validate_services(raw: &DecodedRaw) -> Result<(), LoadError> {
                 return Err(refuse("invalid service handler parameters"));
             }
             for p in &f.parameters {
-                check_service_type(raw, p.ty, &mut seen_types, &mut queue)?;
+                check_transfer_type(raw, p.ty, &mut seen_types, &mut queue, false)?;
             }
-            check_service_type(raw, f.result_type, &mut seen_types, &mut queue)?;
+            check_transfer_type(raw, f.result_type, &mut seen_types, &mut queue, false)?;
 
             if !is_named(raw, tool.name) {
                 return Err(refuse("invalid service tool name"));
@@ -799,9 +844,9 @@ fn validate_services(raw: &DecodedRaw) -> Result<(), LoadError> {
                 return Err(refuse("invalid service handler parameters"));
             }
             for p in &f.parameters {
-                check_service_type(raw, p.ty, &mut seen_types, &mut queue)?;
+                check_transfer_type(raw, p.ty, &mut seen_types, &mut queue, false)?;
             }
-            check_service_type(raw, f.result_type, &mut seen_types, &mut queue)?;
+            check_transfer_type(raw, f.result_type, &mut seen_types, &mut queue, false)?;
             if f.parameters.len() != 2
                 || f.result_type != s.state_type
                 || !is_service_function(raw, s.module, timer.interval)

@@ -284,6 +284,9 @@ pub enum Cap {
     SecureRandom,
     File,
     Process,
+    Processes,
+    MonitorRef,
+    ProcessId,
 }
 
 impl Cap {
@@ -305,6 +308,9 @@ impl Cap {
             Self::SecureRandom => "secureRandom",
             Self::File => "file",
             Self::Process => "process",
+            Self::Processes => "processes",
+            Self::MonitorRef => "monitorRef",
+            Self::ProcessId => "processId",
         }
     }
 
@@ -326,6 +332,9 @@ impl Cap {
             "secureRandom" => Some(Self::SecureRandom),
             "file" => Some(Self::File),
             "process" => Some(Self::Process),
+            "processes" => Some(Self::Processes),
+            "monitorRef" => Some(Self::MonitorRef),
+            "processId" => Some(Self::ProcessId),
             _ => None,
         }
     }
@@ -348,6 +357,9 @@ impl Cap {
             Self::SecureRandom => "SecureRandom",
             Self::File => "Files.File",
             Self::Process => "Command.Process",
+            Self::Processes => "Processes",
+            Self::MonitorRef => "MonitorRef",
+            Self::ProcessId => "ProcessId",
         }
     }
 }
@@ -383,6 +395,15 @@ pub enum Ty {
     NetworkError,
     SqliteValue,
     SqliteRows,
+    SendError,
+    ReceiveError,
+    SpawnError,
+    ProcessError,
+    ExitReason,
+    SpawnOptions,
+    Pid(TyId),
+    Mailbox(TyId),
+    InboxItem(TyId),
     SqliteError,
     Fn { params: Vec<TyId>, ret: TyId },
     Cap(Cap),
@@ -419,6 +440,7 @@ pub enum MapOp {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IoOp {
+    Process(mo_def::core_ops::CoreProcessOp, TyId),
     Nullary(CoreIoNullaryOp),
     ReadText { ro: bool },
     ReadBytes { ro: bool },

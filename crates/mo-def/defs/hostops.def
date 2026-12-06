@@ -127,6 +127,28 @@ HOSTOP(COMMAND_SPAWN_STDIN_RAW, "Command", "spawn_stdin_raw", "fn(Command, Text,
 HOSTOP(COMMAND_PROCESS_WRITE_STDIN_RAW, "Command", "write_stdin_raw", "fn(Command.Process, Bytes, Duration) : Result(Int, Text)", "bbb", "timeout below 1ms or above 1 hour", false, 124)
 HOSTOP(COMMAND_PROCESS_CLOSE_STDIN_RAW, "Command", "close_stdin_raw", "fn(Command.Process) : Result(Unit, Text)", "b", "", false, 125)
 
+HOSTOP(PROCESSES_SPAWN, "Processes", "spawn", "fn(Processes, Process.SpawnOptions, fn(Mailbox(T)) : Unit) : Result(Pid(T), Process.SpawnError)", "bbb", "", false, 126)
+HOSTOP(PROCESSES_SPAWN_LINKED, "Processes", "spawn_linked", "fn(Processes, Process.SpawnOptions, fn(Mailbox(T)) : Unit) : Result(Pid(T), Process.SpawnError)", "bbb", "", false, 127)
+HOSTOP(PROCESSES_OPEN_MAILBOX, "Processes", "open_mailbox", "fn(Processes, Int) : Result((Pid(T), Mailbox(T)), Process.SpawnError)", "bb", "", false, 128)
+HOSTOP(PROCESSES_MAX_CHILDREN, "Processes", "max_children", "fn(Processes, Int) : Result(Processes, Process.SpawnError)", "bb", "", false, 129)
+HOSTOP(PROCESSES_MONITOR, "Processes", "monitor", "fn(Processes, Mailbox(T), ProcessId) : Result(MonitorRef, Process.ProcessError)", "bbb", "", false, 130)
+HOSTOP(PROCESSES_DEMONITOR, "Processes", "demonitor", "fn(Processes, MonitorRef)", "bb", "", false, 131)
+HOSTOP(PROCESSES_LINK, "Processes", "link", "fn(Processes, ProcessId) : Result(Unit, Process.ProcessError)", "bb", "", false, 132)
+HOSTOP(PROCESSES_UNLINK, "Processes", "unlink", "fn(Processes, ProcessId)", "bb", "", false, 133)
+HOSTOP(PROCESSES_STOP, "Processes", "stop", "fn(Processes, ProcessId, Duration) : Result(Unit, Process.ProcessError)", "bbb", "", false, 134)
+HOSTOP(PROCESSES_SELF_ID, "Processes", "self_id", "fn(Processes) : ProcessId", "b", "", false, 135)
+HOSTOP(PROCESSES_ALIVE, "Processes", "alive?", "fn(Processes, ProcessId) : Bool", "bb", "", false, 136)
+HOSTOP(PROCESSES_SIMULATED, "Processes", "simulated", "fn(Int) : Processes", "b", "", true, 137)
+HOSTOP(PID_SEND, "Pid", "send", "fn(Pid(T), T) : Result(Unit, Process.SendError)", "bb", "", false, 138)
+HOSTOP(PID_SEND_WAIT, "Pid", "send_wait", "fn(Pid(T), T, Duration) : Result(Unit, Process.SendError)", "bbb", "negative timeout duration", false, 139)
+HOSTOP(PID_ALIVE, "Pid", "alive?", "fn(Pid(T)) : Bool", "b", "", false, 140)
+HOSTOP(PID_ID, "Pid", "id", "fn(Pid(T)) : ProcessId", "b", "", false, 141)
+HOSTOP(MAILBOX_RECEIVE, "Mailbox", "receive", "fn(Mailbox(T), Duration) : Result(T, Process.ReceiveError)", "bb", "negative timeout duration", false, 142)
+HOSTOP(MAILBOX_RECEIVE_SIGNAL, "Mailbox", "receive_signal", "fn(Mailbox(T), Duration) : Result(Process.InboxItem(T), Process.ReceiveError)", "bb", "negative timeout duration", false, 143)
+HOSTOP(MAILBOX_TRAP_EXITS, "Mailbox", "trap_exits", "fn(Mailbox(T), Bool) : Result(Unit, Process.ProcessError)", "bb", "", false, 144)
+HOSTOP(MAILBOX_LEN, "Mailbox", "len", "fn(Mailbox(T)) : Int", "b", "", false, 145)
+HOSTOP(MAILBOX_CLOSE, "Mailbox", "close", "fn(Mailbox(T))", "b", "", false, 146)
+
 #undef HOSTOP
 
 #ifndef STOREOP

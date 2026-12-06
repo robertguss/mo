@@ -60,8 +60,8 @@ impl Drop for RealCommandCap {
 }
 
 #[derive(Clone)]
-struct FakeCommandCap {
-    replies: Value,
+pub(crate) struct FakeCommandCap {
+    replies: Rc<std::collections::HashMap<Vec<u8>, Vec<u8>>>,
     prefix: Option<String>,
     forbidden: bool,
     allowed: Option<Vec<String>>,
@@ -83,7 +83,7 @@ enum CommandCap {
 }
 
 #[cfg(unix)]
-type CapturedProcessOutput = Result<Value, &'static str>;
+type CapturedProcessOutput = Result<(i64, Vec<u8>, Vec<u8>), &'static str>;
 
 pub(crate) struct CommandCounters<'a> {
     pub cancel: Option<&'a std::sync::atomic::AtomicBool>,
@@ -139,7 +139,7 @@ struct RealProcessState {
 
 #[cfg(unix)]
 struct RealProcessCap {
-    state: RefCell<RealProcessState>,
+    state: RefCell<Option<RealProcessState>>,
     open_processes: std::sync::Arc<crate::HandleCounter>,
 }
 
@@ -259,10 +259,11 @@ fn poll_drainer_chunk(
 #[cfg(unix)]
 impl Drop for RealProcessCap {
     fn drop(&mut self) {
-        let mut st = self.state.borrow_mut();
-        reap_and_kill_tree(&mut st);
-        let _ = take_drainer_bounded(&mut st.out_reader, Duration::from_millis(250));
-        let _ = take_drainer_bounded(&mut st.err_reader, Duration::from_millis(250));
+        if let Some(st) = self.state.get_mut().as_mut() {
+            reap_and_kill_tree(st);
+            let _ = take_drainer_bounded(&mut st.out_reader, Duration::from_millis(250));
+            let _ = take_drainer_bounded(&mut st.err_reader, Duration::from_millis(250));
+        }
         self.open_processes.release();
     }
 }
@@ -505,20 +506,14 @@ fn lookup_fake_reply(
         key_bytes.push(b':');
         key_bytes.extend_from_slice(bytes);
     }
-    let key_val = heap.alloc_bytes(key_bytes)?;
-    let Some(reply_val) = fake
-        .replies
-        .as_map()
-        .get(types, heap.hash_key(), &key_val)
-        .cloned()
-    else {
+    let _ = (heap, types);
+    let Some(val) = fake.replies.get(&key_bytes).map(Vec::as_slice) else {
         return Ok(FakeLookup::Err(
             "spawn_failed:unexpected command in fake: ",
             prog.to_string(),
         ));
     };
 
-    let val = reply_val.as_bytes();
     let mut pos = 0usize;
     let Some(status) = parse_i64_until(val, &mut pos, b':') else {
         return Ok(FakeLookup::Err(
@@ -1114,8 +1109,12 @@ pub(crate) fn command_fake(
     result_ty: u32,
     replies: Value,
 ) -> Result<Value, HostError> {
+    let mut map = std::collections::HashMap::new();
+    for (k, v) in replies.as_map().iter() {
+        map.insert(k.as_bytes().to_vec(), v.as_bytes().to_vec());
+    }
     let cap = CommandCap::Fake(FakeCommandCap {
-        replies,
+        replies: Rc::new(map),
         prefix: None,
         forbidden: false,
         allowed: None,
@@ -1123,6 +1122,26 @@ pub(crate) fn command_fake(
         next_pid: Rc::new(Cell::new(10_000)),
     });
     Ok(heap.alloc_capability(Capability::Command, result_ty, Rc::new(cap))?)
+}
+
+pub(crate) fn fork_fake_command(cap: &Value) -> Option<FakeCommandCap> {
+    match crate::downcast_cap::<CommandCap>(cap, "Command capability") {
+        CommandCap::Fake(fake) => Some(fake.clone()),
+        #[cfg(unix)]
+        CommandCap::Real(_) => None,
+    }
+}
+
+pub(crate) fn restore_fake_command(
+    heap: &Heap,
+    ty: u32,
+    fake: &FakeCommandCap,
+) -> Result<Value, HostError> {
+    Ok(heap.alloc_capability(
+        Capability::Command,
+        ty,
+        Rc::new(CommandCap::Fake(fake.clone())),
+    )?)
 }
 
 fn command_allow_loopback(
@@ -1527,7 +1546,7 @@ fn command_spawn_real(
     }
 
     let proc_cap = ProcessCap::Real(RealProcessCap {
-        state: RefCell::new(RealProcessState {
+        state: RefCell::new(Some(RealProcessState {
             pid,
             raw_pid,
             child,
@@ -1538,7 +1557,7 @@ fn command_spawn_real(
             captured: None,
             poll_done: None,
             _tmp_guard: tmp_guard,
-        }),
+        })),
         open_processes: reservation.retain(),
     });
 
@@ -1848,10 +1867,22 @@ fn process_wait_real(
     timeout_us: i64,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Value, HostError> {
-    let mut st = proc_cap.state.borrow_mut();
+    let mut st_opt = proc_cap.state.borrow_mut();
+    let Some(st) = st_opt.as_mut() else {
+        return Err(HostError::Internal {
+            reason: "command process state missing",
+        });
+    };
     if let Some(ref cached) = st.captured {
         return match cached {
-            Ok(value) => Ok(value.clone()),
+            Ok((code, out_b, err_b)) => command_ok_output(
+                heap,
+                types,
+                result_ty,
+                *code,
+                heap.alloc_bytes(out_b.clone())?,
+                heap.alloc_bytes(err_b.clone())?,
+            ),
             Err(tag) => command_error_tag(heap, types, result_ty, tag, ""),
         };
     }
@@ -1882,7 +1913,7 @@ fn process_wait_real(
         }
     }
 
-    reap_and_kill_tree(&mut st);
+    reap_and_kill_tree(st);
 
     let stdout = take_drainer_bounded(&mut st.out_reader, Duration::from_millis(250));
     let stderr = take_drainer_bounded(&mut st.err_reader, Duration::from_millis(250));
@@ -1909,19 +1940,17 @@ fn process_wait_real(
         return command_error_tag(heap, types, result_ty, "timed_out", "");
     }
     let exit_code = exit_code_from_status(es);
-    let into_value = |bytes: Option<Vec<u8>>| match bytes {
-        Some(bytes) => heap.alloc_bytes(bytes),
-        None => heap.alloc_bytes(Vec::new()),
-    };
+    let out_vec = stdout.unwrap_or_default();
+    let err_vec = stderr.unwrap_or_default();
     let value = command_ok_output(
         heap,
         types,
         result_ty,
         exit_code,
-        into_value(stdout)?,
-        into_value(stderr)?,
+        heap.alloc_bytes(out_vec.clone())?,
+        heap.alloc_bytes(err_vec.clone())?,
     )?;
-    st.captured = Some(Ok(value.clone()));
+    st.captured = Some(Ok((exit_code, out_vec, err_vec)));
     Ok(value)
 }
 
@@ -1933,7 +1962,12 @@ fn process_poll_real(
     result_ty: u32,
     max_bytes: usize,
 ) -> Result<Value, HostError> {
-    let mut st = proc_cap.state.borrow_mut();
+    let mut st_opt = proc_cap.state.borrow_mut();
+    let Some(st) = st_opt.as_mut() else {
+        return Err(HostError::Internal {
+            reason: "command process state missing",
+        });
+    };
     if let Some(ref cached) = st.poll_done {
         return match cached {
             Ok(code) => {
@@ -1968,7 +2002,7 @@ fn process_poll_real(
     }
     let (Ok((out_bytes, out_done)), Ok((err_bytes, err_done))) = (out_res, err_res) else {
         st.poll_done = Some(Err("output_too_large"));
-        reap_and_kill_tree(&mut st);
+        reap_and_kill_tree(st);
         return command_error_tag(heap, types, result_ty, "output_too_large", "");
     };
 
@@ -2386,7 +2420,12 @@ pub(crate) fn call_command(
             let written = match proc {
                 #[cfg(unix)]
                 ProcessCap::Real(real) => {
-                    let mut proc = real.state.borrow_mut();
+                    let mut proc_opt = real.state.borrow_mut();
+                    let Some(proc) = proc_opt.as_mut() else {
+                        return Err(HostError::Internal {
+                            reason: "command process state missing",
+                        });
+                    };
                     let Some(pipe) = proc.child.stdin.as_mut() else {
                         return command_error_tag(
                             heap,
@@ -2432,7 +2471,9 @@ pub(crate) fn call_command(
             match proc {
                 #[cfg(unix)]
                 ProcessCap::Real(real) => {
-                    real.state.borrow_mut().child.stdin.take();
+                    if let Some(st) = real.state.borrow_mut().as_mut() {
+                        st.child.stdin.take();
+                    }
                 }
                 ProcessCap::Fake(fake) => fake.stdin_open.set(false),
             }
@@ -2444,7 +2485,9 @@ pub(crate) fn call_command(
                 crate::downcast_cap::<ProcessCap>(&args[0], "Command.Process capability");
             match proc_cap {
                 #[cfg(unix)]
-                ProcessCap::Real(r) => Ok(Value::Int(r.state.borrow().pid)),
+                ProcessCap::Real(r) => {
+                    Ok(Value::Int(r.state.borrow().as_ref().map_or(0, |st| st.pid)))
+                }
                 ProcessCap::Fake(f) => Ok(Value::Int(f.pid)),
             }
         }
@@ -2454,7 +2497,10 @@ pub(crate) fn call_command(
             match proc_cap {
                 #[cfg(unix)]
                 ProcessCap::Real(r) => {
-                    let st = r.state.borrow();
+                    let st_opt = r.state.borrow();
+                    let Some(st) = st_opt.as_ref() else {
+                        return Ok(Value::Bool(false));
+                    };
                     if st.reaped || st.exit_status.is_some() || child_exited_nowait(&st.child) {
                         Ok(Value::Bool(false))
                     } else {
@@ -2470,10 +2516,13 @@ pub(crate) fn call_command(
             match proc_cap {
                 #[cfg(unix)]
                 ProcessCap::Real(r) => {
-                    let mut st = r.state.borrow_mut();
-                    reap_and_kill_tree(&mut st);
-                    let _ = take_drainer_bounded(&mut st.out_reader, Duration::from_millis(250));
-                    let _ = take_drainer_bounded(&mut st.err_reader, Duration::from_millis(250));
+                    if let Some(st) = r.state.borrow_mut().as_mut() {
+                        reap_and_kill_tree(st);
+                        let _ =
+                            take_drainer_bounded(&mut st.out_reader, Duration::from_millis(250));
+                        let _ =
+                            take_drainer_bounded(&mut st.err_reader, Duration::from_millis(250));
+                    }
                     command_ok_unit(heap, types, result_ty)
                 }
                 ProcessCap::Fake(f) => {
@@ -2566,6 +2615,170 @@ pub(crate) fn call_command(
         }
         _ => unreachable!("non-command hostop routed to command module"),
     }
+}
+
+#[cfg(unix)]
+pub(crate) struct WorkerProcessLoan {
+    state: Option<RealProcessState>,
+}
+
+#[cfg(unix)]
+impl Drop for WorkerProcessLoan {
+    fn drop(&mut self) {
+        if let Some(st) = self.state.as_mut() {
+            reap_and_kill_tree(st);
+            let _ = take_drainer_bounded(&mut st.out_reader, Duration::from_millis(250));
+            let _ = take_drainer_bounded(&mut st.err_reader, Duration::from_millis(250));
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(crate) struct SpawnedRealProcess {
+    state: Option<RealProcessState>,
+    open_processes: std::sync::Arc<crate::HandleCounter>,
+}
+
+#[cfg(unix)]
+impl Drop for SpawnedRealProcess {
+    fn drop(&mut self) {
+        if let Some(st) = self.state.as_mut() {
+            reap_and_kill_tree(st);
+            let _ = take_drainer_bounded(&mut st.out_reader, Duration::from_millis(250));
+            let _ = take_drainer_bounded(&mut st.err_reader, Duration::from_millis(250));
+        }
+        self.open_processes.release();
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn take_worker_process(
+    value: &Value,
+    op: HostOpId,
+    args: &[Value],
+) -> Option<(u32, WorkerProcessLoan)> {
+    if matches!(
+        op,
+        HostOpId::CommandProcessWaitRaw | HostOpId::CommandProcessWriteStdinRaw
+    ) {
+        let dur_idx = if op == HostOpId::CommandProcessWaitRaw {
+            1
+        } else {
+            2
+        };
+        let timeout_us = args.get(dur_idx)?.as_duration();
+        if !(1000..=MO_LIMIT_COMMAND_DURATION_US).contains(&timeout_us) {
+            return None;
+        }
+    }
+    let cap_obj = value.as_capability();
+    let ProcessCap::Real(real) = cap_obj.inner.downcast_ref::<ProcessCap>()? else {
+        return None;
+    };
+    if op == HostOpId::CommandProcessWaitRaw
+        && real
+            .state
+            .borrow()
+            .as_ref()
+            .is_some_and(|st| st.captured.is_some())
+    {
+        return None;
+    }
+    let taken = real.state.borrow_mut().take()?;
+    Some((cap_obj.type_idx, WorkerProcessLoan { state: Some(taken) }))
+}
+
+#[cfg(unix)]
+pub(crate) fn restore_worker_process_on_worker(
+    heap: &Heap,
+    ty: u32,
+    loan: &mut WorkerProcessLoan,
+) -> Result<Value, HostError> {
+    let Some(state) = loan.state.take() else {
+        return Err(HostError::Internal {
+            reason: "worker command process state missing",
+        });
+    };
+    let cap = ProcessCap::Real(RealProcessCap {
+        state: RefCell::new(Some(state)),
+        open_processes: std::sync::Arc::new(crate::HandleCounter::new(1)),
+    });
+    Ok(heap.alloc_capability(Capability::Process, ty, Rc::new(cap))?)
+}
+
+#[cfg(unix)]
+pub(crate) fn reclaim_worker_process(val: &Value) -> Option<WorkerProcessLoan> {
+    let ProcessCap::Real(real) = val.as_capability().inner.downcast_ref::<ProcessCap>()? else {
+        return None;
+    };
+    let taken = real.state.borrow_mut().take()?;
+    Some(WorkerProcessLoan { state: Some(taken) })
+}
+
+#[cfg(unix)]
+pub(crate) fn return_worker_process(target: &Value, mut loan: WorkerProcessLoan) {
+    let Some(state) = loan.state.take() else {
+        return;
+    };
+    if let Some(ProcessCap::Real(real)) = target.as_capability().inner.downcast_ref::<ProcessCap>()
+    {
+        *real.state.borrow_mut() = Some(state);
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn extract_spawned_process(
+    types: &TypeTable,
+    result_ty: u32,
+    val: &Value,
+) -> Option<SpawnedRealProcess> {
+    let ok_tag = find_case_tag(types, result_ty, "Ok");
+    let Value::ChoiceRef { tag, payload } = val else {
+        return None;
+    };
+    if *tag != ok_tag {
+        return None;
+    }
+    let cap_val = Value::Ref(payload.clone());
+    let ProcessCap::Real(real) = cap_val.as_capability().inner.downcast_ref::<ProcessCap>()? else {
+        return None;
+    };
+    let taken = real.state.borrow_mut().take()?;
+    let open_processes = std::sync::Arc::clone(&real.open_processes);
+    open_processes
+        .reserve(
+            MO_LIMIT_OPEN_PROCESSES + 1,
+            "too many processes open at once",
+        )
+        .ok()?;
+    Some(SpawnedRealProcess {
+        state: Some(taken),
+        open_processes,
+    })
+}
+
+#[cfg(unix)]
+pub(crate) fn wrap_spawned_process(
+    heap: &Heap,
+    types: &TypeTable,
+    result_ty: u32,
+    mut spawned: SpawnedRealProcess,
+) -> Result<Value, HostError> {
+    let ok_tag = find_case_tag(types, result_ty, "Ok");
+    let proc_ty = types.get(result_ty).cases[ok_tag as usize].fields[0].ty;
+    let Some(state) = spawned.state.take() else {
+        return Err(HostError::Internal {
+            reason: "spawned command process state missing",
+        });
+    };
+    let counter = std::sync::Arc::clone(&spawned.open_processes);
+    std::mem::forget(spawned);
+    let proc_cap = ProcessCap::Real(RealProcessCap {
+        state: RefCell::new(Some(state)),
+        open_processes: counter,
+    });
+    let proc_val = heap.alloc_capability(Capability::Process, proc_ty, Rc::new(proc_cap))?;
+    Ok(heap.make_case(types, result_ty, ok_tag, vec![proc_val])?)
 }
 
 #[cfg(all(unix, test))]

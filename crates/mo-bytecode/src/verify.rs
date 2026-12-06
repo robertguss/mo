@@ -16,7 +16,12 @@ const STATE_VALUE: u32 = 1;
 const STATE_OWNED: u32 = 2;
 const STATE_BORROWED: u32 = 3;
 const STATE_MOVED: u32 = 4;
-const STATE_TOKEN: u32 = 5;
+const STATE_APP_METHOD: u32 = 5;
+const STATE_TOKEN: u32 = 6;
+
+fn owned(state: u32) -> bool {
+    matches!(state, STATE_OWNED | STATE_APP_METHOD)
+}
 
 const CASE_UNKNOWN: u32 = u32::MAX;
 const CASE_UNREACHED: u32 = u32::MAX - 1;
@@ -198,6 +203,100 @@ impl<'a> SigMatcher<'a> {
         true
     }
 
+    fn match_process(&mut self, word: &[u8], index: u32, depth: u64) -> bool {
+        let t = self.file.types.get(index);
+        let field = |f: &crate::TypeField, name: &str, kind| {
+            f.name.as_deref() == Some(name) && self.file.types.get(f.ty).kind == kind
+        };
+        match word {
+            b"Process.SpawnOptions" => {
+                t.kind == TypeKind::Record
+                    && self.file.types.find_layout(index, NO_INDEX).is_some()
+                    && t.fields.len() == 2
+                    && field(&t.fields[0], "mailbox_capacity", TypeKind::Int)
+                    && field(&t.fields[1], "max_heap_bytes", TypeKind::Int)
+            }
+            b"Process.SendError" => {
+                !t.has_fields && cases_match_names(t, &["Full", "Dead", "TooLarge"])
+            }
+            b"Process.ReceiveError" => {
+                !t.has_fields && cases_match_names(t, &["TimedOut", "Closed"])
+            }
+            b"Process.SpawnError" => {
+                !t.has_fields
+                    && cases_match_names(
+                        t,
+                        &[
+                            "TooManyChildren",
+                            "TooManyMailboxes",
+                            "InvalidOptions",
+                            "Shutdown",
+                        ],
+                    )
+            }
+            b"Process.ProcessError" => {
+                !t.has_fields
+                    && cases_match_names(
+                        t,
+                        &[
+                            "TooManyMonitors",
+                            "TooManyLinks",
+                            "InvalidTimeout",
+                            "NotAlive",
+                            "NotOwner",
+                        ],
+                    )
+            }
+            b"Process.ExitReason" => {
+                cases_match_names(
+                    t,
+                    &[
+                        "Normal",
+                        "Stopped",
+                        "OutOfMemory",
+                        "WorkLimit",
+                        "Killed",
+                        "SimulatedCrash",
+                    ],
+                ) && self.has_required_layouts(index)
+                    && t.cases.iter().enumerate().all(|(i, c)| {
+                        if i == 1 {
+                            c.fields.len() == 1 && field(&c.fields[0], "reason", TypeKind::Text)
+                        } else {
+                            c.fields.is_empty()
+                        }
+                    })
+            }
+            b"Process.InboxItem" => {
+                if !cases_match_names(t, &["Message", "Down", "Exit"])
+                    || !self.has_required_layouts(index)
+                    || !t.cases[0].unnamed
+                    || !self.take_byte(b'(')
+                    || !self.match_type(t.cases[0].fields[0].ty, depth + 1)
+                    || !self.take_byte(b')')
+                {
+                    return false;
+                }
+                for (case, name, cap) in [
+                    (1, "monitor", Capability::MonitorRef),
+                    (2, "from", Capability::ProcessId),
+                ] {
+                    let fields = &t.cases[case].fields;
+                    if fields.len() != 2
+                        || fields[0].name.as_deref() != Some(name)
+                        || self.file.types.get(fields[0].ty).capability != Some(cap)
+                        || fields[1].name.as_deref() != Some("reason")
+                        || !self.match_process(b"Process.ExitReason", fields[1].ty, depth + 1)
+                    {
+                        return false;
+                    }
+                }
+                t.cases[1].fields[1].ty == t.cases[2].fields[1].ty
+            }
+            _ => false,
+        }
+    }
+
     fn match_type(&mut self, index: u32, depth: u64) -> bool {
         debug_assert!(depth < MO_LIMIT_DEF_SIGNATURE_DEPTH);
         let Some(t) = self.file.types.items.get(index as usize) else {
@@ -269,12 +368,35 @@ impl<'a> SigMatcher<'a> {
             return self.take_byte(b')');
         }
 
-        for cap_id in 0..Capability::COUNT as u32 {
+        if word == b"fn" {
+            if t.kind != TypeKind::Function || !self.take_byte(b'(') {
+                return false;
+            }
+            for (i, &p) in t.parameters.iter().enumerate() {
+                if (i != 0 && !self.take_byte(b',')) || !self.match_type(p, depth + 1) {
+                    return false;
+                }
+            }
+            return self.take_byte(b')')
+                && self.take_byte(b':')
+                && self.match_type(t.result, depth + 1);
+        }
+
+        for cap_id in 0..=Capability::ProcessId as u32 {
             if let Some(cap) = Capability::from_u32(cap_id)
                 && word == cap.name().as_bytes()
             {
-                return t.kind == TypeKind::Capability && t.capability == Some(cap);
+                return t.kind == TypeKind::Capability
+                    && t.capability == Some(cap)
+                    && (!cap.has_message()
+                        || (self.take_byte(b'(')
+                            && self.match_type(t.parameters[0], depth + 1)
+                            && self.take_byte(b')')));
             }
+        }
+
+        if word.starts_with(b"Process.") {
+            return self.match_process(word, index, depth);
         }
 
         if word == b"Ordering" {
@@ -847,6 +969,11 @@ fn verify_instruction(
         Opcode::Construct | Opcode::Reuse => {
             let layout_idx = a[if op == Opcode::Reuse { 2 } else { 1 }];
             let layout = file.types.layout(layout_idx);
+            if file.types.get(layout.ty).name.as_deref() == Some(mo_def::API_TEST_APP)
+                && !fn_def.spec_code
+            {
+                return Err(err("ApiTest.App construction outside spec code"));
+            }
             if layout.kind == LayoutKind::Closure {
                 return Err(err("construct/reuse closure layout"));
             }
@@ -862,6 +989,9 @@ fn verify_instruction(
         }
         Opcode::MakeCase => {
             let t = file.types.get(a[1]);
+            if t.name.as_deref() == Some(mo_def::API_TEST_APP) && !fn_def.spec_code {
+                return Err(err("ApiTest.App construction outside spec code"));
+            }
             if t.kind != TypeKind::Choice {
                 return Err(err("make_case needs choice"));
             }
@@ -1908,7 +2038,10 @@ impl<'a> Flow<'a> {
 
         if self.replay_pc == Some(pc) {
             for (slot, &st) in self.readable.iter_mut().zip(&state[..reg_count]) {
-                *slot = matches!(st, STATE_VALUE | STATE_OWNED | STATE_BORROWED);
+                *slot = matches!(
+                    st,
+                    STATE_VALUE | STATE_OWNED | STATE_BORROWED | STATE_APP_METHOD
+                );
             }
         }
         if let Some(visit) = visitor.as_mut()
@@ -1918,6 +2051,14 @@ impl<'a> Flow<'a> {
         }
 
         let mut move_state = 0u32;
+        let mut app_method = op == Opcode::CaseField
+            && self
+                .file
+                .types
+                .get(self.fn_def.register_types[a[1] as usize])
+                .name
+                .as_deref()
+                == Some(mo_def::API_TEST_APP);
         for i in 0..count {
             let mode = self.operand_access(pc, i);
             if matches!(
@@ -1928,22 +2069,33 @@ impl<'a> Flow<'a> {
             }
             let r = a[i as usize] as usize;
             let s = state[r];
+            if s == STATE_APP_METHOD {
+                match (op, i) {
+                    (Opcode::Move | Opcode::Dup, 1) => app_method = true,
+                    (Opcode::CallClosure, 1) | (Opcode::TailCallClosure, 0) | (Opcode::Drop, 0) => {
+                    }
+                    _ => return Err(self.refuse(pc, "ApiTest.App method cannot escape")),
+                }
+            }
             self.charge(pc, 1)?;
             let consumes = matches!(mode, OperandAccess::TokenConsume | OperandAccess::Consume)
-                || (mode == OperandAccess::Move && s == STATE_OWNED);
+                || (mode == OperandAccess::Move && owned(s));
 
             if mode == OperandAccess::TokenConsume {
                 if s < STATE_TOKEN {
                     return Err(self.refuse(pc + 1 + i, "register is not a token"));
                 }
-            } else if !matches!(s, STATE_VALUE | STATE_OWNED | STATE_BORROWED) {
+            } else if !matches!(
+                s,
+                STATE_VALUE | STATE_OWNED | STATE_BORROWED | STATE_APP_METHOD
+            ) {
                 return Err(self.refuse(pc + 1 + i, "register is not readable"));
             }
             if mode == OperandAccess::Move {
                 move_state = s;
             }
             let is_ref = self.file.types.is_reference(self.fn_def.register_types[r]);
-            if consumes && is_ref && mode != OperandAccess::TokenConsume && s != STATE_OWNED {
+            if consumes && is_ref && mode != OperandAccess::TokenConsume && !owned(s) {
                 return Err(self.refuse(pc + 1 + i, "consume needs an owned reference"));
             }
             if is_ref || mode == OperandAccess::TokenConsume {
@@ -1979,7 +2131,7 @@ impl<'a> Flow<'a> {
             }
             let r = a[i as usize] as usize;
             let is_ref = self.file.types.is_reference(self.fn_def.register_types[r]);
-            if mode == OperandAccess::TokenConsume || (is_ref && state[r] == STATE_OWNED) {
+            if mode == OperandAccess::TokenConsume || (is_ref && owned(state[r])) {
                 undo.push(Undo {
                     reg: r as u32,
                     state: state[r],
@@ -1997,7 +2149,7 @@ impl<'a> Flow<'a> {
                 continue;
             }
             let r = a[i as usize] as usize;
-            if state[r] == STATE_OWNED || state[r] >= STATE_TOKEN {
+            if owned(state[r]) || state[r] >= STATE_TOKEN {
                 return Err(self.refuse(pc + 1 + i, "write overwrites ownership or token"));
             }
             undo.push(Undo {
@@ -2008,6 +2160,8 @@ impl<'a> Flow<'a> {
                 STATE_TOKEN + self.reset[pc as usize]
             } else if op == Opcode::Clear {
                 STATE_UNDEFINED
+            } else if app_method {
+                STATE_APP_METHOD
             } else if op == Opcode::Move {
                 move_state
             } else if self.file.types.is_reference(self.fn_def.register_types[r]) {
@@ -2020,7 +2174,10 @@ impl<'a> Flow<'a> {
                 STATE_VALUE
             };
             if visitor.is_some() {
-                self.readable[r] = matches!(state[r], STATE_VALUE | STATE_OWNED | STATE_BORROWED);
+                self.readable[r] = matches!(
+                    state[r],
+                    STATE_VALUE | STATE_OWNED | STATE_BORROWED | STATE_APP_METHOD
+                );
             }
         }
 
@@ -2038,7 +2195,7 @@ impl<'a> Flow<'a> {
         if matches!(op, Opcode::Ret | Opcode::TailCall | Opcode::TailCallClosure) {
             for &s in &state[..reg_count] {
                 self.charge(pc, 1)?;
-                if s == STATE_OWNED || s >= STATE_TOKEN {
+                if owned(s) || s >= STATE_TOKEN {
                     return Err(self.refuse(pc, "return leaves ownership or token"));
                 }
             }
@@ -2076,7 +2233,10 @@ impl<'a> Flow<'a> {
         }
         if visitor.is_some() {
             for (slot, &st) in self.readable.iter_mut().zip(&state[..reg_count]) {
-                *slot = matches!(st, STATE_VALUE | STATE_OWNED | STATE_BORROWED);
+                *slot = matches!(
+                    st,
+                    STATE_VALUE | STATE_OWNED | STATE_BORROWED | STATE_APP_METHOD
+                );
             }
         }
 
@@ -2149,8 +2309,10 @@ impl<'a> Flow<'a> {
                     let r = change.reg as usize;
                     state[r] = change.state;
                     if visitor.is_some() && r < reg_count {
-                        self.readable[r] =
-                            matches!(change.state, STATE_VALUE | STATE_OWNED | STATE_BORROWED);
+                        self.readable[r] = matches!(
+                            change.state,
+                            STATE_VALUE | STATE_OWNED | STATE_BORROWED | STATE_APP_METHOD
+                        );
                     }
                 }
             }
@@ -2223,13 +2385,381 @@ pub(crate) fn verify_module_with_site(file: &BytecodeFile) -> Result<(), (LoadEr
             .map_err(|e| (e, Some(i)))?;
     }
 
-    verify_sqlite_stats_not_in_prod(file)?;
+    verify_cross_function_rules(file)?;
 
     Ok(())
 }
 
-fn verify_sqlite_stats_not_in_prod(file: &BytecodeFile) -> Result<(), (LoadError, Option<u32>)> {
+type RegisterUse = (usize, u32, u32);
+
+fn instruction_at(f: &FunctionDef, pc: u32) -> Result<(Opcode, &[u32], u32), LoadError> {
+    let end = next_pc(f, pc)?;
+    let op = Opcode::from_u16((f.code[pc as usize] & OPCODE_MASK) as u16)
+        .ok_or_else(|| LoadError::invalid(PAYLOAD_OFFSET, "unknown opcode"))?;
+    Ok((op, &f.code[pc as usize + 1..end as usize], end))
+}
+
+fn promise_subject_map(file: &BytecodeFile) -> std::collections::HashMap<usize, usize> {
+    let mut by_name = std::collections::HashMap::<(u32, &str), usize>::new();
+    for (i, f) in file.functions.iter().enumerate() {
+        if f.kind == FunctionKind::Function {
+            by_name.insert((f.module, file.function_name(i as u32)), i);
+        }
+    }
+    let mut out = std::collections::HashMap::new();
+    for (i, f) in file.functions.iter().enumerate() {
+        if f.kind == FunctionKind::Promise
+            && let Some((prefix, _)) = file.function_name(i as u32).rsplit_once(".promise.")
+            && let Some(&subj) = by_name.get(&(f.module, prefix))
+        {
+            out.insert(i, subj);
+        }
+    }
+    out
+}
+
+fn externally_callable_functions(file: &BytecodeFile) -> Result<Vec<bool>, LoadError> {
     let n = file.functions.len();
+    let mut ext = vec![false; n];
+    for &idx in &file.init {
+        if let Some(slot) = ext.get_mut(idx as usize) {
+            *slot = true;
+        }
+    }
+    for svc in &file.services {
+        if let Some(slot) = ext.get_mut(svc.start as usize) {
+            *slot = true;
+        }
+        for tool in &svc.tools {
+            if let Some(slot) = ext.get_mut(tool.function as usize) {
+                *slot = true;
+            }
+        }
+        for timer in &svc.timers {
+            if let Some(slot) = ext.get_mut(timer.function as usize) {
+                *slot = true;
+            }
+        }
+    }
+    for c in &file.constants {
+        if let ConstantValue::Closure(callee) = c.value
+            && let Some(slot) = ext.get_mut(callee as usize)
+        {
+            *slot = true;
+        }
+    }
+    for (i, f) in file.functions.iter().enumerate() {
+        if matches!(f.kind, FunctionKind::Test | FunctionKind::Example) {
+            ext[i] = true;
+        }
+        let name = file.function_name(i as u32);
+        if (f.module == 0 && name == "main")
+            || name.ends_with(".%api.wire")
+            || name.ends_with(".%api.job")
+        {
+            ext[i] = true;
+        }
+        let mut pc = 0;
+        while (pc as usize) < f.code.len() {
+            let (op, a, end) = instruction_at(f, pc)?;
+            if op == Opcode::MakeClosure
+                && let Some(slot) = ext.get_mut(a[1] as usize)
+            {
+                *slot = true;
+            }
+            pc = end;
+        }
+    }
+    Ok(ext)
+}
+
+fn mark_fn_regs(file: &BytecodeFile, f: &FunctionDef, regs: &[u32], stored: &mut [bool]) {
+    for &r in regs {
+        if file.types.get(f.register_types[r as usize]).kind == TypeKind::Function {
+            stored[r as usize] = true;
+        }
+    }
+}
+
+fn scan_closure_storage_in_fn(
+    file: &BytecodeFile,
+    i: usize,
+    f: &FunctionDef,
+    reg_stored: &mut [bool],
+    copy_edges: &mut Vec<(usize, u32, usize, u32)>,
+    closures: &mut Vec<(usize, u32, usize)>,
+    has_make_closure: &mut [bool],
+) -> Result<(), LoadError> {
+    let is_fn = |r: u32| file.types.get(f.register_types[r as usize]).kind == TypeKind::Function;
+    let mut pc = 0;
+    while (pc as usize) < f.code.len() {
+        let (op, a, end) = instruction_at(f, pc)?;
+        match op {
+            Opcode::Move | Opcode::Dup if is_fn(a[0]) && is_fn(a[1]) => {
+                copy_edges.push((i, a[0], i, a[1]));
+            }
+            Opcode::Call | Opcode::TailCall => {
+                let pos = usize::from(op == Opcode::Call);
+                for (slot, &arg) in a[pos + 1..].iter().enumerate() {
+                    if is_fn(arg) {
+                        copy_edges.push((a[pos] as usize, slot as u32, i, arg));
+                    }
+                }
+            }
+            Opcode::MakeClosure => {
+                let callee = a[1] as usize;
+                if callee < has_make_closure.len() {
+                    has_make_closure[callee] = true;
+                    closures.push((i, a[0], callee));
+                }
+                for &cap in &a[2..] {
+                    if is_fn(cap) {
+                        copy_edges.push((i, a[0], i, cap));
+                    }
+                }
+            }
+            Opcode::CallClosure => mark_fn_regs(file, f, &a[2..], reg_stored),
+            Opcode::TailCallClosure => mark_fn_regs(file, f, &a[1..], reg_stored),
+            Opcode::Drop => {}
+            Opcode::Prim if PrimId::from_u32(a[1]) == Some(PrimId::TextStructural) => {}
+            Opcode::Host
+                if matches!(
+                    HostOpId::from_u32(a[1]),
+                    Some(HostOpId::ProcessesSpawn | HostOpId::ProcessesSpawnLinked)
+                ) => {}
+            Opcode::Ret => mark_fn_regs(file, f, &a[..1], reg_stored),
+            Opcode::SetGlobal => mark_fn_regs(file, f, &a[1..2], reg_stored),
+            Opcode::Construct => mark_fn_regs(file, f, &a[2..], reg_stored),
+            Opcode::Reuse | Opcode::MakeCase | Opcode::Prim => {
+                mark_fn_regs(file, f, &a[3..], reg_stored);
+            }
+            Opcode::SetField => mark_fn_regs(file, f, &a[3..4], reg_stored),
+            _ => {}
+        }
+        pc = end;
+    }
+    Ok(())
+}
+
+fn stored_closure_captures(
+    file: &BytecodeFile,
+) -> Result<std::collections::HashMap<u32, Vec<u32>>, LoadError> {
+    let n = file.functions.len();
+    let mut reg_stored: Vec<Vec<bool>> = file
+        .functions
+        .iter()
+        .map(|f| vec![false; f.register_types.len()])
+        .collect();
+    let mut copy_edges = Vec::new();
+    let mut closures = Vec::new();
+    let mut has_make_closure = vec![false; n];
+
+    for (i, f) in file.functions.iter().enumerate() {
+        scan_closure_storage_in_fn(
+            file,
+            i,
+            f,
+            &mut reg_stored[i],
+            &mut copy_edges,
+            &mut closures,
+            &mut has_make_closure,
+        )?;
+    }
+
+    loop {
+        let mut changed = false;
+        for &(dst_f, dst_r, src_f, src_r) in &copy_edges {
+            if reg_stored
+                .get(dst_f)
+                .and_then(|v| v.get(dst_r as usize))
+                .copied()
+                .unwrap_or(false)
+                && !reg_stored[src_f][src_r as usize]
+            {
+                reg_stored[src_f][src_r as usize] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut captures = std::collections::HashMap::<u32, Vec<u32>>::new();
+    for (i, dst, callee) in closures {
+        if reg_stored[i][dst as usize] {
+            let fn_ty = file.functions[i].register_types[dst as usize];
+            captures
+                .entry(fn_ty)
+                .or_default()
+                .extend(&file.functions[callee].capture_types);
+        }
+    }
+    for layout in &file.types.layouts {
+        if layout.kind == LayoutKind::Closure
+            && !has_make_closure
+                .get(layout.function as usize)
+                .copied()
+                .unwrap_or(false)
+        {
+            captures
+                .entry(layout.ty)
+                .or_default()
+                .extend(&layout.fields);
+        }
+    }
+    Ok(captures)
+}
+
+fn worker_capture_types(
+    file: &BytecodeFile,
+    mut pending: Vec<RegisterUse>,
+) -> Result<Vec<u32>, LoadError> {
+    use std::collections::{HashMap, HashSet};
+    let mut incoming = HashMap::<(usize, u32), Vec<RegisterUse>>::new();
+    let mut predecessors = HashMap::<(usize, u32), Vec<u32>>::new();
+    let mut budget = 0usize;
+    for (i, f) in file.functions.iter().enumerate() {
+        budget = budget.saturating_add(
+            f.code
+                .len()
+                .saturating_mul(MO_LIMIT_VERIFY_WORK_PER_WORD as usize),
+        );
+        let mut pc = 0;
+        while (pc as usize) < f.code.len() {
+            let (op, a, end) = instruction_at(f, pc)?;
+            if matches!(op, Opcode::Call | Opcode::TailCall) {
+                let pos = usize::from(op == Opcode::Call);
+                for (slot, &r) in a[pos + 1..].iter().enumerate() {
+                    if file.types.get(f.register_types[r as usize]).kind == TypeKind::Function {
+                        incoming
+                            .entry((a[pos] as usize, slot as u32))
+                            .or_default()
+                            .push((i, pc, r));
+                    }
+                }
+            }
+            let targets = match op {
+                Opcode::Jump => a,
+                Opcode::Branch | Opcode::Switch => &a[1..],
+                _ if is_terminal(op) => &[],
+                _ => std::slice::from_ref(&end),
+            };
+            for &target in targets {
+                predecessors.entry((i, target)).or_default().push(pc);
+            }
+            pc = end;
+        }
+    }
+    for (promise_fn, subj_fn) in promise_subject_map(file) {
+        let subj_params = file.functions[subj_fn].parameters.len();
+        for slot in 0..subj_params as u32 {
+            if let Some(sites) = incoming.get(&(subj_fn, slot)).cloned() {
+                incoming
+                    .entry((promise_fn, slot))
+                    .or_default()
+                    .extend(sites);
+            }
+        }
+    }
+    let ext = externally_callable_functions(file)?;
+    let mut seen = HashSet::new();
+    let mut stored = Vec::new();
+    while let Some(site @ (i, pc, r)) = pending.pop() {
+        if !seen.insert(site) {
+            continue;
+        }
+        let f = &file.functions[i];
+        if pc == 0 && (r as usize) < f.parameters.len() {
+            let args = incoming.get(&(i, r));
+            if let Some(sites) = args {
+                pending.extend(sites);
+            }
+            let param_ty = f.register_types[r as usize];
+            let is_env = file.types.get(param_ty).kind == TypeKind::Env;
+            if args.is_none() || (ext[i] && !is_env) {
+                stored.push(param_ty);
+            }
+        }
+        for &prev in predecessors.get(&(i, pc)).into_iter().flatten() {
+            budget = budget.checked_sub(1).ok_or_else(|| {
+                LoadError::invalid(PAYLOAD_OFFSET, "process capture verification work limit")
+            })?;
+            let (op, a, _) = instruction_at(f, prev)?;
+            if !op
+                .info()
+                .fixed
+                .iter()
+                .zip(a)
+                .any(|(operand, &reg)| operand.access == OperandAccess::Write && reg == r)
+            {
+                pending.push((i, prev, r));
+                continue;
+            }
+            match op {
+                Opcode::Move | Opcode::Dup => pending.push((i, prev, a[1])),
+                Opcode::Const => {}
+                Opcode::MakeClosure => {
+                    for &captured in &a[2..] {
+                        let ty = f.register_types[captured as usize];
+                        if file.types.get(ty).kind == TypeKind::Function {
+                            pending.push((i, prev, captured));
+                        } else {
+                            stored.push(ty);
+                        }
+                    }
+                }
+                _ => stored.push(f.register_types[r as usize]),
+            }
+        }
+    }
+    Ok(stored)
+}
+
+fn verify_spawn_captures(file: &BytecodeFile, workers: Vec<RegisterUse>) -> Result<(), LoadError> {
+    if workers.is_empty() {
+        return Ok(());
+    }
+    let mut pending = worker_capture_types(file, workers)?;
+    let mut captures = stored_closure_captures(file)?;
+    let mut seen = vec![false; file.types.items.len()];
+    while let Some(id) = pending.pop() {
+        if std::mem::replace(&mut seen[id as usize], true) {
+            continue;
+        }
+        let ty = file.types.get(id);
+        if ty.name.as_deref() == Some(mo_def::API_TEST_APP)
+            || ty.kind == TypeKind::Env
+            || matches!(
+                ty.capability,
+                Some(
+                    Capability::Mailbox
+                        | Capability::File
+                        | Capability::Connection
+                        | Capability::Database
+                        | Capability::Process
+                        | Capability::Random
+                )
+            )
+        {
+            return Err(LoadError::invalid(PAYLOAD_OFFSET, "unsafe process capture"));
+        }
+        if ty.kind == TypeKind::Function {
+            if let Some(fields) = captures.remove(&id) {
+                pending.extend(fields);
+            }
+        } else {
+            pending.extend(&ty.parameters);
+            pending.extend(ty.fields.iter().map(|f| f.ty));
+            pending.extend(ty.cases.iter().flat_map(|c| c.fields.iter().map(|f| f.ty)));
+        }
+    }
+    Ok(())
+}
+
+fn verify_cross_function_rules(file: &BytecodeFile) -> Result<(), (LoadError, Option<u32>)> {
+    let n = file.functions.len();
+    let mut workers = Vec::new();
     let mut reaches = vec![false; n];
     let mut callers = vec![Vec::new(); n];
 
@@ -2240,6 +2770,12 @@ fn verify_sqlite_stats_not_in_prod(file: &BytecodeFile) -> Result<(), (LoadError
             let op_num = (head & OPCODE_MASK) as u16;
             let a = &fn_def.code[pc as usize + 1..];
             if op_num == Opcode::Host.number() {
+                if matches!(
+                    HostOpId::from_u32(a[1]),
+                    Some(HostOpId::ProcessesSpawn | HostOpId::ProcessesSpawnLinked)
+                ) {
+                    workers.push((i, pc, a[4]));
+                }
                 if let Some(host_op) = HostOpId::from_u32(a[1])
                     && matches!(
                         host_op,
@@ -2267,6 +2803,7 @@ fn verify_sqlite_stats_not_in_prod(file: &BytecodeFile) -> Result<(), (LoadError
         }
     }
 
+    verify_spawn_captures(file, workers).map_err(|e| (e, None))?;
     let mut pending: Vec<_> = reaches
         .iter()
         .enumerate()

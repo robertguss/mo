@@ -28,6 +28,8 @@ struct CapturesCtx<'a> {
     diags: &'a mut DiagBag,
     span: Span,
     free: Vec<u32>,
+    spawn: Vec<u32>,
+    message: Vec<u32>,
     seen: HashSet<ProofId>,
     reporting: bool,
     changed: bool,
@@ -189,20 +191,48 @@ impl<'a> CapturesCtx<'a> {
         let Some(callee_idx) = callee else {
             return true;
         };
-        if self.free[callee_idx] == 0 {
+        let required = self.free[callee_idx] | self.spawn[callee_idx] | self.message[callee_idx];
+        if required == 0 {
             return true;
         }
         for arg in arguments {
             let Some(slot) = self.signatures.types.get(arg.parameter).param_slot() else {
                 continue;
             };
-            if (self.free[callee_idx] & (1u32 << slot)) == 0 {
+            let bit = 1u32 << slot;
+            if required & bit == 0 {
                 continue;
             }
             let mut parameters = 0u32;
             let mut capability = false;
             if !self.stored(arg.ty, &mut parameters, &mut capability, 0) {
                 return false;
+            }
+            let spawn = self.spawn[callee_idx] & bit != 0;
+            let message = self.message[callee_idx] & bit != 0;
+            if spawn || message {
+                let transfer = self.signatures.transfer(arg.ty);
+                if self.reporting
+                    && ((spawn && transfer.single_owner) || (message && transfer.unsafe_message))
+                {
+                    return self.report(ErrorCode::CapabilityCapture,
+                        if message && transfer.unsafe_message { "a type argument is unsafe in a process message" } else { "a type argument captures a single-owner handle across spawn" },
+                        Some("Process transfer restrictions apply through generic calls (reference 11.4)."));
+                }
+                if let Some(id) = caller {
+                    for (applies, mask) in [
+                        (spawn, &mut self.spawn[id.index()]),
+                        (message, &mut self.message[id.index()]),
+                    ] {
+                        if applies && parameters & !*mask != 0 {
+                            *mask |= parameters;
+                            self.changed = true;
+                        }
+                    }
+                }
+            }
+            if self.free[callee_idx] & bit == 0 {
+                continue;
             }
             if capability {
                 if self.reporting {
@@ -462,15 +492,113 @@ fn is_callee_param_non_escaping(
     false
 }
 
+fn build_body_parents(body: &CheckedBody) -> Vec<Option<(usize, usize)>> {
+    let mut parents = vec![None; body.items.len()];
+    for (pid, row) in body.items.iter().enumerate() {
+        for (slot, &op_id) in row.operands.iter().enumerate() {
+            parents[op_id.index()] = Some((pid, slot));
+        }
+    }
+    parents
+}
+
+type BodyParents = Vec<Option<(usize, usize)>>;
+
+struct SubjectSpec {
+    spec_idx: usize,
+    parents: BodyParents,
+}
+
+struct NonEscapingEnv<'a> {
+    interfaces: &'a ModuleInterfaces,
+    signatures: &'a Signatures,
+    non_escaping: &'a [u32],
+    sym_to_func: &'a HashMap<SymRef, usize>,
+}
+
+fn binding_non_escaping_in_body(
+    env: &NonEscapingEnv<'_>,
+    tree: &SyntaxTree,
+    body: &CheckedBody,
+    parents: &[Option<(usize, usize)>],
+    bid: crate::ids::CheckedBindingId,
+) -> bool {
+    for (r_idx, row) in body.items.iter().enumerate() {
+        if row.binding != Some(bid) || !row.operands.is_empty() {
+            continue;
+        }
+        let mut cur = r_idx;
+        let use_ok = loop {
+            let Some((p_idx, slot)) = parents[cur] else {
+                break false;
+            };
+            let p = &body.items[p_idx];
+            if tree.node(p.syntax).kind == SyntaxKind::Group {
+                cur = p_idx;
+                continue;
+            }
+            if is_indirect_fn_call(p, tree) && slot == 0 {
+                break true;
+            }
+            if is_direct_fn_call(p, env.interfaces) {
+                let param_idx = if p.receiver.is_some() && p.operands.first().copied() == p.receiver
+                {
+                    Some(slot as u32)
+                } else if slot >= 1 {
+                    Some((slot - 1) as u32)
+                } else {
+                    None
+                };
+                if let Some(pi) = param_idx {
+                    break is_callee_param_non_escaping(
+                        p.symbol,
+                        p.native.as_deref(),
+                        pi,
+                        env.non_escaping,
+                        env.sym_to_func,
+                        env.signatures,
+                    );
+                }
+            }
+            break false;
+        };
+        if !use_ok {
+            return false;
+        }
+    }
+    for lam in &body.lambdas {
+        if !lam.captures.contains(&bid) {
+            continue;
+        }
+        let lam_ok = lam.scoped_call.as_ref().is_some_and(|sc| {
+            is_callee_param_non_escaping(
+                sc.callee_symbol,
+                sc.callee_native.as_deref(),
+                sc.param_index,
+                env.non_escaping,
+                env.sym_to_func,
+                env.signatures,
+            )
+        });
+        if !lam_ok {
+            return false;
+        }
+    }
+    true
+}
+
 fn compute_non_escaping_params(
     modules: &ModuleSet,
     interfaces: &ModuleInterfaces,
     signatures: &Signatures,
     functions: &[CheckedFunction],
+    specs: &[CheckedSpec],
 ) -> (Vec<u32>, HashMap<SymRef, usize>) {
     let mut sym_to_func = HashMap::with_capacity(functions.len());
     let mut non_escaping = vec![0u32; functions.len()];
-    let mut fn_parents: Vec<Vec<Option<(usize, usize)>>> = Vec::with_capacity(functions.len());
+    let mut fn_parents: Vec<BodyParents> = Vec::with_capacity(functions.len());
+    let mut subject_specs: Vec<Vec<SubjectSpec>> =
+        (0..functions.len()).map(|_| Vec::new()).collect();
 
     for (i, func) in functions.iter().enumerate() {
         sym_to_func.insert(func.symbol, i);
@@ -483,17 +611,23 @@ fn compute_non_escaping_params(
             }
         }
         non_escaping[i] = mask;
-        if mask == 0 {
-            fn_parents.push(Vec::new());
-            continue;
+        fn_parents.push(if mask == 0 {
+            Vec::new()
+        } else {
+            build_body_parents(body)
+        });
+    }
+
+    for (s_idx, spec) in specs.iter().enumerate() {
+        if let Some(subj) = spec.subject
+            && non_escaping[subj.index()] != 0
+            && !spec.parameters.is_empty()
+        {
+            subject_specs[subj.index()].push(SubjectSpec {
+                spec_idx: s_idx,
+                parents: build_body_parents(&spec.body),
+            });
         }
-        let mut parents = vec![None; body.items.len()];
-        for (pid, row) in body.items.iter().enumerate() {
-            for (slot, &op_id) in row.operands.iter().enumerate() {
-                parents[op_id.index()] = Some((pid, slot));
-            }
-        }
-        fn_parents.push(parents);
     }
 
     loop {
@@ -507,76 +641,33 @@ fn compute_non_escaping_params(
                 .module(interfaces.symbol(func.symbol).module)
                 .syntax
                 .tree;
-            let body = &func.body;
-            let parents = &fn_parents[i];
             for (k, &bid) in func.parameters.iter().take(32).enumerate() {
                 if (mask & (1u32 << k)) == 0 {
                     continue;
                 }
-                let mut safe = true;
-                for (r_idx, row) in body.items.iter().enumerate() {
-                    if row.binding != Some(bid) || !row.operands.is_empty() {
-                        continue;
-                    }
-                    let mut cur = r_idx;
-                    let use_ok = loop {
-                        let Some((p_idx, slot)) = parents[cur] else {
-                            break false;
-                        };
-                        let p = &body.items[p_idx];
-                        if tree.node(p.syntax).kind == SyntaxKind::Group {
-                            cur = p_idx;
-                            continue;
-                        }
-                        if is_indirect_fn_call(p, tree) && slot == 0 {
-                            break true;
-                        }
-                        if is_direct_fn_call(p, interfaces) {
-                            let param_idx = if p.receiver.is_some()
-                                && p.operands.first().copied() == p.receiver
-                            {
-                                Some(slot as u32)
-                            } else if slot >= 1 {
-                                Some((slot - 1) as u32)
-                            } else {
-                                None
-                            };
-                            if let Some(pi) = param_idx {
-                                break is_callee_param_non_escaping(
-                                    p.symbol,
-                                    p.native.as_deref(),
-                                    pi,
-                                    &non_escaping,
-                                    &sym_to_func,
-                                    signatures,
-                                );
-                            }
-                        }
-                        break false;
-                    };
-                    if !use_ok {
-                        safe = false;
-                        break;
-                    }
-                }
+                let env = NonEscapingEnv {
+                    interfaces,
+                    signatures,
+                    non_escaping: &non_escaping,
+                    sym_to_func: &sym_to_func,
+                };
+                let mut safe =
+                    binding_non_escaping_in_body(&env, tree, &func.body, &fn_parents[i], bid);
                 if safe {
-                    for lam in &body.lambdas {
-                        if !lam.captures.contains(&bid) {
-                            continue;
-                        }
-                        let lam_ok = lam.scoped_call.as_ref().is_some_and(|sc| {
-                            is_callee_param_non_escaping(
-                                sc.callee_symbol,
-                                sc.callee_native.as_deref(),
-                                sc.param_index,
-                                &non_escaping,
-                                &sym_to_func,
-                                signatures,
-                            )
-                        });
-                        if !lam_ok {
-                            safe = false;
-                            break;
+                    for sp in &subject_specs[i] {
+                        let spec = &specs[sp.spec_idx];
+                        if let Some(&s_bid) = spec.parameters.get(k) {
+                            let stree = &modules.module(spec.module).syntax.tree;
+                            if !binding_non_escaping_in_body(
+                                &env,
+                                stree,
+                                &spec.body,
+                                &sp.parents,
+                                s_bid,
+                            ) {
+                                safe = false;
+                                break;
+                            }
                         }
                     }
                 }
@@ -595,25 +686,6 @@ fn compute_non_escaping_params(
     (non_escaping, sym_to_func)
 }
 
-pub(crate) fn task_accepts_capture(ty: &crate::types::SourceType) -> bool {
-    ty.kind == SourceTypeKind::Named
-        && ty.module.is_none()
-        && matches!(
-            ty.name.as_str(),
-            "Network"
-                | "Files"
-                | "ReadFiles"
-                | "Command"
-                | "Sqlite"
-                | "Clock"
-                | "Env"
-                | "Args"
-                | "SecureRandom"
-                | "Console"
-                | "Actor"
-        )
-}
-
 fn check_body_scoped_captures(
     body: &CheckedBody,
     non_escaping: &[u32],
@@ -625,7 +697,6 @@ fn check_body_scoped_captures(
     let mut escaping_generic = 0u32;
     for lam in &body.lambdas {
         if lam.scoped_call.as_ref().is_some_and(|call| call.task) {
-            escaping_generic |= lam.generic_captures;
             continue;
         }
 
@@ -681,11 +752,14 @@ pub fn check_capture_arguments(
     let (non_escaping, sym_to_func) = if functions.is_empty() {
         (Vec::new(), HashMap::new())
     } else {
-        compute_non_escaping_params(modules, interfaces, signatures, functions)
+        compute_non_escaping_params(modules, interfaces, signatures, functions, specs)
     };
 
     let mut any_cap_error = false;
     let mut free = vec![0u32; functions.len()];
+    let mut spawn = vec![0; functions.len()];
+    let mut message = vec![0; functions.len()];
+    let mut transfers = HashMap::new();
     let mut any = 0u32;
     for (i, func) in functions.iter().enumerate() {
         let esc = check_body_scoped_captures(
@@ -697,7 +771,19 @@ pub fn check_capture_arguments(
             &mut any_cap_error,
         );
         free[i] = func.body.capture_free_parameters | esc;
-        any |= free[i];
+        for lam in &func.body.lambdas {
+            if let Some(call) = &lam.scoped_call
+                && call.task
+            {
+                spawn[i] |= lam.generic_captures;
+            }
+        }
+        for item in &func.body.items {
+            message[i] |= signatures
+                .transfer_cached(item.ty, &mut transfers)
+                .payload_parameters;
+        }
+        any |= free[i] | spawn[i] | message[i];
     }
     for spec in specs {
         let esc = check_body_scoped_captures(
@@ -709,9 +795,22 @@ pub fn check_capture_arguments(
             &mut any_cap_error,
         );
         if let Some(subj) = spec.subject {
+            let idx = subj.index();
             let combined = spec.body.capture_free_parameters | esc;
-            free[subj.index()] |= combined;
-            any |= combined;
+            free[idx] |= combined;
+            for lam in &spec.body.lambdas {
+                if let Some(call) = &lam.scoped_call
+                    && call.task
+                {
+                    spawn[idx] |= lam.generic_captures;
+                }
+            }
+            for item in &spec.body.items {
+                message[idx] |= signatures
+                    .transfer_cached(item.ty, &mut transfers)
+                    .payload_parameters;
+            }
+            any |= combined | spawn[idx] | message[idx];
         }
     }
     for c in constants {
@@ -783,6 +882,8 @@ pub fn check_capture_arguments(
         diags,
         span: modules.module(ModuleId(0)).syntax.span,
         free,
+        spawn,
+        message,
         seen: HashSet::new(),
         reporting: false,
         changed: false,
@@ -829,6 +930,8 @@ pub fn check_service_purity(
         diags,
         span,
         free: Vec::new(),
+        spawn: Vec::new(),
+        message: Vec::new(),
         seen: HashSet::new(),
         reporting: false,
         changed: false,

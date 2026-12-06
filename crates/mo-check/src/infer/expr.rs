@@ -934,14 +934,7 @@ impl<'a> InferState<'a> {
             .filter(|&n| self.node(n).kind == SyntaxKind::Call)
             .and_then(|n| self.node(n).children.first().copied().flatten());
         let builtin = if start_call_args.is_some() {
-            builtin_case_by_name(
-                self.node_text(name_nid),
-                if qualified {
-                    Some(self.node_text(c0))
-                } else {
-                    None
-                },
-            )
+            self.resolve_builtin_case(name_nid, qualified.then_some(c0))
         } else {
             None
         };
@@ -1261,9 +1254,19 @@ impl<'a> InferState<'a> {
         self.result = arg_terms[param_count];
         for (i, ch) in param_children.iter().enumerate() {
             let Some(pnid) = *ch else {
+                self.result = old_result;
+                self.lambda_frame = old_frame;
+                self.capture_loop = old_loop;
+                self.loops = old_loops;
+                self.lambda_depth -= 1;
                 return InferValue::none();
             };
             if !self.bind(NameRef::Syntax(pnid), arg_terms[i], false) {
+                self.result = old_result;
+                self.lambda_frame = old_frame;
+                self.capture_loop = old_loop;
+                self.loops = old_loops;
+                self.lambda_depth -= 1;
                 return InferValue::none();
             }
             if let Some(lam_id) = new_lam_id {
@@ -1276,14 +1279,14 @@ impl<'a> InferState<'a> {
         } else {
             self.infer_as(body_nid, Some(self.result), Some(ErrorCode::ResultType))
         };
-        if body.ty.is_none() || !self.leave(mark) {
-            return InferValue::none();
-        }
         self.result = old_result;
         self.lambda_frame = old_frame;
         self.capture_loop = old_loop;
         self.loops = old_loops;
         self.lambda_depth -= 1;
+        if body.ty.is_none() || !self.leave(mark) {
+            return InferValue::none();
+        }
         if let Some(gid) = emitted.graph {
             self.emitted[gid.index()].operands[0] = body.note;
         }

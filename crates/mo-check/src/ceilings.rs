@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use mo_base::{DiagBag, Diagnostic, Span};
 use mo_def::ErrorCode;
@@ -39,11 +39,11 @@ fn capabilities_in(
     }
 }
 
-fn check_body(
+fn check_uses(
     program: &CheckedProgram,
     fields: &Fields,
     module: ModuleId,
-    body: &CheckedBody,
+    uses: impl IntoIterator<Item = (Span, TypeId)>,
     diags: &mut DiagBag,
 ) {
     let owner = program.modules.module(module);
@@ -54,16 +54,6 @@ fn check_body(
     else {
         return;
     };
-    let tree = &owner.syntax.tree;
-    let uses = body
-        .bindings
-        .iter()
-        .map(|binding| (binding.span, binding.ty))
-        .chain(
-            body.items
-                .iter()
-                .map(|expression| (tree.node(expression.syntax).span, expression.ty)),
-        );
     let mut clean = BTreeSet::new();
     let mut reported = BTreeSet::new();
     for (span, ty) in uses {
@@ -84,6 +74,27 @@ fn check_body(
     }
 }
 
+fn check_body(
+    program: &CheckedProgram,
+    fields: &Fields,
+    module: ModuleId,
+    body: &CheckedBody,
+    diags: &mut DiagBag,
+) {
+    let owner = program.modules.module(module);
+    let tree = &owner.syntax.tree;
+    let uses = body
+        .bindings
+        .iter()
+        .map(|binding| (binding.span, binding.ty))
+        .chain(
+            body.items
+                .iter()
+                .map(|expression| (tree.node(expression.syntax).span, expression.ty)),
+        );
+    check_uses(program, fields, module, uses, diags);
+}
+
 fn report(diags: &mut DiagBag, span: Span, capability: &str, inside: bool, allow: &[String]) {
     let listed: Vec<String> = allow.iter().map(|name| format!("\"{name}\"")).collect();
     let listed = listed.join(", ");
@@ -100,6 +111,58 @@ fn report(diags: &mut DiagBag, span: Span, capability: &str, inside: bool, allow
     );
 }
 
+pub(crate) fn check_messages(program: &CheckedProgram, diags: &mut DiagBag) {
+    let mut checked = BTreeSet::new();
+    let mut cache = HashMap::new();
+    let mut check = |ty, span| {
+        if checked.insert(ty)
+            && program
+                .signatures
+                .transfer_cached(ty, &mut cache)
+                .invalid_payload
+        {
+            let diagnostic = Diagnostic::new(
+                ErrorCode::CapabilityCapture,
+                span,
+                "a process message contains a capability, single-owner handle, actor or function",
+            )
+            .with_primary_text("unsafe message type")
+            .with_reason(
+                "Messages may contain only data, Pid, MonitorRef and ProcessId (reference 11.4).",
+            );
+            let _ = diags.push(diagnostic);
+        }
+    };
+    for data in &program.signatures.data {
+        for field in &data.fields {
+            check(field.ty, field.annotation_span);
+        }
+    }
+    for function in &program.signatures.functions {
+        if let Some(ty) = function.ty {
+            check(ty, program.interfaces.symbol(function.function).name_span);
+        }
+    }
+    let mut check_body = |module, body: &CheckedBody| {
+        let tree = &program.modules.module(module).syntax.tree;
+        for binding in &body.bindings {
+            check(binding.ty, binding.span);
+        }
+        for item in &body.items {
+            check(item.ty, tree.node(item.syntax).span);
+        }
+    };
+    visit_bodies(program, &mut check_body);
+    for service in &program.services {
+        for promise in &service.promises {
+            check_body(service.module, &promise.spec.body);
+            for anchor in &promise.anchors {
+                check_body(service.module, &anchor.body);
+            }
+        }
+    }
+}
+
 pub fn check_capability_ceilings(program: &CheckedProgram, diags: &mut DiagBag) {
     let mut fields = Fields::new();
     for data in &program.signatures.data {
@@ -111,28 +174,34 @@ pub fn check_capability_ceilings(program: &CheckedProgram, diags: &mut DiagBag) 
         }
     }
     let fields = &fields;
-    for function in &program.functions {
-        check_body(
+    for data in &program.signatures.data {
+        check_uses(
             program,
             fields,
-            function.symbol.module,
-            &function.body,
+            data.symbol.module,
+            data.fields.iter().map(|f| (f.annotation_span, f.ty)),
             diags,
         );
+    }
+    visit_bodies(program, |module, body| {
+        check_body(program, fields, module, body, diags)
+    });
+}
+
+fn visit_bodies(program: &CheckedProgram, mut visit: impl FnMut(ModuleId, &CheckedBody)) {
+    for spec in &program.specs {
+        visit(spec.module, &spec.body);
+    }
+    for function in &program.functions {
+        visit(function.symbol.module, &function.body);
     }
     for constant in &program.constants {
-        check_body(
-            program,
-            fields,
-            constant.symbol.module,
-            &constant.initializer,
-            diags,
-        );
+        visit(constant.symbol.module, &constant.initializer);
     }
     for service in &program.services {
-        check_body(program, fields, service.module, &service.initializer, diags);
+        visit(service.module, &service.initializer);
         for timer in &service.timers {
-            check_body(program, fields, service.module, &timer.interval, diags);
+            visit(service.module, &timer.interval);
         }
     }
 }

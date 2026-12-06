@@ -151,38 +151,23 @@ fn format_function_sig(prog: &CheckedProgram, sig: &FunctionSignature, out: &mut
     }
 }
 
-fn is_capability_name(name: &str) -> bool {
-    matches!(
-        name,
-        "Args"
-            | "Env"
-            | "Console"
-            | "Files"
-            | "ReadFiles"
-            | "Clock"
-            | "Random"
-            | "SecureRandom"
-            | "Network"
-            | "Sqlite"
-            | "Command"
-            | "Command.Process"
-            | "Files.File"
-            | "Sqlite.Database"
-    )
-}
-
 fn collect_caps_in_type(prog: &CheckedProgram, ty: TypeId, caps: &mut BTreeSet<String>) {
     let t = prog.signatures.types.get(ty);
-    if t.kind == SourceTypeKind::Named && t.module.is_none() && is_capability_name(&t.name) {
+    if t.kind == SourceTypeKind::Named
+        && t.module.is_none()
+        && mo_check::is_capability_name(&t.name)
+    {
         caps.insert(t.name.clone());
         return;
     }
     if t.kind == SourceTypeKind::Named
-        && t.module
-            .is_some_and(|m| prog.modules.module(m).name == "Sqlite")
-        && t.name == "Database"
+        && let Some(m) = t.module
     {
-        caps.insert("Sqlite.Database".to_string());
+        let qualified = format!("{}.{}", prog.modules.module(m).name, t.name);
+        if mo_check::is_capability_name(&qualified) {
+            caps.insert(qualified);
+            return;
+        }
     }
     for &arg in &t.arguments {
         collect_caps_in_type(prog, arg, caps);

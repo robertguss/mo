@@ -413,6 +413,9 @@ impl BcBuilder {
                 }
                 TypeKind::Capability => {
                     w(&mut body, t.capability.unwrap() as u32);
+                    for &parameter in &t.parameters {
+                        w(&mut body, parameter);
+                    }
                 }
             }
         }
@@ -2065,4 +2068,322 @@ fn collection_cursor_instructions_require_matching_register_types() {
         b.functions[function].parameters[1].ty = boolean;
         assert_reject(&b, "collection cursor operand type");
     }
+}
+
+fn app_type(b: &mut BcBuilder, unit: u32) -> (u32, u32) {
+    let send = b.add_fn_type(vec![unit], unit);
+    let job = b.add_fn_type(vec![unit, unit], unit);
+    let query = b.add_fn_type(vec![], unit);
+    let app = b.add_choice(
+        mo_def::API_TEST_APP,
+        &[(
+            "App",
+            vec![
+                (Some("send"), send),
+                (Some("run_job"), job),
+                (Some("routes"), query),
+                (Some("openapi_json"), query),
+            ],
+        )],
+    );
+    b.add_layout(
+        LayoutKind::Case,
+        app,
+        0,
+        NO_INDEX,
+        vec![send, job, query, query],
+    );
+    (app, query)
+}
+
+#[test]
+fn app_methods_can_be_called_but_cannot_escape_through_copies() {
+    let mut b = BcBuilder::new();
+    let unit = b.add_prim(TypeKind::Unit);
+    let (app, query) = app_type(&mut b, unit);
+    let mut code = Vec::new();
+    emit(&mut code, Opcode::Switch, 1, &[0, 3]);
+    emit(&mut code, Opcode::CaseField, 0, &[1, 0, 0, 2]);
+    emit(&mut code, Opcode::Dup, 0, &[2, 1]);
+    emit(&mut code, Opcode::Drop, 0, &[1]);
+    let mut call = code.clone();
+    emit(&mut call, Opcode::CallClosure, 0, &[3, 2]);
+    emit(&mut call, Opcode::Ret, 0, &[3]);
+    b.add_fn(
+        "routes",
+        FunctionKind::Function,
+        false,
+        vec![(app, ParamOwnership::Borrowed)],
+        unit,
+        vec![],
+        vec![app, query, query, unit],
+        call,
+    );
+    b.load_checked().unwrap();
+    b.types[app as usize].cases[0].fields.swap(2, 3);
+    assert_reject(&b, "invalid ApiTest.App method");
+    b.types[app as usize].cases[0].fields.swap(2, 3);
+    emit(&mut code, Opcode::Ret, 0, &[2]);
+    b.functions[0].code = code;
+    b.functions[0].result_type = query;
+    assert_reject(&b, "ApiTest.App method cannot escape");
+}
+
+#[test]
+fn spawn_requires_matching_mailbox_and_pid_and_typed_errors() {
+    let mut b = BcBuilder::new();
+    let int = b.add_prim(TypeKind::Int);
+    let unit = b.add_prim(TypeKind::Unit);
+    let processes = b.add_cap(Capability::Processes);
+    let pid = b.add_cap(Capability::Pid);
+    b.types[pid as usize].parameters.push(int);
+    let mailbox = b.add_cap(Capability::Mailbox);
+    b.types[mailbox as usize].parameters.push(int);
+    let worker = b.add_fn_type(vec![mailbox], unit);
+    let opts = b.add_record(
+        "SpawnOptions",
+        &[("mailbox_capacity", int), ("max_heap_bytes", int)],
+    );
+    b.add_layout(LayoutKind::Record, opts, NO_INDEX, NO_INDEX, vec![int, int]);
+    let error = b.add_choice(
+        "SpawnError",
+        &[
+            ("TooManyChildren", vec![]),
+            ("TooManyMailboxes", vec![]),
+            ("InvalidOptions", vec![]),
+            ("Shutdown", vec![]),
+        ],
+    );
+    let result = b.add_choice(
+        "Result",
+        &[("Ok", vec![(None, pid)]), ("Error", vec![(None, error)])],
+    );
+    let mut code = Vec::new();
+    emit(
+        &mut code,
+        Opcode::Host,
+        3,
+        &[3, HostOpId::ProcessesSpawn as u32, 0, 1, 2],
+    );
+    emit(&mut code, Opcode::Ret, 0, &[3]);
+    b.add_fn(
+        "spawn",
+        FunctionKind::Function,
+        false,
+        vec![
+            (processes, ParamOwnership::Borrowed),
+            (opts, ParamOwnership::Borrowed),
+            (worker, ParamOwnership::Borrowed),
+        ],
+        result,
+        vec![],
+        vec![processes, opts, worker, result],
+        code,
+    );
+    b.load_checked().unwrap();
+    let env = b.add_env_type(1);
+    let value = b.add_const(unit, ConstantValue::Immediate64([0; 8]));
+    let mut body = Vec::new();
+    emit(&mut body, Opcode::Drop, 0, &[0]);
+    emit(&mut body, Opcode::Drop, 0, &[1]);
+    emit(&mut body, Opcode::Const, 0, &[2, value]);
+    emit(&mut body, Opcode::Ret, 0, &[2]);
+    let closure = b.add_fn(
+        "worker",
+        FunctionKind::Closure,
+        false,
+        vec![(mailbox, ParamOwnership::Owned)],
+        unit,
+        vec![processes],
+        vec![mailbox, env, unit],
+        body,
+    );
+    let layout = b.add_layout(
+        LayoutKind::Closure,
+        worker,
+        NO_INDEX,
+        closure,
+        vec![processes],
+    );
+    b.load_checked().unwrap();
+    b.functions[closure as usize].capture_types[0] = mailbox;
+    b.layouts[layout as usize].fields[0] = mailbox;
+    assert_reject(&b, "unsafe process capture");
+    let mut invoke = Vec::new();
+    emit(&mut invoke, Opcode::MakeClosure, 1, &[3, closure, 2]);
+    emit(&mut invoke, Opcode::Call, 3, &[4, 0, 0, 1, 3]);
+    emit(&mut invoke, Opcode::Drop, 0, &[3]);
+    emit(&mut invoke, Opcode::Ret, 0, &[4]);
+    let caller = b.add_fn(
+        "forward",
+        FunctionKind::Function,
+        false,
+        vec![
+            (processes, ParamOwnership::Borrowed),
+            (opts, ParamOwnership::Borrowed),
+            (mailbox, ParamOwnership::Owned),
+        ],
+        result,
+        vec![],
+        vec![processes, opts, mailbox, worker, result],
+        invoke,
+    );
+    assert_reject(&b, "unsafe process capture");
+    let (app, query) = app_type(&mut b, unit);
+    let nested_app = b.add_tuple(vec![app, unit]);
+    let ordinary = b.add_tuple(vec![query, query, query, query]);
+    for (capture, allowed) in [(nested_app, false), (ordinary, true)] {
+        b.functions[caller as usize].parameters[2].ty = capture;
+        b.functions[caller as usize].register_types[2] = capture;
+        b.functions[closure as usize].capture_types[0] = capture;
+        b.layouts[layout as usize].fields[0] = capture;
+        if allowed {
+            b.load_checked().unwrap();
+        } else {
+            assert_reject(&b, "unsafe process capture");
+        }
+    }
+    b.functions[caller as usize].parameters[2].ty = processes;
+    b.functions[caller as usize].register_types[2] = processes;
+    b.functions[closure as usize].capture_types[0] = processes;
+    b.layouts[layout as usize].fields[0] = processes;
+    b.load_checked().unwrap();
+    b.types[pid as usize].parameters[0] = unit;
+    assert_reject(&b, "host signature or capability");
+    b.types[pid as usize].parameters[0] = int;
+    b.types[error as usize].cases.swap(0, 1);
+    assert_reject(&b, "host signature or capability");
+    b.types[error as usize].cases.swap(0, 1);
+    let nested = b.add_record("Envelope", &[("authority", processes)]);
+    b.types[pid as usize].parameters[0] = nested;
+    b.types[mailbox as usize].parameters[0] = nested;
+    assert_reject(&b, "unsafe process message type");
+}
+
+#[test]
+fn process_hostops_reject_retired_error_case_names() {
+    for receive in [true, false] {
+        let mut b = BcBuilder::new();
+        let int = b.add_prim(TypeKind::Int);
+        let unit = b.add_prim(TypeKind::Unit);
+        let (op, first, second, success, names, stale, index) = if receive {
+            let inbox = b.add_cap(Capability::Mailbox);
+            b.types[inbox as usize].parameters.push(int);
+            (
+                HostOpId::MailboxReceive,
+                inbox,
+                b.add_prim(TypeKind::Duration),
+                int,
+                vec!["TimedOut", "Closed"],
+                "Timeout",
+                0,
+            )
+        } else {
+            (
+                HostOpId::ProcessesLink,
+                b.add_cap(Capability::Processes),
+                b.add_cap(Capability::ProcessId),
+                unit,
+                vec![
+                    "TooManyMonitors",
+                    "TooManyLinks",
+                    "InvalidTimeout",
+                    "NotAlive",
+                    "NotOwner",
+                ],
+                "Dead",
+                3,
+            )
+        };
+        let cases: Vec<_> = names.into_iter().map(|name| (name, vec![])).collect();
+        let error = b.add_choice("Failure", &cases);
+        let result = b.add_choice(
+            "Result",
+            &[
+                ("Ok", vec![(None, success)]),
+                ("Error", vec![(None, error)]),
+            ],
+        );
+        let mut code = Vec::new();
+        emit(&mut code, Opcode::Host, 2, &[2, op as u32, 0, 1]);
+        emit(&mut code, Opcode::Ret, 0, &[2]);
+        b.add_fn(
+            "call",
+            FunctionKind::Function,
+            false,
+            vec![
+                (first, ParamOwnership::Borrowed),
+                (second, ParamOwnership::Borrowed),
+            ],
+            result,
+            vec![],
+            vec![first, second, result],
+            code,
+        );
+        b.load_checked().unwrap();
+        let name = b.types[error as usize].cases[index].name_idx;
+        b.strings[name as usize] = stale.to_owned();
+        assert_reject(&b, "host signature or capability");
+    }
+}
+
+#[test]
+fn simulated_processes_are_refused_in_production_bytecode() {
+    let mut b = BcBuilder::new();
+    let int = b.add_prim(TypeKind::Int);
+    let processes = b.add_cap(Capability::Processes);
+    let mut code = Vec::new();
+    emit(
+        &mut code,
+        Opcode::Host,
+        1,
+        &[1, HostOpId::ProcessesSimulated as u32, 0],
+    );
+    emit(&mut code, Opcode::Ret, 0, &[1]);
+    b.add_fn(
+        "fake",
+        FunctionKind::Function,
+        false,
+        vec![(int, ParamOwnership::Borrowed)],
+        processes,
+        vec![],
+        vec![int, processes],
+        code,
+    );
+    assert_reject(&b, "spec host in non-spec code");
+}
+
+#[test]
+fn app_make_case_outside_spec_is_rejected_and_scoped_closures_do_not_taint_spawn() {
+    let mut b = BcBuilder::new();
+    let unit = b.add_prim(TypeKind::Unit);
+    let int = b.add_prim(TypeKind::Int);
+    let zero_const = b.add_const(int, ConstantValue::Immediate64([0; 8]));
+    let (app, query) = app_type(&mut b, unit);
+    let send_ty = b.types[app as usize].cases[0].fields[0].ty;
+    let job_ty = b.types[app as usize].cases[0].fields[1].ty;
+    let mut forge = Vec::new();
+    emit(&mut forge, Opcode::MakeCase, 4, &[4, app, 0, 0, 1, 2, 3]);
+    emit(&mut forge, Opcode::Drop, 0, &[4]);
+    emit(&mut forge, Opcode::Const, 0, &[5, zero_const]);
+    emit(&mut forge, Opcode::Ret, 0, &[5]);
+    let forge_fn = b.add_fn(
+        "forge",
+        FunctionKind::Function,
+        false,
+        vec![
+            (send_ty, ParamOwnership::Owned),
+            (job_ty, ParamOwnership::Owned),
+            (query, ParamOwnership::Owned),
+            (query, ParamOwnership::Owned),
+        ],
+        int,
+        vec![],
+        vec![send_ty, job_ty, query, query, app, int],
+        forge,
+    );
+    assert_reject(&b, "ApiTest.App construction outside spec code");
+    b.functions[forge_fn as usize].kind = FunctionKind::Promise;
+    b.functions[forge_fn as usize].spec_code = true;
+    b.load_checked().unwrap();
 }
