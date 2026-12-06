@@ -37,12 +37,45 @@ end
 fn strict_object_schema(sch: Json.Json) : Json.Json
   case sch
     Json.Object(entries):
-      if entries.get("type") == Some(Json.String("object"))
+      if entries.get("type") == Some(Json.String("object")) and
+        entries.has?("properties") and
+        not entries.has?("additionalProperties")
         Json.Object(entries.set("additionalProperties", Json.Boolean(false)))
       else
         sch
       end
     Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_): sch
+  end
+end
+
+fn null_output_schema?(sch: Json.Json) : Bool
+  case sch
+    Json.Object(entries): entries.get("type") == Some(Json.String("null")) and entries.size == 1
+    Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_): false
+  end
+end
+
+fn normalize_output_schema(sch: Json.Json) : Json.Json
+  return sch if null_output_schema?(sch)
+  case sch
+    Json.Object(entries):
+      if entries.get("type") == Some(Json.String("object"))
+        return sch
+      end
+      var wrapped: Map(Text, Json.Json) = {
+        "type": Json.String("object"),
+        "properties": Json.Object({"value": Json.Object(entries.remove("$defs"))}),
+        "required": Json.Array([Json.String("value")])
+      }
+      if entries.get("$defs") is Some(defs)
+        wrapped = wrapped.set("$defs", defs)
+      end
+      Json.Object(wrapped)
+    Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_): Json.Object({
+      "type": Json.String("object"),
+      "properties": Json.Object({"value": sch}),
+      "required": Json.Array([Json.String("value")])
+    })
   end
 end
 
@@ -54,7 +87,7 @@ fn tool[C, In, Out, Err](
 ) : Server(C)
   where In: Json, Out: Json, Err: Json
   in_sch = strict_object_schema(Json.schema[In]())
-  out_sch = Json.schema[Out]()
+  out_sch = normalize_output_schema(Json.schema[Out]())
   spec = ToolSpec(
     name: name,
     description: description,
@@ -99,7 +132,7 @@ fn tool_no_args[C, Out, Err](
     "properties": Json.Object({}),
     "additionalProperties": Json.Boolean(false)
   })
-  out_sch = Json.schema[Out]()
+  out_sch = normalize_output_schema(Json.schema[Out]())
   spec = ToolSpec(
     name: name,
     description: description,
@@ -146,18 +179,21 @@ end
 
 fn valid_id?(v: Json.Json) : Bool
   case v
-    Json.String(_) | Json.Number(_) | Json.Null: true
-    Json.Boolean(_) | Json.Array(_) | Json.Object(_): false
+    Json.String(_) | Json.Number(_): true
+    Json.Null | Json.Boolean(_) | Json.Array(_) | Json.Object(_): false
   end
 end
 
 fn format_tool_entry(spec: ToolSpec) : Json.Json
-  Json.Object({
+  var entry: Map(Text, Json.Json) = {
     "name": Json.String(spec.name),
     "description": Json.String(spec.description),
-    "inputSchema": spec.input_schema,
-    "outputSchema": spec.output_schema
-  })
+    "inputSchema": spec.input_schema
+  }
+  if not null_output_schema?(spec.output_schema)
+    entry = entry.set("outputSchema", spec.output_schema)
+  end
+  Json.Object(entry)
 end
 
 fn format_call_result(payload: Json.Json, is_error?: Bool) : Json.Json
@@ -221,10 +257,7 @@ fn handle_json_with_meta[C](srv: Server(C), ctx: C, body_text: Text) : (Int, Tex
     return (200, rpc_error(Json.Null, -32600, "Invalid Request").to_text, false)
   end
   if id_opt == None
-    if method == "notifications/initialized" or method.starts_with?("notifications/")
-      return (202, "", false)
-    end
-    return (200, rpc_error(Json.Null, -32600, "Invalid Request").to_text, false)
+    return (202, "", false)
   end
   id = id_opt or Json.Null
 
@@ -281,12 +314,23 @@ fn handle_json[C](srv: Server(C), ctx: C, body_text: Text) : (Int, Text)
   (status, out_body)
 end
 
+fn supported_protocol_version?(ver: Text) : Bool
+  v = ver.trim
+  v.empty? or v == "2025-06-18" or v == "2025-03-26" or v == "2024-11-05" or v == "2025-11-25"
+end
+
 fn handle[C](srv: Server(C), ctx: C, req: HttpServer.Request) : HttpServer.Response
   if req.method != "POST"
     return HttpServer.encoded_json_response(
       405,
       Json.Object({"error": Json.String("method_not_allowed")})
     ).with_header("Allow", "POST")
+  end
+  if req.header("MCP-Protocol-Version") is Some(ver) and not supported_protocol_version?(ver)
+    return HttpServer.encoded_json_response(
+      400,
+      Json.Object({"error": Json.String("unsupported_protocol_version")})
+    )
   end
   body_txt = case req.body.decode_utf8
     Some(t): t
@@ -296,12 +340,11 @@ fn handle[C](srv: Server(C), ctx: C, req: HttpServer.Request) : HttpServer.Respo
       rpc_error(Json.Null, -32700, "Parse error").to_text.bytes
     )
   end
-  (status, out_body, is_init) = handle_json_with_meta(srv, ctx, body_txt)
+  (status, out_body, _is_init) = handle_json_with_meta(srv, ctx, body_txt)
   if status == 202
     return HttpServer.response(202, [], "".bytes)
   end
-  base = HttpServer.bytes(status, "application/json; charset=utf-8", out_body.bytes)
-  if is_init: base.with_header("Mcp-Session-Id", "mcp-session-1") else: base
+  HttpServer.bytes(status, "application/json; charset=utf-8", out_body.bytes)
 end
 
 fn http_handler[C](srv: Server(C)) : fn(C, Web.Context) : HttpServer.Response
@@ -476,4 +519,48 @@ test "Mcp handles initialize, ping, tools/list, and tools/call over pure, Sqlite
     )
   )
   assert via_router.status == 200
+
+  map_srv = server[Unit]("map-mcp", "0.1.0").tool[Unit, Map(Text, Int), Int, Text](
+    "sum_map",
+    "Sum map values",
+    fn(_c, m)
+      var acc = 0
+      for (_k, v) in m.entries
+        acc += v
+      end
+      Ok(acc)
+    end
+  ).tool_no_args[Unit, Unit, Text]("noop", "Returns unit", fn(_c) Ok(Unit) end)
+  (_, list_txt) = handle_json(
+    map_srv,
+    Unit,
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
+  )
+  list_json = Json.parse(list_txt) or stop "parse map tools"
+  map_tools = case list_json.path("result.tools")
+    Some(Json.Array(items)): items
+    None | Some(_): stop "tools arr"
+  end
+  sum_entry = map_tools.first or stop "sum_entry"
+  assert sum_entry.path("inputSchema.additionalProperties.type") == Some(Json.String("integer"))
+  assert sum_entry.path("outputSchema.type") == Some(Json.String("object"))
+  assert sum_entry.path("outputSchema.properties.value.type") == Some(Json.String("integer"))
+  noop_entry = map_tools.get(1) or stop "noop_entry"
+  assert noop_entry.get("outputSchema") == None
+
+  (null_id_st, null_id_txt) = handle_json(
+    map_srv,
+    Unit,
+    "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}"
+  )
+  assert null_id_st == 200
+  null_id_json = Json.parse(null_id_txt) or stop "parse null id"
+  assert null_id_json.path("error.code") == Some(Json.int(-32600))
+
+  (custom_notif_st, custom_notif_txt) = handle_json(
+    map_srv,
+    Unit,
+    "{\"jsonrpc\":\"2.0\",\"method\":\"custom/event\"}"
+  )
+  assert custom_notif_st == 202 and custom_notif_txt.empty?
 end

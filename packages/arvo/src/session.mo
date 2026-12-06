@@ -245,7 +245,6 @@ end
 
 ## Deletes sessions whose `expires_at <= clock.now`, returning the count deleted.
 fn prune_expired(db: Sqlite.Database, clock: Clock) : Result(Int, SqliteError)
-  # Older rows omit the fraction at whole seconds and trim trailing fractional zeros.
   expiry_key = "substr(expires_at, 1, 19) || '.' || substr(substr(rtrim(expires_at, 'Z'), 21) || '000000', 1, 6) || 'Z'"
   exec = try db.execute(
     "DELETE FROM arvo_sessions WHERE (#{expiry_key}) <= ?",

@@ -138,7 +138,9 @@ fn parse(req: HttpServer.Request) : Map(Text, Text)
       continue if not valid_name?(name)
       val = parts.drop(1).join("=").trim
       continue if not valid_value?(val)
-      cookies = cookies.set(name, val)
+      if not cookies.has?(name)
+        cookies = cookies.set(name, val)
+      end
     end
   end
   cookies
@@ -206,8 +208,8 @@ end
 test "parse reads multiple Cookie headers and ignores malformed segments"
   req = HttpServer.get("/").add_header(
     "Cookie",
-    "  arvo_session = tok_123 ; garbage ; =nameless ; a=b=c "
-  ).add_header("cookie", "XSRF-TOKEN=csrf_456; bad\u{0}=x")
+    "  arvo_session = tok_123 ; arvo_session = shadowed_tok ; garbage ; =nameless ; a=b=c "
+  ).add_header("cookie", "XSRF-TOKEN=csrf_456; XSRF-TOKEN=shadowed_csrf; bad\u{0}=x")
   parsed = parse(req)
   assert parsed.get("arvo_session") == Some("tok_123")
   assert parsed.get("XSRF-TOKEN") == Some("csrf_456")

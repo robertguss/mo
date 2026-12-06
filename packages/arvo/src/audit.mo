@@ -131,7 +131,6 @@ end
 fn list_recent(db: Sqlite.Database, limit: Int) : Result(List(AuditEntry), AuditError)
   return Ok([]) if limit <= 0
   capped = if limit > 1000: 1000 else: limit
-  # Pad legacy Time.to_text fractions before sorting so equal instants tie on id.
   time_key = "substr(created_at, 1, 19) || '.' || substr(substr(rtrim(created_at, 'Z'), 21) || '000000', 1, 6) || 'Z'"
   rows = try db.query(
     "SELECT id, actor AS actor_name, action, entity_table, entity_id, before_json, after_json, reason, undo_json, created_at FROM arvo_events ORDER BY (#{time_key}) DESC, id DESC LIMIT ?",

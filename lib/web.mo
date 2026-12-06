@@ -95,12 +95,19 @@ end
 
 struct WsRoute(C)
   path: Text
+  middlewares: List(fn(C, Context, fn(C, Context) : HttpServer.Response) : HttpServer.Response)
   handler: fn(C, Context, HttpServer.WebSocket) : Unit
 end
 
 struct SseRoute(C)
   path: Text
+  middlewares: List(fn(C, Context, fn(C, Context) : HttpServer.Response) : HttpServer.Response)
   handler: fn(C, Context, HttpServer.SseStream) : Unit
+end
+
+struct ScopeEntry(C)
+  prefix: Text
+  middlewares: List(fn(C, Context, fn(C, Context) : HttpServer.Response) : HttpServer.Response)
 end
 
 struct Router(C)
@@ -108,11 +115,21 @@ struct Router(C)
   ws_routes: List(WsRoute(C))
   sse_routes: List(SseRoute(C))
   middlewares: List(fn(C, Context, fn(C, Context) : HttpServer.Response) : HttpServer.Response)
+  scopes: List(ScopeEntry(C))
   docs: List(RouteDoc)
+  openapi_meta: Option((Text, Text))
 end
 
 fn new[C]() : Router(C)
-  Router(routes: [], ws_routes: [], sse_routes: [], middlewares: [], docs: [])
+  Router(
+    routes: [],
+    ws_routes: [],
+    sse_routes: [],
+    middlewares: [],
+    scopes: [],
+    docs: [],
+    openapi_meta: None
+  )
 end
 
 fn normalize_path(path: Text) : Text
@@ -179,7 +196,9 @@ fn ws[C](router: Router(C), path: Text, handler: fn(C, Context, HttpServer.WebSo
   C
 )
   var next = router
-  next.ws_routes = router.ws_routes.append(WsRoute(path: normalize_path(path), handler: handler))
+  next.ws_routes = router.ws_routes.append(
+    WsRoute(path: normalize_path(path), middlewares: [], handler: handler)
+  )
   next
 end
 
@@ -187,7 +206,9 @@ fn sse[C](router: Router(C), path: Text, handler: fn(C, Context, HttpServer.SseS
   C
 )
   var next = router
-  next.sse_routes = router.sse_routes.append(SseRoute(path: normalize_path(path), handler: handler))
+  next.sse_routes = router.sse_routes.append(
+    SseRoute(path: normalize_path(path), middlewares: [], handler: handler)
+  )
   next
 end
 
@@ -231,27 +252,51 @@ end
 
 fn scope[C](router: Router(C), prefix: Text, sub: Router(C)) : Router(C)
   var next = router
+  norm_prefix = normalize_path(prefix)
+  if not sub.middlewares.empty?
+    next.scopes = next.scopes.append(ScopeEntry(prefix: norm_prefix, middlewares: sub.middlewares))
+  end
+  for sc in sub.scopes
+    next.scopes = next.scopes.append(
+      ScopeEntry(
+        prefix: join_scope_path(norm_prefix, sc.prefix),
+        middlewares: sub.middlewares.concat(sc.middlewares)
+      )
+    )
+  end
   for entry in sub.routes
     wrapped = wrap_handler_with_middlewares(sub.middlewares, entry.handler)
     next.routes = next.routes.append(
-      RouteEntry(method: entry.method, path: join_scope_path(prefix, entry.path), handler: wrapped)
+      RouteEntry(
+        method: entry.method,
+        path: join_scope_path(norm_prefix, entry.path),
+        handler: wrapped
+      )
     )
   end
   for w in sub.ws_routes
     next.ws_routes = next.ws_routes.append(
-      WsRoute(path: join_scope_path(prefix, w.path), handler: w.handler)
+      WsRoute(
+        path: join_scope_path(norm_prefix, w.path),
+        middlewares: sub.middlewares.concat(w.middlewares),
+        handler: w.handler
+      )
     )
   end
   for s in sub.sse_routes
     next.sse_routes = next.sse_routes.append(
-      SseRoute(path: join_scope_path(prefix, s.path), handler: s.handler)
+      SseRoute(
+        path: join_scope_path(norm_prefix, s.path),
+        middlewares: sub.middlewares.concat(s.middlewares),
+        handler: s.handler
+      )
     )
   end
   for doc in sub.docs
     next.docs = next.docs.append(
       RouteDoc(
         method: doc.method,
-        path: join_scope_path(prefix, doc.path),
+        path: join_scope_path(norm_prefix, doc.path),
         summary: doc.summary,
         request_schema: doc.request_schema,
         response_schema: doc.response_schema,
@@ -761,16 +806,18 @@ fn static_response(files: ReadFiles, rel_dir: Text, sub_path: Text, req: HttpSer
         )
       end
       body_bytes = if req.method == "HEAD": "".bytes else: content
-      HttpServer.response(
-        200,
-        [
-          ("Content-Type", static_mime_type(sub_path)),
-          ("ETag", etag),
-          ("Cache-Control", cache_ctrl),
-          ("X-Content-Type-Options", "nosniff")
-        ],
-        body_bytes
-      )
+      base_headers = [
+        ("Content-Type", static_mime_type(sub_path)),
+        ("ETag", etag),
+        ("Cache-Control", cache_ctrl),
+        ("X-Content-Type-Options", "nosniff")
+      ]
+      hdrs = if req.method == "HEAD"
+        base_headers.append(("Content-Length", "#{content.size}"))
+      else
+        base_headers
+      end
+      HttpServer.response(200, hdrs, body_bytes)
   end
 end
 
@@ -923,21 +970,42 @@ fn openapi_spec[C](router: Router(C), title: Text, version: Text) : Json.Json
   Json.Object(root)
 end
 
+fn escape_html(raw: Text) : Text
+  var out = ""
+  for ch in raw.chars
+    if ch == '&'
+      out = "#{out}&amp;"
+    else if ch == '<'
+      out = "#{out}&lt;"
+    else if ch == '>'
+      out = "#{out}&gt;"
+    else if ch == '"'
+      out = "#{out}&quot;"
+    else if ch == '\''
+      out = "#{out}&#39;"
+    else
+      out = "#{out}#{ch.to_text}"
+    end
+  end
+  out
+end
+
 fn openapi_docs_html(title: Text) : HttpServer.Response
+  safe_title = escape_html(title)
   page = """
     <!doctype html>
     <html lang="en">
     <head>
       <meta charset="utf-8">
       <meta name="viewport" content="width=device-width, initial-scale=1">
-      <title>#{title} — OpenAPI</title>
+      <title>#{safe_title} — OpenAPI</title>
       <style>
         body { font-family: system-ui, sans-serif; max-width: 920px; margin: 2rem auto; padding: 0 1rem; color: #111; }
         pre { background: #f6f8fa; padding: 1rem; border-radius: 8px; overflow-x: auto; }
       </style>
     </head>
     <body>
-      <h1>#{title} API</h1>
+      <h1>#{safe_title} API</h1>
       <p>OpenAPI 3.1 specification: <a href="/openapi.json"><code>/openapi.json</code></a></p>
       <pre id="spec">Loading /openapi.json...</pre>
       <script>
@@ -950,23 +1018,55 @@ fn openapi_docs_html(title: Text) : HttpServer.Response
 end
 
 fn with_openapi[C](router: Router(C), title: Text, version: Text) : Router(C)
-  spec_text = openapi_spec(router, title, version).to_text
   docs_page = openapi_docs_html(title)
-  router.get(
-    "/openapi.json",
-    fn(_ctx, _wctx)
-      HttpServer.bytes(200, "application/json; charset=utf-8", spec_text.bytes)
-    end
-  ).get(
+  var next = router.get(
     "/docs",
     fn(_ctx, _wctx)
       docs_page
     end
   )
+  next.openapi_meta = Some((title, version))
+  next
+end
+
+fn path_matches_scope?(prefix: Text, actual_path: Text) : Bool
+  return true if prefix == "/"
+  norm = normalize_path(actual_path)
+  norm == prefix or norm.starts_with?("#{prefix}/")
+end
+
+fn upgrade_proceed_sentinel() : HttpServer.Response
+  HttpServer.response(200, [("x-mo-internal-proceed", "1")], "".bytes)
+end
+
+fn check_upgrade_gate[C](
+  middlewares: List(fn(C, Context, fn(C, Context) : HttpServer.Response) : HttpServer.Response),
+  ctx: C,
+  wctx: Context
+) : Result(List((Text, Text)), HttpServer.Response)
+  res = apply_middlewares_chain(
+    middlewares,
+    fn(_c, _wc) upgrade_proceed_sentinel() end,
+    0,
+    ctx,
+    wctx
+  )
+  if res.header("x-mo-internal-proceed") == Some("1")
+    extra = res.headers.filter(fn(h) h.0.ascii_lowercase != "x-mo-internal-proceed" end)
+    Ok(extra)
+  else
+    Error(res)
+  end
+end
+
+fn upgrade_required_response() : HttpServer.Response
+  HttpServer.encoded_json_response(426, Json.Object({"error": Json.String("upgrade_required")}))
+    .with_header("Upgrade", "websocket")
 end
 
 fn dispatch_core[C](router: Router(C), ctx: C, wctx: Context) : HttpServer.Response
   req = wctx.request
+  norm_req_path = normalize_path(req.path)
   is_head = req.method == "HEAD"
   var allowed: List(Text) = []
   var fallback_get: Option((RouteEntry(C), Map(Text, Text), Text)) = None
@@ -984,21 +1084,67 @@ fn dispatch_core[C](router: Router(C), ctx: C, wctx: Context) : HttpServer.Respo
       end
     end
   end
+  if router.openapi_meta is Some((title, version)) and norm_req_path == "/openapi.json"
+    if req.method == "GET" or is_head
+      spec_bytes = openapi_spec(router, title, version).to_text.bytes
+      if is_head
+        return HttpServer.response(
+          200,
+          [
+            ("Content-Type", "application/json; charset=utf-8"),
+            ("Content-Length", "#{spec_bytes.size}")
+          ],
+          "".bytes
+        )
+      end
+      return HttpServer.bytes(200, "application/json; charset=utf-8", spec_bytes)
+    end
+    if not allowed.contains?("GET")
+      allowed = allowed.append("GET")
+    end
+  end
   if fallback_get is Some((entry, params, tail))
     matched_ctx = Context(request: req, params: params, tail: tail, matched_route: entry.path)
     res = entry.handler(ctx, matched_ctx)
-    return HttpServer.response(res.status, res.headers, "".bytes)
-  end
-  if not allowed.empty?
-    if allowed.contains?("GET") and not allowed.contains?("HEAD")
-      allowed = allowed.append("HEAD")
+    hdrs = case res.header("Content-Length")
+      Some(_): res.headers
+      None: res.headers.append(("Content-Length", "#{res.body.size}"))
     end
-    return HttpServer.encoded_json_response(
-      405,
-      Json.Object({"error": Json.String("method_not_allowed")})
-    ).with_header("Allow", allowed.join(", "))
+    return HttpServer.response(res.status, hdrs, "".bytes)
   end
-  HttpServer.encoded_json_response(404, Json.Object({"error": Json.String("not_found")}))
+  if req.method == "GET" and
+    match_ws_route(router.ws_routes, req.path) is Some((ws_route, params, tail))
+    ws_ctx = Context(request: req, params: params, tail: tail, matched_route: ws_route.path)
+    return case check_upgrade_gate(ws_route.middlewares, ctx, ws_ctx)
+      Error(denied): denied
+      Ok(_): upgrade_required_response()
+    end
+  end
+  fallback_res = if not allowed.empty?
+    var allow_list = allowed
+    if allow_list.contains?("GET") and not allow_list.contains?("HEAD")
+      allow_list = allow_list.append("HEAD")
+    end
+    HttpServer.encoded_json_response(405, Json.Object({"error": Json.String("method_not_allowed")}))
+      .with_header("Allow", allow_list.join(", "))
+  else
+    HttpServer.encoded_json_response(404, Json.Object({"error": Json.String("not_found")}))
+  end
+  if req.method == "OPTIONS"
+    var matching_mws: List(
+      fn(C, Context, fn(C, Context) : HttpServer.Response) : HttpServer.Response
+    ) =
+    []
+    for sc in router.scopes
+      if path_matches_scope?(sc.prefix, req.path)
+        matching_mws = matching_mws.concat(sc.middlewares)
+      end
+    end
+    if not matching_mws.empty?
+      return apply_middlewares_chain(matching_mws, fn(_c, _wc) fallback_res end, 0, ctx, wctx)
+    end
+  end
+  fallback_res
 end
 
 fn handle[C](router: Router(C), ctx: C, req: HttpServer.Request) : HttpServer.Response
@@ -1074,26 +1220,32 @@ fn serve_exchange[C](router: Router(C), ctx: C, exchange: HttpServer.Exchange) :
       Ok(req):
         if req.method == "GET" and
           match_ws_route(router.ws_routes, req.path) is Some((ws_route, params, tail))
-          case exchange.upgrade_ws
-            Ok(sock):
-              wctx = Context(request: req, params: params, tail: tail, matched_route: ws_route.path)
-              ws_route.handler(ctx, wctx, sock)
-            Error(_): Unit
+          wctx = Context(request: req, params: params, tail: tail, matched_route: ws_route.path)
+          all_mws = router.middlewares.concat(ws_route.middlewares)
+          case check_upgrade_gate(all_mws, ctx, wctx)
+            Error(denied_res): ignore_http_res(HttpServer.respond(exchange, denied_res))
+            Ok(_extra_headers):
+              case exchange.upgrade_ws
+                Ok(sock): ws_route.handler(ctx, wctx, sock)
+                Error(HttpServer.ProtocolError(reason: _)): ignore_http_res(
+                  HttpServer.respond(exchange, upgrade_required_response())
+                )
+                Error(_): Unit
+              end
           end
           return Unit
         end
         if req.method == "GET" and
           match_sse_route(router.sse_routes, req.path) is Some((sse_route, params, tail))
-          case exchange.start_sse([])
-            Ok(stream):
-              wctx = Context(
-                request: req,
-                params: params,
-                tail: tail,
-                matched_route: sse_route.path
-              )
-              sse_route.handler(ctx, wctx, stream)
-            Error(_): Unit
+          wctx = Context(request: req, params: params, tail: tail, matched_route: sse_route.path)
+          all_mws = router.middlewares.concat(sse_route.middlewares)
+          case check_upgrade_gate(all_mws, ctx, wctx)
+            Error(denied_res): ignore_http_res(HttpServer.respond(exchange, denied_res))
+            Ok(extra_headers):
+              case exchange.start_sse(extra_headers)
+                Ok(stream): sse_route.handler(ctx, wctx, stream)
+                Error(_): Unit
+              end
           end
           return Unit
         end
@@ -1165,11 +1317,16 @@ fn pubsub_loop[Msg](processes: Processes, inbox: Mailbox(PubSubCmd(Msg))) : Unit
         case cmd
           Subscribe(topic: topic, subscriber: sub, reply: reply):
             already = entries.any?(fn(e) e.topic == topic and e.subscriber.id == sub.id end)
-            if not already
+            if not already and processes.alive?(sub.id)
               case Process.monitor(processes, inbox, sub)
-                Ok(mon): entries = entries.append(
-                  PubSubEntry(topic: topic, subscriber: sub, monitor: mon)
-                )
+                Ok(mon):
+                  if processes.alive?(sub.id)
+                    entries = entries.append(
+                      PubSubEntry(topic: topic, subscriber: sub, monitor: mon)
+                    )
+                  else
+                    processes.demonitor(mon)
+                  end
                 Error(_): Unit
               end
             end
@@ -1308,9 +1465,17 @@ struct JobWorkerCtx(Job, C)
   handler: fn(C, Job) : Unit
 end
 
-fn wake_idle_waiters(pending_len: Int, active_len: Int, waiters: List(Pid(Unit))) : List(Pid(Unit))
-  return waiters if pending_len > 0 or active_len > 0
-  for w in waiters
+max_job_pool_pending = 4096
+
+fn wake_idle_waiters(
+  processes: Processes,
+  pending_len: Int,
+  active_len: Int,
+  waiters: List(Pid(Unit))
+) : List(Pid(Unit))
+  live_waiters = waiters.filter(fn(w) processes.alive?(w.id) end)
+  return live_waiters if pending_len > 0 or active_len > 0
+  for w in live_waiters
     ignore_http_res(w.send(Unit))
   end
   []
@@ -1318,18 +1483,21 @@ end
 
 fn job_queue_loop[Job](processes: Processes, inbox: Mailbox(JobPoolCmd(Job))) : Unit
   var pending: List(Job) = []
-  var idle_workers: List((ProcessId, Pid(Option(Job)))) = []
+  var idle_workers: List((ProcessId, Pid(Option(Job)), MonitorRef)) = []
   var active: List((ProcessId, MonitorRef)) = []
   var drain_waiters: List(Pid(Unit)) = []
   var running = true
   while running
     case inbox.receive_signal(60.seconds)
-      Error(Process.TimedOut): Unit
+      Error(Process.TimedOut): drain_waiters = drain_waiters.filter(
+        fn(w) processes.alive?(w.id) end
+      )
       Error(Process.Closed): running = false
       Ok(Process.Exit(from: _, reason: _)): Unit
       Ok(Process.Down(monitor: mon, reason: _)):
+        idle_workers = idle_workers.filter(fn(w) w.2 != mon end)
         active = active.filter(fn(a) a.1 != mon end)
-        drain_waiters = wake_idle_waiters(pending.size, active.size, drain_waiters)
+        drain_waiters = wake_idle_waiters(processes, pending.size, active.size, drain_waiters)
       Ok(Process.Message(cmd)):
         case cmd
           EnqueueJob(job: job):
@@ -1340,14 +1508,11 @@ fn job_queue_loop[Job](processes: Processes, inbox: Mailbox(JobPoolCmd(Job))) : 
               case w.1.send(Some(job))
                 Ok(_):
                   dispatched = true
-                  case processes.monitor(inbox, w.0)
-                    Ok(mon): active = active.append((w.0, mon))
-                    Error(_): Unit
-                  end
-                Error(_): Unit
+                  active = active.append((w.0, w.2))
+                Error(_): processes.demonitor(w.2)
               end
             end
-            if not dispatched
+            if not dispatched and pending.size < max_job_pool_pending
               pending = pending.append(job)
             end
           PullJob(worker: wid, reply: reply):
@@ -1362,7 +1527,11 @@ fn job_queue_loop[Job](processes: Processes, inbox: Mailbox(JobPoolCmd(Job))) : 
                     end
                   Error(_): pending = [job].concat(pending)
                 end
-              None: idle_workers = idle_workers.append((wid, reply))
+              None:
+                case processes.monitor(inbox, wid)
+                  Ok(mon): idle_workers = idle_workers.append((wid, reply, mon))
+                  Error(_): ignore_http_res(reply.send(None))
+                end
             end
           JobDone(worker: wid):
             var kept: List((ProcessId, MonitorRef)) = []
@@ -1374,15 +1543,16 @@ fn job_queue_loop[Job](processes: Processes, inbox: Mailbox(JobPoolCmd(Job))) : 
               end
             end
             active = kept
-            drain_waiters = wake_idle_waiters(pending.size, active.size, drain_waiters)
+            drain_waiters = wake_idle_waiters(processes, pending.size, active.size, drain_waiters)
           WaitIdle(reply: reply):
             if pending.empty? and active.empty?
               ignore_http_res(reply.send(Unit))
             else
-              drain_waiters = drain_waiters.append(reply)
+              drain_waiters = drain_waiters.filter(fn(w) processes.alive?(w.id) end).append(reply)
             end
           StopQueue(reply: reply):
             for w in idle_workers
+              processes.demonitor(w.2)
               ignore_http_res(w.1.send(None))
             end
             for a in active
@@ -1444,7 +1614,7 @@ fn job_pool_start[Job, C](
     children = children.append(
       Supervisor.child[JobWorkerCtx(Job, C)](
         worker_name,
-        Supervisor.Permanent,
+        Supervisor.Transient,
         2.seconds,
         fn(procs, ctx)
           pid = try Process.spawn[Unit](
@@ -1492,6 +1662,7 @@ fn job_pool_drain[Job](processes: Processes, pool: JobPool(Job), timeout: Durati
 end
 
 fn job_pool_stop[Job](processes: Processes, pool: JobPool(Job)) : Unit
+  ignore_http_res(pool.supervisor.send(Supervisor.Shutdown))
   ignore_http_res(
     Process.ask[JobPoolCmd(Job), Unit](
       processes,
@@ -1500,7 +1671,6 @@ fn job_pool_stop[Job](processes: Processes, pool: JobPool(Job)) : Unit
       fn(reply) StopQueue(reply: reply) end
     )
   )
-  ignore_http_res(pool.supervisor.send(Supervisor.Shutdown))
 end
 
 struct DemoUser
@@ -1628,6 +1798,30 @@ test "Web.Router handles params, scope, CORS, static ETag/304, exhaustive errors
   docs_res = handle(router, app, HttpServer.get("/docs"))
   assert docs_res.status == 200
   assert (docs_res.body_text or "").contains?("/openapi.json")
+
+  head_res = handle(router, app, HttpServer.make_request("HEAD", "/api/users/42"))
+  assert head_res.status == 200 and head_res.body.size == 0
+  assert (head_res.header("Content-Length") or "0") != "0"
+
+  scoped_cors_router = new[DemoApp]().with_openapi("Title <script>alert(1)</script>", "1.0.0").scope(
+    "/scoped",
+    new[DemoApp]().wrap(cors("https://scoped.dev")).get_json[DemoApp, DemoUser, DemoErr](
+      "/item",
+      "Post-OpenAPI route",
+      fn(_a, _w) Ok(DemoUser(id: 1, name: "post", parent: None)) end,
+      map_demo_err
+    )
+  )
+  scoped_opt = handle(scoped_cors_router, app, HttpServer.make_request("OPTIONS", "/scoped/item"))
+  assert scoped_opt.status == 204
+  assert scoped_opt.header("Access-Control-Allow-Origin") == Some("https://scoped.dev")
+
+  xss_docs = handle(scoped_cors_router, app, HttpServer.get("/docs"))
+  assert not (xss_docs.body_text or "").contains?("<script>alert(1)</script>")
+  assert (xss_docs.body_text or "").contains?("&lt;script&gt;alert(1)&lt;/script&gt;")
+
+  late_oa = handle(scoped_cors_router, app, HttpServer.get("/openapi.json"))
+  assert (late_oa.body_text or "").contains?("/scoped/item")
 end
 
 test "Web.PubSub prunes dead subscribers and Web.JobPool recovers crashed workers under sim"
@@ -1694,6 +1888,9 @@ test "Web.PubSub prunes dead subscribers and Web.JobPool recovers crashed worker
   assert results.sort == [10, 30, 40]
   done_mb.close
   job_pool_stop(procs, pool)
+
+  big_pool = job_pool_start[Int, Unit](procs, Unit, 24, fn(_u, _n) Unit end) or stop "big_pool"
+  job_pool_stop(procs, big_pool)
 end
 
 test "Web.Router serves SSE and WebSocket via HttpServer.fake under sim"
@@ -1740,4 +1937,62 @@ test "Web.Router serves SSE and WebSocket via HttpServer.fake under sim"
 
   assert HttpServer.shutdown(procs, srv, 2.seconds)
   assert pubsub_stop(procs, broker)
+
+  gated_sub = new[DemoApp]().wrap(fn(a, wctx, next)
+    if wctx.request.bearer_token != Some("secret-tok")
+      return HttpServer.text(401, "unauthorized")
+    end
+    next(a, wctx)
+  end).sse(
+    "/feed",
+    fn(_a, _wctx, stream)
+      ignore_http_res(
+        HttpServer.send(stream, HttpServer.SseEvent(event: None, id: None, data: "ok"))
+      )
+      stream.close
+    end
+  ).ws(
+    "/live",
+    fn(_a, _wctx, sock)
+      ignore_http_res(sock.send_text("granted"))
+      ignore_http_res(sock.close(1000, "ok"))
+    end
+  )
+  gated_router = new[DemoApp]().scope("/priv", gated_sub)
+  (gport, gsrv) = start(gated_router, app, http, procs, HttpServer.config("127.0.0.1", 8082)) or
+    stop "gstart"
+
+  (unauth_sse_st, _, _) = http.open_fake(gport, "GET", "/priv/feed", [], [], "".bytes, 2.seconds) or
+    stop "unauth_sse"
+  assert unauth_sse_st == 401
+
+  (auth_sse_st, _, _) = http.open_fake(
+    gport,
+    "GET",
+    "/priv/feed",
+    [],
+    [("Authorization", "Bearer secret-tok")],
+    "".bytes,
+    2.seconds
+  ) or
+    stop "auth_sse"
+  assert auth_sse_st == 200
+
+  assert http.open_fake_ws(gport, "GET", "/priv/live", [], [], "".bytes, 2.seconds) is Error(_)
+
+  plain_ws_res = handle(gated_router, app, HttpServer.get("/priv/live").with_bearer("secret-tok"))
+  assert plain_ws_res.status == 426
+
+  authed_ws = http.open_fake_ws(
+    gport,
+    "GET",
+    "/priv/live",
+    [],
+    [("Authorization", "Bearer secret-tok")],
+    "".bytes,
+    2.seconds
+  ) or
+    stop "authed_ws"
+  assert authed_ws.receive(2.seconds) == Ok(HttpServer.WsText("granted"))
+  assert HttpServer.shutdown(procs, gsrv, 2.seconds)
 end
