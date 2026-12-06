@@ -7,10 +7,10 @@ use mo_syntax::{NodeId, SyntaxKind, TokenKind};
 
 use crate::abilities::AbilityArena;
 use crate::checked::{
-    CheckedApi, CheckedArm, CheckedBinding, CheckedBody, CheckedCondition, CheckedConstant,
-    CheckedExpression, CheckedFunction, CheckedLambda, CheckedMatch, CheckedPattern,
-    CheckedPatternKind, CheckedService, CheckedSpec, CheckedSpecKind, CheckedTry, ConstructorRef,
-    InferredBody, InferredExpression,
+    CheckedArm, CheckedBinding, CheckedBody, CheckedCondition, CheckedConstant, CheckedExpression,
+    CheckedFunction, CheckedLambda, CheckedMatch, CheckedPattern, CheckedPatternKind,
+    CheckedService, CheckedSpec, CheckedSpecKind, CheckedTry, ConstructorRef, InferredBody,
+    InferredExpression,
 };
 use crate::ids::{
     CheckedBindingId, CheckedExprId, CheckedLambdaId, CheckedMatchId, CheckedPatternId, FuncSigId,
@@ -57,7 +57,6 @@ impl ConstantContext {
 #[derive(Clone, Copy)]
 pub struct ProgramServicesView<'a> {
     pub services: &'a [CheckedService],
-    pub apis: &'a [CheckedApi],
     pub function_sigs: &'a [FuncSigId],
 }
 

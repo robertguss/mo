@@ -68,18 +68,14 @@ static struct node *OP(struct node *node, int token) {
 %token AND "and" OR "or" NOT "not" IS "is" IMPLIES "implies" TRUE "true" FALSE "false"
 %token STOP "stop" PROMISE "promise" ALLOWS "allows" FORBIDS "forbids"
 %token EXAMPLES "examples" TEST "test" ASSERT "assert" WHERE "where" END "end"
-%token API "api" ACTOR "actor"
+%token ACTOR "actor"
 %token LPAREN "(" RPAREN ")" LBRACK "[" RBRACK "]" LBRACE "{" RBRACE "}"
 %token COMMA "," COLON ":" DOT "." DOTDOT ".." BAR "|"
 %token ASSIGN "=" PLUSEQ "+=" MINUSEQ "-="
 %token EQ "==" NE "!=" LT "<" LE "<=" GT ">" GE ">="
 %token PLUS "+" MINUS "-" STAR "*" SLASH "/" PERCENT "%"
 %token SOFT_STATE "state" SOFT_CALLS "calls" SOFT_EVERY "every"
-%token SOFT_FROM "from" SOFT_ON "on"
-%token SOFT_PORT "port" SOFT_CORS "cors" SOFT_SQLITE "sqlite"
-%token SOFT_AUTH "auth" SOFT_VIA "via"
-%token SOFT_GET "get" SOFT_POST "post" SOFT_PUT "put" SOFT_PATCH "patch" SOFT_DELETE "delete"
-%token SOFT_STATIC "static" SOFT_JOB "job" SOFT_WRAP "wrap" SOFT_SCOPE "scope" SOFT_MCP "mcp" SOFT_STATUS "status" SOFT_TOOL "tool" SOFT_DURABLE "durable"
+%token SOFT_ON "on" SOFT_DURABLE "durable"
 %token SOFT_ABILITY "ability" SOFT_AS "as"
 
 /* `x or return` takes its value greedily: when a name can follow the whole
@@ -87,9 +83,7 @@ static struct node *OP(struct node *node, int token) {
  * return's value, never the start of a bare `or return` followed by a handler.
  * These are the grammar's only precedence rules; nothing else conflicts. */
 %nonassoc RETURN
-%nonassoc NAME SOFT_STATE SOFT_CALLS SOFT_EVERY SOFT_FROM
-%nonassoc SOFT_ON SOFT_PORT SOFT_CORS SOFT_SQLITE SOFT_AUTH SOFT_VIA SOFT_GET SOFT_POST
-%nonassoc SOFT_PUT SOFT_PATCH SOFT_DELETE SOFT_STATIC SOFT_JOB SOFT_WRAP SOFT_SCOPE SOFT_MCP SOFT_STATUS SOFT_TOOL SOFT_DURABLE SOFT_ABILITY SOFT_AS
+%nonassoc NAME SOFT_STATE SOFT_CALLS SOFT_EVERY SOFT_ON SOFT_DURABLE SOFT_ABILITY SOFT_AS
 %nonassoc OR_EXIT_END
 %nonassoc IMPLIES
 
@@ -120,25 +114,7 @@ identifier
     | SOFT_STATE
     | SOFT_CALLS
     | SOFT_EVERY
-    | SOFT_FROM
     | SOFT_ON
-    | SOFT_PORT
-    | SOFT_CORS
-    | SOFT_SQLITE
-    | SOFT_AUTH
-    | SOFT_VIA
-    | SOFT_GET
-    | SOFT_POST
-    | SOFT_PUT
-    | SOFT_PATCH
-    | SOFT_DELETE
-    | SOFT_STATIC
-    | SOFT_JOB
-    | SOFT_WRAP
-    | SOFT_SCOPE
-    | SOFT_MCP
-    | SOFT_STATUS
-    | SOFT_TOOL
     | SOFT_DURABLE
     | SOFT_ABILITY
     | SOFT_AS
@@ -205,7 +181,6 @@ top_item
     | ability_decl
     | test
     | actor_decl
-    | api_decl
     | identifier "=" expr NL                { $$ = MK(K_CONST, @$, $1, $3); }
     ;
 
@@ -221,7 +196,6 @@ fragment_item
     | ability_decl
     | test
     | actor_decl
-    | api_decl
     | statement
     ;
 
@@ -247,102 +221,6 @@ actor_clause
 actor_tools
     : identifier                            { $$ = MK(K_LIST_OF, @$, $1); }
     | actor_tools "," identifier            { $$ = ADD($1, $3); }
-    ;
-
-api_decl
-    : "api" NL api_clauses "end" NL         { $$ = MK(K_API, @$, $3); }
-    ;
-
-api_clauses
-    : %empty                                { $$ = LEAF(K_LIST_OF, @$); }
-    | api_clauses api_clause                { $$ = ADD($1, $2); }
-    ;
-
-api_clause
-    : "port" INT NL                         { $$ = MK(K_API_PORT, @$, $2); }
-    | "cors" TEXT NL                        { $$ = MK(K_API_CORS, @$, $2); }
-    | "sqlite" identifier "from" TEXT NL    { $$ = MK(K_API_SQLITE, @$, $2, $4); }
-    | "actor" identifier ":" type NL        { $$ = MK(K_API_ACTOR, @$, $2, $4); }
-    | "auth" type "via" api_handler NL      { $$ = MK(K_API_AUTH, @$, $2, $4); }
-    | "static" TEXT "from" TEXT NL          { $$ = MK(K_API_STATIC, @$, $2, $4); }
-    | "job" TEXT api_handler NL             { $$ = MK(K_API_JOB, @$, $2, $3, NULL); }
-    | "job" TEXT api_handler "every" expr NL
-                                            { $$ = MK(K_API_JOB, @$, $2, $3, $5); }
-    | api_wrap
-    | api_route
-    | api_scope
-    | api_mcp
-    | "status" type_name api_status_fields "=" INT NL
-                                            { $$ = MK(K_API_STATUS, @$, $2, $3, $5); }
-    ;
-
-api_handler
-    : identifier
-    | CAPNAME "." identifier                { $$ = MK(K_QUALIFIED, @$, $1, $3); }
-    ;
-
-mcp_handler
-    : api_handler
-    | CAPNAME "." CAPNAME "." identifier    { $$ = MK(K_QUALIFIED, @$, MK(K_QUALIFIED, @1, $1, $3), $5); }
-    ;
-
-api_wrap
-    : "wrap" api_handler NL                 { $$ = MK(K_API_WRAP, @$, $2); }
-    ;
-
-api_route
-    : api_method TEXT api_handler NL        { $$ = MK(K_API_ROUTE, @$, $1, $2, $3); }
-    ;
-
-api_scope
-    : "scope" TEXT NL api_scope_items "end" NL
-                                            { $$ = MK(K_API_SCOPE, @$, $2, $4); }
-    ;
-
-api_mcp
-    : "mcp" TEXT NL api_mcp_items "end" NL  { $$ = MK(K_API_MCP, @$, $2, $4); }
-    ;
-
-api_mcp_items
-    : %empty                                { $$ = LEAF(K_LIST_OF, @$); }
-    | api_mcp_items api_mcp_item            { $$ = ADD($1, $2); }
-    ;
-
-api_mcp_item
-    : mcp_handler NL                        { $$ = MK(K_API_MCP_TOOL, @$, NULL, NULL, $1); }
-    | TEXT mcp_handler NL                   { $$ = MK(K_API_MCP_TOOL, @$, NULL, $1, $2); }
-    | "tool" mcp_handler NL                 { $$ = MK(K_API_MCP_TOOL, @$, $1, NULL, $2); }
-    | "tool" TEXT mcp_handler NL            { $$ = MK(K_API_MCP_TOOL, @$, $1, $2, $3); }
-    ;
-
-api_scope_items
-    : %empty                                { $$ = LEAF(K_LIST_OF, @$); }
-    | api_scope_items api_scope_item        { $$ = ADD($1, $2); }
-    ;
-
-api_scope_item
-    : api_route
-    | api_scope
-    | api_mcp
-    | api_wrap
-    ;
-
-api_method
-    : "get"
-    | "post"
-    | "put"
-    | "patch"
-    | "delete"
-    ;
-
-api_status_fields
-    : %empty                                { $$ = NULL; }
-    | "(" api_status_wildcards ")"          { $$ = $2; }
-    ;
-
-api_status_wildcards
-    : "_"                                   { $$ = MK(K_LIST_OF, @$, $1); }
-    | api_status_wildcards "," "_"          { $$ = ADD($1, $3); }
     ;
 
 /* Types */

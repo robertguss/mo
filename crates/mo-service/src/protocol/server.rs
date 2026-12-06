@@ -2450,8 +2450,8 @@ impl ProtocolServer {
                         report.activated = false;
                         report.refuse(
                             ErrorCode::UpgradeSourceMismatch as u16,
-                            "api",
-                            format!("api generation hot-swap refused upgrade: {err}"),
+                            "program",
+                            format!("program hot-swap refused upgrade: {err}"),
                         );
                     }
                     if report.code == 0 {
@@ -2471,8 +2471,8 @@ impl ProtocolServer {
                                 report.activated = false;
                                 report.refuse(
                                     ErrorCode::UpgradeSourceMismatch as u16,
-                                    "api",
-                                    "timed out waiting for in-flight api requests to quiesce",
+                                    "program",
+                                    "timed out waiting for in-flight requests to quiesce",
                                 );
                             }
                         }
@@ -2547,10 +2547,8 @@ impl ProtocolServer {
                                         report.activated = false;
                                         report.refuse(
                                             ErrorCode::UpgradeSourceMismatch as u16,
-                                            "api",
-                                            format!(
-                                                "api generation hot-swap refused upgrade: {reason}"
-                                            ),
+                                            "program",
+                                            format!("program hot-swap refused upgrade: {reason}"),
                                         );
                                     } else {
                                         match self.service.store_mut().activate(&activation) {
@@ -3027,7 +3025,7 @@ fn prepare_catalogs(
             choice_field(protocol.file(), prep_fn.result_type, &v, 0)
                 .ok_or_else(|| "missing primary catalog".to_string())?
         }
-        _ => return Err("Mcp.prepare(false) failed".to_string()),
+        _ => return Err("McpProto.prepare(false) failed".to_string()),
     };
 
     let (a_out, _) = proc.call_with_budget(
@@ -3045,7 +3043,7 @@ fn prepare_catalogs(
             choice_field(protocol.file(), prep_fn.result_type, &v, 0)
                 .ok_or_else(|| "missing admin catalog".to_string())?
         }
-        _ => return Err("Mcp.prepare(true) failed".to_string()),
+        _ => return Err("McpProto.prepare(true) failed".to_string()),
     };
 
     proc.heap().make_immortal(&desc.value);

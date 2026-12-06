@@ -64,10 +64,6 @@
           }
         },
         {
-          "name": "keyword.declaration.api.mo",
-          "match": "^\\s*\\bapi\\b(?=\\s*(?:#.*)?$)"
-        },
-        {
           "name": "keyword.control.spec.mo",
           "match": "^\\s*\\b(test|promise|examples|allows|forbids)\\b"
         }

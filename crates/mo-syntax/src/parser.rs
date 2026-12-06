@@ -78,9 +78,6 @@ enum ItemContext {
     Expr,
     Anchor,
     Actor,
-    Api,
-    ApiScope,
-    ApiMcp,
 }
 
 const MODULE_SYNTAX_ARENA_COST: usize = 64;
@@ -539,7 +536,6 @@ impl<'a, 'd> Parser<'a, 'd> {
             | TokenKind::Assert
             | TokenKind::Where
             | TokenKind::End
-            | TokenKind::Api
             | TokenKind::Actor
             | TokenKind::LParen
             | TokenKind::RParen
@@ -701,7 +697,19 @@ impl<'a, 'd> Parser<'a, 'd> {
     ) -> Result<(), ParseAbort> {
         let (count, span) = {
             let n = self.tree.node(nid);
-            (n.children.len() as u64, n.span)
+            let span = if let (Some(first), Some(last)) = (
+                n.children.iter().flatten().next().copied(),
+                n.children.iter().flatten().next_back().copied(),
+            ) {
+                Span::new(
+                    n.span.file,
+                    self.tree.node(first).span.start,
+                    self.tree.node(last).span.end,
+                )
+            } else {
+                n.span
+            };
+            (n.children.len() as u64, span)
         };
         if count > maximum {
             return self.err(code, span, message, None);
@@ -871,6 +879,7 @@ impl<'a, 'd> Parser<'a, 'd> {
         if !self.take(open) {
             return Ok(None);
         }
+        let open_span = self.previous;
         let args = self.sequence()?;
         loop {
             let arg = self.name(TokenKind::CapName)?;
@@ -880,6 +889,10 @@ impl<'a, 'd> Parser<'a, 'd> {
             }
         }
         self.expect(close)?;
+        if self.previous.end >= open_span.start {
+            self.tree.node_mut(args).span =
+                Span::new(open_span.file, open_span.start, self.previous.end);
+        }
         Ok(Some(args))
     }
 
@@ -1549,7 +1562,6 @@ impl<'a, 'd> Parser<'a, 'd> {
             | TokenKind::Assert
             | TokenKind::Where
             | TokenKind::End
-            | TokenKind::Api
             | TokenKind::Actor
             | TokenKind::LParen
             | TokenKind::RParen
@@ -1916,6 +1928,7 @@ impl<'a, 'd> Parser<'a, 'd> {
     fn parse_fn_parameters(&mut self) -> Result<NodeId, ParseAbort> {
         self.enter()?;
         self.expect(TokenKind::LParen)?;
+        let lparen = self.previous;
         let params = self.sequence()?;
         if self.current.kind != TokenKind::RParen {
             loop {
@@ -1925,8 +1938,7 @@ impl<'a, 'd> Parser<'a, 'd> {
                         TokenKind::Colon | TokenKind::Comma | TokenKind::RParen
                     )
                 {
-                    let note_reserved =
-                        matches!(self.current.kind, TokenKind::Actor | TokenKind::Api);
+                    let note_reserved = self.current.kind == TokenKind::Actor;
                     self.report_reserved_name(ErrorCode::SourceFunction, note_reserved)?;
                     self.tree.node_mut(params).incomplete = true;
                     self.next_tok();
@@ -1947,6 +1959,10 @@ impl<'a, 'd> Parser<'a, 'd> {
             }
         }
         self.expect(TokenKind::RParen)?;
+        if self.previous.end >= lparen.start {
+            self.tree.node_mut(params).span =
+                Span::new(lparen.file, lparen.start, self.previous.end);
+        }
         self.depth -= 1;
         Ok(params)
     }
@@ -2297,288 +2313,6 @@ impl<'a, 'd> Parser<'a, 'd> {
         Ok(n)
     }
 
-    fn is_api_method_word(&self) -> bool {
-        const METHODS: &[&[u8]] = &[b"get", b"post", b"put", b"patch", b"delete"];
-        let t = self.current;
-        if t.kind != TokenKind::Name {
-            return false;
-        }
-        let slice = &self.lx.source.bytes()[t.span.start as usize..t.span.end as usize];
-        METHODS.contains(&slice)
-    }
-
-    fn api_handler_ref(&mut self) -> Result<NodeId, ParseAbort> {
-        self.handler_ref(false)
-    }
-
-    fn handler_ref(&mut self, allow_qualified_actor: bool) -> Result<NodeId, ParseAbort> {
-        if self.current.kind == TokenKind::CapName {
-            let first = self.name(TokenKind::CapName)?;
-            let first_span = self.tree.node(first).span;
-            self.expect(TokenKind::Dot)?;
-            if allow_qualified_actor && self.current.kind == TokenKind::CapName {
-                let second = self.name(TokenKind::CapName)?;
-                let prefix = self.node(
-                    SyntaxKind::Qualified,
-                    first_span,
-                    &[Some(first), Some(second)],
-                )?;
-                self.expect(TokenKind::Dot)?;
-                let handler = self.name(TokenKind::Name)?;
-                return self.node(
-                    SyntaxKind::Qualified,
-                    first_span,
-                    &[Some(prefix), Some(handler)],
-                );
-            }
-            let handler = self.name(TokenKind::Name)?;
-            return self.node(
-                SyntaxKind::Qualified,
-                first_span,
-                &[Some(first), Some(handler)],
-            );
-        }
-        self.name(TokenKind::Name)
-    }
-
-    fn api_mcp_block(&mut self, start: Span) -> Result<NodeId, ParseAbort> {
-        self.enter()?;
-        let path = self.name(TokenKind::Text)?;
-        self.expect(TokenKind::Nl)?;
-        let items = self.sequence()?;
-        while self.current.kind != TokenKind::End && self.current.kind != TokenKind::Eof {
-            match self.read_item(ItemContext::ApiMcp)? {
-                Some(child) => self.append(items, Some(child))?,
-                None => self.tree.node_mut(items).incomplete = true,
-            }
-        }
-        self.expect(TokenKind::End)?;
-        self.depth -= 1;
-        self.node(SyntaxKind::ApiMcp, start, &[Some(path), Some(items)])
-    }
-
-    fn api_mcp_item(&mut self) -> Result<NodeId, ParseAbort> {
-        let start = self.current.span;
-        let tool_leaf = if self.current.kind == TokenKind::Name
-            && !matches!(self.peek_next(), TokenKind::Nl | TokenKind::Eof)
-            && self.current.kind != TokenKind::Text
-        {
-            if self.is_current_word("tool") {
-                Some(self.leaf()?)
-            } else if self.peek_next() == TokenKind::Text
-                || self.peek_next() == TokenKind::Name
-                || self.peek_next() == TokenKind::CapName
-            {
-                return self.err(
-                    ErrorCode::SourceSyntax,
-                    start,
-                    "an mcp entry starts with tool, an optional tool name, or a handler",
-                    Some(
-                        "Write Handler.call, \"tool_name\" fn_name, or tool \"tool_name\" fn_name.",
-                    ),
-                );
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let wire_name = if self.current.kind == TokenKind::Text {
-            Some(self.name(TokenKind::Text)?)
-        } else {
-            None
-        };
-        let handler = self.handler_ref(true)?;
-        self.expect(TokenKind::Nl)?;
-        self.node(
-            SyntaxKind::ApiMcpTool,
-            start,
-            &[tool_leaf, wire_name, Some(handler)],
-        )
-    }
-
-    fn api_scope_block(&mut self, start: Span) -> Result<NodeId, ParseAbort> {
-        self.enter()?;
-        let prefix = self.name(TokenKind::Text)?;
-        self.expect(TokenKind::Nl)?;
-        let items = self.sequence()?;
-        while self.current.kind != TokenKind::End && self.current.kind != TokenKind::Eof {
-            match self.read_item(ItemContext::ApiScope)? {
-                Some(child) => self.append(items, Some(child))?,
-                None => self.tree.node_mut(items).incomplete = true,
-            }
-        }
-        self.expect(TokenKind::End)?;
-        self.depth -= 1;
-        self.node(SyntaxKind::ApiScope, start, &[Some(prefix), Some(items)])
-    }
-
-    fn api_clause(&mut self, in_scope: bool) -> Result<NodeId, ParseAbort> {
-        let start = self.current.span;
-        if in_scope {
-            let n = if self.is_api_method_word() {
-                let method = self.leaf()?;
-                let route_path = self.name(TokenKind::Text)?;
-                let handler = self.api_handler_ref()?;
-                self.node(
-                    SyntaxKind::ApiRoute,
-                    start,
-                    &[Some(method), Some(route_path), Some(handler)],
-                )?
-            } else if self.clause_word("scope") {
-                self.api_scope_block(start)?
-            } else if self.clause_word("mcp") {
-                self.api_mcp_block(start)?
-            } else if self.clause_word("wrap") {
-                let handler = self.api_handler_ref()?;
-                self.node(SyntaxKind::ApiWrap, start, &[Some(handler)])?
-            } else {
-                return self.err(
-                    ErrorCode::SourceSyntax,
-                    start,
-                    "an api scope clause starts with get, post, put, patch, delete, wrap, mcp or scope",
-                    Some("Put routes, wrap clauses, mcp endpoints or nested scope blocks inside scope ... end."),
-                );
-            };
-            self.expect(TokenKind::Nl)?;
-            return Ok(n);
-        }
-
-        let n = if self.clause_word("port") {
-            let port = self.name(TokenKind::Int)?;
-            self.node(SyntaxKind::ApiPort, start, &[Some(port)])?
-        } else if self.clause_word("cors") {
-            let origin = self.name(TokenKind::Text)?;
-            self.node(SyntaxKind::ApiCors, start, &[Some(origin)])?
-        } else if self.clause_word("sqlite") {
-            let binding = self.name(TokenKind::Name)?;
-            if !self.clause_word("from") {
-                return self.err(
-                    ErrorCode::SourceSyntax,
-                    self.current.span,
-                    "a sqlite clause is sqlite <name> from followed by plain text",
-                    Some("Write sqlite db from \"app.db\" with a noninterpolated database path."),
-                );
-            }
-            let db_path = self.name(TokenKind::Text)?;
-            self.node(
-                SyntaxKind::ApiSqlite,
-                start,
-                &[Some(binding), Some(db_path)],
-            )?
-        } else if self.take(TokenKind::Actor) {
-            let binding = self.name(TokenKind::Name)?;
-            self.expect(TokenKind::Colon)?;
-            let ty = self.parse_type()?;
-            self.node(SyntaxKind::ApiActor, start, &[Some(binding), Some(ty)])?
-        } else if self.clause_word("auth") {
-            let principal = self.parse_type()?;
-            if !self.clause_word("via") {
-                return self.err(
-                    ErrorCode::SourceSyntax,
-                    self.current.span,
-                    "an auth clause is auth <Type> via <function>",
-                    Some("Write auth CurrentUser via authenticate."),
-                );
-            }
-            let handler = self.api_handler_ref()?;
-            self.node(
-                SyntaxKind::ApiAuth,
-                start,
-                &[Some(principal), Some(handler)],
-            )?
-        } else if self.clause_word("static") {
-            let prefix = self.name(TokenKind::Text)?;
-            if !self.clause_word("from") {
-                return self.err(
-                    ErrorCode::SourceSyntax,
-                    self.current.span,
-                    "a static clause is static \"/prefix\" from \"folder\"",
-                    Some(
-                        "Write static \"/assets\" from \"public/assets\" with plain text strings.",
-                    ),
-                );
-            }
-            let folder = self.name(TokenKind::Text)?;
-            self.node(SyntaxKind::ApiStatic, start, &[Some(prefix), Some(folder)])?
-        } else if self.clause_word("job") {
-            let job_name = self.name(TokenKind::Text)?;
-            let handler = self.api_handler_ref()?;
-            let interval = if self.clause_word("every") {
-                Some(self.expr(0)?)
-            } else {
-                None
-            };
-            self.node(
-                SyntaxKind::ApiJob,
-                start,
-                &[Some(job_name), Some(handler), interval],
-            )?
-        } else if self.is_api_method_word() {
-            let method = self.leaf()?;
-            let route_path = self.name(TokenKind::Text)?;
-            let handler = self.api_handler_ref()?;
-            self.node(
-                SyntaxKind::ApiRoute,
-                start,
-                &[Some(method), Some(route_path), Some(handler)],
-            )?
-        } else if self.clause_word("scope") {
-            self.api_scope_block(start)?
-        } else if self.clause_word("mcp") {
-            self.api_mcp_block(start)?
-        } else if self.clause_word("wrap") {
-            let handler = self.api_handler_ref()?;
-            self.node(SyntaxKind::ApiWrap, start, &[Some(handler)])?
-        } else if self.clause_word("status") {
-            let mut variant = self.name(TokenKind::CapName)?;
-            if self.take(TokenKind::Dot) {
-                let v_span = self.tree.node(variant).span;
-                let right = self.name(TokenKind::CapName)?;
-                variant =
-                    self.node(SyntaxKind::Qualified, v_span, &[Some(variant), Some(right)])?;
-            }
-            let mut wildcards = None;
-            if self.current.kind == TokenKind::LParen {
-                self.enter()?;
-                self.next_tok();
-                let seq = self.sequence()?;
-                loop {
-                    let u = self.name(TokenKind::Underscore)?;
-                    self.append(seq, Some(u))?;
-                    if !self.take(TokenKind::Comma) {
-                        break;
-                    }
-                }
-                self.expect(TokenKind::RParen)?;
-                self.limit(
-                    seq,
-                    MO_LIMIT_FIELDS,
-                    ErrorCode::TooManyFields,
-                    "a status pattern has too many fields",
-                )?;
-                self.depth -= 1;
-                wildcards = Some(seq);
-            }
-            self.expect(TokenKind::Assign)?;
-            let status = self.name(TokenKind::Int)?;
-            self.node(
-                SyntaxKind::ApiStatus,
-                start,
-                &[Some(variant), wildcards, Some(status)],
-            )?
-        } else {
-            return self.err(
-                ErrorCode::SourceSyntax,
-                start,
-                "an api clause starts with port, cors, sqlite, actor, auth, static, job, wrap, mcp, scope, get, post, put, patch, delete or status",
-                Some("Put each api clause on its own logical line, then close the api block with end."),
-            );
-        };
-        self.expect(TokenKind::Nl)?;
-        Ok(n)
-    }
-
     fn declaration(&mut self, fragment: bool) -> Result<NodeId, ParseAbort> {
         let start = self.current.span;
         let token = self.current.kind;
@@ -2598,26 +2332,12 @@ impl<'a, 'd> Parser<'a, 'd> {
                     | TokenKind::Enum
                     | TokenKind::Test
                     | TokenKind::Actor
-                    | TokenKind::Api
             );
         if nested {
             self.enter()?;
         }
         let mut valid = true;
-        let n = if token == TokenKind::Api {
-            self.next_tok();
-            self.expect(TokenKind::Nl)?;
-            let clauses = self.sequence()?;
-            while self.current.kind != TokenKind::End && self.current.kind != TokenKind::Eof {
-                match self.read_item(ItemContext::Api)? {
-                    Some(clause) => self.append(clauses, Some(clause))?,
-                    None => self.tree.node_mut(clauses).incomplete = true,
-                }
-            }
-            self.expect(TokenKind::End)?;
-            self.expect(TokenKind::Nl)?;
-            self.node(SyntaxKind::Api, start, &[Some(clauses)])?
-        } else if token == TokenKind::Actor || is_durable_actor {
+        let n = if token == TokenKind::Actor || is_durable_actor {
             let durable_leaf = if is_durable_actor {
                 Some(self.leaf()?)
             } else {
@@ -3112,16 +2832,6 @@ impl<'a, 'd> Parser<'a, 'd> {
                 | SyntaxKind::ExposeAll
                 | SyntaxKind::Use
                 | SyntaxKind::Binder
-                | SyntaxKind::ApiPort
-                | SyntaxKind::ApiCors
-                | SyntaxKind::ApiSqlite
-                | SyntaxKind::ApiActor
-                | SyntaxKind::ApiAuth
-                | SyntaxKind::ApiRoute
-                | SyntaxKind::ApiStatic
-                | SyntaxKind::ApiStatus
-                | SyntaxKind::ApiWrap
-                | SyntaxKind::ApiMcpTool
         ) {
             return Ok(());
         }
@@ -3303,7 +3013,6 @@ impl<'a, 'd> Parser<'a, 'd> {
                 | TokenKind::Enum
                 | TokenKind::Test
                 | TokenKind::Actor
-                | TokenKind::Api
                 | TokenKind::Var
                 | TokenKind::If
                 | TokenKind::Case
@@ -3378,7 +3087,6 @@ impl<'a, 'd> Parser<'a, 'd> {
                                     | TokenKind::While
                                     | TokenKind::Case
                                     | TokenKind::Actor
-                                    | TokenKind::Api
                             )
                         {
                             level += 1;
@@ -3556,10 +3264,7 @@ impl<'a, 'd> Parser<'a, 'd> {
             | ItemContext::Case
             | ItemContext::AbilityMethod
             | ItemContext::Spec
-            | ItemContext::Actor
-            | ItemContext::Api
-            | ItemContext::ApiScope
-            | ItemContext::ApiMcp => None,
+            | ItemContext::Actor => None,
         };
         let n_opt = match context {
             ItemContext::Case => {
@@ -3623,10 +3328,6 @@ impl<'a, 'd> Parser<'a, 'd> {
                 )?)
             }
             ItemContext::Actor => Some(self.actor_clause()?),
-            ItemContext::Api | ItemContext::ApiScope => {
-                Some(self.api_clause(context == ItemContext::ApiScope)?)
-            }
-            ItemContext::ApiMcp => Some(self.api_mcp_item()?),
             ItemContext::Spec => Some(self.specification_item()?),
             ItemContext::Anchor => Some(self.anchor()?),
             ItemContext::Expr => {

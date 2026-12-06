@@ -473,24 +473,6 @@ impl<'a> InferState<'a> {
                 }
             }
             let Some(target) = target_mod else {
-                if self.node_text(pref) == b"ApiTest" && self.node_text(name) == b"RouteSpec" {
-                    for i in 0..self.interfaces.len() {
-                        if !self.work() {
-                            return None;
-                        }
-                        let mid = ModuleId(i as u32);
-                        let lib = self.interfaces.scope(mid);
-                        if !lib.library || lib.name.as_deref() != Some("Api") {
-                            continue;
-                        }
-                        if let Some((found_ref, cnt)) = self.find_symbol_in(mid, name)
-                            && self.interfaces.symbol(found_ref).exported
-                        {
-                            return Some((found_ref, cnt));
-                        }
-                    }
-                    return None;
-                }
                 let ty_def = self.definition(pref, None);
                 if self.failed {
                     return None;
@@ -1045,6 +1027,8 @@ impl<'a> InferState<'a> {
             "Sqlite".to_string()
         } else if term.shape.name.starts_with("Command.") {
             "Command".to_string()
+        } else if term.shape.name.starts_with("HttpServer.") {
+            "HttpServer".to_string()
         } else {
             term.shape.name.clone()
         };
@@ -1150,9 +1134,6 @@ impl<'a> InferState<'a> {
             let pref_bytes = self.node_text(pref);
             if pref_bytes == b"Actor" {
                 return self.actor_call(node, None);
-            }
-            if pref_bytes == b"ApiTest" && self.node_text(node) != b"RouteSpec" {
-                return self.apitest_call(node, None);
             }
         }
         if prefix.is_none() && self.node(node).kind == SyntaxKind::Name {
@@ -1356,8 +1337,8 @@ impl<'a> InferState<'a> {
                 span,
                 "an actor type is not a value",
                 Some(
-                    "Receive an actor handle as a parameter, declare actor <name>: <Type> in an \
-                     api block, or call Actor.start(<Type>) in a test (reference 11.7).",
+                    "Receive an actor handle as a parameter on main or call Actor.start(<Type>) \
+                     in a test (reference 11.7).",
                 ),
                 Some(decl_span),
             );

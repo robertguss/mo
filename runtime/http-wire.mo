@@ -1,4 +1,4 @@
-module HttpServer
+module HttpWire
 expose Span(..),
 Field(..),
 Head(..),

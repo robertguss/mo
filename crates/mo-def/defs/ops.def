@@ -192,7 +192,6 @@
     X(COMMAND_PROCESS_KILL_RAW, "commandProcessKillRaw") X(COMMAND_PROCESS_WAIT_RAW, "commandProcessWaitRaw") \
     X(COMMAND_PROCESS_POLL_RAW, "commandProcessPollRaw") \
     X(SQLITE_EXEC_BATCH, "sqliteExecBatch") \
-    X(NETWORK_AUTHORIZE_RELAY_RAW, "networkAuthorizeRelayRaw") \
     X(PROCESSES_MAX_CHILDREN, "processesMaxChildren") \
     X(PROCESSES_DEMONITOR, "processesDemonitor") \
     X(PROCESSES_LINK, "processesLink") \
@@ -200,4 +199,29 @@
     X(PROCESSES_STOP, "processesStop") \
     X(PROCESSES_SELF_ID, "processesSelfId") \
     X(PROCESSES_ALIVE, "processesAlive") \
-    X(PROCESSES_SIMULATED, "processesSimulated")
+    X(PROCESSES_SIMULATED, "processesSimulated") \
+    X(HTTP_SERVER_ALLOW_BIND, "httpServerAllowBind") \
+    X(HTTP_SERVER_LISTEN, "httpServerListen") \
+    X(HTTP_SERVER_FAKE, "httpServerFake") \
+    X(HTTP_SERVER_FAKE_OPEN, "httpServerFakeOpen") \
+    X(HTTP_SERVER_FAKE_WS, "httpServerFakeWs") \
+    X(HTTP_LISTENER_PORT, "httpListenerPort") \
+    X(HTTP_LISTENER_ACCEPT_SPAWN, "httpListenerAcceptSpawn") \
+    X(HTTP_LISTENER_CLOSE, "httpListenerClose") \
+    X(HTTP_EXCHANGE_REQUEST, "httpExchangeRequest") \
+    X(HTTP_EXCHANGE_BODY_READER, "httpExchangeBodyReader") \
+    X(HTTP_EXCHANGE_RESPOND, "httpExchangeRespond") \
+    X(HTTP_EXCHANGE_START_STREAM, "httpExchangeStartStream") \
+    X(HTTP_EXCHANGE_START_SSE, "httpExchangeStartSse") \
+    X(HTTP_EXCHANGE_UPGRADE_WS, "httpExchangeUpgradeWs") \
+    X(HTTP_BODY_READER_NEXT, "httpBodyReaderNext") \
+    X(HTTP_BODY_WRITER_WRITE, "httpBodyWriterWrite") \
+    X(HTTP_BODY_WRITER_FINISH, "httpBodyWriterFinish") \
+    X(HTTP_SSE_SEND, "httpSseSend") \
+    X(HTTP_SSE_PING, "httpSsePing") \
+    X(HTTP_SSE_CLOSE, "httpSseClose") \
+    X(HTTP_WS_RECEIVE, "httpWsReceive") \
+    X(HTTP_WS_SEND_TEXT, "httpWsSendText") \
+    X(HTTP_WS_SEND_BYTES, "httpWsSendBytes") \
+    X(HTTP_WS_PING, "httpWsPing") \
+    X(HTTP_WS_CLOSE, "httpWsClose")

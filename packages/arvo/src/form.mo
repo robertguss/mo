@@ -7,7 +7,7 @@ parse_urlencoded,
 parse_multipart,
 field,
 file
-use Api
+use HttpServer
 
 max_urlencoded_bytes = 1048576
 max_urlencoded_fields = 1024
@@ -63,7 +63,7 @@ fn append_field(fields: Map(Text, List(Text)), name: Text, val: Text) : Map(Text
 end
 
 ## Parses an `application/x-www-form-urlencoded` request body into `Map(Text, List(Text))`.
-fn parse_urlencoded(req: Api.Request) : Result(Map(Text, List(Text)), FormError)
+fn parse_urlencoded(req: HttpServer.Request) : Result(Map(Text, List(Text)), FormError)
   ct = req.header("Content-Type") or ""
   return Error(InvalidContentType) if media_type(ct) != "application/x-www-form-urlencoded"
   return Error(BodyTooLarge) if req.body.size > max_urlencoded_bytes
@@ -79,8 +79,8 @@ fn parse_urlencoded(req: Api.Request) : Result(Map(Text, List(Text)), FormError)
     pieces = part.split("=")
     k_raw = pieces.first or ""
     v_raw = if pieces.size > 1: pieces.drop(1).join("=") else: ""
-    k = try Api.percent_decode(k_raw, true).or_fail(InvalidUtf8)
-    v = try Api.percent_decode(v_raw, true).or_fail(InvalidUtf8)
+    k = try HttpServer.percent_decode(k_raw, true).or_fail(InvalidUtf8)
+    v = try HttpServer.percent_decode(v_raw, true).or_fail(InvalidUtf8)
     out = append_field(out, k, v)
   end
   Ok(out)
@@ -287,7 +287,7 @@ end
 
 ## Parses a bounded `multipart/form-data` request body (up to `max_bytes` and 128 parts),
 ## preserving exact binary payloads for uploaded files.
-fn parse_multipart(req: Api.Request, max_bytes: Int) : Result(MultipartForm, FormError)
+fn parse_multipart(req: HttpServer.Request, max_bytes: Int) : Result(MultipartForm, FormError)
   return Error(BodyTooLarge) if max_bytes < 0 or req.body.size > max_bytes
   ct = req.header("Content-Type") or ""
   boundary = try extract_boundary(ct)
@@ -360,7 +360,7 @@ fn parse_multipart(req: Api.Request, max_bytes: Int) : Result(MultipartForm, For
 end
 
 test "parse_urlencoded decodes repeated fields, plus-spaces, UTF-8, and rejects bad inputs"
-  req = Api.post("/login").with_bytes(
+  req = HttpServer.post("/login").with_bytes(
     "email=ada%40example.com&note=hello+world&tag=a&tag=b&unicode=caf%C3%A9".bytes,
     "application/x-www-form-urlencoded; charset=utf-8"
   )
@@ -373,8 +373,8 @@ test "parse_urlencoded decodes repeated fields, plus-spaces, UTF-8, and rejects 
       assert field(fields, "unicode") == Some("café")
   end
 
-  assert parse_urlencoded(Api.post("/login").with_text("a=1")) == Error(InvalidContentType)
-  bad_pct = Api.post("/login").with_bytes("a=%ZZ".bytes, "application/x-www-form-urlencoded")
+  assert parse_urlencoded(HttpServer.post("/login").with_text("a=1")) == Error(InvalidContentType)
+  bad_pct = HttpServer.post("/login").with_bytes("a=%ZZ".bytes, "application/x-www-form-urlencoded")
   assert parse_urlencoded(bad_pct) == Error(InvalidUtf8)
 end
 
@@ -393,7 +393,7 @@ test "parse_multipart handles quoted boundaries, binary payloads, and malformed 
   closing = "\r\n--my boundary 123--\r\n".bytes
   full_body = Bytes.join([part1, part2_head, part2_body, part3_head, bin_payload, closing])
 
-  req = Api.post("/imports").with_bytes(
+  req = HttpServer.post("/imports").with_bytes(
     full_body,
     "multipart/form-data; boundary=\"my boundary 123\""
   )
@@ -416,9 +416,10 @@ test "parse_multipart handles quoted boundaries, binary payloads, and malformed 
   end
 
   assert parse_multipart(req, 10) == Error(BodyTooLarge)
-  assert parse_multipart(Api.post("/imports").with_text("hi"), 1024) == Error(InvalidContentType)
+  assert parse_multipart(HttpServer.post("/imports").with_text("hi"), 1024) ==
+    Error(InvalidContentType)
   assert parse_multipart(
-    Api.post("/imports").with_bytes(
+    HttpServer.post("/imports").with_bytes(
       "--b\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nunterminated".bytes,
       "multipart/form-data; boundary=b"
     ),
@@ -426,7 +427,7 @@ test "parse_multipart handles quoted boundaries, binary payloads, and malformed 
   ) is
     Error(MalformedMultipart(reason: _))
   assert parse_multipart(
-    Api.post("/imports").with_bytes(
+    HttpServer.post("/imports").with_bytes(
       "--b\r\nContent-Type: text/plain\r\n\r\nno-disp\r\n--b--\r\n".bytes,
       "multipart/form-data; boundary=b"
     ),

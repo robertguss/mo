@@ -1,14 +1,29 @@
 module Main
-use Api
+use HttpServer
+use Web
 
 enum StoreError
   Io(Text)
 end
 
-api
-  post "/write" post_write
-  get "/read" get_read
-  status Io(_) = 500
+struct App
+  files: Files
+end
+
+fn store_error_response(err: StoreError) : HttpServer.Response
+  case err
+    Io(_): Web.domain_error(500, err)
+  end
+end
+
+fn build_router() : Web.Router(App)
+  Web.new[App]().post(
+    "/write",
+    fn(app, _wctx) Web.json_result(post_write(app.files), 200, store_error_response) end
+  ).get(
+    "/read",
+    fn(app, _wctx) Web.json_result(get_read(app.files.read_only), 200, store_error_response) end
+  )
 end
 
 fn map_io(res: Result(T, FileError)) : Result(T, StoreError)
@@ -81,8 +96,10 @@ test "ReadFiles.open enforces confinement and read-only attenuation"
   assert files.read_text("dir/data.bin") == Ok("012345")
 end
 
-test "ApiTest.send derives ReadFiles from supplied Files for read routes"
+test "Web.handle passes read_only attenuation from Files for read routes"
   files = Files.in_memory({})
-  assert ApiTest.send(Main, Api.post("/write"), files).text == "\"written\""
-  assert ApiTest.send(Main, Api.get("/read"), files).text == "\"hello-lock\""
+  router = build_router()
+  app = App(files: files)
+  assert Web.handle(router, app, HttpServer.post("/write")).body_text == Some("\"written\"")
+  assert Web.handle(router, app, HttpServer.get("/read")).body_text == Some("\"hello-lock\"")
 end

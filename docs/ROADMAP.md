@@ -14,15 +14,15 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 
 ## Current Position
 
-- **Active Phase:** Phase 3 — Thin `HttpServer` Brick & Pure-Mo Web / Arvo
-- **Active Milestone:** `3.1` Thin Capability-Confined `HttpServer` Transport Brick `[GATE]`
-- **Next Required Action:** Review and approve the Phase 3 Design Memo before implementing Milestone `3.1`.
+- **Active Phase:** Phase 4 — Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain
+- **Active Milestone:** `4.1` Audit All `lib/` Bricks & Eliminate All `*_raw` Seams `[GATE]`
+- **Next Required Action:** Review and ratify Phase 4 Design Memo before starting Milestone `4.1`.
 
 | Phase | Focus | Progress | Status |
 | --- | --- | --- | --- |
 | **Phase 1** | Clean House (subtract dead weight, stale docs & comments) | 4 / 4 | Done |
 | **Phase 2** | BEAM Process Runtime & VOPR Simulator | 3 / 3 | Done |
-| **Phase 3** | Thin `HttpServer` Brick & Pure-Mo Web / Arvo | 0 / 3 | Pending |
+| **Phase 3** | Thin `HttpServer` Brick & Pure-Mo Web / Arvo | 3 / 3 | Done |
 | **Phase 4** | Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain | 0 / 2 | Pending |
 | **Phase 5** | Deterministic Verification Suite (`pstack` in Mo) | 0 / 4 | Pending |
 | **Phase 6** | Performance, Hot Code Swap, Cranelift & Pressure Testing | 0 / 4 | Pending |
@@ -109,7 +109,7 @@ isolation, capability confinement, and deterministic simulation.
 Move web routing, OpenAPI, hubs, jobs, and Arvo out of the Rust compiler and into pure Mo on top of
 Phase 2 processes.
 
-- [ ] **3.1 Thin Capability-Confined `HttpServer` Transport Brick `[GATE]`**
+- [x] **3.1 Thin Capability-Confined `HttpServer` Transport Brick `[GATE]`**
   - **Build:** `HttpServer` capability in `crates/mo-def/defs/hostops.def`, `crates/mo-host`, and
     `lib/http-server.mo`: HTTP/1.1, TLS (`rustls`), streaming bodies, RFC 6455 WebSocket framing,
     SSE framing, named pool/timeout limits in `limits.h`, and a zero-socket in-memory
@@ -117,14 +117,14 @@ Phase 2 processes.
   - **Exit Gate:** Transport + `HttpServer.fake()` tests, `sh ci/library_map.sh`, and
     `bash ci/check.sh rust drivers` pass.
 
-- [ ] **3.2 `Json.schema[T]()` & Pure-Mo Web / OpenAPI / Jobs / MCP Core `[GATE]`**
+- [x] **3.2 `Json.schema[T]()` & Pure-Mo Web / OpenAPI / Jobs / MCP Core `[GATE]`**
   - **Build:** Compiler-derived `Json.schema[T]()` (JSON Schema / OpenAPI 3.1 from Mo structs and
     enums), pure-Mo router, middleware, exhaustive `case` error-to-status mapping, process-backed
     WebSocket/SSE hubs, background job workers, and MCP-over-HTTP handlers.
   - **Exit Gate:** Pure-Mo web app serves HTTP, WebSockets, SSE, OpenAPI 3.1 `/docs`, jobs, and MCP
     tools, verified via zero-socket `mo test` and live loopback tests.
 
-- [ ] **3.3 Delete `api ... end` Compiler DSL & Rust `mo-service` Web Sprawl `[GATE]`**
+- [x] **3.3 Delete `api ... end` Compiler DSL & Rust `mo-service` Web Sprawl `[GATE]`**
   - **Delete:** `api ... end` syntax/checker/lowering (`crates/mo-check/src/apis.rs`,
     `crates/mo-lower/src/apis.rs`), hardcoded Rust HTTP/WS/SSE/job code in `crates/mo-service`
     (`api_server.rs`, `ws_hub`, `sse_broker`, `sse_relay`, `SpawnJob`), `lib/api.mo`, and `ApiTest`.

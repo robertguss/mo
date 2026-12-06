@@ -6,7 +6,6 @@ use mo_def::limits::{MO_LIMIT_DIAGNOSTICS, MO_LIMIT_PROGRAM_CHECK_WORK};
 use mo_syntax::{NodeId, SyntaxKind, SyntaxTree, TokenKind};
 
 use crate::abilities::{AbilityArena, AbilityContext, SourceAbility};
-use crate::apis::check_apis;
 use crate::captures::check_capture_arguments;
 use crate::checked::{
     CheckedBody, CheckedCondition, CheckedEntry, CheckedEntryResult, CheckedFunction,
@@ -39,17 +38,12 @@ fn report(
     diags.push(diag).unwrap_or(false)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "program-level SQLite stats check inspects entry, apis, services, functions, and constants"
-)]
 fn check_sqlite_stats_reachability(
     modules: &ModuleSet,
     interfaces: &ModuleInterfaces,
     functions: &[CheckedFunction],
     constants: &[crate::checked::CheckedConstant],
     services: &[crate::checked::CheckedService],
-    apis: &[crate::checked::CheckedApi],
     entry_func: Option<CheckedFuncId>,
     diags: &mut DiagBag,
 ) -> bool {
@@ -186,28 +180,6 @@ fn check_sqlite_stats_reachability(
         && let Some(span) = fn_reaches[eid.index()]
     {
         return report_violation(diags, span);
-    }
-    for api in apis {
-        if let Some(ref auth) = api.auth
-            && let Some(span) = fn_reaches[auth.function.index()]
-        {
-            return report_violation(diags, span);
-        }
-        for route in &api.routes {
-            if let Some(span) = fn_reaches[route.function.index()] {
-                return report_violation(diags, span);
-            }
-        }
-        for job in &api.jobs {
-            if let Some(span) = fn_reaches[job.function.index()] {
-                return report_violation(diags, span);
-            }
-        }
-        for wrap in &api.wraps {
-            if let Some(span) = fn_reaches[wrap.function.index()] {
-                return report_violation(diags, span);
-            }
-        }
     }
     for svc in services {
         let mut dummy_dir = None;
@@ -1094,7 +1066,6 @@ fn check_program_inner(
     )?;
 
     let mut services = Vec::new();
-    let mut apis = Vec::new();
     let mut has_service_program = false;
     if !signatures.recovering && !options.ide_mode {
         services = prepare_services(
@@ -1102,16 +1073,6 @@ fn check_program_inner(
             &interfaces,
             &mut signatures,
             &mut abilities_arena,
-            &sig_to_func,
-            diags,
-            &mut arena_remaining,
-        )?;
-        apis = check_apis(
-            &modules,
-            &interfaces,
-            &mut signatures,
-            &mut abilities_arena,
-            &services,
             &sig_to_func,
             diags,
             &mut arena_remaining,
@@ -1144,7 +1105,6 @@ fn check_program_inner(
         }
         let view = has_service_program.then_some(ProgramServicesView {
             services: &services,
-            apis: &apis,
             function_sigs: &order,
         });
         let mut halt = false;
@@ -1180,7 +1140,6 @@ fn check_program_inner(
             constants: raw_constants,
             specs: Vec::new(),
             services,
-            apis,
             entry: CheckedEntry::default(),
         });
     }
@@ -1228,11 +1187,16 @@ fn check_program_inner(
                         | "Sqlite.Database"
                         | "Files.File"
                         | "Command.Process"
-                        | "ApiTest.App"
                         | "Pid"
                         | "Mailbox"
                         | "MonitorRef"
                         | "ProcessId"
+                        | "HttpServer.Listener"
+                        | "HttpServer.Exchange"
+                        | "HttpServer.BodyReader"
+                        | "HttpServer.BodyWriter"
+                        | "HttpServer.SseStream"
+                        | "HttpServer.WebSocket"
                 ) && pt.is_builtin_named(cap_name)
                 {
                     cap_bit = 1u32 << j;
@@ -1330,7 +1294,6 @@ fn check_program_inner(
     let specs = if let Some(src) = sources {
         let view = ProgramServicesView {
             services: &services,
-            apis: &apis,
             function_sigs: &order,
         };
         check_specs(
@@ -1361,7 +1324,6 @@ fn check_program_inner(
         &mut abilities_arena,
         &mut constants,
         &mut services,
-        &apis,
         &order,
         &functions,
         &raw_constants,
@@ -1381,7 +1343,6 @@ fn check_program_inner(
             &mut abilities_arena,
             &mut constants,
             &mut services,
-            &apis,
             &order,
             diags,
             &mut arena_remaining,
@@ -1426,7 +1387,6 @@ fn check_program_inner(
         &functions,
         &raw_constants,
         &services,
-        &apis,
         checked_entry.function,
         diags,
     ) {
@@ -1453,7 +1413,6 @@ fn check_program_inner(
         constants: ordered_constants,
         specs,
         services,
-        apis,
         entry: checked_entry,
     })
 }

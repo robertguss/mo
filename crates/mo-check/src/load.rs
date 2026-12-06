@@ -34,8 +34,7 @@ use crate::packages::{
 };
 use crate::types::{capability_allowed, is_capability_name};
 
-pub const ON_USE_LIBRARY_MODULES: [&str; 26] = [
-    "Api",
+pub const ON_USE_LIBRARY_MODULES: [&str; 28] = [
     "BTreeMap",
     "Base64",
     "Cli",
@@ -45,7 +44,9 @@ pub const ON_USE_LIBRARY_MODULES: [&str; 26] = [
     "Csv",
     "Date",
     "Http",
+    "HttpServer",
     "Json",
+    "Mcp",
     "Ndjson",
     "Network",
     "Path",
@@ -60,6 +61,7 @@ pub const ON_USE_LIBRARY_MODULES: [&str; 26] = [
     "Unicode16",
     "Url",
     "Uuid",
+    "Web",
     "Websocket",
 ];
 
@@ -3218,27 +3220,12 @@ impl<'s, 'd> Loader<'s, 'd> {
     fn parse_modules(mut self) -> Option<ModuleSet> {
         let mut order = self.graph()?;
         let before = self.diags.len();
-        let mut has_api = false;
         let mut has_sqlite = false;
         let mut has_network = false;
         let mut parsed_syntax = Vec::with_capacity(self.items.len());
 
         for i in 0..self.items.len() {
             let module = self.parse_cached_module(i)?;
-            if let Some(Some(items_nid)) = module.tree.node(module.root).children.get(1) {
-                for child in &module.tree.node(*items_nid).children {
-                    if let Some(cid) = *child
-                        && module.tree.node(cid).kind == SyntaxKind::Api
-                    {
-                        has_api = true;
-                    }
-                }
-            }
-            if !(self.items[i].library && self.items[i].local_name == "Api")
-                && syntax_mentions_apitest(&module.tree)
-            {
-                has_api = true;
-            }
             if !(self.items[i].library && self.items[i].local_name == "Sqlite")
                 && syntax_mentions_sqlite(&module.tree)
             {
@@ -3253,9 +3240,7 @@ impl<'s, 'd> Loader<'s, 'd> {
             parsed_syntax.push(module);
         }
 
-        let need_api =
-            has_api && (self.find_stdlib("Api").is_none() || self.find_stdlib("Json").is_none());
-        let need_sqlite = (has_sqlite || has_api)
+        let need_sqlite = has_sqlite
             && (self.find_stdlib("Sqlite").is_none()
                 || self.find_stdlib("Json").is_none()
                 || self.find_stdlib("Date").is_none());
@@ -3264,14 +3249,8 @@ impl<'s, 'd> Loader<'s, 'd> {
                 || self.find_stdlib("Http").is_none()
                 || self.find_stdlib("Json").is_none());
 
-        if need_api || need_sqlite || need_network {
+        if need_sqlite || need_network {
             let prev_count = self.items.len();
-            if need_api
-                && (!self.load_named_library("Json", "json.mo")
-                    || !self.load_named_library("Api", "api.mo"))
-            {
-                return None;
-            }
             if need_sqlite
                 && (!self.load_named_library("Json", "json.mo")
                     || !self.load_named_library("Date", "date.mo")
@@ -3973,17 +3952,6 @@ fn load_program_sources_impl(
     let set = if ok { loader.parse_modules() } else { None };
     diags.sort();
     set
-}
-
-fn syntax_mentions_apitest(tree: &SyntaxTree) -> bool {
-    for idx in 0..tree.node_count() {
-        let nid = NodeId(idx as u32);
-        let node = tree.node(nid);
-        if node.kind == SyntaxKind::CapName && tree.node_text(nid) == Some(b"ApiTest") {
-            return true;
-        }
-    }
-    false
 }
 
 fn syntax_mentions_network(tree: &SyntaxTree) -> bool {

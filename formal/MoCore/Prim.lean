@@ -716,7 +716,7 @@ def statePairs (es : List (Value × Value)) : List (String × String) :=
 
 /-- Host-capability operations outside `mocore`'s small-step model return an `outside` message. -/
 def IoOp.unmodeled? : IoOp → Option String
-  | .connect | .connectSecure | .allowHosts | .networkAuthorizeRelayRaw | .send | .receive
+  | .connect | .connectSecure | .allowHosts | .send | .receive
   | .networkFake | .networkFakeScripted | .networkRecordedCalls | .networkWithChaos =>
     some "Network is not modeled by mocore"
   | .sqliteOpen | .sqliteFake | .sqliteRun | .sqliteQuery | .sqliteExecuteRaw
@@ -775,6 +775,31 @@ def IoOp.unmodeled? : IoOp → Option String
   | .mailboxTrapExits _
   | .mailboxLen _
   | .mailboxClose _ => some "Process scheduling is not modeled by mocore"
+  | .httpServerAllowBind
+  | .httpServerListen
+  | .httpServerFake
+  | .httpServerFakeOpen
+  | .httpServerFakeWs
+  | .httpListenerPort
+  | .httpListenerAcceptSpawn
+  | .httpListenerClose
+  | .httpExchangeRequest
+  | .httpExchangeBodyReader
+  | .httpExchangeRespond
+  | .httpExchangeStartStream
+  | .httpExchangeStartSse
+  | .httpExchangeUpgradeWs
+  | .httpBodyReaderNext
+  | .httpBodyWriterWrite
+  | .httpBodyWriterFinish
+  | .httpSseSend
+  | .httpSsePing
+  | .httpSseClose
+  | .httpWsReceive
+  | .httpWsSendText
+  | .httpWsSendBytes
+  | .httpWsPing
+  | .httpWsClose => some "HttpServer operation is not modeled by mocore"
   | .commandProcessCloseStdinRaw => some "Command operation is not modeled by mocore"
   | .clockMonotonic => some "Clock monotonic time is not modeled by mocore"
   | .filesInMemoryBytes | .filesStatRaw | .readFilesStatRaw
@@ -784,8 +809,45 @@ def IoOp.unmodeled? : IoOp → Option String
     some "Clock jitter is not modeled by mocore"
   | _ => none
 
+inductive ModeledIoOp where
+  | consoleFake | consoleFakeInput | filesInMemory | clockFixed | randomSeeded | argsOf | envOf
+  | argsList | envGet | print | printError | readLine | printed | printedErrors
+  | readText (ro : Bool) | readBytes (ro : Bool) | writeText | appendText | remove | makeFolder
+  | list (ro : Bool) | entries (ro : Bool) | «exists» (ro : Bool) | within (ro : Bool) | readOnly
+  | now | sleep | randomInt
+
+def ModeledIoOp.toIoOp : ModeledIoOp → IoOp
+  | .consoleFake => .consoleFake | .consoleFakeInput => .consoleFakeInput
+  | .filesInMemory => .filesInMemory | .clockFixed => .clockFixed
+  | .randomSeeded => .randomSeeded | .argsOf => .argsOf | .envOf => .envOf
+  | .argsList => .argsList | .envGet => .envGet
+  | .print => .print | .printError => .printError | .readLine => .readLine
+  | .printed => .printed | .printedErrors => .printedErrors
+  | .readText ro => .readText ro | .readBytes ro => .readBytes ro
+  | .writeText => .writeText | .appendText => .appendText
+  | .remove => .remove | .makeFolder => .makeFolder
+  | .list ro => .list ro | .entries ro => .entries ro
+  | .exists ro => .exists ro | .within ro => .within ro | .readOnly => .readOnly
+  | .now => .now | .sleep => .sleep | .randomInt => .randomInt
+
+def IoOp.toModeled : IoOp → Option ModeledIoOp
+  | .consoleFake => some .consoleFake | .consoleFakeInput => some .consoleFakeInput
+  | .filesInMemory => some .filesInMemory | .clockFixed => some .clockFixed
+  | .randomSeeded => some .randomSeeded | .argsOf => some .argsOf | .envOf => some .envOf
+  | .argsList => some .argsList | .envGet => some .envGet
+  | .print => some .print | .printError => some .printError | .readLine => some .readLine
+  | .printed => some .printed | .printedErrors => some .printedErrors
+  | .readText ro => some (.readText ro) | .readBytes ro => some (.readBytes ro)
+  | .writeText => some .writeText | .appendText => some .appendText
+  | .remove => some .remove | .makeFolder => some .makeFolder
+  | .list ro => some (.list ro) | .entries ro => some (.entries ro)
+  | .exists ro => some (.exists ro) | .within ro => some (.within ro)
+  | .readOnly => some .readOnly
+  | .now => some .now | .sleep => some .sleep | .randomInt => some .randomInt
+  | _ => none
+
 /-- Operations modeled directly on one `World` state. -/
-def evalModeledHostIoOp (op : IoOp) (vs : List Value) (w : World) : Outcome :=
+def evalModeledHostIoOp (op : ModeledIoOp) (vs : List Value) (w : World) : Outcome :=
   match op, vs with
   | .consoleFake, [] => newFake .console {} w
   | .consoleFakeInput, [.list lines] => newFake .console { stdin := lines.map valueText } w
@@ -985,9 +1047,9 @@ def evalModeledHostIoOp (op : IoOp) (vs : List Value) (w : World) : Outcome :=
 
 /-- Operations on one state. The dispatcher below selects real or fake state. -/
 def evalHostIoOp (op : IoOp) (vs : List Value) (w : World) : Outcome :=
-  match op.unmodeled? with
-  | some msg => outside msg w
-  | none => evalModeledHostIoOp op vs w
+  match op.toModeled with
+  | some m => evalModeledHostIoOp m vs w
+  | none => outside (op.unmodeled?.getD "operation is not modeled by mocore") w
 
 /-- A derived handle retains the selected fake's identity. Ordinary returned
 values are snapshots; they do not contain references back into its state. -/

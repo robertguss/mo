@@ -236,6 +236,10 @@ def diagnostic_goldens_and_arguments(binary):
             args = [command, flag, *value, *([] if command == "guide" else [good])]
             if command not in allowed:
                 mistake(args, f'flag is not accepted by this command: "{flag}"')
+            elif command == "run" and flag == "--watch":
+                mistake(["run", "--watch", "--watch", good])
+                mistake(["run", "--sandbox", "--watch", good],
+                        '--watch and --sandbox cannot be combined: "--watch" "--sandbox"')
             elif command == "run" and flag in sandbox_only_flags:
                 mistake(args)
                 run(binary, ["run", "--sandbox", flag, *value, good], 0)

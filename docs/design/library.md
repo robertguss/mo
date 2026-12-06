@@ -662,7 +662,6 @@ Both real and fake network capabilities live in `crates/mo-host/` (with TLS 1.2+
 | `connect(host, port, within)` | host | `NETWORK_CONNECT` | |
 | `connect_secure(host, port, within)` | host | `NETWORK_CONNECT_SECURE` | |
 | `allow_hosts(hosts)` | host | `NETWORK_ALLOW_HOSTS` | |
-| `authorize_relay_raw(directive)` | host | `NETWORK_AUTHORIZE_RELAY_RAW` | approves the exact serialized SSE relay directive for this request if its URL matches the capability's host rules |
 | `Network.fake(peers)` | host | `NETWORK_FAKE` | a fake, for spec code only (reference 12.4) |
 | `Network.with_chaos(network, seed, rate_percent)` | host | `NETWORK_WITH_CHAOS` | spec-only deterministic fault injection (errors, truncated reads) over a fake network |
 | `Network.fake_scripted_raw(scripts)` | host | `NETWORK_FAKE_SCRIPTED` | builds a scripted fake `Network` with per-target `(method, url_prefix)` reply/fault queues |
@@ -941,6 +940,67 @@ opt-in and happens after parsing a complete response.
 | --- | --- | --- | --- |
 | `all`, `both`, `race`, and `map_bounded` | Mo | `lib/task.mo` | Pure-Mo structured concurrency built on `Processes`, `open_mailbox`, `monitor`, and `stop_process` |
 
+## HttpServer
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `allow_bind` | host | `HTTP_SERVER_ALLOW_BIND` | Monotonically restrict bind `(host, port)` rules |
+| `bind` | host | `HTTP_SERVER_LISTEN` | Bind TCP/TLS or fake HTTP/1.1 listener with body and idle limits |
+| `fake` | host | `HTTP_SERVER_FAKE` | Spec-only deterministic in-memory HTTP server capability |
+| `open_fake` | host | `HTTP_SERVER_FAKE_OPEN` | Spec-only in-memory HTTP/streaming/SSE client request |
+| `open_fake_ws` | host | `HTTP_SERVER_FAKE_WS` | Spec-only in-memory WebSocket client peer |
+| `config`, `with_tls`, `with_max_body`, `with_idle_timeout`, `listen`, `request`, `respond`, `send`, `serve`, `start`, `shutdown`, `read_all_chunks`, `response`, `text`, `bytes`, `html`, `json_status`, `redirect`, `no_content`, `with_header`, `header`, `headers_named`, `query_param`, `body_text` | Mo | `lib/http-server.mo` | Pure-Mo request/response/SSE types, builders, accept loops, and graceful shutdown |
+
+## HttpServer.Listener
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `port` | host | `HTTP_LISTENER_PORT` | Query bound TCP or fake port |
+| `accept_spawn` | host | `HTTP_LISTENER_ACCEPT_SPAWN` | Accept one connection and spawn an isolated handler process |
+| `close` | host | `HTTP_LISTENER_CLOSE` | Stop accepting new connections and release the listener |
+
+## HttpServer.Exchange
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `read_request` | host | `HTTP_EXCHANGE_REQUEST` | Read next HTTP/1.1 request head and bounded body |
+| `body_reader` | host | `HTTP_EXCHANGE_BODY_READER` | Stream incoming request body chunks |
+| `write_response` | host | `HTTP_EXCHANGE_RESPOND` | Write a complete HTTP/1.1 response with keep-alive support |
+| `start_stream` | host | `HTTP_EXCHANGE_START_STREAM` | Begin a chunked streaming HTTP/1.1 response |
+| `start_sse` | host | `HTTP_EXCHANGE_START_SSE` | Begin a Server-Sent Events stream |
+| `upgrade_ws` | host | `HTTP_EXCHANGE_UPGRADE_WS` | Perform RFC 6455 WebSocket upgrade handshake |
+
+## HttpServer.BodyReader
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `next_chunk` | host | `HTTP_BODY_READER_NEXT` | Read the next bounded chunk with a deadline |
+
+## HttpServer.BodyWriter
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `write_chunk` | host | `HTTP_BODY_WRITER_WRITE` | Write one chunked-encoding body frame |
+| `finish` | host | `HTTP_BODY_WRITER_FINISH` | Terminate a chunked streaming response |
+
+## HttpServer.SseStream
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `write_event` | host | `HTTP_SSE_SEND` | Format and flush one CR/LF-sanitized SSE event |
+| `ping` | host | `HTTP_SSE_PING` | Write an SSE keep-alive comment frame |
+| `close` | host | `HTTP_SSE_CLOSE` | Close the SSE stream |
+
+## HttpServer.WebSocket
+
+| Function | Where | Implemented by | Why |
+| --- | --- | --- | --- |
+| `receive` | host | `HTTP_WS_RECEIVE` | Receive the next RFC 6455 message or close frame |
+| `send_text` | host | `HTTP_WS_SEND_TEXT` | Send an RFC 6455 UTF-8 text frame |
+| `send_bytes` | host | `HTTP_WS_SEND_BYTES` | Send an RFC 6455 binary frame |
+| `ping` | host | `HTTP_WS_PING` | Send an RFC 6455 ping control frame |
+| `close` | host | `HTTP_WS_CLOSE` | Send an RFC 6455 close frame and close the socket |
+
 ## Websocket
 
 The WebSocket client uses the framing code shared with the server in
@@ -950,22 +1010,6 @@ The WebSocket client uses the framing code shared with the server in
 | --- | --- | --- | --- |
 | `connect`, `with_headers` | Mo | `lib/websocket.mo` | opens the connection and checks the upgrade handshake |
 | `send_text`, `send_bytes`, `ping`, `next`, `close` | Mo | `lib/websocket.mo` | manages masked client messages, ping replies, and closes |
-
-## Api
-
-`Api` is a module of the library, written in Mo (`lib/api.mo`), supplying the
-`Request` and `Response` types and routing, query, path, CORS, SSE and OpenAPI
-helpers that lowered `api` servers (`crates/mo-lower/src/apis.rs`) and handlers call.
-
-| Function | Where | Implemented by | Why |
-| --- | --- | --- | --- |
-| `Api.request(method, target)`, `Api.get(target)`, `Api.post(target)`, `Api.put(target)`, `Api.patch(target)`, `Api.delete(target)` | Mo | `lib/api.mo` | splits `target` at `?` into normalized path and percent-decoded query list |
-| `with_header`, `add_header`, `with_bearer`, `with_query`, `with_json`, `with_text` and `with_bytes` on an `Api.Request` | Mo | `lib/api.mo` | immutable request builders for `ApiTest.send` and middleware helpers |
-| `header`, `headers_named`, `bearer_token`, `query_param` and `text` on an `Api.Request` | Mo | `lib/api.mo` | case-insensitive single and multi-header lookup and Bearer extraction |
-| `Api.response(status, headers, body)`, `Api.json_response(status, value)`, `Api.text_response(status, body)`, `Api.html_response(status, html)`, `Api.no_content()`, `Api.redirect(location)`, `Api.redirect_see_other(location)`, `Api.redirect_with(status, location)`, `Api.sse_response(events)`, `Api.sse_stream(topics, initial)`, `Api.sse_stream_with(topics, last_id, retry_ms, initial)`, `Api.sse_relay_stream(net, initial, relay)`, `Api.websocket(topics, to)`, `Api.websocket_with(topics, to, on_connect, on_close)`, `Api.serve_static_fake(req, prefix, dir, files)` | Mo | `lib/api.mo` | response constructors, 3xx redirects, one-shot/streaming SSE, capability-gated outbound HTTP-to-SSE relay, WebSocket accept (with optional lifecycle hooks) and `ApiTest.send` static asset serving |
-| `ok?`, `with_header`, `add_header`, `with_sse_subscribe`, `with_sse_relay`, `with_sse_publish`, `with_sse_publish_json`, `with_ws_connect`, `with_ws_close`, `with_job`, `with_job_json`, `header`, `headers_named`, `sse_subscribe_topics`, `sse_relay_spec`, `sse_published_events`, `spawned_jobs`, `text` and `json` on an `Api.Response` | Mo | `lib/api.mo` | response header appending, typed `Response.effects: List(Effect)` directives (`SseSubscribe`, `SsePublishEffect`, `SseRelayEffect`, `WebSocketUpgrade`, `SpawnJob`), and `ApiTest.send` inspection |
-| `Api.encode_job_payload(payload)`, `Api.parse_job_payload(raw)`, `Api.unknown_job_error(name)`, `Api.sqlite_job_error(err)`, `Api.mcp_parse_request(request, tools)`, `Api.mcp_tool_ok(id, text, structured)`, `Api.mcp_tool_err(id, msg)` | Mo | `lib/api.mo` | JSON payload encoding/decoding for lowered `%api.job`/`ApiTest.run_job` and MCP `"2025-06-18"` JSON-RPC request/response helpers |
-| `ApiTest.send(module, request, ...)`, `ApiTest.run_job(module, name, payload, ...)`, `ApiTest.mcp_call(app, path, tool, args, ...)` | lowering | `crates/mo-lower/src/apis.rs` | spec-only direct calls to `Module.%api.dispatch` and `Module.%api.job`, plus `tools/call` dispatch over `app.send` with real or synthesized fake capabilities and actors |
 
 ## Actor
 

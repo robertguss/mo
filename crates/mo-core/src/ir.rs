@@ -287,6 +287,13 @@ pub enum Cap {
     Processes,
     MonitorRef,
     ProcessId,
+    HttpServer,
+    HttpListener,
+    HttpExchange,
+    HttpBodyReader,
+    HttpBodyWriter,
+    HttpSseStream,
+    HttpWebSocket,
 }
 
 impl Cap {
@@ -311,6 +318,13 @@ impl Cap {
             Self::Processes => "processes",
             Self::MonitorRef => "monitorRef",
             Self::ProcessId => "processId",
+            Self::HttpServer => "httpServer",
+            Self::HttpListener => "httpListener",
+            Self::HttpExchange => "httpExchange",
+            Self::HttpBodyReader => "httpBodyReader",
+            Self::HttpBodyWriter => "httpBodyWriter",
+            Self::HttpSseStream => "httpSseStream",
+            Self::HttpWebSocket => "httpWebSocket",
         }
     }
 
@@ -335,6 +349,13 @@ impl Cap {
             "processes" => Some(Self::Processes),
             "monitorRef" => Some(Self::MonitorRef),
             "processId" => Some(Self::ProcessId),
+            "httpServer" => Some(Self::HttpServer),
+            "httpListener" => Some(Self::HttpListener),
+            "httpExchange" => Some(Self::HttpExchange),
+            "httpBodyReader" => Some(Self::HttpBodyReader),
+            "httpBodyWriter" => Some(Self::HttpBodyWriter),
+            "httpSseStream" => Some(Self::HttpSseStream),
+            "httpWebSocket" => Some(Self::HttpWebSocket),
             _ => None,
         }
     }
@@ -360,6 +381,13 @@ impl Cap {
             Self::Processes => "Processes",
             Self::MonitorRef => "MonitorRef",
             Self::ProcessId => "ProcessId",
+            Self::HttpServer => "HttpServer",
+            Self::HttpListener => "HttpServer.Listener",
+            Self::HttpExchange => "HttpServer.Exchange",
+            Self::HttpBodyReader => "HttpServer.BodyReader",
+            Self::HttpBodyWriter => "HttpServer.BodyWriter",
+            Self::HttpSseStream => "HttpServer.SseStream",
+            Self::HttpWebSocket => "HttpServer.WebSocket",
         }
     }
 }
@@ -404,6 +432,8 @@ pub enum Ty {
     Pid(TyId),
     Mailbox(TyId),
     InboxItem(TyId),
+    HttpServerError,
+    HttpWsMessage,
     SqliteError,
     Fn { params: Vec<TyId>, ret: TyId },
     Cap(Cap),

@@ -108,6 +108,7 @@ fn make_test_scheduler<'a>(
         monitors: HashMap::new(),
         timers: BTreeMap::new(),
         timer_deadlines: HashMap::new(),
+        fake_http_waiters: Vec::new(),
         last_exit_reasons: HashMap::new(),
         exit_history_order: VecDeque::new(),
         next_pid: 1,

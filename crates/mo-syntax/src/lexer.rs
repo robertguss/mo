@@ -76,7 +76,6 @@ const KEYWORDS: &[(&str, TokenKind)] = &[
     ("where", TokenKind::Where),
     ("with", TokenKind::With),
     ("end", TokenKind::End),
-    ("api", TokenKind::Api),
     ("actor", TokenKind::Actor),
 ];
 
@@ -174,7 +173,6 @@ const fn continues(token: TokenKind, before: bool) -> bool {
         | TokenKind::Test
         | TokenKind::Assert
         | TokenKind::End
-        | TokenKind::Api
         | TokenKind::Actor
         | TokenKind::Colon => false,
     }

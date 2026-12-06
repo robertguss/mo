@@ -12,7 +12,7 @@ home,
 create_bill,
 pay_bill,
 import_csv
-use Api
+use HttpServer
 use Arvo.Audit
 use Arvo.Auth
 use Arvo.Changeset
@@ -61,7 +61,7 @@ struct PayInput
   reason: Option(Text)
 end
 
-## Domain errors mapped to HTTP status codes in `Main`'s `api` block.
+## Domain errors mapped to HTTP status codes in `Main`.
 enum AppError
   Unauthenticated
   Forbidden
@@ -201,10 +201,13 @@ fn shared_props(viewer: Option(Member), flash: Flash.FlashData) : Map(Text, Json
 end
 
 ## Authenticates the encrypted `arvo_session` cookie and loads the corresponding `Member`.
-fn authenticate(req: Api.Request, db: Sqlite.Database, rng: SecureRandom, clock: Clock, env: Env) : Result(
-  Member,
-  AppError
-)
+fn authenticate(
+  req: HttpServer.Request,
+  db: Sqlite.Database,
+  rng: SecureRandom,
+  clock: Clock,
+  env: Env
+) : Result(Member, AppError)
   try bootstrap_db(db, rng, clock, env)
   key = try app_secret_key(env)
   maybe_sess = try Session.load(req, db, clock, key, session_cfg(env)).map_error(
@@ -223,8 +226,8 @@ fn authenticate(req: Api.Request, db: Sqlite.Database, rng: SecureRandom, clock:
 end
 
 ## Renders the Inertia `Login` page for guests, or redirects authenticated members to `/`.
-fn show_login(req: Api.Request, viewer: Option(Member), files: ReadFiles, env: Env) : Result(
-  Api.Response,
+fn show_login(req: HttpServer.Request, viewer: Option(Member), files: ReadFiles, env: Env) : Result(
+  HttpServer.Response,
   AppError
 )
   if viewer is Some(_)
@@ -247,10 +250,13 @@ fn show_login(req: Api.Request, viewer: Option(Member), files: ReadFiles, env: E
 end
 
 ## Verifies allowlisted email + scrypt password, issues encrypted session + CSRF cookies, and redirects `303`.
-fn post_login(req: Api.Request, db: Sqlite.Database, rng: SecureRandom, clock: Clock, env: Env) : Result(
-  Api.Response,
-  AppError
-)
+fn post_login(
+  req: HttpServer.Request,
+  db: Sqlite.Database,
+  rng: SecureRandom,
+  clock: Clock,
+  env: Env
+) : Result(HttpServer.Response, AppError)
   try bootstrap_db(db, rng, clock, env)
   key = try app_secret_key(env)
   sec? = secure_cookies?(env)
@@ -330,8 +336,8 @@ fn post_login(req: Api.Request, db: Sqlite.Database, rng: SecureRandom, clock: C
 end
 
 ## Enforces CSRF, revokes the active SQLite session row, clears both cookies, and redirects to `/login`.
-fn post_logout(req: Api.Request, member: Member, db: Sqlite.Database, env: Env) : Result(
-  Api.Response,
+fn post_logout(req: HttpServer.Request, member: Member, db: Sqlite.Database, env: Env) : Result(
+  HttpServer.Response,
   AppError
 )
   return Error(Forbidden) if not Auth.require_csrf(req, member.session)
@@ -341,13 +347,13 @@ end
 
 ## Renders the household `Home` Inertia dashboard (or redirects unauthenticated browsers to `/login`).
 fn home(
-  req: Api.Request,
+  req: HttpServer.Request,
   viewer: Option(Member),
   db: Sqlite.Database,
   files: ReadFiles,
   env: Env,
   status: Option(Text)
-) : Result(Api.Response, AppError)
+) : Result(HttpServer.Response, AppError)
   member = case viewer
     Some(m): m
     None: return Ok(Inertia.redirect("/login"))
@@ -393,13 +399,13 @@ end
 
 ## Validates a new bill via `Arvo.Changeset`, persisting on valid input or flashing errors across `303`.
 fn create_bill(
-  req: Api.Request,
+  req: HttpServer.Request,
   member: Member,
   db: Sqlite.Database,
   rng: SecureRandom,
   clock: Clock,
   env: Env
-) : Result(Api.Response, AppError)
+) : Result(HttpServer.Response, AppError)
   return Error(Forbidden) if not Auth.require_csrf(req, member.session)
   fields = try Form.parse_urlencoded(req).map_error(
     fn(e) BadUpload(reason: "invalid bill form: #{e}") end
@@ -462,7 +468,7 @@ end
 
 ## Marks a bill `in_flight` ("I just paid this") with optimistic concurrency + `Arvo.Audit.record`.
 fn pay_bill(
-  req: Api.Request,
+  req: HttpServer.Request,
   member: Member,
   db: Sqlite.Database,
   rng: SecureRandom,
@@ -517,7 +523,7 @@ end
 
 ## Parses a multipart CSV upload (`name,category,amount_cents` rows), inserts bills, and logs an audit event.
 fn import_csv(
-  req: Api.Request,
+  req: HttpServer.Request,
   member: Member,
   db: Sqlite.Database,
   rng: SecureRandom,

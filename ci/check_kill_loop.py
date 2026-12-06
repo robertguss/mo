@@ -410,7 +410,10 @@ class Run:
                 *[(f'v{n}', source.replace(
                     'calls submit, lease, heartbeat, acknowledge, fail, list, stats',
                     'calls submit, lease, heartbeat, acknowledge, fail, list, stats, version')
-                   .replace('    TaskQueue.stats\n  end', '    TaskQueue.stats\n    TaskQueue.version\n  end') +
+                   .replace(
+                       '    fn(app) Ok(app.queue.stats) end\n  )',
+                       '    fn(app) Ok(app.queue.stats) end\n  ).tool_no_args[App, Text, Text](\n'
+                       '    "version",\n    "Return queue version",\n    fn(app) Ok(app.queue.version) end\n  )') +
                    f'\nfn version(_queue: Queue, _now: Time) : Text\n  "{n}"\nend\n')
                   for n in (1, 2)]]:
             folder = self.root / name

@@ -80,16 +80,14 @@ Names are ASCII; text and comments may use any Unicode. These words are
 reserved:
 
 ```text
-actor allows and api assert break case continue else end enum examples expose
+actor allows and assert break case continue else end enum examples expose
 false fn for forbids if implies in is module not or promise return
 stop struct test true try use var where while with
 ```
 
-The actor and API clause words `durable`, `state`,
-`calls`, `every`, `mcp`, `tool`, `port`, `cors`, `sqlite`, `static`, `auth`,
-`via`, `job`, `wrap`, `scope`, `status`, `get`, `post`, `put`, `patch`,
-`delete`, `from` and `on` remain ordinary identifiers outside their clause
-positions (sections 11.5, 11.6 and 11.7). `service` is an ordinary identifier.
+The actor clause words `durable`, `state`, `calls`, `every` and `on` remain
+ordinary identifiers outside their clause positions (sections 11.5 and 11.7).
+`api` and `service` are ordinary identifiers.
 
 ### 2.4 Lines
 
@@ -1049,15 +1047,15 @@ an `Order`, every `Order` has passed `place`'s checks.
 the alias `Cat` (`Cat.find(...)`, `Cat.Item`). `use Shop.Money{Money, add}` also
 brings those names in unqualified, and a choice type's exposed cases come with
 it. If you combine a list and an alias, using a listed name does not count as
-using the alias. `ApiTest` is reserved for API tests, not an import alias. A module may
+using the alias. A module may
 declare a type with its own name, as the module `Account` declares `Account`:
 `Account.open(...)` calls the module's function, and `Account` in a type is the
 type. There are no wildcards. A clash between names or aliases is an error that suggests the
 qualified form, and so is a cycle of modules that use each other. The
-library's `Command`, `Crypto`, `Date`, `Http`, `Json` and `Unicode16` modules are used the same way. Every
+library's `Command`, `Crypto`, `Date`, `Http`, `HttpServer`, `Json`, `Mcp`, `Process`, `Supervisor`, `Task`, `Unicode16` and `Web` modules are used the same way. Every
 library module reserves its name, so a program can't declare a module named
-`Command`, `Crypto`, `Date`, `FileError`, `Files`, `Http`, `Json`, `List`, `Map`, `Option`, `ReadFiles`,
-`Result`, `Set`, `Text`, `Time` or `Unicode16`. The built-in `Actor` and `Sqlite` modules also reserve their names. When a `mo.toml` manifest sits in
+`Command`, `Crypto`, `Date`, `FileError`, `Files`, `Http`, `HttpServer`, `Json`, `List`, `Map`, `Mcp`, `Option`, `Process`, `ReadFiles`,
+`Result`, `Set`, `Supervisor`, `Task`, `Text`, `Time`, `Unicode16` or `Web`. The built-in `Actor` and `Sqlite` modules also reserve their names. When a `mo.toml` manifest sits in
 the entry module's folder or an ancestor folder (with `[package]` `name = "..."`
 and optional `[dependencies]` entries `pkg = { path = "../dir" }` with optional
 `src = "..."`), module names are scoped per package (`(PackageId, LocalName)`):
@@ -1078,7 +1076,7 @@ ceiling on that package's own code. No binding or expression in the package's fu
 constants or actors may have a type that is a capability outside the list, or that holds one
 in a field at any depth (E1111). So with `allow = []` the package's code cannot name, receive,
 store or call a capability. `Files` covers `ReadFiles` and `Files.File`, `Network` covers
-`Connection`, and `Sqlite` and `Command` cover `Sqlite.Database` and `Command.Process`; `ReadFiles` alone does not cover `Files.File`. `Processes` covers `Pid`, `Mailbox`, `MonitorRef` and `ProcessId`. A package's examples and
+`Connection`, and `Sqlite` and `Command` cover `Sqlite.Database` and `Command.Process`; `ReadFiles` alone does not cover `Files.File`. `Processes` covers `Pid`, `Mailbox`, `MonitorRef` and `ProcessId`, and `HttpServer` covers `HttpServer.Listener`, `HttpServer.Exchange`, `HttpServer.BodyReader`, `HttpServer.BodyWriter`, `HttpServer.SseStream` and `HttpServer.WebSocket`. A package's examples and
 tests are not held to the list. An entry without `allow` sets no ceiling. The entry program's
 own `allow` for a package is final: no other package's `mo.toml` widens it, and two entries for
 one package in the entry program's `mo.toml` allow only what both list. It holds for every file
@@ -1258,9 +1256,10 @@ summary = try summarize(files.within("reports").read_only)
 
 ### 11.5 Actor handlers and persistence rules
 
-A `durable actor Name ... end` declaration (section 11.7) can expose calls
-through `api ... mcp "/mcp" ... end` (section 11.6). `mo run` of a durable-actor or
-`api`-only entry module reports E1408; see sections 11.6 and 11.7.
+A `durable actor Name ... end` declaration (section 11.7) can be paired with a
+`main` HTTP/MCP server built on `HttpServer`, `Web` and `Mcp` (section 11.6) or
+served directly over `mo serve --data DIR`. `mo run` of a durable-actor entry
+module reports E1408; see sections 11.6 and 11.7.
 
 An `actor` or `durable actor` block (section 11.7) names the private `state`
 type and start value, local functions exposed under `calls`, zero or more `every`
@@ -1336,142 +1335,72 @@ examples, promises and tests can call directly.
 
 Checking does not run an actor. This build checks, tests, formats and fixes
 `actor` and `durable actor` modules, recording one descriptor in emitted
-bytecode for each declared actor, while `mo run` of a `durable actor` or
-`api`-only entry module reports E1408 (`mo run does not start durable actors; use mo serve`,
-or `mo run does not start api servers; use mo serve`). Importing an actor module
-does not start it.
+bytecode for each declared actor, while `mo run` of a `durable actor` entry
+module reports E1408 (`mo run does not start durable actors; use mo serve`).
+Importing an actor module does not start it.
 
 `mo serve` (section 13.4) persists each `durable actor` in SQLite WAL/snapshots
 (`<data>/service.sqlite` when one exists, or `<data>/actors/<Name>.sqlite` when
-more than one exists) and exposes it publicly through `api` `mcp "/path"`
-endpoints (MCP `"2025-06-18"`, section 11.6) or directly over `--admin-socket`
-for operator views and `mo push` upgrades (MCP `"2025-11-25"`). On `--admin-socket`
-and standalone durable-actor MCP, `structuredContent` is an object with `value`
-on success or `error` on failure, one text-content block holds the compact JSON,
-and runtime errors report an effect of `none`, `applied` or `unknown` on saved
-state. An effect does not promise retry safety; an updating call whose response
-is lost has an unknown effect from the client's perspective.
+more than one exists). Programs with both a `durable actor` and `fn main` run
+their `main` HTTP/MCP server against live handles to those durable actors and
+drain/restart `main` on the same port across `mo push` upgrades; standalone
+`durable actor` programs expose their calls directly over MCP (`"2025-11-25"`).
+`--admin-socket` exposes operator views and `mo push` upgrades (MCP
+`"2025-11-25"`). On `--admin-socket` and standalone durable-actor MCP,
+`structuredContent` is an object with `value` on success or `error` on failure,
+one text-content block holds the compact JSON, and runtime errors report an
+effect of `none`, `applied` or `unknown` on saved state. An effect does not
+promise retry safety; an updating call whose response is lost has an unknown
+effect from the client's perspective.
 
-### 11.6 API servers
+### 11.6 HTTP, Web and MCP servers
 
-A module declares at most one HTTP and MCP server with `api ... end` (E0108). An
-`api` block has at least one HTTP route (`get`, `post`, `put`, `patch` or
-`delete`) or `mcp` endpoint, directly or inside `scope "/prefix" ... end` blocks
-nested up to 8 levels deep, and optional `port` (`0` to `65535`, by default
-`8000`, `1` to `64` `--workers`), `cors` (a nonempty single-line origin or
-`"*"`), `sqlite name from "path"` (up to 16 relative paths inside `--data` with
-no `..`), `actor name: ActorType` (up to 16 distinct actor types), `static
-"/prefix" from "dir"` (up to 8 non-overlapping URL prefixes mapped to confined
-relative folders inside `--data`, served before route dispatch on `GET` and
-`HEAD` with MIME types, `ETag`/`If-None-Match` `304`, `X-Content-Type-Options:
-nosniff` and `Cache-Control`), `auth Principal via handler` (where `Principal`
-is a concrete `struct` or `enum` and `handler`, a local `fn` or imported
-`Module.fn`, returns `Result(Principal, Error)`), `job "name" handler`, `job
-"name" handler every Duration` or `job "name" handler every start` clauses (up to
-16 distinct whitespace-free job names with positive integer `.second(s)`,
-`.minute(s)`, `.hour(s)` or `.day(s)` intervals), `wrap handler` clauses (up to
-16, counting those inside its `scope` blocks), and `status` clauses (E0108). A
-`scope` block holds HTTP routes, `mcp` endpoints, `wrap` clauses and `scope`
-blocks.
+HTTP, WebSocket, Server-Sent Events and MCP servers are ordinary Mo programs
+built on the `HttpServer` capability (section 14), Phase 2 isolated-heap
+processes (`Processes`, section 11.4), and the pure-Mo standard library modules
+`HttpServer`, `Web` and `Mcp`. There is no compiler-level server DSL.
 
-Each route names an HTTP method, a plain text path template (`""` inside a
-`scope` or starting with `/`), and a non-generic, non-overloaded local `fn` or
-imported `Module.fn`, with distinct `(method, shape)` pairs across the block
-after concatenating enclosing `scope` prefixes and normalizing `:param` segments
-(E0109). Route parameters bind by type and name in any order: `Principal`
-(running `auth` before the handler and short-circuiting on `Error`),
-`Option(Principal)` (running `auth` and passing `Some(m)` on `Ok(m)` or `None`
-on `Error(_)`), `Api.Request`, `Sqlite.Database` (matching a `sqlite`
-clause by parameter name, ignoring a leading `_`), an actor handle (matching an
-`actor` clause by parameter name and type, ignoring a leading `_`), a capability (`Sqlite`,
-`Network`, `Command`, `Clock`, `Random`, `SecureRandom`, `Files`, `ReadFiles`, `Env`, `Console` or `Processes`), a
-`:param` scalar (`Int`, `Byte`, `BigInt`, `Decimal`, `Bool` or `Text`), an
-`Option` scalar query parameter, a required scalar query parameter on `get` or
-`delete`, or at most one `Json` request body parameter on `post`, `put` or
-`patch` decoded strictly with `Json.from_json_strict` so invalid path segments,
-missing or malformed query parameters, malformed JSON and unknown fields answer
-status `422` without calling the handler (E0109). Each `job` handler is a
-non-generic, non-overloaded local `fn` or imported `Module.fn` taking `payload:
-Bytes`, `payload: Json`, or a concrete typed `payload: T` where `T` has `Json`
-first, followed by any declared `Sqlite.Database`, `actor` or capability
-parameters in any order, and returning `Unit` or `Result(Unit, E)` where `E` has
-`Text` (E0108). `every start` and periodic jobs must accept `Bytes` or `Json`,
-since they receive the encoded JSON value `null`. An unscheduled `job "name" handler` may also be triggered
-asynchronously after a response commits via `res.with_job(name, payload)` or
-`res.with_job_json(name, value)` (`Api.Effect.SpawnJob`, queued up to 256
-pending spawns in `mo serve`). Committed 2xx and 3xx responses and successful
-WebSocket upgrades can spawn jobs. Pending spawns are not durable; if the API
-generation changes before a job starts, `mo serve` drops it and logs the reason.
-Applications that need a durable queue can call `Arvo.Jobs.drain_once`
-from their own worker or periodic job; `mo serve` does not drain it automatically.
+`HttpServer` is a capability passed to `main` (section 11.2) and narrowed
+monotonically with `http.allow_bind(host, port)`. `HttpServer.listen(http, cfg)`
+binds an `HttpServer.Listener` (plain HTTP/1.1 or `rustls` TLS 1.2/1.3 via
+`HttpServer.with_tls(cfg, cert_pem, key_pem)`), and
+`listener.accept_spawn(procs, timeout, handler)` spawns one isolated process per
+incoming connection with a single-owner `HttpServer.Exchange`. Because every
+`HttpServer.*` handle (`Listener`, `Exchange`, `BodyReader`, `BodyWriter`,
+`SseStream`, `WebSocket`) is single-owner, the checker and bytecode verifier
+forbid sending or capturing it across process boundaries. Connection pools,
+headers, bodies, SSE events, WebSocket frames and timeouts are bounded by
+`MO_LIMIT_HTTP_SERVER_*` limits, and header/SSE writers reject CR/LF injection.
 
-A route returns `Api.Response`, `Unit` (status `204`), a `Json` value (status
-`200`), or `Result` of one of those and either `Api.Response` or a concrete
-error `enum` whose cases are visible and have `Json`. Every case of every error
-`enum` returned by `auth` or any route is mapped once to a status code from
-`100` to `599` with `status Case = code`, or `status Case(_) = code` when the
-case carries fields, and a response encodes the error with `to_json` at that
-status (E0110). Every `api` also serves OpenAPI 3.1.0 JSON at `GET
-/openapi.json` (with route summaries from `##` comments, `bearerAuth` on
-authenticated routes, parameter and body schemas from `Json.schema`, and mapped
-error status codes), an interactive HTML page at `GET /docs`, `204` CORS
-preflight on `OPTIONS` when `cors` is set, `405` when a path matches another
-method, and `404` otherwise.
+`Web` provides a typed `Web.Router(C)` over an application context `C`
+carrying capabilities, actors or process handles: route registration (`get`,
+`post`, `put`, `patch`, `delete`, `get_json`, `post_json`, `put_json`,
+`patch_json`, `delete_json`, `ws`, `sse`, `scope`), middleware (`wrap`, `cors`),
+confined static files (`static_dir`, `static_response` with MIME types,
+`ETag`/`304`, `HEAD`, `X-Content-Type-Options: nosniff` and fingerprinted
+`Cache-Control`), exhaustive `case` error-to-response mapping (`domain_error`,
+`json_result`, `map_errors`), OpenAPI 3.1.0 + `/docs` generated from
+`Json.schema[T]()` (`with_openapi`, `openapi_spec`), and process-backed pub/sub
+and bounded job pools (`pubsub_start`, `job_pool_start`). `Mcp` provides a
+pure-Mo Streamable HTTP MCP (`"2025-06-18"`) server (`Mcp.server`, `tool`,
+`tool_no_args`, `http_handler`, `handle_json`) with `Json.schema[T]()` tool
+input/output schemas.
 
-A job written `every start` runs each time the server starts and each time it
-loads new code, before that code answers a request. The jobs run in the order
-written, each with the payload `Json.Null`. If one returns `Error` or stops,
-the jobs after it don't run: `mo serve` reports the job and its reason and exits
-with status 1 without listening, and a server that is already running keeps the
-code it has. The old code still answers requests while the new code compiles. Dispatch
-pauses before the new code's start jobs run and resumes at activation or refusal. For an API with durable actors, checked startup (`--upgrade`
-or `--adopt`) refuses `every start` jobs before activation; use a live push
-instead. Because the job runs at every start, it leaves alone what an earlier
-run already did (`CREATE TABLE IF NOT EXISTS`). `ApiTest.start` and
-`ApiTest.send` run these jobs first, against the fakes the test passed. When one
-fails there, every request answers status `500` with the text `job NAME failed
-at start: REASON`. `ApiTest.run_job` runs only the job it names.
-
-A `wrap handler` clause runs `handler` around every route of its `api` or
-`scope` block and of the scopes inside it, wherever in the block the clause is
-written. `handler` is a non-generic, non-overloaded local `fn` or imported
-`Module.fn` that takes `req: Api.Request` first and `next: fn(Api.Request) :
-Api.Response` second, then any declared `Sqlite.Database`, `actor` or capability
-parameters in any order, and returns `Api.Response` (E0108). `next(req)` runs
-what the handler wraps and returns its response: the wrappers inside this one,
-then `auth`, the checks of the route's parameters and the route, so the response
-may be a `401`, a `422` or a mapped error. A handler that never calls `next`
-answers in the route's place. A route that takes `Api.Request` gets the request
-that was passed to `next`; path parameters and a `Json` body parameter still
-come from the request the server received. The wrappers of one block run in the
-order written, the first outermost, and those of an enclosing block run outside
-those of a scope. No wrapper runs for a static file, `/openapi.json`, `/docs`, a
-CORS preflight, a `404` or a `405`.
-
-A `get` route accepts a WebSocket by returning `Api.websocket(topics, to)` or `Api.websocket_with(topics, to, on_connect, on_close)` (or chaining `.with_ws_connect(path)` / `.with_ws_close(path)`). `mo serve` then completes the WebSocket handshake of RFC 6455 when the request asked for one and answers `426` when it did not; any other response of the handler, such as a `403`, is sent as it is. When `on_connect` is set, opening the socket dispatches a `POST` request to `on_connect` with the sanitized upgrade headers and an empty body (sending any non-empty response body back as a message, or closing with `1011` on status `>= 500`). Each text or binary message the client sends (including fragmented continuation frames) runs as a `POST` request to `to`, a path that may carry a query: the message is the body, the headers are those of the request that opened the socket without the upgrade headers and with `Content-Type: text/plain; charset=utf-8` for text frames or `Content-Type: application/octet-stream` for binary frames, and the wrappers, `auth` and parameter checks of that route apply. A non-empty response body goes back to that client as one WebSocket frame (`OP_BINARY` when `Content-Type` is `application/octet-stream` or the body is not valid UTF-8, and `OP_TEXT` otherwise). When `on_close` is set, closing the socket dispatches a `POST` request to `on_close` with `Content-Type: application/json` and body `{"code": <code>}`. The socket also receives the data of every event published to one of `topics` with `with_sse_publish`, one text message for each event, without the event's name. A message holds at most 65,536 bytes in either direction: `mo serve` closes the socket with code `1009` after a longer message, `1011` after a longer response, `1007` after invalid UTF-8 in a text message, `1003` after an unsupported opcode and `1002` after a frame that breaks the protocol. It sends a ping every 15 seconds and closes a socket that has sent nothing, not even the pong, for 45 seconds. A request for a WebSocket that carries an `Origin` header is answered `403` before a handler runs, unless that origin names the host in the request's `Host` header or is the origin the `cors` clause allows. `mo serve` isolates connection pools so up to 256 idle keep-alive connections, up to 256 server-sent event streams, and up to 256 WebSockets may be open independently (`503` when SSE or WebSocket capacity is full). A socket stays open across a reload and its next message runs the new code. In `mo test`, `ApiTest.send` returns the `101` response with its `WebSocketUpgrade` effect, and messages and hooks are tested as the `POST` requests they become.
-
-An `mcp "/path" ... end` block inside `api` or `scope` serves MCP Streamable HTTP
-(`"2025-06-18"`) on `POST` (requiring `Accept: application/json, text/event-stream`
-and returning `Mcp-Session-Id` on `initialize`) and `DELETE` session termination.
-Public `api` endpoints do not offer a GET notification stream (`405`). Standalone
-durable actor and Unix admin MCP can stream tool changes. The public endpoint
-matches its literal path, enforces a 10 MiB body limit (`413` above it), checks
-`Host` against the listener and `--allow-host`, and accepts a browser `Origin`
-only for that host or an explicitly configured origin. Enclosing `api`/`scope`
-`wrap` middleware applies. Each entry has the form `[tool] ["wire_name"] target`: either
-`ActorType.call_name`, which resolves the unique `actor` binding of `ActorType`
-on the `api`, derives MCP `inputSchema`, `outputSchema`, and doc-comment
-`description`, requires authentication if the API declares `auth`, and marks
-`annotations.readOnlyHint = true` when the actor call
-returns `Reply` or read-only `Result(Reply, E)` rather than `(State, Reply)` or
-`Result((State, Reply), E)`; or a local `fn` or `Module.fn` handler accepting
-typed JSON parameters plus any `api` dependency-injected parameters
-(`Principal`, `Option(Principal)`, `Api.Request`, `actor` handles, `Sqlite.Database`,
-capabilities) and returning `T` or `Result(T, E)` (E0109).
+In `mo test`, `Web.handle(router, ctx, req)` and `Mcp.handle_json(srv, ctx,
+raw)` dispatch directly in memory with zero sockets, while `HttpServer.fake()`
+(with `open_fake` and `open_fake_ws`, section 12.4) exercises the full
+transport, streaming, SSE and WebSocket framing stack deterministically.
+Standalone servers run with `mo run [--watch] FILE`; servers paired with
+`durable actor` state run with `mo serve FILE --data DIR`.
 
 ```mo
 module Notes
-use Api
+use HttpServer
+use Web
+
+struct App
+  env: Env
+end
 
 struct Principal
   login: Text
@@ -1482,24 +1411,25 @@ enum NoteError
   NoteMissing(id: Int)
 end
 
-api
-  port 8080
-  cors "*"
-  auth Principal via authenticate
-  wrap no_store
-  get "/notes/:id" read_note
-  delete "/notes/:id" delete_note
-  status Unauthorized = 401
-  status NoteMissing(_) = 404
+fn note_error_response(err: NoteError) : HttpServer.Response
+  status = case err
+    Unauthorized: 401
+    NoteMissing(id: _): 404
+  end
+  Web.domain_error(status, err)
 end
 
-fn authenticate(req: Api.Request, env: Env) : Result(Principal, NoteError)
+fn authenticate(req: HttpServer.Request, env: Env) : Result(Principal, NoteError)
   return Error(Unauthorized) if req.bearer_token != Some(env.get("API_TOKEN") or "dev")
   Ok(Principal(login: "ada"))
 end
 
-fn no_store(req: Api.Request, next: fn(Api.Request) : Api.Response) : Api.Response
-  next(req).with_header("Cache-Control", "no-store")
+fn no_store(
+  app: App,
+  wctx: Web.Context,
+  next: fn(App, Web.Context) : HttpServer.Response
+) : HttpServer.Response
+  next(app, wctx).with_header("Cache-Control", "no-store")
 end
 
 ## Reads a note by id.
@@ -1514,12 +1444,47 @@ fn delete_note(_user: Principal, id: Int) : Result(Unit, NoteError)
   Ok(Unit)
 end
 
-test "routes run in memory through ApiTest.send"
-  env = Env.of({"API_TOKEN": "secret"})
-  assert ApiTest.send(Notes, Api.get("/notes/7"), env).status == 200
-  assert ApiTest.send(Notes, Api.delete("/notes/7"), env).status == 401
-  assert ApiTest.send(Notes, Api.delete("/notes/7").with_bearer("secret"), env).status == 204
-  assert ApiTest.send(Notes, Api.delete("/notes/7"), env).header("Cache-Control") == Some("no-store")
+fn build_router() : Web.Router(App)
+  Web.new[App]()
+    .wrap(Web.cors("*"))
+    .wrap(no_store)
+    .get(
+      "/notes/:id",
+      fn(_app, wctx)
+        id = case Web.path_int(wctx, "id")
+          Ok(n): n
+          Error(e): return Web.param_error_response(e)
+        end
+        Web.json_result(read_note(id), 200, note_error_response)
+      end
+    )
+    .delete(
+      "/notes/:id",
+      fn(app, wctx)
+        user = case authenticate(wctx.request, app.env)
+          Ok(u): u
+          Error(e): return note_error_response(e)
+        end
+        id = case Web.path_int(wctx, "id")
+          Ok(n): n
+          Error(e): return Web.param_error_response(e)
+        end
+        case delete_note(user, id)
+          Ok(_): HttpServer.no_content()
+          Error(e): note_error_response(e)
+        end
+      end
+    )
+end
+
+test "routes run in memory through Web.handle"
+  router = build_router()
+  app = App(env: Env.of({"API_TOKEN": "secret"}))
+  assert Web.handle(router, app, HttpServer.get("/notes/7")).status == 200
+  assert Web.handle(router, app, HttpServer.delete("/notes/7")).status == 401
+  assert Web.handle(router, app, HttpServer.delete("/notes/7").with_bearer("secret")).status == 204
+  assert Web.handle(router, app, HttpServer.delete("/notes/7")).header("Cache-Control") ==
+    Some("no-store")
 end
 ```
 
@@ -1527,7 +1492,7 @@ end
 
 A module declares at most one in-process stateful actor capability with `actor Name ... end` or persistent `durable actor Name ... end` (E0111, E0099). Its clauses occur in order: `state Type = expr`, `calls fn1, fn2, ...` naming at least one local handler, zero or more `every Duration fn` timers, and zero or more `promise` or `promise on call` invariants (section 12.2); an `actor` has no `token` clause (E0111). `actor` and `Actor` are reserved, while `durable` and `calls` remain ordinary identifiers outside their clause positions.
 
-`Name` is an opaque capability type (without abilities and never exposed with `(..)`): it can be listed once per actor type on `main` (section 11.2), bound with `actor name: Name` in an `api` block (section 11.6), passed as a function parameter, or started deterministically in tests with `Actor.start(Name)` or `Actor.start_at(Name, at)` and inspected with `Actor.state(handle)` (section 12.4). Actor state, call inputs and replies follow section 11.5's purity, visibility and update rules: a handler takes `(State, Time, ...)` and returns `Reply` (read-only), `(State, Reply)` (updating), or `Result((State, Reply), E)` (updating on `Ok`).
+`Name` is an opaque capability type (without abilities and never exposed with `(..)`): it can be listed once per actor type on `main` (section 11.2), passed as a function parameter, or started deterministically in tests with `Actor.start(Name)` or `Actor.start_at(Name, at)` and inspected with `Actor.state(handle)` (section 12.4). Actor state, call inputs and replies follow section 11.5's purity, visibility and update rules: a handler takes `(State, Time, ...)` and returns `Reply` (read-only), `(State, Reply)` (updating), or `Result((State, Reply), E)` (updating on `Ok`).
 
 Calling `handle.call(args...)` (or `handle.call` with no extra arguments) sends a synchronous message into the actor's isolated heap and projects the state out, returning `Reply` or `Result(Reply, E)` and stopping the caller if the actor is stopped or the handler fails with a bug; `Actor.send(handle, Name.call, args...)` returns `Result(ProjectedReply, SimulationError)` instead. In `mo serve` and `mo run`, each non-durable `actor` runs in memory with serialized mailbox access, timers and supervisor restarts (5 failures in 60 seconds restart from its initial state, and 3 restarts in 10 minutes stop it); a `durable actor` started under `mo serve --data DIR` persists state transitions in SQLite WAL/snapshots (`<data>/service.sqlite` when one durable actor exists, or `<data>/actors/<Name>.sqlite` when more than one exists) across restarts and `mo push` reloads. `mo test` runs `Module.service.recovery` and `Module.service.promise.N` on every actor.
 
@@ -1722,15 +1687,10 @@ map of the requests it answers (section 14); `Sqlite.fake()` and
 `Sqlite.in_memory()`, an in-memory SQLite capability (section 14);
 `Command.fake(replies)`, from a map of encoded command exchanges (section 14);
 `Processes.simulated(seed)`, a deterministic process scheduler (section 14);
-`Actor.start(ActorType)` and `Actor.start_at(ActorType, at)` for an actor handle
+`HttpServer.fake()`, a deterministic in-memory HTTP/SSE/WebSocket server capability with `open_fake` and `open_fake_ws` (section 14);
+and `Actor.start(ActorType)` and `Actor.start_at(ActorType, at)` for an actor handle
 (with `Actor.send`, `Actor.state`, `Actor.advance`, `Actor.crash` and
-`Actor.restart`); and `ApiTest.start(Module, ...)` (returning a reusable
-`ApiTest.App` handle), `ApiTest.send(Module, request, ...)`,
-`ApiTest.run_job(Module, name, payload, ...)` and `ApiTest.mcp_call(app, path,
-tool, args, ...)` to dispatch an `Api.Request`, a background job or an MCP
-`tools/call` request directly against `Module`'s `api` block in memory with
-optional fake capabilities (synthesizing empty fakes for any capabilities
-omitted). Fakes are made only there, never in a module's constants or its
+`Actor.restart`). Fakes are made only there, never in a module's constants or its
 functions. `printed` and `printed_errors` can be used only there too, where every
 console is a fake, and using them anywhere else is an error.
 
@@ -1778,7 +1738,7 @@ the test with a bug report, not a `SimulationError`. Arguments and replies are
 copied into and out of the actor, limited to 128 levels of nesting, 1,048,576
 values and 16 MiB encoded, including read-only and application Error replies;
 read-only calls and `Actor.state` are not saved. A promise whose inputs include
-an actor capability or `ApiTest.App` is E1400: `mo test` generates steps against
+an actor capability is E1400: `mo test` generates steps against
 an actor only in its recovery check (section 12.5), which also checks the
 promises written in its `actor` block (section 12.2).
 
@@ -1956,7 +1916,7 @@ promises and tests (`--sim` explores deterministic VOPR process schedules and fa
 for each failing test and shrunk promise counterexample. `mo diff [OLD] NEW`
 compares `NEW` against `OLD`, or against Git `HEAD` when `OLD` is omitted. It reports authority changes (capability
 parameters and literal `within`, `read_only`, `allow_hosts`, `allow_programs` and `max_children` narrowings),
-exposed signature, `api` route, `mcp` endpoint and `cors`, and actor call changes, state schema changes, and runs
+exposed signature and actor call changes, state schema changes, and runs
 `OLD`'s promises, actor promises and examples against `NEW`, exiting 1 when
 authority expands or a contract fails or stops. `mo emit FILE -o OUT` checks the program as `mo check` does
 and writes its bytecode to `OUT`; `-o` is required, and a library module has no
@@ -1966,26 +1926,19 @@ single executable for the host OS and architecture. The program needs a `main`.
 The executable checks the bundled payload's SHA-256 before loading the bytecode.
 The program takes the usual arguments. If given, the asset directory supplies the
 embedded files seen by its `ReadFiles` capability. The root and state
-directory options set the corresponding defaults for run time. `mo install FILE [--name NAME] [--bin-dir DIR] [--root DIR] [--state-dir DIR]` compiles a main program to verified bytecode and installs an executable launcher in `DIR` (`~/.local/bin` by default). `mo serve [FILE] --port N --data DIR [--actor NAME] [--bind HOST] [--workers N] [--watch] [--allow-host NAME] [--admin-socket PATH] [--ready-file PATH] [--upgrade [--migrate Module.fn] | --adopt]` runs a `durable actor` program, with or without an `api` block (sections 11.5, 11.6 and 11.7; omit `FILE` to restart recorded state; `--actor NAME` selects a durable actor store when more than one exists, storing one durable actor at `<data>/service.sqlite` and multiple at `<data>/actors/<Name>.sqlite`)
+directory options set the corresponding defaults for run time. `mo install FILE [--name NAME] [--bin-dir DIR] [--root DIR] [--state-dir DIR]` compiles a main program to verified bytecode and installs an executable launcher in `DIR` (`~/.local/bin` by default). `mo run [--watch] [--root DIR] [--state-dir DIR] [--record DIR] FILE [ARGS...]` runs a `main` program (including standalone `HttpServer` / `Web` / `Mcp` servers; `--watch` polls `.mo` and `mo.toml` files and restarts on edits). `mo serve [FILE] --data DIR [--port N] [--actor NAME] [--bind HOST] [--allow-host NAME] [--admin-socket PATH] [--ready-file PATH] [--upgrade [--migrate Module.fn] | --adopt]` runs a `durable actor` program (sections 11.5, 11.6 and 11.7; omit `FILE` to restart recorded state; `--actor NAME` selects a durable actor store when more than one exists, storing one durable actor at `<data>/service.sqlite` and multiple at `<data>/actors/<Name>.sqlite`)
 on 127.0.0.1, with its saved state in the folder `DIR`, which must exist;
 `--allow-host` also accepts requests that give `NAME` as their host, as a proxy
-in front of it does, and `mo serve FILE [--port N] [--bind HOST] [--workers N]
-[--watch] [--data DIR] [--ready-file PATH] [--tls-cert FILE --tls-key FILE] [--inspector] [--record DIR]` runs an `api` server `FILE` declares (section 11.6)
-over concurrent HTTP/1.1 keep-alive or native `rustls` TLS 1.2/1.3 HTTPS when `--tls-cert` and `--tls-key` are given (defaulting to `127.0.0.1`, `8` workers
-from `1` to `64`, the `api` block's `port` or an ephemeral OS port when `--port 0` is given, and `.` for `--data`; `--ready-file PATH` atomically writes JSON with `url`, `port`, `pid`, `data_dir` and `started_at` once the listener is bound and ready; `--inspector` serves the local `/__mo` dashboard and refuses non-loopback `--bind` addresses and non-loopback `Host` headers; handshakes that exceed 10 seconds are closed, and isolated pools bound idle keep-alive connections, SSE streams, and WebSockets to 256 each), logging
-sanitized request lines, pooling per-worker SQLite connections with automatic
-rollback on defect, running declared `api` background jobs (periodic `every`
-ticks, `every start` hooks, bounded `Effect.SpawnJob` spawns up to 256 queued jobs with up to 256 KiB per payload and 1 MiB per response), reloading changed `.mo` modules and
-`mo.toml` path dependencies across a two-phase quiescent swap under `--watch`, and
-isolating each request so a handler bug logs a failure and answers status `500`
-without stopping the server. Public HTTP exposes the `api` block's routes,
-static mounts and `mcp "/path"` endpoints. When
-`--admin-socket PATH` is given, `mo serve` binds a mode-0600 Unix domain socket
-at `PATH` exposing operator views (`/status`, `/actors`, `/traces`, `/reload`)
-and `ProtocolServer` `/mcp` (`mo-*` views and `mo-upgrade-*` tools; use
-`?actor=NAME` or `X-Mo-Actor: NAME` when multiple durable actors exist),
-authenticated by OS filesystem permissions; `mo push FILE --admin-socket PATH`
-pushes a typed live upgrade (with optional `--actor NAME`, `--base DIGEST` and `--migrate Module.fn`)
+in front of it does. When the program also declares `fn main`, `mo serve` binds
+live handles to its durable actors into `main`, passes `MO_BIND` and `MO_PORT`
+(preserving the chosen ephemeral port across upgrades), writes `--ready-file`
+atomically once `HttpServer.listen` binds, and drains and restarts `main`
+gracefully when `mo push` activates a new version. When `--admin-socket PATH`
+is given, `mo serve` binds a mode-0600 Unix domain socket at `PATH` exposing
+`ProtocolServer` `/mcp` (`mo-*` views and `mo-upgrade-*` tools; use `?actor=NAME`
+or `X-Mo-Actor: NAME` when multiple durable actors exist), authenticated by OS
+filesystem permissions; `mo push FILE --admin-socket PATH` pushes a typed live
+upgrade (with optional `--actor NAME`, `--base DIGEST` and `--migrate Module.fn`)
 to a running durable actor.
 `mo fetch --admin-socket PATH [--actor NAME] --export state|failure ID --out FILE`,
 run on the same host, saves an export of the state or of one retained failure
@@ -2684,7 +2637,7 @@ test "a fake sqlite database shares state across opens"
 end
 ```
 
-**[Api](../../lib/api.mo)**, with `use Api` (loaded automatically for modules declaring `api`), defines `Request(method: Text, path: Text, query: List((Text, Text)), headers: List((Text, Text)), body: Bytes)`, `Effect` (`SseSubscribe(topics: List(Text), last_event_id: Option(Text))`, `SsePublishEffect(topic: Text, event: Option(Text), data: Text)`, `SseRelayEffect(spec: SseRelay)`, `WebSocketUpgrade(topics: List(Text), to: Text, on_connect: Option(Text), on_close: Option(Text))`, and `SpawnJob(name: Text, payload: Bytes)`), and `Response(status: Int, headers: List((Text, Text)), body: Bytes, effects: List(Effect))` for section 11.6's HTTP servers and `ApiTest.send`. `Api.request(method: Text, target: Text)` and `Api.get`, `Api.post`, `Api.put`, `Api.patch` and `Api.delete(target: Text)` split `target` at `?` into a normalized path and percent-decoded query list; `with_header(name: Text, value: Text)`, `add_header(name: Text, value: Text)`, `with_bearer(token: Text)`, `with_query(name: Text, value: Text)`, `with_json(value: T)` (where `T: Json`), `with_text(body: Text)` and `with_bytes(body: Bytes, content_type: Text)` build requests; and `header(name: Text) : Option(Text)`, `headers_named(name: Text) : List(Text)`, `bearer_token : Option(Text)`, `query_param(name: Text) : Option(Text)` and `text : Option(Text)` inspect them. `Api.response(status: Int, headers: List((Text, Text)), body: Bytes)`, `Api.json_response(status: Int, value: T)` (where `T: Json`), `Api.text_response(status: Int, body: Text)`, `Api.html_response(status: Int, html: Text)`, `Api.no_content()`, `Api.redirect(location: Text)` (`302`), `Api.redirect_see_other(location: Text)` (`303`), `Api.redirect_with(status: Int, location: Text)` (`301`, `302`, `303`, `307` or `308`), `Api.sse_response(events: List((Option(Text), Text)))`, `Api.sse_stream(topics: List(Text), initial: List((Option(Text), Text)))`, `Api.sse_stream_with(topics: List(Text), last_event_id: Option(Text), retry_ms: Option(Int), initial: List((Option(Text), Text)))`, `Api.with_sse_relay(res: Api.Response, net: Network, relay: Api.SseRelay) : Api.Response`, `Api.sse_relay_stream(net: Network, initial_events: List((Option(Text), Text)), relay: Api.SseRelay) : Api.Response` (the relay helpers require a `Network` capability and enforce its `allow_hosts` allowlist before attaching `SseRelayEffect`), `Api.websocket(topics: List(Text), to: Text)` and `Api.websocket_with(topics: List(Text), to: Text, on_connect: Option(Text), on_close: Option(Text))` build responses, and a response has `with_header(name: Text, value: Text)`, `add_header(name: Text, value: Text)`, `with_ws_connect(path: Text)`, `with_ws_close(path: Text)`, `with_job(name: Text, payload: Bytes)`, `with_job_json(name: Text, payload: T)` (where `T: Json`), `ok? : Bool`, `header(name: Text) : Option(Text)`, `headers_named(name: Text) : List(Text)`, `sse_subscribe_topics : List(Text)`, `sse_published_events : List(SsePublish)`, `sse_relay_spec : Option(SseRelay)`, `spawned_jobs : List((Text, Bytes))`, `text : Text` and `json : Result(Json, Json.JsonError)`. In tests, examples and promises, `ApiTest.start(Module, ...caps) : ApiTest.App` starts an opaque test capability handle for `Module`'s `api` block (synthesizing empty fakes for omitted capabilities and sharing those fake capabilities across copies and helpers), with `app.send(req: Api.Request) : Api.Response`, `app.run_job(name: Text, payload: Json) : Result(Unit, Text)`, `app.mcp_call(path: Text, tool: Text, args: Json) : Api.Response` (`ApiTest.mcp_call(app, path, tool, args)`), `app.routes() : List(ApiTest.RouteSpec)` (`RouteSpec(method: Text, path_template: Text, auth_mode: Text, has_json_body?: Bool, job_names: List(Text))`) and `app.openapi_json() : Text`.
+**[HttpServer](../../lib/http-server.mo)**, **[Web](../../lib/web.mo)**, and **[Mcp](../../lib/mcp.mo)** implement section 11.6's HTTP/1.1, TLS, streaming body, SSE, WebSocket, web routing, OpenAPI 3.1, process-backed pub/sub & job pool, and Streamable HTTP MCP (`"2025-06-18"`) server stack in pure Mo on top of the `HttpServer` capability and Phase 2 processes. `HttpServer` exposes `Config`, `TlsConfig`, `Request`, `Response`, `SseEvent`, `ServerCmd`, `config`, `with_tls`, `with_max_body`, `with_idle_timeout`, `listen`, `request`, `respond`, `send`, `serve`, `start`, `shutdown`, `read_all_chunks`, request/response builders (`get`, `post`, `put`, `patch`, `delete`, `with_header`, `add_header`, `with_bearer`, `with_query`, `with_json`, `with_text`, `with_bytes`, `text`, `html`, `bytes`, `json_status`, `encoded_json_response`, `redirect`, `redirect_see_other`, `no_content`, `sse_response`), and inspectors (`header`, `headers_named`, `bearer_token`, `query_param`, `body_text`, `body_json`, `ok?`). `Web` exposes `Router(C)`, `Context`, `ParamError`, `RouteDoc`, `new`, `route`, `get`/`post`/`put`/`patch`/`delete`, typed JSON routes (`get_json`, `post_json`, `post_json_status`, `put_json`, `patch_json`, `delete_json`), `ws`, `sse`, `scope`, `wrap`, `cors`, `static_dir`, `static_response`, `openapi_spec`, `openapi_docs_html`, `with_openapi`, `handle`, `serve`, `start`, path/query extractors, `domain_error`, `json_result`, `map_errors`, `pubsub_*`, and `job_pool_*`. `Mcp` exposes `Server(C)`, `server`, `tool`, `tool_no_args`, `handle_json`, and `http_handler`.
 
 **[Command](../../lib/command.mo)**, with `use Command`, runs confined external programs without a
 shell: `command.run(program: Text, args: List(Text), within: Duration) : Result(Command.Output, Command.CommandError)`
@@ -2969,6 +2922,12 @@ Mailbox, Connection, and Command.Process. Workers run in isolated process heaps
 and finish or are stopped before their caller returns. Tests pass
 `Processes.simulated(seed)` for deterministic scheduling.
 
+**[HttpServer](../../lib/http-server.mo)**: capability-confined HTTP/1.1, TLS, streaming, SSE, and RFC 6455 WebSocket server transport. `HttpServer` is shareable across processes and narrows monotonically with `allow_bind(host, port)`. `HttpServer.listen(http, cfg)` binds a single-owner `HttpServer.Listener`; `listener.accept_spawn(processes, timeout, handler)` accepts one connection and spawns an isolated process owning `HttpServer.Exchange` (enforcing spawn-capture confinement on `handler`). `HttpServer.serve` and `HttpServer.start` / `HttpServer.shutdown` provide pure-Mo accept loops and graceful shutdown. `exchange` supports `request`, `respond`, `body_reader` (`HttpServer.BodyReader`), `start_stream` (`HttpServer.BodyWriter`), `start_sse` (`HttpServer.SseStream`), and `upgrade_ws` (`HttpServer.WebSocket`). Errors use `HttpServer.ServerError` (`BindDenied`, `AddressInUse`, `InvalidTls`, `TooManyConnections`, `BodyTooLarge`, `TimedOut`, `ProtocolError`, `AlreadyResponded`, `ConnectionClosed`, `IoError`) and WebSocket frames use `HttpServer.WsMessage` (`WsText`, `WsBytes`, `WsClosed`). In tests and promises, `HttpServer.fake()` runs the full HTTP/streaming/SSE/WebSocket lifecycle in memory via `open_fake` and `open_fake_ws` with zero sockets under both `mo test` and `mo test --sim`.
+
+**[Web](../../lib/web.mo)**, after `use Web`, provides a pure-Mo context-parameterized web layer on `HttpServer` and `Supervisor` with zero host operations: composable `Web.Router(C)` (`get`, `post`, `put`, `patch`, `delete`, `scope`, `:param` and `*tail` path params, typed path/query parsers, automatic `404` and `405` + `Allow`, `ws` and `sse` routes, `wrap` middleware, `Web.cors`, `ReadFiles`-confined `static_dir` with ETag/`304`/immutable caching, exhaustive error helpers, FastAPI-style `get_json`/`post_json`/`put_json`/`patch_json`/`delete_json` capturing `Json.schema` with OpenAPI 3.1.0 `/openapi.json` + `/docs`, pure zero-socket `Web.handle`, and live `Web.start`/`Web.serve`), supervised `Web.PubSub(Msg)` with automatic dead-subscriber pruning via `Process.monitor`, and supervised ephemeral worker pools (`Web.job_pool_start`).
+
+**[Mcp](../../lib/mcp.mo)**, after `use Mcp`, provides pure-Mo JSON-RPC 2.0 MCP-over-HTTP (`Mcp.server`, `.tool[C, In, Out, Err]`, `.tool_no_args`, `Mcp.handle`, `Mcp.http_handler`) serving `initialize`, `ping`, `tools/list` with `Json.schema` `inputSchema`/`outputSchema`, and `tools/call` with strict `Json.from_json_strict` decoding and `structuredContent`/`isError` results over pure functions, `Sqlite`, or `durable actor` handles with zero sockets in tests.
+
 The first-party Arvo web framework is a separate package, not part of the embedded standard library:
 [Arvo.Audit](../../packages/arvo/src/audit.mo),
 [Arvo.Auth](../../packages/arvo/src/auth.mo),
@@ -3020,19 +2979,15 @@ warnings: a problem is an error, or it isn't reported.
 The executable grammar, `grammar/mo.y`, is the authority, and this is its
 summary. `x*` means zero or more, `x+` one or more, `x?` optional, and `NL` a
 line break as section 2.4 defines it.
-Sections 11.5, 11.6 and 11.7 fix the order and number of `api` and `actor` clauses.
+Sections 11.5 and 11.7 fix the order and number of `actor` clauses.
 
 ```text
 module      = "module" Path NL ("expose" exposed ("," exposed)* NL)? use* item*
 exposed     = name | Name | Name "(" ".." ")"
 use         = "use" Path ("as" Name)? ("{" (name | Name) ("," (name | Name))* "}")? NL
-item        = function | struct | enum | ability | test | actor | api | name "=" expr NL
+item        = function | struct | enum | ability | test | actor | name "=" expr NL
 ability     = "ability" Name NL ("fn" name "(" params? ")" (":" type)? NL)+ "end" NL
 actor       = "durable"? "actor" Name NL ("state" type "=" expr NL | "calls" name ("," name)* NL | "every" expr name NL | promise)* "end" NL
-api         = "api" NL api-clause* "end" NL
-api-clause  = "port" digits NL | "cors" text NL | "sqlite" name "from" text NL | "actor" name ":" type NL | "static" text "from" text NL | "auth" type "via" (Name ".")? name NL | "job" text (Name ".")? name ("every" expr)? NL | "status" Name ("." Name)? ("(" "_" ("," "_")* ")")? "=" digits NL | "wrap" (Name ".")? name NL | api-route | api-mcp
-api-route   = ("get" | "post" | "put" | "patch" | "delete") text (Name ".")? name NL | "scope" text NL (api-route | api-mcp | "wrap" (Name ".")? name NL)* "end" NL
-api-mcp     = "mcp" text NL (("tool"? text?) ((Name ".")? Name ".")? name NL)* "end" NL
 function    = "fn" name ("[" Name ("," Name)* "]")? "(" params? ")" (":" type)? where? NL (promise | examples)* statement* "end" NL
 params      = name ":" type ("," name ":" type)*
 where       = "where" Name ":" Name ("." Name)? ("+" Name ("." Name)?)* ("," Name ":" Name ("." Name)? ("+" Name ("." Name)?)*)*

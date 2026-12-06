@@ -9,7 +9,7 @@ use mo_syntax::{DURATION_UNITS, NodeId, SyntaxKind};
 use crate::abilities::{AbilityArena, AbilityContext};
 use crate::captures::check_service_purity;
 use crate::checked::{
-    CheckedApi, CheckedBody, CheckedConstant, CheckedFunction, CheckedProgram, CheckedService,
+    CheckedBody, CheckedConstant, CheckedFunction, CheckedProgram, CheckedService,
     CheckedServiceTimer, CheckedServiceTool, CheckedSpec, PurityRule, QueryEntryStatus, QueryInput,
     ServiceReply,
 };
@@ -723,7 +723,6 @@ pub(crate) fn check_services(
     abilities_arena: &mut AbilityArena,
     constants: &mut ConstantContext,
     services: &mut [CheckedService],
-    apis: &[CheckedApi],
     function_sigs: &[FuncSigId],
     functions: &[CheckedFunction],
     raw_constants: &[CheckedConstant],
@@ -752,7 +751,6 @@ pub(crate) fn check_services(
         let ok = {
             let view = ProgramServicesView {
                 services,
-                apis,
                 function_sigs,
             };
             check_service_value(
@@ -849,7 +847,6 @@ pub(crate) fn check_services(
             let ok = {
                 let view = ProgramServicesView {
                     services,
-                    apis,
                     function_sigs,
                 };
                 check_service_value(

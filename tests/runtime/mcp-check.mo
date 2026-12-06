@@ -1,6 +1,6 @@
 module McpCheck
 use Json
-use Mcp
+use McpProto
 use McpNumber
 use McpScalar
 use McpType
@@ -169,8 +169,8 @@ fn main() : Int
       "{\"error\":{\"kind\":\"application\",\"value\":{\"case\":\"Error\",\"value\":[false,{},\"-0\"]}}}"
     )
   ]
-    check_result(Mcp.success(value), success, false)
-    check_result(Mcp.application_error(value), failure, true)
+    check_result(McpProto.success(value), success, false)
+    check_result(McpProto.application_error(value), failure, true)
   end
   37
 end

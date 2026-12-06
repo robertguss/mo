@@ -41,17 +41,6 @@ pub enum SyntaxKind {
     ServiceEvery,
     Actor,
     ActorCalls,
-    Api,
-    ApiPort,
-    ApiCors,
-    ApiSqlite,
-    ApiActor,
-    ApiAuth,
-    ApiRoute,
-    ApiStatic,
-    ApiJob,
-    ApiScope,
-    ApiStatus,
     Promise,
     Anchor,
     Examples,
@@ -112,9 +101,6 @@ pub enum SyntaxKind {
     Prefix,
     IfPart,
     RecordUpdate,
-    ApiWrap,
-    ApiMcp,
-    ApiMcpTool,
     Ability,
     AbilityMethod,
     ElseArm,
@@ -171,7 +157,6 @@ pub enum TokenKind {
     Assert,
     Where,
     End,
-    Api,
     Actor,
     LParen,
     RParen,
@@ -259,7 +244,6 @@ impl TokenKind {
             Self::Assert => "assert",
             Self::Where => "where",
             Self::End => "end",
-            Self::Api => "api",
             Self::Actor => "actor",
             Self::LParen => "(",
             Self::RParen => ")",
@@ -327,7 +311,6 @@ impl TokenKind {
                 | Self::Assert
                 | Self::Where
                 | Self::End
-                | Self::Api
                 | Self::Actor
         )
     }
@@ -370,7 +353,6 @@ impl TokenKind {
             Self::Where => Some("where"),
             Self::End => Some("end"),
             Self::Actor => Some("actor"),
-            Self::Api => Some("api"),
             Self::LParen => Some("("),
             Self::RParen => Some(")"),
             Self::LBrack => Some("["),

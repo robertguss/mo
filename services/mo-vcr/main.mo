@@ -1,9 +1,10 @@
 ## `mo-vcr` — Recording HTTPS proxy, deterministic cassette replay server, chaos injection
 ## `actor`, and SQLite payload drift inspector.
 module Main
-use Api
 use Http
+use HttpServer
 use Json
+use Web
 
 enum VcrMode
   Record
@@ -142,21 +143,87 @@ fn to_stats(s: ChaosState) : VcrStats
   )
 end
 
-api
-  port 8101
-  sqlite db from "vcr.sqlite"
-  actor chaos: ChaosController
+struct App
+  sqlite: Sqlite
+  chaos: ChaosController
+  net: Network
+end
 
-  post "/vcr/mode" post_mode
-  post "/vcr/proxy" post_proxy
-  get "/vcr/diff/:cassette" get_diff
-  get "/vcr/stats" get_vcr_stats
+fn open_db(app: App) : Result(Sqlite.Database, VcrError)
+  app.sqlite.open("vcr.sqlite").map_error(fn(e) StorageError(message: "#{e}") end)
+end
 
-  status ChaosRateLimited = 429
-  status CassetteMiss(_) = 404
-  status BadConfig(_) = 400
-  status UpstreamError(_) = 502
-  status StorageError(_) = 500
+fn vcr_error_status(err: VcrError) : Int
+  case err
+    ChaosRateLimited: 429
+    CassetteMiss(url: _): 404
+    BadConfig(reason: _): 400
+    UpstreamError(message: _): 502
+    StorageError(message: _): 500
+  end
+end
+
+fn vcr_error_response(err: VcrError) : HttpServer.Response
+  Web.domain_error(vcr_error_status(err), err)
+end
+
+fn build_router() : Web.Router(App)
+  Web.new[App]().post_json[App, ModeConfig, VcrStats, VcrError](
+    "/vcr/mode",
+    "Configure cassette name, record/replay mode, and chaos rate",
+    fn(app, _wctx, cfg) post_mode(app.chaos, cfg) end,
+    vcr_error_response
+  ).post_json[App, ProxyRequest, ProxyResult, VcrError](
+    "/vcr/proxy",
+    "Proxy HTTP request in Record mode or replay from SQLite",
+    fn(app, _wctx, req)
+      db = try open_db(app)
+      post_proxy(app.chaos, db, app.net, req)
+    end,
+    vcr_error_response
+  ).get(
+    "/vcr/diff/:cassette",
+    fn(app, wctx)
+      cassette = case Web.path_param(wctx, "cassette")
+        Ok(c): c
+        Error(e): return Web.param_error_response(e)
+      end
+      url = case Web.query_text(wctx, "url")
+        Ok(u): u
+        Error(e): return Web.param_error_response(e)
+      end
+      db = case open_db(app)
+        Ok(d): d
+        Error(e): return vcr_error_response(e)
+      end
+      Web.json_result(get_diff(db, cassette, url), 200, vcr_error_response)
+    end
+  ).get_json[App, VcrStats, VcrError](
+    "/vcr/stats",
+    "Inspect current VCR mode and chaos telemetry",
+    fn(app, _wctx) Ok(get_vcr_stats(app.chaos)) end,
+    vcr_error_response
+  )
+end
+
+fn main(
+  http: HttpServer,
+  procs: Processes,
+  sqlite: Sqlite,
+  net: Network,
+  env: Env,
+  chaos: ChaosController
+)
+  host = env.get("MO_BIND") or "127.0.0.1"
+  port = (env.get("MO_PORT") or "8101").to_int or 8101
+  listener = case HttpServer.listen(http, HttpServer.config(host, port))
+    Ok(l): l
+    Error(e): stop "could not listen: #{e}"
+  end
+  case Web.serve(build_router(), App(sqlite: sqlite, chaos: chaos, net: net), listener, procs)
+    Ok(_): Unit
+    Error(e): stop "server error: #{e}"
+  end
 end
 
 fn init_vcr_db(db: Sqlite.Database) : Result(Unit, VcrError)
@@ -296,58 +363,62 @@ end
 test "record, offline cassette replay, deterministic 429 chaos, and payload drift diff"
   sqlite = Sqlite.in_memory()
   chaos = Actor.start(ChaosController)
+  router = build_router()
   target_url = "https://api.stripe.example/v1/charges"
   up_req = Http.get(target_url)
 
   net_v1 = Network.fake(
     Http.replies([(up_req, Http.reply(200, "{\"id\":\"ch_1\",\"amount\":1000}"))])
   )
+  app_empty = App(sqlite: sqlite, chaos: chaos, net: Network.fake({}))
 
-  assert ApiTest.send(
-    Main,
-    Api.post("/vcr/mode").with_json(ModeConfig(mode: Record, cassette: "stripe", failure_every: 0)),
-    sqlite,
-    chaos
+  assert Web.handle(
+    router,
+    app_empty,
+    HttpServer.post("/vcr/mode").with_json(
+      ModeConfig(mode: Record, cassette: "stripe", failure_every: 0)
+    )
   ).status ==
     200
 
-  rec1 = ApiTest.send(
-    Main,
-    Api.post("/vcr/proxy").with_json(ProxyRequest(method: "GET", url: target_url, body: None)),
-    sqlite,
-    net_v1,
-    chaos
+  rec1 = Web.handle(
+    router,
+    App(sqlite: sqlite, chaos: chaos, net: net_v1),
+    HttpServer.post("/vcr/proxy").with_json(
+      ProxyRequest(method: "GET", url: target_url, body: None)
+    )
   )
   assert rec1.status == 200
-  assert Json.decode[ProxyResult](rec1.text) ==
+  assert Json.decode[ProxyResult](rec1.body_text or "") ==
     Ok(ProxyResult(source: "live", upstream_status: 200, body: "{\"id\":\"ch_1\",\"amount\":1000}"))
 
-  assert ApiTest.send(
-    Main,
-    Api.post("/vcr/mode").with_json(ModeConfig(mode: Replay, cassette: "stripe", failure_every: 2)),
-    sqlite,
-    chaos
+  assert Web.handle(
+    router,
+    app_empty,
+    HttpServer.post("/vcr/mode").with_json(
+      ModeConfig(mode: Replay, cassette: "stripe", failure_every: 2)
+    )
   ).status ==
     200
 
-  chaos_hit = ApiTest.send(
-    Main,
-    Api.post("/vcr/proxy").with_json(ProxyRequest(method: "GET", url: target_url, body: None)),
-    sqlite,
-    Network.fake({}),
-    chaos
+  chaos_hit = Web.handle(
+    router,
+    app_empty,
+    HttpServer.post("/vcr/proxy").with_json(
+      ProxyRequest(method: "GET", url: target_url, body: None)
+    )
   )
   assert chaos_hit.status == 429
 
-  replay_ok = ApiTest.send(
-    Main,
-    Api.post("/vcr/proxy").with_json(ProxyRequest(method: "GET", url: target_url, body: None)),
-    sqlite,
-    Network.fake({}),
-    chaos
+  replay_ok = Web.handle(
+    router,
+    app_empty,
+    HttpServer.post("/vcr/proxy").with_json(
+      ProxyRequest(method: "GET", url: target_url, body: None)
+    )
   )
   assert replay_ok.status == 200
-  assert Json.decode[ProxyResult](replay_ok.text) ==
+  assert Json.decode[ProxyResult](replay_ok.body_text or "") ==
     Ok(
       ProxyResult(
         source: "cassette",
@@ -356,11 +427,12 @@ test "record, offline cassette replay, deterministic 429 chaos, and payload drif
       )
     )
 
-  assert ApiTest.send(
-    Main,
-    Api.post("/vcr/mode").with_json(ModeConfig(mode: Record, cassette: "stripe", failure_every: 0)),
-    sqlite,
-    chaos
+  assert Web.handle(
+    router,
+    app_empty,
+    HttpServer.post("/vcr/mode").with_json(
+      ModeConfig(mode: Record, cassette: "stripe", failure_every: 0)
+    )
   ).status ==
     200
 
@@ -369,23 +441,22 @@ test "record, offline cassette replay, deterministic 429 chaos, and payload drif
       (up_req, Http.reply(200, "{\"id\":\"ch_1\",\"amount\":1250,\"currency\":\"usd\"}"))
     ])
   )
-  assert ApiTest.send(
-    Main,
-    Api.post("/vcr/proxy").with_json(ProxyRequest(method: "GET", url: target_url, body: None)),
-    sqlite,
-    net_v2,
-    chaos
+  assert Web.handle(
+    router,
+    App(sqlite: sqlite, chaos: chaos, net: net_v2),
+    HttpServer.post("/vcr/proxy").with_json(
+      ProxyRequest(method: "GET", url: target_url, body: None)
+    )
   ).status ==
     200
 
-  diff_resp = ApiTest.send(
-    Main,
-    Api.get("/vcr/diff/stripe").with_query("url", target_url),
-    sqlite,
-    chaos
+  diff_resp = Web.handle(
+    router,
+    app_empty,
+    HttpServer.get("/vcr/diff/stripe").with_query("url", target_url)
   )
   assert diff_resp.status == 200
-  assert Json.decode[DriftReport](diff_resp.text) is Ok(report)
+  assert Json.decode[DriftReport](diff_resp.body_text or "") is Ok(report)
   assert report.changed? and report.snapshots == 2
   assert report.added_lines.any?(fn(l) l.contains?("currency") end)
 end

@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 
 pub mod abilities;
-pub mod apis;
 pub mod captures;
 pub mod ceilings;
 pub mod checked;
@@ -34,12 +33,9 @@ pub use abilities::{
 };
 pub use captures::{check_capture_arguments, check_service_purity};
 pub use checked::{
-    ApiAuthMode, ApiJobReplyKind, ApiMethod, ApiParamKind, ApiReplyKind, CheckedAbilityUse,
-    CheckedApi, CheckedApiActor, CheckedApiAuth, CheckedApiJob, CheckedApiMcp, CheckedApiMcpTool,
-    CheckedApiMcpToolKind, CheckedApiParam, CheckedApiRoute, CheckedApiSqlite, CheckedApiStatic,
-    CheckedApiStatus, CheckedApiWrap, CheckedArm, CheckedBinding, CheckedBody, CheckedCondition,
-    CheckedConstant, CheckedEntry, CheckedEntryResult, CheckedExpression, CheckedFunction,
-    CheckedLambda, CheckedMatch, CheckedOr, CheckedPattern, CheckedPatternKind, CheckedPatternPart,
+    CheckedAbilityUse, CheckedArm, CheckedBinding, CheckedBody, CheckedCondition, CheckedConstant,
+    CheckedEntry, CheckedEntryResult, CheckedExpression, CheckedFunction, CheckedLambda,
+    CheckedMatch, CheckedOr, CheckedPattern, CheckedPatternKind, CheckedPatternPart,
     CheckedProgram, CheckedService, CheckedServicePromise, CheckedServiceTimer, CheckedServiceTool,
     CheckedSpec, CheckedSpecKind, CheckedTry, ConstructorRef, DeferredCapabilityCapture,
     InferredBody, InferredExpression, PurityRule, QueryEntryStatus, QueryInput, ScopedLambdaArg,
@@ -50,7 +46,7 @@ pub use embedded::{
     default_library_root,
 };
 pub use ids::{
-    CheckedApiId, CheckedBindingId, CheckedConstId, CheckedExprId, CheckedFuncId, CheckedLambdaId,
+    CheckedBindingId, CheckedConstId, CheckedExprId, CheckedFuncId, CheckedLambdaId,
     CheckedMatchId, CheckedPatternId, CheckedServiceId, CheckedSpecId, DataSigId, FuncSigId,
     ModuleId, NativeSigId, NominalId, ProofId, SymIdx, SymRef, TypeId,
 };

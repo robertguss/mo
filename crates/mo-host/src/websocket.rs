@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use mo_def::limits::MO_LIMIT_API_WS_MESSAGE_BYTES;
+use mo_def::limits::MO_LIMIT_HTTP_SERVER_WS_MESSAGE_BYTES;
 
 pub const TEXT: u8 = 0x1;
 pub const BINARY: u8 = 0x2;
@@ -10,7 +10,7 @@ pub const CLOSE: u8 = 0x8;
 pub const PONG: u8 = 0xA;
 
 const ACCEPT_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-pub const MAX_MESSAGE: usize = MO_LIMIT_API_WS_MESSAGE_BYTES as usize;
+pub const MAX_MESSAGE: usize = MO_LIMIT_HTTP_SERVER_WS_MESSAGE_BYTES as usize;
 
 #[derive(Default)]
 pub struct WebSocketFramer {
@@ -29,6 +29,7 @@ pub enum Step {
     Close {
         reply_code: u16,
         hook_code: u16,
+        reason: String,
         protocol_error: bool,
     },
 }
@@ -104,6 +105,17 @@ pub fn close_frame(code: u16) -> Vec<u8> {
     frame(CLOSE, &code.to_be_bytes())
 }
 
+pub fn close_frame_with_reason(code: u16, reason: &str) -> Vec<u8> {
+    let mut end = reason.len().min(123);
+    while end > 0 && !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut payload = Vec::with_capacity(2 + end);
+    payload.extend_from_slice(&code.to_be_bytes());
+    payload.extend_from_slice(&reason.as_bytes()[..end]);
+    frame(CLOSE, &payload)
+}
+
 fn take_frame(buf: &mut Vec<u8>, client: bool) -> Result<Option<(bool, u8, Vec<u8>)>, u16> {
     let [first, second, ..] = buf[..] else {
         return Ok(None);
@@ -171,6 +183,7 @@ impl WebSocketFramer {
                 return Some(Step::Close {
                     reply_code: code,
                     hook_code: code,
+                    reason: String::new(),
                     protocol_error: true,
                 });
             }
@@ -184,6 +197,7 @@ impl WebSocketFramer {
                             return Some(Step::Close {
                                 reply_code: 1009,
                                 hook_code: 1009,
+                                reason: String::new(),
                                 protocol_error: true,
                             });
                         }
@@ -194,6 +208,7 @@ impl WebSocketFramer {
                         return Some(Step::Close {
                             reply_code: 1002,
                             hook_code: 1002,
+                            reason: String::new(),
                             protocol_error: true,
                         });
                     }
@@ -202,6 +217,7 @@ impl WebSocketFramer {
                     Step::Close {
                         reply_code: 1009,
                         hook_code: 1009,
+                        reason: String::new(),
                         protocol_error: true,
                     }
                 } else if !fin {
@@ -211,6 +227,7 @@ impl WebSocketFramer {
                     Step::Close {
                         reply_code: 1007,
                         hook_code: 1007,
+                        reason: String::new(),
                         protocol_error: true,
                     }
                 } else {
@@ -226,11 +243,13 @@ impl WebSocketFramer {
             0x3..=0x7 => Step::Close {
                 reply_code: 1003,
                 hook_code: 1003,
+                reason: String::new(),
                 protocol_error: true,
             },
             _ => Step::Close {
                 reply_code: 1002,
                 hook_code: 1002,
+                reason: String::new(),
                 protocol_error: true,
             },
         })
@@ -238,23 +257,24 @@ impl WebSocketFramer {
 }
 
 fn close_step(payload: &[u8]) -> Step {
-    let (reply_code, hook_code, protocol_error) = match payload {
-        [] => (1000, 1000, false),
+    let (reply_code, hook_code, reason, protocol_error) = match payload {
+        [] => (1000, 1000, String::new(), false),
         [first, second, text @ ..] => {
             let code = u16::from_be_bytes([*first, *second]);
             if !matches!(code, 1000..=1003 | 1007..=1014 | 3000..=4999) {
-                (1002, 1002, true)
-            } else if std::str::from_utf8(text).is_err() {
-                (1007, 1007, true)
+                (1002, 1002, String::new(), true)
+            } else if let Ok(s) = std::str::from_utf8(text) {
+                (code, code, s.to_owned(), false)
             } else {
-                (code, code, false)
+                (1007, 1007, String::new(), true)
             }
         }
-        [_] => (1002, 1002, true),
+        [_] => (1002, 1002, String::new(), true),
     };
     Step::Close {
         reply_code,
         hook_code,
+        reason,
         protocol_error,
     }
 }

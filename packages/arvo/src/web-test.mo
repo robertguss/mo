@@ -1,5 +1,5 @@
-## Stateful cookie, CSRF, and Inertia v2 test client wrapping `Api.Request` and `Api.Response`
-## for zero-socket end-to-end tests with `ApiTest.send`.
+## Stateful cookie, CSRF, and Inertia v2 test client wrapping `HttpServer.Request` and `HttpServer.Response`
+## for zero-socket end-to-end tests with `Web.handle`.
 module WebTest
 expose Client(..),
 InertiaPage(..),
@@ -13,7 +13,7 @@ absorb,
 cookie,
 redirect_location,
 inertia_page
-use Api
+use HttpServer
 use Csrf
 use Json
 
@@ -62,7 +62,7 @@ fn with_header(client: Client, name: Text, value: Text) : Client
   )
 end
 
-fn prepare_inner(client: Client, req: Api.Request, inject_csrf?: Bool) : Api.Request
+fn prepare_inner(client: Client, req: HttpServer.Request, inject_csrf?: Bool) : HttpServer.Request
   var out = req
   for (hname, hval) in client.default_headers
     if out.header(hname) == None
@@ -90,7 +90,7 @@ fn prepare_inner(client: Client, req: Api.Request, inject_csrf?: Bool) : Api.Req
   if inject_csrf? and not Csrf.safe_method?(out) and out.header(Csrf.header_name) == None
     if client.cookies.get(Csrf.cookie_name) is Some(xsrf)
       if not xsrf.empty?
-        decoded = Api.percent_decode(xsrf, false) or xsrf
+        decoded = HttpServer.percent_decode(xsrf, false) or xsrf
         out = out.with_header(Csrf.header_name, decoded)
       end
     end
@@ -100,12 +100,12 @@ end
 
 ## Attaches `client`'s cookies, default headers, Inertia headers (if enabled), and automatic
 ## `X-XSRF-TOKEN` (from the `XSRF-TOKEN` cookie on unsafe methods unless already set on `req`).
-fn prepare(client: Client, req: Api.Request) : Api.Request
+fn prepare(client: Client, req: HttpServer.Request) : HttpServer.Request
   prepare_inner(client, req, true)
 end
 
 ## Like `prepare`, but omits automatic `X-XSRF-TOKEN` injection to test server-side CSRF rejection.
-fn prepare_without_csrf(client: Client, req: Api.Request) : Api.Request
+fn prepare_without_csrf(client: Client, req: HttpServer.Request) : HttpServer.Request
   prepare_inner(client, req, false)
 end
 
@@ -126,7 +126,7 @@ fn clears_cookie?(attrs: List(Text), val: Text) : Bool
 end
 
 ## Absorbs all `Set-Cookie` headers from `res` into `client`'s cookie jar, deleting cleared cookies.
-fn absorb(client: Client, res: Api.Response) : Client
+fn absorb(client: Client, res: HttpServer.Response) : Client
   var jar = client.cookies
   for line in res.headers_named("Set-Cookie")
     segs = line.split(";")
@@ -155,7 +155,7 @@ fn cookie(client: Client, name: Text) : Option(Text)
 end
 
 ## Returns the `Location` target of a 3xx redirect response (or `None` when not a redirect).
-fn redirect_location(res: Api.Response) : Option(Text)
+fn redirect_location(res: HttpServer.Response) : Option(Text)
   return None if res.status < 300 or res.status >= 400
   res.header("Location")
 end
@@ -188,12 +188,12 @@ end
 
 ## Decodes an `InertiaPage` from either an `X-Inertia: true` JSON response or an initial HTML
 ## response's `data-page="..."` attribute.
-fn inertia_page(res: Api.Response) : Result(InertiaPage, Text)
+fn inertia_page(res: HttpServer.Response) : Result(InertiaPage, Text)
   ct = (res.header("Content-Type") or "").ascii_lowercase
   if res.header("X-Inertia") == Some("true") or ct.starts_with?("application/json")
     Json.decode[InertiaPage](res.body).map_error(fn(e) e.to_text end)
   else
-    raw_json = try extract_data_page(res.text).or_fail(
+    raw_json = try extract_data_page(res.body_text or "").or_fail(
       "response contains no Inertia data-page attribute"
     )
     Json.decode[InertiaPage](raw_json).map_error(fn(e) e.to_text end)
@@ -201,7 +201,7 @@ fn inertia_page(res: Api.Response) : Result(InertiaPage, Text)
 end
 
 test "WebTest client tracks Set-Cookie jars, injects CSRF, clears on logout, and decodes Inertia HTML & JSON"
-  login_res = Api.redirect_see_other("/").add_header(
+  login_res = HttpServer.redirect_see_other("/").add_header(
     "Set-Cookie",
     "arvo_session=sealed_123; Path=/; Max-Age=3600; HttpOnly; Secure"
   ).add_header("Set-Cookie", "XSRF-TOKEN=csrf_456; Path=/; SameSite=Lax; Secure")
@@ -211,22 +211,22 @@ test "WebTest client tracks Set-Cookie jars, injects CSRF, clears on logout, and
   assert cookie(c1, "arvo_session") == Some("sealed_123")
   assert cookie(c1, "XSRF-TOKEN") == Some("csrf_456")
 
-  post_req = prepare(c1, Api.post("/bills"))
+  post_req = prepare(c1, HttpServer.post("/bills"))
   assert post_req.header("X-XSRF-TOKEN") == Some("csrf_456")
   assert (post_req.header("Cookie") or "").contains?("arvo_session=sealed_123")
 
-  no_csrf_req = prepare_without_csrf(c1, Api.post("/bills"))
+  no_csrf_req = prepare_without_csrf(c1, HttpServer.post("/bills"))
   assert no_csrf_req.header("X-XSRF-TOKEN") == None
 
   c_inertia = with_inertia(with_header(c1, "Host", "budget.local"), "v_sha1")
-  get_xhr = prepare(c_inertia, Api.get("/bills"))
+  get_xhr = prepare(c_inertia, HttpServer.get("/bills"))
   assert get_xhr.header("X-Inertia") == Some("true")
   assert get_xhr.header("X-Inertia-Version") == Some("v_sha1")
   assert get_xhr.header("Host") == Some("budget.local")
   assert get_xhr.header("X-XSRF-TOKEN") == None
 
   c_html = without_inertia(c_inertia)
-  assert prepare(c_html, Api.get("/bills")).header("X-Inertia") == None
+  assert prepare(c_html, HttpServer.get("/bills")).header("X-Inertia") == None
 
   html_shell = """
     <!doctype html>
@@ -234,7 +234,7 @@ test "WebTest client tracks Set-Cookie jars, injects CSRF, clears on logout, and
       <div id="app" data-page="{&quot;component&quot;:&quot;Home/Index&quot;,&quot;props&quot;:{&quot;note&quot;:&quot;a &amp;lt; b &amp; &#39;ok&#39;&quot;},&quot;url&quot;:&quot;/&quot;,&quot;version&quot;:&quot;v1&quot;}"></div>
     </body></html>
     """
-  case inertia_page(Api.html_response(200, html_shell))
+  case inertia_page(HttpServer.html(200, html_shell))
     Error(_): stop "unexpected html data-page error"
     Ok(page):
       assert page.component == "Home/Index"
@@ -243,7 +243,7 @@ test "WebTest client tracks Set-Cookie jars, injects CSRF, clears on logout, and
       assert (page.props.get("note") or Json.Null) == Json.String("a &lt; b & 'ok'")
   end
 
-  json_res = Api.encoded_json_response(
+  json_res = HttpServer.encoded_json_response(
     200,
     Json.Object({
       "component": Json.String("Bills/Show"),
@@ -259,7 +259,7 @@ test "WebTest client tracks Set-Cookie jars, injects CSRF, clears on logout, and
       assert page.url == "/bills/42"
   end
 
-  logout_res = Api.redirect_see_other("/login").add_header(
+  logout_res = HttpServer.redirect_see_other("/login").add_header(
     "Set-Cookie",
     "arvo_session=; Path=/; Max-Age=0; HttpOnly"
   ).add_header("Set-Cookie", "XSRF-TOKEN=; Path=/; Max-Age=0")

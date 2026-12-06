@@ -18,18 +18,23 @@ fn temp_dir(tag: &str) -> Result<PathBuf, Box<dyn Error>> {
 }
 
 #[test]
-fn sqlite_stats_tracks_apitest_route_queries_and_catches_n_plus_1() -> Result<(), Box<dyn Error>> {
+fn sqlite_stats_tracks_web_route_queries_and_catches_n_plus_1() -> Result<(), Box<dyn Error>> {
     let mo = env!("CARGO_BIN_EXE_mo");
     let dir = temp_dir("n-plus-1")?;
     let main_mo = dir.join("main.mo");
     fs::write(
         &main_mo,
         r##"module Main
-use Api
+use HttpServer
+use Web
 
 struct ItemRow
   id: Int
   title: Text
+end
+
+struct App
+  sql: Sqlite
 end
 
 fn must_ok(res: Result(A, E)) : A
@@ -43,14 +48,14 @@ fn expect_max_queries(db: Sqlite.Database, max_queries: Int) : Bool
   db.stats().query_count <= max_queries
 end
 
-fn handle_batched(req: Api.Request, db: Sqlite.Database) : Api.Response
-  _ = req
+fn handle_batched(app: App, _wctx: Web.Context) : HttpServer.Response
+  db = must_ok(app.sql.open("app.db"))
   rows = must_ok(db.query("SELECT id, title FROM items ORDER BY id", []))
-  Api.text_response(200, "#{rows.rows.size}")
+  HttpServer.text(200, "#{rows.rows.size}")
 end
 
-fn handle_n_plus_1(req: Api.Request, db: Sqlite.Database) : Api.Response
-  _ = req
+fn handle_n_plus_1(app: App, _wctx: Web.Context) : HttpServer.Response
+  db = must_ok(app.sql.open("app.db"))
   ids = must_ok(db.query("SELECT id FROM items ORDER BY id", []))
   var count = 0
   for r in ids.rows
@@ -58,16 +63,14 @@ fn handle_n_plus_1(req: Api.Request, db: Sqlite.Database) : Api.Response
     _detail = must_ok(db.query("SELECT title FROM items WHERE id = ?", [id_cell]))
     count = count + 1
   end
-  Api.text_response(200, "#{count}")
+  HttpServer.text(200, "#{count}")
 end
 
-api
-  sqlite db from "app.db"
-  get "/items/batched" handle_batched
-  get "/items/n-plus-1" handle_n_plus_1
+fn build_router() : Web.Router(App)
+  Web.new[App]().get("/items/batched", handle_batched).get("/items/n-plus-1", handle_n_plus_1)
 end
 
-test "N+1 query budget catches per-row loop and passes batched query across ApiTest.start"
+test "N+1 query budget catches per-row loop and passes batched query across Web.handle"
   sql = Sqlite.in_memory()
   db = must_ok(sql.open("app.db"))
   _ = must_ok(
@@ -85,22 +88,22 @@ test "N+1 query budget catches per-row loop and passes batched query across ApiT
     )
   end
 
-  app = ApiTest.start(Main, sql)
+  router = build_router()
+  app = App(sql: sql)
 
   db.reset_stats()
-  res_batched = app.send(Api.get("/items/batched"))
+  res_batched = Web.handle(router, app, HttpServer.get("/items/batched"))
   assert res_batched.status == 200
-  assert res_batched.text == "5"
+  assert res_batched.body_text == Some("5")
   assert expect_max_queries(db, 2)
   assert db.stats().query_count == 1
   assert db.stats().exec_count == 0
   assert db.stats().statements == ["SELECT id, title FROM items ORDER BY id"]
 
   db.reset_stats()
-  res_naive = app.send(Api.get("/items/n-plus-1"))
+  res_naive = Web.handle(router, app, HttpServer.get("/items/n-plus-1"))
   assert res_naive.status == 200
-  assert res_naive.text == "5"
-  # 1 list query + 5 per-row detail queries = 6 queries (> budget of 2)
+  assert res_naive.body_text == Some("5")
   assert db.stats().query_count == 6
   assert not expect_max_queries(db, 2)
   for stmt in db.stats().statements
@@ -182,72 +185,8 @@ end
         String::from_utf8_lossy(&check_indirect.stderr)
     );
 
-    let api_dir = temp_dir("indirect-api-reject")?;
-    let api_main = api_dir.join("main.mo");
-    fs::write(
-        &api_main,
-        r#"module Main
-use Api
-
-fn reset_helper(db: Sqlite.Database) : Unit
-  db.reset_stats()
-end
-
-fn route_index(_req: Api.Request, db: Sqlite.Database) : Api.Response
-  reset_helper(db)
-  Api.text_response(200, "ok")
-end
-
-api
-  sqlite db from "app.db"
-  get "/" route_index
-end
-"#,
-    )?;
-    let check_api = Command::new(mo).arg("check").arg(&api_main).output()?;
-    assert_eq!(
-        check_api.status.code(),
-        Some(1),
-        "expected compile-time rejection of indirect db.reset_stats() from api route"
-    );
-    assert!(
-        String::from_utf8_lossy(&check_api.stderr).contains("E0098"),
-        "stderr:\n{}",
-        String::from_utf8_lossy(&check_api.stderr)
-    );
-
-    fs::write(
-        &api_main,
-        r#"module Main
-use Json
-
-fn job_handler(_payload: Json, db: Sqlite.Database) : Result(Unit, Text)
-  db.reset_stats()
-  Ok(Unit)
-end
-
-api
-  sqlite db from "app.db"
-  job "reset.stats" job_handler
-end
-"#,
-    )?;
-    let check_job = Command::new(mo).arg("check").arg(&api_main).output()?;
-    assert_eq!(
-        check_job.status.code(),
-        Some(1),
-        "stderr:\n{}",
-        String::from_utf8_lossy(&check_job.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&check_job.stderr).contains("E0098"),
-        "stderr:\n{}",
-        String::from_utf8_lossy(&check_job.stderr)
-    );
-
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&indirect_main_dir);
-    let _ = fs::remove_dir_all(&api_dir);
     Ok(())
 }
 

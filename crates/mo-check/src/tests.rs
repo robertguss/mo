@@ -2302,64 +2302,29 @@ fn services_fixes_promises_queries_migrations_and_apis() {
         );
     }
 
-    let api_src = "module Main\n\
-                   use Api\n\
-                   use Json\n\
-                   struct CounterState\n  total: Int\nend\n\
-                   durable actor Counter\n  state CounterState = CounterState(total: 0)\n  calls inc, current\nend\n\
-                   ## Increment counter.\n\
-                   fn inc(s: CounterState, _t: Time, d: Int) : (CounterState, Int)\n  (CounterState(total: s.total + d), s.total + d)\nend\n\
-                   ## Read current value.\n\
-                   fn current(s: CounterState, _t: Time) : Int\n  s.total\nend\n\
-                   api\n  actor ctr: Counter\n  get \"/c\" read_c\n  mcp \"/mcp\"\n    Counter.current\n    \"add\" Counter.inc\n    tool \"sum_direct\" sum_fn\n  end\nend\n\
-                   fn read_c(ctr: Counter) : Int\n  ctr.current\nend\n\
-                   fn sum_fn(ctr: Counter, a: Int, b: Int) : Int\n  ctr.inc(a + b)\nend\n\
-                   fn main(io: Console, ctr: Counter)\n  _v = ctr.inc(5)\n  io.print(\"#{ctr.current}\")\nend\n\
-                   test \"actor test\"\n\
-                     c = Actor.start(Counter)\n\
-                     assert c.inc(3) == 3\n\
-                     st = Actor.state(c)\n\
-                     assert st == Ok(CounterState(total: 3))\n\
-                     assert ApiTest.send(Main, Api.get(\"/c\"), c).text == \"3\"\n\
-                     app = ApiTest.start(Main, c)\n\
-                     res = ApiTest.mcp_call(app, \"/mcp\", \"add\", Json.Object({\"d\": Json.int(2)}))\n\
-                     assert res.status == 200\n\
-                     res2 = app.mcp_call(\"/mcp\", \"current\", Json.Object({}))\n\
-                     assert res2.status == 200\n\
-                   end\n";
-    let (prog, diags) = check_inline_program(api_src, true);
+    let actor_src = "module Main\n\
+                     struct CounterState\n  total: Int\nend\n\
+                     durable actor Counter\n  state CounterState = CounterState(total: 0)\n  calls inc, current\nend\n\
+                     ## Increment counter.\n\
+                     fn inc(s: CounterState, _t: Time, d: Int) : (CounterState, Int)\n  (CounterState(total: s.total + d), s.total + d)\nend\n\
+                     ## Read current value.\n\
+                     fn current(s: CounterState, _t: Time) : Int\n  s.total\nend\n\
+                     fn main(io: Console, ctr: Counter)\n  _v = ctr.inc(5)\n  io.print(\"#{ctr.current}\")\nend\n\
+                     test \"actor test\"\n\
+                       c = Actor.start(Counter)\n\
+                       assert c.inc(3) == 3\n\
+                       st = Actor.state(c)\n\
+                       assert st == Ok(CounterState(total: 3))\n\
+                     end\n";
+    let (prog, diags) = check_inline_program(actor_src, true);
     assert!(
         prog.is_some() && !diags.has_any(),
-        "api failed: {:?}",
+        "actor failed: {:?}",
         diags.items()
     );
     let prog = prog.unwrap();
     assert_eq!(prog.services.len(), 1);
     assert!(prog.services[0].is_durable);
-    assert_eq!(prog.apis.len(), 1);
-    assert_eq!(prog.apis[0].routes.len(), 1);
-    assert_eq!(prog.apis[0].mcps.len(), 1);
-    assert_eq!(prog.apis[0].mcps[0].tools.len(), 3);
-    assert_eq!(prog.apis[0].mcps[0].tools[0].name, "current");
-    assert_eq!(
-        prog.apis[0].mcps[0].tools[0].description.as_deref(),
-        Some("Read current value.")
-    );
-    assert!(matches!(
-        prog.apis[0].mcps[0].tools[0].kind,
-        crate::checked::CheckedApiMcpToolKind::ActorCall {
-            read_only: true,
-            ..
-        }
-    ));
-    assert!(matches!(
-        prog.apis[0].mcps[0].tools[1].kind,
-        crate::checked::CheckedApiMcpToolKind::ActorCall {
-            read_only: false,
-            ..
-        }
-    ));
-    assert_eq!(prog.apis[0].actors.len(), 1);
     assert_eq!(prog.entry.capabilities.len(), 2);
 
     let eph_src = "module Main\nstruct EState\n  v: Int\nend\nactor E\n  state EState = EState(v: 0)\n  calls peek\nend\nfn peek(s: EState, _t: Time) : Int\n  s.v\nend\nfn inspect(s: EState) : Int\n  s.v\nend\nfn main()\nend\n";
@@ -2686,147 +2651,6 @@ end
 }
 
 #[test]
-fn api_statuses_and_scoped_route_templates_are_validated_together() -> Result<(), String> {
-    let source = r#"module Main
-use Api
-
-struct SiteUser
-  id: Int
-end
-
-enum AppError
-  ItemMissing(Int)
-  Forbidden
-end
-
-api
-  static "/assets/" from "public/assets"
-  static "/assets2" from "public/other"
-  auth SiteUser via authenticate
-  scope "/store/"
-    scope "/items"
-      get "/:id/" read_item
-    end
-  end
-  status AppError.ItemMissing(_) = 404
-  status AppError.Forbidden = 403
-end
-
-fn authenticate(_request: Api.Request) : Result(SiteUser, AppError)
-  Ok(SiteUser(id: 1))
-end
-
-fn read_item(id: Int, _user: SiteUser) : Result(Int, AppError)
-  return Error(Forbidden) if id < 0
-  return Error(ItemMissing(id)) if id == 0
-  Ok(id)
-end
-"#;
-    let (checked, diags) = check_inline_program(source, true);
-    let checked = checked.ok_or_else(|| format!("{:?}", diags.items()))?;
-    let [api] = &checked.apis[..] else {
-        return Err(format!("expected one API, found {:?}", checked.apis));
-    };
-    let [route] = &api.routes[..] else {
-        return Err(format!("expected one route, found {:?}", api.routes));
-    };
-    assert_eq!(route.path, "/store/items/:id");
-    assert_eq!(api.statics[0].prefix, "/assets");
-    assert_eq!(api.statics[1].prefix, "/assets2");
-    let codes: Vec<_> = api
-        .statuses
-        .iter()
-        .map(|status| status.status_code)
-        .collect();
-    assert_eq!(codes, [404, 403]);
-
-    let cases = [
-        (
-            r#""/assets2""#,
-            r#""/assets/icons""#,
-            ErrorCode::ApiBlock,
-            "overlapping prefixes",
-        ),
-        (
-            r#""/assets2""#,
-            r#""/docs/reference""#,
-            ErrorCode::ApiBlock,
-            "conflicts with built-in",
-        ),
-        (
-            r#""public/other""#,
-            r#""../public""#,
-            ErrorCode::ApiBlock,
-            "must be a relative path",
-        ),
-        (
-            r#""/items""#,
-            r#""/items//list""#,
-            ErrorCode::ApiBlock,
-            "empty segment",
-        ),
-        (
-            r#""/:id/""#,
-            r#""/:item/""#,
-            ErrorCode::ApiRoute,
-            "no matching parameter",
-        ),
-        (
-            r#""/:id/""#,
-            r#""/:id/:id/""#,
-            ErrorCode::ApiRoute,
-            "repeats a path parameter",
-        ),
-        (
-            "AppError.ItemMissing(_) = 404",
-            "AppError.ItemMissing = 404",
-            ErrorCode::ApiStatus,
-            "with fields needs (_)",
-        ),
-        (
-            "AppError.Forbidden = 403",
-            "AppError.Forbidden(_) = 403",
-            ErrorCode::ApiStatus,
-            "payload-free",
-        ),
-        (
-            "AppError.Forbidden = 403",
-            "AppError.Forbidden = 600",
-            ErrorCode::ApiStatus,
-            "100 to 599",
-        ),
-        (
-            "AppError.Forbidden = 403",
-            "AppError.Unavailable = 503",
-            ErrorCode::ApiStatus,
-            "not returned by any route",
-        ),
-        (
-            "AppError.Forbidden = 403",
-            "ItemMissing(_) = 410",
-            ErrorCode::ApiStatus,
-            "maps the same case twice",
-        ),
-        (
-            "  status AppError.Forbidden = 403\n",
-            "",
-            ErrorCode::ApiStatus,
-            "has no status clause: AppError.Forbidden",
-        ),
-    ];
-    for (valid, invalid, code, message) in cases {
-        let (checked, diags) = check_inline_program(&source.replacen(valid, invalid, 1), true);
-        assert!(checked.is_none(), "{invalid:?} was accepted");
-        let entries = diags.items();
-        assert_eq!(entries.len(), 1, "{invalid:?}: {entries:?}");
-        assert_eq!(entries[0].code, code, "{invalid:?}");
-        let actual = entries[0].message.as_str_lossy();
-        assert!(actual.contains(message), "{invalid:?}: {actual}");
-    }
-    Ok(())
-}
-
-#[test]
 fn message_types_reject_nested_authority_but_allow_reply_handles() {
     for (payload, valid) in [
         ("Pid(ProcessId)", true),
@@ -2946,7 +2770,6 @@ fn spawn_checks_nested_handles_and_simulation_is_spec_only() {
         ("Sqlite.Database", false),
         ("Command.Process", false),
         ("Random", false),
-        ("ApiTest.App", false),
         ("Network", true),
         ("Processes", true),
         ("Pid(Int)", true),
@@ -3096,4 +2919,185 @@ end
     let (_, diags2) = check_inline_program(bad_promise_escape, true);
     assert!(diags2.has_any());
     assert_eq!(diags2.items()[0].code, ErrorCode::CapabilityCapture);
+}
+
+#[test]
+fn http_server_confinement_rejects_single_owner_captures_messages_and_prod_fakes() {
+    let single_owner_types = [
+        "HttpServer.Listener",
+        "HttpServer.Exchange",
+        "HttpServer.BodyReader",
+        "HttpServer.BodyWriter",
+        "HttpServer.SseStream",
+        "HttpServer.WebSocket",
+    ];
+    for ty in single_owner_types {
+        let msg_src = format!(
+            r#"module Main
+use HttpServer
+fn bad(p: Processes, x: {ty})
+  (_, mb) = Processes.open_mailbox[{ty}](p, 1) or stop "open"
+  mb.close
+  _ = x
+end
+fn main()
+end
+"#
+        );
+        let (_, diags) = check_inline_program(&msg_src, true);
+        assert!(
+            diags
+                .items()
+                .iter()
+                .any(|d| d.code == ErrorCode::CapabilityCapture),
+            "expected CapabilityCapture for Pid/Mailbox of {ty}, got {:?}",
+            diags.items()
+        );
+
+        let spawn_src = format!(
+            r#"module Main
+use HttpServer
+use Process
+fn bad(p: Processes, x: {ty})
+  _ = Process.spawn[Unit](p, fn(inbox)
+    _ = x
+    inbox.close
+  end) or stop "spawn"
+end
+fn main()
+end
+"#
+        );
+        let (_, diags2) = check_inline_program(&spawn_src, true);
+        assert!(
+            diags2
+                .items()
+                .iter()
+                .any(|d| d.code == ErrorCode::CapabilityCapture),
+            "expected CapabilityCapture for spawn capturing {ty}, got {:?}",
+            diags2.items()
+        );
+    }
+
+    let accept_spawn_capture = r#"module Main
+use HttpServer
+fn bad(listener: HttpServer.Listener, procs: Processes, db: Sqlite.Database)
+  _ = listener.accept_spawn(procs, 1.second, fn(_ex)
+    _ = db
+    Unit
+  end) or stop "accept"
+end
+fn main()
+end
+"#;
+    let (_, diags3) = check_inline_program(accept_spawn_capture, true);
+    assert!(
+        diags3
+            .items()
+            .iter()
+            .any(|d| d.code == ErrorCode::CapabilityCapture),
+        "expected CapabilityCapture for accept_spawn capturing Sqlite.Database, got {:?}",
+        diags3.items()
+    );
+
+    let start_capture = r#"module Main
+use HttpServer
+fn bad(http: HttpServer, procs: Processes, db: Sqlite.Database)
+  _ = HttpServer.start(http, procs, HttpServer.config("127.0.0.1", 0), fn(_ex)
+    _ = db
+    Unit
+  end) or stop "start"
+end
+fn main()
+end
+"#;
+    let (_, diags4) = check_inline_program(start_capture, true);
+    assert!(
+        diags4
+            .items()
+            .iter()
+            .any(|d| d.code == ErrorCode::CapabilityCapture),
+        "expected CapabilityCapture for HttpServer.start capturing Sqlite.Database, got {:?}",
+        diags4.items()
+    );
+
+    let prod_fake = r#"module Main
+use HttpServer
+fn main()
+  _ = HttpServer.fake()
+end
+"#;
+    let (_, diags5) = check_inline_program(prod_fake, true);
+    assert!(
+        diags5
+            .items()
+            .iter()
+            .any(|d| d.code == ErrorCode::FakeOutsideSpec),
+        "expected FakeOutsideSpec for HttpServer.fake() in main, got {:?}",
+        diags5.items()
+    );
+
+    let prod_open_fake = r#"module Main
+use HttpServer
+fn main(http: HttpServer)
+  _ = http.open_fake(8080, "GET", "/", [], [], Bytes.empty, 1.second) or stop "fake"
+end
+"#;
+    let (_, diags6) = check_inline_program(prod_open_fake, true);
+    assert!(
+        diags6
+            .items()
+            .iter()
+            .any(|d| d.code == ErrorCode::FakeOutsideSpec),
+        "expected FakeOutsideSpec for HttpServer.open_fake in main, got {:?}",
+        diags6.items()
+    );
+
+    let ws = TempDir::new("http_server_ceiling");
+    ws.write("dep/mo.toml", b"[package]\nname = \"dep\"\n");
+    let entry = ws.write(
+        "app/main.mo",
+        b"module Main\nuse ServerDep\nfn main() : Int\n  ServerDep.value()\nend\n",
+    );
+    for declaration in [
+        "fn bind(http: HttpServer)\n  _ = http.allow_bind(\"127.0.0.1\", 8080)\nend",
+        "struct Hidden\n  listener: HttpServer.Listener\nend",
+        "struct HiddenEx\n  ex: HttpServer.Exchange\nend",
+    ] {
+        ws.write(
+            "dep/server-dep.mo",
+            format!(
+                "module ServerDep\nexpose value\nuse HttpServer\n{declaration}\nfn value() : Int\n  1\nend\n"
+            )
+            .as_bytes(),
+        );
+        for (allow, valid) in [("[]", false), ("[\"HttpServer\"]", true)] {
+            ws.write(
+                "app/mo.toml",
+                format!(
+                    "[package]\nname = \"app\"\n[dependencies]\ndep = {{ path = \"../dep\", allow = {allow} }}\n"
+                )
+                .as_bytes(),
+            );
+            let out = run_stage(
+                entry.to_str().unwrap(),
+                &LoadOptions::default(),
+                CheckStage::Full,
+            );
+            assert_eq!(
+                out.ok(),
+                valid,
+                "{declaration} allow={allow}: {:?}",
+                out.diags.items()
+            );
+            if !valid {
+                assert_eq!(
+                    out.diags.items()[0].code,
+                    ErrorCode::CapabilityCeiling,
+                    "{:?}",
+                    out.diags.items()
+                );
+            }
+        }
+    }
 }

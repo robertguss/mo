@@ -1,8 +1,9 @@
 module Main
-use Api
 use Crypto
 use Date
+use HttpServer
 use Json
+use Web
 
 struct TokenResponse
   token: Text
@@ -10,8 +11,16 @@ struct TokenResponse
   digest: Text
 end
 
-api
-  get "/token" issue_token
+struct App
+  rng: SecureRandom
+  clock: Clock
+end
+
+fn build_router() : Web.Router(App)
+  Web.new[App]().get(
+    "/token",
+    fn(app, _wctx) HttpServer.json_status(200, issue_token(app.rng, app.clock)) end
+  )
 end
 
 fn issue_token(rng: SecureRandom, clock: Clock) : TokenResponse
@@ -33,15 +42,24 @@ fn main(console: Console, rng: SecureRandom)
   end
 end
 
-test "ApiTest.send accepts SecureRandom.seeded and Date encodes as ISO string"
+test "Web.handle accepts SecureRandom.seeded and Date encodes as ISO string"
   t0 = Time.parse("2026-11-21T12:00:00Z")
   case t0
     Some(now):
-      r1 = ApiTest.send(Main, Api.get("/token"), SecureRandom.seeded(42), Clock.fixed(now))
-      r2 = ApiTest.send(Main, Api.get("/token"), SecureRandom.seeded(42), Clock.fixed(now))
+      router = build_router()
+      r1 = Web.handle(
+        router,
+        App(rng: SecureRandom.seeded(42), clock: Clock.fixed(now)),
+        HttpServer.get("/token")
+      )
+      r2 = Web.handle(
+        router,
+        App(rng: SecureRandom.seeded(42), clock: Clock.fixed(now)),
+        HttpServer.get("/token")
+      )
       assert r1.status == 200
       assert r1.body == r2.body
-      case Json.decode[TokenResponse](r1.body)
+      case Json.decode[TokenResponse](r1.body_text or "")
         Ok(res):
           assert res.issued_on == (Date.from_ymd(2026, 11, 21) or res.issued_on)
           assert Bytes.from_base64url(res.token) != None

@@ -187,6 +187,9 @@ pub(crate) fn is_process_host_op(op: HostOpId) -> bool {
             | HostOpId::MailboxTrapExits
             | HostOpId::MailboxLen
             | HostOpId::MailboxClose
+            | HostOpId::HttpListenerAcceptSpawn
+            | HostOpId::HttpServerFakeOpen
+            | HostOpId::HttpServerFakeWs
     )
 }
 
@@ -365,6 +368,40 @@ pub(crate) enum TimerEvent {
     StopEscalation {
         target_pid: u64,
     },
+    HttpWaitTimeout {
+        pid: u64,
+        waiter_id: u64,
+        dest_reg: u32,
+        result_ty: u32,
+        next_pc: u32,
+    },
+}
+
+pub(crate) enum FakeHttpOp {
+    AcceptSpawn {
+        listener: Value,
+        budget: Rc<ChildBudget>,
+        seed: Option<crate::spawn_seed::WorkerClosureSeed>,
+        child_heap_limit: usize,
+        result_ty: u32,
+    },
+    FakeOpen {
+        waiter: mo_host::http_server::FakeOpenWaiter,
+        result_ty: u32,
+    },
+    FakeWs {
+        waiter: mo_host::http_server::FakeWsWaiter,
+        result_ty: u32,
+    },
+    BodyReaderNext {
+        reader: Value,
+        max_bytes: usize,
+        result_ty: u32,
+    },
+    WsReceive {
+        ws: Value,
+        result_ty: u32,
+    },
 }
 
 pub(crate) enum WaitState {
@@ -388,6 +425,23 @@ pub(crate) enum WaitState {
         io_id: u64,
         pending: Box<PendingBlockingIo>,
         cancel: Arc<AtomicBool>,
+        dest_reg: u32,
+        next_pc: u32,
+    },
+    HttpAccept {
+        io_id: u64,
+        cancel: Arc<AtomicBool>,
+        budget: Rc<ChildBudget>,
+        seed: Option<crate::spawn_seed::WorkerClosureSeed>,
+        child_heap_limit: usize,
+        dest_reg: u32,
+        result_ty: u32,
+        next_pc: u32,
+    },
+    HttpFake {
+        waiter_id: u64,
+        timer_id: u64,
+        op: Box<FakeHttpOp>,
         dest_reg: u32,
         next_pc: u32,
     },

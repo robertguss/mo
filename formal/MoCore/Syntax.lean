@@ -19,6 +19,7 @@ namespace MoCore
 inductive Cap where
   | console | files | readFiles | clock | random | args | env | network | connection | sqlite | database | command | secureRandom | file | process
   | processes | monitorRef | processId
+  | httpServer | httpListener | httpExchange | httpBodyReader | httpBodyWriter | httpSseStream | httpWebSocket
   deriving DecidableEq, Repr, Inhabited
 
 /-- Core types.
@@ -69,7 +70,10 @@ inductive Ty where
   | spawnOptions
   | pid (t : Ty)
   | mailbox (t : Ty)
-  | inboxItem (t : Ty)  | sqliteError
+  | inboxItem (t : Ty)
+  | httpServerError
+  | httpWsMessage
+  | sqliteError
   | entry
   | entryKind
   | fn (params : List Ty) (ret : Ty)
@@ -97,6 +101,8 @@ def Ty.beq : Ty → Ty → Bool
   | .processError, .processError => true
   | .exitReason, .exitReason => true
   | .spawnOptions, .spawnOptions => true
+  | .httpServerError, .httpServerError => true
+  | .httpWsMessage, .httpWsMessage => true
   | .pid a, .pid b => Ty.beq a b
   | .mailbox a, .mailbox b => Ty.beq a b
   | .inboxItem a, .inboxItem b => Ty.beq a b
@@ -129,6 +135,8 @@ theorem Ty.beq_refl : ∀ (a : Ty), Ty.beq a a = true
   | .processError => rfl
   | .exitReason => rfl
   | .spawnOptions => rfl
+  | .httpServerError => rfl
+  | .httpWsMessage => rfl
   | .pid a => by simp only [Ty.beq]; exact Ty.beq_refl a
   | .mailbox a => by simp only [Ty.beq]; exact Ty.beq_refl a
   | .inboxItem a => by simp only [Ty.beq]; exact Ty.beq_refl a
@@ -159,6 +167,8 @@ theorem Ty.eq_of_beq : ∀ (a b : Ty), Ty.beq a b = true → a = b
   | .processError, b, h
   | .exitReason, b, h
   | .spawnOptions, b, h
+  | .httpServerError, b, h
+  | .httpWsMessage, b, h
   | .entry, b, h | .entryKind, b, h => by cases b <;> simp_all [Ty.beq]
   | .data s, b, h | .cap s, b, h => by cases b <;> simp_all [Ty.beq]
   | .tuple as, b, h => by
@@ -212,6 +222,13 @@ def Cap.name : Cap → String
   | .processes => "Processes"
   | .monitorRef => "MonitorRef"
   | .processId => "ProcessId"
+  | .httpServer => "HttpServer"
+  | .httpListener => "HttpServer.Listener"
+  | .httpExchange => "HttpServer.Exchange"
+  | .httpBodyReader => "HttpServer.BodyReader"
+  | .httpBodyWriter => "HttpServer.BodyWriter"
+  | .httpSseStream => "HttpServer.SseStream"
+  | .httpWebSocket => "HttpServer.WebSocket"
 
 mutual
 /-- A type written as Mo writes it, used to name instantiated functions such
@@ -231,6 +248,8 @@ def Ty.render : Ty → String
   | .processError => "Process.ProcessError"
   | .exitReason => "Process.ExitReason"
   | .spawnOptions => "Process.SpawnOptions"
+  | .httpServerError => "HttpServer.ServerError"
+  | .httpWsMessage => "HttpServer.WsMessage"
   | .pid t => "Pid(" ++ Ty.render t ++ ")"
   | .mailbox t => "Mailbox(" ++ Ty.render t ++ ")"
   | .inboxItem t => "Process.InboxItem(" ++ Ty.render t ++ ")"
@@ -457,6 +476,31 @@ inductive IoOp where
   | processesSelfId
   | processesAlive
   | processesSimulated
+  | httpServerAllowBind
+  | httpServerListen
+  | httpServerFake
+  | httpServerFakeOpen
+  | httpServerFakeWs
+  | httpListenerPort
+  | httpListenerAcceptSpawn
+  | httpListenerClose
+  | httpExchangeRequest
+  | httpExchangeBodyReader
+  | httpExchangeRespond
+  | httpExchangeStartStream
+  | httpExchangeStartSse
+  | httpExchangeUpgradeWs
+  | httpBodyReaderNext
+  | httpBodyWriterWrite
+  | httpBodyWriterFinish
+  | httpSseSend
+  | httpSsePing
+  | httpSseClose
+  | httpWsReceive
+  | httpWsSendText
+  | httpWsSendBytes
+  | httpWsPing
+  | httpWsClose
   | processesSpawn (t : Ty)
   | processesSpawnLinked (t : Ty)
   | processesOpenMailbox (t : Ty)
@@ -482,7 +526,7 @@ inductive IoOp where
   | writeText | appendText | remove | makeFolder
   | list (ro : Bool) | entries (ro : Bool) | «exists» (ro : Bool) | within (ro : Bool) | readOnly
   | now | sleep | randomInt
-  | connect | connectSecure | allowHosts | networkAuthorizeRelayRaw | send | receive
+  | connect | connectSecure | allowHosts | send | receive
   | sqliteOpen | sqliteRun | sqliteQuery | sqliteExecuteRaw | sqliteExecBatch | sqliteStatsRaw | sqliteResetStatsRaw
   | commandRunRaw | commandWithin | commandAllowPrograms | commandAllowLoopback
   | commandSpawnRaw | commandProcessPid | commandProcessAlive
@@ -795,6 +839,44 @@ def IoOp.sig : IoOp → List Ty × Ty
   | .processesSelfId => ([.cap .processes], .cap .processId)
   | .processesAlive => ([.cap .processes, .cap .processId], .bool)
   | .processesSimulated => ([.int], .cap .processes)
+  | .httpServerAllowBind => ([.cap .httpServer, .text, .int], .cap .httpServer)
+  | .httpServerListen =>
+    ([.cap .httpServer, .text, .int, .option (.tuple [.bytes, .bytes]), .int, .duration],
+     .result (.cap .httpListener) .httpServerError)
+  | .httpServerFake => ([], .cap .httpServer)
+  | .httpServerFakeOpen =>
+    ([.cap .httpServer, .int, .text, .text, .list (.tuple [.text, .text]), .list (.tuple [.text, .text]), .bytes, .duration],
+     .result (.tuple [.int, .list (.tuple [.text, .text]), .cap .httpBodyReader]) .httpServerError)
+  | .httpServerFakeWs =>
+    ([.cap .httpServer, .int, .text, .text, .list (.tuple [.text, .text]), .list (.tuple [.text, .text]), .bytes, .duration],
+     .result (.cap .httpWebSocket) .httpServerError)
+  | .httpListenerPort => ([.cap .httpListener], .int)
+  | .httpListenerAcceptSpawn =>
+    ([.cap .httpListener, .cap .processes, .duration, .fn [.cap .httpExchange] .unit],
+     .result (.cap .processId) .httpServerError)
+  | .httpListenerClose => ([.cap .httpListener], .unit)
+  | .httpExchangeRequest =>
+    ([.cap .httpExchange],
+     .result (.tuple [.text, .text, .list (.tuple [.text, .text]), .list (.tuple [.text, .text]), .bytes, .text]) .httpServerError)
+  | .httpExchangeBodyReader => ([.cap .httpExchange], .result (.cap .httpBodyReader) .httpServerError)
+  | .httpExchangeRespond =>
+    ([.cap .httpExchange, .int, .list (.tuple [.text, .text]), .bytes], .result .unit .httpServerError)
+  | .httpExchangeStartStream =>
+    ([.cap .httpExchange, .int, .list (.tuple [.text, .text])], .result (.cap .httpBodyWriter) .httpServerError)
+  | .httpExchangeStartSse =>
+    ([.cap .httpExchange, .list (.tuple [.text, .text])], .result (.cap .httpSseStream) .httpServerError)
+  | .httpExchangeUpgradeWs => ([.cap .httpExchange], .result (.cap .httpWebSocket) .httpServerError)
+  | .httpBodyReaderNext => ([.cap .httpBodyReader, .int, .duration], .result (.option .bytes) .httpServerError)
+  | .httpBodyWriterWrite => ([.cap .httpBodyWriter, .bytes], .result .unit .httpServerError)
+  | .httpBodyWriterFinish => ([.cap .httpBodyWriter], .result .unit .httpServerError)
+  | .httpSseSend => ([.cap .httpSseStream, .option .text, .option .text, .text], .result .unit .httpServerError)
+  | .httpSsePing => ([.cap .httpSseStream], .result .unit .httpServerError)
+  | .httpSseClose => ([.cap .httpSseStream], .unit)
+  | .httpWsReceive => ([.cap .httpWebSocket, .duration], .result .httpWsMessage .httpServerError)
+  | .httpWsSendText => ([.cap .httpWebSocket, .text], .result .unit .httpServerError)
+  | .httpWsSendBytes => ([.cap .httpWebSocket, .bytes], .result .unit .httpServerError)
+  | .httpWsPing => ([.cap .httpWebSocket, .bytes], .result .unit .httpServerError)
+  | .httpWsClose => ([.cap .httpWebSocket, .int, .text], .result .unit .httpServerError)
   | .pidSend t => ([.pid t, t], .result .unit .sendError)
   | .pidSendWait t => ([.pid t, t, .duration], .result .unit .sendError)
   | .pidAlive t => ([.pid t], .bool)
@@ -824,7 +906,6 @@ def IoOp.sig : IoOp → List Ty × Ty
   | .connect | .connectSecure =>
     ([.cap .network, .text, .int, .duration], .result (.cap .connection) .networkError)
   | .allowHosts => ([.cap .network, .list .text], .cap .network)
-  | .networkAuthorizeRelayRaw => ([.cap .network, .text], .bool)
   | .send => ([.cap .connection, .bytes], .result .unit .networkError)
   | .receive => ([.cap .connection, .int], .result .bytes .networkError)
   | .consoleFake => ([], .cap .console)
@@ -1118,6 +1199,7 @@ def Prim.specOnly : Prim → Bool
   | .io .randomSeeded | .io .argsOf | .io .envOf
   | .io .networkFake | .io .networkFakeScripted | .io .networkRecordedCalls
   | .io .processesSimulated | .io .sqliteFake | .io .commandFake | .io .secureRandomSeeded
+  | .io .httpServerFake | .io .httpServerFakeOpen | .io .httpServerFakeWs
   | .io .filesCrash | .io .networkWithChaos | .io .sqliteWithChaos | .io .clockWithJitter => true
   | _ => false
 
@@ -1207,6 +1289,21 @@ def ctorsOf (P : Program) : Ty → Option (List Ctor)
   | .exitReason => some [⟨"Normal", []⟩, ⟨"Stopped", [("reason", .text)]⟩, ⟨"OutOfMemory", []⟩, ⟨"WorkLimit", []⟩, ⟨"Killed", []⟩, ⟨"SimulatedCrash", []⟩]
   | .inboxItem t => some [⟨"Message", [("0", t)]⟩, ⟨"Down", [("monitor", .cap .monitorRef), ("reason", .exitReason)]⟩, ⟨"Exit", [("from", .cap .processId), ("reason", .exitReason)]⟩]
   | .spawnOptions => some [⟨"SpawnOptions", [("mailbox_capacity", .int), ("max_heap_bytes", .int)]⟩]
+  | .httpServerError => some
+      [⟨"BindDenied", [("host", .text), ("port", .int)]⟩,
+       ⟨"AddressInUse", [("host", .text), ("port", .int)]⟩,
+       ⟨"InvalidTls", [("reason", .text)]⟩,
+       ⟨"TooManyConnections", []⟩,
+       ⟨"BodyTooLarge", [("limit", .int)]⟩,
+       ⟨"TimedOut", []⟩,
+       ⟨"ProtocolError", [("reason", .text)]⟩,
+       ⟨"AlreadyResponded", []⟩,
+       ⟨"ConnectionClosed", []⟩,
+       ⟨"IoError", [("reason", .text)]⟩]
+  | .httpWsMessage => some
+      [⟨"WsText", [("0", .text)]⟩,
+       ⟨"WsBytes", [("0", .bytes)]⟩,
+       ⟨"WsClosed", [("code", .int), ("reason", .text)]⟩]
   | .sqliteRows => some [⟨"Rows", [("columns", .list .text), ("rows", .list (.list .sqliteValue))]⟩]
   | .sqliteError => some sqliteErrorCtors
   | .entry => some [⟨"Entry", [("name", .text), ("kind", .entryKind)]⟩]

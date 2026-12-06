@@ -14,9 +14,6 @@
   "actor" @context
   name: (type_identifier) @name) @item
 
-(api_declaration
-  "api" @name) @item
-
 (function_declaration
   "fn" @context
   name: (identifier) @name) @item

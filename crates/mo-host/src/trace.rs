@@ -832,17 +832,11 @@ impl TraceRecorder {
         types: &TypeTable,
         arg_types: &[u32],
         args: &[Value],
-        private_arg: Option<usize>,
     ) -> (Vec<Vec<u8>>, Vec<String>, u64) {
         let mut saved = Vec::with_capacity(args.len());
         let mut display = Vec::with_capacity(args.len());
         let mut cap_id = 0u64;
         for (i, arg) in args.iter().enumerate() {
-            if Some(i) == private_arg {
-                saved.push(Vec::new());
-                display.push("<REDACTED>".to_owned());
-                continue;
-            }
             let ty = arg_types.get(i).copied().unwrap_or(0);
             let is_cap = types
                 .items
@@ -893,9 +887,7 @@ impl TraceRecorder {
         args: &[Value],
         res: &Result<Value, HostError>,
     ) {
-        let private_arg = (op == HostOpId::NetworkAuthorizeRelayRaw).then_some(1);
-        let (mut args_saved, mut args_display, cap_id) =
-            self.encode_args(types, arg_types, args, private_arg);
+        let (mut args_saved, mut args_display, cap_id) = self.encode_args(types, arg_types, args);
         let env_argument = match op {
             HostOpId::EnvOf => Some(0),
             HostOpId::CommandWithEnv => Some(1),
@@ -1019,7 +1011,7 @@ impl TraceRecorder {
         reply_ty: u32,
         reply: Option<&Value>,
     ) {
-        let (args_saved, args_display, _) = self.encode_args(types, arg_types, args, None);
+        let (args_saved, args_display, _) = self.encode_args(types, arg_types, args);
         let (reply_saved, reply_display) = match reply {
             Some(v) => {
                 let mut buf = Vec::new();

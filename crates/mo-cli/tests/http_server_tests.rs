@@ -1,0 +1,560 @@
+#![forbid(unsafe_code)]
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme, StreamOwned};
+
+fn mo_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_mo"))
+}
+
+fn temp_dir(name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("mo_http_server_{name}_{nanos}"));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+type HttpResponseTuple = (u16, Vec<(String, String)>, Vec<u8>);
+
+fn read_http_response<R: Read>(
+    stream: &mut R,
+) -> Result<HttpResponseTuple, Box<dyn std::error::Error>> {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    let head_end = loop {
+        let n = stream.read(&mut byte)?;
+        if n == 0 {
+            return Err("unexpected EOF reading HTTP response headers".into());
+        }
+        buf.push(byte[0]);
+        if buf.ends_with(b"\r\n\r\n") {
+            break buf.len() - 4;
+        }
+    };
+    let head_str = std::str::from_utf8(&buf[..head_end])?;
+    let mut lines = head_str.split("\r\n");
+    let status_line = lines.next().ok_or("missing status line")?;
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or("missing status code")?
+        .parse()?;
+    let mut headers = Vec::new();
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let name = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_owned();
+            if name == "content-length" {
+                content_length = Some(val.parse()?);
+            } else if name == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
+                chunked = true;
+            }
+            headers.push((name, val));
+        }
+    }
+    let body = if chunked {
+        let mut out = Vec::new();
+        let mut reader = BufReader::new(stream);
+        loop {
+            let mut size_line = String::new();
+            reader.read_line(&mut size_line)?;
+            let hex = size_line.trim().split(';').next().unwrap_or("");
+            let len = usize::from_str_radix(hex, 16)?;
+            if len == 0 {
+                let mut trailer = String::new();
+                reader.read_line(&mut trailer)?;
+                break;
+            }
+            let mut chunk = vec![0u8; len];
+            reader.read_exact(&mut chunk)?;
+            out.extend_from_slice(&chunk);
+            let mut crlf = [0u8; 2];
+            reader.read_exact(&mut crlf)?;
+        }
+        out
+    } else if let Some(len) = content_length {
+        let mut out = vec![0u8; len];
+        stream.read_exact(&mut out)?;
+        out
+    } else {
+        let mut out = Vec::new();
+        stream.read_to_end(&mut out)?;
+        out
+    };
+    Ok((status, headers, body))
+}
+
+fn wait_for_port(
+    child: &mut std::process::Child,
+    stdout: &mut BufReader<std::process::ChildStdout>,
+) -> Result<u16, Box<dyn std::error::Error>> {
+    let mut line = String::new();
+    let n = stdout.read_line(&mut line)?;
+    if n == 0 {
+        let mut err = String::new();
+        if let Some(mut se) = child.stderr.take() {
+            let _ = se.read_to_string(&mut err);
+        }
+        return Err(format!("server exited before printing bound port; stderr:\n{err}").into());
+    }
+    let trimmed = line.trim();
+    let port_str = trimmed
+        .strip_prefix("PORT=")
+        .ok_or_else(|| format!("unexpected stdout: {trimmed}"))?;
+    Ok(port_str.parse()?)
+}
+
+#[derive(Debug)]
+struct AcceptAnyCert;
+
+impl ServerCertVerifier for AcceptAnyCert {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+fn masked_ws_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mask = [0x12u8, 0x34, 0x56, 0x78];
+    let mut out = Vec::with_capacity(payload.len() + 14);
+    out.push(0x80 | opcode);
+    match payload.len() {
+        len @ 0..=125 => out.push(0x80 | (len as u8)),
+        len @ 126..=0xffff => {
+            out.push(0x80 | 126);
+            out.extend_from_slice(&(len as u16).to_be_bytes());
+        }
+        len => {
+            out.push(0x80 | 127);
+            out.extend_from_slice(&(len as u64).to_be_bytes());
+        }
+    }
+    out.extend_from_slice(&mask);
+    for (i, &b) in payload.iter().enumerate() {
+        out.push(b ^ mask[i % 4]);
+    }
+    out
+}
+
+fn read_server_ws_frame<R: Read>(
+    stream: &mut R,
+) -> Result<(u8, Vec<u8>), Box<dyn std::error::Error>> {
+    let mut head = [0u8; 2];
+    stream.read_exact(&mut head)?;
+    let opcode = head[0] & 0x0f;
+    let len_tag = head[1] & 0x7f;
+    let len = match len_tag {
+        126 => {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext)?;
+            usize::from(u16::from_be_bytes(ext))
+        }
+        127 => {
+            let mut ext = [0u8; 8];
+            stream.read_exact(&mut ext)?;
+            u64::from_be_bytes(ext) as usize
+        }
+        short => usize::from(short),
+    };
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload)?;
+    Ok((opcode, payload))
+}
+
+#[test]
+fn real_loopback_http11_keepalive_chunked_streaming_sse_ws_and_limits()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = temp_dir("loopback")?;
+    let main_mo = dir.join("main.mo");
+    let source = r##"module Main
+use HttpServer
+
+fn ignore_res[T, E](res: Result(T, E)) : Unit
+  case res
+    Ok(_): Unit
+    Error(_): Unit
+  end
+end
+
+fn main(console: Console, http: HttpServer, procs: Processes)
+  restricted = http.allow_bind("127.0.0.1", 0)
+  case HttpServer.listen(restricted, HttpServer.config("0.0.0.0", 9999))
+    Error(HttpServer.BindDenied(host: _, port: _)): Unit
+    else: stop "expected BindDenied"
+  end
+
+  (done_pid, done_box) = Processes.open_mailbox[Unit](procs, 1) or stop "open"
+  cfg = HttpServer.with_max_body(HttpServer.config("127.0.0.1", 0), 64)
+  (port, srv) = HttpServer.start(restricted, procs, cfg, fn(ex)
+    while true
+      case HttpServer.request(ex)
+        Error(HttpServer.BodyTooLarge(limit: lim)):
+          ignore_res(HttpServer.respond(ex, HttpServer.text(413, "limit=#{lim}")))
+          return Unit
+        Error(_): return Unit
+        Ok(req):
+          case req.path
+            "/echo":
+              q = HttpServer.query_param(req, "name") or "none"
+              body_s = HttpServer.body_text(req) or ""
+              ignore_res(HttpServer.respond(ex, HttpServer.text(200, "#{req.method}|#{q}|#{body_s}")))
+            "/upload-stream":
+              case ex.body_reader
+                Error(_): return Unit
+                Ok(reader):
+                  case HttpServer.read_all_chunks(reader, 5.seconds)
+                    Error(_): return Unit
+                    Ok(raw):
+                      s = raw.decode_utf8 or ""
+                      ignore_res(HttpServer.respond(ex, HttpServer.text(200, "streamed:#{s}")))
+                  end
+              end
+            "/chunked-out":
+              case ex.start_stream(200, [("content-type", "text/plain")])
+                Error(_): return Unit
+                Ok(writer):
+                  ignore_res(writer.write_chunk("part1-".bytes))
+                  ignore_res(writer.write_chunk("part2".bytes))
+                  ignore_res(writer.finish)
+              end
+            "/sse":
+              case ex.start_sse([])
+                Error(_): return Unit
+                Ok(sse):
+                  ignore_res(HttpServer.send(sse, HttpServer.SseEvent(
+                    event: Some("tick\r\nbad"),
+                    id: Some("7"),
+                    data: "a\nb"
+                  )))
+                  ignore_res(sse.ping)
+                  sse.close
+                  return Unit
+              end
+            "/ws":
+              case ex.upgrade_ws
+                Error(_): return Unit
+                Ok(ws):
+                  while true
+                    case ws.receive(5.seconds)
+                      Ok(HttpServer.WsText(t)):
+                        ignore_res(ws.send_text("ws:#{t}"))
+                      Ok(HttpServer.WsBytes(b)):
+                        ignore_res(ws.send_bytes(b))
+                      Ok(HttpServer.WsClosed(code: _, reason: _)):
+                        return Unit
+                      Error(_):
+                        return Unit
+                    end
+                  end
+              end
+            "/bad-header":
+              case HttpServer.respond(ex, HttpServer.response(200, [("x-bad", "a\r\nb")], "".bytes))
+                Error(HttpServer.ProtocolError(reason: _)):
+                  ignore_res(HttpServer.respond(ex, HttpServer.text(500, "rejected-header")))
+                else: Unit
+              end
+            "/quit":
+              ignore_res(HttpServer.respond(ex, HttpServer.text(200, "bye")))
+              ignore_res(done_pid.send(Unit))
+              return Unit
+            else:
+              ignore_res(HttpServer.respond(ex, HttpServer.text(404, "not-found")))
+          end
+      end
+    end
+  end) or stop "start failed"
+
+  console.print("PORT=#{port}")
+  console.flush
+  ignore_res(done_box.receive(10.seconds))
+  done_box.close
+  if not HttpServer.shutdown(procs, srv, 5.seconds)
+    stop "shutdown failed"
+  end
+end
+"##;
+    std::fs::write(&main_mo, source)?;
+
+    let mut child = Command::new(mo_bin())
+        .args(["run", main_mo.to_str().ok_or("utf8 path")?])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let mut child_stdout = BufReader::new(child.stdout.take().ok_or("stdout")?);
+    let port = wait_for_port(&mut child, &mut child_stdout)?;
+
+    {
+        let mut sock = TcpStream::connect(("127.0.0.1", port))?;
+        sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+        sock.set_write_timeout(Some(Duration::from_secs(5)))?;
+        sock.write_all(
+            b"POST /echo?name=hello%20mo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\nfirst",
+        )?;
+        let (st1, hdrs1, body1) = read_http_response(&mut sock)?;
+        assert_eq!(st1, 200);
+        assert_eq!(String::from_utf8(body1)?, "POST|hello mo|first");
+        assert!(
+            hdrs1
+                .iter()
+                .any(|(k, v)| k == "connection" && v == "keep-alive")
+        );
+
+        sock.write_all(
+            b"POST /echo?name=two HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n",
+        )?;
+        let (st2, _, body2) = read_http_response(&mut sock)?;
+        assert_eq!(st2, 200);
+        assert_eq!(String::from_utf8(body2)?, "POST|two|abcde");
+
+        sock.write_all(b"GET /chunked-out HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?;
+        let (st3, hdrs3, body3) = read_http_response(&mut sock)?;
+        assert_eq!(st3, 200);
+        assert!(
+            hdrs3
+                .iter()
+                .any(|(k, v)| k == "transfer-encoding" && v == "chunked")
+        );
+        assert_eq!(String::from_utf8(body3)?, "part1-part2");
+
+        sock.write_all(
+            b"POST /upload-stream HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 7\r\nConnection: close\r\n\r\npayload",
+        )?;
+        let (st4, _, body4) = read_http_response(&mut sock)?;
+        assert_eq!(st4, 200);
+        assert_eq!(String::from_utf8(body4)?, "streamed:payload");
+    }
+
+    {
+        let mut sock = TcpStream::connect(("127.0.0.1", port))?;
+        sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+        sock.write_all(b"GET /sse HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")?;
+        let (st, hdrs, body) = read_http_response(&mut sock)?;
+        assert_eq!(st, 200);
+        assert!(
+            hdrs.iter()
+                .any(|(k, v)| k == "content-type" && v == "text/event-stream")
+        );
+        assert_eq!(
+            String::from_utf8(body)?,
+            "event: tickbad\nid: 7\ndata: a\ndata: b\n\n: ping\n\n"
+        );
+    }
+
+    {
+        let mut sock = TcpStream::connect(("127.0.0.1", port))?;
+        sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+        sock.write_all(
+            b"GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        )?;
+        let mut head = Vec::new();
+        let mut b = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            sock.read_exact(&mut b)?;
+            head.push(b[0]);
+        }
+        let head_str = String::from_utf8(head)?;
+        assert!(head_str.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
+        assert!(head_str.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+
+        sock.write_all(&masked_ws_frame(0x9, b"hb"))?;
+        let (pong_op, pong_payload) = read_server_ws_frame(&mut sock)?;
+        assert_eq!(pong_op, 0xA);
+        assert_eq!(pong_payload, b"hb");
+
+        sock.write_all(&masked_ws_frame(0x1, b"hello"))?;
+        let (t_op, t_payload) = read_server_ws_frame(&mut sock)?;
+        assert_eq!(t_op, 0x1);
+        assert_eq!(String::from_utf8(t_payload)?, "ws:hello");
+
+        sock.write_all(&masked_ws_frame(0x2, &[1, 2, 3, 4]))?;
+        let (b_op, b_payload) = read_server_ws_frame(&mut sock)?;
+        assert_eq!(b_op, 0x2);
+        assert_eq!(b_payload, vec![1, 2, 3, 4]);
+
+        let mut close_payload = 1000u16.to_be_bytes().to_vec();
+        close_payload.extend_from_slice(b"done");
+        sock.write_all(&masked_ws_frame(0x8, &close_payload))?;
+        let (c_op, _) = read_server_ws_frame(&mut sock)?;
+        assert_eq!(c_op, 0x8);
+    }
+
+    {
+        let mut sock = TcpStream::connect(("127.0.0.1", port))?;
+        sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let big = vec![b'x'; 100];
+        sock.write_all(
+            format!(
+                "POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n",
+                big.len()
+            )
+            .as_bytes(),
+        )?;
+        let _ = sock.write_all(&big);
+        let (st, _, body) = read_http_response(&mut sock)?;
+        assert_eq!(st, 413);
+        assert_eq!(String::from_utf8(body)?, "limit=64");
+    }
+
+    {
+        let mut sock = TcpStream::connect(("127.0.0.1", port))?;
+        sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+        sock.write_all(
+            b"GET /bad-header HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )?;
+        let (st, _, body) = read_http_response(&mut sock)?;
+        assert_eq!(st, 500);
+        assert_eq!(String::from_utf8(body)?, "rejected-header");
+    }
+
+    {
+        let mut sock = TcpStream::connect(("127.0.0.1", port))?;
+        sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+        sock.write_all(b"GET /quit HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?;
+        let (st, _, body) = read_http_response(&mut sock)?;
+        assert_eq!(st, 200);
+        assert_eq!(String::from_utf8(body)?, "bye");
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            assert!(status.success(), "server exited non-zero: {status}");
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            return Err("server did not shut down within 5s".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn real_loopback_tls_from_pem_bytes_serves_https() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = temp_dir("tls")?;
+    let cert =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])?;
+    let cert_pem = cert.cert.pem();
+    let key_pem = cert.signing_key.serialize_pem();
+    std::fs::write(dir.join("cert.pem"), &cert_pem)?;
+    std::fs::write(dir.join("key.pem"), &key_pem)?;
+
+    let main_mo = dir.join("main.mo");
+    let source = r##"module Main
+use HttpServer
+
+fn ignore_res[T, E](res: Result(T, E)) : Unit
+  case res
+    Ok(_): Unit
+    Error(_): Unit
+  end
+end
+
+fn main(console: Console, files: ReadFiles, http: HttpServer, procs: Processes)
+  cert = files.read_bytes("cert.pem") or stop "cert"
+  key = files.read_bytes("key.pem") or stop "key"
+  (done_pid, done_box) = Processes.open_mailbox[Unit](procs, 1) or stop "open"
+  cfg = HttpServer.with_tls(HttpServer.config("127.0.0.1", 0), cert, key)
+  (port, srv) = HttpServer.start(http, procs, cfg, fn(ex)
+    case HttpServer.request(ex)
+      Error(_): Unit
+      Ok(req):
+        ignore_res(HttpServer.respond(ex, HttpServer.text(200, "tls:#{req.path}")))
+        ignore_res(done_pid.send(Unit))
+    end
+  end) or stop "tls start failed"
+  console.print("PORT=#{port}")
+  console.flush
+  ignore_res(done_box.receive(10.seconds))
+  done_box.close
+  if not HttpServer.shutdown(procs, srv, 5.seconds)
+    stop "tls shutdown failed"
+  end
+end
+"##;
+    std::fs::write(&main_mo, source)?;
+
+    let mut child = Command::new(mo_bin())
+        .current_dir(&dir)
+        .args(["run", "main.mo"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let mut child_stdout = BufReader::new(child.stdout.take().ok_or("stdout")?);
+    let port = wait_for_port(&mut child, &mut child_stdout)?;
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let client_cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
+        .with_no_client_auth();
+
+    let server_name = ServerName::try_from("localhost".to_string())?;
+    let conn = ClientConnection::new(Arc::new(client_cfg), server_name)?;
+    let sock = TcpStream::connect(("127.0.0.1", port))?;
+    sock.set_read_timeout(Some(Duration::from_secs(5)))?;
+    sock.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let mut tls = StreamOwned::new(conn, sock);
+    tls.write_all(b"GET /secure-ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+    tls.flush()?;
+
+    let (st, _, body) = read_http_response(&mut tls)?;
+    assert_eq!(st, 200);
+    assert_eq!(String::from_utf8(body)?, "tls:/secure-ping");
+
+    let status = child.wait()?;
+    assert!(status.success(), "tls server exited non-zero: {status}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}

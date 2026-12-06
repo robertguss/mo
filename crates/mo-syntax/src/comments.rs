@@ -63,9 +63,6 @@ const fn is_block_scope(kind: SyntaxKind) -> bool {
             | SyntaxKind::Ability
             | SyntaxKind::Test
             | SyntaxKind::Actor
-            | SyntaxKind::Api
-            | SyntaxKind::ApiScope
-            | SyntaxKind::ApiMcp
             | SyntaxKind::If
             | SyntaxKind::Else
             | SyntaxKind::Case
@@ -114,6 +111,18 @@ fn find_owner(
     if is_block_scope(n.kind) {
         enclosing = nid;
         *end = n.span.end;
+    }
+    if n.kind == SyntaxKind::Fn {
+        for idx in [1usize, 6usize] {
+            if let Some(seq_id) = n.children.get(idx).copied().flatten() {
+                let seq = tree.node(seq_id);
+                if seq.span.start <= offset && offset <= seq.span.end {
+                    enclosing = seq_id;
+                    *end = seq.span.end;
+                    break;
+                }
+            }
+        }
     }
     if n.kind == SyntaxKind::If
         && let Some(parts_id) = n.children.get(2).copied().flatten()
@@ -228,7 +237,7 @@ fn bracket_items(tree: &SyntaxTree, nid: NodeId, next: TokenKind) -> Option<Item
             closer = TokenKind::RBrack;
             n.children.last().copied().flatten()
         }
-        SyntaxKind::CaseDecl | SyntaxKind::ApiStatus => {
+        SyntaxKind::CaseDecl => {
             let cand = n.children.get(1).copied().flatten()?;
             if tree.node(cand).kind != SyntaxKind::Sequence {
                 return None;
@@ -252,19 +261,6 @@ fn bracket_items(tree: &SyntaxTree, nid: NodeId, next: TokenKind) -> Option<Item
         | SyntaxKind::ServiceEvery
         | SyntaxKind::Actor
         | SyntaxKind::ActorCalls
-        | SyntaxKind::Api
-        | SyntaxKind::ApiPort
-        | SyntaxKind::ApiCors
-        | SyntaxKind::ApiSqlite
-        | SyntaxKind::ApiActor
-        | SyntaxKind::ApiAuth
-        | SyntaxKind::ApiRoute
-        | SyntaxKind::ApiStatic
-        | SyntaxKind::ApiJob
-        | SyntaxKind::ApiWrap
-        | SyntaxKind::ApiScope
-        | SyntaxKind::ApiMcp
-        | SyntaxKind::ApiMcpTool
         | SyntaxKind::Promise
         | SyntaxKind::Anchor
         | SyntaxKind::Examples
@@ -610,8 +606,6 @@ fn blank_trivia(source: &SourceFile, tree: &mut SyntaxTree, root: NodeId) {
             SyntaxKind::Test
             | SyntaxKind::Ability
             | SyntaxKind::Actor
-            | SyntaxKind::ApiScope
-            | SyntaxKind::ApiMcp
             | SyntaxKind::While
             | SyntaxKind::If
             | SyntaxKind::IfPart
@@ -623,7 +617,7 @@ fn blank_trivia(source: &SourceFile, tree: &mut SyntaxTree, root: NodeId) {
                     statement_blanks(source, tree, body_id, None);
                 }
             }
-            SyntaxKind::Else | SyntaxKind::ElseArm | SyntaxKind::Examples | SyntaxKind::Api => {
+            SyntaxKind::Else | SyntaxKind::ElseArm | SyntaxKind::Examples => {
                 if let Some(body_id) = child(tree, 0)
                     && tree.node(body_id).kind == SyntaxKind::Sequence
                 {
@@ -643,17 +637,6 @@ fn blank_trivia(source: &SourceFile, tree: &mut SyntaxTree, root: NodeId) {
             | SyntaxKind::ServiceState
             | SyntaxKind::ServiceEvery
             | SyntaxKind::ActorCalls
-            | SyntaxKind::ApiPort
-            | SyntaxKind::ApiCors
-            | SyntaxKind::ApiSqlite
-            | SyntaxKind::ApiActor
-            | SyntaxKind::ApiAuth
-            | SyntaxKind::ApiRoute
-            | SyntaxKind::ApiStatic
-            | SyntaxKind::ApiJob
-            | SyntaxKind::ApiWrap
-            | SyntaxKind::ApiMcpTool
-            | SyntaxKind::ApiStatus
             | SyntaxKind::Anchor
             | SyntaxKind::Type
             | SyntaxKind::Sequence

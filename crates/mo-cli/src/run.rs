@@ -559,23 +559,7 @@ pub(crate) fn run_bytecode_wire(
     };
 
     let Some(main_fn) = main_fn else {
-        if let Some(m0) = bc_file.modules.first() {
-            let mod0 = bc_file.string(m0.name);
-            let want_wire = format!("{mod0}.%api.wire");
-            let has_api = bc_file.functions.iter().any(|f| {
-                f.module == 0
-                    && f.kind == FunctionKind::Function
-                    && bc_file.string(f.name) == want_wire
-            });
-            if has_api {
-                bytecode_error(
-                    diags,
-                    ErrorCode::ToolServiceUnavailable,
-                    "mo run does not start api servers; use mo serve",
-                    None,
-                );
-                return 1;
-            }
+        if !bc_file.modules.is_empty() {
             let has_durable = bc_file
                 .services
                 .iter()

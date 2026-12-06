@@ -1176,17 +1176,24 @@ theorem folderEntries_safe : ValTy P (folderEntries dir files folders) (.list .e
   · (repeat' split) <;> exact ValTy.con (fs := []) rfl rfl ValsTy.nil
   · exact ValsTy.nil
 
+theorem toIoOp_of_toModeled {op : IoOp} {m : ModeledIoOp} (h : op.toModeled = some m) :
+    op = m.toIoOp := by
+  cases op <;> simp only [IoOp.toModeled] at h <;> cases h <;> rfl
+
 theorem hostIoOp_safe (op : IoOp) : ∀ vs w, ValsTy P vs op.sig.1 →
     OutcomeOk P [] op.sig.2 (evalHostIoOp op vs w) := by
-  cases h : op.unmodeled? with
-  | some msg =>
+  cases h : op.toModeled with
+  | none =>
     intro vs w _
     simp only [evalHostIoOp, h, outside]
     exact True.intro
-  | none =>
+  | some m =>
+    have hm := toIoOp_of_toModeled h
+    subst hm
     simp only [evalHostIoOp, h]
-    cases op <;> simp only [IoOp.unmodeled?] at h <;> try cases h
+    cases m
     all_goals
+      dsimp only [ModeledIoOp.toIoOp]
       invert_args <;>
       simp only [evalModeledHostIoOp, newFake, capRoot, filesKind, ↓reduceIte] <;>
       (repeat' split) <;>

@@ -551,19 +551,27 @@ end
 }
 
 #[test]
-fn io_pool_16mib_file_read_and_api_processes_injection() -> Result<(), Box<dyn Error>> {
+fn io_pool_16mib_file_read_and_web_processes_injection() -> Result<(), Box<dyn Error>> {
     let src = r#"module Main
-use Api
+use HttpServer
 use Process
 use Task
+use Web
 
-api
-  get "/pair" pair_handler
+struct App
+  processes: Processes
 end
 
 fn pair_handler(processes: Processes) : Map(Text, Int)
   (a, b) = Task.both(processes, fn() 20 end, fn() 22 end)
   {"sum": a + b}
+end
+
+fn build_router() : Web.Router(App)
+  Web.new[App]().get(
+    "/pair",
+    fn(app, _wctx) HttpServer.json_status(200, pair_handler(app.processes)) end
+  )
 end
 
 fn main(processes: Processes, files: Files, console: Console) : Int
@@ -580,10 +588,11 @@ fn main(processes: Processes, files: Files, console: Console) : Int
   0
 end
 
-test "api route injects simulated Processes via ApiTest"
-  res = ApiTest.send(Main, Api.get("/pair"))
+test "web route runs simulated Processes via Web.handle"
+  router = build_router()
+  res = Web.handle(router, App(processes: Processes.simulated(7)), HttpServer.get("/pair"))
   assert res.status == 200
-  assert res.text.contains?("42")
+  assert (res.body_text or "").contains?("42")
 end
 "#;
     let (dir, path) = temp_program("16mib-api", src)?;

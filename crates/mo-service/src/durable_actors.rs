@@ -140,8 +140,9 @@ pub struct DurableActorStartConfig {
     pub module_name: String,
     pub upgrade_actor_selector: Option<String>,
     pub descriptor: u32,
-    pub(crate) api_call_abi: ActorCallAbi,
+    pub(crate) actor_call_abi: ActorCallAbi,
     pub authorities: Vec<String>,
+    pub admin_listener: Option<Listener>,
     pub upgrade_sync: Option<Arc<dyn UpgradeSync>>,
     pub on_stop_wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
@@ -154,7 +155,7 @@ pub struct DurableActorHost {
     db_path: PathBuf,
     tx: Mutex<Option<mpsc::Sender<DurableActorMsg>>>,
     primary_wake: ListenerInjectHandle,
-    admin_inject: ListenerInjectHandle,
+    admin_inject: Option<ListenerInjectHandle>,
     call_count: Arc<AtomicU64>,
     stopped: Arc<AtomicBool>,
     exit_code: Arc<AtomicI32>,
@@ -177,15 +178,18 @@ impl DurableActorHost {
                 return Err(1);
             }
         };
-        let (admin_listener, admin_inject) = match Listener::open_headless_with_wake(true) {
-            Ok(v) => v,
-            Err(e) => {
-                let _ = writeln!(
-                    errors,
-                    "mo serve: could not create actor admin bridge listener: {e}"
-                );
-                return Err(1);
-            }
+        let (admin_listener, admin_inject) = match cfg.admin_listener {
+            Some(l) => (Some(l), None),
+            None => match Listener::open_headless_with_wake(true) {
+                Ok((l, inj)) => (Some(l), Some(inj)),
+                Err(e) => {
+                    let _ = writeln!(
+                        errors,
+                        "mo serve: could not create actor admin bridge listener: {e}"
+                    );
+                    return Err(1);
+                }
+            },
         };
 
         let (tx, rx) = mpsc::channel::<DurableActorMsg>();
@@ -218,8 +222,8 @@ impl DurableActorHost {
                     &cfg.bundle_spec.as_input(),
                     &mut |image, _, errors| {
                         let actual = actor_call_abi(image.image.file(), image.service);
-                        if actual.as_ref() != Some(&cfg.api_call_abi) {
-                            let _ = writeln!(errors, "mo serve: actor {thread_actor_name} has a different call interface from the API generation");
+                        if actual.as_ref() != Some(&cfg.actor_call_abi) {
+                            let _ = writeln!(errors, "mo serve: actor {thread_actor_name} has a different call interface from the running program");
                             return Err(1);
                         }
                         Ok(())
@@ -233,14 +237,14 @@ impl DurableActorHost {
                         return;
                     }
                 };
-                let admin_cfg = AdminConfig {
-                    listener: admin_listener,
+                let admin_cfg = admin_listener.map(|listener| AdminConfig {
+                    listener,
                     executable: cfg.bundle_spec.executable,
                     library: cfg.bundle_spec.library,
                     children: opened.children,
                     actor: cfg.upgrade_actor_selector,
                     upgrade_sync: cfg.upgrade_sync,
-                };
+                });
                 let event_sink = Box::new(|ev: &ServiceEvent| match ev {
                     ServiceEvent::FailureCaptured {
                         id,
@@ -268,7 +272,7 @@ impl DurableActorHost {
                     opened.service_loop,
                     primary_listener,
                     cfg.authorities,
-                    Some(admin_cfg),
+                    admin_cfg,
                     event_sink,
                 ) {
                     Ok(s) => s,
@@ -463,16 +467,19 @@ impl DurableActorHost {
         }
     }
 
-    pub fn forward_mcp_http(&self, req_wire: &[u8]) -> Result<UnixStream, String> {
+    pub fn forward_admin_http(&self, req_wire: &[u8]) -> Result<UnixStream, String> {
         if self.stopped.load(Ordering::Relaxed) {
             return Err("durable actor has stopped".to_string());
         }
+        let Some(ref inj) = self.admin_inject else {
+            return Err("durable actor has no headless admin bridge".to_string());
+        };
         let (server_end, mut client_end) =
             UnixStream::pair().map_err(|e| format!("bridge socketpair failed: {e}"))?;
         let _ =
             client_end.set_read_timeout(Some(Duration::from_micros(MO_LIMIT_UPGRADE_COMMIT_US)));
         let _ = client_end.set_write_timeout(Some(Duration::from_secs(10)));
-        self.admin_inject.inject(server_end);
+        inj.inject(server_end);
         client_end
             .write_all(req_wire)
             .map_err(|e| format!("bridge write failed: {e}"))?;

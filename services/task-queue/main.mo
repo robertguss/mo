@@ -4,8 +4,11 @@
 ## saved data of a running queue.
 module Main
 expose TaskQueue, JobFilter(..), Page(..), PageError(..), Stats(..), SubmitError(..), TaskError(..)
-use Api
+use HttpServer
 use JobQueue{Queue, Job}
+use Json
+use Mcp
+use Web
 
 max_payload_bytes = 2048
 max_jobs = 5000
@@ -101,30 +104,92 @@ durable actor TaskQueue
   end
 end
 
-fn require_bearer(req: Api.Request, next: fn(Api.Request) : Api.Response, env: Env) : Api.Response
-  expected = env.get("QUEUE_TOKEN") or ""
-  if expected.empty? or req.bearer_token != Some(expected)
-    return Api.response(
+struct App
+  queue: TaskQueue
+  env: Env
+end
+
+struct SubmitArgs
+  payload: Text
+end
+
+struct JobLeaseArgs
+  id: Int
+  attempt: Int
+end
+
+struct ListArgs
+  filter: JobFilter
+  after: Int
+  limit: Int
+end
+
+fn require_bearer(app: App, wctx: Web.Context, next: fn(App, Web.Context) : HttpServer.Response) : HttpServer
+  .Response
+  expected = app.env.get("QUEUE_TOKEN") or ""
+  if expected.empty? or wctx.request.bearer_token != Some(expected)
+    return HttpServer.response(
       401,
       [("Content-Type", "application/json")],
       "{\"error\":\"unauthorized\"}".bytes
     )
   end
-  next(req)
+  next(app, wctx)
 end
 
-api
-  port 8080
-  actor queue: TaskQueue
-  wrap require_bearer
-  mcp "/mcp"
-    TaskQueue.submit
-    TaskQueue.lease
-    TaskQueue.heartbeat
-    TaskQueue.acknowledge
-    TaskQueue.fail
-    TaskQueue.list
-    TaskQueue.stats
+fn build_mcp_server() : Mcp.Server(App)
+  Mcp.server[App]("task-queue", "0.1.0").tool[App, SubmitArgs, Int, SubmitError](
+    "submit",
+    "Add a task and return its id",
+    fn(app, args) app.queue.submit(args.payload) end
+  ).tool_no_args[App, Json.Json, TaskError](
+    "lease",
+    "Lease the oldest ready task for 30 minutes",
+    fn(app)
+      case app.queue.lease
+        Ok(Some(job)): Ok(Json.Object({"value": job.to_json}))
+        Ok(None): Ok(Json.Object({"value": Json.Null}))
+        Error(e): Error(e)
+      end
+    end
+  ).tool[App, JobLeaseArgs, Unit, TaskError](
+    "heartbeat",
+    "Renew a leased task for 30 minutes",
+    fn(app, args) app.queue.heartbeat(args.id, args.attempt) end
+  ).tool[App, JobLeaseArgs, Unit, TaskError](
+    "acknowledge",
+    "Mark a leased task Done",
+    fn(app, args) app.queue.acknowledge(args.id, args.attempt) end
+  ).tool[App, JobLeaseArgs, Unit, TaskError](
+    "fail",
+    "Return a leased task to Ready or Dead on its third attempt",
+    fn(app, args) app.queue.fail(args.id, args.attempt) end
+  ).tool[App, ListArgs, Page, PageError](
+    "list",
+    "List jobs in id order with payloads",
+    fn(app, args) app.queue.list(args.filter, args.after, args.limit) end
+  ).tool_no_args[App, Stats, Text](
+    "stats",
+    "Count jobs in each state",
+    fn(app) Ok(app.queue.stats) end
+  )
+end
+
+fn build_router() : Web.Router(App)
+  Web.new[App]().wrap(require_bearer).post("/mcp", Mcp.http_handler(build_mcp_server()))
+end
+
+fn main(http: HttpServer, procs: Processes, env: Env, queue: TaskQueue)
+  host = env.get("MO_BIND") or "127.0.0.1"
+  port = (env.get("MO_PORT") or "8080").to_int or 8080
+  cfg = HttpServer.with_max_body(HttpServer.config(host, port), 10485760)
+  listener = case HttpServer.listen(http, cfg)
+    Ok(l): l
+    Error(e): stop "could not listen: #{e}"
+  end
+  case Web.serve(build_router(), App(queue: queue, env: env), listener, procs)
+    Ok(_): Unit
+    Error(e): stop "server error: #{e}"
   end
 end
 

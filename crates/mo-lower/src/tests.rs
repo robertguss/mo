@@ -309,6 +309,26 @@ end
     assert!(core.contains(".%to_json("));
     assert!(core.contains(".%from_json("));
     assert!(core.contains(".%json_schema("));
+
+    let pid_generic_src = r#"module Main
+enum Cmd(T)
+  Send(T)
+end
+struct Holder
+  target: Option(Pid(Cmd(Text)))
+end
+fn main() : Int
+  h = Holder(target: None)
+  if h.target is None: 0 else: 1
+end
+"#;
+    let (core2, diags2) = check_and_lower(pid_generic_src, true, false);
+    assert!(!diags2.has_any(), "unexpected diags: {:?}", diags2.items());
+    let core2 = core2.expect("core text");
+    assert!(
+        core2.contains(r#"(DataDecl "Main.Cmd(Text)" ((Ctor "Send""#),
+        "expected lowered Cmd(Text) constructors in Core: {core2}"
+    );
 }
 
 #[test]
