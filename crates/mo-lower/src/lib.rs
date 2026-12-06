@@ -545,10 +545,12 @@ fn run_lowering(
 
     lower_constant_prefixes(&mut p)?;
 
-    let data_count = p.data_instances.len();
-    for i in 0..data_count {
-        lower_data(&mut p, i)?;
+    let mut data_idx = 0;
+    while data_idx < p.data_instances.len() {
+        lower_data(&mut p, data_idx)?;
+        data_idx += 1;
     }
+    let data_count = p.data_instances.len();
 
     let mut data_decls = Vec::with_capacity(data_count);
     let mut shapes: Vec<ServiceShape> = if !service_data.items.is_empty() {

@@ -34,7 +34,7 @@ use crate::packages::{
 };
 use crate::types::{capability_allowed, is_capability_name};
 
-pub const ON_USE_LIBRARY_MODULES: [&str; 27] = [
+pub const ON_USE_LIBRARY_MODULES: [&str; 29] = [
     "Api",
     "BTreeMap",
     "Base64",
@@ -47,6 +47,7 @@ pub const ON_USE_LIBRARY_MODULES: [&str; 27] = [
     "Http",
     "HttpServer",
     "Json",
+    "Mcp",
     "Ndjson",
     "Network",
     "Path",
@@ -61,6 +62,7 @@ pub const ON_USE_LIBRARY_MODULES: [&str; 27] = [
     "Unicode16",
     "Url",
     "Uuid",
+    "Web",
     "Websocket",
 ];
 

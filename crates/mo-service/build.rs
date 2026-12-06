@@ -10,7 +10,7 @@ const PROTOCOL_SOURCES: &[&str] = &[
     "runtime/http-authority.mo",
     "runtime/http-policy.mo",
     "runtime/http-body.mo",
-    "runtime/mcp.mo",
+    "runtime/mcp-proto.mo",
     "runtime/mcp-number.mo",
     "runtime/mcp-type.mo",
     "runtime/mcp-schema.mo",

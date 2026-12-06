@@ -17,18 +17,38 @@ serve,
 start,
 shutdown,
 read_all_chunks,
+make_request,
+get,
+post,
+put,
+patch,
+delete,
+with_bearer,
+with_query,
+with_json,
+with_text,
+with_bytes,
+bearer_token,
+percent_decode,
+parse_query_string,
 response,
 text,
 bytes,
 html,
 json_status,
+encoded_json_response,
 redirect,
+redirect_see_other,
 no_content,
+sse_response,
 with_header,
+add_header,
 header,
 headers_named,
 query_param,
-body_text
+body_text,
+body_json,
+ok?
 use Json
 use Process
 
@@ -236,6 +256,194 @@ fn read_all_chunks(reader: HttpServer.BodyReader, timeout: Duration) : Result(
   Ok(Bytes.join(parts))
 end
 
+fn hex_nibble(b: Int) : Option(Int)
+  if b >= 48 and b <= 57
+    Some(b - 48)
+  else if b >= 65 and b <= 70
+    Some(b - 55)
+  else if b >= 97 and b <= 102
+    Some(b - 87)
+  else
+    None
+  end
+end
+
+fn percent_decode(raw: Text, plus_space?: Bool) : Option(Text)
+  src = raw.bytes
+  n = src.size
+  var decoded = []
+  var i = 0
+  while i < n
+    b = (try src.get(i)).to_int
+    if b == 37
+      return None if i + 2 >= n
+      hi = try hex_nibble((try src.get(i + 1)).to_int)
+      lo = try hex_nibble((try src.get(i + 2)).to_int)
+      decoded = decoded.append(hi * 16 + lo)
+      i += 3
+    else if plus_space? and b == 43
+      decoded = decoded.append(32)
+      i += 1
+    else
+      decoded = decoded.append(b)
+      i += 1
+    end
+  end
+  m = decoded.size
+  var chars = []
+  var at = 0
+  while at < m
+    b0 = try decoded.get(at)
+    if b0 < 128
+      chars = chars.append(try b0.to_char)
+      at += 1
+    else if b0 >= 194 and b0 <= 223
+      return None if at + 1 >= m
+      b1 = try decoded.get(at + 1)
+      return None if b1 < 128 or b1 > 191
+      cp = (b0 - 192) * 64 + (b1 - 128)
+      chars = chars.append(try cp.to_char)
+      at += 2
+    else if b0 >= 224 and b0 <= 239
+      return None if at + 2 >= m
+      b1 = try decoded.get(at + 1)
+      b2 = try decoded.get(at + 2)
+      return None if b1 < 128 or b1 > 191 or b2 < 128 or b2 > 191
+      cp = (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128)
+      return None if cp < 2048
+      chars = chars.append(try cp.to_char)
+      at += 3
+    else if b0 >= 240 and b0 <= 244
+      return None if at + 3 >= m
+      b1 = try decoded.get(at + 1)
+      b2 = try decoded.get(at + 2)
+      b3 = try decoded.get(at + 3)
+      return None if b1 < 128 or b1 > 191 or b2 < 128 or b2 > 191 or b3 < 128 or b3 > 191
+      cp = (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128)
+      return None if cp < 65536
+      chars = chars.append(try cp.to_char)
+      at += 4
+    else
+      return None
+    end
+  end
+  Some(Text.from_chars(chars))
+end
+
+fn parse_query_string(raw: Text) : List((Text, Text))
+  return [] if raw.empty?
+  var out = []
+  for part in raw.split("&")
+    continue if part.empty?
+    pieces = part.split("=")
+    k_raw = pieces.first or ""
+    v_raw = if pieces.size > 1: pieces.drop(1).join("=") else: ""
+    k = percent_decode(k_raw, true) or k_raw
+    v = percent_decode(v_raw, true) or v_raw
+    out = out.append((k, v))
+  end
+  out
+end
+
+fn split_target(target: Text) : (Text, List((Text, Text)))
+  parts = target.split("?")
+  raw_path = parts.first or "/"
+  norm_path = if raw_path.starts_with?("/"): raw_path else: "/#{raw_path}"
+  q = if parts.size > 1: parse_query_string(parts.drop(1).join("?")) else: []
+  (norm_path, q)
+end
+
+fn make_request(method: Text, target: Text) : Request
+  (p, q) = split_target(target)
+  Request(
+    method: method.ascii_uppercase,
+    path: p,
+    query: q,
+    headers: [],
+    body: "".bytes,
+    peer: "127.0.0.1:0"
+  )
+end
+
+fn get(target: Text) : Request
+  make_request("GET", target)
+end
+
+fn post(target: Text) : Request
+  make_request("POST", target)
+end
+
+fn put(target: Text) : Request
+  make_request("PUT", target)
+end
+
+fn patch(target: Text) : Request
+  make_request("PATCH", target)
+end
+
+fn delete(target: Text) : Request
+  make_request("DELETE", target)
+end
+
+fn replace_ci_header(headers: List((Text, Text)), name: Text, value: Text) : List((Text, Text))
+  lowered = name.ascii_lowercase
+  headers.filter(fn(h) h.0.ascii_lowercase != lowered end).append((name, value))
+end
+
+fn with_header(req: Request, name: Text, value: Text) : Request
+  var changed = req
+  changed.headers = replace_ci_header(req.headers, name, value)
+  changed
+end
+
+fn add_header(req: Request, name: Text, value: Text) : Request
+  var changed = req
+  changed.headers = req.headers.append((name, value))
+  changed
+end
+
+fn with_bearer(req: Request, token: Text) : Request
+  with_header(req, "Authorization", "Bearer #{token}")
+end
+
+fn with_query(req: Request, name: Text, value: Text) : Request
+  var changed = req
+  changed.query = req.query.append((name, value))
+  changed
+end
+
+fn with_bytes(req: Request, body: Bytes, content_type: Text) : Request
+  var changed = req
+  changed.headers = replace_ci_header(req.headers, "Content-Type", content_type)
+  changed.body = body
+  changed
+end
+
+fn with_text(req: Request, body: Text) : Request
+  with_bytes(req, body.bytes, "text/plain; charset=utf-8")
+end
+
+fn with_json[T](req: Request, value: T) : Request where T: Json
+  with_bytes(req, Json.encode(value).bytes, "application/json")
+end
+
+fn bearer_token(req: Request) : Option(Text)
+  raw = (try header(req, "Authorization")).trim
+  return None if raw.byte_count < 8
+  case raw.drop_prefix("Bearer ")
+    Some(tok):
+      trimmed = tok.trim
+      if trimmed.empty?: None else: Some(trimmed)
+    None:
+      case raw.drop_prefix("bearer ")
+        Some(tok):
+          trimmed = tok.trim
+          if trimmed.empty?: None else: Some(trimmed)
+        None: None
+      end
+  end
+end
+
 fn response(status: Int, headers: List((Text, Text)), body: Bytes) : Response
   Response(status: status, headers: headers, body: body)
 end
@@ -260,6 +468,14 @@ fn bytes(status: Int, content_type: Text, body: Bytes) : Response
   Response(status: status, headers: [("content-type", content_type)], body: body)
 end
 
+fn encoded_json_response(status: Int, value: Json.Json) : Response
+  Response(
+    status: status,
+    headers: [("content-type", "application/json; charset=utf-8")],
+    body: value.to_text.bytes
+  )
+end
+
 fn json_status[T](status: Int, value: T) : Response where T: Json
   Response(
     status: status,
@@ -272,16 +488,64 @@ fn redirect(status: Int, location: Text) : Response
   Response(status: status, headers: [("location", location)], body: "".bytes)
 end
 
+fn redirect_see_other(location: Text) : Response
+  Response(status: 303, headers: [("location", location)], body: "".bytes)
+end
+
 fn no_content() : Response
   Response(status: 204, headers: [], body: "".bytes)
 end
 
+fn sanitize_sse_line(raw: Text) : Text
+  raw.replace("\r", "").replace("\n", "")
+end
+
+fn format_sse_event(ev: SseEvent) : Text
+  head_event = case ev.event
+    Some(name):
+      clean = sanitize_sse_line(name).trim
+      if clean.empty?: "" else: "event: #{clean}\n"
+    None: ""
+  end
+  head_id = case ev.id
+    Some(ident):
+      clean = sanitize_sse_line(ident).trim
+      if clean.empty?: "" else: "id: #{clean}\n"
+    None: ""
+  end
+  normalized = ev.data.replace("\r\n", "\n").replace("\r", "\n")
+  lines = normalized.split("\n")
+  body = if lines.empty?
+    "data: \n"
+  else
+    lines.map(fn(line) "data: #{line}\n" end).join("")
+  end
+  "#{head_event}#{head_id}#{body}\n"
+end
+
+fn sse_response(events: List(SseEvent)) : Response
+  payload = events.map(format_sse_event).join("")
+  Response(
+    status: 200,
+    headers: [("content-type", "text/event-stream; charset=utf-8"), ("cache-control", "no-cache")],
+    body: payload.bytes
+  )
+end
+
 fn with_header(resp: Response, name: Text, value: Text) : Response
   var changed = resp
-  lowered = name.ascii_lowercase
-  kept = resp.headers.filter(fn(h) h.0.ascii_lowercase != lowered end)
-  changed.headers = kept.append((name, value))
+  changed.headers = replace_ci_header(resp.headers, name, value)
   changed
+end
+
+fn add_header(resp: Response, name: Text, value: Text) : Response
+  var changed = resp
+  changed.headers = resp.headers.append((name, value))
+  changed
+end
+
+fn ok?(resp: Response) : Bool
+  200 <= resp.status and resp.status < 300
 end
 
 fn header(req: Request, name: Text) : Option(Text)
@@ -289,9 +553,19 @@ fn header(req: Request, name: Text) : Option(Text)
   req.headers.find(fn(h) h.0.ascii_lowercase == lowered end).map(fn(h) h.1 end)
 end
 
+fn header(resp: Response, name: Text) : Option(Text)
+  lowered = name.ascii_lowercase
+  resp.headers.find(fn(h) h.0.ascii_lowercase == lowered end).map(fn(h) h.1 end)
+end
+
 fn headers_named(req: Request, name: Text) : List(Text)
   lowered = name.ascii_lowercase
   req.headers.filter(fn(h) h.0.ascii_lowercase == lowered end).map(fn(h) h.1 end)
+end
+
+fn headers_named(resp: Response, name: Text) : List(Text)
+  lowered = name.ascii_lowercase
+  resp.headers.filter(fn(h) h.0.ascii_lowercase == lowered end).map(fn(h) h.1 end)
 end
 
 fn query_param(req: Request, name: Text) : Option(Text)
@@ -300,6 +574,17 @@ end
 
 fn body_text(req: Request) : Option(Text)
   req.body.decode_utf8
+end
+
+fn body_text(resp: Response) : Option(Text)
+  resp.body.decode_utf8
+end
+
+fn body_json[T](resp: Response) : Result(T, Json.JsonDecodeError) where T: Json
+  case resp.body.decode_utf8
+    None: Error(Json.NotUtf8)
+    Some(txt): Json.decode[T](txt)
+  end
 end
 
 test "HttpServer.fake serves requests, checks allow_bind, enforces max body and already responded"

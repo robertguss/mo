@@ -15,14 +15,14 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 ## Current Position
 
 - **Active Phase:** Phase 3 — Thin `HttpServer` Brick & Pure-Mo Web / Arvo
-- **Active Milestone:** `3.2` `Json.schema[T]()` & Pure-Mo Web / OpenAPI / Jobs / MCP Core `[GATE]`
-- **Next Required Action:** Implement Milestone `3.2` per the ratified Phase 3 Design Memo.
+- **Active Milestone:** `3.3` Delete `api ... end` Compiler DSL & `mo-service` Web Sprawl + One-Wave Migration `[GATE]`
+- **Next Required Action:** Implement Milestone `3.3` per the ratified Phase 3 Design Memo.
 
 | Phase | Focus | Progress | Status |
 | --- | --- | --- | --- |
 | **Phase 1** | Clean House (subtract dead weight, stale docs & comments) | 4 / 4 | Done |
 | **Phase 2** | BEAM Process Runtime & VOPR Simulator | 3 / 3 | Done |
-| **Phase 3** | Thin `HttpServer` Brick & Pure-Mo Web / Arvo | 1 / 3 | In Progress |
+| **Phase 3** | Thin `HttpServer` Brick & Pure-Mo Web / Arvo | 2 / 3 | In Progress |
 | **Phase 4** | Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain | 0 / 2 | Pending |
 | **Phase 5** | Deterministic Verification Suite (`pstack` in Mo) | 0 / 4 | Pending |
 | **Phase 6** | Performance, Hot Code Swap, Cranelift & Pressure Testing | 0 / 4 | Pending |
@@ -117,7 +117,7 @@ Phase 2 processes.
   - **Exit Gate:** Transport + `HttpServer.fake()` tests, `sh ci/library_map.sh`, and
     `bash ci/check.sh rust drivers` pass.
 
-- [ ] **3.2 `Json.schema[T]()` & Pure-Mo Web / OpenAPI / Jobs / MCP Core `[GATE]`**
+- [x] **3.2 `Json.schema[T]()` & Pure-Mo Web / OpenAPI / Jobs / MCP Core `[GATE]`**
   - **Build:** Compiler-derived `Json.schema[T]()` (JSON Schema / OpenAPI 3.1 from Mo structs and
     enums), pure-Mo router, middleware, exhaustive `case` error-to-status mapping, process-backed
     WebSocket/SSE hubs, background job workers, and MCP-over-HTTP handlers.

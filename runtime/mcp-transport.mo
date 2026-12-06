@@ -11,7 +11,7 @@ http_session,
 stream_head,
 list_changed
 use Json
-use Mcp
+use McpProto
 use McpRpc
 use McpType
 use McpViews
@@ -27,7 +27,7 @@ fn receive(
   text: Text,
   version: Option(Text),
   descriptor: McpType.Service,
-  catalog: Mcp.Catalog,
+  catalog: McpProto.Catalog,
   server_version: Text,
   admin: Bool
 ) : Action
@@ -71,7 +71,7 @@ fn receive(
     McpRpc.Initialize: Session(body: reply(request.id, McpRpc.initialized(server_version)))
     McpRpc.Ping: Reply(status: 200, body: reply(request.id, Json.Object({})))
     McpRpc.ListTools(start):
-      case Mcp.page(catalog, start, request.id)
+      case McpProto.page(catalog, start, request.id)
         Some(value): Reply(status: 200, body: value.to_text)
         None: protocol_error(Some(request.id), -32603, "Internal error")
       end
@@ -163,7 +163,7 @@ fn runtime_error(code: Text, effect: Text) : Json.Json
     "removed_by_upgrade": "an upgrade removed this tool or changed its arguments; this call had no effect"
     _: "internal error in the Mo runtime"
   end
-  Mcp.tool_result(
+  McpProto.tool_result(
     Json.Object({
       "error": Json.Object({
         "kind": Json.String("runtime"),

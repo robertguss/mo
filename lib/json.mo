@@ -238,9 +238,7 @@ fn decode_decimal(v: Json, at_path: Text) : Result(Decimal, JsonDecodeError)
     Number(num): num.to_decimal.or_fail(
       Mismatch(path: at_path, message: "expected Decimal, found #{num.text}")
     )
-    Null | Boolean(_) | Array(_) | Object(_): Error(
-      mismatch_at(at_path, "Decimal", v)
-    )
+    Null | Boolean(_) | Array(_) | Object(_): Error(mismatch_at(at_path, "Decimal", v))
   end
 end
 
@@ -252,9 +250,7 @@ fn decode_big_int(v: Json, at_path: Text) : Result(BigInt, JsonDecodeError)
     Number(num): num.text.to_big.or_fail(
       Mismatch(path: at_path, message: "expected whole BigInt, found #{num.text}")
     )
-    Null | Boolean(_) | Array(_) | Object(_): Error(
-      mismatch_at(at_path, "BigInt", v)
-    )
+    Null | Boolean(_) | Array(_) | Object(_): Error(mismatch_at(at_path, "BigInt", v))
   end
 end
 
@@ -498,6 +494,97 @@ fn schema_tagged_case(tag: Text, payload: Json) : Json
     "required": Array([String(tag)]),
     "additionalProperties": Boolean(false)
   })
+end
+
+fn schema_leaf(schema: Json) : (Json, Map(Text, Json))
+  (schema, {})
+end
+
+fn schema_ref_pair(name: Text) : (Json, Map(Text, Json))
+  (schema_ref(name), {name: Null})
+end
+
+fn schema_merge_defs(a: Map(Text, Json), b: Map(Text, Json)) : Map(Text, Json)
+  var out = a
+  for (k, v) in b.entries
+    case out.get(k)
+      Some(existing):
+        if existing == Null and v != Null
+          out = out.set(k, v)
+        end
+      None: out = out.set(k, v)
+    end
+  end
+  out
+end
+
+fn schema_finish_data(key: Text, pair: (Json, Map(Text, Json))) : (Json, Map(Text, Json))
+  schema = pair.0
+  defs = pair.1
+  if defs.has?(key)
+    (schema, defs.set(key, schema))
+  else
+    pair
+  end
+end
+
+fn schema_attach_defs(pair: (Json, Map(Text, Json))) : Json
+  schema = pair.0
+  defs = pair.1
+  return schema if defs.empty?
+  case schema
+    Object(entries): Object(entries.set("$defs", Object(defs)))
+    Null | Boolean(_) | Number(_) | String(_) | Array(_): schema
+  end
+end
+
+fn schema_wrap_array(pair: (Json, Map(Text, Json))) : (Json, Map(Text, Json))
+  (schema_array(pair.0), pair.1)
+end
+
+fn schema_wrap_map(pair: (Json, Map(Text, Json))) : (Json, Map(Text, Json))
+  (schema_map(pair.0), pair.1)
+end
+
+fn schema_wrap_nullable(pair: (Json, Map(Text, Json))) : (Json, Map(Text, Json))
+  (schema_nullable(pair.0), pair.1)
+end
+
+fn schema_wrap_tagged(tag: Text, pair: (Json, Map(Text, Json))) : (Json, Map(Text, Json))
+  (schema_tagged_case(tag, pair.0), pair.1)
+end
+
+fn schema_tuple_pairs(pairs: List((Json, Map(Text, Json)))) : (Json, Map(Text, Json))
+  var items: List(Json) = []
+  var defs: Map(Text, Json) = {}
+  for p in pairs
+    items = items.append(p.0)
+    defs = schema_merge_defs(defs, p.1)
+  end
+  (schema_tuple(items), defs)
+end
+
+fn schema_any_of_pairs(pairs: List((Json, Map(Text, Json)))) : (Json, Map(Text, Json))
+  var variants: List(Json) = []
+  var defs: Map(Text, Json) = {}
+  for p in pairs
+    variants = variants.append(p.0)
+    defs = schema_merge_defs(defs, p.1)
+  end
+  (schema_any_of(variants), defs)
+end
+
+fn schema_object_pairs(fields: List((Text, (Json, Map(Text, Json)))), required: List(Text)) : (
+  Json,
+  Map(Text, Json)
+)
+  var props: Map(Text, Json) = {}
+  var defs: Map(Text, Json) = {}
+  for (name, p) in fields
+    props = props.set(name, p.0)
+    defs = schema_merge_defs(defs, p.1)
+  end
+  (schema_object(props, required), defs)
 end
 
 fn parse(text: Text) : Result(Json, JsonError)
@@ -1117,10 +1204,8 @@ test "derived Json ability round-trips scalars, collections and tuples"
   assert encode(raw_bytes) == "\"AP8q\""
   assert round_trip_strict(raw_bytes) == Ok(raw_bytes)
   assert decode[Bytes]("\"not*base64url\"") is Error(Mismatch(path: "", message: _))
-  assert schema[Bytes]() == Object({
-    "type": String("string"),
-    "contentEncoding": String("base64url")
-  })
+  assert schema[Bytes]() ==
+    Object({"type": String("string"), "contentEncoding": String("base64url")})
   assert round_trip_strict('é') == Ok('é')
   assert decode[Char]("\"ab\"") is Error(Mismatch(path: "", message: _))
   stamp = Time.parse("2026-03-15T10:30:00Z") or stop "valid timestamp"
@@ -1220,4 +1305,273 @@ test "large payloads with escapes, UTF-8, and >20 keys round-trip cleanly"
   assert problem_at(
     "{\"a\":1,\"b\":2,\"c\":3,\"d\":4,\"e\":5,\"f\":6,\"g\":7,\"h\":8,\"i\":9,\"j\":10,\"k\":11,\"l\":12,\"m\":13,\"n\":14,\"o\":15,\"p\":16,\"q\":17,\"r\":18,\"c\":19}"
   ) == (1, 119, "DuplicateKey(key: \"c\")")
+end
+
+struct MutualA
+  label: Text
+  next: Option(MutualB)
+end
+
+struct MutualB
+  code: Int
+  back: Option(MutualA)
+end
+
+struct AllPrimitives
+  u: Unit
+  flag?: Bool
+  count: Int
+  octet: Byte
+  raw: Bytes
+  ratio: Float
+  price: Decimal
+  huge: BigInt
+  name: Text
+  letter: Char
+  at: Time
+  tags: List(Text)
+  unique: Set(Int)
+  scores: Map(Text, Int)
+  pair: (Int, Text)
+  maybe: Option(Text)
+end
+
+enum MixedKind
+  Plain
+  Score(Int)
+  Detailed(id: Text, note: Option(Text))
+end
+
+fn collect_refs(node: Json) : List(Text)
+  case node
+    Object(entries):
+      var out: List(Text) = []
+      if entries.get("$ref") is Some(String(r))
+        out = out.append(r)
+      end
+      for (_, v) in entries.entries
+        for r in collect_refs(v)
+          out = out.append(r)
+        end
+      end
+      out
+    Array(items):
+      var out: List(Text) = []
+      for item in items
+        for r in collect_refs(item)
+          out = out.append(r)
+        end
+      end
+      out
+    Null | Boolean(_) | Number(_) | String(_): []
+  end
+end
+
+fn validate_schema_node(val: Json, node: Json, defs: Map(Text, Json), depth: Int) : Bool
+  return false if depth > 64
+  case node
+    Object(s):
+      if s.get("$ref") is Some(String(r))
+        key = r.drop_prefix("#/$defs/") or return false
+        target = defs.get(key) or return false
+        return validate_schema_node(val, target, defs, depth + 1)
+      end
+      if s.get("anyOf") is Some(Array(variants))
+        return variants.any?(fn(v) validate_schema_node(val, v, defs, depth + 1) end)
+      end
+      case s.get("type")
+        None: true
+        Some(String(kind)):
+          case kind
+            "null": val == Null
+            "boolean": val is Boolean(_)
+            "integer":
+              case val
+                Number(n):
+                  case n.to_int
+                    None: false
+                    Some(i):
+                      min_ok = case s.get("minimum")
+                        Some(Number(mn)):
+                          case mn.to_int
+                            Some(lo): i >= lo
+                            None: false
+                          end
+                        None | Some(_): true
+                      end
+                      max_ok = case s.get("maximum")
+                        Some(Number(mx)):
+                          case mx.to_int
+                            Some(hi): i <= hi
+                            None: false
+                          end
+                        None | Some(_): true
+                      end
+                      min_ok and max_ok
+                  end
+                Null | Boolean(_) | String(_) | Array(_) | Object(_): false
+              end
+            "number": val is Number(_)
+            "string":
+              case val
+                String(txt):
+                  if s.get("enum") is Some(Array(allowed))
+                    return allowed.contains?(String(txt))
+                  end
+                  if s.get("minLength") is Some(Number(mn))
+                    if mn.to_int is Some(lo)
+                      return false if txt.char_count < lo
+                    end
+                  end
+                  if s.get("maxLength") is Some(Number(mx))
+                    if mx.to_int is Some(hi)
+                      return false if txt.char_count > hi
+                    end
+                  end
+                  true
+                Null | Boolean(_) | Number(_) | Array(_) | Object(_): false
+              end
+            "array":
+              case val
+                Array(items):
+                  if s.get("prefixItems") is Some(Array(prefixes))
+                    return false if items.size != prefixes.size
+                    var idx = 0
+                    while idx < items.size
+                      item = items.get(idx) or return false
+                      ps = prefixes.get(idx) or return false
+                      return false if not validate_schema_node(item, ps, defs, depth + 1)
+                      idx += 1
+                    end
+                    return true
+                  end
+                  if s.get("items") is Some(item_sch)
+                    return items.all?(
+                      fn(it) validate_schema_node(it, item_sch, defs, depth + 1) end
+                    )
+                  end
+                  true
+                Null | Boolean(_) | Number(_) | String(_) | Object(_): false
+              end
+            "object":
+              case val
+                Object(obj):
+                  if s.get("required") is Some(Array(reqs))
+                    for req in reqs
+                      case req
+                        String(req_key): return false if not obj.has?(req_key)
+                        Null | Boolean(_) | Number(_) | Array(_) | Object(_): return false
+                      end
+                    end
+                  end
+                  if s.get("properties") is Some(Object(props))
+                    for (k, v) in obj.entries
+                      case props.get(k)
+                        Some(ps): return false if not validate_schema_node(v, ps, defs, depth + 1)
+                        None:
+                          if s.get("additionalProperties") == Some(Boolean(false))
+                            return false
+                          end
+                      end
+                    end
+                    return true
+                  end
+                  if s.get("additionalProperties") is Some(val_sch)
+                    return obj.values.all?(
+                      fn(v) validate_schema_node(v, val_sch, defs, depth + 1) end
+                    )
+                  end
+                  true
+                Null | Boolean(_) | Number(_) | String(_) | Array(_): false
+              end
+            _: false
+          end
+        Some(_): false
+      end
+    Null | Boolean(_) | Number(_) | String(_) | Array(_): false
+  end
+end
+
+fn validates?(val: Json, root_schema: Json) : Bool
+  defs = case root_schema.get("$defs")
+    Some(Object(d)): d
+    None | Some(_): {}
+  end
+  validate_schema_node(val, root_schema, defs, 0)
+end
+
+fn all_refs_defined?(root_schema: Json) : Bool
+  refs = collect_refs(root_schema)
+  return true if refs.empty?
+  case root_schema.get("$defs")
+    Some(Object(defs)): refs.all?(fn(r)
+      case r.drop_prefix("#/$defs/")
+        Some(k):
+          case defs.get(k)
+            Some(Object(_)): true
+            None | Some(_): false
+          end
+        None: false
+      end
+    end)
+    None | Some(_): false
+  end
+end
+
+test "Json.schema emits complete $defs for direct and mutual recursion and matches Json.encode"
+  tree_sch = schema[IntTree]()
+  assert all_refs_defined?(tree_sch)
+  assert collect_refs(tree_sch).size >= 2
+  tree_val = Branch(left: Leaf(1), right: Branch(left: Leaf(2), right: Leaf(3)))
+  tree_doc = parse(encode(tree_val)) or stop "tree"
+  assert validates?(tree_doc, tree_sch)
+  assert not validates?(String("bad"), tree_sch)
+
+  mut_sch = schema[MutualA]()
+  assert all_refs_defined?(mut_sch)
+  assert collect_refs(mut_sch).size >= 1
+  mut_val = MutualA(
+    label: "a1",
+    next: Some(MutualB(code: 7, back: Some(MutualA(label: "a2", next: None))))
+  )
+  mut_doc = parse(encode(mut_val)) or stop "mutual"
+  assert validates?(mut_doc, mut_sch)
+  assert not validates?(Object({"label": int(99)}), mut_sch)
+
+  non_rec = schema[UserPatch]()
+  assert non_rec.get("$defs") == None
+  patch_doc = parse(encode(UserPatch(name: "Ada", bio: Some("hi"), age: None))) or stop "patch"
+  assert validates?(patch_doc, non_rec)
+
+  t0 = Time.parse("2026-12-06T12:00:00Z") or stop "time"
+  prim_val = AllPrimitives(
+    u: Unit,
+    flag?: true,
+    count: 42,
+    octet: 200,
+    raw: "hello".bytes,
+    ratio: 3.5,
+    price: 12.34,
+    huge: 999999999999999999999999,
+    name: "mo",
+    letter: 'x',
+    at: t0,
+    tags: ["a", "b"],
+    unique: [1, 2].to_set,
+    scores: {"ada": 10},
+    pair: (1, "two"),
+    maybe: Some("ok")
+  )
+  prim_sch = schema[AllPrimitives]()
+  assert prim_sch.get("$defs") == None
+  prim_doc = parse(encode(prim_val)) or stop "prim"
+  assert validates?(prim_doc, prim_sch)
+  assert not validates?(Object({"count": String("nope")}), prim_sch)
+
+  mix_sch = schema[MixedKind]()
+  for v in [Plain, Score(9), Detailed(id: "d1", note: None), Detailed(id: "d2", note: Some("n"))]
+    doc = parse(encode(v)) or stop "mix"
+    assert validates?(doc, mix_sch)
+  end
+  assert not validates?(Object({"unknown": int(1)}), mix_sch)
 end

@@ -1,8 +1,7 @@
-## Durable SQLite-backed background job queue (`arvo_jobs`) with transactional enqueue,
-## atomic `BEGIN IMMEDIATE` claiming, exponential backoff retries, and stale-lock recovery.
 module Jobs
 expose JobRecord(..),
 JobError(..),
+WorkerConfig(..),
 schema_sql,
 init_schema,
 backoff_seconds,
@@ -13,9 +12,13 @@ complete,
 fail_or_retry,
 requeue_stale_running,
 list_recent,
-drain_once
+drain_once,
+start_worker,
+stop_worker
 use Audit
 use Json
+use Process
+use Supervisor
 
 default_queue = "default"
 default_max_attempts = 5
@@ -318,7 +321,6 @@ fn requeue_stale_running(db: Sqlite.Database, clock: Clock, stale_seconds: Int) 
   Ok(exec.changes)
 end
 
-## Lists the most recently created jobs up to `limit`.
 fn list_recent(db: Sqlite.Database, limit: Int) : Result(List(JobRecord), JobError)
   return Ok([]) if limit <= 0
   rows = try db.query(
@@ -326,6 +328,74 @@ fn list_recent(db: Sqlite.Database, limit: Int) : Result(List(JobRecord), JobErr
     [Sqlite.Integer(limit)]
   ).map_error(fn(e) Sql(e) end)
   Sqlite.decode[JobRecord](rows).map_error(fn(e) Decode(e) end)
+end
+
+struct WorkerConfig(C)
+  sql: Sqlite
+  db_path: Text
+  clock: Clock
+  poll_interval: Duration
+  stale_after_seconds: Int
+  context: C
+  handler: fn(JobRecord, C) : Result(Unit, Text)
+end
+
+fn ignore_job_res[T, E](res: Result(T, E)) : Unit
+  case res
+    Ok(_): Unit
+    Error(_): Unit
+  end
+end
+
+fn durable_worker_loop[C](cfg: WorkerConfig(C), inbox: Mailbox(Unit)) : Unit
+  db = case cfg.sql.open(cfg.db_path)
+    Ok(d): d
+    Error(_):
+      inbox.close
+      return Unit
+  end
+  ignore_job_res(requeue_stale_running(db, cfg.clock, cfg.stale_after_seconds))
+  var running = true
+  while running
+    var batch = 0
+    while batch < 64
+      case drain_once(db, cfg.clock, cfg.context, cfg.handler)
+        Ok(true): batch += 1
+        Ok(false) | Error(_): break
+      end
+    end
+    case inbox.receive(cfg.poll_interval)
+      Ok(Unit) | Error(Process.Closed): running = false
+      Error(Process.TimedOut): Unit
+    end
+  end
+  inbox.close
+end
+
+fn start_worker[C](processes: Processes, cfg: WorkerConfig(C)) : Result(
+  Pid(Supervisor.Msg),
+  Process.SpawnError
+)
+  child_spec = Supervisor.child[WorkerConfig(C)](
+    "arvo-jobs-worker",
+    Supervisor.Permanent,
+    2.seconds,
+    fn(procs, worker_cfg)
+      pid = try Process.spawn[Unit](
+        procs,
+        fn(mb)
+          durable_worker_loop(worker_cfg, mb)
+        end
+      )
+      Ok(pid.id)
+    end
+  )
+  sup_spec = Supervisor.spec[WorkerConfig(C)](Supervisor.OneForOne, 16, 10.seconds, [child_spec])
+  Supervisor.start[WorkerConfig(C)](processes, cfg, sup_spec)
+end
+
+fn stop_worker(supervisor: Pid(Supervisor.Msg)) : Unit
+  ignore_job_res(supervisor.send(Supervisor.Shutdown))
 end
 
 test "enqueue, transactional rollback, FIFO claim_next, backoff retry, terminal failed, and stale recovery"
@@ -531,7 +601,6 @@ test "enqueue, transactional rollback, FIFO claim_next, backoff retry, terminal 
   assert fut_rec.state == "pending"
   assert fut_rec.attempts == 0
 
-  # Once 5m elapses, the future job becomes due and drains cleanly
   assert drain_once(
     drain_db,
     Clock.fixed(d0 + 6.minutes),
@@ -543,4 +612,44 @@ test "enqueue, transactional rollback, FIFO claim_next, backoff retry, terminal 
   ) ==
     Ok(true)
   assert drain_once(drain_db, Clock.fixed(d0 + 6.minutes), Unit, fn(_, _) Ok(Unit) end) == Ok(false)
+end
+
+test "supervised durable SQLite job worker drains jobs and recovers after worker crash"
+  procs = Processes.simulated(13)
+  sql = Sqlite.in_memory()
+  db = sql.open("sup-jobs.db") or stop "open"
+  assert init_schema(db) == Ok(Unit)
+  rng = SecureRandom.seeded(9)
+  t0 = Time.parse("2026-12-06T10:00:00Z") or stop "t0"
+  clock = Clock.fixed(t0)
+
+  assert enqueue(db, rng, clock, "crash.once", Json.Object({"n": Json.int(1)})) is Ok(crash_id)
+  assert enqueue(db, rng, clock, "ok.job", Json.Object({"n": Json.int(2)})) is Ok(ok_id)
+
+  (done_pid, done_mb) = Processes.open_mailbox[Text](procs, 8) or stop "mb"
+  cfg = WorkerConfig(
+    sql: sql,
+    db_path: "sup-jobs.db",
+    clock: clock,
+    poll_interval: 10.milliseconds,
+    stale_after_seconds: 0,
+    context: done_pid,
+    handler: fn(job, sink)
+      if job.job_name == "crash.once" and job.attempts == 1
+        stop "worker crashed mid-job"
+      end
+      ignore_job_res(sink.send(job.id))
+      Ok(Unit)
+    end
+  )
+  sup = start_worker[Pid(Text)](procs, cfg) or stop "start_worker"
+
+  first = done_mb.receive(5.seconds) or stop "first completed"
+  second = done_mb.receive(5.seconds) or stop "second completed"
+  assert [first, second].sort == [crash_id, ok_id].sort
+  stop_worker(sup)
+  done_mb.close
+
+  recs = list_recent(db, 10) or stop "list_recent"
+  assert recs.all?(fn(r) r.state == "completed" end)
 end
