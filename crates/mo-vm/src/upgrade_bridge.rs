@@ -73,8 +73,40 @@ pub fn code_upgrade_channel() -> (CodeUpgradeHandle, CodeUpgradeReceiver) {
     )
 }
 
+pub struct PendingDrainHandle {
+    rx: Receiver<Result<DrainOutcome, Vec<u64>>>,
+}
+
+impl PendingDrainHandle {
+    pub fn try_poll(&self) -> Option<Result<DrainOutcome, String>> {
+        match self.rx.try_recv() {
+            Ok(Ok(outcome)) => Some(Ok(outcome)),
+            Ok(Err(pinned)) => Some(Err(format_pinned_error(&pinned))),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Some(Err("live scheduler exited during drain".to_string()))
+            }
+        }
+    }
+}
+
+fn format_pinned_error(pinned: &[u64]) -> String {
+    let list = pinned
+        .iter()
+        .map(|pid| format!("p{pid}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "old generation still pinned by process(es) {list}; pass --force-purge to terminate them"
+    )
+}
+
 impl CodeUpgradeHandle {
-    pub fn drain_old(&self, timeout_ms: u64, force_purge: bool) -> Result<DrainOutcome, String> {
+    pub fn start_drain_old(
+        &self,
+        timeout_ms: u64,
+        force_purge: bool,
+    ) -> Result<PendingDrainHandle, String> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         if self
             .tx
@@ -88,18 +120,14 @@ impl CodeUpgradeHandle {
             return Err("live scheduler is no longer running".to_string());
         }
         self.wake.notify();
-        match reply_rx.recv() {
+        Ok(PendingDrainHandle { rx: reply_rx })
+    }
+
+    pub fn drain_old(&self, timeout_ms: u64, force_purge: bool) -> Result<DrainOutcome, String> {
+        let handle = self.start_drain_old(timeout_ms, force_purge)?;
+        match handle.rx.recv() {
             Ok(Ok(outcome)) => Ok(outcome),
-            Ok(Err(pinned)) => {
-                let list = pinned
-                    .iter()
-                    .map(|pid| format!("p{pid}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                Err(format!(
-                    "old generation still pinned by process(es) {list}; pass --force-purge to terminate them"
-                ))
-            }
+            Ok(Err(pinned)) => Err(format_pinned_error(&pinned)),
             Err(_) => Err("live scheduler exited during drain".to_string()),
         }
     }

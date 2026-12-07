@@ -969,6 +969,7 @@ pub fn execute_cli(
                     actor,
                     base_hex,
                     migration,
+                    force_purge: cli.force_purge,
                     library: lib_dir.as_deref(),
                     json: cli.json,
                 };

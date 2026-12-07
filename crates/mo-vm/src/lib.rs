@@ -28,7 +28,7 @@ pub use simulation::{
     inspect_actor_state,
 };
 pub use upgrade_bridge::{
-    CodeUpgradeHandle, CodeUpgradeReceiver, DrainOutcome, code_upgrade_channel,
+    CodeUpgradeHandle, CodeUpgradeReceiver, DrainOutcome, PendingDrainHandle, code_upgrade_channel,
 };
 
 use crate::decode::DecodedCache;

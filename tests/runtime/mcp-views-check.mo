@@ -217,8 +217,37 @@ fn main() : Int
   require(
     McpViews.valid(11, Json.Object({"slot": Json.String(up_slot), "base": Json.String(up_base)}))
   )
+  require(
+    McpViews.valid(
+      11,
+      Json.Object({
+        "slot": Json.String(up_slot),
+        "base": Json.String(up_base),
+        "force_purge": Json.Boolean(true)
+      })
+    )
+  )
+  require(
+    not McpViews.valid(
+      11,
+      Json.Object({
+        "slot": Json.String(up_slot),
+        "base": Json.String(up_base),
+        "force_purge": Json.int(1)
+      })
+    )
+  )
   require(not McpViews.valid(11, Json.Object({"slot": Json.String(up_slot)})))
-  require(McpViews.upgrade_arguments(up_page) == ["", "", "3", "", up_slot, "0", "0", "YWJj"])
+  require(McpViews.upgrade_arguments(up_page) == ["", "", "3", "", up_slot, "0", "0", "YWJj", ""])
+  require(
+    McpViews.upgrade_arguments(
+      Json.Object({
+        "slot": Json.String(up_slot),
+        "base": Json.String(up_base),
+        "force_purge": Json.Boolean(true)
+      })
+    ) == [up_base, "", "", "", up_slot, "", "", "", "true"]
+  )
   require(McpViews.names().contains?("mo-export"))
   require(McpViews.names().contains?("mo-failures"))
   require(

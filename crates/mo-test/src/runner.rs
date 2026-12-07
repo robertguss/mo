@@ -56,6 +56,7 @@ pub struct TestConfig {
     pub sim_runs: usize,
     pub sim_duplicates: bool,
     pub sim_crashes: bool,
+    pub sim_code_swaps: bool,
     pub recording: Option<TestRecording>,
     pub coverage: bool,
     pub lcov: Option<std::path::PathBuf>,
@@ -86,6 +87,7 @@ impl Default for TestConfig {
             sim_runs: 16,
             sim_duplicates: false,
             sim_crashes: false,
+            sim_code_swaps: false,
             recording: None,
             coverage: false,
             lcov: None,
@@ -632,6 +634,9 @@ pub(crate) fn build_sim_config(
     if config.sim_crashes || (config.sim && config.chaos) {
         sim.crash_rate_pct = 20;
     }
+    if config.sim_code_swaps || (config.sim && config.chaos) {
+        sim.code_swap_rate_pct = 15;
+    }
     sim.active_faults = active_faults;
     sim
 }
@@ -646,6 +651,9 @@ pub(crate) fn format_sim_reproduce(sim: &SimConfig, chaos: bool) -> String {
         }
         if sim.crash_rate_pct > 0 {
             repro.push_str(" --sim-crashes");
+        }
+        if sim.code_swap_rate_pct > 0 {
+            repro.push_str(" --sim-code-swaps");
         }
     }
     repro
@@ -818,6 +826,13 @@ fn run_one(
             if base_sim.crash_rate_pct > 0 {
                 let mut cand = base_sim.clone();
                 cand.crash_rate_pct = 0;
+                if try_disable(&cand, active_chaos_opt.clone()) {
+                    base_sim = cand;
+                }
+            }
+            if base_sim.code_swap_rate_pct > 0 {
+                let mut cand = base_sim.clone();
+                cand.code_swap_rate_pct = 0;
                 if try_disable(&cand, active_chaos_opt.clone()) {
                     base_sim = cand;
                 }

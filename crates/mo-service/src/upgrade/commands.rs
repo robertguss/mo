@@ -187,6 +187,7 @@ pub struct PushOptions<'a> {
     pub actor: Option<&'a str>,
     pub base_hex: Option<&'a str>,
     pub migration: Option<&'a str>,
+    pub force_purge: bool,
     pub library: Option<&'a Path>,
     pub json: bool,
 }
@@ -420,7 +421,11 @@ pub fn run_push(opts: &PushOptions<'_>, output: &mut dyn Write, errors: &mut dyn
         }
     }
 
-    let commit_args = format!("{{\"slot\":\"{slot}\",\"base\":\"{base_hex}\"}}");
+    let commit_args = if opts.force_purge {
+        format!("{{\"slot\":\"{slot}\",\"base\":\"{base_hex}\",\"force_purge\":true}}")
+    } else {
+        format!("{{\"slot\":\"{slot}\",\"base\":\"{base_hex}\"}}")
+    };
     let commit_reply =
         match call_upgrade_tool(&mut client, &proto, &fns, "mo-upgrade-commit", &commit_args) {
             Ok(r) => r,

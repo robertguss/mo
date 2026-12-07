@@ -127,7 +127,7 @@ fn arguments_of(index: Int) : List(Text)
     Some("mo-failures"): ["after"]
     Some("mo-upgrade-open"): ["base", "candidate", "total", "migration"]
     Some("mo-upgrade-page"): ["slot", "index", "offset", "total", "bytes"]
-    Some("mo-upgrade-commit"): ["slot", "base"]
+    Some("mo-upgrade-commit"): ["slot", "base", "force_purge"]
     Some(_) | None: []
   end
 end
@@ -196,7 +196,7 @@ fn catalog() : List(Json.Json)
         }) else if key == "bytes": Json.Object({
           "type": Json.String("string"),
           "maxLength": Json.int(page_text())
-        }) else: integer
+        }) else if key == "force_purge": Json.Object({"type": Json.String("boolean")}) else: integer
       )
     end
     name = tool_names.get(i) or stop "view name"
@@ -276,6 +276,11 @@ fn valid(index: Int, arguments: Json.Json) : Bool
           return false if key == "migration" and text == ""
         Json.Null | Json.Boolean(_) | Json.Number(_) | Json.Array(_) | Json.Object(_): return false
       end
+    else if key == "force_purge"
+      case value
+        Json.Boolean(_): Unit
+        Json.Null | Json.Number(_) | Json.String(_) | Json.Array(_) | Json.Object(_): return false
+      end
     else if index == 7 and key == "kind"
       return false if value != Json.String("state") and value != Json.String("failure")
     else if index == 7 and key == "export"
@@ -313,13 +318,16 @@ fn upgrade_arguments(arguments: Json.Json) : List(Text)
     Json.Object(value): value
     Json.Null | Json.Boolean(_) | Json.Number(_) | Json.String(_) | Json.Array(_): return []
   end
-  ["base", "candidate", "total", "migration", "slot", "index", "offset", "bytes"].map(fn(key)
-    case fields.get(key)
-      Some(Json.String(text)): text
-      Some(Json.Number(n)): Json.Number(n).to_text
-      Some(_) | None: ""
+  ["base", "candidate", "total", "migration", "slot", "index", "offset", "bytes", "force_purge"].map(
+    fn(key)
+      case fields.get(key)
+        Some(Json.String(text)): text
+        Some(Json.Number(n)): Json.Number(n).to_text
+        Some(Json.Boolean(flag)): if flag: "true" else: "false"
+        Some(_) | None: ""
+      end
     end
-  end)
+  )
 end
 
 ## The first timer the native side copies; validated arguments only.
