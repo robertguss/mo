@@ -153,6 +153,10 @@ fn payload(cli: &Cli, wire: &[u8]) -> io::Result<Vec<u8>> {
         append_bytes(&mut bytes, &name);
         append_bytes(&mut bytes, &data);
     }
+    bytes.push(match cli.engine {
+        mo_vm::Engine::Vm => 0,
+        mo_vm::Engine::Jit => 1,
+    });
     Ok(bytes)
 }
 
@@ -374,12 +378,16 @@ fn run_payload(executable: &mut File, start: u64, digest: [u8; 32], size: u64) -
             options.open(path)?.write_all(data)?;
         }
     }
-    if !reader.0.is_empty() {
-        return Err(invalid("payload has trailing bytes"));
-    }
+    let engine = match reader.0 {
+        [] | [0] => mo_vm::Engine::Vm,
+        [1] if mo_vm::Engine::Jit.is_available() => mo_vm::Engine::Jit,
+        [1] => return Err(invalid("engine jit is unavailable in this build")),
+        _ => return Err(invalid("invalid bundle engine preference")),
+    };
 
     let cli = Cli {
         command: Command::Run,
+        engine,
         root: (!root.is_empty()).then(|| root.to_vec()),
         state_dir: (!state.is_empty()).then(|| state.to_vec()),
         bundled_assets: mount.as_ref().map(|dir| dir.0.clone()),

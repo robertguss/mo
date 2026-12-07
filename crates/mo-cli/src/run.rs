@@ -398,6 +398,11 @@ fn run_loaded_main(
         host.set_trace_recorder(rec.clone());
     }
     let mut process = Process::new(image, cli.limits, host);
+    if cli.record.is_none()
+        && let Err(error) = process.set_engine(cli.engine)
+    {
+        return stopped_simple(errors, &error.to_string(), None, 0);
+    }
     process.set_scheduler_workers(
         cli.schedulers
             .map_or_else(mo_vm::default_scheduler_workers, |n| n as usize),

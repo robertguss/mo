@@ -57,6 +57,7 @@ pub struct HybridServeOptions<'a> {
     pub unconfined: bool,
     pub limits: Limits,
     pub schedulers: Option<usize>,
+    pub engine: mo_vm::Engine,
     pub executable: PathBuf,
     pub build_digest: [u8; 32],
 }
@@ -138,6 +139,7 @@ struct CoordinatorState {
 }
 
 struct HybridRuntimeEnv {
+    engine: mo_vm::Engine,
     data_dir: PathBuf,
     library: Option<PathBuf>,
     unconfined: bool,
@@ -245,6 +247,7 @@ impl HybridCoordinator {
         });
         let cfg = DurableActorStartConfig {
             bundle_spec: OwnedDurableBundleSpec {
+                engine: self.runtime.engine,
                 candidate: Some((bundle.to_vec(), cand_digest)),
                 initial_context: new_actor_ctx,
                 actor: Some(name.to_string()),
@@ -577,16 +580,19 @@ fn extract_generation(
     })
 }
 
-fn load_generation_image(wire: &[u8]) -> Result<Image, String> {
+fn load_generation_image(wire: &[u8], engine: mo_vm::Engine) -> Result<Image, String> {
     let bc = load_bytecode(wire).map_err(|e| format!("bytecode failed verification: {e}"))?;
     let init_limits = Limits {
         heap_size: MO_LIMIT_UPGRADE_RESTART_HEAP as usize,
         ..Limits::default()
     };
-    Image::init_bounded(bc, init_limits, MO_LIMIT_UPGRADE_RESTART_WORK).map_err(|b| {
-        let raw = mo_vm::render_defect_raw(&b.0, &b.1);
-        format!("bug: {raw}")
-    })
+    let mut image =
+        Image::init_bounded(bc, init_limits, MO_LIMIT_UPGRADE_RESTART_WORK).map_err(|b| {
+            let raw = mo_vm::render_defect_raw(&b.0, &b.1);
+            format!("bug: {raw}")
+        })?;
+    image.set_engine(engine).map_err(|e| e.to_string())?;
+    Ok(image)
 }
 
 fn format_diags_to_string(sources: &SourceMap, diags: &mut DiagBag) -> String {
@@ -1068,6 +1074,7 @@ pub fn run_serve_hybrid(
     let coord = HybridCoordinator::new(
         initial_gen.clone(),
         HybridRuntimeEnv {
+            engine: opts.engine,
             data_dir: opts.data_dir.to_path_buf(),
             library: opts.library.map(Path::to_path_buf),
             unconfined: opts.unconfined,
@@ -1104,6 +1111,7 @@ pub fn run_serve_hybrid(
         });
         let cfg = DurableActorStartConfig {
             bundle_spec: OwnedDurableBundleSpec {
+                engine: opts.engine,
                 candidate: candidate_bundle.clone(),
                 initial_context: initial_context.clone(),
                 actor: selector.clone(),
@@ -1229,7 +1237,7 @@ pub fn run_serve_hybrid(
                 }
             }));
 
-            match load_generation_image(&initial_gen.wire) {
+            match load_generation_image(&initial_gen.wire, opts.engine) {
                 Err(msg) => {
                     let _ = writeln!(errors, "error E1409: {msg}");
                     exit_code = 70;

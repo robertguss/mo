@@ -30,6 +30,7 @@ flags = {
     "--changed": ([], {"test"}),
     "--jobs": (["2"], {"test"}),
     "--schedulers": (["2"], {"run", "serve"}),
+    "--engine": (["vm"], {"run", "serve", "build", "bench"}),
     "--sim": ([], {"test"}),
     "--sim-runs": (["4"], {"test"}),
     "--sim-duplicates": ([], {"test"}),
@@ -101,6 +102,10 @@ def guide_claims(binary):
     guide = (root / "docs/agent-guide.md").read_text(encoding="utf-8")
     assert len(guide.encode("utf-8")) <= 9_500
     assert run(binary, ["guide"], 0).stdout.decode("utf-8") == guide
+    assert "`--engine vm|jit`" in guide
+    normal = run(binary, ["run", "examples/greet.mo"], 0)
+    selected = run(binary, ["run", "--engine", "vm", "examples/greet.mo"], 0)
+    assert (normal.stdout, normal.stderr) == (selected.stdout, selected.stderr)
     quickstart = guide
     operations = (root / "docs/agent-operations.md").read_text(encoding="utf-8")
     assert run(binary, ["guide", "operations"], 0).stdout.decode("utf-8") == operations

@@ -8,6 +8,9 @@ license.workspace = true
 name = "mo-fe"
 path = "src/main.rs"
 
+[features]
+jit = ["mo-vm/jit"]
+
 [dependencies]
 mo-base.workspace = true
 mo-bytecode.workspace = true

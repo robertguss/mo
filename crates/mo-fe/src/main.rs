@@ -33,7 +33,7 @@ use mo_host::HostContext;
 use mo_lower::{lower_services, lower_test_services};
 use mo_prim::unicode16::{display_width_bytes, next_grapheme_bytes};
 use mo_syntax::{FormatOptions, format_module, parse_fragment, parse_module, read_header};
-use mo_vm::{Image, Limits, Outcome, Process, render_defect};
+use mo_vm::{Engine, Image, Limits, Outcome, Process, render_defect};
 
 const UNICODE16_METRICS: DisplayMetrics = DisplayMetrics {
     next_grapheme: next_grapheme_bytes,
@@ -128,8 +128,8 @@ fn print_usage(mut w: impl Write) -> io::Result<()> {
         w,
         "  mo-fe emit [--tests] [--library DIR|--lib DIR|--no-library] [--json] FILE.mo -o OUT.bc"
     )?;
-    writeln!(w, "  mo-fe --core FILE.core")?;
-    writeln!(w, "  mo-fe --core-test FILE.core TEST")
+    writeln!(w, "  mo-fe [--engine vm|jit] --core FILE.core")?;
+    writeln!(w, "  mo-fe [--engine vm|jit] --core-test FILE.core TEST")
 }
 
 fn parse_check_kind(raw: &str) -> Result<CheckKind, String> {
@@ -2420,6 +2420,7 @@ fn run_roundtrip_bc(args: &[String], mut out: impl Write, mut err: impl Write) -
 fn run_core_exec(
     args: &[String],
     with_test_name: bool,
+    engine: Engine,
     mut out: impl Write,
     mut err: impl Write,
 ) -> u8 {
@@ -2534,6 +2535,10 @@ fn run_core_exec(
         }
     };
     let mut proc = Process::new(&image, limits, HostContext::stdio(Vec::new(), Vec::new()));
+    if let Err(error) = proc.set_engine(engine) {
+        let _ = writeln!(err, "error: {error}");
+        return 2;
+    }
     let (outcome, _) = proc.call_with_budget(fn_idx as u32, Vec::new(), CORE_EXEC_BUDGET);
     let write_res = match outcome {
         Outcome::Returned(val) => {
@@ -2561,14 +2566,32 @@ fn run_core_exec(
 }
 
 fn dispatch(args: &[String], out: impl Write, mut err: impl Write) -> u8 {
+    if args.first().is_some_and(|arg| arg == "--engine") {
+        let [_, name, command, rest @ ..] = args else {
+            let _ = writeln!(err, "error: expected --engine vm|jit --core FILE.core");
+            return 2;
+        };
+        match (name.parse::<Engine>(), command.as_str()) {
+            (Ok(engine), "--core" | "--core-test") => {
+                return run_core_exec(rest, command == "--core-test", engine, out, err);
+            }
+            (Ok(_), _) => {
+                let _ = writeln!(err, "error: --engine requires --core or --core-test");
+            }
+            (Err(error), _) => {
+                let _ = writeln!(err, "error: {error}");
+            }
+        }
+        return 2;
+    }
     let Some(cmd) = args.first().map(String::as_str) else {
         let _ = print_usage(&mut err);
         return 2;
     };
     let rest = &args[1..];
     match cmd {
-        "--core" => run_core_exec(rest, false, out, err),
-        "--core-test" => run_core_exec(rest, true, out, err),
+        "--core" => run_core_exec(rest, false, Engine::Vm, out, err),
+        "--core-test" => run_core_exec(rest, true, Engine::Vm, out, err),
         "core-check" => run_core_check(rest, err),
         "core-print" => run_core_print(rest, out, err),
         "core-check-batch" => run_core_check_batch(rest, out, err),
