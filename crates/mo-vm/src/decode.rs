@@ -432,6 +432,10 @@ impl DecodedFunction {
     pub(crate) fn build_one(file: &BytecodeFile, function: &mo_bytecode::FunctionDef) -> Self {
         let code = &function.code;
         let reg_count = function.register_types.len();
+        assert!(
+            reg_count <= usize::from(u16::MAX),
+            "function register count exceeds u16::MAX"
+        );
         let is_ref: Box<[bool]> = function
             .register_types
             .iter()
@@ -566,7 +570,7 @@ impl DecodedFunction {
                                 reg,
                                 copy: ParamCopy::Int,
                             },
-                        ) if b == c_dst && reg == dst => Some(LeafIntOp::Sub(imm)),
+                        ) if c_dst != 0 && b == c_dst && reg == dst => Some(LeafIntOp::Sub(imm)),
                         (
                             FastOp::ConstInt {
                                 dst: c_dst,
@@ -577,7 +581,10 @@ impl DecodedFunction {
                                 reg,
                                 copy: ParamCopy::Int,
                             },
-                        ) if ((a == 0 && b == c_dst) || (b == 0 && a == c_dst)) && reg == dst => {
+                        ) if c_dst != 0
+                            && ((a == 0 && b == c_dst) || (b == 0 && a == c_dst))
+                            && reg == dst =>
+                        {
                             Some(LeafIntOp::Mul(imm))
                         }
                         _ => None,
@@ -649,13 +656,17 @@ impl DecodedFunction {
             return None;
         }
         let FastOp::InitRunJump {
+            start: init_start,
             count: init_count,
             target_ip: get_ip,
-            ..
         } = *fast.first()?
         else {
             return None;
         };
+        let init_slice = extra.get(init_start as usize..init_start as usize + usize::from(init_count))?;
+        if init_slice.iter().any(|&word| (word & 0xffff) <= 3) {
+            return None;
+        }
         let FastOp::PrimMapGetUnpack {
             map: 0,
             key: 1,
@@ -757,6 +768,9 @@ impl DecodedFunction {
             return None;
         };
         if r_reg != ret_reg {
+            return None;
+        }
+        if [field_dst, nd0, sd0, cur_reg, arg_reg, res_reg, val_reg].contains(&1) {
             return None;
         }
         let none_base = u8::try_from(u32::from(init_count) + 11).ok()?;

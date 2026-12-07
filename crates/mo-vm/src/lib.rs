@@ -293,142 +293,10 @@ impl Image {
         self.trace.as_ref().and_then(|c| c.borrow().entered.clone())
     }
 
-    fn init_with_budget(
-        file: BytecodeFile,
+    fn materialize_image_constants(
+        file: &BytecodeFile,
         limits: Limits,
-        mut budget: Option<u64>,
-        trace: Option<VmTrace>,
-    ) -> Result<Self, Box<(BytecodeFile, bool, Defect)>> {
-        let image_heap = Heap::new(limits.heap_size);
-
-        let mut captureless_closures = HashMap::new();
-        for (idx, layout) in file.types.layouts.iter().enumerate() {
-            if layout.kind == LayoutKind::Closure && layout.fields.is_empty() {
-                let closure =
-                    match image_heap.alloc_closure(idx as u32, layout.function, Vec::new()) {
-                        Ok(c) => c,
-                        Err(_) => {
-                            return Err(Box::new((file, false, oom_defect(limits.heap_size))));
-                        }
-                    };
-                image_heap.make_immortal(&closure);
-                captureless_closures.insert(layout.function, closure);
-            }
-        }
-
-        let mut constants = Vec::with_capacity(file.constants.len());
-        for c in &file.constants {
-            let kind = file.types.get(c.ty).kind;
-            let val = match &c.value {
-                ConstantValue::Immediate64(bytes) => match kind {
-                    TypeKind::Unit => Value::Unit,
-                    TypeKind::Bool => Value::Bool(bytes[0] != 0),
-                    TypeKind::Byte => Value::Byte(bytes[0]),
-                    TypeKind::Int => Value::Int(i64::from_le_bytes(*bytes)),
-                    TypeKind::Float => Value::Float(f64::from_le_bytes(*bytes)),
-                    TypeKind::Char => {
-                        let code = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-                        #[expect(
-                            clippy::expect_used,
-                            reason = "bytecode validator checks Char constant is a valid Unicode scalar"
-                        )]
-                        let ch = char::from_u32(code).expect("validated char");
-                        Value::Char(ch)
-                    }
-                    TypeKind::Time => Value::Time(i64::from_le_bytes(*bytes)),
-                    TypeKind::Duration => Value::Duration(i64::from_le_bytes(*bytes)),
-                    _ => unreachable!("unexpected Immediate64 kind {kind:?}"),
-                },
-                ConstantValue::Decimal128(bytes) => {
-                    match image_heap.decimal(i128::from_le_bytes(*bytes)) {
-                        Ok(value) => value,
-                        Err(_) => {
-                            return Err(Box::new((file, false, oom_defect(limits.heap_size))));
-                        }
-                    }
-                }
-                ConstantValue::Text(str_idx) => {
-                    match image_heap.alloc_text(file.string(*str_idx).to_string()) {
-                        Ok(v) => v,
-                        Err(_) => {
-                            return Err(Box::new((file, false, oom_defect(limits.heap_size))));
-                        }
-                    }
-                }
-                ConstantValue::Bytes(raw) => match image_heap.alloc_bytes(raw.clone()) {
-                    Ok(v) => v,
-                    Err(_) => return Err(Box::new((file, false, oom_defect(limits.heap_size)))),
-                },
-                ConstantValue::BigInt { sign, magnitude } => {
-                    match image_heap.alloc_bigint(*sign, magnitude.clone()) {
-                        Ok(v) => v,
-                        Err(_) => {
-                            return Err(Box::new((file, false, oom_defect(limits.heap_size))));
-                        }
-                    }
-                }
-                ConstantValue::Closure(fn_idx) => match captureless_closures.get(fn_idx) {
-                    Some(v) => v.clone(),
-                    None => {
-                        #[expect(
-                            clippy::expect_used,
-                            reason = "verified bytecode guarantees closure constant has a closure layout"
-                        )]
-                        let layout_idx = file
-                            .types
-                            .find_closure_layout(*fn_idx)
-                            .expect("closure constant layout");
-                        match image_heap.alloc_closure(layout_idx, *fn_idx, Vec::new()) {
-                            Ok(v) => v,
-                            Err(_) => {
-                                return Err(Box::new((file, false, oom_defect(limits.heap_size))));
-                            }
-                        }
-                    }
-                },
-            };
-            image_heap.make_immortal(&val);
-            constants.push(val);
-        }
-
-        let globals = vec![None; file.globals.len()];
-        let decoded = Arc::new(DecodedCache::new(file.functions.len()));
-        let mut image = Self {
-            file: Arc::new(file),
-            decoded,
-            _image_heap: image_heap,
-            constants,
-            globals,
-            captureless_closures,
-            trace: trace.map(RefCell::new),
-        };
-
-        let init_fns: Vec<u32> = image.file.init.clone();
-        for fn_idx in init_fns {
-            let outcome = run_init_function(&mut image, limits, fn_idx, &mut budget);
-            match outcome {
-                Outcome::Returned(_) => {}
-                Outcome::Failed(d) => {
-                    let owned_file =
-                        Arc::try_unwrap(image.file).unwrap_or_else(|arc| (*arc).clone());
-                    return Err(Box::new((owned_file, true, d)));
-                }
-                Outcome::Stopped(d) => {
-                    let owned_file =
-                        Arc::try_unwrap(image.file).unwrap_or_else(|arc| (*arc).clone());
-                    return Err(Box::new((owned_file, false, d)));
-                }
-            }
-        }
-
-        Ok(image)
-    }
-
-    pub(crate) fn init_worker(
-        file: Arc<BytecodeFile>,
-        decoded: Arc<DecodedCache>,
-        limits: Limits,
-    ) -> Result<Self, Box<Defect>> {
+    ) -> Result<(Heap, HashMap<u32, Value>, Vec<Value>), Box<Defect>> {
         let image_heap = Heap::new(limits.heap_size);
         let mut captureless_closures = HashMap::new();
         for (idx, layout) in file.types.layouts.iter().enumerate() {
@@ -496,6 +364,61 @@ impl Image {
             image_heap.make_immortal(&val);
             constants.push(val);
         }
+        Ok((image_heap, captureless_closures, constants))
+    }
+
+    fn init_with_budget(
+        file: BytecodeFile,
+        limits: Limits,
+        mut budget: Option<u64>,
+        trace: Option<VmTrace>,
+    ) -> Result<Self, Box<(BytecodeFile, bool, Defect)>> {
+        let (image_heap, captureless_closures, constants) =
+            match Self::materialize_image_constants(&file, limits) {
+                Ok(v) => v,
+                Err(d) => return Err(Box::new((file, false, *d))),
+            };
+
+        let globals = vec![None; file.globals.len()];
+        let decoded = Arc::new(DecodedCache::new(file.functions.len()));
+        let mut image = Self {
+            file: Arc::new(file),
+            decoded,
+            _image_heap: image_heap,
+            constants,
+            globals,
+            captureless_closures,
+            trace: trace.map(RefCell::new),
+        };
+
+        let init_fns: Vec<u32> = image.file.init.clone();
+        for fn_idx in init_fns {
+            let outcome = run_init_function(&mut image, limits, fn_idx, &mut budget);
+            match outcome {
+                Outcome::Returned(_) => {}
+                Outcome::Failed(d) => {
+                    let owned_file =
+                        Arc::try_unwrap(image.file).unwrap_or_else(|arc| (*arc).clone());
+                    return Err(Box::new((owned_file, true, d)));
+                }
+                Outcome::Stopped(d) => {
+                    let owned_file =
+                        Arc::try_unwrap(image.file).unwrap_or_else(|arc| (*arc).clone());
+                    return Err(Box::new((owned_file, false, d)));
+                }
+            }
+        }
+
+        Ok(image)
+    }
+
+    pub(crate) fn init_worker(
+        file: Arc<BytecodeFile>,
+        decoded: Arc<DecodedCache>,
+        limits: Limits,
+    ) -> Result<Self, Box<Defect>> {
+        let (image_heap, captureless_closures, constants) =
+            Self::materialize_image_constants(&file, limits)?;
 
         let globals = vec![None; file.globals.len()];
         let mut image = Self {
@@ -3082,6 +3005,179 @@ mod tests {
                     assert_eq!(fast, (Ok(expected), 7));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn leaf_int_op_rejects_param_overwrite_and_frame_growth_clears_stale_states() {
+        let sub_overwrite = FunctionDef {
+            name: 1,
+            module: 0,
+            kind: FunctionKind::Function,
+            spec_code: false,
+            parameters: vec![ParameterDef {
+                ty: 0,
+                ownership: ParamOwnership::Owned,
+            }],
+            result_type: 0,
+            capture_types: Vec::new(),
+            register_types: vec![0],
+            code: [
+                insn(Opcode::Const, 0, &[0, 0]),
+                insn(Opcode::SubInt, 0, &[0, 0, 0]),
+                insn(Opcode::Ret, 0, &[0]),
+            ]
+            .concat(),
+        };
+        let mul_overwrite = FunctionDef {
+            name: 1,
+            module: 0,
+            kind: FunctionKind::Function,
+            spec_code: false,
+            parameters: vec![ParameterDef {
+                ty: 0,
+                ownership: ParamOwnership::Owned,
+            }],
+            result_type: 0,
+            capture_types: Vec::new(),
+            register_types: vec![0],
+            code: [
+                insn(Opcode::Const, 0, &[0, 0]),
+                insn(Opcode::MulInt, 0, &[0, 0, 0]),
+                insn(Opcode::Ret, 0, &[0]),
+            ]
+            .concat(),
+        };
+        let small_callee = FunctionDef {
+            name: 1,
+            module: 0,
+            kind: FunctionKind::Function,
+            spec_code: false,
+            parameters: Vec::new(),
+            result_type: 0,
+            capture_types: Vec::new(),
+            register_types: vec![0, 0, 0],
+            code: [
+                insn(Opcode::Const, 0, &[0, 0]),
+                insn(Opcode::Const, 0, &[1, 0]),
+                insn(Opcode::Const, 0, &[2, 0]),
+                insn(Opcode::Ret, 0, &[2]),
+            ]
+            .concat(),
+        };
+        let bigger_callee = FunctionDef {
+            name: 1,
+            module: 0,
+            kind: FunctionKind::Function,
+            spec_code: false,
+            parameters: Vec::new(),
+            result_type: 0,
+            capture_types: Vec::new(),
+            register_types: vec![0, 0, 0, 0, 0],
+            code: [
+                insn(Opcode::Const, 0, &[3, 1]),
+                insn(Opcode::Const, 0, &[4, 0]),
+                insn(Opcode::DivInt, 0, &[4, 4, 3]),
+                insn(Opcode::Ret, 0, &[4]),
+            ]
+            .concat(),
+        };
+        let driver = FunctionDef {
+            name: 1,
+            module: 0,
+            kind: FunctionKind::Function,
+            spec_code: false,
+            parameters: vec![ParameterDef {
+                ty: 0,
+                ownership: ParamOwnership::Owned,
+            }],
+            result_type: 0,
+            capture_types: Vec::new(),
+            register_types: vec![0, 0, 0, 0],
+            code: [
+                insn(Opcode::Call, 1, &[1, 0, 0]),
+                insn(Opcode::Call, 1, &[2, 1, 0]),
+                insn(Opcode::AddInt, 0, &[3, 1, 2]),
+                insn(Opcode::Ret, 0, &[3]),
+            ]
+            .concat(),
+        };
+        let growth_driver = FunctionDef {
+            name: 1,
+            module: 0,
+            kind: FunctionKind::Function,
+            spec_code: false,
+            parameters: Vec::new(),
+            result_type: 0,
+            capture_types: Vec::new(),
+            register_types: vec![0, 0],
+            code: [
+                insn(Opcode::Call, 0, &[0, 2]),
+                insn(Opcode::Call, 0, &[1, 3]),
+                insn(Opcode::Ret, 0, &[1]),
+            ]
+            .concat(),
+        };
+        let mut file = synthetic_file(
+            vec![
+                sub_overwrite,
+                mul_overwrite,
+                small_callee,
+                bigger_callee,
+                driver,
+                growth_driver,
+            ],
+            vec![
+                ConstantDef {
+                    ty: 0,
+                    value: ConstantValue::Immediate64(5i64.to_le_bytes()),
+                },
+                ConstantDef {
+                    ty: 0,
+                    value: ConstantValue::Immediate64(0i64.to_le_bytes()),
+                },
+            ],
+        );
+        let name_idx = file.strings.len() as u32;
+        file.strings.push("stale_slot".to_owned());
+        file.debug[3].names = vec![mo_bytecode::RegisterName {
+            reg: 0,
+            name: name_idx,
+            code_start: 0,
+            code_end: 12,
+        }];
+        let limits = Limits::default();
+        let image = Image::init(file, limits).unwrap();
+        let mut process = Process::new(&image, limits, HostContext::stdio(Vec::new(), Vec::new()));
+
+        let fast = process.call_controlled_inner(4, vec![Value::Int(10)], None, None, None);
+        let mut observer = CallObserver::new(u32::MAX);
+        let observed =
+            process.call_controlled_inner(4, vec![Value::Int(10)], None, Some(&mut observer), None);
+        match (&fast.0, &observed.0) {
+            (ControlledOutcome::Returned(a), ControlledOutcome::Returned(b)) => {
+                assert_eq!(a.as_int(), 25);
+                assert_eq!(b.as_int(), 25);
+            }
+            _ => unreachable!("expected both fast and observed to return 25"),
+        }
+
+        let fast_stop = process.call_controlled_inner(5, Vec::new(), None, None, None);
+        let mut obs2 = CallObserver::new(u32::MAX);
+        let obs_stop = process.call_controlled_inner(5, Vec::new(), None, Some(&mut obs2), None);
+        match (fast_stop.0, obs_stop.0) {
+            (ControlledOutcome::Stopped(df), ControlledOutcome::Stopped(do_)) => {
+                assert!(
+                    df.variables.is_empty(),
+                    "uninitialized register must not inherit stale state: {:?}",
+                    df.variables
+                );
+                assert_eq!(
+                    render_defect_raw(image.file(), &df),
+                    render_defect_raw(image.file(), &do_)
+                );
+            }
+            _ => unreachable!("expected both fast and observed to stop identically"),
         }
     }
 

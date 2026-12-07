@@ -8,11 +8,6 @@ use crate::decode::{CmpOp, DecodedFunction, FastOp, LeafIntOp, MoveKind, ParamCo
 use crate::scheduler::StepOutcome;
 use crate::{ControlledOutcome, ExecCtx, Frame, RegState};
 
-#[inline]
-fn is_ascii_white_byte(b: u8) -> bool {
-    b == b' ' || (9..=13).contains(&b)
-}
-
 impl ExecCtx<'_, '_, '_> {
     #[inline]
     fn sync_fast_state(&mut self, start_steps: u64, steps: u64, pc: u32, top_end: usize) {
@@ -159,29 +154,7 @@ impl ExecCtx<'_, '_, '_> {
     #[inline(never)]
     fn exec_fast_text_words(&mut self, base: usize, dst: u16, text: u16) -> Result<(), ()> {
         let s = self.stack.regs[base + usize::from(text)].as_text();
-        let bytes = s.as_bytes();
-        let mut items = Vec::new();
-        let mut start = 0usize;
-        for (i, &b) in bytes.iter().enumerate() {
-            if is_ascii_white_byte(b) {
-                if i > start {
-                    let w = self
-                        .heap
-                        .alloc_text(s[start..i].to_string())
-                        .map_err(|_| ())?;
-                    items.push(w);
-                }
-                start = i + 1;
-            }
-        }
-        if start < bytes.len() {
-            let w = self
-                .heap
-                .alloc_text(s[start..].to_string())
-                .map_err(|_| ())?;
-            items.push(w);
-        }
-        let out = self.heap.alloc_list_from_vec(items).map_err(|_| ())?;
+        let out = mo_prim::text_words_value(self.heap, s).map_err(|_| ())?;
         let d = base + usize::from(dst);
         self.stack.regs[d] = out;
         self.stack.states[d] = RegState::Owned;
@@ -198,23 +171,9 @@ impl ExecCtx<'_, '_, '_> {
     ) -> Result<(), ()> {
         let ti = base + usize::from(text);
         let mut tval = std::mem::replace(&mut self.stack.regs[ti], Value::Unit);
-        let (start, len) = {
-            let bytes = tval.as_text().as_bytes();
-            let mut start = 0usize;
-            let mut end = bytes.len();
-            if mode != 2 {
-                while start < end && is_ascii_white_byte(bytes[start]) {
-                    start += 1;
-                }
-            }
-            if mode != 1 {
-                while end > start && is_ascii_white_byte(bytes[end - 1]) {
-                    end -= 1;
-                }
-            }
-            (start, end - start)
-        };
-        match self.heap.text_slice(&mut tval, start, len) {
+        let (start, end) =
+            mo_prim::ascii_trim_range(tval.as_text().as_bytes(), mode != 2, mode != 1);
+        match self.heap.text_slice(&mut tval, start, end - start) {
             Ok(out) => {
                 self.stack.states[ti] = RegState::Moved;
                 let d = base + usize::from(dst);
@@ -1421,12 +1380,15 @@ impl ExecCtx<'_, '_, '_> {
                     let new_base = top_end;
                     let callee_regs = callee_prog.reg_count;
                     let new_end = new_base + callee_regs;
-                    if new_end > self.stack.regs.len() {
+                    let old_len = self.stack.states.len();
+                    if new_end > old_len {
                         self.stack.regs.resize_with(new_end, || Value::Unit);
                         self.stack.states.resize(new_end, RegState::Undefined);
-                    } else {
-                        self.stack.states[new_base + usize::from(arg_count)..new_end]
-                            .fill(RegState::Undefined);
+                    }
+                    let clear_from = new_base + usize::from(arg_count);
+                    let clear_to = old_len.min(new_end);
+                    if clear_from < clear_to {
+                        self.stack.states[clear_from..clear_to].fill(RegState::Undefined);
                     }
                     let arg_s = arg_start as usize;
                     let arg_e = arg_s + usize::from(arg_count);
@@ -1513,12 +1475,15 @@ impl ExecCtx<'_, '_, '_> {
                     let callee_regs = callee_prog.reg_count;
                     let new_end = new_base + callee_regs;
                     let env_slot = usize::from(arg_count);
-                    if new_end > self.stack.regs.len() {
+                    let old_len = self.stack.states.len();
+                    if new_end > old_len {
                         self.stack.regs.resize_with(new_end, || Value::Unit);
                         self.stack.states.resize(new_end, RegState::Undefined);
-                    } else {
-                        self.stack.states[new_base + env_slot + 1..new_end]
-                            .fill(RegState::Undefined);
+                    }
+                    let clear_from = new_base + env_slot + 1;
+                    let clear_to = old_len.min(new_end);
+                    if clear_from < clear_to {
+                        self.stack.states[clear_from..clear_to].fill(RegState::Undefined);
                     }
                     let arg_s = arg_start as usize;
                     let arg_e = arg_s + usize::from(arg_count);
@@ -1560,7 +1525,8 @@ impl ExecCtx<'_, '_, '_> {
                         ParamCopy::OwnedRef => {
                             std::mem::replace(&mut self.stack.regs[r], Value::Unit)
                         }
-                        ParamCopy::BorrowedRef | ParamCopy::Other => self.stack.regs[r].clone(),
+                        ParamCopy::Other => self.stack.regs[r].clone(),
+                        ParamCopy::BorrowedRef => unreachable!("Ret never uses BorrowedRef"),
                     };
                     let regs = &mut self.stack.regs;
                     for &dr in &program.drop_regs {
