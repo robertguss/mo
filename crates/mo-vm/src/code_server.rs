@@ -141,21 +141,22 @@ impl<'a> CodeGeneration<'a> {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct CodeServer<'a> {
-    current: CodeGeneration<'a>,
+    current: Option<CodeGeneration<'a>>,
     old: Option<CodeGeneration<'a>>,
 }
 
 impl<'a> CodeServer<'a> {
     pub(crate) fn single(image: &'a Image) -> Self {
         Self {
-            current: CodeGeneration::borrowed(
+            current: Some(CodeGeneration::borrowed(
                 1,
                 image,
                 image.find_main_entry(),
                 HashMap::new(),
                 HashMap::new(),
-            ),
+            )),
             old: None,
         }
     }
@@ -167,13 +168,13 @@ impl<'a> CodeServer<'a> {
         external_actors: HashMap<u32, Arc<dyn ActorBackend>>,
     ) -> Self {
         Self {
-            current: CodeGeneration::owned(
+            current: Some(CodeGeneration::owned(
                 1,
                 image,
                 Some(main_fn),
                 actors_by_name,
                 external_actors,
-            ),
+            )),
             old: None,
         }
     }
@@ -182,15 +183,21 @@ impl<'a> CodeServer<'a> {
         current: CodeGeneration<'a>,
         old: Option<CodeGeneration<'a>>,
     ) -> Self {
-        Self { current, old }
+        Self {
+            current: Some(current),
+            old,
+        }
     }
 
     pub(crate) fn current_id(&self) -> u64 {
-        self.current.id
+        self.current().id
     }
 
     pub(crate) fn current(&self) -> &CodeGeneration<'a> {
-        &self.current
+        let Some(current) = &self.current else {
+            unreachable!("code server in use without its current generation")
+        };
+        current
     }
 
     pub(crate) fn old(&self) -> Option<&CodeGeneration<'a>> {
@@ -202,8 +209,8 @@ impl<'a> CodeServer<'a> {
     }
 
     pub(crate) fn get(&self, gen_id: u64) -> Option<&CodeGeneration<'a>> {
-        if self.current.id == gen_id {
-            Some(&self.current)
+        if self.current_id() == gen_id {
+            Some(self.current())
         } else if let Some(ref old) = self.old
             && old.id == gen_id
         {
@@ -214,7 +221,7 @@ impl<'a> CodeServer<'a> {
     }
 
     pub(crate) fn image_for(&self, gen_id: u64) -> &Image {
-        self.get(gen_id).unwrap_or(&self.current).image()
+        self.get(gen_id).unwrap_or_else(|| self.current()).image()
     }
 
     pub(crate) fn file_for(&self, gen_id: u64) -> &BytecodeFile {
@@ -223,9 +230,8 @@ impl<'a> CodeServer<'a> {
 
     pub(crate) fn promote(&mut self, new_gen: CodeGeneration<'a>) {
         debug_assert!(self.old.is_none());
-        debug_assert_eq!(new_gen.id, self.current.id + 1);
-        let prev = std::mem::replace(&mut self.current, new_gen);
-        self.old = Some(prev);
+        debug_assert_eq!(new_gen.id, self.current_id() + 1);
+        self.old = self.current.replace(new_gen);
     }
 
     pub(crate) fn replace_slots(
@@ -233,19 +239,12 @@ impl<'a> CodeServer<'a> {
         current: CodeGeneration<'a>,
         old: Option<CodeGeneration<'a>>,
     ) {
-        self.current = current;
+        self.current = Some(current);
         self.old = old;
     }
 
     pub(crate) fn reclaim_old(&mut self) -> bool {
         self.old.take().is_some()
-    }
-
-    pub(crate) fn clone_shallow(&self) -> Self {
-        Self {
-            current: self.current.clone_shallow(),
-            old: self.old.as_ref().map(CodeGeneration::clone_shallow),
-        }
     }
 }
 
@@ -412,6 +411,32 @@ mod tests {
             services: Vec::new(),
         };
         Image::init(file, Limits::default()).expect("dummy image")
+    }
+
+    #[cfg(feature = "jit")]
+    #[test]
+    fn native_generation_is_reclaimed_after_scheduler_handoff_and_worker_release() {
+        if !crate::Engine::Jit.is_available() {
+            return;
+        }
+        let mut image = dummy_image();
+        image.set_engine(crate::Engine::Jit).unwrap();
+        let cache = Arc::downgrade(&image.native);
+        let mut single = CodeServer::new_upgradable(image, 0, HashMap::new(), HashMap::new());
+        let mut multicore = std::mem::take(&mut single);
+        let worker = SharedCodeGen::from_generation(multicore.current());
+        multicore.promote(CodeGeneration::owned(
+            2,
+            dummy_image(),
+            None,
+            HashMap::new(),
+            HashMap::new(),
+        ));
+        assert!(cache.upgrade().is_some());
+        assert!(multicore.reclaim_old());
+        assert!(cache.upgrade().is_some());
+        drop(worker);
+        assert!(cache.upgrade().is_none());
     }
 
     #[test]

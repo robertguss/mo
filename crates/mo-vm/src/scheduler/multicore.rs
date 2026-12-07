@@ -880,12 +880,12 @@ struct LocalProc<'a> {
     state: LocalProcState,
 }
 
-struct WorkerRuntime<'a, 'k, 'f> {
+struct WorkerRuntime<'a, 'h, 'k, 'f> {
     worker_id: usize,
     hub: Arc<Hub>,
     code_server: CodeServer<'a>,
     upgrade_rx: Option<CodeUpgradeReceiver>,
-    host: &'a mut HostContext,
+    host: &'h mut HostContext,
     keep_running: Option<&'k mut (dyn FnMut() -> bool + 'f)>,
     procs: HashMap<u64, LocalProc<'a>>,
     active_main_pid: u64,
@@ -897,7 +897,7 @@ struct WorkerRuntime<'a, 'k, 'f> {
     idle_marked: bool,
 }
 
-impl<'a> WorkerRuntime<'a, '_, '_> {
+impl WorkerRuntime<'_, '_, '_, '_> {
     fn image_for_gen(&self, gen_id: u64) -> &Image {
         self.code_server
             .get(gen_id)
@@ -5210,6 +5210,7 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
                     return;
                 };
                 let cur_gen = CodeGeneration::from_shared(&cur_s, cur_img);
+                drop(cur_s);
                 let old_gen = old_s.and_then(|os| {
                     Image::init_worker(Arc::clone(&os.file), Arc::clone(&os.decoded), limits)
                         .ok()
@@ -5254,10 +5255,12 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
         }
     }
 
+    drop(shared_cur);
+    drop(shared_old);
     let mut root_rt = WorkerRuntime {
         worker_id: 0,
         hub: Arc::clone(&hub),
-        code_server: sched.code_server.clone_shallow(),
+        code_server: std::mem::take(&mut sched.code_server),
         upgrade_rx,
         host: sched.host,
         keep_running: sched.keep_running.take(),
@@ -5359,6 +5362,7 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
         std::mem::take(&mut st.bound_caps)
     };
     sched.bound_caps = bound_caps;
+    sched.code_server = root_rt.code_server;
     sched.keep_running = root_rt.keep_running.take();
     sched.total_steps = hub.total_steps.load(Ordering::Acquire);
     sched.live_children = 0;
