@@ -89,6 +89,7 @@ fn make_test_scheduler<'a>(
     let mut ready_queue = VecDeque::new();
     ready_queue.push_back(0);
     Scheduler {
+        engine: crate::Engine::Vm,
         scheduler_id: 1,
         code_server: crate::code_server::CodeServer::single(image),
         old_process_count: 0,

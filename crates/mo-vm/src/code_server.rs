@@ -34,6 +34,8 @@ pub(crate) struct SharedCodeGen {
     pub(crate) id: u64,
     pub(crate) file: Arc<BytecodeFile>,
     pub(crate) decoded: Arc<DecodedCache>,
+    #[cfg(feature = "jit")]
+    native: crate::jit_runtime::NativeCode,
     pub(crate) main_fn: Option<u32>,
     pub(crate) fn_by_name: Arc<HashMap<String, u32>>,
     pub(crate) actors_by_name: Arc<HashMap<String, u32>>,
@@ -47,6 +49,8 @@ impl SharedCodeGen {
             id: slot.id,
             file: img.shared_file(),
             decoded: img.shared_decoded(),
+            #[cfg(feature = "jit")]
+            native: Arc::clone(&img.native),
             main_fn: slot.main_fn,
             fn_by_name: Arc::new(slot.fn_by_name.clone()),
             actors_by_name: Arc::new(slot.actors_by_name.clone()),
@@ -102,6 +106,11 @@ impl<'a> CodeGeneration<'a> {
     }
 
     pub(crate) fn from_shared(shared: &SharedCodeGen, image: Image) -> Self {
+        #[cfg(feature = "jit")]
+        let image = Image {
+            native: Arc::clone(&shared.native),
+            ..image
+        };
         Self {
             id: shared.id,
             image: ImageSlot::Owned(Rc::new(image)),

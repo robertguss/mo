@@ -11,6 +11,7 @@ members = [
     "crates/mo-codegen",
     "crates/mo-fe",
     "crates/mo-bytecode",
+    "crates/mo-jit",
     "crates/mo-heap",
     "crates/mo-prim",
     "crates/mo-host",
@@ -42,6 +43,7 @@ mo-core = { path = "crates/mo-core" }
 mo-def = { path = "crates/mo-def" }
 mo-heap = { path = "crates/mo-heap" }
 mo-host = { path = "crates/mo-host" }
+mo-jit = { path = "crates/mo-jit" }
 mo-lower = { path = "crates/mo-lower" }
 mo-prim = { path = "crates/mo-prim" }
 mo-service = { path = "crates/mo-service" }
@@ -52,6 +54,11 @@ mo-vm = { path = "crates/mo-vm" }
 
 # External dependencies (single source of truth for version pins and security features)
 aes-gcm = { version = "0.11", default-features = false, features = ["aes", "alloc", "zeroize"] }
+cranelift-codegen = { version = "0.138", default-features = false, features = ["host-arch", "std"] }
+cranelift-frontend = "0.138"
+cranelift-jit = "0.138"
+cranelift-module = "0.138"
+cranelift-native = "0.138"
 getrandom = "0.4"
 hmac = { version = "0.13", features = ["zeroize"] }
 landlock = "0.4"

@@ -3,9 +3,12 @@
 mod code_server;
 mod coverage;
 mod decode;
+mod engine;
 mod fast_exec;
 #[cfg(test)]
 mod fuzz_tests;
+#[cfg(feature = "jit")]
+mod jit_runtime;
 mod number;
 pub mod rewind;
 mod scheduler;
@@ -20,6 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 pub use coverage::{CoverageCollector, FunctionCoverage};
+pub use engine::{Engine, EngineError};
 pub use scheduler::{
     SimConfig, SimFaultEvent, SimReport, SimTraceEvent, make_simulated_processes_capability,
 };
@@ -226,6 +230,9 @@ pub fn default_scheduler_workers() -> usize {
 }
 
 pub struct Image {
+    engine: Engine,
+    #[cfg(feature = "jit")]
+    native: jit_runtime::NativeCode,
     file: Arc<BytecodeFile>,
     decoded: Arc<DecodedCache>,
     _image_heap: Heap,
@@ -402,6 +409,9 @@ impl Image {
         let globals = vec![None; file.globals.len()];
         let decoded = Arc::new(DecodedCache::new(file.functions.len()));
         let mut image = Self {
+            engine: Engine::Vm,
+            #[cfg(feature = "jit")]
+            native: Default::default(),
             file: Arc::new(file),
             decoded,
             _image_heap: image_heap,
@@ -445,6 +455,9 @@ impl Image {
 
         let globals = vec![None; file.globals.len()];
         let mut image = Self {
+            engine: Engine::Vm,
+            #[cfg(feature = "jit")]
+            native: Default::default(),
             file,
             decoded,
             _image_heap: image_heap,
@@ -470,6 +483,40 @@ impl Image {
 
     pub(crate) fn shared_decoded(&self) -> Arc<DecodedCache> {
         Arc::clone(&self.decoded)
+    }
+
+    #[must_use]
+    pub fn engine(&self) -> Engine {
+        self.engine
+    }
+
+    pub fn set_engine(&mut self, engine: Engine) -> Result<(), EngineError> {
+        self.prepare_engine(engine)?;
+        self.engine = engine;
+        Ok(())
+    }
+
+    fn prepare_engine(&self, engine: Engine) -> Result<(), EngineError> {
+        if !engine.is_available() {
+            return Err(EngineError::Unavailable);
+        }
+        #[cfg(feature = "jit")]
+        if engine == Engine::Jit {
+            self.native
+                .get_or_init(|| jit_runtime::compile(&self.file))
+                .as_ref()
+                .map_err(|error| EngineError::Compile(Arc::clone(error)))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "jit")]
+    fn native_for(&self, engine: Engine) -> Option<&mo_jit::CompiledJitImage> {
+        if engine == Engine::Jit {
+            self.native.get()?.as_ref().ok()?.as_ref()
+        } else {
+            None
+        }
     }
 
     pub fn file(&self) -> &BytecodeFile {
@@ -722,6 +769,8 @@ fn run_init_function(
     let mut stack_bytes: usize = bytes;
 
     let mut ctx = ExecCtx {
+        #[cfg(feature = "jit")]
+        native: None,
         file: &image.file,
         decoded: &image.decoded,
         constants: &image.constants,
@@ -762,6 +811,7 @@ fn run_init_function(
 
 pub struct Process<'a> {
     image: &'a Image,
+    engine: Engine,
     heap: Heap,
     limits: Limits,
     host: HostContext,
@@ -775,6 +825,7 @@ impl<'a> Process<'a> {
     pub fn new(image: &'a Image, limits: Limits, host: HostContext) -> Self {
         Self {
             image,
+            engine: image.engine(),
             heap: Heap::new(limits.heap_size),
             limits,
             host,
@@ -783,6 +834,12 @@ impl<'a> Process<'a> {
             external_actors: HashMap::new(),
             scheduler_workers: 1,
         }
+    }
+
+    pub fn set_engine(&mut self, engine: Engine) -> Result<(), EngineError> {
+        self.image.prepare_engine(engine)?;
+        self.engine = engine;
+        Ok(())
     }
 
     pub fn set_scheduler_workers(&mut self, workers: usize) {
@@ -1144,6 +1201,7 @@ impl<'a> Process<'a> {
 
         let (outcome, steps, sim_report) = scheduler::run_root(scheduler::RunRootRequest {
             image: self.image,
+            engine: self.engine,
             root_heap: &self.heap,
             host: &mut self.host,
             limits: self.limits,
@@ -1337,6 +1395,8 @@ impl<'a> Process<'a> {
         let inspect_target =
             inspect.map(|(name, path)| (name.to_string(), path.map(str::to_string)));
         let mut ctx = ExecCtx {
+            #[cfg(feature = "jit")]
+            native: None,
             file: &self.image.file,
             decoded: &self.image.decoded,
             constants: &self.image.constants,
@@ -1520,6 +1580,8 @@ impl Globals<'_> {
 }
 
 pub(crate) struct ExecCtx<'a, 'k, 'f> {
+    #[cfg(feature = "jit")]
+    pub(crate) native: Option<&'a mo_jit::CompiledJitImage>,
     pub(crate) file: &'a BytecodeFile,
     pub(crate) decoded: &'a DecodedCache,
     pub(crate) constants: &'a [Value],
@@ -1715,6 +1777,15 @@ impl ExecCtx<'_, '_, '_> {
     }
 
     pub(crate) fn run_step(&mut self) -> StepOutcome {
+        #[cfg(feature = "jit")]
+        if let Some(jit) = self.native
+            && self.trace.is_none()
+            && self.observer.is_none()
+            && self.pause_at_step.is_none()
+            && !self.host.has_trace_mode()
+        {
+            return self.run_loop_jit(jit);
+        }
         if self.trace.is_none()
             && self.observer.is_none()
             && self.pause_at_step.is_none()
@@ -3170,6 +3241,15 @@ mod tests {
             (value, steps)
         };
 
+        #[cfg(feature = "jit")]
+        let mut jit = mo_jit::host_supports_jit().then(|| {
+            let mut native =
+                Process::new(&image, limits, HostContext::stdio(Vec::new(), Vec::new()));
+            native.set_engine(Engine::Jit).unwrap();
+            assert!(image.native_for(Engine::Jit).unwrap().can_enter(0));
+            native
+        });
+
         for (lhs, expected) in [(2, Some(3)), (3, Some(6)), (i64::MAX, None)] {
             for work in 0..=8 {
                 let args = vec![Value::Int(lhs), Value::Int(3)];
@@ -3183,12 +3263,20 @@ mod tests {
                 let mut observer = CallObserver::new(u32::MAX);
                 let observed = summarize(process.call_controlled_inner(
                     0,
-                    args,
+                    args.clone(),
                     None,
                     Some(&mut observer),
                     Some(work),
                 ));
                 assert_eq!(fast, observed, "argument {lhs}, budget {work}");
+                #[cfg(feature = "jit")]
+                if let Some(native) = &mut jit {
+                    assert_eq!(
+                        fast,
+                        summarize(native.call_controlled_inner(0, args, None, None, Some(work))),
+                        "native argument {lhs}, budget {work}"
+                    );
+                }
                 if work >= 7
                     && let Some(expected) = expected
                 {

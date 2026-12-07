@@ -1,0 +1,37 @@
+[package]
+name = "mo-jit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+path = "src/trampoline.rs"
+
+[dependencies]
+mo-bytecode.workspace = true
+mo-def.workspace = true
+thiserror.workspace = true
+cranelift-codegen.workspace = true
+cranelift-frontend.workspace = true
+cranelift-jit.workspace = true
+cranelift-module.workspace = true
+cranelift-native.workspace = true
+
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "warn"
+panic = "warn"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+await_holding_lock = "deny"
+let_underscore_future = "deny"
+or_fun_call = "warn"
+undocumented_unsafe_blocks = "deny"
+large_futures = "warn"

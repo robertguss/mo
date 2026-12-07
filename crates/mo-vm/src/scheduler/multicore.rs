@@ -670,6 +670,7 @@ impl CoordState {
 }
 
 struct Hub {
+    engine: crate::Engine,
     scheduler_id: u64,
     worker_count: usize,
     root_limits: Limits,
@@ -1812,7 +1813,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                             continue;
                         }
                     };
-                    let image = match Image::init(file, self.hub.root_limits) {
+                    let mut image = match Image::init(file, self.hub.root_limits) {
                         Ok(img) => img,
                         Err(e) => {
                             let _ = reply.send(Err(format!(
@@ -1822,6 +1823,10 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                             continue;
                         }
                     };
+                    if let Err(error) = image.set_engine(self.hub.engine) {
+                        let _ = reply.send(Err(error.to_string()));
+                        continue;
+                    }
                     let new_gen_id = self.code_server.current_id() + 1;
                     let new_gen = CodeGeneration::owned(
                         new_gen_id,
@@ -2049,6 +2054,8 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
         let (step_outcome, executed) = {
             let img = self.code_server.image_for(proc.generation);
             let mut ctx = ExecCtx {
+                #[cfg(feature = "jit")]
+                native: img.native_for(self.hub.engine),
                 file: &img.file,
                 decoded: &img.decoded,
                 constants: &img.constants,
@@ -5160,6 +5167,7 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
     }
 
     let hub = Arc::new(Hub {
+        engine: sched.engine,
         scheduler_id: sched.scheduler_id,
         worker_count,
         root_limits: sched.root_limits,

@@ -4,11 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+jit = ["dep:mo-jit"]
+
 [dependencies]
 mo-bytecode.workspace = true
 mo-def.workspace = true
 mo-heap.workspace = true
 mo-host.workspace = true
+mo-jit = { workspace = true, optional = true }
 mo-prim.workspace = true
 
 [lints]

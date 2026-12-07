@@ -263,6 +263,8 @@ fn invoke_service_fn(
     }
 
     let mut ctx = ExecCtx {
+        #[cfg(feature = "jit")]
+        native: None,
         file: prog.file,
         decoded: prog.decoded,
         constants: prog.constants,
@@ -1511,6 +1513,8 @@ fn eval_actor_moldable_state(
     let mut stack = VmStack::with_initial_frame(file, fn_idx, vec![state.clone()], frame_bytes);
     let mut stack_bytes = frame_bytes;
     let mut ctx = ExecCtx {
+        #[cfg(feature = "jit")]
+        native: None,
         file,
         decoded: prog.decoded,
         heap,

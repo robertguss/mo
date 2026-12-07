@@ -30,7 +30,8 @@ use crate::code_server::{CodeGeneration, CodeServer};
 use crate::rewind::{self, RewindRun, StepSnapshot};
 use crate::upgrade_bridge::{CodeUpgradeReceiver, DrainOutcome, UpgradeCommand};
 use crate::{
-    CallObserver, ControlledOutcome, ExecCtx, Globals, Image, Limits, Outcome, RegState, VmStack,
+    CallObserver, ControlledOutcome, Engine, ExecCtx, Globals, Image, Limits, Outcome, RegState,
+    VmStack,
 };
 
 pub use sim::{SimConfig, SimFaultEvent, SimReport, SimTraceEvent};
@@ -90,6 +91,7 @@ pub(super) struct PendingDrain {
 
 pub(crate) struct Scheduler<'a, 'k, 'f> {
     pub(crate) scheduler_id: u64,
+    pub(crate) engine: Engine,
     pub(crate) code_server: CodeServer<'a>,
     pub(crate) old_process_count: usize,
     pub(crate) upgrade_rx: Option<CodeUpgradeReceiver>,
@@ -131,6 +133,7 @@ pub(crate) struct Scheduler<'a, 'k, 'f> {
 
 pub(crate) struct RunRootRequest<'a, 'k, 'f> {
     pub(crate) image: &'a Image,
+    pub(crate) engine: Engine,
     pub(crate) root_heap: &'a Heap,
     pub(crate) host: &'a mut HostContext,
     pub(crate) limits: Limits,
@@ -229,6 +232,7 @@ pub(crate) fn run_rewind(rreq: RunRewindRequest<'_>) -> RewindRun {
     } = rreq;
     let req = RunRootRequest {
         image,
+        engine: Engine::Vm,
         root_heap,
         host,
         limits,
@@ -321,6 +325,7 @@ impl<'a, 'k, 'f> Scheduler<'a, 'k, 'f> {
     fn new(req: RunRootRequest<'a, 'k, 'f>, rewind_target: Option<RewindTarget>) -> Self {
         let RunRootRequest {
             image,
+            engine,
             root_heap,
             host,
             limits,
@@ -365,6 +370,7 @@ impl<'a, 'k, 'f> Scheduler<'a, 'k, 'f> {
         };
         Self {
             scheduler_id,
+            engine,
             code_server,
             old_process_count: 0,
             upgrade_rx: None,
@@ -450,6 +456,7 @@ impl<'a, 'k, 'f> Scheduler<'a, 'k, 'f> {
         }
         Self {
             scheduler_id,
+            engine: code_server.current().image().engine(),
             code_server,
             old_process_count: 0,
             upgrade_rx: Some(upgrade_rx),
@@ -823,7 +830,7 @@ impl Scheduler<'_, '_, '_> {
                             continue;
                         }
                     };
-                    let image = match Image::init(file, self.root_limits) {
+                    let mut image = match Image::init(file, self.root_limits) {
                         Ok(img) => img,
                         Err(e) => {
                             let _ = reply.send(Err(format!(
@@ -833,6 +840,10 @@ impl Scheduler<'_, '_, '_> {
                             continue;
                         }
                     };
+                    if let Err(error) = image.set_engine(self.engine) {
+                        let _ = reply.send(Err(error.to_string()));
+                        continue;
+                    }
                     let new_gen_id = self.code_server.current_id() + 1;
                     let new_gen = CodeGeneration::owned(
                         new_gen_id,
@@ -1358,6 +1369,12 @@ impl Scheduler<'_, '_, '_> {
                 None
             };
             let mut ctx = ExecCtx {
+                #[cfg(feature = "jit")]
+                native: if self.driver.is_simulated() {
+                    None
+                } else {
+                    img.native_for(self.engine)
+                },
                 file: &img.file,
                 decoded: &img.decoded,
                 constants: &img.constants,

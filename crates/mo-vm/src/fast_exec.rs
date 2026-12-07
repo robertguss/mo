@@ -10,7 +10,13 @@ use crate::{ControlledOutcome, ExecCtx, Frame, RegState};
 
 impl ExecCtx<'_, '_, '_> {
     #[inline]
-    fn sync_fast_state(&mut self, start_steps: u64, steps: u64, pc: u32, top_end: usize) {
+    pub(crate) fn sync_fast_state(
+        &mut self,
+        start_steps: u64,
+        steps: u64,
+        pc: u32,
+        top_end: usize,
+    ) {
         let done = steps - start_steps;
         self.steps_done = steps;
         if let Some(w) = &mut self.work_remaining {
@@ -25,7 +31,7 @@ impl ExecCtx<'_, '_, '_> {
     }
 
     #[inline]
-    fn fast_slice_budget(&self) -> u64 {
+    pub(crate) fn fast_slice_budget(&self) -> u64 {
         match (self.work_remaining, self.reductions_left) {
             (Some(w), Some(r)) => w.min(r),
             (Some(w), None) => w,

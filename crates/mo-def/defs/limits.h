@@ -89,6 +89,10 @@
 
 #define MO_LIMIT_BYTECODE_SIZE (256 << 20)
 
+#define MO_LIMIT_JIT_CODE_BYTES (64 << 20)
+
+#define MO_LIMIT_JIT_FUNCTIONS 16384
+
 #define MO_LIMIT_BYTECODE_TEXT_SIZE (UINT64_C(8) * MO_LIMIT_BYTECODE_SIZE)
 
 #define MO_LIMIT_BYTECODE_BIGINT_DIGITS 4096
@@ -504,6 +508,7 @@ _Static_assert(MO_LIMIT_FUNCTION_INSTRUCTIONS <= MO_LIMIT_FUNCTION_CODE_WORDS,
 _Static_assert(MO_LIMIT_STRING_SIZE >= MO_LIMIT_FILE_SIZE, "a text literal can fill its file");
 _Static_assert(MO_LIMIT_MODULES >= MO_LIMIT_FILES, "every source file is a module");
 _Static_assert(MO_LIMIT_BYTECODE_SIZE >= MO_LIMIT_STRING_SIZE, "the longest string fits in a file");
+_Static_assert(MO_LIMIT_JIT_CODE_BYTES > 0 && MO_LIMIT_JIT_FUNCTIONS > 0, "jit limits are positive");
 _Static_assert(MO_LIMIT_BYTECODE_TEXT_SIZE == UINT64_C(8) * MO_LIMIT_BYTECODE_SIZE,
                "canonical bytecode text fits within eight times the binary limit");
 _Static_assert(MO_LIMIT_BYTECODE_TEXT_SIZE <= UINT32_MAX, "bytecode text offsets fit u32");

@@ -13,9 +13,11 @@ What this checks:
        - Root `clippy.toml` configures test exemptions without weakening library lints.
        - Root `Cargo.toml` enforces hardened `writing-good-rust` `[workspace.lints]`
          including `unsafe_code = "forbid"` and `unwrap_used = "deny"`.
-       - Every crate under `crates/` (17 crates) opts into `[lints] workspace = true` and puts
+       - The 17 non-JIT crates opt into `[lints] workspace = true` and put
          `#![forbid(unsafe_code)]` in the first 5 lines of every entry point (`lib.rs`,
          `main.rs`, `build.rs`, `src/bin/*.rs`).
+       - The JIT crate quarantines native entry and reclamation in its 45-line trampoline.
+       - The VM-only CLI checks with no JIT crate in the dependency tree.
        - `ldd target/release/mo` links zero `libssl`, zero `libcrypto`, and zero `libsqlite3`.
   2. Lossless `.core` v0.13 canonical round-trip on all 15 `tests/core/` fixtures and
      all 20 `fuzz/corpus/fuzz_core_text/` seeds.
@@ -39,6 +41,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 
 sys.dont_write_bytecode = True
 
@@ -114,9 +117,12 @@ def check_workspace_lint_policy() -> tuple[int, int]:
         assert rule in cargo_text, f"Cargo.toml missing required workspace lint: {rule}"
 
     crate_dirs = sorted(p for p in (ROOT / "crates").iterdir() if p.is_dir())
-    assert len(crate_dirs) == 17, f"expected 17 workspace crates, found {len(crate_dirs)}"
+    assert len(crate_dirs) == 18, f"expected 18 workspace crates, found {len(crate_dirs)}"
     entry_points_checked = 0
     for crate in crate_dirs:
+        if crate.name == "mo-jit":
+            entry_points_checked += check_jit_quarantine(crate)
+            continue
         crate_toml = (crate / "Cargo.toml").read_text(encoding="utf-8")
         assert re.search(r"(?m)^\[lints\]\s*\nworkspace\s*=\s*true\b", crate_toml), (
             f"{crate.relative_to(ROOT)}/Cargo.toml is missing `[lints] workspace = true`"
@@ -137,6 +143,40 @@ def check_workspace_lint_policy() -> tuple[int, int]:
             )
             entry_points_checked += 1
     return len(crate_dirs), entry_points_checked
+
+
+def check_jit_quarantine(crate: pathlib.Path) -> int:
+    manifest = tomllib.loads((crate / "Cargo.toml").read_text(encoding="utf-8"))
+    trampoline = crate / "src/trampoline.rs"
+    assert manifest["lib"]["path"] == "src/trampoline.rs"
+    assert manifest["lints"]["rust"]["unsafe_code"] == "deny"
+    assert manifest["lints"]["rust"]["unsafe_op_in_unsafe_fn"] == "deny"
+    assert manifest["lints"]["clippy"]["undocumented_unsafe_blocks"] == "deny"
+    source = trampoline.read_text(encoding="utf-8")
+    assert len(source.splitlines()) <= 45, "JIT trampoline exceeds 45 lines"
+    assert len(re.findall(r"\bunsafe\s*\{", source)) == 2, "unexpected trampoline unsafe blocks"
+    assert re.search(r"#!\[deny\(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks\)\]", source)
+    for path in crate.rglob("*.rs"):
+        if path == trampoline:
+            continue
+        source = path.read_text(encoding="utf-8")
+        assert source.startswith("#![forbid(unsafe_code)]\n"), f"{path}: missing unsafe-code ban"
+        assert not re.search(r"\bunsafe\b", source), f"{path}: unsafe outside the JIT trampoline"
+    return 1
+
+
+def check_vm_only_build() -> None:
+    subprocess.run(
+        ["cargo", "check", "-p", "mo-cli", "--no-default-features"],
+        cwd=ROOT,
+        check=True,
+    )
+    deps = subprocess.check_output(
+        ["cargo", "tree", "-p", "mo-cli", "--no-default-features", "--prefix", "none"],
+        cwd=ROOT,
+        text=True,
+    )
+    assert not re.search(r"(?m)^mo-jit ", deps), "VM-only CLI depends on mo-jit"
 
 
 def check_no_forbidden_linkage(binary: pathlib.Path) -> None:
@@ -1150,6 +1190,7 @@ def main() -> None:
 
     crates_n, entries_n = check_workspace_lint_policy()
     if args.audit_only:
+        check_vm_only_build()
         mo_bin = find_or_build_mo(args.mo, skip_build=True)
         check_no_forbidden_linkage(mo_bin)
         print(

@@ -138,7 +138,13 @@ def main():
             files += 1
             source = path.read_bytes().decode("utf-8")
             spans = mo_comments(source) if suffix == ".mo" else c_rust_comments(source, suffix == ".rs")
-            for start, _ in spans:
+            for start, end in spans:
+                if (
+                    path.relative_to(root).as_posix() == "crates/mo-jit/src/trampoline.rs"
+                    and source[start:end].startswith("// SAFETY: ")
+                    and not source[source.rfind("\n", 0, start) + 1:start].strip()
+                ):
+                    continue
                 line = source.count("\n", 0, start) + 1
                 print(f"{path.relative_to(root)}:{line}: code comment")
                 found += 1
