@@ -1,0 +1,134 @@
+use std::collections::HashMap;
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use crate::ActorBackend;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainOutcome {
+    Drained,
+    Purged { count: usize },
+}
+
+pub(crate) enum UpgradeCommand {
+    DrainOld {
+        timeout_ms: u64,
+        force_purge: bool,
+        reply: SyncSender<Result<DrainOutcome, Vec<u64>>>,
+    },
+    Activate {
+        wire: Vec<u8>,
+        main_fn: u32,
+        actors_by_name: HashMap<String, u32>,
+        external_actors: HashMap<u32, Arc<dyn ActorBackend>>,
+        reply: SyncSender<Result<u64, String>>,
+    },
+}
+
+#[derive(Default)]
+pub(crate) struct UpgradeWake {
+    waker: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+}
+
+impl UpgradeWake {
+    pub(crate) fn set_waker(&self, waker: impl Fn() + Send + Sync + 'static) {
+        let mut g = self.waker.lock().unwrap_or_else(PoisonError::into_inner);
+        *g = Some(Box::new(waker));
+    }
+
+    pub(crate) fn clear_waker(&self) {
+        let mut g = self.waker.lock().unwrap_or_else(PoisonError::into_inner);
+        *g = None;
+    }
+
+    pub(crate) fn notify(&self) {
+        let g = self.waker.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(ref cb) = *g {
+            cb();
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct CodeUpgradeHandle {
+    tx: Sender<UpgradeCommand>,
+    wake: Arc<UpgradeWake>,
+}
+
+pub struct CodeUpgradeReceiver {
+    pub(crate) rx: Receiver<UpgradeCommand>,
+    pub(crate) wake: Arc<UpgradeWake>,
+}
+
+#[must_use]
+pub fn code_upgrade_channel() -> (CodeUpgradeHandle, CodeUpgradeReceiver) {
+    let (tx, rx) = mpsc::channel();
+    let wake = Arc::new(UpgradeWake::default());
+    (
+        CodeUpgradeHandle {
+            tx,
+            wake: Arc::clone(&wake),
+        },
+        CodeUpgradeReceiver { rx, wake },
+    )
+}
+
+impl CodeUpgradeHandle {
+    pub fn drain_old(&self, timeout_ms: u64, force_purge: bool) -> Result<DrainOutcome, String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(UpgradeCommand::DrainOld {
+                timeout_ms,
+                force_purge,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return Err("live scheduler is no longer running".to_string());
+        }
+        self.wake.notify();
+        match reply_rx.recv() {
+            Ok(Ok(outcome)) => Ok(outcome),
+            Ok(Err(pinned)) => {
+                let list = pinned
+                    .iter()
+                    .map(|pid| format!("p{pid}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(format!(
+                    "old generation still pinned by process(es) {list}; pass --force-purge to terminate them"
+                ))
+            }
+            Err(_) => Err("live scheduler exited during drain".to_string()),
+        }
+    }
+
+    pub fn activate(
+        &self,
+        wire: Vec<u8>,
+        main_fn: u32,
+        actors_by_name: HashMap<String, u32>,
+        external_actors: HashMap<u32, Arc<dyn ActorBackend>>,
+    ) -> Result<u64, String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if self
+            .tx
+            .send(UpgradeCommand::Activate {
+                wire,
+                main_fn,
+                actors_by_name,
+                external_actors,
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return Err("live scheduler is no longer running".to_string());
+        }
+        self.wake.notify();
+        match reply_rx.recv() {
+            Ok(res) => res,
+            Err(_) => Err("live scheduler exited during activation".to_string()),
+        }
+    }
+}

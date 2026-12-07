@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::mpsc::SyncSender;
+use std::time::{Duration, Instant};
 
 use mo_bytecode::{BytecodeFile, Capability};
 use mo_def::HostOpId;
@@ -25,7 +26,9 @@ use mo_host::{
     finish_blocking_io,
 };
 
+use crate::code_server::{CodeGeneration, CodeServer};
 use crate::rewind::{self, RewindRun, StepSnapshot};
+use crate::upgrade_bridge::{CodeUpgradeReceiver, DrainOutcome, UpgradeCommand};
 use crate::{
     CallObserver, ControlledOutcome, ExecCtx, Globals, Image, Limits, Outcome, RegState, VmStack,
 };
@@ -38,7 +41,7 @@ pub(crate) use types::{
 };
 
 #[cfg(test)]
-use sim::{SchedulerDriver, SimDriver};
+use sim::{RealEvent, SchedulerDriver, SimDriver};
 #[cfg(test)]
 use types::{
     ChildBudget, ExitReason, MailboxEntry, MailboxSlot, MonitorEntry, ProcHeap, ProcState,
@@ -46,7 +49,7 @@ use types::{
 };
 
 #[cfg(not(test))]
-use sim::{SchedulerDriver, SimDriver};
+use sim::{RealEvent, SchedulerDriver, SimDriver};
 #[cfg(not(test))]
 use types::{
     ExitReason, IoCompletion, MailboxSlot, MonitorEntry, ProcHeap, ProcState, ProcessVm,
@@ -79,9 +82,18 @@ pub(crate) fn image_uses_processes(file: &BytecodeFile) -> bool {
     })
 }
 
+pub(super) struct PendingDrain {
+    pub(super) deadline: Instant,
+    pub(super) force_purge: bool,
+    pub(super) reply: SyncSender<Result<DrainOutcome, Vec<u64>>>,
+}
+
 pub(crate) struct Scheduler<'a, 'k, 'f> {
     pub(crate) scheduler_id: u64,
-    pub(crate) image: &'a Image,
+    pub(crate) code_server: CodeServer<'a>,
+    pub(crate) old_process_count: usize,
+    pub(crate) upgrade_rx: Option<CodeUpgradeReceiver>,
+    pub(crate) pending_drain: Option<PendingDrain>,
     pub(crate) host: &'a mut HostContext,
     pub(crate) root_limits: Limits,
     pub(crate) root_hash_key: [u64; 2],
@@ -128,6 +140,40 @@ pub(crate) struct RunRootRequest<'a, 'k, 'f> {
     pub(crate) observer: Option<&'a mut CallObserver>,
     pub(crate) sim_config: Option<SimConfig>,
     pub(crate) scheduler_workers: usize,
+}
+
+pub(crate) struct RunRootUpgradableRequest<'a, 'k, 'f> {
+    pub(crate) code_server: CodeServer<'static>,
+    pub(crate) root_heap: Heap,
+    pub(crate) host: &'a mut HostContext,
+    pub(crate) limits: Limits,
+    pub(crate) stack: VmStack,
+    pub(crate) stack_bytes: usize,
+    pub(crate) keep_running: Option<&'k mut (dyn FnMut() -> bool + 'f)>,
+    pub(crate) upgrade_rx: CodeUpgradeReceiver,
+    pub(crate) scheduler_workers: usize,
+}
+
+pub(crate) fn run_root_upgradable(
+    req: RunRootUpgradableRequest<'_, '_, '_>,
+) -> (ControlledOutcome, u64) {
+    let mut sched = Scheduler::new_upgradable(req);
+    sched.scan_initial_caps();
+    let outcome = sched.run_loop();
+    if matches!(outcome, ControlledOutcome::Returned(_))
+        && sched
+            .host
+            .http_drain_flag()
+            .is_some_and(|d| d.load(Ordering::Acquire))
+    {
+        sched.drain_children(Duration::from_secs(5));
+    }
+    if let Some(rx) = sched.upgrade_rx.take() {
+        rx.wake.clear_waker();
+    }
+    sched.shutdown_children();
+    sched.reset_bound_caps();
+    (outcome, sched.total_steps)
 }
 
 pub(crate) fn run_root(
@@ -285,12 +331,16 @@ impl<'a, 'k, 'f> Scheduler<'a, 'k, 'f> {
             sim_config,
             scheduler_workers,
         } = req;
+        let code_server = CodeServer::single(image);
+        let init_gen = code_server.current_id();
         let scheduler_id = NEXT_SCHEDULER_ID.fetch_add(1, Ordering::Relaxed);
         let root_hash_key = root_heap.hash_key();
         let mut procs = HashMap::new();
         procs.insert(
             0,
             ProcessVm {
+                generation: init_gen,
+                code_swap_pending: false,
                 heap: ProcHeap::Borrowed(root_heap),
                 limits,
                 stack,
@@ -314,7 +364,10 @@ impl<'a, 'k, 'f> Scheduler<'a, 'k, 'f> {
         };
         Self {
             scheduler_id,
-            image,
+            code_server,
+            old_process_count: 0,
+            upgrade_rx: None,
+            pending_drain: None,
             host,
             root_limits: limits,
             root_hash_key,
@@ -350,10 +403,135 @@ impl<'a, 'k, 'f> Scheduler<'a, 'k, 'f> {
         }
     }
 
+    fn new_upgradable(req: RunRootUpgradableRequest<'a, 'k, 'f>) -> Self {
+        let RunRootUpgradableRequest {
+            code_server,
+            root_heap,
+            host,
+            limits,
+            stack,
+            stack_bytes,
+            keep_running,
+            upgrade_rx,
+            scheduler_workers,
+        } = req;
+        let init_gen = code_server.current_id();
+        let scheduler_id = NEXT_SCHEDULER_ID.fetch_add(1, Ordering::Relaxed);
+        let root_hash_key = root_heap.hash_key();
+        let mut procs = HashMap::new();
+        procs.insert(
+            0,
+            ProcessVm {
+                generation: init_gen,
+                code_swap_pending: false,
+                heap: ProcHeap::Owned(root_heap),
+                limits,
+                stack,
+                stack_bytes,
+                state: ProcState::Runnable,
+                owned_mailboxes: Vec::new(),
+                trap_exits_mailboxes: Vec::new(),
+                links: BTreeSet::new(),
+                outgoing_monitors: BTreeSet::new(),
+                incoming_monitors: BTreeSet::new(),
+                stop_waiters: Vec::new(),
+                budget: None,
+            },
+        );
+        let mut ready_queue = VecDeque::new();
+        ready_queue.push_back(0);
+        let mut driver = SchedulerDriver::new_real();
+        if let Some(tx) = driver.ensure_real_channel() {
+            upgrade_rx.wake.set_waker(move || {
+                let _ = tx.send(RealEvent::UpgradeWake);
+            });
+        }
+        Self {
+            scheduler_id,
+            code_server,
+            old_process_count: 0,
+            upgrade_rx: Some(upgrade_rx),
+            pending_drain: None,
+            host,
+            root_limits: limits,
+            root_hash_key,
+            work_remaining: None,
+            keep_running,
+            observer: None,
+            total_steps: 0,
+            driver,
+            forced_sim: false,
+            trace_scheduling: false,
+            bound_caps: Vec::new(),
+            procs,
+            live_children: 0,
+            ready_queue,
+            mailboxes: HashMap::new(),
+            dropped_mailboxes: Rc::new(RefCell::new(Vec::new())),
+            monitors: HashMap::new(),
+            timers: BTreeMap::new(),
+            timer_deadlines: HashMap::new(),
+            fake_http_waiters: Vec::new(),
+            last_exit_reasons: HashMap::new(),
+            exit_history_order: VecDeque::new(),
+            next_pid: 1,
+            next_mailbox_id: 1,
+            next_monitor_id: 1,
+            next_timer_id: 1,
+            next_waiter_id: 1,
+            next_io_id: 1,
+            root_outcome: None,
+            rewind_target: None,
+            rewind_captured: None,
+            scheduler_workers: scheduler_workers.max(1),
+        }
+    }
+
+    pub(super) fn image_for_gen(&self, gen_id: u64) -> &Image {
+        self.code_server
+            .get(gen_id)
+            .unwrap_or_else(|| self.code_server.current())
+            .image()
+    }
+
+    pub(super) fn file_for_gen(&self, gen_id: u64) -> &BytecodeFile {
+        self.image_for_gen(gen_id).file()
+    }
+
+    pub(super) fn file_for_proc(&self, pid: u64) -> &BytecodeFile {
+        let gen_id = self
+            .procs
+            .get(&pid)
+            .map_or_else(|| self.code_server.current_id(), |p| p.generation);
+        self.file_for_gen(gen_id)
+    }
+
+    pub(super) fn release_old_process_slot(&mut self) {
+        self.old_process_count = self.old_process_count.saturating_sub(1);
+        if self.old_process_count == 0 {
+            self.code_server.reclaim_old();
+            if let Some(drain) = self.pending_drain.take() {
+                let _ = drain.reply.send(Ok(DrainOutcome::Drained));
+            }
+        }
+    }
+
+    fn pinned_old_pids(&self) -> Vec<u64> {
+        let cur = self.code_server.current_id();
+        let mut pids: Vec<u64> = self
+            .procs
+            .iter()
+            .filter(|(_, p)| p.generation != cur)
+            .map(|(&pid, _)| pid)
+            .collect();
+        pids.sort_unstable();
+        pids
+    }
+
     fn image_uses_single_core_only_ops(&self) -> bool {
         use mo_bytecode::{OPCODE_MASK, OPCODE_VARIABLE_SHIFT};
         use mo_def::Opcode;
-        for func in &self.image.file.functions {
+        for func in &self.code_server.current().file().functions {
             let code = &func.code;
             let mut pc = 0usize;
             while pc < code.len() {
@@ -388,7 +566,7 @@ impl<'a, 'k, 'f> Scheduler<'a, 'k, 'f> {
             || self.forced_sim
             || self.rewind_target.is_some()
             || self.observer.is_some()
-            || self.image.trace.is_some()
+            || self.code_server.current().image().trace.is_some()
             || self.host.trace_recorder().is_some()
             || self.host.trace_player().is_some()
             || self.host.chaos().is_some()
@@ -397,6 +575,7 @@ impl<'a, 'k, 'f> Scheduler<'a, 'k, 'f> {
             || !self.timers.is_empty()
             || self.driver.in_flight_io() != 0
             || !self.fake_http_waiters.is_empty()
+            || self.pending_drain.is_some()
             || self.image_uses_single_core_only_ops()
         {
             return false;
@@ -530,6 +709,8 @@ impl Scheduler<'_, '_, '_> {
                 continue;
             }
 
+            self.poll_upgrade_commands();
+            self.check_pending_drain();
             self.drain_io_completions();
             self.poll_fake_http_waiters();
             self.fire_due_timers();
@@ -579,10 +760,242 @@ impl Scheduler<'_, '_, '_> {
                 return self.root_deadlock_defect();
             }
 
-            if self.timers.is_empty() && self.driver.in_flight_io() == 0 {
+            if self.timers.is_empty()
+                && self.driver.in_flight_io() == 0
+                && self.pending_drain.is_none()
+            {
                 return self.root_deadlock_defect();
             }
             self.wait_real_event();
+        }
+    }
+
+    fn poll_upgrade_commands(&mut self) {
+        let mut cmds = Vec::new();
+        if let Some(ref rx) = self.upgrade_rx {
+            while let Ok(cmd) = rx.rx.try_recv() {
+                cmds.push(cmd);
+            }
+        }
+        for cmd in cmds {
+            match cmd {
+                UpgradeCommand::DrainOld {
+                    timeout_ms,
+                    force_purge,
+                    reply,
+                } => {
+                    if !self.code_server.has_old() {
+                        let _ = reply.send(Ok(DrainOutcome::Drained));
+                    } else if self.pending_drain.is_some() {
+                        let _ = reply.send(Err(self.pinned_old_pids()));
+                    } else {
+                        self.pending_drain = Some(PendingDrain {
+                            deadline: Instant::now() + Duration::from_millis(timeout_ms),
+                            force_purge,
+                            reply,
+                        });
+                        self.check_pending_drain();
+                    }
+                }
+                UpgradeCommand::Activate {
+                    wire,
+                    main_fn,
+                    actors_by_name,
+                    external_actors,
+                    reply,
+                } => {
+                    if self.code_server.has_old() {
+                        let _ = reply.send(Err(
+                            "old generation is still active; drain before activating".to_string(),
+                        ));
+                        continue;
+                    }
+                    let file = match mo_bytecode::load(&wire) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            let _ = reply.send(Err(format!("invalid upgrade bytecode: {e}")));
+                            continue;
+                        }
+                    };
+                    let image = match Image::init(file, self.root_limits) {
+                        Ok(img) => img,
+                        Err(e) => {
+                            let _ = reply.send(Err(format!(
+                                "failed to initialize upgrade image: {}",
+                                e.1.reason
+                            )));
+                            continue;
+                        }
+                    };
+                    let new_gen_id = self.code_server.current_id() + 1;
+                    let new_gen = CodeGeneration::owned(
+                        new_gen_id,
+                        image,
+                        Some(main_fn),
+                        actors_by_name,
+                        external_actors,
+                    );
+                    self.code_server.promote(new_gen);
+                    self.old_process_count = self.procs.len();
+                    let mut mboxes_to_signal = Vec::new();
+                    for proc in self.procs.values_mut() {
+                        proc.code_swap_pending = true;
+                        mboxes_to_signal.extend_from_slice(&proc.owned_mailboxes);
+                    }
+                    let mut overflow_pids = Vec::new();
+                    for mbox_id in mboxes_to_signal {
+                        if let Err(victim) =
+                            self.try_enqueue_signal(mbox_id, SignalKind::CodeSwap)
+                        {
+                            overflow_pids.push(victim);
+                        }
+                    }
+                    for victim in overflow_pids {
+                        if victim == 0 {
+                            if self.root_outcome.is_none() {
+                                let defect = self.build_proc_defect(
+                                    0,
+                                    "mailbox signal queue limit exceeded".to_string(),
+                                    None,
+                                    mo_def::limits::MO_LIMIT_PROCESS_MAILBOX_SIGNALS as usize,
+                                    None,
+                                );
+                                self.root_outcome = Some(ControlledOutcome::Stopped(defect));
+                            }
+                        } else if self.procs.contains_key(&victim) {
+                            self.terminate_process(victim, ExitReason::OutOfMemory);
+                        }
+                    }
+                    if self.old_process_count == 0 {
+                        self.code_server.reclaim_old();
+                    }
+                    let _ = reply.send(Ok(new_gen_id));
+                }
+            }
+        }
+    }
+
+    fn check_pending_drain(&mut self) {
+        let Some(ref drain) = self.pending_drain else {
+            return;
+        };
+        if self.old_process_count == 0 || !self.code_server.has_old() {
+            self.code_server.reclaim_old();
+            if let Some(drain) = self.pending_drain.take() {
+                let _ = drain.reply.send(Ok(DrainOutcome::Drained));
+            }
+            return;
+        }
+        if Instant::now() < drain.deadline {
+            return;
+        }
+        let Some(drain) = self.pending_drain.take() else {
+            return;
+        };
+        let pinned = self.pinned_old_pids();
+        if !drain.force_purge {
+            let _ = drain.reply.send(Err(pinned));
+            return;
+        }
+        let count = pinned.len();
+        for pid in pinned {
+            if pid != 0 && self.procs.contains_key(&pid) {
+                self.terminate_process(pid, ExitReason::CodePurged);
+            }
+        }
+        let cur_id = self.code_server.current_id();
+        if self.procs.get(&0).is_some_and(|p| p.generation != cur_id) {
+            let _ = self.reenter_main_in_current();
+        }
+        if self.old_process_count == 0 {
+            self.code_server.reclaim_old();
+        }
+        let _ = drain.reply.send(Ok(DrainOutcome::Purged { count }));
+    }
+
+    fn reenter_main_in_current(&mut self) -> Result<(), String> {
+        let cur_id = self.code_server.current_id();
+        let (prev_links, prev_incoming_monitors, prev_stop_waiters, old_gen) =
+            if let Some(mut dead) = self.procs.remove(&0) {
+                self.cancel_proc_wait(0, &mut dead.state);
+                for mbox_id in std::mem::take(&mut dead.owned_mailboxes) {
+                    self.close_mailbox(mbox_id);
+                }
+                for mon_id in std::mem::take(&mut dead.outgoing_monitors) {
+                    if let Some(entry) = self.monitors.remove(&mon_id) {
+                        if let Some(target) = self.procs.get_mut(&entry.target_pid) {
+                            target.incoming_monitors.remove(&mon_id);
+                        }
+                        if let Some(slot) = self.mailboxes.get_mut(&entry.dest_mailbox_id) {
+                            slot.attached_monitors.remove(&mon_id);
+                        }
+                    }
+                }
+                let links = std::mem::take(&mut dead.links);
+                let incoming = std::mem::take(&mut dead.incoming_monitors);
+                let stop_waiters = std::mem::take(&mut dead.stop_waiters);
+                let gen_id = dead.generation;
+                drop(dead);
+                self.drain_dropped_mailboxes();
+                (links, incoming, stop_waiters, gen_id)
+            } else {
+                (BTreeSet::new(), BTreeSet::new(), Vec::new(), cur_id)
+            };
+        if old_gen != cur_id {
+            self.release_old_process_slot();
+        }
+        let cur = self.code_server.current();
+        let Some(main_fn) = cur.main_fn else {
+            let defect = self.build_proc_defect(
+                0,
+                "new code generation has no main entry".to_string(),
+                None,
+                0,
+                None,
+            );
+            self.root_outcome = Some(ControlledOutcome::Stopped(defect));
+            return Err("new code generation has no main entry".to_string());
+        };
+        let new_heap = Heap::new_with_hash_key(self.root_limits.heap_size, self.root_hash_key);
+        let built = crate::build_main_entry_stack(
+            cur.image(),
+            main_fn,
+            &cur.actors_by_name,
+            &cur.external_actors,
+            &new_heap,
+            self.host,
+            self.root_limits,
+        );
+        match built {
+            Ok((stack, stack_bytes)) => {
+                self.procs.insert(
+                    0,
+                    ProcessVm {
+                        generation: cur_id,
+                        code_swap_pending: false,
+                        heap: ProcHeap::Owned(new_heap),
+                        limits: self.root_limits,
+                        stack,
+                        stack_bytes,
+                        state: ProcState::Runnable,
+                        owned_mailboxes: Vec::new(),
+                        trap_exits_mailboxes: Vec::new(),
+                        links: prev_links,
+                        outgoing_monitors: BTreeSet::new(),
+                        incoming_monitors: prev_incoming_monitors,
+                        stop_waiters: prev_stop_waiters,
+                        budget: None,
+                    },
+                );
+                self.scan_initial_caps();
+                self.ready_queue.push_back(0);
+                Ok(())
+            }
+            Err(defect) => {
+                let msg = defect.reason.clone();
+                self.root_outcome = Some(ControlledOutcome::Stopped(*defect));
+                Err(msg)
+            }
         }
     }
 
@@ -744,22 +1157,33 @@ impl Scheduler<'_, '_, '_> {
             let delta = deadline.saturating_sub(now);
             Duration::from_micros(delta)
         });
+        let drain_wait = self
+            .pending_drain
+            .as_ref()
+            .map(|d| d.deadline.saturating_duration_since(Instant::now()));
+        let combined_wait = match (next_timer_wait, drain_wait) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         let has_cancel = self.keep_running.is_some();
-        let wait_dur = match (next_timer_wait, has_cancel) {
+        let wait_dur = match (combined_wait, has_cancel) {
             (Some(d), true) => d.min(Duration::from_millis(types::REAL_CANCEL_POLL_MS)),
             (Some(d), false) => d,
             (None, true) => Duration::from_millis(types::REAL_CANCEL_POLL_MS),
             (None, false) => Duration::from_millis(50),
         };
+        let has_upgrade = self.upgrade_rx.is_some();
         let mut received = None;
         if let SchedulerDriver::Real {
             rx: Some(rx),
             in_flight,
             ..
         } = &mut self.driver
-            && *in_flight > 0
+            && (*in_flight > 0 || has_upgrade)
         {
-            if let Ok(done) = rx.recv_timeout(wait_dur) {
+            if let Ok(RealEvent::Io(done)) = rx.recv_timeout(wait_dur) {
                 *in_flight = in_flight.saturating_sub(1);
                 received = Some(done);
             }
@@ -779,9 +1203,11 @@ impl Scheduler<'_, '_, '_> {
             ..
         } = &mut self.driver
         {
-            while let Ok(done) = rx.try_recv() {
-                *in_flight = in_flight.saturating_sub(1);
-                completed.push(done);
+            while let Ok(ev) = rx.try_recv() {
+                if let RealEvent::Io(done) = ev {
+                    *in_flight = in_flight.saturating_sub(1);
+                    completed.push(done);
+                }
             }
         }
         for done in completed {
@@ -842,15 +1268,17 @@ impl Scheduler<'_, '_, '_> {
         else {
             return;
         };
+        let proc_gen = proc.generation;
+        let file = self.code_server.get(proc_gen).unwrap_or_else(|| self.code_server.current()).file();
         let res = finish_blocking_io(
             proc.heap.as_heap(),
-            &self.image.file.types,
+            &file.types,
             *pending,
             completion.done,
         );
         match res {
             Ok(val) => {
-                complete_host_op(&self.image.file, proc, dest_reg, next_pc, val);
+                complete_host_op(file, proc, dest_reg, next_pc, val);
                 self.ready_queue.push_back(completion.pid);
             }
             Err(err) => {
@@ -890,6 +1318,27 @@ impl Scheduler<'_, '_, '_> {
             }
         }
 
+        if pid != 0
+            && let Some((false, mboxes)) = self
+                .procs
+                .get(&pid)
+                .map(|p| (p.code_swap_pending, p.owned_mailboxes.clone()))
+            && let SchedulerDriver::Simulated(sim) = &mut self.driver
+            && sim.config.code_swap_rate_pct > 0
+            && (sim.next_u64() % 100) < u64::from(sim.config.code_swap_rate_pct)
+            && sim
+                .try_inject_fault(|| format!("code_swap(p{pid})"))
+                .is_some()
+        {
+            sim.log(format!("code_swap p{pid}"));
+            if let Some(p) = self.procs.get_mut(&pid) {
+                p.code_swap_pending = true;
+            }
+            for mbox_id in mboxes {
+                let _ = self.try_enqueue_signal(mbox_id, SignalKind::CodeSwap);
+            }
+        }
+
         let is_concurrent = self.live_children > 0 || self.driver.is_simulated();
         let reductions = if !is_concurrent {
             None
@@ -923,17 +1372,22 @@ impl Scheduler<'_, '_, '_> {
         let inspect_target = self.rewind_target.as_ref().and_then(|r| r.inspect.clone());
 
         let (step_outcome, next_total_steps, work_left, captured) = {
+            let img = self
+                .code_server
+                .get(proc.generation)
+                .unwrap_or_else(|| self.code_server.current())
+                .image();
             let observer = if pid == 0 {
                 self.observer.as_deref_mut()
             } else {
                 None
             };
             let mut ctx = ExecCtx {
-                file: &self.image.file,
-                decoded: &self.image.decoded,
-                constants: &self.image.constants,
-                captureless: &self.image.captureless_closures,
-                globals: Globals::ReadOnly(&self.image.globals),
+                file: &img.file,
+                decoded: &img.decoded,
+                constants: &img.constants,
+                captureless: &img.captureless_closures,
+                globals: Globals::ReadOnly(&img.globals),
                 heap: proc.heap.as_heap(),
                 host: self.host,
                 limits: proc.limits,
@@ -944,7 +1398,7 @@ impl Scheduler<'_, '_, '_> {
                 can_suspend: true,
                 offload_blocking_io: offload_io,
                 keep_running: self.keep_running.as_deref_mut(),
-                trace: self.image.trace.as_ref(),
+                trace: img.trace.as_ref(),
                 observer,
                 pause_at_step,
                 steps_done: self.total_steps,
@@ -1007,6 +1461,16 @@ impl Scheduler<'_, '_, '_> {
 
     fn handle_process_done(&mut self, pid: u64, outcome: ControlledOutcome) {
         if pid == 0 {
+            if matches!(outcome, ControlledOutcome::Returned(_))
+                && self
+                    .procs
+                    .get(&0)
+                    .is_some_and(|p| p.generation != self.code_server.current_id())
+                && self.code_server.current().main_fn.is_some()
+            {
+                let _ = self.reenter_main_in_current();
+                return;
+            }
             let final_outcome = match outcome {
                 ControlledOutcome::Cancelled if self.work_remaining == Some(0) => {
                     let defect = self.build_proc_defect(
@@ -1083,6 +1547,9 @@ impl Scheduler<'_, '_, '_> {
     }
 
     fn handle_clock_sleep(&mut self, pid: u64, req: ClockSleepRequest) {
+        let Some(proc_gen) = self.procs.get(&pid).map(|p| p.generation) else {
+            return;
+        };
         if let Some(player) = self.host.trace_player() {
             let res = {
                 let Some(proc) = self.procs.get(&pid) else {
@@ -1090,7 +1557,7 @@ impl Scheduler<'_, '_, '_> {
                 };
                 player.replay_host_call(
                     proc.heap.as_heap(),
-                    &self.image.file.types,
+                    &self.file_for_gen(proc_gen).types,
                     HostOpId::ClockSleep,
                     req.result_ty,
                 )
@@ -1128,7 +1595,7 @@ impl Scheduler<'_, '_, '_> {
                 .map(|_| Value::Unit)
                 .map_err(clone_host_error);
             recorder.record_host_op(
-                &self.image.file.types,
+                &self.file_for_gen(proc_gen).types,
                 HostOpId::ClockSleep,
                 req.result_ty,
                 &req.arg_types,
@@ -1196,6 +1663,7 @@ impl Scheduler<'_, '_, '_> {
             let Some(mut dead) = self.procs.remove(&dead_pid) else {
                 continue;
             };
+            let dead_gen = dead.generation;
             self.record_exit_reason(dead_pid, reason.clone());
             if let SchedulerDriver::Simulated(sim) = &mut self.driver {
                 sim.log(format!("exit p{dead_pid} reason={}", reason.describe()));
@@ -1287,6 +1755,9 @@ impl Scheduler<'_, '_, '_> {
             }
             drop(dead);
             self.drain_dropped_mailboxes();
+            if dead_gen != self.code_server.current_id() {
+                self.release_old_process_slot();
+            }
         }
     }
 

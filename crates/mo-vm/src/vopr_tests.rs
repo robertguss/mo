@@ -70,6 +70,8 @@ fn make_test_scheduler<'a>(
     procs.insert(
         0,
         ProcessVm {
+            generation: 1,
+            code_swap_pending: false,
             heap: ProcHeap::Borrowed(root_heap),
             limits,
             stack: empty_stack(),
@@ -88,7 +90,10 @@ fn make_test_scheduler<'a>(
     ready_queue.push_back(0);
     Scheduler {
         scheduler_id: 1,
-        image,
+        code_server: crate::code_server::CodeServer::single(image),
+        old_process_count: 0,
+        upgrade_rx: None,
+        pending_drain: None,
         host,
         root_limits: limits,
         root_hash_key: root_heap.hash_key(),
@@ -148,6 +153,8 @@ fn spawn_synthetic_child(
         mbox_id,
         MailboxSlot {
             owner_pid: child_pid,
+            generation: 1,
+            msg_ty: 0,
             capacity,
             queue: VecDeque::new(),
             data_count: 0,
@@ -168,6 +175,8 @@ fn spawn_synthetic_child(
     sched.procs.insert(
         child_pid,
         ProcessVm {
+            generation: 1,
+            code_swap_pending: false,
             heap: ProcHeap::Owned(Heap::new(65536)),
             limits: sched.root_limits,
             stack: empty_stack(),
@@ -205,6 +214,8 @@ fn run_fuzz_seed(
         root_mbox,
         MailboxSlot {
             owner_pid: 0,
+            generation: 1,
+            msg_ty: 0,
             capacity: 32,
             queue: VecDeque::new(),
             data_count: 0,
@@ -255,7 +266,11 @@ fn run_fuzz_seed(
                         let seq = sent_seq.entry((mbox_id, sender)).or_insert(0);
                         *seq += 1;
                         let payload = seq.to_le_bytes().to_vec();
-                        sched.enqueue_data(mbox_id, sender, payload);
+                        sched.enqueue_data(
+                            mbox_id,
+                            sender,
+                            super::types::MessageEncoding::SameGen(payload),
+                        );
                     }
                 }
             }
@@ -271,8 +286,12 @@ fn run_fuzz_seed(
                                     !seen_down.contains(&(mbox_id, sender)),
                                     "data from p{sender} delivered after Down on m{mbox_id}"
                                 );
+                                let raw = match &bytes {
+                                    super::types::MessageEncoding::SameGen(b)
+                                    | super::types::MessageEncoding::CrossGen(b) => b,
+                                };
                                 let mut arr = [0u8; 8];
-                                arr.copy_from_slice(&bytes[..8]);
+                                arr.copy_from_slice(&raw[..8]);
                                 let seq = u64::from_le_bytes(arr);
                                 let prev = recv_seq.entry((mbox_id, sender)).or_insert(0);
                                 if duplicate_rate_pct == 0 {
@@ -291,7 +310,7 @@ fn run_fuzz_seed(
                             MailboxEntry::Signal(SignalKind::Down { target_pid, .. }) => {
                                 seen_down.insert((mbox_id, target_pid));
                             }
-                            MailboxEntry::Signal(SignalKind::Exit { .. }) => {}
+                            MailboxEntry::Signal(SignalKind::Exit { .. } | SignalKind::CodeSwap) => {}
                         }
                     }
                 }
@@ -422,7 +441,11 @@ fn vopr_per_sender_fifo_holds_while_cross_sender_order_varies() -> Result<(), Bo
         };
         for seq in 0u64..6 {
             for sender in 1u64..=4 {
-                sched.enqueue_data(mbox_id, sender, seq.to_le_bytes().to_vec());
+                sched.enqueue_data(
+                    mbox_id,
+                    sender,
+                    super::types::MessageEncoding::SameGen(seq.to_le_bytes().to_vec()),
+                );
             }
         }
         let mut per_sender_last: HashMap<u64, u64> = HashMap::new();
@@ -431,8 +454,12 @@ fn vopr_per_sender_fifo_holds_while_cross_sender_order_varies() -> Result<(), Bo
             let MailboxEntry::Data { sender, bytes } = entry else {
                 return Err("unexpected signal".into());
             };
+            let raw = match &bytes {
+                super::types::MessageEncoding::SameGen(b)
+                | super::types::MessageEncoding::CrossGen(b) => b,
+            };
             let mut arr = [0u8; 8];
-            arr.copy_from_slice(&bytes[..8]);
+            arr.copy_from_slice(&raw[..8]);
             let seq = u64::from_le_bytes(arr);
             let expected = per_sender_last.get(&sender).map_or(0, |v| v + 1);
             assert_eq!(seq, expected, "per-sender FIFO broken for sender {sender}");

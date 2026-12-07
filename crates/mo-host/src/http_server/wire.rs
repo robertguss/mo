@@ -420,6 +420,20 @@ impl HttpListenerPool {
             *last_gen = cur_gen;
             return Ok((cloned, port));
         }
+        if port == 0 {
+            let reuse_key = guard
+                .iter()
+                .filter(|((h, _), (_, last_gen))| h == &key_host && *last_gen < cur_gen)
+                .map(|(k, _)| k.clone())
+                .min_by_key(|(_, p)| *p);
+            if let Some(key) = reuse_key
+                && let Some((existing, last_gen)) = guard.get_mut(&key)
+                && let Ok(cloned) = existing.try_clone()
+            {
+                *last_gen = cur_gen;
+                return Ok((cloned, key.1));
+            }
+        }
         let listener = TcpListener::bind((host, port)).map_err(|e| match e.kind() {
             ErrorKind::AddrInUse => HttpServerErr::AddressInUse(host.to_owned(), i64::from(port)),
             ErrorKind::PermissionDenied => {

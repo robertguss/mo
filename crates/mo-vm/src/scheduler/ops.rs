@@ -10,21 +10,28 @@ use mo_def::limits::{
     MO_LIMIT_PROCESS_MAX_CHILDREN, MO_LIMIT_PROCESS_MAX_LINKS, MO_LIMIT_PROCESS_MAX_MAILBOX,
     MO_LIMIT_PROCESS_MAX_MAILBOXES, MO_LIMIT_PROCESS_MAX_MONITORS, MO_LIMIT_PROCESS_MAX_MSG_BYTES,
 };
-use mo_heap::saved::{SavedError, encode_message};
+use mo_heap::saved::{SavedError, encode_message, encode_process_message};
 use mo_heap::{Heap, HeapError, MailboxHandle, ProcessPid, Value};
 use mo_host::HostError;
 
+use crate::code_server::resolve_swap_entry_name;
 use crate::spawn_seed::{SpawnSeedError, WorkerClosureSeed};
+use crate::swap_state::{
+    RetainedMailbox, SwapStateCtx, SwapStateError, verify_message_schema_equal,
+};
 use crate::{ControlledOutcome, Defect, Limits, RegState, VmStack, frame_size_bytes};
 
+use super::mailbox::{commit_mailbox_transcode, validate_mailbox_transcode};
 use super::sim::{SchedulerDriver, SimDriver};
 use super::types::{
-    ChildBudget, ExitReason, MailboxEntry, MailboxSlot, MonitorEntry, PROC_ERR_INVALID_TIMEOUT,
-    PROC_ERR_NOT_ALIVE, PROC_ERR_NOT_OWNER, PROC_ERR_TOO_MANY_LINKS, PROC_ERR_TOO_MANY_MONITORS,
-    ProcHeap, ProcState, ProcessOpRequest, ProcessVm, ProcessesCap, RECV_ERR_CLOSED,
-    RECV_ERR_TIMED_OUT, RecvWaiter, SEND_ERR_DEAD, SEND_ERR_FULL, SEND_ERR_TOO_LARGE,
-    SPAWN_ERR_INVALID_OPTIONS, SPAWN_ERR_SHUTDOWN, SPAWN_ERR_TOO_MANY_CHILDREN,
-    SPAWN_ERR_TOO_MANY_MAILBOXES, SendWaiter, SignalKind, StopWaiter, TimerEvent, WaitState,
+    ChildBudget, ExitReason, MailboxEntry, MailboxSlot, MessageEncoding, MonitorEntry,
+    PROC_ERR_INVALID_TIMEOUT, PROC_ERR_NOT_ALIVE, PROC_ERR_NOT_OWNER, PROC_ERR_TOO_MANY_LINKS,
+    PROC_ERR_TOO_MANY_MONITORS, ProcHeap, ProcState, ProcessOpRequest, ProcessVm, ProcessesCap,
+    RECV_ERR_CLOSED, RECV_ERR_TIMED_OUT, RecvWaiter, SEND_ERR_DEAD, SEND_ERR_FULL,
+    SEND_ERR_TOO_LARGE, SPAWN_ERR_INVALID_OPTIONS, SPAWN_ERR_SHUTDOWN,
+    SPAWN_ERR_TOO_MANY_CHILDREN, SPAWN_ERR_TOO_MANY_MAILBOXES, SWAP_ERR_ENTRY_NOT_FOUND,
+    SWAP_ERR_NOT_OWNER, SWAP_ERR_SCHEMA_MISMATCH, SWAP_ERR_UNTRANSFERABLE_STATE, SendWaiter,
+    SignalKind, StopWaiter, TimerEvent, WaitState,
 };
 use super::{Scheduler, complete_host_op};
 
@@ -53,6 +60,8 @@ impl Scheduler<'_, '_, '_> {
             HostOpId::MailboxTrapExits => self.op_mailbox_trap_exits(pid, req),
             HostOpId::MailboxLen => self.op_mailbox_len(pid, req),
             HostOpId::MailboxClose => self.op_mailbox_close(pid, req),
+            HostOpId::ProcessSwap => self.op_process_swap(pid, req),
+            HostOpId::ProcessCodeUpgraded => self.op_code_upgraded(pid, req),
             HostOpId::HttpListenerAcceptSpawn
             | HostOpId::HttpServerFakeOpen
             | HostOpId::HttpServerFakeWs
@@ -173,7 +182,8 @@ impl Scheduler<'_, '_, '_> {
             );
             return;
         }
-        let ok_ty = self.image.file.types.get(req.result_ty).cases[0].fields[0].ty;
+        let file = self.file_for_proc(pid);
+        let ok_ty = file.types.get(req.result_ty).cases[0].fields[0].ty;
         let narrowed = Arc::new(ProcessesCap {
             scheduler_id: AtomicU64::new(self.scheduler_id),
             simulated_seed: cap.simulated_seed,
@@ -184,9 +194,10 @@ impl Scheduler<'_, '_, '_> {
             let Some(proc) = self.procs.get(&pid) else {
                 return;
             };
+            let types = &self.file_for_proc(pid).types;
             let heap = proc.heap.as_heap();
             heap.alloc_capability(Capability::Processes, ok_ty, Rc::new(narrowed))
-                .and_then(|v| heap.make_result(&self.image.file.types, req.result_ty, Ok(v)))
+                .and_then(|v| heap.make_result(types, req.result_ty, Ok(v)))
         };
         self.finish_op_result(pid, req.dest_reg, req.next_pc, val);
     }
@@ -223,11 +234,15 @@ impl Scheduler<'_, '_, '_> {
             );
             return;
         }
-        let types = &self.image.file.types;
+        let Some(proc_gen) = self.procs.get(&pid).map(|p| p.generation) else {
+            return;
+        };
+        let types = &self.file_for_gen(proc_gen).types;
         let tuple_ty = types.get(req.result_ty).cases[0].fields[0].ty;
         let tuple_def = types.get(tuple_ty);
         let pid_ty = tuple_def.parameters[0];
         let mbox_ty = tuple_def.parameters[1];
+        let msg_ty = types.get(mbox_ty).parameters[0];
         let Some(tuple_layout) = types.find_tuple_layout(tuple_ty) else {
             self.fail_internal(pid, "missing tuple layout for open_mailbox");
             return;
@@ -240,6 +255,7 @@ impl Scheduler<'_, '_, '_> {
             let Some(proc) = self.procs.get(&pid) else {
                 return;
             };
+            let types = &self.file_for_gen(proc_gen).types;
             let heap = proc.heap.as_heap();
             let pid_cap = heap.alloc_capability(
                 Capability::Pid,
@@ -272,6 +288,8 @@ impl Scheduler<'_, '_, '_> {
                     mailbox_id,
                     MailboxSlot {
                         owner_pid: pid,
+                        generation: proc_gen,
+                        msg_ty,
                         capacity: capacity as usize,
                         queue: VecDeque::new(),
                         data_count: 0,
@@ -367,13 +385,20 @@ impl Scheduler<'_, '_, '_> {
             .unwrap_or(self.root_limits.heap_size)
             .min(self.root_limits.heap_size);
 
+        let Some(parent_gen) = self.procs.get(&pid).map(|p| p.generation) else {
+            return;
+        };
         let seed_res = {
             let Some(proc) = self.procs.get(&pid) else {
                 return;
             };
+            let file = self.code_server.get(parent_gen).map_or_else(
+                || self.code_server.current().file(),
+                |g| g.file(),
+            );
             WorkerClosureSeed::snapshot(
                 proc.heap.as_heap(),
-                &self.image.file,
+                file,
                 self.host,
                 &req.args[2],
                 child_heap_limit,
@@ -403,13 +428,18 @@ impl Scheduler<'_, '_, '_> {
         let mailbox_id = self.next_mailbox_id;
         self.next_mailbox_id += 1;
         let closed = Rc::new(Cell::new(false));
-        let types = &self.image.file.types;
-        let ok_pid_ty = types.get(req.result_ty).cases[0].fields[0].ty;
+        let (ok_pid_ty, msg_ty) = {
+            let types = &self.file_for_gen(parent_gen).types;
+            let pid_ty = types.get(req.result_ty).cases[0].fields[0].ty;
+            let msg_ty = types.get(pid_ty).parameters[0];
+            (pid_ty, msg_ty)
+        };
 
         let parent_result = {
             let Some(proc) = self.procs.get(&pid) else {
                 return;
             };
+            let types = &self.file_for_gen(parent_gen).types;
             let heap = proc.heap.as_heap();
             heap.alloc_capability(
                 Capability::Pid,
@@ -432,12 +462,17 @@ impl Scheduler<'_, '_, '_> {
 
         cap.budget.reserve();
         self.live_children += 1;
+        if parent_gen != self.code_server.current_id() {
+            self.old_process_count += 1;
+        }
         self.trace_scheduling = true;
 
         self.mailboxes.insert(
             mailbox_id,
             MailboxSlot {
                 owner_pid: child_pid,
+                generation: parent_gen,
+                msg_ty,
                 capacity: capacity as usize,
                 queue: VecDeque::new(),
                 data_count: 0,
@@ -459,6 +494,7 @@ impl Scheduler<'_, '_, '_> {
         let child_init = match seed_opt {
             None => Err(ExitReason::OutOfMemory),
             Some(seed) => self.init_child_stack(
+                parent_gen,
                 seed,
                 &child_heap,
                 child_limits,
@@ -484,6 +520,8 @@ impl Scheduler<'_, '_, '_> {
                 self.procs.insert(
                     child_pid,
                     ProcessVm {
+                        generation: parent_gen,
+                        code_swap_pending: false,
                         heap: ProcHeap::Owned(child_heap),
                         limits: child_limits,
                         stack,
@@ -505,6 +543,8 @@ impl Scheduler<'_, '_, '_> {
                 self.procs.insert(
                     child_pid,
                     ProcessVm {
+                        generation: parent_gen,
+                        code_swap_pending: false,
                         heap: ProcHeap::Owned(child_heap),
                         limits: child_limits,
                         stack: VmStack {
@@ -530,8 +570,13 @@ impl Scheduler<'_, '_, '_> {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "initializing a child process stack binds generation, closure seed, heap, limits, ids, and close flag"
+    )]
     fn init_child_stack(
         &mut self,
+        gen_id: u64,
         seed: WorkerClosureSeed,
         child_heap: &Heap,
         child_limits: Limits,
@@ -540,7 +585,8 @@ impl Scheduler<'_, '_, '_> {
         closed: &Rc<Cell<bool>>,
     ) -> Result<(VmStack, usize), ExitReason> {
         let seed_fn = seed.function;
-        if let Some(ref cell) = self.image.trace {
+        let image = self.code_server.image_for(gen_id);
+        if let Some(ref cell) = image.trace {
             let mut tr = cell.borrow_mut();
             if let Some(ref mut entered) = tr.entered
                 && let Some(slot) = entered.get_mut(seed_fn as usize)
@@ -548,7 +594,7 @@ impl Scheduler<'_, '_, '_> {
                 *slot = true;
             }
         }
-        let fn_def = &self.image.file.functions[seed_fn as usize];
+        let fn_def = &image.file.functions[seed_fn as usize];
         let stack_bytes = frame_size_bytes(fn_def.register_types.len());
         if child_limits.call_depth < 1 || stack_bytes > child_limits.stack_size {
             return Err(ExitReason::stopped("out of stack"));
@@ -567,7 +613,7 @@ impl Scheduler<'_, '_, '_> {
             )
             .map_err(|_| ExitReason::OutOfMemory)?;
         let closure_val = seed
-            .restore(child_heap, &self.image.file.types, self.host)
+            .restore(child_heap, &image.file.types, self.host)
             .map_err(|err| match err {
                 SpawnSeedError::OutOfMemory | SpawnSeedError::ChildOutOfMemory => {
                     ExitReason::OutOfMemory
@@ -575,7 +621,7 @@ impl Scheduler<'_, '_, '_> {
                 _ => ExitReason::stopped("failed to restore worker closure"),
             })?;
         let mut stack =
-            VmStack::with_initial_frame(&self.image.file, seed_fn, vec![mbox_val], stack_bytes);
+            VmStack::with_initial_frame(&image.file, seed_fn, vec![mbox_val], stack_bytes);
         let env_slot = fn_def.parameters.len();
         if env_slot < stack.regs.len() {
             stack.regs[env_slot] = closure_val;
@@ -646,14 +692,15 @@ impl Scheduler<'_, '_, '_> {
         let monitor_id = self.next_monitor_id;
         self.next_monitor_id += 1;
 
-        let ok_ty = self.image.file.types.get(req.result_ty).cases[0].fields[0].ty;
+        let ok_ty = self.file_for_proc(pid).types.get(req.result_ty).cases[0].fields[0].ty;
         let res = {
             let Some(proc) = self.procs.get(&pid) else {
                 return;
             };
+            let types = &self.file_for_proc(pid).types;
             let heap = proc.heap.as_heap();
             heap.alloc_capability(Capability::MonitorRef, ok_ty, Rc::new(monitor_id))
-                .and_then(|v| heap.make_result(&self.image.file.types, req.result_ty, Ok(v)))
+                .and_then(|v| heap.make_result(types, req.result_ty, Ok(v)))
         };
         let val = match res {
             Ok(v) => v,
@@ -966,18 +1013,36 @@ impl Scheduler<'_, '_, '_> {
             self.finish_send_err(pid, req.dest_reg, req.result_ty, req.next_pc, SEND_ERR_DEAD);
             return;
         };
-        if target.scheduler_id != self.scheduler_id
-            || !self.mailboxes.contains_key(&target.mailbox_id)
-        {
+        if target.scheduler_id != self.scheduler_id {
             self.finish_send_err(pid, req.dest_reg, req.result_ty, req.next_pc, SEND_ERR_DEAD);
             return;
         }
-        let bytes = match encode_message(
-            &self.image.file.types,
-            req.arg_types[1],
-            &req.args[1],
-            MO_LIMIT_PROCESS_MAX_MSG_BYTES as usize,
-        ) {
+        let Some(slot_gen) = self.mailboxes.get(&target.mailbox_id).map(|m| m.generation) else {
+            self.finish_send_err(pid, req.dest_reg, req.result_ty, req.next_pc, SEND_ERR_DEAD);
+            return;
+        };
+        let Some(sender_gen) = self.procs.get(&pid).map(|p| p.generation) else {
+            return;
+        };
+        let sender_types = &self.file_for_gen(sender_gen).types;
+        let encoded = if sender_gen == slot_gen {
+            encode_message(
+                sender_types,
+                req.arg_types[1],
+                &req.args[1],
+                MO_LIMIT_PROCESS_MAX_MSG_BYTES as usize,
+            )
+            .map(MessageEncoding::SameGen)
+        } else {
+            encode_process_message(
+                sender_types,
+                req.arg_types[1],
+                &req.args[1],
+                MO_LIMIT_PROCESS_MAX_MSG_BYTES as usize,
+            )
+            .map(MessageEncoding::CrossGen)
+        };
+        let bytes = match encoded {
             Ok(b) => b,
             Err(SavedError::TooLarge | SavedError::Depth | SavedError::Nodes) => {
                 self.finish_send_err(
@@ -1020,18 +1085,36 @@ impl Scheduler<'_, '_, '_> {
             self.finish_send_err(pid, req.dest_reg, req.result_ty, req.next_pc, SEND_ERR_DEAD);
             return;
         };
-        if target.scheduler_id != self.scheduler_id
-            || !self.mailboxes.contains_key(&target.mailbox_id)
-        {
+        if target.scheduler_id != self.scheduler_id {
             self.finish_send_err(pid, req.dest_reg, req.result_ty, req.next_pc, SEND_ERR_DEAD);
             return;
         }
-        let bytes = match encode_message(
-            &self.image.file.types,
-            req.arg_types[1],
-            &req.args[1],
-            MO_LIMIT_PROCESS_MAX_MSG_BYTES as usize,
-        ) {
+        let Some(slot_gen) = self.mailboxes.get(&target.mailbox_id).map(|m| m.generation) else {
+            self.finish_send_err(pid, req.dest_reg, req.result_ty, req.next_pc, SEND_ERR_DEAD);
+            return;
+        };
+        let Some(sender_gen) = self.procs.get(&pid).map(|p| p.generation) else {
+            return;
+        };
+        let sender_types = &self.file_for_gen(sender_gen).types;
+        let encoded = if sender_gen == slot_gen {
+            encode_message(
+                sender_types,
+                req.arg_types[1],
+                &req.args[1],
+                MO_LIMIT_PROCESS_MAX_MSG_BYTES as usize,
+            )
+            .map(MessageEncoding::SameGen)
+        } else {
+            encode_process_message(
+                sender_types,
+                req.arg_types[1],
+                &req.args[1],
+                MO_LIMIT_PROCESS_MAX_MSG_BYTES as usize,
+            )
+            .map(MessageEncoding::CrossGen)
+        };
+        let bytes = match encoded {
             Ok(b) => b,
             Err(SavedError::TooLarge | SavedError::Depth | SavedError::Nodes) => {
                 self.finish_send_err(
@@ -1244,8 +1327,15 @@ impl Scheduler<'_, '_, '_> {
     }
 
     pub(super) fn finish_op_ok(&mut self, pid: u64, dest_reg: u32, next_pc: u32, val: Value) {
+        let Some(proc_gen) = self.procs.get(&pid).map(|p| p.generation) else {
+            return;
+        };
+        let file = self.code_server.get(proc_gen).map_or_else(
+            || self.code_server.current().file(),
+            |g| g.file(),
+        );
         if let Some(proc) = self.procs.get_mut(&pid) {
-            complete_host_op(&self.image.file, proc, dest_reg, next_pc, val);
+            complete_host_op(file, proc, dest_reg, next_pc, val);
             self.ready_queue.push_back(pid);
         }
     }
@@ -1268,9 +1358,10 @@ impl Scheduler<'_, '_, '_> {
             let Some(proc) = self.procs.get(&pid) else {
                 return;
             };
+            let types = &self.file_for_gen(proc.generation).types;
             proc.heap
                 .as_heap()
-                .make_result(&self.image.file.types, result_ty, Ok(Value::Unit))
+                .make_result(types, result_ty, Ok(Value::Unit))
         };
         self.finish_op_result(pid, dest_reg, next_pc, res);
     }
@@ -1284,7 +1375,10 @@ impl Scheduler<'_, '_, '_> {
         tag: u32,
         push_ready: bool,
     ) {
-        let types = &self.image.file.types;
+        let Some(proc_gen) = self.procs.get(&pid).map(|p| p.generation) else {
+            return;
+        };
+        let types = &self.file_for_gen(proc_gen).types;
         let err_ty = types.get(result_ty).cases[1].fields[0].ty;
         let res = {
             let Some(proc) = self.procs.get(&pid) else {
@@ -1296,8 +1390,12 @@ impl Scheduler<'_, '_, '_> {
         };
         match res {
             Ok(val) => {
+                let file = self.code_server.get(proc_gen).map_or_else(
+                    || self.code_server.current().file(),
+                    |g| g.file(),
+                );
                 if let Some(proc) = self.procs.get_mut(&pid) {
-                    complete_host_op(&self.image.file, proc, dest_reg, next_pc, val);
+                    complete_host_op(file, proc, dest_reg, next_pc, val);
                     if push_ready {
                         self.ready_queue.push_back(pid);
                     }
@@ -1305,6 +1403,288 @@ impl Scheduler<'_, '_, '_> {
             }
             Err(_) => self.handle_oom(pid),
         }
+    }
+
+    pub(super) fn finish_swap_err(
+        &mut self,
+        pid: u64,
+        dest_reg: u32,
+        result_ty: u32,
+        next_pc: u32,
+        tag: u32,
+    ) {
+        self.finish_unit_enum_err(pid, dest_reg, result_ty, next_pc, tag, true);
+    }
+
+    fn op_code_upgraded(&mut self, pid: u64, req: ProcessOpRequest) {
+        let _ = self.bind_processes_cap(&req.args[0]);
+        let cur_gen = self.code_server.current_id();
+        let upgraded = self
+            .procs
+            .get(&pid)
+            .is_some_and(|p| p.generation != cur_gen || p.code_swap_pending);
+        self.finish_op_ok(pid, req.dest_reg, req.next_pc, Value::Bool(upgraded));
+    }
+
+    fn op_process_swap(&mut self, pid: u64, req: ProcessOpRequest) {
+        let Some((old_gen, proc_limits)) = self.procs.get(&pid).map(|p| (p.generation, p.limits))
+        else {
+            return;
+        };
+        let cur_gen = self.code_server.current_id();
+        let Some(mbox) = req.args[0]
+            .as_capability()
+            .inner
+            .downcast_ref::<MailboxHandle>()
+        else {
+            self.finish_swap_err(pid, req.dest_reg, req.result_ty, req.next_pc, SWAP_ERR_NOT_OWNER);
+            return;
+        };
+        let primary_mailbox_id = mbox.mailbox_id;
+        if mbox.scheduler_id != self.scheduler_id
+            || mbox.owner_pid != pid
+            || !self.mailboxes.contains_key(&primary_mailbox_id)
+        {
+            self.finish_swap_err(pid, req.dest_reg, req.result_ty, req.next_pc, SWAP_ERR_NOT_OWNER);
+            return;
+        }
+        let Some(old_slot) = self.code_server.get(old_gen) else {
+            self.fail_internal(pid, "missing old code generation during swap");
+            return;
+        };
+        let Some(entry_name) = resolve_swap_entry_name(old_slot.file(), &req.args[1]) else {
+            self.finish_swap_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                SWAP_ERR_ENTRY_NOT_FOUND,
+            );
+            return;
+        };
+        let cur_slot = self.code_server.current();
+        let Some(&new_fn_idx) = cur_slot.fn_by_name.get(&entry_name) else {
+            self.finish_swap_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                SWAP_ERR_ENTRY_NOT_FOUND,
+            );
+            return;
+        };
+        let cur_file = cur_slot.file();
+        let cur_fn = &cur_file.functions[new_fn_idx as usize];
+        if cur_fn.parameters.len() != 2
+            || cur_file.types.get(cur_fn.parameters[0].ty).capability != Some(Capability::Mailbox)
+            || cur_file.types.get(cur_fn.result_type).kind != mo_bytecode::TypeKind::Unit
+        {
+            self.finish_swap_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                SWAP_ERR_SCHEMA_MISMATCH,
+            );
+            return;
+        }
+
+        let old_file = old_slot.file();
+        let old_mbox_ty = req.arg_types[0];
+        let old_msg_ty = old_file.types.get(old_mbox_ty).parameters[0];
+        let cur_mbox_ty = cur_fn.parameters[0].ty;
+        let cur_msg_ty = cur_file.types.get(cur_mbox_ty).parameters[0];
+        let old_state_ty = req.arg_types[2];
+        let cur_state_ty = cur_fn.parameters[1].ty;
+
+        let primary_schema =
+            match verify_message_schema_equal(&old_file.types, old_msg_ty, &cur_file.types, cur_msg_ty) {
+                Ok(s) => s,
+                Err(_) => {
+                    self.finish_swap_err(
+                        pid,
+                        req.dest_reg,
+                        req.result_ty,
+                        req.next_pc,
+                        SWAP_ERR_SCHEMA_MISMATCH,
+                    );
+                    return;
+                }
+            };
+
+        let stack_bytes = frame_size_bytes(cur_fn.register_types.len());
+        if proc_limits.call_depth < 1 || stack_bytes > proc_limits.stack_size {
+            self.fail_bug(pid, "out of stack");
+            return;
+        }
+
+        let new_heap = Heap::new_with_hash_key(proc_limits.heap_size, self.root_hash_key);
+        let new_inbox = match new_heap.alloc_capability(
+            Capability::Mailbox,
+            cur_mbox_ty,
+            Rc::clone(&req.args[0].as_capability().inner),
+        ) {
+            Ok(v) => v,
+            Err(_) => {
+                self.handle_oom(pid);
+                return;
+            }
+        };
+
+        let rehydrate_res = {
+            let Some(proc) = self.procs.get(&pid) else {
+                return;
+            };
+            let mut swap_ctx = SwapStateCtx::new(
+                old_file,
+                cur_file,
+                &old_slot.actors_by_name,
+                &cur_slot.actors_by_name,
+                &cur_slot.external_actors,
+                old_gen == cur_gen,
+                self.scheduler_id,
+                pid,
+                proc.heap.as_heap(),
+                &new_heap,
+            );
+            swap_ctx.retained_mailboxes.push(RetainedMailbox {
+                mailbox_id: primary_mailbox_id,
+                old_msg_ty,
+                cur_msg_ty,
+            });
+            swap_ctx
+                .rehydrate(old_state_ty, cur_state_ty, &req.args[2])
+                .map(|val| (val, swap_ctx.retained_mailboxes))
+        };
+        let (new_state, retained_mailboxes) = match rehydrate_res {
+            Ok(pair) => pair,
+            Err(SwapStateError::NotOwner) => {
+                self.finish_swap_err(pid, req.dest_reg, req.result_ty, req.next_pc, SWAP_ERR_NOT_OWNER);
+                return;
+            }
+            Err(SwapStateError::SchemaMismatch) => {
+                self.finish_swap_err(
+                    pid,
+                    req.dest_reg,
+                    req.result_ty,
+                    req.next_pc,
+                    SWAP_ERR_SCHEMA_MISMATCH,
+                );
+                return;
+            }
+            Err(SwapStateError::UntransferableState) => {
+                self.finish_swap_err(
+                    pid,
+                    req.dest_reg,
+                    req.result_ty,
+                    req.next_pc,
+                    SWAP_ERR_UNTRANSFERABLE_STATE,
+                );
+                return;
+            }
+            Err(SwapStateError::OutOfMemory) => {
+                self.handle_oom(pid);
+                return;
+            }
+        };
+
+        for rm in &retained_mailboxes {
+            let Some(slot) = self.mailboxes.get(&rm.mailbox_id) else {
+                self.finish_swap_err(pid, req.dest_reg, req.result_ty, req.next_pc, SWAP_ERR_NOT_OWNER);
+                return;
+            };
+            let schema_buf;
+            let schema: &[u8] = if rm.mailbox_id == primary_mailbox_id {
+                &primary_schema
+            } else {
+                schema_buf = match verify_message_schema_equal(
+                    &old_file.types,
+                    rm.old_msg_ty,
+                    &cur_file.types,
+                    rm.cur_msg_ty,
+                ) {
+                    Ok(s) => s,
+                    Err(_) => {
+                        self.finish_swap_err(
+                            pid,
+                            req.dest_reg,
+                            req.result_ty,
+                            req.next_pc,
+                            SWAP_ERR_SCHEMA_MISMATCH,
+                        );
+                        return;
+                    }
+                };
+                &schema_buf
+            };
+            if validate_mailbox_transcode(
+                &slot.queue,
+                &slot.send_waiters,
+                slot.generation,
+                cur_gen,
+                rm.old_msg_ty,
+                schema,
+            )
+            .is_err()
+            {
+                self.finish_swap_err(
+                    pid,
+                    req.dest_reg,
+                    req.result_ty,
+                    req.next_pc,
+                    SWAP_ERR_SCHEMA_MISMATCH,
+                );
+                return;
+            }
+        }
+
+        if let Some(ref cell) = cur_slot.image().trace {
+            let mut tr = cell.borrow_mut();
+            if let Some(ref mut entered) = tr.entered
+                && let Some(slot) = entered.get_mut(new_fn_idx as usize)
+            {
+                *slot = true;
+            }
+        }
+
+        let new_stack =
+            VmStack::with_initial_frame(cur_file, new_fn_idx, vec![new_inbox, new_state], stack_bytes);
+
+        for rm in &retained_mailboxes {
+            if let Some(slot) = self.mailboxes.get_mut(&rm.mailbox_id) {
+                commit_mailbox_transcode(
+                    &mut slot.queue,
+                    &mut slot.send_waiters,
+                    slot.generation,
+                    cur_gen,
+                    rm.cur_msg_ty,
+                );
+                slot.generation = cur_gen;
+                slot.msg_ty = rm.cur_msg_ty;
+            }
+        }
+
+        let old_stack_and_heap = if let Some(proc) = self.procs.get_mut(&pid) {
+            proc.generation = cur_gen;
+            proc.code_swap_pending = false;
+            proc.state = ProcState::Runnable;
+            proc.stack_bytes = stack_bytes;
+            let prev_stack = std::mem::replace(&mut proc.stack, new_stack);
+            let prev_heap = std::mem::replace(&mut proc.heap, ProcHeap::Owned(new_heap));
+            Some((prev_stack, prev_heap))
+        } else {
+            None
+        };
+        drop(old_stack_and_heap);
+        self.drain_dropped_mailboxes();
+
+        if old_gen != cur_gen {
+            self.release_old_process_slot();
+        }
+        if let SchedulerDriver::Simulated(sim) = &mut self.driver {
+            sim.log(format!("swap_ok p{pid} entry={entry_name}"));
+        }
+        self.ready_queue.push_back(pid);
     }
 
     pub(super) fn finish_send_err(
@@ -1460,7 +1840,7 @@ impl Scheduler<'_, '_, '_> {
             };
         };
         crate::build_defect_from_stack(
-            &self.image.file,
+            self.file_for_gen(proc.generation),
             &proc.stack,
             reason,
             limit_name,

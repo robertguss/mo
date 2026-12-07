@@ -46,11 +46,15 @@ impl Scheduler<'_, '_, '_> {
         err: &HttpServerErr,
         trace_args: Option<(&[u32], &[mo_heap::Value])>,
     ) {
+        let Some(proc_gen) = self.procs.get(&pid).map(|p| p.generation) else {
+            return;
+        };
+        let types = &self.file_for_gen(proc_gen).types;
         let val = {
             let Some(proc) = self.procs.get(&pid) else {
                 return;
             };
-            make_http_err(proc.heap.as_heap(), &self.image.file.types, result_ty, err)
+            make_http_err(proc.heap.as_heap(), types, result_ty, err)
         };
         if let Some((arg_types, recorded_args)) = trace_args
             && let Some(recorder) = self.host.trace_recorder()
@@ -67,7 +71,7 @@ impl Scheduler<'_, '_, '_> {
                 HostError::Internal { reason } => HostError::Internal { reason },
             });
             recorder.record_host_op(
-                &self.image.file.types,
+                &self.file_for_gen(proc_gen).types,
                 HostOpId::HttpListenerAcceptSpawn,
                 result_ty,
                 arg_types,
@@ -116,13 +120,17 @@ impl Scheduler<'_, '_, '_> {
         };
         let is_fake = is_fake_listener(&req.args[0]);
         let child_heap_limit = self.root_limits.heap_size;
+        let Some(parent_gen) = self.procs.get(&pid).map(|p| p.generation) else {
+            return;
+        };
+        let parent_file = self.code_server.file_for(parent_gen);
         let seed_res = {
             let Some(proc) = self.procs.get(&pid) else {
                 return;
             };
             WorkerClosureSeed::snapshot(
                 proc.heap.as_heap(),
-                &self.image.file,
+                parent_file,
                 self.host,
                 &req.args[3],
                 child_heap_limit,
@@ -156,7 +164,7 @@ impl Scheduler<'_, '_, '_> {
                 };
                 player.replay_host_call(
                     proc.heap.as_heap(),
-                    &self.image.file.types,
+                    &self.file_for_gen(parent_gen).types,
                     HostOpId::HttpListenerAcceptSpawn,
                     req.result_ty,
                 )
@@ -331,9 +339,12 @@ impl Scheduler<'_, '_, '_> {
             );
             return;
         }
+        let Some(parent_gen) = self.procs.get(&pid).map(|p| p.generation) else {
+            return;
+        };
         let child_pid = self.next_pid;
         self.next_pid += 1;
-        let types = &self.image.file.types;
+        let types = &self.file_for_gen(parent_gen).types;
         let ok_pid_ty = types.get(result_ty).cases[0].fields[0].ty;
         let parent_result = {
             let Some(proc) = self.procs.get(&pid) else {
@@ -354,7 +365,7 @@ impl Scheduler<'_, '_, '_> {
             && let Some(recorder) = self.host.trace_recorder()
         {
             recorder.record_host_op(
-                &self.image.file.types,
+                &self.file_for_gen(parent_gen).types,
                 HostOpId::HttpListenerAcceptSpawn,
                 result_ty,
                 arg_types,
@@ -365,6 +376,9 @@ impl Scheduler<'_, '_, '_> {
 
         budget.reserve();
         self.live_children += 1;
+        if parent_gen != self.code_server.current_id() {
+            self.old_process_count += 1;
+        }
         self.trace_scheduling = true;
 
         let child_limits = Limits {
@@ -376,7 +390,9 @@ impl Scheduler<'_, '_, '_> {
 
         let child_init = match seed_opt {
             None => Err(ExitReason::OutOfMemory),
-            Some(seed) => self.init_http_child_stack(seed, &child_heap, child_limits, accepted),
+            Some(seed) => {
+                self.init_http_child_stack(parent_gen, seed, &child_heap, child_limits, accepted)
+            }
         };
         if let SchedulerDriver::Simulated(sim) = &mut self.driver {
             sim.log(format!("http_accept_spawn p{child_pid} from=p{pid}"));
@@ -387,6 +403,8 @@ impl Scheduler<'_, '_, '_> {
                 self.procs.insert(
                     child_pid,
                     ProcessVm {
+                        generation: parent_gen,
+                        code_swap_pending: false,
                         heap: ProcHeap::Owned(child_heap),
                         limits: child_limits,
                         stack,
@@ -408,6 +426,8 @@ impl Scheduler<'_, '_, '_> {
                 self.procs.insert(
                     child_pid,
                     ProcessVm {
+                        generation: parent_gen,
+                        code_swap_pending: false,
                         heap: ProcHeap::Owned(child_heap),
                         limits: child_limits,
                         stack: VmStack {
@@ -435,13 +455,15 @@ impl Scheduler<'_, '_, '_> {
 
     fn init_http_child_stack(
         &mut self,
+        parent_gen: u64,
         seed: WorkerClosureSeed,
         child_heap: &Heap,
         child_limits: Limits,
         accepted: AcceptedExchange,
     ) -> Result<(VmStack, usize), ExitReason> {
         let seed_fn = seed.function;
-        if let Some(ref cell) = self.image.trace {
+        let img = self.code_server.image_for(parent_gen);
+        if let Some(ref cell) = img.trace {
             let mut tr = cell.borrow_mut();
             if let Some(ref mut entered) = tr.entered
                 && let Some(slot) = entered.get_mut(seed_fn as usize)
@@ -449,7 +471,7 @@ impl Scheduler<'_, '_, '_> {
                 *slot = true;
             }
         }
-        let fn_def = &self.image.file.functions[seed_fn as usize];
+        let fn_def = &img.file.functions[seed_fn as usize];
         let stack_bytes = frame_size_bytes(fn_def.register_types.len());
         if child_limits.call_depth < 1 || stack_bytes > child_limits.stack_size {
             return Err(ExitReason::stopped("out of stack"));
@@ -458,7 +480,7 @@ impl Scheduler<'_, '_, '_> {
         let exchange_val = alloc_accepted_exchange(child_heap, exchange_ty, accepted)
             .map_err(|_| ExitReason::OutOfMemory)?;
         let closure_val = seed
-            .restore(child_heap, &self.image.file.types, self.host)
+            .restore(child_heap, &img.file.types, self.host)
             .map_err(|err| match err {
                 SpawnSeedError::OutOfMemory | SpawnSeedError::ChildOutOfMemory => {
                     ExitReason::OutOfMemory
@@ -466,7 +488,7 @@ impl Scheduler<'_, '_, '_> {
                 _ => ExitReason::stopped("failed to restore HTTP handler closure"),
             })?;
         let mut stack =
-            VmStack::with_initial_frame(&self.image.file, seed_fn, vec![exchange_val], stack_bytes);
+            VmStack::with_initial_frame(&img.file, seed_fn, vec![exchange_val], stack_bytes);
         let env_slot = fn_def.parameters.len();
         if env_slot < stack.regs.len() {
             stack.regs[env_slot] = closure_val;
@@ -502,12 +524,8 @@ impl Scheduler<'_, '_, '_> {
             let Some(proc) = self.procs.get(&pid) else {
                 return;
             };
-            poll_fake_open(
-                &waiter,
-                proc.heap.as_heap(),
-                &self.image.file.types,
-                req.result_ty,
-            )
+            let types = &self.file_for_gen(proc.generation).types;
+            poll_fake_open(&waiter, proc.heap.as_heap(), types, req.result_ty)
         };
         match poll {
             FakePoll::Ready(Ok(val)) => self.finish_op_ok(pid, req.dest_reg, req.next_pc, val),
@@ -566,12 +584,8 @@ impl Scheduler<'_, '_, '_> {
             let Some(proc) = self.procs.get(&pid) else {
                 return;
             };
-            poll_fake_ws(
-                &waiter,
-                proc.heap.as_heap(),
-                &self.image.file.types,
-                req.result_ty,
-            )
+            let types = &self.file_for_gen(proc.generation).types;
+            poll_fake_ws(&waiter, proc.heap.as_heap(), types, req.result_ty)
         };
         match poll {
             FakePoll::Ready(Ok(val)) => self.finish_op_ok(pid, req.dest_reg, req.next_pc, val),
@@ -620,11 +634,12 @@ impl Scheduler<'_, '_, '_> {
             let Some(proc) = self.procs.get(&pid) else {
                 return;
             };
+            let types = &self.file_for_gen(proc.generation).types;
             poll_fake_body_reader(
                 &req.args[0],
                 max_bytes,
                 proc.heap.as_heap(),
-                &self.image.file.types,
+                types,
                 req.result_ty,
             )
         };
@@ -675,12 +690,8 @@ impl Scheduler<'_, '_, '_> {
             let Some(proc) = self.procs.get(&pid) else {
                 return;
             };
-            poll_fake_ws_receive(
-                &req.args[0],
-                proc.heap.as_heap(),
-                &self.image.file.types,
-                req.result_ty,
-            )
+            let types = &self.file_for_gen(proc.generation).types;
+            poll_fake_ws_receive(&req.args[0], proc.heap.as_heap(), types, req.result_ty)
         };
         match poll {
             FakePoll::Ready(Ok(val)) => self.finish_op_ok(pid, req.dest_reg, req.next_pc, val),
@@ -827,7 +838,8 @@ impl Scheduler<'_, '_, '_> {
                         let Some(p) = self.procs.get(&pid) else {
                             continue;
                         };
-                        poll_fake_open(&waiter, p.heap.as_heap(), &self.image.file.types, result_ty)
+                        let types = &self.file_for_gen(p.generation).types;
+                        poll_fake_open(&waiter, p.heap.as_heap(), types, result_ty)
                     };
                     match poll {
                         FakePoll::Pending => {
@@ -857,7 +869,8 @@ impl Scheduler<'_, '_, '_> {
                         let Some(p) = self.procs.get(&pid) else {
                             continue;
                         };
-                        poll_fake_ws(&waiter, p.heap.as_heap(), &self.image.file.types, result_ty)
+                        let types = &self.file_for_gen(p.generation).types;
+                        poll_fake_ws(&waiter, p.heap.as_heap(), types, result_ty)
                     };
                     match poll {
                         FakePoll::Pending => {
@@ -891,13 +904,8 @@ impl Scheduler<'_, '_, '_> {
                         let Some(p) = self.procs.get(&pid) else {
                             continue;
                         };
-                        poll_fake_body_reader(
-                            &reader,
-                            max_bytes,
-                            p.heap.as_heap(),
-                            &self.image.file.types,
-                            result_ty,
-                        )
+                        let types = &self.file_for_gen(p.generation).types;
+                        poll_fake_body_reader(&reader, max_bytes, p.heap.as_heap(), types, result_ty)
                     };
                     match poll {
                         FakePoll::Pending => {
@@ -931,12 +939,8 @@ impl Scheduler<'_, '_, '_> {
                         let Some(p) = self.procs.get(&pid) else {
                             continue;
                         };
-                        poll_fake_ws_receive(
-                            &ws,
-                            p.heap.as_heap(),
-                            &self.image.file.types,
-                            result_ty,
-                        )
+                        let types = &self.file_for_gen(p.generation).types;
+                        poll_fake_ws_receive(&ws, p.heap.as_heap(), types, result_ty)
                     };
                     match poll {
                         FakePoll::Pending => {
