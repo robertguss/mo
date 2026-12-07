@@ -15,8 +15,8 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 ## Current Position
 
 - **Active Phase:** Phase 5 — Deterministic Verification Suite (`pstack` in Mo)
-- **Active Milestone:** `5.2` `mo diff` Spec-Weakening Alarm & `mo test --receipt`
-- **Next Required Action:** Implement Milestone `5.2` (`mo diff` 6 Trust Receipt alarms with `exit 3`, auto-rehearse, and `mo test --receipt`).
+- **Active Milestone:** `5.3` Anti-Lying `mo bench`
+- **Next Required Action:** Implement Milestone `5.3` (release-only anti-lying `mo bench` with VM/heap/RC counters).
 
 | Phase | Focus | Progress | Status |
 | --- | --- | --- | --- |
@@ -24,7 +24,7 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 | **Phase 2** | BEAM Process Runtime & VOPR Simulator | 3 / 3 | Done |
 | **Phase 3** | Thin `HttpServer` Brick & Pure-Mo Web / Arvo | 3 / 3 | Done |
 | **Phase 4** | Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain | 2 / 2 | Done |
-| **Phase 5** | Deterministic Verification Suite (`pstack` in Mo) | 1 / 4 | In Progress |
+| **Phase 5** | Deterministic Verification Suite (`pstack` in Mo) | 2 / 4 | In Progress |
 | **Phase 6** | Performance, Hot Code Swap, Cranelift & Pressure Testing | 0 / 4 | Pending |
 
 ---
@@ -174,7 +174,7 @@ Compile high-signal verification practices into deterministic `mo` compiler and 
   - **Exit Gate:** Verified on `job-queue`, `task-queue`, and intentionally broken actors with zero
     model-vs-code drift.
 
-- [ ] **5.2 `mo diff` Spec-Weakening Alarm & `mo test --receipt`**
+- [x] **5.2 `mo diff` Spec-Weakening Alarm & `mo test --receipt`**
   - **Build:** Upgrade `mo diff` to alarm loudly on deleted/relaxed `promise`s, `forbids` anchors,
     `examples`, `test`s, wire/JSON schema breaks, and widened capabilities, and auto-run
     `mo rehearse` on durable state schema changes. Add machine-generated `mo test --receipt`.

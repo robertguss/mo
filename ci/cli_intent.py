@@ -378,22 +378,26 @@ def diff_command(binary):
             '  _f = files.within("reports").read_only\n'
             'end\n'
         )
-        ok_text = run(binary, ["diff", str(old), str(new)], 0).stdout.decode()
+        ok_text = run(binary, ["diff", str(old), str(new)], 3).stdout.decode()
         assert "authority:\n  unchanged" in ok_text and "contracts: 3 passed, 0 failed" in ok_text, ok_text
-        items = records(run(binary, ["diff", "--json", str(old), str(new)], 0), "diff")
+        assert "spec_deleted" in ok_text, ok_text
+        run(binary, ["diff", "--allow-alarms", str(old), str(new)], 0)
+        items = records(run(binary, ["diff", "--json", str(old), str(new)], 3), "diff")
         diff_rec = next(r for r in items if r["record"] == "diff")
         assert diff_rec["authority"]["capabilities"]["added"] == [], diff_rec
         assert diff_rec["authority"]["attenuations"]["added"] == [], diff_rec
         assert diff_rec["contracts"]["passed"] == 3 and diff_rec["contracts"]["failed"] == 0, diff_rec
+        assert any(a["kind"] == "spec_deleted" for a in diff_rec["alarms"]), diff_rec
         # Authority delta: widening Network.allow_hosts is reported in authority.attenuations.
         widened = folder / "widened"
         widened.mkdir()
         widened_main = widened / "main.mo"
         widened_main.write_text(new.read_text().replace(
             '["api.github.com:443"]', '["api.github.com:443", "evil.example:80"]'))
-        bad_auth = records(run(binary, ["diff", "--json", str(old), str(widened_main)], 0), "diff")
+        bad_auth = records(run(binary, ["diff", "--json", str(old), str(widened_main)], 3), "diff")
         auth_rec = next(r for r in bad_auth if r["record"] == "diff")["authority"]
         assert any("evil.example:80" in a for a in auth_rec["attenuations"]["added"]), auth_rec
+        assert any(a["kind"] == "capability_widened" for a in next(r for r in bad_auth if r["record"] == "diff")["alarms"]), bad_auth
         # Behavioral regression: breaking old's promise exits 1.
         broken = folder / "broken"
         broken.mkdir()
@@ -414,7 +418,7 @@ def diff_command(binary):
         subprocess.run(["git", "add", "main.mo"], cwd=repo, check=True)
         subprocess.run(["git", "commit", "-q", "-m", "initial"], cwd=repo, check=True)
         tracked.write_text(new.read_text())
-        git_items = records(run(binary, ["diff", "--json", str(tracked)], 0), "diff")
+        git_items = records(run(binary, ["diff", "--json", str(tracked)], 3), "diff")
         assert next(r for r in git_items if r["record"] == "diff")["contracts"]["passed"] == 3, git_items
 
         # Contract source uses the old alias; the new program imports the same module
@@ -433,7 +437,7 @@ def diff_command(binary):
             "module Main\nexpose clamp\nuse Bounds as NewBounds\n"
             "fn clamp(n: Int) : Int\n  NewBounds.cap(n)\nend\n"
         )
-        same = records(run(binary, ["diff", "--json", str(old), str(new)], 0), "diff")
+        same = records(run(binary, ["diff", "--json", str(old), str(new)], 3), "diff")
         assert next(r for r in same if r["record"] == "diff")["contracts"]["passed"] == 1, same
         new.write_text(new.read_text().replace("NewBounds.cap(n)\n", "NewBounds.cap(n) + 1\n"))
         broken_alias = records(run(binary, ["diff", "--json", str(old), str(new)], 1), "diff")
@@ -447,13 +451,13 @@ def diff_command(binary):
         changed = unchanged.replace("amount", "delta")
         removed = changed.replace("calls add, read", "calls add").replace(
             "  promise on read\n    reply == before.to_text\n  end\n", "")
-        for candidate, expected in (
-            (unchanged, (2, 0, 0)),
-            (changed, (1, 1, 0)),
-            (removed, (0, 1, 1)),
+        for candidate, expected, code in (
+            (unchanged, (2, 0, 0), 0),
+            (changed, (1, 1, 0), 3),
+            (removed, (0, 1, 1), 3),
         ):
             new_actor.write_text(candidate)
-            items = records(run(binary, ["diff", "--json", str(old_actor), str(new_actor)], 0), "diff")
+            items = records(run(binary, ["diff", "--json", str(old_actor), str(new_actor)], code), "diff")
             contracts = next(r for r in items if r["record"] == "diff")["contracts"]
             actual = tuple(contracts[key] for key in ("passed", "signature_changed", "removed"))
             assert actual == expected and contracts["failed"] == 0, contracts
@@ -507,7 +511,7 @@ end
             source = source.replace(before, after, 1)
         new.write_text(source)
         args = [str(old), str(new)]
-        report = next(row for row in records(run(binary, ["diff", "--json", *args], 0), "diff")
+        report = next(row for row in records(run(binary, ["diff", "--json", *args], 3), "diff")
                       if row["record"] == "diff")
         assert report["authority"]["capabilities"]["added"] == ["Clock"], report
         public = report["public"]
@@ -519,8 +523,9 @@ end
         assert {kind: {row["name"] for row in public[kind]} for kind in expected} == expected, public
         changed = {row["name"]: (row["before"], row["after"]) for row in public["changed"]}
         assert changed["Main.Reading"] == ("open struct Reading(pair: (Int, Text))", "opaque struct")
-        summary = run(binary, ["diff", *args], 0).stdout.decode()
+        summary = run(binary, ["diff", *args], 3).stdout.decode()
         assert "+ capability Clock" in summary and "Main.Reading" in summary, summary
+        run(binary, ["diff", "--allow-alarms", *args], 0)
 
 
 def fix_command(binary):

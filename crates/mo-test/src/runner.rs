@@ -28,8 +28,8 @@ use crate::deadline::{Deadline, set_thread_clock_mode, thread_clock_mode};
 use crate::promises::{promises_supported, run_promise_test};
 use crate::recording::TestRecording;
 use crate::render::{
-    Observation, ObservationKind, TestOutcome, TestResult, TestTotals, VacuityKind, runtime_span,
-    write_test_result,
+    Observation, ObservationKind, TestOutcome, TestResult, TestTotals, VacuityKind,
+    is_black_box_source, runtime_span, write_test_result,
 };
 use crate::service_tests::run_service_tests;
 
@@ -718,6 +718,23 @@ fn run_one(
             let sim_cfg = build_sim_config(config, seed, None);
             let (out, _, sim_report, recording) =
                 run_once(chaos_opt.clone(), Some(sim_cfg.clone()));
+            totals.receipt.sim.ran = true;
+            totals.receipt.sim.chaos |= config.chaos;
+            totals.receipt.sim.seed = config.sim_seed;
+            totals.receipt.sim.runs += 1;
+            if let Some(ref rep) = sim_report {
+                for f in &rep.faults {
+                    if f.kind.starts_with("crash(") {
+                        totals.receipt.sim.crashes_injected += 1;
+                    } else if f.kind.starts_with("duplicate(") {
+                        totals.receipt.sim.duplicates_injected += 1;
+                    } else if f.kind.starts_with("reorder(") {
+                        totals.receipt.sim.reorders_injected += 1;
+                    } else if f.kind.starts_with("timer_storm(") {
+                        totals.receipt.sim.timer_storms_injected += 1;
+                    }
+                }
+            }
             let Some(out) = out else {
                 outcome_acc = None;
                 break;
@@ -942,6 +959,13 @@ fn run_one(
             (TestOutcome::Stopped, Some(defect), Span::NONE)
         }
     };
+
+    totals.receipt.record_outcome(
+        obs.kind,
+        outcome,
+        VacuityKind::None,
+        is_black_box_source(sources, obs.span),
+    );
 
     if let (Some(config), Some((recorder, steps)), Some(defect)) =
         (&config.recording, recorded, &defect_opt)
@@ -1181,7 +1205,31 @@ fn test_program(
         }
     };
 
+    let anchor_count: u64 = program
+        .specs
+        .iter()
+        .filter(|s| s.kind == CheckedSpecKind::Anchor && !program.modules.module(s.module).library)
+        .count() as u64
+        + program
+            .services
+            .iter()
+            .filter(|s| !program.modules.module(s.module).library)
+            .map(|s| {
+                s.promises
+                    .iter()
+                    .map(|p| p.anchors.len() as u64)
+                    .sum::<u64>()
+            })
+            .sum::<u64>();
+    let diags_before_anchors = diags.len();
     let started = check_anchors(&image, config.limits, sources, program, diags);
+    totals.receipt.anchors.total += anchor_count;
+    if started {
+        totals.receipt.anchors.passed += anchor_count;
+    } else {
+        let failed_anchors = (diags.len().saturating_sub(diags_before_anchors)) as u64;
+        totals.receipt.anchors.passed += anchor_count.saturating_sub(failed_anchors);
+    }
     if let Some(ref mut run) = gated {
         run.started = started;
         run.start_steps = image.trace_steps();
@@ -1329,6 +1377,7 @@ fn merge_group_totals(totals: &mut TestTotals, group: &TestTotals) {
     }
     totals.mutants.survived += group.mutants.survived;
     totals.mutants.dropped += group.mutants.dropped;
+    totals.receipt.merge(&group.receipt);
 }
 
 #[expect(

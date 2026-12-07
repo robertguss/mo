@@ -213,6 +213,8 @@ pub struct Cli {
     pub statechart_max_depth: Option<u32>,
     pub to_test_path: Option<Vec<u8>>,
     pub allow_violations: bool,
+    pub allow_alarms: bool,
+    pub receipt: bool,
 }
 
 impl Default for Cli {
@@ -306,6 +308,8 @@ impl Default for Cli {
             statechart_max_depth: None,
             to_test_path: None,
             allow_violations: false,
+            allow_alarms: false,
+            receipt: false,
         }
     }
 }
@@ -639,6 +643,8 @@ enum FlagId {
     MaxStates,
     StatechartToTest,
     AllowViolations,
+    AllowAlarms,
+    Receipt,
 }
 
 impl FlagId {
@@ -958,7 +964,12 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         repeated: false,
         value: FlagValue::Text,
         maximum: 0,
-        commands: cmd_mask(&[Command::Serve, Command::Replay, Command::Query]),
+        commands: cmd_mask(&[
+            Command::Serve,
+            Command::Replay,
+            Command::Query,
+            Command::Diff,
+        ]),
     },
     FlagSpec {
         id: FlagId::AllowHost,
@@ -1108,6 +1119,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
             Command::Emit,
             Command::Rehearse,
             Command::Push,
+            Command::Diff,
         ]),
     },
     FlagSpec {
@@ -1452,6 +1464,24 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         maximum: 0,
         commands: cmd_mask(&[Command::Statechart]),
     },
+    FlagSpec {
+        id: FlagId::AllowAlarms,
+        name: b"--allow-alarms",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Diff]),
+    },
+    FlagSpec {
+        id: FlagId::Receipt,
+        name: b"--receipt",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Test]),
+    },
 ];
 
 fn set_flag(
@@ -1634,6 +1664,8 @@ fn set_flag(
         FlagId::MaxStates => out.max_states = Some(n as u32),
         FlagId::StatechartToTest => out.to_test_path = op_bytes(),
         FlagId::AllowViolations => out.allow_violations = true,
+        FlagId::AllowAlarms => out.allow_alarms = true,
+        FlagId::Receipt => out.receipt = true,
     }
     Ok(())
 }
@@ -2121,7 +2153,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
         ));
     }
     if out.migration.is_some()
-        && out.command != Command::Push
+        && !matches!(out.command, Command::Push | Command::Diff)
         && !(out.upgrade
             || out.upgrade_from.is_some()
             || out.old_bundle.is_some()
@@ -2240,6 +2272,13 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     }
     if out.lcov.is_some() && !out.coverage {
         return Err(refuse("--lcov requires --coverage", Some(b"--lcov"), None));
+    }
+    if out.receipt && (out.list || out.source_bundle || out.strength.is_some()) {
+        return Err(refuse(
+            "--receipt cannot be combined with --list, --bundle or --strength",
+            Some(b"--receipt"),
+            None,
+        ));
     }
     if out.coverage && (out.list || out.mutants || out.strength.is_some() || out.source_bundle) {
         return Err(refuse(
@@ -2488,6 +2527,11 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
         FlagId::AllowViolations => (
             "",
             "exit 0 even when statechart exploration finds a promise violation",
+        ),
+        FlagId::AllowAlarms => ("", "exit 0 even when Trust Receipt alarms fire on mo diff"),
+        FlagId::Receipt => (
+            "",
+            "emit a deterministic machine-generated verification receipt",
         ),
     }
 }

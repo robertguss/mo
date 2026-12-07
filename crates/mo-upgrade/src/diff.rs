@@ -36,6 +36,9 @@ const UNICODE_METRICS: DisplayMetrics = DisplayMetrics {
 pub struct DiffOptions<'a> {
     pub old_file: Option<&'a [u8]>,
     pub new_file: &'a [u8],
+    pub data_dir: Option<&'a Path>,
+    pub migration: Option<&'a str>,
+    pub allow_alarms: bool,
     pub json: bool,
     pub library: Option<&'a Path>,
     pub version: &'a str,
@@ -165,13 +168,13 @@ fn materialize_git_head(new_path: &Path) -> Option<(TempDirGuard, PathBuf)> {
     Some((guard, old_entry))
 }
 
-struct Side {
-    sources: SourceMap,
-    diags: DiagBag,
-    program: Option<CheckedProgram>,
-    entry_service: Option<usize>,
-    state_schema: [u8; 32],
-    has_schema: bool,
+pub(crate) struct Side {
+    pub(crate) sources: SourceMap,
+    pub(crate) diags: DiagBag,
+    pub(crate) program: Option<CheckedProgram>,
+    pub(crate) entry_service: Option<usize>,
+    pub(crate) state_schema: [u8; 32],
+    pub(crate) has_schema: bool,
 }
 
 fn lib_mode_for(library: Option<&Path>) -> LibraryMode {
@@ -234,6 +237,82 @@ fn load_side(path: &[u8], library: Option<&Path>) -> Side {
         }
     }
     side
+}
+
+fn load_side_with_upgrade_old(
+    path: &[u8],
+    old_s: &Side,
+    migration: Option<&str>,
+    library: Option<&Path>,
+) -> Option<Side> {
+    let old_p = old_s.program.as_ref()?;
+    let mut bdiags = DiagBag::new();
+    let (old_bundle, _) = mo_service::upgrade::bundle::bundle_from_loaded_program(
+        &old_p.modules,
+        &old_s.sources,
+        false,
+        false,
+        &mut bdiags,
+    )?;
+    let mut new_raw_sources = SourceMap::new();
+    let (new_bundle, _) = mo_service::upgrade::bundle::bundle_from_path_opts(
+        path,
+        library,
+        true,
+        false,
+        &mut bdiags,
+        &mut new_raw_sources,
+    )?;
+    let mut sources = SourceMap::new();
+    let mut diags = DiagBag::new();
+    let checked = mo_service::upgrade::bundle::check_bundle_program_for(
+        &new_bundle,
+        Some(&old_bundle),
+        migration,
+        None,
+        library,
+        None,
+        &mut diags,
+        &mut sources,
+    )?;
+    if diags.has_any() {
+        return None;
+    }
+    let mut side = Side {
+        sources,
+        diags,
+        program: Some(checked.program),
+        entry_service: None,
+        state_schema: [0u8; 32],
+        has_schema: false,
+    };
+    if let Some(ref prog) = side.program {
+        side.entry_service = find_durable_actor(prog, None).ok();
+        if let Some(svc_idx) = side.entry_service {
+            let mut ldiags = DiagBag::new();
+            if let Some(lowered) = lower_services(prog, Some(&side.sources), &mut ldiags)
+                && !ldiags.has_any()
+            {
+                let svcs = (!lowered.services.items.is_empty()).then_some(&lowered.services);
+                if check_program_services(&lowered.arena, &lowered.program, svcs, &mut ldiags)
+                    && let Some(wire) =
+                        compile_services(&lowered.arena, &lowered.program, svcs, &mut ldiags)
+                    && let Ok(bc) = load_bytecode(&wire)
+                    && let Some(bc_svc) = bc.services.get(svc_idx)
+                    && let Some(digest) = {
+                        let mut sbuf = Vec::new();
+                        write_schema(&bc.types, bc_svc.state_type, &mut sbuf)
+                            .ok()
+                            .map(|()| sha256_bytes(&sbuf))
+                    }
+                {
+                    side.state_schema = digest;
+                    side.has_schema = true;
+                }
+            }
+        }
+    }
+    Some(side)
 }
 
 fn format_type(prog: &CheckedProgram, ty: TypeId, out: &mut String) {
@@ -489,16 +568,16 @@ fn collect_attenuations(side: &Side, prog: &CheckedProgram) -> Vec<String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct PubItem {
-    kind: &'static str,
-    name: String,
-    sig: String,
+pub(crate) struct PubItem {
+    pub(crate) kind: &'static str,
+    pub(crate) name: String,
+    pub(crate) sig: String,
 }
 
 fn collect_public_surface(side: &Side, prog: &CheckedProgram) -> Vec<PubItem> {
     let mut items = Vec::new();
     for (midx, m) in prog.modules.modules.iter().enumerate() {
-        if m.library {
+        if m.library || m.name == "UpgradeOld" || m.name.starts_with("UpgradeOld.") {
             continue;
         }
         let mid = ModuleId(midx as u32);
@@ -579,7 +658,8 @@ fn collect_public_surface(side: &Side, prog: &CheckedProgram) -> Vec<PubItem> {
     for f in &prog.functions {
         let sym = prog.interfaces.symbol(f.symbol);
         let m = prog.modules.module(sym.module);
-        if m.library || !sym.exported {
+        if m.library || m.name == "UpgradeOld" || m.name.starts_with("UpgradeOld.") || !sym.exported
+        {
             continue;
         }
         let name = format!("{}.{}", m.name, sym.name);
@@ -660,7 +740,7 @@ fn collect_public_surface(side: &Side, prog: &CheckedProgram) -> Vec<PubItem> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ContractOutcome {
+pub(crate) enum ContractOutcome {
     Passed,
     Failed,
     SignatureChanged,
@@ -668,7 +748,7 @@ enum ContractOutcome {
 }
 
 impl ContractOutcome {
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Passed => "passed",
             Self::Failed => "failed",
@@ -678,16 +758,16 @@ impl ContractOutcome {
     }
 }
 
-struct ContractItem {
-    name: String,
-    kind: &'static str,
+pub(crate) struct ContractItem {
+    pub(crate) name: String,
+    pub(crate) kind: &'static str,
     is_service: bool,
     old_spec_idx: usize,
     old_svc_promise_idx: usize,
     old_module: ModuleId,
     new_module: Option<ModuleId>,
     new_fn_idx: Option<CheckedFuncId>,
-    outcome: ContractOutcome,
+    pub(crate) outcome: ContractOutcome,
     spliced_prefix: String,
 }
 
@@ -1638,11 +1718,11 @@ fn write_diags_diff(
     1
 }
 
-struct CapabilityWidening {
-    package: String,
-    before: Vec<String>,
-    after: Vec<String>,
-    added: Vec<String>,
+pub(crate) struct CapabilityWidening {
+    pub(crate) package: String,
+    pub(crate) before: Vec<String>,
+    pub(crate) after: Vec<String>,
+    pub(crate) added: Vec<String>,
 }
 
 fn dependency_capability_map(program: &CheckedProgram) -> BTreeMap<String, Vec<String>> {
@@ -1785,6 +1865,12 @@ pub fn run_diff(opts: &DiffOptions<'_>, output: &mut dyn Write, errors: &mut dyn
         );
     }
     let mut new_s = load_side(opts.new_file, opts.library);
+    if new_s.program.is_none()
+        && let Some(upgraded) =
+            load_side_with_upgrade_old(opts.new_file, &old_s, opts.migration, opts.library)
+    {
+        new_s = upgraded;
+    }
     if new_s.program.is_none() {
         return write_diags_diff(
             &new_s.sources,
@@ -1888,7 +1974,38 @@ pub fn run_diff(opts: &DiffOptions<'_>, output: &mut dyn Write, errors: &mut dyn
         .filter(|c| c.outcome == ContractOutcome::Removed)
         .count();
 
-    let exit_code = i32::from(failed_n != 0);
+    let lib_mode = lib_mode_for(opts.library);
+    let (alarms, migration_rehearsal) =
+        crate::diff_alarms::evaluate_trust_receipt_alarms(&crate::diff_alarms::AlarmInputs {
+            old_s: &old_s,
+            old_p,
+            new_s: &new_s,
+            new_p,
+            added_caps: &added_caps,
+            old_att: &old_att,
+            new_att: &new_att,
+            added_att: &added_att,
+            removed_att: &removed_att,
+            dep_widened: &capability_widened,
+            old_pub: &old_pub,
+            new_pub: &new_pub,
+            old_matched: &old_matched,
+            changed_pub: &changed_pub,
+            contracts: &contracts,
+            migration_required,
+            data_dir: opts.data_dir,
+            migration: opts.migration,
+            library: opts.library,
+            library_mode: &lib_mode,
+        });
+
+    let exit_code = if failed_n != 0 {
+        1
+    } else if !alarms.is_empty() && !opts.allow_alarms {
+        3
+    } else {
+        0
+    };
     let mut out = String::with_capacity(4096);
 
     if opts.json {
@@ -2009,7 +2126,40 @@ pub fn run_diff(opts: &DiffOptions<'_>, output: &mut dyn Write, errors: &mut dyn
             push_json_string(&mut out, c.kind);
             let _ = write!(out, ",\"outcome\":\"{}\"}}", c.outcome.as_str());
         }
-        let _ = writeln!(out, "]}}}}");
+        out.push_str("]},\"alarms\":[");
+        for (i, alarm) in alarms.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"kind\":");
+            push_json_string(&mut out, alarm.kind);
+            out.push_str(",\"subject\":");
+            push_json_string(&mut out, &alarm.subject);
+            out.push_str(",\"detail\":");
+            push_json_string(&mut out, &alarm.detail);
+            out.push('}');
+        }
+        out.push_str("],\"migration_rehearsal\":");
+        match &migration_rehearsal {
+            None => out.push_str("null"),
+            Some(mr) => {
+                let _ = write!(
+                    out,
+                    "{{\"attempted\":{},\"verified\":{},\"source\":",
+                    mr.attempted, mr.verified
+                );
+                push_json_string(&mut out, mr.source);
+                out.push_str(",\"migration\":");
+                match &mr.migration {
+                    Some(m) => push_json_string(&mut out, m),
+                    None => out.push_str("null"),
+                }
+                out.push_str(",\"message\":");
+                push_json_string(&mut out, &mr.message);
+                out.push('}');
+            }
+        }
+        let _ = writeln!(out, "}}");
         let _ = writeln!(
             out,
             "{{\"record\":\"totals\",\"errors\":0,\"dropped\":0,\"status\":{exit_code}}}"
@@ -2142,6 +2292,32 @@ pub fn run_diff(opts: &DiffOptions<'_>, output: &mut dyn Write, errors: &mut dyn
             );
         }
 
+        if let Some(ref mr) = migration_rehearsal {
+            let status_word = if mr.verified {
+                "verified"
+            } else {
+                "unverified"
+            };
+            let _ = writeln!(
+                out,
+                "migration_rehearsal: {status_word} ({}) — {}",
+                mr.source,
+                sanitize_terminal_text(&mr.message)
+            );
+        }
+        if !alarms.is_empty() {
+            let _ = writeln!(out, "alarms ({}):", alarms.len());
+            for alarm in &alarms {
+                let _ = writeln!(
+                    out,
+                    "  ! {}: {} — {}",
+                    alarm.kind,
+                    sanitize_terminal_text(&alarm.subject),
+                    sanitize_terminal_text(&alarm.detail)
+                );
+            }
+        }
+
         if output.write_all(out.as_bytes()).is_err() || output.flush().is_err() {
             let _ = writeln!(errors, "mo diff: could not write output");
             return 1;
@@ -2216,6 +2392,9 @@ mod tests {
             &DiffOptions {
                 old_file: None,
                 new_file: main_mo.as_os_str().as_encoded_bytes(),
+                data_dir: None,
+                migration: None,
+                allow_alarms: false,
                 json: false,
                 library: None,
                 version: "test",
@@ -2261,6 +2440,9 @@ mod tests {
             &DiffOptions {
                 old_file: Some(v1.as_os_str().as_encoded_bytes()),
                 new_file: v2.as_os_str().as_encoded_bytes(),
+                data_dir: None,
+                migration: None,
+                allow_alarms: false,
                 json: false,
                 library: None,
                 version: "test",
@@ -2270,7 +2452,7 @@ mod tests {
         );
         let out_str = String::from_utf8_lossy(&out);
         let err_str = String::from_utf8_lossy(&err);
-        assert_eq!(code, 0, "stderr: {err_str}\nstdout: {out_str}");
+        assert_eq!(code, 3, "stderr: {err_str}\nstdout: {out_str}");
         assert!(
             out_str.contains("- attenuation HttpServer.allow_bind(\"127.0.0.1\", 8080)"),
             "unexpected diff output:\n{out_str}"
@@ -2322,6 +2504,9 @@ mod tests {
             &DiffOptions {
                 old_file: Some(v1.as_os_str().as_encoded_bytes()),
                 new_file: v2.as_os_str().as_encoded_bytes(),
+                data_dir: None,
+                migration: None,
+                allow_alarms: false,
                 json: false,
                 library: None,
                 version: "test",
@@ -2330,7 +2515,7 @@ mod tests {
             &mut err,
         );
         let text_str = String::from_utf8_lossy(&text_out);
-        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert_eq!(code, 3, "stderr: {}", String::from_utf8_lossy(&err));
         assert!(
             text_str.contains("! capability_widened: dependency helper [\"ReadFiles\"] -> [\"Files\", \"Network\"] (+[\"Files\", \"Network\"])"),
             "missing widening alarm in text output:\n{text_str}"
@@ -2342,6 +2527,9 @@ mod tests {
             &DiffOptions {
                 old_file: Some(v1.as_os_str().as_encoded_bytes()),
                 new_file: v2.as_os_str().as_encoded_bytes(),
+                data_dir: None,
+                migration: None,
+                allow_alarms: false,
                 json: true,
                 library: None,
                 version: "test",
@@ -2350,7 +2538,7 @@ mod tests {
             &mut err,
         );
         let json_str = String::from_utf8_lossy(&json_out);
-        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert_eq!(code, 3, "stderr: {}", String::from_utf8_lossy(&err));
         assert!(
             json_str.contains("\"capability_widened\":[{\"package\":\"helper\",\"before\":[\"ReadFiles\"],\"after\":[\"Files\",\"Network\"],\"added\":[\"Files\",\"Network\"]}]"),
             "missing widening alarm in json output:\n{json_str}"
@@ -2362,6 +2550,9 @@ mod tests {
             &DiffOptions {
                 old_file: Some(v2.as_os_str().as_encoded_bytes()),
                 new_file: v1.as_os_str().as_encoded_bytes(),
+                data_dir: None,
+                migration: None,
+                allow_alarms: false,
                 json: true,
                 library: None,
                 version: "test",
@@ -2430,6 +2621,9 @@ mod tests {
             &DiffOptions {
                 old_file: Some(dir.join("v1/main.mo").as_os_str().as_encoded_bytes()),
                 new_file: dir.join("v2/main.mo").as_os_str().as_encoded_bytes(),
+                data_dir: None,
+                migration: None,
+                allow_alarms: false,
                 json: true,
                 library: None,
                 version: "test",
@@ -2438,7 +2632,7 @@ mod tests {
             &mut err,
         );
         let json_str = String::from_utf8_lossy(&json_out);
-        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert_eq!(code, 3, "stderr: {}", String::from_utf8_lossy(&err));
         assert!(
             json_str.contains("\"added\":[\"Network\"]"),
             "same-named dep widening must still alarm:\n{json_str}"

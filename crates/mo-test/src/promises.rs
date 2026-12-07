@@ -935,6 +935,12 @@ fn write_result(
         TestOutcome::Failed => totals.failed += 1,
         TestOutcome::Stopped => totals.stopped += 1,
     }
+    totals.receipt.record_outcome(
+        crate::render::ObservationKind::Promise,
+        outcome,
+        vacuity,
+        false,
+    );
 
     let details = PromiseResultReport {
         subject,

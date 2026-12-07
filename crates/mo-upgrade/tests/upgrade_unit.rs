@@ -166,6 +166,9 @@ fn diff_reports_added_and_changed_public_functions() {
     let opts = DiffOptions {
         old_file: Some(old_bytes),
         new_file: new_bytes,
+        data_dir: None,
+        migration: None,
+        allow_alarms: false,
         library: None,
         json: true,
         version: "0.3.0",

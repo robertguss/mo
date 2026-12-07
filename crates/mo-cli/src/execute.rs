@@ -205,6 +205,16 @@ fn execute_pipeline(
                 diags,
                 &mut out.totals,
             );
+            if cli.receipt {
+                let (files, sha) = mo_test::compute_program_sha256(&program, sources);
+                let text = if cli.json {
+                    mo_test::render_test_receipt_json(&files, &sha, &out.totals, diags.has_any())
+                } else {
+                    mo_test::render_test_receipt_text(&files, &sha, &out.totals, diags.has_any())
+                };
+                let _ = output.write_all(text.as_bytes());
+                let _ = output.flush();
+            }
             return out;
         }
         run_tests(
@@ -216,6 +226,16 @@ fn execute_pipeline(
             diags,
             &mut out.totals,
         );
+        if cli.receipt {
+            let (files, sha) = mo_test::compute_program_sha256(&program, sources);
+            let text = if cli.json {
+                mo_test::render_test_receipt_json(&files, &sha, &out.totals, diags.has_any())
+            } else {
+                mo_test::render_test_receipt_text(&files, &sha, &out.totals, diags.has_any())
+            };
+            let _ = output.write_all(text.as_bytes());
+            let _ = output.flush();
+        }
         return out;
     }
 
@@ -1098,6 +1118,11 @@ pub fn execute_cli(
         }
         Command::Diff => {
             let lib_dir = cli.library.as_deref().map(bytes_to_path);
+            let data_dir = cli.data.as_deref().map(bytes_to_path);
+            let migration = cli
+                .migration
+                .as_deref()
+                .and_then(|b| std::str::from_utf8(b).ok());
             let (old_file, new_file) = if cli.files.len() == 2 {
                 (Some(cli.file(0)), cli.file(1))
             } else {
@@ -1106,6 +1131,9 @@ pub fn execute_cli(
             let opts = mo_upgrade::DiffOptions {
                 old_file,
                 new_file,
+                data_dir: data_dir.as_deref(),
+                migration,
+                allow_alarms: cli.allow_alarms,
                 json: cli.json,
                 library: lib_dir.as_deref(),
                 version: MO_VERSION,
