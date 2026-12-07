@@ -516,6 +516,58 @@ impl ExecCtx<'_, '_, '_> {
         )
     }
 
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_fast_primitive(&mut self, pc: u32) -> Option<Option<StepOutcome>> {
+        let frame = self.cur_frame();
+        let base = frame.base;
+        let end = base + frame.reg_count;
+        let program = self.decoded.get(self.file, frame.function as usize);
+        let ip = program.by_pc[pc as usize] as usize;
+        let steps = self.steps_done;
+        let result = match program.fast[ip] {
+            FastOp::PrimListAppend {
+                dst,
+                list,
+                elem,
+                elem_ref,
+            } => self.exec_fast_list_append(base, dst, list, elem, elem_ref),
+            FastOp::PrimMapSet {
+                dst,
+                map,
+                key,
+                val,
+                key_ref,
+                val_ref,
+            } => self.exec_fast_map_set(base, dst, map, key, val, key_ref, val_ref),
+            FastOp::PrimTextTrim { dst, text, mode } => {
+                self.exec_fast_text_trim(base, dst, text, mode)
+            }
+            FastOp::PrimTextAsciiCase { dst, text, upper } => {
+                self.exec_fast_text_ascii_case(base, dst, text, upper)
+            }
+            FastOp::PrimTextWords { dst, text } => self.exec_fast_text_words(base, dst, text),
+            FastOp::PrimTextReplace {
+                dst,
+                text,
+                pat,
+                rep,
+            } => {
+                let pattern = self.read_reg(usize::from(pat)).as_text().as_bytes();
+                let replacement = self.read_reg(usize::from(rep)).as_text().as_bytes();
+                let (&[pattern], &[replacement]) = (pattern, replacement) else {
+                    return None;
+                };
+                self.exec_fast_text_replace_byte(base, dst, text, pattern, replacement)
+            }
+            _ => return None,
+        };
+        if result.is_err() {
+            return Some(Some(self.fast_stop_oom(steps, steps + 1, pc, end)));
+        }
+        self.sync_fast_state(steps, steps + 1, program.pcs[ip + 1], end);
+        Some(None)
+    }
+
     pub(crate) fn run_loop_fast(&mut self) -> StepOutcome {
         let mut start_steps = self.steps_done;
         let mut steps = start_steps;

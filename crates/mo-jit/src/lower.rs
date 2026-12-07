@@ -7,13 +7,14 @@ use cranelift_codegen::ir::immediates::Ieee64;
 use cranelift_codegen::ir::{
     AbiParam, Block, Function, InstBuilder, MemFlagsData, SigRef, Signature, Type, Value, types,
 };
-use cranelift_codegen::isa::TargetFrontendConfig;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
+use cranelift_jit::JITModule;
+use cranelift_module::{FuncId, Module};
 use mo_bytecode::{BytecodeFile, ConstantValue, FunctionDef, LoadError};
-use mo_def::Opcode;
+use mo_def::{Opcode, OperandAccess, OperandKind};
 
 use crate::abi::{self, JitExit, Trap};
-use crate::safepoint::{self, Instruction, Scalar};
+use crate::safepoint::{self, Instruction, Run, Scalar};
 
 #[derive(Clone, Copy)]
 struct Entry {
@@ -36,14 +37,18 @@ pub(crate) struct Lower<'a, 'b> {
     initial_budget: Value,
     budget: Variable,
     pointer: Type,
+    module: &'b mut JITModule,
+    ids: &'b [Option<FuncId>],
 }
 
 pub(crate) fn function(
     ir: &mut Function,
     file: &BytecodeFile,
     function: u32,
-    target: TargetFrontendConfig,
+    module: &mut JITModule,
+    ids: &[Option<FuncId>],
 ) -> Result<(), LoadError> {
+    let target = module.target_config();
     let pointer = target.pointer_type();
     let def = &file.functions[function as usize];
     let scalars: Vec<_> = def
@@ -52,6 +57,7 @@ pub(crate) fn function(
         .map(|&ty| Scalar::for_type(file, ty))
         .collect();
     let readable = safepoint::readable_scalars(file, function, &scalars)?;
+    let runs = safepoint::runs(def, &readable)?;
     let mut fbc = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(ir, &mut fbc);
     let entry = builder.create_block();
@@ -97,10 +103,13 @@ pub(crate) fn function(
         initial_budget,
         budget,
         pointer,
+        module,
+        ids,
     };
     lower.dispatch();
-    for (&pc, regs) in &std::mem::take(&mut lower.readable) {
-        lower.instruction(pc, regs)?;
+    for (&pc, run) in &runs {
+        let regs = lower.readable[&pc].clone();
+        lower.instruction(pc, &regs, run)?;
     }
     lower.builder.seal_all_blocks();
     lower.builder.finalize(target);
@@ -119,39 +128,140 @@ impl Lower<'_, '_> {
         self.leave(self.pc, self.initial_budget, JitExit::Interpret);
     }
 
-    fn instruction(&mut self, pc: u32, readable: &[usize]) -> Result<(), LoadError> {
+    fn instruction(&mut self, pc: u32, readable: &[usize], run: &Run) -> Result<(), LoadError> {
         let inst = safepoint::instruction(self.def, pc)?;
         let entry = self.entries[&pc];
         self.builder.switch_to_block(entry.dispatch);
+        let at = self.builder.ins().iconst(types::I32, i64::from(pc));
+        if !run.leader {
+            self.guard_credit(at, self.initial_budget, run.cost, None);
+        }
         self.reload(readable);
         self.builder.ins().jump(entry.body, &[]);
         self.builder.switch_to_block(entry.body);
-        let budget = self.builder.use_var(self.budget);
-        let next_budget = self.builder.ins().iadd_imm_s(budget, -1);
-        let exhausted = self
-            .builder
-            .ins()
-            .icmp_imm_s(IntCC::SignedLessThanOrEqual, budget, 0);
         let at = self.builder.ins().iconst(types::I32, i64::from(pc));
-        let run = self.builder.create_block();
-        let paused = self.builder.create_block();
-        self.builder.set_cold_block(paused);
-        self.builder.ins().brif(exhausted, paused, &[], run, &[]);
-        self.builder.switch_to_block(paused);
-        self.spill(readable);
-        self.leave(at, budget, JitExit::Yielded);
-        self.builder.switch_to_block(run);
+        let credit = self.builder.use_var(self.budget);
+        if run.leader {
+            self.guard_credit(at, credit, run.cost, Some(readable));
+        }
+        let next_budget = self.builder.ins().iadd_imm_s(credit, -1);
         if self.control(&inst)? {
             self.builder.def_var(self.budget, next_budget);
             self.terminator(&inst)?;
+        } else if inst.opcode == Opcode::Ret {
+            self.spill(readable);
+            self.return_from_vm(at, credit);
+        } else if inst.opcode == Opcode::Call
+            && let Some(id) = self.ids.get(inst.operands[1] as usize).copied().flatten()
+        {
+            self.spill(readable);
+            self.direct_call(id, inst.next, at, credit)?;
         } else if self.scalar(&inst, at, next_budget, readable)? {
             self.builder.def_var(self.budget, next_budget);
             self.jump(inst.next)?;
         } else {
-            self.spill(readable);
-            self.leave(at, budget, JitExit::Interpret);
+            self.runtime_instruction(&inst, pc, at, credit, readable)?;
         }
         Ok(())
+    }
+
+    fn runtime_instruction(
+        &mut self,
+        inst: &Instruction<'_>,
+        pc: u32,
+        at: Value,
+        credit: Value,
+        readable: &[usize],
+    ) -> Result<(), LoadError> {
+        use Opcode::*;
+        match inst.opcode {
+            Switch | Call | CallClosure | TailCall | TailCallClosure | Stop | Fail => {
+                self.spill(readable);
+                self.leave(at, credit, JitExit::Interpret);
+            }
+            Host | Sim => {
+                self.spill(readable);
+                let budget = self.vm_step(at, credit);
+                self.builder.def_var(self.budget, budget);
+                self.reload_written(inst);
+                self.jump(inst.next)?;
+            }
+            _ => {
+                self.spill_operands(inst, pc, readable);
+                let budget = self.vm_step(at, credit);
+                self.builder.def_var(self.budget, budget);
+                self.reload_written(inst);
+                self.jump(inst.next)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn spill_operands(&mut self, inst: &Instruction<'_>, pc: u32, readable: &[usize]) {
+        let info = inst.opcode.info();
+        let mut regs: Vec<_> = inst
+            .operands
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &r)| {
+                let arg = if i < usize::from(info.fixed_count) {
+                    info.fixed[i]
+                } else {
+                    info.variable
+                };
+                (arg.kind == OperandKind::Register
+                    && !matches!(arg.access, OperandAccess::Write | OperandAccess::TokenWrite))
+                .then_some(r as usize)
+            })
+            .collect();
+        regs.extend(
+            self.file.debug[self.function as usize]
+                .names
+                .iter()
+                .filter_map(|name| {
+                    (name.code_start <= pc && pc < name.code_end).then_some(name.reg as usize)
+                }),
+        );
+        regs.sort_unstable();
+        regs.dedup();
+        regs.retain(|r| readable.binary_search(r).is_ok());
+        self.spill(&regs);
+    }
+
+    fn reload_written(&mut self, inst: &Instruction<'_>) {
+        let info = inst.opcode.info();
+        for (i, arg) in info.fixed[..usize::from(info.fixed_count)]
+            .iter()
+            .enumerate()
+        {
+            let r = inst.operands[i] as usize;
+            if arg.access == OperandAccess::Write && self.scalars[r].is_some() {
+                self.reload(&[r]);
+            }
+        }
+    }
+
+    fn guard_credit(
+        &mut self,
+        pc: Value,
+        budget: Value,
+        required: i64,
+        readable: Option<&[usize]>,
+    ) {
+        let insufficient = self
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::SignedLessThan, budget, required);
+        let run = self.builder.create_block();
+        let paused = self.builder.create_block();
+        self.builder.set_cold_block(paused);
+        self.builder.ins().brif(insufficient, paused, &[], run, &[]);
+        self.builder.switch_to_block(paused);
+        if let Some(readable) = readable {
+            self.spill(readable);
+        }
+        self.leave(pc, budget, JitExit::Interpret);
+        self.builder.switch_to_block(run);
     }
 
     fn control(&self, inst: &Instruction<'_>) -> Result<bool, LoadError> {
@@ -220,7 +330,7 @@ impl Lower<'_, '_> {
                 }
                 None => return Ok(false),
             },
-            Opcode::Drop => return Ok(self.scalar_kind(a[0])?.is_some()),
+            Opcode::Drop | Opcode::Clear => return Ok(self.scalar_kind(a[0])?.is_some()),
             Opcode::Const => return self.constant(a[0], a[1]),
             Opcode::MakeCase if a.len() == 3 => {
                 if self.scalar_kind(a[0])? != Some(Scalar::Bits32) {
@@ -414,5 +524,70 @@ impl Lower<'_, '_> {
         arguments.push(self.ctx);
         arguments.extend_from_slice(args);
         self.builder.ins().call_indirect(sig, addr, &arguments)
+    }
+}
+
+impl Lower<'_, '_> {
+    fn vm_step(&mut self, pc: Value, budget: Value) -> Value {
+        let sig = self.helper_signature(&[types::I32, types::I64], &[types::I64]);
+        let call = self.helper(abi::STEP, sig, &[pc, budget]);
+        let credit = self.builder.inst_results(call)[0];
+        let exit = self.builder.create_block();
+        let cont = self.builder.create_block();
+        let stopped = self
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::SignedLessThan, credit, 0);
+        self.builder.ins().brif(stopped, exit, &[], cont, &[]);
+        self.builder.switch_to_block(exit);
+        let code = self.builder.ins().ineg(credit);
+        let code = self.builder.ins().iadd_imm_s(code, -1);
+        let code = self.builder.ins().ireduce(types::I32, code);
+        self.builder.ins().return_(&[code]);
+        self.builder.switch_to_block(cont);
+        credit
+    }
+
+    fn return_from_vm(&mut self, pc: Value, budget: Value) {
+        self.vm_step(pc, budget);
+        let returned = self
+            .builder
+            .ins()
+            .iconst(types::I32, i64::from(JitExit::Returned as u32));
+        self.builder.ins().return_(&[returned]);
+    }
+
+    fn direct_call(
+        &mut self,
+        target: FuncId,
+        next: u32,
+        pc: Value,
+        budget: Value,
+    ) -> Result<(), LoadError> {
+        let credit = self.vm_step(pc, budget);
+        let start = self.builder.ins().iconst(types::I32, 0);
+        let callee = self.module.declare_func_in_func(target, self.builder.func);
+        let call = self
+            .builder
+            .ins()
+            .call(callee, &[self.ctx, self.table, start, credit]);
+        let status = self.builder.inst_results(call)[0];
+        let failed = self.builder.create_block();
+        let returned = self.builder.create_block();
+        self.builder.ins().brif(status, failed, &[], returned, &[]);
+        self.builder.switch_to_block(failed);
+        self.builder.ins().return_(&[status]);
+        self.builder.switch_to_block(returned);
+        let sig = self.helper_signature(&[], &[types::I64]);
+        let call = self.helper(abi::CREDIT, sig, &[]);
+        let credit = self.builder.inst_results(call)[0];
+        self.builder.def_var(self.budget, credit);
+        let regs = self
+            .readable
+            .get(&next)
+            .cloned()
+            .ok_or_else(|| safepoint::invalid(next))?;
+        self.reload(&regs);
+        self.jump(next)
     }
 }

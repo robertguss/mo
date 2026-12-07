@@ -8,6 +8,7 @@ pub enum JitExit {
     Suspend = 2,
     Trap = 3,
     Interpret = 4,
+    Dispatch = 5,
 }
 
 impl JitExit {
@@ -18,6 +19,7 @@ impl JitExit {
             2 => Self::Suspend,
             3 => Self::Trap,
             4 => Self::Interpret,
+            5 => Self::Dispatch,
             _ => unreachable!("invalid exit from native code"),
         }
     }
@@ -51,6 +53,8 @@ pub struct JitHelperTable<C> {
     pub spill: extern "C" fn(&mut C, u32, u64),
     pub leave: extern "C" fn(&mut C, u32, i64, u32),
     pub trap: extern "C" fn(&mut C, u32, i64, u32),
+    pub step: extern "C" fn(&mut C, u32, i64) -> i64,
+    pub credit: extern "C" fn(&mut C) -> i64,
     pub rem_float: extern "C" fn(&mut C, f64, f64) -> f64,
 }
 
@@ -59,3 +63,6 @@ pub(crate) const SPILL: i32 = std::mem::offset_of!(JitHelperTable<()>, spill) as
 pub(crate) const LEAVE: i32 = std::mem::offset_of!(JitHelperTable<()>, leave) as i32;
 pub(crate) const TRAP: i32 = std::mem::offset_of!(JitHelperTable<()>, trap) as i32;
 pub(crate) const REM_FLOAT: i32 = std::mem::offset_of!(JitHelperTable<()>, rem_float) as i32;
+
+pub(crate) const STEP: i32 = std::mem::offset_of!(JitHelperTable<()>, step) as i32;
+pub(crate) const CREDIT: i32 = std::mem::offset_of!(JitHelperTable<()>, credit) as i32;

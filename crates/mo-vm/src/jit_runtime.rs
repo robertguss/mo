@@ -3,7 +3,7 @@
 use std::sync::{Arc, OnceLock};
 
 use mo_bytecode::{BytecodeFile, ErrorKind, TypeKind};
-use mo_def::limits::MO_LIMIT_PROCESS_REDUCTIONS;
+use mo_def::limits::{MO_DEFAULT_STACK_SIZE, MO_LIMIT_PROCESS_REDUCTIONS};
 use mo_heap::{InlinePayload, Value};
 use mo_jit::{CompiledJitImage, JitError, JitExit, JitHelperTable, Trap};
 
@@ -24,6 +24,7 @@ pub(crate) fn compile(file: &BytecodeFile) -> Result<Option<CompiledJitImage>, A
 struct State<'s, 'a, 'k, 'f> {
     exec: &'s mut ExecCtx<'a, 'k, 'f>,
     credit: i64,
+    native_frame_bytes: usize,
     outcome: Option<StepOutcome>,
 }
 
@@ -33,6 +34,8 @@ impl State<'_, '_, '_, '_> {
         spill: Self::spill,
         leave: Self::leave,
         trap: Self::trap,
+        step: Self::step,
+        credit: Self::credit,
         rem_float: Self::rem_float,
     };
 
@@ -87,6 +90,7 @@ impl State<'_, '_, '_, '_> {
         let frame = self.exec.cur_frame();
         let end = frame.base + frame.reg_count;
         self.exec.sync_fast_state(steps, steps + executed, pc, end);
+        self.credit = remaining;
     }
 
     extern "C" fn trap(&mut self, pc: u32, remaining: i64, code: u32) {
@@ -99,6 +103,44 @@ impl State<'_, '_, '_, '_> {
             None => unreachable!("unknown native arithmetic defect"),
         };
         self.outcome = Some(self.exec.stop(reason, None, 0, None));
+    }
+
+    extern "C" fn step(&mut self, pc: u32, remaining: i64) -> i64 {
+        self.leave(pc, remaining, JitExit::Dispatch as u32);
+        let frame = self.exec.cur_frame();
+        let depth = self.exec.stack.frames.len();
+        let frame_bytes = frame.frame_bytes;
+        let start = self.exec.steps_done;
+        let outcome = match self.exec.jit_fast_primitive(pc) {
+            Some(outcome) => outcome,
+            None => self.exec.step_one_slow(),
+        };
+        self.credit -= (self.exec.steps_done - start) as i64;
+        if let Some(outcome) = outcome {
+            let status = match &outcome {
+                StepOutcome::Done(ControlledOutcome::Returned(_)) => JitExit::Returned,
+                StepOutcome::Done(_) => JitExit::Trap,
+                StepOutcome::Yielded => JitExit::Yielded,
+                StepOutcome::ProcessOp(_)
+                | StepOutcome::ClockSleep(_)
+                | StepOutcome::BlockingIo(_) => JitExit::Suspend,
+            };
+            self.outcome = Some(outcome);
+            return -i64::from(status as u32) - 1;
+        }
+        if self.exec.stack.frames.len() > depth {
+            self.native_frame_bytes += self.exec.cur_frame().frame_bytes;
+            if self.native_frame_bytes > MO_DEFAULT_STACK_SIZE as usize / 16 {
+                return -i64::from(JitExit::Dispatch as u32) - 1;
+            }
+        } else if self.exec.stack.frames.len() < depth {
+            self.native_frame_bytes -= frame_bytes;
+        }
+        self.credit
+    }
+
+    extern "C" fn credit(&mut self) -> i64 {
+        self.credit
     }
 
     extern "C" fn rem_float(&mut self, lhs: f64, rhs: f64) -> f64 {
@@ -125,6 +167,7 @@ impl ExecCtx<'_, '_, '_> {
             } as i64;
             let (function, pc) = (self.cur_frame().function, self.cur_frame().pc);
             let mut state = State {
+                native_frame_bytes: self.cur_frame().frame_bytes,
                 exec: self,
                 credit,
                 outcome: None,
@@ -142,8 +185,8 @@ impl ExecCtx<'_, '_, '_> {
                 JitExit::Yielded if self.fast_slice_budget() == 0 => {
                     return self.exhausted_jit_budget();
                 }
-                JitExit::Yielded => {}
-                JitExit::Returned | JitExit::Suspend | JitExit::Trap => {
+                JitExit::Returned | JitExit::Yielded | JitExit::Dispatch => {}
+                JitExit::Suspend | JitExit::Trap => {
                     unreachable!("missing native execution outcome");
                 }
             }

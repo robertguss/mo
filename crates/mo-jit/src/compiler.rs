@@ -7,10 +7,11 @@ use cranelift_codegen::ir::{AbiParam, UserFuncName, types};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Module, ModuleError, ModuleReloc};
-use mo_bytecode::{BytecodeFile, FunctionKind, LoadError};
+use mo_bytecode::{BytecodeFile, ConstantValue, FunctionKind, LoadError};
+use mo_def::Opcode;
 use mo_def::limits::{MO_LIMIT_JIT_CODE_BYTES, MO_LIMIT_JIT_FUNCTIONS};
 
-use crate::{Executable, JitExit, JitHelperTable, call_entry, lower};
+use crate::{Executable, JitExit, JitHelperTable, call_entry, lower, safepoint};
 
 #[derive(Debug, thiserror::Error)]
 pub enum JitError {
@@ -47,7 +48,8 @@ impl CompiledJitImage {
         if !host_supports_jit() {
             return Err(JitError::UnsupportedTarget);
         }
-        let compiled_functions = file.functions.iter().filter(|f| eligible(f.kind)).count();
+        let reachable = reachable_functions(file)?;
+        let compiled_functions = reachable.iter().filter(|&&reaches| reaches).count();
         if compiled_functions > MO_LIMIT_JIT_FUNCTIONS as usize {
             return Err(JitError::TooManyFunctions(compiled_functions));
         }
@@ -59,7 +61,7 @@ impl CompiledJitImage {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_mut()
             .ok_or(JitError::UnsupportedTarget)?;
-        let (code_ptrs, code_bytes) = compile_functions(file, module)?;
+        let (code_ptrs, code_bytes) = compile_functions(file, module, &reachable)?;
         Ok(Self {
             _module: owned,
             code_ptrs,
@@ -109,6 +111,45 @@ fn eligible(kind: FunctionKind) -> bool {
     matches!(kind, FunctionKind::Function | FunctionKind::Closure)
 }
 
+fn reachable_functions(file: &BytecodeFile) -> Result<Vec<bool>, LoadError> {
+    let mut is_reachable = vec![false; file.functions.len()];
+    let mut pending = Vec::new();
+    for (i, def) in file.functions.iter().enumerate() {
+        if def.module == 0 && eligible(def.kind) && !def.spec_code {
+            is_reachable[i] = true;
+            pending.push(i);
+        }
+    }
+    while let Some(i) = pending.pop() {
+        let def = &file.functions[i];
+        let mut pc = 0;
+        while (pc as usize) < def.code.len() {
+            let inst = safepoint::instruction(def, pc)?;
+            let a = inst.operands;
+            let target = match inst.opcode {
+                Opcode::Call | Opcode::MakeClosure => Some(a[1]),
+                Opcode::TailCall => Some(a[0]),
+                Opcode::Const => match file.constants.get(a[1] as usize).map(|c| &c.value) {
+                    Some(ConstantValue::Closure(target)) => Some(*target),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(target) = target {
+                let target = target as usize;
+                if file.functions.get(target).is_some_and(|f| eligible(f.kind))
+                    && !is_reachable[target]
+                {
+                    is_reachable[target] = true;
+                    pending.push(target);
+                }
+            }
+            pc = inst.next;
+        }
+    }
+    Ok(is_reachable)
+}
+
 fn create_module() -> Result<JITModule, JitError> {
     let mut flags = settings::builder();
     for (key, value) in [
@@ -140,6 +181,7 @@ fn create_module() -> Result<JITModule, JitError> {
 fn compile_functions(
     file: &BytecodeFile,
     module: &mut JITModule,
+    reachable: &[bool],
 ) -> Result<(Box<[usize]>, usize), JitError> {
     let mut signature = module.make_signature();
     let pointer = module.target_config().pointer_type();
@@ -147,11 +189,10 @@ fn compile_functions(
         .params
         .extend([pointer, pointer, types::I32, types::I64].map(AbiParam::new));
     signature.returns.push(AbiParam::new(types::I32));
-    let ids: Vec<_> = file
-        .functions
+    let ids: Vec<_> = reachable
         .iter()
-        .map(|f| {
-            eligible(f.kind)
+        .map(|reachable| {
+            reachable
                 .then(|| module.declare_anonymous_function(&signature))
                 .transpose()
         })
@@ -162,12 +203,7 @@ fn compile_functions(
         let Some(id) = *id else { continue };
         context.func.name = UserFuncName::user(0, id.as_u32());
         context.func.signature = signature.clone();
-        lower::function(
-            &mut context.func,
-            file,
-            function as u32,
-            module.target_config(),
-        )?;
+        lower::function(&mut context.func, file, function as u32, module, &ids)?;
         define_function(module, &mut context, id, &mut code_bytes)?;
         module.clear_context(&mut context);
     }
