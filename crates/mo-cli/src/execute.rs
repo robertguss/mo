@@ -1266,58 +1266,63 @@ fn run_statechart_cmd(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write)
     }
 }
 
+fn emit_statechart_diags(
+    cli: &Cli,
+    output: &mut dyn Write,
+    errors: &mut dyn Write,
+    sources: &SourceMap,
+    diags: &mut DiagBag,
+) -> i32 {
+    if cli.json {
+        let _ = write_version(output, Command::Statechart);
+    }
+    let _ = write_diagnostics(
+        output,
+        errors,
+        cli.json,
+        Command::Statechart,
+        sources,
+        diags,
+        None,
+    );
+    1
+}
+
+fn emit_statechart_error(
+    cli: &Cli,
+    output: &mut dyn Write,
+    errors: &mut dyn Write,
+    msg: &str,
+    code: i32,
+) -> i32 {
+    if cli.json {
+        let _ = write_version(output, Command::Statechart);
+        let line = mo_test::statechart::render_statechart_error_json(msg);
+        let _ = output.write_all(line.as_bytes());
+        let _ = output.flush();
+    } else {
+        let _ = writeln!(errors, "mo statechart: {msg}");
+        let _ = errors.flush();
+    }
+    code
+}
+
 fn run_statechart_inner(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
     let mut sources = SourceMap::new();
     let mut diags = DiagBag::default();
     let load_opts = load_options_for(cli);
     let entry = cli.file(0);
     let Some(modules) = load_program_bytes(&mut sources, entry, &load_opts, &mut diags) else {
-        let _ = write_diagnostics(
-            errors,
-            output,
-            cli.json,
-            Command::Statechart,
-            &sources,
-            &mut diags,
-            None,
-        );
-        return 1;
+        return emit_statechart_diags(cli, output, errors, &sources, &mut diags);
     };
     if diags.has_any() {
-        let _ = write_diagnostics(
-            errors,
-            output,
-            cli.json,
-            Command::Statechart,
-            &sources,
-            &mut diags,
-            None,
-        );
-        return 1;
+        return emit_statechart_diags(cli, output, errors, &sources, &mut diags);
     }
     let Some(mut program) = check_program(Some(&sources), modules, &mut diags) else {
-        let _ = write_diagnostics(
-            errors,
-            output,
-            cli.json,
-            Command::Statechart,
-            &sources,
-            &mut diags,
-            None,
-        );
-        return 1;
+        return emit_statechart_diags(cli, output, errors, &sources, &mut diags);
     };
     if diags.has_any() {
-        let _ = write_diagnostics(
-            errors,
-            output,
-            cli.json,
-            Command::Statechart,
-            &sources,
-            &mut diags,
-            None,
-        );
-        return 1;
+        return emit_statechart_diags(cli, output, errors, &sources, &mut diags);
     }
 
     let actor = match cli.actor.as_deref() {
@@ -1325,8 +1330,13 @@ fn run_statechart_inner(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Writ
         Some(raw) => match std::str::from_utf8(raw) {
             Ok(s) => Some(s),
             Err(_) => {
-                let _ = writeln!(errors, "mo statechart: --actor must be valid UTF-8");
-                return 2;
+                return emit_statechart_error(
+                    cli,
+                    output,
+                    errors,
+                    "--actor must be valid UTF-8",
+                    2,
+                );
             }
         },
     };
@@ -1335,8 +1345,7 @@ fn run_statechart_inner(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Writ
         Some(raw) => match std::str::from_utf8(raw) {
             Ok(s) => Some(s),
             Err(_) => {
-                let _ = writeln!(errors, "mo statechart: --view must be valid UTF-8");
-                return 2;
+                return emit_statechart_error(cli, output, errors, "--view must be valid UTF-8", 2);
             }
         },
     };
@@ -1348,32 +1357,55 @@ fn run_statechart_inner(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Writ
         max_depth: cli
             .statechart_max_depth
             .unwrap_or(MO_LIMIT_STATECHART_DEPTH as u32),
-        allow_violations: cli.allow_violations,
         limits: cli.limits,
     };
 
     let report = match mo_test::statechart::explore_statechart(&mut program, &sources, &opts) {
         Ok(r) => r,
-        Err(msg) => {
-            let _ = writeln!(errors, "mo statechart: {msg}");
-            let _ = errors.flush();
-            return 1;
-        }
+        Err(msg) => return emit_statechart_error(cli, output, errors, &msg, 1),
     };
 
     if let Some(dest_raw) = cli.to_test_path.as_deref() {
         let dest = bytes_to_path(dest_raw);
-        let entry_src = std::fs::read_to_string(cli.file_path(0)).unwrap_or_default();
-        let test_src =
-            mo_test::statechart::render_statechart_test(&entry_src, &report, Some(dest.as_ref()));
-        if let Err(err) = std::fs::write(dest.as_ref(), test_src) {
-            let _ = writeln!(
+        let entry_path = cli.file_path(0);
+        if dest.as_ref() == entry_path.as_ref()
+            || std::fs::canonicalize(dest.as_ref())
+                .ok()
+                .zip(std::fs::canonicalize(entry_path.as_ref()).ok())
+                .is_some_and(|(a, b)| a == b)
+        {
+            return emit_statechart_error(
+                cli,
+                output,
                 errors,
-                "mo statechart: could not write {}: {err}",
-                dest.display()
+                "--to-test path cannot overwrite the input file",
+                2,
             );
-            let _ = errors.flush();
-            return 1;
+        }
+        let actor_src = report
+            .module_file
+            .and_then(|fid| sources.get(fid))
+            .map(|sf| String::from_utf8_lossy(sf.bytes()).into_owned())
+            .or_else(|| std::fs::read_to_string(entry_path.as_ref()).ok());
+        let Some(actor_src) = actor_src else {
+            return emit_statechart_error(
+                cli,
+                output,
+                errors,
+                "could not read actor source for --to-test export",
+                1,
+            );
+        };
+        let test_src =
+            mo_test::statechart::render_statechart_test(&actor_src, &report, Some(dest.as_ref()));
+        if let Err(err) = std::fs::write(dest.as_ref(), test_src) {
+            return emit_statechart_error(
+                cli,
+                output,
+                errors,
+                &format!("could not write {}: {err}", dest.display()),
+                1,
+            );
         }
     }
 

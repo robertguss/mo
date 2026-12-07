@@ -235,15 +235,84 @@ end
     assert!(allow_out.status.success());
 
     assert!(exported.is_file(), "exported test file must exist");
+    let check_repro = Command::new(mo_bin())
+        .args(["check", &exported.display().to_string()])
+        .output()
+        .expect("mo check on exported counterexample");
+    assert!(
+        check_repro.status.success(),
+        "exported counterexample test MUST compile cleanly!\nstdout: {}\nstderr: {}\nsource:\n{}",
+        String::from_utf8_lossy(&check_repro.stdout),
+        String::from_utf8_lossy(&check_repro.stderr),
+        std::fs::read_to_string(&exported).unwrap_or_default()
+    );
     let repro_out = Command::new(mo_bin())
         .args(["test", &exported.display().to_string()])
         .output()
         .expect("run mo test on exported counterexample");
-    assert!(
-        !repro_out.status.success(),
+    assert_eq!(
+        repro_out.status.code(),
+        Some(1),
         "exported counterexample test must fail on broken actor; stdout: {}, stderr: {}",
         String::from_utf8_lossy(&repro_out.stdout),
         String::from_utf8_lossy(&repro_out.stderr)
+    );
+    let repro_combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&repro_out.stdout),
+        String::from_utf8_lossy(&repro_out.stderr)
+    );
+    assert!(
+        repro_combined.contains("failed Repro.test.1")
+            && repro_combined.contains("this assertion was false")
+            && !repro_combined.contains("error E"),
+        "expected runtime test failure (not compile error): {repro_combined}"
+    );
+
+    let fixed_src = std::fs::read_to_string(&exported)
+        .expect("read repro.mo")
+        .replace(
+            "Armed: (VaultState(mode: Breached), true)",
+            "Armed: (VaultState(mode: Armed), false)",
+        );
+    std::fs::write(&exported, fixed_src).expect("write fixed repro.mo");
+    let fixed_out = Command::new(mo_bin())
+        .args(["test", &exported.display().to_string()])
+        .output()
+        .expect("run mo test on fixed counterexample");
+    assert!(
+        fixed_out.status.success(),
+        "fixing the actor must make the exported regression test pass; stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&fixed_out.stdout),
+        String::from_utf8_lossy(&fixed_out.stderr)
+    );
+
+    let vjson = Command::new(mo_bin())
+        .args(["statechart", "--json", &file.display().to_string()])
+        .output()
+        .expect("run mo statechart --json on violation");
+    assert_eq!(vjson.status.code(), Some(1));
+    let vstdout = String::from_utf8_lossy(&vjson.stdout);
+    let sc_line = vstdout
+        .lines()
+        .find(|l| l.contains("\"record\":\"statechart\""))
+        .expect("statechart JSON line");
+    let extract_u64 = |line: &str, key: &str| -> u64 {
+        let pat = format!("\"{key}\":");
+        let rest = line.split_once(&pat).expect("key").1;
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        digits.parse().expect("u64")
+    };
+    let concrete = extract_u64(sc_line, "concrete_states");
+    let projected = extract_u64(sc_line, "projected_states");
+    let max_depth = extract_u64(sc_line, "max_depth_reached");
+    assert!(
+        projected <= concrete,
+        "projected_states ({projected}) must be <= concrete_states ({concrete}): {sc_line}"
+    );
+    assert!(
+        max_depth >= 2,
+        "max_depth_reached ({max_depth}) must reflect 2-step counterexample: {sc_line}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -381,6 +450,184 @@ end
         .output()
         .expect("run over max-depth");
     assert_eq!(over_depth.status.code(), Some(2));
+
+    let overwrite_self = Command::new(mo_bin())
+        .args([
+            "statechart",
+            &file.display().to_string(),
+            "--actor",
+            "Alpha",
+            "--to-test",
+            &file.display().to_string(),
+        ])
+        .output()
+        .expect("refuse overwriting input file");
+    assert_eq!(overwrite_self.status.code(), Some(2));
+
+    let bad_view_json = Command::new(mo_bin())
+        .args([
+            "statechart",
+            "--json",
+            &file.display().to_string(),
+            "--actor",
+            "Alpha",
+            "--view",
+            "Alpha.bad_view",
+        ])
+        .output()
+        .expect("bad view emits JSON error");
+    assert_eq!(bad_view_json.status.code(), Some(1));
+    let bvj = String::from_utf8_lossy(&bad_view_json.stdout);
+    assert!(bvj.contains("\"record\":\"version\""), "{bvj}");
+    assert!(bvj.contains("\"record\":\"error\""), "{bvj}");
+
+    let help_out = Command::new(mo_bin())
+        .args(["statechart", "--help"])
+        .output()
+        .expect("mo statechart --help");
+    assert!(help_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&help_out.stdout).contains("BFS exploration depth"),
+        "{}",
+        String::from_utf8_lossy(&help_out.stdout)
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn statechart_catches_option_payload_promise_on_call_and_timer_violations() {
+    let dir = temp_dir("payload-timer");
+    let opt_file = dir.join("main.mo");
+    let opt_repro = dir.join("opt-repro.mo");
+    std::fs::write(
+        &opt_file,
+        r#"module Main
+
+struct BoxState
+  value: Int
+end
+
+actor OptBox
+  state BoxState = BoxState(value: 0)
+  calls apply
+
+  promise on apply
+    reply >= 0
+  end
+end
+
+fn apply(s: BoxState, _now: Time, opt: Option(Int), n: Int, flag: Bool) : (BoxState, Int)
+  case opt
+    Some(_): (BoxState(value: s.value + 1), -1)
+    None:
+      if flag
+        (BoxState(value: s.value + n), 1)
+      else
+        (s, 0)
+      end
+  end
+end
+"#,
+    )
+    .expect("write opt_file");
+
+    let opt_out = Command::new(mo_bin())
+        .args([
+            "statechart",
+            &opt_file.display().to_string(),
+            "--to-test",
+            &opt_repro.display().to_string(),
+        ])
+        .output()
+        .expect("statechart with Option(Int) payload enum");
+    assert_eq!(
+        opt_out.status.code(),
+        Some(1),
+        "must find Some(_) bug; stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&opt_out.stdout),
+        String::from_utf8_lossy(&opt_out.stderr)
+    );
+    let check_opt = Command::new(mo_bin())
+        .args(["check", &opt_repro.display().to_string()])
+        .output()
+        .expect("mo check opt-repro.mo");
+    assert!(
+        check_opt.status.success(),
+        "opt-repro.mo must compile cleanly:\n{}\nstdout: {}\nstderr: {}",
+        std::fs::read_to_string(&opt_repro).unwrap_or_default(),
+        String::from_utf8_lossy(&check_opt.stdout),
+        String::from_utf8_lossy(&check_opt.stderr)
+    );
+    let test_opt = Command::new(mo_bin())
+        .args(["test", &opt_repro.display().to_string()])
+        .output()
+        .expect("mo test opt-repro.mo");
+    assert_eq!(test_opt.status.code(), Some(1));
+
+    let timer_file = dir.join("ticker.mo");
+    let timer_repro = dir.join("ticker-repro.mo");
+    std::fs::write(
+        &timer_file,
+        r#"module Ticker
+
+struct TickState
+  ticks: Int
+end
+
+actor TickerActor
+  state TickState = TickState(ticks: 0)
+  calls noop
+  every 1.minute tick
+
+  promise
+    after.ticks <= 2
+  end
+end
+
+fn noop(s: TickState, _now: Time) : Int
+  s.ticks
+end
+
+fn tick(s: TickState, _now: Time) : TickState
+  TickState(ticks: s.ticks + 1)
+end
+"#,
+    )
+    .expect("write ticker.mo");
+
+    let tick_out = Command::new(mo_bin())
+        .args([
+            "statechart",
+            &timer_file.display().to_string(),
+            "--to-test",
+            &timer_repro.display().to_string(),
+        ])
+        .output()
+        .expect("statechart with timer violation");
+    assert_eq!(
+        tick_out.status.code(),
+        Some(1),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&tick_out.stdout),
+        String::from_utf8_lossy(&tick_out.stderr)
+    );
+    let check_tick = Command::new(mo_bin())
+        .args(["check", &timer_repro.display().to_string()])
+        .output()
+        .expect("mo check ticker-repro.mo");
+    assert!(
+        check_tick.status.success(),
+        "ticker-repro.mo must compile cleanly:\n{}\nstdout: {}\nstderr: {}",
+        std::fs::read_to_string(&timer_repro).unwrap_or_default(),
+        String::from_utf8_lossy(&check_tick.stdout),
+        String::from_utf8_lossy(&check_tick.stderr)
+    );
+    let test_tick = Command::new(mo_bin())
+        .args(["test", &timer_repro.display().to_string()])
+        .output()
+        .expect("mo test ticker-repro.mo");
+    assert_eq!(test_tick.status.code(), Some(1));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

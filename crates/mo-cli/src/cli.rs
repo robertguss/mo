@@ -656,6 +656,7 @@ enum FlagId {
     Recipe,
     View,
     MaxStates,
+    StatechartMaxDepth,
     StatechartToTest,
     AllowViolations,
     AllowAlarms,
@@ -792,12 +793,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         repeated: false,
         value: FlagValue::Count,
         maximum: u32::MAX as u64,
-        commands: cmd_mask(&[
-            Command::Run,
-            Command::Test,
-            Command::Query,
-            Command::Statechart,
-        ]),
+        commands: cmd_mask(&[Command::Run, Command::Test, Command::Query]),
     },
     FlagSpec {
         id: FlagId::MaxHeap,
@@ -1470,6 +1466,15 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         commands: cmd_mask(&[Command::Statechart]),
     },
     FlagSpec {
+        id: FlagId::StatechartMaxDepth,
+        name: b"--max-depth",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Count,
+        maximum: MO_LIMIT_STATECHART_MAX_DEPTH,
+        commands: cmd_mask(&[Command::Statechart]),
+    },
+    FlagSpec {
         id: FlagId::StatechartToTest,
         name: b"--to-test",
         prefix: false,
@@ -1631,21 +1636,7 @@ fn set_flag(
         }
         FlagId::In => out.module = op_bytes(),
         FlagId::MaxStack => out.limits.stack_size = n as usize,
-        FlagId::MaxDepth => {
-            if out.command == Command::Statechart {
-                if n > MO_LIMIT_STATECHART_MAX_DEPTH {
-                    return Err(refuse_maximum(
-                        "statechart --max-depth exceeds maximum ",
-                        MO_LIMIT_STATECHART_MAX_DEPTH,
-                        "",
-                        operand.unwrap_or(&[]),
-                    ));
-                }
-                out.statechart_max_depth = Some(n as u32);
-            } else {
-                out.limits.call_depth = n as u32;
-            }
-        }
+        FlagId::MaxDepth => out.limits.call_depth = n as u32,
         FlagId::MaxHeap => out.limits.heap_size = n as usize,
         FlagId::Calls => out.calls = n as u32,
         FlagId::Seconds => out.seconds = n as u32,
@@ -1739,6 +1730,7 @@ fn set_flag(
         FlagId::Recipe => out.recipe = op_bytes(),
         FlagId::View => out.view = op_bytes(),
         FlagId::MaxStates => out.max_states = Some(n as u32),
+        FlagId::StatechartMaxDepth => out.statechart_max_depth = Some(n as u32),
         FlagId::StatechartToTest => out.to_test_path = op_bytes(),
         FlagId::AllowViolations => out.allow_violations = true,
         FlagId::AllowAlarms => out.allow_alarms = true,
@@ -2643,6 +2635,7 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
             "pure fn(State) : Text function for custom statechart node labels",
         ),
         FlagId::MaxStates => ("N", "maximum concrete states to explore (default 512)"),
+        FlagId::StatechartMaxDepth => ("N", "maximum BFS exploration depth (default 8, max 32)"),
         FlagId::StatechartToTest => (
             "PATH",
             "write a runnable Mo test replaying the shortest counterexample",

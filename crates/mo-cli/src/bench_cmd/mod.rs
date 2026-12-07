@@ -334,13 +334,13 @@ pub fn run_bench(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i
 fn run_compare_mode(
     cli: &Cli,
     comp_a: &CompiledBenchFile,
-    name_a: &str,
-    name_b: &str,
+    pair: (&str, &str),
     cfg: BenchRunConfig,
     version_written: &mut bool,
     output: &mut dyn Write,
     errors: &mut dyn Write,
 ) -> Result<String, i32> {
+    let (name_a, name_b) = pair;
     let comp_b_opt = if cli.files.len() == 2 {
         Some(compile_bench_file(
             cli,
@@ -520,8 +520,7 @@ fn run_bench_inner(
         match run_compare_mode(
             cli,
             &comp_a,
-            name_a,
-            name_b,
+            (name_a, name_b),
             cfg,
             &mut version_written,
             output,
