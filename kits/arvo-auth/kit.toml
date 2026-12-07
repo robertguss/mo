@@ -1,0 +1,6 @@
+[kit]
+name = "arvo-auth"
+summary = "Signed cookies, AES-256-GCM SQLite sessions, CSRF tokens, auth helpers, and audit log"
+requires = []
+capabilities = ["Sqlite", "Clock", "SecureRandom"]
+files = ["audit.mo", "auth.mo", "cookie.mo", "csrf.mo", "session.mo"]

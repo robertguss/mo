@@ -118,7 +118,7 @@ fn all_core_fixtures_compile_deterministically_and_verify() {
         let rewritten = write_bytecode(&decoded).expect("roundtrip write");
         assert_eq!(bc1, rewritten, "roundtrip failed for {}", path.display());
         let dis = disassemble(&bc1).expect("disassemble succeeds");
-        assert!(dis.starts_with("bytecode 0.4 indexed\n"));
+        assert!(dis.starts_with("bytecode 0.5 indexed\n"));
         count += 1;
     }
     assert!(

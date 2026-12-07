@@ -710,7 +710,8 @@ impl<'a> Decoder<'a> {
                         "httpServerError" => Some(Ty::HttpServerError),
                         "httpWsMessage" => Some(Ty::HttpWsMessage),
                         "sqliteError" => Some(Ty::SqliteError),
-                        _ => None,
+                        other => mo_def::stdlib_types::StdlibTypeId::by_wire_name(other)
+                            .map(|spec| Ty::Stdlib(spec.id)),
                     };
                     if let Some(ty) = nullary {
                         self.expect_arity(id, args, 0)?;
@@ -1798,6 +1799,7 @@ impl<'a> Decoder<'a> {
                         consts,
                         exposed_types,
                         exposed_funs,
+                        allow: None,
                     });
                 }
 
@@ -2868,6 +2870,7 @@ impl<'a> Printer<'a> {
                         Ty::SpawnOptions => self.write_nullary("spawnOptions", depth)?,
                         Ty::HttpServerError => self.write_nullary("httpServerError", depth)?,
                         Ty::HttpWsMessage => self.write_nullary("httpWsMessage", depth)?,
+                        Ty::Stdlib(id) => self.write_nullary(id.spec().wire_name, depth)?,
                         Ty::Pid(elem) => {
                             self.begin_tagged("pid", depth)?;
                             self.push_byte(b' ')?;
@@ -4621,6 +4624,9 @@ pub fn detect_kind(bytes: &[u8]) -> Option<CoreTextKind> {
         "ordering" | "fileError" | "entryKind" | "simulation" | "simulationError"
         | "networkError" | "sqliteValue" | "sqliteRows" | "sqliteError" | "data" | "option"
         | "result" | "fn" => Some(CoreTextKind::Type),
+        other if mo_def::stdlib_types::StdlibTypeId::by_wire_name(other).is_some() => {
+            Some(CoreTextKind::Type)
+        }
         "list" | "map" | "set" => {
             if (head == "list" && arity == 2)
                 || (head == "set" && arity == 2)

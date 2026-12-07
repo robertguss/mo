@@ -902,7 +902,10 @@ impl<'a> InferState<'a> {
                     "HttpServer.WsMessage",
                 ]
                 .iter()
-                .any(|name| self.named(ty_root, name));
+                .any(|name| self.named(ty_root, name))
+                || mo_def::stdlib_types::STDLIB_TYPES
+                    .iter()
+                    .any(|spec| !spec.is_struct && self.named(ty_root, spec.full_name));
             if let Some(catch_all_nid) = check.catch_all
                 && choice
             {
@@ -1697,7 +1700,7 @@ impl<'a> InferState<'a> {
                     let Some(data) = builtin_case_by_key(first.first_key + i) else {
                         continue;
                     };
-                    if data.count != 1 || data.fields[0].is_some() || target_args.is_empty() {
+                    if data.count != 1 || !data.is_unnamed() || target_args.is_empty() {
                         continue;
                     }
                     let arg_ty = target_args[data.parameter as usize];
@@ -2000,7 +2003,7 @@ impl<'a> InferState<'a> {
                         continue;
                     }
                     let idx = self.builtin_field(data, arg_nid)? as usize;
-                    let val_nid = if data.fields[0].is_none() {
+                    let val_nid = if data.is_unnamed() {
                         arg_nid
                     } else {
                         self.node(arg_nid).children.get(1).copied().flatten()?

@@ -1,7 +1,7 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -13,13 +13,13 @@ use mo_bytecode::load as load_bytecode;
 use mo_check::{
     CheckedBody, CheckedFuncId, CheckedFunction, CheckedProgram, CheckedSpecKind,
     FunctionSignature, LibraryMode, LoadOptions, ModuleId, ServiceReply, SourceTypeKind, SymRef,
-    TypeId, check_program, default_embedded_library, default_library_root, find_durable_actor,
-    is_capability_name, load_bundle_with_template, load_program_bytes,
+    TypeId, capability_allowed, check_program, default_embedded_library, default_library_root,
+    find_durable_actor, is_capability_name, load_bundle_with_template, load_program_bytes,
 };
 use mo_codegen::compile_services;
 use mo_core::check_program_services;
 use mo_def::ErrorCode;
-use mo_def::limits::MO_CLI_CHECK_SIZE;
+use mo_def::limits::{MO_CLI_CHECK_SIZE, MO_LIMIT_GIT_OUTPUT};
 use mo_heap::saved::write_schema;
 use mo_lower::lower_services;
 use mo_service::binary::{hex_encode, push_json_string, sanitize_terminal_text, sha256_bytes};
@@ -52,14 +52,58 @@ impl Drop for TempDirGuard {
 }
 
 fn run_git_capture(args: &[&str]) -> Option<Vec<u8>> {
-    let out = Command::new("git")
-        .args(args)
+    let mut cmd = Command::new("git");
+    cmd.args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "credential.helper=",
+        "-c",
+        "submodule.recurse=false",
+        "-c",
+        "protocol.ext.allow=never",
+    ])
+    .args(args);
+    for var in [
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_TEMPLATE_DIR",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+    ] {
+        cmd.env_remove(var);
+    }
+    let mut child = cmd
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    out.status.success().then_some(out.stdout)
+    let mut stdout = child.stdout.take()?;
+    let mut bytes = Vec::new();
+    stdout
+        .by_ref()
+        .take(MO_LIMIT_GIT_OUTPUT + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MO_LIMIT_GIT_OUTPUT {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    let status = child.wait().ok()?;
+    status.success().then_some(bytes)
 }
 
 fn materialize_git_head(new_path: &Path) -> Option<(TempDirGuard, PathBuf)> {
@@ -1594,6 +1638,101 @@ fn write_diags_diff(
     1
 }
 
+struct CapabilityWidening {
+    package: String,
+    before: Vec<String>,
+    after: Vec<String>,
+    added: Vec<String>,
+}
+
+fn dependency_capability_map(program: &CheckedProgram) -> BTreeMap<String, Vec<String>> {
+    let mut edge_names: HashMap<usize, String> = HashMap::new();
+    for pkg in &program.modules.packages {
+        for dep in &pkg.deps {
+            edge_names
+                .entry(dep.target)
+                .or_insert_with(|| dep.key.clone());
+        }
+    }
+    let mut base_labels: Vec<String> = Vec::with_capacity(program.modules.packages.len());
+    let mut label_counts: HashMap<String, usize> = HashMap::new();
+    for (idx, pkg) in program.modules.packages.iter().enumerate().skip(1) {
+        let label = pkg
+            .name
+            .clone()
+            .or_else(|| edge_names.get(&idx).cloned())
+            .unwrap_or_else(|| pkg.prefix.clone());
+        *label_counts.entry(label.clone()).or_insert(0) += 1;
+        base_labels.push(label);
+    }
+    let mut out = BTreeMap::new();
+    for ((idx, pkg), base) in program
+        .modules
+        .packages
+        .iter()
+        .enumerate()
+        .skip(1)
+        .zip(base_labels)
+    {
+        let mut label = if label_counts.get(&base).copied().unwrap_or(0) > 1 {
+            let key = edge_names
+                .get(&idx)
+                .cloned()
+                .unwrap_or_else(|| pkg.prefix.clone());
+            format!("{base} ({key})")
+        } else {
+            base
+        };
+        if out.contains_key(&label) {
+            label = format!("{label} [{}]", pkg.prefix);
+        }
+        let mut caps = pkg.allow.clone().unwrap_or_default();
+        caps.sort();
+        caps.dedup();
+        out.insert(label, caps);
+    }
+    out
+}
+
+fn collect_capability_widenings(
+    old_p: &CheckedProgram,
+    new_p: &CheckedProgram,
+) -> Vec<CapabilityWidening> {
+    let old_map = dependency_capability_map(old_p);
+    let new_map = dependency_capability_map(new_p);
+    let mut alarms = Vec::new();
+    for (package, after) in new_map {
+        let before = old_map.get(&package).cloned().unwrap_or_default();
+        let added: Vec<String> = after
+            .iter()
+            .filter(|cap| !capability_allowed(&before, cap))
+            .cloned()
+            .collect();
+        if !added.is_empty() {
+            alarms.push(CapabilityWidening {
+                package,
+                before,
+                after,
+                added,
+            });
+        }
+    }
+    alarms
+}
+
+fn push_str_array_text(out: &mut String, items: &[String]) {
+    out.push('[');
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push('"');
+        out.push_str(&sanitize_terminal_text(item));
+        out.push('"');
+    }
+    out.push(']');
+}
+
 pub fn run_diff(opts: &DiffOptions<'_>, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
     let _git_guard: Option<TempDirGuard>;
     let git_old_bytes: Vec<u8>;
@@ -1675,6 +1814,7 @@ pub fn run_diff(opts: &DiffOptions<'_>, output: &mut dyn Write, errors: &mut dyn
         .collect();
 
     let old_att = collect_attenuations(&old_s, old_p);
+    let capability_widened = collect_capability_widenings(old_p, new_p);
     let new_att = collect_attenuations(&new_s, new_p);
     let added_att: Vec<String> = new_att
         .iter()
@@ -1767,7 +1907,22 @@ pub fn run_diff(opts: &DiffOptions<'_>, output: &mut dyn Write, errors: &mut dyn
         push_str_array_json(&mut out, &added_att);
         out.push_str(",\"removed\":");
         push_str_array_json(&mut out, &removed_att);
-        out.push_str("}},\"public\":{\"added\":[");
+        out.push_str("},\"capability_widened\":[");
+        for (i, alarm) in capability_widened.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"package\":");
+            push_json_string(&mut out, &alarm.package);
+            out.push_str(",\"before\":");
+            push_str_array_json(&mut out, &alarm.before);
+            out.push_str(",\"after\":");
+            push_str_array_json(&mut out, &alarm.after);
+            out.push_str(",\"added\":");
+            push_str_array_json(&mut out, &alarm.added);
+            out.push('}');
+        }
+        out.push_str("]},\"public\":{\"added\":[");
 
         let mut first = true;
         for (j, np) in new_pub.iter().enumerate() {
@@ -1869,6 +2024,7 @@ pub fn run_diff(opts: &DiffOptions<'_>, output: &mut dyn Write, errors: &mut dyn
             && removed_caps.is_empty()
             && added_att.is_empty()
             && removed_att.is_empty()
+            && capability_widened.is_empty()
         {
             out.push_str("  unchanged\n");
         } else {
@@ -1883,6 +2039,17 @@ pub fn run_diff(opts: &DiffOptions<'_>, output: &mut dyn Write, errors: &mut dyn
             }
             for a in &removed_att {
                 let _ = writeln!(out, "  - attenuation {}", sanitize_terminal_text(a));
+            }
+            for alarm in &capability_widened {
+                out.push_str("  ! capability_widened: dependency ");
+                out.push_str(&sanitize_terminal_text(&alarm.package));
+                out.push(' ');
+                push_str_array_text(&mut out, &alarm.before);
+                out.push_str(" -> ");
+                push_str_array_text(&mut out, &alarm.after);
+                out.push_str(" (+");
+                push_str_array_text(&mut out, &alarm.added);
+                out.push_str(")\n");
             }
         }
 
@@ -2107,6 +2274,174 @@ mod tests {
         assert!(
             out_str.contains("- attenuation HttpServer.allow_bind(\"127.0.0.1\", 8080)"),
             "unexpected diff output:\n{out_str}"
+        );
+    }
+
+    #[test]
+    fn dependency_capability_widening_emits_alarm_in_text_and_json() {
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).expect("random test suffix");
+        let dir = std::env::temp_dir().join(format!("mo-diff-widened-{}", u64::from_le_bytes(rnd)));
+        fs::create_dir_all(dir.join("dep")).expect("create dep");
+        fs::create_dir_all(dir.join("v1")).expect("create v1");
+        fs::create_dir_all(dir.join("v2")).expect("create v2");
+        let _guard = TempDirGuard { path: dir.clone() };
+
+        fs::write(
+            dir.join("dep/mo.toml"),
+            "[package]\nname = \"helper\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("write dep manifest");
+        fs::write(
+            dir.join("dep/helper.mo"),
+            "module Helper\nexpose greet\nfn greet() : Text\n  \"hi\"\nend\n",
+        )
+        .expect("write dep source");
+
+        let main_src = "module Main\nuse Helper\nfn main(console: Console)\n  console.print(Helper.greet())\nend\n";
+        fs::write(
+            dir.join("v1/mo.toml"),
+            "[package]\nname = \"app\"\n[dependencies]\nhelper = { path = \"../dep\", allow = [\"ReadFiles\"] }\n",
+        )
+        .expect("write v1 manifest");
+        fs::write(dir.join("v1/main.mo"), main_src).expect("write v1 main");
+
+        fs::write(
+            dir.join("v2/mo.toml"),
+            "[package]\nname = \"app\"\n[dependencies]\nhelper = { path = \"../dep\", allow = [\"Files\", \"Network\"] }\n",
+        )
+        .expect("write v2 manifest");
+        fs::write(dir.join("v2/main.mo"), main_src).expect("write v2 main");
+
+        let v1 = dir.join("v1/main.mo");
+        let v2 = dir.join("v2/main.mo");
+
+        let mut text_out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_diff(
+            &DiffOptions {
+                old_file: Some(v1.as_os_str().as_encoded_bytes()),
+                new_file: v2.as_os_str().as_encoded_bytes(),
+                json: false,
+                library: None,
+                version: "test",
+            },
+            &mut text_out,
+            &mut err,
+        );
+        let text_str = String::from_utf8_lossy(&text_out);
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert!(
+            text_str.contains("! capability_widened: dependency helper [\"ReadFiles\"] -> [\"Files\", \"Network\"] (+[\"Files\", \"Network\"])"),
+            "missing widening alarm in text output:\n{text_str}"
+        );
+
+        let mut json_out = Vec::new();
+        err.clear();
+        let code = run_diff(
+            &DiffOptions {
+                old_file: Some(v1.as_os_str().as_encoded_bytes()),
+                new_file: v2.as_os_str().as_encoded_bytes(),
+                json: true,
+                library: None,
+                version: "test",
+            },
+            &mut json_out,
+            &mut err,
+        );
+        let json_str = String::from_utf8_lossy(&json_out);
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert!(
+            json_str.contains("\"capability_widened\":[{\"package\":\"helper\",\"before\":[\"ReadFiles\"],\"after\":[\"Files\",\"Network\"],\"added\":[\"Files\",\"Network\"]}]"),
+            "missing widening alarm in json output:\n{json_str}"
+        );
+
+        let mut narrow_out = Vec::new();
+        err.clear();
+        let code = run_diff(
+            &DiffOptions {
+                old_file: Some(v2.as_os_str().as_encoded_bytes()),
+                new_file: v1.as_os_str().as_encoded_bytes(),
+                json: true,
+                library: None,
+                version: "test",
+            },
+            &mut narrow_out,
+            &mut err,
+        );
+        let narrow_str = String::from_utf8_lossy(&narrow_out);
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert!(
+            narrow_str.contains("\"capability_widened\":[]"),
+            "narrowing Files->ReadFiles must not alarm:\n{narrow_str}"
+        );
+    }
+
+    #[test]
+    fn duplicate_package_names_do_not_hide_capability_widening() {
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).expect("random test suffix");
+        let dir = std::env::temp_dir().join(format!("mo-diff-dup-{}", u64::from_le_bytes(rnd)));
+        fs::create_dir_all(dir.join("dep_a")).expect("dep_a");
+        fs::create_dir_all(dir.join("dep_b")).expect("dep_b");
+        fs::create_dir_all(dir.join("v1")).expect("v1");
+        fs::create_dir_all(dir.join("v2")).expect("v2");
+        let _guard = TempDirGuard { path: dir.clone() };
+
+        fs::write(
+            dir.join("dep_a/mo.toml"),
+            "[package]\nname = \"shared\"\nversion = \"1.0.0\"\n",
+        )
+        .expect("a toml");
+        fs::write(
+            dir.join("dep_a/mod-a.mo"),
+            "module ModA\nexpose a\nfn a() : Int\n  1\nend\n",
+        )
+        .expect("a src");
+        fs::write(
+            dir.join("dep_b/mo.toml"),
+            "[package]\nname = \"shared\"\nversion = \"2.0.0\"\n",
+        )
+        .expect("b toml");
+        fs::write(
+            dir.join("dep_b/mod-b.mo"),
+            "module ModB\nexpose b\nfn b() : Int\n  2\nend\n",
+        )
+        .expect("b src");
+
+        let main_src = "module Main\nuse DepA.ModA as A\nuse DepB.ModB as B\nfn main(console: Console)\n  console.print(\"#{A.a() + B.b()}\")\nend\n";
+        fs::write(
+            dir.join("v1/mo.toml"),
+            "[package]\nname = \"app\"\n[dependencies]\ndep-a = { path = \"../dep_a\", allow = [] }\ndep-b = { path = \"../dep_b\", allow = [] }\n",
+        )
+        .expect("v1 toml");
+        fs::write(dir.join("v1/main.mo"), main_src).expect("v1 main");
+
+        fs::write(
+            dir.join("v2/mo.toml"),
+            "[package]\nname = \"app\"\n[dependencies]\ndep-a = { path = \"../dep_a\", allow = [\"Network\"] }\ndep-b = { path = \"../dep_b\", allow = [] }\n",
+        )
+        .expect("v2 toml");
+        fs::write(dir.join("v2/main.mo"), main_src).expect("v2 main");
+
+        let mut json_out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_diff(
+            &DiffOptions {
+                old_file: Some(dir.join("v1/main.mo").as_os_str().as_encoded_bytes()),
+                new_file: dir.join("v2/main.mo").as_os_str().as_encoded_bytes(),
+                json: true,
+                library: None,
+                version: "test",
+            },
+            &mut json_out,
+            &mut err,
+        );
+        let json_str = String::from_utf8_lossy(&json_out);
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert!(
+            json_str.contains("\"added\":[\"Network\"]"),
+            "same-named dep widening must still alarm:\n{json_str}"
         );
     }
 }

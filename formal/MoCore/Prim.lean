@@ -719,13 +719,13 @@ def IoOp.unmodeled? : IoOp → Option String
   | .connect | .connectSecure | .allowHosts | .send | .receive
   | .networkFake | .networkFakeScripted | .networkRecordedCalls | .networkWithChaos =>
     some "Network is not modeled by mocore"
-  | .sqliteOpen | .sqliteFake | .sqliteRun | .sqliteQuery | .sqliteExecuteRaw
-  | .sqliteExecBatch | .sqliteStatsRaw | .sqliteResetStatsRaw | .sqliteWithChaos =>
+  | .sqliteOpen | .sqliteFake | .sqliteRun | .sqliteQuery | .sqliteExecute
+  | .sqliteExecBatch | .sqliteStats | .sqliteResetStats | .sqliteWithChaos =>
     some "Sqlite is not modeled by mocore"
-  | .commandRunRaw | .commandWithin | .commandAllowPrograms | .commandFake
-  | .commandAllowLoopback | .commandSpawnRaw | .commandProcessPid
-  | .commandProcessAlive | .commandProcessKillRaw | .commandProcessWaitRaw
-  | .commandProcessPollRaw =>
+  | .commandRunExec | .commandWithin | .commandAllowPrograms | .commandFake
+  | .commandAllowLoopback | .commandSpawnExec | .commandProcessPid
+  | .commandProcessAlive | .commandProcessKill | .commandProcessWait
+  | .commandProcessPoll =>
     some "Command is not modeled by mocore"
   | .secureRandomBytes | .secureRandomSeeded =>
     some "SecureRandom is not modeled by mocore"
@@ -745,15 +745,13 @@ def IoOp.unmodeled? : IoOp → Option String
   | .connectionSetTimeouts => some "Connection operation is not modeled by mocore"
   | .connectionRecycle => some "Connection operation is not modeled by mocore"
   | .networkConnectUnix => some "Network operation is not modeled by mocore"
-  | .connectionWebsocketKeyRaw => some "Connection operation is not modeled by mocore"
-  | .connectionWebsocketFrameRaw => some "Connection operation is not modeled by mocore"
-  | .connectionWebsocketStepRaw => some "Connection operation is not modeled by mocore"
+  | .connectionWsHandshakeKey => some "Connection operation is not modeled by mocore"
+  | .connectionWsEncodeFrame => some "Connection operation is not modeled by mocore"
+  | .connectionWsDecodeFrame => some "Connection operation is not modeled by mocore"
   | .commandWithEnv => some "Command operation is not modeled by mocore"
-  | .commandAllowWorkspacePathsRaw => some "Command operation is not modeled by mocore"
-  | .commandAllowReadPathRaw => some "Command operation is not modeled by mocore"
-  | .commandRunStdinRaw => some "Command operation is not modeled by mocore"
-  | .commandSpawnStdinRaw => some "Command operation is not modeled by mocore"
-  | .commandProcessWriteStdinRaw => some "Command operation is not modeled by mocore"
+  | .commandAllowWorkspacePaths => some "Command operation is not modeled by mocore"
+  | .commandAllowReadPath => some "Command operation is not modeled by mocore"
+  | .commandProcessWriteStdin => some "Command operation is not modeled by mocore"
   | .processesMaxChildren
   | .processesDemonitor
   | .processesLink
@@ -800,9 +798,9 @@ def IoOp.unmodeled? : IoOp → Option String
   | .httpWsSendBytes
   | .httpWsPing
   | .httpWsClose => some "HttpServer operation is not modeled by mocore"
-  | .commandProcessCloseStdinRaw => some "Command operation is not modeled by mocore"
+  | .commandProcessCloseStdin => some "Command operation is not modeled by mocore"
   | .clockMonotonic => some "Clock monotonic time is not modeled by mocore"
-  | .filesInMemoryBytes | .filesStatRaw | .readFilesStatRaw
+  | .filesInMemoryBytes | .filesStat | .readFilesStat
   | .filesRemoveFolder | .filesRemoveAll | .filesTempFolder =>
     some "Files binary operations are not modeled by mocore"
   | .clockWithJitter =>

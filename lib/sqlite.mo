@@ -14,17 +14,6 @@ to_text
 use Date
 use Json
 
-struct ExecResult
-  changes: Int
-  last_insert_rowid: Int
-end
-
-struct QueryStats
-  query_count: Int
-  exec_count: Int
-  statements: List(Text)
-end
-
 enum SqliteDecodeError
   MissingColumn(name: Text)
   TypeMismatch(column: Text, expected: Text, got: Text)
@@ -44,25 +33,6 @@ fn to_text(error: SqliteDecodeError) : Text
     InvalidValue(column: c, reason: r): "column '#{c}': #{r}"
     ExpectedOneRow(got: n): "expected 1 SQL row, got #{n}"
   end
-end
-
-fn execute(db: Sqlite.Database, statement: Text, values: List(Sqlite.Value)) : Result(
-  ExecResult,
-  SqliteError
-)
-  case db.execute_raw(statement, values)
-    Ok((changes, last_id)): Ok(ExecResult(changes: changes, last_insert_rowid: last_id))
-    Error(err): Error(err)
-  end
-end
-
-fn stats(db: Sqlite.Database) : QueryStats
-  (query_count, exec_count, statements) = db.stats_raw
-  QueryStats(query_count: query_count, exec_count: exec_count, statements: statements)
-end
-
-fn reset_stats(db: Sqlite.Database) : Unit
-  db.reset_stats_raw
 end
 
 fn transaction(

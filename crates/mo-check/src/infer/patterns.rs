@@ -310,7 +310,7 @@ impl<'a> InferState<'a> {
                 let Some(nominal) = self.builtin_type(bcase, Some(ty)) else {
                     return false;
                 };
-                let unnamed = bcase.count != 0 && bcase.fields[0].is_none();
+                let unnamed = bcase.is_unnamed();
                 let mut arg_children = args.map(|a| self.node(a).children.clone());
                 let trailing_rest = arg_children.as_ref().is_some_and(|c| {
                     c.last().copied().flatten().is_some_and(|x| {
@@ -364,7 +364,7 @@ impl<'a> InferState<'a> {
                 ) else {
                     return false;
                 };
-                let mut seen = [false; 2];
+                let mut seen = vec![false; bcase.count as usize];
                 if let Some(children) = arg_children {
                     for child in children {
                         let Some(arg) = child else {

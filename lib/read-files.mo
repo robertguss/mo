@@ -1,6 +1,5 @@
 module ReadFiles
 expose walk, stat
-use Files as FileLibrary
 
 fn walk(files: ReadFiles, folder: Text) : Result(List(Entry), FileError)
   examples
@@ -44,8 +43,4 @@ fn below(folder: Text, name: Text) : Text
   else
     "#{folder}/#{name}"
   end
-end
-
-fn stat(files: ReadFiles, path: Text) : Result(FileLibrary.FileStat, FileError)
-  files.stat_raw(path).map(fn(raw) FileLibrary.FileStat(kind: raw.0, size: raw.1, mtime: raw.2) end)
 end

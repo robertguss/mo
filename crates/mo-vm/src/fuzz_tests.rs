@@ -70,6 +70,7 @@ impl BcBuilder {
             types: Vec::new(),
             functions: Vec::new(),
             globals: Vec::new(),
+            capability_mask: mo_bytecode::CAPABILITY_MASK_ALL,
         });
         b
     }
@@ -454,6 +455,8 @@ impl BcBuilder {
             for &g in &m.globals {
                 w(&mut body, g);
             }
+            w(&mut body, m.capability_mask as u32);
+            w(&mut body, (m.capability_mask >> 32) as u32);
         }
 
         w(&mut body, self.files.len() as u32);

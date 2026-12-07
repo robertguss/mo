@@ -7,6 +7,8 @@ exports and imports in `expose` and `use` lines before other declarations.
 - Use `mo check --reuse FILE` to see parameter ownership, constructor allocations, and reuse instructions. Add `--json` for records with source byte spans.
 - Use `mo build FILE -o OUT` to package verified bytecode with the Mo VM in a single executable for the current platform. Use `mo test --coverage` to see lines, branches, and functions exercised by promises. Add `--lcov PATH` to export line and branch data.
 - Run `mo test FILE` to check examples, promises, and tests. Use `--only` to select a specific observation. Add `--sim` for deterministic VOPR process simulation (`--seed`, `--sim-runs`, `--sim-duplicates`, `--sim-crashes`).
+- Use `mo kit list`, `mo kit show NAME`, and `mo kit add NAME [--dir DIR]` to copy audited pure-Mo starter kits (`arvo-auth`, `arvo-web`, `worker-pool`, `mcp-service`) directly into your repo as owned source files. Use `mo check --recipe DIR FILE` to verify a local implementation against a Spec Recipe's capability ceiling (default `allow = []`), required exports, promises, and tests.
+- In `mo.toml`, omitting `allow` on a dependency defaults strictly to `allow = []` (pure only); `mo diff` alarms (`capability_widened`) whenever a dependency's capability ceiling expands.
 - Use `mo format FILE` before review. `mo fix FILE` applies fixes offered by compiler diagnostics.
 - Start `mo lsp` for an editor or `mo mcp` for an agent. Both support type and definition lookup on incomplete code.
 - Use `mo doc Text.split` or `mo doc Cli` to look up library signatures. `mo doc --list` lists searchable names.

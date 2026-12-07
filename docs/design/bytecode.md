@@ -1,4 +1,4 @@
-# Mo Bytecode v0.4
+# Mo Bytecode v0.5
 
 **Implementation contract.** This is the contract between Mo's bytecode compiler
 (`crates/mo-codegen`) and its virtual machine (`crates/mo-vm`), part of
@@ -208,8 +208,8 @@ constants   typed literals (3.1)
 globals     module constants: type, name and module (3.2)
 init        the init functions, in the order they run (3.2)
 functions   the function table (3.3)
-modules     each module's name, its exposed types and functions, and its
-            constants (3.2)
+modules     each module's name, its exposed types and functions, its
+            constants (3.2), and its 64-bit capability mask (two `u32` words)
 files       exact nonempty/non-NUL filename bytes, not UTF-8 strings (3.4)
 debug       spans, declaration/condition locations and register names (3.4)
 services    service descriptors, present only when flags = 1 (3.6)
@@ -234,10 +234,14 @@ Strings are a byte length followed by UTF-8 bytes, without a terminator.
 Filenames use the same length/bytes encoding but permit arbitrary non-NUL
 bytes. There are at most `MO_LIMIT_FILES` rows, each at most
 `MO_LIMIT_STRING_SIZE` bytes. They are metadata, not runtime Bytes constants.
-Version 0.4 renumbers primitive IDs after removing two Bytes operations.
-The binary loader rejects all other major/minor versions, including 0.3.
-Recompile source to run it with this version; section contents cannot establish
-which primitive numbering a file uses. The text formats below use the same version.
+Version 0.5 replaces all `*_raw` primitives/hostops with typed enum results and adds a 64-bit
+`capability_mask` (low `u32`, then high `u32`) to each entry in the `modules` section so the
+load-time verifier rejects any function parameter, result, capture, register, global, exposed type,
+or transitive `HOST` operation outside its owning module's permitted capability bits (`0xffffffffffffffff`
+for unrestricted entry modules). The binary loader rejects all other major/minor versions,
+including 0.4. Recompile source to run it with this version; section contents cannot establish
+which primitive numbering or module capability mask layout a file uses. The text formats below
+use the same version.
 `UINT32_MAX` (`ff ff ff ff`, `MO_BYTECODE_NO_INDEX`) marks an absent optional
 index, never a table entry. Type and layout entries use the per-kind forms
 below, not the memory representation of `struct mo_type` or `struct mo_layout`.
@@ -1418,7 +1422,7 @@ payloads. No decoded-only fields are written.
 
 ```text
 file        = indexed | shorthand
-indexed     = "bytecode 0.4 indexed"
+indexed     = "bytecode 0.5 indexed"
               strings types layouts constants globals init functions modules files debug
               [ services ]
 strings     = "strings" { S Q } "end"
@@ -1448,7 +1452,7 @@ param       = "(" T "," OWNERSHIP ")"
 instruction = OPCODE [ operand { "," operand } ]
 operand     = R | T | L | K | G | F | P | H | AT | U
 modules     = "modules" { M S "types" list(export)
-              "functions" list(F) "globals" list(G) } "end"
+              "functions" list(F) "globals" list(G) [ "caps" HEX64 ] } "end"
 export      = "(" T "," BOOL ")"
 files       = "files" { PATH ( HEX | Q ) } "end"
 debug       = "debug" { D "spans" list(span) "variables" list(variable)
@@ -1552,7 +1556,7 @@ No indexed globals, init, functions, modules or debug sections occur in
 shorthand, and no shorthand items occur in indexed text.
 
 ```text
-shorthand   = "bytecode 0.4 shorthand"
+shorthand   = "bytecode 0.5 shorthand"
               [ strings ] [ types ] [ layouts ] [ constants ] [ files ] { item }
               [ services ]
 item        = nominal | global_decl | init_decl | function_decl | module_decl
@@ -1726,7 +1730,7 @@ links. Declarations and conditions include both present and absent locations.
 This is the canonical indexed text:
 
 ```text
-bytecode 0.4 indexed
+bytecode 0.5 indexed
 strings
   s0 "unused"
   s1 "Hidden"
@@ -1842,7 +1846,7 @@ functions
   end
 end
 modules
-  m0 s4 types [(t4, 0), (t5, 1)] functions [f1] globals []
+  m0 s4 types [(t4, 0), (t5, 1)] functions [f1] globals [] caps 0xffffffffffffffff
 end
 files
   P0 hex"64656d6f2e6d6f"
@@ -1863,7 +1867,7 @@ In `Demo.identity`, `registers []` adds no registers beyond parameter `r0`.
 The shorthand spells out metadata defaults here to show their indexed form.
 
 ```text
-bytecode 0.4 shorthand
+bytecode 0.5 shorthand
 strings
   s0 "unused"
   s1 "Hidden"
@@ -2068,7 +2072,7 @@ renumbers a seed or an indexed file.
 
 ## 11. Versions
 
-The format's version is 0.4. The same build writes and reads a file,
+The format's version is 0.5. The same build writes and reads a file,
 so the loader accepts only its own version. Phase 5's upgrades need files
 built by one version to load in another, and decide then what stays
 compatible.

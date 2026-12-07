@@ -13,6 +13,7 @@ use mo_core::{
     parse_run, print_document,
 };
 use mo_def::limits::{MO_LIMIT_MCP_REQUEST_WORK, MO_SOURCE_STACK_SIZE};
+use mo_heap::Value;
 use mo_host::HostContext;
 use mo_host::http_server::fuzz_parse_http_request;
 use mo_lower::lower_services;
@@ -28,7 +29,7 @@ use mo_service::listener::credentials::Bearer;
 use mo_service::protocol::{Pf, ProtocolFunctions, build_protocol_image};
 use mo_service::store::{StoreRecordKind, decode_frame};
 use mo_syntax::{FormatOptions, format_module, parse_fragment, parse_module, read_header};
-use mo_vm::{Image, Limits, Process};
+use mo_vm::{Image, Limits, Outcome, Process};
 
 fn repo_root() -> PathBuf {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -173,7 +174,125 @@ fn replay_low_level_seed(bytes: &[u8]) {
     let _ = load_bytecode(bytes);
 }
 
-fn replay_seed(dir_name: &str, bytes: &[u8], proto: &Image, fns: &ProtocolFunctions) -> bool {
+fn build_stdlib_codecs_image() -> Option<(Image, u32)> {
+    let harness = r#"module Main
+use Json
+use Csv
+use Toml
+use Url
+use Base64
+use Crypto
+use Ndjson
+use Compress
+use Uuid
+use Date
+use Tz
+use Regex
+
+fn fuzz_codecs(raw_bytes: Bytes, raw_text: Text) : Bool
+  case Json.parse(raw_text)
+    Ok(Json.Number(num)):
+      _ = num.to_int.some?
+      _ = num.to_decimal.some?
+      _ = num.to_float.some?
+    else: Unit
+  end
+  _ = Csv.parse(raw_text).ok?
+  _ = Csv.parse_records(raw_text).ok?
+  _ = Toml.parse(raw_text).ok?
+  _ = Url.parse(raw_text).some?
+  _ = Url.percent_decode(raw_text).some?
+  _ = Url.decode_query(raw_text).some?
+  _ = Base64.decode(raw_text).some?
+  _ = Base64.decode_url(raw_text).some?
+  _ = Bytes.from_hex(raw_text).some?
+  _ = Bytes.from_base64url(raw_text).some?
+  _ = Ndjson.parse(raw_text).ok?
+  _ = Compress.gunzip(raw_bytes, 65536).ok?
+  _ = Compress.inflate(raw_bytes, 65536).ok?
+  _ = Compress.zstd_decompress(raw_bytes, 65536).ok?
+  _ = Compress.tar_unpack(raw_bytes, 65536).ok?
+  _ = Crypto.verify_password(raw_text, raw_text)
+  _ = Uuid.parse(raw_text).some?
+  _ = Uuid.parse_ulid(raw_text).some?
+  _ = Date.parse_iso(raw_text).some?
+  _ = Time.parse(raw_text).some?
+  _ = Tz.named(raw_text).some?
+  case Regex.compile(raw_text)
+    Ok(re):
+      _ = re.find_all("abc 123\ndef").size
+      _ = re.captures("abc 123\ndef").some?
+      _ = re.replace_all("abc 123", "x").ok?
+      _ = re.split("abc 123").size
+    Error(_): Unit
+  end
+  true
+end
+"#;
+    let mut sources = SourceMap::new();
+    sources
+        .add_bytes(b"main.mo".to_vec(), harness.as_bytes().to_vec())
+        .ok()?;
+    let opts = LoadOptions {
+        library: LibraryMode::Directory(repo_root().join("lib")),
+        ..LoadOptions::default()
+    };
+    let mut diags = DiagBag::new();
+    let set = load_bundle_with_library(&mut sources, &opts, &mut diags)?;
+    let checked = check_program(Some(&sources), set, &mut diags)?;
+    let lowered = lower_services(&checked, Some(&sources), &mut diags)?;
+    if !check_core_program(&lowered.arena, &lowered.program, &mut diags) {
+        return None;
+    }
+    let wire = compile_services(
+        &lowered.arena,
+        &lowered.program,
+        Some(&lowered.services),
+        &mut diags,
+    )?;
+    let bc = load_bytecode(&wire).ok()?;
+    let limits = Limits {
+        heap_size: 16 * 1024 * 1024,
+        ..Limits::default()
+    };
+    let image = Image::init(bc, limits).ok()?;
+    let fn_idx = image
+        .file()
+        .functions
+        .iter()
+        .position(|f| image.file().string(f.name) == "Main.fuzz_codecs")? as u32;
+    Some((image, fn_idx))
+}
+
+fn replay_stdlib_codecs(image: &Image, fn_idx: u32, bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(bytes).into_owned();
+    let limits = Limits {
+        heap_size: 16 * 1024 * 1024,
+        ..Limits::default()
+    };
+    let mut proc = Process::new(image, limits, HostContext::stdio(Vec::new(), Vec::new()));
+    let Ok(bytes_arg) = proc.heap().alloc_bytes(bytes.to_vec()) else {
+        return false;
+    };
+    let Ok(text_arg) = proc.heap().alloc_text(text) else {
+        return false;
+    };
+    let (outcome, _) = proc.call_with_budget(
+        fn_idx,
+        vec![bytes_arg, text_arg],
+        MO_LIMIT_MCP_REQUEST_WORK * 4,
+    );
+    matches!(outcome, Outcome::Returned(Value::Bool(true)))
+}
+
+fn replay_seed(
+    dir_name: &str,
+    bytes: &[u8],
+    proto: &Image,
+    fns: &ProtocolFunctions,
+    codecs: &Image,
+    codecs_fn: u32,
+) -> bool {
     match dir_name {
         "fuzz_sources" | "fuzz_syntax" | "fuzz_grammar" => replay_mo_syntax(bytes),
         "fuzz_check" | "fuzz_bodies" | "fuzz_mutants" | "fuzz_strength" => {
@@ -263,6 +382,9 @@ fn replay_seed(dir_name: &str, bytes: &[u8], proto: &Image, fns: &ProtocolFuncti
             let _ = export_schema_digest(bytes);
             replay_protocol_vm(proto, fns, bytes);
         }
+        "fuzz_stdlib_codecs" => {
+            return replay_stdlib_codecs(codecs, codecs_fn, bytes);
+        }
         "fuzz_command" | "fuzz_crypto" | "fuzz_heap" | "fuzz_host" | "fuzz_host_real"
         | "fuzz_inputs" | "fuzz_network" | "fuzz_network_fake" | "fuzz_prim" | "fuzz_sqlite"
         | "fuzz_tls" | "fuzz_types" => {
@@ -294,6 +416,7 @@ fn replay_all_fuzz_corpus_directories_without_panic() {
             );
 
             let (proto, fns) = build_protocol_image().expect("embedded protocol image");
+            let (codecs, codecs_fn) = build_stdlib_codecs_image().expect("stdlib codecs image");
             let mut total_files = 0usize;
             for dir in &dirs {
                 let dir_name = dir
@@ -311,15 +434,15 @@ fn replay_all_fuzz_corpus_directories_without_panic() {
                 for file in &files {
                     let bytes = fs::read(file).expect("read corpus seed");
                     assert!(
-                        replay_seed(dir_name, &bytes, &proto, &fns),
+                        replay_seed(dir_name, &bytes, &proto, &fns, &codecs, codecs_fn),
                         "unhandled fuzz/corpus directory: {dir_name}"
                     );
                     total_files += 1;
                 }
             }
             assert!(
-                total_files >= 377,
-                "expected >= 377 corpus seeds, replayed {total_files}"
+                total_files >= 401,
+                "expected >= 401 corpus seeds, replayed {total_files}"
             );
         })
         .expect("spawn corpus replay thread");

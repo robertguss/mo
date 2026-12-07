@@ -213,10 +213,26 @@ fn unix_seconds(time: Time) : Int
 end
 
 fn from_unix_millis(count: Int) : Option(Time)
+  promise "every valid millisecond Time round-trips through to_text/parse and unix_millis"
+    case result
+      None: true
+      Some(t): Time.parse(t.to_text) == Some(t) and t.unix_millis == count
+    end
+  end
+
   Time.from_unix_micros(try count.checked_mul(1000))
 end
 
 fn from_unix_seconds(count: Int) : Option(Time)
+  promise "every valid second Time round-trips through to_text/parse, unix_seconds, and from_utc"
+    case result
+      None: true
+      Some(t): Time.parse(t.to_text) == Some(t) and
+        t.unix_seconds == count and
+        from_utc(t.year, t.month, t.day, t.hour, t.minute, t.second, t.microsecond) == Some(t)
+    end
+  end
+
   Time.from_unix_micros(try count.checked_mul(1000000))
 end
 
@@ -237,6 +253,12 @@ fn padded(n: Int, places: Int) : Text
 end
 
 fn year(time: Time) : Int
+  promise "every Time round-trips through to_text/Time.parse and from_utc"
+    Time.parse(time.to_text) == Some(time) and
+      from_utc(result, time.month, time.day, time.hour, time.minute, time.second, time.microsecond) ==
+        Some(time)
+  end
+
   utc_field(time, 0, 4)
 end
 

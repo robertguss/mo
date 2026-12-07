@@ -9,9 +9,13 @@ from cli_common import (
 )
 
 flags = {
-    "--json": ([], {"check", "run", "test", "fix", "doc", "replay", "query", "history", "push", "diff"}),
+    "--json": ([], {"check", "run", "test", "fix", "doc", "replay", "query", "history", "push", "diff", "kit"}),
     "--list": ([], {"test", "doc"}),
-    "--dry-run": ([], {"fix"}),
+    "--dry-run": ([], {"fix", "kit"}),
+    "--force": ([], {"kit"}),
+    "--dir": (["."], {"kit"}),
+    "--from": (["kits/arvo-auth"], {"kit"}),
+    "--recipe": (["recipes/slugify"], {"check"}),
     "--reference": ([], {"guide"}),
     "--only": (["Main.test.1"], {"test"}),
     "--in": (["Main"], {"test"}),
@@ -163,7 +167,7 @@ def guide_claims(binary):
     result = run(binary, ["query", "tests/errors/e1413/main.mo", "nothing", "--export",
                           "tests/errors/missing.moex"], 2)
     assert result.stderr == b"mo query: no function of that name in that module\n", result
-    says("This build runs `mo check`, `mo run`, `mo test`, `mo format`, `mo fix`, `mo guide`, `mo doc`, `mo emit`, `mo build`, `mo serve`, `mo fetch`, `mo push`, `mo replay`, `mo rewind`, `mo query`, `mo history`, `mo diff`, `mo install`, `mo mcp`, `mo lsp` and `mo deps`.",
+    says("This build runs `mo check`, `mo run`, `mo test`, `mo format`, `mo fix`, `mo guide`, `mo doc`, `mo emit`, `mo build`, `mo serve`, `mo fetch`, `mo push`, `mo replay`, `mo rewind`, `mo query`, `mo history`, `mo diff`, `mo install`, `mo mcp`, `mo lsp`, `mo deps` and `mo kit`.",
          "`mo run [--root DIR] [--state-dir DIR] FILE [ARGS...]` grants `DIR` (`.` by default) as "
          "the starting folder for `Files`, `ReadFiles` and `Command` (and `Sqlite` unless "
          "`--state-dir` sets a separate folder for `Sqlite`), refusing an unreadable folder with "
@@ -734,39 +738,43 @@ def guide_claims(binary):
             "end\n")
         result = run(binary, ["test", str(source)], 0)
         assert b"1 passed, 0 failed, 0 stopped" in result.stdout, (result.stdout, result.stderr)
-    says("Under `packages/arvo/` (a first-party `mo.toml` package imported via `[dependencies]` `arvo = { path = \"...\" }` and `use Arvo.*`), the pure-Mo Arvo web framework provides "
-         "`Arvo.Cookie`, `Arvo.Session`",
-         "`Arvo.Csrf`", "`Arvo.Flash`", "`Arvo.Form`", "`Arvo.Inertia`",
-         "`Arvo.Changeset`, `Arvo.Migrations`, `Arvo.Audit`, `Arvo.Auth`, and `Arvo.WebTest`",
-         "`Arvo.Jobs` (`use Arvo.Jobs`) provides the durable SQLite `arvo_jobs` queue",
+    says("First-party owned kits (`mo kit list`, `mo kit show NAME`, `mo kit add NAME [--dir DIR] [--from DIR] [--dry-run] [--force] [--json]`) copy audited, editable pure-Mo source directly into your project",
+         "`arvo-auth` (`Cookie`, `Session`, `Csrf`, `Auth`, `Audit`)",
+         "`arvo-web` (`Changeset`, `Flash`, `Form`, `Inertia`, `Migrations`, `WebTest`)",
+         "`worker-pool` (`Jobs` durable SQLite queue and supervised `Worker` pool)",
+         "`mcp-service` (pure-Mo `Mcp` starter)",
+         "Spec Recipes (`mo check --recipe DIR FILE`)",
          "Write `use Module.Path as Alias` when aliasing an imported module",
          "With `mo.toml`, `use` searches the built-in library first, then the importing package's own roots, then its direct dependencies.")
     with tempfile.TemporaryDirectory() as folder:
         standalone = pathlib.Path(folder) / "mo"
         shutil.copy2(binary, standalone)
-        shutil.copytree(root / "packages" / "arvo", pathlib.Path(folder) / "packages" / "arvo")
         dep_dir = pathlib.Path(folder) / "dep" / "src"
         dep_dir.mkdir(parents=True)
         (dep_dir / "helper.mo").write_text(
             "module Helper\nexpose tag\nfn tag() : Text\n  \"pkg-ok\"\nend\n")
         app_dir = pathlib.Path(folder) / "app"
         app_dir.mkdir()
+        for kit_name in ("arvo-auth", "arvo-web", "worker-pool"):
+            add_res = subprocess.run([str(standalone), "kit", "add", kit_name, "--dir", str(app_dir)],
+                                     cwd=folder, check=False, capture_output=True)
+            assert add_res.returncode == 0, (kit_name, add_res.returncode, add_res.stdout, add_res.stderr)
         (app_dir / "mo.toml").write_text(
-            "[package]\nname = \"guide-app\"\n[dependencies]\nhelper = { path = \"../dep\" }\narvo = { path = \"../packages/arvo\" }\n")
+            "[package]\nname = \"guide-app\"\n[dependencies]\nhelper = { path = \"../dep\" }\n")
         source = app_dir / "main.mo"
         source.write_text(
             "module Main\n"
             "use HttpServer\n"
             "use Web\n"
-            "use Arvo.Cookie as Ck\n"
-            "use Arvo.Jobs\n"
-            "use Arvo.Session\n"
-            "use Arvo.WebTest\n"
+            "use Cookie as Ck\n"
+            "use Jobs\n"
+            "use Session\n"
+            "use WebTest\n"
             "use Helper\n\n"
             "fn get_ok(_app: Unit, _wctx: Web.Context) : HttpServer.Response\n"
             "  HttpServer.text(200, Helper.tag())\n"
             "end\n\n"
-            "test \"standalone binary loads packages/arvo, aliases, jobs, and mo.toml dependencies\"\n"
+            "test \"standalone binary copies embedded kits, aliases, jobs, and mo.toml dependencies\"\n"
             "  router = Web.new[Unit]().get(\"/ok\", get_ok)\n"
             "  res = Ck.set(Web.handle(router, Unit, HttpServer.get(\"/ok\")), \"sid\", \"abc\", Ck.default_options())\n"
             "  client = WebTest.absorb(WebTest.new(), res)\n"
@@ -777,7 +785,10 @@ def guide_claims(binary):
         result = subprocess.run([str(standalone), "test", str(source)],
                                 cwd=folder, check=False, capture_output=True)
         assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
-        assert b"1 passed, 0 failed, 0 stopped" in result.stdout, (result.stdout, result.stderr)
+        assert b"passed Main.test.1" in result.stdout, (result.stdout, result.stderr)
+        assert b"passed Cookie.test.1" in result.stdout, (result.stdout, result.stderr)
+        assert b"passed Jobs.test.1" in result.stdout, (result.stdout, result.stderr)
+        assert b", 0 failed, 0 stopped\n" in result.stdout, (result.stdout, result.stderr)
 
 
 def emit_command(binary):

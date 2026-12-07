@@ -1145,7 +1145,7 @@ def sqliteTy (ok : Ty) : Ty := .result ok .sqliteError
 #guard Text.exprRoundTrip (io .sqliteOpen [v "s", str "a.db"]) &&
   Text.exprRoundTrip (io .sqliteRun [v "d", str "SELECT 1", listOf .sqliteValue []]) &&
   Text.exprRoundTrip (io .sqliteQuery [v "d", str "SELECT 1", listOf .sqliteValue []]) &&
-  Text.exprRoundTrip (io .sqliteExecuteRaw [v "d", str "INSERT INTO t VALUES (1)", listOf .sqliteValue []]) &&
+  Text.exprRoundTrip (io .sqliteExecute [v "d", str "INSERT INTO t VALUES (1)", listOf .sqliteValue []]) &&
   typedAs? program [("s", tCap .sqlite)] (io .sqliteOpen [v "s", str "a.db"])
     (sqliteTy (tCap .database)) &&
   typedAs? program [("d", tCap .database)]
@@ -1153,8 +1153,8 @@ def sqliteTy (ok : Ty) : Ty := .result ok .sqliteError
   typedAs? program [("d", tCap .database)]
     (io .sqliteQuery [v "d", str "SELECT 1", listOf .sqliteValue []]) (sqliteTy .sqliteRows) &&
   typedAs? program [("d", tCap .database)]
-    (io .sqliteExecuteRaw [v "d", str "INSERT INTO t VALUES (1)", listOf .sqliteValue []])
-    (sqliteTy (.tuple [.int, .int])) &&
+    (io .sqliteExecute [v "d", str "INSERT INTO t VALUES (1)", listOf .sqliteValue []])
+    (sqliteTy .sqliteExecResult) &&
   !typedAs? program [("s", tCap .database)] (io .sqliteOpen [v "s", str "a.db"])
     (sqliteTy (tCap .database)) &&
   stops program (io .sqliteFake []) (tCap .sqlite)
@@ -1167,19 +1167,19 @@ def sqliteTy (ok : Ty) : Ty := .result ok .sqliteError
   | _ => false
 #guard [(IoOp.sqliteRun, [v "d", str "SELECT 1", listOf .sqliteValue []]),
     (.sqliteQuery, [v "d", str "SELECT 1", listOf .sqliteValue []]),
-    (.sqliteExecuteRaw, [v "d", str "INSERT INTO t VALUES (1)", listOf .sqliteValue []])].all fun (op, args) =>
+    (.sqliteExecute, [v "d", str "INSERT INTO t VALUES (1)", listOf .sqliteValue []])].all fun (op, args) =>
   match run program (io op args) {} (handles [("d", .database)]) with
   | .stopped (.outside "Sqlite is not modeled by mocore") _ => true
   | _ => false
 #guard stops program (io .sqliteFake []) (tCap .sqlite)
   (.outside "Sqlite is not modeled by mocore")
 
-#guard Text.exprRoundTrip (io .commandRunRaw [v "k", str "mo", listOf tText [], .lit (.duration 1000)]) &&
+#guard Text.exprRoundTrip (io .commandRunExec [v "k", str "mo", listOf tText [], none_ tBytes, .lit (.duration 1000)]) &&
   Text.exprRoundTrip (io .commandWithin [v "k", str "sub"]) &&
   Text.exprRoundTrip (io .commandAllowPrograms [v "k", listOf tText [str "mo"]]) &&
   typedAs? program [("k", tCap .command)]
-    (io .commandRunRaw [v "k", str "mo", listOf tText [], .lit (.duration 1000)])
-    (.result (.tuple [.int, .bytes, .bytes]) .text) &&
+    (io .commandRunExec [v "k", str "mo", listOf tText [], none_ tBytes, .lit (.duration 1000)])
+    (.result .commandOutput .commandError) &&
   typedAs? program [("k", tCap .command)] (io .commandWithin [v "k", str "sub"]) (tCap .command) &&
   typedAs? program [("k", tCap .command)]
     (io .commandAllowPrograms [v "k", listOf tText [str "mo"]]) (tCap .command) &&
@@ -1190,26 +1190,26 @@ def sqliteTy (ok : Ty) : Ty := .result ok .sqliteError
   typedAs? program [] (prim (.crypto .sha256) [.lit (.bytes [1, 2])]) tBytes &&
   typedAs? program [] (prim (.crypto .hmacSha256) [.lit (.bytes []), .lit (.bytes [])]) tBytes &&
   typedAs? program [] (prim (.crypto .constantTimeEq) [.lit (.bytes []), .lit (.bytes [])]) tBool &&
-  typedAs? program [] (prim (.crypto .sealRaw) [.lit (.bytes []), .lit (.bytes []), .lit (.bytes []), .lit (.bytes [])])
-    (.result .bytes .text) &&
-  typedAs? program [] (prim (.crypto .openRaw) [.lit (.bytes []), .lit (.bytes []), .lit (.bytes []), .lit (.bytes [])])
-    (.result .bytes .text) &&
-  typedAs? program [] (prim (.crypto .hashPasswordRaw) [str "pw", .lit (.bytes [])])
-    (.result .text .text) &&
+  typedAs? program [] (prim (.crypto .seal) [.lit (.bytes []), .lit (.bytes []), .lit (.bytes []), .lit (.bytes [])])
+    (.result .bytes .cryptoError) &&
+  typedAs? program [] (prim (.crypto .open) [.lit (.bytes []), .lit (.bytes []), .lit (.bytes []), .lit (.bytes [])])
+    (.result .bytes .cryptoError) &&
+  typedAs? program [] (prim (.crypto .hashPassword) [str "pw", .lit (.bytes [])])
+    (.result .text .cryptoError) &&
   typedAs? program [] (prim (.crypto .verifyPassword) [str "pw", str "enc"]) tBool &&
   typedAs? program [] (prim (.crypto .hmacSha1) [.lit (.bytes []), .lit (.bytes [])]) tBytes &&
   typedAs? program []
-    (prim (.crypto .verifySignatureRaw) [str "ed25519", .lit (.bytes []), .lit (.bytes []), .lit (.bytes [])])
-    (.result .bool .text) &&
+    (prim (.crypto .verifySignature) [.con .signatureAlg "Ed25519" [], .lit (.bytes []), .lit (.bytes []), .lit (.bytes [])])
+    (.result .bool .cryptoError) &&
   stops program (prim (.crypto .sha256) [.lit (.bytes [])]) tBytes
     (.outside "Crypto is a trusted primitive unavailable in mocore")
 
-#guard Text.exprRoundTrip (prim (.json .quoteRaw) [str "hi"]) &&
-  Text.exprRoundTrip (prim (.json .parseRaw) [str "{}"]) &&
-  typedAs? program [] (prim (.json .quoteRaw) [str "hi"]) tText &&
-  typedAs? program [] (prim (.json .parseRaw) [str "{}"])
-    (.result (.tuple [.list .int, .list .text]) (.tuple [.int, .int, .int, .text])) &&
-  stops program (prim (.json .quoteRaw) [str "hi"]) tText
+#guard Text.exprRoundTrip (prim (.json .escapeText) [str "hi"]) &&
+  Text.exprRoundTrip (prim (.json .tokenize) [str "{}"]) &&
+  typedAs? program [] (prim (.json .escapeText) [str "hi"]) tText &&
+  typedAs? program [] (prim (.json .tokenize) [str "{}"])
+    (.result (.list .jsonToken) .jsonError) &&
+  stops program (prim (.json .escapeText) [str "hi"]) tText
     (.outside "Json is a trusted primitive unavailable in mocore")
 
 #guard Text.exprRoundTrip (io .secureRandomBytes [v "r", int 16]) &&

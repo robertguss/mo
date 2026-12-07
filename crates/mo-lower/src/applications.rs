@@ -849,7 +849,8 @@ pub(crate) fn lower_cps_application(
                 | "Sqlite.Rows.rows"
                 | "Process.SpawnOptions.mailbox_capacity"
                 | "Process.SpawnOptions.max_heap_bytes"
-        ) {
+        ) || mo_def::stdlib_types::StdlibTypeId::by_struct_field(native).is_some()
+        {
             let field = r.field.unwrap_or(0);
             let base = b.lower_ty(b.row(r.operands[0]).ty)?;
             return b.cps_field_read(base, args[0], field);
@@ -972,17 +973,9 @@ pub(crate) fn lower_cps_application(
             );
         }
 
-        if is_lib
-            && mod_name.as_deref() == Some("Network")
-            && matches!(fn_name.as_str(), "fake_scripted" | "recorded_calls")
-        {
-            let helper_name = if fn_name == "fake_scripted" {
-                "encode_scripts"
-            } else {
-                "decode_recorded_calls"
-            };
+        if is_lib && mod_name.as_deref() == Some("Network") && fn_name == "fake_scripted" {
             let Some(helper_idx) = b.p.program.interfaces.scopes[sym.module.index()]
-                .find_symbol_index(helper_name.as_bytes())
+                .find_symbol_index(b"encode_scripts")
             else {
                 return b
                     .p
@@ -991,11 +984,7 @@ pub(crate) fn lower_cps_application(
             let helper_sym = mo_check::SymRef::new(sym.module, helper_idx);
             let helper_inst = lower_instance(b.p, helper_sym, &[], None, &[], b.owner, b.depth)?;
             let helper_fn = b.p.instances[helper_inst].fun.name.clone();
-            let io_prim = if fn_name == "fake_scripted" {
-                Prim::Io(IoOp::Nullary(CoreIoNullaryOp::NetworkFakeScripted))
-            } else {
-                Prim::Io(IoOp::Nullary(CoreIoNullaryOp::NetworkRecordedCalls))
-            };
+            let io_prim = Prim::Io(IoOp::Nullary(CoreIoNullaryOp::NetworkFakeScripted));
             if r.operands.is_empty() {
                 let param_ty = match b.p.core_ty(result) {
                     Ty::Fn { params, .. } if params.len() == 1 => params[0],
@@ -1008,13 +997,8 @@ pub(crate) fn lower_cps_application(
                 };
                 let p_name = b.p.fresh()?;
                 let pv = b.p.expr_var(p_name.clone())?;
-                let body = if fn_name == "fake_scripted" {
-                    let encoded = b.p.expr_call(helper_fn, vec![pv])?;
-                    b.p.expr_prim(io_prim, vec![encoded])?
-                } else {
-                    let raw = b.p.expr_prim(io_prim, vec![pv])?;
-                    b.p.expr_call(helper_fn, vec![raw])?
-                };
+                let encoded = b.p.expr_call(helper_fn, vec![pv])?;
+                let body = b.p.expr_prim(io_prim, vec![encoded])?;
                 return b.p.alloc_expr(Expr::Lam {
                     params: vec![mo_core::Param {
                         name: p_name,
@@ -1024,13 +1008,8 @@ pub(crate) fn lower_cps_application(
                 });
             }
             let arg_expr = args[args.len() - 1];
-            return if fn_name == "fake_scripted" {
-                let encoded = b.p.expr_call(helper_fn, vec![arg_expr])?;
-                b.p.expr_prim(io_prim, vec![encoded])
-            } else {
-                let raw = b.p.expr_prim(io_prim, vec![arg_expr])?;
-                b.p.expr_call(helper_fn, vec![raw])
-            };
+            let encoded = b.p.expr_call(helper_fn, vec![arg_expr])?;
+            return b.p.expr_prim(io_prim, vec![encoded]);
         }
         let next_depth = b.depth + u32::from(!r.arguments.is_empty());
         let inst = lower_instance(
@@ -1254,33 +1233,33 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Crypto.sha512" => Some(Prim::Crypto(CoreCryptoOp::Sha512)),
         "Crypto.hmac_sha512" => Some(Prim::Crypto(CoreCryptoOp::HmacSha512)),
         "Crypto.blake3" => Some(Prim::Crypto(CoreCryptoOp::Blake3)),
-        "Crypto.ed25519_public_key_raw" => Some(Prim::Crypto(CoreCryptoOp::Ed25519PublicKeyRaw)),
-        "Crypto.ed25519_sign_raw" => Some(Prim::Crypto(CoreCryptoOp::Ed25519SignRaw)),
-        "Crypto.p256_public_key_raw" => Some(Prim::Crypto(CoreCryptoOp::P256PublicKeyRaw)),
-        "Crypto.p256_sign_raw" => Some(Prim::Crypto(CoreCryptoOp::P256SignRaw)),
-        "Regex.validate_raw" => Some(Prim::Regex(CoreRegexOp::ValidateRaw)),
-        "Regex.captures_raw" => Some(Prim::Regex(CoreRegexOp::CapturesRaw)),
-        "Regex.replace_raw" => Some(Prim::Regex(CoreRegexOp::ReplaceRaw)),
-        "Regex.split_raw" => Some(Prim::Regex(CoreRegexOp::SplitRaw)),
-        "Compress.gzip_raw" => Some(Prim::Compress(CoreCompressOp::GzipRaw)),
-        "Compress.gunzip_raw" => Some(Prim::Compress(CoreCompressOp::GunzipRaw)),
-        "Compress.deflate_raw" => Some(Prim::Compress(CoreCompressOp::DeflateRaw)),
-        "Compress.inflate_raw" => Some(Prim::Compress(CoreCompressOp::InflateRaw)),
-        "Compress.zstd_compress_raw" => Some(Prim::Compress(CoreCompressOp::ZstdCompressRaw)),
-        "Compress.zstd_decompress_raw" => Some(Prim::Compress(CoreCompressOp::ZstdDecompressRaw)),
-        "Tz.offset_raw" => Some(Prim::Tz(CoreTzOp::OffsetRaw)),
-        "Tz.resolve_local_raw" => Some(Prim::Tz(CoreTzOp::ResolveLocalRaw)),
+        "Crypto.ed25519_public_key" => Some(Prim::Crypto(CoreCryptoOp::Ed25519PublicKey)),
+        "Crypto.ed25519_sign" => Some(Prim::Crypto(CoreCryptoOp::Ed25519Sign)),
+        "Crypto.p256_public_key" => Some(Prim::Crypto(CoreCryptoOp::P256PublicKey)),
+        "Crypto.p256_sign" => Some(Prim::Crypto(CoreCryptoOp::P256Sign)),
+        "Regex.validate_pattern" => Some(Prim::Regex(CoreRegexOp::ValidatePattern)),
+        "Regex.match_captures" => Some(Prim::Regex(CoreRegexOp::MatchCaptures)),
+        "Regex.replace_pattern" => Some(Prim::Regex(CoreRegexOp::ReplacePattern)),
+        "Regex.split_pattern" => Some(Prim::Regex(CoreRegexOp::SplitPattern)),
+        "Compress.gzip" => Some(Prim::Compress(CoreCompressOp::Gzip)),
+        "Compress.gunzip" => Some(Prim::Compress(CoreCompressOp::Gunzip)),
+        "Compress.deflate" => Some(Prim::Compress(CoreCompressOp::Deflate)),
+        "Compress.inflate" => Some(Prim::Compress(CoreCompressOp::Inflate)),
+        "Compress.zstd_compress" => Some(Prim::Compress(CoreCompressOp::ZstdCompress)),
+        "Compress.zstd_decompress" => Some(Prim::Compress(CoreCompressOp::ZstdDecompress)),
+        "Tz.at_zone" => Some(Prim::Tz(CoreTzOp::AtZone)),
+        "Tz.resolve_local_zone" => Some(Prim::Tz(CoreTzOp::ResolveLocalZone)),
         "Crypto.sha256" => Some(Prim::Crypto(CoreCryptoOp::Sha256)),
         "Crypto.hmac_sha256" => Some(Prim::Crypto(CoreCryptoOp::HmacSha256)),
         "Crypto.constant_time_eq?" => Some(Prim::Crypto(CoreCryptoOp::ConstantTimeEq)),
-        "Crypto.seal_raw" => Some(Prim::Crypto(CoreCryptoOp::SealRaw)),
-        "Crypto.open_raw" => Some(Prim::Crypto(CoreCryptoOp::OpenRaw)),
-        "Crypto.hash_password_raw" => Some(Prim::Crypto(CoreCryptoOp::HashPasswordRaw)),
+        "Crypto.seal" => Some(Prim::Crypto(CoreCryptoOp::Seal)),
+        "Crypto.open" => Some(Prim::Crypto(CoreCryptoOp::Open)),
+        "Crypto.hash_password" => Some(Prim::Crypto(CoreCryptoOp::HashPassword)),
         "Crypto.verify_password" => Some(Prim::Crypto(CoreCryptoOp::VerifyPassword)),
         "Crypto.hmac_sha1" => Some(Prim::Crypto(CoreCryptoOp::HmacSha1)),
-        "Crypto.verify_signature_raw" => Some(Prim::Crypto(CoreCryptoOp::VerifySignatureRaw)),
-        "Json.quote_raw" => Some(Prim::Json(CoreJsonOp::QuoteRaw)),
-        "Json.parse_raw" => Some(Prim::Json(CoreJsonOp::ParseRaw)),
+        "Crypto.verify_signature" => Some(Prim::Crypto(CoreCryptoOp::VerifySignature)),
+        "Json.escape_text" => Some(Prim::Json(CoreJsonOp::EscapeText)),
+        "Json.tokenize" => Some(Prim::Json(CoreJsonOp::Tokenize)),
         "Char.code" => Some(Prim::Char(CoreCharOp::Code)),
         "Char.ascii_digit?" => Some(Prim::Char(CoreCharOp::IsDigit)),
         "Char.ascii_letter?" => Some(Prim::Char(CoreCharOp::IsLetter)),
@@ -1428,40 +1407,34 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Network.connect_unix" => {
             Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::NetworkConnectUnix)))
         }
-        "Connection.websocket_key_raw" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::ConnectionWebsocketKeyRaw,
+        "Connection.ws_handshake_key" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::ConnectionWsHandshakeKey,
         ))),
-        "Connection.websocket_frame_raw" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::ConnectionWebsocketFrameRaw,
+        "Connection.ws_encode_frame" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::ConnectionWsEncodeFrame,
         ))),
-        "Connection.websocket_step_raw" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::ConnectionWebsocketStepRaw,
+        "Connection.ws_decode_frame" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::ConnectionWsDecodeFrame,
         ))),
-        "Command.with_env_raw" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::CommandWithEnv))),
-        "Command.allow_workspace_paths_raw" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::CommandAllowWorkspacePathsRaw,
+        "Command.with_env" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::CommandWithEnv))),
+        "Command.allow_workspace_paths" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::CommandAllowWorkspacePaths,
         ))),
-        "Command.allow_read_path_raw" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::CommandAllowReadPathRaw,
+        "Command.allow_read_path" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::CommandAllowReadPath,
         ))),
-        "Command.run_stdin_raw" => {
-            Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::CommandRunStdinRaw)))
-        }
-        "Command.spawn_stdin_raw" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::CommandSpawnStdinRaw,
+        "Command.write_stdin" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::CommandProcessWriteStdin,
         ))),
-        "Command.write_stdin_raw" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::CommandProcessWriteStdinRaw,
-        ))),
-        "Command.close_stdin_raw" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::CommandProcessCloseStdinRaw,
+        "Command.close_stdin" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::CommandProcessCloseStdin,
         ))),
         "Clock.monotonic" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ClockMonotonic))),
         "Files.in_memory_bytes" => {
             Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FilesInMemoryBytes)))
         }
-        "Files.stat_raw" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FilesStatRaw))),
-        "ReadFiles.stat_raw" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ReadfilesStatRaw))),
+        "Files.stat" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FilesStat))),
+        "ReadFiles.stat" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ReadfilesStat))),
         "Files.remove_folder" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FilesRemoveFolder))),
         "Files.remove_all" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FilesRemoveAll))),
         "Files.temp_folder" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::FilesTempFolder))),
@@ -1495,10 +1468,10 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Network.allow_hosts" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::AllowHosts))),
         "Network.fake" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::NetworkFake))),
         "Network.with_chaos" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::NetworkWithChaos))),
-        "Network.fake_scripted_raw" => Some(Prim::Io(IoOp::Nullary(
+        "Network.fake_scripted_exchanges" => Some(Prim::Io(IoOp::Nullary(
             CoreIoNullaryOp::NetworkFakeScripted,
         ))),
-        "Network.recorded_calls_raw" => Some(Prim::Io(IoOp::Nullary(
+        "Network.recorded_calls" => Some(Prim::Io(IoOp::Nullary(
             CoreIoNullaryOp::NetworkRecordedCalls,
         ))),
         "Connection.send" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::Send))),
@@ -1508,13 +1481,11 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Sqlite.with_chaos" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SqliteWithChaos))),
         "Sqlite.run" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SqliteRun))),
         "Sqlite.query" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SqliteQuery))),
-        "Sqlite.execute_raw" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SqliteExecuteRaw))),
+        "Sqlite.execute" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SqliteExecute))),
         "Sqlite.exec_batch" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SqliteExecBatch))),
-        "Sqlite.stats_raw" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SqliteStatsRaw))),
-        "Sqlite.reset_stats_raw" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::SqliteResetStatsRaw,
-        ))),
-        "Command.run_raw" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::CommandRunRaw))),
+        "Sqlite.stats" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SqliteStats))),
+        "Sqlite.reset_stats" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SqliteResetStats))),
+        "Command.run_exec" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::CommandRunExec))),
         "Command.within" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::CommandWithin))),
         "Command.allow_programs" => Some(Prim::Io(IoOp::Nullary(
             CoreIoNullaryOp::CommandAllowPrograms,
@@ -1523,20 +1494,14 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Command.allow_loopback" => Some(Prim::Io(IoOp::Nullary(
             CoreIoNullaryOp::CommandAllowLoopback,
         ))),
-        "Command.spawn_raw" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::CommandSpawnRaw))),
+        "Command.spawn_exec" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::CommandSpawnExec))),
         "Command.pid" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::CommandProcessPid))),
         "Command.alive?" => Some(Prim::Io(IoOp::Nullary(
             CoreIoNullaryOp::CommandProcessAlive,
         ))),
-        "Command.kill_raw" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::CommandProcessKillRaw,
-        ))),
-        "Command.wait_raw" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::CommandProcessWaitRaw,
-        ))),
-        "Command.poll_output_raw" => Some(Prim::Io(IoOp::Nullary(
-            CoreIoNullaryOp::CommandProcessPollRaw,
-        ))),
+        "Command.kill" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::CommandProcessKill))),
+        "Command.wait" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::CommandProcessWait))),
+        "Command.poll_output" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::CommandProcessPoll))),
         "SecureRandom.bytes" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SecureRandomBytes))),
         "SecureRandom.seeded" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::SecureRandomSeeded))),
         "Files.write_bytes" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::WriteBytes))),

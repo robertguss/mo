@@ -953,6 +953,28 @@ impl<'a, 'd> Preparation<'a, 'd> {
                 }
             }
             if ty_name.is_none()
+                && let Some(mod_id) = self.owner.module()
+            {
+                let scope = self.interfaces.scope(mod_id);
+                if scope.library
+                    && let Some(lib_name) = scope.name.as_deref()
+                    && let Some(spec) = mo_def::stdlib_types::StdlibTypeId::by_module_and_short(
+                        lib_name.as_bytes(),
+                        name_text,
+                    )
+                {
+                    ty_name = Some(spec.full_name.to_owned());
+                } else if let Some(ib) = scope.find_imported_builtin(name_text) {
+                    let orig = ib.origin;
+                    let orig_span = ib.origin_span;
+                    let full = ib.full_name.to_owned();
+                    if !self.use_origin(name_node.span, orig, orig_span) {
+                        return None;
+                    }
+                    ty_name = Some(full);
+                }
+            }
+            if ty_name.is_none()
                 && !self.explicit_fn_params
                 && name_text.len() == 1
                 && name_text[0].is_ascii_uppercase()
@@ -1061,12 +1083,33 @@ impl<'a, 'd> Preparation<'a, 'd> {
                         b"Database" => Some("Sqlite.Database".to_owned()),
                         b"Value" => Some("Sqlite.Value".to_owned()),
                         b"Rows" => Some("Sqlite.Rows".to_owned()),
-                        _ => None,
+                        _ => mo_def::stdlib_types::StdlibTypeId::by_module_and_short(eff_lhs, rhs)
+                            .map(|spec| spec.full_name.to_owned()),
                     }
                 } else if eff_lhs == b"Files" && rhs == b"File" {
                     Some("Files.File".to_owned())
                 } else {
-                    None
+                    let owner_library = self
+                        .owner
+                        .module()
+                        .is_none_or(|mid| self.interfaces.scope(mid).library);
+                    let command_in_scope = eff_lhs != b"Command"
+                        || aliased_lib.is_some()
+                        || self.owner.module().is_none_or(|mod_id| {
+                            let scope = self.interfaces.scope(mod_id);
+                            scope.library
+                                && scope.name.as_deref() == Some("Command")
+                                && lhs == b"Command"
+                        });
+                    if command_in_scope {
+                        mo_def::stdlib_types::StdlibTypeId::by_module_and_short(eff_lhs, rhs)
+                            .filter(|spec| {
+                                owner_library || !crate::modules::is_private_stdlib_type(spec)
+                            })
+                            .map(|spec| spec.full_name.to_owned())
+                    } else {
+                        None
+                    }
                 };
                 if let Some(name) = resolved {
                     if let Some((_, orig, orig_span)) = aliased_lib

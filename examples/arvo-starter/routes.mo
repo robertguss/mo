@@ -13,14 +13,14 @@ create_bill,
 pay_bill,
 import_csv
 use HttpServer
-use Arvo.Audit
-use Arvo.Auth
-use Arvo.Changeset
-use Arvo.Flash
-use Arvo.Form
-use Arvo.Inertia
-use Arvo.Migrations
-use Arvo.Session
+use Audit
+use Auth
+use Changeset
+use Flash
+use Form
+use Inertia
+use Migrations
+use Session
 use Csv
 use Json
 
@@ -397,7 +397,7 @@ fn home(
   Ok(Flash.clear_if_present(res, had_flash?, secure_cookies?(env)))
 end
 
-## Validates a new bill via `Arvo.Changeset`, persisting on valid input or flashing errors across `303`.
+## Validates a new bill via `Changeset`, persisting on valid input or flashing errors across `303`.
 fn create_bill(
   req: HttpServer.Request,
   member: Member,
@@ -466,7 +466,7 @@ fn create_bill(
   Ok(Flash.attach(Inertia.redirect("/"), rng, key, Flash.with_notice("Bill added"), sec?))
 end
 
-## Marks a bill `in_flight` ("I just paid this") with optimistic concurrency + `Arvo.Audit.record`.
+## Marks a bill `in_flight` ("I just paid this") with optimistic concurrency + `Audit.record`.
 fn pay_bill(
   req: HttpServer.Request,
   member: Member,

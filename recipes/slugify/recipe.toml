@@ -1,0 +1,7 @@
+[recipe]
+name = "slugify"
+summary = "Pure URL slug generator with idempotence, ASCII normalization, and max-length truncation"
+module = "Slugify"
+allow = []
+exports = ["Options", "default_options", "slugify", "slugify_with"]
+spec = "spec.mo"

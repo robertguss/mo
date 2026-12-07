@@ -8,12 +8,13 @@ use mo_heap::{Heap, saved};
 const COMPAT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/compat/");
 
 #[test]
-fn bytecode_and_recording_from_v090_still_run() {
+fn v04_bytecode_rejected_while_v090_recording_replays_and_rewinds() {
     let mo = env!("CARGO_BIN_EXE_mo");
     let bytecode = format!("{COMPAT}mobc_v04.bc");
     let output = Command::new(mo).args(["run", &bytecode]).output().unwrap();
-    assert!(output.status.success(), "{:?}", output.stderr);
-    assert_eq!(output.stdout, b"{\"first\": 1, \"last\": 5}\n");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("E1404"), "{stderr}");
 
     let trace = format!("{COMPAT}motr_v02.motrace");
     let output = Command::new(mo)

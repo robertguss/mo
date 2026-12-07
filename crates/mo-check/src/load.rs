@@ -1144,6 +1144,15 @@ impl<'s, 'd> Loader<'s, 'd> {
         Some(raw)
     }
 
+    fn is_forbidden_exec_key(name: &str) -> bool {
+        name.split('.').any(|seg| {
+            matches!(
+                seg.to_ascii_lowercase().as_str(),
+                "build" | "hooks" | "scripts" | "postinstall" | "preinstall" | "macros"
+            )
+        })
+    }
+
     fn parse_manifest_bytes(&mut self, manifest_path: &[u8], raw: &[u8]) -> Option<ParsedManifest> {
         if raw.contains(&0) {
             self.manifest_error(manifest_path, "mo.toml contains a NUL byte", None);
@@ -1247,6 +1256,16 @@ impl<'s, 'd> Loader<'s, 'd> {
                         seen_deps = true;
                         section = Section::Deps;
                     }
+                    _ if Self::is_forbidden_exec_key(sec_name) => {
+                        self.manifest_error(
+                            manifest_path,
+                            "build scripts, hooks, and macros are forbidden in mo.toml",
+                            Some(
+                                "Mo permits zero build-time code execution (Layer 0); only [package] and [dependencies] are allowed.",
+                            ),
+                        );
+                        return None;
+                    }
                     _ => {
                         self.manifest_error(
                             manifest_path,
@@ -1284,6 +1303,16 @@ impl<'s, 'd> Loader<'s, 'd> {
             match section {
                 Section::None => unreachable!(),
                 Section::Package => {
+                    if Self::is_forbidden_exec_key(key) {
+                        self.manifest_error(
+                            manifest_path,
+                            "build scripts, hooks, and macros are forbidden in mo.toml",
+                            Some(
+                                "Mo permits zero build-time code execution (Layer 0); supported [package] keys are name and version.",
+                            ),
+                        );
+                        return None;
+                    }
                     let Some(val) = toml_parse_string(trimmed, &mut p) else {
                         self.manifest_error(
                             manifest_path,
@@ -1443,6 +1472,16 @@ impl<'s, 'd> Loader<'s, 'd> {
                         }
                         ip += 1;
                         toml_skip_ws(ib, &mut ip);
+                        if Self::is_forbidden_exec_key(tkey) {
+                            self.manifest_error(
+                                manifest_path,
+                                "build scripts, hooks, and macros are forbidden in mo.toml",
+                                Some(
+                                    "Mo permits zero build-time code execution (Layer 0); supported dependency keys are path, git, rev, version, subdir, src and allow.",
+                                ),
+                            );
+                            return None;
+                        }
                         if tkey == "allow" {
                             let Some(names) = toml_parse_string_array(inner, &mut ip) else {
                                 self.manifest_error(
@@ -2045,6 +2084,22 @@ impl<'s, 'd> Loader<'s, 'd> {
                 subdir,
                 selector,
             } => {
+                if declarer != 0
+                    && git.starts_with("file://")
+                    && self.deps[declarer - 1]
+                        .git_meta
+                        .as_ref()
+                        .is_some_and(|((parent_url, _, _), _)| !parent_url.starts_with("file://"))
+                {
+                    self.manifest_error(
+                        manifest_path,
+                        "a remote git dependency cannot depend on a local file:// repository",
+                        Some(
+                            "Remote packages fetched over https:// or ssh:// may not access local host repositories via file://.",
+                        ),
+                    );
+                    return None;
+                }
                 if declarer != 0
                     && let Some(&override_id) =
                         self.root_path_overrides.get(&normalize_dep_key(&dep.key))
@@ -2925,9 +2980,11 @@ impl<'s, 'd> Loader<'s, 'd> {
         if let Some(ref precomputed) = self.precomputed_ceilings {
             return precomputed.clone();
         }
-        let mut reached = vec![false; self.deps.len() + 1];
-        let mut fixed = vec![false; self.deps.len() + 1];
-        let mut ceilings: Vec<Option<Vec<String>>> = vec![Some(Vec::new()); self.deps.len() + 1];
+        let pkg_count = self.deps.len() + 1;
+        let mut reached = vec![false; pkg_count];
+        let mut fixed = vec![false; pkg_count];
+        let mut ceilings: Vec<Option<Vec<String>>> = vec![Some(Vec::new()); pkg_count];
+        let mut folder_caps: Vec<Option<Vec<String>>> = vec![None; pkg_count];
         reached[0] = true;
         ceilings[0] = None;
         let narrow = |current: &[String], names: &[String]| -> Vec<String> {
@@ -2944,13 +3001,15 @@ impl<'s, 'd> Loader<'s, 'd> {
                 .into_iter()
                 .collect()
         };
+        let restrict = |grant: Vec<String>, cap: Option<&Vec<String>>| match cap {
+            Some(cap) => narrow(&grant, cap),
+            None => grant,
+        };
         fn content(dep: &DepPackage) -> Option<&str> {
             dep.git_meta.as_ref().map(|(_, checksum)| checksum.as_str())
         }
         for edge in self.pkg_deps(0) {
-            let Some(names) = &edge.allow else {
-                continue;
-            };
+            let names: &[String] = edge.allow.as_deref().unwrap_or(&[]);
             let sealed = &self.deps[edge.target - 1];
             let folders: Vec<&Vec<u8>> = self
                 .deps
@@ -2962,58 +3021,62 @@ impl<'s, 'd> Loader<'s, 'd> {
                 .map(|dep| &dep.real_dir)
                 .collect();
             for (index, dep) in self.deps.iter().enumerate() {
-                if !folders
-                    .iter()
-                    .any(|folder| is_under_root_lex(folder, &dep.real_dir, false))
-                {
-                    continue;
-                }
                 let target = index + 1;
-                ceilings[target] = Some(match &ceilings[target] {
-                    Some(current) if fixed[target] => narrow(current, names),
-                    _ => names.clone(),
-                });
-                fixed[target] = true;
-                reached[target] = true;
+                let exact_match = target == edge.target
+                    || dep.real_dir == sealed.real_dir
+                    || content(dep).is_some_and(|sha256| Some(sha256) == content(sealed));
+                let inside_folder = folders
+                    .iter()
+                    .any(|folder| is_under_root_lex(folder, &dep.real_dir, false));
+                if exact_match {
+                    ceilings[target] = Some(match &ceilings[target] {
+                        Some(current) if fixed[target] => narrow(current, names),
+                        _ => names.to_vec(),
+                    });
+                    fixed[target] = true;
+                    reached[target] = true;
+                } else if inside_folder {
+                    folder_caps[target] = Some(match &folder_caps[target] {
+                        Some(current) => narrow(current, names),
+                        None => names.to_vec(),
+                    });
+                }
+            }
+        }
+        for (p, dep) in self.deps.iter().enumerate() {
+            let target = p + 1;
+            if fixed[target] {
+                let mut eff = ceilings[target].take().unwrap_or_default();
+                eff = restrict(eff, folder_caps[target].as_ref());
+                eff = restrict(eff, dep.bundle_allow.as_ref());
+                ceilings[target] = Some(eff);
             }
         }
         let mut changed = true;
-        let restrict = |grant: Option<Vec<String>>, cap: Option<&Vec<String>>| match (grant, cap) {
-            (Some(grant), Some(cap)) => Some(narrow(&grant, cap)),
-            (None, Some(cap)) => Some(cap.clone()),
-            (grant, None) => grant,
-        };
-        for (p, dep) in self.deps.iter().enumerate().filter(|(p, _)| fixed[*p + 1]) {
-            ceilings[p + 1] = restrict(ceilings[p + 1].take(), dep.bundle_allow.as_ref());
-        }
         while changed {
             changed = false;
-            for (declarer, edge) in (0..=self.deps.len())
+            for (declarer, edge) in (0..pkg_count)
                 .flat_map(|decl| self.pkg_deps(decl).iter().map(move |edge| (decl, edge)))
             {
                 let target = edge.target;
                 if !reached[declarer] || fixed[target] {
                     continue;
                 }
-                let grant = match (&ceilings[declarer], &edge.allow) {
-                    (None, allow) => allow.clone(),
-                    (Some(have), None) => Some(have.clone()),
-                    (Some(have), Some(names)) => Some(narrow(have, names)),
+                let declared: &[String] = edge.allow.as_deref().unwrap_or(&[]);
+                let mut grant = match &ceilings[declarer] {
+                    None => declared.to_vec(),
+                    Some(have) => narrow(have, declared),
                 };
-                let grant = restrict(grant, self.deps[target - 1].bundle_allow.as_ref());
-                let merged = match (&ceilings[target], grant) {
-                    (Some(current), Some(more)) => {
-                        let mut all = current.clone();
-                        all.extend(more);
-                        all.sort();
-                        all.dedup();
-                        Some(all)
-                    }
-                    _ => None,
+                grant = restrict(grant, folder_caps[target].as_ref());
+                grant = restrict(grant, self.deps[target - 1].bundle_allow.as_ref());
+                let next = if reached[target] {
+                    narrow(ceilings[target].as_deref().unwrap_or(&[]), &grant)
+                } else {
+                    grant
                 };
-                if !reached[target] || merged != ceilings[target] {
+                if !reached[target] || ceilings[target].as_deref() != Some(next.as_slice()) {
                     reached[target] = true;
-                    ceilings[target] = merged;
+                    ceilings[target] = Some(next);
                     changed = true;
                 }
             }

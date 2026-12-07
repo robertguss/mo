@@ -11,24 +11,76 @@ use mo_check::packages::{
     select_lock, subdir_rel_tags, tree_sha256, vendor_folder,
 };
 use mo_def::ErrorCode;
-use mo_def::limits::{MO_LIMIT_DEPENDENCIES, MO_LIMIT_GIT_OUTPUT, MO_LIMIT_LOCK_SIZE};
+use mo_def::limits::{
+    MO_LIMIT_DEPENDENCIES, MO_LIMIT_GIT_OUTPUT, MO_LIMIT_LOCK_SIZE, MO_LIMIT_PACKAGE_FILES,
+    MO_LIMIT_PACKAGE_SIZE,
+};
 
 use crate::cli::Cli;
 use crate::render::write_diagnostics;
 
-fn git(folder: &Path, arguments: &[&str]) -> Result<String, String> {
-    let mut child = Process::new("git")
-        .arg("-C")
+const MAX_PACKAGE_TREE_DEPTH: usize = 64;
+
+fn git_with_protocol(
+    folder: &Path,
+    allow_file: bool,
+    arguments: &[&str],
+) -> Result<String, String> {
+    let (file_policy, protocols) = if allow_file {
+        ("protocol.file.allow=user", "https:ssh:file")
+    } else {
+        ("protocol.file.allow=never", "https:ssh")
+    };
+    let mut cmd = Process::new("git");
+    cmd.arg("-C")
         .arg(folder)
         .args([
             "-c",
             "core.autocrlf=false",
             "-c",
             "advice.detachedHead=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.pager=cat",
+            "-c",
+            "credential.helper=",
+            "-c",
+            "submodule.recurse=false",
+            "-c",
+            "protocol.ext.allow=never",
+            "-c",
+            file_policy,
             "--literal-pathspecs",
         ])
-        .args(arguments)
-        .env("GIT_ALLOW_PROTOCOL", "https:ssh:file")
+        .args(arguments);
+    for var in [
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_TEMPLATE_DIR",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_PROXY_COMMAND",
+        "GIT_EXEC_PATH",
+    ] {
+        cmd.env_remove(var);
+    }
+    let mut child = cmd
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ALLOW_PROTOCOL", protocols)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -73,6 +125,65 @@ fn git(folder: &Path, arguments: &[&str]) -> Result<String, String> {
     }
 }
 
+fn git(folder: &Path, arguments: &[&str]) -> Result<String, String> {
+    git_with_protocol(folder, false, arguments)
+}
+
+fn validate_git_tree_before_checkout(work_dir: &Path, subdir: Option<&str>) -> Result<(), String> {
+    let mut args = vec!["ls-tree", "-r", "-z", "-l", "FETCH_HEAD"];
+    if let Some(sub) = subdir {
+        args.push("--");
+        args.push(sub);
+    }
+    let listing = git(work_dir, &args)?;
+    let mut files_left = MO_LIMIT_PACKAGE_FILES;
+    let mut bytes_left = MO_LIMIT_PACKAGE_SIZE;
+    for entry in listing.split('\0') {
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((meta, path)) = entry.split_once('\t') else {
+            return Err("malformed git tree entry".to_string());
+        };
+        let mut parts = meta.split_whitespace();
+        let mode = parts.next().unwrap_or("");
+        let _kind = parts.next().unwrap_or("");
+        let _oid = parts.next().unwrap_or("");
+        let size_str = parts.next().unwrap_or("0");
+        if mode == "120000" {
+            return Err(format!(
+                "package contains a symbolic link '{path}', which is not permitted"
+            ));
+        }
+        if mode == "160000" {
+            return Err(format!(
+                "package contains a git submodule '{path}', which is not permitted"
+            ));
+        }
+        if path.split('/').count() > MAX_PACKAGE_TREE_DEPTH + 1 {
+            return Err(format!(
+                "package exceeds maximum directory nesting depth ({MAX_PACKAGE_TREE_DEPTH})"
+            ));
+        }
+        if files_left == 0 {
+            return Err(format!(
+                "package exceeds the maximum file count ({MO_LIMIT_PACKAGE_FILES})"
+            ));
+        }
+        let size = size_str
+            .parse::<u64>()
+            .map_err(|_| format!("unreadable size for git tree entry '{path}'"))?;
+        if size > bytes_left {
+            return Err(format!(
+                "package exceeds the maximum size ({MO_LIMIT_PACKAGE_SIZE} bytes)"
+            ));
+        }
+        files_left -= 1;
+        bytes_left -= size;
+    }
+    Ok(())
+}
+
 fn resolve_version_tag(
     work_dir: &Path,
     git_url: &str,
@@ -86,7 +197,7 @@ fn resolve_version_tag(
         .collect();
     let mut args = vec!["ls-remote", "--tags", "--refs", "--", git_url];
     args.extend(refs.iter().map(String::as_str));
-    let advertised = git(work_dir, &args)?;
+    let advertised = git_with_protocol(work_dir, git_url.starts_with("file://"), &args)?;
     for candidate in refs {
         if let Some(oid) = advertised.lines().find_map(|line| {
             let (oid, reference) = line.split_once('\t')?;
@@ -120,6 +231,78 @@ fn extract_subdir(clone_dir: &Path, subdir: &str, dest: &Path) -> Result<(), Str
     Ok(())
 }
 
+fn validate_extracted_tree(root: &Path) -> Result<(), String> {
+    fn walk(
+        dir: &Path,
+        rel: &str,
+        depth: usize,
+        files_left: &mut u64,
+        bytes_left: &mut u64,
+    ) -> Result<(), String> {
+        if depth > MAX_PACKAGE_TREE_DEPTH {
+            return Err(format!(
+                "package exceeds maximum directory nesting depth ({MAX_PACKAGE_TREE_DEPTH})"
+            ));
+        }
+        let entries = fs::read_dir(dir)
+            .map_err(|error| format!("reading extracted package '{}': {error}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| format!("reading package entry: {error}"))?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| "package contains a non-UTF-8 file name".to_string())?;
+            let path = entry.path();
+            let shown = format!("{rel}{name}");
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|error| format!("inspecting package entry '{shown}': {error}"))?;
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "package contains a symbolic link '{shown}', which is not permitted"
+                ));
+            }
+            if meta.is_dir() {
+                if *files_left == 0 {
+                    return Err(format!(
+                        "package exceeds the maximum file count ({MO_LIMIT_PACKAGE_FILES})"
+                    ));
+                }
+                *files_left -= 1;
+                walk(
+                    &path,
+                    &format!("{shown}/"),
+                    depth + 1,
+                    files_left,
+                    bytes_left,
+                )?;
+            } else if meta.is_file() {
+                if *files_left == 0 {
+                    return Err(format!(
+                        "package exceeds the maximum file count ({MO_LIMIT_PACKAGE_FILES})"
+                    ));
+                }
+                let size = meta.len();
+                if size > *bytes_left {
+                    return Err(format!(
+                        "package exceeds the maximum size ({MO_LIMIT_PACKAGE_SIZE} bytes)"
+                    ));
+                }
+                *files_left -= 1;
+                *bytes_left -= size;
+            } else {
+                return Err(format!(
+                    "package contains non-regular file '{shown}', which is not permitted"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    let mut files_left = MO_LIMIT_PACKAGE_FILES;
+    let mut bytes_left = MO_LIMIT_PACKAGE_SIZE;
+    walk(root, "", 0, &mut files_left, &mut bytes_left)
+}
+
 fn fetch(
     vendor: &Path,
     target: &AggregatedTarget,
@@ -141,7 +324,7 @@ fn fetch(
     };
     let io = |error: std::io::Error| format!("{}: {error}", work_dir.display());
     fs::create_dir(work_dir).map_err(io)?;
-    git(work_dir, &["init", "-q"])?;
+    git(work_dir, &["init", "-q", "--template="])?;
     let (fetch_ref, expected_oid) = match &selector {
         GitSelector::Rev(rev) => (rev.clone(), None),
         GitSelector::Version(ver) => {
@@ -149,8 +332,9 @@ fn fetch(
             (reference, Some(oid))
         }
     };
-    git(
+    git_with_protocol(
         work_dir,
+        git_url.starts_with("file://"),
         &[
             "fetch",
             "-q",
@@ -176,6 +360,8 @@ fn fetch(
     if recorded.is_some_and(|entry| entry.commit != commit) {
         return Err(moved());
     }
+    validate_git_tree_before_checkout(work_dir, subdir)
+        .map_err(|reason| format!("{git_url} at {fetch_ref}: {reason}"))?;
     if let Some(sub) = subdir {
         git(work_dir, &["checkout", "-q", "FETCH_HEAD", "--", sub])?;
         extract_subdir(work_dir, sub, &scratch)?;
@@ -184,6 +370,8 @@ fn fetch(
         git(work_dir, &["checkout", "-q", "FETCH_HEAD"])?;
         fs::remove_dir_all(work_dir.join(".git")).map_err(io)?;
     }
+    validate_extracted_tree(&scratch)
+        .map_err(|reason| format!("{git_url} at {fetch_ref}: {reason}"))?;
     let sha256 = tree_sha256(&scratch).ok_or_else(|| {
         format!("{git_url} at {fetch_ref} holds a symbolic link or is too large to be a package")
     })?;

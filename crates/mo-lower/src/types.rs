@@ -8,6 +8,7 @@ use mo_def::limits::{
     MO_LIMIT_CORE_DEPTH, MO_LIMIT_CORE_NODES, MO_LIMIT_INSTANTIATION_DEPTH,
     MO_LIMIT_SOURCE_ABILITY_DEPTH, MO_LIMIT_SOURCE_TYPE_DEPTH,
 };
+use mo_def::stdlib_types::{StdlibFieldType, StdlibTypeId};
 use mo_syntax::SyntaxKind;
 
 use crate::constants::lower_global_name;
@@ -179,11 +180,15 @@ fn make_type(p: &mut Lowering<'_>, source_id: TypeId, args: &[TyId]) -> LowerRes
                     "SecureRandom" => Ty::Cap(Cap::SecureRandom),
                     "Files.File" => Ty::Cap(Cap::File),
                     "Command.Process" => Ty::Cap(Cap::Process),
-                    _ => {
-                        return p.refuse(
-                            ErrorCode::LowerUnfinished,
-                            "unknown built-in type during lowering",
-                        );
+                    other => {
+                        if let Some(spec) = StdlibTypeId::by_full_name(other) {
+                            Ty::Stdlib(spec.id)
+                        } else {
+                            return p.refuse(
+                                ErrorCode::LowerUnfinished,
+                                "unknown built-in type during lowering",
+                            );
+                        }
                     }
                 };
                 (ty, full)
@@ -592,11 +597,12 @@ pub(crate) fn lower_instance(
         );
     };
     let sym_module = p.program.interfaces.symbol(symbol).module;
-    let instance_owner = if arguments.is_empty() {
-        sym_module
-    } else {
-        owner
-    };
+    let instance_owner =
+        if arguments.is_empty() || p.program.modules.module(sym_module).is_dependency() {
+            sym_module
+        } else {
+            owner
+        };
     let mut types = Vec::with_capacity(arguments.len());
     for arg in arguments {
         types.push(lower_type(p, arg.ty, subst)?);
@@ -926,6 +932,18 @@ pub(crate) fn lower_ctors(p: &mut Lowering<'_>, ty: TyId) -> LowerResult<Vec<Cto
                 ("WsClosed", vec![int, text]),
             ]
         }
+        Ty::Stdlib(id) => {
+            let spec = id.spec();
+            let mut out = Vec::with_capacity(spec.cases.len());
+            for case in spec.cases {
+                let mut fields = Vec::with_capacity(case.fields.len());
+                for f in case.fields {
+                    fields.push(lower_stdlib_field_ty(p, f.ty)?);
+                }
+                out.push((case.name, fields));
+            }
+            out
+        }
         Ty::Pid(_) | Ty::Mailbox(_) => vec![],
         Ty::SqliteRows => {
             let text_src = p.types_overlay.builtin("Text");
@@ -978,4 +996,35 @@ pub(crate) fn lower_ctors(p: &mut Lowering<'_>, ty: TyId) -> LowerResult<Vec<Cto
         });
     }
     Ok(out)
+}
+
+fn lower_stdlib_field_ty(p: &mut Lowering<'_>, ft: StdlibFieldType) -> LowerResult<TyId> {
+    let src = match ft {
+        StdlibFieldType::Bool => p.types_overlay.builtin("Bool"),
+        StdlibFieldType::Int => p.types_overlay.builtin("Int"),
+        StdlibFieldType::Char => p.types_overlay.builtin("Char"),
+        StdlibFieldType::Text => p.types_overlay.builtin("Text"),
+        StdlibFieldType::Bytes => p.types_overlay.builtin("Bytes"),
+        StdlibFieldType::Time => p.types_overlay.builtin("Time"),
+        StdlibFieldType::NetworkError => p.types_overlay.builtin("NetworkError"),
+        StdlibFieldType::OptionInt => {
+            let i = p.types_overlay.builtin("Int");
+            p.types_overlay.builtin_applied("Option", vec![i])
+        }
+        StdlibFieldType::ListText => {
+            let t = p.types_overlay.builtin("Text");
+            p.types_overlay.builtin_applied("List", vec![t])
+        }
+        StdlibFieldType::ListTextPair => {
+            let t = p.types_overlay.builtin("Text");
+            let pair = p.types_overlay.tuple(vec![t, t]);
+            p.types_overlay.builtin_applied("List", vec![pair])
+        }
+        StdlibFieldType::Stdlib(id) => p.types_overlay.builtin(id.spec().full_name),
+        StdlibFieldType::ListStdlib(id) => {
+            let elem = p.types_overlay.builtin(id.spec().full_name);
+            p.types_overlay.builtin_applied("List", vec![elem])
+        }
+    };
+    lower_type(p, src, None)
 }

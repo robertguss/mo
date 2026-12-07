@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 
+pub mod stdlib_types;
+
 use std::fmt;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -183,10 +185,10 @@ mod tests {
         assert_eq!(PrimId::RangeContains as u32, 148);
         assert_eq!(PrimId::Unicode16Uppercase as u32, 159);
         assert_eq!(PrimId::BytesCompareSliceAt as u32, 186);
-        assert_eq!(PrimId::JsonQuoteRaw as u32, 187);
-        assert_eq!(PrimId::JsonParseRaw as u32, 188);
+        assert_eq!(PrimId::JsonEscapeText as u32, 187);
+        assert_eq!(PrimId::JsonTokenize as u32, 188);
         assert_eq!(PrimId::CryptoHmacSha1 as u32, 189);
-        assert_eq!(PrimId::CryptoVerifySignatureRaw as u32, 190);
+        assert_eq!(PrimId::CryptoVerifySignature as u32, 190);
         assert_eq!(PrimId::MapTake as u32, 191);
         assert_eq!(PrimId::BytesF64LeAt as u32, 229);
         assert_eq!(PrimId::FloatToInt as u32, 230);
@@ -211,7 +213,7 @@ mod tests {
 
     #[test]
     fn pin_hostop_and_simop_counts_and_boundaries() {
-        assert_eq!(HOSTOP_COUNT, 154);
+        assert_eq!(HOSTOP_COUNT, 152);
         assert_eq!(HostOpId::ArgsList as u32, 0);
         assert_eq!(HostOpId::ConsoleFakeInput as u32, 10);
         assert_eq!(HostOpId::FilesSync as u32, 58);
@@ -221,11 +223,11 @@ mod tests {
         assert_eq!(HostOpId::ReadfilesOpen as u32, 62);
         assert_eq!(HostOpId::NetworkFakeScripted as u32, 63);
         assert_eq!(HostOpId::NetworkRecordedCalls as u32, 64);
-        assert_eq!(HostOpId::SqliteStatsRaw as u32, 65);
-        assert_eq!(HostOpId::SqliteResetStatsRaw as u32, 66);
+        assert_eq!(HostOpId::SqliteStats as u32, 65);
+        assert_eq!(HostOpId::SqliteResetStats as u32, 66);
         assert_eq!(HostOpId::CommandAllowLoopback as u32, 67);
-        assert_eq!(HostOpId::CommandProcessWaitRaw as u32, 72);
-        assert_eq!(HostOpId::CommandProcessPollRaw as u32, 73);
+        assert_eq!(HostOpId::CommandProcessWait as u32, 72);
+        assert_eq!(HostOpId::CommandProcessPoll as u32, 73);
         assert_eq!(HostOpId::SqliteExecBatch as u32, 91);
         assert_eq!(HostOpId::FilesCrash as u32, 92);
         assert_eq!(HostOpId::ClockWithJitter as u32, 93);
@@ -235,9 +237,11 @@ mod tests {
         assert_eq!(HostOpId::from_u32(97), Some(HostOpId::ClockMonotonic));
         assert_eq!(HostOpId::from_u32(103), Some(HostOpId::FilesTempFolder));
         assert_eq!(HostOpId::from_u32(104), Some(HostOpId::EnvToMap));
+        assert_eq!(HostOpId::from_u32(122), None);
+        assert_eq!(HostOpId::from_u32(123), None);
         assert_eq!(
             HostOpId::from_u32(125),
-            Some(HostOpId::CommandProcessCloseStdinRaw)
+            Some(HostOpId::CommandProcessCloseStdin)
         );
         assert_eq!(HostOpId::from_u32(126), Some(HostOpId::ProcessesSpawn));
         assert_eq!(HostOpId::from_u32(146), Some(HostOpId::MailboxClose));
@@ -394,7 +398,7 @@ mod tests {
         assert_eq!(CoreListNullaryOp::ALL.len(), 17);
         assert_eq!(CoreMapNullaryOp::ALL.len(), 12);
         assert_eq!(CoreSetOp::ALL.len(), 11);
-        assert_eq!(CoreIoNullaryOp::ALL.len(), 129);
+        assert_eq!(CoreIoNullaryOp::ALL.len(), 127);
         assert_eq!(CoreProcessOp::ALL.len(), 13);
 
         for &op in CoreTypedOp::ALL {
@@ -459,6 +463,23 @@ mod tests {
         }
         for &op in CoreIoNullaryOp::ALL {
             assert_eq!(CoreIoNullaryOp::from_wire_name(op.wire_name()), Some(op));
+        }
+    }
+
+    #[test]
+    fn pin_stdlib_types_index_order() {
+        assert_eq!(stdlib_types::STDLIB_TYPES.len(), 22);
+        for (i, spec) in stdlib_types::STDLIB_TYPES.iter().enumerate() {
+            assert_eq!(spec.id as usize, i);
+            assert_eq!(spec.id.spec().full_name, spec.full_name);
+            assert_eq!(
+                stdlib_types::StdlibTypeId::by_full_name(spec.full_name).map(|s| s.id),
+                Some(spec.id)
+            );
+            assert_eq!(
+                stdlib_types::StdlibTypeId::by_wire_name(spec.wire_name).map(|s| s.id),
+                Some(spec.id)
+            );
         }
     }
 }

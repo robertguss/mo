@@ -19,11 +19,9 @@ def main(argv):
     args = parser.parse_args(argv)
     binary = str(pathlib.Path(args.executable).resolve())
     budget = [] if args.seconds is None else ["--seconds", str(args.seconds)]
-    sources = sorted((root / "lib").rglob("*.mo")) + sorted(
-        path for src in (root / "packages").glob("*/src") for path in src.rglob("*.mo")
-    )
+    sources = sorted((root / "lib").rglob("*.mo")) + sorted((root / "kits").rglob("*.mo"))
     if not sources:
-        raise SystemExit("no library or package files found in lib/ or packages/")
+        raise SystemExit("no library or kit files found in lib/ or kits/")
     failed = []
     for source in sources:
         path = str(source.relative_to(root))

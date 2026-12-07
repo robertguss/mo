@@ -806,7 +806,7 @@ impl HostContext {
             | HostOpId::ConnectionReceive => network::chaos_net_error(heap, types, result_ty, op),
             HostOpId::SqliteRun
             | HostOpId::SqliteQuery
-            | HostOpId::SqliteExecuteRaw
+            | HostOpId::SqliteExecute
             | HostOpId::SqliteExecBatch => sqlite::chaos_sqlite_error(heap, types, result_ty),
             _ => files_common::make_file_error(
                 heap,
@@ -826,7 +826,7 @@ impl HostContext {
             | HostOpId::ConnectionReceive => network::chaos_net_fake(args, op),
             HostOpId::SqliteRun
             | HostOpId::SqliteQuery
-            | HostOpId::SqliteExecuteRaw
+            | HostOpId::SqliteExecute
             | HostOpId::SqliteExecBatch => sqlite::chaos_sqlite_fake(args, op),
             HostOpId::FilesWriteText
             | HostOpId::FilesAppendText
@@ -852,7 +852,7 @@ impl HostContext {
                 | HostOpId::ConnectionReceive
                 | HostOpId::SqliteRun
                 | HostOpId::SqliteQuery
-                | HostOpId::SqliteExecuteRaw
+                | HostOpId::SqliteExecute
                 | HostOpId::SqliteExecBatch
                 | HostOpId::FilesWriteText
                 | HostOpId::FilesAppendText
@@ -1212,8 +1212,8 @@ impl HostContext {
                 Ok(val)
             }
             HostOpId::FilesReadText
-            | HostOpId::FilesStatRaw
-            | HostOpId::ReadfilesStatRaw
+            | HostOpId::FilesStat
+            | HostOpId::ReadfilesStat
             | HostOpId::FilesRemoveFolder
             | HostOpId::FilesRemoveAll
             | HostOpId::FilesTempFolder
@@ -1295,9 +1295,9 @@ impl HostContext {
             | HostOpId::NetworkRecordedCalls
             | HostOpId::ConnectionSetTimeouts
             | HostOpId::ConnectionRecycle
-            | HostOpId::ConnectionWebsocketKeyRaw
-            | HostOpId::ConnectionWebsocketFrameRaw
-            | HostOpId::ConnectionWebsocketStepRaw
+            | HostOpId::ConnectionWsHandshakeKey
+            | HostOpId::ConnectionWsEncodeFrame
+            | HostOpId::ConnectionWsDecodeFrame
             | HostOpId::ConnectionSend
             | HostOpId::ConnectionReceive => network::call_network(
                 heap,
@@ -1313,10 +1313,10 @@ impl HostContext {
             HostOpId::SqliteOpen
             | HostOpId::SqliteRun
             | HostOpId::SqliteQuery
-            | HostOpId::SqliteExecuteRaw
+            | HostOpId::SqliteExecute
             | HostOpId::SqliteExecBatch
-            | HostOpId::SqliteStatsRaw
-            | HostOpId::SqliteResetStatsRaw => sqlite::call_sqlite(
+            | HostOpId::SqliteStats
+            | HostOpId::SqliteResetStats => sqlite::call_sqlite(
                 heap,
                 types,
                 #[cfg(unix)]
@@ -1330,23 +1330,21 @@ impl HostContext {
             ),
 
             HostOpId::CommandFake => command::command_fake(heap, result_ty, args[0].clone()),
-            HostOpId::CommandRunRaw
+            HostOpId::CommandRunExec
             | HostOpId::CommandWithin
             | HostOpId::CommandAllowPrograms
             | HostOpId::CommandAllowLoopback
             | HostOpId::CommandWithEnv
-            | HostOpId::CommandAllowWorkspacePathsRaw
-            | HostOpId::CommandAllowReadPathRaw
-            | HostOpId::CommandRunStdinRaw
-            | HostOpId::CommandSpawnStdinRaw
-            | HostOpId::CommandProcessWriteStdinRaw
-            | HostOpId::CommandProcessCloseStdinRaw
-            | HostOpId::CommandSpawnRaw
+            | HostOpId::CommandAllowWorkspacePaths
+            | HostOpId::CommandAllowReadPath
+            | HostOpId::CommandProcessWriteStdin
+            | HostOpId::CommandProcessCloseStdin
+            | HostOpId::CommandSpawnExec
             | HostOpId::CommandProcessPid
             | HostOpId::CommandProcessAlive
-            | HostOpId::CommandProcessKillRaw
-            | HostOpId::CommandProcessWaitRaw
-            | HostOpId::CommandProcessPollRaw => command::call_command(
+            | HostOpId::CommandProcessKill
+            | HostOpId::CommandProcessWait
+            | HostOpId::CommandProcessPoll => command::call_command(
                 heap,
                 types,
                 #[cfg(unix)]

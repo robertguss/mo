@@ -367,7 +367,48 @@ impl<'a> InferState<'a> {
         name: NodeId,
         prefix: Option<NodeId>,
     ) -> Option<&'static crate::types::BuiltinCase> {
+        let name_bytes = self.node_text(name);
+        if prefix.is_none() {
+            let own_lib = {
+                let scope = self.interfaces.scope(self.enclosing.module);
+                scope.library.then(|| scope.name.clone()).flatten()
+            };
+            if let Some(lib_name) = own_lib
+                && let Some(case) = builtin_case_by_name(name_bytes, Some(lib_name.as_bytes()))
+            {
+                return Some(case);
+            }
+            let imported_match = {
+                let scope = self.interfaces.scope(self.enclosing.module);
+                scope.imported_builtins.iter().find_map(|ib| {
+                    if !ib.insides {
+                        return None;
+                    }
+                    let case = builtin_case_by_name(name_bytes, Some(ib.module.as_bytes()))?;
+                    (case.ty == ib.full_name).then_some((case, ib.origin, ib.origin_span))
+                })
+            };
+            if let Some((case, origin, origin_span)) = imported_match {
+                if self
+                    .signatures
+                    .use_import(self.enclosing.module, origin, origin_span)
+                {
+                    return Some(case);
+                }
+                let span = self.node(name).span;
+                let _ = self.problem(
+                    ErrorCode::CheckProgramWork,
+                    span,
+                    "the program needs too much import-checking work",
+                    None,
+                    None,
+                );
+                return None;
+            }
+            return builtin_case_by_name(name_bytes, None);
+        }
         let scope = self.interfaces.scope(self.enclosing.module);
+        let caller_library = scope.library;
         let alias = prefix.and_then(|p| self.find_alias_idx(scope, p));
         let module = if let Some(i) = alias {
             let target = self.interfaces.scope(scope.aliases[i].module);
@@ -377,8 +418,8 @@ impl<'a> InferState<'a> {
             Some(target.name.as_deref()?.as_bytes())
         } else if let Some(p) = prefix {
             let p_bytes = self.node_text(p);
-            if p_bytes == b"HttpServer"
-                && !(scope.library && scope.name.as_deref() == Some("HttpServer"))
+            if matches!(p_bytes, b"HttpServer" | b"Command")
+                && !(scope.library && scope.name.as_deref().map(str::as_bytes) == Some(p_bytes))
             {
                 return None;
             }
@@ -386,7 +427,13 @@ impl<'a> InferState<'a> {
         } else {
             None
         };
-        let case = builtin_case_by_name(self.node_text(name), module)?;
+        let case = builtin_case_by_name(name_bytes, module)?;
+        if !caller_library
+            && let Some(spec) = mo_def::stdlib_types::StdlibTypeId::by_full_name(case.ty)
+            && crate::modules::is_private_stdlib_type(spec)
+        {
+            return None;
+        }
         self.use_alias(alias, name).then_some(case)
     }
 
@@ -581,7 +628,7 @@ impl<'a> InferState<'a> {
         if self.find_alias_idx(scope, name).is_some() {
             return false;
         }
-        if let Some(builtin) = builtin_case_by_name(self.node_text(name), None) {
+        if let Some(builtin) = self.resolve_builtin_case(name, None) {
             return builtin.count == 0;
         }
         let Some((sym_ref, _)) = self.definition(name, None) else {
@@ -785,6 +832,17 @@ impl<'a> InferState<'a> {
                     ),
                     None,
                 );
+            } else if qualified == "Network.recorded_calls" {
+                let _ = self.problem(
+                    ErrorCode::FakeOutsideSpec,
+                    self.span,
+                    "recorded_calls is read only in a test, example or promise",
+                    Some(
+                        "Network.recorded_calls can be used only where a network is a fake: in \
+                         tests, examples and promises (reference 12.4).",
+                    ),
+                    None,
+                );
             } else {
                 let _ = self.problem(
                     ErrorCode::FakeOutsideSpec,
@@ -800,7 +858,7 @@ impl<'a> InferState<'a> {
             return InferValue::none();
         }
         if !self.spec
-            && (qualified == "Sqlite.stats_raw" || qualified == "Sqlite.reset_stats_raw")
+            && (qualified == "Sqlite.stats" || qualified == "Sqlite.reset_stats")
             && self.forbids_sqlite_test_stats()
         {
             let _ = self.problem(
@@ -862,46 +920,15 @@ impl<'a> InferState<'a> {
         if !self.spec
             && fn_scope.library
             && fn_scope.name.as_deref() == Some("Network")
-            && (sym.name == "fake_scripted" || sym.name == "recorded_calls")
-        {
-            if sym.name == "recorded_calls" {
-                let _ = self.problem(
-                    ErrorCode::FakeOutsideSpec,
-                    self.span,
-                    "recorded_calls is read only in a test, example or promise",
-                    Some(
-                        "Network.recorded_calls can be used only where a network is a fake: in \
-                         tests, examples and promises (reference 12.4).",
-                    ),
-                    None,
-                );
-            } else {
-                let _ = self.problem(
-                    ErrorCode::FakeOutsideSpec,
-                    self.span,
-                    "a fake capability is made only in a test, example or promise",
-                    Some(
-                        "Fakes are made only in tests, examples and promises, never in a \
-                         module's constants or its functions (reference 12.4).",
-                    ),
-                    None,
-                );
-            }
-            return InferValue::none();
-        }
-        if !self.spec
-            && fn_scope.library
-            && fn_scope.name.as_deref() == Some("Sqlite")
-            && (sym.name == "stats" || sym.name == "reset_stats")
-            && self.forbids_sqlite_test_stats()
+            && sym.name == "fake_scripted"
         {
             let _ = self.problem(
                 ErrorCode::FakeOutsideSpec,
                 self.span,
-                "Sqlite.stats and Sqlite.reset_stats are used only in a test, example, promise or test helper",
+                "a fake capability is made only in a test, example or promise",
                 Some(
-                    "Query instrumentation belongs to fake or in-memory test databases, never main, \
-                     services, actors or route handlers (reference 12.4).",
+                    "Fakes are made only in tests, examples and promises, never in a \
+                     module's constants or its functions (reference 12.4).",
                 ),
                 None,
             );
@@ -1031,12 +1058,8 @@ impl<'a> InferState<'a> {
         if term.shape.kind != SourceTypeKind::Named {
             return None;
         }
-        let mod_name = if term.shape.name.starts_with("Sqlite.") {
-            "Sqlite".to_string()
-        } else if term.shape.name.starts_with("Command.") {
-            "Command".to_string()
-        } else if term.shape.name.starts_with("HttpServer.") {
-            "HttpServer".to_string()
+        let mod_name = if let Some((prefix, _)) = term.shape.name.split_once('.') {
+            prefix.to_string()
         } else {
             term.shape.name.clone()
         };
@@ -1104,6 +1127,50 @@ impl<'a> InferState<'a> {
                 }
             });
             let Some(nom_ty) = nom_ty else {
+                let (own_stdlib, imported_stdlib) = {
+                    let scope = self.interfaces.scope(self.enclosing.module);
+                    let own = scope
+                        .library
+                        .then_some(scope.name.as_deref())
+                        .flatten()
+                        .and_then(|lib_name| {
+                            mo_def::stdlib_types::StdlibTypeId::by_module_and_short(
+                                lib_name.as_bytes(),
+                                pref_bytes,
+                            )
+                            .map(|spec| spec.full_name)
+                        });
+                    let imp = scope
+                        .find_imported_builtin(pref_bytes)
+                        .map(|ib| (ib.full_name, ib.origin, ib.origin_span));
+                    (own, imp)
+                };
+                if let Some(full_name) = own_stdlib {
+                    let Some(t) = self.native(full_name, 0) else {
+                        return InferValue::none();
+                    };
+                    return self.ability_function(InferValue::with_type(t), name);
+                }
+                if let Some((full_name, origin, origin_span)) = imported_stdlib {
+                    if !self
+                        .signatures
+                        .use_import(self.enclosing.module, origin, origin_span)
+                    {
+                        let span = self.node(prefix).span;
+                        let _ = self.problem(
+                            ErrorCode::CheckProgramWork,
+                            span,
+                            "the program needs too much import-checking work",
+                            None,
+                            None,
+                        );
+                        return InferValue::none();
+                    }
+                    let Some(t) = self.native(full_name, 0) else {
+                        return InferValue::none();
+                    };
+                    return self.ability_function(InferValue::with_type(t), name);
+                }
                 if self.definition(name, Some(prefix)).is_none() && !self.failed {
                     let _ = self.unfinished();
                 }
@@ -1199,6 +1266,7 @@ impl<'a> InferState<'a> {
         let Some((sym_ref, count)) = def else {
             if let Some(pref) = prefix {
                 let scope = self.interfaces.scope(self.enclosing.module);
+                let caller_library = scope.library;
                 let alias = self.find_alias_idx(scope, pref);
                 let pbytes = if let Some(idx) = alias {
                     let target = self.interfaces.scope(scope.aliases[idx].module);
@@ -1211,11 +1279,56 @@ impl<'a> InferState<'a> {
                     self.node_text(pref)
                 };
                 let nbytes = self.node_text(node);
-                let found_nat = self.signatures.native.iter().position(|nat| {
-                    nat.module.as_bytes() == pbytes && nat.name.as_bytes() == nbytes
-                });
+                let found_nat = (caller_library
+                    || !crate::modules::is_private_stdlib_native(pbytes, nbytes))
+                .then(|| {
+                    self.signatures.native.iter().position(|nat| {
+                        nat.module.as_bytes() == pbytes && nat.name.as_bytes() == nbytes
+                    })
+                })
+                .flatten();
                 if let Some(idx) = found_nat {
                     if !self.use_alias(alias, node) {
+                        return InferValue::none();
+                    }
+                    return self.native_identifier(NativeSigId(idx as u32));
+                }
+            } else {
+                let nbytes = self.node_text(node);
+                let own_mod = self.enclosing.module;
+                let (own_lib_name, imported_nat) = {
+                    let scope = self.interfaces.scope(own_mod);
+                    let lib_name = scope.library.then(|| scope.name.clone()).flatten();
+                    let imp = scope
+                        .find_imported_native(nbytes)
+                        .map(|n| (n.module, n.name, n.origin, n.origin_span));
+                    (lib_name, imp)
+                };
+                if let Some(lib_name) = own_lib_name
+                    && let Some(idx) = self
+                        .signatures
+                        .native
+                        .iter()
+                        .position(|nat| nat.module == lib_name && nat.name.as_bytes() == nbytes)
+                {
+                    return self.native_identifier(NativeSigId(idx as u32));
+                }
+                if let Some((mod_name, fn_name, origin, origin_span)) = imported_nat
+                    && let Some(idx) = self
+                        .signatures
+                        .native
+                        .iter()
+                        .position(|nat| nat.module == mod_name && nat.name == fn_name)
+                {
+                    if !self.signatures.use_import(own_mod, origin, origin_span) {
+                        let span = self.node(node).span;
+                        let _ = self.problem(
+                            ErrorCode::CheckProgramWork,
+                            span,
+                            "the program needs too much import-checking work",
+                            None,
+                            None,
+                        );
                         return InferValue::none();
                     }
                     return self.native_identifier(NativeSigId(idx as u32));

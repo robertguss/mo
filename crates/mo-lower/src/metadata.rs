@@ -165,7 +165,12 @@ pub(crate) fn lower_metadata(
     let mod_count = p.program.modules.len();
     let mut modules: Vec<ModuleMeta> = Vec::with_capacity(mod_count);
     for m in 0..mod_count {
-        let name = p.copy_text(&p.program.modules.modules[m].name)?;
+        let loaded = &p.program.modules.modules[m];
+        let name = p.copy_text(&loaded.name)?;
+        let allow = loaded
+            .package
+            .and_then(|pkg| p.program.modules.packages.get(pkg))
+            .and_then(|pkg| pkg.allow.clone());
         modules.push(ModuleMeta {
             name,
             data: Vec::new(),
@@ -173,6 +178,7 @@ pub(crate) fn lower_metadata(
             consts: Vec::new(),
             exposed_types: Vec::new(),
             exposed_funs: Vec::new(),
+            allow,
         });
     }
 

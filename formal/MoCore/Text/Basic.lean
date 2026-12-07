@@ -30,7 +30,16 @@ def tyAtoms : List (String × Ty) :=
    ("networkError", .networkError), ("sqliteValue", .sqliteValue), ("sqliteRows", .sqliteRows),
    ("sqliteError", .sqliteError),
    ("sendError", .sendError), ("receiveError", .receiveError), ("spawnError", .spawnError), ("processError", .processError), ("exitReason", .exitReason), ("spawnOptions", .spawnOptions),
-   ("httpServerError", .httpServerError), ("httpWsMessage", .httpWsMessage)]
+   ("httpServerError", .httpServerError), ("httpWsMessage", .httpWsMessage),
+   ("cryptoError", .cryptoError), ("signatureAlg", .signatureAlg),
+   ("compressError", .compressError), ("regexError", .regexError), ("regexMatch", .regexMatch),
+   ("jsonProblem", .jsonProblem), ("jsonError", .jsonError), ("jsonToken", .jsonToken),
+   ("tzZonedTime", .tzZonedTime), ("tzLocalResolution", .tzLocalResolution),
+   ("commandError", .commandError), ("commandOutput", .commandOutput), ("commandChunk", .commandChunk),
+   ("sqliteExecResult", .sqliteExecResult), ("sqliteQueryStats", .sqliteQueryStats),
+   ("filesFileStat", .filesFileStat), ("wsKey", .wsKey), ("wsError", .wsError), ("wsFrame", .wsFrame),
+   ("networkScriptedReply", .networkScriptedReply), ("networkScriptedExchange", .networkScriptedExchange),
+   ("networkRecordedCall", .networkRecordedCall)]
 
 partial def tyOut : Ty → Sexp
   | .tuple ts => tag "tuple" [seq (ts.map tyOut)]

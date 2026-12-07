@@ -68,17 +68,18 @@ def unicodeOps : List (String × UnicodeOp) :=
    ("lowercase", .lowercase), ("uppercase", .uppercase), ("letter", .letter), ("digit", .digit)]
 def cryptoOps : List (String × CryptoOp) :=
   [("sha256", .sha256), ("hmacSha256", .hmacSha256), ("constantTimeEq", .constantTimeEq),
-   ("sealRaw", .sealRaw), ("openRaw", .openRaw), ("hashPasswordRaw", .hashPasswordRaw),
+   ("seal", .seal), ("open", .open), ("hashPassword", .hashPassword),
    ("verifyPassword", .verifyPassword), ("hmacSha1", .hmacSha1),
-   ("verifySignatureRaw", .verifySignatureRaw), ("sha512", .sha512), ("hmacSha512", .hmacSha512), ("blake3", .blake3), ("ed25519PublicKeyRaw", .ed25519PublicKeyRaw), ("ed25519SignRaw", .ed25519SignRaw), ("p256PublicKeyRaw", .p256PublicKeyRaw), ("p256SignRaw", .p256SignRaw)]
+   ("verifySignature", .verifySignature), ("sha512", .sha512), ("hmacSha512", .hmacSha512), ("blake3", .blake3),
+   ("ed25519PublicKey", .ed25519PublicKey), ("ed25519Sign", .ed25519Sign), ("p256PublicKey", .p256PublicKey), ("p256Sign", .p256Sign)]
 def regexOps : List (String × RegexOp) :=
-  [("validateRaw", .validateRaw), ("capturesRaw", .capturesRaw), ("replaceRaw", .replaceRaw), ("splitRaw", .splitRaw)]
+  [("validatePattern", .validatePattern), ("matchCaptures", .matchCaptures), ("replacePattern", .replacePattern), ("splitPattern", .splitPattern)]
 def compressOps : List (String × CompressOp) :=
-  [("gzipRaw", .gzipRaw), ("gunzipRaw", .gunzipRaw), ("deflateRaw", .deflateRaw), ("inflateRaw", .inflateRaw), ("zstdCompressRaw", .zstdCompressRaw), ("zstdDecompressRaw", .zstdDecompressRaw)]
+  [("gzip", .gzip), ("gunzip", .gunzip), ("deflate", .deflate), ("inflate", .inflate), ("zstdCompress", .zstdCompress), ("zstdDecompress", .zstdDecompress)]
 def tzOps : List (String × TzOp) :=
-  [("offsetRaw", .offsetRaw), ("resolveLocalRaw", .resolveLocalRaw)]
+  [("atZone", .atZone), ("resolveLocalZone", .resolveLocalZone)]
 def jsonOps : List (String × JsonOp) :=
-  [("quoteRaw", .quoteRaw), ("parseRaw", .parseRaw)]
+  [("escapeText", .escapeText), ("tokenize", .tokenize)]
 def rangeOps : List (String × RangeOp) :=
   [("make", .make), ("start", .start), ("end", .«end»), ("toList", .toList),
    ("contains", .contains), ("toText", .toText)]
@@ -146,15 +147,13 @@ def ioOps : List (String × IoOp) :=
    ("connectionSetTimeouts", .connectionSetTimeouts),
    ("connectionRecycle", .connectionRecycle),
    ("networkConnectUnix", .networkConnectUnix),
-   ("connectionWebsocketKeyRaw", .connectionWebsocketKeyRaw),
-   ("connectionWebsocketFrameRaw", .connectionWebsocketFrameRaw),
-   ("connectionWebsocketStepRaw", .connectionWebsocketStepRaw),
+   ("connectionWsHandshakeKey", .connectionWsHandshakeKey),
+   ("connectionWsEncodeFrame", .connectionWsEncodeFrame),
+   ("connectionWsDecodeFrame", .connectionWsDecodeFrame),
    ("commandWithEnv", .commandWithEnv),
-   ("commandAllowWorkspacePathsRaw", .commandAllowWorkspacePathsRaw),
-   ("commandAllowReadPathRaw", .commandAllowReadPathRaw),
-   ("commandRunStdinRaw", .commandRunStdinRaw),
-   ("commandSpawnStdinRaw", .commandSpawnStdinRaw),
-   ("commandProcessWriteStdinRaw", .commandProcessWriteStdinRaw),
+   ("commandAllowWorkspacePaths", .commandAllowWorkspacePaths),
+   ("commandAllowReadPath", .commandAllowReadPath),
+   ("commandProcessWriteStdin", .commandProcessWriteStdin),
    ("processesMaxChildren", .processesMaxChildren), ("processesDemonitor", .processesDemonitor), ("processesLink", .processesLink), ("processesUnlink", .processesUnlink), ("processesStop", .processesStop), ("processesSelfId", .processesSelfId), ("processesAlive", .processesAlive), ("processesSimulated", .processesSimulated),
    ("httpServerAllowBind", .httpServerAllowBind), ("httpServerListen", .httpServerListen),
    ("httpServerFake", .httpServerFake), ("httpServerFakeOpen", .httpServerFakeOpen),
@@ -169,11 +168,11 @@ def ioOps : List (String × IoOp) :=
    ("httpWsReceive", .httpWsReceive), ("httpWsSendText", .httpWsSendText),
    ("httpWsSendBytes", .httpWsSendBytes), ("httpWsPing", .httpWsPing),
    ("httpWsClose", .httpWsClose),
-   ("commandProcessCloseStdinRaw", .commandProcessCloseStdinRaw),
+   ("commandProcessCloseStdin", .commandProcessCloseStdin),
    ("clockMonotonic", .clockMonotonic),
    ("filesInMemoryBytes", .filesInMemoryBytes),
-   ("filesStatRaw", .filesStatRaw),
-   ("readFilesStatRaw", .readFilesStatRaw),
+   ("filesStat", .filesStat),
+   ("readFilesStat", .readFilesStat),
    ("filesRemoveFolder", .filesRemoveFolder),
    ("filesRemoveAll", .filesRemoveAll),
    ("filesTempFolder", .filesTempFolder),
@@ -182,8 +181,8 @@ def ioOps : List (String × IoOp) :=
    ("networkFake", .networkFake), ("networkWithChaos", .networkWithChaos), ("allowHosts", .allowHosts),
    ("sqliteOpen", .sqliteOpen),
    ("sqliteFake", .sqliteFake), ("sqliteWithChaos", .sqliteWithChaos), ("sqliteRun", .sqliteRun), ("sqliteQuery", .sqliteQuery),
-   ("sqliteExecuteRaw", .sqliteExecuteRaw), ("sqliteExecBatch", .sqliteExecBatch),
-   ("commandRunRaw", .commandRunRaw), ("commandWithin", .commandWithin),
+   ("sqliteExecute", .sqliteExecute), ("sqliteExecBatch", .sqliteExecBatch),
+   ("commandRunExec", .commandRunExec), ("commandWithin", .commandWithin),
    ("commandAllowPrograms", .commandAllowPrograms), ("commandFake", .commandFake),
    ("secureRandomBytes", .secureRandomBytes), ("secureRandomSeeded", .secureRandomSeeded),
    ("writeBytes", .writeBytes), ("rename", .rename), ("fileOpen", .fileOpen),
@@ -192,11 +191,11 @@ def ioOps : List (String × IoOp) :=
    ("fileLockShared", .fileLockShared), ("fileLockExclusive", .fileLockExclusive),
    ("fileUnlock", .fileUnlock), ("readFileOpen", .readFileOpen),
    ("networkFakeScripted", .networkFakeScripted), ("networkRecordedCalls", .networkRecordedCalls),
-   ("sqliteStatsRaw", .sqliteStatsRaw), ("sqliteResetStatsRaw", .sqliteResetStatsRaw),
-   ("commandAllowLoopback", .commandAllowLoopback), ("commandSpawnRaw", .commandSpawnRaw),
+   ("sqliteStats", .sqliteStats), ("sqliteResetStats", .sqliteResetStats),
+   ("commandAllowLoopback", .commandAllowLoopback), ("commandSpawnExec", .commandSpawnExec),
    ("commandProcessPid", .commandProcessPid), ("commandProcessAlive", .commandProcessAlive),
-   ("commandProcessKillRaw", .commandProcessKillRaw), ("commandProcessWaitRaw", .commandProcessWaitRaw),
-   ("commandProcessPollRaw", .commandProcessPollRaw)]
+   ("commandProcessKill", .commandProcessKill), ("commandProcessWait", .commandProcessWait),
+   ("commandProcessPoll", .commandProcessPoll)]
 def ioOut : IoOp → Sexp
   | .processesSpawn t => tag "processesSpawn" [tyOut t]
   | .processesSpawnLinked t => tag "processesSpawnLinked" [tyOut t]

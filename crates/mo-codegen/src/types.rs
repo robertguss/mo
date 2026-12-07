@@ -10,6 +10,7 @@ use mo_def::limits::{
     MO_LIMIT_DEF_SIGNATURE_DEPTH, MO_LIMIT_FIELDS, MO_LIMIT_PARAMETERS, MO_LIMIT_STRING_SIZE,
     MO_LIMIT_TYPES,
 };
+use mo_def::stdlib_types::{STDLIB_TYPES, StdlibFieldType, StdlibTypeId};
 use mo_def::{ErrorCode, Opcode};
 
 use crate::bigint::convert_bigint;
@@ -36,6 +37,7 @@ const BUILTIN_INBOX_ITEM: u8 = 16;
 const BUILTIN_SPAWN_OPTIONS: u8 = 17;
 const BUILTIN_HTTP_SERVER_ERROR: u8 = 18;
 const BUILTIN_HTTP_WS_MESSAGE: u8 = 19;
+const BUILTIN_STDLIB_BASE: u8 = 100;
 
 pub(crate) fn bare_type(kind: TypeKind) -> TypeDef {
     TypeDef {
@@ -103,6 +105,7 @@ enum SigTy {
     Cap(Cap),
     Choice(u8, Option<Box<SigTy>>),
     SpawnOptions,
+    Stdlib(StdlibTypeId),
     Handle(Capability, Box<SigTy>),
     Function(Vec<SigTy>, Box<SigTy>),
 }
@@ -210,7 +213,12 @@ fn parse_sig_type(cursor: &mut &str, vars: &[Option<u32>; 4], depth: u32) -> Opt
         "Process.SpawnOptions" => return Some(SigTy::SpawnOptions),
         "Pid" | "Mailbox" | "Process.InboxItem" | "fn" => {}
         "List" | "Set" | "Map" | "Option" | "Result" => {}
-        _ => return None,
+        other => {
+            if let Some(spec) = StdlibTypeId::by_full_name(other) {
+                return Some(SigTy::Stdlib(spec.id));
+            }
+            return None;
+        }
     }
 
     if !take_char(cursor, '(') {
@@ -697,6 +705,106 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    fn stdlib_field_bc_type(&mut self, ft: StdlibFieldType) -> Option<u32> {
+        match ft {
+            StdlibFieldType::Bool => self.scalar_type(TypeKind::Bool),
+            StdlibFieldType::Int => self.scalar_type(TypeKind::Int),
+            StdlibFieldType::Char => self.scalar_type(TypeKind::Char),
+            StdlibFieldType::Text => self.scalar_type(TypeKind::Text),
+            StdlibFieldType::Bytes => self.scalar_type(TypeKind::Bytes),
+            StdlibFieldType::Time => self.scalar_type(TypeKind::Time),
+            StdlibFieldType::NetworkError => {
+                self.builtin_choice_type(BUILTIN_NETWORK_ERROR, NO_INDEX, NO_INDEX)
+            }
+            StdlibFieldType::OptionInt => {
+                let int_ty = self.scalar_type(TypeKind::Int)?;
+                self.builtin_choice_type(BUILTIN_OPTION, int_ty, NO_INDEX)
+            }
+            StdlibFieldType::ListText => {
+                let txt = self.scalar_type(TypeKind::Text)?;
+                let mut td = bare_type(TypeKind::List);
+                td.parameters = vec![txt];
+                self.intern_type(td)
+            }
+            StdlibFieldType::ListTextPair => {
+                let txt = self.scalar_type(TypeKind::Text)?;
+                let mut pair = bare_type(TypeKind::Tuple);
+                pair.parameters = vec![txt, txt];
+                let pair_id = self.intern_type(pair)?;
+                let mut td = bare_type(TypeKind::List);
+                td.parameters = vec![pair_id];
+                self.intern_type(td)
+            }
+            StdlibFieldType::Stdlib(id) => self.stdlib_type(id),
+            StdlibFieldType::ListStdlib(id) => {
+                let elem = self.stdlib_type(id)?;
+                let mut td = bare_type(TypeKind::List);
+                td.parameters = vec![elem];
+                self.intern_type(td)
+            }
+        }
+    }
+
+    fn stdlib_type(&mut self, id: StdlibTypeId) -> Option<u32> {
+        let key = (BUILTIN_STDLIB_BASE + id as u8, NO_INDEX, NO_INDEX);
+        if let Some(&existing) = self.builtin_index.get(&key) {
+            return Some(existing);
+        }
+        let spec = id.spec();
+        let nominal = self.intern_name(spec.full_name)?;
+        if spec.is_struct {
+            let decl = self.types.declare(TypeKind::Record, nominal);
+            let tid = self.type_result(decl)?;
+            let mut fields = Vec::with_capacity(spec.cases[0].fields.len());
+            for f in spec.cases[0].fields {
+                let fty = self.stdlib_field_bc_type(f.ty)?;
+                fields.push(self.named_field(f.name.unwrap_or("value"), fty)?);
+            }
+            let res = self.types.define_record(tid, fields);
+            self.type_result(res)?;
+            if !self.record_service_shape(tid, true, Vec::new()) {
+                return None;
+            }
+            self.builtin_index.insert(key, tid);
+            return Some(tid);
+        }
+        let decl = self.types.declare(TypeKind::Choice, nominal);
+        let tid = self.type_result(decl)?;
+        let mut cases = Vec::with_capacity(spec.cases.len());
+        let mut unnamed_flags = Vec::with_capacity(spec.cases.len());
+        for c in spec.cases {
+            let name_idx = self.intern_string(c.name)?;
+            let unnamed = !c.fields.is_empty() && c.fields[0].name.is_none();
+            let mut fields = Vec::with_capacity(c.fields.len());
+            for f in c.fields {
+                let fty = self.stdlib_field_bc_type(f.ty)?;
+                if let Some(fname) = f.name {
+                    fields.push(self.named_field(fname, fty)?);
+                } else {
+                    fields.push(TypeField {
+                        name_idx: None,
+                        name: None,
+                        ty: fty,
+                    });
+                }
+            }
+            unnamed_flags.push(unnamed);
+            cases.push(TypeCase {
+                name_idx,
+                name: c.name.to_string(),
+                fields,
+                unnamed,
+            });
+        }
+        let res = self.types.define_choice(tid, cases);
+        self.type_result(res)?;
+        if !self.record_service_shape(tid, false, unnamed_flags) {
+            return None;
+        }
+        self.builtin_index.insert(key, tid);
+        Some(tid)
+    }
+
     fn spawn_options(&mut self) -> Option<u32> {
         let key = (BUILTIN_SPAWN_OPTIONS, NO_INDEX, NO_INDEX);
         if let Some(&id) = self.builtin_index.get(&key) {
@@ -932,6 +1040,7 @@ impl<'a> Compiler<'a> {
                 self.builtin_choice_type(BUILTIN_HTTP_WS_MESSAGE, NO_INDEX, NO_INDEX)
             }
             Ty::SpawnOptions => self.spawn_options(),
+            Ty::Stdlib(id) => self.stdlib_type(*id),
             Ty::InboxItem(t) => {
                 let msg = self.codegen_type(*t, depth + 1)?;
                 self.builtin_choice_type(BUILTIN_INBOX_ITEM, msg, NO_INDEX)
@@ -1001,6 +1110,7 @@ impl<'a> Compiler<'a> {
                 self.builtin_choice_type(*tag, msg, NO_INDEX)
             }
             SigTy::SpawnOptions => self.spawn_options(),
+            SigTy::Stdlib(id) => self.stdlib_type(*id),
             SigTy::Handle(cap, t) => {
                 let msg = self.lower_sig_type(t)?;
                 self.message_handle(*cap, msg)
@@ -1364,7 +1474,12 @@ impl<'a> Compiler<'a> {
 
     pub fn lookup_constructor(&mut self, ty: u32, key: &str) -> Option<u32> {
         if self.types.items[ty as usize].kind == TypeKind::Record {
-            debug_assert!(matches!(key, "Entry" | "Rows" | "SpawnOptions"));
+            debug_assert!(
+                matches!(key, "Entry" | "Rows" | "SpawnOptions")
+                    || STDLIB_TYPES
+                        .iter()
+                        .any(|s| s.is_struct && s.short_name == key)
+            );
             return Some(0);
         }
         if self.constructors.len() < self.types.items.len() {

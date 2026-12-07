@@ -343,6 +343,8 @@ impl<'a> Writer<'a> {
             }
             self.indices(&m.functions, MO_LIMIT_MODULE_NAMES)?;
             self.indices(&m.globals, MO_LIMIT_MODULE_NAMES)?;
+            self.word(m.capability_mask as u32)?;
+            self.word((m.capability_mask >> 32) as u32)?;
         }
 
         self.count(f.files.len(), MO_LIMIT_FILES)?;

@@ -1,0 +1,6 @@
+[kit]
+name = "worker-pool"
+summary = "Durable SQLite job queue with exponential backoff and supervised Phase 2 multi-worker pool"
+requires = ["arvo-auth"]
+capabilities = ["Sqlite", "Clock", "SecureRandom", "Processes"]
+files = ["jobs.mo", "worker.mo"]

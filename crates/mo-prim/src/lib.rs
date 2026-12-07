@@ -35,6 +35,18 @@ impl From<HeapError> for PrimError {
     }
 }
 
+pub(crate) fn make_record(
+    heap: &Heap,
+    types: &TypeTable,
+    ty: u32,
+    fields: Vec<Value>,
+) -> Result<Value, PrimError> {
+    let layout = types
+        .find_layout(ty, mo_bytecode::NO_INDEX)
+        .ok_or(PrimError::Outside("missing record layout"))?;
+    Ok(heap.construct(types, layout, fields)?)
+}
+
 pub(crate) fn check_value_bytes_fit(len: usize) -> Result<(), PrimError> {
     if (len as u64) <= mo_def::limits::MO_LIMIT_VALUE_BYTES {
         Ok(())
@@ -290,37 +302,37 @@ pub fn call(
         | PrimId::Unicode16Letter
         | PrimId::Unicode16Digit => unicode::call(heap, prim, args),
 
-        PrimId::TzOffsetRaw | PrimId::TzResolveLocalRaw => {
+        PrimId::TzAtZone | PrimId::TzResolveLocalZone => {
             tz::call(heap, types, prim, result_ty, args)
         }
-        PrimId::CompressGzipRaw
-        | PrimId::CompressGunzipRaw
-        | PrimId::CompressDeflateRaw
-        | PrimId::CompressInflateRaw
-        | PrimId::CompressZstdCompressRaw
-        | PrimId::CompressZstdDecompressRaw => compress::call(heap, types, prim, result_ty, args),
-        PrimId::RegexValidateRaw
-        | PrimId::RegexCapturesRaw
-        | PrimId::RegexReplaceRaw
-        | PrimId::RegexSplitRaw => regex_prim::call(heap, types, prim, result_ty, args),
+        PrimId::CompressGzip
+        | PrimId::CompressGunzip
+        | PrimId::CompressDeflate
+        | PrimId::CompressInflate
+        | PrimId::CompressZstdCompress
+        | PrimId::CompressZstdDecompress => compress::call(heap, types, prim, result_ty, args),
+        PrimId::RegexValidatePattern
+        | PrimId::RegexMatchCaptures
+        | PrimId::RegexReplacePattern
+        | PrimId::RegexSplitPattern => regex_prim::call(heap, types, prim, result_ty, args),
         PrimId::CryptoSha256
         | PrimId::CryptoSha512
         | PrimId::CryptoHmacSha512
         | PrimId::CryptoBlake3
-        | PrimId::CryptoEd25519PublicKeyRaw
-        | PrimId::CryptoEd25519SignRaw
-        | PrimId::CryptoP256PublicKeyRaw
-        | PrimId::CryptoP256SignRaw
+        | PrimId::CryptoEd25519PublicKey
+        | PrimId::CryptoEd25519Sign
+        | PrimId::CryptoP256PublicKey
+        | PrimId::CryptoP256Sign
         | PrimId::CryptoHmacSha256
         | PrimId::CryptoConstantTimeEq
-        | PrimId::CryptoSealRaw
-        | PrimId::CryptoOpenRaw
-        | PrimId::CryptoHashPasswordRaw
+        | PrimId::CryptoSeal
+        | PrimId::CryptoOpen
+        | PrimId::CryptoHashPassword
         | PrimId::CryptoVerifyPassword
         | PrimId::CryptoHmacSha1
-        | PrimId::CryptoVerifySignatureRaw => crypto::call(heap, types, prim, result_ty, args),
+        | PrimId::CryptoVerifySignature => crypto::call(heap, types, prim, result_ty, args),
 
-        PrimId::JsonQuoteRaw | PrimId::JsonParseRaw => {
+        PrimId::JsonEscapeText | PrimId::JsonTokenize => {
             json::call(heap, types, prim, result_ty, args)
         }
     }

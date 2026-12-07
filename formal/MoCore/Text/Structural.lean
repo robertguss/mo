@@ -100,7 +100,13 @@ partial def structural (p : Program) (t : Ty) (v : Value) (nested : Bool := fals
   | _, _ => throw "value does not match result type"
 where
   tNameFields := match t with
-    | .spawnOptions | .exitReason | .inboxItem _ | .httpServerError | .httpWsMessage | .data _ | .fileError | .networkError | .sqliteRows | .sqliteError | .entry => true
+    | .spawnOptions | .exitReason | .inboxItem _ | .httpServerError | .httpWsMessage
+    | .cryptoError | .signatureAlg | .compressError | .regexError | .regexMatch
+    | .jsonProblem | .jsonError | .jsonToken | .tzZonedTime | .tzLocalResolution
+    | .commandError | .commandOutput | .commandChunk | .sqliteExecResult | .sqliteQueryStats
+    | .filesFileStat | .wsKey | .wsError | .wsFrame
+    | .networkScriptedReply | .networkScriptedExchange | .networkRecordedCall
+    | .data _ | .fileError | .networkError | .sqliteRows | .sqliteError | .entry => true
     | _ => false
 
 end MoCore.Text

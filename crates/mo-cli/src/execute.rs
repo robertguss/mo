@@ -705,6 +705,16 @@ pub fn execute_cli(
         let _ = errors.flush();
         return 2;
     }
+    if cli.command == Command::Check && cli.recipe.is_some() {
+        return run_on_source_stack(|| crate::recipe_cmd::run_recipe_check(cli, output, errors))
+            .unwrap_or_else(|reason| {
+                let _ = writeln!(
+                    errors,
+                    "mo check --recipe: could not prepare pipeline stack: {reason}"
+                );
+                1
+            });
+    }
     if let Some(old_raw) = cli.upgrade_from.as_deref() {
         let old_path = bytes_to_path(old_raw);
         let migration = cli
@@ -732,6 +742,7 @@ pub fn execute_cli(
         Command::Mcp => return crate::mcp_cmd::run_mcp(cli, output, errors),
         Command::Lsp => return crate::lsp_cmd::run_lsp(cli, output, errors),
         Command::Deps => return crate::deps_cmd::run_deps(cli, output, errors),
+        Command::Kit => return crate::kit_cmd::run_kit(cli, output, errors),
         Command::Rewind => {
             return run_on_source_stack(|| crate::rewind_cmd::run_rewind(cli, output, errors))
                 .unwrap_or_else(|reason| {

@@ -5,23 +5,9 @@ struct Tz
   name: Text
 end
 
-struct ZonedTime
-  utc: Time
-  civil: Time
-  offset_seconds: Int
-  daylight?: Bool
-  abbreviation: Text
-end
-
-enum LocalResolution
-  Unique(Time)
-  Ambiguous(earlier: Time, later: Time)
-  Skipped(before: Time, after: Time)
-end
-
 fn named(name: Text) : Option(Tz)
   epoch = try Time.from_unix_micros(0)
-  _offset = try Tz.offset_raw(name, epoch)
+  _zoned = try Tz.at_zone(name, epoch)
   Some(Tz(name: name))
 end
 
@@ -30,29 +16,39 @@ fn name(zone: Tz) : Text
 end
 
 fn at(zone: Tz, instant: Time) : Option(ZonedTime)
-  (offset, daylight?, label) = try Tz.offset_raw(zone.name, instant)
-  civil = try instant.checked_add(offset.seconds)
-  Some(
-    ZonedTime(
-      utc: instant,
-      civil: civil,
-      offset_seconds: offset,
-      daylight?: daylight?,
-      abbreviation: label
-    )
-  )
+  Tz.at_zone(zone.name, instant)
 end
 
 fn resolve_local(zone: Tz, civil: Time) : Option(LocalResolution)
-  (kind, first_us, second_us) = try Tz.resolve_local_raw(zone.name, civil)
-  first = try Time.from_unix_micros(first_us)
-  second = try Time.from_unix_micros(second_us)
-  case kind
-    0: Some(Unique(first))
-    1: Some(Ambiguous(earlier: first, later: second))
-    2: Some(Skipped(before: first, after: second))
-    _: None
+  Tz.resolve_local_zone(zone.name, civil)
+end
+
+fn check_zone_round_trip(instant: Time) : Bool
+  promise "any instant mapped through UTC or America/New_York resolves back to itself"
+    result
   end
+
+  utc = named("UTC") or stop "embedded UTC"
+  ny = named("America/New_York") or stop "embedded New York"
+  utc_ok = case utc.at(instant)
+    None: false
+    Some(z): z.offset_seconds == 0 and
+      z.utc == instant and
+      z.civil == instant and
+      utc.resolve_local(z.civil) == Some(Unique(instant))
+  end
+  ny_ok = case ny.at(instant)
+    None: true
+    Some(z): z.utc == instant and (
+      case ny.resolve_local(z.civil)
+        Some(Unique(t)): t == instant
+        Some(Ambiguous(earlier: early, later: late)): early == instant or late == instant
+        Some(Skipped(before: _, after: _)): false
+        None: false
+      end
+    )
+  end
+  utc_ok and ny_ok
 end
 
 test "embedded New York rules resolve spring gaps and autumn ambiguity"

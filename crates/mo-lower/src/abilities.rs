@@ -492,7 +492,8 @@ fn derive_order(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<()> {
         | Ty::SpawnOptions
         | Ty::InboxItem(_)
         | Ty::HttpServerError
-        | Ty::HttpWsMessage => {
+        | Ty::HttpWsMessage
+        | Ty::Stdlib(_) => {
             let ctors = lower_ctors(p, ty)?;
             let p0 = p.instances[inst_idx].fun.params[0].name.clone();
             let p1 = p.instances[inst_idx].fun.params[1].name.clone();
@@ -828,7 +829,8 @@ fn derive_text(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<()> {
         | Ty::SpawnOptions
         | Ty::InboxItem(_)
         | Ty::HttpServerError
-        | Ty::HttpWsMessage => {
+        | Ty::HttpWsMessage
+        | Ty::Stdlib(_) => {
             let ctors = lower_ctors(p, ty)?;
             let p0 = p.instances[inst_idx].fun.params[0].name.clone();
             let mut arms = Vec::with_capacity(ctors.len());
@@ -888,6 +890,19 @@ fn derive_text(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<()> {
                         Ty::HttpWsMessage => {
                             if i == 2 {
                                 Some(vec!["code".to_string(), "reason".to_string()])
+                            } else {
+                                None
+                            }
+                        }
+                        Ty::Stdlib(id) => {
+                            let fields = id.spec().cases[i].fields;
+                            if fields.first().and_then(|f| f.name).is_some() {
+                                Some(
+                                    fields
+                                        .iter()
+                                        .filter_map(|f| f.name.map(str::to_string))
+                                        .collect(),
+                                )
                             } else {
                                 None
                             }
@@ -1055,7 +1070,7 @@ fn is_json_struct(p: &Lowering<'_>, d: &DerivedEntry) -> bool {
     matches!(
         p.core_ty(d.ty),
         Ty::Entry | Ty::SqliteRows | Ty::SpawnOptions
-    )
+    ) || matches!(p.core_ty(d.ty), Ty::Stdlib(id) if id.spec().is_struct)
 }
 
 fn data_signature_for_ctor<'a>(
@@ -1131,6 +1146,17 @@ fn ctor_labels(
                 .collect(),
             false,
         ));
+    }
+    if let Ty::Stdlib(id) = p.core_ty(ty) {
+        let fields = id.spec().cases[ctor_idx].fields;
+        if fields.first().and_then(|f| f.name).is_none() {
+            return Ok((Vec::new(), true));
+        }
+        let mut out = Vec::with_capacity(fields.len());
+        for f in fields {
+            out.push(p.copy_text(f.name.unwrap_or("value"))?);
+        }
+        return Ok((out, false));
     }
     if matches!(
         (p.core_ty(ty), ctor_idx),

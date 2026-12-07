@@ -2,11 +2,19 @@ module Base64
 expose encode, encode_unpadded, decode, encode_url, decode_url
 
 fn encode(bytes: Bytes) : Text
+  promise "decode always recovers bytes encoded by encode"
+    decode(result) == Some(bytes)
+  end
+
   raw = encode_unpadded(bytes)
   "#{raw}#{"=".repeat(padding(raw))}"
 end
 
 fn encode_unpadded(bytes: Bytes) : Text
+  promise "decode always recovers bytes encoded by encode_unpadded"
+    decode(result) == Some(bytes)
+  end
+
   bytes.to_base64url.replace("-", "+").replace("_", "/")
 end
 
@@ -16,6 +24,10 @@ fn decode(text: Text) : Option(Bytes)
 end
 
 fn encode_url(bytes: Bytes) : Text
+  promise "decode_url always recovers bytes encoded by encode_url"
+    decode_url(result) == Some(bytes)
+  end
+
   bytes.to_base64url
 end
 

@@ -302,10 +302,14 @@ fn input_supported(
                     SCALARS.len()
                 };
                 if argc == 0 {
-                    for &name in &SCALARS[..scalar_count] {
-                        if st.name == name {
-                            supported = true;
-                            break;
+                    if mo_def::stdlib_types::StdlibTypeId::by_full_name(&st.name).is_some() {
+                        supported = true;
+                    } else {
+                        for &name in &SCALARS[..scalar_count] {
+                            if st.name == name {
+                                supported = true;
+                                break;
+                            }
                         }
                     }
                 }

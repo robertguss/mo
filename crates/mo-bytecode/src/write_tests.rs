@@ -81,7 +81,7 @@ fn empty_file_encodes_60_bytes_and_disassembles() {
     let text = disassemble(&bytes).expect("empty file disassembles");
     assert_eq!(
         text,
-        "bytecode 0.4 indexed\n\
+        "bytecode 0.5 indexed\n\
          strings\nend\n\
          types\nend\n\
          layouts\nend\n\
@@ -356,6 +356,7 @@ fn rich_module_round_trips_byte_for_byte_and_disassembles() {
         }],
         functions: vec![0],
         globals: vec![0],
+        capability_mask: crate::CAPABILITY_MASK_ALL,
     }];
     f.files = vec![b"main.mo".to_vec()];
     let mut d0 = empty_debug();
@@ -442,6 +443,7 @@ fn services_section_and_verifier_function_site() {
         types: Vec::new(),
         functions: vec![0],
         globals: Vec::new(),
+        capability_mask: crate::CAPABILITY_MASK_ALL,
     }];
     bad.debug = vec![empty_debug()];
 
@@ -577,6 +579,7 @@ fn services_section_and_verifier_function_site() {
         types: Vec::new(),
         functions: vec![0, 1, 2, 3],
         globals: Vec::new(),
+        capability_mask: crate::CAPABILITY_MASK_ALL,
     }];
     svc.debug = vec![empty_debug(), empty_debug(), empty_debug(), empty_debug()];
     svc.services = vec![ServiceDef {

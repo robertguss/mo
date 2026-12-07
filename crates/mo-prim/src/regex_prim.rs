@@ -10,15 +10,24 @@ use mo_def::limits::{
 use mo_heap::{Heap, ScratchGuard, Value};
 use regex_lite::Regex;
 
-use crate::PrimError;
+use crate::{PrimError, make_record};
+
+const ERR_INVALID_PATTERN: u32 = 0;
+const ERR_PATTERN_TOO_LARGE: u32 = 1;
+const ERR_OUTPUT_TOO_LARGE: u32 = 2;
+
+enum CompileErr {
+    PatternTooLarge,
+    InvalidPattern(String),
+}
 
 thread_local! {
     static CACHE: RefCell<VecDeque<Regex>> = const { RefCell::new(VecDeque::new()) };
 }
 
-fn cached(pattern: &str) -> Result<Regex, String> {
+fn cached(pattern: &str) -> Result<Regex, CompileErr> {
     if pattern.len() as u64 > MO_LIMIT_REGEX_PATTERN_BYTES {
-        return Err("pattern exceeds MO_LIMIT_REGEX_PATTERN_BYTES".into());
+        return Err(CompileErr::PatternTooLarge);
     }
     CACHE.with_borrow_mut(|entries| {
         if let Some(pos) = entries.iter().position(|regex| regex.as_str() == pattern)
@@ -27,13 +36,26 @@ fn cached(pattern: &str) -> Result<Regex, String> {
             entries.push_front(found.clone());
             return Ok(found);
         }
-        let compiled = Regex::new(pattern).map_err(|error| error.to_string())?;
+        let compiled =
+            Regex::new(pattern).map_err(|error| CompileErr::InvalidPattern(error.to_string()))?;
         if entries.len() >= MO_LIMIT_REGEX_CACHE as usize {
             entries.pop_back();
         }
         entries.push_front(compiled.clone());
         Ok(compiled)
     })
+}
+
+fn make_regex_err(
+    heap: &Heap,
+    types: &TypeTable,
+    result_ty: u32,
+    tag: u32,
+    fields: Vec<Value>,
+) -> Result<Value, PrimError> {
+    let err_ty = types.get(result_ty).cases[1].fields[0].ty;
+    let err_val = heap.make_case(types, err_ty, tag, fields)?;
+    Ok(heap.make_result(types, result_ty, Err(err_val))?)
 }
 
 fn count_arg(count: i64) -> Result<usize, PrimError> {
@@ -44,7 +66,7 @@ fn count_arg(count: i64) -> Result<usize, PrimError> {
         .map_err(|_| PrimError::Outside("Regex match limit must be nonnegative or -1"))
 }
 
-fn capture_offsets(
+fn capture_matches(
     heap: &Heap,
     types: &TypeTable,
     result_ty: u32,
@@ -54,14 +76,7 @@ fn capture_offsets(
 ) -> Result<Value, PrimError> {
     let row_ty = types.get(result_ty).parameters[0];
     let group_ty = types.get(row_ty).parameters[0];
-    let pair_ty = types.get(group_ty).cases[1].fields[0].ty;
-    #[expect(
-        clippy::expect_used,
-        reason = "verified bytecode supplies an offset tuple layout"
-    )]
-    let layout = types
-        .find_tuple_layout(pair_ty)
-        .expect("regex capture offset tuple layout");
+    let match_ty = types.get(group_ty).cases[1].fields[0].ty;
     let mut rows = VecDeque::new();
     for captures in regex.captures_iter(text).take(limit) {
         if rows.len() as u64 == MO_LIMIT_COLLECTION_SIZE {
@@ -69,17 +84,23 @@ fn capture_offsets(
         }
         let mut groups = VecDeque::new();
         for index in 0..captures.len() {
-            let pair = captures
+            let item = captures
                 .get(index)
                 .map(|m| {
-                    heap.construct(
+                    let matched_text = heap.alloc_text(m.as_str().to_owned())?;
+                    make_record(
+                        heap,
                         types,
-                        layout,
-                        vec![Value::Int(m.start() as i64), Value::Int(m.end() as i64)],
+                        match_ty,
+                        vec![
+                            Value::Int(m.start() as i64),
+                            Value::Int(m.end() as i64),
+                            matched_text,
+                        ],
                     )
                 })
                 .transpose()?;
-            groups.push_back(heap.make_option(types, group_ty, pair)?);
+            groups.push_back(heap.make_option(types, group_ty, item)?);
         }
         rows.push_back(heap.alloc_list(groups)?);
     }
@@ -99,8 +120,13 @@ fn replace(
     for found in regex.find_iter(text).take(limit) {
         size = size - (found.end() - found.start()) as u64 + literal.len() as u64;
         if size > MO_LIMIT_VALUE_BYTES {
-            let error = heap.alloc_text("regex replacement exceeds MO_LIMIT_VALUE_BYTES".into())?;
-            return Ok(heap.make_result(types, result_ty, Err(error))?);
+            return make_regex_err(
+                heap,
+                types,
+                result_ty,
+                ERR_OUTPUT_TOO_LARGE,
+                vec![Value::Int(MO_LIMIT_VALUE_BYTES as i64)],
+            );
         }
     }
     let mut scratch = ScratchGuard::new(heap.budget());
@@ -126,17 +152,26 @@ pub(crate) fn call(
     args: &[Value],
 ) -> Result<Value, PrimError> {
     let compiled = cached(args[0].as_text());
-    if prim == PrimId::RegexValidateRaw {
-        let error = compiled
-            .err()
-            .map(|error| heap.alloc_text(error))
-            .transpose()?;
-        return Ok(heap.make_option(types, result_ty, error)?);
+    if prim == PrimId::RegexValidatePattern {
+        return match compiled {
+            Ok(_) => Ok(heap.make_result(types, result_ty, Ok(Value::Unit))?),
+            Err(CompileErr::PatternTooLarge) => make_regex_err(
+                heap,
+                types,
+                result_ty,
+                ERR_PATTERN_TOO_LARGE,
+                vec![Value::Int(MO_LIMIT_REGEX_PATTERN_BYTES as i64)],
+            ),
+            Err(CompileErr::InvalidPattern(reason)) => {
+                let text = heap.alloc_text(reason)?;
+                make_regex_err(heap, types, result_ty, ERR_INVALID_PATTERN, vec![text])
+            }
+        };
     }
     let regex = compiled.map_err(|_| PrimError::Outside("an invalid compiled Regex"))?;
     let input = args[1].as_text();
     match prim {
-        PrimId::RegexCapturesRaw => capture_offsets(
+        PrimId::RegexMatchCaptures => capture_matches(
             heap,
             types,
             result_ty,
@@ -144,7 +179,7 @@ pub(crate) fn call(
             input,
             count_arg(args[2].as_int())?,
         ),
-        PrimId::RegexReplaceRaw => replace(
+        PrimId::RegexReplacePattern => replace(
             heap,
             types,
             result_ty,
@@ -153,7 +188,7 @@ pub(crate) fn call(
             args[2].as_text(),
             count_arg(args[3].as_int())?,
         ),
-        PrimId::RegexSplitRaw => {
+        PrimId::RegexSplitPattern => {
             let mut pieces = VecDeque::new();
             for piece in regex.split(input) {
                 if pieces.len() as u64 == MO_LIMIT_COLLECTION_SIZE {

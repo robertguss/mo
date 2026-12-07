@@ -1,36 +1,57 @@
 module Regex
-expose Regex, Match(..), compile, matches?, find, find_all, captures, replace, replace_all, split
+expose Regex,
+Match(..),
+RegexError(..),
+compile,
+matches?,
+find,
+find_all,
+captures,
+replace,
+replace_all,
+split
 
 struct Regex
   pattern: Text
 end
 
-struct Match
-  start: Int
-  end_at: Int
-  text: Text
+fn compile(pattern: Text) : Result(Regex, RegexError)
+  promise "compiled regexes keep matches?, find, find_all, and split consistent"
+    case result
+      Error(_): true
+      Ok(re): re.matches?("") == re.find("").some? and
+        re.find_all("aé1").first == re.find("aé1") and
+        not re.split("aé1").empty?
+    end
+  end
+
+  _ = try Regex.validate_pattern(pattern)
+  Ok(Regex(pattern: pattern))
 end
 
-fn compile(pattern: Text) : Result(Regex, Text)
-  case Regex.validate_raw(pattern)
-    None: Ok(Regex(pattern: pattern))
-    Some(reason): Error(reason)
+fn check_match_consistency(pattern: Text, text: Text) : Bool
+  promise "compile, matches?, find, find_all, replace_all, and split agree on arbitrary inputs"
+    result
+  end
+
+  case compile(pattern)
+    Error(_): true
+    Ok(re):
+      first = re.find(text)
+      all = re.find_all(text)
+      re.matches?(text) == first.some? and
+        all.first == first and
+        not re.split(text).empty? and
+        re.replace_all(text, "").ok.some?
   end
 end
 
 fn matches?(regex: Regex, text: Text) : Bool
-  not Regex.captures_raw(regex.pattern, text, 1).empty?
-end
-
-fn from_range(bytes: Bytes, range: (Int, Int)) : Match
-  part = bytes.slice(range.0, range.1).decode_utf8 or stop "regex returns UTF-8 boundaries"
-  Match(start: range.0, end_at: range.1, text: part)
+  not Regex.match_captures(regex.pattern, text, 1).empty?
 end
 
 fn captures(regex: Regex, text: Text) : Option(List(Option(Match)))
-  first = try Regex.captures_raw(regex.pattern, text, 1).first
-  bytes = text.bytes
-  Some(first.map(fn(group) group.map(fn(range) from_range(bytes, range) end) end))
+  Regex.match_captures(regex.pattern, text, 1).first
 end
 
 fn find(regex: Regex, text: Text) : Option(Match)
@@ -39,21 +60,19 @@ fn find(regex: Regex, text: Text) : Option(Match)
 end
 
 fn find_all(regex: Regex, text: Text) : List(Match)
-  groups = Regex.captures_raw(regex.pattern, text, -1)
-  bytes = text.bytes
-  groups.filter_map(fn(group) group.first.flatten.map(fn(range) from_range(bytes, range) end) end)
+  Regex.match_captures(regex.pattern, text, -1).filter_map(fn(group) group.first.flatten end)
 end
 
-fn replace(regex: Regex, text: Text, literal: Text) : Result(Text, Text)
-  Regex.replace_raw(regex.pattern, text, literal, 1)
+fn replace(regex: Regex, text: Text, literal: Text) : Result(Text, RegexError)
+  Regex.replace_pattern(regex.pattern, text, literal, 1)
 end
 
-fn replace_all(regex: Regex, text: Text, literal: Text) : Result(Text, Text)
-  Regex.replace_raw(regex.pattern, text, literal, -1)
+fn replace_all(regex: Regex, text: Text, literal: Text) : Result(Text, RegexError)
+  Regex.replace_pattern(regex.pattern, text, literal, -1)
 end
 
 fn split(regex: Regex, text: Text) : List(Text)
-  Regex.split_raw(regex.pattern, text)
+  Regex.split_pattern(regex.pattern, text)
 end
 
 test "Regex reports UTF-8 byte offsets and optional groups"

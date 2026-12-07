@@ -180,7 +180,7 @@ pub(crate) fn chaos_sqlite_fake(args: &[mo_heap::Value], op: HostOpId) -> bool {
     match op {
         HostOpId::SqliteRun
         | HostOpId::SqliteQuery
-        | HostOpId::SqliteExecuteRaw
+        | HostOpId::SqliteExecute
         | HostOpId::SqliteExecBatch => matches!(
             args[0].as_capability().inner.downcast_ref::<DatabaseCap>(),
             Some(db) if db.is_fake()
@@ -1491,20 +1491,18 @@ fn exec_sql(
                 let changes = (conn.total_changes() - total_before) as i64;
                 let last_id = conn.last_insert_rowid();
                 let ok_tag = find_case_tag(types, result_ty, "Ok");
-                let tup_ty = types.get(result_ty).cases[ok_tag as usize].fields[0].ty;
-                #[expect(
-                    clippy::expect_used,
-                    reason = "verified bytecode guarantees tuple layout for execute_raw"
-                )]
+                let exec_ty = types.get(result_ty).cases[ok_tag as usize].fields[0].ty;
                 let layout = types
-                    .find_tuple_layout(tup_ty)
-                    .expect("tuple layout for execute_raw");
-                let tup = heap.construct(
+                    .find_record_layout(exec_ty)
+                    .ok_or(HostError::Internal {
+                        reason: "missing record layout for Sqlite.ExecResult",
+                    })?;
+                let rec = heap.construct(
                     types,
                     layout,
                     vec![Value::Int(changes), Value::Int(last_id)],
                 )?;
-                return make_sqlite_ok(heap, types, result_ty, tup);
+                return make_sqlite_ok(heap, types, result_ty, rec);
             }
             return make_sqlite_ok(heap, types, result_ty, Value::Unit);
         }
@@ -1719,9 +1717,9 @@ pub(crate) fn call_sqlite(
         }
         HostOpId::SqliteRun => exec_sql(heap, types, SqlExecMode::Run, result_ty, args),
         HostOpId::SqliteExecBatch => exec_batch(heap, types, result_ty, args),
-        HostOpId::SqliteExecuteRaw => exec_sql(heap, types, SqlExecMode::Raw, result_ty, args),
+        HostOpId::SqliteExecute => exec_sql(heap, types, SqlExecMode::Raw, result_ty, args),
         HostOpId::SqliteQuery => exec_sql(heap, types, SqlExecMode::Query, result_ty, args),
-        HostOpId::SqliteStatsRaw => {
+        HostOpId::SqliteStats => {
             let db_cap = crate::downcast_cap::<DatabaseCap>(&args[0], "Sqlite.Database capability");
             let DbHandle::Shared { stats, .. } = &db_cap.handle else {
                 return Err(HostError::Bug {
@@ -1735,13 +1733,11 @@ pub(crate) fn call_sqlite(
                 items.push_back(heap.alloc_text(stmt.clone())?);
             }
             let stmts_val = heap.alloc_list(items)?;
-            #[expect(
-                clippy::expect_used,
-                reason = "verified bytecode guarantees tuple layout for Sqlite.stats_raw"
-            )]
             let layout = types
-                .find_tuple_layout(result_ty)
-                .expect("tuple layout for Sqlite.stats_raw");
+                .find_record_layout(result_ty)
+                .ok_or(HostError::Internal {
+                    reason: "missing record layout for Sqlite.QueryStats",
+                })?;
             Ok(heap.construct(
                 types,
                 layout,
@@ -1752,7 +1748,7 @@ pub(crate) fn call_sqlite(
                 ],
             )?)
         }
-        HostOpId::SqliteResetStatsRaw => {
+        HostOpId::SqliteResetStats => {
             let db_cap = crate::downcast_cap::<DatabaseCap>(&args[0], "Sqlite.Database capability");
             let DbHandle::Shared { stats, .. } = &db_cap.handle else {
                 return Err(HostError::Bug {

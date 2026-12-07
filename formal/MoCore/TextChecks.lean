@@ -308,7 +308,7 @@ def fuzzSeeds : List (String × Sexp) :=
    ("entries", primOut (.io (.entries true))),
    ("network", primOut (.io .connect)),
    ("sqlite", primOut (.io .sqliteOpen)),
-   ("command", primOut (.io .commandRunRaw)),
+   ("command", primOut (.io .commandRunExec)),
    ("crypto", primOut (.crypto .sha256)),
    ("secure_random", primOut (.io .secureRandomBytes))]
 

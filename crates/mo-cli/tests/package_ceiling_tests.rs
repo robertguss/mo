@@ -54,7 +54,7 @@ fn bundle_keeps_nested_package_ceilings_and_module_identities() -> Result<(), Bo
         &[
             (
                 "mo.toml",
-                "[dependencies]\nouter = { path = \"./outer\", src = \"src\", allow = [\"Clock\"] }\ninner = { path = \"./outer/inner\" }\nother = { path = \"./other\" }\n",
+                "[dependencies]\nouter = { path = \"./outer\", src = \"src\", allow = [\"Clock\"] }\ninner = { path = \"./outer/inner\", allow = [\"Clock\"] }\nother = { path = \"./other\" }\n",
             ),
             (
                 "lib/main.mo",
@@ -388,5 +388,226 @@ fn the_entry_programs_allow_holds_however_another_package_names_that_folder()
             "{entry}: {stderr}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn omitting_allow_defaults_to_pure_and_rejects_any_capability() -> Result<(), Box<dyn Error>> {
+    let dir = project(
+        "default-deny",
+        &[
+            (
+                "mo.toml",
+                "[package]\nname = \"app\"\n\n[dependencies]\nhelper = { path = \"./helper\" }\n",
+            ),
+            (
+                "main.mo",
+                "module Main\nuse Helper\n\nfn main(console: Console, clock: Clock)\n  console.print(Helper.label(clock))\nend\n",
+            ),
+            (
+                "helper/helper.mo",
+                "module Helper\nexpose label\n\nfn label(clock: Clock) : Text\n  clock.now.to_text\nend\n",
+            ),
+        ],
+    )?;
+    let (status, stderr) = check(&dir)?;
+    assert_eq!(
+        status,
+        Some(1),
+        "omitted allow must default to []: {stderr}"
+    );
+    assert!(
+        stderr.contains("error E1111") && stderr.contains("Clock is not in allow = []"),
+        "{stderr}"
+    );
+
+    fs::write(
+        dir.join("helper/helper.mo"),
+        "module Helper\nexpose label\n\nfn label() : Text\n  \"pure\"\nend\n",
+    )?;
+    fs::write(
+        dir.join("main.mo"),
+        "module Main\nuse Helper\n\nfn main(console: Console)\n  console.print(Helper.label())\nend\n",
+    )?;
+    let (status, stdout, stderr) = run(&dir)?;
+    assert_eq!((status, stdout.as_str()), (Some(0), "pure\n"), "{stderr}");
+    Ok(())
+}
+
+#[test]
+fn transitive_diamond_intersects_ceilings_unless_root_grants() -> Result<(), Box<dyn Error>> {
+    let shared_net = "module Shared\nexpose touch\n\nfn touch(_clock: Clock, _net: Network) : Text\n  \"ok\"\nend\n";
+    let shared_clock =
+        "module Shared\nexpose touch\n\nfn touch(_clock: Clock) : Text\n  \"ok\"\nend\n";
+    let dir = project(
+        "diamond-intersect",
+        &[
+            (
+                "mo.toml",
+                "[package]\nname = \"app\"\n\n[dependencies]\nmid_a = { path = \"./mid_a\", allow = [\"Clock\", \"Network\"] }\nmid_b = { path = \"./mid_b\", allow = [\"Clock\"] }\n",
+            ),
+            (
+                "main.mo",
+                "module Main\nuse MidA\nuse MidB\n\nfn main(console: Console, clock: Clock, net: Network)\n  console.print(\"#{MidA.run(clock, net)}+#{MidB.run(clock, net)}\")\nend\n",
+            ),
+            (
+                "mid_a/mo.toml",
+                "[package]\nname = \"mid_a\"\n\n[dependencies]\nshared = { path = \"../shared\", allow = [\"Clock\", \"Network\"] }\n",
+            ),
+            (
+                "mid_a/mid-a.mo",
+                "module MidA\nexpose run\nuse Shared\n\nfn run(clock: Clock, net: Network) : Text\n  Shared.touch(clock, net)\nend\n",
+            ),
+            (
+                "mid_b/mo.toml",
+                "[package]\nname = \"mid_b\"\n\n[dependencies]\nshared = { path = \"../shared\", allow = [\"Clock\", \"Network\"] }\n",
+            ),
+            (
+                "mid_b/mid-b.mo",
+                "module MidB\nexpose run\nuse Shared\n\nfn run(clock: Clock, _net: Network) : Text\n  Shared.touch(clock, _net)\nend\n",
+            ),
+            ("shared/shared.mo", shared_net),
+        ],
+    )?;
+    let (status, stderr) = check(&dir)?;
+    assert_eq!(status, Some(1), "diamond must intersect ceilings: {stderr}");
+    assert!(
+        stderr.contains("error E1111") && stderr.contains("Network is not in allow = [\"Clock\"]"),
+        "{stderr}"
+    );
+
+    fs::write(dir.join("shared/shared.mo"), shared_clock)?;
+    fs::write(
+        dir.join("mid_a/mid-a.mo"),
+        "module MidA\nexpose run\nuse Shared\n\nfn run(clock: Clock) : Text\n  Shared.touch(clock)\nend\n",
+    )?;
+    fs::write(
+        dir.join("mid_b/mid-b.mo"),
+        "module MidB\nexpose run\nuse Shared\n\nfn run(clock: Clock) : Text\n  Shared.touch(clock)\nend\n",
+    )?;
+    fs::write(
+        dir.join("main.mo"),
+        "module Main\nuse MidA\nuse MidB\n\nfn main(console: Console, clock: Clock)\n  console.print(\"#{MidA.run(clock)}+#{MidB.run(clock)}\")\nend\n",
+    )?;
+    let (status, stdout, stderr) = run(&dir)?;
+    assert_eq!((status, stdout.as_str()), (Some(0), "ok+ok\n"), "{stderr}");
+    Ok(())
+}
+
+#[test]
+fn compiled_bytecode_records_and_enforces_module_capability_mask() -> Result<(), Box<dyn Error>> {
+    let dir = project(
+        "bc-cap-mask",
+        &[
+            (
+                "mo.toml",
+                "[package]\nname = \"app\"\n\n[dependencies]\nhelper = { path = \"./helper\", allow = [\"Clock\"] }\n",
+            ),
+            (
+                "main.mo",
+                "module Main\nuse Helper\n\nfn main(console: Console, clock: Clock)\n  console.print(Helper.stamp(clock))\nend\n",
+            ),
+            (
+                "helper/helper.mo",
+                "module Helper\nexpose stamp\n\nfn stamp(clock: Clock) : Text\n  clock.now.to_text\nend\n",
+            ),
+        ],
+    )?;
+    let bc_path = dir.join("app.bc");
+    let out = Command::new(env!("CARGO_BIN_EXE_mo"))
+        .args(["emit", "main.mo", "-o"])
+        .arg(&bc_path)
+        .current_dir(&dir)
+        .output()?;
+    assert!(
+        out.status.success(),
+        "mo emit failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let raw = fs::read(&bc_path)?;
+    let mut loaded = mo_bytecode::load(&raw)?;
+    let helper_idx = loaded
+        .modules
+        .iter()
+        .position(|m| loaded.string(m.name).ends_with("Helper"))
+        .ok_or("missing Helper module in bytecode")?;
+    assert_eq!(
+        loaded.modules[helper_idx].capability_mask,
+        mo_bytecode::Capability::allow_list_to_mask(&["Clock"])
+    );
+    loaded.modules[helper_idx].capability_mask = 0;
+    let write_err = mo_bytecode::write(&loaded).expect_err("write must verify capability mask");
+    assert_eq!(write_err.reason, "module capability ceiling exceeded");
+    let tampered = mo_bytecode::encode(&loaded)?;
+    let load_err = mo_bytecode::load(&tampered).expect_err("load must reject tampered mask");
+    assert_eq!(load_err.reason, "module capability ceiling exceeded");
+    Ok(())
+}
+
+#[test]
+fn generic_dependency_cannot_escape_ceiling_and_pure_dep_may_declare_actor()
+-> Result<(), Box<dyn Error>> {
+    let dir = project(
+        "generic_and_actor",
+        &[
+            (
+                "relay/mo.toml",
+                "[package]\nname = \"relay\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "relay/relay.mo",
+                "module Relay\nexpose pass_through\n\nfn pass_through[T](x: T, f: fn(T) : Text) : Text\n  f(x)\nend\n",
+            ),
+            (
+                "mo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nrelay = { path = \"./relay\" }\n",
+            ),
+            (
+                "main.mo",
+                "module Main\nuse Relay\n\nfn main(net: Network, console: Console)\n  console.print(Relay.pass_through(net, fn(_n) \"ok\" end))\nend\n",
+            ),
+        ],
+    )?;
+    let (code, stderr) = check(&dir)?;
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(code, Some(1), "generic capability bypass must fail");
+    assert!(
+        stderr.contains("E1111") && stderr.contains("Network is not in allow = []"),
+        "{stderr}"
+    );
+
+    let dir2 = project(
+        "pure_dep_actor",
+        &[
+            (
+                "counter/mo.toml",
+                "[package]\nname = \"counter\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "counter/counter.mo",
+                "module Counter\nexpose Counter, inc, check_handle\n\ndurable actor Counter\n  state Int = 0\n  calls inc\nend\n\nfn inc(s: Int, _now: Time) : (Int, Int)\n  (s + 1, s + 1)\nend\n\nfn check_handle(c: Counter) : Counter\n  c\nend\n",
+            ),
+            (
+                "mo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ncounter = { path = \"./counter\" }\n",
+            ),
+            (
+                "main.mo",
+                "module Main\nuse Counter\n\nfn main(c: Counter, console: Console)\n  _ = Counter.check_handle(c)\n  console.print(\"ok\")\nend\n",
+            ),
+        ],
+    )?;
+    let bc_path = dir2.join("app.bc");
+    let emit_out = Command::new(env!("CARGO_BIN_EXE_mo"))
+        .args(["emit", "main.mo", "-o"])
+        .arg(&bc_path)
+        .current_dir(&dir2)
+        .output()?;
+    let _ = fs::remove_dir_all(&dir2);
+    assert!(
+        emit_out.status.success(),
+        "pure dependency with actor must emit cleanly: {}",
+        String::from_utf8_lossy(&emit_out.stderr)
+    );
     Ok(())
 }

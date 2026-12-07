@@ -7,6 +7,21 @@ enum NdjsonError
   Decode(line: Int, error: Json.JsonDecodeError)
 end
 
+fn round_trip_stream(nums: List(Int), labels: List(Text)) : List(Json)
+  promise "any NDJSON value stream encodes and parses back identically"
+    parse(encode(result)) == Ok(result)
+  end
+
+  var values: List(Json) = []
+  for n in nums
+    values = values.append(Json.int(n))
+  end
+  for s in labels
+    values = values.append(Json.String(s))
+  end
+  values
+end
+
 fn parse(text: Text) : Result(List(Json), NdjsonError)
   var out = []
   var line = 0
@@ -46,6 +61,14 @@ end
 
 struct Record
   id: Int
+end
+
+fn encode_text_lines(items: List(Text)) : Text
+  promise "decode_as recovers every Text list encoded by encode_from"
+    decode_as[Text](result) == Ok(items)
+  end
+
+  encode_from(items)
 end
 
 test "each JSON error retains its 1-based input line"

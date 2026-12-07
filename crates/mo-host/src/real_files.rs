@@ -1439,8 +1439,8 @@ pub(crate) fn call_real_folder(
         HostOpId::FilesWriteText => PathMode::Write,
         HostOpId::FilesAppendText => PathMode::Append,
         HostOpId::FilesRemove
-        | HostOpId::FilesStatRaw
-        | HostOpId::ReadfilesStatRaw
+        | HostOpId::FilesStat
+        | HostOpId::ReadfilesStat
         | HostOpId::FilesRemoveFolder
         | HostOpId::FilesRemoveAll => PathMode::Remove,
         HostOpId::FilesMakeFolder => PathMode::MakeFolder,
@@ -1517,7 +1517,7 @@ pub(crate) fn call_real_folder(
             }
         }
         PathMode::Remove => {
-            if matches!(op, HostOpId::FilesStatRaw | HostOpId::ReadfilesStatRaw) {
+            if matches!(op, HostOpId::FilesStat | HostOpId::ReadfilesStat) {
                 return match stat_fields(&resolved.stat) {
                     Ok((kind, size, mtime)) => make_stat(heap, types, result_ty, kind, size, mtime),
                     Err(problem) => make_file_error(heap, types, result_ty, &args[1], problem),

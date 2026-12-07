@@ -264,14 +264,12 @@ pub(crate) fn make_stat(
     mtime: i64,
 ) -> Result<Value, HostError> {
     let ok = find_case_tag(types, result_ty, "Ok");
-    let tuple_ty = types.get(result_ty).cases[ok as usize].fields[0].ty;
-    #[expect(
-        clippy::expect_used,
-        reason = "verified bytecode supplies the file stat tuple layout"
-    )]
+    let stat_ty = types.get(result_ty).cases[ok as usize].fields[0].ty;
     let layout = types
-        .find_tuple_layout(tuple_ty)
-        .expect("file stat tuple layout");
+        .find_record_layout(stat_ty)
+        .ok_or(HostError::Internal {
+            reason: "missing record layout for Files.FileStat",
+        })?;
     let kind = heap.alloc_text(kind.into())?;
     let stat = heap.construct(
         types,

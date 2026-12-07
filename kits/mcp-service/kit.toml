@@ -1,0 +1,6 @@
+[kit]
+name = "mcp-service"
+summary = "Durable actor MCP server with bearer authentication and HTTP/Web transport"
+requires = []
+capabilities = ["HttpServer", "Processes", "Env", "Console"]
+files = ["main.mo"]

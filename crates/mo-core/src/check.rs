@@ -8,6 +8,7 @@ use mo_def::core_ops::{
     CoreUnicodeOp,
 };
 use mo_def::limits::{MO_LIMIT_CORE_CHECK_SCRATCH_SIZE, MO_LIMIT_CORE_DEPTH, MO_LIMIT_CORE_NODES};
+use mo_def::stdlib_types::{StdlibFieldType, StdlibTypeId};
 
 use crate::ir::{
     Cap, CoreArena, Expr, ExprId, FnKind, IoOp, ListOp, Lit, MapOp, Metadata, Param, Prim, Program,
@@ -63,6 +64,7 @@ enum TyTag {
     HttpServerError,
     HttpWsMessage,
     SqliteError,
+    Stdlib(StdlibTypeId),
 }
 
 impl TyTag {
@@ -111,6 +113,7 @@ impl TyTag {
             Self::HttpServerError => "HttpServer.ServerError",
             Self::HttpWsMessage => "HttpServer.WsMessage",
             Self::SqliteError => "SqliteError",
+            Self::Stdlib(id) => id.spec().full_name,
         }
     }
 }
@@ -369,6 +372,36 @@ impl<'a> Checker<'a> {
         self.intern(TyTag::Cap, Vec::new(), "", cap)
     }
 
+    fn stdlib_field_ty(&mut self, ft: StdlibFieldType) -> InternTyId {
+        match ft {
+            StdlibFieldType::Bool => self.scalar(TyTag::Bool),
+            StdlibFieldType::Int => self.scalar(TyTag::Int),
+            StdlibFieldType::Char => self.scalar(TyTag::Char),
+            StdlibFieldType::Text => self.scalar(TyTag::Text),
+            StdlibFieldType::Bytes => self.scalar(TyTag::Bytes),
+            StdlibFieldType::Time => self.scalar(TyTag::Time),
+            StdlibFieldType::NetworkError => self.scalar(TyTag::NetworkError),
+            StdlibFieldType::OptionInt => {
+                let s_int = self.scalar(TyTag::Int);
+                self.unary(TyTag::Option, s_int)
+            }
+            StdlibFieldType::ListText => {
+                let s_text = self.scalar(TyTag::Text);
+                self.unary(TyTag::List, s_text)
+            }
+            StdlibFieldType::ListTextPair => {
+                let s_text = self.scalar(TyTag::Text);
+                let pair = self.intern(TyTag::Tuple, vec![s_text, s_text], "", Cap::Console);
+                self.unary(TyTag::List, pair)
+            }
+            StdlibFieldType::Stdlib(id) => self.scalar(TyTag::Stdlib(id)),
+            StdlibFieldType::ListStdlib(id) => {
+                let elem = self.scalar(TyTag::Stdlib(id));
+                self.unary(TyTag::List, elem)
+            }
+        }
+    }
+
     fn annotation(&mut self, root_ty: TyId) -> Option<InternTyId> {
         enum Task {
             Enter(TyId, usize),
@@ -575,6 +608,11 @@ impl<'a> Checker<'a> {
                         }
                         Ty::HttpWsMessage => {
                             let id = self.scalar(TyTag::HttpWsMessage);
+                            self.annotation_cache[ty_id.0 as usize] = Some(id);
+                            results.push(id);
+                        }
+                        Ty::Stdlib(sid) => {
+                            let id = self.scalar(TyTag::Stdlib(*sid));
                             self.annotation_cache[ty_id.0 as usize] = Some(id);
                             results.push(id);
                         }
@@ -1192,117 +1230,96 @@ impl<'a> Checker<'a> {
                 | CoreUnicodeOp::Uppercase => self.sig1(s_text, s_text),
                 CoreUnicodeOp::Letter | CoreUnicodeOp::Digit => self.sig1(s_bool, s_char),
             },
-            Prim::Crypto(op) => match op {
-                CoreCryptoOp::Sha512 => self.sig1(s_bytes, s_bytes),
-                CoreCryptoOp::HmacSha512 => self.sig2(s_bytes, s_bytes, s_bytes),
-                CoreCryptoOp::Blake3 => self.sig1(s_bytes, s_bytes),
-                CoreCryptoOp::Ed25519PublicKeyRaw => {
-                    let t0 = self.unary(TyTag::Option, s_bytes);
-                    self.sig1(t0, s_bytes)
+            Prim::Crypto(op) => {
+                let s_cerr = self.scalar(TyTag::Stdlib(StdlibTypeId::CryptoError));
+                match op {
+                    CoreCryptoOp::Sha512 => self.sig1(s_bytes, s_bytes),
+                    CoreCryptoOp::HmacSha512 => self.sig2(s_bytes, s_bytes, s_bytes),
+                    CoreCryptoOp::Blake3 => self.sig1(s_bytes, s_bytes),
+                    CoreCryptoOp::Ed25519PublicKey | CoreCryptoOp::P256PublicKey => {
+                        let res = self.binary(TyTag::Result, s_bytes, s_cerr);
+                        self.sig1(res, s_bytes)
+                    }
+                    CoreCryptoOp::Ed25519Sign | CoreCryptoOp::P256Sign => {
+                        let res = self.binary(TyTag::Result, s_bytes, s_cerr);
+                        self.sig2(res, s_bytes, s_bytes)
+                    }
+                    CoreCryptoOp::Sha256 => self.sig1(s_bytes, s_bytes),
+                    CoreCryptoOp::HmacSha256 => self.sig2(s_bytes, s_bytes, s_bytes),
+                    CoreCryptoOp::ConstantTimeEq => self.sig2(s_bool, s_bytes, s_bytes),
+                    CoreCryptoOp::Seal | CoreCryptoOp::Open => {
+                        let res = self.binary(TyTag::Result, s_bytes, s_cerr);
+                        self.sig4(res, s_bytes, s_bytes, s_bytes, s_bytes)
+                    }
+                    CoreCryptoOp::HashPassword => {
+                        let res = self.binary(TyTag::Result, s_text, s_cerr);
+                        self.sig2(res, s_text, s_bytes)
+                    }
+                    CoreCryptoOp::VerifyPassword => self.sig2(s_bool, s_text, s_text),
+                    CoreCryptoOp::HmacSha1 => self.sig2(s_bytes, s_bytes, s_bytes),
+                    CoreCryptoOp::VerifySignature => {
+                        let s_alg = self.scalar(TyTag::Stdlib(StdlibTypeId::SignatureAlg));
+                        let res = self.binary(TyTag::Result, s_bool, s_cerr);
+                        self.sig4(res, s_alg, s_bytes, s_bytes, s_bytes)
+                    }
                 }
-                CoreCryptoOp::Ed25519SignRaw => {
-                    let t0 = self.unary(TyTag::Option, s_bytes);
-                    self.sig2(t0, s_bytes, s_bytes)
+            }
+            Prim::Regex(op) => {
+                let s_rerr = self.scalar(TyTag::Stdlib(StdlibTypeId::RegexError));
+                match op {
+                    CoreRegexOp::ValidatePattern => {
+                        let s_unit = self.scalar(TyTag::Unit);
+                        let res = self.binary(TyTag::Result, s_unit, s_rerr);
+                        self.sig1(res, s_text)
+                    }
+                    CoreRegexOp::MatchCaptures => {
+                        let s_match = self.scalar(TyTag::Stdlib(StdlibTypeId::RegexMatch));
+                        let t1 = self.unary(TyTag::Option, s_match);
+                        let t2 = self.unary(TyTag::List, t1);
+                        let t3 = self.unary(TyTag::List, t2);
+                        self.sig3(t3, s_text, s_text, s_int)
+                    }
+                    CoreRegexOp::ReplacePattern => {
+                        let t0 = self.binary(TyTag::Result, s_text, s_rerr);
+                        self.sig4(t0, s_text, s_text, s_text, s_int)
+                    }
+                    CoreRegexOp::SplitPattern => {
+                        let t0 = self.unary(TyTag::List, s_text);
+                        self.sig2(t0, s_text, s_text)
+                    }
                 }
-                CoreCryptoOp::P256PublicKeyRaw => {
-                    let t0 = self.unary(TyTag::Option, s_bytes);
-                    self.sig1(t0, s_bytes)
+            }
+            Prim::Compress(op) => {
+                let s_cerr = self.scalar(TyTag::Stdlib(StdlibTypeId::CompressError));
+                let res = self.binary(TyTag::Result, s_bytes, s_cerr);
+                match op {
+                    CoreCompressOp::Gzip
+                    | CoreCompressOp::Deflate
+                    | CoreCompressOp::ZstdCompress => self.sig1(res, s_bytes),
+                    CoreCompressOp::Gunzip
+                    | CoreCompressOp::Inflate
+                    | CoreCompressOp::ZstdDecompress => self.sig2(res, s_bytes, s_int),
                 }
-                CoreCryptoOp::P256SignRaw => {
-                    let t0 = self.unary(TyTag::Option, s_bytes);
-                    self.sig2(t0, s_bytes, s_bytes)
-                }
-                CoreCryptoOp::Sha256 => self.sig1(s_bytes, s_bytes),
-                CoreCryptoOp::HmacSha256 => self.sig2(s_bytes, s_bytes, s_bytes),
-                CoreCryptoOp::ConstantTimeEq => self.sig2(s_bool, s_bytes, s_bytes),
-                CoreCryptoOp::SealRaw | CoreCryptoOp::OpenRaw => {
-                    let res = self.binary(TyTag::Result, s_bytes, s_text);
-                    self.sig4(res, s_bytes, s_bytes, s_bytes, s_bytes)
-                }
-                CoreCryptoOp::HashPasswordRaw => {
-                    let res = self.binary(TyTag::Result, s_text, s_text);
-                    self.sig2(res, s_text, s_bytes)
-                }
-                CoreCryptoOp::VerifyPassword => self.sig2(s_bool, s_text, s_text),
-                CoreCryptoOp::HmacSha1 => self.sig2(s_bytes, s_bytes, s_bytes),
-                CoreCryptoOp::VerifySignatureRaw => {
-                    let res = self.binary(TyTag::Result, s_bool, s_text);
-                    self.sig4(res, s_text, s_bytes, s_bytes, s_bytes)
-                }
-            },
-            Prim::Regex(op) => match op {
-                CoreRegexOp::ValidateRaw => {
-                    let t0 = self.unary(TyTag::Option, s_text);
-                    self.sig1(t0, s_text)
-                }
-                CoreRegexOp::CapturesRaw => {
-                    let t0 = self.binary(TyTag::Tuple, s_int, s_int);
-                    let t1 = self.unary(TyTag::Option, t0);
-                    let t2 = self.unary(TyTag::List, t1);
-                    let t3 = self.unary(TyTag::List, t2);
-                    self.sig3(t3, s_text, s_text, s_int)
-                }
-                CoreRegexOp::ReplaceRaw => {
-                    let t0 = self.binary(TyTag::Result, s_text, s_text);
-                    self.sig4(t0, s_text, s_text, s_text, s_int)
-                }
-                CoreRegexOp::SplitRaw => {
-                    let t0 = self.unary(TyTag::List, s_text);
-                    self.sig2(t0, s_text, s_text)
-                }
-            },
-            Prim::Compress(op) => match op {
-                CoreCompressOp::GzipRaw => {
-                    let t0 = self.binary(TyTag::Result, s_bytes, s_text);
-                    self.sig1(t0, s_bytes)
-                }
-                CoreCompressOp::GunzipRaw => {
-                    let t0 = self.binary(TyTag::Result, s_bytes, s_text);
-                    self.sig2(t0, s_bytes, s_int)
-                }
-                CoreCompressOp::DeflateRaw => {
-                    let t0 = self.binary(TyTag::Result, s_bytes, s_text);
-                    self.sig1(t0, s_bytes)
-                }
-                CoreCompressOp::InflateRaw => {
-                    let t0 = self.binary(TyTag::Result, s_bytes, s_text);
-                    self.sig2(t0, s_bytes, s_int)
-                }
-                CoreCompressOp::ZstdCompressRaw => {
-                    let t0 = self.binary(TyTag::Result, s_bytes, s_text);
-                    self.sig1(t0, s_bytes)
-                }
-                CoreCompressOp::ZstdDecompressRaw => {
-                    let t0 = self.binary(TyTag::Result, s_bytes, s_text);
-                    self.sig2(t0, s_bytes, s_int)
-                }
-            },
+            }
             Prim::Tz(op) => match op {
-                CoreTzOp::OffsetRaw => {
-                    let t0 =
-                        self.intern(TyTag::Tuple, vec![s_int, s_bool, s_text], "", Cap::Console);
-                    let t1 = self.unary(TyTag::Option, t0);
+                CoreTzOp::AtZone => {
+                    let s_zt = self.scalar(TyTag::Stdlib(StdlibTypeId::TzZonedTime));
+                    let t1 = self.unary(TyTag::Option, s_zt);
                     self.sig2(t1, s_text, s_time)
                 }
-                CoreTzOp::ResolveLocalRaw => {
-                    let t0 = self.intern(TyTag::Tuple, vec![s_int, s_int, s_int], "", Cap::Console);
-                    let t1 = self.unary(TyTag::Option, t0);
+                CoreTzOp::ResolveLocalZone => {
+                    let s_lr = self.scalar(TyTag::Stdlib(StdlibTypeId::TzLocalResolution));
+                    let t1 = self.unary(TyTag::Option, s_lr);
                     self.sig2(t1, s_text, s_time)
                 }
             },
             Prim::Json(op) => match op {
-                CoreJsonOp::QuoteRaw => self.sig1(s_text, s_text),
-                CoreJsonOp::ParseRaw => {
-                    let li = self.unary(TyTag::List, s_int);
-                    let lt = self.unary(TyTag::List, s_text);
-                    let ok_ty = self.binary(TyTag::Tuple, li, lt);
-                    let err_ty = self.intern(
-                        TyTag::Tuple,
-                        vec![s_int, s_int, s_int, s_text],
-                        "",
-                        Cap::Console,
-                    );
-                    let res = self.binary(TyTag::Result, ok_ty, err_ty);
+                CoreJsonOp::EscapeText => self.sig1(s_text, s_text),
+                CoreJsonOp::Tokenize => {
+                    let s_tok = self.scalar(TyTag::Stdlib(StdlibTypeId::JsonToken));
+                    let s_jerr = self.scalar(TyTag::Stdlib(StdlibTypeId::JsonError));
+                    let lt = self.unary(TyTag::List, s_tok);
+                    let res = self.binary(TyTag::Result, lt, s_jerr);
                     self.sig1(res, s_text)
                 }
             },
@@ -1954,72 +1971,55 @@ impl<'a> Checker<'a> {
                     let result_3 = self.binary(TyTag::Result, connection, s_nerr);
                     self.sig4(result_3, network, files, s_text, s_dur)
                 }
-                CoreIoNullaryOp::ConnectionWebsocketKeyRaw => {
+                CoreIoNullaryOp::ConnectionWsHandshakeKey => {
                     let connection = self.cap_ty(Cap::Connection);
-                    let tuple_1 = self.binary(TyTag::Tuple, s_text, s_text);
-                    self.sig1(tuple_1, connection)
+                    let key_ty = self.scalar(TyTag::Stdlib(StdlibTypeId::ConnectionWsKey));
+                    self.sig1(key_ty, connection)
                 }
-                CoreIoNullaryOp::ConnectionWebsocketFrameRaw => {
+                CoreIoNullaryOp::ConnectionWsEncodeFrame => {
                     let connection = self.cap_ty(Cap::Connection);
-                    let option_1 = self.unary(TyTag::Option, s_bytes);
-                    self.sig3(option_1, connection, s_int, s_bytes)
+                    let frame_ty = self.scalar(TyTag::Stdlib(StdlibTypeId::ConnectionWsFrame));
+                    let err_ty = self.scalar(TyTag::Stdlib(StdlibTypeId::ConnectionWsError));
+                    let res_ty = self.binary(TyTag::Result, s_bytes, err_ty);
+                    self.sig2(res_ty, connection, frame_ty)
                 }
-                CoreIoNullaryOp::ConnectionWebsocketStepRaw => {
+                CoreIoNullaryOp::ConnectionWsDecodeFrame => {
                     let connection = self.cap_ty(Cap::Connection);
-                    let tuple_1 = self.binary(TyTag::Tuple, s_int, s_bytes);
-                    let option_2 = self.unary(TyTag::Option, tuple_1);
-                    self.sig2(option_2, connection, s_bytes)
+                    let frame_ty = self.scalar(TyTag::Stdlib(StdlibTypeId::ConnectionWsFrame));
+                    let opt_ty = self.unary(TyTag::Option, frame_ty);
+                    self.sig2(opt_ty, connection, s_bytes)
                 }
                 CoreIoNullaryOp::CommandWithEnv => {
                     let command = self.cap_ty(Cap::Command);
                     let map_1 = self.binary(TyTag::Map, s_text, s_text);
-                    let result_2 = self.binary(TyTag::Result, command, s_text);
+                    let cerr = self.scalar(TyTag::Stdlib(StdlibTypeId::CommandError));
+                    let result_2 = self.binary(TyTag::Result, command, cerr);
                     self.sig2(result_2, command, map_1)
                 }
-                CoreIoNullaryOp::CommandAllowWorkspacePathsRaw => {
+                CoreIoNullaryOp::CommandAllowWorkspacePaths => {
                     let command = self.cap_ty(Cap::Command);
                     let list_1 = self.unary(TyTag::List, s_text);
-                    let result_2 = self.binary(TyTag::Result, command, s_text);
+                    let cerr = self.scalar(TyTag::Stdlib(StdlibTypeId::CommandError));
+                    let result_2 = self.binary(TyTag::Result, command, cerr);
                     self.sig2(result_2, command, list_1)
                 }
-                CoreIoNullaryOp::CommandAllowReadPathRaw => {
+                CoreIoNullaryOp::CommandAllowReadPath => {
                     let command = self.cap_ty(Cap::Command);
                     let read_files = self.cap_ty(Cap::ReadFiles);
-                    let result_2 = self.binary(TyTag::Result, command, s_text);
+                    let cerr = self.scalar(TyTag::Stdlib(StdlibTypeId::CommandError));
+                    let result_2 = self.binary(TyTag::Result, command, cerr);
                     self.sig3(result_2, command, read_files, s_text)
                 }
-                CoreIoNullaryOp::CommandRunStdinRaw => {
-                    let command = self.cap_ty(Cap::Command);
-                    let list_1 = self.unary(TyTag::List, s_text);
-                    let tuple_2 = self.intern(
-                        TyTag::Tuple,
-                        vec![s_int, s_bytes, s_bytes],
-                        "",
-                        Cap::Console,
-                    );
-                    let result_3 = self.binary(TyTag::Result, tuple_2, s_text);
-                    Signature {
-                        ret: result_3,
-                        args: SigArgs::Selected(vec![command, s_text, list_1, s_bytes, s_dur]),
-                        count: 5,
-                        spec: false,
-                    }
-                }
-                CoreIoNullaryOp::CommandSpawnStdinRaw => {
-                    let command = self.cap_ty(Cap::Command);
-                    let list_1 = self.unary(TyTag::List, s_text);
+                CoreIoNullaryOp::CommandProcessWriteStdin => {
                     let process = self.cap_ty(Cap::Process);
-                    let result_3 = self.binary(TyTag::Result, process, s_text);
-                    self.sig4(result_3, command, s_text, list_1, s_bytes)
-                }
-                CoreIoNullaryOp::CommandProcessWriteStdinRaw => {
-                    let process = self.cap_ty(Cap::Process);
-                    let result_1 = self.binary(TyTag::Result, s_int, s_text);
+                    let cerr = self.scalar(TyTag::Stdlib(StdlibTypeId::CommandError));
+                    let result_1 = self.binary(TyTag::Result, s_int, cerr);
                     self.sig3(result_1, process, s_bytes, s_dur)
                 }
-                CoreIoNullaryOp::CommandProcessCloseStdinRaw => {
+                CoreIoNullaryOp::CommandProcessCloseStdin => {
                     let process = self.cap_ty(Cap::Process);
-                    let result_1 = self.binary(TyTag::Result, s_unit, s_text);
+                    let cerr = self.scalar(TyTag::Stdlib(StdlibTypeId::CommandError));
+                    let result_1 = self.binary(TyTag::Result, s_unit, cerr);
                     self.sig1(result_1, process)
                 }
                 CoreIoNullaryOp::ClockMonotonic => {
@@ -2032,10 +2032,9 @@ impl<'a> Checker<'a> {
                     let entries = self.binary(TyTag::Map, s_text, s_bytes);
                     self.sig1(files, entries)
                 }
-                CoreIoNullaryOp::FilesStatRaw | CoreIoNullaryOp::ReadfilesStatRaw => {
-                    let folder = files_cap(self, nop == CoreIoNullaryOp::ReadfilesStatRaw);
-                    let stat =
-                        self.intern(TyTag::Tuple, vec![s_text, s_int, s_time], "", Cap::Console);
+                CoreIoNullaryOp::FilesStat | CoreIoNullaryOp::ReadfilesStat => {
+                    let folder = files_cap(self, nop == CoreIoNullaryOp::ReadfilesStat);
+                    let stat = self.scalar(TyTag::Stdlib(StdlibTypeId::FilesFileStat));
                     let result = self.binary(TyTag::Result, stat, s_ferr);
                     self.sig2(result, folder, s_text)
                 }
@@ -2118,34 +2117,15 @@ impl<'a> Checker<'a> {
                 CoreIoNullaryOp::NetworkFakeScripted => {
                     spec = true;
                     let net = self.cap_ty(Cap::Network);
-                    let reply_tup = self.intern(
-                        TyTag::Tuple,
-                        vec![s_int, s_int, s_bytes, s_nerr],
-                        "",
-                        Cap::Console,
-                    );
-                    let reply_list = self.unary(TyTag::List, reply_tup);
-                    let script_tup = self.intern(
-                        TyTag::Tuple,
-                        vec![s_text, s_text, reply_list],
-                        "",
-                        Cap::Console,
-                    );
-                    let scripts_list = self.unary(TyTag::List, script_tup);
+                    let exch = self.scalar(TyTag::Stdlib(StdlibTypeId::NetworkScriptedExchange));
+                    let scripts_list = self.unary(TyTag::List, exch);
                     self.sig1(net, scripts_list)
                 }
                 CoreIoNullaryOp::NetworkRecordedCalls => {
                     spec = true;
                     let net = self.cap_ty(Cap::Network);
-                    let hdr_pair = self.binary(TyTag::Tuple, s_text, s_text);
-                    let hdr_list = self.unary(TyTag::List, hdr_pair);
-                    let rec_tup = self.intern(
-                        TyTag::Tuple,
-                        vec![s_text, s_text, hdr_list, s_bytes],
-                        "",
-                        Cap::Console,
-                    );
-                    let rec_list = self.unary(TyTag::List, rec_tup);
+                    let rec = self.scalar(TyTag::Stdlib(StdlibTypeId::NetworkRecordedCall));
+                    let rec_list = self.unary(TyTag::List, rec);
                     self.sig1(rec_list, net)
                 }
                 CoreIoNullaryOp::AllowHosts => {
@@ -2181,11 +2161,11 @@ impl<'a> Checker<'a> {
                     let res = self.binary(TyTag::Result, s_srows, s_serr);
                     self.sig3(res, db, s_text, lv)
                 }
-                CoreIoNullaryOp::SqliteExecuteRaw => {
+                CoreIoNullaryOp::SqliteExecute => {
                     let db = self.cap_ty(Cap::Database);
                     let lv = self.unary(TyTag::List, s_sval);
-                    let tup = self.binary(TyTag::Tuple, s_int, s_int);
-                    let res = self.binary(TyTag::Result, tup, s_serr);
+                    let exec_res = self.scalar(TyTag::Stdlib(StdlibTypeId::SqliteExecResult));
+                    let res = self.binary(TyTag::Result, exec_res, s_serr);
                     self.sig3(res, db, s_text, lv)
                 }
                 CoreIoNullaryOp::SqliteExecBatch => {
@@ -2193,27 +2173,28 @@ impl<'a> Checker<'a> {
                     let res = self.binary(TyTag::Result, s_unit, s_serr);
                     self.sig2(res, db, s_text)
                 }
-                CoreIoNullaryOp::SqliteStatsRaw => {
+                CoreIoNullaryOp::SqliteStats => {
                     let db = self.cap_ty(Cap::Database);
-                    let lt = self.unary(TyTag::List, s_text);
-                    let tup = self.intern(TyTag::Tuple, vec![s_int, s_int, lt], "", Cap::Console);
-                    self.sig1(tup, db)
+                    let stats = self.scalar(TyTag::Stdlib(StdlibTypeId::SqliteQueryStats));
+                    self.sig1(stats, db)
                 }
-                CoreIoNullaryOp::SqliteResetStatsRaw => {
+                CoreIoNullaryOp::SqliteResetStats => {
                     let db = self.cap_ty(Cap::Database);
                     self.sig1(s_unit, db)
                 }
-                CoreIoNullaryOp::CommandRunRaw => {
+                CoreIoNullaryOp::CommandRunExec => {
                     let cmd = self.cap_ty(Cap::Command);
                     let lt = self.unary(TyTag::List, s_text);
-                    let tup = self.intern(
-                        TyTag::Tuple,
-                        vec![s_int, s_bytes, s_bytes],
-                        "",
-                        Cap::Console,
-                    );
-                    let res = self.binary(TyTag::Result, tup, s_text);
-                    self.sig4(res, cmd, s_text, lt, s_dur)
+                    let opt_bytes = self.unary(TyTag::Option, s_bytes);
+                    let out = self.scalar(TyTag::Stdlib(StdlibTypeId::CommandOutput));
+                    let cerr = self.scalar(TyTag::Stdlib(StdlibTypeId::CommandError));
+                    let res = self.binary(TyTag::Result, out, cerr);
+                    Signature {
+                        ret: res,
+                        args: SigArgs::Selected(vec![cmd, s_text, lt, opt_bytes, s_dur]),
+                        count: 5,
+                        spec: false,
+                    }
                 }
                 CoreIoNullaryOp::CommandWithin => {
                     let cmd = self.cap_ty(Cap::Command);
@@ -2235,12 +2216,14 @@ impl<'a> Checker<'a> {
                     let net = self.cap_ty(Cap::Network);
                     self.sig2(cmd, cmd, net)
                 }
-                CoreIoNullaryOp::CommandSpawnRaw => {
+                CoreIoNullaryOp::CommandSpawnExec => {
                     let cmd = self.cap_ty(Cap::Command);
                     let proc = self.cap_ty(Cap::Process);
                     let lt = self.unary(TyTag::List, s_text);
-                    let res = self.binary(TyTag::Result, proc, s_text);
-                    self.sig3(res, cmd, s_text, lt)
+                    let opt_bytes = self.unary(TyTag::Option, s_bytes);
+                    let cerr = self.scalar(TyTag::Stdlib(StdlibTypeId::CommandError));
+                    let res = self.binary(TyTag::Result, proc, cerr);
+                    self.sig4(res, cmd, s_text, lt, opt_bytes)
                 }
                 CoreIoNullaryOp::CommandProcessPid => {
                     let proc = self.cap_ty(Cap::Process);
@@ -2250,31 +2233,24 @@ impl<'a> Checker<'a> {
                     let proc = self.cap_ty(Cap::Process);
                     self.sig1(s_bool, proc)
                 }
-                CoreIoNullaryOp::CommandProcessKillRaw => {
+                CoreIoNullaryOp::CommandProcessKill => {
                     let proc = self.cap_ty(Cap::Process);
-                    let res = self.binary(TyTag::Result, s_unit, s_text);
+                    let cerr = self.scalar(TyTag::Stdlib(StdlibTypeId::CommandError));
+                    let res = self.binary(TyTag::Result, s_unit, cerr);
                     self.sig1(res, proc)
                 }
-                CoreIoNullaryOp::CommandProcessWaitRaw => {
+                CoreIoNullaryOp::CommandProcessWait => {
                     let proc = self.cap_ty(Cap::Process);
-                    let tup = self.intern(
-                        TyTag::Tuple,
-                        vec![s_int, s_bytes, s_bytes],
-                        "",
-                        Cap::Console,
-                    );
-                    let res = self.binary(TyTag::Result, tup, s_text);
+                    let out = self.scalar(TyTag::Stdlib(StdlibTypeId::CommandOutput));
+                    let cerr = self.scalar(TyTag::Stdlib(StdlibTypeId::CommandError));
+                    let res = self.binary(TyTag::Result, out, cerr);
                     self.sig2(res, proc, s_dur)
                 }
-                CoreIoNullaryOp::CommandProcessPollRaw => {
+                CoreIoNullaryOp::CommandProcessPoll => {
                     let proc = self.cap_ty(Cap::Process);
-                    let tup = self.intern(
-                        TyTag::Tuple,
-                        vec![s_bytes, s_bytes, s_bool, s_int],
-                        "",
-                        Cap::Console,
-                    );
-                    let res = self.binary(TyTag::Result, tup, s_text);
+                    let chunk = self.scalar(TyTag::Stdlib(StdlibTypeId::CommandChunk));
+                    let cerr = self.scalar(TyTag::Stdlib(StdlibTypeId::CommandError));
+                    let res = self.binary(TyTag::Result, chunk, cerr);
                     self.sig2(res, proc, s_int)
                 }
                 CoreIoNullaryOp::SecureRandomBytes => {
@@ -2668,6 +2644,21 @@ impl<'a> Checker<'a> {
                         fields: vec![s_int, s_text],
                     },
                 ])
+            }
+            TyTag::Stdlib(id) => {
+                let spec = id.spec();
+                let mut ctors = Vec::with_capacity(spec.cases.len());
+                for case in spec.cases {
+                    let mut fields = Vec::with_capacity(case.fields.len());
+                    for f in case.fields {
+                        fields.push(self.stdlib_field_ty(f.ty));
+                    }
+                    ctors.push(CtorInfo {
+                        name: case.name,
+                        fields,
+                    });
+                }
+                Some(ctors)
             }
             TyTag::SqliteRows => {
                 let s_text = self.scalar(TyTag::Text);

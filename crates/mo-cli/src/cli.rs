@@ -39,6 +39,7 @@ pub enum Command {
     Deps = 21,
     Doc = 22,
     Build = 23,
+    Kit = 24,
 }
 
 impl Command {
@@ -60,6 +61,7 @@ impl Command {
             Self::History => Some("history"),
             Self::Diff => Some("diff"),
             Self::Push => Some("push"),
+            Self::Kit => Some("kit"),
             Self::Run
             | Self::Format
             | Self::Doc
@@ -101,6 +103,7 @@ impl Command {
             Self::Mcp => "mcp",
             Self::Lsp => "lsp",
             Self::Deps => "deps",
+            Self::Kit => "kit",
             Self::Version => "--version",
             Self::Help => "--help",
         }
@@ -197,6 +200,10 @@ pub struct Cli {
     pub sim_runs: Option<u32>,
     pub sim_duplicates: bool,
     pub sim_crashes: bool,
+    pub kit_dir: Option<Vec<u8>>,
+    pub kit_from: Option<Vec<u8>>,
+    pub force: bool,
+    pub recipe: Option<Vec<u8>>,
 }
 
 impl Default for Cli {
@@ -281,6 +288,10 @@ impl Default for Cli {
             sim_runs: None,
             sim_duplicates: false,
             sim_crashes: false,
+            kit_dir: None,
+            kit_from: None,
+            force: false,
+            recipe: None,
         }
     }
 }
@@ -606,6 +617,10 @@ enum FlagId {
     SimCrashes,
     Actor,
     DryRun,
+    KitDir,
+    KitFrom,
+    Force,
+    Recipe,
 }
 
 impl FlagId {
@@ -666,6 +681,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
             Command::Push,
             Command::Diff,
             Command::Rewind,
+            Command::Kit,
         ]),
     },
     FlagSpec {
@@ -675,7 +691,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         repeated: false,
         value: FlagValue::None,
         maximum: 0,
-        commands: cmd_mask(&[Command::Fix]),
+        commands: cmd_mask(&[Command::Fix, Command::Kit]),
     },
     FlagSpec {
         id: FlagId::List,
@@ -1320,6 +1336,42 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         commands: cmd_mask(&[Command::Run]),
     },
     FlagSpec {
+        id: FlagId::KitDir,
+        name: b"--dir",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Text,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Kit]),
+    },
+    FlagSpec {
+        id: FlagId::KitFrom,
+        name: b"--from",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Text,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Kit]),
+    },
+    FlagSpec {
+        id: FlagId::Force,
+        name: b"--force",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Kit]),
+    },
+    FlagSpec {
+        id: FlagId::Recipe,
+        name: b"--recipe",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Text,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Check]),
+    },
+    FlagSpec {
         id: FlagId::Actor,
         name: b"--actor",
         prefix: false,
@@ -1498,6 +1550,10 @@ fn set_flag(
         FlagId::AllowHosts => out.allow_hosts = op_bytes(),
         FlagId::Timeout => out.timeout_seconds = n as u32,
         FlagId::Actor => out.actor = op_bytes(),
+        FlagId::KitDir => out.kit_dir = op_bytes(),
+        FlagId::KitFrom => out.kit_from = op_bytes(),
+        FlagId::Force => out.force = true,
+        FlagId::Recipe => out.recipe = op_bytes(),
     }
     Ok(())
 }
@@ -1519,7 +1575,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     if argv.len() < 2 {
         return Err(refuse(
             "expected a command: check, run, test, format, fix, guide, doc, emit, build, serve, \
-             fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp or deps",
+             fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp, deps or kit",
             None,
             None,
         ));
@@ -1643,12 +1699,13 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
         (b"mcp", Command::Mcp),
         (b"lsp", Command::Lsp),
         (b"deps", Command::Deps),
+        (b"kit", Command::Kit),
     ];
 
     let Some((_, cmd)) = COMMAND_NAMES.iter().find(|(name, _)| *name == command) else {
         return Err(refuse(
             "unknown command (expected check, run, test, format, fix, guide, doc, emit, build, serve, \
-             fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp or deps)",
+             fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp, deps or kit)",
             Some(command),
             None,
         ));
@@ -1763,6 +1820,13 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
         if out.files.len() == 2 && out.command == Command::Diff {
             return Err(refuse("diff takes one or two files", Some(arg), None));
         }
+        if out.files.len() == 2 && out.command == Command::Kit {
+            return Err(refuse(
+                "kit takes a subcommand and at most one kit name",
+                Some(arg),
+                None,
+            ));
+        }
         if !out.files.is_empty() && out.command == Command::History {
             return Err(refuse(
                 "history takes exactly one data folder",
@@ -1804,6 +1868,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             | Command::Mcp
             | Command::Lsp
             | Command::Deps
+            | Command::Kit
     ) && out.files.is_empty()
         && !(out.command == Command::Format && out.stdin_mode)
         && !(out.command == Command::Replay && out.data.is_some())
@@ -2096,6 +2161,43 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             None,
         ));
     }
+    if out.recipe.is_some() {
+        if out.upgrade_from.is_some() {
+            return Err(refuse(
+                "--recipe and --upgrade-from cannot be combined",
+                Some(b"--recipe"),
+                Some(b"--upgrade-from"),
+            ));
+        }
+        if out.migration.is_some() {
+            return Err(refuse(
+                "--recipe and --migrate cannot be combined",
+                Some(b"--recipe"),
+                Some(b"--migrate"),
+            ));
+        }
+        if out.reuse {
+            return Err(refuse(
+                "--recipe and --reuse cannot be combined",
+                Some(b"--recipe"),
+                Some(b"--reuse"),
+            ));
+        }
+        if out.emit != EmitKind::None {
+            return Err(refuse(
+                "--recipe and --emit cannot be combined",
+                Some(b"--recipe"),
+                Some(b"--emit"),
+            ));
+        }
+        if out.actor.is_some() {
+            return Err(refuse(
+                "--recipe and --actor cannot be combined",
+                Some(b"--recipe"),
+                Some(b"--actor"),
+            ));
+        }
+    }
     if out.reuse && out.emit != EmitKind::None {
         return Err(refuse(
             "--reuse and --emit cannot be combined",
@@ -2143,7 +2245,7 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
         FlagId::Reuse => ("", "report constructor reuse and parameter ownership"),
         FlagId::Coverage => ("", "report line, branch, and promise coverage"),
         FlagId::Lcov => ("FILE", "write coverage in LCOV format"),
-        FlagId::DryRun => ("", "Show proposed fixes without rewriting files"),
+        FlagId::DryRun => ("", "preview changes without writing files"),
         FlagId::List => (
             "",
             "list selected tests, promises, and examples without running them",
@@ -2277,6 +2379,16 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
             "wall-clock timeout in seconds for run --sandbox (1..3600)",
         ),
         FlagId::Actor => ("NAME", "select a durable actor by name when multiple exist"),
+        FlagId::KitDir => (
+            "DIR",
+            "destination folder for copied kit files (default '.')",
+        ),
+        FlagId::KitFrom => ("DIR", "local folder containing kit.toml and .mo files"),
+        FlagId::Force => ("", "overwrite existing destination files when adding a kit"),
+        FlagId::Recipe => (
+            "PATH",
+            "verify an implementation against a Spec Recipe directory or recipe.toml",
+        ),
     }
 }
 
@@ -2370,6 +2482,10 @@ fn command_help_summary(command: Command) -> (&'static str, &'static str) {
             "usage: mo deps [--update]",
             "Fetch the git dependencies in mo.toml into .mo/deps and record them in mo.lock.",
         ),
+        Command::Kit => (
+            "usage: mo kit <list | show <name> | add <name>> [FLAGS]",
+            "Inspect or copy audited pure-Mo kits into your codebase as owned source files.",
+        ),
         Command::Version | Command::Help => (
             "usage: mo <command> [FLAGS] [ARGS...]",
             "Pure-Rust Mo compiler, tester, and runtime.",
@@ -2411,6 +2527,7 @@ pub fn format_help(command: Option<Command>) -> String {
                 Command::Mcp,
                 Command::Lsp,
                 Command::Deps,
+                Command::Kit,
             ];
             for &cmd in ALL_COMMANDS {
                 let (_, desc) = command_help_summary(cmd);

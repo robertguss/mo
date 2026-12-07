@@ -614,7 +614,7 @@ spec code (reference 12.4).
 | `Files.in_memory(files)` | host | `FILES_IN_MEMORY` | a fake, for spec code only (reference 12.4); stores raw bytes so binary and `Files.File` ops match real files |
 | `Files.crash(files, seed)` | host | `FILES_CRASH` | spec-only deterministic power-loss crash of an in-memory fake: synced bytes survive, unsynced writes drop or tear per 512-byte sector by `seed` |
 | `in_memory_bytes` | host | `FILES_IN_MEMORY_BYTES` | |
-| `stat_raw` | host | `FILES_STAT_RAW` | |
+| `stat` | host | `FILES_STAT` | returns `Result(Files.FileStat, FileError)` |
 | `remove_folder` | host | `FILES_REMOVE_FOLDER` | |
 | `remove_all` | host | `FILES_REMOVE_ALL` | |
 | `temp_folder` | host | `FILES_TEMP_FOLDER` | |
@@ -635,7 +635,7 @@ the same code as `Files`'s, on a handle marked read-only (`bytecode.md` 7).
 | `walk(folder)` | Mo | `lib/read-files.mo` | written over `entries` one folder at a time, entering folders by path rather than with `within`, so it holds no folder open (D232) |
 | `exists?(path)` | host | `READFILES_EXISTS` | |
 | `within(folder)` | host | `READFILES_WITHIN` | |
-| `stat_raw` | host | `READFILES_STAT_RAW` | |
+| `stat` | host | `READFILES_STAT` | returns `Result(Files.FileStat, FileError)` |
 
 ## FileError
 
@@ -664,10 +664,9 @@ Both real and fake network capabilities live in `crates/mo-host/` (with TLS 1.2+
 | `allow_hosts(hosts)` | host | `NETWORK_ALLOW_HOSTS` | |
 | `Network.fake(peers)` | host | `NETWORK_FAKE` | a fake, for spec code only (reference 12.4) |
 | `Network.with_chaos(network, seed, rate_percent)` | host | `NETWORK_WITH_CHAOS` | spec-only deterministic fault injection (errors, truncated reads) over a fake network |
-| `Network.fake_scripted_raw(scripts)` | host | `NETWORK_FAKE_SCRIPTED` | builds a scripted fake `Network` with per-target `(method, url_prefix)` reply/fault queues |
-| `Network.recorded_calls_raw(net)` | host | `NETWORK_RECORDED_CALLS` | returns recorded `(method, url, headers, body)` tuples for a fake `Network` |
-| `Network.fake_scripted(scripts)` | lowering | `crates/mo-lower/src/applications.rs`, `lib/network.mo` | encodes `Network.FakeReply` scripts and calls `NETWORK_FAKE_SCRIPTED` in spec code |
-| `Network.recorded_calls(net)` | lowering | `crates/mo-lower/src/applications.rs`, `lib/network.mo` | calls `NETWORK_RECORDED_CALLS` in spec code and maps tuples to `Network.RecordedCall` |
+| `Network.fake_scripted_exchanges(scripts)` | host | `NETWORK_FAKE_SCRIPTED` | builds a scripted fake `Network` from typed `Network.ScriptedExchange` entries |
+| `Network.recorded_calls(net)` | host | `NETWORK_RECORDED_CALLS` | returns typed `List(Network.RecordedCall)` for a fake `Network` |
+| `Network.fake_scripted(scripts)` | lowering | `crates/mo-lower/src/applications.rs`, `lib/network.mo` | encodes `Network.FakeReply` scripts into `Network.ScriptedExchange` and calls `NETWORK_FAKE_SCRIPTED` in spec code |
 
 ## Connection
 
@@ -675,9 +674,9 @@ Both real and fake network capabilities live in `crates/mo-host/` (with TLS 1.2+
 | --- | --- | --- | --- |
 | `set_timeouts(idle, total)` | host | `CONNECTION_SET_TIMEOUTS` | sets an idle timeout and an optional total deadline |
 | `recycle` | host | `CONNECTION_RECYCLE` | returns a clean connection to its capability pool |
-| `websocket_key_raw` | host | `CONNECTION_WEBSOCKET_KEY_RAW` | handshake key and expected accept value |
-| `websocket_frame_raw(opcode, payload)` | host | `CONNECTION_WEBSOCKET_FRAME_RAW` | client frame with a fresh mask |
-| `websocket_step_raw(bytes)` | host | `CONNECTION_WEBSOCKET_STEP_RAW` | decodes the next complete client-side message or control event |
+| `ws_handshake_key` | host | `CONNECTION_WS_HANDSHAKE_KEY` | returns `Connection.WsKey` handshake key and expected accept value |
+| `ws_encode_frame(frame)` | host | `CONNECTION_WS_ENCODE_FRAME` | encodes typed `Connection.WsFrame` with a fresh mask returning `Result(Bytes, Connection.WsError)` |
+| `ws_decode_frame(bytes)` | host | `CONNECTION_WS_DECODE_FRAME` | decodes the next complete client-side `Connection.WsFrame` |
 | `send(bytes)` | host | `CONNECTION_SEND` | |
 | `receive(most)` | host | `CONNECTION_RECEIVE` | |
 
@@ -704,12 +703,9 @@ starting folder; the fake keeps each database as serialized bytes in memory.
 | `Sqlite.in_memory()` | lowering | `crates/mo-lower/src/applications.rs` | spec-only alias for `Sqlite.fake()`, matching `Files.in_memory` |
 | `run(statement, values)` | host | `SQLITE_RUN` | |
 | `query(statement, values)` | host | `SQLITE_QUERY` | |
-| `execute_raw(statement, values)` | host | `SQLITE_EXECUTE_RAW` | returns `(changes, last_insert_rowid)` from `sqlite3_total_changes64` delta and `sqlite3_last_insert_rowid` |
-| `execute(statement, values)` | Mo | `lib/sqlite.mo` | wraps `SQLITE_EXECUTE_RAW` in `Sqlite.ExecResult` |
-| `stats_raw` | host | `SQLITE_STATS_RAW` | returns `(query_count, exec_count, statements)` recorded on a fake or in-memory test database |
-| `reset_stats_raw` | host | `SQLITE_RESET_STATS_RAW` | clears the statement counts and templates recorded on a fake or in-memory test database |
-| `stats()` | Mo | `lib/sqlite.mo` | wraps `SQLITE_STATS_RAW` into `Sqlite.QueryStats` for N+1 query budget assertions |
-| `reset_stats()` | Mo | `lib/sqlite.mo` | clears fake `Sqlite.QueryStats` counters and statements |
+| `execute(statement, values)` | host | `SQLITE_EXECUTE` | returns `Result(Sqlite.ExecResult, SqliteError)` from `sqlite3_total_changes64` delta and `sqlite3_last_insert_rowid` |
+| `stats()` | host | `SQLITE_STATS` | returns `Sqlite.QueryStats` recorded on a fake or in-memory test database |
+| `reset_stats()` | host | `SQLITE_RESET_STATS` | clears the statement counts and templates recorded on a fake or in-memory test database |
 | `Sqlite.transaction(db, work, on_sql)` | Mo | `lib/sqlite.mo` | runs `BEGIN IMMEDIATE`, commits on `Ok`, rolls back on `Error` |
 | `Sqlite.transaction_with(db, ctx, work, on_sql)` | Mo | `lib/sqlite.mo` | context-passing transaction helper forwarding `ctx` to `work(tx, ctx)` |
 | `Sqlite.decode(rows)` | lowering | `crates/mo-lower/src/abilities.rs`, `lib/sqlite.mo` | compiler-derived struct row decoder with column-name matching and cell validation |
@@ -726,33 +722,27 @@ results in `lib/command.mo`.
 
 | Function | Where | Implemented by | Why |
 | --- | --- | --- | --- |
-| `with_env_raw(variables)` | host | `COMMAND_WITH_ENV` | sets an explicit filtered environment |
-| `allow_workspace_paths_raw(paths)` | host | `COMMAND_ALLOW_WORKSPACE_PATHS_RAW` | adds confined workspace path grants |
-| `allow_read_path_raw(files, path)` | host | `COMMAND_ALLOW_READ_PATH_RAW` | adds a read-only grant from ReadFiles |
-| `run_stdin_raw(program, args, bytes, within)` | host | `COMMAND_RUN_STDIN_RAW` | supervises binary stdin and both output streams together |
-| `spawn_stdin_raw(program, args, bytes)` | host | `COMMAND_SPAWN_STDIN_RAW` | starts a supervised process with open stdin |
-| `write_stdin_raw(bytes, within)` | host | `COMMAND_PROCESS_WRITE_STDIN_RAW` | returns the number of bytes delivered during the deadline |
-| `close_stdin_raw` | host | `COMMAND_PROCESS_CLOSE_STDIN_RAW` | closes a process stdin pipe |
-| `run_raw(program, args, within)` | host | `COMMAND_RUN_RAW` | spawns `program` inside the capability's folder with monotonic deadline and 4 MiB pipe cap, or looks up a `Command.fake` exchange |
+| `with_env(variables)` | host | `COMMAND_WITH_ENV` | sets an explicit filtered environment returning `Result(Command, Command.CommandError)` |
+| `allow_workspace_paths(paths)` | host | `COMMAND_ALLOW_WORKSPACE_PATHS` | adds confined workspace path grants returning `Result(Command, Command.CommandError)` |
+| `allow_read_path(files, path)` | host | `COMMAND_ALLOW_READ_PATH` | adds a read-only grant from ReadFiles returning `Result(Command, Command.CommandError)` |
+| `write_stdin(bytes, within)` | host | `COMMAND_PROCESS_WRITE_STDIN` | returns bytes delivered during the deadline as `Result(Int, Command.CommandError)` |
+| `close_stdin` | host | `COMMAND_PROCESS_CLOSE_STDIN` | closes a process stdin pipe returning `Result(Unit, Command.CommandError)` |
+| `run_exec(program, args, stdin, within)` | host | `COMMAND_RUN_EXEC` | spawns `program` inside the capability's folder with optional stdin, monotonic deadline and 4 MiB pipe cap returning `Result(Command.Output, Command.CommandError)` |
 | `within(folder)` | host | `COMMAND_WITHIN` | narrows the working folder with `mo_host_resolve` (`RESOLVE_BENEATH`), poisoning escapes |
 | `allow_programs(programs)` | host | `COMMAND_ALLOW_PROGRAMS` | intersects allowed program basenames so authority only narrows |
 | `allow_loopback(net)` | host | `COMMAND_ALLOW_LOOPBACK` | opts child confinement into loopback TCP using `net` (requires loopback-permitting `Network`; blocks `socket(AF_UNIX)`, UDP, and non-loopback-listening ports; `NetPort` rules filter by port rather than IP) |
-| `spawn_raw(program, args)` | host | `COMMAND_SPAWN_RAW` | spawns a supervised `Command.Process` child inside the capability's folder, or looks up a `Command.fake` exchange |
+| `spawn_exec(program, args, stdin)` | host | `COMMAND_SPAWN_EXEC` | spawns a supervised `Command.Process` child inside the capability's folder with optional stdin returning `Result(Command.Process, Command.CommandError)` |
 | `pid` | host | `COMMAND_PROCESS_PID` | returns the OS PID (or deterministic fake PID) of a `Command.Process` |
 | `alive?` | host | `COMMAND_PROCESS_ALIVE` | checks whether a `Command.Process` is still running without losing its exit status |
-| `kill_raw` | host | `COMMAND_PROCESS_KILL_RAW` | terminates a `Command.Process` process group and reaps the child |
-| `wait_raw(within)` | host | `COMMAND_PROCESS_WAIT_RAW` | waits up to `within` for a `Command.Process` to exit and returns `(status, stdout, stderr)` |
-| `poll_output_raw(max_bytes)` | host | `COMMAND_PROCESS_POLL_RAW` | drains up to `max_bytes` from stdout/stderr of a running or exited `Command.Process` and returns `(stdout, stderr, eof, status)` |
+| `kill()` | host | `COMMAND_PROCESS_KILL` | terminates a `Command.Process` process group and reaps the child returning `Result(Unit, Command.CommandError)` |
+| `wait(within)` | host | `COMMAND_PROCESS_WAIT` | waits up to `within` for a `Command.Process` to exit returning `Result(Command.Output, Command.CommandError)` |
+| `poll_output(max_bytes)` | host | `COMMAND_PROCESS_POLL` | drains up to `max_bytes` from stdout/stderr of a running or exited `Command.Process` returning `Result(Command.Chunk, Command.CommandError)` |
 | `Command.fake(replies)` | host | `COMMAND_FAKE` | a fake, for spec code only (reference 12.4) |
-| `run(program, args, within)` | Mo | `lib/command.mo` | decodes UTF-8 `stdout`/`stderr` into `Output` and maps error tags into `CommandError` |
-| `spawn(program, args)` | Mo | `lib/command.mo` | spawns a supervised `Command.Process` and maps error tags into `CommandError` |
-| `kill()` | Mo | `lib/command.mo` | terminates a `Command.Process` and maps error tags into `CommandError` |
-| `wait(within)` | Mo | `lib/command.mo` | waits for a `Command.Process` and decodes UTF-8 `stdout`/`stderr` into `Output` |
-| `poll_output(max_bytes)` | Mo | `lib/command.mo` | reads the next unread stdout/stderr `Chunk` and `eof`/`status` from a `Command.Process` without blocking on exit |
+| `run(program, args, within)` | Mo | `lib/command.mo` | calls `run_exec` with `stdin: None` |
+| `spawn(program, args)` | Mo | `lib/command.mo` | calls `spawn_exec` with `stdin: None` |
 | `Command.spec(program, args)` | Mo | `lib/command.mo` | starts a `Spec` at the capability's root folder |
 | `in_folder(folder)` | Mo | `lib/command.mo` | narrows a `Spec` to a relative subfolder |
 | `with_stdin`, `run_spec`, `spawn_spec` | Mo | `lib/command.mo` | supplies binary input to a command specification |
-| `with_env`, `allow_workspace_paths`, `allow_read_path`, `write_stdin`, `close_stdin` | Mo | `lib/command.mo` | converts native errors into CommandError |
 | `Command.output(status, stdout, stderr)` | Mo | `lib/command.mo` | builds an `Output` |
 | `Command.ok_output(stdout)` | Mo | `lib/command.mo` | builds a zero-exit `Output` with empty `stderr` |
 | `ok?` | Mo | `lib/command.mo` | whether `status == 0` |
@@ -761,15 +751,15 @@ results in `lib/command.mo`.
 ## Json
 
 `Json` (`use Json`) pairs two pure-Rust RFC 8259 codec primitives in
-`crates/mo-prim/src/json.rs` (`Json.quote_raw` and `Json.parse_raw`) with the
+`crates/mo-prim/src/json.rs` (`Json.escape_text` and `Json.tokenize`) with the
 typed `Json`, `JsonNumber`, `JsonError` and `JsonProblem` wrappers in `lib/json.mo`.
 
 | Function | Where | Implemented by | Why |
 | --- | --- | --- | --- |
-| `Json.quote_raw(text)` | primitive | `JSON_QUOTE_RAW` | single-pass RFC 8259 string quoting and escaping without per-character Mo bytecode |
-| `Json.parse_raw(text)` | primitive | `JSON_PARSE_RAW` | iterative pure-Rust RFC 8259 parser returning flat pre-order `(tags, texts)` tokens or 1-based `(line, col, kind, detail)` syntax errors |
-| `Json.parse(text)` | Mo | `lib/json.mo` | wraps `Json.parse_raw`, materializing `Json` values and typed `JsonError` / `JsonProblem` results |
-| `json.to_text`, `json.pretty` | Mo | `lib/json.mo` | single-accumulator formatting backed by `Json.quote_raw` and one `List.join` |
+| `Json.escape_text(text)` | primitive | `JSON_ESCAPE_TEXT` | single-pass RFC 8259 string quoting and escaping without per-character Mo bytecode |
+| `Json.tokenize(text)` | primitive | `JSON_TOKENIZE` | iterative pure-Rust RFC 8259 parser returning typed `Result(List(Json.Token), Json.JsonError)` |
+| `Json.parse(text)` | Mo | `lib/json.mo` | materializes `Json` values from `Json.tokenize` |
+| `json.to_text`, `json.pretty` | Mo | `lib/json.mo` | single-accumulator formatting backed by `Json.escape_text` and one `List.join` |
 | `json.get(key)`, `json.at(index)`, `json.path(steps)` | Mo | `lib/json.mo` | a path's steps are `steps.split(".")`, each a key in an object and an index in an array; the empty path is the value itself |
 | `text_at`, `int_at`, `bool_at` and `list_at` on a `Json` | Mo | `lib/json.mo` | `path`, then the one kind of value each gives |
 | `Json.int(n)`, `Json.decimal(d)`, `Json.float(f)` | Mo | `lib/json.mo` | |
@@ -845,28 +835,28 @@ typed `Json`, `JsonNumber`, `JsonError` and `JsonProblem` wrappers in `lib/json.
 
 | Function | Where | Implemented by | Why |
 | --- | --- | --- | --- |
-| `validate_raw` | primitive | `REGEX_VALIDATE_RAW` | |
-| `captures_raw` | primitive | `REGEX_CAPTURES_RAW` | |
-| `replace_raw` | primitive | `REGEX_REPLACE_RAW` | |
-| `split_raw` | primitive | `REGEX_SPLIT_RAW` | |
+| `validate_pattern` | primitive | `REGEX_VALIDATE_PATTERN` | returns `Result(Unit, Regex.RegexError)` |
+| `match_captures` | primitive | `REGEX_MATCH_CAPTURES` | returns `List(List(Option(Regex.Match)))` |
+| `replace_pattern` | primitive | `REGEX_REPLACE_PATTERN` | returns `Result(Text, Regex.RegexError)` |
+| `split_pattern` | primitive | `REGEX_SPLIT_PATTERN` | returns `List(Text)` |
 
 ## Compress
 
 | Function | Where | Implemented by | Why |
 | --- | --- | --- | --- |
-| `gzip_raw` | primitive | `COMPRESS_GZIP_RAW` | |
-| `gunzip_raw` | primitive | `COMPRESS_GUNZIP_RAW` | |
-| `deflate_raw` | primitive | `COMPRESS_DEFLATE_RAW` | |
-| `inflate_raw` | primitive | `COMPRESS_INFLATE_RAW` | |
-| `zstd_compress_raw` | primitive | `COMPRESS_ZSTD_COMPRESS_RAW` | |
-| `zstd_decompress_raw` | primitive | `COMPRESS_ZSTD_DECOMPRESS_RAW` | |
+| `gzip` | primitive | `COMPRESS_GZIP` | returns `Result(Bytes, Compress.CompressError)` |
+| `gunzip` | primitive | `COMPRESS_GUNZIP` | returns `Result(Bytes, Compress.CompressError)` |
+| `deflate` | primitive | `COMPRESS_DEFLATE` | returns `Result(Bytes, Compress.CompressError)` |
+| `inflate` | primitive | `COMPRESS_INFLATE` | returns `Result(Bytes, Compress.CompressError)` |
+| `zstd_compress` | primitive | `COMPRESS_ZSTD_COMPRESS` | returns `Result(Bytes, Compress.CompressError)` |
+| `zstd_decompress` | primitive | `COMPRESS_ZSTD_DECOMPRESS` | returns `Result(Bytes, Compress.CompressError)` |
 
 ## Tz
 
 | Function | Where | Implemented by | Why |
 | --- | --- | --- | --- |
-| `offset_raw` | primitive | `TZ_OFFSET_RAW` | |
-| `resolve_local_raw` | primitive | `TZ_RESOLVE_LOCAL_RAW` | |
+| `at_zone` | primitive | `TZ_AT_ZONE` | returns `Option(Tz.ZonedTime)` |
+| `resolve_local_zone` | primitive | `TZ_RESOLVE_LOCAL_ZONE` | returns `Option(Tz.LocalResolution)` |
 
 ## Http
 
@@ -1081,22 +1071,18 @@ SHA-256 counter stream for tests, examples, and promises.
 | `Crypto.hmac_sha256(key, data)` | primitive | `CRYPTO_HMAC_SHA256` | pure-Rust `hmac` + `sha2::Sha256` |
 | `Crypto.hmac_sha1(key, data)` | primitive | `CRYPTO_HMAC_SHA1` | pure-Rust `ring::hmac` HMAC-SHA1 (for RFC 6238 TOTP) |
 | `Crypto.constant_time_eq?(a, b)` | primitive | `CRYPTO_CONSTANT_TIME_EQ` | `subtle::ConstantTimeEq` without early exit on equal-length inputs |
-| `Crypto.seal_raw(key, nonce, plaintext, aad)` | primitive | `CRYPTO_SEAL_RAW` | `aes_gcm::Aes256Gcm` returning ciphertext plus 16-byte tag or error tag |
-| `Crypto.open_raw(key, nonce, ciphertext, aad)` | primitive | `CRYPTO_OPEN_RAW` | `aes_gcm::Aes256Gcm` verifying the 16-byte tag before releasing plaintext |
-| `Crypto.hash_password_raw(password, salt)` | primitive | `CRYPTO_HASH_PASSWORD_RAW` | pure-Rust `scrypt` (`ln=15,r=8,p=1`) producing a PHC string |
+| `Crypto.seal(key, nonce, plaintext, aad)` | primitive | `CRYPTO_SEAL` | `aes_gcm::Aes256Gcm` returning `Result(Bytes, Crypto.CryptoError)` |
+| `Crypto.open(key, nonce, ciphertext, aad)` | primitive | `CRYPTO_OPEN` | `aes_gcm::Aes256Gcm` verifying the 16-byte tag returning `Result(Bytes, Crypto.CryptoError)` |
+| `Crypto.hash_password(password, salt)` | primitive | `CRYPTO_HASH_PASSWORD` | pure-Rust `scrypt` (`ln=15,r=8,p=1`) returning `Result(Text, Crypto.CryptoError)` |
 | `Crypto.verify_password(password, encoded)` | primitive | `CRYPTO_VERIFY_PASSWORD` | strict PHC scrypt parser with DoS bounds + `scrypt` + `subtle::ConstantTimeEq` |
-| `Crypto.verify_signature_raw(alg, public_key, message, signature)` | primitive | `CRYPTO_VERIFY_SIGNATURE_RAW` | pure-Rust `ring::signature` detached verification (Ed25519, ES256, RS256) |
-| `Crypto.seal(key, nonce, plaintext, aad)` | Mo | `lib/crypto.mo` | wraps `seal_raw` into `Result(Bytes, CryptoError)` |
-| `Crypto.open(key, nonce, ciphertext, aad)` | Mo | `lib/crypto.mo` | wraps `open_raw` into `Result(Bytes, CryptoError)` |
-| `Crypto.hash_password(password, salt)` | Mo | `lib/crypto.mo` | wraps `hash_password_raw` into `Result(Text, CryptoError)` |
-| `Crypto.verify_signature(alg, public_key, message, signature)` | Mo | `lib/crypto.mo` | typed `SignatureAlg` wrapper over `verify_signature_raw` |
+| `Crypto.verify_signature(alg, public_key, message, signature)` | primitive | `CRYPTO_VERIFY_SIGNATURE` | pure-Rust `ring::signature` detached verification taking `Crypto.SignatureAlg` |
 | `sha512` | primitive | `CRYPTO_SHA512` | |
 | `hmac_sha512` | primitive | `CRYPTO_HMAC_SHA512` | |
 | `blake3` | primitive | `CRYPTO_BLAKE3` | |
-| `ed25519_public_key_raw` | primitive | `CRYPTO_ED25519_PUBLIC_KEY_RAW` | |
-| `ed25519_sign_raw` | primitive | `CRYPTO_ED25519_SIGN_RAW` | |
-| `p256_public_key_raw` | primitive | `CRYPTO_P256_PUBLIC_KEY_RAW` | |
-| `p256_sign_raw` | primitive | `CRYPTO_P256_SIGN_RAW` | |
+| `ed25519_public_key` | primitive | `CRYPTO_ED25519_PUBLIC_KEY` | returns `Result(Bytes, Crypto.CryptoError)` |
+| `ed25519_sign` | primitive | `CRYPTO_ED25519_SIGN` | returns `Result(Bytes, Crypto.CryptoError)` |
+| `p256_public_key` | primitive | `CRYPTO_P256_PUBLIC_KEY` | returns `Result(Bytes, Crypto.CryptoError)` |
+| `p256_sign` | primitive | `CRYPTO_P256_SIGN` | returns `Result(Bytes, Crypto.CryptoError)` |
 
 ## Date
 

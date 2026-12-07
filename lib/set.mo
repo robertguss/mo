@@ -233,3 +233,69 @@ fn all?(items: Set(T), pred: fn(T) : Bool) : Bool
   end
   true
 end
+
+fn ref_set_add(model: List(Int), item: Int) : List(Int)
+  if model.contains?(item): model else: model.append(item)
+end
+
+fn ref_set_remove(model: List(Int), item: Int) : List(Int)
+  model.filter(fn(x) x != item end)
+end
+
+fn ref_set_union(left: List(Int), right: List(Int)) : List(Int)
+  var out = left
+  for x in right
+    out = ref_set_add(out, x)
+  end
+  out
+end
+
+fn ref_set_intersection(left: List(Int), right: List(Int)) : List(Int)
+  left.filter(fn(x) right.contains?(x) end)
+end
+
+fn ref_set_difference(left: List(Int), right: List(Int)) : List(Int)
+  left.filter(fn(x) not right.contains?(x) end)
+end
+
+test "differential check against linear list model across 200 set operations"
+  var left = Set.empty
+  var right = Set.empty
+  var left_model: List(Int) = []
+  var right_model: List(Int) = []
+  var seed = 91
+  for _ in 0..200
+    seed = (seed * 1103515245 + 12345) % 2147483647
+    op = seed % 4
+    val = (seed / 4) % 23
+    if op == 0
+      left = left.add(val)
+      left_model = ref_set_add(left_model, val)
+    else if op == 1
+      left = left.remove(val)
+      left_model = ref_set_remove(left_model, val)
+    else if op == 2
+      right = right.add(val)
+      right_model = ref_set_add(right_model, val)
+    else
+      right = right.remove(val)
+      right_model = ref_set_remove(right_model, val)
+    end
+    assert left.to_list == left_model
+    assert right.to_list == right_model
+    assert left.size == left_model.size
+    assert left.contains?(val) == left_model.contains?(val)
+    assert left.union(right).to_list == ref_set_union(left_model, right_model)
+    assert left.intersection(right).to_list == ref_set_intersection(left_model, right_model)
+    assert left.difference(right).to_list == ref_set_difference(left_model, right_model)
+    assert left.symmetric_difference(right).to_list ==
+      ref_set_union(
+        ref_set_difference(left_model, right_model),
+        ref_set_difference(right_model, left_model)
+      )
+    rm = right_model
+    assert left.subset?(right) == left_model.all?(fn(x) rm.contains?(x) end)
+    assert left.disjoint?(right) == ref_set_intersection(left_model, right_model).empty?
+    assert left.filter(fn(x) x % 2 == 0 end).to_list == left_model.filter(fn(x) x % 2 == 0 end)
+  end
+end

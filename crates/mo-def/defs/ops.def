@@ -67,33 +67,33 @@
     X(LOWERCASE, "lowercase") X(UPPERCASE, "uppercase") X(LETTER, "letter") X(DIGIT, "digit")
 #define MO_CORE_CRYPTO_OPS(X) \
     X(SHA256, "sha256") X(HMAC_SHA256, "hmacSha256") X(CONSTANT_TIME_EQ, "constantTimeEq") \
-    X(SEAL_RAW, "sealRaw") X(OPEN_RAW, "openRaw") X(HASH_PASSWORD_RAW, "hashPasswordRaw") \
+    X(SEAL, "seal") X(OPEN, "open") X(HASH_PASSWORD, "hashPassword") \
     X(VERIFY_PASSWORD, "verifyPassword") X(HMAC_SHA1, "hmacSha1") \
-    X(VERIFY_SIGNATURE_RAW, "verifySignatureRaw") \
+    X(VERIFY_SIGNATURE, "verifySignature") \
     X(SHA512, "sha512") \
     X(HMAC_SHA512, "hmacSha512") \
     X(BLAKE3, "blake3") \
-    X(ED25519_PUBLIC_KEY_RAW, "ed25519PublicKeyRaw") \
-    X(ED25519_SIGN_RAW, "ed25519SignRaw") \
-    X(P256_PUBLIC_KEY_RAW, "p256PublicKeyRaw") \
-    X(P256_SIGN_RAW, "p256SignRaw")
+    X(ED25519_PUBLIC_KEY, "ed25519PublicKey") \
+    X(ED25519_SIGN, "ed25519Sign") \
+    X(P256_PUBLIC_KEY, "p256PublicKey") \
+    X(P256_SIGN, "p256Sign")
 #define MO_CORE_REGEX_OPS(X) \
-    X(VALIDATE_RAW, "validateRaw") \
-    X(CAPTURES_RAW, "capturesRaw") \
-    X(REPLACE_RAW, "replaceRaw") \
-    X(SPLIT_RAW, "splitRaw")
+    X(VALIDATE_PATTERN, "validatePattern") \
+    X(MATCH_CAPTURES, "matchCaptures") \
+    X(REPLACE_PATTERN, "replacePattern") \
+    X(SPLIT_PATTERN, "splitPattern")
 #define MO_CORE_COMPRESS_OPS(X) \
-    X(GZIP_RAW, "gzipRaw") \
-    X(GUNZIP_RAW, "gunzipRaw") \
-    X(DEFLATE_RAW, "deflateRaw") \
-    X(INFLATE_RAW, "inflateRaw") \
-    X(ZSTD_COMPRESS_RAW, "zstdCompressRaw") \
-    X(ZSTD_DECOMPRESS_RAW, "zstdDecompressRaw")
+    X(GZIP, "gzip") \
+    X(GUNZIP, "gunzip") \
+    X(DEFLATE, "deflate") \
+    X(INFLATE, "inflate") \
+    X(ZSTD_COMPRESS, "zstdCompress") \
+    X(ZSTD_DECOMPRESS, "zstdDecompress")
 #define MO_CORE_TZ_OPS(X) \
-    X(OFFSET_RAW, "offsetRaw") \
-    X(RESOLVE_LOCAL_RAW, "resolveLocalRaw")
+    X(AT_ZONE, "atZone") \
+    X(RESOLVE_LOCAL_ZONE, "resolveLocalZone")
 #define MO_CORE_JSON_OPS(X) \
-    X(QUOTE_RAW, "quoteRaw") X(PARSE_RAW, "parseRaw")
+    X(ESCAPE_TEXT, "escapeText") X(TOKENIZE, "tokenize")
 #define MO_CORE_RANGE_OPS(X) \
     X(MAKE, "make") X(START, "start") X(END, "end") X(TO_LIST, "toList") X(CONTAINS, "contains") \
     X(TO_TEXT, "toText")
@@ -154,20 +154,18 @@
     X(CONNECTION_SET_TIMEOUTS, "connectionSetTimeouts") \
     X(CONNECTION_RECYCLE, "connectionRecycle") \
     X(NETWORK_CONNECT_UNIX, "networkConnectUnix") \
-    X(CONNECTION_WEBSOCKET_KEY_RAW, "connectionWebsocketKeyRaw") \
-    X(CONNECTION_WEBSOCKET_FRAME_RAW, "connectionWebsocketFrameRaw") \
-    X(CONNECTION_WEBSOCKET_STEP_RAW, "connectionWebsocketStepRaw") \
+    X(CONNECTION_WS_HANDSHAKE_KEY, "connectionWsHandshakeKey") \
+    X(CONNECTION_WS_ENCODE_FRAME, "connectionWsEncodeFrame") \
+    X(CONNECTION_WS_DECODE_FRAME, "connectionWsDecodeFrame") \
     X(COMMAND_WITH_ENV, "commandWithEnv") \
-    X(COMMAND_ALLOW_WORKSPACE_PATHS_RAW, "commandAllowWorkspacePathsRaw") \
-    X(COMMAND_ALLOW_READ_PATH_RAW, "commandAllowReadPathRaw") \
-    X(COMMAND_RUN_STDIN_RAW, "commandRunStdinRaw") \
-    X(COMMAND_SPAWN_STDIN_RAW, "commandSpawnStdinRaw") \
-    X(COMMAND_PROCESS_WRITE_STDIN_RAW, "commandProcessWriteStdinRaw") \
-    X(COMMAND_PROCESS_CLOSE_STDIN_RAW, "commandProcessCloseStdinRaw") \
+    X(COMMAND_ALLOW_WORKSPACE_PATHS, "commandAllowWorkspacePaths") \
+    X(COMMAND_ALLOW_READ_PATH, "commandAllowReadPath") \
+    X(COMMAND_PROCESS_WRITE_STDIN, "commandProcessWriteStdin") \
+    X(COMMAND_PROCESS_CLOSE_STDIN, "commandProcessCloseStdin") \
     X(CLOCK_MONOTONIC, "clockMonotonic") \
     X(FILES_IN_MEMORY_BYTES, "filesInMemoryBytes") \
-    X(FILES_STAT_RAW, "filesStatRaw") \
-    X(READFILES_STAT_RAW, "readFilesStatRaw") \
+    X(FILES_STAT, "filesStat") \
+    X(READFILES_STAT, "readFilesStat") \
     X(FILES_REMOVE_FOLDER, "filesRemoveFolder") \
     X(FILES_REMOVE_ALL, "filesRemoveAll") \
     X(FILES_TEMP_FOLDER, "filesTempFolder") \
@@ -176,8 +174,8 @@
     X(NETWORK_FAKE, "networkFake") X(NETWORK_WITH_CHAOS, "networkWithChaos") X(ALLOW_HOSTS, "allowHosts") \
     X(SQLITE_OPEN, "sqliteOpen") X(SQLITE_FAKE, "sqliteFake") X(SQLITE_WITH_CHAOS, "sqliteWithChaos") \
     X(SQLITE_RUN, "sqliteRun") X(SQLITE_QUERY, "sqliteQuery") \
-    X(SQLITE_EXECUTE_RAW, "sqliteExecuteRaw") \
-    X(COMMAND_RUN_RAW, "commandRunRaw") X(COMMAND_WITHIN, "commandWithin") \
+    X(SQLITE_EXECUTE, "sqliteExecute") \
+    X(COMMAND_RUN_EXEC, "commandRunExec") X(COMMAND_WITHIN, "commandWithin") \
     X(COMMAND_ALLOW_PROGRAMS, "commandAllowPrograms") X(COMMAND_FAKE, "commandFake") \
     X(SECURE_RANDOM_BYTES, "secureRandomBytes") X(SECURE_RANDOM_SEEDED, "secureRandomSeeded") \
     X(WRITE_BYTES, "writeBytes") X(RENAME, "rename") X(FILE_OPEN, "fileOpen") \
@@ -186,11 +184,11 @@
     X(FILE_LOCK_SHARED, "fileLockShared") X(FILE_LOCK_EXCLUSIVE, "fileLockExclusive") \
     X(FILE_UNLOCK, "fileUnlock") X(READ_FILE_OPEN, "readFileOpen") \
     X(NETWORK_FAKE_SCRIPTED, "networkFakeScripted") X(NETWORK_RECORDED_CALLS, "networkRecordedCalls") \
-    X(SQLITE_STATS_RAW, "sqliteStatsRaw") X(SQLITE_RESET_STATS_RAW, "sqliteResetStatsRaw") \
-    X(COMMAND_ALLOW_LOOPBACK, "commandAllowLoopback") X(COMMAND_SPAWN_RAW, "commandSpawnRaw") \
+    X(SQLITE_STATS, "sqliteStats") X(SQLITE_RESET_STATS, "sqliteResetStats") \
+    X(COMMAND_ALLOW_LOOPBACK, "commandAllowLoopback") X(COMMAND_SPAWN_EXEC, "commandSpawnExec") \
     X(COMMAND_PROCESS_PID, "commandProcessPid") X(COMMAND_PROCESS_ALIVE, "commandProcessAlive") \
-    X(COMMAND_PROCESS_KILL_RAW, "commandProcessKillRaw") X(COMMAND_PROCESS_WAIT_RAW, "commandProcessWaitRaw") \
-    X(COMMAND_PROCESS_POLL_RAW, "commandProcessPollRaw") \
+    X(COMMAND_PROCESS_KILL, "commandProcessKill") X(COMMAND_PROCESS_WAIT, "commandProcessWait") \
+    X(COMMAND_PROCESS_POLL, "commandProcessPoll") \
     X(SQLITE_EXEC_BATCH, "sqliteExecBatch") \
     X(PROCESSES_MAX_CHILDREN, "processesMaxChildren") \
     X(PROCESSES_DEMONITOR, "processesDemonitor") \

@@ -23,32 +23,11 @@ kill,
 wait,
 poll_output
 
-struct Output
-  status: Int
-  stdout: Text
-  stderr: Text
-end
-
-struct Chunk
-  stdout: Bytes
-  stderr: Bytes
-  eof: Bool
-  status: Option(Int)
-end
-
 struct Spec
   cwd: Text
   program: Text
   args: List(Text)
   stdin: Option(Bytes)
-end
-
-enum CommandError
-  OutsideFolder(path: Text)
-  NotPermitted(program: Text)
-  TimedOut
-  OutputTooLarge
-  SpawnFailed(reason: Text)
 end
 
 fn spec(program: Text, args: List(Text)) : Spec
@@ -142,64 +121,20 @@ fn replies(exchanges: List((Spec, Output))) : Map(Bytes, Bytes)
   table
 end
 
-fn parse_error(raw: Text) : CommandError
-  if raw.starts_with?("outside_folder:")
-    OutsideFolder(path: raw.drop_prefix("outside_folder:") or raw)
-  else if raw.starts_with?("not_permitted:")
-    NotPermitted(program: raw.drop_prefix("not_permitted:") or raw)
-  else if raw == "timed_out"
-    TimedOut
-  else if raw == "output_too_large"
-    OutputTooLarge
-  else if raw.starts_with?("spawn_failed:")
-    SpawnFailed(reason: raw.drop_prefix("spawn_failed:") or raw)
-  else
-    SpawnFailed(reason: raw)
-  end
-end
-
 fn with_stdin(spec: Spec, bytes: Bytes) : Spec
   var configured = spec
   configured.stdin = Some(bytes)
   configured
 end
 
-fn with_env(command: Command, variables: Map(Text, Text)) : Result(Command, CommandError)
-  command.with_env_raw(variables).map_error(fn(reason) parse_error(reason) end)
-end
-
-fn allow_workspace_paths(command: Command, paths: List(Text)) : Result(Command, CommandError)
-  command.allow_workspace_paths_raw(paths).map_error(fn(reason) parse_error(reason) end)
-end
-
-fn allow_read_path(command: Command, files: ReadFiles, path: Text) : Result(Command, CommandError)
-  command.allow_read_path_raw(files, path).map_error(fn(reason) parse_error(reason) end)
-end
-
 fn run_spec(spec: Spec, command: Command, within: Duration) : Result(Output, CommandError)
   working = if spec.cwd.empty?: command else: command.within(spec.cwd)
-  case spec.stdin
-    None: run(working, spec.program, spec.args, within)
-    Some(bytes): decode_output(working.run_stdin_raw(spec.program, spec.args, bytes, within))
-  end
+  working.run_exec(spec.program, spec.args, spec.stdin, within)
 end
 
 fn spawn_spec(spec: Spec, command: Command) : Result(Command.Process, CommandError)
   working = if spec.cwd.empty?: command else: command.within(spec.cwd)
-  case spec.stdin
-    None: spawn(working, spec.program, spec.args)
-    Some(bytes): working.spawn_stdin_raw(spec.program, spec.args, bytes).map_error(fn(reason)
-      parse_error(reason)
-    end)
-  end
-end
-
-fn write_stdin(proc: Command.Process, bytes: Bytes, within: Duration) : Result(Int, CommandError)
-  proc.write_stdin_raw(bytes, within).map_error(fn(reason) parse_error(reason) end)
-end
-
-fn close_stdin(proc: Command.Process) : Result(Unit, CommandError)
-  proc.close_stdin_raw.map_error(fn(reason) parse_error(reason) end)
+  working.spawn_exec(spec.program, spec.args, spec.stdin)
 end
 
 fn run(command: Command, program: Text, args: List(Text), within: Duration) : Result(
@@ -215,52 +150,11 @@ fn run(command: Command, program: Text, args: List(Text), within: Duration) : Re
       Ok(Output(status: 0, stdout: "1 passed\n", stderr: ""))
   end
 
-  decode_output(command.run_raw(program, args, within))
-end
-
-fn decode_output(result: Result((Int, Bytes, Bytes), Text)) : Result(Output, CommandError)
-  case result
-    Error(raw): Error(parse_error(raw))
-    Ok((status, out_b, err_b)):
-      case (out_b.decode_utf8, err_b.decode_utf8)
-        (Some(stdout), Some(stderr)): Ok(Output(status: status, stdout: stdout, stderr: stderr))
-        _: Error(SpawnFailed(reason: "command output is not valid UTF-8"))
-      end
-  end
+  command.run_exec(program, args, None, within)
 end
 
 fn spawn(command: Command, program: Text, args: List(Text)) : Result(Command.Process, CommandError)
-  case command.spawn_raw(program, args)
-    Error(raw): Error(parse_error(raw))
-    Ok(proc): Ok(proc)
-  end
-end
-
-fn kill(proc: Command.Process) : Result(Unit, CommandError)
-  case proc.kill_raw
-    Error(raw): Error(parse_error(raw))
-    Ok(_): Ok(Unit)
-  end
-end
-
-fn wait(proc: Command.Process, within: Duration) : Result(Output, CommandError)
-  case proc.wait_raw(within)
-    Error(raw): Error(parse_error(raw))
-    Ok((status, out_b, err_b)):
-      case (out_b.decode_utf8, err_b.decode_utf8)
-        (Some(stdout), Some(stderr)): Ok(Output(status: status, stdout: stdout, stderr: stderr))
-        _: Error(SpawnFailed(reason: "command output is not valid UTF-8"))
-      end
-  end
-end
-
-fn poll_output(proc: Command.Process, max_bytes: Int) : Result(Chunk, CommandError)
-  case Command.poll_output_raw(proc, max_bytes)
-    Error(tag): Error(parse_error(tag))
-    Ok((out_b, err_b, eof, code)):
-      status = if eof: Some(code) else: None
-      Ok(Chunk(stdout: out_b, stderr: err_b, eof: eof, status: status))
-  end
+  command.spawn_exec(program, args, None)
 end
 
 test "fake command enforces folder containment and monotonic program allowlists"
