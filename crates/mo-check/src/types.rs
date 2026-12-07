@@ -776,15 +776,7 @@ pub const BUILTIN_CASES: &[BuiltinCase] = &[
         0,
         &[None, None],
     ),
-    process_case(
-        "Process.SwapError",
-        "NotOwner",
-        146,
-        0,
-        4,
-        0,
-        &[None, None],
-    ),
+    process_case("Process.SwapError", "NotOwner", 146, 0, 4, 0, &[None, None]),
     process_case(
         "Process.SwapError",
         "EntryNotFound",

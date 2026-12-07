@@ -2641,7 +2641,10 @@ fn process_swap_and_code_upgraded_verification_accepts_valid_and_rejects_malform
         let swap_err = b.add_choice("Process.SwapError", &cases);
         let res_ty = b.add_choice(
             "Result",
-            &[("Ok", vec![(None, unit)]), ("Error", vec![(None, swap_err)])],
+            &[
+                ("Ok", vec![(None, unit)]),
+                ("Error", vec![(None, swap_err)]),
+            ],
         );
         let mut body = Vec::new();
         emit(

@@ -2690,14 +2690,16 @@ impl ProtocolServer {
                     }
                     if report.code == 0 {
                         let quiesce_guard = match upgrade_sync.as_ref() {
-                            Some(sync) => match UpgradeQuiesceGuard::begin(sync.as_ref(), force_purge) {
-                                Ok(g) => Some(g),
-                                Err(msg) => {
-                                    report.activated = false;
-                                    report.refuse(ErrorCode::UpgradeBusy as u16, "busy", msg);
-                                    None
+                            Some(sync) => {
+                                match UpgradeQuiesceGuard::begin(sync.as_ref(), force_purge) {
+                                    Ok(g) => Some(g),
+                                    Err(msg) => {
+                                        report.activated = false;
+                                        report.refuse(ErrorCode::UpgradeBusy as u16, "busy", msg);
+                                        None
+                                    }
                                 }
-                            },
+                            }
                             None => None,
                         };
                         if report.code == 0

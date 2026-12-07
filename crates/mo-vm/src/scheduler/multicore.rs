@@ -36,9 +36,7 @@ use crate::{
     build_defect_from_stack, frame_size_bytes,
 };
 
-use super::mailbox::{
-    commit_mailbox_transcode, decode_received_entry, validate_mailbox_transcode,
-};
+use super::mailbox::{commit_mailbox_transcode, decode_received_entry, validate_mailbox_transcode};
 use super::types::{
     BlockingIoSuspend, ChildBudget, ClockSleepRequest, ExitReason, IoCompletion, MailboxEntry,
     MessageEncoding, MonitorEntry, PROC_ERR_INVALID_TIMEOUT, PROC_ERR_NOT_ALIVE,
@@ -1500,14 +1498,14 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 }),
             )
             .map_err(|_| ExitReason::OutOfMemory)?;
-        let closure_val = seed
-            .restore(child_heap, &file.types, self.host)
-            .map_err(|err| match err {
-                SpawnSeedError::OutOfMemory | SpawnSeedError::ChildOutOfMemory => {
-                    ExitReason::OutOfMemory
-                }
-                _ => ExitReason::stopped("failed to restore worker closure"),
-            })?;
+        let closure_val =
+            seed.restore(child_heap, &file.types, self.host)
+                .map_err(|err| match err {
+                    SpawnSeedError::OutOfMemory | SpawnSeedError::ChildOutOfMemory => {
+                        ExitReason::OutOfMemory
+                    }
+                    _ => ExitReason::stopped("failed to restore worker closure"),
+                })?;
         let mut stack = VmStack::with_initial_frame(file, seed_fn, vec![mbox_val], stack_bytes);
         let env_slot = fn_def.parameters.len();
         if env_slot < stack.regs.len() {
@@ -1546,14 +1544,14 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 }),
             )
             .map_err(|_| ExitReason::OutOfMemory)?;
-        let closure_val = seed
-            .restore(child_heap, &file.types, self.host)
-            .map_err(|err| match err {
-                SpawnSeedError::OutOfMemory | SpawnSeedError::ChildOutOfMemory => {
-                    ExitReason::OutOfMemory
-                }
-                _ => ExitReason::stopped("failed to restore worker closure"),
-            })?;
+        let closure_val =
+            seed.restore(child_heap, &file.types, self.host)
+                .map_err(|err| match err {
+                    SpawnSeedError::OutOfMemory | SpawnSeedError::ChildOutOfMemory => {
+                        ExitReason::OutOfMemory
+                    }
+                    _ => ExitReason::stopped("failed to restore worker closure"),
+                })?;
         let mut stack = VmStack::with_initial_frame(file, seed_fn, vec![mbox_val], stack_bytes);
         let env_slot = fn_def.parameters.len();
         if env_slot < stack.regs.len() {
@@ -1580,14 +1578,14 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
         }
         let ex_val = alloc_accepted_exchange(child_heap, fn_def.parameters[0].ty, accepted)
             .map_err(|_| ExitReason::OutOfMemory)?;
-        let closure_val = seed
-            .restore(child_heap, &file.types, self.host)
-            .map_err(|err| match err {
-                SpawnSeedError::OutOfMemory | SpawnSeedError::ChildOutOfMemory => {
-                    ExitReason::OutOfMemory
-                }
-                _ => ExitReason::stopped("failed to restore handler closure"),
-            })?;
+        let closure_val =
+            seed.restore(child_heap, &file.types, self.host)
+                .map_err(|err| match err {
+                    SpawnSeedError::OutOfMemory | SpawnSeedError::ChildOutOfMemory => {
+                        ExitReason::OutOfMemory
+                    }
+                    _ => ExitReason::stopped("failed to restore handler closure"),
+                })?;
         let mut stack = VmStack::with_initial_frame(file, seed_fn, vec![ex_val], stack_bytes);
         let env_slot = fn_def.parameters.len();
         if env_slot < stack.regs.len() {
@@ -1614,14 +1612,14 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
         }
         let ex_val = alloc_accepted_exchange(child_heap, fn_def.parameters[0].ty, accepted)
             .map_err(|_| ExitReason::OutOfMemory)?;
-        let closure_val = seed
-            .restore(child_heap, &file.types, self.host)
-            .map_err(|err| match err {
-                SpawnSeedError::OutOfMemory | SpawnSeedError::ChildOutOfMemory => {
-                    ExitReason::OutOfMemory
-                }
-                _ => ExitReason::stopped("failed to restore handler closure"),
-            })?;
+        let closure_val =
+            seed.restore(child_heap, &file.types, self.host)
+                .map_err(|err| match err {
+                    SpawnSeedError::OutOfMemory | SpawnSeedError::ChildOutOfMemory => {
+                        ExitReason::OutOfMemory
+                    }
+                    _ => ExitReason::stopped("failed to restore handler closure"),
+                })?;
         let mut stack = VmStack::with_initial_frame(file, seed_fn, vec![ex_val], stack_bytes);
         let env_slot = fn_def.parameters.len();
         if env_slot < stack.regs.len() {
@@ -1936,7 +1934,8 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
         let Some(main_fn) = cur.main_fn else {
             return Err("new code generation has no main entry".to_string());
         };
-        let new_heap = Heap::new_with_hash_key(self.hub.root_limits.heap_size, self.hub.root_hash_key);
+        let new_heap =
+            Heap::new_with_hash_key(self.hub.root_limits.heap_size, self.hub.root_hash_key);
         let built = crate::build_main_entry_stack(
             cur.image(),
             main_fn,
@@ -2224,12 +2223,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
             .get(proc_gen)
             .unwrap_or_else(|| self.code_server.current())
             .file();
-        let res = finish_blocking_io(
-            proc.heap.as_heap(),
-            &file.types,
-            *pending,
-            completion.done,
-        );
+        let res = finish_blocking_io(proc.heap.as_heap(), &file.types, *pending, completion.done);
         match res {
             Ok(val) => {
                 complete_host_op_local(file, proc, dest_reg, next_pc, val);
@@ -2581,8 +2575,12 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
             }
         }
 
-        let new_stack =
-            VmStack::with_initial_frame(cur_file, new_fn_idx, vec![new_inbox, new_state], stack_bytes);
+        let new_stack = VmStack::with_initial_frame(
+            cur_file,
+            new_fn_idx,
+            vec![new_inbox, new_state],
+            stack_bytes,
+        );
 
         let mut wakes = Vec::new();
         let commit_err = {

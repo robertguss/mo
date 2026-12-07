@@ -594,9 +594,11 @@ pub(crate) fn build_main_entry_stack(
                 )
                 .map_err(|e| Box::new(host_error_to_defect(e.into(), limits.heap_size)))?
             } else {
-                let Some(svc_idx) =
-                    simulation::find_actor_service_for_param(&image.file, main_fn, param_idx as u32)
-                else {
+                let Some(svc_idx) = simulation::find_actor_service_for_param(
+                    &image.file,
+                    main_fn,
+                    param_idx as u32,
+                ) else {
                     return Err(Box::new(Defect {
                         reason: "unknown actor parameter in main".to_string(),
                         limit_name: None,

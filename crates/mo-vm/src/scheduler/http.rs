@@ -905,7 +905,13 @@ impl Scheduler<'_, '_, '_> {
                             continue;
                         };
                         let types = &self.file_for_gen(p.generation).types;
-                        poll_fake_body_reader(&reader, max_bytes, p.heap.as_heap(), types, result_ty)
+                        poll_fake_body_reader(
+                            &reader,
+                            max_bytes,
+                            p.heap.as_heap(),
+                            types,
+                            result_ty,
+                        )
                     };
                     match poll {
                         FakePoll::Pending => {

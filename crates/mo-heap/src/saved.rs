@@ -1770,6 +1770,9 @@ mod tests {
             unreachable!("expected record");
         };
         assert_eq!(rf[3].as_text(), "cross-gen");
-        assert_eq!(retag_message_type(&same_gen, 99, 6), Err(SavedError::Invalid));
+        assert_eq!(
+            retag_message_type(&same_gen, 99, 6),
+            Err(SavedError::Invalid)
+        );
     }
 }

@@ -916,14 +916,17 @@ end
         "expected shrunk code_swap fault: {stdout}"
     );
     assert!(
-        stdout.contains("reproduce: mo test --sim --seed ")
-            && stdout.contains("--sim-code-swaps"),
+        stdout.contains("reproduce: mo test --sim --seed ") && stdout.contains("--sim-code-swaps"),
         "expected --sim-code-swaps reproduce command: {stdout}"
     );
     let seed = stdout
         .split("sim seed ")
         .nth(1)
-        .map(|s| s.chars().take_while(char::is_ascii_digit).collect::<String>())
+        .map(|s| {
+            s.chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+        })
         .and_then(|d| d.parse::<u64>().ok())
         .ok_or("missing sim seed in shrunk output")?;
 
@@ -1470,7 +1473,10 @@ fn live_mo_serve_overlapping_push_refusal_and_force_purge() -> TestResult<()> {
     );
     let (vst, vbody) = http_get_text(port, "/ver")?;
     assert_eq!(vst, 200);
-    assert_eq!(vbody, "v2", "current generation must remain v2 after refusal");
+    assert_eq!(
+        vbody, "v2",
+        "current generation must remain v2 after refusal"
+    );
 
     let push3_purge = Command::new(mo_bin())
         .args([

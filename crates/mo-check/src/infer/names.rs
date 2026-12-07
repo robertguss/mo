@@ -7,9 +7,7 @@ use crate::abilities::ParamConstraints;
 
 use crate::ids::{DataSigId, ModuleId, NativeSigId, SymIdx, SymRef, TypeId};
 use crate::modules::{ModuleScope, is_source_builtin};
-use crate::types::{
-    SourceTypeKind, TypeOwner, builtin_case_by_name_for_type, builtin_type_arity,
-};
+use crate::types::{SourceTypeKind, TypeOwner, builtin_case_by_name_for_type, builtin_type_arity};
 
 use super::{
     Capture, CapturePath, CapturePathId, CaptureWrite, CaptureWriteId, Dispatch, DispatchId,
@@ -364,11 +362,13 @@ impl<'a> InferState<'a> {
         }
     }
 
-    pub(crate) fn expected_builtin_type_name(&mut self, expected: Option<TermId>) -> Option<String> {
+    pub(crate) fn expected_builtin_type_name(
+        &mut self,
+        expected: Option<TermId>,
+    ) -> Option<String> {
         let tid = self.root(expected?);
         let shape = &self.terms[tid.index()].shape;
-        (shape.kind == SourceTypeKind::Named && shape.module.is_none())
-            .then(|| shape.name.clone())
+        (shape.kind == SourceTypeKind::Named && shape.module.is_none()).then(|| shape.name.clone())
     }
 
     pub(crate) fn resolve_builtin_case(

@@ -311,7 +311,9 @@ fn run_fuzz_seed(
                             MailboxEntry::Signal(SignalKind::Down { target_pid, .. }) => {
                                 seen_down.insert((mbox_id, target_pid));
                             }
-                            MailboxEntry::Signal(SignalKind::Exit { .. } | SignalKind::CodeSwap) => {}
+                            MailboxEntry::Signal(
+                                SignalKind::Exit { .. } | SignalKind::CodeSwap,
+                            ) => {}
                         }
                     }
                 }

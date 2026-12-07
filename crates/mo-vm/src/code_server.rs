@@ -158,7 +158,13 @@ impl<'a> CodeServer<'a> {
         external_actors: HashMap<u32, Arc<dyn ActorBackend>>,
     ) -> Self {
         Self {
-            current: CodeGeneration::owned(1, image, Some(main_fn), actors_by_name, external_actors),
+            current: CodeGeneration::owned(
+                1,
+                image,
+                Some(main_fn),
+                actors_by_name,
+                external_actors,
+            ),
             old: None,
         }
     }

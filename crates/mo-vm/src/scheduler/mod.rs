@@ -850,8 +850,7 @@ impl Scheduler<'_, '_, '_> {
                     }
                     let mut overflow_pids = Vec::new();
                     for mbox_id in mboxes_to_signal {
-                        if let Err(victim) =
-                            self.try_enqueue_signal(mbox_id, SignalKind::CodeSwap)
+                        if let Err(victim) = self.try_enqueue_signal(mbox_id, SignalKind::CodeSwap)
                         {
                             overflow_pids.push(victim);
                         }
@@ -1244,13 +1243,12 @@ impl Scheduler<'_, '_, '_> {
             return;
         };
         let proc_gen = proc.generation;
-        let file = self.code_server.get(proc_gen).unwrap_or_else(|| self.code_server.current()).file();
-        let res = finish_blocking_io(
-            proc.heap.as_heap(),
-            &file.types,
-            *pending,
-            completion.done,
-        );
+        let file = self
+            .code_server
+            .get(proc_gen)
+            .unwrap_or_else(|| self.code_server.current())
+            .file();
+        let res = finish_blocking_io(proc.heap.as_heap(), &file.types, *pending, completion.done);
         match res {
             Ok(val) => {
                 complete_host_op(file, proc, dest_reg, next_pc, val);

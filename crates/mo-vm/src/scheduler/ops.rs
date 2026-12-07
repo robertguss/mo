@@ -28,10 +28,10 @@ use super::types::{
     PROC_ERR_INVALID_TIMEOUT, PROC_ERR_NOT_ALIVE, PROC_ERR_NOT_OWNER, PROC_ERR_TOO_MANY_LINKS,
     PROC_ERR_TOO_MANY_MONITORS, ProcHeap, ProcState, ProcessOpRequest, ProcessVm, ProcessesCap,
     RECV_ERR_CLOSED, RECV_ERR_TIMED_OUT, RecvWaiter, SEND_ERR_DEAD, SEND_ERR_FULL,
-    SEND_ERR_TOO_LARGE, SPAWN_ERR_INVALID_OPTIONS, SPAWN_ERR_SHUTDOWN,
-    SPAWN_ERR_TOO_MANY_CHILDREN, SPAWN_ERR_TOO_MANY_MAILBOXES, SWAP_ERR_ENTRY_NOT_FOUND,
-    SWAP_ERR_NOT_OWNER, SWAP_ERR_SCHEMA_MISMATCH, SWAP_ERR_UNTRANSFERABLE_STATE, SendWaiter,
-    SignalKind, StopWaiter, TimerEvent, WaitState,
+    SEND_ERR_TOO_LARGE, SPAWN_ERR_INVALID_OPTIONS, SPAWN_ERR_SHUTDOWN, SPAWN_ERR_TOO_MANY_CHILDREN,
+    SPAWN_ERR_TOO_MANY_MAILBOXES, SWAP_ERR_ENTRY_NOT_FOUND, SWAP_ERR_NOT_OWNER,
+    SWAP_ERR_SCHEMA_MISMATCH, SWAP_ERR_UNTRANSFERABLE_STATE, SendWaiter, SignalKind, StopWaiter,
+    TimerEvent, WaitState,
 };
 use super::{Scheduler, complete_host_op};
 
@@ -392,10 +392,10 @@ impl Scheduler<'_, '_, '_> {
             let Some(proc) = self.procs.get(&pid) else {
                 return;
             };
-            let file = self.code_server.get(parent_gen).map_or_else(
-                || self.code_server.current().file(),
-                |g| g.file(),
-            );
+            let file = self
+                .code_server
+                .get(parent_gen)
+                .map_or_else(|| self.code_server.current().file(), |g| g.file());
             WorkerClosureSeed::snapshot(
                 proc.heap.as_heap(),
                 file,
@@ -1330,10 +1330,10 @@ impl Scheduler<'_, '_, '_> {
         let Some(proc_gen) = self.procs.get(&pid).map(|p| p.generation) else {
             return;
         };
-        let file = self.code_server.get(proc_gen).map_or_else(
-            || self.code_server.current().file(),
-            |g| g.file(),
-        );
+        let file = self
+            .code_server
+            .get(proc_gen)
+            .map_or_else(|| self.code_server.current().file(), |g| g.file());
         if let Some(proc) = self.procs.get_mut(&pid) {
             complete_host_op(file, proc, dest_reg, next_pc, val);
             self.ready_queue.push_back(pid);
@@ -1390,10 +1390,10 @@ impl Scheduler<'_, '_, '_> {
         };
         match res {
             Ok(val) => {
-                let file = self.code_server.get(proc_gen).map_or_else(
-                    || self.code_server.current().file(),
-                    |g| g.file(),
-                );
+                let file = self
+                    .code_server
+                    .get(proc_gen)
+                    .map_or_else(|| self.code_server.current().file(), |g| g.file());
                 if let Some(proc) = self.procs.get_mut(&pid) {
                     complete_host_op(file, proc, dest_reg, next_pc, val);
                     if push_ready {
@@ -1437,7 +1437,13 @@ impl Scheduler<'_, '_, '_> {
             .inner
             .downcast_ref::<MailboxHandle>()
         else {
-            self.finish_swap_err(pid, req.dest_reg, req.result_ty, req.next_pc, SWAP_ERR_NOT_OWNER);
+            self.finish_swap_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                SWAP_ERR_NOT_OWNER,
+            );
             return;
         };
         let primary_mailbox_id = mbox.mailbox_id;
@@ -1445,7 +1451,13 @@ impl Scheduler<'_, '_, '_> {
             || mbox.owner_pid != pid
             || !self.mailboxes.contains_key(&primary_mailbox_id)
         {
-            self.finish_swap_err(pid, req.dest_reg, req.result_ty, req.next_pc, SWAP_ERR_NOT_OWNER);
+            self.finish_swap_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                SWAP_ERR_NOT_OWNER,
+            );
             return;
         }
         let Some(old_slot) = self.code_server.get(old_gen) else {
@@ -1497,20 +1509,24 @@ impl Scheduler<'_, '_, '_> {
         let old_state_ty = req.arg_types[2];
         let cur_state_ty = cur_fn.parameters[1].ty;
 
-        let primary_schema =
-            match verify_message_schema_equal(&old_file.types, old_msg_ty, &cur_file.types, cur_msg_ty) {
-                Ok(s) => s,
-                Err(_) => {
-                    self.finish_swap_err(
-                        pid,
-                        req.dest_reg,
-                        req.result_ty,
-                        req.next_pc,
-                        SWAP_ERR_SCHEMA_MISMATCH,
-                    );
-                    return;
-                }
-            };
+        let primary_schema = match verify_message_schema_equal(
+            &old_file.types,
+            old_msg_ty,
+            &cur_file.types,
+            cur_msg_ty,
+        ) {
+            Ok(s) => s,
+            Err(_) => {
+                self.finish_swap_err(
+                    pid,
+                    req.dest_reg,
+                    req.result_ty,
+                    req.next_pc,
+                    SWAP_ERR_SCHEMA_MISMATCH,
+                );
+                return;
+            }
+        };
 
         let stack_bytes = frame_size_bytes(cur_fn.register_types.len());
         if proc_limits.call_depth < 1 || stack_bytes > proc_limits.stack_size {
@@ -1559,7 +1575,13 @@ impl Scheduler<'_, '_, '_> {
         let (new_state, retained_mailboxes) = match rehydrate_res {
             Ok(pair) => pair,
             Err(SwapStateError::NotOwner) => {
-                self.finish_swap_err(pid, req.dest_reg, req.result_ty, req.next_pc, SWAP_ERR_NOT_OWNER);
+                self.finish_swap_err(
+                    pid,
+                    req.dest_reg,
+                    req.result_ty,
+                    req.next_pc,
+                    SWAP_ERR_NOT_OWNER,
+                );
                 return;
             }
             Err(SwapStateError::SchemaMismatch) => {
@@ -1590,7 +1612,13 @@ impl Scheduler<'_, '_, '_> {
 
         for rm in &retained_mailboxes {
             let Some(slot) = self.mailboxes.get(&rm.mailbox_id) else {
-                self.finish_swap_err(pid, req.dest_reg, req.result_ty, req.next_pc, SWAP_ERR_NOT_OWNER);
+                self.finish_swap_err(
+                    pid,
+                    req.dest_reg,
+                    req.result_ty,
+                    req.next_pc,
+                    SWAP_ERR_NOT_OWNER,
+                );
                 return;
             };
             let schema_buf;
@@ -1647,8 +1675,12 @@ impl Scheduler<'_, '_, '_> {
             }
         }
 
-        let new_stack =
-            VmStack::with_initial_frame(cur_file, new_fn_idx, vec![new_inbox, new_state], stack_bytes);
+        let new_stack = VmStack::with_initial_frame(
+            cur_file,
+            new_fn_idx,
+            vec![new_inbox, new_state],
+            stack_bytes,
+        );
 
         for rm in &retained_mailboxes {
             if let Some(slot) = self.mailboxes.get_mut(&rm.mailbox_id) {

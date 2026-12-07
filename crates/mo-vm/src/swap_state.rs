@@ -356,8 +356,14 @@ impl<'a> SwapStateCtx<'a> {
         }
         match cap_kind {
             Capability::Pid => {
-                let old_msg_ty = *ot.parameters.first().ok_or(SwapStateError::SchemaMismatch)?;
-                let cur_msg_ty = *ct.parameters.first().ok_or(SwapStateError::SchemaMismatch)?;
+                let old_msg_ty = *ot
+                    .parameters
+                    .first()
+                    .ok_or(SwapStateError::SchemaMismatch)?;
+                let cur_msg_ty = *ct
+                    .parameters
+                    .first()
+                    .ok_or(SwapStateError::SchemaMismatch)?;
                 verify_message_schema_equal(
                     &self.old_file.types,
                     old_msg_ty,
@@ -373,8 +379,14 @@ impl<'a> SwapStateCtx<'a> {
                     .map_err(|_| SwapStateError::OutOfMemory)
             }
             Capability::Mailbox => {
-                let old_msg_ty = *ot.parameters.first().ok_or(SwapStateError::SchemaMismatch)?;
-                let cur_msg_ty = *ct.parameters.first().ok_or(SwapStateError::SchemaMismatch)?;
+                let old_msg_ty = *ot
+                    .parameters
+                    .first()
+                    .ok_or(SwapStateError::SchemaMismatch)?;
+                let cur_msg_ty = *ct
+                    .parameters
+                    .first()
+                    .ok_or(SwapStateError::SchemaMismatch)?;
                 let mbox = cap
                     .inner
                     .downcast_ref::<MailboxHandle>()
@@ -494,8 +506,14 @@ impl<'a> SwapStateCtx<'a> {
                     return Err(SwapStateError::UntransferableState);
                 }
                 if matches!(ot.capability, Some(Capability::Pid | Capability::Mailbox)) {
-                    let op = *ot.parameters.first().ok_or(SwapStateError::SchemaMismatch)?;
-                    let cp = *ct.parameters.first().ok_or(SwapStateError::SchemaMismatch)?;
+                    let op = *ot
+                        .parameters
+                        .first()
+                        .ok_or(SwapStateError::SchemaMismatch)?;
+                    let cp = *ct
+                        .parameters
+                        .first()
+                        .ok_or(SwapStateError::SchemaMismatch)?;
                     verify_message_schema_equal(
                         &self.old_file.types,
                         op,
