@@ -12,7 +12,8 @@ use mo_core::{check_program_services, print_program};
 use mo_def::ErrorCode;
 use mo_def::limits::{
     MO_CLI_CHECK_SIZE, MO_LIMIT_BYTECODE_TEXT_SIZE, MO_LIMIT_CHECK_CPU_SECONDS,
-    MO_LIMIT_CHECK_MEMORY, MO_LIMIT_CORE_TEXT_SIZE, MO_LIMIT_FIX_ROUNDS, MO_SOURCE_STACK_SIZE,
+    MO_LIMIT_CHECK_MEMORY, MO_LIMIT_CORE_TEXT_SIZE, MO_LIMIT_FIX_ROUNDS, MO_LIMIT_STATECHART_DEPTH,
+    MO_LIMIT_STATECHART_STATES, MO_SOURCE_STACK_SIZE,
 };
 use mo_lower::{LowerOptions, lower_services, lower_test_services, lower_with_options};
 
@@ -743,6 +744,7 @@ pub fn execute_cli(
         Command::Lsp => return crate::lsp_cmd::run_lsp(cli, output, errors),
         Command::Deps => return crate::deps_cmd::run_deps(cli, output, errors),
         Command::Kit => return crate::kit_cmd::run_kit(cli, output, errors),
+        Command::Statechart => return run_statechart_cmd(cli, output, errors),
         Command::Rewind => {
             return run_on_source_stack(|| crate::rewind_cmd::run_rewind(cli, output, errors))
                 .unwrap_or_else(|reason| {
@@ -1199,4 +1201,167 @@ pub fn resolve_library_dir(cli: &Cli) -> Option<PathBuf> {
         .as_deref()
         .map(|raw| bytes_to_path(raw).into_owned())
         .or_else(default_library_root)
+}
+
+fn run_statechart_cmd(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
+    let cli_owned = cli.clone();
+    match run_on_source_stack(move || {
+        let mut out_buf = Vec::new();
+        let mut err_buf = Vec::new();
+        let status = run_statechart_inner(&cli_owned, &mut out_buf, &mut err_buf);
+        (status, out_buf, err_buf)
+    }) {
+        Ok((status, out_buf, err_buf)) => {
+            if !out_buf.is_empty() {
+                let _ = output.write_all(&out_buf);
+                let _ = output.flush();
+            }
+            if !err_buf.is_empty() {
+                let _ = errors.write_all(&err_buf);
+                let _ = errors.flush();
+            }
+            status
+        }
+        Err(reason) => {
+            let _ = writeln!(
+                errors,
+                "mo statechart: could not prepare pipeline stack: {reason}"
+            );
+            1
+        }
+    }
+}
+
+fn run_statechart_inner(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
+    let mut sources = SourceMap::new();
+    let mut diags = DiagBag::default();
+    let load_opts = load_options_for(cli);
+    let entry = cli.file(0);
+    let Some(modules) = load_program_bytes(&mut sources, entry, &load_opts, &mut diags) else {
+        let _ = write_diagnostics(
+            errors,
+            output,
+            cli.json,
+            Command::Statechart,
+            &sources,
+            &mut diags,
+            None,
+        );
+        return 1;
+    };
+    if diags.has_any() {
+        let _ = write_diagnostics(
+            errors,
+            output,
+            cli.json,
+            Command::Statechart,
+            &sources,
+            &mut diags,
+            None,
+        );
+        return 1;
+    }
+    let Some(mut program) = check_program(Some(&sources), modules, &mut diags) else {
+        let _ = write_diagnostics(
+            errors,
+            output,
+            cli.json,
+            Command::Statechart,
+            &sources,
+            &mut diags,
+            None,
+        );
+        return 1;
+    };
+    if diags.has_any() {
+        let _ = write_diagnostics(
+            errors,
+            output,
+            cli.json,
+            Command::Statechart,
+            &sources,
+            &mut diags,
+            None,
+        );
+        return 1;
+    }
+
+    let actor = match cli.actor.as_deref() {
+        None => None,
+        Some(raw) => match std::str::from_utf8(raw) {
+            Ok(s) => Some(s),
+            Err(_) => {
+                let _ = writeln!(errors, "mo statechart: --actor must be valid UTF-8");
+                return 2;
+            }
+        },
+    };
+    let view = match cli.view.as_deref() {
+        None => None,
+        Some(raw) => match std::str::from_utf8(raw) {
+            Ok(s) => Some(s),
+            Err(_) => {
+                let _ = writeln!(errors, "mo statechart: --view must be valid UTF-8");
+                return 2;
+            }
+        },
+    };
+
+    let opts = mo_test::statechart::StatechartOptions {
+        actor,
+        view,
+        max_states: cli.max_states.unwrap_or(MO_LIMIT_STATECHART_STATES as u32),
+        max_depth: cli
+            .statechart_max_depth
+            .unwrap_or(MO_LIMIT_STATECHART_DEPTH as u32),
+        allow_violations: cli.allow_violations,
+        limits: cli.limits,
+    };
+
+    let report = match mo_test::statechart::explore_statechart(&mut program, &sources, &opts) {
+        Ok(r) => r,
+        Err(msg) => {
+            let _ = writeln!(errors, "mo statechart: {msg}");
+            let _ = errors.flush();
+            return 1;
+        }
+    };
+
+    if let Some(dest_raw) = cli.to_test_path.as_deref() {
+        let dest = bytes_to_path(dest_raw);
+        let entry_src = std::fs::read_to_string(cli.file_path(0)).unwrap_or_default();
+        let test_src =
+            mo_test::statechart::render_statechart_test(&entry_src, &report, Some(dest.as_ref()));
+        if let Err(err) = std::fs::write(dest.as_ref(), test_src) {
+            let _ = writeln!(
+                errors,
+                "mo statechart: could not write {}: {err}",
+                dest.display()
+            );
+            let _ = errors.flush();
+            return 1;
+        }
+    }
+
+    if cli.json {
+        if !write_version(output, Command::Statechart) {
+            let _ = writeln!(errors, "mo: could not write version record");
+            return 1;
+        }
+        let line = mo_test::statechart::render_statechart_json(&report);
+        if output.write_all(line.as_bytes()).is_err() || output.flush().is_err() {
+            return 1;
+        }
+    } else {
+        let text = mo_test::statechart::render_statechart_text(&report);
+        if output.write_all(text.as_bytes()).is_err() || output.flush().is_err() {
+            return 1;
+        }
+    }
+
+    if report.violation.is_some() && !cli.allow_violations {
+        1
+    } else {
+        0
+    }
 }

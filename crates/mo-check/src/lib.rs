@@ -73,7 +73,7 @@ pub use program::{CheckOptions, check_program, check_program_with_options};
 pub use recursion::check_recursion;
 pub use services::{
     check_migration_entry, check_migration_entry_for_actor, check_query_entry,
-    check_query_entry_for_actor, find_durable_actor,
+    check_query_entry_for_actor, check_statechart_view_entry, find_durable_actor,
 };
 pub use signatures::{
     AbilityMethodSignature, AbilitySignature, DataSignature, FieldSignature, FunctionSignature,

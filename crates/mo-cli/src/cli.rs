@@ -5,7 +5,8 @@ use std::path::Path;
 use mo_def::limits::{
     MO_CLI_ARGUMENT_BYTES, MO_CLI_ARGUMENT_SIZE, MO_CLI_ARGUMENTS, MO_DOOR_PLAN_INPUTS,
     MO_DOOR_PLAN_SEQUENCES, MO_LIMIT_CHAOS_RUNS, MO_LIMIT_CHECK_WALL_US, MO_LIMIT_INSTALL_NAME,
-    MO_LIMIT_QUERY_WORK, MO_LIMIT_TEST_JOBS,
+    MO_LIMIT_QUERY_WORK, MO_LIMIT_STATECHART_MAX_DEPTH, MO_LIMIT_STATECHART_MAX_STATES,
+    MO_LIMIT_TEST_JOBS,
 };
 use mo_vm::Limits;
 use thiserror::Error;
@@ -40,6 +41,7 @@ pub enum Command {
     Doc = 22,
     Build = 23,
     Kit = 24,
+    Statechart = 25,
 }
 
 impl Command {
@@ -62,6 +64,7 @@ impl Command {
             Self::Diff => Some("diff"),
             Self::Push => Some("push"),
             Self::Kit => Some("kit"),
+            Self::Statechart => Some("statechart"),
             Self::Run
             | Self::Format
             | Self::Doc
@@ -104,6 +107,7 @@ impl Command {
             Self::Lsp => "lsp",
             Self::Deps => "deps",
             Self::Kit => "kit",
+            Self::Statechart => "statechart",
             Self::Version => "--version",
             Self::Help => "--help",
         }
@@ -204,6 +208,11 @@ pub struct Cli {
     pub kit_from: Option<Vec<u8>>,
     pub force: bool,
     pub recipe: Option<Vec<u8>>,
+    pub view: Option<Vec<u8>>,
+    pub max_states: Option<u32>,
+    pub statechart_max_depth: Option<u32>,
+    pub to_test_path: Option<Vec<u8>>,
+    pub allow_violations: bool,
 }
 
 impl Default for Cli {
@@ -292,6 +301,11 @@ impl Default for Cli {
             kit_from: None,
             force: false,
             recipe: None,
+            view: None,
+            max_states: None,
+            statechart_max_depth: None,
+            to_test_path: None,
+            allow_violations: false,
         }
     }
 }
@@ -621,6 +635,10 @@ enum FlagId {
     KitFrom,
     Force,
     Recipe,
+    View,
+    MaxStates,
+    StatechartToTest,
+    AllowViolations,
 }
 
 impl FlagId {
@@ -682,6 +700,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
             Command::Diff,
             Command::Rewind,
             Command::Kit,
+            Command::Statechart,
         ]),
     },
     FlagSpec {
@@ -745,7 +764,12 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         repeated: false,
         value: FlagValue::Count,
         maximum: u32::MAX as u64,
-        commands: cmd_mask(&[Command::Run, Command::Test, Command::Query]),
+        commands: cmd_mask(&[
+            Command::Run,
+            Command::Test,
+            Command::Query,
+            Command::Statechart,
+        ]),
     },
     FlagSpec {
         id: FlagId::MaxHeap,
@@ -1207,6 +1231,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
             Command::Rewind,
             Command::Mcp,
             Command::Lsp,
+            Command::Statechart,
         ]),
     },
     FlagSpec {
@@ -1388,7 +1413,44 @@ const FLAGS_TABLE: &[FlagSpec] = &[
             Command::Query,
             Command::Rehearse,
             Command::History,
+            Command::Statechart,
         ]),
+    },
+    FlagSpec {
+        id: FlagId::View,
+        name: b"--view",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Text,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Statechart]),
+    },
+    FlagSpec {
+        id: FlagId::MaxStates,
+        name: b"--max-states",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Count,
+        maximum: MO_LIMIT_STATECHART_MAX_STATES,
+        commands: cmd_mask(&[Command::Statechart]),
+    },
+    FlagSpec {
+        id: FlagId::StatechartToTest,
+        name: b"--to-test",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Text,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Statechart]),
+    },
+    FlagSpec {
+        id: FlagId::AllowViolations,
+        name: b"--allow-violations",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Statechart]),
     },
 ];
 
@@ -1462,7 +1524,21 @@ fn set_flag(
         }
         FlagId::In => out.module = op_bytes(),
         FlagId::MaxStack => out.limits.stack_size = n as usize,
-        FlagId::MaxDepth => out.limits.call_depth = n as u32,
+        FlagId::MaxDepth => {
+            if out.command == Command::Statechart {
+                if n > MO_LIMIT_STATECHART_MAX_DEPTH {
+                    return Err(refuse_maximum(
+                        "statechart --max-depth exceeds maximum ",
+                        MO_LIMIT_STATECHART_MAX_DEPTH,
+                        "",
+                        operand.unwrap_or(&[]),
+                    ));
+                }
+                out.statechart_max_depth = Some(n as u32);
+            } else {
+                out.limits.call_depth = n as u32;
+            }
+        }
         FlagId::MaxHeap => out.limits.heap_size = n as usize,
         FlagId::Calls => out.calls = n as u32,
         FlagId::Seconds => out.seconds = n as u32,
@@ -1554,6 +1630,10 @@ fn set_flag(
         FlagId::KitFrom => out.kit_from = op_bytes(),
         FlagId::Force => out.force = true,
         FlagId::Recipe => out.recipe = op_bytes(),
+        FlagId::View => out.view = op_bytes(),
+        FlagId::MaxStates => out.max_states = Some(n as u32),
+        FlagId::StatechartToTest => out.to_test_path = op_bytes(),
+        FlagId::AllowViolations => out.allow_violations = true,
     }
     Ok(())
 }
@@ -1575,7 +1655,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     if argv.len() < 2 {
         return Err(refuse(
             "expected a command: check, run, test, format, fix, guide, doc, emit, build, serve, \
-             fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp, deps or kit",
+             fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp, deps, kit or statechart",
             None,
             None,
         ));
@@ -1700,12 +1780,13 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
         (b"lsp", Command::Lsp),
         (b"deps", Command::Deps),
         (b"kit", Command::Kit),
+        (b"statechart", Command::Statechart),
     ];
 
     let Some((_, cmd)) = COMMAND_NAMES.iter().find(|(name, _)| *name == command) else {
         return Err(refuse(
             "unknown command (expected check, run, test, format, fix, guide, doc, emit, build, serve, \
-             fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp, deps or kit)",
+             fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp, deps, kit or statechart)",
             Some(command),
             None,
         ));
@@ -1728,13 +1809,18 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
                 out.help = true;
                 return Ok(out);
             }
-            let Some(spec) = FLAGS_TABLE.iter().find(|spec| {
+            let matches_name = |spec: &&FlagSpec| {
                 if spec.prefix {
                     arg.starts_with(spec.name)
                 } else {
                     arg == spec.name
                 }
-            }) else {
+            };
+            let Some(spec) = FLAGS_TABLE
+                .iter()
+                .find(|spec| matches_name(spec) && (spec.commands & out.command.bit()) != 0)
+                .or_else(|| FLAGS_TABLE.iter().find(matches_name))
+            else {
                 return Err(refuse("unknown flag", Some(arg), None));
             };
             if (spec.commands & out.command.bit()) == 0 {
@@ -1813,6 +1899,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
                     | Command::Replay
                     | Command::Push
                     | Command::Install
+                    | Command::Statechart
             )
         {
             return Err(refuse("command takes exactly one file", Some(arg), None));
@@ -2389,6 +2476,19 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
             "PATH",
             "verify an implementation against a Spec Recipe directory or recipe.toml",
         ),
+        FlagId::View => (
+            "MOD.FN",
+            "pure fn(State) : Text function for custom statechart node labels",
+        ),
+        FlagId::MaxStates => ("N", "maximum concrete states to explore (default 512)"),
+        FlagId::StatechartToTest => (
+            "PATH",
+            "write a runnable Mo test replaying the shortest counterexample",
+        ),
+        FlagId::AllowViolations => (
+            "",
+            "exit 0 even when statechart exploration finds a promise violation",
+        ),
     }
 }
 
@@ -2486,6 +2586,10 @@ fn command_help_summary(command: Command) -> (&'static str, &'static str) {
             "usage: mo kit <list | show <name> | add <name>> [FLAGS]",
             "Inspect or copy audited pure-Mo kits into your codebase as owned source files.",
         ),
+        Command::Statechart => (
+            "usage: mo statechart FILE [FLAGS]",
+            "Explore an actor's reachable states, verify promises, and emit a Mermaid statechart.",
+        ),
         Command::Version | Command::Help => (
             "usage: mo <command> [FLAGS] [ARGS...]",
             "Pure-Rust Mo compiler, tester, and runtime.",
@@ -2528,6 +2632,7 @@ pub fn format_help(command: Option<Command>) -> String {
                 Command::Lsp,
                 Command::Deps,
                 Command::Kit,
+                Command::Statechart,
             ];
             for &cmd in ALL_COMMANDS {
                 let (_, desc) = command_help_summary(cmd);

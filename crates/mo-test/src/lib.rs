@@ -15,6 +15,7 @@ pub mod recovery;
 pub mod render;
 pub mod runner;
 pub mod service_tests;
+pub mod statechart;
 pub mod strength;
 
 #[cfg(test)]

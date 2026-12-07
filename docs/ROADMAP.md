@@ -15,8 +15,8 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 ## Current Position
 
 - **Active Phase:** Phase 5 — Deterministic Verification Suite (`pstack` in Mo)
-- **Active Milestone:** `5.1` `mo statechart` on Real Mo Actors `[GATE]`
-- **Next Required Action:** Review and ratify Phase 5 Design Memo before starting Milestone `5.1`.
+- **Active Milestone:** `5.2` `mo diff` Spec-Weakening Alarm & `mo test --receipt`
+- **Next Required Action:** Implement Milestone `5.2` (`mo diff` 6 Trust Receipt alarms with `exit 3`, auto-rehearse, and `mo test --receipt`).
 
 | Phase | Focus | Progress | Status |
 | --- | --- | --- | --- |
@@ -24,7 +24,7 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 | **Phase 2** | BEAM Process Runtime & VOPR Simulator | 3 / 3 | Done |
 | **Phase 3** | Thin `HttpServer` Brick & Pure-Mo Web / Arvo | 3 / 3 | Done |
 | **Phase 4** | Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain | 2 / 2 | Done |
-| **Phase 5** | Deterministic Verification Suite (`pstack` in Mo) | 0 / 4 | Pending |
+| **Phase 5** | Deterministic Verification Suite (`pstack` in Mo) | 1 / 4 | In Progress |
 | **Phase 6** | Performance, Hot Code Swap, Cranelift & Pressure Testing | 0 / 4 | Pending |
 
 ---
@@ -167,7 +167,7 @@ Harden the standard library to Tiger Style standards and build Mo's four-layer s
 
 Compile high-signal verification practices into deterministic `mo` compiler and CLI commands.
 
-- [ ] **5.1 `mo statechart` on Real Mo Actors `[GATE]`**
+- [x] **5.1 `mo statechart` on Real Mo Actors `[GATE]`**
   - **Build:** Bounded state-space explorer over compiled Mo `actor` / `durable actor` bytecode
     emitting a plain-English Mermaid statechart, flagging any `promise` violation with its shortest
     real-code counterexample, and exporting regression tests via `--to-test`.
