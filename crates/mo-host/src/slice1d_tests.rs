@@ -84,11 +84,11 @@ struct Slice1dFixture {
     sqlite_val: u32,
     res_db: u32,
     res_sql_unit: u32,
-    res_sql_raw: u32,
+    res_sql_exec: u32,
     res_sql_rows: u32,
     cmd_cap: u32,
     opt_bytes: u32,
-    res_cmd_raw: u32,
+    res_cmd_output: u32,
 }
 
 impl Slice1dFixture {
@@ -357,9 +357,9 @@ impl Slice1dFixture {
 
         let res_db = push(make_result_type(db_cap, sql_err));
         let res_sql_unit = push(make_result_type(unit, sql_err));
-        let res_sql_raw = push(make_result_type(exec_rec, sql_err));
+        let res_sql_exec = push(make_result_type(exec_rec, sql_err));
         let res_sql_rows = push(make_result_type(sql_rows, sql_err));
-        for rty in [res_db, res_sql_unit, res_sql_raw, res_sql_rows] {
+        for rty in [res_db, res_sql_unit, res_sql_exec, res_sql_rows] {
             layouts.push(LayoutDef {
                 kind: LayoutKind::Case,
                 ty: rty,
@@ -469,10 +469,10 @@ impl Slice1dFixture {
             },
         ];
         let cmd_err = push(cmd_err_def);
-        let res_cmd_raw = push(make_result_type(cmd_out, cmd_err));
+        let res_cmd_output = push(make_result_type(cmd_out, cmd_err));
         layouts.push(LayoutDef {
             kind: LayoutKind::Case,
-            ty: res_cmd_raw,
+            ty: res_cmd_output,
             case_index: 1,
             function: NO_INDEX,
             fields: vec![cmd_err],
@@ -494,11 +494,11 @@ impl Slice1dFixture {
             sqlite_val,
             res_db,
             res_sql_unit,
-            res_sql_raw,
+            res_sql_exec,
             res_sql_rows,
             cmd_cap,
             opt_bytes,
-            res_cmd_raw,
+            res_cmd_output,
         }
     }
 }
@@ -999,7 +999,7 @@ fn sqlite_real_confinement_authorizer_limits_and_fake_parity() {
             &heap,
             &fx.types,
             HostOpId::SqliteExecute,
-            fx.res_sql_raw,
+            fx.res_sql_exec,
             &[
                 db.clone(),
                 heap.alloc_text("INSERT INTO items VALUES (?, ?, ?, ?, ?)".into())
@@ -1009,7 +1009,7 @@ fn sqlite_real_confinement_authorizer_limits_and_fake_parity() {
         )
         .unwrap();
     assert_eq!(
-        value_print(&fx.types, fx.res_sql_raw, &exec_res),
+        value_print(&fx.types, fx.res_sql_exec, &exec_res),
         "Ok(Sqlite.ExecResult(changes: 1, last_insert_rowid: 7))"
     );
 
@@ -1201,7 +1201,7 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
                 &heap,
                 &fx.types,
                 HostOpId::CommandRunExec,
-                fx.res_cmd_raw,
+                fx.res_cmd_output,
                 &[
                     cmd.clone(),
                     prog_echo.clone(),
@@ -1223,7 +1223,7 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
             &heap,
             &fx.types,
             HostOpId::CommandRunExec,
-            fx.res_cmd_raw,
+            fx.res_cmd_output,
             &[
                 cmd.clone(),
                 prog_echo.clone(),
@@ -1244,7 +1244,7 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
             &heap,
             &fx.types,
             HostOpId::CommandRunExec,
-            fx.res_cmd_raw,
+            fx.res_cmd_output,
             &[
                 cmd.clone(),
                 prog_echo.clone(),
@@ -1254,7 +1254,7 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
             ],
         )
         .unwrap();
-    let tup = heap.extract_case_field(&fx.types, fx.res_cmd_raw, &res, 0, 0);
+    let tup = heap.extract_case_field(&fx.types, fx.res_cmd_output, &res, 0, 0);
     assert_eq!(heap.extract_field(&tup, 0).as_int(), 0);
     assert_eq!(heap.extract_field(&tup, 1).as_text(), "hello world\n");
     assert_eq!(heap.extract_field(&tup, 2).as_text(), "");
@@ -1274,7 +1274,7 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
             &heap,
             &fx.types,
             HostOpId::CommandRunExec,
-            fx.res_cmd_raw,
+            fx.res_cmd_output,
             &[
                 sub_cmd,
                 heap.alloc_text("pwd".into()).unwrap(),
@@ -1284,7 +1284,7 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
             ],
         )
         .unwrap();
-    let pwd_tup = heap.extract_case_field(&fx.types, fx.res_cmd_raw, &pwd_res, 0, 0);
+    let pwd_tup = heap.extract_case_field(&fx.types, fx.res_cmd_output, &pwd_res, 0, 0);
     assert!(
         heap.extract_field(&pwd_tup, 1)
             .as_text()
@@ -1315,7 +1315,7 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
             &heap,
             &fx.types,
             HostOpId::CommandRunExec,
-            fx.res_cmd_raw,
+            fx.res_cmd_output,
             &[
                 esc_cmd2,
                 prog_echo.clone(),
@@ -1326,7 +1326,7 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
         )
         .unwrap();
     assert_eq!(
-        value_print(&fx.types, fx.res_cmd_raw, &esc_res),
+        value_print(&fx.types, fx.res_cmd_output, &esc_res),
         "Error(OutsideFolder(path: \"../escape\"))"
     );
 
@@ -1353,7 +1353,7 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
             &heap,
             &fx.types,
             HostOpId::CommandRunExec,
-            fx.res_cmd_raw,
+            fx.res_cmd_output,
             &[
                 c2.clone(),
                 heap.alloc_text("pwd".into()).unwrap(),
@@ -1364,7 +1364,7 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
         )
         .unwrap();
     assert_eq!(
-        value_print(&fx.types, fx.res_cmd_raw, &blocked),
+        value_print(&fx.types, fx.res_cmd_output, &blocked),
         "Error(NotPermitted(program: \"pwd\"))"
     );
 
@@ -1373,7 +1373,7 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
             &heap,
             &fx.types,
             HostOpId::CommandRunExec,
-            fx.res_cmd_raw,
+            fx.res_cmd_output,
             &[
                 cmd.clone(),
                 heap.alloc_text("sleep".into()).unwrap(),
@@ -1384,7 +1384,7 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
         )
         .unwrap();
     assert_eq!(
-        value_print(&fx.types, fx.res_cmd_raw, &to_res),
+        value_print(&fx.types, fx.res_cmd_output, &to_res),
         "Error(TimedOut)"
     );
 
@@ -1393,7 +1393,7 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
             &heap,
             &fx.types,
             HostOpId::CommandRunExec,
-            fx.res_cmd_raw,
+            fx.res_cmd_output,
             &[
                 cmd.clone(),
                 heap.alloc_text("dd".into()).unwrap(),
@@ -1407,7 +1407,7 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
         )
         .unwrap();
     assert_eq!(
-        value_print(&fx.types, fx.res_cmd_raw, &big_res),
+        value_print(&fx.types, fx.res_cmd_output, &big_res),
         "Error(OutputTooLarge)"
     );
 
@@ -1444,7 +1444,7 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
             &heap,
             &fx.types,
             HostOpId::CommandRunExec,
-            fx.res_cmd_raw,
+            fx.res_cmd_output,
             &[
                 fsub,
                 prog_echo,
@@ -1454,7 +1454,7 @@ fn command_real_confinement_allowlist_timeout_output_cap_and_fake_parity() {
             ],
         )
         .unwrap();
-    let ftup = heap.extract_case_field(&fx.types, fx.res_cmd_raw, &fres, 0, 0);
+    let ftup = heap.extract_case_field(&fx.types, fx.res_cmd_output, &fres, 0, 0);
     assert_eq!(heap.extract_field(&ftup, 0).as_int(), 0);
     assert_eq!(heap.extract_field(&ftup, 1).as_text(), "hi\n");
     assert_eq!(heap.extract_field(&ftup, 2).as_text(), "no");

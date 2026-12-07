@@ -572,6 +572,15 @@ fn schema_object_pairs(fields: List((Text, (Json, Map(Text, Json)))), required: 
   (schema_object(props, required), defs)
 end
 
+fn round_trip_document(n: Int, flag: Bool, chars: List(Char)) : Json
+  promise "any structured JSON document formats via to_text and pretty back to an equal value"
+    parse(result.to_text) == Ok(result) and parse(result.pretty) == Ok(result)
+  end
+
+  text = Text.from_chars(chars)
+  Object({"n": int(n), "flag": Boolean(flag), "text": String(text), "arr": Array([Null, int(n)])})
+end
+
 fn parse(text: Text) : Result(Json, JsonError)
   examples
     parse(" [1, true, null] ") == Ok(Array([int(1), Boolean(true), Null]))
@@ -584,13 +593,6 @@ fn parse(text: Text) : Result(Json, JsonError)
     parse("01") == Error(JsonError(line: 1, column: 2, problem: BadNumber))
     parse("\"\\x\"") == Error(JsonError(line: 1, column: 2, problem: BadEscape))
     parse("[".repeat(129)) == Error(JsonError(line: 1, column: 129, problem: TooDeep))
-  end
-
-  promise "any parsed JSON value formats via to_text and pretty back to an equal value"
-    case result
-      Error(_): true
-      Ok(value): parse(value.to_text) == Ok(value) and parse(value.pretty) == Ok(value)
-    end
   end
 
   tokens = try Json.tokenize(text)

@@ -841,6 +841,8 @@ impl<'a> InferState<'a> {
                     let scope = self.interfaces.scope(self.enclosing.module);
                     !self.names.contains_key(&candidate)
                         && scope.imported.is_empty()
+                        && scope.imported_builtins.is_empty()
+                        && scope.imported_natives.is_empty()
                         && scope.find_symbol(&candidate).is_none()
                 } else {
                     false

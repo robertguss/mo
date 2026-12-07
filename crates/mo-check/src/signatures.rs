@@ -1089,8 +1089,27 @@ impl<'a, 'd> Preparation<'a, 'd> {
                 } else if eff_lhs == b"Files" && rhs == b"File" {
                     Some("Files.File".to_owned())
                 } else {
-                    mo_def::stdlib_types::StdlibTypeId::by_module_and_short(eff_lhs, rhs)
-                        .map(|spec| spec.full_name.to_owned())
+                    let owner_library = self
+                        .owner
+                        .module()
+                        .is_none_or(|mid| self.interfaces.scope(mid).library);
+                    let command_in_scope = eff_lhs != b"Command"
+                        || aliased_lib.is_some()
+                        || self.owner.module().is_none_or(|mod_id| {
+                            let scope = self.interfaces.scope(mod_id);
+                            scope.library
+                                && scope.name.as_deref() == Some("Command")
+                                && lhs == b"Command"
+                        });
+                    if command_in_scope {
+                        mo_def::stdlib_types::StdlibTypeId::by_module_and_short(eff_lhs, rhs)
+                            .filter(|spec| {
+                                owner_library || !crate::modules::is_private_stdlib_type(spec)
+                            })
+                            .map(|spec| spec.full_name.to_owned())
+                    } else {
+                        None
+                    }
                 };
                 if let Some(name) = resolved {
                     if let Some((_, orig, orig_span)) = aliased_lib

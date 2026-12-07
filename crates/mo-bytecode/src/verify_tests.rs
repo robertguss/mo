@@ -2477,3 +2477,139 @@ fn module_capability_mask_rejects_disallowed_capability_and_host_call() {
     b.modules[0].capability_mask = Capability::allow_list_to_mask(&["Network"]);
     assert_reject(&b, "module capability ceiling exceeded");
 }
+
+#[test]
+fn module_capability_mask_does_not_pollute_from_types_zero_and_blocks_transitive_calls() {
+    let mut b = BcBuilder::new();
+    let clock = b.add_cap(Capability::Clock);
+    let unit = b.add_prim(TypeKind::Unit);
+    let int = b.add_prim(TypeKind::Int);
+    let console = b.add_cap(Capability::Console);
+    let dep_name = b.add_string("Dep");
+    b.modules.push(ModuleDef {
+        name: dep_name,
+        types: Vec::new(),
+        functions: Vec::new(),
+        globals: Vec::new(),
+        capability_mask: 0,
+    });
+
+    let c_one = b.add_const(int, ConstantValue::Immediate64(1i64.to_le_bytes()));
+    let mut pure_body = Vec::new();
+    emit(&mut pure_body, Opcode::Const, 0, &[0, c_one]);
+    emit(&mut pure_body, Opcode::Ret, 0, &[0]);
+    let pure_fn = b.add_fn(
+        "pure_dep",
+        FunctionKind::Function,
+        false,
+        vec![],
+        int,
+        vec![],
+        vec![int],
+        pure_body,
+    );
+    b.functions[pure_fn as usize].module = 1;
+    let _ = clock;
+
+    b.load_checked()
+        .expect("types[0]=Clock must not pollute Int in pure module 1");
+
+    let mut fake_body = Vec::new();
+    emit(
+        &mut fake_body,
+        Opcode::Host,
+        0,
+        &[0, HostOpId::ConsoleFake as u32],
+    );
+    emit(&mut fake_body, Opcode::Drop, 0, &[0]);
+    let c_unit = b.add_const(unit, ConstantValue::Immediate64([0u8; 8]));
+    emit(&mut fake_body, Opcode::Const, 0, &[1, c_unit]);
+    emit(&mut fake_body, Opcode::Ret, 0, &[1]);
+    let helper_fn = b.add_fn(
+        "sneaky_root",
+        FunctionKind::Test,
+        true,
+        vec![],
+        unit,
+        vec![],
+        vec![console, unit],
+        fake_body,
+    );
+
+    let mut caller_body = Vec::new();
+    emit(&mut caller_body, Opcode::Call, 0, &[0, helper_fn]);
+    emit(&mut caller_body, Opcode::Ret, 0, &[0]);
+    let caller_fn = b.add_fn(
+        "dep_calls_root",
+        FunctionKind::Test,
+        true,
+        vec![],
+        unit,
+        vec![],
+        vec![unit],
+        caller_body,
+    );
+    b.functions[caller_fn as usize].module = 1;
+    assert_reject(&b, "module capability ceiling exceeded");
+
+    b.functions.pop();
+    b.debug.pop();
+    b.modules[1].capability_mask = 1u64 << 63;
+    assert_reject(&b, "invalid module capability mask");
+}
+
+#[test]
+fn stdlib_struct_requires_record_layout_and_network_error_requires_field_types() {
+    let mut b = BcBuilder::new();
+    let text = b.add_prim(TypeKind::Text);
+    let int = b.add_prim(TypeKind::Int);
+    let bytes = b.add_prim(TypeKind::Bytes);
+    let net = b.add_cap(Capability::Network);
+    let bad_net_err = b.add_choice(
+        "NetworkError",
+        &[
+            ("UnknownHost", vec![]),
+            ("Refused", vec![]),
+            ("TimedOut", vec![]),
+            ("Closed", vec![]),
+            ("Broken", vec![]),
+            ("Certificate", vec![]),
+        ],
+    );
+    let reply = b.add_choice(
+        "Network.ScriptedReply",
+        &[
+            ("ReplyBytes", vec![(Some("bytes"), bytes)]),
+            ("ReplyFail", vec![(Some("error"), bad_net_err)]),
+            ("ReplyTruncateAfter", vec![(Some("bytes"), int)]),
+        ],
+    );
+    let replies = b.add_list(reply);
+    let exchange = b.add_record(
+        "Network.ScriptedExchange",
+        &[("method", text), ("url", text), ("replies", replies)],
+    );
+    let exchanges = b.add_list(exchange);
+    let c_zero = b.add_const(int, ConstantValue::Immediate64(0i64.to_le_bytes()));
+    let mut body = Vec::new();
+    emit(
+        &mut body,
+        Opcode::Host,
+        1,
+        &[1, HostOpId::NetworkFakeScripted as u32, 0],
+    );
+    emit(&mut body, Opcode::Drop, 0, &[1]);
+    emit(&mut body, Opcode::Const, 0, &[2, c_zero]);
+    emit(&mut body, Opcode::Ret, 0, &[2]);
+    b.add_fn(
+        "bad_scripted",
+        FunctionKind::Promise,
+        true,
+        vec![(exchanges, ParamOwnership::Owned)],
+        int,
+        vec![],
+        vec![exchanges, net, int],
+        body,
+    );
+    assert_reject(&b, "host signature or capability");
+}

@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -19,7 +19,7 @@ use mo_check::{
 use mo_codegen::compile_services;
 use mo_core::check_program_services;
 use mo_def::ErrorCode;
-use mo_def::limits::MO_CLI_CHECK_SIZE;
+use mo_def::limits::{MO_CLI_CHECK_SIZE, MO_LIMIT_GIT_OUTPUT};
 use mo_heap::saved::write_schema;
 use mo_lower::lower_services;
 use mo_service::binary::{hex_encode, push_json_string, sanitize_terminal_text, sha256_bytes};
@@ -52,14 +52,58 @@ impl Drop for TempDirGuard {
 }
 
 fn run_git_capture(args: &[&str]) -> Option<Vec<u8>> {
-    let out = Command::new("git")
-        .args(args)
+    let mut cmd = Command::new("git");
+    cmd.args([
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "credential.helper=",
+        "-c",
+        "submodule.recurse=false",
+        "-c",
+        "protocol.ext.allow=never",
+    ])
+    .args(args);
+    for var in [
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_TEMPLATE_DIR",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "GIT_SSH",
+        "GIT_SSH_COMMAND",
+    ] {
+        cmd.env_remove(var);
+    }
+    let mut child = cmd
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    out.status.success().then_some(out.stdout)
+    let mut stdout = child.stdout.take()?;
+    let mut bytes = Vec::new();
+    stdout
+        .by_ref()
+        .take(MO_LIMIT_GIT_OUTPUT + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MO_LIMIT_GIT_OUTPUT {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    let status = child.wait().ok()?;
+    status.success().then_some(bytes)
 }
 
 fn materialize_git_head(new_path: &Path) -> Option<(TempDirGuard, PathBuf)> {
@@ -1610,13 +1654,38 @@ fn dependency_capability_map(program: &CheckedProgram) -> BTreeMap<String, Vec<S
                 .or_insert_with(|| dep.key.clone());
         }
     }
-    let mut out = BTreeMap::new();
+    let mut base_labels: Vec<String> = Vec::with_capacity(program.modules.packages.len());
+    let mut label_counts: HashMap<String, usize> = HashMap::new();
     for (idx, pkg) in program.modules.packages.iter().enumerate().skip(1) {
         let label = pkg
             .name
             .clone()
             .or_else(|| edge_names.get(&idx).cloned())
             .unwrap_or_else(|| pkg.prefix.clone());
+        *label_counts.entry(label.clone()).or_insert(0) += 1;
+        base_labels.push(label);
+    }
+    let mut out = BTreeMap::new();
+    for ((idx, pkg), base) in program
+        .modules
+        .packages
+        .iter()
+        .enumerate()
+        .skip(1)
+        .zip(base_labels)
+    {
+        let mut label = if label_counts.get(&base).copied().unwrap_or(0) > 1 {
+            let key = edge_names
+                .get(&idx)
+                .cloned()
+                .unwrap_or_else(|| pkg.prefix.clone());
+            format!("{base} ({key})")
+        } else {
+            base
+        };
+        if out.contains_key(&label) {
+            label = format!("{label} [{}]", pkg.prefix);
+        }
         let mut caps = pkg.allow.clone().unwrap_or_default();
         caps.sort();
         caps.dedup();
@@ -2305,6 +2374,74 @@ mod tests {
         assert!(
             narrow_str.contains("\"capability_widened\":[]"),
             "narrowing Files->ReadFiles must not alarm:\n{narrow_str}"
+        );
+    }
+
+    #[test]
+    fn duplicate_package_names_do_not_hide_capability_widening() {
+        let mut rnd = [0u8; 8];
+        getrandom::fill(&mut rnd).expect("random test suffix");
+        let dir = std::env::temp_dir().join(format!("mo-diff-dup-{}", u64::from_le_bytes(rnd)));
+        fs::create_dir_all(dir.join("dep_a")).expect("dep_a");
+        fs::create_dir_all(dir.join("dep_b")).expect("dep_b");
+        fs::create_dir_all(dir.join("v1")).expect("v1");
+        fs::create_dir_all(dir.join("v2")).expect("v2");
+        let _guard = TempDirGuard { path: dir.clone() };
+
+        fs::write(
+            dir.join("dep_a/mo.toml"),
+            "[package]\nname = \"shared\"\nversion = \"1.0.0\"\n",
+        )
+        .expect("a toml");
+        fs::write(
+            dir.join("dep_a/mod-a.mo"),
+            "module ModA\nexpose a\nfn a() : Int\n  1\nend\n",
+        )
+        .expect("a src");
+        fs::write(
+            dir.join("dep_b/mo.toml"),
+            "[package]\nname = \"shared\"\nversion = \"2.0.0\"\n",
+        )
+        .expect("b toml");
+        fs::write(
+            dir.join("dep_b/mod-b.mo"),
+            "module ModB\nexpose b\nfn b() : Int\n  2\nend\n",
+        )
+        .expect("b src");
+
+        let main_src = "module Main\nuse DepA.ModA as A\nuse DepB.ModB as B\nfn main(console: Console)\n  console.print(\"#{A.a() + B.b()}\")\nend\n";
+        fs::write(
+            dir.join("v1/mo.toml"),
+            "[package]\nname = \"app\"\n[dependencies]\ndep-a = { path = \"../dep_a\", allow = [] }\ndep-b = { path = \"../dep_b\", allow = [] }\n",
+        )
+        .expect("v1 toml");
+        fs::write(dir.join("v1/main.mo"), main_src).expect("v1 main");
+
+        fs::write(
+            dir.join("v2/mo.toml"),
+            "[package]\nname = \"app\"\n[dependencies]\ndep-a = { path = \"../dep_a\", allow = [\"Network\"] }\ndep-b = { path = \"../dep_b\", allow = [] }\n",
+        )
+        .expect("v2 toml");
+        fs::write(dir.join("v2/main.mo"), main_src).expect("v2 main");
+
+        let mut json_out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_diff(
+            &DiffOptions {
+                old_file: Some(dir.join("v1/main.mo").as_os_str().as_encoded_bytes()),
+                new_file: dir.join("v2/main.mo").as_os_str().as_encoded_bytes(),
+                json: true,
+                library: None,
+                version: "test",
+            },
+            &mut json_out,
+            &mut err,
+        );
+        let json_str = String::from_utf8_lossy(&json_out);
+        assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+        assert!(
+            json_str.contains("\"added\":[\"Network\"]"),
+            "same-named dep widening must still alarm:\n{json_str}"
         );
     }
 }

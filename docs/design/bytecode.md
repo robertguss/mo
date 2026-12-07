@@ -236,8 +236,8 @@ bytes. There are at most `MO_LIMIT_FILES` rows, each at most
 `MO_LIMIT_STRING_SIZE` bytes. They are metadata, not runtime Bytes constants.
 Version 0.5 replaces all `*_raw` primitives/hostops with typed enum results and adds a 64-bit
 `capability_mask` (low `u32`, then high `u32`) to each entry in the `modules` section so the
-load-time verifier rejects any non-spec function parameter, result, capture, register type, or
-`HOST`/`SIM` operation outside its owning module's permitted capability bits (`0xffffffffffffffff`
+load-time verifier rejects any function parameter, result, capture, register, global, exposed type,
+or transitive `HOST` operation outside its owning module's permitted capability bits (`0xffffffffffffffff`
 for unrestricted entry modules). The binary loader rejects all other major/minor versions,
 including 0.4. Recompile source to run it with this version; section contents cannot establish
 which primitive numbering or module capability mask layout a file uses. The text formats below

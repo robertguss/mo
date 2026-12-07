@@ -1145,10 +1145,12 @@ impl<'s, 'd> Loader<'s, 'd> {
     }
 
     fn is_forbidden_exec_key(name: &str) -> bool {
-        matches!(
-            name,
-            "build" | "hooks" | "scripts" | "postinstall" | "preinstall" | "macros"
-        )
+        name.split('.').any(|seg| {
+            matches!(
+                seg.to_ascii_lowercase().as_str(),
+                "build" | "hooks" | "scripts" | "postinstall" | "preinstall" | "macros"
+            )
+        })
     }
 
     fn parse_manifest_bytes(&mut self, manifest_path: &[u8], raw: &[u8]) -> Option<ParsedManifest> {
@@ -2082,6 +2084,22 @@ impl<'s, 'd> Loader<'s, 'd> {
                 subdir,
                 selector,
             } => {
+                if declarer != 0
+                    && git.starts_with("file://")
+                    && self.deps[declarer - 1]
+                        .git_meta
+                        .as_ref()
+                        .is_some_and(|((parent_url, _, _), _)| !parent_url.starts_with("file://"))
+                {
+                    self.manifest_error(
+                        manifest_path,
+                        "a remote git dependency cannot depend on a local file:// repository",
+                        Some(
+                            "Remote packages fetched over https:// or ssh:// may not access local host repositories via file://.",
+                        ),
+                    );
+                    return None;
+                }
                 if declarer != 0
                     && let Some(&override_id) =
                         self.root_path_overrides.get(&normalize_dep_key(&dep.key))

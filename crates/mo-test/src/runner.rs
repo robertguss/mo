@@ -305,7 +305,7 @@ pub fn select_tests(
 
     for (svc_idx, svc) in program.services.iter().enumerate() {
         let m = program.modules.module(svc.module);
-        if svc.module.0 != 0 && m.library {
+        if svc.module.0 != 0 && (m.library || m.is_dependency()) {
             continue;
         }
         for j in 0..=svc.promises.len() {

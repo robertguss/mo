@@ -597,11 +597,12 @@ pub(crate) fn lower_instance(
         );
     };
     let sym_module = p.program.interfaces.symbol(symbol).module;
-    let instance_owner = if arguments.is_empty() {
-        sym_module
-    } else {
-        owner
-    };
+    let instance_owner =
+        if arguments.is_empty() || p.program.modules.module(sym_module).is_dependency() {
+            sym_module
+        } else {
+            owner
+        };
     let mut types = Vec::with_capacity(arguments.len());
     for arg in arguments {
         types.push(lower_type(p, arg.ty, subst)?);

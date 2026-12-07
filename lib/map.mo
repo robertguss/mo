@@ -140,6 +140,8 @@ test "differential check against association-list model across 200 map operation
     op = seed % 5
     key = (seed / 5) % 29
     val = step - 50
+    snapshot = entries
+    snapshot_model = model
     if op == 0
       entries = entries.set(key, val)
       model = ref_map_set(model, key, val)
@@ -168,6 +170,7 @@ test "differential check against association-list model across 200 map operation
       end
     end
     assert entries.entries == model
+    assert snapshot.entries == snapshot_model
     assert entries.size == model.size
     assert entries.contains?(key) == ref_map_get(model, key).some?
     assert entries.get(key) == ref_map_get(model, key)

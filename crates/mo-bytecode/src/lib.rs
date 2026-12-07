@@ -204,6 +204,16 @@ impl Capability {
         Self::HttpWebSocket,
     ];
 
+    pub const KNOWN_MASK: u64 = {
+        let mut mask = 0u64;
+        let mut i = 0;
+        while i < Self::ALL.len() {
+            mask |= Self::ALL[i].mask_bit();
+            i += 1;
+        }
+        mask
+    };
+
     pub const fn mask_bit(self) -> u64 {
         1u64 << (self as u32)
     }

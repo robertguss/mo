@@ -9,9 +9,13 @@ from cli_common import (
 )
 
 flags = {
-    "--json": ([], {"check", "run", "test", "fix", "doc", "replay", "query", "history", "push", "diff"}),
+    "--json": ([], {"check", "run", "test", "fix", "doc", "replay", "query", "history", "push", "diff", "kit"}),
     "--list": ([], {"test", "doc"}),
-    "--dry-run": ([], {"fix"}),
+    "--dry-run": ([], {"fix", "kit"}),
+    "--force": ([], {"kit"}),
+    "--dir": (["."], {"kit"}),
+    "--from": (["kits/arvo-auth"], {"kit"}),
+    "--recipe": (["recipes/slugify"], {"check"}),
     "--reference": ([], {"guide"}),
     "--only": (["Main.test.1"], {"test"}),
     "--in": (["Main"], {"test"}),

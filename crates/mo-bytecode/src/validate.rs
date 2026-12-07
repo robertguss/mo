@@ -152,6 +152,11 @@ fn validate_modules(raw: &DecodedRaw) -> Result<(), LoadError> {
         if !is_named(raw, m.name) {
             return Err(refuse("invalid module name"));
         }
+        if m.capability_mask != crate::CAPABILITY_MASK_ALL
+            && (m.capability_mask & !crate::Capability::KNOWN_MASK) != 0
+        {
+            return Err(refuse("invalid module capability mask"));
+        }
         let mut exp_seen = HashSet::with_capacity(m.types.len());
         for exp in &m.types {
             if (exp.ty as usize) >= raw.types.len() {

@@ -279,8 +279,8 @@ pub fn decode(bytes: &[u8]) -> Result<BytecodeFile, LoadError> {
         let mut td = TypeDef {
             kind,
             parameters: Vec::new(),
-            result: 0,
-            function: 0,
+            result: NO_INDEX,
+            function: NO_INDEX,
             capability: None,
             name_idx: None,
             name: None,

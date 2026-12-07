@@ -21,14 +21,19 @@ fn to_text(id: Uuid) : Text
   )}"
 end
 
-fn parse(text: Text) : Option(Uuid)
-  promise "every parsed UUID round-trips through to_text and to_ulid"
+fn round_trip_u64_pair(hi: Int, lo: Int) : Option(Uuid)
+  promise "every 128-bit UUIDv4 round-trips through to_text and to_ulid"
     case result
-      None: true
+      None: false
       Some(id): parse(id.to_text) == Some(id) and parse_ulid(id.to_ulid) == Some(id)
     end
   end
 
+  bytes = BytesBuilder.new().push_i64_be(hi).push_i64_be(lo).build
+  v4_from_bytes(bytes)
+end
+
+fn parse(text: Text) : Option(Uuid)
   parts = text.split("-")
   return None if parts.map(fn(part) part.byte_count end) != [8, 4, 4, 4, 12]
   data = try Bytes.from_hex(parts.join(""))
@@ -113,13 +118,6 @@ fn to_ulid(id: Uuid) : Text
 end
 
 fn parse_ulid(text: Text) : Option(Uuid)
-  promise "every parsed ULID round-trips through to_ulid and to_text"
-    case result
-      None: true
-      Some(id): parse_ulid(id.to_ulid) == Some(id) and parse(id.to_text) == Some(id)
-    end
-  end
-
   return None if text.byte_count != 26
   digits = text.ascii_uppercase.chars
   first = try digits.first

@@ -248,7 +248,18 @@ fn legacy_vendor_folder(git: &str, rev: &str) -> String {
     format!("{stem}-{}", &hex(&hasher.finalize())[..12])
 }
 
-fn hash_folder(dir: &Path, relative: &str, hasher: &mut Sha256, budget: &mut (u64, u64)) -> bool {
+const MAX_PACKAGE_TREE_DEPTH: usize = 64;
+
+fn hash_folder(
+    dir: &Path,
+    relative: &str,
+    depth: usize,
+    hasher: &mut Sha256,
+    budget: &mut (u64, u64),
+) -> bool {
+    if depth > MAX_PACKAGE_TREE_DEPTH {
+        return false;
+    }
     let Ok(read) = fs::read_dir(dir) else {
         return false;
     };
@@ -270,7 +281,11 @@ fn hash_folder(dir: &Path, relative: &str, hasher: &mut Sha256, budget: &mut (u6
             return false;
         };
         if meta.is_dir() {
-            if !hash_folder(&path, &format!("{shown}/"), hasher, budget) {
+            if budget.0 == 0 {
+                return false;
+            }
+            budget.0 -= 1;
+            if !hash_folder(&path, &format!("{shown}/"), depth + 1, hasher, budget) {
                 return false;
             }
         } else if meta.is_file() {
@@ -302,7 +317,7 @@ pub fn tree_sha256(dir: &Path) -> Option<String> {
     }
     let mut hasher = Sha256::new();
     let mut budget = (MO_LIMIT_PACKAGE_FILES, MO_LIMIT_PACKAGE_SIZE);
-    hash_folder(dir, "", &mut hasher, &mut budget).then(|| hex(&hasher.finalize()))
+    hash_folder(dir, "", 0, &mut hasher, &mut budget).then(|| hex(&hasher.finalize()))
 }
 
 fn parse_lock_table(table: &str) -> Option<Vec<(String, String)>> {

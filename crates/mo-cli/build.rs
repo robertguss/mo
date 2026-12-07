@@ -160,19 +160,43 @@ fn generate_embedded_kits(repo_root: &Path, out_dir: &Path) -> Result<(), String
 
 type KitManifestTuple = (String, String, Vec<String>, Vec<String>, Vec<String>);
 
+fn strip_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, b) in line.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match b {
+            b'\\' if in_quotes => escaped = true,
+            b'"' => in_quotes = !in_quotes,
+            b'#' if !in_quotes => return line[..idx].trim_end(),
+            _ => {}
+        }
+    }
+    line
+}
+
 fn parse_kit_manifest(raw: &str, dir_name: &str) -> Result<KitManifestTuple, String> {
     let mut in_kit = false;
+    let mut seen_keys = std::collections::HashSet::new();
     let mut name = None;
     let mut summary = None;
     let mut requires = Vec::new();
     let mut capabilities = Vec::new();
     let mut files = Vec::new();
     for raw_line in raw.lines() {
-        let line = raw_line.trim();
+        let line = strip_comment(raw_line.trim()).trim();
         if line.is_empty() {
             continue;
         }
         if line == "[kit]" {
+            if in_kit {
+                return Err(format!(
+                    "duplicate [kit] section in kits/{dir_name}/kit.toml"
+                ));
+            }
             in_kit = true;
             continue;
         }
@@ -184,6 +208,9 @@ fn parse_kit_manifest(raw: &str, dir_name: &str) -> Result<KitManifestTuple, Str
             .ok_or_else(|| format!("malformed line in kits/{dir_name}/kit.toml: {line}"))?;
         let key = key.trim();
         let val = val.trim();
+        if !seen_keys.insert(key.to_string()) {
+            return Err(format!("duplicate key '{key}' in kits/{dir_name}/kit.toml"));
+        }
         match key {
             "name" => name = Some(parse_quoted_str(val)?),
             "summary" => summary = Some(parse_quoted_str(val)?),
@@ -200,6 +227,14 @@ fn parse_kit_manifest(raw: &str, dir_name: &str) -> Result<KitManifestTuple, Str
     if files.is_empty() {
         return Err(format!("empty files list in kits/{dir_name}/kit.toml"));
     }
+    let mut seen_files = std::collections::HashSet::new();
+    for f in &files {
+        if f.len() <= 3 || !f.ends_with(".mo") || f.starts_with('.') || !seen_files.insert(f) {
+            return Err(format!(
+                "invalid or duplicate file '{f}' in kits/{dir_name}/kit.toml"
+            ));
+        }
+    }
     Ok((name, summary, requires, capabilities, files))
 }
 
@@ -208,7 +243,28 @@ fn parse_quoted_str(val: &str) -> Result<String, String> {
         .strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
         .ok_or_else(|| format!("expected quoted string, got: {val}"))?;
-    Ok(inner.to_string())
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '"' {
+            return Err(format!("unescaped quote in string: {val}"));
+        }
+        if c == '\\' {
+            let esc = chars
+                .next()
+                .ok_or_else(|| format!("unterminated escape in string: {val}"))?;
+            match esc {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                _ => return Err(format!("unsupported escape '\\{esc}' in string: {val}")),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
 }
 
 fn parse_str_list(val: &str) -> Result<Vec<String>, String> {
@@ -221,8 +277,30 @@ fn parse_str_list(val: &str) -> Result<Vec<String>, String> {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    for part in inner.split(',') {
-        out.push(parse_quoted_str(part.trim())?);
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, b) in inner.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match b {
+            b'\\' if in_quotes => escaped = true,
+            b'"' => in_quotes = !in_quotes,
+            b',' if !in_quotes => {
+                out.push(parse_quoted_str(inner[start..idx].trim())?);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if in_quotes {
+        return Err(format!("unterminated string in list: {val}"));
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        out.push(parse_quoted_str(tail)?);
     }
     Ok(out)
 }

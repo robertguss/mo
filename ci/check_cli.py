@@ -244,6 +244,9 @@ def diagnostic_goldens_and_arguments(binary):
                 mistake(args)
                 run(binary, ["run", "--sandbox", flag, *value, good], 0)
                 mistake(["run", "--sandbox", flag, *value, flag, *value, good])
+            elif command == "check" and flag == "--recipe":
+                run(binary, args, 1)
+                mistake([command, flag, *value, flag, *value, good])
             else:
                 run(binary, args, 2 if command == "test" else 0)
                 if flag != "--only":
@@ -252,7 +255,7 @@ def diagnostic_goldens_and_arguments(binary):
             for missing in ([], [""], ["--json"]):
                 suffix = ''.join(f' "{v}"' for v in missing)
                 command = next(c for c in ("test", "serve", "replay", "query", "history",
-                                           "run", "install")
+                                           "run", "install", "check", "kit")
                                if c in allowed)
                 mistake([command, flag, *missing], f'flag needs a nonempty value: "{flag}"{suffix}')
     for flag in ("--max-stack", "--max-depth", "--max-heap", "--calls", "--seconds"):

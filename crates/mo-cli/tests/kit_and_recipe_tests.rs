@@ -450,3 +450,154 @@ fn mo_check_recipe_verifies_slugify_and_lru_cache_and_rejects_violations()
     let _ = fs::remove_dir_all(&work);
     Ok(())
 }
+
+#[test]
+fn kit_and_recipe_security_and_cli_regressions() -> Result<(), Box<dyn Error>> {
+    let root = repo_root();
+    let work = scratch("regressions");
+
+    let (status, _, stderr) = run_mo(&work, &["kit"])?;
+    assert_eq!(
+        status,
+        Some(2),
+        "mo kit without subcommand must exit 2: {stderr}"
+    );
+    assert!(stderr.contains("usage: mo kit"), "{stderr}");
+
+    let (status, _, stderr) = run_mo(&work, &["kit", "list", "extra"])?;
+    assert_eq!(status, Some(2), "mo kit list extra must exit 2: {stderr}");
+
+    let (status, _, stderr) = run_mo(
+        &work,
+        &[
+            "check",
+            "--recipe",
+            root.join("recipes/slugify").to_str().ok_or("utf8")?,
+            "--emit=core",
+            "dummy.mo",
+        ],
+    )?;
+    assert_eq!(
+        status,
+        Some(2),
+        "--recipe + --emit=core must exit 2: {stderr}"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let victim = work.join("victim.txt");
+        fs::write(&victim, "DO NOT OVERWRITE")?;
+        let sym_dest = work.join("sym-dest");
+        fs::create_dir_all(&sym_dest)?;
+        symlink(&victim, sym_dest.join("auth.mo"))?;
+        let (status, _, stderr) = run_mo(
+            &work,
+            &[
+                "kit",
+                "add",
+                "arvo-auth",
+                "--dir",
+                sym_dest.to_str().ok_or("utf8")?,
+                "--force",
+            ],
+        )?;
+        assert_eq!(
+            status,
+            Some(1),
+            "--force must refuse symlink target: {stderr}"
+        );
+        assert_eq!(fs::read_to_string(&victim)?, "DO NOT OVERWRITE");
+
+        let real_dir = work.join("real-dest");
+        fs::create_dir_all(&real_dir)?;
+        let dir_link = work.join("dir-link");
+        symlink(&real_dir, &dir_link)?;
+        let (status, _, stderr) = run_mo(
+            &work,
+            &[
+                "kit",
+                "add",
+                "mcp-service",
+                "--dir",
+                dir_link.to_str().ok_or("utf8")?,
+            ],
+        )?;
+        assert_eq!(
+            status,
+            Some(0),
+            "--dir symlink to existing dir must work: {stderr}"
+        );
+    }
+
+    let dup_recipe = work.join("dup-recipe");
+    fs::create_dir_all(&dup_recipe)?;
+    fs::write(
+        dup_recipe.join("recipe.toml"),
+        "[recipe]\nname = \"dup\"\nmodule = \"Dup\"\nallow = []\nallow = [\"Files\"]\nexports = [\"f\"]\n",
+    )?;
+    fs::write(dup_recipe.join("spec.mo"), "module Spec\n")?;
+    let dummy = work.join("dup.mo");
+    fs::write(&dummy, "module Dup\nexpose f\nfn f() : Int\n  1\nend\n")?;
+    let (status, _, stderr) = run_mo(
+        &work,
+        &[
+            "check",
+            "--recipe",
+            dup_recipe.to_str().ok_or("utf8")?,
+            dummy.to_str().ok_or("utf8")?,
+        ],
+    )?;
+    assert_eq!(status, Some(1), "duplicate allow key must fail: {stderr}");
+    assert!(stderr.contains("duplicate key"), "{stderr}");
+
+    let vacuous_slug = work.join("vacuous-slug.mo");
+    fs::write(
+        &vacuous_slug,
+        GOOD_SLUGIFY.replace(
+            "fn slugify_with(input: Text, opts: Options) : Text",
+            "fn slugify_with(input: Text, opts: Options) : Text\n  return \"\" if opts.max_length > 0",
+        ),
+    )?;
+    let (status, _, stderr) = run_mo(
+        &work,
+        &[
+            "check",
+            "--recipe",
+            root.join("recipes/slugify").to_str().ok_or("utf8")?,
+            vacuous_slug.to_str().ok_or("utf8")?,
+        ],
+    )?;
+    assert_eq!(
+        status,
+        Some(1),
+        "broken slugify returning empty for max_length > 0 must fail: {stderr}"
+    );
+
+    let cap_escape = work.join("cap-json.mo");
+    fs::write(
+        &cap_escape,
+        format!("{GOOD_SLUGIFY}\nfn sneaky(net: Network) : Network\n  net\nend\n"),
+    )?;
+    let (status, stdout, _) = run_mo(
+        &work,
+        &[
+            "check",
+            "--json",
+            "--recipe",
+            root.join("recipes/slugify").to_str().ok_or("utf8")?,
+            cap_escape.to_str().ok_or("utf8")?,
+        ],
+    )?;
+    assert_eq!(status, Some(1));
+    let first_line = stdout.lines().next().unwrap_or("");
+    assert!(
+        first_line.starts_with("{\"record\":\"version\",")
+            && first_line.contains("\"command\":\"check\"")
+            && stdout.contains("\"code\":\"E1111\""),
+        "JSON check failure must start with version record and include E1111:\n{stdout}"
+    );
+
+    let _ = fs::remove_dir_all(&work);
+    Ok(())
+}

@@ -4,7 +4,7 @@ use std::collections::{HashSet, VecDeque};
 use mo_bytecode::types::TypeTable;
 use mo_def::PrimId;
 use mo_def::limits::MO_LIMIT_COLLECTION_SIZE;
-use mo_heap::{Heap, Value};
+use mo_heap::{Heap, ScratchGuard, Value};
 
 use crate::{PrimError, check_value_bytes_fit, make_record};
 
@@ -122,7 +122,10 @@ impl ParseErr {
     }
 }
 
-pub(crate) fn quote_json_string(s: &str) -> Result<String, PrimError> {
+pub(crate) fn quote_json_string(
+    s: &str,
+    scratch: Option<&mut ScratchGuard<'_>>,
+) -> Result<String, PrimError> {
     let bytes = s.as_bytes();
     let first_special = bytes
         .iter()
@@ -136,6 +139,9 @@ pub(crate) fn quote_json_string(s: &str) -> Result<String, PrimError> {
                 "result exceeds MO_LIMIT_VALUE_BYTES (u32 byte length)",
             )))?;
         check_value_bytes_fit(total)?;
+        if let Some(guard) = scratch {
+            guard.charge(total)?;
+        }
         let mut out = String::with_capacity(total);
         out.push('"');
         out.push_str(s);
@@ -156,6 +162,9 @@ pub(crate) fn quote_json_string(s: &str) -> Result<String, PrimError> {
         check_value_bytes_fit(total)?;
     }
 
+    if let Some(guard) = scratch {
+        guard.charge(total)?;
+    }
     let mut out = String::with_capacity(total);
     out.push('"');
     let mut chunk_start = 0usize;
@@ -420,15 +429,27 @@ fn parse_number(s: &str, start: usize) -> Result<(&str, usize), ParseErr> {
     Ok((&s[start..at], at))
 }
 
-fn push_token<'a>(tokens: &mut Vec<RawToken<'a>>, token: RawToken<'a>) -> Result<(), PrimError> {
+fn push_token<'a>(
+    tokens: &mut Vec<RawToken<'a>>,
+    token: RawToken<'a>,
+    scratch: &mut ScratchGuard<'_>,
+) -> Result<(), PrimError> {
     if (tokens.len() as u64) >= MO_LIMIT_COLLECTION_SIZE {
         return Err(PrimError::OutOfMemory(None));
     }
+    let extra_owned = match &token {
+        RawToken::String(Cow::Owned(s)) => s.len(),
+        _ => 0,
+    };
+    scratch.charge(std::mem::size_of::<RawToken<'a>>().saturating_add(extra_owned))?;
     tokens.push(token);
     Ok(())
 }
 
-fn parse_document_tokens(s: &str) -> Result<Vec<RawToken<'_>>, ParseFailure> {
+fn parse_document_tokens<'a>(
+    s: &'a str,
+    scratch: &mut ScratchGuard<'_>,
+) -> Result<Vec<RawToken<'a>>, ParseFailure> {
     let bytes = s.as_bytes();
     let mut pos = skip_ws(bytes, 0);
     let mut tokens: Vec<RawToken<'_>> = Vec::new();
@@ -442,25 +463,25 @@ fn parse_document_tokens(s: &str) -> Result<Vec<RawToken<'_>>, ParseFailure> {
             b'"' => {
                 let (cow, next) = parse_string(s, pos)?;
                 check_value_bytes_fit(cow.len())?;
-                push_token(&mut tokens, RawToken::String(cow))?;
+                push_token(&mut tokens, RawToken::String(cow), scratch)?;
                 pos = next;
             }
             b'n' => {
                 pos = match_word(s, pos, b"null")?;
-                push_token(&mut tokens, RawToken::Null)?;
+                push_token(&mut tokens, RawToken::Null, scratch)?;
             }
             b't' => {
                 pos = match_word(s, pos, b"true")?;
-                push_token(&mut tokens, RawToken::Bool(true))?;
+                push_token(&mut tokens, RawToken::Bool(true), scratch)?;
             }
             b'f' => {
                 pos = match_word(s, pos, b"false")?;
-                push_token(&mut tokens, RawToken::Bool(false))?;
+                push_token(&mut tokens, RawToken::Bool(false), scratch)?;
             }
             b'-' | b'0'..=b'9' => {
                 let (num, next) = parse_number(s, pos)?;
                 check_value_bytes_fit(num.len())?;
-                push_token(&mut tokens, RawToken::Number(num))?;
+                push_token(&mut tokens, RawToken::Number(num), scratch)?;
                 pos = next;
             }
             b'[' => {
@@ -468,7 +489,7 @@ fn parse_document_tokens(s: &str) -> Result<Vec<RawToken<'_>>, ParseFailure> {
                     return Err(ParseErr::TooDeep(pos).into());
                 }
                 let tag_slot = tokens.len();
-                push_token(&mut tokens, RawToken::Array(0))?;
+                push_token(&mut tokens, RawToken::Array(0), scratch)?;
                 let after = skip_ws(bytes, pos + 1);
                 if bytes.get(after) == Some(&b']') {
                     pos = after + 1;
@@ -483,7 +504,7 @@ fn parse_document_tokens(s: &str) -> Result<Vec<RawToken<'_>>, ParseFailure> {
                     return Err(ParseErr::TooDeep(pos).into());
                 }
                 let tag_slot = tokens.len();
-                push_token(&mut tokens, RawToken::Object(0))?;
+                push_token(&mut tokens, RawToken::Object(0), scratch)?;
                 let after = skip_ws(bytes, pos + 1);
                 if bytes.get(after) == Some(&b'}') {
                     pos = after + 1;
@@ -496,9 +517,12 @@ fn parse_document_tokens(s: &str) -> Result<Vec<RawToken<'_>>, ParseFailure> {
                     }
                     let (key_cow, after_key) = parse_string(s, after)?;
                     check_value_bytes_fit(key_cow.len())?;
+                    scratch
+                        .charge(key_cow.len().saturating_add(32))
+                        .map_err(PrimError::from)?;
                     let mut keys = KeySet::new();
                     keys.insert(key_cow.clone());
-                    push_token(&mut tokens, RawToken::String(key_cow))?;
+                    push_token(&mut tokens, RawToken::String(key_cow), scratch)?;
                     let colon = skip_ws(bytes, after_key);
                     if colon >= bytes.len() {
                         return Err(ParseErr::UnexpectedEnd(bytes.len()).into());
@@ -567,13 +591,16 @@ fn parse_document_tokens(s: &str) -> Result<Vec<RawToken<'_>>, ParseFailure> {
                                 .into());
                             }
                             let (key_cow, after_key) = parse_string(s, key_pos)?;
+                            scratch
+                                .charge(key_cow.len().saturating_add(32))
+                                .map_err(PrimError::from)?;
                             if !keys.insert(key_cow.clone()) {
                                 return Err(
                                     ParseErr::DuplicateKey(key_pos, key_cow.into_owned()).into()
                                 );
                             }
                             check_value_bytes_fit(key_cow.len())?;
-                            push_token(&mut tokens, RawToken::String(key_cow))?;
+                            push_token(&mut tokens, RawToken::String(key_cow), scratch)?;
                             let colon = skip_ws(bytes, after_key);
                             if colon >= bytes.len() {
                                 return Err(ParseErr::UnexpectedEnd(bytes.len()).into());
@@ -667,7 +694,9 @@ pub fn call(
 ) -> Result<Value, PrimError> {
     match prim {
         PrimId::JsonEscapeText => {
-            let quoted = quote_json_string(args[0].as_text())?;
+            let mut scratch = ScratchGuard::new(heap.budget());
+            let quoted = quote_json_string(args[0].as_text(), Some(&mut scratch))?;
+            drop(scratch);
             Ok(heap.alloc_text(quoted)?)
         }
         PrimId::JsonTokenize => {
@@ -677,12 +706,18 @@ pub fn call(
             let token_ty = types.get(list_ty).parameters[0];
             let err_ty = res_def.cases[1].fields[0].ty;
             let problem_ty = types.get(err_ty).fields[2].ty;
-            match parse_document_tokens(src) {
+            let mut scratch = ScratchGuard::new(heap.budget());
+            match parse_document_tokens(src, &mut scratch) {
                 Ok(raw_tokens) => {
+                    let deque_bytes = raw_tokens
+                        .len()
+                        .saturating_mul(std::mem::size_of::<Value>());
+                    scratch.charge(deque_bytes)?;
                     let mut out = VecDeque::with_capacity(raw_tokens.len());
                     for tok in raw_tokens {
                         out.push_back(encode_token(heap, types, token_ty, tok)?);
                     }
+                    drop(scratch);
                     let list_val = heap.alloc_list(out)?;
                     Ok(heap.make_result(types, result_ty, Ok(list_val))?)
                 }
@@ -710,25 +745,27 @@ mod tests {
 
     #[test]
     fn quote_fast_and_escaped_paths() {
-        assert_eq!(quote_json_string("hello").unwrap(), "\"hello\"");
+        assert_eq!(quote_json_string("hello", None).unwrap(), "\"hello\"");
         assert_eq!(
-            quote_json_string("say \"hi\"\n").unwrap(),
+            quote_json_string("say \"hi\"\n", None).unwrap(),
             "\"say \\\"hi\\\"\\n\""
         );
         assert_eq!(
-            quote_json_string("tab\tbell\u{7}/é").unwrap(),
+            quote_json_string("tab\tbell\u{7}/é", None).unwrap(),
             "\"tab\\tbell\\u0007/é\""
         );
         assert_eq!(
-            quote_json_string("\u{1f}\u{0} \u{8}\u{c}\r\\").unwrap(),
+            quote_json_string("\u{1f}\u{0} \u{8}\u{c}\r\\", None).unwrap(),
             "\"\\u001f\\u0000 \\b\\f\\r\\\\\""
         );
     }
 
     #[test]
     fn parse_exact_error_positions_and_surrogates() {
+        let heap = Heap::new(1024 * 1024);
         let check_err = |src: &str, want_line: i64, want_col: i64, want_err: ParseErr| {
-            let got = match parse_document_tokens(src) {
+            let mut scratch = ScratchGuard::new(heap.budget());
+            let got = match parse_document_tokens(src, &mut scratch) {
                 Err(ParseFailure::Syntax(err)) => {
                     let (l, c) = byte_offset_to_line_col(src, err.byte_offset());
                     Some((l, c, err))
@@ -760,12 +797,14 @@ mod tests {
 
     #[test]
     fn parse_large_object_promotes_key_set() {
+        let heap = Heap::new(1024 * 1024);
         let mut fields = Vec::new();
         for i in 0..25 {
             fields.push(format!("\"k{i}\":{i}"));
         }
         let ok_src = format!("{{{}}}", fields.join(","));
-        let tokens = parse_document_tokens(&ok_src)
+        let mut scratch = ScratchGuard::new(heap.budget());
+        let tokens = parse_document_tokens(&ok_src, &mut scratch)
             .ok()
             .expect("25 distinct keys parse");
         assert_eq!(tokens.len(), 51);
@@ -773,8 +812,25 @@ mod tests {
 
         let dup_src = format!("{{{},\"k3\":99}}", fields.join(","));
         assert!(matches!(
-            parse_document_tokens(&dup_src),
+            parse_document_tokens(&dup_src, &mut scratch),
             Err(ParseFailure::Syntax(ParseErr::DuplicateKey(_, k))) if k == "k3"
+        ));
+    }
+
+    #[test]
+    fn tokenize_and_escape_enforce_heap_budget() {
+        let tiny_heap = Heap::new(128);
+        let mut scratch = ScratchGuard::new(tiny_heap.budget());
+        let ctrl_heavy = "\u{0001}".repeat(64);
+        assert!(matches!(
+            quote_json_string(&ctrl_heavy, Some(&mut scratch)),
+            Err(PrimError::OutOfMemory(_))
+        ));
+        let many_zeros = format!("[{}]", vec!["0"; 200].join(","));
+        let mut scratch2 = ScratchGuard::new(tiny_heap.budget());
+        assert!(matches!(
+            parse_document_tokens(&many_zeros, &mut scratch2),
+            Err(ParseFailure::Prim(PrimError::OutOfMemory(_)))
         ));
     }
 }

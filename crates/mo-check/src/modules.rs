@@ -104,6 +104,7 @@ pub struct ImportedBuiltin {
     pub name: &'static str,
     pub full_name: &'static str,
     pub module: &'static str,
+    pub insides: bool,
     pub origin: NodeId,
     pub origin_span: Span,
 }
@@ -114,6 +115,36 @@ pub struct ImportedNative {
     pub module: &'static str,
     pub origin: NodeId,
     pub origin_span: Span,
+}
+
+pub(crate) fn is_private_stdlib_type(spec: &mo_def::stdlib_types::StdlibTypeSpec) -> bool {
+    use mo_def::stdlib_types::StdlibTypeId;
+    matches!(
+        spec.id,
+        StdlibTypeId::JsonToken
+            | StdlibTypeId::ConnectionWsKey
+            | StdlibTypeId::ConnectionWsError
+            | StdlibTypeId::ConnectionWsFrame
+            | StdlibTypeId::NetworkScriptedReply
+            | StdlibTypeId::NetworkScriptedExchange
+    )
+}
+
+pub(crate) fn is_private_stdlib_native(module: &[u8], name: &[u8]) -> bool {
+    matches!(
+        (module, name),
+        (
+            b"Regex",
+            b"validate_pattern" | b"match_captures" | b"replace_pattern" | b"split_pattern"
+        ) | (b"Json", b"tokenize" | b"escape_text")
+            | (b"Tz", b"at_zone" | b"resolve_local_zone")
+            | (b"Command", b"run_exec" | b"spawn_exec")
+            | (b"Network", b"fake_scripted_exchanges")
+            | (
+                b"Connection",
+                b"ws_handshake_key" | b"ws_encode_frame" | b"ws_decode_frame"
+            )
+    )
 }
 
 fn find_library_native(module: &[u8], name: &[u8]) -> Option<(&'static str, &'static str)> {
@@ -146,6 +177,8 @@ pub struct ModuleScope {
     pub imported: Vec<ImportedName>,
     pub imported_builtins: Vec<ImportedBuiltin>,
     pub imported_natives: Vec<ImportedNative>,
+    pub exposed_builtins: Vec<(&'static str, bool)>,
+    pub exposed_natives: Vec<&'static str>,
     pub aliases: Vec<ModuleAlias>,
 }
 
@@ -595,15 +628,23 @@ impl<'a, 'd> Resolver<'a, 'd> {
                 let Some(sym_idx) = found else {
                     if self.scopes[mod_idx].library
                         && let Some(lib_name) = self.scopes[mod_idx].name.as_deref()
-                        && (mo_def::stdlib_types::StdlibTypeId::by_module_and_short(
+                    {
+                        if let Some(spec) = mo_def::stdlib_types::StdlibTypeId::by_module_and_short(
                             lib_name.as_bytes(),
                             name_bytes,
-                        )
-                        .is_some()
-                            || (!all
-                                && find_library_native(lib_name.as_bytes(), name_bytes).is_some()))
-                    {
-                        continue;
+                        ) {
+                            self.scopes[mod_idx]
+                                .exposed_builtins
+                                .push((spec.short_name, all));
+                            continue;
+                        }
+                        if !all
+                            && let Some((_, fn_name)) =
+                                find_library_native(lib_name.as_bytes(), name_bytes)
+                        {
+                            self.scopes[mod_idx].exposed_natives.push(fn_name);
+                            continue;
+                        }
                     }
                     let name = String::from_utf8_lossy(name_bytes).into_owned();
                     if !self.error(
@@ -886,14 +927,115 @@ impl<'a, 'd> Resolver<'a, 'd> {
                 let Some(sym_idx) = found else {
                     if self.scopes[target_mod].library
                         && let Some(target_name) = self.scopes[target_mod].name.as_deref()
-                        && (mo_def::stdlib_types::StdlibTypeId::by_module_and_short(
+                    {
+                        let caller_library = self.scopes[mod_idx].library;
+                        if let Some(spec) = mo_def::stdlib_types::StdlibTypeId::by_module_and_short(
                             target_name.as_bytes(),
                             node_bytes,
-                        )
-                        .is_some()
-                            || find_library_native(target_name.as_bytes(), node_bytes).is_some())
-                    {
-                        continue;
+                        ) {
+                            let exposed = self.scopes[target_mod]
+                                .exposed_builtins
+                                .iter()
+                                .find(|&&(n, _)| n == spec.short_name)
+                                .copied();
+                            if let Some((_, insides)) = exposed {
+                                let case_count = if insides && !spec.is_struct {
+                                    spec.cases.len() as u64
+                                } else {
+                                    0
+                                };
+                                let added = 1 + case_count;
+                                if added > self.module_imports_limit.saturating_sub(import_count) {
+                                    let _ = self.error(
+                                        ErrorCode::TooManyImports,
+                                        node_span,
+                                        "the module imports too many names",
+                                        None,
+                                        &text,
+                                        None,
+                                    );
+                                    return false;
+                                }
+                                if added > self.program_imports_limit.saturating_sub(self.expanded)
+                                {
+                                    self.import_limit = true;
+                                    let _ = self.error(
+                                        ErrorCode::TooManyProgramImports,
+                                        node_span,
+                                        "the program imports too many names",
+                                        None,
+                                        &text,
+                                        None,
+                                    );
+                                    return false;
+                                }
+                                import_count += added;
+                                self.expanded += added;
+                                continue;
+                            }
+                            if !self.error(
+                                ErrorCode::ImportPrivate,
+                                node_span,
+                                "the imported name is private",
+                                Some("Everything not on expose is private to the module (reference 10.1)."),
+                                &text,
+                                None,
+                            ) {
+                                return false;
+                            }
+                            continue;
+                        }
+                        if let Some((mod_name, fn_name)) =
+                            find_library_native(target_name.as_bytes(), node_bytes)
+                        {
+                            let explicitly_exposed =
+                                self.scopes[target_mod].exposed_natives.contains(&fn_name);
+                            let allowed = explicitly_exposed
+                                || caller_library
+                                || !is_private_stdlib_native(
+                                    mod_name.as_bytes(),
+                                    fn_name.as_bytes(),
+                                );
+                            if allowed {
+                                if 1 > self.module_imports_limit.saturating_sub(import_count) {
+                                    let _ = self.error(
+                                        ErrorCode::TooManyImports,
+                                        node_span,
+                                        "the module imports too many names",
+                                        None,
+                                        &text,
+                                        None,
+                                    );
+                                    return false;
+                                }
+                                if 1 > self.program_imports_limit.saturating_sub(self.expanded) {
+                                    self.import_limit = true;
+                                    let _ = self.error(
+                                        ErrorCode::TooManyProgramImports,
+                                        node_span,
+                                        "the program imports too many names",
+                                        None,
+                                        &text,
+                                        None,
+                                    );
+                                    return false;
+                                }
+                                import_count += 1;
+                                self.expanded += 1;
+                                continue;
+                            }
+                            if !self.error(
+                                ErrorCode::ImportPrivate,
+                                node_span,
+                                "the imported name is private",
+                                Some("Everything not on expose is private to the module (reference 10.1)."),
+                                &text,
+                                None,
+                            ) {
+                                return false;
+                            }
+                            continue;
+                        }
                     }
                     if !self.error(
                         ErrorCode::ImportMissing,
@@ -1041,19 +1183,33 @@ impl<'a, 'd> Resolver<'a, 'd> {
                     if self.scopes[target_mod].library
                         && let Some(target_name) = self.scopes[target_mod].name.as_deref()
                     {
+                        let caller_library = self.scopes[mod_idx].library;
                         if let Some(spec) = mo_def::stdlib_types::StdlibTypeId::by_module_and_short(
                             target_name.as_bytes(),
                             node_bytes,
                         ) {
-                            imported_builtins.push(ImportedBuiltin {
-                                name: spec.short_name,
-                                full_name: spec.full_name,
-                                module: spec.module,
-                                origin: node_nid,
-                                origin_span: node_span,
-                            });
+                            if let Some(&(_, insides)) = self.scopes[target_mod]
+                                .exposed_builtins
+                                .iter()
+                                .find(|&&(n, _)| n == spec.short_name)
+                            {
+                                imported_builtins.push(ImportedBuiltin {
+                                    name: spec.short_name,
+                                    full_name: spec.full_name,
+                                    module: spec.module,
+                                    insides,
+                                    origin: node_nid,
+                                    origin_span: node_span,
+                                });
+                            }
                         } else if let Some((mod_name, fn_name)) =
                             find_library_native(target_name.as_bytes(), node_bytes)
+                            && (self.scopes[target_mod].exposed_natives.contains(&fn_name)
+                                || caller_library
+                                || !is_private_stdlib_native(
+                                    mod_name.as_bytes(),
+                                    fn_name.as_bytes(),
+                                ))
                         {
                             imported_natives.push(ImportedNative {
                                 name: fn_name,
@@ -1120,24 +1276,50 @@ impl<'a, 'd> Resolver<'a, 'd> {
                 .cmp(b.name.as_bytes())
                 .then_with(|| a.origin_span.start.cmp(&b.origin_span.start))
         });
-        for i in 0..imported.len() {
+        let mut all_imported: Vec<(&str, Span)> = Vec::with_capacity(
+            imported.len() + imported_builtins.len() * 4 + imported_natives.len(),
+        );
+        for item in &imported {
+            all_imported.push((item.name.as_str(), item.origin_span));
+        }
+        for ib in &imported_builtins {
+            all_imported.push((ib.name, ib.origin_span));
+            if ib.insides
+                && let Some(spec) = mo_def::stdlib_types::StdlibTypeId::by_full_name(ib.full_name)
+                && !spec.is_struct
+            {
+                for case in spec.cases {
+                    all_imported.push((case.name, ib.origin_span));
+                }
+            }
+        }
+        for nat in &imported_natives {
+            all_imported.push((nat.name, nat.origin_span));
+        }
+        all_imported.sort_by(|a, b| {
+            a.0.as_bytes()
+                .cmp(b.0.as_bytes())
+                .then_with(|| a.1.start.cmp(&b.1.start))
+        });
+        for i in 0..all_imported.len() {
+            let (name, span) = all_imported[i];
             let local_span = self.scopes[mod_idx]
-                .find_symbol(imported[i].name.as_bytes())
+                .find_symbol(name.as_bytes())
                 .map(|s| s.name_span);
             let mut previous = local_span;
-            if i != 0 && imported[i - 1].name == imported[i].name {
-                previous = Some(imported[i - 1].origin_span);
+            if i != 0 && all_imported[i - 1].0 == name {
+                previous = Some(all_imported[i - 1].1);
             }
             if let Some(prev_span) = previous
                 && !self.error(
                     ErrorCode::NameClash,
-                    imported[i].origin_span,
+                    span,
                     "a clash between names",
                     Some(
                         "A clash between names is an error; use the qualified form \
                          (reference 10.3).",
                     ),
-                    &imported[i].name,
+                    name,
                     Some(prev_span),
                 )
             {
@@ -1218,6 +1400,8 @@ fn resolve_modules_inner(
             imported: Vec::new(),
             imported_builtins: Vec::new(),
             imported_natives: Vec::new(),
+            exposed_builtins: Vec::new(),
+            exposed_natives: Vec::new(),
             aliases: Vec::new(),
         })
         .collect();

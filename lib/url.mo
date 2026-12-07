@@ -48,14 +48,22 @@ end
 
 subdelims = "!$&'()*+,;="
 
-fn parse(text: Text) : Option(Url)
-  promise "any parsed URL formats back to text that parses identically"
+fn round_trip_http_url(port: Int, segment: List(Char), qval: List(Char)) : Option(Url)
+  promise "any constructed HTTP URL parses and formats back to an identical URL"
     case result
-      None: true
+      None: false
       Some(url): parse(url.to_text) == Some(url)
     end
   end
 
+  rem = port % 65535
+  p = (if rem < 0: -rem else: rem) + 1
+  seg = percent_encode(Text.from_chars(segment))
+  q = encode_query([("k", Text.from_chars(qval))])
+  parse("https://example.org:#{p}/#{seg}?#{q}")
+end
+
+fn parse(text: Text) : Option(Url)
   ref = try reference(text)
   checked_scheme = try ref.scheme
   Some(

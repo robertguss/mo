@@ -181,6 +181,7 @@ use Csv
 use Toml
 use Url
 use Base64
+use Crypto
 use Ndjson
 use Compress
 use Uuid
@@ -189,25 +190,42 @@ use Tz
 use Regex
 
 fn fuzz_codecs(raw_bytes: Bytes, raw_text: Text) : Bool
-  _ = Json.parse(raw_text).ok?
+  case Json.parse(raw_text)
+    Ok(Json.Number(num)):
+      _ = num.to_int.some?
+      _ = num.to_decimal.some?
+      _ = num.to_float.some?
+    else: Unit
+  end
   _ = Csv.parse(raw_text).ok?
+  _ = Csv.parse_records(raw_text).ok?
   _ = Toml.parse(raw_text).ok?
   _ = Url.parse(raw_text).some?
   _ = Url.percent_decode(raw_text).some?
   _ = Url.decode_query(raw_text).some?
   _ = Base64.decode(raw_text).some?
   _ = Base64.decode_url(raw_text).some?
+  _ = Bytes.from_hex(raw_text).some?
+  _ = Bytes.from_base64url(raw_text).some?
   _ = Ndjson.parse(raw_text).ok?
   _ = Compress.gunzip(raw_bytes, 65536).ok?
   _ = Compress.inflate(raw_bytes, 65536).ok?
   _ = Compress.zstd_decompress(raw_bytes, 65536).ok?
   _ = Compress.tar_unpack(raw_bytes, 65536).ok?
+  _ = Crypto.verify_password(raw_text, raw_text)
   _ = Uuid.parse(raw_text).some?
   _ = Uuid.parse_ulid(raw_text).some?
   _ = Date.parse_iso(raw_text).some?
   _ = Time.parse(raw_text).some?
   _ = Tz.named(raw_text).some?
-  _ = Regex.compile(raw_text).ok?
+  case Regex.compile(raw_text)
+    Ok(re):
+      _ = re.find_all("abc 123\ndef").size
+      _ = re.captures("abc 123\ndef").some?
+      _ = re.replace_all("abc 123", "x").ok?
+      _ = re.split("abc 123").size
+    Error(_): Unit
+  end
   true
 end
 "#;

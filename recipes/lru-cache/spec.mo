@@ -10,20 +10,21 @@ fn witness_signatures(cap: Int, k: Int, v: Text) : (Int, Int, Option(Text), List
 end
 
 fn check_put_get_and_capacity(raw_cap: Int, key: Int, value: Int) : Bool
-  promise "put then get returns value when capacity > 0 and size never exceeds capacity"
+  promise "put then get returns value when capacity > 0, negative capacities clamp to 0, and size never exceeds capacity"
     result
   end
 
-  cap = if raw_cap < 0: 0 else if raw_cap > 32: 32 else: raw_cap
+  cap = if raw_cap > 32: 32 else: raw_cap
   c0 = LruCache.new[Int, Int](cap)
   c1 = LruCache.put(c0, key, value)
   (got, c2) = LruCache.get(c1, key)
-  bound_ok = LruCache.size(c1) <= LruCache.capacity(c1) and
+  bound_ok = LruCache.capacity(c0) >= 0 and
+    LruCache.size(c1) <= LruCache.capacity(c1) and
     LruCache.size(c2) <= LruCache.capacity(c2)
-  if cap == 0
-    bound_ok and LruCache.size(c1) == 0 and got == None
+  if cap <= 0
+    bound_ok and LruCache.capacity(c0) == 0 and LruCache.size(c1) == 0 and got == None
   else
-    bound_ok and got == Some(value) and LruCache.size(c2) == 1
+    bound_ok and LruCache.capacity(c0) == cap and got == Some(value) and LruCache.size(c2) == 1
   end
 end
 

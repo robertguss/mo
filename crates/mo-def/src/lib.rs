@@ -465,4 +465,21 @@ mod tests {
             assert_eq!(CoreIoNullaryOp::from_wire_name(op.wire_name()), Some(op));
         }
     }
+
+    #[test]
+    fn pin_stdlib_types_index_order() {
+        assert_eq!(stdlib_types::STDLIB_TYPES.len(), 22);
+        for (i, spec) in stdlib_types::STDLIB_TYPES.iter().enumerate() {
+            assert_eq!(spec.id as usize, i);
+            assert_eq!(spec.id.spec().full_name, spec.full_name);
+            assert_eq!(
+                stdlib_types::StdlibTypeId::by_full_name(spec.full_name).map(|s| s.id),
+                Some(spec.id)
+            );
+            assert_eq!(
+                stdlib_types::StdlibTypeId::by_wire_name(spec.wire_name).map(|s| s.id),
+                Some(spec.id)
+            );
+        }
+    }
 }

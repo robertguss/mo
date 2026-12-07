@@ -543,3 +543,71 @@ fn compiled_bytecode_records_and_enforces_module_capability_mask() -> Result<(),
     assert_eq!(load_err.reason, "module capability ceiling exceeded");
     Ok(())
 }
+
+#[test]
+fn generic_dependency_cannot_escape_ceiling_and_pure_dep_may_declare_actor()
+-> Result<(), Box<dyn Error>> {
+    let dir = project(
+        "generic_and_actor",
+        &[
+            (
+                "relay/mo.toml",
+                "[package]\nname = \"relay\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "relay/relay.mo",
+                "module Relay\nexpose pass_through\n\nfn pass_through[T](x: T, f: fn(T) : Text) : Text\n  f(x)\nend\n",
+            ),
+            (
+                "mo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nrelay = { path = \"./relay\" }\n",
+            ),
+            (
+                "main.mo",
+                "module Main\nuse Relay\n\nfn main(net: Network, console: Console)\n  console.print(Relay.pass_through(net, fn(_n) \"ok\" end))\nend\n",
+            ),
+        ],
+    )?;
+    let (code, stderr) = check(&dir)?;
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(code, Some(1), "generic capability bypass must fail");
+    assert!(
+        stderr.contains("E1111") && stderr.contains("Network is not in allow = []"),
+        "{stderr}"
+    );
+
+    let dir2 = project(
+        "pure_dep_actor",
+        &[
+            (
+                "counter/mo.toml",
+                "[package]\nname = \"counter\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "counter/counter.mo",
+                "module Counter\nexpose Counter, inc, check_handle\n\ndurable actor Counter\n  state Int = 0\n  calls inc\nend\n\nfn inc(s: Int, _now: Time) : (Int, Int)\n  (s + 1, s + 1)\nend\n\nfn check_handle(c: Counter) : Counter\n  c\nend\n",
+            ),
+            (
+                "mo.toml",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ncounter = { path = \"./counter\" }\n",
+            ),
+            (
+                "main.mo",
+                "module Main\nuse Counter\n\nfn main(c: Counter, console: Console)\n  _ = Counter.check_handle(c)\n  console.print(\"ok\")\nend\n",
+            ),
+        ],
+    )?;
+    let bc_path = dir2.join("app.bc");
+    let emit_out = Command::new(env!("CARGO_BIN_EXE_mo"))
+        .args(["emit", "main.mo", "-o"])
+        .arg(&bc_path)
+        .current_dir(&dir2)
+        .output()?;
+    let _ = fs::remove_dir_all(&dir2);
+    assert!(
+        emit_out.status.success(),
+        "pure dependency with actor must emit cleanly: {}",
+        String::from_utf8_lossy(&emit_out.stderr)
+    );
+    Ok(())
+}

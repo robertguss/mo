@@ -568,6 +568,12 @@ impl<'a> InferState<'a> {
             return InferValue::none();
         }
         let Some(owner_sym) = owner.as_source() else {
+            let name = self.terms[root.index()].shape.name.clone();
+            if let Some(spec) = StdlibTypeId::by_full_name(&name)
+                && spec.is_struct
+            {
+                return self.infer_stdlib_record_update(base, base_ty, spec, args, expected);
+            }
             invalid(self);
             return InferValue::none();
         };
@@ -693,6 +699,162 @@ impl<'a> InferState<'a> {
                 }
                 let (fidx, fty) = selected[i];
                 let Some(wanted) = self.annotation(fty, Some(&mut parameters), 0) else {
+                    return InferValue::none();
+                };
+                let previous = self.notes_tail;
+                let mut v = self.infer_as(value_nid, Some(wanted), Some(ErrorCode::ArgumentType));
+                if v.ty.is_none() {
+                    return InferValue::none();
+                }
+                if let Some(tail) = self.notes_tail {
+                    self.notes[tail.index()].field_index = Some(fidx);
+                }
+                if self.checked {
+                    let supplied = self.graph(
+                        InferValue {
+                            ty: v.ty,
+                            never: v.never,
+                            ..InferValue::default()
+                        },
+                        1,
+                    );
+                    if supplied.ty.is_none() {
+                        return supplied;
+                    }
+                    if let Some(sgid) = supplied.graph {
+                        self.emitted[sgid.index()].field = Some(fidx);
+                        self.emitted[sgid.index()].operands[0] = v.note;
+                    }
+                    if !self.record_syntax(arg_nid, supplied) {
+                        return InferValue::none();
+                    }
+                    v.note = self.notes_tail;
+                    if let Some(gid) = out.graph {
+                        self.emitted[gid.index()].operands[i + 1] = v.note;
+                    }
+                }
+                let first = match previous {
+                    None => self.notes_head,
+                    Some(prev) => self.notes[prev.index()].next,
+                };
+                ranges[i] = NoteRange {
+                    first,
+                    last: self.notes_tail,
+                };
+                never = never || v.never;
+            }
+        }
+        self.order_notes(before, &ranges);
+        out.never = never;
+        out
+    }
+
+    fn infer_stdlib_record_update(
+        &mut self,
+        base: InferValue,
+        base_ty: TermId,
+        spec: &'static mo_def::stdlib_types::StdlibTypeSpec,
+        args: NodeId,
+        expected: Option<TermId>,
+    ) -> InferValue {
+        if let Some(exp) = expected
+            && !self.unify_as(base_ty, exp, Some(ErrorCode::TypeMismatch))
+        {
+            return InferValue::none();
+        }
+        let fields = spec.cases[0].fields;
+        let arg_children = self.node(args).children.clone();
+        let arg_count = arg_children.len();
+        if !self.charge_arena(fields.len(), 1)
+            || !self.charge_arena(arg_count, SIZEOF_PTR)
+            || !self.charge_arena(arg_count, 16)
+        {
+            return InferValue::none();
+        }
+        let mut seen = vec![false; fields.len()];
+        let mut selected: Vec<(u32, StdlibFieldType)> = Vec::with_capacity(arg_count);
+        for ch in &arg_children {
+            let Some(arg_nid) = *ch else {
+                return InferValue::none();
+            };
+            let matched = if self.node(arg_nid).kind == SyntaxKind::NamedArg {
+                self.node(arg_nid)
+                    .children
+                    .first()
+                    .copied()
+                    .flatten()
+                    .and_then(|fname| {
+                        let bytes = self.node_text(fname);
+                        fields
+                            .iter()
+                            .enumerate()
+                            .find(|(_, f)| f.name.map(str::as_bytes) == Some(bytes))
+                            .map(|(idx, f)| (idx as u32, f.ty))
+                    })
+            } else {
+                None
+            };
+            let Some((fidx, fty)) = matched else {
+                let span = self.node(arg_nid).span;
+                let _ = self.problem(
+                    ErrorCode::DataArguments,
+                    span,
+                    "a supplied field doesn't match the record",
+                    Some("A record update names existing fields of the record, each at most once."),
+                    None,
+                );
+                return InferValue::none();
+            };
+            if seen[fidx as usize] {
+                let span = self.node(arg_nid).span;
+                let _ = self.problem(
+                    ErrorCode::DataArguments,
+                    span,
+                    "a supplied field doesn't match the record",
+                    Some("A record update names existing fields of the record, each at most once."),
+                    None,
+                );
+                return InferValue::none();
+            }
+            seen[fidx as usize] = true;
+            selected.push((fidx, fty));
+        }
+        let mut out = self.graph(
+            InferValue {
+                ty: Some(base_ty),
+                never: base.never,
+                ..InferValue::default()
+            },
+            arg_count + 1,
+        );
+        if out.ty.is_none() {
+            return out;
+        }
+        if let Some(gid) = out.graph {
+            self.emitted[gid.index()].operands[0] = base.note;
+        }
+        let mut ranges = vec![
+            NoteRange {
+                first: None,
+                last: None,
+            };
+            arg_count
+        ];
+        let mut never = base.never;
+        let before = self.notes_tail;
+        for pass in 0..2 {
+            for (i, ch) in arg_children.iter().enumerate() {
+                let Some(arg_nid) = *ch else {
+                    return InferValue::none();
+                };
+                let Some(value_nid) = self.node(arg_nid).children.get(1).copied().flatten() else {
+                    return InferValue::none();
+                };
+                if self.is_lambda_argument(value_nid) != (pass != 0) {
+                    continue;
+                }
+                let (fidx, fty) = selected[i];
+                let Some(wanted) = self.stdlib_field_term(fty) else {
                     return InferValue::none();
                 };
                 let previous = self.notes_tail;

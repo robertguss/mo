@@ -1,16 +1,22 @@
-use std::fs;
-use std::io::Write;
+use std::collections::HashSet;
+use std::collections::hash_map::RandomState;
+use std::fs::{self, DirBuilder};
+use std::hash::{BuildHasher, Hasher};
+use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use mo_base::{DiagBag, SourceMap, module_path};
 use mo_check::{LibraryMode, LoadOptions, check_program, is_capability_name, load_program_bytes};
 use mo_def::limits::{MO_CLI_CHECK_SIZE, MO_LIMIT_FILE_SIZE, MO_LIMIT_MANIFEST_SIZE};
 use mo_service::binary::push_json_string;
 use mo_test::{TestConfig, TestTotals};
+use sha2::{Digest, Sha256};
 
 use crate::cli::{Cli, Command};
-use crate::execute::resolve_library_dir;
 use crate::fs_util::bytes_to_path;
 use crate::render::{write_diagnostics, write_version};
 use crate::test_cmd::test_config_from_cli;
@@ -37,6 +43,24 @@ impl Drop for TempWorkspace {
     }
 }
 
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, b) in line.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match b {
+            b'\\' if in_quotes => escaped = true,
+            b'"' => in_quotes = !in_quotes,
+            b'#' if !in_quotes => return line[..idx].trim_end(),
+            _ => {}
+        }
+    }
+    line
+}
+
 fn parse_quoted(val: &str) -> Result<String, String> {
     let bytes = val.as_bytes();
     if bytes.len() < 2 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"' {
@@ -45,6 +69,9 @@ fn parse_quoted(val: &str) -> Result<String, String> {
     let mut out = String::new();
     let mut chars = val[1..val.len() - 1].chars();
     while let Some(c) = chars.next() {
+        if c == '"' {
+            return Err(format!("unescaped quote in recipe.toml string: {val}"));
+        }
         if c == '\\' {
             let esc = chars
                 .next()
@@ -132,10 +159,20 @@ fn load_recipe_manifest(raw_path: &Path) -> Result<RecipeManifest, String> {
     if m_meta.len() > MO_LIMIT_MANIFEST_SIZE {
         return Err("recipe.toml exceeds manifest size limit".to_string());
     }
-    let text = fs::read_to_string(&manifest_path)
+    let mut raw_bytes = Vec::new();
+    fs::File::open(&manifest_path)
+        .map_err(|e| format!("cannot read '{}': {e}", manifest_path.display()))?
+        .take(MO_LIMIT_MANIFEST_SIZE + 1)
+        .read_to_end(&mut raw_bytes)
         .map_err(|e| format!("cannot read '{}': {e}", manifest_path.display()))?;
+    if raw_bytes.len() as u64 > MO_LIMIT_MANIFEST_SIZE {
+        return Err("recipe.toml exceeds manifest size limit".to_string());
+    }
+    let text = String::from_utf8(raw_bytes)
+        .map_err(|_| format!("'{}' is not valid UTF-8", manifest_path.display()))?;
 
     let mut in_recipe = false;
+    let mut seen_keys = HashSet::new();
     let mut name = None;
     let mut summary = String::new();
     let mut module = None;
@@ -144,13 +181,16 @@ fn load_recipe_manifest(raw_path: &Path) -> Result<RecipeManifest, String> {
     let mut spec_file = "spec.mo".to_string();
 
     for raw_line in text.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        let line = strip_toml_comment(raw_line.trim()).trim();
+        if line.is_empty() {
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
             let sec = line[1..line.len() - 1].trim();
             if sec == "recipe" {
+                if in_recipe {
+                    return Err("duplicate [recipe] section in recipe.toml".to_string());
+                }
                 in_recipe = true;
                 continue;
             }
@@ -166,6 +206,9 @@ fn load_recipe_manifest(raw_path: &Path) -> Result<RecipeManifest, String> {
             .ok_or_else(|| format!("malformed line in recipe.toml: {line}"))?;
         let key = key.trim();
         let val = val.trim();
+        if !seen_keys.insert(key.to_string()) {
+            return Err(format!("duplicate key '{key}' in recipe.toml"));
+        }
         match key {
             "name" => name = Some(parse_quoted(val)?),
             "summary" => summary = parse_quoted(val)?,
@@ -199,12 +242,26 @@ fn load_recipe_manifest(raw_path: &Path) -> Result<RecipeManifest, String> {
             return Err(format!("unknown capability '{cap}' in recipe.toml allow"));
         }
     }
-    if spec_file.is_empty()
+    let mut seen_exports = HashSet::with_capacity(exports.len());
+    for exp in &exports {
+        if exp.is_empty()
+            || !exp
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'?')
+        {
+            return Err(format!("invalid export name '{exp}' in recipe.toml"));
+        }
+        if !seen_exports.insert(exp.as_str()) {
+            return Err(format!("duplicate export '{exp}' in recipe.toml"));
+        }
+    }
+    if spec_file.len() <= 3
         || !spec_file.ends_with(".mo")
+        || spec_file.starts_with('.')
         || spec_file.contains('/')
         || spec_file.contains('\\')
         || spec_file.contains("..")
-        || spec_file.contains('\0')
+        || spec_file.bytes().any(|b| b < 0x20 || b == 0x7f)
     {
         return Err(format!("invalid spec file '{spec_file}' in recipe.toml"));
     }
@@ -270,6 +327,54 @@ fn format_allow_toml(allow: &[String]) -> String {
     out
 }
 
+fn create_private_temp_workspace(recipe_name: &str) -> Result<TempWorkspace, String> {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for attempt in 0u64..16 {
+        let seq = RECIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let mut rh = RandomState::new().build_hasher();
+        rh.write_u64(seq);
+        rh.write_u64(attempt);
+        let mut h = Sha256::new();
+        h.update(pid.to_le_bytes());
+        h.update(seq.to_le_bytes());
+        h.update(attempt.to_le_bytes());
+        h.update(now.to_le_bytes());
+        h.update(rh.finish().to_le_bytes());
+        let digest = h.finalize();
+        let mut token = String::with_capacity(32);
+        for b in &digest[..16] {
+            let _ = std::fmt::Write::write_fmt(&mut token, format_args!("{b:02x}"));
+        }
+        let dir = base.join(format!("mo-recipe-{recipe_name}-{token}"));
+        let mut builder = DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        match builder.create(&dir) {
+            Ok(()) => return Ok(TempWorkspace { dir }),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("cannot create private staging directory: {e}")),
+        }
+    }
+    Err("could not allocate unique staging directory".to_string())
+}
+
+fn read_bounded_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .map_err(|e| e.to_string())?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > limit {
+        return Err("file exceeds source size limit".to_string());
+    }
+    Ok(bytes)
+}
+
 pub fn run_recipe_check(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
     let Some(recipe_raw) = cli.recipe.as_deref() else {
         return fail_recipe_msg(cli, None, "missing --recipe PATH", output, errors);
@@ -311,7 +416,7 @@ pub fn run_recipe_check(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Writ
             errors,
         );
     }
-    let spec_bytes = match fs::read(&spec_src_path) {
+    let spec_bytes = match read_bounded_file(&spec_src_path, MO_LIMIT_FILE_SIZE) {
         Ok(b) => b,
         Err(e) => {
             return fail_recipe_msg(
@@ -346,7 +451,7 @@ pub fn run_recipe_check(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Writ
             errors,
         );
     }
-    let impl_bytes = match fs::read(&impl_path) {
+    let impl_bytes = match read_bounded_file(&impl_path, MO_LIMIT_FILE_SIZE) {
         Ok(b) => b,
         Err(e) => {
             return fail_recipe_msg(
@@ -369,16 +474,11 @@ pub fn run_recipe_check(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Writ
         );
     };
 
-    let seq = RECIPE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "mo-recipe-{}-{}-{seq}",
-        recipe.name,
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&tmp_dir);
-    let _guard = TempWorkspace {
-        dir: tmp_dir.clone(),
+    let guard = match create_private_temp_workspace(&recipe.name) {
+        Ok(g) => g,
+        Err(msg) => return fail_recipe_msg(cli, Some(&recipe), &msg, output, errors),
     };
+    let tmp_dir = guard.dir.clone();
 
     let impl_dest = tmp_dir.join("impl_pkg").join(&mod_rel);
     if let Some(parent) = impl_dest.parent()
@@ -437,8 +537,8 @@ pub fn run_recipe_check(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Writ
         );
     }
 
-    let lib_mode = match resolve_library_dir(cli) {
-        Some(dir) => LibraryMode::Directory(dir),
+    let lib_mode = match cli.library.as_deref() {
+        Some(dir) => LibraryMode::Directory(bytes_to_path(dir).into_owned()),
         None => LibraryMode::default_embedded(),
     };
     let opts = LoadOptions {
@@ -455,6 +555,9 @@ pub fn run_recipe_check(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Writ
         .and_then(|set| check_program(Some(&sources), set, &mut diags));
 
     if diags.has_any() || checked.is_none() {
+        if cli.json {
+            let _ = write_version(output, Command::Check);
+        }
         let _ = write_diagnostics(
             output,
             errors,
@@ -516,6 +619,9 @@ pub fn run_recipe_check(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Writ
     cfg.json = false;
     let mut test_diags = DiagBag::new();
     let Some(selection) = mo_test::select_tests(&program, &cfg, &mut test_diags) else {
+        if cli.json {
+            let _ = write_version(output, Command::Check);
+        }
         let _ = write_diagnostics(
             output,
             errors,
@@ -553,6 +659,20 @@ pub fn run_recipe_check(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Writ
         !test_diags.has_any() && totals.failed == 0 && totals.stopped == 0 && totals.passed > 0;
     if !ok {
         if cli.json {
+            if test_diags.has_any() {
+                let mut diag_buf = Vec::new();
+                let mut dummy = Vec::new();
+                let _ = write_diagnostics(
+                    &mut dummy,
+                    &mut diag_buf,
+                    false,
+                    Command::Check,
+                    &sources,
+                    &mut test_diags,
+                    None,
+                );
+                test_log.extend_from_slice(&diag_buf);
+            }
             let _ = write_version(output, Command::Check);
             let mut line = String::from("{\"record\":\"recipe-check\",\"recipe\":");
             push_json_string(&mut line, &recipe.name);

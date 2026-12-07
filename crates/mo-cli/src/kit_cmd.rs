@@ -1,12 +1,14 @@
-use std::fs;
-use std::io::Write;
+use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::path::Path;
 
+use mo_check::is_capability_name;
 use mo_def::limits::{MO_LIMIT_FILE_SIZE, MO_LIMIT_FILES, MO_LIMIT_MANIFEST_SIZE};
 use mo_service::binary::push_json_string;
 
 use crate::cli::{Cli, Command};
-use crate::fs_util::bytes_to_path;
+use crate::fs_util::{bytes_to_path, write_atomic_file};
 use crate::render::write_version;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_kits.rs"));
@@ -44,12 +46,13 @@ fn embedded_to_loaded(kit: &EmbeddedKit) -> LoadedKit {
 }
 
 fn valid_kit_file_name(name: &str) -> bool {
-    !name.is_empty()
+    name.len() > 3
         && name.ends_with(".mo")
+        && !name.starts_with('.')
         && !name.contains('/')
         && !name.contains('\\')
         && !name.contains("..")
-        && !name.contains('\0')
+        && !name.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 
 fn valid_kit_name(name: &str) -> bool {
@@ -57,6 +60,24 @@ fn valid_kit_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, b) in line.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match b {
+            b'\\' if in_quotes => escaped = true,
+            b'"' => in_quotes = !in_quotes,
+            b'#' if !in_quotes => return line[..idx].trim_end(),
+            _ => {}
+        }
+    }
+    line
 }
 
 fn parse_quoted(val: &str) -> Result<String, String> {
@@ -67,6 +88,9 @@ fn parse_quoted(val: &str) -> Result<String, String> {
     let mut out = String::new();
     let mut chars = val[1..val.len() - 1].chars();
     while let Some(c) = chars.next() {
+        if c == '"' {
+            return Err(format!("unescaped quote in kit.toml string: {val}"));
+        }
         if c == '\\' {
             let esc = chars
                 .next()
@@ -141,9 +165,19 @@ fn load_local_kit(dir: &Path) -> Result<LoadedKit, String> {
     if m_meta.len() > MO_LIMIT_MANIFEST_SIZE {
         return Err("kit.toml exceeds manifest size limit".to_string());
     }
-    let raw = fs::read_to_string(&manifest_path)
+    let mut raw_bytes = Vec::new();
+    fs::File::open(&manifest_path)
+        .map_err(|e| format!("cannot read '{}': {e}", manifest_path.display()))?
+        .take(MO_LIMIT_MANIFEST_SIZE + 1)
+        .read_to_end(&mut raw_bytes)
         .map_err(|e| format!("cannot read '{}': {e}", manifest_path.display()))?;
+    if raw_bytes.len() as u64 > MO_LIMIT_MANIFEST_SIZE {
+        return Err("kit.toml exceeds manifest size limit".to_string());
+    }
+    let raw = String::from_utf8(raw_bytes)
+        .map_err(|_| format!("'{}' is not valid UTF-8", manifest_path.display()))?;
     let mut in_kit = false;
+    let mut seen_keys = HashSet::new();
     let mut name = None;
     let mut summary = None;
     let mut requires = Vec::new();
@@ -151,13 +185,16 @@ fn load_local_kit(dir: &Path) -> Result<LoadedKit, String> {
     let mut file_names = Vec::new();
 
     for raw_line in raw.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        let line = strip_toml_comment(raw_line.trim()).trim();
+        if line.is_empty() {
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
             let sec = line[1..line.len() - 1].trim();
             if sec == "kit" {
+                if in_kit {
+                    return Err("duplicate [kit] section in kit.toml".to_string());
+                }
                 in_kit = true;
                 continue;
             }
@@ -173,6 +210,9 @@ fn load_local_kit(dir: &Path) -> Result<LoadedKit, String> {
             .ok_or_else(|| format!("malformed line in kit.toml: {line}"))?;
         let key = key.trim();
         let val = val.trim();
+        if !seen_keys.insert(key.to_string()) {
+            return Err(format!("duplicate key '{key}' in kit.toml"));
+        }
         match key {
             "name" => name = Some(parse_quoted(val)?),
             "summary" => summary = Some(parse_quoted(val)?),
@@ -195,16 +235,30 @@ fn load_local_kit(dir: &Path) -> Result<LoadedKit, String> {
         ));
     }
     let summary = summary.ok_or_else(|| "kit.toml is missing summary".to_string())?;
+    for req in &requires {
+        if !valid_kit_name(req) {
+            return Err(format!("invalid required kit name '{req}' in kit.toml"));
+        }
+    }
+    for cap in &capabilities {
+        if !is_capability_name(cap) {
+            return Err(format!("unknown capability '{cap}' in kit.toml"));
+        }
+    }
     if file_names.is_empty() || file_names.len() as u64 > MO_LIMIT_FILES {
         return Err("kit.toml must list between 1 and 4096 .mo files".to_string());
     }
 
+    let mut seen_files = HashSet::with_capacity(file_names.len());
     let mut files = Vec::with_capacity(file_names.len());
     for file_name in file_names {
         if !valid_kit_file_name(&file_name) {
             return Err(format!(
                 "invalid kit file '{file_name}' (must be a plain .mo filename without path separators)"
             ));
+        }
+        if !seen_files.insert(file_name.clone()) {
+            return Err(format!("duplicate kit file '{file_name}' in kit.toml"));
         }
         let full = dir.join(&file_name);
         let f_meta = fs::symlink_metadata(&full)
@@ -217,8 +271,17 @@ fn load_local_kit(dir: &Path) -> Result<LoadedKit, String> {
         if f_meta.len() > MO_LIMIT_FILE_SIZE {
             return Err(format!("kit file '{file_name}' exceeds file size limit"));
         }
-        let content = fs::read_to_string(&full)
+        let mut buf = Vec::new();
+        fs::File::open(&full)
+            .map_err(|e| format!("cannot read kit file '{file_name}': {e}"))?
+            .take(MO_LIMIT_FILE_SIZE + 1)
+            .read_to_end(&mut buf)
             .map_err(|e| format!("cannot read kit file '{file_name}': {e}"))?;
+        if buf.len() as u64 > MO_LIMIT_FILE_SIZE {
+            return Err(format!("kit file '{file_name}' exceeds file size limit"));
+        }
+        let content = String::from_utf8(buf)
+            .map_err(|_| format!("kit file '{file_name}' is not valid UTF-8"))?;
         files.push(LoadedKitFile {
             name: file_name,
             content,
@@ -281,17 +344,33 @@ fn push_kit_json(out: &mut String, kit: &LoadedKit) {
     out.push_str("]}");
 }
 
-fn fail_kit(cli: &Cli, message: &str, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
+fn fail_kit_status(
+    cli: &Cli,
+    status: i32,
+    message: &str,
+    output: &mut dyn Write,
+    errors: &mut dyn Write,
+) -> i32 {
     if cli.json {
         let _ = write_version(output, Command::Kit);
         let mut line = String::from("{\"record\":\"error\",\"message\":");
         push_json_string(&mut line, message);
-        line.push_str("}\n{\"record\":\"totals\",\"errors\":1,\"dropped\":0,\"status\":1}\n");
+        line.push_str(&format!(
+            "}}\n{{\"record\":\"totals\",\"errors\":1,\"dropped\":0,\"status\":{status}}}\n"
+        ));
         let _ = output.write_all(line.as_bytes());
     } else {
         let _ = writeln!(errors, "mo kit: {message}");
     }
-    1
+    status
+}
+
+fn fail_kit(cli: &Cli, message: &str, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
+    fail_kit_status(cli, 1, message, output, errors)
+}
+
+fn fail_kit_usage(cli: &Cli, message: &str, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
+    fail_kit_status(cli, 2, message, output, errors)
 }
 
 pub fn run_kit(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
@@ -304,7 +383,7 @@ pub fn run_kit(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32
         "list" => run_list(cli, output, errors),
         "show" => run_show(cli, output, errors),
         "add" => run_add(cli, output, errors),
-        _ => fail_kit(
+        _ => fail_kit_usage(
             cli,
             "usage: mo kit <list | show <name> | add <name> [--dir PATH] [--from DIR] [--dry-run] [--force]>",
             output,
@@ -320,7 +399,7 @@ fn run_list(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
         || cli.dry_run
         || cli.force
     {
-        return fail_kit(cli, "mo kit list accepts only --json", output, errors);
+        return fail_kit_usage(cli, "mo kit list accepts only --json", output, errors);
     }
     let kits: Vec<LoadedKit> = EMBEDDED_KITS.iter().map(embedded_to_loaded).collect();
     if cli.json {
@@ -350,23 +429,28 @@ fn run_list(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
     0
 }
 
-fn resolve_target_kit(cli: &Cli) -> Result<LoadedKit, String> {
+fn resolve_target_kit(cli: &Cli) -> Result<LoadedKit, (i32, String)> {
     let name_arg = cli
         .files
         .get(1)
-        .map(|b| std::str::from_utf8(b).map_err(|_| "kit name must be valid UTF-8".to_string()))
+        .map(|b| {
+            std::str::from_utf8(b).map_err(|_| (2, "kit name must be valid UTF-8".to_string()))
+        })
         .transpose()?;
     match (&cli.kit_from, name_arg) {
-        (Some(_), Some(_)) => Err("pass either a kit name or --from DIR, not both".to_string()),
-        (None, None) => Err("specify a kit name or --from DIR".to_string()),
-        (Some(from_bytes), None) => load_local_kit(&bytes_to_path(from_bytes)),
-        (None, Some(name)) => find_embedded_kit(name),
+        (Some(_), Some(_)) => Err((
+            2,
+            "pass either a kit name or --from DIR, not both".to_string(),
+        )),
+        (None, None) => Err((2, "specify a kit name or --from DIR".to_string())),
+        (Some(from_bytes), None) => load_local_kit(&bytes_to_path(from_bytes)).map_err(|e| (1, e)),
+        (None, Some(name)) => find_embedded_kit(name).map_err(|e| (1, e)),
     }
 }
 
 fn run_show(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
     if cli.kit_dir.is_some() || cli.dry_run || cli.force {
-        return fail_kit(
+        return fail_kit_usage(
             cli,
             "mo kit show accepts only a kit name or --from DIR and --json",
             output,
@@ -375,7 +459,7 @@ fn run_show(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
     }
     let kit = match resolve_target_kit(cli) {
         Ok(k) => k,
-        Err(msg) => return fail_kit(cli, &msg, output, errors),
+        Err((status, msg)) => return fail_kit_status(cli, status, &msg, output, errors),
     };
     if cli.json {
         let _ = write_version(output, Command::Kit);
@@ -412,7 +496,7 @@ fn run_show(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
 fn run_add(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
     let kit = match resolve_target_kit(cli) {
         Ok(k) => k,
-        Err(msg) => return fail_kit(cli, &msg, output, errors),
+        Err((status, msg)) => return fail_kit_status(cli, status, &msg, output, errors),
     };
     let dest_dir = cli
         .kit_dir
@@ -420,9 +504,28 @@ fn run_add(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
         .map(|b| bytes_to_path(b).into_owned())
         .unwrap_or_else(|| Path::new(".").to_path_buf());
 
-    if dest_dir.exists() {
-        let meta = match fs::symlink_metadata(&dest_dir) {
-            Ok(m) => m,
+    if let Ok(link_meta) = fs::symlink_metadata(&dest_dir) {
+        match fs::metadata(&dest_dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return fail_kit(
+                    cli,
+                    &format!("destination '{}' is not a directory", dest_dir.display()),
+                    output,
+                    errors,
+                );
+            }
+            Err(_) if link_meta.file_type().is_symlink() => {
+                return fail_kit(
+                    cli,
+                    &format!(
+                        "destination '{}' is a broken symbolic link",
+                        dest_dir.display()
+                    ),
+                    output,
+                    errors,
+                );
+            }
             Err(e) => {
                 return fail_kit(
                     cli,
@@ -431,23 +534,31 @@ fn run_add(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
                     errors,
                 );
             }
-        };
-        if !meta.is_dir() {
-            return fail_kit(
-                cli,
-                &format!("destination '{}' is not a directory", dest_dir.display()),
-                output,
-                errors,
-            );
         }
     }
 
     let mut conflicts = Vec::new();
+    let mut unsafe_targets = Vec::new();
     for f in &kit.files {
         let target = dest_dir.join(&f.name);
-        if fs::symlink_metadata(&target).is_ok() {
-            conflicts.push(target.display().to_string());
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                unsafe_targets.push(target.display().to_string());
+            } else {
+                conflicts.push(target.display().to_string());
+            }
         }
+    }
+    if !unsafe_targets.is_empty() {
+        return fail_kit(
+            cli,
+            &format!(
+                "refusing to overwrite symbolic link or non-regular target(s): {}",
+                unsafe_targets.join(", ")
+            ),
+            output,
+            errors,
+        );
     }
     if !conflicts.is_empty() && !cli.force {
         return fail_kit(
@@ -471,9 +582,26 @@ fn run_add(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
                 errors,
             );
         }
+        let dir_bytes = dest_dir.as_os_str().as_encoded_bytes();
         for f in &kit.files {
             let target = dest_dir.join(&f.name);
-            if let Err(e) = fs::write(&target, f.content.as_bytes()) {
+            let write_res = if cli.force {
+                write_atomic_file(
+                    dir_bytes,
+                    &f.name,
+                    target.as_os_str().as_encoded_bytes(),
+                    f.content.as_bytes(),
+                    0o644,
+                )
+            } else {
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&target)
+                    .and_then(|mut file| file.write_all(f.content.as_bytes()))
+                    .map_err(|e| e.to_string())
+            };
+            if let Err(e) = write_res {
                 return fail_kit(
                     cli,
                     &format!("cannot write '{}': {e}", target.display()),

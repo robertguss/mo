@@ -74,11 +74,12 @@ fn check_uses(
     }
 }
 
-fn check_body(
+fn check_body_with_extra(
     program: &CheckedProgram,
     fields: &Fields,
     module: ModuleId,
     body: &CheckedBody,
+    extra: Option<(Span, TypeId)>,
     diags: &mut DiagBag,
 ) {
     let owner = program.modules.module(module);
@@ -91,8 +92,34 @@ fn check_body(
             body.items
                 .iter()
                 .map(|expression| (tree.node(expression.syntax).span, expression.ty)),
-        );
+        )
+        .chain(extra);
     check_uses(program, fields, module, uses, diags);
+    for expression in &body.items {
+        if let Some(sym) = expression.symbol
+            && !expression.arguments.is_empty()
+            && sym.module != module
+        {
+            let span = tree.node(expression.syntax).span;
+            check_uses(
+                program,
+                fields,
+                sym.module,
+                expression.arguments.iter().map(|arg| (span, arg.ty)),
+                diags,
+            );
+        }
+    }
+}
+
+fn check_body(
+    program: &CheckedProgram,
+    fields: &Fields,
+    module: ModuleId,
+    body: &CheckedBody,
+    diags: &mut DiagBag,
+) {
+    check_body_with_extra(program, fields, module, body, None, diags);
 }
 
 fn report(diags: &mut DiagBag, span: Span, capability: &str, inside: bool, allow: &[String]) {
@@ -183,9 +210,66 @@ pub fn check_capability_ceilings(program: &CheckedProgram, diags: &mut DiagBag) 
             diags,
         );
     }
-    visit_bodies(program, |module, body| {
-        check_body(program, fields, module, body, diags)
-    });
+    let fn_sigs: HashMap<SymRef, (Span, TypeId)> = program
+        .signatures
+        .functions
+        .iter()
+        .filter_map(|function| {
+            function.ty.map(|ty| {
+                (
+                    function.function,
+                    (program.interfaces.symbol(function.function).name_span, ty),
+                )
+            })
+        })
+        .collect();
+    let mut checked_fns = BTreeSet::new();
+    for spec in &program.specs {
+        check_body(program, fields, spec.module, &spec.body, diags);
+    }
+    for function in &program.functions {
+        checked_fns.insert(function.symbol);
+        check_body_with_extra(
+            program,
+            fields,
+            function.symbol.module,
+            &function.body,
+            fn_sigs.get(&function.symbol).copied(),
+            diags,
+        );
+    }
+    for (&sym, &(span, ty)) in &fn_sigs {
+        if !checked_fns.contains(&sym) {
+            check_uses(
+                program,
+                fields,
+                sym.module,
+                std::iter::once((span, ty)),
+                diags,
+            );
+        }
+    }
+    for constant in &program.constants {
+        check_body(
+            program,
+            fields,
+            constant.symbol.module,
+            &constant.initializer,
+            diags,
+        );
+    }
+    for service in &program.services {
+        check_body(program, fields, service.module, &service.initializer, diags);
+        for timer in &service.timers {
+            check_body(program, fields, service.module, &timer.interval, diags);
+        }
+        for promise in &service.promises {
+            check_body(program, fields, service.module, &promise.spec.body, diags);
+            for anchor in &promise.anchors {
+                check_body(program, fields, service.module, &anchor.body, diags);
+            }
+        }
+    }
 }
 
 fn visit_bodies(program: &CheckedProgram, mut visit: impl FnMut(ModuleId, &CheckedBody)) {

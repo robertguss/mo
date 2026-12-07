@@ -3113,3 +3113,48 @@ end
     );
     assert_eq!(missing_use_ctor.items()[0].code, ErrorCode::ImportMissing);
 }
+
+#[test]
+fn stdlib_type_privacy_name_clash_qualified_ability_and_record_update() {
+    let (_, priv_nat) = check_inline_program(
+        "module Main\nuse Regex { match_captures }\nfn f() : Int\n  1\nend\n",
+        true,
+    );
+    assert_eq!(priv_nat.items()[0].code, ErrorCode::ImportPrivate);
+
+    let (_, priv_qual) = check_inline_program(
+        "module Main\nuse Regex\nfn f() : Int\n  Regex.match_captures(\"(\", \"a\", 1).size\nend\n",
+        true,
+    );
+    assert_eq!(priv_qual.items()[0].code, ErrorCode::NameUnknown);
+
+    let (_, priv_ty) = check_inline_program(
+        "module Main\nuse Json { Token }\nfn f() : Int\n  1\nend\n",
+        true,
+    );
+    assert_eq!(priv_ty.items()[0].code, ErrorCode::ImportPrivate);
+
+    let (_, case_clash) = check_inline_program(
+        "module Main\nuse Regex { RegexError }\nuse Command { CommandError }\nfn f() : Int\n  1\nend\n",
+        true,
+    );
+    assert_eq!(case_clash.items()[0].code, ErrorCode::NameClash);
+
+    let (_, local_clash) = check_inline_program(
+        "module Main\nuse Regex { Match }\nstruct Match\n  x: Int\nend\n",
+        true,
+    );
+    assert_eq!(local_clash.items()[0].code, ErrorCode::NameClash);
+
+    let (ok_ability, ability_diags) = check_inline_program(
+        "module Main\nuse Crypto { CryptoError }\nfn f(e: CryptoError) : Text\n  CryptoError.to_text(e)\nend\n",
+        true,
+    );
+    assert!(ok_ability.is_some(), "{:?}", ability_diags.items());
+
+    let (ok_with, with_diags) = check_inline_program(
+        "module Main\nuse Command { Output }\nfn bump(o: Output) : Output\n  o with { status: 1 }\nend\n",
+        true,
+    );
+    assert!(ok_with.is_some(), "{:?}", with_diags.items());
+}

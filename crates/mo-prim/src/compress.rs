@@ -51,6 +51,7 @@ fn read_zstd(
     mut input: &[u8],
     output: &mut Vec<u8>,
     limit: usize,
+    max_window: u64,
     scratch: &mut ScratchGuard,
 ) -> Result<Result<(), DecodeError>, PrimError> {
     if input.is_empty() {
@@ -58,9 +59,9 @@ fn read_zstd(
             "expected a Zstandard frame".into(),
         )));
     }
-    let mut decoder = FrameDecoder::new();
-    decoder.set_max_window_size(MO_LIMIT_FILE_IO_BYTES);
     while !input.is_empty() {
+        let mut decoder = FrameDecoder::new();
+        decoder.set_max_window_size(max_window);
         let frame = StreamingDecoder::new_with_decoder(&mut input, &mut decoder);
         match frame {
             Ok(frame) => {
@@ -145,6 +146,10 @@ pub(crate) fn call(
                     vec![Value::Int(raw_limit)],
                 );
             }
+            let budget_left = heap.budget().limit().saturating_sub(heap.budget().used()) as u64;
+            let max_window = (limit as u64)
+                .clamp(128 * 1024, MO_LIMIT_FILE_IO_BYTES)
+                .min(budget_left);
             let mut output = Vec::new();
             let mut scratch = ScratchGuard::new(heap.budget());
             let decoded = match prim {
@@ -161,7 +166,7 @@ pub(crate) fn call(
                     }
                 }
                 PrimId::CompressZstdDecompress => {
-                    read_zstd(input, &mut output, limit, &mut scratch)?
+                    read_zstd(input, &mut output, limit, max_window, &mut scratch)?
                 }
                 _ => unreachable!("compression operation was handled before reading the limit"),
             };
@@ -235,7 +240,7 @@ mod tests {
                     name: "InvalidLimit".into(),
                     fields: vec![TypeField {
                         name_idx: Some(0),
-                        name: Some("requested".into()),
+                        name: Some("limit".into()),
                         ty: 2,
                     }],
                     unnamed: false,
@@ -375,5 +380,24 @@ mod tests {
             let err_val = heap.extract_case_field(&types, result_ty, &invalid, 1, 0);
             assert_eq!(err_val.as_tag(), ERR_INVALID_DATA);
         }
+
+        let tight_heap = Heap::new(256 * 1024);
+        let zstd_bomb = tight_heap
+            .alloc_bytes(vec![
+                0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x00, 0x01, 0x00, 0x00, 0x28, 0xb5, 0x2f, 0xfd, 0x00,
+                0x70, 0x01, 0x00, 0x00,
+            ])
+            .expect("zstd bomb bytes");
+        let bomb_res = call(
+            &tight_heap,
+            &types,
+            PrimId::CompressZstdDecompress,
+            result_ty,
+            &[zstd_bomb, Value::Int(64)],
+        )
+        .expect("zstd multi-frame bomb must return InvalidData instead of allocating 16 MiB");
+        assert_eq!(bomb_res.as_tag(), 1);
+        let bomb_err = tight_heap.extract_case_field(&types, result_ty, &bomb_res, 1, 0);
+        assert_eq!(bomb_err.as_tag(), ERR_INVALID_DATA);
     }
 }

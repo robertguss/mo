@@ -1868,6 +1868,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             | Command::Mcp
             | Command::Lsp
             | Command::Deps
+            | Command::Kit
     ) && out.files.is_empty()
         && !(out.command == Command::Format && out.stdin_mode)
         && !(out.command == Command::Replay && out.data.is_some())
@@ -2160,6 +2161,43 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             None,
         ));
     }
+    if out.recipe.is_some() {
+        if out.upgrade_from.is_some() {
+            return Err(refuse(
+                "--recipe and --upgrade-from cannot be combined",
+                Some(b"--recipe"),
+                Some(b"--upgrade-from"),
+            ));
+        }
+        if out.migration.is_some() {
+            return Err(refuse(
+                "--recipe and --migrate cannot be combined",
+                Some(b"--recipe"),
+                Some(b"--migrate"),
+            ));
+        }
+        if out.reuse {
+            return Err(refuse(
+                "--recipe and --reuse cannot be combined",
+                Some(b"--recipe"),
+                Some(b"--reuse"),
+            ));
+        }
+        if out.emit != EmitKind::None {
+            return Err(refuse(
+                "--recipe and --emit cannot be combined",
+                Some(b"--recipe"),
+                Some(b"--emit"),
+            ));
+        }
+        if out.actor.is_some() {
+            return Err(refuse(
+                "--recipe and --actor cannot be combined",
+                Some(b"--recipe"),
+                Some(b"--actor"),
+            ));
+        }
+    }
     if out.reuse && out.emit != EmitKind::None {
         return Err(refuse(
             "--reuse and --emit cannot be combined",
@@ -2207,7 +2245,7 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
         FlagId::Reuse => ("", "report constructor reuse and parameter ownership"),
         FlagId::Coverage => ("", "report line, branch, and promise coverage"),
         FlagId::Lcov => ("FILE", "write coverage in LCOV format"),
-        FlagId::DryRun => ("", "Show proposed fixes without rewriting files"),
+        FlagId::DryRun => ("", "preview changes without writing files"),
         FlagId::List => (
             "",
             "list selected tests, promises, and examples without running them",

@@ -44,16 +44,22 @@ struct Cursor
   at: Int
 end
 
-fn parse(text: Text) : Result(Toml, TomlError)
-  promise "any parsed TOML document converts to JSON that round-trips through Json.parse"
+fn round_trip_toml_document(n: Int, flag: Bool, text: Text) : Result(Toml, TomlError)
+  promise "any constructed TOML document parses and converts to JSON that round-trips through Json.parse"
     case result
-      Error(_): true
+      Error(_): false
       Ok(value):
         json = to_json(value)
         Json.parse(json.to_text) == Ok(json)
     end
   end
 
+  b = if flag: "true" else: "false"
+  doc = "n = #{n}\nflag = #{b}\n[meta]\nlabel = #{Json.String(text).to_text}\n"
+  parse(doc)
+end
+
+fn parse(text: Text) : Result(Toml, TomlError)
   chars = text.replace("\r\n", "\n").chars
   var cursor = Cursor(text: chars, at: 0)
   for char in chars

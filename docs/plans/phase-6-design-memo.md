@@ -98,7 +98,7 @@ flowchart LR
 ### Milestone `6.4` — Real-World Pressure Testing & `1.0` Evaluation `[GATE]`
 
 1. **Three real-world pressure apps (dogfooding every Phase 2–6 feature, zero workarounds):**
-   - **Full-stack Arvo web app:** Built via `mo kit add arvo-auth` + `arvo-web`, `HttpServer` (TLS), `Web.PubSub` (SSE/WS), supervised `Arvo.Jobs`, OpenAPI 3.1 `/docs`, zero-socket `WebTest`, plus a live HTTP/WS load soak test across `mo push` proving 0 dropped requests.
+   - **Full-stack Arvo web app:** Built via `mo kit add arvo-auth` + `arvo-web` + `worker-pool`, `HttpServer` (TLS), `Web.PubSub` (SSE/WS), supervised `Jobs`, OpenAPI 3.1 `/docs`, zero-socket `WebTest`, plus a live HTTP/WS load soak test across `mo push` proving 0 dropped requests.
    - **Daily-driver CLI tool:** Standalone `mo build` binary using `Processes` multi-core parallel work, `Files`/`Command` confinement, `Json`/`Toml`/`Compress`/`Crypto`, verified via `*-test.mo` black-box boundary tests, `mo test --mutants --changed`, and `mo bench`.
    - **Long-running living stateful service:** `mo serve --data DIR` running `durable actor` + pure-Mo `Mcp.server` over `HttpServer` (`services/task-queue` + sustained load), verified by `mo statechart` (0 violations), VOPR `mo test --sim --chaos` (1,000+ seeds, 0 crash/idempotency bugs), `mo diff` Trust Receipt (`exit 0`), and live `mo push` schema migration + two-version hot swap.
 2. **4-axis cross-model `interrogate` audits (run-proven findings only; every confirmed bug fixed with a regression test):**

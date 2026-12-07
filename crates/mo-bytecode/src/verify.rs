@@ -190,7 +190,7 @@ impl<'a> SigMatcher<'a> {
 
     fn has_required_layouts(&self, index: u32) -> bool {
         let t = self.file.types.get(index);
-        if t.kind == TypeKind::Tuple {
+        if matches!(t.kind, TypeKind::Tuple | TypeKind::Record) {
             return self.file.types.find_layout(index, NO_INDEX).is_some();
         }
         for i in 0..t.cases.len() as u32 {
@@ -198,6 +198,49 @@ impl<'a> SigMatcher<'a> {
                 && self.file.types.find_layout(index, i).is_none()
             {
                 return false;
+            }
+        }
+        true
+    }
+
+    fn match_network_error(&self, index: u32) -> bool {
+        const NAMES: [&str; 6] = [
+            "UnknownHost",
+            "Refused",
+            "TimedOut",
+            "Closed",
+            "Broken",
+            "Certificate",
+        ];
+        const FIELDS: [&[&str]; 6] = [
+            &["host"],
+            &["host", "port"],
+            &[],
+            &[],
+            &["reason"],
+            &["reason"],
+        ];
+        let Some(t) = self.file.types.items.get(index as usize) else {
+            return false;
+        };
+        if !cases_match_names(t, &NAMES) || !self.has_required_layouts(index) {
+            return false;
+        }
+        for (i, c) in t.cases.iter().enumerate() {
+            if c.fields.len() != FIELDS[i].len() || c.unnamed {
+                return false;
+            }
+            for (j, &fname) in FIELDS[i].iter().enumerate() {
+                let want_kind = if j == 1 {
+                    TypeKind::Int
+                } else {
+                    TypeKind::Text
+                };
+                if c.fields[j].name.as_deref() != Some(fname)
+                    || self.file.types.get(c.fields[j].ty).kind != want_kind
+                {
+                    return false;
+                }
             }
         }
         true
@@ -367,19 +410,7 @@ impl<'a> SigMatcher<'a> {
             StdlibFieldType::Text => t.kind == TypeKind::Text,
             StdlibFieldType::Bytes => t.kind == TypeKind::Bytes,
             StdlibFieldType::Time => t.kind == TypeKind::Time,
-            StdlibFieldType::NetworkError => {
-                cases_match_names(
-                    t,
-                    &[
-                        "UnknownHost",
-                        "Refused",
-                        "TimedOut",
-                        "Closed",
-                        "Broken",
-                        "Certificate",
-                    ],
-                ) && self.has_required_layouts(ty)
-            }
+            StdlibFieldType::NetworkError => self.match_network_error(ty),
             StdlibFieldType::OptionInt => {
                 cases_match_names(t, &["None", "Some"])
                     && self.has_required_layouts(ty)
@@ -645,43 +676,7 @@ impl<'a> SigMatcher<'a> {
         }
 
         if word == b"NetworkError" {
-            const NAMES: [&str; 6] = [
-                "UnknownHost",
-                "Refused",
-                "TimedOut",
-                "Closed",
-                "Broken",
-                "Certificate",
-            ];
-            const FIELDS: [&[&str]; 6] = [
-                &["host"],
-                &["host", "port"],
-                &[],
-                &[],
-                &["reason"],
-                &["reason"],
-            ];
-            if !cases_match_names(t, &NAMES) || !self.has_required_layouts(index) {
-                return false;
-            }
-            for (i, c) in t.cases.iter().enumerate() {
-                if c.fields.len() != FIELDS[i].len() || c.unnamed {
-                    return false;
-                }
-                for (j, &fname) in FIELDS[i].iter().enumerate() {
-                    let want_kind = if j == 1 {
-                        TypeKind::Int
-                    } else {
-                        TypeKind::Text
-                    };
-                    if c.fields[j].name.as_deref() != Some(fname)
-                        || self.file.types.get(c.fields[j].ty).kind != want_kind
-                    {
-                        return false;
-                    }
-                }
-            }
-            return true;
+            return self.match_network_error(index);
         }
 
         if word == b"SqliteError" {
@@ -2526,6 +2521,7 @@ fn compute_type_capability_masks(file: &BytecodeFile) -> Vec<u64> {
     for (i, t) in file.types.items.iter().enumerate() {
         if t.kind == TypeKind::Capability
             && let Some(cap) = t.capability
+            && cap != Capability::Simulation
         {
             masks[i] = cap.mask_bit();
         }
@@ -2538,8 +2534,16 @@ fn compute_type_capability_masks(file: &BytecodeFile) -> Vec<u64> {
             for &p in &t.parameters {
                 m |= masks[p as usize];
             }
-            if t.result != NO_INDEX {
+            if t.kind == TypeKind::Function && t.result != NO_INDEX {
                 m |= masks[t.result as usize];
+            }
+            if t.kind == TypeKind::Env
+                && t.function != NO_INDEX
+                && let Some(f) = file.functions.get(t.function as usize)
+            {
+                for &cty in &f.capture_types {
+                    m |= masks[cty as usize];
+                }
             }
             for f in &t.fields {
                 m |= masks[f.ty as usize];
@@ -2567,33 +2571,59 @@ fn verify_module_capabilities(file: &BytecodeFile) -> Result<(), (LoadError, Opt
         return Ok(());
     }
     let type_masks = compute_type_capability_masks(file);
-    for (i, fn_def) in file.functions.iter().enumerate() {
-        let mask = file.modules[fn_def.module as usize].capability_mask;
-        if mask == CAPABILITY_MASK_ALL {
+    for m in &file.modules {
+        if m.capability_mask == CAPABILITY_MASK_ALL {
             continue;
         }
+        for exp in &m.types {
+            if (type_masks[exp.ty as usize] & !m.capability_mask) != 0 {
+                return Err((
+                    LoadError::invalid(PAYLOAD_OFFSET, "module capability ceiling exceeded"),
+                    None,
+                ));
+            }
+        }
+    }
+    for g in &file.globals {
+        let mask = file.modules[g.module as usize].capability_mask;
+        if mask != CAPABILITY_MASK_ALL && (type_masks[g.ty as usize] & !mask) != 0 {
+            return Err((
+                LoadError::invalid(PAYLOAD_OFFSET, "module capability ceiling exceeded"),
+                None,
+            ));
+        }
+    }
+
+    let fn_count = file.functions.len();
+    let mut fn_masks = vec![0u64; fn_count];
+    let mut callers = vec![Vec::<usize>::new(); fn_count];
+
+    for (i, fn_def) in file.functions.iter().enumerate() {
+        let mask = file.modules[fn_def.module as usize].capability_mask;
         let err_site = |offset: u32| {
             (
                 LoadError::invalid(offset, "module capability ceiling exceeded"),
                 Some(i as u32),
             )
         };
-        for p in &fn_def.parameters {
-            if (type_masks[p.ty as usize] & !mask) != 0 {
+        if mask != CAPABILITY_MASK_ALL {
+            for p in &fn_def.parameters {
+                if (type_masks[p.ty as usize] & !mask) != 0 {
+                    return Err(err_site(PAYLOAD_OFFSET));
+                }
+            }
+            if (type_masks[fn_def.result_type as usize] & !mask) != 0 {
                 return Err(err_site(PAYLOAD_OFFSET));
             }
-        }
-        if (type_masks[fn_def.result_type as usize] & !mask) != 0 {
-            return Err(err_site(PAYLOAD_OFFSET));
-        }
-        for &cty in &fn_def.capture_types {
-            if (type_masks[cty as usize] & !mask) != 0 {
-                return Err(err_site(PAYLOAD_OFFSET));
+            for &cty in &fn_def.capture_types {
+                if (type_masks[cty as usize] & !mask) != 0 {
+                    return Err(err_site(PAYLOAD_OFFSET));
+                }
             }
-        }
-        for &rty in &fn_def.register_types {
-            if (type_masks[rty as usize] & !mask) != 0 {
-                return Err(err_site(PAYLOAD_OFFSET));
+            for &rty in &fn_def.register_types {
+                if (type_masks[rty as usize] & !mask) != 0 {
+                    return Err(err_site(PAYLOAD_OFFSET));
+                }
             }
         }
         let code_offset = file.code_offsets.get(i).copied().unwrap_or(PAYLOAD_OFFSET);
@@ -2612,19 +2642,62 @@ fn verify_module_capabilities(file: &BytecodeFile) -> Result<(), (LoadError, Opt
                     }
                     if req == 0
                         && let Some(cap) = Capability::from_name(host_op.info().module)
+                        && cap != Capability::Simulation
                     {
                         req = cap.mask_bit();
                     }
-                    if (req & !mask) != 0 {
+                    fn_masks[i] |= req;
+                    if mask != CAPABILITY_MASK_ALL && (req & !mask) != 0 {
                         return Err(err_site(inst_offset));
                     }
                 }
-                Opcode::Sim if (Capability::Simulation.mask_bit() & !mask) != 0 => {
-                    return Err(err_site(inst_offset));
+                Opcode::Call => {
+                    callers[args[1] as usize].push(i);
+                }
+                Opcode::TailCall => {
+                    callers[args[0] as usize].push(i);
+                }
+                Opcode::MakeClosure => {
+                    callers[args[1] as usize].push(i);
+                }
+                Opcode::Const => {
+                    if let Some(c) = file.constants.get(args[1] as usize)
+                        && file.types.get(c.ty).kind == TypeKind::Function
+                        && let ConstantValue::Closure(callee) = c.value
+                    {
+                        callers[callee as usize].push(i);
+                    }
                 }
                 _ => {}
             }
             pc = next;
+        }
+    }
+
+    let mut pending: Vec<usize> = fn_masks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &m)| (m != 0).then_some(i))
+        .collect();
+    while let Some(callee) = pending.pop() {
+        let needed = fn_masks[callee];
+        for &caller in &callers[callee] {
+            let updated = fn_masks[caller] | needed;
+            if updated != fn_masks[caller] {
+                fn_masks[caller] = updated;
+                pending.push(caller);
+            }
+        }
+    }
+
+    for (i, fn_def) in file.functions.iter().enumerate() {
+        let mask = file.modules[fn_def.module as usize].capability_mask;
+        if mask != CAPABILITY_MASK_ALL && (fn_masks[i] & !mask) != 0 {
+            let code_offset = file.code_offsets.get(i).copied().unwrap_or(PAYLOAD_OFFSET);
+            return Err((
+                LoadError::invalid(code_offset, "module capability ceiling exceeded"),
+                Some(i as u32),
+            ));
         }
     }
     Ok(())

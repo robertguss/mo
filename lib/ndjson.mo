@@ -7,14 +7,22 @@ enum NdjsonError
   Decode(line: Int, error: Json.JsonDecodeError)
 end
 
-fn parse(text: Text) : Result(List(Json), NdjsonError)
-  promise "any parsed NDJSON stream encodes and parses back identically"
-    case result
-      Error(_): true
-      Ok(values): parse(encode(values)) == Ok(values)
-    end
+fn round_trip_stream(nums: List(Int), labels: List(Text)) : List(Json)
+  promise "any NDJSON value stream encodes and parses back identically"
+    parse(encode(result)) == Ok(result)
   end
 
+  var values: List(Json) = []
+  for n in nums
+    values = values.append(Json.int(n))
+  end
+  for s in labels
+    values = values.append(Json.String(s))
+  end
+  values
+end
+
+fn parse(text: Text) : Result(List(Json), NdjsonError)
   var out = []
   var line = 0
   for row in text.lines

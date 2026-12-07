@@ -17,17 +17,22 @@ fn valid_slug?(text: Text, sep: Char) : Bool
   text.chars.all?(fn(c) valid_slug_char?(c, sep) end)
 end
 
+fn has_ascii_alnum?(text: Text) : Bool
+  text.ascii_lowercase.chars.any?(fn(c) (c >= 'a' and c <= 'z') or (c >= '0' and c <= '9') end)
+end
+
 fn check_slugify(input: Text) : Text
-  promise "slugify produces canonical lowercase ASCII slugs and is idempotent"
-    valid_slug?(result, '-') and Slugify.slugify(result) == result
+  promise "slugify produces canonical lowercase ASCII slugs, is idempotent, and preserves ASCII alphanumerics"
+    valid_slug?(result, '-') and
+      Slugify.slugify(result) == result and (not has_ascii_alnum?(input) or not result.empty?)
   end
 
   Slugify.slugify(input)
 end
 
 fn check_max_length(input: Text, limit: Int) : Text
-  promise "slugify_with respects max_length when positive and never ends with separator"
-    limit <= 0 or (result.byte_count <= limit and valid_slug?(result, '-'))
+  promise "slugify_with respects max_length when positive, stays valid for all limits, and never ends with separator"
+    valid_slug?(result, '-') and (limit <= 0 or result.byte_count <= limit)
   end
 
   Slugify.slugify_with(input, Slugify.Options(separator: '-', max_length: limit))
@@ -44,8 +49,11 @@ end
 test "slugify_with supports custom separators and bounded length"
   opts = Slugify.Options(separator: '_', max_length: 12)
   out = Slugify.slugify_with("Hello World From Mo", opts)
+  assert out == "hello_world"
   assert out.byte_count <= 12
   assert not out.ends_with?("_")
   assert valid_slug?(out, '_')
+  assert Slugify.slugify_with("Hello World", Slugify.Options(separator: '_', max_length: 0)) ==
+    "hello_world"
   assert Slugify.slugify_with("Hello World", Slugify.default_options()) == "hello-world"
 end
