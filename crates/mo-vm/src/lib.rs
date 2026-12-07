@@ -210,9 +210,17 @@ pub(crate) fn frame_size_bytes(register_count: usize) -> usize {
     (FRAME_HEADER_BYTES + register_count * CELL_AND_STATE_BYTES + 7) & !7
 }
 
+pub fn default_scheduler_workers() -> usize {
+    let max_workers = mo_def::limits::MO_LIMIT_SCHEDULER_WORKERS_MAX as usize;
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .clamp(1, max_workers)
+}
+
 pub struct Image {
-    file: BytecodeFile,
-    decoded: DecodedCache,
+    file: Arc<BytecodeFile>,
+    decoded: Arc<DecodedCache>,
     _image_heap: Heap,
     constants: Vec<Value>,
     globals: Vec<Option<Value>>,
@@ -384,9 +392,9 @@ impl Image {
         }
 
         let globals = vec![None; file.globals.len()];
-        let decoded = DecodedCache::new(file.functions.len());
+        let decoded = Arc::new(DecodedCache::new(file.functions.len()));
         let mut image = Self {
-            file,
+            file: Arc::new(file),
             decoded,
             _image_heap: image_heap,
             constants,
@@ -400,12 +408,122 @@ impl Image {
             let outcome = run_init_function(&mut image, limits, fn_idx, &mut budget);
             match outcome {
                 Outcome::Returned(_) => {}
-                Outcome::Failed(d) => return Err(Box::new((image.file, true, d))),
-                Outcome::Stopped(d) => return Err(Box::new((image.file, false, d))),
+                Outcome::Failed(d) => {
+                    let owned_file =
+                        Arc::try_unwrap(image.file).unwrap_or_else(|arc| (*arc).clone());
+                    return Err(Box::new((owned_file, true, d)));
+                }
+                Outcome::Stopped(d) => {
+                    let owned_file =
+                        Arc::try_unwrap(image.file).unwrap_or_else(|arc| (*arc).clone());
+                    return Err(Box::new((owned_file, false, d)));
+                }
             }
         }
 
         Ok(image)
+    }
+
+    pub(crate) fn init_worker(
+        file: Arc<BytecodeFile>,
+        decoded: Arc<DecodedCache>,
+        limits: Limits,
+    ) -> Result<Self, Box<Defect>> {
+        let image_heap = Heap::new(limits.heap_size);
+        let mut captureless_closures = HashMap::new();
+        for (idx, layout) in file.types.layouts.iter().enumerate() {
+            if layout.kind == LayoutKind::Closure && layout.fields.is_empty() {
+                let closure = image_heap
+                    .alloc_closure(idx as u32, layout.function, Vec::new())
+                    .map_err(|_| Box::new(oom_defect(limits.heap_size)))?;
+                image_heap.make_immortal(&closure);
+                captureless_closures.insert(layout.function, closure);
+            }
+        }
+
+        let mut constants = Vec::with_capacity(file.constants.len());
+        for c in &file.constants {
+            let kind = file.types.get(c.ty).kind;
+            let val = match &c.value {
+                ConstantValue::Immediate64(bytes) => match kind {
+                    TypeKind::Unit => Value::Unit,
+                    TypeKind::Bool => Value::Bool(bytes[0] != 0),
+                    TypeKind::Byte => Value::Byte(bytes[0]),
+                    TypeKind::Int => Value::Int(i64::from_le_bytes(*bytes)),
+                    TypeKind::Float => Value::Float(f64::from_le_bytes(*bytes)),
+                    TypeKind::Char => {
+                        let code = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                        #[expect(
+                            clippy::expect_used,
+                            reason = "bytecode validator checks Char constant is a valid Unicode scalar"
+                        )]
+                        let ch = char::from_u32(code).expect("validated char");
+                        Value::Char(ch)
+                    }
+                    TypeKind::Time => Value::Time(i64::from_le_bytes(*bytes)),
+                    TypeKind::Duration => Value::Duration(i64::from_le_bytes(*bytes)),
+                    _ => unreachable!("unexpected Immediate64 kind {kind:?}"),
+                },
+                ConstantValue::Decimal128(bytes) => image_heap
+                    .decimal(i128::from_le_bytes(*bytes))
+                    .map_err(|_| Box::new(oom_defect(limits.heap_size)))?,
+                ConstantValue::Text(str_idx) => image_heap
+                    .alloc_text(file.string(*str_idx).to_string())
+                    .map_err(|_| Box::new(oom_defect(limits.heap_size)))?,
+                ConstantValue::Bytes(raw) => image_heap
+                    .alloc_bytes(raw.clone())
+                    .map_err(|_| Box::new(oom_defect(limits.heap_size)))?,
+                ConstantValue::BigInt { sign, magnitude } => image_heap
+                    .alloc_bigint(*sign, magnitude.clone())
+                    .map_err(|_| Box::new(oom_defect(limits.heap_size)))?,
+                ConstantValue::Closure(fn_idx) => match captureless_closures.get(fn_idx) {
+                    Some(v) => v.clone(),
+                    None => {
+                        #[expect(
+                            clippy::expect_used,
+                            reason = "verified bytecode guarantees closure constant has a closure layout"
+                        )]
+                        let layout_idx = file
+                            .types
+                            .find_closure_layout(*fn_idx)
+                            .expect("closure constant layout");
+                        image_heap
+                            .alloc_closure(layout_idx, *fn_idx, Vec::new())
+                            .map_err(|_| Box::new(oom_defect(limits.heap_size)))?
+                    }
+                },
+            };
+            image_heap.make_immortal(&val);
+            constants.push(val);
+        }
+
+        let globals = vec![None; file.globals.len()];
+        let mut image = Self {
+            file,
+            decoded,
+            _image_heap: image_heap,
+            constants,
+            globals,
+            captureless_closures,
+            trace: None,
+        };
+        let init_fns: Vec<u32> = image.file.init.clone();
+        let mut budget = None;
+        for fn_idx in init_fns {
+            match run_init_function(&mut image, limits, fn_idx, &mut budget) {
+                Outcome::Returned(_) => {}
+                Outcome::Failed(d) | Outcome::Stopped(d) => return Err(Box::new(d)),
+            }
+        }
+        Ok(image)
+    }
+
+    pub(crate) fn shared_file(&self) -> Arc<BytecodeFile> {
+        Arc::clone(&self.file)
+    }
+
+    pub(crate) fn shared_decoded(&self) -> Arc<DecodedCache> {
+        Arc::clone(&self.decoded)
     }
 
     pub fn file(&self) -> &BytecodeFile {
@@ -576,6 +694,7 @@ pub struct Process<'a> {
     sim_config: Option<SimConfig>,
     last_sim_report: Option<SimReport>,
     external_actors: HashMap<u32, Arc<dyn ActorBackend>>,
+    scheduler_workers: usize,
 }
 
 impl<'a> Process<'a> {
@@ -588,7 +707,18 @@ impl<'a> Process<'a> {
             sim_config: None,
             last_sim_report: None,
             external_actors: HashMap::new(),
+            scheduler_workers: 1,
         }
+    }
+
+    pub fn set_scheduler_workers(&mut self, workers: usize) {
+        let max_workers = mo_def::limits::MO_LIMIT_SCHEDULER_WORKERS_MAX as usize;
+        self.scheduler_workers = workers.clamp(1, max_workers);
+    }
+
+    #[must_use]
+    pub fn scheduler_workers(&self) -> usize {
+        self.scheduler_workers
     }
 
     pub fn set_external_actor(&mut self, service_idx: u32, backend: Arc<dyn ActorBackend>) {
@@ -910,6 +1040,7 @@ impl<'a> Process<'a> {
             keep_running,
             observer: observer.as_deref_mut(),
             sim_config: self.sim_config.clone(),
+            scheduler_workers: self.scheduler_workers,
         });
         self.last_sim_report = sim_report;
         if let Some(obs) = observer {
@@ -941,7 +1072,7 @@ impl<'a> Process<'a> {
             ControlledOutcome::Stopped(defect) => Outcome::Stopped(defect),
             ControlledOutcome::Cancelled => unreachable!(),
         };
-        (outcome, if work_remaining.is_some() { steps } else { 0 })
+        (outcome, steps)
     }
 
     pub fn call_to_step(

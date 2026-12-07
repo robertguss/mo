@@ -120,6 +120,7 @@ fn make_test_scheduler<'a>(
         root_outcome: None,
         rewind_target: None,
         rewind_captured: None,
+        scheduler_workers: 1,
     }
 }
 
@@ -128,7 +129,7 @@ fn spawn_synthetic_child(
     parent: u64,
     capacity: usize,
     linked: bool,
-    budget: &Rc<ChildBudget>,
+    budget: &Arc<ChildBudget>,
 ) -> Option<(u64, u64)> {
     if sched.live_children >= 32
         || sched.mailboxes.len() >= 64
@@ -178,7 +179,7 @@ fn spawn_synthetic_child(
             outgoing_monitors: BTreeSet::new(),
             incoming_monitors: BTreeSet::new(),
             stop_waiters: Vec::new(),
-            budget: Some(Rc::clone(budget)),
+            budget: Some(Arc::clone(budget)),
         },
     );
     sched.ready_queue.push_back(child_pid);
@@ -378,7 +379,7 @@ fn run_fuzz_seed(
     assert!(sched.mailboxes.is_empty());
     assert!(sched.monitors.is_empty());
     assert!(sched.timers.is_empty());
-    assert_eq!(root_budget.used.get(), 0);
+    assert_eq!(root_budget.used.load(Ordering::Acquire), 0);
 
     let trace = match sched.driver {
         SchedulerDriver::Simulated(sim) => sim.into_report().render_trace(),

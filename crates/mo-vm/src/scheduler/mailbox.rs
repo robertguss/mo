@@ -414,7 +414,7 @@ impl Scheduler<'_, '_, '_> {
     }
 }
 
-fn decode_received_entry(
+pub(super) fn decode_received_entry(
     heap: &Heap,
     types: &TypeTable,
     result_ty: u32,

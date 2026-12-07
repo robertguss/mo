@@ -1,6 +1,8 @@
 use std::cell::Cell;
 use std::collections::{BTreeSet, VecDeque};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use mo_bytecode::Capability;
 use mo_def::HostOpId;
@@ -60,19 +62,29 @@ impl Scheduler<'_, '_, '_> {
         }
     }
 
-    pub(super) fn track_bound_cap(&mut self, cap: &Rc<ProcessesCap>) {
-        let ptr = Rc::as_ptr(cap);
-        if !self.bound_caps.iter().any(|c| Rc::as_ptr(c) == ptr) {
-            self.bound_caps.push(Rc::clone(cap));
+    pub(super) fn track_bound_cap(&mut self, cap: &Arc<ProcessesCap>) {
+        let ptr = Arc::as_ptr(cap);
+        if !self.bound_caps.iter().any(|c| Arc::as_ptr(c) == ptr) {
+            self.bound_caps.push(Arc::clone(cap));
         }
     }
 
-    pub(super) fn bind_processes_cap(&mut self, val: &Value) -> Option<Rc<ProcessesCap>> {
+    pub(super) fn bind_processes_cap(&mut self, val: &Value) -> Option<Arc<ProcessesCap>> {
         let cap = val.as_capability();
-        let inner = cap.inner.clone().downcast::<ProcessesCap>().ok()?;
-        let bound = inner.scheduler_id.get();
+        let inner = cap
+            .inner
+            .downcast_ref::<Arc<ProcessesCap>>()
+            .map(Arc::clone)?;
+        let bound = inner.scheduler_id.load(Ordering::Acquire);
         if bound == 0 {
-            inner.scheduler_id.set(self.scheduler_id);
+            if inner
+                .scheduler_id
+                .compare_exchange(0, self.scheduler_id, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+                && inner.scheduler_id.load(Ordering::Acquire) != self.scheduler_id
+            {
+                return None;
+            }
             self.track_bound_cap(&inner);
             if let Some(seed) = inner.simulated_seed
                 && !self.forced_sim
@@ -95,8 +107,8 @@ impl Scheduler<'_, '_, '_> {
         if !self.forced_sim && self.live_children == 0 && self.mailboxes.is_empty() {
             self.driver = SchedulerDriver::Simulated(SimDriver::new(seed));
         }
-        let inner = Rc::new(ProcessesCap {
-            scheduler_id: Cell::new(self.scheduler_id),
+        let inner = Arc::new(ProcessesCap {
+            scheduler_id: AtomicU64::new(self.scheduler_id),
             simulated_seed: Some(seed),
             budget: ChildBudget::root(),
         });
@@ -104,10 +116,11 @@ impl Scheduler<'_, '_, '_> {
         let Some(proc) = self.procs.get_mut(&pid) else {
             return;
         };
-        let cap = proc
-            .heap
-            .as_heap()
-            .alloc_capability(Capability::Processes, req.result_ty, inner);
+        let cap = proc.heap.as_heap().alloc_capability(
+            Capability::Processes,
+            req.result_ty,
+            Rc::new(inner),
+        );
         self.finish_op_result(pid, req.dest_reg, req.next_pc, cap);
     }
 
@@ -161,8 +174,8 @@ impl Scheduler<'_, '_, '_> {
             return;
         }
         let ok_ty = self.image.file.types.get(req.result_ty).cases[0].fields[0].ty;
-        let narrowed = Rc::new(ProcessesCap {
-            scheduler_id: Cell::new(self.scheduler_id),
+        let narrowed = Arc::new(ProcessesCap {
+            scheduler_id: AtomicU64::new(self.scheduler_id),
             simulated_seed: cap.simulated_seed,
             budget: cap.budget.narrow(limit as u32),
         });
@@ -172,7 +185,7 @@ impl Scheduler<'_, '_, '_> {
                 return;
             };
             let heap = proc.heap.as_heap();
-            heap.alloc_capability(Capability::Processes, ok_ty, narrowed)
+            heap.alloc_capability(Capability::Processes, ok_ty, Rc::new(narrowed))
                 .and_then(|v| heap.make_result(&self.image.file.types, req.result_ty, Ok(v)))
         };
         self.finish_op_result(pid, req.dest_reg, req.next_pc, val);
@@ -482,7 +495,7 @@ impl Scheduler<'_, '_, '_> {
                         outgoing_monitors: BTreeSet::new(),
                         incoming_monitors: BTreeSet::new(),
                         stop_waiters: Vec::new(),
-                        budget: Some(Rc::clone(&cap.budget)),
+                        budget: Some(Arc::clone(&cap.budget)),
                     },
                 );
                 self.ready_queue.push_back(child_pid);
@@ -508,7 +521,7 @@ impl Scheduler<'_, '_, '_> {
                         outgoing_monitors: BTreeSet::new(),
                         incoming_monitors: BTreeSet::new(),
                         stop_waiters: Vec::new(),
-                        budget: Some(Rc::clone(&cap.budget)),
+                        budget: Some(Arc::clone(&cap.budget)),
                     },
                 );
                 self.finish_op_ok(pid, req.dest_reg, req.next_pc, parent_val);

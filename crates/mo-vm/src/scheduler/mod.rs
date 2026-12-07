@@ -1,6 +1,7 @@
 mod http;
 mod invariants;
 mod mailbox;
+mod multicore;
 mod ops;
 mod sim;
 mod types;
@@ -8,6 +9,7 @@ mod types;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -90,7 +92,7 @@ pub(crate) struct Scheduler<'a, 'k, 'f> {
     pub(crate) driver: SchedulerDriver,
     pub(crate) forced_sim: bool,
     pub(crate) trace_scheduling: bool,
-    pub(crate) bound_caps: Vec<Rc<ProcessesCap>>,
+    pub(crate) bound_caps: Vec<Arc<ProcessesCap>>,
     pub(crate) procs: HashMap<u64, ProcessVm<'a>>,
     pub(crate) live_children: usize,
     pub(crate) ready_queue: VecDeque<u64>,
@@ -111,6 +113,7 @@ pub(crate) struct Scheduler<'a, 'k, 'f> {
     pub(crate) root_outcome: Option<ControlledOutcome>,
     pub(crate) rewind_target: Option<RewindTarget>,
     pub(crate) rewind_captured: Option<RewindCapture>,
+    pub(crate) scheduler_workers: usize,
 }
 
 pub(crate) struct RunRootRequest<'a, 'k, 'f> {
@@ -124,6 +127,7 @@ pub(crate) struct RunRootRequest<'a, 'k, 'f> {
     pub(crate) keep_running: Option<&'k mut (dyn FnMut() -> bool + 'f)>,
     pub(crate) observer: Option<&'a mut CallObserver>,
     pub(crate) sim_config: Option<SimConfig>,
+    pub(crate) scheduler_workers: usize,
 }
 
 pub(crate) fn run_root(
@@ -187,6 +191,7 @@ pub(crate) fn run_rewind(rreq: RunRewindRequest<'_>) -> RewindRun {
         keep_running: None,
         observer: None,
         sim_config: None,
+        scheduler_workers: 1,
     };
     let target = RewindTarget {
         step: target_step,
@@ -278,6 +283,7 @@ impl<'a, 'k, 'f> Scheduler<'a, 'k, 'f> {
             keep_running,
             observer,
             sim_config,
+            scheduler_workers,
         } = req;
         let scheduler_id = NEXT_SCHEDULER_ID.fetch_add(1, Ordering::Relaxed);
         let root_hash_key = root_heap.hash_key();
@@ -340,6 +346,39 @@ impl<'a, 'k, 'f> Scheduler<'a, 'k, 'f> {
             root_outcome: None,
             rewind_target,
             rewind_captured: None,
+            scheduler_workers: scheduler_workers.max(1),
+        }
+    }
+
+    fn should_upgrade_to_multicore(&self, req: &ProcessOpRequest) -> bool {
+        if self.scheduler_workers <= 1
+            || self.driver.is_simulated()
+            || self.forced_sim
+            || self.rewind_target.is_some()
+            || self.observer.is_some()
+            || self.image.trace.is_some()
+            || self.host.trace_recorder().is_some()
+            || self.host.trace_player().is_some()
+            || self.work_remaining.is_some_and(|w| w != u64::MAX)
+            || self.live_children != 0
+            || !self.timers.is_empty()
+            || self.driver.in_flight_io() != 0
+            || !self.fake_http_waiters.is_empty()
+        {
+            return false;
+        }
+        let is_real_cap = |val: &Value| {
+            val.as_capability()
+                .inner
+                .downcast_ref::<Arc<ProcessesCap>>()
+                .is_some_and(|c| c.simulated_seed.is_none())
+        };
+        match req.op {
+            HostOpId::ProcessesSpawn | HostOpId::ProcessesSpawnLinked => is_real_cap(&req.args[0]),
+            HostOpId::HttpListenerAcceptSpawn => {
+                !mo_host::http_server::is_fake_listener(&req.args[0]) && is_real_cap(&req.args[1])
+            }
+            _ => false,
         }
     }
 
@@ -370,9 +409,12 @@ impl<'a, 'k, 'f> Scheduler<'a, 'k, 'f> {
 
     fn reset_bound_caps(&mut self) {
         for cap in self.bound_caps.drain(..) {
-            if cap.scheduler_id.get() == self.scheduler_id {
-                cap.scheduler_id.set(0);
-            }
+            let _ = cap.scheduler_id.compare_exchange(
+                self.scheduler_id,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
     }
 
@@ -910,7 +952,12 @@ impl Scheduler<'_, '_, '_> {
                 }
             }
             StepOutcome::ProcessOp(req) => {
-                self.handle_process_op(pid, req);
+                if self.should_upgrade_to_multicore(&req) {
+                    let outcome = multicore::run_from_single_core(self, pid, req);
+                    self.root_outcome = Some(outcome);
+                } else {
+                    self.handle_process_op(pid, req);
+                }
             }
             StepOutcome::ClockSleep(req) => {
                 self.handle_clock_sleep(pid, req);

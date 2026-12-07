@@ -1,15 +1,16 @@
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use mo_bytecode::types::TypeTable;
 use mo_bytecode::{BigIntSign, BytecodeFile, Capability, CaseShape, TypeKind};
 use mo_def::limits::{MO_LIMIT_SAVED_DEPTH, MO_LIMIT_SAVED_NODES};
 use mo_heap::table::{MoMap, MoSet};
 use mo_heap::{Heap, HeapError, HeapObj, ProcessPid, Value};
-use mo_host::{HostContext, HostError, ProcessCapability};
+use mo_host::{HostContext, HostError, ProcessCapability, WorkerCapability};
 
 use crate::scheduler::ProcessesCap;
-use crate::simulation::{ProcessActor, process_actor};
+use crate::simulation::{ProcessActor, SendProcessActor, process_actor};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SpawnSeedError {
@@ -79,7 +80,7 @@ pub(crate) enum SpawnSeed {
     },
     Processes {
         ty: u32,
-        cap: Rc<ProcessesCap>,
+        cap: Arc<ProcessesCap>,
     },
     Pid {
         ty: u32,
@@ -399,9 +400,9 @@ impl SpawnSeed {
             Capability::Processes => {
                 let inner = cap
                     .inner
-                    .clone()
-                    .downcast::<ProcessesCap>()
-                    .map_err(|_| SpawnSeedError::Untransferable)?;
+                    .downcast_ref::<Arc<ProcessesCap>>()
+                    .map(Arc::clone)
+                    .ok_or(SpawnSeedError::Untransferable)?;
                 Ok(Self::Processes {
                     ty: cap.type_idx,
                     cap: inner,
@@ -553,7 +554,402 @@ impl SpawnSeed {
                 Ok(heap.alloc_closure(layout, function, out)?)
             }
             Self::Processes { ty, cap } => {
-                let inner: Rc<dyn std::any::Any> = cap;
+                let inner: Rc<dyn std::any::Any> = Rc::new(cap);
+                Ok(heap.alloc_capability(Capability::Processes, ty, inner)?)
+            }
+            Self::Pid { ty, pid } => {
+                Ok(heap.alloc_capability(Capability::Pid, ty, Rc::new(pid))?)
+            }
+            Self::MonitorRef { ty, id } => {
+                Ok(heap.alloc_capability(Capability::MonitorRef, ty, Rc::new(id))?)
+            }
+            Self::ProcessId { ty, id } => {
+                Ok(heap.alloc_capability(Capability::ProcessId, ty, Rc::new(id))?)
+            }
+            Self::Actor(actor) => Ok(actor.restore(heap)?),
+            Self::HostCap(cap) => Ok(cap.restore(host, heap, types)?),
+        }
+    }
+
+    fn try_into_send(self) -> Result<SendSpawnSeed, Box<Self>> {
+        match self {
+            Self::Unit => Ok(SendSpawnSeed::Unit),
+            Self::Bool(v) => Ok(SendSpawnSeed::Bool(v)),
+            Self::Byte(v) => Ok(SendSpawnSeed::Byte(v)),
+            Self::Int(v) => Ok(SendSpawnSeed::Int(v)),
+            Self::Float(v) => Ok(SendSpawnSeed::Float(v)),
+            Self::Char(v) => Ok(SendSpawnSeed::Char(v)),
+            Self::Time(v) => Ok(SendSpawnSeed::Time(v)),
+            Self::Duration(v) => Ok(SendSpawnSeed::Duration(v)),
+            Self::Decimal(v) => Ok(SendSpawnSeed::Decimal(v)),
+            Self::Range(a, b) => Ok(SendSpawnSeed::Range(a, b)),
+            Self::Text(t) => Ok(SendSpawnSeed::Text(t)),
+            Self::Bytes(b) => Ok(SendSpawnSeed::Bytes(b)),
+            Self::BigInt(s, m) => Ok(SendSpawnSeed::BigInt(s, m)),
+            Self::Tuple { layout, fields } => match try_vec_into_send(fields) {
+                Ok(fields) => Ok(SendSpawnSeed::Tuple { layout, fields }),
+                Err(fields) => Err(Box::new(Self::Tuple { layout, fields })),
+            },
+            Self::List(items) => match try_vec_into_send(items) {
+                Ok(items) => Ok(SendSpawnSeed::List(items)),
+                Err(items) => Err(Box::new(Self::List(items))),
+            },
+            Self::Set { elem_ty, items } => match try_vec_into_send(items) {
+                Ok(items) => Ok(SendSpawnSeed::Set { elem_ty, items }),
+                Err(items) => Err(Box::new(Self::Set { elem_ty, items })),
+            },
+            Self::Map {
+                key_ty,
+                val_ty,
+                entries,
+            } => {
+                let mut converted = Vec::with_capacity(entries.len());
+                let mut iter = entries.into_iter();
+                while let Some((k, v)) = iter.next() {
+                    match k.try_into_send() {
+                        Ok(sk) => match v.try_into_send() {
+                            Ok(sv) => converted.push((sk, sv)),
+                            Err(orig_v) => {
+                                let mut restored: Vec<(Self, Self)> = converted
+                                    .into_iter()
+                                    .map(|(ck, cv)| (ck.into_local(), cv.into_local()))
+                                    .collect();
+                                restored.push((sk.into_local(), *orig_v));
+                                restored.extend(iter);
+                                return Err(Box::new(Self::Map {
+                                    key_ty,
+                                    val_ty,
+                                    entries: restored,
+                                }));
+                            }
+                        },
+                        Err(orig_k) => {
+                            let mut restored: Vec<(Self, Self)> = converted
+                                .into_iter()
+                                .map(|(ck, cv)| (ck.into_local(), cv.into_local()))
+                                .collect();
+                            restored.push((*orig_k, v));
+                            restored.extend(iter);
+                            return Err(Box::new(Self::Map {
+                                key_ty,
+                                val_ty,
+                                entries: restored,
+                            }));
+                        }
+                    }
+                }
+                Ok(SendSpawnSeed::Map {
+                    key_ty,
+                    val_ty,
+                    entries: converted,
+                })
+            }
+            Self::Record { layout, fields } => match try_vec_into_send(fields) {
+                Ok(fields) => Ok(SendSpawnSeed::Record { layout, fields }),
+                Err(fields) => Err(Box::new(Self::Record { layout, fields })),
+            },
+            Self::Choice { ty, tag, fields } => match try_vec_into_send(fields) {
+                Ok(fields) => Ok(SendSpawnSeed::Choice { ty, tag, fields }),
+                Err(fields) => Err(Box::new(Self::Choice { ty, tag, fields })),
+            },
+            Self::Closure {
+                layout,
+                function,
+                captures,
+            } => match try_vec_into_send(captures) {
+                Ok(captures) => Ok(SendSpawnSeed::Closure {
+                    layout,
+                    function,
+                    captures,
+                }),
+                Err(captures) => Err(Box::new(Self::Closure {
+                    layout,
+                    function,
+                    captures,
+                })),
+            },
+            Self::Processes { ty, cap } => Ok(SendSpawnSeed::Processes { ty, cap }),
+            Self::Pid { ty, pid } => Ok(SendSpawnSeed::Pid { ty, pid }),
+            Self::MonitorRef { ty, id } => Ok(SendSpawnSeed::MonitorRef { ty, id }),
+            Self::ProcessId { ty, id } => Ok(SendSpawnSeed::ProcessId { ty, id }),
+            Self::Actor(actor) => match actor.try_into_send() {
+                Ok(sa) => Ok(SendSpawnSeed::Actor(sa)),
+                Err(orig) => Err(Box::new(Self::Actor(orig))),
+            },
+            Self::HostCap(cap) => match cap.try_into_worker() {
+                Ok(wc) => Ok(SendSpawnSeed::HostCap(wc)),
+                Err(orig) => Err(Box::new(Self::HostCap(*orig))),
+            },
+        }
+    }
+}
+
+fn try_vec_into_send(items: Vec<SpawnSeed>) -> Result<Vec<SendSpawnSeed>, Vec<SpawnSeed>> {
+    let mut converted = Vec::with_capacity(items.len());
+    let mut iter = items.into_iter();
+    while let Some(item) = iter.next() {
+        match item.try_into_send() {
+            Ok(s) => converted.push(s),
+            Err(orig) => {
+                let mut restored: Vec<SpawnSeed> = converted
+                    .into_iter()
+                    .map(SendSpawnSeed::into_local)
+                    .collect();
+                restored.push(*orig);
+                restored.extend(iter);
+                return Err(restored);
+            }
+        }
+    }
+    Ok(converted)
+}
+
+pub(crate) enum SendSpawnSeed {
+    Unit,
+    Bool(bool),
+    Byte(u8),
+    Int(i64),
+    Float(f64),
+    Char(char),
+    Time(i64),
+    Duration(i64),
+    Decimal(i128),
+    Range(i64, i64),
+    Text(String),
+    Bytes(Vec<u8>),
+    BigInt(BigIntSign, Vec<u8>),
+    Tuple {
+        layout: u32,
+        fields: Vec<SendSpawnSeed>,
+    },
+    List(Vec<SendSpawnSeed>),
+    Set {
+        elem_ty: u32,
+        items: Vec<SendSpawnSeed>,
+    },
+    Map {
+        key_ty: u32,
+        val_ty: u32,
+        entries: Vec<(SendSpawnSeed, SendSpawnSeed)>,
+    },
+    Record {
+        layout: u32,
+        fields: Vec<SendSpawnSeed>,
+    },
+    Choice {
+        ty: u32,
+        tag: u32,
+        fields: Vec<SendSpawnSeed>,
+    },
+    Closure {
+        layout: u32,
+        function: u32,
+        captures: Vec<SendSpawnSeed>,
+    },
+    Processes {
+        ty: u32,
+        cap: Arc<ProcessesCap>,
+    },
+    Pid {
+        ty: u32,
+        pid: ProcessPid,
+    },
+    MonitorRef {
+        ty: u32,
+        id: u64,
+    },
+    ProcessId {
+        ty: u32,
+        id: u64,
+    },
+    Actor(SendProcessActor),
+    HostCap(WorkerCapability),
+}
+
+pub(crate) struct SendWorkerClosureSeed {
+    pub(crate) layout: u32,
+    pub(crate) function: u32,
+    pub(crate) captures: Vec<SendSpawnSeed>,
+}
+
+impl WorkerClosureSeed {
+    pub(crate) fn try_into_send(self) -> Result<SendWorkerClosureSeed, Self> {
+        match try_vec_into_send(self.captures) {
+            Ok(captures) => Ok(SendWorkerClosureSeed {
+                layout: self.layout,
+                function: self.function,
+                captures,
+            }),
+            Err(captures) => Err(Self {
+                layout: self.layout,
+                function: self.function,
+                captures,
+            }),
+        }
+    }
+}
+
+impl SendWorkerClosureSeed {
+    pub(crate) fn restore(
+        self,
+        heap: &Heap,
+        types: &TypeTable,
+        host: &mut HostContext,
+    ) -> Result<Value, SpawnSeedError> {
+        let mut captures = Vec::with_capacity(self.captures.len());
+        for cap in self.captures {
+            captures.push(cap.restore(heap, types, host)?);
+        }
+        Ok(heap.alloc_closure(self.layout, self.function, captures)?)
+    }
+}
+
+impl SendSpawnSeed {
+    fn into_local(self) -> SpawnSeed {
+        match self {
+            Self::Unit => SpawnSeed::Unit,
+            Self::Bool(v) => SpawnSeed::Bool(v),
+            Self::Byte(v) => SpawnSeed::Byte(v),
+            Self::Int(v) => SpawnSeed::Int(v),
+            Self::Float(v) => SpawnSeed::Float(v),
+            Self::Char(v) => SpawnSeed::Char(v),
+            Self::Time(v) => SpawnSeed::Time(v),
+            Self::Duration(v) => SpawnSeed::Duration(v),
+            Self::Decimal(v) => SpawnSeed::Decimal(v),
+            Self::Range(a, b) => SpawnSeed::Range(a, b),
+            Self::Text(t) => SpawnSeed::Text(t),
+            Self::Bytes(b) => SpawnSeed::Bytes(b),
+            Self::BigInt(s, m) => SpawnSeed::BigInt(s, m),
+            Self::Tuple { layout, fields } => SpawnSeed::Tuple {
+                layout,
+                fields: fields.into_iter().map(Self::into_local).collect(),
+            },
+            Self::List(items) => SpawnSeed::List(items.into_iter().map(Self::into_local).collect()),
+            Self::Set { elem_ty, items } => SpawnSeed::Set {
+                elem_ty,
+                items: items.into_iter().map(Self::into_local).collect(),
+            },
+            Self::Map {
+                key_ty,
+                val_ty,
+                entries,
+            } => SpawnSeed::Map {
+                key_ty,
+                val_ty,
+                entries: entries
+                    .into_iter()
+                    .map(|(k, v)| (k.into_local(), v.into_local()))
+                    .collect(),
+            },
+            Self::Record { layout, fields } => SpawnSeed::Record {
+                layout,
+                fields: fields.into_iter().map(Self::into_local).collect(),
+            },
+            Self::Choice { ty, tag, fields } => SpawnSeed::Choice {
+                ty,
+                tag,
+                fields: fields.into_iter().map(Self::into_local).collect(),
+            },
+            Self::Closure {
+                layout,
+                function,
+                captures,
+            } => SpawnSeed::Closure {
+                layout,
+                function,
+                captures: captures.into_iter().map(Self::into_local).collect(),
+            },
+            Self::Processes { ty, cap } => SpawnSeed::Processes { ty, cap },
+            Self::Pid { ty, pid } => SpawnSeed::Pid { ty, pid },
+            Self::MonitorRef { ty, id } => SpawnSeed::MonitorRef { ty, id },
+            Self::ProcessId { ty, id } => SpawnSeed::ProcessId { ty, id },
+            Self::Actor(sa) => SpawnSeed::Actor(sa.into_local()),
+            Self::HostCap(wc) => SpawnSeed::HostCap(wc.into_process_capability()),
+        }
+    }
+
+    fn restore(
+        self,
+        heap: &Heap,
+        types: &TypeTable,
+        host: &mut HostContext,
+    ) -> Result<Value, SpawnSeedError> {
+        match self {
+            Self::Unit => Ok(Value::Unit),
+            Self::Bool(v) => Ok(Value::Bool(v)),
+            Self::Byte(v) => Ok(Value::Byte(v)),
+            Self::Int(v) => Ok(Value::Int(v)),
+            Self::Float(v) => Ok(Value::Float(v)),
+            Self::Char(v) => Ok(Value::Char(v)),
+            Self::Time(v) => Ok(Value::Time(v)),
+            Self::Duration(v) => Ok(Value::Duration(v)),
+            Self::Decimal(v) => Ok(heap.decimal(v)?),
+            Self::Range(start, end) => Ok(heap.range(start, end)?),
+            Self::Text(text) => Ok(heap.alloc_text(text)?),
+            Self::Bytes(bytes) => Ok(heap.alloc_bytes(bytes)?),
+            Self::BigInt(sign, mag) => Ok(heap.alloc_bigint(sign, mag)?),
+            Self::Tuple { layout, fields } => {
+                let mut out = Vec::with_capacity(fields.len());
+                for f in fields {
+                    out.push(f.restore(heap, types, host)?);
+                }
+                Ok(heap.construct(types, layout, out)?)
+            }
+            Self::List(items) => {
+                let mut out = VecDeque::with_capacity(items.len());
+                for item in items {
+                    out.push_back(item.restore(heap, types, host)?);
+                }
+                Ok(heap.alloc_list(out)?)
+            }
+            Self::Set { elem_ty, items } => {
+                let mut set = MoSet::new(elem_ty);
+                for item in items {
+                    let v = item.restore(heap, types, host)?;
+                    set.add(types, heap, v)?;
+                }
+                Ok(heap.alloc_set(set)?)
+            }
+            Self::Map {
+                key_ty,
+                val_ty,
+                entries,
+            } => {
+                let mut map = MoMap::new(key_ty, val_ty);
+                for (k, v) in entries {
+                    let kv = k.restore(heap, types, host)?;
+                    let vv = v.restore(heap, types, host)?;
+                    map.set(types, heap, kv, vv)?;
+                }
+                Ok(heap.alloc_map(map)?)
+            }
+            Self::Record { layout, fields } => {
+                let mut out = Vec::with_capacity(fields.len());
+                for f in fields {
+                    out.push(f.restore(heap, types, host)?);
+                }
+                Ok(heap.construct(types, layout, out)?)
+            }
+            Self::Choice { ty, tag, fields } => {
+                let mut out = Vec::with_capacity(fields.len());
+                for f in fields {
+                    out.push(f.restore(heap, types, host)?);
+                }
+                Ok(heap.make_case(types, ty, tag, out)?)
+            }
+            Self::Closure {
+                layout,
+                function,
+                captures,
+            } => {
+                let mut out = Vec::with_capacity(captures.len());
+                for c in captures {
+                    out.push(c.restore(heap, types, host)?);
+                }
+                Ok(heap.alloc_closure(layout, function, out)?)
+            }
+            Self::Processes { ty, cap } => {
+                let inner: Rc<dyn std::any::Any> = Rc::new(cap);
                 Ok(heap.alloc_capability(Capability::Processes, ty, inner)?)
             }
             Self::Pid { ty, pid } => {
@@ -570,3 +966,9 @@ impl SpawnSeed {
         }
     }
 }
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<SendSpawnSeed>();
+    assert_send::<SendWorkerClosureSeed>();
+};

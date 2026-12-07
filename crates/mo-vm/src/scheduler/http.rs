@@ -166,7 +166,7 @@ impl Scheduler<'_, '_, '_> {
                     if val.as_tag() == 0 {
                         self.spawn_http_exchange_child(
                             pid,
-                            Rc::clone(&cap.budget),
+                            Arc::clone(&cap.budget),
                             seed_opt,
                             child_heap_limit,
                             AcceptedExchange::replay(),
@@ -225,7 +225,7 @@ impl Scheduler<'_, '_, '_> {
                 FakePoll::Ready(Ok(accepted)) => {
                     self.spawn_http_exchange_child(
                         pid,
-                        Rc::clone(&cap.budget),
+                        Arc::clone(&cap.budget),
                         seed_opt,
                         child_heap_limit,
                         accepted,
@@ -254,7 +254,7 @@ impl Scheduler<'_, '_, '_> {
                         timeout_us as u64,
                         FakeHttpOp::AcceptSpawn {
                             listener: req.args[0].clone(),
-                            budget: Rc::clone(&cap.budget),
+                            budget: Arc::clone(&cap.budget),
                             seed: seed_opt,
                             child_heap_limit,
                             result_ty: req.result_ty,
@@ -290,7 +290,7 @@ impl Scheduler<'_, '_, '_> {
             proc.state = ProcState::Waiting(WaitState::HttpAccept {
                 io_id,
                 cancel,
-                budget: Rc::clone(&cap.budget),
+                budget: Arc::clone(&cap.budget),
                 seed: seed_opt,
                 child_heap_limit,
                 dest_reg: req.dest_reg,
@@ -311,7 +311,7 @@ impl Scheduler<'_, '_, '_> {
     pub(super) fn spawn_http_exchange_child(
         &mut self,
         pid: u64,
-        budget: Rc<ChildBudget>,
+        budget: Arc<ChildBudget>,
         seed_opt: Option<WorkerClosureSeed>,
         child_heap_limit: usize,
         accepted: AcceptedExchange,
@@ -973,7 +973,7 @@ impl Scheduler<'_, '_, '_> {
     pub(super) fn finish_real_http_accept(
         &mut self,
         pid: u64,
-        budget: Rc<ChildBudget>,
+        budget: Arc<ChildBudget>,
         seed: Option<WorkerClosureSeed>,
         child_heap_limit: usize,
         dest_reg: u32,

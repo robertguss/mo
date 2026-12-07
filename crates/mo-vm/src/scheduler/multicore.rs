@@ -1,0 +1,4175 @@
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use mo_bytecode::{BytecodeFile, Capability};
+use mo_def::HostOpId;
+use mo_def::limits::{
+    MO_LIMIT_PROCESS_EXIT_HISTORY, MO_LIMIT_PROCESS_IO_WORKERS, MO_LIMIT_PROCESS_MAILBOX_SIGNALS,
+    MO_LIMIT_PROCESS_MAX_CHILDREN, MO_LIMIT_PROCESS_MAX_LINKS, MO_LIMIT_PROCESS_MAX_MAILBOX,
+    MO_LIMIT_PROCESS_MAX_MAILBOXES, MO_LIMIT_PROCESS_MAX_MONITORS, MO_LIMIT_PROCESS_MAX_MSG_BYTES,
+    MO_LIMIT_PROCESS_REDUCTIONS, MO_LIMIT_SCHEDULER_SPAWN_QUEUE,
+};
+use mo_heap::saved::{SavedError, encode_message};
+use mo_heap::{Heap, HeapError, MailboxHandle, ProcessPid, Value};
+use mo_host::http_server::{
+    AcceptedExchange, HttpServerErr, alloc_accepted_exchange, is_fake_listener, make_http_err,
+    prepare_real_accept,
+};
+use mo_host::{
+    BlockingIoDone, BlockingIoWork, HostContext, HostError, IoPool, PendingBlockingIo, WorkerHost,
+    clock_advance_fake, clock_sleep_validate, finish_blocking_io,
+};
+
+use crate::decode::DecodedCache;
+use crate::spawn_seed::{SendWorkerClosureSeed, SpawnSeedError, WorkerClosureSeed};
+use crate::{
+    ControlledOutcome, Defect, ExecCtx, Globals, Image, Limits, RegState, VmStack,
+    build_defect_from_stack, frame_size_bytes,
+};
+
+use super::Scheduler;
+use super::mailbox::decode_received_entry;
+use super::types::{
+    BlockingIoSuspend, ChildBudget, ClockSleepRequest, ExitReason, IoCompletion, MailboxEntry,
+    MonitorEntry, PROC_ERR_INVALID_TIMEOUT, PROC_ERR_NOT_ALIVE, PROC_ERR_NOT_OWNER,
+    PROC_ERR_TOO_MANY_LINKS, PROC_ERR_TOO_MANY_MONITORS, ProcHeap, ProcessOpRequest, ProcessVm,
+    ProcessesCap, REAL_CANCEL_POLL_MS, RECV_ERR_CLOSED, RECV_ERR_TIMED_OUT, RecvWaiter,
+    SEND_ERR_DEAD, SEND_ERR_FULL, SEND_ERR_TOO_LARGE, SPAWN_ERR_INVALID_OPTIONS,
+    SPAWN_ERR_SHUTDOWN, SPAWN_ERR_TOO_MANY_CHILDREN, SPAWN_ERR_TOO_MANY_MAILBOXES, SendWaiter,
+    SignalKind, StepOutcome, StopWaiter,
+};
+
+enum SpawnKind {
+    Process {
+        mailbox_id: u64,
+        seed: Option<SendWorkerClosureSeed>,
+    },
+    HttpExchange {
+        accepted: AcceptedExchange,
+        seed: Option<SendWorkerClosureSeed>,
+    },
+}
+
+struct SpawnJob {
+    pid: u64,
+    child_heap_limit: usize,
+    kind: SpawnKind,
+}
+
+enum WorkerEvent {
+    WakeReceive {
+        pid: u64,
+        mailbox_id: u64,
+        want_signals: bool,
+        dest_reg: u32,
+        result_ty: u32,
+        next_pc: u32,
+        timer_id: u64,
+    },
+    ReceiveClosed {
+        pid: u64,
+        dest_reg: u32,
+        result_ty: u32,
+        next_pc: u32,
+        timer_id: u64,
+    },
+    SendWaitDone {
+        pid: u64,
+        waiter_id: u64,
+        timer_id: u64,
+        dest_reg: u32,
+        result_ty: u32,
+        next_pc: u32,
+        ok: bool,
+    },
+    StopWaitDone {
+        pid: u64,
+        timer_id: u64,
+        dest_reg: u32,
+        result_ty: u32,
+        next_pc: u32,
+    },
+    DropLocalProc {
+        pid: u64,
+    },
+    RootKilled {
+        reason: String,
+    },
+    IoComplete(IoCompletion),
+    Shutdown,
+}
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<SpawnJob>();
+    assert_send::<WorkerEvent>();
+};
+
+#[derive(Default)]
+struct WakeState {
+    woken: bool,
+    events: VecDeque<WorkerEvent>,
+}
+
+struct WorkerWake {
+    mu: Mutex<WakeState>,
+    cv: Condvar,
+}
+
+impl WorkerWake {
+    fn new() -> Self {
+        Self {
+            mu: Mutex::new(WakeState::default()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn push(&self, ev: WorkerEvent) {
+        let mut g = self.mu.lock().unwrap_or_else(PoisonError::into_inner);
+        g.events.push_back(ev);
+        g.woken = true;
+        drop(g);
+        self.cv.notify_one();
+    }
+
+    fn nudge(&self) {
+        let mut g = self.mu.lock().unwrap_or_else(PoisonError::into_inner);
+        g.woken = true;
+        drop(g);
+        self.cv.notify_one();
+    }
+
+    fn drain(&self, out: &mut Vec<WorkerEvent>) {
+        let mut g = self.mu.lock().unwrap_or_else(PoisonError::into_inner);
+        out.extend(g.events.drain(..));
+        g.woken = false;
+    }
+
+    fn wait(&self, timeout: Duration) {
+        let mut g = self.mu.lock().unwrap_or_else(PoisonError::into_inner);
+        if !g.woken && g.events.is_empty() && !timeout.is_zero() {
+            let (guard, _) = self
+                .cv
+                .wait_timeout(g, timeout)
+                .unwrap_or_else(PoisonError::into_inner);
+            g = guard;
+        }
+        g.woken = false;
+    }
+}
+
+enum MetaWait {
+    None,
+    Receive {
+        mailbox_id: u64,
+        timer_id: u64,
+    },
+    SendWait {
+        mailbox_id: u64,
+        waiter_id: u64,
+        timer_id: u64,
+    },
+    Stopping {
+        target_pid: u64,
+        timer_id: u64,
+    },
+}
+
+struct ProcMeta {
+    owner_worker: Option<usize>,
+    owned_mailboxes: Vec<u64>,
+    trap_exits_mailboxes: Vec<u64>,
+    links: BTreeSet<u64>,
+    outgoing_monitors: BTreeSet<u64>,
+    incoming_monitors: BTreeSet<u64>,
+    stop_waiters: Vec<StopWaiter>,
+    budget: Option<Arc<ChildBudget>>,
+    wait: MetaWait,
+    pending_events: VecDeque<WorkerEvent>,
+}
+
+impl ProcMeta {
+    fn active_trap_mailbox(&self) -> Option<u64> {
+        self.trap_exits_mailboxes.last().copied()
+    }
+}
+
+struct SharedMailbox {
+    owner_pid: u64,
+    capacity: usize,
+    queue: VecDeque<MailboxEntry>,
+    data_count: usize,
+    signal_count: usize,
+    send_waiters: VecDeque<SendWaiter>,
+    recv_waiter: Option<RecvWaiter>,
+    attached_monitors: BTreeSet<u64>,
+}
+
+struct CoordState {
+    procs: HashMap<u64, ProcMeta>,
+    mailboxes: HashMap<u64, SharedMailbox>,
+    monitors: HashMap<u64, MonitorEntry>,
+    last_exit_reasons: HashMap<u64, ExitReason>,
+    exit_history_order: VecDeque<u64>,
+    bound_caps: Vec<Arc<ProcessesCap>>,
+    live_children: usize,
+    next_pid: u64,
+    next_mailbox_id: u64,
+    next_monitor_id: u64,
+    next_timer_id: u64,
+    next_waiter_id: u64,
+    next_io_id: u64,
+    worker_idle: Vec<bool>,
+    busy_workers: usize,
+    total_timers: usize,
+    total_in_flight_io: usize,
+}
+
+impl CoordState {
+    fn track_bound_cap(&mut self, cap: &Arc<ProcessesCap>) {
+        let ptr = Arc::as_ptr(cap);
+        if !self.bound_caps.iter().any(|c| Arc::as_ptr(c) == ptr) {
+            self.bound_caps.push(Arc::clone(cap));
+        }
+    }
+
+    fn record_exit_reason(&mut self, pid: u64, reason: ExitReason) {
+        if self.last_exit_reasons.len() >= MO_LIMIT_PROCESS_EXIT_HISTORY as usize
+            && let Some(oldest) = self.exit_history_order.pop_front()
+        {
+            self.last_exit_reasons.remove(&oldest);
+        }
+        self.last_exit_reasons.insert(pid, reason);
+        self.exit_history_order.push_back(pid);
+    }
+
+    fn queue_event(&mut self, wakes: &mut Vec<(usize, WorkerEvent)>, pid: u64, ev: WorkerEvent) {
+        if let Some(meta) = self.procs.get_mut(&pid) {
+            if let Some(w) = meta.owner_worker {
+                wakes.push((w, ev));
+            } else {
+                meta.pending_events.push_back(ev);
+            }
+        }
+    }
+
+    fn close_mailbox(&mut self, wakes: &mut Vec<(usize, WorkerEvent)>, mailbox_id: u64) {
+        let Some(mut slot) = self.mailboxes.remove(&mailbox_id) else {
+            return;
+        };
+        for mon_id in std::mem::take(&mut slot.attached_monitors) {
+            if let Some(entry) = self.monitors.remove(&mon_id) {
+                if let Some(w) = self.procs.get_mut(&entry.watcher_pid) {
+                    w.outgoing_monitors.remove(&mon_id);
+                }
+                if let Some(t) = self.procs.get_mut(&entry.target_pid) {
+                    t.incoming_monitors.remove(&mon_id);
+                }
+            }
+        }
+        if let Some(owner) = self.procs.get_mut(&slot.owner_pid) {
+            owner.owned_mailboxes.retain(|&id| id != mailbox_id);
+            owner.trap_exits_mailboxes.retain(|&id| id != mailbox_id);
+        }
+        if let Some(waiter) = slot.recv_waiter.take() {
+            if let Some(owner) = self.procs.get_mut(&slot.owner_pid)
+                && matches!(owner.wait, MetaWait::Receive { timer_id, .. } if timer_id == waiter.timer_id)
+            {
+                owner.wait = MetaWait::None;
+            }
+            self.queue_event(
+                wakes,
+                slot.owner_pid,
+                WorkerEvent::ReceiveClosed {
+                    pid: slot.owner_pid,
+                    dest_reg: waiter.dest_reg,
+                    result_ty: waiter.result_ty,
+                    next_pc: waiter.next_pc,
+                    timer_id: waiter.timer_id,
+                },
+            );
+        }
+        for waiter in slot.send_waiters.drain(..) {
+            if let Some(sender) = self.procs.get_mut(&waiter.sender_pid)
+                && matches!(sender.wait, MetaWait::SendWait { waiter_id, .. } if waiter_id == waiter.waiter_id)
+            {
+                sender.wait = MetaWait::None;
+            }
+            self.queue_event(
+                wakes,
+                waiter.sender_pid,
+                WorkerEvent::SendWaitDone {
+                    pid: waiter.sender_pid,
+                    waiter_id: waiter.waiter_id,
+                    timer_id: waiter.timer_id,
+                    dest_reg: waiter.dest_reg,
+                    result_ty: waiter.result_ty,
+                    next_pc: waiter.next_pc,
+                    ok: false,
+                },
+            );
+        }
+    }
+
+    fn try_enqueue_signal(
+        &mut self,
+        wakes: &mut Vec<(usize, WorkerEvent)>,
+        mailbox_id: u64,
+        signal: SignalKind,
+    ) -> Result<(), u64> {
+        let Some(slot) = self.mailboxes.get_mut(&mailbox_id) else {
+            return Ok(());
+        };
+        if slot.signal_count >= MO_LIMIT_PROCESS_MAILBOX_SIGNALS as usize {
+            return Err(slot.owner_pid);
+        }
+        slot.queue.push_back(MailboxEntry::Signal(signal));
+        slot.signal_count += 1;
+        let owner_pid = slot.owner_pid;
+        let wake = if slot.recv_waiter.as_ref().is_some_and(|w| w.want_signals) {
+            slot.recv_waiter.take()
+        } else {
+            None
+        };
+        if let Some(waiter) = wake {
+            if let Some(owner) = self.procs.get_mut(&owner_pid)
+                && matches!(owner.wait, MetaWait::Receive { timer_id, .. } if timer_id == waiter.timer_id)
+            {
+                owner.wait = MetaWait::None;
+            }
+            self.queue_event(
+                wakes,
+                owner_pid,
+                WorkerEvent::WakeReceive {
+                    pid: owner_pid,
+                    mailbox_id,
+                    want_signals: waiter.want_signals,
+                    dest_reg: waiter.dest_reg,
+                    result_ty: waiter.result_ty,
+                    next_pc: waiter.next_pc,
+                    timer_id: waiter.timer_id,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn enqueue_data(
+        &mut self,
+        wakes: &mut Vec<(usize, WorkerEvent)>,
+        mailbox_id: u64,
+        sender_pid: u64,
+        bytes: Vec<u8>,
+    ) {
+        let Some(slot) = self.mailboxes.get_mut(&mailbox_id) else {
+            return;
+        };
+        slot.queue.push_back(MailboxEntry::Data {
+            sender: sender_pid,
+            bytes,
+        });
+        slot.data_count += 1;
+        let owner_pid = slot.owner_pid;
+        let wake = slot.recv_waiter.take();
+        if let Some(waiter) = wake {
+            if let Some(owner) = self.procs.get_mut(&owner_pid)
+                && matches!(owner.wait, MetaWait::Receive { timer_id, .. } if timer_id == waiter.timer_id)
+            {
+                owner.wait = MetaWait::None;
+            }
+            self.queue_event(
+                wakes,
+                owner_pid,
+                WorkerEvent::WakeReceive {
+                    pid: owner_pid,
+                    mailbox_id,
+                    want_signals: waiter.want_signals,
+                    dest_reg: waiter.dest_reg,
+                    result_ty: waiter.result_ty,
+                    next_pc: waiter.next_pc,
+                    timer_id: waiter.timer_id,
+                },
+            );
+        }
+    }
+
+    fn drain_send_waiters(&mut self, wakes: &mut Vec<(usize, WorkerEvent)>, mailbox_id: u64) {
+        loop {
+            let next_waiter = match self.mailboxes.get_mut(&mailbox_id) {
+                Some(slot) if slot.data_count < slot.capacity => slot.send_waiters.pop_front(),
+                _ => None,
+            };
+            let Some(waiter) = next_waiter else {
+                break;
+            };
+            let still_waiting = self.procs.get(&waiter.sender_pid).is_some_and(|p| {
+                matches!(
+                    p.wait,
+                    MetaWait::SendWait {
+                        waiter_id,
+                        timer_id,
+                        ..
+                    } if waiter_id == waiter.waiter_id && timer_id == waiter.timer_id
+                )
+            });
+            if !still_waiting {
+                continue;
+            }
+            if let Some(sender) = self.procs.get_mut(&waiter.sender_pid) {
+                sender.wait = MetaWait::None;
+            }
+            self.enqueue_data(wakes, mailbox_id, waiter.sender_pid, waiter.bytes);
+            self.queue_event(
+                wakes,
+                waiter.sender_pid,
+                WorkerEvent::SendWaitDone {
+                    pid: waiter.sender_pid,
+                    waiter_id: waiter.waiter_id,
+                    timer_id: waiter.timer_id,
+                    dest_reg: waiter.dest_reg,
+                    result_ty: waiter.result_ty,
+                    next_pc: waiter.next_pc,
+                    ok: true,
+                },
+            );
+        }
+    }
+
+    fn cancel_meta_wait(&mut self, pid: u64, wait: MetaWait) {
+        match wait {
+            MetaWait::None => {}
+            MetaWait::Receive {
+                mailbox_id,
+                timer_id,
+            } => {
+                if let Some(slot) = self.mailboxes.get_mut(&mailbox_id)
+                    && slot
+                        .recv_waiter
+                        .as_ref()
+                        .is_some_and(|w| w.timer_id == timer_id)
+                {
+                    slot.recv_waiter = None;
+                }
+            }
+            MetaWait::SendWait {
+                mailbox_id,
+                waiter_id,
+                ..
+            } => {
+                if let Some(slot) = self.mailboxes.get_mut(&mailbox_id) {
+                    slot.send_waiters.retain(|w| w.waiter_id != waiter_id);
+                }
+            }
+            MetaWait::Stopping {
+                target_pid,
+                timer_id,
+            } => {
+                if let Some(target) = self.procs.get_mut(&target_pid) {
+                    target
+                        .stop_waiters
+                        .retain(|w| !(w.caller_pid == pid && w.timer_id == timer_id));
+                }
+            }
+        }
+    }
+
+    fn terminate_process(
+        &mut self,
+        wakes: &mut Vec<(usize, WorkerEvent)>,
+        initial_pid: u64,
+        initial_reason: ExitReason,
+    ) {
+        let mut queue = VecDeque::new();
+        queue.push_back((initial_pid, initial_reason));
+        while let Some((dead_pid, reason)) = queue.pop_front() {
+            if dead_pid == 0 {
+                wakes.push((
+                    0,
+                    WorkerEvent::RootKilled {
+                        reason: format!("linked process exited: {}", reason.describe()),
+                    },
+                ));
+                continue;
+            }
+            let Some(mut dead) = self.procs.remove(&dead_pid) else {
+                continue;
+            };
+            self.record_exit_reason(dead_pid, reason.clone());
+            self.live_children = self.live_children.saturating_sub(1);
+            if let Some(budget) = dead.budget.take() {
+                budget.release();
+            }
+            if let Some(w) = dead.owner_worker {
+                wakes.push((w, WorkerEvent::DropLocalProc { pid: dead_pid }));
+            }
+            let prev_wait = std::mem::replace(&mut dead.wait, MetaWait::None);
+            self.cancel_meta_wait(dead_pid, prev_wait);
+
+            for mbox_id in std::mem::take(&mut dead.owned_mailboxes) {
+                self.close_mailbox(wakes, mbox_id);
+            }
+            for mon_id in std::mem::take(&mut dead.outgoing_monitors) {
+                if let Some(entry) = self.monitors.remove(&mon_id) {
+                    if let Some(target) = self.procs.get_mut(&entry.target_pid) {
+                        target.incoming_monitors.remove(&mon_id);
+                    }
+                    if let Some(slot) = self.mailboxes.get_mut(&entry.dest_mailbox_id) {
+                        slot.attached_monitors.remove(&mon_id);
+                    }
+                }
+            }
+            for mon_id in std::mem::take(&mut dead.incoming_monitors) {
+                if let Some(entry) = self.monitors.remove(&mon_id) {
+                    if let Some(watcher) = self.procs.get_mut(&entry.watcher_pid) {
+                        watcher.outgoing_monitors.remove(&mon_id);
+                    }
+                    if let Some(slot) = self.mailboxes.get_mut(&entry.dest_mailbox_id) {
+                        slot.attached_monitors.remove(&mon_id);
+                    }
+                    if let Err(overflow_pid) = self.try_enqueue_signal(
+                        wakes,
+                        entry.dest_mailbox_id,
+                        SignalKind::Down {
+                            monitor_id: mon_id,
+                            target_pid: dead_pid,
+                            reason: reason.clone(),
+                        },
+                    ) {
+                        self.enqueue_overflow_victim(wakes, &mut queue, overflow_pid);
+                    }
+                }
+            }
+            for waiter in dead.stop_waiters.drain(..) {
+                let waiting = self.procs.get(&waiter.caller_pid).is_some_and(|p| {
+                    matches!(
+                        p.wait,
+                        MetaWait::Stopping { timer_id, .. } if timer_id == waiter.timer_id
+                    )
+                });
+                if waiting {
+                    if let Some(caller) = self.procs.get_mut(&waiter.caller_pid) {
+                        caller.wait = MetaWait::None;
+                    }
+                    self.queue_event(
+                        wakes,
+                        waiter.caller_pid,
+                        WorkerEvent::StopWaitDone {
+                            pid: waiter.caller_pid,
+                            timer_id: waiter.timer_id,
+                            dest_reg: waiter.dest_reg,
+                            result_ty: waiter.result_ty,
+                            next_pc: waiter.next_pc,
+                        },
+                    );
+                }
+            }
+            for linked_pid in std::mem::take(&mut dead.links) {
+                let trap_mbox = if let Some(linked) = self.procs.get_mut(&linked_pid) {
+                    linked.links.remove(&dead_pid);
+                    linked
+                        .active_trap_mailbox()
+                        .filter(|id| self.mailboxes.contains_key(id))
+                } else {
+                    continue;
+                };
+                if let Some(mbox_id) = trap_mbox {
+                    if let Err(overflow_pid) = self.try_enqueue_signal(
+                        wakes,
+                        mbox_id,
+                        SignalKind::Exit {
+                            from_pid: dead_pid,
+                            reason: reason.clone(),
+                        },
+                    ) {
+                        self.enqueue_overflow_victim(wakes, &mut queue, overflow_pid);
+                    }
+                } else if reason != ExitReason::Normal {
+                    queue.push_back((linked_pid, reason.clone()));
+                }
+            }
+        }
+    }
+
+    fn enqueue_overflow_victim(
+        &mut self,
+        wakes: &mut Vec<(usize, WorkerEvent)>,
+        queue: &mut VecDeque<(u64, ExitReason)>,
+        overflow_pid: u64,
+    ) {
+        if overflow_pid == 0 {
+            wakes.push((
+                0,
+                WorkerEvent::RootKilled {
+                    reason: "mailbox signal queue limit exceeded".to_string(),
+                },
+            ));
+        } else {
+            queue.push_back((overflow_pid, ExitReason::OutOfMemory));
+        }
+    }
+}
+
+struct Hub {
+    scheduler_id: u64,
+    worker_count: usize,
+    root_limits: Limits,
+    root_hash_key: [u64; 2],
+    start: Instant,
+    state: Mutex<CoordState>,
+    spawn_deques: Vec<Mutex<VecDeque<SpawnJob>>>,
+    pending_spawns: AtomicUsize,
+    pending_events: AtomicUsize,
+    total_steps: AtomicU64,
+    next_spawn_rr: AtomicUsize,
+    shutdown: AtomicBool,
+    cancel: Arc<AtomicBool>,
+    wakes: Vec<WorkerWake>,
+    io_pool: Mutex<Option<IoPool>>,
+}
+
+impl Hub {
+    fn now_us(&self) -> u64 {
+        u64::try_from(self.start.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+
+    fn deliver_wakes(&self, wakes: Vec<(usize, WorkerEvent)>) {
+        for (worker_id, ev) in wakes {
+            self.pending_events.fetch_add(1, Ordering::AcqRel);
+            self.wakes[worker_id].push(ev);
+        }
+    }
+
+    fn push_spawn_job(&self, job: SpawnJob) {
+        let target = self.next_spawn_rr.fetch_add(1, Ordering::Relaxed) % self.worker_count;
+        self.pending_spawns.fetch_add(1, Ordering::AcqRel);
+        let mut q = self.spawn_deques[target]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        q.push_back(job);
+        drop(q);
+        self.wakes[target].nudge();
+    }
+
+    fn steal_spawn_job(&self, worker_id: usize) -> Option<SpawnJob> {
+        if self.pending_spawns.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        {
+            let mut q = self.spawn_deques[worker_id]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(job) = q.pop_front() {
+                self.pending_spawns.fetch_sub(1, Ordering::AcqRel);
+                return Some(job);
+            }
+        }
+        for offset in 1..self.worker_count {
+            let victim = (worker_id + offset) % self.worker_count;
+            let mut q = self.spawn_deques[victim]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(job) = q.pop_back() {
+                self.pending_spawns.fetch_sub(1, Ordering::AcqRel);
+                return Some(job);
+            }
+        }
+        None
+    }
+
+    fn submit_io(self: &Arc<Self>, worker_id: usize, pid: u64, io_id: u64, work: BlockingIoWork) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            st.total_in_flight_io += 1;
+        }
+        let hub = Arc::clone(self);
+        let mut pool_guard = self.io_pool.lock().unwrap_or_else(PoisonError::into_inner);
+        let pool =
+            pool_guard.get_or_insert_with(|| IoPool::new(MO_LIMIT_PROCESS_IO_WORKERS as usize));
+        pool.submit_blocking(work, move |done| {
+            hub.pending_events.fetch_add(1, Ordering::AcqRel);
+            hub.wakes[worker_id].push(WorkerEvent::IoComplete(IoCompletion { pid, io_id, done }));
+        });
+    }
+}
+
+enum LocalTimerEvent {
+    ReceiveTimeout {
+        pid: u64,
+        mailbox_id: u64,
+        dest_reg: u32,
+        result_ty: u32,
+        next_pc: u32,
+    },
+    SendWaitTimeout {
+        pid: u64,
+        mailbox_id: u64,
+        waiter_id: u64,
+        dest_reg: u32,
+        result_ty: u32,
+        next_pc: u32,
+    },
+    SleepWake {
+        pid: u64,
+        dest_reg: u32,
+        next_pc: u32,
+    },
+    StopEscalation {
+        target_pid: u64,
+    },
+    HttpCapacityBackoff {
+        pid: u64,
+        dest_reg: u32,
+        result_ty: u32,
+        next_pc: u32,
+    },
+}
+
+enum LocalWait {
+    Receive {
+        timer_id: u64,
+    },
+    SendWait {
+        waiter_id: u64,
+        timer_id: u64,
+    },
+    Sleep {
+        timer_id: u64,
+    },
+    Stopping {
+        timer_id: u64,
+    },
+    HostIo {
+        io_id: u64,
+        pending: Box<PendingBlockingIo>,
+        cancel: Arc<AtomicBool>,
+        dest_reg: u32,
+        next_pc: u32,
+    },
+    HttpAccept {
+        io_id: u64,
+        cancel: Arc<AtomicBool>,
+        budget: Arc<ChildBudget>,
+        seed: Option<WorkerClosureSeed>,
+        child_heap_limit: usize,
+        dest_reg: u32,
+        result_ty: u32,
+        next_pc: u32,
+    },
+    HttpBackoff {
+        timer_id: u64,
+    },
+}
+
+enum LocalProcState {
+    Runnable,
+    CompletingReceive {
+        mailbox_id: u64,
+        want_signals: bool,
+        dest_reg: u32,
+        result_ty: u32,
+        next_pc: u32,
+    },
+    Waiting(LocalWait),
+}
+
+struct LocalProc<'a> {
+    heap: ProcHeap<'a>,
+    limits: Limits,
+    stack: VmStack,
+    stack_bytes: usize,
+    state: LocalProcState,
+}
+
+struct WorkerRuntime<'a, 'k, 'f> {
+    worker_id: usize,
+    hub: Arc<Hub>,
+    image: &'a Image,
+    host: &'a mut HostContext,
+    keep_running: Option<&'k mut (dyn FnMut() -> bool + 'f)>,
+    procs: HashMap<u64, LocalProc<'a>>,
+    ready: VecDeque<u64>,
+    dropped_mailboxes: Rc<RefCell<Vec<u64>>>,
+    timers: BTreeMap<(u64, u64), LocalTimerEvent>,
+    timer_deadlines: HashMap<u64, u64>,
+    root_outcome: Option<ControlledOutcome>,
+    idle_marked: bool,
+}
+
+impl<'a> WorkerRuntime<'a, '_, '_> {
+    fn set_busy(&mut self) {
+        if self.idle_marked {
+            let mut st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if st.worker_idle[self.worker_id] {
+                st.worker_idle[self.worker_id] = false;
+                st.busy_workers += 1;
+            }
+            self.idle_marked = false;
+        }
+    }
+
+    fn set_idle_and_check_deadlock(&mut self) -> bool {
+        let mut st = self
+            .hub
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !self.idle_marked && !st.worker_idle[self.worker_id] {
+            st.worker_idle[self.worker_id] = true;
+            st.busy_workers = st.busy_workers.saturating_sub(1);
+            self.idle_marked = true;
+        }
+        let all_idle = st.busy_workers == 0
+            && st.total_timers == 0
+            && st.total_in_flight_io == 0
+            && self.hub.pending_spawns.load(Ordering::Acquire) == 0
+            && self.hub.pending_events.load(Ordering::Acquire) == 0;
+        let notify_root = self.worker_id != 0 && all_idle;
+        drop(st);
+        if notify_root {
+            self.hub.wakes[0].nudge();
+        }
+        self.worker_id == 0 && all_idle
+    }
+
+    fn schedule_timer(&mut self, deadline_us: u64, event: LocalTimerEvent) -> u64 {
+        let timer_id = {
+            let mut st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let id = st.next_timer_id;
+            st.next_timer_id += 1;
+            st.total_timers += 1;
+            id
+        };
+        self.timers.insert((deadline_us, timer_id), event);
+        self.timer_deadlines.insert(timer_id, deadline_us);
+        timer_id
+    }
+
+    fn cancel_timer(&mut self, timer_id: u64) {
+        if let Some(deadline) = self.timer_deadlines.remove(&timer_id)
+            && self.timers.remove(&(deadline, timer_id)).is_some()
+        {
+            let mut st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            st.total_timers = st.total_timers.saturating_sub(1);
+        }
+    }
+
+    fn drain_dropped_mailboxes(&mut self) {
+        let dropped: Vec<u64> = self.dropped_mailboxes.borrow_mut().drain(..).collect();
+        if dropped.is_empty() {
+            return;
+        }
+        let mut wakes = Vec::new();
+        {
+            let mut st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for mbox_id in dropped {
+                st.close_mailbox(&mut wakes, mbox_id);
+            }
+        }
+        self.hub.deliver_wakes(wakes);
+    }
+
+    fn drain_inbox_events(&mut self) {
+        let mut events = Vec::new();
+        self.hub.wakes[self.worker_id].drain(&mut events);
+        if events.is_empty() {
+            return;
+        }
+        self.set_busy();
+        let count = events.len();
+        for ev in events {
+            self.apply_worker_event(ev);
+        }
+        self.hub.pending_events.fetch_sub(count, Ordering::AcqRel);
+    }
+
+    fn apply_worker_event(&mut self, ev: WorkerEvent) {
+        match ev {
+            WorkerEvent::WakeReceive {
+                pid,
+                mailbox_id,
+                want_signals,
+                dest_reg,
+                result_ty,
+                next_pc,
+                timer_id,
+            } => {
+                self.cancel_timer(timer_id);
+                if let Some(proc) = self.procs.get_mut(&pid) {
+                    proc.state = LocalProcState::CompletingReceive {
+                        mailbox_id,
+                        want_signals,
+                        dest_reg,
+                        result_ty,
+                        next_pc,
+                    };
+                    self.ready.push_back(pid);
+                }
+            }
+            WorkerEvent::ReceiveClosed {
+                pid,
+                dest_reg,
+                result_ty,
+                next_pc,
+                timer_id,
+            } => {
+                self.cancel_timer(timer_id);
+                if let Some(proc) = self.procs.get_mut(&pid) {
+                    proc.state = LocalProcState::Runnable;
+                }
+                self.finish_unit_enum_err(pid, dest_reg, result_ty, next_pc, RECV_ERR_CLOSED, true);
+            }
+            WorkerEvent::SendWaitDone {
+                pid,
+                waiter_id,
+                timer_id,
+                dest_reg,
+                result_ty,
+                next_pc,
+                ok,
+            } => {
+                self.cancel_timer(timer_id);
+                let matches = self.procs.get(&pid).is_some_and(|p| {
+                    matches!(
+                        p.state,
+                        LocalProcState::Waiting(LocalWait::SendWait { waiter_id: wid, .. })
+                            if wid == waiter_id
+                    )
+                });
+                if !matches {
+                    return;
+                }
+                if let Some(proc) = self.procs.get_mut(&pid) {
+                    proc.state = LocalProcState::Runnable;
+                }
+                if ok {
+                    self.finish_ok_unit(pid, dest_reg, result_ty, next_pc);
+                } else {
+                    self.finish_unit_enum_err(
+                        pid,
+                        dest_reg,
+                        result_ty,
+                        next_pc,
+                        SEND_ERR_DEAD,
+                        true,
+                    );
+                }
+            }
+            WorkerEvent::StopWaitDone {
+                pid,
+                timer_id,
+                dest_reg,
+                result_ty,
+                next_pc,
+            } => {
+                self.cancel_timer(timer_id);
+                let matches = self.procs.get(&pid).is_some_and(|p| {
+                    matches!(
+                        p.state,
+                        LocalProcState::Waiting(LocalWait::Stopping { timer_id: tid })
+                            if tid == timer_id
+                    )
+                });
+                if !matches {
+                    return;
+                }
+                if let Some(proc) = self.procs.get_mut(&pid) {
+                    proc.state = LocalProcState::Runnable;
+                }
+                self.finish_ok_unit(pid, dest_reg, result_ty, next_pc);
+            }
+            WorkerEvent::DropLocalProc { pid } => {
+                if let Some(mut dead) = self.procs.remove(&pid) {
+                    self.cancel_local_wait(&mut dead.state);
+                    drop(dead);
+                    self.drain_dropped_mailboxes();
+                }
+            }
+            WorkerEvent::RootKilled { reason } => {
+                if self.worker_id == 0 && self.root_outcome.is_none() {
+                    let defect = self.build_proc_defect(0, reason, None, 0, None);
+                    self.root_outcome = Some(ControlledOutcome::Stopped(defect));
+                }
+            }
+            WorkerEvent::IoComplete(done) => {
+                {
+                    let mut st = self
+                        .hub
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    st.total_in_flight_io = st.total_in_flight_io.saturating_sub(1);
+                }
+                self.apply_io_completion(done);
+            }
+            WorkerEvent::Shutdown => {}
+        }
+    }
+
+    fn cancel_local_wait(&mut self, state: &mut LocalProcState) {
+        let prev = std::mem::replace(state, LocalProcState::Runnable);
+        let LocalProcState::Waiting(wait) = prev else {
+            return;
+        };
+        match wait {
+            LocalWait::Receive { timer_id }
+            | LocalWait::SendWait { timer_id, .. }
+            | LocalWait::Sleep { timer_id }
+            | LocalWait::Stopping { timer_id }
+            | LocalWait::HttpBackoff { timer_id } => {
+                self.cancel_timer(timer_id);
+            }
+            LocalWait::HostIo { cancel, .. } | LocalWait::HttpAccept { cancel, .. } => {
+                cancel.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    fn fire_due_timers(&mut self) {
+        let now = self.hub.now_us();
+        loop {
+            let next_key = self
+                .timers
+                .keys()
+                .next()
+                .copied()
+                .filter(|&(deadline, _)| deadline <= now);
+            let Some(key) = next_key else {
+                break;
+            };
+            let (_, timer_id) = key;
+            self.timer_deadlines.remove(&timer_id);
+            let Some(ev) = self.timers.remove(&key) else {
+                continue;
+            };
+            {
+                let mut st = self
+                    .hub
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                st.total_timers = st.total_timers.saturating_sub(1);
+            }
+            self.fire_timer_event(timer_id, ev);
+        }
+    }
+
+    fn fire_timer_event(&mut self, timer_id: u64, ev: LocalTimerEvent) {
+        match ev {
+            LocalTimerEvent::ReceiveTimeout {
+                pid,
+                mailbox_id,
+                dest_reg,
+                result_ty,
+                next_pc,
+            } => {
+                let claimed = {
+                    let mut st = self
+                        .hub
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let ok = st.procs.get(&pid).is_some_and(|p| {
+                        matches!(
+                            p.wait,
+                            MetaWait::Receive { timer_id: id, .. } if id == timer_id
+                        )
+                    });
+                    if ok {
+                        if let Some(p) = st.procs.get_mut(&pid) {
+                            p.wait = MetaWait::None;
+                        }
+                        if let Some(slot) = st.mailboxes.get_mut(&mailbox_id)
+                            && slot
+                                .recv_waiter
+                                .as_ref()
+                                .is_some_and(|w| w.timer_id == timer_id)
+                        {
+                            slot.recv_waiter = None;
+                        }
+                    }
+                    ok
+                };
+                if claimed {
+                    if let Some(proc) = self.procs.get_mut(&pid) {
+                        proc.state = LocalProcState::Runnable;
+                    }
+                    self.finish_unit_enum_err(
+                        pid,
+                        dest_reg,
+                        result_ty,
+                        next_pc,
+                        RECV_ERR_TIMED_OUT,
+                        true,
+                    );
+                }
+            }
+            LocalTimerEvent::SendWaitTimeout {
+                pid,
+                mailbox_id,
+                waiter_id,
+                dest_reg,
+                result_ty,
+                next_pc,
+            } => {
+                let claimed = {
+                    let mut st = self
+                        .hub
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let ok = st.procs.get(&pid).is_some_and(|p| {
+                        matches!(
+                            p.wait,
+                            MetaWait::SendWait {
+                                waiter_id: wid,
+                                timer_id: tid,
+                                ..
+                            } if wid == waiter_id && tid == timer_id
+                        )
+                    });
+                    if ok {
+                        if let Some(p) = st.procs.get_mut(&pid) {
+                            p.wait = MetaWait::None;
+                        }
+                        if let Some(slot) = st.mailboxes.get_mut(&mailbox_id) {
+                            slot.send_waiters.retain(|w| w.waiter_id != waiter_id);
+                        }
+                    }
+                    ok
+                };
+                if claimed {
+                    if let Some(proc) = self.procs.get_mut(&pid) {
+                        proc.state = LocalProcState::Runnable;
+                    }
+                    self.finish_unit_enum_err(
+                        pid,
+                        dest_reg,
+                        result_ty,
+                        next_pc,
+                        SEND_ERR_FULL,
+                        true,
+                    );
+                }
+            }
+            LocalTimerEvent::SleepWake {
+                pid,
+                dest_reg,
+                next_pc,
+            } => {
+                let still_waiting = self.procs.get(&pid).is_some_and(|p| {
+                    matches!(
+                        p.state,
+                        LocalProcState::Waiting(LocalWait::Sleep { timer_id: id }) if id == timer_id
+                    )
+                });
+                if !still_waiting {
+                    return;
+                }
+                if let Some(proc) = self.procs.get_mut(&pid) {
+                    proc.state = LocalProcState::Runnable;
+                }
+                self.finish_op_ok(pid, dest_reg, next_pc, Value::Unit);
+            }
+            LocalTimerEvent::StopEscalation { target_pid } => {
+                self.terminate_in_hub(target_pid, ExitReason::Killed);
+            }
+            LocalTimerEvent::HttpCapacityBackoff {
+                pid,
+                dest_reg,
+                result_ty,
+                next_pc,
+            } => {
+                let still_waiting = self.procs.get(&pid).is_some_and(|p| {
+                    matches!(
+                        p.state,
+                        LocalProcState::Waiting(LocalWait::HttpBackoff { timer_id: id }) if id == timer_id
+                    )
+                });
+                if !still_waiting {
+                    return;
+                }
+                if let Some(proc) = self.procs.get_mut(&pid) {
+                    proc.state = LocalProcState::Runnable;
+                }
+                self.finish_http_err(
+                    pid,
+                    dest_reg,
+                    result_ty,
+                    next_pc,
+                    &HttpServerErr::TooManyConnections,
+                );
+            }
+        }
+    }
+
+    fn terminate_in_hub(&mut self, pid: u64, reason: ExitReason) {
+        let mut wakes = Vec::new();
+        {
+            let mut st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            st.terminate_process(&mut wakes, pid, reason);
+        }
+        let mut local_wakes = Vec::new();
+        let mut remote_wakes = Vec::new();
+        for (w, ev) in wakes {
+            if w == self.worker_id {
+                local_wakes.push(ev);
+            } else {
+                remote_wakes.push((w, ev));
+            }
+        }
+        self.hub.deliver_wakes(remote_wakes);
+        for ev in local_wakes {
+            self.apply_worker_event(ev);
+        }
+    }
+
+    fn claim_and_materialize(&mut self, job: SpawnJob) {
+        let claimed = {
+            let mut st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(meta) = st.procs.get_mut(&job.pid) {
+                meta.owner_worker = Some(self.worker_id);
+                Some(std::mem::take(&mut meta.pending_events))
+            } else {
+                None
+            }
+        };
+        let Some(pending_events) = claimed else {
+            return;
+        };
+        let child_limits = Limits {
+            stack_size: self.hub.root_limits.stack_size,
+            call_depth: self.hub.root_limits.call_depth,
+            heap_size: job.child_heap_limit,
+        };
+        let child_heap = Heap::new_with_hash_key(job.child_heap_limit, self.hub.root_hash_key);
+        let init = match job.kind {
+            SpawnKind::Process { mailbox_id, seed } => match seed {
+                None => Err(ExitReason::OutOfMemory),
+                Some(seed) => {
+                    self.init_send_child_stack(seed, &child_heap, child_limits, job.pid, mailbox_id)
+                }
+            },
+            SpawnKind::HttpExchange { accepted, seed } => match seed {
+                None => Err(ExitReason::OutOfMemory),
+                Some(seed) => {
+                    self.init_send_http_child_stack(seed, &child_heap, child_limits, accepted)
+                }
+            },
+        };
+        match init {
+            Ok((stack, stack_bytes)) => {
+                self.procs.insert(
+                    job.pid,
+                    LocalProc {
+                        heap: ProcHeap::Owned(child_heap),
+                        limits: child_limits,
+                        stack,
+                        stack_bytes,
+                        state: LocalProcState::Runnable,
+                    },
+                );
+                self.ready.push_back(job.pid);
+                for ev in pending_events {
+                    self.apply_worker_event(ev);
+                }
+            }
+            Err(reason) => {
+                self.terminate_in_hub(job.pid, reason);
+            }
+        }
+    }
+
+    fn init_send_child_stack(
+        &mut self,
+        seed: SendWorkerClosureSeed,
+        child_heap: &Heap,
+        child_limits: Limits,
+        child_pid: u64,
+        mailbox_id: u64,
+    ) -> Result<(VmStack, usize), ExitReason> {
+        let seed_fn = seed.function;
+        let fn_def = &self.image.file.functions[seed_fn as usize];
+        let stack_bytes = frame_size_bytes(fn_def.register_types.len());
+        if child_limits.call_depth < 1 || stack_bytes > child_limits.stack_size {
+            return Err(ExitReason::stopped("out of stack"));
+        }
+        let mbox_val = child_heap
+            .alloc_capability(
+                Capability::Mailbox,
+                fn_def.parameters[0].ty,
+                Rc::new(MailboxHandle {
+                    mailbox_id,
+                    owner_pid: child_pid,
+                    scheduler_id: self.hub.scheduler_id,
+                    closed: Rc::new(Cell::new(false)),
+                    on_drop: Rc::clone(&self.dropped_mailboxes),
+                }),
+            )
+            .map_err(|_| ExitReason::OutOfMemory)?;
+        let closure_val = seed
+            .restore(child_heap, &self.image.file.types, self.host)
+            .map_err(|err| match err {
+                SpawnSeedError::OutOfMemory | SpawnSeedError::ChildOutOfMemory => {
+                    ExitReason::OutOfMemory
+                }
+                _ => ExitReason::stopped("failed to restore worker closure"),
+            })?;
+        let mut stack =
+            VmStack::with_initial_frame(&self.image.file, seed_fn, vec![mbox_val], stack_bytes);
+        let env_slot = fn_def.parameters.len();
+        if env_slot < stack.regs.len() {
+            stack.regs[env_slot] = closure_val;
+            stack.states[env_slot] = RegState::Owned;
+        }
+        Ok((stack, stack_bytes))
+    }
+
+    fn init_local_child_stack(
+        &mut self,
+        seed: WorkerClosureSeed,
+        child_heap: &Heap,
+        child_limits: Limits,
+        child_pid: u64,
+        mailbox_id: u64,
+    ) -> Result<(VmStack, usize), ExitReason> {
+        let seed_fn = seed.function;
+        let fn_def = &self.image.file.functions[seed_fn as usize];
+        let stack_bytes = frame_size_bytes(fn_def.register_types.len());
+        if child_limits.call_depth < 1 || stack_bytes > child_limits.stack_size {
+            return Err(ExitReason::stopped("out of stack"));
+        }
+        let mbox_val = child_heap
+            .alloc_capability(
+                Capability::Mailbox,
+                fn_def.parameters[0].ty,
+                Rc::new(MailboxHandle {
+                    mailbox_id,
+                    owner_pid: child_pid,
+                    scheduler_id: self.hub.scheduler_id,
+                    closed: Rc::new(Cell::new(false)),
+                    on_drop: Rc::clone(&self.dropped_mailboxes),
+                }),
+            )
+            .map_err(|_| ExitReason::OutOfMemory)?;
+        let closure_val = seed
+            .restore(child_heap, &self.image.file.types, self.host)
+            .map_err(|err| match err {
+                SpawnSeedError::OutOfMemory | SpawnSeedError::ChildOutOfMemory => {
+                    ExitReason::OutOfMemory
+                }
+                _ => ExitReason::stopped("failed to restore worker closure"),
+            })?;
+        let mut stack =
+            VmStack::with_initial_frame(&self.image.file, seed_fn, vec![mbox_val], stack_bytes);
+        let env_slot = fn_def.parameters.len();
+        if env_slot < stack.regs.len() {
+            stack.regs[env_slot] = closure_val;
+            stack.states[env_slot] = RegState::Owned;
+        }
+        Ok((stack, stack_bytes))
+    }
+
+    fn init_send_http_child_stack(
+        &mut self,
+        seed: SendWorkerClosureSeed,
+        child_heap: &Heap,
+        child_limits: Limits,
+        accepted: AcceptedExchange,
+    ) -> Result<(VmStack, usize), ExitReason> {
+        let seed_fn = seed.function;
+        let fn_def = &self.image.file.functions[seed_fn as usize];
+        let stack_bytes = frame_size_bytes(fn_def.register_types.len());
+        if child_limits.call_depth < 1 || stack_bytes > child_limits.stack_size {
+            return Err(ExitReason::stopped("out of stack"));
+        }
+        let ex_val = alloc_accepted_exchange(child_heap, fn_def.parameters[0].ty, accepted)
+            .map_err(|_| ExitReason::OutOfMemory)?;
+        let closure_val = seed
+            .restore(child_heap, &self.image.file.types, self.host)
+            .map_err(|err| match err {
+                SpawnSeedError::OutOfMemory | SpawnSeedError::ChildOutOfMemory => {
+                    ExitReason::OutOfMemory
+                }
+                _ => ExitReason::stopped("failed to restore handler closure"),
+            })?;
+        let mut stack =
+            VmStack::with_initial_frame(&self.image.file, seed_fn, vec![ex_val], stack_bytes);
+        let env_slot = fn_def.parameters.len();
+        if env_slot < stack.regs.len() {
+            stack.regs[env_slot] = closure_val;
+            stack.states[env_slot] = RegState::Owned;
+        }
+        Ok((stack, stack_bytes))
+    }
+
+    fn init_local_http_child_stack(
+        &mut self,
+        seed: WorkerClosureSeed,
+        child_heap: &Heap,
+        child_limits: Limits,
+        accepted: AcceptedExchange,
+    ) -> Result<(VmStack, usize), ExitReason> {
+        let seed_fn = seed.function;
+        let fn_def = &self.image.file.functions[seed_fn as usize];
+        let stack_bytes = frame_size_bytes(fn_def.register_types.len());
+        if child_limits.call_depth < 1 || stack_bytes > child_limits.stack_size {
+            return Err(ExitReason::stopped("out of stack"));
+        }
+        let ex_val = alloc_accepted_exchange(child_heap, fn_def.parameters[0].ty, accepted)
+            .map_err(|_| ExitReason::OutOfMemory)?;
+        let closure_val = seed
+            .restore(child_heap, &self.image.file.types, self.host)
+            .map_err(|err| match err {
+                SpawnSeedError::OutOfMemory | SpawnSeedError::ChildOutOfMemory => {
+                    ExitReason::OutOfMemory
+                }
+                _ => ExitReason::stopped("failed to restore handler closure"),
+            })?;
+        let mut stack =
+            VmStack::with_initial_frame(&self.image.file, seed_fn, vec![ex_val], stack_bytes);
+        let env_slot = fn_def.parameters.len();
+        if env_slot < stack.regs.len() {
+            stack.regs[env_slot] = closure_val;
+            stack.states[env_slot] = RegState::Owned;
+        }
+        Ok((stack, stack_bytes))
+    }
+
+    fn run_loop(&mut self) -> Option<ControlledOutcome> {
+        loop {
+            if self.worker_id == 0 {
+                if let Some(outcome) = self.root_outcome.take() {
+                    return Some(outcome);
+                }
+            } else if self.hub.shutdown.load(Ordering::Acquire) {
+                return None;
+            }
+
+            self.drain_dropped_mailboxes();
+            self.drain_inbox_events();
+            self.fire_due_timers();
+
+            if self.worker_id == 0
+                && let Some(outcome) = self.root_outcome.take()
+            {
+                return Some(outcome);
+            }
+
+            if let Some(pid) = self.ready.pop_front() {
+                if !self.procs.contains_key(&pid) {
+                    continue;
+                }
+                self.set_busy();
+                self.run_process_slice(pid);
+                self.drain_dropped_mailboxes();
+                continue;
+            }
+
+            if let Some(job) = self.hub.steal_spawn_job(self.worker_id) {
+                self.set_busy();
+                self.claim_and_materialize(job);
+                continue;
+            }
+
+            if self.worker_id == 0 {
+                if !self.procs.contains_key(&0) {
+                    return Some(
+                        self.root_outcome
+                            .take()
+                            .unwrap_or(ControlledOutcome::Returned(Value::Unit)),
+                    );
+                }
+                if let Some(ref mut keep) = self.keep_running
+                    && !keep()
+                {
+                    return Some(ControlledOutcome::Cancelled);
+                }
+            } else if self.hub.shutdown.load(Ordering::Acquire) {
+                return None;
+            }
+
+            if self.set_idle_and_check_deadlock() {
+                return Some(ControlledOutcome::Stopped(self.build_proc_defect(
+                    0,
+                    "internal error: scheduler deadlock".to_string(),
+                    None,
+                    0,
+                    None,
+                )));
+            }
+
+            let now = self.hub.now_us();
+            let next_timer_wait = self
+                .timers
+                .keys()
+                .next()
+                .map(|&(deadline, _)| Duration::from_micros(deadline.saturating_sub(now)));
+            let wait_dur = if self.worker_id == 0 && self.keep_running.is_some() {
+                let cap = Duration::from_millis(REAL_CANCEL_POLL_MS);
+                next_timer_wait.map_or(cap, |d| d.min(cap))
+            } else {
+                let cap = Duration::from_millis(20);
+                next_timer_wait.map_or(cap, |d| d.min(cap))
+            };
+            self.hub.wakes[self.worker_id].wait(wait_dur);
+            self.set_busy();
+        }
+    }
+
+    fn run_process_slice(&mut self, pid: u64) {
+        let completing = match self.procs.get(&pid) {
+            Some(p) => match p.state {
+                LocalProcState::Runnable => None,
+                LocalProcState::CompletingReceive {
+                    mailbox_id,
+                    want_signals,
+                    dest_reg,
+                    result_ty,
+                    next_pc,
+                } => Some((mailbox_id, want_signals, dest_reg, result_ty, next_pc)),
+                LocalProcState::Waiting(_) => return,
+            },
+            None => return,
+        };
+        if let Some((mailbox_id, want_signals, dest_reg, result_ty, next_pc)) = completing {
+            if let Some(p) = self.procs.get_mut(&pid) {
+                p.state = LocalProcState::Runnable;
+            }
+            if !self.complete_pending_receive(
+                pid,
+                mailbox_id,
+                want_signals,
+                dest_reg,
+                result_ty,
+                next_pc,
+            ) {
+                return;
+            }
+        }
+
+        let Some(mut proc) = self.procs.remove(&pid) else {
+            return;
+        };
+        let (step_outcome, executed) = {
+            let mut ctx = ExecCtx {
+                file: &self.image.file,
+                decoded: &self.image.decoded,
+                constants: &self.image.constants,
+                captureless: &self.image.captureless_closures,
+                globals: Globals::ReadOnly(&self.image.globals),
+                heap: proc.heap.as_heap(),
+                host: self.host,
+                limits: proc.limits,
+                stack: &mut proc.stack,
+                stack_bytes: &mut proc.stack_bytes,
+                work_remaining: None,
+                reductions_left: Some(MO_LIMIT_PROCESS_REDUCTIONS),
+                can_suspend: true,
+                offload_blocking_io: true,
+                keep_running: if pid == 0 {
+                    self.keep_running.as_deref_mut()
+                } else {
+                    None
+                },
+                trace: None,
+                observer: None,
+                pause_at_step: None,
+                steps_done: 0,
+                captured: None,
+                inspect_target: None,
+                inspected: None,
+            };
+            let outcome = ctx.run_step();
+            (outcome, ctx.steps_done)
+        };
+        if executed > 0 {
+            self.hub.total_steps.fetch_add(executed, Ordering::Relaxed);
+        }
+        self.procs.insert(pid, proc);
+        self.drain_dropped_mailboxes();
+
+        match step_outcome {
+            StepOutcome::Yielded => {
+                if self.procs.contains_key(&pid) {
+                    self.ready.push_back(pid);
+                }
+            }
+            StepOutcome::ProcessOp(req) => {
+                self.handle_process_op(pid, req);
+            }
+            StepOutcome::ClockSleep(req) => {
+                self.handle_clock_sleep(pid, req);
+            }
+            StepOutcome::BlockingIo(suspend) => {
+                self.handle_blocking_io(pid, suspend);
+            }
+            StepOutcome::Done(outcome) => {
+                self.handle_process_done(pid, outcome);
+            }
+        }
+    }
+
+    fn handle_process_done(&mut self, pid: u64, outcome: ControlledOutcome) {
+        if pid == 0 {
+            self.root_outcome = Some(outcome);
+            return;
+        }
+        let reason = match outcome {
+            ControlledOutcome::Returned(_) => ExitReason::Normal,
+            ControlledOutcome::Failed(defect) => {
+                let msg = defect.detail.unwrap_or(defect.reason);
+                ExitReason::stopped(msg)
+            }
+            ControlledOutcome::Stopped(defect) => {
+                if defect.limit_name == Some("--max-heap")
+                    || defect.reason.contains("running out of memory")
+                {
+                    ExitReason::OutOfMemory
+                } else if let Some(detail) = defect.detail {
+                    ExitReason::stopped(detail)
+                } else {
+                    ExitReason::stopped(defect.reason)
+                }
+            }
+            ControlledOutcome::Cancelled => ExitReason::WorkLimit,
+        };
+        self.terminate_in_hub(pid, reason);
+    }
+
+    fn handle_blocking_io(&mut self, pid: u64, mut suspend: BlockingIoSuspend) {
+        let Some(work) = suspend.pending.take_work() else {
+            self.ready.push_back(pid);
+            return;
+        };
+        let io_id = {
+            let mut st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let id = st.next_io_id;
+            st.next_io_id += 1;
+            id
+        };
+        if let Some(proc) = self.procs.get_mut(&pid) {
+            proc.state = LocalProcState::Waiting(LocalWait::HostIo {
+                io_id,
+                pending: Box::new(suspend.pending),
+                cancel: suspend.cancel,
+                dest_reg: suspend.dest_reg,
+                next_pc: suspend.next_pc,
+            });
+        }
+        self.hub.submit_io(self.worker_id, pid, io_id, work);
+    }
+
+    fn apply_io_completion(&mut self, completion: IoCompletion) {
+        let Some(proc) = self.procs.get_mut(&completion.pid) else {
+            return;
+        };
+        let is_http_accept = matches!(
+            &proc.state,
+            LocalProcState::Waiting(LocalWait::HttpAccept { io_id, .. })
+                if *io_id == completion.io_id
+        );
+        if is_http_accept {
+            let LocalProcState::Waiting(LocalWait::HttpAccept {
+                budget,
+                seed,
+                child_heap_limit,
+                dest_reg,
+                result_ty,
+                next_pc,
+                ..
+            }) = std::mem::replace(&mut proc.state, LocalProcState::Runnable)
+            else {
+                return;
+            };
+            self.finish_real_http_accept(
+                completion.pid,
+                budget,
+                seed,
+                child_heap_limit,
+                dest_reg,
+                result_ty,
+                next_pc,
+                completion.done,
+            );
+            return;
+        }
+        let matches_io = matches!(
+            &proc.state,
+            LocalProcState::Waiting(LocalWait::HostIo { io_id, .. }) if *io_id == completion.io_id
+        );
+        if !matches_io {
+            return;
+        }
+        let LocalProcState::Waiting(LocalWait::HostIo {
+            pending,
+            dest_reg,
+            next_pc,
+            ..
+        }) = std::mem::replace(&mut proc.state, LocalProcState::Runnable)
+        else {
+            return;
+        };
+        let res = finish_blocking_io(
+            proc.heap.as_heap(),
+            &self.image.file.types,
+            *pending,
+            completion.done,
+        );
+        match res {
+            Ok(val) => {
+                complete_host_op_local(&self.image.file, proc, dest_reg, next_pc, val);
+                self.ready.push_back(completion.pid);
+            }
+            Err(err) => self.handle_host_error(completion.pid, err),
+        }
+    }
+
+    fn handle_clock_sleep(&mut self, pid: u64, req: ClockSleepRequest) {
+        let is_fake = match clock_sleep_validate(&req.clock_val, req.duration_us) {
+            Ok(kind) => kind == mo_host::ClockSleepKind::Fake,
+            Err(err) => {
+                self.handle_host_error(pid, err);
+                return;
+            }
+        };
+        if req.duration_us == 0 {
+            self.finish_op_ok(pid, req.dest_reg, req.next_pc, Value::Unit);
+            return;
+        }
+        if is_fake {
+            if let Err(err) = clock_advance_fake(&req.clock_val, req.duration_us) {
+                self.handle_host_error(pid, err);
+                return;
+            }
+            self.finish_op_ok(pid, req.dest_reg, req.next_pc, Value::Unit);
+            return;
+        }
+        let deadline = self.hub.now_us().saturating_add(req.duration_us as u64);
+        let timer_id = self.schedule_timer(
+            deadline,
+            LocalTimerEvent::SleepWake {
+                pid,
+                dest_reg: req.dest_reg,
+                next_pc: req.next_pc,
+            },
+        );
+        if let Some(proc) = self.procs.get_mut(&pid) {
+            proc.state = LocalProcState::Waiting(LocalWait::Sleep { timer_id });
+        }
+    }
+
+    fn bind_processes_cap(&self, val: &Value) -> Option<Arc<ProcessesCap>> {
+        let cap = val.as_capability();
+        let inner = cap
+            .inner
+            .downcast_ref::<Arc<ProcessesCap>>()
+            .map(Arc::clone)?;
+        let bound = inner.scheduler_id.load(Ordering::Acquire);
+        if bound == 0 {
+            if inner
+                .scheduler_id
+                .compare_exchange(
+                    0,
+                    self.hub.scheduler_id,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+                && inner.scheduler_id.load(Ordering::Acquire) != self.hub.scheduler_id
+            {
+                return None;
+            }
+            let mut st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            st.track_bound_cap(&inner);
+            Some(inner)
+        } else if bound == self.hub.scheduler_id {
+            Some(inner)
+        } else {
+            None
+        }
+    }
+
+    fn handle_process_op(&mut self, pid: u64, req: ProcessOpRequest) {
+        self.drain_dropped_mailboxes();
+        match req.op {
+            HostOpId::ProcessesSpawn => self.op_spawn(pid, req, false),
+            HostOpId::ProcessesSpawnLinked => self.op_spawn(pid, req, true),
+            HostOpId::ProcessesOpenMailbox => self.op_open_mailbox(pid, req),
+            HostOpId::ProcessesMaxChildren => self.op_max_children(pid, req),
+            HostOpId::ProcessesMonitor => self.op_monitor(pid, req),
+            HostOpId::ProcessesDemonitor => self.op_demonitor(pid, req),
+            HostOpId::ProcessesLink => self.op_link(pid, req),
+            HostOpId::ProcessesUnlink => self.op_unlink(pid, req),
+            HostOpId::ProcessesStop => self.op_stop(pid, req),
+            HostOpId::ProcessesSelfId => self.op_self_id(pid, req),
+            HostOpId::ProcessesAlive => self.op_processes_alive(pid, req),
+            HostOpId::ProcessesSimulated => self.op_simulated(pid, req),
+            HostOpId::PidSend => self.op_pid_send(pid, req),
+            HostOpId::PidSendWait => self.op_pid_send_wait(pid, req),
+            HostOpId::PidAlive => self.op_pid_alive(pid, req),
+            HostOpId::PidId => self.op_pid_id(pid, req),
+            HostOpId::MailboxReceive => self.op_mailbox_receive(pid, req, false),
+            HostOpId::MailboxReceiveSignal => self.op_mailbox_receive(pid, req, true),
+            HostOpId::MailboxTrapExits => self.op_mailbox_trap_exits(pid, req),
+            HostOpId::MailboxLen => self.op_mailbox_len(pid, req),
+            HostOpId::MailboxClose => self.op_mailbox_close(pid, req),
+            HostOpId::HttpListenerAcceptSpawn => self.op_http_accept_spawn(pid, req),
+            _ => self.fail_bug(pid, "unsupported scheduler operation in multi-core mode"),
+        }
+    }
+
+    fn op_simulated(&mut self, pid: u64, req: ProcessOpRequest) {
+        let seed = req.args[0].as_int() as u64;
+        let inner = Arc::new(ProcessesCap {
+            scheduler_id: AtomicU64::new(self.hub.scheduler_id),
+            simulated_seed: Some(seed),
+            budget: ChildBudget::root(),
+        });
+        {
+            let mut st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            st.track_bound_cap(&inner);
+        }
+        let Some(proc) = self.procs.get(&pid) else {
+            return;
+        };
+        let cap = proc.heap.as_heap().alloc_capability(
+            Capability::Processes,
+            req.result_ty,
+            Rc::new(inner),
+        );
+        self.finish_op_result(pid, req.dest_reg, req.next_pc, cap);
+    }
+
+    fn op_self_id(&mut self, pid: u64, req: ProcessOpRequest) {
+        let _ = self.bind_processes_cap(&req.args[0]);
+        let Some(proc) = self.procs.get(&pid) else {
+            return;
+        };
+        let val = proc.heap.as_heap().alloc_capability(
+            Capability::ProcessId,
+            req.result_ty,
+            Rc::new(pid),
+        );
+        self.finish_op_result(pid, req.dest_reg, req.next_pc, val);
+    }
+
+    fn op_processes_alive(&mut self, pid: u64, req: ProcessOpRequest) {
+        let alive = if self.bind_processes_cap(&req.args[0]).is_some() {
+            let target = *req.args[1]
+                .as_capability()
+                .inner
+                .downcast_ref::<u64>()
+                .unwrap_or(&u64::MAX);
+            let st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            st.procs.contains_key(&target)
+        } else {
+            false
+        };
+        self.finish_op_ok(pid, req.dest_reg, req.next_pc, Value::Bool(alive));
+    }
+
+    fn op_max_children(&mut self, pid: u64, req: ProcessOpRequest) {
+        let Some(cap) = self.bind_processes_cap(&req.args[0]) else {
+            self.finish_unit_enum_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                SPAWN_ERR_SHUTDOWN,
+                true,
+            );
+            return;
+        };
+        let limit = req.args[1].as_int();
+        if limit < 0 || limit > i64::from(cap.budget.limit) {
+            self.finish_unit_enum_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                SPAWN_ERR_INVALID_OPTIONS,
+                true,
+            );
+            return;
+        }
+        let ok_ty = self.image.file.types.get(req.result_ty).cases[0].fields[0].ty;
+        let narrowed = Arc::new(ProcessesCap {
+            scheduler_id: AtomicU64::new(self.hub.scheduler_id),
+            simulated_seed: cap.simulated_seed,
+            budget: cap.budget.narrow(limit as u32),
+        });
+        {
+            let mut st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            st.track_bound_cap(&narrowed);
+        }
+        let val = {
+            let Some(proc) = self.procs.get(&pid) else {
+                return;
+            };
+            let heap = proc.heap.as_heap();
+            heap.alloc_capability(Capability::Processes, ok_ty, Rc::new(narrowed))
+                .and_then(|v| heap.make_result(&self.image.file.types, req.result_ty, Ok(v)))
+        };
+        self.finish_op_result(pid, req.dest_reg, req.next_pc, val);
+    }
+
+    fn op_open_mailbox(&mut self, pid: u64, req: ProcessOpRequest) {
+        if self.bind_processes_cap(&req.args[0]).is_none() {
+            self.finish_unit_enum_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                SPAWN_ERR_SHUTDOWN,
+                true,
+            );
+            return;
+        }
+        let capacity = req.args[1].as_int();
+        if capacity < 1 || capacity > MO_LIMIT_PROCESS_MAX_MAILBOX as i64 {
+            self.finish_unit_enum_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                SPAWN_ERR_INVALID_OPTIONS,
+                true,
+            );
+            return;
+        }
+        let types = &self.image.file.types;
+        let tuple_ty = types.get(req.result_ty).cases[0].fields[0].ty;
+        let tuple_def = types.get(tuple_ty);
+        let pid_ty = tuple_def.parameters[0];
+        let mbox_ty = tuple_def.parameters[1];
+        let Some(tuple_layout) = types.find_tuple_layout(tuple_ty) else {
+            self.fail_bug(pid, "missing tuple layout for open_mailbox");
+            return;
+        };
+
+        let mailbox_id = {
+            let mut st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if st.mailboxes.len() >= MO_LIMIT_PROCESS_MAX_MAILBOXES as usize {
+                None
+            } else {
+                let id = st.next_mailbox_id;
+                st.next_mailbox_id += 1;
+                st.mailboxes.insert(
+                    id,
+                    SharedMailbox {
+                        owner_pid: pid,
+                        capacity: capacity as usize,
+                        queue: VecDeque::new(),
+                        data_count: 0,
+                        signal_count: 0,
+                        send_waiters: VecDeque::new(),
+                        recv_waiter: None,
+                        attached_monitors: BTreeSet::new(),
+                    },
+                );
+                if let Some(meta) = st.procs.get_mut(&pid) {
+                    meta.owned_mailboxes.push(id);
+                }
+                Some(id)
+            }
+        };
+        let Some(mailbox_id) = mailbox_id else {
+            self.finish_unit_enum_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                SPAWN_ERR_TOO_MANY_MAILBOXES,
+                true,
+            );
+            return;
+        };
+
+        let closed = Rc::new(Cell::new(false));
+        let pid_val = {
+            let Some(proc) = self.procs.get(&pid) else {
+                return;
+            };
+            let heap = proc.heap.as_heap();
+            let pid_cap = heap.alloc_capability(
+                Capability::Pid,
+                pid_ty,
+                Rc::new(ProcessPid {
+                    mailbox_id,
+                    owner_pid: pid,
+                    scheduler_id: self.hub.scheduler_id,
+                }),
+            );
+            pid_cap.and_then(|p| {
+                let m = heap.alloc_capability(
+                    Capability::Mailbox,
+                    mbox_ty,
+                    Rc::new(MailboxHandle {
+                        mailbox_id,
+                        owner_pid: pid,
+                        scheduler_id: self.hub.scheduler_id,
+                        closed: Rc::clone(&closed),
+                        on_drop: Rc::clone(&self.dropped_mailboxes),
+                    }),
+                )?;
+                let tup = heap.construct(types, tuple_layout, vec![p, m])?;
+                heap.make_result(types, req.result_ty, Ok(tup))
+            })
+        };
+        match pid_val {
+            Ok(val) => self.finish_op_ok(pid, req.dest_reg, req.next_pc, val),
+            Err(_) => {
+                closed.set(true);
+                let mut wakes = Vec::new();
+                {
+                    let mut st = self
+                        .hub
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    st.close_mailbox(&mut wakes, mailbox_id);
+                }
+                self.hub.deliver_wakes(wakes);
+                self.handle_oom(pid);
+            }
+        }
+    }
+
+    fn op_spawn(&mut self, pid: u64, req: ProcessOpRequest, linked: bool) {
+        let Some(cap) = self.bind_processes_cap(&req.args[0]) else {
+            self.finish_unit_enum_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                SPAWN_ERR_SHUTDOWN,
+                true,
+            );
+            return;
+        };
+        let opts = &req.args[1];
+        let (capacity, max_heap_bytes) = {
+            let Some(proc) = self.procs.get(&pid) else {
+                return;
+            };
+            let heap = proc.heap.as_heap();
+            (
+                heap.extract_field(opts, 0).as_int(),
+                heap.extract_field(opts, 1).as_int(),
+            )
+        };
+        if capacity < 1 || capacity > MO_LIMIT_PROCESS_MAX_MAILBOX as i64 || max_heap_bytes < 1 {
+            self.finish_unit_enum_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                SPAWN_ERR_INVALID_OPTIONS,
+                true,
+            );
+            return;
+        }
+        let child_heap_limit = usize::try_from(max_heap_bytes)
+            .unwrap_or(self.hub.root_limits.heap_size)
+            .min(self.hub.root_limits.heap_size);
+
+        let seed_res = {
+            let Some(proc) = self.procs.get(&pid) else {
+                return;
+            };
+            WorkerClosureSeed::snapshot(
+                proc.heap.as_heap(),
+                &self.image.file,
+                self.host,
+                &req.args[2],
+                child_heap_limit,
+            )
+        };
+        let seed_opt = match seed_res {
+            Ok(s) => Some(s),
+            Err(SpawnSeedError::ChildOutOfMemory) => None,
+            Err(SpawnSeedError::OutOfMemory) => {
+                self.handle_oom(pid);
+                return;
+            }
+            Err(_) => {
+                self.finish_unit_enum_err(
+                    pid,
+                    req.dest_reg,
+                    req.result_ty,
+                    req.next_pc,
+                    SPAWN_ERR_INVALID_OPTIONS,
+                    true,
+                );
+                return;
+            }
+        };
+
+        let remote_seed = match seed_opt {
+            None => Ok(None),
+            Some(seed) => match seed.try_into_send() {
+                Ok(s) => Ok(Some(s)),
+                Err(local) => Err(local),
+            },
+        };
+        let can_queue_remote = remote_seed.is_ok()
+            && self.hub.pending_spawns.load(Ordering::Acquire)
+                < MO_LIMIT_SCHEDULER_SPAWN_QUEUE as usize;
+
+        let reserved_ids = {
+            let mut st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if st.live_children >= MO_LIMIT_PROCESS_MAX_CHILDREN as usize
+                || (linked
+                    && st
+                        .procs
+                        .get(&pid)
+                        .is_some_and(|p| p.links.len() >= MO_LIMIT_PROCESS_MAX_LINKS as usize))
+            {
+                Err(SPAWN_ERR_TOO_MANY_CHILDREN)
+            } else if st.mailboxes.len() >= MO_LIMIT_PROCESS_MAX_MAILBOXES as usize {
+                Err(SPAWN_ERR_TOO_MANY_MAILBOXES)
+            } else if !cap.budget.try_reserve() {
+                Err(SPAWN_ERR_TOO_MANY_CHILDREN)
+            } else {
+                let child_pid = st.next_pid;
+                st.next_pid += 1;
+                let mailbox_id = st.next_mailbox_id;
+                st.next_mailbox_id += 1;
+                st.live_children += 1;
+                st.mailboxes.insert(
+                    mailbox_id,
+                    SharedMailbox {
+                        owner_pid: child_pid,
+                        capacity: capacity as usize,
+                        queue: VecDeque::new(),
+                        data_count: 0,
+                        signal_count: 0,
+                        send_waiters: VecDeque::new(),
+                        recv_waiter: None,
+                        attached_monitors: BTreeSet::new(),
+                    },
+                );
+                let mut links = BTreeSet::new();
+                if linked {
+                    links.insert(pid);
+                    if let Some(parent) = st.procs.get_mut(&pid) {
+                        parent.links.insert(child_pid);
+                    }
+                }
+                st.procs.insert(
+                    child_pid,
+                    ProcMeta {
+                        owner_worker: if can_queue_remote {
+                            None
+                        } else {
+                            Some(self.worker_id)
+                        },
+                        owned_mailboxes: vec![mailbox_id],
+                        trap_exits_mailboxes: Vec::new(),
+                        links,
+                        outgoing_monitors: BTreeSet::new(),
+                        incoming_monitors: BTreeSet::new(),
+                        stop_waiters: Vec::new(),
+                        budget: Some(Arc::clone(&cap.budget)),
+                        wait: MetaWait::None,
+                        pending_events: VecDeque::new(),
+                    },
+                );
+                Ok((child_pid, mailbox_id))
+            }
+        };
+
+        let (child_pid, mailbox_id) = match reserved_ids {
+            Ok(ids) => ids,
+            Err(err_tag) => {
+                self.finish_unit_enum_err(
+                    pid,
+                    req.dest_reg,
+                    req.result_ty,
+                    req.next_pc,
+                    err_tag,
+                    true,
+                );
+                return;
+            }
+        };
+
+        let types = &self.image.file.types;
+        let ok_pid_ty = types.get(req.result_ty).cases[0].fields[0].ty;
+        let parent_result = {
+            let Some(proc) = self.procs.get(&pid) else {
+                return;
+            };
+            let heap = proc.heap.as_heap();
+            heap.alloc_capability(
+                Capability::Pid,
+                ok_pid_ty,
+                Rc::new(ProcessPid {
+                    mailbox_id,
+                    owner_pid: child_pid,
+                    scheduler_id: self.hub.scheduler_id,
+                }),
+            )
+            .and_then(|v| heap.make_result(types, req.result_ty, Ok(v)))
+        };
+        let parent_val = match parent_result {
+            Ok(v) => v,
+            Err(_) => {
+                self.terminate_in_hub(child_pid, ExitReason::Killed);
+                self.handle_oom(pid);
+                return;
+            }
+        };
+
+        self.finish_op_ok(pid, req.dest_reg, req.next_pc, parent_val);
+
+        if can_queue_remote {
+            let send_seed = match remote_seed {
+                Ok(s) => s,
+                Err(_) => unreachable!("can_queue_remote implies remote_seed is Ok"),
+            };
+            self.hub.push_spawn_job(SpawnJob {
+                pid: child_pid,
+                child_heap_limit,
+                kind: SpawnKind::Process {
+                    mailbox_id,
+                    seed: send_seed,
+                },
+            });
+            return;
+        }
+
+        let child_limits = Limits {
+            stack_size: self.hub.root_limits.stack_size,
+            call_depth: self.hub.root_limits.call_depth,
+            heap_size: child_heap_limit,
+        };
+        let child_heap = Heap::new_with_hash_key(child_heap_limit, self.hub.root_hash_key);
+        let child_init = match remote_seed {
+            Ok(None) => Err(ExitReason::OutOfMemory),
+            Ok(Some(seed)) => {
+                self.init_send_child_stack(seed, &child_heap, child_limits, child_pid, mailbox_id)
+            }
+            Err(local_seed) => self.init_local_child_stack(
+                local_seed,
+                &child_heap,
+                child_limits,
+                child_pid,
+                mailbox_id,
+            ),
+        };
+        match child_init {
+            Ok((stack, stack_bytes)) => {
+                self.procs.insert(
+                    child_pid,
+                    LocalProc {
+                        heap: ProcHeap::Owned(child_heap),
+                        limits: child_limits,
+                        stack,
+                        stack_bytes,
+                        state: LocalProcState::Runnable,
+                    },
+                );
+                self.ready.push_back(child_pid);
+            }
+            Err(reason) => {
+                self.terminate_in_hub(child_pid, reason);
+            }
+        }
+    }
+
+    fn op_monitor(&mut self, pid: u64, req: ProcessOpRequest) {
+        if self.bind_processes_cap(&req.args[0]).is_none() {
+            self.finish_unit_enum_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                PROC_ERR_NOT_ALIVE,
+                true,
+            );
+            return;
+        }
+        let Some(mbox) = req.args[1]
+            .as_capability()
+            .inner
+            .downcast_ref::<MailboxHandle>()
+        else {
+            self.finish_unit_enum_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                PROC_ERR_NOT_OWNER,
+                true,
+            );
+            return;
+        };
+        let mailbox_id = mbox.mailbox_id;
+        if mbox.scheduler_id != self.hub.scheduler_id || mbox.owner_pid != pid {
+            self.finish_unit_enum_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                PROC_ERR_NOT_OWNER,
+                true,
+            );
+            return;
+        }
+        let target_pid = *req.args[2]
+            .as_capability()
+            .inner
+            .downcast_ref::<u64>()
+            .unwrap_or(&u64::MAX);
+
+        let monitor_id = {
+            let mut st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !st.mailboxes.contains_key(&mailbox_id) {
+                Err(PROC_ERR_NOT_OWNER)
+            } else if st.procs.get(&pid).is_some_and(|p| {
+                p.outgoing_monitors.len() >= MO_LIMIT_PROCESS_MAX_MONITORS as usize
+            }) {
+                Err(PROC_ERR_TOO_MANY_MONITORS)
+            } else {
+                let id = st.next_monitor_id;
+                st.next_monitor_id += 1;
+                Ok(id)
+            }
+        };
+        let monitor_id = match monitor_id {
+            Ok(id) => id,
+            Err(tag) => {
+                self.finish_unit_enum_err(pid, req.dest_reg, req.result_ty, req.next_pc, tag, true);
+                return;
+            }
+        };
+
+        let ok_ty = self.image.file.types.get(req.result_ty).cases[0].fields[0].ty;
+        let res = {
+            let Some(proc) = self.procs.get(&pid) else {
+                return;
+            };
+            let heap = proc.heap.as_heap();
+            heap.alloc_capability(Capability::MonitorRef, ok_ty, Rc::new(monitor_id))
+                .and_then(|v| heap.make_result(&self.image.file.types, req.result_ty, Ok(v)))
+        };
+        let val = match res {
+            Ok(v) => v,
+            Err(_) => {
+                self.handle_oom(pid);
+                return;
+            }
+        };
+
+        let mut wakes = Vec::new();
+        {
+            let mut st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if st.procs.contains_key(&target_pid) {
+                st.monitors.insert(
+                    monitor_id,
+                    MonitorEntry {
+                        watcher_pid: pid,
+                        dest_mailbox_id: mailbox_id,
+                        target_pid,
+                    },
+                );
+                if let Some(watcher) = st.procs.get_mut(&pid) {
+                    watcher.outgoing_monitors.insert(monitor_id);
+                }
+                if let Some(target) = st.procs.get_mut(&target_pid) {
+                    target.incoming_monitors.insert(monitor_id);
+                }
+                if let Some(slot) = st.mailboxes.get_mut(&mailbox_id) {
+                    slot.attached_monitors.insert(monitor_id);
+                }
+            } else {
+                let reason = st
+                    .last_exit_reasons
+                    .get(&target_pid)
+                    .cloned()
+                    .unwrap_or(ExitReason::Killed);
+                if let Err(overflow_pid) = st.try_enqueue_signal(
+                    &mut wakes,
+                    mailbox_id,
+                    SignalKind::Down {
+                        monitor_id,
+                        target_pid,
+                        reason,
+                    },
+                ) {
+                    let mut q = VecDeque::new();
+                    st.enqueue_overflow_victim(&mut wakes, &mut q, overflow_pid);
+                    while let Some((vpid, vreason)) = q.pop_front() {
+                        st.terminate_process(&mut wakes, vpid, vreason);
+                    }
+                }
+            }
+        }
+        self.finish_op_ok(pid, req.dest_reg, req.next_pc, val);
+        self.deliver_split_wakes(wakes);
+    }
+
+    fn op_demonitor(&mut self, pid: u64, req: ProcessOpRequest) {
+        if self.bind_processes_cap(&req.args[0]).is_some()
+            && let Some(&monitor_id) = req.args[1].as_capability().inner.downcast_ref::<u64>()
+        {
+            let mut st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let allowed = st
+                .monitors
+                .get(&monitor_id)
+                .is_none_or(|e| e.watcher_pid == pid);
+            if allowed {
+                if let Some(entry) = st.monitors.remove(&monitor_id) {
+                    if let Some(w) = st.procs.get_mut(&entry.watcher_pid) {
+                        w.outgoing_monitors.remove(&monitor_id);
+                    }
+                    if let Some(t) = st.procs.get_mut(&entry.target_pid) {
+                        t.incoming_monitors.remove(&monitor_id);
+                    }
+                    if let Some(slot) = st.mailboxes.get_mut(&entry.dest_mailbox_id) {
+                        slot.attached_monitors.remove(&monitor_id);
+                    }
+                }
+                let owned = st
+                    .procs
+                    .get(&pid)
+                    .map(|p| p.owned_mailboxes.clone())
+                    .unwrap_or_default();
+                for mbox_id in owned {
+                    if let Some(slot) = st.mailboxes.get_mut(&mbox_id) {
+                        let before = slot.queue.len();
+                        slot.queue.retain(|item| {
+                            !matches!(
+                                item,
+                                MailboxEntry::Signal(SignalKind::Down { monitor_id: id, .. })
+                                    if *id == monitor_id
+                            )
+                        });
+                        let removed = before.saturating_sub(slot.queue.len());
+                        slot.signal_count = slot.signal_count.saturating_sub(removed);
+                    }
+                }
+            }
+        }
+        self.finish_op_ok(pid, req.dest_reg, req.next_pc, Value::Unit);
+    }
+
+    fn op_link(&mut self, pid: u64, req: ProcessOpRequest) {
+        if self.bind_processes_cap(&req.args[0]).is_none() {
+            self.finish_unit_enum_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                PROC_ERR_NOT_ALIVE,
+                true,
+            );
+            return;
+        }
+        let target_pid = *req.args[1]
+            .as_capability()
+            .inner
+            .downcast_ref::<u64>()
+            .unwrap_or(&u64::MAX);
+        if target_pid == pid {
+            self.finish_ok_unit(pid, req.dest_reg, req.result_ty, req.next_pc);
+            return;
+        }
+        let link_res = {
+            let mut st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !st.procs.contains_key(&target_pid) {
+                Err(PROC_ERR_NOT_ALIVE)
+            } else {
+                let already = st
+                    .procs
+                    .get(&pid)
+                    .is_some_and(|p| p.links.contains(&target_pid));
+                if !already {
+                    let caller_full = st
+                        .procs
+                        .get(&pid)
+                        .is_some_and(|p| p.links.len() >= MO_LIMIT_PROCESS_MAX_LINKS as usize);
+                    let target_full = st
+                        .procs
+                        .get(&target_pid)
+                        .is_some_and(|p| p.links.len() >= MO_LIMIT_PROCESS_MAX_LINKS as usize);
+                    if caller_full || target_full {
+                        Err(PROC_ERR_TOO_MANY_LINKS)
+                    } else {
+                        if let Some(c) = st.procs.get_mut(&pid) {
+                            c.links.insert(target_pid);
+                        }
+                        if let Some(t) = st.procs.get_mut(&target_pid) {
+                            t.links.insert(pid);
+                        }
+                        Ok(())
+                    }
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        match link_res {
+            Ok(()) => self.finish_ok_unit(pid, req.dest_reg, req.result_ty, req.next_pc),
+            Err(tag) => {
+                self.finish_unit_enum_err(pid, req.dest_reg, req.result_ty, req.next_pc, tag, true);
+            }
+        }
+    }
+
+    fn op_unlink(&mut self, pid: u64, req: ProcessOpRequest) {
+        if self.bind_processes_cap(&req.args[0]).is_some()
+            && let Some(&target_pid) = req.args[1].as_capability().inner.downcast_ref::<u64>()
+        {
+            let mut st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(c) = st.procs.get_mut(&pid) {
+                c.links.remove(&target_pid);
+            }
+            if let Some(t) = st.procs.get_mut(&target_pid) {
+                t.links.remove(&pid);
+            }
+        }
+        self.finish_op_ok(pid, req.dest_reg, req.next_pc, Value::Unit);
+    }
+
+    fn op_stop(&mut self, pid: u64, req: ProcessOpRequest) {
+        let timeout_us = req.args[2].as_duration();
+        if timeout_us < 0 {
+            self.finish_unit_enum_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                PROC_ERR_INVALID_TIMEOUT,
+                true,
+            );
+            return;
+        }
+        let Some(cap) = self.bind_processes_cap(&req.args[0]) else {
+            self.finish_unit_enum_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                PROC_ERR_NOT_ALIVE,
+                true,
+            );
+            return;
+        };
+        let target_pid = *req.args[1]
+            .as_capability()
+            .inner
+            .downcast_ref::<u64>()
+            .unwrap_or(&u64::MAX);
+        if target_pid == 0 {
+            self.finish_unit_enum_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                PROC_ERR_NOT_OWNER,
+                true,
+            );
+            return;
+        }
+
+        enum StopAction {
+            Err(u32),
+            KillSelf,
+            KillNow,
+            GracefulWait { timer_id: u64, deadline: u64 },
+            OverflowDone,
+        }
+
+        let mut wakes = Vec::new();
+        let action = {
+            let mut st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(target) = st.procs.get(&target_pid) else {
+                drop(st);
+                self.finish_unit_enum_err(
+                    pid,
+                    req.dest_reg,
+                    req.result_ty,
+                    req.next_pc,
+                    PROC_ERR_NOT_ALIVE,
+                    true,
+                );
+                return;
+            };
+            let allowed = target.budget.as_ref().is_some_and(|tb| cap.budget.owns(tb));
+            if !allowed {
+                StopAction::Err(PROC_ERR_NOT_OWNER)
+            } else if target_pid == pid {
+                StopAction::KillSelf
+            } else {
+                let trap_mbox = target
+                    .active_trap_mailbox()
+                    .filter(|id| st.mailboxes.contains_key(id));
+                if let Some(mbox_id) = trap_mbox
+                    && timeout_us > 0
+                {
+                    if let Err(overflow_pid) = st.try_enqueue_signal(
+                        &mut wakes,
+                        mbox_id,
+                        SignalKind::Exit {
+                            from_pid: pid,
+                            reason: ExitReason::stopped("shutdown"),
+                        },
+                    ) {
+                        let mut q = VecDeque::new();
+                        st.enqueue_overflow_victim(&mut wakes, &mut q, overflow_pid);
+                        while let Some((vpid, vreason)) = q.pop_front() {
+                            st.terminate_process(&mut wakes, vpid, vreason);
+                        }
+                        StopAction::OverflowDone
+                    } else {
+                        let timer_id = st.next_timer_id;
+                        st.next_timer_id += 1;
+                        st.total_timers += 1;
+                        let deadline = self.hub.now_us().saturating_add(timeout_us as u64);
+                        if let Some(t) = st.procs.get_mut(&target_pid) {
+                            t.stop_waiters.push(StopWaiter {
+                                caller_pid: pid,
+                                dest_reg: req.dest_reg,
+                                result_ty: req.result_ty,
+                                next_pc: req.next_pc,
+                                timer_id,
+                            });
+                        }
+                        if let Some(c) = st.procs.get_mut(&pid) {
+                            c.wait = MetaWait::Stopping {
+                                target_pid,
+                                timer_id,
+                            };
+                        }
+                        StopAction::GracefulWait { timer_id, deadline }
+                    }
+                } else {
+                    StopAction::KillNow
+                }
+            }
+        };
+
+        match action {
+            StopAction::Err(tag) => {
+                self.finish_unit_enum_err(pid, req.dest_reg, req.result_ty, req.next_pc, tag, true);
+            }
+            StopAction::KillSelf => {
+                self.terminate_in_hub(pid, ExitReason::Killed);
+            }
+            StopAction::KillNow => {
+                self.finish_ok_unit(pid, req.dest_reg, req.result_ty, req.next_pc);
+                self.terminate_in_hub(target_pid, ExitReason::Killed);
+            }
+            StopAction::OverflowDone => {
+                self.finish_ok_unit(pid, req.dest_reg, req.result_ty, req.next_pc);
+                self.deliver_split_wakes(wakes);
+            }
+            StopAction::GracefulWait { timer_id, deadline } => {
+                self.timers.insert(
+                    (deadline, timer_id),
+                    LocalTimerEvent::StopEscalation { target_pid },
+                );
+                self.timer_deadlines.insert(timer_id, deadline);
+                if let Some(proc) = self.procs.get_mut(&pid) {
+                    proc.state = LocalProcState::Waiting(LocalWait::Stopping { timer_id });
+                }
+                self.deliver_split_wakes(wakes);
+            }
+        }
+    }
+
+    fn op_pid_alive(&mut self, pid: u64, req: ProcessOpRequest) {
+        let alive = req.args[0]
+            .as_capability()
+            .inner
+            .downcast_ref::<ProcessPid>()
+            .is_some_and(|p| {
+                if p.scheduler_id != self.hub.scheduler_id {
+                    return false;
+                }
+                let st = self
+                    .hub
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                st.mailboxes.contains_key(&p.mailbox_id) && st.procs.contains_key(&p.owner_pid)
+            });
+        self.finish_op_ok(pid, req.dest_reg, req.next_pc, Value::Bool(alive));
+    }
+
+    fn op_pid_id(&mut self, pid: u64, req: ProcessOpRequest) {
+        let owner_pid = req.args[0]
+            .as_capability()
+            .inner
+            .downcast_ref::<ProcessPid>()
+            .map_or(0, |p| p.owner_pid);
+        let val = {
+            let Some(proc) = self.procs.get(&pid) else {
+                return;
+            };
+            proc.heap.as_heap().alloc_capability(
+                Capability::ProcessId,
+                req.result_ty,
+                Rc::new(owner_pid),
+            )
+        };
+        self.finish_op_result(pid, req.dest_reg, req.next_pc, val);
+    }
+
+    fn op_pid_send(&mut self, pid: u64, req: ProcessOpRequest) {
+        let Some(&target) = req.args[0]
+            .as_capability()
+            .inner
+            .downcast_ref::<ProcessPid>()
+        else {
+            self.finish_unit_enum_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                SEND_ERR_DEAD,
+                true,
+            );
+            return;
+        };
+        if target.scheduler_id != self.hub.scheduler_id {
+            self.finish_unit_enum_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                SEND_ERR_DEAD,
+                true,
+            );
+            return;
+        }
+        let bytes = match encode_message(
+            &self.image.file.types,
+            req.arg_types[1],
+            &req.args[1],
+            MO_LIMIT_PROCESS_MAX_MSG_BYTES as usize,
+        ) {
+            Ok(b) => b,
+            Err(SavedError::TooLarge | SavedError::Depth | SavedError::Nodes) => {
+                self.finish_unit_enum_err(
+                    pid,
+                    req.dest_reg,
+                    req.result_ty,
+                    req.next_pc,
+                    SEND_ERR_TOO_LARGE,
+                    true,
+                );
+                return;
+            }
+            Err(_) => {
+                self.fail_bug(pid, "failed to encode process message");
+                return;
+            }
+        };
+        let mut wakes = Vec::new();
+        let send_res = {
+            let mut st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match st.mailboxes.get(&target.mailbox_id) {
+                None => Err(SEND_ERR_DEAD),
+                Some(m) if m.data_count >= m.capacity => Err(SEND_ERR_FULL),
+                Some(_) => {
+                    st.enqueue_data(&mut wakes, target.mailbox_id, pid, bytes);
+                    Ok(())
+                }
+            }
+        };
+        match send_res {
+            Ok(()) => {
+                self.finish_ok_unit(pid, req.dest_reg, req.result_ty, req.next_pc);
+                self.deliver_split_wakes(wakes);
+            }
+            Err(tag) => {
+                self.finish_unit_enum_err(pid, req.dest_reg, req.result_ty, req.next_pc, tag, true);
+            }
+        }
+    }
+
+    fn op_pid_send_wait(&mut self, pid: u64, req: ProcessOpRequest) {
+        let timeout_us = req.args[2].as_duration();
+        if timeout_us < 0 {
+            self.fail_bug(pid, "negative timeout duration");
+            return;
+        }
+        let Some(&target) = req.args[0]
+            .as_capability()
+            .inner
+            .downcast_ref::<ProcessPid>()
+        else {
+            self.finish_unit_enum_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                SEND_ERR_DEAD,
+                true,
+            );
+            return;
+        };
+        if target.scheduler_id != self.hub.scheduler_id {
+            self.finish_unit_enum_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                SEND_ERR_DEAD,
+                true,
+            );
+            return;
+        }
+        let bytes = match encode_message(
+            &self.image.file.types,
+            req.arg_types[1],
+            &req.args[1],
+            MO_LIMIT_PROCESS_MAX_MSG_BYTES as usize,
+        ) {
+            Ok(b) => b,
+            Err(SavedError::TooLarge | SavedError::Depth | SavedError::Nodes) => {
+                self.finish_unit_enum_err(
+                    pid,
+                    req.dest_reg,
+                    req.result_ty,
+                    req.next_pc,
+                    SEND_ERR_TOO_LARGE,
+                    true,
+                );
+                return;
+            }
+            Err(_) => {
+                self.fail_bug(pid, "failed to encode process message");
+                return;
+            }
+        };
+
+        enum SendWaitRes {
+            Sent,
+            Err(u32),
+            Parked {
+                waiter_id: u64,
+                timer_id: u64,
+                deadline: u64,
+            },
+        }
+
+        let mut wakes = Vec::new();
+        let res = {
+            let mut st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match st.mailboxes.get(&target.mailbox_id) {
+                None => SendWaitRes::Err(SEND_ERR_DEAD),
+                Some(m) if m.data_count < m.capacity && m.send_waiters.is_empty() => {
+                    st.enqueue_data(&mut wakes, target.mailbox_id, pid, bytes);
+                    SendWaitRes::Sent
+                }
+                Some(_) if timeout_us == 0 => SendWaitRes::Err(SEND_ERR_FULL),
+                Some(_) => {
+                    let waiter_id = st.next_waiter_id;
+                    st.next_waiter_id += 1;
+                    let timer_id = st.next_timer_id;
+                    st.next_timer_id += 1;
+                    st.total_timers += 1;
+                    let deadline = self.hub.now_us().saturating_add(timeout_us as u64);
+                    if let Some(slot) = st.mailboxes.get_mut(&target.mailbox_id) {
+                        slot.send_waiters.push_back(SendWaiter {
+                            waiter_id,
+                            sender_pid: pid,
+                            bytes,
+                            dest_reg: req.dest_reg,
+                            result_ty: req.result_ty,
+                            next_pc: req.next_pc,
+                            timer_id,
+                        });
+                    }
+                    if let Some(sender) = st.procs.get_mut(&pid) {
+                        sender.wait = MetaWait::SendWait {
+                            mailbox_id: target.mailbox_id,
+                            waiter_id,
+                            timer_id,
+                        };
+                    }
+                    SendWaitRes::Parked {
+                        waiter_id,
+                        timer_id,
+                        deadline,
+                    }
+                }
+            }
+        };
+
+        match res {
+            SendWaitRes::Sent => {
+                self.finish_ok_unit(pid, req.dest_reg, req.result_ty, req.next_pc);
+                self.deliver_split_wakes(wakes);
+            }
+            SendWaitRes::Err(tag) => {
+                self.finish_unit_enum_err(pid, req.dest_reg, req.result_ty, req.next_pc, tag, true);
+            }
+            SendWaitRes::Parked {
+                waiter_id,
+                timer_id,
+                deadline,
+            } => {
+                self.timers.insert(
+                    (deadline, timer_id),
+                    LocalTimerEvent::SendWaitTimeout {
+                        pid,
+                        mailbox_id: target.mailbox_id,
+                        waiter_id,
+                        dest_reg: req.dest_reg,
+                        result_ty: req.result_ty,
+                        next_pc: req.next_pc,
+                    },
+                );
+                self.timer_deadlines.insert(timer_id, deadline);
+                if let Some(proc) = self.procs.get_mut(&pid) {
+                    proc.state = LocalProcState::Waiting(LocalWait::SendWait {
+                        waiter_id,
+                        timer_id,
+                    });
+                }
+            }
+        }
+    }
+
+    fn op_mailbox_receive(&mut self, pid: u64, req: ProcessOpRequest, want_signals: bool) {
+        let timeout_us = req.args[1].as_duration();
+        if timeout_us < 0 {
+            self.fail_bug(pid, "negative timeout duration");
+            return;
+        }
+        let Some(mbox) = req.args[0]
+            .as_capability()
+            .inner
+            .downcast_ref::<MailboxHandle>()
+        else {
+            self.finish_unit_enum_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                RECV_ERR_CLOSED,
+                true,
+            );
+            return;
+        };
+        let mailbox_id = mbox.mailbox_id;
+        if mbox.scheduler_id != self.hub.scheduler_id || mbox.owner_pid != pid {
+            self.finish_unit_enum_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                RECV_ERR_CLOSED,
+                true,
+            );
+            return;
+        }
+
+        enum RecvAttempt {
+            Closed,
+            TimedOut,
+            Got(MailboxEntry),
+            Parked { timer_id: u64, deadline: u64 },
+        }
+
+        let mut wakes = Vec::new();
+        let attempt = {
+            let mut st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !st.mailboxes.contains_key(&mailbox_id) {
+                RecvAttempt::Closed
+            } else if let Some(entry) =
+                pop_shared_entry(&mut st.mailboxes, mailbox_id, want_signals)
+            {
+                if matches!(entry, MailboxEntry::Data { .. }) {
+                    st.drain_send_waiters(&mut wakes, mailbox_id);
+                }
+                RecvAttempt::Got(entry)
+            } else if timeout_us == 0 {
+                RecvAttempt::TimedOut
+            } else {
+                let timer_id = st.next_timer_id;
+                st.next_timer_id += 1;
+                st.total_timers += 1;
+                let deadline = self.hub.now_us().saturating_add(timeout_us as u64);
+                if let Some(slot) = st.mailboxes.get_mut(&mailbox_id) {
+                    slot.recv_waiter = Some(RecvWaiter {
+                        want_signals,
+                        dest_reg: req.dest_reg,
+                        result_ty: req.result_ty,
+                        next_pc: req.next_pc,
+                        timer_id,
+                    });
+                }
+                if let Some(owner) = st.procs.get_mut(&pid) {
+                    owner.wait = MetaWait::Receive {
+                        mailbox_id,
+                        timer_id,
+                    };
+                }
+                RecvAttempt::Parked { timer_id, deadline }
+            }
+        };
+
+        match attempt {
+            RecvAttempt::Closed => {
+                self.finish_unit_enum_err(
+                    pid,
+                    req.dest_reg,
+                    req.result_ty,
+                    req.next_pc,
+                    RECV_ERR_CLOSED,
+                    true,
+                );
+            }
+            RecvAttempt::TimedOut => {
+                self.finish_unit_enum_err(
+                    pid,
+                    req.dest_reg,
+                    req.result_ty,
+                    req.next_pc,
+                    RECV_ERR_TIMED_OUT,
+                    true,
+                );
+            }
+            RecvAttempt::Got(entry) => {
+                self.deliver_split_wakes(wakes);
+                self.decode_and_complete_receive(
+                    pid,
+                    want_signals,
+                    req.dest_reg,
+                    req.result_ty,
+                    req.next_pc,
+                    entry,
+                    true,
+                );
+            }
+            RecvAttempt::Parked { timer_id, deadline } => {
+                self.timers.insert(
+                    (deadline, timer_id),
+                    LocalTimerEvent::ReceiveTimeout {
+                        pid,
+                        mailbox_id,
+                        dest_reg: req.dest_reg,
+                        result_ty: req.result_ty,
+                        next_pc: req.next_pc,
+                    },
+                );
+                self.timer_deadlines.insert(timer_id, deadline);
+                if let Some(proc) = self.procs.get_mut(&pid) {
+                    proc.state = LocalProcState::Waiting(LocalWait::Receive { timer_id });
+                }
+            }
+        }
+    }
+
+    fn complete_pending_receive(
+        &mut self,
+        pid: u64,
+        mailbox_id: u64,
+        want_signals: bool,
+        dest_reg: u32,
+        result_ty: u32,
+        next_pc: u32,
+    ) -> bool {
+        let mut wakes = Vec::new();
+        let popped = {
+            let mut st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let entry = pop_shared_entry(&mut st.mailboxes, mailbox_id, want_signals);
+            if matches!(entry, Some(MailboxEntry::Data { .. })) {
+                st.drain_send_waiters(&mut wakes, mailbox_id);
+            }
+            (entry, st.mailboxes.contains_key(&mailbox_id))
+        };
+        self.deliver_split_wakes(wakes);
+        let (entry, still_open) = popped;
+        let Some(entry) = entry else {
+            let tag = if still_open {
+                RECV_ERR_TIMED_OUT
+            } else {
+                RECV_ERR_CLOSED
+            };
+            self.finish_unit_enum_err(pid, dest_reg, result_ty, next_pc, tag, false);
+            return self.procs.contains_key(&pid);
+        };
+        self.decode_and_complete_receive(
+            pid,
+            want_signals,
+            dest_reg,
+            result_ty,
+            next_pc,
+            entry,
+            false,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "completing receive threads process id, receive mode, destination register/type/pc, entry, and ready-push flag"
+    )]
+    fn decode_and_complete_receive(
+        &mut self,
+        pid: u64,
+        want_signals: bool,
+        dest_reg: u32,
+        result_ty: u32,
+        next_pc: u32,
+        entry: MailboxEntry,
+        push_ready: bool,
+    ) -> bool {
+        let types = &self.image.file.types;
+        let built = {
+            let Some(proc) = self.procs.get(&pid) else {
+                return false;
+            };
+            decode_received_entry(proc.heap.as_heap(), types, result_ty, want_signals, entry)
+        };
+        match built {
+            Ok(val) => {
+                if let Some(proc) = self.procs.get_mut(&pid) {
+                    complete_host_op_local(&self.image.file, proc, dest_reg, next_pc, val);
+                    if push_ready {
+                        self.ready.push_back(pid);
+                    }
+                }
+                true
+            }
+            Err(SavedError::Memory) => {
+                self.handle_oom(pid);
+                false
+            }
+            Err(_) => {
+                self.fail_bug(pid, "failed to decode process message");
+                false
+            }
+        }
+    }
+
+    fn op_mailbox_trap_exits(&mut self, pid: u64, req: ProcessOpRequest) {
+        let Some(mbox) = req.args[0]
+            .as_capability()
+            .inner
+            .downcast_ref::<MailboxHandle>()
+        else {
+            self.finish_unit_enum_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                PROC_ERR_NOT_OWNER,
+                true,
+            );
+            return;
+        };
+        let mailbox_id = mbox.mailbox_id;
+        if mbox.scheduler_id != self.hub.scheduler_id || mbox.owner_pid != pid {
+            self.finish_unit_enum_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                PROC_ERR_NOT_OWNER,
+                true,
+            );
+            return;
+        }
+        let enabled = req.args[1].as_bool();
+        let ok = {
+            let mut st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !st.mailboxes.contains_key(&mailbox_id) {
+                false
+            } else {
+                if let Some(meta) = st.procs.get_mut(&pid) {
+                    meta.trap_exits_mailboxes.retain(|&id| id != mailbox_id);
+                    if enabled {
+                        meta.trap_exits_mailboxes.push(mailbox_id);
+                    }
+                }
+                true
+            }
+        };
+        if ok {
+            self.finish_ok_unit(pid, req.dest_reg, req.result_ty, req.next_pc);
+        } else {
+            self.finish_unit_enum_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                PROC_ERR_NOT_OWNER,
+                true,
+            );
+        }
+    }
+
+    fn op_mailbox_len(&mut self, pid: u64, req: ProcessOpRequest) {
+        let len = req.args[0]
+            .as_capability()
+            .inner
+            .downcast_ref::<MailboxHandle>()
+            .filter(|m| m.scheduler_id == self.hub.scheduler_id && m.owner_pid == pid)
+            .map_or(0, |m| {
+                let st = self
+                    .hub
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                st.mailboxes
+                    .get(&m.mailbox_id)
+                    .map_or(0, |slot| slot.data_count as i64)
+            });
+        self.finish_op_ok(pid, req.dest_reg, req.next_pc, Value::Int(len));
+    }
+
+    fn op_mailbox_close(&mut self, pid: u64, req: ProcessOpRequest) {
+        if let Some(mbox) = req.args[0]
+            .as_capability()
+            .inner
+            .downcast_ref::<MailboxHandle>()
+            && mbox.scheduler_id == self.hub.scheduler_id
+            && mbox.owner_pid == pid
+        {
+            let mut wakes = Vec::new();
+            {
+                let mut st = self
+                    .hub
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                st.close_mailbox(&mut wakes, mbox.mailbox_id);
+            }
+            self.deliver_split_wakes(wakes);
+        }
+        self.finish_op_ok(pid, req.dest_reg, req.next_pc, Value::Unit);
+    }
+
+    fn op_http_accept_spawn(&mut self, pid: u64, req: ProcessOpRequest) {
+        let timeout_us = req.args[2].as_duration();
+        if timeout_us < 0 {
+            self.handle_host_error(
+                pid,
+                HostError::Bug {
+                    reason: "negative timeout duration",
+                    detail: None,
+                },
+            );
+            return;
+        }
+        let Some(cap) = self.bind_processes_cap(&req.args[1]) else {
+            self.finish_http_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                &HttpServerErr::ConnectionClosed,
+            );
+            return;
+        };
+        if is_fake_listener(&req.args[0]) {
+            self.finish_http_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                &HttpServerErr::ConnectionClosed,
+            );
+            return;
+        }
+        let child_heap_limit = self.hub.root_limits.heap_size;
+        let seed_res = {
+            let Some(proc) = self.procs.get(&pid) else {
+                return;
+            };
+            WorkerClosureSeed::snapshot(
+                proc.heap.as_heap(),
+                &self.image.file,
+                self.host,
+                &req.args[3],
+                child_heap_limit,
+            )
+        };
+        let seed_opt = match seed_res {
+            Ok(s) => Some(s),
+            Err(SpawnSeedError::ChildOutOfMemory) => None,
+            Err(SpawnSeedError::OutOfMemory) => {
+                self.handle_oom(pid);
+                return;
+            }
+            Err(_) => {
+                self.finish_http_err(
+                    pid,
+                    req.dest_reg,
+                    req.result_ty,
+                    req.next_pc,
+                    &HttpServerErr::ProtocolError(
+                        "handler closure cannot cross process boundary".to_string(),
+                    ),
+                );
+                return;
+            }
+        };
+
+        let at_cap = {
+            let st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            st.live_children >= MO_LIMIT_PROCESS_MAX_CHILDREN as usize || !cap.budget.can_reserve()
+        };
+        if at_cap {
+            if timeout_us > 0 {
+                let backoff_us = (timeout_us as u64).min(5_000);
+                let deadline = self.hub.now_us().saturating_add(backoff_us);
+                let timer_id = self.schedule_timer(
+                    deadline,
+                    LocalTimerEvent::HttpCapacityBackoff {
+                        pid,
+                        dest_reg: req.dest_reg,
+                        result_ty: req.result_ty,
+                        next_pc: req.next_pc,
+                    },
+                );
+                if let Some(proc) = self.procs.get_mut(&pid) {
+                    proc.state = LocalProcState::Waiting(LocalWait::HttpBackoff { timer_id });
+                }
+                return;
+            }
+            self.finish_http_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                &HttpServerErr::TooManyConnections,
+            );
+            return;
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let Some(work) = prepare_real_accept(
+            &req.args[0],
+            Duration::from_micros(timeout_us as u64),
+            Arc::clone(&cancel),
+        ) else {
+            self.finish_http_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                &HttpServerErr::ConnectionClosed,
+            );
+            return;
+        };
+        let io_id = {
+            let mut st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let id = st.next_io_id;
+            st.next_io_id += 1;
+            id
+        };
+        if let Some(proc) = self.procs.get_mut(&pid) {
+            proc.state = LocalProcState::Waiting(LocalWait::HttpAccept {
+                io_id,
+                cancel,
+                budget: Arc::clone(&cap.budget),
+                seed: seed_opt,
+                child_heap_limit,
+                dest_reg: req.dest_reg,
+                result_ty: req.result_ty,
+                next_pc: req.next_pc,
+            });
+        }
+        self.hub
+            .submit_io(self.worker_id, pid, io_id, BlockingIoWork::from_http(work));
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "completing an HTTP accept forwards budget, seed, destination register/type/pc, and IO result"
+    )]
+    fn finish_real_http_accept(
+        &mut self,
+        pid: u64,
+        budget: Arc<ChildBudget>,
+        seed_opt: Option<WorkerClosureSeed>,
+        child_heap_limit: usize,
+        dest_reg: u32,
+        result_ty: u32,
+        next_pc: u32,
+        done: BlockingIoDone,
+    ) {
+        let accepted = match done.into_http_accept() {
+            Ok(Ok(acc)) => acc,
+            Ok(Err(err)) => {
+                self.finish_http_err(pid, dest_reg, result_ty, next_pc, &err);
+                return;
+            }
+            Err(err) => {
+                self.handle_host_error(pid, err);
+                return;
+            }
+        };
+
+        let remote_seed = match seed_opt {
+            None => Ok(None),
+            Some(seed) => match seed.try_into_send() {
+                Ok(s) => Ok(Some(s)),
+                Err(local) => Err(local),
+            },
+        };
+        let can_queue_remote = remote_seed.is_ok()
+            && self.hub.pending_spawns.load(Ordering::Acquire)
+                < MO_LIMIT_SCHEDULER_SPAWN_QUEUE as usize;
+
+        let child_pid = {
+            let mut st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if st.live_children >= MO_LIMIT_PROCESS_MAX_CHILDREN as usize || !budget.try_reserve() {
+                None
+            } else {
+                let cpid = st.next_pid;
+                st.next_pid += 1;
+                st.live_children += 1;
+                st.procs.insert(
+                    cpid,
+                    ProcMeta {
+                        owner_worker: if can_queue_remote {
+                            None
+                        } else {
+                            Some(self.worker_id)
+                        },
+                        owned_mailboxes: Vec::new(),
+                        trap_exits_mailboxes: Vec::new(),
+                        links: BTreeSet::new(),
+                        outgoing_monitors: BTreeSet::new(),
+                        incoming_monitors: BTreeSet::new(),
+                        stop_waiters: Vec::new(),
+                        budget: Some(Arc::clone(&budget)),
+                        wait: MetaWait::None,
+                        pending_events: VecDeque::new(),
+                    },
+                );
+                Some(cpid)
+            }
+        };
+        let Some(child_pid) = child_pid else {
+            self.finish_http_err(
+                pid,
+                dest_reg,
+                result_ty,
+                next_pc,
+                &HttpServerErr::TooManyConnections,
+            );
+            return;
+        };
+
+        let types = &self.image.file.types;
+        let ok_pid_ty = types.get(result_ty).cases[0].fields[0].ty;
+        let parent_res = {
+            let Some(proc) = self.procs.get(&pid) else {
+                return;
+            };
+            let heap = proc.heap.as_heap();
+            heap.alloc_capability(Capability::ProcessId, ok_pid_ty, Rc::new(child_pid))
+                .and_then(|v| heap.make_result(types, result_ty, Ok(v)))
+        };
+        let parent_val = match parent_res {
+            Ok(v) => v,
+            Err(_) => {
+                self.terminate_in_hub(child_pid, ExitReason::Killed);
+                self.handle_oom(pid);
+                return;
+            }
+        };
+        self.finish_op_ok(pid, dest_reg, next_pc, parent_val);
+
+        if can_queue_remote {
+            let send_seed = match remote_seed {
+                Ok(s) => s,
+                Err(_) => unreachable!("can_queue_remote implies remote_seed is Ok"),
+            };
+            self.hub.push_spawn_job(SpawnJob {
+                pid: child_pid,
+                child_heap_limit,
+                kind: SpawnKind::HttpExchange {
+                    accepted,
+                    seed: send_seed,
+                },
+            });
+            return;
+        }
+
+        let child_limits = Limits {
+            stack_size: self.hub.root_limits.stack_size,
+            call_depth: self.hub.root_limits.call_depth,
+            heap_size: child_heap_limit,
+        };
+        let child_heap = Heap::new_with_hash_key(child_heap_limit, self.hub.root_hash_key);
+        let init = match remote_seed {
+            Ok(None) => Err(ExitReason::OutOfMemory),
+            Ok(Some(seed)) => {
+                self.init_send_http_child_stack(seed, &child_heap, child_limits, accepted)
+            }
+            Err(local_seed) => {
+                self.init_local_http_child_stack(local_seed, &child_heap, child_limits, accepted)
+            }
+        };
+        match init {
+            Ok((stack, stack_bytes)) => {
+                self.procs.insert(
+                    child_pid,
+                    LocalProc {
+                        heap: ProcHeap::Owned(child_heap),
+                        limits: child_limits,
+                        stack,
+                        stack_bytes,
+                        state: LocalProcState::Runnable,
+                    },
+                );
+                self.ready.push_back(child_pid);
+            }
+            Err(reason) => self.terminate_in_hub(child_pid, reason),
+        }
+    }
+
+    fn deliver_split_wakes(&mut self, wakes: Vec<(usize, WorkerEvent)>) {
+        let mut local = Vec::new();
+        let mut remote = Vec::new();
+        for (w, ev) in wakes {
+            if w == self.worker_id {
+                local.push(ev);
+            } else {
+                remote.push((w, ev));
+            }
+        }
+        self.hub.deliver_wakes(remote);
+        for ev in local {
+            self.apply_worker_event(ev);
+        }
+    }
+
+    fn finish_op_ok(&mut self, pid: u64, dest_reg: u32, next_pc: u32, val: Value) {
+        if let Some(proc) = self.procs.get_mut(&pid) {
+            complete_host_op_local(&self.image.file, proc, dest_reg, next_pc, val);
+            self.ready.push_back(pid);
+        }
+    }
+
+    fn finish_op_result(
+        &mut self,
+        pid: u64,
+        dest_reg: u32,
+        next_pc: u32,
+        res: Result<Value, HeapError>,
+    ) {
+        match res {
+            Ok(val) => self.finish_op_ok(pid, dest_reg, next_pc, val),
+            Err(_) => self.handle_oom(pid),
+        }
+    }
+
+    fn finish_ok_unit(&mut self, pid: u64, dest_reg: u32, result_ty: u32, next_pc: u32) {
+        let res = {
+            let Some(proc) = self.procs.get(&pid) else {
+                return;
+            };
+            proc.heap
+                .as_heap()
+                .make_result(&self.image.file.types, result_ty, Ok(Value::Unit))
+        };
+        self.finish_op_result(pid, dest_reg, next_pc, res);
+    }
+
+    fn finish_unit_enum_err(
+        &mut self,
+        pid: u64,
+        dest_reg: u32,
+        result_ty: u32,
+        next_pc: u32,
+        tag: u32,
+        push_ready: bool,
+    ) {
+        let types = &self.image.file.types;
+        let err_ty = types.get(result_ty).cases[1].fields[0].ty;
+        let res = {
+            let Some(proc) = self.procs.get(&pid) else {
+                return;
+            };
+            let heap = proc.heap.as_heap();
+            heap.make_case(types, err_ty, tag, Vec::new())
+                .and_then(|e| heap.make_result(types, result_ty, Err(e)))
+        };
+        match res {
+            Ok(val) => {
+                if let Some(proc) = self.procs.get_mut(&pid) {
+                    complete_host_op_local(&self.image.file, proc, dest_reg, next_pc, val);
+                    if push_ready {
+                        self.ready.push_back(pid);
+                    }
+                }
+            }
+            Err(_) => self.handle_oom(pid),
+        }
+    }
+
+    fn finish_http_err(
+        &mut self,
+        pid: u64,
+        dest_reg: u32,
+        result_ty: u32,
+        next_pc: u32,
+        err: &HttpServerErr,
+    ) {
+        let val = {
+            let Some(proc) = self.procs.get(&pid) else {
+                return;
+            };
+            make_http_err(proc.heap.as_heap(), &self.image.file.types, result_ty, err)
+        };
+        match val {
+            Ok(v) => self.finish_op_ok(pid, dest_reg, next_pc, v),
+            Err(e) => self.handle_host_error(pid, e),
+        }
+    }
+
+    fn handle_oom(&mut self, pid: u64) {
+        if pid == 0 {
+            let defect = self.build_proc_defect(
+                0,
+                "running out of memory".to_string(),
+                Some("--max-heap"),
+                self.hub.root_limits.heap_size,
+                None,
+            );
+            self.root_outcome = Some(ControlledOutcome::Stopped(defect));
+        } else {
+            self.terminate_in_hub(pid, ExitReason::OutOfMemory);
+        }
+    }
+
+    fn fail_bug(&mut self, pid: u64, reason: &str) {
+        if pid == 0 {
+            let defect = self.build_proc_defect(0, reason.to_string(), None, 0, None);
+            self.root_outcome = Some(ControlledOutcome::Stopped(defect));
+        } else {
+            self.terminate_in_hub(pid, ExitReason::stopped(reason));
+        }
+    }
+
+    fn handle_host_error(&mut self, pid: u64, err: HostError) {
+        if pid == 0 {
+            let defect = match err {
+                HostError::OutOfMemory {
+                    value_bytes_limit: false,
+                } => self.build_proc_defect(
+                    0,
+                    "running out of memory".to_string(),
+                    Some("--max-heap"),
+                    self.hub.root_limits.heap_size,
+                    None,
+                ),
+                HostError::OutOfMemory {
+                    value_bytes_limit: true,
+                } => self.build_proc_defect(
+                    0,
+                    "running out of memory: MO_LIMIT_VALUE_BYTES".to_string(),
+                    None,
+                    0,
+                    None,
+                ),
+                HostError::Bug { reason, detail } => {
+                    self.build_proc_defect(0, reason.to_string(), None, 0, detail)
+                }
+                HostError::Internal { reason } => {
+                    self.build_proc_defect(0, reason.to_string(), None, 0, None)
+                }
+                HostError::UnimplementedCapability(cap) => self.build_proc_defect(
+                    0,
+                    format!("unimplemented capability: {}", cap.name()),
+                    None,
+                    0,
+                    None,
+                ),
+            };
+            self.root_outcome = Some(ControlledOutcome::Stopped(defect));
+        } else {
+            let reason = match err {
+                HostError::OutOfMemory { .. } => ExitReason::OutOfMemory,
+                HostError::Bug { reason, .. } | HostError::Internal { reason } => {
+                    ExitReason::stopped(reason)
+                }
+                HostError::UnimplementedCapability(cap) => {
+                    ExitReason::stopped(format!("unimplemented capability: {}", cap.name()))
+                }
+            };
+            self.terminate_in_hub(pid, reason);
+        }
+    }
+
+    fn build_proc_defect(
+        &self,
+        pid: u64,
+        reason: String,
+        limit_name: Option<&'static str>,
+        limit: usize,
+        detail: Option<String>,
+    ) -> Defect {
+        let Some(proc) = self.procs.get(&pid) else {
+            return Defect {
+                reason,
+                limit_name,
+                limit,
+                detail,
+                frames: Vec::new(),
+                variables: Vec::new(),
+                variables_unavailable: false,
+            };
+        };
+        build_defect_from_stack(
+            &self.image.file,
+            &proc.stack,
+            reason,
+            limit_name,
+            limit,
+            detail,
+        )
+    }
+
+    fn shutdown_local_procs(&mut self) {
+        let procs = std::mem::take(&mut self.procs);
+        for (_, mut proc) in procs {
+            self.cancel_local_wait(&mut proc.state);
+            drop(proc);
+        }
+        self.drain_dropped_mailboxes();
+    }
+}
+
+fn pop_shared_entry(
+    mailboxes: &mut HashMap<u64, SharedMailbox>,
+    mailbox_id: u64,
+    want_signals: bool,
+) -> Option<MailboxEntry> {
+    let slot = mailboxes.get_mut(&mailbox_id)?;
+    if want_signals {
+        let entry = slot.queue.pop_front()?;
+        match entry {
+            MailboxEntry::Data { .. } => {
+                slot.data_count = slot.data_count.saturating_sub(1);
+            }
+            MailboxEntry::Signal(_) => {
+                slot.signal_count = slot.signal_count.saturating_sub(1);
+            }
+        }
+        return Some(entry);
+    }
+    let pos = slot
+        .queue
+        .iter()
+        .position(|item| matches!(item, MailboxEntry::Data { .. }))?;
+    let entry = slot.queue.remove(pos)?;
+    slot.data_count = slot.data_count.saturating_sub(1);
+    Some(entry)
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "process completing a host operation always has an active call frame"
+)]
+fn complete_host_op_local(
+    file: &BytecodeFile,
+    proc: &mut LocalProc<'_>,
+    dest_reg: u32,
+    next_pc: u32,
+    val: Value,
+) {
+    let (fn_idx, base) = {
+        let f = proc.stack.frames.last().expect("active call frame");
+        (f.function, f.base)
+    };
+    let fn_def = &file.functions[fn_idx as usize];
+    let r = dest_reg as usize;
+    let is_ref = file.types.is_reference(fn_def.register_types[r]);
+    let idx = base + r;
+    proc.stack.regs[idx] = val;
+    proc.stack.states[idx] = if is_ref {
+        RegState::Owned
+    } else {
+        RegState::Value
+    };
+    proc.stack.frames.last_mut().expect("active call frame").pc = next_pc;
+}
+
+pub(super) fn run_from_single_core<'a, 'k, 'f>(
+    sched: &mut Scheduler<'a, 'k, 'f>,
+    initial_pid: u64,
+    initial_req: ProcessOpRequest,
+) -> ControlledOutcome {
+    let worker_count = sched.scheduler_workers.max(2);
+    let mut coord_procs = HashMap::new();
+    let mut local_procs = HashMap::new();
+
+    for (pid, proc) in sched.procs.drain() {
+        let ProcessVm {
+            heap,
+            limits,
+            stack,
+            stack_bytes,
+            owned_mailboxes,
+            trap_exits_mailboxes,
+            links,
+            outgoing_monitors,
+            incoming_monitors,
+            stop_waiters,
+            budget,
+            ..
+        } = proc;
+        coord_procs.insert(
+            pid,
+            ProcMeta {
+                owner_worker: Some(0),
+                owned_mailboxes,
+                trap_exits_mailboxes,
+                links,
+                outgoing_monitors,
+                incoming_monitors,
+                stop_waiters,
+                budget,
+                wait: MetaWait::None,
+                pending_events: VecDeque::new(),
+            },
+        );
+        local_procs.insert(
+            pid,
+            LocalProc {
+                heap,
+                limits,
+                stack,
+                stack_bytes,
+                state: LocalProcState::Runnable,
+            },
+        );
+    }
+
+    let mut coord_mailboxes = HashMap::new();
+    for (id, slot) in sched.mailboxes.drain() {
+        coord_mailboxes.insert(
+            id,
+            SharedMailbox {
+                owner_pid: slot.owner_pid,
+                capacity: slot.capacity,
+                queue: slot.queue,
+                data_count: slot.data_count,
+                signal_count: slot.signal_count,
+                send_waiters: slot.send_waiters,
+                recv_waiter: slot.recv_waiter,
+                attached_monitors: slot.attached_monitors,
+            },
+        );
+    }
+
+    let worker_idle = vec![false; worker_count];
+
+    let coord = CoordState {
+        procs: coord_procs,
+        mailboxes: coord_mailboxes,
+        monitors: std::mem::take(&mut sched.monitors),
+        last_exit_reasons: std::mem::take(&mut sched.last_exit_reasons),
+        exit_history_order: std::mem::take(&mut sched.exit_history_order),
+        bound_caps: std::mem::take(&mut sched.bound_caps),
+        live_children: sched.live_children,
+        next_pid: sched.next_pid,
+        next_mailbox_id: sched.next_mailbox_id,
+        next_monitor_id: sched.next_monitor_id,
+        next_timer_id: sched.next_timer_id,
+        next_waiter_id: sched.next_waiter_id,
+        next_io_id: sched.next_io_id,
+        worker_idle,
+        busy_workers: worker_count,
+        total_timers: 0,
+        total_in_flight_io: 0,
+    };
+
+    let mut spawn_deques = Vec::with_capacity(worker_count);
+    let mut wakes = Vec::with_capacity(worker_count);
+    for _ in 0..worker_count {
+        spawn_deques.push(Mutex::new(VecDeque::new()));
+        wakes.push(WorkerWake::new());
+    }
+
+    let hub = Arc::new(Hub {
+        scheduler_id: sched.scheduler_id,
+        worker_count,
+        root_limits: sched.root_limits,
+        root_hash_key: sched.root_hash_key,
+        start: Instant::now(),
+        state: Mutex::new(coord),
+        spawn_deques,
+        pending_spawns: AtomicUsize::new(0),
+        pending_events: AtomicUsize::new(0),
+        total_steps: AtomicU64::new(sched.total_steps),
+        next_spawn_rr: AtomicUsize::new(1),
+        shutdown: AtomicBool::new(false),
+        cancel: Arc::new(AtomicBool::new(false)),
+        wakes,
+        io_pool: Mutex::new(None),
+    });
+
+    let shared_file: Arc<BytecodeFile> = sched.image.shared_file();
+    let shared_decoded: Arc<DecodedCache> = sched.image.shared_decoded();
+    let worker_host: Option<Arc<WorkerHost>> = sched.host.fork_worker_host().map(Arc::new);
+
+    let mut handles = Vec::with_capacity(worker_count - 1);
+    for wid in 1..worker_count {
+        let h = Arc::clone(&hub);
+        let file = Arc::clone(&shared_file);
+        let decoded = Arc::clone(&shared_decoded);
+        let wh = worker_host.as_ref().map(Arc::clone);
+        let limits = sched.root_limits;
+        match thread::Builder::new()
+            .name(format!("mo-sched-{wid}"))
+            .spawn(move || {
+                let Ok(worker_image) = Image::init_worker(file, decoded, limits) else {
+                    let mut st = h.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if !st.worker_idle[wid] {
+                        st.worker_idle[wid] = true;
+                        st.busy_workers = st.busy_workers.saturating_sub(1);
+                    }
+                    return;
+                };
+                let mut worker_host_ctx = match wh {
+                    Some(ref wh) => wh
+                        .start(Arc::clone(&h.cancel))
+                        .unwrap_or_else(|_| HostContext::stdio(Vec::new(), Vec::new())),
+                    None => HostContext::stdio(Vec::new(), Vec::new()),
+                };
+                let mut rt = WorkerRuntime {
+                    worker_id: wid,
+                    hub: h,
+                    image: &worker_image,
+                    host: &mut worker_host_ctx,
+                    keep_running: None,
+                    procs: HashMap::new(),
+                    ready: VecDeque::new(),
+                    dropped_mailboxes: Rc::new(RefCell::new(Vec::new())),
+                    timers: BTreeMap::new(),
+                    timer_deadlines: HashMap::new(),
+                    root_outcome: None,
+                    idle_marked: false,
+                };
+                let _ = rt.run_loop();
+                rt.shutdown_local_procs();
+            }) {
+            Ok(handle) => handles.push(handle),
+            Err(_) => {
+                let mut st = hub.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if !st.worker_idle[wid] {
+                    st.worker_idle[wid] = true;
+                    st.busy_workers = st.busy_workers.saturating_sub(1);
+                }
+            }
+        }
+    }
+
+    let mut root_rt = WorkerRuntime {
+        worker_id: 0,
+        hub: Arc::clone(&hub),
+        image: sched.image,
+        host: sched.host,
+        keep_running: sched.keep_running.take(),
+        procs: local_procs,
+        ready: std::mem::take(&mut sched.ready_queue),
+        dropped_mailboxes: Rc::clone(&sched.dropped_mailboxes),
+        timers: BTreeMap::new(),
+        timer_deadlines: HashMap::new(),
+        root_outcome: None,
+        idle_marked: false,
+    };
+
+    root_rt.handle_process_op(initial_pid, initial_req);
+    let outcome = root_rt
+        .run_loop()
+        .unwrap_or(ControlledOutcome::Returned(Value::Unit));
+
+    if matches!(outcome, ControlledOutcome::Returned(_))
+        && root_rt
+            .host
+            .http_drain_flag()
+            .is_some_and(|d| d.load(Ordering::Acquire))
+    {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let live = {
+                let st = hub.state.lock().unwrap_or_else(PoisonError::into_inner);
+                st.live_children
+            };
+            if live == 0 {
+                break;
+            }
+            root_rt.drain_dropped_mailboxes();
+            root_rt.drain_inbox_events();
+            root_rt.fire_due_timers();
+            if let Some(pid) = root_rt.ready.pop_front()
+                && pid != 0
+                && root_rt.procs.contains_key(&pid)
+            {
+                root_rt.run_process_slice(pid);
+                continue;
+            }
+            hub.wakes[0].wait(Duration::from_millis(5));
+        }
+    }
+
+    hub.cancel.store(true, Ordering::Release);
+    hub.shutdown.store(true, Ordering::Release);
+    let child_pids: Vec<u64> = {
+        let st = hub.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.procs.keys().copied().filter(|&p| p != 0).collect()
+    };
+    for cpid in child_pids {
+        root_rt.terminate_in_hub(cpid, ExitReason::Killed);
+    }
+    let root_mboxes: Vec<u64> = {
+        let st = hub.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.procs
+            .get(&0)
+            .map(|p| p.owned_mailboxes.clone())
+            .unwrap_or_default()
+    };
+    {
+        let mut wakes = Vec::new();
+        let mut st = hub.state.lock().unwrap_or_else(PoisonError::into_inner);
+        for mbox_id in root_mboxes {
+            st.close_mailbox(&mut wakes, mbox_id);
+        }
+    }
+    for wid in 1..worker_count {
+        hub.wakes[wid].push(WorkerEvent::Shutdown);
+    }
+    for handle in handles {
+        let _ = handle.join();
+    }
+    root_rt.shutdown_local_procs();
+
+    let bound_caps = {
+        let mut st = hub.state.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut st.bound_caps)
+    };
+    sched.bound_caps = bound_caps;
+    sched.keep_running = root_rt.keep_running.take();
+    sched.total_steps = hub.total_steps.load(Ordering::Acquire);
+    sched.live_children = 0;
+
+    outcome
+}

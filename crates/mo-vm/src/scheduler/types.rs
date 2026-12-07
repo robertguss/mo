@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::collections::{BTreeSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use mo_bytecode::Capability;
 use mo_def::HostOpId;
@@ -52,29 +52,29 @@ pub(crate) const INBOX_TAG_EXIT: u32 = 2;
 pub(crate) struct ChildBudget {
     pub(crate) id: u64,
     pub(crate) limit: u32,
-    pub(crate) used: Cell<u32>,
-    parent: Option<Rc<ChildBudget>>,
+    pub(crate) used: AtomicU32,
+    parent: Option<Arc<ChildBudget>>,
 }
 
 impl ChildBudget {
-    pub(crate) fn root() -> Rc<Self> {
-        Rc::new(Self {
+    pub(crate) fn root() -> Arc<Self> {
+        Arc::new(Self {
             id: NEXT_BUDGET_ID.fetch_add(1, Ordering::Relaxed),
             limit: MO_LIMIT_PROCESS_MAX_CHILDREN as u32,
-            used: Cell::new(0),
+            used: AtomicU32::new(0),
             parent: None,
         })
     }
 
-    pub(crate) fn narrow(self: &Rc<Self>, limit: u32) -> Rc<Self> {
+    pub(crate) fn narrow(self: &Arc<Self>, limit: u32) -> Arc<Self> {
         if limit == self.limit {
-            return Rc::clone(self);
+            return Arc::clone(self);
         }
-        Rc::new(Self {
+        Arc::new(Self {
             id: NEXT_BUDGET_ID.fetch_add(1, Ordering::Relaxed),
             limit,
-            used: Cell::new(0),
-            parent: Some(Rc::clone(self)),
+            used: AtomicU32::new(0),
+            parent: Some(Arc::clone(self)),
         })
     }
 
@@ -92,7 +92,7 @@ impl ChildBudget {
     pub(crate) fn can_reserve(&self) -> bool {
         let mut cursor = Some(self);
         while let Some(node) = cursor {
-            if node.used.get() >= node.limit {
+            if node.used.load(Ordering::Acquire) >= node.limit {
                 return false;
             }
             cursor = node.parent.as_deref();
@@ -103,15 +103,41 @@ impl ChildBudget {
     pub(crate) fn reserve(&self) {
         let mut cursor = Some(self);
         while let Some(node) = cursor {
-            node.used.set(node.used.get() + 1);
+            node.used.fetch_add(1, Ordering::AcqRel);
             cursor = node.parent.as_deref();
         }
+    }
+
+    pub(crate) fn try_reserve(&self) -> bool {
+        let mut reserved: Vec<&Self> = Vec::new();
+        let mut cursor = Some(self);
+        while let Some(node) = cursor {
+            let ok = node
+                .used
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    (cur < node.limit).then_some(cur + 1)
+                })
+                .is_ok();
+            if !ok {
+                for prev in reserved {
+                    prev.used.fetch_sub(1, Ordering::AcqRel);
+                }
+                return false;
+            }
+            reserved.push(node);
+            cursor = node.parent.as_deref();
+        }
+        true
     }
 
     pub(crate) fn release(&self) {
         let mut cursor = Some(self);
         while let Some(node) = cursor {
-            node.used.set(node.used.get().saturating_sub(1));
+            let _ = node
+                .used
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some(cur.saturating_sub(1))
+                });
             cursor = node.parent.as_deref();
         }
     }
@@ -120,8 +146,8 @@ impl ChildBudget {
 impl Drop for ChildBudget {
     fn drop(&mut self) {
         let mut cursor = self.parent.take();
-        while let Some(rc) = cursor {
-            match Rc::try_unwrap(rc) {
+        while let Some(arc) = cursor {
+            match Arc::try_unwrap(arc) {
                 Ok(mut inner) => cursor = inner.parent.take(),
                 Err(_) => break,
             }
@@ -130,20 +156,20 @@ impl Drop for ChildBudget {
 }
 
 pub(crate) struct ProcessesCap {
-    pub(crate) scheduler_id: Cell<u64>,
+    pub(crate) scheduler_id: AtomicU64,
     pub(crate) simulated_seed: Option<u64>,
-    pub(crate) budget: Rc<ChildBudget>,
+    pub(crate) budget: Arc<ChildBudget>,
 }
 
 pub(crate) fn make_real_processes_capability(heap: &Heap, ty: u32) -> Result<Value, HeapError> {
     heap.alloc_capability(
         Capability::Processes,
         ty,
-        Rc::new(ProcessesCap {
-            scheduler_id: Cell::new(0),
+        Rc::new(Arc::new(ProcessesCap {
+            scheduler_id: AtomicU64::new(0),
             simulated_seed: None,
             budget: ChildBudget::root(),
-        }),
+        })),
     )
 }
 
@@ -155,11 +181,11 @@ pub fn make_simulated_processes_capability(
     heap.alloc_capability(
         Capability::Processes,
         ty,
-        Rc::new(ProcessesCap {
-            scheduler_id: Cell::new(0),
+        Rc::new(Arc::new(ProcessesCap {
+            scheduler_id: AtomicU64::new(0),
             simulated_seed: Some(seed),
             budget: ChildBudget::root(),
-        }),
+        })),
     )
 }
 
@@ -388,7 +414,7 @@ pub(crate) enum TimerEvent {
 pub(crate) enum FakeHttpOp {
     AcceptSpawn {
         listener: Value,
-        budget: Rc<ChildBudget>,
+        budget: Arc<ChildBudget>,
         seed: Option<crate::spawn_seed::WorkerClosureSeed>,
         child_heap_limit: usize,
         result_ty: u32,
@@ -439,7 +465,7 @@ pub(crate) enum WaitState {
     HttpAccept {
         io_id: u64,
         cancel: Arc<AtomicBool>,
-        budget: Rc<ChildBudget>,
+        budget: Arc<ChildBudget>,
         seed: Option<crate::spawn_seed::WorkerClosureSeed>,
         child_heap_limit: usize,
         dest_reg: u32,
@@ -498,7 +524,7 @@ pub(crate) struct ProcessVm<'a> {
     pub(crate) outgoing_monitors: BTreeSet<u64>,
     pub(crate) incoming_monitors: BTreeSet<u64>,
     pub(crate) stop_waiters: Vec<StopWaiter>,
-    pub(crate) budget: Option<Rc<ChildBudget>>,
+    pub(crate) budget: Option<Arc<ChildBudget>>,
 }
 
 impl ProcessVm<'_> {

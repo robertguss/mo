@@ -221,6 +221,16 @@ impl HostContext {
 }
 
 impl ProcessCapability {
+    pub fn try_into_worker(self) -> Result<WorkerCapability, Box<Self>> {
+        match self.seed {
+            ProcessCapSeed::Real(worker) => Ok(worker),
+            other => Err(Box::new(Self {
+                ty: self.ty,
+                seed: other,
+            })),
+        }
+    }
+
     pub fn restore(
         &self,
         host: &mut HostContext,
@@ -305,6 +315,13 @@ impl WorkerHost {
 }
 
 impl WorkerCapability {
+    pub fn into_process_capability(self) -> ProcessCapability {
+        ProcessCapability {
+            ty: self.ty,
+            seed: ProcessCapSeed::Real(self),
+        }
+    }
+
     pub fn restore(
         &self,
         host: &mut HostContext,
@@ -373,3 +390,9 @@ impl WorkerCapability {
         }
     }
 }
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<WorkerHost>();
+    assert_send::<WorkerCapability>();
+};
