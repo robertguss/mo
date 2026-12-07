@@ -195,8 +195,31 @@ impl LocalBudget {
         }
     }
 
+    #[inline]
+    fn is_exclusive(&self) -> bool {
+        !self.registered.get() && Arc::strong_count(&self.shared.inner) == 1
+    }
+
+    #[inline]
     pub(crate) fn charge(&self, bytes: usize) -> Result<(), HeapError> {
         if bytes == 0 {
+            return Ok(());
+        }
+        if self.is_exclusive() {
+            let inner = &self.shared.inner;
+            let used = inner.used.load(Ordering::Relaxed);
+            let limit = inner.limit.load(Ordering::Relaxed);
+            let Some(next) = used.checked_add(bytes) else {
+                return Err(HeapError::OutOfMemory);
+            };
+            if next > limit {
+                return Err(HeapError::OutOfMemory);
+            }
+            inner.used.store(next, Ordering::Relaxed);
+            inner.reserved.store(next, Ordering::Relaxed);
+            if next > inner.peak.load(Ordering::Relaxed) {
+                inner.peak.store(next, Ordering::Relaxed);
+            }
             return Ok(());
         }
         if bytes <= LOCAL_QUANTUM && self.unused.load(Ordering::Relaxed) >= bytes as isize {
@@ -236,7 +259,19 @@ impl LocalBudget {
         Ok(())
     }
 
+    #[inline]
     pub(crate) fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        if self.is_exclusive() {
+            let inner = &self.shared.inner;
+            let used = inner.used.load(Ordering::Relaxed);
+            let reserved = inner.reserved.load(Ordering::Relaxed);
+            inner.used.store(used - bytes, Ordering::Relaxed);
+            inner.reserved.store(reserved - bytes, Ordering::Relaxed);
+            return;
+        }
         self.shared.release(bytes);
     }
 
@@ -244,7 +279,14 @@ impl LocalBudget {
         self.shared.can_charge(bytes)
     }
 
+    #[inline]
     pub(crate) fn record_alloc(&self) {
+        if self.is_exclusive() {
+            let inner = &self.shared.inner;
+            let count = inner.alloc_count.load(Ordering::Relaxed);
+            inner.alloc_count.store(count + 1, Ordering::Relaxed);
+            return;
+        }
         self.shared.record_alloc();
     }
 }
@@ -1012,6 +1054,13 @@ impl Heap {
         self.alloc_list_root(MoList::from_items(&self.budget, items)?)
     }
 
+    pub fn alloc_list_from_vec(&self, items: Vec<Value>) -> Result<Value, HeapError> {
+        if items.len() as u64 > MO_LIMIT_COLLECTION_SIZE {
+            return Err(HeapError::OutOfMemory);
+        }
+        self.alloc_list_root(MoList::from_items(&self.budget, items)?)
+    }
+
     fn alloc_list_root(&self, items: MoList<Value>) -> Result<Value, HeapError> {
         Ok(Value::Ref(self.alloc_node(0, HeapObj::List(items))?))
     }
@@ -1161,6 +1210,7 @@ impl Heap {
         }
     }
 
+    #[inline]
     pub fn make_option(
         &self,
         types: &TypeTable,
@@ -1168,20 +1218,38 @@ impl Heap {
         value: Option<Value>,
     ) -> Result<Value, HeapError> {
         match value {
-            None => self.make_case(types, result_ty, 0, Vec::new()),
-            Some(v) => self.make_case(types, result_ty, 1, vec![v]),
+            None => Ok(Value::inline_choice(0, InlinePayload::Empty)),
+            Some(v) => match types.case_shape(result_ty, 1) {
+                CaseShape::Empty => Ok(Value::inline_choice(1, InlinePayload::Empty)),
+                CaseShape::Inline => Ok(Value::inline_choice(1, v.to_inline_payload())),
+                CaseShape::Ref => match v {
+                    Value::Ref(r) => Ok(Value::ChoiceRef { tag: 1, payload: r }),
+                    _ => panic!("ref case payload must be a Ref"),
+                },
+                CaseShape::Boxed => self.make_case(types, result_ty, 1, vec![v]),
+            },
         }
     }
 
+    #[inline]
     pub fn make_result(
         &self,
         types: &TypeTable,
         result_ty: u32,
         value: Result<Value, Value>,
     ) -> Result<Value, HeapError> {
-        match value {
-            Ok(v) => self.make_case(types, result_ty, 0, vec![v]),
-            Err(e) => self.make_case(types, result_ty, 1, vec![e]),
+        let (tag, v) = match value {
+            Ok(v) => (0, v),
+            Err(e) => (1, e),
+        };
+        match types.case_shape(result_ty, tag) {
+            CaseShape::Empty => Ok(Value::inline_choice(tag, InlinePayload::Empty)),
+            CaseShape::Inline => Ok(Value::inline_choice(tag, v.to_inline_payload())),
+            CaseShape::Ref => match v {
+                Value::Ref(r) => Ok(Value::ChoiceRef { tag, payload: r }),
+                _ => panic!("ref case payload must be a Ref"),
+            },
+            CaseShape::Boxed => self.make_case(types, result_ty, tag, vec![v]),
         }
     }
 
@@ -1552,6 +1620,42 @@ impl Heap {
         Ok(out)
     }
 
+    pub fn text_replace_ascii_byte(
+        &self,
+        text: &mut Value,
+        pat: u8,
+        rep: u8,
+    ) -> Result<Value, HeapError> {
+        if pat == rep || !text.as_text().as_bytes().contains(&pat) {
+            return Ok(std::mem::replace(text, Value::Unit));
+        }
+        let Value::Ref(ref mut r) = *text else {
+            panic!("expected Text");
+        };
+        if let Some(HeapObj::Text(s)) = r.get_mut_unique() {
+            let mut bytes = std::mem::take(s).into_bytes();
+            for b in &mut bytes {
+                if *b == pat {
+                    *b = rep;
+                }
+            }
+            *s = String::from_utf8(bytes).expect("ASCII byte replacement preserves UTF-8");
+            self.record_reuse_hit();
+            return Ok(std::mem::replace(text, Value::Unit));
+        }
+        self.record_reuse_miss();
+        let mut bytes = text.as_text().as_bytes().to_vec();
+        for b in &mut bytes {
+            if *b == pat {
+                *b = rep;
+            }
+        }
+        let replaced = String::from_utf8(bytes).expect("ASCII byte replacement preserves UTF-8");
+        let out = self.alloc_text(replaced)?;
+        *text = Value::Unit;
+        Ok(out)
+    }
+
     fn edit_list(
         &self,
         list: &mut Value,
@@ -1583,6 +1687,14 @@ impl Heap {
 
     pub fn list_append(&self, list: &mut Value, elem: &mut Value) -> Result<Value, HeapError> {
         self.list_push(list, elem, End::Back)
+    }
+
+    #[inline]
+    pub fn list_append_copy(&self, list: &mut Value, elem: Value) -> Result<Value, HeapError> {
+        if list.as_list().len() as u64 >= MO_LIMIT_COLLECTION_SIZE {
+            return Err(HeapError::OutOfMemory);
+        }
+        self.edit_list(list, |items| items.push(&self.budget, End::Back, elem))
     }
 
     pub fn list_prepend(&self, list: &mut Value, elem: &mut Value) -> Result<Value, HeapError> {
@@ -1629,6 +1741,52 @@ impl Heap {
 
     pub fn list_remove_at(&self, list: &mut Value, index: usize) -> Result<Value, HeapError> {
         self.edit_list(list, |items| items.remove(&self.budget, index))
+    }
+
+    #[inline]
+    pub fn map_update_int_unique(
+        &self,
+        map: &mut Value,
+        key: i64,
+        default: i64,
+        apply: impl FnOnce(i64) -> Option<i64>,
+    ) -> Option<Result<bool, Option<HeapError>>> {
+        let Value::Ref(reference) = map else {
+            return None;
+        };
+        let Some(HeapObj::Map(entries)) = reference.get_mut_unique() else {
+            return None;
+        };
+        match entries.update_int_unique(self, key, default, apply) {
+            Ok(hit) => {
+                self.record_reuse_hit();
+                Some(Ok(hit))
+            }
+            Err(err) => Some(Err(err)),
+        }
+    }
+
+    #[inline]
+    pub fn map_set_copy(
+        &self,
+        types: &TypeTable,
+        map: &mut Value,
+        key: Value,
+        val: Value,
+    ) -> Result<Value, HeapError> {
+        if let Value::Ref(reference) = map
+            && let Some(HeapObj::Map(entries)) = reference.get_mut_unique()
+        {
+            entries.set(types, self, key, val)?;
+            self.record_reuse_hit();
+            return Ok(std::mem::replace(map, Value::Unit));
+        }
+        self.record_reuse_miss();
+        let mut copy = map.as_map().clone();
+        copy.set(types, self, key, val)?;
+        let out = self.alloc_map(copy)?;
+        *map = Value::Unit;
+        Ok(out)
     }
 
     pub fn map_set(

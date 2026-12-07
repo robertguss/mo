@@ -1,9 +1,11 @@
+use std::cell::Cell;
+
 use mo_bytecode::types::TypeTable;
 use mo_def::limits::MO_LIMIT_COLLECTION_SIZE;
 
 use crate::equal::value_equal;
-use crate::hamt::Hamt;
-use crate::hash::value_hash;
+use crate::hamt::{Hamt, HamtHit};
+use crate::hash::{mix, value_hash};
 use crate::rrb::{End, MoList};
 use crate::{Heap, HeapError, Value};
 
@@ -16,6 +18,8 @@ pub struct MoMap {
     entries: MoList<Option<Entry>>,
     index: Hamt,
     active: usize,
+    last_key: Cell<i64>,
+    last_slot: Cell<usize>,
 }
 
 impl MoMap {
@@ -26,6 +30,8 @@ impl MoMap {
             entries: MoList::default(),
             index: Hamt::default(),
             active: 0,
+            last_key: Cell::new(0),
+            last_slot: Cell::new(usize::MAX),
         }
     }
 
@@ -54,6 +60,48 @@ impl MoMap {
             .map(|(_, key, value)| (key, value))
     }
 
+    #[inline]
+    fn find_entry_val(
+        &self,
+        types: &TypeTable,
+        hash_key: [u64; 2],
+        hash: u64,
+        key: &Value,
+    ) -> Option<(usize, &Value)> {
+        match self.index.get_hit(hash) {
+            HamtHit::Empty => None,
+            HamtHit::One(slot) => {
+                let (stored, val) = self.entry_at(slot)?;
+                let matched = match (stored, key) {
+                    (Value::Int(s), Value::Int(n)) => *s == *n,
+                    _ => value_equal(types, hash_key, self.key_type, stored, key),
+                };
+                matched.then_some((slot, val))
+            }
+            HamtHit::Many(slots) => {
+                if let Value::Int(needle) = key {
+                    for &slot in slots {
+                        if let Some((Value::Int(stored), val)) = self.entry_at(slot)
+                            && *stored == *needle
+                        {
+                            return Some((slot, val));
+                        }
+                    }
+                    return None;
+                }
+                for &slot in slots {
+                    if let Some((stored, val)) = self.entry_at(slot)
+                        && value_equal(types, hash_key, self.key_type, stored, key)
+                    {
+                        return Some((slot, val));
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    #[inline]
     fn find_entry(
         &self,
         types: &TypeTable,
@@ -61,19 +109,34 @@ impl MoMap {
         hash: u64,
         key: &Value,
     ) -> Option<usize> {
-        self.index.get(hash).iter().copied().find(|&slot| {
-            self.entry_at(slot)
-                .is_some_and(|(stored, _)| value_equal(types, hash_key, self.key_type, stored, key))
-        })
+        self.find_entry_val(types, hash_key, hash, key)
+            .map(|(slot, _)| slot)
     }
 
+    #[inline]
     pub fn get(&self, types: &TypeTable, hash_key: [u64; 2], key: &Value) -> Option<&Value> {
         if self.is_empty() {
             return None;
         }
+        if let Value::Int(needle) = *key {
+            let hint = self.last_slot.get();
+            if hint != usize::MAX
+                && self.last_key.get() == needle
+                && let Some(Some((_, Value::Int(stored), val))) = self.entries.get(hint)
+                && *stored == needle
+            {
+                return Some(val);
+            }
+            let hash = mix(hash_key, u64::from(self.key_type), needle as u64);
+            let (slot, val) = self.find_entry_val(types, hash_key, hash, key)?;
+            self.last_key.set(needle);
+            self.last_slot.set(slot);
+            return Some(val);
+        }
         let hash = value_hash(types, hash_key, self.key_type, key)?;
-        let slot = self.find_entry(types, hash_key, hash, key)?;
-        self.entry_at(slot).map(|(_, v)| v)
+        let (slot, val) = self.find_entry_val(types, hash_key, hash, key)?;
+        self.last_slot.set(slot);
+        Some(val)
     }
 
     pub fn contains_key(&self, types: &TypeTable, hash_key: [u64; 2], key: &Value) -> bool {
@@ -96,10 +159,90 @@ impl MoMap {
         Ok(())
     }
 
+    #[inline]
+    pub fn update_int_unique(
+        &mut self,
+        heap: &Heap,
+        needle: i64,
+        default: i64,
+        apply: impl FnOnce(i64) -> Option<i64>,
+    ) -> Result<bool, Option<HeapError>> {
+        let hash_key = heap.hash_key();
+        let hash = mix(hash_key, u64::from(self.key_type), needle as u64);
+        match self.index.get_hit(hash) {
+            HamtHit::One(slot) => {
+                if let Some(Some((_, Value::Int(stored), current))) =
+                    self.entries.get_mut_unique(slot)
+                {
+                    if *stored == needle {
+                        let cur = current.as_int();
+                        let next = apply(cur).ok_or(None)?;
+                        *current = Value::Int(next);
+                        return Ok(true);
+                    }
+                } else if let Some((Value::Int(stored), current)) = self.entry_at(slot)
+                    && *stored == needle
+                {
+                    let cur = current.as_int();
+                    let next = apply(cur).ok_or(None)?;
+                    self.entries
+                        .set(
+                            &heap.budget,
+                            slot,
+                            Some((hash, Value::Int(needle), Value::Int(next))),
+                        )
+                        .map_err(Some)?;
+                    return Ok(true);
+                }
+            }
+            HamtHit::Many(slots) => {
+                let mut found_slot = None;
+                for &slot in slots {
+                    if let Some((Value::Int(stored), _)) = self.entry_at(slot)
+                        && *stored == needle
+                    {
+                        found_slot = Some(slot);
+                        break;
+                    }
+                }
+                if let Some(slot) = found_slot {
+                    if let Some(Some((_, _, current))) = self.entries.get_mut_unique(slot) {
+                        let cur = current.as_int();
+                        let next = apply(cur).ok_or(None)?;
+                        *current = Value::Int(next);
+                        return Ok(true);
+                    }
+                    let Some((_, current)) = self.entry_at(slot) else {
+                        return Err(None);
+                    };
+                    let cur = current.as_int();
+                    let next = apply(cur).ok_or(None)?;
+                    self.entries
+                        .set(
+                            &heap.budget,
+                            slot,
+                            Some((hash, Value::Int(needle), Value::Int(next))),
+                        )
+                        .map_err(Some)?;
+                    return Ok(true);
+                }
+            }
+            HamtHit::Empty => {}
+        }
+        if self.active as u64 >= MO_LIMIT_COLLECTION_SIZE {
+            return Err(Some(HeapError::OutOfMemory));
+        }
+        let next = apply(default).ok_or(None)?;
+        self.insert_entry(heap, hash, Value::Int(needle), Value::Int(next))
+            .map_err(Some)?;
+        Ok(false)
+    }
+
     #[expect(
         clippy::expect_used,
         reason = "verified bytecode guarantees Map keys implement Hash and indexed slots have entries"
     )]
+    #[inline]
     pub fn set(
         &mut self,
         types: &TypeTable,
@@ -107,9 +250,116 @@ impl MoMap {
         key: Value,
         val: Value,
     ) -> Result<(), HeapError> {
+        let hint = self.last_slot.get();
+        if let Value::Int(needle) = key {
+            if hint < self.entries.len() && self.last_key.get() == needle {
+                if let Some(Some((_, Value::Int(stored), current))) =
+                    self.entries.get_mut_unique(hint)
+                    && *stored == needle
+                {
+                    if matches!((&*current, &val), (Value::Unit, Value::Unit)) {
+                        return Ok(());
+                    }
+                    *current = val;
+                    return Ok(());
+                }
+                if let Some(Some((stored_hash, Value::Int(stored), current))) =
+                    self.entries.get(hint)
+                    && *stored == needle
+                {
+                    if matches!((current, &val), (Value::Unit, Value::Unit)) {
+                        return Ok(());
+                    }
+                    let h = *stored_hash;
+                    return self.entries.set(
+                        &heap.budget,
+                        hint,
+                        Some((h, Value::Int(needle), val)),
+                    );
+                }
+            }
+            let hash_key = heap.hash_key();
+            let hash = mix(hash_key, u64::from(self.key_type), needle as u64);
+            match self.index.get_hit(hash) {
+                HamtHit::One(slot) => {
+                    if let Some(Some((_, Value::Int(stored), current))) =
+                        self.entries.get_mut_unique(slot)
+                    {
+                        if *stored == needle {
+                            self.last_key.set(needle);
+                            self.last_slot.set(slot);
+                            if !matches!((&*current, &val), (Value::Unit, Value::Unit)) {
+                                *current = val;
+                            }
+                            return Ok(());
+                        }
+                    } else if let Some((Value::Int(stored), current)) = self.entry_at(slot)
+                        && *stored == needle
+                    {
+                        self.last_key.set(needle);
+                        self.last_slot.set(slot);
+                        if matches!((current, &val), (Value::Unit, Value::Unit)) {
+                            return Ok(());
+                        }
+                        return self.entries.set(
+                            &heap.budget,
+                            slot,
+                            Some((hash, Value::Int(needle), val)),
+                        );
+                    }
+                }
+                HamtHit::Many(slots) => {
+                    let mut found_slot = None;
+                    for &slot in slots {
+                        if let Some((Value::Int(stored), _)) = self.entry_at(slot)
+                            && *stored == needle
+                        {
+                            found_slot = Some(slot);
+                            break;
+                        }
+                    }
+                    if let Some(slot) = found_slot {
+                        self.last_key.set(needle);
+                        self.last_slot.set(slot);
+                        if let Some(Some((_, _, current))) = self.entries.get_mut_unique(slot) {
+                            if !matches!((&*current, &val), (Value::Unit, Value::Unit)) {
+                                *current = val;
+                            }
+                            return Ok(());
+                        }
+                        let (_, current) = self.entry_at(slot).expect("live slot");
+                        if matches!((current, &val), (Value::Unit, Value::Unit)) {
+                            return Ok(());
+                        }
+                        return self.entries.set(
+                            &heap.budget,
+                            slot,
+                            Some((hash, Value::Int(needle), val)),
+                        );
+                    }
+                }
+                HamtHit::Empty => {}
+            }
+            if self.active as u64 == MO_LIMIT_COLLECTION_SIZE {
+                return Err(HeapError::OutOfMemory);
+            }
+            let slot = self.entries.len();
+            self.insert_entry(heap, hash, key, val)?;
+            self.last_key.set(needle);
+            self.last_slot.set(slot);
+            return Ok(());
+        }
         let hash_key = heap.hash_key();
         let hash = value_hash(types, hash_key, self.key_type, &key).expect("hashable map key");
         if let Some(slot) = self.find_entry(types, hash_key, hash, &key) {
+            self.last_slot.set(slot);
+            if let Some(Some((_, _, current))) = self.entries.get_mut_unique(slot) {
+                if matches!((&*current, &val), (Value::Unit, Value::Unit)) {
+                    return Ok(());
+                }
+                *current = val;
+                return Ok(());
+            }
             let (stored, current) = self.entry_at(slot).expect("live slot");
             if matches!((current, &val), (Value::Unit, Value::Unit)) {
                 return Ok(());
@@ -121,7 +371,10 @@ impl MoMap {
         if self.active as u64 == MO_LIMIT_COLLECTION_SIZE {
             return Err(HeapError::OutOfMemory);
         }
-        self.insert_entry(heap, hash, key, val)
+        let slot = self.entries.len();
+        self.insert_entry(heap, hash, key, val)?;
+        self.last_slot.set(slot);
+        Ok(())
     }
 
     pub fn remove_value(

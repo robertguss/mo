@@ -216,7 +216,7 @@ fn read_log_record_header(bytes: &[u8]) -> Option<(LogRecordHeader, usize)> {
 
 pub(crate) struct ProgramView<'a> {
     pub file: &'a BytecodeFile,
-    pub decoded: &'a [crate::decode::DecodedFunction],
+    pub decoded: &'a crate::decode::DecodedCache,
     pub constants: &'a [Value],
     pub captureless: &'a HashMap<u32, Value>,
     pub globals: &'a [Option<Value>],

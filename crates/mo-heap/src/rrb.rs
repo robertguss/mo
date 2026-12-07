@@ -8,6 +8,8 @@ use std::rc::Rc;
 use crate::{HeapError, LocalBudget, OBJECT_OVERHEAD};
 
 const WIDTH: usize = 32;
+const BITS: usize = 5;
+const MAX_DENSE_HEIGHT: u8 = 11;
 
 type Link<T> = Rc<Node<T>>;
 
@@ -31,25 +33,26 @@ impl Charge {
         })
     }
 
+    #[inline]
     pub(crate) fn bytes(&self) -> usize {
         self.bytes.get()
     }
 
-    pub(crate) fn reserve(&self, bytes: usize) -> Result<Self, HeapError> {
-        self.budget.charge(bytes)?;
-        Ok(Self {
-            budget: Rc::clone(&self.budget),
-            bytes: Cell::new(bytes),
-        })
+    #[inline]
+    pub(crate) fn grow(&self, extra: usize) -> Result<(), HeapError> {
+        if extra != 0 {
+            self.budget.charge(extra)?;
+            self.bytes.set(self.bytes.get() + extra);
+        }
+        Ok(())
     }
 
-    pub(crate) fn merge(&self, other: Self) {
-        self.bytes.set(self.bytes.get() + other.bytes.replace(0));
-    }
-
+    #[inline]
     pub(crate) fn shrink(&self, released: usize) {
-        self.bytes.set(self.bytes.get() - released);
-        self.budget.release(released);
+        if released != 0 {
+            self.bytes.set(self.bytes.get() - released);
+            self.budget.release(released);
+        }
     }
 }
 
@@ -67,27 +70,36 @@ struct Child<T> {
 
 #[derive(Clone)]
 enum Items<T> {
-    Leaf(VecDeque<T>),
+    Leaf(Vec<T>),
     Branch(Vec<Child<T>>),
 }
 
 struct Node<T> {
-    charge: Rc<Charge>,
+    charge: Charge,
     height: u8,
+    dense: bool,
     items: Items<T>,
 }
 
-impl<T: Clone> Clone for Node<T> {
-    fn clone(&self) -> Self {
-        Self {
-            charge: Rc::clone(&self.charge),
-            height: self.height,
-            items: self.items.clone(),
-        }
+#[inline]
+fn full_child_size(parent_height: u8) -> usize {
+    1usize << (BITS * usize::from(parent_height))
+}
+
+fn branch_is_dense<T>(height: u8, children: &[Child<T>]) -> bool {
+    if height == 0 || height > MAX_DENSE_HEIGHT {
+        return false;
     }
+    let full = full_child_size(height);
+    let prefix = children.len().saturating_sub(1);
+    children[..prefix]
+        .iter()
+        .all(|child| child.node.dense && child.node.len() == full)
+        && children.last().is_none_or(|child| child.node.dense)
 }
 
 impl<T> Node<T> {
+    #[inline]
     fn len(&self) -> usize {
         match &self.items {
             Items::Leaf(items) => items.len(),
@@ -95,33 +107,51 @@ impl<T> Node<T> {
         }
     }
 
-    fn leaf(budget: &Rc<LocalBudget>, items: VecDeque<T>) -> Result<Link<T>, HeapError> {
+    fn leaf(budget: &Rc<LocalBudget>, items: Vec<T>) -> Result<Link<T>, HeapError> {
         let bytes = OBJECT_OVERHEAD + items.len() * size_of::<T>();
-        let charge = Rc::new(Charge::new(budget, bytes)?);
+        let charge = Charge::new(budget, bytes)?;
         Ok(Rc::new(Self {
             charge,
             height: 0,
+            dense: true,
             items: Items::Leaf(items),
         }))
     }
 
+    fn leaf_with_one(budget: &Rc<LocalBudget>, item: T) -> Result<Link<T>, HeapError> {
+        let mut items = Vec::with_capacity(WIDTH);
+        items.push(item);
+        Self::leaf(budget, items)
+    }
+
     fn branch(budget: &Rc<LocalBudget>, nodes: Vec<Link<T>>) -> Result<Link<T>, HeapError> {
         let bytes = OBJECT_OVERHEAD + nodes.len() * size_of::<Child<T>>();
-        let charge = Rc::new(Charge::new(budget, bytes)?);
+        let charge = Charge::new(budget, bytes)?;
         let height = nodes.first().map_or(1, |child| child.height + 1);
         let mut end = 0;
-        let children = nodes
-            .into_iter()
-            .map(|node| {
-                end += node.len();
-                Child { node, end }
-            })
-            .collect();
+        let mut children = Vec::with_capacity(nodes.len().max(WIDTH.min(4)));
+        for node in nodes {
+            end += node.len();
+            children.push(Child { node, end });
+        }
+        let dense = branch_is_dense(height, &children);
         Ok(Rc::new(Self {
             charge,
             height,
+            dense,
             items: Items::Branch(children),
         }))
+    }
+}
+
+impl<T: Clone> Node<T> {
+    fn clone_with_charge(&self, charge: Charge) -> Self {
+        Self {
+            charge,
+            height: self.height,
+            dense: self.dense,
+            items: self.items.clone(),
+        }
     }
 }
 
@@ -138,10 +168,12 @@ impl<T> Default for MoList<T> {
 }
 
 impl<T> MoList<T> {
+    #[inline]
     pub fn len(&self) -> usize {
         self.root.as_ref().map_or(0, |node| node.len())
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.root.is_none()
     }
@@ -154,15 +186,50 @@ impl<T> MoList<T> {
         self.len().checked_sub(1).and_then(|last| self.get(last))
     }
 
+    #[inline]
     pub fn get(&self, mut index: usize) -> Option<&T> {
         let mut node = self.root.as_deref()?;
         loop {
             match &node.items {
                 Items::Leaf(items) => return items.get(index),
                 Items::Branch(children) => {
-                    let child = children.partition_point(|child| child.end <= index);
-                    index -= child.checked_sub(1).map_or(0, |prev| children[prev].end);
+                    let child = if node.dense {
+                        let shift = BITS * usize::from(node.height);
+                        let idx = index >> shift;
+                        index &= (1usize << shift) - 1;
+                        idx
+                    } else {
+                        let idx = children.partition_point(|child| child.end <= index);
+                        index -= idx.checked_sub(1).map_or(0, |prev| children[prev].end);
+                        idx
+                    };
                     node = &children.get(child)?.node;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_mut_unique(&mut self, mut index: usize) -> Option<&mut T> {
+        let mut link = self.root.as_mut()?;
+        loop {
+            let node = Rc::get_mut(link)?;
+            let dense = node.dense;
+            let height = node.height;
+            match &mut node.items {
+                Items::Leaf(items) => return items.get_mut(index),
+                Items::Branch(children) => {
+                    let child = if dense {
+                        let shift = BITS * usize::from(height);
+                        let idx = index >> shift;
+                        index &= (1usize << shift) - 1;
+                        idx
+                    } else {
+                        let idx = children.partition_point(|child| child.end <= index);
+                        index -= idx.checked_sub(1).map_or(0, |prev| children[prev].end);
+                        idx
+                    };
+                    link = &mut children.get_mut(child)?.node;
                 }
             }
         }
@@ -177,9 +244,32 @@ impl<T> MoList<T> {
     }
 
     pub fn iter(&self) -> Iter<'_, T> {
-        Iter {
-            work: self.root.as_deref().into_iter().map(Visit::Node).collect(),
-            remaining: self.len(),
+        let Some(root) = self.root.as_deref() else {
+            return Iter {
+                front: None,
+                back: None,
+                work: VecDeque::new(),
+                remaining: 0,
+            };
+        };
+        let remaining = root.len();
+        match &root.items {
+            Items::Leaf(items) => Iter {
+                front: Some(items.iter()),
+                back: None,
+                work: VecDeque::new(),
+                remaining,
+            },
+            Items::Branch(_) => {
+                let mut work = VecDeque::with_capacity(8);
+                work.push_back(root);
+                Iter {
+                    front: None,
+                    back: None,
+                    work,
+                    remaining,
+                }
+            }
         }
     }
 
@@ -187,10 +277,29 @@ impl<T> MoList<T> {
         budget: &Rc<LocalBudget>,
         items: impl IntoIterator<Item = T>,
     ) -> Result<Self, HeapError> {
-        let mut items = items.into_iter().peekable();
-        let mut nodes = Vec::new();
-        while items.peek().is_some() {
-            nodes.push(Node::leaf(budget, items.by_ref().take(WIDTH).collect())?);
+        let mut items = items.into_iter();
+        let first_chunk: Vec<T> = items.by_ref().take(WIDTH).collect();
+        if first_chunk.is_empty() {
+            return Ok(Self { root: None });
+        }
+        let first_leaf = Node::leaf(budget, first_chunk)?;
+        let Some(next_item) = items.next() else {
+            return Ok(Self {
+                root: Some(first_leaf),
+            });
+        };
+        let mut nodes = vec![first_leaf];
+        let mut chunk = Vec::with_capacity(WIDTH);
+        chunk.push(next_item);
+        for item in items {
+            if chunk.len() == WIDTH {
+                nodes.push(Node::leaf(budget, chunk)?);
+                chunk = Vec::with_capacity(WIDTH);
+            }
+            chunk.push(item);
+        }
+        if !chunk.is_empty() {
+            nodes.push(Node::leaf(budget, chunk)?);
         }
         while nodes.len() > 1 {
             let mut parents = Vec::with_capacity(nodes.len().div_ceil(WIDTH));
@@ -223,25 +332,94 @@ impl<T> MoList<T> {
 }
 
 impl<T: Clone> MoList<T> {
+    #[inline]
     pub(crate) fn push(
         &mut self,
         budget: &Rc<LocalBudget>,
         end: End,
         item: T,
     ) -> Result<(), HeapError> {
-        if let Some(root) = &mut self.root
-            && edge_has_room(root, end)
-        {
-            return push_into(root, budget, end, item);
+        match end {
+            End::Back => self.push_back(budget, item),
+            End::Front => self.push_front(budget, item),
         }
-        let leaf = Self {
-            root: Some(Node::leaf(budget, VecDeque::from([item]))?),
+    }
+
+    #[inline]
+    fn push_back(&mut self, budget: &Rc<LocalBudget>, item: T) -> Result<(), HeapError> {
+        let Some(root) = &mut self.root else {
+            self.root = Some(Node::leaf_with_one(budget, item)?);
+            return Ok(());
         };
-        let joined = match end {
-            End::Front => leaf.concat(budget, self)?,
-            End::Back => self.concat(budget, &leaf)?,
+        if let Some(root_node) = Rc::get_mut(root) {
+            match &mut root_node.items {
+                Items::Leaf(items) if items.len() < WIDTH => {
+                    root_node.charge.grow(size_of::<T>())?;
+                    items.push(item);
+                    return Ok(());
+                }
+                Items::Branch(c0) => {
+                    let i0 = c0.len() - 1;
+                    if let Some(n1) = Rc::get_mut(&mut c0[i0].node) {
+                        match &mut n1.items {
+                            Items::Leaf(items) if items.len() < WIDTH => {
+                                n1.charge.grow(size_of::<T>())?;
+                                items.push(item);
+                                c0[i0].end += 1;
+                                return Ok(());
+                            }
+                            Items::Branch(c1) => {
+                                let i1 = c1.len() - 1;
+                                if let Some(n2) = Rc::get_mut(&mut c1[i1].node) {
+                                    match &mut n2.items {
+                                        Items::Leaf(items) if items.len() < WIDTH => {
+                                            n2.charge.grow(size_of::<T>())?;
+                                            items.push(item);
+                                            c1[i1].end += 1;
+                                            c0[i0].end += 1;
+                                            return Ok(());
+                                        }
+                                        Items::Branch(c2) => {
+                                            let i2 = c2.len() - 1;
+                                            if let Some(n3) = Rc::get_mut(&mut c2[i2].node)
+                                                && let Items::Leaf(items) = &mut n3.items
+                                                && items.len() < WIDTH
+                                            {
+                                                n3.charge.grow(size_of::<T>())?;
+                                                items.push(item);
+                                                c2[i2].end += 1;
+                                                c1[i1].end += 1;
+                                                c0[i0].end += 1;
+                                                return Ok(());
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(sibling) = push_back_node(root, budget, item)? {
+            let new_root = Node::branch(budget, vec![Rc::clone(root), sibling])?;
+            *root = new_root;
+        }
+        Ok(())
+    }
+
+    fn push_front(&mut self, budget: &Rc<LocalBudget>, item: T) -> Result<(), HeapError> {
+        let Some(root) = &mut self.root else {
+            self.root = Some(Node::leaf_with_one(budget, item)?);
+            return Ok(());
         };
-        *self = joined;
+        if let Some(sibling) = push_front_node(root, budget, item)? {
+            let new_root = Node::branch(budget, vec![sibling, Rc::clone(root)])?;
+            *root = new_root;
+        }
         Ok(())
     }
 
@@ -340,6 +518,222 @@ impl<T: Clone> MoList<T> {
     }
 }
 
+fn push_back_node<T: Clone>(
+    link: &mut Link<T>,
+    budget: &Rc<LocalBudget>,
+    item: T,
+) -> Result<Option<Link<T>>, HeapError> {
+    if let Some(node) = Rc::get_mut(link) {
+        let height = node.height;
+        match &mut node.items {
+            Items::Leaf(items) => {
+                if items.len() < WIDTH {
+                    node.charge.grow(size_of::<T>())?;
+                    items.push(item);
+                    Ok(None)
+                } else {
+                    Ok(Some(Node::leaf_with_one(budget, item)?))
+                }
+            }
+            Items::Branch(children) => {
+                let last = children.len() - 1;
+                if let Some(split_child) = push_back_node(&mut children[last].node, budget, item)? {
+                    if children.len() < WIDTH {
+                        node.charge.grow(size_of::<Child<T>>())?;
+                        if node.dense {
+                            let full = full_child_size(height);
+                            let prev = &children[last].node;
+                            node.dense = prev.dense && prev.len() == full && split_child.dense;
+                        }
+                        let end = children[last].end + split_child.len();
+                        children.push(Child {
+                            node: split_child,
+                            end,
+                        });
+                        Ok(None)
+                    } else {
+                        Ok(Some(Node::branch(budget, vec![split_child])?))
+                    }
+                } else {
+                    children[last].end += 1;
+                    if node.dense && !children[last].node.dense {
+                        node.dense = false;
+                    }
+                    Ok(None)
+                }
+            }
+        }
+    } else {
+        match &link.items {
+            Items::Leaf(items) => {
+                if items.len() < WIDTH {
+                    let charge = Charge::new(budget, link.charge.bytes() + size_of::<T>())?;
+                    let mut cloned = link.clone_with_charge(charge);
+                    let Items::Leaf(cloned_items) = &mut cloned.items else {
+                        unreachable!("leaf cloned as leaf")
+                    };
+                    cloned_items.push(item);
+                    *link = Rc::new(cloned);
+                    Ok(None)
+                } else {
+                    Ok(Some(Node::leaf_with_one(budget, item)?))
+                }
+            }
+            Items::Branch(children) => {
+                let last = children.len() - 1;
+                let mut child_link = Rc::clone(&children[last].node);
+                if let Some(split_child) = push_back_node(&mut child_link, budget, item)? {
+                    if children.len() < WIDTH {
+                        let charge =
+                            Charge::new(budget, link.charge.bytes() + size_of::<Child<T>>())?;
+                        let mut cloned = link.clone_with_charge(charge);
+                        let height = cloned.height;
+                        let Items::Branch(cloned_children) = &mut cloned.items else {
+                            unreachable!("branch cloned as branch")
+                        };
+                        cloned_children[last].node = child_link;
+                        if cloned.dense {
+                            let full = full_child_size(height);
+                            let prev = &cloned_children[last].node;
+                            cloned.dense = prev.dense && prev.len() == full && split_child.dense;
+                        }
+                        let end = cloned_children[last].end + split_child.len();
+                        cloned_children.push(Child {
+                            node: split_child,
+                            end,
+                        });
+                        *link = Rc::new(cloned);
+                        Ok(None)
+                    } else {
+                        Ok(Some(Node::branch(budget, vec![split_child])?))
+                    }
+                } else {
+                    let charge = Charge::new(budget, link.charge.bytes())?;
+                    let mut cloned = link.clone_with_charge(charge);
+                    let Items::Branch(cloned_children) = &mut cloned.items else {
+                        unreachable!("branch cloned as branch")
+                    };
+                    cloned_children[last].node = child_link;
+                    cloned_children[last].end += 1;
+                    if cloned.dense && !cloned_children[last].node.dense {
+                        cloned.dense = false;
+                    }
+                    *link = Rc::new(cloned);
+                    Ok(None)
+                }
+            }
+        }
+    }
+}
+
+fn push_front_node<T: Clone>(
+    link: &mut Link<T>,
+    budget: &Rc<LocalBudget>,
+    item: T,
+) -> Result<Option<Link<T>>, HeapError> {
+    if let Some(node) = Rc::get_mut(link) {
+        match &mut node.items {
+            Items::Leaf(items) => {
+                if items.len() < WIDTH {
+                    node.charge.grow(size_of::<T>())?;
+                    items.insert(0, item);
+                    Ok(None)
+                } else {
+                    Ok(Some(Node::leaf_with_one(budget, item)?))
+                }
+            }
+            Items::Branch(children) => {
+                if let Some(split_child) = push_front_node(&mut children[0].node, budget, item)? {
+                    if children.len() < WIDTH {
+                        node.charge.grow(size_of::<Child<T>>())?;
+                        let added = split_child.len();
+                        for child in children.iter_mut() {
+                            child.end += added;
+                        }
+                        children.insert(
+                            0,
+                            Child {
+                                node: split_child,
+                                end: added,
+                            },
+                        );
+                        node.dense = false;
+                        Ok(None)
+                    } else {
+                        Ok(Some(Node::branch(budget, vec![split_child])?))
+                    }
+                } else {
+                    for child in children.iter_mut() {
+                        child.end += 1;
+                    }
+                    node.dense = false;
+                    Ok(None)
+                }
+            }
+        }
+    } else {
+        match &link.items {
+            Items::Leaf(items) => {
+                if items.len() < WIDTH {
+                    let charge = Charge::new(budget, link.charge.bytes() + size_of::<T>())?;
+                    let mut cloned = link.clone_with_charge(charge);
+                    let Items::Leaf(cloned_items) = &mut cloned.items else {
+                        unreachable!("leaf cloned as leaf")
+                    };
+                    cloned_items.insert(0, item);
+                    *link = Rc::new(cloned);
+                    Ok(None)
+                } else {
+                    Ok(Some(Node::leaf_with_one(budget, item)?))
+                }
+            }
+            Items::Branch(children) => {
+                let mut child_link = Rc::clone(&children[0].node);
+                if let Some(split_child) = push_front_node(&mut child_link, budget, item)? {
+                    if children.len() < WIDTH {
+                        let charge =
+                            Charge::new(budget, link.charge.bytes() + size_of::<Child<T>>())?;
+                        let mut cloned = link.clone_with_charge(charge);
+                        let Items::Branch(cloned_children) = &mut cloned.items else {
+                            unreachable!("branch cloned as branch")
+                        };
+                        cloned_children[0].node = child_link;
+                        let added = split_child.len();
+                        for child in cloned_children.iter_mut() {
+                            child.end += added;
+                        }
+                        cloned_children.insert(
+                            0,
+                            Child {
+                                node: split_child,
+                                end: added,
+                            },
+                        );
+                        cloned.dense = false;
+                        *link = Rc::new(cloned);
+                        Ok(None)
+                    } else {
+                        Ok(Some(Node::branch(budget, vec![split_child])?))
+                    }
+                } else {
+                    let charge = Charge::new(budget, link.charge.bytes())?;
+                    let mut cloned = link.clone_with_charge(charge);
+                    let Items::Branch(cloned_children) = &mut cloned.items else {
+                        unreachable!("branch cloned as branch")
+                    };
+                    cloned_children[0].node = child_link;
+                    for child in cloned_children.iter_mut() {
+                        child.end += 1;
+                    }
+                    cloned.dense = false;
+                    *link = Rc::new(cloned);
+                    Ok(None)
+                }
+            }
+        }
+    }
+}
+
 fn find_from<T>(
     node: &Node<T>,
     start: usize,
@@ -352,8 +746,18 @@ fn find_from<T>(
             .position(predicate)
             .map(|index| start + index),
         Items::Branch(children) => {
-            let first = children.partition_point(|child| child.end <= start);
-            let mut before = first.checked_sub(1).map_or(0, |prev| children[prev].end);
+            let (first, mut before) = if node.dense {
+                let shift = BITS * usize::from(node.height);
+                let idx = start >> shift;
+                (idx, idx << shift)
+            } else {
+                let idx = children.partition_point(|child| child.end <= start);
+                let before = idx.checked_sub(1).map_or(0, |prev| children[prev].end);
+                (idx, before)
+            };
+            if first >= children.len() {
+                return None;
+            }
             for child in &children[first..] {
                 if let Some(index) = find_from(&child.node, start.saturating_sub(before), predicate)
                 {
@@ -388,15 +792,16 @@ fn reverse_in_place<T>(link: &mut Link<T>) {
         unreachable!("tree_unique checked every node");
     };
     match &mut node.items {
-        Items::Leaf(items) => items.make_contiguous().reverse(),
+        Items::Leaf(items) => items.reverse(),
         Items::Branch(children) => {
             children.reverse();
             let mut end = 0;
-            for child in children {
+            for child in children.iter_mut() {
                 reverse_in_place(&mut child.node);
                 end += child.node.len();
                 child.end = end;
             }
+            node.dense = branch_is_dense(node.height, children);
         }
     }
 }
@@ -460,26 +865,11 @@ fn cut_in_place<T>(link: &mut Link<T>, start: usize, end: usize) {
                 before = child_end;
                 keep
             });
+            node.dense = false;
             (old_len - children.len()) * size_of::<Child<T>>()
         }
     };
     node.charge.shrink(released);
-}
-
-fn edge_has_room<T>(mut node: &Node<T>, end: End) -> bool {
-    loop {
-        match &node.items {
-            Items::Leaf(items) => return items.len() < WIDTH,
-            Items::Branch(children) => node = &children[edge_index(children.len(), end)].node,
-        }
-    }
-}
-
-fn edge_index(len: usize, end: End) -> usize {
-    match end {
-        End::Front => 0,
-        End::Back => len - 1,
-    }
 }
 
 fn edit_node<T: Clone>(
@@ -492,43 +882,18 @@ fn edit_node<T: Clone>(
         if extra == 0 {
             return edit(node);
         }
-        let extra = node.charge.reserve(extra)?;
-        edit(node)?;
-        node.charge.merge(extra);
+        node.charge.grow(extra)?;
+        if let Err(err) = edit(node) {
+            node.charge.shrink(extra);
+            return Err(err);
+        }
         return Ok(());
     }
-    let charge = Charge::new(budget, link.charge.bytes.get() + extra)?;
-    let mut copy = Rc::clone(link);
-    let node = Rc::make_mut(&mut copy);
-    node.charge = Rc::new(charge);
-    edit(node)?;
-    *link = copy;
+    let charge = Charge::new(budget, link.charge.bytes() + extra)?;
+    let mut cloned = link.clone_with_charge(charge);
+    edit(&mut cloned)?;
+    *link = Rc::new(cloned);
     Ok(())
-}
-
-fn push_into<T: Clone>(
-    link: &mut Link<T>,
-    budget: &Rc<LocalBudget>,
-    end: End,
-    item: T,
-) -> Result<(), HeapError> {
-    let extra = if link.height == 0 { size_of::<T>() } else { 0 };
-    edit_node(link, budget, extra, |node| {
-        match &mut node.items {
-            Items::Leaf(items) => match end {
-                End::Front => items.push_front(item),
-                End::Back => items.push_back(item),
-            },
-            Items::Branch(children) => {
-                let index = edge_index(children.len(), end);
-                push_into(&mut children[index].node, budget, end, item)?;
-                for child in &mut children[index..] {
-                    child.end += 1;
-                }
-            }
-        }
-        Ok(())
-    })
 }
 
 fn set_at<T: Clone>(
@@ -538,12 +903,20 @@ fn set_at<T: Clone>(
     item: T,
 ) -> Result<(), HeapError> {
     edit_node(link, budget, 0, |node| {
+        let dense = node.dense;
+        let height = node.height;
         match &mut node.items {
             Items::Leaf(items) => items[index] = item,
             Items::Branch(children) => {
-                let child = children.partition_point(|child| child.end <= index);
-                let before = child.checked_sub(1).map_or(0, |prev| children[prev].end);
-                set_at(&mut children[child].node, budget, index - before, item)?;
+                let (child, sub_index) = if dense {
+                    let shift = BITS * usize::from(height);
+                    (index >> shift, index & ((1usize << shift) - 1))
+                } else {
+                    let idx = children.partition_point(|child| child.end <= index);
+                    let before = idx.checked_sub(1).map_or(0, |prev| children[prev].end);
+                    (idx, index - before)
+                };
+                set_at(&mut children[child].node, budget, sub_index, item)?;
             }
         }
         Ok(())
@@ -556,24 +929,33 @@ fn remove_at<T: Clone>(
     index: usize,
 ) -> Result<(), HeapError> {
     edit_node(link, budget, 0, |node| {
+        let dense = node.dense;
+        let height = node.height;
         let released = match &mut node.items {
             Items::Leaf(items) => {
                 items.remove(index);
                 size_of::<T>()
             }
             Items::Branch(children) => {
-                let child = children.partition_point(|child| child.end <= index);
-                let before = child.checked_sub(1).map_or(0, |prev| children[prev].end);
+                let (child, sub_index) = if dense {
+                    let shift = BITS * usize::from(height);
+                    (index >> shift, index & ((1usize << shift) - 1))
+                } else {
+                    let idx = children.partition_point(|child| child.end <= index);
+                    let before = idx.checked_sub(1).map_or(0, |prev| children[prev].end);
+                    (idx, index - before)
+                };
                 let released = if children[child].node.len() == 1 {
                     children.remove(child);
                     size_of::<Child<T>>()
                 } else {
-                    remove_at(&mut children[child].node, budget, index - before)?;
+                    remove_at(&mut children[child].node, budget, sub_index)?;
                     0
                 };
                 for entry in &mut children[child..] {
                     entry.end -= 1;
                 }
+                node.dense = false;
                 released
             }
         };
@@ -592,7 +974,7 @@ fn cut<T: Clone>(
         return Ok(Rc::clone(node));
     }
     match &node.items {
-        Items::Leaf(items) => Node::leaf(budget, items.range(start..end).cloned().collect()),
+        Items::Leaf(items) => Node::leaf(budget, items[start..end].to_vec()),
         Items::Branch(children) => {
             let mut nodes = Vec::new();
             let mut before = 0;
@@ -693,40 +1075,50 @@ impl<T> Index<usize> for MoList<T> {
     }
 }
 
-enum Visit<'a, T> {
-    Node(&'a Node<T>),
-    Leaf(std::collections::vec_deque::Iter<'a, T>),
-}
-
 pub struct Iter<'a, T> {
-    work: VecDeque<Visit<'a, T>>,
+    front: Option<std::slice::Iter<'a, T>>,
+    back: Option<std::slice::Iter<'a, T>>,
+    work: VecDeque<&'a Node<T>>,
     remaining: usize,
 }
 
 impl<'a, T> Iterator for Iter<'a, T> {
     type Item = &'a T;
 
+    #[inline]
     fn next(&mut self) -> Option<&'a T> {
-        while let Some(next) = self.work.pop_front() {
-            match next {
-                Visit::Node(node) => match &node.items {
-                    Items::Leaf(items) => self.work.push_front(Visit::Leaf(items.iter())),
-                    Items::Branch(children) => {
-                        for child in children.iter().rev() {
-                            self.work.push_front(Visit::Node(&child.node));
-                        }
-                    }
-                },
-                Visit::Leaf(mut iter) => {
+        if let Some(iter) = &mut self.front {
+            if let Some(item) = iter.next() {
+                self.remaining -= 1;
+                return Some(item);
+            }
+            self.front = None;
+        }
+        while let Some(node) = self.work.pop_front() {
+            match &node.items {
+                Items::Leaf(items) => {
+                    let mut iter = items.iter();
                     if let Some(item) = iter.next() {
                         if iter.len() != 0 {
-                            self.work.push_front(Visit::Leaf(iter));
+                            self.front = Some(iter);
                         }
                         self.remaining -= 1;
                         return Some(item);
                     }
                 }
+                Items::Branch(children) => {
+                    for child in children.iter().rev() {
+                        self.work.push_front(&child.node);
+                    }
+                }
             }
+        }
+        if let Some(iter) = &mut self.back {
+            if let Some(item) = iter.next() {
+                self.remaining -= 1;
+                return Some(item);
+            }
+            self.back = None;
         }
         None
     }
@@ -739,25 +1131,38 @@ impl<'a, T> Iterator for Iter<'a, T> {
 impl<T> ExactSizeIterator for Iter<'_, T> {}
 
 impl<'a, T> DoubleEndedIterator for Iter<'a, T> {
+    #[inline]
     fn next_back(&mut self) -> Option<&'a T> {
-        while let Some(next) = self.work.pop_back() {
-            match next {
-                Visit::Node(node) => match &node.items {
-                    Items::Leaf(items) => self.work.push_back(Visit::Leaf(items.iter())),
-                    Items::Branch(children) => self
-                        .work
-                        .extend(children.iter().map(|child| Visit::Node(&child.node))),
-                },
-                Visit::Leaf(mut iter) => {
+        if let Some(iter) = &mut self.back {
+            if let Some(item) = iter.next_back() {
+                self.remaining -= 1;
+                return Some(item);
+            }
+            self.back = None;
+        }
+        while let Some(node) = self.work.pop_back() {
+            match &node.items {
+                Items::Leaf(items) => {
+                    let mut iter = items.iter();
                     if let Some(item) = iter.next_back() {
                         if iter.len() != 0 {
-                            self.work.push_back(Visit::Leaf(iter));
+                            self.back = Some(iter);
                         }
                         self.remaining -= 1;
                         return Some(item);
                     }
                 }
+                Items::Branch(children) => {
+                    self.work.extend(children.iter().map(|child| &*child.node));
+                }
             }
+        }
+        if let Some(iter) = &mut self.front {
+            if let Some(item) = iter.next_back() {
+                self.remaining -= 1;
+                return Some(item);
+            }
+            self.front = None;
         }
         None
     }

@@ -84,17 +84,29 @@ fn scalar_compare(kind: TypeKind, a: &Value, b: &Value, order: bool) -> Option<O
             })
         }
         TypeKind::Text => match (a, b) {
-            (Value::Ref(rx), Value::Ref(ry)) => match (rx.obj(), ry.obj()) {
-                (HeapObj::Text(sx), HeapObj::Text(sy)) => Some(sx.as_bytes().cmp(sy.as_bytes())),
-                _ => None,
-            },
+            (Value::Ref(rx), Value::Ref(ry)) => {
+                if !order && rx.ptr_eq(ry) {
+                    return Some(Ordering::Equal);
+                }
+                match (rx.obj(), ry.obj()) {
+                    (HeapObj::Text(sx), HeapObj::Text(sy)) => {
+                        Some(sx.as_bytes().cmp(sy.as_bytes()))
+                    }
+                    _ => None,
+                }
+            }
             _ => None,
         },
         TypeKind::Bytes => match (a, b) {
-            (Value::Ref(rx), Value::Ref(ry)) => match (rx.obj(), ry.obj()) {
-                (HeapObj::Bytes(bx), HeapObj::Bytes(by)) => Some(bx.cmp(by)),
-                _ => None,
-            },
+            (Value::Ref(rx), Value::Ref(ry)) => {
+                if !order && rx.ptr_eq(ry) {
+                    return Some(Ordering::Equal);
+                }
+                match (rx.obj(), ry.obj()) {
+                    (HeapObj::Bytes(bx), HeapObj::Bytes(by)) => Some(bx.cmp(by)),
+                    _ => None,
+                }
+            }
             _ => None,
         },
         TypeKind::BigInt => match (a, b) {
@@ -246,6 +258,10 @@ fn compare_values(
     let required = if order { ABILITY_ORDER } else { ABILITY_EQUAL };
     if (types.abilities(ty) & required) == 0 {
         return None;
+    }
+    let root_kind = types.get(ty).kind;
+    if !is_compound(root_kind) {
+        return scalar_compare(root_kind, left, right, order);
     }
 
     let mut stack: Vec<(u32, Value, Value)> = vec![(ty, left.clone(), right.clone())];

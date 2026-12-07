@@ -12,6 +12,11 @@ use mo_heap::{Heap, InlinePayload, ScratchGuard, Value};
 
 use crate::{PrimError, check_value_bytes_fit};
 
+#[inline]
+fn is_ascii_white_byte(b: u8) -> bool {
+    b == b' ' || (9..=13).contains(&b)
+}
+
 fn is_ascii_white(c: u32) -> bool {
     c == u32::from(b' ') || (9..=13).contains(&c)
 }
@@ -399,7 +404,7 @@ pub fn call(
         PrimId::TextLines => {
             let text = args[0].as_text();
             let bytes = text.as_bytes();
-            let mut items = VecDeque::new();
+            let mut items = Vec::new();
             let mut start = 0usize;
             for (i, &b) in bytes.iter().enumerate() {
                 if b == b'\n' {
@@ -407,36 +412,32 @@ pub fn call(
                     if end > start && bytes[end - 1] == b'\r' {
                         end -= 1;
                     }
-                    let piece = text[start..end].to_string();
-                    items.push_back(heap.alloc_text(piece)?);
+                    items.push(heap.alloc_text(text[start..end].to_string())?);
                     start = i + 1;
                 }
             }
             if start < bytes.len() {
-                let piece = text[start..].to_string();
-                items.push_back(heap.alloc_text(piece)?);
+                items.push(heap.alloc_text(text[start..].to_string())?);
             }
-            Ok(heap.alloc_list(items)?)
+            Ok(heap.alloc_list_from_vec(items)?)
         }
         PrimId::TextWords => {
             let text = args[0].as_text();
             let bytes = text.as_bytes();
-            let mut items = VecDeque::new();
+            let mut items = Vec::new();
             let mut start = 0usize;
             for (i, &b) in bytes.iter().enumerate() {
-                if is_ascii_white(u32::from(b)) {
+                if is_ascii_white_byte(b) {
                     if i > start {
-                        let piece = text[start..i].to_string();
-                        items.push_back(heap.alloc_text(piece)?);
+                        items.push(heap.alloc_text(text[start..i].to_string())?);
                     }
                     start = i + 1;
                 }
             }
             if start < bytes.len() {
-                let piece = text[start..].to_string();
-                items.push_back(heap.alloc_text(piece)?);
+                items.push(heap.alloc_text(text[start..].to_string())?);
             }
-            Ok(heap.alloc_list(items)?)
+            Ok(heap.alloc_list_from_vec(items)?)
         }
         PrimId::TextSplit => {
             let text = args[0].as_text();
@@ -444,23 +445,23 @@ pub fn call(
             if sep.is_empty() {
                 return Err(PrimError::Outside("Text.split with an empty separator"));
             }
-            let mut items = VecDeque::new();
+            let mut items = Vec::new();
             for part in text.split(sep) {
-                items.push_back(heap.alloc_text(part.to_string())?);
+                items.push(heap.alloc_text(part.to_string())?);
             }
-            Ok(heap.alloc_list(items)?)
+            Ok(heap.alloc_list_from_vec(items)?)
         }
         PrimId::TextTrim | PrimId::TextTrimStart | PrimId::TextTrimEnd => {
             let bytes = args[0].as_text().as_bytes();
             let mut start = 0usize;
             let mut end = bytes.len();
             if prim != PrimId::TextTrimEnd {
-                while start < end && is_ascii_white(u32::from(bytes[start])) {
+                while start < end && is_ascii_white_byte(bytes[start]) {
                     start += 1;
                 }
             }
             if prim != PrimId::TextTrimStart {
-                while end > start && is_ascii_white(u32::from(bytes[end - 1])) {
+                while end > start && is_ascii_white_byte(bytes[end - 1]) {
                     end -= 1;
                 }
             }
@@ -492,20 +493,44 @@ pub fn call(
             if pat.is_empty() {
                 return Err(PrimError::Outside("Text.replace of an empty text"));
             }
-            let text = args[0].as_text();
             let rep = args[2].as_text();
-            if !text.contains(pat) {
-                return Ok(std::mem::replace(&mut args[0], Value::Unit));
+            if pat.len() == 1 && rep.len() == 1 {
+                let pat_b = pat.as_bytes()[0];
+                let rep_b = rep.as_bytes()[0];
+                return Ok(heap.text_replace_ascii_byte(&mut args[0], pat_b, rep_b)?);
             }
-            let count = text.matches(pat).count();
-            let new_len = (text.len() - count * pat.len())
-                .checked_add(count.saturating_mul(rep.len()))
-                .ok_or(PrimError::OutOfMemory(Some(
-                    "result exceeds MO_LIMIT_VALUE_BYTES (u32 byte length)",
-                )))?;
-            check_value_bytes_fit(new_len)?;
-            let replaced = text.replace(pat, rep);
-            Ok(heap.alloc_text(replaced)?)
+            let text = args[0].as_text();
+            let Some(first) = text.find(pat) else {
+                return Ok(std::mem::replace(&mut args[0], Value::Unit));
+            };
+            let mut out = String::with_capacity(text.len());
+            let mut last = 0usize;
+            let mut pos = first;
+            loop {
+                out.push_str(&text[last..pos]);
+                let next_len = out
+                    .len()
+                    .checked_add(rep.len())
+                    .ok_or(PrimError::OutOfMemory(Some(
+                        "result exceeds MO_LIMIT_VALUE_BYTES (u32 byte length)",
+                    )))?;
+                check_value_bytes_fit(next_len)?;
+                out.push_str(rep);
+                last = pos + pat.len();
+                match text[last..].find(pat) {
+                    Some(offset) => pos = last + offset,
+                    None => break,
+                }
+            }
+            let final_len =
+                out.len()
+                    .checked_add(text.len() - last)
+                    .ok_or(PrimError::OutOfMemory(Some(
+                        "result exceeds MO_LIMIT_VALUE_BYTES (u32 byte length)",
+                    )))?;
+            check_value_bytes_fit(final_len)?;
+            out.push_str(&text[last..]);
+            Ok(heap.alloc_text(out)?)
         }
         PrimId::TextRepeat => {
             let count = args[1].as_int();
