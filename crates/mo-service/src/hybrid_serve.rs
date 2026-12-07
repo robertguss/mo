@@ -18,8 +18,9 @@ use mo_def::limits::{
 use mo_host::HostContext;
 use mo_host::http_server::{BindRule, HttpListenerPool};
 use mo_vm::{
-    ActorBackend, CodeUpgradeHandle, ControlledOutcome, Image, Limits, PendingDrainHandle, Process,
-    UpgradableMainConfig, code_upgrade_channel, is_durable_actor_service, render_defect,
+    ActorBackend, CodeUpgradeHandle, ControlledOutcome, Image, Limits, PendingActivateHandle,
+    PendingDrainHandle, Process, UpgradableMainConfig, code_upgrade_channel,
+    is_durable_actor_service, render_defect,
 };
 
 use crate::binary::sha256_bytes;
@@ -133,6 +134,7 @@ struct CoordinatorState {
     active: Generation,
     pending: Option<PendingUpgrade>,
     pending_drain: Option<PendingDrainHandle>,
+    pending_activate: Option<PendingActivateHandle>,
 }
 
 struct HybridRuntimeEnv {
@@ -168,6 +170,7 @@ impl HybridCoordinator {
                 active: initial,
                 pending: None,
                 pending_drain: None,
+                pending_activate: None,
             }),
             upgrade_handle,
             listener_pool,
@@ -486,15 +489,29 @@ impl UpgradeSync for HybridCoordinator {
                 map
             };
             self.listener_pool.begin_generation();
-            let _ = self.upgrade_handle.activate(
-                next_up.generation.wire.clone(),
-                next_up.generation.main_fn,
-                next_up.generation.actors_by_name.clone(),
-                external_actors,
-            );
+            let pending_activate = self
+                .upgrade_handle
+                .start_activate(
+                    next_up.generation.wire.clone(),
+                    next_up.generation.main_fn,
+                    next_up.generation.actors_by_name.clone(),
+                    external_actors,
+                )
+                .ok();
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.active = next_up.generation;
+            guard.pending_activate = pending_activate;
         }
+    }
+
+    fn poll_commit(&self) -> Option<Result<(), String>> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(ref handle) = guard.pending_activate else {
+            return Some(Ok(()));
+        };
+        let res = handle.try_poll()?;
+        guard.pending_activate = None;
+        Some(res.map(|_| ()))
     }
 
     fn abort(&self) {

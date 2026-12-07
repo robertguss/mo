@@ -101,6 +101,22 @@ fn format_pinned_error(pinned: &[u64]) -> String {
     )
 }
 
+pub struct PendingActivateHandle {
+    rx: Receiver<Result<u64, String>>,
+}
+
+impl PendingActivateHandle {
+    pub fn try_poll(&self) -> Option<Result<u64, String>> {
+        match self.rx.try_recv() {
+            Ok(res) => Some(res),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Some(Err("live scheduler exited during activation".to_string()))
+            }
+        }
+    }
+}
+
 impl CodeUpgradeHandle {
     pub fn start_drain_old(
         &self,
@@ -132,13 +148,13 @@ impl CodeUpgradeHandle {
         }
     }
 
-    pub fn activate(
+    pub fn start_activate(
         &self,
         wire: Vec<u8>,
         main_fn: u32,
         actors_by_name: HashMap<String, u32>,
         external_actors: HashMap<u32, Arc<dyn ActorBackend>>,
-    ) -> Result<u64, String> {
+    ) -> Result<PendingActivateHandle, String> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         if self
             .tx
@@ -154,7 +170,18 @@ impl CodeUpgradeHandle {
             return Err("live scheduler is no longer running".to_string());
         }
         self.wake.notify();
-        match reply_rx.recv() {
+        Ok(PendingActivateHandle { rx: reply_rx })
+    }
+
+    pub fn activate(
+        &self,
+        wire: Vec<u8>,
+        main_fn: u32,
+        actors_by_name: HashMap<String, u32>,
+        external_actors: HashMap<u32, Arc<dyn ActorBackend>>,
+    ) -> Result<u64, String> {
+        let handle = self.start_activate(wire, main_fn, actors_by_name, external_actors)?;
+        match handle.rx.recv() {
             Ok(res) => res,
             Err(_) => Err("live scheduler exited during activation".to_string()),
         }

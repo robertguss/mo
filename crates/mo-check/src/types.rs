@@ -1344,6 +1344,28 @@ pub fn builtin_case_by_name(name: &[u8], prefix: Option<&[u8]>) -> Option<&'stat
 }
 
 #[must_use]
+pub fn builtin_case_by_name_for_type(
+    name: &[u8],
+    prefix: Option<&[u8]>,
+    expected_ty: Option<&str>,
+) -> Option<&'static BuiltinCase> {
+    if let Some(ty) = expected_ty
+        && let Some(found) = BUILTIN_CASES.iter().find(|case| {
+            case.ty == ty
+                && case.name.as_bytes() == name
+                && match (prefix, case.module) {
+                    (None, None) => true,
+                    (Some(p), Some(m)) => p == m.as_bytes(),
+                    (None, Some(_)) | (Some(_), None) => false,
+                }
+        })
+    {
+        return Some(found);
+    }
+    builtin_case_by_name(name, prefix)
+}
+
+#[must_use]
 pub fn builtin_case_by_key(key: u32) -> Option<&'static BuiltinCase> {
     BUILTIN_CASES.iter().find(|case| case.key == key)
 }

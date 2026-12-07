@@ -49,7 +49,7 @@ impl<'a> InferState<'a> {
                 out
             }
             SyntaxKind::Name | SyntaxKind::CapName | SyntaxKind::Qualified => {
-                self.identifier(node, None)
+                self.identifier(node, None, expected)
             }
             SyntaxKind::FieldAccess => {
                 let Some(lhs) = self.node(node).children.first().copied().flatten() else {
@@ -65,7 +65,7 @@ impl<'a> InferState<'a> {
                 if self.node(lhs).kind == SyntaxKind::CapName
                     && (!self.case_receiver(lhs) || self.type_reading(lhs, rhs, None))
                 {
-                    return self.identifier(rhs, Some(lhs));
+                    return self.identifier(rhs, Some(lhs), expected);
                 }
                 let recv = self.infer_expression(lhs, None);
                 let mut called = false;
@@ -215,7 +215,7 @@ impl<'a> InferState<'a> {
                 };
                 let callee_kind = self.node(callee_nid).kind;
                 let callee = if matches!(callee_kind, SyntaxKind::Name | SyntaxKind::Qualified) {
-                    self.identifier(callee_nid, None)
+                    self.identifier(callee_nid, None, None)
                 } else {
                     self.infer_expression(callee_nid, None)
                 };
@@ -985,7 +985,7 @@ impl<'a> InferState<'a> {
             };
             self.construct(data_id, args, exp)
         } else if qualified {
-            self.identifier(name_nid, Some(c0))
+            self.identifier(name_nid, Some(c0), None)
         } else {
             self.infer_expression(c0, None)
         };

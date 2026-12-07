@@ -63,6 +63,9 @@ pub trait UpgradeSync: Send + Sync {
     fn poll_quiesce(&self) -> Option<Result<(), String>>;
     fn prepare_activation(&self) -> Result<(), String>;
     fn commit(&self);
+    fn poll_commit(&self) -> Option<Result<(), String>> {
+        Some(Ok(()))
+    }
     fn abort(&self);
 }
 
@@ -2822,6 +2825,18 @@ impl ProtocolServer {
                                                 activated_prog = Some(cand_img.program.clone());
                                                 if let Some(guard) = quiesce_guard {
                                                     guard.commit();
+                                                }
+                                                if let Some(ref sync) = upgrade_sync {
+                                                    let deadline = std::time::Instant::now()
+                                                        + std::time::Duration::from_micros(
+                                                            MO_LIMIT_UPGRADE_QUIESCE_US,
+                                                        );
+                                                    while sync.poll_commit().is_none() {
+                                                        if std::time::Instant::now() >= deadline {
+                                                            break;
+                                                        }
+                                                        drain_external(self);
+                                                    }
                                                 }
                                                 let elapsed =
                                                     now_us.saturating_sub(self.started_us);

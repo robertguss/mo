@@ -7,7 +7,9 @@ use crate::abilities::ParamConstraints;
 
 use crate::ids::{DataSigId, ModuleId, NativeSigId, SymIdx, SymRef, TypeId};
 use crate::modules::{ModuleScope, is_source_builtin};
-use crate::types::{SourceTypeKind, TypeOwner, builtin_case_by_name, builtin_type_arity};
+use crate::types::{
+    SourceTypeKind, TypeOwner, builtin_case_by_name_for_type, builtin_type_arity,
+};
 
 use super::{
     Capture, CapturePath, CapturePathId, CaptureWrite, CaptureWriteId, Dispatch, DispatchId,
@@ -362,11 +364,29 @@ impl<'a> InferState<'a> {
         }
     }
 
+    pub(crate) fn expected_builtin_type_name(&mut self, expected: Option<TermId>) -> Option<String> {
+        let tid = self.root(expected?);
+        let shape = &self.terms[tid.index()].shape;
+        (shape.kind == SourceTypeKind::Named && shape.module.is_none())
+            .then(|| shape.name.clone())
+    }
+
     pub(crate) fn resolve_builtin_case(
         &mut self,
         name: NodeId,
         prefix: Option<NodeId>,
     ) -> Option<&'static crate::types::BuiltinCase> {
+        self.resolve_builtin_case_for_type(name, prefix, None)
+    }
+
+    pub(crate) fn resolve_builtin_case_for_type(
+        &mut self,
+        name: NodeId,
+        prefix: Option<NodeId>,
+        expected: Option<TermId>,
+    ) -> Option<&'static crate::types::BuiltinCase> {
+        let expected_ty = self.expected_builtin_type_name(expected);
+        let exp = expected_ty.as_deref();
         let name_bytes = self.node_text(name);
         if prefix.is_none() {
             let own_lib = {
@@ -374,7 +394,8 @@ impl<'a> InferState<'a> {
                 scope.library.then(|| scope.name.clone()).flatten()
             };
             if let Some(lib_name) = own_lib
-                && let Some(case) = builtin_case_by_name(name_bytes, Some(lib_name.as_bytes()))
+                && let Some(case) =
+                    builtin_case_by_name_for_type(name_bytes, Some(lib_name.as_bytes()), exp)
             {
                 return Some(case);
             }
@@ -384,7 +405,8 @@ impl<'a> InferState<'a> {
                     if !ib.insides {
                         return None;
                     }
-                    let case = builtin_case_by_name(name_bytes, Some(ib.module.as_bytes()))?;
+                    let case =
+                        builtin_case_by_name_for_type(name_bytes, Some(ib.module.as_bytes()), exp)?;
                     (case.ty == ib.full_name).then_some((case, ib.origin, ib.origin_span))
                 })
             };
@@ -405,7 +427,7 @@ impl<'a> InferState<'a> {
                 );
                 return None;
             }
-            return builtin_case_by_name(name_bytes, None);
+            return builtin_case_by_name_for_type(name_bytes, None, exp);
         }
         let scope = self.interfaces.scope(self.enclosing.module);
         let caller_library = scope.library;
@@ -427,7 +449,7 @@ impl<'a> InferState<'a> {
         } else {
             None
         };
-        let case = builtin_case_by_name(name_bytes, module)?;
+        let case = builtin_case_by_name_for_type(name_bytes, module, exp)?;
         if !caller_library
             && let Some(spec) = mo_def::stdlib_types::StdlibTypeId::by_full_name(case.ty)
             && crate::modules::is_private_stdlib_type(spec)
@@ -1197,6 +1219,7 @@ impl<'a> InferState<'a> {
         &mut self,
         mut node: NodeId,
         mut prefix: Option<NodeId>,
+        expected: Option<TermId>,
     ) -> InferValue {
         if self.node(node).kind == SyntaxKind::Qualified {
             prefix = self.node(node).children.first().copied().flatten();
@@ -1236,8 +1259,8 @@ impl<'a> InferState<'a> {
             }
         }
 
-        if let Some(builtin) = self.resolve_builtin_case(node, prefix) {
-            return self.builtin_construct(builtin, None, None);
+        if let Some(builtin) = self.resolve_builtin_case_for_type(node, prefix, expected) {
+            return self.builtin_construct(builtin, None, expected);
         }
         let node_bytes = self.node_text(node);
         if let Some(pref) = prefix
