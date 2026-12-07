@@ -517,7 +517,7 @@ end
         .ok_or("missing worker total")?;
     let total_val: i64 = total_str.parse()?;
     assert!(
-        total_val >= 10 && total_val <= 100,
+        (10..=100).contains(&total_val),
         "all 4 Add(1,2,3,4) messages must be accounted for across swap/send_wait (got {total_val}): {v1_done}"
     );
     assert!(
@@ -545,7 +545,7 @@ end
     );
 
     keep_running.store(false, Ordering::Release);
-    let _ = vm_thread.join().map_err(|_| "vm thread panicked")??;
+    vm_thread.join().map_err(|_| "vm thread panicked")??;
     Ok(())
 }
 
@@ -706,7 +706,7 @@ end
     );
 
     keep_running.store(false, Ordering::Release);
-    let _ = vm_thread.join().map_err(|_| "vm thread panicked")??;
+    vm_thread.join().map_err(|_| "vm thread panicked")??;
     Ok(())
 }
 
@@ -1417,7 +1417,7 @@ fn live_mo_serve_overlapping_push_refusal_and_force_purge() -> TestResult<()> {
         .split('|')
         .next()
         .filter(|s| s.starts_with("ProcessId("))
-        .ok_or(format!("missing stubborn pid in {abody}"))?
+        .ok_or_else(|| format!("missing stubborn pid in {abody}"))?
         .to_string();
     let stubborn_short = format!(
         "p{}",
