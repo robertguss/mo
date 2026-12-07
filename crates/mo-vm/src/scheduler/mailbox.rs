@@ -4,17 +4,20 @@ use std::rc::Rc;
 use mo_bytecode::Capability;
 use mo_bytecode::types::TypeTable;
 use mo_def::limits::MO_LIMIT_PROCESS_MAILBOX_SIGNALS;
-use mo_heap::saved::{SavedError, decode_message};
+use mo_heap::saved::{
+    SavedError, check_process_message_schema, decode_message, decode_process_message,
+};
 use mo_heap::{Heap, HeapError, Value};
 
 use crate::ControlledOutcome;
+use crate::swap_state::SwapStateError;
 
 use super::sim::SchedulerDriver;
 use super::types::{
-    EXIT_TAG_KILLED, EXIT_TAG_NORMAL, EXIT_TAG_OOM, EXIT_TAG_SIMULATED_CRASH, EXIT_TAG_STOPPED,
-    EXIT_TAG_WORK_LIMIT, ExitReason, INBOX_TAG_DOWN, INBOX_TAG_EXIT, INBOX_TAG_MESSAGE,
-    MailboxEntry, ProcState, RECV_ERR_CLOSED, RECV_ERR_TIMED_OUT, SEND_ERR_DEAD, SignalKind,
-    WaitState,
+    EXIT_TAG_CODE_PURGED, EXIT_TAG_KILLED, EXIT_TAG_NORMAL, EXIT_TAG_OOM, EXIT_TAG_SIMULATED_CRASH,
+    EXIT_TAG_STOPPED, EXIT_TAG_WORK_LIMIT, ExitReason, INBOX_TAG_CODE_SWAP, INBOX_TAG_DOWN,
+    INBOX_TAG_EXIT, INBOX_TAG_MESSAGE, MailboxEntry, MessageEncoding, ProcState, RECV_ERR_CLOSED,
+    RECV_ERR_TIMED_OUT, SEND_ERR_DEAD, SignalKind, WaitState,
 };
 use super::{Scheduler, complete_host_op};
 
@@ -112,7 +115,7 @@ impl Scheduler<'_, '_, '_> {
     }
 
     pub(super) fn is_supervised(&self, pid: u64) -> bool {
-        if pid == 0 {
+        if pid == self.active_main_pid {
             return false;
         }
         let Some(proc) = self.procs.get(&pid) else {
@@ -127,7 +130,7 @@ impl Scheduler<'_, '_, '_> {
     }
 
     pub(super) fn should_inject_message_crash(&mut self, pid: u64, mailbox_id: u64) -> bool {
-        if pid == 0 {
+        if pid == self.active_main_pid {
             return false;
         }
         let (rate, allow_unsupervised) = match &self.driver {
@@ -183,7 +186,14 @@ impl Scheduler<'_, '_, '_> {
         if let SchedulerDriver::Simulated(sim) = &mut self.driver {
             sim.log(format!("recv p{pid} m{mailbox_id}"));
         }
-        let types = &self.image.file.types;
+        let Some(proc_gen) = self.procs.get(&pid).map(|p| p.generation) else {
+            return false;
+        };
+        let Some(gen_slot) = self.code_server.get(proc_gen) else {
+            self.fail_internal(pid, "missing code generation for receive");
+            return false;
+        };
+        let types = &gen_slot.file().types;
         let built = {
             let Some(proc) = self.procs.get(&pid) else {
                 return false;
@@ -192,8 +202,10 @@ impl Scheduler<'_, '_, '_> {
         };
         match built {
             Ok(val) => {
-                if let Some(proc) = self.procs.get_mut(&pid) {
-                    complete_host_op(&self.image.file, proc, dest_reg, next_pc, val);
+                if let Some(gen_slot) = self.code_server.get(proc_gen)
+                    && let Some(proc) = self.procs.get_mut(&pid)
+                {
+                    complete_host_op(gen_slot.file(), proc, dest_reg, next_pc, val);
                 }
                 true
             }
@@ -208,7 +220,12 @@ impl Scheduler<'_, '_, '_> {
         }
     }
 
-    pub(super) fn enqueue_data(&mut self, mailbox_id: u64, sender_pid: u64, bytes: Vec<u8>) {
+    pub(super) fn enqueue_data(
+        &mut self,
+        mailbox_id: u64,
+        sender_pid: u64,
+        bytes: MessageEncoding,
+    ) {
         let Some(slot) = self.mailboxes.get_mut(&mailbox_id) else {
             return;
         };
@@ -296,10 +313,10 @@ impl Scheduler<'_, '_, '_> {
     }
 
     pub(super) fn handle_signal_overflow(&mut self, owner_pid: u64) {
-        if owner_pid == 0 {
+        if owner_pid == self.active_main_pid {
             if self.root_outcome.is_none() {
                 let defect = self.build_proc_defect(
-                    0,
+                    owner_pid,
                     "mailbox signal queue limit exceeded".to_string(),
                     None,
                     MO_LIMIT_PROCESS_MAILBOX_SIGNALS as usize,
@@ -414,6 +431,18 @@ impl Scheduler<'_, '_, '_> {
     }
 }
 
+fn decode_encoded_message(
+    heap: &Heap,
+    types: &TypeTable,
+    msg_ty: u32,
+    bytes: &MessageEncoding,
+) -> Result<Value, SavedError> {
+    match bytes {
+        MessageEncoding::SameGen(raw) => decode_message(heap, types, msg_ty, raw),
+        MessageEncoding::CrossGen(raw) => decode_process_message(heap, types, msg_ty, raw),
+    }
+}
+
 pub(super) fn decode_received_entry(
     heap: &Heap,
     types: &TypeTable,
@@ -426,7 +455,7 @@ pub(super) fn decode_received_entry(
             unreachable!("receive only pops Data");
         };
         let msg_ty = types.get(result_ty).cases[0].fields[0].ty;
-        let msg = decode_message(heap, types, msg_ty, &bytes)?;
+        let msg = decode_encoded_message(heap, types, msg_ty, &bytes)?;
         return heap
             .make_result(types, result_ty, Ok(msg))
             .map_err(|_| SavedError::Memory);
@@ -436,7 +465,7 @@ pub(super) fn decode_received_entry(
     let item = match entry {
         MailboxEntry::Data { bytes, .. } => {
             let msg_ty = item_def.cases[0].fields[0].ty;
-            let msg = decode_message(heap, types, msg_ty, &bytes)?;
+            let msg = decode_encoded_message(heap, types, msg_ty, &bytes)?;
             heap.make_case(types, item_ty, INBOX_TAG_MESSAGE, vec![msg])
                 .map_err(|_| SavedError::Memory)?
         }
@@ -464,6 +493,9 @@ pub(super) fn decode_received_entry(
             heap.make_case(types, item_ty, INBOX_TAG_EXIT, vec![from, r])
                 .map_err(|_| SavedError::Memory)?
         }
+        MailboxEntry::Signal(SignalKind::CodeSwap) => heap
+            .make_case(types, item_ty, INBOX_TAG_CODE_SWAP, Vec::new())
+            .map_err(|_| SavedError::Memory)?,
     };
     heap.make_result(types, result_ty, Ok(item))
         .map_err(|_| SavedError::Memory)
@@ -486,6 +518,79 @@ fn build_exit_reason(
         ExitReason::Killed => heap.make_case(types, reason_ty, EXIT_TAG_KILLED, Vec::new()),
         ExitReason::SimulatedCrash => {
             heap.make_case(types, reason_ty, EXIT_TAG_SIMULATED_CRASH, Vec::new())
+        }
+        ExitReason::CodePurged => {
+            heap.make_case(types, reason_ty, EXIT_TAG_CODE_PURGED, Vec::new())
+        }
+    }
+}
+
+fn validate_encoded_for_swap(
+    bytes: &MessageEncoding,
+    slot_gen: u64,
+    cur_gen: u64,
+    old_msg_ty: u32,
+    cur_msg_schema: &[u8],
+) -> Result<(), SwapStateError> {
+    match bytes {
+        MessageEncoding::SameGen(raw) => {
+            if slot_gen != cur_gen {
+                if raw.len() < 8 || &raw[..4] != b"MOMS" {
+                    return Err(SwapStateError::SchemaMismatch);
+                }
+                let ty = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
+                if ty != old_msg_ty {
+                    return Err(SwapStateError::SchemaMismatch);
+                }
+            }
+            Ok(())
+        }
+        MessageEncoding::CrossGen(raw) => check_process_message_schema(raw, cur_msg_schema)
+            .map_err(|_| SwapStateError::SchemaMismatch),
+    }
+}
+
+pub(super) fn validate_mailbox_transcode(
+    queue: &std::collections::VecDeque<MailboxEntry>,
+    send_waiters: &std::collections::VecDeque<super::types::SendWaiter>,
+    slot_gen: u64,
+    cur_gen: u64,
+    old_msg_ty: u32,
+    cur_msg_schema: &[u8],
+) -> Result<(), SwapStateError> {
+    for entry in queue {
+        if let MailboxEntry::Data { bytes, .. } = entry {
+            validate_encoded_for_swap(bytes, slot_gen, cur_gen, old_msg_ty, cur_msg_schema)?;
+        }
+    }
+    for waiter in send_waiters {
+        validate_encoded_for_swap(&waiter.bytes, slot_gen, cur_gen, old_msg_ty, cur_msg_schema)?;
+    }
+    Ok(())
+}
+
+pub(super) fn commit_mailbox_transcode(
+    queue: &mut std::collections::VecDeque<MailboxEntry>,
+    send_waiters: &mut std::collections::VecDeque<super::types::SendWaiter>,
+    slot_gen: u64,
+    cur_gen: u64,
+    cur_msg_ty: u32,
+) {
+    if slot_gen != cur_gen {
+        let new_ty_bytes = cur_msg_ty.to_le_bytes();
+        for entry in queue.iter_mut() {
+            if let MailboxEntry::Data {
+                bytes: MessageEncoding::SameGen(raw),
+                ..
+            } = entry
+            {
+                raw[4..8].copy_from_slice(&new_ty_bytes);
+            }
+        }
+        for waiter in send_waiters.iter_mut() {
+            if let MessageEncoding::SameGen(raw) = &mut waiter.bytes {
+                raw[4..8].copy_from_slice(&new_ty_bytes);
+            }
         }
     }
 }

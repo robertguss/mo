@@ -105,6 +105,7 @@ enum mo_core_ty_tag {
     MO_CORE_TY_RECEIVE_ERROR,
     MO_CORE_TY_SPAWN_ERROR,
     MO_CORE_TY_PROCESS_ERROR,
+    MO_CORE_TY_SWAP_ERROR,
     MO_CORE_TY_EXIT_REASON,
     MO_CORE_TY_SPAWN_OPTIONS,
     MO_CORE_TY_PID,
@@ -248,11 +249,13 @@ enum mo_core_io_op_tag {
     MO_CORE_IO_OP_EXISTS,
     MO_CORE_IO_OP_WITHIN,
     MO_CORE_PROCESS_OPS(MO_CORE_OP)
+    MO_CORE_IO_OP_MAILBOX_SWAP
 };
 #undef MO_CORE_OP
 struct mo_core_io_op {
     enum mo_core_io_op_tag tag;
     mo_core_ty message;
+    mo_core_ty state;
     bool ro;
 };
 

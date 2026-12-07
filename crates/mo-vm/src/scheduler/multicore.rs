@@ -14,8 +14,8 @@ use mo_def::limits::{
     MO_LIMIT_PROCESS_MAX_MAILBOXES, MO_LIMIT_PROCESS_MAX_MONITORS, MO_LIMIT_PROCESS_MAX_MSG_BYTES,
     MO_LIMIT_PROCESS_REDUCTIONS, MO_LIMIT_SCHEDULER_SPAWN_QUEUE,
 };
-use mo_heap::saved::{SavedError, encode_message};
-use mo_heap::{Heap, HeapError, MailboxHandle, ProcessPid, Value};
+use mo_heap::saved::{SavedError, encode_message, encode_process_message};
+use mo_heap::{Heap, HeapError, HeapObj, MailboxHandle, ProcessPid, Value};
 use mo_host::http_server::{
     AcceptedExchange, HttpServerErr, alloc_accepted_exchange, is_fake_listener, make_http_err,
     prepare_real_accept,
@@ -25,24 +25,30 @@ use mo_host::{
     clock_advance_fake, clock_sleep_validate, finish_blocking_io,
 };
 
-use crate::decode::DecodedCache;
+use crate::code_server::{CodeGeneration, CodeServer, SharedCodeGen, resolve_swap_entry_name};
 use crate::spawn_seed::{SendWorkerClosureSeed, SpawnSeedError, WorkerClosureSeed};
+use crate::swap_state::{
+    RetainedMailbox, SwapStateCtx, SwapStateError, verify_message_schema_equal,
+};
+use crate::upgrade_bridge::{CodeUpgradeReceiver, DrainOutcome, UpgradeCommand};
 use crate::{
     ControlledOutcome, Defect, ExecCtx, Globals, Image, Limits, RegState, VmStack,
     build_defect_from_stack, frame_size_bytes,
 };
 
-use super::Scheduler;
-use super::mailbox::decode_received_entry;
+use super::mailbox::{commit_mailbox_transcode, decode_received_entry, validate_mailbox_transcode};
 use super::types::{
     BlockingIoSuspend, ChildBudget, ClockSleepRequest, ExitReason, IoCompletion, MailboxEntry,
-    MonitorEntry, PROC_ERR_INVALID_TIMEOUT, PROC_ERR_NOT_ALIVE, PROC_ERR_NOT_OWNER,
-    PROC_ERR_TOO_MANY_LINKS, PROC_ERR_TOO_MANY_MONITORS, ProcHeap, ProcessOpRequest, ProcessVm,
-    ProcessesCap, REAL_CANCEL_POLL_MS, RECV_ERR_CLOSED, RECV_ERR_TIMED_OUT, RecvWaiter,
-    SEND_ERR_DEAD, SEND_ERR_FULL, SEND_ERR_TOO_LARGE, SPAWN_ERR_INVALID_OPTIONS,
-    SPAWN_ERR_SHUTDOWN, SPAWN_ERR_TOO_MANY_CHILDREN, SPAWN_ERR_TOO_MANY_MAILBOXES, SendWaiter,
-    SignalKind, StepOutcome, StopWaiter,
+    MessageEncoding, MonitorEntry, PROC_ERR_INVALID_TIMEOUT, PROC_ERR_NOT_ALIVE,
+    PROC_ERR_NOT_OWNER, PROC_ERR_TOO_MANY_LINKS, PROC_ERR_TOO_MANY_MONITORS, ProcHeap,
+    ProcessOpRequest, ProcessVm, ProcessesCap, REAL_CANCEL_POLL_MS, RECV_ERR_CLOSED,
+    RECV_ERR_TIMED_OUT, RecvWaiter, SEND_ERR_DEAD, SEND_ERR_FULL, SEND_ERR_TOO_LARGE,
+    SPAWN_ERR_INVALID_OPTIONS, SPAWN_ERR_SHUTDOWN, SPAWN_ERR_TOO_MANY_CHILDREN,
+    SPAWN_ERR_TOO_MANY_MAILBOXES, SWAP_ERR_ENTRY_NOT_FOUND, SWAP_ERR_NOT_OWNER,
+    SWAP_ERR_SCHEMA_MISMATCH, SWAP_ERR_UNTRANSFERABLE_STATE, SendWaiter, SignalKind, StepOutcome,
+    StopWaiter,
 };
+use super::{PendingDrain, Scheduler};
 
 enum SpawnKind {
     Process {
@@ -57,6 +63,7 @@ enum SpawnKind {
 
 struct SpawnJob {
     pid: u64,
+    generation: u64,
     child_heap_limit: usize,
     kind: SpawnKind,
 }
@@ -101,6 +108,8 @@ enum WorkerEvent {
         reason: String,
     },
     IoComplete(IoCompletion),
+    SyncCodeServer,
+    ReclaimOld,
 }
 
 const _: fn() = || {
@@ -185,6 +194,8 @@ enum MetaWait {
 }
 
 struct ProcMeta {
+    generation: u64,
+    code_swap_pending: bool,
     owner_worker: Option<usize>,
     owned_mailboxes: Vec<u64>,
     trap_exits_mailboxes: Vec<u64>,
@@ -205,6 +216,8 @@ impl ProcMeta {
 
 struct SharedMailbox {
     owner_pid: u64,
+    generation: u64,
+    msg_ty: u32,
     capacity: usize,
     queue: VecDeque<MailboxEntry>,
     data_count: usize,
@@ -215,7 +228,12 @@ struct SharedMailbox {
 }
 
 struct CoordState {
+    current_gen: Arc<SharedCodeGen>,
+    old_gen: Option<Arc<SharedCodeGen>>,
+    old_process_count: usize,
+    pending_drain: Option<PendingDrain>,
     procs: HashMap<u64, ProcMeta>,
+    active_main_pid: u64,
     mailboxes: HashMap<u64, SharedMailbox>,
     monitors: HashMap<u64, MonitorEntry>,
     last_exit_reasons: HashMap<u64, ExitReason>,
@@ -235,6 +253,34 @@ struct CoordState {
 }
 
 impl CoordState {
+    fn release_old_process_slot(
+        &mut self,
+        wakes: &mut Vec<(usize, WorkerEvent)>,
+        worker_count: usize,
+    ) {
+        self.old_process_count = self.old_process_count.saturating_sub(1);
+        if self.old_process_count == 0 {
+            self.old_gen = None;
+            for wid in 0..worker_count {
+                wakes.push((wid, WorkerEvent::ReclaimOld));
+            }
+            if let Some(drain) = self.pending_drain.take() {
+                let _ = drain.reply.send(Ok(DrainOutcome::Drained));
+            }
+        }
+    }
+
+    fn pinned_old_pids(&self) -> Vec<u64> {
+        let cur = self.current_gen.id;
+        let mut pids: Vec<u64> = self
+            .procs
+            .iter()
+            .filter(|(_, p)| p.generation != cur)
+            .map(|(&pid, _)| pid)
+            .collect();
+        pids.sort_unstable();
+        pids
+    }
     fn track_bound_cap(&mut self, cap: &Arc<ProcessesCap>) {
         let ptr = Arc::as_ptr(cap);
         if !self.bound_caps.iter().any(|c| Arc::as_ptr(c) == ptr) {
@@ -368,7 +414,7 @@ impl CoordState {
         wakes: &mut Vec<(usize, WorkerEvent)>,
         mailbox_id: u64,
         sender_pid: u64,
-        bytes: Vec<u8>,
+        bytes: MessageEncoding,
     ) {
         let Some(slot) = self.mailboxes.get_mut(&mailbox_id) else {
             return;
@@ -487,11 +533,12 @@ impl CoordState {
         wakes: &mut Vec<(usize, WorkerEvent)>,
         initial_pid: u64,
         initial_reason: ExitReason,
+        worker_count: usize,
     ) {
         let mut queue = VecDeque::new();
         queue.push_back((initial_pid, initial_reason));
         while let Some((dead_pid, reason)) = queue.pop_front() {
-            if dead_pid == 0 {
+            if dead_pid == self.active_main_pid {
                 wakes.push((
                     0,
                     WorkerEvent::RootKilled {
@@ -503,9 +550,10 @@ impl CoordState {
             let Some(mut dead) = self.procs.remove(&dead_pid) else {
                 continue;
             };
+            let dead_gen = dead.generation;
             self.record_exit_reason(dead_pid, reason.clone());
-            self.live_children = self.live_children.saturating_sub(1);
             if let Some(budget) = dead.budget.take() {
+                self.live_children = self.live_children.saturating_sub(1);
                 budget.release();
             }
             if let Some(w) = dead.owner_worker {
@@ -596,6 +644,9 @@ impl CoordState {
                     queue.push_back((linked_pid, reason.clone()));
                 }
             }
+            if dead_gen != self.current_gen.id {
+                self.release_old_process_slot(wakes, worker_count);
+            }
         }
     }
 
@@ -605,7 +656,7 @@ impl CoordState {
         queue: &mut VecDeque<(u64, ExitReason)>,
         overflow_pid: u64,
     ) {
-        if overflow_pid == 0 {
+        if overflow_pid == self.active_main_pid {
             wakes.push((
                 0,
                 WorkerEvent::RootKilled {
@@ -820,6 +871,7 @@ enum LocalProcState {
 }
 
 struct LocalProc<'a> {
+    generation: u64,
     heap: ProcHeap<'a>,
     limits: Limits,
     stack: VmStack,
@@ -830,10 +882,12 @@ struct LocalProc<'a> {
 struct WorkerRuntime<'a, 'k, 'f> {
     worker_id: usize,
     hub: Arc<Hub>,
-    image: &'a Image,
+    code_server: CodeServer<'a>,
+    upgrade_rx: Option<CodeUpgradeReceiver>,
     host: &'a mut HostContext,
     keep_running: Option<&'k mut (dyn FnMut() -> bool + 'f)>,
     procs: HashMap<u64, LocalProc<'a>>,
+    active_main_pid: u64,
     ready: VecDeque<u64>,
     dropped_mailboxes: Rc<RefCell<Vec<u64>>>,
     timers: BTreeMap<(u64, u64), LocalTimerEvent>,
@@ -843,6 +897,56 @@ struct WorkerRuntime<'a, 'k, 'f> {
 }
 
 impl<'a> WorkerRuntime<'a, '_, '_> {
+    fn image_for_gen(&self, gen_id: u64) -> &Image {
+        self.code_server
+            .get(gen_id)
+            .unwrap_or_else(|| self.code_server.current())
+            .image()
+    }
+
+    fn file_for_gen(&self, gen_id: u64) -> &BytecodeFile {
+        self.image_for_gen(gen_id).file()
+    }
+
+    fn sync_code_server(&mut self) {
+        let (cur_shared, old_shared) = {
+            let st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (Arc::clone(&st.current_gen), st.old_gen.clone())
+        };
+        if self.code_server.current_id() == cur_shared.id {
+            if old_shared.is_none() && self.code_server.has_old() {
+                self.code_server.reclaim_old();
+            }
+            return;
+        }
+        let Ok(cur_img) = Image::init_worker(
+            Arc::clone(&cur_shared.file),
+            Arc::clone(&cur_shared.decoded),
+            self.hub.root_limits,
+        ) else {
+            return;
+        };
+        let new_cur = CodeGeneration::from_shared(&cur_shared, cur_img);
+        let new_old = old_shared.and_then(|old_s| {
+            if self.code_server.current_id() == old_s.id {
+                Some(self.code_server.current().clone_shallow())
+            } else {
+                Image::init_worker(
+                    Arc::clone(&old_s.file),
+                    Arc::clone(&old_s.decoded),
+                    self.hub.root_limits,
+                )
+                .ok()
+                .map(|img| CodeGeneration::from_shared(&old_s, img))
+            }
+        });
+        self.code_server.replace_slots(new_cur, new_old);
+    }
+
     fn set_busy(&mut self) {
         if self.idle_marked {
             if self.worker_id < 64 {
@@ -882,6 +986,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
         let all_idle = st.busy_workers == 0
             && st.total_timers == 0
             && st.total_in_flight_io == 0
+            && st.pending_drain.is_none()
             && self.hub.pending_spawns.load(Ordering::SeqCst) == 0
             && self.hub.pending_events.load(Ordering::SeqCst) == 0;
         let notify_root = self.worker_id != 0 && all_idle;
@@ -1059,7 +1164,8 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
             }
             WorkerEvent::RootKilled { reason } => {
                 if self.worker_id == 0 && self.root_outcome.is_none() {
-                    let defect = self.build_proc_defect(0, reason, None, 0, None);
+                    let defect =
+                        self.build_proc_defect(self.active_main_pid, reason, None, 0, None);
                     self.root_outcome = Some(ControlledOutcome::Stopped(defect));
                 }
             }
@@ -1073,6 +1179,9 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                     st.total_in_flight_io = st.total_in_flight_io.saturating_sub(1);
                 }
                 self.apply_io_completion(done);
+            }
+            WorkerEvent::SyncCodeServer | WorkerEvent::ReclaimOld => {
+                self.sync_code_server();
             }
         }
     }
@@ -1282,24 +1391,15 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            st.terminate_process(&mut wakes, pid, reason);
+            st.terminate_process(&mut wakes, pid, reason, self.hub.worker_count);
         }
-        let mut local_wakes = Vec::new();
-        let mut remote_wakes = Vec::new();
-        for (w, ev) in wakes {
-            if w == self.worker_id {
-                local_wakes.push(ev);
-            } else {
-                remote_wakes.push((w, ev));
-            }
-        }
-        self.hub.deliver_wakes(remote_wakes);
-        for ev in local_wakes {
-            self.apply_worker_event(ev);
-        }
+        self.deliver_split_wakes(wakes);
     }
 
     fn claim_and_materialize(&mut self, job: SpawnJob) {
+        if self.code_server.get(job.generation).is_none() {
+            self.sync_code_server();
+        }
         let claimed = {
             let mut st = self
                 .hub
@@ -1325,15 +1425,24 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
         let init = match job.kind {
             SpawnKind::Process { mailbox_id, seed } => match seed {
                 None => Err(ExitReason::OutOfMemory),
-                Some(seed) => {
-                    self.init_send_child_stack(seed, &child_heap, child_limits, job.pid, mailbox_id)
-                }
+                Some(seed) => self.init_send_child_stack(
+                    job.generation,
+                    seed,
+                    &child_heap,
+                    child_limits,
+                    job.pid,
+                    mailbox_id,
+                ),
             },
             SpawnKind::HttpExchange { accepted, seed } => match seed {
                 None => Err(ExitReason::OutOfMemory),
-                Some(seed) => {
-                    self.init_send_http_child_stack(seed, &child_heap, child_limits, accepted)
-                }
+                Some(seed) => self.init_send_http_child_stack(
+                    job.generation,
+                    seed,
+                    &child_heap,
+                    child_limits,
+                    accepted,
+                ),
             },
         };
         match init {
@@ -1341,6 +1450,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 self.procs.insert(
                     job.pid,
                     LocalProc {
+                        generation: job.generation,
                         heap: ProcHeap::Owned(child_heap),
                         limits: child_limits,
                         stack,
@@ -1361,6 +1471,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
 
     fn init_send_child_stack(
         &mut self,
+        gen_id: u64,
         seed: SendWorkerClosureSeed,
         child_heap: &Heap,
         child_limits: Limits,
@@ -1368,7 +1479,8 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
         mailbox_id: u64,
     ) -> Result<(VmStack, usize), ExitReason> {
         let seed_fn = seed.function;
-        let fn_def = &self.image.file.functions[seed_fn as usize];
+        let file = self.code_server.file_for(gen_id);
+        let fn_def = &file.functions[seed_fn as usize];
         let stack_bytes = frame_size_bytes(fn_def.register_types.len());
         if child_limits.call_depth < 1 || stack_bytes > child_limits.stack_size {
             return Err(ExitReason::stopped("out of stack"));
@@ -1386,16 +1498,15 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 }),
             )
             .map_err(|_| ExitReason::OutOfMemory)?;
-        let closure_val = seed
-            .restore(child_heap, &self.image.file.types, self.host)
-            .map_err(|err| match err {
-                SpawnSeedError::OutOfMemory | SpawnSeedError::ChildOutOfMemory => {
-                    ExitReason::OutOfMemory
-                }
-                _ => ExitReason::stopped("failed to restore worker closure"),
-            })?;
-        let mut stack =
-            VmStack::with_initial_frame(&self.image.file, seed_fn, vec![mbox_val], stack_bytes);
+        let closure_val =
+            seed.restore(child_heap, &file.types, self.host)
+                .map_err(|err| match err {
+                    SpawnSeedError::OutOfMemory | SpawnSeedError::ChildOutOfMemory => {
+                        ExitReason::OutOfMemory
+                    }
+                    _ => ExitReason::stopped("failed to restore worker closure"),
+                })?;
+        let mut stack = VmStack::with_initial_frame(file, seed_fn, vec![mbox_val], stack_bytes);
         let env_slot = fn_def.parameters.len();
         if env_slot < stack.regs.len() {
             stack.regs[env_slot] = closure_val;
@@ -1406,6 +1517,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
 
     fn init_local_child_stack(
         &mut self,
+        gen_id: u64,
         seed: WorkerClosureSeed,
         child_heap: &Heap,
         child_limits: Limits,
@@ -1413,7 +1525,8 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
         mailbox_id: u64,
     ) -> Result<(VmStack, usize), ExitReason> {
         let seed_fn = seed.function;
-        let fn_def = &self.image.file.functions[seed_fn as usize];
+        let file = self.code_server.file_for(gen_id);
+        let fn_def = &file.functions[seed_fn as usize];
         let stack_bytes = frame_size_bytes(fn_def.register_types.len());
         if child_limits.call_depth < 1 || stack_bytes > child_limits.stack_size {
             return Err(ExitReason::stopped("out of stack"));
@@ -1431,16 +1544,15 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 }),
             )
             .map_err(|_| ExitReason::OutOfMemory)?;
-        let closure_val = seed
-            .restore(child_heap, &self.image.file.types, self.host)
-            .map_err(|err| match err {
-                SpawnSeedError::OutOfMemory | SpawnSeedError::ChildOutOfMemory => {
-                    ExitReason::OutOfMemory
-                }
-                _ => ExitReason::stopped("failed to restore worker closure"),
-            })?;
-        let mut stack =
-            VmStack::with_initial_frame(&self.image.file, seed_fn, vec![mbox_val], stack_bytes);
+        let closure_val =
+            seed.restore(child_heap, &file.types, self.host)
+                .map_err(|err| match err {
+                    SpawnSeedError::OutOfMemory | SpawnSeedError::ChildOutOfMemory => {
+                        ExitReason::OutOfMemory
+                    }
+                    _ => ExitReason::stopped("failed to restore worker closure"),
+                })?;
+        let mut stack = VmStack::with_initial_frame(file, seed_fn, vec![mbox_val], stack_bytes);
         let env_slot = fn_def.parameters.len();
         if env_slot < stack.regs.len() {
             stack.regs[env_slot] = closure_val;
@@ -1451,29 +1563,30 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
 
     fn init_send_http_child_stack(
         &mut self,
+        gen_id: u64,
         seed: SendWorkerClosureSeed,
         child_heap: &Heap,
         child_limits: Limits,
         accepted: AcceptedExchange,
     ) -> Result<(VmStack, usize), ExitReason> {
         let seed_fn = seed.function;
-        let fn_def = &self.image.file.functions[seed_fn as usize];
+        let file = self.code_server.file_for(gen_id);
+        let fn_def = &file.functions[seed_fn as usize];
         let stack_bytes = frame_size_bytes(fn_def.register_types.len());
         if child_limits.call_depth < 1 || stack_bytes > child_limits.stack_size {
             return Err(ExitReason::stopped("out of stack"));
         }
         let ex_val = alloc_accepted_exchange(child_heap, fn_def.parameters[0].ty, accepted)
             .map_err(|_| ExitReason::OutOfMemory)?;
-        let closure_val = seed
-            .restore(child_heap, &self.image.file.types, self.host)
-            .map_err(|err| match err {
-                SpawnSeedError::OutOfMemory | SpawnSeedError::ChildOutOfMemory => {
-                    ExitReason::OutOfMemory
-                }
-                _ => ExitReason::stopped("failed to restore handler closure"),
-            })?;
-        let mut stack =
-            VmStack::with_initial_frame(&self.image.file, seed_fn, vec![ex_val], stack_bytes);
+        let closure_val =
+            seed.restore(child_heap, &file.types, self.host)
+                .map_err(|err| match err {
+                    SpawnSeedError::OutOfMemory | SpawnSeedError::ChildOutOfMemory => {
+                        ExitReason::OutOfMemory
+                    }
+                    _ => ExitReason::stopped("failed to restore handler closure"),
+                })?;
+        let mut stack = VmStack::with_initial_frame(file, seed_fn, vec![ex_val], stack_bytes);
         let env_slot = fn_def.parameters.len();
         if env_slot < stack.regs.len() {
             stack.regs[env_slot] = closure_val;
@@ -1484,29 +1597,30 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
 
     fn init_local_http_child_stack(
         &mut self,
+        gen_id: u64,
         seed: WorkerClosureSeed,
         child_heap: &Heap,
         child_limits: Limits,
         accepted: AcceptedExchange,
     ) -> Result<(VmStack, usize), ExitReason> {
         let seed_fn = seed.function;
-        let fn_def = &self.image.file.functions[seed_fn as usize];
+        let file = self.code_server.file_for(gen_id);
+        let fn_def = &file.functions[seed_fn as usize];
         let stack_bytes = frame_size_bytes(fn_def.register_types.len());
         if child_limits.call_depth < 1 || stack_bytes > child_limits.stack_size {
             return Err(ExitReason::stopped("out of stack"));
         }
         let ex_val = alloc_accepted_exchange(child_heap, fn_def.parameters[0].ty, accepted)
             .map_err(|_| ExitReason::OutOfMemory)?;
-        let closure_val = seed
-            .restore(child_heap, &self.image.file.types, self.host)
-            .map_err(|err| match err {
-                SpawnSeedError::OutOfMemory | SpawnSeedError::ChildOutOfMemory => {
-                    ExitReason::OutOfMemory
-                }
-                _ => ExitReason::stopped("failed to restore handler closure"),
-            })?;
-        let mut stack =
-            VmStack::with_initial_frame(&self.image.file, seed_fn, vec![ex_val], stack_bytes);
+        let closure_val =
+            seed.restore(child_heap, &file.types, self.host)
+                .map_err(|err| match err {
+                    SpawnSeedError::OutOfMemory | SpawnSeedError::ChildOutOfMemory => {
+                        ExitReason::OutOfMemory
+                    }
+                    _ => ExitReason::stopped("failed to restore handler closure"),
+                })?;
+        let mut stack = VmStack::with_initial_frame(file, seed_fn, vec![ex_val], stack_bytes);
         let env_slot = fn_def.parameters.len();
         if env_slot < stack.regs.len() {
             stack.regs[env_slot] = closure_val;
@@ -1532,6 +1646,10 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
 
             self.drain_dropped_mailboxes();
             self.drain_inbox_events();
+            if self.worker_id == 0 {
+                self.poll_upgrade_commands();
+                self.check_pending_drain();
+            }
             self.fire_due_timers();
 
             if self.worker_id == 0
@@ -1557,7 +1675,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
             }
 
             if self.worker_id == 0 {
-                if !self.procs.contains_key(&0) {
+                if !self.procs.contains_key(&self.active_main_pid) {
                     return Some(
                         self.root_outcome
                             .take()
@@ -1575,7 +1693,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
 
             if self.set_idle_and_check_deadlock() {
                 return Some(ControlledOutcome::Stopped(self.build_proc_defect(
-                    0,
+                    self.active_main_pid,
                     "internal error: scheduler deadlock".to_string(),
                     None,
                     0,
@@ -1597,14 +1715,300 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 .keys()
                 .next()
                 .map(|&(deadline, _)| Duration::from_micros(deadline.saturating_sub(now)));
+            let drain_wait = if self.worker_id == 0 {
+                let st = self
+                    .hub
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                st.pending_drain
+                    .as_ref()
+                    .map(|d| d.deadline.saturating_duration_since(Instant::now()))
+            } else {
+                None
+            };
+            let combined_wait = match (next_timer_wait, drain_wait) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
             let wait_dur = if self.worker_id == 0 && self.keep_running.is_some() {
                 let cap = Duration::from_millis(REAL_CANCEL_POLL_MS);
-                Some(next_timer_wait.map_or(cap, |d| d.min(cap)))
+                Some(combined_wait.map_or(cap, |d| d.min(cap)))
             } else {
-                next_timer_wait
+                combined_wait
             };
             self.hub.wakes[self.worker_id].wait(wait_dur);
             self.set_busy();
+        }
+    }
+
+    fn poll_upgrade_commands(&mut self) {
+        let mut cmds = Vec::new();
+        if let Some(ref rx) = self.upgrade_rx {
+            while let Ok(cmd) = rx.rx.try_recv() {
+                cmds.push(cmd);
+            }
+        }
+        for cmd in cmds {
+            match cmd {
+                UpgradeCommand::DrainOld {
+                    timeout_ms,
+                    force_purge,
+                    reply,
+                } => {
+                    let check_now = {
+                        let mut st = self
+                            .hub
+                            .state
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        if st.old_gen.is_none() {
+                            let _ = reply.send(Ok(DrainOutcome::Drained));
+                            false
+                        } else if st.pending_drain.is_some() {
+                            let pinned = st.pinned_old_pids();
+                            let _ = reply.send(Err(pinned));
+                            false
+                        } else {
+                            st.pending_drain = Some(PendingDrain {
+                                deadline: Instant::now() + Duration::from_millis(timeout_ms),
+                                force_purge,
+                                reply,
+                            });
+                            true
+                        }
+                    };
+                    if check_now {
+                        self.check_pending_drain();
+                    }
+                }
+                UpgradeCommand::Activate {
+                    wire,
+                    main_fn,
+                    actors_by_name,
+                    external_actors,
+                    reply,
+                } => {
+                    let has_old = {
+                        let st = self
+                            .hub
+                            .state
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        st.old_gen.is_some()
+                    };
+                    if has_old {
+                        let _ = reply.send(Err(
+                            "old generation is still active; drain before activating".to_string(),
+                        ));
+                        continue;
+                    }
+                    let file = match mo_bytecode::load(&wire) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            let _ = reply.send(Err(format!("invalid upgrade bytecode: {e}")));
+                            continue;
+                        }
+                    };
+                    let image = match Image::init(file, self.hub.root_limits) {
+                        Ok(img) => img,
+                        Err(e) => {
+                            let _ = reply.send(Err(format!(
+                                "failed to initialize upgrade image: {}",
+                                e.1.reason
+                            )));
+                            continue;
+                        }
+                    };
+                    let new_gen_id = self.code_server.current_id() + 1;
+                    let new_gen = CodeGeneration::owned(
+                        new_gen_id,
+                        image,
+                        Some(main_fn),
+                        actors_by_name,
+                        external_actors,
+                    );
+                    let shared = SharedCodeGen::from_generation(&new_gen);
+                    self.code_server.promote(new_gen);
+
+                    let mut wakes = Vec::new();
+                    {
+                        let mut st = self
+                            .hub
+                            .state
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        let prev = std::mem::replace(&mut st.current_gen, shared);
+                        st.old_gen = Some(prev);
+                        st.old_process_count = st.procs.len();
+                        let mut mboxes_to_signal = Vec::new();
+                        for meta in st.procs.values_mut() {
+                            meta.code_swap_pending = true;
+                            mboxes_to_signal.extend_from_slice(&meta.owned_mailboxes);
+                        }
+                        let mut overflow_queue = VecDeque::new();
+                        for mbox_id in mboxes_to_signal {
+                            if let Err(victim) =
+                                st.try_enqueue_signal(&mut wakes, mbox_id, SignalKind::CodeSwap)
+                            {
+                                st.enqueue_overflow_victim(&mut wakes, &mut overflow_queue, victim);
+                            }
+                        }
+                        while let Some((vpid, vreason)) = overflow_queue.pop_front() {
+                            st.terminate_process(&mut wakes, vpid, vreason, self.hub.worker_count);
+                        }
+                        for wid in 1..self.hub.worker_count {
+                            wakes.push((wid, WorkerEvent::SyncCodeServer));
+                        }
+                        if st.old_process_count == 0 {
+                            st.old_gen = None;
+                            for wid in 0..self.hub.worker_count {
+                                wakes.push((wid, WorkerEvent::ReclaimOld));
+                            }
+                        }
+                    }
+                    self.deliver_split_wakes(wakes);
+                    let spawn_res = self.spawn_upgraded_main().map(|()| new_gen_id);
+                    let _ = reply.send(spawn_res);
+                }
+            }
+        }
+    }
+
+    fn check_pending_drain(&mut self) {
+        let mut wakes = Vec::new();
+        let mut purge_reply = None;
+        {
+            let mut st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(ref drain) = st.pending_drain else {
+                return;
+            };
+            if st.old_process_count == 0 || st.old_gen.is_none() {
+                st.old_gen = None;
+                for wid in 0..self.hub.worker_count {
+                    wakes.push((wid, WorkerEvent::ReclaimOld));
+                }
+                if let Some(drain) = st.pending_drain.take() {
+                    let _ = drain.reply.send(Ok(DrainOutcome::Drained));
+                }
+            } else if Instant::now() >= drain.deadline {
+                let Some(drain) = st.pending_drain.take() else {
+                    return;
+                };
+                let pinned = st.pinned_old_pids();
+                if !drain.force_purge {
+                    let _ = drain.reply.send(Err(pinned));
+                } else {
+                    let count = pinned.len();
+                    let active_main = st.active_main_pid;
+                    for pid in pinned {
+                        if pid != active_main && st.procs.contains_key(&pid) {
+                            st.terminate_process(
+                                &mut wakes,
+                                pid,
+                                ExitReason::CodePurged,
+                                self.hub.worker_count,
+                            );
+                        }
+                    }
+                    purge_reply = Some((drain.reply, count));
+                }
+            }
+        }
+        self.deliver_split_wakes(wakes);
+        if let Some((reply, count)) = purge_reply {
+            let _ = reply.send(Ok(DrainOutcome::Purged { count }));
+        }
+    }
+
+    fn spawn_upgraded_main(&mut self) -> Result<(), String> {
+        self.sync_code_server();
+        let cur_id = self.code_server.current_id();
+        let cur = self.code_server.current();
+        let Some(main_fn) = cur.main_fn else {
+            return Err("new code generation has no main entry".to_string());
+        };
+        let new_heap =
+            Heap::new_with_hash_key(self.hub.root_limits.heap_size, self.hub.root_hash_key);
+        let built = crate::build_main_entry_stack(
+            cur.image(),
+            main_fn,
+            &cur.actors_by_name,
+            &cur.external_actors,
+            &new_heap,
+            self.host,
+            self.hub.root_limits,
+        );
+        match built {
+            Ok((stack, stack_bytes)) => {
+                let init_vals = stack.regs.clone();
+                let new_pid = {
+                    let mut st = self
+                        .hub
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let pid = st.next_pid;
+                    st.next_pid += 1;
+                    st.procs.insert(
+                        pid,
+                        ProcMeta {
+                            generation: cur_id,
+                            code_swap_pending: false,
+                            owner_worker: Some(0),
+                            wait: MetaWait::None,
+                            owned_mailboxes: Vec::new(),
+                            trap_exits_mailboxes: Vec::new(),
+                            links: BTreeSet::new(),
+                            outgoing_monitors: BTreeSet::new(),
+                            incoming_monitors: BTreeSet::new(),
+                            stop_waiters: Vec::new(),
+                            budget: None,
+                            pending_events: VecDeque::new(),
+                        },
+                    );
+                    st.active_main_pid = pid;
+                    pid
+                };
+                self.procs.insert(
+                    new_pid,
+                    LocalProc {
+                        generation: cur_id,
+                        heap: ProcHeap::Owned(new_heap),
+                        limits: self.hub.root_limits,
+                        stack,
+                        stack_bytes,
+                        state: LocalProcState::Runnable,
+                    },
+                );
+                self.active_main_pid = new_pid;
+                for val in &init_vals {
+                    if let Value::Ref(r) = val
+                        && let HeapObj::Capability(cap) = r.obj()
+                    {
+                        match cap.kind {
+                            Capability::Clock => self.host.register_fake_clock(val),
+                            Capability::Processes => {
+                                let _ = self.bind_processes_cap(val);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                self.ready.push_back(new_pid);
+                Ok(())
+            }
+            Err(defect) => {
+                let msg = defect.reason.clone();
+                self.root_outcome = Some(ControlledOutcome::Stopped(*defect));
+                Err(msg)
+            }
         }
     }
 
@@ -1643,12 +2047,13 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
             return;
         };
         let (step_outcome, executed) = {
+            let img = self.code_server.image_for(proc.generation);
             let mut ctx = ExecCtx {
-                file: &self.image.file,
-                decoded: &self.image.decoded,
-                constants: &self.image.constants,
-                captureless: &self.image.captureless_closures,
-                globals: Globals::ReadOnly(&self.image.globals),
+                file: &img.file,
+                decoded: &img.decoded,
+                constants: &img.constants,
+                captureless: &img.captureless_closures,
+                globals: Globals::ReadOnly(&img.globals),
                 heap: proc.heap.as_heap(),
                 host: self.host,
                 limits: proc.limits,
@@ -1702,7 +2107,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
     }
 
     fn handle_process_done(&mut self, pid: u64, outcome: ControlledOutcome) {
-        if pid == 0 {
+        if self.worker_id == 0 && pid == self.active_main_pid {
             self.root_outcome = Some(outcome);
             return;
         }
@@ -1812,15 +2217,16 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
         else {
             return;
         };
-        let res = finish_blocking_io(
-            proc.heap.as_heap(),
-            &self.image.file.types,
-            *pending,
-            completion.done,
-        );
+        let proc_gen = proc.generation;
+        let file = self
+            .code_server
+            .get(proc_gen)
+            .unwrap_or_else(|| self.code_server.current())
+            .file();
+        let res = finish_blocking_io(proc.heap.as_heap(), &file.types, *pending, completion.done);
         match res {
             Ok(val) => {
-                complete_host_op_local(&self.image.file, proc, dest_reg, next_pc, val);
+                complete_host_op_local(file, proc, dest_reg, next_pc, val);
                 self.ready.push_back(completion.pid);
             }
             Err(err) => self.handle_host_error(completion.pid, err),
@@ -1920,9 +2326,341 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
             HostOpId::MailboxTrapExits => self.op_mailbox_trap_exits(pid, req),
             HostOpId::MailboxLen => self.op_mailbox_len(pid, req),
             HostOpId::MailboxClose => self.op_mailbox_close(pid, req),
+            HostOpId::ProcessSwap => self.op_process_swap(pid, req),
+            HostOpId::ProcessCodeUpgraded => self.op_code_upgraded(pid, req),
             HostOpId::HttpListenerAcceptSpawn => self.op_http_accept_spawn(pid, req),
             _ => self.fail_bug(pid, "unsupported scheduler operation in multi-core mode"),
         }
+    }
+
+    fn op_code_upgraded(&mut self, pid: u64, req: ProcessOpRequest) {
+        let upgraded = if self.bind_processes_cap(&req.args[0]).is_some() {
+            let st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            st.procs
+                .get(&pid)
+                .is_some_and(|m| m.code_swap_pending || m.generation != st.current_gen.id)
+        } else {
+            false
+        };
+        self.finish_op_ok(pid, req.dest_reg, req.next_pc, Value::Bool(upgraded));
+    }
+
+    fn op_process_swap(&mut self, pid: u64, req: ProcessOpRequest) {
+        self.sync_code_server();
+        let Some(mbox) = req.args[0]
+            .as_capability()
+            .inner
+            .downcast_ref::<MailboxHandle>()
+        else {
+            self.finish_unit_enum_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                SWAP_ERR_NOT_OWNER,
+                true,
+            );
+            return;
+        };
+        let primary_mailbox_id = mbox.mailbox_id;
+        if mbox.scheduler_id != self.hub.scheduler_id || mbox.owner_pid != pid {
+            self.finish_unit_enum_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                SWAP_ERR_NOT_OWNER,
+                true,
+            );
+            return;
+        }
+        let Some((old_gen, proc_limits)) = self.procs.get(&pid).map(|p| (p.generation, p.limits))
+        else {
+            return;
+        };
+        let cur_gen = self.code_server.current_id();
+        let Some(old_slot) = self.code_server.get(old_gen) else {
+            self.finish_unit_enum_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                SWAP_ERR_ENTRY_NOT_FOUND,
+                true,
+            );
+            return;
+        };
+        let Some(entry_name) = resolve_swap_entry_name(old_slot.file(), &req.args[1]) else {
+            self.finish_unit_enum_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                SWAP_ERR_ENTRY_NOT_FOUND,
+                true,
+            );
+            return;
+        };
+        let cur_slot = self.code_server.current();
+        let Some(&new_fn_idx) = cur_slot.fn_by_name.get(&entry_name) else {
+            self.finish_unit_enum_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                SWAP_ERR_ENTRY_NOT_FOUND,
+                true,
+            );
+            return;
+        };
+        let cur_file = cur_slot.file();
+        let cur_fn = &cur_file.functions[new_fn_idx as usize];
+        if cur_fn.parameters.len() != 2
+            || cur_file.types.get(cur_fn.parameters[0].ty).capability != Some(Capability::Mailbox)
+            || cur_file.types.get(cur_fn.result_type).kind != mo_bytecode::TypeKind::Unit
+        {
+            self.finish_unit_enum_err(
+                pid,
+                req.dest_reg,
+                req.result_ty,
+                req.next_pc,
+                SWAP_ERR_SCHEMA_MISMATCH,
+                true,
+            );
+            return;
+        }
+
+        let old_file = old_slot.file();
+        let old_mbox_ty = req.arg_types[0];
+        let old_msg_ty = old_file.types.get(old_mbox_ty).parameters[0];
+        let cur_mbox_ty = cur_fn.parameters[0].ty;
+        let cur_msg_ty = cur_file.types.get(cur_mbox_ty).parameters[0];
+        let old_state_ty = req.arg_types[2];
+        let cur_state_ty = cur_fn.parameters[1].ty;
+
+        let primary_schema = match verify_message_schema_equal(
+            &old_file.types,
+            old_msg_ty,
+            &cur_file.types,
+            cur_msg_ty,
+        ) {
+            Ok(s) => s,
+            Err(_) => {
+                self.finish_unit_enum_err(
+                    pid,
+                    req.dest_reg,
+                    req.result_ty,
+                    req.next_pc,
+                    SWAP_ERR_SCHEMA_MISMATCH,
+                    true,
+                );
+                return;
+            }
+        };
+
+        let stack_bytes = frame_size_bytes(cur_fn.register_types.len());
+        if proc_limits.call_depth < 1 || stack_bytes > proc_limits.stack_size {
+            self.fail_bug(pid, "out of stack");
+            return;
+        }
+
+        let new_heap = Heap::new_with_hash_key(proc_limits.heap_size, self.hub.root_hash_key);
+        let new_inbox = match new_heap.alloc_capability(
+            Capability::Mailbox,
+            cur_mbox_ty,
+            Rc::clone(&req.args[0].as_capability().inner),
+        ) {
+            Ok(v) => v,
+            Err(_) => {
+                self.handle_oom(pid);
+                return;
+            }
+        };
+
+        let rehydrate_res = {
+            let Some(proc) = self.procs.get(&pid) else {
+                return;
+            };
+            let mut swap_ctx = SwapStateCtx::new(
+                old_file,
+                cur_file,
+                &old_slot.actors_by_name,
+                &cur_slot.actors_by_name,
+                &cur_slot.external_actors,
+                old_gen == cur_gen,
+                self.hub.scheduler_id,
+                pid,
+                proc.heap.as_heap(),
+                &new_heap,
+            );
+            swap_ctx.retained_mailboxes.push(RetainedMailbox {
+                mailbox_id: primary_mailbox_id,
+                old_msg_ty,
+                cur_msg_ty,
+            });
+            swap_ctx
+                .rehydrate(old_state_ty, cur_state_ty, &req.args[2])
+                .map(|val| (val, swap_ctx.retained_mailboxes))
+        };
+        let (new_state, retained_mailboxes) = match rehydrate_res {
+            Ok(pair) => pair,
+            Err(SwapStateError::NotOwner) => {
+                self.finish_unit_enum_err(
+                    pid,
+                    req.dest_reg,
+                    req.result_ty,
+                    req.next_pc,
+                    SWAP_ERR_NOT_OWNER,
+                    true,
+                );
+                return;
+            }
+            Err(SwapStateError::SchemaMismatch) => {
+                self.finish_unit_enum_err(
+                    pid,
+                    req.dest_reg,
+                    req.result_ty,
+                    req.next_pc,
+                    SWAP_ERR_SCHEMA_MISMATCH,
+                    true,
+                );
+                return;
+            }
+            Err(SwapStateError::UntransferableState) => {
+                self.finish_unit_enum_err(
+                    pid,
+                    req.dest_reg,
+                    req.result_ty,
+                    req.next_pc,
+                    SWAP_ERR_UNTRANSFERABLE_STATE,
+                    true,
+                );
+                return;
+            }
+            Err(SwapStateError::OutOfMemory) => {
+                self.handle_oom(pid);
+                return;
+            }
+        };
+
+        let mut retained_schemas: Vec<(RetainedMailbox, Vec<u8>)> =
+            Vec::with_capacity(retained_mailboxes.len());
+        for rm in retained_mailboxes {
+            if rm.mailbox_id == primary_mailbox_id {
+                retained_schemas.push((rm, primary_schema.clone()));
+            } else {
+                match verify_message_schema_equal(
+                    &old_file.types,
+                    rm.old_msg_ty,
+                    &cur_file.types,
+                    rm.cur_msg_ty,
+                ) {
+                    Ok(s) => retained_schemas.push((rm, s)),
+                    Err(_) => {
+                        self.finish_unit_enum_err(
+                            pid,
+                            req.dest_reg,
+                            req.result_ty,
+                            req.next_pc,
+                            SWAP_ERR_SCHEMA_MISMATCH,
+                            true,
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+
+        let new_stack = VmStack::with_initial_frame(
+            cur_file,
+            new_fn_idx,
+            vec![new_inbox, new_state],
+            stack_bytes,
+        );
+
+        let mut wakes = Vec::new();
+        let commit_err = {
+            let mut st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !st.procs.contains_key(&pid) {
+                return;
+            }
+            let mut validation_err = None;
+            for (rm, schema) in &retained_schemas {
+                let Some(slot) = st.mailboxes.get(&rm.mailbox_id) else {
+                    validation_err = Some(SWAP_ERR_NOT_OWNER);
+                    break;
+                };
+                if slot.owner_pid != pid {
+                    validation_err = Some(SWAP_ERR_NOT_OWNER);
+                    break;
+                }
+                if validate_mailbox_transcode(
+                    &slot.queue,
+                    &slot.send_waiters,
+                    slot.generation,
+                    cur_gen,
+                    rm.old_msg_ty,
+                    schema,
+                )
+                .is_err()
+                {
+                    validation_err = Some(SWAP_ERR_SCHEMA_MISMATCH);
+                    break;
+                }
+            }
+            if let Some(err_tag) = validation_err {
+                Some(err_tag)
+            } else {
+                for (rm, _) in &retained_schemas {
+                    if let Some(slot) = st.mailboxes.get_mut(&rm.mailbox_id) {
+                        commit_mailbox_transcode(
+                            &mut slot.queue,
+                            &mut slot.send_waiters,
+                            slot.generation,
+                            cur_gen,
+                            rm.cur_msg_ty,
+                        );
+                        slot.generation = cur_gen;
+                        slot.msg_ty = rm.cur_msg_ty;
+                    }
+                }
+                if let Some(meta) = st.procs.get_mut(&pid) {
+                    meta.generation = cur_gen;
+                    meta.code_swap_pending = false;
+                }
+                if old_gen != cur_gen {
+                    st.release_old_process_slot(&mut wakes, self.hub.worker_count);
+                }
+                None
+            }
+        };
+        if let Some(err_tag) = commit_err {
+            self.finish_unit_enum_err(pid, req.dest_reg, req.result_ty, req.next_pc, err_tag, true);
+            return;
+        }
+        self.deliver_split_wakes(wakes);
+
+        let old_stack_and_heap = if let Some(proc) = self.procs.get_mut(&pid) {
+            proc.generation = cur_gen;
+            proc.state = LocalProcState::Runnable;
+            proc.stack_bytes = stack_bytes;
+            let prev_stack = std::mem::replace(&mut proc.stack, new_stack);
+            let prev_heap = std::mem::replace(&mut proc.heap, ProcHeap::Owned(new_heap));
+            Some((prev_stack, prev_heap))
+        } else {
+            None
+        };
+        drop(old_stack_and_heap);
+        self.drain_dropped_mailboxes();
+        self.ready.push_back(pid);
     }
 
     fn op_simulated(&mut self, pid: u64, req: ProcessOpRequest) {
@@ -2007,7 +2745,11 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
             );
             return;
         }
-        let ok_ty = self.image.file.types.get(req.result_ty).cases[0].fields[0].ty;
+        let Some(proc_gen) = self.procs.get(&pid).map(|p| p.generation) else {
+            return;
+        };
+        let types = &self.file_for_gen(proc_gen).types;
+        let ok_ty = types.get(req.result_ty).cases[0].fields[0].ty;
         let narrowed = Arc::new(ProcessesCap {
             scheduler_id: AtomicU64::new(self.hub.scheduler_id),
             simulated_seed: cap.simulated_seed,
@@ -2027,7 +2769,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
             };
             let heap = proc.heap.as_heap();
             heap.alloc_capability(Capability::Processes, ok_ty, Rc::new(narrowed))
-                .and_then(|v| heap.make_result(&self.image.file.types, req.result_ty, Ok(v)))
+                .and_then(|v| heap.make_result(types, req.result_ty, Ok(v)))
         };
         self.finish_op_result(pid, req.dest_reg, req.next_pc, val);
     }
@@ -2056,11 +2798,15 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
             );
             return;
         }
-        let types = &self.image.file.types;
+        let Some(proc_gen) = self.procs.get(&pid).map(|p| p.generation) else {
+            return;
+        };
+        let types = &self.file_for_gen(proc_gen).types;
         let tuple_ty = types.get(req.result_ty).cases[0].fields[0].ty;
         let tuple_def = types.get(tuple_ty);
         let pid_ty = tuple_def.parameters[0];
         let mbox_ty = tuple_def.parameters[1];
+        let msg_ty = types.get(mbox_ty).parameters[0];
         let Some(tuple_layout) = types.find_tuple_layout(tuple_ty) else {
             self.fail_bug(pid, "missing tuple layout for open_mailbox");
             return;
@@ -2084,6 +2830,8 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                     id,
                     SharedMailbox {
                         owner_pid: pid,
+                        generation: proc_gen,
+                        msg_ty,
                         capacity: capacity as usize,
                         queue: VecDeque::new(),
                         data_count: 0,
@@ -2224,13 +2972,19 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
             return;
         }
 
+        let Some(parent_gen) = self.procs.get(&pid).map(|p| p.generation) else {
+            return;
+        };
+        let parent_file = self.code_server.file_for(parent_gen);
+        let ok_pid_ty = parent_file.types.get(req.result_ty).cases[0].fields[0].ty;
+        let child_msg_ty = parent_file.types.get(ok_pid_ty).parameters[0];
         let seed_res = {
             let Some(proc) = self.procs.get(&pid) else {
                 return;
             };
             WorkerClosureSeed::snapshot(
                 proc.heap.as_heap(),
-                &self.image.file,
+                parent_file,
                 self.host,
                 &req.args[2],
                 child_heap_limit,
@@ -2296,10 +3050,15 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 let mailbox_id = st.next_mailbox_id;
                 st.next_mailbox_id += 1;
                 st.live_children += 1;
+                if parent_gen != st.current_gen.id {
+                    st.old_process_count += 1;
+                }
                 st.mailboxes.insert(
                     mailbox_id,
                     SharedMailbox {
                         owner_pid: child_pid,
+                        generation: parent_gen,
+                        msg_ty: child_msg_ty,
                         capacity: capacity as usize,
                         queue: VecDeque::new(),
                         data_count: 0,
@@ -2316,9 +3075,12 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                         parent.links.insert(child_pid);
                     }
                 }
+                let child_swap_pending = parent_gen != st.current_gen.id;
                 st.procs.insert(
                     child_pid,
                     ProcMeta {
+                        generation: parent_gen,
+                        code_swap_pending: child_swap_pending,
                         owner_worker: if can_queue_remote {
                             None
                         } else {
@@ -2357,8 +3119,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
             }
         };
 
-        let types = &self.image.file.types;
-        let ok_pid_ty = types.get(req.result_ty).cases[0].fields[0].ty;
+        let types = &self.file_for_gen(parent_gen).types;
         let parent_result = {
             let Some(proc) = self.procs.get(&pid) else {
                 if can_queue_remote {
@@ -2400,6 +3161,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
             };
             self.hub.push_spawn_job_reserved(SpawnJob {
                 pid: child_pid,
+                generation: parent_gen,
                 child_heap_limit,
                 kind: SpawnKind::Process {
                     mailbox_id,
@@ -2417,10 +3179,16 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
         let child_heap = Heap::new_with_hash_key(child_heap_limit, self.hub.root_hash_key);
         let child_init = match remote_seed {
             Ok(None) => Err(ExitReason::OutOfMemory),
-            Ok(Some(seed)) => {
-                self.init_send_child_stack(seed, &child_heap, child_limits, child_pid, mailbox_id)
-            }
+            Ok(Some(seed)) => self.init_send_child_stack(
+                parent_gen,
+                seed,
+                &child_heap,
+                child_limits,
+                child_pid,
+                mailbox_id,
+            ),
             Err(local_seed) => self.init_local_child_stack(
+                parent_gen,
                 local_seed,
                 &child_heap,
                 child_limits,
@@ -2433,6 +3201,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 self.procs.insert(
                     child_pid,
                     LocalProc {
+                        generation: parent_gen,
                         heap: ProcHeap::Owned(child_heap),
                         limits: child_limits,
                         stack,
@@ -2522,14 +3291,18 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
             }
         };
 
-        let ok_ty = self.image.file.types.get(req.result_ty).cases[0].fields[0].ty;
+        let Some(proc_gen) = self.procs.get(&pid).map(|p| p.generation) else {
+            return;
+        };
+        let types = &self.file_for_gen(proc_gen).types;
+        let ok_ty = types.get(req.result_ty).cases[0].fields[0].ty;
         let res = {
             let Some(proc) = self.procs.get(&pid) else {
                 return;
             };
             let heap = proc.heap.as_heap();
             heap.alloc_capability(Capability::MonitorRef, ok_ty, Rc::new(monitor_id))
-                .and_then(|v| heap.make_result(&self.image.file.types, req.result_ty, Ok(v)))
+                .and_then(|v| heap.make_result(types, req.result_ty, Ok(v)))
         };
         let val = match res {
             Ok(v) => v,
@@ -2585,7 +3358,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                     let mut q = VecDeque::new();
                     st.enqueue_overflow_victim(&mut wakes, &mut q, overflow_pid);
                     while let Some((vpid, vreason)) = q.pop_front() {
-                        st.terminate_process(&mut wakes, vpid, vreason);
+                        st.terminate_process(&mut wakes, vpid, vreason, self.hub.worker_count);
                     }
                 }
             }
@@ -2761,7 +3534,13 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
             .inner
             .downcast_ref::<u64>()
             .unwrap_or(&u64::MAX);
-        if target_pid == 0 {
+        let active_main = self
+            .hub
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active_main_pid;
+        if target_pid == active_main {
             self.finish_unit_enum_err(
                 pid,
                 req.dest_reg,
@@ -2826,7 +3605,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                         let mut q = VecDeque::new();
                         st.enqueue_overflow_victim(&mut wakes, &mut q, overflow_pid);
                         while let Some((vpid, vreason)) = q.pop_front() {
-                            st.terminate_process(&mut wakes, vpid, vreason);
+                            st.terminate_process(&mut wakes, vpid, vreason, self.hub.worker_count);
                         }
                         StopAction::OverflowDone
                     } else {
@@ -2924,6 +3703,33 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
         self.finish_op_result(pid, req.dest_reg, req.next_pc, val);
     }
 
+    fn encode_for_target_gen(
+        &self,
+        sender_gen: u64,
+        target_gen: u64,
+        arg_ty: u32,
+        val: &Value,
+    ) -> Result<MessageEncoding, SavedError> {
+        let sender_types = &self.file_for_gen(sender_gen).types;
+        if sender_gen == target_gen {
+            encode_message(
+                sender_types,
+                arg_ty,
+                val,
+                MO_LIMIT_PROCESS_MAX_MSG_BYTES as usize,
+            )
+            .map(MessageEncoding::SameGen)
+        } else {
+            encode_process_message(
+                sender_types,
+                arg_ty,
+                val,
+                MO_LIMIT_PROCESS_MAX_MSG_BYTES as usize,
+            )
+            .map(MessageEncoding::CrossGen)
+        }
+    }
+
     fn op_pid_send(&mut self, pid: u64, req: ProcessOpRequest) {
         let Some(&target) = req.args[0]
             .as_capability()
@@ -2951,55 +3757,95 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
             );
             return;
         }
-        let bytes = match encode_message(
-            &self.image.file.types,
-            req.arg_types[1],
-            &req.args[1],
-            MO_LIMIT_PROCESS_MAX_MSG_BYTES as usize,
-        ) {
-            Ok(b) => b,
-            Err(SavedError::TooLarge | SavedError::Depth | SavedError::Nodes) => {
-                self.finish_unit_enum_err(
-                    pid,
-                    req.dest_reg,
-                    req.result_ty,
-                    req.next_pc,
-                    SEND_ERR_TOO_LARGE,
-                    true,
-                );
-                return;
-            }
-            Err(_) => {
-                self.fail_bug(pid, "failed to encode process message");
-                return;
-            }
+        let Some(sender_gen) = self.procs.get(&pid).map(|p| p.generation) else {
+            return;
         };
-        let mut wakes = Vec::new();
-        let send_res = {
-            let mut st = self
+        let mut expected_gen = {
+            let st = self
                 .hub
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if !st.procs.contains_key(&pid) {
-                return;
-            }
             match st.mailboxes.get(&target.mailbox_id) {
-                None => Err(SEND_ERR_DEAD),
-                Some(m) if m.data_count >= m.capacity => Err(SEND_ERR_FULL),
-                Some(_) => {
-                    st.enqueue_data(&mut wakes, target.mailbox_id, pid, bytes);
-                    Ok(())
+                Some(m) => m.generation,
+                None => {
+                    drop(st);
+                    self.finish_unit_enum_err(
+                        pid,
+                        req.dest_reg,
+                        req.result_ty,
+                        req.next_pc,
+                        SEND_ERR_DEAD,
+                        true,
+                    );
+                    return;
                 }
             }
         };
-        match send_res {
-            Ok(()) => {
-                self.finish_ok_unit(pid, req.dest_reg, req.result_ty, req.next_pc);
-                self.deliver_split_wakes(wakes);
-            }
-            Err(tag) => {
-                self.finish_unit_enum_err(pid, req.dest_reg, req.result_ty, req.next_pc, tag, true);
+        loop {
+            let encoding = match self.encode_for_target_gen(
+                sender_gen,
+                expected_gen,
+                req.arg_types[1],
+                &req.args[1],
+            ) {
+                Ok(b) => b,
+                Err(SavedError::TooLarge | SavedError::Depth | SavedError::Nodes) => {
+                    self.finish_unit_enum_err(
+                        pid,
+                        req.dest_reg,
+                        req.result_ty,
+                        req.next_pc,
+                        SEND_ERR_TOO_LARGE,
+                        true,
+                    );
+                    return;
+                }
+                Err(_) => {
+                    self.fail_bug(pid, "failed to encode process message");
+                    return;
+                }
+            };
+            let mut wakes = Vec::new();
+            let send_res = {
+                let mut st = self
+                    .hub
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if !st.procs.contains_key(&pid) {
+                    return;
+                }
+                match st.mailboxes.get(&target.mailbox_id) {
+                    None => Ok(Err(SEND_ERR_DEAD)),
+                    Some(m) if m.generation != expected_gen => Err(m.generation),
+                    Some(m) if m.data_count >= m.capacity => Ok(Err(SEND_ERR_FULL)),
+                    Some(_) => {
+                        st.enqueue_data(&mut wakes, target.mailbox_id, pid, encoding);
+                        Ok(Ok(()))
+                    }
+                }
+            };
+            match send_res {
+                Err(actual_gen) => {
+                    expected_gen = actual_gen;
+                }
+                Ok(Ok(())) => {
+                    self.finish_ok_unit(pid, req.dest_reg, req.result_ty, req.next_pc);
+                    self.deliver_split_wakes(wakes);
+                    return;
+                }
+                Ok(Err(tag)) => {
+                    self.finish_unit_enum_err(
+                        pid,
+                        req.dest_reg,
+                        req.result_ty,
+                        req.next_pc,
+                        tag,
+                        true,
+                    );
+                    return;
+                }
             }
         }
     }
@@ -3036,31 +3882,34 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
             );
             return;
         }
-        let bytes = match encode_message(
-            &self.image.file.types,
-            req.arg_types[1],
-            &req.args[1],
-            MO_LIMIT_PROCESS_MAX_MSG_BYTES as usize,
-        ) {
-            Ok(b) => b,
-            Err(SavedError::TooLarge | SavedError::Depth | SavedError::Nodes) => {
-                self.finish_unit_enum_err(
-                    pid,
-                    req.dest_reg,
-                    req.result_ty,
-                    req.next_pc,
-                    SEND_ERR_TOO_LARGE,
-                    true,
-                );
-                return;
-            }
-            Err(_) => {
-                self.fail_bug(pid, "failed to encode process message");
-                return;
+        let Some(sender_gen) = self.procs.get(&pid).map(|p| p.generation) else {
+            return;
+        };
+        let mut expected_gen = {
+            let st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match st.mailboxes.get(&target.mailbox_id) {
+                Some(m) => m.generation,
+                None => {
+                    drop(st);
+                    self.finish_unit_enum_err(
+                        pid,
+                        req.dest_reg,
+                        req.result_ty,
+                        req.next_pc,
+                        SEND_ERR_DEAD,
+                        true,
+                    );
+                    return;
+                }
             }
         };
 
         enum SendWaitRes {
+            Retry(u64),
             Sent,
             Err(u32),
             Parked {
@@ -3070,87 +3919,127 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
             },
         }
 
-        let mut wakes = Vec::new();
-        let res = {
-            let mut st = self
-                .hub
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if !st.procs.contains_key(&pid) {
-                return;
-            }
-            match st.mailboxes.get(&target.mailbox_id) {
-                None => SendWaitRes::Err(SEND_ERR_DEAD),
-                Some(m) if m.data_count < m.capacity && m.send_waiters.is_empty() => {
-                    st.enqueue_data(&mut wakes, target.mailbox_id, pid, bytes);
-                    SendWaitRes::Sent
+        loop {
+            let encoding = match self.encode_for_target_gen(
+                sender_gen,
+                expected_gen,
+                req.arg_types[1],
+                &req.args[1],
+            ) {
+                Ok(b) => b,
+                Err(SavedError::TooLarge | SavedError::Depth | SavedError::Nodes) => {
+                    self.finish_unit_enum_err(
+                        pid,
+                        req.dest_reg,
+                        req.result_ty,
+                        req.next_pc,
+                        SEND_ERR_TOO_LARGE,
+                        true,
+                    );
+                    return;
                 }
-                Some(_) if timeout_us == 0 => SendWaitRes::Err(SEND_ERR_FULL),
-                Some(_) => {
-                    let waiter_id = st.next_waiter_id;
-                    st.next_waiter_id += 1;
-                    let timer_id = st.next_timer_id;
-                    st.next_timer_id += 1;
-                    st.total_timers += 1;
-                    let deadline = self.hub.now_us().saturating_add(timeout_us as u64);
-                    if let Some(slot) = st.mailboxes.get_mut(&target.mailbox_id) {
-                        slot.send_waiters.push_back(SendWaiter {
+                Err(_) => {
+                    self.fail_bug(pid, "failed to encode process message");
+                    return;
+                }
+            };
+
+            let mut wakes = Vec::new();
+            let res = {
+                let mut st = self
+                    .hub
+                    .state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if !st.procs.contains_key(&pid) {
+                    return;
+                }
+                match st.mailboxes.get(&target.mailbox_id) {
+                    None => SendWaitRes::Err(SEND_ERR_DEAD),
+                    Some(m) if m.generation != expected_gen => SendWaitRes::Retry(m.generation),
+                    Some(m) if m.data_count < m.capacity && m.send_waiters.is_empty() => {
+                        st.enqueue_data(&mut wakes, target.mailbox_id, pid, encoding);
+                        SendWaitRes::Sent
+                    }
+                    Some(_) if timeout_us == 0 => SendWaitRes::Err(SEND_ERR_FULL),
+                    Some(_) => {
+                        let waiter_id = st.next_waiter_id;
+                        st.next_waiter_id += 1;
+                        let timer_id = st.next_timer_id;
+                        st.next_timer_id += 1;
+                        st.total_timers += 1;
+                        let deadline = self.hub.now_us().saturating_add(timeout_us as u64);
+                        if let Some(slot) = st.mailboxes.get_mut(&target.mailbox_id) {
+                            slot.send_waiters.push_back(SendWaiter {
+                                waiter_id,
+                                sender_pid: pid,
+                                bytes: encoding,
+                                dest_reg: req.dest_reg,
+                                result_ty: req.result_ty,
+                                next_pc: req.next_pc,
+                                timer_id,
+                            });
+                        }
+                        if let Some(sender) = st.procs.get_mut(&pid) {
+                            sender.wait = MetaWait::SendWait {
+                                mailbox_id: target.mailbox_id,
+                                waiter_id,
+                                timer_id,
+                            };
+                        }
+                        SendWaitRes::Parked {
                             waiter_id,
-                            sender_pid: pid,
-                            bytes,
+                            timer_id,
+                            deadline,
+                        }
+                    }
+                }
+            };
+
+            match res {
+                SendWaitRes::Retry(actual_gen) => {
+                    expected_gen = actual_gen;
+                }
+                SendWaitRes::Sent => {
+                    self.finish_ok_unit(pid, req.dest_reg, req.result_ty, req.next_pc);
+                    self.deliver_split_wakes(wakes);
+                    return;
+                }
+                SendWaitRes::Err(tag) => {
+                    self.finish_unit_enum_err(
+                        pid,
+                        req.dest_reg,
+                        req.result_ty,
+                        req.next_pc,
+                        tag,
+                        true,
+                    );
+                    return;
+                }
+                SendWaitRes::Parked {
+                    waiter_id,
+                    timer_id,
+                    deadline,
+                } => {
+                    self.timers.insert(
+                        (deadline, timer_id),
+                        LocalTimerEvent::SendWaitTimeout {
+                            pid,
+                            mailbox_id: target.mailbox_id,
+                            waiter_id,
                             dest_reg: req.dest_reg,
                             result_ty: req.result_ty,
                             next_pc: req.next_pc,
+                        },
+                    );
+                    self.timer_deadlines.insert(timer_id, deadline);
+                    if let Some(proc) = self.procs.get_mut(&pid) {
+                        proc.state = LocalProcState::Waiting(LocalWait::SendWait {
+                            waiter_id,
                             timer_id,
                         });
                     }
-                    if let Some(sender) = st.procs.get_mut(&pid) {
-                        sender.wait = MetaWait::SendWait {
-                            mailbox_id: target.mailbox_id,
-                            waiter_id,
-                            timer_id,
-                        };
-                    }
-                    SendWaitRes::Parked {
-                        waiter_id,
-                        timer_id,
-                        deadline,
-                    }
-                }
-            }
-        };
-
-        match res {
-            SendWaitRes::Sent => {
-                self.finish_ok_unit(pid, req.dest_reg, req.result_ty, req.next_pc);
-                self.deliver_split_wakes(wakes);
-            }
-            SendWaitRes::Err(tag) => {
-                self.finish_unit_enum_err(pid, req.dest_reg, req.result_ty, req.next_pc, tag, true);
-            }
-            SendWaitRes::Parked {
-                waiter_id,
-                timer_id,
-                deadline,
-            } => {
-                self.timers.insert(
-                    (deadline, timer_id),
-                    LocalTimerEvent::SendWaitTimeout {
-                        pid,
-                        mailbox_id: target.mailbox_id,
-                        waiter_id,
-                        dest_reg: req.dest_reg,
-                        result_ty: req.result_ty,
-                        next_pc: req.next_pc,
-                    },
-                );
-                self.timer_deadlines.insert(timer_id, deadline);
-                if let Some(proc) = self.procs.get_mut(&pid) {
-                    proc.state = LocalProcState::Waiting(LocalWait::SendWait {
-                        waiter_id,
-                        timer_id,
-                    });
+                    return;
                 }
             }
         }
@@ -3352,17 +4241,27 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
         entry: MailboxEntry,
         push_ready: bool,
     ) -> bool {
-        let types = &self.image.file.types;
+        let Some(proc_gen) = self.procs.get(&pid).map(|p| p.generation) else {
+            return false;
+        };
+        let file = self.file_for_gen(proc_gen);
         let built = {
             let Some(proc) = self.procs.get(&pid) else {
                 return false;
             };
-            decode_received_entry(proc.heap.as_heap(), types, result_ty, want_signals, entry)
+            decode_received_entry(
+                proc.heap.as_heap(),
+                &file.types,
+                result_ty,
+                want_signals,
+                entry,
+            )
         };
         match built {
             Ok(val) => {
+                let file = self.code_server.file_for(proc_gen);
                 if let Some(proc) = self.procs.get_mut(&pid) {
-                    complete_host_op_local(&self.image.file, proc, dest_reg, next_pc, val);
+                    complete_host_op_local(file, proc, dest_reg, next_pc, val);
                     if push_ready {
                         self.ready.push_back(pid);
                     }
@@ -3516,13 +4415,17 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
             return;
         }
         let child_heap_limit = self.hub.root_limits.heap_size;
+        let Some(parent_gen) = self.procs.get(&pid).map(|p| p.generation) else {
+            return;
+        };
+        let parent_file = self.code_server.file_for(parent_gen);
         let seed_res = {
             let Some(proc) = self.procs.get(&pid) else {
                 return;
             };
             WorkerClosureSeed::snapshot(
                 proc.heap.as_heap(),
-                &self.image.file,
+                parent_file,
                 self.host,
                 &req.args[3],
                 child_heap_limit,
@@ -3653,6 +4556,9 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
             }
         };
 
+        let Some(parent_gen) = self.procs.get(&pid).map(|p| p.generation) else {
+            return;
+        };
         let remote_seed = match seed_opt {
             None => Ok(None),
             Some(seed) => match seed.try_into_send() {
@@ -3681,9 +4587,15 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 let cpid = st.next_pid;
                 st.next_pid += 1;
                 st.live_children += 1;
+                if parent_gen != st.current_gen.id {
+                    st.old_process_count += 1;
+                }
+                let child_swap_pending = parent_gen != st.current_gen.id;
                 st.procs.insert(
                     cpid,
                     ProcMeta {
+                        generation: parent_gen,
+                        code_swap_pending: child_swap_pending,
                         owner_worker: if can_queue_remote {
                             None
                         } else {
@@ -3717,7 +4629,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
             return;
         };
 
-        let types = &self.image.file.types;
+        let types = &self.file_for_gen(parent_gen).types;
         let ok_pid_ty = types.get(result_ty).cases[0].fields[0].ty;
         let parent_res = {
             let Some(proc) = self.procs.get(&pid) else {
@@ -3751,6 +4663,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
             };
             self.hub.push_spawn_job_reserved(SpawnJob {
                 pid: child_pid,
+                generation: parent_gen,
                 child_heap_limit,
                 kind: SpawnKind::HttpExchange {
                     accepted,
@@ -3768,18 +4681,27 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
         let child_heap = Heap::new_with_hash_key(child_heap_limit, self.hub.root_hash_key);
         let init = match remote_seed {
             Ok(None) => Err(ExitReason::OutOfMemory),
-            Ok(Some(seed)) => {
-                self.init_send_http_child_stack(seed, &child_heap, child_limits, accepted)
-            }
-            Err(local_seed) => {
-                self.init_local_http_child_stack(local_seed, &child_heap, child_limits, accepted)
-            }
+            Ok(Some(seed)) => self.init_send_http_child_stack(
+                parent_gen,
+                seed,
+                &child_heap,
+                child_limits,
+                accepted,
+            ),
+            Err(local_seed) => self.init_local_http_child_stack(
+                parent_gen,
+                local_seed,
+                &child_heap,
+                child_limits,
+                accepted,
+            ),
         };
         match init {
             Ok((stack, stack_bytes)) => {
                 self.procs.insert(
                     child_pid,
                     LocalProc {
+                        generation: parent_gen,
                         heap: ProcHeap::Owned(child_heap),
                         limits: child_limits,
                         stack,
@@ -3810,8 +4732,12 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
     }
 
     fn finish_op_ok(&mut self, pid: u64, dest_reg: u32, next_pc: u32, val: Value) {
+        let Some(proc_gen) = self.procs.get(&pid).map(|p| p.generation) else {
+            return;
+        };
+        let file = self.code_server.file_for(proc_gen);
         if let Some(proc) = self.procs.get_mut(&pid) {
-            complete_host_op_local(&self.image.file, proc, dest_reg, next_pc, val);
+            complete_host_op_local(file, proc, dest_reg, next_pc, val);
             self.ready.push_back(pid);
         }
     }
@@ -3830,13 +4756,17 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
     }
 
     fn finish_ok_unit(&mut self, pid: u64, dest_reg: u32, result_ty: u32, next_pc: u32) {
+        let Some(proc_gen) = self.procs.get(&pid).map(|p| p.generation) else {
+            return;
+        };
+        let types = &self.file_for_gen(proc_gen).types;
         let res = {
             let Some(proc) = self.procs.get(&pid) else {
                 return;
             };
             proc.heap
                 .as_heap()
-                .make_result(&self.image.file.types, result_ty, Ok(Value::Unit))
+                .make_result(types, result_ty, Ok(Value::Unit))
         };
         self.finish_op_result(pid, dest_reg, next_pc, res);
     }
@@ -3850,7 +4780,11 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
         tag: u32,
         push_ready: bool,
     ) {
-        let types = &self.image.file.types;
+        let Some(proc_gen) = self.procs.get(&pid).map(|p| p.generation) else {
+            return;
+        };
+        let file = self.file_for_gen(proc_gen);
+        let types = &file.types;
         let err_ty = types.get(result_ty).cases[1].fields[0].ty;
         let res = {
             let Some(proc) = self.procs.get(&pid) else {
@@ -3862,8 +4796,9 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
         };
         match res {
             Ok(val) => {
+                let file = self.code_server.file_for(proc_gen);
                 if let Some(proc) = self.procs.get_mut(&pid) {
-                    complete_host_op_local(&self.image.file, proc, dest_reg, next_pc, val);
+                    complete_host_op_local(file, proc, dest_reg, next_pc, val);
                     if push_ready {
                         self.ready.push_back(pid);
                     }
@@ -3881,11 +4816,15 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
         next_pc: u32,
         err: &HttpServerErr,
     ) {
+        let Some(proc_gen) = self.procs.get(&pid).map(|p| p.generation) else {
+            return;
+        };
+        let types = &self.file_for_gen(proc_gen).types;
         let val = {
             let Some(proc) = self.procs.get(&pid) else {
                 return;
             };
-            make_http_err(proc.heap.as_heap(), &self.image.file.types, result_ty, err)
+            make_http_err(proc.heap.as_heap(), types, result_ty, err)
         };
         match val {
             Ok(v) => self.finish_op_ok(pid, dest_reg, next_pc, v),
@@ -3894,43 +4833,57 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
     }
 
     fn rollback_unstarted_child(
-        &self,
+        &mut self,
         parent_pid: u64,
         child_pid: u64,
         mailbox_id: u64,
         budget: &Arc<ChildBudget>,
     ) {
-        let mut st = self
-            .hub
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if st.procs.remove(&child_pid).is_some() {
-            st.live_children = st.live_children.saturating_sub(1);
-            budget.release();
+        let mut wakes = Vec::new();
+        {
+            let mut st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(dead) = st.procs.remove(&child_pid) {
+                st.live_children = st.live_children.saturating_sub(1);
+                budget.release();
+                if dead.generation != st.current_gen.id {
+                    st.release_old_process_slot(&mut wakes, self.hub.worker_count);
+                }
+            }
+            st.mailboxes.remove(&mailbox_id);
+            if let Some(parent) = st.procs.get_mut(&parent_pid) {
+                parent.links.remove(&child_pid);
+            }
         }
-        st.mailboxes.remove(&mailbox_id);
-        if let Some(parent) = st.procs.get_mut(&parent_pid) {
-            parent.links.remove(&child_pid);
-        }
+        self.deliver_split_wakes(wakes);
     }
 
-    fn rollback_unstarted_http_child(&self, child_pid: u64, budget: &Arc<ChildBudget>) {
-        let mut st = self
-            .hub
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if st.procs.remove(&child_pid).is_some() {
-            st.live_children = st.live_children.saturating_sub(1);
-            budget.release();
+    fn rollback_unstarted_http_child(&mut self, child_pid: u64, budget: &Arc<ChildBudget>) {
+        let mut wakes = Vec::new();
+        {
+            let mut st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(dead) = st.procs.remove(&child_pid) {
+                st.live_children = st.live_children.saturating_sub(1);
+                budget.release();
+                if dead.generation != st.current_gen.id {
+                    st.release_old_process_slot(&mut wakes, self.hub.worker_count);
+                }
+            }
         }
+        self.deliver_split_wakes(wakes);
     }
 
     fn handle_oom(&mut self, pid: u64) {
-        if pid == 0 {
+        if self.worker_id == 0 && pid == self.active_main_pid {
             let defect = self.build_proc_defect(
-                0,
+                pid,
                 "running out of memory".to_string(),
                 Some("--max-heap"),
                 self.hub.root_limits.heap_size,
@@ -3943,8 +4896,8 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
     }
 
     fn fail_bug(&mut self, pid: u64, reason: &str) {
-        if pid == 0 {
-            let defect = self.build_proc_defect(0, reason.to_string(), None, 0, None);
+        if self.worker_id == 0 && pid == self.active_main_pid {
+            let defect = self.build_proc_defect(pid, reason.to_string(), None, 0, None);
             self.root_outcome = Some(ControlledOutcome::Stopped(defect));
         } else {
             self.terminate_in_hub(pid, ExitReason::stopped(reason));
@@ -3952,12 +4905,12 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
     }
 
     fn handle_host_error(&mut self, pid: u64, err: HostError) {
-        if pid == 0 {
+        if self.worker_id == 0 && pid == self.active_main_pid {
             let defect = match err {
                 HostError::OutOfMemory {
                     value_bytes_limit: false,
                 } => self.build_proc_defect(
-                    0,
+                    pid,
                     "running out of memory".to_string(),
                     Some("--max-heap"),
                     self.hub.root_limits.heap_size,
@@ -3966,20 +4919,20 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 HostError::OutOfMemory {
                     value_bytes_limit: true,
                 } => self.build_proc_defect(
-                    0,
+                    pid,
                     "running out of memory: MO_LIMIT_VALUE_BYTES".to_string(),
                     None,
                     0,
                     None,
                 ),
                 HostError::Bug { reason, detail } => {
-                    self.build_proc_defect(0, reason.to_string(), None, 0, detail)
+                    self.build_proc_defect(pid, reason.to_string(), None, 0, detail)
                 }
                 HostError::Internal { reason } => {
-                    self.build_proc_defect(0, reason.to_string(), None, 0, None)
+                    self.build_proc_defect(pid, reason.to_string(), None, 0, None)
                 }
                 HostError::UnimplementedCapability(cap) => self.build_proc_defect(
-                    0,
+                    pid,
                     format!("unimplemented capability: {}", cap.name()),
                     None,
                     0,
@@ -4021,7 +4974,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
             };
         };
         build_defect_from_stack(
-            &self.image.file,
+            self.file_for_gen(proc.generation),
             &proc.stack,
             reason,
             limit_name,
@@ -4106,6 +5059,8 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
 
     for (pid, proc) in sched.procs.drain() {
         let ProcessVm {
+            generation,
+            code_swap_pending,
             heap,
             limits,
             stack,
@@ -4122,6 +5077,8 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
         coord_procs.insert(
             pid,
             ProcMeta {
+                generation,
+                code_swap_pending,
                 owner_worker: Some(0),
                 owned_mailboxes,
                 trap_exits_mailboxes,
@@ -4137,6 +5094,7 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
         local_procs.insert(
             pid,
             LocalProc {
+                generation,
                 heap,
                 limits,
                 stack,
@@ -4152,6 +5110,8 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
             id,
             SharedMailbox {
                 owner_pid: slot.owner_pid,
+                generation: slot.generation,
+                msg_ty: slot.msg_ty,
                 capacity: slot.capacity,
                 queue: slot.queue,
                 data_count: slot.data_count,
@@ -4164,9 +5124,16 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
     }
 
     let worker_idle = vec![false; worker_count];
+    let shared_cur = SharedCodeGen::from_generation(sched.code_server.current());
+    let shared_old = sched.code_server.old().map(SharedCodeGen::from_generation);
 
     let coord = CoordState {
+        current_gen: Arc::clone(&shared_cur),
+        old_gen: shared_old.clone(),
+        old_process_count: sched.old_process_count,
+        pending_drain: sched.pending_drain.take(),
         procs: coord_procs,
+        active_main_pid: sched.active_main_pid,
         mailboxes: coord_mailboxes,
         monitors: std::mem::take(&mut sched.monitors),
         last_exit_reasons: std::mem::take(&mut sched.last_exit_reasons),
@@ -4211,8 +5178,14 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
         io_pool: Mutex::new(None),
     });
 
-    let shared_file: Arc<BytecodeFile> = sched.image.shared_file();
-    let shared_decoded: Arc<DecodedCache> = sched.image.shared_decoded();
+    let upgrade_rx = sched.upgrade_rx.take();
+    if let Some(ref rx) = upgrade_rx {
+        let wakes_for_upgrade = Arc::clone(&hub.wakes);
+        rx.wake.set_waker(move || {
+            wakes_for_upgrade[0].nudge();
+        });
+    }
+
     let worker_host: Option<Arc<WorkerHost>> = sched.host.fork_worker_host().map(Arc::new);
 
     let mut handles = Vec::with_capacity(worker_count - 1);
@@ -4226,13 +5199,15 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
             continue;
         };
         let h = Arc::clone(&hub);
-        let file = Arc::clone(&shared_file);
-        let decoded = Arc::clone(&shared_decoded);
+        let cur_s = Arc::clone(&shared_cur);
+        let old_s = shared_old.clone();
         let limits = sched.root_limits;
         match thread::Builder::new()
             .name(format!("mo-sched-{wid}"))
             .spawn(move || {
-                let Ok(worker_image) = Image::init_worker(file, decoded, limits) else {
+                let Ok(cur_img) =
+                    Image::init_worker(Arc::clone(&cur_s.file), Arc::clone(&cur_s.decoded), limits)
+                else {
                     let mut st = h.state.lock().unwrap_or_else(PoisonError::into_inner);
                     if !st.worker_idle[wid] {
                         st.worker_idle[wid] = true;
@@ -4240,6 +5215,13 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
                     }
                     return;
                 };
+                let cur_gen = CodeGeneration::from_shared(&cur_s, cur_img);
+                let old_gen = old_s.and_then(|os| {
+                    Image::init_worker(Arc::clone(&os.file), Arc::clone(&os.decoded), limits)
+                        .ok()
+                        .map(|img| CodeGeneration::from_shared(&os, img))
+                });
+                let worker_cs = CodeServer::from_generations(cur_gen, old_gen);
                 let Ok(mut worker_host_ctx) = wh.start(Arc::clone(&h.cancel)) else {
                     let mut st = h.state.lock().unwrap_or_else(PoisonError::into_inner);
                     if !st.worker_idle[wid] {
@@ -4251,10 +5233,12 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
                 let mut rt = WorkerRuntime {
                     worker_id: wid,
                     hub: h,
-                    image: &worker_image,
+                    code_server: worker_cs,
+                    upgrade_rx: None,
                     host: &mut worker_host_ctx,
                     keep_running: None,
                     procs: HashMap::new(),
+                    active_main_pid: 0,
                     ready: VecDeque::new(),
                     dropped_mailboxes: Rc::new(RefCell::new(Vec::new())),
                     timers: BTreeMap::new(),
@@ -4279,10 +5263,12 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
     let mut root_rt = WorkerRuntime {
         worker_id: 0,
         hub: Arc::clone(&hub),
-        image: sched.image,
+        code_server: sched.code_server.clone_shallow(),
+        upgrade_rx,
         host: sched.host,
         keep_running: sched.keep_running.take(),
         procs: local_procs,
+        active_main_pid: sched.active_main_pid,
         ready: std::mem::take(&mut sched.ready_queue),
         dropped_mailboxes: Rc::clone(&sched.dropped_mailboxes),
         timers: BTreeMap::new(),
@@ -4315,7 +5301,7 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
             root_rt.drain_inbox_events();
             root_rt.fire_due_timers();
             if let Some(pid) = root_rt.ready.pop_front()
-                && pid != 0
+                && pid != root_rt.active_main_pid
                 && root_rt.procs.contains_key(&pid)
             {
                 root_rt.run_process_slice(pid);
@@ -4329,6 +5315,9 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
         }
     }
 
+    if let Some(rx) = root_rt.upgrade_rx.take() {
+        rx.wake.clear_waker();
+    }
     hub.cancel.store(true, Ordering::Release);
     hub.shutdown.store(true, Ordering::SeqCst);
     for wake in hub.wakes.iter().skip(1) {
@@ -4338,9 +5327,14 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
         let _ = handle.join();
     }
     root_rt.shutdown_local_procs();
+    let final_main_pid = root_rt.active_main_pid;
     let child_pids: Vec<u64> = {
         let st = hub.state.lock().unwrap_or_else(PoisonError::into_inner);
-        st.procs.keys().copied().filter(|&p| p != 0).collect()
+        st.procs
+            .keys()
+            .copied()
+            .filter(|&p| p != final_main_pid)
+            .collect()
     };
     for cpid in child_pids {
         root_rt.terminate_in_hub(cpid, ExitReason::Killed);
@@ -4348,7 +5342,7 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
     let root_mboxes: Vec<u64> = {
         let st = hub.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.procs
-            .get(&0)
+            .get(&final_main_pid)
             .map(|p| p.owned_mailboxes.clone())
             .unwrap_or_default()
     };

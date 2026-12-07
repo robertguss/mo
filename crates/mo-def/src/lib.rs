@@ -213,7 +213,7 @@ mod tests {
 
     #[test]
     fn pin_hostop_and_simop_counts_and_boundaries() {
-        assert_eq!(HOSTOP_COUNT, 152);
+        assert_eq!(HOSTOP_COUNT, 154);
         assert_eq!(HostOpId::ArgsList as u32, 0);
         assert_eq!(HostOpId::ConsoleFakeInput as u32, 10);
         assert_eq!(HostOpId::FilesSync as u32, 58);
@@ -247,7 +247,9 @@ mod tests {
         assert_eq!(HostOpId::from_u32(146), Some(HostOpId::MailboxClose));
         assert_eq!(HostOpId::from_u32(147), Some(HostOpId::HttpServerAllowBind));
         assert_eq!(HostOpId::from_u32(171), Some(HostOpId::HttpWsClose));
-        assert_eq!(HostOpId::from_u32(172), None);
+        assert_eq!(HostOpId::from_u32(172), Some(HostOpId::ProcessSwap));
+        assert_eq!(HostOpId::from_u32(173), Some(HostOpId::ProcessCodeUpgraded));
+        assert_eq!(HostOpId::from_u32(174), None);
 
         for retired in 74..91 {
             assert_eq!(HostOpId::from_u32(retired), None);
@@ -398,7 +400,7 @@ mod tests {
         assert_eq!(CoreListNullaryOp::ALL.len(), 17);
         assert_eq!(CoreMapNullaryOp::ALL.len(), 12);
         assert_eq!(CoreSetOp::ALL.len(), 11);
-        assert_eq!(CoreIoNullaryOp::ALL.len(), 127);
+        assert_eq!(CoreIoNullaryOp::ALL.len(), 128);
         assert_eq!(CoreProcessOp::ALL.len(), 13);
 
         for &op in CoreTypedOp::ALL {

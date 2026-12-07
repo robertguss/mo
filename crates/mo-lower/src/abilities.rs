@@ -488,6 +488,7 @@ fn derive_order(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<()> {
         | Ty::ReceiveError
         | Ty::SpawnError
         | Ty::ProcessError
+        | Ty::SwapError
         | Ty::ExitReason
         | Ty::SpawnOptions
         | Ty::InboxItem(_)
@@ -825,6 +826,7 @@ fn derive_text(p: &mut Lowering<'_>, derived_idx: usize) -> LowerResult<()> {
         | Ty::ReceiveError
         | Ty::SpawnError
         | Ty::ProcessError
+        | Ty::SwapError
         | Ty::ExitReason
         | Ty::SpawnOptions
         | Ty::InboxItem(_)

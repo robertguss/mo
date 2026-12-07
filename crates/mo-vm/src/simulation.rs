@@ -2584,6 +2584,122 @@ pub(crate) fn make_external_actor_capability(
         .map_err(|_| "running out of memory".to_string())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ActorRebindError {
+    SchemaMismatch,
+    Untransferable,
+    OutOfMemory,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "actor rebinding compares old and current bytecode descriptors, name maps, and external backends"
+)]
+pub(crate) fn rebind_actor_for_swap(
+    old_file: &BytecodeFile,
+    cur_file: &BytecodeFile,
+    old_actors_by_name: &HashMap<String, u32>,
+    cur_actors_by_name: &HashMap<String, u32>,
+    cur_external_actors: &HashMap<u32, Arc<dyn ActorBackend>>,
+    same_generation: bool,
+    dst_heap: &Heap,
+    dst_ty: u32,
+    old_val: &Value,
+) -> Result<Value, ActorRebindError> {
+    let cap = old_val.as_capability();
+    if cap.kind != Capability::Simulation {
+        return Err(ActorRebindError::SchemaMismatch);
+    }
+    let Some(sim_handle) = cap.inner.downcast_ref::<SimHandle>() else {
+        return Err(ActorRebindError::Untransferable);
+    };
+    match sim_handle {
+        SimHandle::ExternalActor {
+            descriptor,
+            backend,
+        } => {
+            if same_generation {
+                return dst_heap
+                    .alloc_capability(
+                        Capability::Simulation,
+                        dst_ty,
+                        Rc::new(SimHandle::ExternalActor {
+                            descriptor: *descriptor,
+                            backend: Arc::clone(backend),
+                        }),
+                    )
+                    .map_err(|_| ActorRebindError::OutOfMemory);
+            }
+            let actor_name = old_actors_by_name
+                .iter()
+                .find_map(|(name, &idx)| (idx == *descriptor).then_some(name.as_str()))
+                .or_else(|| {
+                    old_file
+                        .services
+                        .get(*descriptor as usize)
+                        .and_then(|s| old_file.modules.get(s.module as usize))
+                        .map(|m| old_file.string(m.name))
+                })
+                .ok_or(ActorRebindError::SchemaMismatch)?;
+            let new_idx = cur_actors_by_name
+                .get(actor_name)
+                .copied()
+                .or_else(|| {
+                    cur_file.services.iter().enumerate().find_map(|(i, s)| {
+                        cur_file
+                            .modules
+                            .get(s.module as usize)
+                            .is_some_and(|m| cur_file.string(m.name) == actor_name)
+                            .then_some(i as u32)
+                    })
+                })
+                .ok_or(ActorRebindError::SchemaMismatch)?;
+            let new_backend = cur_external_actors
+                .get(&new_idx)
+                .map(Arc::clone)
+                .unwrap_or_else(|| Arc::clone(backend));
+            dst_heap
+                .alloc_capability(
+                    Capability::Simulation,
+                    dst_ty,
+                    Rc::new(SimHandle::ExternalActor {
+                        descriptor: new_idx,
+                        backend: new_backend,
+                    }),
+                )
+                .map_err(|_| ActorRebindError::OutOfMemory)
+        }
+        SimHandle::SharedActor {
+            descriptor,
+            runtime,
+        } => {
+            if same_generation {
+                dst_heap
+                    .alloc_capability(
+                        Capability::Simulation,
+                        dst_ty,
+                        Rc::new(SimHandle::SharedActor {
+                            descriptor: *descriptor,
+                            runtime: Arc::clone(runtime),
+                        }),
+                    )
+                    .map_err(|_| ActorRebindError::OutOfMemory)
+            } else {
+                Err(ActorRebindError::SchemaMismatch)
+            }
+        }
+        SimHandle::LiveActor(_) | SimHandle::Simulation(_) => {
+            if same_generation {
+                dst_heap
+                    .alloc_capability(Capability::Simulation, dst_ty, Rc::clone(&cap.inner))
+                    .map_err(|_| ActorRebindError::OutOfMemory)
+            } else {
+                Err(ActorRebindError::Untransferable)
+            }
+        }
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "shared remote actor call marshaling helper"

@@ -38,16 +38,23 @@ pub(crate) const PROC_ERR_INVALID_TIMEOUT: u32 = 2;
 pub(crate) const PROC_ERR_NOT_ALIVE: u32 = 3;
 pub(crate) const PROC_ERR_NOT_OWNER: u32 = 4;
 
+pub(crate) const SWAP_ERR_NOT_OWNER: u32 = 0;
+pub(crate) const SWAP_ERR_ENTRY_NOT_FOUND: u32 = 1;
+pub(crate) const SWAP_ERR_SCHEMA_MISMATCH: u32 = 2;
+pub(crate) const SWAP_ERR_UNTRANSFERABLE_STATE: u32 = 3;
+
 pub(crate) const EXIT_TAG_NORMAL: u32 = 0;
 pub(crate) const EXIT_TAG_STOPPED: u32 = 1;
 pub(crate) const EXIT_TAG_OOM: u32 = 2;
 pub(crate) const EXIT_TAG_WORK_LIMIT: u32 = 3;
 pub(crate) const EXIT_TAG_KILLED: u32 = 4;
 pub(crate) const EXIT_TAG_SIMULATED_CRASH: u32 = 5;
+pub(crate) const EXIT_TAG_CODE_PURGED: u32 = 6;
 
 pub(crate) const INBOX_TAG_MESSAGE: u32 = 0;
 pub(crate) const INBOX_TAG_DOWN: u32 = 1;
 pub(crate) const INBOX_TAG_EXIT: u32 = 2;
+pub(crate) const INBOX_TAG_CODE_SWAP: u32 = 3;
 
 pub(crate) struct ChildBudget {
     pub(crate) id: u64,
@@ -213,6 +220,8 @@ pub(crate) fn is_process_host_op(op: HostOpId) -> bool {
             | HostOpId::MailboxTrapExits
             | HostOpId::MailboxLen
             | HostOpId::MailboxClose
+            | HostOpId::ProcessSwap
+            | HostOpId::ProcessCodeUpgraded
             | HostOpId::HttpListenerAcceptSpawn
             | HostOpId::HttpServerFakeOpen
             | HostOpId::HttpServerFakeWs
@@ -239,6 +248,7 @@ pub(crate) enum ExitReason {
     WorkLimit,
     Killed,
     SimulatedCrash,
+    CodePurged,
 }
 
 impl ExitReason {
@@ -254,6 +264,7 @@ impl ExitReason {
             Self::WorkLimit => "work limit".to_string(),
             Self::Killed => "killed".to_string(),
             Self::SimulatedCrash => "simulated crash".to_string(),
+            Self::CodePurged => "code purged".to_string(),
         }
     }
 }
@@ -307,10 +318,17 @@ pub(crate) enum SignalKind {
         from_pid: u64,
         reason: ExitReason,
     },
+    CodeSwap,
+}
+
+#[derive(Clone)]
+pub(crate) enum MessageEncoding {
+    SameGen(Vec<u8>),
+    CrossGen(Vec<u8>),
 }
 
 pub(crate) enum MailboxEntry {
-    Data { sender: u64, bytes: Vec<u8> },
+    Data { sender: u64, bytes: MessageEncoding },
     Signal(SignalKind),
 }
 
@@ -320,6 +338,7 @@ impl MailboxEntry {
             Self::Data { sender, .. } => *sender,
             Self::Signal(SignalKind::Down { target_pid, .. }) => *target_pid,
             Self::Signal(SignalKind::Exit { from_pid, .. }) => *from_pid,
+            Self::Signal(SignalKind::CodeSwap) => 0,
         }
     }
 }
@@ -327,7 +346,7 @@ impl MailboxEntry {
 pub(crate) struct SendWaiter {
     pub(crate) waiter_id: u64,
     pub(crate) sender_pid: u64,
-    pub(crate) bytes: Vec<u8>,
+    pub(crate) bytes: MessageEncoding,
     pub(crate) dest_reg: u32,
     pub(crate) result_ty: u32,
     pub(crate) next_pc: u32,
@@ -344,6 +363,8 @@ pub(crate) struct RecvWaiter {
 
 pub(crate) struct MailboxSlot {
     pub(crate) owner_pid: u64,
+    pub(crate) generation: u64,
+    pub(crate) msg_ty: u32,
     pub(crate) capacity: usize,
     pub(crate) queue: VecDeque<MailboxEntry>,
     pub(crate) data_count: usize,
@@ -513,6 +534,8 @@ impl ProcHeap<'_> {
 }
 
 pub(crate) struct ProcessVm<'a> {
+    pub(crate) generation: u64,
+    pub(crate) code_swap_pending: bool,
     pub(crate) heap: ProcHeap<'a>,
     pub(crate) limits: Limits,
     pub(crate) stack: VmStack,

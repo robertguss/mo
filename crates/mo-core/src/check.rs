@@ -56,6 +56,7 @@ enum TyTag {
     ReceiveError,
     SpawnError,
     ProcessError,
+    SwapError,
     ExitReason,
     SpawnOptions,
     Pid,
@@ -105,6 +106,7 @@ impl TyTag {
             Self::ReceiveError => "Process.ReceiveError",
             Self::SpawnError => "Process.SpawnError",
             Self::ProcessError => "Process.ProcessError",
+            Self::SwapError => "Process.SwapError",
             Self::ExitReason => "Process.ExitReason",
             Self::SpawnOptions => "Process.SpawnOptions",
             Self::Pid => "Pid",
@@ -588,6 +590,11 @@ impl<'a> Checker<'a> {
                         }
                         Ty::ProcessError => {
                             let id = self.scalar(TyTag::ProcessError);
+                            self.annotation_cache[ty_id.0 as usize] = Some(id);
+                            results.push(id);
+                        }
+                        Ty::SwapError => {
+                            let id = self.scalar(TyTag::SwapError);
                             self.annotation_cache[ty_id.0 as usize] = Some(id);
                             results.push(id);
                         }
@@ -1597,6 +1604,15 @@ impl<'a> Checker<'a> {
                     Op::MailboxClose => self.sig1(s_unit, inbox),
                 }
             }
+            IoOp::ProcessSwap(msg_ty, state_ty) => {
+                let msg = self.annotation(msg_ty)?;
+                let state = self.annotation(state_ty)?;
+                let inbox = self.unary(TyTag::Mailbox, msg);
+                let entry_fn = self.intern(TyTag::Fn, vec![inbox, state, s_unit], "", Cap::Console);
+                let err = self.scalar(TyTag::SwapError);
+                let ret = self.binary(TyTag::Result, s_unit, err);
+                self.sig3(ret, inbox, entry_fn, state)
+            }
             IoOp::ReadText { ro } => {
                 let fc = files_cap(self, ro);
                 let res = self.binary(TyTag::Result, s_text, s_ferr);
@@ -1672,6 +1688,10 @@ impl<'a> Checker<'a> {
                     spec = true;
                     let p = self.cap_ty(Cap::Processes);
                     self.sig1(p, s_int)
+                }
+                CoreIoNullaryOp::ProcessesCodeUpgraded => {
+                    let p = self.cap_ty(Cap::Processes);
+                    self.sig1(s_bool, p)
                 }
                 CoreIoNullaryOp::HttpServerAllowBind => {
                     let s = self.cap_ty(Cap::HttpServer);
@@ -2536,6 +2556,24 @@ impl<'a> Checker<'a> {
                     fields: vec![],
                 },
             ]),
+            TyTag::SwapError => Some(vec![
+                CtorInfo {
+                    name: "NotOwner",
+                    fields: vec![],
+                },
+                CtorInfo {
+                    name: "EntryNotFound",
+                    fields: vec![],
+                },
+                CtorInfo {
+                    name: "SchemaMismatch",
+                    fields: vec![],
+                },
+                CtorInfo {
+                    name: "UntransferableState",
+                    fields: vec![],
+                },
+            ]),
             TyTag::ExitReason => Some(vec![
                 CtorInfo {
                     name: "Normal",
@@ -2561,6 +2599,10 @@ impl<'a> Checker<'a> {
                     name: "SimulatedCrash",
                     fields: vec![],
                 },
+                CtorInfo {
+                    name: "CodePurged",
+                    fields: vec![],
+                },
             ]),
             TyTag::InboxItem => Some(vec![
                 CtorInfo {
@@ -2574,6 +2616,10 @@ impl<'a> Checker<'a> {
                 CtorInfo {
                     name: "Exit",
                     fields: vec![self.cap_ty(Cap::ProcessId), self.scalar(TyTag::ExitReason)],
+                },
+                CtorInfo {
+                    name: "CodeSwap",
+                    fields: vec![],
                 },
             ]),
             TyTag::SpawnOptions => Some(vec![CtorInfo {

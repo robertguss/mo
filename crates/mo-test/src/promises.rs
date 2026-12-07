@@ -1468,6 +1468,13 @@ pub fn run_promise_test(
                     pruned_cfg = c;
                 }
             }
+            if pruned_cfg.code_swap_rate_pct > 0 {
+                let mut c = pruned_cfg.clone();
+                c.code_swap_rate_pct = 0;
+                if still_fails(&run_cfg(&c)) {
+                    pruned_cfg = c;
+                }
+            }
             let pruned_trial = run_cfg(&pruned_cfg);
             let fired_events = pruned_trial
                 .as_ref()

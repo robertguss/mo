@@ -896,6 +896,7 @@ impl<'a> InferState<'a> {
                     "Process.ReceiveError",
                     "Process.SpawnError",
                     "Process.ProcessError",
+                    "Process.SwapError",
                     "Process.ExitReason",
                     "Process.InboxItem",
                     "HttpServer.ServerError",

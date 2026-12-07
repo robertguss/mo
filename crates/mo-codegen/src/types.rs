@@ -37,6 +37,7 @@ const BUILTIN_INBOX_ITEM: u8 = 16;
 const BUILTIN_SPAWN_OPTIONS: u8 = 17;
 const BUILTIN_HTTP_SERVER_ERROR: u8 = 18;
 const BUILTIN_HTTP_WS_MESSAGE: u8 = 19;
+const BUILTIN_SWAP_ERROR: u8 = 20;
 const BUILTIN_STDLIB_BASE: u8 = 100;
 
 pub(crate) fn bare_type(kind: TypeKind) -> TypeDef {
@@ -209,6 +210,7 @@ fn parse_sig_type(cursor: &mut &str, vars: &[Option<u32>; 4], depth: u32) -> Opt
         "Process.ReceiveError" => return Some(SigTy::Choice(BUILTIN_RECEIVE_ERROR, None)),
         "Process.SpawnError" => return Some(SigTy::Choice(BUILTIN_SPAWN_ERROR, None)),
         "Process.ProcessError" => return Some(SigTy::Choice(BUILTIN_PROCESS_ERROR, None)),
+        "Process.SwapError" => return Some(SigTy::Choice(BUILTIN_SWAP_ERROR, None)),
         "Process.ExitReason" => return Some(SigTy::Choice(BUILTIN_EXIT_REASON, None)),
         "Process.SpawnOptions" => return Some(SigTy::SpawnOptions),
         "Pid" | "Mailbox" | "Process.InboxItem" | "fn" => {}
@@ -402,6 +404,7 @@ impl<'a> Compiler<'a> {
             BUILTIN_RECEIVE_ERROR => "Process.ReceiveError",
             BUILTIN_SPAWN_ERROR => "Process.SpawnError",
             BUILTIN_PROCESS_ERROR => "Process.ProcessError",
+            BUILTIN_SWAP_ERROR => "Process.SwapError",
             BUILTIN_EXIT_REASON => "Process.ExitReason",
             BUILTIN_INBOX_ITEM => "Process.InboxItem",
             BUILTIN_HTTP_SERVER_ERROR => "HttpServer.ServerError",
@@ -456,6 +459,12 @@ impl<'a> Compiler<'a> {
                 "NotAlive",
                 "NotOwner",
             ],
+            BUILTIN_SWAP_ERROR => &[
+                "NotOwner",
+                "EntryNotFound",
+                "SchemaMismatch",
+                "UntransferableState",
+            ],
             BUILTIN_EXIT_REASON => &[
                 "Normal",
                 "Stopped",
@@ -463,8 +472,9 @@ impl<'a> Compiler<'a> {
                 "WorkLimit",
                 "Killed",
                 "SimulatedCrash",
+                "CodePurged",
             ],
-            BUILTIN_INBOX_ITEM => &["Message", "Down", "Exit"],
+            BUILTIN_INBOX_ITEM => &["Message", "Down", "Exit", "CodeSwap"],
             BUILTIN_HTTP_SERVER_ERROR => &[
                 "BindDenied",
                 "AddressInUse",
@@ -550,7 +560,7 @@ impl<'a> Compiler<'a> {
                         ty: a,
                     });
                 }
-                BUILTIN_INBOX_ITEM => {
+                BUILTIN_INBOX_ITEM if i == 1 || i == 2 => {
                     let (name, cap) = if i == 1 {
                         ("monitor", Capability::MonitorRef)
                     } else {
@@ -1032,6 +1042,7 @@ impl<'a> Compiler<'a> {
             Ty::ReceiveError => self.builtin_choice_type(BUILTIN_RECEIVE_ERROR, NO_INDEX, NO_INDEX),
             Ty::SpawnError => self.builtin_choice_type(BUILTIN_SPAWN_ERROR, NO_INDEX, NO_INDEX),
             Ty::ProcessError => self.builtin_choice_type(BUILTIN_PROCESS_ERROR, NO_INDEX, NO_INDEX),
+            Ty::SwapError => self.builtin_choice_type(BUILTIN_SWAP_ERROR, NO_INDEX, NO_INDEX),
             Ty::ExitReason => self.builtin_choice_type(BUILTIN_EXIT_REASON, NO_INDEX, NO_INDEX),
             Ty::HttpServerError => {
                 self.builtin_choice_type(BUILTIN_HTTP_SERVER_ERROR, NO_INDEX, NO_INDEX)

@@ -208,6 +208,8 @@ pub struct Cli {
     pub sim_runs: Option<u32>,
     pub sim_duplicates: bool,
     pub sim_crashes: bool,
+    pub sim_code_swaps: bool,
+    pub force_purge: bool,
     pub kit_dir: Option<Vec<u8>>,
     pub kit_from: Option<Vec<u8>>,
     pub force: bool,
@@ -310,6 +312,8 @@ impl Default for Cli {
             sim_runs: None,
             sim_duplicates: false,
             sim_crashes: false,
+            sim_code_swaps: false,
+            force_purge: false,
             kit_dir: None,
             kit_from: None,
             force: false,
@@ -651,6 +655,8 @@ enum FlagId {
     SimRuns,
     SimDuplicates,
     SimCrashes,
+    SimCodeSwaps,
+    ForcePurge,
     Actor,
     DryRun,
     KitDir,
@@ -888,6 +894,24 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         value: FlagValue::None,
         maximum: 0,
         commands: cmd_mask(&[Command::Test]),
+    },
+    FlagSpec {
+        id: FlagId::SimCodeSwaps,
+        name: b"--sim-code-swaps",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Test]),
+    },
+    FlagSpec {
+        id: FlagId::ForcePurge,
+        name: b"--force-purge",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Push]),
     },
     FlagSpec {
         id: FlagId::AssetDir,
@@ -1669,6 +1693,8 @@ fn set_flag(
         FlagId::SimRuns => out.sim_runs = Some(n as u32),
         FlagId::SimDuplicates => out.sim_duplicates = true,
         FlagId::SimCrashes => out.sim_crashes = true,
+        FlagId::SimCodeSwaps => out.sim_code_swaps = true,
+        FlagId::ForcePurge => out.force_purge = true,
         FlagId::Jobs => out.jobs = n as u32,
         FlagId::Schedulers => out.schedulers = Some(n as u32),
         FlagId::Record => out.record = op_bytes(),
@@ -2233,7 +2259,11 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             None,
         ));
     }
-    let sim_active = out.sim || out.sim_runs.is_some() || out.sim_duplicates || out.sim_crashes;
+    let sim_active = out.sim
+        || out.sim_runs.is_some()
+        || out.sim_duplicates
+        || out.sim_crashes
+        || out.sim_code_swaps;
     if out.chaos_runs.is_some() && !out.chaos {
         return Err(refuse(
             "--chaos-runs requires --chaos",
@@ -2555,6 +2585,14 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
         FlagId::SimCrashes => (
             "",
             "inject supervised worker crashes under --sim (implies --sim)",
+        ),
+        FlagId::SimCodeSwaps => (
+            "",
+            "inject CodeSwap signals into simulated processes under --sim (implies --sim)",
+        ),
+        FlagId::ForcePurge => (
+            "",
+            "terminate stubborn old-generation processes with CodePurged after the drain timeout",
         ),
         FlagId::Output => ("FILE", "output file path"),
         FlagId::AssetDir => ("DIR", "embed assets for ReadFiles"),

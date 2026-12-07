@@ -42,12 +42,30 @@ impl Scheduler<'_, '_, '_> {
                 self.live_children
             ));
         }
-        let actual_children = self.procs.keys().filter(|&&p| p != 0).count();
+        let actual_children = self.procs.values().filter(|p| p.budget.is_some()).count();
         if actual_children != self.live_children {
             return Err(format!(
                 "live_children mismatch: tracked={}, actual={actual_children}",
                 self.live_children
             ));
+        }
+        let current_gen = self.code_server.current_id();
+        let actual_old = self
+            .procs
+            .values()
+            .filter(|p| p.generation != current_gen)
+            .count();
+        if actual_old != self.old_process_count {
+            return Err(format!(
+                "old_process_count mismatch: tracked={}, actual={actual_old}",
+                self.old_process_count
+            ));
+        }
+        if self.old_process_count == 0 && self.code_server.has_old() {
+            return Err("code_server retained old generation with zero old processes".to_string());
+        }
+        if self.old_process_count > 0 && !self.code_server.has_old() {
+            return Err("code_server missing old generation with live old processes".to_string());
         }
         if self.timers.len() != self.timer_deadlines.len() {
             return Err(format!(

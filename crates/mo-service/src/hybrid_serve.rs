@@ -4,20 +4,23 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use mo_base::{
     DiagBag, DisplayMetrics, RenderFormat, SourceMap, TerminalEncoding, render_diagnostic_default,
 };
 use mo_bytecode::{BytecodeFile, FunctionKind, load as load_bytecode};
-use mo_def::limits::{MO_LIMIT_UPGRADE_RESTART_HEAP, MO_LIMIT_UPGRADE_RESTART_WORK};
+use mo_def::limits::{
+    MO_LIMIT_UPGRADE_DRAIN_MS, MO_LIMIT_UPGRADE_RESTART_HEAP, MO_LIMIT_UPGRADE_RESTART_WORK,
+};
 use mo_host::HostContext;
 use mo_host::http_server::{BindRule, HttpListenerPool};
 use mo_vm::{
-    ActorBackend, ControlledOutcome, Image, Limits, Process, is_durable_actor_service,
-    render_defect,
+    ActorBackend, CodeUpgradeHandle, ControlledOutcome, Image, Limits, PendingActivateHandle,
+    PendingDrainHandle, Process, UpgradableMainConfig, code_upgrade_channel,
+    is_durable_actor_service, render_defect,
 };
 
 use crate::binary::sha256_bytes;
@@ -130,9 +133,8 @@ struct PendingUpgrade {
 struct CoordinatorState {
     active: Generation,
     pending: Option<PendingUpgrade>,
-    quiescing: bool,
-    quiesce_started: Option<Instant>,
-    main_running: bool,
+    pending_drain: Option<PendingDrainHandle>,
+    pending_activate: Option<PendingActivateHandle>,
 }
 
 struct HybridRuntimeEnv {
@@ -147,7 +149,8 @@ struct HybridRuntimeEnv {
 struct HybridCoordinator {
     self_ref: Mutex<Weak<Self>>,
     state: Mutex<CoordinatorState>,
-    cv: Condvar,
+    upgrade_handle: CodeUpgradeHandle,
+    listener_pool: Arc<HttpListenerPool>,
     main_drain: Arc<AtomicBool>,
     actor_stopped: Arc<AtomicBool>,
     runtime: HybridRuntimeEnv,
@@ -155,17 +158,22 @@ struct HybridCoordinator {
 }
 
 impl HybridCoordinator {
-    fn new(initial: Generation, runtime: HybridRuntimeEnv) -> Arc<Self> {
+    fn new(
+        initial: Generation,
+        runtime: HybridRuntimeEnv,
+        upgrade_handle: CodeUpgradeHandle,
+        listener_pool: Arc<HttpListenerPool>,
+    ) -> Arc<Self> {
         let arc = Arc::new(Self {
             self_ref: Mutex::new(Weak::new()),
             state: Mutex::new(CoordinatorState {
                 active: initial,
                 pending: None,
-                quiescing: false,
-                quiesce_started: None,
-                main_running: false,
+                pending_drain: None,
+                pending_activate: None,
             }),
-            cv: Condvar::new(),
+            upgrade_handle,
+            listener_pool,
             main_drain: Arc::new(AtomicBool::new(false)),
             actor_stopped: Arc::new(AtomicBool::new(false)),
             runtime,
@@ -190,46 +198,13 @@ impl HybridCoordinator {
             .clone()
     }
 
-    fn is_quiescing(&self) -> bool {
-        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.quiescing || self.main_drain.load(Ordering::Acquire)
-    }
-
-    fn quiesce_elapsed(&self) -> Option<Duration> {
-        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.quiescing || self.main_drain.load(Ordering::Acquire) {
-            Some(
-                guard
-                    .quiesce_started
-                    .map_or(Duration::ZERO, |t| t.elapsed()),
-            )
-        } else {
-            None
-        }
-    }
-
-    fn acquire_next_generation(&self) -> Option<Generation> {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            if is_signalled() || self.actor_stopped.load(Ordering::Acquire) {
-                return None;
-            }
-            if !guard.quiescing && !self.main_drain.load(Ordering::Acquire) {
-                guard.main_running = true;
-                return Some(guard.active.clone());
-            }
-            let (next_guard, _) = self
-                .cv
-                .wait_timeout(guard, Duration::from_millis(20))
-                .unwrap_or_else(PoisonError::into_inner);
-            guard = next_guard;
-        }
-    }
-
-    fn finish_generation(&self) {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.main_running = false;
-        self.cv.notify_all();
+    fn active_wire(&self) -> Vec<u8> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active
+            .wire
+            .clone()
     }
 
     fn spawn_new_actor_host(
@@ -375,16 +350,31 @@ impl UpgradeSync for HybridCoordinator {
         Ok(())
     }
 
-    fn begin_quiesce(&self) {
+    fn begin_quiesce(&self, force_purge: bool) -> Result<(), String> {
+        let handle = self
+            .upgrade_handle
+            .start_drain_old(MO_LIMIT_UPGRADE_DRAIN_MS, force_purge)?;
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.quiescing = true;
-        guard.quiesce_started = Some(Instant::now());
-        self.main_drain.store(true, Ordering::Release);
+        guard.pending_drain = Some(handle);
+        Ok(())
     }
 
-    fn in_flight(&self) -> usize {
-        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        usize::from(guard.main_running)
+    fn poll_quiesce(&self) -> Option<Result<(), String>> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(ref handle) = guard.pending_drain else {
+            return Some(Ok(()));
+        };
+        match handle.try_poll() {
+            None => None,
+            Some(Ok(_)) => {
+                guard.pending_drain = None;
+                Some(Ok(()))
+            }
+            Some(Err(msg)) => {
+                guard.pending_drain = None;
+                Some(Err(msg))
+            }
+        }
     }
 
     fn prepare_activation(&self) -> Result<(), String> {
@@ -474,13 +464,14 @@ impl UpgradeSync for HybridCoordinator {
     fn commit(&self) {
         let pending = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.pending_drain = None;
             guard.pending.take()
         };
         if let Some(next_up) = pending {
             for peer in &next_up.staged_peers {
                 let _ = peer.commit_staged_upgrade();
             }
-            {
+            let external_actors: HashMap<u32, Arc<dyn ActorBackend>> = {
                 let mut hosts = self
                     .actor_hosts
                     .lock()
@@ -488,36 +479,46 @@ impl UpgradeSync for HybridCoordinator {
                 for (h, _) in next_up.new_hosts {
                     hosts.push(h);
                 }
+                let mut map = HashMap::new();
                 for host in hosts.iter() {
                     if let Some(&idx) = next_up.generation.actors_by_name.get(host.actor_name()) {
                         host.set_descriptor(idx);
+                        map.insert(idx, Arc::clone(host) as Arc<dyn ActorBackend>);
                     }
                 }
-            }
+                map
+            };
+            self.listener_pool.begin_generation();
+            let pending_activate = self
+                .upgrade_handle
+                .start_activate(
+                    next_up.generation.wire.clone(),
+                    next_up.generation.main_fn,
+                    next_up.generation.actors_by_name.clone(),
+                    external_actors,
+                )
+                .ok();
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.active = next_up.generation;
-            guard.quiescing = false;
-            guard.quiesce_started = None;
-            self.main_drain.store(false, Ordering::Release);
-            self.cv.notify_all();
-            return;
+            guard.pending_activate = pending_activate;
         }
+    }
+
+    fn poll_commit(&self) -> Option<Result<(), String>> {
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.quiescing = false;
-        guard.quiesce_started = None;
-        self.main_drain.store(false, Ordering::Release);
-        self.cv.notify_all();
+        let Some(ref handle) = guard.pending_activate else {
+            return Some(Ok(()));
+        };
+        let res = handle.try_poll()?;
+        guard.pending_activate = None;
+        Some(res.map(|_| ()))
     }
 
     fn abort(&self) {
         let pending = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let p = guard.pending.take();
-            guard.quiescing = false;
-            guard.quiesce_started = None;
-            self.main_drain.store(false, Ordering::Release);
-            self.cv.notify_all();
-            p
+            guard.pending_drain = None;
+            guard.pending.take()
         };
         if let Some(old) = pending {
             cleanup_aborted_pending(old);
@@ -1054,6 +1055,8 @@ pub fn run_serve_hybrid(
         }
     };
 
+    let (upgrade_handle, upgrade_rx) = code_upgrade_channel();
+    let listener_pool = Arc::new(HttpListenerPool::new());
     let initial_gen =
         match extract_generation(&initial_bundle, compiled.wire, compiled.image.file()) {
             Ok(g) => g,
@@ -1063,7 +1066,7 @@ pub fn run_serve_hybrid(
             }
         };
     let coord = HybridCoordinator::new(
-        initial_gen,
+        initial_gen.clone(),
         HybridRuntimeEnv {
             data_dir: opts.data_dir.to_path_buf(),
             library: opts.library.map(Path::to_path_buf),
@@ -1072,6 +1075,8 @@ pub fn run_serve_hybrid(
             executable: opts.executable.clone(),
             build_digest: opts.build_digest,
         },
+        upgrade_handle,
+        Arc::clone(&listener_pool),
     );
 
     let mut initial_hosts = Vec::with_capacity(resolved_stores.len());
@@ -1150,7 +1155,6 @@ pub fn run_serve_hybrid(
     };
 
     let locked_port = Arc::new(Mutex::new(opts.port.filter(|&p| p != 0)));
-    let listener_pool = Arc::new(HttpListenerPool::new());
     let announced = Arc::new(AtomicBool::new(false));
     let wrote_ready = Arc::new(AtomicBool::new(false));
     let ready_file_owned = opts.ready_file.map(Path::to_path_buf);
@@ -1158,138 +1162,117 @@ pub fn run_serve_hybrid(
     let root_dir = entry_root_dir(opts.entry_file);
 
     let mut exit_code = 0i32;
-    while let Some(generation) = coord.acquire_next_generation() {
-        let gen_id = listener_pool.begin_generation();
-        let cur_locked = *locked_port.lock().unwrap_or_else(PoisonError::into_inner);
-        let env = build_generation_env(opts.bind, opts.port, cur_locked, opts.allow_host);
-        let mut host = match HostContext::stdio_with_roots(
-            Vec::new(),
-            env,
-            Some(&root_dir),
-            Some(opts.data_dir),
-        ) {
-            Ok(h) => h,
-            Err(msg) => {
-                coord.finish_generation();
-                let _ = writeln!(errors, "error E1409: {msg}");
-                exit_code = 1;
-                break;
-            }
-        };
-        host.set_protect_service_stores(true);
-        if let Some(bind_host) = opts.bind {
-            let mut rules = Vec::new();
-            match cur_locked.or(opts.port) {
-                Some(0) => rules.push(BindRule {
-                    host: bind_host.to_string(),
-                    port: 0,
-                    any_port: true,
-                }),
-                Some(p) => {
-                    rules.push(BindRule {
+    let cur_locked = *locked_port.lock().unwrap_or_else(PoisonError::into_inner);
+    let env = build_generation_env(opts.bind, opts.port, cur_locked, opts.allow_host);
+    match HostContext::stdio_with_roots(Vec::new(), env, Some(&root_dir), Some(opts.data_dir)) {
+        Err(msg) => {
+            let _ = writeln!(errors, "error E1409: {msg}");
+            exit_code = 1;
+        }
+        Ok(mut host) => {
+            host.set_protect_service_stores(true);
+            if let Some(bind_host) = opts.bind {
+                let mut rules = Vec::new();
+                match cur_locked.or(opts.port) {
+                    Some(0) => rules.push(BindRule {
                         host: bind_host.to_string(),
-                        port: p,
-                        any_port: false,
-                    });
-                    if opts.port == Some(0) {
+                        port: 0,
+                        any_port: true,
+                    }),
+                    Some(p) => {
                         rules.push(BindRule {
                             host: bind_host.to_string(),
-                            port: 0,
+                            port: p,
                             any_port: false,
                         });
+                        if opts.port == Some(0) {
+                            rules.push(BindRule {
+                                host: bind_host.to_string(),
+                                port: 0,
+                                any_port: false,
+                            });
+                        }
+                    }
+                    None => rules.push(BindRule {
+                        host: bind_host.to_string(),
+                        port: 0,
+                        any_port: true,
+                    }),
+                }
+                host.set_http_allowed_binds(rules);
+            }
+            host.set_http_upgrade_control(
+                Arc::clone(&listener_pool),
+                Arc::clone(&coord.main_drain),
+            );
+            let lp = Arc::clone(&locked_port);
+            let ann = Arc::clone(&announced);
+            let wr = Arc::clone(&wrote_ready);
+            let rf = ready_file_owned.clone();
+            let dd = data_dir_owned.clone();
+            host.set_on_http_bind(Arc::new(move |bound_host, bound_port, is_tls| {
+                {
+                    let mut guard = lp.lock().unwrap_or_else(PoisonError::into_inner);
+                    if guard.is_none() {
+                        *guard = Some(bound_port);
                     }
                 }
-                None => rules.push(BindRule {
-                    host: bind_host.to_string(),
-                    port: 0,
-                    any_port: true,
-                }),
-            }
-            host.set_http_allowed_binds(rules);
-        }
-        host.set_http_upgrade_control(Arc::clone(&listener_pool), Arc::clone(&coord.main_drain));
-        let http_conns = host.open_http_connections_reader();
-        let lp = Arc::clone(&locked_port);
-        let ann = Arc::clone(&announced);
-        let wr = Arc::clone(&wrote_ready);
-        let rf = ready_file_owned.clone();
-        let dd = data_dir_owned.clone();
-        host.set_on_http_bind(Arc::new(move |bound_host, bound_port, is_tls| {
-            {
-                let mut guard = lp.lock().unwrap_or_else(PoisonError::into_inner);
-                if guard.is_none() {
-                    *guard = Some(bound_port);
-                }
-            }
-            let scheme = if is_tls { "https" } else { "http" };
-            let url = format!("{scheme}://{bound_host}:{bound_port}");
-            if let Some(ref ready_path) = rf
-                && crate::write_ready_file(ready_path, &url, bound_port, &dd).is_ok()
-            {
-                wr.store(true, Ordering::Release);
-            }
-            if !ann.swap(true, Ordering::AcqRel) {
-                println!("mo serve: listening on {url}");
-            }
-        }));
-
-        let image = match load_generation_image(&generation.wire) {
-            Ok(img) => img,
-            Err(msg) => {
-                coord.finish_generation();
-                let _ = writeln!(errors, "error E1409: {msg}");
-                exit_code = 70;
-                break;
-            }
-        };
-        let mut process = Process::new(&image, opts.limits, host);
-        process.set_scheduler_workers(
-            opts.schedulers
-                .unwrap_or_else(mo_vm::default_scheduler_workers),
-        );
-        for actor in coord.actor_hosts() {
-            if let Some(&svc_idx) = generation.actors_by_name.get(actor.actor_name()) {
-                process.set_external_actor(svc_idx, actor as Arc<dyn ActorBackend>);
-            }
-        }
-        let stopped_ref = Arc::clone(&coord.actor_stopped);
-        let gen_started = Instant::now();
-        let mut evicted_stale = false;
-        let outcome = process.call_main_controlled(
-            generation.main_fn,
-            Some(&mut || {
-                if stopped_ref.load(Ordering::Acquire) || is_signalled() {
-                    return false;
-                }
-                if !evicted_stale && gen_started.elapsed() >= Duration::from_millis(250) {
-                    listener_pool.evict_older_than(gen_id);
-                    evicted_stale = true;
-                }
-                if let Some(quiesce_dur) = coord.quiesce_elapsed()
-                    && (http_conns() == 0 || quiesce_dur >= Duration::from_secs(2))
+                let scheme = if is_tls { "https" } else { "http" };
+                let url = format!("{scheme}://{bound_host}:{bound_port}");
+                if let Some(ref ready_path) = rf
+                    && crate::write_ready_file(ready_path, &url, bound_port, &dd).is_ok()
                 {
-                    return false;
+                    wr.store(true, Ordering::Release);
                 }
-                true
-            }),
-        );
-        drop(process);
-        listener_pool.evict_older_than(gen_id);
-        coord.finish_generation();
+                if !ann.swap(true, Ordering::AcqRel) {
+                    println!("mo serve: listening on {url}");
+                }
+            }));
 
-        if is_signalled() || coord.actor_stopped.load(Ordering::Acquire) {
-            break;
-        }
-        match outcome {
-            ControlledOutcome::Cancelled => continue,
-            ControlledOutcome::Returned(_) if coord.is_quiescing() => continue,
-            ControlledOutcome::Returned(_) => break,
-            ControlledOutcome::Failed(defect) | ControlledOutcome::Stopped(defect) => {
-                let rendered = render_defect(image.file(), &defect);
-                let _ = writeln!(errors, "mo serve: main failed:\n{rendered}");
-                let _ = errors.flush();
-                exit_code = 70;
-                break;
+            match load_generation_image(&initial_gen.wire) {
+                Err(msg) => {
+                    let _ = writeln!(errors, "error E1409: {msg}");
+                    exit_code = 70;
+                }
+                Ok(image) => {
+                    let mut external_actors: HashMap<u32, Arc<dyn ActorBackend>> = HashMap::new();
+                    for actor in coord.actor_hosts() {
+                        if let Some(&svc_idx) = initial_gen.actors_by_name.get(actor.actor_name()) {
+                            external_actors.insert(svc_idx, actor as Arc<dyn ActorBackend>);
+                        }
+                    }
+                    let stopped_ref = Arc::clone(&coord.actor_stopped);
+                    let outcome = Process::run_main_upgradable(
+                        UpgradableMainConfig {
+                            image,
+                            main_fn: initial_gen.main_fn,
+                            actors_by_name: initial_gen.actors_by_name,
+                            external_actors,
+                            limits: opts.limits,
+                            scheduler_workers: opts
+                                .schedulers
+                                .unwrap_or_else(mo_vm::default_scheduler_workers),
+                        },
+                        &mut host,
+                        upgrade_rx,
+                        Some(&mut || !stopped_ref.load(Ordering::Acquire) && !is_signalled()),
+                    );
+                    if !is_signalled() && !coord.actor_stopped.load(Ordering::Acquire) {
+                        match outcome {
+                            ControlledOutcome::Cancelled | ControlledOutcome::Returned(_) => {}
+                            ControlledOutcome::Failed(defect)
+                            | ControlledOutcome::Stopped(defect) => {
+                                let wire = coord.active_wire();
+                                let rendered = load_bytecode(&wire)
+                                    .map(|bc| render_defect(&bc, &defect))
+                                    .unwrap_or_else(|_| defect.reason.clone());
+                                let _ = writeln!(errors, "mo serve: main failed:\n{rendered}");
+                                let _ = errors.flush();
+                                exit_code = 70;
+                            }
+                        }
+                    }
+                }
             }
         }
     }

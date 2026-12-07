@@ -705,6 +705,7 @@ impl<'a> Decoder<'a> {
                         "receiveError" => Some(Ty::ReceiveError),
                         "spawnError" => Some(Ty::SpawnError),
                         "processError" => Some(Ty::ProcessError),
+                        "swapError" => Some(Ty::SwapError),
                         "exitReason" => Some(Ty::ExitReason),
                         "spawnOptions" => Some(Ty::SpawnOptions),
                         "httpServerError" => Some(Ty::HttpServerError),
@@ -1261,6 +1262,12 @@ impl<'a> Decoder<'a> {
                         IoOp::Within {
                             ro: self.decode_bool(iargs[0])?,
                         }
+                    }
+                    "mailboxSwap" => {
+                        self.expect_arity(args[0], iargs, 2)?;
+                        let msg_ty = self.decode_ty(iargs[0], child_depth + 1)?;
+                        let state_ty = self.decode_ty(iargs[1], child_depth + 1)?;
+                        IoOp::ProcessSwap(msg_ty, state_ty)
                     }
                     other => {
                         if let Some(op) = mo_def::core_ops::CoreProcessOp::from_wire_name(other) {
@@ -2866,6 +2873,7 @@ impl<'a> Printer<'a> {
                         Ty::ReceiveError => self.write_nullary("receiveError", depth)?,
                         Ty::SpawnError => self.write_nullary("spawnError", depth)?,
                         Ty::ProcessError => self.write_nullary("processError", depth)?,
+                        Ty::SwapError => self.write_nullary("swapError", depth)?,
                         Ty::ExitReason => self.write_nullary("exitReason", depth)?,
                         Ty::SpawnOptions => self.write_nullary("spawnOptions", depth)?,
                         Ty::HttpServerError => self.write_nullary("httpServerError", depth)?,
@@ -3242,6 +3250,14 @@ impl<'a> Printer<'a> {
                         self.begin_tagged(op.wire_name(), cd)?;
                         self.push_byte(b' ')?;
                         self.write_ty(*ty, cd + 1)?;
+                        self.push_byte(b')')?;
+                    }
+                    IoOp::ProcessSwap(msg_ty, state_ty) => {
+                        self.begin_tagged("mailboxSwap", cd)?;
+                        self.push_byte(b' ')?;
+                        self.write_ty(*msg_ty, cd + 1)?;
+                        self.push_byte(b' ')?;
+                        self.write_ty(*state_ty, cd + 1)?;
                         self.push_byte(b')')?;
                     }
                     IoOp::Nullary(n) => self.write_nullary(n.wire_name(), cd)?,

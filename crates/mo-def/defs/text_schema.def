@@ -93,6 +93,7 @@ T(SEND_ERROR, "sendError", END),
 T(RECEIVE_ERROR, "receiveError", END),
 T(SPAWN_ERROR, "spawnError", END),
 T(PROCESS_ERROR, "processError", END),
+T(SWAP_ERROR, "swapError", END),
 T(EXIT_REASON, "exitReason", END),
 T(SPAWN_OPTIONS, "spawnOptions", END),T(PID, "pid", F(struct mo_core_ty, as.pid, ty), END),
 T(MAILBOX, "mailbox", F(struct mo_core_ty, as.mailbox, ty), END),
@@ -234,7 +235,10 @@ ENUM(set_op, enum mo_core_set_op, MO_CORE_SET_OPS(OP));
     V(enum mo_core_io_op_tag, MO_CORE_IO_OP_##tag, wire, F(struct mo_core_io_op, ro, boolean), END)
 #define MESSAGE(tag, wire) V(enum mo_core_io_op_tag, MO_CORE_IO_OP_##tag, wire, F(struct mo_core_io_op, message, ty), END),
 NODE(io_op, struct mo_core_io_op, enum mo_core_io_op_tag,
-     MO_CORE_IO_OPS(OP) MO_CORE_PROCESS_OPS(MESSAGE) RO(READ_TEXT, "readText"), RO(READ_BYTES, "readBytes"), RO(LIST, "list"),
+     MO_CORE_IO_OPS(OP) MO_CORE_PROCESS_OPS(MESSAGE)
+     V(enum mo_core_io_op_tag, MO_CORE_IO_OP_MAILBOX_SWAP, "mailboxSwap",
+       F(struct mo_core_io_op, message, ty), F(struct mo_core_io_op, state, ty), END),
+     RO(READ_TEXT, "readText"), RO(READ_BYTES, "readBytes"), RO(LIST, "list"),
      RO(ENTRIES, "entries"), RO(EXISTS, "exists"), RO(WITHIN, "within"));
 #undef OP
 #undef RO

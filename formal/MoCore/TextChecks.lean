@@ -52,7 +52,7 @@ def primitives : List Prim :=
   ([IoOp.processesSpawn .int, .processesSpawnLinked .text, .processesOpenMailbox .int,
     .processesMonitor .text, .pidSend .int, .pidSendWait .int, .pidAlive .int, .pidId .int,
     .mailboxReceive .text, .mailboxReceiveSignal .text, .mailboxTrapExits .text,
-    .mailboxLen .text, .mailboxClose .text].map Prim.io) ++
+    .mailboxLen .text, .mailboxClose .text, .mailboxSwap .text .int].map Prim.io) ++
   ([false, true].flatMap fun ro => [Prim.io (.readText ro), .io (.readBytes ro), .io (.list ro),
     .io (.entries ro), .io (.«exists» ro), .io (.within ro)]) ++
   [.not, .eq (.tuple [.int, .char]), .map .int .text (.lit 2),

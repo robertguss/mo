@@ -8,7 +8,9 @@ ask,
 monitor,
 link,
 unlink,
-stop_process
+stop_process,
+swap,
+code_upgraded?
 
 enum AskError
   SendFailed(Process.SendError)
@@ -71,6 +73,17 @@ fn stop_process[T](processes: Processes, target: Pid(T), timeout: Duration) : Re
   processes.stop_process(target.id, timeout)
 end
 
+fn swap[T, U](inbox: Mailbox(T), next_loop: fn(Mailbox(T), U) : Unit, state: U) : Result(
+  Unit,
+  Process.SwapError
+)
+  inbox.swap(next_loop, state)
+end
+
+fn code_upgraded?(processes: Processes) : Bool
+  processes.code_upgraded?
+end
+
 fn ask[T, U](processes: Processes, target: Pid(T), timeout: Duration, build_msg: fn(Pid(U)) : T) : Result(
   U,
   AskError
@@ -87,21 +100,30 @@ fn ask[T, U](processes: Processes, target: Pid(T), timeout: Duration, build_msg:
           outcome = case target.send(build_msg(reply))
             Error(err): Error(SendFailed(err))
             Ok(Unit):
-              case inbox.receive_signal(timeout)
-                Ok(Process.Message(value)): Ok(value)
-                Ok(Process.Down(monitor: _, reason: reason)):
-                  case inbox.receive(0.seconds)
-                    Ok(value): Ok(value)
-                    Error(_): Error(WorkerExited(reason))
-                  end
-                Ok(Process.Exit(from: _, reason: reason)):
-                  case inbox.receive(0.seconds)
-                    Ok(value): Ok(value)
-                    Error(_): Error(WorkerExited(reason))
-                  end
-                Error(Process.TimedOut): Error(AskTimedOut)
-                Error(Process.Closed): Error(WorkerExited(Process.Killed))
+              var reply_outcome: Option(Result(U, AskError)) = None
+              while reply_outcome is None
+                case inbox.receive_signal(timeout)
+                  Ok(Process.Message(value)): reply_outcome = Some(Ok(value))
+                  Ok(Process.CodeSwap): Unit
+                  Ok(Process.Down(monitor: _, reason: reason)):
+                    reply_outcome = Some(
+                      case inbox.receive(0.seconds)
+                        Ok(value): Ok(value)
+                        Error(_): Error(WorkerExited(reason))
+                      end
+                    )
+                  Ok(Process.Exit(from: _, reason: reason)):
+                    reply_outcome = Some(
+                      case inbox.receive(0.seconds)
+                        Ok(value): Ok(value)
+                        Error(_): Error(WorkerExited(reason))
+                      end
+                    )
+                  Error(Process.TimedOut): reply_outcome = Some(Error(AskTimedOut))
+                  Error(Process.Closed): reply_outcome = Some(Error(WorkerExited(Process.Killed)))
+                end
               end
+              reply_outcome or Error(AskTimedOut)
           end
           processes.demonitor(mon)
           outcome

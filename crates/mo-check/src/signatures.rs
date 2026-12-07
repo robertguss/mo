@@ -1055,7 +1055,7 @@ impl<'a, 'd> Preparation<'a, 'd> {
                 let resolved = if eff_lhs == b"Process" {
                     match rhs {
                         b"SendError" | b"ReceiveError" | b"SpawnError" | b"ProcessError"
-                        | b"ExitReason" | b"SpawnOptions" | b"InboxItem" => {
+                        | b"SwapError" | b"ExitReason" | b"SpawnOptions" | b"InboxItem" => {
                             arity = u32::from(rhs == b"InboxItem");
                             Some(format!("Process.{}", std::str::from_utf8(rhs).ok()?))
                         }

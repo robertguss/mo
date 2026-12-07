@@ -154,7 +154,7 @@ def ioOps : List (String × IoOp) :=
    ("commandAllowWorkspacePaths", .commandAllowWorkspacePaths),
    ("commandAllowReadPath", .commandAllowReadPath),
    ("commandProcessWriteStdin", .commandProcessWriteStdin),
-   ("processesMaxChildren", .processesMaxChildren), ("processesDemonitor", .processesDemonitor), ("processesLink", .processesLink), ("processesUnlink", .processesUnlink), ("processesStop", .processesStop), ("processesSelfId", .processesSelfId), ("processesAlive", .processesAlive), ("processesSimulated", .processesSimulated),
+   ("processesMaxChildren", .processesMaxChildren), ("processesDemonitor", .processesDemonitor), ("processesLink", .processesLink), ("processesUnlink", .processesUnlink), ("processesStop", .processesStop), ("processesSelfId", .processesSelfId), ("processesAlive", .processesAlive), ("processesSimulated", .processesSimulated), ("processesCodeUpgraded", .processesCodeUpgraded),
    ("httpServerAllowBind", .httpServerAllowBind), ("httpServerListen", .httpServerListen),
    ("httpServerFake", .httpServerFake), ("httpServerFakeOpen", .httpServerFakeOpen),
    ("httpServerFakeWs", .httpServerFakeWs), ("httpListenerPort", .httpListenerPort),
@@ -210,6 +210,7 @@ def ioOut : IoOp → Sexp
   | .mailboxTrapExits t => tag "mailboxTrapExits" [tyOut t]
   | .mailboxLen t => tag "mailboxLen" [tyOut t]
   | .mailboxClose t => tag "mailboxClose" [tyOut t]
+  | .mailboxSwap msgTy stateTy => tag "mailboxSwap" [tyOut msgTy, tyOut stateTy]
   | .readText ro => tag "readText" [boolean ro]
   | .readBytes ro => tag "readBytes" [boolean ro]
   | .list ro => tag "list" [boolean ro]
@@ -231,6 +232,7 @@ def ioIn : Sexp → Parse IoOp
   | .node [.atom "mailboxTrapExits", t] => return .mailboxTrapExits (← tyIn t)
   | .node [.atom "mailboxLen", t] => return .mailboxLen (← tyIn t)
   | .node [.atom "mailboxClose", t] => return .mailboxClose (← tyIn t)
+  | .node [.atom "mailboxSwap", msgTy, stateTy] => return .mailboxSwap (← tyIn msgTy) (← tyIn stateTy)
   | .node [.atom "readText", ro] => return .readText (← asBool ro)
   | .node [.atom "readBytes", ro] => return .readBytes (← asBool ro)
   | .node [.atom "list", ro] => return .list (← asBool ro)

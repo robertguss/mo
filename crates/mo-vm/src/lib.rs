@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod code_server;
 mod coverage;
 mod decode;
 mod fast_exec;
@@ -10,6 +11,8 @@ pub mod rewind;
 mod scheduler;
 pub mod simulation;
 mod spawn_seed;
+mod swap_state;
+pub mod upgrade_bridge;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -23,6 +26,10 @@ pub use scheduler::{
 pub use simulation::{
     ActorBackend, ActorCallReply, ActorInspectInfo, ExportedActorState, SharedActorRuntime,
     inspect_actor_state,
+};
+pub use upgrade_bridge::{
+    CodeUpgradeHandle, CodeUpgradeReceiver, DrainOutcome, PendingActivateHandle,
+    PendingDrainHandle, code_upgrade_channel,
 };
 
 use crate::decode::DecodedCache;
@@ -531,6 +538,134 @@ impl Image {
     }
 }
 
+pub struct UpgradableMainConfig {
+    pub image: Image,
+    pub main_fn: u32,
+    pub actors_by_name: HashMap<String, u32>,
+    pub external_actors: HashMap<u32, Arc<dyn ActorBackend>>,
+    pub limits: Limits,
+    pub scheduler_workers: usize,
+}
+
+pub(crate) fn build_main_entry_stack(
+    image: &Image,
+    main_fn: u32,
+    _actors_by_name: &HashMap<String, u32>,
+    external_actors: &HashMap<u32, Arc<dyn ActorBackend>>,
+    heap: &Heap,
+    host: &mut HostContext,
+    limits: Limits,
+) -> Result<(VmStack, usize), Box<Defect>> {
+    let fn_def = &image.file.functions[main_fn as usize];
+    let bytes = frame_size_bytes(fn_def.register_types.len());
+    if limits.call_depth < 1 {
+        return Err(Box::new(Defect {
+            reason: "out of stack".to_string(),
+            limit_name: Some("--max-depth"),
+            limit: limits.call_depth as usize,
+            detail: None,
+            frames: Vec::new(),
+            variables: Vec::new(),
+            variables_unavailable: false,
+        }));
+    }
+    if bytes > limits.stack_size {
+        return Err(Box::new(Defect {
+            reason: "out of stack".to_string(),
+            limit_name: Some("--max-stack"),
+            limit: limits.stack_size,
+            detail: None,
+            frames: Vec::new(),
+            variables: Vec::new(),
+            variables_unavailable: false,
+        }));
+    }
+    let replaying = host.trace_player().is_some();
+    let mut caps_by_kind: HashMap<u32, Value> = HashMap::new();
+    let mut args = Vec::with_capacity(fn_def.parameters.len());
+    for (param_idx, p) in fn_def.parameters.iter().enumerate() {
+        let cap_kind = image.file.types.get(p.ty).capability;
+        let cap_val = if cap_kind == Some(Capability::Simulation) {
+            if replaying {
+                heap.alloc_capability(
+                    Capability::Simulation,
+                    p.ty,
+                    std::rc::Rc::new(mo_host::ReplayHandleCap { id: 0 }),
+                )
+                .map_err(|e| Box::new(host_error_to_defect(e.into(), limits.heap_size)))?
+            } else {
+                let Some(svc_idx) = simulation::find_actor_service_for_param(
+                    &image.file,
+                    main_fn,
+                    param_idx as u32,
+                ) else {
+                    return Err(Box::new(Defect {
+                        reason: "unknown actor parameter in main".to_string(),
+                        limit_name: None,
+                        limit: 0,
+                        detail: None,
+                        frames: Vec::new(),
+                        variables: Vec::new(),
+                        variables_unavailable: false,
+                    }));
+                };
+                let actor_res = if let Some(backend) = external_actors.get(&svc_idx) {
+                    simulation::make_external_actor_capability(
+                        heap,
+                        p.ty,
+                        svc_idx,
+                        Arc::clone(backend),
+                    )
+                } else if is_durable_actor_service(&image.file, svc_idx as usize) {
+                    Err("durable actor requires mo serve".to_string())
+                } else {
+                    simulation::make_live_actor_capability(image, heap, p.ty, svc_idx)
+                };
+                actor_res.map_err(|reason| {
+                    Box::new(Defect {
+                        reason,
+                        limit_name: None,
+                        limit: 0,
+                        detail: None,
+                        frames: Vec::new(),
+                        variables: Vec::new(),
+                        variables_unavailable: false,
+                    })
+                })?
+            }
+        } else if let Some(existing) = caps_by_kind.get(&p.ty) {
+            existing.clone()
+        } else {
+            let v = if cap_kind == Some(Capability::Processes) {
+                scheduler::make_real_processes_capability(heap, p.ty).map_err(|_| {
+                    Box::new(host_error_to_defect(
+                        HostError::OutOfMemory {
+                            value_bytes_limit: false,
+                        },
+                        limits.heap_size,
+                    ))
+                })?
+            } else {
+                host.make_real_capability(heap, &image.file.types, p.ty)
+                    .map_err(|e| Box::new(host_error_to_defect(e, limits.heap_size)))?
+            };
+            caps_by_kind.insert(p.ty, v.clone());
+            v
+        };
+        args.push(cap_val);
+    }
+    if let Some(ref cell) = image.trace {
+        let mut tr = cell.borrow_mut();
+        if let Some(ref mut entered) = tr.entered
+            && let Some(slot) = entered.get_mut(main_fn as usize)
+        {
+            *slot = true;
+        }
+    }
+    let stack = VmStack::with_initial_frame(&image.file, main_fn, args, bytes);
+    Ok((stack, bytes))
+}
+
 fn oom_defect(limit: usize) -> Defect {
     Defect {
         reason: "running out of memory".to_string(),
@@ -873,6 +1008,45 @@ impl<'a> Process<'a> {
                 Outcome::Stopped(d) => ControlledOutcome::Stopped(d),
             },
         }
+    }
+
+    pub fn run_main_upgradable(
+        cfg: UpgradableMainConfig,
+        host: &mut HostContext,
+        upgrade_rx: CodeUpgradeReceiver,
+        keep_running: Option<&mut dyn FnMut() -> bool>,
+    ) -> ControlledOutcome {
+        let root_heap = Heap::new(cfg.limits.heap_size);
+        let (stack, stack_bytes) = match build_main_entry_stack(
+            &cfg.image,
+            cfg.main_fn,
+            &cfg.actors_by_name,
+            &cfg.external_actors,
+            &root_heap,
+            host,
+            cfg.limits,
+        ) {
+            Ok(built) => built,
+            Err(defect) => return ControlledOutcome::Stopped(*defect),
+        };
+        let code_server = code_server::CodeServer::new_upgradable(
+            cfg.image,
+            cfg.main_fn,
+            cfg.actors_by_name,
+            cfg.external_actors,
+        );
+        let (outcome, _) = scheduler::run_root_upgradable(scheduler::RunRootUpgradableRequest {
+            code_server,
+            root_heap,
+            host,
+            limits: cfg.limits,
+            stack,
+            stack_bytes,
+            keep_running,
+            upgrade_rx,
+            scheduler_workers: cfg.scheduler_workers.max(1),
+        });
+        outcome
     }
 
     pub fn call(&mut self, fn_idx: u32, args: Vec<Value>) -> Outcome {

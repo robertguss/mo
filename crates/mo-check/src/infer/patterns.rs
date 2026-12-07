@@ -299,11 +299,11 @@ impl<'a> InferState<'a> {
                 let p_opt = self.node(node).children.first().copied().flatten();
                 let n_opt = self.node(node).children.get(1).copied().flatten();
                 match (p_opt, n_opt) {
-                    (Some(p), Some(n)) => self.resolve_builtin_case(n, Some(p)),
+                    (Some(p), Some(n)) => self.resolve_builtin_case_for_type(n, Some(p), Some(ty)),
                     _ => None,
                 }
             } else {
-                self.resolve_builtin_case(name, prefix)
+                self.resolve_builtin_case_for_type(name, prefix, Some(ty))
             };
 
             if let Some(bcase) = builtin {

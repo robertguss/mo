@@ -19,6 +19,7 @@ pub struct SimConfig {
     pub duplicate_rate_pct: u8,
     pub crash_rate_pct: u8,
     pub crash_unsupervised: bool,
+    pub code_swap_rate_pct: u8,
     pub active_faults: Option<BTreeSet<usize>>,
     pub record_trace: bool,
     pub verify_invariants: bool,
@@ -35,6 +36,7 @@ impl SimConfig {
             duplicate_rate_pct: 0,
             crash_rate_pct: 0,
             crash_unsupervised: false,
+            code_swap_rate_pct: 0,
             active_faults: None,
             record_trace: false,
             verify_invariants: false,
@@ -51,6 +53,7 @@ impl SimConfig {
             duplicate_rate_pct: 0,
             crash_rate_pct: 0,
             crash_unsupervised: false,
+            code_swap_rate_pct: 0,
             active_faults: None,
             record_trace: true,
             verify_invariants: true,
@@ -190,12 +193,17 @@ impl SimDriver {
     }
 }
 
+pub(crate) enum RealEvent {
+    Io(IoCompletion),
+    UpgradeWake,
+}
+
 pub(crate) enum SchedulerDriver {
     Real {
         start: Instant,
         pool: Option<IoPool>,
-        tx: Option<mpsc::Sender<IoCompletion>>,
-        rx: Option<mpsc::Receiver<IoCompletion>>,
+        tx: Option<mpsc::Sender<RealEvent>>,
+        rx: Option<mpsc::Receiver<RealEvent>>,
         in_flight: usize,
     },
     Simulated(SimDriver),
@@ -210,6 +218,18 @@ impl SchedulerDriver {
             rx: None,
             in_flight: 0,
         }
+    }
+
+    pub(crate) fn ensure_real_channel(&mut self) -> Option<mpsc::Sender<RealEvent>> {
+        let Self::Real { tx, rx, .. } = self else {
+            return None;
+        };
+        if tx.is_none() {
+            let (sender, receiver) = mpsc::channel();
+            *tx = Some(sender);
+            *rx = Some(receiver);
+        }
+        tx.clone()
     }
 
     pub(crate) fn now_us(&self) -> u64 {
@@ -243,11 +263,13 @@ impl SchedulerDriver {
         else {
             unreachable!("submit_io only called in Real mode");
         };
-        if pool.is_none() {
+        if tx.is_none() {
             let (sender, receiver) = mpsc::channel();
-            *pool = Some(IoPool::new(MO_LIMIT_PROCESS_IO_WORKERS as usize));
             *tx = Some(sender);
             *rx = Some(receiver);
+        }
+        if pool.is_none() {
+            *pool = Some(IoPool::new(MO_LIMIT_PROCESS_IO_WORKERS as usize));
         }
         let Some(sender) = tx.as_ref().cloned() else {
             return;
@@ -257,7 +279,7 @@ impl SchedulerDriver {
         };
         *in_flight += 1;
         io_pool.submit_blocking(work, move |done| {
-            let _ = sender.send(IoCompletion { pid, io_id, done });
+            let _ = sender.send(RealEvent::Io(IoCompletion { pid, io_id, done }));
         });
     }
 }

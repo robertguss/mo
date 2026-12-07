@@ -120,7 +120,7 @@ pub struct BuiltinCase {
     pub module: Option<&'static str>,
 }
 
-const INBOX_ITEM_KEY: u32 = 61;
+const INBOX_ITEM_KEY: u32 = 142;
 
 const fn process_case(
     ty: &'static str,
@@ -693,41 +693,50 @@ pub const BUILTIN_CASES: &[BuiltinCase] = &[
         0,
         &[None, None],
     ),
-    process_case("Process.ExitReason", "Normal", 55, 0, 6, 0, &[None, None]),
+    process_case("Process.ExitReason", "Normal", 135, 0, 7, 0, &[None, None]),
     process_case(
         "Process.ExitReason",
         "Stopped",
-        55,
+        135,
         1,
-        6,
+        7,
         1,
         &[Some("reason"), None],
     ),
     process_case(
         "Process.ExitReason",
         "OutOfMemory",
-        55,
+        135,
         2,
-        6,
+        7,
         0,
         &[None, None],
     ),
     process_case(
         "Process.ExitReason",
         "WorkLimit",
-        55,
+        135,
         3,
-        6,
+        7,
         0,
         &[None, None],
     ),
-    process_case("Process.ExitReason", "Killed", 55, 4, 6, 0, &[None, None]),
+    process_case("Process.ExitReason", "Killed", 135, 4, 7, 0, &[None, None]),
     process_case(
         "Process.ExitReason",
         "SimulatedCrash",
-        55,
+        135,
         5,
+        7,
+        0,
+        &[None, None],
+    ),
+    process_case(
+        "Process.ExitReason",
+        "CodePurged",
+        135,
         6,
+        7,
         0,
         &[None, None],
     ),
@@ -736,7 +745,7 @@ pub const BUILTIN_CASES: &[BuiltinCase] = &[
         "Message",
         INBOX_ITEM_KEY,
         0,
-        3,
+        4,
         1,
         &[None, None],
     ),
@@ -745,7 +754,7 @@ pub const BUILTIN_CASES: &[BuiltinCase] = &[
         "Down",
         INBOX_ITEM_KEY,
         1,
-        3,
+        4,
         2,
         &[Some("monitor"), Some("reason")],
     ),
@@ -754,9 +763,46 @@ pub const BUILTIN_CASES: &[BuiltinCase] = &[
         "Exit",
         INBOX_ITEM_KEY,
         2,
-        3,
+        4,
         2,
         &[Some("from"), Some("reason")],
+    ),
+    process_case(
+        "Process.InboxItem",
+        "CodeSwap",
+        INBOX_ITEM_KEY,
+        3,
+        4,
+        0,
+        &[None, None],
+    ),
+    process_case("Process.SwapError", "NotOwner", 146, 0, 4, 0, &[None, None]),
+    process_case(
+        "Process.SwapError",
+        "EntryNotFound",
+        146,
+        1,
+        4,
+        0,
+        &[None, None],
+    ),
+    process_case(
+        "Process.SwapError",
+        "SchemaMismatch",
+        146,
+        2,
+        4,
+        0,
+        &[None, None],
+    ),
+    process_case(
+        "Process.SwapError",
+        "UntransferableState",
+        146,
+        3,
+        4,
+        0,
+        &[None, None],
     ),
     process_case(
         "Process.SpawnOptions",
@@ -1287,6 +1333,28 @@ pub fn builtin_case_by_name(name: &[u8], prefix: Option<&[u8]>) -> Option<&'stat
                 (None, Some(_)) | (Some(_), None) => false,
             }
     })
+}
+
+#[must_use]
+pub fn builtin_case_by_name_for_type(
+    name: &[u8],
+    prefix: Option<&[u8]>,
+    expected_ty: Option<&str>,
+) -> Option<&'static BuiltinCase> {
+    if let Some(ty) = expected_ty
+        && let Some(found) = BUILTIN_CASES.iter().find(|case| {
+            case.ty == ty
+                && case.name.as_bytes() == name
+                && match (prefix, case.module) {
+                    (None, None) => true,
+                    (Some(p), Some(m)) => p == m.as_bytes(),
+                    (None, Some(_)) | (Some(_), None) => false,
+                }
+        })
+    {
+        return Some(found);
+    }
+    builtin_case_by_name(name, prefix)
 }
 
 #[must_use]

@@ -146,6 +146,7 @@ fn make_type(p: &mut Lowering<'_>, source_id: TypeId, args: &[TyId]) -> LowerRes
                     "Process.ReceiveError" => Ty::ReceiveError,
                     "Process.SpawnError" => Ty::SpawnError,
                     "Process.ProcessError" => Ty::ProcessError,
+                    "Process.SwapError" => Ty::SwapError,
                     "Process.ExitReason" => Ty::ExitReason,
                     "Process.SpawnOptions" => Ty::SpawnOptions,
                     "Pid" => Ty::Pid(args[0]),
@@ -845,6 +846,12 @@ pub(crate) fn lower_ctors(p: &mut Lowering<'_>, ty: TyId) -> LowerResult<Vec<Cto
             ("NotAlive", vec![]),
             ("NotOwner", vec![]),
         ],
+        Ty::SwapError => vec![
+            ("NotOwner", vec![]),
+            ("EntryNotFound", vec![]),
+            ("SchemaMismatch", vec![]),
+            ("UntransferableState", vec![]),
+        ],
         Ty::ExitReason => vec![
             ("Normal", vec![]),
             (
@@ -858,6 +865,7 @@ pub(crate) fn lower_ctors(p: &mut Lowering<'_>, ty: TyId) -> LowerResult<Vec<Cto
             ("WorkLimit", vec![]),
             ("Killed", vec![]),
             ("SimulatedCrash", vec![]),
+            ("CodePurged", vec![]),
         ],
         Ty::InboxItem(msg) => vec![
             ("Message", vec![msg]),
@@ -887,6 +895,7 @@ pub(crate) fn lower_ctors(p: &mut Lowering<'_>, ty: TyId) -> LowerResult<Vec<Cto
                     },
                 ],
             ),
+            ("CodeSwap", vec![]),
         ],
         Ty::SpawnOptions => vec![(
             "SpawnOptions",

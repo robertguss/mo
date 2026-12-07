@@ -59,10 +59,13 @@ pub trait UpgradeSync: Send + Sync {
         actor: Option<&str>,
         migration: Option<&str>,
     ) -> Result<(), String>;
-    fn begin_quiesce(&self);
-    fn in_flight(&self) -> usize;
+    fn begin_quiesce(&self, force_purge: bool) -> Result<(), String>;
+    fn poll_quiesce(&self) -> Option<Result<(), String>>;
     fn prepare_activation(&self) -> Result<(), String>;
     fn commit(&self);
+    fn poll_commit(&self) -> Option<Result<(), String>> {
+        Some(Ok(()))
+    }
     fn abort(&self);
 }
 
@@ -133,6 +136,7 @@ struct UpgradeState {
     compiled_result: Option<Result<crate::upgrade::UpgradeImage, (u16, &'static str, String)>>,
     waiting_conn: Option<usize>,
     waiting_req_id_json: Option<String>,
+    force_purge: bool,
     executable: PathBuf,
     library: Option<PathBuf>,
     children: UpgradeChildren,
@@ -224,6 +228,7 @@ impl ProtocolServer {
                     compiled_result: None,
                     waiting_conn: None,
                     waiting_req_id_json: None,
+                    force_purge: false,
                     executable: cfg.executable,
                     library: cfg.library,
                     children: cfg.children,
@@ -2211,13 +2216,13 @@ impl ProtocolServer {
                 return;
             }
         };
-        if fields.len() != 8 {
+        if fields.len() != 9 {
             self.send_fallback(idx, "invalid_arguments", "none");
             return;
         }
-        let (base_s, cand_s, total_s, mig_s, slot_s, _index_s, offset_s, bytes_s) = (
+        let (base_s, cand_s, total_s, mig_s, slot_s, _index_s, offset_s, bytes_s, force_purge_s) = (
             &fields[0], &fields[1], &fields[2], &fields[3], &fields[4], &fields[5], &fields[6],
-            &fields[7],
+            &fields[7], &fields[8],
         );
 
         let now_us = self.now.monotonic_us;
@@ -2524,6 +2529,7 @@ impl ProtocolServer {
                     up.job = Some(job);
                 }
 
+                up.force_purge = force_purge_s == "true";
                 up.waiting_conn = Some(idx);
                 up.waiting_req_id_json = self.connections[idx]
                     .as_ref()
@@ -2574,6 +2580,7 @@ impl ProtocolServer {
             wait_conn,
             req_id_str,
             migration,
+            force_purge,
             active_prog,
             candidate_digest,
             unconfined,
@@ -2587,6 +2594,7 @@ impl ProtocolServer {
             let wc = up.waiting_conn.take();
             let rid = up.waiting_req_id_json.take();
             let mig = up.migration.take();
+            let fp = std::mem::take(&mut up.force_purge);
             let act = up.active_program.clone();
             let cand = up.candidate;
             let unc = up.children == UpgradeChildren::Unconfined;
@@ -2594,7 +2602,7 @@ impl ProtocolServer {
             let actor = up.actor.clone();
             up.slot = None;
             up.stage = None;
-            (wc, rid, mig, act, cand, unc, sync, actor)
+            (wc, rid, mig, fp, act, cand, unc, sync, actor)
         };
 
         struct UpgradeQuiesceGuard<'a> {
@@ -2603,9 +2611,9 @@ impl ProtocolServer {
         }
 
         impl<'a> UpgradeQuiesceGuard<'a> {
-            fn begin(sync: &'a dyn UpgradeSync) -> Self {
-                sync.begin_quiesce();
-                Self { sync, active: true }
+            fn begin(sync: &'a dyn UpgradeSync, force_purge: bool) -> Result<Self, String> {
+                sync.begin_quiesce(force_purge)?;
+                Ok(Self { sync, active: true })
             }
 
             fn commit(mut self) {
@@ -2681,25 +2689,45 @@ impl ProtocolServer {
                         );
                     }
                     if report.code == 0 {
-                        let quiesce_guard = upgrade_sync
-                            .as_ref()
-                            .map(|sync| UpgradeQuiesceGuard::begin(sync.as_ref()));
-                        if let Some(ref sync) = upgrade_sync {
+                        let quiesce_guard = match upgrade_sync.as_ref() {
+                            Some(sync) => {
+                                match UpgradeQuiesceGuard::begin(sync.as_ref(), force_purge) {
+                                    Ok(g) => Some(g),
+                                    Err(msg) => {
+                                        report.activated = false;
+                                        report.refuse(ErrorCode::UpgradeBusy as u16, "busy", msg);
+                                        None
+                                    }
+                                }
+                            }
+                            None => None,
+                        };
+                        if report.code == 0
+                            && let Some(ref sync) = upgrade_sync
+                        {
                             let deadline = std::time::Instant::now()
                                 + std::time::Duration::from_micros(MO_LIMIT_UPGRADE_QUIESCE_US);
-                            while sync.in_flight() > 0 {
-                                if std::time::Instant::now() >= deadline {
-                                    break;
+                            loop {
+                                match sync.poll_quiesce() {
+                                    Some(Ok(())) => break,
+                                    Some(Err(msg)) => {
+                                        report.activated = false;
+                                        report.refuse(ErrorCode::UpgradeBusy as u16, "busy", msg);
+                                        break;
+                                    }
+                                    None => {
+                                        if std::time::Instant::now() >= deadline {
+                                            report.activated = false;
+                                            report.refuse(
+                                                ErrorCode::UpgradeBusy as u16,
+                                                "busy",
+                                                "timed out waiting for previous code generation to drain",
+                                            );
+                                            break;
+                                        }
+                                        drain_external(self);
+                                    }
                                 }
-                                drain_external(self);
-                            }
-                            if sync.in_flight() > 0 {
-                                report.activated = false;
-                                report.refuse(
-                                    ErrorCode::UpgradeSourceMismatch as u16,
-                                    "program",
-                                    "timed out waiting for in-flight requests to quiesce",
-                                );
                             }
                         }
                         let old_state_type_name = self
@@ -2799,6 +2827,18 @@ impl ProtocolServer {
                                                 activated_prog = Some(cand_img.program.clone());
                                                 if let Some(guard) = quiesce_guard {
                                                     guard.commit();
+                                                }
+                                                if let Some(ref sync) = upgrade_sync {
+                                                    let deadline = std::time::Instant::now()
+                                                        + std::time::Duration::from_micros(
+                                                            MO_LIMIT_UPGRADE_QUIESCE_US,
+                                                        );
+                                                    while sync.poll_commit().is_none() {
+                                                        if std::time::Instant::now() >= deadline {
+                                                            break;
+                                                        }
+                                                        drain_external(self);
+                                                    }
                                                 }
                                                 let elapsed =
                                                     now_us.saturating_sub(self.started_us);

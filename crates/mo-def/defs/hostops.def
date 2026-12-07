@@ -172,6 +172,9 @@ HOSTOP(HTTP_WS_SEND_BYTES, "HttpServer.WebSocket", "send_bytes", "fn(HttpServer.
 HOSTOP(HTTP_WS_PING, "HttpServer.WebSocket", "ping", "fn(HttpServer.WebSocket, Bytes) : Result(Unit, HttpServer.ServerError)", "bb", "", false, 170)
 HOSTOP(HTTP_WS_CLOSE, "HttpServer.WebSocket", "close", "fn(HttpServer.WebSocket, Int, Text) : Result(Unit, HttpServer.ServerError)", "bbb", "", false, 171)
 
+HOSTOP(PROCESS_SWAP, "Mailbox", "swap", "fn(Mailbox(T), fn(Mailbox(T), U) : Unit, U) : Result(Unit, Process.SwapError)", "bbb", "", false, 172)
+HOSTOP(PROCESS_CODE_UPGRADED, "Processes", "code_upgraded?", "fn(Processes) : Bool", "b", "", false, 173)
+
 #undef HOSTOP
 
 #ifndef STOREOP

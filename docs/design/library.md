@@ -897,6 +897,7 @@ opt-in and happens after parsing a complete response.
 | `stop` | host | `PROCESSES_STOP` | Called as `stop_process(id, timeout)` in Mo because `stop` is a keyword |
 | `self_id` | host | `PROCESSES_SELF_ID` | Identify the caller |
 | `alive?` | host | `PROCESSES_ALIVE` | Check process liveness |
+| `code_upgraded?` | host | `PROCESS_CODE_UPGRADED` | Check whether a newer code generation is active |
 | `simulated` | host | `PROCESSES_SIMULATED` | Select seeded scheduling in specs |
 
 ## Pid(T)
@@ -917,6 +918,7 @@ opt-in and happens after parsing a complete response.
 | `trap_exits` | host | `MAILBOX_TRAP_EXITS` | Route link exits to the mailbox |
 | `len` | host | `MAILBOX_LEN` | Count queued items |
 | `close` | host | `MAILBOX_CLOSE` | Release the mailbox and wake senders |
+| `swap` | host | `PROCESS_SWAP` | Hot-swap a long-lived process onto the current code generation |
 
 ## Supervisor
 

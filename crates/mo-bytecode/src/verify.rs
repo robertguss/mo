@@ -290,6 +290,18 @@ impl<'a> SigMatcher<'a> {
                         ],
                     )
             }
+            b"Process.SwapError" => {
+                !t.has_fields
+                    && cases_match_names(
+                        t,
+                        &[
+                            "NotOwner",
+                            "EntryNotFound",
+                            "SchemaMismatch",
+                            "UntransferableState",
+                        ],
+                    )
+            }
             b"Process.ExitReason" => {
                 cases_match_names(
                     t,
@@ -300,6 +312,7 @@ impl<'a> SigMatcher<'a> {
                         "WorkLimit",
                         "Killed",
                         "SimulatedCrash",
+                        "CodePurged",
                     ],
                 ) && self.has_required_layouts(index)
                     && t.cases.iter().enumerate().all(|(i, c)| {
@@ -311,9 +324,10 @@ impl<'a> SigMatcher<'a> {
                     })
             }
             b"Process.InboxItem" => {
-                if !cases_match_names(t, &["Message", "Down", "Exit"])
+                if !cases_match_names(t, &["Message", "Down", "Exit", "CodeSwap"])
                     || !self.has_required_layouts(index)
                     || !t.cases[0].unnamed
+                    || !t.cases[3].fields.is_empty()
                     || !self.take_byte(b'(')
                     || !self.match_type(t.cases[0].fields[0].ty, depth + 1)
                     || !self.take_byte(b')')
@@ -2839,6 +2853,7 @@ fn scan_closure_storage_in_fn(
                         HostOpId::ProcessesSpawn
                             | HostOpId::ProcessesSpawnLinked
                             | HostOpId::HttpListenerAcceptSpawn
+                            | HostOpId::ProcessSwap
                     )
                 ) => {}
             Opcode::Ret => mark_fn_regs(file, f, &a[..1], reg_stored),
