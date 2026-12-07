@@ -4,9 +4,9 @@ use std::path::Path;
 
 use mo_def::limits::{
     MO_CLI_ARGUMENT_BYTES, MO_CLI_ARGUMENT_SIZE, MO_CLI_ARGUMENTS, MO_DOOR_PLAN_INPUTS,
-    MO_DOOR_PLAN_SEQUENCES, MO_LIMIT_CHAOS_RUNS, MO_LIMIT_CHECK_WALL_US, MO_LIMIT_INSTALL_NAME,
-    MO_LIMIT_QUERY_WORK, MO_LIMIT_STATECHART_MAX_DEPTH, MO_LIMIT_STATECHART_MAX_STATES,
-    MO_LIMIT_TEST_JOBS,
+    MO_DOOR_PLAN_SEQUENCES, MO_LIMIT_BENCH_MAX_TRIALS, MO_LIMIT_BENCH_MIN_TRIALS,
+    MO_LIMIT_CHAOS_RUNS, MO_LIMIT_CHECK_WALL_US, MO_LIMIT_INSTALL_NAME, MO_LIMIT_QUERY_WORK,
+    MO_LIMIT_STATECHART_MAX_DEPTH, MO_LIMIT_STATECHART_MAX_STATES, MO_LIMIT_TEST_JOBS,
 };
 use mo_vm::Limits;
 use thiserror::Error;
@@ -42,6 +42,7 @@ pub enum Command {
     Build = 23,
     Kit = 24,
     Statechart = 25,
+    Bench = 26,
 }
 
 impl Command {
@@ -65,6 +66,7 @@ impl Command {
             Self::Push => Some("push"),
             Self::Kit => Some("kit"),
             Self::Statechart => Some("statechart"),
+            Self::Bench => Some("bench"),
             Self::Run
             | Self::Format
             | Self::Doc
@@ -108,6 +110,7 @@ impl Command {
             Self::Deps => "deps",
             Self::Kit => "kit",
             Self::Statechart => "statechart",
+            Self::Bench => "bench",
             Self::Version => "--version",
             Self::Help => "--help",
         }
@@ -215,6 +218,10 @@ pub struct Cli {
     pub allow_violations: bool,
     pub allow_alarms: bool,
     pub receipt: bool,
+    pub compare: Option<Vec<u8>>,
+    pub trials: Option<u32>,
+    pub warmup: Option<u32>,
+    pub allow_debug: bool,
 }
 
 impl Default for Cli {
@@ -310,6 +317,10 @@ impl Default for Cli {
             allow_violations: false,
             allow_alarms: false,
             receipt: false,
+            compare: None,
+            trials: None,
+            warmup: None,
+            allow_debug: false,
         }
     }
 }
@@ -645,6 +656,10 @@ enum FlagId {
     AllowViolations,
     AllowAlarms,
     Receipt,
+    Compare,
+    Trials,
+    Warmup,
+    AllowDebug,
 }
 
 impl FlagId {
@@ -707,6 +722,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
             Command::Rewind,
             Command::Kit,
             Command::Statechart,
+            Command::Bench,
         ]),
     },
     FlagSpec {
@@ -1244,6 +1260,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
             Command::Mcp,
             Command::Lsp,
             Command::Statechart,
+            Command::Bench,
         ]),
     },
     FlagSpec {
@@ -1482,6 +1499,42 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         maximum: 0,
         commands: cmd_mask(&[Command::Test]),
     },
+    FlagSpec {
+        id: FlagId::Compare,
+        name: b"--compare",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Text,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Bench]),
+    },
+    FlagSpec {
+        id: FlagId::Trials,
+        name: b"--trials",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Count,
+        maximum: MO_LIMIT_BENCH_MAX_TRIALS,
+        commands: cmd_mask(&[Command::Bench]),
+    },
+    FlagSpec {
+        id: FlagId::Warmup,
+        name: b"--warmup",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Text,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Bench]),
+    },
+    FlagSpec {
+        id: FlagId::AllowDebug,
+        name: b"--allow-debug",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Bench]),
+    },
 ];
 
 fn set_flag(
@@ -1666,6 +1719,32 @@ fn set_flag(
         FlagId::AllowViolations => out.allow_violations = true,
         FlagId::AllowAlarms => out.allow_alarms = true,
         FlagId::Receipt => out.receipt = true,
+        FlagId::Compare => out.compare = op_bytes(),
+        FlagId::Trials => {
+            if n < MO_LIMIT_BENCH_MIN_TRIALS {
+                return Err(refuse("--trials must be at least 5", Some(arg), operand));
+            }
+            out.trials = Some(n as u32);
+        }
+        FlagId::Warmup => {
+            let Some(w) = parse_nonnegative(op_slice) else {
+                return Err(refuse(
+                    "--warmup must be a non-negative decimal integer",
+                    Some(arg),
+                    operand,
+                ));
+            };
+            if w > MO_LIMIT_BENCH_MAX_TRIALS {
+                return Err(refuse_maximum(
+                    "--warmup exceeds maximum ",
+                    MO_LIMIT_BENCH_MAX_TRIALS,
+                    "",
+                    op_slice,
+                ));
+            }
+            out.warmup = Some(w as u32);
+        }
+        FlagId::AllowDebug => out.allow_debug = true,
     }
     Ok(())
 }
@@ -1687,7 +1766,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     if argv.len() < 2 {
         return Err(refuse(
             "expected a command: check, run, test, format, fix, guide, doc, emit, build, serve, \
-             fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp, deps, kit or statechart",
+             fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp, deps, kit, statechart or bench",
             None,
             None,
         ));
@@ -1813,12 +1892,13 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
         (b"deps", Command::Deps),
         (b"kit", Command::Kit),
         (b"statechart", Command::Statechart),
+        (b"bench", Command::Bench),
     ];
 
     let Some((_, cmd)) = COMMAND_NAMES.iter().find(|(name, _)| *name == command) else {
         return Err(refuse(
             "unknown command (expected check, run, test, format, fix, guide, doc, emit, build, serve, \
-             fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp, deps, kit or statechart)",
+             fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp, deps, kit, statechart or bench)",
             Some(command),
             None,
         ));
@@ -1938,6 +2018,9 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
         }
         if out.files.len() == 2 && out.command == Command::Diff {
             return Err(refuse("diff takes one or two files", Some(arg), None));
+        }
+        if out.files.len() == 2 && out.command == Command::Bench {
+            return Err(refuse("bench takes one or two files", Some(arg), None));
         }
         if out.files.len() == 2 && out.command == Command::Kit {
             return Err(refuse(
@@ -2533,6 +2616,16 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
             "",
             "emit a deterministic machine-generated verification receipt",
         ),
+        FlagId::Compare => (
+            "FN_A:FN_B",
+            "compare two benchmark functions in alternating A/B trials",
+        ),
+        FlagId::Trials => ("N", "measured trials per benchmark (5..200, default 11)"),
+        FlagId::Warmup => ("N", "unmeasured warmup rounds before timing (default 2)"),
+        FlagId::AllowDebug => (
+            "",
+            "allow running mo bench on a debug build (for self-tests only)",
+        ),
     }
 }
 
@@ -2634,6 +2727,10 @@ fn command_help_summary(command: Command) -> (&'static str, &'static str) {
             "usage: mo statechart FILE [FLAGS]",
             "Explore an actor's reachable states, verify promises, and emit a Mermaid statechart.",
         ),
+        Command::Bench => (
+            "usage: mo bench FILE [FILE_B] [FLAGS]",
+            "Run anti-lying release-only benchmarks with VM, heap, and RC reuse counters.",
+        ),
         Command::Version | Command::Help => (
             "usage: mo <command> [FLAGS] [ARGS...]",
             "Pure-Rust Mo compiler, tester, and runtime.",
@@ -2677,6 +2774,7 @@ pub fn format_help(command: Option<Command>) -> String {
                 Command::Deps,
                 Command::Kit,
                 Command::Statechart,
+                Command::Bench,
             ];
             for &cmd in ALL_COMMANDS {
                 let (_, desc) = command_help_summary(cmd);

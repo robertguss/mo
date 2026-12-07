@@ -765,6 +765,7 @@ pub fn execute_cli(
         Command::Deps => return crate::deps_cmd::run_deps(cli, output, errors),
         Command::Kit => return crate::kit_cmd::run_kit(cli, output, errors),
         Command::Statechart => return run_statechart_cmd(cli, output, errors),
+        Command::Bench => return crate::bench_cmd::run_bench(cli, output, errors),
         Command::Rewind => {
             return run_on_source_stack(|| crate::rewind_cmd::run_rewind(cli, output, errors))
                 .unwrap_or_else(|reason| {

@@ -15,8 +15,8 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 ## Current Position
 
 - **Active Phase:** Phase 5 — Deterministic Verification Suite (`pstack` in Mo)
-- **Active Milestone:** `5.3` Anti-Lying `mo bench`
-- **Next Required Action:** Implement Milestone `5.3` (release-only anti-lying `mo bench` with VM/heap/RC counters).
+- **Active Milestone:** `5.4` Black-Box Boundary Tests & Diff-Scoped `--mutants`
+- **Next Required Action:** Implement Milestone `5.4` (`*_test.mo` boundary modules, `--mutants --changed`, VOPR `--sim --chaos`, and docs/conformance sync).
 
 | Phase | Focus | Progress | Status |
 | --- | --- | --- | --- |
@@ -24,7 +24,7 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 | **Phase 2** | BEAM Process Runtime & VOPR Simulator | 3 / 3 | Done |
 | **Phase 3** | Thin `HttpServer` Brick & Pure-Mo Web / Arvo | 3 / 3 | Done |
 | **Phase 4** | Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain | 2 / 2 | Done |
-| **Phase 5** | Deterministic Verification Suite (`pstack` in Mo) | 2 / 4 | In Progress |
+| **Phase 5** | Deterministic Verification Suite (`pstack` in Mo) | 3 / 4 | In Progress |
 | **Phase 6** | Performance, Hot Code Swap, Cranelift & Pressure Testing | 0 / 4 | Pending |
 
 ---
@@ -181,7 +181,7 @@ Compile high-signal verification practices into deterministic `mo` compiler and 
   - **Exit Gate:** Integration tests prove every spec-weakening edit triggers a loud `mo diff`
     alarm and `mo test --receipt` reports exact verifiable run counts.
 
-- [ ] **5.3 Anti-Lying `mo bench`**
+- [x] **5.3 Anti-Lying `mo bench`**
   - **Build:** Release-only `mo bench` enforcing alternating `A/B` runs (`>= 5` per side), median +
     range overlap checks, black-box anti-DCE sink, output-equality and zero-error assertions, and
     deterministic VM instruction / allocation / RC-reuse limiter counters.

@@ -877,6 +877,9 @@ fn process_hash_key() -> [u64; 2] {
 pub struct Heap {
     budget: Rc<LocalBudget>,
     hash_key: [u64; 2],
+    alloc_count: Cell<u64>,
+    reuse_hits: Cell<u64>,
+    reuse_misses: Cell<u64>,
 }
 
 #[expect(
@@ -901,6 +904,9 @@ impl Heap {
         Self {
             budget: Rc::new(LocalBudget::new(budget)),
             hash_key,
+            alloc_count: Cell::new(0),
+            reuse_hits: Cell::new(0),
+            reuse_misses: Cell::new(0),
         }
     }
 
@@ -912,11 +918,27 @@ impl Heap {
         self.hash_key
     }
 
+    #[must_use]
+    pub fn alloc_count(&self) -> u64 {
+        self.alloc_count.get()
+    }
+
+    #[must_use]
+    pub fn reuse_hits(&self) -> u64 {
+        self.reuse_hits.get()
+    }
+
+    #[must_use]
+    pub fn reuse_misses(&self) -> u64 {
+        self.reuse_misses.get()
+    }
+
     fn alloc_node(&self, payload_bytes: usize, obj: HeapObj) -> Result<HeapRef, HeapError> {
         let total = OBJECT_OVERHEAD
             .checked_add(payload_bytes)
             .ok_or(HeapError::OutOfMemory)?;
         self.budget.charge(total)?;
+        self.alloc_count.set(self.alloc_count.get().wrapping_add(1));
         Ok(heap_node(&self.budget, total, obj))
     }
 
@@ -1207,11 +1229,14 @@ impl Heap {
             match obj {
                 HeapObj::Record { fields, .. } | HeapObj::Tuple { fields, .. } => {
                     fields[idx] = replacement;
+                    self.reuse_hits.set(self.reuse_hits.get().wrapping_add(1));
                     return Ok(object);
                 }
                 _ => panic!("SET_FIELD on non-Record/Tuple"),
             }
         }
+        self.reuse_misses
+            .set(self.reuse_misses.get().wrapping_add(1));
         let (is_record, layout, mut fields) = match r.obj() {
             HeapObj::Record { layout, fields } => (true, *layout, fields.clone()),
             HeapObj::Tuple { layout, fields } => (false, *layout, fields.clone()),
@@ -1265,6 +1290,7 @@ impl Heap {
         if let Some(mut slot) = token.slot.take() {
             let new_bytes = OBJECT_OVERHEAD + fields.len().saturating_mul(CELL_SIZE);
             slot.update_charge(new_bytes)?;
+            self.reuse_hits.set(self.reuse_hits.get().wrapping_add(1));
             let obj = slot.get_mut_unique().expect("token slot must be unique");
             let mut reused = match obj {
                 HeapObj::Record { fields: old, .. }
@@ -1307,6 +1333,8 @@ impl Heap {
                 LayoutKind::Closure => panic!("REUSE cannot build closure"),
             }
         }
+        self.reuse_misses
+            .set(self.reuse_misses.get().wrapping_add(1));
         self.construct(types, layout_idx, fields)
     }
 
