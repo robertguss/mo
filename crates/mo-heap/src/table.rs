@@ -60,6 +60,10 @@ impl MoMap {
             .map(|(_, key, value)| (key, value))
     }
 
+    pub(crate) fn slots_for_hash(&self, hash: u64) -> HamtHit<'_> {
+        self.index.get_hit(hash)
+    }
+
     #[inline]
     fn find_entry_val(
         &self,
@@ -134,8 +138,7 @@ impl MoMap {
             return Some(val);
         }
         let hash = value_hash(types, hash_key, self.key_type, key)?;
-        let (slot, val) = self.find_entry_val(types, hash_key, hash, key)?;
-        self.last_slot.set(slot);
+        let (_, val) = self.find_entry_val(types, hash_key, hash, key)?;
         Some(val)
     }
 
@@ -352,7 +355,6 @@ impl MoMap {
         let hash_key = heap.hash_key();
         let hash = value_hash(types, hash_key, self.key_type, &key).expect("hashable map key");
         if let Some(slot) = self.find_entry(types, hash_key, hash, &key) {
-            self.last_slot.set(slot);
             if let Some(Some((_, _, current))) = self.entries.get_mut_unique(slot) {
                 if matches!((&*current, &val), (Value::Unit, Value::Unit)) {
                     return Ok(());
@@ -371,9 +373,7 @@ impl MoMap {
         if self.active as u64 == MO_LIMIT_COLLECTION_SIZE {
             return Err(HeapError::OutOfMemory);
         }
-        let slot = self.entries.len();
         self.insert_entry(heap, hash, key, val)?;
-        self.last_slot.set(slot);
         Ok(())
     }
 
@@ -429,8 +429,12 @@ impl MoMap {
     pub fn drain_values(&mut self, out: &mut Vec<Value>) {
         self.entries.drain_unique(|entry| {
             if let Some((_, key, val)) = entry {
-                out.push(key);
-                out.push(val);
+                if key.needs_drop() {
+                    out.push(key);
+                }
+                if val.needs_drop() {
+                    out.push(val);
+                }
             }
         });
         self.index = Hamt::default();
@@ -470,6 +474,10 @@ impl MoSet {
 
     pub fn entry_at(&self, slot: usize) -> Option<&Value> {
         self.inner.entry_at(slot).map(|(elem, _)| elem)
+    }
+
+    pub(crate) fn slots_for_hash(&self, hash: u64) -> HamtHit<'_> {
+        self.inner.slots_for_hash(hash)
     }
 
     pub fn contains(&self, types: &TypeTable, hash_key: [u64; 2], elem: &Value) -> bool {

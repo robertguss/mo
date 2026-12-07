@@ -184,6 +184,7 @@ pub(crate) struct LocalBudget {
     shared: HeapBudget,
     unused: Arc<AtomicIsize>,
     registered: Cell<bool>,
+    exposed: Cell<bool>,
 }
 
 impl LocalBudget {
@@ -192,12 +193,15 @@ impl LocalBudget {
             shared,
             unused: Arc::new(AtomicIsize::new(0)),
             registered: Cell::new(false),
+            exposed: Cell::new(false),
         }
     }
 
     #[inline]
     fn is_exclusive(&self) -> bool {
-        !self.registered.get() && Arc::strong_count(&self.shared.inner) == 1
+        !self.registered.get()
+            && !self.exposed.get()
+            && Arc::strong_count(&self.shared.inner) == 1
     }
 
     #[inline]
@@ -508,6 +512,14 @@ thread_local! {
     static DROP_QUEUE: RefCell<Option<Vec<Value>>> = const { RefCell::new(None) };
 }
 
+struct DropQueueGuard;
+
+impl Drop for DropQueueGuard {
+    fn drop(&mut self) {
+        DROP_QUEUE.with(|q| *q.borrow_mut() = None);
+    }
+}
+
 impl Drop for HeapNode {
     fn drop(&mut self) {
         if !self.immortal.get() {
@@ -519,13 +531,25 @@ impl Drop for HeapNode {
             HeapObj::Tuple { fields, .. }
             | HeapObj::Record { fields, .. }
             | HeapObj::CaseBlock { fields, .. } => {
-                children.append(fields);
+                for value in fields.drain(..) {
+                    if value.needs_drop() {
+                        children.push(value);
+                    }
+                }
             }
             HeapObj::Closure { captures, .. } => {
-                children.append(captures);
+                for value in captures.drain(..) {
+                    if value.needs_drop() {
+                        children.push(value);
+                    }
+                }
             }
             HeapObj::List(items) => {
-                items.drain_unique(|value| children.push(value));
+                items.drain_unique(|value| {
+                    if value.needs_drop() {
+                        children.push(value);
+                    }
+                });
             }
             HeapObj::Map(map) => {
                 map.drain_values(&mut children);
@@ -558,15 +582,9 @@ impl Drop for HeapNode {
             return;
         }
 
-        loop {
-            let next = DROP_QUEUE.with(|q| q.borrow_mut().as_mut().and_then(Vec::pop));
-            match next {
-                Some(val) => drop(val),
-                None => {
-                    DROP_QUEUE.with(|q| *q.borrow_mut() = None);
-                    break;
-                }
-            }
+        let _guard = DropQueueGuard;
+        while let Some(val) = DROP_QUEUE.with(|q| q.borrow_mut().as_mut().and_then(Vec::pop)) {
+            drop(val);
         }
     }
 }
@@ -618,6 +636,10 @@ impl HeapRef {
     }
 
     pub fn update_charge(&self, new_bytes: usize) -> Result<(), HeapError> {
+        assert!(
+            !self.0.immortal.get(),
+            "cannot update charge on an immortal HeapRef"
+        );
         let old = self.0.charged_bytes.get();
         if new_bytes > old {
             self.0.budget.charge(new_bytes - old)?;
@@ -718,6 +740,18 @@ const _: () = assert!(std::mem::size_of::<Value>() == 16);
     reason = "verified bytecode guarantees runtime Value matches the static register type"
 )]
 impl Value {
+    #[inline]
+    pub(crate) fn needs_drop(&self) -> bool {
+        matches!(
+            self,
+            Self::Ref(_)
+                | Self::ChoiceRef { .. }
+                | Self::DecimalWide(_)
+                | Self::RangeWide(_)
+                | Self::TokenSlot { .. }
+        )
+    }
+
     pub fn as_bool(&self) -> bool {
         match self {
             Value::Bool(b) => *b,
@@ -966,7 +1000,20 @@ impl Heap {
     }
 
     pub fn budget(&self) -> &HeapBudget {
+        if !self.budget.exposed.replace(true) {
+            std::sync::atomic::fence(Ordering::Release);
+        }
         &self.budget.shared
+    }
+
+    pub fn check_alloc_bytes(&self, payload_bytes: usize) -> Result<(), HeapError> {
+        let total = OBJECT_OVERHEAD
+            .checked_add(payload_bytes)
+            .ok_or(HeapError::OutOfMemory)?;
+        if !self.budget.can_charge(total) {
+            return Err(HeapError::OutOfMemory);
+        }
+        Ok(())
     }
 
     pub fn hash_key(&self) -> [u64; 2] {
@@ -1506,10 +1553,16 @@ impl Heap {
         }
         self.record_reuse_miss();
         let lhs = left.as_text();
+        if lhs.is_empty() {
+            let out = right.clone();
+            *left = Value::Unit;
+            return Ok(out);
+        }
         let new_len = lhs
             .len()
             .checked_add(rhs.len())
             .ok_or(HeapError::OutOfMemory)?;
+        self.check_alloc_bytes(new_len)?;
         let mut combined = String::with_capacity(new_len);
         combined.push_str(lhs);
         combined.push_str(rhs);
@@ -1558,6 +1611,7 @@ impl Heap {
             .len()
             .checked_add(rhs.len())
             .ok_or(HeapError::OutOfMemory)?;
+        self.check_alloc_bytes(new_len)?;
         let mut combined = Vec::with_capacity(new_len);
         combined.extend_from_slice(lhs);
         combined.extend_from_slice(rhs);
@@ -1585,11 +1639,15 @@ impl Heap {
                 if start != 0 {
                     s.drain(..start);
                 }
+                if s.capacity() > 4096 && s.len().saturating_mul(4) < s.capacity() {
+                    s.shrink_to_fit();
+                }
             }
             self.record_reuse_hit();
             return Ok(std::mem::replace(text, Value::Unit));
         }
         self.record_reuse_miss();
+        self.check_alloc_bytes(len)?;
         let sliced = text.as_text()[start..start + len].to_string();
         let out = self.alloc_text(sliced)?;
         *text = Value::Unit;
@@ -1610,6 +1668,7 @@ impl Heap {
             return Ok(std::mem::replace(text, Value::Unit));
         }
         self.record_reuse_miss();
+        self.check_alloc_bytes(text.as_text().len())?;
         let converted = if upper {
             text.as_text().to_ascii_uppercase()
         } else {
@@ -1626,6 +1685,10 @@ impl Heap {
         pat: u8,
         rep: u8,
     ) -> Result<Value, HeapError> {
+        assert!(
+            pat.is_ascii() && rep.is_ascii(),
+            "text_replace_ascii_byte requires ASCII bytes"
+        );
         if pat == rep || !text.as_text().as_bytes().contains(&pat) {
             return Ok(std::mem::replace(text, Value::Unit));
         }
@@ -1644,12 +1707,10 @@ impl Heap {
             return Ok(std::mem::replace(text, Value::Unit));
         }
         self.record_reuse_miss();
-        let mut bytes = text.as_text().as_bytes().to_vec();
-        for b in &mut bytes {
-            if *b == pat {
-                *b = rep;
-            }
-        }
+        let src = text.as_text().as_bytes();
+        self.check_alloc_bytes(src.len())?;
+        let mut bytes = Vec::with_capacity(src.len());
+        bytes.extend(src.iter().map(|&b| if b == pat { rep } else { b }));
         let replaced = String::from_utf8(bytes).expect("ASCII byte replacement preserves UTF-8");
         let out = self.alloc_text(replaced)?;
         *text = Value::Unit;
@@ -1896,18 +1957,27 @@ impl Heap {
         left: &mut Value,
         right: &Value,
     ) -> Result<Value, HeapError> {
+        if let (Value::Ref(lr), Value::Ref(rr)) = (&*left, right)
+            && lr.ptr_eq(rr)
+        {
+            return Ok(std::mem::replace(left, Value::Unit));
+        }
+        if let Value::Ref(reference) = left
+            && let Some(HeapObj::Set(entries)) = reference.get_mut_unique()
+        {
+            for item in right.as_set().iter() {
+                if !entries.contains(types, self.hash_key, item) {
+                    entries.add(types, self, item.clone())?;
+                }
+            }
+            self.record_reuse_hit();
+            return Ok(std::mem::replace(left, Value::Unit));
+        }
         let mut copy = left.as_set().clone();
         for item in right.as_set().iter() {
             if !copy.contains(types, self.hash_key, item) {
                 copy.add(types, self, item.clone())?;
             }
-        }
-        if let Value::Ref(reference) = left
-            && let Some(HeapObj::Set(entries)) = reference.get_mut_unique()
-        {
-            *entries = copy;
-            self.record_reuse_hit();
-            return Ok(std::mem::replace(left, Value::Unit));
         }
         self.record_reuse_miss();
         let out = self.alloc_set(copy)?;
@@ -2585,5 +2655,148 @@ mod tests {
             saved::encode_canonical_value(&types, float_ty, &Value::Float(f64::NAN), false)
                 .unwrap();
         assert!(nan_enc.has_nan);
+    }
+
+    #[test]
+    fn heap_budget_reference_is_race_free_across_threads() {
+        let heap = Heap::new(64 * 1024 * 1024);
+        let budget = heap.budget();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for _ in 0..5_000 {
+                    budget.charge(64).unwrap();
+                    budget.release(64);
+                }
+            });
+            for _ in 0..5_000 {
+                let v = heap.alloc_text("abc".to_string()).unwrap();
+                drop(v);
+            }
+        });
+        assert_eq!(heap.budget().used(), 0);
+    }
+
+    #[test]
+    fn text_slice_shrinks_excess_capacity_and_set_union_reuses_unique_left_in_place() {
+        let heap = Heap::new(2 * 1024 * 1024);
+        let mut big = heap.alloc_text("x".repeat(65_536)).unwrap();
+        let sliced = heap.text_slice(&mut big, 0, 1).unwrap();
+        assert_eq!(sliced.as_text(), "x");
+        if let Value::Ref(r) = &sliced
+            && let HeapObj::Text(s) = r.obj()
+        {
+            assert!(s.capacity() <= 4096);
+        }
+
+        let types = TypeTable::finish(
+            vec![mo_bytecode::TypeDef {
+                kind: mo_bytecode::TypeKind::Int,
+                parameters: Vec::new(),
+                result: NO_INDEX,
+                function: NO_INDEX,
+                capability: None,
+                name_idx: None,
+                name: None,
+                fields: Vec::new(),
+                cases: Vec::new(),
+                is_reference: false,
+                has_fields: false,
+            }],
+            Vec::new(),
+        )
+        .unwrap();
+        let mut left = heap.alloc_set(MoSet::new(0)).unwrap();
+        for i in 0..64 {
+            let mut v = Value::Int(i);
+            left = heap.set_add(&types, &mut left, &mut v).unwrap();
+        }
+        let mut right = heap.alloc_set(MoSet::new(0)).unwrap();
+        let mut v64 = Value::Int(64);
+        right = heap.set_add(&types, &mut right, &mut v64).unwrap();
+        let used_before = heap.budget().used();
+        let peak_before = heap.budget().peak();
+        let merged = heap.set_union(&types, &mut left, &right).unwrap();
+        assert_eq!(merged.as_set().len(), 65);
+        assert!(heap.budget().peak() - used_before.max(peak_before) < 1024);
+    }
+
+    #[test]
+    fn equal_and_compare_are_iterative_for_deep_lists_maps_and_sets() {
+        let heap = Heap::new(64 * 1024 * 1024);
+        let types = TypeTable::finish(
+            vec![
+                mo_bytecode::TypeDef {
+                    kind: mo_bytecode::TypeKind::Int,
+                    parameters: Vec::new(),
+                    result: NO_INDEX,
+                    function: NO_INDEX,
+                    capability: None,
+                    name_idx: None,
+                    name: None,
+                    fields: Vec::new(),
+                    cases: Vec::new(),
+                    is_reference: false,
+                    has_fields: false,
+                },
+                mo_bytecode::TypeDef {
+                    kind: mo_bytecode::TypeKind::List,
+                    parameters: vec![1],
+                    result: NO_INDEX,
+                    function: NO_INDEX,
+                    capability: None,
+                    name_idx: None,
+                    name: None,
+                    fields: Vec::new(),
+                    cases: Vec::new(),
+                    is_reference: true,
+                    has_fields: false,
+                },
+                mo_bytecode::TypeDef {
+                    kind: mo_bytecode::TypeKind::Set,
+                    parameters: vec![2],
+                    result: NO_INDEX,
+                    function: NO_INDEX,
+                    capability: None,
+                    name_idx: None,
+                    name: None,
+                    fields: Vec::new(),
+                    cases: Vec::new(),
+                    is_reference: true,
+                    has_fields: false,
+                },
+            ],
+            Vec::new(),
+        )
+        .unwrap();
+
+        let empty = heap.alloc_list(VecDeque::new()).unwrap();
+        let mut a = empty.clone();
+        let mut b = empty.clone();
+        for _ in 0..4_000 {
+            a = heap.alloc_list_from_vec(vec![a]).unwrap();
+            b = heap.alloc_list_from_vec(vec![b, empty.clone()]).unwrap();
+        }
+        assert_eq!(
+            crate::equal::value_compare(&types, heap.hash_key(), 1, &a, &b),
+            Some(std::cmp::Ordering::Less)
+        );
+
+        let mut sa = heap.alloc_set(MoSet::new(2)).unwrap();
+        let mut sb = heap.alloc_set(MoSet::new(2)).unwrap();
+        for _ in 0..2_000 {
+            let mut next_a = heap.alloc_set(MoSet::new(2)).unwrap();
+            let mut next_b = heap.alloc_set(MoSet::new(2)).unwrap();
+            next_a = heap.set_add(&types, &mut next_a, &mut sa).unwrap();
+            next_b = heap.set_add(&types, &mut next_b, &mut sb).unwrap();
+            sa = next_a;
+            sb = next_b;
+        }
+        assert!(crate::equal::value_equal(
+            &types,
+            heap.hash_key(),
+            2,
+            &sa,
+            &sb
+        ));
     }
 }

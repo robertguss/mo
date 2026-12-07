@@ -13,8 +13,43 @@ use mo_heap::{Heap, InlinePayload, ScratchGuard, Value};
 use crate::{PrimError, check_value_bytes_fit};
 
 #[inline]
-fn is_ascii_white_byte(b: u8) -> bool {
+pub fn is_ascii_white_byte(b: u8) -> bool {
     b == b' ' || (9..=13).contains(&b)
+}
+
+#[inline]
+pub fn ascii_trim_range(bytes: &[u8], trim_start: bool, trim_end: bool) -> (usize, usize) {
+    let mut start = 0usize;
+    let mut end = bytes.len();
+    if trim_start {
+        while start < end && is_ascii_white_byte(bytes[start]) {
+            start += 1;
+        }
+    }
+    if trim_end {
+        while end > start && is_ascii_white_byte(bytes[end - 1]) {
+            end -= 1;
+        }
+    }
+    (start, end)
+}
+
+pub fn text_words_value(heap: &Heap, text: &str) -> Result<Value, mo_heap::HeapError> {
+    let bytes = text.as_bytes();
+    let mut items = Vec::new();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if is_ascii_white_byte(b) {
+            if i > start {
+                items.push(heap.alloc_text(text[start..i].to_string())?);
+            }
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        items.push(heap.alloc_text(text[start..].to_string())?);
+    }
+    heap.alloc_list_from_vec(items)
 }
 
 fn is_ascii_white(c: u32) -> bool {
@@ -39,7 +74,7 @@ fn hex_digit_count(mut n: u32) -> usize {
     digits
 }
 
-fn quote_prim(s: &str, delimiter: u8) -> Result<String, PrimError> {
+fn quote_prim(s: &str, delimiter: u8, heap: Option<&Heap>) -> Result<String, PrimError> {
     let bytes = s.as_bytes();
     let delim_char = char::from(delimiter);
     let mut len: usize = 2;
@@ -56,6 +91,9 @@ fn quote_prim(s: &str, delimiter: u8) -> Result<String, PrimError> {
             "result exceeds MO_LIMIT_VALUE_BYTES (u32 byte length)",
         )))?;
         check_value_bytes_fit(len)?;
+    }
+    if let Some(h) = heap {
+        h.check_alloc_bytes(len)?;
     }
 
     let mut out = String::with_capacity(len);
@@ -297,16 +335,6 @@ fn canonical_nan_f64() -> f64 {
     f64::from_bits(0x7ff8_0000_0000_0000)
 }
 
-fn byte_index_at_char(text: &str, char_index: usize) -> usize {
-    if char_index == 0 {
-        return 0;
-    }
-    match text.char_indices().nth(char_index) {
-        Some((index, _)) => index,
-        None => text.len(),
-    }
-}
-
 fn char_index_at_byte(text: &str, byte_index: usize) -> i64 {
     text[..byte_index].chars().count() as i64
 }
@@ -375,7 +403,7 @@ pub fn call(
             Ok(heap.alloc_text(s)?)
         }
         PrimId::TextQuoted => {
-            let q = quote_prim(args[0].as_text(), b'"')?;
+            let q = quote_prim(args[0].as_text(), b'"', Some(heap))?;
             Ok(heap.alloc_text(q)?)
         }
         PrimId::TextConcat => {
@@ -398,7 +426,10 @@ pub fn call(
         PrimId::TextIsEmpty => Ok(Value::Bool(args[0].as_text().is_empty())),
         PrimId::TextBytes => Ok(heap.alloc_bytes(args[0].as_text().as_bytes().to_vec())?),
         PrimId::TextChars => {
-            let items: VecDeque<Value> = args[0].as_text().chars().map(Value::Char).collect();
+            let text = args[0].as_text();
+            let count = text.chars().count();
+            heap.check_alloc_bytes(count.saturating_mul(std::mem::size_of::<Value>()))?;
+            let items: VecDeque<Value> = text.chars().map(Value::Char).collect();
             Ok(heap.alloc_list(items)?)
         }
         PrimId::TextLines => {
@@ -421,24 +452,7 @@ pub fn call(
             }
             Ok(heap.alloc_list_from_vec(items)?)
         }
-        PrimId::TextWords => {
-            let text = args[0].as_text();
-            let bytes = text.as_bytes();
-            let mut items = Vec::new();
-            let mut start = 0usize;
-            for (i, &b) in bytes.iter().enumerate() {
-                if is_ascii_white_byte(b) {
-                    if i > start {
-                        items.push(heap.alloc_text(text[start..i].to_string())?);
-                    }
-                    start = i + 1;
-                }
-            }
-            if start < bytes.len() {
-                items.push(heap.alloc_text(text[start..].to_string())?);
-            }
-            Ok(heap.alloc_list_from_vec(items)?)
-        }
+        PrimId::TextWords => Ok(text_words_value(heap, args[0].as_text())?),
         PrimId::TextSplit => {
             let text = args[0].as_text();
             let sep = args[1].as_text();
@@ -452,19 +466,11 @@ pub fn call(
             Ok(heap.alloc_list_from_vec(items)?)
         }
         PrimId::TextTrim | PrimId::TextTrimStart | PrimId::TextTrimEnd => {
-            let bytes = args[0].as_text().as_bytes();
-            let mut start = 0usize;
-            let mut end = bytes.len();
-            if prim != PrimId::TextTrimEnd {
-                while start < end && is_ascii_white_byte(bytes[start]) {
-                    start += 1;
-                }
-            }
-            if prim != PrimId::TextTrimStart {
-                while end > start && is_ascii_white_byte(bytes[end - 1]) {
-                    end -= 1;
-                }
-            }
+            let (start, end) = ascii_trim_range(
+                args[0].as_text().as_bytes(),
+                prim != PrimId::TextTrimEnd,
+                prim != PrimId::TextTrimStart,
+            );
             Ok(heap.text_slice(&mut args[0], start, end - start)?)
         }
         PrimId::TextStartsWith => Ok(Value::Bool(
@@ -503,18 +509,28 @@ pub fn call(
             let Some(first) = text.find(pat) else {
                 return Ok(std::mem::replace(&mut args[0], Value::Unit));
             };
-            let mut out = String::with_capacity(text.len());
+            let mut final_len = text.len();
+            let mut scan = first;
+            loop {
+                final_len = final_len
+                    .checked_sub(pat.len())
+                    .and_then(|n| n.checked_add(rep.len()))
+                    .ok_or(PrimError::OutOfMemory(Some(
+                        "result exceeds MO_LIMIT_VALUE_BYTES (u32 byte length)",
+                    )))?;
+                check_value_bytes_fit(final_len)?;
+                let next_start = scan + pat.len();
+                match text[next_start..].find(pat) {
+                    Some(offset) => scan = next_start + offset,
+                    None => break,
+                }
+            }
+            heap.check_alloc_bytes(final_len)?;
+            let mut out = String::with_capacity(final_len);
             let mut last = 0usize;
             let mut pos = first;
             loop {
                 out.push_str(&text[last..pos]);
-                let next_len = out
-                    .len()
-                    .checked_add(rep.len())
-                    .ok_or(PrimError::OutOfMemory(Some(
-                        "result exceeds MO_LIMIT_VALUE_BYTES (u32 byte length)",
-                    )))?;
-                check_value_bytes_fit(next_len)?;
                 out.push_str(rep);
                 last = pos + pat.len();
                 match text[last..].find(pat) {
@@ -522,13 +538,6 @@ pub fn call(
                     None => break,
                 }
             }
-            let final_len =
-                out.len()
-                    .checked_add(text.len() - last)
-                    .ok_or(PrimError::OutOfMemory(Some(
-                        "result exceeds MO_LIMIT_VALUE_BYTES (u32 byte length)",
-                    )))?;
-            check_value_bytes_fit(final_len)?;
             out.push_str(&text[last..]);
             Ok(heap.alloc_text(out)?)
         }
@@ -544,6 +553,8 @@ pub fn call(
                     "result exceeds MO_LIMIT_VALUE_BYTES (u32 byte length)",
                 )));
             }
+            let total = text.len().saturating_mul(count as usize);
+            heap.check_alloc_bytes(total)?;
             let repeated = text.repeat(count as usize);
             Ok(heap.alloc_text(repeated)?)
         }
@@ -563,6 +574,7 @@ pub fn call(
                     "result exceeds MO_LIMIT_VALUE_BYTES (u32 byte length)",
                 )))?;
             check_value_bytes_fit(total)?;
+            heap.check_alloc_bytes(total)?;
             let mut out = String::with_capacity(total);
             if prim == PrimId::TextPadLeft {
                 for _ in 0..spaces {
@@ -606,6 +618,7 @@ pub fn call(
                 len = len.saturating_add(v.as_char().len_utf8());
                 check_value_bytes_fit(len)?;
             }
+            heap.check_alloc_bytes(len)?;
             let mut out = String::with_capacity(len);
             for v in list {
                 out.push(v.as_char());
@@ -660,25 +673,33 @@ pub fn call(
             if from < 0 || to < 0 {
                 return Err(PrimError::Outside("Text.slice with a negative index"));
             }
-            let text = args[0].as_text();
-            let char_count = if text.is_ascii() {
-                text.len()
-            } else {
-                text.chars().count()
-            };
-            let start_char = (from as u64).min(char_count as u64) as usize;
-            let end_char = (to as u64).min(char_count as u64) as usize;
-            if start_char >= end_char {
+            let from_u = from as u64;
+            let to_u = to as u64;
+            if from_u >= to_u {
                 return Ok(heap.text_slice(&mut args[0], 0, 0)?);
             }
+            let text = args[0].as_text();
             let (start, end) = if text.is_ascii() {
-                (start_char, end_char)
+                let len = text.len() as u64;
+                (from_u.min(len) as usize, to_u.min(len) as usize)
             } else {
-                (
-                    byte_index_at_char(text, start_char),
-                    byte_index_at_char(text, end_char),
-                )
+                let mut start_byte = text.len();
+                let mut end_byte = text.len();
+                for (char_idx, (byte_idx, _)) in text.char_indices().enumerate() {
+                    let idx_u = char_idx as u64;
+                    if idx_u == from_u {
+                        start_byte = byte_idx;
+                    }
+                    if idx_u == to_u {
+                        end_byte = byte_idx;
+                        break;
+                    }
+                }
+                (start_byte, end_byte)
             };
+            if start >= end {
+                return Ok(heap.text_slice(&mut args[0], 0, 0)?);
+            }
             Ok(heap.text_slice(&mut args[0], start, end - start)?)
         }
 
@@ -696,7 +717,7 @@ pub fn call(
         PrimId::CharQuoted => {
             let mut buf = [0u8; 4];
             let s = args[0].as_char().encode_utf8(&mut buf);
-            let q = quote_prim(s, b'\'')?;
+            let q = quote_prim(s, b'\'', Some(heap))?;
             Ok(heap.alloc_text(q)?)
         }
 
@@ -777,6 +798,7 @@ pub fn call(
                 total = total.saturating_add(item.as_bytes().len());
                 check_value_bytes_fit(total)?;
             }
+            heap.check_alloc_bytes(total)?;
             let mut out = Vec::with_capacity(total);
             for item in list {
                 out.extend_from_slice(item.as_bytes());
@@ -791,6 +813,7 @@ pub fn call(
                     "result exceeds MO_LIMIT_VALUE_BYTES (u32 byte length)",
                 )));
             }
+            heap.check_alloc_bytes(bytes.len() * 2)?;
             let mut out = String::with_capacity(bytes.len() * 2);
             for &b in bytes {
                 out.push(HEX[(b >> 4) as usize] as char);
@@ -803,6 +826,7 @@ pub fn call(
             if !bytes.len().is_multiple_of(2) {
                 return Ok(heap.make_option(types, result_ty, None)?);
             }
+            heap.check_alloc_bytes(bytes.len() / 2)?;
             let mut out = Vec::with_capacity(bytes.len() / 2);
             for pair in bytes.as_chunks::<2>().0 {
                 let (Some(hi), Some(lo)) = (hex_nibble(pair[0]), hex_nibble(pair[1])) else {
@@ -827,6 +851,7 @@ pub fn call(
                     "result exceeds MO_LIMIT_VALUE_BYTES (u32 byte length)",
                 )))?;
             check_value_bytes_fit(out_len)?;
+            heap.check_alloc_bytes(out_len)?;
             let mut out = String::with_capacity(out_len);
             for chunk in bytes.as_chunks::<3>().0 {
                 let v =
@@ -857,6 +882,7 @@ pub fn call(
             }
             let full = bytes.len() / 4;
             let out_len = full * 3 + if rem == 0 { 0 } else { rem - 1 };
+            heap.check_alloc_bytes(out_len)?;
             let mut out = Vec::with_capacity(out_len);
             for chunk in bytes.as_chunks::<4>().0 {
                 let (Some(v0), Some(v1), Some(v2), Some(v3)) = (
@@ -909,19 +935,19 @@ pub fn call(
             if (count as u64) > MO_LIMIT_FILE_IO_BYTES {
                 return Err(PrimError::Outside("Bytes.zeroed count exceeds limit"));
             }
+            heap.check_alloc_bytes(count as usize)?;
             Ok(heap.alloc_bytes(vec![0u8; count as usize])?)
         }
         PrimId::BytesFromList => {
-            let bytes: Vec<u8> = args[0].as_list().iter().map(Value::as_byte).collect();
+            let list = args[0].as_list();
+            heap.check_alloc_bytes(list.len())?;
+            let bytes: Vec<u8> = list.iter().map(Value::as_byte).collect();
             Ok(heap.alloc_bytes(bytes)?)
         }
         PrimId::BytesToList => {
-            let items: VecDeque<Value> = args[0]
-                .as_bytes()
-                .iter()
-                .copied()
-                .map(Value::Byte)
-                .collect();
+            let raw = args[0].as_bytes();
+            heap.check_alloc_bytes(raw.len().saturating_mul(std::mem::size_of::<Value>()))?;
+            let items: VecDeque<Value> = raw.iter().copied().map(Value::Byte).collect();
             Ok(heap.alloc_list(items)?)
         }
         PrimId::BytesFromU16Be => {
@@ -1089,26 +1115,127 @@ pub fn call(
 
 #[cfg(test)]
 mod tests {
-    use super::quote_prim;
+    use super::{call, quote_prim};
+    use crate::PrimError;
+    use mo_bytecode::types::TypeTable;
+    use mo_bytecode::{NO_INDEX, TypeDef, TypeKind};
+    use mo_def::PrimId;
+    use mo_heap::{Heap, Value};
+
+    fn text_types() -> TypeTable {
+        TypeTable::finish(
+            vec![
+                TypeDef {
+                    kind: TypeKind::Text,
+                    parameters: Vec::new(),
+                    result: NO_INDEX,
+                    function: NO_INDEX,
+                    capability: None,
+                    name_idx: None,
+                    name: None,
+                    fields: Vec::new(),
+                    cases: Vec::new(),
+                    is_reference: true,
+                    has_fields: false,
+                },
+                TypeDef {
+                    kind: TypeKind::Bytes,
+                    parameters: Vec::new(),
+                    result: NO_INDEX,
+                    function: NO_INDEX,
+                    capability: None,
+                    name_idx: None,
+                    name: None,
+                    fields: Vec::new(),
+                    cases: Vec::new(),
+                    is_reference: true,
+                    has_fields: false,
+                },
+            ],
+            Vec::new(),
+        )
+        .expect("type table")
+    }
 
     #[test]
     fn quote_prim_escapes_c0_c1_and_invisible_scalars() {
         let raw = "a\0\x07\x7f\u{80}\u{9f}\u{ad}\u{61c}\u{180e}\u{200b}\u{202e}\u{2060}\u{feff}\u{fff9}\u{e0001}\u{e0020}#{x}\\\"'\n\r\tz";
-        let q = quote_prim(raw, b'"').expect("quote text");
+        let q = quote_prim(raw, b'"', None).expect("quote text");
         assert_eq!(
             q,
             "\"a\\u{0}\\u{7}\\u{7f}\\u{80}\\u{9f}\\u{ad}\\u{61c}\\u{180e}\\u{200b}\\u{202e}\\u{2060}\\u{feff}\\u{fff9}\\u{e0001}\\u{e0020}\\#{x}\\\\\\\"'\\n\\r\\tz\""
         );
-        assert_eq!(quote_prim("\u{80}", b'\'').expect("c1 char"), "'\\u{80}'");
         assert_eq!(
-            quote_prim("\u{200b}", b'\'').expect("zwsp char"),
+            quote_prim("\u{80}", b'\'', None).expect("c1 char"),
+            "'\\u{80}'"
+        );
+        assert_eq!(
+            quote_prim("\u{200b}", b'\'', None).expect("zwsp char"),
             "'\\u{200b}'"
         );
         assert_eq!(
-            quote_prim("\u{202e}", b'\'').expect("bidi char"),
+            quote_prim("\u{202e}", b'\'', None).expect("bidi char"),
             "'\\u{202e}'"
         );
-        assert_eq!(quote_prim("'", b'\'').expect("apos"), "'\\''");
-        assert_eq!(quote_prim("\"", b'\'').expect("dquote"), "'\"'");
+        assert_eq!(quote_prim("'", b'\'', None).expect("apos"), "'\\''");
+        assert_eq!(quote_prim("\"", b'\'', None).expect("dquote"), "'\"'");
+    }
+
+    #[test]
+    fn text_and_bytes_prims_enforce_heap_budget_before_large_allocations() {
+        let types = text_types();
+        let heap = Heap::new(16 * 1024);
+
+        let a = heap.alloc_text("a".to_string()).expect("alloc a");
+        let mut args = [a.clone(), Value::Int(2_000_000_000)];
+        assert!(matches!(
+            call(&heap, &types, PrimId::TextRepeat, &[], 0, &mut args),
+            Err(PrimError::OutOfMemory(None))
+        ));
+
+        let mut pad_args = [a.clone(), Value::Int(2_000_000_000)];
+        assert!(matches!(
+            call(&heap, &types, PrimId::TextPadLeft, &[], 0, &mut pad_args),
+            Err(PrimError::OutOfMemory(None))
+        ));
+
+        let big_src = heap.alloc_text("a".repeat(2000)).expect("alloc src");
+        let big_rep = heap.alloc_text("b".repeat(2000)).expect("alloc rep");
+        let mut rep_args = [big_src, a, big_rep];
+        assert!(matches!(
+            call(&heap, &types, PrimId::TextReplace, &[], 0, &mut rep_args),
+            Err(PrimError::OutOfMemory(None))
+        ));
+
+        let mut zero_args = [Value::Int(1_000_000)];
+        assert!(matches!(
+            call(&heap, &types, PrimId::BytesZeroed, &[], 1, &mut zero_args),
+            Err(PrimError::OutOfMemory(None))
+        ));
+    }
+
+    #[test]
+    fn text_slice_handles_ascii_and_multibyte_utf8_boundaries() {
+        let types = text_types();
+        let heap = Heap::new(64 * 1024);
+
+        let ascii = heap.alloc_text("abcdef".to_string()).expect("ascii");
+        let mut args = [ascii, Value::Int(1), Value::Int(4)];
+        let sliced =
+            call(&heap, &types, PrimId::TextSlice, &[], 0, &mut args).expect("slice ascii");
+        assert_eq!(sliced.as_text(), "bcd");
+
+        let utf8 = heap.alloc_text("αβγ😀δ".to_string()).expect("utf8");
+        let mut args = [utf8.clone(), Value::Int(1), Value::Int(4)];
+        let sliced = call(&heap, &types, PrimId::TextSlice, &[], 0, &mut args).expect("slice utf8");
+        assert_eq!(sliced.as_text(), "βγ😀");
+
+        let mut clamped = [utf8.clone(), Value::Int(3), Value::Int(99)];
+        let tail = call(&heap, &types, PrimId::TextSlice, &[], 0, &mut clamped).expect("clamped");
+        assert_eq!(tail.as_text(), "😀δ");
+
+        let mut inverted = [utf8, Value::Int(4), Value::Int(2)];
+        let empty = call(&heap, &types, PrimId::TextSlice, &[], 0, &mut inverted).expect("inverted");
+        assert_eq!(empty.as_text(), "");
     }
 }

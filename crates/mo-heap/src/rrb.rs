@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ops::Index;
@@ -10,6 +8,7 @@ use crate::{HeapError, LocalBudget, OBJECT_OVERHEAD};
 const WIDTH: usize = 32;
 const BITS: usize = 5;
 const MAX_DENSE_HEIGHT: u8 = 11;
+const _: () = assert!(usize::BITS >= 64);
 
 type Link<T> = Rc<Node<T>>;
 
@@ -104,6 +103,14 @@ impl<T> Node<T> {
         match &self.items {
             Items::Leaf(items) => items.len(),
             Items::Branch(children) => children.last().map_or(0, |last| last.end),
+        }
+    }
+
+    #[inline]
+    fn slot_count(&self) -> usize {
+        match &self.items {
+            Items::Leaf(items) => items.len(),
+            Items::Branch(children) => children.len(),
         }
     }
 
@@ -406,7 +413,7 @@ impl<T: Clone> MoList<T> {
         }
         if let Some(sibling) = push_back_node(root, budget, item)? {
             let new_root = Node::branch(budget, vec![Rc::clone(root), sibling])?;
-            *root = new_root;
+            *root = compact_if_sparse(new_root, budget)?;
         }
         Ok(())
     }
@@ -418,7 +425,7 @@ impl<T: Clone> MoList<T> {
         };
         if let Some(sibling) = push_front_node(root, budget, item)? {
             let new_root = Node::branch(budget, vec![sibling, Rc::clone(root)])?;
-            *root = new_root;
+            *root = compact_if_sparse(new_root, budget)?;
         }
         Ok(())
     }
@@ -469,6 +476,9 @@ impl<T: Clone> MoList<T> {
         };
         let mut root = cut(root, budget, start, start + count)?;
         collapse_root(&mut root);
+        if root.height > 0 && root.len() <= WIDTH {
+            root = compact_node(&root, budget)?;
+        }
         Ok(Self { root: Some(root) })
     }
 
@@ -510,10 +520,12 @@ impl<T: Clone> MoList<T> {
             });
         };
         let (left, right) = join(left, right, budget)?;
-        let root = match right {
+        let mut root = match right {
             Some(right) => Node::branch(budget, vec![left, right])?,
             None => left,
         };
+        collapse_root(&mut root);
+        let root = compact_if_sparse(root, budget)?;
         Ok(Self { root: Some(root) })
     }
 }
@@ -1051,7 +1063,115 @@ fn join<T: Clone>(
     }
 }
 
-fn pack<T>(budget: &Rc<LocalBudget>, mut nodes: Vec<Link<T>>) -> Result<Joined<T>, HeapError> {
+fn rebalance_nodes<T: Clone>(
+    budget: &Rc<LocalBudget>,
+    nodes: Vec<Link<T>>,
+) -> Result<Vec<Link<T>>, HeapError> {
+    if nodes.len() <= 1 {
+        return Ok(nodes);
+    }
+    let has_mergeable_pair = nodes
+        .windows(2)
+        .any(|w| w[0].slot_count() + w[1].slot_count() <= WIDTH);
+    if !has_mergeable_pair {
+        return Ok(nodes);
+    }
+    let is_leaf = matches!(nodes[0].items, Items::Leaf(_));
+    let mut out = Vec::with_capacity(nodes.len());
+    if is_leaf {
+        let mut pending: Vec<T> = Vec::new();
+        for node in nodes {
+            let Items::Leaf(items) = &node.items else {
+                unreachable!("siblings share height")
+            };
+            if pending.is_empty() && items.len() == WIDTH {
+                out.push(node);
+                continue;
+            }
+            if !pending.is_empty() && pending.len() + items.len() > WIDTH {
+                out.push(Node::leaf(budget, std::mem::take(&mut pending))?);
+            }
+            if pending.is_empty() && items.len() == WIDTH {
+                out.push(node);
+            } else {
+                pending.extend(items.iter().cloned());
+                if pending.len() == WIDTH {
+                    out.push(Node::leaf(budget, std::mem::take(&mut pending))?);
+                }
+            }
+        }
+        if !pending.is_empty() {
+            out.push(Node::leaf(budget, pending)?);
+        }
+    } else {
+        let mut pending: Vec<Link<T>> = Vec::new();
+        for node in nodes {
+            let Items::Branch(children) = &node.items else {
+                unreachable!("siblings share height")
+            };
+            if pending.is_empty() && children.len() == WIDTH {
+                out.push(node);
+                continue;
+            }
+            if !pending.is_empty() && pending.len() + children.len() > WIDTH {
+                out.push(Node::branch(budget, std::mem::take(&mut pending))?);
+            }
+            if pending.is_empty() && children.len() == WIDTH {
+                out.push(node);
+            } else {
+                pending.extend(children.iter().map(|c| Rc::clone(&c.node)));
+                if pending.len() == WIDTH {
+                    out.push(Node::branch(budget, std::mem::take(&mut pending))?);
+                }
+            }
+        }
+        if !pending.is_empty() {
+            out.push(Node::branch(budget, pending)?);
+        }
+    }
+    Ok(out)
+}
+
+fn collect_node_items<T: Clone>(node: &Link<T>, out: &mut Vec<T>) {
+    let mut stack = vec![Rc::clone(node)];
+    while let Some(cur) = stack.pop() {
+        match &cur.items {
+            Items::Leaf(items) => out.extend(items.iter().cloned()),
+            Items::Branch(children) => {
+                for child in children.iter().rev() {
+                    stack.push(Rc::clone(&child.node));
+                }
+            }
+        }
+    }
+}
+
+fn compact_node<T: Clone>(node: &Link<T>, budget: &Rc<LocalBudget>) -> Result<Link<T>, HeapError> {
+    let mut items = Vec::with_capacity(node.len());
+    collect_node_items(node, &mut items);
+    let list = MoList::from_items(budget, items)?;
+    Ok(list.root.unwrap_or_else(|| Rc::clone(node)))
+}
+
+fn compact_if_sparse<T: Clone>(
+    root: Link<T>,
+    budget: &Rc<LocalBudget>,
+) -> Result<Link<T>, HeapError> {
+    if root.height == 0 {
+        return Ok(root);
+    }
+    let min_dense_like = 1usize << (4 * usize::from(root.height).min(15));
+    if root.height >= MAX_DENSE_HEIGHT || root.len() <= min_dense_like {
+        return compact_node(&root, budget);
+    }
+    Ok(root)
+}
+
+fn pack<T: Clone>(
+    budget: &Rc<LocalBudget>,
+    nodes: Vec<Link<T>>,
+) -> Result<Joined<T>, HeapError> {
+    let mut nodes = rebalance_nodes(budget, nodes)?;
     if nodes.len() <= WIDTH {
         Ok((Node::branch(budget, nodes)?, None))
     } else {
@@ -1235,6 +1355,31 @@ mod tests {
         assert!(list.iter().eq(&oracle));
         drop(snapshot);
         drop(list);
+        assert_eq!(budget.shared.used(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_slice_and_concat_bounds_tree_height_and_preserves_values() -> Result<(), HeapError>
+    {
+        let budget = Rc::new(LocalBudget::new(crate::HeapBudget::new(64 * 1024 * 1024)));
+        let xs = MoList::from_items(&budget, 0..33usize)?;
+        let mut b = xs.slice(&budget, 31, 2)?;
+        for _ in 0..300 {
+            let mut acc = b.clone();
+            for _ in 0..31 {
+                acc = acc.concat(&budget, &b)?;
+            }
+            assert_eq!(acc.len(), 64);
+            assert!(acc.root.as_ref().is_none_or(|r| r.height <= 4));
+            b = acc.slice(&budget, 30, 2)?;
+            assert_eq!(b.len(), 2);
+            assert_eq!(b.get(0), Some(&31));
+            assert_eq!(b.get(1), Some(&32));
+            assert!(b.root.as_ref().is_none_or(|r| r.height <= 4));
+        }
+        drop(b);
+        drop(xs);
         assert_eq!(budget.shared.used(), 0);
         Ok(())
     }

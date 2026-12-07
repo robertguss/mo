@@ -3,8 +3,9 @@ use std::cmp::Ordering;
 use mo_bytecode::types::TypeTable;
 use mo_bytecode::{ABILITY_EQUAL, ABILITY_ORDER, BigIntSign, CaseShape, TypeKind};
 
-use crate::hash::inline_payload_to_value;
-use crate::{HeapObj, Value};
+use crate::hamt::HamtHit;
+use crate::hash::{inline_payload_to_value, value_hash};
+use crate::{HeapObj, HeapRef, Value};
 
 fn is_compound(kind: TypeKind) -> bool {
     matches!(
@@ -85,7 +86,7 @@ fn scalar_compare(kind: TypeKind, a: &Value, b: &Value, order: bool) -> Option<O
         }
         TypeKind::Text => match (a, b) {
             (Value::Ref(rx), Value::Ref(ry)) => {
-                if !order && rx.ptr_eq(ry) {
+                if rx.ptr_eq(ry) {
                     return Some(Ordering::Equal);
                 }
                 match (rx.obj(), ry.obj()) {
@@ -99,7 +100,7 @@ fn scalar_compare(kind: TypeKind, a: &Value, b: &Value, order: bool) -> Option<O
         },
         TypeKind::Bytes => match (a, b) {
             (Value::Ref(rx), Value::Ref(ry)) => {
-                if !order && rx.ptr_eq(ry) {
+                if rx.ptr_eq(ry) {
                     return Some(Ordering::Equal);
                 }
                 match (rx.obj(), ry.obj()) {
@@ -247,6 +248,92 @@ pub fn value_compare(
     compare_values(types, hash_key, ty, left, right, true)
 }
 
+enum EqTask {
+    Compare {
+        ty: u32,
+        a: Value,
+        b: Value,
+    },
+    TailOrder(Ordering),
+    ListRange {
+        elem_ty: u32,
+        a: HeapRef,
+        b: HeapRef,
+        idx: usize,
+        end: usize,
+    },
+    MapEntries {
+        key_ty: u32,
+        val_ty: u32,
+        a: HeapRef,
+        b: HeapRef,
+        next_slot: usize,
+    },
+    SetEntries {
+        elem_ty: u32,
+        a: HeapRef,
+        b: HeapRef,
+        next_slot: usize,
+    },
+    ProbeKeyMatched,
+}
+
+struct ProbeState {
+    saved_stack_len: usize,
+    key_ty: u32,
+    val_ty: Option<u32>,
+    needle_k: Value,
+    needle_v: Option<Value>,
+    target: HeapRef,
+    slots: Vec<usize>,
+    next_candidate: usize,
+    matched_val: Option<Value>,
+}
+
+fn target_entry_at(target: &HeapRef, slot: usize, is_map: bool) -> Option<(Value, Option<Value>)> {
+    if is_map {
+        let HeapObj::Map(mb) = target.obj() else {
+            return None;
+        };
+        let (bk, bv) = mb.entry_at(slot)?;
+        Some((bk.clone(), Some(bv.clone())))
+    } else {
+        let HeapObj::Set(sb) = target.obj() else {
+            return None;
+        };
+        let bk = sb.entry_at(slot)?;
+        Some((bk.clone(), None))
+    }
+}
+
+fn unwind_mismatch(
+    ord: Ordering,
+    stack: &mut Vec<EqTask>,
+    probes: &mut Vec<ProbeState>,
+) -> Option<Ordering> {
+    while let Some(probe) = probes.last_mut() {
+        stack.truncate(probe.saved_stack_len);
+        if probe.next_candidate < probe.slots.len() {
+            let slot = probe.slots[probe.next_candidate];
+            probe.next_candidate += 1;
+            let Some((bk, bv)) = target_entry_at(&probe.target, slot, probe.val_ty.is_some())
+            else {
+                continue;
+            };
+            probe.matched_val = bv;
+            stack.push(EqTask::ProbeKeyMatched);
+            stack.push(EqTask::Compare {
+                ty: probe.key_ty,
+                a: probe.needle_k.clone(),
+                b: bk,
+            });
+            return None;
+        }
+        probes.pop();
+    }
+    Some(ord)
+}
+
 fn compare_values(
     types: &TypeTable,
     hash_key: [u64; 2],
@@ -264,93 +351,420 @@ fn compare_values(
         return scalar_compare(root_kind, left, right, order);
     }
 
-    let mut stack: Vec<(u32, Value, Value)> = vec![(ty, left.clone(), right.clone())];
+    let mut stack: Vec<EqTask> = vec![EqTask::Compare {
+        ty,
+        a: left.clone(),
+        b: right.clone(),
+    }];
+    let mut probes: Vec<ProbeState> = Vec::new();
 
-    while let Some((cur_ty, a, b)) = stack.pop() {
-        let kind = types.get(cur_ty).kind;
-        if !is_compound(kind) {
-            let ord = scalar_compare(kind, &a, &b, order)?;
-            if ord != Ordering::Equal {
-                return Some(ord);
-            }
-            continue;
-        }
-        match kind {
-            TypeKind::Choice => {
-                let ta = a.as_tag();
-                let tb = b.as_tag();
-                if ta != tb {
-                    return Some(ta.cmp(&tb));
-                }
-                let ca = extract_seq_children(types, cur_ty, &a);
-                let cb = extract_seq_children(types, cur_ty, &b);
-                for ((fty, va), (_, vb)) in ca.into_iter().zip(cb).rev() {
-                    stack.push((fty, va, vb));
+    while let Some(task) = stack.pop() {
+        match task {
+            EqTask::TailOrder(ord) => {
+                if ord != Ordering::Equal
+                    && let Some(done) = unwind_mismatch(ord, &mut stack, &mut probes)
+                {
+                    return Some(done);
                 }
             }
-            TypeKind::Tuple | TypeKind::Record | TypeKind::List => {
-                let ca = extract_seq_children(types, cur_ty, &a);
-                let cb = extract_seq_children(types, cur_ty, &b);
-                if !order && ca.len() != cb.len() {
-                    return Some(Ordering::Greater);
+            EqTask::ProbeKeyMatched => {
+                if let Some(probe) = probes.pop()
+                    && let (Some(val_ty), Some(va), Some(vb)) =
+                        (probe.val_ty, probe.needle_v, probe.matched_val)
+                {
+                    stack.push(EqTask::Compare {
+                        ty: val_ty,
+                        a: va,
+                        b: vb,
+                    });
                 }
-                let len_cmp = ca.len().cmp(&cb.len());
-                let min_len = ca.len().min(cb.len());
-                if order && len_cmp != Ordering::Equal {
-                    for i in 0..min_len {
-                        let ord =
-                            compare_values(types, hash_key, ca[i].0, &ca[i].1, &cb[i].1, true)?;
-                        if ord != Ordering::Equal {
-                            return Some(ord);
+            }
+            EqTask::ListRange {
+                elem_ty,
+                a,
+                b,
+                idx,
+                end,
+            } => {
+                let (HeapObj::List(la), HeapObj::List(lb)) = (a.obj(), b.obj()) else {
+                    return None;
+                };
+                let va = la.get(idx)?.clone();
+                let vb = lb.get(idx)?.clone();
+                if idx + 1 < end {
+                    stack.push(EqTask::ListRange {
+                        elem_ty,
+                        a,
+                        b,
+                        idx: idx + 1,
+                        end,
+                    });
+                }
+                stack.push(EqTask::Compare {
+                    ty: elem_ty,
+                    a: va,
+                    b: vb,
+                });
+            }
+            EqTask::MapEntries {
+                key_ty,
+                val_ty,
+                a,
+                b,
+                next_slot,
+            } => {
+                let (HeapObj::Map(ma), HeapObj::Map(mb)) = (a.obj(), b.obj()) else {
+                    return None;
+                };
+                let Some(slot) = ma.next_entry(next_slot) else {
+                    continue;
+                };
+                let Some((k, va)) = ma.entry_at(slot) else {
+                    continue;
+                };
+                let k = k.clone();
+                let va = va.clone();
+                let Some(hash) = value_hash(types, hash_key, key_ty, &k) else {
+                    if let Some(done) = unwind_mismatch(Ordering::Greater, &mut stack, &mut probes)
+                    {
+                        return Some(done);
+                    }
+                    continue;
+                };
+                match mb.slots_for_hash(hash) {
+                    HamtHit::Empty => {
+                        if let Some(done) =
+                            unwind_mismatch(Ordering::Greater, &mut stack, &mut probes)
+                        {
+                            return Some(done);
                         }
                     }
-                    return Some(len_cmp);
-                }
-                for i in (0..min_len).rev() {
-                    stack.push((ca[i].0, ca[i].1.clone(), cb[i].1.clone()));
-                }
-            }
-            TypeKind::Map => {
-                if order {
-                    return None;
-                }
-                let (Value::Ref(ra), Value::Ref(rb)) = (&a, &b) else {
-                    return None;
-                };
-                let (HeapObj::Map(ma), HeapObj::Map(mb)) = (ra.obj(), rb.obj()) else {
-                    return None;
-                };
-                if ma.len() != mb.len() {
-                    return Some(Ordering::Greater);
-                }
-                let val_ty = types.get(cur_ty).parameters[1];
-                for (k, va) in ma.iter() {
-                    let Some(vb) = mb.get(types, hash_key, k) else {
-                        return Some(Ordering::Greater);
-                    };
-                    stack.push((val_ty, va.clone(), vb.clone()));
-                }
-            }
-            TypeKind::Set => {
-                if order {
-                    return None;
-                }
-                let (Value::Ref(ra), Value::Ref(rb)) = (&a, &b) else {
-                    return None;
-                };
-                let (HeapObj::Set(sa), HeapObj::Set(sb)) = (ra.obj(), rb.obj()) else {
-                    return None;
-                };
-                if sa.len() != sb.len() {
-                    return Some(Ordering::Greater);
-                }
-                for elem in sa.iter() {
-                    if !sb.contains(types, hash_key, elem) {
-                        return Some(Ordering::Greater);
+                    HamtHit::One(bs) => {
+                        let Some((bk, bv)) = mb.entry_at(bs) else {
+                            if let Some(done) =
+                                unwind_mismatch(Ordering::Greater, &mut stack, &mut probes)
+                            {
+                                return Some(done);
+                            }
+                            continue;
+                        };
+                        let bk = bk.clone();
+                        let bv = bv.clone();
+                        stack.push(EqTask::MapEntries {
+                            key_ty,
+                            val_ty,
+                            a,
+                            b,
+                            next_slot: slot + 1,
+                        });
+                        stack.push(EqTask::Compare {
+                            ty: val_ty,
+                            a: va,
+                            b: bv,
+                        });
+                        stack.push(EqTask::Compare {
+                            ty: key_ty,
+                            a: k,
+                            b: bk,
+                        });
+                    }
+                    HamtHit::Many(slots) => {
+                        let slots_vec = slots.to_vec();
+                        let Some(&first_slot) = slots_vec.first() else {
+                            if let Some(done) =
+                                unwind_mismatch(Ordering::Greater, &mut stack, &mut probes)
+                            {
+                                return Some(done);
+                            }
+                            continue;
+                        };
+                        let Some((bk, bv)) = mb.entry_at(first_slot) else {
+                            if let Some(done) =
+                                unwind_mismatch(Ordering::Greater, &mut stack, &mut probes)
+                            {
+                                return Some(done);
+                            }
+                            continue;
+                        };
+                        let bk = bk.clone();
+                        let bv = bv.clone();
+                        stack.push(EqTask::MapEntries {
+                            key_ty,
+                            val_ty,
+                            a,
+                            b: b.clone(),
+                            next_slot: slot + 1,
+                        });
+                        let saved_stack_len = stack.len();
+                        probes.push(ProbeState {
+                            saved_stack_len,
+                            key_ty,
+                            val_ty: Some(val_ty),
+                            needle_k: k.clone(),
+                            needle_v: Some(va),
+                            target: b,
+                            slots: slots_vec,
+                            next_candidate: 1,
+                            matched_val: Some(bv),
+                        });
+                        stack.push(EqTask::ProbeKeyMatched);
+                        stack.push(EqTask::Compare {
+                            ty: key_ty,
+                            a: k,
+                            b: bk,
+                        });
                     }
                 }
             }
-            _ => return None,
+            EqTask::SetEntries {
+                elem_ty,
+                a,
+                b,
+                next_slot,
+            } => {
+                let (HeapObj::Set(sa), HeapObj::Set(sb)) = (a.obj(), b.obj()) else {
+                    return None;
+                };
+                let Some(slot) = sa.next_entry(next_slot) else {
+                    continue;
+                };
+                let Some(elem) = sa.entry_at(slot) else {
+                    continue;
+                };
+                let elem = elem.clone();
+                let Some(hash) = value_hash(types, hash_key, elem_ty, &elem) else {
+                    if let Some(done) = unwind_mismatch(Ordering::Greater, &mut stack, &mut probes)
+                    {
+                        return Some(done);
+                    }
+                    continue;
+                };
+                match sb.slots_for_hash(hash) {
+                    HamtHit::Empty => {
+                        if let Some(done) =
+                            unwind_mismatch(Ordering::Greater, &mut stack, &mut probes)
+                        {
+                            return Some(done);
+                        }
+                    }
+                    HamtHit::One(bs) => {
+                        let Some(be) = sb.entry_at(bs) else {
+                            if let Some(done) =
+                                unwind_mismatch(Ordering::Greater, &mut stack, &mut probes)
+                            {
+                                return Some(done);
+                            }
+                            continue;
+                        };
+                        let be = be.clone();
+                        stack.push(EqTask::SetEntries {
+                            elem_ty,
+                            a,
+                            b,
+                            next_slot: slot + 1,
+                        });
+                        stack.push(EqTask::Compare {
+                            ty: elem_ty,
+                            a: elem,
+                            b: be,
+                        });
+                    }
+                    HamtHit::Many(slots) => {
+                        let slots_vec = slots.to_vec();
+                        let Some(&first_slot) = slots_vec.first() else {
+                            if let Some(done) =
+                                unwind_mismatch(Ordering::Greater, &mut stack, &mut probes)
+                            {
+                                return Some(done);
+                            }
+                            continue;
+                        };
+                        let Some(be) = sb.entry_at(first_slot) else {
+                            if let Some(done) =
+                                unwind_mismatch(Ordering::Greater, &mut stack, &mut probes)
+                            {
+                                return Some(done);
+                            }
+                            continue;
+                        };
+                        let be = be.clone();
+                        stack.push(EqTask::SetEntries {
+                            elem_ty,
+                            a,
+                            b: b.clone(),
+                            next_slot: slot + 1,
+                        });
+                        let saved_stack_len = stack.len();
+                        probes.push(ProbeState {
+                            saved_stack_len,
+                            key_ty: elem_ty,
+                            val_ty: None,
+                            needle_k: elem.clone(),
+                            needle_v: None,
+                            target: b,
+                            slots: slots_vec,
+                            next_candidate: 1,
+                            matched_val: None,
+                        });
+                        stack.push(EqTask::ProbeKeyMatched);
+                        stack.push(EqTask::Compare {
+                            ty: elem_ty,
+                            a: elem,
+                            b: be,
+                        });
+                    }
+                }
+            }
+            EqTask::Compare { ty: cur_ty, a, b } => {
+                let kind = types.get(cur_ty).kind;
+                if !is_compound(kind) {
+                    let ord = scalar_compare(kind, &a, &b, order)?;
+                    if ord != Ordering::Equal
+                        && let Some(done) = unwind_mismatch(ord, &mut stack, &mut probes)
+                    {
+                        return Some(done);
+                    }
+                    continue;
+                }
+                match kind {
+                    TypeKind::Choice => {
+                        let ta = a.as_tag();
+                        let tb = b.as_tag();
+                        if ta != tb {
+                            if let Some(done) =
+                                unwind_mismatch(ta.cmp(&tb), &mut stack, &mut probes)
+                            {
+                                return Some(done);
+                            }
+                            continue;
+                        }
+                        let ca = extract_seq_children(types, cur_ty, &a);
+                        let cb = extract_seq_children(types, cur_ty, &b);
+                        for ((fty, va), (_, vb)) in ca.into_iter().zip(cb).rev() {
+                            stack.push(EqTask::Compare {
+                                ty: fty,
+                                a: va,
+                                b: vb,
+                            });
+                        }
+                    }
+                    TypeKind::List => {
+                        let (Value::Ref(ra), Value::Ref(rb)) = (&a, &b) else {
+                            return None;
+                        };
+                        let (HeapObj::List(la), HeapObj::List(lb)) = (ra.obj(), rb.obj()) else {
+                            return None;
+                        };
+                        let len_cmp = la.len().cmp(&lb.len());
+                        if !order && len_cmp != Ordering::Equal {
+                            if let Some(done) =
+                                unwind_mismatch(Ordering::Greater, &mut stack, &mut probes)
+                            {
+                                return Some(done);
+                            }
+                            continue;
+                        }
+                        let min_len = la.len().min(lb.len());
+                        if order && len_cmp != Ordering::Equal {
+                            stack.push(EqTask::TailOrder(len_cmp));
+                        }
+                        if min_len > 0 {
+                            let elem_ty = types.get(cur_ty).parameters[0];
+                            stack.push(EqTask::ListRange {
+                                elem_ty,
+                                a: ra.clone(),
+                                b: rb.clone(),
+                                idx: 0,
+                                end: min_len,
+                            });
+                        }
+                    }
+                    TypeKind::Tuple | TypeKind::Record => {
+                        let ca = extract_seq_children(types, cur_ty, &a);
+                        let cb = extract_seq_children(types, cur_ty, &b);
+                        let len_cmp = ca.len().cmp(&cb.len());
+                        if !order && len_cmp != Ordering::Equal {
+                            if let Some(done) =
+                                unwind_mismatch(Ordering::Greater, &mut stack, &mut probes)
+                            {
+                                return Some(done);
+                            }
+                            continue;
+                        }
+                        let min_len = ca.len().min(cb.len());
+                        if order && len_cmp != Ordering::Equal {
+                            stack.push(EqTask::TailOrder(len_cmp));
+                        }
+                        for i in (0..min_len).rev() {
+                            stack.push(EqTask::Compare {
+                                ty: ca[i].0,
+                                a: ca[i].1.clone(),
+                                b: cb[i].1.clone(),
+                            });
+                        }
+                    }
+                    TypeKind::Map => {
+                        if order {
+                            return None;
+                        }
+                        let (Value::Ref(ra), Value::Ref(rb)) = (&a, &b) else {
+                            return None;
+                        };
+                        let (HeapObj::Map(ma), HeapObj::Map(mb)) = (ra.obj(), rb.obj()) else {
+                            return None;
+                        };
+                        if ma.len() != mb.len() {
+                            if let Some(done) =
+                                unwind_mismatch(Ordering::Greater, &mut stack, &mut probes)
+                            {
+                                return Some(done);
+                            }
+                            continue;
+                        }
+                        if ma.is_empty() {
+                            continue;
+                        }
+                        let tdef = types.get(cur_ty);
+                        stack.push(EqTask::MapEntries {
+                            key_ty: tdef.parameters[0],
+                            val_ty: tdef.parameters[1],
+                            a: ra.clone(),
+                            b: rb.clone(),
+                            next_slot: 0,
+                        });
+                    }
+                    TypeKind::Set => {
+                        if order {
+                            return None;
+                        }
+                        let (Value::Ref(ra), Value::Ref(rb)) = (&a, &b) else {
+                            return None;
+                        };
+                        let (HeapObj::Set(sa), HeapObj::Set(sb)) = (ra.obj(), rb.obj()) else {
+                            return None;
+                        };
+                        if sa.len() != sb.len() {
+                            if let Some(done) =
+                                unwind_mismatch(Ordering::Greater, &mut stack, &mut probes)
+                            {
+                                return Some(done);
+                            }
+                            continue;
+                        }
+                        if sa.is_empty() {
+                            continue;
+                        }
+                        let elem_ty = types.get(cur_ty).parameters[0];
+                        stack.push(EqTask::SetEntries {
+                            elem_ty,
+                            a: ra.clone(),
+                            b: rb.clone(),
+                            next_slot: 0,
+                        });
+                    }
+                    _ => return None,
+                }
+            }
         }
     }
 

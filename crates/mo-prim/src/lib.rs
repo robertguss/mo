@@ -13,6 +13,7 @@ mod unicode;
 #[rustfmt::skip]
 mod unicode16_data;
 
+pub use text::{ascii_trim_range, is_ascii_white_byte, text_words_value};
 pub use unicode::unicode16;
 
 use mo_bytecode::types::TypeTable;

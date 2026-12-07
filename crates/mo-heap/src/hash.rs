@@ -90,7 +90,8 @@ fn atomic_hash(key: [u64; 2], ty: u32, kind: TypeKind, value: &Value) -> u64 {
             mix(key, mix(key, ty_u64, s as u64), e as u64)
         }
         Value::Ref(r) => {
-            if let Some(cached) = r.cached_hash() {
+            let use_cache = !r.is_immortal() && key == crate::process_hash_key();
+            if use_cache && let Some(cached) = r.cached_hash() {
                 return cached;
             }
             let h = match r.obj() {
@@ -104,7 +105,7 @@ fn atomic_hash(key: [u64; 2], ty: u32, kind: TypeKind, value: &Value) -> u64 {
                 ),
                 _ => unreachable!("unexpected heap obj for atomic kind {kind:?}"),
             };
-            if !r.is_immortal() {
+            if use_cache {
                 r.set_cached_hash(Some(h));
             }
             h
@@ -113,7 +114,7 @@ fn atomic_hash(key: [u64; 2], ty: u32, kind: TypeKind, value: &Value) -> u64 {
     }
 }
 
-struct HashFrame<'a> {
+struct HashFrame {
     ty: u32,
     value: Value,
     cache_node: Option<HeapRef>,
@@ -123,7 +124,6 @@ struct HashFrame<'a> {
     children: Vec<(u32, Value)>,
     active_count: usize,
     entered: bool,
-    _marker: std::marker::PhantomData<&'a ()>,
 }
 
 pub fn value_hash(types: &TypeTable, key: [u64; 2], ty: u32, value: &Value) -> Option<u64> {
@@ -135,6 +135,7 @@ pub fn value_hash(types: &TypeTable, key: [u64; 2], ty: u32, value: &Value) -> O
         return Some(atomic_hash(key, ty, root_kind, value));
     }
 
+    let use_cache = key == crate::process_hash_key();
     let mut stack = vec![HashFrame {
         ty,
         value: value.clone(),
@@ -145,7 +146,6 @@ pub fn value_hash(types: &TypeTable, key: [u64; 2], ty: u32, value: &Value) -> O
         children: Vec::new(),
         active_count: 0,
         entered: false,
-        _marker: std::marker::PhantomData,
     }];
 
     let mut result = 0u64;
@@ -166,7 +166,9 @@ pub fn value_hash(types: &TypeTable, key: [u64; 2], ty: u32, value: &Value) -> O
                 }
                 _ => None,
             };
-            if let Some(r) = &cache_ref
+            if use_cache
+                && let Some(r) = &cache_ref
+                && !r.is_immortal()
                 && let Some(cached) = r.cached_hash()
             {
                 result = cached;
@@ -184,11 +186,6 @@ pub fn value_hash(types: &TypeTable, key: [u64; 2], ty: u32, value: &Value) -> O
             f.entered = true;
             if !is_compound(kind) {
                 result = atomic_hash(key, f.ty, kind, &f.value);
-                if let Some(r) = &f.cache_node
-                    && !r.is_immortal()
-                {
-                    r.set_cached_hash(Some(result));
-                }
                 stack.pop();
                 fold_into_parent(types, key, &mut stack, result);
                 continue;
@@ -198,7 +195,8 @@ pub fn value_hash(types: &TypeTable, key: [u64; 2], ty: u32, value: &Value) -> O
 
         if f.next == f.children.len() {
             let done_hash = mix(key, f.hash, f.active_count as u64);
-            if let Some(r) = &f.cache_node
+            if use_cache
+                && let Some(r) = &f.cache_node
                 && !r.is_immortal()
             {
                 r.set_cached_hash(Some(done_hash));
@@ -221,7 +219,6 @@ pub fn value_hash(types: &TypeTable, key: [u64; 2], ty: u32, value: &Value) -> O
             children: Vec::new(),
             active_count: 0,
             entered: false,
-            _marker: std::marker::PhantomData,
         });
     }
 
@@ -231,7 +228,7 @@ pub fn value_hash(types: &TypeTable, key: [u64; 2], ty: u32, value: &Value) -> O
 fn fold_into_parent(
     types: &TypeTable,
     key: [u64; 2],
-    stack: &mut [HashFrame<'_>],
+    stack: &mut [HashFrame],
     child_hash: u64,
 ) {
     if let Some(parent) = stack.last_mut() {

@@ -275,6 +275,21 @@ fn insert_at(
     }
 }
 
+enum RemoveResult {
+    Kept,
+    Empty,
+    Collapse(Link),
+}
+
+fn is_collapsible_leaf(node: &Node) -> bool {
+    matches!(node.data, Data::Leaf { .. } | Data::Bucket { .. })
+}
+
+fn is_single_slot_node(node: &Node) -> bool {
+    matches!(&node.data, Data::Leaf { .. })
+        || matches!(&node.data, Data::Bucket { slots, .. } if slots.len() == 1)
+}
+
 fn remove_at(
     link: &mut Link,
     budget: &Rc<LocalBudget>,
@@ -283,13 +298,27 @@ fn remove_at(
     depth: u32,
     commit: impl FnOnce() -> Result<(), HeapError>,
 ) -> Result<bool, HeapError> {
-    if matches!(&link.data, Data::Leaf { .. })
-        || matches!(&link.data, Data::Bucket { slots, .. } if slots.len() == 1)
-    {
+    if is_single_slot_node(link) {
         commit()?;
         return Ok(true);
     }
-    edit_node(link, budget, 0, |node| {
+    if let Data::Branch { bitmap, children } = &link.data {
+        let bit = bit_at(hash, depth);
+        let at = index(*bitmap, bit);
+        if is_single_slot_node(&children[at]) {
+            if children.len() == 1 {
+                commit()?;
+                return Ok(true);
+            }
+            if children.len() == 2 && is_collapsible_leaf(&children[1 - at]) {
+                let survivor = Rc::clone(&children[1 - at]);
+                commit()?;
+                *link = survivor;
+                return Ok(false);
+            }
+        }
+    }
+    let outcome = edit_node(link, budget, 0, |node| {
         match &mut node.data {
             Data::Leaf { .. } => {
                 unreachable!("leaf handled before edit")
@@ -313,10 +342,54 @@ fn remove_at(
                     children.remove(at);
                     *bitmap &= !bit;
                     node.charge.shrink(size_of::<Link>());
-                    return Ok(children.is_empty());
+                    if children.is_empty() {
+                        return Ok(RemoveResult::Empty);
+                    }
+                    if children.len() == 1 && is_collapsible_leaf(&children[0]) {
+                        return Ok(RemoveResult::Collapse(Rc::clone(&children[0])));
+                    }
                 }
             }
         }
-        Ok(false)
-    })
+        Ok(RemoveResult::Kept)
+    })?;
+    match outcome {
+        RemoveResult::Kept => Ok(false),
+        RemoveResult::Empty => Ok(true),
+        RemoveResult::Collapse(sole) => {
+            *link = sole;
+            Ok(false)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::HeapBudget;
+
+    #[test]
+    fn remove_collapses_single_child_branches_and_releases_charges() -> Result<(), HeapError> {
+        let budget = Rc::new(LocalBudget::new(HeapBudget::new(1024 * 1024)));
+        let mut map = Hamt::default();
+        for i in 0..16usize {
+            let hash = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            map.insert(&budget, hash, i, || Ok(()))?;
+        }
+        let shared = map.clone();
+        for i in 0..15usize {
+            let hash = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            map.remove(&budget, hash, i, || Ok(()))?;
+        }
+        let sole_hash = 15u64.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        assert!(matches!(map.get_hit(sole_hash), HamtHit::One(15)));
+        assert!(matches!(
+            map.0.as_ref().map(|n| &n.data),
+            Some(Data::Leaf { slot: 15, .. })
+        ));
+        drop(shared);
+        drop(map);
+        assert_eq!(budget.shared.used(), 0);
+        Ok(())
+    }
 }
