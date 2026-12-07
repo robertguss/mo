@@ -38,6 +38,7 @@ fn call_entry<C>(
     budget: i64,
 ) -> u32 {
     type Entry<C> = extern "C" fn(&mut C, &JitHelperTable<C>, u32, i64) -> u32;
+    let address = std::ptr::with_exposed_provenance::<u8>(address);
     // SAFETY: The compiler emits this exact C signature and keeps the finalized module alive for the call.
     let entry: Entry<C> = unsafe { std::mem::transmute(address) };
     entry(ctx, helpers, pc, budget)

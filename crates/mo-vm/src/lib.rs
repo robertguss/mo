@@ -33,7 +33,7 @@ pub use simulation::{
 };
 pub use upgrade_bridge::{
     CodeUpgradeHandle, CodeUpgradeReceiver, DrainOutcome, PendingActivateHandle,
-    PendingDrainHandle, code_upgrade_channel,
+    PendingDrainHandle, PreparedUpgrade, code_upgrade_channel,
 };
 
 use crate::decode::DecodedCache;
@@ -3509,9 +3509,68 @@ mod tests {
         };
         let image = Image::init(file, limits).unwrap();
         let mut proc = Process::new(&image, limits, HostContext::stdio(Vec::new(), Vec::new()));
-        match proc.call(0, vec![Value::Int(500), Value::Int(0)]) {
+        let (outcome, steps) =
+            proc.call_with_budget(0, vec![Value::Int(500), Value::Int(0)], 10_000);
+        match outcome {
             Outcome::Returned(v) => assert_eq!(v.as_int(), 500),
             Outcome::Failed(d) | Outcome::Stopped(d) => unreachable!("unexpected stop: {d:?}"),
+        }
+        #[cfg(feature = "jit")]
+        if Engine::Jit.is_available() {
+            assert_eq!(native_tail_with_preemption(&image, limits), (500, steps));
+        }
+        #[cfg(not(feature = "jit"))]
+        let _ = steps;
+    }
+
+    #[cfg(feature = "jit")]
+    fn native_tail_with_preemption(image: &Image, limits: Limits) -> (i64, u64) {
+        image.prepare_engine(Engine::Jit).unwrap();
+        let jit = image.native_for(Engine::Jit).unwrap();
+        let mut host = HostContext::stdio(Vec::new(), Vec::new());
+        let mut stack_bytes = frame_size_bytes(image.file.functions[0].register_types.len());
+        let args = vec![Value::Int(500), Value::Int(0)];
+        let mut stack = VmStack::with_initial_frame(&image.file, 0, args, stack_bytes);
+        let mut ctx = ExecCtx {
+            native: Some(jit),
+            file: &image.file,
+            decoded: &image.decoded,
+            constants: &image.constants,
+            captureless: &image.captureless_closures,
+            globals: Globals::ReadOnly(&image.globals),
+            heap: &Heap::new(limits.heap_size),
+            host: &mut host,
+            limits,
+            stack: &mut stack,
+            stack_bytes: &mut stack_bytes,
+            work_remaining: Some(10_000),
+            reductions_left: Some(17),
+            can_suspend: true,
+            offload_blocking_io: false,
+            keep_running: None,
+            trace: None,
+            observer: None,
+            pause_at_step: None,
+            steps_done: 0,
+            captured: None,
+            inspect_target: None,
+            inspected: None,
+        };
+        let mut yields = 0;
+        loop {
+            match ctx.run_step() {
+                StepOutcome::Yielded => {
+                    yields += 1;
+                    assert_eq!(ctx.steps_done, yields * 17);
+                    assert_eq!(ctx.stack.frames.len(), 1);
+                    ctx.reductions_left = Some(17);
+                }
+                StepOutcome::Done(ControlledOutcome::Returned(value)) => {
+                    assert!(yields > 1);
+                    return (value.as_int(), ctx.steps_done);
+                }
+                _ => unreachable!("native scalar tail loop stopped"),
+            }
         }
     }
 
@@ -3536,20 +3595,28 @@ mod tests {
             code,
         };
         let file = synthetic_file(vec![func], Vec::new());
-        let limits = Limits {
-            call_depth: 5,
-            ..Limits::default()
-        };
-        let image = Image::init(file, limits).unwrap();
-        let mut proc = Process::new(&image, limits, HostContext::stdio(Vec::new(), Vec::new()));
-        match proc.call(0, vec![Value::Int(1)]) {
-            Outcome::Stopped(d) => {
-                assert_eq!(d.reason, "out of stack");
-                assert_eq!(d.limit_name, Some("--max-depth"));
-                assert_eq!(d.limit, 5);
-                assert_eq!(d.frames.len(), 5);
+        let image = Image::init(file, Limits::default()).unwrap();
+        for (engine, depth) in [(Engine::Vm, 5), (Engine::Jit, 500)] {
+            if !engine.is_available() {
+                continue;
             }
-            _ => unreachable!("expected --max-depth stop"),
+            let limits = Limits {
+                call_depth: depth,
+                ..Limits::default()
+            };
+            let mut proc = Process::new(&image, limits, HostContext::stdio(Vec::new(), Vec::new()));
+            proc.set_engine(engine).unwrap();
+            let (outcome, steps) = proc.call_with_budget(0, vec![Value::Int(1)], 1_000);
+            match outcome {
+                Outcome::Stopped(d) => {
+                    assert_eq!(d.reason, "out of stack");
+                    assert_eq!(d.limit_name, Some("--max-depth"));
+                    assert_eq!(d.limit, depth as usize);
+                    assert_eq!(d.frames.len(), depth as usize);
+                    assert_eq!(steps, u64::from(depth));
+                }
+                _ => unreachable!("expected --max-depth stop"),
+            }
         }
     }
 
@@ -3661,7 +3728,18 @@ mod tests {
 
         let limits = Limits::default();
         let image = Image::init(file, limits).unwrap();
-        let mut proc = Process::new(&image, limits, HostContext::stdio(Vec::new(), Vec::new()));
+        for engine in [Engine::Vm, Engine::Jit]
+            .into_iter()
+            .filter(|engine| engine.is_available())
+        {
+            assert_reuse_and_set_field(&image, limits, engine);
+        }
+    }
+
+    fn assert_reuse_and_set_field(image: &Image, limits: Limits, engine: Engine) {
+        let mut proc = Process::new(image, limits, HostContext::stdio(Vec::new(), Vec::new()));
+
+        proc.set_engine(engine).unwrap();
 
         let p_unique = proc
             .heap

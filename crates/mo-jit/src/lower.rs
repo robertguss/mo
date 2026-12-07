@@ -145,7 +145,7 @@ impl Lower<'_, '_> {
             self.guard_credit(at, credit, run.cost, Some(readable));
         }
         let next_budget = self.builder.ins().iadd_imm_s(credit, -1);
-        if self.control(&inst)? {
+        if self.control(&inst) {
             self.builder.def_var(self.budget, next_budget);
             self.terminator(&inst)?;
         } else if inst.opcode == Opcode::Ret {
@@ -155,7 +155,7 @@ impl Lower<'_, '_> {
             && let Some(id) = self.ids.get(inst.operands[1] as usize).copied().flatten()
         {
             self.spill(readable);
-            self.direct_call(id, inst.next, at, credit)?;
+            self.direct_call(id, &inst, at, credit)?;
         } else if self.scalar(&inst, at, next_budget, readable)? {
             self.builder.def_var(self.budget, next_budget);
             self.jump(inst.next)?;
@@ -174,27 +174,31 @@ impl Lower<'_, '_> {
         readable: &[usize],
     ) -> Result<(), LoadError> {
         use Opcode::*;
-        match inst.opcode {
-            Switch | Call | CallClosure | TailCall | TailCallClosure | Stop | Fail => {
-                self.spill(readable);
-                self.leave(at, credit, JitExit::Interpret);
-            }
-            Host | Sim => {
-                self.spill(readable);
-                let budget = self.vm_step(at, credit);
-                self.builder.def_var(self.budget, budget);
-                self.reload_written(inst);
-                self.jump(inst.next)?;
-            }
-            _ => {
-                self.spill_operands(inst, pc, readable);
-                let budget = self.vm_step(at, credit);
-                self.builder.def_var(self.budget, budget);
-                self.reload_written(inst);
-                self.jump(inst.next)?;
-            }
+        let self_tail = inst.opcode == TailCall && inst.operands[0] == self.function;
+        if matches!(
+            inst.opcode,
+            Call | CallClosure | TailCallClosure | Stop | Fail
+        ) || (inst.opcode == TailCall && !self_tail)
+        {
+            self.spill(readable);
+            self.leave(at, credit, JitExit::Interpret);
+            return Ok(());
         }
-        Ok(())
+        if matches!(inst.opcode, Host | Sim) || self_tail {
+            self.spill(readable);
+        } else {
+            self.spill_operands(inst, pc, readable);
+        }
+        let budget = self.vm_step(at, credit);
+        self.builder.def_var(self.budget, budget);
+        if self_tail {
+            let regs = self.readable[&0].clone();
+            self.reload(&regs);
+            self.jump(0)
+        } else {
+            self.reload_written(inst);
+            self.jump(inst.next)
+        }
     }
 
     fn spill_operands(&mut self, inst: &Instruction<'_>, pc: u32, readable: &[usize]) {
@@ -264,15 +268,14 @@ impl Lower<'_, '_> {
         self.builder.switch_to_block(run);
     }
 
-    fn control(&self, inst: &Instruction<'_>) -> Result<bool, LoadError> {
-        Ok(match inst.opcode {
-            Opcode::Jump | Opcode::Branch => true,
-            Opcode::Switch => self.scalar_kind(inst.operands[0])? == Some(Scalar::Bits32),
+    fn control(&self, inst: &Instruction<'_>) -> bool {
+        match inst.opcode {
+            Opcode::Jump | Opcode::Branch | Opcode::Switch => true,
             Opcode::TailCall => {
                 inst.operands[0] == self.function && self.scalars.iter().all(Option::is_some)
             }
             _ => false,
-        })
+        }
     }
 
     fn terminator(&mut self, inst: &Instruction<'_>) -> Result<(), LoadError> {
@@ -286,7 +289,14 @@ impl Lower<'_, '_> {
                 self.builder.ins().brif(condition, yes, &[], no, &[]);
             }
             Opcode::Switch => {
-                let tag = self.use_reg(a[0])?;
+                let tag = if self.scalar_kind(a[0])? == Some(Scalar::Bits32) {
+                    self.use_reg(a[0])?
+                } else {
+                    let reg = self.builder.ins().iconst(types::I32, i64::from(a[0]));
+                    let sig = self.helper_signature(&[types::I32], &[types::I32]);
+                    let call = self.helper(abi::CASE_TAG, sig, &[reg]);
+                    self.builder.inst_results(call)[0]
+                };
                 let mut switch = Switch::new();
                 let first = *a.get(1).ok_or_else(|| safepoint::invalid(inst.next))?;
                 for (i, &target) in a[1..].iter().enumerate() {
@@ -560,7 +570,7 @@ impl Lower<'_, '_> {
     fn direct_call(
         &mut self,
         target: FuncId,
-        next: u32,
+        inst: &Instruction<'_>,
         pc: Value,
         budget: Value,
     ) -> Result<(), LoadError> {
@@ -582,12 +592,7 @@ impl Lower<'_, '_> {
         let call = self.helper(abi::CREDIT, sig, &[]);
         let credit = self.builder.inst_results(call)[0];
         self.builder.def_var(self.budget, credit);
-        let regs = self
-            .readable
-            .get(&next)
-            .cloned()
-            .ok_or_else(|| safepoint::invalid(next))?;
-        self.reload(&regs);
-        self.jump(next)
+        self.reload_written(inst);
+        self.jump(inst.next)
     }
 }

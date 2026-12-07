@@ -127,17 +127,28 @@ fn reachable_functions(file: &BytecodeFile) -> Result<Vec<bool>, LoadError> {
         }
     }
     for service in &file.services {
-        let roots = service
-            .tools
+        let tools = service.tools.iter().map(|tool| tool.function);
+        let timers = service
+            .timers
             .iter()
-            .map(|tool| tool.function)
-            .chain(service.timers.iter().map(|timer| timer.function));
-        for root in roots {
-            let root = root as usize;
-            if file.functions.get(root).is_some_and(|f| eligible(f.kind)) && !is_reachable[root] {
-                is_reachable[root] = true;
-                pending.push(root);
+            .flat_map(|timer| [timer.function, timer.interval]);
+        for root in tools.chain(timers).chain(std::iter::once(service.start)) {
+            mark_reachable(file, root, &mut is_reachable, &mut pending);
+        }
+    }
+    for &init in &file.init {
+        let Some(def) = file.functions.get(init as usize) else {
+            return Err(safepoint::invalid(init));
+        };
+        let mut pc = 0;
+        while (pc as usize) < def.code.len() {
+            let inst = safepoint::instruction(def, pc)?;
+            if matches!(inst.opcode, Opcode::Const | Opcode::MakeClosure)
+                && let Some(target) = referenced_function(file, &inst)
+            {
+                mark_reachable(file, target, &mut is_reachable, &mut pending);
             }
+            pc = inst.next;
         }
     }
     while let Some(i) = pending.pop() {
@@ -145,29 +156,39 @@ fn reachable_functions(file: &BytecodeFile) -> Result<Vec<bool>, LoadError> {
         let mut pc = 0;
         while (pc as usize) < def.code.len() {
             let inst = safepoint::instruction(def, pc)?;
-            let a = inst.operands;
-            let target = match inst.opcode {
-                Opcode::Call | Opcode::MakeClosure => Some(a[1]),
-                Opcode::TailCall => Some(a[0]),
-                Opcode::Const => match file.constants.get(a[1] as usize).map(|c| &c.value) {
-                    Some(ConstantValue::Closure(target)) => Some(*target),
-                    _ => None,
-                },
-                _ => None,
-            };
-            if let Some(target) = target {
-                let target = target as usize;
-                if file.functions.get(target).is_some_and(|f| eligible(f.kind))
-                    && !is_reachable[target]
-                {
-                    is_reachable[target] = true;
-                    pending.push(target);
-                }
+            if let Some(target) = referenced_function(file, &inst) {
+                mark_reachable(file, target, &mut is_reachable, &mut pending);
             }
             pc = inst.next;
         }
     }
     Ok(is_reachable)
+}
+
+fn referenced_function(file: &BytecodeFile, inst: &safepoint::Instruction<'_>) -> Option<u32> {
+    let a = inst.operands;
+    match inst.opcode {
+        Opcode::Call | Opcode::MakeClosure => Some(a[1]),
+        Opcode::TailCall => Some(a[0]),
+        Opcode::Const => match file.constants.get(a[1] as usize).map(|c| &c.value) {
+            Some(ConstantValue::Closure(target)) => Some(*target),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn mark_reachable(
+    file: &BytecodeFile,
+    target: u32,
+    is_reachable: &mut [bool],
+    pending: &mut Vec<usize>,
+) {
+    let target = target as usize;
+    if file.functions.get(target).is_some_and(|f| eligible(f.kind)) && !is_reachable[target] {
+        is_reachable[target] = true;
+        pending.push(target);
+    }
 }
 
 fn create_module() -> Result<JITModule, JitError> {

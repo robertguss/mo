@@ -3,7 +3,7 @@
 use std::sync::{Arc, OnceLock};
 
 use mo_bytecode::{BytecodeFile, ErrorKind, TypeKind};
-use mo_def::limits::{MO_DEFAULT_STACK_SIZE, MO_LIMIT_PROCESS_REDUCTIONS};
+use mo_def::limits::{MO_DEFAULT_STACK_SIZE, MO_LIMIT_NESTING_DEPTH, MO_LIMIT_PROCESS_REDUCTIONS};
 use mo_heap::{InlinePayload, Value};
 use mo_jit::{CompiledJitImage, JitError, JitExit, JitHelperTable, Trap};
 
@@ -25,6 +25,7 @@ struct State<'s, 'a, 'k, 'f> {
     exec: &'s mut ExecCtx<'a, 'k, 'f>,
     credit: i64,
     native_frame_bytes: usize,
+    base_depth: usize,
     outcome: Option<StepOutcome>,
 }
 
@@ -36,6 +37,7 @@ impl State<'_, '_, '_, '_> {
         trap: Self::trap,
         step: Self::step,
         credit: Self::credit,
+        case_tag: Self::case_tag,
         rem_float: Self::rem_float,
     };
 
@@ -130,7 +132,9 @@ impl State<'_, '_, '_, '_> {
         }
         if self.exec.stack.frames.len() > depth {
             self.native_frame_bytes += self.exec.cur_frame().frame_bytes;
-            if self.native_frame_bytes > MO_DEFAULT_STACK_SIZE as usize / 16 {
+            if self.native_frame_bytes > MO_DEFAULT_STACK_SIZE as usize / 16
+                || depth - self.base_depth >= MO_LIMIT_NESTING_DEPTH as usize / 4
+            {
                 return -i64::from(JitExit::Dispatch as u32) - 1;
             }
         } else if self.exec.stack.frames.len() < depth {
@@ -141,6 +145,10 @@ impl State<'_, '_, '_, '_> {
 
     extern "C" fn credit(&mut self) -> i64 {
         self.credit
+    }
+
+    extern "C" fn case_tag(&mut self, reg: u32) -> u32 {
+        self.exec.read_reg(reg as usize).as_tag()
     }
 
     extern "C" fn rem_float(&mut self, lhs: f64, rhs: f64) -> f64 {
@@ -166,7 +174,11 @@ impl ExecCtx<'_, '_, '_> {
                 budget.min(i64::MAX as u64)
             } as i64;
             let (function, pc) = (self.cur_frame().function, self.cur_frame().pc);
+            if !jit.can_enter(function) && self.keep_running.is_none() {
+                return self.run_loop_fast();
+            }
             let mut state = State {
+                base_depth: self.stack.frames.len(),
                 native_frame_bytes: self.cur_frame().frame_bytes,
                 exec: self,
                 credit,

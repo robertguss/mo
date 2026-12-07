@@ -55,6 +55,7 @@ pub struct JitHelperTable<C> {
     pub trap: extern "C" fn(&mut C, u32, i64, u32),
     pub step: extern "C" fn(&mut C, u32, i64) -> i64,
     pub credit: extern "C" fn(&mut C) -> i64,
+    pub case_tag: extern "C" fn(&mut C, u32) -> u32,
     pub rem_float: extern "C" fn(&mut C, f64, f64) -> f64,
 }
 
@@ -66,3 +67,4 @@ pub(crate) const REM_FLOAT: i32 = std::mem::offset_of!(JitHelperTable<()>, rem_f
 
 pub(crate) const STEP: i32 = std::mem::offset_of!(JitHelperTable<()>, step) as i32;
 pub(crate) const CREDIT: i32 = std::mem::offset_of!(JitHelperTable<()>, credit) as i32;
+pub(crate) const CASE_TAG: i32 = std::mem::offset_of!(JitHelperTable<()>, case_tag) as i32;
