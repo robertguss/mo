@@ -40,6 +40,42 @@ All 370 invocations passed output validation, including 37 warmups and 333 recor
 | map-updates.mo | 152.385 [150.629, 160.854] | 150.282 |
 | text-processing.mo | 59.166 [58.245, 62.303] | 57.975 |
 
+
+## Load-time JIT gate
+
+Build both release drivers with the JIT feature, then run the parity and performance checks.
+
+```sh
+cargo build --release -p mo-cli -p mo-fe --features mo-fe/jit
+python3 ci/check_jit_differential.py target/release/mo-fe --count 1000
+python3 bench/performance/check_jit.py --mo target/release/mo
+```
+
+The performance check runs `mo bench --engine vm --trials 11` and
+`mo bench --engine jit --trials 11` on `compute-jit.mo`. It compares output and
+instruction counts, then requires at least 2× median speedup with disjoint trial
+ranges. It also alternates engines on the four emitted bytecode workloads and
+requires equal or faster JIT medians. Cold start has an additional disjoint-range
+comparison with CPython.
+
+On the x86-64 Linux validation host, the 1,000 Core seeds, one Core fixture and
+187 runnable source goldens matched. The 11-trial timing run used CPU affinity
+(`taskset -c 6`).
+
+| Workload | VM median | JIT median | VM / JIT |
+| --- | ---: | ---: | ---: |
+| Recursive Fibonacci | 53.784 ms | 87.141 ms | 0.62× |
+| Float kernel | 112.229 ms | 3.259 ms | 34.44× |
+| Prime sieve | 19.982 ms | 62.036 ms | 0.32× |
+| State machine | 59.958 ms | 186.429 ms | 0.32× |
+| List building | 28.948 ms | 74.378 ms | 0.39× |
+| Map updates | 21.974 ms | 165.458 ms | 0.13× |
+| Text processing | 17.496 ms | 63.572 ms | 0.28× |
+| Cold start | 6.556 ms | 10.799 ms | 0.61× |
+
+Only the float kernel passed its speedup threshold. CPython's cold-start
+median was 10.414 ms. The production default remains `vm`.
+
 ## Cross-language baselines
 
 [compare_baselines.py](compare_baselines.py) runs equivalent workloads across `mo run` (from source `.mo` and precompiled `.bc`), Python 3, and optimized Rust (`rustc -O`). Seven recorded runs per entry after one warmup on `rustc 1.97.1` and Python `3.15.2`:
