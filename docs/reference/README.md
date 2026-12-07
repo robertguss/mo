@@ -1916,7 +1916,6 @@ The default is `vm`. On x86-64 and AArch64, a JIT-enabled build can compile
 verified bytecode to native code at load time. `mo build` stores the selected
 engine in its executable bundle. Recording, replay, rewind, statecharts,
 `mo test --sim` and coverage use the bytecode VM.
-
 `mo run [--record PATH] [--root DIR] [--state-dir DIR] FILE [ARGS...]` runs a
 `.mo` program or compiled `.bc` file with the arguments after the file's name.
 `DIR` (default `.`) is the starting folder for `Files`, `ReadFiles`, `Command`
