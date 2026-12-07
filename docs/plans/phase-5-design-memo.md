@@ -22,7 +22,7 @@ Phase 5 compiles all five practices into deterministic `mo` CLI and compiler pri
 1. **`mo statechart` (`5.1`):** Exact-state BFS directly on compiled actor bytecode (using deterministic `mo-heap::saved` state encoding) for shortest real-code `promise` counterexamples and `--to-test` regression export, paired with automatic structural-shape Mermaid `stateDiagram-v2` projection (plus optional `--view Module.fn`). Zero new syntax.
 2. **`mo diff` Trust Receipt & `mo test --receipt` (`5.2`):** Six deterministic Trust Receipt alarms (`spec_deleted`, `spec_relaxed` via testing OLD `forbids` against edited NEW `promise` predicates, `wire_schema_breaking`, `capability_widened`, `public_api_breaking`, `migration_unverified` with auto `mo rehearse`) returning dedicated **`exit 3`** (overrideable only via `--allow-alarms`), plus machine-generated `mo test --receipt [--json]`.
 3. **Anti-lying `mo bench` (`5.3`):** Zero-syntax discovery of `fn bench_*() : T` functions requiring a non-`Unit` return value (structural anti-DCE sink + `A/B` output-equality check + zero-error check), release-only enforcement (`exit 2` on debug builds), alternating `A/B` trials (`>= 5` enforced), non-overlapping `[min..max]` range verdicts (`inconclusive` on overlap), and deterministic VM instruction / heap allocation / Perceus RC-reuse counters.
-4. **Black-box boundary modules, `--mutants --changed` & VOPR `--chaos` (`5.4`):** External `*-test.mo` / `*_test.mo` boundary modules enforced by Mo's existing `expose`/opaque-type visibility (zero new syntax), git-diff-scoped `mo test --mutants --changed [REF]` intersecting modified lines with `CheckedFunction` spans, and VOPR `--chaos` crash/duplicate-delivery/out-of-order/timer-storm presets wired into `--receipt`.
+4. **Black-box boundary modules, `--mutants --changed` & VOPR `--chaos` (`5.4`):** External `*_test.mo` boundary modules (underscore suffix only, avoiding collision with kebab-case `web-test.mo` and frozen `bench/v0/*/*-test.mo`) enforced by Mo's existing `expose`/opaque-type visibility (zero new syntax), git-diff-scoped `mo test --mutants --changed [REF]` intersecting modified lines with `CheckedFunction` spans, and VOPR `--sim --chaos` crash/duplicate-delivery/out-of-order/timer-storm presets built on `SimConfig` and wired into `--receipt`.
 
 ---
 
@@ -33,7 +33,7 @@ flowchart LR
     Code["Mo Source & Actors"] --> SC["mo statechart (BFS on Actor Bytecode -> Mermaid + --to-test)"]
     Code --> Diff["mo diff (6 Alarms, exit 3, Old-forbids vs New-promise, Auto mo rehearse)"]
     Code --> Bench["mo bench (Release-Only, Alternating A/B >= 5, Anti-DCE Sink, VM/RC Counters)"]
-    Code --> Test["mo test (*-test.mo Black-Box, --mutants --changed, --sim --chaos)"]
+    Code --> Test["mo test (*_test.mo Black-Box, --mutants --changed, --sim --chaos)"]
     Test --> Receipt["mo test --receipt (SHA-256, Exact Counts, Vacuity, VOPR Seed, Kill Rate)"]
     Diff --> Gate["Deterministic Verification Gate"]
     SC --> Gate
@@ -70,19 +70,19 @@ flowchart LR
 
 ### Milestone `5.2` — `mo diff` Spec-Weakening Alarm, Auto-Rehearse & `mo test --receipt`
 
-- **Upgraded `mo diff [OLD] NEW [--data DIR] [--allow-alarms] [--json]` (`crates/mo-upgrade/src/diff.rs`):**
+- **Upgraded `mo diff [OLD] NEW [--data DIR] [--migrate Module.fn] [--allow-alarms] [--json]` (`crates/mo-upgrade/src/diff.rs`):**
   - **Six structured alarms** (in both text output and `--json` `"alarms": [...]`):
     1. `spec_deleted`: removed `promise`, `allows`/`forbids` anchor, `example`, or `test`.
     2. `spec_relaxed`: modified `promise` predicate — executes OLD `forbids` anchors directly against the NEW `promise` predicate to prove whether previously forbidden values are now accepted, and reports every predicate edit explicitly.
     3. `wire_schema_breaking`: diffs `Json.schema[T]()` across exposed `Json`-capable types (flagging removed required properties, renamed `as "wire_name"` fields, narrowed types, or removed enum cases).
     4. `capability_widened`: flags widened root capabilities or widened dependency `allow = [...]` ceilings (integrating Phase 4 `4.2`).
     5. `public_api_breaking`: removed or incompatibly changed `expose`d functions, types, or actor call signatures.
-    6. `migration_unverified`: when `migration_required` is true on a `durable actor`, automatically runs `mo rehearse` against `--data DIR` (or a synthetic durable store snapshot seeded from OLD's `examples`/initial/recovery states when `--data` is omitted) and alarms if migration is missing or fails.
-  - **Exit codes:** `0` clean, `1` compile/contract failure, `2` usage error, `3` Trust Receipt alarm triggered (unless `--allow-alarms` passed).
+    6. `migration_unverified`: when `migration_required` is true on a `durable actor`, automatically runs migration rehearsal (`mo_service::upgrade::run_migration_state`) with `--migrate Module.fn` against `--data DIR` (or a synthetic durable store snapshot seeded from OLD's initial/recovery states when `--data` is omitted) and alarms if `--migrate` is omitted or migration fails.
+  - **Exit codes:** `0` clean, `1` compile/contract failure, `2` usage error, `3` Trust Receipt alarm triggered (unless `--allow-alarms` passed). Update `ci/cli_intent.py`, `docs/reference/README.md`, and `docs/agent-operations.md` in the same wave for the `exit 3` alarm contract.
 - **Machine-generated `mo test --receipt [--json]` (`crates/mo-test/src/render.rs`):**
   - Emits a concise, deterministic Trust Receipt containing:
     - Target file(s) and canonical source SHA-256.
-    - Counts (`passed / total`) for `examples`, `promise`s, `allows`/`forbids` anchors, white-box `test`s, and black-box `*-test.mo` tests.
+    - Counts (`passed / total`) for `examples`, `promise`s, `allows`/`forbids` anchors, white-box `test`s, and black-box `*_test.mo` tests.
     - Vacuity warnings count.
     - VOPR `--sim` seed + injected crashes / duplicate deliveries / reordered messages (when `--sim` ran).
     - `--mutants` killed / survived / kill-rate % and scope (`all` vs `changed`) (when `--mutants` ran).
@@ -115,16 +115,16 @@ flowchart LR
 
 ### Milestone `5.4` — Black-Box Boundary Tests, Diff-Scoped `--mutants --changed` & VOPR `--chaos`
 
-1. **External Black-Box Boundary Modules (`*-test.mo` / `*_test.mo`):**
-   - Zero new language syntax. Any file ending in `-test.mo` or `_test.mo` is checked as a **test-only boundary module** (`crates/mo-check/src/load.rs`):
-     - Cannot define `main` and cannot be imported by non-test modules.
+1. **External Black-Box Boundary Modules (`*_test.mo`):**
+   - Zero new language syntax. Any file ending in `_test.mo` (underscore suffix only — avoiding collision with kebab-case modules like `kits/arvo-web/web-test.mo` and frozen `bench/v0/*/*-test.mo`) is checked as a **test-only boundary module** (`crates/mo-check/src/load.rs`):
+     - Cannot define `main` and cannot be imported by non-test modules (reinforced automatically by Mo's kebab-case `use` resolution).
      - Automatically restricted by Mo's existing `expose` and opaque-type visibility rules to public APIs of imported modules and fake capabilities only.
-   - `mo test` automatically discovers adjacent `*-test.mo` / `*_test.mo` modules (supports `--black-box` to run boundary tests only) and reports black-box vs white-box counts in `--receipt`.
+   - `mo test` automatically discovers adjacent `*_test.mo` modules (supports `--black-box` to run boundary tests only) and reports black-box vs white-box counts in `--receipt`.
 2. **Diff-Scoped Mutation Testing (`mo test --mutants --changed [--base REF]`):**
    - Invokes `git diff --unified=0 <REF>` (default `HEAD`, including working tree & staged changes) using hardened read-only git flags (`-c core.hooksPath=/dev/null`).
    - Maps modified line ranges to `CheckedFunction` source spans in [crates/mo-test/src/mutants.rs](../../crates/mo-test/src/mutants.rs), enumerating and running mutants **only** inside touched functions so mutant verification completes in seconds per edit.
-3. **VOPR `--chaos` Presets (`mo test --sim --chaos --seed N`):**
-   - Extends Phase 2's deterministic VOPR scheduler with built-in fault profiles:
+3. **VOPR `--sim --chaos` Preset (`mo test --sim --chaos --seed N`):**
+   - Builds directly on existing `SimConfig` (`enable_jitter`, `enable_reorder`, `enable_timer_storms`, `duplicate_rate_pct`, `crash_rate_pct`, `active_faults` in `crates/mo-vm/src/scheduler/sim.rs`) to activate the combined fault-injection preset:
      - Random process crash at message boundaries (`ExitReason::SimulatedCrash`).
      - Duplicate message delivery (verifying idempotency invariants on workers/actors).
      - Out-of-order delivery across independent senders and timer bursts.
@@ -139,21 +139,21 @@ flowchart LR
 | `mo statechart` nodes | Exact-state BFS for verification + structural-shape projection (plus `--view fn`) for Mermaid | Raw concrete state nodes OR new `statechart` actor DSL | Prevents spaghetti diagrams on real actors (`task-queue`) while keeping exact BFS shortest counterexamples and zero new syntax. |
 | `mo diff` alarms | Dedicated `exit 3` + OLD `forbids` tested against edited NEW `promise`s + auto `mo rehearse` | Exit-0 advisory warnings OR deletion-count check only | Prevents agents and CI from ignoring weakened promises, deleted tests, or broken migrations. |
 | `mo bench` authoring | Zero-syntax `fn bench_*() : T` requiring non-`Unit` return value | New `bench "name" ... end` grammar block | Enforces anti-DCE sink and `A/B` output-equality structurally at the type level with zero grammar bloat. |
-| Black-box tests | External `*-test.mo` / `*_test.mo` modules (Go/Rust model) | Inline `test public` grammar keyword | Zero new syntax, zero same-module visibility-masking hacks, 100% airtight enforcement via existing `expose` rules. |
+| Black-box tests | External `*_test.mo` modules (Go/Rust underscore convention) | Inline `test public` grammar keyword OR `*-test.mo` | Zero new syntax, zero collision with `web-test.mo` / frozen `bench/v0/*-test.mo`, and 100% airtight enforcement via kebab-case `use` + existing `expose` rules. |
 
 ---
 
 ## 6. Verification & Exit Gates
 
 - **Milestone `5.1` Exit Gate:**
-  - `mo statechart` verified on `services/task-queue/job-queue.mo`, `services/task-queue/main.mo`, and intentionally broken actors (proving shortest real-code counterexample detection, Mermaid `stateDiagram-v2` rendering, `--view` custom projection, and runnable `--to-test` export).
+  - `mo statechart` verified on `services/task-queue/main.mo` (`durable actor TaskQueue`), in-process `actor`s, and intentionally broken actors (proving shortest real-code counterexample detection, Mermaid `stateDiagram-v2` rendering, `--view` custom projection, and runnable `--to-test` export).
 - **Milestone `5.2` Exit Gate:**
-  - Integration tests prove all 6 `mo diff` alarms trigger `exit 3`: deleted `promise`, deleted `forbids`, relaxed `promise` (caught by OLD `forbids`), deleted `example`/`test`, breaking `Json.schema[T]()` edit, widened capability, and failing/missing durable migration rehearsal.
+  - Integration tests prove all 6 `mo diff` alarms trigger `exit 3`: deleted `promise`, deleted `forbids`, relaxed `promise` (caught by OLD `forbids`), deleted `example`/`test`, breaking `Json.schema[T]()` edit, widened capability, and failing/missing durable migration rehearsal (and `--migrate Module.fn` clears `migration_unverified` when valid).
   - `mo test --receipt` and `--receipt --json` verified for exact deterministic counts and SHA-256 integrity.
 - **Milestone `5.3` Exit Gate:**
   - Integration tests prove `mo bench` fails on debug builds (without `--allow-debug`), rejects `Unit`-returning or `< 5`-trial benches, fails on `Error(_)` returns or `A/B` output mismatch, reports `inconclusive` on overlapping ranges, and emits accurate deterministic `vm_instructions` / `heap_allocs` / `rc_reuse_hits` counts.
 - **Milestone `5.4` Exit Gate:**
-  - Negative compile tests confirm `*-test.mo` cannot call private functions, cannot construct/read opaque types, and cannot be imported by production modules.
+  - Negative compile tests confirm `*_test.mo` cannot call private functions, cannot construct/read opaque types, cannot define `main`, and cannot be imported by production modules.
   - Integration tests verify `mo test --mutants --changed` mutates only modified functions and kills unasserted mutations in seconds.
-  - VOPR `--sim --chaos --seed N` tests prove deterministic crash + duplicate-delivery detection and minimal trace shrinking, reproducible across repeated runs with the same seed.
+  - VOPR `--sim --chaos --seed N` tests prove deterministic crash + duplicate-delivery detection and minimal trace shrinking, reproducible across repeated runs with the same seed, and wired into `--receipt`.
   - `bash ci/check.sh rust drivers static` passes with `>= 85%` coverage on new/changed crates.
