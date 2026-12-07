@@ -212,8 +212,12 @@ impl SpawnSeed {
             TypeKind::Char => Ok(Self::Char(value.as_char())),
             TypeKind::Time => Ok(Self::Time(value.as_time())),
             TypeKind::Duration => Ok(Self::Duration(value.as_duration())),
-            TypeKind::Decimal => Ok(Self::Decimal(value.as_decimal())),
+            TypeKind::Decimal => {
+                budget.charge(16)?;
+                Ok(Self::Decimal(value.as_decimal()))
+            }
             TypeKind::Range => {
+                budget.charge(16)?;
                 let (start, end) = value.as_range();
                 Ok(Self::Range(start, end))
             }
@@ -336,10 +340,10 @@ impl SpawnSeed {
                 let tag = value.as_tag();
                 let case = &t.cases[tag as usize];
                 let mut out = Vec::with_capacity(case.fields.len());
+                budget.charge(16usize.saturating_add(case.fields.len().saturating_mul(8)))?;
                 match file.types.case_shape(ty, tag) {
                     CaseShape::Empty => {}
                     CaseShape::Inline | CaseShape::Ref | CaseShape::Boxed => {
-                        budget.charge(case.fields.len().saturating_mul(8))?;
                         for (idx, field_def) in case.fields.iter().enumerate() {
                             let child =
                                 heap.extract_case_field(&file.types, ty, value, tag, idx as u32);
@@ -372,6 +376,9 @@ impl SpawnSeed {
                 };
                 budget.charge(16usize.saturating_add(captures.len().saturating_mul(8)))?;
                 let capture_types = &file.functions[*function as usize].capture_types;
+                if captures.len() != capture_types.len() {
+                    return Err(SpawnSeedError::Untransferable);
+                }
                 let mut out = Vec::with_capacity(captures.len());
                 for (val, &cap_ty) in captures.iter().zip(capture_types) {
                     out.push(Self::snapshot_inner(
@@ -390,7 +397,14 @@ impl SpawnSeed {
                     captures: out,
                 })
             }
-            TypeKind::Capability => Self::snapshot_capability(host, value),
+            TypeKind::Capability => {
+                budget.charge(16)?;
+                let cap = value.as_capability();
+                if cap.kind == Capability::Args || cap.kind == Capability::Env {
+                    budget.charge(host.capability_snapshot_bytes(value))?;
+                }
+                Self::snapshot_capability(host, value)
+            }
         }
     }
 

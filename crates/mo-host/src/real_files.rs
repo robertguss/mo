@@ -131,16 +131,20 @@ pub(crate) fn make_real_folder_cap(
     cap: Capability,
     ty: u32,
 ) -> Result<Value, HostError> {
-    if u64::from(open_folders.get()) >= MO_LIMIT_OPEN_FOLDERS {
-        return Err(HostError::Bug {
-            reason: "too many folders open at once",
-            detail: None,
-        });
-    }
-    let fd = fcntl_dupfd_cloexec(root_fd, 0).map_err(|_| HostError::Bug {
-        reason: "too many folders open at once",
-        detail: None,
-    })?;
+    open_folders.reserve(
+        mo_def::limits::MO_LIMIT_OPEN_FOLDERS,
+        "too many folders open at once",
+    )?;
+    let fd = match fcntl_dupfd_cloexec(root_fd, 0) {
+        Ok(fd) => fd,
+        Err(_) => {
+            open_folders.release();
+            return Err(HostError::Bug {
+                reason: "too many folders open at once",
+                detail: None,
+            });
+        }
+    };
     let folder = RealFolder {
         inner: RefCell::new(RealFolderInner {
             fd,
@@ -151,10 +155,6 @@ pub(crate) fn make_real_folder_cap(
         }),
         open_folders: std::sync::Arc::clone(open_folders),
     };
-    open_folders.reserve(
-        mo_def::limits::MO_LIMIT_OPEN_FOLDERS,
-        "too many folders open at once",
-    )?;
     let cap_obj = crate::FolderCap::Real(Rc::new(folder));
     Ok(heap.alloc_capability(cap, ty, Rc::new(cap_obj))?)
 }

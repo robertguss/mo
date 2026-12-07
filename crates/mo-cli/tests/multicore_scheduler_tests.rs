@@ -542,3 +542,131 @@ fn vopr_sim_determinism_unaffected_by_multicore() -> Result<(), Box<dyn Error>> 
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+const SANDBOX_JSON_CONSOLE_SOURCE: &str = r#"module SandboxConsole
+
+use Process
+
+struct PrintJob
+  reply: Pid(Int)
+  idx: Int
+end
+
+fn main(console: Console, procs: Processes) : Unit
+  (done_pid, done_box) = Processes.open_mailbox[Int](procs, 8) or stop "open"
+  for i in 0..4
+    w = Process.spawn[PrintJob](procs, fn(inbox)
+      case inbox.receive(5.seconds)
+        Ok(job):
+          console.print("child-#{job.idx}")
+          _ = console.read_line
+          case job.reply.send(job.idx)
+            Ok(_): Unit
+            Error(_): Unit
+          end
+        Error(_): Unit
+      end
+    end) or stop "spawn"
+    case w.send(PrintJob(reply: done_pid, idx: i))
+      Ok(_): Unit
+      Error(_): stop "send"
+    end
+  end
+  var count = 0
+  for _ in 0..4
+    _ = done_box.receive(5.seconds) or stop "recv"
+    count = count + 1
+  end
+  console.print("done=#{count}")
+end
+"#;
+
+const SANDBOX_TIMEOUT_SPIN_SOURCE: &str = r#"module SandboxSpin
+
+use Process
+
+fn main(procs: Processes, clock: Clock) : Unit
+  for _ in 0..4
+    _ = Process.spawn[Int](
+      procs,
+      fn(_inbox)
+        var x = 0
+        while x >= 0
+          x = (x + 1) % 100000
+        end
+      end
+    ) or stop "spawn"
+  end
+  clock.sleep(30.seconds)
+end
+"#;
+
+#[test]
+fn multicore_sandbox_json_captures_child_console_and_forwards_schedulers()
+-> Result<(), Box<dyn Error>> {
+    let dir = temp_dir("sandbox-json")?;
+    let src = dir.join("sandbox-console.mo");
+    fs::write(&src, SANDBOX_JSON_CONSOLE_SOURCE)?;
+
+    let out = Command::new(mo_bin())
+        .args([
+            "run",
+            "--sandbox",
+            "--json",
+            "--schedulers",
+            "4",
+            src.to_str().unwrap_or(""),
+        ])
+        .output()?;
+    let stdout = String::from_utf8(out.stdout)?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "sandbox --json failed: stdout={stdout}\nstderr={stderr}"
+    );
+    let trimmed = stdout.trim();
+    assert!(
+        trimmed.starts_with('{') && trimmed.ends_with('}'),
+        "expected pure JSON output without leaked child stdout, got: {trimmed}"
+    );
+    assert!(
+        trimmed.contains("done=4") && trimmed.contains("child-0") && trimmed.contains("child-3"),
+        "expected captured child console output inside JSON report, got: {trimmed}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn multicore_sandbox_timeout_stops_spinning_children_on_worker_zero() -> Result<(), Box<dyn Error>>
+{
+    let dir = temp_dir("sandbox-timeout")?;
+    let src = dir.join("sandbox-spin.mo");
+    fs::write(&src, SANDBOX_TIMEOUT_SPIN_SOURCE)?;
+
+    let t0 = Instant::now();
+    let out = Command::new(mo_bin())
+        .args([
+            "run",
+            "--sandbox",
+            "--timeout",
+            "1",
+            "--schedulers",
+            "2",
+            src.to_str().unwrap_or(""),
+        ])
+        .output()?;
+    let elapsed = t0.elapsed();
+    assert!(
+        !out.status.success(),
+        "expected timeout failure for spinning children"
+    );
+    assert!(
+        elapsed.as_secs() < 10,
+        "expected sandbox --timeout 1 to stop promptly, took {elapsed:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

@@ -199,9 +199,7 @@ impl LocalBudget {
 
     #[inline]
     fn is_exclusive(&self) -> bool {
-        !self.registered.get()
-            && !self.exposed.get()
-            && Arc::strong_count(&self.shared.inner) == 1
+        !self.registered.get() && !self.exposed.get() && Arc::strong_count(&self.shared.inner) == 1
     }
 
     #[inline]

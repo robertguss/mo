@@ -144,6 +144,19 @@ impl IoPool {
     where
         F: FnOnce(BlockingIoDone) + Send + 'static,
     {
+        if let Err(fallback) = self.try_submit_blocking(work, on_done) {
+            fallback();
+        }
+    }
+
+    pub fn try_submit_blocking<F>(
+        &mut self,
+        work: BlockingIoWork,
+        on_done: F,
+    ) -> Result<(), Box<dyn FnOnce() + Send + 'static>>
+    where
+        F: FnOnce(BlockingIoDone) + Send + 'static,
+    {
         #[cfg(unix)]
         if let BlockingIoWorkInner::HttpServer(ref http_work) = work.0 {
             if self.http_poller.is_none() {
@@ -172,7 +185,7 @@ impl IoPool {
                         }
                     });
                     if parked.is_ok() {
-                        return;
+                        return Ok(());
                     }
                     let recovered = holder
                         .lock()
@@ -181,15 +194,16 @@ impl IoPool {
                     if let Some((w, cb)) = recovered
                         && let Err(fallback) = self.submit(move || cb(w.execute()))
                     {
-                        fallback();
+                        return Err(Box::new(fallback));
                     }
-                    return;
+                    return Ok(());
                 }
             }
         }
         if let Err(fallback) = self.submit(move || on_done(work.execute())) {
-            fallback();
+            return Err(Box::new(fallback));
         }
+        Ok(())
     }
 }
 
@@ -207,8 +221,11 @@ impl Drop for IoPool {
             guard.sender.take();
             std::mem::take(&mut guard.workers)
         };
+        let cur_id = thread::current().id();
         for handle in handles {
-            let _ = handle.join();
+            if handle.thread().id() != cur_id {
+                let _ = handle.join();
+            }
         }
     }
 }

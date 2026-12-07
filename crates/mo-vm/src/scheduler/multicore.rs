@@ -101,7 +101,6 @@ enum WorkerEvent {
         reason: String,
     },
     IoComplete(IoCompletion),
-    Shutdown,
 }
 
 const _: fn() = || {
@@ -150,14 +149,19 @@ impl WorkerWake {
         g.woken = false;
     }
 
-    fn wait(&self, timeout: Duration) {
+    fn wait(&self, timeout: Option<Duration>) {
         let mut g = self.mu.lock().unwrap_or_else(PoisonError::into_inner);
-        if !g.woken && g.events.is_empty() && !timeout.is_zero() {
-            let (guard, _) = self
-                .cv
-                .wait_timeout(g, timeout)
-                .unwrap_or_else(PoisonError::into_inner);
-            g = guard;
+        if !g.woken && g.events.is_empty() {
+            g = match timeout {
+                Some(t) if !t.is_zero() => {
+                    self.cv
+                        .wait_timeout(g, t)
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .0
+                }
+                Some(_) => g,
+                None => self.cv.wait(g).unwrap_or_else(PoisonError::into_inner),
+            };
         }
         g.woken = false;
     }
@@ -623,12 +627,13 @@ struct Hub {
     state: Mutex<CoordState>,
     spawn_deques: Vec<Mutex<VecDeque<SpawnJob>>>,
     pending_spawns: AtomicUsize,
-    pending_events: AtomicUsize,
+    pending_events: Arc<AtomicUsize>,
     total_steps: AtomicU64,
     next_spawn_rr: AtomicUsize,
+    idle_mask: AtomicU64,
     shutdown: AtomicBool,
     cancel: Arc<AtomicBool>,
-    wakes: Vec<WorkerWake>,
+    wakes: Arc<Vec<WorkerWake>>,
     io_pool: Mutex<Option<IoPool>>,
 }
 
@@ -644,15 +649,45 @@ impl Hub {
         }
     }
 
-    fn push_spawn_job(&self, job: SpawnJob) {
+    fn try_reserve_spawn_slot(&self) -> bool {
+        let mut cur = self.pending_spawns.load(Ordering::Acquire);
+        loop {
+            if cur >= MO_LIMIT_SCHEDULER_SPAWN_QUEUE as usize {
+                return false;
+            }
+            match self.pending_spawns.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    fn release_spawn_slot(&self) {
+        self.pending_spawns.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    fn push_spawn_job_reserved(&self, job: SpawnJob) {
         let target = self.next_spawn_rr.fetch_add(1, Ordering::Relaxed) % self.worker_count;
-        self.pending_spawns.fetch_add(1, Ordering::AcqRel);
         let mut q = self.spawn_deques[target]
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         q.push_back(job);
         drop(q);
-        self.wakes[target].nudge();
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let mask = self.idle_mask.load(Ordering::SeqCst);
+        let wake_id = if target < 64 && (mask & (1u64 << target)) != 0 {
+            target
+        } else if mask != 0 {
+            (mask.trailing_zeros() as usize).min(self.worker_count - 1)
+        } else {
+            target
+        };
+        self.wakes[wake_id].nudge();
     }
 
     fn steal_spawn_job(&self, worker_id: usize) -> Option<SpawnJob> {
@@ -681,19 +716,26 @@ impl Hub {
         None
     }
 
-    fn submit_io(self: &Arc<Self>, worker_id: usize, pid: u64, io_id: u64, work: BlockingIoWork) {
+    fn submit_io(&self, worker_id: usize, pid: u64, io_id: u64, work: BlockingIoWork) {
         {
             let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             st.total_in_flight_io += 1;
         }
-        let hub = Arc::clone(self);
-        let mut pool_guard = self.io_pool.lock().unwrap_or_else(PoisonError::into_inner);
-        let pool =
-            pool_guard.get_or_insert_with(|| IoPool::new(MO_LIMIT_PROCESS_IO_WORKERS as usize));
-        pool.submit_blocking(work, move |done| {
-            hub.pending_events.fetch_add(1, Ordering::AcqRel);
-            hub.wakes[worker_id].push(WorkerEvent::IoComplete(IoCompletion { pid, io_id, done }));
-        });
+        let pending_events = Arc::clone(&self.pending_events);
+        let wakes = Arc::clone(&self.wakes);
+        let fallback = {
+            let mut pool_guard = self.io_pool.lock().unwrap_or_else(PoisonError::into_inner);
+            let pool =
+                pool_guard.get_or_insert_with(|| IoPool::new(MO_LIMIT_PROCESS_IO_WORKERS as usize));
+            pool.try_submit_blocking(work, move |done| {
+                pending_events.fetch_add(1, Ordering::AcqRel);
+                wakes[worker_id].push(WorkerEvent::IoComplete(IoCompletion { pid, io_id, done }));
+            })
+            .err()
+        };
+        if let Some(run_fallback) = fallback {
+            run_fallback();
+        }
     }
 }
 
@@ -803,6 +845,11 @@ struct WorkerRuntime<'a, 'k, 'f> {
 impl<'a> WorkerRuntime<'a, '_, '_> {
     fn set_busy(&mut self) {
         if self.idle_marked {
+            if self.worker_id < 64 {
+                self.hub
+                    .idle_mask
+                    .fetch_and(!(1u64 << self.worker_id), Ordering::AcqRel);
+            }
             let mut st = self
                 .hub
                 .state
@@ -817,6 +864,11 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
     }
 
     fn set_idle_and_check_deadlock(&mut self) -> bool {
+        if self.worker_id < 64 {
+            self.hub
+                .idle_mask
+                .fetch_or(1u64 << self.worker_id, Ordering::SeqCst);
+        }
         let mut st = self
             .hub
             .state
@@ -830,8 +882,8 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
         let all_idle = st.busy_workers == 0
             && st.total_timers == 0
             && st.total_in_flight_io == 0
-            && self.hub.pending_spawns.load(Ordering::Acquire) == 0
-            && self.hub.pending_events.load(Ordering::Acquire) == 0;
+            && self.hub.pending_spawns.load(Ordering::SeqCst) == 0
+            && self.hub.pending_events.load(Ordering::SeqCst) == 0;
         let notify_root = self.worker_id != 0 && all_idle;
         drop(st);
         if notify_root {
@@ -1022,7 +1074,6 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 }
                 self.apply_io_completion(done);
             }
-            WorkerEvent::Shutdown => {}
         }
     }
 
@@ -1470,6 +1521,11 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 if let Some(outcome) = self.root_outcome.take() {
                     return Some(outcome);
                 }
+                if let Some(ref mut keep) = self.keep_running
+                    && !keep()
+                {
+                    return Some(ControlledOutcome::Cancelled);
+                }
             } else if self.hub.shutdown.load(Ordering::Acquire) {
                 return None;
             }
@@ -1527,6 +1583,14 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 )));
             }
 
+            if self.hub.pending_spawns.load(Ordering::SeqCst) > 0 {
+                self.set_busy();
+                continue;
+            }
+            if self.worker_id != 0 && self.hub.shutdown.load(Ordering::SeqCst) {
+                return None;
+            }
+
             let now = self.hub.now_us();
             let next_timer_wait = self
                 .timers
@@ -1535,10 +1599,9 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 .map(|&(deadline, _)| Duration::from_micros(deadline.saturating_sub(now)));
             let wait_dur = if self.worker_id == 0 && self.keep_running.is_some() {
                 let cap = Duration::from_millis(REAL_CANCEL_POLL_MS);
-                next_timer_wait.map_or(cap, |d| d.min(cap))
+                Some(next_timer_wait.map_or(cap, |d| d.min(cap)))
             } else {
-                let cap = Duration::from_millis(20);
-                next_timer_wait.map_or(cap, |d| d.min(cap))
+                next_timer_wait
             };
             self.hub.wakes[self.worker_id].wait(wait_dur);
             self.set_busy();
@@ -1595,7 +1658,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 reductions_left: Some(MO_LIMIT_PROCESS_REDUCTIONS),
                 can_suspend: true,
                 offload_blocking_io: true,
-                keep_running: if pid == 0 {
+                keep_running: if self.worker_id == 0 {
                     self.keep_running.as_deref_mut()
                 } else {
                     None
@@ -1641,6 +1704,13 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
     fn handle_process_done(&mut self, pid: u64, outcome: ControlledOutcome) {
         if pid == 0 {
             self.root_outcome = Some(outcome);
+            return;
+        }
+        if self.worker_id == 0
+            && matches!(outcome, ControlledOutcome::Cancelled)
+            && self.keep_running.as_mut().is_some_and(|keep| !keep())
+        {
+            self.root_outcome = Some(ControlledOutcome::Cancelled);
             return;
         }
         let reason = match outcome {
@@ -2002,6 +2072,9 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            if !st.procs.contains_key(&pid) {
+                return;
+            }
             if st.mailboxes.len() >= MO_LIMIT_PROCESS_MAX_MAILBOXES as usize {
                 None
             } else {
@@ -2126,6 +2199,31 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
             .unwrap_or(self.hub.root_limits.heap_size)
             .min(self.hub.root_limits.heap_size);
 
+        let precheck_err = {
+            let st = self
+                .hub
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let Some(parent_meta) = st.procs.get(&pid) else {
+                return;
+            };
+            if st.live_children >= MO_LIMIT_PROCESS_MAX_CHILDREN as usize
+                || (linked && parent_meta.links.len() >= MO_LIMIT_PROCESS_MAX_LINKS as usize)
+                || !cap.budget.can_reserve()
+            {
+                Some(SPAWN_ERR_TOO_MANY_CHILDREN)
+            } else if st.mailboxes.len() >= MO_LIMIT_PROCESS_MAX_MAILBOXES as usize {
+                Some(SPAWN_ERR_TOO_MANY_MAILBOXES)
+            } else {
+                None
+            }
+        };
+        if let Some(err_tag) = precheck_err {
+            self.finish_unit_enum_err(pid, req.dest_reg, req.result_ty, req.next_pc, err_tag, true);
+            return;
+        }
+
         let seed_res = {
             let Some(proc) = self.procs.get(&pid) else {
                 return;
@@ -2165,9 +2263,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 Err(local) => Err(local),
             },
         };
-        let can_queue_remote = remote_seed.is_ok()
-            && self.hub.pending_spawns.load(Ordering::Acquire)
-                < MO_LIMIT_SCHEDULER_SPAWN_QUEUE as usize;
+        let can_queue_remote = remote_seed.is_ok() && self.hub.try_reserve_spawn_slot();
 
         let reserved_ids = {
             let mut st = self
@@ -2175,6 +2271,13 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            if !st.procs.contains_key(&pid) {
+                drop(st);
+                if can_queue_remote {
+                    self.hub.release_spawn_slot();
+                }
+                return;
+            }
             if st.live_children >= MO_LIMIT_PROCESS_MAX_CHILDREN as usize
                 || (linked
                     && st
@@ -2239,6 +2342,9 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
         let (child_pid, mailbox_id) = match reserved_ids {
             Ok(ids) => ids,
             Err(err_tag) => {
+                if can_queue_remote {
+                    self.hub.release_spawn_slot();
+                }
                 self.finish_unit_enum_err(
                     pid,
                     req.dest_reg,
@@ -2255,6 +2361,10 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
         let ok_pid_ty = types.get(req.result_ty).cases[0].fields[0].ty;
         let parent_result = {
             let Some(proc) = self.procs.get(&pid) else {
+                if can_queue_remote {
+                    self.hub.release_spawn_slot();
+                }
+                self.rollback_unstarted_child(pid, child_pid, mailbox_id, &cap.budget);
                 return;
             };
             let heap = proc.heap.as_heap();
@@ -2272,7 +2382,10 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
         let parent_val = match parent_result {
             Ok(v) => v,
             Err(_) => {
-                self.terminate_in_hub(child_pid, ExitReason::Killed);
+                if can_queue_remote {
+                    self.hub.release_spawn_slot();
+                }
+                self.rollback_unstarted_child(pid, child_pid, mailbox_id, &cap.budget);
                 self.handle_oom(pid);
                 return;
             }
@@ -2285,7 +2398,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 Ok(s) => s,
                 Err(_) => unreachable!("can_queue_remote implies remote_seed is Ok"),
             };
-            self.hub.push_spawn_job(SpawnJob {
+            self.hub.push_spawn_job_reserved(SpawnJob {
                 pid: child_pid,
                 child_heap_limit,
                 kind: SpawnKind::Process {
@@ -2386,6 +2499,9 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            if !st.procs.contains_key(&pid) {
+                return;
+            }
             if !st.mailboxes.contains_key(&mailbox_id) {
                 Err(PROC_ERR_NOT_OWNER)
             } else if st.procs.get(&pid).is_some_and(|p| {
@@ -2430,6 +2546,9 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            if !st.procs.contains_key(&pid) || !st.mailboxes.contains_key(&mailbox_id) {
+                return;
+            }
             if st.procs.contains_key(&target_pid) {
                 st.monitors.insert(
                     monitor_id,
@@ -2551,6 +2670,9 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            if !st.procs.contains_key(&pid) {
+                return;
+            }
             if !st.procs.contains_key(&target_pid) {
                 Err(PROC_ERR_NOT_ALIVE)
             } else {
@@ -2666,6 +2788,9 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            if !st.procs.contains_key(&pid) {
+                return;
+            }
             let Some(target) = st.procs.get(&target_pid) else {
                 drop(st);
                 self.finish_unit_enum_err(
@@ -2856,6 +2981,9 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            if !st.procs.contains_key(&pid) {
+                return;
+            }
             match st.mailboxes.get(&target.mailbox_id) {
                 None => Err(SEND_ERR_DEAD),
                 Some(m) if m.data_count >= m.capacity => Err(SEND_ERR_FULL),
@@ -2949,6 +3077,9 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            if !st.procs.contains_key(&pid) {
+                return;
+            }
             match st.mailboxes.get(&target.mailbox_id) {
                 None => SendWaitRes::Err(SEND_ERR_DEAD),
                 Some(m) if m.data_count < m.capacity && m.send_waiters.is_empty() => {
@@ -3073,6 +3204,9 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            if !st.procs.contains_key(&pid) {
+                return;
+            }
             if !st.mailboxes.contains_key(&mailbox_id) {
                 RecvAttempt::Closed
             } else if let Some(entry) =
@@ -3281,7 +3415,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            if !st.mailboxes.contains_key(&mailbox_id) {
+            if !st.procs.contains_key(&pid) || !st.mailboxes.contains_key(&mailbox_id) {
                 false
             } else {
                 if let Some(meta) = st.procs.get_mut(&pid) {
@@ -3334,6 +3468,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
             && mbox.scheduler_id == self.hub.scheduler_id
             && mbox.owner_pid == pid
         {
+            mbox.closed.set(true);
             let mut wakes = Vec::new();
             {
                 let mut st = self
@@ -3525,9 +3660,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 Err(local) => Err(local),
             },
         };
-        let can_queue_remote = remote_seed.is_ok()
-            && self.hub.pending_spawns.load(Ordering::Acquire)
-                < MO_LIMIT_SCHEDULER_SPAWN_QUEUE as usize;
+        let can_queue_remote = remote_seed.is_ok() && self.hub.try_reserve_spawn_slot();
 
         let child_pid = {
             let mut st = self
@@ -3535,6 +3668,13 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            if !st.procs.contains_key(&pid) {
+                drop(st);
+                if can_queue_remote {
+                    self.hub.release_spawn_slot();
+                }
+                return;
+            }
             if st.live_children >= MO_LIMIT_PROCESS_MAX_CHILDREN as usize || !budget.try_reserve() {
                 None
             } else {
@@ -3564,6 +3704,9 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
             }
         };
         let Some(child_pid) = child_pid else {
+            if can_queue_remote {
+                self.hub.release_spawn_slot();
+            }
             self.finish_http_err(
                 pid,
                 dest_reg,
@@ -3578,6 +3721,10 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
         let ok_pid_ty = types.get(result_ty).cases[0].fields[0].ty;
         let parent_res = {
             let Some(proc) = self.procs.get(&pid) else {
+                if can_queue_remote {
+                    self.hub.release_spawn_slot();
+                }
+                self.rollback_unstarted_http_child(child_pid, &budget);
                 return;
             };
             let heap = proc.heap.as_heap();
@@ -3587,7 +3734,10 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
         let parent_val = match parent_res {
             Ok(v) => v,
             Err(_) => {
-                self.terminate_in_hub(child_pid, ExitReason::Killed);
+                if can_queue_remote {
+                    self.hub.release_spawn_slot();
+                }
+                self.rollback_unstarted_http_child(child_pid, &budget);
                 self.handle_oom(pid);
                 return;
             }
@@ -3599,7 +3749,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 Ok(s) => s,
                 Err(_) => unreachable!("can_queue_remote implies remote_seed is Ok"),
             };
-            self.hub.push_spawn_job(SpawnJob {
+            self.hub.push_spawn_job_reserved(SpawnJob {
                 pid: child_pid,
                 child_heap_limit,
                 kind: SpawnKind::HttpExchange {
@@ -3740,6 +3890,40 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
         match val {
             Ok(v) => self.finish_op_ok(pid, dest_reg, next_pc, v),
             Err(e) => self.handle_host_error(pid, e),
+        }
+    }
+
+    fn rollback_unstarted_child(
+        &self,
+        parent_pid: u64,
+        child_pid: u64,
+        mailbox_id: u64,
+        budget: &Arc<ChildBudget>,
+    ) {
+        let mut st = self
+            .hub
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if st.procs.remove(&child_pid).is_some() {
+            st.live_children = st.live_children.saturating_sub(1);
+            budget.release();
+        }
+        st.mailboxes.remove(&mailbox_id);
+        if let Some(parent) = st.procs.get_mut(&parent_pid) {
+            parent.links.remove(&child_pid);
+        }
+    }
+
+    fn rollback_unstarted_http_child(&self, child_pid: u64, budget: &Arc<ChildBudget>) {
+        let mut st = self
+            .hub
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if st.procs.remove(&child_pid).is_some() {
+            st.live_children = st.live_children.saturating_sub(1);
+            budget.release();
         }
     }
 
@@ -4017,12 +4201,13 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
         state: Mutex::new(coord),
         spawn_deques,
         pending_spawns: AtomicUsize::new(0),
-        pending_events: AtomicUsize::new(0),
+        pending_events: Arc::new(AtomicUsize::new(0)),
         total_steps: AtomicU64::new(sched.total_steps),
         next_spawn_rr: AtomicUsize::new(1),
+        idle_mask: AtomicU64::new(0),
         shutdown: AtomicBool::new(false),
         cancel: Arc::new(AtomicBool::new(false)),
-        wakes,
+        wakes: Arc::new(wakes),
         io_pool: Mutex::new(None),
     });
 
@@ -4032,10 +4217,17 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
 
     let mut handles = Vec::with_capacity(worker_count - 1);
     for wid in 1..worker_count {
+        let Some(wh) = worker_host.as_ref().map(Arc::clone) else {
+            let mut st = hub.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if !st.worker_idle[wid] {
+                st.worker_idle[wid] = true;
+                st.busy_workers = st.busy_workers.saturating_sub(1);
+            }
+            continue;
+        };
         let h = Arc::clone(&hub);
         let file = Arc::clone(&shared_file);
         let decoded = Arc::clone(&shared_decoded);
-        let wh = worker_host.as_ref().map(Arc::clone);
         let limits = sched.root_limits;
         match thread::Builder::new()
             .name(format!("mo-sched-{wid}"))
@@ -4048,11 +4240,13 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
                     }
                     return;
                 };
-                let mut worker_host_ctx = match wh {
-                    Some(ref wh) => wh
-                        .start(Arc::clone(&h.cancel))
-                        .unwrap_or_else(|_| HostContext::stdio(Vec::new(), Vec::new())),
-                    None => HostContext::stdio(Vec::new(), Vec::new()),
+                let Ok(mut worker_host_ctx) = wh.start(Arc::clone(&h.cancel)) else {
+                    let mut st = h.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if !st.worker_idle[wid] {
+                        st.worker_idle[wid] = true;
+                        st.busy_workers = st.busy_workers.saturating_sub(1);
+                    }
+                    return;
                 };
                 let mut rt = WorkerRuntime {
                     worker_id: wid,
@@ -4127,12 +4321,23 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
                 root_rt.run_process_slice(pid);
                 continue;
             }
-            hub.wakes[0].wait(Duration::from_millis(5));
+            if let Some(job) = hub.steal_spawn_job(0) {
+                root_rt.claim_and_materialize(job);
+                continue;
+            }
+            hub.wakes[0].wait(Some(Duration::from_millis(5)));
         }
     }
 
     hub.cancel.store(true, Ordering::Release);
-    hub.shutdown.store(true, Ordering::Release);
+    hub.shutdown.store(true, Ordering::SeqCst);
+    for wake in hub.wakes.iter().skip(1) {
+        wake.nudge();
+    }
+    for handle in handles {
+        let _ = handle.join();
+    }
+    root_rt.shutdown_local_procs();
     let child_pids: Vec<u64> = {
         let st = hub.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.procs.keys().copied().filter(|&p| p != 0).collect()
@@ -4154,13 +4359,12 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
             st.close_mailbox(&mut wakes, mbox_id);
         }
     }
-    for wid in 1..worker_count {
-        hub.wakes[wid].push(WorkerEvent::Shutdown);
-    }
-    for handle in handles {
-        let _ = handle.join();
-    }
-    root_rt.shutdown_local_procs();
+    let pool = hub
+        .io_pool
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    drop(pool);
 
     let bound_caps = {
         let mut st = hub.state.lock().unwrap_or_else(PoisonError::into_inner);

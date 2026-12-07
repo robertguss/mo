@@ -545,6 +545,23 @@ pub fn make_fake_http_server(heap: &Heap, ty: u32) -> Result<Value, HostError> {
 
 pub(crate) fn fork_worker_http_server(value: &Value) -> Option<WorkerHttpServer> {
     let cap = try_downcast_cap::<HttpServerCap>(value)?;
+    if cap.fake_bus.is_some() {
+        return None;
+    }
+    Some(WorkerHttpServer {
+        allowed_binds: cap.allowed_binds.clone(),
+        listeners: Arc::clone(&cap.listeners),
+        connections: Arc::clone(&cap.connections),
+        fake_bus: None,
+        on_bind: cap.on_bind.clone(),
+        listener_pool: cap.listener_pool.clone(),
+        drain: cap.drain.clone(),
+    })
+}
+
+pub(crate) fn fork_fake_http_server(value: &Value) -> Option<WorkerHttpServer> {
+    let cap = try_downcast_cap::<HttpServerCap>(value)?;
+    cap.fake_bus.as_ref()?;
     Some(WorkerHttpServer {
         allowed_binds: cap.allowed_binds.clone(),
         listeners: Arc::clone(&cap.listeners),

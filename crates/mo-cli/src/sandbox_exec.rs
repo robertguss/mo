@@ -233,6 +233,9 @@ fn run_confined_subprocess(
         cmd.arg("--lib");
         cmd.arg(bytes_to_path(lib).as_os_str());
     }
+    if let Some(sched) = cli.schedulers {
+        cmd.arg("--schedulers").arg(sched.to_string());
+    }
     cmd.arg("--max-heap")
         .arg(cli.limits.heap_size.to_string())
         .arg("--max-stack")

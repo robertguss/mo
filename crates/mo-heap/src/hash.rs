@@ -225,12 +225,7 @@ pub fn value_hash(types: &TypeTable, key: [u64; 2], ty: u32, value: &Value) -> O
     Some(result)
 }
 
-fn fold_into_parent(
-    types: &TypeTable,
-    key: [u64; 2],
-    stack: &mut [HashFrame],
-    child_hash: u64,
-) {
+fn fold_into_parent(types: &TypeTable, key: [u64; 2], stack: &mut [HashFrame], child_hash: u64) {
     if let Some(parent) = stack.last_mut() {
         let pk = types.get(parent.ty).kind;
         match pk {

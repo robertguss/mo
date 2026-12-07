@@ -228,6 +228,12 @@ pub struct Image {
     trace: Option<RefCell<VmTrace>>,
 }
 
+struct MaterializedConstants {
+    image_heap: Heap,
+    captureless_closures: HashMap<u32, Value>,
+    constants: Vec<Value>,
+}
+
 impl Image {
     pub fn init(file: BytecodeFile, limits: Limits) -> Result<Self, Box<(BytecodeFile, Defect)>> {
         Self::init_with_budget(file, limits, None, None)
@@ -296,7 +302,7 @@ impl Image {
     fn materialize_image_constants(
         file: &BytecodeFile,
         limits: Limits,
-    ) -> Result<(Heap, HashMap<u32, Value>, Vec<Value>), Box<Defect>> {
+    ) -> Result<MaterializedConstants, Box<Defect>> {
         let image_heap = Heap::new(limits.heap_size);
         let mut captureless_closures = HashMap::new();
         for (idx, layout) in file.types.layouts.iter().enumerate() {
@@ -364,7 +370,11 @@ impl Image {
             image_heap.make_immortal(&val);
             constants.push(val);
         }
-        Ok((image_heap, captureless_closures, constants))
+        Ok(MaterializedConstants {
+            image_heap,
+            captureless_closures,
+            constants,
+        })
     }
 
     fn init_with_budget(
@@ -373,11 +383,14 @@ impl Image {
         mut budget: Option<u64>,
         trace: Option<VmTrace>,
     ) -> Result<Self, Box<(BytecodeFile, bool, Defect)>> {
-        let (image_heap, captureless_closures, constants) =
-            match Self::materialize_image_constants(&file, limits) {
-                Ok(v) => v,
-                Err(d) => return Err(Box::new((file, false, *d))),
-            };
+        let MaterializedConstants {
+            image_heap,
+            captureless_closures,
+            constants,
+        } = match Self::materialize_image_constants(&file, limits) {
+            Ok(v) => v,
+            Err(d) => return Err(Box::new((file, false, *d))),
+        };
 
         let globals = vec![None; file.globals.len()];
         let decoded = Arc::new(DecodedCache::new(file.functions.len()));
@@ -417,8 +430,11 @@ impl Image {
         decoded: Arc<DecodedCache>,
         limits: Limits,
     ) -> Result<Self, Box<Defect>> {
-        let (image_heap, captureless_closures, constants) =
-            Self::materialize_image_constants(&file, limits)?;
+        let MaterializedConstants {
+            image_heap,
+            captureless_closures,
+            constants,
+        } = Self::materialize_image_constants(&file, limits)?;
 
         let globals = vec![None; file.globals.len()];
         let mut image = Self {

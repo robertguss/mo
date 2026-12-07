@@ -1167,10 +1167,7 @@ fn compact_if_sparse<T: Clone>(
     Ok(root)
 }
 
-fn pack<T: Clone>(
-    budget: &Rc<LocalBudget>,
-    nodes: Vec<Link<T>>,
-) -> Result<Joined<T>, HeapError> {
+fn pack<T: Clone>(budget: &Rc<LocalBudget>, nodes: Vec<Link<T>>) -> Result<Joined<T>, HeapError> {
     let mut nodes = rebalance_nodes(budget, nodes)?;
     if nodes.len() <= WIDTH {
         Ok((Node::branch(budget, nodes)?, None))

@@ -663,7 +663,8 @@ impl DecodedFunction {
         else {
             return None;
         };
-        let init_slice = extra.get(init_start as usize..init_start as usize + usize::from(init_count))?;
+        let init_slice =
+            extra.get(init_start as usize..init_start as usize + usize::from(init_count))?;
         if init_slice.iter().any(|&word| (word & 0xffff) <= 3) {
             return None;
         }

@@ -1235,7 +1235,8 @@ mod tests {
         assert_eq!(tail.as_text(), "😀δ");
 
         let mut inverted = [utf8, Value::Int(4), Value::Int(2)];
-        let empty = call(&heap, &types, PrimId::TextSlice, &[], 0, &mut inverted).expect("inverted");
+        let empty =
+            call(&heap, &types, PrimId::TextSlice, &[], 0, &mut inverted).expect("inverted");
         assert_eq!(empty.as_text(), "");
     }
 }

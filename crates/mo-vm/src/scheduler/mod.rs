@@ -350,6 +350,38 @@ impl<'a, 'k, 'f> Scheduler<'a, 'k, 'f> {
         }
     }
 
+    fn image_uses_single_core_only_ops(&self) -> bool {
+        use mo_bytecode::{OPCODE_MASK, OPCODE_VARIABLE_SHIFT};
+        use mo_def::Opcode;
+        for func in &self.image.file.functions {
+            let code = &func.code;
+            let mut pc = 0usize;
+            while pc < code.len() {
+                let head = code[pc];
+                let Some(info) = Opcode::find(head & OPCODE_MASK) else {
+                    break;
+                };
+                let fixed = usize::from(info.fixed_count);
+                let variable = usize::from((head >> OPCODE_VARIABLE_SHIFT) as u16);
+                if info.opcode == Opcode::Host
+                    && pc + 2 < code.len()
+                    && let Some(op) = HostOpId::from_u32(code[pc + 2])
+                    && matches!(
+                        op,
+                        HostOpId::ProcessesSimulated
+                            | HostOpId::HttpServerFake
+                            | HostOpId::HttpServerFakeOpen
+                            | HostOpId::HttpServerFakeWs
+                    )
+                {
+                    return true;
+                }
+                pc += 1 + fixed + variable;
+            }
+        }
+        false
+    }
+
     fn should_upgrade_to_multicore(&self, req: &ProcessOpRequest) -> bool {
         if self.scheduler_workers <= 1
             || self.driver.is_simulated()
@@ -359,11 +391,13 @@ impl<'a, 'k, 'f> Scheduler<'a, 'k, 'f> {
             || self.image.trace.is_some()
             || self.host.trace_recorder().is_some()
             || self.host.trace_player().is_some()
+            || self.host.chaos().is_some()
             || self.work_remaining.is_some_and(|w| w != u64::MAX)
             || self.live_children != 0
             || !self.timers.is_empty()
             || self.driver.in_flight_io() != 0
             || !self.fake_http_waiters.is_empty()
+            || self.image_uses_single_core_only_ops()
         {
             return false;
         }
