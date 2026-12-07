@@ -122,6 +122,7 @@ struct Generation {
 }
 
 struct PendingUpgrade {
+    prepared: mo_vm::PreparedUpgrade,
     generation: Generation,
     bundle: Vec<u8>,
     context: Vec<u8>,
@@ -326,6 +327,7 @@ impl UpgradeSync for HybridCoordinator {
         )
         .ok_or_else(|| format_diags_to_string(&sources, &mut diags))?;
         let generation = extract_generation(bundle, compiled.wire, compiled.image.file())?;
+        let prepared = mo_vm::PreparedUpgrade::compile(&generation.wire, self.runtime.engine)?;
         let hosts = self.actor_hosts();
         for host in &hosts {
             if !generation.actors_by_name.contains_key(host.actor_name()) {
@@ -338,6 +340,7 @@ impl UpgradeSync for HybridCoordinator {
         let prev = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             guard.pending.replace(PendingUpgrade {
+                prepared,
                 generation,
                 bundle: bundle.to_vec(),
                 context: context.to_vec(),
@@ -494,8 +497,8 @@ impl UpgradeSync for HybridCoordinator {
             self.listener_pool.begin_generation();
             let pending_activate = self
                 .upgrade_handle
-                .start_activate(
-                    next_up.generation.wire.clone(),
+                .start_prepared(
+                    next_up.prepared,
                     next_up.generation.main_fn,
                     next_up.generation.actors_by_name.clone(),
                     external_actors,

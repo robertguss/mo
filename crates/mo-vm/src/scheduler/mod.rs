@@ -811,7 +811,7 @@ impl Scheduler<'_, '_, '_> {
                     }
                 }
                 UpgradeCommand::Activate {
-                    wire,
+                    code,
                     main_fn,
                     actors_by_name,
                     external_actors,
@@ -823,27 +823,13 @@ impl Scheduler<'_, '_, '_> {
                         ));
                         continue;
                     }
-                    let file = match mo_bytecode::load(&wire) {
-                        Ok(f) => f,
-                        Err(e) => {
-                            let _ = reply.send(Err(format!("invalid upgrade bytecode: {e}")));
+                    let image = match code.init(self.root_limits, self.engine) {
+                        Ok(image) => image,
+                        Err(error) => {
+                            let _ = reply.send(Err(error));
                             continue;
                         }
                     };
-                    let mut image = match Image::init(file, self.root_limits) {
-                        Ok(img) => img,
-                        Err(e) => {
-                            let _ = reply.send(Err(format!(
-                                "failed to initialize upgrade image: {}",
-                                e.1.reason
-                            )));
-                            continue;
-                        }
-                    };
-                    if let Err(error) = image.set_engine(self.engine) {
-                        let _ = reply.send(Err(error.to_string()));
-                        continue;
-                    }
                     let new_gen_id = self.code_server.current_id() + 1;
                     let new_gen = CodeGeneration::owned(
                         new_gen_id,
