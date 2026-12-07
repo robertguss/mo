@@ -13,7 +13,17 @@ use crate::{Heap, HeapObj, ProcessPid, Value};
 
 const SAVED_MAGIC: &[u8; 5] = b"MOSV\x01";
 const MESSAGE_MAGIC: &[u8; 4] = b"MOMS";
+const PROCESS_MESSAGE_MAGIC: &[u8; 5] = b"MOPM\x01";
+const TAG_CAP_PID: u8 = 200;
+const TAG_CAP_MONITOR_REF: u8 = 201;
+const TAG_CAP_PROCESS_ID: u8 = 202;
 const SAVED_NO_TAG: u8 = 255;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SchemaMode {
+    Saved,
+    ProcessHandles,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SavedError {
@@ -137,6 +147,10 @@ impl<'a> Writer<'a> {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive schema serializer threads cycle table, name overrides, schema mode, and writer"
+)]
 fn write_schema_inner(
     types: &TypeTable,
     index: u32,
@@ -144,6 +158,7 @@ fn write_schema_inner(
     seen: &mut [Option<u32>],
     next: &mut u32,
     name_overrides: Option<&[Option<&str>]>,
+    mode: SchemaMode,
     w: &mut Writer<'_>,
 ) -> Result<(), SavedError> {
     if depth as u64 == MO_LIMIT_SAVED_DEPTH {
@@ -157,10 +172,20 @@ fn write_schema_inner(
     *next += 1;
 
     let t = types.get(index);
-    let tag = saved_tag(t.kind);
-    if tag == SAVED_NO_TAG {
-        return Err(SavedError::Invalid);
-    }
+    let tag = if t.kind == TypeKind::Capability && mode == SchemaMode::ProcessHandles {
+        match t.capability {
+            Some(Capability::Pid) => TAG_CAP_PID,
+            Some(Capability::MonitorRef) => TAG_CAP_MONITOR_REF,
+            Some(Capability::ProcessId) => TAG_CAP_PROCESS_ID,
+            _ => return Err(SavedError::Invalid),
+        }
+    } else {
+        let raw = saved_tag(t.kind);
+        if raw == SAVED_NO_TAG {
+            return Err(SavedError::Invalid);
+        }
+        raw
+    };
     w.write_u8(tag)?;
     if matches!(t.kind, TypeKind::Record | TypeKind::Choice) {
         let override_name = name_overrides
@@ -170,7 +195,7 @@ fn write_schema_inner(
     }
     w.write_u32(t.parameters.len() as u32)?;
     for &p in &t.parameters {
-        write_schema_inner(types, p, depth + 1, seen, next, name_overrides, w)?;
+        write_schema_inner(types, p, depth + 1, seen, next, name_overrides, mode, w)?;
     }
 
     let groups = if t.kind == TypeKind::Choice {
@@ -191,8 +216,35 @@ fn write_schema_inner(
         w.write_u32(fields.len() as u32)?;
         for f in fields {
             w.write_name(f.name.as_deref())?;
-            write_schema_inner(types, f.ty, depth + 1, seen, next, name_overrides, w)?;
+            write_schema_inner(types, f.ty, depth + 1, seen, next, name_overrides, mode, w)?;
         }
+    }
+    Ok(())
+}
+
+fn write_schema_mode(
+    types: &TypeTable,
+    ty: u32,
+    name_overrides: Option<&[Option<&str>]>,
+    mode: SchemaMode,
+    out: &mut Vec<u8>,
+) -> Result<(), SavedError> {
+    let start = out.len();
+    let mut seen = vec![None; types.items.len()];
+    let mut next = 0u32;
+    let mut w = Writer::new(out, start + MO_LIMIT_SAVED_BYTES as usize, false);
+    if let Err(e) = write_schema_inner(
+        types,
+        ty,
+        0,
+        &mut seen,
+        &mut next,
+        name_overrides,
+        mode,
+        &mut w,
+    ) {
+        out.truncate(start);
+        return Err(e);
     }
     Ok(())
 }
@@ -203,19 +255,19 @@ pub fn write_schema_with_overrides(
     name_overrides: Option<&[Option<&str>]>,
     out: &mut Vec<u8>,
 ) -> Result<(), SavedError> {
-    let start = out.len();
-    let mut seen = vec![None; types.items.len()];
-    let mut next = 0u32;
-    let mut w = Writer::new(out, start + MO_LIMIT_SAVED_BYTES as usize, false);
-    if let Err(e) = write_schema_inner(types, ty, 0, &mut seen, &mut next, name_overrides, &mut w) {
-        out.truncate(start);
-        return Err(e);
-    }
-    Ok(())
+    write_schema_mode(types, ty, name_overrides, SchemaMode::Saved, out)
 }
 
 pub fn write_schema(types: &TypeTable, ty: u32, out: &mut Vec<u8>) -> Result<(), SavedError> {
     write_schema_with_overrides(types, ty, None, out)
+}
+
+pub fn write_process_schema(
+    types: &TypeTable,
+    ty: u32,
+    out: &mut Vec<u8>,
+) -> Result<(), SavedError> {
+    write_schema_mode(types, ty, None, SchemaMode::ProcessHandles, out)
 }
 
 fn encode_inner(
@@ -708,6 +760,77 @@ pub fn encode_message(
     Ok(bytes)
 }
 
+pub fn encode_process_message(
+    types: &TypeTable,
+    ty: u32,
+    val: &Value,
+    byte_limit: usize,
+) -> Result<Vec<u8>, SavedError> {
+    let mut shape = Vec::new();
+    write_process_schema(types, ty, &mut shape)?;
+
+    let mut bytes = Vec::new();
+    let mut w = Writer {
+        out: Output::Plain(&mut bytes),
+        limit: byte_limit,
+        track_sharing: false,
+        shared: false,
+        visited: HashSet::new(),
+        allow_process_handles: true,
+        canonical: false,
+        has_nan: false,
+    };
+    w.append(PROCESS_MESSAGE_MAGIC)?;
+    let shape_len = u32::try_from(shape.len()).map_err(|_| SavedError::TooLarge)?;
+    w.write_u32(shape_len)?;
+    w.append(&shape)?;
+    let mut nodes = 0u32;
+    encode_inner(
+        types,
+        ty,
+        val,
+        &mut w,
+        0,
+        &mut nodes,
+        MO_LIMIT_SAVED_NODES as u32,
+    )?;
+    Ok(bytes)
+}
+
+pub fn retag_message_type(
+    bytes: &[u8],
+    expected_old_ty: u32,
+    new_ty: u32,
+) -> Result<Vec<u8>, SavedError> {
+    if bytes.len() < 8 || &bytes[..4] != MESSAGE_MAGIC {
+        return Err(SavedError::Invalid);
+    }
+    let old_ty = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if old_ty != expected_old_ty {
+        return Err(SavedError::Invalid);
+    }
+    let mut out = bytes.to_vec();
+    out[4..8].copy_from_slice(&new_ty.to_le_bytes());
+    Ok(out)
+}
+
+pub fn check_process_message_schema(
+    bytes: &[u8],
+    expected_schema: &[u8],
+) -> Result<(), SavedError> {
+    if bytes.len() < 9 || &bytes[..5] != PROCESS_MESSAGE_MAGIC {
+        return Err(SavedError::Invalid);
+    }
+    let shape_len = u32::from_le_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]) as usize;
+    if shape_len > bytes.len().saturating_sub(9) {
+        return Err(SavedError::Invalid);
+    }
+    if &bytes[9..9 + shape_len] != expected_schema {
+        return Err(SavedError::Invalid);
+    }
+    Ok(())
+}
+
 struct Decoder<'a> {
     heap: &'a Heap,
     types: &'a TypeTable,
@@ -983,6 +1106,38 @@ pub fn decode_message(
         allow_process_handles: true,
     };
     if d.read_u32()? != ty {
+        return Err(SavedError::Invalid);
+    }
+    let val = decode_inner(&mut d, ty, 0)?;
+    if d.pos != bytes.len() {
+        return Err(SavedError::Invalid);
+    }
+    Ok(val)
+}
+
+pub fn decode_process_message(
+    heap: &Heap,
+    types: &TypeTable,
+    ty: u32,
+    bytes: &[u8],
+) -> Result<Value, SavedError> {
+    if bytes.len() < 9 || &bytes[..5] != PROCESS_MESSAGE_MAGIC {
+        return Err(SavedError::Invalid);
+    }
+    let mut d = Decoder {
+        heap,
+        types,
+        bytes,
+        pos: 5,
+        nodes: 0,
+        node_limit: MO_LIMIT_SAVED_NODES as u32,
+        allow_process_handles: true,
+    };
+    let shape_len = d.read_u32()? as usize;
+    let shape_bytes = d.read_slice(shape_len)?;
+    let mut expected_shape = Vec::new();
+    write_process_schema(types, ty, &mut expected_shape)?;
+    if expected_shape.as_slice() != shape_bytes {
         return Err(SavedError::Invalid);
     }
     let val = decode_inner(&mut d, ty, 0)?;
@@ -1403,5 +1558,218 @@ mod tests {
             encode_message(&types, 4, &files_val, 4096),
             Err(SavedError::Invalid)
         );
+    }
+
+    #[test]
+    fn cross_generation_process_schema_round_trips_across_different_type_tables() {
+        let mut pid_a = base_type(TypeKind::Capability);
+        pid_a.capability = Some(Capability::Pid);
+        pid_a.parameters = vec![0];
+        let mut mon_a = base_type(TypeKind::Capability);
+        mon_a.capability = Some(Capability::MonitorRef);
+        let mut id_a = base_type(TypeKind::Capability);
+        id_a.capability = Some(Capability::ProcessId);
+        let mut rec_a = base_type(TypeKind::Record);
+        rec_a.name = Some("Msg".into());
+        rec_a.fields = vec![
+            TypeField {
+                name_idx: None,
+                name: Some("reply".into()),
+                ty: 1,
+            },
+            TypeField {
+                name_idx: None,
+                name: Some("mon".into()),
+                ty: 2,
+            },
+            TypeField {
+                name_idx: None,
+                name: Some("who".into()),
+                ty: 3,
+            },
+            TypeField {
+                name_idx: None,
+                name: Some("body".into()),
+                ty: 4,
+            },
+        ];
+        let types_a = TypeTable::finish(
+            vec![
+                base_type(TypeKind::Int),
+                pid_a,
+                mon_a,
+                id_a,
+                base_type(TypeKind::Text),
+                rec_a,
+            ],
+            vec![LayoutDef {
+                kind: LayoutKind::Record,
+                ty: 5,
+                case_index: 0,
+                function: NO_INDEX,
+                fields: vec![1, 2, 3, 4],
+            }],
+        )
+        .unwrap();
+
+        let mut pid_b = base_type(TypeKind::Capability);
+        pid_b.capability = Some(Capability::Pid);
+        pid_b.parameters = vec![2];
+        let mut mon_b = base_type(TypeKind::Capability);
+        mon_b.capability = Some(Capability::MonitorRef);
+        let mut id_b = base_type(TypeKind::Capability);
+        id_b.capability = Some(Capability::ProcessId);
+        let mut rec_b = base_type(TypeKind::Record);
+        rec_b.name = Some("Msg".into());
+        rec_b.fields = vec![
+            TypeField {
+                name_idx: None,
+                name: Some("reply".into()),
+                ty: 5,
+            },
+            TypeField {
+                name_idx: None,
+                name: Some("mon".into()),
+                ty: 4,
+            },
+            TypeField {
+                name_idx: None,
+                name: Some("who".into()),
+                ty: 3,
+            },
+            TypeField {
+                name_idx: None,
+                name: Some("body".into()),
+                ty: 1,
+            },
+        ];
+        let mut rec_mismatch = base_type(TypeKind::Record);
+        rec_mismatch.name = Some("Msg".into());
+        rec_mismatch.fields = vec![
+            TypeField {
+                name_idx: None,
+                name: Some("reply".into()),
+                ty: 5,
+            },
+            TypeField {
+                name_idx: None,
+                name: Some("mon".into()),
+                ty: 4,
+            },
+            TypeField {
+                name_idx: None,
+                name: Some("who".into()),
+                ty: 3,
+            },
+            TypeField {
+                name_idx: None,
+                name: Some("other".into()),
+                ty: 1,
+            },
+        ];
+        let mut pid_wrong_elem = base_type(TypeKind::Capability);
+        pid_wrong_elem.capability = Some(Capability::Pid);
+        pid_wrong_elem.parameters = vec![1];
+        let types_b = TypeTable::finish(
+            vec![
+                base_type(TypeKind::Bool),
+                base_type(TypeKind::Text),
+                base_type(TypeKind::Int),
+                id_b,
+                mon_b,
+                pid_b,
+                rec_b,
+                rec_mismatch,
+                pid_wrong_elem,
+            ],
+            vec![
+                LayoutDef {
+                    kind: LayoutKind::Record,
+                    ty: 6,
+                    case_index: 0,
+                    function: NO_INDEX,
+                    fields: vec![5, 4, 3, 1],
+                },
+                LayoutDef {
+                    kind: LayoutKind::Record,
+                    ty: 7,
+                    case_index: 0,
+                    function: NO_INDEX,
+                    fields: vec![5, 4, 3, 1],
+                },
+            ],
+        )
+        .unwrap();
+
+        let mut schema_a = Vec::new();
+        let mut schema_b = Vec::new();
+        write_process_schema(&types_a, 5, &mut schema_a).unwrap();
+        write_process_schema(&types_b, 6, &mut schema_b).unwrap();
+        assert_eq!(schema_a, schema_b);
+
+        let mut schema_pid_a = Vec::new();
+        let mut schema_pid_wrong = Vec::new();
+        write_process_schema(&types_a, 1, &mut schema_pid_a).unwrap();
+        write_process_schema(&types_b, 8, &mut schema_pid_wrong).unwrap();
+        assert_ne!(schema_pid_a, schema_pid_wrong);
+
+        let heap_a = Heap::new(1 << 20);
+        let heap_b = Heap::new(1 << 20);
+        let pid_val = heap_a
+            .alloc_capability(
+                Capability::Pid,
+                1,
+                Rc::new(ProcessPid {
+                    mailbox_id: 9,
+                    owner_pid: 4,
+                    scheduler_id: 1,
+                }),
+            )
+            .unwrap();
+        let mon_val = heap_a
+            .alloc_capability(Capability::MonitorRef, 2, Rc::new(77u64))
+            .unwrap();
+        let id_val = heap_a
+            .alloc_capability(Capability::ProcessId, 3, Rc::new(12u64))
+            .unwrap();
+        let body_val = heap_a.alloc_text("cross-gen".to_string()).unwrap();
+        let msg_val = heap_a
+            .construct(&types_a, 0, vec![pid_val, mon_val, id_val, body_val])
+            .unwrap();
+
+        let wire = encode_process_message(&types_a, 5, &msg_val, 4096).unwrap();
+        assert_eq!(&wire[..5], b"MOPM\x01");
+        check_process_message_schema(&wire, &schema_b).unwrap();
+
+        let decoded = decode_process_message(&heap_b, &types_b, 6, &wire).unwrap();
+        let HeapObj::Record { fields, .. } = decoded.as_heap_ref().obj() else {
+            unreachable!("expected record");
+        };
+        assert_eq!(fields[0].as_capability().type_idx, 5);
+        assert_eq!(
+            fields[0].as_capability().inner.downcast_ref::<ProcessPid>(),
+            Some(&ProcessPid {
+                mailbox_id: 9,
+                owner_pid: 4,
+                scheduler_id: 1,
+            })
+        );
+        assert_eq!(fields[1].as_capability().type_idx, 4);
+        assert_eq!(fields[2].as_capability().type_idx, 3);
+        assert_eq!(fields[3].as_text(), "cross-gen");
+
+        assert_eq!(
+            decode_process_message(&heap_b, &types_b, 7, &wire).err(),
+            Some(SavedError::Invalid)
+        );
+
+        let same_gen = encode_message(&types_a, 5, &msg_val, 4096).unwrap();
+        let retagged = retag_message_type(&same_gen, 5, 6).unwrap();
+        let decoded_retagged = decode_message(&heap_b, &types_b, 6, &retagged).unwrap();
+        let HeapObj::Record { fields: rf, .. } = decoded_retagged.as_heap_ref().obj() else {
+            unreachable!("expected record");
+        };
+        assert_eq!(rf[3].as_text(), "cross-gen");
+        assert_eq!(retag_message_type(&same_gen, 99, 6), Err(SavedError::Invalid));
     }
 }
