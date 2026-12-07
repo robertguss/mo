@@ -174,6 +174,7 @@ fn parse_into_module(
         name,
         file,
         library,
+        is_black_box_test: false,
         package: if library { None } else { Some(0) },
         uses,
         syntax: syntax.into(),

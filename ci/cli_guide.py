@@ -9,7 +9,7 @@ from cli_common import (
 )
 
 flags = {
-    "--json": ([], {"check", "run", "test", "fix", "doc", "replay", "query", "history", "push", "diff", "kit"}),
+    "--json": ([], {"check", "run", "test", "fix", "doc", "replay", "query", "history", "push", "diff", "kit", "statechart", "bench"}),
     "--list": ([], {"test", "doc"}),
     "--dry-run": ([], {"fix", "kit"}),
     "--force": ([], {"kit"}),
@@ -19,12 +19,15 @@ flags = {
     "--reference": ([], {"guide"}),
     "--only": (["Main.test.1"], {"test"}),
     "--in": (["Main"], {"test"}),
+    "--black-box": ([], {"test"}),
+    "--receipt": ([], {"test"}),
     "--max-stack": (["1MiB"], {"run", "test", "query"}),
-    "--max-depth": (["100"], {"run", "test", "query"}),
+    "--max-depth": (["100"], {"run", "test", "query", "statechart"}),
     "--max-heap": (["1GiB"], {"run", "test", "query"}),
     "--calls": (["30"], {"test"}),
     "--seconds": (["3"], {"test"}),
     "--mutants": ([], {"test"}),
+    "--changed": ([], {"test"}),
     "--jobs": (["2"], {"test"}),
     "--sim": ([], {"test"}),
     "--sim-runs": (["4"], {"test"}),
@@ -33,7 +36,7 @@ flags = {
     "--chaos": ([], {"test"}),
     "--chaos-runs": (["4"], {"test"}),
     "--seed": (["7"], {"test"}),
-    "--lib": (["lib"], {"check", "run", "test", "fix", "emit", "serve", "replay", "query", "push", "diff", "install"}),
+    "--lib": (["lib"], {"check", "run", "test", "fix", "emit", "serve", "replay", "query", "push", "diff", "install", "statechart", "bench"}),
     "--root": (["."], {"run", "install"}),
     "--state-dir": (["."], {"run", "install"}),
     "--name": (["tool"], {"install"}),
@@ -42,9 +45,16 @@ flags = {
     "--bind": (["127.0.0.1"], {"serve"}),
     "--watch": ([], {"run"}),
     "--ready-file": (["ready.json"], {"serve"}),
-    "--data": (["state"], {"serve", "replay", "query"}),
+    "--data": (["state"], {"serve", "replay", "query", "diff"}),
     "--allow-host": (["queue.example"], {"serve"}),
+    "--allow-alarms": ([], {"diff"}),
     "--admin-socket": (["admin.sock"], {"serve", "push", "query"}),
+    "--view": (["Main.label"], {"statechart"}),
+    "--max-states": (["64"], {"statechart"}),
+    "--compare": (["a:b"], {"bench"}),
+    "--trials": (["5"], {"bench"}),
+    "--warmup": (["1"], {"bench"}),
+    "--allow-debug": ([], {"bench"}),
     "--unconfined": ([], {"run", "serve"}),
     "--sandbox": ([], {"run"}),
     "--read-only": ([], {"run"}),
@@ -167,7 +177,7 @@ def guide_claims(binary):
     result = run(binary, ["query", "tests/errors/e1413/main.mo", "nothing", "--export",
                           "tests/errors/missing.moex"], 2)
     assert result.stderr == b"mo query: no function of that name in that module\n", result
-    says("This build runs `mo check`, `mo run`, `mo test`, `mo format`, `mo fix`, `mo guide`, `mo doc`, `mo emit`, `mo build`, `mo serve`, `mo fetch`, `mo push`, `mo replay`, `mo rewind`, `mo query`, `mo history`, `mo diff`, `mo install`, `mo mcp`, `mo lsp`, `mo deps` and `mo kit`.",
+    says("This build runs `mo check`, `mo run`, `mo test`, `mo format`, `mo fix`, `mo guide`, `mo doc`, `mo emit`, `mo build`, `mo serve`, `mo fetch`, `mo push`, `mo replay`, `mo rewind`, `mo query`, `mo history`, `mo diff`, `mo statechart`, `mo bench`, `mo install`, `mo mcp`, `mo lsp`, `mo deps` and `mo kit`.",
          "`mo run [--root DIR] [--state-dir DIR] FILE [ARGS...]` grants `DIR` (`.` by default) as "
          "the starting folder for `Files`, `ReadFiles` and `Command` (and `Sqlite` unless "
          "`--state-dir` sets a separate folder for `Sqlite`), refusing an unreadable folder with "

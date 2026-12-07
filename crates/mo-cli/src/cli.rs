@@ -222,6 +222,8 @@ pub struct Cli {
     pub trials: Option<u32>,
     pub warmup: Option<u32>,
     pub allow_debug: bool,
+    pub black_box: bool,
+    pub changed: bool,
 }
 
 impl Default for Cli {
@@ -321,6 +323,8 @@ impl Default for Cli {
             trials: None,
             warmup: None,
             allow_debug: false,
+            black_box: false,
+            changed: false,
         }
     }
 }
@@ -660,6 +664,8 @@ enum FlagId {
     Trials,
     Warmup,
     AllowDebug,
+    BlackBox,
+    Changed,
 }
 
 impl FlagId {
@@ -1208,7 +1214,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         repeated: false,
         value: FlagValue::Text,
         maximum: 0,
-        commands: cmd_mask(&[Command::Push]),
+        commands: cmd_mask(&[Command::Push, Command::Test]),
     },
     FlagSpec {
         id: FlagId::Strength,
@@ -1535,6 +1541,24 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         maximum: 0,
         commands: cmd_mask(&[Command::Bench]),
     },
+    FlagSpec {
+        id: FlagId::BlackBox,
+        name: b"--black-box",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Test]),
+    },
+    FlagSpec {
+        id: FlagId::Changed,
+        name: b"--changed",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Test]),
+    },
 ];
 
 fn set_flag(
@@ -1745,6 +1769,8 @@ fn set_flag(
             out.warmup = Some(w as u32);
         }
         FlagId::AllowDebug => out.allow_debug = true,
+        FlagId::BlackBox => out.black_box = true,
+        FlagId::Changed => out.changed = true,
     }
     Ok(())
 }
@@ -2167,6 +2193,20 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
         | FlagId::MaxDepth.bit()
         | FlagId::MaxHeap.bit();
 
+    if out.changed && !out.mutants {
+        return Err(refuse(
+            "--changed requires --mutants",
+            Some(b"--changed"),
+            None,
+        ));
+    }
+    if out.command == Command::Test && out.push_base.is_some() && !out.changed {
+        return Err(refuse(
+            "--base on test requires --changed",
+            Some(b"--base"),
+            None,
+        ));
+    }
     if out.mutants && (out.source_bundle || out.strength.is_some() || (seen & limited) != 0) {
         return Err(refuse(
             "--mutants runs every check and tries every mutant; it takes no \
@@ -2625,6 +2665,11 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
         FlagId::AllowDebug => (
             "",
             "allow running mo bench on a debug build (for self-tests only)",
+        ),
+        FlagId::BlackBox => ("", "run only external *_test.mo black-box boundary tests"),
+        FlagId::Changed => (
+            "",
+            "scope --mutants to functions modified in git diff (default HEAD)",
         ),
     }
 }

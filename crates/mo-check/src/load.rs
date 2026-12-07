@@ -148,6 +148,31 @@ pub struct MvsSnapshot {
     pub incompatible_git: Option<String>,
 }
 
+#[must_use]
+pub fn is_black_box_test_path(path: &[u8]) -> bool {
+    path.ends_with(b"_test.mo")
+}
+
+fn entry_matches_module_path(entry: &[u8], expected_rel: &[u8]) -> bool {
+    let a = entry.len();
+    let b = expected_rel.len();
+    if a < b {
+        return false;
+    }
+    if a > b && entry[a - b - 1] != b'/' {
+        return false;
+    }
+    let suffix = &entry[a - b..];
+    if suffix == expected_rel {
+        return true;
+    }
+    if expected_rel.ends_with(b"-test.mo") && suffix.ends_with(b"_test.mo") {
+        let prefix_len = b - b"-test.mo".len();
+        return suffix[..prefix_len] == expected_rel[..prefix_len];
+    }
+    false
+}
+
 #[derive(Debug, Clone)]
 pub struct LoadedModule {
     pub id: ModuleId,
@@ -155,6 +180,7 @@ pub struct LoadedModule {
     pub local_name: String,
     pub file: u32,
     pub library: bool,
+    pub is_black_box_test: bool,
     pub package: Option<usize>,
     pub uses: Vec<ModuleId>,
     pub syntax: Arc<ModuleSyntax>,
@@ -2509,6 +2535,22 @@ impl<'s, 'd> Loader<'s, 'd> {
         };
 
         if let Some(t) = self.find_in_pkg(Some(mod_pkg), name) {
+            if self
+                .sources
+                .get(self.items[t].file)
+                .is_some_and(|sf| is_black_box_test_path(sf.path_bytes()))
+            {
+                self.report(
+                    ErrorCode::ModuleMissing,
+                    use_path_span,
+                    "a black-box test module (*_test.mo) cannot be imported",
+                    Some(
+                        "Test-only *_test.mo boundary modules cannot be imported by other modules.",
+                    ),
+                    Some(name),
+                );
+                return None;
+            }
             return Some(t);
         }
         if let Some((cand, real_root, pkg, exp)) =
@@ -3392,15 +3434,22 @@ impl<'s, 'd> Loader<'s, 'd> {
             .into_iter()
             .zip(parsed_syntax)
             .enumerate()
-            .map(|(idx, (item, syntax))| LoadedModule {
-                id: ModuleId(idx as u32),
-                name: item.name,
-                local_name: item.local_name,
-                file: item.file,
-                library: item.library,
-                package: item.pkg,
-                uses: item.uses,
-                syntax,
+            .map(|(idx, (item, syntax))| {
+                let is_black_box_test = self
+                    .sources
+                    .get(item.file)
+                    .is_some_and(|sf| is_black_box_test_path(sf.path_bytes()));
+                LoadedModule {
+                    id: ModuleId(idx as u32),
+                    name: item.name,
+                    local_name: item.local_name,
+                    file: item.file,
+                    library: item.library,
+                    is_black_box_test,
+                    package: item.pkg,
+                    uses: item.uses,
+                    syntax,
+                }
             })
             .collect();
 
@@ -3448,6 +3497,16 @@ pub fn load_program_bytes(
 }
 
 #[must_use]
+pub fn load_program_bytes_with_black_box(
+    sources: &mut SourceMap,
+    entry: &[u8],
+    options: &LoadOptions,
+    diags: &mut DiagBag,
+) -> Option<ModuleSet> {
+    load_program_inner(sources, entry, options, &[], diags, None, None, true)
+}
+
+#[must_use]
 pub fn load_program_overlay(
     sources: &mut SourceMap,
     entry: &[u8],
@@ -3467,7 +3526,9 @@ pub fn load_program_with_manifest_observer<'a>(
     diags: &mut DiagBag,
     observer: Option<&'a mut ManifestObserver<'a>>,
 ) -> Option<ModuleSet> {
-    load_program_inner(sources, entry, options, overlay, diags, observer, None)
+    load_program_inner(
+        sources, entry, options, overlay, diags, observer, None, false,
+    )
 }
 
 #[must_use]
@@ -3479,9 +3540,22 @@ pub fn load_program_for_ide(
     diags: &mut DiagBag,
     cache: &mut SyntaxCache,
 ) -> Option<ModuleSet> {
-    load_program_inner(sources, entry, options, overlay, diags, None, Some(cache))
+    load_program_inner(
+        sources,
+        entry,
+        options,
+        overlay,
+        diags,
+        None,
+        Some(cache),
+        false,
+    )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal program loader accepts sources, entry, options, overlay, diagnostics, manifest observer, cache, and black-box discovery flag"
+)]
 fn load_program_inner<'a>(
     sources: &'a mut SourceMap,
     entry: &[u8],
@@ -3490,6 +3564,7 @@ fn load_program_inner<'a>(
     diags: &mut DiagBag,
     observer: Option<&'a mut ManifestObserver<'a>>,
     cache: Option<&'a mut SyntaxCache>,
+    discover_black_box: bool,
 ) -> Option<ModuleSet> {
     let embedded = match &options.library {
         LibraryMode::Embedded { library, .. } => Some(*library),
@@ -3511,7 +3586,7 @@ fn load_program_inner<'a>(
         .collect();
     loader.observe_manifest = observer;
     loader.syntax_cache = cache;
-    let result = load_entry(&mut loader, entry, options);
+    let result = load_entry(&mut loader, entry, options, discover_black_box);
     let set = match result {
         true => loader.parse_modules(),
         false => None,
@@ -3547,7 +3622,12 @@ pub fn collect_mvs_snapshot(
     })
 }
 
-fn load_entry(loader: &mut Loader<'_, '_>, raw_entry: &[u8], options: &LoadOptions) -> bool {
+fn load_entry(
+    loader: &mut Loader<'_, '_>,
+    raw_entry: &[u8],
+    options: &LoadOptions,
+    discover_black_box: bool,
+) -> bool {
     let Some(entry) = loader.normal_path(raw_entry) else {
         return false;
     };
@@ -3628,7 +3708,7 @@ fn load_entry(loader: &mut Loader<'_, '_>, raw_entry: &[u8], options: &LoadOptio
 
     let a = entry.len();
     let b = relative.len();
-    if a < b || entry[a - b..] != *relative.as_bytes() || (a > b && entry[a - b - 1] != b'/') {
+    if !entry_matches_module_path(&entry, relative.as_bytes()) {
         loader.report(
             ErrorCode::ModuleName,
             entry_path_span,
@@ -3681,6 +3761,64 @@ fn load_entry(loader: &mut Loader<'_, '_>, raw_entry: &[u8], options: &LoadOptio
         && !loader.embedded_library_files(embedded)
     {
         return false;
+    }
+
+    if discover_black_box && !is_black_box_test_path(&entry) {
+        let entry_path = bytes_to_path(&entry);
+        let dir = entry_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if let Ok(entries) = fs::read_dir(dir) {
+            let mut test_files: Vec<PathBuf> = Vec::new();
+            for dent in entries.flatten() {
+                let path = dent.path();
+                let is_file = dent.file_type().is_ok_and(|ft| ft.is_file());
+                let is_bb = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with("_test.mo"));
+                if is_file && is_bb {
+                    test_files.push(path);
+                }
+            }
+            test_files.sort();
+            for path in test_files {
+                let raw = path_to_bytes(&path);
+                let Some(norm) = loader.normal_path(&raw) else {
+                    return false;
+                };
+                let Some(id) = loader.read_module(&norm, None, Span::NONE, false) else {
+                    return false;
+                };
+                let (span, rel) = {
+                    let item = &loader.items[id];
+                    let tree = &item.header.tree;
+                    let pnode = item.header.header.path;
+                    (tree.node(pnode).span, extract_path_text(tree, pnode, true))
+                };
+                let Some(rel_str) = rel else {
+                    loader.report(
+                        ErrorCode::PathTooLong,
+                        span,
+                        "a module's path is too long",
+                        None,
+                        None,
+                    );
+                    return false;
+                };
+                if !entry_matches_module_path(&norm, rel_str.as_bytes()) {
+                    loader.report(
+                        ErrorCode::ModuleName,
+                        span,
+                        "the module's name doesn't match its file",
+                        Some("A black-box test file `foo_test.mo` declares `module FooTest`."),
+                        Some(&rel_str),
+                    );
+                    return false;
+                }
+            }
+        }
     }
 
     true

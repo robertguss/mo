@@ -1918,14 +1918,13 @@ and `Sqlite`, unless `--state-dir` names another folder for `Sqlite`.
 `mo run --sandbox [--root DIR] [--read-only] [--allow-hosts HOSTS]
 [--timeout SECONDS] [--max-work N] [--json] FILE.mo [ARGS...]` runs source under
 fail-closed capability and OS limits. It does not take `--record` or `--state-dir`.
-`mo test [--sim [--sim-runs N] [--sim-duplicates] [--sim-crashes]] [--chaos [--chaos-runs N]] [--seed N] FILE` checks its examples,
-promises and tests (`--sim` explores deterministic VOPR process schedules and fault shrinking across `N` seeds, `16` by default or `1` with `--seed`; `--chaos` injects host I/O faults). `mo test --record DIR FILE` writes a private `.motrace`
-for each failing test and shrunk promise counterexample. `mo diff [OLD] NEW`
+`mo test [--sim [--sim-runs N] [--sim-duplicates] [--sim-crashes]] [--chaos [--chaos-runs N]] [--seed N] [--black-box] [--receipt] FILE` checks its examples,
+promises and tests (`--sim` explores deterministic VOPR process schedules and fault shrinking across `N` seeds, `16` by default or `1` with `--seed`; `--chaos` injects host I/O faults, and `--sim --chaos` activates full VOPR jitter, reorder, duplicate delivery, crash, and timer-storm chaos; `--black-box` runs only `*_test.mo` boundary modules; `--receipt` prints a deterministic Trust Receipt summarizing verified counts, vacuity warnings, VOPR fault counters, and mutation results). `mo test --record DIR FILE` writes a private `.motrace`
+for each failing test and shrunk promise counterexample. `mo diff [OLD] NEW [--migrate Module.fn] [--data DIR] [--allow-alarms] [--json]`
 compares `NEW` against `OLD`, or against Git `HEAD` when `OLD` is omitted. It reports authority changes (capability
 parameters, literal `within`, `read_only`, `allow_hosts`, `allow_programs` and `max_children` narrowings, and widened `mo.toml` dependency `allow` ceilings as `capability_widened`),
-exposed signature and actor call changes, state schema changes, and runs
-`OLD`'s promises, actor promises and examples against `NEW`, exiting 1 when
-authority expands or a contract fails or stops. `mo emit FILE -o OUT` checks the program as `mo check` does
+exposed signature and actor call changes (`public_api_breaking`), wire/JSON schema breaks (`wire_schema_breaking`), saved state schema changes (`migration_unverified`, automatically rehearsed when `--migrate Module.fn` is given against `--data DIR` or a synthetic initial snapshot), deleted or relaxed specifications (`spec_deleted`, `spec_relaxed` executing `OLD`'s `forbids` anchors against edited `NEW` promises), and runs
+`OLD`'s promises, actor promises and examples against `NEW`, exiting 3 when any Trust Receipt alarm fires (unless `--allow-alarms` is passed) and 1 when a contract fails or stops. `mo statechart FILE [--actor NAME] [--view Module.fn] [--max-states N] [--max-depth N] [--to-test PATH] [--json]` explores a compiled `actor` or `durable actor`'s reachable states deterministically over exact VM states, renders a structural-shape Mermaid `stateDiagram-v2` (or custom `--view Module.fn` labels), flags any `promise` violation with its shortest real-code counterexample, and writes a runnable failing regression test with `--to-test PATH`. `mo bench FILE [FILE_B] [--compare fn_a:fn_b] [--trials N] [--warmup N] [--allow-debug] [--json]` runs release-only anti-lying benchmarks (`--allow-debug` overrides the debug-build refusal) enforcing alternating `A/B` trials (`>= 5` per side), black-box anti-DCE sinks, non-`Unit` / non-`Error` return checks, `A/B` output equality, non-overlapping `[min..max]` verdicts (`inconclusive` on overlap), and deterministic VM instruction, allocation, and Perceus RC-reuse counters. `mo emit FILE -o OUT` checks the program as `mo check` does
 and writes its bytecode to `OUT`; `-o` is required, and a library module has no
 main to emit (E0079). `mo build [--root DIR] [--state-dir DIR] [--asset-dir DIR]
 [--json] FILE -o OUT` packages a program's verified bytecode with the Mo VM in a
@@ -1963,7 +1962,7 @@ stop a durable actor, 75 when another process holds saved state for longer than 
 10 seconds it waits, and 70 when it dies any other way.
 
 `mo test` runs every example, promise, test and recovery check unless it's told
-which. Each has a full name: its function's name, or a test's module's, then
+which, and automatically discovers adjacent `*_test.mo` black-box boundary test modules (underscore suffix only; restricted to `expose`d APIs, forbidden from declaring `main`, and never importable by production modules; pass `--black-box` to run only black-box suites). Each has a full name: its function's name, or a test's module's, then
 its kind and a number counted from 1 in source order, such as
 `Wc.count.example.3` for the third example of `Wc.count`,
 `Account.transfer.promise.1`, or `Wc.test.2` for the second test in `Wc`. A
@@ -1987,6 +1986,7 @@ recovery check runs all of its `--calls` sequences (section 12.5). `mo test FILE
 tried, those killed by each kind of check and by the program no longer
 starting, those that survived and those dropped. `--mutants` takes no `--only`,
 `--in`, `--calls`, `--seconds`, `--max` limit, `--bundle` or `--strength`.
+`--changed [--base REF]` scopes `--mutants` to functions modified in Git since `HEAD` (or `REF`).
 `--list` lists the selected checks without running anything, and with
 `--mutants` also lists each mutant `--mutants` would try and how many mutants
 each function has.
@@ -2034,12 +2034,12 @@ in the command; `mo query` exits 70 when its function stops with a bug
 `mo check --json`, `mo test --json`, `mo diff --json`, and `--json` on
 `mo replay`, `mo query` and `mo history` write one JSON object per line to standard
 output: first the format's version, then one for each error and for each
-example, promise and test run or each outcome reported (including `mutant_killed`, `mutant_survived` and `mutant_summary` on `mo test --json --mutants`, and `strength_case` and `strength_summary` on `mo test --json --strength DIR`), and last the totals and
+example, promise and test run or each outcome reported (including `receipt` on `mo test --receipt --json`, `mutant_killed`, `mutant_survived` and `mutant_summary` on `mo test --json --mutants`, `strength_case` and `strength_summary` on `mo test --json --strength DIR`, and `alarm` records on `mo diff --json`), and last the totals and
 the exit status. Within a major version of the format, every field keeps its
 name, type and meaning, and an error's code keeps its meaning; new fields and
 new kinds of object may be added, so a reader skips what it doesn't know. A
 message's wording may change. With `--json`, `mo run --sandbox`, `mo rewind`,
-`mo push` and `mo rehearse` emit a single report or state object rather than
+`mo push`, `mo rehearse`, `mo statechart` and `mo bench` emit a single report or state object rather than
 a version-and-totals stream.
 
 ## 14. The core library

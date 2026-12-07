@@ -14,9 +14,9 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 
 ## Current Position
 
-- **Active Phase:** Phase 5 — Deterministic Verification Suite (`pstack` in Mo)
-- **Active Milestone:** `5.4` Black-Box Boundary Tests & Diff-Scoped `--mutants`
-- **Next Required Action:** Implement Milestone `5.4` (`*_test.mo` boundary modules, `--mutants --changed`, VOPR `--sim --chaos`, and docs/conformance sync).
+- **Active Phase:** Phase 6 — Performance, Hot Code Swap, Cranelift & Pressure Testing
+- **Active Milestone:** `6.1` VM & Collection Hot-Path Optimization
+- **Next Required Action:** Profile and optimize VM dispatch and persistent collection hot paths (`List`/`Map`/`Set`/`Text`) with `mo bench` until Mo comfortably beats CPython across `cold-start`, `text-processing`, `list-building`, and `map-updates`.
 
 | Phase | Focus | Progress | Status |
 | --- | --- | --- | --- |
@@ -24,8 +24,8 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 | **Phase 2** | BEAM Process Runtime & VOPR Simulator | 3 / 3 | Done |
 | **Phase 3** | Thin `HttpServer` Brick & Pure-Mo Web / Arvo | 3 / 3 | Done |
 | **Phase 4** | Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain | 2 / 2 | Done |
-| **Phase 5** | Deterministic Verification Suite (`pstack` in Mo) | 3 / 4 | In Progress |
-| **Phase 6** | Performance, Hot Code Swap, Cranelift & Pressure Testing | 0 / 4 | Pending |
+| **Phase 5** | Deterministic Verification Suite (`pstack` in Mo) | 4 / 4 | Done |
+| **Phase 6** | Performance, Hot Code Swap, Cranelift & Pressure Testing | 0 / 4 | In Progress |
 
 ---
 
@@ -188,7 +188,7 @@ Compile high-signal verification practices into deterministic `mo` compiler and 
   - **Exit Gate:** Tests prove noisy, erroring, or dead-code-eliminated benchmarks fail or report
     inconclusive.
 
-- [ ] **5.4 Black-Box Boundary Tests & Diff-Scoped `--mutants`**
+- [x] **5.4 Black-Box Boundary Tests & Diff-Scoped `--mutants`**
   - **Build:** Public-surface tests (`*_test.mo` / `test public`) restricted to `expose`d APIs and
     fake capabilities, plus `mo test --mutants --changed` scoping mutation checks to functions
     modified since `HEAD`.

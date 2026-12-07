@@ -61,10 +61,10 @@ crates/
   mo-prim/      Pure primitives: checked/wrapping/saturating math, text/bytes, Unicode 16.0, pure-Rust Crypto (sha2/hmac/aes-gcm/scrypt/subtle)
   mo-host/      Capability traits + real & fake implementations (Args, Env, Console, Files, Clock, Random, SecureRandom, Network/rustls, Sqlite/bundled rusqlite, Command/Landlock)
   mo-vm/        Bytecode interpreter, image initialization, call frames, defect reporting, deterministic Simulation/Actor runtime
-  mo-test/      mo test engine: property input generation, shrinking, fake synthesis, recovery/promise simulation, --mutants, --strength
+  mo-test/      mo test engine: property input generation, shrinking, fake synthesis, recovery/promise simulation, --mutants (--changed), --strength, --receipt, --black-box, mo statechart BFS explorer
   mo-service/   Durable MCP service loop, SQLite snapshot/log store, operator views, immutable export/fetch, live upgrades, hybrid durable-actor + main hosting
-  mo-upgrade/   mo diff (authority/wire/state/behavioral contract checks), offline mo replay, mo rewind & mo query, mo rehearse
-  mo-cli/       Unified `mo` CLI (23 commands including `kit` and `check --recipe`, embedded docs, lib/ & kits/), plus test helper binaries
+  mo-upgrade/   mo diff (6 Trust Receipt alarms, auto-rehearsal, behavioral contract checks), offline mo replay, mo rewind & mo query, mo rehearse
+  mo-cli/       Unified `mo` CLI (25 commands including `statechart`, `bench`, `kit`, and `check --recipe`, embedded docs, lib/ & kits/), plus test helper binaries
   mo-fe/        Thin differential driver (Core execution, format, and check verification against Bison and Lean)
 
 lib/            Standard library written in Mo (embedded into `mo`)

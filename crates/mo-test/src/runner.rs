@@ -59,6 +59,9 @@ pub struct TestConfig {
     pub recording: Option<TestRecording>,
     pub coverage: bool,
     pub lcov: Option<std::path::PathBuf>,
+    pub black_box: bool,
+    pub mutants_changed: bool,
+    pub mutants_base: Option<String>,
 }
 
 impl Default for TestConfig {
@@ -86,6 +89,9 @@ impl Default for TestConfig {
             recording: None,
             coverage: false,
             lcov: None,
+            black_box: false,
+            mutants_changed: false,
+            mutants_base: None,
         }
     }
 }
@@ -225,6 +231,9 @@ fn is_selected(
         }
     }
     if !chosen {
+        return Some(false);
+    }
+    if config.black_box && !program.modules.module(module).is_black_box_test {
         return Some(false);
     }
     if let Some(filter_mod) = &config.module {
@@ -593,10 +602,10 @@ pub(crate) fn build_sim_config(
     active_faults: Option<BTreeSet<usize>>,
 ) -> SimConfig {
     let mut sim = SimConfig::vopr(seed);
-    if config.sim_duplicates {
+    if config.sim_duplicates || (config.sim && config.chaos) {
         sim.duplicate_rate_pct = 25;
     }
-    if config.sim_crashes {
+    if config.sim_crashes || (config.sim && config.chaos) {
         sim.crash_rate_pct = 20;
     }
     sim.active_faults = active_faults;

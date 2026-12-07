@@ -11,7 +11,9 @@ use mo_def::limits::{
 };
 use mo_syntax::SyntaxKind;
 
-use crate::mutants::{Mutant, list_mutants, module_tested, mutant_sources};
+use crate::mutants::{
+    Mutant, collect_changed_lines, list_mutants_filtered, module_tested, mutant_sources,
+};
 use crate::render::{
     GATE_KILL_NAMES, MutantTotals, TestTotals, UNICODE16_METRICS, detect_terminal_encoding,
 };
@@ -602,7 +604,36 @@ pub fn run_gates(
     if !ran || totals.failed != 0 || totals.stopped != 0 {
         return;
     }
-    let mutants = match list_mutants(program, sources) {
+    totals.receipt.mutant_changed_only = config.mutants_changed;
+    let changed_map = if config.mutants_changed {
+        let entry_path = sources
+            .get(program.modules.modules[0].file)
+            .map(|sf| std::path::PathBuf::from(sf.path_lossy().into_owned()));
+        let Some(ep) = entry_path else {
+            test_report_error(
+                diags,
+                "the changed functions could not be resolved",
+                Span::NONE,
+                None,
+            );
+            return;
+        };
+        match collect_changed_lines(&ep, config.mutants_base.as_deref()) {
+            Ok(m) => Some(m),
+            Err(msg) => {
+                test_report_error(
+                    diags,
+                    "the changed functions could not be read from git",
+                    Span::NONE,
+                    Some(&msg),
+                );
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let mutants = match list_mutants_filtered(program, sources, changed_map.as_ref()) {
         Ok(list) => list,
         Err(problem) => {
             test_report_error(
@@ -714,7 +745,47 @@ pub fn list_gates(
     output: &mut dyn Write,
     diags: &mut DiagBag,
 ) {
-    let mutants = match list_mutants(program, sources) {
+    list_gates_filtered(program, sources, false, None, json, output, diags);
+}
+
+pub fn list_gates_filtered(
+    program: &CheckedProgram,
+    sources: &SourceMap,
+    changed_only: bool,
+    base_ref: Option<&str>,
+    json: bool,
+    output: &mut dyn Write,
+    diags: &mut DiagBag,
+) {
+    let changed_map = if changed_only {
+        let entry_path = sources
+            .get(program.modules.modules[0].file)
+            .map(|sf| std::path::PathBuf::from(sf.path_lossy().into_owned()));
+        let Some(ep) = entry_path else {
+            test_report_error(
+                diags,
+                "the changed functions could not be resolved",
+                Span::NONE,
+                None,
+            );
+            return;
+        };
+        match collect_changed_lines(&ep, base_ref) {
+            Ok(m) => Some(m),
+            Err(msg) => {
+                test_report_error(
+                    diags,
+                    "the changed functions could not be read from git",
+                    Span::NONE,
+                    Some(&msg),
+                );
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let mutants = match list_mutants_filtered(program, sources, changed_map.as_ref()) {
         Ok(list) => list,
         Err(problem) => {
             test_report_error(

@@ -6,6 +6,7 @@ use mo_base::{DiagBag, Diagnostic, SourceMap, Span};
 use mo_bytecode::disassemble as disassemble_bytecode;
 use mo_check::{
     LibraryMode, LoadOptions, check_program, default_embedded_library, load_program_bytes,
+    load_program_bytes_with_black_box,
 };
 use mo_codegen::compile_services;
 use mo_core::{check_program_services, print_program};
@@ -87,7 +88,11 @@ fn execute_pipeline(
     }
 
     let load_opts = load_options_for(cli);
-    let Some(modules) = load_program_bytes(sources, entry, &load_opts, diags) else {
+    let Some(modules) = (if cli.command == Command::Test {
+        load_program_bytes_with_black_box(sources, entry, &load_opts, diags)
+    } else {
+        load_program_bytes(sources, entry, &load_opts, diags)
+    }) else {
         return out;
     };
     if diags.has_any() {
@@ -191,7 +196,7 @@ fn execute_pipeline(
                 }
             }
             if cli.mutants {
-                list_gates(&program, sources, cli.json, output, diags);
+                list_gates(cli, &program, sources, cli.json, output, diags);
             }
             return out;
         }
