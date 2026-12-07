@@ -155,6 +155,7 @@ def check_jit_quarantine(crate: pathlib.Path) -> int:
     source = trampoline.read_text(encoding="utf-8")
     assert len(source.splitlines()) <= 45, "JIT trampoline exceeds 45 lines"
     assert len(re.findall(r"\bunsafe\s*\{", source)) == 2, "unexpected trampoline unsafe blocks"
+    assert len(re.findall(r"\bunsafe\b", source)) == 2, "unexpected trampoline unsafe keywords"
     assert re.search(r"#!\[deny\(unsafe_op_in_unsafe_fn, clippy::undocumented_unsafe_blocks\)\]", source)
     for path in crate.rglob("*.rs"):
         if path == trampoline:
@@ -1195,7 +1196,7 @@ def main() -> None:
         check_no_forbidden_linkage(mo_bin)
         print(
             f"Rust safety & linkage audit: {crates_n} crates/{entries_n} entry points "
-            f"(#![forbid(unsafe_code)], [lints] workspace = true); "
+            f"(17 safe crates, one JIT trampoline, VM-only build checked); "
             f"{display_path(mo_bin)} clean (zero libssl/libcrypto/libsqlite3)"
         )
         return

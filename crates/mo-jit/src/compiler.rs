@@ -24,7 +24,13 @@ pub enum JitError {
     #[error("cannot lower verified bytecode: {0}")]
     Lowering(#[from] LoadError),
     #[error("Cranelift failed: {0}")]
-    Module(#[from] ModuleError),
+    Module(#[source] Box<ModuleError>),
+}
+
+impl From<ModuleError> for JitError {
+    fn from(error: ModuleError) -> Self {
+        Self::Module(Box::new(error))
+    }
 }
 
 #[must_use]
@@ -120,6 +126,20 @@ fn reachable_functions(file: &BytecodeFile) -> Result<Vec<bool>, LoadError> {
             pending.push(i);
         }
     }
+    for service in &file.services {
+        let roots = service
+            .tools
+            .iter()
+            .map(|tool| tool.function)
+            .chain(service.timers.iter().map(|timer| timer.function));
+        for root in roots {
+            let root = root as usize;
+            if file.functions.get(root).is_some_and(|f| eligible(f.kind)) && !is_reachable[root] {
+                is_reachable[root] = true;
+                pending.push(root);
+            }
+        }
+    }
     while let Some(i) = pending.pop() {
         let def = &file.functions[i];
         let mut pc = 0;
@@ -189,14 +209,15 @@ fn compile_functions(
         .params
         .extend([pointer, pointer, types::I32, types::I64].map(AbiParam::new));
     signature.returns.push(AbiParam::new(types::I32));
-    let ids: Vec<_> = reachable
-        .iter()
-        .map(|reachable| {
-            reachable
-                .then(|| module.declare_anonymous_function(&signature))
-                .transpose()
-        })
-        .collect::<Result<_, _>>()?;
+    let mut ids = Vec::with_capacity(reachable.len());
+    for &reachable in reachable {
+        let id = if reachable {
+            Some(module.declare_anonymous_function(&signature)?)
+        } else {
+            None
+        };
+        ids.push(id);
+    }
     let mut context = module.make_context();
     let mut code_bytes = 0;
     for (function, id) in ids.iter().enumerate() {
