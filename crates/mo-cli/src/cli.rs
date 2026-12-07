@@ -6,7 +6,8 @@ use mo_def::limits::{
     MO_CLI_ARGUMENT_BYTES, MO_CLI_ARGUMENT_SIZE, MO_CLI_ARGUMENTS, MO_DOOR_PLAN_INPUTS,
     MO_DOOR_PLAN_SEQUENCES, MO_LIMIT_BENCH_MAX_TRIALS, MO_LIMIT_BENCH_MIN_TRIALS,
     MO_LIMIT_CHAOS_RUNS, MO_LIMIT_CHECK_WALL_US, MO_LIMIT_INSTALL_NAME, MO_LIMIT_QUERY_WORK,
-    MO_LIMIT_STATECHART_MAX_DEPTH, MO_LIMIT_STATECHART_MAX_STATES, MO_LIMIT_TEST_JOBS,
+    MO_LIMIT_SCHEDULER_WORKERS_MAX, MO_LIMIT_STATECHART_MAX_DEPTH, MO_LIMIT_STATECHART_MAX_STATES,
+    MO_LIMIT_TEST_JOBS,
 };
 use mo_vm::Limits;
 use thiserror::Error;
@@ -224,6 +225,7 @@ pub struct Cli {
     pub allow_debug: bool,
     pub black_box: bool,
     pub changed: bool,
+    pub schedulers: Option<u32>,
 }
 
 impl Default for Cli {
@@ -325,6 +327,7 @@ impl Default for Cli {
             allow_debug: false,
             black_box: false,
             changed: false,
+            schedulers: None,
         }
     }
 }
@@ -667,6 +670,7 @@ enum FlagId {
     AllowDebug,
     BlackBox,
     Changed,
+    Schedulers,
 }
 
 impl FlagId {
@@ -1240,6 +1244,15 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         commands: cmd_mask(&[Command::Test]),
     },
     FlagSpec {
+        id: FlagId::Schedulers,
+        name: b"--schedulers",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Count,
+        maximum: MO_LIMIT_SCHEDULER_WORKERS_MAX,
+        commands: cmd_mask(&[Command::Run, Command::Serve]),
+    },
+    FlagSpec {
         id: FlagId::Lib,
         name: b"--lib",
         prefix: false,
@@ -1657,6 +1670,7 @@ fn set_flag(
         FlagId::SimDuplicates => out.sim_duplicates = true,
         FlagId::SimCrashes => out.sim_crashes = true,
         FlagId::Jobs => out.jobs = n as u32,
+        FlagId::Schedulers => out.schedulers = Some(n as u32),
         FlagId::Record => out.record = op_bytes(),
         FlagId::ToTest => out.to_test = true,
         FlagId::Mcp => out.mcp = true,
@@ -2681,6 +2695,10 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
         FlagId::Changed => (
             "",
             "scope --mutants to functions modified in git diff (default HEAD)",
+        ),
+        FlagId::Schedulers => (
+            "N",
+            "number of OS scheduler worker threads (default: available cores)",
         ),
     }
 }

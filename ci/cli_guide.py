@@ -29,6 +29,7 @@ flags = {
     "--mutants": ([], {"test"}),
     "--changed": ([], {"test"}),
     "--jobs": (["2"], {"test"}),
+    "--schedulers": (["2"], {"run", "serve"}),
     "--sim": ([], {"test"}),
     "--sim-runs": (["4"], {"test"}),
     "--sim-duplicates": ([], {"test"}),

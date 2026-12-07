@@ -398,7 +398,11 @@ fn run_loaded_main(
         host.set_trace_recorder(rec.clone());
     }
     let mut process = Process::new(image, cli.limits, host);
-    let (outcome, steps) = process.call_main_counted(main_fn, Some(u64::MAX));
+    process.set_scheduler_workers(
+        cli.schedulers
+            .map_or_else(mo_vm::default_scheduler_workers, |n| n as usize),
+    );
+    let (outcome, steps) = process.call_main_counted(main_fn, None);
     let status = match &outcome {
         Outcome::Returned(val) => {
             let status = val.as_int();

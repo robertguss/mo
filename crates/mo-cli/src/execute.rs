@@ -861,6 +861,7 @@ pub fn execute_cli(
                         migration,
                         unconfined: cli.unconfined,
                         limits: cli.limits,
+                        schedulers: cli.schedulers.map(|n| n as usize),
                         executable,
                         build_digest,
                     };

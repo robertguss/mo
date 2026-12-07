@@ -2,6 +2,7 @@
 
 mod coverage;
 mod decode;
+mod fast_exec;
 #[cfg(test)]
 mod fuzz_tests;
 mod number;
@@ -24,7 +25,7 @@ pub use simulation::{
     inspect_actor_state,
 };
 
-use crate::decode::{DecodedFunction, Fusion};
+use crate::decode::DecodedCache;
 use crate::scheduler::{BlockingIoSuspend, ClockSleepRequest, ProcessOpRequest, StepOutcome};
 use mo_bytecode::{
     AnchorExpectation, BytecodeFile, Capability, CaseShape, ConstantValue, FunctionKind,
@@ -152,6 +153,7 @@ pub(crate) struct Frame {
     pub(crate) pc: u32,
     pub(crate) destination: u32,
     pub(crate) resume_pc: u32,
+    pub(crate) resume_ip: u32,
     pub(crate) frame_bytes: usize,
     pub(crate) base: usize,
     pub(crate) reg_count: usize,
@@ -192,6 +194,7 @@ impl VmStack {
                 pc: 0,
                 destination: 0,
                 resume_pc: 0,
+                resume_ip: u32::MAX,
                 frame_bytes: bytes,
                 base: 0,
                 reg_count,
@@ -207,14 +210,28 @@ pub(crate) fn frame_size_bytes(register_count: usize) -> usize {
     (FRAME_HEADER_BYTES + register_count * CELL_AND_STATE_BYTES + 7) & !7
 }
 
+pub fn default_scheduler_workers() -> usize {
+    let max_workers = mo_def::limits::MO_LIMIT_SCHEDULER_WORKERS_MAX as usize;
+    std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .clamp(1, max_workers)
+}
+
 pub struct Image {
-    file: BytecodeFile,
-    decoded: Vec<DecodedFunction>,
+    file: Arc<BytecodeFile>,
+    decoded: Arc<DecodedCache>,
     _image_heap: Heap,
     constants: Vec<Value>,
     globals: Vec<Option<Value>>,
     captureless_closures: HashMap<u32, Value>,
     trace: Option<RefCell<VmTrace>>,
+}
+
+struct MaterializedConstants {
+    image_heap: Heap,
+    captureless_closures: HashMap<u32, Value>,
+    constants: Vec<Value>,
 }
 
 impl Image {
@@ -282,24 +299,17 @@ impl Image {
         self.trace.as_ref().and_then(|c| c.borrow().entered.clone())
     }
 
-    fn init_with_budget(
-        file: BytecodeFile,
+    fn materialize_image_constants(
+        file: &BytecodeFile,
         limits: Limits,
-        mut budget: Option<u64>,
-        trace: Option<VmTrace>,
-    ) -> Result<Self, Box<(BytecodeFile, bool, Defect)>> {
+    ) -> Result<MaterializedConstants, Box<Defect>> {
         let image_heap = Heap::new(limits.heap_size);
-
         let mut captureless_closures = HashMap::new();
         for (idx, layout) in file.types.layouts.iter().enumerate() {
             if layout.kind == LayoutKind::Closure && layout.fields.is_empty() {
-                let closure =
-                    match image_heap.alloc_closure(idx as u32, layout.function, Vec::new()) {
-                        Ok(c) => c,
-                        Err(_) => {
-                            return Err(Box::new((file, false, oom_defect(limits.heap_size))));
-                        }
-                    };
+                let closure = image_heap
+                    .alloc_closure(idx as u32, layout.function, Vec::new())
+                    .map_err(|_| Box::new(oom_defect(limits.heap_size)))?;
                 image_heap.make_immortal(&closure);
                 captureless_closures.insert(layout.function, closure);
             }
@@ -328,34 +338,18 @@ impl Image {
                     TypeKind::Duration => Value::Duration(i64::from_le_bytes(*bytes)),
                     _ => unreachable!("unexpected Immediate64 kind {kind:?}"),
                 },
-                ConstantValue::Decimal128(bytes) => {
-                    match image_heap.decimal(i128::from_le_bytes(*bytes)) {
-                        Ok(value) => value,
-                        Err(_) => {
-                            return Err(Box::new((file, false, oom_defect(limits.heap_size))));
-                        }
-                    }
-                }
-                ConstantValue::Text(str_idx) => {
-                    match image_heap.alloc_text(file.string(*str_idx).to_string()) {
-                        Ok(v) => v,
-                        Err(_) => {
-                            return Err(Box::new((file, false, oom_defect(limits.heap_size))));
-                        }
-                    }
-                }
-                ConstantValue::Bytes(raw) => match image_heap.alloc_bytes(raw.clone()) {
-                    Ok(v) => v,
-                    Err(_) => return Err(Box::new((file, false, oom_defect(limits.heap_size)))),
-                },
-                ConstantValue::BigInt { sign, magnitude } => {
-                    match image_heap.alloc_bigint(*sign, magnitude.clone()) {
-                        Ok(v) => v,
-                        Err(_) => {
-                            return Err(Box::new((file, false, oom_defect(limits.heap_size))));
-                        }
-                    }
-                }
+                ConstantValue::Decimal128(bytes) => image_heap
+                    .decimal(i128::from_le_bytes(*bytes))
+                    .map_err(|_| Box::new(oom_defect(limits.heap_size)))?,
+                ConstantValue::Text(str_idx) => image_heap
+                    .alloc_text(file.string(*str_idx).to_string())
+                    .map_err(|_| Box::new(oom_defect(limits.heap_size)))?,
+                ConstantValue::Bytes(raw) => image_heap
+                    .alloc_bytes(raw.clone())
+                    .map_err(|_| Box::new(oom_defect(limits.heap_size)))?,
+                ConstantValue::BigInt { sign, magnitude } => image_heap
+                    .alloc_bigint(*sign, magnitude.clone())
+                    .map_err(|_| Box::new(oom_defect(limits.heap_size)))?,
                 ConstantValue::Closure(fn_idx) => match captureless_closures.get(fn_idx) {
                     Some(v) => v.clone(),
                     None => {
@@ -367,23 +361,41 @@ impl Image {
                             .types
                             .find_closure_layout(*fn_idx)
                             .expect("closure constant layout");
-                        match image_heap.alloc_closure(layout_idx, *fn_idx, Vec::new()) {
-                            Ok(v) => v,
-                            Err(_) => {
-                                return Err(Box::new((file, false, oom_defect(limits.heap_size))));
-                            }
-                        }
+                        image_heap
+                            .alloc_closure(layout_idx, *fn_idx, Vec::new())
+                            .map_err(|_| Box::new(oom_defect(limits.heap_size)))?
                     }
                 },
             };
             image_heap.make_immortal(&val);
             constants.push(val);
         }
+        Ok(MaterializedConstants {
+            image_heap,
+            captureless_closures,
+            constants,
+        })
+    }
+
+    fn init_with_budget(
+        file: BytecodeFile,
+        limits: Limits,
+        mut budget: Option<u64>,
+        trace: Option<VmTrace>,
+    ) -> Result<Self, Box<(BytecodeFile, bool, Defect)>> {
+        let MaterializedConstants {
+            image_heap,
+            captureless_closures,
+            constants,
+        } = match Self::materialize_image_constants(&file, limits) {
+            Ok(v) => v,
+            Err(d) => return Err(Box::new((file, false, *d))),
+        };
 
         let globals = vec![None; file.globals.len()];
-        let decoded = DecodedFunction::build(&file);
+        let decoded = Arc::new(DecodedCache::new(file.functions.len()));
         let mut image = Self {
-            file,
+            file: Arc::new(file),
             decoded,
             _image_heap: image_heap,
             constants,
@@ -397,12 +409,60 @@ impl Image {
             let outcome = run_init_function(&mut image, limits, fn_idx, &mut budget);
             match outcome {
                 Outcome::Returned(_) => {}
-                Outcome::Failed(d) => return Err(Box::new((image.file, true, d))),
-                Outcome::Stopped(d) => return Err(Box::new((image.file, false, d))),
+                Outcome::Failed(d) => {
+                    let owned_file =
+                        Arc::try_unwrap(image.file).unwrap_or_else(|arc| (*arc).clone());
+                    return Err(Box::new((owned_file, true, d)));
+                }
+                Outcome::Stopped(d) => {
+                    let owned_file =
+                        Arc::try_unwrap(image.file).unwrap_or_else(|arc| (*arc).clone());
+                    return Err(Box::new((owned_file, false, d)));
+                }
             }
         }
 
         Ok(image)
+    }
+
+    pub(crate) fn init_worker(
+        file: Arc<BytecodeFile>,
+        decoded: Arc<DecodedCache>,
+        limits: Limits,
+    ) -> Result<Self, Box<Defect>> {
+        let MaterializedConstants {
+            image_heap,
+            captureless_closures,
+            constants,
+        } = Self::materialize_image_constants(&file, limits)?;
+
+        let globals = vec![None; file.globals.len()];
+        let mut image = Self {
+            file,
+            decoded,
+            _image_heap: image_heap,
+            constants,
+            globals,
+            captureless_closures,
+            trace: None,
+        };
+        let init_fns: Vec<u32> = image.file.init.clone();
+        let mut budget = None;
+        for fn_idx in init_fns {
+            match run_init_function(&mut image, limits, fn_idx, &mut budget) {
+                Outcome::Returned(_) => {}
+                Outcome::Failed(d) | Outcome::Stopped(d) => return Err(Box::new(d)),
+            }
+        }
+        Ok(image)
+    }
+
+    pub(crate) fn shared_file(&self) -> Arc<BytecodeFile> {
+        Arc::clone(&self.file)
+    }
+
+    pub(crate) fn shared_decoded(&self) -> Arc<DecodedCache> {
+        Arc::clone(&self.decoded)
     }
 
     pub fn file(&self) -> &BytecodeFile {
@@ -573,6 +633,7 @@ pub struct Process<'a> {
     sim_config: Option<SimConfig>,
     last_sim_report: Option<SimReport>,
     external_actors: HashMap<u32, Arc<dyn ActorBackend>>,
+    scheduler_workers: usize,
 }
 
 impl<'a> Process<'a> {
@@ -585,7 +646,18 @@ impl<'a> Process<'a> {
             sim_config: None,
             last_sim_report: None,
             external_actors: HashMap::new(),
+            scheduler_workers: 1,
         }
+    }
+
+    pub fn set_scheduler_workers(&mut self, workers: usize) {
+        let max_workers = mo_def::limits::MO_LIMIT_SCHEDULER_WORKERS_MAX as usize;
+        self.scheduler_workers = workers.clamp(1, max_workers);
+    }
+
+    #[must_use]
+    pub fn scheduler_workers(&self) -> usize {
+        self.scheduler_workers
     }
 
     pub fn set_external_actor(&mut self, service_idx: u32, backend: Arc<dyn ActorBackend>) {
@@ -907,6 +979,7 @@ impl<'a> Process<'a> {
             keep_running,
             observer: observer.as_deref_mut(),
             sim_config: self.sim_config.clone(),
+            scheduler_workers: self.scheduler_workers,
         });
         self.last_sim_report = sim_report;
         if let Some(obs) = observer {
@@ -938,7 +1011,7 @@ impl<'a> Process<'a> {
             ControlledOutcome::Stopped(defect) => Outcome::Stopped(defect),
             ControlledOutcome::Cancelled => unreachable!(),
         };
-        (outcome, if work_remaining.is_some() { steps } else { 0 })
+        (outcome, steps)
     }
 
     pub fn call_to_step(
@@ -1274,7 +1347,7 @@ impl Globals<'_> {
 
 pub(crate) struct ExecCtx<'a, 'k, 'f> {
     pub(crate) file: &'a BytecodeFile,
-    pub(crate) decoded: &'a [DecodedFunction],
+    pub(crate) decoded: &'a DecodedCache,
     pub(crate) constants: &'a [Value],
     pub(crate) captureless: &'a HashMap<u32, Value>,
     pub(crate) globals: Globals<'a>,
@@ -1308,7 +1381,7 @@ impl ExecCtx<'_, '_, '_> {
         build_defect_from_stack(self.file, self.stack, reason, limit_name, limit, detail)
     }
 
-    fn stop(
+    pub(crate) fn stop(
         &self,
         reason: impl Into<String>,
         limit_name: Option<&'static str>,
@@ -1332,7 +1405,7 @@ impl ExecCtx<'_, '_, '_> {
         )))
     }
 
-    fn oom(&self) -> StepOutcome {
+    pub(crate) fn oom(&self) -> StepOutcome {
         self.stop(
             "running out of memory",
             Some("--max-heap"),
@@ -1365,7 +1438,7 @@ impl ExecCtx<'_, '_, '_> {
         clippy::expect_used,
         reason = "execution loop maintains at least one active call frame"
     )]
-    fn cur_frame(&self) -> &Frame {
+    pub(crate) fn cur_frame(&self) -> &Frame {
         self.stack.frames.last().expect("active call frame")
     }
 
@@ -1374,7 +1447,7 @@ impl ExecCtx<'_, '_, '_> {
         clippy::expect_used,
         reason = "execution loop maintains at least one active call frame"
     )]
-    fn cur_frame_mut(&mut self) -> &mut Frame {
+    pub(crate) fn cur_frame_mut(&mut self) -> &mut Frame {
         self.stack.frames.last_mut().expect("active call frame")
     }
 
@@ -1383,7 +1456,7 @@ impl ExecCtx<'_, '_, '_> {
         clippy::expect_used,
         reason = "execution loop maintains at least one active call frame"
     )]
-    fn pop_frame(&mut self) -> Frame {
+    pub(crate) fn pop_frame(&mut self) -> Frame {
         self.stack.frames.pop().expect("active call frame")
     }
 
@@ -1474,9 +1547,13 @@ impl ExecCtx<'_, '_, '_> {
             && self.keep_running.is_none()
             && !self.host.has_trace_mode()
         {
-            self.run_loop::<true>()
+            self.run_loop_fast()
         } else {
-            self.run_loop::<false>()
+            loop {
+                if let Some(out) = self.step_one_slow() {
+                    return out;
+                }
+            }
         }
     }
 
@@ -1507,1053 +1584,989 @@ impl ExecCtx<'_, '_, '_> {
         self.write_reg(to as usize, val, borrowed);
     }
 
-    fn run_loop<const FAST: bool>(&mut self) -> StepOutcome {
-        loop {
-            if !FAST
-                && let Some(ref mut keep) = self.keep_running
-                && !keep()
-            {
-                return StepOutcome::Done(ControlledOutcome::Cancelled);
+    pub(crate) fn step_one_slow(&mut self) -> Option<StepOutcome> {
+        if let Some(ref mut keep) = self.keep_running
+            && !keep()
+        {
+            return Some(StepOutcome::Done(ControlledOutcome::Cancelled));
+        }
+        if self.pause_at_step == Some(self.steps_done) {
+            let snap = self.capture_snapshot(self.steps_done, false, None);
+            self.inspected = self.capture_inspect();
+            self.captured = Some(snap);
+            return Some(StepOutcome::Done(ControlledOutcome::Cancelled));
+        }
+        if let Some(ref mut rem) = self.work_remaining {
+            if *rem == 0 {
+                return Some(StepOutcome::Done(ControlledOutcome::Cancelled));
             }
-            if !FAST && self.pause_at_step == Some(self.steps_done) {
-                let snap = self.capture_snapshot(self.steps_done, false, None);
-                self.inspected = self.capture_inspect();
-                self.captured = Some(snap);
-                return StepOutcome::Done(ControlledOutcome::Cancelled);
-            }
-            if let Some(ref mut rem) = self.work_remaining {
-                if *rem == 0 {
-                    return StepOutcome::Done(ControlledOutcome::Cancelled);
+            *rem -= 1;
+        }
+        if let Some(ref mut red) = self.reductions_left {
+            if *red == 0 {
+                if let Some(ref mut rem) = self.work_remaining {
+                    *rem += 1;
                 }
-                *rem -= 1;
+                return Some(StepOutcome::Yielded);
             }
-            if let Some(ref mut red) = self.reductions_left {
-                if *red == 0 {
-                    if let Some(ref mut rem) = self.work_remaining {
-                        *rem += 1;
-                    }
-                    return StepOutcome::Yielded;
+            *red -= 1;
+        }
+        self.steps_done += 1;
+        if let Some(cell) = self.trace {
+            let exceeded = {
+                let mut tr = cell.borrow_mut();
+                let prev = tr.steps;
+                tr.steps = tr.steps.saturating_add(1);
+                if prev < tr.limit
+                    && let Some(coverage) = &tr.coverage
+                {
+                    let frame = self.cur_frame();
+                    coverage.instruction(frame.function, frame.pc);
                 }
-                *red -= 1;
-            }
-            self.steps_done += 1;
-            if !FAST && let Some(cell) = self.trace {
-                let exceeded = {
-                    let mut tr = cell.borrow_mut();
-                    let prev = tr.steps;
-                    tr.steps = tr.steps.saturating_add(1);
-                    if prev < tr.limit
-                        && let Some(coverage) = &tr.coverage
-                    {
-                        let frame = self.cur_frame();
-                        coverage.instruction(frame.function, frame.pc);
-                    }
-                    prev >= tr.limit
-                };
-                if exceeded {
-                    return self.stop("internal error: step limit reached", None, 0, None);
-                }
-            }
-            let (fn_idx, pc, base) = {
-                let f = self.cur_frame();
-                (f.function, f.pc, f.base)
+                prev >= tr.limit
             };
-            let fn_def = &self.file.functions[fn_idx as usize];
-            let code = &fn_def.code;
-            let program = &self.decoded[fn_idx as usize];
-            let decoded = program.instruction(pc);
-            let op = decoded.op;
-            let var_count = decoded.variable;
-            let fixed = decoded.fixed;
-            let a = if let Some(inline) = &decoded.inline {
-                &inline[..fixed]
-            } else {
-                &code[pc as usize + 1..]
-            };
-            let next_pc = decoded.next_pc;
-
-            if FAST
-                && let Some(fusion) = decoded.fusion
-                && self.work_remaining.is_none_or(|remaining| remaining != 0)
-                && self.reductions_left.is_none_or(|remaining| remaining != 0)
-            {
-                let following = program.instruction(next_pc);
-                let operands = following
-                    .inline
-                    .as_ref()
-                    .map_or(&code[next_pc as usize + 1..], |words| {
-                        &words[..following.fixed]
-                    });
-                let next = match fusion {
-                    Fusion::CompareBranch => {
-                        let lhs = self.stack.regs[base + a[1] as usize].as_int();
-                        let rhs = self.stack.regs[base + a[2] as usize].as_int();
-                        let flag = match op {
-                            Opcode::LtInt => lhs < rhs,
-                            Opcode::LeInt => lhs <= rhs,
-                            Opcode::EqInt => lhs == rhs,
-                            _ => unreachable!("decoded integer comparison"),
-                        };
-                        self.stack.regs[base + a[0] as usize] = Value::Bool(flag);
-                        self.stack.states[base + a[0] as usize] = RegState::Value;
-                        if flag { operands[1] } else { operands[2] }
-                    }
-                    Fusion::AddConst => {
-                        let lhs = self.stack.regs[base + a[1] as usize].as_int();
-                        let rhs = self.stack.regs[base + a[2] as usize].as_int();
-                        let Some(sum) = lhs.checked_add(rhs) else {
-                            return self.stop("overflow: Int", None, 0, None);
-                        };
-                        self.stack.regs[base + a[0] as usize] = Value::Int(sum);
-                        self.stack.states[base + a[0] as usize] = RegState::Value;
-                        self.stack.regs[base + operands[0] as usize] =
-                            self.constants[operands[1] as usize].clone();
-                        self.stack.states[base + operands[0] as usize] = RegState::Value;
-                        following.next_pc
-                    }
-                    Fusion::MovePair => {
-                        self.move_register(base, a[0], a[1]);
-                        self.move_register(base, operands[0], operands[1]);
-                        following.next_pc
-                    }
-                };
-                if let Some(remaining) = &mut self.work_remaining {
-                    *remaining -= 1;
-                }
-                if let Some(remaining) = &mut self.reductions_left {
-                    *remaining -= 1;
-                }
-                self.steps_done += 1;
-                self.cur_frame_mut().pc = next;
-                continue;
+            if exceeded {
+                return Some(self.stop("internal error: step limit reached", None, 0, None));
             }
+        }
+        let (fn_idx, pc, base) = {
+            let f = self.cur_frame();
+            (f.function, f.pc, f.base)
+        };
+        let fn_def = &self.file.functions[fn_idx as usize];
+        let code = &fn_def.code;
+        let program = self.decoded.get(self.file, fn_idx as usize);
+        let decoded = program.instruction(pc);
+        let op = decoded.op;
+        let var_count = decoded.variable;
+        let fixed = decoded.fixed;
+        let a = if let Some(inline) = &decoded.inline {
+            &inline[..fixed]
+        } else {
+            &code[pc as usize + 1..]
+        };
+        let next_pc = decoded.next_pc;
 
-            match op {
-                Opcode::AddInt => {
-                    let x = self.read_reg(a[1] as usize).as_int();
-                    let y = self.read_reg(a[2] as usize).as_int();
-                    let Some(v) = x.checked_add(y) else {
-                        return self.stop("overflow: Int", None, 0, None);
-                    };
-                    self.write_value_reg(a[0] as usize, Value::Int(v));
+        match op {
+            Opcode::AddInt => {
+                let x = self.read_reg(a[1] as usize).as_int();
+                let y = self.read_reg(a[2] as usize).as_int();
+                let Some(v) = x.checked_add(y) else {
+                    return Some(self.stop("overflow: Int", None, 0, None));
+                };
+                self.write_value_reg(a[0] as usize, Value::Int(v));
+            }
+            Opcode::SubInt => {
+                let x = self.read_reg(a[1] as usize).as_int();
+                let y = self.read_reg(a[2] as usize).as_int();
+                let Some(v) = x.checked_sub(y) else {
+                    return Some(self.stop("overflow: Int", None, 0, None));
+                };
+                self.write_value_reg(a[0] as usize, Value::Int(v));
+            }
+            Opcode::MulInt => {
+                let x = self.read_reg(a[1] as usize).as_int();
+                let y = self.read_reg(a[2] as usize).as_int();
+                let Some(v) = x.checked_mul(y) else {
+                    return Some(self.stop("overflow: Int", None, 0, None));
+                };
+                self.write_value_reg(a[0] as usize, Value::Int(v));
+            }
+            Opcode::DivInt => {
+                let x = self.read_reg(a[1] as usize).as_int();
+                let y = self.read_reg(a[2] as usize).as_int();
+                if y == 0 {
+                    return Some(self.stop("dividing by zero", None, 0, None));
                 }
-                Opcode::SubInt => {
-                    let x = self.read_reg(a[1] as usize).as_int();
-                    let y = self.read_reg(a[2] as usize).as_int();
-                    let Some(v) = x.checked_sub(y) else {
-                        return self.stop("overflow: Int", None, 0, None);
-                    };
-                    self.write_value_reg(a[0] as usize, Value::Int(v));
+                let Some(v) = x.checked_div(y) else {
+                    return Some(self.stop("overflow: Int", None, 0, None));
+                };
+                self.write_value_reg(a[0] as usize, Value::Int(v));
+            }
+            Opcode::RemInt => {
+                let x = self.read_reg(a[1] as usize).as_int();
+                let y = self.read_reg(a[2] as usize).as_int();
+                if y == 0 {
+                    return Some(self.stop("dividing by zero", None, 0, None));
                 }
-                Opcode::MulInt => {
-                    let x = self.read_reg(a[1] as usize).as_int();
-                    let y = self.read_reg(a[2] as usize).as_int();
-                    let Some(v) = x.checked_mul(y) else {
-                        return self.stop("overflow: Int", None, 0, None);
-                    };
-                    self.write_value_reg(a[0] as usize, Value::Int(v));
-                }
-                Opcode::DivInt => {
-                    let x = self.read_reg(a[1] as usize).as_int();
-                    let y = self.read_reg(a[2] as usize).as_int();
-                    if y == 0 {
-                        return self.stop("dividing by zero", None, 0, None);
+                let v = if x == i64::MIN && y == -1 { 0 } else { x % y };
+                self.write_value_reg(a[0] as usize, Value::Int(v));
+            }
+            Opcode::NegInt => {
+                let x = self.read_reg(a[1] as usize).as_int();
+                let Some(v) = x.checked_neg() else {
+                    return Some(self.stop("overflow: Int", None, 0, None));
+                };
+                self.write_value_reg(a[0] as usize, Value::Int(v));
+            }
+            Opcode::EqInt => {
+                let x = self.read_reg(a[1] as usize).as_int();
+                let y = self.read_reg(a[2] as usize).as_int();
+                self.write_value_reg(a[0] as usize, Value::Bool(x == y));
+            }
+            Opcode::LtInt => {
+                let x = self.read_reg(a[1] as usize).as_int();
+                let y = self.read_reg(a[2] as usize).as_int();
+                self.write_value_reg(a[0] as usize, Value::Bool(x < y));
+            }
+            Opcode::LeInt => {
+                let x = self.read_reg(a[1] as usize).as_int();
+                let y = self.read_reg(a[2] as usize).as_int();
+                self.write_value_reg(a[0] as usize, Value::Bool(x <= y));
+            }
+            Opcode::Not => {
+                let x = self.read_reg(a[1] as usize).as_bool();
+                self.write_value_reg(a[0] as usize, Value::Bool(!x));
+            }
+            Opcode::EqBool => {
+                let x = self.read_reg(a[1] as usize).as_bool();
+                let y = self.read_reg(a[2] as usize).as_bool();
+                self.write_value_reg(a[0] as usize, Value::Bool(x == y));
+            }
+            Opcode::LtBool => {
+                let x = self.read_reg(a[1] as usize).as_bool();
+                let y = self.read_reg(a[2] as usize).as_bool();
+                self.write_value_reg(a[0] as usize, Value::Bool(!x & y));
+            }
+            Opcode::LeBool => {
+                let x = self.read_reg(a[1] as usize).as_bool();
+                let y = self.read_reg(a[2] as usize).as_bool();
+                self.write_value_reg(a[0] as usize, Value::Bool(x <= y));
+            }
+            Opcode::EqByte => {
+                let x = self.read_reg(a[1] as usize).as_byte();
+                let y = self.read_reg(a[2] as usize).as_byte();
+                self.write_value_reg(a[0] as usize, Value::Bool(x == y));
+            }
+            Opcode::LtByte => {
+                let x = self.read_reg(a[1] as usize).as_byte();
+                let y = self.read_reg(a[2] as usize).as_byte();
+                self.write_value_reg(a[0] as usize, Value::Bool(x < y));
+            }
+            Opcode::LeByte => {
+                let x = self.read_reg(a[1] as usize).as_byte();
+                let y = self.read_reg(a[2] as usize).as_byte();
+                self.write_value_reg(a[0] as usize, Value::Bool(x <= y));
+            }
+            Opcode::EqChoice => {
+                let x = self.read_reg(a[1] as usize).as_tag();
+                let y = self.read_reg(a[2] as usize).as_tag();
+                self.write_value_reg(a[0] as usize, Value::Bool(x == y));
+            }
+            Opcode::LtChoice => {
+                let x = self.read_reg(a[1] as usize).as_tag();
+                let y = self.read_reg(a[2] as usize).as_tag();
+                self.write_value_reg(a[0] as usize, Value::Bool(x < y));
+            }
+            Opcode::LeChoice => {
+                let x = self.read_reg(a[1] as usize).as_tag();
+                let y = self.read_reg(a[2] as usize).as_tag();
+                self.write_value_reg(a[0] as usize, Value::Bool(x <= y));
+            }
+            Opcode::AddFloat => {
+                let x = self.read_reg(a[1] as usize).as_float();
+                let y = self.read_reg(a[2] as usize).as_float();
+                self.write_value_reg(a[0] as usize, Value::Float(x + y));
+            }
+            Opcode::SubFloat => {
+                let x = self.read_reg(a[1] as usize).as_float();
+                let y = self.read_reg(a[2] as usize).as_float();
+                self.write_value_reg(a[0] as usize, Value::Float(x - y));
+            }
+            Opcode::MulFloat => {
+                let x = self.read_reg(a[1] as usize).as_float();
+                let y = self.read_reg(a[2] as usize).as_float();
+                self.write_value_reg(a[0] as usize, Value::Float(x * y));
+            }
+            Opcode::DivFloat => {
+                let x = self.read_reg(a[1] as usize).as_float();
+                let y = self.read_reg(a[2] as usize).as_float();
+                self.write_value_reg(a[0] as usize, Value::Float(x / y));
+            }
+            Opcode::NegFloat => {
+                let x = self.read_reg(a[1] as usize).as_float();
+                self.write_value_reg(a[0] as usize, Value::Float(-x));
+            }
+            Opcode::EqFloat => {
+                let x = self.read_reg(a[1] as usize).as_float();
+                let y = self.read_reg(a[2] as usize).as_float();
+                self.write_value_reg(a[0] as usize, Value::Bool(x == y));
+            }
+            Opcode::LtFloat => {
+                let x = self.read_reg(a[1] as usize).as_float();
+                let y = self.read_reg(a[2] as usize).as_float();
+                self.write_value_reg(a[0] as usize, Value::Bool(x < y));
+            }
+            Opcode::LeFloat => {
+                let x = self.read_reg(a[1] as usize).as_float();
+                let y = self.read_reg(a[2] as usize).as_float();
+                self.write_value_reg(a[0] as usize, Value::Bool(x <= y));
+            }
+            Opcode::AddDecimal
+            | Opcode::SubDecimal
+            | Opcode::MulDecimal
+            | Opcode::DivDecimal
+            | Opcode::RemDecimal
+            | Opcode::NegDecimal
+            | Opcode::RemFloat
+            | Opcode::NegDuration
+            | Opcode::AddDuration
+            | Opcode::SubDuration
+            | Opcode::ScaleDuration
+            | Opcode::AddTime
+            | Opcode::SubTime
+            | Opcode::DiffTime
+            | Opcode::EqDecimal
+            | Opcode::EqChar
+            | Opcode::EqTime
+            | Opcode::EqDuration
+            | Opcode::LtDecimal
+            | Opcode::LtChar
+            | Opcode::LtTime
+            | Opcode::LtDuration
+            | Opcode::LeDecimal
+            | Opcode::LeChar
+            | Opcode::LeTime
+            | Opcode::LeDuration
+            | Opcode::CmpFloat
+            | Opcode::MakeRange
+            | Opcode::RangeStart
+            | Opcode::RangeEnd => {
+                let r1 = a[1] as usize;
+                let r2 = (fixed == 3).then(|| a[2] as usize);
+                let res = {
+                    let left = self.read_reg(r1);
+                    let right = r2.map(|idx| self.read_reg(idx));
+                    number::eval_number(self.heap, op, left, right)
+                };
+                match res {
+                    Ok(val) => self.write_value_reg(a[0] as usize, val),
+                    Err(number::NumberError::Invalid(reason)) => {
+                        return Some(self.stop(reason, None, 0, None));
                     }
-                    let Some(v) = x.checked_div(y) else {
-                        return self.stop("overflow: Int", None, 0, None);
+                    Err(number::NumberError::OutOfMemory) => return Some(self.oom()),
+                }
+            }
+            Opcode::Move => self.move_register(base, a[0], a[1]),
+            Opcode::Clear => {
+                let idx = base + a[0] as usize;
+                self.stack.regs[idx] = Value::Unit;
+                self.stack.states[idx] = RegState::Undefined;
+            }
+            Opcode::Dup => {
+                let val = self.read_reg(a[1] as usize).clone();
+                self.write_reg(a[0] as usize, val, false);
+            }
+            Opcode::Drop => {
+                let val = self.consume_reg(a[0] as usize);
+                drop(val);
+            }
+            Opcode::Const => {
+                let val = self.constants[a[1] as usize].clone();
+                self.write_reg(a[0] as usize, val, true);
+            }
+            Opcode::Global => {
+                let g = a[1] as usize;
+                let Some(val) = self.globals.get(g).cloned() else {
+                    return Some(self.stop("internal error: unset global", None, 0, None));
+                };
+                self.write_reg(a[0] as usize, val, true);
+            }
+            Opcode::SetGlobal => {
+                let val = self.consume_reg(a[1] as usize);
+                self.heap.make_immortal(&val);
+                self.globals.set(a[0] as usize, val);
+            }
+            Opcode::Jump => {
+                self.cur_frame_mut().pc = a[0];
+                return None;
+            }
+            Opcode::Branch => {
+                let cond = self.read_reg(a[0] as usize).as_bool();
+                if let Some(trace) = self.trace
+                    && let Some(coverage) = &trace.borrow().coverage
+                {
+                    coverage.branch(fn_idx, pc, usize::from(!cond), 2);
+                }
+                self.cur_frame_mut().pc = if cond { a[1] } else { a[2] };
+                return None;
+            }
+            Opcode::Switch => {
+                let tag = self.read_reg(a[0] as usize).as_tag() as usize;
+                if let Some(trace) = self.trace
+                    && let Some(coverage) = &trace.borrow().coverage
+                {
+                    coverage.branch(fn_idx, pc, tag, var_count);
+                }
+                self.cur_frame_mut().pc = a[1 + tag];
+                return None;
+            }
+            Opcode::Call | Opcode::CallClosure | Opcode::TailCall | Opcode::TailCallClosure => {
+                let tail = matches!(op, Opcode::TailCall | Opcode::TailCallClosure);
+                let is_closure = matches!(op, Opcode::CallClosure | Opcode::TailCallClosure);
+                let target_word = a[usize::from(!tail)];
+                let callee_idx = if is_closure {
+                    let closure_val = self.read_reg(target_word as usize);
+                    let HeapObj::Closure { function, .. } = closure_val.as_heap_ref().obj() else {
+                        unreachable!("CALL_CLOSURE on non-closure");
                     };
-                    self.write_value_reg(a[0] as usize, Value::Int(v));
-                }
-                Opcode::RemInt => {
-                    let x = self.read_reg(a[1] as usize).as_int();
-                    let y = self.read_reg(a[2] as usize).as_int();
-                    if y == 0 {
-                        return self.stop("dividing by zero", None, 0, None);
-                    }
-                    let v = if x == i64::MIN && y == -1 { 0 } else { x % y };
-                    self.write_value_reg(a[0] as usize, Value::Int(v));
-                }
-                Opcode::NegInt => {
-                    let x = self.read_reg(a[1] as usize).as_int();
-                    let Some(v) = x.checked_neg() else {
-                        return self.stop("overflow: Int", None, 0, None);
-                    };
-                    self.write_value_reg(a[0] as usize, Value::Int(v));
-                }
-                Opcode::EqInt => {
-                    let x = self.read_reg(a[1] as usize).as_int();
-                    let y = self.read_reg(a[2] as usize).as_int();
-                    self.write_value_reg(a[0] as usize, Value::Bool(x == y));
-                }
-                Opcode::LtInt => {
-                    let x = self.read_reg(a[1] as usize).as_int();
-                    let y = self.read_reg(a[2] as usize).as_int();
-                    self.write_value_reg(a[0] as usize, Value::Bool(x < y));
-                }
-                Opcode::LeInt => {
-                    let x = self.read_reg(a[1] as usize).as_int();
-                    let y = self.read_reg(a[2] as usize).as_int();
-                    self.write_value_reg(a[0] as usize, Value::Bool(x <= y));
-                }
-                Opcode::Not => {
-                    let x = self.read_reg(a[1] as usize).as_bool();
-                    self.write_value_reg(a[0] as usize, Value::Bool(!x));
-                }
-                Opcode::EqBool => {
-                    let x = self.read_reg(a[1] as usize).as_bool();
-                    let y = self.read_reg(a[2] as usize).as_bool();
-                    self.write_value_reg(a[0] as usize, Value::Bool(x == y));
-                }
-                Opcode::LtBool => {
-                    let x = self.read_reg(a[1] as usize).as_bool();
-                    let y = self.read_reg(a[2] as usize).as_bool();
-                    self.write_value_reg(a[0] as usize, Value::Bool(!x & y));
-                }
-                Opcode::LeBool => {
-                    let x = self.read_reg(a[1] as usize).as_bool();
-                    let y = self.read_reg(a[2] as usize).as_bool();
-                    self.write_value_reg(a[0] as usize, Value::Bool(x <= y));
-                }
-                Opcode::EqByte => {
-                    let x = self.read_reg(a[1] as usize).as_byte();
-                    let y = self.read_reg(a[2] as usize).as_byte();
-                    self.write_value_reg(a[0] as usize, Value::Bool(x == y));
-                }
-                Opcode::LtByte => {
-                    let x = self.read_reg(a[1] as usize).as_byte();
-                    let y = self.read_reg(a[2] as usize).as_byte();
-                    self.write_value_reg(a[0] as usize, Value::Bool(x < y));
-                }
-                Opcode::LeByte => {
-                    let x = self.read_reg(a[1] as usize).as_byte();
-                    let y = self.read_reg(a[2] as usize).as_byte();
-                    self.write_value_reg(a[0] as usize, Value::Bool(x <= y));
-                }
-                Opcode::EqChoice => {
-                    let x = self.read_reg(a[1] as usize).as_tag();
-                    let y = self.read_reg(a[2] as usize).as_tag();
-                    self.write_value_reg(a[0] as usize, Value::Bool(x == y));
-                }
-                Opcode::LtChoice => {
-                    let x = self.read_reg(a[1] as usize).as_tag();
-                    let y = self.read_reg(a[2] as usize).as_tag();
-                    self.write_value_reg(a[0] as usize, Value::Bool(x < y));
-                }
-                Opcode::LeChoice => {
-                    let x = self.read_reg(a[1] as usize).as_tag();
-                    let y = self.read_reg(a[2] as usize).as_tag();
-                    self.write_value_reg(a[0] as usize, Value::Bool(x <= y));
-                }
-                Opcode::AddFloat => {
-                    let x = self.read_reg(a[1] as usize).as_float();
-                    let y = self.read_reg(a[2] as usize).as_float();
-                    self.write_value_reg(a[0] as usize, Value::Float(x + y));
-                }
-                Opcode::SubFloat => {
-                    let x = self.read_reg(a[1] as usize).as_float();
-                    let y = self.read_reg(a[2] as usize).as_float();
-                    self.write_value_reg(a[0] as usize, Value::Float(x - y));
-                }
-                Opcode::MulFloat => {
-                    let x = self.read_reg(a[1] as usize).as_float();
-                    let y = self.read_reg(a[2] as usize).as_float();
-                    self.write_value_reg(a[0] as usize, Value::Float(x * y));
-                }
-                Opcode::DivFloat => {
-                    let x = self.read_reg(a[1] as usize).as_float();
-                    let y = self.read_reg(a[2] as usize).as_float();
-                    self.write_value_reg(a[0] as usize, Value::Float(x / y));
-                }
-                Opcode::NegFloat => {
-                    let x = self.read_reg(a[1] as usize).as_float();
-                    self.write_value_reg(a[0] as usize, Value::Float(-x));
-                }
-                Opcode::EqFloat => {
-                    let x = self.read_reg(a[1] as usize).as_float();
-                    let y = self.read_reg(a[2] as usize).as_float();
-                    self.write_value_reg(a[0] as usize, Value::Bool(x == y));
-                }
-                Opcode::LtFloat => {
-                    let x = self.read_reg(a[1] as usize).as_float();
-                    let y = self.read_reg(a[2] as usize).as_float();
-                    self.write_value_reg(a[0] as usize, Value::Bool(x < y));
-                }
-                Opcode::LeFloat => {
-                    let x = self.read_reg(a[1] as usize).as_float();
-                    let y = self.read_reg(a[2] as usize).as_float();
-                    self.write_value_reg(a[0] as usize, Value::Bool(x <= y));
-                }
-                Opcode::AddDecimal
-                | Opcode::SubDecimal
-                | Opcode::MulDecimal
-                | Opcode::DivDecimal
-                | Opcode::RemDecimal
-                | Opcode::NegDecimal
-                | Opcode::RemFloat
-                | Opcode::NegDuration
-                | Opcode::AddDuration
-                | Opcode::SubDuration
-                | Opcode::ScaleDuration
-                | Opcode::AddTime
-                | Opcode::SubTime
-                | Opcode::DiffTime
-                | Opcode::EqDecimal
-                | Opcode::EqChar
-                | Opcode::EqTime
-                | Opcode::EqDuration
-                | Opcode::LtDecimal
-                | Opcode::LtChar
-                | Opcode::LtTime
-                | Opcode::LtDuration
-                | Opcode::LeDecimal
-                | Opcode::LeChar
-                | Opcode::LeTime
-                | Opcode::LeDuration
-                | Opcode::CmpFloat
-                | Opcode::MakeRange
-                | Opcode::RangeStart
-                | Opcode::RangeEnd => {
-                    let r1 = a[1] as usize;
-                    let r2 = (fixed == 3).then(|| a[2] as usize);
-                    let res = {
-                        let left = self.read_reg(r1);
-                        let right = r2.map(|idx| self.read_reg(idx));
-                        number::eval_number(self.heap, op, left, right)
-                    };
-                    match res {
-                        Ok(val) => self.write_value_reg(a[0] as usize, val),
-                        Err(number::NumberError::Invalid(reason)) => {
-                            return self.stop(reason, None, 0, None);
-                        }
-                        Err(number::NumberError::OutOfMemory) => return self.oom(),
-                    }
-                }
-                Opcode::Move => self.move_register(base, a[0], a[1]),
-                Opcode::Clear => {
-                    let idx = base + a[0] as usize;
-                    self.stack.regs[idx] = Value::Unit;
-                    self.stack.states[idx] = RegState::Undefined;
-                }
-                Opcode::Dup => {
-                    let val = self.read_reg(a[1] as usize).clone();
-                    self.write_reg(a[0] as usize, val, false);
-                }
-                Opcode::Drop => {
-                    let val = self.consume_reg(a[0] as usize);
-                    drop(val);
-                }
-                Opcode::Const => {
-                    let val = self.constants[a[1] as usize].clone();
-                    self.write_reg(a[0] as usize, val, true);
-                }
-                Opcode::Global => {
-                    let g = a[1] as usize;
-                    let Some(val) = self.globals.get(g).cloned() else {
-                        return self.stop("internal error: unset global", None, 0, None);
-                    };
-                    self.write_reg(a[0] as usize, val, true);
-                }
-                Opcode::SetGlobal => {
-                    let val = self.consume_reg(a[1] as usize);
-                    self.heap.make_immortal(&val);
-                    self.globals.set(a[0] as usize, val);
-                }
-                Opcode::Jump => {
-                    self.cur_frame_mut().pc = a[0];
-                    continue;
-                }
-                Opcode::Branch => {
-                    let cond = self.read_reg(a[0] as usize).as_bool();
-                    if !FAST
-                        && let Some(trace) = self.trace
-                        && let Some(coverage) = &trace.borrow().coverage
-                    {
-                        coverage.branch(fn_idx, pc, usize::from(!cond), 2);
-                    }
-                    self.cur_frame_mut().pc = if cond { a[1] } else { a[2] };
-                    continue;
-                }
-                Opcode::Switch => {
-                    let tag = self.read_reg(a[0] as usize).as_tag() as usize;
-                    if !FAST
-                        && let Some(trace) = self.trace
-                        && let Some(coverage) = &trace.borrow().coverage
-                    {
-                        coverage.branch(fn_idx, pc, tag, var_count);
-                    }
-                    self.cur_frame_mut().pc = a[1 + tag];
-                    continue;
-                }
-                Opcode::Call | Opcode::CallClosure | Opcode::TailCall | Opcode::TailCallClosure => {
-                    let tail = matches!(op, Opcode::TailCall | Opcode::TailCallClosure);
-                    let is_closure = matches!(op, Opcode::CallClosure | Opcode::TailCallClosure);
-                    let target_word = a[usize::from(!tail)];
-                    let callee_idx = if is_closure {
-                        let closure_val = self.read_reg(target_word as usize);
-                        let HeapObj::Closure { function, .. } = closure_val.as_heap_ref().obj()
-                        else {
-                            unreachable!("CALL_CLOSURE on non-closure");
-                        };
-                        *function
-                    } else {
-                        target_word
-                    };
-                    let callee = &self.file.functions[callee_idx as usize];
-                    let callee_regs = callee.register_types.len();
-                    let new_frame_bytes = frame_size_bytes(callee_regs);
+                    *function
+                } else {
+                    target_word
+                };
+                let callee = &self.file.functions[callee_idx as usize];
+                let callee_regs = callee.register_types.len();
+                let new_frame_bytes = frame_size_bytes(callee_regs);
 
-                    let depth = self.stack.frames.len();
-                    let new_depth = if tail { depth } else { depth + 1 };
-                    if (new_depth as u32) > self.limits.call_depth {
-                        return self.stop(
-                            "out of stack",
-                            Some("--max-depth"),
-                            self.limits.call_depth as usize,
-                            None,
-                        );
-                    }
-                    let base_stack = if tail {
-                        *self.stack_bytes - self.cur_frame().frame_bytes
-                    } else {
-                        *self.stack_bytes
-                    };
-                    if base_stack.saturating_add(new_frame_bytes) > self.limits.stack_size {
-                        return self.stop(
-                            "out of stack",
-                            Some("--max-stack"),
-                            self.limits.stack_size,
-                            None,
-                        );
-                    }
+                let depth = self.stack.frames.len();
+                let new_depth = if tail { depth } else { depth + 1 };
+                if (new_depth as u32) > self.limits.call_depth {
+                    return Some(self.stop(
+                        "out of stack",
+                        Some("--max-depth"),
+                        self.limits.call_depth as usize,
+                        None,
+                    ));
+                }
+                let base_stack = if tail {
+                    *self.stack_bytes - self.cur_frame().frame_bytes
+                } else {
+                    *self.stack_bytes
+                };
+                if base_stack.saturating_add(new_frame_bytes) > self.limits.stack_size {
+                    return Some(self.stop(
+                        "out of stack",
+                        Some("--max-stack"),
+                        self.limits.stack_size,
+                        None,
+                    ));
+                }
 
-                    let arg_regs =
-                        &a[if tail { 1 } else { 2 }..if tail { 1 } else { 2 } + var_count];
-                    self.stack.scratch_args.clear();
-                    for &reg in arg_regs {
-                        let v = self.stack.regs[base + reg as usize].clone();
-                        self.stack.scratch_args.push(v);
-                    }
-                    if let Some(ref mut obs) = self.observer
-                        && callee_idx == obs.target
-                        && obs.pending.len() < VM_OBSERVED_PENDING
-                        && obs.calls.len() + obs.pending.len() < VM_OBSERVED_CALLS
-                    {
-                        let return_depth = if tail { depth - 1 } else { depth };
-                        obs.pending
-                            .push((return_depth, self.stack.scratch_args.clone()));
-                    }
-                    let env_val = if is_closure {
-                        Some(self.stack.regs[base + target_word as usize].clone())
-                    } else {
-                        None
-                    };
-                    for (&reg, param) in arg_regs.iter().zip(&callee.parameters) {
-                        if param.ownership == ParamOwnership::Owned {
-                            let r = reg as usize;
-                            if self.file.types.is_reference(fn_def.register_types[r]) {
-                                let idx = base + r;
-                                self.stack.states[idx] = RegState::Moved;
-                                self.stack.regs[idx] = Value::Unit;
-                            }
-                        }
-                    }
-                    if is_closure {
-                        let r = target_word as usize;
+                let arg_regs = &a[if tail { 1 } else { 2 }..if tail { 1 } else { 2 } + var_count];
+                self.stack.scratch_args.clear();
+                for &reg in arg_regs {
+                    let v = self.stack.regs[base + reg as usize].clone();
+                    self.stack.scratch_args.push(v);
+                }
+                if let Some(ref mut obs) = self.observer
+                    && callee_idx == obs.target
+                    && obs.pending.len() < VM_OBSERVED_PENDING
+                    && obs.calls.len() + obs.pending.len() < VM_OBSERVED_CALLS
+                {
+                    let return_depth = if tail { depth - 1 } else { depth };
+                    obs.pending
+                        .push((return_depth, self.stack.scratch_args.clone()));
+                }
+                let env_val = if is_closure {
+                    Some(self.stack.regs[base + target_word as usize].clone())
+                } else {
+                    None
+                };
+                for (&reg, param) in arg_regs.iter().zip(&callee.parameters) {
+                    if param.ownership == ParamOwnership::Owned {
+                        let r = reg as usize;
                         if self.file.types.is_reference(fn_def.register_types[r]) {
                             let idx = base + r;
                             self.stack.states[idx] = RegState::Moved;
                             self.stack.regs[idx] = Value::Unit;
                         }
                     }
-
-                    if let Some(cell) = self.trace {
-                        let mut tr = cell.borrow_mut();
-                        if let Some(ref mut entered) = tr.entered
-                            && let Some(slot) = entered.get_mut(callee_idx as usize)
-                        {
-                            *slot = true;
-                        }
+                }
+                if is_closure {
+                    let r = target_word as usize;
+                    if self.file.types.is_reference(fn_def.register_types[r]) {
+                        let idx = base + r;
+                        self.stack.states[idx] = RegState::Moved;
+                        self.stack.regs[idx] = Value::Unit;
                     }
+                }
 
-                    let new_base = if tail {
-                        let top = self.cur_frame();
-                        top.base
-                    } else {
-                        self.stack.regs.len()
-                    };
-                    if tail {
-                        for slot in &mut self.stack.regs[new_base..] {
-                            *slot = Value::Unit;
-                        }
-                        self.stack.regs.resize(new_base + callee_regs, Value::Unit);
-                        self.stack
-                            .states
-                            .resize(new_base + callee_regs, RegState::Undefined);
-                        self.stack.states[new_base..new_base + callee_regs]
-                            .fill(RegState::Undefined);
-                    } else {
-                        self.stack.regs.resize(new_base + callee_regs, Value::Unit);
-                        self.stack
-                            .states
-                            .resize(new_base + callee_regs, RegState::Undefined);
-                    }
-                    for (i, (param, val)) in callee
-                        .parameters
-                        .iter()
-                        .zip(self.stack.scratch_args.drain(..))
-                        .enumerate()
+                if let Some(cell) = self.trace {
+                    let mut tr = cell.borrow_mut();
+                    if let Some(ref mut entered) = tr.entered
+                        && let Some(slot) = entered.get_mut(callee_idx as usize)
                     {
-                        self.stack.regs[new_base + i] = val;
-                        self.stack.states[new_base + i] = if self.file.types.is_reference(param.ty)
-                        {
-                            match param.ownership {
-                                ParamOwnership::Owned => RegState::Owned,
-                                ParamOwnership::Borrowed => RegState::Borrowed,
-                            }
-                        } else {
-                            RegState::Value
-                        };
+                        *slot = true;
                     }
-                    if let Some(env) = env_val {
-                        let env_slot = callee.parameters.len();
-                        self.stack.regs[new_base + env_slot] = env;
-                        self.stack.states[new_base + env_slot] = RegState::Owned;
-                    }
+                }
 
-                    if tail {
-                        let old_bytes = {
-                            let top = self.cur_frame_mut();
-                            let prev = top.frame_bytes;
-                            top.function = callee_idx;
-                            top.pc = 0;
-                            top.frame_bytes = new_frame_bytes;
-                            top.reg_count = callee_regs;
-                            prev
-                        };
-                        *self.stack_bytes = *self.stack_bytes - old_bytes + new_frame_bytes;
+                let new_base = if tail {
+                    let top = self.cur_frame();
+                    top.base
+                } else {
+                    self.stack.regs.len()
+                };
+                if tail {
+                    for slot in &mut self.stack.regs[new_base..] {
+                        *slot = Value::Unit;
+                    }
+                    self.stack.regs.resize(new_base + callee_regs, Value::Unit);
+                    self.stack
+                        .states
+                        .resize(new_base + callee_regs, RegState::Undefined);
+                    self.stack.states[new_base..new_base + callee_regs].fill(RegState::Undefined);
+                } else {
+                    self.stack.regs.resize(new_base + callee_regs, Value::Unit);
+                    self.stack
+                        .states
+                        .resize(new_base + callee_regs, RegState::Undefined);
+                }
+                for (i, (param, val)) in callee
+                    .parameters
+                    .iter()
+                    .zip(self.stack.scratch_args.drain(..))
+                    .enumerate()
+                {
+                    self.stack.regs[new_base + i] = val;
+                    self.stack.states[new_base + i] = if self.file.types.is_reference(param.ty) {
+                        match param.ownership {
+                            ParamOwnership::Owned => RegState::Owned,
+                            ParamOwnership::Borrowed => RegState::Borrowed,
+                        }
                     } else {
-                        *self.stack_bytes += new_frame_bytes;
-                        self.stack.frames.push(Frame {
-                            function: callee_idx,
-                            pc: 0,
-                            destination: a[0],
-                            resume_pc: next_pc,
-                            frame_bytes: new_frame_bytes,
-                            base: new_base,
-                            reg_count: callee_regs,
-                        });
-                    }
-                    continue;
+                        RegState::Value
+                    };
                 }
-                Opcode::Ret => {
-                    let ret_val = self.consume_reg(a[0] as usize);
-                    if let Some(outcome) = self.finish_return(ret_val) {
-                        return StepOutcome::Done(outcome);
-                    }
-                    continue;
+                if let Some(env) = env_val {
+                    let env_slot = callee.parameters.len();
+                    self.stack.regs[new_base + env_slot] = env;
+                    self.stack.states[new_base + env_slot] = RegState::Owned;
                 }
-                Opcode::Stop => {
-                    let detail = self.read_reg(a[0] as usize).as_text().to_string();
-                    return self.stop("stop", None, 0, Some(detail));
+
+                if tail {
+                    let old_bytes = {
+                        let top = self.cur_frame_mut();
+                        let prev = top.frame_bytes;
+                        top.function = callee_idx;
+                        top.pc = 0;
+                        top.frame_bytes = new_frame_bytes;
+                        top.reg_count = callee_regs;
+                        prev
+                    };
+                    *self.stack_bytes = *self.stack_bytes - old_bytes + new_frame_bytes;
+                } else {
+                    *self.stack_bytes += new_frame_bytes;
+                    self.stack.frames.push(Frame {
+                        function: callee_idx,
+                        pc: 0,
+                        destination: a[0],
+                        resume_pc: next_pc,
+                        resume_ip: u32::MAX,
+                        frame_bytes: new_frame_bytes,
+                        base: new_base,
+                        reg_count: callee_regs,
+                    });
                 }
-                Opcode::Fail => {
-                    let detail = self.read_reg(a[0] as usize).as_text().to_string();
-                    return self.fail(detail);
+                return None;
+            }
+            Opcode::Ret => {
+                let ret_val = self.consume_reg(a[0] as usize);
+                if let Some(outcome) = self.finish_return(ret_val) {
+                    return Some(StepOutcome::Done(outcome));
                 }
-                Opcode::Construct => {
+                return None;
+            }
+            Opcode::Stop => {
+                let detail = self.read_reg(a[0] as usize).as_text().to_string();
+                return Some(self.stop("stop", None, 0, Some(detail)));
+            }
+            Opcode::Fail => {
+                let detail = self.read_reg(a[0] as usize).as_text().to_string();
+                return Some(self.fail(detail));
+            }
+            Opcode::Construct => {
+                if !self.heap.can_alloc_fields(var_count) {
+                    return Some(self.oom());
+                }
+                let layout_idx = a[1];
+                let field_regs = &a[2..2 + var_count];
+                let mut fields = Vec::with_capacity(var_count);
+                for &reg in field_regs {
+                    fields.push(self.consume_reg(reg as usize));
+                }
+                match self.heap.construct(&self.file.types, layout_idx, fields) {
+                    Ok(val) => self.write_reg(a[0] as usize, val, false),
+                    Err(_) => return Some(self.oom()),
+                }
+            }
+            Opcode::MakeCase => {
+                let ty = a[1];
+                let tag = a[2];
+                if self.file.types.case_shape(ty, tag) == CaseShape::Boxed
+                    && !self.heap.can_alloc_fields(var_count)
+                {
+                    return Some(self.oom());
+                }
+                let field_regs = &a[3..3 + var_count];
+                let mut fields = Vec::with_capacity(var_count);
+                for &reg in field_regs {
+                    fields.push(self.consume_reg(reg as usize));
+                }
+                match self.heap.make_case(&self.file.types, ty, tag, fields) {
+                    Ok(val) => self.write_reg(a[0] as usize, val, false),
+                    Err(_) => return Some(self.oom()),
+                }
+            }
+            Opcode::MakeClosure => {
+                let closure_fn = a[1];
+                if var_count == 0
+                    && let Some(imm) = self.captureless.get(&closure_fn)
+                {
+                    self.write_reg(a[0] as usize, imm.clone(), false);
+                } else {
                     if !self.heap.can_alloc_fields(var_count) {
-                        return self.oom();
+                        return Some(self.oom());
                     }
-                    let layout_idx = a[1];
-                    let field_regs = &a[2..2 + var_count];
-                    let mut fields = Vec::with_capacity(var_count);
-                    for &reg in field_regs {
-                        fields.push(self.consume_reg(reg as usize));
-                    }
-                    match self.heap.construct(&self.file.types, layout_idx, fields) {
-                        Ok(val) => self.write_reg(a[0] as usize, val, false),
-                        Err(_) => return self.oom(),
-                    }
-                }
-                Opcode::MakeCase => {
-                    let ty = a[1];
-                    let tag = a[2];
-                    if self.file.types.case_shape(ty, tag) == CaseShape::Boxed
-                        && !self.heap.can_alloc_fields(var_count)
-                    {
-                        return self.oom();
-                    }
-                    let field_regs = &a[3..3 + var_count];
-                    let mut fields = Vec::with_capacity(var_count);
-                    for &reg in field_regs {
-                        fields.push(self.consume_reg(reg as usize));
-                    }
-                    match self.heap.make_case(&self.file.types, ty, tag, fields) {
-                        Ok(val) => self.write_reg(a[0] as usize, val, false),
-                        Err(_) => return self.oom(),
-                    }
-                }
-                Opcode::MakeClosure => {
-                    let closure_fn = a[1];
-                    if var_count == 0
-                        && let Some(imm) = self.captureless.get(&closure_fn)
-                    {
-                        self.write_reg(a[0] as usize, imm.clone(), false);
-                    } else {
-                        if !self.heap.can_alloc_fields(var_count) {
-                            return self.oom();
-                        }
-                        #[expect(
-                            clippy::expect_used,
-                            reason = "verified bytecode guarantees closure layout exists"
-                        )]
-                        let layout_idx = self
-                            .file
-                            .types
-                            .find_closure_layout(closure_fn)
-                            .expect("closure layout");
-                        let cap_regs = &a[2..2 + var_count];
-                        let mut captures = Vec::with_capacity(var_count);
-                        for &reg in cap_regs {
-                            captures.push(self.consume_reg(reg as usize));
-                        }
-                        match self.heap.alloc_closure(layout_idx, closure_fn, captures) {
-                            Ok(val) => self.write_reg(a[0] as usize, val, false),
-                            Err(_) => return self.oom(),
-                        }
-                    }
-                }
-                Opcode::Field => {
-                    let obj = self.read_reg(a[1] as usize);
-                    let val = self.heap.extract_field(obj, a[2]);
-                    self.write_reg(a[0] as usize, val, false);
-                }
-                Opcode::MapNext
-                | Opcode::MapKey
-                | Opcode::MapVal
-                | Opcode::SetNext
-                | Opcode::SetElem => {
-                    let collection = self.read_reg(a[1] as usize);
-                    let Ok(slot) = usize::try_from(self.read_reg(a[2] as usize).as_int()) else {
-                        return self.stop("invalid collection cursor", None, 0, None);
-                    };
-                    let value = match op {
-                        Opcode::MapNext => Some(Value::Int(
-                            collection
-                                .as_map()
-                                .next_entry(slot)
-                                .map_or(-1, |next| next as i64),
-                        )),
-                        Opcode::SetNext => Some(Value::Int(
-                            collection
-                                .as_set()
-                                .next_entry(slot)
-                                .map_or(-1, |next| next as i64),
-                        )),
-                        Opcode::MapKey | Opcode::MapVal => {
-                            collection.as_map().entry_at(slot).map(|(key, value)| {
-                                if op == Opcode::MapKey { key } else { value }.clone()
-                            })
-                        }
-                        Opcode::SetElem => collection.as_set().entry_at(slot).cloned(),
-                        _ => unreachable!(),
-                    };
-                    let Some(value) = value else {
-                        return self.stop("invalid collection cursor", None, 0, None);
-                    };
-                    self.write_reg(a[0] as usize, value, false);
-                }
-                Opcode::CaseField => {
-                    let src = a[1] as usize;
-                    let ty = fn_def.register_types[src];
-                    let obj = self.read_reg(src);
-                    let val = self
-                        .heap
-                        .extract_case_field(&self.file.types, ty, obj, a[2], a[3]);
-                    self.write_reg(a[0] as usize, val, false);
-                }
-                Opcode::SetField => {
-                    let needs_copy = {
-                        let r = self.read_reg(a[1] as usize).as_heap_ref();
-                        if r.can_mutate_in_place() {
-                            None
-                        } else {
-                            let count = match r.obj() {
-                                HeapObj::Record { fields, .. } | HeapObj::Tuple { fields, .. } => {
-                                    fields.len()
-                                }
-                                _ => unreachable!("SET_FIELD on non-Record/Tuple"),
-                            };
-                            Some(count)
-                        }
-                    };
-                    if let Some(count) = needs_copy
-                        && !self.heap.can_alloc_fields(count)
-                    {
-                        return self.oom();
-                    }
-                    let obj = self.consume_reg(a[1] as usize);
-                    let replacement = self.consume_reg(a[3] as usize);
-                    match self.heap.set_field_owned(obj, a[2], replacement) {
-                        Ok(val) => self.write_reg(a[0] as usize, val, false),
-                        Err(_) => return self.oom(),
-                    }
-                }
-                Opcode::Equal => {
-                    let ty = a[1];
-                    let left = self.read_reg(a[2] as usize);
-                    let right = self.read_reg(a[3] as usize);
-                    let eq = value_equal(&self.file.types, self.heap.hash_key(), ty, left, right);
-                    self.write_value_reg(a[0] as usize, Value::Bool(eq));
-                }
-                Opcode::Reset => {
-                    let val = self.consume_reg(a[1] as usize);
-                    let token = self.heap.reset(val);
-                    let idx = base + a[0] as usize;
-                    self.stack.regs[idx] = Value::from_token(token);
-                    self.stack.states[idx] = RegState::Token;
-                }
-                Opcode::Reuse => {
-                    let tok_reg = a[1] as usize;
-                    let tok_idx = base + tok_reg;
-                    let layout_idx = a[2];
-                    let field_regs = &a[3..3 + var_count];
-                    let can_fit = match &self.stack.regs[tok_idx] {
-                        Value::TokenSlot { slot, .. } => self.heap.can_reuse(Some(slot), var_count),
-                        Value::TokenEmpty(_) => self.heap.can_reuse(None, var_count),
-                        _ => unreachable!("expected ReuseToken"),
-                    };
-                    if !can_fit {
-                        return self.oom();
-                    }
-                    let mut fields = Vec::with_capacity(var_count);
-                    for &reg in field_regs {
-                        fields.push(self.consume_reg(reg as usize));
-                    }
-                    self.stack.states[tok_idx] = RegState::Moved;
-                    let token = match std::mem::replace(&mut self.stack.regs[tok_idx], Value::Unit)
-                        .into_token()
-                    {
-                        Some(t) => t,
-                        _ => unreachable!("expected ReuseToken"),
-                    };
-                    match self
-                        .heap
-                        .reuse_owned(&self.file.types, token, layout_idx, fields)
-                    {
-                        Ok(val) => self.write_reg(a[0] as usize, val, false),
-                        Err(_) => return self.oom(),
-                    }
-                }
-                Opcode::FreeToken => {
-                    let idx = base + a[0] as usize;
-                    self.stack.states[idx] = RegState::Moved;
-                    if let Some(t) =
-                        std::mem::replace(&mut self.stack.regs[idx], Value::Unit).into_token()
-                    {
-                        self.heap.free_token(t);
-                    }
-                }
-                Opcode::Prim => {
                     #[expect(
                         clippy::expect_used,
-                        reason = "bytecode verifier validates every primitive id"
+                        reason = "verified bytecode guarantees closure layout exists"
                     )]
-                    let prim = PrimId::from_u32(a[1]).expect("validated prim id");
-                    let sig_ty = a[2];
-                    let modes = prim.info().params.as_bytes();
-                    let arg_regs = &a[3..3 + var_count];
-                    self.stack.scratch_args.clear();
-                    self.stack.scratch_args.resize(var_count, Value::Unit);
-                    let types = &self.file.types;
-                    for (i, &reg) in arg_regs.iter().enumerate() {
-                        let r = reg as usize;
-                        let idx = base + r;
-                        if modes[i] != b'o' {
-                            self.stack.scratch_args[i] = self.stack.regs[idx].clone();
-                        } else {
-                            let ty = fn_def.register_types[r];
-                            self.stack.scratch_args[i] = if types.is_reference(ty) {
-                                std::mem::replace(&mut self.stack.regs[idx], Value::Unit)
-                            } else {
-                                self.stack.regs[idx].clone()
-                            };
-                        }
+                    let layout_idx = self
+                        .file
+                        .types
+                        .find_closure_layout(closure_fn)
+                        .expect("closure layout");
+                    let cap_regs = &a[2..2 + var_count];
+                    let mut captures = Vec::with_capacity(var_count);
+                    for &reg in cap_regs {
+                        captures.push(self.consume_reg(reg as usize));
                     }
-                    let result = mo_prim::call(
-                        self.heap,
-                        &self.file.types,
-                        prim,
-                        sig_ty,
-                        &mut self.stack.scratch_args,
-                    );
-                    match result {
-                        Ok(val) => {
-                            self.stack.scratch_args.clear();
-                            for (i, &reg) in arg_regs.iter().enumerate() {
-                                if modes[i] == b'o' {
-                                    let r = reg as usize;
-                                    let ty = fn_def.register_types[r];
-                                    if types.is_reference(ty) {
-                                        self.stack.states[base + r] = RegState::Moved;
-                                    }
+                    match self.heap.alloc_closure(layout_idx, closure_fn, captures) {
+                        Ok(val) => self.write_reg(a[0] as usize, val, false),
+                        Err(_) => return Some(self.oom()),
+                    }
+                }
+            }
+            Opcode::Field => {
+                let obj = self.read_reg(a[1] as usize);
+                let val = self.heap.extract_field(obj, a[2]);
+                self.write_reg(a[0] as usize, val, false);
+            }
+            Opcode::MapNext
+            | Opcode::MapKey
+            | Opcode::MapVal
+            | Opcode::SetNext
+            | Opcode::SetElem => {
+                let collection = self.read_reg(a[1] as usize);
+                let Ok(slot) = usize::try_from(self.read_reg(a[2] as usize).as_int()) else {
+                    return Some(self.stop("invalid collection cursor", None, 0, None));
+                };
+                let value = match op {
+                    Opcode::MapNext => Some(Value::Int(
+                        collection
+                            .as_map()
+                            .next_entry(slot)
+                            .map_or(-1, |next| next as i64),
+                    )),
+                    Opcode::SetNext => Some(Value::Int(
+                        collection
+                            .as_set()
+                            .next_entry(slot)
+                            .map_or(-1, |next| next as i64),
+                    )),
+                    Opcode::MapKey | Opcode::MapVal => collection
+                        .as_map()
+                        .entry_at(slot)
+                        .map(|(key, value)| if op == Opcode::MapKey { key } else { value }.clone()),
+                    Opcode::SetElem => collection.as_set().entry_at(slot).cloned(),
+                    _ => unreachable!(),
+                };
+                let Some(value) = value else {
+                    return Some(self.stop("invalid collection cursor", None, 0, None));
+                };
+                self.write_reg(a[0] as usize, value, false);
+            }
+            Opcode::CaseField => {
+                let src = a[1] as usize;
+                let ty = fn_def.register_types[src];
+                let obj = self.read_reg(src);
+                let val = self
+                    .heap
+                    .extract_case_field(&self.file.types, ty, obj, a[2], a[3]);
+                self.write_reg(a[0] as usize, val, false);
+            }
+            Opcode::SetField => {
+                let needs_copy = {
+                    let r = self.read_reg(a[1] as usize).as_heap_ref();
+                    if r.can_mutate_in_place() {
+                        None
+                    } else {
+                        let count = match r.obj() {
+                            HeapObj::Record { fields, .. } | HeapObj::Tuple { fields, .. } => {
+                                fields.len()
+                            }
+                            _ => unreachable!("SET_FIELD on non-Record/Tuple"),
+                        };
+                        Some(count)
+                    }
+                };
+                if let Some(count) = needs_copy
+                    && !self.heap.can_alloc_fields(count)
+                {
+                    return Some(self.oom());
+                }
+                let obj = self.consume_reg(a[1] as usize);
+                let replacement = self.consume_reg(a[3] as usize);
+                match self.heap.set_field_owned(obj, a[2], replacement) {
+                    Ok(val) => self.write_reg(a[0] as usize, val, false),
+                    Err(_) => return Some(self.oom()),
+                }
+            }
+            Opcode::Equal => {
+                let ty = a[1];
+                let left = self.read_reg(a[2] as usize);
+                let right = self.read_reg(a[3] as usize);
+                let eq = value_equal(&self.file.types, self.heap.hash_key(), ty, left, right);
+                self.write_value_reg(a[0] as usize, Value::Bool(eq));
+            }
+            Opcode::Reset => {
+                let val = self.consume_reg(a[1] as usize);
+                let token = self.heap.reset(val);
+                let idx = base + a[0] as usize;
+                self.stack.regs[idx] = Value::from_token(token);
+                self.stack.states[idx] = RegState::Token;
+            }
+            Opcode::Reuse => {
+                let tok_reg = a[1] as usize;
+                let tok_idx = base + tok_reg;
+                let layout_idx = a[2];
+                let field_regs = &a[3..3 + var_count];
+                let can_fit = match &self.stack.regs[tok_idx] {
+                    Value::TokenSlot { slot, .. } => self.heap.can_reuse(Some(slot), var_count),
+                    Value::TokenEmpty(_) => self.heap.can_reuse(None, var_count),
+                    _ => unreachable!("expected ReuseToken"),
+                };
+                if !can_fit {
+                    return Some(self.oom());
+                }
+                let mut fields = Vec::with_capacity(var_count);
+                for &reg in field_regs {
+                    fields.push(self.consume_reg(reg as usize));
+                }
+                self.stack.states[tok_idx] = RegState::Moved;
+                let token = match std::mem::replace(&mut self.stack.regs[tok_idx], Value::Unit)
+                    .into_token()
+                {
+                    Some(t) => t,
+                    _ => unreachable!("expected ReuseToken"),
+                };
+                match self
+                    .heap
+                    .reuse_owned(&self.file.types, token, layout_idx, fields)
+                {
+                    Ok(val) => self.write_reg(a[0] as usize, val, false),
+                    Err(_) => return Some(self.oom()),
+                }
+            }
+            Opcode::FreeToken => {
+                let idx = base + a[0] as usize;
+                self.stack.states[idx] = RegState::Moved;
+                if let Some(t) =
+                    std::mem::replace(&mut self.stack.regs[idx], Value::Unit).into_token()
+                {
+                    self.heap.free_token(t);
+                }
+            }
+            Opcode::Prim => {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "bytecode verifier validates every primitive id"
+                )]
+                let prim = PrimId::from_u32(a[1]).expect("validated prim id");
+                let sig_ty = a[2];
+                let modes = prim.info().params.as_bytes();
+                let arg_regs = &a[3..3 + var_count];
+                self.stack.scratch_args.clear();
+                self.stack.scratch_args.resize(var_count, Value::Unit);
+                let types = &self.file.types;
+                for (i, &reg) in arg_regs.iter().enumerate() {
+                    let r = reg as usize;
+                    let idx = base + r;
+                    if modes[i] != b'o' {
+                        self.stack.scratch_args[i] = self.stack.regs[idx].clone();
+                    } else {
+                        let ty = fn_def.register_types[r];
+                        self.stack.scratch_args[i] = if types.is_reference(ty) {
+                            std::mem::replace(&mut self.stack.regs[idx], Value::Unit)
+                        } else {
+                            self.stack.regs[idx].clone()
+                        };
+                    }
+                }
+                let result = mo_prim::call(
+                    self.heap,
+                    &self.file.types,
+                    prim,
+                    sig_ty,
+                    &mut self.stack.scratch_args,
+                );
+                match result {
+                    Ok(val) => {
+                        self.stack.scratch_args.clear();
+                        for (i, &reg) in arg_regs.iter().enumerate() {
+                            if modes[i] == b'o' {
+                                let r = reg as usize;
+                                let ty = fn_def.register_types[r];
+                                if types.is_reference(ty) {
+                                    self.stack.states[base + r] = RegState::Moved;
                                 }
                             }
-                            self.write_reg(a[0] as usize, val, false);
                         }
-                        Err(err) => {
-                            for (i, &reg) in arg_regs.iter().enumerate() {
-                                if modes[i] == b'o' {
-                                    let r = reg as usize;
-                                    let ty = fn_def.register_types[r];
-                                    let idx = base + r;
-                                    if types.is_reference(ty)
-                                        && matches!(self.stack.regs[idx], Value::Unit)
-                                    {
-                                        self.stack.regs[idx] = std::mem::replace(
-                                            &mut self.stack.scratch_args[i],
-                                            Value::Unit,
-                                        );
-                                    }
-                                }
-                            }
-                            self.stack.scratch_args.clear();
-                            match err {
-                                PrimError::Overflow(kind) => {
-                                    let reason = match kind {
-                                        "Int" => "overflow: Int",
-                                        "Decimal" => "overflow: Decimal",
-                                        _ => "overflow: Duration",
-                                    };
-                                    return self.stop(reason, None, 0, None);
-                                }
-                                PrimError::DivByZero(reason)
-                                | PrimError::Outside(reason)
-                                | PrimError::RepeatedKey(reason) => {
-                                    return self.stop(reason, None, 0, None);
-                                }
-                                PrimError::OutOfMemory(Some(reason))
-                                    if reason.contains("MO_LIMIT_VALUE_BYTES") =>
+                        self.write_reg(a[0] as usize, val, false);
+                    }
+                    Err(err) => {
+                        for (i, &reg) in arg_regs.iter().enumerate() {
+                            if modes[i] == b'o' {
+                                let r = reg as usize;
+                                let ty = fn_def.register_types[r];
+                                let idx = base + r;
+                                if types.is_reference(ty)
+                                    && matches!(self.stack.regs[idx], Value::Unit)
                                 {
-                                    return self.stop(reason, None, 0, None);
-                                }
-                                PrimError::OutOfMemory(_) => return self.oom(),
-                                PrimError::UnimplementedPrim(p) => {
-                                    return self.stop(
-                                        format!(
-                                            "unimplemented primitive: {}.{}",
-                                            p.info().module,
-                                            p.info().name
-                                        ),
-                                        None,
-                                        0,
-                                        None,
+                                    self.stack.regs[idx] = std::mem::replace(
+                                        &mut self.stack.scratch_args[i],
+                                        Value::Unit,
                                     );
                                 }
                             }
                         }
-                    }
-                }
-                Opcode::Host => {
-                    #[expect(
-                        clippy::expect_used,
-                        reason = "bytecode verifier validates every hostop id"
-                    )]
-                    let host_op = HostOpId::from_u32(a[1]).expect("validated hostop id");
-                    let modes = host_op.info().params.as_bytes();
-                    let arg_regs = &a[2..2 + var_count];
-                    let result_ty = fn_def.register_types[a[0] as usize];
-                    self.stack.scratch_args.clear();
-                    for &reg in arg_regs {
-                        let v = self.stack.regs[base + reg as usize].clone();
-                        self.stack.scratch_args.push(v);
-                    }
-                    let mut arg_types = Vec::with_capacity(arg_regs.len());
-                    for &reg in arg_regs {
-                        arg_types.push(fn_def.register_types[reg as usize]);
-                    }
-                    let fake_http_wait = self.can_suspend
-                        && matches!(
-                            host_op,
-                            HostOpId::HttpBodyReaderNext | HostOpId::HttpWsReceive
-                        )
-                        && !self.stack.scratch_args.is_empty()
-                        && mo_host::http_server::is_fake_handle(&self.stack.scratch_args[0]);
-                    if scheduler::is_process_host_op(host_op) || fake_http_wait {
-                        debug_assert!(modes.iter().all(|&m| m == b'b'));
-                        let args = std::mem::take(&mut self.stack.scratch_args);
-                        if self.can_suspend {
-                            return StepOutcome::ProcessOp(ProcessOpRequest {
-                                op: host_op,
-                                dest_reg: a[0],
-                                result_ty,
-                                next_pc,
-                                args,
-                                arg_types,
-                            });
-                        }
-                        return self.stop(
-                            "process operations require a running process scheduler",
-                            None,
-                            0,
-                            None,
-                        );
-                    }
-                    if self.can_suspend && host_op == HostOpId::ClockSleep {
-                        debug_assert!(modes.iter().all(|&m| m == b'b'));
-                        let clock_val = self.stack.scratch_args[0].clone();
-                        let duration_us = self.stack.scratch_args[1].as_duration();
                         self.stack.scratch_args.clear();
-                        return StepOutcome::ClockSleep(ClockSleepRequest {
-                            clock_val,
-                            duration_us,
-                            dest_reg: a[0],
-                            result_ty,
-                            arg_types,
-                            next_pc,
-                        });
-                    }
-                    if self.can_suspend && self.offload_blocking_io {
-                        let cancel = Arc::new(AtomicBool::new(false));
-                        let prep = mo_host::prepare_blocking_io(
-                            self.host,
-                            mo_host::BlockingIoRequest {
-                                types: &self.file.types,
-                                op: host_op,
-                                result_ty,
-                                args: &self.stack.scratch_args,
-                                arg_types: &arg_types,
-                                heap_limit: self.limits.heap_size,
-                                cancel: Arc::clone(&cancel),
-                            },
-                        );
-                        match prep {
-                            Ok(Some(pending)) => {
-                                debug_assert!(modes.iter().all(|&m| m == b'b'));
-                                self.stack.scratch_args.clear();
-                                return StepOutcome::BlockingIo(BlockingIoSuspend {
-                                    pending,
-                                    cancel,
-                                    dest_reg: a[0],
-                                    next_pc,
-                                });
+                        match err {
+                            PrimError::Overflow(kind) => {
+                                let reason = match kind {
+                                    "Int" => "overflow: Int",
+                                    "Decimal" => "overflow: Decimal",
+                                    _ => "overflow: Duration",
+                                };
+                                return Some(self.stop(reason, None, 0, None));
                             }
-                            Ok(None) => {}
-                            Err(err) => {
-                                self.stack.scratch_args.clear();
-                                return self.host_error_step(err);
+                            PrimError::DivByZero(reason)
+                            | PrimError::Outside(reason)
+                            | PrimError::RepeatedKey(reason) => {
+                                return Some(self.stop(reason, None, 0, None));
+                            }
+                            PrimError::OutOfMemory(Some(reason))
+                                if reason.contains("MO_LIMIT_VALUE_BYTES") =>
+                            {
+                                return Some(self.stop(reason, None, 0, None));
+                            }
+                            PrimError::OutOfMemory(_) => return Some(self.oom()),
+                            PrimError::UnimplementedPrim(p) => {
+                                return Some(self.stop(
+                                    format!(
+                                        "unimplemented primitive: {}.{}",
+                                        p.info().module,
+                                        p.info().name
+                                    ),
+                                    None,
+                                    0,
+                                    None,
+                                ));
                             }
                         }
-                    }
-                    let res = self.host.call_typed(
-                        self.heap,
-                        &self.file.types,
-                        host_op,
-                        result_ty,
-                        &self.stack.scratch_args,
-                        &arg_types,
-                    );
-                    self.stack.scratch_args.clear();
-                    match res {
-                        Ok(val) => {
-                            for (i, &reg) in arg_regs.iter().enumerate() {
-                                if modes[i] == b'o' {
-                                    let _ = self.consume_reg(reg as usize);
-                                }
-                            }
-                            self.write_reg(a[0] as usize, val, false);
-                        }
-                        Err(err) => return self.host_error_step(err),
-                    }
-                }
-                Opcode::Sim => {
-                    #[expect(
-                        clippy::expect_used,
-                        reason = "bytecode verifier validates every simop id"
-                    )]
-                    let sim_op = SimOpId::from_u32(a[1]).expect("validated simop id");
-                    let descriptor = a[2];
-                    let tool = a[3];
-                    let arg_regs = &a[4..4 + var_count];
-                    let result_ty = fn_def.register_types[a[0] as usize];
-                    self.stack.scratch_args.clear();
-                    for &reg in arg_regs {
-                        let v = self.stack.regs[base + reg as usize].clone();
-                        self.stack.scratch_args.push(v);
-                    }
-                    let record_boundary = sim_op == SimOpId::Send
-                        && !self
-                            .stack
-                            .scratch_args
-                            .first()
-                            .is_some_and(simulation::is_in_memory_simulation);
-                    let player = if record_boundary {
-                        self.host.trace_player()
-                    } else {
-                        None
-                    };
-                    let res = if let Some(player) = player {
-                        player.replay_actor_call(
-                            self.heap,
-                            &self.file.types,
-                            descriptor,
-                            tool,
-                            result_ty,
-                        )
-                    } else {
-                        let prog = simulation::ProgramView {
-                            file: self.file,
-                            constants: self.constants,
-                            captureless: self.captureless,
-                            decoded: self.decoded,
-                            globals: self.globals.as_slice(),
-                            trace: self.trace,
-                        };
-                        let res = simulation::exec_sim(
-                            &prog,
-                            self.heap,
-                            sim_op,
-                            descriptor,
-                            tool,
-                            result_ty,
-                            &self.stack.scratch_args,
-                        );
-                        if record_boundary && let Some(recorder) = self.host.trace_recorder() {
-                            let service = &self.file.services[descriptor as usize];
-                            let handler = &service.tools[tool as usize];
-                            let tool_name = self.file.string(handler.name).to_string();
-                            let mut arg_types = Vec::with_capacity(arg_regs.len());
-                            for &reg in arg_regs {
-                                arg_types.push(fn_def.register_types[reg as usize]);
-                            }
-                            let (status, reply) = match &res {
-                                Ok(v) => (0u8, Some(v)),
-                                Err(_) => (1u8, None),
-                            };
-                            recorder.record_actor_call(
-                                &self.file.types,
-                                descriptor,
-                                tool,
-                                tool_name,
-                                &arg_types,
-                                &self.stack.scratch_args,
-                                status,
-                                result_ty,
-                                reply,
-                            );
-                        }
-                        res
-                    };
-                    self.stack.scratch_args.clear();
-                    match res {
-                        Ok(val) => self.write_reg(a[0] as usize, val, false),
-                        Err(report) => return self.stop(report, None, 0, None),
                     }
                 }
             }
-
-            self.cur_frame_mut().pc = next_pc;
+            Opcode::Host => {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "bytecode verifier validates every hostop id"
+                )]
+                let host_op = HostOpId::from_u32(a[1]).expect("validated hostop id");
+                let modes = host_op.info().params.as_bytes();
+                let arg_regs = &a[2..2 + var_count];
+                let result_ty = fn_def.register_types[a[0] as usize];
+                self.stack.scratch_args.clear();
+                for &reg in arg_regs {
+                    let v = self.stack.regs[base + reg as usize].clone();
+                    self.stack.scratch_args.push(v);
+                }
+                let mut arg_types = Vec::with_capacity(arg_regs.len());
+                for &reg in arg_regs {
+                    arg_types.push(fn_def.register_types[reg as usize]);
+                }
+                let fake_http_wait = self.can_suspend
+                    && matches!(
+                        host_op,
+                        HostOpId::HttpBodyReaderNext | HostOpId::HttpWsReceive
+                    )
+                    && !self.stack.scratch_args.is_empty()
+                    && mo_host::http_server::is_fake_handle(&self.stack.scratch_args[0]);
+                if scheduler::is_process_host_op(host_op) || fake_http_wait {
+                    debug_assert!(modes.iter().all(|&m| m == b'b'));
+                    let args = std::mem::take(&mut self.stack.scratch_args);
+                    if self.can_suspend {
+                        return Some(StepOutcome::ProcessOp(ProcessOpRequest {
+                            op: host_op,
+                            dest_reg: a[0],
+                            result_ty,
+                            next_pc,
+                            args,
+                            arg_types,
+                        }));
+                    }
+                    return Some(self.stop(
+                        "process operations require a running process scheduler",
+                        None,
+                        0,
+                        None,
+                    ));
+                }
+                if self.can_suspend && host_op == HostOpId::ClockSleep {
+                    debug_assert!(modes.iter().all(|&m| m == b'b'));
+                    let clock_val = self.stack.scratch_args[0].clone();
+                    let duration_us = self.stack.scratch_args[1].as_duration();
+                    self.stack.scratch_args.clear();
+                    return Some(StepOutcome::ClockSleep(ClockSleepRequest {
+                        clock_val,
+                        duration_us,
+                        dest_reg: a[0],
+                        result_ty,
+                        arg_types,
+                        next_pc,
+                    }));
+                }
+                if self.can_suspend && self.offload_blocking_io {
+                    let cancel = Arc::new(AtomicBool::new(false));
+                    let prep = mo_host::prepare_blocking_io(
+                        self.host,
+                        mo_host::BlockingIoRequest {
+                            types: &self.file.types,
+                            op: host_op,
+                            result_ty,
+                            args: &self.stack.scratch_args,
+                            arg_types: &arg_types,
+                            heap_limit: self.limits.heap_size,
+                            cancel: Arc::clone(&cancel),
+                        },
+                    );
+                    match prep {
+                        Ok(Some(pending)) => {
+                            debug_assert!(modes.iter().all(|&m| m == b'b'));
+                            self.stack.scratch_args.clear();
+                            return Some(StepOutcome::BlockingIo(BlockingIoSuspend {
+                                pending,
+                                cancel,
+                                dest_reg: a[0],
+                                next_pc,
+                            }));
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            self.stack.scratch_args.clear();
+                            return Some(self.host_error_step(err));
+                        }
+                    }
+                }
+                let res = self.host.call_typed(
+                    self.heap,
+                    &self.file.types,
+                    host_op,
+                    result_ty,
+                    &self.stack.scratch_args,
+                    &arg_types,
+                );
+                self.stack.scratch_args.clear();
+                match res {
+                    Ok(val) => {
+                        for (i, &reg) in arg_regs.iter().enumerate() {
+                            if modes[i] == b'o' {
+                                let _ = self.consume_reg(reg as usize);
+                            }
+                        }
+                        self.write_reg(a[0] as usize, val, false);
+                    }
+                    Err(err) => return Some(self.host_error_step(err)),
+                }
+            }
+            Opcode::Sim => {
+                #[expect(
+                    clippy::expect_used,
+                    reason = "bytecode verifier validates every simop id"
+                )]
+                let sim_op = SimOpId::from_u32(a[1]).expect("validated simop id");
+                let descriptor = a[2];
+                let tool = a[3];
+                let arg_regs = &a[4..4 + var_count];
+                let result_ty = fn_def.register_types[a[0] as usize];
+                self.stack.scratch_args.clear();
+                for &reg in arg_regs {
+                    let v = self.stack.regs[base + reg as usize].clone();
+                    self.stack.scratch_args.push(v);
+                }
+                let record_boundary = sim_op == SimOpId::Send
+                    && !self
+                        .stack
+                        .scratch_args
+                        .first()
+                        .is_some_and(simulation::is_in_memory_simulation);
+                let player = if record_boundary {
+                    self.host.trace_player()
+                } else {
+                    None
+                };
+                let res = if let Some(player) = player {
+                    player.replay_actor_call(
+                        self.heap,
+                        &self.file.types,
+                        descriptor,
+                        tool,
+                        result_ty,
+                    )
+                } else {
+                    let prog = simulation::ProgramView {
+                        file: self.file,
+                        constants: self.constants,
+                        captureless: self.captureless,
+                        decoded: self.decoded,
+                        globals: self.globals.as_slice(),
+                        trace: self.trace,
+                    };
+                    let res = simulation::exec_sim(
+                        &prog,
+                        self.heap,
+                        sim_op,
+                        descriptor,
+                        tool,
+                        result_ty,
+                        &self.stack.scratch_args,
+                    );
+                    if record_boundary && let Some(recorder) = self.host.trace_recorder() {
+                        let service = &self.file.services[descriptor as usize];
+                        let handler = &service.tools[tool as usize];
+                        let tool_name = self.file.string(handler.name).to_string();
+                        let mut arg_types = Vec::with_capacity(arg_regs.len());
+                        for &reg in arg_regs {
+                            arg_types.push(fn_def.register_types[reg as usize]);
+                        }
+                        let (status, reply) = match &res {
+                            Ok(v) => (0u8, Some(v)),
+                            Err(_) => (1u8, None),
+                        };
+                        recorder.record_actor_call(
+                            &self.file.types,
+                            descriptor,
+                            tool,
+                            tool_name,
+                            &arg_types,
+                            &self.stack.scratch_args,
+                            status,
+                            result_ty,
+                            reply,
+                        );
+                    }
+                    res
+                };
+                self.stack.scratch_args.clear();
+                match res {
+                    Ok(val) => self.write_reg(a[0] as usize, val, false),
+                    Err(report) => return Some(self.stop(report, None, 0, None)),
+                }
+            }
         }
+
+        self.cur_frame_mut().pc = next_pc;
+        None
     }
 }
 
@@ -3008,6 +3021,179 @@ mod tests {
                     assert_eq!(fast, (Ok(expected), 7));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn leaf_int_op_rejects_param_overwrite_and_frame_growth_clears_stale_states() {
+        let sub_overwrite = FunctionDef {
+            name: 1,
+            module: 0,
+            kind: FunctionKind::Function,
+            spec_code: false,
+            parameters: vec![ParameterDef {
+                ty: 0,
+                ownership: ParamOwnership::Owned,
+            }],
+            result_type: 0,
+            capture_types: Vec::new(),
+            register_types: vec![0],
+            code: [
+                insn(Opcode::Const, 0, &[0, 0]),
+                insn(Opcode::SubInt, 0, &[0, 0, 0]),
+                insn(Opcode::Ret, 0, &[0]),
+            ]
+            .concat(),
+        };
+        let mul_overwrite = FunctionDef {
+            name: 1,
+            module: 0,
+            kind: FunctionKind::Function,
+            spec_code: false,
+            parameters: vec![ParameterDef {
+                ty: 0,
+                ownership: ParamOwnership::Owned,
+            }],
+            result_type: 0,
+            capture_types: Vec::new(),
+            register_types: vec![0],
+            code: [
+                insn(Opcode::Const, 0, &[0, 0]),
+                insn(Opcode::MulInt, 0, &[0, 0, 0]),
+                insn(Opcode::Ret, 0, &[0]),
+            ]
+            .concat(),
+        };
+        let small_callee = FunctionDef {
+            name: 1,
+            module: 0,
+            kind: FunctionKind::Function,
+            spec_code: false,
+            parameters: Vec::new(),
+            result_type: 0,
+            capture_types: Vec::new(),
+            register_types: vec![0, 0, 0],
+            code: [
+                insn(Opcode::Const, 0, &[0, 0]),
+                insn(Opcode::Const, 0, &[1, 0]),
+                insn(Opcode::Const, 0, &[2, 0]),
+                insn(Opcode::Ret, 0, &[2]),
+            ]
+            .concat(),
+        };
+        let bigger_callee = FunctionDef {
+            name: 1,
+            module: 0,
+            kind: FunctionKind::Function,
+            spec_code: false,
+            parameters: Vec::new(),
+            result_type: 0,
+            capture_types: Vec::new(),
+            register_types: vec![0, 0, 0, 0, 0],
+            code: [
+                insn(Opcode::Const, 0, &[3, 1]),
+                insn(Opcode::Const, 0, &[4, 0]),
+                insn(Opcode::DivInt, 0, &[4, 4, 3]),
+                insn(Opcode::Ret, 0, &[4]),
+            ]
+            .concat(),
+        };
+        let driver = FunctionDef {
+            name: 1,
+            module: 0,
+            kind: FunctionKind::Function,
+            spec_code: false,
+            parameters: vec![ParameterDef {
+                ty: 0,
+                ownership: ParamOwnership::Owned,
+            }],
+            result_type: 0,
+            capture_types: Vec::new(),
+            register_types: vec![0, 0, 0, 0],
+            code: [
+                insn(Opcode::Call, 1, &[1, 0, 0]),
+                insn(Opcode::Call, 1, &[2, 1, 0]),
+                insn(Opcode::AddInt, 0, &[3, 1, 2]),
+                insn(Opcode::Ret, 0, &[3]),
+            ]
+            .concat(),
+        };
+        let growth_driver = FunctionDef {
+            name: 1,
+            module: 0,
+            kind: FunctionKind::Function,
+            spec_code: false,
+            parameters: Vec::new(),
+            result_type: 0,
+            capture_types: Vec::new(),
+            register_types: vec![0, 0],
+            code: [
+                insn(Opcode::Call, 0, &[0, 2]),
+                insn(Opcode::Call, 0, &[1, 3]),
+                insn(Opcode::Ret, 0, &[1]),
+            ]
+            .concat(),
+        };
+        let mut file = synthetic_file(
+            vec![
+                sub_overwrite,
+                mul_overwrite,
+                small_callee,
+                bigger_callee,
+                driver,
+                growth_driver,
+            ],
+            vec![
+                ConstantDef {
+                    ty: 0,
+                    value: ConstantValue::Immediate64(5i64.to_le_bytes()),
+                },
+                ConstantDef {
+                    ty: 0,
+                    value: ConstantValue::Immediate64(0i64.to_le_bytes()),
+                },
+            ],
+        );
+        let name_idx = file.strings.len() as u32;
+        file.strings.push("stale_slot".to_owned());
+        file.debug[3].names = vec![mo_bytecode::RegisterName {
+            reg: 0,
+            name: name_idx,
+            code_start: 0,
+            code_end: 12,
+        }];
+        let limits = Limits::default();
+        let image = Image::init(file, limits).unwrap();
+        let mut process = Process::new(&image, limits, HostContext::stdio(Vec::new(), Vec::new()));
+
+        let fast = process.call_controlled_inner(4, vec![Value::Int(10)], None, None, None);
+        let mut observer = CallObserver::new(u32::MAX);
+        let observed =
+            process.call_controlled_inner(4, vec![Value::Int(10)], None, Some(&mut observer), None);
+        match (&fast.0, &observed.0) {
+            (ControlledOutcome::Returned(a), ControlledOutcome::Returned(b)) => {
+                assert_eq!(a.as_int(), 25);
+                assert_eq!(b.as_int(), 25);
+            }
+            _ => unreachable!("expected both fast and observed to return 25"),
+        }
+
+        let fast_stop = process.call_controlled_inner(5, Vec::new(), None, None, None);
+        let mut obs2 = CallObserver::new(u32::MAX);
+        let obs_stop = process.call_controlled_inner(5, Vec::new(), None, Some(&mut obs2), None);
+        match (fast_stop.0, obs_stop.0) {
+            (ControlledOutcome::Stopped(df), ControlledOutcome::Stopped(do_)) => {
+                assert!(
+                    df.variables.is_empty(),
+                    "uninitialized register must not inherit stale state: {:?}",
+                    df.variables
+                );
+                assert_eq!(
+                    render_defect_raw(image.file(), &df),
+                    render_defect_raw(image.file(), &do_)
+                );
+            }
+            _ => unreachable!("expected both fast and observed to stop identically"),
         }
     }
 

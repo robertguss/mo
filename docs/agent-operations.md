@@ -210,7 +210,7 @@ The executable grammar in `grammar/mo.y` is the authority. Appendix B summarizes
 
 ## Run these commands
 
-Source commands take the file of the program's main module. A recorded durable actor program can also start from its data folder. `mo check FILE` reports the program's errors, `mo run [--watch] FILE [ARGS...]` runs it with the arguments after the file's name, and `mo test FILE` checks its examples, promises, tests and recovery checks. `mo emit FILE -o OUT` writes its bytecode. `mo serve FILE --port N --data DIR` runs its `durable actor` (and paired `main` server if declared). `mo format` and `mo fix` rewrite the files they are given.
+Source commands take the file of the program's main module. A recorded durable actor program can also start from its data folder. `mo check FILE` reports the program's errors, `mo run [--watch] [--schedulers N] FILE [ARGS...]` runs it with the arguments after the file's name (`--schedulers N`, `1..=64`, defaults to available cores), and `mo test FILE` checks its examples, promises, tests and recovery checks. `mo emit FILE -o OUT` writes its bytecode. `mo serve FILE --port N --data DIR [--schedulers N]` runs its `durable actor` (and paired `main` server if declared). `mo format` and `mo fix` rewrite the files they are given.
 
 Duration units accept singular and plural spellings, including `millisecond`.
 `mo format` writes `1.minute` and `2.minutes` on direct integer literals, using
@@ -226,7 +226,7 @@ Section 13.4 names the selection flags and the limits.
 
 ## Run a durable actor
 
-`mo serve FILE --port N --data DIR [--allow-host NAME]` runs the `durable actor` (and paired `main` server if declared) that the program in `FILE` declares. Check two things first:
+`mo serve FILE --port N --data DIR [--schedulers N] [--allow-host NAME]` runs the `durable actor` (and paired `main` server if declared) that the program in `FILE` declares. Check two things first:
 
 - `FILE` declares a `durable actor` block (optionally paired with `fn main` serving HTTP/MCP via `HttpServer`, `Web` and `Mcp`). Without one, `mo serve` refuses with E1409. An unreferenced imported `durable actor` does not count.
 - `DIR` exists. `mo serve` never creates it, so a mistyped path cannot start an empty store. In a fresh folder, one durable actor uses `DIR/service.sqlite`; multiple actors use `DIR/actors/<Name>.sqlite` (mode `0700` folder, `0600` files). Existing stores stay with their owners when a program adds durable actors, so a folder can contain both layouts. Use `--actor NAME` with offline and admin commands to select an actor. `service.sqlite` is readable only by its owner. Only one `mo serve` can use a `DIR` at a time.

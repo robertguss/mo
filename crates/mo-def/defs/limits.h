@@ -403,6 +403,8 @@ static inline struct mo_limits mo_limits_default(void) {
 #define MO_LIMIT_POOLED_CONNECTION_SECONDS 30
 
 #define MO_LIMIT_PROCESS_REDUCTIONS 2000
+#define MO_LIMIT_SCHEDULER_WORKERS_MAX 64
+#define MO_LIMIT_SCHEDULER_SPAWN_QUEUE 4096
 #define MO_LIMIT_PROCESS_DEFAULT_MAILBOX 256
 #define MO_LIMIT_PROCESS_MAX_MAILBOX 4096
 #define MO_LIMIT_PROCESS_MAILBOX_SIGNALS 4096
@@ -479,6 +481,10 @@ _Static_assert(MO_LIMIT_STATECHART_INPUTS_PER_CALL > 0,
                "statechart generates at least one input per call");
 _Static_assert(MO_LIMIT_BENCH_MIN_TRIALS <= MO_LIMIT_BENCH_MAX_TRIALS,
                "minimum bench trials fit within maximum");
+_Static_assert(MO_LIMIT_SCHEDULER_WORKERS_MAX >= 1 && MO_LIMIT_SCHEDULER_WORKERS_MAX <= 256,
+               "scheduler worker ceiling is bounded");
+_Static_assert(MO_LIMIT_SCHEDULER_SPAWN_QUEUE >= MO_LIMIT_PROCESS_MAX_CHILDREN,
+               "scheduler spawn queue fits max children");
 
 _Static_assert(MO_LIMIT_FILE_SIZE < UINT32_MAX, "spans hold byte offsets in 32 bits");
 _Static_assert(MO_LIMIT_PROGRAM_SIZE >= MO_LIMIT_FILE_SIZE, "a program can be one large file");

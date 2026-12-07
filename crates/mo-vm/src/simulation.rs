@@ -216,7 +216,7 @@ fn read_log_record_header(bytes: &[u8]) -> Option<(LogRecordHeader, usize)> {
 
 pub(crate) struct ProgramView<'a> {
     pub file: &'a BytecodeFile,
-    pub decoded: &'a [crate::decode::DecodedFunction],
+    pub decoded: &'a crate::decode::DecodedCache,
     pub constants: &'a [Value],
     pub captureless: &'a HashMap<u32, Value>,
     pub globals: &'a [Option<Value>],
@@ -2438,6 +2438,80 @@ pub(crate) fn make_live_actor_capability(
         .map_err(|_| "running out of memory".to_string())
 }
 
+pub(crate) enum SendProcessActor {
+    Shared {
+        ty: u32,
+        descriptor: u32,
+        runtime: Arc<SharedActorRuntime>,
+    },
+    External {
+        ty: u32,
+        descriptor: u32,
+        backend: Arc<dyn ActorBackend>,
+    },
+}
+
+impl SendProcessActor {
+    pub(crate) fn into_local(self) -> ProcessActor {
+        let (ty, handle) = match self {
+            Self::Shared {
+                ty,
+                descriptor,
+                runtime,
+            } => (
+                ty,
+                SimHandle::SharedActor {
+                    descriptor,
+                    runtime,
+                },
+            ),
+            Self::External {
+                ty,
+                descriptor,
+                backend,
+            } => (
+                ty,
+                SimHandle::ExternalActor {
+                    descriptor,
+                    backend,
+                },
+            ),
+        };
+        ProcessActor {
+            ty,
+            inner: Rc::new(handle),
+        }
+    }
+
+    pub(crate) fn restore(&self, heap: &Heap) -> Result<Value, mo_heap::HeapError> {
+        let (ty, handle) = match self {
+            Self::Shared {
+                ty,
+                descriptor,
+                runtime,
+            } => (
+                *ty,
+                SimHandle::SharedActor {
+                    descriptor: *descriptor,
+                    runtime: Arc::clone(runtime),
+                },
+            ),
+            Self::External {
+                ty,
+                descriptor,
+                backend,
+            } => (
+                *ty,
+                SimHandle::ExternalActor {
+                    descriptor: *descriptor,
+                    backend: Arc::clone(backend),
+                },
+            ),
+        };
+        heap.alloc_capability(Capability::Simulation, ty, Rc::new(handle))
+    }
+}
+
 pub(crate) struct ProcessActor {
     ty: u32,
     inner: Rc<dyn std::any::Any>,
@@ -2455,6 +2529,28 @@ pub(crate) fn process_actor(value: &Value) -> Option<ProcessActor> {
 }
 
 impl ProcessActor {
+    pub(crate) fn try_into_send(self) -> Result<SendProcessActor, Self> {
+        match self.inner.downcast_ref::<SimHandle>() {
+            Some(SimHandle::SharedActor {
+                descriptor,
+                runtime,
+            }) => Ok(SendProcessActor::Shared {
+                ty: self.ty,
+                descriptor: *descriptor,
+                runtime: Arc::clone(runtime),
+            }),
+            Some(SimHandle::ExternalActor {
+                descriptor,
+                backend,
+            }) => Ok(SendProcessActor::External {
+                ty: self.ty,
+                descriptor: *descriptor,
+                backend: Arc::clone(backend),
+            }),
+            _ => Err(self),
+        }
+    }
+
     pub(crate) fn restore(&self, heap: &Heap) -> Result<Value, mo_heap::HeapError> {
         heap.alloc_capability(Capability::Simulation, self.ty, Rc::clone(&self.inner))
     }

@@ -53,6 +53,7 @@ pub struct HybridServeOptions<'a> {
     pub migration: Option<&'a str>,
     pub unconfined: bool,
     pub limits: Limits,
+    pub schedulers: Option<usize>,
     pub executable: PathBuf,
     pub build_digest: [u8; 32],
 }
@@ -1242,6 +1243,10 @@ pub fn run_serve_hybrid(
             }
         };
         let mut process = Process::new(&image, opts.limits, host);
+        process.set_scheduler_workers(
+            opts.schedulers
+                .unwrap_or_else(mo_vm::default_scheduler_workers),
+        );
         for actor in coord.actor_hosts() {
             if let Some(&svc_idx) = generation.actors_by_name.get(actor.actor_name()) {
                 process.set_external_actor(svc_idx, actor as Arc<dyn ActorBackend>);

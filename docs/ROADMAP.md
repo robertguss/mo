@@ -15,8 +15,8 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 ## Current Position
 
 - **Active Phase:** Phase 6 — Performance, Hot Code Swap, Cranelift & Pressure Testing
-- **Active Milestone:** `6.1` VM & Collection Hot-Path Optimization
-- **Next Required Action:** Profile and optimize VM dispatch and persistent collection hot paths (`List`/`Map`/`Set`/`Text`) with `mo bench` until Mo comfortably beats CPython across `cold-start`, `text-processing`, `list-building`, and `map-updates`.
+- **Active Milestone:** `6.2` Two-Version Bytecode Hot Code Swap for `process`es `[GATE]`
+- **Next Required Action:** Implement BEAM-style current/old module version retention for live processes across reloads at receive and qualified-call boundaries (ratified in `docs/plans/phase-6-design-memo.md`).
 
 | Phase | Focus | Progress | Status |
 | --- | --- | --- | --- |
@@ -25,7 +25,7 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 | **Phase 3** | Thin `HttpServer` Brick & Pure-Mo Web / Arvo | 3 / 3 | Done |
 | **Phase 4** | Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain | 2 / 2 | Done |
 | **Phase 5** | Deterministic Verification Suite (`pstack` in Mo) | 4 / 4 | Done |
-| **Phase 6** | Performance, Hot Code Swap, Cranelift & Pressure Testing | 0 / 4 | In Progress |
+| **Phase 6** | Performance, Hot Code Swap, Cranelift & Pressure Testing | 1 / 4 | In Progress |
 
 ---
 
@@ -201,12 +201,9 @@ Compile high-signal verification practices into deterministic `mo` compiler and 
 
 Make Mo fast, live-upgradable across processes, and battle-tested before any `1.0` claim.
 
-- [ ] **6.1 VM & Collection Hot-Path Optimization**
-  - **Build:** Optimize VM dispatch and persistent `List` / `Map` / `Set` / `Text` hot paths using
-    `mo bench` until Mo comfortably beats CPython across `cold-start`, `text-processing`,
-    `list-building`, and `map-updates`.
-  - **Exit Gate:** Alternating `mo bench` + `bench/performance/` results prove wins over Python
-    with named limiters and zero Lean Core behavioral divergence.
+- [x] **6.1 VM & Collection Hot-Path Optimization + Zero-`unsafe` Multi-Core Scheduler**
+  - **Build:** Optimize VM dispatch (`fast_exec` direct-indexed loop, superinstruction fusions, leaf-op fast paths) and persistent `List` / `Map` / `Set` / `Text` Perceus unique-owner hot paths, plus add a zero-`unsafe` thread-per-core work-stealing multi-core `Scheduler` (`--schedulers N`, `MO_LIMIT_SCHEDULER_WORKERS_MAX = 64`) keeping VOPR `--sim` single-threaded and deterministic.
+  - **Exit Gate:** Alternating `mo bench` + `bench/performance/compare_baselines.py` prove Mo beats Python 3 with non-overlapping ranges across all 4 workloads (`cold-start` 0.48x, `text-processing` 0.63x, `map-updates` 0.67x, `list-building` 0.82x), `--schedulers 1` vs `8` scales 5.74x with zero `unsafe`, and 1,000-seed Lean Core differential check passes.
 
 - [ ] **6.2 Two-Version Bytecode Hot Code Swap for `process`es `[GATE]`**
   - **Build:** BEAM-style current/old module version retention so live processes transition cleanly

@@ -233,6 +233,9 @@ fn run_confined_subprocess(
         cmd.arg("--lib");
         cmd.arg(bytes_to_path(lib).as_os_str());
     }
+    if let Some(sched) = cli.schedulers {
+        cmd.arg("--schedulers").arg(sched.to_string());
+    }
     cmd.arg("--max-heap")
         .arg(cli.limits.heap_size.to_string())
         .arg("--max-stack")
@@ -631,6 +634,10 @@ fn compile_and_run_sandboxed(
     }
 
     let mut process = Process::new(&image, cli.limits, host);
+    process.set_scheduler_workers(
+        cli.schedulers
+            .map_or_else(mo_vm::default_scheduler_workers, |n| n as usize),
+    );
     let outcome = process.call_main_bounded(main_fn, cli.max_work);
     let (ok, code, defect_opt) = match outcome {
         Outcome::Returned(val) => {

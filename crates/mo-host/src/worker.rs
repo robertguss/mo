@@ -72,6 +72,8 @@ enum ProcessCapSeed {
     FakeNetwork(network::SharedFakeNetwork),
     FakeSqlite(sqlite::SharedFakeSqlite),
     FakeCommand(command::FakeCommandCap),
+    LocalRealConsole,
+    FakeHttpServer(http_server::WorkerHttpServer),
 }
 
 pub struct ProcessCapability {
@@ -80,6 +82,26 @@ pub struct ProcessCapability {
 }
 
 impl HostContext {
+    #[must_use]
+    pub fn capability_snapshot_bytes(&self, value: &Value) -> usize {
+        let cap = value.as_capability();
+        match cap.kind {
+            Capability::Args => cap.inner.downcast_ref::<ArgsState>().map_or(0, |args| {
+                args.list.as_list().iter().fold(0usize, |acc, v| {
+                    acc.saturating_add(24).saturating_add(v.as_text().len())
+                })
+            }),
+            Capability::Env => cap.inner.downcast_ref::<EnvState>().map_or(0, |env| {
+                env.map.as_map().iter().fold(0usize, |acc, (k, v)| {
+                    acc.saturating_add(48)
+                        .saturating_add(k.as_text().len())
+                        .saturating_add(v.as_text().len())
+                })
+            }),
+            _ => 0,
+        }
+    }
+
     pub fn fork_worker_host(&self) -> Option<WorkerHost> {
         #[cfg(unix)]
         let duplicate = |fd: &Option<OwnedFd>| match fd {
@@ -130,8 +152,8 @@ impl HostContext {
                 )
             }
             Capability::Console => match cap.inner.downcast_ref::<ConsoleState>()? {
-                ConsoleState::Real => Seed::Console,
-                ConsoleState::Fake(_) => return None,
+                ConsoleState::Real if !self.custom_io => Seed::Console,
+                ConsoleState::Real | ConsoleState::Fake(_) => return None,
             },
             Capability::Clock => Seed::Clock(clock_random::clock_worker_start(value)?),
             Capability::Network => Seed::Network(network::worker_allowed_hosts(value)?),
@@ -195,11 +217,12 @@ impl HostContext {
             });
         }
         let seed = match cap.kind {
-            Capability::Console => {
-                let ConsoleState::Fake(fake) = cap.inner.downcast_ref::<ConsoleState>()? else {
-                    return None;
-                };
-                ProcessCapSeed::FakeConsole(Rc::clone(fake))
+            Capability::Console => match cap.inner.downcast_ref::<ConsoleState>()? {
+                ConsoleState::Fake(fake) => ProcessCapSeed::FakeConsole(Rc::clone(fake)),
+                ConsoleState::Real => ProcessCapSeed::LocalRealConsole,
+            },
+            Capability::HttpServer => {
+                ProcessCapSeed::FakeHttpServer(http_server::fork_fake_http_server(value)?)
             }
             Capability::Clock => ProcessCapSeed::FakeClock(clock_random::fork_fake_clock(value)?),
             Capability::SecureRandom => {
@@ -221,6 +244,16 @@ impl HostContext {
 }
 
 impl ProcessCapability {
+    pub fn try_into_worker(self) -> Result<WorkerCapability, Box<Self>> {
+        match self.seed {
+            ProcessCapSeed::Real(worker) => Ok(worker),
+            other => Err(Box::new(Self {
+                ty: self.ty,
+                seed: other,
+            })),
+        }
+    }
+
     pub fn restore(
         &self,
         host: &mut HostContext,
@@ -268,6 +301,14 @@ impl ProcessCapability {
             ProcessCapSeed::FakeCommand(shared) => {
                 command::restore_fake_command(heap, self.ty, shared)
             }
+            ProcessCapSeed::LocalRealConsole => Ok(heap.alloc_capability(
+                Capability::Console,
+                self.ty,
+                Rc::new(ConsoleState::Real),
+            )?),
+            ProcessCapSeed::FakeHttpServer(seed) => {
+                http_server::restore_worker_http_server(heap, self.ty, seed)
+            }
         }
     }
 }
@@ -305,6 +346,13 @@ impl WorkerHost {
 }
 
 impl WorkerCapability {
+    pub fn into_process_capability(self) -> ProcessCapability {
+        ProcessCapability {
+            ty: self.ty,
+            seed: ProcessCapSeed::Real(self),
+        }
+    }
+
     pub fn restore(
         &self,
         host: &mut HostContext,
@@ -373,3 +421,9 @@ impl WorkerCapability {
         }
     }
 }
+
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<WorkerHost>();
+    assert_send::<WorkerCapability>();
+};

@@ -273,6 +273,7 @@ pub struct HostContext {
     input: Box<dyn BufRead>,
     output: Box<dyn Write>,
     errors: Box<dyn Write>,
+    custom_io: bool,
     terminal_input: bool,
     #[cfg(unix)]
     root_fd: Option<OwnedFd>,
@@ -313,6 +314,7 @@ impl HostContext {
             input: Box::new(BufReader::new(io::stdin())),
             output: Box::new(io::stdout()),
             errors: Box::new(io::stderr()),
+            custom_io: false,
             terminal_input: io::IsTerminal::is_terminal(&io::stdin()),
             #[cfg(unix)]
             root_fd: None,
@@ -401,6 +403,7 @@ impl HostContext {
             input: Box::new(BufReader::new(input)),
             output: Box::new(output),
             errors: Box::new(errors),
+            custom_io: true,
             terminal_input: false,
             #[cfg(unix)]
             root_fd: None,
