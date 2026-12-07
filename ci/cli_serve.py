@@ -190,7 +190,7 @@ def serve_guide():
     guide = (root / "docs/agent-guide.md").read_text(encoding="utf-8")
     guide += "\n" + (root / "docs/agent-operations.md").read_text(encoding="utf-8")
     for sentence in (
-            "`mo serve FILE --port N --data DIR [--allow-host NAME] [--schedulers N]` runs the "
+            "`mo serve FILE --port N --data DIR [--schedulers N] [--allow-host NAME]` runs the "
             "`durable actor` (and paired `main` server if declared) that the program in `FILE` "
             "declares.",
             "`--allow-host NAME` also accepts requests whose `Host` is `NAME`",
