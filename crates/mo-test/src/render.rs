@@ -1295,7 +1295,26 @@ pub fn spec_observation_kind(kind: CheckedSpecKind) -> ObservationKind {
 pub fn is_black_box_source(sources: &SourceMap, span: Span) -> bool {
     sources
         .get(span.file)
-        .is_some_and(|sf| sf.path_lossy().ends_with("_test.mo"))
+        .is_some_and(|sf| mo_check::is_black_box_test_path(sf.path_bytes()))
+}
+
+fn canonical_receipt_path(entry_root: Option<&std::path::Path>, raw: &str) -> String {
+    let p = std::path::Path::new(raw);
+    let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    if let Some(root) = entry_root
+        && let Ok(rel) = resolved.strip_prefix(root)
+    {
+        return rel.to_string_lossy().replace('\\', "/");
+    }
+    p.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| raw.replace('\\', "/"))
+}
+
+fn sanitize_receipt_display(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
 }
 
 #[must_use]
@@ -1303,13 +1322,31 @@ pub fn compute_program_sha256(
     program: &CheckedProgram,
     sources: &SourceMap,
 ) -> (Vec<String>, String) {
-    let mut entries: Vec<(String, &[u8])> = Vec::new();
+    let entry_root = program
+        .modules
+        .modules
+        .first()
+        .and_then(|m| sources.get(m.file))
+        .and_then(|sf| {
+            let p = std::path::PathBuf::from(sf.path_lossy().as_ref());
+            std::fs::canonicalize(&p)
+                .ok()
+                .and_then(|c| c.parent().map(std::path::Path::to_path_buf))
+        });
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     for m in &program.modules.modules {
         if m.library {
             continue;
         }
         if let Some(sf) = sources.get(m.file) {
-            entries.push((sf.path_lossy().into_owned(), sf.bytes()));
+            let display = canonical_receipt_path(entry_root.as_deref(), &sf.path_lossy());
+            entries.push((display, sf.bytes().to_vec()));
+        }
+    }
+    if let Some(ref root) = entry_root {
+        let manifest = root.join("mo.toml");
+        if let Ok(bytes) = std::fs::read(&manifest) {
+            entries.push(("mo.toml".to_string(), bytes));
         }
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1317,10 +1354,10 @@ pub fn compute_program_sha256(
     let mut hasher = Sha256::new();
     let mut files = Vec::with_capacity(entries.len());
     for (path, bytes) in entries {
+        hasher.update((path.len() as u64).to_le_bytes());
         hasher.update(path.as_bytes());
-        hasher.update([0u8]);
-        hasher.update(bytes);
-        hasher.update([0u8]);
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
         files.push(path);
     }
     let digest = hasher.finalize();
@@ -1370,7 +1407,8 @@ pub fn render_test_receipt_text(
     let mut out = String::new();
     out.push_str("\n--- MO VERIFICATION RECEIPT ---\n");
     let _ = writeln!(out, "verdict: {verdict}");
-    let _ = writeln!(out, "files: {}", files.join(", "));
+    let safe_files: Vec<String> = files.iter().map(|f| sanitize_receipt_display(f)).collect();
+    let _ = writeln!(out, "files: {}", safe_files.join(", "));
     let _ = writeln!(out, "sha256: {sha256}");
     let _ = writeln!(
         out,
@@ -1409,21 +1447,25 @@ pub fn render_test_receipt_text(
     if totals.mutants.ran {
         let killed: u32 = totals.mutants.killed.iter().sum();
         let tried = totals.mutants.tried;
-        let kill_rate = if tried == 0 {
-            100.0
-        } else {
-            (f64::from(killed) * 100.0) / f64::from(tried)
-        };
         let scope = if r.mutant_changed_only {
             "changed"
         } else {
             "all"
         };
-        let _ = writeln!(
-            out,
-            "mutants ({scope}): killed={killed}/{} survived={} kill_rate={kill_rate:.1}%",
-            tried, totals.mutants.survived
-        );
+        if tried == 0 {
+            let _ = writeln!(
+                out,
+                "mutants ({scope}): killed={killed}/0 survived={} kill_rate=n/a",
+                totals.mutants.survived
+            );
+        } else {
+            let kill_rate = (f64::from(killed) * 100.0) / f64::from(tried);
+            let _ = writeln!(
+                out,
+                "mutants ({scope}): killed={killed}/{tried} survived={} kill_rate={kill_rate:.1}%",
+                totals.mutants.survived
+            );
+        }
     }
     out
 }
@@ -1485,21 +1527,25 @@ pub fn render_test_receipt_json(
     if totals.mutants.ran {
         let killed: u32 = totals.mutants.killed.iter().sum();
         let tried = totals.mutants.tried;
-        let kill_rate = if tried == 0 {
-            100.0
-        } else {
-            (f64::from(killed) * 100.0) / f64::from(tried)
-        };
         let scope = if r.mutant_changed_only {
             "changed"
         } else {
             "all"
         };
-        let _ = write!(
-            out,
-            "{{\"killed\":{},\"survived\":{},\"tried\":{},\"kill_rate_pct\":{:.1},\"scope\":\"{}\"}}",
-            killed, totals.mutants.survived, tried, kill_rate, scope
-        );
+        if tried == 0 {
+            let _ = write!(
+                out,
+                "{{\"killed\":{},\"survived\":{},\"tried\":0,\"kill_rate_pct\":null,\"scope\":\"{}\"}}",
+                killed, totals.mutants.survived, scope
+            );
+        } else {
+            let kill_rate = (f64::from(killed) * 100.0) / f64::from(tried);
+            let _ = write!(
+                out,
+                "{{\"killed\":{},\"survived\":{},\"tried\":{},\"kill_rate_pct\":{:.1},\"scope\":\"{}\"}}",
+                killed, totals.mutants.survived, tried, kill_rate, scope
+            );
+        }
     } else {
         out.push_str("null");
     }

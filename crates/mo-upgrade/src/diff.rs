@@ -14,7 +14,8 @@ use mo_check::{
     CheckedBody, CheckedFuncId, CheckedFunction, CheckedProgram, CheckedSpecKind,
     FunctionSignature, LibraryMode, LoadOptions, ModuleId, ServiceReply, SourceTypeKind, SymRef,
     TypeId, capability_allowed, check_program, default_embedded_library, default_library_root,
-    find_durable_actor, is_capability_name, load_bundle_with_template, load_program_bytes,
+    find_durable_actor, is_capability_name, load_bundle_with_template,
+    load_program_bytes_with_black_box,
 };
 use mo_codegen::compile_services;
 use mo_core::check_program_services;
@@ -175,6 +176,7 @@ pub(crate) struct Side {
     pub(crate) entry_service: Option<usize>,
     pub(crate) state_schema: [u8; 32],
     pub(crate) has_schema: bool,
+    pub(crate) durable_schemas: BTreeMap<String, ([u8; 32], bool)>,
 }
 
 fn lib_mode_for(library: Option<&Path>) -> LibraryMode {
@@ -187,6 +189,58 @@ fn lib_mode_for(library: Option<&Path>) -> LibraryMode {
     }
 }
 
+fn populate_side_service_schemas(side: &mut Side) {
+    let Some(prog) = side.program.as_ref() else {
+        return;
+    };
+    side.entry_service = find_durable_actor(prog, None).ok();
+    let has_any_durable = prog.services.iter().any(|s| s.is_durable);
+    if !has_any_durable {
+        return;
+    }
+    let mut ldiags = DiagBag::new();
+    let compiled_bc = lower_services(prog, Some(&side.sources), &mut ldiags)
+        .filter(|_| !ldiags.has_any())
+        .and_then(|lowered| {
+            let svcs = (!lowered.services.items.is_empty()).then_some(&lowered.services);
+            if !check_program_services(&lowered.arena, &lowered.program, svcs, &mut ldiags) {
+                return None;
+            }
+            let wire = compile_services(&lowered.arena, &lowered.program, svcs, &mut ldiags)?;
+            load_bytecode(&wire).ok()
+        });
+    for (svc_idx, svc) in prog.services.iter().enumerate() {
+        if !svc.is_durable {
+            continue;
+        }
+        let m = prog.modules.module(svc.module);
+        if m.library || m.name == "UpgradeOld" || m.name.starts_with("UpgradeOld.") {
+            continue;
+        }
+        let aname = &prog.interfaces.symbol(svc.actor_symbol).name;
+        let key = format!("{}.{aname}", m.name);
+        let digest_opt = compiled_bc.as_ref().and_then(|bc| {
+            let bc_svc = bc.services.get(svc_idx)?;
+            let mut sbuf = Vec::new();
+            write_schema(&bc.types, bc_svc.state_type, &mut sbuf)
+                .ok()
+                .map(|()| sha256_bytes(&sbuf))
+        });
+        match digest_opt {
+            Some(digest) => {
+                side.durable_schemas.insert(key, (digest, true));
+                if side.entry_service == Some(svc_idx) {
+                    side.state_schema = digest;
+                    side.has_schema = true;
+                }
+            }
+            None => {
+                side.durable_schemas.insert(key, ([0u8; 32], false));
+            }
+        }
+    }
+}
+
 fn load_side(path: &[u8], library: Option<&Path>) -> Side {
     let mut sources = SourceMap::new();
     let mut diags = DiagBag::new();
@@ -195,7 +249,7 @@ fn load_side(path: &[u8], library: Option<&Path>) -> Side {
         upgrade: false,
         syntax_arena_limit: MO_CLI_CHECK_SIZE as usize,
     };
-    let set = load_program_bytes(&mut sources, path, &opts, &mut diags);
+    let set = load_program_bytes_with_black_box(&mut sources, path, &opts, &mut diags);
     let program = set
         .filter(|_| !diags.has_any())
         .and_then(|s| check_program(Some(&sources), s, &mut diags))
@@ -208,34 +262,9 @@ fn load_side(path: &[u8], library: Option<&Path>) -> Side {
         entry_service: None,
         state_schema: [0u8; 32],
         has_schema: false,
+        durable_schemas: BTreeMap::new(),
     };
-
-    if let Some(ref prog) = side.program {
-        side.entry_service = find_durable_actor(prog, None).ok();
-        if let Some(svc_idx) = side.entry_service {
-            let mut ldiags = DiagBag::new();
-            if let Some(lowered) = lower_services(prog, Some(&side.sources), &mut ldiags)
-                && !ldiags.has_any()
-            {
-                let svcs = (!lowered.services.items.is_empty()).then_some(&lowered.services);
-                if check_program_services(&lowered.arena, &lowered.program, svcs, &mut ldiags)
-                    && let Some(wire) =
-                        compile_services(&lowered.arena, &lowered.program, svcs, &mut ldiags)
-                    && let Ok(bc) = load_bytecode(&wire)
-                    && let Some(bc_svc) = bc.services.get(svc_idx)
-                    && let Some(digest) = {
-                        let mut sbuf = Vec::new();
-                        write_schema(&bc.types, bc_svc.state_type, &mut sbuf)
-                            .ok()
-                            .map(|()| sha256_bytes(&sbuf))
-                    }
-                {
-                    side.state_schema = digest;
-                    side.has_schema = true;
-                }
-            }
-        }
-    }
+    populate_side_service_schemas(&mut side);
     side
 }
 
@@ -274,10 +303,22 @@ fn load_side_with_upgrade_old(
         None,
         &mut diags,
         &mut sources,
-    )?;
-    if diags.has_any() {
+    );
+    if diags.has_any() || checked.is_none() {
+        if diags.has_any() {
+            return Some(Side {
+                sources,
+                diags,
+                program: None,
+                entry_service: None,
+                state_schema: [0u8; 32],
+                has_schema: false,
+                durable_schemas: BTreeMap::new(),
+            });
+        }
         return None;
     }
+    let checked = checked?;
     let mut side = Side {
         sources,
         diags,
@@ -285,34 +326,135 @@ fn load_side_with_upgrade_old(
         entry_service: None,
         state_schema: [0u8; 32],
         has_schema: false,
+        durable_schemas: BTreeMap::new(),
     };
-    if let Some(ref prog) = side.program {
-        side.entry_service = find_durable_actor(prog, None).ok();
-        if let Some(svc_idx) = side.entry_service {
-            let mut ldiags = DiagBag::new();
-            if let Some(lowered) = lower_services(prog, Some(&side.sources), &mut ldiags)
-                && !ldiags.has_any()
-            {
-                let svcs = (!lowered.services.items.is_empty()).then_some(&lowered.services);
-                if check_program_services(&lowered.arena, &lowered.program, svcs, &mut ldiags)
-                    && let Some(wire) =
-                        compile_services(&lowered.arena, &lowered.program, svcs, &mut ldiags)
-                    && let Ok(bc) = load_bytecode(&wire)
-                    && let Some(bc_svc) = bc.services.get(svc_idx)
-                    && let Some(digest) = {
-                        let mut sbuf = Vec::new();
-                        write_schema(&bc.types, bc_svc.state_type, &mut sbuf)
-                            .ok()
-                            .map(|()| sha256_bytes(&sbuf))
-                    }
-                {
-                    side.state_schema = digest;
-                    side.has_schema = true;
+    populate_side_service_schemas(&mut side);
+    Some(side)
+}
+
+fn format_type_norm(
+    prog: &CheckedProgram,
+    ty: TypeId,
+    param_map: &mut BTreeMap<String, usize>,
+    out: &mut String,
+) {
+    let t = prog.signatures.types.get(ty);
+    match t.kind {
+        SourceTypeKind::Parameter => {
+            let next = param_map.len();
+            let idx = *param_map.entry(t.name.clone()).or_insert(next);
+            let _ = write!(out, "T{idx}");
+        }
+        SourceTypeKind::Named => {
+            if let Some(mid) = t.module {
+                let m = prog.modules.module(mid);
+                if !m.library {
+                    out.push_str(&m.name);
+                    out.push('.');
                 }
+            }
+            out.push_str(&t.name);
+            if !t.arguments.is_empty() {
+                out.push('(');
+                for (i, &arg) in t.arguments.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    format_type_norm(prog, arg, param_map, out);
+                }
+                out.push(')');
+            }
+        }
+        SourceTypeKind::Tuple => {
+            out.push('(');
+            for (i, &arg) in t.arguments.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                format_type_norm(prog, arg, param_map, out);
+            }
+            out.push(')');
+        }
+        SourceTypeKind::Function => {
+            out.push_str("fn(");
+            let params = t.arguments.len().saturating_sub(1);
+            for (i, &arg) in t.arguments.iter().take(params).enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                format_type_norm(prog, arg, param_map, out);
+            }
+            out.push_str(") : ");
+            if let Some(&ret) = t.arguments.last() {
+                format_type_norm(prog, ret, param_map, out);
+            } else {
+                out.push_str("Unit");
             }
         }
     }
-    Some(side)
+}
+
+fn format_actor_tool_sig(
+    prog: &CheckedProgram,
+    reply: ServiceReply,
+    sig: &FunctionSignature,
+    out: &mut String,
+) {
+    let rk = match reply {
+        ServiceReply::ReadOnly => "read-only ",
+        ServiceReply::Update => "update ",
+        ServiceReply::ResultUpdate => "result-update ",
+    };
+    out.push_str(rk);
+    let Some(ty_id) = sig.ty else {
+        out.push_str("() : Unit");
+        return;
+    };
+    let ft = prog.signatures.types.get(ty_id);
+    let mut param_map = BTreeMap::new();
+    out.push('(');
+    let params = ft.arguments.len().saturating_sub(1);
+    for (i, &arg) in ft.arguments.iter().take(params).skip(2).enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        format_type_norm(prog, arg, &mut param_map, out);
+    }
+    out.push_str(") : ");
+    let Some(&ret) = ft.arguments.last() else {
+        out.push_str("Unit");
+        return;
+    };
+    let rt = prog.signatures.types.get(ret);
+    match reply {
+        ServiceReply::ReadOnly => format_type_norm(prog, ret, &mut param_map, out),
+        ServiceReply::Update => {
+            if rt.kind == SourceTypeKind::Tuple && rt.arguments.len() == 2 {
+                format_type_norm(prog, rt.arguments[1], &mut param_map, out);
+            } else {
+                format_type_norm(prog, ret, &mut param_map, out);
+            }
+        }
+        ServiceReply::ResultUpdate => {
+            if rt.kind == SourceTypeKind::Named
+                && rt.name == "Result"
+                && rt.arguments.len() == 2
+            {
+                let ok_t = prog.signatures.types.get(rt.arguments[0]);
+                out.push_str("Result(");
+                if ok_t.kind == SourceTypeKind::Tuple && ok_t.arguments.len() == 2 {
+                    format_type_norm(prog, ok_t.arguments[1], &mut param_map, out);
+                } else {
+                    format_type_norm(prog, rt.arguments[0], &mut param_map, out);
+                }
+                out.push_str(", ");
+                format_type_norm(prog, rt.arguments[1], &mut param_map, out);
+                out.push(')');
+            } else {
+                format_type_norm(prog, ret, &mut param_map, out);
+            }
+        }
+    }
 }
 
 fn format_type(prog: &CheckedProgram, ty: TypeId, out: &mut String) {
@@ -450,7 +592,9 @@ fn collect_program_caps(prog: &CheckedProgram) -> Vec<String> {
     }
     for f in &prog.functions {
         let sym = prog.interfaces.symbol(f.symbol);
-        if !prog.modules.module(sym.module).library
+        let m = prog.modules.module(sym.module);
+        if !m.library
+            && !m.is_black_box_test
             && sym.exported
             && let Some(ty) = prog.signatures.functions[f.signature.index()].ty
         {
@@ -553,14 +697,14 @@ fn collect_attenuations(side: &Side, prog: &CheckedProgram) -> Vec<String> {
     for f in &prog.functions {
         let sym = prog.interfaces.symbol(f.symbol);
         let m = prog.modules.module(sym.module);
-        if !m.library {
+        if !m.library && !m.is_black_box_test {
             scan_attenuations_body(&side.sources, &m.syntax.tree, &f.body, &mut set);
         }
     }
     for c in &prog.constants {
         let sym = prog.interfaces.symbol(c.symbol);
         let m = prog.modules.module(sym.module);
-        if !m.library {
+        if !m.library && !m.is_black_box_test {
             scan_attenuations_body(&side.sources, &m.syntax.tree, &c.initializer, &mut set);
         }
     }
@@ -577,7 +721,11 @@ pub(crate) struct PubItem {
 fn collect_public_surface(side: &Side, prog: &CheckedProgram) -> Vec<PubItem> {
     let mut items = Vec::new();
     for (midx, m) in prog.modules.modules.iter().enumerate() {
-        if m.library || m.name == "UpgradeOld" || m.name.starts_with("UpgradeOld.") {
+        if m.library
+            || m.is_black_box_test
+            || m.name == "UpgradeOld"
+            || m.name.starts_with("UpgradeOld.")
+        {
             continue;
         }
         let mid = ModuleId(midx as u32);
@@ -589,23 +737,58 @@ fn collect_public_surface(side: &Side, prog: &CheckedProgram) -> Vec<PubItem> {
             let sym_ref = SymRef::new(mid, mo_check::SymIdx(sidx as u32));
             if sym.decl_kind == SyntaxKind::Actor {
                 let name = format!("{}.{}", m.name, sym.name);
-                let mut sig = String::from("actor");
+                items.push(PubItem {
+                    kind: "actor",
+                    name: name.clone(),
+                    sig: "actor".to_string(),
+                });
                 for asvc in &prog.services {
                     if asvc.actor_symbol != sym_ref {
                         continue;
                     }
-                    sig.push_str(" calls(");
-                    for (ti, tl) in asvc.tools.iter().enumerate() {
-                        if ti > 0 {
-                            sig.push_str(", ");
-                        }
-                        let tsym = prog.interfaces.symbol(prog.function(tl.function).symbol);
-                        sig.push_str(&tsym.name);
+                    for tl in &asvc.tools {
+                        let fn_def = prog.function(tl.function);
+                        let tsym = prog.interfaces.symbol(fn_def.symbol);
+                        let mut call_sig = String::new();
+                        format_actor_tool_sig(
+                            prog,
+                            tl.reply,
+                            &prog.signatures.functions[fn_def.signature.index()],
+                            &mut call_sig,
+                        );
+                        items.push(PubItem {
+                            kind: "actor_call",
+                            name: format!("{name}.{}", tsym.name),
+                            sig: call_sig,
+                        });
                     }
-                    sig.push(')');
+                }
+                continue;
+            }
+            if sym.decl_kind == SyntaxKind::Ability {
+                let name = format!("{}.{}", m.name, sym.name);
+                let mut sig = String::from("ability");
+                if let Some(ab) = prog
+                    .signatures
+                    .abilities
+                    .iter()
+                    .find(|a| a.symbol == sym_ref)
+                {
+                    let mut pmap = BTreeMap::new();
+                    for method in &ab.methods {
+                        let _ = write!(sig, " fn {}(", method.name);
+                        for (pi, &pty) in method.params.iter().enumerate() {
+                            if pi > 0 {
+                                sig.push_str(", ");
+                            }
+                            format_type_norm(prog, pty, &mut pmap, &mut sig);
+                        }
+                        sig.push_str(") : ");
+                        format_type_norm(prog, method.ret_ty, &mut pmap, &mut sig);
+                    }
                 }
                 items.push(PubItem {
-                    kind: "actor",
+                    kind: "ability",
                     name,
                     sig,
                 });
@@ -615,8 +798,22 @@ fn collect_public_surface(side: &Side, prog: &CheckedProgram) -> Vec<PubItem> {
                 continue;
             }
             let name = format!("{}.{}", m.name, sym.name);
+            let arity = prog
+                .signatures
+                .data_signature_by_symbol(sym_ref)
+                .map(|(_, ds)| prog.signatures.types.get(ds.ty).arguments.len())
+                .unwrap_or_else(|| {
+                    prog.signatures
+                        .data
+                        .iter()
+                        .find(|ds| {
+                            let dsym = prog.interfaces.symbol(ds.symbol);
+                            ds.symbol.module == mid && dsym.owner == Some(mo_check::SymIdx(sidx as u32))
+                        })
+                        .map_or(0, |ds| prog.signatures.types.get(ds.ty).arguments.len())
+                });
             let mut sig = format!(
-                "{} {}",
+                "{} {}[arity={arity}]",
                 if sym.insides { "open" } else { "opaque" },
                 if sym.decl_kind == SyntaxKind::Struct {
                     "struct"
@@ -625,6 +822,7 @@ fn collect_public_surface(side: &Side, prog: &CheckedProgram) -> Vec<PubItem> {
                 }
             );
             if sym.insides {
+                let mut pmap = BTreeMap::new();
                 for ds in &prog.signatures.data {
                     let ds_sym = prog.interfaces.symbol(ds.symbol);
                     let belongs = ds.symbol == sym_ref
@@ -641,7 +839,7 @@ fn collect_public_surface(side: &Side, prog: &CheckedProgram) -> Vec<PubItem> {
                                 sig.push_str(fname);
                                 sig.push_str(": ");
                             }
-                            format_type(prog, fl.ty, &mut sig);
+                            format_type_norm(prog, fl.ty, &mut pmap, &mut sig);
                         }
                         sig.push(')');
                     }
@@ -655,20 +853,25 @@ fn collect_public_surface(side: &Side, prog: &CheckedProgram) -> Vec<PubItem> {
         }
     }
 
-    for f in &prog.functions {
+    for (fidx, f) in prog.functions.iter().enumerate() {
         let sym = prog.interfaces.symbol(f.symbol);
         let m = prog.modules.module(sym.module);
-        if m.library || m.name == "UpgradeOld" || m.name.starts_with("UpgradeOld.") || !sym.exported
+        if m.library
+            || m.is_black_box_test
+            || m.name == "UpgradeOld"
+            || m.name.starts_with("UpgradeOld.")
+            || !sym.exported
         {
             continue;
         }
-        let name = format!("{}.{}", m.name, sym.name);
+        let mut name = String::new();
+        append_function_name(&mut name, prog, CheckedFuncId(fidx as u32));
+        let fsig = &prog.signatures.functions[f.signature.index()];
         let mut sig = String::new();
-        format_function_sig(
-            prog,
-            &prog.signatures.functions[f.signature.index()],
-            &mut sig,
-        );
+        if !fsig.type_parameters.is_empty() {
+            let _ = write!(sig, "[arity={}] ", fsig.type_parameters.len());
+        }
+        format_function_sig(prog, fsig, &mut sig);
         items.push(PubItem {
             kind: "function",
             name,
@@ -679,7 +882,12 @@ fn collect_public_surface(side: &Side, prog: &CheckedProgram) -> Vec<PubItem> {
     for c in &prog.constants {
         let sym = prog.interfaces.symbol(c.symbol);
         let m = prog.modules.module(sym.module);
-        if m.library || !sym.exported {
+        if m.library
+            || m.is_black_box_test
+            || m.name == "UpgradeOld"
+            || m.name.starts_with("UpgradeOld.")
+            || !sym.exported
+        {
             continue;
         }
         let name = format!("{}.{}", m.name, sym.name);
@@ -698,14 +906,10 @@ fn collect_public_surface(side: &Side, prog: &CheckedProgram) -> Vec<PubItem> {
         for tl in &svc.tools {
             let fn_def = prog.function(tl.function);
             let tsym = prog.interfaces.symbol(fn_def.symbol);
-            let rk = match tl.reply {
-                ServiceReply::ReadOnly => "read-only ",
-                ServiceReply::Update => "update ",
-                ServiceReply::ResultUpdate => "result-update ",
-            };
-            let mut sig = String::from(rk);
-            format_function_sig(
+            let mut sig = String::new();
+            format_actor_tool_sig(
                 prog,
+                tl.reply,
                 &prog.signatures.functions[fn_def.signature.index()],
                 &mut sig,
             );
@@ -1941,10 +2145,19 @@ pub fn run_diff(opts: &DiffOptions<'_>, output: &mut dyn Write, errors: &mut dyn
         }
     }
 
-    let has_service = old_s.entry_service.is_some() || new_s.entry_service.is_some();
-    let migration_required = old_s.entry_service.is_some()
-        && new_s.entry_service.is_some()
-        && old_s.state_schema != new_s.state_schema;
+    let mut changed_durable_actors: Vec<String> = Vec::new();
+    for (actor_key, &(old_digest, old_ok)) in &old_s.durable_schemas {
+        if let Some(&(new_digest, new_ok)) = new_s.durable_schemas.get(actor_key)
+            && (!old_ok || !new_ok || old_digest != new_digest)
+        {
+            changed_durable_actors.push(actor_key.clone());
+        }
+    }
+    let has_service = !old_s.durable_schemas.is_empty()
+        || !new_s.durable_schemas.is_empty()
+        || old_s.entry_service.is_some()
+        || new_s.entry_service.is_some();
+    let migration_required = !changed_durable_actors.is_empty();
     let state_changed =
         (old_s.entry_service.is_some() != new_s.entry_service.is_some()) || migration_required;
     let mut old_state_type = String::new();
@@ -1976,11 +2189,12 @@ pub fn run_diff(opts: &DiffOptions<'_>, output: &mut dyn Write, errors: &mut dyn
 
     let lib_mode = lib_mode_for(opts.library);
     let (alarms, migration_rehearsal) =
-        crate::diff_alarms::evaluate_trust_receipt_alarms(&crate::diff_alarms::AlarmInputs {
+        crate::alarms::evaluate_trust_receipt_alarms(&crate::alarms::AlarmInputs {
             old_s: &old_s,
             old_p,
             new_s: &new_s,
             new_p,
+            old_caps: &old_caps,
             added_caps: &added_caps,
             old_att: &old_att,
             new_att: &new_att,
@@ -1992,7 +2206,7 @@ pub fn run_diff(opts: &DiffOptions<'_>, output: &mut dyn Write, errors: &mut dyn
             old_matched: &old_matched,
             changed_pub: &changed_pub,
             contracts: &contracts,
-            migration_required,
+            changed_durable_actors: &changed_durable_actors,
             data_dir: opts.data_dir,
             migration: opts.migration,
             library: opts.library,

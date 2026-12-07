@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod diff;
-mod diff_alarms;
+mod alarms;
 pub mod offline;
 pub mod offline_output;
 pub mod rehearse;

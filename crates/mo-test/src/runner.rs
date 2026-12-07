@@ -22,7 +22,7 @@ use mo_vm::{
     VmTrace, render_defect_raw,
 };
 
-use crate::anchors::{check_anchors, program_has_anchors};
+use crate::anchors::{check_anchors_counted, program_has_anchors};
 use crate::chaos;
 use crate::deadline::{Deadline, set_thread_clock_mode, thread_clock_mode};
 use crate::promises::{promises_supported, run_promise_test};
@@ -596,6 +596,30 @@ fn assertion_span(program: &CheckedProgram, spec: &CheckedSpec, failed: Span) ->
     best
 }
 
+pub(crate) fn record_sim_report(
+    sim: &mut crate::render::SimReceiptStats,
+    config: &TestConfig,
+    rep: Option<&mo_vm::SimReport>,
+) {
+    sim.ran = true;
+    sim.chaos |= config.chaos;
+    sim.seed = config.sim_seed;
+    sim.runs += 1;
+    if let Some(r) = rep {
+        for f in &r.faults {
+            if f.kind.starts_with("crash(") {
+                sim.crashes_injected += 1;
+            } else if f.kind.starts_with("duplicate(") {
+                sim.duplicates_injected += 1;
+            } else if f.kind.starts_with("reorder(") {
+                sim.reorders_injected += 1;
+            } else if f.kind.starts_with("timer_storm(") {
+                sim.timer_storms_injected += 1;
+            }
+        }
+    }
+}
+
 pub(crate) fn build_sim_config(
     config: &TestConfig,
     seed: u64,
@@ -727,23 +751,7 @@ fn run_one(
             let sim_cfg = build_sim_config(config, seed, None);
             let (out, _, sim_report, recording) =
                 run_once(chaos_opt.clone(), Some(sim_cfg.clone()));
-            totals.receipt.sim.ran = true;
-            totals.receipt.sim.chaos |= config.chaos;
-            totals.receipt.sim.seed = config.sim_seed;
-            totals.receipt.sim.runs += 1;
-            if let Some(ref rep) = sim_report {
-                for f in &rep.faults {
-                    if f.kind.starts_with("crash(") {
-                        totals.receipt.sim.crashes_injected += 1;
-                    } else if f.kind.starts_with("duplicate(") {
-                        totals.receipt.sim.duplicates_injected += 1;
-                    } else if f.kind.starts_with("reorder(") {
-                        totals.receipt.sim.reorders_injected += 1;
-                    } else if f.kind.starts_with("timer_storm(") {
-                        totals.receipt.sim.timer_storms_injected += 1;
-                    }
-                }
-            }
+            record_sim_report(&mut totals.receipt.sim, config, sim_report.as_ref());
             let Some(out) = out else {
                 outcome_acc = None;
                 break;
@@ -1214,31 +1222,10 @@ fn test_program(
         }
     };
 
-    let anchor_count: u64 = program
-        .specs
-        .iter()
-        .filter(|s| s.kind == CheckedSpecKind::Anchor && !program.modules.module(s.module).library)
-        .count() as u64
-        + program
-            .services
-            .iter()
-            .filter(|s| !program.modules.module(s.module).library)
-            .map(|s| {
-                s.promises
-                    .iter()
-                    .map(|p| p.anchors.len() as u64)
-                    .sum::<u64>()
-            })
-            .sum::<u64>();
-    let diags_before_anchors = diags.len();
-    let started = check_anchors(&image, config.limits, sources, program, diags);
-    totals.receipt.anchors.total += anchor_count;
-    if started {
-        totals.receipt.anchors.passed += anchor_count;
-    } else {
-        let failed_anchors = (diags.len().saturating_sub(diags_before_anchors)) as u64;
-        totals.receipt.anchors.passed += anchor_count.saturating_sub(failed_anchors);
-    }
+    let (started, passed_anchors, total_anchors) =
+        check_anchors_counted(&image, config.limits, sources, program, diags);
+    totals.receipt.anchors.total += total_anchors;
+    totals.receipt.anchors.passed += passed_anchors;
     if let Some(ref mut run) = gated {
         run.started = started;
         run.start_steps = image.trace_steps();

@@ -1172,6 +1172,13 @@ pub fn run_promise_test(
             known = false;
             break;
         }
+        if config.sim {
+            crate::runner::record_sim_report(
+                &mut totals.receipt.sim,
+                config,
+                candidate.sim_report.as_ref(),
+            );
+        }
         if candidate.outcome != TestOutcome::Passed {
             best = candidate;
             best_sim_seed = trial_sim_seed;
@@ -1220,6 +1227,11 @@ pub fn run_promise_test(
                     failed_schedule = true;
                     break;
                 }
+                crate::runner::record_sim_report(
+                    &mut totals.receipt.sim,
+                    config,
+                    next_cand.sim_report.as_ref(),
+                );
                 if next_cand.outcome != TestOutcome::Passed {
                     best = next_cand;
                     best_sim_seed = s_seed;

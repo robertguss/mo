@@ -1,8 +1,10 @@
+use std::path::Path;
+
 use mo_def::limits::{
     MO_LIMIT_FAILURE_RECORDS, MO_LIMIT_UPGRADE_MIGRATION_NAME, MO_LIMIT_UPGRADE_PREVIOUS,
     MO_LIMIT_UPGRADE_REPORT_JSON_BYTES, MO_LIMIT_UPGRADE_RETAINED_BYTES,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::binary::bundle::validate_bundle;
 use crate::binary::compile_context::{read_compile_context, read_compile_metadata};
@@ -194,6 +196,39 @@ impl ServiceStore {
             return Err(StoreStatus::Corrupt);
         }
         Ok(Some((head, snap)))
+    }
+
+    pub fn read_head_snapshot_readonly(path: &Path) -> Result<Option<(u64, StoreRecord)>, StoreStatus> {
+        if !path.is_file() {
+            return Err(StoreStatus::Io);
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_FULL_MUTEX
+                | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|e| map_sqlite_error(&e))?;
+        let _ = conn.busy_timeout(std::time::Duration::ZERO);
+        let _ = conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;");
+        let head: Option<i64> = conn
+            .query_row("SELECT max(sequence) FROM entries", [], |r| r.get(0))
+            .optional()
+            .map_err(|e| map_sqlite_error(&e))?
+            .flatten();
+        let snap_blob: Option<Vec<u8>> = conn
+            .query_row("SELECT record FROM snapshot WHERE id=1", [], |r| r.get(0))
+            .optional()
+            .map_err(|e| map_sqlite_error(&e))?;
+        let Some(bytes) = snap_blob else {
+            return Ok(None);
+        };
+        let snap = decode_frame(StoreRecordKind::State, &bytes).ok_or(StoreStatus::Corrupt)?;
+        let head_seq = head.and_then(|h| u64::try_from(h).ok()).unwrap_or(snap.sequence);
+        if snap.sequence > head_seq {
+            return Err(StoreStatus::Corrupt);
+        }
+        Ok(Some((head_seq, snap)))
     }
 
     pub fn read_program(&self) -> Result<Option<StoredProgram>, StoreStatus> {

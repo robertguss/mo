@@ -217,8 +217,13 @@ fn execute_pipeline(
                 } else {
                     mo_test::render_test_receipt_text(&files, &sha, &out.totals, diags.has_any())
                 };
-                let _ = output.write_all(text.as_bytes());
-                let _ = output.flush();
+                if output.write_all(text.as_bytes()).is_err() || output.flush().is_err() {
+                    let _ = diags.push(Diagnostic::new(
+                        ErrorCode::ToolPipeline,
+                        Span::NONE,
+                        "could not write verification receipt",
+                    ));
+                }
             }
             return out;
         }
@@ -238,8 +243,13 @@ fn execute_pipeline(
             } else {
                 mo_test::render_test_receipt_text(&files, &sha, &out.totals, diags.has_any())
             };
-            let _ = output.write_all(text.as_bytes());
-            let _ = output.flush();
+            if output.write_all(text.as_bytes()).is_err() || output.flush().is_err() {
+                let _ = diags.push(Diagnostic::new(
+                    ErrorCode::ToolPipeline,
+                    Span::NONE,
+                    "could not write verification receipt",
+                ));
+            }
         }
         return out;
     }
@@ -696,10 +706,17 @@ pub fn execute_cli(
             };
             let out_path = bytes_to_path(out_raw);
             let old_bundle = cli.old_bundle.as_deref().map(bytes_to_path);
-            let migration = cli
-                .migration
-                .as_deref()
-                .and_then(|b| std::str::from_utf8(b).ok());
+            let migration = match cli.migration.as_deref() {
+                None => None,
+                Some(raw) => match std::str::from_utf8(raw) {
+                    Ok(s) => Some(s),
+                    Err(_) => {
+                        let _ = writeln!(errors, "mo diff: --migrate must be valid UTF-8");
+                        let _ = errors.flush();
+                        return 2;
+                    }
+                },
+            };
             let ctx_in = cli.compile_context.as_deref().map(bytes_to_path);
             let ctx_out_buf = {
                 let mut os = out_path.as_os_str().to_os_string();
@@ -1078,10 +1095,17 @@ pub fn execute_cli(
             let artifact = bytes_to_path(art_raw);
             let old_bundle = bytes_to_path(old_raw);
             let candidate = bytes_to_path(cand_raw);
-            let migration = cli
-                .migration
-                .as_deref()
-                .and_then(|b| std::str::from_utf8(b).ok());
+            let migration = match cli.migration.as_deref() {
+                None => None,
+                Some(raw) => match std::str::from_utf8(raw) {
+                    Ok(s) => Some(s),
+                    Err(_) => {
+                        let _ = writeln!(errors, "mo diff: --migrate must be valid UTF-8");
+                        let _ = errors.flush();
+                        return 2;
+                    }
+                },
+            };
             let compile_context = cli.compile_context.as_deref().map(bytes_to_path);
             let lib_dir = cli.library.as_deref().map(bytes_to_path);
             let build_digest = runtime_identity_digest().unwrap_or([0u8; 32]);
@@ -1125,10 +1149,17 @@ pub fn execute_cli(
         Command::Diff => {
             let lib_dir = cli.library.as_deref().map(bytes_to_path);
             let data_dir = cli.data.as_deref().map(bytes_to_path);
-            let migration = cli
-                .migration
-                .as_deref()
-                .and_then(|b| std::str::from_utf8(b).ok());
+            let migration = match cli.migration.as_deref() {
+                None => None,
+                Some(raw) => match std::str::from_utf8(raw) {
+                    Ok(s) => Some(s),
+                    Err(_) => {
+                        let _ = writeln!(errors, "mo diff: --migrate must be valid UTF-8");
+                        let _ = errors.flush();
+                        return 2;
+                    }
+                },
+            };
             let (old_file, new_file) = if cli.files.len() == 2 {
                 (Some(cli.file(0)), cli.file(1))
             } else {
