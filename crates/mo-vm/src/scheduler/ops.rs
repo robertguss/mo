@@ -893,7 +893,7 @@ impl Scheduler<'_, '_, '_> {
             .inner
             .downcast_ref::<u64>()
             .unwrap_or(&u64::MAX);
-        if target_pid == 0 {
+        if target_pid == self.active_main_pid {
             self.finish_proc_err(
                 pid,
                 req.dest_reg,
@@ -1743,9 +1743,9 @@ impl Scheduler<'_, '_, '_> {
     }
 
     pub(super) fn handle_oom(&mut self, pid: u64) {
-        if pid == 0 {
+        if pid == self.active_main_pid {
             let defect = self.build_proc_defect(
-                0,
+                pid,
                 "running out of memory".to_string(),
                 Some("--max-heap"),
                 self.root_limits.heap_size,
@@ -1758,8 +1758,8 @@ impl Scheduler<'_, '_, '_> {
     }
 
     pub(super) fn fail_bug(&mut self, pid: u64, reason: &str) {
-        if pid == 0 {
-            let defect = self.build_proc_defect(0, reason.to_string(), None, 0, None);
+        if pid == self.active_main_pid {
+            let defect = self.build_proc_defect(pid, reason.to_string(), None, 0, None);
             self.root_outcome = Some(ControlledOutcome::Stopped(defect));
         } else {
             self.terminate_process(pid, ExitReason::stopped(reason));
@@ -1771,12 +1771,12 @@ impl Scheduler<'_, '_, '_> {
     }
 
     pub(super) fn handle_host_error(&mut self, pid: u64, err: HostError) {
-        if pid == 0 {
+        if pid == self.active_main_pid {
             let defect = match err {
                 HostError::OutOfMemory {
                     value_bytes_limit: false,
                 } => self.build_proc_defect(
-                    0,
+                    pid,
                     "running out of memory".to_string(),
                     Some("--max-heap"),
                     self.root_limits.heap_size,
@@ -1785,20 +1785,20 @@ impl Scheduler<'_, '_, '_> {
                 HostError::OutOfMemory {
                     value_bytes_limit: true,
                 } => self.build_proc_defect(
-                    0,
+                    pid,
                     "running out of memory: MO_LIMIT_VALUE_BYTES".to_string(),
                     None,
                     0,
                     None,
                 ),
                 HostError::Bug { reason, detail } => {
-                    self.build_proc_defect(0, reason.to_string(), None, 0, detail)
+                    self.build_proc_defect(pid, reason.to_string(), None, 0, detail)
                 }
                 HostError::Internal { reason } => {
-                    self.build_proc_defect(0, reason.to_string(), None, 0, None)
+                    self.build_proc_defect(pid, reason.to_string(), None, 0, None)
                 }
                 HostError::UnimplementedCapability(cap) => self.build_proc_defect(
-                    0,
+                    pid,
                     format!("unimplemented capability: {}", cap.name()),
                     None,
                     0,

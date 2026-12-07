@@ -42,7 +42,7 @@ impl Scheduler<'_, '_, '_> {
                 self.live_children
             ));
         }
-        let actual_children = self.procs.keys().filter(|&&p| p != 0).count();
+        let actual_children = self.procs.values().filter(|p| p.budget.is_some()).count();
         if actual_children != self.live_children {
             return Err(format!(
                 "live_children mismatch: tracked={}, actual={actual_children}",

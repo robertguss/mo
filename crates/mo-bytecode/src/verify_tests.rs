@@ -2613,3 +2613,135 @@ fn stdlib_struct_requires_record_layout_and_network_error_requires_field_types()
     );
     assert_reject(&b, "host signature or capability");
 }
+
+#[test]
+fn process_swap_and_code_upgraded_verification_accepts_valid_and_rejects_malformed() {
+    let build_swap = |swap_err_cases: &[&str], mismatch_state: bool| {
+        let mut b = BcBuilder::new();
+        let unit = b.add_prim(TypeKind::Unit);
+        let int = b.add_prim(TypeKind::Int);
+        let text = b.add_prim(TypeKind::Text);
+        let mbox_idx = b.types.len() as u32;
+        b.types.push(TypeDef {
+            kind: TypeKind::Capability,
+            parameters: vec![int],
+            result: 0,
+            function: 0,
+            capability: Some(Capability::Mailbox),
+            name_idx: None,
+            name: None,
+            fields: Vec::new(),
+            cases: Vec::new(),
+            is_reference: true,
+            has_fields: false,
+        });
+        let loop_state_ty = if mismatch_state { text } else { int };
+        let fn_ty = b.add_fn_type(vec![mbox_idx, loop_state_ty], unit);
+        let cases: Vec<CaseSpec<'_>> = swap_err_cases.iter().map(|name| (*name, vec![])).collect();
+        let swap_err = b.add_choice("Process.SwapError", &cases);
+        let res_ty = b.add_choice(
+            "Result",
+            &[("Ok", vec![(None, unit)]), ("Error", vec![(None, swap_err)])],
+        );
+        let mut body = Vec::new();
+        emit(
+            &mut body,
+            Opcode::Host,
+            3,
+            &[3, HostOpId::ProcessSwap as u32, 0, 1, 2],
+        );
+        emit(&mut body, Opcode::Ret, 0, &[3]);
+        b.add_fn(
+            "do_swap",
+            FunctionKind::Function,
+            false,
+            vec![
+                (mbox_idx, ParamOwnership::Borrowed),
+                (fn_ty, ParamOwnership::Borrowed),
+                (int, ParamOwnership::Borrowed),
+            ],
+            res_ty,
+            vec![],
+            vec![mbox_idx, fn_ty, int, res_ty],
+            body,
+        );
+        b
+    };
+
+    build_swap(
+        &[
+            "NotOwner",
+            "EntryNotFound",
+            "SchemaMismatch",
+            "UntransferableState",
+        ],
+        false,
+    )
+    .load_checked()
+    .expect("valid ProcessSwap hostop must verify");
+
+    assert_reject(
+        &build_swap(&["NotOwner", "EntryNotFound", "SchemaMismatch"], false),
+        "host signature or capability",
+    );
+
+    assert_reject(
+        &build_swap(
+            &[
+                "NotOwner",
+                "EntryNotFound",
+                "SchemaMismatch",
+                "UntransferableState",
+            ],
+            true,
+        ),
+        "host signature or capability",
+    );
+
+    let mut b_ok = BcBuilder::new();
+    let procs = b_ok.add_cap(Capability::Processes);
+    let bool_ty = b_ok.add_prim(TypeKind::Bool);
+    let mut code_ok = Vec::new();
+    emit(
+        &mut code_ok,
+        Opcode::Host,
+        1,
+        &[1, HostOpId::ProcessCodeUpgraded as u32, 0],
+    );
+    emit(&mut code_ok, Opcode::Ret, 0, &[1]);
+    b_ok.add_fn(
+        "is_upgraded",
+        FunctionKind::Function,
+        false,
+        vec![(procs, ParamOwnership::Borrowed)],
+        bool_ty,
+        vec![],
+        vec![procs, bool_ty],
+        code_ok,
+    );
+    b_ok.load_checked()
+        .expect("valid ProcessCodeUpgraded hostop must verify");
+
+    let mut b_bad = BcBuilder::new();
+    let procs_bad = b_bad.add_cap(Capability::Processes);
+    let int_bad = b_bad.add_prim(TypeKind::Int);
+    let mut code_bad = Vec::new();
+    emit(
+        &mut code_bad,
+        Opcode::Host,
+        1,
+        &[1, HostOpId::ProcessCodeUpgraded as u32, 0],
+    );
+    emit(&mut code_bad, Opcode::Ret, 0, &[1]);
+    b_bad.add_fn(
+        "bad_upgraded",
+        FunctionKind::Function,
+        false,
+        vec![(procs_bad, ParamOwnership::Borrowed)],
+        int_bad,
+        vec![],
+        vec![procs_bad, int_bad],
+        code_bad,
+    );
+    assert_reject(&b_bad, "host signature or capability");
+}

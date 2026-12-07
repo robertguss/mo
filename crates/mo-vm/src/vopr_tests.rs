@@ -106,6 +106,7 @@ fn make_test_scheduler<'a>(
         trace_scheduling: false,
         bound_caps: Vec::new(),
         procs,
+        active_main_pid: 0,
         live_children: 0,
         ready_queue,
         mailboxes: HashMap::new(),

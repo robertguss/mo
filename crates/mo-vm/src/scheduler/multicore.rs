@@ -235,6 +235,7 @@ struct CoordState {
     old_process_count: usize,
     pending_drain: Option<PendingDrain>,
     procs: HashMap<u64, ProcMeta>,
+    active_main_pid: u64,
     mailboxes: HashMap<u64, SharedMailbox>,
     monitors: HashMap<u64, MonitorEntry>,
     last_exit_reasons: HashMap<u64, ExitReason>,
@@ -539,7 +540,7 @@ impl CoordState {
         let mut queue = VecDeque::new();
         queue.push_back((initial_pid, initial_reason));
         while let Some((dead_pid, reason)) = queue.pop_front() {
-            if dead_pid == 0 {
+            if dead_pid == self.active_main_pid {
                 wakes.push((
                     0,
                     WorkerEvent::RootKilled {
@@ -553,8 +554,8 @@ impl CoordState {
             };
             let dead_gen = dead.generation;
             self.record_exit_reason(dead_pid, reason.clone());
-            self.live_children = self.live_children.saturating_sub(1);
             if let Some(budget) = dead.budget.take() {
+                self.live_children = self.live_children.saturating_sub(1);
                 budget.release();
             }
             if let Some(w) = dead.owner_worker {
@@ -657,7 +658,7 @@ impl CoordState {
         queue: &mut VecDeque<(u64, ExitReason)>,
         overflow_pid: u64,
     ) {
-        if overflow_pid == 0 {
+        if overflow_pid == self.active_main_pid {
             wakes.push((
                 0,
                 WorkerEvent::RootKilled {
@@ -888,6 +889,7 @@ struct WorkerRuntime<'a, 'k, 'f> {
     host: &'a mut HostContext,
     keep_running: Option<&'k mut (dyn FnMut() -> bool + 'f)>,
     procs: HashMap<u64, LocalProc<'a>>,
+    active_main_pid: u64,
     ready: VecDeque<u64>,
     dropped_mailboxes: Rc<RefCell<Vec<u64>>>,
     timers: BTreeMap<(u64, u64), LocalTimerEvent>,
@@ -1164,7 +1166,8 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
             }
             WorkerEvent::RootKilled { reason } => {
                 if self.worker_id == 0 && self.root_outcome.is_none() {
-                    let defect = self.build_proc_defect(0, reason, None, 0, None);
+                    let defect =
+                        self.build_proc_defect(self.active_main_pid, reason, None, 0, None);
                     self.root_outcome = Some(ControlledOutcome::Stopped(defect));
                 }
             }
@@ -1674,7 +1677,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
             }
 
             if self.worker_id == 0 {
-                if !self.procs.contains_key(&0) {
+                if !self.procs.contains_key(&self.active_main_pid) {
                     return Some(
                         self.root_outcome
                             .take()
@@ -1692,7 +1695,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
 
             if self.set_idle_and_check_deadlock() {
                 return Some(ControlledOutcome::Stopped(self.build_proc_defect(
-                    0,
+                    self.active_main_pid,
                     "internal error: scheduler deadlock".to_string(),
                     None,
                     0,
@@ -1869,7 +1872,8 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                         }
                     }
                     self.deliver_split_wakes(wakes);
-                    let _ = reply.send(Ok(new_gen_id));
+                    let spawn_res = self.spawn_upgraded_main().map(|()| new_gen_id);
+                    let _ = reply.send(spawn_res);
                 }
             }
         }
@@ -1877,7 +1881,6 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
 
     fn check_pending_drain(&mut self) {
         let mut wakes = Vec::new();
-        let mut need_reenter_root = false;
         let mut purge_reply = None;
         {
             let mut st = self
@@ -1905,8 +1908,9 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                     let _ = drain.reply.send(Err(pinned));
                 } else {
                     let count = pinned.len();
+                    let active_main = st.active_main_pid;
                     for pid in pinned {
-                        if pid != 0 && st.procs.contains_key(&pid) {
+                        if pid != active_main && st.procs.contains_key(&pid) {
                             st.terminate_process(
                                 &mut wakes,
                                 pid,
@@ -1915,77 +1919,21 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                             );
                         }
                     }
-                    let cur_id = st.current_gen.id;
-                    if st.procs.get(&0).is_some_and(|p| p.generation != cur_id) {
-                        need_reenter_root = true;
-                    }
                     purge_reply = Some((drain.reply, count));
                 }
             }
         }
         self.deliver_split_wakes(wakes);
-        if need_reenter_root {
-            let _ = self.reenter_main_in_current();
-        }
         if let Some((reply, count)) = purge_reply {
             let _ = reply.send(Ok(DrainOutcome::Purged { count }));
         }
     }
 
-    fn reenter_main_in_current(&mut self) -> Result<(), String> {
+    fn spawn_upgraded_main(&mut self) -> Result<(), String> {
         self.sync_code_server();
         let cur_id = self.code_server.current_id();
-        let mut wakes = Vec::new();
-        if let Some(mut dead_local) = self.procs.remove(&0) {
-            self.cancel_local_wait(&mut dead_local.state);
-            drop(dead_local);
-            self.drain_dropped_mailboxes();
-        }
-        {
-            let mut st = self
-                .hub
-                .state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(meta) = st.procs.get_mut(&0) {
-                let old_gen = meta.generation;
-                let prev_wait = std::mem::replace(&mut meta.wait, MetaWait::None);
-                let owned_mboxes = std::mem::take(&mut meta.owned_mailboxes);
-                let outgoing_mons = std::mem::take(&mut meta.outgoing_monitors);
-                meta.trap_exits_mailboxes.clear();
-                meta.generation = cur_id;
-                meta.code_swap_pending = false;
-                st.cancel_meta_wait(0, prev_wait);
-                for mbox_id in owned_mboxes {
-                    st.close_mailbox(&mut wakes, mbox_id);
-                }
-                for mon_id in outgoing_mons {
-                    if let Some(entry) = st.monitors.remove(&mon_id) {
-                        if let Some(target) = st.procs.get_mut(&entry.target_pid) {
-                            target.incoming_monitors.remove(&mon_id);
-                        }
-                        if let Some(slot) = st.mailboxes.get_mut(&entry.dest_mailbox_id) {
-                            slot.attached_monitors.remove(&mon_id);
-                        }
-                    }
-                }
-                if old_gen != cur_id {
-                    st.release_old_process_slot(&mut wakes, self.hub.worker_count);
-                }
-            }
-        }
-        self.deliver_split_wakes(wakes);
-
         let cur = self.code_server.current();
         let Some(main_fn) = cur.main_fn else {
-            let defect = self.build_proc_defect(
-                0,
-                "new code generation has no main entry".to_string(),
-                None,
-                0,
-                None,
-            );
-            self.root_outcome = Some(ControlledOutcome::Stopped(defect));
             return Err("new code generation has no main entry".to_string());
         };
         let new_heap = Heap::new_with_hash_key(self.hub.root_limits.heap_size, self.hub.root_hash_key);
@@ -2001,8 +1949,36 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
         match built {
             Ok((stack, stack_bytes)) => {
                 let init_vals = stack.regs.clone();
+                let new_pid = {
+                    let mut st = self
+                        .hub
+                        .state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let pid = st.next_pid;
+                    st.next_pid += 1;
+                    st.procs.insert(
+                        pid,
+                        ProcMeta {
+                            generation: cur_id,
+                            code_swap_pending: false,
+                            owner_worker: Some(0),
+                            wait: MetaWait::None,
+                            owned_mailboxes: Vec::new(),
+                            trap_exits_mailboxes: Vec::new(),
+                            links: BTreeSet::new(),
+                            outgoing_monitors: BTreeSet::new(),
+                            incoming_monitors: BTreeSet::new(),
+                            stop_waiters: Vec::new(),
+                            budget: None,
+                            pending_events: VecDeque::new(),
+                        },
+                    );
+                    st.active_main_pid = pid;
+                    pid
+                };
                 self.procs.insert(
-                    0,
+                    new_pid,
                     LocalProc {
                         generation: cur_id,
                         heap: ProcHeap::Owned(new_heap),
@@ -2012,6 +1988,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                         state: LocalProcState::Runnable,
                     },
                 );
+                self.active_main_pid = new_pid;
                 for val in &init_vals {
                     if let Value::Ref(r) = val
                         && let HeapObj::Capability(cap) = r.obj()
@@ -2025,7 +2002,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                         }
                     }
                 }
-                self.ready.push_back(0);
+                self.ready.push_back(new_pid);
                 Ok(())
             }
             Err(defect) => {
@@ -2131,17 +2108,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
     }
 
     fn handle_process_done(&mut self, pid: u64, outcome: ControlledOutcome) {
-        if pid == 0 {
-            if matches!(outcome, ControlledOutcome::Returned(_))
-                && self
-                    .procs
-                    .get(&0)
-                    .is_some_and(|p| p.generation != self.code_server.current_id())
-                && self.code_server.current().main_fn.is_some()
-            {
-                let _ = self.reenter_main_in_current();
-                return;
-            }
+        if self.worker_id == 0 && pid == self.active_main_pid {
             self.root_outcome = Some(outcome);
             return;
         }
@@ -3569,7 +3536,13 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
             .inner
             .downcast_ref::<u64>()
             .unwrap_or(&u64::MAX);
-        if target_pid == 0 {
+        let active_main = self
+            .hub
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active_main_pid;
+        if target_pid == active_main {
             self.finish_unit_enum_err(
                 pid,
                 req.dest_reg,
@@ -4910,9 +4883,9 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
     }
 
     fn handle_oom(&mut self, pid: u64) {
-        if pid == 0 {
+        if self.worker_id == 0 && pid == self.active_main_pid {
             let defect = self.build_proc_defect(
-                0,
+                pid,
                 "running out of memory".to_string(),
                 Some("--max-heap"),
                 self.hub.root_limits.heap_size,
@@ -4925,8 +4898,8 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
     }
 
     fn fail_bug(&mut self, pid: u64, reason: &str) {
-        if pid == 0 {
-            let defect = self.build_proc_defect(0, reason.to_string(), None, 0, None);
+        if self.worker_id == 0 && pid == self.active_main_pid {
+            let defect = self.build_proc_defect(pid, reason.to_string(), None, 0, None);
             self.root_outcome = Some(ControlledOutcome::Stopped(defect));
         } else {
             self.terminate_in_hub(pid, ExitReason::stopped(reason));
@@ -4934,12 +4907,12 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
     }
 
     fn handle_host_error(&mut self, pid: u64, err: HostError) {
-        if pid == 0 {
+        if self.worker_id == 0 && pid == self.active_main_pid {
             let defect = match err {
                 HostError::OutOfMemory {
                     value_bytes_limit: false,
                 } => self.build_proc_defect(
-                    0,
+                    pid,
                     "running out of memory".to_string(),
                     Some("--max-heap"),
                     self.hub.root_limits.heap_size,
@@ -4948,20 +4921,20 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 HostError::OutOfMemory {
                     value_bytes_limit: true,
                 } => self.build_proc_defect(
-                    0,
+                    pid,
                     "running out of memory: MO_LIMIT_VALUE_BYTES".to_string(),
                     None,
                     0,
                     None,
                 ),
                 HostError::Bug { reason, detail } => {
-                    self.build_proc_defect(0, reason.to_string(), None, 0, detail)
+                    self.build_proc_defect(pid, reason.to_string(), None, 0, detail)
                 }
                 HostError::Internal { reason } => {
-                    self.build_proc_defect(0, reason.to_string(), None, 0, None)
+                    self.build_proc_defect(pid, reason.to_string(), None, 0, None)
                 }
                 HostError::UnimplementedCapability(cap) => self.build_proc_defect(
-                    0,
+                    pid,
                     format!("unimplemented capability: {}", cap.name()),
                     None,
                     0,
@@ -5162,6 +5135,7 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
         old_process_count: sched.old_process_count,
         pending_drain: sched.pending_drain.take(),
         procs: coord_procs,
+        active_main_pid: sched.active_main_pid,
         mailboxes: coord_mailboxes,
         monitors: std::mem::take(&mut sched.monitors),
         last_exit_reasons: std::mem::take(&mut sched.last_exit_reasons),
@@ -5266,6 +5240,7 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
                     host: &mut worker_host_ctx,
                     keep_running: None,
                     procs: HashMap::new(),
+                    active_main_pid: 0,
                     ready: VecDeque::new(),
                     dropped_mailboxes: Rc::new(RefCell::new(Vec::new())),
                     timers: BTreeMap::new(),
@@ -5295,6 +5270,7 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
         host: sched.host,
         keep_running: sched.keep_running.take(),
         procs: local_procs,
+        active_main_pid: sched.active_main_pid,
         ready: std::mem::take(&mut sched.ready_queue),
         dropped_mailboxes: Rc::clone(&sched.dropped_mailboxes),
         timers: BTreeMap::new(),
@@ -5327,7 +5303,7 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
             root_rt.drain_inbox_events();
             root_rt.fire_due_timers();
             if let Some(pid) = root_rt.ready.pop_front()
-                && pid != 0
+                && pid != root_rt.active_main_pid
                 && root_rt.procs.contains_key(&pid)
             {
                 root_rt.run_process_slice(pid);
@@ -5353,9 +5329,14 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
         let _ = handle.join();
     }
     root_rt.shutdown_local_procs();
+    let final_main_pid = root_rt.active_main_pid;
     let child_pids: Vec<u64> = {
         let st = hub.state.lock().unwrap_or_else(PoisonError::into_inner);
-        st.procs.keys().copied().filter(|&p| p != 0).collect()
+        st.procs
+            .keys()
+            .copied()
+            .filter(|&p| p != final_main_pid)
+            .collect()
     };
     for cpid in child_pids {
         root_rt.terminate_in_hub(cpid, ExitReason::Killed);
@@ -5363,7 +5344,7 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
     let root_mboxes: Vec<u64> = {
         let st = hub.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.procs
-            .get(&0)
+            .get(&final_main_pid)
             .map(|p| p.owned_mailboxes.clone())
             .unwrap_or_default()
     };

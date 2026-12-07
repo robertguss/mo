@@ -115,7 +115,7 @@ impl Scheduler<'_, '_, '_> {
     }
 
     pub(super) fn is_supervised(&self, pid: u64) -> bool {
-        if pid == 0 {
+        if pid == self.active_main_pid {
             return false;
         }
         let Some(proc) = self.procs.get(&pid) else {
@@ -130,7 +130,7 @@ impl Scheduler<'_, '_, '_> {
     }
 
     pub(super) fn should_inject_message_crash(&mut self, pid: u64, mailbox_id: u64) -> bool {
-        if pid == 0 {
+        if pid == self.active_main_pid {
             return false;
         }
         let (rate, allow_unsupervised) = match &self.driver {
@@ -313,10 +313,10 @@ impl Scheduler<'_, '_, '_> {
     }
 
     pub(super) fn handle_signal_overflow(&mut self, owner_pid: u64) {
-        if owner_pid == 0 {
+        if owner_pid == self.active_main_pid {
             if self.root_outcome.is_none() {
                 let defect = self.build_proc_defect(
-                    0,
+                    owner_pid,
                     "mailbox signal queue limit exceeded".to_string(),
                     None,
                     MO_LIMIT_PROCESS_MAILBOX_SIGNALS as usize,

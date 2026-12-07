@@ -364,3 +364,70 @@ fn extract_forwarding_callee(
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Limits;
+    use mo_bytecode::types::TypeTable;
+    use mo_bytecode::{
+        BYTECODE_FLAGS_NONE, BYTECODE_MAGIC, BYTECODE_MAJOR, BYTECODE_MINOR, BytecodeFile, Header,
+    };
+
+    fn dummy_image() -> Image {
+        let file = BytecodeFile {
+            header: Header {
+                magic: BYTECODE_MAGIC,
+                major: BYTECODE_MAJOR,
+                minor: BYTECODE_MINOR,
+                flags: BYTECODE_FLAGS_NONE,
+                checksum: 0,
+            },
+            program_checksum: 0,
+            strings: Vec::new(),
+            types: TypeTable::from_raw(Vec::new(), Vec::new()),
+            constants: Vec::new(),
+            globals: Vec::new(),
+            init: Vec::new(),
+            functions: Vec::new(),
+            code_offsets: Vec::new(),
+            modules: Vec::new(),
+            files: Vec::new(),
+            debug: Vec::new(),
+            services: Vec::new(),
+        };
+        Image::init(file, Limits::default()).expect("dummy image")
+    }
+
+    #[test]
+    fn two_version_promotion_lookup_and_reclamation() {
+        let mut server =
+            CodeServer::new_upgradable(dummy_image(), 0, HashMap::new(), HashMap::new());
+        assert_eq!(server.current_id(), 1);
+        assert!(!server.has_old());
+        assert!(server.get(1).is_some());
+        assert!(server.get(2).is_none());
+
+        let gen2 = CodeGeneration::owned(2, dummy_image(), Some(0), HashMap::new(), HashMap::new());
+        server.promote(gen2);
+        assert_eq!(server.current_id(), 2);
+        assert!(server.has_old());
+        assert_eq!(server.old().map(|g| g.id), Some(1));
+        assert!(server.get(1).is_some());
+        assert!(server.get(2).is_some());
+
+        assert!(server.reclaim_old());
+        assert!(!server.has_old());
+        assert!(!server.reclaim_old());
+        assert!(server.get(1).is_none());
+        assert!(server.get(2).is_some());
+
+        let gen3 = CodeGeneration::owned(3, dummy_image(), Some(0), HashMap::new(), HashMap::new());
+        server.promote(gen3);
+        assert_eq!(server.current_id(), 3);
+        assert_eq!(server.old().map(|g| g.id), Some(2));
+        assert!(server.get(1).is_none());
+        assert!(server.get(2).is_some());
+        assert!(server.get(3).is_some());
+    }
+}

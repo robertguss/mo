@@ -106,6 +106,7 @@ pub(crate) struct Scheduler<'a, 'k, 'f> {
     pub(crate) trace_scheduling: bool,
     pub(crate) bound_caps: Vec<Arc<ProcessesCap>>,
     pub(crate) procs: HashMap<u64, ProcessVm<'a>>,
+    pub(crate) active_main_pid: u64,
     pub(crate) live_children: usize,
     pub(crate) ready_queue: VecDeque<u64>,
     pub(crate) mailboxes: HashMap<u64, MailboxSlot>,
@@ -380,6 +381,7 @@ impl<'a, 'k, 'f> Scheduler<'a, 'k, 'f> {
             trace_scheduling: false,
             bound_caps: Vec::new(),
             procs,
+            active_main_pid: 0,
             live_children: 0,
             ready_queue,
             mailboxes: HashMap::new(),
@@ -464,6 +466,7 @@ impl<'a, 'k, 'f> Scheduler<'a, 'k, 'f> {
             trace_scheduling: false,
             bound_caps: Vec::new(),
             procs,
+            active_main_pid: 0,
             live_children: 0,
             ready_queue,
             mailboxes: HashMap::new(),
@@ -572,6 +575,9 @@ impl<'a, 'k, 'f> Scheduler<'a, 'k, 'f> {
             || self.host.chaos().is_some()
             || self.work_remaining.is_some_and(|w| w != u64::MAX)
             || self.live_children != 0
+            || self.procs.len() != 1
+            || self.active_main_pid != 0
+            || self.code_server.has_old()
             || !self.timers.is_empty()
             || self.driver.in_flight_io() != 0
             || !self.fake_http_waiters.is_empty()
@@ -598,7 +604,7 @@ impl<'a, 'k, 'f> Scheduler<'a, 'k, 'f> {
     fn scan_initial_caps(&mut self) {
         let vals: Vec<Value> = self
             .procs
-            .get(&0)
+            .get(&self.active_main_pid)
             .map(|p| p.stack.regs.clone())
             .unwrap_or_default();
         for val in &vals {
@@ -737,7 +743,7 @@ impl Scheduler<'_, '_, '_> {
                 continue;
             }
 
-            if !self.procs.contains_key(&0) {
+            if !self.procs.contains_key(&self.active_main_pid) {
                 return self
                     .root_outcome
                     .take()
@@ -851,10 +857,10 @@ impl Scheduler<'_, '_, '_> {
                         }
                     }
                     for victim in overflow_pids {
-                        if victim == 0 {
+                        if victim == self.active_main_pid {
                             if self.root_outcome.is_none() {
                                 let defect = self.build_proc_defect(
-                                    0,
+                                    victim,
                                     "mailbox signal queue limit exceeded".to_string(),
                                     None,
                                     mo_def::limits::MO_LIMIT_PROCESS_MAILBOX_SIGNALS as usize,
@@ -869,7 +875,8 @@ impl Scheduler<'_, '_, '_> {
                     if self.old_process_count == 0 {
                         self.code_server.reclaim_old();
                     }
-                    let _ = reply.send(Ok(new_gen_id));
+                    let spawn_res = self.spawn_upgraded_main().map(|()| new_gen_id);
+                    let _ = reply.send(spawn_res);
                 }
             }
         }
@@ -899,13 +906,9 @@ impl Scheduler<'_, '_, '_> {
         }
         let count = pinned.len();
         for pid in pinned {
-            if pid != 0 && self.procs.contains_key(&pid) {
+            if pid != self.active_main_pid && self.procs.contains_key(&pid) {
                 self.terminate_process(pid, ExitReason::CodePurged);
             }
-        }
-        let cur_id = self.code_server.current_id();
-        if self.procs.get(&0).is_some_and(|p| p.generation != cur_id) {
-            let _ = self.reenter_main_in_current();
         }
         if self.old_process_count == 0 {
             self.code_server.reclaim_old();
@@ -913,47 +916,10 @@ impl Scheduler<'_, '_, '_> {
         let _ = drain.reply.send(Ok(DrainOutcome::Purged { count }));
     }
 
-    fn reenter_main_in_current(&mut self) -> Result<(), String> {
+    fn spawn_upgraded_main(&mut self) -> Result<(), String> {
         let cur_id = self.code_server.current_id();
-        let (prev_links, prev_incoming_monitors, prev_stop_waiters, old_gen) =
-            if let Some(mut dead) = self.procs.remove(&0) {
-                self.cancel_proc_wait(0, &mut dead.state);
-                for mbox_id in std::mem::take(&mut dead.owned_mailboxes) {
-                    self.close_mailbox(mbox_id);
-                }
-                for mon_id in std::mem::take(&mut dead.outgoing_monitors) {
-                    if let Some(entry) = self.monitors.remove(&mon_id) {
-                        if let Some(target) = self.procs.get_mut(&entry.target_pid) {
-                            target.incoming_monitors.remove(&mon_id);
-                        }
-                        if let Some(slot) = self.mailboxes.get_mut(&entry.dest_mailbox_id) {
-                            slot.attached_monitors.remove(&mon_id);
-                        }
-                    }
-                }
-                let links = std::mem::take(&mut dead.links);
-                let incoming = std::mem::take(&mut dead.incoming_monitors);
-                let stop_waiters = std::mem::take(&mut dead.stop_waiters);
-                let gen_id = dead.generation;
-                drop(dead);
-                self.drain_dropped_mailboxes();
-                (links, incoming, stop_waiters, gen_id)
-            } else {
-                (BTreeSet::new(), BTreeSet::new(), Vec::new(), cur_id)
-            };
-        if old_gen != cur_id {
-            self.release_old_process_slot();
-        }
         let cur = self.code_server.current();
         let Some(main_fn) = cur.main_fn else {
-            let defect = self.build_proc_defect(
-                0,
-                "new code generation has no main entry".to_string(),
-                None,
-                0,
-                None,
-            );
-            self.root_outcome = Some(ControlledOutcome::Stopped(defect));
             return Err("new code generation has no main entry".to_string());
         };
         let new_heap = Heap::new_with_hash_key(self.root_limits.heap_size, self.root_hash_key);
@@ -968,8 +934,10 @@ impl Scheduler<'_, '_, '_> {
         );
         match built {
             Ok((stack, stack_bytes)) => {
+                let new_pid = self.next_pid;
+                self.next_pid += 1;
                 self.procs.insert(
-                    0,
+                    new_pid,
                     ProcessVm {
                         generation: cur_id,
                         code_swap_pending: false,
@@ -980,15 +948,16 @@ impl Scheduler<'_, '_, '_> {
                         state: ProcState::Runnable,
                         owned_mailboxes: Vec::new(),
                         trap_exits_mailboxes: Vec::new(),
-                        links: prev_links,
+                        links: BTreeSet::new(),
                         outgoing_monitors: BTreeSet::new(),
-                        incoming_monitors: prev_incoming_monitors,
-                        stop_waiters: prev_stop_waiters,
+                        incoming_monitors: BTreeSet::new(),
+                        stop_waiters: Vec::new(),
                         budget: None,
                     },
                 );
+                self.active_main_pid = new_pid;
                 self.scan_initial_caps();
-                self.ready_queue.push_back(0);
+                self.ready_queue.push_back(new_pid);
                 Ok(())
             }
             Err(defect) => {
@@ -1019,7 +988,7 @@ impl Scheduler<'_, '_, '_> {
             }
         }
         self.poll_fake_http_waiters();
-        if !self.procs.contains_key(&0) {
+        if !self.procs.contains_key(&self.active_main_pid) {
             return true;
         }
         let pid = match player.consume_process_wake(TRACE_WAKE_STEP) {
@@ -1072,14 +1041,20 @@ impl Scheduler<'_, '_, '_> {
     }
 
     pub(super) fn shutdown_children(&mut self) {
-        if let Some(root) = self.procs.get(&0)
+        let active_main = self.active_main_pid;
+        if let Some(root) = self.procs.get(&active_main)
             && let ProcState::Waiting(
                 WaitState::HostIo { cancel, .. } | WaitState::HttpAccept { cancel, .. },
             ) = &root.state
         {
             cancel.store(true, Ordering::Release);
         }
-        let mut child_pids: Vec<u64> = self.procs.keys().copied().filter(|&pid| pid != 0).collect();
+        let mut child_pids: Vec<u64> = self
+            .procs
+            .keys()
+            .copied()
+            .filter(|&pid| pid != active_main)
+            .collect();
         child_pids.sort_unstable();
         for &pid in &child_pids {
             if let Some(proc) = self.procs.get(&pid)
@@ -1097,7 +1072,7 @@ impl Scheduler<'_, '_, '_> {
         }
         let root_mboxes: Vec<u64> = self
             .procs
-            .get(&0)
+            .get(&active_main)
             .map(|p| p.owned_mailboxes.clone())
             .unwrap_or_default();
         for mbox_id in root_mboxes {
@@ -1108,7 +1083,7 @@ impl Scheduler<'_, '_, '_> {
 
     fn root_deadlock_defect(&self) -> ControlledOutcome {
         ControlledOutcome::Stopped(self.build_proc_defect(
-            0,
+            self.active_main_pid,
             "internal error: scheduler deadlock".to_string(),
             None,
             0,
@@ -1339,7 +1314,8 @@ impl Scheduler<'_, '_, '_> {
             }
         }
 
-        let is_concurrent = self.live_children > 0 || self.driver.is_simulated();
+        let is_concurrent =
+            self.live_children > 0 || self.procs.len() > 1 || self.driver.is_simulated();
         let reductions = if !is_concurrent {
             None
         } else if let SchedulerDriver::Simulated(sim) = &mut self.driver {
@@ -1363,7 +1339,8 @@ impl Scheduler<'_, '_, '_> {
         } else {
             Some(MO_LIMIT_PROCESS_REDUCTIONS)
         };
-        let offload_io = self.live_children > 0 && !self.driver.is_simulated();
+        let offload_io =
+            (self.live_children > 0 || self.procs.len() > 1) && !self.driver.is_simulated();
         let Some(mut proc) = self.procs.remove(&pid) else {
             return;
         };
@@ -1377,7 +1354,7 @@ impl Scheduler<'_, '_, '_> {
                 .get(proc.generation)
                 .unwrap_or_else(|| self.code_server.current())
                 .image();
-            let observer = if pid == 0 {
+            let observer = if pid == self.active_main_pid {
                 self.observer.as_deref_mut()
             } else {
                 None
@@ -1460,21 +1437,11 @@ impl Scheduler<'_, '_, '_> {
     }
 
     fn handle_process_done(&mut self, pid: u64, outcome: ControlledOutcome) {
-        if pid == 0 {
-            if matches!(outcome, ControlledOutcome::Returned(_))
-                && self
-                    .procs
-                    .get(&0)
-                    .is_some_and(|p| p.generation != self.code_server.current_id())
-                && self.code_server.current().main_fn.is_some()
-            {
-                let _ = self.reenter_main_in_current();
-                return;
-            }
+        if pid == self.active_main_pid {
             let final_outcome = match outcome {
                 ControlledOutcome::Cancelled if self.work_remaining == Some(0) => {
                     let defect = self.build_proc_defect(
-                        0,
+                        pid,
                         "internal error: instruction budget exhausted".to_string(),
                         None,
                         0,
@@ -1650,9 +1617,9 @@ impl Scheduler<'_, '_, '_> {
         let mut queue = VecDeque::new();
         queue.push_back((initial_pid, initial_reason));
         while let Some((dead_pid, reason)) = queue.pop_front() {
-            if dead_pid == 0 && self.root_outcome.is_none() {
+            if dead_pid == self.active_main_pid && self.root_outcome.is_none() {
                 let defect = self.build_proc_defect(
-                    0,
+                    dead_pid,
                     format!("linked process exited: {}", reason.describe()),
                     None,
                     0,
@@ -1668,11 +1635,9 @@ impl Scheduler<'_, '_, '_> {
             if let SchedulerDriver::Simulated(sim) = &mut self.driver {
                 sim.log(format!("exit p{dead_pid} reason={}", reason.describe()));
             }
-            if dead_pid != 0 {
+            if let Some(budget) = dead.budget.take() {
                 self.live_children = self.live_children.saturating_sub(1);
-                if let Some(budget) = dead.budget.take() {
-                    budget.release();
-                }
+                budget.release();
             }
             self.cancel_proc_wait(dead_pid, &mut dead.state);
 
@@ -1766,10 +1731,10 @@ impl Scheduler<'_, '_, '_> {
         queue: &mut VecDeque<(u64, ExitReason)>,
         overflow_pid: u64,
     ) {
-        if overflow_pid == 0 {
+        if overflow_pid == self.active_main_pid {
             if self.root_outcome.is_none() {
                 let defect = self.build_proc_defect(
-                    0,
+                    overflow_pid,
                     "mailbox signal queue limit exceeded".to_string(),
                     None,
                     mo_def::limits::MO_LIMIT_PROCESS_MAILBOX_SIGNALS as usize,

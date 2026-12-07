@@ -175,7 +175,7 @@ fn accept_loop_worker(
       Unit
     Ok(listener):
       ignore_send(ready.send(Ok(listener.port)))
-      while true
+      while not Process.code_upgraded?(processes)
         case cmd_inbox.receive(0.milliseconds)
           Ok(Shutdown(ack)):
             listener.close
