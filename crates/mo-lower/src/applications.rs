@@ -681,6 +681,18 @@ pub(crate) fn lower_cps_application(
             let ty = b.lower_ty(arg.ty)?;
             return b.p.expr_prim(Prim::Io(IoOp::Process(op, ty)), args);
         }
+        if native == "Mailbox.swap" {
+            let (Some(msg_arg), Some(state_arg)) = (r.arguments.first(), r.arguments.get(1)) else {
+                return b
+                    .p
+                    .refuse(ErrorCode::LowerUnfinished, "missing swap type arguments");
+            };
+            let msg_ty = b.lower_ty(msg_arg.ty)?;
+            let state_ty = b.lower_ty(state_arg.ty)?;
+            return b
+                .p
+                .expr_prim(Prim::Io(IoOp::ProcessSwap(msg_ty, state_ty)), args);
+        }
         if let Some(prim) = match_static_prim(native) {
             return b.p.expr_prim(prim, args);
         }
@@ -1331,6 +1343,9 @@ fn match_static_prim(native: &str) -> Option<Prim> {
         "Processes.self_id" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ProcessesSelfId))),
         "Processes.alive?" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ProcessesAlive))),
         "Processes.simulated" => Some(Prim::Io(IoOp::Nullary(CoreIoNullaryOp::ProcessesSimulated))),
+        "Processes.code_upgraded?" => Some(Prim::Io(IoOp::Nullary(
+            CoreIoNullaryOp::ProcessesCodeUpgraded,
+        ))),
         "HttpServer.allow_bind" => Some(Prim::Io(IoOp::Nullary(
             CoreIoNullaryOp::HttpServerAllowBind,
         ))),

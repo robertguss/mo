@@ -15,7 +15,7 @@ value spelling inside a string. C differential tests compare **reports**.
 The cap table includes `processes`, `monitorRef` and `processId`. The types
 `(pid T)`, `(mailbox T)` and `(inboxItem T)` carry the message type.
 The remaining process types are `(sendError)`, `(receiveError)`, `(spawnError)`,
-`(processError)`, `(exitReason)` and `(spawnOptions)`.
+`(processError)`, `(swapError)`, `(exitReason)` and `(spawnOptions)`.
 
 The process operations use the `io` form. Operations whose signature mentions
 a message type take that type as their sole Core annotation, for example

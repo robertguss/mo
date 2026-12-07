@@ -356,6 +356,7 @@ pub(crate) fn lower_literal(
         | Ty::ReceiveError
         | Ty::SpawnError
         | Ty::ProcessError
+        | Ty::SwapError
         | Ty::ExitReason
         | Ty::SpawnOptions
         | Ty::InboxItem(_)
@@ -429,6 +430,7 @@ pub(crate) fn lower_operator(
             | Ty::ReceiveError
             | Ty::SpawnError
             | Ty::ProcessError
+            | Ty::SwapError
             | Ty::ExitReason
             | Ty::SpawnOptions
             | Ty::InboxItem(_)
@@ -547,6 +549,7 @@ pub(crate) fn lower_operator(
         | Ty::ReceiveError
         | Ty::SpawnError
         | Ty::ProcessError
+        | Ty::SwapError
         | Ty::ExitReason
         | Ty::SpawnOptions
         | Ty::InboxItem(_)
@@ -610,6 +613,7 @@ pub(crate) fn lower_error_text(
         | Ty::ReceiveError
         | Ty::SpawnError
         | Ty::ProcessError
+        | Ty::SwapError
         | Ty::ExitReason
         | Ty::SpawnOptions
         | Ty::InboxItem(_)

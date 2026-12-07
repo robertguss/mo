@@ -371,6 +371,7 @@ static inline struct mo_limits mo_limits_default(void) {
 #define MO_LIMIT_UPGRADE_PAGE_TEXT (4 * ((MO_LIMIT_UPGRADE_PAGE_BYTES + 2) / 3))
 #define MO_LIMIT_UPGRADE_SLOT_IDLE_US UINT64_C(60000000)
 #define MO_LIMIT_UPGRADE_POLL_US UINT64_C(10000)
+#define MO_LIMIT_UPGRADE_DRAIN_MS 5000
 #define MO_LIMIT_UPGRADE_QUIESCE_US UINT64_C(30000000)
 #define MO_LIMIT_UPGRADE_COMMIT_US                                                                  \
     (MO_LIMIT_UPGRADE_COMPILE_WALL_US + MO_LIMIT_CHECK_WALL_US + MO_LIMIT_UPGRADE_QUIESCE_US +        \

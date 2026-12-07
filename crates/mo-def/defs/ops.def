@@ -198,6 +198,7 @@
     X(PROCESSES_SELF_ID, "processesSelfId") \
     X(PROCESSES_ALIVE, "processesAlive") \
     X(PROCESSES_SIMULATED, "processesSimulated") \
+    X(PROCESSES_CODE_UPGRADED, "processesCodeUpgraded") \
     X(HTTP_SERVER_ALLOW_BIND, "httpServerAllowBind") \
     X(HTTP_SERVER_LISTEN, "httpServerListen") \
     X(HTTP_SERVER_FAKE, "httpServerFake") \

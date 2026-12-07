@@ -645,6 +645,7 @@ pub fn resolve_operation(prim: &Prim) -> Option<Operation> {
                     mo_def::core_ops::CoreProcessOp::MailboxLen => HostOpId::MailboxLen,
                     mo_def::core_ops::CoreProcessOp::MailboxClose => HostOpId::MailboxClose,
                 },
+                IoOp::ProcessSwap(_, _) => HostOpId::ProcessSwap,
                 IoOp::Nullary(n) => match n {
                     CoreIoNullaryOp::ProcessesMaxChildren => HostOpId::ProcessesMaxChildren,
                     CoreIoNullaryOp::ProcessesDemonitor => HostOpId::ProcessesDemonitor,
@@ -654,6 +655,7 @@ pub fn resolve_operation(prim: &Prim) -> Option<Operation> {
                     CoreIoNullaryOp::ProcessesSelfId => HostOpId::ProcessesSelfId,
                     CoreIoNullaryOp::ProcessesAlive => HostOpId::ProcessesAlive,
                     CoreIoNullaryOp::ProcessesSimulated => HostOpId::ProcessesSimulated,
+                    CoreIoNullaryOp::ProcessesCodeUpgraded => HostOpId::ProcessCodeUpgraded,
                     CoreIoNullaryOp::HttpServerAllowBind => HostOpId::HttpServerAllowBind,
                     CoreIoNullaryOp::HttpServerListen => HostOpId::HttpServerListen,
                     CoreIoNullaryOp::HttpServerFake => HostOpId::HttpServerFake,

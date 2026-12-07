@@ -1205,6 +1205,7 @@ impl<'a> AbilityContext<'a> {
                                     | "Process.ReceiveError"
                                     | "Process.SpawnError"
                                     | "Process.ProcessError"
+                                    | "Process.SwapError"
                                     | "Process.ExitReason"
                                     | "Process.InboxItem"
                                     | "Process.SpawnOptions"

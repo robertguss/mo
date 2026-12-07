@@ -428,6 +428,7 @@ pub enum Ty {
     ReceiveError,
     SpawnError,
     ProcessError,
+    SwapError,
     ExitReason,
     SpawnOptions,
     Pid(TyId),
@@ -473,6 +474,7 @@ pub enum MapOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IoOp {
     Process(mo_def::core_ops::CoreProcessOp, TyId),
+    ProcessSwap(TyId, TyId),
     Nullary(CoreIoNullaryOp),
     ReadText { ro: bool },
     ReadBytes { ro: bool },

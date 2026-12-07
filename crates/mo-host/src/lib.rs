@@ -930,7 +930,9 @@ impl HostContext {
             | HostOpId::MailboxReceiveSignal
             | HostOpId::MailboxTrapExits
             | HostOpId::MailboxLen
-            | HostOpId::MailboxClose => Err(HostError::Internal {
+            | HostOpId::MailboxClose
+            | HostOpId::ProcessSwap
+            | HostOpId::ProcessCodeUpgraded => Err(HostError::Internal {
                 reason: "process operation requires the VM scheduler",
             }),
             HostOpId::ArgsList => {

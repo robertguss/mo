@@ -66,6 +66,7 @@ inductive Ty where
   | receiveError
   | spawnError
   | processError
+  | swapError
   | exitReason
   | spawnOptions
   | pid (t : Ty)
@@ -121,6 +122,7 @@ def Ty.beq : Ty → Ty → Bool
   | .receiveError, .receiveError => true
   | .spawnError, .spawnError => true
   | .processError, .processError => true
+  | .swapError, .swapError => true
   | .exitReason, .exitReason => true
   | .spawnOptions, .spawnOptions => true
   | .httpServerError, .httpServerError => true
@@ -165,6 +167,7 @@ theorem Ty.beq_refl : ∀ (a : Ty), Ty.beq a a = true
   | .receiveError => rfl
   | .spawnError => rfl
   | .processError => rfl
+  | .swapError => rfl
   | .exitReason => rfl
   | .spawnOptions => rfl
   | .httpServerError => rfl
@@ -202,6 +205,7 @@ theorem Ty.eq_of_beq : ∀ (a b : Ty), Ty.beq a b = true → a = b
   | .receiveError, b, h
   | .spawnError, b, h
   | .processError, b, h
+  | .swapError, b, h
   | .exitReason, b, h
   | .spawnOptions, b, h
   | .httpServerError, b, h
@@ -289,6 +293,7 @@ def Ty.render : Ty → String
   | .receiveError => "Process.ReceiveError"
   | .spawnError => "Process.SpawnError"
   | .processError => "Process.ProcessError"
+  | .swapError => "Process.SwapError"
   | .exitReason => "Process.ExitReason"
   | .spawnOptions => "Process.SpawnOptions"
   | .httpServerError => "HttpServer.ServerError"
@@ -541,6 +546,7 @@ inductive IoOp where
   | processesSelfId
   | processesAlive
   | processesSimulated
+  | processesCodeUpgraded
   | httpServerAllowBind
   | httpServerListen
   | httpServerFake
@@ -579,6 +585,7 @@ inductive IoOp where
   | mailboxTrapExits (t : Ty)
   | mailboxLen (t : Ty)
   | mailboxClose (t : Ty)
+  | mailboxSwap (msgTy stateTy : Ty)
   | argsList | envGet
   | print | printError | readLine
   /-- What a fake console has printed: only tests, examples and promises use
@@ -901,6 +908,7 @@ def IoOp.sig : IoOp → List Ty × Ty
   | .processesSelfId => ([.cap .processes], .cap .processId)
   | .processesAlive => ([.cap .processes, .cap .processId], .bool)
   | .processesSimulated => ([.int], .cap .processes)
+  | .processesCodeUpgraded => ([.cap .processes], .bool)
   | .httpServerAllowBind => ([.cap .httpServer, .text, .int], .cap .httpServer)
   | .httpServerListen =>
     ([.cap .httpServer, .text, .int, .option (.tuple [.bytes, .bytes]), .int, .duration],
@@ -948,6 +956,8 @@ def IoOp.sig : IoOp → List Ty × Ty
   | .mailboxTrapExits t => ([.mailbox t, .bool], .result .unit .processError)
   | .mailboxLen t => ([.mailbox t], .int)
   | .mailboxClose t => ([.mailbox t], .unit)
+  | .mailboxSwap msgTy stateTy =>
+    ([.mailbox msgTy, .fn [.mailbox msgTy, stateTy] .unit, stateTy], .result .unit .swapError)
   | .argsList => ([.cap .args], .list .text)
   | .envGet => ([.cap .env, .text], .option .text)
   | .print | .printError => ([.cap .console, .text], .unit)
@@ -1345,8 +1355,9 @@ def ctorsOf (P : Program) : Ty → Option (List Ctor)
   | .receiveError => some [⟨"TimedOut", []⟩, ⟨"Closed", []⟩]
   | .spawnError => some [⟨"TooManyChildren", []⟩, ⟨"TooManyMailboxes", []⟩, ⟨"InvalidOptions", []⟩, ⟨"Shutdown", []⟩]
   | .processError => some [⟨"TooManyMonitors", []⟩, ⟨"TooManyLinks", []⟩, ⟨"InvalidTimeout", []⟩, ⟨"NotAlive", []⟩, ⟨"NotOwner", []⟩]
-  | .exitReason => some [⟨"Normal", []⟩, ⟨"Stopped", [("reason", .text)]⟩, ⟨"OutOfMemory", []⟩, ⟨"WorkLimit", []⟩, ⟨"Killed", []⟩, ⟨"SimulatedCrash", []⟩]
-  | .inboxItem t => some [⟨"Message", [("0", t)]⟩, ⟨"Down", [("monitor", .cap .monitorRef), ("reason", .exitReason)]⟩, ⟨"Exit", [("from", .cap .processId), ("reason", .exitReason)]⟩]
+  | .swapError => some [⟨"NotOwner", []⟩, ⟨"EntryNotFound", []⟩, ⟨"SchemaMismatch", []⟩, ⟨"UntransferableState", []⟩]
+  | .exitReason => some [⟨"Normal", []⟩, ⟨"Stopped", [("reason", .text)]⟩, ⟨"OutOfMemory", []⟩, ⟨"WorkLimit", []⟩, ⟨"Killed", []⟩, ⟨"SimulatedCrash", []⟩, ⟨"CodePurged", []⟩]
+  | .inboxItem t => some [⟨"Message", [("0", t)]⟩, ⟨"Down", [("monitor", .cap .monitorRef), ("reason", .exitReason)]⟩, ⟨"Exit", [("from", .cap .processId), ("reason", .exitReason)]⟩, ⟨"CodeSwap", []⟩]
   | .spawnOptions => some [⟨"SpawnOptions", [("mailbox_capacity", .int), ("max_heap_bytes", .int)]⟩]
   | .httpServerError => some
       [⟨"BindDenied", [("host", .text), ("port", .int)]⟩,

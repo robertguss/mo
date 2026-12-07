@@ -29,7 +29,7 @@ def tyAtoms : List (String × Ty) :=
    ("simulation", .simulation), ("simulationError", .simulationError),
    ("networkError", .networkError), ("sqliteValue", .sqliteValue), ("sqliteRows", .sqliteRows),
    ("sqliteError", .sqliteError),
-   ("sendError", .sendError), ("receiveError", .receiveError), ("spawnError", .spawnError), ("processError", .processError), ("exitReason", .exitReason), ("spawnOptions", .spawnOptions),
+   ("sendError", .sendError), ("receiveError", .receiveError), ("spawnError", .spawnError), ("processError", .processError), ("swapError", .swapError), ("exitReason", .exitReason), ("spawnOptions", .spawnOptions),
    ("httpServerError", .httpServerError), ("httpWsMessage", .httpWsMessage),
    ("cryptoError", .cryptoError), ("signatureAlg", .signatureAlg),
    ("compressError", .compressError), ("regexError", .regexError), ("regexMatch", .regexMatch),

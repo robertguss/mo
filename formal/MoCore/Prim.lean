@@ -760,6 +760,7 @@ def IoOp.unmodeled? : IoOp → Option String
   | .processesSelfId
   | .processesAlive
   | .processesSimulated
+  | .processesCodeUpgraded
   | .processesSpawn _
   | .processesSpawnLinked _
   | .processesOpenMailbox _
@@ -772,7 +773,8 @@ def IoOp.unmodeled? : IoOp → Option String
   | .mailboxReceiveSignal _
   | .mailboxTrapExits _
   | .mailboxLen _
-  | .mailboxClose _ => some "Process scheduling is not modeled by mocore"
+  | .mailboxClose _
+  | .mailboxSwap _ _ => some "Process scheduling is not modeled by mocore"
   | .httpServerAllowBind
   | .httpServerListen
   | .httpServerFake
