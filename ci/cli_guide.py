@@ -34,6 +34,8 @@ flags = {
     "--sim-runs": (["4"], {"test"}),
     "--sim-duplicates": ([], {"test"}),
     "--sim-crashes": ([], {"test"}),
+    "--sim-code-swaps": ([], {"test"}),
+    "--force-purge": ([], {"push"}),
     "--chaos": ([], {"test"}),
     "--chaos-runs": (["4"], {"test"}),
     "--seed": (["7"], {"test"}),

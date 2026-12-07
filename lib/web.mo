@@ -1302,14 +1302,20 @@ struct PubSubEntry(Msg)
   monitor: MonitorRef
 end
 
-fn pubsub_loop[Msg](processes: Processes, inbox: Mailbox(PubSubCmd(Msg))) : Unit
-  var entries: List(PubSubEntry(Msg)) = []
+fn pubsub_loop_state[Msg](
+  inbox: Mailbox(PubSubCmd(Msg)),
+  state: (Processes, List(PubSubEntry(Msg)))
+) : Unit
+  (processes, initial_entries) = state
+  var entries: List(PubSubEntry(Msg)) = initial_entries
   var running = true
   while running
     case inbox.receive_signal(60.seconds)
       Error(Process.TimedOut): Unit
       Error(Process.Closed): running = false
       Ok(Process.Exit(from: _, reason: _)): Unit
+      Ok(Process.CodeSwap):
+        ignore_http_res(Process.swap(inbox, pubsub_loop_state[Msg], (processes, entries)))
       Ok(Process.Down(monitor: mon, reason: _)): entries = entries.filter(
         fn(e) e.monitor != mon end
       )
@@ -1375,7 +1381,7 @@ fn pubsub_start[Msg](processes: Processes) : Result(Pid(PubSubCmd(Msg)), Process
   Process.spawn[PubSubCmd(Msg)](
     processes,
     fn(inbox)
-      pubsub_loop(processes, inbox)
+      pubsub_loop_state(inbox, (processes, []))
     end
   )
 end
@@ -1494,6 +1500,7 @@ fn job_queue_loop[Job](processes: Processes, inbox: Mailbox(JobPoolCmd(Job))) : 
       )
       Error(Process.Closed): running = false
       Ok(Process.Exit(from: _, reason: _)): Unit
+      Ok(Process.CodeSwap): Unit
       Ok(Process.Down(monitor: mon, reason: _)):
         idle_workers = idle_workers.filter(fn(w) w.2 != mon end)
         active = active.filter(fn(a) a.1 != mon end)

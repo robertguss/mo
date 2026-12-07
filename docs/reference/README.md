@@ -1918,7 +1918,7 @@ and `Sqlite`, unless `--state-dir` names another folder for `Sqlite`.
 `mo run --sandbox [--root DIR] [--read-only] [--allow-hosts HOSTS]
 [--timeout SECONDS] [--max-work N] [--json] FILE.mo [ARGS...]` runs source under
 fail-closed capability and OS limits. It does not take `--record` or `--state-dir`.
-`mo test [--sim [--sim-runs N] [--sim-duplicates] [--sim-crashes]] [--chaos [--chaos-runs N]] [--seed N] [--black-box] [--receipt] FILE` checks its examples,
+`mo test [--sim [--sim-runs N] [--sim-duplicates] [--sim-crashes] [--sim-code-swaps]] [--chaos [--chaos-runs N]] [--seed N] [--black-box] [--receipt] FILE` checks its examples,
 promises and tests (`--sim` explores deterministic VOPR process schedules and fault shrinking across `N` seeds, `16` by default or `1` with `--seed`; `--chaos` injects host I/O faults, and `--sim --chaos` activates full VOPR jitter, reorder, duplicate delivery, crash, and timer-storm chaos; `--black-box` runs only `*_test.mo` boundary modules; `--receipt` prints a deterministic Trust Receipt summarizing verified counts, vacuity warnings, VOPR fault counters, and mutation results). `mo test --record DIR FILE` writes a private `.motrace`
 for each failing test and shrunk promise counterexample. `mo diff [OLD] NEW [--migrate Module.fn] [--data DIR] [--allow-alarms] [--json]`
 compares `NEW` against `OLD`, or against Git `HEAD` when `OLD` is omitted. It reports authority changes (capability
@@ -1944,8 +1944,9 @@ is given, `mo serve` binds a mode-0600 Unix domain socket at `PATH` exposing
 `ProtocolServer` `/mcp` (`mo-*` views and `mo-upgrade-*` tools; use `?actor=NAME`
 or `X-Mo-Actor: NAME` when multiple durable actors exist), authenticated by OS
 filesystem permissions; `mo push FILE --admin-socket PATH` pushes a typed live
-upgrade (with optional `--actor NAME`, `--base DIGEST` and `--migrate Module.fn`)
-to a running durable actor.
+upgrade (with optional `--actor NAME`, `--base DIGEST`, `--migrate Module.fn`
+and `--force-purge`) to a running durable actor and hot-swaps live `process`es
+via two-version bytecode retention.
 `mo fetch --admin-socket PATH [--actor NAME] --export state|failure ID --out FILE`,
 run on the same host, saves an export of the state or of one retained failure
 over the admin socket to a new private file. `mo format` and `mo fix` rewrite the files they are given, and `mo format --stdin` formats standard input to standard output. `mo deps [--update]` fetches and locks git dependencies (including SemVer MVS `version` requirements and `subdir` monorepo subpackages) into `.mo/deps` and `mo.lock` (section 10.3), `mo kit list|show|add [NAME] [--dir PATH] [--from DIR] [--dry-run] [--force] [--json]` lists, inspects, and copies offline embedded or local `--from` owned kit source files directly into a project directory without modifying `mo.toml`, `mo mcp` runs the stdio MCP tool server for coding agents, and `mo lsp` runs the stdio Language Server Protocol server for editors.
@@ -2904,14 +2905,14 @@ variables and rejects loader-sensitive names, PATH, and TMPDIR.
 `allow_read_path` grants read access to a path resolved through ReadFiles.
 Commands take up to 512 arguments and 1 MiB of argument bytes.
 
-**Processes**: `spawn(options, worker)` and `spawn_linked(options, worker)` start isolated processes returning `Result(Pid(T), Process.SpawnError)`. `open_mailbox(capacity)` opens `(Pid(T), Mailbox(T))`, and `max_children(limit)` narrows the child budget. `monitor(inbox, target)`, `demonitor(monitor)`, `link(target)`, `unlink(target)`, `self_id` and `alive?(target)` observe or link processes. `stop_process(target, within)` stops a child within `processes`'s budget (`Process.NotOwner` outside it), and `Processes.simulated(seed)` makes a deterministic test scheduler (section 12.4).
+**Processes**: `spawn(options, worker)` and `spawn_linked(options, worker)` start isolated processes returning `Result(Pid(T), Process.SpawnError)`. `open_mailbox(capacity)` opens `(Pid(T), Mailbox(T))`, and `max_children(limit)` narrows the child budget. `monitor(inbox, target)`, `demonitor(monitor)`, `link(target)`, `unlink(target)`, `self_id`, `alive?(target)` and `code_upgraded?` observe or link processes and detect pending code upgrades. `stop_process(target, within)` stops a child within `processes`'s budget (`Process.NotOwner` outside it), and `Processes.simulated(seed)` makes a deterministic test scheduler (section 12.4).
 
 **Pid(T)**: `send(message: T) : Result(Unit, Process.SendError)` enqueues `message` without waiting (`Full`, `Dead` or `TooLarge`), and `send_wait(message: T, within: Duration) : Result(Unit, Process.SendError)` waits up to `within` for space (`SendTimedOut`, `Dead` or `TooLarge`). `alive? : Bool` tests whether the mailbox is open, and `id : ProcessId` returns the owner's process identifier.
 
-**Mailbox(T)**: `receive(within: Duration) : Result(T, Process.ReceiveError)` waits up to `within` for a typed message (`TimedOut` or `Closed`), and `receive_signal(within: Duration) : Result(Process.InboxItem(T), Process.ReceiveError)` also yields `Down` and `Exit` signals. `trap_exits(enabled: Bool) : Result(Unit, Process.ProcessError)` routes linked exits to this mailbox, `len : Int` counts queued items, and `close` closes the mailbox.
+**Mailbox(T)**: `receive(within: Duration) : Result(T, Process.ReceiveError)` waits up to `within` for a typed message (`TimedOut` or `Closed`), and `receive_signal(within: Duration) : Result(Process.InboxItem(T), Process.ReceiveError)` also yields `Down`, `Exit` and `CodeSwap` signals (`ExitReason` includes `CodePurged`). `swap(next_loop: fn(Mailbox(T), U) : Unit, state: U) : Result(Unit, Process.SwapError)` atomically transfers a process onto the current code generation while preserving its `ProcessId` and queued mailbox messages (`NotOwner`, `EntryNotFound`, `SchemaMismatch`, `UntransferableState`). `trap_exits(enabled: Bool) : Result(Unit, Process.ProcessError)` routes linked exits to this mailbox, `len : Int` counts queued items, and `close` closes the mailbox.
 
 **[Process](../../lib/process.mo)** provides `default_options`, `spawn`,
-`spawn_linked`, `with_mailbox` and `ask`. Its monitor, link, unlink and
+`spawn_linked`, `with_mailbox`, `ask`, `swap` and `code_upgraded?`. Its monitor, link, unlink and
 stop_process helpers accept a typed Pid. **[Supervisor](../../lib/supervisor.mo)**,
 after `use Supervisor`, builds pure-Mo supervision trees (`OneForOne`,
 `OneForAll`, `RestForOne`) with `child`, `spec`, and `start(processes, context, spec)`.

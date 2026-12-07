@@ -671,6 +671,10 @@ impl<'a> Compiler<'a> {
                     let mut vars = [None; 4];
                     match prim {
                         Prim::Io(mo_core::IoOp::Process(_, ty)) => vars[0] = Some(*ty),
+                        Prim::Io(mo_core::IoOp::ProcessSwap(msg_ty, state_ty)) => {
+                            vars[0] = Some(*msg_ty);
+                            vars[1] = Some(*state_ty);
+                        }
                         Prim::List { ty, op: list_op } => {
                             vars[0] = Some(*ty);
                             if let ListOp::Zip(u) = list_op {

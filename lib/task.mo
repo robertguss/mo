@@ -15,6 +15,7 @@ fn exit_detail(reason: Process.ExitReason) : Text
     Process.WorkLimit: "task exceeded work limit"
     Process.Killed: "task was killed"
     Process.SimulatedCrash: "task crashed in simulation"
+    Process.CodePurged: "task purged during code upgrade"
   end
 end
 
@@ -139,6 +140,7 @@ fn all[T](processes: Processes, tasks: List(fn() : T)) : List(T)
           inbox.close
           stop exit_detail(reason)
         end
+      Ok(Process.CodeSwap): Unit
       Error(Process.TimedOut): Unit
       Error(Process.Closed):
         cancel_active(processes, active)
@@ -288,6 +290,7 @@ fn both[A, B](processes: Processes, left: fn() : A, right: fn() : B) : (A, B)
           inbox.close
           stop exit_detail(reason)
         end
+      Ok(Process.CodeSwap): Unit
       Error(Process.TimedOut): Unit
       Error(Process.Closed):
         if not left_done
@@ -386,6 +389,7 @@ fn race[T](processes: Processes, tasks: List(fn() : T)) : Option(T)
           inbox.close
           stop exit_detail(reason)
         end
+      Ok(Process.CodeSwap): Unit
       Error(Process.TimedOut): Unit
       Error(Process.Closed):
         cancel_monitors(processes, active)
@@ -482,6 +486,7 @@ fn map_bounded[T, U](processes: Processes, items: List(T), max_concurrency: Int,
           inbox.close
           stop exit_detail(reason)
         end
+      Ok(Process.CodeSwap): Unit
       Error(Process.TimedOut): Unit
       Error(Process.Closed):
         cancel_active(processes, active)

@@ -142,7 +142,7 @@ fn serve(
   processes: Processes,
   handler: fn(HttpServer.Exchange) : Unit
 ) : Result(Unit, HttpServer.ServerError)
-  while true
+  while not Process.code_upgraded?(processes)
     case listener.accept_spawn(processes, 50.milliseconds, handler)
       Ok(_): Unit
       Error(HttpServer.TimedOut): Unit

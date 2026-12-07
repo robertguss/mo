@@ -197,7 +197,7 @@ fn should_restart(policy: Restart, reason: Process.ExitReason) : Bool
       case reason
         Process.Normal: false
         Process.Stopped(reason: _) | Process.OutOfMemory | Process.WorkLimit | Process.Killed | Process
-          .SimulatedCrash: true
+          .SimulatedCrash | Process.CodePurged: true
       end
     Temporary: false
   end
@@ -319,6 +319,7 @@ fn run_supervisor[C](
       Ok(Process.Message(WhichChildren(reply: reply))): ignore_result(
         reply.send(snapshot_children(config.children, slots))
       )
+      Ok(Process.CodeSwap): Unit
       Ok(Process.Exit(from: from, reason: reason)):
         if is_known_child(slots, from) or has_pid(retired, from) or (reason is Process.Normal)
           Unit
@@ -475,6 +476,7 @@ fn start[C](processes: Processes, context: C, config: Spec(C)) : Result(
       Ok(Process.Message(Error(err))): outcome = Some(Error(err))
       Ok(Process.Down(monitor: _, reason: _)): outcome = Some(Error(Process.Shutdown))
       Ok(Process.Exit(from: _, reason: _)): Unit
+      Ok(Process.CodeSwap): Unit
       Error(Process.TimedOut): Unit
       Error(Process.Closed): outcome = Some(Error(Process.Shutdown))
     end
