@@ -64,17 +64,17 @@ On the x86-64 Linux validation host, the 1,000 Core seeds, one Core fixture and
 
 | Workload | VM median | JIT median | VM / JIT |
 | --- | ---: | ---: | ---: |
-| Recursive Fibonacci | 53.784 ms | 87.141 ms | 0.62× |
-| Float kernel | 112.229 ms | 3.259 ms | 34.44× |
-| Prime sieve | 19.982 ms | 62.036 ms | 0.32× |
-| State machine | 59.958 ms | 186.429 ms | 0.32× |
-| List building | 28.948 ms | 74.378 ms | 0.39× |
-| Map updates | 21.974 ms | 165.458 ms | 0.13× |
-| Text processing | 17.496 ms | 63.572 ms | 0.28× |
-| Cold start | 6.556 ms | 10.799 ms | 0.61× |
+| Recursive Fibonacci | 52.216 ms | 87.001 ms | 0.60× |
+| Float kernel | 111.885 ms | 3.257 ms | 34.36× |
+| Prime sieve | 21.058 ms | 61.303 ms | 0.34× |
+| State machine | 56.370 ms | 188.713 ms | 0.30× |
+| List building | 29.490 ms | 79.044 ms | 0.37× |
+| Map updates | 22.135 ms | 169.202 ms | 0.13× |
+| Text processing | 17.966 ms | 70.943 ms | 0.25× |
+| Cold start | 6.257 ms | 10.406 ms | 0.60× |
 
 Only the float kernel passed its speedup threshold. CPython's cold-start
-median was 10.414 ms. The production default remains `vm`.
+median was 10.300 ms. The production default remains `vm`.
 
 ## Cross-language baselines
 
