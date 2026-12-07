@@ -92,6 +92,8 @@ struct Writer<'a> {
     shared: bool,
     visited: HashSet<usize>,
     allow_process_handles: bool,
+    canonical: bool,
+    has_nan: bool,
 }
 
 impl<'a> Writer<'a> {
@@ -103,6 +105,8 @@ impl<'a> Writer<'a> {
             shared: false,
             visited: HashSet::new(),
             allow_process_handles: false,
+            canonical: false,
+            has_nan: false,
         }
     }
 
@@ -255,7 +259,21 @@ fn encode_inner(
         TypeKind::Int => w.write_u64(val.as_int() as u64),
         TypeKind::Time => w.write_u64(val.as_time() as u64),
         TypeKind::Duration => w.write_u64(val.as_duration() as u64),
-        TypeKind::Float => w.write_u64(val.as_float().to_bits()),
+        TypeKind::Float => {
+            let f = val.as_float();
+            if w.canonical {
+                if f.is_nan() {
+                    w.has_nan = true;
+                    w.write_u64(0x7ff8_0000_0000_0000)
+                } else if f == 0.0 {
+                    w.write_u64(0.0f64.to_bits())
+                } else {
+                    w.write_u64(f.to_bits())
+                }
+            } else {
+                w.write_u64(f.to_bits())
+            }
+        }
         TypeKind::Decimal => {
             let bits = val.as_decimal() as u128;
             w.write_u64(bits as u64)?;
@@ -288,6 +306,25 @@ fn encode_inner(
         TypeKind::Map => {
             let map = val.as_map();
             w.write_u32(map.len() as u32)?;
+            if w.canonical {
+                let mut entries = Vec::with_capacity(map.len());
+                let remaining = w.limit.saturating_sub(w.out.len());
+                for (k, v) in map.iter() {
+                    let mut buf = Vec::new();
+                    let mut sub = Writer::new(&mut buf, remaining, false);
+                    sub.canonical = true;
+                    sub.allow_process_handles = w.allow_process_handles;
+                    encode_inner(types, t.parameters[0], k, &mut sub, depth + 1, nodes, node_limit)?;
+                    encode_inner(types, t.parameters[1], v, &mut sub, depth + 1, nodes, node_limit)?;
+                    w.has_nan |= sub.has_nan;
+                    entries.push(buf);
+                }
+                entries.sort();
+                for entry in entries {
+                    w.append(&entry)?;
+                }
+                return Ok(());
+            }
             for (k, v) in map.iter() {
                 encode_inner(types, t.parameters[0], k, w, depth + 1, nodes, node_limit)?;
                 encode_inner(types, t.parameters[1], v, w, depth + 1, nodes, node_limit)?;
@@ -297,6 +334,32 @@ fn encode_inner(
         TypeKind::Set => {
             let set = val.as_set();
             w.write_u32(set.len() as u32)?;
+            if w.canonical {
+                let mut entries = Vec::with_capacity(set.len());
+                let remaining = w.limit.saturating_sub(w.out.len());
+                for item in set.iter() {
+                    let mut buf = Vec::new();
+                    let mut sub = Writer::new(&mut buf, remaining, false);
+                    sub.canonical = true;
+                    sub.allow_process_handles = w.allow_process_handles;
+                    encode_inner(
+                        types,
+                        t.parameters[0],
+                        item,
+                        &mut sub,
+                        depth + 1,
+                        nodes,
+                        node_limit,
+                    )?;
+                    w.has_nan |= sub.has_nan;
+                    entries.push(buf);
+                }
+                entries.sort();
+                for entry in entries {
+                    w.append(&entry)?;
+                }
+                return Ok(());
+            }
             for item in set.iter() {
                 encode_inner(
                     types,
@@ -448,6 +511,8 @@ pub fn encode_value_charged(
         shared: false,
         visited: HashSet::new(),
         allow_process_handles: false,
+        canonical: false,
+        has_nan: false,
     };
     writer.append(SAVED_MAGIC)?;
     writer.write_u32(u32::try_from(shape.len()).map_err(|_| SavedError::TooLarge)?)?;
@@ -494,6 +559,90 @@ pub fn encode_value_unshared(
     Ok(unshared)
 }
 
+pub struct CanonicalEncoding {
+    pub bytes: Vec<u8>,
+    pub has_nan: bool,
+}
+
+fn strip_module_qualifiers_from_type_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut token = String::new();
+    let flush = |tok: &mut String, dst: &mut String| {
+        if tok.is_empty() {
+            return;
+        }
+        if let Some((_, short)) = tok.rsplit_once('.') {
+            dst.push_str(short);
+        } else {
+            dst.push_str(tok);
+        }
+        tok.clear();
+    };
+    for ch in name.chars() {
+        if matches!(ch, '(' | ')' | ',' | ' ') {
+            flush(&mut token, &mut out);
+            out.push(ch);
+        } else {
+            token.push(ch);
+        }
+    }
+    flush(&mut token, &mut out);
+    out
+}
+
+pub fn encode_canonical_value(
+    types: &TypeTable,
+    ty: u32,
+    val: &Value,
+    strip_module_qualifiers: bool,
+) -> Result<CanonicalEncoding, SavedError> {
+    let owned_overrides: Vec<Option<String>> = if strip_module_qualifiers {
+        types
+            .items
+            .iter()
+            .map(|td| {
+                td.name
+                    .as_deref()
+                    .map(strip_module_qualifiers_from_type_name)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let override_refs: Vec<Option<&str>> = owned_overrides.iter().map(|s| s.as_deref()).collect();
+    let mut shape = Vec::new();
+    write_schema_with_overrides(
+        types,
+        ty,
+        if strip_module_qualifiers {
+            Some(&override_refs)
+        } else {
+            None
+        },
+        &mut shape,
+    )?;
+
+    let mut bytes = Vec::new();
+    let mut w = Writer::new(&mut bytes, MO_LIMIT_SAVED_BYTES as usize, false);
+    w.canonical = true;
+    w.append(SAVED_MAGIC)?;
+    let shape_len = u32::try_from(shape.len()).map_err(|_| SavedError::TooLarge)?;
+    w.write_u32(shape_len)?;
+    w.append(&shape)?;
+    let mut nodes = 0u32;
+    encode_inner(
+        types,
+        ty,
+        val,
+        &mut w,
+        0,
+        &mut nodes,
+        MO_LIMIT_SAVED_NODES as u32,
+    )?;
+    let has_nan = w.has_nan;
+    Ok(CanonicalEncoding { bytes, has_nan })
+}
+
 pub fn encode_value(
     types: &TypeTable,
     ty: u32,
@@ -525,6 +674,8 @@ pub fn encode_message(
         shared: false,
         visited: HashSet::new(),
         allow_process_handles: true,
+        canonical: false,
+        has_nan: false,
     };
     w.append(MESSAGE_MAGIC)?;
     w.write_u32(ty)?;
