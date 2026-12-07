@@ -370,6 +370,10 @@ fn run_git_readonly(args: &[&str]) -> Result<Vec<u8>, String> {
         "-c",
         "core.pager=cat",
         "-c",
+        "core.quotepath=false",
+        "-c",
+        "diff.external=",
+        "-c",
         "credential.helper=",
         "-c",
         "submodule.recurse=false",
@@ -402,22 +406,32 @@ fn run_git_readonly(args: &[&str]) -> Result<Vec<u8>, String> {
     let Some(mut stdout) = child.stdout.take() else {
         return Err("git stdout unavailable".to_string());
     };
-    let mut bytes = Vec::new();
-    stdout
-        .by_ref()
-        .take(MO_LIMIT_GIT_OUTPUT + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("could not read git output: {e}"))?;
+    let stderr_pipe = child.stderr.take();
+    let (bytes_res, err_bytes) = std::thread::scope(|s| {
+        let err_handle = s.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut se) = stderr_pipe {
+                let _ = se.by_ref().take(65_536).read_to_end(&mut buf);
+            }
+            buf
+        });
+        let mut bytes = Vec::new();
+        let read_res = stdout
+            .by_ref()
+            .take(MO_LIMIT_GIT_OUTPUT + 1)
+            .read_to_end(&mut bytes);
+        let err_buf = err_handle.join().unwrap_or_default();
+        (read_res.map(|_| bytes), err_buf)
+    });
+    let bytes = bytes_res.map_err(|e| format!("could not read git output: {e}"))?;
     if bytes.len() as u64 > MO_LIMIT_GIT_OUTPUT {
         let _ = child.kill();
         let _ = child.wait();
         return Err("git diff output exceeded MO_LIMIT_GIT_OUTPUT".to_string());
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("git wait failed: {e}"))?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let status = child.wait().map_err(|e| format!("git wait failed: {e}"))?;
+    if !status.success() {
+        let err = String::from_utf8_lossy(&err_bytes).trim().to_string();
         return Err(if err.is_empty() {
             "git command failed".to_string()
         } else {
@@ -425,6 +439,72 @@ fn run_git_readonly(args: &[&str]) -> Result<Vec<u8>, String> {
         });
     }
     Ok(bytes)
+}
+
+fn unquote_git_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_end_matches('\r');
+    let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return Some(trimmed.to_string());
+    };
+    let bytes = inner.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 2;
+                }
+                b'"' => {
+                    out.push(b'"');
+                    i += 2;
+                }
+                b'n' => {
+                    out.push(b'\n');
+                    i += 2;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    i += 2;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    i += 2;
+                }
+                b'0'..=b'3' if i + 3 < bytes.len() => {
+                    let o0 = bytes[i + 1].wrapping_sub(b'0');
+                    let o1 = bytes[i + 2].wrapping_sub(b'0');
+                    let o2 = bytes[i + 3].wrapping_sub(b'0');
+                    if o1 < 8 && o2 < 8 {
+                        out.push((o0 << 6) | (o1 << 3) | o2);
+                        i += 4;
+                    } else {
+                        out.push(bytes[i + 1]);
+                        i += 2;
+                    }
+                }
+                other => {
+                    out.push(other);
+                    i += 2;
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn parse_diff_plus_path(line: &str) -> Option<Option<String>> {
+    let rest = line.strip_prefix("+++ ")?;
+    if rest == "/dev/null" || rest.starts_with("/dev/null\t") {
+        return Some(None);
+    }
+    let unquoted = unquote_git_path(rest)?;
+    let rel = unquoted.strip_prefix("b/")?;
+    Some(Some(rel.to_string()))
 }
 
 fn parse_hunk_new_range(header: &str) -> Option<(u32, u32)> {
@@ -467,28 +547,45 @@ pub fn collect_changed_lines(
         .map_err(|e| format!("could not resolve git root {top_str}: {e}"))?;
 
     let target_ref = base_ref.unwrap_or("HEAD");
+    if target_ref.is_empty()
+        || target_ref.starts_with('-')
+        || target_ref.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(format!("invalid git base ref `{target_ref}`"));
+    }
     let diff_bytes = run_git_readonly(&[
         "-C",
         top_str,
         "diff",
         "--unified=0",
         "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
         target_ref,
+        "--",
     ])?;
     let diff_text = String::from_utf8_lossy(&diff_bytes);
     let mut map: HashMap<PathBuf, Vec<(u32, u32)>> = HashMap::new();
     let mut cur_file: Option<PathBuf> = None;
+    let mut in_header = false;
     for line in diff_text.lines() {
-        if let Some(rest) = line.strip_prefix("+++ b/") {
-            let full = top_path.join(rest);
-            cur_file = fs::canonicalize(&full).ok().or(Some(full));
-        } else if line.starts_with("+++ /dev/null") {
+        if line.starts_with("diff --git ") {
             cur_file = None;
-        } else if line.starts_with("@@ ")
-            && let Some(ref file) = cur_file
-            && let Some(range) = parse_hunk_new_range(line)
-        {
-            map.entry(file.clone()).or_default().push(range);
+            in_header = true;
+        } else if in_header && let Some(parsed) = parse_diff_plus_path(line) {
+            cur_file = parsed.map(|rel| {
+                let full = top_path.join(rel);
+                fs::canonicalize(&full).unwrap_or(full)
+            });
+        } else if line.starts_with("@@ ") {
+            in_header = false;
+            if let Some(ref file) = cur_file
+                && let Some(range) = parse_hunk_new_range(line)
+            {
+                map.entry(file.clone()).or_default().push(range);
+            }
         }
     }
 

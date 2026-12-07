@@ -40,11 +40,7 @@ fn parse_string_list_items(entry: &str) -> Option<BTreeSet<String>> {
             saw_str = true;
         }
     }
-    if saw_str && !in_str {
-        Some(set)
-    } else {
-        None
-    }
+    if saw_str && !in_str { Some(set) } else { None }
 }
 
 fn parse_single_string_arg(entry: &str) -> Option<String> {
@@ -177,9 +173,7 @@ pub(super) fn check_capability_alarms(
 
     for rem in removed_att {
         let prefix = attenuation_prefix(rem);
-        let replaced_by_narrower = added_att
-            .iter()
-            .any(|add| attenuation_covered_by(add, rem));
+        let replaced_by_narrower = added_att.iter().any(|add| attenuation_covered_by(add, rem));
         let new_count = new_by_prefix.get(prefix).map_or(0, Vec::len);
         let old_count = old_by_prefix.get(prefix).map_or(0, Vec::len);
         if !replaced_by_narrower && new_count < old_count {

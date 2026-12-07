@@ -493,7 +493,9 @@ fn run_single_file_mode(
             label: name,
         };
         match bench_single(&target, cfg) {
-            Ok(stats) => write_single_stats(&mut rendered, &stats, cli.json, cfg!(debug_assertions)),
+            Ok(stats) => {
+                write_single_stats(&mut rendered, &stats, cli.json, cfg!(debug_assertions))
+            }
             Err(msg) => {
                 emit_bench_error(cli, version_written, output, errors, &msg);
                 return Err(1);

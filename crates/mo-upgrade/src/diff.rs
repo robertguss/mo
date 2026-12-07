@@ -65,6 +65,10 @@ fn run_git_capture(args: &[&str]) -> Option<Vec<u8>> {
         "-c",
         "core.pager=cat",
         "-c",
+        "core.quotepath=false",
+        "-c",
+        "diff.external=",
+        "-c",
         "credential.helper=",
         "-c",
         "submodule.recurse=false",
@@ -436,10 +440,7 @@ fn format_actor_tool_sig(
             }
         }
         ServiceReply::ResultUpdate => {
-            if rt.kind == SourceTypeKind::Named
-                && rt.name == "Result"
-                && rt.arguments.len() == 2
-            {
+            if rt.kind == SourceTypeKind::Named && rt.name == "Result" && rt.arguments.len() == 2 {
                 let ok_t = prog.signatures.types.get(rt.arguments[0]);
                 out.push_str("Result(");
                 if ok_t.kind == SourceTypeKind::Tuple && ok_t.arguments.len() == 2 {
@@ -808,7 +809,8 @@ fn collect_public_surface(side: &Side, prog: &CheckedProgram) -> Vec<PubItem> {
                         .iter()
                         .find(|ds| {
                             let dsym = prog.interfaces.symbol(ds.symbol);
-                            ds.symbol.module == mid && dsym.owner == Some(mo_check::SymIdx(sidx as u32))
+                            ds.symbol.module == mid
+                                && dsym.owner == Some(mo_check::SymIdx(sidx as u32))
                         })
                         .map_or(0, |ds| prog.signatures.types.get(ds.ty).arguments.len())
                 });

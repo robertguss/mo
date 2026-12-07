@@ -95,7 +95,9 @@ fn lookup_type_symbol(prog: &CheckedProgram, mid: ModuleId, name: &str) -> Optio
         .symbols
         .iter()
         .enumerate()
-        .find(|(_, s)| s.name == name && matches!(s.decl_kind, SyntaxKind::Struct | SyntaxKind::Enum))
+        .find(|(_, s)| {
+            s.name == name && matches!(s.decl_kind, SyntaxKind::Struct | SyntaxKind::Enum)
+        })
         .map(|(i, _)| SymRef::new(mid, SymIdx(i as u32)))
 }
 
@@ -165,7 +167,8 @@ fn symbol_is_json_capable(
             let mut all_ok = true;
             for ds in &prog.signatures.data {
                 let ds_sym = prog.interfaces.symbol(ds.symbol);
-                if ds.symbol.module == sym_ref.module && ds_sym.owner == Some(sym_ref.symbol)
+                if ds.symbol.module == sym_ref.module
+                    && ds_sym.owner == Some(sym_ref.symbol)
                     && !ds
                         .fields
                         .iter()

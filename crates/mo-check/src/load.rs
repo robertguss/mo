@@ -150,7 +150,11 @@ pub struct MvsSnapshot {
 
 #[must_use]
 pub fn is_black_box_test_path(path: &[u8]) -> bool {
-    path.ends_with(b"_test.mo")
+    let base = match path.iter().rposition(|&b| b == b'/' || b == b'\\') {
+        Some(pos) => &path[pos + 1..],
+        None => path,
+    };
+    base.len() > b"_test.mo".len() && base.ends_with(b"_test.mo")
 }
 
 fn entry_matches_module_path(entry: &[u8], expected_rel: &[u8]) -> bool {
@@ -689,18 +693,29 @@ impl<'s, 'd> Loader<'s, 'd> {
             let _ = self.diags.push(diag);
             return None;
         }
-        let reserved_conflict = if library {
-            self.find_stdlib(&local_name).or_else(|| {
-                self.items
-                    .iter()
-                    .position(|item| !item.library && item.local_name == local_name)
-            })
+        let stdlib_conflict = self.find_stdlib(&local_name);
+        let local_conflict = if library {
+            self.items
+                .iter()
+                .position(|item| !item.library && item.local_name == local_name)
         } else {
-            self.find_stdlib(&local_name)
-                .or_else(|| self.find_in_pkg(pkg, &local_name))
+            self.find_in_pkg(pkg, &local_name)
         };
-        if reserved_conflict.is_some() || (!library && is_reserved_on_use(&local_name)) {
-            let conflict = match reserved_conflict {
+        if stdlib_conflict.is_some()
+            || local_conflict.is_some()
+            || (!library && is_reserved_on_use(&local_name))
+        {
+            if !library && stdlib_conflict.is_none() && local_conflict.is_some() {
+                self.report(
+                    ErrorCode::ModuleReserved,
+                    header_path_span,
+                    "a program can't declare two modules with the same name",
+                    Some("Two source files in the same package declare the same module name."),
+                    Some(&local_name),
+                );
+                return None;
+            }
+            let conflict = match stdlib_conflict.or(local_conflict) {
                 Some(prev) if library && !self.items[prev].library => {
                     let prev_mod = &self.items[prev];
                     prev_mod.header.tree.node(prev_mod.header.header.path).span
@@ -3763,60 +3778,80 @@ fn load_entry(
         return false;
     }
 
-    if discover_black_box && !is_black_box_test_path(&entry) {
+    if discover_black_box && !entry_is_lib && !is_black_box_test_path(&entry) {
+        let mut scan_dirs: Vec<PathBuf> = Vec::new();
         let entry_path = bytes_to_path(&entry);
-        let dir = entry_path
+        let entry_dir = entry_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        if let Ok(entries) = fs::read_dir(dir) {
-            let mut test_files: Vec<PathBuf> = Vec::new();
-            for dent in entries.flatten() {
-                let path = dent.path();
-                let is_file = dent.file_type().is_ok_and(|ft| ft.is_file());
-                let is_bb = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with("_test.mo"));
-                if is_file && is_bb {
-                    test_files.push(path);
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        scan_dirs.push(entry_dir);
+        for item in &loader.items {
+            if item.library || item.pkg.is_some() {
+                continue;
+            }
+            if let Some(sf) = loader.sources.get(item.file) {
+                let p = bytes_to_path(sf.path_bytes());
+                if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty())
+                    && !scan_dirs.iter().any(|d| d == parent)
+                {
+                    scan_dirs.push(parent.to_path_buf());
                 }
             }
-            test_files.sort();
-            for path in test_files {
-                let raw = path_to_bytes(&path);
-                let Some(norm) = loader.normal_path(&raw) else {
-                    return false;
-                };
-                let Some(id) = loader.read_module(&norm, None, Span::NONE, false) else {
-                    return false;
-                };
-                let (span, rel) = {
-                    let item = &loader.items[id];
-                    let tree = &item.header.tree;
-                    let pnode = item.header.header.path;
-                    (tree.node(pnode).span, extract_path_text(tree, pnode, true))
-                };
-                let Some(rel_str) = rel else {
-                    loader.report(
-                        ErrorCode::PathTooLong,
-                        span,
-                        "a module's path is too long",
-                        None,
-                        None,
-                    );
-                    return false;
-                };
-                if !entry_matches_module_path(&norm, rel_str.as_bytes()) {
-                    loader.report(
-                        ErrorCode::ModuleName,
-                        span,
-                        "the module's name doesn't match its file",
-                        Some("A black-box test file `foo_test.mo` declares `module FooTest`."),
-                        Some(&rel_str),
-                    );
-                    return false;
+        }
+        let mut test_files: Vec<PathBuf> = Vec::new();
+        for dir in &scan_dirs {
+            if let Ok(entries) = fs::read_dir(dir) {
+                for dent in entries.flatten() {
+                    let path = dent.path();
+                    let is_file = dent.file_type().is_ok_and(|ft| ft.is_file());
+                    let is_bb = is_black_box_test_path(&path_to_bytes(&path));
+                    if is_file && is_bb && !test_files.contains(&path) {
+                        test_files.push(path);
+                    }
                 }
+            }
+        }
+        test_files.sort();
+        for path in test_files {
+            let raw = path_to_bytes(&path);
+            let Some(norm) = loader.normal_path(&raw) else {
+                return false;
+            };
+            let Some(id) = loader.read_module(&norm, None, Span::NONE, false) else {
+                return false;
+            };
+            let (span, rel) = {
+                let item = &loader.items[id];
+                let tree = &item.header.tree;
+                let pnode = item.header.header.path;
+                (tree.node(pnode).span, extract_path_text(tree, pnode, true))
+            };
+            let Some(rel_str) = rel else {
+                loader.report(
+                    ErrorCode::PathTooLong,
+                    span,
+                    "a module's path is too long",
+                    None,
+                    None,
+                );
+                return false;
+            };
+            let rel_from_root = norm
+                .strip_prefix(loader.root.as_slice())
+                .unwrap_or(norm.as_slice());
+            let matches_root = rel_from_root.len() == rel_str.len()
+                && entry_matches_module_path(rel_from_root, rel_str.as_bytes());
+            if !matches_root {
+                loader.report(
+                    ErrorCode::ModuleName,
+                    span,
+                    "the module's name doesn't match its file",
+                    Some("A black-box test file `foo_test.mo` declares `module FooTest` matching its path under the program root."),
+                    Some(&rel_str),
+                );
+                return false;
             }
         }
     }
@@ -3952,10 +3987,7 @@ pub fn load_bundle_with_template(
                 if let Some(relative) = relative {
                     let a = entry_path.len();
                     let b = relative.len();
-                    if a < b
-                        || entry_path[a - b..] != *relative.as_bytes()
-                        || (a > b && entry_path[a - b - 1] != b'/')
-                    {
+                    if !entry_matches_module_path(&entry_path, relative.as_bytes()) {
                         loader.report(
                             ErrorCode::ModuleName,
                             entry_path_span,

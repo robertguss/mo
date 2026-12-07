@@ -37,7 +37,9 @@ fn fn_key(prog: &CheckedProgram, fid: CheckedFuncId) -> String {
     let sym = prog.interfaces.symbol(f.symbol);
     let m = prog.modules.module(sym.module);
     if let Some(recv) = sym.receiver {
-        let rsym = prog.interfaces.symbol(mo_check::SymRef::new(sym.module, recv));
+        let rsym = prog
+            .interfaces
+            .symbol(mo_check::SymRef::new(sym.module, recv));
         format!("{}.{}@{}", m.name, sym.name, rsym.name)
     } else {
         format!("{}.{}", m.name, sym.name)

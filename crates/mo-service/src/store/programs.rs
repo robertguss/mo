@@ -198,7 +198,9 @@ impl ServiceStore {
         Ok(Some((head, snap)))
     }
 
-    pub fn read_head_snapshot_readonly(path: &Path) -> Result<Option<(u64, StoreRecord)>, StoreStatus> {
+    pub fn read_head_snapshot_readonly(
+        path: &Path,
+    ) -> Result<Option<(u64, StoreRecord)>, StoreStatus> {
         if !path.is_file() {
             return Err(StoreStatus::Io);
         }
@@ -224,7 +226,9 @@ impl ServiceStore {
             return Ok(None);
         };
         let snap = decode_frame(StoreRecordKind::State, &bytes).ok_or(StoreStatus::Corrupt)?;
-        let head_seq = head.and_then(|h| u64::try_from(h).ok()).unwrap_or(snap.sequence);
+        let head_seq = head
+            .and_then(|h| u64::try_from(h).ok())
+            .unwrap_or(snap.sequence);
         if snap.sequence > head_seq {
             return Err(StoreStatus::Corrupt);
         }

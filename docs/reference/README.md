@@ -2031,15 +2031,15 @@ result they report holds, 1 when it does not or they refuse, and 2 for a mistake
 in the command; `mo query` exits 70 when its function stops with a bug
 (section 13.2).
 
-`mo check --json`, `mo test --json`, `mo diff --json`, and `--json` on
+`mo check --json`, `mo test --json`, `mo diff --json`, `mo statechart --json`, `mo bench --json`, and `--json` on
 `mo replay`, `mo query` and `mo history` write one JSON object per line to standard
 output: first the format's version, then one for each error and for each
-example, promise and test run or each outcome reported (including `receipt` on `mo test --receipt --json`, `mutant_killed`, `mutant_survived` and `mutant_summary` on `mo test --json --mutants`, `strength_case` and `strength_summary` on `mo test --json --strength DIR`, and `alarm` records on `mo diff --json`), and last the totals and
-the exit status. Within a major version of the format, every field keeps its
+example, promise and test run or each outcome reported (including `receipt` on `mo test --receipt --json`, `mutant_killed`, `mutant_survived` and `mutant_summary` on `mo test --json --mutants`, `strength_case` and `strength_summary` on `mo test --json --strength DIR`, `alarm` records on `mo diff --json`, `statechart` on `mo statechart --json`, and `bench` on `mo bench --json`), and last the totals and
+the exit status where applicable. Within a major version of the format, every field keeps its
 name, type and meaning, and an error's code keeps its meaning; new fields and
 new kinds of object may be added, so a reader skips what it doesn't know. A
 message's wording may change. With `--json`, `mo run --sandbox`, `mo rewind`,
-`mo push`, `mo rehearse`, `mo statechart` and `mo bench` emit a single report or state object rather than
+`mo push` and `mo rehearse` emit a single report or state object rather than
 a version-and-totals stream.
 
 ## 14. The core library

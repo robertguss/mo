@@ -2192,12 +2192,23 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
             None,
         ));
     }
-    if out.command == Command::Test && out.push_base.is_some() && !out.changed {
-        return Err(refuse(
-            "--base on test requires --changed",
-            Some(b"--base"),
-            None,
-        ));
+    if out.command == Command::Test && out.push_base.is_some() {
+        if !out.changed {
+            return Err(refuse(
+                "--base on test requires --changed",
+                Some(b"--base"),
+                None,
+            ));
+        }
+        if let Some(raw) = out.push_base.as_deref()
+            && std::str::from_utf8(raw).is_err()
+        {
+            return Err(refuse(
+                "--base must be valid UTF-8",
+                Some(b"--base"),
+                Some(raw),
+            ));
+        }
     }
     if out.mutants && (out.source_bundle || out.strength.is_some() || (seen & limited) != 0) {
         return Err(refuse(
@@ -2212,6 +2223,13 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     if out.chaos_runs.is_some() && !out.chaos {
         return Err(refuse(
             "--chaos-runs requires --chaos",
+            Some(b"--chaos-runs"),
+            None,
+        ));
+    }
+    if out.chaos_runs.is_some() && sim_active {
+        return Err(refuse(
+            "--chaos-runs cannot be combined with --sim; use --sim-runs",
             Some(b"--chaos-runs"),
             None,
         ));

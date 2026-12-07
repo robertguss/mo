@@ -153,8 +153,7 @@ pub(super) fn rehearse_migration(
             Limits::default(),
             HostContext::stdio(Vec::new(), Vec::new()),
         );
-        let (outcome, _) =
-            proc.call_with_budget(old_svc.start, Vec::new(), MO_LIMIT_SERVICE_WORK);
+        let (outcome, _) = proc.call_with_budget(old_svc.start, Vec::new(), MO_LIMIT_SERVICE_WORK);
         let init_val = match outcome {
             Outcome::Returned(v) => v,
             Outcome::Failed(d) | Outcome::Stopped(d) => {

@@ -2418,10 +2418,10 @@ mod tests {
                 .bytes
         );
 
-        let pos_zero = saved::encode_canonical_value(&types, float_ty, &Value::Float(0.0), false)
-            .unwrap();
-        let neg_zero = saved::encode_canonical_value(&types, float_ty, &Value::Float(-0.0), false)
-            .unwrap();
+        let pos_zero =
+            saved::encode_canonical_value(&types, float_ty, &Value::Float(0.0), false).unwrap();
+        let neg_zero =
+            saved::encode_canonical_value(&types, float_ty, &Value::Float(-0.0), false).unwrap();
         assert_eq!(pos_zero.bytes, neg_zero.bytes);
         let nan_enc =
             saved::encode_canonical_value(&types, float_ty, &Value::Float(f64::NAN), false)

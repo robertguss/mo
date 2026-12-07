@@ -571,6 +571,44 @@ fn apply_mutant_trial(
     true
 }
 
+type ChangedLinesMap = std::collections::HashMap<std::path::PathBuf, Vec<(u32, u32)>>;
+
+fn resolve_changed_map(
+    program: &CheckedProgram,
+    sources: &SourceMap,
+    changed_only: bool,
+    base_ref: Option<&str>,
+    diags: &mut DiagBag,
+) -> Option<Option<ChangedLinesMap>> {
+    if !changed_only {
+        return Some(None);
+    }
+    let entry_path = sources
+        .get(program.modules.modules[0].file)
+        .map(|sf| std::path::PathBuf::from(sf.path_lossy().into_owned()));
+    let Some(ep) = entry_path else {
+        test_report_error(
+            diags,
+            "the changed functions could not be resolved",
+            Span::NONE,
+            None,
+        );
+        return None;
+    };
+    match collect_changed_lines(&ep, base_ref) {
+        Ok(m) => Some(Some(m)),
+        Err(msg) => {
+            test_report_error(
+                diags,
+                "the changed functions could not be read from git",
+                Span::NONE,
+                Some(&msg),
+            );
+            None
+        }
+    }
+}
+
 pub fn run_gates(
     config: &TestConfig,
     program: &CheckedProgram,
@@ -605,33 +643,14 @@ pub fn run_gates(
         return;
     }
     totals.receipt.mutant_changed_only = config.mutants_changed;
-    let changed_map = if config.mutants_changed {
-        let entry_path = sources
-            .get(program.modules.modules[0].file)
-            .map(|sf| std::path::PathBuf::from(sf.path_lossy().into_owned()));
-        let Some(ep) = entry_path else {
-            test_report_error(
-                diags,
-                "the changed functions could not be resolved",
-                Span::NONE,
-                None,
-            );
-            return;
-        };
-        match collect_changed_lines(&ep, config.mutants_base.as_deref()) {
-            Ok(m) => Some(m),
-            Err(msg) => {
-                test_report_error(
-                    diags,
-                    "the changed functions could not be read from git",
-                    Span::NONE,
-                    Some(&msg),
-                );
-                return;
-            }
-        }
-    } else {
-        None
+    let Some(changed_map) = resolve_changed_map(
+        program,
+        sources,
+        config.mutants_changed,
+        config.mutants_base.as_deref(),
+        diags,
+    ) else {
+        return;
     };
     let mutants = match list_mutants_filtered(program, sources, changed_map.as_ref()) {
         Ok(list) => list,
@@ -757,33 +776,9 @@ pub fn list_gates_filtered(
     output: &mut dyn Write,
     diags: &mut DiagBag,
 ) {
-    let changed_map = if changed_only {
-        let entry_path = sources
-            .get(program.modules.modules[0].file)
-            .map(|sf| std::path::PathBuf::from(sf.path_lossy().into_owned()));
-        let Some(ep) = entry_path else {
-            test_report_error(
-                diags,
-                "the changed functions could not be resolved",
-                Span::NONE,
-                None,
-            );
-            return;
-        };
-        match collect_changed_lines(&ep, base_ref) {
-            Ok(m) => Some(m),
-            Err(msg) => {
-                test_report_error(
-                    diags,
-                    "the changed functions could not be read from git",
-                    Span::NONE,
-                    Some(&msg),
-                );
-                return;
-            }
-        }
-    } else {
-        None
+    let Some(changed_map) = resolve_changed_map(program, sources, changed_only, base_ref, diags)
+    else {
+        return;
     };
     let mutants = match list_mutants_filtered(program, sources, changed_map.as_ref()) {
         Ok(list) => list,

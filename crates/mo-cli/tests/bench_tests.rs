@@ -616,7 +616,10 @@ end
         .expect("generic bench rejected");
     assert_eq!(gen_out.status.code(), Some(1));
     let gen_stdout = String::from_utf8_lossy(&gen_out.stdout);
-    assert!(gen_stdout.contains("\"record\":\"version\""), "{gen_stdout}");
+    assert!(
+        gen_stdout.contains("\"record\":\"version\""),
+        "{gen_stdout}"
+    );
     assert!(gen_stdout.contains("cannot be generic"), "{gen_stdout}");
 
     let bad_cmp = Command::new(mo_bin())

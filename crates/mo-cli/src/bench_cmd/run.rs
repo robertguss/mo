@@ -31,7 +31,11 @@ pub(super) struct BenchRunConfig {
     pub limits: Limits,
 }
 
-pub(super) fn validate_bench_fn(file: &BytecodeFile, fn_idx: u32, label: &str) -> Result<(), String> {
+pub(super) fn validate_bench_fn(
+    file: &BytecodeFile,
+    fn_idx: u32,
+    label: &str,
+) -> Result<(), String> {
     let f = &file.functions[fn_idx as usize];
     if !f.parameters.is_empty() {
         let uses_cap = f
@@ -146,8 +150,8 @@ fn check_return_value(
             .unwrap_or_else(|| "Error(...)".to_string());
         return Err(format!("benchmark `{label}` returned an error: {shown}"));
     }
-    let encoded =
-        encode_canonical_value(&file.types, ret_ty, val, strip_module_qualifiers).map_err(|e| {
+    let encoded = encode_canonical_value(&file.types, ret_ty, val, strip_module_qualifiers)
+        .map_err(|e| {
             format!(
                 "benchmark `{label}` result could not be encoded: {}",
                 e.refusal_message()
@@ -176,10 +180,7 @@ fn run_counted_pass(
     let val = match outcome {
         Outcome::Returned(v) => v,
         Outcome::Failed(d) | Outcome::Stopped(d) => {
-            return Err(format!(
-                "benchmark `{}` failed: {}",
-                target.label, d.reason
-            ));
+            return Err(format!("benchmark `{}` failed: {}", target.label, d.reason));
         }
     };
     if steps == 0 {
@@ -221,10 +222,7 @@ fn run_timed_trial(
     let val = match outcome {
         Outcome::Returned(v) => v,
         Outcome::Failed(d) | Outcome::Stopped(d) => {
-            return Err(format!(
-                "benchmark `{}` failed: {}",
-                target.label, d.reason
-            ));
+            return Err(format!("benchmark `{}` failed: {}", target.label, d.reason));
         }
     };
     let (encoded, _) = check_return_value(

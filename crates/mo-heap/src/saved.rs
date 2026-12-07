@@ -314,8 +314,24 @@ fn encode_inner(
                     let mut sub = Writer::new(&mut buf, remaining, false);
                     sub.canonical = true;
                     sub.allow_process_handles = w.allow_process_handles;
-                    encode_inner(types, t.parameters[0], k, &mut sub, depth + 1, nodes, node_limit)?;
-                    encode_inner(types, t.parameters[1], v, &mut sub, depth + 1, nodes, node_limit)?;
+                    encode_inner(
+                        types,
+                        t.parameters[0],
+                        k,
+                        &mut sub,
+                        depth + 1,
+                        nodes,
+                        node_limit,
+                    )?;
+                    encode_inner(
+                        types,
+                        t.parameters[1],
+                        v,
+                        &mut sub,
+                        depth + 1,
+                        nodes,
+                        node_limit,
+                    )?;
                     w.has_nan |= sub.has_nan;
                     entries.push(buf);
                 }

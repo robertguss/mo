@@ -445,5 +445,229 @@ end
         "expected minimal fault trace: {j1}"
     );
 
+    let crash_file = dir.join("supervised.mo");
+    std::fs::write(
+        &crash_file,
+        r#"module Supervised
+use Process
+
+test "supervised worker experiences simulated crash under --sim --chaos"
+  procs = Processes.simulated(1)
+  (sup_pid, sup_inbox) = Processes.open_mailbox[Int](procs, 32) or stop "mb"
+  case sup_inbox.trap_exits(true)
+    Ok(_): Unit
+    Error(_): stop "trap"
+  end
+  worker = Process.spawn_linked[Int](procs, fn(inbox)
+    for _ in 0..12
+      case inbox.receive(50.milliseconds)
+        Ok(n):
+          case sup_pid.send(n)
+            Ok(_): Unit
+            Error(_): Unit
+          end
+        Error(_): break
+      end
+    end
+  end) or stop "spawn"
+  for i in 0..10
+    case worker.send(i)
+      Ok(_): Unit
+      Error(_): Unit
+    end
+  end
+  var got = 0
+  for _ in 0..12
+    case sup_inbox.receive_signal(100.milliseconds)
+      Ok(Process.Message(_)): got += 1
+      else: break
+    end
+  end
+  assert got >= 0
+end
+"#,
+    )
+    .expect("write supervised.mo");
+
+    let sup_out = Command::new(mo_bin())
+        .args([
+            "test",
+            "--sim",
+            "--chaos",
+            "--seed",
+            "1",
+            "--sim-runs",
+            "8",
+            "--receipt",
+            "--json",
+            &crash_file.display().to_string(),
+        ])
+        .output()
+        .expect("run supervised worker under --sim --chaos");
+    assert!(
+        sup_out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&sup_out.stdout),
+        String::from_utf8_lossy(&sup_out.stderr)
+    );
+    let sj = String::from_utf8_lossy(&sup_out.stdout);
+    let srec = sj
+        .lines()
+        .find(|l| l.contains("\"record\":\"receipt\""))
+        .expect("supervised receipt");
+    assert!(
+        !srec.contains("\"crashes\":0"),
+        "expected supervised worker crashes > 0 under --sim --chaos: {srec}"
+    );
+
+    let bad_combo = Command::new(mo_bin())
+        .args([
+            "test",
+            "--sim",
+            "--chaos",
+            "--chaos-runs",
+            "4",
+            &crash_file.display().to_string(),
+        ])
+        .output()
+        .expect("--chaos-runs with --sim rejected");
+    assert_eq!(bad_combo.status.code(), Some(2));
+
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mutants_changed_hardening_against_ext_diff_rce_hunk_hijack_and_literal_underscore_test() {
+    let repo = temp_dir("git-hardening");
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+
+    let pwn_marker = repo.join("pwned.txt");
+    let ext_diff_cmd = format!("touch {}", pwn_marker.display());
+    run_git(&["config", "diff.external", &ext_diff_cmd]);
+    run_git(&["config", "diff.noprefix", "true"]);
+
+    let main_mo = repo.join("main.mo");
+    let v1 = r#"module Main
+
+fn untouched(x: Int) : Int
+  x + 1
+end
+
+fn target(x: Int) : Int
+  x + 2
+end
+
+test "base"
+  assert untouched(1) == 2
+  assert target(1) == 3
+end
+"#;
+    std::fs::write(&main_mo, v1).expect("write v1");
+    std::fs::write(repo.join("_test.mo"), "module Invalid\n").expect("write literal _test.mo");
+    run_git(&["add", "main.mo"]);
+    run_git(&["commit", "-q", "-m", "init"]);
+
+    let zero_out = Command::new(mo_bin())
+        .args([
+            "test",
+            "--mutants",
+            "--changed",
+            "--receipt",
+            "--json",
+            &main_mo.display().to_string(),
+        ])
+        .output()
+        .expect("0 mutants changed receipt");
+    assert!(
+        zero_out.status.success(),
+        "literal _test.mo must be ignored and clean tree must pass; stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&zero_out.stdout),
+        String::from_utf8_lossy(&zero_out.stderr)
+    );
+    assert!(
+        !pwn_marker.exists(),
+        "repo-local .git/config diff.external MUST NOT execute!"
+    );
+    let zj = String::from_utf8_lossy(&zero_out.stdout);
+    assert!(
+        zj.contains("\"kill_rate_pct\":null"),
+        "0 tried mutants must report kill_rate_pct: null, not 100.0: {zj}"
+    );
+
+    let v2 = r#"module Main
+
+fn untouched(x: Int) : Int
+  x + 1
+end
+
+fn trick() : Text
+  "++ /dev/null"
+end
+
+fn target(x: Int) : Int
+  x + 3
+end
+
+test "base"
+  assert untouched(1) == 2
+  assert trick() == "++ /dev/null"
+  assert target(1) == 4
+end
+"#;
+    std::fs::write(&main_mo, v2).expect("write v2 with ++ /dev/null");
+    let list_hijack = Command::new(mo_bin())
+        .args([
+            "test",
+            "--list",
+            "--mutants",
+            "--changed",
+            &main_mo.display().to_string(),
+        ])
+        .output()
+        .expect("list mutants after ++ /dev/null line");
+    assert!(
+        list_hijack.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&list_hijack.stderr)
+    );
+    let list_text = String::from_utf8_lossy(&list_hijack.stdout);
+    assert!(
+        list_text.contains("Main.target"),
+        "added '++ /dev/null' line must NOT hijack diff parser and drop Main.target: {list_text}"
+    );
+    assert!(
+        list_text.contains("function Main.untouched: 0 mutants"),
+        "{list_text}"
+    );
+    assert!(!pwn_marker.exists());
+
+    let bad_base = Command::new(mo_bin())
+        .args([
+            "test",
+            "--mutants",
+            "--changed",
+            "--base",
+            "main.mo",
+            &main_mo.display().to_string(),
+        ])
+        .output()
+        .expect("--base main.mo must fail as invalid ref, not act as pathspec");
+    assert!(!bad_base.status.success());
+
+    let _ = std::fs::remove_dir_all(&repo);
 }

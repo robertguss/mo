@@ -99,7 +99,10 @@ end
     assert_eq!(out_del.status.code(), Some(3));
     let jdel = String::from_utf8_lossy(&out_del.stdout);
     assert!(jdel.contains("\"kind\":\"spec_deleted\""), "{jdel}");
-    assert!(jdel.contains("forbids anchor was removed or altered"), "{jdel}");
+    assert!(
+        jdel.contains("forbids anchor was removed or altered"),
+        "{jdel}"
+    );
     assert!(jdel.contains("example was removed or altered"), "{jdel}");
     assert!(jdel.contains("test `smoke` was removed"), "{jdel}");
 

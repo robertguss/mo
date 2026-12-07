@@ -349,7 +349,12 @@ pub(super) fn label_state_val(
 ) -> Result<String, String> {
     let file = image.file();
     let Some(vfn) = view_fn else {
-        return Ok(structural_projection(&file.types, heap, state_ty, state_val));
+        return Ok(structural_projection(
+            &file.types,
+            heap,
+            state_ty,
+            state_val,
+        ));
     };
     let mut proc = Process::new(image, limits, HostContext::stdio(Vec::new(), Vec::new()));
     let decoded = decode_value(proc.heap(), &file.types, state_ty, state_bytes)
