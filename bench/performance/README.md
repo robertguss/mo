@@ -56,6 +56,34 @@ as Python 3 (`9.28 ms`). End to end, the precompiled list and map workloads
 took 3.8x–5.1x as long as CPython and 52x–68x as long as optimized Rust.
 These timings do not isolate the cost of individual VM operations.
 
+## Phase 6 Milestone 6.1 results (VM/collection optimization + zero-`unsafe` multi-core scheduler)
+
+Measured on the same Apple Silicon macOS host comparing the pre-6.1 release binary (`15aa98a0`, 7 runs) against the post-6.1 release binary (9 runs via `python3 bench/performance/compare_baselines.py --mo target/release/mo --runs 9`) and `mo bench --trials 11`:
+
+| Workload | Pre-6.1 `mo .bc` | Post-6.1 `mo .bc` `[min, max]` | Python 3 `[min, max]` | `mo .bc` / Python | Speedup vs Pre-6.1 |
+| --- | --- | --- | --- | --- | --- |
+| list-building | 49.77 ms | 21.15 ms `[20.57, 22.06]` | 25.83 ms `[24.37, 27.66]` | 0.82x (non-overlapping) | 2.35x |
+| map-updates | 87.39 ms | 20.67 ms `[20.18, 21.36]` | 31.06 ms `[29.62, 42.09]` | 0.67x (non-overlapping) | 4.23x |
+| text-processing | 22.15 ms | 17.25 ms `[16.44, 18.08]` | 27.55 ms `[25.31, 28.97]` | 0.63x (non-overlapping) | 1.28x |
+| cold-start | 8.76 ms | 11.27 ms `[10.40, 12.54]` | 23.37 ms `[21.47, 25.80]` | 0.48x (non-overlapping) | — |
+
+In-process `mo bench --trials 11` (isolating VM + heap + stdlib without OS process launch):
+
+| Benchmark | Pre-6.1 median | Post-6.1 median | Speedup | Heap allocs (before → after) |
+| --- | --- | --- | --- | --- |
+| `bench_list_building` | 41.267 ms | 10.549 ms | 3.91x | 12,148 → 3,232 |
+| `bench_map_updates` | 81.511 ms | 11.460 ms | 7.11x | 1,414 → 1,379 |
+| `bench_text_processing` | 11.933 ms | 5.766 ms | 2.07x | 80,328 → 70,328 |
+
+Multi-core thread-per-core `Scheduler` scaling (8 CPU-bound spawned processes × 400,000 iterations, zero `unsafe` across all 17 crates, 5 runs per setting):
+
+| Flag | Median wall time `[min, max]` | Speedup vs `--schedulers 1` |
+| --- | --- | --- |
+| `--schedulers 1` | 234.00 ms `[228.59, 493.83]` | 1.00x |
+| `--schedulers 2` | 122.19 ms `[121.66, 123.59]` | 1.91x |
+| `--schedulers 4` | 67.91 ms `[67.71, 68.69]` | 3.45x |
+| `--schedulers 8` | 40.77 ms `[40.64, 41.27]` | 5.74x |
+
 ## Reproduce
 
 From the repository root, with Cargo (`rustc`), Python 3, and a Linux host:
