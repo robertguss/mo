@@ -815,7 +815,7 @@ fn collect_public_surface(side: &Side, prog: &CheckedProgram) -> Vec<PubItem> {
                         .map_or(0, |ds| prog.signatures.types.get(ds.ty).arguments.len())
                 });
             let mut sig = format!(
-                "{} {}[arity={arity}]",
+                "{} {}",
                 if sym.insides { "open" } else { "opaque" },
                 if sym.decl_kind == SyntaxKind::Struct {
                     "struct"
@@ -823,6 +823,9 @@ fn collect_public_surface(side: &Side, prog: &CheckedProgram) -> Vec<PubItem> {
                     "enum"
                 }
             );
+            if arity > 0 {
+                let _ = write!(sig, "[arity={arity}]");
+            }
             if sym.insides {
                 let mut pmap = BTreeMap::new();
                 for ds in &prog.signatures.data {
