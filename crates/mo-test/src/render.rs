@@ -1,5 +1,8 @@
 use std::env;
+use std::fmt::Write as _;
 use std::io::Write;
+
+use sha2::{Digest, Sha256};
 
 use mo_base::{
     DisplayMetrics, Label, RenderLimitError, RenderWriter, SourceMap, Span, TerminalEncoding,
@@ -41,6 +44,102 @@ pub struct MutantTotals {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KindCounts {
+    pub passed: u64,
+    pub total: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SimReceiptStats {
+    pub ran: bool,
+    pub chaos: bool,
+    pub seed: u64,
+    pub runs: u64,
+    pub crashes_injected: u64,
+    pub duplicates_injected: u64,
+    pub reorders_injected: u64,
+    pub timer_storms_injected: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReceiptMetrics {
+    pub examples: KindCounts,
+    pub promises: KindCounts,
+    pub anchors: KindCounts,
+    pub white_box_tests: KindCounts,
+    pub black_box_tests: KindCounts,
+    pub recovery: KindCounts,
+    pub vacuity_warnings: u64,
+    pub sim: SimReceiptStats,
+    pub mutant_changed_only: bool,
+}
+
+impl ReceiptMetrics {
+    pub fn record_outcome(
+        &mut self,
+        kind: ObservationKind,
+        outcome: TestOutcome,
+        vacuity: VacuityKind,
+        is_black_box: bool,
+    ) {
+        let passed = u64::from(outcome == TestOutcome::Passed);
+        match kind {
+            ObservationKind::Example => {
+                self.examples.total += 1;
+                self.examples.passed += passed;
+            }
+            ObservationKind::Promise => {
+                self.promises.total += 1;
+                self.promises.passed += passed;
+            }
+            ObservationKind::Test => {
+                if is_black_box {
+                    self.black_box_tests.total += 1;
+                    self.black_box_tests.passed += passed;
+                } else {
+                    self.white_box_tests.total += 1;
+                    self.white_box_tests.passed += passed;
+                }
+            }
+            ObservationKind::Recovery => {
+                self.recovery.total += 1;
+                self.recovery.passed += passed;
+            }
+        }
+        if vacuity != VacuityKind::None {
+            self.vacuity_warnings += 1;
+        }
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.examples.passed += other.examples.passed;
+        self.examples.total += other.examples.total;
+        self.promises.passed += other.promises.passed;
+        self.promises.total += other.promises.total;
+        self.anchors.passed += other.anchors.passed;
+        self.anchors.total += other.anchors.total;
+        self.white_box_tests.passed += other.white_box_tests.passed;
+        self.white_box_tests.total += other.white_box_tests.total;
+        self.black_box_tests.passed += other.black_box_tests.passed;
+        self.black_box_tests.total += other.black_box_tests.total;
+        self.recovery.passed += other.recovery.passed;
+        self.recovery.total += other.recovery.total;
+        self.vacuity_warnings += other.vacuity_warnings;
+        if other.sim.ran {
+            self.sim.ran = true;
+            self.sim.chaos |= other.sim.chaos;
+            self.sim.seed = other.sim.seed;
+            self.sim.runs += other.sim.runs;
+            self.sim.crashes_injected += other.sim.crashes_injected;
+            self.sim.duplicates_injected += other.sim.duplicates_injected;
+            self.sim.reorders_injected += other.sim.reorders_injected;
+            self.sim.timer_storms_injected += other.sim.timer_storms_injected;
+        }
+        self.mutant_changed_only |= other.mutant_changed_only;
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TestTotals {
     pub passed: u64,
     pub failed: u64,
@@ -50,6 +149,7 @@ pub struct TestTotals {
     pub stopped_tests: u64,
     pub status: i32,
     pub mutants: MutantTotals,
+    pub receipt: ReceiptMetrics,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1189,4 +1289,266 @@ pub fn spec_observation_kind(kind: CheckedSpecKind) -> ObservationKind {
         CheckedSpecKind::Promise => ObservationKind::Promise,
         CheckedSpecKind::Anchor => unreachable!("anchors are not observations"),
     }
+}
+
+#[must_use]
+pub fn is_black_box_source(sources: &SourceMap, span: Span) -> bool {
+    sources
+        .get(span.file)
+        .is_some_and(|sf| mo_check::is_black_box_test_path(sf.path_bytes()))
+}
+
+fn canonical_receipt_path(entry_root: Option<&std::path::Path>, raw: &str) -> String {
+    let p = std::path::Path::new(raw);
+    let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    if let Some(root) = entry_root
+        && let Ok(rel) = resolved.strip_prefix(root)
+    {
+        return rel.to_string_lossy().replace('\\', "/");
+    }
+    p.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| raw.replace('\\', "/"))
+}
+
+fn sanitize_receipt_display(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
+
+#[must_use]
+pub fn compute_program_sha256(
+    program: &CheckedProgram,
+    sources: &SourceMap,
+) -> (Vec<String>, String) {
+    let entry_root = program
+        .modules
+        .modules
+        .first()
+        .and_then(|m| sources.get(m.file))
+        .and_then(|sf| {
+            let p = std::path::PathBuf::from(sf.path_lossy().as_ref());
+            std::fs::canonicalize(&p)
+                .ok()
+                .and_then(|c| c.parent().map(std::path::Path::to_path_buf))
+        });
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    for m in &program.modules.modules {
+        if m.library {
+            continue;
+        }
+        if let Some(sf) = sources.get(m.file) {
+            let display = canonical_receipt_path(entry_root.as_deref(), &sf.path_lossy());
+            entries.push((display, sf.bytes().to_vec()));
+        }
+    }
+    if let Some(ref root) = entry_root {
+        let manifest = root.join("mo.toml");
+        if let Ok(bytes) = std::fs::read(&manifest) {
+            entries.push(("mo.toml".to_string(), bytes));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.dedup_by(|a, b| a.0 == b.0);
+    let mut hasher = Sha256::new();
+    let mut files = Vec::with_capacity(entries.len());
+    for (path, bytes) in entries {
+        hasher.update((path.len() as u64).to_le_bytes());
+        hasher.update(path.as_bytes());
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+        files.push(path);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(hex, "{b:02x}");
+    }
+    (files, hex)
+}
+
+fn push_receipt_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn receipt_verdict(totals: &TestTotals, has_errors: bool) -> &'static str {
+    let mutants_ok = !totals.mutants.ran || totals.mutants.survived == 0;
+    if !has_errors && totals.failed == 0 && totals.stopped == 0 && mutants_ok {
+        "PASS"
+    } else {
+        "FAIL"
+    }
+}
+
+#[must_use]
+pub fn render_test_receipt_text(
+    files: &[String],
+    sha256: &str,
+    totals: &TestTotals,
+    has_errors: bool,
+) -> String {
+    let r = &totals.receipt;
+    let verdict = receipt_verdict(totals, has_errors);
+    let mut out = String::new();
+    out.push_str("\n--- MO VERIFICATION RECEIPT ---\n");
+    let _ = writeln!(out, "verdict: {verdict}");
+    let safe_files: Vec<String> = files.iter().map(|f| sanitize_receipt_display(f)).collect();
+    let _ = writeln!(out, "files: {}", safe_files.join(", "));
+    let _ = writeln!(out, "sha256: {sha256}");
+    let _ = writeln!(
+        out,
+        "examples: {}/{} | promises: {}/{} | anchors: {}/{}",
+        r.examples.passed,
+        r.examples.total,
+        r.promises.passed,
+        r.promises.total,
+        r.anchors.passed,
+        r.anchors.total
+    );
+    let _ = writeln!(
+        out,
+        "tests: white-box {}/{}, black-box {}/{} | recovery: {}/{}",
+        r.white_box_tests.passed,
+        r.white_box_tests.total,
+        r.black_box_tests.passed,
+        r.black_box_tests.total,
+        r.recovery.passed,
+        r.recovery.total
+    );
+    let _ = writeln!(out, "vacuity_warnings: {}", r.vacuity_warnings);
+    if r.sim.ran {
+        let _ = writeln!(
+            out,
+            "vopr_sim: seed={} chaos={} runs={} crashes={} duplicates={} reorders={} timer_storms={}",
+            r.sim.seed,
+            r.sim.chaos,
+            r.sim.runs,
+            r.sim.crashes_injected,
+            r.sim.duplicates_injected,
+            r.sim.reorders_injected,
+            r.sim.timer_storms_injected
+        );
+    }
+    if totals.mutants.ran {
+        let killed: u32 = totals.mutants.killed.iter().sum();
+        let tried = totals.mutants.tried;
+        let scope = if r.mutant_changed_only {
+            "changed"
+        } else {
+            "all"
+        };
+        if tried == 0 {
+            let _ = writeln!(
+                out,
+                "mutants ({scope}): killed={killed}/0 survived={} kill_rate=n/a",
+                totals.mutants.survived
+            );
+        } else {
+            let kill_rate = (f64::from(killed) * 100.0) / f64::from(tried);
+            let _ = writeln!(
+                out,
+                "mutants ({scope}): killed={killed}/{tried} survived={} kill_rate={kill_rate:.1}%",
+                totals.mutants.survived
+            );
+        }
+    }
+    out
+}
+
+#[must_use]
+pub fn render_test_receipt_json(
+    files: &[String],
+    sha256: &str,
+    totals: &TestTotals,
+    has_errors: bool,
+) -> String {
+    let r = &totals.receipt;
+    let verdict = receipt_verdict(totals, has_errors);
+    let mut out = String::from("{\"record\":\"receipt\",\"verdict\":");
+    push_receipt_json_str(&mut out, verdict);
+    out.push_str(",\"files\":[");
+    for (i, f) in files.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_receipt_json_str(&mut out, f);
+    }
+    out.push_str("],\"sha256\":");
+    push_receipt_json_str(&mut out, sha256);
+    let _ = write!(
+        out,
+        ",\"examples\":{{\"passed\":{},\"total\":{}}},\"promises\":{{\"passed\":{},\"total\":{}}},\"anchors\":{{\"passed\":{},\"total\":{}}},\"white_box_tests\":{{\"passed\":{},\"total\":{}}},\"black_box_tests\":{{\"passed\":{},\"total\":{}}},\"recovery\":{{\"passed\":{},\"total\":{}}},\"vacuity_warnings\":{}",
+        r.examples.passed,
+        r.examples.total,
+        r.promises.passed,
+        r.promises.total,
+        r.anchors.passed,
+        r.anchors.total,
+        r.white_box_tests.passed,
+        r.white_box_tests.total,
+        r.black_box_tests.passed,
+        r.black_box_tests.total,
+        r.recovery.passed,
+        r.recovery.total,
+        r.vacuity_warnings
+    );
+    out.push_str(",\"sim\":");
+    if r.sim.ran {
+        let _ = write!(
+            out,
+            "{{\"seed\":{},\"chaos\":{},\"runs\":{},\"crashes\":{},\"duplicates\":{},\"reorders\":{},\"timer_storms\":{}}}",
+            r.sim.seed,
+            r.sim.chaos,
+            r.sim.runs,
+            r.sim.crashes_injected,
+            r.sim.duplicates_injected,
+            r.sim.reorders_injected,
+            r.sim.timer_storms_injected
+        );
+    } else {
+        out.push_str("null");
+    }
+    out.push_str(",\"mutants\":");
+    if totals.mutants.ran {
+        let killed: u32 = totals.mutants.killed.iter().sum();
+        let tried = totals.mutants.tried;
+        let scope = if r.mutant_changed_only {
+            "changed"
+        } else {
+            "all"
+        };
+        if tried == 0 {
+            let _ = write!(
+                out,
+                "{{\"killed\":{},\"survived\":{},\"tried\":0,\"kill_rate_pct\":null,\"scope\":\"{}\"}}",
+                killed, totals.mutants.survived, scope
+            );
+        } else {
+            let kill_rate = (f64::from(killed) * 100.0) / f64::from(tried);
+            let _ = write!(
+                out,
+                "{{\"killed\":{},\"survived\":{},\"tried\":{},\"kill_rate_pct\":{:.1},\"scope\":\"{}\"}}",
+                killed, totals.mutants.survived, tried, kill_rate, scope
+            );
+        }
+    } else {
+        out.push_str("null");
+    }
+    out.push_str("}\n");
+    out
 }

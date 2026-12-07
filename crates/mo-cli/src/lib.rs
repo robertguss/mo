@@ -2,6 +2,7 @@
 
 mod analysis;
 pub mod anchors;
+pub mod bench_cmd;
 pub mod build_cmd;
 pub mod cli;
 pub mod deps_cmd;

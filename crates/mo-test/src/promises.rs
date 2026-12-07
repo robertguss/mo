@@ -935,6 +935,12 @@ fn write_result(
         TestOutcome::Failed => totals.failed += 1,
         TestOutcome::Stopped => totals.stopped += 1,
     }
+    totals.receipt.record_outcome(
+        crate::render::ObservationKind::Promise,
+        outcome,
+        vacuity,
+        false,
+    );
 
     let details = PromiseResultReport {
         subject,
@@ -1166,6 +1172,13 @@ pub fn run_promise_test(
             known = false;
             break;
         }
+        if config.sim {
+            crate::runner::record_sim_report(
+                &mut totals.receipt.sim,
+                config,
+                candidate.sim_report.as_ref(),
+            );
+        }
         if candidate.outcome != TestOutcome::Passed {
             best = candidate;
             best_sim_seed = trial_sim_seed;
@@ -1214,6 +1227,11 @@ pub fn run_promise_test(
                     failed_schedule = true;
                     break;
                 }
+                crate::runner::record_sim_report(
+                    &mut totals.receipt.sim,
+                    config,
+                    next_cand.sim_report.as_ref(),
+                );
                 if next_cand.outcome != TestOutcome::Passed {
                     best = next_cand;
                     best_sim_seed = s_seed;

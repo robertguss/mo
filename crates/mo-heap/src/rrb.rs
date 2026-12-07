@@ -24,6 +24,7 @@ pub(crate) struct Charge {
 impl Charge {
     pub(crate) fn new(budget: &Rc<LocalBudget>, bytes: usize) -> Result<Self, HeapError> {
         budget.charge(bytes)?;
+        budget.record_alloc();
         Ok(Self {
             budget: Rc::clone(budget),
             bytes: Cell::new(bytes),
@@ -35,7 +36,11 @@ impl Charge {
     }
 
     pub(crate) fn reserve(&self, bytes: usize) -> Result<Self, HeapError> {
-        Self::new(&self.budget, bytes)
+        self.budget.charge(bytes)?;
+        Ok(Self {
+            budget: Rc::clone(&self.budget),
+            bytes: Cell::new(bytes),
+        })
     }
 
     pub(crate) fn merge(&self, other: Self) {

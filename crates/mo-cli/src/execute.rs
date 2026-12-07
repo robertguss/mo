@@ -6,13 +6,15 @@ use mo_base::{DiagBag, Diagnostic, SourceMap, Span};
 use mo_bytecode::disassemble as disassemble_bytecode;
 use mo_check::{
     LibraryMode, LoadOptions, check_program, default_embedded_library, load_program_bytes,
+    load_program_bytes_with_black_box,
 };
 use mo_codegen::compile_services;
 use mo_core::{check_program_services, print_program};
 use mo_def::ErrorCode;
 use mo_def::limits::{
     MO_CLI_CHECK_SIZE, MO_LIMIT_BYTECODE_TEXT_SIZE, MO_LIMIT_CHECK_CPU_SECONDS,
-    MO_LIMIT_CHECK_MEMORY, MO_LIMIT_CORE_TEXT_SIZE, MO_LIMIT_FIX_ROUNDS, MO_SOURCE_STACK_SIZE,
+    MO_LIMIT_CHECK_MEMORY, MO_LIMIT_CORE_TEXT_SIZE, MO_LIMIT_FIX_ROUNDS, MO_LIMIT_STATECHART_DEPTH,
+    MO_LIMIT_STATECHART_STATES, MO_SOURCE_STACK_SIZE,
 };
 use mo_lower::{LowerOptions, lower_services, lower_test_services, lower_with_options};
 
@@ -86,7 +88,11 @@ fn execute_pipeline(
     }
 
     let load_opts = load_options_for(cli);
-    let Some(modules) = load_program_bytes(sources, entry, &load_opts, diags) else {
+    let Some(modules) = (if cli.command == Command::Test {
+        load_program_bytes_with_black_box(sources, entry, &load_opts, diags)
+    } else {
+        load_program_bytes(sources, entry, &load_opts, diags)
+    }) else {
         return out;
     };
     if diags.has_any() {
@@ -190,7 +196,7 @@ fn execute_pipeline(
                 }
             }
             if cli.mutants {
-                list_gates(&program, sources, cli.json, output, diags);
+                list_gates(cli, &program, sources, cli.json, output, diags);
             }
             return out;
         }
@@ -204,6 +210,21 @@ fn execute_pipeline(
                 diags,
                 &mut out.totals,
             );
+            if cli.receipt {
+                let (files, sha) = mo_test::compute_program_sha256(&program, sources);
+                let text = if cli.json {
+                    mo_test::render_test_receipt_json(&files, &sha, &out.totals, diags.has_any())
+                } else {
+                    mo_test::render_test_receipt_text(&files, &sha, &out.totals, diags.has_any())
+                };
+                if output.write_all(text.as_bytes()).is_err() || output.flush().is_err() {
+                    let _ = diags.push(Diagnostic::new(
+                        ErrorCode::ToolPipeline,
+                        Span::NONE,
+                        "could not write verification receipt",
+                    ));
+                }
+            }
             return out;
         }
         run_tests(
@@ -215,6 +236,21 @@ fn execute_pipeline(
             diags,
             &mut out.totals,
         );
+        if cli.receipt {
+            let (files, sha) = mo_test::compute_program_sha256(&program, sources);
+            let text = if cli.json {
+                mo_test::render_test_receipt_json(&files, &sha, &out.totals, diags.has_any())
+            } else {
+                mo_test::render_test_receipt_text(&files, &sha, &out.totals, diags.has_any())
+            };
+            if output.write_all(text.as_bytes()).is_err() || output.flush().is_err() {
+                let _ = diags.push(Diagnostic::new(
+                    ErrorCode::ToolPipeline,
+                    Span::NONE,
+                    "could not write verification receipt",
+                ));
+            }
+        }
         return out;
     }
 
@@ -670,10 +706,17 @@ pub fn execute_cli(
             };
             let out_path = bytes_to_path(out_raw);
             let old_bundle = cli.old_bundle.as_deref().map(bytes_to_path);
-            let migration = cli
-                .migration
-                .as_deref()
-                .and_then(|b| std::str::from_utf8(b).ok());
+            let migration = match cli.migration.as_deref() {
+                None => None,
+                Some(raw) => match std::str::from_utf8(raw) {
+                    Ok(s) => Some(s),
+                    Err(_) => {
+                        let _ = writeln!(errors, "mo diff: --migrate must be valid UTF-8");
+                        let _ = errors.flush();
+                        return 2;
+                    }
+                },
+            };
             let ctx_in = cli.compile_context.as_deref().map(bytes_to_path);
             let ctx_out_buf = {
                 let mut os = out_path.as_os_str().to_os_string();
@@ -743,6 +786,8 @@ pub fn execute_cli(
         Command::Lsp => return crate::lsp_cmd::run_lsp(cli, output, errors),
         Command::Deps => return crate::deps_cmd::run_deps(cli, output, errors),
         Command::Kit => return crate::kit_cmd::run_kit(cli, output, errors),
+        Command::Statechart => return run_statechart_cmd(cli, output, errors),
+        Command::Bench => return crate::bench_cmd::run_bench(cli, output, errors),
         Command::Rewind => {
             return run_on_source_stack(|| crate::rewind_cmd::run_rewind(cli, output, errors))
                 .unwrap_or_else(|reason| {
@@ -1050,10 +1095,17 @@ pub fn execute_cli(
             let artifact = bytes_to_path(art_raw);
             let old_bundle = bytes_to_path(old_raw);
             let candidate = bytes_to_path(cand_raw);
-            let migration = cli
-                .migration
-                .as_deref()
-                .and_then(|b| std::str::from_utf8(b).ok());
+            let migration = match cli.migration.as_deref() {
+                None => None,
+                Some(raw) => match std::str::from_utf8(raw) {
+                    Ok(s) => Some(s),
+                    Err(_) => {
+                        let _ = writeln!(errors, "mo diff: --migrate must be valid UTF-8");
+                        let _ = errors.flush();
+                        return 2;
+                    }
+                },
+            };
             let compile_context = cli.compile_context.as_deref().map(bytes_to_path);
             let lib_dir = cli.library.as_deref().map(bytes_to_path);
             let build_digest = runtime_identity_digest().unwrap_or([0u8; 32]);
@@ -1096,6 +1148,18 @@ pub fn execute_cli(
         }
         Command::Diff => {
             let lib_dir = cli.library.as_deref().map(bytes_to_path);
+            let data_dir = cli.data.as_deref().map(bytes_to_path);
+            let migration = match cli.migration.as_deref() {
+                None => None,
+                Some(raw) => match std::str::from_utf8(raw) {
+                    Ok(s) => Some(s),
+                    Err(_) => {
+                        let _ = writeln!(errors, "mo diff: --migrate must be valid UTF-8");
+                        let _ = errors.flush();
+                        return 2;
+                    }
+                },
+            };
             let (old_file, new_file) = if cli.files.len() == 2 {
                 (Some(cli.file(0)), cli.file(1))
             } else {
@@ -1104,6 +1168,9 @@ pub fn execute_cli(
             let opts = mo_upgrade::DiffOptions {
                 old_file,
                 new_file,
+                data_dir: data_dir.as_deref(),
+                migration,
+                allow_alarms: cli.allow_alarms,
                 json: cli.json,
                 library: lib_dir.as_deref(),
                 version: MO_VERSION,
@@ -1199,4 +1266,199 @@ pub fn resolve_library_dir(cli: &Cli) -> Option<PathBuf> {
         .as_deref()
         .map(|raw| bytes_to_path(raw).into_owned())
         .or_else(default_library_root)
+}
+
+fn run_statechart_cmd(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
+    let cli_owned = cli.clone();
+    match run_on_source_stack(move || {
+        let mut out_buf = Vec::new();
+        let mut err_buf = Vec::new();
+        let status = run_statechart_inner(&cli_owned, &mut out_buf, &mut err_buf);
+        (status, out_buf, err_buf)
+    }) {
+        Ok((status, out_buf, err_buf)) => {
+            if !out_buf.is_empty() {
+                let _ = output.write_all(&out_buf);
+                let _ = output.flush();
+            }
+            if !err_buf.is_empty() {
+                let _ = errors.write_all(&err_buf);
+                let _ = errors.flush();
+            }
+            status
+        }
+        Err(reason) => {
+            let _ = writeln!(
+                errors,
+                "mo statechart: could not prepare pipeline stack: {reason}"
+            );
+            1
+        }
+    }
+}
+
+fn emit_statechart_diags(
+    cli: &Cli,
+    output: &mut dyn Write,
+    errors: &mut dyn Write,
+    sources: &SourceMap,
+    diags: &mut DiagBag,
+) -> i32 {
+    if cli.json {
+        let _ = write_version(output, Command::Statechart);
+    }
+    let _ = write_diagnostics(
+        output,
+        errors,
+        cli.json,
+        Command::Statechart,
+        sources,
+        diags,
+        None,
+    );
+    1
+}
+
+fn emit_statechart_error(
+    cli: &Cli,
+    output: &mut dyn Write,
+    errors: &mut dyn Write,
+    msg: &str,
+    code: i32,
+) -> i32 {
+    if cli.json {
+        let _ = write_version(output, Command::Statechart);
+        let line = mo_test::statechart::render_statechart_error_json(msg);
+        let _ = output.write_all(line.as_bytes());
+        let _ = output.flush();
+    } else {
+        let _ = writeln!(errors, "mo statechart: {msg}");
+        let _ = errors.flush();
+    }
+    code
+}
+
+fn run_statechart_inner(cli: &Cli, output: &mut dyn Write, errors: &mut dyn Write) -> i32 {
+    let mut sources = SourceMap::new();
+    let mut diags = DiagBag::default();
+    let load_opts = load_options_for(cli);
+    let entry = cli.file(0);
+    let Some(modules) = load_program_bytes(&mut sources, entry, &load_opts, &mut diags) else {
+        return emit_statechart_diags(cli, output, errors, &sources, &mut diags);
+    };
+    if diags.has_any() {
+        return emit_statechart_diags(cli, output, errors, &sources, &mut diags);
+    }
+    let Some(mut program) = check_program(Some(&sources), modules, &mut diags) else {
+        return emit_statechart_diags(cli, output, errors, &sources, &mut diags);
+    };
+    if diags.has_any() {
+        return emit_statechart_diags(cli, output, errors, &sources, &mut diags);
+    }
+
+    let actor = match cli.actor.as_deref() {
+        None => None,
+        Some(raw) => match std::str::from_utf8(raw) {
+            Ok(s) => Some(s),
+            Err(_) => {
+                return emit_statechart_error(
+                    cli,
+                    output,
+                    errors,
+                    "--actor must be valid UTF-8",
+                    2,
+                );
+            }
+        },
+    };
+    let view = match cli.view.as_deref() {
+        None => None,
+        Some(raw) => match std::str::from_utf8(raw) {
+            Ok(s) => Some(s),
+            Err(_) => {
+                return emit_statechart_error(cli, output, errors, "--view must be valid UTF-8", 2);
+            }
+        },
+    };
+
+    let opts = mo_test::statechart::StatechartOptions {
+        actor,
+        view,
+        max_states: cli.max_states.unwrap_or(MO_LIMIT_STATECHART_STATES as u32),
+        max_depth: cli
+            .statechart_max_depth
+            .unwrap_or(MO_LIMIT_STATECHART_DEPTH as u32),
+        limits: cli.limits,
+    };
+
+    let report = match mo_test::statechart::explore_statechart(&mut program, &sources, &opts) {
+        Ok(r) => r,
+        Err(msg) => return emit_statechart_error(cli, output, errors, &msg, 1),
+    };
+
+    if let Some(dest_raw) = cli.to_test_path.as_deref() {
+        let dest = bytes_to_path(dest_raw);
+        let entry_path = cli.file_path(0);
+        if dest.as_ref() == entry_path.as_ref()
+            || std::fs::canonicalize(dest.as_ref())
+                .ok()
+                .zip(std::fs::canonicalize(entry_path.as_ref()).ok())
+                .is_some_and(|(a, b)| a == b)
+        {
+            return emit_statechart_error(
+                cli,
+                output,
+                errors,
+                "--to-test path cannot overwrite the input file",
+                2,
+            );
+        }
+        let actor_src = report
+            .module_file
+            .and_then(|fid| sources.get(fid))
+            .map(|sf| String::from_utf8_lossy(sf.bytes()).into_owned())
+            .or_else(|| std::fs::read_to_string(entry_path.as_ref()).ok());
+        let Some(actor_src) = actor_src else {
+            return emit_statechart_error(
+                cli,
+                output,
+                errors,
+                "could not read actor source for --to-test export",
+                1,
+            );
+        };
+        let test_src =
+            mo_test::statechart::render_statechart_test(&actor_src, &report, Some(dest.as_ref()));
+        if let Err(err) = std::fs::write(dest.as_ref(), test_src) {
+            return emit_statechart_error(
+                cli,
+                output,
+                errors,
+                &format!("could not write {}: {err}", dest.display()),
+                1,
+            );
+        }
+    }
+
+    if cli.json {
+        if !write_version(output, Command::Statechart) {
+            let _ = writeln!(errors, "mo: could not write version record");
+            return 1;
+        }
+        let line = mo_test::statechart::render_statechart_json(&report);
+        if output.write_all(line.as_bytes()).is_err() || output.flush().is_err() {
+            return 1;
+        }
+    } else {
+        let text = mo_test::statechart::render_statechart_text(&report);
+        if output.write_all(text.as_bytes()).is_err() || output.flush().is_err() {
+            return 1;
+        }
+    }
+
+    if report.violation.is_some() && !cli.allow_violations {
+        1
+    } else {
+        0
+    }
 }

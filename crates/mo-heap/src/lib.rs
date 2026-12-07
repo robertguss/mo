@@ -15,7 +15,7 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 
 use mo_bytecode::types::TypeTable;
@@ -43,6 +43,7 @@ struct BudgetInner {
     limit: AtomicUsize,
     scratch_used: AtomicUsize,
     scratch_peak: AtomicUsize,
+    alloc_count: AtomicU64,
 }
 
 #[derive(Clone, Debug)]
@@ -92,6 +93,15 @@ impl HeapBudget {
 
     pub fn scratch_peak(&self) -> usize {
         self.inner.scratch_peak.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub fn alloc_count(&self) -> u64 {
+        self.inner.alloc_count.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn record_alloc(&self) {
+        self.inner.alloc_count.fetch_add(1, Ordering::Relaxed);
     }
 
     fn reserve(&self, bytes: usize, quantum: usize) -> Result<usize, HeapError> {
@@ -232,6 +242,10 @@ impl LocalBudget {
 
     fn can_charge(&self, bytes: usize) -> bool {
         self.shared.can_charge(bytes)
+    }
+
+    pub(crate) fn record_alloc(&self) {
+        self.shared.record_alloc();
     }
 }
 
@@ -438,6 +452,7 @@ pub struct HeapNode {
 }
 
 fn heap_node(budget: &Rc<LocalBudget>, total: usize, obj: HeapObj) -> HeapRef {
+    budget.record_alloc();
     HeapRef(Rc::new(HeapNode {
         immortal: Cell::new(false),
         hash_cache: Cell::new(None),
@@ -877,6 +892,8 @@ fn process_hash_key() -> [u64; 2] {
 pub struct Heap {
     budget: Rc<LocalBudget>,
     hash_key: [u64; 2],
+    reuse_hits: Cell<u64>,
+    reuse_misses: Cell<u64>,
 }
 
 #[expect(
@@ -901,6 +918,8 @@ impl Heap {
         Self {
             budget: Rc::new(LocalBudget::new(budget)),
             hash_key,
+            reuse_hits: Cell::new(0),
+            reuse_misses: Cell::new(0),
         }
     }
 
@@ -910,6 +929,30 @@ impl Heap {
 
     pub fn hash_key(&self) -> [u64; 2] {
         self.hash_key
+    }
+
+    #[must_use]
+    pub fn alloc_count(&self) -> u64 {
+        self.budget.shared.alloc_count()
+    }
+
+    #[must_use]
+    pub fn reuse_hits(&self) -> u64 {
+        self.reuse_hits.get()
+    }
+
+    #[must_use]
+    pub fn reuse_misses(&self) -> u64 {
+        self.reuse_misses.get()
+    }
+
+    fn record_reuse_hit(&self) {
+        self.reuse_hits.set(self.reuse_hits.get().wrapping_add(1));
+    }
+
+    fn record_reuse_miss(&self) {
+        self.reuse_misses
+            .set(self.reuse_misses.get().wrapping_add(1));
     }
 
     fn alloc_node(&self, payload_bytes: usize, obj: HeapObj) -> Result<HeapRef, HeapError> {
@@ -1207,11 +1250,13 @@ impl Heap {
             match obj {
                 HeapObj::Record { fields, .. } | HeapObj::Tuple { fields, .. } => {
                     fields[idx] = replacement;
+                    self.record_reuse_hit();
                     return Ok(object);
                 }
                 _ => panic!("SET_FIELD on non-Record/Tuple"),
             }
         }
+        self.record_reuse_miss();
         let (is_record, layout, mut fields) = match r.obj() {
             HeapObj::Record { layout, fields } => (true, *layout, fields.clone()),
             HeapObj::Tuple { layout, fields } => (false, *layout, fields.clone()),
@@ -1265,6 +1310,7 @@ impl Heap {
         if let Some(mut slot) = token.slot.take() {
             let new_bytes = OBJECT_OVERHEAD + fields.len().saturating_mul(CELL_SIZE);
             slot.update_charge(new_bytes)?;
+            self.record_reuse_hit();
             let obj = slot.get_mut_unique().expect("token slot must be unique");
             let mut reused = match obj {
                 HeapObj::Record { fields: old, .. }
@@ -1307,6 +1353,7 @@ impl Heap {
                 LayoutKind::Closure => panic!("REUSE cannot build closure"),
             }
         }
+        self.record_reuse_miss();
         self.construct(types, layout_idx, fields)
     }
 
@@ -1386,8 +1433,10 @@ impl Heap {
             if let Some(HeapObj::Text(s)) = r.get_mut_unique() {
                 s.push_str(rhs);
             }
+            self.record_reuse_hit();
             return Ok(std::mem::replace(left, Value::Unit));
         }
+        self.record_reuse_miss();
         let lhs = left.as_text();
         let new_len = lhs
             .len()
@@ -1432,8 +1481,10 @@ impl Heap {
             if let Some(HeapObj::Bytes(bytes)) = r.get_mut_unique() {
                 bytes.extend_from_slice(rhs);
             }
+            self.record_reuse_hit();
             return Ok(std::mem::replace(left, Value::Unit));
         }
+        self.record_reuse_miss();
         let lhs = left.as_bytes();
         let new_len = lhs
             .len()
@@ -1467,8 +1518,10 @@ impl Heap {
                     s.drain(..start);
                 }
             }
+            self.record_reuse_hit();
             return Ok(std::mem::replace(text, Value::Unit));
         }
+        self.record_reuse_miss();
         let sliced = text.as_text()[start..start + len].to_string();
         let out = self.alloc_text(sliced)?;
         *text = Value::Unit;
@@ -1485,8 +1538,10 @@ impl Heap {
             } else {
                 s.make_ascii_lowercase();
             }
+            self.record_reuse_hit();
             return Ok(std::mem::replace(text, Value::Unit));
         }
+        self.record_reuse_miss();
         let converted = if upper {
             text.as_text().to_ascii_uppercase()
         } else {
@@ -1506,8 +1561,10 @@ impl Heap {
             && let Some(HeapObj::List(items)) = r.get_mut_unique()
         {
             edit(items)?;
+            self.record_reuse_hit();
             return Ok(std::mem::replace(list, Value::Unit));
         }
+        self.record_reuse_miss();
         let mut items = list.as_list().clone();
         edit(&mut items)?;
         let out = self.alloc_list_root(items)?;
@@ -1585,8 +1642,10 @@ impl Heap {
             && let Some(HeapObj::Map(entries)) = reference.get_mut_unique()
         {
             entries.set(types, self, key.clone(), val.clone())?;
+            self.record_reuse_hit();
             std::mem::replace(map, Value::Unit)
         } else {
+            self.record_reuse_miss();
             let mut copy = map.as_map().clone();
             copy.set(types, self, key.clone(), val.clone())?;
             let out = self.alloc_map(copy)?;
@@ -1617,8 +1676,10 @@ impl Heap {
             && let Some(HeapObj::Map(entries)) = reference.get_mut_unique()
         {
             let removed = entries.remove_value(types, self, key)?;
+            self.record_reuse_hit();
             return Ok((removed, std::mem::replace(map, Value::Unit)));
         }
+        self.record_reuse_miss();
         let mut copy = map.as_map().clone();
         let removed = copy.remove_value(types, self, key)?;
         let out = self.alloc_map(copy)?;
@@ -1636,8 +1697,10 @@ impl Heap {
             && let Some(HeapObj::Set(entries)) = reference.get_mut_unique()
         {
             entries.add(types, self, elem.clone())?;
+            self.record_reuse_hit();
             std::mem::replace(set, Value::Unit)
         } else {
+            self.record_reuse_miss();
             let mut copy = set.as_set().clone();
             copy.add(types, self, elem.clone())?;
             let out = self.alloc_set(copy)?;
@@ -1658,8 +1721,10 @@ impl Heap {
             && let Some(HeapObj::Set(entries)) = reference.get_mut_unique()
         {
             entries.remove(types, self, elem)?;
+            self.record_reuse_hit();
             return Ok(std::mem::replace(set, Value::Unit));
         }
+        self.record_reuse_miss();
         let mut copy = set.as_set().clone();
         copy.remove(types, self, elem)?;
         let out = self.alloc_set(copy)?;
@@ -1683,8 +1748,10 @@ impl Heap {
             && let Some(HeapObj::Set(entries)) = reference.get_mut_unique()
         {
             *entries = copy;
+            self.record_reuse_hit();
             return Ok(std::mem::replace(left, Value::Unit));
         }
+        self.record_reuse_miss();
         let out = self.alloc_set(copy)?;
         *left = Value::Unit;
         Ok(out)
@@ -2220,5 +2287,145 @@ mod tests {
         assert_eq!(budget.used(), 0);
         assert_eq!(budget.scratch_used(), 0);
         assert_eq!(budget.scratch_peak(), 200);
+    }
+
+    #[test]
+    fn heap_alloc_and_reuse_counters_cover_collections_text_bytes_and_charged_bytes() {
+        let mk = |kind: mo_bytecode::TypeKind, parameters: Vec<u32>| mo_bytecode::TypeDef {
+            kind,
+            parameters,
+            result: NO_INDEX,
+            function: NO_INDEX,
+            capability: None,
+            name_idx: None,
+            name: None,
+            fields: vec![],
+            cases: vec![],
+            is_reference: matches!(
+                kind,
+                mo_bytecode::TypeKind::Text
+                    | mo_bytecode::TypeKind::Map
+                    | mo_bytecode::TypeKind::Set
+            ),
+            has_fields: false,
+        };
+        let text_ty = 0u32;
+        let int_ty = 1u32;
+        let map_ty = 2u32;
+        let set_ty = 3u32;
+        let float_ty = 4u32;
+        let types = TypeTable::finish(
+            vec![
+                mk(mo_bytecode::TypeKind::Text, vec![]),
+                mk(mo_bytecode::TypeKind::Int, vec![]),
+                mk(mo_bytecode::TypeKind::Map, vec![text_ty, int_ty]),
+                mk(mo_bytecode::TypeKind::Set, vec![int_ty]),
+                mk(mo_bytecode::TypeKind::Float, vec![]),
+            ],
+            vec![],
+        )
+        .unwrap();
+
+        let heap = Heap::new(1024 * 1024);
+        assert_eq!(heap.alloc_count(), 0);
+        assert_eq!(heap.reuse_hits(), 0);
+        assert_eq!(heap.reuse_misses(), 0);
+
+        let mut list = heap.alloc_list(VecDeque::new()).unwrap();
+        let allocs_after_empty = heap.alloc_count();
+        assert_eq!(allocs_after_empty, 1);
+        for i in 0..80i64 {
+            let mut elem = Value::Int(i);
+            list = heap.list_append(&mut list, &mut elem).unwrap();
+        }
+        assert!(heap.reuse_hits() >= 80);
+        assert_eq!(heap.reuse_misses(), 0);
+        assert!(heap.alloc_count() > allocs_after_empty + 1);
+
+        let shared_list = list.clone();
+        let mut extra = Value::Int(999);
+        let _ = heap.list_append(&mut list, &mut extra).unwrap();
+        drop(shared_list);
+        assert_eq!(heap.reuse_misses(), 1);
+
+        let mut text = heap.alloc_text("abc".to_string()).unwrap();
+        let suffix = heap.alloc_text("def".to_string()).unwrap();
+        let hits_before = heap.reuse_hits();
+        text = heap.text_concat(&mut text, &suffix).unwrap();
+        assert_eq!(heap.reuse_hits(), hits_before + 1);
+        let shared_text = text.clone();
+        let _ = heap.text_ascii_case(&mut text, true).unwrap();
+        drop(shared_text);
+        assert_eq!(heap.reuse_misses(), 2);
+
+        let mut bytes = heap.alloc_bytes(vec![1, 2]).unwrap();
+        let hits_before = heap.reuse_hits();
+        let bytes = heap.bytes_push(&mut bytes, 3).unwrap();
+        assert_eq!(bytes.as_bytes(), &[1, 2, 3]);
+        assert_eq!(heap.reuse_hits(), hits_before + 1);
+
+        let mut cb = ChargedBytes::new(heap.budget().clone());
+        cb.extend(b"hello").unwrap();
+        let allocs_before_cb = heap.alloc_count();
+        let _ = cb.into_value().unwrap();
+        assert_eq!(heap.alloc_count(), allocs_before_cb + 1);
+
+        let mut map = heap.alloc_map(MoMap::new(text_ty, int_ty)).unwrap();
+        let allocs_before_map = heap.alloc_count();
+        let hits_before_map = heap.reuse_hits();
+        let mut k1 = heap.alloc_text("a".to_string()).unwrap();
+        let mut v1 = Value::Int(1);
+        map = heap.map_set(&types, &mut map, &mut k1, &mut v1).unwrap();
+        let mut k2 = heap.alloc_text("b".to_string()).unwrap();
+        let mut v2 = Value::Int(2);
+        map = heap.map_set(&types, &mut map, &mut k2, &mut v2).unwrap();
+        assert_eq!(heap.reuse_hits(), hits_before_map + 2);
+        assert!(heap.alloc_count() > allocs_before_map);
+
+        let mut map_rev = heap.alloc_map(MoMap::new(text_ty, int_ty)).unwrap();
+        let mut rk2 = heap.alloc_text("b".to_string()).unwrap();
+        let mut rv2 = Value::Int(2);
+        map_rev = heap
+            .map_set(&types, &mut map_rev, &mut rk2, &mut rv2)
+            .unwrap();
+        let mut rk1 = heap.alloc_text("a".to_string()).unwrap();
+        let mut rv1 = Value::Int(1);
+        map_rev = heap
+            .map_set(&types, &mut map_rev, &mut rk1, &mut rv1)
+            .unwrap();
+
+        let enc_a = saved::encode_canonical_value(&types, map_ty, &map, false).unwrap();
+        let enc_b = saved::encode_canonical_value(&types, map_ty, &map_rev, false).unwrap();
+        assert_eq!(enc_a.bytes, enc_b.bytes);
+        assert!(!enc_a.has_nan);
+
+        let mut set1 = heap.alloc_set(MoSet::new(int_ty)).unwrap();
+        let mut s1 = Value::Int(10);
+        let mut s2 = Value::Int(20);
+        set1 = heap.set_add(&types, &mut set1, &mut s1).unwrap();
+        set1 = heap.set_add(&types, &mut set1, &mut s2).unwrap();
+        let mut set2 = heap.alloc_set(MoSet::new(int_ty)).unwrap();
+        let mut s3 = Value::Int(20);
+        let mut s4 = Value::Int(10);
+        set2 = heap.set_add(&types, &mut set2, &mut s3).unwrap();
+        set2 = heap.set_add(&types, &mut set2, &mut s4).unwrap();
+        assert_eq!(
+            saved::encode_canonical_value(&types, set_ty, &set1, false)
+                .unwrap()
+                .bytes,
+            saved::encode_canonical_value(&types, set_ty, &set2, false)
+                .unwrap()
+                .bytes
+        );
+
+        let pos_zero =
+            saved::encode_canonical_value(&types, float_ty, &Value::Float(0.0), false).unwrap();
+        let neg_zero =
+            saved::encode_canonical_value(&types, float_ty, &Value::Float(-0.0), false).unwrap();
+        assert_eq!(pos_zero.bytes, neg_zero.bytes);
+        let nan_enc =
+            saved::encode_canonical_value(&types, float_ty, &Value::Float(f64::NAN), false)
+                .unwrap();
+        assert!(nan_enc.has_nan);
     }
 }

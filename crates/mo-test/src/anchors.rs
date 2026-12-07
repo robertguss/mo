@@ -182,19 +182,30 @@ fn check_single_anchor(
 }
 
 #[must_use]
-pub fn check_anchors(
+pub fn check_anchors_counted(
     image: &Image,
     limits: Limits,
     sources: &SourceMap,
     program: &CheckedProgram,
     diags: &mut DiagBag,
-) -> bool {
+) -> (bool, u64, u64) {
     let file = image.file();
+    let mut total = 0u64;
+    let mut passed = 0u64;
+    let mut ok = true;
     for (idx, func) in file.functions.iter().enumerate() {
         if func.kind == FunctionKind::Anchor {
+            total += 1;
             let allows = file.debug[idx].expectation == AnchorExpectation::Allows;
-            if !check_single_anchor(image, limits, sources, idx as u32, allows, None, diags) {
-                return false;
+            let before = diags.len();
+            let ran = check_single_anchor(image, limits, sources, idx as u32, allows, None, diags);
+            if ran && diags.len() == before {
+                passed += 1;
+            } else {
+                ok = false;
+                if !ran {
+                    return (false, passed, total);
+                }
             }
         }
     }
@@ -208,7 +219,10 @@ pub fn check_anchors(
             for anchor in &promise.anchors {
                 if let Some(fn_idx) =
                     service_function(file, mod_name, promise.spec.number, Some(anchor))
-                    && !check_single_anchor(
+                {
+                    total += 1;
+                    let before = diags.len();
+                    let ran = check_single_anchor(
                         image,
                         limits,
                         sources,
@@ -216,12 +230,29 @@ pub fn check_anchors(
                         anchor.allows,
                         Some(&promise.spec),
                         diags,
-                    )
-                {
-                    return false;
+                    );
+                    if ran && diags.len() == before {
+                        passed += 1;
+                    } else {
+                        ok = false;
+                        if !ran {
+                            return (false, passed, total);
+                        }
+                    }
                 }
             }
         }
     }
-    !diags.has_any()
+    (ok && !diags.has_any(), passed, total)
+}
+
+#[must_use]
+pub fn check_anchors(
+    image: &Image,
+    limits: Limits,
+    sources: &SourceMap,
+    program: &CheckedProgram,
+    diags: &mut DiagBag,
+) -> bool {
+    check_anchors_counted(image, limits, sources, program, diags).0
 }

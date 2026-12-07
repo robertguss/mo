@@ -218,14 +218,16 @@ start `mo lsp` with the installed binary. Setup and formatter settings are in th
 | --- | --- |
 | `mo check FILE` | Whole-program type, ability, capability, reuse, and exhaustiveness check (`--json`, `--reuse`, `--recipe DIR`, `--emit=core`, `--emit=bytecode`, `--emit=symbols`). |
 | `mo run FILE [ARGS...]` | Run source (`.mo`) or bytecode (`.bc`) with `--root` and `--state-dir`. Use `mo run --sandbox FILE.mo` for source-only sandboxed runs (`--read-only`, `--allow-hosts`, `--timeout`, `--max-work`, `--json`). |
-| `mo test FILE` | Run examples, promises, tests, and actor recovery checks. Add `--sim` (VOPR process scheduler), `--chaos`, `--coverage` (`--lcov PATH`), or `--record DIR` to save private failure traces. |
+| `mo test FILE` | Run examples, promises, tests, adjacent `*_test.mo` black-box boundary suites (`--black-box`), and actor recovery checks. Add `--receipt` (deterministic Trust Receipt), `--mutants --changed` (Git diff-scoped mutation checks), `--sim --chaos` (full VOPR chaos simulation + fault shrinking), `--coverage` (`--lcov PATH`), or `--record DIR`. |
 | `mo format FILE...` | Canonical 100-column formatter (`--stdin` for editor integration). |
 | `mo fix FILE...` | Apply unambiguous compiler suggestions. Use `--dry-run --json` to inspect the proposed edits. |
 | `mo emit FILE -o OUT.bc` | Compile and write portable, verified `MOBC` v0.5 bytecode. Re-emit older bytecode from source. |
 | `mo build FILE -o OUT` | Package verified bytecode and trimmed stdlib into a standalone single-binary bundle (`--asset-dir DIR`, `--root DIR`, `--state-dir DIR`). |
 | `mo install FILE` | Compile a `.mo` entry point to verified `.bc` and install an executable launcher onto `~/.local/bin`. |
 | `mo serve FILE` | Serve standalone `durable actor`s or hybrid `durable actor` + `main` `HttpServer`/`Web`/`Mcp` servers. Use `--data DIR` for durable state and `--admin-socket PATH` for local operator access. |
-| `mo diff [OLD] NEW` | Report capability authority (including `capability_widened` on `mo.toml` dependencies), public/wire API, saved-state schema, and behavioral contract deltas against Git `HEAD` or `OLD`. |
+| `mo diff [OLD] NEW` | Report 6 Trust Receipt alarms (`spec_deleted`, `spec_relaxed`, `wire_schema_breaking`, `capability_widened`, `public_api_breaking`, `migration_unverified` with `--migrate Module.fn` auto-rehearsal) and behavioral contract deltas against Git `HEAD` or `OLD`, exiting `3` on alarms (`--allow-alarms` overrides). |
+| `mo statechart FILE` | Explore a compiled `actor` / `durable actor`'s reachable states deterministically, render a Mermaid `stateDiagram-v2` (`--view Module.fn`), flag shortest `promise` violations, and write runnable regression tests (`--to-test PATH`). |
+| `mo bench FILE [FILE_B]` | Release-only anti-lying benchmarks (`--compare fn_a:fn_b`, alternating `A/B` trials `>= 5`, anti-DCE black-box sink, non-overlapping `[min..max]` verdicts, deterministic VM/heap/RC-reuse counters). |
 | `mo fetch` | Fetch a verified, mode-`0600` state or failure export (`.moex`) over `--admin-socket`. |
 | `mo push FILE` | Push a typed live upgrade (with optional migration) to a running durable actor over `--admin-socket`. |
 | `mo rehearse` | Rehearse a candidate upgrade and migration offline against an exported state snapshot. |

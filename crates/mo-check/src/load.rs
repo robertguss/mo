@@ -148,6 +148,35 @@ pub struct MvsSnapshot {
     pub incompatible_git: Option<String>,
 }
 
+#[must_use]
+pub fn is_black_box_test_path(path: &[u8]) -> bool {
+    let base = match path.iter().rposition(|&b| b == b'/' || b == b'\\') {
+        Some(pos) => &path[pos + 1..],
+        None => path,
+    };
+    base.len() > b"_test.mo".len() && base.ends_with(b"_test.mo")
+}
+
+fn entry_matches_module_path(entry: &[u8], expected_rel: &[u8]) -> bool {
+    let a = entry.len();
+    let b = expected_rel.len();
+    if a < b {
+        return false;
+    }
+    if a > b && entry[a - b - 1] != b'/' {
+        return false;
+    }
+    let suffix = &entry[a - b..];
+    if suffix == expected_rel {
+        return true;
+    }
+    if expected_rel.ends_with(b"-test.mo") && suffix.ends_with(b"_test.mo") {
+        let prefix_len = b - b"-test.mo".len();
+        return suffix[..prefix_len] == expected_rel[..prefix_len];
+    }
+    false
+}
+
 #[derive(Debug, Clone)]
 pub struct LoadedModule {
     pub id: ModuleId,
@@ -155,6 +184,7 @@ pub struct LoadedModule {
     pub local_name: String,
     pub file: u32,
     pub library: bool,
+    pub is_black_box_test: bool,
     pub package: Option<usize>,
     pub uses: Vec<ModuleId>,
     pub syntax: Arc<ModuleSyntax>,
@@ -663,18 +693,29 @@ impl<'s, 'd> Loader<'s, 'd> {
             let _ = self.diags.push(diag);
             return None;
         }
-        let reserved_conflict = if library {
-            self.find_stdlib(&local_name).or_else(|| {
-                self.items
-                    .iter()
-                    .position(|item| !item.library && item.local_name == local_name)
-            })
+        let stdlib_conflict = self.find_stdlib(&local_name);
+        let local_conflict = if library {
+            self.items
+                .iter()
+                .position(|item| !item.library && item.local_name == local_name)
         } else {
-            self.find_stdlib(&local_name)
-                .or_else(|| self.find_in_pkg(pkg, &local_name))
+            self.find_in_pkg(pkg, &local_name)
         };
-        if reserved_conflict.is_some() || (!library && is_reserved_on_use(&local_name)) {
-            let conflict = match reserved_conflict {
+        if stdlib_conflict.is_some()
+            || local_conflict.is_some()
+            || (!library && is_reserved_on_use(&local_name))
+        {
+            if !library && stdlib_conflict.is_none() && local_conflict.is_some() {
+                self.report(
+                    ErrorCode::ModuleReserved,
+                    header_path_span,
+                    "a program can't declare two modules with the same name",
+                    Some("Two source files in the same package declare the same module name."),
+                    Some(&local_name),
+                );
+                return None;
+            }
+            let conflict = match stdlib_conflict.or(local_conflict) {
                 Some(prev) if library && !self.items[prev].library => {
                     let prev_mod = &self.items[prev];
                     prev_mod.header.tree.node(prev_mod.header.header.path).span
@@ -2509,6 +2550,22 @@ impl<'s, 'd> Loader<'s, 'd> {
         };
 
         if let Some(t) = self.find_in_pkg(Some(mod_pkg), name) {
+            if self
+                .sources
+                .get(self.items[t].file)
+                .is_some_and(|sf| is_black_box_test_path(sf.path_bytes()))
+            {
+                self.report(
+                    ErrorCode::ModuleMissing,
+                    use_path_span,
+                    "a black-box test module (*_test.mo) cannot be imported",
+                    Some(
+                        "Test-only *_test.mo boundary modules cannot be imported by other modules.",
+                    ),
+                    Some(name),
+                );
+                return None;
+            }
             return Some(t);
         }
         if let Some((cand, real_root, pkg, exp)) =
@@ -3392,15 +3449,22 @@ impl<'s, 'd> Loader<'s, 'd> {
             .into_iter()
             .zip(parsed_syntax)
             .enumerate()
-            .map(|(idx, (item, syntax))| LoadedModule {
-                id: ModuleId(idx as u32),
-                name: item.name,
-                local_name: item.local_name,
-                file: item.file,
-                library: item.library,
-                package: item.pkg,
-                uses: item.uses,
-                syntax,
+            .map(|(idx, (item, syntax))| {
+                let is_black_box_test = self
+                    .sources
+                    .get(item.file)
+                    .is_some_and(|sf| is_black_box_test_path(sf.path_bytes()));
+                LoadedModule {
+                    id: ModuleId(idx as u32),
+                    name: item.name,
+                    local_name: item.local_name,
+                    file: item.file,
+                    library: item.library,
+                    is_black_box_test,
+                    package: item.pkg,
+                    uses: item.uses,
+                    syntax,
+                }
             })
             .collect();
 
@@ -3448,6 +3512,16 @@ pub fn load_program_bytes(
 }
 
 #[must_use]
+pub fn load_program_bytes_with_black_box(
+    sources: &mut SourceMap,
+    entry: &[u8],
+    options: &LoadOptions,
+    diags: &mut DiagBag,
+) -> Option<ModuleSet> {
+    load_program_inner(sources, entry, options, &[], diags, None, None, true)
+}
+
+#[must_use]
 pub fn load_program_overlay(
     sources: &mut SourceMap,
     entry: &[u8],
@@ -3467,7 +3541,9 @@ pub fn load_program_with_manifest_observer<'a>(
     diags: &mut DiagBag,
     observer: Option<&'a mut ManifestObserver<'a>>,
 ) -> Option<ModuleSet> {
-    load_program_inner(sources, entry, options, overlay, diags, observer, None)
+    load_program_inner(
+        sources, entry, options, overlay, diags, observer, None, false,
+    )
 }
 
 #[must_use]
@@ -3479,9 +3555,22 @@ pub fn load_program_for_ide(
     diags: &mut DiagBag,
     cache: &mut SyntaxCache,
 ) -> Option<ModuleSet> {
-    load_program_inner(sources, entry, options, overlay, diags, None, Some(cache))
+    load_program_inner(
+        sources,
+        entry,
+        options,
+        overlay,
+        diags,
+        None,
+        Some(cache),
+        false,
+    )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal program loader accepts sources, entry, options, overlay, diagnostics, manifest observer, cache, and black-box discovery flag"
+)]
 fn load_program_inner<'a>(
     sources: &'a mut SourceMap,
     entry: &[u8],
@@ -3490,6 +3579,7 @@ fn load_program_inner<'a>(
     diags: &mut DiagBag,
     observer: Option<&'a mut ManifestObserver<'a>>,
     cache: Option<&'a mut SyntaxCache>,
+    discover_black_box: bool,
 ) -> Option<ModuleSet> {
     let embedded = match &options.library {
         LibraryMode::Embedded { library, .. } => Some(*library),
@@ -3511,7 +3601,7 @@ fn load_program_inner<'a>(
         .collect();
     loader.observe_manifest = observer;
     loader.syntax_cache = cache;
-    let result = load_entry(&mut loader, entry, options);
+    let result = load_entry(&mut loader, entry, options, discover_black_box);
     let set = match result {
         true => loader.parse_modules(),
         false => None,
@@ -3547,7 +3637,12 @@ pub fn collect_mvs_snapshot(
     })
 }
 
-fn load_entry(loader: &mut Loader<'_, '_>, raw_entry: &[u8], options: &LoadOptions) -> bool {
+fn load_entry(
+    loader: &mut Loader<'_, '_>,
+    raw_entry: &[u8],
+    options: &LoadOptions,
+    discover_black_box: bool,
+) -> bool {
     let Some(entry) = loader.normal_path(raw_entry) else {
         return false;
     };
@@ -3628,7 +3723,7 @@ fn load_entry(loader: &mut Loader<'_, '_>, raw_entry: &[u8], options: &LoadOptio
 
     let a = entry.len();
     let b = relative.len();
-    if a < b || entry[a - b..] != *relative.as_bytes() || (a > b && entry[a - b - 1] != b'/') {
+    if !entry_matches_module_path(&entry, relative.as_bytes()) {
         loader.report(
             ErrorCode::ModuleName,
             entry_path_span,
@@ -3681,6 +3776,84 @@ fn load_entry(loader: &mut Loader<'_, '_>, raw_entry: &[u8], options: &LoadOptio
         && !loader.embedded_library_files(embedded)
     {
         return false;
+    }
+
+    if discover_black_box && !entry_is_lib && !is_black_box_test_path(&entry) {
+        let mut scan_dirs: Vec<PathBuf> = Vec::new();
+        let entry_path = bytes_to_path(&entry);
+        let entry_dir = entry_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        scan_dirs.push(entry_dir);
+        for item in &loader.items {
+            if item.library || item.pkg.is_some() {
+                continue;
+            }
+            if let Some(sf) = loader.sources.get(item.file) {
+                let p = bytes_to_path(sf.path_bytes());
+                if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty())
+                    && !scan_dirs.iter().any(|d| d == parent)
+                {
+                    scan_dirs.push(parent.to_path_buf());
+                }
+            }
+        }
+        let mut test_files: Vec<PathBuf> = Vec::new();
+        for dir in &scan_dirs {
+            if let Ok(entries) = fs::read_dir(dir) {
+                for dent in entries.flatten() {
+                    let path = dent.path();
+                    let is_file = dent.file_type().is_ok_and(|ft| ft.is_file());
+                    let is_bb = is_black_box_test_path(&path_to_bytes(&path));
+                    if is_file && is_bb && !test_files.contains(&path) {
+                        test_files.push(path);
+                    }
+                }
+            }
+        }
+        test_files.sort();
+        for path in test_files {
+            let raw = path_to_bytes(&path);
+            let Some(norm) = loader.normal_path(&raw) else {
+                return false;
+            };
+            let Some(id) = loader.read_module(&norm, None, Span::NONE, false) else {
+                return false;
+            };
+            let (span, rel) = {
+                let item = &loader.items[id];
+                let tree = &item.header.tree;
+                let pnode = item.header.header.path;
+                (tree.node(pnode).span, extract_path_text(tree, pnode, true))
+            };
+            let Some(rel_str) = rel else {
+                loader.report(
+                    ErrorCode::PathTooLong,
+                    span,
+                    "a module's path is too long",
+                    None,
+                    None,
+                );
+                return false;
+            };
+            let rel_from_root = norm
+                .strip_prefix(loader.root.as_slice())
+                .unwrap_or(norm.as_slice());
+            let matches_root = rel_from_root.len() == rel_str.len()
+                && entry_matches_module_path(rel_from_root, rel_str.as_bytes());
+            if !matches_root {
+                loader.report(
+                    ErrorCode::ModuleName,
+                    span,
+                    "the module's name doesn't match its file",
+                    Some("A black-box test file `foo_test.mo` declares `module FooTest` matching its path under the program root."),
+                    Some(&rel_str),
+                );
+                return false;
+            }
+        }
     }
 
     true
@@ -3814,10 +3987,7 @@ pub fn load_bundle_with_template(
                 if let Some(relative) = relative {
                     let a = entry_path.len();
                     let b = relative.len();
-                    if a < b
-                        || entry_path[a - b..] != *relative.as_bytes()
-                        || (a > b && entry_path[a - b - 1] != b'/')
-                    {
+                    if !entry_matches_module_path(&entry_path, relative.as_bytes()) {
                         loader.report(
                             ErrorCode::ModuleName,
                             entry_path_span,

@@ -4,8 +4,9 @@ use std::path::Path;
 
 use mo_def::limits::{
     MO_CLI_ARGUMENT_BYTES, MO_CLI_ARGUMENT_SIZE, MO_CLI_ARGUMENTS, MO_DOOR_PLAN_INPUTS,
-    MO_DOOR_PLAN_SEQUENCES, MO_LIMIT_CHAOS_RUNS, MO_LIMIT_CHECK_WALL_US, MO_LIMIT_INSTALL_NAME,
-    MO_LIMIT_QUERY_WORK, MO_LIMIT_TEST_JOBS,
+    MO_DOOR_PLAN_SEQUENCES, MO_LIMIT_BENCH_MAX_TRIALS, MO_LIMIT_BENCH_MIN_TRIALS,
+    MO_LIMIT_CHAOS_RUNS, MO_LIMIT_CHECK_WALL_US, MO_LIMIT_INSTALL_NAME, MO_LIMIT_QUERY_WORK,
+    MO_LIMIT_STATECHART_MAX_DEPTH, MO_LIMIT_STATECHART_MAX_STATES, MO_LIMIT_TEST_JOBS,
 };
 use mo_vm::Limits;
 use thiserror::Error;
@@ -40,6 +41,8 @@ pub enum Command {
     Doc = 22,
     Build = 23,
     Kit = 24,
+    Statechart = 25,
+    Bench = 26,
 }
 
 impl Command {
@@ -62,6 +65,8 @@ impl Command {
             Self::Diff => Some("diff"),
             Self::Push => Some("push"),
             Self::Kit => Some("kit"),
+            Self::Statechart => Some("statechart"),
+            Self::Bench => Some("bench"),
             Self::Run
             | Self::Format
             | Self::Doc
@@ -104,6 +109,8 @@ impl Command {
             Self::Lsp => "lsp",
             Self::Deps => "deps",
             Self::Kit => "kit",
+            Self::Statechart => "statechart",
+            Self::Bench => "bench",
             Self::Version => "--version",
             Self::Help => "--help",
         }
@@ -204,6 +211,19 @@ pub struct Cli {
     pub kit_from: Option<Vec<u8>>,
     pub force: bool,
     pub recipe: Option<Vec<u8>>,
+    pub view: Option<Vec<u8>>,
+    pub max_states: Option<u32>,
+    pub statechart_max_depth: Option<u32>,
+    pub to_test_path: Option<Vec<u8>>,
+    pub allow_violations: bool,
+    pub allow_alarms: bool,
+    pub receipt: bool,
+    pub compare: Option<Vec<u8>>,
+    pub trials: Option<u32>,
+    pub warmup: Option<u32>,
+    pub allow_debug: bool,
+    pub black_box: bool,
+    pub changed: bool,
 }
 
 impl Default for Cli {
@@ -292,6 +312,19 @@ impl Default for Cli {
             kit_from: None,
             force: false,
             recipe: None,
+            view: None,
+            max_states: None,
+            statechart_max_depth: None,
+            to_test_path: None,
+            allow_violations: false,
+            allow_alarms: false,
+            receipt: false,
+            compare: None,
+            trials: None,
+            warmup: None,
+            allow_debug: false,
+            black_box: false,
+            changed: false,
         }
     }
 }
@@ -621,6 +654,19 @@ enum FlagId {
     KitFrom,
     Force,
     Recipe,
+    View,
+    MaxStates,
+    StatechartMaxDepth,
+    StatechartToTest,
+    AllowViolations,
+    AllowAlarms,
+    Receipt,
+    Compare,
+    Trials,
+    Warmup,
+    AllowDebug,
+    BlackBox,
+    Changed,
 }
 
 impl FlagId {
@@ -682,6 +728,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
             Command::Diff,
             Command::Rewind,
             Command::Kit,
+            Command::Statechart,
+            Command::Bench,
         ]),
     },
     FlagSpec {
@@ -934,7 +982,12 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         repeated: false,
         value: FlagValue::Text,
         maximum: 0,
-        commands: cmd_mask(&[Command::Serve, Command::Replay, Command::Query]),
+        commands: cmd_mask(&[
+            Command::Serve,
+            Command::Replay,
+            Command::Query,
+            Command::Diff,
+        ]),
     },
     FlagSpec {
         id: FlagId::AllowHost,
@@ -1084,6 +1137,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
             Command::Emit,
             Command::Rehearse,
             Command::Push,
+            Command::Diff,
         ]),
     },
     FlagSpec {
@@ -1156,7 +1210,7 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         repeated: false,
         value: FlagValue::Text,
         maximum: 0,
-        commands: cmd_mask(&[Command::Push]),
+        commands: cmd_mask(&[Command::Push, Command::Test]),
     },
     FlagSpec {
         id: FlagId::Strength,
@@ -1207,6 +1261,8 @@ const FLAGS_TABLE: &[FlagSpec] = &[
             Command::Rewind,
             Command::Mcp,
             Command::Lsp,
+            Command::Statechart,
+            Command::Bench,
         ]),
     },
     FlagSpec {
@@ -1388,7 +1444,125 @@ const FLAGS_TABLE: &[FlagSpec] = &[
             Command::Query,
             Command::Rehearse,
             Command::History,
+            Command::Statechart,
         ]),
+    },
+    FlagSpec {
+        id: FlagId::View,
+        name: b"--view",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Text,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Statechart]),
+    },
+    FlagSpec {
+        id: FlagId::MaxStates,
+        name: b"--max-states",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Count,
+        maximum: MO_LIMIT_STATECHART_MAX_STATES,
+        commands: cmd_mask(&[Command::Statechart]),
+    },
+    FlagSpec {
+        id: FlagId::StatechartMaxDepth,
+        name: b"--max-depth",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Count,
+        maximum: MO_LIMIT_STATECHART_MAX_DEPTH,
+        commands: cmd_mask(&[Command::Statechart]),
+    },
+    FlagSpec {
+        id: FlagId::StatechartToTest,
+        name: b"--to-test",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Text,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Statechart]),
+    },
+    FlagSpec {
+        id: FlagId::AllowViolations,
+        name: b"--allow-violations",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Statechart]),
+    },
+    FlagSpec {
+        id: FlagId::AllowAlarms,
+        name: b"--allow-alarms",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Diff]),
+    },
+    FlagSpec {
+        id: FlagId::Receipt,
+        name: b"--receipt",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Test]),
+    },
+    FlagSpec {
+        id: FlagId::Compare,
+        name: b"--compare",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Text,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Bench]),
+    },
+    FlagSpec {
+        id: FlagId::Trials,
+        name: b"--trials",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Count,
+        maximum: MO_LIMIT_BENCH_MAX_TRIALS,
+        commands: cmd_mask(&[Command::Bench]),
+    },
+    FlagSpec {
+        id: FlagId::Warmup,
+        name: b"--warmup",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Text,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Bench]),
+    },
+    FlagSpec {
+        id: FlagId::AllowDebug,
+        name: b"--allow-debug",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Bench]),
+    },
+    FlagSpec {
+        id: FlagId::BlackBox,
+        name: b"--black-box",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Test]),
+    },
+    FlagSpec {
+        id: FlagId::Changed,
+        name: b"--changed",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::None,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Test]),
     },
 ];
 
@@ -1554,6 +1728,41 @@ fn set_flag(
         FlagId::KitFrom => out.kit_from = op_bytes(),
         FlagId::Force => out.force = true,
         FlagId::Recipe => out.recipe = op_bytes(),
+        FlagId::View => out.view = op_bytes(),
+        FlagId::MaxStates => out.max_states = Some(n as u32),
+        FlagId::StatechartMaxDepth => out.statechart_max_depth = Some(n as u32),
+        FlagId::StatechartToTest => out.to_test_path = op_bytes(),
+        FlagId::AllowViolations => out.allow_violations = true,
+        FlagId::AllowAlarms => out.allow_alarms = true,
+        FlagId::Receipt => out.receipt = true,
+        FlagId::Compare => out.compare = op_bytes(),
+        FlagId::Trials => {
+            if n < MO_LIMIT_BENCH_MIN_TRIALS {
+                return Err(refuse("--trials must be at least 5", Some(arg), operand));
+            }
+            out.trials = Some(n as u32);
+        }
+        FlagId::Warmup => {
+            let Some(w) = parse_nonnegative(op_slice) else {
+                return Err(refuse(
+                    "--warmup must be a non-negative decimal integer",
+                    Some(arg),
+                    operand,
+                ));
+            };
+            if w > MO_LIMIT_BENCH_MAX_TRIALS {
+                return Err(refuse_maximum(
+                    "--warmup exceeds maximum ",
+                    MO_LIMIT_BENCH_MAX_TRIALS,
+                    "",
+                    op_slice,
+                ));
+            }
+            out.warmup = Some(w as u32);
+        }
+        FlagId::AllowDebug => out.allow_debug = true,
+        FlagId::BlackBox => out.black_box = true,
+        FlagId::Changed => out.changed = true,
     }
     Ok(())
 }
@@ -1575,7 +1784,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     if argv.len() < 2 {
         return Err(refuse(
             "expected a command: check, run, test, format, fix, guide, doc, emit, build, serve, \
-             fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp, deps or kit",
+             fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp, deps, kit, statechart or bench",
             None,
             None,
         ));
@@ -1700,12 +1909,14 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
         (b"lsp", Command::Lsp),
         (b"deps", Command::Deps),
         (b"kit", Command::Kit),
+        (b"statechart", Command::Statechart),
+        (b"bench", Command::Bench),
     ];
 
     let Some((_, cmd)) = COMMAND_NAMES.iter().find(|(name, _)| *name == command) else {
         return Err(refuse(
             "unknown command (expected check, run, test, format, fix, guide, doc, emit, build, serve, \
-             fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp, deps or kit)",
+             fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp, deps, kit, statechart or bench)",
             Some(command),
             None,
         ));
@@ -1728,13 +1939,18 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
                 out.help = true;
                 return Ok(out);
             }
-            let Some(spec) = FLAGS_TABLE.iter().find(|spec| {
+            let matches_name = |spec: &&FlagSpec| {
                 if spec.prefix {
                     arg.starts_with(spec.name)
                 } else {
                     arg == spec.name
                 }
-            }) else {
+            };
+            let Some(spec) = FLAGS_TABLE
+                .iter()
+                .find(|spec| matches_name(spec) && (spec.commands & out.command.bit()) != 0)
+                .or_else(|| FLAGS_TABLE.iter().find(matches_name))
+            else {
                 return Err(refuse("unknown flag", Some(arg), None));
             };
             if (spec.commands & out.command.bit()) == 0 {
@@ -1813,12 +2029,16 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
                     | Command::Replay
                     | Command::Push
                     | Command::Install
+                    | Command::Statechart
             )
         {
             return Err(refuse("command takes exactly one file", Some(arg), None));
         }
         if out.files.len() == 2 && out.command == Command::Diff {
             return Err(refuse("diff takes one or two files", Some(arg), None));
+        }
+        if out.files.len() == 2 && out.command == Command::Bench {
+            return Err(refuse("bench takes one or two files", Some(arg), None));
         }
         if out.files.len() == 2 && out.command == Command::Kit {
             return Err(refuse(
@@ -1965,6 +2185,31 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
         | FlagId::MaxDepth.bit()
         | FlagId::MaxHeap.bit();
 
+    if out.changed && !out.mutants {
+        return Err(refuse(
+            "--changed requires --mutants",
+            Some(b"--changed"),
+            None,
+        ));
+    }
+    if out.command == Command::Test && out.push_base.is_some() {
+        if !out.changed {
+            return Err(refuse(
+                "--base on test requires --changed",
+                Some(b"--base"),
+                None,
+            ));
+        }
+        if let Some(raw) = out.push_base.as_deref()
+            && std::str::from_utf8(raw).is_err()
+        {
+            return Err(refuse(
+                "--base must be valid UTF-8",
+                Some(b"--base"),
+                Some(raw),
+            ));
+        }
+    }
     if out.mutants && (out.source_bundle || out.strength.is_some() || (seen & limited) != 0) {
         return Err(refuse(
             "--mutants runs every check and tries every mutant; it takes no \
@@ -1978,6 +2223,13 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     if out.chaos_runs.is_some() && !out.chaos {
         return Err(refuse(
             "--chaos-runs requires --chaos",
+            Some(b"--chaos-runs"),
+            None,
+        ));
+    }
+    if out.chaos_runs.is_some() && sim_active {
+        return Err(refuse(
+            "--chaos-runs cannot be combined with --sim; use --sim-runs",
             Some(b"--chaos-runs"),
             None,
         ));
@@ -2034,7 +2286,7 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
         ));
     }
     if out.migration.is_some()
-        && out.command != Command::Push
+        && !matches!(out.command, Command::Push | Command::Diff)
         && !(out.upgrade
             || out.upgrade_from.is_some()
             || out.old_bundle.is_some()
@@ -2153,6 +2405,13 @@ pub fn parse_cli(argv: &[Vec<u8>]) -> Result<Cli, CliParseError> {
     }
     if out.lcov.is_some() && !out.coverage {
         return Err(refuse("--lcov requires --coverage", Some(b"--lcov"), None));
+    }
+    if out.receipt && (out.list || out.source_bundle || out.strength.is_some()) {
+        return Err(refuse(
+            "--receipt cannot be combined with --list, --bundle or --strength",
+            Some(b"--receipt"),
+            None,
+        ));
     }
     if out.coverage && (out.list || out.mutants || out.strength.is_some() || out.source_bundle) {
         return Err(refuse(
@@ -2389,6 +2648,40 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
             "PATH",
             "verify an implementation against a Spec Recipe directory or recipe.toml",
         ),
+        FlagId::View => (
+            "MOD.FN",
+            "pure fn(State) : Text function for custom statechart node labels",
+        ),
+        FlagId::MaxStates => ("N", "maximum concrete states to explore (default 512)"),
+        FlagId::StatechartMaxDepth => ("N", "maximum BFS exploration depth (default 8, max 32)"),
+        FlagId::StatechartToTest => (
+            "PATH",
+            "write a runnable Mo test replaying the shortest counterexample",
+        ),
+        FlagId::AllowViolations => (
+            "",
+            "exit 0 even when statechart exploration finds a promise violation",
+        ),
+        FlagId::AllowAlarms => ("", "exit 0 even when Trust Receipt alarms fire on mo diff"),
+        FlagId::Receipt => (
+            "",
+            "emit a deterministic machine-generated verification receipt",
+        ),
+        FlagId::Compare => (
+            "FN_A:FN_B",
+            "compare two benchmark functions in alternating A/B trials",
+        ),
+        FlagId::Trials => ("N", "measured trials per benchmark (5..200, default 11)"),
+        FlagId::Warmup => ("N", "unmeasured warmup rounds before timing (default 2)"),
+        FlagId::AllowDebug => (
+            "",
+            "allow running mo bench on a debug build (for self-tests only)",
+        ),
+        FlagId::BlackBox => ("", "run only external *_test.mo black-box boundary tests"),
+        FlagId::Changed => (
+            "",
+            "scope --mutants to functions modified in git diff (default HEAD)",
+        ),
     }
 }
 
@@ -2486,6 +2779,14 @@ fn command_help_summary(command: Command) -> (&'static str, &'static str) {
             "usage: mo kit <list | show <name> | add <name>> [FLAGS]",
             "Inspect or copy audited pure-Mo kits into your codebase as owned source files.",
         ),
+        Command::Statechart => (
+            "usage: mo statechart FILE [FLAGS]",
+            "Explore an actor's reachable states, verify promises, and emit a Mermaid statechart.",
+        ),
+        Command::Bench => (
+            "usage: mo bench FILE [FILE_B] [FLAGS]",
+            "Run anti-lying release-only benchmarks with VM, heap, and RC reuse counters.",
+        ),
         Command::Version | Command::Help => (
             "usage: mo <command> [FLAGS] [ARGS...]",
             "Pure-Rust Mo compiler, tester, and runtime.",
@@ -2528,6 +2829,8 @@ pub fn format_help(command: Option<Command>) -> String {
                 Command::Lsp,
                 Command::Deps,
                 Command::Kit,
+                Command::Statechart,
+                Command::Bench,
             ];
             for &cmd in ALL_COMMANDS {
                 let (_, desc) = command_help_summary(cmd);

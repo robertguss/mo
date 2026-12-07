@@ -1439,3 +1439,130 @@ pub fn check_migration_entry_for_actor(
         None => QueryEntryStatus::Refused,
     }
 }
+
+pub fn check_statechart_view_entry(
+    program: &mut CheckedProgram,
+    service_idx: usize,
+    name: &[u8],
+    diags: &mut DiagBag,
+) -> Result<CheckedFuncId, String> {
+    let Some(svc_state) = program.services.get(service_idx).map(|s| s.state) else {
+        return Err("selected actor index is out of range".to_string());
+    };
+    let mut arena_remaining = usize::MAX / 2;
+    let mut p = ServiceCheck {
+        modules: &program.modules,
+        interfaces: &program.interfaces,
+        signatures: &mut program.signatures,
+        abilities_arena: &mut program.abilities,
+        sig_to_func: &[],
+        diags,
+        arena_remaining: &mut arena_remaining,
+        span: program.modules.modules[0].syntax.span,
+        equal: Vec::new(),
+        visible: Vec::new(),
+        named: Vec::new(),
+        failed: false,
+    };
+    if !p.work(name.len()) {
+        return Err("view resolution exceeded check work limit".to_string());
+    }
+    let mut dot = name.len();
+    while dot > 0 && name[dot - 1] != b'.' {
+        dot -= 1;
+    }
+    let module = if dot != 0 {
+        let mut found = None;
+        for i in 0..p.modules.len() {
+            if !p.work(dot) {
+                return Err("view resolution exceeded check work limit".to_string());
+            }
+            if p.modules.modules[i].name.as_bytes() == &name[..dot - 1] {
+                found = Some(ModuleId(i as u32));
+            }
+        }
+        found.ok_or_else(|| "no module of that name in program for --view".to_string())?
+    } else {
+        ModuleId(0)
+    };
+    let scope = p.interfaces.scope(module);
+    let Some(group_idx) = scope.find_symbol_index(&name[dot..]) else {
+        return Err("no function of that name in that module for --view".to_string());
+    };
+    let group_sym = scope.symbol(group_idx);
+    if group_sym.decl_kind != SyntaxKind::Fn {
+        return Err("--view must name a function".to_string());
+    }
+    p.span = group_sym.name_span;
+    let mut selected: Option<FuncSigId> = None;
+    for i in 0..group_sym.overload_count {
+        if !p.work(1) {
+            return Err("view resolution exceeded check work limit".to_string());
+        }
+        let cand_ref = SymRef::new(module, SymIdx(group_idx.0 + i));
+        let Some((cand_id, cand_sig)) = p.signatures.function_signature_by_symbol(cand_ref) else {
+            continue;
+        };
+        let Some(cand_ty) = cand_sig.ty else {
+            continue;
+        };
+        let (arity, arg0) = {
+            let t = p.signatures.types.get(cand_ty);
+            (t.arguments.len(), t.arguments.first().copied())
+        };
+        if arity == 2 && arg0.is_some_and(|a0| p.same(a0, svc_state, 0)) {
+            selected = Some(cand_id);
+        }
+    }
+    if p.failed {
+        return Err("view function type check failed".to_string());
+    }
+    if selected.is_none() && group_sym.overload_count == 1 {
+        selected = p
+            .signatures
+            .function_signature_by_symbol(SymRef::new(module, group_idx))
+            .map(|(id, _)| id);
+    }
+    let Some(sig_id) = selected else {
+        return Err("--view function must take exactly the actor state type".to_string());
+    };
+    let s = &p.signatures.functions[sig_id.index()];
+    let fn_sym = s.function;
+    let Some(fn_ty_id) = s.ty else {
+        return Err("--view function has no resolved signature".to_string());
+    };
+    p.span = p.interfaces.symbol(fn_sym).name_span;
+    let (params_mask, fn_args) = {
+        let t = p.signatures.types.get(fn_ty_id);
+        (t.parameters, t.arguments.clone())
+    };
+    if params_mask != 0 {
+        return Err("--view function must not be generic".to_string());
+    }
+    for &arg_ty in &fn_args {
+        if !check_service_purity(
+            p.modules,
+            p.interfaces,
+            p.signatures,
+            p.abilities_arena,
+            arg_ty,
+            p.span,
+            PurityRule::Query,
+            p.diags,
+        ) {
+            return Err("--view function must be pure (no capabilities)".to_string());
+        }
+    }
+    if fn_args.len() != 2 || !p.same(fn_args[0], svc_state, 0) || !p.native(fn_args[1], "Text") {
+        return Err("--view function must have signature fn(State) : Text".to_string());
+    }
+    if p.failed {
+        return Err("view function type check failed".to_string());
+    }
+    for (i, func) in program.functions.iter().enumerate() {
+        if func.signature == sig_id {
+            return Ok(CheckedFuncId(i as u32));
+        }
+    }
+    Err("compiled body for --view function was not found".to_string())
+}

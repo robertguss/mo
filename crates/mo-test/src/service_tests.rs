@@ -552,6 +552,9 @@ pub fn run_service_tests(
                 }
             }
         }
+        totals
+            .receipt
+            .record_outcome(obs.kind, res.outcome, res.vacuity, false);
         match render_test_result(sources, res, json, encoding) {
             Ok(buf) => {
                 records[item_idx] = Some(buf);

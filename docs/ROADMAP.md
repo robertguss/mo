@@ -14,9 +14,9 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 
 ## Current Position
 
-- **Active Phase:** Phase 5 — Deterministic Verification Suite (`pstack` in Mo)
-- **Active Milestone:** `5.1` `mo statechart` on Real Mo Actors `[GATE]`
-- **Next Required Action:** Review and ratify Phase 5 Design Memo before starting Milestone `5.1`.
+- **Active Phase:** Phase 6 — Performance, Hot Code Swap, Cranelift & Pressure Testing
+- **Active Milestone:** `6.1` VM & Collection Hot-Path Optimization
+- **Next Required Action:** Profile and optimize VM dispatch and persistent collection hot paths (`List`/`Map`/`Set`/`Text`) with `mo bench` until Mo comfortably beats CPython across `cold-start`, `text-processing`, `list-building`, and `map-updates`.
 
 | Phase | Focus | Progress | Status |
 | --- | --- | --- | --- |
@@ -24,8 +24,8 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 | **Phase 2** | BEAM Process Runtime & VOPR Simulator | 3 / 3 | Done |
 | **Phase 3** | Thin `HttpServer` Brick & Pure-Mo Web / Arvo | 3 / 3 | Done |
 | **Phase 4** | Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain | 2 / 2 | Done |
-| **Phase 5** | Deterministic Verification Suite (`pstack` in Mo) | 0 / 4 | Pending |
-| **Phase 6** | Performance, Hot Code Swap, Cranelift & Pressure Testing | 0 / 4 | Pending |
+| **Phase 5** | Deterministic Verification Suite (`pstack` in Mo) | 4 / 4 | Done |
+| **Phase 6** | Performance, Hot Code Swap, Cranelift & Pressure Testing | 0 / 4 | In Progress |
 
 ---
 
@@ -167,28 +167,28 @@ Harden the standard library to Tiger Style standards and build Mo's four-layer s
 
 Compile high-signal verification practices into deterministic `mo` compiler and CLI commands.
 
-- [ ] **5.1 `mo statechart` on Real Mo Actors `[GATE]`**
+- [x] **5.1 `mo statechart` on Real Mo Actors `[GATE]`**
   - **Build:** Bounded state-space explorer over compiled Mo `actor` / `durable actor` bytecode
     emitting a plain-English Mermaid statechart, flagging any `promise` violation with its shortest
     real-code counterexample, and exporting regression tests via `--to-test`.
   - **Exit Gate:** Verified on `job-queue`, `task-queue`, and intentionally broken actors with zero
     model-vs-code drift.
 
-- [ ] **5.2 `mo diff` Spec-Weakening Alarm & `mo test --receipt`**
+- [x] **5.2 `mo diff` Spec-Weakening Alarm & `mo test --receipt`**
   - **Build:** Upgrade `mo diff` to alarm loudly on deleted/relaxed `promise`s, `forbids` anchors,
     `examples`, `test`s, wire/JSON schema breaks, and widened capabilities, and auto-run
     `mo rehearse` on durable state schema changes. Add machine-generated `mo test --receipt`.
   - **Exit Gate:** Integration tests prove every spec-weakening edit triggers a loud `mo diff`
     alarm and `mo test --receipt` reports exact verifiable run counts.
 
-- [ ] **5.3 Anti-Lying `mo bench`**
+- [x] **5.3 Anti-Lying `mo bench`**
   - **Build:** Release-only `mo bench` enforcing alternating `A/B` runs (`>= 5` per side), median +
     range overlap checks, black-box anti-DCE sink, output-equality and zero-error assertions, and
     deterministic VM instruction / allocation / RC-reuse limiter counters.
   - **Exit Gate:** Tests prove noisy, erroring, or dead-code-eliminated benchmarks fail or report
     inconclusive.
 
-- [ ] **5.4 Black-Box Boundary Tests & Diff-Scoped `--mutants`**
+- [x] **5.4 Black-Box Boundary Tests & Diff-Scoped `--mutants`**
   - **Build:** Public-surface tests (`*_test.mo` / `test public`) restricted to `expose`d APIs and
     fake capabilities, plus `mo test --mutants --changed` scoping mutation checks to functions
     modified since `HEAD`.

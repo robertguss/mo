@@ -461,6 +461,25 @@ static inline struct mo_limits mo_limits_default(void) {
 #define MO_LIMIT_INSTALL_NAME 128
 #define MO_LIMIT_INSTALL_SCRIPT 16384
 
+#define MO_LIMIT_STATECHART_STATES 512
+#define MO_LIMIT_STATECHART_MAX_STATES 4096
+#define MO_LIMIT_STATECHART_DEPTH 8
+#define MO_LIMIT_STATECHART_MAX_DEPTH 32
+#define MO_LIMIT_STATECHART_INPUTS_PER_CALL 8
+
+#define MO_LIMIT_BENCH_MIN_TRIALS 5
+#define MO_LIMIT_BENCH_MAX_TRIALS 200
+#define MO_LIMIT_BENCH_WARMUP 2
+
+_Static_assert(MO_LIMIT_STATECHART_STATES <= MO_LIMIT_STATECHART_MAX_STATES,
+               "default statechart states fit within ceiling");
+_Static_assert(MO_LIMIT_STATECHART_DEPTH <= MO_LIMIT_STATECHART_MAX_DEPTH,
+               "default statechart depth fits within ceiling");
+_Static_assert(MO_LIMIT_STATECHART_INPUTS_PER_CALL > 0,
+               "statechart generates at least one input per call");
+_Static_assert(MO_LIMIT_BENCH_MIN_TRIALS <= MO_LIMIT_BENCH_MAX_TRIALS,
+               "minimum bench trials fit within maximum");
+
 _Static_assert(MO_LIMIT_FILE_SIZE < UINT32_MAX, "spans hold byte offsets in 32 bits");
 _Static_assert(MO_LIMIT_PROGRAM_SIZE >= MO_LIMIT_FILE_SIZE, "a program can be one large file");
 _Static_assert(MO_LIMIT_FIX_ROUND_EDITS >= MO_LIMIT_FIX_EDITS, "a round can take any one fix");

@@ -1134,6 +1134,22 @@ fn check_program_inner(
         return None;
     }
 
+    for f in &functions {
+        let sym = interfaces.symbol(f.symbol);
+        if modules.module(sym.module).is_black_box_test && sym.name == "main" {
+            let _ = report(
+                diags,
+                ErrorCode::MainContract,
+                sym.name_span,
+                "a black-box test module (*_test.mo) cannot define main",
+                Some(
+                    "External *_test.mo boundary modules are test-only and cannot define an entry point.",
+                ),
+            );
+            return None;
+        }
+    }
+
     let mut checked_entry = CheckedEntry::default();
     if let Some(m_idx) = main_idx {
         let entry = &functions[m_idx];

@@ -55,6 +55,13 @@ pub fn test_config_from_cli(cli: &Cli) -> TestConfig {
             .as_deref()
             .map(bytes_to_path)
             .map(|path| path.into_owned()),
+        black_box: cli.black_box,
+        mutants_changed: cli.changed,
+        mutants_base: cli
+            .push_base
+            .as_deref()
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .map(str::to_string),
     }
 }
 
@@ -124,13 +131,18 @@ pub fn run_gates(
 }
 
 pub fn list_gates(
+    cli: &Cli,
     program: &CheckedProgram,
     sources: &SourceMap,
     json: bool,
     output: &mut dyn Write,
     diags: &mut DiagBag,
 ) {
-    mo_test::list_gates(program, sources, json, output, diags);
+    let base_ref = cli
+        .push_base
+        .as_deref()
+        .and_then(|b| std::str::from_utf8(b).ok());
+    mo_test::list_gates_filtered(program, sources, cli.changed, base_ref, json, output, diags);
 }
 
 #[expect(

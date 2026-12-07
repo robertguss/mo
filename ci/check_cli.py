@@ -194,8 +194,8 @@ def diagnostic_goldens_and_arguments(binary):
     mistake(["serve", good, "--port", "0", "--data", "state", "--allow-host", "a.example",
              "--allow-host", "b.example"],
             'flag may be given only once (except --only): "--allow-host"')
-    mistake(["bad\n\t\xff"], 'unknown command (expected check, run, test, format, fix, guide, doc, emit, build, serve, fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp, deps or kit): "bad\\x0a\\x09\\xc3\\xbf"')
-    mistake([], 'expected a command: check, run, test, format, fix, guide, doc, emit, build, serve, fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp, deps or kit')
+    mistake(["bad\n\t\xff"], 'unknown command (expected check, run, test, format, fix, guide, doc, emit, build, serve, fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp, deps, kit, statechart or bench): "bad\\x0a\\x09\\xc3\\xbf"')
+    mistake([], 'expected a command: check, run, test, format, fix, guide, doc, emit, build, serve, fetch, push, replay, rewind, query, rehearse, history, diff, install, mcp, lsp, deps, kit, statechart or bench')
     mistake(["push", "main.mo"], 'usage: mo push FILE --admin-socket PATH [--base DIGEST] [--migrate Module.function] [--json]: "push"')
     mistake(["diff"], 'command needs a file: "diff"')
     mistake(["diff", good, good, good], f'diff takes one or two files: "{good}"')
@@ -255,7 +255,8 @@ def diagnostic_goldens_and_arguments(binary):
             for missing in ([], [""], ["--json"]):
                 suffix = ''.join(f' "{v}"' for v in missing)
                 command = next(c for c in ("test", "serve", "replay", "query", "history",
-                                           "run", "install", "check", "kit")
+                                           "run", "install", "check", "kit", "diff",
+                                           "statechart", "bench")
                                if c in allowed)
                 mistake([command, flag, *missing], f'flag needs a nonempty value: "{flag}"{suffix}')
     for flag in ("--max-stack", "--max-depth", "--max-heap", "--calls", "--seconds"):
