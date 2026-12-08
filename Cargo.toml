@@ -101,3 +101,15 @@ large_futures = "warn"
 
 [profile.dev.package.sha2]
 opt-level = 3
+
+[profile.dev.package.cranelift-codegen]
+opt-level = 2
+
+[profile.dev.package.cranelift-frontend]
+opt-level = 2
+
+[profile.dev.package.cranelift-jit]
+opt-level = 2
+
+[profile.dev.package.regalloc2]
+opt-level = 2

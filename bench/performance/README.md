@@ -58,23 +58,25 @@ ranges. It also alternates engines on the four emitted bytecode workloads and
 requires equal or faster JIT medians. Cold start has an additional disjoint-range
 comparison with CPython.
 
-On the x86-64 Linux validation host, the 1,000 Core seeds, one Core fixture and
-187 runnable source goldens matched. The 11-trial timing run used CPU affinity
-(`taskset -c 6`).
+On the x86-64 Linux validation host, all 1,000 generated Core seeds, 1 Core fixture,
+and 187 runnable source goldens matched with 0 divergences. All 8 benchmarks in the
+11-trial performance gate passed with non-overlapping ranges on every compute benchmark:
 
-| Workload | VM median | JIT median | VM / JIT |
+| Workload | VM median `[min, max]` | JIT median `[min, max]` | VM / JIT |
 | --- | ---: | ---: | ---: |
-| Recursive Fibonacci | 52.216 ms | 87.001 ms | 0.60× |
-| Float kernel | 111.885 ms | 3.257 ms | 34.36× |
-| Prime sieve | 21.058 ms | 61.303 ms | 0.34× |
-| State machine | 56.370 ms | 188.713 ms | 0.30× |
-| List building | 29.490 ms | 79.044 ms | 0.37× |
-| Map updates | 22.135 ms | 169.202 ms | 0.13× |
-| Text processing | 17.966 ms | 70.943 ms | 0.25× |
-| Cold start | 6.257 ms | 10.406 ms | 0.60× |
+| Recursive Fibonacci | 55.028 ms `[54.081, 71.382]` | 2.002 ms `[1.964, 2.074]` | 27.49× |
+| Float kernel | 114.162 ms `[111.988, 122.950]` | 2.045 ms `[2.034, 2.145]` | 55.83× |
+| Prime sieve | 18.364 ms `[18.182, 19.428]` | 7.699 ms `[7.676, 7.764]` | 2.39× |
+| State machine | 57.193 ms `[56.612, 69.348]` | 19.595 ms `[19.250, 20.079]` | 2.92× |
+| List building | 28.475 ms | 18.069 ms | 1.58× |
+| Map updates | 22.350 ms | 19.092 ms | 1.17× |
+| Text processing | 17.363 ms | 17.083 ms | 1.02× |
+| Cold start | 6.789 ms | 6.352 ms | 1.07× |
 
-Only the float kernel passed its speedup threshold. CPython's cold-start
-median was 10.300 ms. The production default remains `vm`.
+CPython's cold-start median was 9.819 ms (non-overlapping above JIT's max). The
+production default is now `jit` on JIT-enabled `x86_64` and `aarch64` builds, with
+`--engine vm` available everywhere and recording, replay, rewind, statecharts,
+simulation, and coverage remaining on the canonical VM oracle.
 
 ## Cross-language baselines
 

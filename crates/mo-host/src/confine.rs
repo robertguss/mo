@@ -1022,7 +1022,11 @@ mod linux {
         seccompiler::apply_filter(&prog).map_err(|e| format!("seccomp(compile apply): {e}"))
     }
 
-    fn apply_command_seccomp(parent_pid: u32, allow_loopback: bool) -> Result<(), String> {
+    fn apply_command_seccomp(
+        parent_pid: u32,
+        allow_loopback: bool,
+        allow_bind: bool,
+    ) -> Result<(), String> {
         let arch = target_arch()?;
 
         let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
@@ -1035,6 +1039,11 @@ mod linux {
                     || nr == libc::SYS_connect
                     || nr == libc::SYS_bind
                     || nr == libc::SYS_sendmsg)
+            {
+                continue;
+            }
+            if allow_bind
+                && (nr == libc::SYS_listen || nr == libc::SYS_accept || nr == libc::SYS_accept4)
             {
                 continue;
             }
@@ -1341,8 +1350,9 @@ mod linux {
             loopback_ports.retain(|p| allowed.contains(p));
         }
 
+        let allow_bind = allow_loopback && loopback_ports_filter.is_none();
         let mut ruleset = create_ruleset_v3_to_v6(allow_loopback)?;
-        if allow_loopback && loopback_ports_filter.is_none() {
+        if allow_bind {
             ruleset = ruleset
                 .add_rule(NetPort::new(0, AccessNet::BindTcp))
                 .map_err(|e| format!("landlock net_port(0, bind): {e}"))?;
@@ -1400,6 +1410,6 @@ mod linux {
         )?;
 
         finish_landlock(ruleset)?;
-        apply_command_seccomp(parent_pid, allow_loopback)
+        apply_command_seccomp(parent_pid, allow_loopback, allow_bind)
     }
 }

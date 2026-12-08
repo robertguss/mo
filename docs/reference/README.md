@@ -1912,10 +1912,11 @@ writes the same diagnostics and edits as structured records.
 Use `mo doc` with a library or topic name to look up its embedded signature
 and reference prose. `--list` lists names and `--json` returns structured entries.
 `mo run`, `mo serve`, `mo build` and `mo bench` accept `--engine vm|jit`.
-The default is `vm`. On x86-64 and AArch64, a JIT-enabled build can compile
-verified bytecode to native code at load time. `mo build` stores the selected
-engine in its executable bundle. Recording, replay, rewind, statecharts,
-`mo test --sim` and coverage use the bytecode VM.
+On x86-64 and AArch64, JIT-enabled builds default to `jit`, compiling verified
+bytecode to native code at load time; other targets and VM-only builds default
+to `vm`. `mo build` stores the selected engine in its executable bundle.
+Recording, replay, rewind, statecharts, `mo test --sim` and coverage always use
+the bytecode VM.
 `mo run [--record PATH] [--root DIR] [--state-dir DIR] FILE [ARGS...]` runs a
 `.mo` program or compiled `.bc` file with the arguments after the file's name.
 `DIR` (default `.`) is the starting folder for `Files`, `ReadFiles`, `Command`

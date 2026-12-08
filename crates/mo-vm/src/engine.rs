@@ -10,7 +10,7 @@ pub enum Engine {
 impl Engine {
     #[must_use]
     pub const fn default_production() -> Self {
-        Self::Vm
+        if jit_available() { Self::Jit } else { Self::Vm }
     }
 
     #[must_use]

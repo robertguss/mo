@@ -531,16 +531,24 @@ fn create_module() -> Result<JITModule, JitError> {
     )))
 }
 
-fn is_compute_function(def: &mo_bytecode::FunctionDef) -> Result<bool, LoadError> {
+fn is_compute_function(
+    def: &mo_bytecode::FunctionDef,
+    function: u32,
+    is_fast: bool,
+) -> Result<bool, LoadError> {
     let mut pc = 0;
+    let mut has_self_or_tail = is_fast;
     while (pc as usize) < def.code.len() {
         let inst = safepoint::instruction(def, pc)?;
-        if matches!(inst.opcode, Opcode::Host | Opcode::Sim) {
-            return Ok(false);
+        match inst.opcode {
+            Opcode::Host | Opcode::Sim => return Ok(false),
+            Opcode::TailCall => has_self_or_tail = true,
+            Opcode::Call if inst.operands[1] == function => has_self_or_tail = true,
+            _ => {}
         }
         pc = inst.next;
     }
-    Ok(true)
+    Ok(has_self_or_tail || has_cfg_cycle(def)?)
 }
 
 fn compile_functions(
@@ -576,8 +584,12 @@ fn compile_functions(
     let mut context = module.make_context();
     let mut code_bytes = 0;
     for (function, (&id, &fast_id)) in ids.iter().zip(&fast_ids).enumerate() {
-        let use_speed =
-            (id.is_some() || fast_id.is_some()) && is_compute_function(&file.functions[function])?;
+        let use_speed = (id.is_some() || fast_id.is_some())
+            && is_compute_function(
+                &file.functions[function],
+                function as u32,
+                fast_id.is_some(),
+            )?;
         if use_speed && compute_isa.is_none() {
             compute_isa = Some(build_isa("speed", "backtracking")?);
         }
