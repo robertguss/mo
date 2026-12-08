@@ -634,4 +634,51 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn shared_set_add_int_duplicate_allocates_zero_hamt_bytes() -> Result<(), HeapError> {
+        let types = TypeTable::finish(
+            vec![TypeDef {
+                kind: TypeKind::Int,
+                parameters: Vec::new(),
+                result: NO_INDEX,
+                function: NO_INDEX,
+                capability: None,
+                name_idx: None,
+                name: None,
+                fields: Vec::new(),
+                cases: Vec::new(),
+                is_reference: false,
+                has_fields: false,
+            }],
+            Vec::new(),
+        )
+        .unwrap();
+        let heap = Heap::new_with_hash_key(1024 * 1024, [1, 2]);
+        let mut base = MoSet::new(0);
+        for n in 0..256 {
+            base.add(&types, &heap, Value::Int(n))?;
+        }
+        let kept = base.clone();
+        let used_before = heap.budget.shared.used();
+        for n in 0..256 {
+            base.add_int(&heap, n)?;
+        }
+        assert_eq!(heap.budget.shared.used(), used_before);
+        assert_eq!(base.len(), 256);
+        assert_eq!(kept.len(), 256);
+
+        let tight = Heap::new_with_hash_key(used_before, [1, 2]);
+        let mut s = MoSet::new(0);
+        for n in 0..256 {
+            s.add(&types, &tight, Value::Int(n))?;
+        }
+        let alias = s.clone();
+        for n in 0..256 {
+            s.add_int(&tight, n)?;
+        }
+        assert_eq!(alias.len(), 256);
+        assert_eq!(s.len(), 256);
+        Ok(())
+    }
 }

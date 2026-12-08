@@ -497,7 +497,7 @@ end
     );
 
     let gen_id = upgrade_handle
-        .activate(v2_wire, v2_main, HashMap::new(), HashMap::new())
+        .activate(v2_wire.clone(), v2_main, HashMap::new(), HashMap::new())
         .map_err(|e| format!("activate failed: {e}"))?;
     assert_eq!(gen_id, 2);
 
@@ -545,6 +545,19 @@ end
         drain_res,
         Ok(DrainOutcome::Drained),
         "old generation must reclaim automatically once all old procs swap/exit"
+    );
+
+    let gen3_id = upgrade_handle
+        .activate(v2_wire, v2_main, HashMap::new(), HashMap::new())
+        .map_err(|e| format!("back-to-back activate failed: {e}"))?;
+    assert_eq!(gen3_id, 3);
+    let drain_gen2 = upgrade_handle.drain_old(3000, true);
+    assert!(
+        matches!(
+            drain_gen2,
+            Ok(DrainOutcome::Drained | DrainOutcome::Purged { .. })
+        ),
+        "expected gen 2 drain or purge, got {drain_gen2:?}"
     );
 
     keep_running.store(false, Ordering::Release);

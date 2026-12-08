@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 use mo_bytecode::{BytecodeFile, Capability};
 use mo_def::HostOpId;
 use mo_def::limits::{
-    MO_LIMIT_PROCESS_EXIT_HISTORY, MO_LIMIT_PROCESS_IO_WORKERS, MO_LIMIT_PROCESS_MAILBOX_SIGNALS,
-    MO_LIMIT_PROCESS_MAX_CHILDREN, MO_LIMIT_PROCESS_MAX_LINKS, MO_LIMIT_PROCESS_MAX_MAILBOX,
-    MO_LIMIT_PROCESS_MAX_MAILBOXES, MO_LIMIT_PROCESS_MAX_MONITORS, MO_LIMIT_PROCESS_MAX_MSG_BYTES,
-    MO_LIMIT_PROCESS_REDUCTIONS, MO_LIMIT_SCHEDULER_SPAWN_QUEUE,
+    MO_DEFAULT_STACK_SIZE, MO_LIMIT_PROCESS_EXIT_HISTORY, MO_LIMIT_PROCESS_IO_WORKERS,
+    MO_LIMIT_PROCESS_MAILBOX_SIGNALS, MO_LIMIT_PROCESS_MAX_CHILDREN, MO_LIMIT_PROCESS_MAX_LINKS,
+    MO_LIMIT_PROCESS_MAX_MAILBOX, MO_LIMIT_PROCESS_MAX_MAILBOXES, MO_LIMIT_PROCESS_MAX_MONITORS,
+    MO_LIMIT_PROCESS_MAX_MSG_BYTES, MO_LIMIT_PROCESS_REDUCTIONS, MO_LIMIT_SCHEDULER_SPAWN_QUEUE,
 };
 use mo_heap::saved::{SavedError, encode_message, encode_process_message};
 use mo_heap::{Heap, HeapError, HeapObj, MailboxHandle, ProcessPid, Value};
@@ -918,10 +918,10 @@ impl WorkerRuntime<'_, '_, '_, '_> {
                 .unwrap_or_else(PoisonError::into_inner);
             (Arc::clone(&st.current_gen), st.old_gen.clone())
         };
+        if old_shared.is_none() && self.code_server.has_old() {
+            self.code_server.reclaim_old();
+        }
         if self.code_server.current_id() == cur_shared.id {
-            if old_shared.is_none() && self.code_server.has_old() {
-                self.code_server.reclaim_old();
-            }
             return;
         }
         let Ok(cur_img) = Image::init_worker(
@@ -1822,9 +1822,11 @@ impl WorkerRuntime<'_, '_, '_, '_> {
                         external_actors,
                     );
                     let shared = SharedCodeGen::from_generation(&new_gen);
+                    self.code_server.reclaim_old();
                     self.code_server.promote(new_gen);
 
                     let mut wakes = Vec::new();
+                    let mut reclaim_self = false;
                     {
                         let mut st = self
                             .hub
@@ -1855,10 +1857,14 @@ impl WorkerRuntime<'_, '_, '_, '_> {
                         }
                         if st.old_process_count == 0 {
                             st.old_gen = None;
-                            for wid in 0..self.hub.worker_count {
+                            reclaim_self = true;
+                            for wid in 1..self.hub.worker_count {
                                 wakes.push((wid, WorkerEvent::ReclaimOld));
                             }
                         }
+                    }
+                    if reclaim_self {
+                        self.code_server.reclaim_old();
                     }
                     self.deliver_split_wakes(wakes);
                     let spawn_res = self.spawn_upgraded_main().map(|()| new_gen_id);
@@ -5198,6 +5204,7 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
         let limits = sched.root_limits;
         match thread::Builder::new()
             .name(format!("mo-sched-{wid}"))
+            .stack_size(MO_DEFAULT_STACK_SIZE as usize / 2)
             .spawn(move || {
                 let Ok(cur_img) =
                     Image::init_worker(Arc::clone(&cur_s.file), Arc::clone(&cur_s.decoded), limits)

@@ -146,12 +146,20 @@ def check_workspace_lint_policy() -> tuple[int, int]:
 
 
 def check_jit_quarantine(crate: pathlib.Path) -> int:
+    root_manifest = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+    expected_rust = dict(root_manifest["workspace"]["lints"]["rust"])
+    expected_rust["unsafe_code"] = "deny"
+    expected_clippy = dict(root_manifest["workspace"]["lints"]["clippy"])
+
     manifest = tomllib.loads((crate / "Cargo.toml").read_text(encoding="utf-8"))
     trampoline = crate / "src/trampoline.rs"
     assert manifest["lib"]["path"] == "src/trampoline.rs"
-    assert manifest["lints"]["rust"]["unsafe_code"] == "deny"
-    assert manifest["lints"]["rust"]["unsafe_op_in_unsafe_fn"] == "deny"
-    assert manifest["lints"]["clippy"]["undocumented_unsafe_blocks"] == "deny"
+    assert manifest["lints"]["rust"] == expected_rust, (
+        f"mo-jit [lints.rust] drifted from workspace lints: {manifest['lints']['rust']!r} != {expected_rust!r}"
+    )
+    assert manifest["lints"]["clippy"] == expected_clippy, (
+        f"mo-jit [lints.clippy] drifted from workspace lints: {manifest['lints']['clippy']!r} != {expected_clippy!r}"
+    )
     source = trampoline.read_text(encoding="utf-8")
     assert len(source.splitlines()) <= 45, "JIT trampoline exceeds 45 lines"
     assert len(re.findall(r"\bunsafe\s*\{", source)) == 2, "unexpected trampoline unsafe blocks"

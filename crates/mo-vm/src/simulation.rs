@@ -215,6 +215,8 @@ fn read_log_record_header(bytes: &[u8]) -> Option<(LogRecordHeader, usize)> {
 }
 
 pub(crate) struct ProgramView<'a> {
+    #[cfg(feature = "jit")]
+    pub native: Option<&'a mo_jit::CompiledJitImage>,
     pub file: &'a BytecodeFile,
     pub decoded: &'a crate::decode::DecodedCache,
     pub constants: &'a [Value],
@@ -225,7 +227,15 @@ pub(crate) struct ProgramView<'a> {
 
 impl<'a> ProgramView<'a> {
     pub fn from_image(image: &'a Image) -> Self {
+        Self::from_image_with_engine(image, image.engine())
+    }
+
+    pub fn from_image_with_engine(image: &'a Image, engine: crate::Engine) -> Self {
+        #[cfg(not(feature = "jit"))]
+        let _ = engine;
         Self {
+            #[cfg(feature = "jit")]
+            native: image.native_for(engine),
             file: &image.file,
             decoded: &image.decoded,
             constants: &image.constants,
@@ -264,7 +274,7 @@ fn invoke_service_fn(
 
     let mut ctx = ExecCtx {
         #[cfg(feature = "jit")]
-        native: None,
+        native: prog.native,
         file: prog.file,
         decoded: prog.decoded,
         constants: prog.constants,
@@ -2431,11 +2441,12 @@ impl LiveActorInner {
 
 pub(crate) fn make_live_actor_capability(
     image: &Image,
+    engine: crate::Engine,
     heap: &Heap,
     ty: u32,
     service_idx: u32,
 ) -> Result<Value, String> {
-    let prog = ProgramView::from_image(image);
+    let prog = ProgramView::from_image_with_engine(image, engine);
     let inner = LiveActorInner::open(&prog, service_idx)?;
     let actor = SimHandle::LiveActor(RefCell::new(inner));
     heap.alloc_capability(Capability::Simulation, ty, Rc::new(actor))

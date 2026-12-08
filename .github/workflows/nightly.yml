@@ -71,6 +71,10 @@ jobs:
       - name: Run the checks
         run: bash ci/check.sh ${{ matrix.groups }}
 
+      - name: Compare VM and Cranelift JIT on Core and runnable goldens
+        if: matrix.groups == 'drivers'
+        run: python3 ci/check_jit_differential.py target/release/mo-fe --count 1000
+
       - name: Compare a fresh Core differential seed range against Lean
         if: matrix.lean
         run: |

@@ -3,7 +3,7 @@
 use std::sync::{Arc, OnceLock};
 
 use mo_bytecode::{BytecodeFile, ErrorKind, TypeKind};
-use mo_def::limits::{MO_DEFAULT_STACK_SIZE, MO_LIMIT_NESTING_DEPTH, MO_LIMIT_PROCESS_REDUCTIONS};
+use mo_def::limits::{MO_LIMIT_NESTING_DEPTH, MO_LIMIT_PROCESS_REDUCTIONS};
 use mo_heap::{HeapObj, InlinePayload, Value};
 use mo_jit::{
     CompiledJitImage, JitError, JitExit, JitHelperTable, ScalarKind, Trap, UnwindKind,
@@ -14,7 +14,9 @@ use crate::decode::LeafIntOp;
 use crate::scheduler::StepOutcome;
 use crate::{ControlledOutcome, ExecCtx, Frame, RegState, frame_size_bytes};
 
-const MAX_NATIVE_FAST_DEPTH: i64 = 2048;
+const MAX_NATIVE_STACK_BYTES: usize = 128 * 1024;
+const FAST_FRAME_NATIVE_BYTES: usize = 1024;
+const MAX_NATIVE_FAST_DEPTH: i64 = (MAX_NATIVE_STACK_BYTES / FAST_FRAME_NATIVE_BYTES) as i64;
 
 const _: () = assert!(jit_frame_size_bytes(0) == frame_size_bytes(0));
 const _: () = assert!(jit_frame_size_bytes(17) == frame_size_bytes(17));
@@ -253,7 +255,7 @@ impl State<'_, '_, '_, '_> {
         self.base = self.exec.cur_frame().base;
         if self.exec.stack.frames.len() > depth {
             self.native_frame_bytes += self.exec.cur_frame().frame_bytes;
-            if self.native_frame_bytes > MO_DEFAULT_STACK_SIZE as usize / 16
+            if self.native_frame_bytes > MAX_NATIVE_STACK_BYTES
                 || depth - self.base_depth >= MO_LIMIT_NESTING_DEPTH as usize / 4
             {
                 return -i64::from(JitExit::Dispatch as u32) - 1;
@@ -804,7 +806,10 @@ impl State<'_, '_, '_, '_> {
     extern "C" fn fast_depth_left(&mut self) -> i64 {
         let cur = self.exec.stack.frames.len() as i64;
         let limit = i64::from(self.exec.limits.call_depth);
-        (limit - cur).min(MAX_NATIVE_FAST_DEPTH)
+        let avail_bytes = MAX_NATIVE_STACK_BYTES.saturating_sub(self.native_frame_bytes);
+        let native_cap =
+            ((avail_bytes / FAST_FRAME_NATIVE_BYTES) as i64).min(MAX_NATIVE_FAST_DEPTH);
+        (limit - cur).min(native_cap)
     }
 
     extern "C" fn fast_stack_left(&mut self) -> i64 {

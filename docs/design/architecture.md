@@ -1,6 +1,6 @@
 # Mo Architecture
 
-This document describes the pure-Rust `mo` toolchain: its compiler pipeline, 17-crate workspace boundaries, shared contracts, Perceus memory model, bytecode verifier, virtual machine, service/API runtime, and testing strategy.
+This document describes the pure-Rust `mo` toolchain: its compiler pipeline, 18-crate workspace boundaries, shared contracts, Perceus memory model, bytecode verifier, virtual machine, optional Cranelift JIT backend, service/API runtime, and testing strategy.
 
 The [Mo Language Reference](../reference/README.md) defines correct language behavior and wins wherever any two documents disagree. The bytecode format and load-time verification rules live in [`bytecode.md`](bytecode.md), the capability and sandbox threat model in [`sandbox-properties.md`](sandbox-properties.md), the core library map in [`library.md`](library.md), and the formal Core specification in [`formal/README.md`](../../formal/README.md).
 
@@ -149,7 +149,7 @@ The VM (`mo-vm`) interprets verified bytecode in a per-process frame stack with 
 
 The optional `jit` feature lowers statically reachable functions from verified bytecode to Cranelift SSA. An uncompiled function can run in the VM for the rest of the current scheduler slice. Native scalar code synchronizes with the VM frame at call, suspension, and budget boundaries. Heap values keep their VM representation and use the same reference-counting and capability handlers. Each code generation owns its JIT image and shares it with scheduler workers. Compilation is bounded by `MO_LIMIT_JIT_FUNCTIONS` (16,384) and `MO_LIMIT_JIT_CODE_BYTES` (64 MiB); an image that exceeds either limit uses the VM.
 
-Use `cargo check -p mo-cli --no-default-features` for a VM-only build. The VM remains the default execution engine and the oracle for recording, replay, rewind, statecharts, simulation, and coverage.
+Use `cargo check -p mo-cli --no-default-features` for a VM-only build. JIT-enabled builds on x86-64 and AArch64 default to `jit` (with `--engine vm` always available); other targets and VM-only builds default to `vm`. The VM remains the canonical oracle for recording, replay, rewind, statecharts, simulation, and coverage.
 
 ---
 

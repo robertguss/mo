@@ -358,7 +358,7 @@ fn insert_if_absent_at<S>(
             *link = branched;
             Ok(true)
         }
-        Data::Branch { bitmap, .. } => {
+        Data::Branch { bitmap, children } => {
             let bit = bit_at(hash, depth);
             let at = index(*bitmap, bit);
             if *bitmap & bit == 0 {
@@ -373,6 +373,11 @@ fn insert_if_absent_at<S>(
                     Ok(true)
                 })
             } else {
+                if Rc::strong_count(link) > 1
+                    && contains_at(&children[at], hash, depth + 1, state, matches_slot)
+                {
+                    return Ok(false);
+                }
                 edit_node(link, budget, 0, |node| {
                     let Data::Branch { children, .. } = &mut node.data else {
                         unreachable!("branch checked before edit")
@@ -388,6 +393,40 @@ fn insert_if_absent_at<S>(
                         commit,
                     )
                 })
+            }
+        }
+    }
+}
+
+fn contains_at<S>(
+    link: &Link,
+    hash: u64,
+    depth: u32,
+    state: &S,
+    matches_slot: &impl Fn(&S, usize) -> bool,
+) -> bool {
+    let mut node = link;
+    let mut level = depth;
+    loop {
+        match &node.data {
+            Data::Leaf {
+                hash: stored,
+                slot: existing,
+            } => return *stored == hash && matches_slot(state, *existing),
+            Data::Bucket {
+                hash: stored,
+                slots,
+            } => {
+                return *stored == hash
+                    && slots.iter().any(|&existing| matches_slot(state, existing));
+            }
+            Data::Branch { bitmap, children } => {
+                let bit = bit_at(hash, level);
+                if *bitmap & bit == 0 {
+                    return false;
+                }
+                node = &children[index(*bitmap, bit)];
+                level += 1;
             }
         }
     }

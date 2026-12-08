@@ -382,6 +382,8 @@ fn fast_call_eligible(file: &BytecodeFile, worth: &[bool]) -> Result<Vec<bool>, 
         if def.kind != FunctionKind::Function
             || !def.capture_types.is_empty()
             || def.parameters.len() > 6
+            || def.register_types.len() > 64
+            || Scalar::for_type(file, def.result_type).is_none()
         {
             continue;
         }

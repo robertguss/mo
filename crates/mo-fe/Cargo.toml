@@ -9,6 +9,7 @@ name = "mo-fe"
 path = "src/main.rs"
 
 [features]
+default = ["jit"]
 jit = ["mo-vm/jit"]
 
 [dependencies]

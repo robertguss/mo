@@ -539,26 +539,6 @@ impl ExecCtx<'_, '_, '_> {
                 key_ref,
                 val_ref,
             } => self.exec_fast_map_set(base, dst, map, key, val, key_ref, val_ref),
-            FastOp::PrimTextTrim { dst, text, mode } => {
-                self.exec_fast_text_trim(base, dst, text, mode)
-            }
-            FastOp::PrimTextAsciiCase { dst, text, upper } => {
-                self.exec_fast_text_ascii_case(base, dst, text, upper)
-            }
-            FastOp::PrimTextWords { dst, text } => self.exec_fast_text_words(base, dst, text),
-            FastOp::PrimTextReplace {
-                dst,
-                text,
-                pat,
-                rep,
-            } => {
-                let pattern = self.read_reg(usize::from(pat)).as_text().as_bytes();
-                let replacement = self.read_reg(usize::from(rep)).as_text().as_bytes();
-                let (&[pattern], &[replacement]) = (pattern, replacement) else {
-                    return None;
-                };
-                self.exec_fast_text_replace_byte(base, dst, text, pattern, replacement)
-            }
             _ => return None,
         };
         if result.is_err() {

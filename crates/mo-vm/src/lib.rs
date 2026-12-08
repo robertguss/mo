@@ -666,7 +666,13 @@ pub(crate) fn build_main_entry_stack(
                 } else if is_durable_actor_service(&image.file, svc_idx as usize) {
                     Err("durable actor requires mo serve".to_string())
                 } else {
-                    simulation::make_live_actor_capability(image, heap, p.ty, svc_idx)
+                    simulation::make_live_actor_capability(
+                        image,
+                        image.engine(),
+                        heap,
+                        p.ty,
+                        svc_idx,
+                    )
                 };
                 actor_res.map_err(|reason| {
                     Box::new(Defect {
@@ -917,7 +923,7 @@ impl<'a> Process<'a> {
     }
 
     pub fn make_live_actor(&self, ty: u32, service_idx: u32) -> Result<Value, String> {
-        simulation::make_live_actor_capability(self.image, &self.heap, ty, service_idx)
+        simulation::make_live_actor_capability(self.image, self.engine, &self.heap, ty, service_idx)
     }
 
     pub fn make_shared_live_actor(
@@ -999,7 +1005,11 @@ impl<'a> Process<'a> {
                         Err("durable actor requires mo serve".to_string())
                     } else {
                         simulation::make_live_actor_capability(
-                            self.image, &self.heap, p.ty, svc_idx,
+                            self.image,
+                            self.engine,
+                            &self.heap,
+                            p.ty,
+                            svc_idx,
                         )
                     };
                     match actor_res {
@@ -2760,6 +2770,8 @@ impl ExecCtx<'_, '_, '_> {
                     )
                 } else {
                     let prog = simulation::ProgramView {
+                        #[cfg(feature = "jit")]
+                        native: self.native,
                         file: self.file,
                         constants: self.constants,
                         captureless: self.captureless,
