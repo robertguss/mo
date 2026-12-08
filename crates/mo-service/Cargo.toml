@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 build = "build.rs"
 
+[features]
+jit = ["mo-vm/jit"]
+
 [dependencies]
 getrandom.workspace = true
 mo-base.workspace = true

@@ -3,9 +3,12 @@
 mod code_server;
 mod coverage;
 mod decode;
+mod engine;
 mod fast_exec;
 #[cfg(test)]
 mod fuzz_tests;
+#[cfg(feature = "jit")]
+mod jit_runtime;
 mod number;
 pub mod rewind;
 mod scheduler;
@@ -20,6 +23,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 pub use coverage::{CoverageCollector, FunctionCoverage};
+pub use engine::{Engine, EngineError};
 pub use scheduler::{
     SimConfig, SimFaultEvent, SimReport, SimTraceEvent, make_simulated_processes_capability,
 };
@@ -29,7 +33,7 @@ pub use simulation::{
 };
 pub use upgrade_bridge::{
     CodeUpgradeHandle, CodeUpgradeReceiver, DrainOutcome, PendingActivateHandle,
-    PendingDrainHandle, code_upgrade_channel,
+    PendingDrainHandle, PreparedUpgrade, code_upgrade_channel,
 };
 
 use crate::decode::DecodedCache;
@@ -213,7 +217,7 @@ impl VmStack {
     }
 }
 
-pub(crate) fn frame_size_bytes(register_count: usize) -> usize {
+pub(crate) const fn frame_size_bytes(register_count: usize) -> usize {
     (FRAME_HEADER_BYTES + register_count * CELL_AND_STATE_BYTES + 7) & !7
 }
 
@@ -226,6 +230,9 @@ pub fn default_scheduler_workers() -> usize {
 }
 
 pub struct Image {
+    engine: Engine,
+    #[cfg(feature = "jit")]
+    native: jit_runtime::NativeCode,
     file: Arc<BytecodeFile>,
     decoded: Arc<DecodedCache>,
     _image_heap: Heap,
@@ -402,6 +409,9 @@ impl Image {
         let globals = vec![None; file.globals.len()];
         let decoded = Arc::new(DecodedCache::new(file.functions.len()));
         let mut image = Self {
+            engine: Engine::Vm,
+            #[cfg(feature = "jit")]
+            native: Default::default(),
             file: Arc::new(file),
             decoded,
             _image_heap: image_heap,
@@ -445,6 +455,9 @@ impl Image {
 
         let globals = vec![None; file.globals.len()];
         let mut image = Self {
+            engine: Engine::Vm,
+            #[cfg(feature = "jit")]
+            native: Default::default(),
             file,
             decoded,
             _image_heap: image_heap,
@@ -470,6 +483,40 @@ impl Image {
 
     pub(crate) fn shared_decoded(&self) -> Arc<DecodedCache> {
         Arc::clone(&self.decoded)
+    }
+
+    #[must_use]
+    pub fn engine(&self) -> Engine {
+        self.engine
+    }
+
+    pub fn set_engine(&mut self, engine: Engine) -> Result<(), EngineError> {
+        self.prepare_engine(engine)?;
+        self.engine = engine;
+        Ok(())
+    }
+
+    fn prepare_engine(&self, engine: Engine) -> Result<(), EngineError> {
+        if !engine.is_available() {
+            return Err(EngineError::Unavailable);
+        }
+        #[cfg(feature = "jit")]
+        if engine == Engine::Jit {
+            self.native
+                .get_or_init(|| jit_runtime::compile(&self.file))
+                .as_ref()
+                .map_err(|error| EngineError::Compile(Arc::clone(error)))?;
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "jit")]
+    fn native_for(&self, engine: Engine) -> Option<&mo_jit::CompiledJitImage> {
+        if engine == Engine::Jit {
+            self.native.get()?.as_ref().ok()?.as_ref()
+        } else {
+            None
+        }
     }
 
     pub fn file(&self) -> &BytecodeFile {
@@ -619,7 +666,13 @@ pub(crate) fn build_main_entry_stack(
                 } else if is_durable_actor_service(&image.file, svc_idx as usize) {
                     Err("durable actor requires mo serve".to_string())
                 } else {
-                    simulation::make_live_actor_capability(image, heap, p.ty, svc_idx)
+                    simulation::make_live_actor_capability(
+                        image,
+                        image.engine(),
+                        heap,
+                        p.ty,
+                        svc_idx,
+                    )
                 };
                 actor_res.map_err(|reason| {
                     Box::new(Defect {
@@ -722,6 +775,8 @@ fn run_init_function(
     let mut stack_bytes: usize = bytes;
 
     let mut ctx = ExecCtx {
+        #[cfg(feature = "jit")]
+        native: None,
         file: &image.file,
         decoded: &image.decoded,
         constants: &image.constants,
@@ -762,6 +817,7 @@ fn run_init_function(
 
 pub struct Process<'a> {
     image: &'a Image,
+    engine: Engine,
     heap: Heap,
     limits: Limits,
     host: HostContext,
@@ -775,6 +831,7 @@ impl<'a> Process<'a> {
     pub fn new(image: &'a Image, limits: Limits, host: HostContext) -> Self {
         Self {
             image,
+            engine: image.engine(),
             heap: Heap::new(limits.heap_size),
             limits,
             host,
@@ -783,6 +840,12 @@ impl<'a> Process<'a> {
             external_actors: HashMap::new(),
             scheduler_workers: 1,
         }
+    }
+
+    pub fn set_engine(&mut self, engine: Engine) -> Result<(), EngineError> {
+        self.image.prepare_engine(engine)?;
+        self.engine = engine;
+        Ok(())
     }
 
     pub fn set_scheduler_workers(&mut self, workers: usize) {
@@ -860,7 +923,7 @@ impl<'a> Process<'a> {
     }
 
     pub fn make_live_actor(&self, ty: u32, service_idx: u32) -> Result<Value, String> {
-        simulation::make_live_actor_capability(self.image, &self.heap, ty, service_idx)
+        simulation::make_live_actor_capability(self.image, self.engine, &self.heap, ty, service_idx)
     }
 
     pub fn make_shared_live_actor(
@@ -942,7 +1005,11 @@ impl<'a> Process<'a> {
                         Err("durable actor requires mo serve".to_string())
                     } else {
                         simulation::make_live_actor_capability(
-                            self.image, &self.heap, p.ty, svc_idx,
+                            self.image,
+                            self.engine,
+                            &self.heap,
+                            p.ty,
+                            svc_idx,
                         )
                     };
                     match actor_res {
@@ -1144,6 +1211,7 @@ impl<'a> Process<'a> {
 
         let (outcome, steps, sim_report) = scheduler::run_root(scheduler::RunRootRequest {
             image: self.image,
+            engine: self.engine,
             root_heap: &self.heap,
             host: &mut self.host,
             limits: self.limits,
@@ -1337,6 +1405,8 @@ impl<'a> Process<'a> {
         let inspect_target =
             inspect.map(|(name, path)| (name.to_string(), path.map(str::to_string)));
         let mut ctx = ExecCtx {
+            #[cfg(feature = "jit")]
+            native: None,
             file: &self.image.file,
             decoded: &self.image.decoded,
             constants: &self.image.constants,
@@ -1520,6 +1590,8 @@ impl Globals<'_> {
 }
 
 pub(crate) struct ExecCtx<'a, 'k, 'f> {
+    #[cfg(feature = "jit")]
+    pub(crate) native: Option<&'a mo_jit::CompiledJitImage>,
     pub(crate) file: &'a BytecodeFile,
     pub(crate) decoded: &'a DecodedCache,
     pub(crate) constants: &'a [Value],
@@ -1715,6 +1787,15 @@ impl ExecCtx<'_, '_, '_> {
     }
 
     pub(crate) fn run_step(&mut self) -> StepOutcome {
+        #[cfg(feature = "jit")]
+        if let Some(jit) = self.native
+            && self.trace.is_none()
+            && self.observer.is_none()
+            && self.pause_at_step.is_none()
+            && !self.host.has_trace_mode()
+        {
+            return self.run_loop_jit(jit);
+        }
         if self.trace.is_none()
             && self.observer.is_none()
             && self.pause_at_step.is_none()
@@ -2689,6 +2770,8 @@ impl ExecCtx<'_, '_, '_> {
                     )
                 } else {
                     let prog = simulation::ProgramView {
+                        #[cfg(feature = "jit")]
+                        native: self.native,
                         file: self.file,
                         constants: self.constants,
                         captureless: self.captureless,
@@ -3170,6 +3253,15 @@ mod tests {
             (value, steps)
         };
 
+        #[cfg(feature = "jit")]
+        let mut jit = mo_jit::host_supports_jit().then(|| {
+            let mut native =
+                Process::new(&image, limits, HostContext::stdio(Vec::new(), Vec::new()));
+            native.set_engine(Engine::Jit).unwrap();
+            assert!(image.native_for(Engine::Jit).unwrap().can_enter(0));
+            native
+        });
+
         for (lhs, expected) in [(2, Some(3)), (3, Some(6)), (i64::MAX, None)] {
             for work in 0..=8 {
                 let args = vec![Value::Int(lhs), Value::Int(3)];
@@ -3183,12 +3275,20 @@ mod tests {
                 let mut observer = CallObserver::new(u32::MAX);
                 let observed = summarize(process.call_controlled_inner(
                     0,
-                    args,
+                    args.clone(),
                     None,
                     Some(&mut observer),
                     Some(work),
                 ));
                 assert_eq!(fast, observed, "argument {lhs}, budget {work}");
+                #[cfg(feature = "jit")]
+                if let Some(native) = &mut jit {
+                    assert_eq!(
+                        fast,
+                        summarize(native.call_controlled_inner(0, args, None, None, Some(work))),
+                        "native argument {lhs}, budget {work}"
+                    );
+                }
                 if work >= 7
                     && let Some(expected) = expected
                 {
@@ -3421,9 +3521,68 @@ mod tests {
         };
         let image = Image::init(file, limits).unwrap();
         let mut proc = Process::new(&image, limits, HostContext::stdio(Vec::new(), Vec::new()));
-        match proc.call(0, vec![Value::Int(500), Value::Int(0)]) {
+        let (outcome, steps) =
+            proc.call_with_budget(0, vec![Value::Int(500), Value::Int(0)], 10_000);
+        match outcome {
             Outcome::Returned(v) => assert_eq!(v.as_int(), 500),
             Outcome::Failed(d) | Outcome::Stopped(d) => unreachable!("unexpected stop: {d:?}"),
+        }
+        #[cfg(feature = "jit")]
+        if Engine::Jit.is_available() {
+            assert_eq!(native_tail_with_preemption(&image, limits), (500, steps));
+        }
+        #[cfg(not(feature = "jit"))]
+        let _ = steps;
+    }
+
+    #[cfg(feature = "jit")]
+    fn native_tail_with_preemption(image: &Image, limits: Limits) -> (i64, u64) {
+        image.prepare_engine(Engine::Jit).unwrap();
+        let jit = image.native_for(Engine::Jit).unwrap();
+        let mut host = HostContext::stdio(Vec::new(), Vec::new());
+        let mut stack_bytes = frame_size_bytes(image.file.functions[0].register_types.len());
+        let args = vec![Value::Int(500), Value::Int(0)];
+        let mut stack = VmStack::with_initial_frame(&image.file, 0, args, stack_bytes);
+        let mut ctx = ExecCtx {
+            native: Some(jit),
+            file: &image.file,
+            decoded: &image.decoded,
+            constants: &image.constants,
+            captureless: &image.captureless_closures,
+            globals: Globals::ReadOnly(&image.globals),
+            heap: &Heap::new(limits.heap_size),
+            host: &mut host,
+            limits,
+            stack: &mut stack,
+            stack_bytes: &mut stack_bytes,
+            work_remaining: Some(10_000),
+            reductions_left: Some(17),
+            can_suspend: true,
+            offload_blocking_io: false,
+            keep_running: None,
+            trace: None,
+            observer: None,
+            pause_at_step: None,
+            steps_done: 0,
+            captured: None,
+            inspect_target: None,
+            inspected: None,
+        };
+        let mut yields = 0;
+        loop {
+            match ctx.run_step() {
+                StepOutcome::Yielded => {
+                    yields += 1;
+                    assert_eq!(ctx.steps_done, yields * 17);
+                    assert_eq!(ctx.stack.frames.len(), 1);
+                    ctx.reductions_left = Some(17);
+                }
+                StepOutcome::Done(ControlledOutcome::Returned(value)) => {
+                    assert!(yields > 1);
+                    return (value.as_int(), ctx.steps_done);
+                }
+                _ => unreachable!("native scalar tail loop stopped"),
+            }
         }
     }
 
@@ -3448,20 +3607,28 @@ mod tests {
             code,
         };
         let file = synthetic_file(vec![func], Vec::new());
-        let limits = Limits {
-            call_depth: 5,
-            ..Limits::default()
-        };
-        let image = Image::init(file, limits).unwrap();
-        let mut proc = Process::new(&image, limits, HostContext::stdio(Vec::new(), Vec::new()));
-        match proc.call(0, vec![Value::Int(1)]) {
-            Outcome::Stopped(d) => {
-                assert_eq!(d.reason, "out of stack");
-                assert_eq!(d.limit_name, Some("--max-depth"));
-                assert_eq!(d.limit, 5);
-                assert_eq!(d.frames.len(), 5);
+        let image = Image::init(file, Limits::default()).unwrap();
+        for (engine, depth) in [(Engine::Vm, 5), (Engine::Jit, 500)] {
+            if !engine.is_available() {
+                continue;
             }
-            _ => unreachable!("expected --max-depth stop"),
+            let limits = Limits {
+                call_depth: depth,
+                ..Limits::default()
+            };
+            let mut proc = Process::new(&image, limits, HostContext::stdio(Vec::new(), Vec::new()));
+            proc.set_engine(engine).unwrap();
+            let (outcome, steps) = proc.call_with_budget(0, vec![Value::Int(1)], 1_000);
+            match outcome {
+                Outcome::Stopped(d) => {
+                    assert_eq!(d.reason, "out of stack");
+                    assert_eq!(d.limit_name, Some("--max-depth"));
+                    assert_eq!(d.limit, depth as usize);
+                    assert_eq!(d.frames.len(), depth as usize);
+                    assert_eq!(steps, u64::from(depth));
+                }
+                _ => unreachable!("expected --max-depth stop"),
+            }
         }
     }
 
@@ -3573,7 +3740,18 @@ mod tests {
 
         let limits = Limits::default();
         let image = Image::init(file, limits).unwrap();
-        let mut proc = Process::new(&image, limits, HostContext::stdio(Vec::new(), Vec::new()));
+        for engine in [Engine::Vm, Engine::Jit]
+            .into_iter()
+            .filter(|engine| engine.is_available())
+        {
+            assert_reuse_and_set_field(&image, limits, engine);
+        }
+    }
+
+    fn assert_reuse_and_set_field(image: &Image, limits: Limits, engine: Engine) {
+        let mut proc = Process::new(image, limits, HostContext::stdio(Vec::new(), Vec::new()));
+
+        proc.set_engine(engine).unwrap();
 
         let p_unique = proc
             .heap

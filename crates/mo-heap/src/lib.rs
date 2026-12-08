@@ -1928,6 +1928,23 @@ impl Heap {
         Ok(out)
     }
 
+    #[inline]
+    pub fn set_add_int(&self, set: &mut Value, elem: i64) -> Result<Value, HeapError> {
+        if let Value::Ref(reference) = set
+            && let Some(HeapObj::Set(entries)) = reference.get_mut_unique()
+        {
+            entries.add_int(self, elem)?;
+            self.record_reuse_hit();
+            return Ok(std::mem::replace(set, Value::Unit));
+        }
+        self.record_reuse_miss();
+        let mut copy = set.as_set().clone();
+        copy.add_int(self, elem)?;
+        let out = self.alloc_set(copy)?;
+        *set = Value::Unit;
+        Ok(out)
+    }
+
     pub fn set_remove(
         &self,
         types: &TypeTable,

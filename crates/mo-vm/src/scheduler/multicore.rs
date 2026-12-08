@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 use mo_bytecode::{BytecodeFile, Capability};
 use mo_def::HostOpId;
 use mo_def::limits::{
-    MO_LIMIT_PROCESS_EXIT_HISTORY, MO_LIMIT_PROCESS_IO_WORKERS, MO_LIMIT_PROCESS_MAILBOX_SIGNALS,
-    MO_LIMIT_PROCESS_MAX_CHILDREN, MO_LIMIT_PROCESS_MAX_LINKS, MO_LIMIT_PROCESS_MAX_MAILBOX,
-    MO_LIMIT_PROCESS_MAX_MAILBOXES, MO_LIMIT_PROCESS_MAX_MONITORS, MO_LIMIT_PROCESS_MAX_MSG_BYTES,
-    MO_LIMIT_PROCESS_REDUCTIONS, MO_LIMIT_SCHEDULER_SPAWN_QUEUE,
+    MO_DEFAULT_STACK_SIZE, MO_LIMIT_PROCESS_EXIT_HISTORY, MO_LIMIT_PROCESS_IO_WORKERS,
+    MO_LIMIT_PROCESS_MAILBOX_SIGNALS, MO_LIMIT_PROCESS_MAX_CHILDREN, MO_LIMIT_PROCESS_MAX_LINKS,
+    MO_LIMIT_PROCESS_MAX_MAILBOX, MO_LIMIT_PROCESS_MAX_MAILBOXES, MO_LIMIT_PROCESS_MAX_MONITORS,
+    MO_LIMIT_PROCESS_MAX_MSG_BYTES, MO_LIMIT_PROCESS_REDUCTIONS, MO_LIMIT_SCHEDULER_SPAWN_QUEUE,
 };
 use mo_heap::saved::{SavedError, encode_message, encode_process_message};
 use mo_heap::{Heap, HeapError, HeapObj, MailboxHandle, ProcessPid, Value};
@@ -670,6 +670,7 @@ impl CoordState {
 }
 
 struct Hub {
+    engine: crate::Engine,
     scheduler_id: u64,
     worker_count: usize,
     root_limits: Limits,
@@ -879,12 +880,12 @@ struct LocalProc<'a> {
     state: LocalProcState,
 }
 
-struct WorkerRuntime<'a, 'k, 'f> {
+struct WorkerRuntime<'a, 'h, 'k, 'f> {
     worker_id: usize,
     hub: Arc<Hub>,
     code_server: CodeServer<'a>,
     upgrade_rx: Option<CodeUpgradeReceiver>,
-    host: &'a mut HostContext,
+    host: &'h mut HostContext,
     keep_running: Option<&'k mut (dyn FnMut() -> bool + 'f)>,
     procs: HashMap<u64, LocalProc<'a>>,
     active_main_pid: u64,
@@ -896,7 +897,7 @@ struct WorkerRuntime<'a, 'k, 'f> {
     idle_marked: bool,
 }
 
-impl<'a> WorkerRuntime<'a, '_, '_> {
+impl WorkerRuntime<'_, '_, '_, '_> {
     fn image_for_gen(&self, gen_id: u64) -> &Image {
         self.code_server
             .get(gen_id)
@@ -917,10 +918,10 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                 .unwrap_or_else(PoisonError::into_inner);
             (Arc::clone(&st.current_gen), st.old_gen.clone())
         };
+        if old_shared.is_none() && self.code_server.has_old() {
+            self.code_server.reclaim_old();
+        }
         if self.code_server.current_id() == cur_shared.id {
-            if old_shared.is_none() && self.code_server.has_old() {
-                self.code_server.reclaim_old();
-            }
             return;
         }
         let Ok(cur_img) = Image::init_worker(
@@ -1785,7 +1786,7 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                     }
                 }
                 UpgradeCommand::Activate {
-                    wire,
+                    code,
                     main_fn,
                     actors_by_name,
                     external_actors,
@@ -1805,20 +1806,10 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                         ));
                         continue;
                     }
-                    let file = match mo_bytecode::load(&wire) {
-                        Ok(f) => f,
-                        Err(e) => {
-                            let _ = reply.send(Err(format!("invalid upgrade bytecode: {e}")));
-                            continue;
-                        }
-                    };
-                    let image = match Image::init(file, self.hub.root_limits) {
-                        Ok(img) => img,
-                        Err(e) => {
-                            let _ = reply.send(Err(format!(
-                                "failed to initialize upgrade image: {}",
-                                e.1.reason
-                            )));
+                    let image = match code.init(self.hub.root_limits, self.hub.engine) {
+                        Ok(image) => image,
+                        Err(error) => {
+                            let _ = reply.send(Err(error));
                             continue;
                         }
                     };
@@ -1831,9 +1822,11 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                         external_actors,
                     );
                     let shared = SharedCodeGen::from_generation(&new_gen);
+                    self.code_server.reclaim_old();
                     self.code_server.promote(new_gen);
 
                     let mut wakes = Vec::new();
+                    let mut reclaim_self = false;
                     {
                         let mut st = self
                             .hub
@@ -1864,10 +1857,14 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
                         }
                         if st.old_process_count == 0 {
                             st.old_gen = None;
-                            for wid in 0..self.hub.worker_count {
+                            reclaim_self = true;
+                            for wid in 1..self.hub.worker_count {
                                 wakes.push((wid, WorkerEvent::ReclaimOld));
                             }
                         }
+                    }
+                    if reclaim_self {
+                        self.code_server.reclaim_old();
                     }
                     self.deliver_split_wakes(wakes);
                     let spawn_res = self.spawn_upgraded_main().map(|()| new_gen_id);
@@ -2049,6 +2046,8 @@ impl<'a> WorkerRuntime<'a, '_, '_> {
         let (step_outcome, executed) = {
             let img = self.code_server.image_for(proc.generation);
             let mut ctx = ExecCtx {
+                #[cfg(feature = "jit")]
+                native: img.native_for(self.hub.engine),
                 file: &img.file,
                 decoded: &img.decoded,
                 constants: &img.constants,
@@ -5160,6 +5159,7 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
     }
 
     let hub = Arc::new(Hub {
+        engine: sched.engine,
         scheduler_id: sched.scheduler_id,
         worker_count,
         root_limits: sched.root_limits,
@@ -5204,6 +5204,7 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
         let limits = sched.root_limits;
         match thread::Builder::new()
             .name(format!("mo-sched-{wid}"))
+            .stack_size(MO_DEFAULT_STACK_SIZE as usize / 2)
             .spawn(move || {
                 let Ok(cur_img) =
                     Image::init_worker(Arc::clone(&cur_s.file), Arc::clone(&cur_s.decoded), limits)
@@ -5216,6 +5217,7 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
                     return;
                 };
                 let cur_gen = CodeGeneration::from_shared(&cur_s, cur_img);
+                drop(cur_s);
                 let old_gen = old_s.and_then(|os| {
                     Image::init_worker(Arc::clone(&os.file), Arc::clone(&os.decoded), limits)
                         .ok()
@@ -5260,10 +5262,12 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
         }
     }
 
+    drop(shared_cur);
+    drop(shared_old);
     let mut root_rt = WorkerRuntime {
         worker_id: 0,
         hub: Arc::clone(&hub),
-        code_server: sched.code_server.clone_shallow(),
+        code_server: std::mem::take(&mut sched.code_server),
         upgrade_rx,
         host: sched.host,
         keep_running: sched.keep_running.take(),
@@ -5365,6 +5369,7 @@ pub(super) fn run_from_single_core<'a, 'k, 'f>(
         std::mem::take(&mut st.bound_caps)
     };
     sched.bound_caps = bound_caps;
+    sched.code_server = root_rt.code_server;
     sched.keep_running = root_rt.keep_running.take();
     sched.total_steps = hub.total_steps.load(Ordering::Acquire);
     sched.live_children = 0;

@@ -9,7 +9,7 @@ use mo_def::limits::{
     MO_LIMIT_SCHEDULER_WORKERS_MAX, MO_LIMIT_STATECHART_MAX_DEPTH, MO_LIMIT_STATECHART_MAX_STATES,
     MO_LIMIT_TEST_JOBS,
 };
-use mo_vm::Limits;
+use mo_vm::{Engine, Limits};
 use thiserror::Error;
 
 use crate::fs_util::{bytes_to_path, os_str_to_bytes};
@@ -228,6 +228,7 @@ pub struct Cli {
     pub black_box: bool,
     pub changed: bool,
     pub schedulers: Option<u32>,
+    pub engine: Engine,
 }
 
 impl Default for Cli {
@@ -332,6 +333,7 @@ impl Default for Cli {
             black_box: false,
             changed: false,
             schedulers: None,
+            engine: Engine::default_production(),
         }
     }
 }
@@ -677,6 +679,7 @@ enum FlagId {
     BlackBox,
     Changed,
     Schedulers,
+    Engine,
 }
 
 impl FlagId {
@@ -1268,6 +1271,15 @@ const FLAGS_TABLE: &[FlagSpec] = &[
         commands: cmd_mask(&[Command::Test]),
     },
     FlagSpec {
+        id: FlagId::Engine,
+        name: b"--engine",
+        prefix: false,
+        repeated: false,
+        value: FlagValue::Text,
+        maximum: 0,
+        commands: cmd_mask(&[Command::Run, Command::Serve, Command::Build, Command::Bench]),
+    },
+    FlagSpec {
         id: FlagId::Schedulers,
         name: b"--schedulers",
         prefix: false,
@@ -1696,6 +1708,12 @@ fn set_flag(
         FlagId::SimCodeSwaps => out.sim_code_swaps = true,
         FlagId::ForcePurge => out.force_purge = true,
         FlagId::Jobs => out.jobs = n as u32,
+        FlagId::Engine => {
+            let raw = std::str::from_utf8(op_slice).unwrap_or_default();
+            out.engine = raw.parse().map_err(|error: mo_vm::EngineError| {
+                refuse(&error.to_string(), Some(arg), operand)
+            })?;
+        }
         FlagId::Schedulers => out.schedulers = Some(n as u32),
         FlagId::Record => out.record = op_bytes(),
         FlagId::ToTest => out.to_test = true,
@@ -2734,6 +2752,7 @@ fn flag_help_meta(id: FlagId) -> (&'static str, &'static str) {
             "",
             "scope --mutants to functions modified in git diff (default HEAD)",
         ),
+        FlagId::Engine => ("vm|jit", "bytecode execution engine"),
         FlagId::Schedulers => (
             "N",
             "number of OS scheduler worker threads (default: available cores)",

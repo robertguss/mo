@@ -1,6 +1,6 @@
 # Mo Architecture
 
-This document describes the pure-Rust `mo` toolchain: its compiler pipeline, 17-crate workspace boundaries, shared contracts, Perceus memory model, bytecode verifier, virtual machine, service/API runtime, and testing strategy.
+This document describes the pure-Rust `mo` toolchain: its compiler pipeline, 18-crate workspace boundaries, shared contracts, Perceus memory model, bytecode verifier, virtual machine, optional Cranelift JIT backend, service/API runtime, and testing strategy.
 
 The [Mo Language Reference](../reference/README.md) defines correct language behavior and wins wherever any two documents disagree. The bytecode format and load-time verification rules live in [`bytecode.md`](bytecode.md), the capability and sandbox threat model in [`sandbox-properties.md`](sandbox-properties.md), the core library map in [`library.md`](library.md), and the formal Core specification in [`formal/README.md`](../../formal/README.md).
 
@@ -45,7 +45,7 @@ Two additional definition files in `crates/mo-def/defs/` pin shared constants: `
 
 ## 2. Crate layout and dependency boundaries
 
-Mo is organized as a **17-crate Cargo workspace** (Rust edition 2024). Every crate and binary enforces `#![forbid(unsafe_code)]`, `[lints] workspace = true` (denying `unwrap_used`, `todo`, `unimplemented`, `dbg_macro`, `await_holding_lock`, and warnings), **zero OpenSSL** (`libssl`/`libcrypto`), and **zero system `libsqlite3`** dynamic linkage.
+Mo is organized as a **18-crate Cargo workspace** (Rust edition 2024). The 17 non-JIT crates enforce `#![forbid(unsafe_code)]` and `[lints] workspace = true`. The optional `mo-jit` crate confines native invocation and executable memory reclamation to `trampoline.rs`. The binary dynamically links **zero OpenSSL** (`libssl`/`libcrypto`) and **zero system `libsqlite3`**.
 
 ```text
 crates/
@@ -60,6 +60,7 @@ crates/
   mo-heap/      Perceus reference-counted heap, Value/Cell representation, HeapBudget, insertion-ordered collections, Decimal/BigInt/Float, saved-state codec
   mo-prim/      Pure primitives: checked/wrapping/saturating math, text/bytes, Unicode 16.0, pure-Rust Crypto (sha2/hmac/aes-gcm/scrypt/subtle)
   mo-host/      Capability traits + real & fake implementations (Args, Env, Console, Files, Clock, Random, SecureRandom, Network/rustls, Sqlite/bundled rusqlite, Command/Landlock)
+  mo-jit/       Optional Cranelift load-time backend for verified bytecode on x86-64 and AArch64
   mo-vm/        Bytecode interpreter, image initialization, call frames, defect reporting, deterministic Simulation/Actor runtime
   mo-test/      mo test engine: property input generation, shrinking, fake synthesis, recovery/promise simulation, --mutants (--changed), --strength, --receipt, --black-box, mo statechart BFS explorer
   mo-service/   Durable MCP service loop, SQLite snapshot/log store, operator views, immutable export/fetch, live upgrades, hybrid durable-actor + main hosting
@@ -145,6 +146,10 @@ Every bytecode image (`MOBC` v0.5, specified in [`bytecode.md`](bytecode.md)) is
 - **Per-module capability-mask enforcement:** every non-spec function's parameter, result, capture, and register types plus every `HOST`/`SIM` instruction must stay within its owning module's `capability_mask`
 
 The VM (`mo-vm`) interprets verified bytecode in a per-process frame stack with bounded `--max-stack` (default 8 MiB), `--max-depth` (default 10,000), `--max-heap`, and optional instruction budgets (`--max-work` / service handler budgets). On a defect (overflow, division by zero, `stop`, limit exceeded), `mo-vm` re-runs the verifier's readability analysis to print only live, readable locals in the defect report and frees the process heap whole.
+
+The optional `jit` feature lowers statically reachable functions from verified bytecode to Cranelift SSA. An uncompiled function can run in the VM for the rest of the current scheduler slice. Native scalar code synchronizes with the VM frame at call, suspension, and budget boundaries. Heap values keep their VM representation and use the same reference-counting and capability handlers. Each code generation owns its JIT image and shares it with scheduler workers. Compilation is bounded by `MO_LIMIT_JIT_FUNCTIONS` (16,384) and `MO_LIMIT_JIT_CODE_BYTES` (64 MiB); an image that exceeds either limit uses the VM.
+
+Use `cargo check -p mo-cli --no-default-features` for a VM-only build. JIT-enabled builds on x86-64 and AArch64 default to `jit` (with `--engine vm` always available); other targets and VM-only builds default to `vm`. The VM remains the canonical oracle for recording, replay, rewind, statecharts, simulation, and coverage.
 
 ---
 

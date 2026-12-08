@@ -246,6 +246,13 @@ try:
   bl.close()
 except OSError as e:
   print('BIND_BLOCKED', e.errno)
+try:
+  ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+  ls.listen(1)
+  print('LISTEN_OPEN')
+  ls.close()
+except OSError as e:
+  print('LISTEN_BLOCKED', e.errno)
 "#
         );
         let mo_src = format!(
@@ -304,6 +311,10 @@ end
         assert!(
             stdout.contains("BIND_BLOCKED 13"),
             "expected bind to fail with EACCES(13) when port-narrowed, got:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("LISTEN_BLOCKED 1"),
+            "expected listen to fail with EPERM(1) when port-narrowed, got:\n{stdout}"
         );
 
         let _ = fs::remove_dir_all(&dir);

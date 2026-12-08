@@ -215,7 +215,7 @@ fn compile_bench_file(
             return Err(1);
         }
     };
-    let image = match Image::init(bc, cli.limits) {
+    let mut image = match Image::init(bc, cli.limits) {
         Ok(img) => img,
         Err(boxed) => {
             emit_bench_error(
@@ -228,6 +228,10 @@ fn compile_bench_file(
             return Err(1);
         }
     };
+    if let Err(error) = image.set_engine(cli.engine) {
+        emit_bench_error(cli, version_written, output, errors, &error.to_string());
+        return Err(1);
+    }
     Ok(CompiledBenchFile {
         image,
         entry_module,

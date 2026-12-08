@@ -480,12 +480,65 @@ impl MoSet {
         self.inner.slots_for_hash(hash)
     }
 
+    #[inline]
     pub fn contains(&self, types: &TypeTable, hash_key: [u64; 2], elem: &Value) -> bool {
         self.inner.contains_key(types, hash_key, elem)
     }
 
+    #[inline]
+    pub fn contains_int(&self, hash_key: [u64; 2], needle: i64) -> bool {
+        if self.inner.is_empty() {
+            return false;
+        }
+        let hash = mix(hash_key, u64::from(self.elem_type), needle as u64);
+        match self.inner.index.get_hit(hash) {
+            HamtHit::Empty => false,
+            HamtHit::One(slot) => {
+                matches!(self.inner.entry_at(slot), Some((Value::Int(stored), _)) if *stored == needle)
+            }
+            HamtHit::Many(slots) => slots.iter().any(|&slot| {
+                matches!(self.inner.entry_at(slot), Some((Value::Int(stored), _)) if *stored == needle)
+            }),
+        }
+    }
+
     pub fn add(&mut self, types: &TypeTable, heap: &Heap, elem: Value) -> Result<(), HeapError> {
         self.inner.set(types, heap, elem, Value::Unit)
+    }
+
+    #[inline]
+    pub fn add_int(&mut self, heap: &Heap, needle: i64) -> Result<(), HeapError> {
+        let hash = mix(heap.hash_key(), u64::from(self.elem_type), needle as u64);
+        let entries = &mut self.inner.entries;
+        let slot = entries.len();
+        let active = self.inner.active;
+        let budget = &heap.budget;
+        let inserted = self.inner.index.insert_if_absent(
+            budget,
+            hash,
+            slot,
+            entries,
+            |entries, existing| {
+                matches!(
+                    entries.get(existing),
+                    Some(Some((_, Value::Int(stored), _))) if *stored == needle
+                )
+            },
+            |entries| {
+                if active as u64 == MO_LIMIT_COLLECTION_SIZE {
+                    return Err(HeapError::OutOfMemory);
+                }
+                entries.push(
+                    budget,
+                    End::Back,
+                    Some((hash, Value::Int(needle), Value::Unit)),
+                )
+            },
+        )?;
+        if inserted {
+            self.inner.active += 1;
+        }
+        Ok(())
     }
 
     pub fn remove(
@@ -579,6 +632,53 @@ mod tests {
             collisions.find_entry(&types, heap.hash_key(), 1, &Value::Int(99)),
             None
         );
+        Ok(())
+    }
+
+    #[test]
+    fn shared_set_add_int_duplicate_allocates_zero_hamt_bytes() -> Result<(), HeapError> {
+        let types = TypeTable::finish(
+            vec![TypeDef {
+                kind: TypeKind::Int,
+                parameters: Vec::new(),
+                result: NO_INDEX,
+                function: NO_INDEX,
+                capability: None,
+                name_idx: None,
+                name: None,
+                fields: Vec::new(),
+                cases: Vec::new(),
+                is_reference: false,
+                has_fields: false,
+            }],
+            Vec::new(),
+        )
+        .unwrap();
+        let heap = Heap::new_with_hash_key(1024 * 1024, [1, 2]);
+        let mut base = MoSet::new(0);
+        for n in 0..256 {
+            base.add(&types, &heap, Value::Int(n))?;
+        }
+        let kept = base.clone();
+        let used_before = heap.budget.shared.used();
+        for n in 0..256 {
+            base.add_int(&heap, n)?;
+        }
+        assert_eq!(heap.budget.shared.used(), used_before);
+        assert_eq!(base.len(), 256);
+        assert_eq!(kept.len(), 256);
+
+        let tight = Heap::new_with_hash_key(used_before, [1, 2]);
+        let mut s = MoSet::new(0);
+        for n in 0..256 {
+            s.add(&types, &tight, Value::Int(n))?;
+        }
+        let alias = s.clone();
+        for n in 0..256 {
+            s.add_int(&tight, n)?;
+        }
+        assert_eq!(alias.len(), 256);
+        assert_eq!(s.len(), 256);
         Ok(())
     }
 }

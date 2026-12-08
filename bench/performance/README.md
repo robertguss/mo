@@ -40,6 +40,44 @@ All 370 invocations passed output validation, including 37 warmups and 333 recor
 | map-updates.mo | 152.385 [150.629, 160.854] | 150.282 |
 | text-processing.mo | 59.166 [58.245, 62.303] | 57.975 |
 
+
+## Load-time JIT gate
+
+Build both release drivers with the JIT feature, then run the parity and performance checks.
+
+```sh
+cargo build --release -p mo-cli -p mo-fe --features mo-fe/jit
+python3 ci/check_jit_differential.py target/release/mo-fe --count 1000
+python3 bench/performance/check_jit.py --mo target/release/mo
+```
+
+The performance check runs `mo bench --engine vm --trials 11` and
+`mo bench --engine jit --trials 11` on `compute-jit.mo`. It compares output and
+instruction counts, then requires at least 2× median speedup with disjoint trial
+ranges. It also alternates engines on the four emitted bytecode workloads and
+requires equal or faster JIT medians. Cold start has an additional disjoint-range
+comparison with CPython.
+
+On the x86-64 Linux validation host, all 1,000 generated Core seeds, 1 Core fixture,
+and 187 runnable source goldens matched with 0 divergences. All 8 benchmarks in the
+11-trial performance gate passed with non-overlapping ranges on every compute benchmark:
+
+| Workload | VM median `[min, max]` | JIT median `[min, max]` | VM / JIT |
+| --- | ---: | ---: | ---: |
+| Recursive Fibonacci | 55.028 ms `[54.081, 71.382]` | 2.002 ms `[1.964, 2.074]` | 27.49× |
+| Float kernel | 114.162 ms `[111.988, 122.950]` | 2.045 ms `[2.034, 2.145]` | 55.83× |
+| Prime sieve | 18.364 ms `[18.182, 19.428]` | 7.699 ms `[7.676, 7.764]` | 2.39× |
+| State machine | 57.193 ms `[56.612, 69.348]` | 19.595 ms `[19.250, 20.079]` | 2.92× |
+| List building | 28.475 ms | 18.069 ms | 1.58× |
+| Map updates | 22.350 ms | 19.092 ms | 1.17× |
+| Text processing | 17.363 ms | 17.083 ms | 1.02× |
+| Cold start | 6.789 ms | 6.352 ms | 1.07× |
+
+CPython's cold-start median was 9.819 ms (non-overlapping above JIT's max). The
+production default is now `jit` on JIT-enabled `x86_64` and `aarch64` builds, with
+`--engine vm` available everywhere and recording, replay, rewind, statecharts,
+simulation, and coverage remaining on the canonical VM oracle.
+
 ## Cross-language baselines
 
 [compare_baselines.py](compare_baselines.py) runs equivalent workloads across `mo run` (from source `.mo` and precompiled `.bc`), Python 3, and optimized Rust (`rustc -O`). Seven recorded runs per entry after one warmup on `rustc 1.97.1` and Python `3.15.2`:

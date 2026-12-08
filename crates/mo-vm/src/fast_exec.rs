@@ -10,7 +10,13 @@ use crate::{ControlledOutcome, ExecCtx, Frame, RegState};
 
 impl ExecCtx<'_, '_, '_> {
     #[inline]
-    fn sync_fast_state(&mut self, start_steps: u64, steps: u64, pc: u32, top_end: usize) {
+    pub(crate) fn sync_fast_state(
+        &mut self,
+        start_steps: u64,
+        steps: u64,
+        pc: u32,
+        top_end: usize,
+    ) {
         let done = steps - start_steps;
         self.steps_done = steps;
         if let Some(w) = &mut self.work_remaining {
@@ -25,7 +31,7 @@ impl ExecCtx<'_, '_, '_> {
     }
 
     #[inline]
-    fn fast_slice_budget(&self) -> u64 {
+    pub(crate) fn fast_slice_budget(&self) -> u64 {
         match (self.work_remaining, self.reductions_left) {
             (Some(w), Some(r)) => w.min(r),
             (Some(w), None) => w,
@@ -508,6 +514,38 @@ impl ExecCtx<'_, '_, '_> {
             self.limits.stack_size,
             None,
         )
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn jit_fast_primitive(&mut self, pc: u32) -> Option<Option<StepOutcome>> {
+        let frame = self.cur_frame();
+        let base = frame.base;
+        let end = base + frame.reg_count;
+        let program = self.decoded.get(self.file, frame.function as usize);
+        let ip = program.by_pc[pc as usize] as usize;
+        let steps = self.steps_done;
+        let result = match program.fast[ip] {
+            FastOp::PrimListAppend {
+                dst,
+                list,
+                elem,
+                elem_ref,
+            } => self.exec_fast_list_append(base, dst, list, elem, elem_ref),
+            FastOp::PrimMapSet {
+                dst,
+                map,
+                key,
+                val,
+                key_ref,
+                val_ref,
+            } => self.exec_fast_map_set(base, dst, map, key, val, key_ref, val_ref),
+            _ => return None,
+        };
+        if result.is_err() {
+            return Some(Some(self.fast_stop_oom(steps, steps + 1, pc, end)));
+        }
+        self.sync_fast_state(steps, steps + 1, program.pcs[ip + 1], end);
+        Some(None)
     }
 
     pub(crate) fn run_loop_fast(&mut self) -> StepOutcome {

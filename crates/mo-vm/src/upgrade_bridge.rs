@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use crate::ActorBackend;
+use crate::{ActorBackend, Engine, Image, Limits};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrainOutcome {
@@ -17,12 +17,67 @@ pub(crate) enum UpgradeCommand {
         reply: SyncSender<Result<DrainOutcome, Vec<u64>>>,
     },
     Activate {
-        wire: Vec<u8>,
+        code: UpgradeInput,
         main_fn: u32,
         actors_by_name: HashMap<String, u32>,
         external_actors: HashMap<u32, Arc<dyn ActorBackend>>,
         reply: SyncSender<Result<u64, String>>,
     },
+}
+
+pub struct PreparedUpgrade {
+    file: mo_bytecode::BytecodeFile,
+    #[cfg(feature = "jit")]
+    native: crate::jit_runtime::NativeCode,
+}
+
+impl PreparedUpgrade {
+    pub fn compile(wire: &[u8], engine: Engine) -> Result<Self, String> {
+        if !engine.is_available() {
+            return Err(crate::EngineError::Unavailable.to_string());
+        }
+        let file = load(wire)?;
+        #[cfg(feature = "jit")]
+        let native = if engine == Engine::Jit {
+            let compiled = crate::jit_runtime::compile(&file).map_err(|error| error.to_string())?;
+            Arc::new(std::sync::OnceLock::from(Ok(compiled)))
+        } else {
+            Default::default()
+        };
+        Ok(Self {
+            file,
+            #[cfg(feature = "jit")]
+            native,
+        })
+    }
+}
+
+pub(crate) enum UpgradeInput {
+    Wire(Vec<u8>),
+    Prepared(Box<PreparedUpgrade>),
+}
+
+impl UpgradeInput {
+    pub(crate) fn init(self, limits: Limits, engine: Engine) -> Result<Image, String> {
+        let prepared = match self {
+            Self::Wire(wire) => PreparedUpgrade::compile(&wire, engine)?,
+            Self::Prepared(prepared) => *prepared,
+        };
+        let mut image = Image::init(prepared.file, limits)
+            .map_err(|error| format!("failed to initialize upgrade image: {}", error.1.reason))?;
+        #[cfg(feature = "jit")]
+        {
+            image.native = prepared.native;
+        }
+        image
+            .set_engine(engine)
+            .map_err(|error| error.to_string())?;
+        Ok(image)
+    }
+}
+
+fn load(wire: &[u8]) -> Result<mo_bytecode::BytecodeFile, String> {
+    mo_bytecode::load(wire).map_err(|error| format!("invalid upgrade bytecode: {error}"))
 }
 
 #[derive(Default)]
@@ -155,11 +210,41 @@ impl CodeUpgradeHandle {
         actors_by_name: HashMap<String, u32>,
         external_actors: HashMap<u32, Arc<dyn ActorBackend>>,
     ) -> Result<PendingActivateHandle, String> {
+        self.start_activation(
+            UpgradeInput::Wire(wire),
+            main_fn,
+            actors_by_name,
+            external_actors,
+        )
+    }
+
+    pub fn start_prepared(
+        &self,
+        code: PreparedUpgrade,
+        main_fn: u32,
+        actors_by_name: HashMap<String, u32>,
+        external_actors: HashMap<u32, Arc<dyn ActorBackend>>,
+    ) -> Result<PendingActivateHandle, String> {
+        self.start_activation(
+            UpgradeInput::Prepared(Box::new(code)),
+            main_fn,
+            actors_by_name,
+            external_actors,
+        )
+    }
+
+    fn start_activation(
+        &self,
+        code: UpgradeInput,
+        main_fn: u32,
+        actors_by_name: HashMap<String, u32>,
+        external_actors: HashMap<u32, Arc<dyn ActorBackend>>,
+    ) -> Result<PendingActivateHandle, String> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         if self
             .tx
             .send(UpgradeCommand::Activate {
-                wire,
+                code,
                 main_fn,
                 actors_by_name,
                 external_actors,

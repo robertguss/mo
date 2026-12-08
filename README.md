@@ -30,7 +30,7 @@ Mo stands on proven foundations from five lineages plus a formal core:
 | Influence | What Mo draws from it |
 | --- | --- |
 | **Elixir & the BEAM** | Share-nothing per-process heaps, instruction/memory budgets, supervision ("let it crash"), composable `actor`s, live introspection, and hot code upgrades. |
-| **Rust** | Algebraic data types (`struct`/`enum`), exhaustive `case` matching, explicit `Option`/`Result` with `try`, checked arithmetic, single-binary distribution, and a `#![forbid(unsafe_code)]` Rust toolchain. |
+| **Rust** | Algebraic data types (`struct`/`enum`), exhaustive `case` matching, explicit `Option`/`Result` with `try`, checked arithmetic, single-binary distribution, and a `#![forbid(unsafe_code)]` core Rust toolchain (with Cranelift JIT native entry isolated to a 45-line trampoline). |
 | **Koka & Perceus** | Pure value semantics compiled with whole-program borrow inference, precise reference counting, and opportunistic in-place memory reuse (`RESET`/`REUSE`/`SET_FIELD`). |
 | **Elm** | Helpful, single-cause diagnostics (`E####`) with exact source spans, zero warnings, structured `--json` output, and automatic fixes via `mo fix`. |
 | **Object-Capability Security** | Zero ambient authority (following Capsicum, WASI, and `cap-std`): explicit capabilities, monotonic narrowing, and kernel-enforced directory/process confinement (`openat2` `RESOLVE_BENEATH`, Linux Landlock + seccomp). |
@@ -153,7 +153,7 @@ end
 | **Built-in abilities & exact math** | Compiler-derived `Equal`, `Order`, `Hash`, `Text`, and `Json` (including `Json.schema[T]()` and strict decoding); 128-bit `Decimal`, checked 64-bit `Int`, `BigInt`, and `Date`. | Removes JSON/serialization boilerplate and prevents silent floating-point currency or integer-overflow bugs. |
 | **Web servers, Actors & Owned Kits** | Thin `HttpServer` transport + pure-Mo `Web.Router` (OpenAPI 3.1 + `/docs`, middleware, SSE, WebSockets, static mounts) and `Mcp` on isolated-heap Phase 2 `process`es, composable `actor`s, and offline owned kits (`mo kit add` from `kits/arvo-auth`, `kits/arvo-web`, `kits/worker-pool`, `kits/mcp-service`). | One standalone binary replaces an HTTP server, OpenAPI generator, job runner, and in-memory state store—zero Node or Redis in production, and full ownership of your app's auth/web source. |
 | **Durable services & live ops** | `durable actor Name ... end` with SQLite snapshot and log persistence, Unix-socket `--admin-socket` operator views, immutable `mo fetch`, offline `mo replay` & `mo query`, and typed live upgrades (`mo push`, `mo rehearse`). | Separates runtime self-healing from code deployment—agents diagnose failures offline and humans review diffs before live upgrades. |
-| **Pure safe Rust & verified bytecode** | 17-crate `#![forbid(unsafe_code)]` Cargo workspace, zero OpenSSL, zero system `libsqlite3`, verified `MOBC` v0.5 bytecode, embedded `lib/`, `kits/`, and docs, `mo build`, `mo emit`, and `mo install`. | Memory-safe runtime by construction, portable standalone binaries, and bytecode verified before execution. |
+| **Pure safe Rust & verified bytecode** | 18-crate Cargo workspace (17 `#![forbid(unsafe_code)]` crates plus optional `mo-jit` quarantining two `unsafe` blocks to `trampoline.rs`), zero OpenSSL, zero system `libsqlite3`, verified `MOBC` v0.5 bytecode, embedded `lib/`, `kits/`, and docs, `mo build`, `mo emit`, and `mo install`. | Memory-safe runtime by construction, portable standalone binaries, and bytecode verified before execution. |
 
 ---
 

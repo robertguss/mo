@@ -213,6 +213,7 @@ fn run_confined_subprocess(
 ) -> i32 {
     let mut cmd = OsCommand::new(exe);
     cmd.arg("run").arg("--sandbox").arg("--rlimit-child");
+    cmd.arg("--engine").arg(cli.engine.to_string());
     if cli.unconfined {
         cmd.arg("--unconfined");
     } else {
@@ -634,6 +635,9 @@ fn compile_and_run_sandboxed(
     }
 
     let mut process = Process::new(&image, cli.limits, host);
+    if let Err(error) = process.set_engine(cli.engine) {
+        return fail_sandbox(cli, output, errors, 70, &error.to_string());
+    }
     process.set_scheduler_workers(
         cli.schedulers
             .map_or_else(mo_vm::default_scheduler_workers, |n| n as usize),

@@ -15,8 +15,8 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 ## Current Position
 
 - **Active Phase:** Phase 6 — Performance, Hot Code Swap, Cranelift & Pressure Testing
-- **Active Milestone:** `6.3` Pure-Rust Cranelift Load-Time JIT/AOT Backend `[GATE]`
-- **Next Required Action:** Draft and approve the Governance Gate design memo for the pure-Rust Cranelift load-time JIT/AOT backend (ratified architecture in `docs/plans/phase-6-design-memo.md`).
+- **Active Milestone:** `6.4` Real-World Pressure Testing & `1.0` Evaluation `[GATE]`
+- **Next Required Action:** Draft and present the Milestone `6.4` design memo to Robert before starting real-world pressure testing across all three target domains.
 
 | Phase | Focus | Progress | Status |
 | --- | --- | --- | --- |
@@ -25,7 +25,7 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 | **Phase 3** | Thin `HttpServer` Brick & Pure-Mo Web / Arvo | 3 / 3 | Done |
 | **Phase 4** | Stdlib Audit, `*_raw` Elimination & Zero-Trust Supply Chain | 2 / 2 | Done |
 | **Phase 5** | Deterministic Verification Suite (`pstack` in Mo) | 4 / 4 | Done |
-| **Phase 6** | Performance, Hot Code Swap, Cranelift & Pressure Testing | 2 / 4 | In Progress |
+| **Phase 6** | Performance, Hot Code Swap, Cranelift & Pressure Testing | 3 / 4 | In Progress |
 
 ---
 
@@ -209,12 +209,9 @@ Make Mo fast, live-upgradable across processes, and battle-tested before any `1.
   - **Build:** Two-version `CodeServer` (`current` + `old`) across single-core and multi-core schedulers, capability-safe `Process.swap` / `Process.code_upgraded?` / `Process.SwapError` / `Process.CodeSwap` / `Process.CodePurged`, cross-generation wire schemas (`mo-heap::saved`), zero-drop `HttpListenerPool` handoff, non-blocking `mo push` drain + `--force-purge` (`MO_LIMIT_UPGRADE_DRAIN_MS`), and VOPR `--sim-code-swaps` fault injection/shrinking.
   - **Exit Gate:** Single+multi-core `Process.swap` + all 4 `SwapError` tests, 1,000-seed VOPR `--sim-code-swaps` determinism + minimal shrink tests, and live `mo serve` + 3-push `HttpServer` + `Web.PubSub` + `durable actor` zero-drop soak & `--force-purge` tests pass alongside `drivers`, `static`, and `lean` gates.
 
-- [ ] **6.3 Pure-Rust Cranelift Load-Time JIT/AOT Backend `[GATE]`**
-  - **Build:** `BeamAsm`-style pure-Rust Cranelift lowering from verified `MOBC` bytecode while
-    keeping the bytecode VM as canonical oracle, preserving Perceus RC/reuse, work budgets,
-    deterministic scheduling, and rewind semantics.
-  - **Exit Gate:** 1,000-seed VM-vs-Cranelift differential suite passes with 0 divergences and
-    verified `mo bench` speedups.
+- [x] **6.3 Pure-Rust Cranelift Load-Time JIT Backend `[GATE]`**
+  - **Build:** `BeamAsm`-style pure-Rust Cranelift lowering from verified `MOBC` bytecode in isolated `crates/mo-jit` (quarantining `unsafe` to a 45-line `trampoline.rs` while all 17 other crates stay `#![forbid(unsafe_code)]`), keeping the bytecode VM as canonical oracle and preserving Perceus RC/reuse, exact instruction budgets, deterministic scheduling, two-version hot code swap, and rewind semantics.
+  - **Exit Gate:** 1,000-seed VM-vs-Cranelift differential suite passes with 0 divergences (`0/1000` Core seeds, `0/1` fixture, `0/187` runnable goldens), `bench/performance/check_jit.py` passes all 4 compute benchmarks (`>= 2×` non-overlapping: Fibonacci 27.49×, Float kernel 55.83×, Prime sieve 2.39×, State machine 2.92×) plus all 4 regression workloads (`list-building`, `map-updates`, `text-processing`, `cold-start < Python`), and `jit` is now the default production engine on `x86_64`/`aarch64`.
 
 - [ ] **6.4 Real-World Pressure Testing & `1.0` Evaluation `[GATE]`**
   - **Verify:** Build and run real applications across all three target domains (full-stack Arvo

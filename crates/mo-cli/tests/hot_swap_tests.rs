@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use mo_bytecode::{FunctionKind, load};
 use mo_host::HostContext;
 use mo_vm::{
-    ControlledOutcome, DrainOutcome, Image, Limits, Process, UpgradableMainConfig,
+    ControlledOutcome, DrainOutcome, Engine, Image, Limits, Process, UpgradableMainConfig,
     code_upgrade_channel,
 };
 use rustix::process::{Pid, Signal, kill_process};
@@ -210,7 +210,7 @@ fn wait_for_http_prefix(port: u16, path: &str, prefix: &str) -> TestResult<Strin
     Err(format!("timed out waiting for prefix {prefix:?} on {path}; last={last}").into())
 }
 
-fn run_vm_swap_positive_and_errors(scheduler_workers: usize) -> TestResult<()> {
+fn run_vm_swap_positive_and_errors(scheduler_workers: usize, engine: Engine) -> TestResult<()> {
     let dir = TempDir::new(&format!("vm-pos-{scheduler_workers}"))?;
     let work_dir = dir.path().join("work");
     fs::create_dir_all(&work_dir)?;
@@ -470,7 +470,10 @@ end
 
     let vm_thread = thread::spawn(move || -> Result<(), String> {
         let file = load(&v1_wire).map_err(|e| e.reason)?;
-        let image = Image::init(file, Limits::default()).map_err(|b| b.1.reason)?;
+        let mut image = Image::init(file, Limits::default()).map_err(|b| b.1.reason)?;
+        image
+            .set_engine(engine)
+            .map_err(|error| error.to_string())?;
         let mut host = HostContext::stdio_with_root(Vec::new(), Vec::new(), Some(&work_for_vm))?;
         let mut keep = move || keep_for_vm.load(Ordering::Acquire);
         let cfg = UpgradableMainConfig {
@@ -494,7 +497,7 @@ end
     );
 
     let gen_id = upgrade_handle
-        .activate(v2_wire, v2_main, HashMap::new(), HashMap::new())
+        .activate(v2_wire.clone(), v2_main, HashMap::new(), HashMap::new())
         .map_err(|e| format!("activate failed: {e}"))?;
     assert_eq!(gen_id, 2);
 
@@ -544,12 +547,25 @@ end
         "old generation must reclaim automatically once all old procs swap/exit"
     );
 
+    let gen3_id = upgrade_handle
+        .activate(v2_wire, v2_main, HashMap::new(), HashMap::new())
+        .map_err(|e| format!("back-to-back activate failed: {e}"))?;
+    assert_eq!(gen3_id, 3);
+    let drain_gen2 = upgrade_handle.drain_old(3000, true);
+    assert!(
+        matches!(
+            drain_gen2,
+            Ok(DrainOutcome::Drained | DrainOutcome::Purged { .. })
+        ),
+        "expected gen 2 drain or purge, got {drain_gen2:?}"
+    );
+
     keep_running.store(false, Ordering::Release);
     vm_thread.join().map_err(|_| "vm thread panicked")??;
     Ok(())
 }
 
-fn run_vm_force_purge(scheduler_workers: usize) -> TestResult<()> {
+fn run_vm_force_purge(scheduler_workers: usize, engine: Engine) -> TestResult<()> {
     let dir = TempDir::new(&format!("vm-purge-{scheduler_workers}"))?;
     let work_dir = dir.path().join("work");
     fs::create_dir_all(&work_dir)?;
@@ -651,7 +667,10 @@ end
 
     let vm_thread = thread::spawn(move || -> Result<(), String> {
         let file = load(&v1_wire).map_err(|e| e.reason)?;
-        let image = Image::init(file, Limits::default()).map_err(|b| b.1.reason)?;
+        let mut image = Image::init(file, Limits::default()).map_err(|b| b.1.reason)?;
+        image
+            .set_engine(engine)
+            .map_err(|error| error.to_string())?;
         let mut host = HostContext::stdio_with_root(Vec::new(), Vec::new(), Some(&work_for_vm))?;
         let mut keep = move || keep_for_vm.load(Ordering::Acquire);
         let cfg = UpgradableMainConfig {
@@ -713,8 +732,20 @@ end
 #[test]
 fn process_swap_single_and_multicore_paths_errors_and_force_purge() -> TestResult<()> {
     for workers in [1usize, 4usize] {
-        run_vm_swap_positive_and_errors(workers)?;
-        run_vm_force_purge(workers)?;
+        run_vm_swap_positive_and_errors(workers, Engine::Vm)?;
+        run_vm_force_purge(workers, Engine::Vm)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn jit_process_swap_and_force_purge_on_single_and_multiple_workers() -> TestResult<()> {
+    if !Engine::Jit.is_available() {
+        return Ok(());
+    }
+    for workers in [1, 4] {
+        run_vm_swap_positive_and_errors(workers, Engine::Jit)?;
+        run_vm_force_purge(workers, Engine::Jit)?;
     }
     Ok(())
 }
@@ -1094,7 +1125,7 @@ end
     )
 }
 
-fn run_live_three_push_soak(schedulers: Option<usize>) -> TestResult<()> {
+fn run_live_three_push_soak(schedulers: Option<usize>, engine: Engine) -> TestResult<()> {
     let tag = match schedulers {
         Some(n) => format!("soak-s{n}"),
         None => "soak-default".to_string(),
@@ -1135,6 +1166,7 @@ fn run_live_three_push_soak(schedulers: Option<usize>) -> TestResult<()> {
     if let Some(n) = schedulers {
         cmd.args(["--schedulers", &n.to_string()]);
     }
+    cmd.args(["--engine", &engine.to_string()]);
     let mut serve = ChildGuard::new(cmd.stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?);
 
     let port = wait_for_ready_port(&ready_file, &mut serve)?;
@@ -1253,8 +1285,16 @@ fn run_live_three_push_soak(schedulers: Option<usize>) -> TestResult<()> {
 
 #[test]
 fn live_mo_serve_three_sequential_pushes_zero_drop_http_and_pubsub() -> TestResult<()> {
-    run_live_three_push_soak(None)?;
-    run_live_three_push_soak(Some(1))?;
+    run_live_three_push_soak(None, Engine::Vm)?;
+    run_live_three_push_soak(Some(1), Engine::Vm)?;
+    Ok(())
+}
+
+#[test]
+fn live_mo_serve_jit_survives_three_generations_with_http_and_pubsub() -> TestResult<()> {
+    if Engine::Jit.is_available() {
+        run_live_three_push_soak(Some(4), Engine::Jit)?;
+    }
     Ok(())
 }
 

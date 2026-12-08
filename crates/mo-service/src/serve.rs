@@ -71,6 +71,7 @@ use crate::upgrade::{
 };
 
 pub struct ServeOptions<'a> {
+    pub engine: mo_vm::Engine,
     pub entry_file: Option<&'a [u8]>,
     pub actor: Option<&'a str>,
     pub data_dir: &'a Path,
@@ -90,6 +91,7 @@ pub struct ServeOptions<'a> {
 }
 
 pub struct DurableBundleInput<'a> {
+    pub engine: mo_vm::Engine,
     pub candidate: Option<(Vec<u8>, [u8; 32])>,
     pub initial_context: Option<&'a [u8]>,
     pub actor: Option<&'a str>,
@@ -106,6 +108,7 @@ pub struct DurableBundleInput<'a> {
 }
 
 pub struct OwnedDurableBundleSpec {
+    pub engine: mo_vm::Engine,
     pub candidate: Option<(Vec<u8>, [u8; 32])>,
     pub initial_context: Option<Vec<u8>>,
     pub actor: Option<String>,
@@ -125,6 +128,7 @@ impl OwnedDurableBundleSpec {
     #[must_use]
     pub fn as_input(&self) -> DurableBundleInput<'_> {
         DurableBundleInput {
+            engine: self.engine,
             candidate: self.candidate.clone(),
             initial_context: self.initial_context.as_deref(),
             actor: self.actor.as_deref(),
@@ -865,6 +869,10 @@ pub fn open_or_upgrade_durable_service(
         svc
     };
 
+    if let Err(error) = service_loop.image.set_engine(spec.engine) {
+        emit_diag(errors, ErrorCode::ToolServiceStart, &error.to_string());
+        return Err(1);
+    }
     if let Err(st) = service_loop.store_mut().record_pending_actor_owner() {
         emit_diag(
             errors,
@@ -965,6 +973,7 @@ pub fn run_serve_service(
     let mut net_handles: Option<(Listener, Option<AdminConfig>)> = None;
     let opened = match open_or_upgrade_durable_service(
         &DurableBundleInput {
+            engine: opts.engine,
             candidate: candidate_bundle,
             initial_context: None,
             actor: opts.actor,

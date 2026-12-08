@@ -22,7 +22,7 @@ pub struct PreparedSwap {
 impl ServiceLoop {
     pub fn prepare_swap(
         &self,
-        new_image: Image,
+        mut new_image: Image,
         new_service_idx: u32,
         new_encoded_state: Vec<u8>,
         now_mono_us: u64,
@@ -76,6 +76,9 @@ impl ServiceLoop {
             });
         }
 
+        new_image
+            .set_engine(self.image.engine())
+            .map_err(|_| ServiceStatus::Failed)?;
         Ok(PreparedSwap {
             image: new_image,
             service_idx: new_service_idx,
