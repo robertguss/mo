@@ -480,12 +480,65 @@ impl MoSet {
         self.inner.slots_for_hash(hash)
     }
 
+    #[inline]
     pub fn contains(&self, types: &TypeTable, hash_key: [u64; 2], elem: &Value) -> bool {
         self.inner.contains_key(types, hash_key, elem)
     }
 
+    #[inline]
+    pub fn contains_int(&self, hash_key: [u64; 2], needle: i64) -> bool {
+        if self.inner.is_empty() {
+            return false;
+        }
+        let hash = mix(hash_key, u64::from(self.elem_type), needle as u64);
+        match self.inner.index.get_hit(hash) {
+            HamtHit::Empty => false,
+            HamtHit::One(slot) => {
+                matches!(self.inner.entry_at(slot), Some((Value::Int(stored), _)) if *stored == needle)
+            }
+            HamtHit::Many(slots) => slots.iter().any(|&slot| {
+                matches!(self.inner.entry_at(slot), Some((Value::Int(stored), _)) if *stored == needle)
+            }),
+        }
+    }
+
     pub fn add(&mut self, types: &TypeTable, heap: &Heap, elem: Value) -> Result<(), HeapError> {
         self.inner.set(types, heap, elem, Value::Unit)
+    }
+
+    #[inline]
+    pub fn add_int(&mut self, heap: &Heap, needle: i64) -> Result<(), HeapError> {
+        let hash = mix(heap.hash_key(), u64::from(self.elem_type), needle as u64);
+        let entries = &mut self.inner.entries;
+        let slot = entries.len();
+        let active = self.inner.active;
+        let budget = &heap.budget;
+        let inserted = self.inner.index.insert_if_absent(
+            budget,
+            hash,
+            slot,
+            entries,
+            |entries, existing| {
+                matches!(
+                    entries.get(existing),
+                    Some(Some((_, Value::Int(stored), _))) if *stored == needle
+                )
+            },
+            |entries| {
+                if active as u64 == MO_LIMIT_COLLECTION_SIZE {
+                    return Err(HeapError::OutOfMemory);
+                }
+                entries.push(
+                    budget,
+                    End::Back,
+                    Some((hash, Value::Int(needle), Value::Unit)),
+                )
+            },
+        )?;
+        if inserted {
+            self.inner.active += 1;
+        }
+        Ok(())
     }
 
     pub fn remove(

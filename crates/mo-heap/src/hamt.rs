@@ -127,6 +127,28 @@ impl Hamt {
         }
     }
 
+    pub(crate) fn insert_if_absent<S>(
+        &mut self,
+        budget: &Rc<LocalBudget>,
+        hash: u64,
+        slot: usize,
+        state: &mut S,
+        matches_slot: impl Fn(&S, usize) -> bool,
+        commit: impl FnOnce(&mut S) -> Result<(), HeapError>,
+    ) -> Result<bool, HeapError> {
+        match &mut self.0 {
+            Some(root) => {
+                insert_if_absent_at(root, budget, hash, slot, 0, state, &matches_slot, commit)
+            }
+            None => {
+                let node = leaf(budget, hash, slot)?;
+                commit(state)?;
+                self.0 = Some(node);
+                Ok(true)
+            }
+        }
+    }
+
     pub(crate) fn remove(
         &mut self,
         budget: &Rc<LocalBudget>,
@@ -271,6 +293,102 @@ fn insert_at(
                     insert_at(&mut children[at], budget, hash, slot, depth + 1, commit)
                 }
             })
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive HAMT single-pass insert threads node, budget, hash, slot, depth, state, and callbacks"
+)]
+fn insert_if_absent_at<S>(
+    link: &mut Link,
+    budget: &Rc<LocalBudget>,
+    hash: u64,
+    slot: usize,
+    depth: u32,
+    state: &mut S,
+    matches_slot: &impl Fn(&S, usize) -> bool,
+    commit: impl FnOnce(&mut S) -> Result<(), HeapError>,
+) -> Result<bool, HeapError> {
+    match &link.data {
+        Data::Leaf {
+            hash: stored,
+            slot: existing,
+        } if *stored == hash => {
+            if matches_slot(state, *existing) {
+                return Ok(false);
+            }
+            edit_node(link, budget, size_of::<usize>(), |node| {
+                commit(state)?;
+                let Data::Leaf {
+                    hash: stored_hash,
+                    slot: first_slot,
+                } = node.data
+                else {
+                    unreachable!("leaf checked before edit")
+                };
+                node.data = Data::Bucket {
+                    hash: stored_hash,
+                    slots: vec![first_slot, slot],
+                };
+                Ok(true)
+            })
+        }
+        Data::Bucket {
+            hash: stored,
+            slots,
+        } if *stored == hash => {
+            if slots.iter().any(|&existing| matches_slot(state, existing)) {
+                return Ok(false);
+            }
+            edit_node(link, budget, size_of::<usize>(), |node| {
+                commit(state)?;
+                let Data::Bucket { slots, .. } = &mut node.data else {
+                    unreachable!("bucket checked before edit")
+                };
+                slots.push(slot);
+                Ok(true)
+            })
+        }
+        Data::Leaf { hash: stored, .. } | Data::Bucket { hash: stored, .. } => {
+            let new = leaf(budget, hash, slot)?;
+            let branched = fork(link, *stored, new, hash, depth, budget)?;
+            commit(state)?;
+            *link = branched;
+            Ok(true)
+        }
+        Data::Branch { bitmap, .. } => {
+            let bit = bit_at(hash, depth);
+            let at = index(*bitmap, bit);
+            if *bitmap & bit == 0 {
+                edit_node(link, budget, size_of::<Link>(), |node| {
+                    let Data::Branch { bitmap, children } = &mut node.data else {
+                        unreachable!("branch checked before edit")
+                    };
+                    let child = leaf(budget, hash, slot)?;
+                    commit(state)?;
+                    children.insert(at, child);
+                    *bitmap |= bit;
+                    Ok(true)
+                })
+            } else {
+                edit_node(link, budget, 0, |node| {
+                    let Data::Branch { children, .. } = &mut node.data else {
+                        unreachable!("branch checked before edit")
+                    };
+                    insert_if_absent_at(
+                        &mut children[at],
+                        budget,
+                        hash,
+                        slot,
+                        depth + 1,
+                        state,
+                        matches_slot,
+                        commit,
+                    )
+                })
+            }
         }
     }
 }

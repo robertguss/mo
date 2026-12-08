@@ -217,7 +217,7 @@ impl VmStack {
     }
 }
 
-pub(crate) fn frame_size_bytes(register_count: usize) -> usize {
+pub(crate) const fn frame_size_bytes(register_count: usize) -> usize {
     (FRAME_HEADER_BYTES + register_count * CELL_AND_STATE_BYTES + 7) & !7
 }
 

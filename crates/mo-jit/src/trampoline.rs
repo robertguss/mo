@@ -6,7 +6,7 @@ mod lower;
 mod number;
 mod safepoint;
 
-pub use abi::{JitExit, JitHelperTable, Trap};
+pub use abi::{JitExit, JitHelperTable, ScalarKind, Trap, UnwindKind, frame_size_bytes};
 pub use compiler::{CompiledJitImage, JitError, host_supports_jit};
 
 use cranelift_jit::JITModule;
