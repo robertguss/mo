@@ -105,6 +105,7 @@ pub struct ServiceMetrics {
 pub struct ToolCallResult {
     pub status: ServiceStatus,
     pub reply_encoded: Option<Vec<u8>>,
+    pub reply_is_error: bool,
     pub updated: bool,
     pub sequence: u64,
     pub error_message: Option<String>,
@@ -546,6 +547,7 @@ impl ServiceLoop {
             return ToolCallResult {
                 status: ServiceStatus::Stopped,
                 reply_encoded: None,
+                reply_is_error: false,
                 updated: false,
                 sequence: self.sequence,
                 error_message: self.supervisor.last_reason.clone(),
@@ -560,6 +562,7 @@ impl ServiceLoop {
             return ToolCallResult {
                 status: ServiceStatus::Invalid,
                 reply_encoded: None,
+                reply_is_error: false,
                 updated: false,
                 sequence: self.sequence,
                 error_message: Some("unknown service tool".to_string()),
@@ -572,6 +575,7 @@ impl ServiceLoop {
             return ToolCallResult {
                 status: ServiceStatus::Invalid,
                 reply_encoded: None,
+                reply_is_error: false,
                 updated: false,
                 sequence: self.sequence,
                 error_message: Some("wrong tool argument count".to_string()),
@@ -600,6 +604,7 @@ impl ServiceLoop {
                 return ToolCallResult {
                     status: ServiceStatus::Memory,
                     reply_encoded: None,
+                    reply_is_error: false,
                     updated: false,
                     sequence: self.sequence,
                     error_message: Some("failed to decode service state".to_string()),
@@ -620,6 +625,7 @@ impl ServiceLoop {
                     return ToolCallResult {
                         status: ServiceStatus::Invalid,
                         reply_encoded: None,
+                        reply_is_error: false,
                         updated: false,
                         sequence: self.sequence,
                         error_message: Some("invalid tool argument encoding".to_string()),
@@ -653,21 +659,63 @@ impl ServiceLoop {
                         .is_some_and(|n| n.starts_with("Result("));
                 let is_app_error = is_result && result_val.as_tag() == 1;
 
-                let next_state_opt = if read_only || is_app_error {
-                    None
+                let (next_state_opt, enc_ty, enc_val, reply_is_error) = if read_only {
+                    (None, reply_ty, result_val.clone(), false)
+                } else if is_app_error {
+                    let err_ty_opt = rdef
+                        .cases
+                        .get(1)
+                        .and_then(|c| c.fields.first())
+                        .map(|f| f.ty);
+                    let err_val_opt =
+                        extract_choice_field(&self.image.file().types, reply_ty, &result_val, 0);
+                    let (Some(err_ty), Some(err_val)) = (err_ty_opt, err_val_opt) else {
+                        let defect = Defect {
+                            reason: "mutating tool error result was malformed".to_string(),
+                            limit_name: None,
+                            limit: 0,
+                            detail: None,
+                            frames: Vec::new(),
+                            variables: Vec::new(),
+                            variables_unavailable: false,
+                        };
+                        return self.handle_failure(
+                            false,
+                            tool_idx,
+                            &tool_name,
+                            read_only,
+                            args_encoded,
+                            arrival_wall_us,
+                            now_mono_us,
+                            0,
+                            &defect,
+                            work,
+                        );
+                    };
+                    (None, err_ty, err_val, true)
                 } else {
+                    let pair_ty = if is_result {
+                        rdef.cases
+                            .first()
+                            .and_then(|c| c.fields.first())
+                            .map(|f| f.ty)
+                    } else {
+                        Some(reply_ty)
+                    };
                     let pair_val = if is_result {
                         extract_choice_field(&self.image.file().types, reply_ty, &result_val, 0)
                     } else {
                         Some(result_val.clone())
                     };
+                    let pub_reply_ty = pair_ty
+                        .and_then(|pt| self.image.file().types.get(pt).parameters.get(1).copied());
                     let extracted = pair_val.and_then(|pv| match pv.as_heap_ref().obj() {
                         mo_heap::HeapObj::Tuple { fields, .. } if fields.len() == 2 => {
-                            Some(fields[0].clone())
+                            Some((fields[0].clone(), fields[1].clone()))
                         }
                         _ => None,
                     });
-                    let Some(ns) = extracted else {
+                    let (Some(pub_ty), Some((ns, pub_val))) = (pub_reply_ty, extracted) else {
                         let defect = Defect {
                             reason: "mutating tool did not return a (State, Reply) pair"
                                 .to_string(),
@@ -691,17 +739,11 @@ impl ServiceLoop {
                             work,
                         );
                     };
-                    Some(ns)
+                    (Some(ns), pub_ty, pub_val, false)
                 };
 
                 let mut reply_enc = Vec::new();
-                if encode_value(
-                    &self.image.file().types,
-                    reply_ty,
-                    &result_val,
-                    &mut reply_enc,
-                )
-                .is_err()
+                if encode_value(&self.image.file().types, enc_ty, &enc_val, &mut reply_enc).is_err()
                 {
                     let defect = Defect {
                         reason: "reply value could not be saved".to_string(),
@@ -806,6 +848,7 @@ impl ServiceLoop {
                         return ToolCallResult {
                             status: store_to_service(st),
                             reply_encoded: None,
+                            reply_is_error: false,
                             updated: false,
                             sequence: self.sequence,
                             error_message: st.text().map(str::to_string),
@@ -827,6 +870,7 @@ impl ServiceLoop {
                             return ToolCallResult {
                                 status: ServiceStatus::Memory,
                                 reply_encoded: None,
+                                reply_is_error: false,
                                 updated: true,
                                 sequence: next_seq,
                                 error_message: Some("out of memory updating state".to_string()),
@@ -857,6 +901,7 @@ impl ServiceLoop {
                             return ToolCallResult {
                                 status: store_to_service(st),
                                 reply_encoded: None,
+                                reply_is_error: false,
                                 updated: true,
                                 sequence: self.sequence,
                                 error_message: st.text().map(str::to_string),
@@ -888,6 +933,7 @@ impl ServiceLoop {
                 ToolCallResult {
                     status: ServiceStatus::Ok,
                     reply_encoded: Some(reply_enc),
+                    reply_is_error,
                     updated,
                     sequence: self.sequence,
                     error_message: None,
@@ -1166,6 +1212,7 @@ impl ServiceLoop {
                     return ToolCallResult {
                         status: ServiceStatus::StoreIo,
                         reply_encoded: None,
+                        reply_is_error: false,
                         updated: false,
                         sequence: self.sequence,
                         error_message: self.supervisor.last_reason.clone(),
@@ -1273,6 +1320,7 @@ impl ServiceLoop {
         ToolCallResult {
             status: ServiceStatus::Failed,
             reply_encoded: None,
+            reply_is_error: false,
             updated: false,
             sequence: self.sequence,
             error_message: Some(status_reason.to_string()),

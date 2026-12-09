@@ -770,3 +770,346 @@ fn compare_values(
 
     Some(Ordering::Equal)
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+
+    use mo_bytecode::types::TypeTable;
+    use mo_bytecode::{
+        BigIntSign, Capability, LayoutDef, LayoutKind, NO_INDEX, TypeCase, TypeDef, TypeField,
+        TypeKind,
+    };
+
+    use super::*;
+    use crate::Heap;
+    use crate::table::{MoMap, MoSet};
+
+    fn base_ty(kind: TypeKind) -> TypeDef {
+        TypeDef {
+            kind,
+            parameters: Vec::new(),
+            result: NO_INDEX,
+            function: NO_INDEX,
+            capability: None,
+            name_idx: None,
+            name: None,
+            fields: Vec::new(),
+            cases: Vec::new(),
+            is_reference: false,
+            has_fields: false,
+        }
+    }
+
+    #[test]
+    fn equality_and_total_ordering_cover_every_scalar_and_compound_kind() {
+        let mut defs = Vec::new();
+        let mut layouts = Vec::new();
+        let mut add = |t: TypeDef| -> u32 {
+            let i = defs.len() as u32;
+            defs.push(t);
+            i
+        };
+        let unit = add(base_ty(TypeKind::Unit));
+        let bool_ty = add(base_ty(TypeKind::Bool));
+        let byte_ty = add(base_ty(TypeKind::Byte));
+        let int_ty = add(base_ty(TypeKind::Int));
+        let float_ty = add(base_ty(TypeKind::Float));
+        let char_ty = add(base_ty(TypeKind::Char));
+        let time_ty = add(base_ty(TypeKind::Time));
+        let dur_ty = add(base_ty(TypeKind::Duration));
+        let dec_ty = add(base_ty(TypeKind::Decimal));
+        let range_ty = add(base_ty(TypeKind::Range));
+        let text_ty = add(base_ty(TypeKind::Text));
+        let bytes_ty = add(base_ty(TypeKind::Bytes));
+        let bigint_ty = add(base_ty(TypeKind::BigInt));
+        let mut cap_def = base_ty(TypeKind::Capability);
+        cap_def.capability = Some(Capability::ProcessId);
+        let cap_ty = add(cap_def);
+
+        let mut tup_def = base_ty(TypeKind::Tuple);
+        tup_def.parameters = vec![int_ty, text_ty];
+        let tup_ty = add(tup_def);
+        layouts.push(LayoutDef {
+            kind: LayoutKind::Tuple,
+            ty: tup_ty,
+            case_index: NO_INDEX,
+            function: NO_INDEX,
+            fields: vec![int_ty, text_ty],
+        });
+
+        let mut rec_def = base_ty(TypeKind::Record);
+        rec_def.name = Some("R".to_string());
+        rec_def.has_fields = true;
+        rec_def.fields = vec![
+            TypeField {
+                name_idx: None,
+                name: Some("a".to_string()),
+                ty: int_ty,
+            },
+            TypeField {
+                name_idx: None,
+                name: Some("b".to_string()),
+                ty: text_ty,
+            },
+        ];
+        let rec_ty = add(rec_def);
+        layouts.push(LayoutDef {
+            kind: LayoutKind::Record,
+            ty: rec_ty,
+            case_index: NO_INDEX,
+            function: NO_INDEX,
+            fields: vec![int_ty, text_ty],
+        });
+
+        let mut ch_def = base_ty(TypeKind::Choice);
+        ch_def.name = Some("C".to_string());
+        ch_def.cases = vec![
+            TypeCase {
+                name_idx: 0,
+                name: "E".to_string(),
+                fields: Vec::new(),
+                unnamed: false,
+            },
+            TypeCase {
+                name_idx: 0,
+                name: "I".to_string(),
+                fields: vec![TypeField {
+                    name_idx: None,
+                    name: None,
+                    ty: int_ty,
+                }],
+                unnamed: true,
+            },
+            TypeCase {
+                name_idx: 0,
+                name: "T".to_string(),
+                fields: vec![TypeField {
+                    name_idx: None,
+                    name: None,
+                    ty: text_ty,
+                }],
+                unnamed: true,
+            },
+            TypeCase {
+                name_idx: 0,
+                name: "B".to_string(),
+                fields: vec![
+                    TypeField {
+                        name_idx: None,
+                        name: Some("x".to_string()),
+                        ty: int_ty,
+                    },
+                    TypeField {
+                        name_idx: None,
+                        name: Some("y".to_string()),
+                        ty: text_ty,
+                    },
+                ],
+                unnamed: false,
+            },
+        ];
+        let ch_ty = add(ch_def);
+        layouts.push(LayoutDef {
+            kind: LayoutKind::Case,
+            ty: ch_ty,
+            case_index: 3,
+            function: NO_INDEX,
+            fields: vec![int_ty, text_ty],
+        });
+
+        let mut list_def = base_ty(TypeKind::List);
+        list_def.parameters = vec![int_ty];
+        let list_ty = add(list_def);
+        let mut set_def = base_ty(TypeKind::Set);
+        set_def.parameters = vec![int_ty];
+        let set_ty = add(set_def);
+        let mut map_def = base_ty(TypeKind::Map);
+        map_def.parameters = vec![text_ty, int_ty];
+        let map_ty = add(map_def);
+
+        let types = TypeTable::finish(defs, layouts).expect("types");
+        let heap = Heap::new(4 * 1024 * 1024);
+        let key = heap.hash_key();
+        let eq = |ty, a: &Value, b: &Value| value_equal(&types, key, ty, a, b);
+        let cmp = |ty, a: &Value, b: &Value| value_compare(&types, key, ty, a, b);
+
+        assert!(eq(unit, &Value::Unit, &Value::Unit));
+        assert_eq!(
+            cmp(bool_ty, &Value::Bool(false), &Value::Bool(true)),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            cmp(byte_ty, &Value::Byte(2), &Value::Byte(1)),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            cmp(char_ty, &Value::Char('a'), &Value::Char('b')),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            cmp(time_ty, &Value::Time(1), &Value::Time(2)),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            cmp(dur_ty, &Value::Duration(5), &Value::Duration(5)),
+            Some(Ordering::Equal)
+        );
+
+        let d1 = heap.decimal(10).expect("d1");
+        let d2 = heap.decimal(20).expect("d2");
+        assert_eq!(cmp(dec_ty, &d1, &d2), Some(Ordering::Less));
+
+        assert!(!eq(
+            float_ty,
+            &Value::Float(f64::NAN),
+            &Value::Float(f64::NAN)
+        ));
+        assert_eq!(
+            cmp(float_ty, &Value::Float(f64::NAN), &Value::Float(f64::NAN)),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(
+            cmp(float_ty, &Value::Float(1.0), &Value::Float(f64::NAN)),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            cmp(float_ty, &Value::Float(f64::NAN), &Value::Float(1.0)),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            cmp(float_ty, &Value::Float(-0.0), &Value::Float(0.0)),
+            Some(Ordering::Equal)
+        );
+
+        let r1 = heap.range(1, 5).expect("r1");
+        let r2 = heap.range(1, 6).expect("r2");
+        assert!(eq(range_ty, &r1, &r1));
+        assert!(!eq(range_ty, &r1, &r2));
+        assert_eq!(cmp(range_ty, &r1, &r2), None);
+
+        let ta = heap.alloc_text("a".into()).expect("ta");
+        let tb = heap.alloc_text("b".into()).expect("tb");
+        assert_eq!(cmp(text_ty, &ta, &tb), Some(Ordering::Less));
+        assert!(eq(text_ty, &ta, &ta));
+
+        let ba = heap.alloc_bytes(vec![1, 2]).expect("ba");
+        let bb = heap.alloc_bytes(vec![1, 3]).expect("bb");
+        assert_eq!(cmp(bytes_ty, &ba, &bb), Some(Ordering::Less));
+
+        let bn = heap
+            .alloc_bigint(BigIntSign::Negative, vec![5])
+            .expect("bn");
+        let bz = heap.alloc_bigint(BigIntSign::Zero, Vec::new()).expect("bz");
+        let bp1 = heap
+            .alloc_bigint(BigIntSign::Positive, vec![5])
+            .expect("bp1");
+        let bp2 = heap
+            .alloc_bigint(BigIntSign::Positive, vec![1, 1])
+            .expect("bp2");
+        let bn2 = heap
+            .alloc_bigint(BigIntSign::Negative, vec![1, 1])
+            .expect("bn2");
+        assert_eq!(cmp(bigint_ty, &bn2, &bn), Some(Ordering::Less));
+        assert_eq!(cmp(bigint_ty, &bn, &bz), Some(Ordering::Less));
+        assert_eq!(cmp(bigint_ty, &bz, &bp1), Some(Ordering::Less));
+        assert_eq!(cmp(bigint_ty, &bp1, &bp2), Some(Ordering::Less));
+
+        let p1 = heap
+            .alloc_capability(Capability::ProcessId, cap_ty, Rc::new(1u64))
+            .expect("p1");
+        let p2 = heap
+            .alloc_capability(Capability::ProcessId, cap_ty, Rc::new(2u64))
+            .expect("p2");
+        assert!(eq(cap_ty, &p1, &p1));
+        assert!(!eq(cap_ty, &p1, &p2));
+        assert_eq!(cmp(cap_ty, &p1, &p2), None);
+
+        let t1 = heap
+            .construct(&types, 0, vec![Value::Int(1), ta.clone()])
+            .expect("t1");
+        let t2 = heap
+            .construct(&types, 0, vec![Value::Int(1), tb.clone()])
+            .expect("t2");
+        assert_eq!(cmp(tup_ty, &t1, &t2), Some(Ordering::Less));
+
+        let rec1 = heap
+            .construct(&types, 1, vec![Value::Int(1), ta.clone()])
+            .expect("rec1");
+        let rec2 = heap
+            .construct(&types, 1, vec![Value::Int(2), ta.clone()])
+            .expect("rec2");
+        assert_eq!(cmp(rec_ty, &rec1, &rec2), Some(Ordering::Less));
+
+        let ce = heap.make_case(&types, ch_ty, 0, Vec::new()).expect("ce");
+        let ci1 = heap
+            .make_case(&types, ch_ty, 1, vec![Value::Int(1)])
+            .expect("ci1");
+        let ci2 = heap
+            .make_case(&types, ch_ty, 1, vec![Value::Int(2)])
+            .expect("ci2");
+        let ct1 = heap
+            .make_case(&types, ch_ty, 2, vec![ta.clone()])
+            .expect("ct1");
+        let ct2 = heap
+            .make_case(&types, ch_ty, 2, vec![tb.clone()])
+            .expect("ct2");
+        let cb1 = heap
+            .make_case(&types, ch_ty, 3, vec![Value::Int(1), ta.clone()])
+            .expect("cb1");
+        let cb2 = heap
+            .make_case(&types, ch_ty, 3, vec![Value::Int(1), tb.clone()])
+            .expect("cb2");
+        assert_eq!(cmp(ch_ty, &ce, &ci1), Some(Ordering::Less));
+        assert_eq!(cmp(ch_ty, &ci1, &ci2), Some(Ordering::Less));
+        assert_eq!(cmp(ch_ty, &ct1, &ct2), Some(Ordering::Less));
+        assert_eq!(cmp(ch_ty, &cb1, &cb2), Some(Ordering::Less));
+        assert!(eq(ch_ty, &cb1, &cb1));
+
+        let l1 = heap
+            .alloc_list(VecDeque::from([Value::Int(1), Value::Int(2)]))
+            .expect("l1");
+        let l2 = heap
+            .alloc_list(VecDeque::from([Value::Int(1), Value::Int(3)]))
+            .expect("l2");
+        let l3 = heap
+            .alloc_list(VecDeque::from([Value::Int(1)]))
+            .expect("l3");
+        assert_eq!(cmp(list_ty, &l1, &l2), Some(Ordering::Less));
+        assert_eq!(cmp(list_ty, &l3, &l1), Some(Ordering::Less));
+
+        let mut s1 = MoSet::new(int_ty);
+        s1.add(&types, &heap, Value::Int(1)).expect("s1");
+        s1.add(&types, &heap, Value::Int(2)).expect("s1");
+        let mut s2 = MoSet::new(int_ty);
+        s2.add(&types, &heap, Value::Int(2)).expect("s2");
+        s2.add(&types, &heap, Value::Int(1)).expect("s2");
+        let mut s3 = MoSet::new(int_ty);
+        s3.add(&types, &heap, Value::Int(1)).expect("s3");
+        let sv1 = heap.alloc_set(s1).expect("sv1");
+        let sv2 = heap.alloc_set(s2).expect("sv2");
+        let sv3 = heap.alloc_set(s3).expect("sv3");
+        assert!(eq(set_ty, &sv1, &sv2));
+        assert!(!eq(set_ty, &sv1, &sv3));
+
+        let mut m1 = MoMap::new(text_ty, int_ty);
+        m1.set(&types, &heap, ta.clone(), Value::Int(1))
+            .expect("m1");
+        m1.set(&types, &heap, tb.clone(), Value::Int(2))
+            .expect("m1");
+        let mut m2 = MoMap::new(text_ty, int_ty);
+        m2.set(&types, &heap, tb.clone(), Value::Int(2))
+            .expect("m2");
+        m2.set(&types, &heap, ta.clone(), Value::Int(1))
+            .expect("m2");
+        let mut m3 = MoMap::new(text_ty, int_ty);
+        m3.set(&types, &heap, ta, Value::Int(9)).expect("m3");
+        m3.set(&types, &heap, tb, Value::Int(2)).expect("m3");
+        let mv1 = heap.alloc_map(m1).expect("mv1");
+        let mv2 = heap.alloc_map(m2).expect("mv2");
+        let mv3 = heap.alloc_map(m3).expect("mv3");
+        assert!(eq(map_ty, &mv1, &mv2));
+        assert!(!eq(map_ty, &mv1, &mv3));
+    }
+}

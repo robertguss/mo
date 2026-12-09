@@ -435,4 +435,15 @@ test "parse_multipart handles quoted boundaries, binary payloads, and malformed 
     1024
   ) is
     Error(MalformedMultipart(reason: _))
+  assert sanitize_filename("..") is Error(MalformedMultipart(reason: _))
+  assert sanitize_filename(".") is Error(MalformedMultipart(reason: _))
+  assert sanitize_filename("dir/") is Error(MalformedMultipart(reason: _))
+  assert sanitize_filename("dir/report.csv") == Ok("report.csv")
+  epilogue_body = "--b\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nv\r\n--b-- \t\r\nepilogue"
+    .bytes
+  assert parse_multipart(
+    HttpServer.post("/imports").with_bytes(epilogue_body, "multipart/form-data; boundary=b"),
+    1024
+  ) is
+    Ok(_)
 end

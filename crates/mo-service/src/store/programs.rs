@@ -214,21 +214,21 @@ impl ServiceStore {
         let _ = conn.busy_timeout(std::time::Duration::ZERO);
         let _ = conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;");
         let head: Option<i64> = conn
-            .query_row("SELECT max(sequence) FROM entries", [], |r| r.get(0))
+            .query_row("SELECT seq FROM head WHERE id=1", [], |r| r.get(0))
             .optional()
-            .map_err(|e| map_sqlite_error(&e))?
-            .flatten();
+            .map_err(|e| map_sqlite_error(&e))?;
+        let Some(head_raw) = head else {
+            return Ok(None);
+        };
+        let head_seq = u64::try_from(head_raw).map_err(|_| StoreStatus::Corrupt)?;
         let snap_blob: Option<Vec<u8>> = conn
             .query_row("SELECT record FROM snapshot WHERE id=1", [], |r| r.get(0))
             .optional()
             .map_err(|e| map_sqlite_error(&e))?;
         let Some(bytes) = snap_blob else {
-            return Ok(None);
+            return Err(StoreStatus::Corrupt);
         };
         let snap = decode_frame(StoreRecordKind::State, &bytes).ok_or(StoreStatus::Corrupt)?;
-        let head_seq = head
-            .and_then(|h| u64::try_from(h).ok())
-            .unwrap_or(snap.sequence);
         if snap.sequence > head_seq {
             return Err(StoreStatus::Corrupt);
         }
@@ -694,4 +694,139 @@ fn retain_programs(conn: &Connection, ordinal: u64) -> Result<(), ()> {
         return Err(());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binary::bundle::{BundleFile, write_bundle};
+    use crate::binary::compile_context::write_compile_context;
+    use crate::store::history::read_history;
+
+    fn make_prog(ordinal: u64, image: u64, tag: &str) -> StoredProgram {
+        let (context, context_digest) = write_compile_context("", &[], None).expect("context");
+        let (bundle, source) = write_bundle(
+            "main.mo",
+            &[BundleFile {
+                path: "main.mo".to_string(),
+                content: format!("module Main\nfn v() : Text\n  \"{tag}\"\nend\n").into_bytes(),
+            }],
+        )
+        .expect("bundle");
+        StoredProgram {
+            ordinal,
+            source,
+            image,
+            build: [2u8; 32],
+            schema: [3u8; 32],
+            bundle,
+            context,
+            context_digest,
+        }
+    }
+
+    fn state_rec(seq: u64, image: u64, body: &[u8]) -> StoreRecord {
+        StoreRecord {
+            kind: StoreRecordKind::State,
+            sequence: seq,
+            image,
+            bytes: body.to_vec(),
+        }
+    }
+
+    #[test]
+    fn store_activation_adoption_retention_and_readonly_snapshots_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "mo-store-prog-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db = dir.join("svc.sqlite");
+
+        let mut store = ServiceStore::open(Some(&db)).expect("open");
+        let p0 = make_prog(0, 10, "v0");
+        let s0 = state_rec(0, 10, b"state-0");
+        store.record_program(&p0, &s0).expect("record p0");
+        let (head0, loaded0) = store
+            .read_head_snapshot()
+            .expect("read head")
+            .expect("present");
+        assert_eq!(head0, 0);
+        assert_eq!(loaded0.bytes, b"state-0");
+
+        let log1 = StoreRecord {
+            kind: StoreRecordKind::Log,
+            sequence: 1,
+            image: 10,
+            bytes: b"log-1".to_vec(),
+        };
+        store.append(&log1).expect("append log1");
+        let s1 = state_rec(1, 10, b"state-1");
+        store.snapshot(&s1).expect("snapshot s1");
+
+        let bad_act = StoreActivation {
+            previous: p0.clone(),
+            candidate: make_prog(2, 11, "v2-skip"),
+            previous_state: s1.clone(),
+            candidate_state: state_rec(1, 999, b"bad"),
+            migration: String::new(),
+            report_json: "{}".to_string(),
+        };
+        assert_eq!(store.activate(&bad_act), ActivationStatus::Refused);
+
+        let mut cur_prog = p0;
+        let mut cur_state = s1;
+        for step in 1..=(MO_LIMIT_UPGRADE_PREVIOUS + 2) {
+            let next_img = 10 + step;
+            let next_prog = make_prog(step, next_img, &format!("v{step}"));
+            let next_state = state_rec(
+                cur_state.sequence,
+                next_img,
+                format!("state-{step}").as_bytes(),
+            );
+            let act = StoreActivation {
+                previous: cur_prog.clone(),
+                candidate: next_prog.clone(),
+                previous_state: cur_state.clone(),
+                candidate_state: next_state.clone(),
+                migration: if step == 1 {
+                    "migrate_v1".to_string()
+                } else {
+                    String::new()
+                },
+                report_json: format!("{{\"step\":{step}}}"),
+            };
+            let status = if step == 2 {
+                store.adopt(&act, false)
+            } else {
+                store.activate(&act)
+            };
+            assert_eq!(status, ActivationStatus::Activated, "step {step}");
+            cur_prog = next_prog;
+            cur_state = next_state;
+        }
+
+        let active = store.read_program().expect("read program").expect("active");
+        assert_eq!(active.ordinal, MO_LIMIT_UPGRADE_PREVIOUS + 2);
+        drop(store);
+
+        let (ro_head, ro_snap) = ServiceStore::read_head_snapshot_readonly(&db)
+            .expect("ro head")
+            .expect("ro present");
+        assert_eq!(ro_head, 1);
+        assert_eq!(ro_snap.image, cur_prog.image);
+
+        let hist = read_history(&db, false).expect("history after upgrades");
+        assert_eq!(hist.upgrade_count, MO_LIMIT_UPGRADE_PREVIOUS + 2);
+        assert_eq!(
+            hist.previous_programs.len(),
+            MO_LIMIT_UPGRADE_PREVIOUS as usize
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

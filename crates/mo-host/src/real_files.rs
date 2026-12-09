@@ -2055,3 +2055,154 @@ pub(crate) fn wrap_opened_file(
     let cap_val = heap.alloc_capability(Capability::File, file_ty, Rc::new(handle))?;
     make_file_ok(heap, types, result_ty, cap_val)
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_root(tag: &str) -> std::path::PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("mo-realfs-{tag}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(fs::create_dir_all(&dir).is_ok());
+        dir
+    }
+
+    #[test]
+    fn fallback_resolver_enforces_confinement_symlinks_modes_and_limits() {
+        raise_nofile_limit_best_effort();
+        let root = temp_root("fallback");
+        let outside = temp_root("outside");
+        fs::write(outside.join("secret.txt"), b"secret").expect("secret");
+        fs::create_dir_all(root.join("a/b/c")).expect("nested");
+        fs::write(root.join("a/b/c/file.txt"), b"hello").expect("file");
+        symlink("c/file.txt", root.join("a/b/good_link")).expect("good_link");
+        symlink("../b/c", root.join("a/b/good_dir_link")).expect("good_dir_link");
+        symlink(outside.join("secret.txt"), root.join("abs_escape")).expect("abs_escape");
+        symlink("../../../../etc/passwd", root.join("rel_escape")).expect("rel_escape");
+        symlink("loop_b", root.join("loop_a")).expect("loop_a");
+        symlink("loop_a", root.join("loop_b")).expect("loop_b");
+
+        let root_fd = open_root_dir(&root).expect("open root");
+        assert!(dir_fd_path(root_fd.as_fd(), true).is_some());
+
+        for force_fallback in [true, false] {
+            let mut st = ResolverState::new();
+            st.force_fallback = force_fallback;
+
+            let r = resolve(&mut st, root_fd.as_fd(), "a/b/c/file.txt", PathMode::Read)
+                .expect("read file");
+            assert_eq!(r.stat.st_size, 5);
+
+            let r_link = resolve(&mut st, root_fd.as_fd(), "a/b/good_link", PathMode::Read)
+                .expect("in-root symlink");
+            assert_eq!(r_link.stat.st_size, 5);
+
+            let r_dir = resolve(
+                &mut st,
+                root_fd.as_fd(),
+                "a/b/good_dir_link",
+                PathMode::Folder,
+            )
+            .expect("in-root dir symlink");
+            assert_eq!(
+                FileType::from_raw_mode(r_dir.stat.st_mode),
+                FileType::Directory
+            );
+
+            assert!(resolve(&mut st, root_fd.as_fd(), "a/b/c/file.txt", PathMode::Write).is_ok());
+            assert!(resolve(&mut st, root_fd.as_fd(), "a/b/c/file.txt", PathMode::Append).is_ok());
+            assert!(resolve(&mut st, root_fd.as_fd(), "a/b/c/file.txt", PathMode::Exists).is_ok());
+            let _ = resolve(&mut st, root_fd.as_fd(), "a/b/c/new.txt", PathMode::Write)
+                .expect("write new");
+            let r_sp = resolve(
+                &mut st,
+                root_fd.as_fd(),
+                "a/b/c/new.txt",
+                PathMode::StrictParent,
+            )
+            .expect("strict parent");
+            assert_eq!(r_sp.name, "new.txt");
+            let _ = fs::remove_file(root.join("a/b/c/new.txt"));
+            assert!(
+                resolve(
+                    &mut st,
+                    root_fd.as_fd(),
+                    "a/b/c/newdir",
+                    PathMode::MakeFolder
+                )
+                .is_ok()
+            );
+            assert!(resolve(&mut st, root_fd.as_fd(), "a/b/c/file.txt", PathMode::Remove).is_ok());
+            assert!(resolve(&mut st, root_fd.as_fd(), "", PathMode::Folder).is_ok());
+
+            assert!(resolve(&mut st, root_fd.as_fd(), "abs_escape", PathMode::Read).is_err());
+            assert!(resolve(&mut st, root_fd.as_fd(), "rel_escape", PathMode::Read).is_err());
+            assert!(
+                resolve(
+                    &mut st,
+                    root_fd.as_fd(),
+                    "../outside/secret.txt",
+                    PathMode::Read
+                )
+                .is_err()
+            );
+            assert!(resolve(&mut st, root_fd.as_fd(), "/etc/passwd", PathMode::Read).is_err());
+            assert!(resolve(&mut st, root_fd.as_fd(), "loop_a", PathMode::Read).is_err());
+            assert!(resolve(&mut st, root_fd.as_fd(), "a/b/c", PathMode::Read).is_err());
+            assert!(resolve(&mut st, root_fd.as_fd(), "a/b/c/file.txt/", PathMode::Read).is_err());
+            assert!(resolve(&mut st, root_fd.as_fd(), "a/b/c/file.txt", PathMode::Folder).is_err());
+            assert!(
+                resolve(
+                    &mut st,
+                    root_fd.as_fd(),
+                    "missing/nested/file",
+                    PathMode::Read
+                )
+                .is_err()
+            );
+
+            let long_path = "a".repeat(MO_LIMIT_HOST_PATH_SIZE as usize);
+            assert!(resolve(&mut st, root_fd.as_fd(), &long_path, PathMode::Read).is_err());
+
+            let deep = vec!["a"; MO_LIMIT_PATH_STEPS as usize + 5].join("/");
+            assert!(resolve(&mut st, root_fd.as_fd(), &deep, PathMode::Exists).is_err());
+        }
+
+        let mut steps = 0u32;
+        let st_a = statat(root_fd.as_fd(), "a", AtFlags::SYMLINK_NOFOLLOW).expect("stat a");
+        let replayed = replay(
+            root_fd.as_fd(),
+            &[Ancestor {
+                dev: st_a.st_dev as u64,
+                ino: st_a.st_ino as u64,
+                name: "a".to_string(),
+            }],
+            &mut steps,
+        )
+        .expect("replay valid ancestor");
+        assert!(replayed.is_some());
+
+        assert!(
+            replay(
+                root_fd.as_fd(),
+                &[Ancestor {
+                    dev: st_a.st_dev as u64,
+                    ino: (st_a.st_ino as u64).wrapping_add(1),
+                    name: "a".to_string(),
+                }],
+                &mut steps,
+            )
+            .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+}

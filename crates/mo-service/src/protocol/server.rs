@@ -526,6 +526,21 @@ impl ProtocolServer {
         &self.service
     }
 
+    #[must_use]
+    pub fn resolve_external_tool(&self, tool: u32, tool_name: &str) -> Option<u32> {
+        let file = self.service.file();
+        let tools = &self.service.service_def().tools;
+        if let Some(t) = tools.get(tool as usize)
+            && file.string(t.name) == tool_name
+        {
+            return Some(tool);
+        }
+        tools
+            .iter()
+            .position(|t| file.string(t.name) == tool_name)
+            .map(|idx| idx as u32)
+    }
+
     pub fn dispatch_external_call(
         &mut self,
         tool: u32,
@@ -1563,12 +1578,6 @@ impl ProtocolServer {
         let svc_def = self.service.service_def();
         let tool_def = &svc_def.tools[tool_idx as usize];
         let mut cur_ty = tool_def.result_type;
-        let Ok(mut cur_val) = decode_value(&temp_svc_heap, &svc_file.types, cur_ty, &reply_enc)
-        else {
-            self.send_fallback(idx, "response_limit", effect);
-            return;
-        };
-
         let is_result = svc_file.types.get(cur_ty).kind == TypeKind::Choice
             && svc_file
                 .types
@@ -1576,24 +1585,51 @@ impl ProtocolServer {
                 .name
                 .as_deref()
                 .is_some_and(|n| n.starts_with("Result("));
-        let failed = is_result && cur_val.as_tag() == 1;
-        if is_result {
-            let tag = cur_val.as_tag();
-            let Some(inner) = choice_field(svc_file, cur_ty, &cur_val, 0) else {
+        let (failed, cur_val) = if tool_def.read_only {
+            let Ok(mut val) = decode_value(&temp_svc_heap, &svc_file.types, cur_ty, &reply_enc)
+            else {
+                self.send_fallback(idx, "response_limit", effect);
+                return;
+            };
+            let failed = is_result && val.as_tag() == 1;
+            if is_result {
+                let tag = val.as_tag();
+                let Some(inner) = choice_field(svc_file, cur_ty, &val, 0) else {
+                    self.send_fallback(idx, "internal", effect);
+                    return;
+                };
+                cur_ty = svc_file.types.get(cur_ty).cases[tag as usize].fields[0].ty;
+                val = inner;
+            }
+            (failed, val)
+        } else {
+            let failed = res.reply_is_error;
+            let rdef = svc_file.types.get(cur_ty);
+            let Some(pub_ty) = (if is_result {
+                if failed {
+                    rdef.cases
+                        .get(1)
+                        .and_then(|c| c.fields.first())
+                        .map(|f| f.ty)
+                } else {
+                    rdef.cases
+                        .first()
+                        .and_then(|c| c.fields.first())
+                        .and_then(|f| svc_file.types.get(f.ty).parameters.get(1).copied())
+                }
+            } else {
+                rdef.parameters.get(1).copied()
+            }) else {
                 self.send_fallback(idx, "internal", effect);
                 return;
             };
-            cur_ty = svc_file.types.get(cur_ty).cases[tag as usize].fields[0].ty;
-            cur_val = inner;
-        }
-        if !failed && !tool_def.read_only {
-            let mo_heap::HeapObj::Tuple { fields, .. } = cur_val.as_heap_ref().obj() else {
-                self.send_fallback(idx, "internal", effect);
+            cur_ty = pub_ty;
+            let Ok(val) = decode_value(&temp_svc_heap, &svc_file.types, cur_ty, &reply_enc) else {
+                self.send_fallback(idx, "response_limit", effect);
                 return;
             };
-            cur_val = fields[1].clone();
-            cur_ty = svc_file.types.get(cur_ty).parameters[1];
-        }
+            (failed, val)
+        };
 
         let declared_tid = if failed {
             let err_opt_ty = pfile.types.get(tool_desc_ty).cases[0].fields[5].ty;

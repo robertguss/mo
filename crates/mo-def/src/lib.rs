@@ -402,70 +402,46 @@ mod tests {
         assert_eq!(CoreSetOp::ALL.len(), 11);
         assert_eq!(CoreIoNullaryOp::ALL.len(), 128);
         assert_eq!(CoreProcessOp::ALL.len(), 13);
+        assert_eq!(CoreTzOp::ALL.len(), 2);
+        assert_eq!(CoreCompressOp::ALL.len(), 6);
+        assert_eq!(CoreRegexOp::ALL.len(), 4);
 
-        for &op in CoreTypedOp::ALL {
-            assert_eq!(CoreTypedOp::from_wire_name(op.wire_name()), Some(op));
+        macro_rules! check_core_op_enum {
+            ($ty:ident) => {{
+                let mut seen_ids = std::collections::HashSet::new();
+                for &op in $ty::ALL {
+                    assert_eq!($ty::from_wire_name(op.wire_name()), Some(op));
+                    assert!(!op.id().is_empty());
+                    assert!(seen_ids.insert(op.id()), "duplicate id {}", op.id());
+                }
+                assert_eq!($ty::from_wire_name("__unknown__"), None);
+            }};
         }
-        for &op in CoreIntOp::ALL {
-            assert_eq!(CoreIntOp::from_wire_name(op.wire_name()), Some(op));
-        }
-        for &op in CoreBigOp::ALL {
-            assert_eq!(CoreBigOp::from_wire_name(op.wire_name()), Some(op));
-        }
-        for &op in CoreByteOp::ALL {
-            assert_eq!(CoreByteOp::from_wire_name(op.wire_name()), Some(op));
-        }
-        for &op in CoreDecOp::ALL {
-            assert_eq!(CoreDecOp::from_wire_name(op.wire_name()), Some(op));
-        }
-        for &op in CoreFloatOp::ALL {
-            assert_eq!(CoreFloatOp::from_wire_name(op.wire_name()), Some(op));
-        }
-        for &op in CoreBase::ALL {
-            assert_eq!(CoreBase::from_wire_name(op.wire_name()), Some(op));
-        }
-        for &op in CoreCmpOp::ALL {
-            assert_eq!(CoreCmpOp::from_wire_name(op.wire_name()), Some(op));
-        }
-        for &op in CoreCharOp::ALL {
-            assert_eq!(CoreCharOp::from_wire_name(op.wire_name()), Some(op));
-        }
-        for &op in CoreTextOp::ALL {
-            assert_eq!(CoreTextOp::from_wire_name(op.wire_name()), Some(op));
-        }
-        for &op in CoreBytesOp::ALL {
-            assert_eq!(CoreBytesOp::from_wire_name(op.wire_name()), Some(op));
-        }
-        for &op in CoreUnicodeOp::ALL {
-            assert_eq!(CoreUnicodeOp::from_wire_name(op.wire_name()), Some(op));
-        }
-        for &op in CoreCryptoOp::ALL {
-            assert_eq!(CoreCryptoOp::from_wire_name(op.wire_name()), Some(op));
-        }
-        for &op in CoreJsonOp::ALL {
-            assert_eq!(CoreJsonOp::from_wire_name(op.wire_name()), Some(op));
-        }
-        for &op in CoreRangeOp::ALL {
-            assert_eq!(CoreRangeOp::from_wire_name(op.wire_name()), Some(op));
-        }
-        for &op in CoreTimeOp::ALL {
-            assert_eq!(CoreTimeOp::from_wire_name(op.wire_name()), Some(op));
-        }
-        for &op in CoreListNullaryOp::ALL {
-            assert_eq!(CoreListNullaryOp::from_wire_name(op.wire_name()), Some(op));
-        }
-        for &op in CoreMapNullaryOp::ALL {
-            assert_eq!(CoreMapNullaryOp::from_wire_name(op.wire_name()), Some(op));
-        }
-        for &op in CoreSetOp::ALL {
-            assert_eq!(CoreSetOp::from_wire_name(op.wire_name()), Some(op));
-        }
-        for &op in CoreProcessOp::ALL {
-            assert_eq!(CoreProcessOp::from_wire_name(op.wire_name()), Some(op));
-        }
-        for &op in CoreIoNullaryOp::ALL {
-            assert_eq!(CoreIoNullaryOp::from_wire_name(op.wire_name()), Some(op));
-        }
+
+        check_core_op_enum!(CoreTypedOp);
+        check_core_op_enum!(CoreIntOp);
+        check_core_op_enum!(CoreBigOp);
+        check_core_op_enum!(CoreByteOp);
+        check_core_op_enum!(CoreDecOp);
+        check_core_op_enum!(CoreFloatOp);
+        check_core_op_enum!(CoreBase);
+        check_core_op_enum!(CoreCmpOp);
+        check_core_op_enum!(CoreCharOp);
+        check_core_op_enum!(CoreTextOp);
+        check_core_op_enum!(CoreBytesOp);
+        check_core_op_enum!(CoreUnicodeOp);
+        check_core_op_enum!(CoreCryptoOp);
+        check_core_op_enum!(CoreJsonOp);
+        check_core_op_enum!(CoreRangeOp);
+        check_core_op_enum!(CoreTimeOp);
+        check_core_op_enum!(CoreTzOp);
+        check_core_op_enum!(CoreCompressOp);
+        check_core_op_enum!(CoreRegexOp);
+        check_core_op_enum!(CoreListNullaryOp);
+        check_core_op_enum!(CoreMapNullaryOp);
+        check_core_op_enum!(CoreSetOp);
+        check_core_op_enum!(CoreProcessOp);
+        check_core_op_enum!(CoreIoNullaryOp);
     }
 
     #[test]

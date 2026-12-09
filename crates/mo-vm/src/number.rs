@@ -203,3 +203,318 @@ pub(crate) fn eval_number(
         _ => unreachable!("non-numeric opcode {op:?}"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_invalid(res: Result<Value, NumberError>, expected: &str) {
+        assert!(
+            matches!(res, Err(NumberError::Invalid(msg)) if msg == expected),
+            "expected Invalid({expected})"
+        );
+    }
+
+    #[test]
+    fn checked_int_decimal_float_time_duration_and_comparisons() {
+        let heap = Heap::new(1024 * 1024);
+
+        assert_invalid(
+            eval_number(&heap, Opcode::NegInt, &Value::Int(i64::MIN), None),
+            "overflow: Int",
+        );
+        assert_invalid(
+            eval_number(
+                &heap,
+                Opcode::AddInt,
+                &Value::Int(i64::MAX),
+                Some(&Value::Int(1)),
+            ),
+            "overflow: Int",
+        );
+        assert_invalid(
+            eval_number(
+                &heap,
+                Opcode::SubInt,
+                &Value::Int(i64::MIN),
+                Some(&Value::Int(1)),
+            ),
+            "overflow: Int",
+        );
+        assert_invalid(
+            eval_number(
+                &heap,
+                Opcode::MulInt,
+                &Value::Int(i64::MAX),
+                Some(&Value::Int(2)),
+            ),
+            "overflow: Int",
+        );
+        assert_invalid(
+            eval_number(&heap, Opcode::DivInt, &Value::Int(10), Some(&Value::Int(0))),
+            "dividing by zero",
+        );
+        assert_invalid(
+            eval_number(
+                &heap,
+                Opcode::DivInt,
+                &Value::Int(i64::MIN),
+                Some(&Value::Int(-1)),
+            ),
+            "overflow: Int",
+        );
+        assert_invalid(
+            eval_number(&heap, Opcode::RemInt, &Value::Int(10), Some(&Value::Int(0))),
+            "dividing by zero",
+        );
+        assert_eq!(
+            eval_number(
+                &heap,
+                Opcode::RemInt,
+                &Value::Int(i64::MIN),
+                Some(&Value::Int(-1))
+            )
+            .ok()
+            .map(|v| v.as_int()),
+            Some(0)
+        );
+        assert_eq!(
+            eval_number(&heap, Opcode::RemInt, &Value::Int(7), Some(&Value::Int(3)))
+                .ok()
+                .map(|v| v.as_int()),
+            Some(1)
+        );
+
+        let d_zero = heap.decimal(0).expect("zero");
+        let d_two = heap.decimal(2_000_000_000_000_000_000).expect("two");
+        let d_five = heap.decimal(5_000_000_000_000_000_000).expect("five");
+        assert!(eval_number(&heap, Opcode::NegDecimal, &d_two, None).is_ok());
+        assert!(eval_number(&heap, Opcode::AddDecimal, &d_two, Some(&d_five)).is_ok());
+        assert!(eval_number(&heap, Opcode::SubDecimal, &d_five, Some(&d_two)).is_ok());
+        assert!(eval_number(&heap, Opcode::MulDecimal, &d_two, Some(&d_five)).is_ok());
+        assert!(eval_number(&heap, Opcode::DivDecimal, &d_five, Some(&d_two)).is_ok());
+        assert!(eval_number(&heap, Opcode::RemDecimal, &d_five, Some(&d_two)).is_ok());
+        assert_invalid(
+            eval_number(&heap, Opcode::DivDecimal, &d_five, Some(&d_zero)),
+            "dividing by zero",
+        );
+        assert_invalid(
+            eval_number(&heap, Opcode::RemDecimal, &d_five, Some(&d_zero)),
+            "dividing by zero",
+        );
+
+        assert!(eval_number(&heap, Opcode::NegFloat, &Value::Float(1.5), None).is_ok());
+        for op in [
+            Opcode::AddFloat,
+            Opcode::SubFloat,
+            Opcode::MulFloat,
+            Opcode::DivFloat,
+            Opcode::RemFloat,
+        ] {
+            assert!(eval_number(&heap, op, &Value::Float(5.0), Some(&Value::Float(2.0))).is_ok());
+        }
+        assert_eq!(
+            eval_number(
+                &heap,
+                Opcode::CmpFloat,
+                &Value::Float(f64::NAN),
+                Some(&Value::Float(f64::NAN))
+            )
+            .ok()
+            .map(|v| v.as_tag()),
+            Some(1)
+        );
+        assert_eq!(
+            eval_number(
+                &heap,
+                Opcode::CmpFloat,
+                &Value::Float(f64::NAN),
+                Some(&Value::Float(1.0))
+            )
+            .ok()
+            .map(|v| v.as_tag()),
+            Some(2)
+        );
+        assert_eq!(
+            eval_number(
+                &heap,
+                Opcode::CmpFloat,
+                &Value::Float(1.0),
+                Some(&Value::Float(f64::NAN))
+            )
+            .ok()
+            .map(|v| v.as_tag()),
+            Some(0)
+        );
+        assert_eq!(
+            eval_number(
+                &heap,
+                Opcode::CmpFloat,
+                &Value::Float(2.0),
+                Some(&Value::Float(1.0))
+            )
+            .ok()
+            .map(|v| v.as_tag()),
+            Some(2)
+        );
+        assert_eq!(
+            eval_number(
+                &heap,
+                Opcode::CmpFloat,
+                &Value::Float(1.0),
+                Some(&Value::Float(1.0))
+            )
+            .ok()
+            .map(|v| v.as_tag()),
+            Some(1)
+        );
+
+        assert_invalid(
+            eval_number(&heap, Opcode::NegDuration, &Value::Duration(i64::MIN), None),
+            "overflow: Duration",
+        );
+        assert_invalid(
+            eval_number(
+                &heap,
+                Opcode::AddDuration,
+                &Value::Duration(i64::MAX),
+                Some(&Value::Duration(1)),
+            ),
+            "overflow: Duration",
+        );
+        assert_invalid(
+            eval_number(
+                &heap,
+                Opcode::SubDuration,
+                &Value::Duration(i64::MIN),
+                Some(&Value::Duration(1)),
+            ),
+            "overflow: Duration",
+        );
+        assert_invalid(
+            eval_number(
+                &heap,
+                Opcode::ScaleDuration,
+                &Value::Duration(i64::MAX),
+                Some(&Value::Int(2)),
+            ),
+            "overflow: Duration",
+        );
+        assert_invalid(
+            eval_number(
+                &heap,
+                Opcode::AddTime,
+                &Value::Time(MO_TIME_MAX_US),
+                Some(&Value::Duration(1)),
+            ),
+            "time outside years 1 to 9999",
+        );
+        assert_invalid(
+            eval_number(
+                &heap,
+                Opcode::SubTime,
+                &Value::Time(MO_TIME_MIN_US),
+                Some(&Value::Duration(1)),
+            ),
+            "time outside years 1 to 9999",
+        );
+        assert!(
+            eval_number(
+                &heap,
+                Opcode::AddTime,
+                &Value::Time(0),
+                Some(&Value::Duration(5))
+            )
+            .is_ok()
+        );
+        assert!(
+            eval_number(
+                &heap,
+                Opcode::SubTime,
+                &Value::Time(5),
+                Some(&Value::Duration(5))
+            )
+            .is_ok()
+        );
+        assert!(
+            eval_number(
+                &heap,
+                Opcode::DiffTime,
+                &Value::Time(10),
+                Some(&Value::Time(3))
+            )
+            .is_ok()
+        );
+
+        let range = eval_number(
+            &heap,
+            Opcode::MakeRange,
+            &Value::Int(1),
+            Some(&Value::Int(5)),
+        )
+        .ok()
+        .expect("range");
+        assert_eq!(
+            eval_number(&heap, Opcode::RangeStart, &range, None)
+                .ok()
+                .map(|v| v.as_int()),
+            Some(1)
+        );
+        assert_eq!(
+            eval_number(&heap, Opcode::RangeEnd, &range, None)
+                .ok()
+                .map(|v| v.as_int()),
+            Some(5)
+        );
+        assert_eq!(
+            eval_number(&heap, Opcode::Not, &Value::Bool(false), None)
+                .ok()
+                .map(|v| v.as_bool()),
+            Some(true)
+        );
+
+        let c0 = Value::inline_choice(0, InlinePayload::Empty);
+        let c1 = Value::inline_choice(1, InlinePayload::Empty);
+        for (op, lhs, rhs) in [
+            (Opcode::EqInt, Value::Int(1), Value::Int(1)),
+            (Opcode::EqDecimal, d_two.clone(), d_two.clone()),
+            (Opcode::EqFloat, Value::Float(1.0), Value::Float(1.0)),
+            (Opcode::EqBool, Value::Bool(true), Value::Bool(true)),
+            (Opcode::EqByte, Value::Byte(1), Value::Byte(1)),
+            (Opcode::EqChar, Value::Char('a'), Value::Char('a')),
+            (Opcode::EqTime, Value::Time(1), Value::Time(1)),
+            (Opcode::EqDuration, Value::Duration(1), Value::Duration(1)),
+            (Opcode::EqChoice, c0.clone(), c0.clone()),
+            (Opcode::LtInt, Value::Int(1), Value::Int(2)),
+            (Opcode::LtDecimal, d_two.clone(), d_five.clone()),
+            (Opcode::LtFloat, Value::Float(1.0), Value::Float(2.0)),
+            (Opcode::LtBool, Value::Bool(false), Value::Bool(true)),
+            (Opcode::LtByte, Value::Byte(1), Value::Byte(2)),
+            (Opcode::LtChar, Value::Char('a'), Value::Char('b')),
+            (Opcode::LtTime, Value::Time(1), Value::Time(2)),
+            (Opcode::LtDuration, Value::Duration(1), Value::Duration(2)),
+            (Opcode::LtChoice, c0.clone(), c1.clone()),
+            (Opcode::LeInt, Value::Int(1), Value::Int(1)),
+            (Opcode::LeDecimal, d_two, d_five),
+            (Opcode::LeFloat, Value::Float(1.0), Value::Float(1.0)),
+            (Opcode::LeBool, Value::Bool(false), Value::Bool(true)),
+            (Opcode::LeByte, Value::Byte(1), Value::Byte(1)),
+            (Opcode::LeChar, Value::Char('a'), Value::Char('a')),
+            (Opcode::LeTime, Value::Time(1), Value::Time(1)),
+            (Opcode::LeDuration, Value::Duration(1), Value::Duration(1)),
+            (Opcode::LeChoice, c0, c1),
+        ] {
+            assert_eq!(
+                eval_number(&heap, op, &lhs, Some(&rhs))
+                    .ok()
+                    .map(|v| v.as_bool()),
+                Some(true)
+            );
+        }
+
+        assert_invalid(
+            eval_number(&heap, Opcode::AddInt, &Value::Int(1), None),
+            "internal error: missing binary operand",
+        );
+    }
+}

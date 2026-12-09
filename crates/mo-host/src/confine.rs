@@ -870,7 +870,7 @@ mod linux {
     }
 
     #[cfg(target_arch = "x86_64")]
-    fn apply_x32_kill_filter() -> Result<(), String> {
+    fn build_x32_kill_bpf() -> BpfProgram {
         use seccompiler::sock_filter;
 
         const BPF_LD: u16 = 0x00;
@@ -882,7 +882,7 @@ mod linux {
         const BPF_RET: u16 = 0x06;
         const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
-        let prog: BpfProgram = vec![
+        vec![
             sock_filter {
                 code: BPF_LD | BPF_W | BPF_ABS,
                 jt: 0,
@@ -907,11 +907,16 @@ mod linux {
                 jf: 0,
                 k: libc::SECCOMP_RET_ALLOW,
             },
-        ];
+        ]
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn apply_x32_kill_filter() -> Result<(), String> {
+        let prog = build_x32_kill_bpf();
         seccompiler::apply_filter(&prog).map_err(|e| format!("seccomp(x32): {e}"))
     }
 
-    fn apply_clone3_enosys_filter(arch: TargetArch) -> Result<(), String> {
+    fn build_clone3_enosys_bpf(arch: TargetArch) -> Result<BpfProgram, String> {
         let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
         rules.insert(libc::SYS_clone3, Vec::new());
         let filter = SeccompFilter::new(
@@ -921,9 +926,13 @@ mod linux {
             arch,
         )
         .map_err(|e| format!("seccomp(clone3): {e}"))?;
-        let prog: BpfProgram = filter
+        filter
             .try_into()
-            .map_err(|e| format!("seccomp(clone3 bpf): {e}"))?;
+            .map_err(|e| format!("seccomp(clone3 bpf): {e}"))
+    }
+
+    fn apply_clone3_enosys_filter(arch: TargetArch) -> Result<(), String> {
+        let prog = build_clone3_enosys_bpf(arch)?;
         seccompiler::apply_filter(&prog).map_err(|e| format!("seccomp(clone3 apply): {e}"))
     }
 
@@ -978,10 +987,7 @@ mod linux {
         Ok(())
     }
 
-    fn apply_compile_seccomp() -> Result<(), String> {
-        let arch = target_arch()?;
-        let self_pid = u64::from(std::process::id());
-
+    fn build_compile_seccomp_bpf(arch: TargetArch, self_pid: u64) -> Result<BpfProgram, String> {
         let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
         for &nr in REFUSED_SYSCALLS {
             rules.insert(nr, Vec::new());
@@ -1012,9 +1018,15 @@ mod linux {
             arch,
         )
         .map_err(|e| format!("seccomp(compile): {e}"))?;
-        let prog: BpfProgram = filter
+        filter
             .try_into()
-            .map_err(|e| format!("seccomp(compile bpf): {e}"))?;
+            .map_err(|e| format!("seccomp(compile bpf): {e}"))
+    }
+
+    fn apply_compile_seccomp() -> Result<(), String> {
+        let arch = target_arch()?;
+        let self_pid = u64::from(std::process::id());
+        let prog = build_compile_seccomp_bpf(arch, self_pid)?;
 
         #[cfg(target_arch = "x86_64")]
         apply_x32_kill_filter()?;
@@ -1022,13 +1034,12 @@ mod linux {
         seccompiler::apply_filter(&prog).map_err(|e| format!("seccomp(compile apply): {e}"))
     }
 
-    fn apply_command_seccomp(
+    fn build_command_seccomp_bpf(
+        arch: TargetArch,
         parent_pid: u32,
         allow_loopback: bool,
         allow_bind: bool,
-    ) -> Result<(), String> {
-        let arch = target_arch()?;
-
+    ) -> Result<BpfProgram, String> {
         let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
         for &nr in REFUSED_SYSCALLS {
             if nr == libc::SYS_socketpair || nr == libc::SYS_sendto {
@@ -1147,9 +1158,18 @@ mod linux {
             arch,
         )
         .map_err(|e| format!("seccomp(command): {e}"))?;
-        let prog: BpfProgram = filter
+        filter
             .try_into()
-            .map_err(|e| format!("seccomp(command bpf): {e}"))?;
+            .map_err(|e| format!("seccomp(command bpf): {e}"))
+    }
+
+    fn apply_command_seccomp(
+        parent_pid: u32,
+        allow_loopback: bool,
+        allow_bind: bool,
+    ) -> Result<(), String> {
+        let arch = target_arch()?;
+        let prog = build_command_seccomp_bpf(arch, parent_pid, allow_loopback, allow_bind)?;
 
         #[cfg(target_arch = "x86_64")]
         apply_x32_kill_filter()?;
@@ -1157,14 +1177,12 @@ mod linux {
         seccompiler::apply_filter(&prog).map_err(|e| format!("seccomp(command apply): {e}"))
     }
 
-    pub(super) fn confine_compile_child_linux(
+    fn build_compile_landlock_ruleset(
         executable: &Path,
         work_dir: &Path,
         library: Option<&Path>,
         read_files: &[&Path],
-    ) -> Result<(), String> {
-        rustix::thread::set_no_new_privs(true).map_err(|e| format!("no_new_privs: {e}"))?;
-
+    ) -> Result<RulesetCreated, String> {
         let mut ruleset = create_ruleset_v3_to_v6(false)?;
         for sys in ["/usr", "/lib", "/lib64", "/etc/ld.so.cache"] {
             ruleset = allow_path(ruleset, Path::new(sys), SYSTEM_READ)?;
@@ -1177,19 +1195,30 @@ mod linux {
             ruleset = allow_path(ruleset, rf, BitFlags::from(AccessFs::ReadFile))?;
         }
         ruleset = allow_path(ruleset, work_dir, COMPILE_OWN)?;
-        ruleset = allow_path(
+        allow_path(
             ruleset,
             Path::new("/dev/null"),
             AccessFs::ReadFile | AccessFs::WriteFile,
-        )?;
+        )
+    }
 
+    pub(super) fn confine_compile_child_linux(
+        executable: &Path,
+        work_dir: &Path,
+        library: Option<&Path>,
+        read_files: &[&Path],
+    ) -> Result<(), String> {
+        rustix::thread::set_no_new_privs(true).map_err(|e| format!("no_new_privs: {e}"))?;
+
+        let ruleset = build_compile_landlock_ruleset(executable, work_dir, library, read_files)?;
         finish_landlock(ruleset)?;
         apply_compile_seccomp()
     }
 
-    fn apply_sandbox_net_seccomp() -> Result<(), String> {
-        let arch = target_arch()?;
-        let self_pid = u64::from(std::process::id());
+    fn build_sandbox_net_seccomp_bpf(
+        arch: TargetArch,
+        self_pid: u64,
+    ) -> Result<BpfProgram, String> {
         let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
         for &nr in REFUSED_SYSCALLS {
             if matches!(
@@ -1229,25 +1258,29 @@ mod linux {
             arch,
         )
         .map_err(|e| format!("seccomp(sandbox): {e}"))?;
-        let prog: BpfProgram = filter
+        filter
             .try_into()
-            .map_err(|e| format!("seccomp(sandbox bpf): {e}"))?;
+            .map_err(|e| format!("seccomp(sandbox bpf): {e}"))
+    }
+
+    fn apply_sandbox_net_seccomp() -> Result<(), String> {
+        let arch = target_arch()?;
+        let self_pid = u64::from(std::process::id());
+        let prog = build_sandbox_net_seccomp_bpf(arch, self_pid)?;
         #[cfg(target_arch = "x86_64")]
         apply_x32_kill_filter()?;
         apply_clone3_enosys_filter(arch)?;
         seccompiler::apply_filter(&prog).map_err(|e| format!("seccomp(sandbox apply): {e}"))
     }
 
-    pub(super) fn confine_sandbox_child_linux(
+    fn build_sandbox_landlock_ruleset(
         executable: &Path,
         root_dir: Option<&Path>,
         read_only: bool,
         allow_network: bool,
         library: Option<&Path>,
         read_files: &[&Path],
-    ) -> Result<(), String> {
-        rustix::thread::set_no_new_privs(true).map_err(|e| format!("no_new_privs: {e}"))?;
-
+    ) -> Result<RulesetCreated, String> {
         let mut ruleset = if allow_network {
             Ruleset::default()
                 .set_compatibility(CompatLevel::HardRequirement)
@@ -1305,12 +1338,31 @@ mod linux {
             Path::new("/dev/null"),
             AccessFs::ReadFile | AccessFs::WriteFile,
         )?;
-        ruleset = allow_path(
+        allow_path(
             ruleset,
             Path::new("/dev/urandom"),
             BitFlags::from(AccessFs::ReadFile),
-        )?;
+        )
+    }
 
+    pub(super) fn confine_sandbox_child_linux(
+        executable: &Path,
+        root_dir: Option<&Path>,
+        read_only: bool,
+        allow_network: bool,
+        library: Option<&Path>,
+        read_files: &[&Path],
+    ) -> Result<(), String> {
+        rustix::thread::set_no_new_privs(true).map_err(|e| format!("no_new_privs: {e}"))?;
+
+        let ruleset = build_sandbox_landlock_ruleset(
+            executable,
+            root_dir,
+            read_only,
+            allow_network,
+            library,
+            read_files,
+        )?;
         finish_landlock(ruleset)?;
         if allow_network {
             apply_sandbox_net_seccomp()
@@ -1330,17 +1382,14 @@ mod linux {
         Some(std::path::PathBuf::from(&s[..idx + marker.len() - 1]))
     }
 
-    pub(super) fn confine_command_child_linux(
+    fn build_command_landlock_ruleset(
         executable: &Path,
         work_dir: &Path,
         tmp_dir: &Path,
-        parent_pid: u32,
         allow_loopback: bool,
         loopback_ports_filter: Option<&[u16]>,
         paths: &[super::CommandPath],
-    ) -> Result<(), String> {
-        rustix::thread::set_no_new_privs(true).map_err(|e| format!("no_new_privs: {e}"))?;
-
+    ) -> Result<(RulesetCreated, bool), String> {
         let mut loopback_ports = if allow_loopback {
             collect_loopback_listen_ports()
         } else {
@@ -1408,8 +1457,285 @@ mod linux {
             Path::new("/dev/urandom"),
             BitFlags::from(AccessFs::ReadFile),
         )?;
+        Ok((ruleset, allow_bind))
+    }
 
+    pub(super) fn confine_command_child_linux(
+        executable: &Path,
+        work_dir: &Path,
+        tmp_dir: &Path,
+        parent_pid: u32,
+        allow_loopback: bool,
+        loopback_ports_filter: Option<&[u16]>,
+        paths: &[super::CommandPath],
+    ) -> Result<(), String> {
+        rustix::thread::set_no_new_privs(true).map_err(|e| format!("no_new_privs: {e}"))?;
+
+        let (ruleset, allow_bind) = build_command_landlock_ruleset(
+            executable,
+            work_dir,
+            tmp_dir,
+            allow_loopback,
+            loopback_ports_filter,
+            paths,
+        )?;
         finish_landlock(ruleset)?;
         apply_command_seccomp(parent_pid, allow_loopback, allow_bind)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::net::TcpListener;
+        use std::os::unix::fs::MetadataExt;
+        use std::path::Path;
+
+        use super::*;
+
+        #[test]
+        fn linux_seccomp_bpf_builders_compile_for_every_profile() {
+            let arch = target_arch().expect("supported linux arch");
+            let pid = u64::from(std::process::id());
+            #[cfg(target_arch = "x86_64")]
+            assert_eq!(build_x32_kill_bpf().len(), 4);
+            assert!(
+                !build_clone3_enosys_bpf(arch)
+                    .expect("clone3 bpf")
+                    .is_empty()
+            );
+            assert!(
+                !build_compile_seccomp_bpf(arch, pid)
+                    .expect("compile bpf")
+                    .is_empty()
+            );
+            assert!(
+                !build_sandbox_net_seccomp_bpf(arch, pid)
+                    .expect("sandbox net bpf")
+                    .is_empty()
+            );
+            for (loopback, bind) in [(false, false), (true, false), (true, true)] {
+                let prog = build_command_seccomp_bpf(arch, std::process::id(), loopback, bind)
+                    .expect("command bpf");
+                assert!(!prog.is_empty());
+            }
+        }
+
+        #[test]
+        fn linux_extract_local_bin_dir_and_loopback_port_discovery() {
+            assert_eq!(
+                extract_local_bin_dir(Path::new("/home/u/.local/bin/tool")),
+                Some(std::path::PathBuf::from("/home/u/.local/bin"))
+            );
+            assert_eq!(
+                extract_local_bin_dir(Path::new("/home/u/.local/bin/sub/tool")),
+                None
+            );
+            assert_eq!(extract_local_bin_dir(Path::new("/usr/bin/env")), None);
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let port = listener.local_addr().expect("local addr").port();
+            let ports = collect_loopback_listen_ports();
+            assert!(ports.contains(&port), "port {port} missing from {ports:?}");
+            drop(listener);
+        }
+
+        #[test]
+        fn linux_landlock_ruleset_builders_enforce_grants_and_identity_checks() {
+            if !can_confine_linux() {
+                return;
+            }
+            let dir = std::env::temp_dir().join(format!("mo-confine-ll-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let work = dir.join("work");
+            let tmp = dir.join("tmp");
+            let lib = dir.join("lib");
+            std::fs::create_dir_all(&work).expect("work");
+            std::fs::create_dir_all(&tmp).expect("tmp");
+            std::fs::create_dir_all(&lib).expect("lib");
+            let extra_file = dir.join("grant.txt");
+            std::fs::write(&extra_file, b"ok").expect("write grant");
+            let exe = std::env::current_exe().expect("current exe");
+            let file_meta = std::fs::metadata(&extra_file).expect("meta");
+            let dir_meta = std::fs::metadata(&lib).expect("dir meta");
+
+            let _ = build_compile_landlock_ruleset(&exe, &work, Some(&lib), &[&extra_file])
+                .expect("compile ruleset");
+            let _ = build_sandbox_landlock_ruleset(
+                &exe,
+                Some(&work),
+                true,
+                false,
+                Some(&lib),
+                &[&extra_file],
+            )
+            .expect("sandbox ro ruleset");
+            let _ = build_sandbox_landlock_ruleset(
+                &exe,
+                Some(&work),
+                false,
+                true,
+                None,
+                &[&extra_file],
+            )
+            .expect("sandbox rw+net ruleset");
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            let port = listener.local_addr().expect("local addr").port();
+            let valid_grants = vec![
+                super::super::CommandPath {
+                    path: extra_file.clone(),
+                    device: i128::from(file_meta.dev()),
+                    inode: i128::from(file_meta.ino()),
+                    writable: false,
+                },
+                super::super::CommandPath {
+                    path: lib.clone(),
+                    device: i128::from(dir_meta.dev()),
+                    inode: i128::from(dir_meta.ino()),
+                    writable: true,
+                },
+            ];
+            let (_, allow_bind) =
+                build_command_landlock_ruleset(&exe, &work, &tmp, true, None, &valid_grants)
+                    .expect("command loopback unnarrowed");
+            assert!(allow_bind);
+
+            let (_, allow_bind_filtered) = build_command_landlock_ruleset(
+                &exe,
+                &work,
+                &tmp,
+                true,
+                Some(&[port]),
+                &valid_grants,
+            )
+            .expect("command loopback port-filtered");
+            assert!(!allow_bind_filtered);
+
+            let mismatched = vec![super::super::CommandPath {
+                path: extra_file.clone(),
+                device: i128::from(file_meta.dev()),
+                inode: i128::from(file_meta.ino()).wrapping_add(1),
+                writable: false,
+            }];
+            let res = build_command_landlock_ruleset(&exe, &work, &tmp, false, None, &mismatched);
+            assert!(res.is_err(), "changed inode must be rejected");
+            if let Err(err) = res {
+                assert!(err.contains("path grant changed"), "{err}");
+            }
+
+            let missing = vec![super::super::CommandPath {
+                path: dir.join("missing-grant.txt"),
+                device: 0,
+                inode: 0,
+                writable: false,
+            }];
+            let res = build_command_landlock_ruleset(&exe, &work, &tmp, false, None, &missing);
+            assert!(res.is_err(), "missing grant must be rejected");
+            if let Err(err) = res {
+                assert!(err.contains("could not open path grant"), "{err}");
+            }
+
+            drop(listener);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::ffi::OsString;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn exec_deadline_roundtrip_and_rejects_invalid_inputs() {
+        let d = ExecDeadline::after(Duration::from_secs(60)).expect("deadline");
+        assert!(d.remaining().is_some());
+        let encoded = OsString::from(d.argument());
+        let parsed = ExecDeadline::parse(&encoded).expect("parse valid deadline");
+        assert_eq!(parsed.argument(), d.argument());
+
+        for bad in ["", "abc:1", "1:abc", "-1:0", "1:-5", "1:1000000000", "123"] {
+            assert!(
+                ExecDeadline::parse(&OsString::from(bad)).is_none(),
+                "expected invalid deadline: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn trampoline_dispatch_rejects_malformed_arguments_cleanly() {
+        assert!(
+            maybe_run_command_trampoline([OsString::from("mo"), OsString::from("run")]).is_none()
+        );
+
+        let cases: &[&[&str]] = &[
+            &["--exec-deadline", "bad"],
+            &["--loopback-ports", ""],
+            &["--loopback-ports", "0"],
+            &["--loopback-ports", "notaport"],
+            &["--workspace-path", "/tmp"],
+            &["--read-path", "/tmp", "baddev", "1"],
+            &["--unknown-flag"],
+            &[
+                "--confine",
+                "--no-confine",
+                "--allow-loopback",
+                "--",
+                "arg1",
+            ],
+            &[
+                "--dev",
+                "999999999",
+                "--ino",
+                "999999999",
+                "--workdir",
+                "/tmp",
+                "--tmpdir",
+                "/tmp",
+                "--cpu",
+                "5",
+                "--mem",
+                "1048576",
+                "--ppid",
+                "1",
+                "--exe",
+                "/bin/true",
+            ],
+        ];
+        for args in cases {
+            let mut full = vec![
+                OsString::from("mo"),
+                OsString::from(INTERNAL_COMMAND_TRAMPOLINE_ARG),
+            ];
+            full.extend(args.iter().map(OsString::from));
+            let code = maybe_run_command_trampoline(full).expect("trampoline handled");
+            assert_eq!(code, ExitCode::from(1), "case {args:?}");
+        }
+
+        let mut too_many = vec![
+            OsString::from("mo"),
+            OsString::from(INTERNAL_COMMAND_TRAMPOLINE_ARG),
+        ];
+        for _ in 0..=mo_def::limits::MO_LIMIT_COMMAND_EXTRA_PATHS {
+            too_many.extend([
+                OsString::from("--read-path"),
+                OsString::from("/tmp"),
+                OsString::from("1"),
+                OsString::from("2"),
+            ]);
+        }
+        assert_eq!(
+            maybe_run_command_trampoline(too_many),
+            Some(ExitCode::from(1))
+        );
+
+        let (a, mut b) = UnixStream::pair().expect("socketpair");
+        write_exec_failure(&a, "test failure");
+        drop(a);
+        let mut buf = String::new();
+        std::io::Read::read_to_string(&mut b, &mut buf).expect("read status");
+        assert_eq!(buf, "test failure");
     }
 }

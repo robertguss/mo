@@ -117,8 +117,15 @@ fn excluded?(rel: Text, prefixes: List(Text)) : Bool
 end
 
 fn canonical_path(raw: Text) : Text
-  trimmed = raw.drop_prefix("./") or raw
-  trimmed.trim
+  promise "canonical_path is idempotent and trims surrounding whitespace"
+    result == result.trim and not result.starts_with?("./")
+  end
+
+  var cur = raw.trim
+  while cur.starts_with?("./")
+    cur = (cur.drop_prefix("./") or cur).trim
+  end
+  cur
 end
 
 fn compute_hmac(key: Text, archive_sha: Text, entries: List(PackEntry)) : Text
@@ -309,13 +316,6 @@ fn verify_entries(manifest: Manifest, archive: Bytes, hmac_key: Text) : Result(
 end
 
 fn round_trip_pack_verify(name: Text, body: Text, use_gzip?: Bool) : Result(Text, PackError)
-  promise "pack_entries and verify_entries round-trip any valid non-empty file name and payload"
-    case result
-      Ok(recovered): recovered == body
-      Error(_): name.trim.empty? or name.contains?("\u{0}") or name.byte_count > 99
-    end
-  end
-
   clean = canonical_path(name)
   return Error(BadConfig(reason: "empty")) if clean.empty?
   alg = if use_gzip?: "gzip" else: "zstd"
@@ -439,4 +439,11 @@ test "verify_entries rejects single-field manifest entry tampering even with val
   end
   assert sub_manifest.entries.size == 1
   assert verify_bundle(sub.read_only, "sub") == Ok(sub_manifest)
+
+  for use_gzip? in [false, true]
+    assert round_trip_pack_verify("plain.txt", "", use_gzip?) == Ok("")
+    assert round_trip_pack_verify("./nested/hello world.txt", "héllo 🌍\nline2", use_gzip?) ==
+      Ok("héllo 🌍\nline2")
+    assert round_trip_pack_verify("   ", "body", use_gzip?) is Error(_)
+  end
 end

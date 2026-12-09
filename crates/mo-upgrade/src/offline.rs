@@ -1964,3 +1964,240 @@ pub fn run_query(opts: &QueryOptions<'_>, output: &mut dyn Write, errors: &mut d
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compile_actor_image(src: &str) -> Image {
+        let dir = std::env::temp_dir().join(format!(
+            "mo-offline-unit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let entry = dir.join("main.mo");
+        std::fs::write(&entry, src).expect("write");
+        let mut sources = SourceMap::new();
+        let mut diags = DiagBag::new();
+        let opts = LoadOptions {
+            library: LibraryMode::Embedded {
+                library: default_embedded_library(),
+                entry_root: default_library_root(),
+            },
+            upgrade: false,
+            syntax_arena_limit: MO_CLI_CHECK_SIZE as usize,
+        };
+        let modules = load_program_bytes(
+            &mut sources,
+            entry.as_os_str().as_encoded_bytes(),
+            &opts,
+            &mut diags,
+        )
+        .expect("load");
+        let checked = check_program(Some(&sources), modules, &mut diags).expect("check");
+        let lowered = lower_services(&checked, Some(&sources), &mut diags).expect("lower");
+        assert!(check_program_services(
+            &lowered.arena,
+            &lowered.program,
+            Some(&lowered.services),
+            &mut diags
+        ));
+        let wire = compile_services(
+            &lowered.arena,
+            &lowered.program,
+            Some(&lowered.services),
+            &mut diags,
+        )
+        .expect("compile");
+        let bc = load_bytecode(&wire).expect("bytecode");
+        let _ = std::fs::remove_dir_all(&dir);
+        Image::init(bc, Limits::default()).expect("image")
+    }
+
+    fn base_record(timer: bool, handler: u32, arguments: Vec<Vec<u8>>) -> FailureRecord {
+        FailureRecord {
+            id: 1,
+            sequence: 1,
+            arrival: 0,
+            timer,
+            handler,
+            name: "h".to_string(),
+            read_only: false,
+            arguments,
+            signature_version: 1,
+            class: 0,
+            reason: "stop".to_string(),
+            limit: String::new(),
+            limit_value: 0,
+            function: 0,
+            file: 0,
+            start: 0,
+            end: 0,
+            work: 0,
+            heap: 0,
+            stack: 0,
+            depth: 0,
+            saved: 0,
+            program: 0,
+            build: [0u8; 32],
+            label: "test".to_string(),
+            schema: [0u8; 32],
+            context_status: FailureContextStatus::Complete,
+            context: String::new(),
+        }
+    }
+
+    #[test]
+    fn offline_call_handles_timers_tools_errors_stops_and_invalid_inputs() {
+        let src = r#"module Main
+
+durable actor Boxed
+  state Int = 5
+  calls bump, peek, fallible, explode
+  every 5.seconds tick
+end
+
+fn bump(s: Int, _now: Time, n: Int) : (Int, Int)
+  (s + n, s + n)
+end
+
+fn peek(s: Int, _now: Time) : Text
+  s.to_text
+end
+
+fn fallible(s: Int, _now: Time, n: Int) : Result((Int, Int), Text)
+  if n < 0
+    Error("neg")
+  else
+    Ok((s + n, s + n))
+  end
+end
+
+fn explode(_s: Int, _now: Time) : Text
+  stop "boom"
+end
+
+fn tick(s: Int, _now: Time) : Int
+  s + 1
+end
+"#;
+        let image = compile_actor_image(src);
+        let file = image.file();
+        let svc = &file.services[0];
+        let mut state_bytes = Vec::new();
+        encode_value(
+            &file.types,
+            svc.state_type,
+            &Value::Int(10),
+            &mut state_bytes,
+        )
+        .expect("encode state");
+        let mut arg_pos = Vec::new();
+        encode_value(&file.types, svc.state_type, &Value::Int(3), &mut arg_pos)
+            .expect("encode pos");
+        let mut arg_neg = Vec::new();
+        encode_value(&file.types, svc.state_type, &Value::Int(-1), &mut arg_neg)
+            .expect("encode neg");
+
+        let mut bad_time = base_record(false, 0, vec![arg_pos.clone()]);
+        bad_time.arrival = MO_TIME_MIN_US - 1;
+        assert_eq!(
+            offline_call(&image, 0, 0, &state_bytes, &bad_time)
+                .outcome
+                .status,
+            OutcomeStatus::Refused
+        );
+
+        let rec_bump = base_record(false, 0, vec![arg_pos.clone()]);
+        assert_eq!(
+            offline_call(&image, 0, 0, b"corrupt", &rec_bump)
+                .outcome
+                .status,
+            OutcomeStatus::Refused
+        );
+
+        assert_eq!(
+            offline_call(&image, 0, 99, &state_bytes, &base_record(true, 99, vec![]))
+                .outcome
+                .status,
+            OutcomeStatus::Refused
+        );
+        assert_eq!(
+            offline_call(
+                &image,
+                0,
+                0,
+                &state_bytes,
+                &base_record(true, 0, vec![arg_pos.clone()])
+            )
+            .outcome
+            .status,
+            OutcomeStatus::Refused
+        );
+        assert_eq!(
+            offline_call(&image, 0, 99, &state_bytes, &base_record(false, 99, vec![]))
+                .outcome
+                .status,
+            OutcomeStatus::Refused
+        );
+        assert_eq!(
+            offline_call(&image, 0, 0, &state_bytes, &base_record(false, 0, vec![]))
+                .outcome
+                .status,
+            OutcomeStatus::Refused
+        );
+        assert_eq!(
+            offline_call(
+                &image,
+                0,
+                0,
+                &state_bytes,
+                &base_record(false, 0, vec![b"bad".to_vec()])
+            )
+            .outcome
+            .status,
+            OutcomeStatus::Refused
+        );
+
+        let r_timer = offline_call(&image, 0, 0, &state_bytes, &base_record(true, 0, vec![]));
+        assert_eq!(r_timer.outcome.status, OutcomeStatus::Succeeded);
+        assert!(r_timer.outcome.state_changed);
+
+        let r_bump = offline_call(&image, 0, 0, &state_bytes, &rec_bump);
+        assert_eq!(r_bump.outcome.status, OutcomeStatus::Succeeded);
+        assert!(r_bump.outcome.state_changed);
+
+        let r_peek = offline_call(&image, 0, 1, &state_bytes, &base_record(false, 1, vec![]));
+        assert_eq!(r_peek.outcome.status, OutcomeStatus::Succeeded);
+        assert!(!r_peek.outcome.state_changed);
+
+        let r_fall_ok = offline_call(
+            &image,
+            0,
+            2,
+            &state_bytes,
+            &base_record(false, 2, vec![arg_pos]),
+        );
+        assert_eq!(r_fall_ok.outcome.status, OutcomeStatus::Succeeded);
+        assert_eq!(r_fall_ok.outcome.reply, ReplyKind::Ok);
+        assert!(r_fall_ok.outcome.state_changed);
+
+        let r_fall_err = offline_call(
+            &image,
+            0,
+            2,
+            &state_bytes,
+            &base_record(false, 2, vec![arg_neg]),
+        );
+        assert_eq!(r_fall_err.outcome.status, OutcomeStatus::Succeeded);
+        assert_eq!(r_fall_err.outcome.reply, ReplyKind::Error);
+        assert!(!r_fall_err.outcome.state_changed);
+
+        let r_boom = offline_call(&image, 0, 3, &state_bytes, &base_record(false, 3, vec![]));
+        assert_eq!(r_boom.outcome.status, OutcomeStatus::Defect);
+    }
+}

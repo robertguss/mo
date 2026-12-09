@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 
 use mo_base::{DiagBag, SourceMap};
 use mo_check::{LoadOptions, load_bundle_with_library};
-use mo_def::ErrorCode;
 use mo_syntax::{SyntaxKind, parse_module};
 
 use crate::binary::bundle::read_bundle;
@@ -199,16 +198,25 @@ pub(crate) fn resolve_actor_identity(
 pub(crate) fn uses_retired_service(bundle: &[u8]) -> bool {
     read_bundle(bundle).is_some_and(|bundle| {
         bundle.files.into_iter().any(|f| {
+            let has_top_level_service = std::str::from_utf8(&f.content).is_ok_and(|text| {
+                text.lines().any(|line| {
+                    let trimmed = line.trim_end();
+                    trimmed == "service"
+                        || trimmed
+                            .strip_prefix("service")
+                            .is_some_and(|rest| rest.starts_with([' ', '\t']))
+                })
+            });
+            if !has_top_level_service {
+                return false;
+            }
             let mut sources = SourceMap::new();
             let Ok(id) = sources.add_bytes(f.path.into_bytes(), f.content) else {
                 return false;
             };
             let mut diags = DiagBag::new();
-            let _ = parse_module(&sources, id, &mut diags);
-            diags
-                .items()
-                .iter()
-                .any(|d| d.code == ErrorCode::ServiceBlock)
+            let parsed = parse_module(&sources, id, &mut diags);
+            parsed.is_none() || !diags.is_empty()
         })
     })
 }
@@ -732,4 +740,357 @@ pub fn resolve_offline_actor_store(
         data_dir.display(),
         names.join(", ")
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+    use crate::binary::bundle::{BundleFile, write_bundle};
+    use crate::binary::compile_context::write_compile_context;
+    use crate::store::programs::StoredProgram;
+    use crate::store::{ServiceStore, StoreRecord, StoreRecordKind};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir()
+                .join(format!("mo-store-path-{tag}-{}-{n}", std::process::id()));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).expect("mkdir");
+            Self(p)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const SINGLE_ACTOR_SRC: &str = "module Alpha\nstruct S\n  x: Int\nend\ndurable actor Worker\n  state S = S(x: 0)\n  calls get\nend\nfn get(s: S, _now: Time) : Int\n  s.x\nend\nfn main(console: Console) : Unit\n  console.print(\"ok\")\nend\n";
+    const DUAL_ACTOR_SRC: &str = "module Dual\nstruct S\n  x: Int\nend\ndurable actor One\n  state S = S(x: 0)\n  calls get1\nend\ndurable actor Two\n  state S = S(x: 0)\n  calls get2\nend\nfn get1(s: S, _now: Time) : Int\n  s.x\nend\nfn get2(s: S, _now: Time) : Int\n  s.x\nend\n";
+    const RETIRED_SERVICE_SRC: &str = "module Legacy\nservice Old\n  state Int = 0\nend\n";
+
+    fn make_bundle(entry: &str, files: &[(&str, &str)]) -> (Vec<u8>, [u8; 32]) {
+        let bf: Vec<BundleFile> = files
+            .iter()
+            .map(|(p, c)| BundleFile {
+                path: (*p).to_string(),
+                content: c.as_bytes().to_vec(),
+            })
+            .collect();
+        write_bundle(entry, &bf).expect("valid bundle")
+    }
+
+    fn init_store(path: &Path, owner: Option<&str>, bundle: Vec<u8>, digest: [u8; 32]) {
+        let mut store = ServiceStore::open(Some(path)).expect("open store");
+        store.pending_owner = owner.map(ToString::to_string);
+        let (context, context_digest) =
+            write_compile_context("", &[], None).expect("empty compile context");
+        let prog = StoredProgram {
+            source: digest,
+            build: [2; 32],
+            schema: [3; 32],
+            context_digest,
+            image: 7,
+            ordinal: 0,
+            bundle,
+            context,
+        };
+        let snap = StoreRecord {
+            kind: StoreRecordKind::State,
+            sequence: 0,
+            image: 7,
+            bytes: vec![1, 2, 3],
+        };
+        store.record_program(&prog, &snap).expect("record_program");
+    }
+
+    #[test]
+    fn validate_actor_name_and_ensure_private_dir_enforce_boundaries() {
+        assert!(validate_actor_name("Worker_1-a").is_ok());
+        for bad in ["", ".", "..", "a/b", "a b", "a.b", "../escape"] {
+            assert!(validate_actor_name(bad).is_err(), "expected invalid: {bad}");
+        }
+
+        let tmp = TempDir::new("dir");
+        let sub = tmp.0.join("actors");
+        ensure_private_dir(&sub).expect("create private dir");
+        assert!(sub.is_dir());
+
+        let file = tmp.0.join("not-a-dir");
+        fs::write(&file, b"x").expect("write file");
+        assert!(ensure_private_dir(&file).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = tmp.0.join("link-dir");
+            std::os::unix::fs::symlink(&sub, &link).expect("symlink");
+            assert!(ensure_private_dir(&link).is_err());
+        }
+    }
+
+    #[test]
+    fn bundle_actor_inspection_and_identity_resolution() {
+        let (single, _) = make_bundle("alpha.mo", &[("alpha.mo", SINGLE_ACTOR_SRC)]);
+        let (has_main, actors) = inspect_bundle_actors(&single).expect("inspect single");
+        assert!(has_main);
+        assert_eq!(actors, vec!["Worker"]);
+        assert_eq!(
+            resolve_durable_actor_module(&single, "Worker").as_deref(),
+            Some("Alpha")
+        );
+        assert_eq!(
+            resolve_durable_actor_module(&single, "Alpha.Worker").as_deref(),
+            Some("Alpha")
+        );
+        assert_eq!(
+            resolve_durable_actor_module(&single, "Alpha").as_deref(),
+            Some("Alpha")
+        );
+        assert_eq!(resolve_durable_actor_module(&single, "Missing"), None);
+        assert!(!uses_retired_service(&single));
+
+        let (with_manifest, _) = make_bundle(
+            "alpha.mo",
+            &[
+                ("mo.toml", "[package]\nname = \"alpha\"\n"),
+                ("alpha.mo", SINGLE_ACTOR_SRC),
+            ],
+        );
+        let (manifest_main, manifest_actors) =
+            inspect_bundle_actors(&with_manifest).expect("inspect manifest bundle");
+        assert!(manifest_main);
+        assert_eq!(manifest_actors, vec!["Worker"]);
+
+        let (dual, _) = make_bundle("dual.mo", &[("dual.mo", DUAL_ACTOR_SRC)]);
+        assert_eq!(resolve_actor_identity(&dual, None), None);
+        assert_eq!(
+            resolve_actor_identity(&dual, Some("Two")),
+            Some(("Dual".to_string(), "Two".to_string()))
+        );
+
+        let (retired, _) = make_bundle("legacy.mo", &[("legacy.mo", RETIRED_SERVICE_SRC)]);
+        assert!(uses_retired_service(&retired));
+    }
+
+    #[test]
+    fn legacy_and_symlinked_stores_are_refused() {
+        let tmp = TempDir::new("legacy");
+        assert!(refuse_legacy_actor_store(&tmp.0).is_ok());
+
+        let legacy_file = tmp.0.join("actors.sqlite");
+        fs::write(&legacy_file, b"old").expect("write legacy");
+        let err = refuse_legacy_actor_store(&tmp.0).expect_err("legacy refused");
+        assert!(err.contains("legacy durable actor snapshots"), "{err}");
+
+        #[cfg(unix)]
+        {
+            let tmp2 = TempDir::new("symlink");
+            let real = tmp2.0.join("real.sqlite");
+            fs::write(&real, b"x").expect("write real");
+            let sym = tmp2.0.join("service.sqlite");
+            std::os::unix::fs::symlink(&real, &sym).expect("symlink");
+            assert!(resolve_durable_actor_stores(&tmp2.0, &[(0, "Worker".to_string())]).is_err());
+            assert!(discover_durable_actor_stores(&tmp2.0).is_err());
+            assert!(discover_durable_actor_stores_wait(&tmp2.0).is_err());
+            assert!(list_probe_store_paths(&tmp2.0).is_err());
+            assert!(resolve_offline_actor_store(&tmp2.0, None).is_err());
+        }
+    }
+
+    #[test]
+    fn resolve_discover_and_offline_paths_across_single_and_multi_actor_layouts() {
+        let tmp = TempDir::new("multi");
+        let (single_b, single_d) = make_bundle("alpha.mo", &[("alpha.mo", SINGLE_ACTOR_SRC)]);
+        let (dual_b, dual_d) = make_bundle("dual.mo", &[("dual.mo", DUAL_ACTOR_SRC)]);
+        let (retired_b, retired_d) =
+            make_bundle("legacy.mo", &[("legacy.mo", RETIRED_SERVICE_SRC)]);
+
+        assert!(
+            resolve_durable_actor_stores(&tmp.0, &[])
+                .expect("empty")
+                .is_empty()
+        );
+        assert!(
+            resolve_durable_actor_stores_wait(&tmp.0, &[])
+                .expect("empty wait")
+                .is_empty()
+        );
+
+        let svc_path = tmp.0.join("service.sqlite");
+        init_store(&svc_path, Some("Alpha.Worker"), single_b.clone(), single_d);
+
+        let actors_dir = tmp.0.join("actors");
+        ensure_private_dir(&actors_dir).expect("actors dir");
+        let two_path = actors_dir.join("Two.sqlite");
+        init_store(&two_path, Some("Dual.Two"), dual_b.clone(), dual_d);
+
+        let probes = list_probe_store_paths(&tmp.0).expect("probe paths");
+        assert_eq!(probes, vec![svc_path.clone(), two_path.clone()]);
+
+        let disc = discover_durable_actor_stores(&tmp.0).expect("discover");
+        assert_eq!(
+            disc,
+            vec![
+                (Some("Worker".to_string()), svc_path.clone()),
+                (Some("Two".to_string()), two_path.clone()),
+            ]
+        );
+        let disc_wait = discover_durable_actor_stores_wait(&tmp.0).expect("discover wait");
+        assert_eq!(disc_wait, disc);
+
+        let multi = resolve_durable_actor_stores(
+            &tmp.0,
+            &[(0, "Worker".to_string()), (1, "Two".to_string())],
+        )
+        .expect("resolve multi");
+        assert_eq!(multi[0].2, svc_path);
+        assert_eq!(multi[1].2, two_path);
+
+        let multi_wait = resolve_durable_actor_stores_wait(
+            &tmp.0,
+            &[(0, "Worker".to_string()), (1, "Two".to_string())],
+        )
+        .expect("resolve multi wait");
+        assert_eq!(multi_wait, multi);
+
+        assert!(
+            resolve_durable_actor_stores(
+                &tmp.0,
+                &[(0, "Worker".to_string()), (1, "Worker".to_string())],
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_durable_actor_stores_wait(
+                &tmp.0,
+                &[(0, "Worker".to_string()), (1, "Worker".to_string())],
+            )
+            .is_err()
+        );
+
+        let dup_worker = actors_dir.join("Worker.sqlite");
+        init_store(
+            &dup_worker,
+            Some("Alpha.Worker"),
+            single_b.clone(),
+            single_d,
+        );
+        let conflict = resolve_durable_actor_stores(&tmp.0, &[(0, "Worker".to_string())])
+            .expect_err("ambiguous dual store");
+        assert!(
+            conflict.contains("cannot choose between two stores"),
+            "{conflict}"
+        );
+        let (_, conflict_wait) =
+            resolve_durable_actor_stores_wait(&tmp.0, &[(0, "Worker".to_string())])
+                .expect_err("ambiguous dual store wait");
+        assert!(
+            conflict_wait.contains("cannot choose between two stores"),
+            "{conflict_wait}"
+        );
+        fs::remove_file(&dup_worker).expect("remove dup");
+
+        let single_two = resolve_durable_actor_stores(&tmp.0, &[(1, "Two".to_string())])
+            .expect("single actor in actors/ with different owner in service.sqlite");
+        assert_eq!(single_two[0].2, two_path);
+        let single_two_wait = resolve_durable_actor_stores_wait(&tmp.0, &[(1, "Two".to_string())])
+            .expect("single actor wait");
+        assert_eq!(single_two_wait, single_two);
+
+        assert_eq!(
+            resolve_single_serve_store_wait(&tmp.0, Some("Two"), None).expect("serve Two"),
+            two_path
+        );
+        assert_eq!(
+            resolve_single_serve_store_wait(&tmp.0, Some("Worker"), None).expect("serve Worker"),
+            svc_path
+        );
+        assert_eq!(
+            resolve_single_serve_store_wait(&tmp.0, Some("One"), Some(&dual_b))
+                .expect("serve new actor in multi bundle"),
+            actors_dir.join("One.sqlite")
+        );
+        let (_, missing_err) =
+            resolve_single_serve_store_wait(&tmp.0, Some("Ghost"), None).expect_err("missing");
+        assert!(
+            missing_err.contains("available: Worker, Two"),
+            "{missing_err}"
+        );
+        let (_, ambig_err) =
+            resolve_single_serve_store_wait(&tmp.0, None, None).expect_err("ambiguous");
+        assert!(ambig_err.contains("pass `--actor NAME`"), "{ambig_err}");
+
+        assert_eq!(
+            resolve_offline_actor_store(&tmp.0, Some("Two")).expect("offline Two"),
+            two_path
+        );
+        assert_eq!(
+            resolve_offline_actor_store(&tmp.0, Some("Worker")).expect("offline Worker"),
+            svc_path
+        );
+        let offline_miss =
+            resolve_offline_actor_store(&tmp.0, Some("Ghost")).expect_err("offline missing");
+        assert!(
+            offline_miss.contains("available: Worker, Two"),
+            "{offline_miss}"
+        );
+        let offline_ambig =
+            resolve_offline_actor_store(&tmp.0, None).expect_err("offline ambiguous");
+        assert!(
+            offline_ambig.contains("pass `--actor NAME`"),
+            "{offline_ambig}"
+        );
+
+        let tmp_only_actor = TempDir::new("only-actor");
+        let solo_dir = tmp_only_actor.0.join("actors");
+        ensure_private_dir(&solo_dir).expect("solo actors");
+        let solo = solo_dir.join("Solo.sqlite");
+        init_store(&solo, Some("Alpha.Solo"), single_b.clone(), single_d);
+        assert_eq!(
+            resolve_single_serve_store_wait(&tmp_only_actor.0, None, None).expect("serve solo"),
+            solo
+        );
+        assert_eq!(
+            resolve_offline_actor_store(&tmp_only_actor.0, None).expect("offline solo"),
+            solo
+        );
+        assert!(resolve_offline_actor_store(&tmp_only_actor.0, Some("Other")).is_err());
+
+        let tmp_empty = TempDir::new("empty");
+        assert_eq!(
+            resolve_single_serve_store_wait(&tmp_empty.0, None, None).expect("serve empty"),
+            tmp_empty.0.join("service.sqlite")
+        );
+        assert_eq!(
+            resolve_single_serve_store_wait(&tmp_empty.0, Some("One"), Some(&dual_b))
+                .expect("serve empty multi"),
+            tmp_empty.0.join("actors/One.sqlite")
+        );
+        assert!(resolve_offline_actor_store(&tmp_empty.0, Some("Missing")).is_err());
+
+        let tmp_fallback = TempDir::new("fallback");
+        let fb_svc = tmp_fallback.0.join("service.sqlite");
+        init_store(&fb_svc, None, single_b, single_d);
+        let disc_fb = discover_durable_actor_stores(&tmp_fallback.0).expect("discover fallback");
+        assert_eq!(disc_fb, vec![(Some("Worker".to_string()), fb_svc)]);
+
+        let tmp_retired = TempDir::new("retired");
+        init_store(
+            &tmp_retired.0.join("service.sqlite"),
+            None,
+            retired_b,
+            retired_d,
+        );
+        let ret_err = discover_durable_actor_stores(&tmp_retired.0).expect_err("retired refused");
+        assert!(ret_err.contains("retired `service` format"), "{ret_err}");
+    }
 }

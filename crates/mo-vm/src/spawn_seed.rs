@@ -986,3 +986,450 @@ const _: fn() = || {
     assert_send::<SendSpawnSeed>();
     assert_send::<SendWorkerClosureSeed>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scheduler::make_real_processes_capability;
+    use mo_bytecode::{
+        FunctionDef, FunctionKind, Header, LayoutDef, LayoutKind, NO_INDEX, TypeCase, TypeDef,
+        TypeField,
+    };
+
+    fn base_td(kind: TypeKind) -> TypeDef {
+        let is_reference = !matches!(
+            kind,
+            TypeKind::Unit
+                | TypeKind::Bool
+                | TypeKind::Byte
+                | TypeKind::Int
+                | TypeKind::Float
+                | TypeKind::Char
+                | TypeKind::Time
+                | TypeKind::Duration
+        );
+        TypeDef {
+            kind,
+            parameters: Vec::new(),
+            result: 0,
+            function: 0,
+            capability: None,
+            name_idx: None,
+            name: None,
+            fields: Vec::new(),
+            cases: Vec::new(),
+            is_reference,
+            has_fields: false,
+        }
+    }
+
+    fn cap_td(cap: Capability, params: Vec<u32>) -> TypeDef {
+        let mut t = base_td(TypeKind::Capability);
+        t.capability = Some(cap);
+        t.parameters = params;
+        t
+    }
+
+    fn build_test_file() -> (BytecodeFile, Vec<u32>, u32, u32, u32, u32) {
+        let mut types = vec![
+            base_td(TypeKind::Unit),
+            base_td(TypeKind::Bool),
+            base_td(TypeKind::Byte),
+            base_td(TypeKind::Int),
+            base_td(TypeKind::Float),
+            base_td(TypeKind::Char),
+            base_td(TypeKind::Time),
+            base_td(TypeKind::Duration),
+            base_td(TypeKind::Decimal),
+            base_td(TypeKind::Range),
+            base_td(TypeKind::Text),
+            base_td(TypeKind::Bytes),
+            base_td(TypeKind::BigInt),
+        ];
+        let mut layouts = Vec::new();
+
+        let tuple_ty = types.len() as u32;
+        let mut t = base_td(TypeKind::Tuple);
+        t.parameters = vec![3, 10];
+        t.has_fields = true;
+        types.push(t);
+        layouts.push(LayoutDef {
+            kind: LayoutKind::Tuple,
+            ty: tuple_ty,
+            case_index: NO_INDEX,
+            function: NO_INDEX,
+            fields: vec![3, 10],
+        });
+
+        let list_ty = types.len() as u32;
+        let mut t = base_td(TypeKind::List);
+        t.parameters = vec![3];
+        types.push(t);
+
+        let set_ty = types.len() as u32;
+        let mut t = base_td(TypeKind::Set);
+        t.parameters = vec![3];
+        types.push(t);
+
+        let map_ty = types.len() as u32;
+        let mut t = base_td(TypeKind::Map);
+        t.parameters = vec![10, 3];
+        types.push(t);
+
+        let rec_ty = types.len() as u32;
+        let mut t = base_td(TypeKind::Record);
+        t.name = Some("Rec".to_string());
+        t.has_fields = true;
+        t.fields = vec![
+            TypeField {
+                name_idx: None,
+                name: Some("a".to_string()),
+                ty: 3,
+            },
+            TypeField {
+                name_idx: None,
+                name: Some("b".to_string()),
+                ty: 10,
+            },
+        ];
+        types.push(t);
+        layouts.push(LayoutDef {
+            kind: LayoutKind::Record,
+            ty: rec_ty,
+            case_index: NO_INDEX,
+            function: NO_INDEX,
+            fields: vec![3, 10],
+        });
+
+        let choice_ty = types.len() as u32;
+        let mut t = base_td(TypeKind::Choice);
+        t.name = Some("Ch".to_string());
+        t.has_fields = true;
+        t.cases = vec![
+            TypeCase {
+                name_idx: 0,
+                name: "One".to_string(),
+                fields: vec![TypeField {
+                    name_idx: None,
+                    name: None,
+                    ty: 3,
+                }],
+                unnamed: true,
+            },
+            TypeCase {
+                name_idx: 1,
+                name: "Two".to_string(),
+                fields: vec![
+                    TypeField {
+                        name_idx: None,
+                        name: None,
+                        ty: 3,
+                    },
+                    TypeField {
+                        name_idx: None,
+                        name: None,
+                        ty: 10,
+                    },
+                ],
+                unnamed: true,
+            },
+        ];
+        types.push(t);
+        layouts.push(LayoutDef {
+            kind: LayoutKind::Case,
+            ty: choice_ty,
+            case_index: 1,
+            function: NO_INDEX,
+            fields: vec![3, 10],
+        });
+
+        let inner_fn_ty = types.len() as u32;
+        let mut t = base_td(TypeKind::Function);
+        t.result = 0;
+        types.push(t);
+        let inner_closure_layout = layouts.len() as u32;
+        layouts.push(LayoutDef {
+            kind: LayoutKind::Closure,
+            ty: inner_fn_ty,
+            case_index: NO_INDEX,
+            function: 1,
+            fields: vec![3],
+        });
+
+        let pid_ty = types.len() as u32;
+        types.push(cap_td(Capability::Pid, vec![3]));
+        let mref_ty = types.len() as u32;
+        types.push(cap_td(Capability::MonitorRef, vec![]));
+        let proc_id_ty = types.len() as u32;
+        types.push(cap_td(Capability::ProcessId, vec![]));
+        let procs_ty = types.len() as u32;
+        types.push(cap_td(Capability::Processes, vec![]));
+        let mbox_ty = types.len() as u32;
+        types.push(cap_td(Capability::Mailbox, vec![3]));
+
+        let capture_types = vec![
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            tuple_ty,
+            list_ty,
+            set_ty,
+            map_ty,
+            rec_ty,
+            choice_ty,
+            choice_ty,
+            inner_fn_ty,
+            pid_ty,
+            mref_ty,
+            proc_id_ty,
+            procs_ty,
+        ];
+
+        let outer_fn_ty = types.len() as u32;
+        let mut t = base_td(TypeKind::Function);
+        t.result = 0;
+        types.push(t);
+        let outer_closure_layout = layouts.len() as u32;
+        layouts.push(LayoutDef {
+            kind: LayoutKind::Closure,
+            ty: outer_fn_ty,
+            case_index: NO_INDEX,
+            function: 0,
+            fields: capture_types.clone(),
+        });
+
+        let table = TypeTable::finish(types, layouts).expect("type table");
+        let functions = vec![
+            FunctionDef {
+                name: 0,
+                module: 0,
+                kind: FunctionKind::Function,
+                spec_code: false,
+                parameters: Vec::new(),
+                result_type: 0,
+                capture_types: capture_types.clone(),
+                register_types: Vec::new(),
+                code: Vec::new(),
+            },
+            FunctionDef {
+                name: 1,
+                module: 0,
+                kind: FunctionKind::Function,
+                spec_code: false,
+                parameters: Vec::new(),
+                result_type: 0,
+                capture_types: vec![3],
+                register_types: Vec::new(),
+                code: Vec::new(),
+            },
+        ];
+        let file = BytecodeFile {
+            header: Header {
+                magic: *b"MOBC",
+                major: 0,
+                minor: 5,
+                flags: 0,
+                checksum: 0,
+            },
+            program_checksum: 0,
+            strings: vec!["outer".to_string(), "inner".to_string()],
+            types: table,
+            constants: Vec::new(),
+            globals: Vec::new(),
+            init: Vec::new(),
+            functions,
+            code_offsets: vec![0, 0],
+            modules: Vec::new(),
+            files: Vec::new(),
+            debug: Vec::new(),
+            services: Vec::new(),
+        };
+        (
+            file,
+            capture_types,
+            outer_closure_layout,
+            inner_closure_layout,
+            mbox_ty,
+            choice_ty,
+        )
+    }
+
+    #[test]
+    fn spawn_seed_and_send_spawn_seed_roundtrip_all_types_and_reject_errors() {
+        let (file, capture_types, outer_layout, inner_layout, mbox_ty, choice_ty) =
+            build_test_file();
+        let src_heap = Heap::new(8 * 1024 * 1024);
+        let dst_heap = Heap::new(8 * 1024 * 1024);
+        let send_heap = Heap::new(8 * 1024 * 1024);
+        let mut host = HostContext::stdio(Vec::new(), Vec::new());
+
+        let txt = src_heap.alloc_text("seed".to_string()).expect("text");
+        let tuple_val = src_heap
+            .construct(&file.types, 0, vec![Value::Int(1), txt.clone()])
+            .expect("tuple");
+        let list_val = src_heap
+            .alloc_list(VecDeque::from(vec![Value::Int(2), Value::Int(3)]))
+            .expect("list");
+        let mut set = MoSet::new(3);
+        set.add(&file.types, &src_heap, Value::Int(4)).expect("set");
+        let set_val = src_heap.alloc_set(set).expect("alloc set");
+        let mut map = MoMap::new(10, 3);
+        map.set(&file.types, &src_heap, txt.clone(), Value::Int(5))
+            .expect("map");
+        let map_val = src_heap.alloc_map(map).expect("alloc map");
+        let rec_val = src_heap
+            .construct(&file.types, 1, vec![Value::Int(6), txt.clone()])
+            .expect("rec");
+        let ch_inline = src_heap
+            .make_case(&file.types, choice_ty, 0, vec![Value::Int(7)])
+            .expect("ch0");
+        let ch_boxed = src_heap
+            .make_case(&file.types, choice_ty, 1, vec![Value::Int(8), txt.clone()])
+            .expect("ch1");
+        let inner_closure = src_heap
+            .alloc_closure(inner_layout, 1, vec![Value::Int(9)])
+            .expect("inner closure");
+        let pid_val = src_heap
+            .alloc_capability(
+                Capability::Pid,
+                capture_types[21],
+                Rc::new(ProcessPid {
+                    scheduler_id: 1,
+                    owner_pid: 2,
+                    mailbox_id: 3,
+                }),
+            )
+            .expect("pid");
+        let mref_val = src_heap
+            .alloc_capability(Capability::MonitorRef, capture_types[22], Rc::new(11u64))
+            .expect("mref");
+        let proc_id_val = src_heap
+            .alloc_capability(Capability::ProcessId, capture_types[23], Rc::new(22u64))
+            .expect("proc_id");
+        let procs_val =
+            make_real_processes_capability(&src_heap, capture_types[24]).expect("procs");
+
+        let captures = vec![
+            Value::Unit,
+            Value::Bool(true),
+            Value::Byte(9),
+            Value::Int(-10),
+            Value::Float(1.5),
+            Value::Char('z'),
+            Value::Time(100),
+            Value::Duration(200),
+            src_heap.decimal(300).expect("dec"),
+            src_heap.range(1, 5).expect("range"),
+            txt.clone(),
+            src_heap.alloc_bytes(vec![4, 5]).expect("bytes"),
+            src_heap
+                .alloc_bigint(BigIntSign::Positive, vec![6, 7])
+                .expect("bigint"),
+            tuple_val,
+            list_val,
+            set_val,
+            map_val,
+            rec_val,
+            ch_inline,
+            ch_boxed,
+            inner_closure,
+            pid_val,
+            mref_val,
+            proc_id_val,
+            procs_val,
+        ];
+        let outer = src_heap
+            .alloc_closure(outer_layout, 0, captures)
+            .expect("outer closure");
+
+        let seed1 = WorkerClosureSeed::snapshot(&src_heap, &file, &mut host, &outer, 1024 * 1024)
+            .expect("snapshot 1");
+        let restored1 = seed1
+            .restore(&dst_heap, &file.types, &mut host)
+            .expect("restore 1");
+        assert!(matches!(
+            restored1.as_heap_ref().obj(),
+            HeapObj::Closure { function: 0, .. }
+        ));
+
+        let seed2 = WorkerClosureSeed::snapshot(&src_heap, &file, &mut host, &outer, 1024 * 1024)
+            .expect("snapshot 2");
+        let send_seed = seed2.try_into_send().ok().expect("all captures are Send");
+        let restored2 = send_seed
+            .restore(&send_heap, &file.types, &mut host)
+            .expect("send restore");
+        assert!(matches!(
+            restored2.as_heap_ref().obj(),
+            HeapObj::Closure { function: 0, .. }
+        ));
+
+        assert_eq!(
+            WorkerClosureSeed::snapshot(&src_heap, &file, &mut host, &outer, 16).err(),
+            Some(SpawnSeedError::ChildOutOfMemory)
+        );
+        assert_eq!(
+            WorkerClosureSeed::snapshot(&src_heap, &file, &mut host, &txt, 1024).err(),
+            Some(SpawnSeedError::Untransferable)
+        );
+        let mbox = src_heap
+            .alloc_capability(Capability::Mailbox, mbox_ty, Rc::new(()))
+            .expect("mbox");
+        let mut budget = SnapshotBudget {
+            bytes: 0,
+            limit: 1024,
+            nodes: 0,
+        };
+        assert_eq!(
+            SpawnSeed::snapshot_inner(&src_heap, &file, &mut host, mbox_ty, &mbox, 0, &mut budget)
+                .err(),
+            Some(SpawnSeedError::Untransferable)
+        );
+        assert_eq!(
+            SpawnSeed::snapshot_inner(
+                &src_heap,
+                &file,
+                &mut host,
+                3,
+                &Value::Int(1),
+                MO_LIMIT_SAVED_DEPTH as u32,
+                &mut budget
+            )
+            .err(),
+            Some(SpawnSeedError::Depth)
+        );
+        budget.nodes = MO_LIMIT_SAVED_NODES as u32;
+        assert_eq!(
+            SpawnSeed::snapshot_inner(
+                &src_heap,
+                &file,
+                &mut host,
+                3,
+                &Value::Int(1),
+                0,
+                &mut budget
+            )
+            .err(),
+            Some(SpawnSeedError::Nodes)
+        );
+        assert_eq!(
+            SpawnSeedError::from(HostError::OutOfMemory {
+                value_bytes_limit: false
+            }),
+            SpawnSeedError::OutOfMemory
+        );
+        assert_eq!(
+            SpawnSeedError::from(HostError::Internal { reason: "x" }),
+            SpawnSeedError::Untransferable
+        );
+    }
+}

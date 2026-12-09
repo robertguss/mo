@@ -869,3 +869,141 @@ pub fn read_history(path: &Path, recover: bool) -> Result<StoreHistory, (FolderS
         left_bytes,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binary::bundle::{BundleFile, write_bundle};
+    use crate::binary::compile_context::write_compile_context;
+    use crate::store::ServiceStore;
+
+    fn unique_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mo-store-hist-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    #[test]
+    fn offline_store_history_classifies_missing_damaged_symlink_and_valid_stores() {
+        let dir = unique_dir("neg-pos");
+
+        assert_eq!(
+            read_program_from_file(Path::new("")).err(),
+            Some(FolderStatus::Damaged)
+        );
+        assert_eq!(
+            read_program_from_file(Path::new(":memory:")).err(),
+            Some(FolderStatus::Damaged)
+        );
+        assert_eq!(
+            read_program_from_file(&dir.join("missing.sqlite")).err(),
+            Some(FolderStatus::Missing)
+        );
+        assert_eq!(
+            read_program_from_file(&dir).err(),
+            Some(FolderStatus::Damaged)
+        );
+
+        let empty = dir.join("empty.sqlite");
+        std::fs::write(&empty, b"").expect("write empty");
+        assert_eq!(
+            read_program_from_file(&empty).err(),
+            Some(FolderStatus::Damaged)
+        );
+
+        let garbage = dir.join("garbage.sqlite");
+        std::fs::write(&garbage, b"not a sqlite database file").expect("write garbage");
+        assert_eq!(
+            read_program_from_file(&garbage).err(),
+            Some(FolderStatus::Damaged)
+        );
+        assert!(read_history(&garbage, false).is_err());
+        assert!(read_history(&garbage, true).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.sqlite");
+            std::os::unix::fs::symlink(&garbage, &link).expect("symlink");
+            assert_eq!(
+                read_program_from_file(&link).err(),
+                Some(FolderStatus::Damaged)
+            );
+        }
+
+        let bad_ver = dir.join("bad-ver.sqlite");
+        {
+            let conn = Connection::open(&bad_ver).expect("open bad ver");
+            conn.execute_batch("PRAGMA user_version = 99; CREATE TABLE dummy(x INT);")
+                .expect("init bad ver");
+        }
+        assert!(read_history(&bad_ver, false).is_err());
+
+        let db_path = dir.join("valid.sqlite");
+        let mut store = ServiceStore::open(Some(&db_path)).expect("open valid store");
+        let (ctx, ctx_digest) = write_compile_context("", &[], None).expect("compile context");
+        let (bundle, source) = write_bundle(
+            "main.mo",
+            &[BundleFile {
+                path: "main.mo".to_string(),
+                content: b"module Main\n".to_vec(),
+            }],
+        )
+        .expect("bundle");
+        let prog = StoredProgram {
+            ordinal: 0,
+            source,
+            image: 77,
+            build: [2u8; 32],
+            schema: [3u8; 32],
+            bundle,
+            context: ctx,
+            context_digest: ctx_digest,
+        };
+        let snap = StoreRecord {
+            kind: StoreRecordKind::State,
+            sequence: 0,
+            image: 77,
+            bytes: b"state-v1".to_vec(),
+        };
+        store.record_program(&prog, &snap).expect("record program");
+        drop(store);
+
+        let loaded = read_program_from_file(&db_path)
+            .expect("read active program")
+            .expect("present");
+        assert_eq!(loaded.ordinal, 0);
+        assert_eq!(loaded.image, 77);
+        assert!(
+            read_program_from_file_recovering(&db_path)
+                .expect("recovering")
+                .is_some()
+        );
+
+        let matched = read_retained_program_from_file(&db_path, 77, &[2u8; 32], &[3u8; 32])
+            .expect("retained match");
+        assert_eq!(matched.matches, 1);
+        assert!(!matched.distinct);
+        assert!(matched.program.is_some());
+
+        let unmatched = read_retained_program_from_file(&db_path, 999, &[2u8; 32], &[3u8; 32])
+            .expect("retained miss");
+        assert_eq!(unmatched.matches, 0);
+        assert!(unmatched.program.is_none());
+
+        let hist = read_history(&db_path, false).expect("read history");
+        assert_eq!(hist.head, 0);
+        assert!(hist.snapshot.is_some());
+        assert!(hist.program.is_some());
+        let pair = read_history_pair(&db_path, false, 1).expect("read history pair");
+        assert!(!pair.found);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

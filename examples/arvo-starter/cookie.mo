@@ -240,4 +240,12 @@ test "set and clear preserve multiple Set-Cookie headers and block injection"
     CookieOptions(path: "/a;Evil", max_age: None, http_only?: true, secure?: false, same_site: Lax)
   ).headers_named("set-cookie") == []
   assert clear(r0, "sid", "relative", true).headers_named("set-cookie") == []
+  none_cookie = set(
+    r0,
+    "cross",
+    "v",
+    CookieOptions(path: "/", max_age: None, http_only?: true, secure?: false, same_site: NoneSite)
+  ).header("Set-Cookie") or
+    ""
+  assert none_cookie.contains?("SameSite=None") and none_cookie.contains?("; Secure")
 end

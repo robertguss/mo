@@ -347,3 +347,418 @@ impl Scheduler<'_, '_, '_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+    use std::rc::Rc;
+
+    use mo_bytecode::types::TypeTable;
+    use mo_bytecode::{
+        BYTECODE_FLAGS_NONE, BYTECODE_MAGIC, BYTECODE_MAJOR, BYTECODE_MINOR, BytecodeFile, Header,
+    };
+    use mo_heap::Heap;
+    use mo_host::HostContext;
+
+    use super::*;
+    use crate::scheduler::sim::{SimConfig, SimDriver};
+    use crate::scheduler::types::{
+        MessageEncoding, MonitorEntry, ProcHeap, RecvWaiter, SendWaiter, SignalKind, StopWaiter,
+    };
+    use crate::{Image, Limits, VmStack};
+
+    fn make_image() -> Image {
+        let file = BytecodeFile {
+            header: Header {
+                magic: BYTECODE_MAGIC,
+                major: BYTECODE_MAJOR,
+                minor: BYTECODE_MINOR,
+                flags: BYTECODE_FLAGS_NONE,
+                checksum: 0,
+            },
+            program_checksum: 0,
+            strings: Vec::new(),
+            types: TypeTable::from_raw(Vec::new(), Vec::new()),
+            constants: Vec::new(),
+            globals: Vec::new(),
+            init: Vec::new(),
+            functions: Vec::new(),
+            code_offsets: Vec::new(),
+            modules: Vec::new(),
+            files: Vec::new(),
+            debug: Vec::new(),
+            services: Vec::new(),
+        };
+        Image::init(file, Limits::default()).expect("empty image")
+    }
+
+    fn make_sched<'a>(
+        image: &'a Image,
+        heap: &'a Heap,
+        host: &'a mut HostContext,
+    ) -> Scheduler<'a, 'a, 'a> {
+        let mut procs = HashMap::new();
+        procs.insert(
+            0,
+            ProcessVm {
+                generation: 1,
+                code_swap_pending: false,
+                heap: ProcHeap::Borrowed(heap),
+                limits: Limits::default(),
+                stack: VmStack {
+                    frames: Vec::new(),
+                    regs: Vec::new(),
+                    states: Vec::new(),
+                    scratch_args: Vec::new(),
+                },
+                stack_bytes: 0,
+                state: ProcState::Runnable,
+                owned_mailboxes: Vec::new(),
+                trap_exits_mailboxes: Vec::new(),
+                links: BTreeSet::new(),
+                outgoing_monitors: BTreeSet::new(),
+                incoming_monitors: BTreeSet::new(),
+                stop_waiters: Vec::new(),
+                budget: None,
+            },
+        );
+        let mut ready_queue = VecDeque::new();
+        ready_queue.push_back(0);
+        Scheduler {
+            engine: crate::Engine::Vm,
+            scheduler_id: 1,
+            code_server: crate::code_server::CodeServer::single(image),
+            old_process_count: 0,
+            upgrade_rx: None,
+            pending_drain: None,
+            host,
+            root_limits: Limits::default(),
+            root_hash_key: heap.hash_key(),
+            work_remaining: None,
+            keep_running: None,
+            observer: None,
+            total_steps: 0,
+            driver: SchedulerDriver::Simulated(SimDriver::with_config(SimConfig::basic(1))),
+            forced_sim: true,
+            trace_scheduling: false,
+            bound_caps: Vec::new(),
+            procs,
+            active_main_pid: 0,
+            live_children: 0,
+            ready_queue,
+            mailboxes: HashMap::new(),
+            dropped_mailboxes: Rc::new(std::cell::RefCell::new(Vec::new())),
+            monitors: HashMap::new(),
+            timers: BTreeMap::new(),
+            timer_deadlines: HashMap::new(),
+            fake_http_waiters: Vec::new(),
+            last_exit_reasons: HashMap::new(),
+            exit_history_order: VecDeque::new(),
+            next_pid: 1,
+            next_mailbox_id: 1,
+            next_monitor_id: 1,
+            next_timer_id: 1,
+            next_waiter_id: 1,
+            next_io_id: 1,
+            root_outcome: None,
+            rewind_target: None,
+            rewind_captured: None,
+            scheduler_workers: 1,
+        }
+    }
+
+    #[test]
+    fn check_invariants_detects_every_corrupted_scheduler_state() {
+        let image = make_image();
+        let heap = Heap::new(1024 * 1024);
+        let mut host = HostContext::stdio(Vec::new(), Vec::new());
+
+        let mut sched = make_sched(&image, &heap, &mut host);
+        assert!(sched.check_invariants().is_ok());
+
+        sched.live_children = 1;
+        assert!(
+            sched
+                .check_invariants()
+                .unwrap_err()
+                .contains("live_children mismatch")
+        );
+        sched.live_children = MO_LIMIT_PROCESS_MAX_CHILDREN as usize + 1;
+        assert!(
+            sched
+                .check_invariants()
+                .unwrap_err()
+                .contains("exceeded limit")
+        );
+        sched.live_children = 0;
+
+        sched.old_process_count = 1;
+        assert!(
+            sched
+                .check_invariants()
+                .unwrap_err()
+                .contains("old_process_count mismatch")
+        );
+        sched.old_process_count = 0;
+
+        sched.timer_deadlines.insert(99, 100);
+        assert!(
+            sched
+                .check_invariants()
+                .unwrap_err()
+                .contains("timer table mismatch")
+        );
+        sched.timer_deadlines.clear();
+
+        let slot = MailboxSlot {
+            owner_pid: 0,
+            generation: 1,
+            msg_ty: 0,
+            capacity: 1,
+            queue: VecDeque::new(),
+            data_count: 1,
+            signal_count: 0,
+            closed: Rc::new(Cell::new(false)),
+            send_waiters: VecDeque::new(),
+            recv_waiter: None,
+            attached_monitors: BTreeSet::new(),
+        };
+        sched.mailboxes.insert(1, slot);
+        assert!(
+            sched
+                .check_invariants()
+                .unwrap_err()
+                .contains("data_count mismatch")
+        );
+
+        sched.mailboxes.get_mut(&1).expect("m1").data_count = 0;
+        sched.mailboxes.get_mut(&1).expect("m1").signal_count = 1;
+        assert!(
+            sched
+                .check_invariants()
+                .unwrap_err()
+                .contains("signal_count mismatch")
+        );
+
+        {
+            let m = sched.mailboxes.get_mut(&1).expect("m1");
+            m.signal_count = 0;
+            m.queue.push_back(MailboxEntry::Data {
+                sender: 0,
+                bytes: MessageEncoding::SameGen(vec![]),
+            });
+            m.queue.push_back(MailboxEntry::Data {
+                sender: 0,
+                bytes: MessageEncoding::SameGen(vec![]),
+            });
+            m.data_count = 2;
+        }
+        assert!(sched.check_invariants().unwrap_err().contains("overflow"));
+
+        {
+            let m = sched.mailboxes.get_mut(&1).expect("m1");
+            m.queue.clear();
+            m.data_count = 0;
+            m.send_waiters.push_back(SendWaiter {
+                waiter_id: 1,
+                sender_pid: 0,
+                bytes: MessageEncoding::SameGen(vec![]),
+                dest_reg: 0,
+                result_ty: 0,
+                next_pc: 0,
+                timer_id: 1,
+            });
+        }
+        assert!(
+            sched
+                .check_invariants()
+                .unwrap_err()
+                .contains("lost wakeup")
+        );
+
+        {
+            let m = sched.mailboxes.get_mut(&1).expect("m1");
+            m.send_waiters.clear();
+            m.closed.set(true);
+        }
+        assert!(
+            sched
+                .check_invariants()
+                .unwrap_err()
+                .contains("marked closed")
+        );
+
+        {
+            let m = sched.mailboxes.get_mut(&1).expect("m1");
+            m.closed.set(false);
+            m.owner_pid = 999;
+        }
+        assert!(
+            sched
+                .check_invariants()
+                .unwrap_err()
+                .contains("owner p999 missing")
+        );
+
+        {
+            let m = sched.mailboxes.get_mut(&1).expect("m1");
+            m.owner_pid = 0;
+            m.recv_waiter = Some(RecvWaiter {
+                want_signals: false,
+                dest_reg: 0,
+                result_ty: 0,
+                next_pc: 0,
+                timer_id: 5,
+            });
+        }
+        assert!(
+            sched
+                .check_invariants()
+                .unwrap_err()
+                .contains("recv_waiter inconsistent")
+        );
+
+        {
+            let m = sched.mailboxes.get_mut(&1).expect("m1");
+            m.recv_waiter = None;
+            m.attached_monitors.insert(77);
+        }
+        assert!(
+            sched
+                .check_invariants()
+                .unwrap_err()
+                .contains("missing/mismatched monitor")
+        );
+        sched.mailboxes.clear();
+
+        sched.monitors.insert(
+            77,
+            MonitorEntry {
+                watcher_pid: 0,
+                dest_mailbox_id: 1,
+                target_pid: 0,
+            },
+        );
+        assert!(
+            sched
+                .check_invariants()
+                .unwrap_err()
+                .contains("missing from watcher")
+        );
+        sched
+            .procs
+            .get_mut(&0)
+            .expect("p0")
+            .outgoing_monitors
+            .insert(77);
+        assert!(
+            sched
+                .check_invariants()
+                .unwrap_err()
+                .contains("missing from target")
+        );
+        sched
+            .procs
+            .get_mut(&0)
+            .expect("p0")
+            .incoming_monitors
+            .insert(77);
+        assert!(
+            sched
+                .check_invariants()
+                .unwrap_err()
+                .contains("missing from mailbox")
+        );
+        sched.monitors.clear();
+        assert!(
+            sched
+                .check_invariants()
+                .unwrap_err()
+                .contains("stale outgoing monitor")
+        );
+        sched
+            .procs
+            .get_mut(&0)
+            .expect("p0")
+            .outgoing_monitors
+            .clear();
+        assert!(
+            sched
+                .check_invariants()
+                .unwrap_err()
+                .contains("stale incoming monitor")
+        );
+        sched
+            .procs
+            .get_mut(&0)
+            .expect("p0")
+            .incoming_monitors
+            .clear();
+
+        sched.procs.get_mut(&0).expect("p0").links.insert(42);
+        assert!(
+            sched
+                .check_invariants()
+                .unwrap_err()
+                .contains("asymmetric link")
+        );
+        sched.procs.get_mut(&0).expect("p0").links.clear();
+
+        sched
+            .procs
+            .get_mut(&0)
+            .expect("p0")
+            .owned_mailboxes
+            .push(55);
+        assert!(
+            sched
+                .check_invariants()
+                .unwrap_err()
+                .contains("stale owned mailbox")
+        );
+        sched.procs.get_mut(&0).expect("p0").owned_mailboxes.clear();
+
+        sched
+            .procs
+            .get_mut(&0)
+            .expect("p0")
+            .stop_waiters
+            .push(StopWaiter {
+                caller_pid: 0,
+                dest_reg: 0,
+                result_ty: 0,
+                next_pc: 0,
+                timer_id: 9,
+            });
+        assert!(
+            sched
+                .check_invariants()
+                .unwrap_err()
+                .contains("stop_waiter")
+        );
+        sched.procs.get_mut(&0).expect("p0").stop_waiters.clear();
+
+        for bad_wait in [
+            WaitState::Receive {
+                mailbox_id: 1,
+                timer_id: 1,
+            },
+            WaitState::SendWait {
+                mailbox_id: 1,
+                waiter_id: 1,
+                timer_id: 1,
+            },
+            WaitState::Sleep { timer_id: 1 },
+            WaitState::Stopping {
+                target_pid: 0,
+                timer_id: 1,
+            },
+        ] {
+            sched.procs.get_mut(&0).expect("p0").state = ProcState::Waiting(bad_wait);
+            assert!(sched.check_invariants().is_err());
+        }
+
+        let _ = SignalKind::CodeSwap;
+    }
+}

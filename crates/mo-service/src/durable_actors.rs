@@ -19,6 +19,7 @@ use crate::service_loop::{ServiceEvent, ServiceStatus, service_status_text};
 enum DurableActorMsg {
     Call {
         tool: u32,
+        tool_name: String,
         encoded_args: Vec<Vec<u8>>,
         reply: mpsc::SyncSender<ActorCallReply>,
     },
@@ -81,12 +82,19 @@ fn handle_actor_msg(
     match msg {
         DurableActorMsg::Call {
             tool,
+            tool_name,
             encoded_args,
             reply,
         } => {
-            let res = server.dispatch_external_call(tool, &encoded_args);
+            let Some(resolved_tool) = server.resolve_external_tool(tool, &tool_name) else {
+                let _ = reply.send(ActorCallReply::Other(format!(
+                    "Actor tool `{tool_name}` is not present in the active generation"
+                )));
+                return;
+            };
+            let res = server.dispatch_external_call(resolved_tool, &encoded_args);
             call_count.fetch_add(1, Ordering::Relaxed);
-            let out = map_tool_call_reply(server, tool, res);
+            let out = map_tool_call_reply(server, resolved_tool, res);
             let _ = reply.send(out);
         }
         DurableActorMsg::Inspect { reply } => {
@@ -630,7 +638,7 @@ impl Drop for DurableActorHost {
 }
 
 impl ActorBackend for DurableActorHost {
-    fn call(&self, tool: u32, encoded_args: Vec<Vec<u8>>) -> ActorCallReply {
+    fn call(&self, tool: u32, tool_name: &str, encoded_args: Vec<Vec<u8>>) -> ActorCallReply {
         if self.stopped.load(Ordering::Relaxed) || thread::current().id() == self.owner_thread {
             return ActorCallReply::Down;
         }
@@ -645,6 +653,7 @@ impl ActorBackend for DurableActorHost {
         if tx
             .send(DurableActorMsg::Call {
                 tool,
+                tool_name: tool_name.to_string(),
                 encoded_args,
                 reply: reply_tx,
             })
@@ -669,13 +678,16 @@ fn map_tool_call_reply(
     match res.status {
         ServiceStatus::Ok => match res.reply_encoded {
             Some(bytes) => {
-                let result_type = server
-                    .service()
-                    .service_def()
-                    .tools
-                    .get(tool as usize)
-                    .map_or(0, |t| t.result_type);
-                ActorCallReply::Ok { bytes, result_type }
+                let tool_def = server.service().service_def().tools.get(tool as usize);
+                if tool_def.is_none_or(|t| t.read_only) {
+                    let result_type = tool_def.map_or(0, |t| t.result_type);
+                    ActorCallReply::Ok { bytes, result_type }
+                } else {
+                    ActorCallReply::MutatingReply {
+                        is_err: res.reply_is_error,
+                        bytes,
+                    }
+                }
             }
             None => ActorCallReply::Other("Actor call: ok reply missing value".to_string()),
         },

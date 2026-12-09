@@ -586,4 +586,10 @@ test "Vite manifest config, HTML shell escaping, dev HMR, partial reloads, and o
     "Location"
   ) ==
     Some("/bills/edit?id=5")
+
+  tab_ref = HttpServer.post("/bills").with_header("Referer", "/\t/evil.example/phish")
+  assert validation_error(tab_ref, rng, key, "/bills", {"name": ["blank"]}, true).header("Location") ==
+    Some("/bills")
+  assert not safe_local_path?("/\t/evil.example")
+  assert not safe_local_path?("/bad\u{7f}path")
 end

@@ -435,3 +435,117 @@ impl ServiceStore {
         Ok((count as u32, self.evicted_kinds))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::binary::failure::{FailureContextStatus, FailureRecord, write_failure_record};
+
+    #[test]
+    fn failure_capture_catalog_get_stats_and_refusals_work() {
+        let dir = std::env::temp_dir().join(format!(
+            "mo-store-fail-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db = dir.join("fail.sqlite");
+        let mut store = ServiceStore::open(Some(&db)).expect("open");
+
+        let bad_state = StoreRecord {
+            kind: StoreRecordKind::State,
+            sequence: 1,
+            image: 7,
+            bytes: b"st".to_vec(),
+        };
+        let bad_msg = StoreRecord {
+            kind: StoreRecordKind::FailureMessage,
+            sequence: 1,
+            image: 7,
+            bytes: vec![0u8; 4],
+        };
+        assert_eq!(
+            store.capture_failure("stop", &bad_state, &bad_msg),
+            CaptureStatus::Refused
+        );
+        assert_eq!(
+            store.capture_failure("", &bad_state, &bad_msg),
+            CaptureStatus::Refused
+        );
+
+        let rec = FailureRecord {
+            id: 0,
+            sequence: 1,
+            arrival: 100,
+            timer: false,
+            handler: 0,
+            name: "boom".to_string(),
+            read_only: false,
+            arguments: Vec::new(),
+            signature_version: 1,
+            class: 0,
+            reason: "stop".to_string(),
+            limit: String::new(),
+            limit_value: 0,
+            function: 0,
+            file: 0,
+            start: 0,
+            end: 0,
+            work: 10,
+            heap: 1024,
+            stack: 64,
+            depth: 2,
+            saved: 8,
+            program: 7,
+            build: [2u8; 32],
+            label: "v0".to_string(),
+            schema: [3u8; 32],
+            context_status: FailureContextStatus::Complete,
+            context: "ctx".to_string(),
+        };
+        let msg_bytes = write_failure_record(&rec).expect("encode failure record");
+        let fs_rec = StoreRecord {
+            kind: StoreRecordKind::FailureState,
+            sequence: 1,
+            image: 7,
+            bytes: b"saved-state".to_vec(),
+        };
+        let fm_rec = StoreRecord {
+            kind: StoreRecordKind::FailureMessage,
+            sequence: 1,
+            image: 7,
+            bytes: msg_bytes,
+        };
+        assert_eq!(
+            store.capture_failure("stop:boom", &fs_rec, &fm_rec),
+            CaptureStatus::Ok(1)
+        );
+        assert_eq!(
+            store.capture_failure("stop:boom", &fs_rec, &fm_rec),
+            CaptureStatus::Ok(2)
+        );
+
+        let (cat, left) = store.failure_catalog(0).expect("catalog");
+        assert_eq!(left, 0);
+        assert_eq!(cat.len(), 2);
+        assert!(cat[0].first);
+        assert!(!cat[1].first);
+
+        let got = store.failure_get(1).expect("get 1").expect("present");
+        assert_eq!(got.id, 1);
+        assert_eq!(got.state.bytes, b"saved-state");
+        assert!(store.failure_get(99).expect("get 99").is_none());
+
+        let (count, evicted) = store.failure_stats().expect("stats");
+        assert_eq!(count, 2);
+        assert_eq!(evicted, 0);
+
+        let loaded = store.load().expect("load empty log");
+        assert!(loaded.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

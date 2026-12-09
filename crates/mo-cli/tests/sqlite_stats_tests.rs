@@ -232,3 +232,138 @@ end
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn sqlite_real_and_in_memory_cover_all_value_types_authorizer_and_errors()
+-> Result<(), Box<dyn Error>> {
+    let mo = env!("CARGO_BIN_EXE_mo");
+    let dir = temp_dir("real-and-auth")?;
+    let main_mo = dir.join("main.mo");
+    fs::write(
+        &main_mo,
+        r##"module Main
+
+fn must_ok[A, E](res: Result(A, E)) : A
+  case res
+    Ok(v): v
+    Error(_): stop "unexpected sqlite error"
+  end
+end
+
+fn exercise_db(db: Sqlite.Database) : Unit
+  _ = must_ok(
+    db.exec_batch(
+      "CREATE TABLE IF NOT EXISTS items(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, score REAL, raw BLOB, note TEXT); INSERT INTO items(name, score, raw, note) VALUES ('seed', 1.25, X'0102', NULL);"
+    )
+  )
+  exec_res = must_ok(
+    db.execute(
+      "INSERT INTO items(name, score, raw, note) VALUES (?, ?, ?, ?)",
+      [
+        Sqlite.String("alpha"),
+        Sqlite.Real(3.5),
+        Sqlite.Blob("hi".bytes),
+        Sqlite.Null
+      ]
+    )
+  )
+  assert exec_res.changes == 1
+  assert exec_res.last_insert_rowid >= 2
+
+  _ = must_ok(
+    db.run(
+      "UPDATE items SET note = ?, score = ? WHERE id = ?",
+      [Sqlite.String("updated"), Sqlite.Real(4.75), Sqlite.Integer(exec_res.last_insert_rowid)]
+    )
+  )
+
+  rows = must_ok(
+    db.query(
+      "SELECT id, name, score, raw, note FROM items ORDER BY id",
+      []
+    )
+  )
+  assert rows.columns == ["id", "name", "score", "raw", "note"]
+  assert rows.rows.size == 2
+  r0 = rows.rows.get(0) or []
+  assert r0.get(4) == Some(Sqlite.Null)
+  r1 = rows.rows.get(1) or []
+  assert r1.get(1) == Some(Sqlite.String("alpha"))
+  assert r1.get(2) == Some(Sqlite.Real(4.75))
+  assert r1.get(3) == Some(Sqlite.Blob("hi".bytes))
+  assert r1.get(4) == Some(Sqlite.String("updated"))
+
+  assert db.run("ATTACH DATABASE ':memory:' AS extra", []) is Error(Sqlite.NotPermitted(reason: _))
+  assert db.run("VACUUM INTO 'escape.db'", []) is Error(Sqlite.NotPermitted(reason: _))
+  assert db.exec_batch("ATTACH DATABASE ':memory:' AS extra;") is Error(Sqlite.NotPermitted(reason: _))
+  assert db.execute("INSERT INTO items(name) VALUES ('alpha')", []) is Error(Sqlite.SqlFailed(message: _))
+  assert db.query("SELECT * FROM missing_table", []) is Error(Sqlite.SqlFailed(message: _))
+  assert db.run("SELECT 1; SELECT 2", []) is Error(Sqlite.SqlFailed(message: _))
+  assert db.run("   ", []) is Error(Sqlite.SqlFailed(message: _))
+  assert db.query("SELECT ?", [Sqlite.Integer(1), Sqlite.Integer(2)]) is Error(Sqlite.SqlFailed(message: _))
+  assert case db.query("SELECT 1", [])
+    Ok(r): r.rows.size == 1
+    else: false
+  end
+  Unit
+end
+
+fn main(sql: Sqlite, console: Console) : Unit
+  assert sql.open("../escape.db") is Error(Sqlite.OutsideFolder(path: _))
+  assert sql.open("/abs/escape.db") is Error(Sqlite.OutsideFolder(path: _))
+  assert sql.open("sub/nested.db") is Error(Sqlite.SqlFailed(message: _))
+
+  db1 = must_ok(sql.open("app.db"))
+  exercise_db(db1)
+  db2 = must_ok(sql.open("app.db"))
+  rows = must_ok(db2.query("SELECT COUNT(*) FROM items", []))
+  first_row = rows.rows.get(0) or []
+  assert first_row.get(0) == Some(Sqlite.Integer(2))
+  console.print("real-sqlite-ok")
+end
+
+test "in-memory and chaos sqlite exercise all value types, stats, and fault injection"
+  mem = Sqlite.in_memory()
+  db = must_ok(mem.open("mem.db"))
+  exercise_db(db)
+  assert db.stats().query_count >= 2
+  assert db.stats().exec_count >= 2
+
+  chaos = Sqlite.with_chaos(Sqlite.in_memory(), 42, 100)
+  cdb = must_ok(chaos.open("c.db"))
+  assert cdb.query("SELECT 1", []) is Error(Sqlite.SqlFailed(message: _))
+  assert cdb.run("CREATE TABLE t(x INT)", []) is Error(Sqlite.SqlFailed(message: _))
+  assert cdb.execute("CREATE TABLE t(x INT)", []) is Error(Sqlite.SqlFailed(message: _))
+  assert cdb.exec_batch("CREATE TABLE t(x INT);") is Error(Sqlite.SqlFailed(message: _))
+end
+"##,
+    )?;
+
+    let run_out = Command::new(mo)
+        .current_dir(&dir)
+        .args(["run", main_mo.to_str().unwrap_or("")])
+        .output()?;
+    assert!(
+        run_out.status.success(),
+        "real sqlite mo run failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run_out.stdout),
+        String::from_utf8_lossy(&run_out.stderr),
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_out.stdout).trim(),
+        "real-sqlite-ok"
+    );
+
+    let test_out = Command::new(mo)
+        .args(["test", main_mo.to_str().unwrap_or("")])
+        .output()?;
+    assert!(
+        test_out.status.success(),
+        "in-memory sqlite mo test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&test_out.stdout),
+        String::from_utf8_lossy(&test_out.stderr),
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

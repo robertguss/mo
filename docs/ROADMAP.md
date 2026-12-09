@@ -16,7 +16,7 @@ enforced by [AGENTS.md](../AGENTS.md). Supersedes all prior roadmaps.
 
 - **Active Phase:** Phase 6 — Performance, Hot Code Swap, Cranelift & Pressure Testing
 - **Active Milestone:** `6.4` Real-World Pressure Testing & `1.0` Evaluation `[GATE]`
-- **Next Required Action:** Draft and present the Milestone `6.4` design memo to Robert before starting real-world pressure testing across all three target domains.
+- **Next Required Action:** Robert's explicit `1.0` Go/No-Go sign-off after reviewing the Milestone `6.4` brutal evaluation scorecard (`crates/mo-def/defs/version.def` remains `0.9.5`; no `1.0.0` bump or `v1.0.0` tag until approved).
 
 | Phase | Focus | Progress | Status |
 | --- | --- | --- | --- |
@@ -215,6 +215,15 @@ Make Mo fast, live-upgradable across processes, and battle-tested before any `1.
 
 - [ ] **6.4 Real-World Pressure Testing & `1.0` Evaluation `[GATE]`**
   - **Verify:** Build and run real applications across all three target domains (full-stack Arvo
-    web app, daily-driver CLI, long-running living stateful service), run cross-model `interrogate`
-    audits across compiler/VM/stdlib, and pass `CI=1 bash ci/check.sh` across all groups.
-  - **Exit Gate:** Explicit sign-off from Robert before any `1.0` tag or readiness claim.
+    web app `ci/check_pressure_arvo.py`, daily-driver CLI `tools/mopack/`, long-running living
+    stateful service `ci/check_pressure_service.py`), run 30-minute dedicated `exe.dev` soaks for
+    both Arvo (`101,920` HTTP, `16,703` SSE, `16,703` WS, `33,972` jobs, `6` live pushes, `0`
+    errors) and Task-Queue (`3,000` durable jobs, `81,193` stats RPCs, `SIGKILL` WAL recovery,
+    `v2`/`v3` migrations, `1,000`-seed VOPR chaos, `0` errors), run 4-axis cross-model `interrogate`
+    audits (fixing 18 confirmed P1/P2 audit findings + 4 Stage-5 production bugs including the
+    cross-generation durable-actor `MutatingReply` live-upgrade fix), hold `>= 85%` workspace line
+    coverage (`85.03%` lines / `86.65%` functions), and pass `CI=1 bash ci/check.sh` across all 6
+    groups (`rust`, `static`, `drivers`, `bench`, `lean`, `models`) plus 1,000-seed JIT differential
+    and `bench/performance/check_jit.py`.
+  - **Exit Gate:** All Stage 1–5 technical verification gates are green; awaiting explicit sign-off
+    from Robert before checking off `6.4` or executing any separate Governance Gate `1.0.0` bump/tag.

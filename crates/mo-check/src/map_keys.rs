@@ -374,3 +374,116 @@ pub fn canonicalize_map_literal_key(
         _ => Some(MapLiteralKey::none()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mo_base::{DiagBag, SourceMap};
+    use mo_syntax::parse_module;
+
+    struct TestBudget {
+        work: usize,
+        bytes: usize,
+    }
+
+    impl MapKeyBudget for TestBudget {
+        fn charge_work(&mut self, amount: usize) -> bool {
+            if amount > self.work {
+                return false;
+            }
+            self.work -= amount;
+            true
+        }
+
+        fn charge_bytes(&mut self, bytes: usize) -> bool {
+            if bytes > self.bytes {
+                return false;
+            }
+            self.bytes -= bytes;
+            true
+        }
+    }
+
+    fn collect_map_keys(
+        tree: &SyntaxTree,
+        nid: NodeId,
+        budget: &mut TestBudget,
+        out: &mut Vec<Option<MapLiteralKey>>,
+    ) {
+        let node = tree.node(nid);
+        if node.kind == SyntaxKind::MapEntry {
+            if let Some(key_node) = node.children.first().copied().flatten() {
+                out.push(canonicalize_map_literal_key(budget, tree, key_node));
+            }
+            return;
+        }
+        for child in node.children.iter().copied().flatten() {
+            collect_map_keys(tree, child, budget, out);
+        }
+    }
+
+    fn parse_map_keys(src: &str, work: usize, bytes: usize) -> Vec<Option<MapLiteralKey>> {
+        let mut sources = SourceMap::new();
+        let fid = sources
+            .add_bytes(b"keys.mo".to_vec(), src.as_bytes().to_vec())
+            .expect("add source");
+        let mut diags = DiagBag::new();
+        let parsed = parse_module(&sources, fid, &mut diags).expect("parse module");
+        let mut out = Vec::new();
+        let mut budget = TestBudget { work, bytes };
+        collect_map_keys(&parsed.tree, parsed.root, &mut budget, &mut out);
+        out
+    }
+
+    #[test]
+    fn canonicalize_map_literal_keys_covers_bases_escapes_multiline_and_budgets() {
+        let src = "module Keys\n\nfn m(x: Int) : Int\n  _ = {\n    0xFF_00: 1,\n    0b1010_01: 2,\n    -0: 3,\n    -0.0050: 4,\n    (1_000): 5,\n    \"a\\n\\t\\r\\u{00E9}\\u{20AC}\\u{1F600}\": 6,\n    '\\u{00E9}': 7,\n    true: 8,\n    false: 9,\n    \"\"\"\n      line1\r\n      \\tline2\n      \"\"\": 10,\n    --7: 11,\n    x: 12\n  }\n  0\nend\n";
+        let keys = parse_map_keys(src, 100_000, 100_000);
+        assert_eq!(keys.len(), 12);
+        assert_eq!(keys[0].as_ref().expect("hex").bytes, b"65280");
+        assert_eq!(keys[1].as_ref().expect("bin").bytes, b"41");
+        let neg_zero = keys[2].as_ref().expect("neg zero");
+        assert_eq!(neg_zero.bytes, b"0");
+        assert!(!neg_zero.negative);
+        let neg_dec = keys[3].as_ref().expect("neg dec");
+        assert_eq!(neg_dec.bytes, b"0.005");
+        assert!(neg_dec.negative);
+        assert_eq!(keys[4].as_ref().expect("group").bytes, b"1000");
+        assert_eq!(
+            keys[5].as_ref().expect("escaped text").bytes,
+            "a\n\t\r\u{00E9}\u{20AC}\u{1F600}".as_bytes()
+        );
+        assert_eq!(
+            keys[6].as_ref().expect("char").category,
+            MapKeyCategory::Char
+        );
+        assert_eq!(
+            keys[7].as_ref().expect("true").category,
+            MapKeyCategory::Bool
+        );
+        assert_eq!(
+            keys[8].as_ref().expect("false").category,
+            MapKeyCategory::Bool
+        );
+        assert_eq!(
+            keys[9].as_ref().expect("multiline").bytes,
+            b"line1\n\tline2"
+        );
+        let dbl_neg = keys[10].as_ref().expect("double negate");
+        assert_eq!(dbl_neg.bytes, b"7");
+        assert!(!dbl_neg.negative);
+        assert!(!keys[11].as_ref().expect("ident").is_present());
+        assert!(keys[0].as_ref().expect("k0").is_present());
+        assert!(!MapLiteralKey::none().is_present());
+        assert_eq!(
+            keys[0]
+                .as_ref()
+                .expect("k0")
+                .cmp_canonical(keys[1].as_ref().expect("k1")),
+            std::cmp::Ordering::Greater
+        );
+
+        let exhausted = parse_map_keys(src, 4, 4);
+        assert!(exhausted.iter().any(Option::is_none));
+    }
+}

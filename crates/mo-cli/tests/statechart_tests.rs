@@ -631,3 +631,124 @@ end
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn statechart_explores_rich_input_types_and_custom_view_projection() {
+    let dir = temp_dir("rich-types");
+    let src = dir.join("rich-actor.mo");
+    std::fs::write(
+        &src,
+        r##"module RichActor
+
+enum Mode
+  Idle
+  Active(level: Int)
+  Tagged(name: Text, flag: Bool)
+end
+
+struct Config
+  flag: Bool
+  letter: Char
+  amount: Decimal
+  ratio: Float
+  note: Option(Text)
+  pair: (Int, Bool)
+  items: List(Int)
+end
+
+struct S
+  mode: Mode
+  count: Int
+  labels: Set(Text)
+  scores: Map(Text, Int)
+end
+
+actor Machine
+  state S = S(mode: Idle, count: 0, labels: Set.empty, scores: {})
+  calls step_cfg, step_bytes, step_mode, step_time
+
+  promise on step_cfg
+    after.count >= before.count
+  end
+end
+
+fn step_cfg(s: S, _now: Time, cfg: Config) : (S, Int)
+  next = if cfg.flag
+    s.count + 1
+  else
+    s.count
+  end
+  lbls = case cfg.note
+    Some(n): s.labels.add(n)
+    None: s.labels
+  end
+  _ = cfg.letter
+  _ = cfg.amount
+  _ = cfg.ratio
+  _ = cfg.pair
+  _ = cfg.items
+  (S(mode: s.mode, count: next, labels: lbls, scores: s.scores), next)
+end
+
+fn step_bytes(s: S, _now: Time, raw: Bytes, tag: Byte) : (S, Int)
+  _ = tag
+  (s, raw.size)
+end
+
+fn step_mode(s: S, _now: Time, m: Mode) : (S, Int)
+  (S(mode: m, count: s.count, labels: s.labels, scores: s.scores), s.count)
+end
+
+fn step_time(s: S, _now: Time, d: Duration, at: Time) : (S, Int)
+  _ = d
+  _ = at
+  (s, s.count)
+end
+
+fn view_mode(s: S) : Text
+  case s.mode
+    Idle: "idle:#{s.count}"
+    Active(level: _): "active:#{s.count}"
+    Tagged(name: _, flag: _): "tagged:#{s.count}"
+  end
+end
+"##,
+    )
+    .expect("write rich-actor.mo");
+
+    let out = Command::new(mo_bin())
+        .args([
+            "statechart",
+            "--max-states",
+            "25",
+            "--view",
+            "RichActor.view_mode",
+            "--json",
+            &src.display().to_string(),
+        ])
+        .output()
+        .expect("run statechart on rich actor");
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("\"concrete_states\":25"), "{stdout}");
+    assert!(stdout.contains("idle=0"), "{stdout}");
+
+    let mermaid = Command::new(mo_bin())
+        .args([
+            "statechart",
+            "--max-states",
+            "15",
+            &src.display().to_string(),
+        ])
+        .output()
+        .expect("run statechart mermaid");
+    assert!(mermaid.status.success());
+    assert!(String::from_utf8_lossy(&mermaid.stdout).contains("stateDiagram-v2"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

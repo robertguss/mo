@@ -21,7 +21,7 @@ All 370 invocations passed output validation, including 37 warmups and 333 recor
 | Sample | `mo check` | `mo run` | `mo test` |
 | --- | --- | --- | --- |
 | account.mo | 28.418 [27.938, 30.358] | n/a | 57.415 [56.683, 65.658] |
-| desktop-counter.mo | 40.615 [39.833, 42.747] | n/a | 119.607 [115.908, 127.402] |
+| desktop-counter.mo *(historical; removed in Phase 5)* | 40.615 [39.833, 42.747] | n/a | 119.607 [115.908, 127.402] |
 | expenses.mo | 29.218 [28.621, 29.826] | 49.119 [47.810, 53.325] | 52.925 [51.479, 61.087] |
 | find.mo | 28.531 [28.079, 31.465] | 45.698 [44.435, 46.990] | 51.019 [49.017, 56.688] |
 | greet.mo | 27.036 [26.393, 31.161] | 41.829 [40.742, 42.499] | 44.647 [43.643, 49.017] |
@@ -196,7 +196,36 @@ not establish cross-machine stability. The existing drivers gate remains unchang
 the best of five `mo check` invocations against 0.1 seconds. It is not the median
 release-build statistic recorded here.
 
-## v0.9.5 release candidate
+## Polyglot comparison (Phase 6: VM/collection opts + Cranelift JIT default)
+
+Recorded on `x86_64` Linux (`6.12.115-x86_64`, 8 logical CPUs) with `mo 0.9.5` (Cranelift JIT default), Python `3.15.2`, Node.js `v26.13.1`, and `rustc 1.100.0` via `python3 bench/performance/compare_languages.py --mo target/release/mo` (1 warmup + 7 measured launches per runtime):
+
+| Workload | Runtime | Median wall (ms) | Peak RSS (KiB) |
+| --- | --- | ---: | ---: |
+| list-building | mo run | 74.872 | 30836 |
+| list-building | mo build | 14.089 | 12908 |
+| list-building | Python 3 | 18.210 | 15936 |
+| list-building | Node.js | 35.374 | 60652 |
+| list-building | Rust | 2.208 | 3056 |
+| map-updates | mo run | 79.271 | 30996 |
+| map-updates | mo build | 15.742 | 11584 |
+| map-updates | Python 3 | 22.309 | 12080 |
+| map-updates | Node.js | 28.497 | 54252 |
+| map-updates | Rust | 2.608 | 2300 |
+| text-processing | mo run | 77.305 | 30964 |
+| text-processing | mo build | 13.014 | 13188 |
+| text-processing | Python 3 | 16.632 | 13536 |
+| text-processing | Node.js | 39.639 | 59988 |
+| text-processing | Rust | 2.198 | 2356 |
+| cold-start | mo run | 71.733 | 28256 |
+| cold-start | mo build | 3.185 | 8252 |
+| cold-start | Python 3 | 11.780 | 11836 |
+| cold-start | Node.js | 25.899 | 47764 |
+| cold-start | Rust | 1.626 | 2308 |
+
+Standalone `mo build` beats both CPython and Node.js on median wall time and peak RSS across all four workloads (`5.1×` faster on `list-building` and `8.1×` faster on `map-updates` than the pre-Phase-6 snapshot below).
+
+## Pre-Phase-6 v0.9.5 historical snapshot
 
 The output-checked workloads in [compare_languages.py](compare_languages.py) run
 the same list, map, text, and process-start examples in Mo, Python, Node.js, and

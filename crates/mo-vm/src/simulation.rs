@@ -1160,6 +1160,10 @@ pub enum ActorCallReply {
         bytes: Vec<u8>,
         result_type: u32,
     },
+    MutatingReply {
+        is_err: bool,
+        bytes: Vec<u8>,
+    },
     Down,
     Failed,
     MemoryExceeded,
@@ -1172,7 +1176,7 @@ pub enum ActorCallReply {
 }
 
 pub trait ActorBackend: Send + Sync + 'static {
-    fn call(&self, tool: u32, encoded_args: Vec<Vec<u8>>) -> ActorCallReply;
+    fn call(&self, tool: u32, tool_name: &str, encoded_args: Vec<Vec<u8>>) -> ActorCallReply;
 
     fn is_running(&self) -> bool {
         true
@@ -2715,6 +2719,96 @@ pub(crate) fn rebind_actor_for_swap(
     }
 }
 
+fn decode_mutating_reply(
+    caller_heap: &Heap,
+    types: &mo_bytecode::types::TypeTable,
+    handler_result_ty: u32,
+    is_err: bool,
+    bytes: &[u8],
+    tool_name: &str,
+) -> Result<Value, String> {
+    let rdef = types.get(handler_result_ty);
+    let is_result = rdef.kind == TypeKind::Choice
+        && rdef
+            .name
+            .as_deref()
+            .is_some_and(|n| n.starts_with("Result("));
+    if is_result {
+        if is_err {
+            let err_ty = rdef
+                .cases
+                .get(1)
+                .and_then(|c| c.fields.first())
+                .map(|f| f.ty)
+                .ok_or_else(|| {
+                    format!("Actor reply copy-out: malformed error type; call {tool_name} executed")
+                })?;
+            let err_val = decode_value(caller_heap, types, err_ty, bytes).map_err(|e| {
+                format!(
+                    "Actor reply copy-out: {}; call {tool_name} executed",
+                    e.refusal_message()
+                )
+            })?;
+            caller_heap
+                .make_case(types, handler_result_ty, 1, vec![err_val])
+                .map_err(|_| "Actor reply copy-out: allocation failed".to_string())
+        } else {
+            let pair_ty = rdef
+                .cases
+                .first()
+                .and_then(|c| c.fields.first())
+                .map(|f| f.ty)
+                .ok_or_else(|| {
+                    format!("Actor reply copy-out: malformed ok type; call {tool_name} executed")
+                })?;
+            let reply_ty = types
+                .get(pair_ty)
+                .parameters
+                .get(1)
+                .copied()
+                .ok_or_else(|| {
+                    format!("Actor reply copy-out: malformed pair type; call {tool_name} executed")
+                })?;
+            let reply_val = decode_value(caller_heap, types, reply_ty, bytes).map_err(|e| {
+                format!(
+                    "Actor reply copy-out: {}; call {tool_name} executed",
+                    e.refusal_message()
+                )
+            })?;
+            let layout = types.find_tuple_layout(pair_ty).ok_or_else(|| {
+                format!("Actor reply copy-out: missing pair layout; call {tool_name} executed")
+            })?;
+            let pair = caller_heap
+                .construct(types, layout, vec![Value::Unit, reply_val])
+                .map_err(|_| "Actor reply copy-out: allocation failed".to_string())?;
+            caller_heap
+                .make_case(types, handler_result_ty, 0, vec![pair])
+                .map_err(|_| "Actor reply copy-out: allocation failed".to_string())
+        }
+    } else {
+        if is_err {
+            return Err(format!(
+                "Actor reply copy-out: unexpected error variant; call {tool_name} executed"
+            ));
+        }
+        let reply_ty = rdef.parameters.get(1).copied().ok_or_else(|| {
+            format!("Actor reply copy-out: malformed pair type; call {tool_name} executed")
+        })?;
+        let reply_val = decode_value(caller_heap, types, reply_ty, bytes).map_err(|e| {
+            format!(
+                "Actor reply copy-out: {}; call {tool_name} executed",
+                e.refusal_message()
+            )
+        })?;
+        let layout = types.find_tuple_layout(handler_result_ty).ok_or_else(|| {
+            format!("Actor reply copy-out: missing pair layout; call {tool_name} executed")
+        })?;
+        caller_heap
+            .construct(types, layout, vec![Value::Unit, reply_val])
+            .map_err(|_| "Actor reply copy-out: allocation failed".to_string())
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "shared remote actor call marshaling helper"
@@ -2728,7 +2822,7 @@ fn call_remote_actor(
     tool: u32,
     result_type: u32,
     args: &[Value],
-    dispatch: impl FnOnce(Vec<Vec<u8>>) -> ActorCallReply,
+    dispatch: impl FnOnce(&str, Vec<Vec<u8>>) -> ActorCallReply,
 ) -> Result<Value, String> {
     debug_assert_eq!(sim_op, SimOpId::Send);
     let service = &file.services[descriptor as usize];
@@ -2759,7 +2853,7 @@ fn call_remote_actor(
         ));
     }
 
-    match dispatch(encoded_args) {
+    match dispatch(tool_name, encoded_args) {
         ActorCallReply::Ok {
             bytes,
             result_type: _remote_result_type,
@@ -2771,6 +2865,19 @@ fn call_remote_actor(
                         e.refusal_message()
                     )
                 })?;
+            caller_heap
+                .make_case(&file.types, result_type, 0, vec![copied_reply])
+                .map_err(|_| "Actor reply copy-out: allocation failed".to_string())
+        }
+        ActorCallReply::MutatingReply { is_err, bytes } => {
+            let copied_reply = decode_mutating_reply(
+                caller_heap,
+                &file.types,
+                handler.result_type,
+                is_err,
+                &bytes,
+                tool_name,
+            )?;
             caller_heap
                 .make_case(&file.types, result_type, 0, vec![copied_reply])
                 .map_err(|_| "Actor reply copy-out: allocation failed".to_string())
@@ -2979,7 +3086,7 @@ pub(crate) fn exec_sim(
             tool,
             result_type,
             args,
-            |encoded_args| runtime.call(descriptor, tool, encoded_args),
+            |_, encoded_args| runtime.call(descriptor, tool, encoded_args),
         ),
 
         SimHandle::ExternalActor {
@@ -2994,7 +3101,7 @@ pub(crate) fn exec_sim(
             tool,
             result_type,
             args,
-            |encoded_args| backend.call(tool, encoded_args),
+            |tool_name, encoded_args| backend.call(tool, tool_name, encoded_args),
         ),
 
         SimHandle::Simulation(cell) => {
@@ -3736,5 +3843,379 @@ mod tests {
         );
         sims.clear();
         let _reopened = exec_sim(&prog, &heap, SimOpId::Start, 0, 0, 9, &[Value::Time(0)]).unwrap();
+    }
+
+    #[test]
+    fn encode_inspect_view_variants_and_remote_actor_error_paths() {
+        let mut s = String::new();
+        push_json_escaped(&mut s, "a\"b\\c\nd\re\tf\x01");
+        assert_eq!(s, "\"a\\\"b\\\\c\\nd\\re\\tf\\u0001\"");
+
+        let mut base = TypeDef {
+            kind: TypeKind::Text,
+            parameters: Vec::new(),
+            result: NO_INDEX,
+            function: NO_INDEX,
+            capability: None,
+            name_idx: None,
+            name: None,
+            fields: Vec::new(),
+            cases: Vec::new(),
+            is_reference: false,
+            has_fields: false,
+        };
+        let text_ty = 0u32;
+        let mut list_text = base.clone();
+        list_text.kind = TypeKind::List;
+        list_text.parameters = vec![text_ty];
+        let list_text_ty = 1u32;
+        let mut list_list_text = base.clone();
+        list_list_text.kind = TypeKind::List;
+        list_list_text.parameters = vec![list_text_ty];
+        let list_list_text_ty = 2u32;
+        let mut pair_text = base.clone();
+        pair_text.kind = TypeKind::Tuple;
+        pair_text.parameters = vec![text_ty, text_ty];
+        let pair_text_ty = 3u32;
+        let mut list_pair = base.clone();
+        list_pair.kind = TypeKind::List;
+        list_pair.parameters = vec![pair_text_ty];
+        let list_pair_ty = 4u32;
+        let view_ty = 5u32;
+        let mut list_view = base.clone();
+        list_view.kind = TypeKind::List;
+        list_view.parameters = vec![view_ty];
+        let list_view_ty = 6u32;
+
+        let tf = |ty: u32| TypeField {
+            name_idx: None,
+            name: None,
+            ty,
+        };
+        let mut view = base.clone();
+        view.kind = TypeKind::Choice;
+        view.name = Some("InspectView".to_string());
+        view.cases = vec![
+            TypeCase {
+                name_idx: 0,
+                name: "Summary".to_string(),
+                fields: vec![tf(text_ty)],
+                unnamed: true,
+            },
+            TypeCase {
+                name_idx: 0,
+                name: "Table".to_string(),
+                fields: vec![tf(text_ty), tf(list_text_ty), tf(list_list_text_ty)],
+                unnamed: true,
+            },
+            TypeCase {
+                name_idx: 0,
+                name: "Tree".to_string(),
+                fields: vec![tf(text_ty), tf(list_view_ty)],
+                unnamed: true,
+            },
+            TypeCase {
+                name_idx: 0,
+                name: "KeyValues".to_string(),
+                fields: vec![tf(text_ty), tf(list_pair_ty)],
+                unnamed: true,
+            },
+            TypeCase {
+                name_idx: 0,
+                name: "Diff".to_string(),
+                fields: vec![tf(text_ty), tf(text_ty)],
+                unnamed: true,
+            },
+            TypeCase {
+                name_idx: 0,
+                name: "Unknown".to_string(),
+                fields: Vec::new(),
+                unnamed: false,
+            },
+        ];
+        base.kind = TypeKind::Text;
+
+        let layouts = vec![
+            LayoutDef {
+                kind: LayoutKind::Tuple,
+                ty: pair_text_ty,
+                case_index: NO_INDEX,
+                function: NO_INDEX,
+                fields: vec![text_ty, text_ty],
+            },
+            LayoutDef {
+                kind: LayoutKind::Case,
+                ty: view_ty,
+                case_index: 1,
+                function: NO_INDEX,
+                fields: vec![text_ty, list_text_ty, list_list_text_ty],
+            },
+            LayoutDef {
+                kind: LayoutKind::Case,
+                ty: view_ty,
+                case_index: 2,
+                function: NO_INDEX,
+                fields: vec![text_ty, list_view_ty],
+            },
+            LayoutDef {
+                kind: LayoutKind::Case,
+                ty: view_ty,
+                case_index: 3,
+                function: NO_INDEX,
+                fields: vec![text_ty, list_pair_ty],
+            },
+            LayoutDef {
+                kind: LayoutKind::Case,
+                ty: view_ty,
+                case_index: 4,
+                function: NO_INDEX,
+                fields: vec![text_ty, text_ty],
+            },
+        ];
+        let table = TypeTable::finish(
+            vec![
+                base,
+                list_text,
+                list_list_text,
+                pair_text,
+                list_pair,
+                view,
+                list_view,
+            ],
+            layouts,
+        )
+        .expect("type table");
+        let heap = Heap::new(1024 * 1024);
+
+        let t_hi = heap.alloc_text("hi".into()).expect("t");
+        let t_a = heap.alloc_text("a".into()).expect("t");
+        let t_b = heap.alloc_text("b".into()).expect("t");
+
+        let summary = heap
+            .make_case(&table, view_ty, 0, vec![t_hi.clone()])
+            .expect("summary");
+        let mut out = String::new();
+        assert!(encode_inspect_view_value(
+            &table, view_ty, &summary, &mut out
+        ));
+        assert_eq!(out, r#"{"kind":"summary","text":"hi"}"#);
+
+        let cols = heap
+            .alloc_list(VecDeque::from([t_a.clone(), t_b.clone()]))
+            .expect("cols");
+        let row = heap
+            .alloc_list(VecDeque::from([t_hi.clone(), t_a.clone()]))
+            .expect("row");
+        let rows = heap.alloc_list(VecDeque::from([row])).expect("rows");
+        let tbl = heap
+            .make_case(&table, view_ty, 1, vec![t_hi.clone(), cols, rows])
+            .expect("table");
+        out.clear();
+        assert!(encode_inspect_view_value(&table, view_ty, &tbl, &mut out));
+        assert!(out.contains(r#""kind":"table""#) && out.contains(r#""columns":["a","b"]"#));
+
+        let children = heap
+            .alloc_list(VecDeque::from([summary.clone()]))
+            .expect("children");
+        let tree = heap
+            .make_case(&table, view_ty, 2, vec![t_a.clone(), children])
+            .expect("tree");
+        out.clear();
+        assert!(encode_inspect_view_value(&table, view_ty, &tree, &mut out));
+        assert!(out.contains(r#""kind":"tree""#) && out.contains(r#""kind":"summary""#));
+
+        let pair = heap
+            .construct(&table, 0, vec![t_a.clone(), t_b.clone()])
+            .expect("pair");
+        let pairs = heap.alloc_list(VecDeque::from([pair])).expect("pairs");
+        let kvs = heap
+            .make_case(&table, view_ty, 3, vec![t_hi.clone(), pairs])
+            .expect("kvs");
+        out.clear();
+        assert!(encode_inspect_view_value(&table, view_ty, &kvs, &mut out));
+        assert!(out.contains(r#""kind":"key_values""#) && out.contains(r#"["a","b"]"#));
+
+        let diff = heap
+            .make_case(&table, view_ty, 4, vec![t_a.clone(), t_b.clone()])
+            .expect("diff");
+        out.clear();
+        assert!(encode_inspect_view_value(&table, view_ty, &diff, &mut out));
+        assert_eq!(out, r#"{"kind":"diff","before":"a","after":"b"}"#);
+
+        let unk = heap.make_case(&table, view_ty, 5, Vec::new()).expect("unk");
+        assert!(!encode_inspect_view_value(&table, view_ty, &unk, &mut out));
+        assert!(!encode_inspect_view_value(&table, text_ty, &t_hi, &mut out));
+
+        let image = make_service_image();
+        assert_eq!(inspect_actor_state(&image, 99, &[]).0, "<missing>");
+        assert_eq!(
+            inspect_actor_state(&image, 0, &[0xff, 0xff]).0,
+            "<unprintable>"
+        );
+        let mut enc_state = Vec::new();
+        encode_value(&image.file.types, 0, &Value::Int(42), &mut enc_state).expect("encode");
+        assert_eq!(inspect_actor_state(&image, 0, &enc_state).0, "42");
+
+        let dummy_cap = heap
+            .alloc_capability(Capability::Console, 0, Rc::new(1u32))
+            .expect("cap");
+        let args = [dummy_cap];
+        assert!(
+            call_remote_actor(
+                &image.file,
+                &heap,
+                SimOpId::Send,
+                0,
+                1,
+                1,
+                8,
+                &args,
+                |_, _| ActorCallReply::Down
+            )
+            .is_err()
+        );
+        for (reply, expect_err) in [
+            (ActorCallReply::Down, false),
+            (ActorCallReply::Failed, false),
+            (ActorCallReply::MemoryExceeded, true),
+            (
+                ActorCallReply::CopyInFailed {
+                    arg_idx: 0,
+                    refusal: "bad",
+                },
+                true,
+            ),
+            (ActorCallReply::CopyOutFailed("bad"), true),
+            (ActorCallReply::Other("boom".to_string()), true),
+        ] {
+            let res = call_remote_actor(
+                &image.file,
+                &heap,
+                SimOpId::Send,
+                0,
+                0,
+                0,
+                7,
+                &[Value::Unit, Value::Int(1)],
+                |_, _| reply,
+            );
+            assert_eq!(res.is_err(), expect_err);
+        }
+
+        let mut ok_reply_bytes = Vec::new();
+        encode_value(&image.file.types, 0, &Value::Int(77), &mut ok_reply_bytes)
+            .expect("encode mutating ok reply");
+        let tuple_res = call_remote_actor(
+            &image.file,
+            &heap,
+            SimOpId::Send,
+            0,
+            0,
+            0,
+            7,
+            &[Value::Unit, Value::Int(1)],
+            |tool_name, _| {
+                assert_eq!(tool_name, "add");
+                ActorCallReply::MutatingReply {
+                    is_err: false,
+                    bytes: ok_reply_bytes.clone(),
+                }
+            },
+        )
+        .expect("mutating tuple reply decodes without state bytes");
+        let pair_val = heap.extract_case_field(&image.file.types, 7, &tuple_res, 0, 0);
+        assert_eq!(heap.extract_field(&pair_val, 1).as_int(), 77);
+
+        let err_on_tuple = call_remote_actor(
+            &image.file,
+            &heap,
+            SimOpId::Send,
+            0,
+            0,
+            0,
+            7,
+            &[Value::Unit, Value::Int(1)],
+            |_, _| ActorCallReply::MutatingReply {
+                is_err: true,
+                bytes: ok_reply_bytes.clone(),
+            },
+        );
+        assert!(err_on_tuple.is_err());
+
+        let mut res_pair = base_type(TypeKind::Tuple);
+        res_pair.parameters = vec![1, 0];
+        let mut res_choice = base_type(TypeKind::Choice);
+        res_choice.name = Some("Result((Text, Int), Text)".into());
+        res_choice.has_fields = true;
+        res_choice.cases = vec![
+            TypeCase {
+                name_idx: 0,
+                name: "Ok".into(),
+                fields: vec![TypeField {
+                    name_idx: None,
+                    name: None,
+                    ty: 2,
+                }],
+                unnamed: true,
+            },
+            TypeCase {
+                name_idx: 1,
+                name: "Error".into(),
+                fields: vec![TypeField {
+                    name_idx: None,
+                    name: None,
+                    ty: 1,
+                }],
+                unnamed: true,
+            },
+        ];
+        let res_table = TypeTable::finish(
+            vec![
+                base_type(TypeKind::Int),
+                base_type(TypeKind::Text),
+                res_pair,
+                res_choice,
+            ],
+            vec![
+                LayoutDef {
+                    kind: LayoutKind::Tuple,
+                    ty: 2,
+                    case_index: NO_INDEX,
+                    function: NO_INDEX,
+                    fields: vec![1, 0],
+                },
+                LayoutDef {
+                    kind: LayoutKind::Case,
+                    ty: 3,
+                    case_index: 0,
+                    function: NO_INDEX,
+                    fields: vec![2],
+                },
+                LayoutDef {
+                    kind: LayoutKind::Case,
+                    ty: 3,
+                    case_index: 1,
+                    function: NO_INDEX,
+                    fields: vec![1],
+                },
+            ],
+        )
+        .expect("res_table");
+        let mut pub_ok = Vec::new();
+        encode_value(&res_table, 0, &Value::Int(99), &mut pub_ok).expect("pub ok");
+        let decoded_ok = decode_mutating_reply(&heap, &res_table, 3, false, &pub_ok, "submit")
+            .expect("decode result ok mutating reply");
+        assert_eq!(decoded_ok.as_tag(), 0);
+        let decoded_pair = heap.extract_case_field(&res_table, 3, &decoded_ok, 0, 0);
+        assert_eq!(heap.extract_field(&decoded_pair, 1).as_int(), 99);
+
+        let err_text = heap.alloc_text("full".to_string()).expect("err text");
+        let mut pub_err = Vec::new();
+        encode_value(&res_table, 1, &err_text, &mut pub_err).expect("pub err");
+        let decoded_err = decode_mutating_reply(&heap, &res_table, 3, true, &pub_err, "submit")
+            .expect("decode result err mutating reply");
+        assert_eq!(decoded_err.as_tag(), 1);
+        let err_inner = heap.extract_case_field(&res_table, 3, &decoded_err, 1, 0);
+        assert_eq!(value_print(&res_table, 1, &err_inner), "full");
     }
 }
