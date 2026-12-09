@@ -183,14 +183,21 @@ fn boundary_suffix(body: Bytes, after_pos: Int) : Option(Bool)
   if pair == "\r\n".bytes
     Some(false)
   else if pair == "--".bytes
-    tail = body.slice(after_pos + 2, body.size)
-    if tail.size == 0 or tail == "\r\n".bytes
+    var pos = after_pos + 2
+    while pos < body.size
+      b = body.get(pos) or break
+      if b == b' ' or b == b'\t'
+        pos += 1
+      else
+        break
+      end
+    end
+    if pos == body.size
+      Some(true)
+    else if pos + 2 <= body.size and body.slice(pos, pos + 2) == "\r\n".bytes
       Some(true)
     else
-      case tail.decode_utf8
-        Some(s): if s.trim.empty?: Some(true) else: None
-        None: None
-      end
+      None
     end
   else
     None
@@ -216,6 +223,9 @@ fn sanitize_filename(raw: Text) : Result(Text, FormError)
   return Error(MalformedMultipart(reason: "filename contains NUL")) if raw.contains?("\u{0}")
   slash_last = raw.split("/").last or raw
   clean = slash_last.split("\\").last or slash_last
+  if clean.empty? or clean == "." or clean == ".."
+    return Error(MalformedMultipart(reason: "invalid filename"))
+  end
   Ok(clean)
 end
 
@@ -425,4 +435,15 @@ test "parse_multipart handles quoted boundaries, binary payloads, and malformed 
     1024
   ) is
     Error(MalformedMultipart(reason: _))
+  assert sanitize_filename("..") is Error(MalformedMultipart(reason: _))
+  assert sanitize_filename(".") is Error(MalformedMultipart(reason: _))
+  assert sanitize_filename("dir/") is Error(MalformedMultipart(reason: _))
+  assert sanitize_filename("dir/report.csv") == Ok("report.csv")
+  epilogue_body = "--b\r\nContent-Disposition: form-data; name=\"k\"\r\n\r\nv\r\n--b-- \t\r\nepilogue"
+    .bytes
+  assert parse_multipart(
+    HttpServer.post("/imports").with_bytes(epilogue_body, "multipart/form-data; boundary=b"),
+    1024
+  ) is
+    Ok(_)
 end

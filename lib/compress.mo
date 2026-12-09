@@ -224,6 +224,9 @@ fn tar_unpack(bytes: Bytes, max_bytes: Int) : Result(List(TarEntry), CompressErr
     fallback_path = if prefix.empty?: name else: "#{prefix}/#{name}"
     path = fields.get("path") or fallback_path
     link = fields.get("linkpath") or (try read_text(head.slice(157, 257)))
+    if path.empty? or path.contains?("\u{0}") or link.contains?("\u{0}")
+      return Error(InvalidData(reason: "bad tar entry name"))
+    end
     mode = try read_octal(head.slice(100, 108)).to_result(InvalidData(reason: "bad tar mode"))
     raw_time = try read_octal(head.slice(136, 148)).to_result(InvalidData(reason: "bad tar mtime"))
     time = try pax_time(fields, raw_time)
@@ -308,4 +311,11 @@ test "USTAR and PAX round trip regular files, directories and links"
   assert tar_unpack(packed, 32768) == Ok(entries)
   assert tar_unpack(packed, 6) == Error(OutputLimit(limit: 6))
   assert tar_unpack(packed.slice(0, packed.size - 513), 32768).error?
+  pax_body = pax_line("path", "a\u{0}b.txt").bytes
+  nul_pax = payload(
+    payload(BytesBuilder.new().push_bytes(header("pax", b'x', "", 420, 0, pax_body.size)), pax_body)
+      .push_bytes(header("a.txt", b'0', "", 420, 0, 2)),
+    "hi".bytes
+  ).push_zeroes(1024).build
+  assert tar_unpack(nul_pax, 32768) is Error(InvalidData(reason: _))
 end

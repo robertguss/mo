@@ -109,6 +109,14 @@ fn state_count(state: Int) : Int
   state
 end
 
+fn spin_count(state: Int) : Int
+  var total = state
+  for i in 0..1000
+    total = total + i
+  end
+  total
+end
+
 fn failure_input(state: Int, _now: Time, amount: Int) : (Int, Int)
   (state, amount)
 end
@@ -479,5 +487,134 @@ fn offline_commands_select_the_actor_and_the_recording_source() -> TestResult<()
             "verdict: not_fixed",
         ],
     )?;
+
+    let (replay_json, replay_json_err) = run(
+        &[
+            "replay",
+            "--data",
+            &dir,
+            "--actor",
+            "Alpha",
+            "--failure",
+            "1",
+            "--fix",
+            &revision,
+            "--json",
+        ],
+        0,
+    )?;
+    assert!(replay_json_err.is_empty(), "{replay_json_err}");
+    assert!(
+        replay_json.contains(r#""verdict":"verified""#)
+            && replay_json.contains(r#""handler":"fail_alpha""#),
+        "{replay_json}"
+    );
+
+    let (query_json, query_json_err) = run(
+        &[
+            "query",
+            &revision,
+            "state_count",
+            "--actor",
+            "Alpha",
+            "--export",
+            &state,
+            "--json",
+        ],
+        0,
+    )?;
+    assert!(query_json_err.is_empty(), "{query_json_err}");
+    assert!(query_json.contains("10"), "{query_json}");
+
+    let (_, query_data_refusal) = run(
+        &[
+            "query",
+            &revision,
+            "state_count",
+            "--actor",
+            "Alpha",
+            "--data",
+            &dir,
+        ],
+        2,
+    )?;
+    assert!(
+        query_data_refusal.contains("--failure"),
+        "{query_data_refusal}"
+    );
+
+    let (query_data, query_data_err) = run(
+        &[
+            "query",
+            &revision,
+            "failure_input",
+            "--actor",
+            "Alpha",
+            "--data",
+            &dir,
+            "--failure",
+            "1",
+        ],
+        0,
+    )?;
+    assert!(query_data_err.is_empty(), "{query_data_err}");
+    assert_eq!(query_data, "(17, 2)\n");
+
+    let (_, budget_err) = run(
+        &[
+            "query",
+            &revision,
+            "spin_count",
+            "--actor",
+            "Alpha",
+            "--export",
+            &state,
+            "--max-work",
+            "10",
+        ],
+        70,
+    )?;
+    assert!(
+        budget_err.contains("running out of work"),
+        "expected max-work refusal, got: {budget_err}"
+    );
+
+    let (_, missing_fn_err) = run(
+        &[
+            "query",
+            &revision,
+            "no_such_query_fn",
+            "--actor",
+            "Alpha",
+            "--export",
+            &state,
+        ],
+        2,
+    )?;
+    assert!(
+        missing_fn_err.contains("no function of that name"),
+        "{missing_fn_err}"
+    );
+
+    let (hist_text, hist_err) = run(&["history", &dir, "--actor", "Alpha"], 0)?;
+    assert!(hist_err.is_empty(), "{hist_err}");
+    assert!(!hist_text.is_empty());
+
+    let (hist_json, hist_json_err) = run(&["history", &dir, "--actor", "Alpha", "--json"], 0)?;
+    assert!(hist_json_err.is_empty(), "{hist_json_err}");
+    assert!(hist_json.trim().starts_with('{'), "{hist_json}");
+
+    let (_, hist_missing_actor) = run(&["history", &dir], 1)?;
+    assert!(
+        hist_missing_actor.contains("pass `--actor NAME`"),
+        "{hist_missing_actor}"
+    );
+
+    let (hist_ambig_json, _) = run(&["history", &dir, "--json"], 1)?;
+    assert!(
+        hist_ambig_json.contains(r#""folder":"ambiguous""#),
+        "{hist_ambig_json}"
+    );
+
     Ok(())
 }

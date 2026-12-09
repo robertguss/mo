@@ -1314,8 +1314,9 @@ fn pubsub_loop_state[Msg](
       Error(Process.TimedOut): Unit
       Error(Process.Closed): running = false
       Ok(Process.Exit(from: _, reason: _)): Unit
-      Ok(Process.CodeSwap):
-        ignore_http_res(Process.swap(inbox, pubsub_loop_state[Msg], (processes, entries)))
+      Ok(Process.CodeSwap): ignore_http_res(
+        Process.swap(inbox, pubsub_loop_state[Msg], (processes, entries))
+      )
       Ok(Process.Down(monitor: mon, reason: _)): entries = entries.filter(
         fn(e) e.monitor != mon end
       )
@@ -1460,13 +1461,28 @@ enum JobPoolCmd(Job)
   StopQueue(reply: Pid(Unit))
 end
 
+enum JobQueueInternal(Job)
+  DispatchJob(job: Job, reply: Pid(Bool))
+  PullJobInternal(worker: ProcessId, reply: Pid(Option(Job)))
+  JobDoneInternal(worker: ProcessId)
+  WaitIdleInternal(reply: Pid(Unit))
+  StopQueueInternal(reply: Pid(Unit))
+end
+
+enum JobAdmissionMsg(Job)
+  SubmitJob(job: Job)
+  DrainJobs(reply: Pid(Unit))
+  StopAdmission
+end
+
 struct JobPool(Job)
-  queue: Pid(JobPoolCmd(Job))
+  queue: Pid(JobQueueInternal(Job))
+  admission: Pid(JobAdmissionMsg(Job))
   supervisor: Pid(Supervisor.Msg)
 end
 
 struct JobWorkerCtx(Job, C)
-  queue: Pid(JobPoolCmd(Job))
+  queue: Pid(JobQueueInternal(Job))
   app: C
   handler: fn(C, Job) : Unit
 end
@@ -1475,20 +1491,36 @@ max_job_pool_pending = 4096
 
 fn wake_idle_waiters(
   processes: Processes,
-  pending_len: Int,
+  has_pending?: Bool,
   active_len: Int,
   waiters: List(Pid(Unit))
 ) : List(Pid(Unit))
   live_waiters = waiters.filter(fn(w) processes.alive?(w.id) end)
-  return live_waiters if pending_len > 0 or active_len > 0
+  return live_waiters if has_pending? or active_len > 0
   for w in live_waiters
     ignore_http_res(w.send(Unit))
   end
   []
 end
 
-fn job_queue_loop[Job](processes: Processes, inbox: Mailbox(JobPoolCmd(Job))) : Unit
-  var pending: List(Job) = []
+fn drop_idle_worker[Job](
+  processes: Processes,
+  idle_workers: List((ProcessId, Pid(Option(Job)), MonitorRef)),
+  wid: ProcessId
+) : List((ProcessId, Pid(Option(Job)), MonitorRef))
+  var kept: List((ProcessId, Pid(Option(Job)), MonitorRef)) = []
+  for w in idle_workers
+    if w.0 == wid
+      processes.demonitor(w.2)
+    else
+      kept = kept.append(w)
+    end
+  end
+  kept
+end
+
+fn job_queue_loop[Job](processes: Processes, inbox: Mailbox(JobQueueInternal(Job))) : Unit
+  var waiting_dispatch: Option((Job, Pid(Bool))) = None
   var idle_workers: List((ProcessId, Pid(Option(Job)), MonitorRef)) = []
   var active: List((ProcessId, MonitorRef)) = []
   var drain_waiters: List(Pid(Unit)) = []
@@ -1504,10 +1536,15 @@ fn job_queue_loop[Job](processes: Processes, inbox: Mailbox(JobPoolCmd(Job))) : 
       Ok(Process.Down(monitor: mon, reason: _)):
         idle_workers = idle_workers.filter(fn(w) w.2 != mon end)
         active = active.filter(fn(a) a.1 != mon end)
-        drain_waiters = wake_idle_waiters(processes, pending.size, active.size, drain_waiters)
+        drain_waiters = wake_idle_waiters(
+          processes,
+          waiting_dispatch is Some(_),
+          active.size,
+          drain_waiters
+        )
       Ok(Process.Message(cmd)):
         case cmd
-          EnqueueJob(job: job):
+          DispatchJob(job: job, reply: disp_reply):
             var dispatched = false
             while not dispatched and not idle_workers.empty?
               w = idle_workers.first or break
@@ -1519,20 +1556,24 @@ fn job_queue_loop[Job](processes: Processes, inbox: Mailbox(JobPoolCmd(Job))) : 
                 Error(_): processes.demonitor(w.2)
               end
             end
-            if not dispatched and pending.size < max_job_pool_pending
-              pending = pending.append(job)
+            if dispatched
+              ignore_http_res(disp_reply.send(true))
+            else
+              waiting_dispatch = Some((job, disp_reply))
             end
-          PullJob(worker: wid, reply: reply):
-            case pending.first
-              Some(job):
-                pending = pending.drop(1)
+          PullJobInternal(worker: wid, reply: reply):
+            idle_workers = drop_idle_worker(processes, idle_workers, wid)
+            case waiting_dispatch
+              Some((job, disp_reply)):
                 case reply.send(Some(job))
                   Ok(_):
+                    waiting_dispatch = None
                     case processes.monitor(inbox, wid)
                       Ok(mon): active = active.append((wid, mon))
                       Error(_): Unit
                     end
-                  Error(_): pending = [job].concat(pending)
+                    ignore_http_res(disp_reply.send(true))
+                  Error(_): Unit
                 end
               None:
                 case processes.monitor(inbox, wid)
@@ -1540,7 +1581,7 @@ fn job_queue_loop[Job](processes: Processes, inbox: Mailbox(JobPoolCmd(Job))) : 
                   Error(_): ignore_http_res(reply.send(None))
                 end
             end
-          JobDone(worker: wid):
+          JobDoneInternal(worker: wid):
             var kept: List((ProcessId, MonitorRef)) = []
             for a in active
               if a.0 == wid
@@ -1550,14 +1591,24 @@ fn job_queue_loop[Job](processes: Processes, inbox: Mailbox(JobPoolCmd(Job))) : 
               end
             end
             active = kept
-            drain_waiters = wake_idle_waiters(processes, pending.size, active.size, drain_waiters)
-          WaitIdle(reply: reply):
-            if pending.empty? and active.empty?
+            drain_waiters = wake_idle_waiters(
+              processes,
+              waiting_dispatch is Some(_),
+              active.size,
+              drain_waiters
+            )
+          WaitIdleInternal(reply: reply):
+            if waiting_dispatch is None and active.empty?
               ignore_http_res(reply.send(Unit))
             else
               drain_waiters = drain_waiters.filter(fn(w) processes.alive?(w.id) end).append(reply)
             end
-          StopQueue(reply: reply):
+          StopQueueInternal(reply: reply):
+            case waiting_dispatch
+              Some((_, disp_reply)): ignore_http_res(disp_reply.send(false))
+              None: Unit
+            end
+            waiting_dispatch = None
             for w in idle_workers
               processes.demonitor(w.2)
               ignore_http_res(w.1.send(None))
@@ -1579,19 +1630,72 @@ fn job_queue_loop[Job](processes: Processes, inbox: Mailbox(JobPoolCmd(Job))) : 
   inbox.close
 end
 
+fn job_admission_loop[Job](
+  processes: Processes,
+  queue: Pid(JobQueueInternal(Job)),
+  inbox: Mailbox(JobAdmissionMsg(Job))
+) : Unit
+  var running = true
+  while running
+    case inbox.receive(200.milliseconds)
+      Error(Process.TimedOut):
+        if not processes.alive?(queue.id)
+          running = false
+        end
+      Error(Process.Closed): running = false
+      Ok(StopAdmission): running = false
+      Ok(DrainJobs(reply: reply)):
+        case queue.send(WaitIdleInternal(reply: reply))
+          Ok(_): Unit
+          Error(_):
+            ignore_http_res(reply.send(Unit))
+            running = false
+        end
+      Ok(SubmitJob(job: job)):
+        case Processes.open_mailbox[Bool](processes, 1)
+          Ok((ack_pid, ack_box)):
+            case queue.send(DispatchJob(job: job, reply: ack_pid))
+              Ok(_):
+                var waiting = true
+                while waiting
+                  case ack_box.receive(500.milliseconds)
+                    Ok(true): waiting = false
+                    Ok(false):
+                      waiting = false
+                      running = false
+                    Error(Process.TimedOut):
+                      if not processes.alive?(queue.id)
+                        waiting = false
+                        running = false
+                      end
+                    Error(Process.Closed):
+                      waiting = false
+                      running = false
+                  end
+                end
+              Error(_): running = false
+            end
+            ack_box.close
+          Error(_): running = false
+        end
+    end
+  end
+  inbox.close
+end
+
 fn job_worker_loop[Job, C](processes: Processes, wctx: JobWorkerCtx(Job, C), inbox: Mailbox(Unit)) : Unit
   self_id = processes.self_id
   var running = true
   while running
-    case Process.ask[JobPoolCmd(Job), Option(Job)](
+    case Process.ask[JobQueueInternal(Job), Option(Job)](
       processes,
       wctx.queue,
       5.seconds,
-      fn(reply) PullJob(worker: self_id, reply: reply) end
+      fn(reply) PullJobInternal(worker: self_id, reply: reply) end
     )
       Ok(Some(job)):
         wctx.handler(wctx.app, job)
-        ignore_http_res(wctx.queue.send(JobDone(worker: self_id)))
+        ignore_http_res(wctx.queue.send(JobDoneInternal(worker: self_id)))
       Ok(None): running = false
       Error(Process.AskTimedOut): Unit
       Error(_): running = false
@@ -1607,12 +1711,34 @@ fn job_pool_start[Job, C](
   handler: fn(C, Job) : Unit
 ) : Result(JobPool(Job), Process.SpawnError)
   return Error(Process.InvalidOptions) if concurrency < 1 or concurrency > 64
-  queue_pid = try Process.spawn[JobPoolCmd(Job)](
+  queue_pid = try Process.spawn[JobQueueInternal(Job)](
     processes,
     fn(inbox)
       job_queue_loop(processes, inbox)
     end
   )
+  admission_opts = Process.SpawnOptions(
+    mailbox_capacity: max_job_pool_pending,
+    max_heap_bytes: 1073741824
+  )
+  admission_pid = case processes.spawn[JobAdmissionMsg(Job)](
+    admission_opts,
+    fn(inbox)
+      job_admission_loop(processes, queue_pid, inbox)
+    end
+  )
+    Ok(pid): pid
+    Error(err):
+      ignore_http_res(
+        Process.ask[JobQueueInternal(Job), Unit](
+          processes,
+          queue_pid,
+          2.seconds,
+          fn(reply) StopQueueInternal(reply: reply) end
+        )
+      )
+      return Error(err)
+  end
   wctx = JobWorkerCtx(queue: queue_pid, app: app, handler: handler)
   var children: List(Supervisor.ChildSpec(JobWorkerCtx(Job, C))) = []
   var idx = 0
@@ -1638,14 +1764,15 @@ fn job_pool_start[Job, C](
   end
   sup_spec = Supervisor.spec[JobWorkerCtx(Job, C)](Supervisor.OneForOne, 16, 10.seconds, children)
   case Supervisor.start[JobWorkerCtx(Job, C)](processes, wctx, sup_spec)
-    Ok(sup_pid): Ok(JobPool(queue: queue_pid, supervisor: sup_pid))
+    Ok(sup_pid): Ok(JobPool(queue: queue_pid, admission: admission_pid, supervisor: sup_pid))
     Error(err):
+      ignore_http_res(admission_pid.send(StopAdmission))
       ignore_http_res(
-        Process.ask[JobPoolCmd(Job), Unit](
+        Process.ask[JobQueueInternal(Job), Unit](
           processes,
           queue_pid,
           2.seconds,
-          fn(reply) StopQueue(reply: reply) end
+          fn(reply) StopQueueInternal(reply: reply) end
         )
       )
       Error(err)
@@ -1653,29 +1780,39 @@ fn job_pool_start[Job, C](
 end
 
 fn job_pool_enqueue[Job](pool: JobPool(Job), job: Job) : Result(Unit, Process.SendError)
-  pool.queue.send(EnqueueJob(job: job))
+  pool.admission.send(SubmitJob(job: job))
 end
 
 fn job_pool_drain[Job](processes: Processes, pool: JobPool(Job), timeout: Duration) : Bool
-  case Process.ask[JobPoolCmd(Job), Unit](
-    processes,
-    pool.queue,
-    timeout,
-    fn(reply) WaitIdle(reply: reply) end
-  )
-    Ok(Unit): true
+  case Processes.open_mailbox[Unit](processes, 1)
+    Ok((reply_pid, reply_box)):
+      sent = case pool.admission.send_wait(DrainJobs(reply: reply_pid), timeout)
+        Ok(_): true
+        Error(_): false
+      end
+      done = if sent
+        case reply_box.receive(timeout)
+          Ok(Unit): true
+          Error(_): false
+        end
+      else
+        false
+      end
+      reply_box.close
+      done
     Error(_): false
   end
 end
 
 fn job_pool_stop[Job](processes: Processes, pool: JobPool(Job)) : Unit
   ignore_http_res(pool.supervisor.send(Supervisor.Shutdown))
+  ignore_http_res(pool.admission.send(StopAdmission))
   ignore_http_res(
-    Process.ask[JobPoolCmd(Job), Unit](
+    Process.ask[JobQueueInternal(Job), Unit](
       processes,
       pool.queue,
       5.seconds,
-      fn(reply) StopQueue(reply: reply) end
+      fn(reply) StopQueueInternal(reply: reply) end
     )
   )
 end
@@ -2002,4 +2139,57 @@ test "Web.Router serves SSE and WebSocket via HttpServer.fake under sim"
     stop "authed_ws"
   assert authed_ws.receive(2.seconds) == Ok(HttpServer.WsText("granted"))
   assert HttpServer.shutdown(procs, gsrv, 2.seconds)
+end
+
+test "job_pool_enqueue returns Full instead of dropping accepted jobs"
+  procs = Processes.simulated(7)
+  (gate_pid, gate_box) = Processes.open_mailbox[Unit](procs, 1) or stop "gate"
+  (started_pid, started_box) = Processes.open_mailbox[Unit](procs, 1) or stop "started"
+  (done_pid, done_box) = Processes.open_mailbox[Int](procs, 8) or stop "done"
+  pool = job_pool_start[Int, (Pid(Unit), Pid(Int), Pid(Unit))](
+    procs,
+    (started_pid, done_pid, gate_pid),
+    1,
+    fn(ctx, n)
+      if n == 0
+        ignore_http_res(ctx.0.send(Unit))
+        ignore_http_res(ctx.2.send_wait(Unit, 5.seconds))
+        ignore_http_res(ctx.2.send_wait(Unit, 5.seconds))
+      end
+      if n >= 4095
+        ignore_http_res(ctx.1.send(n))
+      end
+    end
+  ) or
+    stop "job_pool_start"
+
+  assert job_pool_enqueue(pool, 0) == Ok(Unit)
+  assert started_box.receive(2.seconds) == Ok(Unit)
+  var accepted = 1
+  var full_seen = 0
+  for i in 1..4200
+    case job_pool_enqueue(pool, i)
+      Ok(_): accepted += 1
+      Error(Process.Full): full_seen += 1
+      Error(_): stop "unexpected send error"
+    end
+  end
+  assert full_seen > 0
+  assert accepted <= max_job_pool_pending + 2
+
+  assert gate_box.receive(2.seconds) == Ok(Unit)
+  assert gate_box.receive(2.seconds) == Ok(Unit)
+  assert job_pool_drain(procs, pool, 10.seconds)
+  var tail_done = 0
+  while true
+    case done_box.receive(50.milliseconds)
+      Ok(_): tail_done += 1
+      Error(_): break
+    end
+  end
+  assert tail_done == accepted - 4095
+  job_pool_stop(procs, pool)
+  gate_box.close
+  started_box.close
+  done_box.close
 end

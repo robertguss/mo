@@ -469,6 +469,127 @@ end
         );
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn linux_seccomp_denies_dgram_socketpair_without_allow_loopback() {
+        if !mo_host::confine::can_confine() {
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("mo-seccomp-dgram-pair-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let prog = dir.join("main.mo");
+        fs::write(
+            &prog,
+            r#"module Main
+use Command
+fn main(console: Console, cmd: Command) : Result(Int, Command.CommandError)
+  code = "import socket, errno\ntry:\n  s1, s2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)\n  s1.close(); s2.close()\n  print('DGRAM_ALLOWED')\nexcept PermissionError:\n  print('DGRAM_DENIED')\ns1, s2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)\ns1.close(); s2.close()\nprint('STREAM_OK')\n"
+  res = try cmd.allow_programs(["python3"]).run("python3", ["-c", code], 5.seconds)
+  console.write(res.stdout)
+  Ok(res.status)
+end
+"#,
+        )
+        .expect("write program");
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_mo"))
+            .args(["run", "--root"])
+            .arg(&dir)
+            .arg(&prog)
+            .output()
+            .expect("run mo");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "stderr={stderr} stdout={stdout}");
+        assert!(stdout.contains("DGRAM_DENIED"), "stdout={stdout}");
+        assert!(stdout.contains("STREAM_OK"), "stdout={stdout}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn command_streaming_process_env_workspace_paths_and_read_path_work_end_to_end() {
+        let dir = unique_temp_dir("cmd-stream").expect("temp dir");
+        fs::create_dir_all(dir.join("sub")).expect("mkdir sub");
+        fs::write(dir.join("ro.txt"), "readonly-payload").expect("write ro.txt");
+        let trace_path = dir.join("run.motrace");
+
+        let src = r##"module Main
+use Command
+
+fn main(console: Console, cmd: Command, files: Files) : Unit
+  env_cmd = cmd.allow_programs(["sh", "cat", "sleep"]).with_env({"APP_USER_FLAG": "from-env"}) or stop "with_env"
+  assert cmd.with_env({"MO_RESERVED": "1"}) is Error(_)
+  assert cmd.with_env({"BAD=NAME": "1"}) is Error(_)
+  assert cmd.allow_workspace_paths(["../escape"]) is Error(_)
+
+  scoped_ro = env_cmd.allow_read_path(files.read_only, "ro.txt") or stop "allow_read_path"
+  r_env = scoped_ro.run("sh", ["-c", "printf '%s|%s' \"$APP_USER_FLAG\" \"$(cat ro.txt)\""], 5.seconds) or stop "run env"
+  assert r_env.ok?
+  assert r_env.stdout == "from-env|readonly-payload"
+
+  sub_cmd = env_cmd.allow_workspace_paths(["sub"]) or stop "allow_workspace_paths"
+  in_sub = sub_cmd.within("sub")
+  r_stdin = Command.run_spec(Command.spec("cat", []).with_stdin("piped-in".bytes), in_sub, 5.seconds) or stop "run_spec"
+  assert r_stdin.stdout == "piped-in"
+
+  p = Command.spawn_spec(Command.spec("cat", []).with_stdin(Bytes.empty), env_cmd) or stop "spawn cat"
+  assert p.pid > 0
+  written = p.write_stdin("stream-line\n".bytes, 2.seconds) or stop "write_stdin"
+  assert written == 12
+  _ = p.close_stdin or stop "close_stdin"
+  var seen = ""
+  var done = false
+  var spins = 0
+  while not done and spins < 40
+    chunk = p.poll_output(4096) or stop "poll_output"
+    part = chunk.stdout.decode_utf8 or ""
+    seen = "#{seen}#{part}"
+    done = chunk.eof
+    spins = spins + 1
+  end
+  out = p.wait(5.seconds) or stop "wait cat"
+  assert out.status == 0
+  assert "#{seen}#{out.stdout}".contains?("stream-line")
+
+  sleeper = env_cmd.spawn("sleep", ["30"]) or stop "spawn sleep"
+  assert sleeper.alive?
+  _ = sleeper.kill or stop "kill sleep"
+  killed = sleeper.wait(5.seconds) or stop "wait sleep"
+  assert killed.status != 0
+
+  console.print("cmd-stream-ok")
+end
+"##;
+        let prog = dir.join("main.mo");
+        fs::write(&prog, src).expect("write main.mo");
+        let out = Command::new(mo_bin())
+            .args(["run", "--root"])
+            .arg(&dir)
+            .arg("--record")
+            .arg(&trace_path)
+            .arg(&prog)
+            .output()
+            .expect("run mo");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "stdout={stdout}\nstderr={stderr}");
+        assert_eq!(stdout.trim(), "cmd-stream-ok");
+        assert!(trace_path.exists(), "expected trace file to be written");
+
+        let rewind = Command::new(mo_bin())
+            .args(["rewind", "--json"])
+            .arg(&trace_path)
+            .output()
+            .expect("rewind trace");
+        assert!(
+            rewind.status.success(),
+            "rewind failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&rewind.stdout),
+            String::from_utf8_lossy(&rewind.stderr)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64", test))]

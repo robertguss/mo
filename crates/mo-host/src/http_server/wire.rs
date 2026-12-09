@@ -363,8 +363,14 @@ impl ConnStream {
     }
 }
 
+struct PooledListener {
+    tcp: TcpListener,
+    last_gen: u64,
+    old_closed: bool,
+}
+
 pub struct HttpListenerPool {
-    listeners: Mutex<HashMap<(String, u16), (TcpListener, u64)>>,
+    listeners: Mutex<HashMap<(String, u16), PooledListener>>,
     current_gen: AtomicU64,
 }
 
@@ -378,14 +384,18 @@ impl HttpListenerPool {
     }
 
     pub fn begin_generation(&self) -> u64 {
-        self.current_gen.fetch_add(1, Ordering::AcqRel) + 1
+        let next = self.current_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        if next >= 2 {
+            self.evict_older_than(next - 1);
+        }
+        next
     }
 
     pub fn evict_older_than(&self, min_gen: u64) {
         self.listeners
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .retain(|_, (_, last_gen)| *last_gen >= min_gen);
+            .retain(|_, entry| entry.last_gen >= min_gen);
     }
 
     pub fn clear(&self) {
@@ -402,11 +412,30 @@ impl HttpListenerPool {
             .retain(|(_, port), _| active_ports.contains(port));
     }
 
+    pub(crate) fn release_listener(&self, key: &(String, u16), bound_gen: u64) {
+        let mut guard = self
+            .listeners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let cur_gen = self.current_gen.load(Ordering::Acquire);
+        let has_cur_gen = guard.values().any(|entry| entry.last_gen >= cur_gen);
+        let Some(entry) = guard.get_mut(key) else {
+            return;
+        };
+        if entry.last_gen == bound_gen && entry.last_gen < cur_gen {
+            if has_cur_gen {
+                guard.remove(key);
+            } else {
+                entry.old_closed = true;
+            }
+        }
+    }
+
     pub(crate) fn get_or_bind(
         &self,
         host: &str,
         port: u16,
-    ) -> Result<(TcpListener, u16), HttpServerErr> {
+    ) -> Result<(TcpListener, u16, u64), HttpServerErr> {
         let mut guard = self
             .listeners
             .lock()
@@ -414,24 +443,28 @@ impl HttpListenerPool {
         let cur_gen = self.current_gen.load(Ordering::Acquire);
         let key_host = host.to_ascii_lowercase();
         if port != 0
-            && let Some((existing, last_gen)) = guard.get_mut(&(key_host.clone(), port))
-            && let Ok(cloned) = existing.try_clone()
+            && let Some(entry) = guard.get_mut(&(key_host.clone(), port))
+            && let Ok(cloned) = entry.tcp.try_clone()
         {
-            *last_gen = cur_gen;
-            return Ok((cloned, port));
+            entry.last_gen = cur_gen;
+            entry.old_closed = false;
+            guard.retain(|_, e| !(e.last_gen < cur_gen && e.old_closed));
+            return Ok((cloned, port, cur_gen));
         }
         if port == 0 {
             let reuse_key = guard
                 .iter()
-                .filter(|((h, _), (_, last_gen))| h == &key_host && *last_gen < cur_gen)
+                .filter(|((h, _), entry)| h == &key_host && entry.last_gen < cur_gen)
                 .map(|(k, _)| k.clone())
                 .min_by_key(|(_, p)| *p);
             if let Some(key) = reuse_key
-                && let Some((existing, last_gen)) = guard.get_mut(&key)
-                && let Ok(cloned) = existing.try_clone()
+                && let Some(entry) = guard.get_mut(&key)
+                && let Ok(cloned) = entry.tcp.try_clone()
             {
-                *last_gen = cur_gen;
-                return Ok((cloned, key.1));
+                entry.last_gen = cur_gen;
+                entry.old_closed = false;
+                guard.retain(|_, e| !(e.last_gen < cur_gen && e.old_closed));
+                return Ok((cloned, key.1, cur_gen));
             }
         }
         let listener = TcpListener::bind((host, port)).map_err(|e| match e.kind() {
@@ -449,9 +482,17 @@ impl HttpListenerPool {
             .map_err(|e| HttpServerErr::IoError(e.to_string()))?
             .port();
         if let Ok(saved) = listener.try_clone() {
-            guard.insert((key_host, bound_port), (saved, cur_gen));
+            guard.insert(
+                (key_host, bound_port),
+                PooledListener {
+                    tcp: saved,
+                    last_gen: cur_gen,
+                    old_closed: false,
+                },
+            );
+            guard.retain(|_, e| !(e.last_gen < cur_gen && e.old_closed));
         }
-        Ok((listener, bound_port))
+        Ok((listener, bound_port, cur_gen))
     }
 }
 
@@ -477,6 +518,22 @@ pub(crate) struct RealListenerInner {
     connections: Arc<HandleCounter>,
     active_polls: ActivePollCounter,
     poller_waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    pool_lease: Option<(Arc<HttpListenerPool>, (String, u16), u64)>,
+}
+
+impl Drop for RealListenerInner {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        let dropped = self
+            .open
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(dropped);
+        if let Some((pool, key, bound_gen)) = &self.pool_lease {
+            pool.release_listener(key, *bound_gen);
+        }
+    }
 }
 
 impl RealListenerInner {
@@ -495,8 +552,17 @@ impl RealListenerInner {
         listener_pool: Option<&Arc<HttpListenerPool>>,
         drain: Option<Arc<AtomicBool>>,
     ) -> Result<Self, HttpServerErr> {
-        let (listener, bound_port) = if let Some(pool) = listener_pool {
-            pool.get_or_bind(host, port)?
+        let (listener, bound_port, pool_lease) = if let Some(pool) = listener_pool {
+            let (listener, bound_port, bound_gen) = pool.get_or_bind(host, port)?;
+            (
+                listener,
+                bound_port,
+                Some((
+                    Arc::clone(pool),
+                    (host.to_ascii_lowercase(), bound_port),
+                    bound_gen,
+                )),
+            )
         } else {
             let listener = TcpListener::bind((host, port)).map_err(|e| match e.kind() {
                 ErrorKind::AddrInUse => {
@@ -514,7 +580,7 @@ impl RealListenerInner {
                 .local_addr()
                 .map_err(|e| HttpServerErr::IoError(e.to_string()))?
                 .port();
-            (listener, bound_port)
+            (listener, bound_port, None)
         };
         Ok(Self {
             open: Mutex::new(Some(OpenListener {
@@ -530,6 +596,7 @@ impl RealListenerInner {
             connections,
             active_polls: ActivePollCounter::default(),
             poller_waker: Mutex::new(None),
+            pool_lease,
         })
     }
 
@@ -545,6 +612,9 @@ impl RealListenerInner {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         drop(dropped);
+        if let Some((pool, key, bound_gen)) = &self.pool_lease {
+            pool.release_listener(key, *bound_gen);
+        }
         let waker = self
             .poller_waker
             .lock()
@@ -1372,7 +1442,11 @@ impl RealExchangeInner {
                     }
                     let line_str = std::str::from_utf8(&line)
                         .map_err(|_| HttpServerErr::ProtocolError("non-UTF8 chunk size".into()))?;
-                    let hex_part = trim_ows(line_str.split(';').next().unwrap_or(""));
+                    let hex_part = line_str
+                        .split(';')
+                        .next()
+                        .unwrap_or("")
+                        .trim_end_matches([' ', '\t']);
                     if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
                         return Err(HttpServerErr::ProtocolError("invalid chunk size".into()));
                     }
@@ -2156,5 +2230,126 @@ pub fn fuzz_parse_http_request(bytes: &[u8]) {
             conn_guard: None,
         };
         let _ = ex.read_request(now, &cancel);
+    }
+}
+
+#[cfg(test)]
+mod wire_hardening_tests {
+    use super::*;
+
+    #[test]
+    fn chunk_size_rejects_leading_ows_and_accepts_trailing_bws_before_ext() {
+        let cancel = AtomicBool::new(false);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for raw in [
+            b" 5\r\nhello\r\n0\r\n\r\n".as_slice(),
+            b"\t5\r\nhello\r\n0\r\n\r\n",
+        ] {
+            let mut ex = RealExchangeInner {
+                stream: None,
+                buf: raw.to_vec(),
+                pos: 0,
+                peer_addr: "127.0.0.1:0".to_string(),
+                max_body_bytes: 1024,
+                idle_timeout_ms: 500,
+                requests_served: 0,
+                phase: ExchangePhase::Ready,
+                drain: None,
+                conn_guard: None,
+            };
+            let mut state = ChunkedState::SizeLine;
+            let err = ex.step_chunked(&mut state, 1024, deadline, &cancel);
+            assert!(
+                matches!(err, Err(HttpServerErr::ProtocolError(_))),
+                "{err:?}"
+            );
+        }
+
+        let mut ok_ex = RealExchangeInner {
+            stream: None,
+            buf: b"5 \t;ext=1\r\nhello\r\n0\r\n\r\n".to_vec(),
+            pos: 0,
+            peer_addr: "127.0.0.1:0".to_string(),
+            max_body_bytes: 1024,
+            idle_timeout_ms: 500,
+            requests_served: 0,
+            phase: ExchangePhase::Ready,
+            drain: None,
+            conn_guard: None,
+        };
+        let mut state = ChunkedState::SizeLine;
+        let chunk = ok_ex
+            .step_chunked(&mut state, 1024, deadline, &cancel)
+            .expect("valid trailing BWS chunk");
+        assert_eq!(chunk.as_deref(), Some(b"hello".as_slice()));
+    }
+
+    #[test]
+    fn listener_pool_evicts_retired_port_after_port_change_and_close() {
+        let pool = Arc::new(HttpListenerPool::new());
+        let listeners = Arc::new(HandleCounter::new(0));
+        let connections = Arc::new(HandleCounter::new(0));
+        let g1 = OwnedHandleGuard::try_acquire(&listeners, 8).expect("guard 1");
+        let l1 = RealListenerInner::bind(
+            "127.0.0.1",
+            0,
+            None,
+            1024,
+            1000,
+            g1,
+            Arc::clone(&connections),
+            Some(&pool),
+            None,
+        )
+        .expect("bind port A");
+        let port_a = l1.port();
+
+        let probe = TcpListener::bind(("127.0.0.1", 0)).expect("probe free port");
+        let port_b = probe.local_addr().expect("probe addr").port();
+        drop(probe);
+        assert_ne!(port_b, port_a);
+
+        let _gen1 = pool.begin_generation();
+        let g2 = OwnedHandleGuard::try_acquire(&listeners, 8).expect("guard 2");
+        let l2 = RealListenerInner::bind(
+            "127.0.0.1",
+            port_b,
+            None,
+            1024,
+            1000,
+            g2,
+            Arc::clone(&connections),
+            Some(&pool),
+            None,
+        )
+        .expect("bind port B");
+        assert_eq!(l2.port(), port_b);
+
+        l1.close();
+        drop(l1);
+
+        assert!(
+            !pool
+                .listeners
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains_key(&("127.0.0.1".to_string(), port_a)),
+            "HttpListenerPool must evict retired port {port_a} immediately"
+        );
+        let mut rebound = TcpListener::bind(("127.0.0.1", port_a));
+        for _ in 0..20 {
+            if rebound.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            rebound = TcpListener::bind(("127.0.0.1", port_a));
+        }
+        assert!(
+            rebound.is_ok(),
+            "retired port {port_a} should be released after gen-0 listener closes: {rebound:?}"
+        );
+        drop(rebound);
+        l2.close();
+        pool.clear();
     }
 }

@@ -458,3 +458,54 @@ fn test_jobs_parallel_matches_serial_with_failures() -> Result<(), Box<dyn Error
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn mutants_skip_or_jump_fallbacks_without_parse_error() -> Result<(), Box<dyn Error>> {
+    let dir = temp_dir("or-jump-mutants")?;
+    let main_mo = dir.join("main.mo");
+    fs::write(
+        &main_mo,
+        r#"module Main
+
+fn sum_positive(items: List(Option(Int)), guard: Option(Int)) : Int
+  var total = 0
+  for item in items
+    v = item or continue
+    if v < 0
+      _ = guard or break
+    end
+    total = total + v
+  end
+  total
+end
+
+fn first_plus_one(items: List(Int)) : Result(Int, Text)
+  head = items.first or return Error("empty")
+  Ok(head + 1)
+end
+
+test "exercises or return, or break, and or continue under mutation testing"
+  assert sum_positive([Some(2), None, Some(3), Some(-1), Some(99)], None) == 5
+  assert first_plus_one([4]) == Ok(5)
+  assert first_plus_one([]) == Error("empty")
+end
+"#,
+    )?;
+
+    let out = Command::new(mo_bin())
+        .args(["test", "--mutants", "--json"])
+        .arg(&main_mo)
+        .output()?;
+    let stdout = String::from_utf8(out.stdout)?;
+    let stderr = String::from_utf8(out.stderr)?;
+    assert!(
+        !stdout.contains("E1404") && !stderr.contains("E1404"),
+        "or-jump fallback must not produce parse-broken mutants:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("\"record\":\"totals\"") && stdout.contains("\"mutants\":{"),
+        "expected completed mutant totals:\n{stdout}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

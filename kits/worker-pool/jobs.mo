@@ -141,11 +141,11 @@ fn claim_due_in_tx(tx_db: Sqlite.Database, now_iso: Text, names_opt: Option(List
       placeholders = names.map(fn(_) "?" end).join(", ")
       params = [Sqlite.String(now_iso)].concat(names.map(fn(n) Sqlite.String(n) end))
       try tx_db.query(
-        "SELECT #{select_cols} FROM arvo_jobs WHERE state = 'pending' AND run_at <= ? AND job_name IN (#{placeholders}) ORDER BY run_at ASC, id ASC LIMIT 1",
+        "SELECT #{select_cols} FROM arvo_jobs WHERE state = 'pending' AND run_at <= ? AND attempts < max_attempts AND job_name IN (#{placeholders}) ORDER BY run_at ASC, id ASC LIMIT 1",
         params
       ).map_error(fn(e) Sql(e) end)
     None: try tx_db.query(
-      "SELECT #{select_cols} FROM arvo_jobs WHERE state = 'pending' AND run_at <= ? ORDER BY run_at ASC, id ASC LIMIT 1",
+      "SELECT #{select_cols} FROM arvo_jobs WHERE state = 'pending' AND run_at <= ? AND attempts < max_attempts ORDER BY run_at ASC, id ASC LIMIT 1",
       [Sqlite.String(now_iso)]
     ).map_error(fn(e) Sql(e) end)
   end
@@ -295,11 +295,21 @@ fn requeue_stale_running(db: Sqlite.Database, clock: Clock, stale_seconds: Int) 
   now = clock.now
   now_iso = format_utc_iso(now)
   cutoff_iso = format_utc_iso(now - clamped.seconds)
-  exec = try db.execute(
-    "UPDATE arvo_jobs SET state = 'pending', locked_at = NULL, updated_at = ? WHERE state = 'running' AND (locked_at IS NULL OR locked_at <= ?)",
-    [Sqlite.String(now_iso), Sqlite.String(cutoff_iso)]
+  Sqlite.transaction(
+    db,
+    fn(tx_db)
+      _failed = try tx_db.execute(
+        "UPDATE arvo_jobs SET state = 'failed', locked_at = NULL, last_error = COALESCE(last_error, 'stale running lease exhausted'), updated_at = ? WHERE state = 'running' AND attempts >= max_attempts AND (locked_at IS NULL OR locked_at <= ?)",
+        [Sqlite.String(now_iso), Sqlite.String(cutoff_iso)]
+      )
+      exec = try tx_db.execute(
+        "UPDATE arvo_jobs SET state = 'pending', locked_at = NULL, updated_at = ? WHERE state = 'running' AND attempts < max_attempts AND (locked_at IS NULL OR locked_at <= ?)",
+        [Sqlite.String(now_iso), Sqlite.String(cutoff_iso)]
+      )
+      Ok(exec.changes)
+    end,
+    fn(e) e end
   )
-  Ok(exec.changes)
 end
 
 fn list_recent(db: Sqlite.Database, limit: Int) : Result(List(JobRecord), JobError)
@@ -627,4 +637,20 @@ test "supervised durable SQLite job worker drains jobs and recovers after worker
 
   recs = list_recent(db, 10) or stop "list_recent"
   assert recs.all?(fn(r) r.state == "completed" end)
+end
+
+test "requeue_stale_running fails exhausted poison jobs instead of exceeding max_attempts"
+  sql = Sqlite.in_memory()
+  db = sql.open("poison-jobs.db") or stop "open"
+  assert init_schema(db) == Ok(Unit)
+  rng = SecureRandom.seeded(17)
+  t0 = Time.parse("2026-12-06T10:00:00Z") or stop "t0"
+  t1 = Time.parse("2026-12-06T10:05:00Z") or stop "t1"
+  assert enqueue_at(db, rng, Clock.fixed(t0), "default", "poison", Json.Object({}), t0, 1) is Ok(_)
+  assert claim_next(db, Clock.fixed(t0), ["poison"]) is Ok(Some(j1))
+  assert j1.attempts == 1
+  assert requeue_stale_running(db, Clock.fixed(t1), 60) == Ok(0)
+  assert claim_next(db, Clock.fixed(t1), ["poison"]) == Ok(None)
+  recs = list_recent(db, 5) or stop "list_recent"
+  assert recs.first.map(fn(r) r.state end) == Some("failed")
 end

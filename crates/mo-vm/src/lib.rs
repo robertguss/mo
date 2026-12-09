@@ -800,16 +800,21 @@ fn run_init_function(
         inspect_target: None,
         inspected: None,
     };
+    let initial_budget = *budget;
     let outcome = match ctx.run_controlled() {
         ControlledOutcome::Returned(v) => Outcome::Returned(v),
         ControlledOutcome::Failed(d) => Outcome::Failed(d),
         ControlledOutcome::Stopped(d) => Outcome::Stopped(d),
-        ControlledOutcome::Cancelled => Outcome::Stopped(ctx.build_defect(
-            "internal error: instruction budget exhausted".to_string(),
-            None,
-            0,
-            None,
-        )),
+        ControlledOutcome::Cancelled => Outcome::Stopped(
+            ctx.build_defect(
+                "out of work: instruction budget exhausted".to_string(),
+                initial_budget.map(|_| "--max-work"),
+                initial_budget
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(0),
+                None,
+            ),
+        ),
     };
     *budget = ctx.work_remaining;
     outcome
@@ -1471,7 +1476,7 @@ impl<'a> Process<'a> {
             ControlledOutcome::Failed(d) => Outcome::Failed(d),
             ControlledOutcome::Stopped(d) => Outcome::Stopped(d),
             ControlledOutcome::Cancelled => Outcome::Stopped(ctx.build_defect(
-                "internal error: instruction budget exhausted".to_string(),
+                "out of work: instruction budget exhausted".to_string(),
                 None,
                 0,
                 None,
@@ -2857,6 +2862,7 @@ pub(crate) fn build_defect_from_stack(
                     variables_unavailable = true;
                 }
                 Ok(readable) => {
+                    let mut generations: Vec<(String, u32)> = Vec::new();
                     for rn in &dbg.names {
                         let reg = rn.reg as usize;
                         if rn.code_start <= top.pc
@@ -2872,11 +2878,28 @@ pub(crate) fn build_defect_from_stack(
                             let ty = fn_def.register_types[reg];
                             let (rendered, truncated) =
                                 format_defect_variable(&file.types, ty, val);
-                            variables.push(DefectVariable {
-                                name: file.string(rn.name).to_string(),
-                                value: rendered,
-                                truncated,
-                            });
+                            let name = file.string(rn.name).to_string();
+                            let pos = generations.iter().position(|(n, _)| *n == name);
+                            match pos {
+                                Some(idx) => {
+                                    if rn.code_start >= generations[idx].1 {
+                                        generations[idx].1 = rn.code_start;
+                                        variables[idx] = DefectVariable {
+                                            name,
+                                            value: rendered,
+                                            truncated,
+                                        };
+                                    }
+                                }
+                                None => {
+                                    generations.push((name.clone(), rn.code_start));
+                                    variables.push(DefectVariable {
+                                        name,
+                                        value: rendered,
+                                        truncated,
+                                    });
+                                }
+                            }
                         }
                     }
                 }

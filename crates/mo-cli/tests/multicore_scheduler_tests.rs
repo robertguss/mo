@@ -337,6 +337,15 @@ fn main(console: Console, procs: Processes, clock: Clock) : Unit
 end
 "#;
 
+fn scale_source() -> String {
+    let work = if cfg!(debug_assertions) {
+        120_000
+    } else {
+        2_000_000
+    };
+    SCALE_SOURCE.replace("120_000", &work.to_string())
+}
+
 const VOPR_SOURCE: &str = r#"module VoprCheck
 
 use Process
@@ -377,7 +386,7 @@ fn multicore_cli_flag_validation_and_scaling() -> Result<(), Box<dyn Error>> {
     let dir = temp_dir("scale")?;
     let src = dir.join("scale-bench.mo");
     let bc = dir.join("scale-bench.bc");
-    fs::write(&src, SCALE_SOURCE)?;
+    fs::write(&src, scale_source())?;
 
     for bad in ["0", "-1", "65", "abc"] {
         let out = Command::new(mo_bin())
@@ -444,7 +453,7 @@ fn multicore_cli_flag_validation_and_scaling() -> Result<(), Box<dyn Error>> {
     }
     t1.sort_by(f64::total_cmp);
     tn.sort_by(f64::total_cmp);
-    if parallel_workers >= 2 {
+    if parallel_workers >= 2 && std::env::var_os("LLVM_PROFILE_FILE").is_none() {
         assert!(
             tn[1] < t1[1],
             "expected --schedulers {parallel_workers} ({:.2}ms) to beat --schedulers 1 ({:.2}ms)",
@@ -666,6 +675,511 @@ fn multicore_sandbox_timeout_stops_spinning_children_on_worker_zero() -> Result<
         elapsed.as_secs() < 10,
         "expected sandbox --timeout 1 to stop promptly, took {elapsed:?}"
     );
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+const RICH_OPS_SOURCE: &str = r#"module RichOps
+
+use Process
+
+struct CounterState
+  total: Int
+end
+
+actor SharedCounter
+  state CounterState = CounterState(total: 0)
+  calls add, current
+end
+
+fn add(s: CounterState, _now: Time, n: Int) : (CounterState, Int)
+  next = s.total + n
+  (CounterState(total: next), next)
+end
+
+fn current(s: CounterState, _now: Time) : Int
+  s.total
+end
+
+struct SeedBox
+  tag: Text
+  pair: (Int, Text)
+  nums: List(Int)
+  uniq: Set(Int)
+  table: Map(Text, Int)
+  choice: Option(Int)
+end
+
+enum AskMsg
+  Echo(v: Int, reply: Pid(Int))
+  Slow(reply: Pid(Int))
+  Boom(reply: Pid(Int))
+end
+
+fn ignore_res[T, E](r: Result(T, E)) : Unit
+  case r
+    Ok(_): Unit
+    Error(_): Unit
+  end
+end
+
+fn swapped_loop(inbox: Mailbox(Int), reply: Pid(Int)) : Unit
+  case inbox.receive(2.seconds)
+    Ok(v): ignore_res(reply.send(v + 100))
+    Error(_): Unit
+  end
+end
+
+fn main(
+  console: Console,
+  procs: Processes,
+  clock: Clock,
+  files: Files,
+  counter: SharedCounter
+) : Unit
+  seed = SeedBox(
+    tag: "mc",
+    pair: (3, "ok"),
+    nums: [1, 2, 3],
+    uniq: Set.empty.add(4).add(5),
+    table: {"a": 10},
+    choice: Some(7)
+  )
+  (done_pid, done_box) = Processes.open_mailbox[Int](procs, 16) or stop "open done"
+  _ = done_box.len
+  narrowed = procs.max_children(32) or stop "max_children"
+  my_id = narrowed.self_id
+  assert narrowed.alive?(my_id)
+  assert not Process.code_upgraded?(narrowed)
+
+  rich_worker = Process.spawn[Int](
+    narrowed,
+    fn(inbox)
+      _ = clock.now
+      _ = files.exists?("missing.txt")
+      sum = seed.pair.0 + seed.nums.size + seed.uniq.size + (seed.table.get("a") or 0) + (seed.choice or 0)
+      _ = counter.add(sum)
+      case inbox.receive(2.seconds)
+        Ok(x): ignore_res(done_pid.send(x + counter.current))
+        Error(_): Unit
+      end
+    end
+  ) or stop "spawn rich"
+  assert rich_worker.alive?
+  _ = rich_worker.send(1) or stop "send rich"
+  rich_res = done_box.receive(5.seconds) or stop "recv rich"
+  assert rich_res == 26
+
+  (mon_pid, mon_box) = Processes.open_mailbox[Int](narrowed, 8) or stop "open mon"
+  _ = mon_pid
+  idle_w = Process.spawn[Int](
+    narrowed,
+    fn(inbox)
+      ignore_res(inbox.receive(2.seconds))
+    end
+  ) or stop "spawn idle"
+  assert Process.link(narrowed, idle_w) == Ok(Unit)
+  Process.unlink(narrowed, idle_w)
+  mref = Process.monitor(narrowed, mon_box, idle_w) or stop "monitor"
+  narrowed.demonitor(mref)
+  ignore_res(idle_w.send(0))
+
+  tiny_opts = Process.SpawnOptions(mailbox_capacity: 1, max_heap_bytes: 2_000_000)
+  full_w = narrowed.spawn[Int](
+    tiny_opts,
+    fn(inbox)
+      clock.sleep(60.milliseconds)
+      ignore_res(inbox.receive(1.seconds))
+    end
+  ) or stop "spawn full"
+  assert full_w.send(1) == Ok(Unit)
+  assert full_w.send(2) == Error(Process.Full)
+  assert full_w.send_wait(3, 10.milliseconds) == Error(Process.Full)
+
+  (dead_pid, dead_box) = Processes.open_mailbox[Int](narrowed, 2) or stop "open dead"
+  dead_box.close
+  assert dead_pid.send(1) == Error(Process.Dead)
+
+  (_, timeout_box) = Processes.open_mailbox[Int](narrowed, 2) or stop "open timeout"
+  assert timeout_box.receive(5.milliseconds) == Error(Process.TimedOut)
+
+  ask_w = Process.spawn[AskMsg](
+    narrowed,
+    fn(inbox)
+      var running = true
+      while running
+        case inbox.receive(2.seconds)
+          Ok(Echo(v: v, reply: r)): ignore_res(r.send(v * 2))
+          Ok(Slow(reply: _)):
+            clock.sleep(80.milliseconds)
+            Unit
+          Ok(Boom(reply: _)):
+            stop "ask boom"
+          Error(_): running = false
+        end
+      end
+    end
+  ) or stop "spawn ask"
+  assert Process.ask[AskMsg, Int](narrowed, ask_w, 2.seconds, fn(r) Echo(v: 21, reply: r) end) == Ok(42)
+  assert Process.ask[AskMsg, Int](narrowed, ask_w, 15.milliseconds, fn(r) Slow(reply: r) end) == Error(Process.AskTimedOut)
+  boom_res = Process.ask[AskMsg, Int](narrowed, ask_w, 2.seconds, fn(r) Boom(reply: r) end)
+  assert case boom_res
+    Error(Process.WorkerExited(_)): true
+    else: false
+  end
+
+  swap_w = Process.spawn[Int](
+    narrowed,
+    fn(inbox)
+      case Process.swap[Int, Pid(Int)](inbox, swapped_loop, done_pid)
+        Ok(_): Unit
+        Error(_): stop "swap failed"
+      end
+    end
+  ) or stop "spawn swap"
+  _ = swap_w.send(7) or stop "send swap"
+  assert done_box.receive(5.seconds) == Ok(107)
+
+  console.print("rich-ops-ok")
+end
+"#;
+
+const HTTP_MULTICORE_SOURCE: &str = r#"module HttpMulticore
+
+use HttpServer
+use Web
+use Websocket
+
+fn ignore_res[T, E](r: Result(T, E)) : Unit
+  case r
+    Ok(_): Unit
+    Error(_): Unit
+  end
+end
+
+fn recv_all_text(conn: Connection) : Text
+  var out = Bytes.empty
+  var done = false
+  while not done
+    case conn.receive(4096)
+      Ok(chunk):
+        if chunk.size == 0
+          done = true
+        else
+          out = out.concat(chunk)
+        end
+      Error(_): done = true
+    end
+  end
+  out.decode_utf8 or ""
+end
+
+fn handle_stream(ex: HttpServer.Exchange) : Unit
+  case ex.start_stream(200, [("Content-Type", "text/plain")])
+    Ok(w):
+      ignore_res(w.write_chunk("chunk-1-".bytes))
+      ignore_res(w.write_chunk("chunk-2".bytes))
+      ignore_res(w.finish)
+    Error(_): Unit
+  end
+end
+
+fn main(console: Console, procs: Processes, http: HttpServer, net: Network) : Unit
+  router = Web.new[Unit]().get(
+    "/hello",
+    fn(_c, _ctx) HttpServer.text(200, "world") end
+  ).post(
+    "/echo",
+    fn(_c, ctx) HttpServer.text(200, ctx.request.body_text or "") end
+  )
+
+  cfg = HttpServer.with_idle_timeout(
+    HttpServer.with_max_body(HttpServer.config("127.0.0.1", 0), 1048576),
+    5.seconds
+  )
+  scoped_http = http.allow_bind("127.0.0.1", 0)
+  (port, srv) = HttpServer.start(
+    scoped_http,
+    procs,
+    cfg,
+    fn(ex)
+      var open = true
+      while open
+        case ex.request
+          Ok(req):
+            if req.path == "/stream"
+              handle_stream(ex)
+              open = false
+            else if req.path == "/events"
+              case ex.start_sse([])
+                Ok(sse):
+                  ignore_res(sse.write_event(Some("1"), Some("tick"), "hello-sse"))
+                  ignore_res(sse.ping)
+                  sse.close
+                Error(_): Unit
+              end
+              open = false
+            else if req.path == "/ws"
+              case ex.upgrade_ws
+                Ok(ws):
+                  case ws.receive(2.seconds)
+                    Ok(HttpServer.WsText(t)): ignore_res(ws.send_text("echo:#{t}"))
+                    else: Unit
+                  end
+                  case ws.receive(2.seconds)
+                    Ok(HttpServer.WsBytes(b)): ignore_res(ws.send_bytes(b))
+                    else: Unit
+                  end
+                  ignore_res(ws.ping("p".bytes))
+                  ignore_res(ws.close(1000, "bye"))
+                Error(_): Unit
+              end
+              open = false
+            else if req.path == "/buffered-reader"
+              case ex.body_reader
+                Ok(reader):
+                  case HttpServer.read_all_chunks(reader, 2.seconds)
+                    Ok(body):
+                      txt = body.decode_utf8 or ""
+                      ignore_res(HttpServer.respond(ex, HttpServer.text(200, "buf:#{txt}")))
+                    Error(_): Unit
+                  end
+                Error(_): Unit
+              end
+              open = false
+            else
+              case HttpServer.respond(ex, Web.handle(router, Unit, req))
+                Ok(_): Unit
+                Error(_): open = false
+              end
+            end
+          Error(_): open = false
+        end
+      end
+    end
+  ) or stop "start http"
+
+  (stream_port, stream_srv) = HttpServer.start(
+    scoped_http,
+    procs,
+    cfg,
+    fn(ex)
+      case ex.body_reader
+        Ok(reader):
+          case HttpServer.read_all_chunks(reader, 2.seconds)
+            Ok(body):
+              txt = body.decode_utf8 or ""
+              ignore_res(HttpServer.respond(ex, HttpServer.text(200, "chunked:#{txt}")))
+            Error(_): Unit
+          end
+        Error(_): Unit
+      end
+    end
+  ) or stop "start stream http"
+
+  allowed = net.allow_hosts(["127.0.0.1"])
+
+  c1 = allowed.connect("127.0.0.1", port, 2.seconds) or stop "connect get"
+  _ = c1.send(
+    "GET /hello HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\nGET /hello HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".bytes
+  ) or stop "write get"
+  r1 = recv_all_text(c1)
+  assert r1.contains?("world")
+
+  c2 = allowed.connect("127.0.0.1", port, 2.seconds) or stop "connect post"
+  _ = c2.send("POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nConnection: close\r\n\r\nmo-ok".bytes) or stop "write post"
+  r2 = recv_all_text(c2)
+  assert r2.contains?("mo-ok")
+
+  c2b = allowed.connect("127.0.0.1", port, 2.seconds) or stop "connect buffered"
+  _ = c2b.send("POST /buffered-reader HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 4\r\nConnection: close\r\n\r\nread".bytes) or stop "write buffered"
+  r2b = recv_all_text(c2b)
+  assert r2b.contains?("buf:read")
+
+  c2c = allowed.connect("127.0.0.1", stream_port, 2.seconds) or stop "connect chunked"
+  _ = c2c.send(
+    "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n6\r\n-world\r\n0\r\n\r\n".bytes
+  ) or stop "write chunked"
+  r2c = recv_all_text(c2c)
+  assert r2c.contains?("chunked:hello-world")
+
+  c3 = allowed.connect("127.0.0.1", port, 2.seconds) or stop "connect stream"
+  _ = c3.send("GET /stream HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".bytes) or stop "write stream"
+  r3 = recv_all_text(c3)
+  assert r3.contains?("chunk-1-") and r3.contains?("chunk-2")
+
+  c4 = allowed.connect("127.0.0.1", port, 2.seconds) or stop "connect sse"
+  _ = c4.send("GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".bytes) or stop "write sse"
+  r4 = recv_all_text(c4)
+  assert r4.contains?("data: hello-sse")
+
+  ws0 = Websocket.connect(allowed, "ws://127.0.0.1:#{port}/ws", 2.seconds) or stop "connect ws"
+  _ = ws0.send_text("hi") or stop "send ws text"
+  (m1, ws1) = ws0.next or stop "ws next 1"
+  assert m1 == Websocket.TextMessage(body: "echo:hi")
+  _ = ws1.send_bytes("ab".bytes) or stop "send ws bin"
+  (m2, ws2) = ws1.next or stop "ws next 2"
+  assert m2 == Websocket.BytesMessage(body: "ab".bytes)
+  _ = ws2.close(1000) or stop "close ws"
+
+  assert HttpServer.shutdown(procs, stream_srv, 2.seconds)
+  assert HttpServer.shutdown(procs, srv, 2.seconds)
+  console.print("http-multicore-ok")
+end
+"#;
+
+const FAKE_HTTP_TEST_SOURCE: &str = r#"module FakeHttpParity
+
+use HttpServer
+
+fn ignore_res[T, E](r: Result(T, E)) : Unit
+  case r
+    Ok(_): Unit
+    Error(_): Unit
+  end
+end
+
+test "fake HttpServer covers streaming, SSE, body_reader, and WebSocket under single scheduler and sim"
+  http = HttpServer.fake()
+  procs = Processes.simulated(7)
+  cfg = HttpServer.config("127.0.0.1", 0)
+  (port, srv) = HttpServer.start(
+    http,
+    procs,
+    cfg,
+    fn(ex)
+      case ex.request
+        Ok(req):
+          if req.path == "/stream"
+            case ex.start_stream(200, [("X-Mode", "stream")])
+              Ok(w):
+                ignore_res(w.write_chunk("aa".bytes))
+                ignore_res(w.write_chunk("bb".bytes))
+                ignore_res(w.finish)
+              Error(_): Unit
+            end
+          else if req.path == "/sse"
+            case ex.start_sse([])
+              Ok(sse):
+                ignore_res(sse.write_event(Some("1"), Some("e"), "msg"))
+                ignore_res(sse.ping)
+                sse.close
+              Error(_): Unit
+            end
+          else if req.path == "/ws"
+            case ex.upgrade_ws
+              Ok(ws):
+                case ws.receive(2.seconds)
+                  Ok(HttpServer.WsText(t)): ignore_res(ws.send_text("ok:#{t}"))
+                  else: Unit
+                end
+                case ws.receive(2.seconds)
+                  Ok(HttpServer.WsBytes(b)): ignore_res(ws.send_bytes(b))
+                  else: Unit
+                end
+                ignore_res(ws.ping("z".bytes))
+                ignore_res(ws.close(1000, "done"))
+              Error(_): Unit
+            end
+          else
+            ignore_res(HttpServer.respond(ex, HttpServer.text(200, req.body_text or "")))
+          end
+        Error(_): Unit
+      end
+    end
+  ) or stop "fake start"
+
+  (st1, _, r1) = http.open_fake(port, "POST", "/echo", [], [], "ping".bytes, 2.seconds) or stop "fake echo"
+  assert st1 == 200
+  b1 = HttpServer.read_all_chunks(r1, 2.seconds) or stop "read echo"
+  assert b1.decode_utf8 == Some("ping")
+
+  (st2, _, r2) = http.open_fake(port, "GET", "/stream", [], [], Bytes.empty, 2.seconds) or stop "fake stream"
+  assert st2 == 200
+  b2 = HttpServer.read_all_chunks(r2, 2.seconds) or stop "read stream"
+  assert b2.decode_utf8 == Some("aabb")
+
+  (st3, _, r3) = http.open_fake(port, "GET", "/sse", [], [], Bytes.empty, 2.seconds) or stop "fake sse"
+  assert st3 == 200
+  b3 = HttpServer.read_all_chunks(r3, 2.seconds) or stop "read sse"
+  assert (b3.decode_utf8 or "").contains?("data: msg")
+
+  ws = http.open_fake_ws(port, "GET", "/ws", [], [], Bytes.empty, 2.seconds) or stop "fake ws"
+  assert ws.send_text("hello") == Ok(Unit)
+  assert ws.receive(2.seconds) == Ok(HttpServer.WsText("ok:hello"))
+  assert ws.send_bytes("xy".bytes) == Ok(Unit)
+  assert ws.receive(2.seconds) == Ok(HttpServer.WsBytes("xy".bytes))
+  assert ws.close(1000, "bye") == Ok(Unit)
+
+  assert HttpServer.shutdown(procs, srv, 2.seconds)
+end
+"#;
+
+#[test]
+fn multicore_process_ops_rich_captures_ask_and_self_swap() -> Result<(), Box<dyn Error>> {
+    let dir = temp_dir("rich-ops")?;
+    let src = dir.join("rich-ops.mo");
+    fs::write(&src, RICH_OPS_SOURCE)?;
+
+    for sched in ["1", "2"] {
+        let out = Command::new(mo_bin())
+            .args(["run", "--schedulers", sched, src.to_str().unwrap_or("")])
+            .output()?;
+        assert!(
+            out.status.success(),
+            "rich-ops --schedulers {sched} failed: stdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "rich-ops-ok");
+    }
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
+fn multicore_http_server_handles_http_stream_sse_and_ws() -> Result<(), Box<dyn Error>> {
+    let dir = temp_dir("http-mc")?;
+    let src = dir.join("http-multicore.mo");
+    fs::write(&src, HTTP_MULTICORE_SOURCE)?;
+
+    for sched in ["1", "2"] {
+        let out = Command::new(mo_bin())
+            .args(["run", "--schedulers", sched, src.to_str().unwrap_or("")])
+            .output()?;
+        assert!(
+            out.status.success(),
+            "http-multicore --schedulers {sched} failed: stdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "http-multicore-ok"
+        );
+    }
+
+    let fake_src = dir.join("fake-http-parity.mo");
+    fs::write(&fake_src, FAKE_HTTP_TEST_SOURCE)?;
+    for args in [
+        vec!["test", fake_src.to_str().unwrap_or("")],
+        vec![
+            "test",
+            "--sim",
+            "--seed",
+            "9",
+            fake_src.to_str().unwrap_or(""),
+        ],
+    ] {
+        let out = Command::new(mo_bin()).args(&args).output()?;
+        assert!(
+            out.status.success(),
+            "fake-http {args:?} failed: stdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 
     let _ = fs::remove_dir_all(&dir);
     Ok(())

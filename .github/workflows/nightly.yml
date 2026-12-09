@@ -31,6 +31,9 @@ jobs:
           - name: lean
             groups: lean
             lean: true
+          - name: models
+            groups: models
+            models: true
     defaults:
       run:
         shell: bash
@@ -67,6 +70,15 @@ jobs:
           curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh |
             sh -s -- -y --no-modify-path --default-toolchain none
           "$ELAN_HOME/bin/elan" toolchain install "$(cat formal/lean-toolchain)"
+
+      - name: Install Java and pinned TLA+ tools (v1.7.4)
+        if: matrix.models
+        run: |
+          sudo apt-get install -y openjdk-21-jre-headless
+          mkdir -p build/models
+          curl -sSfL -o build/models/tla2tools.jar \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  build/models/tla2tools.jar" | sha256sum -c -
 
       - name: Run the checks
         run: bash ci/check.sh ${{ matrix.groups }}

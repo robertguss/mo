@@ -24,16 +24,16 @@ of creation, reading and acceptance; `Completes` requires eventual acceptance. C
 remain enabled. The general safety instance makes no unconditional progress claim.
 Two negative configurations must produce invariant violations: sequence-based identity
 must violate `NoMixedGeneration`, and bypassed release must violate `NoReleasedRead`.
-These checks do not prove C, transport delivery or output publication.
+These checks do not prove the Rust implementation, transport delivery, or output publication.
 
 | Model action | Implementation and regression |
 | --- | --- |
-| CreatePin / Replace | `mo_protocol_export`, independently copied `mo_export_create`; `export_generations` creates twice at one sequence |
-| Commit | existing service commit path; C trace reads old `a` bytes after `change`, Python verifies the entire old artifact |
-| ReadPage | ID comparison before `mo_export_page_bounds` and copying, fixed offsets and count; CBMC checks exact arithmetic acceptance |
-| Expire | `mo_export_expire`, poll deadline and page-time check; C fake clock expires the pin |
-| Restart | supervisor restart and server free release the arena, new server starts empty; C stale-ID refusals for both |
-| FetchAccept / final release | C final page release and Python SHA-256/coverage verification; U9 owns the actual fetcher and publication |
+| CreatePin / Replace | `build_export_view` (`crates/mo-service/src/protocol/server.rs`) and `create_export_pin` (`crates/mo-service/src/binary/export.rs`); tested in `crates/mo-service` and `ci/check_export.py` |
+| Commit | `Store::append` (`crates/mo-service/src/store/mod.rs`); old pinned artifact remains immutable after subsequent commits (`ci/check_export.py`, `ci/check_fetch.py`) |
+| ReadPage | Generation ID comparison before `export_page_bounds` (`crates/mo-service/src/binary/export.rs`) and page copying with fixed offsets and counts |
+| Expire | `ExportPin::is_expired` (`crates/mo-service/src/binary/export.rs`) checked on poll deadline and page requests |
+| Restart | Process restart clears volatile export pins and starts empty; stale-ID page reads are refused (`ci/check_export.py`) |
+| FetchAccept / final release | `ExportAccumulator::accept` (`crates/mo-service/src/binary/export.rs`) and atomic mode-`0600` publication in `write_export_atomic_0600` (`crates/mo-service/src/fetch.rs`) |
 
 Development failure retained: the first release-negative-control run exposed an
 unparenthesized TLA disjunction in the history-bit assignment, leaving a successor
@@ -50,7 +50,7 @@ successful updates. TLC explores about 108,000 distinct states in a few seconds.
 - `Apply` and `Snapshot` are the only actions that change application state or the log
   position, and they run only between captures. `Fail` records both values, so
   `RecoveryUntouched` fails if any capture action changes them.
-- `Retain`, `Evict` and `RetainRefuse` apply `src/host/store.c` retention to the record
+- `Retain`, `Evict` and `RetainRefuse` apply `Store::capture_failure` (`crates/mo-service/src/store/failures.rs`) retention to the record
   count. A repeat deletes only its own kind's previous latest. If that leaves no room, the
   repeat is refused and no other kind loses a record. A new kind that finds the store full
   evicts the kind whose latest record is oldest, first and latest together.
@@ -66,8 +66,8 @@ successful updates. TLC explores about 108,000 distinct states in a few seconds.
   `NoUnsafeContinue` checks that an uncertain store never returns to idle without a restart.
 
 The byte cap (64 MiB) is not modeled; only the record-count cap is. SQLite atomic commit is a
-modeling assumption, checked separately at process-kill boundaries in `test_service_store`; this
-is not a power-loss proof.
+modeling assumption, checked separately at process-kill boundaries in `crates/mo-service` store
+tests and `ci/check_kill_loop.py`; this is not a power-loss proof.
 
 Each invariant has a negative control, selected by the `Bug` constant, that must produce its
 named counterexample:
@@ -110,21 +110,20 @@ The durable store is the program row (`prog`, `ord`), the append-only upgrade ta
 snapshot with its key and the log tail, where each record carries the key of the program that
 appended it. `History` is what a restart replays: the snapshot followed by the tail. Everything
 else (mailbox, upload slot, staged candidate, unsent replies) is volatile and lost on a crash.
-The live boundary, re-admission and removed-tool replies are the contract in
-`docs/design/upgrades.md` (Boundary, replies and catalogs). When this model was written, live
-swapping was not implemented in C, so those rows name the design, not a regression.
+The live boundary, re-admission and removed-tool replies are implemented in `crates/mo-service/src/service_loop/swap.rs`,
+`crates/mo-service/src/store/programs.rs`, and `crates/mo-service/src/upgrade/commands.rs`.
 
 | Model action | Implementation and regression |
 | --- | --- |
 | Submit | a tool call enters the service's FIFO mailbox |
-| Handle | the live program's handler, then `mo_store_call` `APPEND` of one record under its key; the reply waits for that commit |
+| Handle | the live program's handler, then `Store::append` (`crates/mo-service/src/store/mod.rs`) of one record under its key; the reply waits for that commit |
 | HandleRemoved | `tool removed by upgrade` reply after commit, no record, no effect |
 | Reply | the acknowledgement for a committed record |
-| Snapshot | `mo_store_call` `SNAPSHOT`: the snapshot replaces the old one and clears the tail |
-| Open / Stage / StageRefuse | an upload slot opens only on the active base; pages arrive; the last page stages a compiled candidate or refuses |
+| Snapshot | `Store::snapshot` (`crates/mo-service/src/store/mod.rs`): the snapshot replaces the old one and clears the tail |
+| Open / Stage / StageRefuse | an upload slot opens only on the active base; pages arrive (`crates/mo-service/src/binary/upload.rs`); the last page stages a compiled candidate or refuses |
 | CommitRequest | commit names the base again and is checked against the active program |
-| Committed / Refused / Uncertain | `mo_store_activate` in `src/host/store.c`, `MO_STORE_ACTIVATED`, `MO_STORE_ACTIVATION_REFUSED` with confirmed rollback, `MO_STORE_ACTIVATION_UNSAFE`; enabled only at a message boundary (no reply pending) |
-| Crash / Restart | restart reads the program row, restores the snapshot and replays the tail with that program; `serve_upgrade` in `src/tools/upgrade-commands.c` reports `candidate source is already active` and never reruns a migration |
+| Committed / Refused / Uncertain | `Store::activate` (`crates/mo-service/src/store/programs.rs`), returning `ActivationStatus::{Activated, Refused, Unsafe}` with confirmed rollback on refusal; enabled only at a message boundary (`prepare_swap`/`finish_swap` in `crates/mo-service/src/service_loop/swap.rs`) |
+| Crash / Restart | restart reads the program row (`Store::read_program`), restores the snapshot and replays the tail with that program; `run_push` (`crates/mo-service/src/upgrade/commands.rs`) reports `candidate source is already active` and never reruns a migration |
 | Decide | the decision on the event loop after the checks pass: activate under `intent` when every approved item is kept and no migration is named, otherwise store the pending upgrade under its review id and release the slot |
 | Yes / Recheck / RecheckRefuse / No | Robert's answer names a review id; only an exact match rechecks the stored bundle; a failed recheck or a no drops the pending upgrade |
 | Approve / Setting | a first approval writes `approvals`, raises the approval-set version and makes the pending upgrade stale; a change of setting leaves a held upgrade held |
@@ -161,7 +160,7 @@ named counterexample:
 | `SwapBadVersion.cfg` | `version` | the commit checks the base but not the approval-set version | `NoUnreviewedIntent` |
 | `SwapBadReview.cfg` | `rid` | a yes matches the pending upgrade on its candidate alone | `YesNamesCandidate` |
 
-These checks do not prove the C code, SQLite durability or atomic commit (an assumption, as in
+These checks do not prove the Rust code, SQLite durability or atomic commit (an assumption, as in
 the capture model), behaviour on power loss, or any wall-clock budget for the boundary or the
 transaction. Client retries are not modeled: a message lost with the mailbox is never
 resubmitted, so at-least-once delivery from clients is outside this model. Migration contents are

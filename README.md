@@ -90,11 +90,12 @@ fn withdraw(account: Account, amount: Decimal) : Result(Account, AccountError)
 end
 ```
 
-### Declarative HTTP `api` + in-process `actor` + zero-socket tests
+### Pure-Mo `Web.Router` + in-process `actor` + zero-socket tests
 
 ```mo
-module CounterApi
-use Api
+module CounterWeb
+use HttpServer
+use Web
 
 struct Count
   value: Int
@@ -117,24 +118,23 @@ fn current(s: Count, _now: Time) : Int
   s.value
 end
 
-api
-  actor counter: Counter
-  post "/add/:n" post_add
-  get  "/count"  get_count
-end
-
-fn post_add(counter: Counter, n: Int) : Int
-  counter.add(n)
-end
-
-fn get_count(counter: Counter) : Int
-  counter.current
+fn router() : Web.Router(Counter)
+  Web.new[Counter]().post(
+    "/add/:n",
+    fn(counter, ctx)
+      case Web.path_int(ctx, "n")
+        Ok(n): HttpServer.text(200, "#{counter.add(n)}")
+        Error(err): Web.param_error_response(err)
+      end
+    end
+  ).get("/count", fn(counter, _ctx) HttpServer.text(200, "#{counter.current}") end)
 end
 
 test "HTTP routes and actor state run in memory with zero sockets"
   counter = Actor.start(Counter)
-  assert ApiTest.send(CounterApi, Api.post("/add/4"), counter).text == "4"
-  assert ApiTest.send(CounterApi, Api.get("/count"), counter).text == "4"
+  app = router()
+  assert Web.handle(app, counter, HttpServer.post("/add/4")).body_text == Some("4")
+  assert Web.handle(app, counter, HttpServer.get("/count")).body_text == Some("4")
 end
 ```
 
@@ -246,16 +246,16 @@ start `mo lsp` with the installed binary. Setup and formatter settings are in th
 
 ## What's in this repository
 
-- **[`crates/`](Cargo.toml)** — 17 pure safe Rust crates (`mo-def`, `mo-base`, `mo-syntax`, `mo-check`, `mo-lower`, `mo-core`, `mo-codegen`, `mo-bytecode`, `mo-heap`, `mo-prim`, `mo-host`, `mo-vm`, `mo-test`, `mo-service`, `mo-upgrade`, `mo-cli`, `mo-fe`).
+- **[`crates/`](Cargo.toml)** — 18 Rust crates: 17 `#![forbid(unsafe_code)]` crates (`mo-def`, `mo-base`, `mo-syntax`, `mo-check`, `mo-lower`, `mo-core`, `mo-codegen`, `mo-bytecode`, `mo-heap`, `mo-prim`, `mo-host`, `mo-vm`, `mo-test`, `mo-service`, `mo-upgrade`, `mo-cli`, `mo-fe`) plus optional `mo-jit` (Cranelift load-time JIT with two `unsafe` blocks quarantined to `trampoline.rs`).
 - **[`lib/`](docs/design/library.md)** — Standard library written in Mo (embedded in the `mo` binary), including `Http`, `HttpServer`, `Web`, `Mcp`, `Process`, `Supervisor`, `Task`, `Json`, `Sqlite`, `Command`, `Crypto`, `Date`, and `Unicode16`.
 - **`kits/` & `recipes/`** — First-party owned kit scaffolds (`arvo-auth`, `arvo-web`, `worker-pool`, `mcp-service`, embedded into `mo` for `mo kit add`) and Spec Recipes (`slugify`, `lru-cache`, verified via `mo check --recipe`).
-- **[`examples/`](examples/README.md)** — Thirteen core sample programs plus the full-stack **[Arvo + Inertia v2 starter](examples/arvo-starter/README.md)**.
-- **[`tools/`](tools/README.md)** — Ten real CLI programs written in Mo, including `mox` (HTTP client), `moloc` (polyglot line counter), `moq` (JSON/CSV/SQLite slicer), `gh-sync`, `dev-pulse`, `work-etl`, `mo-harness` (confined coding-agent harness), `linkcheck`, `notioncopy`, and `tally`.
+- **[`examples/`](examples/README.md)** — Twelve core sample programs plus the full-stack **[Arvo + Inertia v2 starter](examples/arvo-starter/README.md)**.
+- **[`tools/`](tools/README.md)** — Eleven real CLI programs written in Mo, including `mox` (HTTP client), `moloc` (polyglot line counter), `mopack` (deterministic `.tar.gz` release packager & SHA-256 verifier), `moq` (JSON/CSV/SQLite slicer), `gh-sync`, `dev-pulse`, `work-etl`, `mo-harness` (confined coding-agent harness), `linkcheck`, `notioncopy`, and `tally`.
 - **[`services/`](services/README.md)** — Six services written in Mo: `mo-gateway` (LLM proxy & token budgeter), `mo-pocket` (backend-in-a-box), `mo-pulse` (error tracker & uptime monitor), `mo-pipe` (scheduled ETL daemon), `mo-vcr` (recording HTTPS chaos proxy), and `task-queue` (durable actor with an MCP API).
 - **[`editors/`](editors/README.md)** — Language server, syntax highlighting, and format-on-save extensions for **Zed** (Tree-sitter) and **Cursor / VS Code** (TextMate).
 - **[`formal/`](formal/README.md)** — Mo Core formalized in Lean 4 with mechanized type-safety, saved-state, and replay-verdict proofs, plus the `mocore` differential-testing oracle.
 - **[`grammar/`](grammar/README.md)** — Executable Bison LR(1) grammar verifying syntax unambiguity across the reference, standard library, examples, tools, and services.
-- **[`models/`](models/README.md)** — TLA+ models of immutable state export, failure capture, and atomic live upgrade swaps.
+- **[`models/`](models/README.md)** — TLA+ models of immutable state export (`Export.tla`), failure capture (`Capture.tla`), atomic live upgrade swaps (`Swap.tla`), and the isolated-heap process scheduler & supervisor (`ProcessScheduler.tla`).
 
 ---
 
@@ -269,7 +269,7 @@ start `mo lsp` with the installed binary. Setup and formatter settings are in th
 | **[Agent & Build Guide](docs/agent-guide.md)** | Agents & CLI users | Practical workflow for writing, testing, serving, diffing, replaying, and upgrading Mo programs (`mo guide`). |
 | **[Architecture](docs/design/architecture.md)** | Contributors & systems readers | Compiler pipeline, crate boundaries, Perceus memory model, VM, and test strategy. |
 | **[Sandbox Properties](docs/design/sandbox-properties.md)** | Security readers | Threat model, numbered guarantees (P1–P11), enforcement points, verification evidence, and gaps. |
-| **[Bytecode Specification](docs/design/bytecode.md)** | VM readers | `MOBC` v0.4 binary format, instruction set, ownership verifier, and text format. |
+| **[Bytecode Specification](docs/design/bytecode.md)** | VM readers | `MOBC` v0.5 binary format, instruction set, ownership verifier, and text format. |
 | **[Saved State Format](docs/design/saved-state.md)** | Runtime readers | On-disk `MOSV` binary format and SQLite recovery log layout. |
 | **[Library Map](docs/design/library.md)** | Systems readers | Exact mapping of every core function and operator across instructions, primitives, host ops, lowering, and `lib/*.mo`. |
 

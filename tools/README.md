@@ -1,6 +1,6 @@
 # Mo Tools
 
-Ten standalone command-line tools written in Mo—exercising HTTPS, `Json.decode[T]`, `Sqlite`, `Files.walk`, `Unicode16`, `Decimal`, `Command` confinement, and in-process BEAM `actor`s.
+Eleven standalone command-line tools written in Mo—exercising HTTPS, `Json.decode[T]`, `Toml.decode[T]`, `Compress`, `Crypto`, `Sqlite`, `Files.walk`, `Unicode16`, `Decimal`, `Command` confinement, multi-core `Processes`, and in-process BEAM `actor`s.
 
 Every tool passes `mo test` in CI (`ci/check_programs.py` and `ci/check_tools.py`), and any of them can be installed onto `$PATH` as pre-verified bytecode with `mo install`.
 
@@ -15,6 +15,7 @@ Every tool passes `mo test` in CI (`ci/check_programs.py` and `ci/check_tools.py
 | **`dev-pulse`** | [`dev-pulse/main.mo`](dev-pulse/main.mo) | Multi-source developer feed aggregator fetching Hacker News, Lobsters, and GitHub feeds over HTTPS with SQLite URL deduplication and search. |
 | **`work-etl`** | [`work-etl/main.mo`](work-etl/main.mo) | Cursor-paginated API ETL CLI ingesting JSON invoices into SQLite and emitting exact-`Decimal` revenue reports in Markdown, CSV, or JSON. |
 | **`mo-harness`** | [`mo-harness/README.md`](mo-harness/README.md) | Confined autonomous coding-agent harness combining `Files.within`, Landlock/seccomp-confined `Command`, host-allowlisted `Http`, a `TaskCoordinator` `actor`, and replayable SQLite trajectories. |
+| **`mopack`** | [`mopack/main.mo`](mopack/main.mo) | Deterministic multi-core repository archiver and verifier (`Processes`, `Files`/`Command` confinement, `Toml`, `Json`, `Compress` tar+zstd/gzip, `Crypto` SHA-256/HMAC, plus `pack_test.mo` black-box boundary suite). |
 
 ## Repository and session-log tools
 

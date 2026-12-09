@@ -601,3 +601,138 @@ fn kit_and_recipe_security_and_cli_regressions() -> Result<(), Box<dyn Error>> {
     let _ = fs::remove_dir_all(&work);
     Ok(())
 }
+
+#[test]
+fn recipe_and_kit_manifest_parser_rejects_malformed_and_hostile_inputs()
+-> Result<(), Box<dyn Error>> {
+    let work = scratch("manifest-neg");
+    let dummy = work.join("demo.mo");
+    fs::write(&dummy, "module Demo\nexpose f\nfn f() : Int\n  1\nend\n")?;
+
+    let bad_manifests: &[(&str, &str)] = &[
+        ("missing-section", "name = \"x\"\n"),
+        ("unknown-section", "[other]\nname = \"x\"\n"),
+        ("bad-quote", "[recipe]\nname = unquoted\n"),
+        ("bad-escape", "[recipe]\nname = \"a\\x\"\n"),
+        (
+            "bad-list",
+            "[recipe]\nname = \"a\"\nmodule = \"Demo\"\nallow = \"not-list\"\nexports = [\"f\"]\n",
+        ),
+        (
+            "unterminated-list",
+            "[recipe]\nname = \"a\"\nmodule = \"Demo\"\nallow = [\"Files]\nexports = [\"f\"]\n",
+        ),
+        (
+            "unknown-cap",
+            "[recipe]\nname = \"a\"\nmodule = \"Demo\"\nallow = [\"BogusCap\"]\nexports = [\"f\"]\n",
+        ),
+        ("missing-fields", "[recipe]\nname = \"a\"\n"),
+        (
+            "missing-spec",
+            "[recipe]\nname = \"a\"\nmodule = \"Demo\"\nallow = []\nexports = [\"f\"]\nspec = \"nope.mo\"\n",
+        ),
+        (
+            "traversal-spec",
+            "[recipe]\nname = \"a\"\nmodule = \"Demo\"\nallow = []\nexports = [\"f\"]\nspec = \"../escape.mo\"\n",
+        ),
+        (
+            "unknown-key",
+            "[recipe]\nname = \"a\"\nmodule = \"Demo\"\nallow = []\nexports = [\"f\"]\nextra = \"bad\"\n",
+        ),
+    ];
+    for (tag, toml) in bad_manifests {
+        let rdir = work.join(format!("r-{tag}"));
+        fs::create_dir_all(&rdir)?;
+        fs::write(rdir.join("recipe.toml"), toml)?;
+        let (status, _, stderr) = run_mo(
+            &work,
+            &[
+                "check",
+                "--recipe",
+                rdir.to_str().ok_or("utf8")?,
+                dummy.to_str().ok_or("utf8")?,
+            ],
+        )?;
+        assert_eq!(status, Some(1), "recipe {tag} must fail; stderr={stderr}");
+    }
+
+    let missing_export_dir = work.join("r-missing-export");
+    fs::create_dir_all(&missing_export_dir)?;
+    fs::write(
+        missing_export_dir.join("recipe.toml"),
+        "[recipe]\nname = \"a\"\nmodule = \"Demo\"\nallow = []\nexports = [\"f\", \"missing_fn\"]\n",
+    )?;
+    fs::write(
+        missing_export_dir.join("spec.mo"),
+        "module Spec\nuse Demo\ntest \"t\"\n  assert Demo.f() == 1\nend\n",
+    )?;
+    let (status, _, stderr) = run_mo(
+        &work,
+        &[
+            "check",
+            "--recipe",
+            missing_export_dir.to_str().ok_or("utf8")?,
+            dummy.to_str().ok_or("utf8")?,
+        ],
+    )?;
+    assert_eq!(status, Some(1), "missing export must fail: {stderr}");
+
+    let bad_kits: &[(&str, &str)] = &[
+        (
+            "missing-name",
+            "[kit]\nsummary = \"x\"\nfiles = [\"a.mo\"]\n",
+        ),
+        (
+            "empty-files",
+            "[kit]\nname = \"k\"\nsummary = \"x\"\nfiles = []\n",
+        ),
+        (
+            "traversal-file",
+            "[kit]\nname = \"k\"\nsummary = \"x\"\nfiles = [\"../evil.mo\"]\n",
+        ),
+        (
+            "missing-file",
+            "[kit]\nname = \"k\"\nsummary = \"x\"\nfiles = [\"absent.mo\"]\n",
+        ),
+        (
+            "bad-cap",
+            "[kit]\nname = \"k\"\nsummary = \"x\"\ncapabilities = [\"Nope\"]\nfiles = [\"a.mo\"]\n",
+        ),
+    ];
+    for (tag, toml) in bad_kits {
+        let kdir = work.join(format!("k-{tag}"));
+        fs::create_dir_all(&kdir)?;
+        fs::write(kdir.join("kit.toml"), toml)?;
+        let (status, _, stderr) = run_mo(
+            &work,
+            &["kit", "add", "--from", kdir.to_str().ok_or("utf8")?],
+        )?;
+        assert_eq!(status, Some(1), "kit {tag} must fail; stderr={stderr}");
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let real_r = work.join("r-real");
+        fs::create_dir_all(&real_r)?;
+        fs::write(
+            real_r.join("recipe.toml"),
+            "[recipe]\nname = \"a\"\nmodule = \"Demo\"\nallow = []\nexports = [\"f\"]\n",
+        )?;
+        let sym_r = work.join("r-symlink");
+        symlink(&real_r, &sym_r)?;
+        let (status, _, stderr) = run_mo(
+            &work,
+            &[
+                "check",
+                "--recipe",
+                sym_r.to_str().ok_or("utf8")?,
+                dummy.to_str().ok_or("utf8")?,
+            ],
+        )?;
+        assert_eq!(status, Some(1), "symlinked recipe dir must fail: {stderr}");
+    }
+
+    let _ = fs::remove_dir_all(&work);
+    Ok(())
+}

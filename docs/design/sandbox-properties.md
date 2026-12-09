@@ -28,10 +28,10 @@ The compiler front end (`mo-syntax`, `mo-check`, `mo-lower`, `mo-core`, `mo-code
 | --- | --- | --- |
 | **Safe Rust (`#![forbid(unsafe_code)]`)** | Compiler-enforced memory safety across all 17 non-JIT workspace crates (with `mo-jit` confining two `unsafe` blocks to its 45-line `trampoline.rs`); linkage audit forbids OpenSSL and system `libsqlite3`. | Every `cargo build` and `bash ci/check.sh rust` |
 | **Load-time verifier** | `crates/mo-bytecode/src/{read,validate,verify}.rs`: refuses malformed, ill-typed, ownership-invalid, or spec-leaking bytecode before execution. | Every image load |
-| **Workspace tests** | Rust unit and integration tests across `crates/*/src/*` and `crates/*/tests/*`, including 48-directory `fuzz/corpus/` replay (`corpus_replay.rs`), Linux Landlock/Seccomp/rlimit child confinement tests (`confinement_tests.rs`), and VM/verifier property and fuzz-smoke tests. | `bash ci/check.sh rust` |
+| **Workspace tests** | Rust unit and integration tests across `crates/*/src/*` and `crates/*/tests/*`, including 49-directory `fuzz/corpus/` replay (`corpus_replay.rs`), Linux Landlock/Seccomp/rlimit child confinement tests (`confinement_tests.rs`), and VM/verifier property and fuzz-smoke tests. | `bash ci/check.sh rust` |
 | **Black-box drivers** | End-to-end tests of CLI, host confinement, live HTTP/TLS, SQLite, Command, services, upgrades, fetch, offline replay, and SIGKILL recovery. | `bash ci/check.sh drivers` |
 | **Lean 4 formal proofs** | Mechanized type-safety, saved-value round-trip, and replay-verdict theorems (`formal/`), plus Rust-vs-Lean Core differential tests. | `bash ci/check.sh lean` |
-| **TLA+ models** | Finite state-machine verification of export generations, failure capture, and live upgrade swaps with negative controls (`models/`). | `bash ci/check.sh models` |
+| **TLA+ models** | Finite state-machine verification of export generations, failure capture, live upgrade swaps, and isolated-heap process scheduling/supervision with 19 negative controls (`models/`). | `bash ci/check.sh models` |
 
 ---
 
@@ -107,7 +107,7 @@ The compiler front end (`mo-syntax`, `mo-check`, `mo-lower`, `mo-core`, `mo-code
 *`Files`, `ReadFiles`, `Files.File`, `Sqlite`, and `Command` resolve paths strictly beneath the directory handle they hold, rejecting `..` escapes, absolute paths, and escaping symlinks.*
 
 - **Enforced by:** Lexical path normalization plus kernel-enforced `openat2` with `RESOLVE_BENEATH` on Linux (falling back to component-by-component `openat` with `O_NOFOLLOW` and bounded link/step limits on other Unix hosts) in `crates/mo-host/`. `Sqlite.open` resolves parent directories through the same confined resolver and verifies database and `-journal`/`-wal`/`-shm` sidecars with `O_NOFOLLOW`/`SQLITE_OPEN_NOFOLLOW`.
-- **Evidence:** `crates/mo-host` path-confinement and hostile-symlink unit/integration tests and golden tests (`tests/golden/cap-files-within-escape/`, `tests/golden/cap-files-links/`).
+- **Evidence:** `crates/mo-host` path-confinement and hostile-symlink unit/integration tests (`real_files_confinement_symlinks_and_limits` in `crates/mo-host/src/lib.rs`, SQLite/Command escape tests in `crates/mo-host/src/slice1d_tests.rs`) and golden tests (`tests/golden/cap-files-within-escape/`, `tests/golden/cap-files-locks-readonly/`).
 - **Not covered:** Another process concurrently renaming an intermediate directory outside Mo during a lookup (directory-object authority, as in Capsicum/WASI/`cap-std`, rather than an atomic filesystem snapshot).
 
 ### P9. Stack, call depth, and heap are bounded
@@ -116,7 +116,7 @@ The compiler front end (`mo-syntax`, `mo-check`, `mo-lower`, `mo-core`, `mo-code
 
 - **Enforced by:** `mo-vm` stack/depth checks and `mo-heap` `HeapBudget` accounting. Service handlers, queries, and tests additionally enforce instruction budgets (`MO_LIMIT_SERVICE_WORK`, `--max-work`).
 - **Evidence:** `crates/mo-heap`, `crates/mo-vm`, `crates/mo-service`, and `ci/check_cli.py` limit tests.
-- **Not covered:** Default `mo run` enforces no wall-clock or instruction limit (halting is undecidable; embedders, services, and `mo query` set explicit work budgets).
+- **Not covered:** Default `mo run` enforces no wall-clock or instruction limit (halting is undecidable; embedders, services, `mo query`, and `mo run --sandbox` — which defaults to `MO_LIMIT_QUERY_WORK` unless `--max-work` is passed — set explicit work budgets).
 
 ### P10. Defects stop cleanly with isolated heaps
 
@@ -167,3 +167,4 @@ These are explicitly not guaranteed today:
 4. **Verified bytecode, not verified compiler.** A bug in `mo-check`, `mo-lower`, or `mo-codegen` can produce verified bytecode that miscompiles the source semantics (a correctness bug, not a sandbox escape); the Lean differential suite and golden corpus guard against this.
 5. **Process-kill tests do not prove power-loss durability.** SIGKILL recovery drills validate crash consistency across process death with an intact OS page cache, not arbitrary disk firmware reordering.
 6. **Concurrent external filesystem mutations** are outside P8.
+7. **Inherited non-`O_CLOEXEC` parent file descriptors.** Mo opens its own SQLite, file, store, and Unix-socket descriptors with `O_CLOEXEC` (and explicitly closes store descriptors before spawning upgrade compilers), but under `#![forbid(unsafe_code)]` across all 17 non-JIT crates it does not invoke raw `close_range`/`fcntl` loops on arbitrary descriptors `>= 3` leaked into `mo` by an external parent shell or wrapper process.

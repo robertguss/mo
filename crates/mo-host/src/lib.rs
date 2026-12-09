@@ -653,13 +653,17 @@ impl HostContext {
                 Ok(heap.alloc_capability(cap, ty, Rc::new(ArgsState { list }))?)
             }
             Capability::Env => {
-                let text_ty = find_text_type(types).unwrap_or(0);
-                let mut map = MoMap::new(text_ty, text_ty);
-                for (k, v) in &self.env {
-                    let kv = heap.alloc_text(k.clone())?;
-                    let vv = heap.alloc_text(v.clone())?;
-                    map.set(types, heap, kv, vv)?;
-                }
+                let map = if let Some(text_ty) = find_text_type(types) {
+                    let mut map = MoMap::new(text_ty, text_ty);
+                    for (k, v) in &self.env {
+                        let kv = heap.alloc_text(k.clone())?;
+                        let vv = heap.alloc_text(v.clone())?;
+                        map.set(types, heap, kv, vv)?;
+                    }
+                    map
+                } else {
+                    MoMap::new(0, 0)
+                };
                 let map_val = heap.alloc_map(map)?;
                 Ok(heap.alloc_capability(cap, ty, Rc::new(EnvState { map: map_val }))?)
             }
@@ -947,11 +951,12 @@ impl HostContext {
             }
             HostOpId::EnvGet => {
                 let state = downcast_cap::<EnvState>(&args[0], "Env capability");
-                let found = state
-                    .map
-                    .as_map()
-                    .get(types, heap.hash_key(), &args[1])
-                    .cloned();
+                let env_map = state.map.as_map();
+                let found = if env_map.is_empty() {
+                    None
+                } else {
+                    env_map.get(types, heap.hash_key(), &args[1]).cloned()
+                };
                 Ok(heap.make_option(types, result_ty, found)?)
             }
             HostOpId::EnvToMap => {
@@ -3557,5 +3562,104 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn env_capability_without_text_type_does_not_panic() {
+        let items = vec![
+            TypeDef {
+                kind: TypeKind::Float,
+                parameters: Vec::new(),
+                result: 0,
+                function: 0,
+                capability: None,
+                name_idx: None,
+                name: None,
+                fields: Vec::new(),
+                cases: Vec::new(),
+                is_reference: false,
+                has_fields: false,
+            },
+            TypeDef {
+                kind: TypeKind::Capability,
+                parameters: Vec::new(),
+                result: 0,
+                function: 0,
+                capability: Some(Capability::Env),
+                name_idx: None,
+                name: None,
+                fields: Vec::new(),
+                cases: Vec::new(),
+                is_reference: true,
+                has_fields: false,
+            },
+        ];
+        let env_ty = 1u32;
+        let types = TypeTable::from_raw(items, Vec::new());
+        let heap = Heap::new(8 * 1024 * 1024);
+        let mut ctx = HostContext::stdio(
+            Vec::new(),
+            vec![("API_KEY".to_string(), "secret".to_string())],
+        );
+        let cap = ctx
+            .make_real_capability(&heap, &types, env_ty)
+            .expect("Env cap without Text type must not panic");
+        let state = downcast_cap::<EnvState>(&cap, "Env capability");
+        assert!(state.map.as_map().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wrap_opened_file_does_not_leak_fds() {
+        let fx = HostFixture::new();
+        let heap = Heap::new(8 * 1024 * 1024);
+        let base = std::env::temp_dir().join(format!(
+            "mo-host-wrap-fd-leak-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&base).expect("create temp root");
+        std::fs::write(base.join("sample.txt"), "ok").expect("write sample");
+        let mut ctx = HostContext::stdio(Vec::new(), Vec::new());
+        ctx.set_root_dir(&base).expect("set root dir");
+        let files_cap = ctx
+            .make_real_capability(&heap, &fx.types, fx.files_cap)
+            .expect("make files cap");
+        let path_val = heap.alloc_text("sample.txt".to_string()).expect("text");
+        let open_res = ctx
+            .call(
+                &heap,
+                &fx.types,
+                HostOpId::FilesOpen,
+                fx.res_file,
+                &[files_cap, path_val],
+            )
+            .expect("FilesOpen");
+        let sample_path = std::fs::canonicalize(base.join("sample.txt")).expect("canonical sample");
+        let count_sample_fds = || {
+            std::fs::read_dir("/proc/self/fd")
+                .expect("read /proc/self/fd")
+                .filter_map(Result::ok)
+                .filter_map(|e| std::fs::read_link(e.path()).ok())
+                .filter(|target| target == &sample_path)
+                .count()
+        };
+        assert_eq!(count_sample_fds(), 1);
+        for _ in 0..32 {
+            let extracted = real_files::extract_opened_file(&fx.types, fx.res_file, &open_res)
+                .expect("extract opened file");
+            let wrapped = real_files::wrap_opened_file(&heap, &fx.types, fx.res_file, extracted)
+                .expect("wrap opened file");
+            drop(wrapped);
+        }
+        let after = count_sample_fds();
+        assert_eq!(
+            after, 1,
+            "wrap_opened_file leaked file descriptors to sample.txt: after={after}"
+        );
+        drop(open_res);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -420,3 +420,181 @@ fn motrace_excludes_unaccessed_os_env_writes_mode_0600_and_redacts_to_test()
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+const REWIND_INSPECT_SOURCE: &str = r##"module RewindInspect
+
+struct Item
+  name: Text
+  pair: (Int, Text)
+  nums: List(Int)
+  tags: Set(Text)
+  meta: Map(Text, Int)
+  note: Option(Text)
+end
+
+fn main(console: Console) : Int
+  var acc = 1
+  acc = acc + 2
+  item = Item(
+    name: "box",
+    pair: (9, "ok"),
+    nums: [10, 20],
+    tags: Set.empty.add("a"),
+    meta: {"k": 42},
+    note: Some("hi")
+  )
+  console.print("#{acc}:#{item.name}")
+  if acc == 3
+    stop "rewind-point"
+  end
+  item.nums.size
+end
+"##;
+
+const REWIND_FIXED_SOURCE: &str = r##"module RewindInspect
+
+struct Item
+  name: Text
+  pair: (Int, Text)
+  nums: List(Int)
+  tags: Set(Text)
+  meta: Map(Text, Int)
+  note: Option(Text)
+end
+
+fn main(console: Console) : Int
+  var acc = 1
+  acc = acc + 2
+  item = Item(
+    name: "box",
+    pair: (9, "ok"),
+    nums: [10, 20],
+    tags: Set.empty.add("a"),
+    meta: {"k": 42},
+    note: Some("hi")
+  )
+  console.print("#{acc}:#{item.name}")
+  if acc == 999
+    stop "rewind-point"
+  end
+  item.nums.size - 2
+end
+"##;
+
+#[test]
+fn mo_rewind_inspects_rich_values_watches_vars_and_verifies_fix() -> Result<(), Box<dyn Error>> {
+    let dir = temp_dir("rewind-rich")?;
+    let src = dir.join("rewind-inspect.mo");
+    let fixed_dir = dir.join("fixed");
+    fs::create_dir_all(&fixed_dir)?;
+    let fixed = fixed_dir.join("rewind-inspect.mo");
+    let trace = dir.join("rich.motrace");
+    fs::write(&src, REWIND_INSPECT_SOURCE)?;
+    fs::write(&fixed, REWIND_FIXED_SOURCE)?;
+
+    let rec = Command::new(mo_bin())
+        .args(["run", "--record"])
+        .arg(&trace)
+        .arg(&src)
+        .output()?;
+    assert_eq!(rec.status.code(), Some(70));
+
+    let overview = Command::new(mo_bin())
+        .args(["rewind"])
+        .arg(&trace)
+        .output()?;
+    assert!(
+        overview.status.success(),
+        "{}",
+        String::from_utf8_lossy(&overview.stderr)
+    );
+    let ov_text = String::from_utf8(overview.stdout)?;
+    assert!(
+        ov_text.contains("outcome:") && ov_text.contains("locals:"),
+        "{ov_text}"
+    );
+
+    let ov_json = Command::new(mo_bin())
+        .args(["rewind", "--json"])
+        .arg(&trace)
+        .output()?;
+    assert!(ov_json.status.success());
+    assert!(String::from_utf8(ov_json.stdout)?.contains("\"total_steps\":"));
+
+    for expr in [
+        "item",
+        "item.name",
+        "item.pair",
+        "item.pair.0",
+        "item.nums",
+        "item.nums.1",
+        "item.tags",
+        "item.meta",
+        "item.meta.k",
+        "item.note",
+    ] {
+        let insp = Command::new(mo_bin())
+            .args(["rewind", "--inspect", expr])
+            .arg(&trace)
+            .output()?;
+        assert!(
+            insp.status.success(),
+            "inspect {expr} failed: {}",
+            String::from_utf8_lossy(&insp.stderr)
+        );
+        let insp_json = Command::new(mo_bin())
+            .args(["rewind", "--json", "--inspect", expr])
+            .arg(&trace)
+            .output()?;
+        assert!(insp_json.status.success(), "inspect json {expr}");
+    }
+
+    let watch = Command::new(mo_bin())
+        .args(["rewind", "--watch-var", "acc"])
+        .arg(&trace)
+        .output()?;
+    assert!(
+        watch.status.success(),
+        "{}",
+        String::from_utf8_lossy(&watch.stderr)
+    );
+    let watch_json = Command::new(mo_bin())
+        .args(["rewind", "--json", "--watch-var", "acc"])
+        .arg(&trace)
+        .output()?;
+    assert!(watch_json.status.success());
+
+    let back = Command::new(mo_bin())
+        .args(["rewind", "--back", "1"])
+        .arg(&trace)
+        .output()?;
+    assert!(back.status.success());
+    let step = Command::new(mo_bin())
+        .args(["rewind", "--json", "--step", "1"])
+        .arg(&trace)
+        .output()?;
+    assert!(step.status.success());
+
+    let fix_txt = Command::new(mo_bin())
+        .args(["rewind", "--fix"])
+        .arg(&fixed)
+        .arg(&trace)
+        .output()?;
+    assert!(
+        fix_txt.status.success(),
+        "{}",
+        String::from_utf8_lossy(&fix_txt.stderr)
+    );
+    assert!(String::from_utf8(fix_txt.stdout)?.contains("verdict: fixed"));
+
+    let fix_json = Command::new(mo_bin())
+        .args(["rewind", "--json", "--fix"])
+        .arg(&fixed)
+        .arg(&trace)
+        .output()?;
+    assert!(fix_json.status.success());
+    assert!(String::from_utf8(fix_json.stdout)?.contains("\"verdict\":\"fixed\""));
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

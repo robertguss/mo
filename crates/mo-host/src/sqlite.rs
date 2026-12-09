@@ -1786,7 +1786,7 @@ impl Drop for WorkerDbLoan {
 pub(crate) struct OpenedRealDatabase {
     conn: Option<Connection>,
     serialize_close: bool,
-    open_databases: std::sync::Arc<crate::HandleCounter>,
+    open_databases: Option<std::sync::Arc<crate::HandleCounter>>,
 }
 
 impl Drop for OpenedRealDatabase {
@@ -1801,7 +1801,9 @@ impl Drop for OpenedRealDatabase {
                 drop(conn);
             }
         }
-        self.open_databases.release();
+        if let Some(counter) = self.open_databases.take() {
+            counter.release();
+        }
     }
 }
 
@@ -1924,7 +1926,7 @@ pub(crate) fn extract_opened_database(
     Some(OpenedRealDatabase {
         conn: Some(taken),
         serialize_close: *serialize_close,
-        open_databases,
+        open_databases: Some(open_databases),
     })
 }
 
@@ -1941,9 +1943,12 @@ pub(crate) fn wrap_opened_database(
             reason: "opened SQLite connection missing",
         });
     };
-    let counter = std::sync::Arc::clone(&opened.open_databases);
+    let Some(counter) = opened.open_databases.take() else {
+        return Err(HostError::Internal {
+            reason: "opened SQLite handle reservation missing",
+        });
+    };
     let serialize_close = opened.serialize_close;
-    std::mem::forget(opened);
     let cap = DatabaseCap {
         handle: DbHandle::Owned {
             conn: RefCell::new(Some(conn)),
@@ -1987,5 +1992,98 @@ mod tests {
         );
         assert!(conn.limit(Limit::SQLITE_LIMIT_LENGTH).is_ok_and(|n| n > 0));
         assert_eq!(conn.limit(Limit::SQLITE_LIMIT_ATTACHED), Ok(1));
+    }
+
+    #[test]
+    fn sqlite_pool_eviction_rollback_on_drop_and_sql_helpers() {
+        assert!(paths_overlap("/a/b", "/a/b"));
+        assert!(paths_overlap("/a", "/a/b/c"));
+        assert!(paths_overlap("/a/b/c", "/a"));
+        assert!(!paths_overlap("/a/bc", "/a/b"));
+
+        assert_eq!(
+            skip_sql_ws_comments(b"  -- line comment\n/* block */ SELECT 1"),
+            b"SELECT 1"
+        );
+        assert_eq!(skip_sql_ws_comments(b"/* unterminated"), b"");
+
+        #[cfg(unix)]
+        {
+            let pool = SqlitePool::new();
+            let k1 = SqlitePoolKey {
+                dev: 1,
+                ino: 1,
+                full_path: "/tmp/a.db".to_string(),
+            };
+            pool.0
+                .borrow_mut()
+                .put(k1.clone(), Connection::open_in_memory().expect("mem1"));
+            pool.0
+                .borrow_mut()
+                .put(k1.clone(), Connection::open_in_memory().expect("mem2"));
+            assert!(pool.0.borrow_mut().take(&k1).is_some());
+            assert!(pool.0.borrow_mut().take(&k1).is_none());
+
+            for i in 0..=(MO_LIMIT_OPEN_DATABASES + 2) {
+                let key = SqlitePoolKey {
+                    dev: 1,
+                    ino: i,
+                    full_path: format!("/tmp/db-{i}.db"),
+                };
+                pool.0
+                    .borrow_mut()
+                    .put(key, Connection::open_in_memory().expect("mem"));
+            }
+            assert_eq!(
+                pool.0.borrow().entries.len(),
+                MO_LIMIT_OPEN_DATABASES as usize
+            );
+            pool.clear();
+            assert!(pool.0.borrow().entries.is_empty());
+
+            let counter = Arc::new(crate::HandleCounter::new(0));
+            counter.reserve(8, "limit").expect("reserve");
+            let conn = Connection::open_in_memory().expect("tx mem");
+            conn.execute_batch("CREATE TABLE t(x INT); BEGIN; INSERT INTO t VALUES(1);")
+                .expect("begin tx");
+            let tx_key = SqlitePoolKey {
+                dev: 2,
+                ino: 9,
+                full_path: "/tmp/tx.db".to_string(),
+            };
+            let cap = DatabaseCap {
+                handle: DbHandle::Pooled {
+                    conn: RefCell::new(Some(conn)),
+                    key: tx_key.clone(),
+                    pool: Rc::clone(&pool.0),
+                },
+                open_databases: Arc::clone(&counter),
+            };
+            drop(cap);
+            let returned = pool.0.borrow_mut().take(&tx_key).expect("returned to pool");
+            assert!(returned.is_autocommit());
+            let count: i64 = returned
+                .query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+                .expect("count");
+            assert_eq!(count, 0);
+
+            let dir = std::env::temp_dir().join(format!("mo-sql-wal-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            let db_path = dir.join("wal.db");
+            let real_conn = Connection::open(&db_path).expect("open wal");
+            init_real_wal_connection(&real_conn).expect("init wal");
+            drop(real_conn);
+            let dir_fd = crate::real_files::open_root_dir(&dir).expect("open dir");
+            assert!(check_leaf_and_sidecars(dir_fd.as_fd(), "wal.db").is_ok());
+            assert!(
+                check_leaf_and_sidecars(
+                    dir_fd.as_fd(),
+                    &"x".repeat(MO_LIMIT_HOST_PATH_SIZE as usize)
+                )
+                .is_err()
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

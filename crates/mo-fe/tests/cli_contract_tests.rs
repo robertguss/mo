@@ -338,3 +338,195 @@ fn frontend_missing_sources_are_errors_and_emit_preserves_the_target() -> io::Re
     }
     Ok(())
 }
+
+#[test]
+fn parse_check_lower_and_emit_subcommands_cover_all_stages_and_batches() -> io::Result<()> {
+    let workspace = Workspace::new("stages")?;
+    let valid_src = "module Demo\nfn add(a: Int, b: Int) : Int\n  a + b\nend\nfn main(console: Console)\n  console.print(\"#{add(2, 3)}\")\nend\ntest \"adds\"\n  assert add(2, 3) == 5\nend\n";
+    let type_err_src = "module Bad\nfn wrong() : Int\n  \"text\"\nend\n";
+    let frag_src = "x = 1 + 2\n";
+    workspace.write("demo.mo", valid_src)?;
+    workspace.write("bad.mo", type_err_src)?;
+    workspace.write("invalid.mo", INVALID_SOURCE)?;
+    workspace.write("frag.mo", frag_src)?;
+
+    let p_mod = workspace.run(&["parse", "demo.mo"], 0)?;
+    assert!(p_mod.stderr.is_empty());
+    let p_hdr = workspace.run(&["parse", "--header", "demo.mo"], 0)?;
+    assert!(p_hdr.stderr.is_empty());
+    let p_frag = workspace.invoke(&["parse", "--fragment", "-"], 0, Some(frag_src))?;
+    assert!(p_frag.stderr.is_empty());
+    let p_err = workspace.run(&["parse", "--json", "invalid.mo"], 1)?;
+    assert!(String::from_utf8_lossy(&p_err.stderr).contains("\"record\":\"diagnostic\""));
+
+    let pb = workspace.run(&["parse-batch", "--", "demo.mo", "invalid.mo"], 0)?;
+    let pb_s = String::from_utf8_lossy(&pb.stdout);
+    assert!(pb_s.contains("E0017"), "{pb_s}");
+    let pb_hdr = workspace.run(&["parse-batch", "--header", "--", "demo.mo"], 0)?;
+    assert!(!pb_hdr.stdout.is_empty());
+    let pb_frag = workspace.run(&["parse-batch", "--fragment", "--", "frag.mo"], 0)?;
+    assert!(!pb_frag.stdout.is_empty());
+
+    for stage in ["load", "modules", "signatures", "full"] {
+        let out = workspace.run(
+            &[
+                "check",
+                &format!("--stage={stage}"),
+                "--no-library",
+                "demo.mo",
+            ],
+            0,
+        )?;
+        assert!(out.stderr.is_empty(), "{stage}: {:?}", out.stderr);
+    }
+    let chk_json = workspace.run(&["check", "--no-library", "--json", "demo.mo"], 0)?;
+    assert!(String::from_utf8_lossy(&chk_json.stdout).contains("\"record\":\"totals\""));
+    let chk_err = workspace.run(&["check", "--no-library", "--json", "bad.mo"], 1)?;
+    let chk_combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&chk_err.stdout),
+        String::from_utf8_lossy(&chk_err.stderr)
+    );
+    assert!(chk_combined.contains("\"code\":\"E"), "{chk_combined}");
+
+    let emit_core = workspace.run(&["check", "--no-library", "--emit=core", "demo.mo"], 0)?;
+    assert!(String::from_utf8_lossy(&emit_core.stdout).starts_with("(core "));
+    let emit_core_tests = workspace.run(
+        &[
+            "check",
+            "--no-library",
+            "--emit=core",
+            "--emit-tests",
+            "demo.mo",
+        ],
+        0,
+    )?;
+    assert!(String::from_utf8_lossy(&emit_core_tests.stdout).contains("Demo"));
+    let emit_bc = workspace.run(&["check", "--no-library", "--emit=bytecode", "demo.mo"], 0)?;
+    assert!(String::from_utf8_lossy(&emit_bc.stdout).contains("Demo"));
+
+    let cb = workspace.run(
+        &[
+            "check-batch",
+            "--stage=full",
+            "--no-library",
+            "--",
+            "demo.mo",
+            "bad.mo",
+        ],
+        0,
+    )?;
+    let cb_s = String::from_utf8_lossy(&cb.stdout);
+    assert!(cb_s.lines().count() == 2, "{cb_s}");
+
+    let low = workspace.run(&["lower", "--no-library", "demo.mo"], 0)?;
+    assert!(String::from_utf8_lossy(&low.stdout).starts_with("(core "));
+    let low_tests = workspace.run(&["lower", "--tests", "--no-library", "demo.mo"], 0)?;
+    assert!(String::from_utf8_lossy(&low_tests.stdout).starts_with("(core "));
+    let low_err = workspace.run(&["lower", "--no-library", "--json", "bad.mo"], 1)?;
+    let low_combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&low_err.stdout),
+        String::from_utf8_lossy(&low_err.stderr)
+    );
+    assert!(
+        low_combined.contains("\"record\":\"diagnostic\""),
+        "{low_combined}"
+    );
+    let lb = workspace.run(
+        &["lower-batch", "--no-library", "--", "demo.mo", "bad.mo"],
+        0,
+    )?;
+    assert!(!lb.stdout.is_empty());
+
+    let emitted = workspace.run(&["emit", "--no-library", "demo.mo", "-o", "demo.bc"], 0)?;
+    assert!(emitted.stderr.is_empty());
+    assert!(workspace.read("demo.bc")?.starts_with(b"MOBC"));
+    let emitted_tests = workspace.run(
+        &[
+            "emit",
+            "--tests",
+            "--no-library",
+            "demo.mo",
+            "-o",
+            "demo-tests.bc",
+        ],
+        0,
+    )?;
+    assert!(emitted_tests.stderr.is_empty());
+    assert!(workspace.read("demo-tests.bc")?.starts_with(b"MOBC"));
+    let _ = workspace.run(
+        &["emit", "--no-library", "--json", "bad.mo", "-o", "bad.bc"],
+        1,
+    )?;
+    Ok(())
+}
+
+#[test]
+fn core_check_print_batches_and_core_execution_work_across_vm_and_jit() -> io::Result<()> {
+    let workspace = Workspace::new("core-exec")?;
+    let program = core(ENTRY_PROGRAM);
+    let run_doc = core(&format!("(Run {ENTRY_PROGRAM} {WORLD} (entry ()) 0)"));
+    let bad_core = core(REFUSED_PROGRAM);
+    workspace.write("prog.core", &program)?;
+    workspace.write("run.core", &run_doc)?;
+    workspace.write("bad.core", &bad_core)?;
+    workspace.write("malformed.core", "not core\n")?;
+
+    let cc_ok = workspace.run(&["core-check", "prog.core"], 0)?;
+    assert!(cc_ok.stderr.is_empty());
+    let cc_run = workspace.run(&["core-check", "--kind=run", "run.core"], 0)?;
+    assert!(cc_run.stderr.is_empty());
+    let cc_stdin = workspace.invoke(&["core-check", "--json", "-"], 1, Some("not core\n"))?;
+    assert!(String::from_utf8_lossy(&cc_stdin.stderr).contains("\"record\":\"diagnostic\""));
+
+    let cp_ok = workspace.run(&["core-print", "prog.core"], 0)?;
+    assert!(String::from_utf8_lossy(&cp_ok.stdout).starts_with("(core "));
+    let cp_run = workspace.run(&["core-print", "--kind=run", "run.core"], 0)?;
+    assert!(String::from_utf8_lossy(&cp_run.stdout).contains("(Run "));
+    let cp_bad = workspace.run(&["core-print", "--json", "malformed.core"], 1)?;
+    assert!(String::from_utf8_lossy(&cp_bad.stderr).contains("\"record\":\"diagnostic\""));
+
+    let ccb = workspace.run(
+        &[
+            "core-check-batch",
+            "--kind=auto",
+            "prog.core",
+            "run.core",
+            "malformed.core",
+        ],
+        0,
+    )?;
+    assert_eq!(String::from_utf8_lossy(&ccb.stdout).lines().count(), 3);
+    let cpb = workspace.run(
+        &[
+            "core-print-batch",
+            "--kind=auto",
+            "prog.core",
+            "malformed.core",
+        ],
+        0,
+    )?;
+    assert!(!cpb.stdout.is_empty());
+
+    let vm_run = workspace.run(&["--engine", "vm", "--core", "run.core"], 0)?;
+    let vm_out = String::from_utf8_lossy(&vm_run.stdout);
+    assert!(
+        vm_out.contains("returned") && vm_out.contains("1"),
+        "{vm_out}"
+    );
+
+    let vm_test = workspace.run(&["--engine", "vm", "--core-test", "prog.core", "entry"], 0)?;
+    assert!(String::from_utf8_lossy(&vm_test.stdout).contains("1"));
+
+    #[cfg(feature = "jit")]
+    {
+        let jit_run = workspace.run(&["--engine", "jit", "--core", "run.core"], 0)?;
+        assert_eq!(jit_run.stdout, vm_run.stdout);
+        let jit_test =
+            workspace.run(&["--engine", "jit", "--core-test", "prog.core", "entry"], 0)?;
+        assert_eq!(jit_test.stdout, vm_test.stdout);
+    }
+
+    Ok(())
+}

@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -865,20 +864,18 @@ fn start_multi_admin_mux(
     coord: Arc<HybridCoordinator>,
     errors: &mut dyn Write,
 ) -> Result<MultiAdminMux, i32> {
-    let _ = std::fs::remove_file(sock_path);
-    let listener = match UnixListener::bind(sock_path) {
+    let listener = match crate::listener::bind_unix_socket(sock_path) {
         Ok(l) => l,
-        Err(e) => {
+        Err(status) => {
             let _ = writeln!(
                 errors,
-                "error E1409: mo serve could not open admin socket at {}: {e}",
-                sock_path.display()
+                "error E1409: mo serve could not open admin socket at {}: {}",
+                sock_path.display(),
+                status.text().unwrap_or("listener I/O failed")
             );
             return Err(1);
         }
     };
-    let _ = std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o600));
-    let _ = listener.set_nonblocking(true);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::clone(&stop);
     let handle = thread::spawn(move || {

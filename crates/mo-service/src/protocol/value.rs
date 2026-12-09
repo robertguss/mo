@@ -531,3 +531,585 @@ fn unpack_scalar(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mo_bytecode::{
+        BigIntSign, LayoutDef, LayoutKind, ServiceShape, TypeCase, TypeDef, TypeField,
+    };
+    use mo_heap::equal::value_equal;
+
+    fn prim_td(kind: TypeKind) -> TypeDef {
+        let is_reference = matches!(
+            kind,
+            TypeKind::Text
+                | TypeKind::Bytes
+                | TypeKind::BigInt
+                | TypeKind::Decimal
+                | TypeKind::Range
+        );
+        TypeDef {
+            kind,
+            parameters: Vec::new(),
+            result: 0,
+            function: 0,
+            capability: None,
+            name_idx: None,
+            name: None,
+            fields: Vec::new(),
+            cases: Vec::new(),
+            is_reference,
+            has_fields: false,
+        }
+    }
+
+    fn field(ty: u32) -> TypeField {
+        TypeField {
+            name_idx: None,
+            name: None,
+            ty,
+        }
+    }
+
+    fn tcase(name: &str, fields: Vec<TypeField>) -> TypeCase {
+        TypeCase {
+            name_idx: 0,
+            name: name.to_string(),
+            fields,
+            unnamed: false,
+        }
+    }
+
+    fn build_protocol_types() -> (TypeTable, u32) {
+        let mut items: Vec<TypeDef> = SCALAR_KINDS.iter().map(|&k| prim_td(k)).collect();
+        let byte_list_ty = items.len() as u32;
+        items.push(TypeDef {
+            kind: TypeKind::List,
+            parameters: vec![2],
+            result: 0,
+            function: 0,
+            capability: None,
+            name_idx: None,
+            name: None,
+            fields: Vec::new(),
+            cases: Vec::new(),
+            is_reference: true,
+            has_fields: false,
+        });
+        let scalar_ty = items.len() as u32;
+        items.push(TypeDef {
+            kind: TypeKind::Choice,
+            parameters: Vec::new(),
+            result: 0,
+            function: 0,
+            capability: None,
+            name_idx: None,
+            name: Some("Scalar".to_string()),
+            fields: Vec::new(),
+            cases: vec![
+                tcase("Unit", vec![]),
+                tcase("Bool", vec![field(1)]),
+                tcase("Byte", vec![field(2)]),
+                tcase("Int", vec![field(3)]),
+                tcase("Float", vec![field(4)]),
+                tcase("Char", vec![field(5)]),
+                tcase("Time", vec![field(6)]),
+                tcase("Duration", vec![field(3)]),
+                tcase("Decimal", vec![field(8)]),
+                tcase("Text", vec![field(9)]),
+                tcase("Bytes", vec![field(byte_list_ty)]),
+                tcase("BigInt", vec![field(11)]),
+                tcase("Range", vec![field(3), field(3)]),
+            ],
+            is_reference: true,
+            has_fields: true,
+        });
+        let value_list_ty = items.len() as u32;
+        let value_ty = value_list_ty + 1;
+        items.push(TypeDef {
+            kind: TypeKind::List,
+            parameters: vec![value_ty],
+            result: 0,
+            function: 0,
+            capability: None,
+            name_idx: None,
+            name: None,
+            fields: Vec::new(),
+            cases: Vec::new(),
+            is_reference: true,
+            has_fields: false,
+        });
+        items.push(TypeDef {
+            kind: TypeKind::Choice,
+            parameters: Vec::new(),
+            result: 0,
+            function: 0,
+            capability: None,
+            name_idx: None,
+            name: Some("ProtoValue".to_string()),
+            fields: Vec::new(),
+            cases: vec![
+                tcase("Leaf", vec![field(scalar_ty)]),
+                tcase("Compound", vec![field(value_list_ty)]),
+                tcase("Variant", vec![field(3), field(value_list_ty)]),
+            ],
+            is_reference: true,
+            has_fields: true,
+        });
+        let layouts = vec![
+            LayoutDef {
+                kind: LayoutKind::Case,
+                ty: scalar_ty,
+                case_index: 8,
+                function: 0,
+                fields: vec![8],
+            },
+            LayoutDef {
+                kind: LayoutKind::Case,
+                ty: scalar_ty,
+                case_index: 12,
+                function: 0,
+                fields: vec![3, 3],
+            },
+            LayoutDef {
+                kind: LayoutKind::Case,
+                ty: value_ty,
+                case_index: 0,
+                function: 0,
+                fields: vec![scalar_ty],
+            },
+            LayoutDef {
+                kind: LayoutKind::Case,
+                ty: value_ty,
+                case_index: 2,
+                function: 0,
+                fields: vec![3, value_list_ty],
+            },
+        ];
+        let table = TypeTable::finish(items, layouts).expect("protocol table");
+        (table, value_ty)
+    }
+
+    fn build_service_types() -> (TypeTable, ServiceDef, [u32; 7]) {
+        let mut items: Vec<TypeDef> = SCALAR_KINDS.iter().map(|&k| prim_td(k)).collect();
+        let tuple_ty = items.len() as u32;
+        items.push(TypeDef {
+            kind: TypeKind::Tuple,
+            parameters: vec![3, 9],
+            result: 0,
+            function: 0,
+            capability: None,
+            name_idx: None,
+            name: None,
+            fields: Vec::new(),
+            cases: Vec::new(),
+            is_reference: true,
+            has_fields: true,
+        });
+        let list_ty = items.len() as u32;
+        items.push(TypeDef {
+            kind: TypeKind::List,
+            parameters: vec![3],
+            result: 0,
+            function: 0,
+            capability: None,
+            name_idx: None,
+            name: None,
+            fields: Vec::new(),
+            cases: Vec::new(),
+            is_reference: true,
+            has_fields: false,
+        });
+        let set_ty = items.len() as u32;
+        items.push(TypeDef {
+            kind: TypeKind::Set,
+            parameters: vec![3],
+            result: 0,
+            function: 0,
+            capability: None,
+            name_idx: None,
+            name: None,
+            fields: Vec::new(),
+            cases: Vec::new(),
+            is_reference: true,
+            has_fields: false,
+        });
+        let map_ty = items.len() as u32;
+        items.push(TypeDef {
+            kind: TypeKind::Map,
+            parameters: vec![9, 3],
+            result: 0,
+            function: 0,
+            capability: None,
+            name_idx: None,
+            name: None,
+            fields: Vec::new(),
+            cases: Vec::new(),
+            is_reference: true,
+            has_fields: false,
+        });
+        let record_ty = items.len() as u32;
+        items.push(TypeDef {
+            kind: TypeKind::Record,
+            parameters: Vec::new(),
+            result: 0,
+            function: 0,
+            capability: None,
+            name_idx: None,
+            name: Some("Rec".to_string()),
+            fields: vec![field(3), field(9)],
+            cases: Vec::new(),
+            is_reference: true,
+            has_fields: true,
+        });
+        let enum_ty = items.len() as u32;
+        items.push(TypeDef {
+            kind: TypeKind::Choice,
+            parameters: Vec::new(),
+            result: 0,
+            function: 0,
+            capability: None,
+            name_idx: None,
+            name: Some("MyEnum".to_string()),
+            fields: Vec::new(),
+            cases: vec![
+                tcase("Empty", vec![]),
+                tcase("One", vec![field(3)]),
+                tcase("Two", vec![field(3), field(9)]),
+            ],
+            is_reference: true,
+            has_fields: true,
+        });
+        let struct_choice_ty = items.len() as u32;
+        items.push(TypeDef {
+            kind: TypeKind::Choice,
+            parameters: Vec::new(),
+            result: 0,
+            function: 0,
+            capability: None,
+            name_idx: None,
+            name: Some("MyStruct".to_string()),
+            fields: Vec::new(),
+            cases: vec![tcase("MyStruct", vec![field(3), field(9)])],
+            is_reference: true,
+            has_fields: true,
+        });
+
+        let layouts = vec![
+            LayoutDef {
+                kind: LayoutKind::Tuple,
+                ty: tuple_ty,
+                case_index: 0,
+                function: 0,
+                fields: vec![3, 9],
+            },
+            LayoutDef {
+                kind: LayoutKind::Record,
+                ty: record_ty,
+                case_index: 0,
+                function: 0,
+                fields: vec![3, 9],
+            },
+            LayoutDef {
+                kind: LayoutKind::Case,
+                ty: enum_ty,
+                case_index: 2,
+                function: 0,
+                fields: vec![3, 9],
+            },
+            LayoutDef {
+                kind: LayoutKind::Case,
+                ty: struct_choice_ty,
+                case_index: 0,
+                function: 0,
+                fields: vec![3, 9],
+            },
+        ];
+        let table = TypeTable::finish(items, layouts).expect("service table");
+        let descriptor = ServiceDef {
+            module: 0,
+            state_type: 3,
+            start: 0,
+            token_env: 0,
+            tools: Vec::new(),
+            timers: Vec::new(),
+            shapes: vec![
+                ServiceShape {
+                    ty: enum_ty,
+                    is_struct: false,
+                    unnamed: vec![false, false, false],
+                },
+                ServiceShape {
+                    ty: struct_choice_ty,
+                    is_struct: true,
+                    unnamed: vec![false],
+                },
+            ],
+        };
+        (
+            table,
+            descriptor,
+            [
+                tuple_ty,
+                list_ty,
+                set_ty,
+                map_ty,
+                record_ty,
+                enum_ty,
+                struct_choice_ty,
+            ],
+        )
+    }
+
+    #[test]
+    fn value_bridge_roundtrips_all_scalars_composites_and_enforces_limits() {
+        let (proto, value_ty) = build_protocol_types();
+        let (
+            svc,
+            desc,
+            [
+                tuple_ty,
+                list_ty,
+                set_ty,
+                map_ty,
+                record_ty,
+                enum_ty,
+                struct_ty,
+            ],
+        ) = build_service_types();
+        let svc_heap = Heap::new(8 * 1024 * 1024);
+        let proto_heap = Heap::new(8 * 1024 * 1024);
+        let dst_heap = Heap::new(8 * 1024 * 1024);
+
+        let dec = svc_heap.decimal(420_000_000).expect("decimal");
+        let txt = svc_heap.alloc_text("hello".to_string()).expect("text");
+        let bytes = svc_heap.alloc_bytes(vec![1, 2, 3]).expect("bytes");
+        let big = svc_heap
+            .alloc_bigint(BigIntSign::Negative, vec![9, 8, 7])
+            .expect("bigint");
+        let range = svc_heap.range(2, 9).expect("range");
+
+        let scalars: Vec<(u32, Value)> = vec![
+            (0, Value::Unit),
+            (1, Value::Bool(true)),
+            (2, Value::Byte(77)),
+            (3, Value::Int(-99)),
+            (4, Value::Float(2.5)),
+            (5, Value::Char('λ')),
+            (6, Value::Time(1_234_567)),
+            (7, Value::Duration(500)),
+            (8, dec),
+            (9, txt.clone()),
+            (10, bytes),
+            (11, big),
+            (12, range),
+        ];
+
+        for (ty, val) in &scalars {
+            let mut work = 10_000u64;
+            let mut bridge = ValueBridge {
+                protocol: &proto,
+                service: &svc,
+                descriptor: &desc,
+                value_ty,
+                work: Some(&mut work),
+                node_limit: 128,
+            };
+            let packed = bridge
+                .pack(&proto_heap, *ty, val, 1024)
+                .expect("pack scalar");
+            let unpacked = bridge
+                .unpack(&dst_heap, *ty, &packed, 1024)
+                .expect("unpack scalar");
+            assert!(
+                value_equal(&svc, dst_heap.hash_key(), *ty, val, &unpacked),
+                "scalar roundtrip mismatch for ty {ty}"
+            );
+        }
+
+        let tuple_val = svc_heap
+            .construct(&svc, 0, vec![Value::Int(11), txt.clone()])
+            .expect("tuple");
+        let list_val = svc_heap
+            .alloc_list(VecDeque::from(vec![Value::Int(1), Value::Int(2)]))
+            .expect("list");
+        let mut set = MoSet::new(3);
+        set.add(&svc, &svc_heap, Value::Int(4)).expect("s1");
+        set.add(&svc, &svc_heap, Value::Int(5)).expect("s2");
+        let set_val = svc_heap.alloc_set(set).expect("set");
+        let mut map = MoMap::new(9, 3);
+        map.set(
+            &svc,
+            &svc_heap,
+            svc_heap.alloc_text("k1".to_string()).expect("k1"),
+            Value::Int(10),
+        )
+        .expect("m1");
+        let map_val = svc_heap.alloc_map(map).expect("map");
+        let record_val = svc_heap
+            .construct(&svc, 1, vec![Value::Int(22), txt.clone()])
+            .expect("record");
+        let enum_empty = svc_heap.make_case(&svc, enum_ty, 0, vec![]).expect("enum0");
+        let enum_one = svc_heap
+            .make_case(&svc, enum_ty, 1, vec![Value::Int(33)])
+            .expect("enum1");
+        let enum_two = svc_heap
+            .make_case(&svc, enum_ty, 2, vec![Value::Int(44), txt.clone()])
+            .expect("enum2");
+        let struct_val = svc_heap
+            .make_case(&svc, struct_ty, 0, vec![Value::Int(55), txt.clone()])
+            .expect("struct");
+
+        let composites: Vec<(u32, Value)> = vec![
+            (tuple_ty, tuple_val),
+            (list_ty, list_val),
+            (set_ty, set_val),
+            (map_ty, map_val),
+            (record_ty, record_val),
+            (enum_ty, enum_empty),
+            (enum_ty, enum_one),
+            (enum_ty, enum_two),
+            (struct_ty, struct_val),
+        ];
+
+        for (ty, val) in &composites {
+            let mut work = 10_000u64;
+            let mut bridge = ValueBridge {
+                protocol: &proto,
+                service: &svc,
+                descriptor: &desc,
+                value_ty,
+                work: Some(&mut work),
+                node_limit: 128,
+            };
+            let packed = bridge
+                .pack(&proto_heap, *ty, val, 1024)
+                .expect("pack composite");
+            let unpacked = bridge
+                .unpack(&dst_heap, *ty, &packed, 1024)
+                .expect("unpack composite");
+            assert!(
+                value_equal(&svc, dst_heap.hash_key(), *ty, val, &unpacked),
+                "composite roundtrip mismatch for ty {ty}"
+            );
+        }
+
+        let mut zero_work = 0u64;
+        let mut no_budget = ValueBridge {
+            protocol: &proto,
+            service: &svc,
+            descriptor: &desc,
+            value_ty,
+            work: Some(&mut zero_work),
+            node_limit: 128,
+        };
+        assert_eq!(
+            no_budget.pack(&proto_heap, 3, &Value::Int(1), 1024).err(),
+            Some(ValueBridgeStatus::Limit)
+        );
+
+        let mut tiny_nodes = ValueBridge {
+            protocol: &proto,
+            service: &svc,
+            descriptor: &desc,
+            value_ty,
+            work: None,
+            node_limit: 1,
+        };
+        assert_eq!(
+            tiny_nodes
+                .pack(&proto_heap, composites[1].0, &composites[1].1, 1024)
+                .err(),
+            Some(ValueBridgeStatus::Limit)
+        );
+
+        let mut unlimited = ValueBridge {
+            protocol: &proto,
+            service: &svc,
+            descriptor: &desc,
+            value_ty,
+            work: None,
+            node_limit: 0,
+        };
+        assert_eq!(
+            unlimited.pack(&proto_heap, 9, &txt, 2).err(),
+            Some(ValueBridgeStatus::Limit)
+        );
+        let packed_int = unlimited
+            .pack(&proto_heap, 3, &Value::Int(7), 1024)
+            .expect("pack int");
+        assert_eq!(
+            unlimited.unpack(&dst_heap, 9, &packed_int, 1024).err(),
+            Some(ValueBridgeStatus::Invalid)
+        );
+        assert_eq!(
+            unlimited
+                .unpack(&dst_heap, list_ty, &packed_int, 1024)
+                .err(),
+            Some(ValueBridgeStatus::Invalid)
+        );
+        assert_eq!(
+            unlimited
+                .unpack(&dst_heap, enum_ty, &packed_int, 1024)
+                .err(),
+            Some(ValueBridgeStatus::Invalid)
+        );
+
+        let dup_list = proto_heap
+            .alloc_list(VecDeque::from(vec![packed_int.clone(), packed_int.clone()]))
+            .expect("dup list");
+        let dup_compound = proto_heap
+            .make_case(&proto, value_ty, 1, vec![dup_list])
+            .expect("dup compound");
+        assert_eq!(
+            unlimited
+                .unpack(&dst_heap, set_ty, &dup_compound, 1024)
+                .err(),
+            Some(ValueBridgeStatus::Invalid)
+        );
+
+        let odd_list = proto_heap
+            .alloc_list(VecDeque::from(vec![packed_int.clone()]))
+            .expect("odd list");
+        let odd_compound = proto_heap
+            .make_case(&proto, value_ty, 1, vec![odd_list])
+            .expect("odd compound");
+        assert_eq!(
+            unlimited
+                .unpack(&dst_heap, map_ty, &odd_compound, 1024)
+                .err(),
+            Some(ValueBridgeStatus::Invalid)
+        );
+        assert_eq!(
+            unlimited
+                .unpack(&dst_heap, record_ty, &odd_compound, 1024)
+                .err(),
+            Some(ValueBridgeStatus::Invalid)
+        );
+        assert_eq!(
+            unlimited
+                .unpack(&dst_heap, tuple_ty, &odd_compound, 1024)
+                .err(),
+            Some(ValueBridgeStatus::Invalid)
+        );
+
+        let bad_variant_tag = proto_heap
+            .make_case(
+                &proto,
+                value_ty,
+                2,
+                vec![
+                    Value::Int(99),
+                    proto_heap.alloc_list(VecDeque::new()).expect("empty"),
+                ],
+            )
+            .expect("bad variant");
+        assert_eq!(
+            unlimited
+                .unpack(&dst_heap, enum_ty, &bad_variant_tag, 1024)
+                .err(),
+            Some(ValueBridgeStatus::Invalid)
+        );
+    }
+}

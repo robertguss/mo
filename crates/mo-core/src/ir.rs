@@ -1054,3 +1054,214 @@ pub struct ParsedCore<T> {
     pub arena: CoreArena,
     pub value: T,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arena_integers_naturals_caps_and_document_kinds_roundtrip() {
+        let mut arena = CoreArena::new();
+        let ty_id = arena.alloc_ty(Ty::Int);
+        assert_eq!(arena.ty_count(), 1);
+        assert_eq!(arena.ty_opt(ty_id), Some(&Ty::Int));
+        assert!(arena.ty_opt(TyId(99)).is_none());
+        *arena.ty_mut(ty_id) = Ty::Bool;
+        assert_eq!(arena.ty(ty_id), &Ty::Bool);
+
+        let expr_id = arena.alloc_expr(Expr::Lit(Lit::Unit));
+        assert_eq!(arena.expr_count(), 1);
+        assert_eq!(arena.expr_opt(expr_id), Some(&Expr::Lit(Lit::Unit)));
+        assert!(arena.expr_opt(ExprId(99)).is_none());
+        *arena.expr_mut(expr_id) = Expr::Lit(Lit::Bool(true));
+        assert_eq!(arena.expr(expr_id), &Expr::Lit(Lit::Bool(true)));
+        assert!(arena.codegen_hint(expr_id).is_none());
+        arena.set_codegen_hint(expr_id, CodegenHint::SkipLet { bound_nodes: 3 });
+        assert_eq!(
+            arena.codegen_hint(expr_id),
+            Some(CodegenHint::SkipLet { bound_nodes: 3 })
+        );
+
+        let val_id = arena.alloc_value(Value::Unit);
+        assert_eq!(arena.value_count(), 1);
+        assert_eq!(arena.value_opt(val_id), Some(&Value::Unit));
+        assert!(arena.value_opt(ValueId(99)).is_none());
+        *arena.value_mut(val_id) = Value::Bool(false);
+        assert_eq!(arena.value(val_id), &Value::Bool(false));
+
+        assert_eq!(CoreInteger::zero().canonical_parts(), Some((false, "0")));
+        assert_eq!(
+            CoreInteger::from_i64(-42).canonical_parts(),
+            Some((true, "42"))
+        );
+        assert_eq!(
+            CoreInteger::from_i64(7).canonical_parts(),
+            Some((false, "7"))
+        );
+        assert_eq!(
+            CoreInteger::parse_decimal("-000"),
+            Some(CoreInteger::zero())
+        );
+        assert_eq!(
+            CoreInteger::parse_decimal("-00123"),
+            Some(CoreInteger {
+                digits: "123".to_string(),
+                negative: true
+            })
+        );
+        assert!(CoreInteger::parse_decimal("").is_none());
+        assert!(CoreInteger::parse_decimal("-").is_none());
+        assert!(CoreInteger::parse_decimal("12a").is_none());
+        assert!(CoreInteger::from_i64(99).magnitude_le("100"));
+        assert!(CoreInteger::from_i64(100).magnitude_le("100"));
+        assert!(!CoreInteger::from_i64(101).magnitude_le("100"));
+        assert_eq!(
+            CoreInteger {
+                digits: "000".to_string(),
+                negative: true
+            }
+            .canonical_parts(),
+            Some((false, "0"))
+        );
+        assert!(
+            CoreInteger {
+                digits: "x".to_string(),
+                negative: false
+            }
+            .canonical_parts()
+            .is_none()
+        );
+
+        assert_eq!(CoreNatural::zero().canonical_digits(), Some("0"));
+        assert_eq!(CoreNatural::from_u64(42).to_usize_bounded(100), Some(42));
+        assert!(CoreNatural::from_u64(101).to_usize_bounded(100).is_none());
+        assert_eq!(
+            CoreNatural::parse_decimal("007").and_then(|n| n.to_usize_bounded(10)),
+            Some(7)
+        );
+        assert!(CoreNatural::parse_decimal("-1").is_none());
+        assert_eq!(
+            CoreNatural {
+                digits: "000".to_string()
+            }
+            .canonical_digits(),
+            Some("0")
+        );
+        assert!(
+            CoreNatural {
+                digits: "1a".to_string()
+            }
+            .canonical_digits()
+            .is_none()
+        );
+        assert!(
+            CoreNatural {
+                digits: "1a".to_string()
+            }
+            .to_usize_bounded(100)
+            .is_none()
+        );
+
+        let all_caps = [
+            Cap::Console,
+            Cap::Files,
+            Cap::ReadFiles,
+            Cap::Clock,
+            Cap::Random,
+            Cap::Args,
+            Cap::Env,
+            Cap::Network,
+            Cap::Connection,
+            Cap::Sqlite,
+            Cap::Database,
+            Cap::Command,
+            Cap::SecureRandom,
+            Cap::File,
+            Cap::Process,
+            Cap::Processes,
+            Cap::MonitorRef,
+            Cap::ProcessId,
+            Cap::HttpServer,
+            Cap::HttpListener,
+            Cap::HttpExchange,
+            Cap::HttpBodyReader,
+            Cap::HttpBodyWriter,
+            Cap::HttpSseStream,
+            Cap::HttpWebSocket,
+        ];
+        for cap in all_caps {
+            assert_eq!(Cap::from_wire(cap.wire_name()), Some(cap));
+            assert!(!cap.display_name().is_empty());
+        }
+        assert!(Cap::from_wire("unknown_cap").is_none());
+
+        for kind in [
+            FnKind::Function,
+            FnKind::Test,
+            FnKind::Example,
+            FnKind::Promise,
+            FnKind::Anchor,
+        ] {
+            assert_eq!(FnKind::from_wire(kind.wire_name()), Some(kind));
+        }
+        assert!(FnKind::from_wire("nope").is_none());
+
+        for tk in [
+            CoreTextKind::Type,
+            CoreTextKind::Cap,
+            CoreTextKind::Literal,
+            CoreTextKind::Primitive,
+            CoreTextKind::Expr,
+            CoreTextKind::Program,
+            CoreTextKind::Value,
+            CoreTextKind::World,
+            CoreTextKind::Bug,
+            CoreTextKind::Outcome,
+            CoreTextKind::Effects,
+            CoreTextKind::Report,
+            CoreTextKind::Selection,
+            CoreTextKind::Run,
+            CoreTextKind::CapState,
+            CoreTextKind::RandomState,
+        ] {
+            assert_eq!(CoreTextKind::from_cli_name(tk.cli_name()), Some(tk));
+        }
+        assert!(CoreTextKind::from_cli_name("nope").is_none());
+
+        assert_eq!(CoreDocument::Type(ty_id).kind(), CoreTextKind::Type);
+        assert_eq!(CoreDocument::Cap(Cap::Console).kind(), CoreTextKind::Cap);
+        assert_eq!(
+            CoreDocument::Literal(Lit::Unit).kind(),
+            CoreTextKind::Literal
+        );
+        assert_eq!(
+            CoreDocument::Primitive(Prim::Int(CoreIntOp::Add)).kind(),
+            CoreTextKind::Primitive
+        );
+        assert_eq!(CoreDocument::Expr(expr_id).kind(), CoreTextKind::Expr);
+        assert_eq!(CoreDocument::Value(val_id).kind(), CoreTextKind::Value);
+        assert_eq!(CoreDocument::Bug(Bug::DivByZero).kind(), CoreTextKind::Bug);
+        assert_eq!(
+            CoreDocument::Outcome(Outcome::OutOfFuel).kind(),
+            CoreTextKind::Outcome
+        );
+        assert_eq!(
+            CoreDocument::Report(Report::OutOfFuel).kind(),
+            CoreTextKind::Report
+        );
+        assert_eq!(
+            CoreDocument::Selection(Selection::Entry(Vec::new())).kind(),
+            CoreTextKind::Selection
+        );
+        assert_eq!(
+            CoreDocument::RandomState(RandomState {
+                s0: 0,
+                s1: 0,
+                s2: 0,
+                s3: 0,
+            })
+            .kind(),
+            CoreTextKind::RandomState
+        );
+    }
+}

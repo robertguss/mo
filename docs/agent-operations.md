@@ -477,7 +477,7 @@ and `replayable_here`.
 
 `mo rehearse --artifact EXPORT --old-bundle OLD --candidate NEW
 [--actor NAME] [--migrate Module.function] [--context OLD.mocc] [--json]` reads a state export
-and two canonical MOSB source bundles. The export must come from this exact
+and two `.mo` source files or canonical MOSB source bundles. The export must come from this exact
 build; OLD must compile to its recorded program, service and saved schema.
 For a program retaining an earlier migration body, supply its recorded MOCC
 compilation context with `--context`; original source identity remains separate.
