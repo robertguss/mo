@@ -337,6 +337,15 @@ fn main(console: Console, procs: Processes, clock: Clock) : Unit
 end
 "#;
 
+fn scale_source() -> String {
+    let work = if cfg!(debug_assertions) {
+        120_000
+    } else {
+        2_000_000
+    };
+    SCALE_SOURCE.replace("120_000", &work.to_string())
+}
+
 const VOPR_SOURCE: &str = r#"module VoprCheck
 
 use Process
@@ -377,7 +386,7 @@ fn multicore_cli_flag_validation_and_scaling() -> Result<(), Box<dyn Error>> {
     let dir = temp_dir("scale")?;
     let src = dir.join("scale-bench.mo");
     let bc = dir.join("scale-bench.bc");
-    fs::write(&src, SCALE_SOURCE)?;
+    fs::write(&src, scale_source())?;
 
     for bad in ["0", "-1", "65", "abc"] {
         let out = Command::new(mo_bin())

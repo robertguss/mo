@@ -305,7 +305,9 @@ end
         same_out.contains("inconclusive (overlapping ranges)"),
         "{same_out}"
     );
-    assert!(same_out.contains("[WARNING: debug build]"), "{same_out}");
+    if cfg!(debug_assertions) {
+        assert!(same_out.contains("[WARNING: debug build]"), "{same_out}");
+    }
 
     let run2 = Command::new(mo_bin())
         .args([
@@ -326,7 +328,8 @@ end
         .lines()
         .find(|l| l.contains("\"name\":\"bench_reuse\""))
         .expect("bench_reuse JSON line #2");
-    assert!(reuse_line.contains("\"debug_build\":true"), "{reuse_line}");
+    let expected_debug = format!("\"debug_build\":{}", cfg!(debug_assertions));
+    assert!(reuse_line.contains(&expected_debug), "{reuse_line}");
     let extract = |line: &str, key: &str| -> u64 {
         let pat = format!("\"{key}\":");
         let rest = line.split_once(&pat).expect("key").1;

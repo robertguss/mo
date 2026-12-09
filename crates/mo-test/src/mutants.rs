@@ -310,7 +310,14 @@ impl Walker<'_> {
         let children: Vec<Option<NodeId>> = node.children.clone();
         if kind == SyntaxKind::Binary {
             self.walk(children[0]);
-            if operator_spelling(token).is_some() {
+            let rhs_is_jump = token == TokenKind::Or
+                && children[1].is_some_and(|rhs| {
+                    matches!(
+                        self.tree.node(rhs).kind,
+                        SyntaxKind::Return | SyntaxKind::Break | SyntaxKind::Continue
+                    )
+                });
+            if !rhs_is_jump && operator_spelling(token).is_some() {
                 let op_span = self.operator_span(node_id);
                 self.site(token, op_span);
             }
