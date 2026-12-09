@@ -278,7 +278,7 @@ pub(crate) fn run_rewind(rreq: RunRewindRequest<'_>) -> RewindRun {
         ControlledOutcome::Stopped(d) => Outcome::Stopped(d),
         ControlledOutcome::Cancelled => Outcome::Stopped(sched.build_proc_defect(
             0,
-            "internal error: instruction budget exhausted".to_string(),
+            "out of work: instruction budget exhausted".to_string(),
             None,
             0,
             None,
@@ -1443,7 +1443,7 @@ impl Scheduler<'_, '_, '_> {
                 ControlledOutcome::Cancelled if self.work_remaining == Some(0) => {
                     let defect = self.build_proc_defect(
                         pid,
-                        "internal error: instruction budget exhausted".to_string(),
+                        "out of work: instruction budget exhausted".to_string(),
                         None,
                         0,
                         None,
@@ -1477,7 +1477,7 @@ impl Scheduler<'_, '_, '_> {
                 if self.work_remaining == Some(0) {
                     let defect = self.build_proc_defect(
                         pid,
-                        "internal error: instruction budget exhausted".to_string(),
+                        "out of work: instruction budget exhausted".to_string(),
                         None,
                         0,
                         None,

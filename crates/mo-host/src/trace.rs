@@ -751,6 +751,17 @@ fn redacted_env_map(types: &TypeTable, ty: u32, value: &Value) -> Option<Value> 
     heap.alloc_map(map).ok()
 }
 
+fn collect_sensitive_env_values(value: &Value, out: &mut Vec<String>) {
+    for (key, val) in value.as_map().iter() {
+        if is_sensitive_env_name(key.as_text()) {
+            let text = val.as_text();
+            if !text.is_empty() && text != REDACTED && !out.iter().any(|s| s == text) {
+                out.push(text.to_owned());
+            }
+        }
+    }
+}
+
 struct TraceRecorderInner {
     kind: TraceKind,
     entry_source: String,
@@ -764,6 +775,7 @@ struct TraceRecorderInner {
     cap_ids: HashMap<usize, u64>,
     next_cap_id: u64,
     overflowed: bool,
+    recorded_secrets: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -796,6 +808,7 @@ impl TraceRecorder {
                 cap_ids: HashMap::new(),
                 next_cap_id: 1,
                 overflowed: false,
+                recorded_secrets: Vec::new(),
             })),
         }
     }
@@ -893,9 +906,11 @@ impl TraceRecorder {
             HostOpId::CommandWithEnv => Some(1),
             _ => None,
         };
+        let mut newly_observed_secrets = Vec::new();
         if let Some(index) = env_argument
             && let Some(&arg_ty) = arg_types.get(index)
         {
+            collect_sensitive_env_values(&args[index], &mut newly_observed_secrets);
             let mut bytes = Vec::new();
             let display = redacted_env_map(types, arg_ty, &args[index])
                 .filter(|map| encode_value(types, arg_ty, map, &mut bytes).is_ok())
@@ -907,9 +922,10 @@ impl TraceRecorder {
             args_display[index] = display;
         }
         let safe_result = if op == HostOpId::EnvToMap {
-            res.as_ref()
-                .ok()
-                .and_then(|value| redacted_env_map(types, result_ty, value))
+            res.as_ref().ok().and_then(|value| {
+                collect_sensitive_env_values(value, &mut newly_observed_secrets);
+                redacted_env_map(types, result_ty, value)
+            })
         } else {
             None
         };
@@ -990,6 +1006,11 @@ impl TraceRecorder {
             Self::display_value_for_result(types, result_ty, res)
         };
         let mut inner = self.lock();
+        for secret in newly_observed_secrets {
+            if !inner.recorded_secrets.iter().any(|s| s == &secret) {
+                inner.recorded_secrets.push(secret);
+            }
+        }
         if inner.events.len() >= MO_LIMIT_TRACE_EVENTS as usize {
             inner.overflowed = true;
             return;
@@ -1071,7 +1092,7 @@ impl TraceRecorder {
     #[must_use]
     pub fn finish(&self, outcome: TraceOutcome, total_steps: u64) -> TraceFile {
         let inner = self.lock();
-        TraceFile {
+        let mut trace = TraceFile {
             kind: inner.kind,
             entry_source: inner.entry_source.clone(),
             program_sha256: inner.program_sha256,
@@ -1084,7 +1105,17 @@ impl TraceRecorder {
             total_steps,
             source_bundle: Vec::new(),
             initial_args: Vec::new(),
+        };
+        if !inner.recorded_secrets.is_empty() {
+            let mut secrets = Secrets::default();
+            for s in &inner.recorded_secrets {
+                let _ = secrets.add(s);
+            }
+            if !secrets.0.is_empty() {
+                scrub_recorded_trace(&mut trace, &secrets);
+            }
         }
+        trace
     }
 }
 
@@ -1552,6 +1583,168 @@ impl RedactedTrace {
     }
 }
 
+fn redact_saved_env_map(
+    saved: &mut Vec<u8>,
+    result_display: &mut String,
+    secrets: &mut Secrets,
+) -> Option<()> {
+    let (schema, payload) = saved_parts(saved)?;
+    if schema.first() != Some(&16) {
+        return None;
+    }
+    let mut r = Reader {
+        bytes: payload,
+        pos: 0,
+    };
+    let count = r.count(mo_def::limits::MO_LIMIT_COLLECTION_SIZE).ok()?;
+    let mut pairs = Vec::with_capacity(count as usize);
+    let mut changed = false;
+    for _ in 0..count {
+        let key = std::str::from_utf8(r.len_bytes().ok()?).ok()?.to_owned();
+        let val = std::str::from_utf8(r.len_bytes().ok()?).ok()?.to_owned();
+        if is_sensitive_env_name(&key) {
+            if !val.is_empty() && val != REDACTED {
+                secrets.add(&val)?;
+                changed = true;
+            }
+            pairs.push((key, REDACTED.to_owned()));
+        } else {
+            pairs.push((key, val));
+        }
+    }
+    if r.pos != payload.len() {
+        return None;
+    }
+    if changed {
+        let prefix_len = saved.len().checked_sub(payload.len())?;
+        saved.truncate(prefix_len);
+        put_u32(saved, count);
+        let mut display = String::from("{");
+        for (idx, (k, v)) in pairs.iter().enumerate() {
+            put_str(saved, k).ok()?;
+            put_str(saved, v).ok()?;
+            if idx > 0 {
+                display.push_str(", ");
+            }
+            mo_heap::print::quote_structural(&mut display, k, Some('"'));
+            display.push_str(": ");
+            mo_heap::print::quote_structural(&mut display, v, Some('"'));
+        }
+        display.push('}');
+        *result_display = display;
+    }
+    Some(())
+}
+
+fn scrub_recorded_pair(secrets: &Secrets, saved: &mut Vec<u8>, display: &mut String) {
+    if secrets.pair(saved, display).is_none() {
+        if secrets.matches_bytes(saved) {
+            saved.clear();
+        }
+        secrets.field(display);
+    }
+}
+
+fn scrub_recorded_trace(trace: &mut TraceFile, secrets: &Secrets) {
+    for arg in &mut trace.args {
+        secrets.field(arg);
+    }
+    if let Some(req) = &mut trace.http_request {
+        secrets.field(&mut req.method);
+        secrets.field(&mut req.target);
+        for (k, v) in &mut req.headers {
+            secrets.field(k);
+            secrets.field(v);
+        }
+        if secrets.matches_bytes(&req.body) {
+            req.body = REDACTED.as_bytes().to_vec();
+        }
+    }
+    match &mut trace.outcome {
+        TraceOutcome::Returned(s) => {
+            if secrets.matches(s) {
+                *s = if s.starts_with('"') && s.ends_with('"') {
+                    QUOTED_REDACTED.to_owned()
+                } else {
+                    REDACTED.to_owned()
+                };
+            }
+        }
+        TraceOutcome::Failed {
+            reason,
+            detail,
+            frames,
+        }
+        | TraceOutcome::Stopped {
+            reason,
+            detail,
+            frames,
+        } => {
+            secrets.field(reason);
+            if let Some(s) = detail {
+                secrets.field(s);
+            }
+            for frame in frames {
+                secrets.field(&mut frame.file);
+                secrets.field(&mut frame.function);
+            }
+        }
+        TraceOutcome::HttpResponse { reason, .. } => {
+            if let Some(s) = reason {
+                secrets.field(s);
+            }
+        }
+    }
+    for event in &mut trace.events {
+        let (args, displays) = match event {
+            TraceBoundaryEvent::HostOp {
+                op_name,
+                args_saved,
+                args_display,
+                result,
+                result_display,
+                ..
+            } => {
+                secrets.field(op_name);
+                match result {
+                    TraceEventResult::Saved(saved) => {
+                        scrub_recorded_pair(secrets, saved, result_display);
+                    }
+                    TraceEventResult::HostBug { reason, detail } => {
+                        secrets.field(reason);
+                        if let Some(s) = detail {
+                            secrets.field(s);
+                        }
+                        secrets.field(result_display);
+                    }
+                    _ => secrets.field(result_display),
+                }
+                (args_saved, args_display)
+            }
+            TraceBoundaryEvent::ActorCall {
+                tool_name,
+                args_saved,
+                args_display,
+                reply_saved,
+                reply_display,
+                ..
+            } => {
+                secrets.field(tool_name);
+                if let Some(saved) = reply_saved {
+                    scrub_recorded_pair(secrets, saved, reply_display);
+                } else {
+                    secrets.field(reply_display);
+                }
+                (args_saved, args_display)
+            }
+            TraceBoundaryEvent::ProcessWake { .. } => continue,
+        };
+        for (saved, display) in args.iter_mut().zip(displays) {
+            scrub_recorded_pair(secrets, saved, display);
+        }
+    }
+}
+
 #[must_use]
 pub fn redact_trace_for_export(mut trace: TraceFile) -> Option<RedactedTrace> {
     let mut secrets = Secrets::default();
@@ -1579,6 +1772,13 @@ pub fn redact_trace_for_export(mut trace: TraceFile) -> Option<RedactedTrace> {
         else {
             continue;
         };
+        if *op == HostOpId::EnvToMap as u32 {
+            let TraceEventResult::Saved(saved) = result else {
+                return None;
+            };
+            redact_saved_env_map(saved, result_display, &mut secrets)?;
+            continue;
+        }
         if *op != HostOpId::EnvGet as u32 {
             continue;
         }
@@ -1728,4 +1928,124 @@ pub fn redact_http_trace_bytes(raw: &[u8]) -> Option<Vec<u8>> {
     let trace = redact_trace_for_export(decode_trace(raw).ok()?)?;
     let bytes = encode_trace(&trace.trace).ok()?;
     (!trace.secrets.matches_bytes(&bytes)).then_some(bytes)
+}
+
+#[cfg(test)]
+mod env_to_map_redaction_tests {
+    use super::*;
+    use mo_bytecode::types::TypeTable;
+    use mo_bytecode::{TypeDef, TypeKind};
+    use mo_heap::table::MoMap;
+
+    #[test]
+    fn env_to_map_secrets_scrubbed_on_record_and_export() {
+        let text_ty = 0u32;
+        let map_ty = 1u32;
+        let env_ty = 2u32;
+        let items = vec![
+            TypeDef {
+                kind: TypeKind::Text,
+                parameters: Vec::new(),
+                result: 0,
+                function: 0,
+                capability: None,
+                name_idx: None,
+                name: None,
+                fields: Vec::new(),
+                cases: Vec::new(),
+                is_reference: true,
+                has_fields: false,
+            },
+            TypeDef {
+                kind: TypeKind::Map,
+                parameters: vec![text_ty, text_ty],
+                result: 0,
+                function: 0,
+                capability: None,
+                name_idx: None,
+                name: None,
+                fields: Vec::new(),
+                cases: Vec::new(),
+                is_reference: true,
+                has_fields: false,
+            },
+            TypeDef {
+                kind: TypeKind::Capability,
+                parameters: Vec::new(),
+                result: 0,
+                function: 0,
+                capability: Some(Capability::Env),
+                name_idx: None,
+                name: None,
+                fields: Vec::new(),
+                cases: Vec::new(),
+                is_reference: true,
+                has_fields: false,
+            },
+        ];
+        let types = TypeTable::finish(items, Vec::new()).expect("finish type table");
+
+        let heap = Heap::new(4 * 1024 * 1024);
+        let mut map = MoMap::new(text_ty, text_ty);
+        let k = heap.alloc_text("API_KEY".to_string()).expect("key");
+        let v = heap
+            .alloc_text("TOP_SECRET_ENV_MAP_VALUE".to_string())
+            .expect("val");
+        map.set(&types, &heap, k, v).expect("map set");
+        let map_val = heap.alloc_map(map).expect("alloc map");
+        let env_cap = heap
+            .alloc_capability(Capability::Env, env_ty, Rc::new(()))
+            .expect("env cap");
+
+        let recorder = TraceRecorder::new(
+            TraceKind::Main,
+            "main.mo".to_string(),
+            [0u8; 32],
+            0,
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        recorder.record_host_op(
+            &types,
+            HostOpId::EnvToMap,
+            map_ty,
+            &[env_ty],
+            &[env_cap],
+            &Ok(map_val),
+        );
+        let file_arg = heap
+            .alloc_text("file_TOP_SECRET_ENV_MAP_VALUE".to_string())
+            .expect("file arg");
+        let file_res = heap.alloc_text("hello".to_string()).expect("file res");
+        recorder.record_host_op(
+            &types,
+            HostOpId::FilesReadText,
+            text_ty,
+            &[env_ty, text_ty],
+            &[
+                heap.alloc_capability(Capability::Files, env_ty, Rc::new(()))
+                    .expect("files cap"),
+                file_arg,
+            ],
+            &Ok(file_res),
+        );
+
+        let recorded = recorder.finish(TraceOutcome::Returned("0".to_string()), 10);
+        let wire = encode_trace(&recorded).expect("encode trace");
+        assert!(
+            !wire
+                .windows("TOP_SECRET_ENV_MAP_VALUE".len())
+                .any(|w| w == b"TOP_SECRET_ENV_MAP_VALUE"),
+            "Env.to_map secret leaked into .motrace"
+        );
+        let exported = redact_trace_for_export(recorded).expect("export redaction succeeds");
+        let exported_wire = encode_trace(&exported.trace).expect("encode exported");
+        assert!(
+            !exported_wire
+                .windows("TOP_SECRET_ENV_MAP_VALUE".len())
+                .any(|w| w == b"TOP_SECRET_ENV_MAP_VALUE"),
+            "Env.to_map secret leaked into exported trace"
+        );
+    }
 }

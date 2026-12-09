@@ -1949,15 +1949,17 @@ pub(crate) struct WorkerOpenFile {
 }
 
 pub(crate) struct OpenedRealFile {
-    fd: OwnedFd,
+    fd: Option<OwnedFd>,
     path: String,
     read_only: bool,
-    open_files: std::sync::Arc<crate::HandleCounter>,
+    open_files: Option<std::sync::Arc<crate::HandleCounter>>,
 }
 
 impl Drop for OpenedRealFile {
     fn drop(&mut self) {
-        self.open_files.release();
+        if let Some(open_files) = self.open_files.take() {
+            open_files.release();
+        }
     }
 }
 
@@ -2022,10 +2024,10 @@ pub(crate) fn extract_opened_file(
         .reserve(MO_LIMIT_OPEN_FILES + 1, "too many files open at once")
         .ok()?;
     Some(OpenedRealFile {
-        fd,
+        fd: Some(fd),
         path: open_file.path.as_text().to_owned(),
         read_only: open_file.read_only,
-        open_files,
+        open_files: Some(open_files),
     })
 }
 
@@ -2037,17 +2039,17 @@ pub(crate) fn wrap_opened_file(
 ) -> Result<Value, HostError> {
     let ok_tag = find_case_tag(types, result_ty, "Ok");
     let file_ty = types.get(result_ty).cases[ok_tag as usize].fields[0].ty;
-    let fd = fcntl_dupfd_cloexec(&opened.fd, 0).map_err(|_| HostError::Internal {
+    let path = heap.alloc_text(std::mem::take(&mut opened.path))?;
+    let fd = opened.fd.take().ok_or(HostError::Internal {
         reason: "could not transfer opened file descriptor",
     })?;
-    let path = heap.alloc_text(std::mem::take(&mut opened.path))?;
-    let counter = std::sync::Arc::clone(&opened.open_files);
-    let read_only = opened.read_only;
-    std::mem::forget(opened);
+    let counter = opened.open_files.take().ok_or(HostError::Internal {
+        reason: "could not transfer opened file handle reservation",
+    })?;
     let handle = crate::OpenFileCap::Real(RealOpenFile {
         fd,
         path,
-        read_only,
+        read_only: opened.read_only,
         open_files: counter,
     });
     let cap_val = heap.alloc_capability(Capability::File, file_ty, Rc::new(handle))?;

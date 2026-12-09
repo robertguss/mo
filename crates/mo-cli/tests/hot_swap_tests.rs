@@ -1546,3 +1546,188 @@ fn live_mo_serve_overlapping_push_refusal_and_force_purge() -> TestResult<()> {
     assert!(exit.success(), "mo serve should exit 0 on SIGTERM");
     Ok(())
 }
+
+#[test]
+fn hybrid_admin_socket_refuses_regular_file_and_preserves_contents() -> TestResult<()> {
+    let tmp = TempDir::new("mo-hybrid-admin-clobber")?;
+    let app_dir = tmp.path().join("app");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&app_dir)?;
+    fs::create_dir_all(&data_dir)?;
+    fs::write(
+        app_dir.join("main.mo"),
+        r#"module Main
+struct State
+  n: Int
+end
+durable actor Store
+  state State = State(n: 0)
+  calls get
+end
+fn get(s: State, _t: Time) : Int
+  s.n
+end
+fn main(_store: Store) : Int
+  0
+end
+"#,
+    )?;
+    let regular_file = tmp.path().join("precious.txt");
+    fs::write(&regular_file, b"keep-me-intact")?;
+    let out = Command::new(mo_bin())
+        .args([
+            "serve",
+            "--port",
+            "0",
+            "--data",
+            data_dir.to_str().ok_or("data")?,
+            "--admin-socket",
+            regular_file.to_str().ok_or("regular")?,
+            app_dir.join("main.mo").to_str().ok_or("main")?,
+        ])
+        .output()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("E1409"),
+        "hybrid admin socket must refuse regular file with E1409, stderr={stderr}"
+    );
+    assert_eq!(fs::read(&regular_file)?, b"keep-me-intact");
+    Ok(())
+}
+
+#[test]
+fn rehearse_cli_accepts_mo_source_files_directly() -> TestResult<()> {
+    let tmp = TempDir::new("mo-rehearse-mo-cli")?;
+    let v1_dir = tmp.path().join("v1");
+    let v2_dir = tmp.path().join("v2");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&v1_dir)?;
+    fs::create_dir_all(&v2_dir)?;
+    fs::create_dir_all(&data_dir)?;
+
+    let v1_path = v1_dir.join("main.mo");
+    let v2_path = v2_dir.join("main.mo");
+    fs::write(
+        &v1_path,
+        "module Main\nstruct State\n  n: Int\nend\ndurable actor Main\n  state State = State(n: 5)\n  calls get\nend\nfn get(s: State, _t: Time) : Int\n  s.n\nend\n",
+    )?;
+    fs::write(
+        &v2_path,
+        "module Main\nstruct State\n  n: Int\nend\ndurable actor Main\n  state State = State(n: 5)\n  calls get\nend\nfn get(s: State, _t: Time) : Int\n  s.n + 1\nend\n",
+    )?;
+
+    let admin_sock = tmp.path().join("admin.sock");
+    let ready_file = tmp.path().join("ready.json");
+    let mut serve = ChildGuard::new(
+        Command::new(mo_bin())
+            .args([
+                "serve",
+                "--port",
+                "0",
+                "--data",
+                data_dir.to_str().ok_or("data")?,
+                "--admin-socket",
+                admin_sock.to_str().ok_or("sock")?,
+                "--ready-file",
+                ready_file.to_str().ok_or("ready")?,
+                v1_path.to_str().ok_or("v1")?,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let _port = wait_for_ready_port(&ready_file, &mut serve)?;
+
+    let export_path = tmp.path().join("state.moexport");
+    let fetch = Command::new(mo_bin())
+        .args([
+            "fetch",
+            "--export",
+            "state",
+            "--admin-socket",
+            admin_sock.to_str().ok_or("sock")?,
+            "--out",
+            export_path.to_str().ok_or("export")?,
+        ])
+        .output()?;
+    assert!(
+        fetch.status.success(),
+        "mo fetch failed: stderr={}",
+        String::from_utf8_lossy(&fetch.stderr)
+    );
+    let _ = serve.terminate_and_wait()?;
+
+    let rehearse = Command::new(mo_bin())
+        .args([
+            "rehearse",
+            "--artifact",
+            export_path.to_str().ok_or("export")?,
+            "--old-bundle",
+            v1_path.to_str().ok_or("v1")?,
+            "--candidate",
+            v2_path.to_str().ok_or("v2")?,
+        ])
+        .output()?;
+    assert!(
+        rehearse.status.success(),
+        "mo rehearse with .mo files failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&rehearse.stdout),
+        String::from_utf8_lossy(&rehearse.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&rehearse.stdout).contains("rehearsal would be accepted"),
+        "stdout={}",
+        String::from_utf8_lossy(&rehearse.stdout)
+    );
+    Ok(())
+}
+
+#[test]
+fn rewind_exits_nonzero_on_diverged_trace() -> TestResult<()> {
+    let tmp = TempDir::new("mo-rewind-diverged")?;
+    let prog = tmp.path().join("main.mo");
+    fs::write(
+        &prog,
+        "module Main\nfn main(files: ReadFiles) : Int\n  t = files.read_text(\"a.txt\").ok or \"\"\n  if t == \"hello\"\n    _ = files.read_text(\"b.txt\").ok\n    0\n  else\n    1\n  end\nend\n",
+    )?;
+    fs::write(tmp.path().join("a.txt"), "hello")?;
+    fs::write(tmp.path().join("b.txt"), "world")?;
+    let trace_path = tmp.path().join("run.motrace");
+    let rec = Command::new(mo_bin())
+        .args([
+            "run",
+            "--record",
+            trace_path.to_str().ok_or("trace")?,
+            "--root",
+            tmp.path().to_str().ok_or("root")?,
+            prog.to_str().ok_or("prog")?,
+        ])
+        .output()?;
+    assert!(rec.status.success(), "record failed: {:?}", rec);
+
+    let mut raw = fs::read(&trace_path)?;
+    let needle = b"hello";
+    let pos = raw
+        .windows(needle.len())
+        .rposition(|w| w == needle)
+        .ok_or("needle not found in trace")?;
+    raw[pos] = b'X';
+    let flipped = tmp.path().join("flipped.motrace");
+    fs::write(&flipped, raw)?;
+
+    let rewind = Command::new(mo_bin())
+        .args(["rewind", flipped.to_str().ok_or("flipped")?])
+        .output()?;
+    assert!(
+        !rewind.status.success(),
+        "mo rewind must fail on diverged trace: stdout={} stderr={}",
+        String::from_utf8_lossy(&rewind.stdout),
+        String::from_utf8_lossy(&rewind.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&rewind.stderr).contains("trace replay diverged"),
+        "stderr={}",
+        String::from_utf8_lossy(&rewind.stderr)
+    );
+    Ok(())
+}

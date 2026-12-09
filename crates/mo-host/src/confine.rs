@@ -1091,12 +1091,12 @@ mod linux {
             SeccompCmpOp::Ne,
             libc::AF_UNIX as u64,
         )?])?];
-        if allow_loopback {
+        for (mask, bad_val) in [(0xf, 0u64), (0xe, 2u64), (0xc, 4u64), (0x8, 8u64)] {
             socketpair_deny.push(rule(vec![cond(
                 1,
                 SeccompCmpArgLen::Dword,
-                SeccompCmpOp::MaskedEq(0xf),
-                libc::SOCK_DGRAM as u64,
+                SeccompCmpOp::MaskedEq(mask),
+                bad_val,
             )?])?);
         }
         rules.insert(libc::SYS_socketpair, socketpair_deny);

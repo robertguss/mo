@@ -469,6 +469,43 @@ end
         );
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn linux_seccomp_denies_dgram_socketpair_without_allow_loopback() {
+        if !mo_host::confine::can_confine() {
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("mo-seccomp-dgram-pair-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let prog = dir.join("main.mo");
+        fs::write(
+            &prog,
+            r#"module Main
+use Command
+fn main(console: Console, cmd: Command) : Result(Int, Command.CommandError)
+  code = "import socket, errno\ntry:\n  s1, s2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)\n  s1.close(); s2.close()\n  print('DGRAM_ALLOWED')\nexcept PermissionError:\n  print('DGRAM_DENIED')\ns1, s2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)\ns1.close(); s2.close()\nprint('STREAM_OK')\n"
+  res = try cmd.allow_programs(["python3"]).run("python3", ["-c", code], 5.seconds)
+  console.write(res.stdout)
+  Ok(res.status)
+end
+"#,
+        )
+        .expect("write program");
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_mo"))
+            .args(["run", "--root"])
+            .arg(&dir)
+            .arg(&prog)
+            .output()
+            .expect("run mo");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "stderr={stderr} stdout={stdout}");
+        assert!(stdout.contains("DGRAM_DENIED"), "stdout={stdout}");
+        assert!(stdout.contains("STREAM_OK"), "stdout={stdout}");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64", test))]

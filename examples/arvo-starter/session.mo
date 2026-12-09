@@ -34,6 +34,7 @@ end
 
 enum SessionError
   InvalidKey
+  SessionNotFound
   Database(SqliteError)
   CryptoFailed(Crypto.CryptoError)
   Decode(Sqlite.SqliteDecodeError)
@@ -196,10 +197,11 @@ fn rotate(
   _tx = try Sqlite.transaction(
     db,
     fn(tx_db)
-      _del = try tx_db.execute(
-        "DELETE FROM arvo_sessions WHERE id = ?",
-        [Sqlite.String(old_session_id)]
+      del = try tx_db.execute(
+        "DELETE FROM arvo_sessions WHERE id = ? AND member_id = ?",
+        [Sqlite.String(old_session_id), Sqlite.String(member_id)]
       ).map_error(fn(e) Database(e) end)
+      return Error(SessionNotFound) if del.changes == 0
       _ins = try tx_db.execute(
         "INSERT INTO arvo_sessions (id, member_id, token_hash, csrf_token, expires_at, last_seen_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
         [
@@ -240,7 +242,8 @@ end
 
 fn attach_cookie(res: HttpServer.Response, cookie_val: Text, cfg: SessionConfig) : HttpServer
   .Response
-  Cookie.set(res, cfg.cookie_name, cookie_val, Cookie.session_options(cfg.secure?, cfg.ttl_seconds))
+  ttl = if cfg.ttl_seconds > 0: cfg.ttl_seconds else: 1
+  Cookie.set(res, cfg.cookie_name, cookie_val, Cookie.session_options(cfg.secure?, ttl))
 end
 
 fn clear_cookie(res: HttpServer.Response, cfg: SessionConfig) : HttpServer.Response

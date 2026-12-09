@@ -173,7 +173,8 @@ fn set(res: HttpServer.Response, name: Text, value: Text, opts: CookieOptions) :
     None: ""
   end
   http_only_part = if opts.http_only?: "; HttpOnly" else: ""
-  secure_part = if opts.secure?: "; Secure" else: ""
+  effective_secure? = opts.secure? or opts.same_site == NoneSite
+  secure_part = if effective_secure?: "; Secure" else: ""
   ss_part = "; SameSite=#{same_site_label(opts.same_site)}"
   line = "#{name}=#{value}; Path=#{clean_path}#{age_part}#{ss_part}#{http_only_part}#{secure_part}"
   res.add_header("Set-Cookie", line)

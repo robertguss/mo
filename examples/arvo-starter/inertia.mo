@@ -222,8 +222,18 @@ fn config_from_manifest(app_title: Text, manifest_bytes: Bytes, entry_key: Text,
   end
 end
 
+fn has_control_byte?(s: Text) : Bool
+  bs = s.bytes
+  for i in 0..bs.size
+    b = bs.get(i) or b' '
+    n = b.to_int
+    return true if n < 32 or n == 127
+  end
+  false
+end
+
 fn sanitize_header_value(raw: Text, fallback: Text) : Text
-  if raw.empty? or raw.contains?("\r") or raw.contains?("\n") or raw.contains?("\u{0}")
+  if raw.empty? or has_control_byte?(raw)
     fallback
   else
     raw
@@ -389,10 +399,7 @@ end
 
 fn safe_local_path?(p: Text) : Bool
   return false if not p.starts_with?("/") or p.starts_with?("//")
-  return false if p.contains?("\\") or
-    p.contains?("\r") or
-    p.contains?("\n") or
-    p.contains?("\u{0}")
+  return false if p.contains?("\\") or has_control_byte?(p)
   true
 end
 

@@ -2,12 +2,15 @@ use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::path::Path;
 
+use mo_base::{DiagBag, SourceMap};
 use mo_def::ErrorCode;
 use mo_def::limits::{MO_LIMIT_BUNDLE_BYTES, MO_LIMIT_EXPORT_BYTES};
+use mo_service::binary::bundle::BUNDLE_MAGIC;
 use mo_service::binary::compile_context::read_compile_context;
 use mo_service::binary::export::read_export;
 use mo_service::binary::hex_encode;
 use mo_service::history::build_refusal;
+use mo_service::upgrade::bundle::bundle_from_path_opts;
 use mo_service::upgrade::compile::compile_image_sync_for;
 use mo_service::upgrade::{UpgradeReport, compare_programs, program_metadata, run_migration_state};
 
@@ -64,6 +67,32 @@ pub(crate) fn read_bounded_regular_file(path: &Path, limit: u64) -> Option<Vec<u
     (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
+fn load_rehearse_bundle(
+    path: &Path,
+    library: Option<&Path>,
+    allow_upgrade_old: bool,
+) -> Option<Vec<u8>> {
+    let bytes = read_bounded_regular_file(path, MO_LIMIT_BUNDLE_BYTES)?;
+    if bytes.starts_with(BUNDLE_MAGIC) {
+        return Some(bytes);
+    }
+    if path.extension().is_some_and(|ext| ext == "mo") {
+        let mut diags = DiagBag::new();
+        let mut sources = SourceMap::new();
+        let raw = path.as_os_str().as_encoded_bytes();
+        let (bundle, _) = bundle_from_path_opts(
+            raw,
+            library,
+            allow_upgrade_old,
+            false,
+            &mut diags,
+            &mut sources,
+        )?;
+        return Some(bundle);
+    }
+    Some(bytes)
+}
+
 pub fn run_rehearse(
     opts: &RehearseOptions<'_>,
     output: &mut dyn Write,
@@ -107,7 +136,7 @@ pub fn run_rehearse(
         return emit_rehearsal(opts.json, opts.migration, &report, output, errors);
     }
 
-    let Some(old_bundle) = read_bounded_regular_file(opts.old_bundle, MO_LIMIT_BUNDLE_BYTES) else {
+    let Some(old_bundle) = load_rehearse_bundle(opts.old_bundle, opts.library, false) else {
         report.refuse(
             ErrorCode::UpgradeBundleFormat as u16,
             "bundle",
@@ -115,7 +144,7 @@ pub fn run_rehearse(
         );
         return emit_rehearsal(opts.json, opts.migration, &report, output, errors);
     };
-    let Some(candidate) = read_bounded_regular_file(opts.candidate, MO_LIMIT_BUNDLE_BYTES) else {
+    let Some(candidate) = load_rehearse_bundle(opts.candidate, opts.library, true) else {
         report.refuse(
             ErrorCode::UpgradeBundleFormat as u16,
             "bundle",

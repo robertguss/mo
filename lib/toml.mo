@@ -378,7 +378,9 @@ fn read_inline(start: Cursor, depth: Int) : Result((Toml, Cursor), TomlError)
   while true
     beginning = cursor
     (name, after_key) = try key(cursor)
-    (value, after) = try read_value(try expect(after_key, '='), depth)
+    next_depth = depth + name.size - 1
+    return Error(issue(beginning, "value nesting exceeds 128 levels")) if next_depth > 128
+    (value, after) = try read_value(try expect(after_key, '='), next_depth)
     table = try apply(table, name, 0, Assign(value), 0).to_result(
       issue(beginning, "duplicate inline key")
     )
@@ -621,4 +623,9 @@ test "TOML accepts Unicode escapes and date variants with strict numeric syntax"
   assert parse("x=-0x1").error?
   assert parse("x=1__0").error?
   assert parse("x=2025-02-29").error?
+  var nested = "1"
+  for _ in 0..10
+    nested = "{ a.b.c.d.e.f.g.h.i.j.k.l.m.n = #{nested} }"
+  end
+  assert parse("root = #{nested}") is Error(Invalid(line: _, column: _, message: _))
 end

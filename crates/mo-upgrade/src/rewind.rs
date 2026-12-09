@@ -144,6 +144,19 @@ impl RewindSession {
                 .snapshot
                 .ok_or_else(|| "rewind capture failed".to_string())?;
             if snap.finished || target == limit {
+                if snap
+                    .outcome
+                    .as_deref()
+                    .is_some_and(|o| o.contains("trace replay diverged"))
+                    || (snap.finished && snap.host_events_consumed != session.trace.events.len())
+                {
+                    return Err(format!(
+                        "trace replay diverged before step {limit}: {} (consumed {} of {} host events)",
+                        snap.outcome.as_deref().unwrap_or("diverged"),
+                        snap.host_events_consumed,
+                        session.trace.events.len()
+                    ));
+                }
                 session.total_steps = snap.step;
                 session.current_step = snap.step;
                 session.store_cache(snap);
