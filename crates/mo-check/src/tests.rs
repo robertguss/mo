@@ -3227,3 +3227,97 @@ end
         );
     }
 }
+
+#[test]
+fn diverging_if_and_case_statements_default_to_unit_without_e0054() {
+    let valid = r##"module Main
+
+fn guard_if(flag: Bool) : Int
+  if flag
+    return 1
+  else
+    return 2
+  end
+end
+
+fn guard_if_stmt(flag: Bool, other: Bool) : Int
+  if other
+    if flag
+      return 10
+    else
+      return 20
+    end
+  end
+  30
+end
+
+fn guard_case_stmt(opt: Option(Int), outer: Bool) : Int
+  if outer
+    case opt
+      Some(n): return n
+      None: return -1
+    end
+  end
+  0
+end
+
+fn loop_diverge(limit: Int) : Int
+  var i = 0
+  while i < limit
+    i += 1
+    if i == 3
+      break
+    else
+      continue
+    end
+  end
+  i
+end
+
+fn case_in_loop(items: List(Option(Int))) : Int
+  var seen = 0
+  for item in items
+    case item
+      Some(_): break
+      None: continue
+    end
+  end
+  seen
+end
+
+fn stop_branches(flag: Bool) : Int
+  if flag
+    stop "a"
+  else
+    stop "b"
+  end
+  0
+end
+
+fn nested_diverge(a: Bool, b: Bool) : Int
+  if a
+    if b
+      return 1
+    else
+      return 2
+    end
+  else
+    case Some(3)
+      Some(n): return n
+      None: stop "impossible"
+    end
+  end
+  99
+end
+"##;
+    let (prog, diags) = check_inline_program(valid, true);
+    assert!(
+        prog.is_some() && !diags.has_any(),
+        "diverging if/case statements must type-check without E0054: {:?}",
+        diags.items()
+    );
+
+    let (bad, bad_diags) = check_inline_program("module Main\nfn f()\n  _items = []\nend\n", true);
+    assert!(bad.is_none());
+    assert_eq!(bad_diags.items()[0].code, ErrorCode::CannotInfer);
+}

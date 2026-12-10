@@ -952,6 +952,18 @@ impl<'a> InferState<'a> {
             }
             never = never && body.never;
         }
+        if never && expected.is_none() {
+            let root = self.root(result_ty);
+            if self.terms[root.index()].variable {
+                let Some(u) = self.native("Unit", 0) else {
+                    return InferValue::none();
+                };
+                if !self.unify(result_ty, u, 0) {
+                    return InferValue::none();
+                }
+                emitted.ty = Some(u);
+            }
+        }
         if let Some(gid) = emitted.graph {
             self.emitted[gid.index()].operands.truncate(operand);
         }
@@ -1081,15 +1093,20 @@ impl<'a> InferState<'a> {
             never = never && br.never;
         }
         if never {
-            result_ty = match expected {
-                Some(e) => e,
-                None => {
+            if let Some(e) = expected {
+                result_ty = e;
+            } else {
+                let root = self.root(result_ty);
+                if self.terms[root.index()].variable {
                     let Some(u) = self.native("Unit", 0) else {
                         return InferValue::none();
                     };
-                    u
+                    if !self.unify(result_ty, u, 0) {
+                        return InferValue::none();
+                    }
+                    result_ty = u;
                 }
-            };
+            }
         }
         emitted.ty = Some(result_ty);
         emitted.never = never;
