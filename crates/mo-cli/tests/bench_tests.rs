@@ -1189,11 +1189,10 @@ end
     let svc_check = Command::new(mo_bin())
         .args(["check", "--json", &svc_fix_file.display().to_string()])
         .output()
-        .expect("check service fix diagnostic");
-    assert_eq!(svc_check.status.code(), Some(1));
-    assert!(
-        String::from_utf8_lossy(&svc_check.stdout)
-            .contains("return (state, Unit) to save the new state"),
+        .expect("check read-only state-returning actor call");
+    assert_eq!(
+        svc_check.status.code(),
+        Some(0),
         "{}",
         String::from_utf8_lossy(&svc_check.stdout)
     );
