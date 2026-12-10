@@ -26,8 +26,8 @@ use rustix::io::{Errno, fcntl_dupfd_cloexec, pread, pwrite, read, write};
 use crate::HostError;
 use crate::files_common::make_stat;
 use crate::files_common::{
-    EntryKind, FileProblem, errno_to_problem, find_case_tag, make_file_error, make_file_ok,
-    make_names_or_entries, normalize_path,
+    EntryKind, FileProblem, errno_to_problem, find_case_tag, is_reserved_service_store_path,
+    make_file_error, make_file_ok, make_names_or_entries, normalize_path,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +52,7 @@ struct RealFolderInner {
     fd: OwnedFd,
     pending: bool,
     forbidden: bool,
+    protect_service_stores: bool,
     parent: Option<Rc<RealFolder>>,
     prefix: String,
 }
@@ -124,11 +125,16 @@ pub(crate) fn open_root_dir(path: &Path) -> Result<OwnedFd, String> {
     .map_err(|e| e.to_string())
 }
 
+pub(crate) fn protects_service_stores(folder: &Rc<RealFolder>) -> bool {
+    folder.inner.borrow().protect_service_stores
+}
+
 pub(crate) fn make_real_folder_cap(
     heap: &Heap,
     open_folders: &std::sync::Arc<crate::HandleCounter>,
     root_fd: BorrowedFd<'_>,
     cap: Capability,
+    protect_service_stores: bool,
     ty: u32,
 ) -> Result<Value, HostError> {
     open_folders.reserve(
@@ -150,6 +156,7 @@ pub(crate) fn make_real_folder_cap(
             fd,
             pending: false,
             forbidden: false,
+            protect_service_stores,
             parent: None,
             prefix: String::new(),
         }),
@@ -656,12 +663,12 @@ pub(crate) fn resolve_folder_root(
     loop {
         let next_parent = {
             let inner = cur.inner.borrow();
+            if inner.forbidden {
+                return Err(FileProblem::not_allowed(false));
+            }
             if !inner.pending {
                 None
             } else {
-                if inner.forbidden {
-                    return Err(FileProblem::not_allowed(false));
-                }
                 #[expect(
                     clippy::expect_used,
                     reason = "pending folders always retain their parent reference until resolved"
@@ -911,6 +918,7 @@ fn real_listing(
     heap: &Heap,
     types: &TypeTable,
     fd: BorrowedFd<'_>,
+    hide_service_stores: bool,
     result_ty: u32,
     path_val: &Value,
 ) -> Result<Value, HostError> {
@@ -955,6 +963,9 @@ fn real_listing(
                     };
                     match inspect_listing_entry(copy.as_fd(), entry.file_name()) {
                         Ok(Some((name, kind))) => {
+                            if hide_service_stores && is_reserved_service_store_path(&name) {
+                                continue;
+                            }
                             scratch.charge(name.len() + 32)?;
                             items.push((name, kind));
                         }
@@ -989,6 +1000,9 @@ fn real_listing(
             };
             match inspect_listing_entry(copy.as_fd(), entry.file_name()) {
                 Ok(Some((name, kind))) => {
+                    if hide_service_stores && is_reserved_service_store_path(&name) {
+                        continue;
+                    }
                     scratch.charge(name.len() + 32)?;
                     items.push((name, kind));
                 }
@@ -1023,9 +1037,9 @@ fn narrow_real_folder(
         });
     }
     let readonly = op == HostOpId::FilesReadOnly;
-    let (orig_pending, orig_forbidden) = {
+    let (orig_pending, orig_forbidden, orig_protect) = {
         let inner = original.inner.borrow();
-        (inner.pending, inner.forbidden)
+        (inner.pending, inner.forbidden, inner.protect_service_stores)
     };
 
     let mut resolved_fd: Option<OwnedFd> = None;
@@ -1036,6 +1050,9 @@ fn narrow_real_folder(
         match &path_res {
             Err(p) => {
                 containment = p.containment;
+            }
+            Ok(path) if orig_protect && !readonly && is_reserved_service_store_path(path) => {
+                containment = true;
             }
             Ok(path) => match resolve_folder_root(resolver, original) {
                 Ok(parent_fd) => {
@@ -1073,6 +1090,8 @@ fn narrow_real_folder(
     };
 
     let forbidden = orig_forbidden || containment;
+    let protect_service_stores =
+        orig_protect && (readonly || path_res.as_ref().is_ok_and(String::is_empty));
     let prefix = if pending && !readonly {
         path_res.unwrap_or_default()
     } else {
@@ -1084,6 +1103,7 @@ fn narrow_real_folder(
             fd,
             pending,
             forbidden,
+            protect_service_stores,
             parent: if pending {
                 Some(Rc::clone(original))
             } else {
@@ -1129,6 +1149,15 @@ fn real_write_bytes_or_open(
         Ok(p) => p,
         Err(p) => return make_file_error(heap, types, result_ty, &args[1], p),
     };
+    if protects_service_stores(folder) && is_reserved_service_store_path(&path) {
+        return make_file_error(
+            heap,
+            types,
+            result_ty,
+            &args[1],
+            FileProblem::not_allowed(true),
+        );
+    }
     let root_fd = match resolve_folder_root(resolver, folder) {
         Ok(fd) => fd,
         Err(p) => return make_file_error(heap, types, result_ty, &args[1], p),
@@ -1254,6 +1283,26 @@ fn real_rename(
         Ok(p) => p,
         Err(p) => return make_file_error(heap, types, result_ty, &args[2], p),
     };
+    if protects_service_stores(folder) {
+        if is_reserved_service_store_path(&from_path) {
+            return make_file_error(
+                heap,
+                types,
+                result_ty,
+                &args[1],
+                FileProblem::not_allowed(true),
+            );
+        }
+        if is_reserved_service_store_path(&to_path) {
+            return make_file_error(
+                heap,
+                types,
+                result_ty,
+                &args[2],
+                FileProblem::not_allowed(true),
+            );
+        }
+    }
     let root_fd = match resolve_folder_root(resolver, folder) {
         Ok(fd) => fd,
         Err(p) => return make_file_error(heap, types, result_ty, &args[1], p),
@@ -1456,7 +1505,12 @@ pub(crate) fn call_real_folder(
         _ => unreachable!("unexpected real folder op {op:?}"),
     };
 
+    let hide_service_stores =
+        protects_service_stores(folder) && path_res.as_ref().is_ok_and(String::is_empty);
     let resolved = path_res.and_then(|path| {
+        if protects_service_stores(folder) && is_reserved_service_store_path(&path) {
+            return Err(FileProblem::not_allowed(true));
+        }
         let root_fd = resolve_folder_root(resolver, folder)?;
         resolve(resolver, root_fd.as_fd(), &path, mode)
     });
@@ -1504,7 +1558,14 @@ pub(crate) fn call_real_folder(
                 )
             }
         }
-        PathMode::Folder => real_listing(heap, types, resolved.fd.as_fd(), result_ty, &args[1]),
+        PathMode::Folder => real_listing(
+            heap,
+            types,
+            resolved.fd.as_fd(),
+            hide_service_stores,
+            result_ty,
+            &args[1],
+        ),
         PathMode::Write | PathMode::Append => {
             let res = write_all_fd(
                 resolved.fd.as_fd(),
@@ -1823,6 +1884,9 @@ pub(crate) fn confined_socket(
     path: &str,
 ) -> Result<OwnedFd, FileProblem> {
     let relative = normalize_path(path.as_bytes())?;
+    if protects_service_stores(folder) && is_reserved_service_store_path(&relative) {
+        return Err(FileProblem::not_allowed(true));
+    }
     let root = resolve_folder_root(resolver, folder)?;
     let socket = openat2_beneath(root.as_fd(), &relative, true).map_err(errno_to_problem)?;
     let stat = fstat(&socket).map_err(errno_to_problem)?;

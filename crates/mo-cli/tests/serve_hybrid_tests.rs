@@ -97,7 +97,11 @@ fn wait_for_ready_port(path: &Path, child: &mut ChildGuard) -> TestResult<u16> {
         if let Some(c) = child.0.as_mut()
             && let Some(status) = c.try_wait()?
         {
-            return Err(format!("mo serve exited early with {status}").into());
+            let mut err_text = String::new();
+            if let Some(mut stderr) = c.stderr.take() {
+                let _ = stderr.read_to_string(&mut err_text);
+            }
+            return Err(format!("mo serve exited early with {status}: {err_text}").into());
         }
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -736,5 +740,245 @@ end
     assert_eq!(recorded_args, "--watch,extra");
     let _ = watch_child.terminate_and_wait()?;
 
+    Ok(())
+}
+
+#[test]
+fn mo_serve_unifies_data_root_protects_actor_stores_and_creates_0600_sqlite() -> TestResult<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("hybrid-root")?;
+    let src_dir = dir.path().join("src");
+    let data_dir = dir.path().join("data");
+    let other_cwd = dir.path().join("other-cwd");
+    fs::create_dir_all(&src_dir)?;
+    fs::create_dir_all(&data_dir)?;
+    fs::create_dir_all(&other_cwd)?;
+
+    fs::write(src_dir.join("src-only.txt"), "source-tree")?;
+    fs::write(data_dir.join("data-only.txt"), "data-tree")?;
+
+    let main_mo = src_dir.join("main.mo");
+    fs::write(
+        &main_mo,
+        r##"module Main
+use Command
+use HttpServer
+use Process
+use Web
+
+durable actor Ping
+  state Int = 1
+  calls val
+end
+
+fn val(s: Int, _t: Time) : Text
+  "#{s}"
+end
+
+struct Ctx
+  ping: Ping
+  files: Files
+  rfiles: ReadFiles
+  sql: Sqlite
+  cmd: Command
+  procs: Processes
+end
+
+fn check_route(c: Ctx, _w: Web.Context) : HttpServer.Response
+  db = case c.sql.open("app.sqlite")
+    Ok(d): d
+    Error(e): return HttpServer.text(500, "open-err:#{e}")
+  end
+  case db.run("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY)", [])
+    Ok(_): Unit
+    Error(e): return HttpServer.text(500, "ddl-err:#{e}")
+  end
+  case db.run("INSERT OR REPLACE INTO kv (k) VALUES ('ok')", [])
+    Ok(_): Unit
+    Error(e): return HttpServer.text(500, "ins-err:#{e}")
+  end
+  f_sees_db = c.files.exists?("app.sqlite")
+  rf_sees_db = c.rfiles.exists?("app.sqlite")
+  f_sees_data = c.files.exists?("data-only.txt")
+  f_sees_src = c.files.exists?("src-only.txt")
+  f_sees_store = c.files.exists?("service.sqlite") or c.files.exists?("actors")
+  rf_blocked = case c.rfiles.read_bytes("service.sqlite")
+    Error(_): true
+    Ok(_): false
+  end
+  f_list = case c.files.list(".")
+    Ok(names): names.join(",")
+    Error(_): "ERR"
+  end
+  worker_blocked = case Processes.open_mailbox[Bool](c.procs, 1)
+    Error(_): false
+    Ok((reply, inbox)):
+      files_cap = c.files
+      spawned = case Process.spawn[Unit](
+        c.procs,
+        fn(_in)
+          blocked = case files_cap.read_bytes("service.sqlite")
+            Error(_): true
+            Ok(_): false
+          end
+          _ = case reply.send(blocked)
+            Ok(_): Unit
+            Error(_): Unit
+          end
+        end
+      )
+        Ok(_): true
+        Error(_): false
+      end
+      val = if spawned
+        case inbox.receive(5.seconds)
+          Ok(v): v
+          Error(_): false
+        end
+      else
+        false
+      end
+      inbox.close
+      val
+  end
+  pwd_out = case c.cmd.allow_programs(["pwd"]).run("pwd", [], 5.seconds)
+    Ok(o): o.stdout.trim
+    Error(e): "CMD_ERR:#{e}"
+  end
+  HttpServer.text(
+    200,
+    "#{f_sees_db}|#{rf_sees_db}|#{f_sees_data}|#{f_sees_src}|#{f_sees_store}|#{rf_blocked}|#{worker_blocked}|#{f_list}|#{pwd_out}"
+  )
+end
+
+fn main(
+  http: HttpServer,
+  procs: Processes,
+  env: Env,
+  files: Files,
+  rfiles: ReadFiles,
+  sql: Sqlite,
+  cmd: Command,
+  ping: Ping
+)
+  port = (env.get("MO_PORT") or "0").to_int or 0
+  router = Web.new[Ctx]().get("/check", check_route)
+  listener = HttpServer.listen(http, HttpServer.config("127.0.0.1", port)) or stop "listen"
+  case Web.serve(
+    router,
+    Ctx(ping: ping, files: files, rfiles: rfiles, sql: sql, cmd: cmd, procs: procs),
+    listener,
+    procs
+  )
+    Ok(_): Unit
+    Error(_): Unit
+  end
+end
+"##,
+    )?;
+
+    let ready1 = dir.path().join("ready1.json");
+    let mut serve1 = ChildGuard::new(
+        Command::new(mo_bin())
+            .current_dir(&other_cwd)
+            .args([
+                "serve",
+                main_mo.to_str().ok_or("main path")?,
+                "--data",
+                data_dir.to_str().ok_or("data path")?,
+                "--port",
+                "0",
+                "--bind",
+                "127.0.0.1",
+                "--schedulers",
+                "2",
+                "--ready-file",
+                ready1.to_str().ok_or("ready1")?,
+                "--unconfined",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let port1 = wait_for_ready_port(&ready1, &mut serve1)?;
+    let (st1, body1) = http_get_text(port1, "/check")?;
+    assert_eq!(st1, 200, "serve1 /check failed: {body1}");
+    let canon_data = fs::canonicalize(&data_dir)?;
+    let parts1: Vec<&str> = body1.split('|').collect();
+    assert_eq!(parts1.len(), 9, "unexpected response: {body1}");
+    assert_eq!(parts1[0], "true", "Files must see app.sqlite: {body1}");
+    assert_eq!(parts1[1], "true", "ReadFiles must see app.sqlite: {body1}");
+    assert_eq!(parts1[2], "true", "Files must see data-only.txt: {body1}");
+    assert_eq!(
+        parts1[3], "false",
+        "Files must NOT see src-only.txt: {body1}"
+    );
+    assert_eq!(
+        parts1[4], "false",
+        "Files must NOT see reserved store paths: {body1}"
+    );
+    assert_eq!(
+        parts1[5], "true",
+        "ReadFiles must reject service.sqlite: {body1}"
+    );
+    assert_eq!(
+        parts1[6], "true",
+        "spawned worker must reject service.sqlite: {body1}"
+    );
+    assert!(
+        !parts1[7].contains("service.sqlite") && !parts1[7].contains("actors"),
+        "list(.) must omit reserved stores: {body1}"
+    );
+    let cmd_pwd1 = fs::canonicalize(parts1[8])?;
+    assert_eq!(cmd_pwd1, canon_data, "Command pwd must equal --data DIR");
+
+    let db_mode = fs::metadata(data_dir.join("app.sqlite"))?
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(db_mode, 0o600, "app.sqlite must be created 0600");
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = data_dir.join(format!("app.sqlite{suffix}"));
+        if sidecar.exists() {
+            let m = fs::metadata(&sidecar)?.permissions().mode() & 0o777;
+            assert_eq!(m, 0o600, "app.sqlite{suffix} must be 0600");
+        }
+    }
+
+    let exit1 = serve1.terminate_and_wait()?;
+    assert!(exit1.success(), "serve1 failed to stop cleanly: {exit1}");
+
+    let ready2 = dir.path().join("ready2.json");
+    let mut serve2 = ChildGuard::new(
+        Command::new(mo_bin())
+            .current_dir(&other_cwd)
+            .args([
+                "serve",
+                "--data",
+                data_dir.to_str().ok_or("data path")?,
+                "--port",
+                "0",
+                "--bind",
+                "127.0.0.1",
+                "--ready-file",
+                ready2.to_str().ok_or("ready2")?,
+                "--unconfined",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let port2 = wait_for_ready_port(&ready2, &mut serve2)?;
+    let (st2, body2) = http_get_text(port2, "/check")?;
+    assert_eq!(st2, 200, "folder-only serve2 /check failed: {body2}");
+    let parts2: Vec<&str> = body2.split('|').collect();
+    assert_eq!(parts2[0], "true");
+    assert_eq!(parts2[2], "true");
+    assert_eq!(parts2[3], "false");
+    assert_eq!(fs::canonicalize(parts2[8])?, canon_data);
+
+    let exit2 = serve2.terminate_and_wait()?;
+    assert!(exit2.success(), "serve2 failed to stop cleanly: {exit2}");
     Ok(())
 }

@@ -132,6 +132,21 @@ pub(crate) fn plain_relative(bytes: &[u8]) -> bool {
     true
 }
 
+pub(crate) fn is_reserved_service_store_path(norm: &str) -> bool {
+    matches!(
+        norm,
+        "service.sqlite"
+            | "service.sqlite-wal"
+            | "service.sqlite-shm"
+            | "service.sqlite-journal"
+            | "actors.sqlite"
+            | "actors.sqlite-wal"
+            | "actors.sqlite-shm"
+            | "actors.sqlite-journal"
+            | "actors"
+    ) || norm.starts_with("actors/")
+}
+
 pub(crate) fn join_path(prefix: &str, path: &str) -> String {
     if prefix.is_empty() {
         path.to_string()

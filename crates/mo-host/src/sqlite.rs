@@ -26,7 +26,10 @@ use rustix::fs::{AtFlags, CWD, FileType, Mode, OFlags, openat, statat, unlinkat}
 use rustix::io::{Errno, fcntl_dupfd_cloexec};
 
 use crate::HostError;
-use crate::files_common::{FileProblem, FileStatus, find_case_tag, normalize_path, plain_relative};
+use crate::files_common::{
+    FileProblem, FileStatus, find_case_tag, is_reserved_service_store_path, normalize_path,
+    plain_relative,
+};
 #[cfg(unix)]
 use crate::real_files::{PathMode, ResolverState, dir_fd_path, resolve};
 
@@ -1098,12 +1101,7 @@ fn open_real(
     path_val: &Value,
     norm: &str,
 ) -> Result<Value, HostError> {
-    if root.protect_service_stores
-        && (norm == "service.sqlite"
-            || norm == "actors.sqlite"
-            || norm == "actors"
-            || norm.starts_with("actors/"))
-    {
+    if root.protect_service_stores && is_reserved_service_store_path(norm) {
         return error_failed(heap, types, result_ty, "reserved durable actor store path");
     }
     let (parent, leaf) = match norm.rfind('/') {

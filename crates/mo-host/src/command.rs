@@ -2298,6 +2298,20 @@ pub(crate) fn call_command(
                                     args[2].as_text(),
                                 );
                             };
+                            if crate::real_files::protects_service_stores(read)
+                                && crate::files_common::normalize_path(args[2].as_text().as_bytes())
+                                    .is_ok_and(|norm| {
+                                        crate::files_common::is_reserved_service_store_path(&norm)
+                                    })
+                            {
+                                return command_error_tag(
+                                    heap,
+                                    types,
+                                    result_ty,
+                                    "outside_folder:",
+                                    args[2].as_text(),
+                                );
+                            }
                             let folder =
                                 crate::real_files::resolve_folder_root(resolver, read).ok();
                             folder

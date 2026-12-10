@@ -24,6 +24,7 @@ pub struct WorkerHost {
     force_fallback: bool,
     allowed_hosts: Option<Vec<network::TargetRule>>,
     read_only: bool,
+    protect_service_stores: bool,
     terminal_input: bool,
     folders: Arc<HandleCounter>,
     files: Arc<HandleCounter>,
@@ -43,7 +44,7 @@ enum Seed {
     HttpServer(http_server::WorkerHttpServer),
     SecureRandom,
     #[cfg(unix)]
-    Folder(Capability, OwnedFd),
+    Folder(Capability, OwnedFd, bool),
     #[cfg(unix)]
     OpenFile(super::real_files::WorkerOpenFile),
     #[cfg(unix)]
@@ -117,6 +118,7 @@ impl HostContext {
             force_fallback: self.resolver.force_fallback,
             allowed_hosts: self.allowed_hosts.clone(),
             read_only: self.read_only_sandbox,
+            protect_service_stores: self.protect_service_stores,
             terminal_input: self.terminal_input,
             folders: Arc::clone(&self.open_folders),
             files: Arc::clone(&self.open_files),
@@ -173,6 +175,7 @@ impl HostContext {
                 Seed::Folder(
                     cap.kind,
                     super::real_files::resolve_folder_root(&mut self.resolver, folder).ok()?,
+                    super::real_files::protects_service_stores(folder),
                 )
             }
             #[cfg(unix)]
@@ -332,6 +335,7 @@ impl WorkerHost {
         }
         host.allowed_hosts = self.allowed_hosts.clone();
         host.read_only_sandbox = self.read_only;
+        host.protect_service_stores = self.protect_service_stores;
         host.terminal_input = self.terminal_input;
         host.open_folders = Arc::clone(&self.folders);
         host.open_files = Arc::clone(&self.files);
@@ -395,11 +399,12 @@ impl WorkerCapability {
             Seed::HttpServer(seed) => http_server::restore_worker_http_server(heap, self.ty, seed),
             Seed::SecureRandom => clock_random::make_real_secure_random(heap, self.ty),
             #[cfg(unix)]
-            Seed::Folder(kind, fd) => super::real_files::make_real_folder_cap(
+            Seed::Folder(kind, fd, protect) => super::real_files::make_real_folder_cap(
                 heap,
                 &host.open_folders,
                 fd.as_fd(),
                 *kind,
+                *protect,
                 self.ty,
             ),
             #[cfg(unix)]

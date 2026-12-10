@@ -673,14 +673,23 @@ impl HostContext {
             #[cfg(unix)]
             Capability::Files | Capability::ReadFiles => {
                 let open_folders = std::sync::Arc::clone(&self.open_folders);
-                let root_fd = if cap == Capability::ReadFiles
-                    && let Some(fd) = &self.assets_fd
+                let using_bundled_assets = cap == Capability::ReadFiles && self.assets_fd.is_some();
+                let protect = self.protect_service_stores && !using_bundled_assets;
+                let root_fd = if let Some(fd) = &self.assets_fd
+                    && cap == Capability::ReadFiles
                 {
                     fd
                 } else {
                     self.ensure_root_fd()?
                 };
-                real_files::make_real_folder_cap(heap, &open_folders, root_fd.as_fd(), cap, ty)
+                real_files::make_real_folder_cap(
+                    heap,
+                    &open_folders,
+                    root_fd.as_fd(),
+                    cap,
+                    protect,
+                    ty,
+                )
             }
             Capability::Clock => clock_random::make_real_clock(heap, ty),
             Capability::Random => clock_random::make_real_random(heap, ty),
@@ -3660,6 +3669,243 @@ mod tests {
             "wrap_opened_file leaked file descriptors to sample.txt: after={after}"
         );
         drop(open_res);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protect_service_stores_blocks_files_readfiles_and_workers() {
+        let fx = HostFixture::new();
+        let heap = Heap::new(8 * 1024 * 1024);
+        let base = std::env::temp_dir().join(format!(
+            "mo-host-protect-stores-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(base.join("actors")).expect("create actors dir");
+        std::fs::create_dir_all(base.join("uploads/actors")).expect("create uploads/actors dir");
+        std::fs::write(base.join("service.sqlite"), "secret-svc").expect("write service.sqlite");
+        std::fs::write(base.join("service.sqlite-wal"), "secret-wal").expect("write wal");
+        std::fs::write(base.join("actors/a.sqlite"), "secret-actor").expect("write actor db");
+        std::fs::write(base.join("app.txt"), "public-app").expect("write app.txt");
+        std::fs::write(base.join("uploads/actors/ok.txt"), "ok").expect("write nested ok");
+
+        let mut ctx =
+            HostContext::stdio_with_roots(Vec::new(), Vec::new(), Some(&base), Some(&base))
+                .expect("host with roots");
+        ctx.set_protect_service_stores(true);
+        let files = ctx
+            .make_real_capability(&heap, &fx.types, fx.files_cap)
+            .expect("files cap");
+        let rfiles = ctx
+            .make_real_capability(&heap, &fx.types, fx.readfiles_cap)
+            .expect("readfiles cap");
+
+        for bad in [
+            "service.sqlite",
+            "service.sqlite-wal",
+            "actors",
+            "actors/a.sqlite",
+        ] {
+            let p = heap.alloc_text(bad.to_string()).expect("path");
+            assert!(
+                !ctx.call(
+                    &heap,
+                    &fx.types,
+                    HostOpId::FilesExists,
+                    0,
+                    &[files.clone(), p.clone()]
+                )
+                .expect("exists")
+                .as_bool()
+            );
+            assert!(
+                !ctx.call(
+                    &heap,
+                    &fx.types,
+                    HostOpId::ReadfilesExists,
+                    0,
+                    &[rfiles.clone(), p.clone()]
+                )
+                .expect("r exists")
+                .as_bool()
+            );
+            let read = ctx
+                .call(
+                    &heap,
+                    &fx.types,
+                    HostOpId::FilesReadText,
+                    fx.res_text,
+                    &[files.clone(), p.clone()],
+                )
+                .expect("read");
+            assert!(
+                value_print(&fx.types, fx.res_text, &read).starts_with("Error(NotAllowed("),
+                "read {bad} must fail NotAllowed: {}",
+                value_print(&fx.types, fx.res_text, &read)
+            );
+            let remove = ctx
+                .call(
+                    &heap,
+                    &fx.types,
+                    HostOpId::FilesRemove,
+                    fx.res_unit,
+                    &[files.clone(), p.clone()],
+                )
+                .expect("remove");
+            assert!(
+                value_print(&fx.types, fx.res_unit, &remove).starts_with("Error(NotAllowed("),
+                "remove {bad} must fail NotAllowed"
+            );
+        }
+
+        let ren_from = ctx
+            .call(
+                &heap,
+                &fx.types,
+                HostOpId::FilesRename,
+                fx.res_unit,
+                &[
+                    files.clone(),
+                    heap.alloc_text("service.sqlite".into()).expect("from"),
+                    heap.alloc_text("stolen.txt".into()).expect("to"),
+                ],
+            )
+            .expect("rename from");
+        assert!(value_print(&fx.types, fx.res_unit, &ren_from).starts_with("Error(NotAllowed("));
+
+        let ren_to = ctx
+            .call(
+                &heap,
+                &fx.types,
+                HostOpId::FilesRename,
+                fx.res_unit,
+                &[
+                    files.clone(),
+                    heap.alloc_text("app.txt".into()).expect("from"),
+                    heap.alloc_text("service.sqlite".into()).expect("to"),
+                ],
+            )
+            .expect("rename to");
+        assert!(value_print(&fx.types, fx.res_unit, &ren_to).starts_with("Error(NotAllowed("));
+
+        let listed = ctx
+            .call(
+                &heap,
+                &fx.types,
+                HostOpId::FilesList,
+                fx.res_list_text,
+                &[files.clone(), heap.alloc_text(".".into()).expect("dot")],
+            )
+            .expect("list");
+        let listed_str = value_print(&fx.types, fx.res_list_text, &listed);
+        assert!(listed_str.contains("app.txt") && listed_str.contains("uploads"));
+        assert!(!listed_str.contains("service.sqlite") && !listed_str.contains("actors"));
+
+        let within_actors = ctx
+            .call(
+                &heap,
+                &fx.types,
+                HostOpId::FilesWithin,
+                fx.files_cap,
+                &[
+                    files.clone(),
+                    heap.alloc_text("actors".into()).expect("actors"),
+                ],
+            )
+            .expect("within actors");
+        let actor_read = ctx
+            .call(
+                &heap,
+                &fx.types,
+                HostOpId::FilesReadText,
+                fx.res_text,
+                &[
+                    within_actors,
+                    heap.alloc_text("a.sqlite".into()).expect("a.sqlite"),
+                ],
+            )
+            .expect("read inside forbidden within");
+        assert!(value_print(&fx.types, fx.res_text, &actor_read).starts_with("Error(NotAllowed("));
+
+        let within_uploads = ctx
+            .call(
+                &heap,
+                &fx.types,
+                HostOpId::FilesWithin,
+                fx.files_cap,
+                &[
+                    files.clone(),
+                    heap.alloc_text("uploads".into()).expect("uploads"),
+                ],
+            )
+            .expect("within uploads");
+        let nested_ok = ctx
+            .call(
+                &heap,
+                &fx.types,
+                HostOpId::FilesReadText,
+                fx.res_text,
+                &[
+                    within_uploads,
+                    heap.alloc_text("actors/ok.txt".into()).expect("nested"),
+                ],
+            )
+            .expect("nested actors dir under uploads allowed");
+        assert_eq!(
+            value_print(&fx.types, fx.res_text, &nested_ok),
+            "Ok(\"ok\")"
+        );
+
+        let ro_files = ctx
+            .call(
+                &heap,
+                &fx.types,
+                HostOpId::FilesReadOnly,
+                fx.readfiles_cap,
+                std::slice::from_ref(&files),
+            )
+            .expect("read_only");
+        let ro_secret = ctx
+            .call(
+                &heap,
+                &fx.types,
+                HostOpId::ReadfilesReadText,
+                fx.res_text,
+                &[
+                    ro_files,
+                    heap.alloc_text("service.sqlite".into()).expect("svc"),
+                ],
+            )
+            .expect("ro secret");
+        assert!(value_print(&fx.types, fx.res_text, &ro_secret).starts_with("Error(NotAllowed("));
+
+        let worker_host = ctx.fork_worker_host().expect("fork worker host");
+        let worker_cap = ctx.fork_worker_capability(&files).expect("fork files cap");
+        let mut wctx = worker_host
+            .start(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+                false,
+            )))
+            .expect("start worker host");
+        let wfiles = worker_cap
+            .restore(&mut wctx, &heap, &fx.types)
+            .expect("restore worker files");
+        let wread = wctx
+            .call(
+                &heap,
+                &fx.types,
+                HostOpId::FilesReadText,
+                fx.res_text,
+                &[
+                    wfiles,
+                    heap.alloc_text("actors/a.sqlite".into()).expect("actor"),
+                ],
+            )
+            .expect("worker read actor");
+        assert!(value_print(&fx.types, fx.res_text, &wread).starts_with("Error(NotAllowed("));
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }
