@@ -338,11 +338,12 @@ fn ignore_job_res[T, E](res: Result(T, E)) : Unit
   end
 end
 
-fn durable_worker_loop[C](cfg: WorkerConfig(C), inbox: Mailbox(Unit)) : Unit
+fn durable_worker_loop[C](processes: Processes, cfg: WorkerConfig(C), inbox: Mailbox(Unit)) : Unit
+  ignore_job_res(inbox.trap_exits(true))
   db = case cfg.sql.open(cfg.db_path)
     Ok(d): d
     Error(_):
-      ignore_job_res(inbox.receive(cfg.poll_interval))
+      ignore_job_res(inbox.receive_signal(cfg.poll_interval))
       inbox.close
       return Unit
   end
@@ -362,9 +363,14 @@ fn durable_worker_loop[C](cfg: WorkerConfig(C), inbox: Mailbox(Unit)) : Unit
         Ok(false) | Error(_): break
       end
     end
-    case inbox.receive(cfg.poll_interval)
-      Ok(Unit) | Error(Process.Closed): running = false
-      Error(Process.TimedOut): Unit
+    case inbox.receive_signal(cfg.poll_interval)
+      Ok(Process.Message(Unit)) | Ok(Process.Exit(from: _, reason: _)) | Error(Process.Closed): running =
+      false
+      Ok(Process.CodeSwap):
+        if Process.code_upgraded?(processes)
+          running = false
+        end
+      Ok(Process.Down(monitor: _, reason: _)) | Error(Process.TimedOut): Unit
     end
   end
   inbox.close
@@ -382,7 +388,7 @@ fn start_worker[C](processes: Processes, cfg: WorkerConfig(C)) : Result(
       pid = try Process.spawn[Unit](
         procs,
         fn(mb)
-          durable_worker_loop(worker_cfg, mb)
+          durable_worker_loop(procs, worker_cfg, mb)
         end
       )
       Ok(pid.id)
@@ -632,7 +638,11 @@ test "supervised durable SQLite job worker drains jobs and recovers after worker
   first = done_mb.receive(5.seconds) or stop "first completed"
   second = done_mb.receive(5.seconds) or stop "second completed"
   assert [first, second].sort == [crash_id, ok_id].sort
+  (_, watch_mb) = Processes.open_mailbox[Unit](procs, 2) or stop "watch"
+  _mon = Process.monitor(procs, watch_mb, sup) or stop "monitor"
   stop_worker(sup)
+  _down = watch_mb.receive_signal(5.seconds) or stop "supervisor exit"
+  watch_mb.close
   done_mb.close
 
   recs = list_recent(db, 10) or stop "list_recent"

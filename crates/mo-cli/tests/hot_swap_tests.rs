@@ -1731,3 +1731,534 @@ fn rewind_exits_nonzero_on_diverged_trace() -> TestResult<()> {
     );
     Ok(())
 }
+
+fn job_pool_upgrade_program(version: &str) -> String {
+    format!(
+        r##"module Main
+use HttpServer
+use Web
+use Process
+use Supervisor
+
+struct AuditState
+  jobs: List(Text)
+  sup_stops: Int
+end
+
+durable actor Audit
+  state AuditState = AuditState(jobs: [], sup_stops: 0)
+  calls record_job, record_sup_stop, report
+end
+
+fn record_job(s: AuditState, _t: Time, tag: Text) : (AuditState, Unit)
+  var next = s
+  next.jobs = s.jobs.append(tag)
+  (next, Unit)
+end
+
+fn record_sup_stop(s: AuditState, _t: Time) : (AuditState, Unit)
+  var next = s
+  next.sup_stops = s.sup_stops + 1
+  (next, Unit)
+end
+
+fn report(s: AuditState, _t: Time) : Text
+  "#{{s.sup_stops}}|#{{s.jobs.join(",")}}"
+end
+
+struct JobReq
+  id: Text
+  slow: Bool
+end
+
+struct App
+  audit: Audit
+  pool: Web.JobPool(JobReq)
+end
+
+fn sup_worker_loop(inbox: Mailbox(Unit), audit: Audit) : Unit
+  case inbox.trap_exits(true)
+    Ok(_): Unit
+    Error(_): Unit
+  end
+  var running = true
+  while running
+    case inbox.receive_signal(5.seconds)
+      Ok(Process.Exit(from: _, reason: _)):
+        audit.record_sup_stop
+        running = false
+      Error(Process.Closed): running = false
+      else: Unit
+    end
+  end
+  inbox.close
+end
+
+fn main(http: HttpServer, procs: Processes, clock: Clock, env: Env, audit: Audit)
+  port = case env.get("MO_PORT")
+    Some(s): s.to_int or 0
+    None: 0
+  end
+  pool = Web.job_pool_start[JobReq, (Audit, Clock)](
+    procs,
+    (audit, clock),
+    4,
+    fn(ctx, job)
+      if job.slow
+        ctx.1.sleep(150.milliseconds)
+      end
+      ctx.0.record_job("{version}:#{{job.id}}")
+    end
+  ) or stop "job_pool_start"
+  sup_spec = Supervisor.spec[Audit](
+    Supervisor.OneForOne,
+    4,
+    10.seconds,
+    [
+      Supervisor.child[Audit](
+        "bg-worker",
+        Supervisor.Permanent,
+        2.seconds,
+        fn(p, a)
+          pid = try Process.spawn[Unit](p, fn(mb) sup_worker_loop(mb, a) end)
+          Ok(pid.id)
+        end
+      )
+    ]
+  )
+  _ = Supervisor.start[Audit](procs, audit, sup_spec) or stop "supervisor_start"
+  listener = HttpServer.listen(http, HttpServer.config("127.0.0.1", port)) or stop "listen"
+  router = Web.new[App]().get("/ver", fn(_a, _w)
+    HttpServer.text(200, "{version}")
+  end).get("/enqueue", fn(a, w)
+    id = Web.query_text(w, "id").ok or "0"
+    slow = (Web.query_text(w, "slow").ok or "0") == "1"
+    case Web.job_pool_enqueue(a.pool, JobReq(id: id, slow: slow))
+      Ok(_): HttpServer.text(200, "queued:{version}:#{{id}}")
+      Error(_): HttpServer.text(503, "queue-closed")
+    end
+  end).get("/report", fn(a, _w)
+    HttpServer.text(200, a.audit.report)
+  end)
+  case Web.serve(router, App(audit: audit, pool: pool), listener, procs)
+    Ok(_): Unit
+    Error(_): Unit
+  end
+end
+"##
+    )
+}
+
+fn run_live_three_gen_pool_and_supervisor_push(
+    schedulers: Option<usize>,
+    engine: Engine,
+) -> TestResult<()> {
+    let dir = TempDir::new("live-pool-3gen")?;
+    let v1_dir = dir.path().join("v1");
+    let v2_dir = dir.path().join("v2");
+    let v3_dir = dir.path().join("v3");
+    let data_dir = dir.path().join("data");
+    fs::create_dir_all(&v1_dir)?;
+    fs::create_dir_all(&v2_dir)?;
+    fs::create_dir_all(&v3_dir)?;
+    fs::create_dir_all(&data_dir)?;
+
+    fs::write(v1_dir.join("main.mo"), job_pool_upgrade_program("v1"))?;
+    fs::write(v2_dir.join("main.mo"), job_pool_upgrade_program("v2"))?;
+    fs::write(v3_dir.join("main.mo"), job_pool_upgrade_program("v3"))?;
+
+    let admin_socket = dir.path().join("admin.sock");
+    let ready_file = dir.path().join("ready.json");
+
+    let mut cmd = Command::new(mo_bin());
+    cmd.args([
+        "serve",
+        v1_dir.join("main.mo").to_str().ok_or("v1 path")?,
+        "--data",
+        data_dir.to_str().ok_or("data path")?,
+        "--port",
+        "0",
+        "--bind",
+        "127.0.0.1",
+        "--admin-socket",
+        admin_socket.to_str().ok_or("sock path")?,
+        "--ready-file",
+        ready_file.to_str().ok_or("ready path")?,
+        "--unconfined",
+    ]);
+    if let Some(n) = schedulers {
+        cmd.args(["--schedulers", &n.to_string()]);
+    }
+    cmd.args(["--engine", &engine.to_string()]);
+    let mut serve = ChildGuard::new(cmd.stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?);
+    let port = wait_for_ready_port(&ready_file, &mut serve)?;
+    let _ = wait_for_http_prefix(port, "/ver", "v1")?;
+
+    for i in 1..=6 {
+        let slow = if i == 6 { "1" } else { "0" };
+        let (st, body) = http_get_text(port, &format!("/enqueue?id={i}&slow={slow}"))?;
+        assert_eq!(st, 200, "v1 enqueue {i} failed: {body}");
+        assert_eq!(body, format!("queued:v1:{i}"));
+    }
+
+    let push2 = Command::new(mo_bin())
+        .args([
+            "push",
+            v2_dir.join("main.mo").to_str().ok_or("v2 path")?,
+            "--admin-socket",
+            admin_socket.to_str().ok_or("sock path")?,
+        ])
+        .output()?;
+    assert!(
+        push2.status.success(),
+        "push v2 without --force-purge failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&push2.stdout),
+        String::from_utf8_lossy(&push2.stderr)
+    );
+    let _ = wait_for_http_prefix(port, "/ver", "v2")?;
+
+    for i in 1..=6 {
+        let slow = if i == 6 { "1" } else { "0" };
+        let (st, body) = http_get_text(port, &format!("/enqueue?id={i}&slow={slow}"))?;
+        assert_eq!(st, 200, "v2 enqueue {i} failed: {body}");
+        assert_eq!(body, format!("queued:v2:{i}"));
+    }
+
+    let push3 = Command::new(mo_bin())
+        .args([
+            "push",
+            v3_dir.join("main.mo").to_str().ok_or("v3 path")?,
+            "--admin-socket",
+            admin_socket.to_str().ok_or("sock path")?,
+        ])
+        .output()?;
+    assert!(
+        push3.status.success(),
+        "push v3 without --force-purge failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&push3.stdout),
+        String::from_utf8_lossy(&push3.stderr)
+    );
+    let _ = wait_for_http_prefix(port, "/ver", "v3")?;
+
+    for i in 1..=4 {
+        let (st, body) = http_get_text(port, &format!("/enqueue?id={i}&slow=0"))?;
+        assert_eq!(st, 200, "v3 enqueue {i} failed: {body}");
+        assert_eq!(body, format!("queued:v3:{i}"));
+    }
+
+    let deadline = Instant::now() + TIMEOUT;
+    let mut final_report = String::new();
+    while Instant::now() < deadline {
+        let (st, body) = http_get_text(port, "/report")?;
+        assert_eq!(st, 200);
+        final_report = body;
+        let Some((stops_str, jobs_str)) = final_report.split_once('|') else {
+            thread::sleep(Duration::from_millis(25));
+            continue;
+        };
+        let stops: usize = stops_str.parse().unwrap_or(0);
+        let jobs: Vec<&str> = jobs_str.split(',').filter(|s| !s.is_empty()).collect();
+        if stops >= 2 && jobs.len() >= 16 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    let (stops_str, jobs_str) = final_report
+        .split_once('|')
+        .ok_or_else(|| format!("bad report: {final_report}"))?;
+    let stops: usize = stops_str.parse()?;
+    assert_eq!(
+        stops, 2,
+        "both v1 and v2 supervisors must gracefully stop their workers: {final_report}"
+    );
+    let jobs: Vec<&str> = jobs_str.split(',').filter(|s| !s.is_empty()).collect();
+    assert_eq!(
+        jobs.len(),
+        16,
+        "all 16 jobs across v1(6), v2(6), v3(4) must complete without loss: {final_report}"
+    );
+    for i in 1..=6 {
+        assert!(
+            jobs.contains(&format!("v1:{i}").as_str()),
+            "missing v1:{i} in {final_report}"
+        );
+        assert!(
+            jobs.contains(&format!("v2:{i}").as_str()),
+            "missing v2:{i} in {final_report}"
+        );
+    }
+    for i in 1..=4 {
+        assert!(
+            jobs.contains(&format!("v3:{i}").as_str()),
+            "missing v3:{i} in {final_report}"
+        );
+    }
+
+    let exit = serve.terminate_and_wait()?;
+    assert!(exit.success(), "mo serve should exit 0 on SIGTERM");
+    Ok(())
+}
+
+#[test]
+fn live_mo_serve_three_generations_job_pool_and_supervisor_without_force_purge() -> TestResult<()> {
+    run_live_three_gen_pool_and_supervisor_push(Some(4), Engine::Vm)?;
+    run_live_three_gen_pool_and_supervisor_push(Some(1), Engine::Vm)?;
+    Ok(())
+}
+
+#[test]
+fn live_mo_serve_jit_three_generations_job_pool_and_supervisor_without_force_purge()
+-> TestResult<()> {
+    if Engine::Jit.is_available() {
+        run_live_three_gen_pool_and_supervisor_push(Some(4), Engine::Jit)?;
+    }
+    Ok(())
+}
+
+fn pubsub_schema_change_program(version: &str, event_decl: &str, start_broker: bool) -> String {
+    let broker_stmt = if start_broker {
+        "  _ = Web.pubsub_start[Event](procs) or stop \"pubsub\"\n"
+    } else {
+        ""
+    };
+    format!(
+        r##"module Main
+use HttpServer
+use Web
+
+{event_decl}
+
+struct State
+  n: Int
+end
+
+durable actor Ping
+  state State = State(n: 0)
+  calls get
+end
+
+fn get(s: State, _t: Time) : Int
+  s.n
+end
+
+fn main(http: HttpServer, procs: Processes, env: Env, _ping: Ping)
+  port = case env.get("MO_PORT")
+    Some(s): s.to_int or 0
+    None: 0
+  end
+{broker_stmt}  listener = HttpServer.listen(http, HttpServer.config("127.0.0.1", port)) or stop "listen"
+  router = Web.new[Unit]().get("/ver", fn(_u, _w)
+    HttpServer.text(200, "{version}")
+  end)
+  case Web.serve(router, Unit, listener, procs)
+    Ok(_): Unit
+    Error(_): Unit
+  end
+end
+"##
+    )
+}
+
+#[test]
+fn live_mo_serve_pubsub_incompatible_schema_exits_cleanly_on_push() -> TestResult<()> {
+    let dir = TempDir::new("live-pubsub-schema")?;
+    let v1_dir = dir.path().join("v1");
+    let v2_dir = dir.path().join("v2");
+    let v3_dir = dir.path().join("v3");
+    let data_dir = dir.path().join("data");
+    fs::create_dir_all(&v1_dir)?;
+    fs::create_dir_all(&v2_dir)?;
+    fs::create_dir_all(&v3_dir)?;
+    fs::create_dir_all(&data_dir)?;
+
+    fs::write(
+        v1_dir.join("main.mo"),
+        pubsub_schema_change_program("v1", "struct Event\n  a: Int\nend", true),
+    )?;
+    fs::write(
+        v2_dir.join("main.mo"),
+        pubsub_schema_change_program("v2", "struct Event\n  a: Int\n  b: Text\nend", true),
+    )?;
+    fs::write(
+        v3_dir.join("main.mo"),
+        pubsub_schema_change_program("v3", "struct Event\n  a: Int\n  b: Text\nend", false),
+    )?;
+
+    let admin_socket = dir.path().join("admin.sock");
+    let ready_file = dir.path().join("ready.json");
+    let mut serve = ChildGuard::new(
+        Command::new(mo_bin())
+            .args([
+                "serve",
+                v1_dir.join("main.mo").to_str().ok_or("v1 path")?,
+                "--data",
+                data_dir.to_str().ok_or("data path")?,
+                "--port",
+                "0",
+                "--bind",
+                "127.0.0.1",
+                "--admin-socket",
+                admin_socket.to_str().ok_or("sock path")?,
+                "--ready-file",
+                ready_file.to_str().ok_or("ready path")?,
+                "--unconfined",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?,
+    );
+    let port = wait_for_ready_port(&ready_file, &mut serve)?;
+    let _ = wait_for_http_prefix(port, "/ver", "v1")?;
+
+    let push2 = Command::new(mo_bin())
+        .args([
+            "push",
+            v2_dir.join("main.mo").to_str().ok_or("v2 path")?,
+            "--admin-socket",
+            admin_socket.to_str().ok_or("sock path")?,
+        ])
+        .output()?;
+    assert!(
+        push2.status.success(),
+        "push v2 failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&push2.stdout),
+        String::from_utf8_lossy(&push2.stderr)
+    );
+    let _ = wait_for_http_prefix(port, "/ver", "v2")?;
+
+    let push3 = Command::new(mo_bin())
+        .args([
+            "push",
+            v3_dir.join("main.mo").to_str().ok_or("v3 path")?,
+            "--admin-socket",
+            admin_socket.to_str().ok_or("sock path")?,
+        ])
+        .output()?;
+    assert!(
+        push3.status.success(),
+        "push v3 without --force-purge must succeed after incompatible PubSub swap error: stdout={} stderr={}",
+        String::from_utf8_lossy(&push3.stdout),
+        String::from_utf8_lossy(&push3.stderr)
+    );
+    let _ = wait_for_http_prefix(port, "/ver", "v3")?;
+
+    let exit = serve.terminate_and_wait()?;
+    assert!(exit.success(), "mo serve should exit 0 on SIGTERM");
+    Ok(())
+}
+
+#[test]
+fn vopr_sim_code_swaps_keeps_http_supervisor_and_job_pool_alive() -> TestResult<()> {
+    let dir = TempDir::new("sim-code-swaps-stdlib")?;
+    let prog = dir.path().join("main.mo");
+    fs::write(
+        &prog,
+        r##"module Main
+use HttpServer
+use Web
+use Process
+use Supervisor
+
+test "HttpServer, Supervisor, and Web.JobPool ignore single-generation simulated CodeSwap"
+  procs = Processes.simulated(11)
+  http = HttpServer.fake()
+
+  (done_pid, done_mb) = Processes.open_mailbox[Int](procs, 16) or stop "done"
+  pool = Web.job_pool_start[Int, Pid(Int)](
+    procs,
+    done_pid,
+    2,
+    fn(sink, n)
+      case sink.send(n)
+        Ok(_): Unit
+        Error(_): Unit
+      end
+    end
+  ) or stop "pool"
+
+  sup_spec = Supervisor.spec[Unit](
+    Supervisor.OneForOne,
+    2,
+    5.seconds,
+    [
+      Supervisor.child[Unit](
+        "idle",
+        Supervisor.Permanent,
+        200.milliseconds,
+        fn(p, _u)
+          pid = try Process.spawn[Unit](
+            p,
+            fn(mb)
+              case mb.trap_exits(true)
+                Ok(_): Unit
+                Error(_): Unit
+              end
+              var alive = true
+              while alive
+                case mb.receive_signal(1.second)
+                  Ok(Process.CodeSwap): Unit
+                  Ok(Process.Exit(from: _, reason: _)): alive = false
+                  Error(Process.Closed): alive = false
+                  else: Unit
+                end
+              end
+              mb.close
+            end
+          )
+          Ok(pid.id)
+        end
+      )
+    ]
+  )
+  sup = Supervisor.start[Unit](procs, Unit, sup_spec) or stop "sup"
+
+  router = Web.new[Unit]().get("/ok", fn(_u, _w)
+    HttpServer.text(200, "alive")
+  end)
+  (port, srv) = Web.start(router, Unit, http, procs, HttpServer.config("127.0.0.1", 8099)) or
+    stop "start"
+
+  for i in 1..6
+    assert Web.job_pool_enqueue(pool, i) == Ok(Unit)
+    (st, _, reader) = http.open_fake(port, "GET", "/ok", [], [], "".bytes, 2.seconds) or stop "http"
+    assert st == 200
+    body = HttpServer.read_all_chunks(reader, 2.seconds) or stop "body"
+    assert body.decode_utf8 == Some("alive")
+    assert procs.alive?(sup.id)
+  end
+
+  assert Web.job_pool_drain(procs, pool, 5.seconds)
+  var got: List(Int) = []
+  for _ in 1..6
+    got = got.append(done_mb.receive(1.second) or stop "job result")
+  end
+  assert got.sort == [1, 2, 3, 4, 5]
+
+  assert HttpServer.shutdown(procs, srv, 2.seconds)
+  assert procs.stop_process(sup.id, 2.seconds) is Ok(_)
+  Web.job_pool_stop(procs, pool)
+  done_mb.close
+end
+"##,
+    )?;
+
+    let out = Command::new(mo_bin())
+        .args([
+            "test",
+            "--sim",
+            "--sim-code-swaps",
+            "--seed",
+            "1",
+            "--sim-runs",
+            "20",
+            prog.to_str().ok_or("prog")?,
+        ])
+        .output()?;
+    assert!(
+        out.status.success(),
+        "sim-code-swaps stdlib test failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}

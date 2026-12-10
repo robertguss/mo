@@ -319,7 +319,10 @@ fn run_supervisor[C](
       Ok(Process.Message(WhichChildren(reply: reply))): ignore_result(
         reply.send(snapshot_children(config.children, slots))
       )
-      Ok(Process.CodeSwap): Unit
+      Ok(Process.CodeSwap):
+        if Process.code_upgraded?(processes)
+          running = false
+        end
       Ok(Process.Exit(from: from, reason: reason)):
         if is_known_child(slots, from) or has_pid(retired, from) or (reason is Process.Normal)
           Unit
@@ -689,9 +692,15 @@ fn test_trapping_first(p: Processes, log: Pid(Text)) : Result(ProcessId, Process
     p,
     fn(inbox)
       ignore_result(inbox.trap_exits(true))
-      case inbox.receive_signal(60.seconds)
-        Ok(Process.Exit(from: _, reason: _)): ignore_result(log.send("stopped:first"))
-        else: Unit
+      var waiting = true
+      while waiting
+        case inbox.receive_signal(60.seconds)
+          Ok(Process.CodeSwap): Unit
+          Ok(Process.Exit(from: _, reason: _)):
+            ignore_result(log.send("stopped:first"))
+            waiting = false
+          else: waiting = false
+        end
       end
     end
   )
@@ -703,9 +712,15 @@ fn test_trapping_second(p: Processes, log: Pid(Text)) : Result(ProcessId, Proces
     p,
     fn(inbox)
       ignore_result(inbox.trap_exits(true))
-      case inbox.receive_signal(60.seconds)
-        Ok(Process.Exit(from: _, reason: _)): ignore_result(log.send("stopped:second"))
-        else: Unit
+      var waiting = true
+      while waiting
+        case inbox.receive_signal(60.seconds)
+          Ok(Process.CodeSwap): Unit
+          Ok(Process.Exit(from: _, reason: _)):
+            ignore_result(log.send("stopped:second"))
+            waiting = false
+          else: waiting = false
+        end
       end
     end
   )
