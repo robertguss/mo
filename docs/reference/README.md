@@ -1942,10 +1942,12 @@ directory options set the corresponding defaults for run time. `mo install FILE 
 on 127.0.0.1, with its saved state in the folder `DIR`, which must exist;
 `--allow-host` also accepts requests that give `NAME` as their host, as a proxy
 in front of it does. When the program also declares `fn main`, `mo serve` binds
-live handles to its durable actors into `main`, passes `MO_BIND` and `MO_PORT`
-(preserving the chosen ephemeral port across upgrades), writes `--ready-file`
-atomically once `HttpServer.listen` binds, and drains and restarts `main`
-gracefully when `mo push` activates a new version. When `--admin-socket PATH`
+live handles to its durable actors into `main`, roots `Files`, `ReadFiles`,
+`Command` and `Sqlite` inside `DIR` (while refusing access to internal actor
+stores `service.sqlite*`, `actors.sqlite*` and `actors/`), passes `MO_BIND` and
+`MO_PORT` (preserving the chosen ephemeral port across upgrades), writes
+`--ready-file` atomically once `HttpServer.listen` binds, and drains and
+restarts `main` gracefully when `mo push` activates a new version. When `--admin-socket PATH`
 is given, `mo serve` binds a mode-0600 Unix domain socket at `PATH` exposing
 `ProtocolServer` `/mcp` (`mo-*` views and `mo-upgrade-*` tools; use `?actor=NAME`
 or `X-Mo-Actor: NAME` when multiple durable actors exist), authenticated by OS
@@ -2589,9 +2591,12 @@ included. A later runtime adds `Unicode17` beside it, so what a program computes
 changes only when its `use` line does.
 
 **[Sqlite](../../lib/sqlite.mo)**: `open(path: Text) : Result(Sqlite.Database, SqliteError)` opens or
-creates a SQLite database at `path` inside the capability's folder (an existing
-non-database file gives `Error(Sqlite.SqlFailed(message: ...))`, while an empty
-file counts as a new database), checking paths by `Files`'s rules and checking
+creates a SQLite database at `path` inside the capability's folder (creating
+new database files atomically with mode `0600`, which SQLite propagates to
+`-wal` and `-shm` sidecars, while preserving existing file permissions; an
+existing non-database file gives `Error(Sqlite.SqlFailed(message: ...))`, while
+an empty file counts as a new database), checking paths by `Files`'s rules and
+checking
 the database file and its `-journal`, `-wal` and `-shm` files for links so
 anything leaving the folder gives `Error(Sqlite.OutsideFolder(path: path))`;
 `open(":memory:")` opens a private ephemeral in-memory database without touching
