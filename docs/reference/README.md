@@ -1138,10 +1138,10 @@ an argument and return any replacement state.
 
 Always in scope: the built-in types of section 3, `Option` with `Some` and
 `None`, `Result` with `Ok` and `Error`, `Ordering` with its cases, the
-capability types, `FileError` with its cases, `SimulationError` with `ServiceDown` and `ToolFailed`,
-`Entry` with `EntryKind` and its cases, `NetworkError`, and `SqliteError`. The cases of
-`NetworkError` and `SqliteError` are not in scope by themselves: they are written
-with `Network.` or `Sqlite.` in front, as in `Network.TimedOut` and
+capability types, `FileError`, `SimulationError` with `ServiceDown` and `ToolFailed`,
+`Entry`, `EntryKind`, `NetworkError`, and `SqliteError`. The cases of
+`FileError`, `EntryKind`, `NetworkError`, and `SqliteError` are not in scope by themselves: they are written
+with `FileError.`, `EntryKind.`, `Network.`, or `Sqlite.` in front, as in `FileError.NotFound`, `EntryKind.File`, `Network.TimedOut`, and
 `Sqlite.OutsideFolder` (section 14). The functions of section 14 belong to their types' modules:
 call them with a dot, as in `text.lines`, or through the module, as in
 `Set.empty` and `Time.parse(text)`. So a local may be called `lines` or
@@ -1310,21 +1310,12 @@ Callable names cannot end in `?` (E0106). Arguments after State and Time, the
 reply and any application error must have visible fields and cases, including
 nested types (E0105). Imported wire types need their representation exposed with
 `(..)`; types declared in this module are visible locally. Private actor state
-need not be exposed. These wire checks run after the bare-state result check
-E0101.
+need not be exposed unless returned by a callable.
 
 A callable updates stored state only when it returns `(State, Reply)` or
-`Result((State, Reply), E)`. Returning exactly `State`, or `Result(State, E)`,
-is an error (E0101). For a bare `State` result, the error offers two fixes: return
-`(state, Unit)` to update state, or wrap the value in a record to return it as
-read-only data. `Result(State, E)` receives no fixes. `mo fix` applies neither
-alternative. The suggested adapters retain the callable's name and `##` comment,
-rename the original function to a helper, and rebind the module's references to
-that helper. A function on the module's `expose` line receives no fixes,
-because a fix can't update callers in other modules. Nor does a function whose
-name ends in `?`: it must return `Bool` (section 2.3), so neither adapter could
-keep its name. Every other result shape is a read-only reply, including
-`List(State)`, `Option(State)` and records containing state. Read-only calls
+`Result((State, Reply), E)`. Every other result shape is a read-only reply,
+including `State`, `Result(State, E)`, `List(State)`, `Option(State)` and
+records containing state (subject to wire visibility E0105). Read-only calls
 are neither logged nor saved. Logged and saved mean the actor's state and its
 recovery log: a record of a failed call kept for diagnosis (section 13.4) is
 neither, and keeping one never changes the state, the log or what recovery
@@ -1333,9 +1324,9 @@ restores.
 Each `every` clause has a duration literal with a whole-number value of at
 least 1, such as `1.minute` or `30.seconds`, and a local handler with exactly
 the signature `(State, Time): State`. Simultaneous ticks follow the source
-order of the `every` clauses. Unlike a call returning bare state, a timer
-handler returns replacement state. Handlers remain ordinary functions that
-examples, promises and tests can call directly.
+order of the `every` clauses. A timer handler always returns replacement state.
+Handlers remain ordinary functions that examples, promises and tests can call
+directly.
 
 Checking does not run an actor. This build checks, tests, formats and fixes
 `actor` and `durable actor` modules, recording one descriptor in emitted
@@ -1926,10 +1917,10 @@ and `Sqlite`, unless `--state-dir` names another folder for `Sqlite`.
 fail-closed capability and OS limits. It does not take `--record` or `--state-dir`.
 `mo test [--sim [--sim-runs N] [--sim-duplicates] [--sim-crashes] [--sim-code-swaps]] [--chaos [--chaos-runs N]] [--seed N] [--black-box] [--receipt] FILE` checks its examples,
 promises and tests (`--sim` explores deterministic VOPR process schedules and fault shrinking across `N` seeds, `16` by default or `1` with `--seed`; `--chaos` injects host I/O faults, and `--sim --chaos` activates full VOPR jitter, reorder, duplicate delivery, crash, and timer-storm chaos; `--black-box` runs only `*_test.mo` boundary modules; `--receipt` prints a deterministic Trust Receipt summarizing verified counts, vacuity warnings, VOPR fault counters, and mutation results). `mo test --record DIR FILE` writes a private `.motrace`
-for each failing test and shrunk promise counterexample. `mo diff [OLD] NEW [--migrate Module.fn] [--data DIR] [--allow-alarms] [--json]`
+for each failing test and shrunk promise counterexample. `mo diff [OLD] NEW [--migrate-file PATH] [--migrate Module.fn] [--data DIR] [--allow-alarms] [--json]`
 compares `NEW` against `OLD`, or against Git `HEAD` when `OLD` is omitted. It reports authority changes (capability
 parameters, literal `within`, `read_only`, `allow_hosts`, `allow_programs` and `max_children` narrowings, and widened `mo.toml` dependency `allow` ceilings as `capability_widened`),
-exposed signature and actor call changes (`public_api_breaking`), wire/JSON schema breaks (`wire_schema_breaking`), saved state schema changes (`migration_unverified`, automatically rehearsed when `--migrate Module.fn` is given against `--data DIR` or a synthetic initial snapshot), deleted or relaxed specifications (`spec_deleted`, `spec_relaxed` executing `OLD`'s `forbids` anchors against edited `NEW` promises), and runs
+exposed signature and actor call changes (`public_api_breaking`), wire/JSON schema breaks (`wire_schema_breaking`), saved state schema changes (`migration_unverified`, automatically rehearsed when `--migrate Module.fn` is given, optionally from an external `--migrate-file PATH`, against `--data DIR` or a synthetic initial snapshot), deleted or relaxed specifications (`spec_deleted`, `spec_relaxed` executing `OLD`'s `forbids` anchors against edited `NEW` promises), and runs
 `OLD`'s promises, actor promises and examples against `NEW`, exiting 3 when any Trust Receipt alarm fires (unless `--allow-alarms` is passed) and 1 when a contract fails or stops. `mo statechart FILE [--actor NAME] [--view Module.fn] [--max-states N] [--max-depth N] [--to-test PATH] [--json]` explores a compiled `actor` or `durable actor`'s reachable states deterministically over exact VM states, renders a structural-shape Mermaid `stateDiagram-v2` (or custom `--view Module.fn` labels), flags any `promise` violation with its shortest real-code counterexample, and writes a runnable failing regression test with `--to-test PATH`. `mo bench FILE [FILE_B] [--compare fn_a:fn_b] [--trials N] [--warmup N] [--allow-debug] [--json]` runs release-only anti-lying benchmarks (`--allow-debug` overrides the debug-build refusal) enforcing alternating `A/B` trials (`>= 5` per side), black-box anti-DCE sinks, non-`Unit` / non-`Error` return checks, `A/B` output equality, non-overlapping `[min..max]` verdicts (`inconclusive` on overlap), and deterministic VM instruction, allocation, and Perceus RC-reuse counters. `mo emit FILE -o OUT` checks the program as `mo check` does
 and writes its bytecode to `OUT`; `-o` is required, and a library module has no
 main to emit (E0079). `mo build [--root DIR] [--state-dir DIR] [--asset-dir DIR]
@@ -1938,7 +1929,7 @@ single executable for the host OS and architecture. The program needs a `main`.
 The executable checks the bundled payload's SHA-256 before loading the bytecode.
 The program takes the usual arguments. If given, the asset directory supplies the
 embedded files seen by its `ReadFiles` capability. The root and state
-directory options set the corresponding defaults for run time. `mo install FILE [--name NAME] [--bin-dir DIR] [--root DIR] [--state-dir DIR]` compiles a main program to verified bytecode and installs an executable launcher in `DIR` (`~/.local/bin` by default). `mo run [--watch] [--schedulers N] [--root DIR] [--state-dir DIR] [--record DIR] FILE [ARGS...]` runs a `main` program (including standalone `HttpServer` / `Web` / `Mcp` servers; `--watch` polls `.mo` and `mo.toml` files and restarts on edits; `--schedulers N` sets the OS scheduler worker count from `1` to `64`, defaulting to available cores, pinning each spawned process to its worker with an isolated heap while keeping `--sim` deterministic on one thread). `mo serve [FILE] --data DIR [--port N] [--schedulers N] [--actor NAME] [--bind HOST] [--allow-host NAME] [--admin-socket PATH] [--ready-file PATH] [--upgrade [--migrate Module.fn] | --adopt]` runs a `durable actor` program (sections 11.5, 11.6 and 11.7; omit `FILE` to restart recorded state; `--actor NAME` selects a durable actor store when more than one exists, storing one durable actor at `<data>/service.sqlite` and multiple at `<data>/actors/<Name>.sqlite`)
+directory options set the corresponding defaults for run time. `mo install FILE [--name NAME] [--bin-dir DIR] [--root DIR] [--state-dir DIR]` compiles a main program to verified bytecode and installs an executable launcher in `DIR` (`~/.local/bin` by default). `mo run [--watch] [--schedulers N] [--root DIR] [--state-dir DIR] [--record DIR] FILE [ARGS...]` runs a `main` program (including standalone `HttpServer` / `Web` / `Mcp` servers; `--watch` polls `.mo` and `mo.toml` files and restarts on edits; `--schedulers N` sets the OS scheduler worker count from `1` to `64`, defaulting to available cores, pinning each spawned process to its worker with an isolated heap while keeping `--sim` deterministic on one thread). `mo serve [FILE] --data DIR [--port N] [--schedulers N] [--actor NAME] [--bind HOST] [--allow-host NAME] [--admin-socket PATH] [--ready-file PATH] [--upgrade [--migrate-file PATH] [--migrate Module.fn] | --adopt]` runs a `durable actor` program (sections 11.5, 11.6 and 11.7; omit `FILE` to restart recorded state; `--actor NAME` selects a durable actor store when more than one exists, storing one durable actor at `<data>/service.sqlite` and multiple at `<data>/actors/<Name>.sqlite`)
 on 127.0.0.1, with its saved state in the folder `DIR`, which must exist;
 `--allow-host` also accepts requests that give `NAME` as their host, as a proxy
 in front of it does. When the program also declares `fn main`, `mo serve` binds
@@ -1952,9 +1943,14 @@ is given, `mo serve` binds a mode-0600 Unix domain socket at `PATH` exposing
 `ProtocolServer` `/mcp` (`mo-*` views and `mo-upgrade-*` tools; use `?actor=NAME`
 or `X-Mo-Actor: NAME` when multiple durable actors exist), authenticated by OS
 filesystem permissions; `mo push FILE --admin-socket PATH` pushes a typed live
-upgrade (with optional `--actor NAME`, `--base DIGEST`, `--migrate Module.fn`
-and `--force-purge`) to a running durable actor and hot-swaps live `process`es
-via two-version bytecode retention.
+upgrade (with optional `--actor NAME`, `--base DIGEST`, `--migrate-file PATH`,
+`--migrate Module.fn` and `--force-purge`) to a running durable actor and
+hot-swaps live `process`es via two-version bytecode retention. When
+`--migrate-file PATH` is passed (also accepted on `mo check --upgrade-from`,
+`mo diff`, `mo rehearse`, and `mo serve --upgrade`), the external migration
+module imports `UpgradeOld` while application modules stay standalone and free
+of `UpgradeOld`, and the migration file is stripped before recording the clean
+activated bundle.
 `mo fetch --admin-socket PATH [--actor NAME] --export state|failure ID --out FILE`,
 run on the same host, saves an export of the state or of one retained failure
 over the admin socket to a new private file. `mo format` and `mo fix` rewrite the files they are given, and `mo format --stdin` formats standard input to standard output. `mo deps [--update]` fetches and locks git dependencies (including SemVer MVS `version` requirements and `subdir` monorepo subpackages) into `.mo/deps` and `mo.lock` (section 10.3), `mo kit list|show|add [NAME] [--dir PATH] [--from DIR] [--dry-run] [--force] [--json]` lists, inspects, and copies offline embedded or local `--from` owned kit source files directly into a project directory without modifying `mo.toml`, `mo mcp` runs the stdio MCP tool server for coding agents, and `mo lsp` runs the stdio Language Server Protocol server for editors.
@@ -2026,7 +2022,7 @@ replays a recorded main call, API request, or test failure offline or synthesize
 regression test. `mo rewind FILE.motrace [--step N] [--back N] [--watch-var VAR] [--inspect PATH] [--mcp]`
 steps through a flight trace. Version 2 recordings made from Mo source include the loaded
 workspace modules. Version 1 recordings use the source files at their recorded paths.
-`mo rehearse --artifact ARTIFACT --old-bundle OLD --candidate CANDIDATE [--actor NAME]`
+`mo rehearse --artifact ARTIFACT --old-bundle OLD --candidate CANDIDATE [--actor NAME] [--migrate-file PATH] [--migrate Module.fn]`
 validates a candidate upgrade offline against an exported state artifact. `mo query FILE FUNCTION` runs a
 function of the program over an exported or live state (`--export ARTIFACT` or
 `--admin-socket PATH`, with `--actor NAME` when multiple durable actors exist) or over a retained failure's inputs (`--failure ID` with
@@ -2240,10 +2236,10 @@ file for random-access read/write without truncating, or creates it if missing);
 `list(folder: Text) : Result(List(Text), FileError)`,
 the names in the folder, sorted; `exists?(path: Text) : Bool`;
 `within(folder: Text) : Files`; `read_only : ReadFiles`. Writing, renaming or
-opening into a folder that doesn't exist gives `Error(NotFound(path: path))`;
+opening into a folder that doesn't exist gives `Error(FileError.NotFound(path: path))`;
 `make_folder` makes the folder and any missing folders above it, and succeeds
 if the folder already exists. `write_bytes`, `rename` and `open` refuse any
-symbolic link (final or intermediate) with `Error(NotAllowed(path: path))` and
+symbolic link (final or intermediate) with `Error(FileError.NotAllowed(path: path))` and
 sync the parent folder on creation or rename.
 **Files.File** is an open random-access binary file capability returned by
 `Files.open` or `ReadFiles.open`, closed when dropped. Up to 64 files may be open at once; opening
@@ -2259,14 +2255,14 @@ zero-extends the file to `size` bytes (a negative `size` is a bug).
 `lock_shared : Result(Unit, FileError)`, `lock_exclusive : Result(Unit, FileError)`
 and `unlock : Result(Unit, FileError)` acquire and release advisory file locks bound
 to the open handle (BSD `flock` on real files, released automatically when the handle
-is dropped; in-memory fakes return `Error(Failed(path: path, reason: ...))` on
+is dropped; in-memory fakes return `Error(FileError.Failed(path: path, reason: ...))` on
 conflicting handles instead of deadlocking, and `unlock` succeeds on an unlocked
 handle). On a read-only handle returned by `ReadFiles.open`, `write_at`, `truncate`,
-`sync` and `lock_exclusive` return `Error(NotAllowed(path: path))` without touching
+`sync` and `lock_exclusive` return `Error(FileError.NotAllowed(path: path))` without touching
 the file, while `read_at`, `size`, `lock_shared` and `unlock` work normally.
 `entries(folder: Text) : Result(List(Entry), FileError)` gives the folder's
 entries in `list`'s order, each an `Entry(name: Text, kind: EntryKind)` whose
-kind is `File`, `Folder`, `Link` or `Other`; a link is reported, never
+kind is `EntryKind.File`, `EntryKind.Folder`, `EntryKind.Link` or `EntryKind.Other`; a link is reported, never
 followed. `walk(folder: Text) : Result(List(Entry), FileError)` gives every
 entry below the folder, each named by its path from the folder: a folder's
 entries in `list`'s order, each folder followed by what's inside it. It doesn't
@@ -2276,31 +2272,31 @@ many open at once is a bug (13.2).
 `Files.in_memory(files: Map(Text, Text)) : Files`. In such a fake, files are
 stored as raw bytes (so `write_bytes`, `rename`, `open` and `Files.File`
 operations behave identically to real files, while `read_text` gives
-`Error(NotText(path: path))` on non-UTF-8 bytes), the folders are those its files are in, those `make_folder` made, and those whose
+`Error(FileError.NotText(path: path))` on non-UTF-8 bytes), the folders are those its files are in, those `make_folder` made, and those whose
 last file was removed, as on a disk, and `list` and `entries` give the names
 directly inside a folder, each subfolder once. Files that make one path both a
 file and a folder, as `{"a": "x", "a/b": "y"}` do, are a bug (13.2).
 So are keys that aren't plain relative paths, such as `"/a"`, `"./a"`, `"a/"`, `"a//b"` or
 paths containing NUL.
 **[ReadFiles](../../lib/read-files.mo)** has `read_text`,
-`read_bytes`, `open` (opening an existing confined regular file read-only as a `Files.File`, giving `Error(NotFound(path: path))` if missing), `list`, `entries`, `walk`, `exists?` and `within`. Paths are relative and use `/`; `"."` is the capability's own
+`read_bytes`, `open` (opening an existing confined regular file read-only as a `Files.File`, giving `Error(FileError.NotFound(path: path))` if missing), `list`, `entries`, `walk`, `exists?` and `within`. Paths are relative and use `/`; `"."` is the capability's own
 folder, and no path can leave it. Given a path that contains NUL or would leave
 the folder, such as `"../a.txt"`, reading, writing, removing and listing give
-`Error(NotAllowed(path: path))`, and `exists?` gives `false`. Calling `within` with
+`Error(FileError.NotAllowed(path: path))`, and `exists?` gives `false`. Calling `within` with
 such a path gives a capability that reaches nothing: every call on it that
-returns a `Result` gives `Error(NotAllowed(path: path))`, and `exists?` on it gives
+returns a `Result` gives `Error(FileError.NotAllowed(path: path))`, and `exists?` on it gives
 `false`. A path may pass through symbolic links that stay inside the folder,
 and every operation follows them; a path through an absolute link, or one that
 leads outside, is refused in the same way, and one through more than 40 links
-gives `Error(Failed(path: path, reason: "too many links"))`. `remove` removes a
+gives `Error(FileError.Failed(path: path, reason: "too many links"))`. `remove` removes a
 link itself, never what it points to. Listing a file, or making a folder where a file is,
-gives `Error(Failed(path: path, reason: "not a folder"))`, and reading, writing,
+gives `Error(FileError.Failed(path: path, reason: "not a folder"))`, and reading, writing,
 appending to or removing a folder gives
-`Error(Failed(path: path, reason: "is a folder"))`.
+`Error(FileError.Failed(path: path, reason: "is a folder"))`.
 
-**[FileError](../../lib/file-error.mo)**: `NotFound(path: Text)`, `NotAllowed(path: Text)`,
-`NotText(path: Text)`, when `read_text` finds a file that isn't valid UTF-8,
-and `Failed(path: Text, reason: Text)`. Its text forms are
+**[FileError](../../lib/file-error.mo)**: `FileError.NotFound(path: Text)`, `FileError.NotAllowed(path: Text)`,
+`FileError.NotText(path: Text)`, when `read_text` finds a file that isn't valid UTF-8,
+and `FileError.Failed(path: Text, reason: Text)`. Its text forms are
 `PATH: no such file`, `PATH: not allowed`, `PATH: not text` and
 `PATH: REASON`, as in `notes/a.md: no such file`.
 
