@@ -1916,6 +1916,20 @@ fn run_live_three_gen_pool_and_supervisor_push(
         String::from_utf8_lossy(&push2.stderr)
     );
     let _ = wait_for_http_prefix(port, "/ver", "v2")?;
+    let (handoff_st, handoff_body) = http_get_text(port, "/enqueue?id=handoff&slow=0")?;
+    assert_eq!(
+        handoff_st, 200,
+        "immediate post-push enqueue must never fail during listener handoff: {handoff_body}"
+    );
+    assert!(
+        handoff_body == "queued:v1:handoff" || handoff_body == "queued:v2:handoff",
+        "unexpected handoff enqueue response: {handoff_body}"
+    );
+    let expected_handoff_tag = handoff_body
+        .strip_prefix("queued:")
+        .ok_or("missing queued prefix")?
+        .to_string();
+    thread::sleep(Duration::from_millis(120));
 
     for i in 1..=6 {
         let slow = if i == 6 { "1" } else { "0" };
@@ -1939,6 +1953,7 @@ fn run_live_three_gen_pool_and_supervisor_push(
         String::from_utf8_lossy(&push3.stderr)
     );
     let _ = wait_for_http_prefix(port, "/ver", "v3")?;
+    thread::sleep(Duration::from_millis(120));
 
     for i in 1..=4 {
         let (st, body) = http_get_text(port, &format!("/enqueue?id={i}&slow=0"))?;
@@ -1958,7 +1973,7 @@ fn run_live_three_gen_pool_and_supervisor_push(
         };
         let stops: usize = stops_str.parse().unwrap_or(0);
         let jobs: Vec<&str> = jobs_str.split(',').filter(|s| !s.is_empty()).collect();
-        if stops >= 2 && jobs.len() >= 16 {
+        if stops >= 2 && jobs.len() >= 17 {
             break;
         }
         thread::sleep(Duration::from_millis(25));
@@ -1974,8 +1989,12 @@ fn run_live_three_gen_pool_and_supervisor_push(
     let jobs: Vec<&str> = jobs_str.split(',').filter(|s| !s.is_empty()).collect();
     assert_eq!(
         jobs.len(),
-        16,
-        "all 16 jobs across v1(6), v2(6), v3(4) must complete without loss: {final_report}"
+        17,
+        "all 17 jobs across v1(6), handoff(1), v2(6), v3(4) must complete without loss: {final_report}"
+    );
+    assert!(
+        jobs.contains(&expected_handoff_tag.as_str()),
+        "missing handoff job {expected_handoff_tag} in {final_report}"
     );
     for i in 1..=6 {
         assert!(

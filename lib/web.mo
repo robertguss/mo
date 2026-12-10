@@ -1708,7 +1708,7 @@ fn job_admission_loop[Job](
   var draining = false
   var running = true
   while running
-    wait_dur = if draining: 0.milliseconds else: 200.milliseconds
+    wait_dur = if draining: 100.milliseconds else: 200.milliseconds
     case inbox.receive_signal(wait_dur)
       Error(Process.TimedOut):
         if draining
